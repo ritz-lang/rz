@@ -444,8 +444,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 if stmt.type:
                     if not self._value_fits(stmt.value, init_type, stmt.type):
                         self._misfit(stmt.value, init_type, stmt.type,
-                                     f"cannot initialize {self._type_str(stmt.type)} "
-                                     f"with {self._type_str(init_type)}", stmt.span)
+                                     self._decl_misfit(stmt, init_type), stmt.span)
                     # Its own copy: `_local_refs` tells bindings apart by it.
                     self.locals[stmt.name] = copy.copy(stmt.type)
                 else:
@@ -466,8 +465,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 if stmt.type:
                     if not self._value_fits(stmt.value, init_type, stmt.type):
                         self._misfit(stmt.value, init_type, stmt.type,
-                                     f"cannot initialize {self._type_str(stmt.type)} "
-                                     f"with {self._type_str(init_type)}", stmt.span)
+                                     self._decl_misfit(stmt, init_type), stmt.span)
                     self.locals[stmt.name] = self._as_let(stmt.type)
                 else:
                     self.locals[stmt.name] = self._as_let(init_type)
@@ -1029,7 +1027,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                         self._check_lent_arg(arg, slots[i])
                     else:
                         slot = slots[i] if i < len(slots) else None
-                        self._infer_into(self._lend_literal(expr.args, i, slot), slot)
+                        self._check_fn_value_arg(fn_name, i, expr, slot)
                 if isinstance(callee, rast.FnType):
                     return callee.ret or rast.NamedType(expr.span, 'void', [])
                 return rast.NamedType(expr.span, 'unknown', [])
@@ -1131,8 +1129,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     arg_types.append(arg_type)
                 if not self._value_fits(arg, arg_type, param_type):
                     self._misfit(arg, arg_type, param_type,
-                                 f"argument {i+1} ('{param_name}'): expected {self._type_str(param_type)}, "
-                                 f"got {self._type_str(arg_type)}", arg.span)
+                                 self._arg_misfit(fn_name, i + 1, param_name, param_type, arg_type),
+                                 arg.span)
         return arg_types
 
     def _call_type_args(self, expr: rast.Call, fn_sig, arg_types) -> Dict[str, rast.Type]:

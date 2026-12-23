@@ -166,9 +166,9 @@ _PLANE = "pub fn main() -> i32\n    var x: [2][2][3]i32\n    x[0][1][2] = 9\n   
 REFUSED = {
     # A row as a value: ritz1 has no `[N]T` value for it.
     "row_value": (_PLANE + "    return q[1]\n", 5,
-                  "a row or a struct element of a multi-dimensional array is not a value"),
+                  "a whole array is not a value here"),
     # A store to a whole row.
-    "row_store": (_PLANE + "    q[1] = 9\n    return 9\n", 5, "is refused"),
+    "row_store": (_PLANE + "    q[1] = 9\n    return 9\n", 5, "cannot store i64 to [3]i32: mismatching types"),
     # A pointer to the plane pointer: `**[M][N]T` isn't carried.
     "ref_to_plane": (_PLANE + "    let rr = @q\n    return 9\n", 5,
                      "a multi-dimensional array type is not supported as the pointee"),

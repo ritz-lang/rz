@@ -61,10 +61,14 @@ fn main() -> i32
     let t = T { id: 1 }
     eat(t)
     eat(t)
-    var q: i32 = 3
+    var q: Own
     for x in q
-        q = 2
+        pass
     0
+
+struct Own
+    d: *i32
+    n: i64
 """
 
 

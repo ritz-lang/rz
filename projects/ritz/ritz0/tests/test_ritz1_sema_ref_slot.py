@@ -62,7 +62,8 @@ LENT_ESCAPE = ("this call returns a reference, and `@mk()` lends a temporary tha
                "the call returns: bind it to a local first")
 
 # name -> (the program, the error's line:col, its words); then an emitter-only error.
-_FOR = "    var q: i32 = 3\n    for x in q\n        pass\n"
+_FOR = ("    var q: Own\n    for x in q\n        pass\n\n"
+        "struct Own\n    d: *i32\n    n: i64\n")
 STOPS = {
     "ref_into_value": ("struct C\n    x: i32\n\nfn f(p: @C)\n    let c: C = p\n" + _FOR, "5:16", SLOT_REF),
     "value_into_ref": ("struct C\n    x: i32\n\nfn g(r: @C) -> i32\n    r.x\n\nfn f(c: C)\n    g(c)\n" + _FOR,
@@ -185,15 +186,6 @@ def test_a_slot_error_stops_the_compile_before_emission(request, tmp_path, compi
     assert not bad, f"{compiler}:\n" + "\n".join(bad)
 
 
-# Rows whose argument the call check refuses too, at the same
-# call, after the slot error (walk order): its line:col and words.
-NOT_AN_ARRAY_PARAM = "argument 1 of `g` has the wrong type: the parameter doesn't take a whole array"
-AND_THE_CALL = {
-    "lent_array_bare": ("5:5", NOT_AN_ARRAY_PARAM),
-    "whole_array_into_pointer": ("6:5", NOT_AN_ARRAY_PARAM),
-}
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_the_rules_reach_each_fact_sema_learned(request, tmp_path, compiler):
@@ -207,10 +199,6 @@ def test_the_rules_reach_each_fact_sema_learned(request, tmp_path, compiler):
         out = comp.stdout + comp.stderr
         line, col = (int(n) for n in at.split(":"))
         want = [(f"{_L + line - 1}:{col}", words)]
-        if name in AND_THE_CALL:
-            call_at, call_words = AND_THE_CALL[name]
-            call_line, call_col = (int(n) for n in call_at.split(":"))
-            want.append((f"{_L + call_line - 1}:{call_col}", call_words))
         found = re.findall(_FOUND, out)
         if comp.returncode == 0 or found != want:
             bad.append(f"{name}: wanted {want}, got:\n{out}")

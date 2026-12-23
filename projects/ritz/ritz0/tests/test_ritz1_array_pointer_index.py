@@ -626,25 +626,21 @@ for _db, (_ddecl, _dsetup, _dname) in _DIRECT_BASES.items():
                                              + "pub fn main() -> i32\n    return f() as i32\n")
 
 
-# A `let`, a store, a `return` and an operator on the element are judged on
-# Sema (slot_kind.ritz, struct_operand.ritz), in ritz0's words; every other use
-# is still the emitter's.
-def _whole_struct_words(name):
+# Every use of the element as an integer is refused in one compiler's words.
+def _whole_struct_words(name, program):
+    if name.startswith("returned"):
+        return _struct_as_integer(name, program).message
     if name.startswith("added"):
         return "`+` on struct `S`: a struct is not an integer (read one of its fields)"
     if name.startswith("let_integer"):
         return "`n` is declared `i64` but its initialiser has type `S`"
     if name.startswith("assigned"):
         return "cannot assign to `n`: cannot store S to i64"
-    if name.startswith("returned") and name != "returned_deref_pointer":
-        return "the fn returns `i64`, but this is struct `S`: a struct is not an integer"
-    return "a whole struct is not a value here in ritz1"
+    if name == "compared":
+        return "'==' is not supported for struct type 'S'"
+    return "cannot cast struct `S` to `i"
 
 
-# Ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn, as
-# the struct itself, and clang refused the IR ("value doesn't match function result
-# type").  ritz0 refuses any struct value as an integer, located; ritz1's rows above.
-RITZ0_STRUCT_AS_INTEGER = sorted(n for n in WHOLE_STRUCT_ELEMENT if n.startswith(("cast", "returned")))
 # Not only an element: a struct local, param or call result, cast or returned,
 # and the `return` in a match arm and the tail that stand for one.
 _SMK = "fn mk() -> S\n    var s: S\n    s.x = 5\n    return s\n\n"
@@ -835,7 +831,6 @@ pub fn main() -> i32
 # the compiler.
 
 ALL = table_rows.ALL
-RITZ0 = ("ritz0",)
 RITZ1S = ("ritz1_bootstrap", "ritz1")
 _MUT_BORROW = "cannot borrow through an `@T` as mutable"
 
@@ -1079,17 +1074,10 @@ TABLE = [
                   ref_rules.WRITE_THROUGH_SHARED, at=(2, 5)))
       for op in SHARED_POINTER_ELEMENT_OPS),
     *(Row(f"a_whole_struct_element_copies[{name}]", ALL, Run(STRUCT_COPIES[name], 5)) for name in sorted(STRUCT_COPIES)),
-    *(Row(f"ritz1_refuses_a_whole_struct_element[{name}]", RITZ1S,
-          Refused(WHOLE_STRUCT_ELEMENT[name], _whole_struct_words(name)))
+    *(Row(f"a_whole_struct_element_is_refused[{name}]", ALL,
+          Refused(WHOLE_STRUCT_ELEMENT[name], _whole_struct_words(name, WHOLE_STRUCT_ELEMENT[name])))
       for name in sorted(WHOLE_STRUCT_ELEMENT)),
-    # Ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn,
-    # as the struct itself; it refuses any struct value as an integer.
-    *(Row(f"ritz0_refuses_a_struct_as_an_integer[{name}]", RITZ0,
-          _struct_as_integer(name, WHOLE_STRUCT_ELEMENT.get(name) or STRUCT_AS_INTEGER[name]))
-      for name in RITZ0_STRUCT_AS_INTEGER + sorted(STRUCT_AS_INTEGER)),
-    # Ritz1 refused only the `[N]S` element; a struct local,
-    # param or call result cast or returned as an integer passed it and failed at clang.
-    *(Row(f"ritz1_refuses_a_struct_as_an_integer[{name}]", RITZ1S, _struct_as_integer(name, STRUCT_AS_INTEGER[name]))
+    *(Row(f"a_struct_is_no_integer[{name}]", ALL, _struct_as_integer(name, STRUCT_AS_INTEGER[name]))
       for name in sorted(STRUCT_AS_INTEGER)),
     *(Row(f"a_struct_field_or_address_still_casts[{name}]", ALL, Run(STRUCT_NEIGHBOURS[name], 5))
       for name in sorted(STRUCT_NEIGHBOURS)),

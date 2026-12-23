@@ -607,11 +607,6 @@ def test_ritz0_a_boxs_own_field_comes_first(run_with):
 # `H`'s array `ptr` (LANGUAGE_SPEC, LARB R17: "`b.ptr` on a `Box<T>` is always
 # the Box's own `ptr`, even when `T` has one").  Refused at the iterable on all
 # three compilers.
-_REFUSED_ITERABLE = {"ritz0": "for loop iterable not supported",
-                     "ritz1_bootstrap": "error: this `for` iterable is not supported",
-                     "ritz1": "error: this `for` iterable is not supported"}
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_boxs_own_field_is_not_the_inner_one(compile_with, compiler):
@@ -620,7 +615,7 @@ def test_a_boxs_own_field_is_not_the_inner_one(compile_with, compiler):
                "        t = t + x\n    return t\n")
     comp, ll, _ = compile_with(compiler, "box_own_first", program)
     assert "Traceback" not in comp.stdout + comp.stderr
-    _is_refused(comp, ll, _REFUSED_ITERABLE[compiler], program)
+    _is_refused(comp, ll, not_iterable("*H"), program)
 
 
 # Whoever writes.  What the loop walks is the array, not a name for it.
@@ -1170,9 +1165,16 @@ def _is_refused(comp, ll, message, program):
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, out
     assert not ll.exists()
-    assert f"main.ritz:{line}:{col}: {message}" in out, out
+    assert re.search(rf"main\.ritz:{line}:{col}: (error: )?{re.escape(message)}", out), out
 
 
+def not_iterable(ty):
+    """All three compilers' words for a `for` over a value of type `ty`."""
+    return (f"for loop iterable not supported: a value of type `{ty}` is not an array, "
+            "a pointer to one, or a `{ptr, len}` header such as a Vec")
+
+
+# A header of the program's own, which ritz0 walks.
 UNSUPPORTED = "this `for` iterable is not supported in ritz1"
 
 _VEC = "import ritzlib.gvec\n\nstruct VH\n    v: Vec<i32>\n\n"
@@ -1181,35 +1183,25 @@ _G = "var g: [2]i32\n\n"
 _H2 = "struct H\n    n: i32\n    a: [2]i32\n\n"
 
 
-# Each compiled to a loop that never ran.  ritz0 refuses these, and so does ritz1
-# now.  What's lowered moves out: Vec, Span and StrView are in
-# test_ritz1_for_header.py, `@a` / `@v` / `@h.a` in test_ritz1_for_addr_of.py, and the array family below.
+# What each compiler lowers is elsewhere: Vec, Span and StrView in
+# test_ritz1_for_header.py, `@a` / `@v` / `@h.a` in test_ritz1_for_addr_of.py.
 BOTH_REFUSE = {
     "local_scalar": (MAIN + "    var n: i32 = 3\n" + _SUM_V.format(it="n")),
     "global_scalar": ("var n: i32\n\n" + MAIN + _SUM_V.format(it="n")),
     "scalar_field": (_H2 + MAIN + "    var h: H\n" + _SUM_V.format(it="h.n")),
     "unknown_name": (MAIN + _SUM_V.format(it="nope")),
 }
-# A name nothing declares never reaches the `for`: ritz1's Sema refuses it at
-# the name with ritz0's words, at the same location.
+# A name nothing declares is refused as one, at the same place.
 BOTH_REFUSE_MESSAGE = {"unknown_name": "Unknown identifier: nope"}
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(BOTH_REFUSE))
 def test_anything_else_is_a_located_error(compile_with, compiler, name):
     program = BOTH_REFUSE[name]
     comp, ll, _ = compile_with(compiler, name, program)
-    _is_refused(comp, ll, "error: " + BOTH_REFUSE_MESSAGE.get(name, UNSUPPORTED), program)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(BOTH_REFUSE))
-def test_ritz0_refuses_what_isnt_iterable(compile_with, name):
-    comp, ll, _ = compile_with("ritz0", name, BOTH_REFUSE[name])
-    assert comp.returncode != 0
-    assert not ll.exists()
+    _is_refused(comp, ll, BOTH_REFUSE_MESSAGE.get(name, not_iterable("i32")), program)
 
 
 # `@v` over a local Vec is the form ritz1 had first.  test_ritz1_for_header.py runs it.

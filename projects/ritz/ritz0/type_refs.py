@@ -8,6 +8,7 @@ from typing import List, Optional
 
 import array_rules
 import enum_rules
+import let_rules
 import ref_rules
 import ritz_ast as rast
 from match_place import Matched, write_reaches
@@ -309,6 +310,9 @@ class RefChecksMixin:
         # has the wrong type" error, which ritz1 says too; this doesn't pre-empt it.
         if self._arg_depth and self._is_struct(actual.inner) and self._is_struct(slot.inner):
             return
+        if self._arg_depth and isinstance(slot, rast.RefType) \
+                and self._another_array(actual.inner, slot.inner):
+            return
         # `@&h` of a `*C` into `@&*D` was REF_TO_OTHER_POINTER, said first.
         if self._other_referent(actual.inner, slot.inner):
             self._report_once(expr, ref_rules.REF_TO_OTHER_TYPE)
@@ -359,8 +363,61 @@ class RefChecksMixin:
             return
         actual = self._resolve_alias(actual)
         if isinstance(actual, (rast.PtrType, rast.RefType)) \
-                and self._other_referent(actual.inner, referent):
+                and self._other_referent(actual.inner, referent) \
+                and not self._another_array(actual.inner, referent):
             self._report_once(arg, ref_rules.REF_TO_OTHER_TYPE)
+
+    def _arg_misfit(self, fn_name: str, argno: int, param: str,
+                    want: rast.Type, got: rast.Type) -> str:
+        """Argument `argno` of `fn_name` is a `got`, not the `want` that
+        `param` takes.  With an array on either side it is said as the emitter
+        says it of an argument only LLVM's types tell apart."""
+        if self._holds_array(want) or self._holds_array(got):
+            return (f"argument {argno} of `{fn_name}` has the wrong type: "
+                    + let_rules.another_argument(
+                        f"`{param}`" if param else str(argno), let_rules.type_spelling(self._resolve_alias(want)),
+                        let_rules.type_spelling(self._resolve_alias(got))))
+        return (f"argument {argno} ('{param}'): expected {self._type_str(want)}, "
+                f"got {self._type_str(got)}")
+
+    def _check_fn_value_arg(self, fn_name: str, i: int, call: rast.Call,
+                            slot: Optional[rast.Type]) -> None:
+        """Argument `i` of a call through the fn value `fn_name` into `slot`.
+        A pointer to another array is named here, as a named fn's is by the
+        emitter: only the fn's type spells the parameter."""
+        arg = self._lend_literal(call.args, i, slot)
+        self._arg_depth += 1
+        got = self._infer_into(arg, slot)
+        self._arg_depth -= 1
+        want, held = self._resolve_alias(slot), self._resolve_alias(got)
+        if (isinstance(want, rast.RefType) and isinstance(held, (rast.PtrType, rast.RefType))
+                and self._another_array(held.inner, want.inner)):
+            self._slot_error(self._arg_misfit(fn_name, i + 1, "", slot, got), arg.span)
+
+    def _decl_misfit(self, stmt: rast.Stmt, got: rast.Type) -> str:
+        """`let name: T = v` with a `v` of the type `got`.  An array slot is
+        said in the words the emitter has for every other value in one."""
+        if isinstance(self._resolve_alias(stmt.type), rast.ArrayType):
+            return let_rules.initialiser_type(stmt.name, let_rules.type_spelling(stmt.type),
+                                              let_rules.type_spelling(got))
+        return f"cannot initialize {self._type_str(stmt.type)} with {self._type_str(got)}"
+
+    def _holds_array(self, ty: rast.Type) -> bool:
+        """`ty` is an array, or a pointer or reference to one."""
+        ty = self._resolve_alias(ty)
+        if isinstance(ty, (rast.PtrType, rast.RefType)):
+            ty = self._resolve_alias(ty.inner)
+        return isinstance(ty, rast.ArrayType)
+
+    def _another_array(self, held: rast.Type, inner: rast.Type) -> bool:
+        """`held` goes where `inner` does, one of them an array and the other
+        a type LLVM tells from it: at a call the emitter names both ("argument
+        N of `f` has the wrong type").  Arrays differing only in an integer's
+        sign lower alike, so they stay this checker's to refuse."""
+        if not any(isinstance(self._resolve_alias(ty), rast.ArrayType) for ty in (held, inner)):
+            return False
+        a, b = self._referent_key(held), self._referent_key(inner)
+        return a is not None and b is not None and _unsigned_as_signed(a) != _unsigned_as_signed(b)
 
     def _is_struct(self, ty: rast.Type) -> bool:
         ty = self._resolve_alias(ty)

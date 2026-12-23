@@ -166,13 +166,14 @@ def test_a_byte_array_views_as_a_strview(tmp_path, capsys, use):
     assert ok is True, out
 
 
-@pytest.mark.parametrize("use", ["return g(c)", "return g(@c)"])
-def test_another_array_is_no_strview(tmp_path, use):
+@pytest.mark.parametrize("use,found", [("return g(c)", "[3]i32"), ("return g(@c)", "@[3]i32")])
+def test_another_array_is_no_strview(tmp_path, use, found):
     """The typing pass's verdict: the emitter refuses these too, first."""
     src = tmp_path / "a.ritz"
     src.write_text(BYTES + "    " + use + "\n")
     r = compile_typing_only(src, tmp_path / "a.ll", ritz_path=RITZ_ROOT)
-    assert r.returncode != 0 and "expected StrView" in r.stderr, r.stdout + r.stderr
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert f"parameter `s` is declared `StrView` but its argument is a `{found}`" in r.stderr, r.stderr
 
 
 GENERIC_ELEM = ("struct Box<T>\n    v: T\n    w: i64\n\n"

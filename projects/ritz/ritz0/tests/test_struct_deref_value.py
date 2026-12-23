@@ -46,7 +46,6 @@ MESSAGES = {
     "plain": "cannot cast struct `S` to `i64`: a struct is not an integer",
     "returned": "the fn returns `i64`, but this is struct `S`: a struct is not an integer",
     "compared": "'==' is not supported for struct type",
-    # A `let` is judged on Sema now, in ritz0's words.
     "let_integer": "`n` is declared `i64` but its initialiser has type `",
 }
 LOCATED = re.compile(r"main\.ritz:\d+:\d+:")
@@ -100,8 +99,7 @@ WHOLE_STRUCT_DEREF = {
 }
 
 
-# ritz0's message varies with the position ("cannot cast struct", "the fn returns",
-# "'==' is not supported"); each is located, and none is a crash.
+# The message varies with the position; each is located, and none is a crash.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(WHOLE_STRUCT_DEREF))
@@ -111,10 +109,7 @@ def test_a_whole_struct_deref_is_not_a_number(compile_with, name, compiler):
     assert LOCATED.search(comp.stderr + comp.stdout), comp.stderr[-2000:]
     assert "Traceback" not in comp.stderr
     assert "Operands must be the same type" not in comp.stderr
-    if name in MESSAGES:
-        assert MESSAGES[name] in comp.stderr
-    elif compiler != "ritz0":
-        assert "a whole struct is not a value here in ritz1" in comp.stderr
+    assert MESSAGES[name] in comp.stderr + comp.stdout
 
 
 def _on_local(stmt: str) -> str:

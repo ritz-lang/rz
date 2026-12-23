@@ -52,7 +52,7 @@ import test_ir
 import test_table_rows as table_rows
 from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT, _batch_build, _batch_compile, _run
-from test_table_rows import Prefix, Refused, Row, Run, Whole
+from test_table_rows import Refused, Row, Run, Whole
 
 COMPILERS = ("ritz0", "ritz1_bootstrap")
 
@@ -2414,61 +2414,32 @@ REFUSAL_ROWS = [Row(f"refuses[{name}]", (compiler,), Refused(REJECTED[name], wan
                 for name in sorted(REJECTED) for compiler, want in (("ritz0", None), ("ritz1_bootstrap", "error"))]
 
 
-# A later check would refuse most of these too, without saying where or why.
-# The argument check names the call, as ritz0 does.
-LOCATED = {
-    "strview_wrong_elem": "the parameter doesn't take a whole array",
-    "strview_addr_wrong_elem": "the parameter doesn't take a whole array",
-    "generic_wrong_len": "the array's length isn't the parameter's",
-    "arg_wrong_len": "the array's length isn't the parameter's",
-    "arg_ptr_i32": "the parameter doesn't take a whole array",
-    "arg_ptr_array": "the parameter doesn't take a whole array",
-    "arg_scalar": "the parameter doesn't take a whole array",
-    "borrow_literal": "a `:&` parameter needs a place to borrow",
-    "borrow_wrong_len": "the array isn't the one the parameter points at",
-    "ref_wrong_len": "the array isn't the one the parameter points at",
-    "lent_to_ptr": "the parameter doesn't take a whole array",
-}
+# `g`'s argument of the type `found`, on `line`, where `param: declared` goes.
+def _another_type(line, found, declared="[4]i32", param="a", col=14):
+    return ((line, col), Whole(f"argument 1 of `g` has the wrong type: parameter `{param}` is declared "
+                               f"`{declared}` but its argument is a `{found}`"))
 
 
-# The slot checks refuse these arguments too, in ref_rules' and array_rules'
-# words, beside the call check's "argument 1 of `g` has the wrong type": both on
-# Sema.
-LOCATED_ON_SEMA = {
-    "arg_ptr_array": "a value doesn't fit a reference slot: write `@x` to borrow it",
-    "arg_ptr_i32": "a whole array is not a pointer: `@a[0]` points at its first element",
-    "lent_to_ptr": "a value doesn't fit a reference slot: write `@x` to borrow it",
-    "ref_wrong_len": "a value doesn't fit a reference slot: write `@x` to borrow it",
-}
-
-
-# ritz1 only: a located diagnostic that starts with the argument and says why,
-# printed as an `error:` (_compile_no_ll hides one that isn't),
-# and LOCATED_ON_SEMA's, where the slot checks refuse the argument too.
-def _argument_message(name):
-    said = f"argument 1 of `g` has the wrong type: {LOCATED[name]}"
-    if name not in LOCATED_ON_SEMA:
-        return Prefix(said)
-    return (f"error: {LOCATED_ON_SEMA[name]}", f"error: {said}")
-
-
-ARGUMENT_ROWS = [Row(f"refusal_names_the_argument[{name}]", ("ritz1_bootstrap",),
-                     Refused(REJECTED[name], _argument_message(name)))
-                 for name in sorted(LOCATED)]
-
-
-# Sema refuses these in ritz0's words at ritz0's place, where the emitter's
-# fallback said "ritz1 cannot emit: ...".
-def _not_an_array_arg(line, found):
-    return ((line, 14), Whole("argument 1 of `g` has the wrong type: parameter `a` is declared "
-                              f"`[4]i32` but its argument is a `{found}`"))
+BORROW_IT = Whole("a value doesn't fit a reference slot: write `@x` to borrow it")
 
 
 SAME_WORDS = {
-    "arg_call_scalar": _not_an_array_arg(8, "i32"),
-    "arg_i64_var": _not_an_array_arg(6, "i64"),
-    "arg_int": _not_an_array_arg(5, "i64"),
-    "arg_struct_val": _not_an_array_arg(9, "S"),
+    "arg_call_scalar": _another_type(8, "i32"),
+    "arg_i64_var": _another_type(6, "i64"),
+    "arg_int": _another_type(5, "i64"),
+    "arg_struct_val": _another_type(9, "S"),
+    "arg_ptr_array": ((6, 14), BORROW_IT),
+    "arg_ptr_i32": ((6, 14), Whole("a whole array is not a pointer: `@a[0]` points at its first element")),
+    "arg_scalar": _another_type(6, "[2]i32", "i64"),
+    "arg_wrong_len": _another_type(6, "[3]i32"),
+    "borrow_literal": ((6, 14), Whole("argument 1 of `g` has the wrong type: a `:&` parameter needs a "
+                                      "place to borrow, and this is a temporary")),
+    "borrow_wrong_len": _another_type(7, "[3]i32", "@&[4]i32"),
+    "generic_wrong_len": _another_type(6, "[3]i32", col=22),
+    "lent_to_ptr": ((6, 14), BORROW_IT),
+    "ref_wrong_len": ((6, 14), BORROW_IT),
+    "strview_addr_wrong_elem": _another_type(6, "@[3]i32", "StrView", "s"),
+    "strview_wrong_elem": _another_type(6, "[3]i32", "StrView", "s"),
     "deref_addr_wrong_len": ((3, 5), Whole("array length does not match the local array's length")),
     "global_wrong_len": ((5, 5), Whole("array length does not match the local array's length")),
     "ret_wrong_len": ((5, 5), Whole("array length does not match the local array's length")),
@@ -2481,7 +2452,7 @@ SAME_WORDS_ROWS = [Row(f"same_words[{name}]", COMPILERS, Refused(REJECTED[name],
 def _compile_no_ll(compiler, src, work):
     """_batch_compile, but a ritz1 refusal that still wrote its .ll loses its
     "error"s and `main.ritz:` locations, so no refusal row is answered by it;
-    nor is an ARGUMENT_ROWS row by a ritz1 argument diagnostic with no
+    nor is one by a ritz1 argument diagnostic with no
     `error: ` label (the table's diagnostic match takes the label as optional)."""
     code, out = _batch_compile(compiler, src, work)
     if compiler == "ritz1_bootstrap":
@@ -2492,7 +2463,7 @@ def _compile_no_ll(compiler, src, work):
     return code, out
 
 
-TABLE = GRID_ROWS + MATCH_ROWS + REFUSAL_ROWS + ARGUMENT_ROWS + SAME_WORDS_ROWS
+TABLE = GRID_ROWS + MATCH_ROWS + REFUSAL_ROWS + SAME_WORDS_ROWS
 for _c in COMPILERS:  # one row per id on each compiler
     _ids = [r.id for r in table_rows.for_compiler(TABLE, _c)]
     assert len(_ids) == len(set(_ids)), _c

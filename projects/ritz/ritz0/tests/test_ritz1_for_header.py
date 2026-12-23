@@ -37,7 +37,7 @@ import fast_link
 
 import ritz0_inproc
 from test_ritz1_for_iterable import (COMPILERS, MAIN, RITZ1S, SCALARS, SELFHOSTED_BIN, UNSUPPORTED,
-                                     _is_refused)
+                                     _is_refused, not_iterable)
 
 # Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
@@ -1055,31 +1055,38 @@ def test_a_span_of_a_wider_element(run_with, compiler):
 
 # A user's `as_bytes` isn't the builtin one.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
+@pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_users_as_bytes_is_not_a_span(compile_with, compiler):
     program = ("struct U\n    n: i32\n\nimpl U\n    fn as_bytes(self: @U) -> i32\n        return 1\n\n"
                + MAIN + "    var u: U\n    var t: i32 = 0\n    for b in u.as_bytes()\n"
                "        t = t + 1\n    return t\n")
     comp, ll, _ = compile_with(compiler, "user", program)
-    _is_refused(comp, ll, "error: " + UNSUPPORTED, program)
+    _is_refused(comp, ll, not_iterable("i32"), program)
 
 
-# Not a header, whatever it looks like.  ritz0 runs the first, as anything that
-# opens with a pointer and an integer; ritz1 only takes the types it knows.
-NOT_A_HEADER = {
+# ritz0 walks anything that opens with a pointer and an integer; ritz1 only
+# takes the types it knows.
+ONLY_RITZ0_WALKS = {
     "user_struct": ("struct L\n    d: *i32\n    n: i64\n\n" + MAIN + "    var l: L\n    var t: i32 = 0\n"
                     "    for x in l\n        t = t + 1\n    return t\n"),
-    "len_first": ("struct Vec<T>\n    len: i64\n    data: *T\n\n" + MAIN
-                  + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
-                  "        t = t + 1\n    return t\n"),
     "narrow_len": ("struct Vec<T>\n    data: *T\n    len: i32\n\n" + MAIN
                    + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
                    "        t = t + 1\n    return t\n"),
+}
+
+NO_FIELD = (GVEC + VH + MAIN + "    var h: VH\n    var t: i32 = 0\n    for x in h.nope\n"
+            "        t = t + 1\n    return t\n")
+
+# Not a header, whatever it looks like, and the type each compiler names.
+NOT_A_HEADER_TYPE = {"len_first": "Vec$i32", "no_pointer": "Vec$i32", "scalar_call": "i32",
+                     "addr_of_pointer_field": "@*Vec$i32", "pointer_to_pointer": "**Vec$i32"}
+NOT_A_HEADER = {
+    "len_first": ("struct Vec<T>\n    len: i64\n    data: *T\n\n" + MAIN
+                  + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
+                  "        t = t + 1\n    return t\n"),
     "no_pointer": ("struct Vec<T>\n    len: i64\n    cap: i64\n    x: T\n\n" + MAIN
                    + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
                    "        t = t + 1\n    return t\n"),
-    "no_field": (GVEC + VH + MAIN + "    var h: VH\n    var t: i32 = 0\n    for x in h.nope\n"
-                 "        t = t + 1\n    return t\n"),
     "addr_of_pointer_field": (GVEC + PH + MAIN + "    var q: PH\n    var t: i32 = 0\n"
                               "    for x in @q.p\n        t = t + 1\n    return t\n"),
     "scalar_call": ("fn mk() -> i32\n    return 1\n\n" + MAIN + "    var t: i32 = 0\n"
@@ -1102,18 +1109,28 @@ def test_a_pointer_to_an_array_of_vecs_walks_the_vecs(run_with, compiler):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
+@pytest.mark.parametrize("name", sorted(ONLY_RITZ0_WALKS))
+def test_a_header_of_the_programs_own_is_refused(compile_with, compiler, name):
+    comp, ll, _ = compile_with(compiler, name, ONLY_RITZ0_WALKS[name])
+    _is_refused(comp, ll, UNSUPPORTED, ONLY_RITZ0_WALKS[name])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(NOT_A_HEADER))
 def test_anything_else_is_refused(compile_with, compiler, name):
     comp, ll, _ = compile_with(compiler, name, NOT_A_HEADER[name])
-    if name == "no_field":
-        # R17 rule 5's located error, at the field.  Sema says it
-        # Sema says it and stops there, before the emitter's "not
-        # supported" at the iterable that followed it.
-        out = comp.stdout + comp.stderr
-        assert comp.returncode != 0 and not ll.exists(), out
-        assert "main.ritz:11:16: error: `VH` has no field `nope`" in out, out
-        return
-    _is_refused(comp, ll, "error: " + UNSUPPORTED, NOT_A_HEADER[name])
+    _is_refused(comp, ll, not_iterable(NOT_A_HEADER_TYPE[name]), NOT_A_HEADER[name])
+
+
+# A field that isn't there is refused as one, before the `for` is.
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", RITZ1S)
+def test_a_missing_field_is_refused_at_the_field(compile_with, compiler):
+    comp, ll, _ = compile_with(compiler, "no_field", NO_FIELD)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0 and not ll.exists(), out
+    assert "main.ritz:11:16: error: `VH` has no field `nope`" in out, out
 
 
 _T = "    var t: i32 = 0\n    for x in {it}\n        t = t + 1\n    return t\n"
@@ -1181,7 +1198,6 @@ def test_an_element_only_its_vec_names(run_with, compiler):
     assert run_with(compiler, "only_vec", program) == 0
 
 
-# Refused, at the iterable.  ritz0 refuses `@v` of a reference too.
 REFUSED_HOLDERS = {
     "addr_of_reference": (GVEC + "fn f(v: @Vec<i32>) -> i32\n" + _T.format(it="@v") + "\n" + MAIN
                           + FILL_V + "    return f(@v)\n"),
@@ -1189,8 +1205,8 @@ REFUSED_HOLDERS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(REFUSED_HOLDERS))
-def test_a_holder_ritz1_doesnt_reach_is_refused(compile_with, compiler, name):
+def test_the_address_of_a_reference_is_refused(compile_with, compiler, name):
     comp, ll, _ = compile_with(compiler, name, REFUSED_HOLDERS[name])
-    _is_refused(comp, ll, "error: " + UNSUPPORTED, REFUSED_HOLDERS[name])
+    _is_refused(comp, ll, not_iterable("@@Vec$i32"), REFUSED_HOLDERS[name])
