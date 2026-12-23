@@ -203,3 +203,184 @@ def test_values_keep_registers_across_a_checked_multiply(rllvm_bin, tmp_path, le
     assert (status, out) == (plain_status, plain_out) == (0, b"34999650000\n")
     assert stack_operands(checked_obj, "work") <= stack_operands(plain_obj, "work") + 4, (
         objdump(checked_obj, "work"))
+
+
+# A rising phi (`for i in start..end`) makes `i - k` and `i * k` overflow
+# tests constant when the trip stays inside the type. A phi that starts next
+# to the signed minimum still subtracts into the overflow, so its test stays.
+RISING = r"""
+declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)
+declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)
+declare i32 @printf(ptr, ...)
+@fmt = private constant [6 x i8] c"%lld\0A\00"
+
+define i64 @safe() {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 16, %entry ], [ %i2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %latch ]
+  %c = icmp slt i64 %i, 80
+  br i1 %c, label %body, label %exit
+body:
+  %p = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 %i, i64 3)
+  %d = extractvalue {i64, i1} %p, 0
+  %f = extractvalue {i64, i1} %p, 1
+  br i1 %f, label %trap, label %ok
+trap:
+  ret i64 -1
+ok:
+  %acc1 = add i64 %acc, %d
+  br label %latch
+latch:
+  %i2 = add i64 %i, 1
+  br label %header
+exit:
+  ret i64 %acc
+}
+
+define i64 @open(i64 %n) {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %i2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %latch ]
+  %c = icmp slt i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 %i, i64 3)
+  %d = extractvalue {i64, i1} %p, 0
+  %f = extractvalue {i64, i1} %p, 1
+  br i1 %f, label %trap, label %ok
+trap:
+  ret i64 -1
+ok:
+  %acc1 = add i64 %acc, %d
+  br label %latch
+latch:
+  %i2 = add i64 %i, 1
+  br label %header
+exit:
+  ret i64 %acc
+}
+
+define i64 @mul4() {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %i2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %latch ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %p = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %i, i64 4)
+  %d = extractvalue {i64, i1} %p, 0
+  %f = extractvalue {i64, i1} %p, 1
+  br i1 %f, label %trap, label %ok
+trap:
+  ret i64 -1
+ok:
+  %acc1 = add i64 %acc, %d
+  br label %latch
+latch:
+  %i2 = add i64 %i, 1
+  br label %header
+exit:
+  ret i64 %acc
+}
+
+define i64 @idx() {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %i2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %latch ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %p = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %i, i64 4)
+  %d = extractvalue {i64, i1} %p, 0
+  %f = extractvalue {i64, i1} %p, 1
+  br i1 %f, label %trap, label %scaled
+trap:
+  ret i64 -1
+scaled:
+  %q = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %d, i64 1)
+  %e = extractvalue {i64, i1} %q, 0
+  %g = extractvalue {i64, i1} %q, 1
+  br i1 %g, label %trap, label %ok
+ok:
+  %acc1 = add i64 %acc, %e
+  br label %latch
+latch:
+  %i2 = add i64 %i, 1
+  br label %header
+exit:
+  ret i64 %acc
+}
+
+define i64 @near_min() {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ -9223372036854775807, %entry ], [ %i2, %latch ]
+  %c = icmp slt i64 %i, 4
+  br i1 %c, label %body, label %exit
+body:
+  %p = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 %i, i64 3)
+  %d = extractvalue {i64, i1} %p, 0
+  %f = extractvalue {i64, i1} %p, 1
+  br i1 %f, label %trap, label %ok
+trap:
+  ret i64 -1
+ok:
+  %d2 = add i64 %d, 0
+  br label %latch
+latch:
+  %i2 = add i64 %i, 1
+  br label %header
+exit:
+  ret i64 0
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @safe()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  %b = call i64 @open(i64 10)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %b)
+  %c = call i64 @mul4()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %c)
+  %d = call i64 @idx()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %d)
+  ret i32 0
+}
+"""
+
+# i64::MIN + 3. `i - 3` overflows only below this, so a phi that starts at
+# MIN+1 must keep the test and one that starts at 0 must not.
+MIN_PLUS_3 = "-9223372036854775805"
+# (2^63-1)/4 - (i64::MIN)/4, the bound of a signed multiply by 4.
+MUL4_LIMIT = "4611686018427387903"
+# i64::MAX - 1. `x + 1` overflows only above this.
+MAX_MINUS_1 = "9223372036854775806"
+
+
+def test_a_rising_index_drops_checks_it_cannot_fail(rllvm_bin, rllvm_ir_bin, tmp_path):
+    from test_opt_more import fn_text, ir_text
+
+    got = optimize(rllvm_bin, tmp_path, "rising", RISING)
+    assert got["o2"]["stdout"] == b"2848\n15\n480\n496\n"
+    src = tmp_path / "rising.ll"
+    cold = ir_text(rllvm_ir_bin, src, "-O0")
+    hot = ir_text(rllvm_ir_bin, src, "-O2")
+    assert "llvm.ssub" in fn_text(cold, "safe")
+    assert "llvm.smul" in fn_text(cold, "mul4")
+    assert MIN_PLUS_3 not in fn_text(hot, "safe")
+    assert MIN_PLUS_3 not in fn_text(hot, "open")
+    assert "llvm.smul" not in fn_text(hot, "mul4")
+    assert MUL4_LIMIT not in fn_text(hot, "mul4")
+    assert "llvm.sadd" in fn_text(cold, "idx")
+    assert MAX_MINUS_1 not in fn_text(hot, "idx")
+    assert MIN_PLUS_3 in fn_text(hot, "near_min")

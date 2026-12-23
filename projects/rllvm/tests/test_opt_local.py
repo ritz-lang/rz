@@ -8,7 +8,7 @@ loop-carried aggregate, a byte gather split by a store) is asserted too.
 
 from __future__ import annotations
 
-from test_opt import PRINTF, optimize, printed
+from test_opt import PRINTF, objdump, optimize, printed
 from test_opt_more import fn_text, ir_text
 
 PAIR = "%Pair = type { i64, i64 }\n"
@@ -419,6 +419,162 @@ entry:
     src = tmp_path / "truncext.ll"
     assert "trunc " in text_of(rllvm_ir_bin, src, "-O0", "f")
     assert "trunc " not in text_of(rllvm_ir_bin, src, "-O2", "f")
+
+
+def test_zext_of_trunc_of_narrow_bitwise_is_the_bitwise(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # sha1_ubc_check widens i32 words, combines them, truncates, and widens
+    # again. The second widen is the combine. A wide not is that not masked
+    # to 32 bits: xor with -1 would print -1.
+    body = PRINTF + """
+define i64 @band(i32 %x, i32 %y) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %b = zext i32 %y to i64
+  %c = and i64 %a, %b
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bor(i32 %x, i32 %y) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %b = zext i32 %y to i64
+  %c = or i64 %a, %b
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bxor(i32 %x, i32 %y) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %b = zext i32 %y to i64
+  %c = xor i64 %a, %b
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bnot(i32 %x) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %c = xor i64 %a, -1
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bor1(i32 %x) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %c = or i64 %a, -1
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i32 @main() {
+entry:
+  %a = call i64 @band(i32 65280, i32 4080)
+  %o = call i64 @bor(i32 65280, i32 4080)
+  %x = call i64 @bxor(i32 65280, i32 4080)
+  %n = call i64 @bnot(i32 1)
+  %w = call i64 @bor1(i32 6)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %o)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %x)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %n)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %w)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "narrowbit", body)
+    assert got["o2"]["stdout"] == b"3840\n65520\n61680\n4294967294\n4294967295\n"
+    src = tmp_path / "narrowbit.ll"
+    for name in ("band", "bor", "bxor", "bnot", "bor1"):
+        assert "trunc " in text_of(rllvm_ir_bin, src, "-O0", name)
+        folded = text_of(rllvm_ir_bin, src, "-O2", name)
+        assert "trunc " not in folded, name
+    # The wide not is `xor` with -1 at i32. Zero-extending that is the
+    # 32-bit mask, not an i64 -1.
+    bnot = text_of(rllvm_ir_bin, src, "-O2", "bnot")
+    assert "xor i32" in bnot
+    assert "-1" in bnot
+
+
+def test_trunc_of_a_wide_op_is_the_narrow_op(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # The low 32 bits of a wrapping op are that op at 32 bits. A logical
+    # shift of a value with bits above 32 is not: those bits move into the
+    # half the trunc keeps. The wide sum of -1 and 1 is 4294967296; the
+    # wide rotate of the high bit is 4294967297.
+    body = PRINTF + """
+define i64 @badd(i32 %x, i32 %y) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %b = zext i32 %y to i64
+  %c = add i64 %a, %b
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bmul(i32 %x, i32 %y) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %b = zext i32 %y to i64
+  %c = mul i64 %a, %b
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @bshl(i32 %x) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %c = shl i64 %a, 5
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i64 @rotl(i32 %x) noinline {
+entry:
+  %a = zext i32 %x to i64
+  %s = shl i64 %a, 1
+  %r = lshr i64 %a, 31
+  %o = or i64 %s, %r
+  %t = trunc i64 %o to i32
+  %z = zext i32 %t to i64
+  ret i64 %z
+}
+define i64 @wideshr(i64 %x) noinline {
+entry:
+  %c = lshr i64 %x, 1
+  %d = trunc i64 %c to i32
+  %e = zext i32 %d to i64
+  ret i64 %e
+}
+define i32 @main() {
+entry:
+  %a = call i64 @badd(i32 -1, i32 1)
+  %b = call i64 @badd(i32 20, i32 22)
+  %m = call i64 @bmul(i32 65536, i32 65536)
+  %s = call i64 @bshl(i32 268435456)
+  %t = call i64 @bshl(i32 1)
+  %r = call i64 @rotl(i32 -2147483648)
+  %w = call i64 @wideshr(i64 4294967296)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %b)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %m)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %s)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %t)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %w)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "narrowwrap", body)
+    assert got["o2"]["stdout"] == b"0\n42\n0\n0\n32\n1\n2147483648\n"
+    src = tmp_path / "narrowwrap.ll"
+    for name in ("badd", "bmul", "bshl", "rotl"):
+        folded = text_of(rllvm_ir_bin, src, "-O2", name)
+        assert "trunc " not in folded, name
+    assert "add i32" in text_of(rllvm_ir_bin, src, "-O2", "badd")
+    assert "shl i32" in text_of(rllvm_ir_bin, src, "-O2", "rotl")
+    assert "trunc " in text_of(rllvm_ir_bin, src, "-O2", "wideshr")
 
 
 def test_select_of_one_and_zero_is_a_zext(rllvm_bin, rllvm_ir_bin, tmp_path):
@@ -846,3 +1002,196 @@ entry:
     assert got["o2"]["stdout"] == printed(0x01020904)
     src = tmp_path / "splitload.ll"
     assert "load i32" not in text_of(rllvm_ir_bin, src, "-O2", "f")
+
+
+def movdqu_in(text: str) -> int:
+    return sum(1 for line in text.splitlines() if "movdqu" in line)
+
+
+def test_ritz_aes_state_promotes_and_is_not_reloaded(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # ritz1's `var state = aesenc(state, key)`: the call result is stored
+    # to the vector alloca and loaded back, and the next key is its own
+    # load. -O0 still has that alloca. -O2 names the previous call. The
+    # state then stays in %xmm0: two vloads for the first aesenc, one key
+    # vload for the second, and one store of the result the extract reads.
+    # The three loads from %rk are GPR copies, not movdqu.
+    body = PRINTF + """
+declare <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64>, <2 x i64>)
+define i64 @chain(ptr %rk) noinline "target-features"="+aes" {
+entry:
+  %state = alloca <2 x i64>
+  %k1 = alloca <2 x i64>
+  %k2 = alloca <2 x i64>
+  %k3 = alloca <2 x i64>
+  %p1 = getelementptr i8, ptr %rk, i64 0
+  %v1 = load <2 x i64>, ptr %p1
+  store <2 x i64> %v1, ptr %k1
+  %p2 = getelementptr i8, ptr %rk, i64 16
+  %v2 = load <2 x i64>, ptr %p2
+  store <2 x i64> %v2, ptr %k2
+  %p3 = getelementptr i8, ptr %rk, i64 32
+  %v3 = load <2 x i64>, ptr %p3
+  store <2 x i64> %v3, ptr %k3
+  %s0 = load <2 x i64>, ptr %k1
+  store <2 x i64> %s0, ptr %state
+  %a = load <2 x i64>, ptr %state
+  %b = load <2 x i64>, ptr %k2
+  %e1 = call <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64> %a, <2 x i64> %b)
+  store <2 x i64> %e1, ptr %state
+  %c = load <2 x i64>, ptr %state
+  %d = load <2 x i64>, ptr %k3
+  %e2 = call <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64> %c, <2 x i64> %d)
+  store <2 x i64> %e2, ptr %state
+  %e = load <2 x i64>, ptr %state
+  %lo = extractelement <2 x i64> %e, i64 0
+  ret i64 %lo
+}
+define i32 @main() {
+entry:
+  %buf = alloca [3 x <2 x i64>], align 16
+  %p0 = getelementptr i8, ptr %buf, i64 0
+  store <2 x i64> <i64 1, i64 2>, ptr %p0
+  %p1 = getelementptr i8, ptr %buf, i64 16
+  store <2 x i64> <i64 3, i64 4>, ptr %p1
+  %p2 = getelementptr i8, ptr %buf, i64 32
+  store <2 x i64> <i64 5, i64 6>, ptr %p2
+  %r = call i64 @chain(ptr %buf)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "vecaes", body)
+    src = tmp_path / "vecaes.ll"
+    assert "alloca <2 x i64>" in text_of(rllvm_ir_bin, src, "-O0", "chain")
+    folded = text_of(rllvm_ir_bin, src, "-O2", "chain")
+    assert "alloca " not in folded
+    assert "load <2 x i64>" not in folded.split("aesenc", 1)[1].split("aesenc", 1)[0]
+    text = objdump(got["o2"]["obj"], "chain")
+    assert text.count("aesenc") >= 2, text
+    assert movdqu_in(text) <= 4, (movdqu_in(text), text)
+
+
+def test_vector_paths_meet_in_a_phi(rllvm_bin, rllvm_ir_bin, tmp_path):
+    body = PRINTF + """
+define i64 @join(i64 %which, <2 x i64> %a, <2 x i64> %b) noinline {
+entry:
+  %s = alloca <2 x i64>
+  %c = icmp ne i64 %which, 0
+  br i1 %c, label %left, label %right
+left:
+  store <2 x i64> %a, ptr %s
+  br label %meet
+right:
+  store <2 x i64> %b, ptr %s
+  br label %meet
+meet:
+  %v = load <2 x i64>, ptr %s
+  %x = extractelement <2 x i64> %v, i64 0
+  ret i64 %x
+}
+define i32 @main() {
+entry:
+  %pa = alloca <2 x i64>
+  %pb = alloca <2 x i64>
+  store <2 x i64> <i64 10, i64 1>, ptr %pa
+  store <2 x i64> <i64 32, i64 2>, ptr %pb
+  %a = load <2 x i64>, ptr %pa
+  %b = load <2 x i64>, ptr %pb
+  %r0 = call i64 @join(i64 1, <2 x i64> %a, <2 x i64> %b)
+  %r1 = call i64 @join(i64 0, <2 x i64> %a, <2 x i64> %b)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r0)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r1)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "vecphi", body)
+    assert got["o2"]["stdout"] == printed(10) + printed(32)
+    src = tmp_path / "vecphi.ll"
+    folded = text_of(rllvm_ir_bin, src, "-O2", "join")
+    assert "alloca " not in folded
+    # The phi is what promotion builds. A later fold may turn it into a select.
+    assert "phi <2 x i64>" in folded or "select i1 %c, <2 x i64> %a, <2 x i64> %b" in folded
+
+
+def test_escaped_vector_address_stays_in_memory(rllvm_bin, rllvm_ir_bin, tmp_path):
+    body = PRINTF + """
+@g = global ptr null
+define void @clobber() noinline {
+entry:
+  %p = load ptr, ptr @g
+  store <2 x i64> <i64 99, i64 98>, ptr %p
+  ret void
+}
+define i64 @escaped() noinline {
+entry:
+  %s = alloca <2 x i64>
+  store <2 x i64> <i64 1, i64 2>, ptr %s
+  store ptr %s, ptr @g
+  call void @clobber()
+  %q = load <2 x i64>, ptr %s
+  %x = extractelement <2 x i64> %q, i64 0
+  ret i64 %x
+}
+define i32 @main() {
+entry:
+  %r = call i64 @escaped()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "vecesc", body, rewrites=False)
+    assert got["o2"]["stdout"] == printed(99)
+    src = tmp_path / "vecesc.ll"
+    assert "alloca <2 x i64>" in text_of(rllvm_ir_bin, src, "-O2", "escaped")
+
+
+def test_constant_vector_store_stays_in_memory(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # A vector constant is written at the store. Promoting it would hand the
+    # add a constant the lowerer does not load into %xmm.
+    body = PRINTF + """
+define i64 @cst() noinline {
+entry:
+  %s = alloca <2 x i64>
+  store <2 x i64> <i64 10, i64 20>, ptr %s
+  %v = load <2 x i64>, ptr %s
+  %e = extractelement <2 x i64> %v, i64 0
+  ret i64 %e
+}
+define i32 @main() {
+entry:
+  %r = call i64 @cst()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "veccst", body, rewrites=False)
+    assert got["o2"]["stdout"] == printed(10)
+    src = tmp_path / "veccst.ll"
+    assert "alloca <2 x i64>" in text_of(rllvm_ir_bin, src, "-O2", "cst")
+
+
+def test_vector_loaded_as_another_element_type_stays_in_memory(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # `<4 x i64>` and `<4 x i32>` have the same lane count and different
+    # element widths. The load reads the low 16 bytes; promoting would hand
+    # it the stored `<4 x i64>`.
+    body = PRINTF + """
+define i64 @retyped() noinline {
+entry:
+  %s = alloca <4 x i64>
+  store <4 x i64> <i64 1, i64 2, i64 3, i64 4>, ptr %s
+  %n = load <4 x i32>, ptr %s
+  %e = extractelement <4 x i32> %n, i64 0
+  %z = zext i32 %e to i64
+  ret i64 %z
+}
+define i32 @main() {
+entry:
+  %r = call i64 @retyped()
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "vecre", body, rewrites=False)
+    assert got["o2"]["stdout"] == printed(1)
+    src = tmp_path / "vecre.ll"
+    assert "alloca <4 x i64>" in text_of(rllvm_ir_bin, src, "-O2", "retyped")

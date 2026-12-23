@@ -1,7 +1,7 @@
 # opt_promote: allocas become SSA values across blocks (mem2reg). An
-# entry-block alloca of one integer, pointer or float whose every use is a
-# plain load or store of its own type is a value: each load becomes the
-# value stored on the paths that reach it, and a block where paths bringing
+# entry-block alloca of one integer, pointer, float or vector whose every
+# use is a plain load or store of its own type is a value: each load becomes
+# the value stored on the paths that reach it, and a block where paths bringing
 # different values meet gets a phi. Dominators come from Cooper, Harvey and
 # Kennedy's iteration over reverse postorder ("A Simple, Fast Dominance
 # Algorithm"); phis go on the iterated dominance frontier of the blocks that
@@ -113,8 +113,10 @@ fn promote_fn(m: @&Module, f: @Function) -> bool
     substitute(m, f, @named.replaced)
     true
 
-# The promotable allocas of `f`: entry-block scalars every use of which is
-# the pointer of a plain load or store of the alloca's own type.
+# The promotable allocas of `f`: one entry-block scalar or whole vector,
+# every use of which is the pointer of a plain load or store of that value's
+# own type. A lane address, a load of a different vector type, or a store
+# of a vector constant is not.
 fn find_candidates(m: @&Module, f: @Function) -> Promotion
     var promo = Promotion { slots: vec_new<Promoted>(), by_name: hashmap_new<StrView, i64>() }
     var all: Vec<Candidate> = vec_new<Candidate>()
@@ -122,7 +124,7 @@ fn find_candidates(m: @&Module, f: @Function) -> Promotion
     let entry: Block = m.blocks.get(f.first_block)
     for k in 0..entry.count
         let inst: Inst = m.insts.get(entry.first + k)
-        if inst.op == Opcode.Alloca and single_scalar(m, @inst)
+        if inst.op == Opcode.Alloca and whole_value(m, @inst)
             let name: StrView = sigil_name(inst.name)
             index.insert(name, all.len)
             all.push(Candidate { name: name, ty: inst.ty })
@@ -145,13 +147,15 @@ fn find_candidates(m: @&Module, f: @Function) -> Promotion
             promo.slots.push(Promoted { name: cand.name, ty: cand.ty, undef: undef })
     promo
 
-# Clear `ok` for each candidate `inst` uses other than as a plain access.
+# Clear `ok` for each candidate `inst` uses other than as a plain access,
+# and for a vector slot a constant is stored into.
 fn refuse_other_uses(m: @Module, inst: @Inst, index: @HashMap<StrView, i64>,
                      all: @Vec<Candidate>, ok: @&Vec<i64>)
     for i in 0..inst.count
         match slot_named(m, index, operand(m, inst, i))
             Some(c) =>
-                if not plain_access(m, inst, i, all.get(c).ty)
+                let ty: i64 = all.get(c).ty
+                if not plain_access(m, inst, i, ty) or constant_vector_store(m, inst, ty)
                     ok.set(c, 0)
             None => pass
 
@@ -239,8 +243,10 @@ fn emit_phis(m: @&Module, f: @Function, plan: @Plan, exits: @Vec<i64>) -> Vec<i6
         out.push(emit(m, inst_blank(Opcode.Phi, ph.name, plan.promo.slots.get(ph.slot).ty), @ops))
     out
 
-# `alloca T` or `alloca T, i64 1` of an integer, a pointer or a float.
-fn single_scalar(m: @Module, inst: @Inst) -> bool
+# `alloca T` or `alloca T, i64 1`, where T is one integer, pointer, float
+# or vector. The vector is the whole `<N x E>`. An array of values, and a
+# gep of one lane, is a different instruction and is not this alloca.
+fn whole_value(m: @Module, inst: @Inst) -> bool
     if inst.name.len == 0 or inst.count > 1
         return false
     if inst.count == 1
@@ -249,9 +255,18 @@ fn single_scalar(m: @Module, inst: @Inst) -> bool
                 if n != 1
                     return false
             None => return false
-    match scalar_kind(m, inst.ty)
-        TypeKind.Int | TypeKind.Ptr | TypeKind.Float | TypeKind.Double => true
+    match resolved_kind(m, inst.ty)
+        TypeKind.Int | TypeKind.Ptr | TypeKind.Float | TypeKind.Double | TypeKind.Vector => true
         _ => false
+
+# A store of a vector constant. The lowerer writes that constant at the
+# store; a later use of the constant itself has no %xmm load. The alloca
+# stays, and the load remains a local.
+fn constant_vector_store(m: @Module, inst: @Inst, ty: i64) -> bool
+    if inst.op != Opcode.Store or resolved_kind(m, ty) != TypeKind.Vector
+        return false
+    let v: IrValue = m.values.get(operand(m, inst, 0))
+    v.kind != ValueKind.Local and v.kind != ValueKind.Zero and v.kind != ValueKind.Undef
 
 # Operand `i` of `inst` is the pointer of a non-volatile, non-atomic load
 # or store whose type is the alloca's `ty`.
@@ -259,14 +274,14 @@ fn plain_access(m: @Module, inst: @Inst, i: i64, ty: i64) -> bool
     if inst.is_volatile or inst.is_atomic
         return false
     if inst.op == Opcode.Load
-        return i == 0 and same_scalar(m, inst.ty, ty)
+        return i == 0 and same_type(m, inst.ty, ty)
     if inst.op == Opcode.Store
         let stored: i64 = m.values.get(operand(m, inst, 0)).ty
-        return i == 1 and inst.count == 2 and same_scalar(m, stored, ty)
+        return i == 1 and inst.count == 2 and same_type(m, stored, ty)
     false
 
 # The kind of type `ty` after resolving a name; Void when it has none.
-fn scalar_kind(m: @Module, ty: i64) -> TypeKind
+fn resolved_kind(m: @Module, ty: i64) -> TypeKind
     if ty < 0 or ty >= m.types.len
         return TypeKind.Void
     let id: i64 = m.resolve(ty)
@@ -274,15 +289,20 @@ fn scalar_kind(m: @Module, ty: i64) -> TypeKind
         return TypeKind.Void
     m.types.get(id).kind
 
-# The same scalar type: an integer of the same width, a float of the same
-# precision, or any two pointers (a typed pointer's pointee is spelling).
-fn same_scalar(m: @Module, a: i64, b: i64) -> bool
-    let ka: TypeKind = scalar_kind(m, a)
-    if ka != scalar_kind(m, b)
+# The same scalar or vector type: an integer of the same width, a float of
+# the same precision, any two pointers (a typed pointer's pointee is
+# spelling), or a vector of the same length whose elements match.
+fn same_type(m: @Module, a: i64, b: i64) -> bool
+    let ka: TypeKind = resolved_kind(m, a)
+    if ka != resolved_kind(m, b)
         return false
     match ka
         TypeKind.Int => m.types.get(m.resolve(a)).width == m.types.get(m.resolve(b)).width
         TypeKind.Ptr | TypeKind.Float | TypeKind.Double => true
+        TypeKind.Vector =>
+            let ta: Type = m.types.get(m.resolve(a))
+            let tb: Type = m.types.get(m.resolve(b))
+            ta.width == tb.width and same_type(m, ta.elem, tb.elem)
         _ => false
 
 fn slot_named(m: @Module, index: @HashMap<StrView, i64>, vid: i64) -> Option<i64>

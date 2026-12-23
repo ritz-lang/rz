@@ -1,8 +1,9 @@
 """Witnesses for promoting allocas to SSA values across blocks (mem2reg).
 
 ritz0 and ritz1 keep every local in an alloca and reload it in each block
-that reads it. At -O1 and above rllvm promotes a scalar alloca whose every
-use is a plain load or store of its own type: each load becomes the value
+that reads it. At -O1 and above rllvm promotes a scalar or whole-vector
+alloca whose every use is a plain load or store of its own type: each load
+becomes the value
 stored on the paths that reach it, with a phi where paths merge. Each test
 links rllvm -O0, rllvm -O2 and clang -O2 objects and compares what they print
 (test_opt.optimize); the shape checks read the -O2 disassembly.

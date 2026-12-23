@@ -19,6 +19,7 @@ import rllvm.dwarf { emit_debug_line }
 import rllvm.inline_asm { decode_string }
 import rllvm.lower { ConstAddr, FnLower, const_address, fn_lower, int_value, symbol_of }
 import rllvm.lower_fv { float_const_bits }
+import rllvm.spill { RegStay }
 import rllvm.parse { Fail, FailKind }
 
 fn binding_of(l: Linkage) -> Binding
@@ -152,25 +153,26 @@ fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
     g.obj.set_size(name, sa.size)
     Ok(())
 
-# The values of `f` that must start in their slots. The linear scan gives a
-# value a register for its whole range, but an instruction short of scratch
+# The values of `f` that must start in their slots, and the callee-saved
+# scratch registers the prologue saves. The linear scan gives a value a
+# register for its whole range, but an instruction short of scratch
 # registers evicts one to its slot, and that store is right only where it
 # runs once after the definition (not inside a loop the value was defined
 # before). Dry runs into a scratch Gen find each evicted value and bar it,
-# until a run evicts nothing: the emitted lowering is that run.
-fn registers_that_stay(g: @Gen, m: @Module, f: Function) -> Result<Vec<i64>, Fail>
-    var barred = vec_new<i64>()
+# and each scratch register a carried word would otherwise lose. The emitted
+# lowering is the run that evicts nothing and claims nothing new.
+fn registers_that_stay(g: @Gen, m: @Module, f: Function) -> Result<RegStay, Fail>
+    var stay = RegStay.new()
     loop
         var scratch: Gen = gen_new(g.profile)
         scratch.sec = scratch.section(".text", SectionKind.Progbits, false, true)?
         var trial: FnLower = fn_lower(m, f, g.profile)
-        for i in 0..barred.len
-            trial.barred.push(barred.get(i))
+        trial.discover = true
+        trial.stay.add(@stay.barred, @stay.temps)
         trial.lower(@&scratch)?
-        if trial.evicted.len == 0
-            return Ok(barred)
-        for i in 0..trial.evicted.len
-            barred.push(trial.evicted.get(i))
+        if trial.evicted.is_empty() and trial.claimed.is_empty()
+            return Ok(stay)
+        stay.add(@trial.evicted, @trial.claimed)
 
 fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
     g.line = f.line
@@ -198,7 +200,7 @@ fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
             sym: name, sub: f.dbg, start: start, size: 0, first_row: g.dbg_rows.len, row_count: 0
         })
     var fl: FnLower = fn_lower(m, f, g.profile)
-    fl.barred = registers_that_stay(g, m, f)?
+    fl.stay = registers_that_stay(g, m, f)?
     fl.lower(g)?
     g.obj.set_binding(name, binding_of(f.linkage))
     g.obj.set_type(name, SymbolType.Func)
