@@ -55,8 +55,10 @@ struct Lexer
   indent_depth: i32        # Current depth in indent_stack
   at_line_start: i32       # 1 if at start of line, 0 otherwise
   pending_dedents: i32     # Number of DEDENT tokens to emit
-  bracket_depth: i32       # Nesting depth of (), [], {} - no NEWLINE/INDENT/DEDENT when > 0
-  # The open brackets' kinds (`(`, `[` or `{`), for the error below.
+  # Nesting depth of (), [], {} and generic parameter lists' <>: no NEWLINE,
+  # INDENT or DEDENT when > 0.
+  bracket_depth: i32
+  # The open brackets' kinds: `(`, `[`, `{` or `<`.
   bracket_kinds: [64]u8    # MAX_BRACKET_DEPTH: a deeper bracket is refused, not dropped
   # No block opens inside brackets (LARB R46a): their line
   # breaks and indentation are ignored, so a `match` there, or an `if` whose
@@ -70,6 +72,7 @@ struct Lexer
   if_depth: i32            # the bracket depth it is at
   line_indent: i32         # leading spaces of the current line
   last_kind: i32           # the last token returned
+  before_last_kind: i32    # the one before it
   # Continuation lines (LARB R46).  The line after one that
   # ends, outside brackets, in a binary operator or `as` opens and closes no
   # block, and must be indented at least as far as its statement.  A trailing
@@ -143,6 +146,7 @@ fn lexer_layout_reset(lex: *Lexer)
   lex.if_text = strview_empty()
   lex.if_depth = 0
   lex.last_kind = 0
+  lex.before_last_kind = 0
   lex.cont_line = 0
   lex.decl_line = 0
 
@@ -531,6 +535,7 @@ pub fn lexer_next(lex: *Lexer) -> Token
       lex.decl_line = 1
     if tok.kind == TOK_IMPL or tok.kind == TOK_TRAIT or tok.kind == TOK_TYPE or tok.kind == TOK_EXTERN
       lex.decl_line = 1
+  lex.before_last_kind = lex.last_kind
   lex.last_kind = tok.kind
   tok
 
@@ -857,12 +862,41 @@ fn lexer_drop_separators(tok: *Token)
   digits.push(0)
   tok.text = compile_keep(digits.as_view()).take(n)
 
+# Whether the innermost open bracket is a generic parameter list's `<`.
+fn lexer_in_angle(lex: @Lexer) -> bool
+  lex.bracket_depth > 0 and lex.bracket_kinds[lex.bracket_depth - 1] == '<'
+
+# Whether a `<` here opens a declaration's generic parameter list (`fn f<`,
+# `impl<`), or a bound's arguments inside one.  Any other `<` may compare.
+fn lexer_opens_angle(lex: @Lexer) -> bool
+  if lex.last_kind == TOK_IMPL or lexer_in_angle(lex)
+    return true
+  let decl: i32 = lex.before_last_kind
+  decl == TOK_FN or decl == TOK_STRUCT or decl == TOK_ENUM or decl == TOK_TRAIT
+
+# Whether a token of `kind` ends a name, its type arguments included.
+fn lexer_ends_name(kind: i32) -> bool
+  kind == TOK_IDENT or kind == TOK_GT or kind == TOK_SHR
+
+# Close up to `most` innermost brackets, while they are `<`.
+fn lexer_close_angles(lex: @&Lexer, most: i32)
+  for _ in 0..most
+    if not lexer_in_angle(@*lex)
+      return
+    lex.bracket_depth = lex.bracket_depth - 1
+
 # Track bracket depth for a token of `kind` at `start` (no NEWLINE / INDENT /
-# DEDENT inside brackets).  `[[` opens two, which two `]` close.  The fatal
-# error when they nest too deep, else None.
+# DEDENT inside brackets).  `[[` opens two, which two `]` close, and `>>`
+# closes two `<`.  The fatal error when they nest too deep, else None.
 fn lexer_track_bracket(lex: *Lexer, kind: i32, start: i64, line: i32, col: i32) -> Option<Token>
+  if kind == TOK_LPAREN and lexer_ends_name(lex.last_kind)
+    # No type has a `(` here: it opens the fn's parameters, and the list
+    # before it was never closed.
+    lexer_close_angles(@&*lex, lex.bracket_depth)
   var opens: i32 = 0
   if kind == TOK_LPAREN or kind == TOK_LBRACKET or kind == TOK_LBRACE
+    opens = 1
+  else if kind == TOK_LT and lexer_opens_angle(@*lex)
     opens = 1
   else if kind == TOK_LBRACKET2
     opens = 2
@@ -878,6 +912,10 @@ fn lexer_track_bracket(lex: *Lexer, kind: i32, start: i64, line: i32, col: i32) 
   if kind == TOK_RPAREN or kind == TOK_RBRACKET or kind == TOK_RBRACE
     if lex.bracket_depth > 0
       lex.bracket_depth = lex.bracket_depth - 1
+  else if kind == TOK_GT
+    lexer_close_angles(@&*lex, 1)
+  else if kind == TOK_SHR
+    lexer_close_angles(@&*lex, 2)
   None
 
 # A char literal `'\X'` / `'\xNN'` is cooked later, by expr_char; refuse a
