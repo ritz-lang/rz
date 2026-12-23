@@ -14,9 +14,9 @@
 # each of the flushes after it. A mirror's other side keeps the contract
 # whole, check naming the copies the lying side lost until the scrub writes
 # them again. A single device that lied may have lost what it acknowledged: the
-# mount names the damage it refuses the pool for, or the files are as some
-# operation left them, a lost range reading as Damaged and never as other
-# bytes.
+# pool still mounts, read-only when it lost part of a held state, its files as
+# some operation left them, a lost range reading as Damaged and never as other
+# bytes; and a rollback to the state it serves makes it writable.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprintln }
@@ -26,8 +26,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String }
 import goliath.chunk_bitmap { SpaceError }
 import goliath.pool_finding { Finding }
-import goliath.pool { PoolError }
-import goliath.pool_mount { Mounted, MountError, MountMode, pool_mount }
+import goliath.pool_mount { Mounted, MountMode, pool_mount, pool_rollback }
 import goliath.scrub { scrub_pass }
 import goliath.volume { Volume, VolumeError }
 import test.support.sim_device { SIM_UNLIMITED, SimImage }
@@ -200,36 +199,53 @@ fn cut_after(p: @Prepared, side: i64, k: i64, fault: Fault)
     holds_the_contract(devs, p, @h, side, Lost.Nothing)
 
 # The volume of the pool on `devs`: its log replayed, or read-only as the
-# state before a damaged one left it; None when the mount refuses the pool,
-# naming the damage.
-# open #6942: a lost chunk table or bitmap page of the newest state should
-# fall back to an earlier one, as a lost tree does.
+# newest whole state left it.
 [[test_helper]]
-fn mounted_after_lie(devs: Vec<SimLabels>) -> Option<Vol>
+fn mounted_after_lie(devs: Vec<SimLabels>) -> Vol
     let m: Mounted<SimLabels> = match pool_mount<SimLabels>(devs)
         Ok(found) => found
         Err(why) =>
-            match why
-                MountError.Damaged(_) => return None
-                MountError.Pool(cause) =>
-                    match cause
-                        PoolError.Table(_) => return None
-                        PoolError.Space(_) => return None
-                        _ => pass
-                _ => pass
-            let text: String = why.message()
-            eprintln("mount: {text.as_view()}")
-            assert false, "a refused mount names what is damaged"
-            return None
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "a lost flush leaves a mountable state"
+            unreachable("the assert stops the test")
     match m.mode
-        MountMode.ReadWrite => return Some(logged_volume(m.groups))
-        MountMode.ReadOnly(_) => pass
+        MountMode.ReadWrite => return logged_volume(m.groups)
+        MountMode.ReadOnly(_) => eprintln("{m.mode.message().as_view()}")
     match Volume.open(m.groups, NOW)
-        Ok(v) => Some(v)
+        Ok(v) => v
         Err(why) =>
             eprintln("read-only: {why.phrase()}")
             assert false, "a read-only pool's files open"
-            None
+            unreachable("the assert stops the test")
+
+# The pool of `v` read-write again: rolled back to the state it serves when
+# that is read-only.
+[[test_helper]]
+fn writable_again(v: Vol) -> Vol
+    var g = v.into_groups()
+    if not g.device().read_only
+        return logged_volume(g)
+    let at: u64 = match g.last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "a read-only mount serves a state"
+            0
+    match pool_rollback<SimLabels>(g.close().close(), at)
+        Ok(rolled) => logged_volume(rolled)
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the state it mounted is one to roll back to"
+            unreachable("the assert stops the test")
+
+# The operation of `h` that left the files `v` holds, a lost range of one
+# reading as damage.
+[[test_helper]]
+fn operation_held(v: @&Vol, h: @History) -> i64
+    match state_held(v, h, 0, Reads.OrDamaged)
+        Some(op) => op
+        None =>
+            assert false, "files some operation left, or damage named"
+            0
 
 # Run the script with flush `lie` of the device at `side` lying and the
 # device stopping after its write `k`, then lose what no flush kept.
@@ -251,11 +267,11 @@ fn lied_then_cut(p: @Prepared, side: i64, lie: i64, k: i64)
     if devs.len() > 1
         holds_the_contract(devs, p, @h, side, Lost.CopiesOn(side))
         return
-    var after: Vol = match mounted_after_lie(devs)
-        Some(mounted) => mounted
-        None => return
-    let held: Option<i64> = state_held(@&after, @h, 0, Reads.OrDamaged)
-    assert held.is_some(), "files some operation left, or damage named"
+    var after: Vol = mounted_after_lie(devs)
+    let before: i64 = operation_held(@&after, @h)
+    var writing: Vol = writable_again(after)
+    assert operation_held(@&writing, @h) == before, "the same files, writable"
+    succeeds(writing.commit(), "a commit after the lie")
 
 # Which cuts a test makes. The steps of an enumeration are numbered in one
 # run, its write cuts and then its lies, and a test takes those numbered

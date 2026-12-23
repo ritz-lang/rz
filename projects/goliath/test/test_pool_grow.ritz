@@ -3,6 +3,7 @@
 # and checks clean, its chunk table a run of blocks once it outgrows one.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.io { eprintln }
 import ritzlib.span { span_from_vec }
 import goliath.ref { Edge, Laddr }
 import goliath.chunk_map { ChunkMap }
@@ -16,7 +17,7 @@ import goliath.pool {
 }
 import goliath.pool_key { MachineKey }
 import goliath.pool_read { key_table_read }
-import goliath.pool_mount { PoolDevices, pool_open_sealed }
+import goliath.pool_mount { PoolDevices, Mounted, pool_mount, pool_open_sealed, pool_rollback }
 import goliath.pool_space { PoolSpace }
 import goliath.txg { Groups }
 import goliath.uberblock_ring { LabelDevice, RingScan, ring_import }
@@ -216,4 +217,84 @@ fn test_pool_relabel_writes_the_labels_where_the_grown_size_puts_them() -> i32
                         assert false, "every label verifies"
             None =>
                 assert false, "every label has a place"
+    0
+
+# The older table that opens lacks the chunk the newest state's record is in,
+# so nothing says where the record is: the state before is served, and the
+# rollback to it leaves a pool that grows again.
+[[test]]
+fn test_pool_grown_losing_its_newest_table_mounts_the_state_before_the_growth() -> i32
+    var g = opened(formatted_on(1, pool_sectors(1)))
+    write_and_commit(@&g, 2, 9000)
+    var small: Vec<SimLabels> = g.close().close()
+    let before: u64 = newest(@small).txg
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(grown(@&small[0], 4 * pool_sectors(1)))
+    var big = opened(devs)
+    write_and_commit(@&big, 3, 9000)
+    let map: ChunkMap = big.device().chunk_map()
+    let lost: Vec<SimLabels> = big.close().close()
+    let table: Laddr = Laddr { block: newest(@lost).bootstrap[0].block }
+    for c in 0..map.copies(table)
+        damage_copy(span_from_vec<SimLabels>(@lost), @map, c, table, 40)
+    var m: Mounted<SimLabels> = match pool_mount<SimLabels>(lost)
+        Ok(mounted) => mounted
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the state before the growth mounts"
+            unreachable("the assert stops the test")
+    match m.groups.last_committed()
+        Some(c) =>
+            assert c.txg == before, "the state its table places every block of"
+        None =>
+            assert false, "a committed state"
+    let data: Vec<u8> = bytes_of(9000, 3)
+    same(@contents(@&m.groups, 2), @data)
+    var rolled = match pool_rollback<SimLabels>(m.groups.close().close(), before)
+        Ok(back) => back
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the rollback writes"
+            unreachable("the assert stops the test")
+    checks_clean(rolled.device().all())
+    var again = opened(rolled.close().close())
+    assert again.space().total_blocks() == 7 * SMALL_CHUNK_BLOCKS, "grown again"
+    write_and_commit(@&again, 3, 9000)
+    same(@contents(@&again, 2), @data)
+    checks_clean(again.device().all())
+    0
+
+# With no room in the first chunk the newest table is in a chunk the older
+# one lacks: the rollback neither holds nor frees it, and still commits.
+[[test]]
+fn test_pool_grown_rollback_leaves_a_table_outside_its_chunks() -> i32
+    var g = opened(formatted_on(1, pool_sectors(1)))
+    write_and_commit(@&g, 2, 100)
+    var small: Vec<SimLabels> = g.close().close()
+    let before: u64 = newest(@small).txg
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(grown(@&small[0], 4 * pool_sectors(1)))
+    var big = opened(devs)
+    assert file_create(@&big, 3, @owner(), at(1)).is_ok(), "create"
+    var taken: Laddr = Laddr { block: 0 }
+    while taken.block < (DATA_START + SMALL_CHUNK_BLOCKS) as u64
+        taken = match big.space().alloc(1, ChunkUse.Meta)
+            Some(b) => b
+            None =>
+                assert false, "a block of a later chunk"
+                unreachable("the assert stops the test")
+    assert big.commit().is_ok(), "commit"
+    let map: ChunkMap = big.device().chunk_map()
+    let lost: Vec<SimLabels> = big.close().close()
+    let table: Laddr = Laddr { block: newest(@lost).bootstrap[0].block }
+    assert table.block >= (DATA_START + SMALL_CHUNK_BLOCKS) as u64, "past the first chunk"
+    for c in 0..map.copies(table)
+        damage_copy(span_from_vec<SimLabels>(@lost), @map, c, table, 40)
+    var rolled = match pool_rollback<SimLabels>(lost, before)
+        Ok(back) => back
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the rollback writes"
+            unreachable("the assert stops the test")
+    checks_clean(rolled.device().all())
     0

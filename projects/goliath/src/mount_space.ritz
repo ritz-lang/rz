@@ -1,0 +1,270 @@
+# mount_space: the space map a mount allocates from (docs/GOLIATH2_FORMAT.md
+# sections 3 and 8), as a state's chunk table and bitmaps left it, or built
+# from the blocks a state reaches when they are lost or a rollback leaves
+# them behind.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.label { PoolLabel }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
+import goliath.chunk { ChunkItem }
+import goliath.chunk_map { stripe_read, table_copy }
+import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
+import goliath.tree { StoreError }
+import goliath.txg { FreeRun }
+import goliath.pool { PoolError }
+import goliath.pool_space { Allocated, PoolSpace }
+import goliath.pool_key { KeyError, Sealer }
+import goliath.pool_finding { Finding }
+import goliath.pool_copies { PageCopy }
+import goliath.pool_walk { Held }
+
+# A store's error as its device's.
+pub fn device_fault(why: StoreError) -> DeviceError
+    match why
+        StoreError.OutOfRange => DeviceError.OutOfRange
+        StoreError.Io => DeviceError.Failed
+        StoreError.ReadOnly => DeviceError.Failed
+
+# Why the space map a state committed does not load.
+pub enum SpaceLoss
+    KeyRefused                  # its chunk table does not open under the machine key given
+    Damaged(Finding)            # the chunk table or a bitmap page is lost
+
+# The chunk table `uber` names, opened with `keys`, from the first of its
+# bootstrap entries that reads and opens. When none does, KeyRefused if any
+# copy refused the key, since a damaged copy fails its hash first; else the
+# first entry's fault.
+fn load_table<D: LabelDevice>(
+    devs: [D],
+    uber: @Uberblock,
+    keys: Option<@Sealer>,
+) -> Result<ChunkTable, SpaceLoss>
+    var block: Vec<u8> = vec_zeroed<u8>(uber.table_blocks() * BLOCK_SIZE)
+    let run: [u8] = block[0..block.len()]
+    var first: Option<Finding> = None
+    var refused: bool = false
+    for i in 0..uber.bootstrap_count as i64
+        let fault: Finding = match stripe_read<D>(devs, table_copy(uber, i), run)
+            Ok(_) =>
+                match chunk_table_open(run, uber.txg, keys)
+                    Ok(t) => return Ok(t)
+                    Err(why) =>
+                        refused = refused or refuses_key(@why)
+                        Finding.Table(i, why)
+            Err(why) => Finding.TableUnreadable(i, device_fault(why))
+        if first.is_none()
+            first = Some(fault)
+    if refused
+        return Err(SpaceLoss.KeyRefused)
+    Err(SpaceLoss.Damaged(first.unwrap_or(Finding.NoTable)))
+
+# True when a chunk table's tag does not verify under the key given, which
+# is what another machine key looks like.
+fn refuses_key(why: @TableError) -> bool
+    match *why
+        TableError.Key(e) =>
+            match e
+                KeyError.Refused => true
+                _ => false
+        _ => false
+
+# A chunk's bitmap and the copy, its stripe, it was loaded from.
+struct LoadedBitmap
+    bitmap: ChunkBitmap
+    from: i64
+
+# The bitmap of chunk `chunk`, `item`, its pages opened with `keys`, from the
+# first of its stripes that reads and loads; the first stripe's fault when
+# none does.
+fn load_bitmap<D: LabelDevice>(
+    devs: [D],
+    chunk: i64,
+    item: @ChunkItem,
+    chunk_blocks: i64,
+    header: [u8],
+    keys: Option<@Sealer>,
+) -> Result<LoadedBitmap, SpaceLoss>
+    var first: Option<Finding> = None
+    for s in 0..item.stripe_count as i64
+        let fault: Finding = match stripe_read<D>(devs, item.stripes[s], header)
+            Ok(_) =>
+                match ChunkBitmap.load(chunk_blocks, item, header, keys)
+                    Ok(bm) => return Ok(LoadedBitmap { bitmap: bm, from: s })
+                    Err(why) => Finding.Bitmap(s, chunk, why)
+            Err(why) => Finding.BitmapUnreadable(s, chunk, device_fault(why))
+        if first.is_none()
+            first = Some(fault)
+    let none: Finding = Finding.BitmapUnreadable(0, chunk, DeviceError.OutOfRange)
+    Err(SpaceLoss.Damaged(first.unwrap_or(none)))
+
+# Chunk `item`'s bitmap holding `runs`, its slots read from the first of
+# its stripes whose header reads and matches; the first stripe's fault
+# when none does.
+fn rebuild_bitmap<D: LabelDevice>(
+    devs: [D],
+    item: @ChunkItem,
+    chunk_blocks: i64,
+    header: [u8],
+    runs: [BlockRun],
+) -> Result<ChunkBitmap, PoolError>
+    var first: Option<PoolError> = None
+    for s in 0..item.stripe_count as i64
+        let fault: PoolError = match stripe_read<D>(devs, item.stripes[s], header)
+            Ok(_) =>
+                match ChunkBitmap.rebuild(chunk_blocks, item, header, runs)
+                    Ok(bm) => return Ok(bm)
+                    Err(why) => PoolError.Space(why)
+            Err(why) => PoolError.Io(device_fault(why))
+        if first.is_none()
+            first = Some(fault)
+    match first
+        Some(why) => Err(why)
+        None => Err(PoolError.Io(DeviceError.OutOfRange))
+
+# The space map a state committed, and the copy each chunk's bitmap was
+# loaded from.
+pub struct SpaceLoad
+    space: PoolSpace
+    from: Vec<i64>
+
+impl SpaceLoad
+    # Each bitmap page's believed block, and the copy it was loaded from.
+    pub fn pages(self: @SpaceLoad) -> Vec<PageCopy>
+        var out: Vec<PageCopy> = vec_new<PageCopy>()
+        for c in 0..self.space.bitmaps.len()
+            let start: i64 = self.space.chunk_start(c)
+            let bm: @ChunkBitmap = @self.space.bitmaps[c]
+            for p in 0..bm.page_count()
+                let at: Laddr = Laddr { block: (start + bm.loaded_block(p)) as u64 }
+                out.push(PageCopy { from: self.from[c], at: at })
+        out
+
+# The space map state `uber` committed: its chunk table and each chunk's
+# bitmap, opened with `keys`.
+pub fn load_space<D: LabelDevice>(
+    devs: [D],
+    uber: @Uberblock,
+    label: @PoolLabel,
+    keys: Option<@Sealer>,
+) -> Result<SpaceLoad, SpaceLoss>
+    let table: ChunkTable = load_table<D>(devs, uber, keys)?
+    let chunk_blocks: i64 = label.chunk_blocks as i64
+    let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
+    var header: Vec<u8> = vec_zeroed<u8>(header_len)
+    var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    var from: Vec<i64> = vec_new<i64>()
+    for c in 0..table.items.len()
+        let item: @ChunkItem = @table.items[c]
+        let page: [u8] = header[0..header_len]
+        let loaded: LoadedBitmap = load_bitmap<D>(devs, c, item, chunk_blocks, page, keys)?
+        bitmaps.push(loaded.bitmap)
+        from.push(loaded.from)
+    let space: PoolSpace = space_of(chunk_blocks, table, bitmaps, Some(table_run(uber)))
+    Ok(SpaceLoad { space: space, from: from })
+
+# The allocation state `bitmaps` give the chunks of `table`, which is at
+# `table_at`. It has no keys until the mount makes its own.
+fn space_of(
+    chunk_blocks: i64,
+    table: ChunkTable,
+    bitmaps: Vec<ChunkBitmap>,
+    table_at: Option<FreeRun>,
+) -> PoolSpace
+    PoolSpace {
+        chunk_blocks: chunk_blocks,
+        bitmaps: bitmaps,
+        table: table,
+        table_at: table_at,
+        fault: None,
+        migrating: vec_new<Laddr>(),
+        keys: None,
+        handed: Allocated.none(),
+        ahead: false,
+        taken: vec_new<FreeRun>(),
+    }
+
+# A held state's chunk table, and where it is.
+pub struct HeldTable
+    table: ChunkTable
+    run: FreeRun
+
+# The chunk table of the newest of `states` whose table opens with `keys`. A
+# chunk's stripes never change, so it places every block of the others in
+# the chunks it has. The newest table's fault when none opens; KeyRefused as
+# soon as one refuses the key.
+pub fn held_table<D: LabelDevice>(
+    set: [D],
+    states: [Uberblock],
+    keys: Option<@Sealer>,
+) -> Result<HeldTable, SpaceLoss>
+    var first: Option<Finding> = None
+    for s in 0..states.len
+        let why: SpaceLoss = match load_table<D>(set, @states[s], keys)
+            Ok(table) => return Ok(HeldTable { table: table, run: table_run(@states[s]) })
+            Err(lost) => lost
+        match why
+            SpaceLoss.KeyRefused => return Err(why)
+            SpaceLoss.Damaged(fault) => first = Some(first.unwrap_or(fault))
+    Err(SpaceLoss.Damaged(first.unwrap_or(Finding.NoTable)))
+
+# The runs of `held` in the chunk of `chunk_blocks` blocks from `start`,
+# counted from there.
+fn chunk_runs(held: @Held, start: i64, chunk_blocks: i64) -> Vec<BlockRun>
+    var runs: Vec<BlockRun> = vec_new<BlockRun>()
+    for r in 0..held.runs.len()
+        let run: BlockRun = held.runs[r]
+        if start <= run.start < start + chunk_blocks
+            runs.push(BlockRun { start: run.start - start, count: run.count })
+    runs
+
+# The space a read-only mount of a state holding `held` shows: the chunks of
+# `table` with what the state holds in use. No bitmap is read.
+pub fn frozen_space(
+    chunk_blocks: i64,
+    table: ChunkTable,
+    held: @Held,
+) -> Result<PoolSpace, PoolError>
+    var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    for c in 0..table.items.len()
+        let start: i64 = table.items[c].stripes[0].block as i64
+        let runs: Vec<BlockRun> = chunk_runs(held, start, chunk_blocks)
+        match ChunkBitmap.from_runs(chunk_blocks, runs[0..runs.len()])
+            Ok(bm) => bitmaps.push(bm)
+            Err(why) => return Err(PoolError.Space(why))
+    Ok(space_of(chunk_blocks, table, bitmaps, None))
+
+# The space a rollback to the state holding `target` commits: the chunks of
+# `table` with the blocks of that state and the runs `keep` in use. The
+# blocks of the states it abandons are free space. `keep` is the tables a
+# mount needs until the rollback commits. Each page is written at the next
+# commit, into the slot `table` does not name.
+pub fn rollback_space<D: LabelDevice>(
+    set: [D],
+    chunk_blocks: i64,
+    table: ChunkTable,
+    target: @Held,
+    keep: [FreeRun],
+) -> Result<PoolSpace, PoolError>
+    var held: Held = Held.new()
+    held.merge(target)
+    for run in keep
+        held.merge_run(run.at.block as i64, run.blocks as i64)
+    let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
+    var header: Vec<u8> = vec_zeroed<u8>(header_len)
+    var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    for c in 0..table.items.len()
+        let item: @ChunkItem = @table.items[c]
+        let runs: Vec<BlockRun> = chunk_runs(@held, item.stripes[0].block as i64, chunk_blocks)
+        let page: [u8] = header[0..header_len]
+        bitmaps.push(rebuild_bitmap<D>(set, item, chunk_blocks, page, runs[0..runs.len()])?)
+    Ok(space_of(chunk_blocks, table, bitmaps, None))
+
+# The chunk table run `uber` names.
+pub fn table_run(uber: @Uberblock) -> FreeRun
+    FreeRun { at: Laddr { block: uber.bootstrap[0].block }, blocks: uber.table_blocks() as u64 }
