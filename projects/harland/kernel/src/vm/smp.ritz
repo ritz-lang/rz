@@ -2,12 +2,12 @@
 # two runner CPUs. Each says it is ready and waits at a gate until the BSP
 # has seen both ready, so their runs overlap whatever the host's schedule;
 # then each arms its own timer and halts, round after round, through a
-# VmTimer hypercall; all the while two more CPUs, the BSP and a
-# third AP, make and free VMs and vCPUs. Each guest has to count every one
-# of its own wakes, and each churner has to free every VM it made: a timer
-# armed for the other vCPU, a host save page shared between the CPUs, a
-# slot taken twice or a slot table changed under a run shows up as a short
-# count, a refused free, a fault or a panic.
+# VmTimer hypercall; all the while the BSP, and an AP that runs neither
+# guest when one is free, make and free VMs and vCPUs. Each guest has to
+# count every one of its own wakes, and each churner has to free every VM
+# it made: a timer armed for the other vCPU, a host save page shared
+# between the CPUs, a slot taken twice or a slot table changed under a run
+# shows up as a short count, a refused free, a fault or a panic.
 #
 # The interrupt test runs a guest that spins with IF set on the AP while
 # the BSP kicks that AP, one kick at a time. Each kick has to reach the
@@ -29,13 +29,13 @@ import ritzlib.strview { StrView }
 import arch.x86_64.apcall {
     ApCall, ApCallError, AP_CALL_VM_SMP, AP_CALL_VM_CHURN, ap_call_post, ap_call_wait,
 }
-import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
+import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import io { cpu_pause }
 import klog { klog, klog_dec }
 import sync.mbox { mbox_kick, mbox_kicks_taken }
-import vm.runner { RunShare }
+import vm.runner { RunShare, runner_free_cpu }
 import vm.guest {
     GUEST_WAKES_AT, GUEST_TIMER_READY_AT, GUEST_TIMER_GO_AT, GUEST_BEAT_AT, GUEST_STOP_AT,
     GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
@@ -58,8 +58,8 @@ const CHURN_OWNER_AP: u64 = 0x4348524E00000001
 # How long the two guests may take to get ready and count all their wakes:
 # under the AP call's 10 s, since the churning AP runs until they have.
 const GUESTS_WAIT_US: u64 = 8000000
-# APs the SMP test needs: a runner CPU for each guest and the churning AP.
-const SMP_APS: i64 = 3
+# APs the SMP test needs: a runner CPU for each guest.
+const RUNNER_APS: i64 = 2
 # Kicks the BSP sends the AP while its spin guest runs, and how long each
 # may take to reach the AP's handler, generous for TCG.
 const KICKS: i64 = 16
@@ -118,19 +118,31 @@ fn wakes_now(guest: @SmpGuest) -> i64
 fn wakes_counted(guest: @SmpGuest) -> bool
     wakes_now(guest) >= ROUNDS as i64
 
-# The APs started now, other than this CPU.
-struct StartedAps
-    count: i64
-    last: Option<i32>       # the highest cpu_map index among them
+# True for a started AP other than this CPU that `isolate=` left to the
+# kernel: one a runner or the churner may use.
+fn usable_ap(cpu: i32) -> bool
+    cpu != cpu_index() and cpu_map_started(cpu) != 0 and not cpu_map_isolated(cpu)
 
-fn started_aps() -> StartedAps
-    var aps = StartedAps { count: 0, last: None }
-    for i in 0..num_cpus as i64
-        let cpu: i32 = i as i32
-        if i < MAX_CPUS as i64 and cpu != cpu_index() and cpu_map_started(cpu) != 0
-            aps.count += 1
-            aps.last = Some(cpu)
-    aps
+# The CPUs this boot may index: num_cpus, at most MAX_CPUS.
+fn cpu_count() -> i64
+    if num_cpus as i64 > MAX_CPUS as i64 then MAX_CPUS as i64 else num_cpus as i64
+
+fn usable_aps() -> i64
+    var count: i64 = 0
+    for i in 0..cpu_count()
+        if usable_ap(i as i32)
+            count += 1
+    count
+
+# The lowest usable AP that runs neither guest, or None when the runners
+# hold every one: the churning AP can't share a runner's CPU, since its
+# call holds that CPU until the guests are done and the guest there could
+# not be taken again once it left.
+fn churn_ap(runners: [2]i32) -> Option<i32>
+    var usable: [MAX_CPUS]bool = [false; MAX_CPUS]
+    for i in 0..cpu_count()
+        usable[i] = usable_ap(i as i32)
+    runner_free_cpu(cpu_index(), @usable, runners)
 
 # Wait until the churning AP has finished a round, or KICK_WAIT_US go by.
 fn churner_going() -> bool
@@ -185,19 +197,26 @@ fn entered_on(guest: @SmpGuest, k: i64) -> Result<i32, SmpError>
 # Rounds each churner made and freed while the guests ran.
 struct Churned
     bsp: i64
-    ap: i64
+    ap: Option<i64>         # None when no AP was free to churn
 
-# Start both guests on their runners, see both ready at once, send both
-# on, then churn until they have counted their wakes: this CPU's rounds.
-fn start_and_churn(a: @SmpGuest, b: @SmpGuest) -> Result<i64, SmpError>
+# Start both guests on their runners and see both ready at once, held at
+# their gates, before `deadline`: the CPUs they entered on, which differ.
+fn start_ready(a: @SmpGuest, b: @SmpGuest, deadline: u64) -> Result<[2]i32, SmpError>
     let vcpus: [2]i64 = [a.vcpu, b.vcpu]
     for k in 0..2
         match runner_start(vcpus[k])
             Ok(_) => pass
             Err(e) => return Err(SmpError.Run("start", e as i64))
-    let deadline: u64 = deadline_after_us(GUESTS_WAIT_US)
     if not both_ready(a, b, deadline)
         return Err(SmpError.NoOverlap)
+    let runners: [2]i32 = [entered_on(a, 0)?, entered_on(b, 1)?]
+    if runners[0] == runners[1]
+        return Err(SmpError.SameCpu(runners[0]))
+    Ok(runners)
+
+# Send both ready guests on, then churn until they have counted their
+# wakes: this CPU's rounds.
+fn go_and_churn(a: @SmpGuest, b: @SmpGuest, deadline: u64) -> Result<i64, SmpError>
     atomic_store(a.word(GUEST_TIMER_GO_AT), 1)
     atomic_store(b.word(GUEST_TIMER_GO_AT), 1)
     churn_while(a, b, deadline)
@@ -211,36 +230,41 @@ fn churner_answer(answered: Result<(), ApCallError>) -> Result<(), SmpError>
                 ApCallError.NoAnswer => Err(SmpError.ApCall)
                 ApCallError.Failed => Err(g_churn_error.unwrap_or(SmpError.ApCall))
 
-# Start both guests on their runners and churn on this CPU and on AP
-# `churner` until both have counted every wake; each guest ran on its own
-# CPU and took all its wakes.
-fn run_both(a: @SmpGuest, b: @SmpGuest, churner: i32) -> Result<Churned, SmpError>
+# Churn on this CPU and on AP `churner` while the ready guests take their
+# wakes.
+fn churn_beside(
+    a: @SmpGuest, b: @SmpGuest, churner: i32, deadline: u64,
+) -> Result<Churned, SmpError>
     atomic_store(@g_churn_rounds, 0)
     atomic_store(@g_churn_stop, 0)
     g_churn_error = None
     let call: ApCall = ap_call_post(churner, AP_CALL_VM_CHURN)
     var ran: Result<i64, SmpError> = Err(SmpError.NotChurned)
     if churner_going()
-        ran = start_and_churn(a, b)
+        ran = go_and_churn(a, b, deadline)
     atomic_store(@g_churn_stop, 1)
     let answered: Result<(), ApCallError> = ap_call_wait(call)
     let bsp_rounds: i64 = ran?
     churner_answer(answered)?
+    Ok(Churned { bsp: bsp_rounds, ap: Some(atomic_load(@g_churn_rounds)) })
+
+# Start both guests on their runners and churn on this CPU, and on an AP
+# that runs neither when one is free, until both have counted every wake;
+# each guest ran on its own CPU and took all its wakes.
+fn run_both(a: @SmpGuest, b: @SmpGuest) -> Result<Churned, SmpError>
+    let deadline: u64 = deadline_after_us(GUESTS_WAIT_US)
+    let runners: [2]i32 = start_ready(a, b, deadline)?
+    let churned: Churned = match churn_ap(runners)
+        Some(churner) => churn_beside(a, b, churner, deadline)?
+        None => Churned { bsp: go_and_churn(a, b, deadline)?, ap: None }
     halted(a, "vcpu a")?
     halted(b, "vcpu b")?
-    let ca: i32 = entered_on(a, 0)?
-    let cb: i32 = entered_on(b, 1)?
-    if ca == cb
-        return Err(SmpError.SameCpu(ca))
-    Ok(Churned { bsp: bsp_rounds, ap: atomic_load(@g_churn_rounds) })
+    Ok(churned)
 
 fn smp_test() -> Result<Churned, SmpError>
-    let aps: StartedAps = started_aps()
-    if aps.count < SMP_APS
-        return Err(SmpError.FewAps(aps.count))
-    let churner: i32 = match aps.last
-        Some(cpu) => cpu
-        None => return Err(SmpError.NoAp)
+    let aps: i64 = usable_aps()
+    if aps < RUNNER_APS
+        return Err(SmpError.FewAps(aps))
     let a: SmpGuest = make_guest(USER_AP, GuestKind.Timer)?
     # Ordinal 1, so its runner is the next CPU after a's (vm/runner.ritz).
     let b: SmpGuest = match make_guest_nth(USER_BSP, GuestKind.Timer, 1)
@@ -248,7 +272,7 @@ fn smp_test() -> Result<Churned, SmpError>
         Err(e) =>
             a.end()
             return Err(e)
-    let done: Result<Churned, SmpError> = run_both(@a, @b, churner)
+    let done: Result<Churned, SmpError> = run_both(@a, @b)
     b.end()
     a.end()
     done
@@ -314,9 +338,18 @@ fn intr_test() -> Result<(), SmpError>
     guest.end()
     done
 
+# True when this machine has the usable APs vm_smp_boot_test's runners
+# need; else logs how many it has.
+pub fn vm_smp_fits() -> bool
+    let aps: i64 = usable_aps()
+    if aps >= RUNNER_APS
+        return true
+    SmpError.FewAps(aps).report()
+    false
+
 # Two SVM guests on two runner CPUs at once, each taking all ROUNDS of its
-# own timer, while the BSP and a third AP make and free VMs. Needs SVM and
-# three started APs.
+# own timer, while the BSP, and a third AP when one is free, make and free
+# VMs. Needs SVM and two usable APs.
 pub fn vm_smp_boot_test() -> bool
     match smp_test()
         Ok(churned) =>
@@ -324,8 +357,11 @@ pub fn vm_smp_boot_test() -> bool
             klog_dec(ROUNDS as i64)
             klog(" of their own timers while the BSP made and freed ")
             klog_dec(churned.bsp)
-            klog(" VMs and an AP ")
-            klog_dec(churned.ap)
+            match churned.ap
+                Some(rounds) =>
+                    klog(" VMs and an AP ")
+                    klog_dec(rounds)
+                None => klog(" VMs, with no AP free to churn beside it")
             klog("\n")
             true
         Err(e) =>
