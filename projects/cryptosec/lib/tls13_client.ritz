@@ -36,6 +36,7 @@
 # - tls_client_handshake_step() processes data incrementally
 # - Returns status indicating need for more input, output ready, or completion
 
+import ritzlib.option { Option }
 import ritzlib.sys
 import ritzlib.timer { CLOCK_REALTIME, clock_gettime }
 
@@ -52,6 +53,7 @@ import x509
 import x509_verify
 import ca_store
 import rsa
+import tls13_connection
 import tls13_kdf
 import tls13_record
 import tls13_handshake
@@ -61,8 +63,8 @@ import ritzlib.span
 # Constants
 # ============================================================================
 
-# Connection states
-pub const TLS_STATE_INIT: i32 = 0
+# Connection states, between tls13_connection's TLS_STATE_INIT and
+# TLS_STATE_ERROR
 pub const TLS_STATE_CLIENT_HELLO_SENT: i32 = 1
 pub const TLS_STATE_SERVER_HELLO_RECEIVED: i32 = 2
 pub const TLS_STATE_ENCRYPTED_EXTENSIONS_RECEIVED: i32 = 3
@@ -72,7 +74,6 @@ pub const TLS_STATE_FINISHED_RECEIVED: i32 = 6
 pub const TLS_STATE_CONNECTED: i32 = 7
 pub const TLS_STATE_CLOSING: i32 = 8
 pub const TLS_STATE_CLOSED: i32 = 9
-pub const TLS_STATE_ERROR: i32 = -1
 
 # Handshake step results (TLS_RESULT_*) and error codes (TLS_ERR_*) live in
 # tls13_record, shared with valet's server so the two can be linked together.
@@ -81,7 +82,7 @@ pub const TLS_STATE_ERROR: i32 = -1
 pub const TLS_READ_CLOSED: i64 = -2
 
 # Why server certificate verification failed. Meaningful once
-# tls_client_error is TLS_ERR_CERTIFICATE_INVALID: it says which check
+# conn.last_error is TLS_ERR_CERTIFICATE_INVALID: it says which check
 # refused the chain, so a caller can report expired, mismatched or untrusted
 # as the distinct failures they are.
 pub enum TlsVerifyFailure
@@ -94,7 +95,6 @@ pub enum TlsVerifyFailure
 # Maximum sizes
 const MAX_RECORD_SIZE: i64 = 16384          # TLSPlaintext.fragment, 2^14
 const MAX_CIPHERTEXT_SIZE: i64 = 16640      # TLSCiphertext.fragment, 2^14 + 256
-const RECV_BUF_SIZE: i64 = 16645            # one whole record, header included
 const MAX_HANDSHAKE_SIZE: i64 = 65536       # reassembled handshake bytes
 
 # ============================================================================
@@ -191,9 +191,8 @@ pub fn tls_config_set_insecure_skip_verify(cfg: *TlsConfig)
 # ============================================================================
 
 pub struct TlsClient
-    # Connection state
-    state: i32
-    last_error: i32
+    # State, keys and received bytes, as valet's server keeps them
+    conn: TlsConnection
     verify_failure: TlsVerifyFailure
 
     # Configuration
@@ -211,15 +210,6 @@ pub struct TlsClient
     # Selected cipher suite
     cipher_suite: u16
 
-    # Record layer state
-    read_state: TlsRecordState
-    write_state: TlsRecordState
-
-    # Received bytes not yet consumed: at most one whole record.
-    recv_buf: [16645]u8
-    recv_len: i64
-    recv_expected: i64  # unused
-
     # Decrypted handshake bytes not yet consumed: a message may span records
     # and a record may hold several messages.
     hs_buf: [65536]u8
@@ -236,16 +226,10 @@ pub struct TlsClient
     server_pubkey: X509PublicKey
 
     # Flags
-    handshake_complete: i32
     encrypted_handshake: i32  # 1 after ServerHello, messages are encrypted
     ccs_received: i32         # 1 once the middlebox-compat CCS was dropped
     hrr_received: i32         # 1 once a HelloRetryRequest was answered
     hrr_cipher_suite: u16     # the suite it selected
-
-    # After the handshake
-    key_update_pending: i32   # 1: send KeyUpdate before the next data record
-    peer_closed: i32          # 1 once the server's close_notify arrived
-    peer_alert: i32           # description of the last alert received
 
     # 1 once our fatal alert was handed out, or when there is none to send.
     alert_done: i32
@@ -260,11 +244,12 @@ pub struct TlsClient
 pub fn tls_client_init(client: *TlsClient, config: *TlsConfig) -> i32
     # Zero everything
     span_from_ptr<TlsClient>(client, 1).zero()
+    client.conn.reset()
 
     # A refused hostname fails closed: never handshake without
     # the name the caller asked for.
     if config.hostname_refused != 0
-        client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
         client.alert_done = 1  # nobody to tell: nothing was sent
         return -1
 
@@ -285,7 +270,7 @@ pub fn tls_client_init(client: *TlsClient, config: *TlsConfig) -> i32
     # Set hostname from config
     if config.hostname_len > 0
         if client_hello_set_hostname(@client.client_hello, @config.hostname[0], config.hostname_len) != 0
-            client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+            client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
             client.alert_done = 1
             return -1
 
@@ -296,7 +281,6 @@ pub fn tls_client_init(client: *TlsClient, config: *TlsConfig) -> i32
         i += 1
     client.client_hello.num_cipher_suites = config.num_cipher_suites
 
-    client.state = TLS_STATE_INIT
     return 0
 
 # Free client resources
@@ -317,15 +301,15 @@ pub fn tls_client_free(client: *TlsClient)
 # Start the handshake by generating ClientHello
 # Returns bytes written to out, or negative on error
 pub fn tls_client_start(client: *TlsClient, out: *u8, out_cap: i64) -> i64
-    if client.state != TLS_STATE_INIT
-        client.last_error = TLS_ERR_INVALID_STATE
+    if client.conn.state != TLS_STATE_INIT
+        client.conn.last_error = TLS_ERR_INVALID_STATE
         return -1
 
     let len: i64 = client_write_hello(client, out, out_cap)
     if len < 0
         return -1
 
-    client.state = TLS_STATE_CLIENT_HELLO_SENT
+    client.conn.state = TLS_STATE_CLIENT_HELLO_SENT
     return len
 
 # Serialize client_hello into a record in `out` and add it to the transcript.
@@ -334,13 +318,13 @@ fn client_write_hello(client: *TlsClient, out: *u8, out_cap: i64) -> i64
     # Serialize ClientHello
     let ch_len: i64 = client_hello_serialize(@client.client_hello, @client.send_buf[0], 4096)
     if ch_len < 0
-        client.last_error = TLS_ERR_PARSE_ERROR
+        client.conn.last_error = TLS_ERR_PARSE_ERROR
         return -1
 
     # Wrap in TLS record header
     # ContentType (1) + Version (2) + Length (2) + data
     if out_cap < ch_len + 5
-        client.last_error = TLS_ERR_BUFFER_TOO_SMALL
+        client.conn.last_error = TLS_ERR_BUFFER_TOO_SMALL
         return -1
 
     # Update transcript with ClientHello
@@ -372,59 +356,49 @@ fn client_write_hello(client: *TlsClient, out: *u8, out_cap: i64) -> i64
 pub fn tls_client_process(client: *TlsClient, data: *u8, data_len: i64, out: *u8, out_cap: i64, out_len: *i64) -> i32
     *out_len = 0
 
-    if client.state == TLS_STATE_ERROR
+    if client.conn.state == TLS_STATE_ERROR
         return TLS_RESULT_ERROR
 
-    if client.state == TLS_STATE_CONNECTED
+    if client.conn.state == TLS_STATE_CONNECTED
         return TLS_RESULT_COMPLETE
 
     # Feed the input through recv_buf, which holds one record at a time.
     var off: i64 = 0
     loop
         if off < data_len
-            var take: i64 = data_len - off
-            let room: i64 = RECV_BUF_SIZE - client.recv_len
-            if take > room
-                take = room
-            if take > 0
-                mem_copy(@client.recv_buf[client.recv_len], data + off, take as u64)
-                client.recv_len = client.recv_len + take
-                off = off + take
+            off += client.conn.receive(span_from_ptr<u8>(data + off, data_len - off))
         let r: i32 = client_step(client, out, out_cap, out_len)
         # Only a change_cipher_spec can follow a HelloRetryRequest until the
         # server has our second ClientHello: more input than recv_buf took is
         # not that, and returning output here would lose it.
-        if r == TLS_RESULT_HAVE_OUTPUT && client.state == TLS_STATE_CLIENT_HELLO_SENT && off < data_len
+        if r == TLS_RESULT_HAVE_OUTPUT && client.conn.state == TLS_STATE_CLIENT_HELLO_SENT && off < data_len
             *out_len = 0
-            return client_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
         if r != TLS_RESULT_NEED_INPUT
             return r
         if off >= data_len
             return TLS_RESULT_NEED_INPUT
-        if client.recv_len >= RECV_BUF_SIZE
+        if client.conn.recv_len >= TLS_RECV_BUF_LEN
             # Cannot happen: a full buffer always holds a whole record.
-            client.last_error = TLS_ERR_BUFFER_TOO_SMALL
-            client.state = TLS_STATE_ERROR
-            return TLS_RESULT_ERROR
+            return client.conn.fail(TLS_ERR_BUFFER_TOO_SMALL)
 
 # 1 if recv_buf starts with a whole record, 0 if more input is needed, -1 if
 # the record header announces more than TLS 1.3 allows (client is failed).
 fn client_record_ready(client: *TlsClient) -> i32
-    if client.recv_len < 5
+    if client.conn.recv_len < 5
         return 0
-    let record_len: i64 = ((client.recv_buf[3] as i64) << 8) | (client.recv_buf[4] as i64)
+    let record_len: i64 = ((client.conn.recv_buf[3] as i64) << 8) | (client.conn.recv_buf[4] as i64)
     if record_len > MAX_CIPHERTEXT_SIZE
-        client.last_error = TLS_ERR_RECORD_OVERFLOW
-        client.state = TLS_STATE_ERROR
+        client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
         return -1
-    if client.recv_len < 5 + record_len
+    if client.conn.recv_len < 5 + record_len
         return 0
     return 1
 
 # Process every whole record in recv_buf, one at a time.
 fn client_step(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -> i32
     loop
-        if client.state == TLS_STATE_FINISHED_RECEIVED
+        if client.conn.state == TLS_STATE_FINISHED_RECEIVED
             return finish_handshake(client, out, out_cap, out_len)
         let ready: i32 = client_record_ready(client)
         if ready < 0
@@ -432,16 +406,14 @@ fn client_step(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -> i32
         if ready == 0
             return TLS_RESULT_NEED_INPUT
         var r: i32 = TLS_RESULT_ERROR
-        if client.recv_buf[0] == TLS_CONTENT_CHANGE_CIPHER_SPEC
+        if client.conn.recv_buf[0] == TLS_CONTENT_CHANGE_CIPHER_SPEC
             r = process_change_cipher_spec(client)
-        else if client.state == TLS_STATE_CLIENT_HELLO_SENT
+        else if client.conn.state == TLS_STATE_CLIENT_HELLO_SENT
             r = process_server_hello(client, out, out_cap, out_len)
-        else if client.state >= TLS_STATE_SERVER_HELLO_RECEIVED && client.state <= TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
+        else if client.conn.state >= TLS_STATE_SERVER_HELLO_RECEIVED && client.conn.state <= TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
             r = process_encrypted_handshake(client, out, out_cap, out_len)
         else
-            client.last_error = TLS_ERR_INVALID_STATE
-            client.state = TLS_STATE_ERROR
-            return TLS_RESULT_ERROR
+            return client.conn.fail(TLS_ERR_INVALID_STATE)
         if r != TLS_RESULT_NEED_INPUT
             return r
 
@@ -457,21 +429,19 @@ fn client_step(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -> i32
 # interleaved with other record types, 5.1).
 # recv_buf holds the whole record (client_record_ready).
 fn process_change_cipher_spec(client: *TlsClient) -> i32
-    let record_len: i64 = ((client.recv_buf[3] as i64) << 8) | (client.recv_buf[4] as i64)
+    let record_len: i64 = ((client.conn.recv_buf[3] as i64) << 8) | (client.conn.recv_buf[4] as i64)
     var ok: i32 = 1
-    if client.state < TLS_STATE_SERVER_HELLO_RECEIVED || client.state > TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
-        if client.state != TLS_STATE_CLIENT_HELLO_SENT || client.hrr_received == 0
+    if client.conn.state < TLS_STATE_SERVER_HELLO_RECEIVED || client.conn.state > TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
+        if client.conn.state != TLS_STATE_CLIENT_HELLO_SENT || client.hrr_received == 0
             ok = 0
     if client.ccs_received != 0 || client.hs_len != 0
         ok = 0
-    if record_len != 1 || client.recv_buf[5] != 0x01
+    if record_len != 1 || client.conn.recv_buf[5] != 0x01
         ok = 0
     if ok == 0
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
     client.ccs_received = 1
-    client_shift_recv_buf(client, 6)
+    client.conn.consume(6)
     return TLS_RESULT_NEED_INPUT
 
 # ============================================================================
@@ -480,71 +450,63 @@ fn process_change_cipher_spec(client: *TlsClient) -> i32
 
 fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -> i32
     # Need at least TLS record header (5 bytes)
-    if client.recv_len < 5
+    if client.conn.recv_len < 5
         return TLS_RESULT_NEED_INPUT
 
     # Parse TLS record header
-    let content_type: u8 = client.recv_buf[0]
-    let record_len: i64 = ((client.recv_buf[3] as i64) << 8) | (client.recv_buf[4] as i64)
+    let content_type: u8 = client.conn.recv_buf[0]
+    let record_len: i64 = ((client.conn.recv_buf[3] as i64) << 8) | (client.conn.recv_buf[4] as i64)
 
     # Check we have complete record
-    if client.recv_len < 5 + record_len
+    if client.conn.recv_len < 5 + record_len
         return TLS_RESULT_NEED_INPUT
 
     # Expect Handshake content type
     if content_type != 22
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # Parse handshake header
     var hdr: HandshakeHeader
-    if handshake_header_parse(@client.recv_buf[5], record_len, @hdr) != 0
-        client.last_error = TLS_ERR_PARSE_ERROR
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+    if handshake_header_parse(@client.conn.recv_buf[5], record_len, @hdr) != 0
+        return client.conn.fail(TLS_ERR_PARSE_ERROR)
 
     if hdr.msg_type != HS_SERVER_HELLO
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # A HelloRetryRequest wants another key share or a cookie, not keys.
-    if server_hello_is_retry_request(@client.recv_buf[9], hdr.length) == 1
+    if server_hello_is_retry_request(@client.conn.recv_buf[9], hdr.length) == 1
         return process_hello_retry_request(client, hdr.length, record_len, out, out_cap, out_len)
 
     # Parse ServerHello
-    let sh_result: i32 = server_hello_parse(@client.recv_buf[9], hdr.length, @client.server_hello)
+    let sh_result: i32 = server_hello_parse(@client.conn.recv_buf[9], hdr.length, @client.server_hello)
     if sh_result == SERVER_HELLO_ERR_VERSION
         # No supported_versions: the server chose TLS 1.2 or older, which we
         # do not speak (protocol_version). One naming a version we did not
         # offer is illegal_parameter (RFC 8446 4.2.1).
         if client.server_hello.negotiated_version == 0
-            return client_fail(client, TLS_ERR_VERSION_MISMATCH)
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+            return client.conn.fail(TLS_ERR_VERSION_MISMATCH)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
     if sh_result == SERVER_HELLO_ERR_NO_KEY_SHARE
-        return client_fail(client, TLS_ERR_NO_KEY_SHARE)
+        return client.conn.fail(TLS_ERR_NO_KEY_SHARE)
     if sh_result != 0
-        return client_fail(client, TLS_ERR_PARSE_ERROR)
+        return client.conn.fail(TLS_ERR_PARSE_ERROR)
 
     # Only a share for the group we offered can be answered. This also holds
     # the second ServerHello to the group its HelloRetryRequest selected.
     if client.server_hello.key_share_group != client.client_hello.key_share_group
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     # Every ServerHello echoes our legacy_session_id (RFC 8446 4.1.3).
     if client_session_id_echoed(client, @client.server_hello.session_id[0], client.server_hello.session_id_len) != 1
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     # The second ServerHello must match its HelloRetryRequest (RFC 8446 4.1.4).
     if client.hrr_received != 0 && client.server_hello.cipher_suite != client.hrr_cipher_suite
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     # The record layer only does AES-128-GCM; keys below are derived for it.
     if client.server_hello.cipher_suite != TLS_AES_128_GCM_SHA256
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # Store cipher suite
     client.cipher_suite = client.server_hello.cipher_suite
@@ -552,7 +514,7 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
     # Compute shared secret
     if client.client_hello.key_share_group == GROUP_SECP256R1
         if p256_ecdh(@client.shared_secret[0], @client.client_hello.p256_private[0], @client.server_hello.p256_public[0]) != 0
-            return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+            return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
     else
         # A small-order server share gives the all-zero secret (RFC 7748 §6.1).
         let x_secret = X25519Secret.from_bytes(client.client_hello.x25519_private)
@@ -563,11 +525,11 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
                 mem_copy(@client.shared_secret[0], @shared_bytes[0], 32)
                 let bytes_view: [u8] = @shared_bytes
                 bytes_view.secure_zero()
-            Err(_) => return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+            Err(_) => return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     # Update transcript with full ServerHello (including handshake header)
     let sh_total: i64 = 4 + hdr.length
-    transcript_update(@client.transcript, @client.recv_buf[5], sh_total)
+    transcript_update(@client.transcript, @client.conn.recv_buf[5], sh_total)
 
     # Derive handshake keys
     var th_out: [32]u8
@@ -576,24 +538,24 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
     # Fixed lengths, so these cannot refuse today; fail closed if they do.
     match tls13_key_schedule_derive_handshake(@&client.key_schedule, @client.shared_secret, @th_out)
         Ok(_) => pass
-        Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE)
     match tls13_key_schedule_derive_handshake_keys(@&client.key_schedule, 16, 12)  # AES-128-GCM
         Ok(_) => pass
-        Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE)
 
     # Set up record layer for encrypted handshake
-    tls_record_state_init(@client.read_state)
-    tls_record_state_set_keys(@client.read_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
+    tls_record_state_init(@client.conn.read_state)
+    tls_record_state_set_keys(@client.conn.read_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
 
-    tls_record_state_init(@client.write_state)
-    tls_record_state_set_keys(@client.write_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
+    tls_record_state_init(@client.conn.write_state)
+    tls_record_state_set_keys(@client.conn.write_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
 
     # Consume processed record
     let consumed: i64 = 5 + record_len
-    client_shift_recv_buf(client, consumed)
+    client.conn.consume(consumed)
 
     client.encrypted_handshake = 1
-    client.state = TLS_STATE_SERVER_HELLO_RECEIVED
+    client.conn.state = TLS_STATE_SERVER_HELLO_RECEIVED
 
     # client_step goes on to any further records.
     return TLS_RESULT_NEED_INPUT
@@ -601,12 +563,6 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
 # ============================================================================
 # Process HelloRetryRequest
 # ============================================================================
-
-# Fail the handshake with `err`.
-fn client_fail(client: *TlsClient, err: i32) -> i32
-    client.last_error = err
-    client.state = TLS_STATE_ERROR
-    return TLS_RESULT_ERROR
 
 # 1 if `sid` is the session id our ClientHello sent, else 0.
 fn client_session_id_echoed(client: *TlsClient, sid: *u8, sid_len: u8) -> i32
@@ -621,35 +577,35 @@ fn process_hello_retry_request(client: *TlsClient, len: i64, record_len: i64, ou
     # One per connection, and nothing but the HRR in its record: what follows
     # one is meant for a hello we have not sent yet.
     if client.hrr_received != 0 || 4 + len != record_len
-        return client_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     var hrr: HelloRetryRequest
-    if hello_retry_request_parse(@client.recv_buf[9], len, @hrr) != 0
-        return client_fail(client, TLS_ERR_PARSE_ERROR)
+    if hello_retry_request_parse(@client.conn.recv_buf[9], len, @hrr) != 0
+        return client.conn.fail(TLS_ERR_PARSE_ERROR)
     if client_session_id_echoed(client, @hrr.session_id[0], hrr.session_id_len) != 1
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     # The one suite we offer, as for a ServerHello. The transcript hash is
     # SHA-256 only, so this is also what makes message_hash below correct.
     if hrr.cipher_suite != TLS_AES_128_GCM_SHA256
-        return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
 
     if client_hello_apply_retry(@client.client_hello, @hrr) != 0
-        return client_fail(client, TLS_ERR_HELLO_RETRY_REQUEST)
+        return client.conn.fail(TLS_ERR_HELLO_RETRY_REQUEST)
 
     transcript_restart_for_retry(@client.transcript)
-    transcript_update(@client.transcript, @client.recv_buf[5], 4 + len)
+    transcript_update(@client.transcript, @client.conn.recv_buf[5], 4 + len)
 
     client.hrr_received = 1
     client.hrr_cipher_suite = hrr.cipher_suite
 
     let hello_len: i64 = client_write_hello(client, out, out_cap)
     if hello_len < 0
-        client.state = TLS_STATE_ERROR
+        client.conn.state = TLS_STATE_ERROR
         return TLS_RESULT_ERROR
     *out_len = hello_len
 
-    client_shift_recv_buf(client, 5 + record_len)
+    client.conn.consume(5 + record_len)
     return TLS_RESULT_HAVE_OUTPUT
 
 # ============================================================================
@@ -658,49 +614,39 @@ fn process_hello_retry_request(client: *TlsClient, len: i64, record_len: i64, ou
 
 fn process_encrypted_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -> i32
     # Need at least TLS record header
-    if client.recv_len < 5
+    if client.conn.recv_len < 5
         return TLS_RESULT_NEED_INPUT
 
     # Parse TLS record header
-    let content_type: u8 = client.recv_buf[0]
-    let record_len: i64 = ((client.recv_buf[3] as i64) << 8) | (client.recv_buf[4] as i64)
+    let content_type: u8 = client.conn.recv_buf[0]
+    let record_len: i64 = ((client.conn.recv_buf[3] as i64) << 8) | (client.conn.recv_buf[4] as i64)
 
     # Check we have complete record
-    if client.recv_len < 5 + record_len
+    if client.conn.recv_len < 5 + record_len
         return TLS_RESULT_NEED_INPUT
 
     # Should be Application Data (encrypted handshake)
     if content_type != 23
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # Decrypt record. Its 5-byte header is the AEAD's additional data.
     var plaintext: [16640]u8
     var inner_type: u8 = 0
-    let decrypt_result: i32 = tls_record_state_server_decrypt(@client.read_state, @client.recv_buf[0], (5 + record_len) as i32, @plaintext[0], 16640, @inner_type)
+    let decrypt_result: i32 = tls_record_state_server_decrypt(@client.conn.read_state, @client.conn.recv_buf[0], (5 + record_len) as i32, @plaintext[0], 16640, @inner_type)
     if decrypt_result < 0
-        client.last_error = TLS_ERR_DECRYPT_FAILED
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_DECRYPT_FAILED)
     let plaintext_len: i64 = decrypt_result as i64
-    client_shift_recv_buf(client, 5 + record_len)
+    client.conn.consume(5 + record_len)
 
     if plaintext_len > MAX_RECORD_SIZE
-        client.last_error = TLS_ERR_RECORD_OVERFLOW
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
 
     # Expect (non-empty) handshake content
     if inner_type != 22 || plaintext_len == 0
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     if client.hs_len + plaintext_len > MAX_HANDSHAKE_SIZE
-        client.last_error = TLS_ERR_RECORD_OVERFLOW
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
     mem_copy(@client.hs_buf[client.hs_len], @plaintext[0], plaintext_len as u64)
     client.hs_len = client.hs_len + plaintext_len
 
@@ -710,39 +656,29 @@ fn process_encrypted_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_l
         let msg_type: u8 = client.hs_buf[pos]
         let body_len: i64 = ((client.hs_buf[pos + 1] as i64) << 16) | ((client.hs_buf[pos + 2] as i64) << 8) | (client.hs_buf[pos + 3] as i64)
         if 4 + body_len > MAX_HANDSHAKE_SIZE
-            client.last_error = TLS_ERR_RECORD_OVERFLOW
-            client.state = TLS_STATE_ERROR
-            return TLS_RESULT_ERROR
+            return client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
         if pos + 4 + body_len > client.hs_len
             break  # the rest arrives in later records
 
         if process_handshake_message(client, msg_type, @client.hs_buf[pos + 4], body_len) != 0
-            client.state = TLS_STATE_ERROR
             return TLS_RESULT_ERROR
 
         # Update transcript with handshake message
         transcript_update(@client.transcript, @client.hs_buf[pos], 4 + body_len)
         pos = pos + 4 + body_len
 
-        if client.state == TLS_STATE_FINISHED_RECEIVED
+        if client.conn.state == TLS_STATE_FINISHED_RECEIVED
             break
 
     client_shift_hs_buf(client, pos)
 
     # The keys change after the server's Finished: nothing may follow it in
     # the same record (RFC 8446 5.1).
-    if client.state == TLS_STATE_FINISHED_RECEIVED && client.hs_len != 0
-        client.last_error = TLS_ERR_UNEXPECTED_MESSAGE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+    if client.conn.state == TLS_STATE_FINISHED_RECEIVED && client.hs_len != 0
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # client_step sends our Finished, or goes on to the next record.
     return TLS_RESULT_NEED_INPUT
-
-# Fail with `err`; the caller moves the client to TLS_STATE_ERROR.
-fn hs_fail(client: *TlsClient, err: i32) -> i32
-    client.last_error = err
-    return -1
 
 # Current Unix time for certificate validity: the configured verify_time,
 # else the system clock. <= 0 if unavailable (the caller then refuses).
@@ -836,36 +772,36 @@ fn verify_server_certificate(client: *TlsClient, leaf: *X509Certificate) -> i32
 # -> Finished; anything else (including skipping Certificate) is an error.
 fn process_handshake_message(client: *TlsClient, msg_type: u8, data: *u8, len: i64) -> i32
     if msg_type == HS_ENCRYPTED_EXTENSIONS
-        if client.state != TLS_STATE_SERVER_HELLO_RECEIVED
-            return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        if client.conn.state != TLS_STATE_SERVER_HELLO_RECEIVED
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
         var ee: EncryptedExtensions
         if encrypted_extensions_parse(data, len, @ee) != 0
-            return hs_fail(client, TLS_ERR_PARSE_ERROR)
-        client.state = TLS_STATE_ENCRYPTED_EXTENSIONS_RECEIVED
+            return client.conn.fail(TLS_ERR_PARSE_ERROR)
+        client.conn.state = TLS_STATE_ENCRYPTED_EXTENSIONS_RECEIVED
         return 0
 
     if msg_type == HS_CERTIFICATE
-        if client.state != TLS_STATE_ENCRYPTED_EXTENSIONS_RECEIVED
-            return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        if client.conn.state != TLS_STATE_ENCRYPTED_EXTENSIONS_RECEIVED
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
         if certificate_parse(data, len, @client.server_certs) != 0
-            return hs_fail(client, TLS_ERR_PARSE_ERROR)
+            return client.conn.fail(TLS_ERR_PARSE_ERROR)
 
         var cert: X509Certificate
         if x509_parse_certificate(client.server_certs.cert_data[0], client.server_certs.cert_lens[0] as u64, @cert) != 0
-            return hs_fail(client, TLS_ERR_CERTIFICATE_INVALID)
+            return client.conn.fail(TLS_ERR_CERTIFICATE_INVALID)
         if verify_server_certificate(client, @cert) != 0
-            return hs_fail(client, TLS_ERR_CERTIFICATE_INVALID)
+            return client.conn.fail(TLS_ERR_CERTIFICATE_INVALID)
 
         mem_copy(@client.server_pubkey as *u8, @cert.public_key as *u8, sizeof(X509PublicKey))
-        client.state = TLS_STATE_CERTIFICATE_RECEIVED
+        client.conn.state = TLS_STATE_CERTIFICATE_RECEIVED
         return 0
 
     if msg_type == HS_CERTIFICATE_VERIFY
-        if client.state != TLS_STATE_CERTIFICATE_RECEIVED
-            return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        if client.conn.state != TLS_STATE_CERTIFICATE_RECEIVED
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
         var cv: CertificateVerify
         if certificate_verify_parse(data, len, @cv) != 0
-            return hs_fail(client, TLS_ERR_PARSE_ERROR)
+            return client.conn.fail(TLS_ERR_PARSE_ERROR)
 
         # The transcript does not include this CertificateVerify yet: the
         # caller appends each message after it is processed.
@@ -873,16 +809,16 @@ fn process_handshake_message(client: *TlsClient, msg_type: u8, data: *u8, len: i
         transcript_hash(@client.transcript, @th[0])
         match certificate_verify_verify(@cv, @th, @client.server_pubkey)
             Ok(_) => pass
-            Err(_) => return hs_fail(client, TLS_ERR_VERIFY_FAILED)
+            Err(_) => return client.conn.fail(TLS_ERR_VERIFY_FAILED)
 
-        client.state = TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
+        client.conn.state = TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
         return 0
 
     if msg_type == HS_FINISHED
-        if client.state != TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
-            return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        if client.conn.state != TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
         if len != 32
-            return hs_fail(client, TLS_ERR_PARSE_ERROR)
+            return client.conn.fail(TLS_ERR_PARSE_ERROR)
         # Transcript up to (not including) Finished.
         var expected_transcript: [32]u8
         transcript_hash(@client.transcript, @expected_transcript[0])
@@ -890,12 +826,12 @@ fn process_handshake_message(client: *TlsClient, msg_type: u8, data: *u8, len: i
         let server_hs: [u8] = @client.key_schedule.server_handshake_traffic_secret
         match finished_verify(server_hs, @expected_transcript, received)
             Ok(_) => pass
-            Err(_) => return hs_fail(client, TLS_ERR_FINISHED_MISMATCH)
-        client.state = TLS_STATE_FINISHED_RECEIVED
+            Err(_) => return client.conn.fail(TLS_ERR_FINISHED_MISMATCH)
+        client.conn.state = TLS_STATE_FINISHED_RECEIVED
         return 0
 
     # CertificateRequest (client auth) and anything else are unsupported.
-    return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+    return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
 # ============================================================================
 # Finish Handshake - Send Client Finished
@@ -911,9 +847,7 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
     match finished_compute(client_hs, @th_out, @verify_data)
         Ok(_) => pass
         Err(_) =>
-            client.last_error = TLS_ERR_INVALID_STATE
-            client.state = TLS_STATE_ERROR
-            return TLS_RESULT_ERROR
+            return client.conn.fail(TLS_ERR_INVALID_STATE)
 
     # Serialize Finished message
     var finished_msg: [64]u8
@@ -921,11 +855,9 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
 
     # Encrypt with handshake keys. tls13_record_encrypt emits the complete
     # record, header included.
-    let record_len: i32 = tls_record_state_client_encrypt(@client.write_state, @finished_msg[0], finished_len as i32, 22, out, client_record_cap(out_cap))
+    let record_len: i32 = tls_record_state_client_encrypt(@client.conn.write_state, @finished_msg[0], finished_len as i32, 22, out, tls_record_cap(out_cap))
     if record_len < 0
-        client.last_error = TLS_ERR_BUFFER_TOO_SMALL
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+        return client.conn.fail(TLS_ERR_BUFFER_TOO_SMALL)
     *out_len = record_len as i64
 
     # Update transcript with client Finished
@@ -935,22 +867,22 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
     # the server Finished, which is th_out, not the client Finished above.
     match tls13_key_schedule_derive_application(@&client.key_schedule, @th_out)
         Ok(_) => pass
-        Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE)
     match tls13_key_schedule_derive_application_keys(@&client.key_schedule, 16, 12)
         Ok(_) => pass
-        Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE)
 
     # Update record layer with application keys
-    tls_record_state_set_keys(@client.read_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
-    client.read_state.client_seq = 0
-    client.read_state.server_seq = 0
+    tls_record_state_set_keys(@client.conn.read_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
+    client.conn.read_state.client_seq = 0
+    client.conn.read_state.server_seq = 0
 
-    tls_record_state_set_keys(@client.write_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
-    client.write_state.client_seq = 0
-    client.write_state.server_seq = 0
+    tls_record_state_set_keys(@client.conn.write_state, @client.key_schedule.client_write_key[0], @client.key_schedule.client_write_iv[0], @client.key_schedule.server_write_key[0], @client.key_schedule.server_write_iv[0], 16)
+    client.conn.write_state.client_seq = 0
+    client.conn.write_state.server_seq = 0
 
-    client.handshake_complete = 1
-    client.state = TLS_STATE_CONNECTED
+    client.conn.handshake_complete = true
+    client.conn.state = TLS_STATE_CONNECTED
 
     return TLS_RESULT_HAVE_OUTPUT
 
@@ -964,14 +896,14 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
 # the data under the new keys. If out cannot hold both, neither is written and
 # the KeyUpdate stays queued.
 pub fn tls_client_write(client: *TlsClient, data: *u8, data_len: i64, out: *u8, out_cap: i64) -> i64
-    if client.state != TLS_STATE_CONNECTED
+    if client.conn.state != TLS_STATE_CONNECTED
         return -1
 
     if data_len < 0 || data_len > MAX_RECORD_SIZE
         return -1
 
     var used: i64 = 0
-    if client.key_update_pending != 0
+    if client.conn.key_update_pending
         # Both records must fit, or neither is written: the KeyUpdate changes
         # our keys, and a data record that fails after it would be lost.
         if out_cap < KEY_UPDATE_RECORD_LEN + 5 + data_len + 1 + 16
@@ -981,7 +913,7 @@ pub fn tls_client_write(client: *TlsClient, data: *u8, data_len: i64, out: *u8, 
             return -1
 
     # Encrypt straight into `out`: the result is the complete record.
-    let result: i32 = tls_record_state_client_encrypt(@client.write_state, data, data_len as i32, 23, @out[used], client_record_cap(out_cap - used))
+    let result: i32 = tls_record_state_client_encrypt(@client.conn.write_state, data, data_len as i32, 23, @out[used], tls_record_cap(out_cap - used))
     if result < 0
         return -1
     return used + (result as i64)
@@ -1000,14 +932,14 @@ pub fn tls_client_write(client: *TlsClient, data: *u8, data_len: i64, out: *u8, 
 #                    records are ignored (RFC 8446 6.1); writes still work
 #                    until tls_client_close.
 #   -1               error: the connection is dead (TLS_STATE_ERROR) and
-#                    tls_client_error says why (TLS_ERR_PEER_ALERT: the
-#                    server's alert, see tls_client_peer_alert).
+#                    conn.last_error says why (TLS_ERR_PEER_ALERT: the
+#                    server's alert, in conn.peer_alert).
 # out_cap should be at least 16384, the largest record's data.
 pub fn tls_client_read(client: *TlsClient, data: *u8, data_len: i64, out: *u8, out_cap: i64) -> i64
-    if client.peer_closed != 0
+    if client.conn.peer_closed
         return TLS_READ_CLOSED
     # After our own close_notify the server may still send (RFC 8446 6.1).
-    if client.state != TLS_STATE_CONNECTED && client.state != TLS_STATE_CLOSING
+    if client.conn.state != TLS_STATE_CONNECTED && client.conn.state != TLS_STATE_CLOSING
         return -1
 
     # Need at least record header
@@ -1022,27 +954,27 @@ pub fn tls_client_read(client: *TlsClient, data: *u8, data_len: i64, out: *u8, o
 
     # Every protected record is outer type application_data (RFC 8446 5.2).
     if content_type != 23
-        return client_fail(client, TLS_ERR_UNEXPECTED_MESSAGE) as i64
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE) as i64
 
     var plaintext: [16640]u8
     var inner_type: u8 = 0
 
     # The whole record: its 5-byte header is the AEAD's additional data.
-    let result: i32 = tls_record_state_server_decrypt(@client.read_state, data, (5 + record_len) as i32, @plaintext[0], 16640, @inner_type)
+    let result: i32 = tls_record_state_server_decrypt(@client.conn.read_state, data, (5 + record_len) as i32, @plaintext[0], 16640, @inner_type)
     if result < 0
-        return client_fail(client, TLS_ERR_DECRYPT_FAILED) as i64
+        return client.conn.fail(TLS_ERR_DECRYPT_FAILED) as i64
     let plaintext_len: i64 = result as i64
     if plaintext_len > MAX_RECORD_SIZE
-        return client_fail(client, TLS_ERR_RECORD_OVERFLOW) as i64
+        return client.conn.fail(TLS_ERR_RECORD_OVERFLOW) as i64
 
     # A handshake message split across records must not be interleaved with
     # other content (RFC 8446 5.1).
     if inner_type != 22 && client.hs_len != 0
-        return client_fail(client, TLS_ERR_UNEXPECTED_MESSAGE) as i64
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE) as i64
 
     if inner_type == 23
         if plaintext_len > out_cap
-            return client_fail(client, TLS_ERR_BUFFER_TOO_SMALL) as i64
+            return client.conn.fail(TLS_ERR_BUFFER_TOO_SMALL) as i64
         mem_copy(out, @plaintext[0], plaintext_len as u64)
         return plaintext_len
 
@@ -1051,25 +983,24 @@ pub fn tls_client_read(client: *TlsClient, data: *u8, data_len: i64, out: *u8, o
         let plaintext_view5: [u8] = @plaintext
         plaintext_view5.to(plaintext_len as i64).secure_zero()
         if hs != 0
-            client.state = TLS_STATE_ERROR
             return -1
         return 0
 
     if inner_type == 21
         return process_alert(client, @plaintext[0], plaintext_len)
 
-    return client_fail(client, TLS_ERR_UNEXPECTED_MESSAGE) as i64
+    return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE) as i64
 
 # Handshake messages after the handshake (RFC 8446 4.6): NewSessionTicket is
 # checked and dropped (no resumption), KeyUpdate is honoured, anything else
-# is unexpected (no post_handshake_auth was offered). Returns 0 or -1 (with
-# last_error set).
+# is unexpected (no post_handshake_auth was offered). Returns 0, or -1 with
+# the connection failed.
 fn process_post_handshake(client: *TlsClient, data: *u8, len: i64) -> i32
     # No zero-length handshake fragments (RFC 8446 5.1).
     if len == 0
-        return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+        return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
     if client.hs_len + len > MAX_HANDSHAKE_SIZE
-        return hs_fail(client, TLS_ERR_RECORD_OVERFLOW)
+        return client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
     mem_copy(@client.hs_buf[client.hs_len], data, len as u64)
     client.hs_len = client.hs_len + len
 
@@ -1078,7 +1009,7 @@ fn process_post_handshake(client: *TlsClient, data: *u8, len: i64) -> i32
         let msg_type: u8 = client.hs_buf[pos]
         let body_len: i64 = ((client.hs_buf[pos + 1] as i64) << 16) | ((client.hs_buf[pos + 2] as i64) << 8) | (client.hs_buf[pos + 3] as i64)
         if 4 + body_len > MAX_HANDSHAKE_SIZE
-            return hs_fail(client, TLS_ERR_RECORD_OVERFLOW)
+            return client.conn.fail(TLS_ERR_RECORD_OVERFLOW)
         if pos + 4 + body_len > client.hs_len
             break  # the rest arrives in later records
         let body: *u8 = @client.hs_buf[pos + 4]
@@ -1086,15 +1017,15 @@ fn process_post_handshake(client: *TlsClient, data: *u8, len: i64) -> i32
 
         if msg_type == HS_NEW_SESSION_TICKET
             if new_session_ticket_check(body, body_len) != 0
-                return hs_fail(client, TLS_ERR_PARSE_ERROR)
+                return client.conn.fail(TLS_ERR_PARSE_ERROR)
         else if msg_type == HS_KEY_UPDATE
             # The keys change after it: it must end its record (RFC 8446 5.1).
             if pos != client.hs_len
-                return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+                return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
             if process_key_update(client, body, body_len) != 0
                 return -1
         else
-            return hs_fail(client, TLS_ERR_UNEXPECTED_MESSAGE)
+            return client.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     client_shift_hs_buf(client, pos)
     return 0
@@ -1120,25 +1051,25 @@ fn new_session_ticket_check(body: *u8, len: i64) -> i32
     return 0
 
 # KeyUpdate (RFC 8446 4.6.3): move reads to the next server secret; on
-# update_requested, queue our own KeyUpdate for the next write. Returns 0 or
-# -1 (with last_error set).
+# update_requested, queue our own KeyUpdate for the next write. Returns 0, or
+# -1 with the connection failed.
 fn process_key_update(client: *TlsClient, body: *u8, len: i64) -> i32
     if len != 1
-        return hs_fail(client, TLS_ERR_PARSE_ERROR)
+        return client.conn.fail(TLS_ERR_PARSE_ERROR)
     let request: u8 = body[0]
     if request > 1
-        return hs_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
+        return client.conn.fail(TLS_ERR_ILLEGAL_PARAMETER)
     let secret: [u8] = @client.key_schedule.server_application_traffic_secret
     if client_next_traffic_secret(secret) != 0
-        return hs_fail(client, TLS_ERR_INVALID_STATE)
-    let server_key: [u8] = @client.read_state.server_key
-    let server_iv: [u8] = @client.read_state.server_iv
+        return client.conn.fail(TLS_ERR_INVALID_STATE)
+    let server_key: [u8] = @client.conn.read_state.server_key
+    let server_iv: [u8] = @client.conn.read_state.server_iv
     match tls13_derive_traffic_keys(secret, server_key.to(16), server_iv.to(12))
         Ok(_) => pass
-        Err(_) => return hs_fail(client, TLS_ERR_INVALID_STATE)
-    client.read_state.server_seq = 0
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE)
+    client.conn.read_state.server_seq = 0
     if request == 1
-        client.key_update_pending = 1
+        client.conn.key_update_pending = true
     return 0
 
 # RFC 8446 7.2: application_traffic_secret_N+1 =
@@ -1166,32 +1097,32 @@ fn client_send_key_update(client: *TlsClient, out: *u8, out_cap: i64) -> i64
     msg[2] = 0
     msg[3] = 1
     msg[4] = 0  # update_not_requested
-    let n: i32 = tls_record_state_client_encrypt(@client.write_state, @msg[0], 5, 22, out, client_record_cap(out_cap))
+    let n: i32 = tls_record_state_client_encrypt(@client.conn.write_state, @msg[0], 5, 22, out, tls_record_cap(out_cap))
     if n < 0
         return -1
     let secret: [u8] = @client.key_schedule.client_application_traffic_secret
     if client_next_traffic_secret(secret) != 0
-        return client_fail(client, TLS_ERR_INVALID_STATE) as i64
-    let write_key: [u8] = @client.write_state.client_key
-    let write_iv: [u8] = @client.write_state.client_iv
+        return client.conn.fail(TLS_ERR_INVALID_STATE) as i64
+    let write_key: [u8] = @client.conn.write_state.client_key
+    let write_iv: [u8] = @client.conn.write_state.client_iv
     match tls13_derive_traffic_keys(secret, write_key.to(16), write_iv.to(12))
         Ok(_) => pass
-        Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE) as i64
-    client.write_state.client_seq = 0
-    client.key_update_pending = 0
+        Err(_) => return client.conn.fail(TLS_ERR_INVALID_STATE) as i64
+    client.conn.write_state.client_seq = 0
+    client.conn.key_update_pending = false
     return n as i64
 
 # An alert (RFC 8446 6): close_notify ends the stream cleanly; every other
 # alert, warning or fatal, ends the connection with TLS_ERR_PEER_ALERT.
 fn process_alert(client: *TlsClient, data: *u8, len: i64) -> i64
     if len != 2
-        return client_fail(client, TLS_ERR_PARSE_ERROR) as i64
-    client.peer_alert = data[1] as i32
+        return client.conn.fail(TLS_ERR_PARSE_ERROR) as i64
+    client.conn.peer_alert = Some(data[1])
     if data[1] != 0
-        return client_fail(client, TLS_ERR_PEER_ALERT) as i64
-    client.peer_closed = 1
-    if client.state == TLS_STATE_CLOSING
-        client.state = TLS_STATE_CLOSED
+        return client.conn.fail(TLS_ERR_PEER_ALERT) as i64
+    client.conn.peer_closed = true
+    if client.conn.state == TLS_STATE_CLOSING
+        client.conn.state = TLS_STATE_CLOSED
     return TLS_READ_CLOSED
 
 # ============================================================================
@@ -1199,7 +1130,7 @@ fn process_alert(client: *TlsClient, data: *u8, len: i64) -> i64
 # ============================================================================
 
 pub fn tls_client_close(client: *TlsClient, out: *u8, out_cap: i64) -> i64
-    if client.state != TLS_STATE_CONNECTED
+    if client.conn.state != TLS_STATE_CONNECTED
         return 0
 
     # Send close_notify alert
@@ -1207,15 +1138,15 @@ pub fn tls_client_close(client: *TlsClient, out: *u8, out_cap: i64) -> i64
     alert[0] = 1  # Warning level
     alert[1] = 0  # close_notify
 
-    let result: i32 = tls_record_state_client_encrypt(@client.write_state, @alert[0], 2, 21, out, client_record_cap(out_cap))
+    let result: i32 = tls_record_state_client_encrypt(@client.conn.write_state, @alert[0], 2, 21, out, tls_record_cap(out_cap))
     if result < 0
         return 0
 
     # Both sides closed once the server's close_notify is in.
-    if client.peer_closed != 0
-        client.state = TLS_STATE_CLOSED
+    if client.conn.peer_closed
+        client.conn.state = TLS_STATE_CLOSED
     else
-        client.state = TLS_STATE_CLOSING
+        client.conn.state = TLS_STATE_CLOSING
     return result as i64
 
 # ============================================================================
@@ -1280,9 +1211,9 @@ fn client_alert_for_error(err: i32) -> i32
 # buffer, and an error freezes the write keys (write and close refuse), so
 # the record is the same either way.
 pub fn tls_client_pending_alert(client: *TlsClient, out: *u8, out_cap: i64) -> i64
-    if client.state != TLS_STATE_ERROR || client.alert_done != 0
+    if client.conn.state != TLS_STATE_ERROR || client.alert_done != 0
         return 0
-    let desc: i32 = client_alert_for_error(client.last_error)
+    let desc: i32 = client_alert_for_error(client.conn.last_error)
     if desc < 0
         return 0
 
@@ -1303,7 +1234,7 @@ pub fn tls_client_pending_alert(client: *TlsClient, out: *u8, out_cap: i64) -> i
         client.alert_done = 1
         return 7
 
-    let n: i32 = tls_record_state_client_encrypt(@client.write_state, @alert[0], 2, 21, out, client_record_cap(out_cap))
+    let n: i32 = tls_record_state_client_encrypt(@client.conn.write_state, @alert[0], 2, 21, out, tls_record_cap(out_cap))
     if n < 0
         return -1
     client.alert_done = 1
@@ -1312,14 +1243,6 @@ pub fn tls_client_pending_alert(client: *TlsClient, out: *u8, out_cap: i64) -> i
 # ============================================================================
 # Helpers
 # ============================================================================
-
-# Record-layer capacities are i32; never let an i64 cap wrap negative.
-fn client_record_cap(cap: i64) -> i32
-    if cap > 0x7fffffff
-        return 0x7fffffff
-    if cap < 0
-        return 0
-    return cap as i32
 
 fn client_shift_hs_buf(client: *TlsClient, amount: i64)
     if amount <= 0
@@ -1333,35 +1256,8 @@ fn client_shift_hs_buf(client: *TlsClient, amount: i64)
         i += 1
     client.hs_len = client.hs_len - amount
 
-fn client_shift_recv_buf(client: *TlsClient, amount: i64)
-    if amount >= client.recv_len
-        client.recv_len = 0
-        return
-
-    var i: i64 = 0
-    while i < client.recv_len - amount
-        client.recv_buf[i] = client.recv_buf[i + amount]
-        i += 1
-    client.recv_len = client.recv_len - amount
-
-# Get current state
-pub fn tls_client_state(client: *TlsClient) -> i32
-    return client.state
-
-# Get last error
-pub fn tls_client_error(client: *TlsClient) -> i32
-    return client.last_error
-
-# The description of the last alert the server sent (RFC 8446 6): the reason
-# behind TLS_ERR_PEER_ALERT. 0 (close_notify) if none was received.
-pub fn tls_client_peer_alert(client: *TlsClient) -> i32
-    return client.peer_alert
-
 # Which certificate check refused the server, once the handshake has failed
 # with TLS_ERR_CERTIFICATE_INVALID.
 pub fn tls_client_verify_failure(client: *TlsClient) -> TlsVerifyFailure
     return client.verify_failure
 
-# Check if handshake is complete
-pub fn tls_client_is_connected(client: *TlsClient) -> i32
-    return client.handshake_complete
