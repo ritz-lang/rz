@@ -27,7 +27,8 @@
 #     again from the device: the next caller reopens it at its last
 #     committed state with its log replayed (on the Persist's `deep`
 #     stack), losing the changes since the last commit or sync. Handles
-#     opened before the reopen keep their files.
+#     opened before the reopen keep their files, and the next fsync of each
+#     is EIO.
 #
 # Datasets (fs/homes.ritz): /home/<name> is a dataset of its own once its
 # key has arrived (unlock_home), and each call on a path goes to the
@@ -228,7 +229,7 @@ pub struct Persist
     log: fn(StrView)
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
-    sync_failures: u64          # syncs that failed, for each handle's SyncMark
+    sync_failures: u64          # syncs and commits that failed, for each handle's SyncMark
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
     scrub_pace: ScrubPace       # when the next scrub step is due
@@ -286,8 +287,8 @@ pub struct FileCommit
     mtime: u64
     excl: bool
 
-# What one open handle has heard of failed syncs. A sync that fails is
-# reported at the next fsync of every handle open when it failed, so none
+# What one open handle has heard of failed syncs and commits. One that fails
+# is reported at the next fsync of every handle open when it failed, so none
 # reports success first; a handle opened after it hears only of later ones.
 pub struct SyncMark
     seen: u64
@@ -713,7 +714,7 @@ impl Persist
                     VolumeError.LogDamaged => log_lost_write(home, why.phrase())
                     _ => pass
                 if vol.v.is_poisoned()
-                    self.reopen_due = true
+                    self.lose_group()
                 return Err(volume_errno(why))
         if vol.read_only
             return Ok(HomeState.Unlocked)
@@ -735,7 +736,7 @@ impl Persist
             Err(why) =>
                 if not vol.v.is_poisoned()
                     return Ok(HomeState.Plain)
-                self.reopen_due = true
+                self.lose_group()
                 return Err(volume_errno(why))
         match home_graft(@&*vol, id, home, self.now())
             Ok(moved) =>
@@ -796,11 +797,18 @@ impl Persist
         let name: StrView = home_name_of(home).unwrap_or("")
         let dropped: Result<(), VolumeError> = vol.v.unload_dataset(name)
         if dropped.is_err() or vol.v.is_poisoned()
-            self.reopen_due = true
+            self.lose_group()
 
     # ------------------------------------------------------------------
     # Saves and syncs
     # ------------------------------------------------------------------
+
+    # The open group can't be committed: the volume is opened again before
+    # its next use, without the changes no sync covered, and every handle's
+    # SyncMark is behind until its next fsync reports it.
+    fn lose_group(self: @&Persist)
+        self.reopen_due = true
+        self.sync_failures += 1
 
     # Commit the volume's open group. The caller holds the gate.
     fn save_held(self: @&Persist) -> Result<(), Errno>
@@ -816,7 +824,7 @@ impl Persist
         match saved
             Ok(_) => pass
             Err(why) =>
-                self.reopen_due = true
+                self.lose_group()
                 return Err(volume_errno(why))
         let written: u64 = g2_bytes_written()
         self.stats = SaveStats {
@@ -840,12 +848,18 @@ impl Persist
             self.sync_failures += 1
         r
 
-    fn sync_all(self: @Persist, vol: *KernelVolume) -> Result<(), Errno>
+    # sync_held's write, whose failure sync_held counts. After a failed log
+    # write it is a commit, and one that fails has the volume opened again.
+    fn sync_all(self: @&Persist, vol: *KernelVolume) -> Result<(), Errno>
         checked<()>(vol.v.select(SYSTEM_DATASET))?
-        checked<()>(vol.v.sync())
+        let synced: Result<(), VolumeError> = vol.v.sync()
+        if vol.v.is_poisoned()
+            self.reopen_due = true
+        checked<()>(synced)
 
-    # Commit the open group now (Sync, the boot count). A failed save
-    # leaves `pending` set: a later save commits what this one didn't.
+    # Commit the open group now (Sync, the boot count). What a failed commit
+    # held and no sync covered is lost, not retried: the next fsync of every
+    # handle open now is EIO.
     pub fn save(self: @&Persist) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
@@ -919,7 +933,8 @@ impl Persist
 
     # fsync of a handle holding `mark`: make every change so far durable (a
     # log flush, shared by every change since the last one), then EIO if a
-    # sync failed since the handle last heard, whether or not this one did.
+    # sync or a commit failed since the handle last heard, whether or not
+    # this sync did.
     pub fn fsync(self: @&Persist, mark: @&SyncMark) -> Result<(), Errno>
         self.gate.enter()?
         let r: Result<(), Errno> = self.sync_held()

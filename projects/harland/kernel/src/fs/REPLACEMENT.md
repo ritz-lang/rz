@@ -154,10 +154,11 @@ releasing a fork.
 
 - **`O_SYNC` close:** the file is old in RAM and on disk. Close returns the
   Errno; the caller keeps its data and may retry.
-- **Plain `/var` close or mkdir:** published in RAM and pending. Every later
-  save (debounced, `sync`, an `O_SYNC` transaction, power-off) writes it; a
-  failed save leaves it pending. `sync` returns the save's Errno: Linux's
-  page-cache-and-fsync contract.
+- **Plain `/var` close or mkdir:** published in RAM and pending until the next
+  save (debounced, `sync`, power-off) commits it. A failed save loses it,
+  unless an fsync covered it: the pool is reopened at its last commit with
+  its log replayed. `sync` returns the save's Errno, and the next fsync of
+  every fd open at the failure is EIO (section 6).
 - **Reboot after any failure or crash:** loads the highest valid generation,
   which is the last save that completed. No step of a save makes that image
   unloadable (#4226). A torn header fails its checksum.
@@ -183,9 +184,12 @@ at most once per `GROUP_INTERVAL_NS` (5 s) from a close, an exit, or a
 read or write on the BSP (`kfs_group_tick`; never the idle context, whose
 stack is too small), at once past the volume's dirty limit,
 on `Sync` and at power-off. A boot mount replays the log before `/var`
-and `/home` open. A log write that fails is reported at the next fsync of every fd
-open when it failed (`SyncMark`, contract rule 7), and until a commit
-starts a new chain each fsync is a group commit.
+and `/home` open. A log write or a group commit that fails, whoever made it
+(a tick, another process's close, a home's lock), is reported once, at the
+next fsync of every fd open when it failed (`SyncMark`, contract rule 7).
+After a failed log write each fsync is a group commit until one starts a
+new chain. After a failed commit the pool is reopened, and what no fsync
+covered is gone.
 
 ## Editor and contract suite
 
