@@ -9,78 +9,9 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.tar
-
-const CHECKSUM_AT: i64 = 148
-const CHECKSUM_LEN: i64 = 8
-const SIZE_AT: i64 = 124
-
-# An archive under construction.
-struct Archive
-    bytes: Vec<u8>
-
-fn archive_new() -> Archive
-    Archive { bytes: vec_new<u8>() }
-
-# `value` as `width - 1` octal digits and a NUL, into `block` at `at`.
-fn put_octal(block: @&Vec<u8>, at: i64, width: i64, value: i64)
-    var v: i64 = value
-    var i: i64 = width - 2
-    while i >= 0
-        block.set(at + i, ('0' as i64 + v % 8) as u8)
-        v = v / 8
-        i -= 1
-    block.set(at + width - 1, 0)
-
-fn put_text(block: @&Vec<u8>, at: i64, text: StrView)
-    for i in 0..text.len
-        block.set(at + i, text.get(i))
-
-impl Archive
-    # A header block for `name` with prefix `prefix` and the given typeflag,
-    # link name and data, its checksum set, then the data padded to a block.
-    fn add_full(self: @&Archive, prefix: StrView, name: StrView, flag: u8, link: StrView, data: StrView)
-        var block: Vec<u8> = vec_new<u8>()
-        for _ in 0..TAR_BLOCK
-            block.push(0)
-        put_text(@&block, 0, name)
-        put_octal(@&block, 100, 8, 420)
-        put_octal(@&block, 108, 8, 0)
-        put_octal(@&block, 116, 8, 0)
-        put_octal(@&block, SIZE_AT, 12, data.len)
-        put_octal(@&block, 136, 12, 0)
-        block.set(156, flag)
-        put_text(@&block, 157, link)
-        put_text(@&block, 257, "ustar\0")
-        put_text(@&block, 263, "00")
-        put_text(@&block, 345, prefix)
-        reseal(@&block, 0)
-        self.bytes.push_span(span_from_vec(@block))
-        self.bytes.push_view(data)
-        while self.bytes.len % TAR_BLOCK != 0
-            self.bytes.push(0)
-
-    fn add(self: @&Archive, name: StrView, flag: u8, link: StrView, data: StrView)
-        self.add_full("", name, flag, link, data)
-
-    fn zero_block(self: @&Archive)
-        for _ in 0..TAR_BLOCK
-            self.bytes.push(0)
-
-    fn end(self: @&Archive)
-        self.zero_block()
-        self.zero_block()
-
-    fn view(self: @Archive) -> [u8]
-        span_from_vec(@self.bytes)
-
-# Recompute the checksum of the header at `at`, after a test changed it.
-fn reseal(bytes: @&Vec<u8>, at: i64)
-    for i in 0..CHECKSUM_LEN
-        bytes.set(at + CHECKSUM_AT + i, ' ')
-    var sum: i64 = 0
-    for i in 0..TAR_BLOCK
-        sum += bytes.get(at + i) as i64
-    put_octal(bytes, at + CHECKSUM_AT, 7, sum)
+import lib.tar_fixture {
+    TarBuilder, TAR_CHECKSUM_AT, TAR_MAGIC_AT, TAR_MODE_AT, TAR_SIZE_AT, TAR_SIZE_LEN,
+}
 
 # The next entry, which the archive must have.
 [[test_helper]]
@@ -144,7 +75,7 @@ fn is_kind(kind: TarKind, want: StrView) -> bool
 
 [[test]]
 fn test_tar_reads_files_dirs_and_links_in_order() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("etc/", '5', "", "")
     a.add("etc/hostname", '0', "", "alpine\n")
     a.add("etc/name2", '1', "etc/hostname", "")
@@ -155,6 +86,7 @@ fn test_tar_reads_files_dirs_and_links_in_order() -> i32
     let dir = next_entry(@&r)
     assert dir.path.eq("etc/"), "the directory's path"
     assert is_kind(dir.kind, "Dir"), "a directory"
+    assert dir.mode == 493, "the mode 0755"
     let file = next_entry(@&r)
     assert file.path.eq("etc/hostname"), "the file's path"
     assert is_kind(file.kind, "File"), "a file"
@@ -179,7 +111,7 @@ fn test_tar_reads_files_dirs_and_links_in_order() -> i32
 
 [[test]]
 fn test_tar_reads_a_nul_typeflag_as_a_file() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("old", 0, "", "x")
     a.end()
     var r = TarReader.new(a.view())
@@ -188,8 +120,8 @@ fn test_tar_reads_a_nul_typeflag_as_a_file() -> i32
 
 [[test]]
 fn test_tar_joins_the_ustar_prefix_to_the_name() -> i32
-    var a = archive_new()
-    a.add_full("usr/share/very/deep", "file.txt", '0', "", "abc")
+    var a = TarBuilder.new()
+    a.add_prefixed("usr/share/very/deep", "file.txt", '0', "", "abc")
     a.end()
     var r = TarReader.new(a.view())
     assert next_entry(@&r).path.eq("usr/share/very/deep/file.txt"), "prefix/name"
@@ -197,19 +129,19 @@ fn test_tar_joins_the_ustar_prefix_to_the_name() -> i32
 
 [[test]]
 fn test_tar_ignores_the_prefix_area_of_a_gnu_header() -> i32
-    var a = archive_new()
-    a.add_full("junk", "file.txt", '0', "", "abc")
+    var a = TarBuilder.new()
+    a.add_prefixed("junk", "file.txt", '0', "", "abc")
     a.end()
     # GNU's magic "ustar  \0" keeps other data where POSIX has the prefix.
-    put_text(@&a.bytes, 257, "ustar  ")
-    reseal(@&a.bytes, 0)
+    a.set_text(TAR_MAGIC_AT, "ustar  ")
+    a.reseal(0)
     var r = TarReader.new(a.view())
     assert next_entry(@&r).path.eq("file.txt"), "no prefix"
     0
 
 [[test]]
 fn test_tar_applies_gnu_long_names_to_the_next_entry_only() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("././@LongLink", 'L', "", "a/very/long/name/past/one/hundred/bytes\0")
     a.add("././@LongLink", 'K', "", "the/long/target\0")
     a.add("a/very/long/name", '2', "short", "")
@@ -225,7 +157,7 @@ fn test_tar_applies_gnu_long_names_to_the_next_entry_only() -> i32
 
 [[test]]
 fn test_tar_applies_pax_path_and_linkpath() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("pax_global_header", 'g', "", "21 comment=ignore me\n")
     a.add("PaxHeaders/x", 'x', "", "21 path=pax/the/path\n19 linkpath=pax/to\n13 mtime=1.5\n")
     a.add("short", '1', "shortlink", "")
@@ -241,12 +173,9 @@ fn test_tar_applies_pax_path_and_linkpath() -> i32
 
 [[test]]
 fn test_tar_reads_the_owner_from_the_header() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("etc/shadow", '0', "", "x")
-    put_octal(@&a.bytes, 100, 8, 416)
-    put_octal(@&a.bytes, 108, 8, 0)
-    put_octal(@&a.bytes, 116, 8, 42)
-    reseal(@&a.bytes, 0)
+    a.set_owner(0, 0, 42, 416)
     a.end()
     var r = TarReader.new(a.view())
     let e = next_entry(@&r)
@@ -258,7 +187,7 @@ fn test_tar_reads_the_owner_from_the_header() -> i32
 
 [[test]]
 fn test_tar_takes_pax_uid_and_gid_for_one_entry() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("PaxHeaders/x", 'x', "", "12 uid=7000\n12 gid=7001\n")
     a.add("data", '5', "", "")
     a.add("after", '0', "", "")
@@ -274,7 +203,7 @@ fn test_tar_takes_pax_uid_and_gid_for_one_entry() -> i32
 
 [[test]]
 fn test_tar_refuses_a_pax_uid_that_is_not_a_number() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("PaxHeaders/x", 'x', "", "10 uid=-1\n")
     a.add("data", '0', "", "")
     a.end()
@@ -283,7 +212,7 @@ fn test_tar_refuses_a_pax_uid_that_is_not_a_number() -> i32
 
 [[test]]
 fn test_tar_ends_at_one_zero_block_that_ends_the_bytes() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     a.zero_block()
     var r = TarReader.new(a.view())
@@ -293,7 +222,7 @@ fn test_tar_ends_at_one_zero_block_that_ends_the_bytes() -> i32
 
 [[test]]
 fn test_tar_reads_nothing_after_the_end_blocks() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.end()
     a.add("hidden", '0', "", "x")
     var r = TarReader.new(a.view())
@@ -302,16 +231,16 @@ fn test_tar_reads_nothing_after_the_end_blocks() -> i32
 
 [[test]]
 fn test_tar_refuses_an_archive_without_end_blocks() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     expect_error(a.view(), "MissingEnd", 1024)
-    var empty = archive_new()
+    var empty = TarBuilder.new()
     expect_error(empty.view(), "MissingEnd", 0)
     0
 
 [[test]]
 fn test_tar_refuses_a_lone_zero_block() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.zero_block()
     a.add("f", '0', "", "1")
     a.end()
@@ -320,7 +249,7 @@ fn test_tar_refuses_a_lone_zero_block() -> i32
 
 [[test]]
 fn test_tar_refuses_a_truncated_header() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     a.end()
     a.bytes.truncate(100)
@@ -329,53 +258,53 @@ fn test_tar_refuses_a_truncated_header() -> i32
 
 [[test]]
 fn test_tar_refuses_a_size_past_the_end() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     a.end()
-    put_octal(@&a.bytes, SIZE_AT, 12, 4096)
-    reseal(@&a.bytes, 0)
+    a.set_octal(TAR_SIZE_AT, TAR_SIZE_LEN, 4096)
+    a.reseal(0)
     expect_error(a.view(), "TruncatedData", 0)
-    var huge = archive_new()
+    var huge = TarBuilder.new()
     huge.add("f", '0', "", "1")
     huge.end()
-    put_text(@&huge.bytes, SIZE_AT, "77777777777")
-    reseal(@&huge.bytes, 0)
+    huge.set_text(TAR_SIZE_AT, "77777777777")
+    huge.reseal(0)
     expect_error(huge.view(), "TruncatedData", 0)
     0
 
 [[test]]
 fn test_tar_refuses_a_bad_checksum() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     a.end()
     a.bytes.set(0, 'g')
     expect_error(a.view(), "BadChecksum", 0)
-    var garbled = archive_new()
+    var garbled = TarBuilder.new()
     garbled.add("f", '0', "", "1")
     garbled.end()
-    put_text(@&garbled.bytes, CHECKSUM_AT, "zz")
+    garbled.set_text(TAR_CHECKSUM_AT, "zz")
     expect_error(garbled.view(), "BadChecksum", 0)
     0
 
 [[test]]
 fn test_tar_refuses_a_number_that_is_not_octal() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "1")
     a.end()
-    put_text(@&a.bytes, SIZE_AT, "0000000008")
-    reseal(@&a.bytes, 0)
+    a.set_text(TAR_SIZE_AT, "0000000008")
+    a.reseal(0)
     expect_error(a.view(), "BadNumber", 0)
-    var blank = archive_new()
+    var blank = TarBuilder.new()
     blank.add("f", '0', "", "1")
     blank.end()
-    put_text(@&blank.bytes, 100, "\0\0\0\0\0\0\0\0")
-    reseal(@&blank.bytes, 0)
+    blank.set_text(TAR_MODE_AT, "\0\0\0\0\0\0\0\0")
+    blank.reseal(0)
     expect_error(blank.view(), "BadNumber", 0)
-    var trailing = archive_new()
+    var trailing = TarBuilder.new()
     trailing.add("f", '0', "", "1")
     trailing.end()
-    put_text(@&trailing.bytes, 100, "0644 x\0")
-    reseal(@&trailing.bytes, 0)
+    trailing.set_text(TAR_MODE_AT, "0644 x\0")
+    trailing.reseal(0)
     expect_error(trailing.view(), "BadNumber", 0)
     0
 
@@ -390,7 +319,7 @@ fn test_tar_refuses_malformed_pax_records() -> i32
         "9 pathx\n\n",          # no `=`
     ]
     for i in 0..6
-        var a = archive_new()
+        var a = TarBuilder.new()
         a.add("PaxHeaders/x", 'x', "", bad[i])
         a.add("f", '0', "", "")
         a.end()
@@ -399,7 +328,7 @@ fn test_tar_refuses_malformed_pax_records() -> i32
 
 [[test]]
 fn test_tar_refuses_an_extension_with_no_entry() -> i32
-    var a = archive_new()
+    var a = TarBuilder.new()
     a.add("f", '0', "", "")
     a.add("././@LongLink", 'L', "", "orphan\0")
     a.end()

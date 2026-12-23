@@ -102,6 +102,9 @@ Use `ritzlib.testlib`, never a hand-rolled `fork`/`pipe`/`dup2`:
 - `exec_capture(bin, args, env, stdin)` runs a built binary and gives its
   exit status and output as a `Result`.
 - `capture(fn)` runs a function in a child and captures what it prints.
+- `expect_exec`, `expect_read`, `expect_write`, `expect_bytes` and
+  `expect_fixture(name)` do the usual step and fail the calling test when it
+  does not work. Don't write a local one.
 - `sandbox_path(prefix, suffix)` gives a scratch path under `$TMPDIR`. Never
   a fixed `/tmp/name`: two gates share one `/tmp`. Bind the `Result`, clean
   up, then `match` it, so the file goes away when the assertion fails.

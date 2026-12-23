@@ -199,6 +199,7 @@ itself.
     - [snapshot](#snapshot) - Tagged state snapshot: header, records and fields
     - [base64](#base64) - RFC 4648 base64, standard and URL-safe
     - [hex](#hex) - Hexadecimal encode and decode
+    - [testlib](#testlib) - Test helpers: files, fixtures, captured runs
     - [testing](#testing) - Removed; use `assert`
 
 ---
@@ -6155,7 +6156,9 @@ went with that shape of `main` (AGAST #204).
 **Errors**: `ArgError` is a struct `{ kind: ArgErrorKind, text: StrView, limit: i64 }`
 with kinds `UnknownOption`, `MissingValue`, `UnexpectedValue`,
 `MissingPositional`, `TooManyPositionals`, `NotANumber` and `NotSet`.
-`spec.error_print(e)` writes `"<program>: <message>"` to stderr, and
+`spec.error_print(e)` writes `"<program>: <message>"` to stderr;
+`spec.usage_error(e)` writes the same line and returns 1, the exit status of a
+program that was called wrongly.
 `arg_parse_i64(s: StrView) -> Result<i64, ArgError>` is the strict decimal
 parser `p.int` uses (sign, digits, range-checked).
 
@@ -6178,10 +6181,6 @@ fn run(p: ParsedArgs) -> i32
         Err(e) => -1
     count as i32
 
-fn fail(spec: @ArgSpec, e: ArgError) -> i32
-    spec.error_print(@e)
-    2
-
 pub fn main(args: Span<StrView>) -> i32
     var spec = argspec_new("myprogram", "Description")
     spec.switch('v', "verbose", "Enable verbose output")
@@ -6189,7 +6188,7 @@ pub fn main(args: Span<StrView>) -> i32
     spec.positionals("FILE", "Input file(s)", 0, ARGS_UNLIMITED)
     let status: i32 = match spec.parse(args.from(1))
         Ok(p) => run(p)
-        Err(e) => fail(@spec, e)
+        Err(e) => spec.usage_error(@e)
     status
 ```
 
@@ -7828,6 +7827,58 @@ fn main() -> i32
 
 `math.exp` (exp/log/pow) and `math.trig` are the transcendental layers on top
 of the shared `math.bits` primitives (`frexp`, `ldexp`, `sqrt`).
+
+---
+
+### testlib
+
+**Module**: `ritzlib.testlib`
+
+What a test does besides call the code: scratch files, fixtures, byte
+comparisons, and programs run with their output captured. The `expect_*`
+functions are test helpers: a failure fails the calling test, at its own line,
+so there is no `Result` to match. It re-exports `gvec`, `string`, `strview`,
+`span`, `result` and `process`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `expect_bytes` | `fn(got: [u8], want: [u8])` | `got` is `want`, byte for byte; reports the lengths, or the first pair of bytes, that differ |
+| `expect_read` | `fn(path: StrView) -> String` | The file's bytes, owned by the caller |
+| `expect_write` | `fn(path: StrView, text: StrView)` | Make `path` hold exactly `text` |
+| `expect_fixture` | `fn(name: StrView) -> String` | The bytes of `test/fixtures/<name>`, from the package the test runs in |
+| `expect_fixture_file` | `fn(stem: StrView, ext: StrView) -> String` | The bytes of `test/fixtures/<stem><ext>`, for a case with several files |
+| `sandbox_path` | `fn(prefix: StrView, suffix: StrView) -> String` | A scratch path of this process's own under `$TMPDIR`; the test removes what it makes there |
+| `sandbox_path_under` | `fn(dir: StrView, prefix: StrView, suffix: StrView) -> String` | `sandbox_path` in `dir` |
+| `exec_capture` | `fn(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Result<Captured, Errno>` | Run a program to its end on `stdin`, its stdout and stderr merged |
+| `expect_exec` | `fn(bin: StrView, args: [StrView], env: [StrView], stdin: [u8]) -> Captured` | `exec_capture`, failing the test when the program does not start; its exit status is the caller's to check |
+| `capture` | `fn(body: fn() -> i32) -> Result<Captured, Errno>` | Run a function in a forked child, its stdout and stderr apart |
+| `expect_capture` | `fn(body: fn() -> i32, out: Span<u8>, err: Span<u8>)` | `body` returns 0 having written exactly `out` and `err` |
+| `buf_eq` | `fn(a: Span<u8>, b: Span<u8>) -> bool` | Same length, same bytes |
+| `buf_contains` | `fn(hay: Span<u8>, needle: Span<u8>) -> bool` | `needle` occurs in `hay` |
+| `is_mapped` | `fn(addr: i64, len: i64) -> bool` | Every page of the range is mapped |
+
+A `Captured` is the exit `status` and what was written:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `c.output` | `fn() -> Span<u8>` | What it wrote on stdout; a view of `c` |
+| `c.err_output` | `fn() -> Span<u8>` | What it wrote on stderr |
+| `c.says` | `fn(text: StrView) -> bool` | Is `text` somewhere in `c.output()`? |
+
+```ritz
+import ritzlib.fs { unlink }
+import ritzlib.testlib
+
+[[test]]
+fn test_a_saved_file_reads_back() -> i32
+    let path: String = sandbox_path("saved", ".txt")
+    expect_write(path.as_view(), "two\nlines\n")
+    let got: String = expect_read(path.as_view())
+    let removed: bool = unlink(path.as_view()).is_ok()
+    assert removed, "the scratch file goes away"
+    expect_bytes(got.as_view().as_bytes(), "two\nlines\n".as_bytes())
+    0
+```
 
 ---
 
