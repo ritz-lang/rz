@@ -22,7 +22,9 @@ the CAS took over and was deleted; do not reintroduce a second artifact cache.
 Cache directory structure:
     .ritz-cache[-<compiler>]/
     ├── compiler_hash     # Fingerprint of the compiler the scans belong to
-    └── imports.json      # Persisted direct-import scans
+    ├── imports/          # Persisted direct-import scans, a file each
+    └── closure_records/  # Recorded closures of build entry points, a file each
+                          # (`closures/` beside it is rz's own)
 """
 
 import fcntl
@@ -44,22 +46,20 @@ from compiler_names import normalize as normalize_compiler
 
 
 CACHE_DIR_NAME = ".ritz-cache"
-# Persisted direct-import scans: "<context>\0<path>" ->
-# {"hash": content hash, "imports": [resolved paths]}.
-IMPORTS_FILE = "imports.json"
-# Recorded import closures of build entry points: see
-# `ClosureStore`.
-CLOSURES_FILE = "closures.json"
+# `EntryStore` directories: the direct-import scans (`BuildCache`) and the
+# recorded import closures of build entry points (`ClosureStore`).
+IMPORTS_DIR = "imports"
+CLOSURES_DIR = "closure_records"
 # Import-resolution records a compiler change discards.
-SCAN_FILES = (IMPORTS_FILE, CLOSURES_FILE)
+SCAN_DIRS = (IMPORTS_DIR, CLOSURES_DIR)
 COMPILER_HASH_FILE = "compiler_hash"
 # Persisted {stamp, hash}: the compiler fingerprint alongside a cheap stamp of
 # the files hashed into it (path, mtime_ns, size), so a fresh process reuses
 # the hash without re-reading the files.
 COMPILER_STAMP_FILE = "compiler_stamp"
-# Left behind in old cache directories by the deleted artifact cache.
+# Left behind in old cache directories by earlier layouts.
 # Nothing writes them; a compiler change sweeps them away.
-LEGACY_ENTRIES = ("objects", "deps.json", "hashes.json")
+LEGACY_ENTRIES = ("objects", "deps.json", "hashes.json", "imports.json", "closures.json")
 
 # projects/ritz files hashed into every compiler's fingerprint, with their tag.
 # build.py owns the clang flags (-ffreestanding/-fno-builtin), the runtime
@@ -89,16 +89,16 @@ RITZ0_DRIVER_FILES = {
 # ============================================================================
 #
 # Several build.py processes share one cache directory: regression.sh builds
-# up to REGRESSION_JOBS examples at once, and they all scan ritzlib. So:
+# up to REGRESSION_JOBS examples at once, and `rz test --all` runs one per
+# test file. So:
 #
 # * Every file is written to a private temp file in the same directory and
 #   renamed over the target. A reader sees the old file or the new one, never
 #   a truncated one. The temp name is unique per writer: one fixed
 #   `<name>.tmp` shared by two writers is the same race one level down.
-# * Read-modify-write of the shared imports.json happens under an flock, and
-#   a save merges this process's entries into what is on disk. Rewriting the
-#   whole file from memory let the last process to save drop every entry the
-#   others had added.
+# * No file is shared by unrelated entries. Each scan and closure is its own
+#   file, so writers never merge, never wait for each other, and pay for the
+#   entry they touch however many a sweep has left in the store.
 
 LOCK_FILE = ".lock"
 
@@ -124,7 +124,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 @contextmanager
 def _cache_lock(cache_dir: Path):
-    """Exclusive lock over one cache directory's shared index files."""
+    """Exclusive lock over one cache directory's compiler record."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     with open(cache_dir / LOCK_FILE, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -142,15 +142,31 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _merge_json(path: Path, updates: dict, indent: int = 2, sort_keys: bool = False) -> dict:
-    """Write `updates` over the on-disk dict at `path`; return the result.
+class EntryStore:
+    """A directory of JSON records, one file per key, named by its digest."""
 
-    Caller holds `_cache_lock`.
-    """
-    merged = _read_json(path)
-    merged.update(updates)
-    _atomic_write_text(path, json.dumps(merged, indent=indent, sort_keys=sort_keys))
-    return merged
+    def __init__(self, directory: Path):
+        self.directory = directory
+
+    def _path(self, key: str) -> Path:
+        return self.directory / hashlib.sha256(key.encode()).hexdigest()
+
+    def get(self, key: str) -> dict:
+        """The record under `key`; {} when absent or unreadable."""
+        return _read_json(self._path(key))
+
+    def put(self, key: str, record: dict) -> None:
+        try:
+            _atomic_write_text(self._path(key), json.dumps(record))
+        except FileNotFoundError:
+            pass  # a compiler change is removing the directory: record nothing
+
+    def records(self) -> List[dict]:
+        if not self.directory.is_dir():
+            return []
+        # A dotfile is another process's write in progress.
+        return [_read_json(p) for p in sorted(self.directory.iterdir())
+                if not p.name.startswith(".")]
 
 
 # there is deliberately no import scanner in this file. A regex
@@ -378,11 +394,6 @@ class BuildCache:
         # at most once per content per context, however many sources a build
         # checks.
         self._direct_imports: Dict[Tuple[str, str], List[str]] = {}
-        # On-disk scan store (IMPORTS_FILE), loaded lazily. Lexing+parsing is
-        # slow (~7s cold for ritz1's 39-file closure), so a new build process
-        # re-parses only files whose content changed.
-        self._imports_db: Optional[Dict[str, dict]] = None
-        self._imports_db_dirty = False
 
     def set_import_context(
         self,
@@ -422,23 +433,10 @@ class BuildCache:
             os.environ.get("RITZ_PATH", ""),
         ])
 
-    def _load_imports_db(self) -> Dict[str, dict]:
-        if self._imports_db is None:
-            self._imports_db = {}
-            path = self.cache_dir / IMPORTS_FILE
-            if path.exists():
-                try:
-                    self._imports_db = json.loads(path.read_text())
-                except (OSError, ValueError):
-                    pass  # corrupt or unreadable: rescan
-        return self._imports_db
-
-    def _save_imports_db(self) -> None:
-        if self._imports_db_dirty and self._imports_db is not None:
-            with _cache_lock(self.cache_dir):
-                self._imports_db = _merge_json(
-                    self.cache_dir / IMPORTS_FILE, self._imports_db, indent=1, sort_keys=True)
-            self._imports_db_dirty = False
+    def _scan_store(self) -> EntryStore:
+        # Lexing+parsing is slow (~7s cold for ritz1's 39-file closure), so
+        # scans persist: a new build process re-parses only changed files.
+        return EntryStore(self.cache_dir / IMPORTS_DIR)
 
     def _scan_direct_imports(self, path: str, file_hash: str) -> List[str]:
         """Direct imports of `path`, from memory, disk, or a fresh parse."""
@@ -446,18 +444,19 @@ class BuildCache:
         imports = self._direct_imports.get(key)
         if imports is not None:
             return imports
-        db = self._load_imports_db()
-        db_key = f"{self._context_key()}\0{path}"
-        entry = db.get(db_key)
+        store = self._scan_store()
+        # The compiler is in the key: a process that outlives a compiler
+        # change can still write its old scans after the wipe.
+        store_key = "\0".join((self._get_current_compiler_hash(), self._context_key(), path))
+        entry = store.get(store_key)
         # Reuse only for identical content, and only while every target still
         # exists (a moved module can resolve the same import elsewhere).
-        if (entry is not None and entry.get("hash") == file_hash
-                and all(Path(p).exists() for p in entry.get("imports", []))):
+        if (entry.get("hash") == file_hash
+                and all(Path(p).exists() for p in entry["imports"])):
             imports = list(entry["imports"])
         else:
             imports = self._get_resolver().direct_imports(path)
-            db[db_key] = {"hash": file_hash, "imports": imports}
-            self._imports_db_dirty = True
+            store.put(store_key, {"path": path, "hash": file_hash, "imports": imports})
         self._direct_imports[key] = imports
         return imports
 
@@ -534,33 +533,28 @@ class BuildCache:
                     return False
             except OSError:
                 pass  # no record yet
-            for name in (*SCAN_FILES, *LEGACY_ENTRIES):
+            for name in (*SCAN_DIRS, *LEGACY_ENTRIES):
                 path = self.cache_dir / name
                 if path.is_dir():
-                    shutil.rmtree(path)
+                    # A build of the old compiler may still be adding entries.
+                    # One left behind is never read: its key names that compiler.
+                    shutil.rmtree(path, ignore_errors=True)
                 elif path.exists():
                     path.unlink()
-            self._imports_db = {}
-            self._imports_db_dirty = False
             self._direct_imports.clear()
             _atomic_write_text(hash_file, current)
             return True
-
-    def save(self):
-        """Persist this process's new import scans."""
-        self._save_imports_db()
 
     def clear(self):
         """Clear the entire cache."""
         if self.cache_dir.exists():
             shutil.rmtree(self.cache_dir)
-        self._imports_db = {}
-        self._imports_db_dirty = False
         self._direct_imports.clear()
 
-    def import_scan_count(self) -> int:
-        """Number of persisted direct-import scans (for `build.py cache-status`)."""
-        return len(self._load_imports_db())
+    def scanned_files(self) -> List[str]:
+        """The source path of every persisted scan, one per resolution context
+        it was scanned in (for `build.py cache-status`)."""
+        return sorted(r["path"] for r in self._scan_store().records() if "path" in r)
 
     def get_transitive_dependencies(self, source_path: Path, visited: Optional[Set[str]] = None) -> Set[str]:
         """Get all transitive dependencies of a source file.
@@ -631,28 +625,20 @@ class ClosureStore:
     The caller's key carries everything else resolution reads (entry file,
     project root, dependencies, source roots, RITZ_PATH, interface mode);
     `identity` (ritz0's fingerprint) is folded into it. A failed resolution
-    is never recorded. The file lives with the import scans (`SCAN_FILES`)
-    and goes with them on a compiler change.
+    is never recorded. The records live beside the import scans (`SCAN_DIRS`)
+    and go with them on a compiler change.
     """
 
     def __init__(self, cache_dir: Path, identity: str):
-        self.cache_dir = Path(cache_dir)
+        self.store = EntryStore(Path(cache_dir) / CLOSURES_DIR)
         self.identity = identity
-        self._db: dict[str, dict] | None = None
 
     def _full_key(self, key: str) -> str:
         return f"{self.identity}\0{key}"
 
-    def _load(self) -> dict[str, dict]:
-        if self._db is None:
-            self._db = _read_json(self.cache_dir / CLOSURES_FILE)
-        return self._db
-
     def lookup(self, key: str) -> list[str] | None:
         """The recorded closure for `key`, or None if absent or stale."""
-        entry = self._load().get(self._full_key(key))
-        if not isinstance(entry, dict):
-            return None
+        entry = self.store.get(self._full_key(key))
         try:
             hashes = entry["hashes"]
             if any(_memo_file_hash(p) != h for p, h in hashes.items()):
@@ -661,7 +647,7 @@ class ClosureStore:
                 return None
             return list(entry["files"])
         except (KeyError, TypeError, AttributeError):
-            return None  # malformed: resolve again
+            return None  # absent or malformed: resolve again
 
     def record(self, key: str, closure: dict) -> None:
         """Record list_deps' `--record` output for `key`.
@@ -678,6 +664,4 @@ class ClosureStore:
             hashes[p] = digest
         entry = {"files": list(closure["files"]), "hashes": hashes,
                  "misses": sorted(closure["misses"])}
-        with _cache_lock(self.cache_dir):
-            self._db = _merge_json(self.cache_dir / CLOSURES_FILE,
-                                   {self._full_key(key): entry}, indent=None)
+        self.store.put(self._full_key(key), entry)

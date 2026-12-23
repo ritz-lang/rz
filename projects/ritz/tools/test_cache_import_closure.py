@@ -134,7 +134,6 @@ def test_warm_process_parses_only_changed_files(tmp_path):
 
     first = BuildCache(project_root=tmp_path)
     closure = first.get_transitive_dependencies(main)
-    first.save()
 
     second = BuildCache(project_root=tmp_path)
     counter = _counting(second)
@@ -161,7 +160,6 @@ def test_persisted_imports_are_per_resolution_context(tmp_path):
 
     plain = BuildCache(project_root=tmp_path)
     assert str((pkg / "lib" / "b.ritz").resolve()) not in plain.get_transitive_dependencies(main)
-    plain.save()
 
     rooted = BuildCache(project_root=tmp_path)
     rooted.set_import_context(project_root=pkg, source_roots=["lib"])
@@ -178,7 +176,6 @@ def test_persisted_imports_rescanned_when_target_vanishes(tmp_path):
     (src / "lib" / "b.ritz").write_text(B_V1)
     first = BuildCache(project_root=tmp_path)
     assert str((src / "lib" / "b.ritz").resolve()) in first.get_transitive_dependencies(main)
-    first.save()
 
     # Move b to a flat name: same import, different file, main unchanged.
     (src / "lib" / "b.ritz").rename(src / "lib.b.ritz")
@@ -192,8 +189,8 @@ def test_persisted_imports_rescanned_when_target_vanishes(tmp_path):
 # caller and was deleted. Pin the public API so a second artifact cache cannot
 # grow back unnoticed: a new method here needs a production caller first.
 BUILD_CACHE_API = {
-    "cache_dir", "clear", "get_transitive_dependencies", "import_scan_count",
-    "invalidate_if_compiler_changed", "save", "set_import_context",
+    "cache_dir", "clear", "get_transitive_dependencies",
+    "invalidate_if_compiler_changed", "scanned_files", "set_import_context",
 }
 
 
@@ -284,7 +281,6 @@ def test_cache_status_reports_import_scans(buildpy, tmp_path, capsys, monkeypatc
     main, _ = _write_tree(src, "reexport_via_mod")
     cache = BuildCache(project_root=tmp_path)
     cache.get_transitive_dependencies(main)
-    cache.save()
     buildpy._build_cache["ritz0"] = BuildCache(project_root=tmp_path)
     assert buildpy.cmd_cache_status(type("A", (), {"verbose": False})()) == 0
     out = capsys.readouterr().out

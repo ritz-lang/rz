@@ -472,8 +472,6 @@ def _cas_module_key_material(src: Path, cache: BuildCache, compiler: str,
         closure = cache.get_transitive_dependencies(src)
     except Exception:
         return None
-    # Persist fresh scans: a fully cached build never writes them otherwise.
-    cache._save_imports_db()
     result = _cas_key_material(src, closure, cache, compiler, flags)
     if result is not None:
         key, material = result
@@ -525,7 +523,7 @@ def cas_module_material(src: Path, cache: BuildCache, compiler: str,
 # `objects/` so `gc` trims it by least-recent use like any artifact; reading
 # it is not counted as a store hit or miss.
 #
-# Like the import-scan store (cache.IMPORTS_FILE) it trusts that unchanged
+# Like the import-scan store (cache.IMPORTS_DIR) it trusts that unchanged
 # files resolve their imports to the same files: a new file that shadows an
 # import elsewhere on the search path is not seen. RITZ_NO_KEY_MEMO=1
 # bypasses it.
@@ -716,7 +714,6 @@ def cas_closure(src: Path, project_root: Path) -> List[str]:
     with _CAS_CONTEXT_LOCK:
         cache.set_import_context(project_root=project_root)
         closure = cache.get_transitive_dependencies(src)
-        cache._save_imports_db()
     return sorted(p for p in closure if p != str(src))
 
 
