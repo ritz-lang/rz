@@ -244,20 +244,20 @@ fn oc_any_drop(sm: @&Sema) -> bool
     o.has_drop = Some(found)
     found
 
-# The struct `name` names: Sema's, or a nameless tuple's Sema made.
-fn oc_find_struct(sm: @&Sema, name_sv: StrView) -> *StructDef
-    let t: *StructDef = sema_tuple_struct(sm, name_sv)
-    if t != null
-        return t
-    sema_find_struct(sm, name_sv)
+# The struct `name` names: Sema's, or a nameless tuple's Sema made; None
+# when it names none.
+fn oc_find_struct(sm: @&Sema, name_sv: StrView) -> Option<*StructDef>
+    match sema_tuple_struct(sm, name_sv)
+        Some(t) => Some(t)
+        None => sema_find_struct(sm, name_sv)
 
 fn oc_move_only(sm: @&Sema, name: StrView) -> bool
     if name.ptr == null or name.len <= 0 or not oc_any_drop(sm)
         return false
     # A nameless tuple's struct is Sema's own, outside the struct map.
-    let t: *StructDef = sema_tuple_struct(sm, name)
-    if t != null
-        return own_fields_move_only_in(sm.pctx, sm.module, @sm.struct_map, t.fields)
+    match sema_tuple_struct(sm, name)
+        Some(t) => return own_fields_move_only_in(sm.pctx, sm.module, @sm.struct_map, t.fields)
+        None => pass
     own_type_is_move_only_in(sm.pctx, sm.module, @sm.struct_map, name)
 
 fn oc_field_move_only(sm: @&Sema, f: *StructField) -> bool
@@ -271,9 +271,9 @@ fn oc_has_drop_impl(sm: @&Sema, name_sv: StrView) -> bool
 fn oc_partly_movable(sm: @&Sema, name_sv: StrView) -> bool
     if oc_has_drop_impl(sm, name_sv)
         return false
-    let st: *StructDef = oc_find_struct(sm, name_sv)
-    if st == null
-        return false
+    let st: *StructDef = match oc_find_struct(sm, name_sv)
+        Some(found) => found
+        None => return false
     own_fields_move_only_in(sm.pctx, sm.module, @sm.struct_map, st.fields)
 
 # --- Paths ----------------------------------------------------------------
@@ -288,9 +288,9 @@ pub fn oc_path_count(b: *OcBind) -> i32
 # Add a path to `paths` for each move-only field of the struct `name`, the
 # parts of path `parent`; a path's index in `paths` is its bit.
 fn oc_add_paths(sm: @&Sema, paths:& Vec<OwnPath>, parent: i32, name_sv: StrView)
-    let st: *StructDef = oc_find_struct(sm, name_sv)
-    if st == null
-        return
+    let st: *StructDef = match oc_find_struct(sm, name_sv)
+        Some(found) => found
+        None => return
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
@@ -415,14 +415,12 @@ fn oc_new_bind(o: *OcState) -> *OcBind
 
 # The SemaVar index of the innermost local `name`, or None.
 fn oc_var_index(sm: @&Sema, name_sv: StrView) -> Option<i32>
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v == null
-        return None
+    let v: *SemaVar = sema_find_local(sm, name_sv)?
     Some(((v as i64 - sm.scope.data as i64) / sizeof(SemaVar)) as i32)
 
 # The LocalVar the emitter makes for the local `name` (ref_check's image of
-# it on Sema), or null.
-fn oc_local(sm: @&Sema, name_sv: StrView) -> *LocalVar
+# it on Sema), or None.
+fn oc_local(sm: @&Sema, name_sv: StrView) -> Option<*LocalVar>
     var env: RefEnv
     ref_local_in(ref_env_of_sema(@env, sm), name_sv)
 
@@ -433,16 +431,18 @@ fn oc_local_owns(sm: @&Sema, loc: *LocalVar, count: *i32) -> StrView
     *count = 0
     var name: StrView = lv_name(loc)
     if lv_var_type(loc) == TypeKind.Array
-        if lv_array_shape(loc) != null
-            let leaves: StructElems = own_shape_elems(lv_array_shape(loc))
-            if leaves.name.len == 0
-                return strview_empty()
-            *count = leaves.count
-            name = leaves.name
-        else if lv_array_elem_type(loc) == TypeKind.Struct and lv_array_size(loc) > 0
-            *count = lv_array_size(loc)
-        else
-            return strview_empty()
+        match lv_array_shape(loc)
+            Some(sh) =>
+                let leaves: StructElems = own_shape_elems(sh)
+                if leaves.name.len == 0
+                    return strview_empty()
+                *count = leaves.count
+                name = leaves.name
+            None =>
+                if lv_array_elem_type(loc) == TypeKind.Struct and lv_array_size(loc) > 0
+                    *count = lv_array_size(loc)
+                else
+                    return strview_empty()
     else if lv_var_type(loc) != TypeKind.Struct
         return strview_empty()
     if not oc_move_only(sm, name)
@@ -469,7 +469,7 @@ fn oc_annotate(sm: @&Sema, name: StrView)
 # move-only value.  `owned` is 1 when it starts out holding one.  Returns 1
 # when it is registered.
 fn oc_register(sm: @&Sema, name_sv: StrView) -> bool
-    let loc: *LocalVar = oc_local(sm, name_sv)
+    let loc: *LocalVar = oc_local(sm, name_sv).unwrap_or(null)
     var count: i32 = 0
     var tname_sv: StrView = strview_empty()
     if loc != null
@@ -477,9 +477,11 @@ fn oc_register(sm: @&Sema, name_sv: StrView) -> bool
     if tname_sv.ptr == null and (loc == null or lv_var_type(loc) != TypeKind.Array)
         # A user enum value (`var s = E.V(x)`): Sema's own type of it, where
         # the image of its LocalVar can't say.
-        let v: *SemaVar = sema_find_local(sm, name_sv)
-        if v != null and v.kind == TypeKind.Struct and user_enum_index(sm.pctx, v.type_name).is_some() and oc_move_only(sm, v.type_name)
-            tname_sv = v.type_name
+        match sema_find_local(sm, name_sv)
+            Some(v) =>
+                if v.kind == TypeKind.Struct and user_enum_index(sm.pctx, v.type_name).is_some() and oc_move_only(sm, v.type_name)
+                    tname_sv = v.type_name
+            None => pass
     if tname_sv.ptr == null
         return false
     oc_register_as(sm, name_sv, tname_sv, count)
@@ -728,48 +730,37 @@ fn oc_member_root(e: *Expr) -> *Expr
         r = r.left
     r
 
-# Field `idx` of the struct `name`, or null.
-fn oc_struct_field(sm: @&Sema, name_sv: StrView, idx: i32) -> *StructField
-    let st: *StructDef = oc_find_struct(sm, name_sv)
-    if st == null
-        return null
-    var f: *StructField = st.fields
-    var i: i32 = 0
-    while f != null and i < idx
-        f = f.next
-        i += 1
-    f
+# Field `idx` of the struct `name`; None when there is no such struct or field.
+fn oc_struct_field(sm: @&Sema, name_sv: StrView, idx: i32) -> Option<*StructField>
+    let st: *StructDef = oc_find_struct(sm, name_sv)?
+    get_field_type(st, idx)
 
 # A member path `x.f1...fn` rooted at a registered single-value binding x:
 # fn's field, with x (*out_b) and the first struct along the path that has
-# its own drop (*out, empty if none); else null.
-fn oc_member_path(sm: @&Sema, e: *Expr, out_b: **OcBind, out: *StrView) -> *StructField
+# its own drop (*out, empty if none); else None.
+fn oc_member_path(sm: @&Sema, e: *Expr, out_b: **OcBind, out: *StrView) -> Option<*StructField>
     if e.kind != ExprKind.Member or e.left == null
-        return null
+        return None
     let l: *Expr = e.left
     var tname: StrView = strview_empty()
     if l.kind == ExprKind.Ident
         let b: *OcBind = oc_lookup(sm, l.ident)
         if b == null or b.count > 0
-            return null
+            return None
         tname = b.type_name
         *out_b = b
     else
-        let pf: *StructField = oc_member_path(sm, l, out_b, out)
-        if pf == null or pf.field_type != TypeKind.Struct
-            return null
+        let pf: *StructField = oc_member_path(sm, l, out_b, out)?
+        if pf.field_type != TypeKind.Struct
+            return None
         tname = pf.field_type_name
-    let st: *StructDef = oc_find_struct(sm, tname)
-    if st == null
-        return null
-    let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
-    if idx < 0
-        return null
+    let st: *StructDef = oc_find_struct(sm, tname)?
+    let f: *StructField = field_named(st, e.ident)?
     if l.kind == ExprKind.Ident
         *out = strview_empty()
     if out.ptr == null and oc_has_drop_impl(sm, tname)
         *out = tname
-    oc_struct_field(sm, tname, idx)
+    Some(f)
 
 # Where a member path `e` lands in a binding's paths: the deepest path along
 # it (-1 for the binding itself), and whether `e` ends on that path.
@@ -790,8 +781,9 @@ pub fn oc_path_of(b: *OcBind, e: *Expr) -> OcPathOf
         return OcPathOf { path: up.path, exact: false }
     OcPathOf { path: path, exact: true }
 
-# The fn a call `e` calls (a local fn value's signature, else the fn).
-fn oc_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+# The fn a call `e` calls (a local fn value's signature, else the fn); None
+# when it is unknown.
+fn oc_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     rs_call_fn(sm, e)
 
 # The move-only struct type a call or method call returns by value (its length
@@ -800,9 +792,13 @@ fn oc_call_ret_type(sm: @&Sema, e: *Expr) -> StrView
     var f: *FnDef = null
     match e.kind
         ExprKind.Call =>
-            f = oc_call_fn(sm, e)
+            match oc_call_fn(sm, e)
+                Some(d) => f = d
+                None => return strview_empty()
         ExprKind.Method =>
-            f = rs_method_def(sm, e)
+            match rs_method_def(sm, e)
+                Some(d) => f = d
+                None => return strview_empty()
         _ => pass
     if f == null or f.return_type != TypeKind.Struct or f.return_type_name.len <= 0
         return strview_empty()
@@ -818,13 +814,15 @@ fn oc_temp_field_move_only(sm: @&Sema, e: *Expr) -> bool
     let name_sv: StrView = oc_call_ret_type(sm, l)
     if name_sv.ptr == null
         return false
-    let st: *StructDef = sema_find_struct(sm, name_sv)
-    if st == null
-        return false
-    let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
-    if idx < 0
-        return false
-    oc_field_move_only(sm, oc_struct_field(sm, name_sv, idx))
+    let st: *StructDef = match sema_find_struct(sm, name_sv)
+        Some(found) => found
+        None => return false
+    let idx: i32 = match find_field_index(st, e.ident)
+        Some(i) => i
+        None => return false
+    match oc_struct_field(sm, name_sv, idx)
+        Some(f) => oc_field_move_only(sm, f)
+        None => false
 
 # What a `p[i]` reads through, as oc_buffer_value_struct sees it.
 enum OcBufElem
@@ -929,18 +927,18 @@ fn oc_through(sm: @&Sema, e0: *Expr) -> bool
         else
             if e.kind != ExprKind.Ident
                 return false
-            let sv: *SemaVar = sema_find_local(sm, e.ident)
-            if sv == null
-                return false
+            let sv: *SemaVar = match sema_find_local(sm, e.ident)
+                Some(found) => found
+                None => return false
             if oc_lent_payload(sm, e)
                 return true
             # an impl's `self:&` is a `*C` local the emitter
             # never marks lent; its field is behind the reference all the same.
             if sv.lent != null and sv.lent.is_self_borrow and e != e0
                 return true
-            let loc: *LocalVar = oc_local(sm, e.ident)
-            if loc == null
-                return false
+            let loc: *LocalVar = match oc_local(sm, e.ident)
+                Some(l) => l
+                None => return false
             return lv_is_lent(loc)
         let elem: bool = (e.kind == ExprKind.Index and e.right != null
                           and e.right.kind != ExprKind.Range)
@@ -1007,20 +1005,28 @@ fn oc_nd_index_shape(sm: @&Sema, e: *Expr) -> Option<NdIndex>
     var sh: *ArrayShape = null
     match base.kind
         ExprKind.Ident =>
-            if sema_find_local(sm, base.ident) != null
-                let loc: *LocalVar = oc_local(sm, base.ident)
+            if sema_find_local(sm, base.ident).is_some()
+                let loc: *LocalVar = oc_local(sm, base.ident).unwrap_or(null)
                 if loc != null and lv_var_type(loc) == TypeKind.Array
-                    sh = lv_array_shape(loc)
+                    match lv_array_shape(loc)
+                        Some(found) => sh = found
+                        None => pass
                 else if loc != null and ref_is_pointer(lv_var_type(loc))
-                    sh = lv_pointee_array_shape(loc)
+                    match lv_pointee_array_shape(loc)
+                        Some(found) => sh = found
+                        None => pass
             else
-                let g: *GlobalVarDef = sbk_global(sm, base.ident)
-                if g != null and g.var_type == TypeKind.Array
-                    sh = g.array_shape
+                match sbk_global(sm, base.ident)
+                    Some(g) =>
+                        if g.var_type == TypeKind.Array
+                            sh = g.array_shape
+                    None => pass
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, base)
-            if f != null and f.field_type == TypeKind.Array
-                sh = f.array_shape
+            match rs_field(sm, base)
+                Some(f) =>
+                    if f.field_type == TypeKind.Array
+                        sh = f.array_shape
+                None => pass
         _ => pass
     if sh == null or depth > sh.rank
         return None
@@ -1053,7 +1059,7 @@ fn oc_moves_global(sm: @&Sema, e: *Expr) -> *Expr
         r = r.left
     if r == null or r.kind != ExprKind.Ident
         return null
-    if sema_find_local(sm, r.ident) != null or sbk_global(sm, r.ident) == null
+    if sema_find_local(sm, r.ident).is_some() or sbk_global(sm, r.ident).is_none()
         return null
     let name: StrView = match oc_value_struct(sm, e)
         Some(found) => found
@@ -1087,15 +1093,15 @@ fn oc_walk_args(sm: @&Sema, a0: *Expr, p0: *Param)
 
 # The method a receiver names, as emitter_types' method_recv_type_name does:
 # on the struct of a local receiver.
-fn oc_recv_def(sm: @&Sema, e: *Expr) -> *FnDef
+fn oc_recv_def(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     let recv: *Expr = e.left
     if recv == null or recv.kind != ExprKind.Ident
-        return null
-    if sema_find_local(sm, recv.ident) == null
-        return null
-    let loc: *LocalVar = oc_local(sm, recv.ident)
-    if loc == null or lv_name(loc).is_empty()
-        return null
+        return None
+    if sema_find_local(sm, recv.ident).is_none()
+        return None
+    let loc: *LocalVar = oc_local(sm, recv.ident)?
+    if lv_name(loc).is_empty()
+        return None
     sema_method_fn(sm, lv_name(loc), e.ident)
 
 # ptr_levels_of's question on Sema: the struct S when `x` is a `**S` (or
@@ -1106,19 +1112,25 @@ fn oc_ptr_ptr_struct(sm: @&Sema, x: *Expr) -> StrView
     var name: StrView = strview_empty()
     match x.kind
         ExprKind.Ident =>
-            if sema_find_local(sm, x.ident) != null
-                let loc: *LocalVar = oc_local(sm, x.ident)
-                if loc == null or lv_var_type(loc) != TypeKind.PtrPtr
+            if sema_find_local(sm, x.ident).is_some()
+                let loc: *LocalVar = match oc_local(sm, x.ident)
+                    Some(l) => l
+                    None => return strview_empty()
+                if lv_var_type(loc) != TypeKind.PtrPtr
                     return strview_empty()
                 name = lv_name(loc)
             else
-                let g: *GlobalVarDef = sbk_global(sm, x.ident)
-                if g == null or g.var_type != TypeKind.PtrPtr
+                let g: *GlobalVarDef = match sbk_global(sm, x.ident)
+                    Some(found) => found
+                    None => return strview_empty()
+                if g.var_type != TypeKind.PtrPtr
                     return strview_empty()
                 name = g.pointee_type_name
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, x)
-            if f == null or f.field_type != TypeKind.PtrPtr
+            let f: *StructField = match rs_field(sm, x)
+                Some(found) => found
+                None => return strview_empty()
+            if f.field_type != TypeKind.PtrPtr
                 return strview_empty()
             name = f.field_type_name
         ExprKind.Cast =>
@@ -1127,14 +1139,16 @@ fn oc_ptr_ptr_struct(sm: @&Sema, x: *Expr) -> StrView
             name = x.ident
         ExprKind.Call =>
             # `f()` with `f() -> **S`, spelled with a `ptr_` per level past two.
-            let fd: *FnDef = oc_call_fn(sm, x)
-            if fd == null or fd.return_type != TypeKind.PtrPtr or fd.return_type_name.ptr == null
+            let fd: *FnDef = match oc_call_fn(sm, x)
+                Some(found) => found
+                None => return strview_empty()
+            if fd.return_type != TypeKind.PtrPtr or fd.return_type_name.ptr == null
                 return strview_empty()
             name = fd.return_type_name
             while name.len > 4 and name.starts_with("ptr_")
                 name = name.skip(4)
         _ => pass
-    if name.ptr == null or name.len <= 0 or sema_find_struct(sm, name) == null
+    if name.ptr == null or name.len <= 0 or sema_find_struct(sm, name).is_none()
         return strview_empty()
     name
 
@@ -1148,7 +1162,9 @@ fn oc_check_ref_receiver(sm: @&Sema, e: *Expr)
         match oc_buffer_value_struct(sm, e.left)
             OcBufElem.Struct(elem) => name = elem
             _ => return
-        m = sema_method_fn(sm, name, e.ident)
+        match sema_method_fn(sm, name, e.ident)
+            Some(d) => m = d
+            None => return
     else
         var env: RefEnv
         # Bound before `.unwrap_or`, so a generic's
@@ -1158,13 +1174,17 @@ fn oc_check_ref_receiver(sm: @&Sema, e: *Expr)
         if t.name.len > 0
             name = t.name
             is_ptr = ref_is_pointer(t.kind)
-            m = rs_method_def(sm, e)
+            match rs_method_def(sm, e)
+                Some(d) => m = d
+                None => return      # no method: nothing to move out
         else
             match oc_member_value_struct(sm, e.left)
                 Some(fs) =>
                     # `p[i].f.m()` through a Vec or Span: f's struct.
                     name = fs
-                    m = sema_method_fn(sm, name, e.ident)
+                    match sema_method_fn(sm, name, e.ident)
+                        Some(d) => m = d
+                        None => return
                 None =>
                     # `p.m()` with `p: **S` (or deeper): the method is S's and the
                     # receiver is behind a pointer.
@@ -1173,7 +1193,9 @@ fn oc_check_ref_receiver(sm: @&Sema, e: *Expr)
                         return
                     name = ppname
                     is_ptr = true
-                    m = sema_method_fn(sm, name, e.ident)
+                    match sema_method_fn(sm, name, e.ident)
+                        Some(d) => m = d
+                        None => return
     if m == null or m.params == null or not oc_param_moves(m.params) or m.params.is_borrow
         return
     if not m.params.name.eq("self")
@@ -1236,11 +1258,15 @@ enum LentRead
 fn oc_lent_name(sm: @&Sema, e: *Expr, how: LentRead) -> StrView
     if e == null or e.kind != ExprKind.Ident
         return strview_empty()
-    let v: *SemaVar = sema_find_local(sm, e.ident)
-    if v == null or v.lent == null
+    let v: *SemaVar = match sema_find_local(sm, e.ident)
+        Some(found) => found
+        None => return strview_empty()
+    if v.lent == null
         return strview_empty()
-    let loc: *LocalVar = oc_local(sm, e.ident)
-    if loc == null or lv_name(loc).is_empty()
+    let loc: *LocalVar = match oc_local(sm, e.ident)
+        Some(l) => l
+        None => return strview_empty()
+    if lv_name(loc).is_empty()
         return strview_empty()
     let p: *Param = v.lent
     let arr: bool = lv_is_lent(loc) and lv_var_type(loc) == TypeKind.Array   # lent_array_ident
@@ -1302,9 +1328,9 @@ fn oc_lent_walk(sm: @&Sema, e: *Expr, mv: i32)
             if e.func_name.len == 6 and e.func_name.eq("sizeof")
                 return
             var p: *Param = null
-            let f: *FnDef = oc_call_fn(sm, e)
-            if f != null
-                p = f.params
+            match oc_call_fn(sm, e)
+                Some(f) => p = f.params
+                None => pass
             var a: *Expr = e.args
             while a != null
                 oc_lent_walk(sm, a, if oc_param_moves(p) then 1 else 0)
@@ -1314,9 +1340,11 @@ fn oc_lent_walk(sm: @&Sema, e: *Expr, mv: i32)
         ExprKind.Method =>
             oc_lent_walk(sm, e.left, 0)
             var mp: *Param = null
-            let m: *FnDef = oc_recv_def(sm, e)
-            if m != null and m.params != null
-                mp = m.params.next
+            match oc_recv_def(sm, e)
+                Some(m) =>
+                    if m.params != null
+                        mp = m.params.next
+                None => pass
             var a: *Expr = e.args
             while a != null
                 oc_lent_walk(sm, a, if oc_param_moves(mp) then 1 else 0)
@@ -1387,13 +1415,14 @@ fn oc_lent_stmt(sm: @&Sema, stmt: *Stmt)
 fn oc_walk_member(sm: @&Sema, e: *Expr, mv: i32)
     var b: *OcBind = null
     var dn: StrView = strview_empty()
-    let f: *StructField = oc_member_path(sm, e, @b, @dn)
-    if f == null
-        var lmv: i32 = 0
-        if mv == 1 and oc_temp_field_move_only(sm, e)
-            lmv = 1
-        oc_walk(sm, e.left, lmv)
-        return
+    let f: *StructField = match oc_member_path(sm, e, @b, @dn)
+        Some(found) => found
+        None =>
+            var lmv: i32 = 0
+            if mv == 1 and oc_temp_field_move_only(sm, e)
+                lmv = 1
+            oc_walk(sm, e.left, lmv)
+            return
     let root: *Expr = oc_member_root(e)
     let line: i32 = root.span.line
     let col: i32 = root.span.col
@@ -1501,29 +1530,32 @@ fn oc_walk(sm: @&Sema, e: *Expr, mv: i32)
             if e.func_name.len == 6 and e.func_name.eq("sizeof")
                 return
             var p: *Param = null
-            let f: *FnDef = oc_call_fn(sm, e)
-            if f != null
-                p = f.params
+            match oc_call_fn(sm, e)
+                Some(f) => p = f.params
+                None => pass
             oc_walk_args(sm, e.args, p)
         ExprKind.Method =>
             # A by-value `self` takes the receiver; a call result
             # as receiver of a method ritz1 can't find stays a move.
-            let m: *FnDef = oc_recv_def(sm, e)
+            let recv_def: Option<*FnDef> = oc_recv_def(sm, e)
             var rmv: i32 = 0
-            let taken: *FnDef = rs_method_def(sm, e)
-            if taken == null and e.left != null and (e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method)
-                rmv = 1
-            if taken != null and param_self_is_value(taken.params)
-                rmv = 1
+            match rs_method_def(sm, e)
+                Some(taken) =>
+                    if param_self_is_value(taken.params)
+                        rmv = 1
+                None =>
+                    if e.left != null and (e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method)
+                        rmv = 1
             # `.unwrap` of a move-only Option/Result consumes the carrier.
             oc_note_unwrap(sm, e, @rmv)
             oc_check_ref_receiver(sm, e)
             oc_walk(sm, e.left, rmv)
             var mp: *Param = null
-            if m != null
-                mp = m.params
-                if mp != null
-                    mp = mp.next
+            match recv_def
+                Some(m) =>
+                    if m.params != null
+                        mp = m.params.next
+                None => pass
             oc_walk_args(sm, e.args, mp)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
@@ -1672,14 +1704,13 @@ fn oc_check_stmt(sm: @&Sema, stmt: *Stmt)
             # `x.f... = v`: v first, as ritz0 checks it, since
             # it can move what is stored to; then the path is owned again.
             var pb: *OcBind = null
-            var pf: *StructField = null
-            if stmt.assign_target.len == 0 and t != null and t.kind == ExprKind.Member
-                var dn: StrView = strview_empty()
-                pf = oc_member_path(sm, t, @pb, @dn)
-            if pf == null and stmt.assign_target.len == 0 and t != null and t.kind != ExprKind.Ident
+            var dn: StrView = strview_empty()
+            let to_member: bool = stmt.assign_target.len == 0 and t != null and t.kind == ExprKind.Member
+            let pf: Option<*StructField> = if to_member then oc_member_path(sm, t, @pb, @dn) else None
+            if pf.is_none() and stmt.assign_target.len == 0 and t != null and t.kind != ExprKind.Ident
                 oc_walk(sm, t, 0)
             oc_walk(sm, stmt.assign_value, 1)
-            if pf != null
+            if pf.is_some()
                 let at: OcPathOf = oc_path_of(pb, t)
                 let root: *Expr = oc_member_root(t)
                 oc_store_path(sm, pb, at.path, at.exact as i32, root.span.line, root.span.col)
@@ -1798,13 +1829,12 @@ fn oc_stmt_end(sm: @&Sema, stmt: *Stmt)
             oc_decl(sm, stmt)
         StmtKind.TupleDecl =>
             # each name owns the element it was bound to.
-            var tup: *StructDef = null
             let un_sv: StrView = oc_sema_struct(sm, stmt.var_init)
-            if un_sv.ptr != null
-                tup = oc_find_struct(sm, un_sv)
             var f: *StructField = null
-            if tup != null
-                f = tup.fields
+            if un_sv.ptr != null
+                match oc_find_struct(sm, un_sv)
+                    Some(tup) => f = tup.fields
+                    None => pass
             oc_tuple_name(sm, stmt.var_name, f)
             if f != null
                 f = f.next
@@ -1885,8 +1915,10 @@ fn oc_decl(sm: @&Sema, stmt: *Stmt)
         oc_register_as(sm, stmt.var_name, vn_sv, count)
 
 fn oc_check_uninit_array(sm: @&Sema, stmt: *Stmt)
-    let loc: *LocalVar = oc_local(sm, stmt.var_name)
-    if loc == null or lv_var_type(loc) != TypeKind.Array
+    let loc: *LocalVar = match oc_local(sm, stmt.var_name)
+        Some(l) => l
+        None => return
+    if lv_var_type(loc) != TypeKind.Array
         return
     var count: i32 = 0
     if oc_local_owns(sm, loc, @count).ptr == null
@@ -2107,7 +2139,7 @@ fn oc_start_unwritten(sm: @&Sema, stmt: *Stmt)
     let b: *OcBind = oc_lookup(sm, stmt.var_name)
     if b == null or b.count > 0
         return
-    if oc_path_count(b) == 0 and not oc_has_drop_impl(sm, b.type_name) and oc_find_struct(sm, b.type_name) != null
+    if oc_path_count(b) == 0 and not oc_has_drop_impl(sm, b.type_name) and oc_find_struct(sm, b.type_name).is_some()
         # Move-only only through a type argument (`Vec<Res>`: a `*Res`
         # field): no part has drop glue, so nothing starts unwritten.
         return
@@ -2402,7 +2434,7 @@ fn oc_scrutinee_builds(sm: @&Sema, e: *Expr) -> bool
             let name: StrView = user_variant_ctor_enum(sm.pctx, e)
             if name.ptr != null
                 return true
-            if e.call_type_suffix.len == 0 and sema_find_fn(sm, e.func_name) == null
+            if e.call_type_suffix.len == 0 and sema_find_fn(sm, e.func_name).is_none()
                 if generic_enum_of_variant(sm.pctx, e.func_name).is_some()
                     return true
             return false
@@ -2432,9 +2464,11 @@ fn oc_scrutinee_moved(sm: @&Sema, e: *Expr) -> bool
     if k == ExprKind.Member
         var b: *OcBind = null
         var dn: StrView = strview_empty()
-        let f: *StructField = oc_member_path(sm, e, @b, @dn)
-        if f != null and dn.ptr == null and oc_field_move_only(sm, f)
-            return true
+        match oc_member_path(sm, e, @b, @dn)
+            Some(f) =>
+                if dn.ptr == null and oc_field_move_only(sm, f)
+                    return true
+            None => pass
     false
 
 # does a match on `e` own nothing because something else owns
@@ -2452,13 +2486,12 @@ fn oc_match_lent(sm: @&Sema, e: *Expr) -> bool
             r = r.operand
     if r == null or r.kind != ExprKind.Ident
         return false
-    let v: *SemaVar = sema_find_local(sm, r.ident)
-    if v == null
-        return false
-    let n: *RsNote = rs_note(sm, v)
-    if n == null
-        return false
-    n.caller_place
+    let v: *SemaVar = match sema_find_local(sm, r.ident)
+        Some(found) => found
+        None => return false
+    match rs_note(sm, v)
+        Some(n) => n.caller_place
+        None => false
 
 # `x` of a tagged constructor `Some(x)` / `Ok(x)` / `Err(x)`, which builds
 # its enum where it stands; null for any other `e`.

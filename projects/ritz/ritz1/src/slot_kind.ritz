@@ -145,8 +145,10 @@ pub fn slot_kind_array_assign(sm: @&Sema, st: *Stmt)
 fn sk_global_array_assign(sm: @&Sema, st: *Stmt)
     if sema_is_local(sm, st.assign_target)
         return
-    let g: *GlobalVarDef = sbk_global(sm, st.assign_target)
-    if g == null or g.var_type != TypeKind.Array or g.array_shape != null or g.array_size <= 0
+    let g: *GlobalVarDef = match sbk_global(sm, st.assign_target)
+        Some(found) => found
+        None => return
+    if g.var_type != TypeKind.Array or g.array_shape != null or g.array_size <= 0
         return
     let want: ArrayDims = array_dims_1d(g.array_size, g.array_elem_type, g.array_elem_type_name)
     sk_array_length(sm, st, @want, st.assign_value)
@@ -190,7 +192,7 @@ fn sk_store(sm: @&Sema, st: *Stmt, what: StrView, name_sv: StrView, t: TypeKind,
     eprints(": mismatching types\n")
 
 fn sk_store_field(sm: @&Sema, st: *Stmt, fd: *StructField)
-    if fd == null or fd.field_type == TypeKind.Array
+    if fd.field_type == TypeKind.Array
         return
     sk_store(sm, st, "field ", fd.name, fd.field_type, fd.field_type_name, fd.ptr_pointee)
 
@@ -202,39 +204,45 @@ pub fn slot_kind_assign(sm: @&Sema, st: *Stmt)
             if st.assign_target.len == 0
                 let target: *Expr = st.if_cond as *Expr
                 if target != null and target.kind == ExprKind.Member
-                    sk_store_field(sm, st, sbk_member_field(sm, target))
+                    match sbk_member_field(sm, target)
+                        Some(fd) =>
+                            sk_store_field(sm, st, fd)
+                        None => pass
                 return
-            let v: *SemaVar = sema_find_local(sm, st.assign_target)
-            if v == null
-                return
+            let v: *SemaVar = match sema_find_local(sm, st.assign_target)
+                Some(found) => found
+                None => return
             var t: TypeKind = v.kind
             if v.narrow != TypeKind.Void
                 t = v.narrow
             sk_store(sm, st, "", st.assign_target, t, v.type_name, v.pointee)
         StmtKind.LocalFieldAssign =>
-            let base: *SemaVar = sema_find_local(sm, st.var_name)
-            if base == null
-                return
-            let sd: *StructDef = sema_find_struct(sm, base.type_name)
-            if sd == null
-                return
-            let idx: i32 = find_field_index(sd, st.assign_target).unwrap_or(-1)
-            if idx >= 0
-                sk_store_field(sm, st, get_field_type(sd, idx))
+            let base: *SemaVar = match sema_find_local(sm, st.var_name)
+                Some(found) => found
+                None => return
+            let sd: *StructDef = match sema_find_struct(sm, base.type_name)
+                Some(d) => d
+                None => return
+            match field_named(sd, st.assign_target)
+                Some(fd) =>
+                    sk_store_field(sm, st, fd)
+                None => pass
         _ => pass
 
 # --- A struct literal's fields --------------------------------------------------
 
 # `S { f: v, .. }`: each value lands in its field, refused at the value.
 pub fn slot_kind_struct_lit(sm: @&Sema, e: *Expr)
-    let sd: *StructDef = sema_find_struct(sm, e.ident)
-    if sd == null
-        return
+    let sd: *StructDef = match sema_find_struct(sm, e.ident)
+        Some(d) => d
+        None => return
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        let idx: i32 = find_field_index(sd, fi.name).unwrap_or(-1)
-        if idx >= 0 and fi.value != null
-            sk_field(sm, sd, get_field_type(sd, idx), fi.value)
+        match field_named(sd, fi.name)
+            Some(fd) =>
+                if fi.value != null
+                    sk_field(sm, sd, fd, fi.value)
+            None => pass
         fi = fi.next
 
 fn sk_field(sm: @&Sema, sd: *StructDef, fd: *StructField, v: *Expr)
@@ -302,8 +310,9 @@ fn sk_tail_value(sm: @&Sema, fd: *FnDef, v: *Expr, other: i32, line: i32, col: i
         sk_eprint_slot(fd.return_type, tname, @f)
         eprint_char('\n')
 
-# The local a place reads from: `x` of `x.f`, `x[i]`, `x.m()` and `*x`.
-fn sk_root(e: *Expr) -> *Expr
+# The name a place reads from: `x` of `x.f`, `x[i]`, `x.m()` and `*x`;
+# None when the place starts at no name.
+fn sk_root_name(e: *Expr) -> Option<StrView>
     var x: *Expr = e
     while x != null
         match x.kind
@@ -311,19 +320,21 @@ fn sk_root(e: *Expr) -> *Expr
                 x = x.left
             ExprKind.Unary =>
                 x = x.operand
+            ExprKind.Ident =>
+                return Some(x.ident)
             _ =>
-                return x
-    null
+                return None
+    None
 
 # 1 if `v` reads a `let` of `stmts`: the walk reaches a block's tail before
 # the block's scope is bound, so Sema would read an outer namesake.
 fn sk_block_local(stmts: *Stmt, v: *Expr) -> bool
-    let e: *Expr = sk_root(v)
-    if e == null or e.kind != ExprKind.Ident
-        return false
+    let name: StrView = match sk_root_name(v)
+        Some(n) => n
+        None => return false
     var st: *Stmt = stmts
     while st != null
-        if st.kind == StmtKind.VarDecl and st.var_name.eq(e.ident)
+        if st.kind == StmtKind.VarDecl and st.var_name.eq(name)
             return true
         st = st.next
     false
@@ -352,8 +363,8 @@ fn sk_tail_stmt(sm: @&Sema, fd: *FnDef, st: *Stmt, line: i32, col: i32)
     # arm reading a local (or nesting an `if` / `match`) is left to the emitter.
     var arm: *MatchArm = st.if_then as *MatchArm
     while arm != null
-        let root: *Expr = sk_root(arm.body)
-        if not arm.is_pass and arm.body != null and (root == null or root.kind != ExprKind.Ident) and arm.body.kind != ExprKind.If and arm.body.kind != ExprKind.Match
+        let rooted: bool = sk_root_name(arm.body).is_some()
+        if not arm.is_pass and arm.body != null and not rooted and arm.body.kind != ExprKind.If and arm.body.kind != ExprKind.Match
             sk_tail_value(sm, fd, arm.body, 1, line, col)
         arm = arm.next
 

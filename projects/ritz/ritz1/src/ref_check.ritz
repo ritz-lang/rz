@@ -95,11 +95,11 @@ fn ref_of_local(loc: *LocalVar) -> Option<RefTy>
         if lv_pointee_type(loc) == TypeKind.Array
             r.ref_size = lv_pointee_array_size(loc)
             r.ref_elem = lv_pointee_array_elem_type(loc)
-            r.ref_shape = lv_pointee_array_shape(loc)
+            r.ref_shape = lv_pointee_array_shape(loc).unwrap_or(null)
         return Some(r)
     match t
         TypeKind.Array =>
-            return Some(ref_new_array(lv_array_elem_type(loc), lv_array_elem_pointee(loc), lv_name(loc), lv_array_shape(loc), lv_array_size(loc)))
+            return Some(ref_new_array(lv_array_elem_type(loc), lv_array_elem_pointee(loc), lv_name(loc), lv_array_shape(loc).unwrap_or(null), lv_array_size(loc)))
         TypeKind.PtrPtr =>
             return None
         _ => pass
@@ -109,34 +109,30 @@ fn ref_of_local(loc: *LocalVar) -> Option<RefTy>
 pub fn ref_names_local(env: *RefEnv, name_sv: StrView) -> bool
     if env.s != null
         return env.s.find_local_idx(name_sv).is_some()
-    sema_find_local(env.sm, name_sv) != null
+    sema_find_local(env.sm, name_sv).is_some()
 
 # The local `name` names, as the emitter keeps it: its LocalVar, or on Sema
-# the image RsNote keeps of it. Null when it names none, or a local Sema
+# the image RsNote keeps of it. None when it names none, or a local Sema
 # can't type (ref_names_local tells the two apart).
-pub fn ref_local_in(env: *RefEnv, name_sv: StrView) -> *LocalVar
+pub fn ref_local_in(env: *RefEnv, name_sv: StrView) -> Option<*LocalVar>
     if env.s != null
-        let idx: i32 = env.s.find_local_idx(name_sv).unwrap_or(-1)
-        if idx < 0
-            return null
-        return env.s.local_at(idx)
-    let v: *SemaVar = sema_find_local(env.sm, name_sv)
-    if v == null
-        return null
-    var n: *RsNote = rs_note(env.sm, v)
-    if n != null and n.has_loc
-        return @n.loc
-    # A binding no hook made an image of: Sema's own type of it.
-    if n == null
-        n = rs_note_new(env.sm, v)
+        return Some(env.s.local_at(env.s.find_local_idx(name_sv)?))
+    let v: *SemaVar = sema_find_local(env.sm, name_sv)?
+    # A binding no hook made an image of gets a fresh note (no loc yet):
+    # Sema's own type of it, below.
+    let n: *RsNote = match rs_note(env.sm, v)
+        Some(found) => found
+        None => rs_note_new(env.sm, v)
+    if n.has_loc
+        return Some(@n.loc)
     match rs_default_loc(env.sm, v)
         Some(loc) =>
             n.loc = loc
             n.has_loc = true
         None =>
             n.has_loc = false
-            return null
-    @n.loc
+            return None
+    Some(@n.loc)
 
 # The LocalVar add_local_full makes, with nothing else known yet.
 pub fn rs_loc_new(loc: *LocalVar, name_sv: StrView, var_type: TypeKind, type_name_sv: StrView, pointee: TypeKind, arr_size: i32, arr_elem: TypeKind)
@@ -173,25 +169,26 @@ pub fn rs_default_loc(sm: @&Sema, v: *SemaVar) -> Option<LocalVar>
     Some(loc)
 
 pub fn ref_of_ident_in(env: *RefEnv, name_sv: StrView) -> Option<RefTy>
-    let loc: *LocalVar = ref_local_in(env, name_sv)
+    let loc: *LocalVar = ref_local_in(env, name_sv).unwrap_or(null)
     if loc != null
         var r: RefTy = ref_of_local(loc)?
         # the U of an `@*U` / `@&*U` binding is Sema's fact, on
         # its note.  Nothing on the emitter's lowering path read it.
         if env.sm != null and ref_is_pointer(r.kind)
-            let n: *RsNote = rs_note(env.sm, sema_find_local(env.sm, name_sv))
-            if n != null
-                r.ptr_pointee = n.ptr_pointee
+            match sema_find_local(env.sm, name_sv)
+                Some(v) =>
+                    match rs_note(env.sm, v)
+                        Some(n) => r.ptr_pointee = n.ptr_pointee
+                        None => pass
+                None => pass
         return Some(r)
     if ref_names_local(env, name_sv)
         return None
     var g: *GlobalVarDef = null
     if env.s != null
-        g = env.s.find_global(name_sv)
+        g = env.s.find_global(name_sv)?
     else
-        g = sbk_global(env.sm, name_sv)
-    if g == null
-        return None
+        g = sbk_global(env.sm, name_sv)?
     if ref_is_pointer(g.var_type)
         return Some(ref_new(g.var_type, g.pointee_type, g.pointee_type_name))
     match g.var_type
@@ -277,15 +274,16 @@ fn ref_member_pointee(env: *RefEnv, e: *Expr, f: *StructField) -> TypeKind
 pub fn ref_of_array_field(f: *StructField) -> RefTy
     ref_new_array(f.array_elem_type, f.array_elem_pointee, f.array_elem_type_name, f.array_shape, f.array_size)
 
-# The method `e` (ExprKind.Method) calls, on the receiver's own type.
-pub fn ref_method_def(s: @&EmitterState, e: *Expr) -> *FnDef
+# The method `e` (ExprKind.Method) calls, on the receiver's own type; None
+# when it reaches none.
+pub fn ref_method_def(s: @&EmitterState, e: *Expr) -> Option<*FnDef>
     # An element through, `p[i].m()`, is the element's type: ref_ty_of gives `p[i]`
     # the Vec's own name.
     let through: Option<StrView> = index_through_struct(s, e.left)
     if through.is_some()
         let en: StrView = through.unwrap_or(no_name())
         if unnamed(en)
-            return null
+            return None
         return method_callee_def(s, en, e.ident)
     if e.left != null
         match ref_ty_of(s, e.left)
@@ -295,7 +293,7 @@ pub fn ref_method_def(s: @&EmitterState, e: *Expr) -> *FnDef
             None => pass
     let name: StrView = method_recv_type_name(s, e)
     if name.ptr == null or name.len == 0
-        return null
+        return None
     method_callee_def(s, name, e.ident)
 
 # The type of `e`.  None if the tables can't say.
@@ -339,10 +337,7 @@ pub fn ref_ty_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
                 _ => pass
             return None
         ExprKind.Member =>
-            let f: *StructField = ref_field_in(env, e)
-            if f == null
-                return None
-            return ref_of_field(env, e, f)
+            return ref_of_field(env, e, ref_field_in(env, e)?)
         ExprKind.Index =>
             # `p[1..3]` is a pointer, not an element.
             if e.right != null and e.right.kind == ExprKind.Range
@@ -380,7 +375,7 @@ pub fn ref_ty_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
                 return None
             return Some(ref_new(b.pointee, TypeKind.Void, b.name))
         ExprKind.Call | ExprKind.Method =>
-            return ref_of_fn(ref_call_def_in(env, e))
+            return ref_of_fn(ref_call_def_in(env, e)?)
         ExprKind.Try =>
             return ref_try_payload_in(env, e)
         ExprKind.Binary =>
@@ -410,9 +405,9 @@ fn ref_addr_ptr_pointee(t: RefTy) -> TypeKind
 fn ref_array_referent(env: *RefEnv, e: *Expr, r:& RefTy)
     if e.kind != ExprKind.Ident
         return
-    let loc: *LocalVar = ref_local_in(env, e.ident)
-    if loc == null
-        return
+    let loc: *LocalVar = match ref_local_in(env, e.ident)
+        Some(l) => l
+        None => return
     if lv_var_type(loc) == TypeKind.Array
         r.ref_size = lv_array_size(loc)
         r.ref_elem = lv_array_elem_type(loc)
@@ -425,24 +420,30 @@ fn ref_array_referent(env: *RefEnv, e: *Expr, r:& RefTy)
 fn ref_behind(env: *RefEnv, e: *Expr) -> Option<RefTy>
     if e.kind != ExprKind.Ident
         return None
-    let loc: *LocalVar = ref_local_in(env, e.ident)
-    if loc == null
-        return None
+    let loc: *LocalVar = ref_local_in(env, e.ident)?
     let en: StrView = array_ptr_elem_name(loc)
     # a plane `@x[i]` is its `[M][N]..T`, as an N-D local
     # is, so `*q = [..]` is judged by shape (R42), not by the flat count
     # pointee_array_size keeps.
-    var shape: *ArrayShape = lv_pointee_array_shape(loc)
-    if shape == null and env.s == null
-        # on Sema, an `@[N][M]T` / `@&[N][M]T` is a plane too,
-        # by SemaVar's shape (sema_elem_ty's), which the emitter's image keeps
-        # only for a `*[N][M]T` (bind_nd_pointee_param): `(*p)[i]` is a row.
-        let v: *SemaVar = sema_find_local(env.sm, e.ident)
-        if v != null and ref_is_pointer(v.kind) and v.shape != null and v.shape.rank >= 2
-            shape = v.shape
-    if shape != null
-        return Some(ref_new_array(TypeKind.Array, lv_pointee_array_elem_pointee(loc), en, shape, 0))
+    let shape: Option<*ArrayShape> = match lv_pointee_array_shape(loc)
+        Some(sh) => Some(sh)
+        None => ref_sema_plane(env, e.ident)
+    match shape
+        Some(plane) => return Some(ref_new_array(TypeKind.Array, lv_pointee_array_elem_pointee(loc), en, plane, 0))
+        None => pass
     Some(ref_new_array(lv_pointee_array_elem_type(loc), lv_pointee_array_elem_pointee(loc), en, null, lv_pointee_array_size(loc)))
+
+# On Sema, the plane an `@[N][M]T` / `@&[N][M]T` local `name` points at, by
+# SemaVar's shape (sema_elem_ty's), which the emitter's image keeps only for a
+# `*[N][M]T` (bind_nd_pointee_param): `(*p)[i]` is a row.  None on the
+# emitter's side, or for any other local.
+fn ref_sema_plane(env: *RefEnv, name_sv: StrView) -> Option<*ArrayShape>
+    if env.s != null
+        return None
+    let v: *SemaVar = sema_find_local(env.sm, name_sv)?
+    if not ref_is_pointer(v.kind) or v.shape == null or v.shape.rank < 2
+        return None
+    Some(v.shape)
 
 # Does the place `e` lie behind an `@T`, `@&T`, `*T` or `:&`?  ritz0's
 # MoveChecker._through_reference.
@@ -489,18 +490,18 @@ pub fn ref_env_of_sema(env: *RefEnv, sm: @&Sema) -> *RefEnv
     env.sm = sm
     env
 
-# The note on `v`, a binding in Sema's scope; null if none was made for it.
-pub fn rs_note(sm: @&Sema, v: *SemaVar) -> *RsNote
+# The note on `v`, a binding in Sema's scope; None if none was made for it.
+pub fn rs_note(sm: @&Sema, v: *SemaVar) -> Option<*RsNote>
     if v == null
-        return null
+        return None
     let i: i64 = (v as i64 - sm.scope.data as i64) / sizeof(SemaVar)
     let notes: *Vec<RsNote> = @sm.ref_notes
     if i < 0 or i >= notes.len()
-        return null
+        return None
     let n: *RsNote = notes.get_ptr(i)
     if not same_source(n.name, v.name)
-        return null
-    n
+        return None
+    Some(n)
 
 # A fresh note on `v`, the binding just made.
 pub fn rs_note_new(sm: @&Sema, v: *SemaVar) -> *RsNote
@@ -518,14 +519,15 @@ pub fn rs_note_new(sm: @&Sema, v: *SemaVar) -> *RsNote
 pub fn rs_notes_clear(sm: @&Sema)
     sm.ref_notes.clear()
 
-# The field `e` (ExprKind.Member) names.
-fn ref_field_in(env: *RefEnv, e: *Expr) -> *StructField
+# The field `e` (ExprKind.Member) names; None when the tables can't say.
+fn ref_field_in(env: *RefEnv, e: *Expr) -> Option<*StructField>
     if env.s != null
         return resolve_member_chain_field(env.s, e)
     rs_field(env.sm, e)
 
-# The fn a call or method `e` calls, as ref_view's of_fn asks.
-fn ref_call_def_in(env: *RefEnv, e: *Expr) -> *FnDef
+# The fn a call or method `e` calls, as ref_view's of_fn asks; None when it
+# resolves to none.
+fn ref_call_def_in(env: *RefEnv, e: *Expr) -> Option<*FnDef>
     if e.kind == ExprKind.Method
         if env.s != null
             return ref_method_def(env.s, e)
@@ -538,10 +540,9 @@ fn ref_call_def_in(env: *RefEnv, e: *Expr) -> *FnDef
 # String: its element's kind.  TypeKind.Void when `e` isn't one (index_through).
 fn ref_through_kind_in(env: *RefEnv, e: *Expr) -> TypeKind
     if env.s != null
-        let through: *LocalVar = index_through(env.s, e)
-        if through == null
-            return TypeKind.Void
-        return through_elem_kind(env.s, through)
+        match index_through(env.s, e)
+            Some(through) => return through_elem_kind(env.s, through)
+            None => return TypeKind.Void
     rs_through_kind(env.sm, e)
 
 # What a write meets in `*r` with `r: @@S` or `*@&S`, held as an `@*S` / `**S`:
@@ -554,13 +555,14 @@ fn ref_deref_ref_in(env: *RefEnv, r: *Expr) -> InnerRef
         if dl < 0 or local_struct_levels(env.s.local_at(dl)) != 2
             return InnerRef.Plain
         return lv_inner_ref(env.s.local_at(dl))
-    let v: *SemaVar = sema_find_local(env.sm, r.ident)
-    if v == null or v.lent != null or rs_levels(v) != 2
+    let v: *SemaVar = match sema_find_local(env.sm, r.ident)
+        Some(found) => found
+        None => return InnerRef.Plain
+    if v.lent != null or rs_levels(v) != 2
         return InnerRef.Plain
-    let n: *RsNote = rs_note(env.sm, v)
-    if n == null
-        return InnerRef.Plain
-    n.inner_ref
+    match rs_note(env.sm, v)
+        Some(n) => n.inner_ref
+        None => InnerRef.Plain
 
 # --- Sema's side: types of a place's steps -----------------------------------------
 #
@@ -587,9 +589,11 @@ fn rs_arr_elem(a: SemaTy) -> Option<SemaTy>
     Some(t)
 
 pub fn rs_local(sm: @&Sema, v: *SemaVar) -> Option<SemaTy>
-    let n: *RsNote = rs_note(sm, v)
-    if n != null and n.ref_kind != TypeKind.Void
-        return Some(rs_new(n.ref_kind, n.ref_pointee, n.ref_name))
+    match rs_note(sm, v)
+        Some(n) =>
+            if n.ref_kind != TypeKind.Void
+                return Some(rs_new(n.ref_kind, n.ref_pointee, n.ref_name))
+        None => pass
     let p: *Param = v.lent
     if p != null and p.param_type == TypeKind.MutRef
         # `c:& C` (and a free fn's `self:& C`) reads as a `C` (§13.4).
@@ -609,11 +613,14 @@ pub fn rs_local(sm: @&Sema, v: *SemaVar) -> Option<SemaTy>
     Some(rs_new(kind, TypeKind.Void, v.let_name))
 
 pub fn rs_ident(sm: @&Sema, name_sv: StrView) -> Option<SemaTy>
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v != null
-        return rs_local(sm, v)
-    let g: *GlobalVarDef = sbk_global(sm, name_sv)
-    if g == null or g.var_type == TypeKind.PtrPtr
+    match sema_find_local(sm, name_sv)
+        Some(v) =>
+            return rs_local(sm, v)
+        None => pass
+    let g: *GlobalVarDef = match sbk_global(sm, name_sv)
+        Some(found) => found
+        None => return None
+    if g.var_type == TypeKind.PtrPtr
         return None
     if ref_is_pointer(g.var_type)
         return Some(rs_new(g.var_type, g.pointee_type, g.pointee_type_name))
@@ -638,29 +645,25 @@ pub fn rs_fn(f: *FnDef) -> Option<SemaTy>
         return None
     Some(rs_new(f.return_type, TypeKind.Void, f.return_type_name))
 
-pub fn rs_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+# The fn a call `e` calls: a fn value's signature, a local's, else the named
+# fn.  None when none is known.
+pub fn rs_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     if e.func_name.len == 0
         return sx_value_fn_sig(sm, e.left)
     if e.call_type_suffix.len == 0
-        let v: *SemaVar = sema_find_local(sm, e.func_name)
-        if v != null
-            return v.fn_sig
+        match sema_find_local(sm, e.func_name)
+            Some(v) => return nonnull(v.fn_sig)
+            None => pass
     sema_call_fn(sm, e)
 
-# The field `e` (ExprKind.Member) names, on its base's struct or what it points at.
-pub fn rs_field(sm: @&Sema, e: *Expr) -> *StructField
-    let b: SemaTy = match rs_ty(sm, e.left)
-        Some(t) => t
-        None => return null
+# The field `e` (ExprKind.Member) names, on its base's struct or what it points
+# at; None when its base is no known struct or has no such field.
+pub fn rs_field(sm: @&Sema, e: *Expr) -> Option<*StructField>
+    let b: SemaTy = rs_ty(sm, e.left)?
     if b.kind != TypeKind.Struct and (not ref_is_pointer(b.kind) or b.pointee != TypeKind.Struct)
-        return null
-    let st: *StructDef = sema_find_struct(sm, b.name)
-    if st == null
-        return null
-    let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
-    if idx < 0
-        return null
-    get_field_type(st, idx)
+        return None
+    let st: *StructDef = sema_find_struct(sm, b.name)?
+    field_named(st, e.ident)
 
 pub fn rs_of_field(f: *StructField) -> Option<SemaTy>
     let t: TypeKind = lowered_field_type(f)   # Sema runs before lower_ref_fields
@@ -687,10 +690,7 @@ pub fn rs_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
         ExprKind.StringLit =>
             return Some(rs_new(TypeKind.Struct, TypeKind.Void, "StrView"))
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, e)
-            if f == null
-                return None
-            return rs_of_field(f)
+            return rs_of_field(rs_field(sm, e)?)
         ExprKind.Index =>
             if e.right != null and e.right.kind == ExprKind.Range
                 return None
@@ -726,9 +726,9 @@ pub fn rs_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
         return Some(rs_new(TypeKind.Ptr, a.kind, a.name))
     match k
         ExprKind.Call =>
-            return rs_fn(rs_call_fn(sm, e))
+            return rs_fn(rs_call_fn(sm, e)?)
         ExprKind.Method =>
-            return rs_fn(rs_method_def(sm, e))
+            return rs_fn(rs_method_def(sm, e)?)
         ExprKind.Try =>
             var t: SemaTy
             if sema_expr_ty(sm, e, @t) != TypeKind.Struct
@@ -754,16 +754,11 @@ pub fn rs_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
 pub fn rs_vec_elem(sm: @&Sema, v: SemaTy) -> Option<SemaTy>
     if v.name.len <= 4 or not v.name.starts_with("Vec$")
         return None
-    let vec_st: *StructDef = sema_find_struct(sm, v.name)
-    if vec_st == null
-        return None
-    let di: i32 = find_field_index(vec_st, "data").unwrap_or(-1)
-    if di < 0
-        return None
-    let data: *StructField = get_field_type(vec_st, di)
+    let vec_st: *StructDef = sema_find_struct(sm, v.name)?
+    let data: *StructField = field_named(vec_st, "data")?
     if data.field_type != TypeKind.Ptr or data.field_type_name.len <= 0
         return None
-    if sema_find_struct(sm, data.field_type_name) != null
+    if sema_find_struct(sm, data.field_type_name).is_some()
         return Some(rs_new(TypeKind.Struct, TypeKind.Void, data.field_type_name))
     let k: TypeKind = primitive_type_from_name(v.name.skip(4))
     if not sema_is_int_kind(k)
@@ -782,23 +777,25 @@ pub fn rs_loan_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
                             Some(el) => return Some(el)
                             None => pass
                     else
-                        let st: *StructDef = sema_find_struct(sm, b.name)
-                        if st != null
-                            let fi: i32 = find_field_index(st, e.ident).unwrap_or(-1)
-                            if fi >= 0
-                                return rs_of_field(get_field_type(st, fi))
+                        match sema_find_struct(sm, b.name)
+                            Some(st) =>
+                                match field_named(st, e.ident)
+                                    Some(f) => return rs_of_field(f)
+                                    None => pass
+                            None => pass
             None => pass
     rs_ty(sm, e)
 
 # The method `e` (ExprKind.Method) calls, on its receiver's own type, as
 # ref_check's ref_method_def: an element of a Vec is its element's.
-# Else bool_check's resolution, which also knows a static call.
-pub fn rs_method_def(sm: @&Sema, e: *Expr) -> *FnDef
+# Else bool_check's resolution, which also knows a static call.  None when it
+# reaches none.
+pub fn rs_method_def(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     # An element through, `p[i].m()`, is the element's type (index_through_struct).
     match rs_through_struct(sm, e.left)
         Some(en) =>
             if unnamed(en)
-                return null
+                return None
             return sema_method_fn(sm, en, e.ident)
         None => pass
     if e.left != null
@@ -818,18 +815,18 @@ pub fn rs_method_def(sm: @&Sema, e: *Expr) -> *FnDef
 fn rs_behind(sm: @&Sema, e: *Expr, o: SemaTy) -> Option<SemaTy>
     if e.kind != ExprKind.Ident
         return None
-    let v: *SemaVar = sema_find_local(sm, e.ident)
-    if v == null
-        return None
+    let v: *SemaVar = match sema_find_local(sm, e.ident)
+        Some(found) => found
+        None => return None
     if ref_is_pointer(v.kind) and v.index_elem != TypeKind.Void
         return Some(rs_arr(v.index_elem, o.name, v.shape))
-    let n: *RsNote = rs_note(sm, v)
-    if n == null or not n.has_loc
+    let n: *RsNote = rs_note(sm, v)?
+    if not n.has_loc
         return None
     let lo: *LocalVar = @n.loc
     if not ref_is_pointer(lv_var_type(lo)) or lv_pointee_type(lo) != TypeKind.Array or lv_pointee_array_elem_type(lo) == TypeKind.Void
         return None
-    Some(rs_arr(lv_pointee_array_elem_type(lo), o.name, lv_pointee_array_shape(lo)))
+    Some(rs_arr(lv_pointee_array_elem_type(lo), o.name, lv_pointee_array_shape(lo).unwrap_or(null)))
 
 # index_through_struct on Sema: when `e` is `p[i]` through a Vec, Span or
 # String (or a pointer to one), the element's struct name (no_name() for a
@@ -896,12 +893,14 @@ pub fn rs_through_kind(sm: @&Sema, e: *Expr) -> TypeKind
                         return bk
                 None => pass
         return rs_base_array_kind(sm, root)
-    let v: *SemaVar = sema_find_local(sm, root.ident)
-    if v == null
-        return TypeKind.Void
-    let n: *RsNote = rs_note(sm, v)
-    if n != null and n.infer_view != TypeKind.Void
-        return n.infer_view
+    let v: *SemaVar = match sema_find_local(sm, root.ident)
+        Some(found) => found
+        None => return TypeKind.Void
+    match rs_note(sm, v)
+        Some(n) =>
+            if n.infer_view != TypeKind.Void
+                return n.infer_view
+        None => pass
     let t: SemaTy = match rs_ty(sm, root)
         Some(found) => found
         None => return TypeKind.Void
@@ -923,19 +922,21 @@ fn rs_base_array_kind(sm: @&Sema, root: *Expr) -> TypeKind
     var pa: *Param = null
     match root.kind
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, root)
-            if f != null
-                pa = f.ptr_array
+            match rs_field(sm, root)
+                Some(f) => pa = f.ptr_array
+                None => pass
         ExprKind.Ident =>
-            if sema_find_local(sm, root.ident) != null
+            if sema_find_local(sm, root.ident).is_some()
                 return TypeKind.Void
-            let g: *GlobalVarDef = sbk_global(sm, root.ident)
-            if g != null
-                pa = g.ptr_array
+            match sbk_global(sm, root.ident)
+                Some(g) =>
+                    pa = g.ptr_array
+                None => pass
         ExprKind.Call =>
-            let fd: *FnDef = rs_call_fn(sm, root)
-            if fd != null
-                pa = fd.ret_ptr_array
+            match rs_call_fn(sm, root)
+                Some(fd) =>
+                    pa = fd.ret_ptr_array
+                None => pass
         _ => pass
     if pa == null or pa.param_pointee_array_size <= 0
         return TypeKind.Void
@@ -982,34 +983,31 @@ pub fn ref_same_pointee(a: *RefTy, slot: *RefTy) -> bool
 # lending of one to a call, ask this.
 # The temporary `e` is, or is a field or element of: a call (ExprKind.Call /
 # ExprKind.Method) whose by-value result is a struct or array, or the struct
-# payload a `?` unwraps from one (ExprKind.Try); null when `e` is a place.  A
+# payload a `?` unwraps from one (ExprKind.Try); None when `e` is a place.  A
 # step through a pointer (`mkp().x`, a `*T` field, `v[i]` of a Vec) reaches one.
-pub fn ref_temp_call(s: @&EmitterState, e: *Expr) -> *Expr
+pub fn ref_temp_call(s: @&EmitterState, e: *Expr) -> Option<*Expr>
     var env: RefEnv
     ref_temp_call_in(ref_env_of_emitter(@env, s), e)
 
-pub fn ref_temp_call_in(env: *RefEnv, e: *Expr) -> *Expr
+# ref_temp_call from either side; None when `e` is a place.
+pub fn ref_temp_call_in(env: *RefEnv, e: *Expr) -> Option<*Expr>
     var r: *Expr = e
     while r != null and (r.kind == ExprKind.Member or r.kind == ExprKind.Index)
         if r.kind == ExprKind.Index
             if r.right != null and r.right.kind == ExprKind.Range
-                return null
+                return None
             if ref_is_through_in(env, r)
-                return null
-        let t: RefTy = match ref_ty_in(env, r.left)
-            Some(found) => found
-            None => return null
+                return None
+        let t: RefTy = ref_ty_in(env, r.left)?
         if t.kind != TypeKind.Struct and t.kind != TypeKind.Array
-            return null
+            return None
         r = r.left
     if r == null or not ref_is_temp_root(r)
-        return null
-    let rt: RefTy = match ref_ty_in(env, r)
-        Some(found) => found
-        None => return null
+        return None
+    let rt: RefTy = ref_ty_in(env, r)?
     if rt.kind != TypeKind.Struct and rt.kind != TypeKind.Array
-        return null
-    r
+        return None
+    Some(r)
 
 # A call's result, or the payload a `?` unwraps: a value with no place.
 fn ref_is_temp_root(e: *Expr) -> bool
@@ -1044,7 +1042,7 @@ fn ref_try_payload_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
 # String (index_through), not a place in `p` itself.
 pub fn ref_is_through_in(env: *RefEnv, e: *Expr) -> bool
     if env.s != null
-        return index_through(env.s, e) != null
+        return index_through(env.s, e).is_some()
     rs_through_kind(env.sm, e) != TypeKind.Void
 
 # `r as C` with `r: @C`, `@&C` or `*C`: 1 when the cast reads the
@@ -1106,21 +1104,23 @@ fn ref_view_of_ident(env: *RefEnv, name_sv: StrView) -> RefView
             if lv_is_lent(loc) or lv_holds_lent_ptr(loc)
                 return RefView.Value
             return ref_view_of_kind(lv_var_type(loc))
-        let g: *GlobalVarDef = env.s.find_global(name_sv)
-        if g == null
-            return RefView.Unknown
-        return ref_view_of_kind(g.var_type)
-    let v: *SemaVar = sema_find_local(env.sm, name_sv)
-    if v != null
-        if v.lent != null
-            return RefView.Value
-        let n: *RsNote = rs_note(env.sm, v)
-        if n != null and n.ref_kind != TypeKind.Void
-            return ref_view_of_kind(n.ref_kind)
-        return ref_view_of_kind(v.kind)
-    let sg: *GlobalVarDef = sbk_global(env.sm, name_sv)
-    if sg == null
-        return RefView.Unknown
+        match env.s.find_global(name_sv)
+            Some(g) => return ref_view_of_kind(g.var_type)
+            None => return RefView.Unknown
+    match sema_find_local(env.sm, name_sv)
+        Some(v) =>
+            if v.lent != null
+                return RefView.Value
+            match rs_note(env.sm, v)
+                Some(n) =>
+                    if n.ref_kind != TypeKind.Void
+                        return ref_view_of_kind(n.ref_kind)
+                None => pass
+            return ref_view_of_kind(v.kind)
+        None => pass
+    let sg: *GlobalVarDef = match sbk_global(env.sm, name_sv)
+        Some(found) => found
+        None => return RefView.Unknown
     ref_view_of_kind(sg.var_type)
 
 fn ref_view_of_fn(f: *FnDef) -> RefView
@@ -1152,16 +1152,18 @@ pub fn ref_view_in(env: *RefEnv, e: *Expr) -> RefView
         return RefView.Shared
     match k
         ExprKind.Member =>
-            let f: *StructField = ref_field_in(env, e)
-            if f == null
-                return RefView.Unknown
+            let f: *StructField = match ref_field_in(env, e)
+                Some(found) => found
+                None => return RefView.Unknown
             if f.field_shared_ref
                 return RefView.Shared
             if f.field_mut_ref
                 return RefView.Mut
             return ref_view_of_kind(lowered_field_type(f))
         ExprKind.Call | ExprKind.Method =>
-            return ref_view_of_fn(ref_call_def_in(env, e))
+            match ref_call_def_in(env, e)
+                Some(fd) => return ref_view_of_fn(fd)
+                None => return RefView.Unknown
         _ => pass
     if k == ExprKind.Index
         # An element through, `p[i]` or `(*p)[i]`, is its own kind: a `*S` one is the
@@ -1200,34 +1202,33 @@ fn ref_inner_ref(env: *RefEnv, e: *Expr) -> InnerRef
             let idx: i32 = env.s.find_local_idx(e.ident).unwrap_or(-1)
             if idx >= 0
                 return lv_inner_ref(env.s.local_at(idx))
-            let g: *GlobalVarDef = env.s.find_global(e.ident)
-            if g != null
-                return g.inner_ref
-            return InnerRef.Plain
-        let v: *SemaVar = sema_find_local(env.sm, e.ident)
-        if v != null
-            let n: *RsNote = rs_note(env.sm, v)
-            if n == null
-                return InnerRef.Plain
-            return n.inner_ref
-        let sg: *GlobalVarDef = sbk_global(env.sm, e.ident)
-        if sg != null
-            return sg.inner_ref
+            match env.s.find_global(e.ident)
+                Some(g) => return g.inner_ref
+                None => return InnerRef.Plain
+        match sema_find_local(env.sm, e.ident)
+            Some(v) =>
+                match rs_note(env.sm, v)
+                    Some(n) => return n.inner_ref
+                    None => return InnerRef.Plain
+            None => pass
+        match sbk_global(env.sm, e.ident)
+            Some(sg) =>
+                return sg.inner_ref
+            None => pass
         return InnerRef.Plain
     if e.kind == ExprKind.Member
-        let f: *StructField = ref_field_in(env, e)
-        if f != null
-            return f.field_inner_ref
+        match ref_field_in(env, e)
+            Some(f) => return f.field_inner_ref
+            None => pass
     InnerRef.Plain
 
 # The kind of the field `e` names, or TypeKind.Void.
 fn ref_field_kind(env: *RefEnv, e: *Expr) -> TypeKind
     if e.kind != ExprKind.Member
         return TypeKind.Void
-    let f: *StructField = ref_field_in(env, e)
-    if f == null
-        return TypeKind.Void
-    lowered_field_type(f)
+    match ref_field_in(env, e)
+        Some(f) => lowered_field_type(f)
+        None => TypeKind.Void
 
 # 1 when writing the place `e` goes through an `@T`.  Walk it from the place to
 # its root: a `*T` ends the walk, since what it points at is the pointer's
@@ -1287,16 +1288,13 @@ pub fn ref_same_referent(a: *RefTy, ret: *RefTy) -> bool
 pub fn ref_vec_elem(s: @&EmitterState, v: RefTy) -> Option<RefTy>
     if v.name.len <= 4 or not v.name.starts_with("Vec$")
         return None
-    let vec_st: *StructDef = s.find_struct(v.name)
-    if vec_st == null
-        return None
-    let di: i32 = find_field_index(vec_st, "data").unwrap_or(-1)
-    if di < 0
-        return None
-    let data: *StructField = get_field_type(vec_st, di)
+    let vec_st: *StructDef = match s.find_struct(v.name)
+        Some(found) => found
+        None => return None
+    let data: *StructField = field_named(vec_st, "data")?
     if data.field_type != TypeKind.Ptr or data.field_type_name.len <= 0
         return None
-    if s.find_struct(data.field_type_name) != null
+    if s.find_struct(data.field_type_name).is_some()
         return Some(ref_new(TypeKind.Struct, TypeKind.Void, data.field_type_name))
     let k: TypeKind = vec_name_elem_type(v.name)
     if k == TypeKind.Unknown

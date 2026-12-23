@@ -33,6 +33,7 @@ import ritzlib.string
 
 import ast
 import diag          # the error prefix
+import ast_query     # module_global
 import ast_helpers
 import monomorph
 import mono_clone   # cloning
@@ -179,8 +180,8 @@ pub fn gi_type_from_suffix(suffix: StrView) -> Option<GiType>
 # The return type of a call: a plain fn's, or a generic's with its suffix
 # substituted (`vec_new<u64>()` is a Vec$u64).
 fn gi_call_type(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let f: *FnDef = find_fn_in_module(m, e.func_name)
-    if f == null or f.return_type == TypeKind.Void
+    let f: *FnDef = find_fn_in_module(m, e.func_name)?
+    if f.return_type == TypeKind.Void
         return None
     if f.type_params == null
         if f.return_type == TypeKind.Struct
@@ -307,11 +308,11 @@ fn gi_receiver_of(gi: *GiWalk, mono: @&MonoCtx, m: *Module, left: *Expr) -> StrV
         None => pass
     if left == null or left.kind != ExprKind.Ident or gi_find_local(gi, left.ident).is_some()
         return strview_empty()
-    if find_concrete_struct(m, left.ident) != null
+    if find_concrete_struct(m, left.ident).is_some()
         return left.ident
     match gi_dollar_index(left.ident)
         Some(dollar) =>
-            if find_generic_struct(m, left.ident.take(dollar as i64)) != null
+            if find_generic_struct(m, left.ident.take(dollar as i64)).is_some()
                 return left.ident
         None => pass
     strview_empty()
@@ -327,9 +328,9 @@ fn gi_member_type(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<
     let sn_sv: StrView = gi_struct_of(base)
     if sn_sv.ptr == null
         return None
-    let st: *StructDef = find_concrete_struct(m, sn_sv)
-    if st == null
-        return gi_instance_member_type(mono, m, sn_sv, e)
+    let st: *StructDef = match find_concrete_struct(m, sn_sv)
+        Some(found) => found
+        None => return gi_instance_member_type(mono, m, sn_sv, e)
     var f: *StructField = st.fields
     while f != null
         if f.name.eq(e.ident)
@@ -370,12 +371,8 @@ fn gi_instance_member_type(mono: @&MonoCtx, m: *Module, sn: StrView, e: *Expr) -
         i = i + 1
     if i == sn.len
         return None
-    let st: *StructDef = find_generic_struct(m, sn.take(i))
-    if st == null
-        return None
-    let f: *StructField = gi_field_named(st, e.ident)
-    if f == null
-        return None
+    let st: *StructDef = find_generic_struct(m, sn.take(i))?
+    let f: *StructField = field_named(st, e.ident)?
     gi_instance_field_type(mono, m, st.type_params, sn.skip(i), f)
 
 # The type of field `f` of a generic template whose params are `tps`, in the
@@ -538,9 +535,7 @@ fn gi_variant_type(gi: *GiWalk, m: *Module, e: *Expr) -> Option<GiType>
 # the same way.  No local shadows a global (binder_check), so a name that is
 # not a local and names a global is that global.
 fn gi_global_type(m: *Module, name_sv: StrView) -> Option<GiType>
-    let g: *GlobalVarDef = si_global(m, name_sv)
-    if g == null
-        return None
+    let g: *GlobalVarDef = module_global(m, name_sv)?
     match g.var_type
         TypeKind.Struct =>
             if g.type_name.ptr == null
@@ -679,7 +674,7 @@ fn gi_payload_type(
     let base: StrView = sn.take(dollar)
     let ei: i32 = enum_find(mono.pctx, base)?
     let vi: i32 = enum_variant_index(mono.pctx, base, variant)?
-    var at: *StructField = enum_variant_fields(mono.pctx, ei, vi)
+    var at: *StructField = enum_variant_fields(mono.pctx, ei, vi)?
     var f: *StructField = null
     var count: i32 = 0
     while at != null
@@ -689,14 +684,15 @@ fn gi_payload_type(
         at = at.next
     if f == null or count != fields
         return None
-    let tps: *TypeParam = generic_enum_params(mono.pctx, ei)
-    if tps == null
-        if dollar != sn.len
-            return None
-        return gi_field_type(f)
-    if dollar == sn.len
-        return None
-    gi_instance_field_type(mono, m, tps, sn.skip(dollar), f)
+    match generic_enum_params(mono.pctx, ei)
+        Some(tps) =>
+            if dollar == sn.len
+                return None
+            gi_instance_field_type(mono, m, tps, sn.skip(dollar), f)
+        None =>
+            if dollar != sn.len
+                return None
+            gi_field_type(f)
 
 # `D { .. }` is a D, and `Box<i32> { .. }` (parsed as `Box$i32`)
 # a Box$i32, so an un-annotated `let t = D { .. }` binds T in `take(@t)`.  A
@@ -706,12 +702,12 @@ fn gi_payload_type(
 fn gi_struct_lit_type(m: *Module, e: *Expr) -> Option<GiType>
     if e.ident.ptr == null or e.ident.len <= 0
         return None
-    if find_concrete_struct(m, e.ident) == null
+    if find_concrete_struct(m, e.ident).is_none()
         # Not a plain struct: an instance only when spelled with its args.
         var i: i32 = 0
         while i < (e.ident.len as i32) and *(e.ident.ptr + i) != '$'   # '$'
             i = i + 1
-        if i == (e.ident.len as i32) or find_generic_struct(m, e.ident.take(i as i64)) == null
+        if i == (e.ident.len as i32) or find_generic_struct(m, e.ident.take(i as i64)).is_none()
             return None
     Some(gi_new(TypeKind.Struct, e.ident, TypeKind.Void))
 
@@ -1005,8 +1001,10 @@ fn gi_bind_trait_args(mono: @&MonoCtx, m: *Module, tps: *TypeParam, tb: *TraitBo
 fn gi_infer_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
     if e.call_type_suffix.len > 0
         return
-    let f: *FnDef = find_generic_function(m, e.func_name)
-    if f == null or gi_find_local(gi, e.func_name).is_some()
+    let f: *FnDef = match find_generic_function(m, e.func_name)
+        Some(found) => found
+        None => return
+    if gi_find_local(gi, e.func_name).is_some()
         return
     let n: i32 = count_type_params(f.type_params)
     var b: GiBind = gi_bind_new(n)
@@ -1177,12 +1175,18 @@ fn gi_type_variant_let(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
     if gi.ret.len > en_sv.len and gi.ret.starts_with(en_sv) and gi.ret.get(en_sv.len) == '$'
         tname = gi.ret
     else
-        let tps: *TypeParam = generic_enum_params(mono.pctx, ei)
+        let tps: *TypeParam = match generic_enum_params(mono.pctx, ei)
+            Some(found) => found
+            None => return
         let n: i32 = count_type_params(tps)
         if n == 0
             return
         var b: GiBind = gi_bind_new(n)
-        var f: *StructField = enum_variant_fields(mono.pctx, ei, at.variant)
+        # A unit variant binds nothing: no fields to walk.
+        var f: *StructField = null
+        match enum_variant_fields(mono.pctx, ei, at.variant)
+            Some(first) => f = first
+            None => pass
         var arg: *Expr = args
         while f != null and arg != null
             gi_unify_field(gi, mono, m, tps, f, arg, @&b)
@@ -1272,16 +1276,16 @@ fn gi_walk_stmt(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
 # Mirrors ritz0's _struct_lit_from_slot / _infer_struct_lit_args.
 # ----------------------------------------------------------------------------
 
-# The generic struct an args-less literal `e` names, or null.
-fn gi_argless_struct(ctx: @&ParseCtx, m: *Module, e: *Expr) -> *StructDef
+# The generic struct an args-less literal `e` names; None when it names none.
+fn gi_argless_struct(ctx: @&ParseCtx, m: *Module, e: *Expr) -> Option<*StructDef>
     if e == null or e.kind != ExprKind.StructLit or e.ident.ptr == null or e.ident.len <= 0
-        return null
-    if find_concrete_struct(m, e.ident) != null
-        return null
+        return None
+    if find_concrete_struct(m, e.ident).is_some()
+        return None
     # A tuple over a generic parameter (`tuple_T_T`) is a template
     # struct the compiler names and substitutes itself, not a written literal.
     if tuple_reg_lookup(ctx, e.ident) != null
-        return null
+        return None
     find_generic_struct(m, e.ident)
 
 # Rule 1: `e`, or each branch it ends in, fills a slot of type `sn`, a
@@ -1293,7 +1297,7 @@ fn gi_slot(ctx: @&ParseCtx, m: *Module, e: *Expr, sn: StrView)
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
         gi_slot_arms(ctx, m, e.args as *MatchArm, sn)
         return
-    if gi_argless_struct(ctx, m, e) == null
+    if gi_argless_struct(ctx, m, e).is_none()
         return
     let n: i64 = e.ident.len
     if sn.len <= n + 1 or not sn.starts_with(e.ident) or sn.get(n) != '$'
@@ -1351,9 +1355,9 @@ fn gi_slot_args(mono: @&MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *
 fn gi_slot_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
     if e.func_name.ptr == null or gi_find_local(gi, e.func_name).is_some()
         return
-    let f: *FnDef = find_fn_in_module(m, e.func_name)
-    if f == null
-        return
+    let f: *FnDef = match find_fn_in_module(m, e.func_name)
+        Some(found) => found
+        None => return
     let none: Vec<StrView> = vec_new<StrView>()
     if f.type_params == null
         gi_slot_args(mono, m, f.params, e.args, null, @none)
@@ -1406,14 +1410,6 @@ fn gi_names_type_param(tps: *TypeParam, name: StrView) -> bool
         pos = end + 1
     false
 
-fn gi_field_named(st: *StructDef, name_sv: StrView) -> *StructField
-    var f: *StructField = st.fields
-    while f != null
-        if f.name.eq(name_sv)
-            return f
-        f = f.next
-    null
-
 # A literal whose struct is known gives each field value that field's type
 # as its slot: `Outer { b: Box2 { v: 8 } }`, `Box2<Box2<u16>> { v: Box2 { v: 1 } }`.
 # An args-less literal's args aren't known while its field values are walked,
@@ -1423,33 +1419,39 @@ fn gi_field_named(st: *StructDef, name_sv: StrView) -> *StructField
 fn gi_field_slots(mono: @&MonoCtx, m: *Module, e: *Expr)
     if e.ident.ptr == null or e.ident.len <= 0
         return
-    var st: *StructDef = find_concrete_struct(m, e.ident)
+    var st: *StructDef = null
     var tps: *TypeParam = null
     var targs: Vec<StrView> = vec_new<StrView>()   # the literal's written args, if any
-    if st == null
-        var i: i32 = 0
-        while i < (e.ident.len as i32) and *(e.ident.ptr + i) != '$'   # '$'
-            i = i + 1
-        st = find_generic_struct(m, e.ident.take(i as i64))
-        if st == null or st.type_params == null
-            return
-        tps = st.type_params
-        if i < (e.ident.len as i32)
-            match mangled_args_of(mono.pctx, m, e.ident.skip(i as i64), count_type_params(tps))
-                Some(a) => targs = a
+    match find_concrete_struct(m, e.ident)
+        Some(found) => st = found
+        None =>
+            var i: i32 = 0
+            while i < (e.ident.len as i32) and *(e.ident.ptr + i) != '$'   # '$'
+                i = i + 1
+            st = match find_generic_struct(m, e.ident.take(i as i64))
+                Some(tmpl) => tmpl
                 None => return
+            if st.type_params == null
+                return
+            tps = st.type_params
+            if i < (e.ident.len as i32)
+                match mangled_args_of(mono.pctx, m, e.ident.skip(i as i64), count_type_params(tps))
+                    Some(a) => targs = a
+                    None => return
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        let f: *StructField = gi_field_named(st, fi.name)
-        if f != null and f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
-            var fname: StrView = f.field_type_name
-            if tps == null
-                gi_slot(mono.pctx, m, fi.value, fname)
-            else if targs.len() > 0
-                fname = substitute_params_in_mangled(mono, tps, @targs, fname)
-                gi_slot(mono.pctx, m, fi.value, fname)
-            else if not gi_names_type_param(tps, fname)
-                gi_slot(mono.pctx, m, fi.value, fname)
+        match field_named(st, fi.name)
+            Some(f) =>
+                if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
+                    var fname: StrView = f.field_type_name
+                    if tps == null
+                        gi_slot(mono.pctx, m, fi.value, fname)
+                    else if targs.len() > 0
+                        fname = substitute_params_in_mangled(mono, tps, @targs, fname)
+                        gi_slot(mono.pctx, m, fi.value, fname)
+                    else if not gi_names_type_param(tps, fname)
+                        gi_slot(mono.pctx, m, fi.value, fname)
+            None => pass
         fi = fi.next
 
 fn gi_struct_lit_error(ctx: @&ParseCtx, gi: *GiWalk, e: *Expr, st: *StructDef, tp: *TypeParam)
@@ -1478,9 +1480,10 @@ fn gi_struct_lit_args(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr, st: *S
     var b: GiBind = gi_bind_new(n)
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        let f: *StructField = gi_field_named(st, fi.name)
-        if f != null
-            gi_unify_field(gi, mono, m, tps, f, fi.value, @&b)
+        match field_named(st, fi.name)
+            Some(f) =>
+                gi_unify_field(gi, mono, m, tps, f, fi.value, @&b)
+            None => pass
         fi = fi.next
     # The name: the struct's, then "$" and each binding in param order.
     var failed: bool = false
@@ -1514,17 +1517,18 @@ fn gi_static_generic(gi: *GiWalk, m: *Module, e: *Expr) -> Option<GiMethod>
     let recv: *Expr = e.left
     if recv == null or recv.kind != ExprKind.Ident or recv.ident.ptr == null
         return None
-    if gi_find_local(gi, recv.ident).is_some() or si_global(m, recv.ident) != null
+    if gi_find_local(gi, recv.ident).is_some() or module_global(m, recv.ident).is_some()
         return None
     var ib: *ImplBlock = m.impls
     while ib != null
         let inherent: bool = ib.trait_name.ptr == null or ib.trait_name.len == 0
         if inherent and ib.type_params != null and ib.type_name.eq(recv.ident)
-            let f: *FnDef = impl_method_named(ib, e.ident)
-            if f != null
-                if param_is_self(f.params)
-                    return None
-                return Some(GiMethod { f: f, impl_params: ib.type_params })
+            match impl_method_named(ib, e.ident)
+                Some(f) =>
+                    if param_is_self(f.params)
+                        return None
+                    return Some(GiMethod { f: f, impl_params: ib.type_params })
+                None => pass
         ib = ib.next
     None
 
@@ -1580,15 +1584,16 @@ fn gi_walk_expr(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
         ExprKind.StructLit =>
             # A slot has renamed it by now if one could; its fields are
             # its values' slots, then walked, then bind what's still args-less.
-            let st: *StructDef = gi_argless_struct(mono.pctx, m, e)
+            let argless: Option<*StructDef> = gi_argless_struct(mono.pctx, m, e)
             gi_field_slots(mono, m, e)
             # The field inits are a *FieldInit list recast to *Expr.
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
                 gi_walk_expr(gi, mono, m, fi.value)
                 fi = fi.next
-            if st != null
-                gi_struct_lit_args(gi, mono, m, e, st)
+            match argless
+                Some(st) => gi_struct_lit_args(gi, mono, m, e, st)
+                None => pass
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
             gi_walk_expr(gi, mono, m, e.left)
             gi_walk_expr(gi, mono, m, e.right)
