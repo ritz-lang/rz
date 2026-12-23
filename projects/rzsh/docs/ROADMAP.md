@@ -252,13 +252,13 @@ fn cmd_pwd() -> i32
 
 ### 3.1 Requirements
 
-1. `sys_stat` or equivalent to check if path is file/directory
+1. `ritzlib.fs` to check if path is file/directory
 2. `sys_readdir` (already have) to list directory contents
 3. Prefix matching algorithm
 
 ### 3.2 Linux Implementation
 
-Already have `sys_stat`, `sys_lstat` in ritzlib/sys.ritz.
+`ritzlib.fs` already has the typed stat and lstat.
 
 ### 3.3 Harland Implementation
 

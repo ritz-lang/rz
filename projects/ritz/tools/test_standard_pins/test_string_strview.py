@@ -50,6 +50,7 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     argument, not a run: ptr-len-param exempt 30 -> 26. #6827's
     string_new_in and string_with_cap_in take an @Allocator, as
     Allocator.malloc's receiver is: string.ritz has no raw pointer left: 124.
+    #6985 deletes sys's callerless wrappers: 114 raw-ptr and 25 ptr-len.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -61,7 +62,7 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 124}
-    assert tree["ptr-len-param"] == {"violations": 0, "exempt": 26}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 114}
+    assert tree["ptr-len-param"] == {"violations": 0, "exempt": 25}
     assert tree["null-return"] == {"violations": 0, "exempt": 10}  # + Allocator.calloc
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 2}

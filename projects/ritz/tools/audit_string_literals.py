@@ -83,7 +83,6 @@ CALL_SIG: dict[str, dict[int, str]] = {
     "sys_openat":  {1: "c"},
     "sys_execve":  {0: "c"},
     "sys_unlink":  {0: "c"},
-    "sys_stat":    {0: "c"},
     "sys_access":  {0: "c"},
     "open_file":   {0: "c"},
 
