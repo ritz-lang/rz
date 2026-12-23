@@ -1,0 +1,90 @@
+# test/test_fixture_sshd.ritz - the sshd and ssh-agent fixtures stop their
+# servers
+#
+# The suites remove a fixture's sandbox directory before the fixture itself
+# drops, so the server has to stop without reading anything from there.
+
+import ritzlib.fs { mkdir, path_exists, remove_dir_all }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.process { kill }
+import ritzlib.span { span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+import test.support.sshd {
+    PRIVATE_DIR_MODE, SshAgent, Sshd, connect, find_tool, missing, path_in, start_agent,
+    start_publickey_sshd
+}
+
+# kill(2)'s signal that only asks whether the process exists.
+const PROBE_SIGNAL: i32 = 0
+
+# Start sshd in `dir`, see it listen, and remove `dir` before the fixture
+# drops. The process id it had.
+[[test_helper]]
+fn run_sshd_then_remove_its_sandbox(dir: StrView, sshd: StrView, keygen: StrView) -> i32
+    let authorized: String = path_in(dir, "authorized_keys")
+    let server: Sshd = start_publickey_sshd(dir, sshd, keygen, authorized.as_view())
+    match connect(server.port())
+        Some(probe) =>
+            var socket: Socket = probe
+            socket.close()
+        None =>
+            assert false, "sshd listens"
+    assert remove_dir_all(dir).is_ok(), "the sandbox is removed"
+    assert not path_exists(dir), "nothing of the sandbox is left"
+    server.server.pid()
+
+[[test]]
+fn test_sshd_fixture_stops_its_server_after_its_sandbox_is_gone() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let dir: String = sandbox_path("rz_ssh_fixture", "")
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the sandbox directory"
+    let pid: i32 = run_sshd_then_remove_its_sandbox(dir.as_view(), sshd.as_view(),
+                                                    keygen.as_view())
+    assert kill(pid, PROBE_SIGNAL).is_err(), "no sshd runs once the fixture dropped"
+    0
+
+# An ssh-agent holding the key at `key`, dropped on return. The process id
+# it had.
+[[test_helper]]
+fn run_agent(agent_bin: StrView, add_bin: StrView, key: StrView) -> i32
+    match start_agent(agent_bin, add_bin, key)
+        Some(agent) =>
+            assert kill(agent.server.pid(), PROBE_SIGNAL).is_ok(), "the agent runs"
+            agent.server.pid()
+        None =>
+            assert false, "the agent starts"
+            0
+
+[[test]]
+fn test_agent_fixture_stops_its_agent() -> i32
+    let agent_bin: String = match find_tool("ssh-agent", "/usr/bin/ssh-agent")
+        Some(path) => path
+        None => return missing("ssh-agent")
+    let add_bin: String = match find_tool("ssh-add", "/usr/bin/ssh-add")
+        Some(path) => path
+        None => return missing("ssh-add")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let dir: String = sandbox_path("rz_ssh_agent_fixture", "")
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the sandbox directory"
+    defer remove_dir_all(dir.as_view())
+    let key: String = path_in(dir.as_view(), "id_ed25519")
+    let key_args: []StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key.as_view()]
+    match exec_capture(keygen.as_view(), @key_args, span_empty<StrView>(), "")
+        Ok(made) =>
+            assert made.status.exit_code == 0, "ssh-keygen writes the key"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+    let pid: i32 = run_agent(agent_bin.as_view(), add_bin.as_view(), key.as_view())
+    assert kill(pid, PROBE_SIGNAL).is_err(), "no ssh-agent runs once the fixture dropped"
+    0

@@ -9,6 +9,7 @@
 # writes the real ~/.ssh. Without sshd or ssh-keygen a test is skipped
 # with its reason.
 
+import ritzlib.command { Command }
 import ritzlib.fs { is_file, mkdir, path_join, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket, socket_tcp }
@@ -18,7 +19,7 @@ import ritzlib.process { ProcessResult, find_command }
 import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { Captured, exec_capture }
+import ritzlib.testlib { Background, Captured, exec_capture, spawn_background }
 import ritzlib.time { sleep_ms }
 
 import test.support.twin { twin_env }
@@ -39,13 +40,7 @@ pub struct SshServed
     config: String              # the client's ssh_config path
     known_hosts: String
     env: Vec<String>            # twin_env, HOME, USER and GIT_SSH_COMMAND
-    pid_path: String
-
-impl Drop for SshServed
-    fn drop(self: @&SshServed)
-        var kill: String = string_new()
-        format_into(@&kill, "kill $(cat {self.pid_path.as_view()}) 2>/dev/null")
-        shell(kill.as_view())
+    server: Background
 
 impl SshServed
     # The sandbox root the server serves.
@@ -117,9 +112,8 @@ pub fn serve_ssh(root: String) -> Option<SshServed>
     let host_key: String = generate_key(keygen.as_view(), dir.as_view(), "host_ed25519")
     let user_key: String = generate_key(keygen.as_view(), dir.as_view(), "id_ed25519")
     let port: i64 = free_port()
-    let pid_path: String = path_join(dir.as_view(), "sshd.pid")
-    start_sshd(sshd.as_view(), dir.as_view(), port, host_key.as_view(), user_key.as_view(),
-               pid_path.as_view())
+    let server: Background = start_sshd(sshd.as_view(), dir.as_view(), port, host_key.as_view(),
+                                        user_key.as_view())
     let host_line: String = read_line(host_key.as_view())
     let known_hosts: String = path_join(dir.as_view(), "known_hosts")
     var known: String = string_new()
@@ -150,7 +144,7 @@ pub fn serve_ssh(root: String) -> Option<SshServed>
         config: config,
         known_hosts: known_hosts,
         env: env,
-        pid_path: pid_path
+        server: server
     })
 
 fn assignment(name: StrView, value: StrView) -> String
@@ -187,10 +181,10 @@ fn read_line(key: StrView) -> String
             assert false, "the public key reads"
             string_new()
 
-# sshd in the foreground on `port`, its pid in `pid_path`.
+# sshd on `port`, configured in `dir`.
 [[test_helper]]
-fn start_sshd(sshd: StrView, dir: StrView, port: i64, host_key: StrView, user_key: StrView,
-              pid_path: StrView)
+fn start_sshd(sshd: StrView, dir: StrView, port: i64, host_key: StrView,
+              user_key: StrView) -> Background
     let config: String = path_join(dir, "sshd_config")
     var text: String = string_new()
     format_into(@&text, "ListenAddress 127.0.0.1\nPort {port}\nHostKey {host_key}\n")
@@ -199,16 +193,16 @@ fn start_sshd(sshd: StrView, dir: StrView, port: i64, host_key: StrView, user_ke
     text.push_str("PubkeyAuthentication yes\nStrictModes no\nUseDNS no\nLogLevel ERROR\n")
     text.push_str("AcceptEnv GIT_PROTOCOL\nPidFile none\n")
     assert write_file(config.as_view(), text.as_view()).is_ok(), "the sshd config"
-    var script: String = string_new()
-    format_into(@&script, "{sshd} -D -e -f {config.as_view()} >/dev/null 2>&1 ")
-    format_into(@&script, "& echo $! > {pid_path}")
-    assert shell(script.as_view()), "sshd starts"
-
-fn shell(command: StrView) -> bool
-    let args: [2]StrView = ["-c", command]
-    match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
-        Ok(c) => c.status.exit_code == 0
-        Err(_) => false
+    var program: Command = Command.new(sshd)
+    program.arg("-D")
+    program.arg("-e")
+    program.arg("-f")
+    program.arg(config.as_view())
+    match spawn_background(@&program)
+        Ok(running) => running
+        Err(_) =>
+            assert false, "sshd starts"
+            unreachable("a failed assert ends the test")
 
 # A loopback port nothing listens on now.
 [[test_helper]]

@@ -7,6 +7,8 @@
 #   capture(body) -> Result<Captured, Errno>: `body` in a
 #       forked child, stdout in `out` and stderr in `err`, exit code = its
 #       return value.
+#   spawn_background(program) -> Result<Background, Errno>: `program` beside
+#       the test, killed with what it started when the Background drops.
 #   sandbox_path(prefix, suffix) -> String: "<tmp>/ritz_<prefix>_<pid>_<suffix>",
 #       <tmp> = $TMPDIR if set and non-empty, else /tmp
 #   sandbox_path_under(dir, prefix, suffix) -> String: the same, under `dir`
@@ -24,7 +26,13 @@ import ritzlib.option
 import ritzlib.os.env
 import ritzlib.fd
 import ritzlib.fs
+import ritzlib.command { Command }
 import ritzlib.testlib
+import ritzlib.timedread { TimedRead, read_timeout }
+
+# kill(2)'s signal that only asks whether the process exists.
+const PROBE_SIGNAL: i32 = 0
+const FIFO_CLOSE_MS: i32 = 5000
 
 # `sh -c <script>` with no env and no stdin.
 fn sh(script: StrView) -> Result<Captured, Errno>
@@ -275,4 +283,77 @@ fn body_out_and_err() -> i32
 fn test_expect_capture_passes_on_exact_streams() -> i32
     expect_capture(body_out_and_err, "o\n", "e\n")
     expect_capture(body_silent, "", "")
+    0
+
+# `sh -c <script> <arg>` started with spawn_background.
+[[test_helper]]
+fn background_sh(script: StrView, arg: StrView) -> Background
+    var program: Command = Command.new("/bin/sh")
+    program.arg("-c")
+    program.arg(script)
+    program.arg(arg)
+    match spawn_background(@&program)
+        Ok(running) => running
+        Err(_) =>
+            assert false, "spawn /bin/sh"
+            unreachable("a failed assert ends the test")
+
+# The pid of a background process seen running, then dropped.
+[[test_helper]]
+fn run_and_drop() -> i32
+    let running: Background = background_sh("exec sleep 60", "")
+    assert kill(running.pid(), PROBE_SIGNAL).is_ok(), "it runs until the drop"
+    running.pid()
+
+[[test]]
+fn test_background_is_killed_and_collected_on_drop() -> i32
+    let pid: i32 = run_and_drop()
+    assert kill(pid, PROBE_SIGNAL).is_err(), "the process is gone"
+    0
+
+# The read end of `fifo`, open since a grandchild opened its write end; the
+# background process that started the grandchild has dropped.
+[[test_helper]]
+fn fifo_of_dropped_grandchild(fifo: StrView) -> Fd
+    let running: Background = background_sh("sleep 60 > \"$0\" & wait", fifo)
+    match fd_open(fifo, O_RDONLY, 0)
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "the fifo opens"
+            unreachable("a failed assert ends the test")
+
+[[test]]
+fn test_background_drop_kills_what_the_program_started() -> i32
+    let fifo: String = sandbox_path("background", "fifo")
+    let args: []StrView = [fifo.as_view()]
+    let made: Result<Captured, Errno> = exec_capture("/usr/bin/mkfifo", @args,
+                                                     span_empty<StrView>(), "")
+    match made
+        Ok(c) =>
+            assert c.status.success(), "mkfifo"
+        Err(_) =>
+            assert false, "spawn mkfifo"
+    var reader: Fd = fifo_of_dropped_grandchild(fifo.as_view())
+    defer reader.close()
+    let _removed: Result<i32, Errno> = unlink(fifo.as_view())
+    var buf: [1]u8 = [0]
+    match read_timeout(@reader, @buf, FIFO_CLOSE_MS)
+        Ok(got) =>
+            match got
+                TimedRead.Read(n) =>
+                    assert n == 0, "EOF: the grandchild held the only write end"
+                TimedRead.TimedOut =>
+                    assert false, "the grandchild outlived the drop"
+        Err(_) =>
+            assert false, "the fifo reads"
+    0
+
+[[test]]
+fn test_background_of_a_missing_program_is_noent() -> i32
+    var program: Command = Command.new("/nonexistent/server")
+    match spawn_background(@&program)
+        Ok(_) =>
+            assert false, "nothing to run"
+        Err(e) =>
+            assert e.code() == Errno.NoEnt.code(), "NoEnt"
     0

@@ -102,6 +102,9 @@ Use `ritzlib.testlib`, never a hand-rolled `fork`/`pipe`/`dup2`:
 - `exec_capture(bin, args, env, stdin)` runs a built binary and gives its
   exit status and output as a `Result`.
 - `capture(fn)` runs a function in a child and captures what it prints.
+- `spawn_background(@&command)` starts a server beside the test; dropping the
+  `Background` it gives kills the server and what that started. Never keep a
+  pid file in the sandbox.
 - `sandbox_path(prefix, suffix)` gives a scratch path under `$TMPDIR`. Never
   a fixed `/tmp/name`: two gates share one `/tmp`. Bind the `Result`, clean
   up, then `match` it, so the file goes away when the assertion fails.

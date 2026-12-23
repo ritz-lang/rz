@@ -176,6 +176,14 @@ fn test_help_is_exact() -> i32
     0
 ```
 
+A server a test talks to runs beside it: `spawn_background(program: @&Command)
+-> Result<Background, Errno>` starts a `ritzlib.command` `Command` in a process
+group of its own with its three streams on `/dev/null`, and dropping the
+`Background` kills the group. Hold the `Background` in the fixture, never a
+pid file in the sandbox: the sandbox is often gone before the fixture drops.
+A failed `assert` exits without drops (gotcha 3), so a failing test leaves
+its server running.
+
 Scratch files go under `sandbox_path(prefix, suffix) -> String`
 (`<tmp>/ritz_<prefix>_<pid>_<suffix>`, where `<tmp>` is `$TMPDIR` when it
 is set and non-empty, else `/tmp`: a host's `/tmp` may be noexec, so the gate
