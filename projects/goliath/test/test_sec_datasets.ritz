@@ -7,8 +7,10 @@
 import cryptosec.hash { HashId, hash_256 }
 import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.io { eprintln }
 import ritzlib.strview { StrView }
 import goliath.chunk { ChunkUse }
+import goliath.chunk_map { ChunkMap }
 import goliath.dataset_item {
     TreeItem, name_item_encode, name_item_key, public_item_key, tree_item_key
 }
@@ -19,7 +21,7 @@ import goliath.node { NodeHeader, TreeKind, NODE_BODY_OFF, decode_node }
 import goliath.pool { POOL_TREE }
 import goliath.pool_check { pool_check }
 import goliath.pool_finding { Finding }
-import goliath.pool_mount { MountError, pool_open }
+import goliath.pool_mount { MountError, pool_mount, pool_open, pool_rollback }
 import goliath.pool_key { RecordKeys }
 import goliath.pool_space { PoolSpace }
 import goliath.ref {
@@ -40,6 +42,7 @@ import test.support.homes {
 }
 import test.support.sealers { dataset_writers }
 import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy }
 
 # Commits after which a block freed before them can be handed out again.
 const FREED_BY: i64 = 6
@@ -532,6 +535,42 @@ fn test_destroy_dataset_survives_an_edge_copy_past_the_pool() -> i32
     ok(v.select(0))
     for _ in 0..FREED_BY
         commit_now(@&v)
+    0
+
+# Such a record hides no block of a pool that lost a bitmap: it still mounts
+# read-only, and rolls back.
+[[test]]
+fn test_a_lost_bitmap_beside_an_edge_past_the_pool_mounts_and_rolls_back() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let record: Edge = made_up_record(Laddr { block: OFF_POOL })
+    let leaf: Edge = forged_leaf(v.groups(), @record)
+    plant_root(@&v, a, leaf)
+    let map: ChunkMap = v.groups().device().chunk_map()
+    let start: u64 = v.groups().space().chunk_start(0) as u64
+    let newest: u64 = v.groups().device().newest().txg
+    let devs: Vec<SimLabels> = powered_off(v)
+    for slot in 0..2
+        let at: Laddr = Laddr { block: start + slot as u64 }
+        for c in 0..map.copies(at)
+            damage_copy(devs[0..devs.len()], @map, c, at, 40)
+    let m = match pool_mount<SimLabels>(devs)
+        Ok(mounted) => mounted
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "read-only"
+            unreachable("asserted")
+    let to: u64 = match m.groups.last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "a committed state"
+            0
+    assert to == newest, "the newest state, its tree whole"
+    match pool_rollback<SimLabels>(m.groups.close().close(), to)
+        Ok(_) => pass
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "read-write again"
     0
 
 # Seven levels of branches, each naming one child 200 times: eight nodes on

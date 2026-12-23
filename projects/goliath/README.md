@@ -34,7 +34,7 @@ In brief, the design is:
 - **The namespace holds files, directories, symbolic links and hard
   links,** and nothing else.
 - **The first hardware target is a two-way mirror on two devices.**
-- **A damaged newest state** mounts the previous state read-only until
+- **A damaged held state** mounts the newest whole one read-only until
   someone explicitly rolls back.
 
 The on-disk bytes are fixed in [`docs/GOLIATH2_FORMAT.md`](docs/GOLIATH2_FORMAT.md):

@@ -221,15 +221,18 @@ resilvers it.
    without an explicit override that renews the lineage.
 3. Two valid uberblocks with the same txg and different roots or lineages
    are a diverged pool. Mount refuses and reports both.
-4. Verify every tree node written in that last group.
-5. If the uberblock verifies but a node does not, and no second copy
-   repairs it, mount the previous state read-only. Returning to read-write
-   is an explicit rollback at the highest txg seen plus one, renewing the
-   lineage. A torn uberblock simply fails its hash and is ignored; that is
-   the ordinary crash case and is not a rollback.
+4. Verify the newest state's chunk table and bitmaps, and the tree of every
+   held state (section 8).
+5. If the uberblock verifies but one of those does not, and no second copy
+   repairs it, mount the newest held state whose tree verifies, read-only.
+   That is the newest state itself when only its table, a bitmap or an
+   older state is damaged. Returning to read-write is an explicit rollback
+   at the highest txg seen plus one, renewing the lineage. A torn uberblock
+   simply fails its hash and is ignored; that is the ordinary crash case and
+   is not a rollback.
 
 `ring_import` applies rules 1 and 3 over a device set and, given a bound
-(`RingScan.older_than`), finds the previous state rule 5 falls back to.
+(`RingScan.older_than`), finds the older states rule 5 falls back to.
 Rule 2 needs the device id of the pool label block and rule 4 the tree;
 both sit above the ring.
 
@@ -1031,7 +1034,7 @@ each copy that did not is a finding, `PoolDevices.read_findings`, and is
 rewritten in place from the verified bytes before the next flush, at an
 address a committed state still holds; a commit flushes them all and
 writes the uberblock through `ring_commit`), and the space map
-(`src/pool_space.ritz`: sealing a group
+(`src/pool_space.ritz`, loaded by `src/mount_space.ritz`: sealing a group
 writes each changed bitmap page to its other slot and the table to a new
 block the uberblock's bootstrap entries name; the old table is freed like
 any block the group stopped reaching). The space map gives a block a
@@ -1041,16 +1044,21 @@ where none does; a node, log block or table placed in a Data chunk is
 flagged for migration back (`PoolSpace.migrating`) until it is freed. It
 walks the newest state and the held states before it, restores the frees
 still pending from the blocks each stopped reaching, and finds the newest
-state's tree not verifying in any one copy. `pool_open` then refuses
-(`MountError.Damaged`);
-`pool_mount` instead mounts the newest earlier state, within the held
-states, whose tree verifies, read-only (`MountMode.ReadOnly`, naming the
+state's table or a bitmap, or a held state's tree, not verifying in any one
+copy. `pool_open` then refuses (`MountError.Damaged`);
+`pool_mount` instead mounts the newest held state whose tree verifies,
+read-only (`MountMode.ReadOnly`, naming the
 damaged group and its first fault): every write, free and commit is refused
 (`TxgError.ReadOnly`, `StoreError.ReadOnly`, `VolumeError.ReadOnly`), the
-intent log is not replayed, and nothing is written to the devices.
+intent log is not replayed, a truncate's pending drop stays pending, and
+nothing is written to the devices. That mount reads no bitmap: the blocks its
+state reaches are the ones in use. It places blocks through the newest held
+state's chunk table that opens, since a chunk's stripes never change; a
+state with a block in a chunk that table lacks is passed over.
 `pool_rollback(devs, to)` (`goliath2 rollback IMAGE`) returns it to
-read-write: it opens that state, rebuilds the space map from the blocks it
-reaches, and commits group highest seen + 1 naming its root, with the
+read-write: it opens that state, which may be the newest when the pool mounts
+read-only at it, rebuilds the space map from the blocks it reaches, and
+commits group highest seen + 1 naming its root, with the
 lineage renewed. That group also cuts every dataset's log at the group
 returned to (section 8, "The head"), so none replays what came after it; a
 keyed dataset's log that waited for its key since before then still
@@ -1088,6 +1096,21 @@ What an application may rely on after a crash:
 7. **Errors are reported once to everyone who must know.** If a write
    behind a file could not be made durable, the next sync on every open
    handle to that file reports it; none reports success first.
+
+All of it rests on I2, so on a device whose completed flush is durable. When
+a flush lies and no other device holds the blocks, a pool may lose what it
+acknowledged, and 2 and 3 fail; 1 and 5 do not. What it then promises:
+
+- One flush that lied, the power going at any of the four after it, leaves a
+  pool that mounts: read-write, or read-only at the newest held state whose
+  tree is whole, naming the damage. A lost file record reads as Damaged,
+  never as other bytes.
+- A rollback to the state a read-only mount serves returns it to read-write.
+  It drops the synced operations that state's intent log held past it.
+- A pool none of whose held states is whole, or none of whose chunk tables
+  opens, does not mount: the refusal names the newest state's damage, and
+  salvage reads what is left. So does a sealed pool that lost the key table
+  its newest state names (section 12.1).
 
 ### The intent log
 
@@ -1408,9 +1431,10 @@ what it has been shown not to do.
   and holds the files as an operation from the last acknowledged on left
   them; check names nothing but the rotted copy and what a lying side
   lost, a scrub leaves neither, and every file then unlinks and the pool
-  checks clean. A single device that lied may lose more: its mount is
-  refused naming the damage, or its files are as some operation left them,
-  a lost range reading as damage. The tests take every eighth write and
+  checks clean. A single device that lied may lose more: it still mounts,
+  read-only when part of a held state is lost, its files as some operation
+  left them, a lost range reading as damage, and a rollback to the state it
+  serves makes it writable. The tests take every eighth write and
   flush, the faults in turn, one cut a test; `tools/test_crash_soak.sh`
   runs all 7157 cuts, in most of an hour of CPU.
 - **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
@@ -1500,7 +1524,7 @@ document applies each. None is open.
 | 11 | Namespace contents | Files, directories, symbolic links and hard links only. | Section 6 |
 | 12 | Tunables | Accepted: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. | Sections 1, 2, 5, 7, 8 |
 | 13 | First hardware target | `Mirror(2)` on two devices. | Section 3 (`Mirror`, `mirror_n` 2) |
-| 14 | A damaged newest state | Mount the previous state read-only and wait for an explicit rollback. | Section 2, rule 5 |
+| 14 | A damaged held state | Mount the newest whole one read-only and wait for an explicit rollback. | Section 2, rule 5 |
 
 ## 12. Encryption: the format deltas
 

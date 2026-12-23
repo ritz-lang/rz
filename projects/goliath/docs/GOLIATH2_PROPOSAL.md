@@ -1618,8 +1618,7 @@ Each stage ends with something usable. The format is final from stage 1.
    section 10 (the package's tests take every eighth cut, and
    `tools/test_crash_soak.sh` runs the whole of it); and harland's `tools/test_g2_powercut_boot.sh` kills a
    machine writing to `/var` at random points and checks every file and the
-   pool after each. One gap is open (#6942): a single device that lied about
-   a flush can cost the pool its mount, not only its newest state.
+   pool after each.
 3. **Sharing.** Snapshots, clones, deadlists, reflink and the refcount
    tree, LZ4, content ids and sealed objects, the change feed, send and
    receive.
