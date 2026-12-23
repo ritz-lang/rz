@@ -118,6 +118,20 @@ pub fn xmm_op(num: i64) -> Operand
 fn section_flags(write: bool, exec: bool) -> SectionFlags
     SectionFlags { alloc: true, write: write, exec: exec }
 
+# Does `op` read or write %rsp or %rbp, or memory addressed by one?
+fn names_stack(op: @Operand) -> bool
+    match *op
+        Operand.Register(r) => is_stack_reg(r)
+        Operand.Memory(m) =>
+            match m.base
+                Some(r) => is_stack_reg(r)
+                None => false
+        _ => false
+
+fn is_stack_reg(r: Reg) -> bool
+    let num: i64 = r.num as i64
+    r.class != RegClass.Xmm and (num == RSP or num == RBP)
+
 # Label `n`'s name. `@` is not an LLVM identifier byte, so no IR symbol can
 # collide with it, and the `.L` prefix keeps it out of the symtab.
 pub fn label_name(n: i64) -> String
@@ -159,6 +173,8 @@ pub struct Gen
     sec: SectionId          # where code goes now
     labels: i64             # the last label number handed out
     line: i64               # the IR line being lowered, for errors
+    stack_uses: i64         # instructions so far that name %rsp or %rbp
+    calls: i64              # calls and inline asm blocks so far
     locals: HashMap<StrView, i64>   # defined internal/private symbols (no @)
     dbg_funcs: Vec<DbgFunc> # the functions with debug info
     dbg_rows: Vec<DbgRow>   # their rows, in address order
@@ -173,6 +189,8 @@ pub fn gen_new(profile: Profile) -> Gen
         sec: SectionId { index: -1 },
         labels: 0,
         line: 0,
+        stack_uses: 0,
+        calls: 0,
         locals: hashmap_new<StrView, i64>(),
         dbg_funcs: vec_new<DbgFunc>(),
         dbg_rows: vec_new<DbgRow>(),
@@ -334,6 +352,12 @@ impl Gen
                 s.push_str("'")
                 return Err(Fail { kind: FailKind.Malformed, line: self.line, what: s })
         self.emit_encoded(@enc, got)?
+        if insn.name.eq("call")
+            self.calls += 1
+        for i in 0..insn.n_ops
+            if names_stack(@insn.ops[i])
+                self.stack_uses += 1
+                break
         # Each instruction's expressions are encoded and done with.
         self.x = exprs_new()
         Ok(())
@@ -443,6 +467,10 @@ impl Gen
             return self.op2("movzw", OpSize.Long, reg_op(from, OpSize.Word), r32(to))
         if bytes == 4
             return self.op2("mov", OpSize.Long, r32(from), r32(to))
+        self.copy_reg(from, to)
+
+    # All of `from` into `to`; nothing when they are one register.
+    pub fn copy_reg(self: @&Gen, from: i64, to: i64) -> Result<(), Fail>
         if from == to
             return Ok(())
         self.op2("mov", OpSize.Quad, r64(from), r64(to))
@@ -473,6 +501,12 @@ impl Gen
         let size: OpSize = size_of_bytes(bytes)
         let m: Operand = self.mem_at(to)
         self.op2("mov", size, reg_op(r, size), m)
+
+    # The flags of `r` against $k. `test` sets the ones `cmp $0` does.
+    pub fn compare_imm(self: @&Gen, r: i64, k: i64, size: OpSize) -> Result<(), Fail>
+        if k == 0
+            return self.op2("test", size, reg_op(r, size), reg_op(r, size))
+        self.op2("cmp", size, self.imm(k), reg_op(r, size))
 
     # $n into `r`, zero-extended from `bits`.
     pub fn constant(self: @&Gen, r: i64, n: i64, bits: i64) -> Result<(), Fail>

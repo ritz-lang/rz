@@ -47,6 +47,11 @@ def immediate(text: str, hex_digits: str) -> bool:
     return re.search(rf"\$0x{hex_digits}\b", text) is not None
 
 
+def additions(text: str, hex_digits: str) -> int:
+    """How many instructions add 0x<hex_digits>: an `add $k`, or a `lea k(%reg)`."""
+    return len(re.findall(rf"\badd\w*\s+\$0x{hex_digits},|\blea\s+0x{hex_digits}\(", text))
+
+
 def compile_obj(tool: str, src: Path, obj: Path, flags: list[str]) -> Path:
     compiled = run([tool, *flags, str(src), "-o", str(obj)])
     assert compiled.returncode == 0, compiled.stderr
@@ -220,9 +225,9 @@ entry:
     assert got["o0"]["stdout"] == printed(18)
     f0 = objdump(got["o0"]["obj"], "f")
     f2 = objdump(got["o2"]["obj"], "f")
-    assert immediate(f0, "3") and immediate(f0, "5")
-    assert immediate(f2, "8")
-    assert not immediate(f2, "3") and not immediate(f2, "5")
+    assert additions(f0, "3") == additions(f0, "5") == 1
+    assert additions(f2, "8") == 1
+    assert additions(f2, "3") == additions(f2, "5") == 0
 
 
 def test_cfg_drops_an_empty_jump(rllvm_bin, tmp_path):
@@ -296,8 +301,8 @@ entry:
     assert got["o0"]["stdout"] == printed(14)
     f0 = objdump(got["o0"]["obj"], "f")
     f2 = objdump(got["o2"]["obj"], "f")
-    assert len(re.findall(r"\$0x2\b", f0)) == 2
-    assert len(re.findall(r"\$0x2\b", f2)) == 1
+    assert additions(f0, "2") == 2
+    assert additions(f2, "2") == 1
 
 
 def test_licm_hoists_an_invariant_multiply(rllvm_bin, tmp_path):

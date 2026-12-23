@@ -12,6 +12,7 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import razm.fixup { Fixup, FixupKind }
 import razm.object { Binding, ObjectError, SectionId, SectionKind, SymbolType }
+import rllvm.cli { OptLevel }
 import rllvm.ir
 import rllvm.layout
 import rllvm.gen
@@ -160,8 +161,9 @@ fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
 # runs once after the definition (not inside a loop the value was defined
 # before). Dry runs into a scratch Gen find each evicted value and bar it,
 # and each scratch register a carried word would otherwise lose. The emitted
-# lowering is the run that evicts nothing and claims nothing new.
-fn registers_that_stay(g: @Gen, m: @Module, f: Function) -> Result<RegStay, Fail>
+# lowering is the run that evicts nothing and claims nothing new, so what it
+# used of the stack is what the emitted one will.
+fn registers_that_stay(g: @Gen, m: @Module, f: Function, level: OptLevel) -> Result<RegStay, Fail>
     var stay = RegStay.new()
     loop
         var scratch: Gen = gen_new(g.profile)
@@ -171,10 +173,11 @@ fn registers_that_stay(g: @Gen, m: @Module, f: Function) -> Result<RegStay, Fail
         trial.stay.add(@stay.barred, @stay.temps)
         trial.lower(@&scratch)?
         if trial.evicted.is_empty() and trial.claimed.is_empty()
+            stay.frameless = level.drops_frames() and not trial.uses_stack
             return Ok(stay)
         stay.add(@trial.evicted, @trial.claimed)
 
-fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
+fn emit_function(g: @&Gen, m: @Module, f: Function, level: OptLevel) -> Result<(), Fail>
     g.line = f.line
     let name: StrView = symbol_of(f.name)
     let coff: bool = g.profile == Profile.Coff
@@ -200,7 +203,7 @@ fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
             sym: name, sub: f.dbg, start: start, size: 0, first_row: g.dbg_rows.len, row_count: 0
         })
     var fl: FnLower = fn_lower(m, f, g.profile)
-    fl.stay = registers_that_stay(g, m, f)?
+    fl.stay = registers_that_stay(g, m, f, level)?
     fl.lower(g)?
     g.obj.set_binding(name, binding_of(f.linkage))
     g.obj.set_type(name, SymbolType.Func)
@@ -217,8 +220,9 @@ fn defines(f: @Function) -> bool
     not f.is_decl and f.linkage != Linkage.AvailableExternally
 
 # `m` lowered under `profile` and written to `out`: COFF under Profile.Coff,
-# else ELF.
-pub fn compile_module(m: @Module, profile: Profile, out: StrView) -> Result<(), Fail>
+# else ELF. `level` decides which functions get a frame.
+pub fn compile_module(m: @Module, profile: Profile, level: OptLevel,
+                      out: StrView) -> Result<(), Fail>
     var g: Gen = gen_new(profile)
     for i in 0..m.funcs.len
         let f: Function = m.funcs.get(i)
@@ -233,7 +237,7 @@ pub fn compile_module(m: @Module, profile: Profile, out: StrView) -> Result<(), 
     for i in 0..m.funcs.len
         let f: Function = m.funcs.get(i)
         if defines(@f)
-            emit_function(@&g, m, f)?
+            emit_function(@&g, m, f, level)?
     if profile != Profile.Coff
         emit_debug_line(@&g, m)?
     let written: Result<i64, ObjectError> = if profile == Profile.Coff then g.obj.write_coff(out) else g.obj.write(out)
