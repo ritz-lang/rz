@@ -82,7 +82,8 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 #   fptoi_sat_decls), the numbers of the names it makes up (fmt_seq,
 #   call_array_spills, base_spills, edge_serial), const_inline_depth
 #   and const_file (whose consts an initialiser's names are), tuple_names and nd_elem_leaks;
-# - fcx.cur_fn, fcx.match_discarded and fcx.through_elem;
+# - fcx.cur_fn, fcx.match_discarded, fcx.through_elem, fcx.ret_slot (the sret
+#   parameter's register) and fcx.dest (the storage offered to the next value);
 # - in diag, how many errors had no place (unlocated) and where the last
 #   constructor and array errors were, so each is said once.
 #
@@ -90,7 +91,7 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 116
+MEASURED_FIELDS = 118
 
 # EmitterState is these four parts (field -> struct), the
 # dispatch seam, the options and the hooks.  Each part is a struct in emitter_core.ritz.

@@ -19,10 +19,10 @@ is deleted before InstCombine ever sees it.
 THE FIX
 
 A function whose struct return is >= 256 bytes is now defined
-`define void @f(ptr sret(%T) %ret.sret, ...)`.  Every `ret` site fills the
-sret slot with `llvm.memcpy` from a pointer and emits `ret void`; no
+`define void @f(ptr sret(%T) %.N, ...)`.  Every `ret` site fills the
+sret slot, in place or with a pointer copy, and emits `ret void`; no
 first-class `%T` value reaches the return.  Every call site to such a
-function passes a fresh `alloca %T` as the sret argument.
+function passes storage of the caller's own as the sret argument.
 
 LLVM already lowers a first-class return this large to a hidden pointer in
 the first integer argument register (x86-64 SysV), so the change is

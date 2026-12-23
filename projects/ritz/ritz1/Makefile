@@ -93,6 +93,7 @@ SOURCES = \
 	emitter_decl \
 	emitter_stmt_parts \
 	emitter_abi \
+	emitter_dest \
 	emitter_ir \
 	frame_limit \
 	binder_check \

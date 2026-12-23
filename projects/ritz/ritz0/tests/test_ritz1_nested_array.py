@@ -1878,7 +1878,7 @@ def test_ritz1_nested_array_by_value_abi(ritz1_bin, tmp_path):
             rf"call \[2 x \[3 x i32\]\] {test_ir.symbol('mk')}\(",
         ],
         "by_value_large": [
-            rf"define\b[^\n]*void {test_ir.symbol('mk')}\(ptr sret\(\[16 x \[32 x i32\]\]\) %ret\.sret, i32 %k\.arg\)",
+            rf"define\b[^\n]*void {test_ir.symbol('mk')}\(ptr sret\(\[16 x \[32 x i32\]\]\) %\.\d+, i32 %k\.arg\)",
             rf"define\b[^\n]*i32 {test_ir.symbol('bump')}\(ptr byval\(\[16 x \[32 x i32\]\]\) align 4 %a\.arg\)",
         ],
     }

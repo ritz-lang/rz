@@ -7,6 +7,7 @@ import ast
 import types           # the one primitive type table
 import ast_helpers
 import emitter_core
+import emitter_dest
 import text_bridge      # StrView views of the older *u8 text APIs
 import emitter_abi   # sret / byval moved out of emitter_core
 import emitter_types   # type inference moved out of emitter_core
@@ -554,7 +555,10 @@ pub fn lent_referent_local(s: @&EmitterState, e: *Expr) -> *LocalVar
         return null
     return loc
 
+# Where a returned `[N x T]` is built: the return slot when it is large.
 pub fn emit_array_return_slot(s: @&EmitterState, ra: *Param) -> i32
+    if array_param_uses_byval(s, ra)
+        return s.fcx.ret_slot
     let slot: i32 = s.next_reg()
     s.entry_alloca_reg_begin(slot)
     emit_array_value_llvm_type(s, ra)
@@ -562,14 +566,10 @@ pub fn emit_array_return_slot(s: @&EmitterState, ra: *Param) -> i32
     s.entry_alloca_reg_end()
     slot
 
-# `ret` the `[N x T]` at `slot`: by value, or through the sret pointer.
+# `ret` the `[N x T]` built at `slot` (emit_array_return_slot).
 pub fn emit_array_return_from(s: @&EmitterState, ra: *Param, slot: i32) -> bool
     if array_param_uses_byval(s, ra)
-        format_into(s, "  call void @__ritz_sret_copy(ptr %ret.sret, ptr %.{slot}, ")
-        emit_array_sret_size(s, ra)
-        format_into(s, ")\n")
         format_into(s, "  ret void\n")   # a `ret` starts its piece (the sink's ret hook)
-        s.ir.sret_helpers_used = 1
         return true
     let val: i32 = s.next_reg()
     format_into(s, "  %.{val} = load ")
@@ -1052,15 +1052,35 @@ pub fn borrow_arg_kind(s: @&EmitterState, arg: *Expr, p: *Param) -> BorrowKind
         return BorrowKind.Place
     BorrowKind.Misfit
 
+# True when every argument after `arg` is a name or a literal, so evaluating them
+# cannot change what `arg` names before the call copies it.
+fn later_args_only_read(arg: *Expr) -> bool
+    var later: *Expr = arg.next
+    while later != null
+        match later.kind
+            ExprKind.Ident | ExprKind.IntLit | ExprKind.FloatLit | ExprKind.CharLit => pass
+            ExprKind.StringLit | ExprKind.CstringLit | ExprKind.NilLit => pass
+            _ => return false
+        later = later.next
+    true
+
 # A large by-value struct param is passed `ptr byval(%T)`.
 # Spill the argument into a fresh slot right after evaluating it, before the
 # next argument runs (which keeps evaluation order: a later arg cannot change
 # what this one passes).  The value is almost always a `load %T` just
 # emitted, so the store site emits this store as a pointer-to-pointer
-# @__ritz_sret_copy.  Returns the slot; every arg-coercion
+# @__ritz_sret_copy.  A value just built in a slot of its own is passed from
+# there: `byval` copies it at the call.  Returns the slot; every arg-coercion
 # cascade passes it through and the call writes it as `ptr byval(%T)`.
 pub fn spill_byval_arg(s: @&EmitterState, arg: *Expr, reg: i32, p: *Param) -> i32
     var val: i32 = reg
+    let built: i32 = built_slot_of(s, val)
+    if built != 0
+        return built
+    if arg != null and arg.kind == ExprKind.Ident and later_args_only_read(arg)
+        match held_slot_of(s, param_type_sv(p), val)
+            Some(local) => return local
+            None => pass
     # `f(@x)` for a by-value param: emit_expr gave the address (the same
     # case the free-call fallback cascade materialises with a load).
     if arg != null and arg.kind == ExprKind.Unary
@@ -1252,13 +1272,22 @@ pub fn variant_array_type(s: @&EmitterState, enum_name: StrView, tag: i32) -> Op
         return None
     array_arg_decode(arg)
 
-# `alloca %Enum`, zeroed, with tag `tag` stored at field 0; returns the slot.
-pub fn emit_variant_slot(s: @&EmitterState, enum_name: StrView, tag: i32) -> i32
+# The slot constructor `ctor` builds its %Enum in: the storage offered to it,
+# else an `alloca %Enum`.
+fn variant_ctor_slot(s: @&EmitterState, ctor: *Expr, enum_name: StrView) -> i32
+    match take_dest(s, ctor, enum_name)
+        Some(dst) => return dst
+        None => pass
     let ty: String = ir_name(enum_name)
     let slot: i32 = s.next_reg()
     s.entry_alloca_reg_begin_named(slot)
     format_into(s, "{ty.as_view()}  ; variant ctor\n")
     s.entry_alloca_reg_end()
+    slot
+
+# `ctor`'s slot, zeroed, with tag `tag` stored at field 0.
+pub fn emit_variant_slot(s: @&EmitterState, ctor: *Expr, enum_name: StrView, tag: i32) -> i32
+    let slot: i32 = variant_ctor_slot(s, ctor, enum_name)
 
     # Zero the whole struct so padding bytes are deterministic (matches
     # ritz0's default-initialized alloca).
@@ -1275,6 +1304,7 @@ pub fn emit_variant_slot(s: @&EmitterState, enum_name: StrView, tag: i32) -> i32
 pub fn emit_variant_load(s: @&EmitterState, slot: i32, enum_name: StrView) -> i32
     let result: i32 = s.next_reg()
     emit_struct_load_or_defer(s, TypeKind.Struct, result, enum_name, slot, no_name())
+    note_built_slot(s, enum_name, result, slot)
     result
 
 # "variant `V` takes N payload value(s), got M" for variant `vi` of enum `ei`

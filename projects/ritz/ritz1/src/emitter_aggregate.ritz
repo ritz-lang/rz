@@ -12,6 +12,7 @@ import ritzlib.string
 import ast
 import types           # the one primitive type table
 import emitter_core
+import emitter_dest
 import emitter_seam    # emit_expr / emit_stmt / ...
 import text_bridge     # no_name / unnamed
 import emitter_abi
@@ -64,6 +65,8 @@ pub fn emit_array_place_ptr(s: @&EmitterState, value: *Expr) -> i32
 # the sret slot it wrote (emit_sret_array_call_slot), copied pointer-to-pointer.
 fn emit_call_array_store(s: @&EmitterState, value: *Expr, ra: *Param, dst_ptr: i32)
     let cv: i32 = emit_expr(s, value)
+    if array_param_uses_byval(s, ra) and cv == dst_ptr
+        return   # built there (offer_array_dest)
     if array_param_uses_byval(s, ra) and ra.param_array_shape != null
         emit_nd_plane_copy(s, ra.param_array_shape, 0, dst_ptr, cv)
         return
@@ -934,6 +937,10 @@ pub fn emit_struct_lit_field_store(s: @&EmitterState, st: *StructDef, field_idx:
     if field.field_type == TypeKind.Array
         emit_array_field_whole_assign(s, struct_lit_field_ptr(s, st, base_reg, field_idx), field, value)
         return
+    if field.field_type == TypeKind.Struct and struct_ret_uses_sret(s, TypeKind.Struct, field_ty_sv)
+        let large_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
+        emit_struct_lit_large_field(s, field, value, large_ptr)
+        return
     # `Font { cmap: Some(..) }` builds the field's enum.
     let val_reg: i32 = emit_expr_into_field(s, value, field)
     let field_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
@@ -976,6 +983,17 @@ pub fn emit_struct_lit_field_store(s: @&EmitterState, st: *StructDef, field_idx:
             emit_struct_store_or_copy(s, TypeKind.Struct, field_ty_sv, agg, field_ptr)
         _ =>
             s.emit_ir_error_sv(value.span, "struct literal field of this type is not lowered")
+
+# Store `value` into the large struct field at `field_ptr`, building it there
+# when it can be.  A packed struct's field may be under-aligned for a callee.
+fn emit_struct_lit_large_field(s: @&EmitterState, field: *StructField, value: *Expr, field_ptr: i32)
+    let ty: StrView = field.field_type_name
+    let built_there: *Expr = if s.packed_marked(field_ptr) then null else value
+    let outer: DestOffer = offer_dest(s, built_there, ty, field_ptr)
+    let val: i32 = emit_expr_into_field(s, value, field)
+    s.fcx.dest = outer
+    let stored: i32 = coerce_struct_ret_value(s, value, val, ty)
+    emit_struct_store_or_copy(s, TypeKind.Struct, ty, stored, field_ptr)
 
 # Emit a struct literal into an existing alloca and return the alloca register
 # Used for returning struct literals from functions
@@ -1077,7 +1095,7 @@ pub fn emit_struct_lit_zero_omitted(s: @&EmitterState, st: *StructDef, e: *Expr,
         idx = idx + 1
         f = f.next
 
-# Lower a struct literal to a value: `alloca %T`, fill it field by field via
+# Lower a struct literal to a value: a slot, filled field by field via
 # emit_struct_lit_to_alloca, then `load %T`. Returns the aggregate register.
 # Unknown struct names are a located error (from emit_struct_lit_to_alloca's
 # lookup), never a silently wrong value.
@@ -1091,12 +1109,9 @@ pub fn emit_struct_lit_value(s: @&EmitterState, e: *Expr) -> i32
         let zero: i32 = s.next_reg()
         format_into(s, "  %.{zero} = add i64 0, 0\n")
         return zero
-    let st_ir: String = ir_name(st.name)
-    let tmp: i32 = s.next_reg()
-    s.entry_alloca_reg_begin_named(tmp)
-    format_into(s, "{st_ir.as_view()}  ; rvalue struct literal\n")
-    s.entry_alloca_reg_end()
-    emit_struct_lit_to_alloca(s, e, tmp)
+    let slot: i32 = emit_call_dest_slot(s, e, st.name)
+    emit_struct_lit_to_alloca(s, e, slot)
     let val: i32 = s.next_reg()
-    emit_struct_load_or_defer(s, TypeKind.Struct, val, st.name, tmp, no_name())
+    emit_struct_load_or_defer(s, TypeKind.Struct, val, st.name, slot, no_name())
+    note_built_slot(s, st.name, val, slot)
     val

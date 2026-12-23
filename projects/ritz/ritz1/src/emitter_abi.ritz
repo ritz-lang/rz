@@ -71,6 +71,8 @@ fn pending_load_of(s: @&EmitterState, ty: StrView, val: i32) -> *DeferredLoad
 fn defer_copy_store(s: @&EmitterState, t: TypeKind, ty: StrView, val: i32, dst: i32, dst_name: StrView) -> bool
     if (s.ir.dloads.len() as i32) <= 0 or not struct_ret_uses_sret(s, t, ty)
         return false
+    if dst > 0 and built_slot_of(s, val) == dst
+        return true   # already there: take_dest gave `dst` to what built it
     let r: *DeferredLoad = pending_load_of(s, ty, val)
     if r == null
         return false
@@ -315,21 +317,6 @@ pub fn fn_sret_array(s: @&EmitterState, f: *FnDef) -> *Param
         return null
     ra
 
-# A call's sret slot, when callee `f` returns `[N]T` through one:
-# the fresh `[N x T]` slot it writes, which is also the call's value (a `ptr`;
-# emit_call_array_store copies it).  `slot` (a struct's, or 0) otherwise.
-# Each call site keeps its struct path.
-pub fn emit_call_sret_array_slot(s: @&EmitterState, f: *FnDef, slot: i32) -> i32
-    let ra: *Param = fn_sret_array(s, f)
-    if ra == null
-        return slot
-    let array_slot: i32 = s.next_reg()
-    s.entry_alloca_reg_begin(array_slot)
-    emit_array_value_llvm_type(s, ra)
-    format_into(s, "  ; #3181 sret array\n")
-    s.entry_alloca_reg_end()
-    array_slot
-
 # The `ptr sret(...)` an sret call passes: `[N x T]` or the struct `name`.
 pub fn emit_call_sret_attr(s: @&EmitterState, f: *FnDef, name_sv: StrView)
     let ra: *Param = fn_sret_array(s, f)
@@ -339,15 +326,13 @@ pub fn emit_call_sret_attr(s: @&EmitterState, f: *FnDef, name_sv: StrView)
     emit_sret_attr(s, name_sv)
 
 # After an sret call: a struct is loaded into `result` as the first-class
-# value every consumer expects, and the slot remembered (emit_sret_ret_value
-# copies it for `return f()`); an array's value is its slot, which
-# emit_call_array_store copies from.
+# value every consumer expects, and the slot remembered (note_built_slot);
+# an array's value is its slot, which emit_call_array_store copies from.
 pub fn emit_call_sret_result(s: @&EmitterState, f: *FnDef, result: i32, slot: i32, name_sv: StrView) -> i32
     if fn_sret_array(s, f) != null
         return slot
     emit_struct_load_or_defer(s, TypeKind.Struct, result, name_sv, slot, no_name())
-    s.fcx.sret_last_val = result
-    s.fcx.sret_last_slot = slot
+    note_built_slot(s, name_sv, result, slot)
     result
 
 # The LLVM type of param `p` in a signature or call argument list:
@@ -387,14 +372,28 @@ pub fn emit_fn_ret_llvm_type(s: @&EmitterState, f: *FnDef)
         return
     emit_array_value_llvm_type(s, ra)   # `[N][M]T` too
 
-# Return from an sret fn by copying the %T at register `src_ptr` (a `ptr`).
+# Return from an sret fn by copying the %T at register `src_ptr` (a `ptr`),
+# which may be the return slot itself.
 # The `ret` is its own piece: the sink drops the live owned bindings before it.
 pub fn emit_sret_ret_from_ptr(s: @&EmitterState, src_ptr: i32)
-    format_into(s, "  call void @__ritz_sret_copy(ptr %ret.sret, ptr %.{src_ptr}, ")
-    emit_sret_size(s, abi_ret_type_name(s))
-    format_into(s, ")\n")
+    if src_ptr != s.fcx.ret_slot
+        format_into(s, "  call void @__ritz_sret_copy(ptr %.{s.fcx.ret_slot}, ptr %.{src_ptr}, ")
+        emit_sret_size(s, abi_ret_type_name(s))
+        format_into(s, ")\n")
+        s.ir.sret_helpers_used = 1
     format_into(s, "  ret void\n")
-    s.ir.sret_helpers_used = 1
+
+# The sret parameter's name in the `define` line; it is the fn's ret_slot.
+pub fn emit_ret_slot_param(s: @&EmitterState)
+    s.fcx.ret_slot = s.next_reg()
+    format_into(s, "%.{s.fcx.ret_slot}")
+
+# Where a returned literal of struct `name` is built: the return slot of an
+# sret fn, else a slot of its own.
+pub fn emit_ret_lit_slot(s: @&EmitterState, name: StrView) -> i32
+    if s.fcx.ret_sret and abi_ret_type_name(s).eq(name)
+        return s.fcx.ret_slot
+    emit_sret_call_slot(s, name)
 
 # Zero the named aggregate at register `slot`: a `store zeroinitializer`, or
 # for an sret-sized one the @__ritz_sret_zero call, which clang -O2 does not
@@ -530,19 +529,37 @@ pub fn emit_fmod_helpers(s: @&EmitterState)
     emit_fmod_if_used(s, FmodWidth.F32)
 
 # Return from an sret fn given a first-class %T value register.  When `val`
-# is the load of an sret call's slot (`return f()`), copy the slot itself;
-# otherwise spill the value and copy that.
+# is the load of a slot of its own (`return f()`), that slot is returned.
 pub fn emit_sret_ret_value(s: @&EmitterState, val: i32)
-    if val == s.fcx.sret_last_val and s.fcx.sret_last_slot > 0
-        emit_sret_ret_from_ptr(s, s.fcx.sret_last_slot)
+    let built: i32 = built_slot_of(s, val)
+    if built != 0
+        emit_sret_ret_from_ptr(s, built)
         return
-    let ty: StrView = abi_ret_type_name(s)
-    let tmp: i32 = emit_sret_call_slot(s, ty)
-    emit_struct_store_or_copy(s, TypeKind.Struct, ty, val, tmp)
-    emit_sret_ret_from_ptr(s, tmp)
+    emit_struct_store_or_copy(s, TypeKind.Struct, abi_ret_type_name(s), val, s.fcx.ret_slot)
+    emit_sret_ret_from_ptr(s, s.fcx.ret_slot)
 
-# Caller side: allocate the result slot for a call to an sret fn.  Emit it
-# BEFORE the `call` line; pass it with emit_sret_attr and `%.{slot}`.
+# Note that %.val is the load of a large %ty that `slot` holds and nothing else
+# names.
+pub fn note_built_slot(s: @&EmitterState, ty: StrView, val: i32, slot: i32)
+    if not struct_ret_uses_sret(s, TypeKind.Struct, ty)
+        return
+    s.fcx.sret_last_val = val
+    s.fcx.sret_last_slot = slot
+
+# The slot %.val, the large struct built last, was loaded from; 0 for any other
+# value.
+pub fn built_slot_of(s: @&EmitterState, val: i32) -> i32
+    if val > 0 and val == s.fcx.sret_last_val then s.fcx.sret_last_slot else 0
+
+# The slot of the held load %.val of a %ty, with nothing emitted since that
+# could have written it: a reader may use it in place of the value.
+pub fn held_slot_of(s: @&EmitterState, ty: StrView, val: i32) -> Option<i32>
+    let held: *DeferredLoad = pending_load_of(s, ty, val)
+    if held == null or held.src_reg < 0
+        return None
+    Some(held.src_reg)
+
+# A fresh slot for a %`name_sv`.
 pub fn emit_sret_call_slot(s: @&EmitterState, name_sv: StrView) -> i32
     let slot: i32 = s.next_reg()
     s.entry_alloca_reg_begin_named(slot)
