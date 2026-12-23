@@ -44,7 +44,8 @@ import goliath.node {
 }
 import goliath.tree_body {
     BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
-    leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
+    leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body,
+    Keyed, KeySlot, key_search
 }
 import goliath.tree_block { BlockFault, VerifiedNode, names_extent, node_seal, node_verify }
 import goliath.pool_key { Sealer }
@@ -144,6 +145,14 @@ enum Child
 struct Branch
     first: Vec<u8>          # no key in the child's subtree sorts below this
     child: Child
+
+impl Keyed for Item
+    fn key_bytes(self: @Item) -> [u8]
+        all_bytes(@self.key)
+
+impl Keyed for Branch
+    fn key_bytes(self: @Branch) -> [u8]
+        all_bytes(@self.first)
 
 struct TreeNode
     level: u8
@@ -541,27 +550,12 @@ impl Tree
     # The branch of `node` whose subtree covers `key`: the last whose first
     # key is not above it, or the first branch for a key below them all.
     fn branch_for(self: @Tree, node: NodeId, key: [u8]) -> i64
-        let n: @TreeNode = @self.nodes[node.index]
-        var pick: i64 = 0
-        for i in 1..n.branches.len()
-            if key_order(all_bytes(@n.branches[i].first), key) == Ordering.Greater
-                return pick
-            pick = i
-        pick
+        let slot: KeySlot = key_search<Branch>(@self.nodes[node.index].branches, key)
+        if slot.found or slot.index == 0 then slot.index else slot.index - 1
 
-    # The index of the first leaf item of `node` whose key is not below
-    # `key`, and whether it equals it.
-    fn leaf_position(self: @Tree, node: NodeId, key: [u8]) -> LeafSlot
-        let n: @TreeNode = @self.nodes[node.index]
-        for i in 0..n.leaves.len()
-            match key_order(all_bytes(@n.leaves[i].key), key)
-                Less =>
-                    pass
-                Equal =>
-                    return LeafSlot { index: i, found: true }
-                Greater =>
-                    return LeafSlot { index: i, found: false }
-        LeafSlot { index: n.leaves.len(), found: false }
+    # Where `key` is among the leaf items of `node`, or would be inserted.
+    fn leaf_position(self: @Tree, node: NodeId, key: [u8]) -> KeySlot
+        key_search<Item>(@self.nodes[node.index].leaves, key)
 
     # Move the upper half of the overfull `node`, by bytes, into a new node
     # of the same level, and return it.
@@ -624,10 +618,6 @@ impl Tree
             self.nodes[parent.index].branches.insert(path[d].index + 1, split_off)
             node = parent
         Ok(())
-
-struct LeafSlot
-    index: i64
-    found: bool
 
 fn check_item(key: [u8], value: [u8]) -> Result<(), TreeError>
     if key.len > TREE_KEY_MAX
@@ -857,7 +847,7 @@ pub fn tree_get<S: NodeStore>(
 ) -> Result<Option<Vec<u8>>, TreeError>
     var path: [8]Step
     let d: Descent = descend(t, store, key, @&path)?
-    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    let slot: KeySlot = t.leaf_position(d.leaf, key)
     if not slot.found
         return Ok(None)
     Ok(Some(t.nodes[d.leaf.index].leaves[slot.index].value.clone()))
@@ -879,7 +869,7 @@ pub fn tree_insert<S: NodeStore>(
             let first: [u8] = all_bytes(@t.nodes[step.node.index].branches[0].first)
             if key_order(key, first) == Ordering.Less
                 t.nodes[step.node.index].branches[0].first = owned_copy(key)
-    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    let slot: KeySlot = t.leaf_position(d.leaf, key)
     if slot.found
         let shrinks: bool = value.len < t.nodes[d.leaf.index].leaves[slot.index].value.len()
         t.nodes[d.leaf.index].leaves[slot.index].value = owned_copy(value)
@@ -939,7 +929,7 @@ pub fn tree_remove<S: NodeStore>(t: @&Tree, store: @&S, key: [u8]) -> Result<boo
         return Ok(false)
     var path: [8]Step
     let d: Descent = descend_writable(t, store, key, @&path)?
-    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    let slot: KeySlot = t.leaf_position(d.leaf, key)
     t.nodes[d.leaf.index].leaves.remove_at(slot.index)
     settle_underflow(t, store, @path, d.depth, d.leaf)?
     Ok(true)
@@ -1013,7 +1003,7 @@ fn shrink_root<S: NodeStore>(t: @&Tree, store: @&S) -> Result<(), TreeError>
 pub fn tree_seek<S: NodeStore>(t: @&Tree, store: @&S, from: [u8]) -> Result<Option<Item>, TreeError>
     var path: [8]Step
     let d: Descent = descend(t, store, from, @&path)?
-    let slot: LeafSlot = t.leaf_position(d.leaf, from)
+    let slot: KeySlot = t.leaf_position(d.leaf, from)
     if slot.index < t.nodes[d.leaf.index].leaves.len()
         return Ok(Some(item_copy(t, d.leaf, slot.index)))
     var depth: i64 = d.depth
