@@ -118,9 +118,9 @@ import shell_session as ss
 # so a step ends at `alpine:` and the rest of the prompt leads the next step's echoed line,
 # which no check reads.
 ALPINE = b"alpine:"
-# A shell as the session's user: the first account from 1000 in lxk's
-# /etc/passwd, which holds root and the session's accounts.
-SESSION_USER = 'su -s /bin/sh "$(awk -F: ' + "'$3 >= 1000 { print $1; exit }'" + ' /etc/passwd)"'
+# A shell as the session's user: uid 1000, the login's line in the root's
+# /etc/passwd.
+SESSION_USER = 'su -s /bin/sh "$(awk -F: ' + "'$3 == 1000 { print $1; exit }'" + ' /etc/passwd)"'
 
 ss.SESSION = [
     ("linux", "linux makes the Alpine root from the image's minirootfs and opens ash",

@@ -1,6 +1,6 @@
 # linuxinit: drive /bin/linux as a user would, from a terminal in their home.
 #
-# Four stages, chosen by init's `stage=` word on the boot command line.
+# Five stages, chosen by init's `stage=` word on the boot command line.
 # Its `mirror=`, `fixture=` and `untrusted=` words are the host ports of
 # tools/alpine_mirror.py and tools/lx_net_fixture.py's two servers, which
 # QEMU's user network shows the guest at 10.0.2.2. All speak HTTPS, the last
@@ -22,11 +22,16 @@
 #     the install stage runs without being fetched again.
 #   stage=net the guest sees its interfaces: tools/nettest's checks of
 #     /proc/net/dev and the interface ioctls pass, and `ip addr` and
-#     `ifconfig` show eth0 with netd's lease. Then apk adds network and
+#     `ifconfig` show eth0 on netd's lx0 bridge. Then apk adds network and
 #     build tools. curl, wget and git refuse the untrusted server; curl and
 #     wget fetch over HTTPS and git clones a project for make and Python to check,
 #     then `nc -l` serves one connection, which the fixture makes through
-#     QEMU's hostfwd.
+#     QEMU's hostfwd and `linux -p`.
+#   stage=serve a shell started with `linux -p 8080:80` has an address of
+#     its own and runs `apk add nginx` and nginx, on the default memory. The
+#     host fetches nginx's page through QEMU's hostfwd. A root whose /etc
+#     is gone still starts, to be mended; and the next `linux` still has
+#     the account the package added.
 #
 # Every transcript is copied to the serial line.
 
@@ -70,9 +75,9 @@ const WC_OUT: StrView = "/home/harland/wc.out"
 const NETTEST_IMAGE: StrView = "/usr/share/lx/nettest"
 const NETTEST: StrView = "/home/harland/nettest"
 const EXEC_MODE: i32 = 493           # 0755
-# QEMU's user network leases netd 10.0.2.15/24.
-const IP_ADDR_LEASE: StrView = "inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0"
-const IFCONFIG_LEASE: StrView = "inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0"
+# Each guest is a port of its own, so its host number differs by the run.
+const IP_ADDR_PORT: StrView = "/16 brd 10.88.255.255 scope global eth0"
+const IFCONFIG_PORT: StrView = "  Bcast:10.88.255.255  Mask:255.255.0.0"
 # What lx writes to a terminal stdout once the terminal is the guest's.
 const LINUX_MARK: StrView = "\e]5465;linux\x07"
 
@@ -107,7 +112,19 @@ const PROJECT_RESULT: StrView = "lx-count verified 12 1"
 const STORM: StrView = "i=0; while [ $i -lt 200 ]; do /bin/true; i=$((i+1)); done; echo storm-$i"
 const STORM_DONE: StrView = "storm-200"
 # The guest's server: QEMU forwards the fixture's probe to this port.
+const SERVE_PUBLISH: StrView = "8080:8080"
 const SERVE: StrView = "echo lx-served > /tmp/msg; nc -l -p 8080 < /tmp/msg; echo served-done"
+# nginx's port, published on the port QEMU forwards.
+const WEB_PUBLISH: StrView = "8080:80"
+# An address on netd's lx0 bridge, 10.88.0.0/16.
+const PORT_ADDR: StrView = "inet 10.88."
+# What a package's script prints when its account was not added.
+const INSTALL_FAULT: StrView = "unknown user"
+# Alpine's own site answers 404 to everything; this one has nginx's page.
+const WEB_CONF: StrView = "server { listen 80; root /var/lib/nginx/html; }"
+const WEB_CONF_FILE: StrView = "/etc/nginx/http.d/default.conf"
+# Ends once nginx has logged a 200: only the host asks it for a page.
+const AWAIT_FETCH: StrView = "until grep -q ' 200 ' /var/log/nginx/access.log; do sleep 1; done"
 
 # The last account of the store the test's image carries, and what `id`
 # prints of it.
@@ -119,6 +136,7 @@ enum Stage
     Storm
     Persisted
     Net
+    Serve
 
 impl Stage
     # The stage `name` names, if any.
@@ -131,6 +149,8 @@ impl Stage
             return Some(Stage.Persisted)
         if name.eq("net")
             return Some(Stage.Net)
+        if name.eq("serve")
+            return Some(Stage.Serve)
         None
 
 enum ArgsError
@@ -344,13 +364,19 @@ fn vfork_storm() -> Result<(), InitError>
 # output, never for time: under TCG a timed wait can run far past its
 # length.
 fn run_line(guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView) -> bool
+    run_line_within(guest, seen, line, mark, POLLS)
+
+# run_line with `polls` for each of its waits.
+fn run_line_within(
+    guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView, polls: i64
+) -> bool
     let prompts: i64 = seen.count(PROMPT)
     if not send(@guest.pty, line)
         return false
     let master: @Fd = guest.pty.master_fd()
-    if not seen.wait_line(master, mark, POLLS)
+    if not seen.wait_line(master, mark, polls)
         return false
-    seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+    seen.wait_count(master, PROMPT, prompts + 1, polls)
 
 # Ctrl-C the foreground job until the shell prompts again: true when it
 # does. Until the job's child has set its own SIGINT action, a Ctrl-C is
@@ -422,13 +448,17 @@ enum InitError
     Step(StrView)           # this step failed; main prints it
     Reported                # an earlier check failed and printed why
 
-# apk refuses the mirror while its CA is unknown to the guest, then the
-# guest's own bundle gets the CA, as an administrator would add one.
+# apk refuses the mirror until the guest's own bundle has its CA.
 fn trust_the_mirror() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     if not refuses(["linux", "apk", "update"], APK_REFUSES, @&seen)
         return Err(InitError.Step("apk took a mirror whose CA it does not know"))
     eprint("\nlinuxinit: unknown CA refused\n")
+    add_mirror_ca()
+
+# Add the mirror's CA to the guest's own bundle, as an administrator would.
+fn add_mirror_ca() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
     match copy_file(CA_IMAGE, CA_HOME, FILE_MODE)
         Ok(_) => pass
         Err(_) => return Err(InitError.Step("copy the CA home"))
@@ -613,8 +643,8 @@ fn build_project(fixture: u16) -> Result<(), InitError>
 
 fn serve_one() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var words: [4]StrView = ["linux", "sh", "-c", SERVE]
-    if not exited_with(one_shot(@words, "served-done", FIRST_POLLS, @&seen), 0)
+    let words: [StrView] = ["linux", "-p", SERVE_PUBLISH, "sh", "-c", SERVE]
+    if not exited_with(one_shot(words, "served-done", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("nc -l served nobody"))
     eprint("\nlinuxinit: served ok\n")
     Ok(())
@@ -628,10 +658,10 @@ fn interfaces() -> Result<(), InitError>
     if not exited_with(one_shot(@checks, "nettest: done", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("nettest"))
     let ip: [3]StrView = ["linux", "ip", "addr"]
-    if not exited_with(one_shot(@ip, IP_ADDR_LEASE, FIRST_POLLS, @&seen), 0)
+    if not exited_with(one_shot(@ip, IP_ADDR_PORT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("ip addr shows no eth0"))
     let ifconfig: [2]StrView = ["linux", "ifconfig"]
-    if not exited_with(one_shot(@ifconfig, IFCONFIG_LEASE, FIRST_POLLS, @&seen), 0)
+    if not exited_with(one_shot(@ifconfig, IFCONFIG_PORT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("ifconfig shows no eth0"))
     eprint("\nlinuxinit: interfaces ok\n")
     Ok(())
@@ -644,6 +674,83 @@ fn net_boot(fixture: u16, untrusted: u16) -> Result<(), InitError>
     wget_https(fixture)?
     build_project(fixture)?
     serve_one()
+
+# Type `line` at the shell; `step` failed unless its status was 0.
+fn shell_step(
+    guest: @Guest, seen: @&Transcript, line: StrView, step: StrView
+) -> Result<(), InitError>
+    var typed: String = string_new()
+    format_into(@&typed, "{line}; echo status-$?\n")
+    seen.clear()
+    if run_line_within(guest, seen, typed.as_view(), "status-0", FIRST_POLLS)
+        return Ok(())
+    Err(InitError.Step(step))
+
+# nginx in a shell with a published port, until the host has fetched a page.
+fn serve_nginx(mirror: u16) -> Result<(), InitError>
+    let words: [StrView] = ["linux", "-p", WEB_PUBLISH]
+    var guest: Guest = match spawn_linux(words, true)
+        Some(g) => g
+        None => return Err(InitError.Step("spawn the shell with a port"))
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(guest.pty.master_fd(), PROMPT, FIRST_POLLS)
+        return Err(InitError.Step("the shell with a port never prompted"))
+    let repository: String = set_repository(mirror)
+    shell_step(@guest, @&seen, repository.as_view(), "set the repository")?
+    shell_step(@guest, @&seen, "ip addr", "ip addr")?
+    if not seen.has_text(PORT_ADDR)
+        return Err(InitError.Step("ip addr shows no address of the island's own"))
+    eprint("\nlinuxinit: own address ok\n")
+    shell_step(@guest, @&seen, "apk add --no-progress nginx", "apk add nginx")?
+    if seen.has_text(INSTALL_FAULT)
+        return Err(InitError.Step("nginx's install script failed"))
+    var site: String = string_new()
+    format_into(@&site, "echo '{WEB_CONF}' > {WEB_CONF_FILE}")
+    shell_step(@guest, @&seen, site.as_view(), "write nginx's site")?
+    shell_step(@guest, @&seen, "nginx", "start nginx")?
+    eprint("\nlinuxinit: nginx started\n")
+    shell_step(@guest, @&seen, AWAIT_FETCH, "the host fetched no page")?
+    # nginx's check opens its listeners too, and passes on a port in use.
+    shell_step(@guest, @&seen, "nginx -t", "nginx -t beside a running nginx")?
+    shell_step(@guest, @&seen, "nginx -s quit", "stop nginx")?
+    if not send(@guest.pty, "exit\n")
+        return Err(InitError.Step("type exit"))
+    if not exited_with(waited(@&guest.child), 0)
+        return Err(InitError.Step("the exit code of the shell with a port"))
+    eprint("\nlinuxinit: nginx served ok\n")
+    Ok(())
+
+fn waited(child: @&Child) -> Option<i32>
+    match child.wait()
+        Ok(code) => Some(code)
+        Err(_) => None
+
+# The nginx account its package added is in the root for the next `linux`.
+fn nginx_stays() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    let check: [StrView] = ["linux", "nginx", "-t"]
+    if not exited_with(one_shot(check, "test is successful", FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("nginx -t in the next guest"))
+    eprint("\nlinuxinit: nginx stays ok\n")
+    Ok(())
+
+# A root with no /etc is named and still starts, so its login can mend it.
+fn broken_root_starts() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    let hide: [StrView] = ["linux", "sh", "-c", "mv /etc /etc.gone; echo hidden"]
+    if not exited_with(one_shot(hide, "hidden", FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("move /etc away"))
+    let mend: [StrView] = ["linux", "mv", "/etc.gone", "/etc"]
+    if not exited_with(one_shot(mend, "linux: the island's /etc/resolv.conf: ", FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("a root with no /etc did not start"))
+    eprint("\nlinuxinit: broken root ok\n")
+    Ok(())
+
+fn serve_boot(mirror: u16) -> Result<(), InitError>
+    add_mirror_ca()?
+    serve_nginx(mirror)?
+    broken_root_starts()?
+    nginx_stays()
 
 pub fn main() -> i32
     eprint("linuxinit: start\n")
@@ -661,6 +768,7 @@ pub fn main() -> i32
         Storm => vfork_storm()
         Persisted => after_reboot()
         Net => net_boot(args.fixture, args.untrusted)
+        Serve => serve_boot(args.mirror)
     match finished
         Ok(_) => pass
         Err(e) =>

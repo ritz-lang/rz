@@ -2,6 +2,8 @@
 #
 #   linux                 an interactive shell, prompt `alpine:~# `
 #   linux CMD [ARGS...]   run CMD in the Alpine root; its exit code is ours
+#   linux -p HOST:GUEST[/udp] ... [CMD...]
+#                         either, with the guest's port published on the host
 #
 # The guest's `/` is the login's Alpine root (lib.linuxcmd alpine_home),
 # made from the image's minirootfs on the first run. The login's home is at
@@ -11,28 +13,45 @@
 # understands it is told when Linux takes the foreground and when the
 # native shell has it back. A failure to start is named, with its fix, and
 # exits 125.
+#
+# While netd holds a lease the guest is an island of its own on netd's lx0
+# bridge, as an `lx run` container is: its own address, NAT out. With no
+# lease it starts on `lo` alone. `-p` starts the island as a second `linux`,
+# since a bridge port may publish nothing (lib.port), and stays to hold the
+# rules.
 
-import ritzlib.fs { path_join, cwd, is_file, mkdir_all, read_file, write_file }
-import ritzlib.os.env { env_get }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd, is_file, mkdir_all, path_join, read_file, unlink, write_file }
+import ritzlib.hex { hex_encode }
+import ritzlib.os.env { env_get, env_iter }
 import ritzlib.result { Result }
 import ritzlib.option { Option }
 import ritzlib.gvec { Vec }
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.random { random_fill }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+
+import oci.publish { PortPublish }
 
 import lib.args { Accounts, Bind, GuestSetup, GuestUser }
 import lib.guestpath { Binds, PathBuf, guest_absolute, host_path }
 import lib.linuxcmd {
-    AlpineHome, Invocation, LinuxError, EXIT_NOT_STARTED, LXK_PATH, MEMORY_VAR, MINIROOTFS,
-    RESOLV_CONF, ROOT_MARK, SHELL, alpine_home, guest_memory_of, package_to_fetch, parse_invocation,
+    AlpineHome, Invocation, LinuxError, LinuxRun, EXIT_NOT_STARTED, LINUX_PATH, LXK_PATH,
+    MEMORY_VAR, MINIROOTFS, ROOT_MARK, SHELL, alpine_home, guest_memory_of,
+    package_to_fetch, parse_linux,
 }
 import lib.owners { OwnerTable, OWNERS_NAME }
 import lib.rootfs { inflate_rootfs, seed_owners, unpack_rootfs, write_owners }
 
-import lib.etcnet { resolv_conf }
-import lib.netlink { lease_dns_server, network_up, uplink_nic }
-import lib.launch { GuestEnv, guest_env, require_vm, run_in_terminal }
+import lib.launch {
+    GuestEnv, alpine_etc, bridge_nic, guest_env, join_port, require_vm, run_in_terminal,
+}
+import lib.netlink { lease_dns_server, network_up }
+import lib.nic { Nic }
+import lib.port { PublishError, run_published }
 
 # How long `linux apk add` waits for netd's lease before it says there is
 # no network.
@@ -54,9 +73,46 @@ fn not_started(e: @LinuxError) -> i32
     EXIT_NOT_STARTED
 
 fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
-    let root: StrView = login.root.as_view()
-    let invocation: Invocation = parse_invocation(args)?
+    let run: LinuxRun = parse_linux(args)?
     require_vm()?
+    if run.publishes.len() > 0
+        return publish(@run, login)
+    run_island(@run, login)
+
+# Run `run`'s island as another `linux` and publish its ports to it: the
+# island's exit code.
+fn publish(run: @LinuxRun, login: @AlpineHome) -> Result<i32, LinuxError>
+    let file: String = fresh_port_file(login)?
+    let argv: Vec<StrView> = run.island_argv(file.as_view())
+    var cmd: Command = command(LINUX_PATH, span_from_vec<StrView>(@argv))
+    # HOME and LX_MEMORY_MIB are the island's too: a Harland child is given
+    # only the variables its parent passes.
+    cmd.environment(env_iter())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(LinuxError.Start(e))
+    let publishes: [PortPublish] = span_from_vec<PortPublish>(@run.publishes)
+    let ran: Result<i32, PublishError> = run_published(@&child, file.as_view(), publishes)
+    match unlink(file.as_view())
+        Ok(_) => pass
+        Err(_) => pass                      # an island that never joined wrote none
+    match ran
+        Ok(code) => Ok(code)
+        Err(e) => Err(LinuxError.Publish(e))
+
+# A path no other island of this login writes its address to.
+fn fresh_port_file(login: @AlpineHome) -> Result<String, LinuxError>
+    var raw: [8]u8 = [0; 8]
+    match random_fill(@raw)
+        Ok(_) => pass
+        Err(e) => return Err(LinuxError.Start(e))
+    var name: String = string_new()
+    format_into(@&name, "port-{hex_encode(@raw).as_view()}")
+    Ok(login.beside_root(name.as_view()))
+
+fn run_island(run: @LinuxRun, login: @AlpineHome) -> Result<i32, LinuxError>
+    let root: StrView = login.root.as_view()
+    let invocation: Invocation = run.invocation
     var shell_argv: [2]StrView = ["sh", "-i"]
     let shell_words: Span<StrView> = @shell_argv
     let words: Span<StrView> = match invocation
@@ -72,7 +128,6 @@ fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
         match mkdir_all(dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(LinuxError.MakeRoot(root, e))
-    name_resolver(root)
     let host_cwd: String = match cwd()
         Ok(path) => path
         Err(_) => string_new()
@@ -84,11 +139,11 @@ fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
     var env_views: [5]StrView = env.views()
     let memory: u64 = guest_memory_of(env_get(MEMORY_VAR))?
     let binds: [1]Bind = [login.bind()]
-    let setup = GuestSetup {
+    var setup = GuestSetup {
         cpus: 2, root: root, cwd: start_in, env: @env_views, binds: @binds, memory: memory,
         user: GuestUser.Root,
-        nic: uplink_nic(),
-        accounts: Accounts.Session,
+        nic: None,
+        accounts: Accounts.Image,
     }
     let lxk: String = match read_file(LXK_PATH)
         Ok(text) => text
@@ -99,7 +154,17 @@ fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
     let elf: String = match read_file(elf_path.view())
         Ok(text) => text
         Err(_) => return Err(LinuxError.NotFound(words[0]))
-    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup)
+    setup.nic = lx0_nic(run.port_file)?
+    let etc = alpine_etc(login, lease_dns_server())
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup, @etc)
+
+# The guest's `eth0`: this process's own port on the lx0 bridge. None while
+# netd holds no lease, unless a parent waits in `port_file` for the address.
+fn lx0_nic(port_file: Option<StrView>) -> Result<Option<Nic>, LinuxError>
+    if port_file.is_none() and not network_up(0)
+        return Ok(None)
+    let addr: Ipv4Addr = join_port(port_file)?
+    Ok(Some(bridge_nic(@addr)))
 
 # Unpack the image's minirootfs into `root` unless a whole root is
 # already there, then mark it whole. A root with no owner table is given
@@ -136,18 +201,6 @@ fn ensure_root(root: StrView) -> Result<(), LinuxError>
     match write_file(mark.as_view(), "")
         Ok(_) => Ok(())
         Err(e) => Err(LinuxError.MakeRoot(root, e))
-
-# Point the guest's resolver at netd's DNS server, as a container runtime
-# writes a container's. With no lease the file is left as it is.
-fn name_resolver(root: StrView)
-    match lease_dns_server()
-        Some(dns) =>
-            let text: String = resolv_conf(dns)
-            let conf: String = path_join(root, RESOLV_CONF)
-            match write_file(conf.as_view(), text.as_view())
-                Ok(_) => pass
-                Err(e) => eprint("linux: {conf.as_view()}: {e.message()}\n")
-        None => pass
 
 # Where the guest path lives on the host, for a guest of `login`; None when
 # that path is too long.

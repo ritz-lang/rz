@@ -27,18 +27,15 @@ import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Pipe, pipe }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_iter }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
-import ritzlib.timer { now_millis }
 
-import libnet.client { PublishProto }
-import oci.config { ConfigError, IslandConfig, PortPublish, PublishedProto, RunUser, merge }
+import oci.config { ConfigError, IslandConfig, RunUser, merge }
+import oci.publish { PortPublish }
 import oci.error { PullError }
 import oci.image {
     BlobReader, StoredImage, Tagged, collect_blobs, find_tag, open_blob, read_tags, remove_tag,
@@ -55,22 +52,12 @@ import lib.container {
 import lib.islandfs { IslandFs }
 import lib.linuxcmd { EXIT_NOT_STARTED }
 import lib.mirror { Mirror, MirrorError, MIRROR_PATH, parse_mirror }
-import lib.netlink { BridgeError, HarlandLink }
+import lib.port { PublishError, run_published }
 import lib.registry { Registry }
 
 const OFFICIAL: StrView = "library/"
 const EXIT_USAGE: i32 = 2
 const EXIT_FAILED: i32 = 1
-# How long a run waits for its island's address: the island's lx starts,
-# attaches to netd and is made a port; slow only under an emulated CPU.
-const ADDRESS_WAIT_MS: i64 = 120000
-const ADDRESS_POLL_MS: i32 = 20
-# How long netd may take to answer one publish.
-const PUBLISH_WAIT_MS: i64 = 30000
-
-# This process's attachment to netd, which holds the run's published rules.
-# All zero until the first publish attaches it; static, as it is over 1 MiB.
-var g_publisher: HarlandLink
 
 # Why a container command did not finish.
 pub enum ImagesError
@@ -83,8 +70,7 @@ pub enum ImagesError
     MirrorUnreadable(Errno)         # the mirror setting exists and cannot be read
     User(String)                    # an image user other than root, which lx cannot start as yet
     Start(Errno)                    # the island's lx did not start
-    NoAddress                       # the island named no lx0 address in time
-    Publish(i64, BridgeError)       # netd did not publish this host port
+    Publish(PublishError)           # the island did not run with its ports published
     InUse(StrView, i64)             # rmi of an image that many containers were made from
     NoImage(StrView)                # rmi of a tag the store does not hold
 
@@ -104,8 +90,7 @@ impl ImagesError
                 let who: StrView = name.as_view()
                 format_into(@&out, "the image runs as `{who}`; lx runs containers as root only")
             Start(e) => format_into(@&out, "{LX_PATH} did not start: {e.message()}")
-            NoAddress => format_into(@&out, "the container got no address on the lx0 bridge")
-            Publish(port, e) => format_into(@&out, "publish port {port}: {e.message()}")
+            Publish(e) => out.push_string(@e.describe())
             InUse(image, n) =>
                 format_into(@&out, "{image} is used by {n} container(s); lx rm them, or lx rmi -f")
             NoImage(image) => format_into(@&out, "no such image: {image}")
@@ -394,61 +379,10 @@ fn island(
     var child: Child = match spawned
         Ok(c) => c
         Err(e) => return Err(ImagesError.Start(e))
-    match publish_all(@&child, store, id, span_from_vec<PortPublish>(@cfg.publishes))
-        Ok(ended) =>
-            match ended
-                Some(code) => return Ok(code)
-                None => pass
-        Err(e) =>
-            let _stopped: Result<(), Errno> = child.kill()
-            let _reaped: Result<i32, Errno> = child.wait()
-            return Err(e)
-    match child.wait()
+    let publishes: [PortPublish] = span_from_vec<PortPublish>(@cfg.publishes)
+    match run_published(@&child, address_file.as_view(), publishes)
         Ok(code) => Ok(code)
-        Err(e) => Err(ImagesError.Start(e))
-
-# What waiting for an island's address came to.
-enum Waited
-    At(Ipv4Addr)                # the address it wrote
-    Ended(i32)                  # it exited first, with this code
-
-# Publish each of `publishes` to container `id`'s address once its island,
-# `child`, has written it. None once they are published; Some(code) when
-# the island exited first, and was reaped.
-fn publish_all(
-    child: @&Child, store: @ContainerStore, id: StrView, publishes: [PortPublish]
-) -> Result<Option<i32>, ImagesError>
-    if publishes.len == 0
-        return Ok(None)
-    let addr: Ipv4Addr = match await_address(child, store, id)?
-        At(a) => a
-        Ended(code) => return Ok(Some(code))
-    for rule in publishes
-        let inside: u16 = rule.container as u16
-        let proto: PublishProto = match rule.proto
-            PublishedProto.Tcp => PublishProto.Tcp
-            PublishedProto.Udp => PublishProto.Udp
-        match g_publisher.publish(proto, rule.host as u16, addr, inside, PUBLISH_WAIT_MS)
-            Ok(_) => pass
-            Err(e) => return Err(ImagesError.Publish(rule.host, e))
-    Ok(None)
-
-# Container `id`'s address once its island has written it.
-fn await_address(child: @&Child, store: @ContainerStore, id: StrView) -> Result<Waited, ImagesError>
-    let until: i64 = now_millis() + ADDRESS_WAIT_MS
-    loop
-        match store.address(id)
-            Some(addr) => return Ok(Waited.At(addr))
-            None => pass
-        match child.try_wait()
-            Ok(status) =>
-                match status
-                    Some(code) => return Ok(Waited.Ended(code))
-                    None => pass
-            Err(e) => return Err(ImagesError.Start(e))
-        if now_millis() >= until
-            return Err(ImagesError.NoAddress)
-        sleep_ms(ADDRESS_POLL_MS)
+        Err(e) => Err(ImagesError.Publish(e))
 
 # Ok when the image's user is root, by name or uid, or unset.
 fn as_root(user: @RunUser) -> Result<(), ImagesError>

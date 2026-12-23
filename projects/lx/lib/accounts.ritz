@@ -1,0 +1,138 @@
+# accounts: the entries of the login and of the machine's accounts in an
+# Alpine root's own /etc/passwd and /etc/group. The files are the root's:
+# what `adduser`, `addgroup` and a package's install scripts put in them
+# stays.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, read_file, rename, unlink, write_file }
+import ritzlib.option { Option }
+import ritzlib.path_norm { path_holds }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, strview_join2 }
+import ritzlib.strview { StrView }
+
+import lib.etcnet { NamesError }
+import lib.ident { AccountFiles }
+import lib.layout { SESSION_UID }
+
+const PASSWD_FILE: StrView = "etc/passwd"
+const GROUP_FILE: StrView = "etc/group"
+# Added to a file's name for the new copy that then takes its place.
+const NEW_COPY: StrView = ".lx-new"
+const HOME_DIR: StrView = "/home"
+const HOME_PREFIX: StrView = "/home/"
+const FIRST_PRINTABLE: u8 = 0x20
+
+# The login as an account of its Alpine root. Views of the home's path.
+pub struct Login
+    name: StrView
+    home: StrView
+
+impl Login
+    # The login whose home is `home`: named by its directory in /home. None
+    # outside /home, and for a name or a path that an account line, whose
+    # fields end at `:`, cannot hold.
+    pub fn at(home: StrView) -> Option<Login>
+        if not path_holds(HOME_DIR, home) or not fits_field(home)
+            return None
+        let below: StrView = home.skip(HOME_PREFIX.len)
+        let name: StrView = below.take(below.find_byte('/'))
+        if name.len == 0
+            return None
+        Some(Login { name: name, home: home })
+
+    # Its line in /etc/passwd: the user lxk runs a session's programs as.
+    pub fn passwd_line(self: @Login) -> String
+        var out: String = string_new()
+        let ids: i64 = SESSION_UID
+        format_into(@&out, "{self.name}:x:{ids}:{ids}:{self.name}:{self.home}:/bin/sh\n")
+        out
+
+    # Its line in /etc/group.
+    pub fn group_line(self: @Login) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.name}:x:{SESSION_UID}:\n")
+        out
+
+fn fits_field(text: StrView) -> bool
+    for b in text
+        if b == ':' or b < FIRST_PRINTABLE
+            return false
+    true
+
+# True when `file`, the text of a passwd or group file, has an entry `name`.
+fn has_entry(file: StrView, name: StrView) -> bool
+    var rest: StrView = file
+    while rest.len > 0
+        let line: StrView = rest.take(rest.find_byte('\n'))
+        if line.take(line.find_byte(':')).eq(name)
+            return true
+        rest = rest.skip(line.len + 1)
+    false
+
+# `file` with each of `lines`, entries of its own format, added at its end
+# unless it has one of that name, which stands whatever it says. None when
+# it has them all.
+pub fn with_entries(file: StrView, lines: StrView) -> Option<String>
+    var out: String = string_from(file)
+    if file.len > 0 and not file.ends_with("\n")
+        out.push('\n')
+    var added: bool = false
+    var rest: StrView = lines
+    while rest.len > 0
+        let line: StrView = rest.take(rest.find_byte('\n'))
+        rest = rest.skip(line.len + 1)
+        if not has_entry(out.as_view(), line.take(line.find_byte(':')))
+            out.push_str(line)
+            out.push('\n')
+            added = true
+    if added then Some(out) else None
+
+# Give `root`'s passwd and group files an entry for `login`, then for each
+# account of `stored`, where they have none. The login comes first: its
+# programs run as the session user, whose id may be a stored account's too,
+# and a lookup by id takes the first. Called once lx is confined to the
+# root. Err names the file that could not be read or replaced; it then still
+# holds what it did.
+pub fn add_accounts(
+    root: StrView, login: Option<Login>, stored: @AccountFiles
+) -> Result<(), NamesError>
+    var passwd: String = string_new()
+    var group: String = string_new()
+    match login
+        Some(own) =>
+            passwd = own.passwd_line()
+            group = own.group_line()
+        None => pass
+    passwd.push_string(@stored.passwd)
+    group.push_string(@stored.group)
+    if passwd.is_empty()
+        return Ok(())
+    add_entries(root, PASSWD_FILE, passwd.as_view())?
+    add_entries(root, GROUP_FILE, group.as_view())
+
+fn add_entries(root: StrView, file: StrView, lines: StrView) -> Result<(), NamesError>
+    let path: String = path_join(root, file)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) => return Err(NamesError { file: file, why: e })
+    match with_entries(text.as_view(), lines)
+        Some(longer) =>
+            match replace_file(path.as_view(), longer.as_view())
+                Ok(_) => Ok(())
+                Err(e) => Err(NamesError { file: file, why: e })
+        None => Ok(())
+
+# Put `text` in the file at `path` in one step, so a full disk or a crash
+# leaves the old accounts, not a part of the new.
+fn replace_file(path: StrView, text: StrView) -> Result<(), Errno>
+    let copy: String = strview_join2(path, NEW_COPY)
+    match write_and_rename(copy.as_view(), path, text)
+        Ok(_) => Ok(())
+        Err(e) =>
+            let _gone: Result<i32, Errno> = unlink(copy.as_view())
+            Err(e)
+
+fn write_and_rename(copy: StrView, path: StrView, text: StrView) -> Result<(), Errno>
+    write_file(copy, text)?
+    rename(copy, path)

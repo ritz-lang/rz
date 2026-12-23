@@ -7,7 +7,7 @@
 import ritzlib.errno
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { Ipv4Addr }
-import ritzlib.fs { chdir, cwd, is_file, path_join, read_file, write_file }
+import ritzlib.fs { chdir, cwd, is_file, path_join, read_file }
 import ritzlib.os.env { env_get }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -20,11 +20,12 @@ import lib.guestpath { Binds, PathBuf, guest_absolute }
 import lib.engine { lx_daemon }
 import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run, lx_start }
 import lib.etcnet { HostEntry, IslandNames }
-import lib.hostnet { join_bridge }
 import lib.ident { AccountFiles }
 import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in, script_argv }
-import lib.launch { GuestEnv, Launch, account_files, guest_env, plan_launch, require_vm }
-import lib.launch { run_bridged, run_in_terminal }
+import lib.launch {
+    GuestEnv, IslandEtc, Launch, account_files, alpine_etc, bridge_nic, guest_env, join_port,
+    plan_launch, require_vm, run_in_terminal,
+}
 import lib.linuxcmd {
     AlpineHome, LinuxError, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, alpine_home, guest_home,
 }
@@ -33,7 +34,6 @@ import lib.memplan { GUEST_BYTES_DEFAULT }
 import lib.rootpath { Resolved, RootPathError, resolve_file }
 import lib.shebang { parse_shebang }
 import lib.netlink { lease_dns_server, uplink_nic }
-import lib.nic { BRIDGE_PREFIX, Nic }
 import lib.vmrun { GuestReport, run }
 
 # Ours, as a shell's: the program named is not in the island.
@@ -190,9 +190,12 @@ fn launch_host(run: @LxRun, alpine: @Option<AlpineHome>) -> Result<i32, LinuxErr
         cpus: run.cpus, root: plan.root, cwd: plan.cwd, env: @env_views,
         binds: span_from_vec<Bind>(@binds),
         memory: run.memory, user: run.user, nic: uplink_nic(),
-        accounts: Accounts.Session,
+        accounts: if alpine.is_some() then Accounts.Image else Accounts.Session,
     }
-    run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup)
+    let etc: IslandEtc = match alpine
+        Some(login) => alpine_etc(@login, None)
+        None => IslandEtc.Untouched
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup, @etc)
 
 fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
     let words: Span<StrView> = argv_of(run.words)?
@@ -242,7 +245,9 @@ fn start_island(
 ) -> Result<i32, LinuxError>
     match run.bridge
         Some(port) => run_as_port(lxk, elf, words, exe, setup, @port)
-        None => run_in_terminal(lxk, elf, words, exe, @setup)
+        None =>
+            let etc = IslandEtc.Untouched
+            run_in_terminal(lxk, elf, words, exe, @setup, @etc)
 
 # Run the island as its own port on netd's lx0 bridge, its resolver files
 # naming it and its peers.
@@ -250,27 +255,14 @@ fn run_as_port(
     lxk: StrView, elf: StrView, words: [StrView], exe: StrView, plain: GuestSetup,
     port: @BridgePort,
 ) -> Result<i32, LinuxError>
-    let addr: Ipv4Addr = join_port(port)?
+    let addr: Ipv4Addr = join_port(Some(port.address_file.view()))?
     var setup: GuestSetup = plain
-    setup.nic = Some(Nic { ip: addr.octets(), prefix: BRIDGE_PREFIX })
+    setup.nic = Some(bridge_nic(@addr))
     let names = IslandNames {
         addr: addr, hostname: port.hostname, peers: span_from_vec<HostEntry>(@port.peers),
         dns: lease_dns_server(),
     }
-    run_bridged(lxk, elf, words, exe, @setup, @names)
-
-# Make this process a port on netd's lx0 bridge and write the address netd
-# gave it to the port's address file, for `lx run` to publish to.
-fn join_port(port: @BridgePort) -> Result<Ipv4Addr, LinuxError>
-    let addr: Ipv4Addr = match join_bridge()
-        Ok(a) => a
-        Err(e) => return Err(LinuxError.Bridge(e))
-    var line: String = addr.to_string()
-    line.push_str("\n")
-    let file: StrView = port.address_file.view()
-    match write_file(file, line.as_view())
-        Ok(_) => Ok(addr)
-        Err(e) => Err(LinuxError.AddressFile(file, e))
+    run_in_terminal(lxk, elf, words, exe, @setup, @IslandEtc.Container(names))
 
 # The island's file `name` runs: with a slash, that path from `cwd`;
 # without, the first of `path`'s directories holding it, as a shell finds

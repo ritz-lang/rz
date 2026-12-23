@@ -1,21 +1,23 @@
 # What `linux` decides before it starts a guest.
 import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import libvm.error { VmError, vcpu_refused, vm_refused }
+import oci.publish { PublishedProto }
 
 import lib.args { ARGV_CAP, Bind }
 import lib.linuxcmd {
-    AlpineHome, Invocation, LinuxError, MINIROOTFS, alpine_home, guest_home, guest_memory_of,
-    package_to_fetch, parse_invocation,
+    AlpineHome, Invocation, LinuxError, LinuxRun, MINIROOTFS, alpine_home, guest_home,
+    guest_memory_of, package_to_fetch, parse_linux,
 }
 import lib.guestpath { Binds, host_path }
 import lib.memplan { GUEST_BYTES_DEFAULT }
 import lib.launch { launch_error, require_vm }
+import lib.port { PublishError }
 import lib.rootfs { RootfsError }
 import lib.vmrun { RunError }
 
@@ -35,49 +37,61 @@ fn refusal(home: Option<StrView>) -> String
         Ok(_) => string_from("")
         Err(e) => e.describe()
 
-fn words_of(buf: [StrView], n: i64) -> Span<StrView>
-    buf[0..n]
+# What `linux` was asked to do by `args`, its own name first.
+[[test_helper]]
+fn asked(args: [StrView]) -> LinuxRun
+    match parse_linux(args)
+        Ok(run) => run
+        Err(_) =>
+            assert false, "the words parse"
+            unreachable("the assert ends the test")
+
+# How `linux` refuses `args`: "" when it does not.
+[[test_helper]]
+fn refused_words(args: [StrView]) -> String
+    match parse_linux(args)
+        Ok(_) => string_from("")
+        Err(e) => e.describe()
+
+# The command `run` holds, one space between words; "(shell)" for none.
+fn command_of(run: @LinuxRun) -> String
+    match run.invocation
+        Shell => string_from("(shell)")
+        Run(words) => joined(words)
+
+fn joined(words: [StrView]) -> String
+    var out: String = string_new()
+    for word in words
+        if out.len() > 0
+            out.push(' ')
+        out.push_str(word)
+    out
 
 const WORDS: i64 = ARGV_CAP + 2
 
 [[test]]
-fn test_parse_invocation_opens_a_shell_with_no_words() -> i32
-    var argv: [1]StrView = ["linux"]
-    match parse_invocation(words_of(@argv, 1))
-        Ok(inv) =>
-            match inv
-                Invocation.Shell => pass
-                Invocation.Run(_) =>
-                    assert false, "no words is the shell"
-        Err(_) =>
-            assert false, "no words parses"
+fn test_parse_linux_opens_a_shell_with_no_words() -> i32
+    let run_words: [StrView] = ["linux"]
+    let run: LinuxRun = asked(run_words)
+    assert command_of(@run).eq("(shell)"), "no words is the shell"
+    assert run.publishes.len() == 0, "nothing published"
+    assert run.port_file.is_none(), "no parent waits for its address"
     0
 
 [[test]]
-fn test_parse_invocation_runs_the_words_after_linux() -> i32
-    var argv: [3]StrView = ["linux", "uname", "-a"]
-    match parse_invocation(words_of(@argv, 3))
-        Ok(inv) =>
-            match inv
-                Invocation.Shell =>
-                    assert false, "a command is not the shell"
-                Invocation.Run(words) =>
-                    assert words.len == 2
-                    assert words[0].eq("uname"), "the command"
-                    assert words[1].eq("-a"), "its argument"
-        Err(_) =>
-            assert false, "a command parses"
+fn test_parse_linux_runs_the_words_after_linux() -> i32
+    let run_words: [StrView] = ["linux", "uname", "-a"]
+    let run: LinuxRun = asked(run_words)
+    assert command_of(@run).eq("uname -a"), "the command and its own flag"
     0
 
 [[test]]
-fn test_parse_invocation_refuses_more_words_than_the_guest_takes() -> i32
+fn test_parse_linux_refuses_more_words_than_the_guest_takes() -> i32
     let argv: [WORDS]StrView = ["word"; WORDS]
+    let words: [StrView] = @argv
     assert ARGV_CAP >= 10, "apk can install the build tools together"
-    match parse_invocation(words_of(@argv, WORDS - 1))
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the full argument list fits"
-    match parse_invocation(words_of(@argv, WORDS))
+    assert refused_words(words[0..WORDS - 1]).eq(""), "the full argument list fits"
+    match parse_linux(words)
         Ok(_) =>
             assert false, "one extra word is refused"
         Err(e) =>
@@ -86,6 +100,98 @@ fn test_parse_invocation_refuses_more_words_than_the_guest_takes() -> i32
                     assert n == ARGV_CAP + 1
                 _ =>
                     assert false, "the reason is the count"
+    0
+
+[[test]]
+fn test_parse_linux_publishes_ports_before_the_command() -> i32
+    let run_words: [StrView] = ["linux", "-p", "8080:80", "-p", "5353:53/udp", "nginx", "-p", "x"]
+    let run: LinuxRun = asked(run_words)
+    assert run.publishes.len() == 2, "each -p before the command"
+    assert run.publishes[0].host == 8080, "the host's port first"
+    assert run.publishes[0].container == 80, "the guest's second"
+    assert run.publishes[0].proto == PublishedProto.Tcp, "TCP unless it says otherwise"
+    assert run.publishes[1].host == 5353, "the second host port"
+    assert run.publishes[1].proto == PublishedProto.Udp, "its protocol"
+    assert command_of(@run).eq("nginx -p x"), "the command keeps its own -p"
+    let shell_words: [StrView] = ["linux", "-p", "8080:80"]
+    let shell: LinuxRun = asked(shell_words)
+    assert shell.publishes.len() == 1, "a port"
+    assert command_of(@shell).eq("(shell)"), "and a shell"
+    0
+
+[[test]]
+fn test_parse_linux_ends_its_flags_at_two_dashes() -> i32
+    let run_words: [StrView] = ["linux", "-p", "8080:80", "--", "-odd", "--"]
+    let run: LinuxRun = asked(run_words)
+    assert run.publishes.len() == 1, "the port"
+    assert command_of(@run).eq("-odd --"), "a command that starts with a dash, as typed"
+    let shell_words: [StrView] = ["linux", "--"]
+    let shell: LinuxRun = asked(shell_words)
+    assert command_of(@shell).eq("(shell)"), "nothing after them is the shell"
+    0
+
+[[test]]
+fn test_parse_linux_names_a_bad_flag() -> i32
+    let no_ports: [StrView] = ["linux", "-p"]
+    assert refused_words(no_ports).eq("-p needs a value"), "-p with nothing after it"
+    let no_file: [StrView] = ["linux", "--port-file"]
+    assert refused_words(no_file).eq("--port-file needs a value"), "nor this"
+    let unknown: [StrView] = ["linux", "-x", "sh"]
+    assert refused_words(unknown).eq("-x: not a linux flag"), "an unknown flag"
+    for text in ["80", "0:80", "8080:65536", "8080:80/sctp", "a:b", ""]
+        let words: [StrView] = ["linux", "-p", text]
+        match parse_linux(words)
+            Ok(_) =>
+                assert false, "not a publish"
+            Err(e) =>
+                assert e.fix().contains("-p HOST:GUEST"), "the fix shows the form"
+                match e
+                    LinuxError.BadPublish(said) =>
+                        assert said.eq(text), "names the text"
+                    _ =>
+                        assert false, "the reason is the publish"
+    let short: [StrView] = ["linux", "-p", "80"]
+    let bad: String = refused_words(short)
+    assert bad.eq("-p 80: not HOST:GUEST, two ports from 1 to 65535"), "what"
+    0
+
+# The island `linux -p` starts is asked for the same command, and publishes
+# nothing itself.
+[[test]]
+fn test_island_argv_keeps_the_command_and_drops_the_ports() -> i32
+    let run_words: [StrView] = ["linux", "-p", "8080:80", "nginx", "-t"]
+    let run: LinuxRun = asked(run_words)
+    let argv: Vec<StrView> = run.island_argv("/home/ada/.linux/port-1")
+    assert joined(@argv).eq("linux --port-file /home/ada/.linux/port-1 -- nginx -t"), "its words"
+    let island: LinuxRun = asked(@argv)
+    assert island.publishes.len() == 0, "a port may publish nothing"
+    assert island.port_file.unwrap_or("").eq("/home/ada/.linux/port-1"), "where its address goes"
+    assert command_of(@island).eq("nginx -t"), "the command"
+    let shell_words: [StrView] = ["linux", "-p", "8080:80"]
+    let shell: LinuxRun = asked(shell_words)
+    let shell_island: Vec<StrView> = shell.island_argv("/f")
+    assert joined(@shell_island).eq("linux --port-file /f"), "a shell names no command"
+    0
+
+[[test]]
+fn test_publish_failures_say_what_stopped_the_island() -> i32
+    let refused = LinuxError.Publish(PublishError.NoAddress)
+    assert refused.describe().eq("the island got no address on the lx0 bridge"), "publish"
+    assert refused.fix().contains("a host port that is free"), "its fix"
+    let unstarted = LinuxError.Start(Errno.NoMem)
+    assert unstarted.describe().as_view().starts_with("/bin/linux did not start: "), "start"
+    assert unstarted.fix().starts_with("fix: "), "a fix line"
+    0
+
+[[test]]
+fn test_a_login_keeps_its_port_file_beside_its_root() -> i32
+    let login: AlpineHome = login_at("/home/ada")
+    assert login.beside_root("port-1").eq("/home/ada/.linux/port-1"), "not in the root"
+    match login.account()
+        Some(account) =>
+            assert account.name.eq("ada"), "the login's name"
+        None =>
+            assert false, "a home in /home is an account"
     0
 
 [[test]]
