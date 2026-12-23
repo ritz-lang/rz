@@ -1,15 +1,8 @@
 # ritzlib/memory.ritz - Memory allocation infrastructure
 #
-# Provides allocation primitives for Ritz programs:
-# - Arena: Fast bump allocator for batch allocations (reset all at once)
-# - Pool: Fixed-size block allocator (TODO)
-# - Global process heap with simple allocation/free
-#
-# Design principles:
-# - Arena is the primary allocator for compilers, parsers, etc.
-# - Arenas are cheap to create and destroy (single mmap/munmap)
-# - No per-allocation tracking needed - just bump the offset
-# - Call m.reset() to reuse memory, m.destroy() to free
+# Provides allocation primitives for Ritz programs: the page source, the
+# process heap, malloc/free, and the Allocator and Heap built on them. The
+# BumpArena over the same page source is ritzlib.bump.
 #
 # standard-exempt-file: raw-alloc: ritzlib.memory IS the process allocator; S-OWN-2 sanctions allocator modules
 # standard-exempt-file: ptr-return: an allocator hands out raw blocks: the pointer is the product
@@ -24,19 +17,10 @@ import ritzlib.str  # For memcpy, memset, memcmp
 extern fn ritz_platform_page_map(len: i64) -> *u8
 extern fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
 
-# ============================================================================
-# Arena Allocator
-# ============================================================================
-# Fast bump allocator: allocations just increment an offset.
-# Memory is freed all at once via reset() or destroy().
-# Perfect for compilers (one arena per AST), parsers, etc.
-
-const ARENA_DEFAULT_SIZE: i64 = 1048576  # 1 MB default
-
 # Did a page source fail? Linux returns -errno in [-4095, -1] (e.g. -12 for
 # ENOMEM), not just -1 (MAP_FAILED is libc's translation). Comparing against
-# -1 alone missed every real failure: arena_new kept base = -12 and malloc
-# returned -12 + HEADER_SIZE = 4. Harland returns -errno too
+# -1 alone misses every real failure: malloc would return
+# -12 + HEADER_SIZE = 4. Harland returns -errno too
 # (-12, -22, -3), cast to *u8, so `== null` misses it. Null and the top 4095
 # addresses mean failure; any other address is memory, the kernel half
 # included: a kernel's page source hands out heap there.
@@ -50,8 +34,8 @@ const FIRST_ERRNO_ADDRESS: u64 = 0xFFFFFFFFFFFFF001
 # ============================================================================
 # Page source
 # ============================================================================
-# Every allocator here (Arena, the process heap, malloc's slabs and large
-# blocks) gets its memory from one page source and gives it back there. The
+# Every allocator (ritzlib.bump's BumpArena, the process heap, malloc's slabs and
+# large blocks) gets its memory from one page source and gives it back there. The
 # default is the platform hooks above (anonymous mmap on a hosted target); a
 # kernel can install its own frame allocator instead, and a test can install
 # one that fails.
@@ -95,37 +79,10 @@ fn page_unmap(p: *u8, len: i64) -> i32
     return f(p, len)
 
 # ============================================================================
-# Arena
-# ============================================================================
-
-struct Arena
-    base: *u8       # Base pointer from the page source
-    size: i64       # Total size of arena
-    offset: i64     # Current allocation offset (next free byte)
-
-# Create a new arena with the given capacity
-pub fn arena_new(size: i64) -> Arena
-    var a: Arena
-    a.base = page_map(size)
-    if mmap_failed(a.base)
-        # mmap failed
-        a.base = null
-        a.size = 0
-        a.offset = 0
-        return a
-    a.size = size
-    a.offset = 0
-    return a
-
-# Create a new arena with default size (1 MB)
-pub fn arena_default() -> Arena
-    return arena_new(ARENA_DEFAULT_SIZE)
-
-# ============================================================================
 # Process Heap
 # ============================================================================
 # Simple mmap-based heap for when you need per-allocation free.
-# For most use cases, prefer Arena instead.
+# For most use cases, prefer ritzlib.bump's BumpArena instead.
 
 # Allocate `size` bytes from the process heap
 # standard-exempt: null-return: process-heap allocation is the raw allocator boundary: null is out-of-memory
@@ -690,7 +647,7 @@ pub fn calloc(count: i64, size: i64) -> *u8
 # a Vec, String or HashMap can be built on (vec_new_in, string_new_in,
 # hashmap_new_in) and that every later grow and the final free go back to.
 #
-#   ctx               the allocator's state (an *Arena, a *PageSource, ...)
+#   ctx               the allocator's state (a *BumpArena, a *PageSource, ...)
 #   alloc(ctx, len)   len bytes of read-write memory, 8-aligned, or null
 #   free(ctx, p, len) give back what one alloc(ctx, len) returned
 #
@@ -737,12 +694,6 @@ fn realloc_owned(a: *Allocator, ptr: *u8, usable: i64, new_size: i64) -> *u8
     return new_ptr
 
 # ---- Allocators over ritzlib's own sources ----
-
-fn arena_allocator_alloc(ctx: *u8, len: i64) -> *u8
-    return (ctx as *Arena).alloc(len)
-
-fn arena_allocator_free(ctx: *u8, p: *u8, len: i64) -> i32
-    return 0
 
 fn pages_allocator_alloc(ctx: *u8, len: i64) -> *u8
     let src: *PageSource = ctx as *PageSource
@@ -827,72 +778,6 @@ impl PageSource
     # packs them into slabs from the source instead.
     pub fn allocator(self: @PageSource) -> Allocator
         return Allocator { ctx: self as *u8, alloc: pages_allocator_alloc, free: pages_allocator_free }
-
-impl Arena
-    # Allocate `size` bytes from the arena
-    # Returns pointer to allocated memory, or nil on failure
-    # standard-exempt: null-return: arena bump allocation is the raw allocator boundary: null is out-of-memory (S-OWN-2 sanctions allocator modules)
-    # standard-exempt: ptr-len-param: allocator: raw memory primitive below the span layer
-    pub fn alloc(self: @&Arena, size: i64) -> *u8
-        if size <= 0
-            return null
-
-        # Align to 8 bytes for safety
-        let aligned_size: i64 = (size + 7) & (0 - 8)
-
-        if self.offset + aligned_size > self.size
-            # Out of space
-            return null
-
-        let ptr: *u8 = self.base + self.offset
-        self.offset = self.offset + aligned_size
-        return ptr
-
-    # Allocate and zero-initialize `size` bytes
-    # standard-exempt: ptr-len-param: allocator: raw memory primitive below the span layer
-    pub fn alloc_zero(self: @&Arena, size: i64) -> *u8
-        let ptr: *u8 = self.alloc(size)
-        if ptr == null
-            return ptr
-        memzero(ptr, size)
-        return ptr
-
-    # Allocate space for `count` elements of `elem_size` bytes each
-    # standard-exempt: ptr-len-param: allocator: raw memory primitive below the span layer
-    pub fn alloc_array(self: @&Arena, count: i64, elem_size: i64) -> *u8
-        return self.alloc(count * elem_size)
-
-    # Reset the arena (free all allocations, keep the memory)
-    pub fn reset(self: @&Arena)
-        self.offset = 0
-
-    # Destroy the arena (free the underlying memory)
-    pub fn destroy(self: @&Arena)
-        if self.base != null and self.size > 0
-            page_unmap(self.base, self.size)
-        self.base = null
-        self.size = 0
-        self.offset = 0
-
-    # Get the current usage of the arena
-    pub fn used(self: @Arena) -> i64
-        return self.offset
-
-    # Get the remaining capacity of the arena
-    pub fn remaining(self: @Arena) -> i64
-        return self.size - self.offset
-
-    # Check if arena is valid (successfully allocated)
-    pub fn valid(self: @Arena) -> bool
-        if self.base != null
-            return true
-        return false
-
-    # An Allocator over `arena`: blocks are bumped out of it, and free gives
-    # nothing back: the memory returns on arena_reset / arena_destroy, which must
-    # not happen while a collection on it is still in use.
-    pub fn allocator(self: @Arena) -> Allocator
-        return Allocator { ctx: self as *u8, alloc: arena_allocator_alloc, free: arena_allocator_free }
 
 impl Allocator
     # size bytes owned by `a`; free/realloc route them back there. A null `a` is

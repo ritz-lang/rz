@@ -105,15 +105,17 @@ goes in a `defer` on the line after the acquire. It runs on every exit too, in
 reverse order, after the return value is evaluated.
 
 ```ritz
+import ritzlib.bump
 import ritzlib.fd
-import ritzlib.memory
+import ritzlib.option { Option }
 
 # A scratch arena that releases itself.
 pub struct Scratch
-    arena: Arena
+    arena: BumpArena
 
-pub fn scratch_new(size: i64) -> Scratch
-    Scratch { arena: arena_new(size) }
+pub fn scratch_new(size: i64) -> Option<Scratch>
+    let arena: BumpArena = arena_new(size)?
+    Some(Scratch { arena: arena })
 
 impl Drop for Scratch
     fn drop(self: @&Scratch)
@@ -133,7 +135,7 @@ pub fn first_byte(path: StrView) -> Result<u8, Errno>
 - Don't repeat cleanup before each `return`. If you see the same release on
   three lines, it is a missing `defer` or a missing `Drop`.
 - `malloc`, `free`, `heap_alloc`, `mmap` appear only inside the type that owns
-  the memory. Everyone else uses `String`, `Vec<T>`, `Box<T>` or an `Arena`.
+  the memory. Everyone else uses `String`, `Vec<T>`, `Box<T>` or a `BumpArena`.
 - A global can't hold a `Drop` type. Hold a pointer, allocated once.
 
 **A `Vec` owns its elements.** Dropping a `Vec<String>` (or a `Vec` of any

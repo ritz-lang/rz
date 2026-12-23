@@ -22,3 +22,17 @@ def test_memory_module_has_no_raw_pointer_parameters():
     summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / "memory.ritz"]))
     assert summary["raw-ptr-param"] == {"violations": 0, "exempt": 8}
     assert summary["exempt-malformed"] == {"violations": 0, "exempt": 0}
+
+
+def test_memory_module_null_and_pointer_returns_only_go_down():
+    """What is left: malloc and its kin, the process heap, the Allocator methods."""
+    summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / "memory.ritz"]))
+    assert summary["null-return"] == {"violations": 0, "exempt": 8}
+    assert summary["ptr-return"] == {"violations": 0, "exempt": 9}
+
+
+def test_the_bump_arena_has_no_raw_pointer_in_its_api():
+    """AGAST #6983: BumpArena lends `Option<@&T>` and `Option<[T]>`."""
+    summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / "bump.ritz"]))
+    for key in ("raw-ptr-param", "ptr-len-param", "ptr-return", "null-return", "free-fn-method"):
+        assert summary[key] == {"violations": 0, "exempt": 0}, key

@@ -42,7 +42,7 @@ make tools-ratchets                              # the pins: they only go down
 
 `tools/ritzlib_layers.py` enforces them in `make tools-unit`.
 
-- **Core**: `cmp`, `drop`, `fmt.digits`, `gvec`, `hash`, `hashmap`, `memory`,
+- **Core**: `bump`, `cmp`, `drop`, `fmt.digits`, `gvec`, `hash`, `hashmap`, `memory`,
   `option`, `ptr`, `result`, `span`, `str`, `string`, `strview`. A core
   module imports only core modules, so a kernel can use it. It reaches the
   platform only through the `ritz_platform_*` hooks.

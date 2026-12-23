@@ -7765,7 +7765,7 @@ ritz1 (AGAST #1625).*
 
 `defer` schedules a statement to run when the enclosing block exits. It's for cleanup
 that has no `Drop` type of its own, such as closing a `ritzlib.fd` `Fd`, releasing
-a lock or destroying an `Arena`.
+a lock or destroying a `BumpArena`.
 
 ```ritz
 import ritzlib.fd
@@ -9597,7 +9597,8 @@ for the C boundary only.
 | `fmt` | One import for formatted output: `Writer`s, `write` / `writeln`, `Display` |
 | `strview` / `string` | Borrowed text (`StrView`) and owned text (`String`) |
 | `span` | `Span<T>` slices |
-| `memory` | Arena and size-binned heap allocation |
+| `memory` | `malloc`, the process heap and `Allocator` |
+| `bump` | `BumpArena`: values and slices that all end at once |
 | `gvec` | Generic `Vec<T>` |
 | `hashmap` | `HashMap<K, V>` |
 | `option` / `result` / `errno` | `Option<T>`, `Result<T, E>`, and `Errno`, the error of the syscall wrappers |

@@ -33,8 +33,8 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `deque`, `arena`, `btree`, `string`, `hashmap`,
-`indexmap`, `sha256`, `siphash`, `crc32`, `memory`, and `fmt.digits`, `drop` and
+`option`, `result`, `cmp`, `gvec`, `deque`, `arena`, `bump`, `btree`, `string`,
+`hashmap`, `indexmap`, `sha256`, `siphash`, `crc32`, `memory`, and `fmt.digits`, `drop` and
 `hash`, which they use) builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
@@ -93,7 +93,8 @@ itself.
    - [sha256](#sha256) - SHA-256 (FIPS 180-4) over bytes, as a digest or hex text
 2. [Memory Management](#memory-management)
    - [ptr](#ptr) - Taking a value out of raw memory
-   - [memory](#memory) - Allocators (Arena, Heap, malloc/free)
+   - [bump](#bump) - `BumpArena`: values and slices that end together
+   - [memory](#memory) - Allocators (Heap, malloc/free)
    - [box](#box) - Heap-allocated single values
    - [rc](#rc) - Single-threaded shared ownership (`Rc<T>`, `Weak<T>`)
 3. [Collections](#collections)
@@ -568,45 +569,58 @@ fn main() -> i32
 memory at `p` no longer holds a value: reading it again or dropping it is a
 double drop.
 
-### memory
+### bump
 
-**Module**: `ritzlib.memory`
+**Module**: `ritzlib.bump`
 
-Provides allocation primitives: Arena allocator for batch allocations and a jemalloc-style malloc/free.
-
-#### Arena Allocator
-
-Fast bump allocator where allocations just increment an offset. Memory is freed all at once. Perfect for compilers, parsers, and temporary allocations.
-
-```ritz
-struct Arena
-    base: *u8       # Base pointer from mmap
-    size: i64       # Total size of arena
-    offset: i64     # Current allocation offset
-```
-
-**Constants**:
-- `ARENA_DEFAULT_SIZE`: 1048576 (1 MB)
+A `BumpArena` is one mapping from which values and slices are bumped, and which
+ends them all at once: for a compiler's AST, a parser, a request. It maps from
+`ritzlib.memory`'s page source.
 
 **Functions**:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `arena_new` | `fn(size: i64) -> Arena` | Create arena with given capacity |
-| `arena_default` | `fn() -> Arena` | Create 1 MB arena |
+| `arena_new` | `fn(size: i64) -> Option<BumpArena>` | An arena of `size` bytes; `None` when it can't be mapped |
+| `arena_make<T>` | `fn(a: @&BumpArena, value: T) -> Option<@&T>` | `value` moved into the arena and lent back; `None` when full. The arena never runs `T`'s drop |
+| `arena_slice<T>` | `fn(a: @&BumpArena, count: i64) -> Option<[T]>` | `count` zeroed `T`s, 8-byte aligned; `None` when they don't fit or `count` is negative |
 
-**Methods** (`impl Arena`):
+**Methods** (`impl BumpArena`):
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `a.alloc(size)` | `fn(size: i64) -> *u8` | Allocate bytes (8-byte aligned) |
-| `a.alloc_zero(size)` | `fn(size: i64) -> *u8` | Allocate and zero-initialize |
-| `a.alloc_array(count, elem_size)` | `fn(count: i64, elem_size: i64) -> *u8` | Allocate array |
 | `a.reset()` | `fn()` | Reset arena (free all, keep memory) |
 | `a.destroy()` | `fn()` | Free underlying memory |
 | `a.used()` | `fn() -> i64` | Get current usage |
 | `a.remaining()` | `fn() -> i64` | Get remaining capacity |
-| `a.valid()` | `fn() -> bool` | Check if arena is valid |
+| `a.allocator()` | `fn() -> Allocator` | A `memory` [`Allocator`](#allocator) that bumps from `a`; `free` gives nothing back until `reset` or `destroy` |
+
+What `arena_make` and `arena_slice` lend is valid until `reset` or `destroy`.
+
+```ritz
+import ritzlib.bump
+import ritzlib.option { Option }
+
+struct Point
+    x: i64
+    y: i64
+
+fn sum_of_ones(count: i64) -> Option<i64>
+    var a: BumpArena = arena_new(65536)?
+    defer a.destroy()
+    let total: @&Point = arena_make(@&a, Point { x: 0, y: 0 })?
+    let ones: [i64] = arena_slice<i64>(@&a, count)?
+    ones.fill(1)
+    for n in ones
+        total.x += n
+    Some(total.x)
+```
+
+### memory
+
+**Module**: `ritzlib.memory`
+
+Provides allocation primitives: the page source, the process heap, a jemalloc-style malloc/free and the `Allocator` a collection can be built on. `BumpArena` is [`bump`](#bump)'s.
 
 #### Process Heap (Simple)
 
@@ -761,8 +775,10 @@ pub struct Allocator
 ```
 
 ```ritz
-import ritzlib.memory
+import ritzlib.bump
 import ritzlib.gvec
+import ritzlib.memory
+import ritzlib.option { Option }
 
 # The Vec's drop at the end of this function returns its block to `a`; only
 # then is the arena safe to destroy (a Vec owns its buffer, AGAST #2159).
@@ -771,12 +787,11 @@ fn use_arena_vec(a: *Allocator) -> i64
     v.push(7)
     v.get(0)
 
-fn arena_vec() -> i64
-    var ar: Arena = arena_new(65536)
+fn arena_vec() -> Option<i64>
+    var ar: BumpArena = arena_new(65536)?
+    defer ar.destroy()
     var a: Allocator = ar.allocator()
-    let x: i64 = use_arena_vec(@a)
-    ar.destroy()
-    x
+    Some(use_arena_vec(@a))
 ```
 
 `a.malloc(n)` takes `n + 16` bytes from `a`, and the block's header names
@@ -793,7 +808,6 @@ block it handed out is live, because the header points at it.
 |--------|-----------|-------------|
 | `a.malloc(size)` | `fn(size: i64) -> *u8` | `size` bytes owned by `a` (null `a`: `malloc`) |
 | `a.calloc(count, size)` | `fn(count: i64, size: i64) -> *u8` | `count * size` zeroed bytes owned by `a`; null on overflow or a negative (null `a`: `calloc`) |
-| `ar.allocator()` | `fn() -> Allocator` | Bump from `ar`; `free` gives nothing back until reset/destroy |
 | `src.allocator()` | `fn() -> Allocator` | Each block its own whole-page mapping from `src`, unmapped there |
 | `h.init(src)` | `fn(src: PageSource)` | Fill `h` as a size-class heap whose slabs and large blocks map from `src` |
 | `h.allocator()` | `fn() -> Allocator` | Small blocks from `h`'s 64 KiB slabs, freed into its bins; over 2 KiB, its own mapping |
@@ -7880,7 +7894,7 @@ import ritzlib.sys         # Syscalls
 import ritzlib.io          # Console I/O
 import ritzlib.string      # String type
 import ritzlib.gvec        # Vec<T>
-import ritzlib.memory      # malloc/free, Arena
+import ritzlib.memory      # malloc/free, Allocator
 import ritzlib.fs          # Filesystem
 import ritzlib.net         # Networking
 import ritzlib.async.tasks # Async server

@@ -37,7 +37,7 @@ toolchain           ritz (compilers, ritzlib), ritzunit, razm, rld, rllvm
 ```
 
 Inside ritzlib there are two layers (`tools/ritzlib_layers.py` enforces
-them): the **core** (`cmp`, `drop`, `fmt.digits`, `gvec`, `hash`, `hashmap`,
+them): the **core** (`bump`, `cmp`, `drop`, `fmt.digits`, `gvec`, `hash`, `hashmap`,
 `memory`, `option`, `ptr`, `result`, `span`, `str`, `string`, `strview`)
 imports only core, so a kernel can use it; everything else is hosted and may
 use `sys`.

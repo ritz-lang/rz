@@ -628,7 +628,9 @@ fn main() -> i32
 A public operation on a type the module declares is a method in `impl Type`,
 called as `x.verb()`. It isn't a free function `type_verb(x: @Type)`. A free
 function is right for what isn't one type's behaviour: an operation over
-several types, or a module's entry point.
+several types, or a module's entry point. It is also right for an operation
+with a type parameter the type doesn't have (`arena_make<T>(a: @&BumpArena, value:
+T)`), since a method can't declare one (LANGUAGE_SPEC §9.4).
 
 ritzlib's `string_*`, `vec_*` and `option_*` free functions predate this rule.
 LARB R66 (#3252) replaced the compiler's UFCS name table with `pub` methods
@@ -637,7 +639,8 @@ LARB R66 (#3252) replaced the compiler's UFCS name table with `pub` methods
 #4231): method syntax on a ritzlib type reaches only those.
 
 Report: `free-fn-method`. Counts public module-level fns whose first parameter
-is a struct or enum the same file declares.
+is a struct or enum the same file declares, unless the fn has a type parameter
+that type doesn't name.
 
 ```ritz
 struct Counter
@@ -757,7 +760,7 @@ fn greeting_len() -> i64
 `malloc`, `free`, `realloc`, `heap_*` and `mmap` are called only by the
 functions of the type that owns the memory: its constructor, its growth
 functions and its `drop`. Everyone else asks that type, or uses `String`,
-`Vec<T>`, `Box<T>` or an `Arena`. A module that *is* an allocator says so
+`Vec<T>`, `Box<T>` or a `BumpArena`. A module that *is* an allocator says so
 with `standard-exempt-file: raw-alloc`.
 
 Report: `raw-alloc`. Counts allocator calls in fns that are not methods and
@@ -799,15 +802,15 @@ included, in reverse order (LANGUAGE_SPEC §13.7). Don't repeat it before each
 `return`.
 
 ```ritz
-import ritzlib.memory
+import ritzlib.bump
+import ritzlib.option { Option }
 
-fn scratch_used(size: i64, fail: bool) -> i64
-    var arena = arena_new(size)
+fn scratch_used(size: i64, count: i64) -> Option<i64>
+    var arena = arena_new(size)?
     defer arena.destroy()
-    if fail
-        return -1
-    let p = arena.alloc(64)
-    arena.used()
+    let words = arena_slice<i64>(@&arena, count)?     # on None it is still destroyed
+    words.fill(-1)
+    Some(arena.used())
 ```
 
 ## 8. Branching
