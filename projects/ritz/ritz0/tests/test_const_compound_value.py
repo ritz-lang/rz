@@ -497,7 +497,7 @@ IMPORT_MAIN = (
     "pub fn main() -> i32\n    return K\n"
 )
 
-# (program, 1-based line of the offending const named K)
+# (program, 1-based line of the first const refused, its name, the reason)
 NON_CONSTANT = {
     "call": (
         """\
@@ -510,6 +510,7 @@ pub fn main() -> i32
     return K
 """,
         4,
+        "K", "a call is not a constant",
     ),
     "unknown_ident": (
         """\
@@ -519,6 +520,7 @@ pub fn main() -> i32
     return K
 """,
         1,
+        "K", "Unknown constant 'NOT_DEFINED' in constant expression",
     ),
     "self_reference": (
         """\
@@ -528,6 +530,7 @@ pub fn main() -> i32
     return K
 """,
         1,
+        "K", "Unknown constant 'K' in constant expression",
     ),
     # Reported on the first const of the cycle, J, which names K.
     "mutual_reference": (
@@ -539,6 +542,7 @@ pub fn main() -> i32
     return K
 """,
         1,
+        "J", "Unknown constant 'K' in constant expression",
     ),
     "divide_by_zero": (
         """\
@@ -548,6 +552,7 @@ pub fn main() -> i32
     return K
 """,
         1,
+        "K", "Division by zero in constant expression",
     ),
     # A float const that does not fold: a call, a cycle through float consts,
     # a zero divisor.
@@ -562,6 +567,7 @@ pub fn main() -> i32
     return K as i32
 """,
         4,
+        "K", "a call is not a constant",
     ),
     "float_mutual_reference": (
         """\
@@ -572,6 +578,7 @@ pub fn main() -> i32
     return K as i32
 """,
         1,
+        "K", "Unknown constant 'J' in constant expression",
     ),
     "float_divide_by_zero": (
         """\
@@ -581,6 +588,7 @@ pub fn main() -> i32
     return K as i32
 """,
         1,
+        "K", "Division by zero in constant expression",
     ),
 }
 
@@ -635,28 +643,13 @@ def test_compound_const_from_imported_consts(request, tmp_path, compiler):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(NON_CONSTANT))
-def test_ritz0_rejects_non_constant_initializer(tmp_path, name):
-    """Not foldable: a located diagnostic naming the const, no traceback, no IR."""
-    program, line = NON_CONSTANT[name]
-    src = tmp_path / "main.ritz"
-    src.write_text(program)
-    ll = tmp_path / "main.ll"
-    comp = _compile("ritz0", src, ll, tmp_path)
-    out = comp.stdout + comp.stderr
-    assert comp.returncode != 0, f"ritz0 accepted {name!r}:\n{out[-1000:]}"
-    assert not ll.exists(), f"ritz0 wrote IR for {name!r}"
-    assert "Traceback" not in out, out[-2000:]
-    assert re.search(rf"main\.ritz:{line}:\d+.*'K'", out), out[-2000:]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
-@pytest.mark.parametrize("name", sorted(n for n in NON_CONSTANT if n.startswith("float_")))
-def test_ritz1_rejects_non_constant_float_initializer(request, tmp_path, compiler, name):
-    """A float const ritz1 can't fold is a located error naming it, no IR."""
-    request.getfixturevalue("ritz1_bin")
-    program, line = NON_CONSTANT[name]
+def test_rejects_non_constant_initializer(request, tmp_path, compiler, name):
+    """Not foldable: one located reason on every compiler, no traceback, no IR."""
+    if compiler != "ritz0":
+        request.getfixturevalue("ritz1_bin")
+    program, line, const, why = NON_CONSTANT[name]
     src = tmp_path / "main.ritz"
     src.write_text(program)
     ll = tmp_path / "main.ll"
@@ -664,7 +657,9 @@ def test_ritz1_rejects_non_constant_float_initializer(request, tmp_path, compile
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted {name!r}:\n{out[-1000:]}"
     assert not ll.exists(), f"{compiler} wrote IR for {name!r}"
-    assert re.search(rf"main\.ritz:{line}:\d+: error: const 'K' .*constant float expression", out), out[-2000:]
+    assert "Traceback" not in out, out[-2000:]
+    message = f"const '{const}': value is not a constant expression ({why})"
+    assert re.search(rf"main\.ritz:{line}:1: (?:error: )?{re.escape(message)}", out), out[-2000:]
 
 
 @pytest.mark.integration

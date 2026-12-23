@@ -22,6 +22,46 @@ class ConstEvalError(Exception):
     pass
 
 
+# What an expression that never has a constant value is, as ritz1's
+# const_fault.ritz says it.
+_NOT_FOLDABLE = {
+    rast.NullLit: "`null` is not a number",
+    rast.StringLit: "a string is not a number",
+    rast.CStringLit: "a string is not a number",
+    rast.InterpString: "a string is not a number",
+    rast.FloatLit: "a float is not an integer",
+    rast.BoolLit: "a bool is not a number",
+    rast.Call: "a call is not a constant",
+    rast.MethodCall: "a call is not a constant",
+    rast.Field: "a field is not a constant",
+    rast.Index: "an indexed value is not a constant",
+    rast.SliceExpr: "an indexed value is not a constant",
+    rast.StructLit: "a struct or tuple literal is not a number",
+    rast.TupleLit: "a struct or tuple literal is not a number",
+    rast.ArrayLit: "an array is not a number",
+    rast.ArrayFill: "an array is not a number",
+    rast.Range: "a range is not a number",
+    rast.If: "an `if` is not a constant",
+    rast.Match: "a `match` is not a constant",
+    rast.TryOp: "a `?` is not a constant",
+    rast.Await: "an `await` is not a constant",
+}
+
+
+def _not_foldable(expr: rast.Expr) -> ConstEvalError:
+    return ConstEvalError(_NOT_FOLDABLE.get(type(expr), "this expression is not a constant"))
+
+
+# The operators with two spellings, as errors name them.
+_CANONICAL_OP = {'!': 'not', '&&': 'and', '||': 'or'}
+
+
+def _op_spelling(expr) -> str:
+    """The operator of BinOp or UnaryOp `expr`: `+%` for a wrapping `+`."""
+    op = _CANONICAL_OP.get(expr.op, expr.op)
+    return f"{op}%" if getattr(expr, 'wrapping', False) else op
+
+
 class ConstEvaluator:
     """Evaluates constant expressions at compile time.
 
@@ -142,11 +182,11 @@ class ConstEvaluator:
                 return -operand
             elif expr.op == '~':
                 return ~operand
-            elif expr.op == '!':
+            elif expr.op in ('!', 'not'):
                 return 1 if operand == 0 else 0
             else:
                 raise ConstEvalError(
-                    f"Unsupported unary operator '{expr.op}' in constant expression"
+                    f"Unsupported operator '{_op_spelling(expr)}' in constant expression"
                 )
 
         elif isinstance(expr, rast.BinOp):
@@ -221,22 +261,20 @@ class ConstEvaluator:
             elif op == '>=':
                 return 1 if left >= right else 0
             # Logical operators
-            elif op == '&&':
+            elif op in ('&&', 'and'):
                 return 1 if (left != 0 and right != 0) else 0
-            elif op == '||':
+            elif op in ('||', 'or'):
                 return 1 if (left != 0 or right != 0) else 0
             else:
                 raise ConstEvalError(
-                    f"Unsupported binary operator '{op}' in constant expression"
+                    f"Unsupported operator '{_op_spelling(expr)}' in constant expression"
                 )
 
         elif isinstance(expr, rast.Grouped):
             return self.evaluate(expr.expr)
 
         else:
-            raise ConstEvalError(
-                f"Expression type '{type(expr).__name__}' cannot be evaluated at compile time"
-            )
+            raise _not_foldable(expr)
 
     def evaluate_float(self, expr: rast.Expr) -> float:
         """Evaluate a float const's initializer at f64.
@@ -251,7 +289,7 @@ class ConstEvaluator:
         Raises:
             ConstEvalError: If the expression cannot be evaluated at compile time
         """
-        if isinstance(expr, (rast.FloatLit, rast.IntLit)):
+        if isinstance(expr, (rast.FloatLit, rast.IntLit, rast.CharLit)):
             return float(expr.value)
         if isinstance(expr, (rast.Grouped, rast.Cast)):
             return self.evaluate_float(expr.expr)
@@ -279,9 +317,8 @@ class ConstEvaluator:
             return left / right
         if isinstance(expr, (rast.UnaryOp, rast.BinOp)):
             raise ConstEvalError(
-                f"Unsupported operator '{expr.op}' in float constant expression")
-        raise ConstEvalError(
-            f"Expression type '{type(expr).__name__}' cannot be evaluated at compile time")
+                f"Unsupported operator '{_op_spelling(expr)}' in float constant expression")
+        raise _not_foldable(expr)
 
     def try_evaluate(self, expr: rast.Expr) -> Optional[int]:
         """Try to evaluate an expression, returning None on failure."""

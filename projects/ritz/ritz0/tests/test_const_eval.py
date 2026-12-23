@@ -195,7 +195,7 @@ class TestFloatConstEvaluation:
 
     def test_integer_evaluate_still_refuses_floats(self):
         """An integer const's initializer may not hold a float."""
-        with pytest.raises(ConstEvalError, match="FloatLit"):
+        with pytest.raises(ConstEvalError, match="a float is not an integer"):
             ConstEvaluator().evaluate(parse_expr("96.0 / 72.0"))
 
     @pytest.mark.parametrize("source, message", [

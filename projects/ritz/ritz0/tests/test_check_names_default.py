@@ -151,6 +151,9 @@ class TestResolverCorpusBugs:
         assert any("Unknown function: nope" in e for e in names(src)), names(src)
 
 
+_CONST_ELEMENT = ("const 'T': element 1 is not a constant integer expression "
+                  "(Unknown constant 'NOPE' in constant expression)")
+
 # name -> (program, (line, col) of the unknown name, ritz0's line, ritz1's
 # message).  An unknown type is refused before the name check, by the
 # always-on type-name pass (type_names.py): same place, its own words.
@@ -183,6 +186,11 @@ CASES = {
                              "pub fn main() -> i32\n    bad<i32>(3)\n"),
                             (2, 13), "Name error: {at}: Unknown identifier: nope",
                             "Unknown identifier: nope"),
+    # A const's value is the folder's to refuse, its type the type-name pass's.
+    "const_element": ("const T: [2]i32 = [1, NOPE]\n\npub fn main() -> i32\n    0\n",
+                      (1, 23), "Compiler error: {at}: " + _CONST_ELEMENT, _CONST_ELEMENT),
+    "const_element_type": ("const T: [2]Nope = [1, 2]\n\npub fn main() -> i32\n    0\n",
+                           (1, 13), "Error: {at}: unknown type `Nope`", "unknown type `Nope`"),
 }
 
 

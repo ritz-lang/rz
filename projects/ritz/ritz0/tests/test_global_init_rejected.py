@@ -28,6 +28,7 @@ COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 _MAIN = "fn main() -> i32\n    0\n"
 _NON_CONST = "global 'g' has a non-constant initializer"
 _B2I = "cannot use bool as an integer: write `b as i32`"
+_NULL = "global 'g' is not a pointer but has a null initializer"
 _NOT_FLOAT = "global 'g' is not a float type but has a float initializer"
 
 # name -> (source, line, column, message prefix)
@@ -44,6 +45,8 @@ REJECTED = {
     "float_into_pointer": ("var g: *u8 = 1.5\n" + _MAIN, 1, 14, _NOT_FLOAT),
     "float_into_bool": ("var g: bool = 1.5\n" + _MAIN, 1, 15, "cannot use a float as bool"),
     "char_into_bool": ("var g: bool = 'A'\n" + _MAIN, 1, 15, "cannot use an integer as bool"),
+    "null_into_int": ("var g: i32 = null\n" + _MAIN, 1, 14, _NULL),
+    "null_into_float": ("var g: f64 = null\n" + _MAIN, 1, 14, _NULL),
     "bit_not_float": ("var g: f64 = ~1.5\n" + _MAIN, 1, 14, _NON_CONST),
 }
 
@@ -79,17 +82,6 @@ def test_an_unlowerable_global_initializer_is_a_located_error(request, tmp_path,
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
-@pytest.mark.integration
-def test_ritz0_null_into_an_integer_global_is_a_located_error(request, tmp_path):
-    """ritz0-only: ritz1 stores `null` in an integer global as 0.  ritz0 refuses
-    it, but located, not as the bare ValueError it raised before #3027."""
-    proc, ll = _compile(request, "ritz0", tmp_path, "var g: i32 = null\n" + _MAIN)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0 and "ValueError" not in out, out[-1500:]
-    assert re.search(r"unit\.ritz:1:14: (?:error: )?global 'g' .*null", out), out[-1500:]
-    assert not ll.exists()
-
-
 # LARB R60 (§4.3): arithmetic and a float const are constant initialisers.
 # ritz0, ritz1_bootstrap and ritz1 all lower them.
 # test_const_init_r60.py runs their values on every compiler.
@@ -109,29 +101,6 @@ def test_r60_initializer_is_accepted_by_every_compiler(request, tmp_path, compil
     proc, ll = _compile(request, compiler, tmp_path, source)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0 and ll.exists(), f"{compiler} refused {name}:\n{out[-1500:]}"
-
-
-# `null` fits a pointer slot only.  ritz0's words, at the initializer under
-# every compiler since LARB R60, so ritz1 does not say "is a float type
-# but has a null initializer" for an f64.  (Non-zero f32 is lowered too.)
-# name -> (source, line, column, message)
-_RITZ1_ONLY = {
-    "null_into_float": ("var g: f64 = null\n" + _MAIN, 1, 14,
-                        "global 'g' is not a pointer but has a null initializer"),
-}
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(_RITZ1_ONLY))
-def test_ritz1_a_misfit_float_global_is_located_at_the_initializer(request, tmp_path, compiler, name):
-    source, line, col, message = _RITZ1_ONLY[name]
-    proc, ll = _compile(request, compiler, tmp_path, source)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, f"{compiler} accepted {name}:\n{out[-1500:]}"
-    hits = re.findall(rf"unit\.ritz:{line}:{col}: (?:error: )?{re.escape(message)}", out)
-    assert len(hits) == 1, f"{compiler}, {name}: want one {message!r} at {line}:{col}:\n{out[-1500:]}"
-    assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
 # LARB R38: a global's type is written, never read off its initializer.

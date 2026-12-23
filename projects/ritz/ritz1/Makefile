@@ -62,6 +62,7 @@ SOURCES = \
 	ast_helpers \
 	ast_expr_syntax \
 	ast_type_syntax \
+	const_fault \
 	const_float \
 	tuple_scope \
 	ast_stmt_syntax \
