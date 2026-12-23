@@ -194,8 +194,10 @@ var g_kfs_mode: StorageMode = StorageMode.Plain
 var g_kfs_key_ready: bool = false
 # Whether kfs_mount has run (or found no device): the image is attached once.
 var g_kfs_mounted: bool = false
-# Its commits and saves: the gate, `pending`, the faults (fs/persist.ritz)
-var g_kfs_persist: Persist
+# Its commits and saves (fs/persist.ritz). On the heap for the life of the
+# kernel: Persist owns the owed batch, and a module-level value is never
+# dropped. Null until kfs_mount builds one, including a boot with no device.
+var g_kfs_persist: *Persist = 0 as *Persist
 # kfs_mount's verdict on the storage device (fs/storage_claim.ritz)
 var g_kfs_claim: StorageClaim = StorageClaim.Unreadable
 var g_kfs_initialized: bool = false
@@ -357,12 +359,22 @@ fn mount_attach() -> i32
                 klog_dec(g_kfs_vol.v.replayed())
                 klog(" operations\n")
         None => pass
-    g_kfs_persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
-    g_kfs_persist.deep = kfs_deep
+    # Raw store: the slot is uninitialized, and a store through *T does not
+    # drop what was there. The batch's strings still drop when it is cleared.
+    let made: Persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
+    let slot: *Persist = kalloc(sizeof(Persist) as u64) as *Persist
+    if slot == 0 as *Persist
+        klog("kfs: no memory for the persistent subtree; not using the device\n" as StrView)
+        g_kfs_has_dev = false
+    else
+        g_kfs_persist = slot
+        *slot = made
+        g_kfs_persist.deep = kfs_deep
     if g_kfs_has_dev
         kfs_lay_out()
-    g_kfs_persist.fault_persist = g_kfs_fault_persist
-    g_kfs_persist.fault_sync = g_kfs_fault_sync
+    if g_kfs_persist != 0 as *Persist
+        g_kfs_persist.fault_persist = g_kfs_fault_persist
+        g_kfs_persist.fault_sync = g_kfs_fault_sync
     # This boot's file clock starts past every time the image holds
     g_kfs_clock = FileClock.new(namespace_max_modified(@g_kfs_pns))
     # The mount points, so readdir of / lists them. Without a claimed device
@@ -383,7 +395,7 @@ fn mount_attach() -> i32
 # leaves the device unused, as an unreadable image does, so no save writes
 # the part-moved tree over the old one.
 fn kfs_lay_out()
-    match persist_layout(@g_kfs_persist, g_kfs_older)
+    match persist_layout(g_kfs_persist, g_kfs_older)
         Ok(found) =>
             if found == Layout.Imported
                 klog("kfs: the pool held one subtree at its root; moved it under ")
@@ -454,11 +466,13 @@ pub fn kfs_blob_count() -> i32
 pub fn kfs_save() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
-    kfs_rc(persist_save(@g_kfs_persist))
+    kfs_rc(persist_save(g_kfs_persist))
 
 # What the saves to the storage device have cost so far (/sys/storage):
 # all zero before the first, and with no storage device.
 pub fn kfs_save_stats() -> SaveStats
+    if g_kfs_persist == 0 as *Persist
+        return SaveStats { saves: 0, last_ns: 0, last_bytes: 0 }
     g_kfs_persist.stats
 
 # Save the persistent subtree if a commit is owed a save, now: init's exit,
@@ -470,7 +484,7 @@ pub fn kfs_save_stats() -> SaveStats
 pub fn kfs_flush_pending()
     if not kfs_has_storage()
         return
-    match persist_flush_pending(@g_kfs_persist)
+    match persist_flush_pending(g_kfs_persist)
         Ok(_) => pass
         Err(e) =>
             klog("kfs: owed save failed: errno ")
@@ -507,6 +521,8 @@ pub fn kfs_group_tick()
 
 # The SyncMark an fd opened now starts with (fs/persist.ritz).
 pub fn kfs_sync_mark() -> SyncMark
+    if g_kfs_persist == 0 as *Persist
+        return SyncMark { seen: 0 }
     g_kfs_persist.sync_mark()
 
 # fsync of a /var or /home fd holding `mark` (fs/persist.ritz Persist.fsync). NoDev
@@ -528,8 +544,9 @@ pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
 pub fn kfs_inject_faults(persist: bool, sync: bool)
     g_kfs_fault_persist = persist
     g_kfs_fault_sync = sync
-    g_kfs_persist.fault_persist = persist
-    g_kfs_persist.fault_sync = sync
+    if g_kfs_persist != 0 as *Persist
+        g_kfs_persist.fault_persist = persist
+        g_kfs_persist.fault_sync = sync
     if persist
         klog("kfs: fault-persist set: /var commits fail\n" as StrView)
     if sync
@@ -650,13 +667,13 @@ pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: 
     if not kfs_is_durable(path)
         return kfs_commit(path, data, mode, excl)
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
-    persist_commit_durable(@g_kfs_persist, @c)
+    persist_commit_durable(g_kfs_persist, @c)
 
 # A plain commit: published now; under /var the save is owed.
 fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
     if kfs_is_durable(path)
-        return persist_commit(@g_kfs_persist, @c)
+        return persist_commit(g_kfs_persist, @c)
     if excl and namespace_exists(kfs_get(), path)
         return Err(Errno.Exist)
     match mode
@@ -671,7 +688,7 @@ pub fn kfs_persist_mkdir(path: StrView) -> i32
         return kfs_mkdir(kfs_get(), path)
     if route_is_persist_root(path)
         return KFS_OK
-    kfs_rc(persist_mkdir(@g_kfs_persist, path))
+    kfs_rc(persist_mkdir(g_kfs_persist, path))
 
 # kfs_persist_mkdir with the new directory's permission bits `mode` (07777),
 # as mkdirat(2) creates one. 0 or an Errno.
@@ -680,7 +697,7 @@ pub fn kfs_persist_mkdir_mode(path: StrView, mode: u32) -> i32
         return kfs_errno(namespace_mkdir_mode(kfs_get(), path, mode))
     if route_is_persist_root(path)
         return KFS_OK
-    kfs_rc(persist_mkdir_mode(@g_kfs_persist, path, mode))
+    kfs_rc(persist_mkdir_mode(g_kfs_persist, path, mode))
 
 # Remove `path` as the running system sees it (unlink: a file, rmdir: an
 # empty directory): under /var or /home from the persistent namespace, owed
@@ -691,7 +708,7 @@ fn kfs_remove(path: StrView, kind: RemoveKind) -> Result<(), Errno>
         return remove_entry(kfs_get(), path, kind)
     if route_is_persist_root(path)
         return Err(Errno.Perm)
-    persist_remove(@g_kfs_persist, path, kind)
+    persist_remove(g_kfs_persist, path, kind)
 
 # unlink: the file at `path` (IsDir for a directory)
 pub fn kfs_unlink(path: StrView) -> Result<(), Errno>
@@ -714,7 +731,7 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
         return rename_entry(kfs_get(), from, to)
     if route_is_persist_root(from) or route_is_persist_root(to)
         return Err(Errno.Perm)
-    persist_rename(@g_kfs_persist, from, to)
+    persist_rename(g_kfs_persist, from, to)
 
 # ============================================================================
 # link, utimensat and statfs
@@ -735,7 +752,7 @@ pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
         return Err(Errno.Xdev)
     if not durable
         return link_entry(kfs_get(), from, to)
-    persist_link(@g_kfs_persist, from, to)
+    persist_link(g_kfs_persist, from, to)
 
 # Rewrite the file at `path` with `modified` as its modified time
 # (utimensat(2)), keeping its bytes and mode. IsDir for a directory, NoEnt
@@ -746,11 +763,11 @@ pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return set_modified_entry(ns, path, modified)
-    persist_set_modified(@g_kfs_persist, path, modified)
+    persist_set_modified(g_kfs_persist, path, modified)
 
 pub fn kfs_chmod(path: StrView, mode: u32) -> Result<(), Errno>
     if kfs_is_durable(path)
-        return persist_chmod(@g_kfs_persist, path, mode)
+        return persist_chmod(g_kfs_persist, path, mode)
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Err(Errno.Inval)
@@ -810,7 +827,7 @@ pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return symlink_entry(ns, path, target, kfs_clock())
-    persist_symlink(@g_kfs_persist, path, target, kfs_clock())
+    persist_symlink(g_kfs_persist, path, target, kfs_clock())
 
 # The target of the link at `path` (readlink(2)): a view of its blob, valid
 # until the tree changes. Inval for a file or directory, NoEnt when nothing

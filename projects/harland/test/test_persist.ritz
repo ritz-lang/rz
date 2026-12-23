@@ -8,7 +8,9 @@
 # Both are pure, so these tests drive it with a RAM disk that can fail on demand and
 # a gate whose park plays the caller that holds it.
 
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.instant { Instant }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.str { memcpy }
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_from }
 import ritzlib.gvec { Vec, vec_zeroed }
@@ -32,7 +34,7 @@ import fs.persist {
     persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
     persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
     persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink,
-    persist_checked, SyncMark
+    persist_checked, persist_heavy_publishes, SyncMark
 }
 import fs.route {
     Tree, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
@@ -55,11 +57,8 @@ fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
     if lba + count as u64 > (*d).sectors
         return -5
-    let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
-    var i: i64 = 0
-    while i < disk.len
-        *(buf + i) = disk[i]
-        i = i + 1
+    let n: i64 = (count as i64) * 512
+    memcpy(buf, (*d).data.as_ptr() + ((lba * 512) as i64), n)
     0
 
 fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
@@ -68,11 +67,8 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
         return -5
     (*d).writes = (*d).writes + 1
     d.written = d.written + count as i64
-    let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
-    var i: i64 = 0
-    while i < disk.len
-        disk[i] = *(buf + i)
-        i = i + 1
+    let n: i64 = (count as i64) * 512
+    memcpy((*d).data.as_ptr() + ((lba * 512) as i64), buf, n)
     0
 
 fn ram_flush(dev: *u8) -> i32
@@ -1674,3 +1670,136 @@ fn test_a_file_larger_than_the_pool_diverges_and_its_removal_recovers() -> i32
     assert image_reads(@(*r).dev, "/big", "")
     rig_end(r)
     0
+# ============================================================================
+# A checkout-sized publish: time, the volume sections it cost, read-back
+# ============================================================================
+
+# 96 MiB: under the small-pool cap, and enough for ten thousand tiny files.
+const BUDGET_DISK: u64 = 196608
+const SLOPE_DIRS: i64 = 10
+const SLOPE_EACH: i64 = 10
+const BUDGET_DIRS: i64 = 100
+const BUDGET_EACH: i64 = 100
+const FILE_MODE: u32 = 420
+const DIR_MODE: u32 = 493
+const MARK_A: u8 = 0xA5
+const MARK_B: u8 = 0x5A
+const PUBLISH_MS: i64 = 10000
+# One section per file fails this: heavy * GATHERED < files.
+const GATHERED: u64 = 50
+
+# What publishing `files` cost: wall time through the owed save, and how
+# many volume-mutation sections ran.
+struct Published
+    ms: i64
+    heavy: u64
+    files: i64
+
+# `path` in `ns` holds the four bytes this tree writes for `dir`/`file`.
+[[test_helper]]
+fn file_is(ns: *Namespace, path: StrView, dir: u8, file: u8) -> bool
+    let got: Span<u8> = namespace_read(ns, path)
+    if got.ptr == null or got.len != 4
+        return false
+    got.get(0) == dir and got.get(1) == file and got.get(2) == MARK_A and got.get(3) == MARK_B
+
+# Nothing, so a failing publish still returns.
+fn published_none() -> Published
+    Published { ms: 0, heavy: 0, files: 0 }
+
+# Publish `dirs` directories of `each` files through the shipped commit and
+# the owed save, then read every file back from the volume. The clock covers
+# the mkdir, the commits and the save.
+[[test_helper]]
+fn publish_tree(dirs: i64, each: i64) -> Published
+    assert dirs <= 255 and each <= 255, "the payload holds the index"
+    var rig: Rig = rig_sized(BUDGET_DISK)
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    var body: [4]u8 = [0, 0, MARK_A, MARK_B]
+    let start: Instant = Instant.now()
+    for d in 0..dirs
+        var dir: String = string_new()
+        format_into(@&dir, "/d{d}")
+        match persist_mkdir(@p, dir.as_view())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the directory publishes"
+                rig_end(r)
+                return published_none()
+        for f in 0..each
+            var path: String = string_new()
+            format_into(@&path, "/d{d}/f{f}")
+            body[0] = d as u8
+            body[1] = f as u8
+            let data: Span<u8> = span_from_ptr<u8>(@body[0], 4)
+            let c: FileCommit = FileCommit {
+                path: path.as_view(),
+                data: data,
+                mode: WriteMode.Set(FILE_MODE),
+                mtime: 7,
+                excl: false,
+            }
+            match persist_commit(@p, @c)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the file publishes"
+                    rig_end(r)
+                    return published_none()
+    var first: String = string_new()
+    format_into(@&first, "/d0/f0")
+    assert file_is(@r.ns, first.as_view(), 0, 0), "published before the save"
+    match persist_save(@p)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the owed save"
+            rig_end(r)
+            return published_none()
+    let ms: i64 = start.elapsed().as_millis()
+    let heavy: u64 = persist_heavy_publishes(@p)
+    var store: MemoryBlobStore = memory_store_new()
+    var loaded: Namespace
+    assert image_loaded(@r.dev, @store, @loaded), "the volume loads"
+    for d in 0..dirs
+        var dir: String = string_new()
+        format_into(@&dir, "/d{d}")
+        match namespace_stat(@loaded, dir.as_view())
+            Ok(st) =>
+                assert st.mode == DIR_MODE, "the directory's mode"
+            Err(_) =>
+                assert false, "the directory is on the volume"
+        for f in 0..each
+            var path: String = string_new()
+            format_into(@&path, "/d{d}/f{f}")
+            assert file_is(@loaded, path.as_view(), d as u8, f as u8), "the file's bytes"
+            match namespace_stat(@loaded, path.as_view())
+                Ok(st) =>
+                    assert st.mode == FILE_MODE, "the file's mode"
+                Err(_) =>
+                    assert false, "the file is on the volume"
+    memory_store_free(@store)
+    rig_end(r)
+    Published { ms: ms, heavy: heavy, files: dirs * each }
+
+# A nested tree small enough to finish: every file's bytes and mode come
+# back from the volume. The time and the section count are what the
+# ten-thousand-file budget is measured against.
+[[test]]
+fn test_nested_publish_reads_every_file_back() -> i32
+    let got: Published = publish_tree(SLOPE_DIRS, SLOPE_EACH)
+    assert got.files == SLOPE_DIRS * SLOPE_EACH, "every file was published"
+    eprint("slope files={got.files} ms={got.ms} heavy={got.heavy}\n")
+    0
+
+# Ten thousand files through the same publish a checkout uses. The owed
+# save is inside the clock. One volume section per file fails the gather.
+[[test]]
+fn test_ten_thousand_files_publish_within_ten_seconds() -> i32
+    let got: Published = publish_tree(BUDGET_DIRS, BUDGET_EACH)
+    assert got.files == BUDGET_DIRS * BUDGET_EACH, "ten thousand files"
+    assert got.ms < PUBLISH_MS, "the publish finishes within 10s"
+    assert got.heavy > 0, "the volume was written"
+    assert got.heavy * GATHERED < got.files as u64, "publishes are gathered"
+    eprint("budget files={got.files} ms={got.ms} heavy={got.heavy}\n")
+    0
+
