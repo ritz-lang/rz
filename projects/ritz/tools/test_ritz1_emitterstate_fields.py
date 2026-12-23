@@ -78,8 +78,8 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 #   lowering's own cache of a filesystem answer, not a fact Sema knows.
 # - opts, what the command line asks of emission, and ir.arena;
 # - in ir, what the module has used and must declare or define at its tail
-#   (fmt_writer_used, match_trap_used, ovf_used, bitops_decls, float_decls,
-#   fptoi_sat_decls), the numbers of the names it makes up (fmt_seq,
+#   (fmt_writer_used, sink_write_used, match_trap_used, ovf_used,
+#   bitops_decls, float_decls, fptoi_sat_decls), the numbers of the names it makes up (fmt_seq,
 #   call_array_spills, base_spills, edge_serial), const_inline_depth
 #   and const_file (whose consts an initialiser's names are), tuple_names and nd_elem_leaks;
 # - fcx.cur_fn, fcx.match_discarded, fcx.through_elem, fcx.ret_slot (the sret
