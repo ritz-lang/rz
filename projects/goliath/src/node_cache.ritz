@@ -12,9 +12,10 @@
 # one-pass scan therefore churns through small and ghost and leaves main's
 # hot entries where they are.
 #
-# The bound is in bytes, each value's `cache_bytes`, and is never exceeded.
-# A pinned entry is never evicted: an insert that needs a pinned entry's
-# bytes is refused. Only a value whose type proves it verified may enter.
+# The bound is in bytes, each value's `cache_bytes`, and no insert exceeds
+# it. A pinned entry is never evicted: an insert that needs a pinned entry's
+# bytes is refused, and a lowered bound is met but for the pinned bytes.
+# Only a value whose type proves it verified may enter.
 #
 # CachedStore puts a NodeCache of VerifiedNodes under a tree's NodeStore:
 # the tree hands it each node it verified and asks it first on each load.
@@ -235,13 +236,21 @@ impl<K: Hash + Eq, V: CacheCost> NodeCache<K, V>
             None =>
                 false
 
-    # The bytes of the cached values: never more than `bound`.
+    # The bytes of the cached values: never more than `bound`, unless
+    # set_bound lowered it below the pinned ones.
     pub fn used(self: @NodeCache<K, V>) -> i64
         self.used
 
-    # The bound the cache was made with.
+    # The most bytes of values the cache may hold.
     pub fn bound(self: @NodeCache<K, V>) -> i64
         self.bound
+
+    # Hold at most `bound` bytes from now on, evicting at once what S3-FIFO
+    # picks until that is met or only pinned entries are left.
+    pub fn set_bound(self: @&NodeCache<K, V>, bound: i64)
+        self.bound = bound
+        self.evict_to(if bound > self.pinned then bound else self.pinned, None)
+        self.trim_ghost()
 
     # How many values are cached.
     pub fn len(self: @NodeCache<K, V>) -> i64
@@ -290,11 +299,16 @@ impl<K: Hash + Eq, V: CacheCost> NodeCache<K, V>
         Ok(())
 
     # Evict until `incoming` more bytes fit, sparing `keep` and every pinned
-    # entry. The caller checked that the unpinned bytes make the room, so
-    # each pass frees bytes or lowers a counter, and the loop ends.
+    # entry. The caller checked that the unpinned bytes make the room.
     fn make_room(self: @&NodeCache<K, V>, incoming: i64, keep: Option<EntryId>)
+        self.evict_to(self.bound - incoming, keep)
+
+    # Evict until at most `limit` bytes are used, sparing `keep` and every
+    # pinned entry. Those hold no more than `limit`, so each pass frees
+    # bytes, moves an entry to main or lowers a counter, and the loop ends.
+    fn evict_to(self: @&NodeCache<K, V>, limit: i64, keep: Option<EntryId>)
         let small_target: i64 = self.bound * SMALL_PERCENT / 100
-        while self.used + incoming > self.bound
+        while self.used > limit
             if self.small_bytes > small_target or self.main.is_empty()
                 self.evict_small(keep)
             else
@@ -353,12 +367,16 @@ impl<K: Hash + Eq, V: CacheCost> NodeCache<K, V>
         self.stats.evictions += 1
 
     # Add `key` to ghost, which keeps as many bytes' worth of keys as main
-    # may hold, dropping its oldest sightings.
+    # may hold.
     fn remember(self: @&NodeCache<K, V>, key: K, bytes: i64)
         self.ghost_seq += 1
         self.ghost.push_back(Ghost { key: key, seq: self.ghost_seq, bytes: bytes })
         self.ghost_index.insert(key, self.ghost_seq)
         self.ghost_bytes += bytes
+        self.trim_ghost()
+
+    # Drop ghost's oldest sightings past the bytes main may hold.
+    fn trim_ghost(self: @&NodeCache<K, V>)
         let main_target: i64 = self.bound - self.bound * SMALL_PERCENT / 100
         while self.ghost_bytes > main_target and self.forget_oldest()
             pass

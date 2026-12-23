@@ -83,18 +83,21 @@ Three things hold RAM for the persistent tree, each bounded:
   group's paths are never dropped, and nothing is shed while a quiesced
   group's frozen tree shares the nodes. The kernel's budget is 1/64 of RAM
   in 16 KiB nodes (32 MiB on a 2 GB guest), at least 256 nodes.
-- **File data**: the `Groups` keeps the last `RECORD_CACHE_SLOTS` (32)
-  records it read and checked, as stored, keyed by their hash
-  (`goliath/src/record_cache.ritz`, CLOCK): 4 MiB of default 128 KiB
-  records. `read_at` copies the part of a kept plain record it wants
-  straight into the caller's buffer, with no device read, no hash and no
-  buffer of its own; a record not kept, or a sealed one, is read whole into
-  a record-sized buffer first, and unsealing runs at every read. `lock`
-  drops them all. It keeps small reads of a large file, an exec's
-  page-ins among them, from reading and hashing the whole record at each. A
-  per-file cache with readahead (`GOLIATH2_PROPOSAL.md` §6.13, an S3-FIFO
-  `NodeCache` keyed by inode and record, byte-bounded) would replace it;
-  it changes no interface here.
+- **File data**: the `Groups` keeps the records it read and checked, as
+  stored, keyed by their hash (`goliath/src/record_cache.ritz`, an S3-FIFO
+  `NodeCache`), under a budget of bytes (`Groups.set_record_budget`): what
+  counts is what the records cost in memory, so hundreds of small files fit
+  where 32 full records do. The kernel's budget is an eighth of the memory
+  free now, at most 16 MiB a pool (`Persist.record_budget`), asked before
+  each call on the volume, so the cache gives memory back as it runs short.
+  `read_at` copies the part of a kept plain record it wants straight into
+  the caller's buffer, with no device read, no hash and no buffer of its
+  own; a record not kept is read into a buffer of its own stored blocks,
+  which the cache then keeps. A sealed one is opened at every read. `lock`
+  drops them all. It keeps small reads of a large file, an exec's page-ins
+  among them, from reading and hashing the whole record at each, and a build
+  from reading its sources again for each compiler it runs. Readahead
+  (`GOLIATH2_PROPOSAL.md` §6.13) would change no interface here.
 - **Dirty data** is bounded by the open group. A write puts its records on
   the device at once (copy on write to fresh blocks) and leaves only their
   tree items dirty; the intent log buffers each logged write's bytes until
@@ -282,5 +285,5 @@ as the pool allows, not a fixed 3 GB.
 
 ## What is not here yet
 
-- A record cache with readahead (§2): every `read` decodes the records it
-  covers, so small sequential reads of one record repeat its decode.
+- Readahead (§2): a sequential read waits for the device at each record it
+  has not read before.
