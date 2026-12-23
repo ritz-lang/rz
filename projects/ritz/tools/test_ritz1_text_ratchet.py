@@ -366,6 +366,7 @@ _I32_FLAGS = (
 )
 
 _NOT_I32_FLAGS = (
+    "fn f(e: *Expr) -> i32\n    match place_of(e)\n        Some(reg) => return reg\n        None => pass\n    return 0\n",
         "fn f(n: i64) -> i32\n    var c: i32 = 0\n    c += 1\n    c\n",
         "fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return -1\n",
         "fn f(n: i64) -> i32\n    if n > 0\n        return 0\n    g(n)\n",
@@ -456,3 +457,34 @@ def test_a_module_level_var_is_counted_and_a_local_or_const_is_not():
 
 def test_ritz1s_state_is_owned_by_the_compile():
     assert {name: row["globals"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["globals"]} == _OWNED_BY_THE_PROCESS
+
+
+# S-RESULT-1: a lookup answers with an Option.  Collapsing it to a negative
+# number and testing the sign on the next line loses the `match` that made the
+# absent case impossible to forget.
+_UNWRAP_SENTINELS = (
+    "    let idx: i32 = find_local_idx(s, name).unwrap_or(-1)",
+    "    if find_dollar_sign(name).unwrap_or( -1 ) <= 0",
+    "    at = rl_root(sm, place).unwrap_or(0 - 1)",
+    "    let v: i64 = find_builtin_const(name).unwrap_or(-9999)",
+)
+
+_NOT_UNWRAP_SENTINELS = (
+    "    let n: i64 = map.get(key).unwrap_or(0)",
+    "    let at: i32 = found.unwrap_or(count - 1)",
+    "    let sel: i32 = selector(arm).unwrap_or(fallback(arm))",
+    '    eprints("x.unwrap_or(-1)")   # x.unwrap_or(-1)',
+)
+
+
+def test_an_option_unwrapped_to_a_negative_is_counted_and_a_real_default_is_not():
+    def check(text, n):
+        assert rt.count_file(text)["unwrap_sentinel"] == n
+
+    assert_rows(check, [(repr(t), (t, 1)) for t in _UNWRAP_SENTINELS]
+                + [(repr(t), (t, 0)) for t in _NOT_UNWRAP_SENTINELS])
+
+
+def test_ritz1_unwraps_no_option_to_a_sentinel():
+    assert {name: row["unwrap_sentinel"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["unwrap_sentinel"]} == {}
+    assert {name: row for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get("unwrap_sentinel", 0)} == {}

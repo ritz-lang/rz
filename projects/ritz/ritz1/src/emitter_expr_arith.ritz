@@ -97,13 +97,14 @@ fn eq_aggregate_operand(s: @&EmitterState, e: *Expr) -> StrView
         name = resolve_expr_struct_name(s, e)
     if unnamed(name) or name.len == 0 or is_tagged_enum_type(name)
         return none
-    let ei: i32 = enum_find(s.sym.mono.pctx, name).unwrap_or(-1)
-    if ei >= 0
-        # A fieldless enum compares its tags; one with a payload can't.
-        if not enum_has_payload(s, ei)
-            return none
-    else if s.find_struct(name) == null and not name.eq("StrView") and not name.eq("String")
-        return none
+    match enum_find(s.sym.mono.pctx, name)
+        Some(ei) =>
+            # A fieldless enum compares its tags; one with a payload can't.
+            if not enum_has_payload(s, ei)
+                return none
+        None =>
+            if s.find_struct(name) == null and not name.eq("StrView") and not name.eq("String")
+                return none
     name
 
 # Does any variant of enum `ei` carry a payload?
@@ -341,9 +342,9 @@ fn emit_binary_op(s: @&EmitterState, e: *Expr) -> i32
         s.fcx.assert_cap_ok = 1
 
     # LARB R63: `+ - *` checked; `/ %` and a shift count guarded.
-    let checked: i32 = arith_trap_guard(s, e, left_reg, scaled_right).unwrap_or(-1)
-    if checked >= 0
-        return checked
+    match arith_trap_guard(s, e, left_reg, scaled_right)
+        Some(checked) => return checked
+        None => pass
 
     let opcode: StrView = int_binop_opcode(e.op, unsigned, shr_u)
     if unnamed(opcode)
@@ -574,9 +575,11 @@ fn unit_enum_tag_to_i64(s: @&EmitterState, operand: *Expr, reg: i32) -> i32
     # a repr enum's tag is its repr type; equality only needs
     # both sides widened alike.
     let tag_ty: StrView = enum_tag_ty_named(s.sym.mono.pctx, en)
-    let uei: i32 = user_enum_index(s.sym.mono.pctx, en).unwrap_or(-1)
-    if uei >= 0 and enum_tag_size(s.sym.mono.pctx, uei) == 8
-        return tag
+    match user_enum_index(s.sym.mono.pctx, en)
+        Some(uei) =>
+            if enum_tag_size(s.sym.mono.pctx, uei) == 8
+                return tag
+        None => pass
     let wide: i32 = s.next_reg()
     format_into(s, "  %.{wide} = zext {tag_ty} %.{tag} to i64\n")
     wide
@@ -900,7 +903,7 @@ pub fn const_struct_fill_refused(c: *ConstEntry) -> bool
 # references into its read-only global, `@[N]T` and `@T` (ritz0).  `@A`
 # is the global itself; `@A[i]` GEPs it as the read `A[i]` does, a struct
 # element as `[N x %S]` and a primitive at its stored width.  `@A[i].f` reaches
-# the element through here too (emit_member_ptr).  -1 when `op` is neither.
+# the element through here too (emit_member_ptr).  None when `op` is neither.
 # let_check still refuses `@&` of either: a const is never writable.
 pub fn emit_const_array_ptr(s: @&EmitterState, op: *Expr) -> Option<i32>
     if op.kind == ExprKind.Ident
@@ -989,9 +992,9 @@ pub fn emit_lvalue_ptr_impl(s: @&EmitterState, op: *Expr) -> Option<i32>
     if op.kind == ExprKind.Index and op.right != null and op.right.kind == ExprKind.Range
         addr_of_slice_refused(s, op)
         return Some(0)
-    let const_ptr: i32 = emit_const_array_ptr(s, op).unwrap_or(-1)   # LARB R48
-    if const_ptr >= 0
-        return Some(const_ptr)
+    match emit_const_array_ptr(s, op)   # LARB R48
+        Some(const_ptr) => return Some(const_ptr)
+        None => pass
     # `@g[i][j]` / `@g[i]` over a multi-dimensional array.
     match emit_nd_index_ptr(s, op)
         Some(nd_addr) => return Some(nd_addr.reg)
@@ -1073,14 +1076,15 @@ fn lvalue_ptr_of_ident(s: @&EmitterState, op: *Expr) -> Option<i32>
         let name_ir5: String = ir_name(dce.name)
         format_into(s, "  %.{dres} = getelementptr i8, ptr @{name_ir5.as_view()}, i64 0\n")
         return Some(dres)
-    let loc: i32 = s.find_local(op.ident).unwrap_or(-1)
-    if loc >= 0
-        # `@c` of `c:& C` is the borrow's pointer.  The slot's
-        # own address is a pointer to that pointer.
-        if s.lent_ptr_local(op) != null
-            return Some(s.emit_load_ptr(loc))
-        # Convert ptr (alloca) to i64
-        return Some(loc)
+    match s.find_local(op.ident)
+        Some(loc) =>
+            # `@c` of `c:& C` is the borrow's pointer.  The slot's
+            # own address is a pointer to that pointer.
+            if s.lent_ptr_local(op) != null
+                return Some(s.emit_load_ptr(loc))
+            # Convert ptr (alloca) to i64
+            return Some(loc)
+        None => pass
     # Fall through: not a local, try a global. `@names` (a
     # `var names: Vec<String>` at module scope) needs this
     # branch: checking only find_local would produce "ERROR: cannot take
@@ -1231,20 +1235,21 @@ fn lvalue_ptr_index_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
                 if glob.var_type == TypeKind.Struct
                     let st: *StructDef = s.find_struct(glob.type_name)
                     if st != null
-                        let field_idx: i32 = find_field_index(st, op.left.ident).unwrap_or(-1)
-                        if field_idx >= 0
-                            let field: *StructField = get_field_type(st, field_idx)
-                            if field.field_type == TypeKind.Array
-                                # Found an array field in global struct
-                                # Emit GEP to array field, then index into it
-                                # getelementptr %StructType, ptr @global, i32 0, i32 field_idx, i64 index
-                                let idx: i32 = emit_expr(s, op.right)
-                                let elem_ptr: i32 = s.next_reg()
-                                s.gep_struct_open(elem_ptr, st.name)
-                                let name_ir10: String = ir_name(s.global_symbol(glob))
-                                format_into(s, ", ptr @{name_ir10.as_view()}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
-                                # Convert to i64
-                                return Some(elem_ptr)
+                        match find_field_index(st, op.left.ident)
+                            Some(field_idx) =>
+                                let field: *StructField = get_field_type(st, field_idx)
+                                if field.field_type == TypeKind.Array
+                                    # Found an array field in global struct
+                                    # Emit GEP to array field, then index into it
+                                    # getelementptr %StructType, ptr @global, i32 0, i32 field_idx, i64 index
+                                    let idx: i32 = emit_expr(s, op.right)
+                                    let elem_ptr: i32 = s.next_reg()
+                                    s.gep_struct_open(elem_ptr, st.name)
+                                    let name_ir10: String = ir_name(s.global_symbol(glob))
+                                    format_into(s, ", ptr @{name_ir10.as_view()}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
+                                    # Convert to i64
+                                    return Some(elem_ptr)
+                            None => pass
             # Handle @ptr_to_struct.array_field[i] - address of element in array field via pointer
             let local: *LocalVar = s.find_local_struct_name(op.left.left.ident)
             if local != null
@@ -1252,20 +1257,21 @@ fn lvalue_ptr_index_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
                     # It's a pointer to a struct with a known type name
                     let st: *StructDef = s.find_struct(lv_name(local))
                     if st != null
-                        let field_idx: i32 = find_field_index(st, op.left.ident).unwrap_or(-1)
-                        if field_idx >= 0
-                            let field: *StructField = get_field_type(st, field_idx)
-                            if field.field_type == TypeKind.Array
-                                # Load the pointer from the local, GEP to array field, index into it
-                                let loaded_ptr: i32 = s.emit_load_ptr(local.reg)
-                                # GEP to array field, then to element
-                                let idx: i32 = emit_expr(s, op.right)
-                                let elem_ptr: i32 = s.next_reg()
-                                s.gep_struct_open(elem_ptr, st.name)
-                                format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
-                                # Convert to i64
-                                return Some(elem_ptr)
-                            # A `*T` field is the sum above.
+                        match find_field_index(st, op.left.ident)
+                            Some(field_idx) =>
+                                let field: *StructField = get_field_type(st, field_idx)
+                                if field.field_type == TypeKind.Array
+                                    # Load the pointer from the local, GEP to array field, index into it
+                                    let loaded_ptr: i32 = s.emit_load_ptr(local.reg)
+                                    # GEP to array field, then to element
+                                    let idx: i32 = emit_expr(s, op.right)
+                                    let elem_ptr: i32 = s.next_reg()
+                                    s.gep_struct_open(elem_ptr, st.name)
+                                    format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
+                                    # Convert to i64
+                                    return Some(elem_ptr)
+                                # A `*T` field is the sum above.
+                            None => pass
                 # task-170: @local_struct.array_field[i] — local stack-
                 # allocated struct (TypeKind.Struct, not PTR). e.g.
                 # `var addr: SockAddrIn` then `memset(@addr.zero[0],...)`
@@ -1276,15 +1282,16 @@ fn lvalue_ptr_index_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
                 if lv_var_type(local) == TypeKind.Struct and not lv_name(local).is_empty()
                     let st_ls: *StructDef = s.find_struct(lv_name(local))
                     if st_ls != null
-                        let field_idx_ls: i32 = find_field_index(st_ls, op.left.ident).unwrap_or(-1)
-                        if field_idx_ls >= 0
-                            let field_ls: *StructField = get_field_type(st_ls, field_idx_ls)
-                            if field_ls.field_type == TypeKind.Array
-                                let idx_ls: i32 = emit_expr(s, op.right)
-                                let elem_ptr_ls: i32 = s.next_reg()
-                                s.gep_struct_open(elem_ptr_ls, st_ls.name)
-                                format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx_ls as i64}, i64 %.{idx_ls}\n")
-                                return Some(elem_ptr_ls)
+                        match find_field_index(st_ls, op.left.ident)
+                            Some(field_idx_ls) =>
+                                let field_ls: *StructField = get_field_type(st_ls, field_idx_ls)
+                                if field_ls.field_type == TypeKind.Array
+                                    let idx_ls: i32 = emit_expr(s, op.right)
+                                    let elem_ptr_ls: i32 = s.next_reg()
+                                    s.gep_struct_open(elem_ptr_ls, st_ls.name)
+                                    format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx_ls as i64}, i64 %.{idx_ls}\n")
+                                    return Some(elem_ptr_ls)
+                            None => pass
         # task-170 site-1: chained-member addr-of-index, e.g.
         # `@p.command.args[i]` where `p.command` itself is a member
         # access (RespParser.command yields a RespCommand struct
@@ -1333,23 +1340,24 @@ fn lvalue_ptr_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
                 # Found a local struct or ref to struct - get the struct definition
                 let st: *StructDef = s.find_struct(lv_name(local))
                 if st != null
-                    let field_idx: i32 = find_field_index(st, op.ident).unwrap_or(-1)
-                    if field_idx >= 0
-                        if lv_var_type(local) == TypeKind.Struct
-                            # Direct struct - GEP from local.reg directly
-                            let field_ptr: i32 = s.next_reg()
-                            s.gep_struct_open(field_ptr, st.name)
-                            format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx as i64}\n")
-                            # Convert pointer to i64
-                            return Some(field_ptr)
-                        else
-                            # Ptr/ref - native ptr load (task #73 migration)
-                            let loaded_ptr: i32 = emit_load_levels(s, local.reg, local_struct_levels(local))
-                            let field_ptr: i32 = s.next_reg()
-                            s.gep_struct_open(field_ptr, st.name)
-                            format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}\n")
-                            # Convert pointer to i64
-                            return Some(field_ptr)
+                    match find_field_index(st, op.ident)
+                        Some(field_idx) =>
+                            if lv_var_type(local) == TypeKind.Struct
+                                # Direct struct - GEP from local.reg directly
+                                let field_ptr: i32 = s.next_reg()
+                                s.gep_struct_open(field_ptr, st.name)
+                                format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx as i64}\n")
+                                # Convert pointer to i64
+                                return Some(field_ptr)
+                            else
+                                # Ptr/ref - native ptr load (task #73 migration)
+                                let loaded_ptr: i32 = emit_load_levels(s, local.reg, local_struct_levels(local))
+                                let field_ptr: i32 = s.next_reg()
+                                s.gep_struct_open(field_ptr, st.name)
+                                format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}\n")
+                                # Convert pointer to i64
+                                return Some(field_ptr)
+                        None => pass
     None
 
 
@@ -1524,10 +1532,11 @@ fn emit_unary_addr(s: @&EmitterState, e: *Expr) -> i32
     if const_scalar_addr_refused(s, e)
         return 0
     let lend_from: i32 = own_temp_mark(s)
-    let addr_ptr: i32 = emit_place_addr(s, e.operand).unwrap_or(-1)
+    let addr_ptr: Option<i32> = emit_place_addr(s, e.operand)
     own_lend_temps(s, e.operand, lend_from)
-    if addr_ptr >= 0
-        return addr_ptr
+    match addr_ptr
+        Some(ptr) => return ptr
+        None => pass
     s.emit_ir_error_sv(e.span, "cannot take address")
     return 0
 
@@ -1537,10 +1546,11 @@ fn emit_unary_addr_mut(s: @&EmitterState, e: *Expr) -> i32
     if const_scalar_addr_refused(s, e)   # LARB R48: `@&N`
         return 0
     let lend_mut_from: i32 = own_temp_mark(s)
-    let addr_mut_ptr: i32 = emit_place_addr(s, e.operand).unwrap_or(-1)
+    let addr_mut_ptr: Option<i32> = emit_place_addr(s, e.operand)
     own_lend_temps(s, e.operand, lend_mut_from)
-    if addr_mut_ptr >= 0
-        return addr_mut_ptr
+    match addr_mut_ptr
+        Some(ptr) => return ptr
+        None => pass
     s.emit_ir_error_sv(e.span, "cannot take mutable address")
     return 0
 
@@ -1821,7 +1831,7 @@ fn ovf_shift_guard(s: @&EmitterState, e: *Expr, count: i32) -> bool
     true
 
 # emit_expr_binary's integer step: the result register of a checked `+ - *`
-# (0 if refused), 0 for a refused `/ % << >>`, else -1: the caller emits the
+# (0 if refused), 0 for a refused `/ % << >>`, else None: the caller emits the
 # operation itself, after any guard this emitted.
 fn arith_trap_guard(s: @&EmitterState, e: *Expr, left: i32, right: i32) -> Option<i32>
     match e.op
