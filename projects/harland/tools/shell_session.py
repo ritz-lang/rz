@@ -200,6 +200,33 @@ def _os_release_names_the_kernel(ls: list[str]) -> bool:
             and f"BUILD_ID={b}" in got)
 
 
+# /sys/proc/table's columns up to the name, which follows `forwards`. The
+# cmdline after it may be empty, and the console's lines lose a trailing tab.
+PROC_TABLE_NAMED = 11
+PROC_TABLE_FORWARDS = 9
+_INIT_FORWARDS: list[int] = []
+
+
+def _init_forwards(ls: list[str]) -> bool:
+    got = _listing(ls)
+    if len(got) != 1 or not got[0].isdecimal():
+        return False
+    _INIT_FORWARDS[:] = [int(got[0])]
+    return True
+
+
+def _table_has_forwards(ls: list[str]) -> bool:
+    """Each row reaches its name, init's `forwards` is what its own file
+    read (it is parked in wait), and some process has forwarded a call."""
+    rows = [line.split("\t") for line in ls if re.match(r"\d+\t", line)]
+    if not rows or any(len(row) < PROC_TABLE_NAMED for row in rows):
+        return False
+    counts = {row[0]: row[PROC_TABLE_FORWARDS] for row in rows}
+    return (all(n.isdecimal() for n in counts.values())
+            and [counts.get("1")] == [str(n) for n in _INIT_FORWARDS]
+            and any(int(n) > 0 for n in counts.values()))
+
+
 VERSION_SESSION = [
     ("cat /sys/boot/version", "the kernel is stamped with the image's version and commit",
      _kernel_version),
@@ -285,6 +312,9 @@ SESSION = [
     # value, ls lists the live PCI devices, ps lists the live processes.
     ("cat /sys/proc/1/name", "cat reads init's name from /sys",
      lambda ls: _listing(ls) == ["init"]),
+    ("cat /sys/proc/1/forwards", "init's count of forwarded syscalls", _init_forwards),
+    ("cat /sys/proc/table", "the process table has each process's forwarded syscalls",
+     _table_has_forwards),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
     # The services' svcd beside mode=shell writes to its log, through

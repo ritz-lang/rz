@@ -1376,8 +1376,8 @@ stage_doom() {
 }
 
 # dash from the terminal: its process table, read across two refreshes,
-# has one state word in each STATE cell, well-formed CPU, MEM, I/O and NET
-# cells under their headings and every command readable from the COMMAND
+# has one state word in each STATE cell, well-formed CPU, MEM, I/O, NET and
+# (in a table wide enough) CALLS/s cells under their headings and every command readable from the COMMAND
 # column; /test/spin, started in the background first,
 # shows CPU above 0%, and the guest's rperf, sending to the host's, shows
 # NET (unless PRISM_DASH_NET=0); and `q` returns to the prompt. A table

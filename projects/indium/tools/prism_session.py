@@ -458,11 +458,11 @@ DASH_HOLD_S = 2.0
 # lib/console.ritz job_user). Between STATE and COMMAND sit
 # the measured columns (dash lib/proc_usage.ritz UsageColumn),
 # each right-aligned in its width and one space; a narrow table drops them
-# from the last, so the heading holds a prefix of the four.
+# from the last, so the heading holds a prefix of the five.
 DASH_HEADING = re.compile(
     r"^ *PID USER +STATE +"
     r"(?:(?P<cpu>CPU) +(?:(?P<mem>MEM GB) +(?:(?P<io>I/O GB/s) +"
-    r"(?:(?P<net>NET GB/s) +)?)?)?)?"
+    r"(?:(?P<net>NET GB/s) +(?:(?P<calls>CALLS/s) +)?)?)?)?)?"
     r"COMMAND"
 )
 DASH_STATES = ("RUNNING", "BLOCKED", "ZOMBIE", "NEW", "FREE")
@@ -472,11 +472,14 @@ DASH_USER = re.compile(r"system|\d+")
 # A GB amount: a number, or `<.01` for a non-zero amount under a hundredth.
 DASH_GB = r"(?:\d+(?:\.\d+)?|<\.01)"
 DASH_PAIR = rf"(?:{DASH_GB}|-)/(?:{DASH_GB}|-)|-"
+# Calls per second in at most three characters, and the forwarded share.
+DASH_CALLS = r"(?:\d{1,3}|\d{1,2}[KM]|\.\dM)/(?:100%|\d{1,2}%|-)|-"
 DASH_COLUMNS = (
     ("cpu", "CPU", 4, re.compile(r"(?:\d+%|-)"), "a whole percent or -"),
     ("mem", "MEM GB", 6, re.compile(rf"(?:{DASH_GB}|-)"), "GB or -"),
     ("io", "I/O GB/s", 9, re.compile(DASH_PAIR), "read/write GB/s or -"),
     ("net", "NET GB/s", 9, re.compile(DASH_PAIR), "rx/tx GB/s or -"),
+    ("calls", "CALLS/s", 8, re.compile(DASH_CALLS), "calls a second/forwarded share or -"),
 )
 # The dash stage's busy process: started in the background before dash,
 # its row must show CPU above 0% within DASH_USAGE_WAIT_S of the first
@@ -2651,10 +2654,12 @@ def rperf_host_server(rperf: str) -> tuple[subprocess.Popen, int] | None:
 
 
 def dash_use_shown(column: str, cell: str) -> bool:
-    """A measured cell that reads above zero: CPU over 0%, a pair with
-    either side over 0.00."""
+    """A measured cell that reads above zero: CPU over 0%, any calls a
+    second, a pair with either side over 0.00."""
     if column == "CPU":
         return cell != "-" and int(cell[:-1]) > 0
+    if column == "CALLS/s":
+        return cell.split("/")[0] not in ("-", "0")
     return any(side == "<.01" or (side not in ("", "-") and float(side) > 0)
                for side in cell.split("/"))
 

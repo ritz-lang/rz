@@ -20,6 +20,7 @@ fn all_at(pid: i64, n: i64) -> ProcCounters
         net_rx: Some(n),
         net_tx: Some(n),
         syscalls: Some(n),
+        forwards: Some(n),
     }
 
 fn one(c: ProcCounters) -> Vec<ProcCounters>
@@ -58,10 +59,12 @@ fn test_first_frame_has_no_rates() -> i32
     assert u.net_rx_rate.is_none(), "net rx"
     assert u.net_tx_rate.is_none(), "net tx"
     assert is(u.mem_bytes, 5000000000), "memory is the reading itself"
-    assert is(u.syscalls, 5000000000), "syscalls are the reading itself"
+    assert u.syscall_rate.is_none(), "syscalls"
+    assert u.forwarded_milli.is_none(), "forwarded share"
     assert cell_is(percent_cell(u.cpu_milli), "-"), "cpu cell"
     assert cell_is(pair_cell(u.io_read_rate, u.io_write_rate), "-"), "io cell"
     assert cell_is(gb_cell(u.mem_bytes), "5.00"), "mem cell"
+    assert cell_is(calls_cell(u.syscall_rate, u.forwarded_milli), "-"), "calls cell"
     0
 
 # CPU is the process's ns over the wall time of every CPU: one CPU busy all
@@ -155,4 +158,79 @@ fn test_gb_cell_fits_four_characters() -> i32
 fn test_pair_cell_is_two_rates() -> i32
     assert cell_is(pair_cell(Some(1500000000), Some(20000000)), "1.50/0.02"), "read/write"
     assert cell_is(pair_cell(None, None), "-"), "neither"
+    0
+
+# A process that had made `calls` syscalls, `forwards` of them forwarded.
+fn calls_at(pid: i64, calls: i64, forwards: i64) -> ProcCounters
+    var c = all_at(pid, 0)
+    c.syscalls = Some(calls)
+    c.forwards = Some(forwards)
+    c
+
+# Calls are a rate over the interval, however many came before it, and the
+# share is of the interval's calls, not of the lifetime's.
+[[test]]
+fn test_syscalls_are_a_rate_and_a_forwarded_share() -> i32
+    let half = Interval { ms: 500, cpus: 1 }
+    let prev = one(calls_at(7, 1000000, 900000))
+    let u = usage_since(@prev, @calls_at(7, 1000200, 900050), half)
+    assert is(u.syscall_rate, 400), "200 calls in half a second"
+    assert is(u.forwarded_milli, 250), "50 of the 200"
+    let local = usage_since(@prev, @calls_at(7, 1000200, 900000), half)
+    assert is(local.forwarded_milli, 0), "none forwarded is 0, not '-'"
+    0
+
+# No call in the interval is a rate of 0 with no share to give.
+[[test]]
+fn test_no_calls_in_the_interval_has_no_share() -> i32
+    let prev = one(calls_at(7, 500, 20))
+    let u = usage_since(@prev, @calls_at(7, 500, 20), SECOND_TWO_CPUS)
+    assert is(u.syscall_rate, 0), "idle"
+    assert u.forwarded_milli.is_none(), "a share of nothing"
+    let looked = usage_since(@prev, @calls_at(7, 500, 23), SECOND_TWO_CPUS)
+    assert looked.forwarded_milli.is_none(), "forwards of a call counted before"
+    0
+
+# The kernel counts a call and its forwards apart, and one call can forward
+# more than once: the share stops at the whole.
+[[test]]
+fn test_forwarded_share_is_at_most_the_whole() -> i32
+    let prev = one(calls_at(7, 500, 20))
+    let u = usage_since(@prev, @calls_at(7, 510, 35), SECOND_TWO_CPUS)
+    assert is(u.forwarded_milli, 1000), "15 forwards of 10 calls"
+    0
+
+# A counter that went back or cannot be read takes only what it feeds.
+[[test]]
+fn test_syscall_counter_that_went_back_or_is_missing() -> i32
+    let prev = one(calls_at(7, 500, 20))
+    let reused = usage_since(@prev, @calls_at(7, 3, 21), SECOND_TWO_CPUS)
+    assert reused.syscall_rate.is_none(), "calls went back"
+    assert reused.forwarded_milli.is_none(), "no share without calls"
+    let odd = usage_since(@prev, @calls_at(7, 600, 19), SECOND_TWO_CPUS)
+    assert is(odd.syscall_rate, 100), "calls still moved"
+    assert odd.forwarded_milli.is_none(), "forwards went back"
+    var blind = calls_at(7, 600, 0)
+    blind.forwards = None
+    assert usage_since(@prev, @blind, SECOND_TWO_CPUS).forwarded_milli.is_none(), "unreadable"
+    let stopped = usage_since(@prev, @calls_at(7, 600, 30), Interval { ms: 0, cpus: 2 })
+    assert stopped.syscall_rate.is_none(), "no time"
+    assert stopped.forwarded_milli.is_none(), "no time, no share"
+    0
+
+# Calls take at most three characters, rounded down, so the cell with its
+# share fits the column.
+[[test]]
+fn test_calls_cell_fits_its_column() -> i32
+    assert cell_is(calls_cell(Some(0), None), "0/-"), "idle"
+    assert cell_is(calls_cell(Some(38), Some(120)), "38/12%"), "calls and share"
+    assert cell_is(calls_cell(Some(999), Some(1000)), "999/100%"), "the widest plain count"
+    assert cell_is(calls_cell(Some(1000), Some(0)), "1K/0%"), "thousands"
+    assert cell_is(calls_cell(Some(99999), Some(0)), "99K/0%"), "the most thousands"
+    assert cell_is(calls_cell(Some(100000), Some(0)), ".1M/0%"), "tenths of a million"
+    assert cell_is(calls_cell(Some(999999), Some(1000)), ".9M/100%"), "just under a million"
+    assert cell_is(calls_cell(Some(1000000), Some(0)), "1M/0%"), "millions"
+    assert cell_is(calls_cell(Some(9223372036854775807), Some(0)), "99M/0%"), "the most it shows"
+    assert cell_is(calls_cell(None, None), "-"), "no reading"
+    assert UsageColumn.Calls.width() >= "999/100%".len, "the widest cell fits"
     0

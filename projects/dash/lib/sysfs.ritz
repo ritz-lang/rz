@@ -21,8 +21,8 @@ pub const SYSFS_ROOT: StrView = "/sys"
 # `<root>/cpu/table`'s columns: cpu, apic_id, started, busy_ns, idle_ns.
 const CPU_COLUMNS: i64 = 5
 # `<root>/proc/table`'s columns: pid, ppid, job, state, cpu_ns, mem_bytes,
-# io_read_bytes, io_write_bytes, syscalls, name, cmdline.
-const PROC_COLUMNS: i64 = 11
+# io_read_bytes, io_write_bytes, syscalls, forwards, name, cmdline.
+const PROC_COLUMNS: i64 = 12
 
 # One CPU's counters from one line of `<root>/cpu/table`.
 pub struct CpuSample
@@ -50,12 +50,34 @@ impl Reading
     # The tree under `root` now; its `net` directory is netd's.
     pub fn of(root: StrView) -> Reading
         var reading = Reading {
-            cpus: read_cpu_samples(root),
+            cpus: vec_new<CpuSample>(),
             procs: vec_new<ProcCounters>(),
             texts: vec_new<ProcText>(),
         }
-        read_proc_table(root, @&reading)
+        reading.refill(root)
         reading
+
+    # The tree under `root` now, in place of what this reading held. It keeps
+    # its storage: a table past 2 KiB is otherwise a map and an unmap each
+    # refresh.
+    pub fn refill(self: @&Reading, root: StrView)
+        self.cpus.clear()
+        self.procs.clear()
+        self.texts.clear()
+        read_cpu_samples(root, @&self.cpus)
+        read_proc_table(root, self)
+
+    # Trade contents and storage with `other`.
+    pub fn swap(self: @&Reading, other: @&Reading)
+        let cpus = self.cpus.take()
+        self.cpus = other.cpus.take()
+        other.cpus = cpus
+        let procs = self.procs.take()
+        self.procs = other.procs.take()
+        other.procs = procs
+        let texts = self.texts.take()
+        self.texts = other.texts.take()
+        other.texts = texts
 
 # `<root>/<path>`'s text, or empty when it cannot be read.
 fn root_text(root: StrView, path: StrView) -> String
@@ -98,17 +120,15 @@ pub fn parse_cpu_line(line: StrView) -> Option<CpuSample>
         times: CpuTimes.busy_idle(file_number(cells[3]), file_number(cells[4])),
     })
 
-# `<root>/cpu/table` as one read found it, by index; a line that is not a
+# Each CPU's line of `<root>/cpu/table` onto `out`; a line that is not a
 # CPU's is skipped.
-fn read_cpu_samples(root: StrView) -> Vec<CpuSample>
-    var out: Vec<CpuSample> = vec_new<CpuSample>()
+fn read_cpu_samples(root: StrView, out: @&Vec<CpuSample>)
     let text = root_text(root, "cpu/table")
     var rest = text.as_view()
     while rest.len > 0
         match parse_cpu_line(take_line(@&rest))
             Some(cpu) => out.push(cpu)
             None => pass
-    out
 
 # One process's line of `<root>/proc/table`.
 pub struct ProcLine
@@ -131,19 +151,20 @@ pub fn parse_proc_line(line: StrView) -> Option<ProcLine>
             net_rx: None,
             net_tx: None,
             syscalls: counter_value(cells[8]),
+            forwards: counter_value(cells[9]),
         },
         text: ProcText {
             pid: pid,
             job: String.from(cells[2]),
             state: String.from(cells[3]),
-            name: String.from(cells[9]),
-            cmdline: String.from(cells[10].trim()),
+            name: String.from(cells[10]),
+            cmdline: String.from(cells[11].trim()),
         },
     })
 
 # Each process's counters and text now into `reading`: `<root>/proc/table`
-# for CPU, memory, file bytes and syscalls, netd's `<root>/net/procs` for
-# network bytes (unknown without netd).
+# for CPU, memory, file bytes, syscalls and forwards, netd's
+# `<root>/net/procs` for network bytes (unknown without netd).
 fn read_proc_table(root: StrView, reading: @&Reading)
     let net_root = path_join(root, "net")
     let net = read_net_procs(net_root.as_view())

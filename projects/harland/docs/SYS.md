@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | table, then one directory per live process, named by pid |
-| `/sys/proc/table` | File | ProcTable | one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space |
+| `/sys/proc/table` | File | ProcTable | one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, forwards, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space |
 | `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
@@ -209,8 +209,10 @@ shows which syscalls a workload sends to the BSP. The numbers are
 
 `/sys/proc/<pid>/syscalls` counts every syscall that process has made
 since it started, in the process table, apart from the per-process event
-ring ([TRACING.md](TRACING.md)), so it includes calls the ring dropped. dash's SYSCALLS column reads this file. It is
+ring ([TRACING.md](TRACING.md)), so it includes calls the ring dropped. It is
 not the capability-gated event ring, and it is not a forwarding counter.
+`/sys/proc/table` holds the same total and the process's `forwards` beside
+it; dash's CALLS/s column is the difference between two reads of that table.
 
 ## The driver a PCI device is bound to
 

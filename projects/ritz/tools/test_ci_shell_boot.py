@@ -202,6 +202,9 @@ REPLIES = {
                            'VERSION="1.0.0-dev+0123456789ab"\nBUILD_ID=0123456789ab\n',
     # /sys, the kernel's read-only view.
     "cat /sys/proc/1/name": "init\n",
+    "cat /sys/proc/1/forwards": "3\n",
+    "cat /sys/proc/table": ("1\t0\t1\tBLOCKED\t900\t-\t272\t0\t62\t3\tinit\t\n"
+                            "2\t1\t1\tRUNNING\t800\t4096\t0\t0\t90\t40\trzsh\t/bin/rzsh\n"),
     "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
     "cat /run/svcd.log": "[svcd] supervising 1 service(s)\n[svcd] started netd pid 4 job 3 from /bin/netd\n",
     "ls -1 /sys/pci": "0000:00:03.0\n0000:00:04.0\n",
@@ -596,6 +599,19 @@ def test_a_linker_line_in_a_guest_build_that_succeeds_fails(tree):
     assert r.returncode == 1, r.stdout + r.stderr
     fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
     assert len(fails) == 1 and "`rz build hello`" in fails[0], fails
+
+
+@pytest.mark.integration
+def test_a_process_table_whose_forwards_are_another_count_fails(tree):
+    """The table's tenth column must be what init's own forwards file reads:
+    here it holds the syscall total."""
+    table = REPLIES["cat /sys/proc/table"]
+    wrong = table.replace("\t62\t3\t", "\t62\t62\t")
+    assert wrong != table
+    r = _run(tree, replies={**REPLIES, "cat /sys/proc/table": wrong})
+    assert r.returncode == 1, r.stdout + r.stderr
+    fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
+    assert len(fails) == 1 and "`cat /sys/proc/table`" in fails[0], fails
 
 
 @pytest.mark.integration
