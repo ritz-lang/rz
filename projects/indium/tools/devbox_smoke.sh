@@ -246,6 +246,12 @@ def made(path):
     return lambda ls: any("  ✓ " in line and path in line for line in nonempty(ls))
 
 
+def clean_build(ls):
+    """No failed step, and no line from rld, which prints only what is wrong
+    with a link, even one that exits 0."""
+    return not any("Error:" in line or "  ✗" in line or "rld:" in line for line in ls)
+
+
 def built(package, *outputs, steps=()):
     """rz build's host-shaped stream: the 📦 line, each 🔨 step named, a ✓
     line per output and the ⏱ summary."""
@@ -254,7 +260,8 @@ def built(package, *outputs, steps=()):
                 and all(contains(f"  🔨 {step}")(ls) for step in steps)
                 and all(made(out)(ls) for out in outputs)
                 and contains(f"⏱ {package}: ")(ls)
-                and contains("⏱ slowest: ")(ls))
+                and contains("⏱ slowest: ")(ls)
+                and clean_build(ls))
     return check
 
 
@@ -320,7 +327,7 @@ DEVBOX_SESSION = [
      and any(line.startswith("hello") for line in ls)),
     ("rz build hello", "the guest builds the fixture's hello package",
      lambda ls: made("projects/hello/build/debug/hello")(ls)
-     and not any("Error:" in line or "  ✗" in line for line in ls)),
+     and clean_build(ls)),
     ("echo $?", "the guest build exits 0", only("0")),
     ("rz run hello", "the guest runs the program it built",
      contains("Hello, world!")),
@@ -332,7 +339,7 @@ DEVBOX_SESSION = [
     ("rz build --target-os harland", "the guest builds every Harland [[bin]] of prism",
      lambda ls: contains_all(f"⏭ prism skipped: {HOST_BIN}", f"⏭ prism_vk skipped: {HOST_BIN}",
                              f"⏱ prism: {prism_harland_bins} targets, ")(ls)
-     and not any("Error:" in line or "  ✗" in line for line in ls)),
+     and clean_build(ls)),
     ("echo $?", "the prism build exits 0", only("0")),
     ("rz build --target-os harland --bin prism_vk", "a host [[bin]] is refused by name",
      contains(f"Error: prism: [[bin]] prism_vk has {HOST_BIN}")),
@@ -352,7 +359,7 @@ DEVBOX_SESSION = [
     ("echo $?", "rllvm exits 0", only("0")),
     ("rld --pie --no-dynamic-linker -T /lib/linker_pie.ld -o /tmp/hello "
      "/lib/ritz_start.o /tmp/hello.o", "rld links it against the image's shim",
-     lambda ls: not any("error" in line.lower() for line in ls)),
+     lambda ls: not any("error" in line.lower() or "rld:" in line for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
     # A real package: rz builds its ritz.toml [[bin]] and every
@@ -406,7 +413,7 @@ DEVBOX_SESSION = [
     ("rld --pie --no-dynamic-linker -T /lib/linker_pie.ld -o /tmp/pkg "
      f"/lib/ritz_start.o /tmp/pkg.o {WORK_TREE}/projects/ritz/ritzlib/build/debug/libritzlib.a",
      "rld resolves the program from libritzlib.a",
-     lambda ls: not any("error" in line.lower() for line in ls)),
+     lambda ls: not any("error" in line.lower() or "rld:" in line for line in ls)),
     ("echo $?", "the archive link exits 0", only("0")),
     ("/tmp/pkg", "the program linked from the archive runs",
      contains_all("package ok: 2 names, first ritz", PKG_MATH)),

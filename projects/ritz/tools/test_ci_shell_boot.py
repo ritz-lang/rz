@@ -401,7 +401,8 @@ def tree(tmp_path):
     (root / "projects/rzsh/ritz.toml").write_text(
         '[package]\nname = "rzsh"\n\n[[bin]]\nname = "rzsh"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
-    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    for name in ("accel.sh", "qemu_epoll.sh"):
+        shutil.copy(REPO / "projects/harland/tools" / name, tools / name)
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -581,6 +582,20 @@ def test_a_wrong_answer_fails(tree):
         assert f"FAIL: `{cmd}`" in sessions[cmd], f"not named among {fails}"
 
     assert_rows(check, [(cmd, (cmd,)) for cmd in REPLIES])
+
+
+@pytest.mark.integration
+def test_a_linker_line_in_a_guest_build_that_succeeds_fails(tree):
+    """rld prints `rld: ...` for what it had to guess at and still exits 0,
+    so the build's own lines are all there: only the check for one tells."""
+    build = REPLIES["rz build hello"]
+    warned = build.replace(
+        "[+10.423s]", "rld: orphan section .dynsym made by the linker\n[+10.423s]")
+    assert warned != build
+    r = _run(tree, replies={**REPLIES, "rz build hello": warned})
+    assert r.returncode == 1, r.stdout + r.stderr
+    fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
+    assert len(fails) == 1 and "`rz build hello`" in fails[0], fails
 
 
 @pytest.mark.integration

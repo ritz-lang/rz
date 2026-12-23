@@ -405,11 +405,12 @@ SESSION = [
      and any(line.startswith("beta") for line in ls)
      and any(line.startswith("hello") for line in ls)),
     # The build prints the host CLI's progress stream: a stamped
-    # `✓ <program>` line per program built, `✗` for a failed step.
+    # `✓ <program>` line per program built, `✗` for a failed step. rld is
+    # silent unless something is wrong, even when it exits 0.
     ("rz build hello", "the guest builds the hello package",
      lambda ls: any(line.endswith(")") and "✓ projects/hello/build/debug/hello (" in line
                     for line in ls)
-     and not any("Error:" in line or "✗" in line for line in ls)),
+     and not any("Error:" in line or "✗" in line or "rld:" in line for line in ls)),
     ("echo $?", "the guest build exits 0",
      lambda ls: "0" in ls),
     ("rz run hello", "the guest runs the program it built",
