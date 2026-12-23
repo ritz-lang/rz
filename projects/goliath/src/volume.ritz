@@ -533,6 +533,12 @@ impl Holds for OpenFiles
 fn names_key() -> SipNames
     SipNames { k0: NAMES_K0, k1: NAMES_K1 }
 
+# What a dataset's intent log holds past the dataset's last commit.
+pub enum LogRemains
+    Nothing
+    Changes                     # synced changes, every block of them whole
+    Damaged                     # a block no copy holds whole: what it held is unknown
+
 # What a volume holds of one dataset.
 struct DatasetState
     id: u64
@@ -581,6 +587,7 @@ pub struct Volume<D, A>
     at: i64                     # the dataset operations go to: an index of `sets`, and `g`'s choice
     logged: bool                # changes run through each `log`; without it, straight to `g`
     dying: bool                 # a snapshot may be left to destroy
+    frozen: bool                # only read: nothing is replayed, reaped or finished (`open_frozen`)
     pool_id: [16]u8
 
 # A change to a dataset's share items (share.ritz), made durable at once:
@@ -719,6 +726,26 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             None => pass
         Volume.assemble(groups, now, IntentLog.detached(), false, 0, [0; 16])
 
+    # The volume over `g`, the groups of pool `pool_id`, only to read what
+    # their state holds: every change is refused, each dataset is as its last
+    # commit left it (`log_tail` tells what its log holds past that), and a
+    # node that does not read costs the paths under it, not the open. A
+    # keyed tree opens locked; `load_key` writes nothing and its salt is not
+    # used.
+    pub fn open_frozen(g: Groups<D, A>, pool_id: [16]u8) -> Result<Volume<D, A>, VolumeError>
+        var groups: Groups<D, A> = g
+        groups.refuse_writes()
+        let keyed: bool = stored_record(@&groups)?.is_some()
+        if keyed
+            lock_dataset(@&groups)?
+        let system: DatasetState = if keyed
+            DatasetState.locked(SYSTEM_DATASET, false)
+        else
+            DatasetState.new(SYSTEM_DATASET, IntentLog.detached(), 0)
+        var v: Volume<D, A> = Volume.blank(groups, system, false, pool_id)
+        v.frozen = true
+        Ok(v)
+
     fn blank(
         g: Groups<D, A>,
         system: DatasetState,
@@ -735,6 +762,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             at: 0,
             logged: logged,
             dying: true,
+            frozen: false,
             pool_id: pool_id,
         }
 
@@ -995,6 +1023,11 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             None => return Ok(None)
         self.hold_dataset(id, name)?
         Ok(Some(id))
+
+    # The name of every dataset beside the system one, held here or not.
+    pub fn dataset_names(self: @&Volume<D, A>) -> Result<Vec<Vec<u8>>, VolumeError>
+        self.root_ready()?
+        via_txg<Vec<Vec<u8>>>(self.g.dataset_names(SYSTEM_DATASET))
 
     # Make the dataset `name` beside the system dataset, under `key`, loaded
     # with `salt` from the system's random source, and select it: empty but
@@ -1355,6 +1388,17 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 Ok(walk.reach(@head))
             None => Ok(vec_new<Laddr>())
 
+    # What the selected dataset's log holds past its last commit, for a
+    # volume that does not replay it. Read without the dataset's key.
+    pub fn log_tail(self: @&Volume<D, A>) -> Result<LogRemains, VolumeError>
+        let head: LogHead = match self.log_head()?
+            Some(h) => h
+            None => return Ok(LogRemains.Nothing)
+        let walk: LogWalk = log_walk<D>(self.g.device(), @self.pool_id, @head)
+        if walk.damaged().is_some()
+            return Ok(LogRemains.Damaged)
+        Ok(if walk.holds_blocks() then LogRemains.Changes else LogRemains.Nothing)
+
     # The selected dataset's committed log head.
     fn log_head(self: @&Volume<D, A>) -> Result<Option<LogHead>, VolumeError>
         let key: [17]u8 = log_head_key()
@@ -1698,6 +1742,8 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                     self.sets[self.at].replayed = replay.applied
                     self.sets[self.at].replay_due = false
                 Err(why) => return Err(log_error(why))
+        if self.frozen
+            return Ok(())
         self.scan()?
         self.settle()?
         if self.g.is_read_only()
@@ -1895,9 +1941,13 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
 
     # Wipe the selected dataset's key, what it derived and what was read
     # under it, with every change no commit took: the groups refuse
-    # everything from here.
+    # everything from here, but for a frozen volume's, which hold no change
+    # and go on reading the other datasets.
     fn drop_key(self: @&Volume<D, A>)
         self.close_views()
+        if self.frozen and lock_dataset(@&self.g).is_ok()
+            self.sets[self.at].key = KeyState.Locked
+            return
         self.g.abandon()
         self.g.load_keys(None)
         self.sets[self.at].log.wipe()

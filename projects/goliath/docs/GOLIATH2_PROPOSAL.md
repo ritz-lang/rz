@@ -864,6 +864,13 @@ so each lookup is a random read of an index that outgrows memory.
 - **Salvage** is the offline tool for a pool that will not mount: mount an
   earlier uberblock or a snapshot read-only; and, because a hash names
   its block, rebuild lost Places by scanning for blocks that match.
+  An export takes each dataset at its last commit. A user's home is a
+  dataset under its own key (6.16): given that key it is exported below
+  `home/NAME`, in place of the empty directory the system dataset keeps
+  there and never through anything else; without it the home is named.
+  An intent log is not replayed, since that would write. What an export
+  leaves out (a locked home, a path no copy holds, a log that holds more
+  than the last commit or is damaged) is named and makes its exit status 1.
 
 ### 6.13 Caches
 

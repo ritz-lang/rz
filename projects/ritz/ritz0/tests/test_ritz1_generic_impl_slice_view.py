@@ -115,7 +115,47 @@ pub fn main(args: Span<StrView>) -> i32
         None => 99
 """
 
+# `self.g`'s type, `Groups<D, A>` at Volume's own arguments, comes from the
+# template: nothing else spells this instance of Volume, whose first argument
+# is itself generic. The parameters swap places between the two structs.
+TWO_PARAMETER_FIELD_RECEIVER = """
+import ritzlib.gvec { Vec, vec_new }
+
+struct Dev<T>
+    t: T
+
+struct Groups<A, D>
+    a: A
+    d: D
+
+impl<A, D> Groups<A, D>
+    fn first(self: @&Groups<A, D>, key: [u8]) -> i64
+        key[0] = 9
+        key.len
+
+struct Volume<D, A>
+    g: Groups<A, D>
+
+impl<D, A> Volume<D, A>
+    fn sum(self: @&Volume<D, A>) -> i64
+        var from: Vec<u8> = vec_new<u8>()
+        from.push(7)
+        from.push(8)
+        self.g.first(from[0..2]) + from[0] as i64
+
+fn below<D, A>(v: @&Volume<D, A>) -> i64
+    v.sum()
+
+fn run<T>(t: T) -> i64
+    var v: Volume<Dev<T>, i32> = Volume { g: Groups { a: 1, d: Dev { t: t } } }
+    below(@&v)
+
+pub fn main(args: Span<StrView>) -> i32
+    run<i64>(3) as i32
+"""
+
 CASES = {
+    "two_parameter_field_receiver": (TWO_PARAMETER_FIELD_RECEIVER, 11),
     "some_slice_into_option_span": (SOME_SLICE_INTO_OPTION_SPAN, 8),
     "into_a_span_param": (INTO_A_SPAN_PARAM, 6),
     "move_only_elements": (MOVE_ONLY_ELEMENTS, 11),
