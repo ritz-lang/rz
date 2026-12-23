@@ -18,6 +18,10 @@
 # (broker/lock): `serve` reports it, and the account's personal phrase is
 # kept here for the lock's prompt. The session also asks here for its apps'
 # elevation endpoints, which its `SessionElevation` makes and serves.
+#
+# Each process connected here is lent the session's line (broker/line) before
+# it hears of its connection. What it starts inherits the line, and asks on it
+# for a connection of its own.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -32,6 +36,7 @@ import ritzlib.strview { StrView }
 import lib.seat { NewSession }
 import broker.elevation { SeatHandles, SessionElevation, SessionOwner }
 import broker.io { ProcessIo }
+import broker.line { SessionLine, in_session }
 import broker.route { DisplayPeer, Wired }
 import protocol.grant { ElevateLineRequest, GrantMessage, GrantRequest, MSG_GRANT, read_grant }
 
@@ -53,6 +58,7 @@ pub struct SessionGrants
     line: CapHandle             # prism-session's end of the grant line
     phrase: Option<String>      # the account's personal phrase
     connections: Vec<SessionConnection>
+    below: SessionLine          # what the processes below those ask on
     elevation: SessionElevation
 
 impl SessionGrants
@@ -63,6 +69,7 @@ impl SessionGrants
                  prompts: ProcessIo) -> Result<SessionGrants, Errno>
         let job_handle: CapHandle = CapHandle.from_packed(session.job_handle)
         job_handle.grant(handles.display.pid, JOB_RIGHT_GRANT)?
+        let below: SessionLine = SessionLine.open()?
         let owner = SessionOwner {
             job: session.job, uid: session.uid, home: string_from(session.home),
         }
@@ -72,6 +79,7 @@ impl SessionGrants
             line: CapHandle.from_packed(session.line),
             phrase: owned(session.phrase),
             connections: vec_new<SessionConnection>(),
+            below: below,
             elevation: SessionElevation.new(owner, session.phrase, handles, prompts),
         })
 
@@ -89,9 +97,10 @@ impl SessionGrants
             Some(p) => Some(p.as_view())
             None => None
 
-    # Answer what the session has asked, up to GRANT_BATCH requests. True
-    # when it asked to be locked.
+    # Answer what the session, up to GRANT_BATCH requests, and the processes
+    # on its line have asked. True when the session asked to be locked.
     pub fn serve(self: @&SessionGrants, display: @DisplayPeer, io: @&ProcessIo) -> bool
+        self.below.serve(self.job, display, io)
         var msg: Message = Message.new(MSG_GRANT)
         var lock: bool = false
         for _ in 0..GRANT_BATCH
@@ -114,6 +123,7 @@ impl SessionGrants
     # on its job: it has ended.
     pub fn end(self: @&SessionGrants, display: @DisplayPeer, now_ms: i64)
         self.elevation.end(now_ms)
+        self.below.end(display)
         while self.connections.len() > 0
             let c: SessionConnection = self.connections[0]
             let _ = display.unwire(c.id, @c.wired.pair)
@@ -133,15 +143,18 @@ impl SessionGrants
         self.answer(answer)
 
     # The connection for `request`, when its client is in the session's job:
-    # where the client's end landed. Err(Perm) for a pid outside the job.
+    # where the client's end landed. Err(Perm) for a pid outside the job. A
+    # client that could not be lent the line keeps its own connection; what
+    # it starts gets none.
     fn make(self: @&SessionGrants, display: @DisplayPeer, io: @&ProcessIo,
             request: GrantRequest) -> Result<CapHandle, Errno>
-        let in_job: u64 = job_of(request.client as i32)?
-        if in_job != self.job
-            return Err(Errno.Perm)
+        in_session(job_of(request.client as i32), self.job)?
         let id: u32 = io.take_connection_id()
         let wired: Wired = display.wire(id, request.client, request.fullscreen, request.wm)?
         self.connections.push(SessionConnection { request: request.id, id: id, wired: wired })
+        match self.below.lend(request.client)
+            Ok(_) => pass
+            Err(e) => print("prism-session: pid {request.client} got no session line: {e.name()}\n")
         Ok(wired.client_end)
 
     # Make the elevation endpoint `request` asks for and answer it.
@@ -160,9 +173,7 @@ impl SessionGrants
     fn make_elevation(self: @&SessionGrants,
                       request: ElevateLineRequest) -> Result<CapHandle, Errno>
         let client: i32 = request.client as i32
-        let in_job: u64 = job_of(client)?
-        if in_job != self.job
-            return Err(Errno.Perm)
+        in_session(job_of(client), self.job)?
         if not self.has_connection(request.id)
             return Err(Errno.NoEnt)
         self.elevation.open_line(request.id, client, request.app)

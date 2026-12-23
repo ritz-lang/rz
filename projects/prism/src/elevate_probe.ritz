@@ -5,6 +5,8 @@
 #     elevate-probe lease         wait for the POWER it holds to be revoked under it
 #     elevate-probe poweroff      power the machine off, or say why the kernel refused
 #     elevate-probe display       ask on the terminal's elevation endpoint for a DISPLAY
+#     elevate-probe outside PROG  start PROG with the filesystem alone, as nothing of the session's
+#     elevate-probe forge         plant a channel of its own as a session line, and say what came of it
 #     elevate-probe               attack the trusted prompt it raises
 #
 # With no argument it is a session app whose registry entry may elevate to
@@ -14,12 +16,17 @@
 # keeps the surface up until a key arrives, so the gate can see that the
 # same surface does cover the screen when no prompt is over it.
 
-import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_TYPE_POWER, CapHandle, seed_of_type }
+import ritzlib.cap {
+    CAP_RIGHT_EXECUTE, CAP_RIGHT_INHERIT, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_TYPE_NAMESPACE,
+    CAP_TYPE_POWER, CapHandle, ChannelPair, SPAWN_SEEDS_MAX, channel_create, seed_of_type,
+    seeded_handle,
+}
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.ipc { Message, recv, send }
 import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
 import ritzlib.os.power { poweroff }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -71,6 +78,8 @@ pub fn main(args: Span<StrView>) -> i32
             print("elevate-probe: poweroff refused: {why.name()}\n")
             EXIT_FAILED
         "display" => ask_for_display()
+        "forge" => forge_line()
+        "outside" => if args.len == 3 then run_outside(args[2]) else EXIT_USAGE
         _ => EXIT_USAGE
 
 fn report_power(who: StrView)
@@ -90,6 +99,51 @@ fn report_and_spawn() -> i32
 fn run_child() -> Result<i32, Errno>
     let argv: []StrView = [PROGRAM, "child"]
     var cmd: Command = command(PROGRAM, @argv)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# Grant a channel of this process's own into its job, to be inherited as the
+# session's line is.
+fn forge_line() -> i32
+    match forged_rights()
+        Ok(rights) =>
+            if (rights & CAP_RIGHT_INHERIT) != 0
+                print("elevate-probe: planted a session line\n")
+                return EXIT_FAILED
+            print("elevate-probe: the kernel kept the line the session's\n")
+            EXIT_OK
+        Err(e) =>
+            print("elevate-probe: cannot grant a channel: {e.name()}\n")
+            EXIT_FAILED
+
+# The rights a channel of this process's own is held with once granted,
+# INHERIT asked for, to a process of its job: itself.
+fn forged_rights() -> Result<u32, Errno>
+    let pair: ChannelPair = channel_create()?
+    let asked: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_INHERIT
+    let planted: CapHandle = pair.endpoint_b.grant(process_id() as u32, asked)?
+    match planted.rights()
+        Some(held) => Ok(held)
+        None => Err(Errno.BadF)
+
+# Run `program` with the filesystem and nothing else, so without the
+# session's line: its exit status.
+fn run_outside(program: StrView) -> i32
+    match spawn_bare(program)
+        Ok(status) => status
+        Err(e) =>
+            print("elevate-probe: cannot start {program}: {e.name()}\n")
+            EXIT_FAILED
+
+fn spawn_bare(program: StrView) -> Result<i32, Errno>
+    let argv: []StrView = [program]
+    var cmd: Command = command(program, @argv)
+    cmd.exact_caps()
+    # A session's view of the filesystem is one capability per mount.
+    for i in 0..SPAWN_SEEDS_MAX
+        let held: CapHandle = seeded_handle(i)
+        if held.is_type(CAP_TYPE_NAMESPACE)
+            cmd.seed_cap(@held)?
     var child: Child = cmd.spawn()?
     child.wait()
 
