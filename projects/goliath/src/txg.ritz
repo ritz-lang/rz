@@ -63,6 +63,7 @@ import goliath.dataset_item {
 }
 import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT }
 import goliath.record_cache { RecordCache }
+import goliath.open_records { OpenRecords }
 import goliath.tier { Tier }
 import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES, GANG_HEADER_BLOCKS }
 
@@ -197,6 +198,7 @@ pub enum TxgError
     NoDataset(u64)          # no dataset of this id is open here
     NoId                    # the pool's last dataset id is taken
     NameTaken               # a dataset of the pool has that name, or one hashing alike
+    RecordsOpen             # a file record is still to be written out (`records_write_out`)
 
 # Where a block of some blocks was given room: one run, or, when no free
 # run is long enough, a gang (gang.ritz) whose header is still to write.
@@ -330,6 +332,7 @@ pub struct Groups<D, A>
     poisoned: bool
     read_only: bool
     records: RecordCache    # file records already read and checked
+    open_records: OpenRecords   # file records the open group is still changing
 
 # How a file record was written: as it is, or sealed under the data key.
 pub enum Sealing
@@ -376,6 +379,7 @@ fn groups_of<D, A>(dev: D, space: A, system: DatasetTree, last: Option<Committed
         poisoned: false,
         read_only: false,
         records: RecordCache.new(),
+        open_records: OpenRecords.new(),
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -552,6 +556,10 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn records(self: @&Groups<D, A>) -> @&RecordCache
         @&self.records
 
+    # The file records the open group is still changing (open_records.ritz).
+    pub fn open_records(self: @&Groups<D, A>) -> @&OpenRecords
+        @&self.open_records
+
     # Give the device back, dropping all that no commit made durable: an
     # unmount without a sync.
     pub fn close(self: Groups<D, A>) -> D
@@ -612,7 +620,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # The blocks nothing is owed, what the tiers leave included: the free
     # blocks less what the open and quiesced groups' commits allocate (their
-    # dirty nodes, as gangs at worst, and their seals), what is promised, and
+    # dirty nodes, as gangs at worst, and their seals), what is promised,
+    # what writing the open records out takes, and
     # the seals of the HELD_STATES groups after them, whose tables come back
     # only then. Negative when more is owed than is free.
     pub fn headroom(self: @Groups<D, A>) -> i64
@@ -631,7 +640,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
                 seals += 1
             None => pass
         let owed: i64 = nodes * node_place_blocks() + seals * self.space.seal_blocks()
-        self.space.free_blocks() - owed - promised
+        self.space.free_blocks() - owed - promised - self.open_records.owed()
 
     fn dirty_nodes(self: @Groups<D, A>, i: i64, root: NodeId) -> i64
         if self.sets[i].locked then 0 else self.sets[i].tree.dirty_postorder(root).len()
@@ -1068,6 +1077,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             self.sets[i].locked = true
         self.dev.forget_kept()
         self.records.clear()
+        self.open_records.clear()
 
     # What the sealed node `edge` points at names, read from the first of its
     # copies that verifies.
@@ -1089,11 +1099,15 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # is frozen until `sync` writes it; every other dataset it changed is
     # written here, its new root in the root tree the group commits. Its
     # number is returned. A dataset that does not write poisons the groups.
+    # RecordsOpen, changing nothing, while a file record is still open: the
+    # group would close without its bytes.
     pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
         self.check_writable()?
         self.check_set(0)?
         if self.frozen.is_some()
             return Err(TxgError.Busy)
+        if self.open_records.len() > 0
+            return Err(TxgError.RecordsOpen)
         let txg: u64 = self.open_txg()
         for i in 1..self.sets.len()
             if self.set_dirty(i)
@@ -1191,6 +1205,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.sets[self.at].tree.wipe()
         self.dev.forget_kept()
         self.records.clear()
+        self.open_records.clear()
         self.sets[self.at].locked = true
         self.sets[self.at].promised = 0
 
@@ -1252,6 +1267,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         for i in 0..self.sets.len()
             if self.set_dirty(i) and self.committed_root_of(i).is_none()
                 return Err(TxgError.Unsaved)
+        self.open_records.clear()
         for i in 0..self.sets.len()
             if self.set_dirty(i)
                 let root: Edge = match self.committed_root_of(i)
