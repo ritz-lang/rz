@@ -594,9 +594,9 @@ VKGPU_TIMEOUT_S = 60.0
 # How long the rate and the shown frames are watched, the rate the
 # session's guest-tile lines must reach, and the line itself.
 VKGPU_RATE_S = 6.0
-# open #6442: Harland wakes a sleeper only on its 100 Hz tick, so the
-# session shows at most every second tick (50 fps); the first window also
-# holds the start-up frame. Raise this to 58 when wakes are precise.
+# An idle Venus host shows 57 fps, so the floor is not at 60 Hz: it leaves
+# room for host load and for the start-up frame in the first window, and
+# still fails a tile that misses every second refresh (30 fps).
 VKGPU_MIN_FPS = 45.0
 VKGPU_RATE_LINE = re.compile(
     r"prism: guest tile ([0-9.]+) fps, worst gap ([0-9.]+) ms, renderer ([0-9.]+) ms, "

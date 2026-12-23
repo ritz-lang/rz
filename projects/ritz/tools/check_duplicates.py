@@ -4,8 +4,8 @@
 A project that writes its own `hex_digit`, `is_space` or `clamp` has not found
 the ritzlib one, and every copy is one more place to fix a bug (Q6 of the
 quality census). This tool finds four kinds of copy in tracked `.ritz` files and
-pins each project's count per kind in `duplicate_pins.toml`, ceilings that may
-only fall.
+pins each project's count per kind in `duplicate_pins.toml`. A pin is the exact
+count: more is a new copy, and fewer means the pin falls with it.
 
     name-family   a top-level fn outside ritzlib that takes the name of a public
                   ritzlib fn, with the module prefix dropped (`ascii_is_digit`
@@ -20,9 +20,13 @@ only fall.
 A body is normalised by dropping comments and blank lines, collapsing
 whitespace and renaming the parameters to p0, p1, ...: two fns that differ in
 their names, comments and layout hash alike. Bodies under MIN_BODY characters
-(`return 0`) say nothing and are not compared.
+(`return 0`) say nothing and are not compared, and neither is a file whose
+header says it is generated: its generator is.
 
-    check_duplicates.py --check          every pin holds; exit 1 if not
+duplicate_exemptions.py lists the matches that are not copies to remove, each
+with its reason; an entry that matches nothing any more is reported stale.
+
+    check_duplicates.py --check          every pin is exact, no entry stale; exit 1 if not
     check_duplicates.py --report         per-project counts and pins
     check_duplicates.py FILE...          each finding in the files, as path:line: kind: text
 """
@@ -40,6 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_no_s_strings import strip_string_content
+from duplicate_exemptions import EXEMPT
 from raw_allowlist import ASM_ALLOWED, allowed
 
 REPO = Path(__file__).resolve().parents[3]
@@ -57,6 +62,10 @@ IGNORED_NAMES = {"main"}
 # `ritz_platform_*` outside ritzlib are link-time overrides of ritzlib's hosted
 # definitions (a kernel's page_map, random_key, fatal): not copies, so not name-family.
 PLATFORM_HOOK = "ritz_platform_"
+
+# The header line ritzgen writes, and how many lines down it may be.
+GENERATED = "# This is auto-generated code. Do not edit."
+GENERATED_WITHIN = 10
 
 FN_RE = re.compile(r"^(pub[ \t]+)?fn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>]*>)?[ \t]*\(([^)]*)\)")
 SYSCALL_RE = re.compile(r"(?<![\w.])syscall[0-6]\(")
@@ -168,9 +177,23 @@ def raw_findings(path: str, text: str, documented: bool = True) -> list:
             if (code := strip_string_content(line)) and (SYSCALL_RE.search(code) or ASM_RE.match(code))]
 
 
-def findings(files: dict) -> dict:
-    """{path: [(line, kind, text)]} over {path: source text}."""
-    fns = {p: top_level_fns(p, t) for p, t in files.items()}
+def generated(text: str) -> bool:
+    return GENERATED in text.split("\n", GENERATED_WITHIN)[:GENERATED_WITHIN]
+
+
+def covers(entry: str, path: str, name: str) -> bool:
+    """True when the exemption `entry` (`path:fn`, or a directory) names this fn."""
+    return path.startswith(entry) if entry.endswith("/") else entry == f"{path}:{name}"
+
+
+def findings(files: dict, exempt: dict = EXEMPT) -> dict:
+    """{path: [(line, kind, text)]} over {path: source text}, less the `exempt`
+    entries ({kind: entries})."""
+    def exempted(kind, fn):
+        return any(covers(e, fn.path, fn.name) for e in exempt.get(kind, ()))
+
+    fns = {p: [] if generated(t) and not p.startswith(LIBRARY) else top_level_fns(p, t)
+           for p, t in files.items()}
     lib = [f for p, l in fns.items() if p.startswith(LIBRARY) for f in l]
     names = families(lib)
     lib_bodies = {f.digest for f in lib if f.public and f.size >= MIN_BODY}
@@ -179,7 +202,8 @@ def findings(files: dict) -> dict:
         if p.startswith(LIBRARY):
             continue
         for f in l:
-            if f.size >= MIN_BODY and f.name not in IGNORED_NAMES and not f.name.startswith("test_"):
+            if (f.size >= MIN_BODY and f.name not in IGNORED_NAMES and not f.name.startswith("test_")
+                    and not exempted("cross-project", f)):
                 by_body.setdefault(f.digest, set()).add(project_of(p))
     out: dict = {}
     for p, l in fns.items():
@@ -189,11 +213,12 @@ def findings(files: dict) -> dict:
         for f in l:
             if f.name in IGNORED_NAMES or f.name.startswith("test_"):
                 continue
-            if f.sig in names.get(f.name, ()) and not f.name.startswith(PLATFORM_HOOK):
+            if f.sig in names.get(f.name, ()) and not f.name.startswith(PLATFORM_HOOK) \
+                    and not exempted("name-family", f):
                 found.append((f.line, "name-family", f.name))
-            if f.size >= MIN_BODY and f.digest in lib_bodies:
+            if f.size >= MIN_BODY and f.digest in lib_bodies and not exempted("body-match", f):
                 found.append((f.line, "body-match", f.name))
-            if f.size >= MIN_BODY and len(by_body.get(f.digest, ())) > 1:
+            if f.size >= MIN_BODY and len(by_body.get(f.digest, ())) > 1 and not exempted("cross-project", f):
                 found.append((f.line, "cross-project", f.name))
         found += raw_findings(p, files[p])
         if found:
@@ -206,6 +231,13 @@ def stale_allowed(files: dict) -> list:
     live = {e for p, t in files.items() for e in ASM_ALLOWED
             if (p == e or (e.endswith("/") and p.startswith(e))) and raw_findings(p, t, documented=False)}
     return sorted(set(ASM_ALLOWED) - live)
+
+
+def stale_exemptions(files: dict, exempt: dict = EXEMPT) -> list:
+    """The (kind, entry) exemptions that no finding of `files` needs."""
+    found = [(kind, p, name) for p, items in findings(files, {}).items() for _no, kind, name in items]
+    return [(kind, e) for kind in KINDS for e in exempt.get(kind, ())
+            if not any(k == kind and covers(e, p, name) for k, p, name in found)]
 
 
 def library_sources(root: Path = REPO) -> dict:
@@ -272,10 +304,10 @@ def check(have: dict, pins: dict) -> bool:
         print("check_duplicates: import the ritzlib fn (or the one other project's lib "
               "exports) instead of writing another; list them: "
               "projects/ritz/tools/check_duplicates.py <file>", file=sys.stderr)
-        return False
-    for line in slack(have, pins):
-        print(f"check_duplicates: {line} (projects/ritz/tools/duplicate_pins.toml)", file=sys.stderr)
-    return True
+    loose = slack(have, pins)
+    for line in loose:
+        print(f"check_duplicates: {line}: lower it in projects/ritz/tools/duplicate_pins.toml", file=sys.stderr)
+    return not bad and not loose
 
 
 def main(argv=None) -> int:
@@ -293,8 +325,12 @@ def main(argv=None) -> int:
         for entry in stale:
             print(f"check_duplicates: {entry} holds no raw syscall or asm any more: "
                   "take it out of projects/ritz/tools/raw_allowlist.py", file=sys.stderr)
+        unused = stale_exemptions(tree)
+        for kind, entry in unused:
+            print(f"check_duplicates: {entry} has no {kind} finding any more: "
+                  "take it out of projects/ritz/tools/duplicate_exemptions.py", file=sys.stderr)
         if args.check:
-            return 0 if check(have, pins) and not stale else 1
+            return 0 if check(have, pins) and not stale and not unused else 1
         for kind in KINDS:
             print(kind)
             for p in sorted(set(have[kind]) | set(pins[kind])):

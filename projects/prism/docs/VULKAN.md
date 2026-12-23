@@ -64,8 +64,7 @@ the tile changes at no more than its own side's share), it stays the GPU's
 after `Ctrl-T`, and for six seconds every frame read from the display
 (QEMU's VNC server) carries one frame number in both stamped corners (none
 torn) and is not blank. The session's rate lines must reach
-`VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
-100 Hz tick, which holds the tile near 50 fps (#6442). `Ctrl-C` then
+`VKGPU_MIN_FPS`, 45, where an idle host shows 57. `Ctrl-C` then
 stops the renderer, and the tile closes with it: rzsh writes `vkcube-off`
 once the renderer has gone, however it ended.
 

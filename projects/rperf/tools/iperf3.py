@@ -12,8 +12,9 @@ static build runs them again as the client of a host server, the image once
     iperf3.py run [--rows iperf3-lx-2g,...]   measure, write result documents
     iperf3.py table | fill                    print or write the doc table
 
-lx needs SVM, so the guest runs under TCG here and the rates are a
-correctness check, not a performance number.
+The guest runs lx, so it boots on matrix.lx_machine's accelerator: KVM on a
+host with VMX, else TCG. The rates are a correctness check, not a
+performance number.
 """
 
 from __future__ import annotations
@@ -263,7 +264,7 @@ def run_row(b: mx.Bench, row: Row, iperf3: str) -> list[dict]:
         files.append(f"{registry.mirror}:/etc/lx/mirror")
     shell = None
     try:
-        shell = mx.ShellGuest(b, row.key, "tcg", mx.LX_TCG_CPU, files)
+        shell = mx.ShellGuest(b, row.key, *mx.lx_machine(b.accel, mx.read_text("/proc/cpuinfo")), files)
         shell.run(f"export LX_NET={row.tier}", 30)
         shell.run("export LX_EXITS=1", 30)
         if row.image:
@@ -301,13 +302,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     commit = mx.git_commit()        # the image's: HEAD may move while the rows run
     scratch = Path(args.scratch or os.environ.get("TMPDIR", "/tmp")) / f"rperf-iperf3-{os.getpid()}"
     scratch.mkdir(parents=True)
-    b = mx.Bench(scratch=scratch, accel="tcg", ovmf=mx.find_ovmf(),
+    accel, _ = mx.lx_machine(mx.detect_accel(), mx.read_text("/proc/cpuinfo"))
+    b = mx.Bench(scratch=scratch, accel=accel, ovmf=mx.find_ovmf(),
                  linux_rperf=mx.RPERF_DIR / "build" / args.profile / "rperf",
                  kernel=out_dir / "harland.elf", loader=out_dir / "BOOTX64.EFI",
                  bin_dir=out_dir / "initramfs", seconds=args.seconds, size=mx.DEFAULT_RR_SIZE,
                  boot_timeout=args.boot_timeout)
     version = subprocess.run([iperf3, "--version"], capture_output=True, text=True, check=False).stdout
-    host = dict(mx.host_facts("tcg"), iperf3=version.splitlines()[0] if version else "unknown")
+    host = dict(mx.host_facts(accel), iperf3=version.splitlines()[0] if version else "unknown")
     failed = 0
     for key in keys:
         row = ROW_BY_KEY[key]

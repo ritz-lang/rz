@@ -109,6 +109,7 @@ LOCAL_MODULES = {
     "undefined_names",  # tools/undefined_names.py, the F821 ratchet
     "ticket_refs",  # tools/ticket_refs.py, the census of tickets in comments
     "check_duplicates",  # tools/check_duplicates.py, the duplicate-fn census
+    "duplicate_exemptions",  # tools/duplicate_exemptions.py, the matches that are not copies
     "raw_allowlist",  # tools/raw_allowlist.py, where raw syscalls and asm may stand
     # ritz0's compiler and ritz/resolve.py, on sys.path by the test that
     # imports them (test_nexus_r59_worlds.py)
