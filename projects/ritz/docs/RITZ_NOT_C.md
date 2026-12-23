@@ -68,7 +68,7 @@ fn first_comma(s: StrView) -> Option<i64>            # 6: not null / -1
     let i = s.find_byte(',')        # the index, or s.len when absent
     if i < s.len then Some(i) else None
 
-fn config_size(path: StrView) -> Result<i64, Errno>  # 10: not sys_stat(c"...")
+fn config_size(path: StrView) -> Result<i64, Errno>  # 10: not sys_stat2(c"...", ..)
     file_size(path)
 
 fn has_config() -> bool                             # 9: not an i32 0/1

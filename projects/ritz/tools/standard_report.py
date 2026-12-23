@@ -206,8 +206,7 @@ PASSTHROUGH_RE = re.compile(r"^\s*return\s+" + SYSCALL_CALL)
 TAIL_SYSCALL_RE = re.compile(r"^\s*" + SYSCALL_CALL)
 # Syscalls that cannot fail (getpid(2): "always successful"): their result is
 # an id, never a status, so passing it through is no status-return.
-INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid",
-                       "sys_geteuid", "sys_getgid", "sys_getegid"}
+INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid"}
 INFALLIBLE_RE = re.compile(r"^\s*(?:return\s+)?(" + "|".join(sorted(INFALLIBLE_SYSCALLS)) + r")\s*\(")
 SYSCALL_RE = re.compile(SYSCALL_CALL)
 # The assignment operator of a statement: `=` or a compound `op=`, never

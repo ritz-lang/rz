@@ -3188,13 +3188,11 @@ struct Stat
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `sys_stat` | `fn(path: *u8, statbuf: *u8) -> i32` | Get file status |
 | `sys_stat2` | `fn(path: *u8, statbuf: @&Stat) -> i32` | Typed stat |
-| `sys_fstat` | `fn(fd: i32, statbuf: *u8) -> i32` | fstat |
-| `sys_lstat` | `fn(path: *u8, statbuf: *u8) -> i32` | lstat (no follow) |
+| `sys_fstat2` | `fn(fd: i32, statbuf: @&Stat) -> i32` | Typed fstat |
+| `sys_lstat2` | `fn(path: *u8, statbuf: @&Stat) -> i32` | Typed lstat (no follow) |
 | `sys_chmod` | `fn(path: *u8, mode: i32) -> i32` | Change mode |
 | `sys_umask` | `fn(mask: i32) -> i32` | Set the creation mask; returns the previous one |
-| `sys_chown` | `fn(path: *u8, uid: i32, gid: i32) -> i32` | Change owner |
 | `sys_access` | `fn(path: *u8, mode: i32) -> i32` | Check access |
 
 #### Directory Operations
@@ -3223,7 +3221,6 @@ struct Stat
 |----------|-----------|-------------|
 | `sys_mmap` | `fn(addr: i64, length: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> *u8` | Map memory (kernel ABI: an address or -errno; prefer `sys_mmap_anon` / `ritzlib.memory`) |
 | `sys_munmap` | `fn(addr: *u8, length: i64) -> i32` | Unmap memory |
-| `sys_mprotect` | `fn(addr: *u8, length: i64, prot: i32) -> i32` | Change protection |
 
 **Memory Protection Flags**: `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`
 
@@ -3238,7 +3235,6 @@ struct Stat
 | `sys_getpid` | `fn() -> i32` | Get PID |
 | `sys_getppid` | `fn() -> i32` | Get parent PID |
 | `sys_getuid` | `fn() -> i32` | Get UID |
-| `sys_getgid` | `fn() -> i32` | Get GID |
 | `sys_fork` | `fn() -> i32` | Fork process |
 | `sys_execve` | `fn(path: *u8, argv: **u8, envp: **u8) -> i32` | Execute program |
 | `sys_wait4` | `fn(pid: i32, status: *i32, options: i32, rusage: *u8) -> i32` | Wait for child |

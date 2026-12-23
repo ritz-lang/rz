@@ -10,6 +10,7 @@ and a new C-shaped fn, exempt or not, fails.  Lower the pin when you lower
 the count.  A rule not listed is pinned at zero.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -17,11 +18,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from standard_report import ratchet_breaches, scan_tree, summarise
+from standard_report import DEF_RE, _ritz_files, ratchet_breaches, scan_tree, strip_comment, summarise
 
 pytestmark = pytest.mark.unit
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
+SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 
 # sys_getrandom is one more sys_* raw pair: bytes-or--errno from the
 # kernel ABI, wrapped as Result by ritzlib.random.getrandom.
@@ -40,7 +42,7 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # symlink ritzlib.confined wraps as Result<(), ConfineError> for checkout.
 # sys_input_axis is the raw 0-or--errno input_axis(2), wrapped as
 # Result<AxisRange, Errno> by ritzlib.input.input_axis_range.
-PINS = {"out-param": (0, 10), "status-return": (0, 86)}  # pty/winsize syscall wrappers
+PINS = {"out-param": (0, 10), "status-return": (0, 75)}  # pty/winsize syscall wrappers
 
 
 def test_sys_c_shapes_only_go_down():
@@ -57,3 +59,56 @@ def test_sentinel_returns_only_go_down():
     ritzlib = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))["sentinel-return"]
     assert sys_ritz["violations"] == 0 and sys_ritz["exempt"] <= 1
     assert ritzlib["violations"] == 0 and ritzlib["exempt"] <= 4
+
+
+# Not ritz_platform_*: core modules bind those hooks by link name (`extern fn`),
+# never by importing ritzlib.sys.
+PUB_FN_RE = re.compile(r"^pub fn (?!ritz_platform_)(\w+)", re.M)
+IMPORTS_SYS_RE = re.compile(r"^(?:pub )?import\s+ritzlib\.sys\b", re.M)
+# An import statement, its `{...}` name list included when it spans lines.
+IMPORT_STMT_RE = re.compile(r"^(?:pub )?import\b[^\n{]*(?:\{[^}]*\})?", re.M)
+WORD_RE = re.compile(r"\w+")
+
+# Public with no caller, each for a reason.
+CALLERLESS_OK = {
+    "sys_spawn_bg",  # the documented wrapper of KERNEL_CONTRACT.md's SYS_SPAWN_BG,
+                     # pinned by ritz0/tests/test_harland_preempt.py
+}
+
+
+def _callerless(sys_ritz: Path, root: Path) -> set[str]:
+    """The `pub fn`s of `sys_ritz` that no .ritz file under `root` uses.
+
+    A use is the name in code of a file that imports ritzlib.sys: not in a
+    comment, an import list or a definition, and not another module's fn of
+    the same name (the harland kernel has its own sys_fstat).
+    """
+    left = set(PUB_FN_RE.findall(sys_ritz.read_text()))
+    for path in _ritz_files(root, Path("/nonexistent")):
+        text = path.read_text(errors="replace")
+        if path == sys_ritz or not IMPORTS_SYS_RE.search(text):
+            continue
+        for line in IMPORT_STMT_RE.sub("", text).split("\n"):
+            if not DEF_RE.match(line):
+                left.difference_update(WORD_RE.findall(strip_comment(line)))
+    return left
+
+
+def test_every_pub_fn_of_sys_has_a_caller():
+    # Equality, so an allow-list entry that gains a caller or goes is dropped.
+    assert _callerless(SYS, RITZ_ROOT.parent) == CALLERLESS_OK
+
+
+def test_callerless_counts_only_real_uses(tmp_path):
+    sys_ritz = tmp_path / "sys.ritz"
+    names = ("called", "by_name", "in_comment", "only_imported", "homonym", "defined")
+    sys_ritz.write_text("".join(f"pub fn sys_{n}()\n    pass\n" for n in names))
+    (tmp_path / "user.ritz").write_text(
+        "import ritzlib.sys {\n    sys_called, sys_by_name,\n    sys_only_imported\n}\n"
+        "fn sys_defined()\n"
+        "    sys_called()  # not sys_in_comment()\n"
+        "    run(sys_by_name)\n")
+    (tmp_path / "kernel.ritz").write_text(
+        "import kernel.fs { sys_homonym }\nfn f()\n    sys_homonym()\n")
+    assert _callerless(sys_ritz, tmp_path) == {
+        "sys_in_comment", "sys_only_imported", "sys_homonym", "sys_defined"}
