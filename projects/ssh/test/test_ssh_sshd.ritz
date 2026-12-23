@@ -14,15 +14,14 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
-import ritzlib.process { ProcessResult }
 import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { Captured, buf_contains, exec_capture, sandbox_path }
+import ritzlib.testlib { Captured, exec_capture, expect_exec, expect_read, sandbox_path }
 
 import test.support.sshd {
     PRIVATE_DIR_MODE, SshAgent, Sshd, connect, find_tool, missing, path_in, public_key_text,
-    read_text, start_agent, start_publickey_sshd
+    start_agent, start_publickey_sshd,
 }
 
 # The runner reports a test's status 77 as SKIPPED.
@@ -36,10 +35,6 @@ const NO_KEYS: StrView = "/nonexistent/authorized_keys"
 # The binary the package just built; tests run in the package directory.
 fn our_ssh() -> StrView
     "build/debug/ssh"
-
-fn empty_captured() -> Captured
-    var status: ProcessResult
-    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
 
 # A listening sshd and the scratch directory it and the test's files live
 # in, removed when this drops.
@@ -77,7 +72,7 @@ fn scene_or_skip(name: StrView, authorized: StrView) -> Option<Scene>
         None =>
             assert false, "sshd listens"
     let pub_path: String = path_in(dir.as_view(), "host_ed25519.pub")
-    let host_key_line: String = read_text(pub_path.as_view())
+    let host_key_line: String = expect_read(pub_path.as_view())
     Some(Scene { dir: dir, sshd: sshd, host_key_line: host_key_line })
 
 # Run our ssh against the scene's sshd with `options` before the
@@ -96,14 +91,7 @@ fn run_ssh(scene: @Scene, options: Span<StrView>) -> Captured
     var home: String = string_with_cap(scene.dir.len() + 8)
     format_into(@&home, "HOME={scene.dir.as_view()}")
     let env: [2]StrView = [home.as_view(), "USER=tester"]
-    match exec_capture(our_ssh(), span_from_vec<StrView>(@args), @env, "")
-        Ok(captured) => captured
-        Err(_) =>
-            assert false, "our ssh runs"
-            empty_captured()
-
-fn said(captured: @Captured, text: StrView) -> bool
-    buf_contains(captured.output(), span_from_strview(text))
+    expect_exec(our_ssh(), span_from_vec<StrView>(@args), @env, "")
 
 fn known_hosts_of(scene: @Scene) -> String
     path_join(scene.dir.as_view(), "known_hosts")
@@ -132,7 +120,7 @@ fn test_ssh_accept_new_records_the_host_key() -> i32
     let kh_option: String = option_for("UserKnownHostsFile", kh.as_view())
     let options: [4]StrView = ["-o", "StrictHostKeyChecking=accept-new", "-o", kh_option.as_view()]
     let run: Captured = run_ssh(@scene, @options)
-    assert said(@run, "Warning: Permanently added"), "the key is announced"
+    assert run.says("Warning: Permanently added"), "the key is announced"
     let text: String = match read_file(kh.as_view())
         Ok(t) => t
         Err(_) =>
@@ -142,7 +130,7 @@ fn test_ssh_accept_new_records_the_host_key() -> i32
     var expected: String = string_new()
     format_into(@&expected, "{field.as_view()} {host_key_text(@scene)}\n")
     assert text.as_view().eq(expected.as_view()), "one line: the host field and sshd's key"
-    assert not said(@run, "verification failed"), "the key was accepted"
+    assert not run.says("verification failed"), "the key was accepted"
     0
 
 [[test]]
@@ -155,7 +143,7 @@ fn test_ssh_strict_checking_refuses_an_unknown_key() -> i32
     let options: [4]StrView = ["-o", "StrictHostKeyChecking=yes", "-o", kh_option.as_view()]
     let run: Captured = run_ssh(@scene, @options)
     assert run.status.exit_code == EXIT_CONNECTION_FAILED, "exit 255"
-    assert said(@run, "Host key verification failed."), "OpenSSH's refusal"
+    assert run.says("Host key verification failed."), "OpenSSH's refusal"
     assert not path_exists(kh.as_view()), "nothing is recorded"
     0
 
@@ -169,7 +157,7 @@ fn test_ssh_ask_without_a_terminal_refuses_an_unknown_key() -> i32
     let options: [2]StrView = ["-o", kh_option.as_view()]
     let run: Captured = run_ssh(@scene, @options)
     assert run.status.exit_code == EXIT_CONNECTION_FAILED, "exit 255"
-    assert said(@run, "Host key verification failed."), "no one can be asked"
+    assert run.says("Host key verification failed."), "no one can be asked"
     assert not path_exists(kh.as_view()), "nothing is recorded"
     0
 
@@ -187,10 +175,10 @@ fn test_ssh_refuses_a_changed_host_key_even_under_accept_new() -> i32
     let options: [4]StrView = ["-o", "StrictHostKeyChecking=accept-new", "-o", kh_option.as_view()]
     let run: Captured = run_ssh(@scene, @options)
     assert run.status.exit_code == EXIT_CONNECTION_FAILED, "exit 255"
-    assert said(@run, "REMOTE HOST IDENTIFICATION HAS CHANGED"), "the warning"
+    assert run.says("REMOTE HOST IDENTIFICATION HAS CHANGED"), "the warning"
     var offending: String = string_new()
     format_into(@&offending, "Offending key in {kh.as_view()}:1")
-    assert said(@run, offending.as_view()), "the offending line"
+    assert run.says(offending.as_view()), "the offending line"
     match read_file(kh.as_view())
         Ok(text) =>
             assert text.as_view().eq(planted.as_view()), "known_hosts is untouched"
@@ -211,8 +199,8 @@ fn test_ssh_known_key_passes_host_key_checking() -> i32
     let kh_option: String = option_for("UserKnownHostsFile", kh.as_view())
     let options: [4]StrView = ["-o", "StrictHostKeyChecking=yes", "-o", kh_option.as_view()]
     let run: Captured = run_ssh(@scene, @options)
-    assert not said(@run, "verification failed"), "the known key is accepted"
-    assert not said(@run, "Permanently added"), "and not recorded again"
+    assert not run.says("verification failed"), "the known key is accepted"
+    assert not run.says("Permanently added"), "and not recorded again"
     0
 
 [[test]]
@@ -222,7 +210,9 @@ fn test_ssh_unreachable_host_exits_255() -> i32
     match exec_capture(our_ssh(), @args, @env, "")
         Ok(run) =>
             assert run.status.exit_code == EXIT_CONNECTION_FAILED, "exit 255"
-            assert said(@run, "ssh: connect to host 127.0.0.1 port 1: Connection refused"), "OpenSSH's wording"
+            assert run.says(
+                "ssh: connect to host 127.0.0.1 port 1: Connection refused"
+            ), "OpenSSH's wording"
         Err(_) =>
             assert false, "our ssh runs"
     0
@@ -234,13 +224,13 @@ fn test_ssh_bad_usage_exits_255() -> i32
     match exec_capture(our_ssh(), span_empty<StrView>(), @env, "")
         Ok(run) =>
             assert run.status.exit_code == EXIT_CONNECTION_FAILED, "no destination"
-            assert said(@run, "missing destination"), "says what is missing"
+            assert run.says("missing destination"), "says what is missing"
         Err(_) =>
             assert false, "our ssh runs"
     match exec_capture(our_ssh(), @bogus, @env, "")
         Ok(run) =>
             assert run.status.exit_code == EXIT_CONNECTION_FAILED, "an unknown option"
-            assert said(@run, "Bad configuration option: Bogus"), "OpenSSH's wording"
+            assert run.says("Bad configuration option: Bogus"), "OpenSSH's wording"
         Err(_) =>
             assert false, "our ssh runs"
     0
@@ -353,8 +343,8 @@ fn test_ssh_logs_in_with_an_identity_file() -> i32
         let output: [u8] = run.output()
         eprint("{output.as_strview()}")
     assert run.status.exit_code == 0, "the login succeeds"
-    assert said(@run, "Permanently added"), "the host key was recorded first"
-    assert not said(@run, "Permission denied"), "the key was accepted"
+    assert run.says("Permanently added"), "the host key was recorded first"
+    assert not run.says("Permission denied"), "the key was accepted"
     0
 
 [[test]]

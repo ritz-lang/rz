@@ -9,10 +9,8 @@ import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.span { span_from_vec }
 import backend.scanout { Scanout }
-import backend.virtio_gpu {
-    DmaRegion, GpuError, VirtioGpu, virtio_gpu_open, virtio_gpu_present,
-}
-import backend.virtio_gpu_mock { MockGpu }
+import backend.virtio_gpu { GpuError, VirtioGpu, virtio_gpu_open, virtio_gpu_present }
+import backend.virtio_gpu_mock { GUEST_BASE, MockGpu, guest_region }
 import venus.transport { GpuTransport }
 import virtio_abi.gpu {
     DISPLAY_INFO_BYTES, HEADER_BYTES, DisplayMode, GpuCommand, GpuEvents, GpuRect, GpuRequest,
@@ -21,8 +19,6 @@ import virtio_abi.gpu {
 }
 import prismd.scene { BACKGROUND, ROLE_TOPLEVEL, Scene, SurfaceView, composite }
 
-# Where the tests' guest memory sits in the device's address space.
-const GUEST_BASE: u64 = 0x4000_0000
 const WIDTH: u32 = 16
 const HEIGHT: u32 = 8
 const FRAME_BYTES: i64 = 512           # WIDTH * HEIGHT pixels of 4 bytes
@@ -34,13 +30,10 @@ const BLUE_RGBA: u32 = 0xFFFF0000
 const BLUE_RGB: u32 = 0x000000FF
 const B8G8R8X8: u32 = 2
 
-fn region(ram: @Vec<u8>) -> DmaRegion
-    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
-
 # The driver open on `dev`, its frame the whole of `ram`.
 [[test_helper]]
 fn opened(dev: @&MockGpu, ram: @Vec<u8>) -> VirtioGpu
-    let opening = virtio_gpu_open(dev, region(ram))
+    let opening = virtio_gpu_open(dev, guest_region(ram))
     assert opening.is_ok(), "the mock opens"
     opening.unwrap()
 
@@ -101,7 +94,7 @@ fn attach_one(dev: @&MockGpu, resource: u32, addr: u64, length: u32) -> u32
 [[test]]
 fn test_open_creates_attaches_and_binds_scanout_zero() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     let gpu = opened(@&dev, @ram)
     assert gpu.width() == 16, "the mode's width"
     assert gpu.height() == 8, "the mode's height"
@@ -125,7 +118,7 @@ fn test_open_creates_attaches_and_binds_scanout_zero() -> i32
 [[test]]
 fn test_present_flips_to_the_resource_it_filled() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     let before: u32 = gpu.shown()
     gpu.put(1, 1, RED_RGB)
@@ -146,7 +139,7 @@ fn test_present_flips_to_the_resource_it_filled() -> i32
 [[test]]
 fn test_no_present_transfers_into_the_resource_on_screen() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     for i in 0..10
         gpu.fill_rect(i, 0, 2, HEIGHT as i64, if i % 2 == 0 then RED_RGB else TEAL_RGB)
@@ -161,7 +154,7 @@ fn test_no_present_transfers_into_the_resource_on_screen() -> i32
 [[test]]
 fn test_a_device_with_room_for_one_resource_presents_in_place() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.with_resource_limit(WIDTH, HEIGHT, region(@ram), 1)
+    var dev = MockGpu.with_resource_limit(WIDTH, HEIGHT, guest_region(@ram), 1)
     var gpu = opened(@&dev, @ram)
     assert not gpu.flips(), "one resource"
     gpu.put(2, 2, RED_RGB)
@@ -181,8 +174,8 @@ fn test_a_device_with_room_for_one_resource_presents_in_place() -> i32
 [[test]]
 fn test_open_refuses_a_device_with_no_display() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.without_display(region(@ram))
-    match virtio_gpu_open(@&dev, region(@ram))
+    var dev = MockGpu.without_display(guest_region(@ram))
+    match virtio_gpu_open(@&dev, guest_region(@ram))
         Ok(_) =>
             assert false, "no display, no frame"
         Err(e) =>
@@ -195,8 +188,8 @@ fn test_open_refuses_a_device_with_no_display() -> i32
 [[test]]
 fn test_open_refuses_a_frame_smaller_than_the_mode() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES - 4)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
-    match virtio_gpu_open(@&dev, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
+    match virtio_gpu_open(@&dev, guest_region(@ram))
         Ok(_) =>
             assert false, "one pixel short"
         Err(e) =>
@@ -210,7 +203,7 @@ fn test_open_refuses_a_frame_smaller_than_the_mode() -> i32
 [[test]]
 fn test_present_puts_the_painted_bytes_on_the_screen() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     gpu.fill_rect(2, 1, 3, 2, RED_RGB)
     assert dev.screen_pixel(2, 1) == 0, "nothing shows before the present"
@@ -231,7 +224,7 @@ fn test_present_puts_the_painted_bytes_on_the_screen() -> i32
 [[test]]
 fn test_present_sends_only_the_dirty_rectangle() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     settle(@&dev, @&gpu, 3, 1, TEAL_RGB)
     gpu.put(3, 1, TEAL_RGB)
@@ -260,7 +253,7 @@ fn test_present_sends_only_the_dirty_rectangle() -> i32
 [[test]]
 fn test_present_with_nothing_painted_sends_nothing() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     presented(@&dev, @&gpu)
     assert dev.commands().len() == 6, "only the open's commands"
@@ -269,7 +262,7 @@ fn test_present_with_nothing_painted_sends_nothing() -> i32
 [[test]]
 fn test_a_refused_present_keeps_the_frame_dirty() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     gpu.put(0, 0, RED_RGB)
     let shown: u32 = gpu.shown()
@@ -324,7 +317,7 @@ impl GpuTransport for FlakyGpu
 
 fn flaky(ram: @Vec<u8>) -> FlakyGpu
     FlakyGpu {
-        dev: MockGpu.new(WIDTH, HEIGHT, region(ram)),
+        dev: MockGpu.new(WIDTH, HEIGHT, guest_region(ram)),
         command: GpuCommand.ResourceFlush,
         flake: Flake.Refuse,
         armed: false,
@@ -432,7 +425,7 @@ impl GpuTransport for MuteAfterModeGpu
 fn test_a_command_left_unanswered_is_garbled_not_the_last_answer() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
     var dev = MuteAfterModeGpu { answered: false }
-    match virtio_gpu_open(@&dev, region(@ram))
+    match virtio_gpu_open(@&dev, guest_region(@ram))
         Ok(_) =>
             assert false, "the create got no answer"
         Err(e) =>
@@ -456,7 +449,7 @@ fn test_gpu_error_describes_the_refusal() -> i32
 [[test]]
 fn test_mock_answers_bad_commands_as_the_spec_does() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     let ok: u32 = GpuResponse.OkNodata as u32
     let unspec: u32 = GpuResponse.ErrUnspec as u32
     let bad_id: u32 = GpuResponse.ErrInvalidResourceId as u32
@@ -500,7 +493,7 @@ fn test_mock_gathers_a_transfer_across_backing_runs() -> i32
     endian_write_u32_le(bytes, 4, 0x00000022)
     endian_write_u32_le(bytes, 40, 0x00000033)
     endian_write_u32_le(bytes, 44, 0x00000044)
-    var dev = MockGpu.new(2, 2, region(@ram))
+    var dev = MockGpu.new(2, 2, guest_region(@ram))
     let ok: u32 = GpuResponse.OkNodata as u32
     let all = GpuRect.new(0, 0, 2, 2)
     assert create(@&dev, 7, B8G8R8X8, 2, 2) == ok, "create"
@@ -545,7 +538,7 @@ fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
 [[test]]
 fn test_prismd_composites_a_frame_onto_the_gpu_scanout() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
-    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var dev = MockGpu.new(WIDTH, HEIGHT, guest_region(@ram))
     var gpu = opened(@&dev, @ram)
     var scene = Scene.new(16, 8)
     var pixels = solid(4, 2, RED_RGBA)

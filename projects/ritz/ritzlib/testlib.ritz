@@ -13,11 +13,15 @@
 #                              stderr, apart
 #   * spawn_background       — start a server beside the test, killed with
 #                              what it started when its owner drops
+#   * expect_exec            — exec_capture, for a run that must start
+#   * expect_read / expect_write / expect_fixture / expect_fixture_file
+#                            — file I/O that fails the calling test
+#   * expect_bytes           — two byte spans that must be the same
 #   * is_mapped              — whether a range of pages is mapped, to prove
 #                              an owner unmapped its memory on drop
 #
-# File I/O is ritzlib.fs's read_file / write_file, not cstr copies
-# here (which would also collide with fs's names).
+# File I/O that may fail is ritzlib.fs's read_file / write_file; the expect_*
+# forms here are for a test that cannot go on without the file.
 #
 # Lessons baked in here:
 #
@@ -47,11 +51,14 @@ pub import ritzlib.result
 pub import ritzlib.process
 import ritzlib.command { Child, Command }
 import ritzlib.fd
-import ritzlib.fs { unlink, write_file_bytes_mode }
+import ritzlib.fs { path_join, read_file, unlink, write_file, write_file_bytes_mode }
 import ritzlib.os.env
 
 # exec_capture's stdin file: 0600, read and written by this user only.
 const STDIN_FILE_MODE: i32 = 384
+
+# Where a package keeps its fixtures, from the directory its tests run in.
+const FIXTURE_DIR: StrView = "test/fixtures"
 
 # ============================================================================
 # Mappings
@@ -93,6 +100,53 @@ pub fn buf_contains(hay: Span<u8>, needle: Span<u8>) -> bool
             return true
         i += 1
     return false
+
+# `got` is exactly `want`. Fails the calling test otherwise.
+[[test_helper]]
+pub fn expect_bytes(got: [u8], want: [u8])
+    assert got.len == want.len, "the length"
+    for i in 0..want.len
+        assert got[i] == want[i], "a byte"
+
+# ============================================================================
+# Files a test needs
+# ============================================================================
+
+# The text of the file at `path`, owned by the caller. Fails the calling test,
+# naming the path, when it does not read.
+[[test_helper]]
+pub fn expect_read(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            eprint("cannot read {path}\n")
+            assert false, "the file reads"
+            string_new()
+
+# Make `text` the whole content of the file at `path`. Fails the calling
+# test, naming the path, when it cannot be written.
+[[test_helper]]
+pub fn expect_write(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) =>
+            eprint("cannot write {path}\n")
+            assert false, "the file is written"
+
+# The bytes of the package's fixture `name`, test/fixtures/<name>, owned by
+# the caller; view them with `.as_view().as_bytes()`. Fails the calling test
+# when it does not read.
+[[test_helper]]
+pub fn expect_fixture(name: StrView) -> String
+    let path: String = path_join(FIXTURE_DIR, name)
+    expect_read(path.as_view())
+
+# The bytes of fixture `<stem><ext>`, as expect_fixture reads them.
+[[test_helper]]
+pub fn expect_fixture_file(stem: StrView, ext: StrView) -> String
+    var name: String = string_from(stem)
+    name.push_str(ext)
+    expect_fixture(name.as_view())
 
 # ============================================================================
 # Sandbox paths
@@ -156,6 +210,10 @@ impl Captured
     pub fn err_output(self: @Captured) -> Span<u8>
         span_from_vec<u8>(@self.err)
 
+    # Whether `text` is somewhere in output().
+    pub fn says(self: @Captured, text: StrView) -> bool
+        buf_contains(self.output(), text.as_bytes())
+
 # Run `bin` with `args` (argv[1..]; argv[0] is `bin`), environment exactly
 # `env` ("KEY=VALUE" views; empty is an empty environment, not ours), and
 # `stdin` as its whole input; wait for it and capture its output. Its
@@ -197,6 +255,18 @@ pub fn exec_capture(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin
                 Ok(st) => Ok(Captured { status: st, out: out, err: vec_new<u8>() })
                 Err(e) => Err(e)
         Err(e) => Err(e)
+
+# exec_capture, for a binary the test expects to start: fails the calling
+# test, naming `bin`, when it does not.
+[[test_helper]]
+pub fn expect_exec(bin: StrView, args: [StrView], env: [StrView], stdin: [u8]) -> Captured
+    match exec_capture(bin, args, env, stdin)
+        Ok(c) => c
+        Err(_) =>
+            eprint("cannot run {bin}\n")
+            assert false, "the command starts"
+            var never_ran: ProcessResult
+            Captured { status: never_ran, out: vec_new<u8>(), err: vec_new<u8>() }
 
 # Run `body` in a child process (ritzlib.process's spawn_fn) with stdin at
 # EOF and its stdout and stderr on two pipes; wait for it and capture both,

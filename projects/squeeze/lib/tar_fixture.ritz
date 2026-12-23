@@ -1,0 +1,115 @@
+# tar_fixture: ustar archives built block by block, the way POSIX lays them
+# out, for the tests of the reader (lib/tar) and of the packages that unpack
+# with it. Every write takes the bytes as given, so a test can also break one.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import tar { TAR_BLOCK }
+
+# Where a header keeps the fields the tests rewrite.
+pub const TAR_MODE_AT: i64 = 100
+pub const TAR_UID_AT: i64 = 108
+pub const TAR_GID_AT: i64 = 116
+pub const TAR_SIZE_AT: i64 = 124
+pub const TAR_CHECKSUM_AT: i64 = 148
+pub const TAR_MAGIC_AT: i64 = 257
+
+# The widths of the mode, uid and gid fields, and of the size and mtime ones.
+pub const TAR_ID_LEN: i64 = 8
+pub const TAR_SIZE_LEN: i64 = 12
+
+const MTIME_AT: i64 = 136
+const CHECKSUM_LEN: i64 = 8
+const TYPEFLAG_AT: i64 = 156
+const LINKNAME_AT: i64 = 157
+const VERSION_AT: i64 = 263
+const PREFIX_AT: i64 = 345
+
+const DIR_FLAG: u8 = '5'
+const DIR_MODE: i64 = 493           # 0755
+const FILE_MODE: i64 = 420          # 0644
+
+# An archive under construction.
+pub struct TarBuilder
+    bytes: Vec<u8>
+
+impl TarBuilder
+    # An archive with nothing in it, not even the end blocks.
+    pub fn new() -> TarBuilder
+        TarBuilder { bytes: vec_new<u8>() }
+
+    # The archive so far, a view that the next write may move.
+    pub fn view(self: @TarBuilder) -> [u8]
+        span_from_vec(@self.bytes)
+
+    # An entry owned by root, mode 0755 for a directory and 0644 for the rest:
+    # its header, then `data` padded to a block. `flag` is the typeflag;
+    # `link` is the target of a link.
+    pub fn add(self: @&TarBuilder, name: StrView, flag: u8, link: StrView, data: StrView)
+        self.add_prefixed("", name, flag, link, data)
+
+    # `add`, with `prefix` in the ustar prefix field.
+    pub fn add_prefixed(
+        self: @&TarBuilder, prefix: StrView, name: StrView, flag: u8, link: StrView, data: StrView
+    )
+        let at: i64 = self.bytes.len
+        let mode: i64 = if flag == DIR_FLAG then DIR_MODE else FILE_MODE
+        self.zero_block()
+        self.set_text(at, name)
+        self.set_octal(at + TAR_MODE_AT, TAR_ID_LEN, mode)
+        self.set_octal(at + TAR_UID_AT, TAR_ID_LEN, 0)
+        self.set_octal(at + TAR_GID_AT, TAR_ID_LEN, 0)
+        self.set_octal(at + TAR_SIZE_AT, TAR_SIZE_LEN, data.len)
+        self.set_octal(at + MTIME_AT, TAR_SIZE_LEN, 0)
+        self.bytes.set(at + TYPEFLAG_AT, flag)
+        self.set_text(at + LINKNAME_AT, link)
+        self.set_text(at + TAR_MAGIC_AT, "ustar\0")
+        self.set_text(at + VERSION_AT, "00")
+        self.set_text(at + PREFIX_AT, prefix)
+        self.reseal(at)
+        self.bytes.push_view(data)
+        while self.bytes.len % TAR_BLOCK != 0
+            self.bytes.push(0)
+
+    # Give the entry whose header is at `at` this owner and mode.
+    pub fn set_owner(self: @&TarBuilder, at: i64, uid: u32, gid: u32, mode: i64)
+        self.set_octal(at + TAR_MODE_AT, TAR_ID_LEN, mode)
+        self.set_octal(at + TAR_UID_AT, TAR_ID_LEN, uid as i64)
+        self.set_octal(at + TAR_GID_AT, TAR_ID_LEN, gid as i64)
+        self.reseal(at)
+
+    # One block of zeros; two of them end an archive.
+    pub fn zero_block(self: @&TarBuilder)
+        for _ in 0..TAR_BLOCK
+            self.bytes.push(0)
+
+    # The two zero blocks that end an archive.
+    pub fn end(self: @&TarBuilder)
+        self.zero_block()
+        self.zero_block()
+
+    # `value` over the bytes at `at`, as `width - 1` octal digits and a NUL.
+    # The header's checksum is stale until `reseal`.
+    pub fn set_octal(self: @&TarBuilder, at: i64, width: i64, value: i64)
+        var v: i64 = value
+        var i: i64 = width - 2
+        while i >= 0
+            self.bytes.set(at + i, ('0' as i64 + v % 8) as u8)
+            v = v / 8
+            i -= 1
+        self.bytes.set(at + width - 1, 0)
+
+    # `text` over the bytes at `at`, with no NUL added. The header's checksum
+    # is stale until `reseal`.
+    pub fn set_text(self: @&TarBuilder, at: i64, text: StrView)
+        for i in 0..text.len
+            self.bytes.set(at + i, text.get(i))
+
+    # Recompute the checksum of the header at `at`.
+    pub fn reseal(self: @&TarBuilder, at: i64)
+        self.set_text(at + TAR_CHECKSUM_AT, "        ")
+        var sum: i64 = 0
+        for i in 0..TAR_BLOCK
+            sum += self.bytes.get(at + i) as i64
+        self.set_octal(at + TAR_CHECKSUM_AT, CHECKSUM_LEN - 1, sum)
