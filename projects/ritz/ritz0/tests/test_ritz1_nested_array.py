@@ -1747,7 +1747,7 @@ pub fn main() -> i32
     var g: [2][2]P
     g[1][1].a = 3
     return g[1][1]
-""", ":7:", "a whole struct is not a value here"),
+""", ":7:", "a struct is not an integer"),
     # ... and a Drop one isn't moved out of the array that still drops it.
     "struct_elem_drop_move": ("""\
 struct S
