@@ -16,13 +16,15 @@ THE FIX
 
 ritz1 lexes `pass` as an IDENT.  A bare `pass` is the no-op (a statement, and
 a valueless match arm) as before, unless a call, member or index follows it
-(`pass(2)`, `s.pass`), or the enclosing fn binds `pass` as a param or local,
-when it reads that binding: ritz0's order (locals and params first, then the
-no-op).
+(`pass(2)`, `s.pass`), or the enclosing fn binds `pass` as a param or local
+or the enclosing arm's pattern binds it, when it reads that binding: ritz0's
+order (bindings first, then the no-op).
 
 Each program returns 0, or the number of the first check that failed, on all
 three compilers.  ritz0 is the oracle: every program passes there too.
 """
+
+import subprocess
 
 import pytest
 
@@ -226,6 +228,113 @@ pub async fn main() -> i32
         return 2
     return 0
 """,
+    # A pattern's `pass` is the arm's binding: a variant's payload, alone or
+    # among several, by position or by name, or the whole scrutinee.
+    "payload_binding": """\
+import ritzlib.option { Option }
+
+enum Shape
+    Rect(i64, i64)
+    Dot
+        x: i64
+        pass: i64
+
+fn tail(o: Option<i64>) -> i64
+    match o
+        Some(pass) => pass
+        None => 9
+
+fn used(o: Option<i64>) -> i64
+    let r: i64 = match o
+        Some(pass) => pass
+        None => 9
+    r
+
+fn block(o: Option<i64>) -> i64
+    match o
+        Option.Some(pass) =>
+            let twice: i64 = pass * 2
+            twice + pass
+        Option.None => 9
+
+fn returned(o: Option<i64>) -> i64
+    match o
+        Some(pass) => return pass
+        None => return 9
+
+fn several(s: Shape) -> i64
+    match s
+        Rect(w, pass) => w * 10 + pass
+        Dot { x, pass } => x * 100 + pass
+
+fn whole(n: i64) -> i64
+    match n
+        0 => 9
+        pass => pass + 1
+
+pub fn main() -> i32
+    if tail(Some(5)) != 5 or tail(None) != 9
+        return 1
+    if used(Some(5)) != 5 or used(None) != 9
+        return 2
+    if block(Some(5)) != 15 or block(None) != 9
+        return 3
+    if returned(Some(5)) != 5 or returned(None) != 9
+        return 4
+    if several(Shape.Rect(3, 4)) != 34 or several(Shape.Dot { x: 2, pass: 7 }) != 207
+        return 5
+    if whole(5) != 6 or whole(0) != 9
+        return 6
+    return 0
+""",
+    # The binding ends with its arm: in the next arm, and after the match,
+    # `pass` is the no-op; in a match nested in the arm it is still bound.
+    "payload_scope": """\
+import ritzlib.option { Option }
+
+fn next_arm(o: Option<i64>) -> i64
+    var r: i64 = 1
+    match o
+        Some(pass) => r = pass
+        None => pass
+    if r == 1
+        pass
+    r
+
+fn nested(o: Option<i64>, n: i64) -> i64
+    var r: i64 = 1
+    match o
+        Some(pass) =>
+            match n
+                0 => r = 2
+                _ => r = pass
+            r += pass
+        None =>
+            match n
+                0 => pass
+                _ => r = 3
+    r
+
+fn inner(a: Option<i64>, b: Option<i64>) -> i64
+    match a
+        Some(pass) =>
+            let i: i64 = match b
+                Some(pass2) => pass2
+                None => pass
+            i * 10 + pass
+        None => 9
+
+pub fn main() -> i32
+    if next_arm(Some(5)) != 5 or next_arm(None) != 1
+        return 1
+    if nested(Some(5), 0) != 7 or nested(Some(5), 1) != 10
+        return 2
+    if nested(None, 0) != 1 or nested(None, 1) != 3
+        return 3
+    if inner(Some(5), Some(6)) != 65 or inner(Some(5), None) != 55
+        return 4
+    return 0
+""",
 }
 
 
@@ -281,3 +390,45 @@ def test_an_unbound_pass_is_no_tail_value(compile_with, compiler, name):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_pass_as_identifier_runs(run_with, compiler, name):
     assert run_with(compiler, name, PROGRAMS[name]) == 0
+
+
+# A placeholder is parsed apart from the fn it is in.
+PRINTED = """\
+import ritzlib.option { Option }
+
+fn local() -> i64
+    let pass: i64 = 3
+    print("{pass},")
+    pass
+
+pub fn main() -> i32
+    let n: i64 = local()
+    match Some(n + 1)
+        Some(pass) => print("{pass},{pass + 1}\\n")
+        None => print("none\\n")
+    return 0
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_placeholder_reads_the_binding(compile_with, ritz1_bin, compiler):
+    comp, ll, work = compile_with(compiler, "printed", PRINTED)
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+    link, exe = for_header._link(compiler, ritz1_bin, ll, work)
+    assert link.returncode == 0, link.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert (run.returncode, run.stdout) == (0, "3,4,5\n")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_placeholder_of_an_unbound_pass_is_refused(compile_with, compiler):
+    comp, _, _ = compile_with(compiler, "unbound", """\
+pub fn main() -> i32
+    print("{pass}\\n")
+    return 0
+""")
+    assert comp.returncode != 0, f"{compiler} printed the no-op"
+    said = comp.stdout + comp.stderr
+    assert "`pass` has no value" in said or "Unknown identifier: pass" in said, said

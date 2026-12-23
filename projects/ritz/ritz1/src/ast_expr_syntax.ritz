@@ -1585,8 +1585,9 @@ pub fn expr_false(p: @&Parser, line: i32, col: i32) -> *Expr
 # (a param or a let/var/for), set as each binding is parsed and cleared at
 # the fn's end, so it covers the reads after the binding.  It is per fn, not
 # per block: a no-op `pass` after an inner block's `let pass` reads as the
-# out-of-scope name.
-# State: ParseCtx.pass_bound
+# out-of-scope name.  A pattern's `pass` is its arm's alone: ctx.pass_arms holds
+# where each arm being parsed that binds `pass` begins, outermost first.
+# State: ParseCtx.pass_bound, .pass_arms
 
 fn is_pass_name(name: StrView) -> bool
     name.eq("pass")
@@ -1601,11 +1602,43 @@ pub fn for_var_name(ctx: @&ParseCtx, tok: Token) -> Token
     note_pass_binding(ctx, tok.text)
     return tok
 
+# Does `arm`'s pattern bind `pass`?  Only its first alternative can bind: an
+# or-pattern's have no payload list.
+fn arm_binds_pass(arm: *MatchArm) -> bool
+    if arm.pattern_kind == PatKind.Ident
+        return arm.qualifier.len == 0 and is_pass_name(arm.pattern_name)
+    if arm.pattern_kind != PatKind.Variant
+        return false
+    var bind: *TupleName = arm.pattern_binds
+    while bind != null
+        if is_pass_name(bind.name)
+            return true
+        bind = bind.next
+    is_pass_name(arm.pattern_inner_name)
+
+# Grammar action for an arm's whole pattern, before its body is parsed.
+pub fn arm_scope_begin(ctx: @&ParseCtx, arm: *MatchArm) -> *MatchArm
+    if arm_binds_pass(arm) and not ctx.pass_arms.push(arm.head_span)
+        out_of_memory_exit()
+    return arm
+
+# Grammar action for a whole arm: drops it from ctx.pass_arms.  The parser
+# tries an arm's body forms in turn and parses the pattern again for each, so
+# an abandoned try left an entry too, at `arm` or after it.
+pub fn arm_scope_end(ctx: @&ParseCtx, arm: *MatchArm) -> *MatchArm
+    while not ctx.pass_arms.is_empty()
+        let open: SrcSpan = ctx.pass_arms.last()
+        if pos_after(arm.head_span.line, arm.head_span.col, open.line, open.col)
+            return arm
+        ctx.pass_arms.truncate(ctx.pass_arms.len() - 1)
+    return arm
+
 # A primary with no postfix ops (apply_postfix_p): a bare `pass` with no
 # binding of that name in the fn is the no-op.  `pass(2)`, `s.pass` and a
 # bound `pass` stay identifiers.
 fn pass_or_ident(p: @&Parser, e: *Expr) -> *Expr
-    if e.kind == ExprKind.Ident and p.ctx.pass_bound == 0 and is_pass_name(e.ident)
+    let bound: bool = p.ctx.pass_bound != 0 or not p.ctx.pass_arms.is_empty()
+    if e.kind == ExprKind.Ident and not bound and is_pass_name(e.ident)
         return expr_pass(p, e.span.line, e.span.col)
     return e
 
