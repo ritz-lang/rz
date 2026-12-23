@@ -509,7 +509,7 @@ PY
 
 # The kernel self-tests every boot-test boot must pass (postinit.ritz's
 # boot_self_tests and boot_process_tests).
-BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core"
+BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages spawn-share drv-quiesce smp-user isolated-core"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test
 # logged FAIL, and every BOOT_TESTS name logged PASS.

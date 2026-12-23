@@ -1270,7 +1270,7 @@ def test_exit_releases_the_table_before_the_parent_resumes():
     # leaves it for good (the scheduler). A flush growing the
     # heap is safe under any CR3.
     assert child.index("vmm_switch_pml4(g_kernel_pml4)") < child.index("fs_process_end()") \
-        < child.index("vmm_free_pml4(my_pml4)") < child.index("proc_exit_current(") \
+        < child.index("space_free(proc_current_slot(), my_pml4)") < child.index("proc_exit_current(") \
         < child.index("sched_exit()")
     # init exiting: released before the halt
     assert init.index("fs_process_end()") < init.index("halt_loop()")

@@ -136,7 +136,9 @@ def test_vmm_frees_no_device_frame():
     # skipped too, and on its own bit.
     m_shm = re.search(r"^pub const PTE_SHM: u64 = (\d+)$", src, re.M)
     assert m_shm and int(m_shm.group(1)) in (1 << 10, 1 << 11), "vmm.ritz defines no PTE_SHM on a free OS bit"
-    assert re.search(r"if \(pt_entry & PTE_PRESENT\) != 0 and \(pt_entry & \(PTE_DEVICE \| PTE_SHM\)\) == 0\n"
+    # A PTE_IMAGE leaf is a shared program page: its program owns the frame.
+    assert re.search(r"^const PTE_NOT_OWNED: u64 = PTE_DEVICE \| PTE_SHM \| PTE_IMAGE$", src, re.M)
+    assert re.search(r"if \(pt_entry & PTE_PRESENT\) != 0 and \(pt_entry & PTE_NOT_OWNED\) == 0\n"
                      r"\s+pmm_free_page\(pt_entry & PTE_ADDR_MASK\)", body), body
 
 
@@ -211,3 +213,12 @@ def test_tier1_boot_requires_qemu_to_power_off():
     assert "init exited with code" in script
     assert re.search(r'^powered_off\(\) \{', script, re.M), "no power-off check"
     assert script.count("powered_off native") == 1 and script.count("powered_off grub") == 1
+
+
+def test_every_cpu_write_protects_read_only_pages():
+    # Firmware may leave CR0.WP set on the boot CPU, which hides a missing
+    # vmm_init call from a boot; the AP trampoline never sets it.
+    for init in ("vmm_init", "vmm_cpu_init"):
+        assert "enable_write_protect()" in _fn(VMM, init), init
+    body = _fn(VMM, "enable_write_protect")
+    assert re.search(r"movq %cr0, %rax\n\s+orq \$0x10000, %rax\n\s+movq %rax, %cr0", body), body

@@ -1,0 +1,159 @@
+# Harland shared program pages - "spawn-share" boot self-test
+#
+# Two live processes of one program run on one set of text frames
+# (loader/shared.ritz): the second spawn costs that many pages less than the
+# first, neither process can write them, a breakpoint set in one is not in
+# the other, and every page comes back once both are gone and the program is
+# dropped. The processes are held spawns, loaded but never started, so
+# nothing else moves the free count.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import klog { klog, klog_dec }
+import debug.rdb { rdb_attach, rdb_forget }
+import fs.kfs { ExecImage, kfs_exec_image }
+import loader.elf { USER_IMAGE_BASE }
+import loader.image { Elf64Ehdr }
+import loader.shared { program_frames, program_reclaim }
+import mm.pmm { PAGE_SIZE, pmm_get_free_pages }
+import mm.uptr { uptr_check_write }
+import mm.vmm {
+    PTE_ADDR_MASK, PTE_IMAGE, PTE_WRITABLE, phys_to_virt, vmm_get_current_pml4, vmm_pte_in,
+    vmm_switch_pml4,
+}
+import proc.table { proc_at, proc_slot_of }
+import syscall.runtime.process { process_drop_held, process_spawn_program_held }
+
+const PROGRAM: StrView = "/bin/init"
+const INT3: u8 = 0xCC
+const CR0_WP: u64 = 0x10000
+
+# A held process of PROGRAM.
+struct Held
+    pid: u64
+    pml4: u64
+    cost: u64                   # the pages its spawn took
+
+fn held_spawn() -> Option<Held>
+    let before: u64 = pmm_get_free_pages()
+    let pid: u64 = match process_spawn_program_held(PROGRAM)
+        Ok(p) => p
+        Err(_) => return None
+    let slot: i32 = proc_slot_of(pid)?
+    Some(Held { pid: pid, pml4: proc_at(slot).pml4, cost: before - pmm_get_free_pages() })
+
+fn held_drop(p: @Held)
+    match process_drop_held(p.pid)
+        Ok(_) => pass
+        Err(_) => klog("  a held process was not dropped\n")
+
+fn drop_idle_programs()
+    while program_reclaim()
+        pass
+
+# Log what went wrong unless `ok`; `ok`.
+fn expect(ok: bool, what: StrView) -> bool
+    if not ok
+        klog("  ")
+        klog(what)
+        klog("\n")
+    ok
+
+# PROGRAM's entry point as loaded; None when it is not a file of the runtime
+# tree, whose programs alone are shared.
+fn shared_entry() -> Option<u64>
+    let image: ExecImage = match kfs_exec_image(PROGRAM)
+        Ok(found) => found
+        Err(_) => return None
+    if image.owned
+        return None
+    let ehdr: *Elf64Ehdr = image.ptr as *Elf64Ehdr
+    Some(ehdr.e_entry + USER_IMAGE_BASE)
+
+fn byte_in(pml4: u64, at: u64) -> u8
+    let frame: u64 = vmm_pte_in(pml4, at) & PTE_ADDR_MASK
+    *(phys_to_virt(frame + at % PAGE_SIZE) as *u8)
+
+# Whether the kernel's own stores honour a read-only page.
+fn write_protected() -> bool
+    var cr0: u64 = 0
+    asm x86_64 (out cr0):
+        movq %cr0, %rax
+        movq %rax, {cr0}
+    (cr0 & CR0_WP) != 0
+
+# Whether a syscall may write a buffer at `at` in the space `pml4`.
+fn may_write(pml4: u64, at: u64) -> bool
+    let own: u64 = vmm_get_current_pml4()
+    vmm_switch_pml4(pml4)
+    let allowed: bool = uptr_check_write(at as *u8, 1) == 0
+    vmm_switch_pml4(own)
+    allowed
+
+# Set the debugger's breakpoint at `entry` in `p`, as SpawnTraced does.
+fn break_at(p: @Held, entry: u64) -> bool
+    let own: u64 = vmm_get_current_pml4()
+    vmm_switch_pml4(p.pml4)
+    let attached: bool = rdb_attach(p.pid, entry, USER_IMAGE_BASE).is_ok()
+    vmm_switch_pml4(own)
+    attached
+
+fn pair_shares(a: @Held, b: @Held, entry: u64) -> bool
+    let leaf_a: u64 = vmm_pte_in(a.pml4, entry)
+    let leaf_b: u64 = vmm_pte_in(b.pml4, entry)
+    let shared: u64 = program_frames()
+    klog("  the first process took ")
+    klog_dec(a.cost as i64)
+    klog(" pages, the second ")
+    klog_dec(b.cost as i64)
+    klog("; shared ")
+    klog_dec(shared as i64)
+    klog("\n")
+    let same: bool = (leaf_a & PTE_IMAGE) != 0 and leaf_a == leaf_b
+    if not expect(same, "the text is not one set of frames")
+        return false
+    if not expect(shared > 0 and a.cost == b.cost + shared, "the text was paid for twice")
+        return false
+    let writable: bool = (leaf_a & PTE_WRITABLE) != 0 or may_write(a.pml4, entry)
+    if not expect(not writable, "the text is writable")
+        return false
+    if not expect(write_protected(), "the kernel writes read-only pages")
+        return false
+    let first: u8 = byte_in(b.pml4, entry)
+    let broke: bool = break_at(a, entry)
+    rdb_forget(a.pid)
+    if not expect(broke and byte_in(a.pml4, entry) == INT3, "no breakpoint was set")
+        return false
+    expect(first != INT3 and byte_in(b.pml4, entry) == first, "the breakpoint is in both")
+
+fn spawn_pair(entry: u64) -> bool
+    let a: Held = match held_spawn()
+        Some(p) => p
+        None => return expect(false, "the first spawn failed")
+    let ok: bool = match held_spawn()
+        Some(b) =>
+            let shares: bool = pair_shares(@a, @b, entry)
+            held_drop(@b)
+            shares
+        None => expect(false, "the second spawn failed")
+    held_drop(@a)
+    ok
+
+# spawn-share: runs as pid 1, with nothing else running.
+pub fn spawn_share_self_test() -> bool
+    klog("\nTesting two processes of one program...\n")
+    let entry: u64 = match shared_entry()
+        Some(at) => at
+        None =>
+            klog("  skipped: /bin/init is not in the runtime tree\n")
+            return true
+    # Once unmeasured: the heap and the slots' stacks stay allocated.
+    drop_idle_programs()
+    if not spawn_pair(entry)
+        return false
+    drop_idle_programs()
+    let before: u64 = pmm_get_free_pages()
+    let ok: bool = spawn_pair(entry)
+    drop_idle_programs()
+    let all_back: bool = pmm_get_free_pages() == before and program_frames() == 0
+    ok and expect(all_back, "pages were not all given back")

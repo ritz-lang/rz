@@ -59,7 +59,7 @@ def test_exit_quiesces_on_the_kernel_pml4_before_anything_is_freed():
     assert body.index("vmm_switch_pml4(g_kernel_pml4)") < q
     assert q < body.index("cap_retire_held_shm(")
     assert q < body.index("cap_table_free_pid(")
-    assert q < body.index("vmm_free_pml4(my_pml4)")
+    assert q < body.index("space_free(proc_current_slot(), my_pml4)")
     assert "proc_exit_current" not in body[:q]
 
 

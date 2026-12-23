@@ -386,3 +386,69 @@ pub fn elf_fixup(image: [u8], relocs: @ElfRelocs, i: u64, bias: u64) -> Result<E
     if at % 8 != 0 or not elf_in_memory(elf_data, at, 8)
         return Err(ElfStatus.BadReloc)
     Ok(ElfFixup { at: at + bias, value: bias +% (*r).r_addend as u64 })
+
+# ============================================================================
+# Segments, page by page
+# ============================================================================
+# For an image elf_validate_image passed.
+
+# One PT_LOAD: what the loader puts in memory.
+pub struct LoadSegment
+    vaddr: u64                  # its link-time address
+    mem_len: u64
+    offset: u64                 # its file bytes, at the start of its memory
+    file_len: u64
+    flags: u32                  # PF_R, PF_W, PF_X
+
+# An image's PT_LOADs that take memory, in file order: elf_validate_image
+# let at most MAX_LOAD_SEGMENTS through.
+pub struct LoadSegments
+    list: [32]LoadSegment       # MAX_LOAD_SEGMENTS
+    count: i64
+
+impl LoadSegments
+    pub fn all(self: @LoadSegments) -> [LoadSegment]
+        let list: Span<LoadSegment> = @self.list
+        list.slice(0, self.count)
+
+# The segments of `image` that elf_load maps.
+pub fn elf_load_segments(image: [u8]) -> LoadSegments
+    let ehdr: *Elf64Ehdr = image.as_ptr() as *Elf64Ehdr
+    var found: LoadSegments
+    found.count = 0
+    for i in 0..ehdr.e_phnum as u64
+        let p: *Elf64Phdr = elf_phdr(image.as_ptr(), i)
+        if p.p_type == PT_LOAD and p.p_memsz > 0 and found.count < MAX_LOAD_SEGMENTS as i64
+            found.list[found.count] = LoadSegment {
+                vaddr: p.p_vaddr, mem_len: p.p_memsz, offset: p.p_offset, file_len: p.p_filesz,
+                flags: p.p_flags
+            }
+            found.count += 1
+    found
+
+const PAGE_BYTES: u64 = 4096
+
+# The part of one page a segment's file bytes fill.
+pub struct PagePart
+    at: i64                     # the offset in the page the bytes start at
+    bytes: [u8]
+
+impl LoadSegment
+    pub fn is_writable(self: @LoadSegment) -> bool
+        (self.flags & PF_W) != 0
+
+    # Whether its memory, file bytes or zeros, reaches the page at
+    # link-time address `page`.
+    pub fn reaches(self: @LoadSegment, page: u64) -> bool
+        self.vaddr < page + PAGE_BYTES and page < self.vaddr + self.mem_len
+
+    # What its file bytes put in the page at link-time address `page` of
+    # `image`: no bytes when none land in it.
+    pub fn page_part(self: @LoadSegment, image: [u8], page: u64) -> PagePart
+        let file_end: u64 = self.vaddr + self.file_len
+        let from: u64 = if self.vaddr > page then self.vaddr else page
+        let to: u64 = if file_end < page + PAGE_BYTES then file_end else page + PAGE_BYTES
+        if from >= to
+            return PagePart { at: 0, bytes: image.slice(0, 0) }
+        let start: i64 = (self.offset + (from - self.vaddr)) as i64
+        PagePart { at: (from - page) as i64, bytes: image.slice(start, start + (to - from) as i64) }

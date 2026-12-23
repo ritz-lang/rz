@@ -13,7 +13,7 @@
 
 import mm.uptr { USER_SPACE_END, uptr_validate_read }
 import mm.pmm { PAGE_SIZE }
-import mm.vmm { phys_to_virt, vmm_virt_to_phys }
+import mm.vmm { phys_to_virt, vmm_own_page, vmm_virt_to_phys }
 import arch.x86_64.exceptions { InterruptFrame }
 import boot_abi.portio { outb, inb, cpu_pause }
 import ritzlib.result { Result }
@@ -162,8 +162,9 @@ enum Copy
 
 # Copy between `bytes` and the current page table's user pages at `addr`.
 # Each page is reached through the kernel's direct map, so a breakpoint
-# lands in a read-only code page; a page that is not the program's
-# (unmapped, or kernel) is Unmapped, with nothing copied.
+# lands in a read-only code page, a copy of the program's own when it shares
+# that page. Unmapped for a page that is not the program's (unmapped, or
+# kernel), with nothing copied, and for one no copy could be had of.
 fn user_copy(addr: u64, bytes: [u8], dir: Copy) -> Result<(), MemoryFault>
     let len: u64 = bytes.len as u64
     if len == 0
@@ -177,9 +178,7 @@ fn user_copy(addr: u64, bytes: [u8], dir: Copy) -> Result<(), MemoryFault>
         let at: u64 = addr + done
         let in_page: u64 = PAGE_SIZE - (at & IN_PAGE_MASK)
         let n: u64 = if in_page < len - done then in_page else len - done
-        let phys: u64 = vmm_virt_to_phys(at & ~IN_PAGE_MASK)
-        if phys == 0
-            return Err(MemoryFault.Unmapped)
+        let phys: u64 = copy_frame(at & ~IN_PAGE_MASK, dir)?
         let mapped: *u8 = phys_to_virt(phys + (at & IN_PAGE_MASK)) as *u8
         for i in 0..n as i64
             match dir
@@ -187,6 +186,17 @@ fn user_copy(addr: u64, bytes: [u8], dir: Copy) -> Result<(), MemoryFault>
                 Copy.Write => *(mapped + i) = bytes[done as i64 + i]
         done += n
     Ok(())
+
+# The frame to copy the user page at `page` from, or to.
+fn copy_frame(page: u64, dir: Copy) -> Result<u64, MemoryFault>
+    match dir
+        Copy.Read =>
+            let phys: u64 = vmm_virt_to_phys(page)
+            if phys == 0 then Err(MemoryFault.Unmapped) else Ok(phys)
+        Copy.Write =>
+            match vmm_own_page(page)
+                Ok(frame) => Ok(frame)
+                Err(_) => Err(MemoryFault.Unmapped)
 
 # Set up COM2 for the debugger, once, at boot before any program can be
 # traced. Never again: a FIFO reset drops what rdb has already sent, and it

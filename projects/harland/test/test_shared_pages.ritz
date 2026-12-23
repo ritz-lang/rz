@@ -1,0 +1,407 @@
+# Harland - a program's read-only pages, shared by every process that runs
+# it (loader/shared.ritz), and the page-table marks that keep a process's
+# exit, munmap and writes off them (mm/vmm.ritz PTE_IMAGE).
+#
+# RAM is g_ram, reached through vmm_set_physmap_offset; each "process" is a
+# PML4 in it. Every leaf is kernel-only: a PTE_USER leaf flushes the TLB
+# with invlpg, which a hosted test can't run.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import goliath.blob_id { BlobId, blob_id_zero }
+import loader.image {
+    LoadSegment, LoadSegments, PagePart, elf_load_segments,
+    Elf64Ehdr, Elf64Phdr, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, EM_X86_64,
+    ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, PT_NOTE,
+}
+import loader.elf { page_with }
+import loader.shared {
+    program_close, program_frames, program_irqsave, program_map, program_open, program_reclaim,
+}
+import mm.pmm {
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page, pmm_free_page,
+    pmm_get_free_pages, pmm_range_has_free, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_set_reclaim,
+}
+import mm.vmm {
+    OwnError, PTE_ADDR_MASK, PTE_IMAGE, PTE_WRITABLE, phys_to_virt, vmm_free_user_pages,
+    vmm_map_page, vmm_own_page, vmm_pte_in, vmm_release_page, vmm_resident_pages,
+    vmm_resident_track, vmm_resident_untrack, vmm_set_physmap_offset, vmm_set_walk_pml4,
+}
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+# main.ritz's, which loader/elf.ritz names for elf_exec.
+pub fn alloc_user_stack() -> u64
+    0
+
+pub fn jump_to_userspace(entry: u64, stack: u64)
+    pass
+
+const PAGES: u64 = 256
+var g_bm: [32]u8
+const RAM_BYTES: i64 = 1052672   # (PAGES + 1) * PAGE_SIZE: room to align
+var g_ram: [RAM_BYTES]u8
+
+const BIAS: u64 = 0x1_0000_0000     # USER_IMAGE_BASE
+
+# The program: text in pages 0-1, rodata from the middle of page 1 into page
+# 2, data from the middle of page 2 to page 3. Pages 0 and 1 are shared.
+const IMAGE_BYTES: i64 = 20480
+const FILE_AT: u64 = 0x1000         # the file offset of link-time address 0
+const RODATA: u64 = 0x1800
+const DATA: u64 = 0x2800
+const DATA_END: u64 = 0x3100
+const NOTE_AT: u64 = 0x200
+const TEXT_PAGE: u64 = 0
+const MIXED_PAGE: u64 = 0x1000
+const DATA_PAGE: u64 = 0x2000
+const SHARED_FRAMES: u64 = 3        # two pages and their list
+
+var g_image: [IMAGE_BYTES]u8
+
+fn image() -> [u8]
+    @g_image
+
+fn put_segment(index: i64, kind: u32, flags: u32, from: u64, to: u64)
+    let table: *Elf64Phdr = (@g_image[ELF64_EHDR_SIZE as i64]) as *Elf64Phdr
+    *(table + index) = Elf64Phdr {
+        p_type: kind, p_flags: flags, p_offset: from + FILE_AT, p_vaddr: from, p_paddr: from,
+        p_filesz: to - from, p_memsz: to - from, p_align: PAGE_SIZE
+    }
+
+# The byte the file holds for link-time address `at`: never 0.
+fn file_byte(at: u64) -> u8
+    (at % 251) as u8 + 1
+
+fn put_image()
+    for i in 0..IMAGE_BYTES
+        g_image[i] = 0
+    let ehdr: *Elf64Ehdr = (@g_image[0]) as *Elf64Ehdr
+    let magic: [4]u8 = [0x7F, 'E', 'L', 'F']
+    for m in 0..4
+        ehdr.e_ident[m] = magic[m]
+    ehdr.e_ident[4] = ELFCLASS64
+    ehdr.e_ident[5] = ELFDATA2LSB
+    ehdr.e_type = ET_DYN
+    ehdr.e_machine = EM_X86_64
+    ehdr.e_phoff = ELF64_EHDR_SIZE as u64
+    ehdr.e_phentsize = ELF64_PHDR_SIZE
+    ehdr.e_phnum = 4
+    put_segment(0, PT_LOAD, PF_R | PF_X, 0, RODATA)
+    put_segment(1, PT_LOAD, PF_R, RODATA, DATA)
+    put_segment(2, PT_LOAD, PF_R | PF_W, DATA, DATA_END)
+    put_segment(3, PT_NOTE, PF_R, 0, 24)
+    let note: *Elf64Phdr = ((@g_image[ELF64_EHDR_SIZE as i64]) as *Elf64Phdr) + 3
+    note.p_offset = NOTE_AT
+    let words: *u32 = (@g_image[NOTE_AT as i64]) as *u32
+    *words = 8                      # the name's length
+    *(words + 1) = 4                # the descriptor's
+    *(words + 2) = 1                # the note's type
+    let name: [8]u8 = ['H', 'a', 'r', 'l', 'a', 'n', 'd', 0]
+    for n in 0..8
+        g_image[NOTE_AT as i64 + 12 + n] = name[n]
+    *(words + 5) = 1                # the ABI version
+    for at in 0..DATA_END
+        g_image[(FILE_AT + at) as i64] = file_byte(at)
+
+fn blob(n: u8) -> BlobId
+    var id: BlobId = blob_id_zero()
+    id.hash[31] = n
+    id
+
+# Fresh RAM and the program's file, with no program in the table.
+fn fresh()
+    pmm_irqsave(false)
+    program_irqsave(false)
+    pmm_fail_allocs_off()
+    while program_reclaim()
+        pass
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bm[0], PAGES)
+    pmm_mark_region_free(0, PAGES * PAGE_SIZE)
+    # A recycled frame holds its last owner's bytes.
+    for i in 0..RAM_BYTES
+        g_ram[i] = 0xEE
+    pmm_set_reclaim(program_reclaim)
+    put_image()
+
+# An empty page table, walked from now on.
+fn space() -> u64
+    let pml4: u64 = pmm_alloc_page()
+    let entries: Span<u64> = span_from_ptr<u64>(phys_to_virt(pml4) as *u64, 512)
+    entries.zero()
+    vmm_set_walk_pml4(pml4)
+    pml4
+
+[[test_helper]]
+fn opened(id: @BlobId) -> i64
+    match program_open(id, image(), BIAS)
+        Some(p) => p
+        None =>
+            assert false, "the program has pages to share"
+            -1
+
+fn end_space(pml4: u64)
+    vmm_free_user_pages(pml4)
+    pmm_free_page(pml4)
+
+fn frame_of(pml4: u64, page: u64) -> u64
+    vmm_pte_in(pml4, BIAS + page) & PTE_ADDR_MASK
+
+fn byte_at(pml4: u64, at: u64) -> u8
+    let page: u64 = at & ~(PAGE_SIZE - 1)
+    *(phys_to_virt(frame_of(pml4, page) + (at - page)) as *u8)
+
+[[test]]
+fn test_two_users_of_a_program_map_one_set_of_frames() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let before: u64 = pmm_get_free_pages()
+    let a: i64 = opened(@key)
+    assert before - pmm_get_free_pages() == SHARED_FRAMES, "the first use fills them"
+    let b: i64 = opened(@key)
+    assert a == b, "the same program"
+    assert before - pmm_get_free_pages() == SHARED_FRAMES, "the second takes none"
+    let first: u64 = space()
+    assert program_map(a, PTE_WRITABLE), "map the first"
+    let second: u64 = space()
+    assert program_map(b, PTE_WRITABLE), "map the second"
+    assert frame_of(first, TEXT_PAGE) != 0, "mapped"
+    assert frame_of(first, TEXT_PAGE) == frame_of(second, TEXT_PAGE), "one text frame"
+    assert frame_of(first, MIXED_PAGE) == frame_of(second, MIXED_PAGE), "one text and rodata frame"
+    let leaf: u64 = vmm_pte_in(first, BIAS + TEXT_PAGE)
+    assert (leaf & PTE_IMAGE) != 0, "marked"
+    assert (leaf & PTE_WRITABLE) == 0, "never writable"
+    0
+
+[[test]]
+fn test_shared_pages_hold_the_files_bytes() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let pml4: u64 = space()
+    assert program_map(id, 0), "map"
+    for at in 0..DATA_PAGE
+        assert byte_at(pml4, at) == file_byte(at), "text, then rodata"
+    0
+
+[[test]]
+fn test_a_page_a_writable_segment_reaches_is_not_shared() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let pml4: u64 = space()
+    assert program_map(id, 0), "map"
+    assert vmm_pte_in(pml4, BIAS + DATA_PAGE) == 0, "rodata's end and data share a page"
+    assert vmm_pte_in(pml4, BIAS + DATA_PAGE + PAGE_SIZE) == 0, "data"
+    0
+
+# The bytes past a read-only segment's file bytes are zero, not what the
+# frame's last owner left.
+[[test]]
+fn test_the_rest_of_a_shared_page_is_zero() -> i32
+    fresh()
+    put_segment(1, PT_LOAD, PF_R, RODATA, RODATA + 0x10)
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let pml4: u64 = space()
+    assert program_map(id, 0), "map"
+    assert byte_at(pml4, RODATA + 0xF) == file_byte(RODATA + 0xF), "the last file byte"
+    for at in (RODATA + 0x10)..DATA_PAGE
+        assert byte_at(pml4, at) == 0, "nothing of the frame's last owner"
+    0
+
+[[test]]
+fn test_an_exit_leaves_the_frames_to_the_other_user() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let start: u64 = pmm_get_free_pages()
+    let a: i64 = opened(@key)
+    let first: u64 = space()
+    assert program_map(a, 0), "map the first"
+    let b: i64 = opened(@key)
+    let second: u64 = space()
+    assert program_map(b, 0), "map the second"
+    end_space(first)
+    program_close(a)
+    let text: u64 = frame_of(second, TEXT_PAGE)
+    assert not pmm_range_has_free(text, PAGE_SIZE), "the exit freed no shared frame"
+    assert not program_reclaim(), "a program in use is not idle"
+    assert byte_at(second, 7) == file_byte(7), "the other still runs it"
+    end_space(second)
+    program_close(b)
+    assert program_reclaim(), "idle now"
+    assert program_frames() == 0, "nothing is shared any more"
+    assert pmm_get_free_pages() == start, "every frame came back"
+    0
+
+[[test]]
+fn test_idle_programs_stay_within_the_budget() -> i32
+    fresh()
+    # 1/32 of 256 pages is 8 frames: two idle programs of three, not three.
+    for n in 1..4
+        let key: BlobId = blob(n as u8)
+        program_close(opened(@key))
+    assert program_frames() == 2 * SHARED_FRAMES, "the oldest made way"
+    let free: u64 = pmm_get_free_pages()
+    let newest: BlobId = blob(3)
+    program_close(opened(@newest))
+    assert pmm_get_free_pages() == free, "the newest was kept"
+    0
+
+# pmm_alloc_page takes idle programs' frames before it fails.
+[[test]]
+fn test_memory_running_out_takes_idle_programs() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let used: i64 = opened(@key)
+    let other: BlobId = blob(2)
+    program_close(opened(@other))
+    let free: u64 = pmm_get_free_pages()
+    var got: u64 = 0
+    while pmm_alloc_page() != 0
+        got += 1
+    assert got == free + SHARED_FRAMES, "the idle program's frames, not the used one's"
+    assert program_frames() == SHARED_FRAMES, "the one in use stays"
+    program_close(used)
+    0
+
+[[test]]
+fn test_a_program_that_does_not_fit_leaves_nothing() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let free: u64 = pmm_get_free_pages()
+    for n in 0..SHARED_FRAMES
+        pmm_fail_allocs_after(n)
+        let id: Option<i64> = program_open(@key, image(), BIAS)
+        pmm_fail_allocs_off()
+        assert id.is_none(), "no frame left"
+        assert pmm_get_free_pages() == free, "what it took came back"
+    0
+
+[[test]]
+fn test_an_image_the_loader_refuses_is_not_shared() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    assert program_open(@key, image().slice(0, 100), BIAS).is_none(), "cut short"
+    g_image[0] = 0
+    assert program_open(@key, image(), BIAS).is_none(), "no ELF"
+    assert program_frames() == 0, "nothing kept"
+    0
+
+[[test]]
+fn test_a_program_with_no_read_only_page_is_not_shared() -> i32
+    fresh()
+    put_segment(0, PT_LOAD, PF_R | PF_W, 0, RODATA)
+    put_segment(1, PT_LOAD, PF_R | PF_W, RODATA, DATA)
+    let key: BlobId = blob(1)
+    assert program_open(@key, image(), BIAS).is_none(), "all of it is writable"
+    0
+
+# Only the segments that take memory are kept, however many headers there
+# are: the page walk visits them once per page.
+[[test]]
+fn test_load_segments_are_the_loads_that_take_memory() -> i32
+    fresh()
+    put_segment(1, PT_LOAD, PF_R, RODATA, RODATA)
+    let found: LoadSegments = elf_load_segments(image())
+    let segments: [LoadSegment] = found.all()
+    assert segments.len == 2, "text and data: no empty load, no note"
+    assert segments[0].vaddr == 0 and not segments[0].is_writable(), "text"
+    assert segments[1].vaddr == DATA and segments[1].is_writable(), "data"
+    assert not segments[1].reaches(MIXED_PAGE), "the page below it"
+    assert segments[1].reaches(DATA_PAGE) and segments[1].reaches(DATA_PAGE + PAGE_SIZE), "its two"
+    assert not segments[1].reaches(DATA_PAGE + 2 * PAGE_SIZE), "the page above it"
+    0
+
+# A relocation or a breakpoint writes the process's own copy.
+[[test]]
+fn test_owning_a_page_leaves_the_shared_frame_alone() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let other: u64 = space()
+    assert program_map(id, 0), "map the other"
+    let pml4: u64 = space()
+    assert vmm_resident_track(pml4), "count its frames"
+    assert program_map(id, 0), "map"
+    assert vmm_resident_pages(pml4).unwrap_or(9) == 0, "shared frames are not its own"
+    match vmm_own_page(BIAS + 0x10)
+        Ok(frame) => *(phys_to_virt(frame) as *u8) = 0xCC
+        Err(_) =>
+            assert false, "a frame of its own"
+    assert byte_at(pml4, 0) == 0xCC, "written"
+    assert byte_at(pml4, 1) == file_byte(1), "the rest was copied"
+    assert byte_at(other, 0) == file_byte(0), "the other process does not see it"
+    let leaf: u64 = vmm_pte_in(pml4, BIAS)
+    assert (leaf & (PTE_IMAGE | PTE_WRITABLE)) == 0, "its own, still read-only"
+    assert vmm_resident_pages(pml4).unwrap_or(9) == 1, "counted as its own"
+    match vmm_own_page(BIAS)
+        Ok(again) =>
+            assert again == (leaf & PTE_ADDR_MASK), "owned once"
+        Err(_) =>
+            assert false, "owned already"
+    vmm_resident_untrack(pml4)
+    0
+
+[[test]]
+fn test_owning_a_page_fails_by_name() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let pml4: u64 = space()
+    assert program_map(id, 0), "map"
+    match vmm_own_page(BIAS + DATA_PAGE)
+        Ok(_) =>
+            assert false, "nothing is mapped there"
+        Err(e) =>
+            assert e == OwnError.NotMapped, "not mapped"
+    let shared: u64 = vmm_pte_in(pml4, BIAS)
+    pmm_fail_allocs_after(0)
+    let failed: Result<u64, OwnError> = vmm_own_page(BIAS)
+    pmm_fail_allocs_off()
+    match failed
+        Ok(_) =>
+            assert false, "no frame for the copy"
+        Err(e) =>
+            assert e == OwnError.NoFrame, "no frame"
+    assert vmm_pte_in(pml4, BIAS) == shared, "the leaf is as it was"
+    0
+
+# An ELF may ask for its text where munmap reaches: unmapping it must not
+# free a frame other processes run from.
+[[test]]
+fn test_releasing_a_page_frees_only_an_owned_frame() -> i32
+    fresh()
+    let key: BlobId = blob(1)
+    let id: i64 = opened(@key)
+    let pml4: u64 = space()
+    assert program_map(id, 0), "map"
+    let own: u64 = pmm_alloc_page()
+    assert vmm_map_page(BIAS + DATA_PAGE, own, 0) == 0, "a page of its own"
+    let free: u64 = pmm_get_free_pages()
+    vmm_release_page(BIAS + TEXT_PAGE)
+    assert vmm_pte_in(pml4, BIAS + TEXT_PAGE) == 0, "unmapped"
+    assert pmm_get_free_pages() == free, "the shared frame is not freed"
+    vmm_release_page(BIAS + DATA_PAGE)
+    assert vmm_pte_in(pml4, BIAS + DATA_PAGE) == 0, "unmapped too"
+    assert pmm_get_free_pages() == free + 1, "its own frame is"
+    0
+
+# A page the process gets for itself holds the file's bytes and zeros, never
+# what the frame's last owner left.
+[[test]]
+fn test_a_private_page_is_zero_around_its_file_bytes() -> i32
+    fresh()
+    let part = PagePart { at: 0x10, bytes: image().slice(FILE_AT as i64, FILE_AT as i64 + 0x20) }
+    let frame: u64 = page_with(@part)
+    assert frame != 0, "a frame"
+    let page: *u8 = phys_to_virt(frame) as *u8
+    for i in 0..PAGE_SIZE as i64
+        let want: u8 = if 0x10 <= i < 0x30 then file_byte(i as u64 - 0x10) else 0
+        assert *(page + i) == want, "file bytes, zero around them"
+    0

@@ -8,6 +8,7 @@
 import klog { klog, klog_hex, klog_dec }
 import ritzlib.option
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_free_page, pmm_mark_region_used, pmm_get_total_pages, pmm_range_has_free, pmm_set_physmap_offset }
 import ritzlib.cpu { CpuidRegs, cpuid }
 import io { rdmsr, wrmsr }
@@ -41,6 +42,13 @@ pub const PTE_SHM: u64 = 1024
 # mmap and not yet touched (vmm_reserve_demand_page). The leaf holds the
 # flags the page will have and no frame; the first access faults one in.
 pub const PTE_DEMAND: u64 = 2048
+# Bit 52, the OS's too: a non-owning leaf onto a read-only page of a program
+# image that every process running it maps (loader/shared.ritz). The program
+# owns the frame. Never set with PTE_WRITABLE: who has to write the page
+# takes a copy of its own first (vmm_own_page).
+pub const PTE_IMAGE: u64 = 1 << 52
+# A leaf with one of these maps a frame its address space does not own.
+const PTE_NOT_OWNED: u64 = PTE_DEVICE | PTE_SHM | PTE_IMAGE
 
 # Address masks
 # Physical address mask (bits 12-51) = 0x000FFFFFFFFFF000
@@ -190,6 +198,7 @@ pub fn vmm_cpu_init()
     let c: i32 = vmm_cpu()
     pc_active_pml4[c] = cr3
     pc_edit_pml4[c] = cr3
+    enable_write_protect()
     # CR4.PCIDE is per logical processor; the trampoline loaded a plain CR3,
     # so the AP joins the tagged-TLB path here too.
     if g_pcid_enabled
@@ -325,8 +334,8 @@ pub fn vmm_pcid_synced(cpu: i32, pcid: u32)
 # vmm_clear_leaf_in (and the unmaps built on them) keep the count of the
 # space they edit, so it is right whichever process is current: spawn maps
 # a child's pages while its parent runs. A frame is the space's own when its
-# leaf is in the lower half and is neither MMIO (PTE_DEVICE) nor shared
-# (PTE_SHM), the same test vmm_free_user_pt frees by. A slot is claimed by
+# leaf is in the lower half and carries no PTE_NOT_OWNED mark, the same test
+# vmm_free_user_pt frees by. A slot is claimed by
 # compare-and-swap and never moves while tracked, so a count is added to
 # without a lock; an untracked space (the kernel's, a boot test's) counts
 # nothing.
@@ -377,7 +386,7 @@ pub fn vmm_resident_pages(pml4: u64) -> Option<u64>
 
 fn owned_leaf(vaddr: u64, leaf: u64) -> bool
     let user_half = vmm_pml4_index(vaddr) < USER_PML4_ENTRIES
-    user_half and (leaf & PTE_PRESENT) != 0 and (leaf & (PTE_DEVICE | PTE_SHM)) == 0
+    user_half and (leaf & PTE_PRESENT) != 0 and (leaf & PTE_NOT_OWNED) == 0
 
 # `pml4`'s count, moved by `delta` frames when `leaf` at `vaddr` is its own.
 fn resident_move(pml4: u64, vaddr: u64, leaf: u64, delta: i64)
@@ -537,8 +546,17 @@ pub fn vmm_init()
     pc_active_pml4[vmm_cpu()] = g_kernel_pml4_phys
     pc_edit_pml4[vmm_cpu()] = g_kernel_pml4_phys
     vmm_enable_nx()
+    enable_write_protect()
     # Tagged TLB entries, after g_kernel_pml4_phys is known.
     vmm_enable_pcid()
+
+# Set CR0.WP on this CPU: the kernel's own stores fault on a read-only page
+# too, so no syscall can write a shared program page through a user address.
+fn enable_write_protect()
+    asm x86_64:
+        movq %cr0, %rax
+        orq $0x10000, %rax
+        movq %rax, %cr0
 
 # Turn on EFER.NXE if the CPU has NX (CPUID 0x80000001 EDX bit 20). Only the
 # BSP runs page tables with NX set: APs halt in ap_entry.
@@ -950,24 +968,103 @@ pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
 # Unmap a single 4KB page
 # Returns the physical address that was mapped, or 0 if not mapped. An
 # untouched demand page (PTE_DEMAND) is cleared too, and gives 0: it has no
-# frame.
+# frame. The frame may not be the caller's to free: vmm_release_page asks.
 pub fn vmm_unmap_page(vaddr: u64) -> u64
-    let pt_phys: u64 = match vmm_leaf_table_in(vmm_pml4_phys(), vaddr)
+    let leaf: u64 = take_leaf(vmm_pml4_phys(), vaddr)
+    if leaf != 0
+        vmm_flush_tlb(vaddr)
+    leaf & PTE_ADDR_MASK
+
+# Unmap the user page at vaddr and free its frame if the space owned it: a
+# program may have asked for its image where munmap reaches, and a shared
+# frame stays its program's (PTE_IMAGE).
+pub fn vmm_release_page(vaddr: u64)
+    let pml4: u64 = vmm_pml4_phys()
+    let leaf: u64 = take_leaf(pml4, vaddr)
+    if leaf == 0
+        return
+    vmm_flush_space(pml4, vaddr, 1)
+    if owned_leaf(vaddr, leaf)
+        pmm_free_page(leaf & PTE_ADDR_MASK)
+
+# Clear vaddr's 4 KiB leaf in `pml4`, with no TLB flush: the present leaf
+# that was there, or 0. An untouched demand page is cleared and gives 0: it
+# was in no TLB and has no frame.
+fn take_leaf(pml4: u64, vaddr: u64) -> u64
+    let table: u64 = match vmm_leaf_table_in(pml4, vaddr)
         Some(t) => t
         None => return 0
-    let pti: u64 = vmm_pt_index(vaddr)
-    let pt_entry: u64 = vmm_get_entry(pt_phys, pti)
-    if (pt_entry & PTE_PRESENT) == 0
-        # Not present, so not in any TLB: no flush.
-        if (pt_entry & PTE_DEMAND) != 0
-            vmm_set_entry(pt_phys, pti, 0)
+    let index: u64 = vmm_pt_index(vaddr)
+    let leaf: u64 = vmm_get_entry(table, index)
+    if leaf_taken(leaf)
+        vmm_set_entry(table, index, 0)
+    if (leaf & PTE_PRESENT) == 0
         return 0
+    resident_move(pml4, vaddr, leaf, -1)
+    vmm_pcid_changed(vmm_pcid_of(pml4))
+    leaf
 
-    vmm_set_entry(pt_phys, pti, 0)
-    resident_move(vmm_pml4_phys(), vaddr, pt_entry, -1)
-    vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
-    vmm_flush_tlb(vaddr)
-    return pt_entry & PTE_ADDR_MASK
+# ============================================================================
+# Shared program pages
+# ============================================================================
+
+# A read-only page of a program image: the frame that holds it for every
+# process, and its link-time address.
+pub struct SharedPage
+    at: u64
+    frame: u64
+
+# Map `pages`, in address order, `bias` above their link-time addresses in
+# the walk PML4 with `flags`, never writable, as leaves the space does not
+# own (PTE_IMAGE). The leaves must be empty. One walk per page table. False
+# when a page table can't be had; the pages mapped so far stay.
+pub fn vmm_map_shared(pages: [SharedPage], bias: u64, flags: u64) -> bool
+    let marks: u64 = (flags & ~PTE_WRITABLE) | PTE_PRESENT | PTE_IMAGE
+    var table: u64 = 0
+    var table_of: u64 = 0           # the 2 MiB region `table` maps
+    for p in pages
+        let vaddr: u64 = p.at + bias
+        let region: u64 = vaddr / TWO_MB
+        if table == 0 or region != table_of
+            table = match demand_leaf_table(vaddr, flags)
+                Ok(t) => t
+                Err(_) => return false
+            table_of = region
+        vmm_set_entry(table, vmm_pt_index(vaddr), p.frame | marks)
+    true
+
+# Why a page could not become the space's own.
+pub enum OwnError
+    NotMapped       # no present 4 KiB page there
+    NoFrame         # no frame for the copy
+
+# The frame of the page holding vaddr in the walk PML4, the space's own to
+# write through the physmap: a shared program page (PTE_IMAGE) is replaced
+# by a private copy first, with the same permissions.
+pub fn vmm_own_page(vaddr: u64) -> Result<u64, OwnError>
+    let pml4: u64 = vmm_pml4_phys()
+    let table: u64 = match vmm_leaf_table_in(pml4, vaddr)
+        Some(t) => t
+        None => return Err(OwnError.NotMapped)
+    let leaf: u64 = vmm_get_entry(table, vmm_pt_index(vaddr))
+    if (leaf & PTE_PRESENT) == 0
+        return Err(OwnError.NotMapped)
+    let shared: u64 = leaf & PTE_ADDR_MASK
+    if (leaf & PTE_IMAGE) == 0
+        return Ok(shared)
+    let copy: u64 = pmm_alloc_page()
+    if copy == 0
+        return Err(OwnError.NoFrame)
+    frame_bytes(copy).copy_from(frame_bytes(shared))
+    let own: u64 = copy | (leaf & ~PTE_ADDR_MASK & ~PTE_IMAGE)
+    vmm_set_entry(table, vmm_pt_index(vaddr), own)
+    resident_move(pml4, vaddr, own, 1)
+    vmm_flush_space(pml4, vaddr, 1)
+    Ok(copy)
+
+# A frame's bytes, through the physmap.
+pub fn frame_bytes(phys: u64) -> [u8]
+    span_from_ptr<u8>(phys_to_virt(phys) as *u8, PAGE_SIZE as i64)
 
 # ============================================================================
 # Demand-paged anonymous memory
@@ -1627,16 +1724,7 @@ pub fn vmm_unmap_page_in(pml4: u64, vaddr: u64) -> u64
 # flushes where the space is live (mm/tlb.ritz batches one INVPCID per page,
 # or a whole PCID).
 pub fn vmm_clear_leaf_in(pml4: u64, vaddr: u64) -> u64
-    let pt: u64 = match vmm_leaf_table_in(pml4, vaddr)
-        Some(t) => t
-        None => return 0
-    let pt_entry: u64 = vmm_get_entry(pt, vmm_pt_index(vaddr))
-    if (pt_entry & PTE_PRESENT) == 0
-        return 0
-    vmm_set_entry(pt, vmm_pt_index(vaddr), 0)
-    resident_move(pml4, vaddr, pt_entry, -1)
-    vmm_pcid_changed(vmm_pcid_of(pml4))
-    pt_entry & PTE_ADDR_MASK
+    take_leaf(pml4, vaddr) & PTE_ADDR_MASK
 
 # The address just past the highest leaf mapped in the 512 GiB PML4 slot at
 # `slot_base` in `pml4`, or slot_base when the slot maps nothing: the next
@@ -1799,9 +1887,10 @@ fn vmm_free_user_pt(pt_phys: u64)
     while pt_idx < 512
         let pt_entry: u64 = vmm_get_entry(pt_phys, pt_idx)
         # Owned pages only: a PTE_DEVICE frame is MMIO, not the PMM's, and
-        # may lie below the top of RAM; a PTE_SHM frame belongs to
-        # its ShmObject, which outlives this mapping.
-        if (pt_entry & PTE_PRESENT) != 0 and (pt_entry & (PTE_DEVICE | PTE_SHM)) == 0
+        # may lie below the top of RAM; a PTE_SHM frame belongs to its
+        # ShmObject and a PTE_IMAGE one to its program, which outlive this
+        # mapping.
+        if (pt_entry & PTE_PRESENT) != 0 and (pt_entry & PTE_NOT_OWNED) == 0
             pmm_free_page(pt_entry & PTE_ADDR_MASK)
         pt_idx = pt_idx + 1
 
@@ -1811,8 +1900,8 @@ fn vmm_free_user_pt(pt_phys: u64)
 # or its frames would be reused under a live CR3 (and its TLB). A CPU that
 # a process leaves loads the kernel's PML4 first (vmm_load_kernel_pml4), so
 # this never fires; if it does, the hierarchy is leaked with a log line
-# rather than freed under a CPU that runs on it.
-pub fn vmm_free_pml4(pml4: u64)
+# rather than freed under a CPU that runs on it. Whether it was freed.
+pub fn vmm_free_pml4(pml4: u64) -> bool
     let loaded: i32 = vmm_pml4_loaded_on(pml4, -1)
     if loaded >= 0 or pml4 == g_kernel_pml4_phys
         klog("[vmm] vmm_free_pml4: PML4 0x")
@@ -1820,7 +1909,7 @@ pub fn vmm_free_pml4(pml4: u64)
         klog(" is still loaded on cpu ")
         klog_dec(loaded as i64)
         klog(": not freed\n")
-        return
+        return false
     # Retire the space's PCID before its frames can be reused: entries still
     # tagged with it are made stale for every CPU.
     vmm_pcid_release(pml4)
@@ -1830,3 +1919,4 @@ pub fn vmm_free_pml4(pml4: u64)
 
     # Then free the PML4 itself
     pmm_free_page(pml4)
+    true
