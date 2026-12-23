@@ -117,6 +117,44 @@ def test_the_lexer_emits_no_layout_inside_brackets(name):
     assert relayout(tokens, set()) == tokens
 
 
+# name -> source whose generic parameter list spans lines
+GENERIC_LISTS = {
+    "fn": "fn f<\n    A,\n    B: C<\n        A>,\n>(a: A) -> A\n    a\n",
+    "struct": "struct S<\n    A,\n>\n    a: A\n",
+    "enum": "enum E<\n    A,\n>\n    V(A)\n",
+    "trait": "trait T<\n    A,\n>\n    fn f(self: @Self) -> A\n",
+    "impl": "impl<\n    A,\n> S<A>\n    fn f(self: @S<A>) -> i32\n        0\n",
+    "closed_by_a_double_gt": "struct S<\n    A: C<A>>\n    a: A\n",
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", sorted(GENERIC_LISTS))
+def test_a_generic_parameter_list_may_span_lines(name):
+    source = GENERIC_LISTS[name]
+    parse(source)
+    tokens = tokenize(source)
+    layout = [t.type for t in tokens if t.type in LAYOUT]
+    assert layout[:2] == [TokenType.NEWLINE, TokenType.INDENT], layout
+    assert relayout(tokens, set()) == tokens
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", [
+    "fn f<A(a: A)\n    a\n",
+    "fn f<A: C<A>(a: A)\n    a\n",
+])
+def test_an_unclosed_generic_list_ends_at_the_parameters(source):
+    layout = [t.type for t in tokenize(source) if t.type in LAYOUT]
+    assert layout == [TokenType.NEWLINE, TokenType.INDENT,
+                      TokenType.NEWLINE, TokenType.DEDENT], layout
+
+
+@pytest.mark.unit
+def test_a_comparison_opens_no_bracket():
+    assert [t.type for t in tokenize("a <\nb\n")].count(TokenType.NEWLINE) == 2
+
+
 def _msg(bracket):
     return f"a block can't open inside `{bracket}`: bind the `if`/`match` to a `let` first"
 

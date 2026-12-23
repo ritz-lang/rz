@@ -165,7 +165,8 @@ fn two() -> i32
 
 A line that does not end in an operator ends the statement, even when the
 next line could carry on the expression: `x = x + 1` followed by `-x` is two
-statements. Inside `(`, `[` or `{` line breaks and indentation are ignored
+statements. Inside `(`, `[` or `{`, and inside the `<...>` of a declaration's
+generic parameters (§11.1), line breaks and indentation are ignored
 altogether. So no block can open there: a multi-line `if` or `match` inside
 brackets is an error; bind it to a `let` first (LARB R46a). The error names
 the bracket and points at the `if` or `match`. A one-line
@@ -5835,6 +5836,17 @@ fn main() -> i32
     identity<i32>(x)
 ```
 
+A declaration's generic parameter list may break across lines and end in a
+comma, on a `fn`, `struct`, `enum`, `trait` or `impl`:
+
+```ritz
+fn second_of<
+    A,
+    B,
+>(a: A, b: B) -> B
+    b
+```
+
 A call usually takes its type arguments from its arguments (§4.4). It can
 also spell them out, `identity<i32>(x)`, and must when no argument binds a
 parameter, as in `vec_new<*Node>()`. An explicit list has one type per
@@ -9790,8 +9802,8 @@ expr         := binary | unary | cast | call | field | index | try | match
 syntax: methods are resolved statically from the receiver's concrete type
 (§12.2), so a declaration adds nothing to the emitted module.
 
-Parameter lists and call argument lists accept one trailing comma, so a
-one-item-per-line list can end each line with `,`.
+Parameter lists, generic parameter lists and call argument lists accept one
+trailing comma, so a one-item-per-line list can end each line with `,`.
 
 ### B. Compilation
 

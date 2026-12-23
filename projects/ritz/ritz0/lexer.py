@@ -26,6 +26,9 @@ from ref_rules import DOLLAR_OUTSIDE_ASM
 # the line continues an expression (R46).
 UNMATCHED_INDENT = "Unindent does not match any outer indentation level"
 
+# The keywords whose declared name a generic parameter list may follow.
+_GENERIC_DECLS = (TokenType.FN, TokenType.STRUCT, TokenType.ENUM, TokenType.TRAIT)
+
 
 class EscapeError(Exception):
     """A bad escape; the caller attaches the span (the escape char's)."""
@@ -112,12 +115,15 @@ class Lexer:
         self.asm_state = None       # None, 'header' or 'raw'
         self.asm_base = 0           # the `asm` line's indentation
         self.asm_body = False       # the body's INDENT has been pushed
-        # Open ( [ { (spec §2.2).  Inside them a line break and
-        # the next line's indentation are whitespace: no NEWLINE, INDENT or
-        # DEDENT (ritz1 lexer.ritz's bracket_depth).  `[[` opens two, as the
-        # parser closes it with two `]`.  This also lets an asm header's
-        # clause list span lines.
-        self.bracket_depth = 0
+        # The open ( [ { and generic parameter lists' < (spec §2.2), innermost
+        # last.  Inside them a line break and the next line's indentation are
+        # whitespace: no NEWLINE, INDENT or DEDENT (ritz1 lexer.ritz's
+        # bracket_kinds).  `[[` opens two, as the parser closes it with two
+        # `]`.  This also lets an asm header's clause list span lines.
+        self.brackets: List[TokenType] = []
+        # The last two tokens, older first: what tells a declaration's `<`
+        # from a comparison's.
+        self.recent = (None, None)
 
     def _span(self, length: int = 1) -> Span:
         """Create a span at the current position."""
@@ -779,15 +785,44 @@ class Lexer:
             self.asm_state = 'header'
             self.asm_base = self.line_indent
             self.asm_body = False
-        tt = tok.type
+        self._track_bracket(tok.type)
+        self.recent = (self.recent[1], tok.type)
+        return tok
+
+    def _track_bracket(self, tt: TokenType) -> None:
+        """Open or close the brackets token `tt` does (see __init__)."""
+        if tt == TokenType.LPAREN and self.recent[1] in (
+                TokenType.IDENT, TokenType.GT, TokenType.RSHIFT):
+            # No type has a `(` here: it opens the fn's parameters, and the
+            # list before it was never closed.
+            self._close_angles(len(self.brackets))
         if tt in (TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE):
-            self.bracket_depth += 1
+            self.brackets.append(tt)
         elif tt == TokenType.LBRACKET2:
-            self.bracket_depth += 2
+            self.brackets += [TokenType.LBRACKET, TokenType.LBRACKET]
         elif tt in (TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE):
             # A close with nothing open is the parser's to report.
-            self.bracket_depth = max(0, self.bracket_depth - 1)
-        return tok
+            if self.brackets:
+                self.brackets.pop()
+        elif tt == TokenType.LT and self._opens_angle():
+            self.brackets.append(tt)
+        elif tt == TokenType.GT:
+            self._close_angles(1)
+        elif tt == TokenType.RSHIFT:
+            self._close_angles(2)
+
+    def _opens_angle(self) -> bool:
+        """Whether a `<` here opens a declaration's generic parameter list
+        (`fn f<`, `impl<`), or a bound's arguments inside one."""
+        return (self.recent[0] in _GENERIC_DECLS
+                or self.recent[1] == TokenType.IMPL
+                or self.brackets[-1:] == [TokenType.LT])
+
+    def _close_angles(self, most: int) -> None:
+        """Close up to `most` innermost brackets, while they are `<`."""
+        while most > 0 and self.brackets[-1:] == [TokenType.LT]:
+            self.brackets.pop()
+            most -= 1
 
     def _next_token(self) -> Token:
         # Return pending tokens first (from indentation handling)
@@ -828,10 +863,10 @@ class Lexer:
         # Skip horizontal whitespace and comments
         self._skip_whitespace_and_comments()
 
-        # Inside ( [ { a line break and the next line's indentation are
+        # Inside brackets a line break and the next line's indentation are
         # whitespace (spec §2.2); so is a blank or comment-only
         # line.
-        while self._peek() == '\n' and self.bracket_depth > 0:
+        while self._peek() == '\n' and self.brackets:
             self._advance()
             self._skip_whitespace_and_comments()
 
@@ -850,7 +885,7 @@ class Lexer:
         if self._peek() == '\0':
             # The last line ends without a newline of its own; inside a
             # bracket nothing ends, and the bracket is what stays open.
-            if self.bracket_depth > 0:
+            if self.brackets:
                 self.indent_stack = self.indent_stack[:1]
             elif self.last_token_type not in (None, TokenType.NEWLINE, TokenType.INDENT,
                                               TokenType.DEDENT):
