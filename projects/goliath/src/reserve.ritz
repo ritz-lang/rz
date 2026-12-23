@@ -7,28 +7,13 @@
 # function of the tree's height as the operation starts, its arguments and
 # the copies kept of each metadata block, and holds on a tree of any shape.
 
-import goliath.format { BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT, TAG_LEN }
-import goliath.ref { PLACE_SIZE, REF_SIZE }
-import goliath.node { NODE_HEADER_LEN, NODE_TRAILER_LEN }
-import goliath.tree_body { TREE_KEY_MAX, BRANCH_ITEM_HEAD }
+import ritzlib.option { Option }
+import goliath.format { BLOCK_SIZE, TAG_LEN }
+import goliath.tree_cost { deadlist_nodes, entries_dropped, levels_of, nodes_dirtied }
 import goliath.zil_record { LOG_WRITE_MAX }
 import goliath.gang { GANG_HEADER_BLOCKS }
 import goliath.txg { Groups, Space, RootSink, node_place_blocks }
 import goliath.tree { NodeStore }
-
-# The most bytes one branch takes in a node: the longest key and its Ref,
-# its Place, and the Ref copy a sealed node keeps.
-const BRANCH_MAX_BYTES: i64 = BRANCH_ITEM_HEAD + TREE_KEY_MAX + 2 * REF_SIZE + PLACE_SIZE
-
-# The bytes a sealed node has for its branches.
-const NODE_BRANCH_ROOM: i64 = NODE_SIZE - NODE_HEADER_LEN - NODE_TRAILER_LEN - TAG_LEN
-
-# Branches of the longest kind that fit one node.
-const LONGEST_BRANCHES: i64 = NODE_BRANCH_ROOM / BRANCH_MAX_BYTES
-
-# Inserts after a root split before the new root, made with two branches and
-# taking at most one more per insert, can itself split.
-pub const ROOT_SPLIT_GAP: i64 = LONGEST_BRANCHES + 1 - 2
 
 # Blocks `bytes` take on the device.
 fn blocks_of(bytes: i64) -> i64
@@ -143,37 +128,50 @@ pub struct Reserve
     levels: i64             # the tree's levels: Tree.height() + 1
     meta_copies: i64        # copies of each metadata block: 1, or 2 where metadata is duplicated
     seal: PoolSeal
+    deadlist: Option<i64>   # the root tree's levels, when a snapshot may keep what is dropped
 
 impl Reserve
     # The bounds for a tree whose root is at level `height` (Tree.height).
     pub fn new(height: i64, meta_copies: i64, seal: PoolSeal) -> Reserve
-        let levels: i64 = if height + 1 > MAX_HEIGHT then MAX_HEIGHT else height + 1
-        Reserve { levels: levels, meta_copies: meta_copies, seal: seal }
+        Reserve {
+            levels: levels_of(height),
+            meta_copies: meta_copies,
+            seal: seal,
+            deadlist: None,
+        }
+
+    # These bounds for a dataset with a snapshot, in a pool whose root tree
+    # is of height `root_height`: what a change drops may go on a deadlist.
+    pub fn with_deadlist(self: Reserve, root_height: i64) -> Reserve
+        Reserve {
+            levels: self.levels,
+            meta_copies: self.meta_copies,
+            seal: self.seal,
+            deadlist: Some(levels_of(root_height)),
+        }
 
     fn sealed(self: @Reserve) -> bool
         match self.seal
             PoolSeal.Plain => false
             PoolSeal.Sealed => true
 
-    # The most nodes `changes` leave dirty that were clean before.
+    # The most nodes `changes` leave dirty that were clean before, in the
+    # tree they are made in.
     pub fn nodes(self: @Reserve, changes: TreeChanges) -> i64
-        if changes.inserts + changes.shrinks == 0
-            return 0
-        let below_root: i64 = self.levels - 1
-        let copies: i64 = 1 + (changes.inserts + changes.shrinks) * below_root
-        var splits: i64 = 0
-        for j in 0..changes.inserts
-            splits += self.levels_after(j) - 1
-        copies + splits + 2 * grown(changes.inserts)
+        nodes_dirtied(self.levels, changes.inserts, changes.shrinks)
 
-    # The tree's levels, at most, after `inserts` inserts.
-    fn levels_after(self: @Reserve, inserts: i64) -> i64
-        let levels: i64 = self.levels + grown(inserts)
-        if levels > MAX_HEIGHT then MAX_HEIGHT else levels
+    # The most root tree nodes the deadlist entries of `changes` dirty.
+    fn dead_nodes(self: @Reserve, changes: TreeChanges) -> i64
+        match self.deadlist
+            Some(levels) =>
+                let count: i64 = changes.inserts + changes.shrinks
+                deadlist_nodes(levels, entries_dropped(self.nodes(changes), count))
+            None => 0
 
     # The blocks of the nodes `changes` leave dirty.
     pub fn meta(self: @Reserve, changes: TreeChanges) -> i64
-        self.nodes(changes) * node_place_blocks() * self.meta_copies
+        let nodes: i64 = self.nodes(changes) + self.dead_nodes(changes)
+        nodes * node_place_blocks() * self.meta_copies
 
     # Operations run one after another as one: `changes`, all of theirs,
     # priced together as the tree stands now, and `data` blocks of records.
@@ -253,7 +251,8 @@ impl Reserve
 # The bounds for the next operation on `g`'s open group.
 pub fn groups_reserve<D: NodeStore + RootSink, A: Space>(g: @Groups<D, A>) -> Reserve
     let seal: PoolSeal = if g.seals_data() then PoolSeal.Sealed else PoolSeal.Plain
-    Reserve.new(g.reserve_height(), POOL_META_COPIES, seal)
+    let bounds: Reserve = Reserve.new(g.reserve_height(), POOL_META_COPIES, seal)
+    if g.newest_snapshot().is_some() then bounds.with_deadlist(g.root_height()) else bounds
 
 # The records a write of `len` bytes at `offset` rewrites, over records of
 # `record_bytes` bytes: each one the bytes reach, and record 0 when an
@@ -277,9 +276,3 @@ pub fn log_records(len: i64) -> i64
 # block, and a block holds at least one.
 pub fn log_blocks(records: i64) -> i64
     records
-
-# Levels `inserts` inserts can add to the tree.
-fn grown(inserts: i64) -> i64
-    if inserts <= 0
-        return 0
-    1 + (inserts - 1) / ROOT_SPLIT_GAP

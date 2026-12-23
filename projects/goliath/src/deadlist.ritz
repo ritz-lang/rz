@@ -1,0 +1,205 @@
+# deadlist: a dataset's snapshots and what each alone may still hold, as
+# items of the root tree (docs/GOLIATH2_FORMAT.md section 6.2)
+#
+# A deadlist is appended to and consumed at its end, so a destroy that a
+# crash cuts short goes on from what is left: its position is the length in
+# the snapshot's record, which each change here leaves true. A caller that
+# gets an Err of a change holds a root tree that must not be committed.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { FormatError }
+import goliath.snapshot_item {
+    DeadEntry, SnapshotId, SnapshotItem, DEAD_ENTRIES, dead_key, segment_decode, segment_encode,
+    snapshot_key, snapshot_key_decode
+}
+import goliath.tree {
+    Item, NodeStore, Tree, TreeError, tree_get, tree_insert, tree_remove, tree_seek
+}
+
+# Why a snapshot or its deadlist could not be read or changed.
+pub enum DeadlistError
+    Tree(TreeError)
+    Item(FormatError)           # an item does not decode or encode
+    NoSnapshot(SnapshotId)      # the root tree has no such record
+    Torn(SnapshotId)            # the last segment is not as long as the record says, or not there
+
+# A snapshot the root tree records.
+pub struct Snapshot
+    id: SnapshotId
+    item: SnapshotItem
+
+fn via_tree<T>(r: Result<T, TreeError>) -> Result<T, DeadlistError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(DeadlistError.Tree(why))
+
+fn via_format<T>(r: Result<T, FormatError>) -> Result<T, DeadlistError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(DeadlistError.Item(why))
+
+# The record of snapshot `id`; None when the pool has none.
+pub fn snapshot_get<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+) -> Result<Option<SnapshotItem>, DeadlistError>
+    let key: [25]u8 = snapshot_key(id.dataset, id.taken)
+    let value: Vec<u8> = match via_tree<Option<Vec<u8>>>(tree_get(root, store, @key))?
+        Some(v) => v
+        None => return Ok(None)
+    let item: SnapshotItem = via_format<SnapshotItem>(SnapshotItem.decode(value[0..value.len()]))?
+    Ok(Some(item))
+
+# Store `item` as the record of snapshot `id`.
+pub fn snapshot_put<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+    item: @SnapshotItem,
+) -> Result<(), DeadlistError>
+    let key: [25]u8 = snapshot_key(id.dataset, id.taken)
+    let value: Vec<u8> = via_format<Vec<u8>>(item.encode())?
+    via_tree<()>(tree_insert(root, store, @key, value[0..value.len()]))
+
+# Remove the record of snapshot `id`, whose deadlist is empty.
+pub fn snapshot_remove<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+) -> Result<(), DeadlistError>
+    let key: [25]u8 = snapshot_key(id.dataset, id.taken)
+    via_tree<bool>(tree_remove(root, store, @key))?
+    Ok(())
+
+# The first snapshot not before `from`, in order of dataset and then group.
+pub fn snapshot_seek<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    from: SnapshotId,
+) -> Result<Option<Snapshot>, DeadlistError>
+    let key: [25]u8 = snapshot_key(from.dataset, from.taken)
+    let found: Item = match via_tree<Option<Item>>(tree_seek(root, store, @key))?
+        Some(it) => it
+        None => return Ok(None)
+    let id: SnapshotId = match snapshot_key_decode(found.key[0..found.key.len()])
+        Some(named) => named
+        None => return Ok(None)
+    let value: [u8] = found.value[0..found.value.len()]
+    let item: SnapshotItem = via_format<SnapshotItem>(SnapshotItem.decode(value))?
+    Ok(Some(Snapshot { id: id, item: item }))
+
+# Every snapshot of `dataset`, dying ones included, oldest first.
+pub fn snapshots_of<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    dataset: u64,
+) -> Result<Vec<Snapshot>, DeadlistError>
+    var out: Vec<Snapshot> = vec_new<Snapshot>()
+    var from: SnapshotId = SnapshotId { dataset: dataset, taken: 0 }
+    loop
+        let found: Snapshot = match snapshot_seek(root, store, from)?
+            Some(s) => s
+            None => return Ok(out)
+        if found.id.dataset != dataset
+            return Ok(out)
+        let next: Option<u64> = checked_add<u64>(found.id.taken, 1)
+        out.push(found)
+        match next
+            Some(taken) => from.taken = taken
+            None => return Ok(out)
+
+# The group that took the newest living snapshot of `all`, oldest first,
+# taken before group `before`: what still holds a reference born before it.
+pub fn newest_living(all: @Vec<Snapshot>, before: u64) -> Option<u64>
+    var newest: Option<u64> = None
+    for i in 0..all.len()
+        if all[i].item.is_living() and all[i].id.taken < before
+            newest = Some(all[i].id.taken)
+    newest
+
+# Segment `segment` of `id`'s deadlist, which holds `count` entries.
+fn segment_of<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+    segment: u64,
+    count: u64,
+) -> Result<Vec<DeadEntry>, DeadlistError>
+    let key: [33]u8 = dead_key(id.dataset, id.taken, segment)
+    let value: Vec<u8> = match via_tree<Option<Vec<u8>>>(tree_get(root, store, @key))?
+        Some(v) => v
+        None => return Err(DeadlistError.Torn(id))
+    let bytes: [u8] = value[0..value.len()]
+    let entries: Vec<DeadEntry> = via_format<Vec<DeadEntry>>(segment_decode(bytes))?
+    if entries.len() as u64 != count
+        return Err(DeadlistError.Torn(id))
+    Ok(entries)
+
+# The entries of the last segment of `id`'s deadlist, whose record is
+# `item`: none when the list is empty.
+pub fn deadlist_tail<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+    item: @SnapshotItem,
+) -> Result<Vec<DeadEntry>, DeadlistError>
+    if item.dead == 0
+        return Ok(vec_new<DeadEntry>())
+    let last: u64 = (item.dead - 1) / DEAD_ENTRIES as u64
+    segment_of(root, store, id, last, item.dead - last * DEAD_ENTRIES as u64)
+
+# Drop the last segment of `id`'s deadlist; the entries left.
+pub fn deadlist_cut<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+) -> Result<u64, DeadlistError>
+    var item: SnapshotItem = match snapshot_get(root, store, id)?
+        Some(found) => found
+        None => return Err(DeadlistError.NoSnapshot(id))
+    if item.dead == 0
+        return Ok(0)
+    let last: u64 = (item.dead - 1) / DEAD_ENTRIES as u64
+    let key: [33]u8 = dead_key(id.dataset, id.taken, last)
+    via_tree<bool>(tree_remove(root, store, @key))?
+    item.dead = last * DEAD_ENTRIES as u64
+    snapshot_put(root, store, id, @item)?
+    Ok(item.dead)
+
+# Append `entries` to `id`'s deadlist: at most one segment more than they
+# fill is written, and the record.
+pub fn deadlist_append<S: NodeStore>(
+    root: @&Tree,
+    store: @&S,
+    id: SnapshotId,
+    entries: [DeadEntry],
+) -> Result<(), DeadlistError>
+    if entries.len == 0
+        return Ok(())
+    var item: SnapshotItem = match snapshot_get(root, store, id)?
+        Some(found) => found
+        None => return Err(DeadlistError.NoSnapshot(id))
+    if checked_add<u64>(item.dead, entries.len as u64).is_none()
+        return Err(DeadlistError.Item(FormatError.Overflow))
+    var done: i64 = 0
+    while done < entries.len
+        let segment: u64 = item.dead / DEAD_ENTRIES as u64
+        let used: u64 = item.dead % DEAD_ENTRIES as u64
+        var filled: Vec<DeadEntry> = if used == 0
+            vec_new<DeadEntry>()
+        else
+            segment_of(root, store, id, segment, used)?
+        let room: i64 = DEAD_ENTRIES - used as i64
+        let left: i64 = entries.len - done
+        let taken: i64 = if left < room then left else room
+        filled.push_span(entries[done..done + taken])
+        let key: [33]u8 = dead_key(id.dataset, id.taken, segment)
+        let value: Vec<u8> = segment_encode(filled[0..filled.len()])
+        via_tree<()>(tree_insert(root, store, @key, value[0..value.len()]))?
+        item.dead += taken as u64
+        done += taken
+    snapshot_put(root, store, id, @item)
