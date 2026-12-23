@@ -61,8 +61,8 @@ import goliath.ref { Edge, Laddr }
 import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, FEATURE_DATASETS, label_verify }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring {
-    DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit_on,
-    ring_rewrite_on
+    DeviceError, LabelDevice, RingError, Ring, RingScan, RingSlots, label_byte, ring_slots,
+    ring_commit_on, ring_rewrite_on
 }
 import goliath.block_scan { BlockScan, Found, ScanMode, block_scan_pass }
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
@@ -88,11 +88,11 @@ import goliath.pool_read { key_fits_label, key_table_read, node_sealer, space_se
 import goliath.pool_text { key_error_name }
 import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, RecordKeys, Sealer }
 import goliath.pool_finding { Finding }
-import goliath.pool_check { held_states }
+import goliath.pool_check { held_in }
 import goliath.dataset_item { SYSTEM_DATASET, public_item_key }
 import goliath.pool_walk { Held, ChainBlock, NamedKey }
 import goliath.pool_copies {
-    PageCopy, Resilvered, StateRuns, finding_copy, runs_of, own_txg, resilver
+    PageCopy, Resilvered, StateRuns, finding_copy, runs_of, resilver
 }
 import goliath.zil_chain { CopySource }
 import goliath.zil_block { log_block_open, log_head_cut, log_head_key }
@@ -912,12 +912,13 @@ struct Reach
 # being the runs of `state` itself: every older state must verify too.
 fn held_reach<D: LabelDevice + NodeStore>(
     set: [D],
+    rings: @RingSlots,
     map: @ChunkMap,
     state: @Uberblock,
     first: StateRuns,
     keys: Option<@Sealer>,
 ) -> Result<Reach, MountError>
-    let states: Vec<Uberblock> = held_states<D>(set, state)
+    let states: Vec<Uberblock> = held_in(rings, state)
     var held: Vec<StateRuns> = vec_new<StateRuns>()
     held.push(first)
     for s in 1..states.len()
@@ -1097,16 +1098,14 @@ fn open_with<D: LabelDevice + NodeStore>(
 # lineage, whose tree verifies; None when there is none.
 fn previous_state<D: LabelDevice + NodeStore>(
     set: [D],
+    rings: @RingSlots,
     map: @ChunkMap,
     newest: @Uberblock,
     keys: Option<@Sealer>,
 ) -> Option<Uberblock>
     var bound: u64 = newest.txg
     while true
-        let scan: RingScan = match ring_import<D>(set, Some(bound))
-            Ok(s) => s
-            Err(_) => return None
-        let older: Uberblock = match scan.choice()
+        let older: Uberblock = match rings.scan(Some(bound)).choice()
             Ok(u) => u
             Err(_) => return None
         if newest.txg - older.txg >= HELD_STATES or older.lineage != newest.lineage
@@ -1119,8 +1118,8 @@ fn previous_state<D: LabelDevice + NodeStore>(
 # The last group present device `d` holds every block of: the newest
 # state its own labels hold and, when the pool records them, no later than
 # its commit marker in `newest`.
-fn device_since<D: LabelDevice>(set: [D], d: i64, newest: @Uberblock, markers: bool) -> u64
-    let own: u64 = own_txg<D>(set, d)
+fn device_since(rings: @RingSlots, d: i64, newest: @Uberblock, markers: bool) -> u64
+    let own: u64 = rings.newest_on(d)
     if markers and newest.markers[d] < own
         return newest.markers[d]
     own
@@ -1132,6 +1131,7 @@ fn device_since<D: LabelDevice>(set: [D], d: i64, newest: @Uberblock, markers: b
 # finds it behind still. What the resilvers did, summed.
 fn resilver_behind<D: LabelDevice>(
     set: [D],
+    rings: @RingSlots,
     map: @ChunkMap,
     newest: @&Uberblock,
     reach: @Reach,
@@ -1144,7 +1144,7 @@ fn resilver_behind<D: LabelDevice>(
     for d in 0..set.len
         if not opening.present[d]
             continue
-        let since: u64 = device_since<D>(set, d, newest, opening.markers)
+        let since: u64 = device_since(rings, d, newest, opening.markers)
         if since >= newest.txg
             continue
         match resilver<D>(set, map, d, since, states, span_from_vec<PageCopy>(@pages))
@@ -1211,7 +1211,8 @@ fn mount_under<D: LabelDevice + NodeStore>(
     let present: Vec<bool> = presence<D>(set)?
     let label: PoolLabel = pool_label<D>(set)?
     let markers: bool = (label.incompat & FEATURE_COMMIT_MARKERS) != 0
-    let scan: RingScan = ring_step(ring_import<D>(set, None))?
+    let rings: RingSlots = ring_step(ring_slots<D>(set))?
+    let scan: RingScan = rings.scan(None)
     var uber: Uberblock = ring_step(scan.choice())?
     let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @uber, key)?
     var loaded: SpaceLoad = load_space<D>(set, @uber, @label, space_sealer(@readers))?
@@ -1220,7 +1221,7 @@ fn mount_under<D: LabelDevice + NodeStore>(
     let newest_runs: StateRuns = match runs_of<D>(set, @map, @uber, nodes)
         Ok(held) => held
         Err(fault) =>
-            let earlier: Uberblock = match previous_state<D>(set, @map, @uber, nodes)
+            let earlier: Uberblock = match previous_state<D>(set, @rings, @map, @uber, nodes)
                 Some(u) => u
                 None => return Err(MountError.Damaged(fault))
             let first: StateRuns = match runs_of<D>(set, @map, @earlier, nodes)
@@ -1246,7 +1247,7 @@ fn mount_under<D: LabelDevice + NodeStore>(
             let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
             let why: Fallback = Fallback { damaged: uber.txg, fault: fault }
             return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(why) })
-    let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs, nodes)?
+    let reach: Reach = held_reach<D>(set, @rings, @map, @uber, newest_runs, nodes)?
     var opening: Opening = Opening {
         newest: uber,
         last: Committed { txg: uber.txg, root: uber.root },
@@ -1260,7 +1261,7 @@ fn mount_under<D: LabelDevice + NodeStore>(
         resilvered: Resilvered { examined: 0, copied: 0 },
     }
     let markers_before: [16]u64 = uber.markers
-    opening.resilvered = resilver_behind<D>(set, @map, @&uber, @reach, @loaded, @opening)?
+    opening.resilvered = resilver_behind<D>(set, @rings, @map, @&uber, @reach, @loaded, @opening)?
     opening.newest = uber
     let credited: bool = markers_differ(@markers_before, @uber.markers)
     let grown: bool = grow_space<D>(set, @&loaded.space)?
@@ -1360,13 +1361,13 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     let present: Vec<bool> = presence<D>(set)?
     let label: PoolLabel = pool_label<D>(set)?
     let markers: bool = (label.incompat & FEATURE_COMMIT_MARKERS) != 0
-    let scan: RingScan = ring_step(ring_import<D>(set, None))?
+    let rings: RingSlots = ring_step(ring_slots<D>(set))?
+    let scan: RingScan = rings.scan(None)
     var newest: Uberblock = ring_step(scan.choice())?
     let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @newest, key)?
     if to >= newest.txg or newest.txg - to >= HELD_STATES
         return Err(MountError.NoRollback(to))
-    let back: RingScan = ring_step(ring_import<D>(set, Some(to + 1)))?
-    let target: Uberblock = ring_step(back.choice())?
+    let target: Uberblock = ring_step(rings.scan(Some(to + 1)).choice())?
     if target.txg != to or target.lineage != newest.lineage
         return Err(MountError.NoRollback(to))
     let loaded: SpaceLoad = load_space<D>(set, @newest, @label, space_sealer(@readers))?
@@ -1397,7 +1398,7 @@ fn rollback_under<D: LabelDevice + NodeStore>(
         markers: markers,
         resilvered: Resilvered { examined: 0, copied: 0 },
     }
-    opening.resilvered = resilver_behind<D>(set, @map, @&newest, @reach, @loaded, @opening)?
+    opening.resilvered = resilver_behind<D>(set, @rings, @map, @&newest, @reach, @loaded, @opening)?
     opening.newest = newest
     var g = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     g.free_made_in(0, abandoned.at, abandoned.blocks)

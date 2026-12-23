@@ -30,7 +30,7 @@ import ritzlib.result { Result }
 import goliath.format { BLOCK_SIZE, LABEL_COUNT }
 import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, label_verify }
 import goliath.uberblock { Uberblock }
-import goliath.uberblock_ring { DeviceError, LabelDevice, label_byte, ring_import }
+import goliath.uberblock_ring { DeviceError, LabelDevice, RingSlots, label_byte, ring_slots }
 import goliath.chunk_map { ChunkMap, table_of }
 import goliath.tree { NodeStore }
 import goliath.pool_key { MachineKey, PoolKeys, Sealer }
@@ -71,6 +71,7 @@ struct Opened
     label: PoolLabel            # the first label that verifies
     keys: Option<PoolKeys>      # the readers of a sealed pool
     present: Vec<bool>          # per device: false for one that is offline
+    rings: RingSlots           # the states the rings hold, `uber` the newest
 
 fn check_under<D: LabelDevice + NodeStore>(
     devs: [D],
@@ -81,7 +82,7 @@ fn check_under<D: LabelDevice + NodeStore>(
         Some(o) => o
         None => return Ok(findings)
     let map: ChunkMap = check_map<D>(devs, @opened.uber, @opened.label, space_sealer(@opened.keys))
-    let states: Vec<Uberblock> = held_states<D>(devs, @opened.uber)
+    let states: Vec<Uberblock> = held_in(@opened.rings, @opened.uber)
     var walk: PoolWalk<D> = PoolWalk.new(
         devs,
         map,
@@ -127,11 +128,12 @@ fn check_open<D: LabelDevice>(
         Some(l) => l
         None => return Ok(None)
     key_fits_label(@label, key.is_some())?
-    let scan = match ring_import<D>(devs, None)
-        Ok(s) => s
+    let rings: RingSlots = match ring_slots<D>(devs)
+        Ok(r) => r
         Err(why) =>
             findings.push(Finding.NoState(why))
             return Ok(None)
+    let scan = rings.scan(None)
     let uber: Uberblock = match scan.choice()
         Ok(u) => u
         Err(why) =>
@@ -159,7 +161,7 @@ fn check_open<D: LabelDevice>(
                     findings.push(Finding.KeyTable(why))
                     return Ok(None)
         None => pass
-    Ok(Some(Opened { uber: uber, label: label, keys: keys, present: present }))
+    Ok(Some(Opened { uber: uber, label: label, keys: keys, present: present, rings: rings }))
 
 fn offline(why: PoolError) -> bool
     match why
@@ -175,14 +177,20 @@ fn offline(why: PoolError) -> bool
 # rings still hold, of its lineage. A state of another lineage is a history
 # the pool was rolled back out of: its tree is not the pool's.
 pub fn held_states<D: LabelDevice>(devs: [D], newest: @Uberblock) -> Vec<Uberblock>
+    match ring_slots<D>(devs)
+        Ok(rings) => held_in(@rings, newest)
+        Err(_) =>
+            var out: Vec<Uberblock> = vec_new<Uberblock>()
+            out.push(*newest)
+            out
+
+# `held_states` of the device set whose rings `rings` read.
+pub fn held_in(rings: @RingSlots, newest: @Uberblock) -> Vec<Uberblock>
     var out: Vec<Uberblock> = vec_new<Uberblock>()
     out.push(*newest)
     var below: u64 = newest.txg
     while (out.len() as u64) < HELD_STATES
-        let scan = match ring_import<D>(devs, Some(below))
-            Ok(s) => s
-            Err(_) => return out
-        let older: Uberblock = match scan.choice()
+        let older: Uberblock = match rings.scan(Some(below)).choice()
             Ok(u) => u
             Err(_) => return out
         if newest.txg - older.txg >= HELD_STATES or older.lineage != newest.lineage
@@ -226,5 +234,5 @@ pub fn pool_walk<D: LabelDevice + NodeStore>(devs: [D]) -> Result<PoolWalk<D>, W
                 None => return Err(WalkError.NoState)
         Err(why) => return Err(WalkError.Pool(why))
     let map: ChunkMap = check_map<D>(devs, @opened.uber, @opened.label, None)
-    let states: Vec<Uberblock> = held_states<D>(devs, @opened.uber)
+    let states: Vec<Uberblock> = held_in(@opened.rings, @opened.uber)
     Ok(PoolWalk.new(devs, map, states, opened.label.chunk_blocks as i64, None, None))

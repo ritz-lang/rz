@@ -15,6 +15,7 @@
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span }
 import cryptosec.hash { hash_256 }
 import goliath.format {
     FormatError, Hash256, BLOCK_SIZE, HASH_LEN, LABEL_SIZE, LABEL_GAP, UBERBLOCK_SLOTS,
@@ -102,8 +103,8 @@ fn block_hash(block: [u8]) -> Result<Hash256, RingError>
     if block.len < UBERBLOCK_SIZE
         return Err(RingError.Format(FormatError.Short))
     var scratch: [4096]u8
-    for i in 0..UBERBLOCK_SIZE
-        scratch[i] = block[i]
+    let whole: [u8] = @scratch
+    whole.copy_from(block[0..UBERBLOCK_SIZE])
     lift(format_zero(@scratch, UBERBLOCK_HASH_OFF, HASH_LEN))?
     lift(format_zero(@scratch, UBERBLOCK_SIGNATURE_OFF, SIGNATURE_LEN))?
     var digest: [32]u8
@@ -215,9 +216,12 @@ impl RingScan
 
     # Consider one ring slot's bytes.
     pub fn offer(self: @&RingScan, block: [u8])
-        let u: Uberblock = match uberblock_verify(block)
-            Some(v) => v
-            None => return
+        match uberblock_verify(block)
+            Some(u) => self.consider(u)
+            None => pass
+
+    # Consider a state a ring slot verified to hold.
+    fn consider(self: @&RingScan, u: Uberblock)
         self.ring.note(u.txg)
         match self.below
             Some(limit) =>
@@ -261,6 +265,20 @@ impl RingScan
 # whole, as its slots lie end to end. A read that fails fails the import: an
 # unread slot might hold the newest state.
 pub fn ring_scan<D: LabelDevice>(dev: @&D, scan: @&RingScan) -> Result<(), RingError>
+    var found: Vec<VerifiedSlot> = vec_new<VerifiedSlot>()
+    let read: Result<(), RingError> = device_slots<D>(dev, 0, @&found)
+    for f in 0..found.len()
+        scan.consider(found[f].state)
+    read
+
+# Push each slot that verifies, of every label of `dev`, device `d` of its
+# set, to `found`, each label's ring read whole. The slots of the labels read
+# before a read that fails stay pushed.
+fn device_slots<D: LabelDevice>(
+    dev: @&D,
+    d: i64,
+    found: @&Vec<VerifiedSlot>,
+) -> Result<(), RingError>
     let bytes: i64 = dev.byte_count()
     let ring_len: i64 = UBERBLOCK_SLOTS * UBERBLOCK_SIZE
     var ring: Vec<u8> = vec_zeroed<u8>(ring_len)
@@ -270,30 +288,73 @@ pub fn ring_scan<D: LabelDevice>(dev: @&D, scan: @&RingScan) -> Result<(), RingE
             None => return Err(RingError.TooSmall)
         device_io(dev.read_at(at, ring[0..ring_len]))?
         for slot in 0..UBERBLOCK_SLOTS
-            scan.offer(ring[slot * UBERBLOCK_SIZE..(slot + 1) * UBERBLOCK_SIZE])
+            match uberblock_verify(ring[slot * UBERBLOCK_SIZE..(slot + 1) * UBERBLOCK_SIZE])
+                Some(u) => found.push(VerifiedSlot { device: d, state: u })
+                None => pass
     Ok(())
 
-# Read the rings of every device in the set. Take the state with
-# `scan.choice()`; `below` bounds it as RingScan.older_than does. A device
-# that is offline is absent: its rings are skipped, and the import fails
-# only when every device is.
-pub fn ring_import<D: LabelDevice>(devs: [D], below: Option<u64>) -> Result<RingScan, RingError>
+# A ring slot that verified: the state it holds and the device it is on.
+struct VerifiedSlot
+    device: i64
+    state: Uberblock
+
+# The slots of a device set's rings that verify, read once: an import under
+# any bound, and each device's own newest state, is chosen from them without
+# reading the devices again.
+pub struct RingSlots
+    verified: Vec<VerifiedSlot>     # in device, label and slot order
+    whole: Vec<bool>                # per device: every ring of it read
+
+impl RingSlots
+    # What `ring_import` of the set under `below` returns.
+    pub fn scan(self: @RingSlots, below: Option<u64>) -> RingScan
+        var scan: RingScan = match below
+            Some(txg) => RingScan.older_than(txg)
+            None => RingScan.new()
+        for v in 0..self.verified.len()
+            scan.consider(self.verified[v].state)
+        scan
+
+    # The txg of the newest state device `d`'s own labels hold; 0 when none
+    # verifies, two claim it, or its rings did not all read.
+    pub fn newest_on(self: @RingSlots, d: i64) -> u64
+        if not (0 <= d < self.whole.len()) or not self.whole[d]
+            return 0
+        var scan: RingScan = RingScan.new()
+        for v in 0..self.verified.len()
+            if self.verified[v].device == d
+                scan.consider(self.verified[v].state)
+        match scan.choice()
+            Ok(newest) => newest.txg
+            Err(_) => 0
+
+# Read the rings of every device in the set once. A device that is offline
+# is absent: its rings are skipped, and the read fails only when every
+# device is. Any other refusal fails it: an unread slot might hold the
+# newest state.
+pub fn ring_slots<D: LabelDevice>(devs: [D]) -> Result<RingSlots, RingError>
     if devs.len == 0
         return Err(RingError.NoDevice)
-    var scan: RingScan = match below
-        Some(txg) => RingScan.older_than(txg)
-        None => RingScan.new()
+    var rings: RingSlots = RingSlots { verified: vec_new<VerifiedSlot>(), whole: vec_new<bool>() }
     var scanned: i64 = 0
-    for i in 0..devs.len
-        match ring_scan<D>(@&devs[i], @&scan)
+    for d in 0..devs.len
+        match device_slots<D>(@&devs[d], d, @&rings.verified)
             Ok(_) =>
+                rings.whole.push(true)
                 scanned += 1
             Err(why) =>
                 if not is_offline(why)
                     return Err(why)
+                rings.whole.push(false)
     if scanned == 0
         return Err(RingError.Io(DeviceError.Offline))
-    Ok(scan)
+    Ok(rings)
+
+# Read the rings of every device in the set. Take the state with
+# `scan.choice()`; `below` bounds it as RingScan.older_than does. Fails as
+# `ring_slots` does.
+pub fn ring_import<D: LabelDevice>(devs: [D], below: Option<u64>) -> Result<RingScan, RingError>
+    Ok(ring_slots<D>(devs)?.scan(below))
 
 fn is_offline(why: RingError) -> bool
     match why

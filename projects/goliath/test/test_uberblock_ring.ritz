@@ -15,9 +15,9 @@ import goliath.uberblock {
     UBERBLOCK_DEVICES_OFF, UBERBLOCK_HASH_OFF, UBERBLOCK_SIGNATURE_OFF
 }
 import goliath.uberblock_ring {
-    DeviceError, LabelDevice, RingError, Ring, RingScan,
+    DeviceError, LabelDevice, RingError, Ring, RingScan, RingSlots,
     label_byte, ring_slot_byte, uberblock_seal, uberblock_verify, ring_scan, ring_commit,
-    ring_import, ring_rewrite, ring_commit_on, ring_rewrite_on
+    ring_import, ring_slots, ring_rewrite, ring_commit_on, ring_rewrite_on
 }
 import test.support.sim_labels { SimLabels, sim_labels }
 
@@ -51,6 +51,27 @@ impl LabelDevice for Recorder
 
 fn device() -> SimLabels
     sim_labels(DEVICE_SECTORS)
+
+# A simulated device that goes offline after `reads_left` reads.
+struct Fading
+    sim: SimLabels
+    reads_left: i64
+
+impl LabelDevice for Fading
+    fn byte_count(self: @Fading) -> i64
+        self.sim.byte_count()
+
+    fn read_at(self: @&Fading, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        if self.reads_left == 0
+            return Err(DeviceError.Offline)
+        self.reads_left -= 1
+        self.sim.read_at(byte, into)
+
+    fn write_at(self: @&Fading, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        self.sim.write_at(byte, from)
+
+    fn flush(self: @&Fading) -> Result<(), DeviceError>
+        self.sim.flush()
 
 # A state at `txg` whose root is told apart by `seed`.
 fn state(txg: u64, seed: u8) -> Uberblock
@@ -493,6 +514,151 @@ fn test_ring_import_fails_on_an_unreadable_device() -> i32
                 RingError.Io(_) => pass
                 _ =>
                     assert false, "Io"
+    0
+
+# The rings of `devs`, read once. Fails the calling test when they do not read.
+[[test_helper]]
+fn read_rings(devs: [SimLabels]) -> RingSlots
+    match ring_slots<SimLabels>(devs)
+        Ok(rings) => rings
+        Err(_) =>
+            assert false, "the rings read"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_ring_slots_read_each_label_ring_once_for_every_scan() -> i32
+    var devs: [2]Recorder = [
+        Recorder { ops: vec_new<u8>(), reads: 0 },
+        Recorder { ops: vec_new<u8>(), reads: 0 },
+    ]
+    match ring_slots<Recorder>(@devs)
+        Ok(rings) =>
+            assert rings.scan(None).choice().is_err(), "blank rings hold no state"
+            assert rings.scan(Some(9)).choice().is_err(), "nor any under a bound"
+            assert rings.newest_on(1) == 0, "nor on either device"
+        Err(_) =>
+            assert false, "the rings read"
+    assert devs[0].reads == LABEL_COUNT, "one read per label of the first device"
+    assert devs[1].reads == LABEL_COUNT, "and of the second"
+    0
+
+[[test]]
+fn test_ring_slots_scan_chooses_as_ring_import_does() -> i32
+    var devs: [1]SimLabels = [device()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    let other: Uberblock = state(6, 2)
+    plant(@&devs[0], 2, @other)
+    let rings: RingSlots = read_rings(@devs)
+    match rings.scan(None).choice()
+        Ok(_) =>
+            assert false, "two roots at txg 6"
+        Err(why) =>
+            match why
+                RingError.Diverged(txg) =>
+                    assert txg == 6, "the txg both claim"
+                _ =>
+                    assert false, "Diverged"
+    let older: RingScan = rings.scan(Some(6))
+    match older.choice()
+        Ok(u) =>
+            assert u.txg == 5, "the newest under the bound"
+        Err(_) =>
+            assert false, "a state under the bound"
+    assert older.copies() == 4, "every label's copy of it"
+    assert older.ring().newest().unwrap_or(0) == 6, "the ring still counts the bounded state"
+    assert rings.scan(Some(2)).choice().unwrap().txg == 1, "the oldest"
+    assert rings.scan(Some(1)).choice().is_err(), "nothing under the oldest"
+    0
+
+[[test]]
+fn test_ring_slots_newest_on_each_device() -> i32
+    var devs: [2]SimLabels = [device(), device()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 3)
+    var ahead: Ring = ring
+    let set: [SimLabels] = @devs
+    commit_ok(@&ahead, set[1..2], 4)
+    let rings: RingSlots = read_rings(@devs)
+    assert rings.newest_on(0) == 3, "the device left behind"
+    assert rings.newest_on(1) == 4, "the device that went ahead"
+    assert rings.newest_on(2) == 0, "no third device"
+    assert rings.newest_on(-1) == 0, "nor a negative one"
+    assert rings.scan(None).choice().unwrap().txg == 4, "the set's newest"
+    0
+
+[[test]]
+fn test_ring_slots_newest_on_a_device_with_diverged_states_is_none() -> i32
+    var devs: [1]SimLabels = [device()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    let other: Uberblock = state(6, 2)
+    plant(@&devs[0], 2, @other)
+    assert read_rings(@devs).newest_on(0) == 0, "two roots at its newest txg"
+    0
+
+[[test]]
+fn test_ring_slots_skip_an_offline_device_and_fail_when_all_are() -> i32
+    var devs: [2]SimLabels = [device(), device()]
+    var ring: Ring = Ring.new()
+    commit_ok(@&ring, @devs, 5)
+    devs[1].sim.set_offline(true)
+    let rings: RingSlots = read_rings(@devs)
+    assert rings.scan(None).choice().unwrap().txg == 5, "the state, from the device present"
+    assert rings.newest_on(1) == 0, "the offline device holds none"
+    devs[0].sim.set_offline(true)
+    match ring_slots<SimLabels>(@devs)
+        Ok(_) =>
+            assert false, "no device present"
+        Err(why) =>
+            match why
+                RingError.Io(e) =>
+                    match e
+                        DeviceError.Offline => pass
+                        _ =>
+                            assert false, "Offline"
+                _ =>
+                    assert false, "Io"
+    0
+
+[[test]]
+fn test_ring_slots_newest_on_a_device_lost_part_way_is_none() -> i32
+    var devs: [2]SimLabels = [device(), device()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 3)
+    var fading: [2]Fading = [
+        Fading { sim: SimLabels { sim: devs[0].sim.copy() }, reads_left: -1 },
+        Fading { sim: SimLabels { sim: devs[1].sim.copy() }, reads_left: 2 },
+    ]
+    match ring_slots<Fading>(@fading)
+        Ok(rings) =>
+            assert rings.newest_on(0) == 3, "the device that read whole"
+            assert rings.newest_on(1) == 0, "two of its four labels read"
+            assert rings.scan(None).choice().unwrap().txg == 3, "the set's newest"
+        Err(_) =>
+            assert false, "a device lost part-way is absent, not a failure"
+    0
+
+[[test]]
+fn test_ring_slots_refuse_an_empty_set_and_a_small_device() -> i32
+    var none: [0]SimLabels
+    match ring_slots<SimLabels>(@none)
+        Ok(_) =>
+            assert false, "no device"
+        Err(why) =>
+            match why
+                RingError.NoDevice => pass
+                _ =>
+                    assert false, "NoDevice"
+    var small: [1]SimLabels = [sim_labels(MIN_DEVICE_BYTES / SECTOR_SIZE - 1)]
+    match ring_slots<SimLabels>(@small)
+        Ok(_) =>
+            assert false, "too small"
+        Err(why) =>
+            match why
+                RingError.TooSmall => pass
+                _ =>
+                    assert false, "TooSmall"
     0
 
 # --- Torn writes -----------------------------------------------------------------
