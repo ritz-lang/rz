@@ -75,6 +75,18 @@ REFUSED = {
                             "`p` is declared `P` but its initialiser has type `i64`"),
     "let_struct_into_int": ("fn main() -> i32\n    »let n: i64 = mk()\n    n as i32\n",
                             "`n` is declared `i64` but its initialiser has type `"),
+    # An `if` / `match` is its arms' struct: a local's, an array's or a Vec's element.
+    "let_if_local_into_int": ("fn f(p: P, c: bool) -> i32\n    »let n: i64 = if c then p else p\n    0\n" + MAIN,
+                              "`n` is declared `i64` but its initialiser has type `P`"),
+    "let_if_element_into_int": ("fn f(ps: @[2]P, c: bool) -> i32\n    »let n: i32 = if c then ps[0] else ps[1]\n"
+                                "    0\n" + MAIN,
+                                "`n` is declared `i32` but its initialiser has type `P`"),
+    "let_match_element_into_int": ("fn f(ps: Span<P>, o: Option<i64>) -> i32\n    »let n: i64 = match o\n"
+                                   "        Some(i) => ps[i]\n        None => return 1\n    0\n" + MAIN,
+                                   "`n` is declared `i64` but its initialiser has type `P`"),
+    "let_match_mixed_into_int": ("fn f(p: P, o: Option<i64>) -> i32\n    »let n: i64 = match o\n"
+                                 "        Some(_) => p\n        None => 0\n    0\n" + MAIN,
+                                 "`n` is declared `i64` but its initialiser has no single value type"),
     # test_struct_lit_scalar_field.py (ritz1 checked only a struct field).
     "field_struct_into_u8": ("fn main() -> i32\n    let c = S { v: »T { id: 1 } }\n    0\n",
                              "field `v` of `S` is `u8`, not `T`"),
@@ -152,6 +164,7 @@ def test_a_value_of_the_wrong_kind_is_refused(compile_with, name, compiler):
         assert comp.returncode != 0, f"{compiler} took {name}:\n{out[-1000:]}"
         assert not ll.exists(), f"{compiler} wrote {ll.name} for {name}"
     assert f"main.ritz:{where}: " in out and message in out, f"{name}: wanted {where}: {message}\n{out[-1500:]}"
+    assert out.count(f"main.ritz:{where}: ") == 1, f"{name}: refused more than once\n{out[-1500:]}"
 
 
 # Controls: each is a slot the rule must leave alone.
@@ -175,3 +188,17 @@ def test_values_that_fit_their_slots_still_compile(compile_with, compiler):
     program = HEAD + "".join(bodies) + MAIN
     comp, _, _ = compile_with(compiler, "accepted", program)
     assert comp.returncode == 0, comp.stdout + comp.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_element_arm_is_no_integer_argument(compile_with, compiler):
+    """Only a struct slot copies an arm's element; an integer parameter refuses it, located."""
+    program = HEAD + ("fn take(n: i64) -> i64\n    n\n\n"
+                      "fn f(ps: @[2]P, c: bool) -> i64\n    take(if c then ps[0] else ps[1])\n") + MAIN
+    line = program[:program.index("    take(if")].count("\n") + 1
+    comp, ll, _ = compile_with(compiler, "element_arm_argument", program)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0, f"{compiler} took it:\n{out[-1000:]}"
+    assert not ll.exists(), f"{compiler} wrote {ll.name}"
+    assert f"main.ritz:{line}:" in out, out[-1500:]
