@@ -359,3 +359,99 @@ entry:
 }
 """ + main_of("call i64 @work(ptr @a, i64 6, i64 9)")
     same_as_clang(rllvm_bin, tmp_path, "whole", text, "-O0")
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+@pytest.mark.parametrize("uses_first", [False, True])
+@pytest.mark.parametrize("links", [10, 70, 200])
+def test_a_long_chain_of_fields_keeps_its_first_value(rllvm_bin, tmp_path, links, uses_first, level):
+    """Each link puts the last one's field into a new struct and reads it
+    back, so they are all one value. It is read again after enough other
+    values to want its register, in a block laid out after the chain or
+    ahead of it."""
+    chain = "\n".join(
+        f"  %v{n} = insertvalue %Pair undef, i64 %e{n - 1}, 0\n  %e{n} = extractvalue %Pair %v{n}, 0"
+        for n in range(1, links))
+    other = "\n".join(f"  %t{n} = mul i64 %y, {n + 3}" for n in range(12))
+    total = "\n".join(f"  %s{n + 1} = add i64 %s{n}, %t{n}" for n in range(12))
+    make = f"make:\n  %e0 = add i64 %x, 1\n{chain}\n  br label %use\n"
+    use = f"""use:
+{other}
+  %s0 = mul i64 %e{links - 1}, 1000
+{total}
+  %again = mul i64 %e{links - 1}, 1000000
+  %r = add i64 %s12, %again
+  ret i64 %r
+"""
+    text = HEAD + PRINTF + "%Pair = type { i64, i64 }\n" + (
+        "define i64 @work(i64 %x, i64 %y) noinline {\nentry:\n  br label %make\n"
+        + (use + make if uses_first else make + use) + "}\n"
+    ) + main_of("call i64 @work(i64 4, i64 1)")
+    same_as_clang(rllvm_bin, tmp_path, "chain", text, level)
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_a_long_chain_of_inserts_keeps_a_field_set_first(rllvm_bin, tmp_path, level):
+    """Two hundred writes of one field over a struct whose other field was
+    set ahead of them all."""
+    chain = "\n".join(f"  %v{n} = insertvalue %Pair %v{n - 1}, i64 {n}, 1" for n in range(1, 200))
+    text = HEAD + PRINTF + "%Pair = type { i64, i64 }\n" + f"""
+define i64 @work(i64 %x) noinline {{
+entry:
+  %v0 = insertvalue %Pair undef, i64 %x, 0
+{chain}
+  %a = extractvalue %Pair %v199, 0
+  %b = extractvalue %Pair %v199, 1
+  %c = mul i64 %a, 1000
+  %r = add i64 %c, %b
+  ret i64 %r
+}}
+""" + main_of("call i64 @work(i64 7)")
+    same_as_clang(rllvm_bin, tmp_path, "inserts", text, level)
+
+
+@pytest.mark.parametrize("links", [1, 2, 3])
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_a_chain_of_fields_that_feeds_itself_compiles(rllvm_bin, tmp_path, links, level):
+    """A block nothing reaches may define a chain in terms of its own end."""
+    chain = "\n".join(
+        f"  %v{n} = insertvalue %Pair undef, i64 %e{(n - 1) % links}, 0\n  %e{n} = extractvalue %Pair %v{n}, 0"
+        for n in range(links))
+    text = HEAD + PRINTF + "%Pair = type { i64, i64 }\n" + f"""
+define i64 @work(i64 %x) noinline {{
+entry:
+  ret i64 %x
+dead:
+{chain}
+  %z = add i64 %e0, 1
+  br label %dead
+}}
+""" + main_of("call i64 @work(i64 7)")
+    same_as_clang(rllvm_bin, tmp_path, "cycle", text, level)
+
+
+def test_a_compare_read_by_an_earlier_block_keeps_its_operands(rllvm_bin, tmp_path):
+    """`%use` is laid out ahead of `%make`, whose compare it branches on."""
+    other = "\n".join(f"  %t{n} = mul i64 %y, {n + 3}" for n in range(12))
+    total = "\n".join(f"  %s{n + 1} = add i64 %s{n}, %t{n}" for n in range(12))
+    text = HEAD + PRINTF + f"""
+define i64 @work(i64 %x, i64 %y) noinline {{
+entry:
+  br label %make
+use:
+{other}
+  %s0 = add i64 %y, 1
+{total}
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 %s12
+no:
+  ret i64 0
+make:
+  %a = mul i64 %x, 7
+  %b = mul i64 %y, 5
+  %c = icmp ugt i64 %a, %b
+  br label %use
+}}
+""" + main_of("call i64 @work(i64 4, i64 1)", "call i64 @work(i64 0, i64 1)")
+    same_as_clang(rllvm_bin, tmp_path, "compare", text, "-O0")
