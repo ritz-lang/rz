@@ -439,12 +439,12 @@ def cmd_cache_status(args):
         return 0
 
     print(f"Cache directory: {cache.cache_dir}")
-    print(f"Import scans: {cache.import_scan_count()}")
+    scanned = cache.scanned_files()
+    print(f"Import scans: {len(scanned)}")
 
     if args.verbose:
         print("\nScanned files:")
-        for key in sorted(cache._load_imports_db()):
-            path = key.rsplit("\0", 1)[-1]
+        for path in scanned:
             try:
                 print(f"  {Path(path).relative_to(ROOT)}")
             except ValueError:

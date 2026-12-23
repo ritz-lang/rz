@@ -6,7 +6,7 @@ to print the module list. `./rz build indium` spent 6.5 of its 7.3 s warm,
 all-up-to-date run doing that for its 35 targets, one after another.
 
 Each closure is now recorded (`cache.ClosureStore`, `.ritz-cache/
-closures.json`) with the evidence ritz0's own source fast path trusts
+closure_records/`) with the evidence ritz0's own source fast path trusts
 (AGAST #2030, #2087): the content hash of every file in it, every
 candidate path the resolver probed and found missing before a hit, and the
 hash of every ritz.toml that registered an imported namespace. A warm hit
@@ -135,8 +135,8 @@ def test_store_misses_when_ritz0_changes(tree):
 
 @pytest.mark.unit
 def test_compiler_change_sweeps_the_closure_store(tmp_path):
-    """closures.json goes with the other scans on a compiler change."""
-    assert cache.CLOSURES_FILE in cache.SCAN_FILES
+    """The recorded closures go with the other scans on a compiler change."""
+    assert cache.CLOSURES_DIR in cache.SCAN_DIRS
 
 
 # --- discover_modules: hits spawn nothing, misses re-resolve -------------

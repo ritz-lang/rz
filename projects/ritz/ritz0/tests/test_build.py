@@ -680,12 +680,11 @@ class TestCacheWholesaleInvalidation:
         cache = BuildCache(project_root=tmp_path)
         cache.invalidate_if_compiler_changed()
         cache.get_transitive_dependencies(tmp_path / "main.ritz")
-        cache.save()
         legacy = cache.cache_dir / "objects"
         legacy.mkdir()
         (legacy / "a.ll").write_text("ir-from-v1")
         (cache.cache_dir / "deps.json").write_text("{}")
-        assert (cache.cache_dir / "imports.json").exists()
+        assert (cache.cache_dir / "imports").exists()
         return cache
 
     def test_invalidate_wipes_scans_on_compiler_change(self, tmp_path):
@@ -706,7 +705,7 @@ class TestCacheWholesaleInvalidation:
 
         cache = self._seeded(tmp_path)
         assert BuildCache(project_root=tmp_path).invalidate_if_compiler_changed() is False
-        assert (cache.cache_dir / "imports.json").exists(), "warm scans wrongly nuked"
+        assert (cache.cache_dir / "imports").exists(), "warm scans wrongly nuked"
 
     def test_ritz0_hash_covers_emitter_subpackage(self, tmp_path):
         """The pre-fix bug: hand-curated list missed `emitter/*.py`. Editing
