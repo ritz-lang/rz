@@ -66,7 +66,14 @@ pub struct MonoLocal
 # An array-typed local: name -> element type.
 pub struct ArrayLocal
     name: StrView
-    elem: StrView
+    elem: ArrayLeaf
+
+# What indexing an array all the way down reaches: `S` of `[N]S`, `[N]*S` and
+# `[N][M]S`.
+pub struct ArrayLeaf
+    name: StrView
+    rank: i32          # how many indices reach it
+    by_value: bool     # an S itself, not a pointer or reference to one
 
 # clone_expr's memo: template node -> its clone.
 pub struct CloneMemo
@@ -725,30 +732,31 @@ pub fn reset_local_var_tracker(mono: @&MonoCtx)
     mono.locals.clear()
     mono.array_locals.clear()
 
-# `[N]S` locals (and `[N]*S`, `[N]@S`), name -> S, so `a[i].m()` is typed
-# (receiver_instance).  Reset with the tracker above.
+# The leaf of an array whose element is `elem`, named `name`, or for an N-D
+# one (`shape` not null) what `shape` records.
+pub fn array_leaf(elem: TypeKind, name: StrView, shape: *ArrayShape) -> ArrayLeaf
+    if shape != null
+        let by_value: bool = shape.leaf_type == TypeKind.Struct
+        return ArrayLeaf { name: shape.leaf_name, rank: shape.rank, by_value: by_value }
+    ArrayLeaf { name: name, rank: 1, by_value: elem == TypeKind.Struct }
 
-pub fn track_array_local(mono: @&MonoCtx, name_sv: StrView, elem_sv: StrView)
-    if elem_sv.ptr == null or elem_sv.len <= 0
+# Track `[N]S` local `name` (and `[N]*S`, `[N]@S`, `[N][M]S`, and a pointer or
+# reference to one), so an element `a[i]` is typed (indexed_element_name,
+# receiver_instance).  Reset with the tracker above.
+pub fn track_array_local(mono: @&MonoCtx, name: StrView, elem: ArrayLeaf)
+    if elem.name.len <= 0
         return
-    var it: ArrayLocal
-    it.name = name_sv
-    it.elem = elem_sv
-    let _: bool = mono.array_locals.push(it)
+    let _: bool = mono.array_locals.push(ArrayLocal { name: name, elem: elem })
 
-pub fn al_count(mono: @&MonoCtx) -> i32
-    mono.array_locals.len() as i32
-
-# The element type name of `[N]S` local `name`, or null.  The latest
-# declaration of the name wins.
-pub fn array_local_elem(mono: @&MonoCtx, name_sv: StrView) -> StrView
-    var i: i32 = al_count(mono) - 1
+# The leaf of array local `name`.  The latest declaration of the name wins.
+pub fn array_local_elem(mono: @&MonoCtx, name: StrView) -> Option<ArrayLeaf>
+    var i: i64 = mono.array_locals.len() - 1
     while i >= 0
-        let it: ArrayLocal = mono.array_locals.get(i as i64)
-        if it.name.eq(name_sv)
-            return it.elem
-        i = i - 1
-    strview_empty()
+        let it: ArrayLocal = mono.array_locals.get(i)
+        if it.name.eq(name)
+            return Some(it.elem)
+        i -= 1
+    None
 
 # Track local `name_sv`: a Vec or Span (`coll`) at `suffix_sv`, or, with
 # `coll` None, a plain struct whose name the caller sets in type_name.
@@ -813,14 +821,45 @@ pub fn track_typed_local_through(mono: @&MonoCtx, name_sv: StrView, type_kind: T
     if type_kind == TypeKind.Ref
         mono.locals.get_ptr(lv_count(mono) - 1).shared = 1
 
+# Track param `p` as a local of its type.
+pub fn track_param(mono: @&MonoCtx, p: *Param)
+    if p.param_type == TypeKind.Array
+        let leaf: ArrayLeaf = array_leaf(p.param_array_elem_type, p.param_type_name, p.param_array_shape)
+        track_array_local(mono, p.name, leaf)
+    else if p.param_pointee_type == TypeKind.Array
+        track_array_local(mono, p.name, ptr_array_leaf(p))
+    else
+        let pointee: TypeKind = p.param_pointee_type
+        track_typed_local_through(mono, p.name, p.param_type, pointee, p.param_type_name)
+
+# The leaf of the array that `s`, a let or var annotated `[N]T`, or a `*[N]T`,
+# `@[N]T` or `@&[N]T`, is or points at.
+pub fn let_array_leaf(s: *Stmt) -> ArrayLeaf
+    if s.var_type == TypeKind.Array
+        return array_leaf(s.var_array_elem_type, s.var_type_name, s.var_array_shape)
+    # The parser names the S of an `@[N]S` as the let's own type.
+    var name: StrView = s.var_type_name
+    if name.len <= 0
+        name = s.var_pointee_array_elem_name
+    array_leaf(s.var_pointee_array_elem_type, name, s.var_pointee_array_shape)
+
+# The leaf of the array that `p`, a `*[N]T`, `@[N]T` or `@&[N]T`, points at.
+pub fn ptr_array_leaf(p: *Param) -> ArrayLeaf
+    array_leaf(p.param_pointee_array_elem_type, p.param_type_name, p.param_pointee_array_shape)
+
 # Un-annotated `let p = @v` / `@&v` of a by-value Vec, Span or String local:
-# `p` points at it, one level, as `let p: @Vec<T> = @v` would.
+# `p` points at it, one level, as `let p: @Vec<T> = @v` would.  Of an array
+# local, `p` indexes as the array does.
 pub fn track_address_of_local(mono: @&MonoCtx, name_sv: StrView, of: *Expr)
     if of == null or of.kind != ExprKind.Ident
         return
     let idx: i32 = match find_local_var_idx(mono, of.ident)
         Some(v) => v
-        None => return
+        None =>
+            match array_local_elem(mono, of.ident)
+                Some(leaf) => track_array_local(mono, name_sv, leaf)
+                None => pass
+            return
     if mono.locals.get(idx as i64).by_value != 1
         return
     add_local_var(mono, name_sv, local_collection(mono, idx), mono.locals.get(idx as i64).suffix)
