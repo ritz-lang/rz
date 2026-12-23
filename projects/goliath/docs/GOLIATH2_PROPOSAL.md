@@ -801,7 +801,7 @@ so each lookup is a random read of an index that outgrows memory.
   intent log's blocks for the records it buffered, and its head item's
   nodes, are promised beside them, and the seals of the `FREE_DELAY`
   groups after them are held back, since a seal's old table comes back only
-  then. An operation is granted when its worst case fits in the free blocks
+  then. So are the blocks each open record takes when it is written out. An operation is granted when its worst case fits in the free blocks
   less all of that, and refused `NoSpace` with nothing changed otherwise.
   What it then allocates leaves the free blocks and what it dirties is
   owed, so a grant is never given back and a commit or a log flush only

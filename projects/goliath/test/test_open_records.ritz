@@ -1,0 +1,384 @@
+# A file written in small pieces: the record the open group is still
+# changing stays in memory (open_records.ritz) and is written once, not
+# once a piece, while reads, truncates, unlinks, reseals and commits all
+# see its newest bytes.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge }
+import goliath.record { RecordSize, DEFAULT_RECORD_SIZE }
+import goliath.txg { Groups, TxgError }
+import goliath.open_records { OpenRecords, RecordName, OPEN_RECORDS }
+import goliath.file_records { FileError, extent_of }
+import goliath.file_data {
+    file_read, file_write, file_truncate, file_unlink, file_reseal, records_write_out
+}
+import goliath.reaper { NothingHeld, REAP_RECORDS, reap }
+import test.support.tree_disk { TreeDisk, TableSpace, DiskEvent }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sealers { dataset_writers }
+import test.support.file_volume {
+    volume, at, bytes_of, created, committed, stat_of, same, remounted, no_inode
+}
+
+type Vol = Groups<TreeDisk, TableSpace>
+
+const INO: u64 = 7
+const PIECE: i64 = 4096
+const R: i64 = DEFAULT_RECORD_SIZE
+
+[[test_helper]]
+fn wrote(g: @&Vol, ino: u64, off: i64, data: [u8])
+    match file_write(g, ino, off as u64, data, at(2), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+# `data` appended from `off` in PIECE-byte writes.
+[[test_helper]]
+fn wrote_in_pieces(g: @&Vol, ino: u64, data: @Vec<u8>)
+    var off: i64 = 0
+    while off < data.len()
+        let end: i64 = if off + PIECE < data.len() then off + PIECE else data.len()
+        wrote(g, ino, off, data[off..end])
+        off = end
+
+[[test_helper]]
+fn written_out(g: @&Vol)
+    match records_write_out(g)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write out"
+    assert g.open_records().len() == 0, "nothing is left open"
+
+[[test_helper]]
+fn contents(g: @&Vol, ino: u64) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(stat_of(g, ino).size as i64)
+    match file_read(g, ino, 0, out[0..out.len()])
+        Ok(n) =>
+            assert n == out.len(), "the whole file"
+        Err(_) =>
+            assert false, "read"
+    out
+
+fn record_writes(g: @&Vol) -> i64
+    let events: @Vec<DiskEvent> = @g.device().log
+    var n: i64 = 0
+    for i in 0..events.len()
+        match events[i]
+            DiskEvent.RecordWrite =>
+                n += 1
+            _ => pass
+    n
+
+[[test_helper]]
+fn edge_of(g: @&Vol, ino: u64, index: u64) -> Option<Edge>
+    match extent_of(g, ino, index)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "extent"
+            None
+
+# INO holding two PIECEs, its record 0 open.
+[[test_helper]]
+fn with_open_record(g: @&Vol) -> Vec<u8>
+    created(g, INO)
+    let data: Vec<u8> = bytes_of(2 * PIECE, 5)
+    wrote_in_pieces(g, INO, @data)
+    assert g.open_records().len() == 1, "the second piece leaves the record open"
+    data
+
+[[test]]
+fn test_open_records_a_record_written_in_pieces_is_written_twice_not_once_a_piece() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(3 * R, 5)
+    let before: i64 = record_writes(@&g)
+    wrote_in_pieces(@&g, INO, @data)
+    assert record_writes(@&g) - before == 6, "each record's first piece, then the whole record"
+    assert g.open_records().len() == 0, "a full record is not kept open"
+    same(@contents(@&g, INO), @data)
+    0
+
+[[test]]
+fn test_open_records_a_read_sees_the_open_bytes_and_leaves_the_device_alone() -> i32
+    var g = volume()
+    let data: Vec<u8> = with_open_record(@&g)
+    let reads: i64 = g.device().record_reads
+    same(@contents(@&g, INO), @data)
+    assert g.device().record_reads == reads, "read from memory"
+    0
+
+[[test]]
+fn test_open_records_a_group_does_not_close_over_an_open_record() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    match g.commit()
+        Ok(_) =>
+            assert false, "a commit would lose the open bytes"
+        Err(why) =>
+            match why
+                TxgError.RecordsOpen => pass
+                _ =>
+                    assert false, "refused as RecordsOpen"
+    assert not g.is_poisoned(), "and the groups go on"
+    written_out(@&g)
+    committed(@&g)
+    0
+
+[[test]]
+fn test_open_records_written_out_and_committed_survive_a_crash() -> i32
+    var g = volume()
+    let data: Vec<u8> = with_open_record(@&g)
+    written_out(@&g)
+    committed(@&g)
+    var after = remounted(@&g)
+    same(@contents(@&after, INO), @data)
+    assert stat_of(@&after, INO).bytes_used == 2 * PIECE as u64, "both blocks are counted"
+    0
+
+[[test]]
+fn test_open_records_a_record_of_an_earlier_group_is_written_before_it_opens() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    written_out(@&g)
+    committed(@&g)
+    let piece: Vec<u8> = bytes_of(100, 9)
+    wrote(@&g, INO, 10, piece[0..100])
+    assert g.open_records().len() == 0, "one change in a group is stored as it is made"
+    wrote(@&g, INO, 200, piece[0..100])
+    assert g.open_records().len() == 1, "the second opens it"
+    0
+
+[[test]]
+fn test_open_records_a_write_past_the_open_record_keeps_its_bytes() -> i32
+    var g = volume()
+    let head: Vec<u8> = with_open_record(@&g)
+    let tail: Vec<u8> = bytes_of(R, 9)
+    wrote(@&g, INO, 2 * PIECE, tail[0..R])
+    assert g.open_records().len() == 0, "the write stored both records whole"
+    let got: Vec<u8> = contents(@&g, INO)
+    same(@got.slice(0, 2 * PIECE), @head)
+    same(@got.slice(2 * PIECE, 2 * PIECE + R), @tail)
+    0
+
+[[test]]
+fn test_open_records_a_cut_inside_an_open_record_keeps_the_bytes_before_it() -> i32
+    var g = volume()
+    let data: Vec<u8> = with_open_record(@&g)
+    let keep: i64 = PIECE + 50
+    assert file_truncate(@&g, INO, keep as u64, at(3), RecordSize.standard()).is_ok(), "cut"
+    same(@contents(@&g, INO), @data.slice(0, keep))
+    assert g.open_records().len() == 0, "the cut stored it"
+    assert file_truncate(@&g, INO, R as u64, at(4), RecordSize.standard()).is_ok(), "grow"
+    let grown: Vec<u8> = contents(@&g, INO)
+    for i in keep..R
+        assert grown.get(i) == 0, "what was cut stays zero"
+    0
+
+[[test]]
+fn test_open_records_a_cut_before_an_open_record_drops_it() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    assert file_truncate(@&g, INO, 0, at(3), RecordSize.standard()).is_ok(), "cut to nothing"
+    assert g.open_records().len() == 0, "nothing is open past the end"
+    0
+
+[[test]]
+fn test_open_records_a_reaped_file_leaves_no_open_record() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    assert file_unlink(@&g, INO, at(3)).is_ok(), "unlink"
+    assert reap(@&g, @NothingHeld {}, REAP_RECORDS).is_ok(), "reap"
+    assert g.open_records().len() == 0, "its record went with it"
+    assert no_inode(@&g, INO), "and so did the inode"
+    committed(@&g)
+    0
+
+[[test]]
+fn test_open_records_zeroed_whole_is_written_out_as_a_hole() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    let zeros: Vec<u8> = vec_zeroed<u8>(2 * PIECE)
+    wrote(@&g, INO, 0, zeros[0..2 * PIECE])
+    written_out(@&g)
+    assert edge_of(@&g, INO, 0).is_none(), "no record is stored"
+    assert stat_of(@&g, INO).bytes_used == 0, "and no block counted"
+    same(@contents(@&g, INO), @zeros)
+    0
+
+[[test]]
+fn test_open_records_more_files_than_slots_all_keep_their_bytes() -> i32
+    var g = volume()
+    let files: i64 = OPEN_RECORDS + 3
+    for f in 0..files
+        created(@&g, INO + f as u64)
+        let data: Vec<u8> = bytes_of(2 * PIECE, f)
+        wrote_in_pieces(@&g, INO + f as u64, @data)
+    assert g.open_records().len() == OPEN_RECORDS, "no more than the slots"
+    for f in 0..files
+        same(@contents(@&g, INO + f as u64), @bytes_of(2 * PIECE, f))
+    written_out(@&g)
+    committed(@&g)
+    var after = remounted(@&g)
+    for f in 0..files
+        same(@contents(@&after, INO + f as u64), @bytes_of(2 * PIECE, f))
+    0
+
+[[test]]
+fn test_open_records_resealed_keeps_its_newest_bytes() -> i32
+    var g = volume()
+    let data: Vec<u8> = with_open_record(@&g)
+    match file_reseal(@&g, INO, 0)
+        Ok(done) =>
+            assert done, "the file has a record there"
+        Err(_) =>
+            assert false, "reseal"
+    assert g.open_records().len() == 0, "stored by the reseal"
+    same(@contents(@&g, INO), @data)
+    0
+
+[[test]]
+fn test_open_records_of_a_sealed_volume_are_sealed_when_written_out() -> i32
+    var g = volume()
+    g.load_data_key(Some(dataset_writers(0x5A, [0x11; 16])))
+    let data: Vec<u8> = with_open_record(@&g)
+    written_out(@&g)
+    match edge_of(@&g, INO, 0)
+        Some(edge) =>
+            assert edge.want.stored_len > edge.want.logical_len, "the tag follows the bytes"
+        None =>
+            assert false, "the record is stored"
+    same(@contents(@&g, INO), @data)
+    0
+
+[[test]]
+fn test_open_records_hold_the_blocks_they_will_take() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(PIECE, 5)
+    wrote(@&g, INO, 0, data[0..PIECE])
+    let before: i64 = g.headroom()
+    wrote(@&g, INO, PIECE, data[0..PIECE])
+    let held: i64 = before - g.headroom()
+    assert held >= R / BLOCK_SIZE, "a whole record's blocks are promised"
+    written_out(@&g)
+    assert g.headroom() > before - held, "and given back once it is written"
+    0
+
+[[test]]
+fn test_open_records_a_write_out_the_device_refuses_loses_nothing() -> i32
+    var g = volume()
+    let data: Vec<u8> = with_open_record(@&g)
+    g.device().dev.set_write_calls(0)
+    assert records_write_out(@&g).is_err(), "the device takes no write"
+    assert g.open_records().len() == 1, "the record is still open"
+    let rest: Vec<u8> = bytes_of(R - 2 * PIECE, 9)
+    let from: u64 = 2 * PIECE as u64
+    let filled = file_write(@&g, INO, from, rest[0..rest.len()], at(3), RecordSize.standard())
+    assert filled.is_err(), "nor the write that fills the record"
+    same(@contents(@&g, INO), @data)
+    g.device().dev.set_write_calls(SIM_UNLIMITED)
+    written_out(@&g)
+    same(@contents(@&g, INO), @data)
+    0
+
+[[test]]
+fn test_open_records_a_stored_record_is_checked_before_it_opens() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(PIECE, 5)
+    wrote(@&g, INO, 0, data[0..PIECE])
+    match edge_of(@&g, INO, 0)
+        Some(edge) => g.device().dev.damage_byte(edge.hint.at.block as i64 * BLOCK_SIZE + 9, 0xFF)
+        None =>
+            assert false, "the first piece is stored"
+    match file_write(@&g, INO, PIECE as u64, data[0..PIECE], at(3), RecordSize.standard())
+        Ok(_) =>
+            assert false, "a write over damage is taken"
+        Err(why) =>
+            match why
+                FileError.Damaged(_) => pass
+                _ =>
+                    assert false, "refused as Damaged"
+    assert g.open_records().len() == 0, "nothing opened"
+    0
+
+[[test]]
+fn test_open_records_go_with_a_group_that_is_rewound() -> i32
+    var g = volume()
+    created(@&g, INO + 1)
+    committed(@&g)
+    with_open_record(@&g)
+    assert g.rewind().is_ok(), "the open group is dropped"
+    assert g.open_records().len() == 0, "with its open record"
+    assert no_inode(@&g, INO), "and the file"
+    committed(@&g)
+    0
+
+[[test]]
+fn test_open_records_leave_no_plaintext_when_the_groups_are_abandoned_or_wiped() -> i32
+    var g = volume()
+    with_open_record(@&g)
+    g.abandon()
+    assert g.open_records().len() == 0, "abandoned"
+    var w = volume()
+    with_open_record(@&w)
+    w.wipe()
+    assert w.open_records().len() == 0, "wiped"
+    0
+
+# The rest is OpenRecords by itself.
+
+fn named(dataset: u64, ino: u64, index: u64) -> RecordName
+    RecordName { dataset: dataset, ino: ino, index: index }
+
+fn is_open(open: @&OpenRecords, name: RecordName) -> bool
+    open.bytes(name).is_some()
+
+[[test]]
+fn test_open_records_tells_records_apart_by_dataset_file_and_index() -> i32
+    var open = OpenRecords.new()
+    assert open.oldest().is_none(), "empty"
+    open.open(named(1, 2, 3), bytes_of(16, 1), 4)
+    assert is_open(@&open, named(1, 2, 3)), "the one opened"
+    assert not is_open(@&open, named(0, 2, 3)), "another dataset"
+    assert not is_open(@&open, named(1, 0, 3)), "another file"
+    assert not is_open(@&open, named(1, 2, 0)), "another record"
+    0
+
+[[test]]
+fn test_open_records_forget_from_drops_one_files_tail_only() -> i32
+    var open = OpenRecords.new()
+    for index in 0..3
+        open.open(named(1, 2, index as u64), bytes_of(16, 1), 5)
+    open.open(named(1, 9, 2), bytes_of(16, 1), 5)
+    open.open(named(4, 2, 2), bytes_of(16, 1), 5)
+    assert open.owed() == 25, "each is owed for"
+    open.forget_from(named(1, 2, 1))
+    assert open.len() == 3 and open.owed() == 15, "records 1 and 2 went"
+    assert is_open(@&open, named(1, 2, 0)), "the head stays"
+    assert is_open(@&open, named(1, 9, 2)), "another file's stays"
+    assert is_open(@&open, named(4, 2, 2)), "another dataset's stays"
+    open.forget(named(1, 2, 0))
+    assert not is_open(@&open, named(1, 2, 0)), "forgotten"
+    open.clear()
+    assert open.len() == 0 and open.owed() == 0, "cleared"
+    0
+
+[[test]]
+fn test_open_records_bytes_are_the_record_itself() -> i32
+    var open = OpenRecords.new()
+    open.open(named(1, 2, 3), bytes_of(16, 1), 4)
+    match open.bytes(named(1, 2, 3))
+        Some(rec) => rec[5] = 0
+        None =>
+            assert false, "open"
+    match open.bytes(named(1, 2, 3))
+        Some(rec) =>
+            assert rec[5] == 0, "the change stays"
+        None =>
+            assert false, "still open"
+    0

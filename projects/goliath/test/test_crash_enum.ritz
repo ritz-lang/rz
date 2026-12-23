@@ -49,6 +49,7 @@ enum Cut
 enum Act
     Create
     Write           # `len` bytes of pattern `seed` at offset 0
+    Patch           # `len` bytes of pattern `seed` at PATCH_OFFSET, in one record
     Truncate        # to `len` bytes
     Unlink
     Commit
@@ -81,7 +82,10 @@ fn moved(dir: u64, name: StrView, to_dir: u64, to_name: StrView) -> Op
     Op { act: Act.Rename, ino: 0, len: 0, seed: 0, dir: dir, name: name, to_dir: to_dir, to_name: to_name }
 
 # The syncs and commits the script acknowledges.
-const POINTS: i64 = 23
+const POINTS: i64 = 24
+
+# Where a Patch writes: inside the second record.
+const PATCH_OFFSET: i64 = 4200
 
 # Records a reap of the script drops: small, so the orphans take groups.
 const REAP_BUDGET: i64 = 2
@@ -91,14 +95,15 @@ const REAPS_AFTER_MOUNT: i64 = 16
 
 # Eleven groups. Seven of files by number: create two inline files; grow
 # one to five records; cut it to one byte, so the reaper drops four records
-# over the two groups after, and grow it back to zeros; grow the other;
+# over the two groups after, and grow it back to zeros; grow the other
+# and patch its open second record around a sync;
 # unlink one and create a third; rewrite every record of the first and
 # unlink the third. Then four of names: the root and two directories with
 # a file; a rename across directories and a new directory; a rename that
 # replaces a file with records and one that moves a directory; unlink and
 # rmdir. Then the unlink of the first file, a sync, and three reaps of the
 # orphans the script left, which hold more records than three reaps drop.
-# Nine syncs of the log fall between the commits, one of them a write of
+# Ten syncs of the log fall between the commits, one of them a write of
 # several log blocks.
 fn script() -> Vec<Op>
     var s: Vec<Op> = vec_new<Op>()
@@ -117,6 +122,9 @@ fn script() -> Vec<Op>
     s.push(op(Act.Reap, 0, 0, 0))
     s.push(op(Act.Truncate, 2, 9000, 0))
     s.push(op(Act.Write, 3, 6000, 4))
+    s.push(op(Act.Patch, 3, 500, 10))
+    s.push(op(Act.Sync, 0, 0, 0))
+    s.push(op(Act.Patch, 3, 900, 11))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Unlink, 3, 0, 0))
     s.push(op(Act.Create, 4, 0, 0))
@@ -226,6 +234,13 @@ fn model_apply(m: @&Model, o: @Op)
             let bytes: Vec<u8> = bytes_of(o.len, o.seed)
             for b in 0..o.len
                 m.files[i].data.set(b, bytes.get(b))
+        Act.Patch =>
+            let i: i64 = model_slot(@m.files, o.ino)
+            while m.files[i].data.len() < PATCH_OFFSET + o.len
+                m.files[i].data.push(0)
+            let bytes: Vec<u8> = bytes_of(o.len, o.seed)
+            for b in 0..o.len
+                m.files[i].data.set(PATCH_OFFSET + b, bytes.get(b))
         Act.Truncate =>
             let i: i64 = model_slot(@m.files, o.ino)
             while m.files[i].data.len() > o.len
@@ -339,16 +354,21 @@ fn log_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> IntentLog
             assert false, "the log replays"
             unreachable("the assert stops the test")
 
+fn write_offset(act: Act) -> u64
+    match act
+        Act.Patch => PATCH_OFFSET as u64
+        _ => 0
+
 # The operation `o`, the `n`th of the script, as the log records it.
 # `data` holds a write's bytes.
 fn log_op(o: @Op, n: i64, data: @Vec<u8>) -> LogOp
     let stamp = at(n)
     match o.act
         Act.Create => LogOp.FileCreate(Made { ino: o.ino, owner: owner(), at: stamp })
-        Act.Write =>
+        Act.Write | Act.Patch =>
             LogOp.Write(Written {
                 ino: o.ino,
-                offset: 0,
+                offset: write_offset(o.act),
                 records: small_records(),
                 at: stamp,
                 data: data[0..data.len()],

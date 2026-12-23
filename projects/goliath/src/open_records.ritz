@@ -1,0 +1,95 @@
+# open_records: file records the open group is still changing, held as
+# plaintext in memory so a file written in small pieces hashes and writes
+# each record once and not once a piece.
+#
+# An entry is newer than the block its Extent item names, which the same
+# group wrote: until the entry is written out (file_data.ritz), a read or a
+# write of the record takes its bytes from here. Every entry is written out
+# before the group closes, so none outlives its group. OPEN_RECORDS entries
+# at most. The bytes are zeroed when an entry goes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Bytes }
+
+# Records open at once at most: 1 MiB of default-size records.
+pub const OPEN_RECORDS: i64 = 8
+
+# Which record: `index` of inode `ino` in `dataset`.
+pub struct RecordName
+    dataset: u64
+    ino: u64
+    index: u64
+
+struct OpenRecord
+    name: RecordName
+    bytes: Vec<u8>              # the whole record, trailing zeros included
+    owed: i64                   # blocks writing it out can take
+
+pub struct OpenRecords
+    entries: Vec<OpenRecord>    # oldest first
+
+impl OpenRecords
+    pub fn new() -> OpenRecords
+        OpenRecords { entries: vec_new<OpenRecord>() }
+
+    pub fn len(self: @OpenRecords) -> i64
+        self.entries.len()
+
+    pub fn is_full(self: @OpenRecords) -> bool
+        self.entries.len() >= OPEN_RECORDS
+
+    # The record open longest.
+    pub fn oldest(self: @OpenRecords) -> Option<RecordName>
+        if self.entries.len() == 0 then None else Some(self.entries[0].name)
+
+    # The blocks writing every entry out can take.
+    pub fn owed(self: @OpenRecords) -> i64
+        var total: i64 = 0
+        for i in 0..self.entries.len()
+            total += self.entries[i].owed
+        total
+
+    fn index_of(self: @OpenRecords, name: RecordName) -> Option<i64>
+        for i in 0..self.entries.len()
+            let held: RecordName = self.entries[i].name
+            if held.index == name.index and held.ino == name.ino and held.dataset == name.dataset
+                return Some(i)
+        None
+
+    # The bytes of the record `name`, to read or change, when it is open.
+    # The view lasts until the next open or forget.
+    pub fn bytes(self: @&OpenRecords, name: RecordName) -> Option<[u8]>
+        let i: i64 = self.index_of(name)?
+        Some(self.entries[i].bytes[0..self.entries[i].bytes.len()])
+
+    # Hold `bytes` as the record `name`, which is not open, `owed` blocks
+    # to write out. The caller makes room first (`is_full`).
+    pub fn open(self: @&OpenRecords, name: RecordName, bytes: Vec<u8>, owed: i64)
+        self.entries.push(OpenRecord { name: name, bytes: bytes, owed: owed })
+
+    # Drop the record `name`, if it is open, without writing it.
+    pub fn forget(self: @&OpenRecords, name: RecordName)
+        match self.index_of(name)
+            Some(i) => self.drop_entry(i)
+            None => pass
+
+    # Drop every open record of the file `from` names from its index on.
+    pub fn forget_from(self: @&OpenRecords, from: RecordName)
+        var i: i64 = 0
+        while i < self.entries.len()
+            let held: RecordName = self.entries[i].name
+            if held.dataset == from.dataset and held.ino == from.ino and held.index >= from.index
+                self.drop_entry(i)
+            else
+                i += 1
+
+    # Drop every entry without writing it.
+    pub fn clear(self: @&OpenRecords)
+        while self.entries.len() > 0
+            self.drop_entry(self.entries.len() - 1)
+
+    fn drop_entry(self: @&OpenRecords, i: i64)
+        let bytes: [u8] = self.entries[i].bytes[0..self.entries[i].bytes.len()]
+        bytes.secure_zero()
+        self.entries.remove_at(i)

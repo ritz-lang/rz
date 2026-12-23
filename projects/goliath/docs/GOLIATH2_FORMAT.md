@@ -941,9 +941,19 @@ and only then changes the Extent items and the inode in the open group;
 the blocks of a record it replaces are freed through the group's deferred
 frees (section 8), so no record the last committed trees reach is
 overwritten. A record the open group itself wrote is reached by no
-committed tree, and its blocks come back at once. An operation that fails before its items change hands its
-new blocks back and changes nothing; a crash before the next commit
-leaves the last committed file. A read checks a record's Ref against R
+committed tree, and its blocks come back at once. An operation that fails
+before its items change hands its new blocks back and changes nothing; a
+crash before the next commit leaves the last committed file.
+
+A record the open group wrote and then changes again in part stays open in
+memory (`open_records.ritz`): reads and writes take its bytes from there,
+and it is hashed and written once more, when a write reaches its end, when
+`OPEN_RECORDS` others are open, or before the group closes. Its Extent item
+names the block written first until then. The bytes are in the intent log
+like any other write's, so a sync does not write an open record. A group
+with a record still open is refused (`TxgError.RecordsOpen`).
+
+A read checks a record's Ref against R
 (`record_check`) before reading it, and its bytes against the Ref's hash
 before using them: when no copy matches, the read fails
 `FileError.Damaged` and the range is recorded (section 6, "Damage records").
