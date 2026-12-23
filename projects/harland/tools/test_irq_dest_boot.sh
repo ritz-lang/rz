@@ -38,7 +38,9 @@
 # IRTEs with x2APIC destinations (XT) (drivers/iommu/amdvi.ritz), and
 # MSI-X data and redirection-entry vectors carry the IRTE index. Same
 # verdicts as vtd, with "AMD-Vi on" (projects/ritz/ritz0/test_harland_amdvi.py
-# pins the formats).
+# pins the formats). QEMU's I/O APIC is ID 0, which hides a wrong ID lookup, so
+# tools/set_ioapic_id.py renumbers it in this guest's MADT and IVRS to 33, the
+# Acer A315-24PT's: more than 4 bits. The VT-d boot keeps ID 0.
 #
 # Each boot passes only if:
 #   - the LAPIC runs in x2APIC mode and the AP started ("(1 APs started)");
@@ -60,6 +62,9 @@
 #     256", W and I > 0): the 32-bit destination end to end. And a level-
 #     triggered I/O APIC pin: under AMD-Vi its entry's vector field is the
 #     IRTE handle, so it needs a directed EOI; under VT-d the broadcast does;
+#   - amdvi boot: the kernel read I/O APIC ID 33 from the MADT ("I/O APIC at:
+#     A, ID 33") and the PS/2 keyboard got its interrupt ("[i8042] keyboard
+#     on IRQ 1");
 #   - plain boot: a pxb-pcie expander adds a second root bus at
 #     0x40 with a root port and a pci-testdev behind it. No bridge on bus 0
 #     leads there, so only the root-bus scan finds it ("[pci] root bus
@@ -92,6 +97,8 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 # Same packages as test_tier1_boot.sh: init's suite spawns all of them.
 # The CPU the AP gets: APIC ID = socket 1 << 8 (core IDs take 8 bits).
 AP_APIC_ID=256
+# The I/O APIC ID the amdvi guest's firmware tables give.
+AMDVI_IOAPIC_ID=33
 BOOTS="${IRQ_DEST_BOOTS:-plain vtd amdvi}"
 
 EXIT_SETUP=3
@@ -144,12 +151,15 @@ python3 -c 'import sys; open(sys.argv[1], "wb").truncate(16 << 20)' "$WORK/nvme.
     || { echo "FAIL: could not write the NVMe disk"; exit 1; }
 
 # boot NAME SERIAL: boot the machine, NAME "vtd" / "amdvi" with that IOMMU.
+# Fails, with the reason printed, if the guest never got to run.
 boot() {
-    local name="$1" serial="$2" machine="q35" iommu=() vars=() pxb=()
+    local name="$1" serial="$2" machine="q35" iommu=() vars=() pxb=() gdb=()
     [ "$ACCEL" = kvm ] && [ "$name" != plain ] && machine="q35,kernel-irqchip=split"
     # The IOMMU first: it must exist before the PCI devices it remaps.
     [ "$name" = vtd ] && iommu=(-device intel-iommu,intremap=on,eim=on)
     [ "$name" = amdvi ] && iommu=(-device amd-iommu,intremap=on,xtsup=on)
+    # Started stopped: set_ioapic_id.py runs it to the kernel's entry.
+    [ "$name" = amdvi ] && gdb=(-S -gdb "unix:$WORK/gdb.sock,server=on,wait=off")
     # A second host bridge whose root bus no bridge on bus 0 leads to.
     # Last on the command line: a device without bus= goes on the newest bus.
     [ "$name" = plain ] && pxb=(-device pxb-pcie,id=pxb40,bus_nr=0x40,bus=pcie.0
@@ -170,10 +180,17 @@ boot() {
         -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
         -device nvme,serial=harland-irq,drive=nvme0 \
         -drive "file=$WORK/nvme.img,format=raw,if=none,id=nvme0" \
-        "${pxb[@]}" \
+        "${pxb[@]}" "${gdb[@]}" \
         -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
     timed_out=1
+    if [ "$name" = amdvi ] && ! python3 "$SCRIPT_DIR/set_ioapic_id.py" --gdb "$WORK/gdb.sock" \
+            --kernel "$KERNEL_ELF" --id "$AMDVI_IOAPIC_ID" --timeout "$TIMEOUT"; then
+        echo "FAIL: [$name] could not renumber the guest's I/O APIC"
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        return 1
+    fi
     for _ in $(seq 1 "$TIMEOUT"); do
         sleep 1
         grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC" "$serial" && { sleep 1; timed_out=0; break; }
@@ -181,6 +198,7 @@ boot() {
     done
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    return 0
 }
 
 # check NAME SERIAL: the verdicts for one boot; sets rc=1 on any failure.
@@ -317,6 +335,22 @@ check() {
             echo "FAIL: $P level-triggered pin: \"$lvl\", want $want_eoi EOI"
             rc=1
         fi
+        if [ "$name" = amdvi ]; then
+            if grep -aqE "I/O APIC at: [0-9A-F]+, ID $AMDVI_IOAPIC_ID\b" "$SERIAL"; then
+                echo "PASS: $P the kernel took I/O APIC ID $AMDVI_IOAPIC_ID from the MADT"
+            else
+                grep -a "I/O APIC at:" "$SERIAL" | head -1
+                echo "FAIL: $P the kernel did not read I/O APIC ID $AMDVI_IOAPIC_ID (no \"I/O APIC at: A, ID $AMDVI_IOAPIC_ID\")"
+                rc=1
+            fi
+            if grep -aqF "[i8042] keyboard on IRQ 1 " "$SERIAL"; then
+                echo "PASS: $P the PS/2 keyboard's IRQ 1 is routed"
+            else
+                grep -aF "[i8042]" "$SERIAL" | head -3
+                echo "FAIL: $P the PS/2 keyboard has no interrupt (no \"[i8042] keyboard on IRQ 1\")"
+                rc=1
+            fi
+        fi
     elif grep -aqF "Device interrupt destinations: extended destination ID" "$SERIAL"; then
         if grep -aqF "[irq] APIC ID $AP_APIC_ID:" "$SERIAL"; then
             echo "FAIL: $P APIC ID $AP_APIC_ID was rerouted though the extended destination ID reaches it"
@@ -390,7 +424,10 @@ rc=0
 for b in $BOOTS; do
     log="$WORK/irq-dest.log"
     [ "$b" != plain ] && log="$WORK/irq-dest-$b.log"
-    boot "$b" "$log"
-    check "$b" "$log"
+    if boot "$b" "$log"; then
+        check "$b" "$log"
+    else
+        rc=1
+    fi
 done
 exit $rc

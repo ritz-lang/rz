@@ -48,6 +48,12 @@ out = sys.argv[sys.argv.index("--output") + 1]
 open(out, "wb").close()
 """
 
+# Stands in for tools/set_ioapic_id.py, which needs a live QEMU.
+RENUMBER_STUB = """import os, sys
+print("renumber", *sys.argv[1:])
+sys.exit(int(os.environ.get("RENUMBER_EXIT", "0")))
+"""
+
 X2APIC = r"      LAPIC mode: x2APIC\n"
 DEST_8BIT = r"      Device interrupt destinations: 8-bit (APIC IDs up to 254; no interrupt remapping or extended destination ID)\n"
 DEST_EXT = r"      Device interrupt destinations: extended destination ID (APIC IDs up to 32767)\n"
@@ -91,7 +97,10 @@ LEVEL_AMD = r"      I/O APIC: level pin 23: entry vector 23 for vector 55, direc
 VTD_PASSED = X2APIC + IR_ON + DEST_IR + IOAPIC_IR + LEVEL_VTD + bsp(0) + APS + PCI_ECAM + NVME_IR + AP_IR + SUITE
 
 AMD_ON = r"      Interrupt remapping: AMD-Vi on, 1 unit(s), device table at 3DB000, 32-bit x2APIC destinations (GA, XT)\n"
-AMDVI_PASSED = VTD_PASSED.replace(IR_ON, AMD_ON).replace(LEVEL_VTD, LEVEL_AMD)
+# the amdvi guest's I/O APIC is renumbered to 33: past 4 bits
+IOAPIC_33 = r"      I/O APIC at: FEC00000, ID 33\n"
+KBD_ON = r"[i8042] keyboard on IRQ 1 GSI 1 remapped\n"
+AMDVI_PASSED = IOAPIC_33 + VTD_PASSED.replace(IR_ON, AMD_ON).replace(LEVEL_VTD, LEVEL_AMD) + KBD_ON
 
 
 def _build_all() -> list[dict]:
@@ -151,6 +160,7 @@ def tree(tmp_path):
     tools.mkdir(parents=True)
     shutil.copy(REPO / SCRIPT, tools / "test_irq_dest_boot.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
+    (tools / "set_ioapic_id.py").write_text(RENUMBER_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
@@ -170,7 +180,7 @@ def tree(tmp_path):
     return {"script": tools / "test_irq_dest_boot.sh", "stubs": stubs, "ovmf": ovmf, "tmp": tmp_path}
 
 
-def _run(tree, serial: str, boots: str = "plain") -> subprocess.CompletedProcess:
+def _run(tree, serial: str, boots: str = "plain", renumber_exit: int = 0) -> subprocess.CompletedProcess:
     env = {
         "IRQ_DEST_BOOTS": boots,
         "PATH": f"{tree['stubs']}{os.pathsep}{os.environ['PATH']}",
@@ -182,6 +192,7 @@ def _run(tree, serial: str, boots: str = "plain") -> subprocess.CompletedProcess
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
         "FAKE_SERIAL": serial,
+        "RENUMBER_EXIT": str(renumber_exit),
     }
     return subprocess.run(["/bin/bash", str(tree["script"])], env=env,
                           capture_output=True, text=True, timeout=60)
@@ -222,6 +233,14 @@ def test_a_good_amdvi_boot_passes(tree):
     assert "PASS: [amdvi] APIC ID 256 takes its own device interrupts (interrupt remapping)" in r.stdout
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "amd-iommu,intremap=on,xtsup=on" in argv and "intel-iommu" not in argv
+    # stopped at start, so the renumbering comes before the kernel runs
+    assert " -S -gdb unix:" in argv and "--id 33 " in r.stdout
+
+
+@pytest.mark.integration
+def test_an_amdvi_guest_that_keeps_ioapic_id_0_fails(tree):
+    r = _run(tree, AMDVI_PASSED, "amdvi", renumber_exit=1)
+    assert r.returncode == 1 and "could not renumber the guest's I/O APIC" in r.stdout, r.stdout
 
 
 @pytest.mark.integration
@@ -250,6 +269,8 @@ def test_the_vtd_line_does_not_pass_an_amdvi_boot(tree):
     # level pins under AMD-Vi need the directed EOI
     (AMDVI_PASSED.replace(LEVEL_AMD, LEVEL_AMD.replace("directed", "broadcast")), "want directed EOI"),
     (AMDVI_PASSED.replace(LEVEL_AMD, ""), "no level pin set up"),
+    (AMDVI_PASSED.replace("ID 33", "ID 1"), "did not read I/O APIC ID 33"),
+    (AMDVI_PASSED.replace(KBD_ON, ""), "the PS/2 keyboard has no interrupt"),
 ])
 def test_a_bad_amdvi_boot_fails(tree, serial, why):
     r = _run(tree, serial, "amdvi")

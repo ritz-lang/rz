@@ -24,6 +24,7 @@ import mm.pmm {
     Mb2BootInfo, Mb2Tag
 }
 import boot_abi.handoff { HarlandBootInfo }
+import drivers.acpi.ioapic { MADT_IO_APIC, madt_ioapic }
 
 # ============================================================================
 # ACPI Table Signatures
@@ -79,7 +80,6 @@ struct AcpiTableHeader
 
 # MADT entry types
 const MADT_LOCAL_APIC: u8 = 0
-const MADT_IO_APIC: u8 = 1
 const MADT_INT_SRC_OVERRIDE: u8 = 2
 const MADT_NMI_SOURCE: u8 = 3
 const MADT_LOCAL_APIC_NMI: u8 = 4
@@ -106,14 +106,6 @@ struct MadtLocalApic
     processor_id: u8
     apic_id: u8
     flags: u32
-
-# MADT I/O APIC entry
-struct MadtIoApic
-    header: MadtEntryHeader
-    io_apic_id: u8
-    reserved: u8
-    io_apic_addr: u32
-    gsi_base: u32
 
 # MADT Interrupt Source Override entry
 struct MadtIntSrcOverride
@@ -200,6 +192,8 @@ pub var acpi_madt_addr: u64 = 0
 pub var acpi_fadt_addr: u64 = 0
 pub var local_apic_addr: u64 = 0
 pub var io_apic_addr: u64 = 0
+# The ID the IVRS and the DMAR name that I/O APIC by.
+pub var io_apic_id: u8 = 0
 # The CPUs found in the MADT (num_cpus, cpu_apic_ids) live in
 # arch/x86_64/cpu_map.ritz, indexed by CPU index.
 
@@ -563,6 +557,22 @@ fn acpi_note_iso(irq: u8, gsi: u32, flags: u16)
     g_iso_flags[g_iso_n] = flags
     g_iso_n = g_iso_n + 1
 
+# Record the I/O APIC the kernel drives: the first the MADT lists.
+fn acpi_note_ioapic(entry: [u8])
+    if io_apic_addr != 0
+        return
+    match madt_ioapic(entry)
+        Some(ioapic) =>
+            io_apic_addr = ioapic.addr as u64
+            io_apic_id = ioapic.id
+            g_ioapic_gsi_base = ioapic.gsi_base
+            klog("      I/O APIC at: ")
+            klog_hex(io_apic_addr)
+            klog(", ID ")
+            klog_dec(io_apic_id as i64)
+            klog("\n")
+        None => klog("      I/O APIC entry too short; ignored\n")
+
 # Parse FADT to get PM1 control block addresses
 fn acpi_parse_fadt(fadt_addr: u64) -> i32
     let fadt: *AcpiFadt = fadt_addr as *AcpiFadt
@@ -625,8 +635,9 @@ fn acpi_parse_madt(madt_addr: u64) -> i32
     while entry_addr < madt_end
         let entry: *MadtEntryHeader = entry_addr as *MadtEntryHeader
 
-        # A zero-length entry would loop forever; the table is malformed.
-        if (*entry).length == 0
+        # A malformed table: a zero-length entry would loop forever, and one
+        # past the table's end would be read from whatever follows it.
+        if entry.length == 0 or entry.length as u64 > madt_end - entry_addr
             break
 
         if (*entry).entry_type == MADT_LOCAL_APIC or (*entry).entry_type == MADT_X2APIC
@@ -635,13 +646,7 @@ fn acpi_parse_madt(madt_addr: u64) -> i32
             # cpu_map skips disabled CPUs and those past MAX_CPUS.
             cpu_map_add_madt_entry(entry_addr as *u8)
         else if (*entry).entry_type == MADT_IO_APIC
-            let ioapic: *MadtIoApic = entry_addr as *MadtIoApic
-            if io_apic_addr == 0
-                io_apic_addr = (*ioapic).io_apic_addr as u64
-                g_ioapic_gsi_base = (*ioapic).gsi_base
-                klog("      I/O APIC at: ")
-                klog_hex(io_apic_addr)
-                klog("\n")
+            acpi_note_ioapic(span_from_ptr<u8>(entry_addr as *u8, entry.length as i64))
         else if (*entry).entry_type == MADT_INT_SRC_OVERRIDE
             # Type 2 is 10 bytes and may start unaligned; the GSI and flags
             # are loaded a byte at a time. Bus 0 is the ISA IRQ space.

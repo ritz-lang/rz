@@ -88,7 +88,13 @@ the AGAST ticket that fills the gap. Mapped on main as of 2026-11-27.
   IOAPIC and MSI interrupt goes through it. The IVRS special entries look
   standard: IOAPIC 33 at 00:14.0, IOAPIC 34 at 00:00.1, HPET 0 at 00:14.0.
   A wrong special entry is a known firmware bug that silences legacy IRQs;
-  suspect it first if the keyboard or timer IRQ never arrives.
+  suspect it first if the keyboard or timer IRQ never arrives. The IDs don't
+  fit in 4 bits: the kernel takes them from the MADT, and
+  `tools/test_irq_dest_boot.sh` boots QEMU with its I/O APIC renumbered to 33.
+- **Second I/O APIC.** The kernel drives the MADT's first I/O APIC only (ID
+  33, GSI 0-23). ID 34 (GSI 24-55) is left alone, so a PCI device limited to
+  INTx on GSI 24 or higher gets no interrupt. The keyboard is on GSI 1, and
+  the devices the first boot needs use MSI or MSI-X.
 - **Framebuffer speed.** The framebuffer is device memory. A text console
   that scrolls by reading it back is slow unless it is mapped
   write-combining and drawn from a shadow buffer.
@@ -126,8 +132,8 @@ make -C projects/harland test-laptop-prism   # boots that exact image as below
 `test-laptop-prism` boots it on `test-laptop`'s machine shown on the std VGA
 at 1920x1080 (the GOP alone: Harland has no Radeon driver), logs in as
 harland with the USB keyboard, opens a terminal with Alt+Enter and runs
-`echo hi` there. On the Acer itself the login and the terminals need a USB
-keyboard plugged in until the built-in i8042 keyboard gives input (#6307).
+`echo hi` there. On the Acer itself, keep a USB keyboard plugged in until a
+boot there has shown the built-in i8042 keyboard typing (run sheet, step 4).
 Write it as in step 1, with `laptop-prism.img` for `laptop.img`.
 
 ### 0. Drain chungus first
@@ -180,6 +186,9 @@ any panic screen. Record these lines from the log:
 | `[tsc] … MHz (PIT)` | a real calibration | `(uncalibrated guess)` means the FCH's 8254 did not tick: waits still run, but time out long; HPET calibration is the fix, tracked in #5306 |
 | `[OK] Boot APs (7 APs started)` | all 8 threads | fewer means SMP bring-up failed; note the APIC IDs |
 | `Interrupt remapping: AMD-Vi on …` / `[amdvi]` | the IVRS was read | a wrong IVRS special entry silences legacy IRQs (timer, keyboard); suspect it first if no IRQ arrives |
+| `I/O APIC at: FEC00000, ID 33` | the MADT's ID, which the IVRS entry is found by | any other ID: no pin gets an interrupt |
+| `I/O APIC: IRQ 1 -> APIC ID 0, IRQ 4 -> APIC ID 0 (remapped: IRTE 1, 4)` | the BSP's APIC ID (`BSP APIC ID: …`) | `4294967295`, with `IRTE not set; left masked` for each pin: no IVRS entry matched the I/O APIC's ID |
+| `[i8042] keyboard on IRQ 1 GSI 1 remapped` | the built-in keyboard has its interrupt: type on it at `rzsh>` | `no keyboard: IRQ 1 not routed (entry rejected)`: the pin was left masked, see the line above |
 | `[usb] hc… slot …: keyboard ready` | the keyboard enumerated | note the controller and port, and any `controller error` |
 | `[fb] Framebuffer initialized: 1920x1080 …` | the GOP mode mapped | a `[fb] Failed to map framebuffer` is the high framebuffer |
 
