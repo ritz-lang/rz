@@ -39,7 +39,8 @@
 #
 # The WM, and only the WM, may force-quit a program the session launched
 # (`force-quit <pid>`): the hung app it could not close is torn down in the
-# same order, and the login ends if it was the last user's app.
+# same order, and the login ends if it was the last user's app. The WM
+# alone may ask for the logout itself (`log-out`).
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -143,6 +144,7 @@ pub enum LaunchError
     Spawn(Errno)
     Connect(Errno)               # prismd refused or could not grant
     NotALaunch                   # the request starts nothing: the session answers it
+    NotTheWm(i32)                # the sender's pid: only the WM may ask this
 
 impl LaunchError
     # One line for the console.
@@ -165,6 +167,8 @@ impl LaunchError
                 format_into(@&out, "cannot connect it to prismd: {e.name()}")
             NotALaunch =>
                 out.push_str("the request starts no program")
+            NotTheWm(pid) =>
+                format_into(@&out, "pid {pid} is not the window manager")
         out
 
 # Why a force-quit stopped nothing.
@@ -231,7 +235,7 @@ pub struct SessionChild
     app: String            # the registry id it was launched as
     connection: Option<i64> # the display connection the broker granted
     control: bool          # holds the session-control endpoint
-    wm: bool               # holds the WM authority: may force-quit the others
+    wm: bool               # holds the WM authority: may force-quit the others and log out
     keeps_login: bool      # a user's app: the login lasts while one runs
     takes_opens: bool      # sent `take-opens`: its app's opens go to it
 
@@ -319,7 +323,8 @@ impl<I: BrokerIo> Session<I>
             Err(e) => Err(LaunchError.BadRequest(e))
 
     # Start the program `request` names. A request that names none, Lock,
-    # Gpu or ForceQuit, is Err(NotALaunch): the caller answers those.
+    # Gpu, TakeOpens, ForceQuit or LogOut, is Err(NotALaunch): the caller
+    # answers those.
     pub fn launch(self: @&Session<I>, request: ControlRequest) -> Result<LaunchReply, LaunchError>
         let reply: Dispatched = self.dispatch(request)?
         self.next_request += 1
@@ -375,10 +380,7 @@ impl<I: BrokerIo> Session<I>
     # WM and `pid` a child of this session.
     pub fn force_quit(self: @&Session<I>, from_pid: i32,
                       pid: i32) -> Result<AfterExit, ForceQuitError>
-        let is_wm: bool = match self.child(from_pid)
-            Some(c) => c.wm
-            None => false
-        if not is_wm
+        if not self.is_wm(from_pid)
             return Err(ForceQuitError.NotTheWm(from_pid))
         if self.index_of(pid).is_none()
             return Err(ForceQuitError.NotLaunched(pid))
@@ -386,6 +388,18 @@ impl<I: BrokerIo> Session<I>
             Ok(_) => pass
             Err(e) => return Err(ForceQuitError.Teardown(e))
         Ok(self.after_teardown())
+
+    # Whether `from_pid` may end the login: Ok for the WM, NotTheWm for any
+    # other sender. Stops nothing: the caller ends the job every program of
+    # the login is in.
+    pub fn may_log_out(self: @&Session<I>, from_pid: i32) -> Result<(), LaunchError>
+        if self.is_wm(from_pid) then Ok(()) else Err(LaunchError.NotTheWm(from_pid))
+
+    # Whether `pid` is a child that holds the WM authority.
+    fn is_wm(self: @&Session<I>, pid: i32) -> bool
+        match self.child(pid)
+            Some(c) => c.wm
+            None => false
 
     # Whether the session goes on: while any user's app runs.
     fn after_teardown(self: @&Session<I>) -> AfterExit
@@ -539,7 +553,7 @@ impl<I: BrokerIo> Session<I>
             ControlRequest.Run { line } =>
                 let plan: Plan = self.plan_for_terminal()?
                 self.launch_plan(plan, Extra.Line(line.as_view()))
-            ControlRequest.Lock | ControlRequest.TakeOpens =>
+            ControlRequest.Lock | ControlRequest.TakeOpens | ControlRequest.LogOut =>
                 Err(LaunchError.NotALaunch)
             ControlRequest.Gpu { who } => Err(LaunchError.NotALaunch)
             ControlRequest.ForceQuit { pid } => Err(LaunchError.NotALaunch)

@@ -123,10 +123,11 @@ Then:
    connection. prism-session makes it only for a pid inside the session's
    job (the kernel's word for it) and answers with where the client's end
    landed; the session sends it down the child's stdin.
-8. Logout: the session's last program exits, and `session` ends its job,
-   which takes everything in it. authd sees the session exit, revokes
-   everything it and the seat were given for it, and says `SessionEnded`;
-   prism-session drops the session's connections and starts the greeter.
+8. Logout: the session's last program exits, or the WM asks for it
+   (`Alt+Shift+Q`), and `session` ends its job, which takes everything in
+   it. authd sees the session exit, revokes everything it and the seat were
+   given for it, and says `SessionEnded`; prism-session drops the session's
+   connections and starts the greeter.
 
 "Belongs to the user" means **a capability bundle and a job**, not a uid.
 Harland has no ambient identity to inherit. authd mints the session's
@@ -484,7 +485,9 @@ samples one turn of the WM reads, only the last moves the border, so a
 terminal redraws once for them. The Desk also learns from `SurfacePressed`
 which terminal a click selected, so a split or a resize acts on that one.
 
-`Alt+Shift+Q` (log out) reaches the WM and does nothing in this session yet.
+`Alt+Shift+Q` (log out) has the WM send `log-out` on its session-control
+line. The session takes it from the WM alone and ends the login's job, as
+when the last program exits (Login hand-off, step 8).
 
 ### Chrome
 
