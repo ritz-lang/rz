@@ -39,6 +39,9 @@ ALLOWED = {
     # generic sort can call it on any T.
     ("strview.ritz", "compare", "self"): "impl Ord for StrView: the trait's @Self",
     ("strview.ritz", "compare", "other"): "impl Ord for StrView: the trait's @Self",
+    # TextEq declares `equals_text(self: @Self, ...)`, so contains_text can
+    # call it on a Vec's String elements without moving them.
+    ("strview.ritz", "equals_text", "self"): "impl TextEq for StrView: the trait's @Self",
 }
 
 FN_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
