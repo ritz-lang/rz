@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Before/after bench for rllvm's optimizing pipeline.
 
-Nine counted affine loops. Each is written so one pass has to fire before the
+Ten counted affine loops. Each is written so one pass has to fire before the
 loop matches the strided form: a dead edge, a dead multiply, a redundant
 multiply, a loop-invariant multiply, a single-block call, a call whose
-argument check can stop the program, a table read by a counted index, or
-every local in an alloca, as ritz0 writes it. The script discards one warmup, times each
-program five times, and prints the geometric mean of the medians for rllvm
--O0, rllvm -O2 and clang -O2.
+argument check can stop the program, a table read by a counted index, a test
+at the top of the loop, or every local in an alloca, as ritz0 writes it.
+`work` is `noinline`, so the loop timed is the one those passes left and not a
+copy in `main`. The script discards one warmup, times each program five times,
+and prints the geometric mean of the medians for rllvm -O0, rllvm -O2 and
+clang -O2.
 
     python3 tests/opt_bench.py [out.txt]
 """
@@ -42,7 +44,7 @@ def oracle(a: int, b: int, n: int, x0: int) -> int:
 
 
 def _loop(prefix: str, update: str, induc: str) -> str:
-    return f"""define i64 @work(i64 %a, i64 %b, i64 %n, i64 %x0) {{
+    return f"""define i64 @work(i64 %a, i64 %b, i64 %n, i64 %x0) noinline {{
 entry:
 {prefix}
 loop:
@@ -58,9 +60,9 @@ exit:
 """
 
 
-# The programs whose loop -O2 leaves a check or a table read in, so it is not
-# the strided form.
-STEPPED = {"checked", "table"}
+# The programs whose loop -O2 leaves a check, a table read or a test at the top
+# in, so it is not the strided form.
+STEPPED = {"checked", "table", "while"}
 
 
 def programs() -> list[tuple[str, int, int]]:
@@ -137,9 +139,27 @@ go:
         "  %add = load i64, ptr %at\n  %x1 = add i64 %p, %add",
         "add i64 %i, 1",
     )
+    # A `while`: the test is at the top, and the body jumps back to it.
+    top_test = """define i64 @work(i64 %a, i64 %b, i64 %n, i64 %x0) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %x = phi i64 [ %x0, %entry ], [ %x1, %body ]
+  %c = icmp slt i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = mul i64 %x, %a
+  %x1 = add i64 %p, %b
+  %i1 = add i64 %i, 1
+  br label %loop
+exit:
+  ret i64 %x
+}
+"""
     # ritz0's shape: every local an alloca, reloaded in each block that reads
     # it. Promotion has to turn the slots back into the phis above.
-    alloca = """define i64 @work(i64 %a.arg, i64 %b.arg, i64 %n.arg, i64 %x0) {
+    alloca = """define i64 @work(i64 %a.arg, i64 %b.arg, i64 %n.arg, i64 %x0) noinline {
 entry:
   %a = alloca i64
   %b = alloca i64
@@ -184,6 +204,7 @@ exit:
         ("inline", inline, 11, 1),
         ("checked", checked, 6, 1),
         ("table", table, 8, 1),
+        ("while", top_test, 10, 1),
         ("alloca", alloca, 13, 1),
     ]
 
