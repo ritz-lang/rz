@@ -105,10 +105,18 @@ are copies of the kernel half with the user bit clear
 | Kernel physmap, MMIO window | PML4 256, 257 |
 | Kernel heap | 512 GiB at `0xFFFF_8100_0000_0000` (PML4[258]): a small-block arena that merges freed neighbours, and blocks of 128 KiB and up on pages of their own that kfree gives back to the PMM ([`K/mm/heap.ritz`](../kernel/src/mm/heap.ritz)) |
 
+Processes running one program of the runtime tree share its read-only pages
+([`K/loader/shared.ritz`](../kernel/src/loader/shared.ritz)): the first spawn
+copies them into frames the program owns, and later ones map those. Programs
+nobody runs keep at most 1/32 of RAM, given back before an allocation fails.
+A program in a storage pool (`/home`, `/var`) is loaded whole each time. A
+page a relocation or a breakpoint writes is copied for that process first.
+
 Every user pointer a syscall takes is checked: canonical lower half, no
 wraparound, user (and, for writes, writable) on every page
 ([`K/mm/uptr.ritz`](../kernel/src/mm/uptr.ritz)). SMEP and SMAP are not
-enabled. Physical memory is a 4 KiB bitmap allocator with per-CPU caches
+enabled; CR0.WP is, so the kernel can't write a read-only user page either.
+Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 ([`K/mm/pmm.ritz`](../kernel/src/mm/pmm.ritz)).
 
 ### Scheduling and SMP

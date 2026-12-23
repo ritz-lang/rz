@@ -1,0 +1,345 @@
+# Harland shared program pages: one copy of a program's read-only pages for
+# every process that runs it.
+#
+# A spawn maps the text and rodata of a file in the runtime tree onto frames
+# this table owns, under PTE_IMAGE (mm/vmm.ritz), instead of copying them.
+# The frames are filled at the program's first spawn, because a file's bytes
+# are not page aligned in RAM, and named by its blob. A blob's name is never
+# given to other bytes, so the table needs no hold on the blob.
+#
+# A page is shared when it holds file bytes of a read-only PT_LOAD and no
+# writable one reaches into it. Who has to write one anyway (a relocation, a
+# breakpoint) takes a private copy first (vmm_own_page).
+#
+# Each process that maps a program holds one use of it, from program_open to
+# program_close after its page table is gone. A program without users keeps
+# its frames for the next spawn while all such programs fit the idle budget;
+# the PMM takes them back, least recently used first, before it reports that
+# memory ran out (program_reclaim).
+#
+# program_lock covers the table and the counts. It is a leaf: nothing is
+# allocated or freed under it. A program's page list never changes while it
+# is in the table, so a user reads it without the lock.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import goliath.blob_id { BlobId, blob_id_copy, blob_id_eq }
+import loader.image {
+    Elf64Ehdr, ElfStatus, LoadSegment, LoadSegments, PagePart, elf_bias, elf_load_segments,
+    elf_validate_image,
+}
+import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_total_pages }
+import mm.vmm { SharedPage, frame_bytes, phys_to_virt, vmm_map_shared }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
+
+# More than the process table's 128 slots, so running programs never fill it.
+const PROGRAMS_MAX: i64 = 160
+# SharedPages in one frame of a list: (PAGE_SIZE - 16) / 16.
+const LIST_PAGES: i64 = 255
+# The most pages one program shares (256 MiB): a larger one is copied.
+const PROGRAM_PAGES_MAX: u64 = 65536
+# Programs nobody runs keep at most 1 / IDLE_SHARE of RAM.
+const IDLE_SHARE: u64 = 32
+const PAGE_MASK: u64 = ~(PAGE_SIZE - 1)
+
+# One frame of a program's page list. The frames are linked by physical
+# address, 0 after the last.
+struct PageList
+    next: u64
+    count: i64
+    pages: [255]SharedPage      # LIST_PAGES
+
+struct Program
+    blob: BlobId
+    list: u64                   # its first PageList frame; 0 marks a free slot
+    frames: u64                 # the frames it holds, its list's included
+    bias: u64                   # where it loads, above its link-time addresses
+    users: u32
+    last_use: u64               # program_clock when it was last opened
+
+var programs: [PROGRAMS_MAX]Program
+var program_clock: u64 = 0
+var program_idle: u64 = 0       # frames of the programs with no user
+var program_total: u64 = 0      # frames of them all
+var program_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
+
+# Whether program_lock saves and clears IF (the kernel: on; a hosted test,
+# where cli faults: off).
+pub fn program_irqsave(on: bool)
+    spin_set_irqsave(@program_lock, on)
+
+# The frames shared programs hold, those nobody runs included.
+pub fn program_frames() -> u64
+    let g: SpinGuard = spin_lock(@program_lock)
+    let n: u64 = program_total
+    spin_unlock(@program_lock, g)
+    n
+
+# ============================================================================
+# Page lists
+# ============================================================================
+
+fn list_at(frame: u64) -> *PageList
+    phys_to_virt(frame) as *PageList
+
+fn list_pages(list: *PageList) -> [SharedPage]
+    let all: Span<SharedPage> = @list.pages
+    all.slice(0, list.count)
+
+# Free a list and every frame it names.
+fn list_free(first: u64)
+    var at: u64 = first
+    while at != 0
+        let list: *PageList = list_at(at)
+        for p in list_pages(list)
+            pmm_free_page(p.frame)
+        let next: u64 = list.next
+        pmm_free_page(at)
+        at = next
+
+# A list being filled.
+struct ListBuilder
+    first: u64
+    last: u64
+    frames: u64
+
+impl ListBuilder
+    # Add the page at `at`, on `frame`. False when no frame is left for the
+    # list; `frame` is then still the caller's.
+    fn push(self: @&ListBuilder, at: u64, frame: u64) -> bool
+        if self.last == 0 or list_at(self.last).count == LIST_PAGES
+            let fresh: u64 = pmm_alloc_page()
+            if fresh == 0
+                return false
+            let list: *PageList = list_at(fresh)
+            list.next = 0
+            list.count = 0
+            if self.last == 0
+                self.first = fresh
+            else
+                list_at(self.last).next = fresh
+            self.last = fresh
+            self.frames += 1
+        let tail: *PageList = list_at(self.last)
+        tail.pages[tail.count] = SharedPage { at: at, frame: frame }
+        tail.count += 1
+        self.frames += 1
+        true
+
+# ============================================================================
+# Filling a program's pages
+# ============================================================================
+
+# What becomes of a page that holds file bytes of read-only segment `index`.
+enum PageFate
+    Share
+    Listed          # an earlier read-only segment put it in the list
+    Private         # a writable segment reaches into it
+
+fn page_fate(image: [u8], segments: [LoadSegment], index: i64, page: u64) -> PageFate
+    var fate: PageFate = PageFate.Share
+    for i in 0..segments.len
+        let seg: @LoadSegment = @segments[i]
+        if seg.is_writable()
+            if seg.reaches(page)
+                return PageFate.Private
+        else if i < index and seg.page_part(image, page).bytes.len > 0
+            fate = PageFate.Listed
+    fate
+
+# A new frame with every segment's bytes of `page`, zero between them; 0
+# when no frame is left.
+fn page_fill(image: [u8], segments: [LoadSegment], page: u64) -> u64
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        return 0
+    let out: [u8] = frame_bytes(frame)
+    out.zero()
+    for i in 0..segments.len
+        let part: PagePart = segments[i].page_part(image, page)
+        out.slice(part.at, out.len).copy_from(part.bytes)
+    frame
+
+# Add the shared pages of read-only segment `index` to `out`. False when
+# memory ran out or the program is over PROGRAM_PAGES_MAX.
+fn segment_share(image: [u8], segments: [LoadSegment], index: i64, out: @&ListBuilder) -> bool
+    let seg: @LoadSegment = @segments[index]
+    let end: u64 = seg.vaddr + seg.file_len
+    var page: u64 = seg.vaddr & PAGE_MASK
+    while page < end
+        match page_fate(image, segments, index, page)
+            Share =>
+                if out.frames >= PROGRAM_PAGES_MAX
+                    return false
+                let frame: u64 = page_fill(image, segments, page)
+                if frame == 0
+                    return false
+                if not out.push(page, frame)
+                    pmm_free_page(frame)
+                    return false
+            Listed | Private => pass
+        page += PAGE_SIZE
+    true
+
+# The shared pages of `image`. None, with nothing kept, for an image
+# elf_load refuses, one with no page to share, and one that does not fit.
+fn list_build(image: [u8], load_base: u64) -> Option<ListBuilder>
+    if elf_validate_image(image.ptr, image.len as u64, load_base) != ElfStatus.Ok
+        return None
+    let found: LoadSegments = elf_load_segments(image)
+    let segments: [LoadSegment] = found.all()
+    var built = ListBuilder { first: 0, last: 0, frames: 0 }
+    for i in 0..segments.len
+        if not segments[i].is_writable() and not segment_share(image, segments, i, @&built)
+            list_free(built.first)
+            return None
+    if built.first == 0
+        return None
+    Some(built)
+
+# ============================================================================
+# The table: callers hold program_lock
+# ============================================================================
+
+fn find_program(blob: @BlobId) -> Option<i64>
+    for i in 0..PROGRAMS_MAX
+        if programs[i].list != 0 and blob_id_eq(@programs[i].blob, blob)
+            return Some(i)
+    None
+
+fn free_slot() -> Option<i64>
+    for i in 0..PROGRAMS_MAX
+        if programs[i].list == 0
+            return Some(i)
+    None
+
+# The least recently used program nobody runs.
+fn oldest_idle() -> Option<i64>
+    var oldest: Option<i64> = None
+    var last_use: u64 = 0
+    for i in 0..PROGRAMS_MAX
+        if programs[i].list == 0 or programs[i].users != 0
+            continue
+        if oldest.is_none() or programs[i].last_use < last_use
+            oldest = Some(i)
+            last_use = programs[i].last_use
+    oldest
+
+# One more use of the program in slot `i`.
+fn use_program(i: i64)
+    if programs[i].users == 0
+        program_idle -= programs[i].frames
+    programs[i].users += 1
+    program_clock += 1
+    programs[i].last_use = program_clock
+
+# Take the oldest idle program out of the table while idle ones hold more
+# than `budget` frames: its list, the caller's to free once unlocked.
+fn take_idle(budget: u64) -> Option<u64>
+    if program_idle <= budget
+        return None
+    let i: i64 = oldest_idle()?
+    let list: u64 = programs[i].list
+    programs[i].list = 0
+    program_idle -= programs[i].frames
+    program_total -= programs[i].frames
+    Some(list)
+
+# ============================================================================
+# Uses
+# ============================================================================
+
+# Free the oldest idle program while idle ones hold more than `budget`
+# frames. Whether one was freed.
+fn evict_one(budget: u64) -> bool
+    let g: SpinGuard = spin_lock(@program_lock)
+    let taken: Option<u64> = take_idle(budget)
+    spin_unlock(@program_lock, g)
+    match taken
+        Some(list) =>
+            list_free(list)
+            true
+        None => false
+
+# The program named `blob` when it is in the table, with one more use.
+fn open_known(blob: @BlobId) -> Option<i64>
+    let g: SpinGuard = spin_lock(@program_lock)
+    let known: Option<i64> = find_program(blob)
+    match known
+        Some(i) => use_program(i)
+        None => pass
+    spin_unlock(@program_lock, g)
+    known
+
+# Put a new program in the table with its first use. None when every slot
+# is in use; the list is then still the caller's.
+fn add_program(blob: @BlobId, built: @ListBuilder, bias: u64) -> Option<i64>
+    let g: SpinGuard = spin_lock(@program_lock)
+    let slot: Option<i64> = free_slot()
+    match slot
+        Some(i) =>
+            programs[i] = Program {
+                blob: blob_id_copy(blob), list: built.first, frames: built.frames, bias: bias,
+                users: 0, last_use: 0
+            }
+            program_total += built.frames
+            program_idle += built.frames
+            use_program(i)
+        None => pass
+    spin_unlock(@program_lock, g)
+    slot
+
+# One use of the program whose file is blob `blob` with bytes `image`, its
+# shared pages filled if this is its first: the handle program_map and
+# program_close take. None when it has none to share, or no room for them;
+# the program then loads by copying. `load_base` is elf_load's. The BSP's,
+# as every spawn is, so two never fill one program at once.
+pub fn program_open(blob: @BlobId, image: [u8], load_base: u64) -> Option<i64>
+    match open_known(blob)
+        Some(i) => return Some(i)
+        None => pass
+    let built: ListBuilder = list_build(image, load_base)?
+    let ehdr: *Elf64Ehdr = image.as_ptr() as *Elf64Ehdr
+    let bias: u64 = elf_bias(ehdr.e_type, load_base)
+    match add_program(blob, @built, bias)
+        Some(i) => return Some(i)
+        None => pass
+    # Every slot is taken, so an idle program makes room.
+    evict_one(0)
+    match add_program(blob, @built, bias)
+        Some(i) => Some(i)
+        None =>
+            list_free(built.first)
+            None
+
+# Map the shared pages of program `id` where it loads, into the walk PML4
+# with `flags`, never writable: before elf_load, which adds the rest. The
+# caller holds a use of it and keeps it until that page table is gone. False
+# when a page table could not be had.
+pub fn program_map(id: i64, flags: u64) -> bool
+    var at: u64 = programs[id].list
+    while at != 0
+        let list: *PageList = list_at(at)
+        if not vmm_map_shared(list_pages(list), programs[id].bias, flags)
+            return false
+        at = list.next
+    true
+
+# Give one use of program `id` back: no page table maps its pages for that
+# use any more.
+pub fn program_close(id: i64)
+    let g: SpinGuard = spin_lock(@program_lock)
+    programs[id].users -= 1
+    if programs[id].users == 0
+        program_idle += programs[id].frames
+    spin_unlock(@program_lock, g)
+    let budget: u64 = pmm_get_total_pages() / IDLE_SHARE
+    while evict_one(budget)
+        pass
+
+# Free the least recently used program nobody runs: whether there was one.
+# The PMM's last resort (pmm_set_reclaim).
+pub fn program_reclaim() -> bool
+    evict_one(0)

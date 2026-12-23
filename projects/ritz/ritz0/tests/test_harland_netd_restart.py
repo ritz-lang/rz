@@ -67,7 +67,7 @@ def test_exit_resets_the_nic_then_retires_then_frees_it_for_the_next_owner():
     netd's DMA runs and address space are gone."""
     body = _fn_body(_code(PROCESS), "sys_exit_impl")
     _in_order(body, "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
-              "drv_dma_process_end(", "vmm_free_pml4(my_pml4)", "net_device_owner_exited(me.pid)",
+              "drv_dma_process_end(", "space_free(proc_current_slot(), my_pml4)", "net_device_owner_exited(me.pid)",
               "(*me).pml4 = g_kernel_pml4", "proc_exit_current(")
 
 

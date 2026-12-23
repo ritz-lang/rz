@@ -240,7 +240,7 @@ def _pin_exit_settles_every_live_run_before_the_pml4_goes():
     one the unit doesn't confirm) and forgets its holes, before
     vmm_free_pml4 frees the confirmed frames once."""
     body = _body(PROCESS.read_text(), "sys_exit_impl")
-    assert body.index("drv_dma_process_end(") < body.index("vmm_free_pml4(my_pml4)")
+    assert body.index("drv_dma_process_end(") < body.index("space_free(proc_current_slot(), my_pml4)")
 
 
 # One case for the source pins (docs/TESTING.md, "What a ritz0 pytest case

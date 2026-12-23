@@ -28,6 +28,7 @@ import mm.pmm { pmm_alloc_page, pmm_free_page, PAGE_SIZE }
 import mm.vmm {
     vmm_map_page, vmm_virt_to_phys, vmm_flush_tlb_all, phys_to_virt, PTE_USER, PTE_WRITABLE,
     vmm_reserve_demand_page, vmm_reserve_demand_pages, vmm_is_demand_page, vmm_fault_in,
+    OwnError, PTE_IMAGE, frame_bytes, vmm_own_page, vmm_pml4_phys, vmm_pte_in,
 }
 # ELF structures, constants and the pure image gate.
 # pub: loader.elf is still the module callers (and test_harland_errno.py)
@@ -69,47 +70,30 @@ fn elf_flags_to_pte(p_flags: u32) -> u64
 
     return pte_flags
 
-# Allocate a fresh physical page and zero it (through the physmap).
-# Returns 0 if the PMM is out of pages.
-fn elf_alloc_zeroed_page() -> u64
-    let page_phys: u64 = pmm_alloc_page()
-    if page_phys == 0
+# A new frame holding `part` of a page, zero around it; 0 when no frame is
+# left.
+pub fn page_with(part: @PagePart) -> u64
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
         return 0
-    var zero_ptr: *u8 = phys_to_virt(page_phys) as *u8
-    var zero_i: u64 = 0
-    while zero_i < PAGE_SIZE
-        *(zero_ptr + zero_i as i64) = 0
-        zero_i = zero_i + 1
-    return page_phys
+    let page: [u8] = frame_bytes(frame)
+    page.slice(0, part.at).zero()
+    page.slice(part.at + part.bytes.len, page.len).zero()
+    put_part(frame, part)
+    frame
 
-# Copy the part of a segment's file data that lands in the page at page_vaddr.
-#   copy_ptr: the page, through the physmap
-#   seg_vaddr: the segment's (load_base-adjusted) virtual address
-#   src / filesz: the segment's file bytes in the ELF image
-fn elf_copy_to_page(copy_ptr: *u8, page_vaddr: u64, seg_vaddr: u64, src: *u8, filesz: u64)
-    if seg_vaddr > page_vaddr
-        # Segment starts partway into this page: copy starting at offset
-        let offset: u64 = seg_vaddr - page_vaddr
-        var copy_i: u64 = 0
-        while copy_i < filesz and (offset + copy_i) < PAGE_SIZE
-            *(copy_ptr + (offset + copy_i) as i64) = *(src + copy_i as i64)
-            copy_i = copy_i + 1
-        return
-
-    # Segment started before or at this page: skip what earlier pages took
-    let already_copied: u64 = page_vaddr - seg_vaddr
-    if already_copied >= filesz
-        return
-    let remaining: u64 = filesz - already_copied
-    var copy_i: u64 = 0
-    while copy_i < remaining and copy_i < PAGE_SIZE
-        *(copy_ptr + copy_i as i64) = *(src + (already_copied + copy_i) as i64)
-        copy_i = copy_i + 1
+# Copy `part` into the page on `frame`.
+fn put_part(frame: u64, part: @PagePart)
+    let page: [u8] = frame_bytes(frame)
+    page.slice(part.at, page.len).copy_from(part.bytes)
 
 # Load one page of a PT_LOAD segment at page_vaddr: allocate it (or reuse the
-# page an earlier segment already allocated there), copy its share of the
-# file data, and map it (or upgrade the existing mapping to writable).
-fn elf_load_page(page_vaddr: u64, seg_vaddr: u64, src: *u8, filesz: u64, pte_flags: u64) -> ElfStatus
+# page an earlier segment already allocated there), copy `part`, its share of
+# the file data, and map it (or upgrade the existing mapping to writable). A
+# page the program shares is there already, whole.
+fn elf_load_page(page_vaddr: u64, part: @PagePart, pte_flags: u64) -> ElfStatus
+    if (vmm_pte_in(vmm_pml4_phys(), page_vaddr) & PTE_IMAGE) != 0
+        return ElfStatus.Ok
     # For user ELF segments, we always need to allocate NEW physical
     # pages and map them with USER permissions. The identity mapping
     # of low memory is kernel-only and would cause page faults.
@@ -133,20 +117,19 @@ fn elf_load_page(page_vaddr: u64, seg_vaddr: u64, src: *u8, filesz: u64, pte_fla
 
     # A page holding none of the file's bytes is .bss: a demand page, so a
     # large zeroed table costs a frame only where the program touches it.
-    if not already_mapped and page_vaddr >= seg_vaddr + filesz
+    if not already_mapped and part.bytes.len == 0
         match vmm_reserve_demand_page(page_vaddr, pte_flags)
             Ok(_) => return ElfStatus.Ok
             Err(_) => return ElfStatus.AllocFailed
 
     var page_phys: u64 = existing_phys
     if not already_mapped
-        page_phys = elf_alloc_zeroed_page()
+        page_phys = page_with(part)
         if page_phys == 0
             klog("[elf] Failed to allocate page!\n")
             return ElfStatus.AllocFailed
-
-    # Copy data to this page (through the physmap)
-    elf_copy_to_page(phys_to_virt(page_phys) as *u8, page_vaddr, seg_vaddr, src, filesz)
+    else
+        put_part(page_phys, part)
 
     if not already_mapped
         if vmm_map_page(page_vaddr, page_phys, pte_flags) != 0
@@ -171,18 +154,18 @@ fn elf_load_page(page_vaddr: u64, seg_vaddr: u64, src: *u8, filesz: u64, pte_fla
 # We copy data through the physical addresses (the physmap) since the
 # virtual addresses may be outside the identity-mapped region.
 # The rest of each page (from p_filesz to p_memsz) is already zeroed.
-fn elf_load_segment(elf_data: *u8, phdr: *Elf64Phdr, seg_vaddr: u64) -> ElfStatus
+fn elf_load_segment(image: [u8], seg: @LoadSegment, bias: u64) -> ElfStatus
+    let seg_vaddr: u64 = seg.vaddr + bias
     # Calculate number of pages needed
     let seg_start_page: u64 = seg_vaddr & 0xFFFFFFFFFFFFF000  # Page-align down
-    let seg_end: u64 = seg_vaddr + (*phdr).p_memsz
+    let seg_end: u64 = seg_vaddr + seg.mem_len
     let seg_end_page: u64 = (seg_end + 0xFFF) & 0xFFFFFFFFFFFFF000  # Page-align up
     let num_pages: u64 = (seg_end_page - seg_start_page) / PAGE_SIZE
 
     # Get page table flags for this segment
-    let pte_flags: u64 = elf_flags_to_pte((*phdr).p_flags)
-    let src: *u8 = elf_data + (*phdr).p_offset as i64
+    let pte_flags: u64 = elf_flags_to_pte(seg.flags)
 
-    let file_end: u64 = seg_vaddr + phdr.p_filesz
+    let file_end: u64 = seg_vaddr + seg.file_len
     var done: u64 = 0
     while done < num_pages
         let page: u64 = seg_start_page + done * PAGE_SIZE
@@ -193,7 +176,8 @@ fn elf_load_segment(elf_data: *u8, phdr: *Elf64Phdr, seg_vaddr: u64) -> ElfStatu
             if done == num_pages
                 break
         let at: u64 = seg_start_page + done * PAGE_SIZE
-        let status: ElfStatus = elf_load_page(at, seg_vaddr, src, phdr.p_filesz, pte_flags)
+        let part: PagePart = seg.page_part(image, at - bias)
+        let status: ElfStatus = elf_load_page(at, @part, pte_flags)
         if status != ElfStatus.Ok
             return status
         done = done + 1
@@ -206,6 +190,9 @@ fn elf_load_segment(elf_data: *u8, phdr: *Elf64Phdr, seg_vaddr: u64) -> ElfStatu
 #   elf_data: Pointer to ELF file in memory
 #   elf_size: Size of ELF file in bytes
 #   load_base: Virtual address base for loading (0 to use ELF's addresses)
+#
+# A page the current page table already maps as a shared program page
+# (loader/shared.ritz program_map) is left as it is.
 #
 # Returns:
 #   ElfLoadResult with entry point and error code
@@ -232,24 +219,17 @@ pub fn elf_load(elf_data: *u8, elf_size: u64, load_base: u64) -> ElfLoadResult
     result.bias = bias
     result.entry_point = (*ehdr).e_entry + bias
 
-    # Process program headers
-    let phdr_base: *u8 = elf_data + (*ehdr).e_phoff as i64
-    var phdr_idx: u16 = 0
-
-    while phdr_idx < (*ehdr).e_phnum
-        let phdr: *Elf64Phdr = (phdr_base + (phdr_idx as i64 * (*ehdr).e_phentsize as i64)) as *Elf64Phdr
-
-        # Only process PT_LOAD segments
-        if (*phdr).p_type == PT_LOAD
-            let status: ElfStatus = elf_load_segment(elf_data, phdr, (*phdr).p_vaddr + bias)
-            if status != ElfStatus.Ok
-                result.error = status
-                return result
-
-        phdr_idx = phdr_idx + 1
+    let image: [u8] = span_from_ptr<u8>(elf_data, elf_size as i64)
+    let found: LoadSegments = elf_load_segments(image)
+    let segments: [LoadSegment] = found.all()
+    for i in 0..segments.len
+        let status: ElfStatus = elf_load_segment(image, @segments[i], bias)
+        if status != ElfStatus.Ok
+            result.error = status
+            return result
 
     # The pointers the file leaves for the loader.
-    let relocated: ElfStatus = elf_relocate(elf_data, elf_size, bias)
+    let relocated: ElfStatus = elf_relocate(image, bias)
     if relocated != ElfStatus.Ok
         result.error = relocated
         return result
@@ -262,9 +242,8 @@ pub fn elf_load(elf_data: *u8, elf_size: u64, load_base: u64) -> ElfLoadResult
 # Apply the image's R_X86_64_RELATIVE relocations (loader/image.ritz
 # elf_relocs, elf_fixup) to the segments just loaded, through the physmap as
 # elf_load_page copied them: each target is 8-byte aligned, so in one page.
-# Takes elf_load's raw image and makes it the span the pure half reads.
-fn elf_relocate(elf_data: *u8, elf_size: u64, bias: u64) -> ElfStatus
-    let image: [u8] = span_from_ptr<u8>(elf_data, elf_size as i64)
+# A target in a page the program shares gets a private copy of that page.
+fn elf_relocate(image: [u8], bias: u64) -> ElfStatus
     let relocs: ElfRelocs = match elf_relocs(image)
         Ok(r) => r
         Err(e) => return e
@@ -272,11 +251,17 @@ fn elf_relocate(elf_data: *u8, elf_size: u64, bias: u64) -> ElfStatus
         let f: ElfFixup = match elf_fixup(image, @relocs, i, bias)
             Ok(f) => f
             Err(e) => return e
-        let phys: u64 = vmm_virt_to_phys(f.at)
-        if phys == 0
-            return ElfStatus.MapFailed
-        *(phys_to_virt(phys) as *u64) = f.value
+        let frame: u64 = match vmm_own_page(f.at)
+            Ok(own) => own
+            Err(why) => return own_status(why)
+        *(phys_to_virt(frame + f.at % PAGE_SIZE) as *u64) = f.value
     ElfStatus.Ok
+
+# Why a relocation's page could not be written, as a load failure.
+fn own_status(why: OwnError) -> ElfStatus
+    match why
+        NotMapped => ElfStatus.MapFailed
+        NoFrame => ElfStatus.AllocFailed
 
 # Load an ELF and execute it in userspace
 pub fn elf_exec(elf_data: *u8, elf_size: u64) -> ElfStatus

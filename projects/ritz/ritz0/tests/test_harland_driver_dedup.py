@@ -84,10 +84,11 @@ def test_one_apic_bring_up():
 
 def test_one_unmap_and_free_loop():
     b = _bodies(MEMORY)
-    # sys_munmap_impl unmaps arbitrary user pages one at a time, with its own
-    # accounting; every rollback/teardown goes through the one helper.
-    loops = [n for n in _callers(b, "vmm_unmap_page") if n != "sys_munmap_impl"]
+    # munmap and every rollback/teardown go through the one helper, which
+    # frees a frame only when the space owned it (vmm_release_page).
+    assert not _callers(b, "vmm_unmap_page")
+    loops = _callers(b, "vmm_release_page")
     assert len(loops) == 1, f"unmap-and-free is open-coded in {loops}"
     helper = loops[0]
-    for user in ("alloc_user_stack", "free_user_stack", "sys_mmap_impl"):
+    for user in ("alloc_user_stack", "free_user_stack", "sys_mmap_impl", "sys_munmap_impl"):
         assert re.search(rf"\b{helper}\s*\(", b[user]), f"{user} does not call {helper}"

@@ -407,6 +407,20 @@ pub fn pmm_fail_allocs_after(n: u64)
 pub fn pmm_fail_allocs_off()
     pmm_fail_armed = false
 
+# Takes frames back from whoever holds spare ones (loader/shared.ritz
+# program_reclaim), whether it freed any. Called with no lock held.
+var pmm_reclaim: Option<fn() -> bool> = None
+
+# Have allocations that find no frame call `reclaim` and look again until it
+# has nothing left to give.
+pub fn pmm_set_reclaim(reclaim: fn() -> bool)
+    pmm_reclaim = Some(reclaim)
+
+fn pmm_reclaimed() -> bool
+    match pmm_reclaim
+        Some(reclaim) => reclaim()
+        None => false
+
 # True when an armed injection says this allocation must fail; otherwise
 # spends one unit of the budget.
 fn pmm_injected_failure() -> bool
@@ -586,6 +600,14 @@ pub fn pmm_alloc_page() -> u64
     if pmm_injected_failure()
         return 0
 
+    var addr: u64 = pmm_cache_take()
+    while addr == 0 and pmm_reclaimed()
+        addr = pmm_cache_take()
+    addr
+
+# A frame from this CPU's cache, refilled from the pool when it is empty; 0
+# when both are.
+fn pmm_cache_take() -> u64
     let irq: SpinGuard = spin_irq_off(@pmm_lock)
     let cpu: i32 = cpu_index()
     if pmm_cache_n[cpu] == 0
@@ -613,6 +635,9 @@ pub fn pmm_alloc_page_high() -> u64
     if page == 0
         pmm_cache_flush_this_cpu()
         page = pmm_locked_take_high()
+    while page == 0 and pmm_reclaimed()
+        pmm_cache_flush_this_cpu()
+        page = pmm_locked_take_high()
     return page * PAGE_SIZE
 
 fn pmm_locked_take_high() -> u64
@@ -633,6 +658,9 @@ pub fn pmm_alloc_contig(n: u64) -> u64
         return 0
     var start: u64 = pmm_locked_take_run(n)
     if start == 0
+        pmm_cache_flush_this_cpu()
+        start = pmm_locked_take_run(n)
+    while start == 0 and pmm_reclaimed()
         pmm_cache_flush_this_cpu()
         start = pmm_locked_take_run(n)
     return start * PAGE_SIZE
