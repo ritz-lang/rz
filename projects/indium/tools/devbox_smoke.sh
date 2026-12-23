@@ -9,7 +9,8 @@
 # shell mode), so the checks run against exactly what a person boots.
 #
 # tools/shell_session.py drives RZSH over COM1; this script's session types
-#   ls /bin                       -> ls, ritz1, rllvm, razm, rld, rz, rzsh;
+#   ls /bin                       -> ls, ritz1, rllvm, razm, rld, rz, rzsh,
+#                                    ssh, ssh-keygen;
 #                                    no link input
 #   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
 #   jamz $SONG; echo $?           -> the track's status line, no error, 0: the
@@ -193,7 +194,7 @@ import shell_session as ss
 
 qemu = open(argv_file).read().splitlines()
 
-BIN_TOOLS = ("ls", "ritz1", "rllvm", "razm", "rld", "rz", "rzsh")
+BIN_TOOLS = ("ls", "ritz1", "rllvm", "razm", "rld", "rz", "rzsh", "ssh", "ssh-keygen")
 # What a tool reads at a fixed path: /lib's, never /bin's.
 LIB_INPUTS = ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o")
 # Programs that belong to init's Tier-1 suite or the shell's tty checks: a

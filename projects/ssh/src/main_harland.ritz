@@ -1,60 +1,97 @@
 # main_harland.ritz - the `ssh` client on Harland
 #
-# The same command line and connection loop as the hosted binary
-# (lib/driver.ritz), wired to the platform Indium gives a Harland process:
-# libnet's TCP streams through netd, the resolver capability for a name, the
-# console for a passphrase or password and as the login shell's terminal, and
-# getrandom for the CSPRNG. There is
-# no ssh_config, no agent and no `-o` handling; keys come from -i, else the
-# default key files under HOME (ssh.identity), and the port and user from
-# -p and -l.
+#   ssh [-n] [-F file] [-i key] [-p port] [-l user] [-o option] [-T|-t] [-v]
+#       [user@]host [command...]
+#
+# The command line, ssh_config, known_hosts and key files of the hosted
+# binary (ssh.cli, ssh.target, ssh.host_check, ssh.identity), and the
+# connection loop of ssh.driver, wired to the platform Indium gives a
+# Harland process: libnet's TCP streams through netd, the resolver
+# capability for a name, the console for questions and as the session's
+# terminal, and getrandom for the CSPRNG. There is no agent. The exit code
+# is the remote command's; every failure exits 255, as OpenSSH's do.
 
-import ritzlib.argspec { wants_help }
-import ritzlib.io { prints }
-import ritzlib.os.env { env_get }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get, env_get_or }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import ssh.agent { NoAgent }
-import ssh.driver {
-    DEFAULT_PORT, EXIT_FAIL, EXIT_OK, EXIT_USAGE, USAGE, Options, parse_args, run_client
-}
-import ssh.identity { LoadedIdentities, load_identities }
-import ssh.userauth { AuthOptions }
+import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, SessionKind, ssh_spec }
+import ssh.config { Config }
+import ssh.driver { EXIT_OK, Remote, RemotePlan, run_client }
+import ssh.host_check { KnownHosts, load_known_hosts }
+import ssh.identity { LoadedIdentities, target_identities }
+import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
+import ssh.terminal { wants_pty }
 
 import ssh.harland.client { HarlandRng, dial }
 import ssh.harland.net { HarlandSocket }
 import ssh.harland.tty { ConsoleTerminal, ConsoleTty }
 
-# The local user when the command line gives none: a Harland image has no
-# USER in the environment.
+# The local user when the environment names none, as on the console shell,
+# which no login started.
 const DEFAULT_USER: StrView = "root"
 
 pub fn main(args: Span<StrView>) -> i32
-    if wants_help(args)
-        prints(USAGE)
+    var spec: ArgSpec = ssh_spec()
+    match spec.parse(args.from(1))
+        Ok(parsed) => run(@spec, @parsed)
+        Err(error) =>
+            spec.error_print(@error)
+            EXIT_CONNECTION_FAILED
+
+fn run(spec: @ArgSpec, parsed: @ParsedArgs) -> i32
+    if parsed.switch("help")
+        spec.print_help()
         return EXIT_OK
-    let options: Options = match parse_args(args)
+    match Invocation.from_args(parsed)
+        Ok(inv) => connect_and_run(@inv)
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            EXIT_CONNECTION_FAILED
+
+# Connect to the invocation's host and run its command or a login shell.
+# Returns the exit code.
+fn connect_and_run(inv: @Invocation) -> i32
+    let home: StrView = match env_get("HOME")
         Some(value) => value
-        None => return EXIT_USAGE
-    let user: StrView = match options.user
-        Some(name) => name
-        None => DEFAULT_USER
-    let port: i64 = match options.port
-        Some(value) => value
-        None => DEFAULT_PORT
-    var tty: ConsoleTty = ConsoleTty {}
-    let home: StrView = env_get("HOME").unwrap_or("")
-    let named: [StrView] = span_from_vec<StrView>(@options.identity_files)
-    let loaded: LoadedIdentities = load_identities(@&tty, named, home)
-    let unusable: String = loaded.describe("ssh")
-    eprint("{unusable.as_view()}")
-    let socket: HarlandSocket = match dial(options.host, port)
+        None =>
+            eprint("ssh: HOME is not set\n")
+            return EXIT_CONNECTION_FAILED
+    let config: Config = match configure(inv, home, SYSTEM_CONFIG_DIR)
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            return EXIT_CONNECTION_FAILED
+    let target: Target = Target.of(inv, @config, home, env_get_or("USER", DEFAULT_USER))
+    let known: KnownHosts = match load_known_hosts(target.known_hosts.as_view())
         Ok(value) => value
         Err(error) =>
             eprint("{error.describe().as_view()}")
-            return EXIT_FAIL
+            return EXIT_CONNECTION_FAILED
+    let command: Option<String> = inv.command_line()
+    let remote: Remote = match @command
+        Some(line) => Remote.Command(line.as_view())
+        None => Remote.Shell
+    let kind: SessionKind = if command.is_some() then SessionKind.Command else SessionKind.Shell
+    let plan: RemotePlan = RemotePlan {
+        remote: remote,
+        pty: wants_pty(target.tty, kind, inv.no_input),
+        no_input: inv.no_input
+    }
+    var tty: ConsoleTty = ConsoleTty {}
+    let loaded: LoadedIdentities = target_identities(@&tty, @target, home)
+    let unusable: String = loaded.describe("ssh")
+    eprint("{unusable.as_view()}")
+    let socket: HarlandSocket = match dial(target.host, target.port)
+        Ok(value) => value
+        Err(error) =>
+            eprint("{error.describe().as_view()}")
+            return EXIT_CONNECTION_FAILED
     var terminal: ConsoleTerminal = ConsoleTerminal.new()
-    run_client(socket, HarlandRng{}, @&tty, @&terminal, options.host, user,
-               options.remote(), loaded.keys, NoAgent{}, AuthOptions.new())
+    run_client(socket, HarlandRng {}, @&tty, @&terminal, @target, @known, plan, loaded.keys,
+               NoAgent {})

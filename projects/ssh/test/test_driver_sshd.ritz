@@ -23,16 +23,20 @@ import ritzlib.testlib { exec_capture, sandbox_path }
 import ssh.agent { NoAgent }
 import ssh.connection.modes { TermSize }
 import ssh.console { Console, Typed }
-import ssh.driver { Remote, run_client }
+import ssh.cli { TtyRequest }
+import ssh.config_scan { StrictHostKeyChecking }
+import ssh.driver { Remote, RemotePlan, run_client }
+import ssh.host_check { KnownHosts }
 import ssh.secret { Secret }
 import ssh.socket { SocketStream, Wake }
+import ssh.target { Target }
 import ssh.terminal { Tty, TtyError }
-import ssh.userauth { AuthIdentity, AuthOptions }
+import ssh.userauth { AuthIdentity }
 
 import ssh.linux.connect { SystemRng }
 import test.support.sshd {
     PRIVATE_DIR_MODE, Sshd, connect, file_identity, find_tool, missing,
-    path_in, start_publickey_sshd
+    path_in, read_text, start_publickey_sshd
 }
 
 const SKIP_STATUS: i32 = 77
@@ -163,10 +167,10 @@ fn scene_or_skip(name: StrView) -> Option<Scene>
                                             authorized.as_view())
     Some(Scene { dir: dir, client_key: client_key, sshd: server })
 
-# Log in to the scene's sshd through run_client and run `remote` with
+# Log in to the scene's sshd through run_client and run `plan` with
 # `console` as its stdin; the exit code.
 [[test_helper]]
-fn run_remote(scene: @Scene, remote: Remote, console: @&PipeConsole) -> i32
+fn run_remote(scene: @Scene, plan: RemotePlan, console: @&PipeConsole) -> i32
     var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
     match file_identity(scene.client_key.as_view(), "")
         Some(identity) => identities.push(identity)
@@ -179,9 +183,30 @@ fn run_remote(scene: @Scene, remote: Remote, console: @&PipeConsole) -> i32
             assert false, "sshd accepts a loopback connection"
             return -1
     var tty: SilentTty = SilentTty {}
-    let user: StrView = env_get("USER").unwrap_or("root")
-    run_client(LoopbackSocket { socket: socket }, SystemRng{}, @&tty, console,
-               "127.0.0.1", user, remote, identities, NoAgent{}, AuthOptions.new())
+    let target: Target = Target {
+        host: "127.0.0.1",
+        port: scene.sshd.port as i64,
+        user: env_get("USER").unwrap_or("root"),
+        known_hosts: path_in(scene.dir.as_view(), "known_hosts"),
+        checking: StrictHostKeyChecking.Yes,
+        batch: true,
+        identity_files: vec_new<StrView>(),
+        identities_only: true,
+        preferred_authentications: None,
+        password_prompts: None,
+        tty: TtyRequest.Never,
+        verbosity: 0
+    }
+    let host_key: String = read_text(path_in(scene.dir.as_view(), "host_ed25519.pub").as_view())
+    var line: String = string_new()
+    format_into(@&line, "[127.0.0.1]:{scene.sshd.port} {host_key.as_view()}")
+    let known: KnownHosts = KnownHosts.from_text(line)
+    run_client(LoopbackSocket { socket: socket }, SystemRng {}, @&tty, console, @target, @known,
+               plan, identities, NoAgent {})
+
+# `command` with stdin forwarded, or ended at once under `no_input`; no pty.
+fn plan_of(command: StrView, no_input: bool) -> RemotePlan
+    RemotePlan { remote: Remote.Command(command), pty: false, no_input: no_input }
 
 # `cat > <dir>/out`, the file the remote command writes.
 fn cat_into(scene: @Scene, out: @&String, status: i64) -> String
@@ -206,7 +231,7 @@ fn test_run_client_forwards_a_pipe_larger_than_the_window() -> i32
     var command: String = string_new()
     let path: String = cat_into(@scene, @&command, 0)
     var console: PipeConsole = pipe_of(patterned(PIPE_BYTES))
-    let code: i32 = run_remote(@scene, Remote.Command(command.as_view()), @&console)
+    let code: i32 = run_remote(@scene, plan_of(command.as_view(), false), @&console)
     assert code == 0, "cat exits 0 once stdin ends"
     assert console.raw_entries == 0, "a command never takes the terminal raw"
     let got: String = written(@path)
@@ -228,7 +253,7 @@ fn test_run_client_ends_an_empty_stdin_at_once() -> i32
     var command: String = string_new()
     let path: String = cat_into(@scene, @&command, 3)
     var console: PipeConsole = pipe_of(vec_new<u8>())
-    let code: i32 = run_remote(@scene, Remote.Command(command.as_view()), @&console)
+    let code: i32 = run_remote(@scene, plan_of(command.as_view(), false), @&console)
     assert code == 3, "cat saw EOF and the command went on to exit 3"
     assert written(@path).len() == 0, "nothing to copy"
     0
@@ -241,7 +266,7 @@ fn test_run_client_without_input_never_reads_stdin() -> i32
     var command: String = string_new()
     let path: String = cat_into(@scene, @&command, 0)
     var console: PipeConsole = pipe_of(patterned(16))
-    let code: i32 = run_remote(@scene, Remote.CommandWithoutInput(command.as_view()), @&console)
+    let code: i32 = run_remote(@scene, plan_of(command.as_view(), true), @&console)
     assert code == 0, "cat exits 0"
     assert console.reads == 0, "-n leaves stdin unread"
     assert written(@path).len() == 0, "the command's stdin ended at once"

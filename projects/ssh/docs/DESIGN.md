@@ -152,8 +152,8 @@ yes, 1 or 2 plus a message line for a warning or a fatal error.
 - `scp_cli.ritz` parses `[-P port] [-i key] [-o option] [-r] [-q] [-v]
   source... target` and the `[user@]host:path` ends.
 - The hosted `scp` shares `remote.ritz` with `ssh` (known_hosts, agent, key
-  files, config); `scp.harland` shares `lib/driver.ritz` with the Harland
-  `ssh` (`-i` keys, any host key accepted, no `-o`).
+  files, config); `scp.harland` is `ssh.harland.exec`'s channel (§2) with a
+  transfer on it.
 
 A hostile server is held to the directory the user named: a name that holds
 a slash, or is `.` or `..`, ends the transfer, a status message's control
@@ -221,9 +221,8 @@ trait Console  fn enter_raw(self: @&Self) -> bool
                fn term(self: @&Self) -> StrView
 ```
 
-`Console` is what `lib/driver.ritz`'s shell session needs: with no command,
-`run_client` asks for a pty (the console's TERM and size) and the login
-shell, takes the console raw once the shell is accepted, and alternates short
+`Console` is what `lib/driver.ritz`'s pty session needs: with no command, or
+under `-t`, `run_client` asks for a pty (the console's TERM and size), takes the console raw once the session is accepted, and alternates short
 waits on the socket (`recv_within`) and the keyboard (`read_typed`),
 forwarding typed bytes through the `~` escapes and sending a window-change
 when `size` changes. It restores the console on every path out. The Linux
@@ -237,7 +236,7 @@ the client does not forward the agent to the far side (§6).
 | Platform | SocketStream | Tty | Clock | Rng | KeyStore | Agent |
 |---|---|---|---|---|---|---|
 | Linux | `lib/linux/socket.ritz` for the exec channel; `src/main.ritz` drives `ritzlib.net`'s `Socket` directly | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
-| Harland | `libnet.TcpStream` through netd (`lib/harland/net.ritz`) | the console (`lib/harland/tty.ritz`) | `ritzlib.timer` | `getrandom` | `~/.ssh/known_hosts` for the exec channel and `scp`; `/bin/ssh` checks none and takes keys from `-i` only | none: `AgentError.Unavailable` |
+| Harland | `libnet.TcpStream` through netd (`lib/harland/net.ritz`) | the console (`lib/harland/tty.ritz`) | `ritzlib.timer` | `getrandom` | `~/.ssh/known_hosts` via `ritzlib.fs` | none: `AgentError.Unavailable` |
 
 A program that needs one remote command as a byte pipe (deckard's ssh
 remotes) imports `ssh.linux.exec` or `ssh.harland.exec`: each reaches the
@@ -369,9 +368,12 @@ a malicious server. They are not assumed to control the client's machine.
   command round-trip on COM1; a Prism boot proves the same in a prismterm,
   that `ssh` with no command gives a remote shell that runs a typed line and
   returns to rzsh on `exit`, and that two wrong passwords and Ctrl-C at the
-  prompt end in `Permission denied` and exit 255. The guest has no `known_hosts` and no
-  agent (the platform row above), so the first-contact host key is accepted
-  (`HostPolicy.AcceptAny`) and identity comes from `-i` only.
+  prompt end in `Permission denied` and exit 255. Its image is packed with a
+  `known_hosts` naming the server.
+  `tools/test_ssh_shell_boot.sh` starts from nothing at `make shell`'s
+  prompt: `/bin/ssh-keygen` makes the key, `StrictHostKeyChecking=accept-new`
+  records the server's, `uname -a` and a command's exit status come back, and
+  an unknown or a changed host key is refused with 255.
 - **Manual acceptance outside CI: `test.rebex.net` and `git@github.com`.**
   `test.rebex.net` (user `demo`, password `password`) exercises password and
   keyboard-interactive authentication, an `exec` command and an interactive

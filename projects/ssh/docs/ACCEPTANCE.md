@@ -1,7 +1,8 @@
-# ssh: manual acceptance against public servers
+# ssh: acceptance runs
 
-The SM2 acceptance runs of the Linux `ssh` client (`build/debug/ssh`)
-against public servers. They are never part of CI: the same scenarios run
+The Harland guest's run is the last; it is also a gate boot
+(`tools/test_ssh_shell_boot.sh`). The others are the SM2 acceptance runs of
+the Linux `ssh` client (`build/debug/ssh`) against public servers. They are never part of CI: the same scenarios run
 hermetically against a throwaway OpenSSH sshd (DESIGN.md §5). Each run gives
 the date, the host it ran from, and what the client printed. The password
 was typed on a pseudo-terminal, as a person would type it, and each run used
@@ -111,6 +112,40 @@ exit 255
 ```
 
 The fingerprint is the one GitHub publishes for its ed25519 host key.
+
+## 2026-12-23, from the Harland guest to a hermetic OpenSSH sshd
+
+The Indium image at `make shell`'s prompt, on skronk, with no key and no
+known_hosts to start from. The server is the test harness's sshd on the host,
+which the guest reaches at 10.0.2.2; the test authorizes `/tmp/k.pub` there
+after the first command. The `uname -a` line is the host's own:
+
+```text
+rzsh> ssh-keygen -t ed25519 -N '' -f /tmp/k; echo $?
+Your identification has been saved in /tmp/k
+Your public key has been saved in /tmp/k.pub
+The key fingerprint is:
+256 SHA256:DR5j2abE2Z3CFh7IKU7aZN7m183Ey+i10/v98XhW1eE user@host (ED25519)
+The key's randomart image is:
++--[ED25519 256]--+
+|       . oo      |
+|      =.+B + . . |
+|     O oX O o.. o|
+|    . ++oO .  oEo|
+|       oS .. * ..|
+|        . . o * .|
+|         . . . +.|
+|            . o.B|
+|              .=O|
++----[SHA256]-----+
+0
+rzsh> ssh -i /tmp/k -o StrictHostKeyChecking=accept-new -p 33579 aaron@10.0.2.2 'uname -a'; echo $?
+Warning: Permanently added '[10.0.2.2]:33579' (ED25519) to the list of known hosts.
+Linux skronk 7.0.0-1021-aws #22-Ubuntu SMP PREEMPT Wed Dec  2 13:39:49 UTC 2026 x86_64 GNU/Linux
+0
+rzsh> cat ~/.ssh/known_hosts
+[10.0.2.2]:33579 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOrh1neveCZ3adrQtn8ITe0xQz4ajgHuDa96y7kGtUvU
+```
 
 ## Still to run
 

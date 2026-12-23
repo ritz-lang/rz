@@ -1,229 +1,63 @@
 # projects/ssh/test/test_driver.ritz - the platform-free driver
 #
-# parse_args is the grammar both binaries share; auth_options reads the
-# resolved config; run_client is the loop a binary hands its platform to,
-# and gives the console back on every path.
+# run_client is the loop a binary hands its platform to. It runs here
+# against a server in this process (test.support.server_socket): which host
+# keys it lets a login through on, what it does with the terminal, and that
+# it gives the console back on every path.
 
 import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists, read_file, unlink }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
 
 import cryptosec.crypto_error { CryptoError }
 
 import ssh.agent { NoAgent }
+import ssh.cli { SessionKind, TtyRequest }
+import ssh.config_scan { StrictHostKeyChecking }
 import ssh.connection.modes { TermSize }
 import ssh.console { Console, Typed }
-import ssh.config { Config, ResolvedHost, UserSource, config_new }
-import ssh.driver {
-    DEFAULT_PORT, EXIT_FAIL, RECV_TIMEOUT_MS, Options, auth_options, Remote, parse_args,
-    run_client
-}
+import ssh.driver { EXIT_FAIL, RECV_TIMEOUT_MS, Remote, RemotePlan, run_client }
+import ssh.host_check { KnownHosts }
 import ssh.secret { Secret }
 import ssh.socket { SocketStream, Wake }
-import ssh.terminal { Tty, TtyError }
+import ssh.target { Target }
+import ssh.terminal { Tty, TtyError, wants_pty }
 import ssh.transport { Rng }
-import ssh.userauth { AuthIdentity, AuthOptions }
+import ssh.userauth { AuthIdentity }
 
-# The Options `args` parses to; a test fails at its own line otherwise.
-[[test_helper]]
-fn parsed(args: Span<StrView>) -> Options
-    match parse_args(args)
-        Some(options) => options
-        None =>
-            assert false, "the command line parses"
-            Options {
-                host: "", user: None, port: None,
-                identity_files: vec_new<StrView>(),
-                overrides: vec_new<StrView>(), command: None
-            }
+import test.support.kex_server { FixedRng }
+import test.support.server_socket {
+    EXIT_STATUS, HOST_SEED, OTHER_HOST_SEED, ServerSocket, alice_keys, known_hosts_with,
+    server_socket, target
+}
 
-[[test]]
-fn test_parse_args_splits_user_and_host() -> i32
-    let args: [2]StrView = ["ssh", "root@example.test"]
-    let options: Options = parsed(@args)
-    assert options.host.eq("example.test"), "the host is after the at sign"
-    match options.user
-        Some(name) =>
-            assert name.eq("root"), "the user is before it"
-        None =>
-            assert false, "root@example.test names a user"
-            return 1
-    0
+# A receive size that splits every encrypted packet, so the client learns the
+# command has started before it learns the command has ended.
+const LESS_THAN_A_PACKET: i64 = 32
 
-[[test]]
-fn test_parse_args_has_no_user_for_a_bare_host() -> i32
-    let args: [2]StrView = ["ssh", "example.test"]
-    let options: Options = parsed(@args)
-    assert options.host.eq("example.test"), "the whole word is the host"
-    assert options.user.is_none(), "a bare host names no user"
-    0
+# A user who gives every question the same answer; None answers nothing.
+struct OneAnswerTty
+    answer: Option<StrView>
+    questions: i64
 
-[[test]]
-fn test_parse_args_defaults_to_no_port_or_command() -> i32
-    let args: [2]StrView = ["ssh", "example.test"]
-    let options: Options = parsed(@args)
-    assert options.port.is_none(), "the caller picks DEFAULT_PORT"
-    assert DEFAULT_PORT == 22, "the default port is ssh's"
-    assert options.command.is_none(), "no command asks for the shell"
-    assert options.identity_files.is_empty(), "no -i"
-    assert options.overrides.is_empty(), "no -o"
-    0
-
-[[test]]
-fn test_parse_args_takes_the_options_before_the_host() -> i32
-    let args: [10]StrView = [
-        "ssh", "-p", "2222", "-l", "admin", "-i", "a", "-i", "b", "example.test"
-    ]
-    let options: Options = parsed(@args)
-    match options.port
-        Some(port) =>
-            assert port == 2222, "-p 2222"
-        None =>
-            assert false, "-p sets the port"
-            return 1
-    match options.user
-        Some(name) =>
-            assert name.eq("admin"), "-l sets the user"
-        None =>
-            assert false, "-l sets the user"
-            return 1
-    assert options.identity_files.len() == 2, "both -i files are kept"
-    assert options.identity_files[0].eq("a"), "in order"
-    assert options.identity_files[1].eq("b"), "in order"
-    0
-
-[[test]]
-fn test_parse_args_keeps_the_overrides_for_the_config() -> i32
-    let args: [4]StrView = ["ssh", "-o", "Port=2200", "example.test"]
-    let options: Options = parsed(@args)
-    assert options.overrides.len() == 1, "one -o"
-    assert options.overrides[0].eq("Port=2200"), "the option text as written"
-    0
-
-[[test]]
-fn test_parse_args_takes_the_command_after_the_host() -> i32
-    let args: [3]StrView = ["ssh", "example.test", "uptime"]
-    let options: Options = parsed(@args)
-    assert options.host.eq("example.test"), "the host"
-    match options.command
-        Some(command) =>
-            assert command.eq("uptime"), "the command follows the host"
-        None =>
-            assert false, "the command follows the host"
-            return 1
-    0
-
-[[test]]
-fn test_parse_args_forwards_stdin_to_a_command_unless_told_not_to() -> i32
-    let piped: [3]StrView = ["ssh", "example.test", "tee f"]
-    let options: Options = parsed(@piped)
-    match options.remote()
-        Command(line) =>
-            assert line.eq("tee f"), "the command"
-        Shell =>
-            assert false, "a command reads stdin by default"
-        CommandWithoutInput(_) =>
-            assert false, "a command reads stdin by default"
-    let unread: [4]StrView = ["ssh", "-n", "example.test", "tee f"]
-    let without: Options = parsed(@unread)
-    match without.remote()
-        CommandWithoutInput(line) =>
-            assert line.eq("tee f"), "the command"
-        Shell =>
-            assert false, "-n ends the command's stdin at once"
-        Command(_) =>
-            assert false, "-n ends the command's stdin at once"
-    let bare: [2]StrView = ["ssh", "example.test"]
-    let shell: Options = parsed(@bare)
-    assert shell.remote().is_shell(), "no command is the login shell"
-    0
-
-[[test]]
-fn test_parse_args_stops_interpreting_options_after_the_host() -> i32
-    let args: [3]StrView = ["ssh", "example.test", "-l"]
-    let options: Options = parsed(@args)
-    match options.command
-        Some(command) =>
-            assert command.eq("-l"), "the remote command may start with a dash"
-        None =>
-            assert false, "a word after the host is the command"
-            return 1
-    0
-
-[[test]]
-fn test_parse_args_refuses_an_out_of_range_port() -> i32
-    let zero: [4]StrView = ["ssh", "-p", "0", "example.test"]
-    assert parse_args(@zero).is_none(), "port 0 is not a port"
-    let high: [4]StrView = ["ssh", "-p", "65536", "example.test"]
-    assert parse_args(@high).is_none(), "65536 is not a port"
-    let word: [4]StrView = ["ssh", "-p", "http", "example.test"]
-    assert parse_args(@word).is_none(), "a port is a number"
-    0
-
-[[test]]
-fn test_parse_args_refuses_an_option_without_a_value() -> i32
-    let args: [2]StrView = ["ssh", "-p"]
-    assert parse_args(@args).is_none(), "-p needs its port"
-    0
-
-[[test]]
-fn test_parse_args_refuses_an_unknown_option() -> i32
-    let args: [2]StrView = ["ssh", "-v"]
-    assert parse_args(@args).is_none(), "-v is not a supported option"
-    0
-
-[[test]]
-fn test_parse_args_refuses_a_missing_host() -> i32
-    let args: [1]StrView = ["ssh"]
-    assert parse_args(@args).is_none(), "no host to connect to"
-    let user_only: [2]StrView = ["ssh", "-l"]
-    assert parse_args(@user_only).is_none(), "a dangling -l names no host"
-    0
-
-[[test]]
-fn test_auth_options_take_the_resolved_preferences() -> i32
-    var config: Config = config_new("")
-    let settings: [3]StrView = [
-        "PreferredAuthentications=password,publickey",
-        "BatchMode=yes",
-        "NumberOfPasswordPrompts=2"
-    ]
-    for setting in settings
-        match config.add_option(setting)
-            Ok(_) => pass
-            Err(_) =>
-                assert false, "the option parses"
-                return 1
-    let resolved: ResolvedHost = config.resolve("example.test", UserSource.Local("root"))
-    let auth: AuthOptions = auth_options(@resolved)
-    assert auth.method_count() == 2, "the two named methods"
-    match auth.method(0)
-        Some(method) =>
-            assert method.name().eq("password"), "the order is the preference"
-        None =>
-            assert false, "method 0 exists"
-            return 1
-    match auth.method(1)
-        Some(method) =>
-            assert method.name().eq("publickey"), "the order is the preference"
-        None =>
-            assert false, "method 1 exists"
-            return 1
-    assert auth.batch_mode(), "BatchMode stops the prompt"
-    assert auth.password_prompts() == 2, "NumberOfPasswordPrompts"
-    0
-
-# A prompt the fake terminal refuses to answer.
-struct SilentTty
-
-impl Tty for SilentTty
-    fn show(self: @&SilentTty, _text: StrView)
+impl Tty for OneAnswerTty
+    fn show(self: @&OneAnswerTty, _text: StrView)
         pass
 
-    fn read_line(self: @&SilentTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
-        Err(TtyError.Closed)
+    fn read_line(self: @&OneAnswerTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        self.questions += 1
+        match self.answer
+            Some(text) => Ok(Secret.from_bytes(span_from_strview(text)))
+            None => Err(TtyError.Closed)
+
+fn silent_tty() -> OneAnswerTty
+    OneAnswerTty { answer: None, questions: 0 }
 
 # A byte source of zeros: no key exchange runs in these tests.
 struct ZeroRng
@@ -274,6 +108,7 @@ impl SocketStream for ClosedSocket
 struct CountingConsole
     raw_entries: i64
     restores: i64
+    reads: i64
 
 impl Console for CountingConsole
     fn enter_raw(self: @&CountingConsole) -> bool
@@ -284,6 +119,7 @@ impl Console for CountingConsole
         self.restores += 1
 
     fn read_typed(self: @&CountingConsole, _buf: @&Vec<u8>, _max: i64, _wait_ms: i32) -> Typed
+        self.reads += 1
         Typed.Ended
 
     fn size(self: @&CountingConsole) -> TermSize
@@ -292,14 +128,156 @@ impl Console for CountingConsole
     fn term(self: @&CountingConsole) -> StrView
         "vt100"
 
+fn counting_console() -> CountingConsole
+    CountingConsole { raw_entries: 0, restores: 0, reads: 0 }
+
+fn no_known_hosts() -> KnownHosts
+    KnownHosts.from_text(string_new())
+
+# `cat` with stdin forwarded and no pty.
+fn cat_plan() -> RemotePlan
+    RemotePlan { remote: Remote.Command("cat"), pty: false, no_input: false }
+
+# The exit code of `plan` on the in-process server, `known` being what the
+# user's known_hosts holds.
+fn run_on_server(t: @Target, known: KnownHosts, tty: @&OneAnswerTty, console: @&CountingConsole,
+                 plan: RemotePlan) -> i32
+    run_client(server_socket(0), FixedRng { next: 1 }, tty, console, t, @known, plan,
+               alice_keys(), NoAgent {})
+
+# target() under `checking`, recording new keys in `path`.
+fn target_with(checking: StrictHostKeyChecking, path: String) -> Target
+    var t: Target = target()
+    t.checking = checking
+    t.batch = false
+    t.known_hosts = path
+    t
+
+# Log in with an empty known_hosts under `checking`, the user answering
+# `answer`: the exit code, and what known_hosts then holds.
+struct FirstContact
+    code: i32
+    recorded: String
+
+fn first_contact(name: StrView, checking: StrictHostKeyChecking,
+                 answer: Option<StrView>) -> FirstContact
+    let path: String = sandbox_path(name, ".known_hosts")
+    let t: Target = target_with(checking, path.clone())
+    var tty: OneAnswerTty = OneAnswerTty { answer: answer, questions: 0 }
+    var console: CountingConsole = counting_console()
+    let code: i32 = run_on_server(@t, no_known_hosts(), @&tty, @&console, cat_plan())
+    var recorded: String = string_new()
+    if path_exists(path.as_view())
+        recorded = read_file(path.as_view()).unwrap()
+    let _ = unlink(path.as_view())
+    FirstContact { code: code, recorded: recorded }
+
+[[test]]
+fn test_run_client_returns_the_exit_status_on_a_known_host_key() -> i32
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let code: i32 = run_on_server(@t, known_hosts_with(HOST_SEED), @&tty, @&console, cat_plan())
+    assert code == EXIT_STATUS, "the command's status"
+    assert tty.questions == 0, "a known key asks nothing"
+    assert console.raw_entries == 0, "a command without a pty leaves the terminal cooked"
+    assert console.restores == 1, "the console is given back"
+    0
+
+[[test]]
+fn test_run_client_refuses_an_unknown_host_key_under_strict_checking() -> i32
+    let met: FirstContact = first_contact("ssh_driver_strict", StrictHostKeyChecking.Yes,
+                                          Some("yes"))
+    assert met.code == EXIT_FAIL, "no login"
+    assert met.recorded.len() == 0, "nothing recorded"
+    0
+
+[[test]]
+fn test_run_client_records_an_unknown_host_key_under_accept_new() -> i32
+    let met: FirstContact = first_contact("ssh_driver_accept_new",
+                                          StrictHostKeyChecking.AcceptNew, None)
+    assert met.code == EXIT_STATUS, "the login goes on without a question"
+    assert met.recorded.as_view().starts_with("[server.test]:2222 ssh-ed25519 "), "recorded"
+    0
+
+[[test]]
+fn test_run_client_asks_about_an_unknown_host_key() -> i32
+    let yes: FirstContact = first_contact("ssh_driver_ask_yes", StrictHostKeyChecking.Ask,
+                                          Some("yes"))
+    assert yes.code == EXIT_STATUS, "yes lets the login go on"
+    assert yes.recorded.as_view().starts_with("[server.test]:2222 "), "and records the key"
+    let no: FirstContact = first_contact("ssh_driver_ask_no", StrictHostKeyChecking.Ask, Some("no"))
+    assert no.code == EXIT_FAIL, "no ends it"
+    assert no.recorded.len() == 0, "nothing recorded"
+    let silent: FirstContact = first_contact("ssh_driver_ask_none", StrictHostKeyChecking.Ask, None)
+    assert silent.code == EXIT_FAIL, "a question nobody answers is a refusal"
+    0
+
+[[test]]
+fn test_run_client_refuses_a_changed_host_key_under_accept_new() -> i32
+    var tty: OneAnswerTty = OneAnswerTty { answer: Some("yes"), questions: 0 }
+    var console: CountingConsole = counting_console()
+    var t: Target = target()
+    t.checking = StrictHostKeyChecking.AcceptNew
+    let code: i32 = run_on_server(@t, known_hosts_with(OTHER_HOST_SEED), @&tty, @&console,
+                                  cat_plan())
+    assert code == EXIT_FAIL, "a key other than the recorded one never logs in"
+    assert tty.questions == 0, "and is not asked about"
+    0
+
+[[test]]
+fn test_run_client_takes_the_terminal_raw_for_a_command_on_a_pty() -> i32
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let plan: RemotePlan = RemotePlan { remote: Remote.Command("cat"), pty: true, no_input: false }
+    let code: i32 = run_on_server(@t, known_hosts_with(HOST_SEED), @&tty, @&console, plan)
+    assert code == EXIT_STATUS, "the command's status"
+    assert console.raw_entries == 1, "raw once, for the session"
+    0
+
+[[test]]
+fn test_run_client_without_input_ends_the_command_stdin_unread() -> i32
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let plan: RemotePlan = RemotePlan { remote: Remote.Command("cat"), pty: false, no_input: true }
+    let code: i32 = run_on_server(@t, known_hosts_with(HOST_SEED), @&tty, @&console, plan)
+    assert code == EXIT_STATUS, "the command saw its stdin end"
+    assert console.reads == 0, "-n leaves the local stdin alone"
+    0
+
+[[test]]
+fn test_run_client_without_input_leaves_the_terminal_cooked_on_a_pty() -> i32
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let plan: RemotePlan = RemotePlan { remote: Remote.Command("cat"), pty: true, no_input: true }
+    var socket: ServerSocket = server_socket(0)
+    socket.chunk = LESS_THAN_A_PACKET
+    let known: KnownHosts = known_hosts_with(HOST_SEED)
+    let code: i32 = run_client(socket, FixedRng { next: 1 }, @&tty, @&console, @t, @known, plan,
+                               alice_keys(), NoAgent {})
+    assert code == EXIT_STATUS, "the command's status"
+    assert console.raw_entries == 0, "nothing reads the keyboard, so Ctrl-C stays a signal"
+    0
+
+[[test]]
+fn test_wants_pty_never_without_input_or_under_T() -> i32
+    assert not wants_pty(TtyRequest.Auto, SessionKind.Shell, true), "-n: stdin is no terminal"
+    assert not wants_pty(TtyRequest.Never, SessionKind.Shell, false), "-T"
+    assert wants_pty(TtyRequest.Forced, SessionKind.Command, true), "-tt asks even so"
+    0
+
 [[test]]
 fn test_run_client_fails_when_the_stream_ends_before_authentication() -> i32
-    var tty: SilentTty = SilentTty {}
-    var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
-    let socket: ClosedSocket = closed_socket()
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let known: KnownHosts = no_known_hosts()
     let code: i32 = run_client(
-        socket, ZeroRng{}, @&tty, @&console, "example.test", "root", Remote.Command("id"),
-        vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
+        closed_socket(), ZeroRng {}, @&tty, @&console, @t, @known, cat_plan(),
+        vec_new<AuthIdentity>(), NoAgent {})
     assert code == EXIT_FAIL, "a stream that ends is a failed connection"
     assert g_waits == 1, "one wait found the end"
     assert g_last_wait_ms == RECV_TIMEOUT_MS, "a whole receive timeout, not a short turn"
@@ -308,12 +286,14 @@ fn test_run_client_fails_when_the_stream_ends_before_authentication() -> i32
 
 [[test]]
 fn test_run_client_restores_the_console_when_a_shell_never_starts() -> i32
-    var tty: SilentTty = SilentTty {}
-    var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
-    let socket: ClosedSocket = closed_socket()
+    var tty: OneAnswerTty = silent_tty()
+    var console: CountingConsole = counting_console()
+    let t: Target = target()
+    let known: KnownHosts = no_known_hosts()
+    let shell: RemotePlan = RemotePlan { remote: Remote.Shell, pty: true, no_input: false }
     let code: i32 = run_client(
-        socket, ZeroRng{}, @&tty, @&console, "example.test", "root", Remote.Shell,
-        vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
+        closed_socket(), ZeroRng {}, @&tty, @&console, @t, @known, shell,
+        vec_new<AuthIdentity>(), NoAgent {})
     assert code == EXIT_FAIL, "a stream that ends is a failed connection"
     assert console.raw_entries == 0, "no shell ran, so the terminal stays cooked"
     assert console.restores == 1, "the console is given back on the way out"

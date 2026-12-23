@@ -1,18 +1,15 @@
-# projects/ssh/lib/driver.ritz - the command line and the connection loop
+# projects/ssh/lib/driver.ritz - the connection loop
 #
 # The part of the `ssh` binary that does not depend on the platform: the
-# argument grammar, the key-file loading, the client event loop and the
-# authentication prompts. The Harland binary supplies a SocketStream (libnet's TCP
-# streams), an Rng, an Agent and a Tty; docs/DESIGN.md §2.
+# client event loop, the host-key check and the authentication prompts. The
+# Harland binary supplies a SocketStream (libnet's TCP streams), an Rng, an
+# Agent, a Tty and a Console; docs/DESIGN.md §2.
 #
-#   ssh [-n] [-p PORT] [-i FILE] [-o OPTION] [-l USER] user@host [command]
-#
-# With a command it runs it on a session channel, forwards standard input to
-# it (EOF on stdin is EOF on the channel; `-n` sends EOF at once), copies its
-# stdout and stderr out, and exits with its exit code (128 + n for a
-# signal). Without one it runs
-# the login shell on a pty: the local terminal raw, what the user types
-# forwarded through the `~` escapes, and window-size changes followed.
+# A command runs on a session channel with standard input forwarded to it
+# (EOF on stdin is EOF on the channel) and its stdout and stderr copied out,
+# and gives its exit code (128 + n for a signal). The login shell runs the
+# same way. On a pty the local terminal goes raw, what the user types is
+# forwarded through the `~` escapes, and window-size changes are followed.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr, fd_stdout }
@@ -32,22 +29,19 @@ import ssh.connection {
     ChannelEvent, ChannelId, Connection, ConnectionError, RequestKind,
     sends_env_by_default
 }
-import ssh.config { ResolvedHost }
 import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
 import ssh.console { Console, Typed }
+import ssh.host_check { KnownHosts, settle_unknown_key, transport_refusal }
 import ssh.input { ChannelInput, Forwarded }
-import ssh.scp_transfer { Transfer }
 import ssh.socket { SocketStream, Wake }
+import ssh.target { Target }
 import ssh.terminal { Tty, answer_info_request, ask_password }
 import ssh.transport { HostPolicy, Rng }
-import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest }
+import ssh.userauth { AuthIdentity, InfoRequest }
 
 pub const EXIT_OK: i32 = 0
-pub const EXIT_USAGE: i32 = 2
 pub const EXIT_TRANSFER_FAILED: i32 = 1
 pub const EXIT_FAIL: i32 = 255
-pub const USAGE: StrView = "usage: ssh [-n] [-p PORT] [-i KEY] [-l USER] [-o OPTION] user@host [command]\n"
-pub const DEFAULT_PORT: i64 = 22
 pub const RECV_BYTES: i64 = 16384
 pub const RECV_TIMEOUT_MS: i32 = 15000
 # The console is read without waiting: the loop's one wait on the socket
@@ -55,117 +49,21 @@ pub const RECV_TIMEOUT_MS: i32 = 15000
 const TYPED_NOW_MS: i32 = 0
 const MAX_ROUNDS: i64 = 500
 
-# The command line, parsed from argv.
-pub struct Options
-    host: StrView
-    user: Option<StrView>
-    port: Option<i64>
-    identity_files: Vec<StrView>   # -i, in order
-    overrides: Vec<StrView>        # -o values for the config parser
-    command: Option<StrView>
-    no_input: bool                 # -n: the command's stdin ends at once
-
-impl Options
-    # What the command line asks to run.
-    pub fn remote(self: @Options) -> Remote
-        match self.command
-            Some(line) =>
-                if self.no_input
-                    Remote.CommandWithoutInput(line)
-                else
-                    Remote.Command(line)
-            None => Remote.Shell
-
 # What runs on the session channel.
 pub enum Remote
-    Shell                          # the login shell on a pty
-    Command(StrView)               # stdin forwarded until it ends
-    CommandWithoutInput(StrView)   # stdin ended at once
+    Shell                          # the login shell
+    Command(StrView)               # one exec line
 
-impl Remote
-    # True for the login shell, which runs on a pty.
-    pub fn is_shell(self: @Remote) -> bool
-        match *self
-            Shell => true
-            Command(_) => false
-            CommandWithoutInput(_) => false
-
-fn parse_port(text: StrView) -> Option<i64>
-    match text.parse_i64()
-        Some(value) =>
-            if value >= 1 and value <= 65535
-                Some(value)
-            else
-                None
-        None => None
-
-# Parse the command line; None after printing usage on a malformed one.
-pub fn parse_args(args: Span<StrView>) -> Option<Options>
-    var host: StrView = ""
-    var user: Option<StrView> = None
-    var port: Option<i64> = None
-    var identity_files: Vec<StrView> = vec_new<StrView>()
-    var overrides: Vec<StrView> = vec_new<StrView>()
-    var command: Option<StrView> = None
-    var no_input: bool = false
-    var found_host: bool = false
-    var i: i64 = 1
-    while i < args.len
-        let arg: StrView = args[i]
-        if found_host
-            # Options end at the host; what follows is the remote command.
-            if command.is_none()
-                command = Some(arg)
-            i += 1
-        else if arg.eq("-n")
-            no_input = true
-            i += 1
-        else if arg.eq("-p") or arg.eq("-i") or arg.eq("-l") or arg.eq("-o")
-            if i + 1 >= args.len
-                eprints("ssh: option needs an argument\n")
-                return None
-            let value: StrView = args[i + 1]
-            if arg.eq("-p")
-                match parse_port(value)
-                    Some(parsed) => port = Some(parsed)
-                    None =>
-                        eprints("ssh: invalid port\n")
-                        return None
-            else if arg.eq("-i")
-                identity_files.push(value)
-            else if arg.eq("-l")
-                user = Some(value)
-            else
-                overrides.push(value)
-            i += 2
-        else if arg.starts_with("-")
-            eprints("ssh: unknown option\n")
-            return None
-        else
-            found_host = true
-            match arg.split_once('@')
-                Some(pair) =>
-                    user = Some(pair.before)
-                    host = pair.after
-                None =>
-                    host = arg
-            i += 1
-    if not found_host or host.is_empty()
-        eprints(USAGE)
-        return None
-    Some(Options {
-        host: host,
-        user: user,
-        port: port,
-        identity_files: identity_files,
-        overrides: overrides,
-        command: command,
-        no_input: no_input
-    })
+# What to run once authenticated, and how.
+pub struct RemotePlan
+    remote: Remote
+    pty: bool                      # on a pseudo-terminal
+    no_input: bool                 # -n: the remote's stdin ends at once
 
 # What the session loop has reached.
 enum Session
     Waiting                      # not yet authenticated, or the channel is open
+    HostKeyUnknown(String, Vec<u8>)  # settle it: its fingerprint, then the key
     PasswordNeeded(bool)         # ask the user; true when the last was refused
     InfoNeeded(InfoRequest)      # ask the user each keyboard-interactive prompt
     Finished(i32)                # the process exit code
@@ -173,8 +71,8 @@ enum Session
 # The session channel: a remote command, or the login shell on a pty, and
 # what it has reported.
 struct RemoteSession
-    remote: Remote               # views argv
-    pty: Option<PtyRequest>      # asked for before the shell
+    plan: RemotePlan             # its command views the caller's line
+    pty: Option<PtyRequest>      # asked for before the shell or command
     channel: Option<ChannelId>   # once the server opened it
     exit_code: i32               # EXIT_FAIL until exit-status arrives
     methods: String              # what the server offered after a refusal
@@ -182,7 +80,6 @@ struct RemoteSession
     took_terminal: bool          # enter_raw has been tried
     input: ChannelInput
     size: TermSize               # the size the server was last told
-    transfer: Transfer           # an scp transfer on the channel, or none
 
 impl RemoteSession
     # Act on one client event: report it, hand a question for the user back
@@ -196,9 +93,8 @@ impl RemoteSession
             ClientEvent.ServerSigAlgs(_) => Session.Waiting
             ClientEvent.PasswordNeeded(retry) => Session.PasswordNeeded(retry)
             ClientEvent.InfoRequest(request) => Session.InfoNeeded(request)
-            ClientEvent.HostKeyUnknown(fingerprint, _) =>
-                eprint("ssh: unknown host key {fingerprint.as_view()}\n")
-                Session.Waiting
+            ClientEvent.HostKeyUnknown(fingerprint, key) =>
+                Session.HostKeyUnknown(fingerprint, key)
             ClientEvent.Authenticated =>
                 match channels.open_session()
                     Ok(_) => Session.Waiting
@@ -227,9 +123,7 @@ impl RemoteSession
             OpenFailed(_, _, description) =>
                 eprint("ssh: the server refused the session: {description.as_view()}\n")
                 Session.Finished(EXIT_FAIL)
-            Data(channel, data) =>
-                if self.transfer.active()
-                    return self.hand_over(channels, channel, span_from_vec<u8>(@data))
+            Data(_, data) =>
                 copy_out(fd_stdout().write_all(span_from_vec<u8>(@data)))
             Stderr(_, data) =>
                 copy_out(fd_stderr().write_all(span_from_vec<u8>(@data)))
@@ -239,39 +133,7 @@ impl RemoteSession
                 self.exit_code = status.exit_code()
                 Session.Waiting
             Eof(_) => Session.Waiting
-            Closed(_) => Session.Finished(self.finished_code())
-
-    # What the channel's data means to the transfer: act on it, or end the
-    # session when the transfer cannot go on.
-    fn hand_over(self: @&RemoteSession, channels: @&Connection, channel: ChannelId,
-                 data: [u8]) -> Session
-        match self.transfer.on_data(channels, channel, data)
-            Ok(_) => Session.Waiting
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("scp: {text.as_view()}\n")
-                Session.Finished(EXIT_FAIL)
-
-    # The exit code once the channel closed: the remote command's, or 1 when
-    # the command was happy but the transfer lost a file or stopped early.
-    fn finished_code(self: @RemoteSession) -> i32
-        if self.exit_code == EXIT_OK and self.transfer.active()
-            if self.transfer.failures() > 0 or not self.transfer.complete()
-                return EXIT_TRANSFER_FAILED
-        self.exit_code
-
-    # Send what the peer's window now admits of an upload. Some(code) when
-    # the transfer cannot go on.
-    fn pump(self: @&RemoteSession, channels: @&Connection) -> Option<i32>
-        let channel: ChannelId = match self.channel
-            Some(value) => value
-            None => return None
-        match self.transfer.pump(channels, channel)
-            Ok(_) => None
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("scp: {text.as_view()}\n")
-                Some(EXIT_FAIL)
+            Closed(_) => Session.Finished(self.exit_code)
 
     # A refused pty is reported and the shell runs without one, as OpenSSH;
     # a refused shell or command closes the channel. An accepted one starts
@@ -280,7 +142,7 @@ impl RemoteSession
                        request: RequestKind, accepted: bool) -> Session
         if accepted
             match request
-                Shell | Exec => return self.begin(channels, channel)
+                Shell | Exec => self.reading = true
                 Pty => pass
             return Session.Waiting
         match request
@@ -295,37 +157,20 @@ impl RemoteSession
                 eprint("ssh: {error.describe()}\n")
                 Session.Finished(EXIT_FAIL)
 
-    # The shell or command runs: forward stdin, or start the transfer.
-    fn begin(self: @&RemoteSession, channels: @&Connection, channel: ChannelId) -> Session
-        if not self.transfer.active()
-            self.reading = true
-            return Session.Waiting
-        match self.transfer.start(channels, channel)
-            Ok(_) => Session.Waiting
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("scp: {text.as_view()}\n")
-                Session.Finished(EXIT_FAIL)
-
-    # Ask for the pty and the login shell, or run the command, with LANG if
-    # it is set. Without input the command's stdin ends at once.
+    # Ask for the pty when there is one, then the login shell or the
+    # command, with LANG if it is set.
     fn start(self: @&RemoteSession, channels: @&Connection,
              channel: ChannelId) -> Result<(), ConnectionError>
-        match self.remote
-            Shell =>
-                match self.pty
-                    Some(pty) => channels.request_pty(channel, @pty)?
-                    None => pass
-                pass_lang(channels, channel)?
-                channels.request_shell(channel)
-            Command(line) =>
-                pass_lang(channels, channel)?
-                channels.request_exec(channel, line)
-            CommandWithoutInput(line) =>
-                pass_lang(channels, channel)?
-                channels.request_exec(channel, line)?
-                self.input.end(channels, channel)
-                Ok(())
+        match self.pty
+            Some(pty) => channels.request_pty(channel, @pty)?
+            None => pass
+        pass_lang(channels, channel)?
+        match self.plan.remote
+            Shell => channels.request_shell(channel)?
+            Command(line) => channels.request_exec(channel, line)?
+        if self.plan.no_input
+            self.input.end(channels, channel)
+        Ok(())
 
     # Forward one read of stdin; false when `~.` asked to disconnect.
     fn forward(self: @&RemoteSession, channels: @&Connection, read: [u8]) -> bool
@@ -386,20 +231,6 @@ fn copy_out(written: Result<(), Errno>) -> Session
     match written
         Ok(_) => Session.Waiting
         Err(_) => Session.Waiting
-
-# The authentication methods and prompting the resolved config allows.
-pub fn auth_options(resolved: @ResolvedHost) -> AuthOptions
-    var options: AuthOptions = AuthOptions.new()
-    match resolved.preferred_authentications()
-        Some(names) => options.set_preferred(names)
-        None => pass
-    match resolved.batch_mode()
-        Some(on) => options.set_batch_mode(on)
-        None => pass
-    match resolved.number_of_password_prompts()
-        Some(count) => options.set_password_prompts(count)
-        None => pass
-    options
 
 # Ask the user for the password the server wants, or decline when they
 # cannot be asked.
@@ -465,14 +296,18 @@ fn send_pending<S: SocketStream, R: Rng, A: Agent>(
 # when the server wants an answer. Some(code) once the session has finished.
 fn drain_events<R: Rng, A: Agent, T: Tty>(
         client: @&SshClient<R, A>, session: @&RemoteSession, tty: @&T,
-        user: StrView, host: StrView) -> Option<i32>
+        target: @Target) -> Option<i32>
     loop
         match client.next_event()
             Some(event) =>
                 match session.on_event(client.channels(), event)
                     Waiting => pass
+                    HostKeyUnknown(fingerprint, key) =>
+                        if not settle(client, tty, target, fingerprint.as_view(),
+                                      span_from_vec<u8>(@key))
+                            return Some(EXIT_FAIL)
                     PasswordNeeded(retry) =>
-                        match answer_password(client, tty, user, host, retry)
+                        match answer_password(client, tty, target.user, target.host, retry)
                             Ok(_) => pass
                             Err(error) =>
                                 let text: String = error.describe()
@@ -492,23 +327,47 @@ fn drain_events<R: Rng, A: Agent, T: Tty>(
 # Some(code) once the session has finished or the connection failed.
 fn take_in<R: Rng, A: Agent, T: Tty>(
         client: @&SshClient<R, A>, session: @&RemoteSession, tty: @&T, bytes: [u8],
-        user: StrView, host: StrView) -> Option<i32>
+        target: @Target) -> Option<i32>
     client.feed(bytes)
     match client.advance(now_nanos() / 1_000_000)
-        Ok(_) => drain_events(client, session, tty, user, host)
+        Ok(_) => drain_events(client, session, tty, target)
         Err(error) =>
-            let text: String = error.describe()
-            eprints("ssh: {text.as_view()}\n")
+            report(error, target)
             Some(EXIT_FAIL)
 
-# Serve stdin once the shell or command runs. For the shell, take the
-# terminal raw the first time, with the `~` escapes, and follow its size.
+# Say why the client failed; a refused host key in OpenSSH's words.
+fn report(error: ClientError, target: @Target)
+    match error
+        Transport(e) => eprint("{transport_refusal(e, target).describe().as_view()}")
+        _ => eprint("ssh: {error.describe().as_view()}\n")
+
+# Trust or refuse a host key known_hosts does not hold, by the target's
+# policy; the client waits for this before it authenticates. False, once
+# the reason is printed, when the connection may not go on.
+fn settle<R: Rng, A: Agent, T: Tty>(
+        client: @&SshClient<R, A>, tty: @&T, target: @Target,
+        fingerprint: StrView, key: [u8]) -> bool
+    match settle_unknown_key(tty, target, fingerprint, key)
+        Ok(_) => pass
+        Err(error) =>
+            client.reject_host_key()
+            eprint("{error.describe().as_view()}")
+            return false
+    match client.trust_host_key()
+        Ok(_) => true
+        Err(error) =>
+            report(error, target)
+            false
+
+# Serve stdin once the shell or command runs. On a pty, follow the
+# terminal's size and take it raw the first time, with the `~` escapes;
+# under -n it stays cooked, so Ctrl-C still ends ssh.
 # Some(code) when `~.` ended the session.
 fn serve_stdin<R: Rng, A: Agent, C: Console>(
         client: @&SshClient<R, A>, session: @&RemoteSession, console: @&C,
         host: StrView) -> Option<i32>
-    if session.remote.is_shell()
-        if not session.took_terminal
+    if session.plan.pty
+        if not session.took_terminal and not session.plan.no_input
             session.took_terminal = true
             if console.enter_raw()
                 session.input.use_escapes()
@@ -526,48 +385,43 @@ fn serve_stdin<R: Rng, A: Agent, C: Console>(
                 return Some(EXIT_FAIL)
     None
 
-# The pty a login shell is given: the console's TERM and size.
+# The pty the remote is given: the console's TERM and size.
 fn pty_request<C: Console>(console: @&C) -> PtyRequest
     PtyRequest { term: console.term(), size: console.size(), modes: TerminalModes.new() }
 
-# Run one connection to completion: `remote` on a session channel, with
-# `console` as its stdin, raw for the length of a shell. Returns the process
-# exit code: the remote command's or shell's, EXIT_FAIL when the connection
-# ends without one. The console is restored on every path.
+# Run one connection to `target` over `socket` to completion: the server's
+# host key checked against `known` and settled by the target's policy, then
+# `plan` on a session channel, with `console` as its stdin, raw for the
+# length of a pty session. Returns the process exit code: the remote
+# command's or shell's, EXIT_FAIL when the connection ends without one. The
+# console is restored on every path.
 pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
-    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
-    remote: Remote, identities: Vec<AuthIdentity>,
-    agent: A, options: AuthOptions) -> i32
-    run_transfer(socket, rng, tty, console, host, user, remote, identities, agent,
-                 options, Transfer.none())
-
-# run_client with an scp `transfer` on the channel `remote` starts: what the
-# channel carries goes to the transfer, not to stdout, and stdin is left alone.
-pub fn run_transfer<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
-    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
-    remote: Remote, identities: Vec<AuthIdentity>,
-    agent: A, options: AuthOptions, transfer: Transfer) -> i32
-    let code: i32 = run_connection(socket, rng, tty, console, host, user, remote,
-                                   identities, agent, options, transfer)
+    socket: S, rng: R, tty: @&T, console: @&C, target: @Target, known: @KnownHosts,
+    plan: RemotePlan, identities: Vec<AuthIdentity>, agent: A) -> i32
+    let code: i32 = run_connection(socket, rng, tty, console, target, known, plan,
+                                   identities, agent)
     console.restore()
     code
 
 fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
-    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
-    remote: Remote, identities: Vec<AuthIdentity>,
-    agent: A, options: AuthOptions, transfer: Transfer) -> i32
+    socket: S, rng: R, tty: @&T, console: @&C, target: @Target, known: @KnownHosts,
+    plan: RemotePlan, identities: Vec<AuthIdentity>, agent: A) -> i32
     defer socket.close()
+    let policy: HostPolicy = HostPolicy.Pinned {
+        host: target.host,
+        port: target.port,
+        entries: @known.parsed.entries
+    }
     var client: SshClient<R, A> = match ssh_client_new(
-        rng, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
-        user, identities, agent, options)
+        rng, policy, now_nanos() / 1_000_000,
+        target.user, identities, agent, target.auth_options())
         Ok(value) => value
         Err(error) =>
-            let text: String = error.describe()
-            eprints("ssh: {text.as_view()}\n")
+            report(error, target)
             return EXIT_FAIL
-    let pty: Option<PtyRequest> = if remote.is_shell() then Some(pty_request(console)) else None
+    let pty: Option<PtyRequest> = if plan.pty then Some(pty_request(console)) else None
     var session: RemoteSession = RemoteSession {
-        remote: remote,
+        plan: plan,
         pty: pty,
         channel: None,
         exit_code: EXIT_FAIL,
@@ -575,9 +429,9 @@ fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
         reading: false,
         took_terminal: false,
         input: ChannelInput.new(),
-        size: console.size(),
-        transfer: transfer
+        size: console.size()
     }
+    var shown: bool = target.verbosity == 0
     var rounds: i64 = 0
     while not client.is_done() and (client.in_session() or rounds < MAX_ROUNDS)
         rounds += 1
@@ -591,14 +445,17 @@ fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
                 eprints("ssh: the connection was lost\n")
                 return EXIT_FAIL
             Receive.Data =>
-                match take_in(@&client, @&session, tty, span_from_vec<u8>(@buf), user, host)
+                match take_in(@&client, @&session, tty, span_from_vec<u8>(@buf), target)
                     Some(code) => return code
                     None => pass
-        match session.pump(client.channels())
-            Some(code) => return code
-            None => pass
+        if not shown
+            match client.algorithms()
+                Some(agreed) =>
+                    eprint("{agreed.describe().as_view()}")
+                    shown = true
+                None => pass
         if session.reading
-            match serve_stdin(@&client, @&session, console, host)
+            match serve_stdin(@&client, @&session, console, target.host)
                 Some(code) => return code
                 None => pass
     if client.authenticated()

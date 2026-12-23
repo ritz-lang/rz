@@ -1194,6 +1194,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/ssh/tools/test_sshd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/ssh/tools/test_ssh_shell_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/tempest/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dns_acceptance_boot.sh",
@@ -2254,10 +2256,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     bridged LAN, leased by DHCP and logged into over ssh #6814, the
     encrypted volume, right and wrong passphrase #5606, ntk
     under wx on VMX #6866, netd edited on the guest and swapped live
-    under ssh #6211, netd killed under rperf and ssh #6208, and /var
-    under power cuts #6487)."""
+    under ssh #6211, netd killed under rperf and ssh #6208, /var
+    under power cuts #6487, and ssh-keygen and ssh from rzsh to the
+    host's sshd)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 82, names
+    assert len(names) == 83, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3790,6 +3793,7 @@ BOOT_STAGE_BOOTS = [
     'Boot indium and crash netd under rperf and ssh',
     'Boot harland to the console login and log in through authd',
     "Boot indium with sshd and log in from the host's OpenSSH client",
+    "Boot indium and log in to the host's sshd with ssh-keygen and ssh from rzsh",
     'Boot indium and dump a page with /bin/tempest-dump from rzsh',
     'Boot harland on fakelan and check DNS end to end',
     'Boot harland with no serial port (framebuffer console, panic screen)',

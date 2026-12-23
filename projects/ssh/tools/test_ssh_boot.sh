@@ -9,18 +9,20 @@
 # (the harness's own hermetic server: loopback only, generated keys, no PAM),
 # reached from the guest at QEMU's slirp gateway 10.0.2.2. The user key whose
 # public half sshd authorizes is packed at /keys/id_ed25519: it is the
-# client's `-i` path (docs/DESIGN.md section 2). /home/guest/.ssh/known_hosts
-# names the server's host key for [10.0.2.2]:PORT, and
+# client's `-i` path (docs/DESIGN.md section 2). The known_hosts of
+# /home/guest (the run= boots' HOME) and of /home/harland (the Prism
+# session's) names the server's host key for [10.0.2.2]:PORT, and
 # /home/guest/.ssh/known_hosts_changed names another key (the user key's
 # public half) for the same host.
 #
 # Five boots share that image and server:
 #
 #   run    the ESP's harland/cmdline is
-#          `-- run=/bin/ssh -i /keys/id_ed25519 -p PORT -l USER 10.0.2.2 id`.
-#          init starts /bin/ssh as the boot's one job; the remote `id` prints
-#          a `uid=` line on COM1 and init reports
-#          `[init] run /bin/ssh exited 0`. This is the transport, userauth
+#          `-- run=/bin/env HOME=/home/guest /bin/ssh -i /keys/id_ed25519
+#          -p PORT -l USER 10.0.2.2 id`: init's run= gives no HOME, and
+#          ssh reads its known_hosts there. The remote `id` prints a `uid=`
+#          line on COM1 and init reports `[init] run /bin/env exited 0`,
+#          which is ssh's own status. This is the transport, userauth
 #          and connection layers end to end against a real server.
 #
 #   exec   `-- run=/test/ssh_exec PORT USER` (harland/tier1's ssh_exec): a
@@ -189,6 +191,7 @@ python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SSH_KEY:/keys/id_ed25519" \
     --file "$WORK/known_hosts:/home/guest/.ssh/known_hosts" \
+    --file "$WORK/known_hosts:/home/harland/.ssh/known_hosts" \
     --file "$WORK/known_hosts_changed:/home/guest/.ssh/known_hosts_changed" \
     --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
     --output "$WORK/initramfs.tar" >/dev/null \
@@ -211,7 +214,7 @@ SSH_COMMAND="-i /keys/id_ed25519 -p $SSH_PORT -l $SSH_USER 10.0.2.2 id"
 rc=0
 
 # --- boot 1: init runs /bin/ssh as the boot's one job ---------------------
-printf '%s\n' "-- run=/bin/ssh $SSH_COMMAND" > "$WORK/esp/harland/cmdline"
+printf '%s\n' "-- run=/bin/env HOME=/home/guest /bin/ssh $SSH_COMMAND" > "$WORK/esp/harland/cmdline"
 RUN_LOG="$WORK/run.log"
 echo "--- boot: run /bin/ssh $SSH_COMMAND"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
@@ -224,7 +227,7 @@ timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
     -drive "format=raw,file=fat:rw:$WORK/esp" >"$WORK/qemu-run.err" 2>&1
 qrc=$?
 run_fail() { echo "FAIL (run): $*" >&2; rc=1; }
-grep -aqF '[init] run /bin/ssh exited 0' "$RUN_LOG" \
+grep -aqF '[init] run /bin/env exited 0' "$RUN_LOG" \
     || run_fail "init did not report /bin/ssh's exit 0"
 grep -aq 'uid=' "$RUN_LOG" \
     || run_fail "the remote command printed no uid= (no command round-trip)"

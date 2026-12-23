@@ -21,13 +21,13 @@ import ritzlib.timer { now_millis }
 import ritzlib.tty { is_terminal }
 
 import ssh.agent { Agent, NoAgent, StreamAgent }
-import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, PtyDecision, SessionKind }
+import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, SessionKind }
 import ssh.scp_transfer { Transfer }
 import ssh.client { SshClient, ClientError, ClientEvent, ssh_client_new }
 import ssh.config { Config }
 import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
 import ssh.transport { HostPolicy }
-import ssh.terminal { answer_info_request, ask_password }
+import ssh.terminal { answer_info_request, ask_password, wants_pty }
 import ssh.userauth { AuthIdentity, InfoRequest, agent_identities, merge_identities }
 
 import ssh.linux.agent_socket { UnixAgentSocket, unix_agent_connect }
@@ -151,7 +151,11 @@ fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
             Ok(_) => pass
             Err(code) => return code
         if not shown
-            shown = show_algorithms(@client)
+            match client.algorithms()
+                Some(agreed) =>
+                    eprint("{agreed.describe().as_view()}")
+                    shown = true
+                None => pass
     if client.in_session()
         return run_session(@&connection, @&client, target, plan, transfer)
     if methods.len() > 0
@@ -229,18 +233,6 @@ fn drain_events<A: Agent>(client: @&SshClient<SystemRng, A>, target: @Target,
                 eprint("{description.as_view()}\n")
                 return Err(EXIT_CONNECTION_FAILED)
 
-# Print the negotiated algorithms as `ssh -v` does, once known. True once
-# printed.
-fn show_algorithms<A: Agent>(client: @SshClient<SystemRng, A>) -> bool
-    match client.algorithms()
-        Some(agreed) =>
-            eprint("debug1: kex: algorithm: {agreed.kex.as_view()}\n")
-            eprint("debug1: kex: host key algorithm: {agreed.host_key.as_view()}\n")
-            eprint("debug1: kex: server->client cipher: {agreed.cipher_s2c.as_view()}\n")
-            eprint("debug1: kex: client->server cipher: {agreed.cipher_c2s.as_view()}\n")
-            true
-        None => false
-
 # Ask the user for the password the server wants, or decline when they
 # cannot be asked.
 fn answer_password<A: Agent>(client: @&SshClient<SystemRng, A>, target: @Target,
@@ -288,16 +280,15 @@ fn describe_failure(error: ClientError) -> i32
     eprint("ssh: {error.describe().as_view()}\n")
     EXIT_CONNECTION_FAILED
 
-# What to run once authenticated, and whether the terminal goes raw: a pty
-# only as `target.tty` decides for this command and this stdin, as OpenSSH.
+# What to run once authenticated, and whether the terminal goes raw: only a
+# pty on a terminal has the `~` escapes.
 fn session_plan(inv: @Invocation, target: @Target) -> SessionPlan
     let command: Option<String> = inv.command_line()
-    let on_terminal: bool = is_terminal(@fd_stdin())
     let kind: SessionKind = if command.is_some() then SessionKind.Command else SessionKind.Shell
-    let pty: bool = match target.tty.decide(kind, on_terminal)
-        Allocate => true
-        Skip => false
-        NotATerminal =>
-            eprint("Pseudo-terminal will not be allocated because stdin is not a terminal.\n")
-            false
-    SessionPlan { command: command, pty: pty, escapes: pty and on_terminal }
+    let pty: bool = wants_pty(target.tty, kind, inv.no_input)
+    SessionPlan {
+        command: command,
+        pty: pty,
+        escapes: pty and not inv.no_input and is_terminal(@fd_stdin()),
+        no_input: inv.no_input
+    }
