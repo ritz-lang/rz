@@ -22,6 +22,7 @@ import types           # the one primitive type table
 import ast_helpers   # is_enum_type
 import tokens_gen
 import emitter_core
+import emitter_dest
 import emitter_debug   # dbg_begin_fn / dbg_end_fn / emit_debug_metadata
 import emitter_abi   # sret / byval moved out of emitter_core
 import emitter_types   # type inference moved out of emitter_core
@@ -99,6 +100,16 @@ fn returns_tail_value(stmt: *Stmt, ret_type: TypeKind) -> bool
     if stmt.next != null or stmt.kind != StmtKind.Expr or ret_type == TypeKind.Void
         return false
     not unreachable_call_is(stmt.expr)
+
+# A fn body's statement `stmt`.  The last one gives the fn's value, so it is
+# offered the return slot.
+fn emit_body_stmt(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
+    if stmt.next != null or not s.fcx.ret_sret
+        emit_stmt(s, stmt, ret_type)
+        return
+    let outer: DestOffer = offer_stmt_dest(s, stmt, s.fcx.ret_type_name, s.fcx.ret_slot)
+    emit_stmt(s, stmt, ret_type)
+    s.fcx.dest = outer
 
 # The implicit-return tail shared by emit_fn and emit_impl_method.
 #
@@ -664,7 +675,7 @@ fn emit_fn(s: @&EmitterState, f: *FnDef)
     s.fcx.local_map.clear()
     # Store return type name for struct returns
     s.fcx.ret_type_name = f.return_type_name
-    # Large struct returns go through `ptr sret(%T) %ret.sret`.
+    # Large struct returns go through a `ptr sret(%T)` first parameter.
     s.fcx.ret_sret = struct_ret_uses_sret(s, f.return_type, f.return_type_name)
     s.fcx.fn_ret_type = f.return_type
     s.fcx.sret_last_val = 0
@@ -719,11 +730,11 @@ fn emit_fn(s: @&EmitterState, f: *FnDef)
     var first2: i32 = 1
     if s.fcx.ret_sret
         emit_sret_attr(s, f.return_type_name)
-        format_into(s, "%ret.sret")
+        emit_ret_slot_param(s)
         first2 = 0
     if fn_sret_array(s, f) != null
         emit_sret_array_attr(s, fn_sret_array(s, f))
-        format_into(s, "%ret.sret")
+        emit_ret_slot_param(s)
         first2 = 0
     while param2 != null
         if first2 == 0
@@ -836,13 +847,10 @@ fn emit_fn(s: @&EmitterState, f: *FnDef)
                 has_explicit_return = true   # a `-> [N]T` tail is returned whole
             # Special handling for struct literal returns
             else if stmt.expr.kind == ExprKind.StructLit and f.return_type == TypeKind.Struct
-                # Allocate space for the struct, initialize fields, load and return
-                let alloca_reg: i32 = s.next_reg()
+                # Initialize the fields in the return slot, or load and return
                 let struct_name_sv: StrView = stmt.expr.ident
                 let struct_name_ir: String = ir_name(struct_name_sv)
-                s.entry_alloca_reg_begin_named(alloca_reg)
-                format_into(s, "{struct_name_ir.as_view()}\n")
-                s.entry_alloca_reg_end()
+                let alloca_reg: i32 = emit_ret_lit_slot(s, struct_name_sv)
                 emit_struct_lit_to_alloca(s, stmt.expr, alloca_reg)
                 if s.fcx.ret_sret
                     emit_sret_ret_from_ptr(s, alloca_reg)
@@ -938,7 +946,7 @@ fn emit_fn(s: @&EmitterState, f: *FnDef)
                 s.fcx.match_float_hint = slot_float_type(f.return_type, f.return_type_name)
             if stmt.next == null and stmt.kind == StmtKind.If
                 tail_if_slot(s, stmt, f.return_type, f.return_type_name)
-            emit_stmt(s, stmt, f.return_type)
+            emit_body_stmt(s, stmt, f.return_type)
         stmt = stmt.next
 
     emit_implicit_return_tail(s, has_explicit_return, f.return_type, f.return_type_name, body_tail_span(f.body))
@@ -1021,7 +1029,7 @@ fn emit_impl_method(s: @&EmitterState, ib: *ImplBlock, method: *FnDef)
     # emitting `ret %Token` because the Token-returning emit_fn ran
     # earlier and last set s.fcx.ret_type_name.
     s.fcx.ret_type_name = method.return_type_name
-    # Large struct returns go through `ptr sret(%T) %ret.sret`.
+    # Large struct returns go through a `ptr sret(%T)` first parameter.
     s.fcx.ret_sret = struct_ret_uses_sret(s, method.return_type, method.return_type_name)
     s.fcx.fn_ret_type = method.return_type
     s.fcx.sret_last_val = 0
@@ -1072,11 +1080,11 @@ fn emit_impl_method(s: @&EmitterState, ib: *ImplBlock, method: *FnDef)
     var first: bool = true
     if s.fcx.ret_sret
         emit_sret_attr(s, method.return_type_name)
-        format_into(s, "%ret.sret")
+        emit_ret_slot_param(s)
         first = false
     if fn_sret_array(s, method) != null
         emit_sret_array_attr(s, fn_sret_array(s, method))
-        format_into(s, "%ret.sret")
+        emit_ret_slot_param(s)
         first = false
     while param != null
         if not first
@@ -1219,13 +1227,10 @@ fn emit_impl_method(s: @&EmitterState, ib: *ImplBlock, method: *FnDef)
                 has_explicit_return = true   # a `-> [N]T` tail is returned whole
             # Special handling for struct literal returns
             else if stmt.expr.kind == ExprKind.StructLit and method.return_type == TypeKind.Struct
-                # Allocate space for the struct, initialize fields, load and return
-                let alloca_reg: i32 = s.next_reg()
+                # Initialize the fields in the return slot, or load and return
                 let struct_name_sv: StrView = stmt.expr.ident
                 let struct_name_ir: String = ir_name(struct_name_sv)
-                s.entry_alloca_reg_begin_named(alloca_reg)
-                format_into(s, "{struct_name_ir.as_view()}\n")
-                s.entry_alloca_reg_end()
+                let alloca_reg: i32 = emit_ret_lit_slot(s, struct_name_sv)
                 emit_struct_lit_to_alloca(s, stmt.expr, alloca_reg)
                 if s.fcx.ret_sret
                     emit_sret_ret_from_ptr(s, alloca_reg)
@@ -1317,7 +1322,7 @@ fn emit_impl_method(s: @&EmitterState, ib: *ImplBlock, method: *FnDef)
                 s.fcx.match_float_hint = slot_float_type(method.return_type, method.return_type_name)
             if stmt.next == null and stmt.kind == StmtKind.If
                 tail_if_slot(s, stmt, method.return_type, method.return_type_name)
-            emit_stmt(s, stmt, method.return_type)
+            emit_body_stmt(s, stmt, method.return_type)
         stmt = stmt.next
 
     # Same tail as emit_fn: close the final block if the body
@@ -2626,9 +2631,11 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
             current_label: ENTRY_BLOCK_LABEL,
             ret_type_name: strview_empty(),
             ret_sret: false,   # set per fn by emit_fn / emit_impl_method
+            ret_slot: 0,
             fn_ret_type: TypeKind.Void,   # set per fn like ret_sret
             sret_last_val: 0,
             sret_last_slot: 0,
+            dest: no_dest(),
             ctx_enum_name: strview_empty(),
             ctx_enum_arg: 0,
             ctx_slot_name: strview_empty(),

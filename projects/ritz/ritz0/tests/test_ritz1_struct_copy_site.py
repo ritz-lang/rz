@@ -272,7 +272,9 @@ def test_large_copy_is_a_pointer_copy_at_the_site(ritz1_bin, tmp_path, name):
     text = _compile_ritz1(tmp_path, name, DECLS + CASES[name])
     stores = [ln.strip() for ln in text.splitlines() if STORE_BIG.search(ln)]
     assert not stores, f"{name}: first-class large-struct stores survive: {stores}"
-    if name in ("sret_discarded",):
+    if name == "variant_ok_literal":   # built in the return slot
+        assert not COPY_CALL.search(text), f"{name}: the literal is copied into its Result"
+    elif name in ("sret_discarded",):
         loads = [ln.strip() for ln in text.splitlines() if LOAD_BIG.search(ln)]
         assert not loads, (
             f"{name}: a dead `load %Big` after an sret call survives: {loads}")

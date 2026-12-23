@@ -5,6 +5,7 @@ import types           # the one primitive type table
 import ast_helpers
 import ast_query     # NEEDS_DROP
 import emitter_core
+import emitter_dest
 import emitter_seam   # emit_expr / emit_stmt / ...: the emit table
 import emitter_aggregate   # array / struct values into a place
 import text_bridge      # StrView views of the older *u8 text APIs
@@ -499,8 +500,7 @@ fn emit_array_arg_addr(s: @&EmitterState, arg: *Expr, p: *Param) -> i32
 # copied into a fresh one by emit_array_local_whole_assign, whose checks it
 # gets (so it returns what `let b: [N]T = e` accepts), and that is loaded and
 # returned.  Returns 1 when `ra` is non-null, i.e. when this was the return.
-# a large `[N]T` is built in a slot the same way, which is then
-# copied pointer-to-pointer into the caller's `%ret.sret` (`ret void`).
+# a large `[N]T` is built the same way in the caller's slot (`ret void`).
 pub fn emit_array_return(s: @&EmitterState, e: *Expr, ra: *Param) -> bool
     if ra == null
         return false
@@ -580,7 +580,7 @@ fn emit_variant_struct(s: @&EmitterState, tag: i32, ctor: *Expr) -> i32
     let enum_name: StrView = resolve_enum_ctx(s)
     if unnamed(enum_name)
         return emit_no_enum_ctx_error(s, ctor)
-    return emit_variant_build(s, enum_name, tag, ctor.args)
+    return emit_variant_build(s, enum_name, tag, ctor)
 
 # `Holds(x)`, a payload variant of a user enum (unqualified, as
 # ritz0's variant_to_enum resolves it: enum_of_variant), with its payload:
@@ -598,7 +598,7 @@ fn try_emit_user_variant_ctor(s: @&EmitterState, e: *Expr) -> i32
             # by emit_variant_build).
             if enum_variant_kind(s.sym.mono.pctx, inst.enum_idx, inst.variant).has_payload() == (e.args != null)
                 let in_name: StrView = enum_name_at(s.sym.mono.pctx, inst.enum_idx)
-                return emit_variant_build(s, in_name, inst.variant, e.args)
+                return emit_variant_build(s, in_name, inst.variant, e)
         None => pass
     match user_variant_ctor_ambiguous(s.sym.mono.pctx, e)
         Some(c) =>
@@ -621,7 +621,7 @@ fn try_emit_user_variant_ctor(s: @&EmitterState, e: *Expr) -> i32
     match enum_of_variant_unique(s.sym.mono.pctx, e.func_name).unique()
         Some(v) => vi = v.variant
         None => pass
-    return emit_variant_build(s, en, vi, e.args)
+    return emit_variant_build(s, en, vi, e)
 
 # `E.V(args)`, variant `vi` of enum `ei` (see qualified_variant),
 # lowered as the unqualified `V(args)` is (try_emit_user_variant_ctor): a
@@ -636,7 +636,7 @@ fn emit_qualified_variant_ctor(s: @&EmitterState, e: *Expr, ei: i32, vi: i32) ->
     # variant none.  The rest is the count's error, as unqualified.
     if enum_variant_kind(s.sym.mono.pctx, ei, vi).has_payload() != (e.args != null)
         return emit_payload_count_refusal(s, ei, vi, e)
-    return emit_variant_build(s, en, vi, e.args)
+    return emit_variant_build(s, en, vi, e)
 
 # `E.Full(c)`, `Full(c)` or `Some(c)` with `c:& C`, when the
 # variant's declared payload is `C`: the referent, as in ritz0.  0 when `e` is
@@ -701,11 +701,15 @@ fn emit_array_payload_into(s: @&EmitterState, pay_ptr: i32, arr: *ArrayArg, e: *
         _ =>
             emit_array_local_whole_assign(s, pay_ptr, arr.size, arr.elem, arr.name, e)
 
+# The alignment of an enum's payload buffer.
+const PAYLOAD_BUFFER_ALIGN: i64 = 8
+
 # one evaluated variant payload field, between evaluating it
 # (eval_variant_payload) and storing it into the enum (store_variant_payload).
 struct VariantPayload
     have: PayloadHave
     reg: i32
+    ptr: i32       # the field's address when it was offered to the value, else 0
     arr: ArrayArg
 
 # What an evaluated payload field holds.
@@ -715,10 +719,13 @@ enum PayloadHave
     InPlace   # an array literal / fill, written in place from `arr`
 
 # Evaluate payload field `sel` (variant_sel: field k of variant `tag`;
-# Result / Option pass their 0 / 1) from `e`, null for none.
-fn eval_variant_payload(s: @&EmitterState, enum_name: StrView, sel: i32, e: *Expr, pv: *VariantPayload)
+# Result / Option pass their 0 / 1) of the enum at `slot` from `e`, null for
+# none.
+fn eval_variant_payload(s: @&EmitterState, slot: i32, enum_name: StrView, sel: i32, e: *Expr,
+        pv: *VariantPayload)
     pv.have = PayloadHave.Nothing
     pv.reg = 0
+    pv.ptr = 0
     # an array literal payload is written in place, below.
     match variant_array_payload(s, enum_name, sel, e)
         Some(arr) =>
@@ -727,10 +734,23 @@ fn eval_variant_payload(s: @&EmitterState, enum_name: StrView, sel: i32, e: *Exp
         None =>
             # `Ok(())` carries a zero-byte payload: nothing to store.
             if e != null and not is_unit_expr(e)
+                let aggregate: StrView = payload_aggregate_name(s, enum_name, sel, e)
+                if payload_takes_dest(s, aggregate)
+                    pv.ptr = s.emit_payload_ptr(slot, enum_name, sel)
+                let built_there: *Expr = if pv.ptr != 0 then e else null
+                let outer: DestOffer = offer_dest(s, built_there, aggregate, pv.ptr)
                 pv.reg = emit_lent_payload(s, enum_name, sel, e)
                 if pv.reg == 0
                     pv.reg = emit_payload_into_slot(s, enum_name, sel, e)
+                s.fcx.dest = outer
                 pv.have = PayloadHave.Value
+
+# True when a payload of struct `ty` can be built in the enum's `[N x i8]`
+# buffer, which is 8-aligned: large, and no more aligned than that.
+fn payload_takes_dest(s: @&EmitterState, ty: StrView) -> bool
+    if not struct_ret_uses_sret(s, TypeKind.Struct, ty)
+        return false
+    s.get_struct_align_by_name(ty) <= PAYLOAD_BUFFER_ALIGN
 
 # Store the evaluated payload field `sel` (eval_variant_payload, from `e`)
 # into the enum at `slot`, at the field's offset and type.
@@ -741,16 +761,18 @@ fn store_variant_payload(s: @&EmitterState, slot: i32, enum_name: StrView, sel: 
             let arr_ptr: i32 = s.emit_payload_ptr(slot, enum_name, sel)
             emit_array_payload_into(s, arr_ptr, @pv.arr, e)
         PayloadHave.Value =>
-            store_variant_value(s, slot, enum_name, sel, e, pv.reg)
+            store_variant_value(s, slot, enum_name, sel, e, pv)
 
-# Payload field `sel`'s value `reg` into field 2 (the `[N x i8]` buffer after
+# Payload field `sel`'s value `pv.reg` into field 2 (the `[N x i8]` buffer after
 # the pad), at the field's offset.  ritz1's expr
 # evaluation always yields an i64-width register for scalar / ptr payloads; it
 # is stored at the payload's own width (truncated), as ritz0 stores it.  A
 # struct payload (e.g. `Vec<u8>` or `StrView`) is the aggregate register,
 # stored by its declared name (payload_aggregate_name).
-fn store_variant_value(s: @&EmitterState, slot: i32, enum_name: StrView, sel: i32, e: *Expr, reg: i32)
-    let pay_ptr: i32 = s.emit_payload_ptr(slot, enum_name, sel)
+fn store_variant_value(s: @&EmitterState, slot: i32, enum_name: StrView, sel: i32, e: *Expr,
+        pv: *VariantPayload)
+    let reg: i32 = pv.reg
+    let pay_ptr: i32 = if pv.ptr != 0 then pv.ptr else s.emit_payload_ptr(slot, enum_name, sel)
     let aggregate: StrView = payload_aggregate_name(s, enum_name, sel, e)
     if not unnamed(aggregate)
         if payload_int_refused(s, enum_name, sel, aggregate, e)
@@ -817,12 +839,13 @@ fn declared_payload_aggregate(s: @&EmitterState, enum_name: StrView, sel: i32) -
 
 
 # Build `%Enum` with tag `tag` and payload `payload_expr` (null: none) in a
-# zeroed alloca, and load it.  `enum_name` is a tagged enum (Result$/Option$,
+# zeroed slot, and load it.  `enum_name` is a tagged enum (Result$/Option$,
 # where `tag` 0 / 1 also picks Ok-Some / Err for the payload width) or a
 # user enum (the payload type is the tuple variant's).
-# `payload_expr` is the head of the argument list: a user
+# `ctor` is the constructor; its argument list is the payload: a user
 # enum's variant takes one value per field, each stored at its offset.
-fn emit_variant_build(s: @&EmitterState, enum_name: StrView, tag: i32, payload_expr: *Expr) -> i32
+fn emit_variant_build(s: @&EmitterState, enum_name: StrView, tag: i32, ctor: *Expr) -> i32
+    let payload_expr: *Expr = ctor.args
     match user_enum_index(s.sym.mono.pctx, enum_name)
         Some(ei) =>
             if tag >= 0 and tag < enum_variant_count(s.sym.mono.pctx, ei) and payload_expr != null
@@ -836,13 +859,13 @@ fn emit_variant_build(s: @&EmitterState, enum_name: StrView, tag: i32, payload_e
                     emit_payload_count_error(s, ei, tag, payload_expr, payload_expr.span)
                 if nf > 1 and na == nf
                     # Evaluated left to right, each straight into its field.
-                    let mslot: i32 = emit_variant_slot(s, enum_name, tag)
+                    let mslot: i32 = emit_variant_slot(s, ctor, enum_name, tag)
                     var arg: *Expr = payload_expr
                     var k: i32 = 0
                     while arg != null
                         var fpv: VariantPayload
                         let sel: i32 = variant_sel(tag, k)
-                        eval_variant_payload(s, enum_name, sel, arg, @fpv)
+                        eval_variant_payload(s, mslot, enum_name, sel, arg, @fpv)
                         store_variant_payload(s, mslot, enum_name, sel, arg, @fpv)
                         arg = arg.next
                         k += 1
@@ -851,9 +874,9 @@ fn emit_variant_build(s: @&EmitterState, enum_name: StrView, tag: i32, payload_e
 
     # Slot first: a large struct payload's load then meets its store with
     # nothing between, and becomes a pointer copy (emit_struct_store_or_copy).
-    let slot: i32 = emit_variant_slot(s, enum_name, tag)
+    let slot: i32 = emit_variant_slot(s, ctor, enum_name, tag)
     var pv: VariantPayload
-    eval_variant_payload(s, enum_name, tag, payload_expr, @pv)
+    eval_variant_payload(s, slot, enum_name, tag, payload_expr, @pv)
     store_variant_payload(s, slot, enum_name, tag, payload_expr, @pv)
     # Load the assembled struct to return its value.
     return emit_variant_load(s, slot, enum_name)
@@ -1938,8 +1961,8 @@ pub fn emit_expr_call(s: @&EmitterState, e: *Expr) -> i32
     # indirect call (fn_def is then its signature).
     let call_cc: StrView = fn_callconv_kw(s.sym.mono.pctx, fn_def)
     if struct_ret_uses_sret(s, ret_type, ret_struct)
-        call_sret = emit_sret_call_slot(s, ret_struct)
-    call_sret = emit_call_sret_array_slot(s, fn_def, call_sret)
+        call_sret = emit_call_dest_slot(s, e, ret_struct)
+    call_sret = emit_call_sret_array_slot(s, e, fn_def, call_sret)
     if call_sret > 0 or ret_type == TypeKind.Void
         # An sret call's value is the slot; a void call has none.
         if call_sret > 0
@@ -2413,8 +2436,8 @@ fn try_emit_static_method(s: @&EmitterState, e: *Expr) -> Option<i32>
     let ret_name: StrView = sm_method.return_type_name
     var sm_sret: i32 = 0
     if struct_ret_uses_sret(s, sm_method.return_type, ret_name)
-        sm_sret = emit_sret_call_slot(s, ret_name)
-    sm_sret = emit_call_sret_array_slot(s, sm_method, sm_sret)
+        sm_sret = emit_call_dest_slot(s, e, ret_name)
+    sm_sret = emit_call_sret_array_slot(s, e, sm_method, sm_sret)
     # A void method binds no result register (as for the instance arm): `%r = call void` is invalid.
     var sm_result: i32 = 0
     if sm_sret > 0
@@ -2693,8 +2716,8 @@ fn emit_impl_method_call(s: @&EmitterState, e: *Expr, recv: *Expr, r: *MethodRec
         ret_name = mfn.return_type_name
     var m_sret: i32 = 0
     if mfn != null and struct_ret_uses_sret(s, rtype, ret_name)
-        m_sret = emit_sret_call_slot(s, ret_name)
-    m_sret = emit_call_sret_array_slot(s, mfn, m_sret)
+        m_sret = emit_call_dest_slot(s, e, ret_name)
+    m_sret = emit_call_sret_array_slot(s, e, mfn, m_sret)
     if m_sret > 0
         result = s.next_reg()
         format_into(s, "  call void @")

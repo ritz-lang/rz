@@ -191,16 +191,16 @@ def test_large_struct_copy_has_no_first_class_store(
         if re.match(r'\s*store %"?[\w.]*Big"? %', ln)
     ]
     assert not stores, f"first-class large-struct stores survive: {stores}"
-    # No copy at all: ritz0 writes a var-init sret call into the var's slot
-    # and binds an immutable `let` to the loaded SSA value (only
-    # its fields are ever extracted, which -O2 narrows to scalar loads).
+    # No copy at all: a call that initialises a local writes into the local's
+    # slot.
     no_copy = {
         ("ritz0", "var_init_call"),
         ("ritz0", "let_init_call"),
-        ("ritz0", "let_deref"),
+        ("ritz1_bootstrap", "var_init_call"),
+        ("ritz1_bootstrap", "let_init_call"),
     }
-    if (compiler, name) not in no_copy:
-        assert COPY_CALL.search(text), "no copy helper call was emitted"
+    copied = COPY_CALL.search(text) is not None
+    assert copied == ((compiler, name) not in no_copy), f"copy helper called: {copied}"
 
 
 # --- a struct literal's array field from a non-literal ---------

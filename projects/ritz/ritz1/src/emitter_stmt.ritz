@@ -16,6 +16,7 @@ import types           # the one primitive type table
 import ast_helpers
 import tokens_gen
 import emitter_core
+import emitter_dest
 import emitter_debug   # dbg_set_stmt: each statement's instructions carry its line
 import emitter_seam   # emit_expr / emit_stmt / ...: the emit table
 import emitter_aggregate   # array / struct values into a place
@@ -391,7 +392,9 @@ fn decl_emit_init(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type: TypeKin
     # `let a: [N]T = x.f` / `= c` / `= *p` copy
     # the whole array.
     if var_type == TypeKind.Array
+        let outer: DestOffer = offer_array_dest(s, stmt.var_init, alloca_reg)
         emit_array_local_whole_assign(s, alloca_reg, dt.var_array_size, dt.var_array_elem_type, dt.var_type_name, stmt.var_init)
+        s.fcx.dest = outer
         return
     if pre_emitted == 0 and decl_int_refused(s, stmt, var_type, dt.var_type_name)
         return
@@ -421,7 +424,9 @@ fn decl_emit_init(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type: TypeKin
         else
             s.enter_slot_ctx(@saved_slot, TypeKind.Void, strview_empty())
         set_match_float_hint(s, stmt.var_init, var_type, dt.var_type_name)
+        let outer: DestOffer = offer_dest(s, stmt.var_init, dt.var_type_name, alloca_reg)
         init_reg = emit_expr_by_value(s, stmt.var_init, var_type, dt.var_type_name)
+        s.fcx.dest = outer
         if var_type == TypeKind.Struct
             init_reg = coerce_array_to_span(s, stmt.var_init, init_reg, dt.var_type_name)
         s.leave_slot_ctx(@saved_slot)
@@ -1320,14 +1325,10 @@ fn emit_void_fn_value_return(s: @&EmitterState, stmt: *Stmt)
 fn emit_struct_return(s: @&EmitterState, stmt: *Stmt)
     let ret_name: StrView = s.fcx.ret_type_name
     # A struct literal (`return NFAFragment { start: s0, end: s0 }`), built in
-    # a slot of its own.
+    # the return slot, or in one of its own.
     if stmt.return_value.kind == ExprKind.StructLit
         let lit_name: StrView = stmt.return_value.ident
-        let alloca_reg: i32 = s.next_reg()
-        s.entry_alloca_reg_begin_named(alloca_reg)
-        s.emit_name(lit_name)
-        format_into(s, "\n")
-        s.entry_alloca_reg_end()
+        let alloca_reg: i32 = emit_ret_lit_slot(s, lit_name)
         emit_struct_lit_to_alloca(s, stmt.return_value, alloca_reg)
         if s.fcx.ret_sret
             emit_sret_ret_from_ptr(s, alloca_reg)
@@ -1386,7 +1387,10 @@ pub fn ret_struct_copy(s: @&EmitterState, e: *Expr, ret_name: StrView) -> i32
     let span: i32 = coerce_array_to_span(s, e, 0, ret_name)
     if span != 0
         return span
-    return emit_struct_copy(s, e, TypeKind.Struct)
+    let outer: DestOffer = offer_dest(s, e, ret_name, s.fcx.ret_slot)
+    let val: i32 = emit_struct_copy(s, e, TypeKind.Struct)
+    s.fcx.dest = outer
+    val
 
 # Load the returned struct from `ptr`, then return it.
 fn ret_struct_loaded(s: @&EmitterState, ret_name: StrView, ptr: i32)
@@ -2238,7 +2242,8 @@ fn emit_local_field_store_fallback(s: @&EmitterState, stmt: *Stmt, with_index: b
 # `moves` when the `if`'s value is read (it has an `else` and is
 # not discarded): the arm's trailing expression then moves out
 # (own_mark_if_arm_moves), as a match arm's does.
-fn emit_if_stmt_arm(s: @&EmitterState, list: *Stmt, ret_type: TypeKind, discarded: bool, float_hint: TypeKind, moves: bool)
+fn emit_if_stmt_arm(s: @&EmitterState, list: *Stmt, ret_type: TypeKind, discarded: bool,
+        float_hint: TypeKind, moves: bool, dest: @DestOffer)
     let saved: *Stmt = s.fcx.if_arm_value
     let saved_moves: *Stmt = own_mark_if_arm_moves(s, null)
     var st: *Stmt = list
@@ -2254,13 +2259,31 @@ fn emit_if_stmt_arm(s: @&EmitterState, list: *Stmt, ret_type: TypeKind, discarde
                 discard_tail_stmt(s, st)
             else if stmt_is_if_or_match(st)
                 s.fcx.match_float_hint = float_hint
+        let outer: DestOffer = s.fcx.dest
+        if st.next == null
+            offer_stmt_dest(s, st, dest.ty, dest.reg)
         emit_stmt(s, st, ret_type)
+        s.fcx.dest = outer
         s.fcx.if_arm_value = saved
         own_mark_if_arm_moves(s, saved_moves)
         if st.kind == StmtKind.Return
             s.begin_block(s.next_label())
             s.clear_last_expr()
         st = st.next
+
+# The value of the `if` arm `list`, just emitted, stored into the storage `dest`
+# offered it, before the arm's bindings drop.  True when it is there, or the arm
+# never reaches the merge.
+fn if_stmt_arm_into_dest(s: @&EmitterState, list: *Stmt, dest: @DestOffer) -> bool
+    if dest.reg == 0
+        return false
+    if tail_stmts_diverge(list)
+        return true
+    let val: i32 = s.last_expr_here()
+    if val == 0
+        return false
+    emit_struct_store_or_copy(s, TypeKind.Struct, dest.ty, val, dest.reg)
+    true
 
 # a body with no value (a loop's, an `unsafe` block's), whose
 # last statement, if an `if`, is discarded: its arms get no phi.  That phi
@@ -2415,6 +2438,7 @@ fn if_phi_scalar_type(float_ty: TypeKind) -> StrView
 fn emit_if_stmt(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
     let discarded: bool = if_stmt_is_discarded(s, stmt)
     let has_else: bool = stmt.if_else != null
+    let dest: DestOffer = take_if_stmt_dest(s, stmt)
     # a value-giving `if` moves its arms' values out.
     let arm_moves: bool = not discarded and has_else
     # the float slot the value lands in (a `-> f64` fn's
@@ -2445,7 +2469,8 @@ fn emit_if_stmt(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
     s.clear_last_expr()  # Reset before then branch
     # each arm is a block for drops.
     own_push_scope(s)
-    emit_if_stmt_arm(s, stmt.if_then, ret_type, discarded, fr.hint_ty, arm_moves)
+    emit_if_stmt_arm(s, stmt.if_then, ret_type, discarded, fr.hint_ty, arm_moves, @dest)
+    var in_dest: bool = has_else and if_stmt_arm_into_dest(s, stmt.if_then, @dest)
     # the arm value's struct type, while its bindings resolve.
     let then_agg: StrView = if_stmt_arm_agg(s, stmt.if_then)
     own_pop_scope(s)
@@ -2471,7 +2496,8 @@ fn emit_if_stmt(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
         s.begin_block(else_label)
         s.clear_last_expr()  # Reset before else branch
         own_push_scope(s)
-        emit_if_stmt_arm(s, stmt.if_else, ret_type, discarded, fr.hint_ty, arm_moves)
+        emit_if_stmt_arm(s, stmt.if_else, ret_type, discarded, fr.hint_ty, arm_moves, @dest)
+        in_dest = if_stmt_arm_into_dest(s, stmt.if_else, @dest) and in_dest
         else_agg = if_stmt_arm_agg(s, stmt.if_else)
         own_pop_scope(s)
         else_result = s.last_expr_here()  # Capture else branch result
@@ -2516,11 +2542,17 @@ fn emit_if_stmt(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
     # publish it for an enclosing `if` ending in this one.
     s.fcx.last_if_stmt_agg_name = phi_agg
     # A PHI must open its block, so the edge probe waits until after it.
-    if has_phi
+    if has_phi and not in_dest
         s.begin_block_before_phi(end_label)
     else
         s.begin_block(end_label)
-    if has_phi
+    if has_phi and in_dest
+        let val: i32 = s.next_reg()
+        emit_struct_load_or_defer(s, TypeKind.Struct, val, dest.ty, dest.reg, no_name())
+        note_built_slot(s, dest.ty, val, dest.reg)
+        s.set_last_expr(val)
+        s.fcx.last_match_float_ty = TypeKind.Void
+    else if has_phi
         let phi_reg: i32 = s.next_reg()
         format_into(s, "  %.{phi_reg} = phi ")
         # a scalar phi is the arms' float when they have one.

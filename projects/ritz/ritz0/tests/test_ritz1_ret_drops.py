@@ -159,5 +159,7 @@ pub fn main() -> i32
 def test_array_tail_return_drops(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
     ll, rc = _build_run(compiler, tmp_path, ARRAY_TAIL)
-    assert "@__ritz_sret_copy" in _fn_ir(ll, "big"), "big no longer returns through sret"
+    big = _fn_ir(ll, "big")
+    assert "ptr sret(" in big, "big no longer returns through sret"
+    assert "@__ritz_sret_copy" not in big, "big builds its array apart from the return slot"
     assert rc == 20, f"{compiler}: exit {rc}"
