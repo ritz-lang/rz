@@ -25,7 +25,7 @@
 #
 # The REAP quote (machine-checkable):
 #   smoke <sha12> [<target> <target> ...] EXIT=<rc>
-# <sha12> is HEAD when `run` started; `run` refuses a dirty tree and
+# <sha12> is HEAD when the first target starts; `run` refuses a dirty tree and
 # reports EXIT=99 if HEAD moved, as run-gate.sh does.  `check` also accepts
 # a full gate quote, `gate <log> SHA=<12> [TIER=train|release] EXIT=0` (or
 # the terminal `EXIT=2 budget-only: ...` verdict), since a full gate covers
@@ -178,8 +178,15 @@
 # another car's ritz1 on the train: its own car built clean under ritz1, so
 # the other car is the one build-all-ritz1 flags).
 #
+# Smoke slots: at most RZ_SMOKE_SLOTS runs (default: a tenth of the cores,
+# rounded, at least 1) work at once on a host, whatever tree they are in; the
+# rest wait before their first target, saying so once a minute.  Train gates
+# have their own (run-gate.sh, RZ_GATE_SLOTS).
+#
 # Env (tests): RZ_SMOKE_RUNNER, a program run as `<runner> <target>
-# <command>` instead of `bash -c <command>`.
+# <command>` instead of `bash -c <command>`; RZ_SMOKE_SLOT_DIR, where the slot
+# locks go (default /tmp/rz-smoke-slots); RZ_SMOKE_POLL, seconds between tries
+# for a slot (default 5).
 set -uo pipefail
 
 die() { echo "error: $*" >&2; exit 2; }
@@ -485,11 +492,45 @@ cmd_plan() {
     while IFS= read -r t; do printf '%s\t%s\n' "$t" "$(cmd_of "$t")"; done <<<"$names"
 }
 
-cmd_run() {
-    local head t rc=0 r names=() failed=() lock
+require_clean() {
     git -C "$ROOT" diff --quiet HEAD -- && git -C "$ROOT" diff --cached --quiet HEAD -- \
         || die "uncommitted changes: commit (squash) first, so the quote names what ran"
-    head="$(git -C "$ROOT" rev-parse HEAD)"
+}
+
+# smoke_slots: how many runs may work at once on this host.
+smoke_slots() {
+    local n="${RZ_SMOKE_SLOTS:-}"
+    if [[ -z "$n" ]]; then
+        n=$((($(nproc) + 5) / 10)); [[ $n -ge 1 ]] || n=1
+    fi
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "RZ_SMOKE_SLOTS must be a whole number >= 1: '$n'"
+    echo "$n"
+}
+
+# take_slot <n>: wait for one of the host's <n> smoke slots, then hold it on
+# fd 8 until this process exits.  The dir is one fixed path, not $TMPDIR or
+# $XDG_RUNTIME_DIR, which differ between a room and a login shell.
+take_slot() {
+    local n="$1" dir="${RZ_SMOKE_SLOT_DIR:-/tmp/rz-smoke-slots}" i said=-60
+    mkdir -p "$dir" && [[ -w "$dir" ]] || die "can't write the smoke slot dir $dir"
+    while :; do
+        for ((i = 0; i < n; i++)); do
+            exec 8>>"$dir/slot-$i" || die "can't open $dir/slot-$i"
+            flock -n 8 && return
+        done
+        exec 8>&-
+        if ((SECONDS - said >= 60)); then
+            echo "WAIT smoke slot ($n of $n busy)" >&2; said=$SECONDS
+        fi
+        # Without fd 9, or a killed waiter's sleep would go on holding the tree.
+        sleep "${RZ_SMOKE_POLL:-5}" 9>&-
+    done
+}
+
+cmd_run() {
+    local head t rc=0 r names=() failed=() lock slots
+    require_clean
+    slots="$(smoke_slots)" || exit 2
     # One run per tree. The lock is fd 9, which every target inherits, so it
     # is held until the last process of a run exits: a run stopped mid-way
     # leaves its builds running, and a new run beside them (or a rebase under
@@ -498,16 +539,24 @@ cmd_run() {
     lock="$(git -C "$ROOT" rev-parse --absolute-git-dir)/smoke-plan.lock"
     exec 9>>"$lock"
     flock -n 9 || die "an earlier run's processes still hold this tree ($(cat "$lock"); \`fuser -v $lock\` lists them): wait for them to exit, or kill them, then run again"
-    echo "run pid $$ on ${head:0:12}" > "$lock"
+    echo "run pid $$" > "$lock"
+    # A bad range or +<target> fails now, not after the wait.
+    all_targets "$@" >/dev/null || exit 2
+    take_slot "$slots"
+    # The tree may have moved during the wait: what is quoted is what runs.
+    require_clean
+    head="$(git -C "$ROOT" rev-parse HEAD)"
     r="$(all_targets "$@")" || exit 2
     mapfile -t names <<<"$r"
     echo "smoke-plan: ${head:0:12}: ${names[*]}" >&2
+    # Targets run without fd 8: a process one of them leaks must not hold a
+    # slot the whole host needs (fd 9 still marks the tree as busy).
     for t in "${names[@]}"; do
         echo "=== [$t] $(cmd_of "$t")" >&2
         if [[ -n "${RZ_SMOKE_RUNNER:-}" ]]; then
-            (cd "$ROOT" && "$RZ_SMOKE_RUNNER" "$t" "$(cmd_of "$t")"); r=$?
+            (cd "$ROOT" && "$RZ_SMOKE_RUNNER" "$t" "$(cmd_of "$t")") 8>&-; r=$?
         else
-            (cd "$ROOT" && bash -c "$(cmd_of "$t")"); r=$?
+            (cd "$ROOT" && bash -c "$(cmd_of "$t")") 8>&-; r=$?
         fi
         echo "=== [$t] EXIT=$r" >&2
         if [[ $r -ne 0 ]]; then failed+=("$t"); [[ $rc -ne 0 ]] || rc=$r; fi
