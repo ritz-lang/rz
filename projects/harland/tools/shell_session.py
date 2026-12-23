@@ -18,8 +18,9 @@ so the guest reads BASE.in and writes BASE.out, and `rdb --pipe BASE`
 opens them the other way round. The two FIFOs are made when missing.
 Unset, QEMU_ARGV is exactly as above.
 
-After SESSION, cmdline_session() checks that a background `sleep 5`'s
-/sys/proc/<pid>/cmdline reads `sleep`, NUL, `5`, and tty_session() checks that the console is a terminal (#4254):
+After SESSION, cmdline_session() checks that a background `sleep 60`'s
+/sys/proc/<pid>/cmdline reads `sleep`, NUL, `60` and that `strace -p <pid>`
+prints its syscalls, and tty_session() checks that the console is a terminal (#4254):
 rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
 each, and Ctrl-C at the prompt leaving rzsh alive. paste_session() pastes
@@ -1118,20 +1119,39 @@ def paste_session(con: "Console", timeout: float) -> int:
 JOB_NOTICE = re.compile(rb"\[\d+\] (\d+)")
 
 
+def strace_line(pid: str) -> re.Pattern[str]:
+    """A line `strace -p <pid>` prints: a call's name and its result, a number
+    or an errno's name, or how many events the ring lost."""
+    return re.compile(rf"{pid} ([A-Z][A-Za-z0-9]* (-?\d+|E[A-Z0-9]+)|lost \d+)")
+
+
 def cmdline_session(con: "Console", timeout: float) -> int:
-    """A process keeps its argv: `sleep 5 &` runs in the
-    background, its job notice names its pid, and /sys/proc/<pid>/cmdline
-    reads `sleep`, NUL, `5`. Returns the failures."""
-    con.type_line("sleep 5 &")
+    """A process keeps its argv, and the shell may trace it: `sleep 60 &`
+    runs in the background, its job notice names its pid,
+    /sys/proc/<pid>/cmdline reads `sleep`, NUL, `60`, and `strace -p <pid>`
+    prints events of that pid alone and exits 0. Returns the failures."""
+    con.type_line("sleep 60 &")
     out = con.expect(PROMPT, timeout)
     job = JOB_NOTICE.search(out or b"")
-    if _ok(job is not None, "`sleep 5 &`: prints its job notice", out):
+    if _ok(job is not None, "`sleep 60 &`: prints its job notice", out):
         return 1
-    cat = f"cat /sys/proc/{job.group(1).decode()}/cmdline"
+    pid = job.group(1).decode()
+    cat = f"cat /sys/proc/{pid}/cmdline"
     con.type_line(cat)
     out = con.expect(PROMPT, timeout)
-    fails = _ok(out is not None and b"sleep\x005\n" in out.replace(b"\r", b""),
-                f"`{cat}`: the cmdline is `sleep`, NUL, `5`", out)
+    fails = _ok(out is not None and b"sleep\x0060\n" in out.replace(b"\r", b""),
+                f"`{cat}`: the cmdline is `sleep`, NUL, `60`", out)
+    strace = f"strace -p {pid}; echo strace=$?"
+    con.type_line(strace)
+    out = con.expect(PROMPT, timeout)
+    printed = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    line = strace_line(pid)
+    fails += _ok(len(printed) > 1 and printed[-1] == "strace=0"
+                 and all(line.fullmatch(ln) for ln in printed[:-1]),
+                 f"`{strace}`: prints the sleep's syscalls and exits 0", out)
+    con.type_line(f"kill {pid}")
+    if con.expect(PROMPT, timeout) is None:
+        fails += _ok(False, "`kill`: ends the background sleep")
     con.type_line("wait")
     if con.expect(PROMPT, timeout) is None:
         fails += _ok(False, "`wait`: reaps the background sleep")

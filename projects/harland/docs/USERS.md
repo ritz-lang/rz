@@ -107,6 +107,7 @@ There is one authority system (capabilities) and one containment primitive
   | KILL | end every process in the job and its child jobs, and wait for them |
   | GRANT | `CapGrant` into a process of the job |
   | INSPECT | list the job's processes |
+  | TRACE | read the syscall events of a process in the job or its child jobs ([TRACING.md](TRACING.md)) |
 
   JOB replaces the unused PROCESS type.
 - When a job ends, every capability its processes held is gone, so a
@@ -141,7 +142,7 @@ can be a job; and Prism can tell which job a window's client belongs to.
 
 One per login, spawned by authd into a fresh job under `users`. It holds:
 
-- its job (SPAWN, KILL, GRANT, INSPECT),
+- its job (SPAWN, KILL, GRANT, INSPECT, TRACE),
 - the user's bundle, including a NAMESPACE narrowed to that user's view
   (read-only `/bin`, `/share`, `/etc`; read-write `/home/<user>` and `/tmp`),
 - a control channel to authd (for unlock and escalation) and one to prismd
@@ -207,8 +208,9 @@ These close today's ambient holes, and the model doesn't hold without them:
 
 A process that is not spawned exact-caps inherits SPAWN and GRANT on its
 own job, as far as its parent holds them there, so ordinary programs keep
-starting helpers and granting to them; KILL, CREATE and INSPECT are only
-ever passed explicitly.
+starting helpers and granting to them. It inherits TRACE there too when the
+parent's is a session's copy, INHERIT without SEED. KILL, CREATE and INSPECT
+are only ever passed explicitly.
 - **Narrowed NAMESPACE:** a NAMESPACE entry names a subtree root plus
   rights, and lookups can't leave it. This is the kernel side of Goliath 2's
   per-directory capabilities (#5624) and should share its shape.

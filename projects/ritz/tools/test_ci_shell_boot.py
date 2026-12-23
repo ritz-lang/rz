@@ -226,10 +226,12 @@ REPLIES = {
     "deckard init -q /tmp/home-repo; echo $?": "0\n",
     "deckard -C /tmp/home-repo status --short": "?? seen\n",
     "echo after-cat": "after-cat\n",
-    # A background sleep's job notice names its pid, and the kernel keeps its
-    # argv: cmdline_session reads it back, NUL-separated.
-    "sleep 5 &": "[1] 51\n",
-    "cat /sys/proc/51/cmdline": "sleep\x005\n",
+    # A background sleep's job notice names its pid, the kernel keeps its argv
+    # (cmdline_session reads it back, NUL-separated), and strace prints its
+    # syscalls.
+    "sleep 60 &": "[1] 51\n",
+    "cat /sys/proc/51/cmdline": "sleep\x0060\n",
+    "strace -p 51; echo strace=$?": "51 Read 4096\n51 Open ENOENT\nstrace=0\n",
     # The coreutils staged by the image, exercised by SESSION on a real
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would
@@ -571,9 +573,9 @@ def test_a_different_prompt_fails(tree):
 
 
 # Answers a later check reads: cmdline_session takes the pid for its
-# `cat /sys/proc/<pid>/cmdline` from `sleep 5 &`'s job notice, so that cat is
-# checked only when the notice is right.
-FEEDS = ("sleep 5 &",)
+# `cat /sys/proc/<pid>/cmdline` and `strace -p <pid>` from `sleep 60 &`'s job
+# notice, so they are checked only when the notice is right.
+FEEDS = ("sleep 60 &",)
 
 
 @pytest.mark.integration

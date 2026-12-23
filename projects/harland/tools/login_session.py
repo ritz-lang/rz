@@ -17,11 +17,13 @@ shell_session.py does (its Console types a byte at a time). The session:
      console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`), and `cat /sys/proc/P/job` is the session's
-     job. `ps` lists the processes the login did not start too (OTHERS), and
-     dash lists as many processes as `ps` and draws the machine's CPU, memory
-     and network counters and each process's CPU and network use. Listing and reading authd's
-     account store, /etc/authd, below the view's read-only /etc, and making
-     a file there are refused.
+     job. `strace -p P` prints the shell's own syscalls, and `strace -p 1` is
+     refused: init is outside the session's job. `ps` lists the processes the
+     login did not start too (OTHERS), and dash lists as many processes as
+     `ps` and draws the machine's CPU, memory and network counters and each
+     process's CPU and network use. Listing and reading authd's account
+     store, /etc/authd, below the view's read-only /etc, and making a file
+     there are refused.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
      $SHELL` prints `/home/USER USER USER /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
@@ -63,7 +65,7 @@ import sys
 import tempfile
 import time
 
-from shell_session import Console, NETD_CONFIGURED, PROMPT
+from shell_session import Console, NETD_CONFIGURED, PROMPT, strace_line
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
@@ -357,6 +359,14 @@ class Session:
             out = self.expect(PROMPT)
             self.check(job is not None and _printed(out) == [job.decode()],
                        f"`{cat}`: the session's job", out)
+            own = pid.group(1).decode()
+            line = strace_line(own)
+            self.run_line(f"strace -p {own}",
+                          lambda p: p != [] and all(line.fullmatch(ln) for ln in p),
+                          "prints the syscalls of a process in the session's job")
+        self.run_line("strace -p 1",
+                      lambda p: p == ["strace: Operation not permitted"],
+                      "refused, init is outside the session's job")
         self.check_processes()
 
         self.run_line(f"ls {STORE}", lambda p: p == [f"ls: cannot access '{STORE}'"],

@@ -211,8 +211,8 @@ is not whole frames is `Errno.Inval`. No device is `Errno.NoDev`. A bad
 user pointer is `Errno.Fault`.
 
 `PcmOpen` and `PcmPlay` need the AUDIO capability (`CAP_TYPE_AUDIO`, 24)
-with WRITE, and answer `Errno.Perm` without it. init holds it (index 13,
-generation 14 of its bootstrap table); a console session inherits a
+with WRITE, and answer `Errno.Perm` without it. init holds it (index 12,
+generation 13 of its bootstrap table); a console session inherits a
 session's copy, and a Prism app gets one only when its registry line lists
 `audio`. The other calls need only the open stream.
 
