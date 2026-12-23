@@ -196,8 +196,10 @@ $(LIBSLIRP_SO): tools/libslirp/build.sh tools/libslirp/window-scale.patch tools/
 	bash tools/libslirp/build.sh $(abspath $(BUILD_DIR)/libslirp)
 # The CPU of a machine under TCG: harland's SVM CPU (../harland/tools/accel.sh
 # HARLAND_SVM_CPU), so lx has a guest backend, plus BMI1 (bextr, which LLVM
-# emits) and RDRAND.
-QEMU_TCG_CPU := $(shell bash -c '. "$$1" && echo "$$HARLAND_SVM_CPU"' _ $(CURDIR)/../harland/tools/accel.sh),+bmi1,+rdrand
+# emits), RDRAND, AES-NI and PCLMULQDQ (cryptosec's AES-GCM takes them when
+# CPUID reports them, and TCG runs them as helpers), and x2APIC, the LAPIC
+# mode a KVM `-cpu host` machine boots in.
+QEMU_TCG_CPU := $(shell bash -c '. "$$1" && echo "$$HARLAND_SVM_CPU"' _ $(CURDIR)/../harland/tools/accel.sh),+bmi1,+rdrand,+aes,+pclmulqdq,+x2apic
 # The accelerator and CPU of the machines a person boots, chosen once:
 # under KVM `-cpu host`, whose VMX or SVM lx runs its guests on, else TCG on
 # QEMU_TCG_CPU (tools/qemu_accel.sh; ACCEL=kvm|tcg overrides the probe).
