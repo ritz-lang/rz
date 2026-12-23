@@ -7337,7 +7337,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         target = stmt.target if isinstance(stmt, rast.AssignStmt) else None
         value_expr = getattr(stmt, 'value', None)
         if m:
-            value = self._type_spelling(
+            value = "null" if isinstance(value_expr, rast.NullLit) else self._type_spelling(
                 m.group(1), self._infer_ritz_type(value_expr) if value_expr is not None else None)
             slot = self._type_spelling(
                 m.group(2), self._assign_target_ritz_type(target) if target is not None
@@ -7355,12 +7355,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return llvm_msg
 
     def _assign_target_ritz_type(self, target: rast.Expr) -> Optional[rast.Type]:
-        """The declared type of a local or a struct field being assigned, or
-        None when it isn't known here."""
+        """The type of the local, struct field, `*p` or `x[i]` being assigned,
+        or None when it isn't known here."""
         if isinstance(target, rast.Ident):
             return self.ritz_types.get(target.name)
         if not isinstance(target, rast.Field):
-            return None
+            return self._infer_ritz_type(target)   # `*p` or `x[i]`
         base = self._infer_ritz_type(target.expr)
         while isinstance(base, (rast.PtrType, rast.RefType)):
             base = base.inner
