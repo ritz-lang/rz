@@ -1,0 +1,434 @@
+# opt_sroa: a private struct is its fields. A struct alloca whose address
+# goes nowhere becomes one alloca per field, for mem2reg to turn into values;
+# a struct parameter becomes one parameter per field, which the element-wise
+# calling convention passes in the same places; and a field read out of an
+# insertvalue chain is the value put in it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { Member, member, member_count, type_size }
+import rllvm.opt_agg { agg_cell, def_index, emit_extract, emit_insert }
+import rllvm.opt_ir
+
+# More fields than this are cheaper copied as a block than one by one.
+const MAX_FIELDS: i64 = 16
+# Links followed through insertvalues or renamed values. A block nothing
+# reaches may define a chain in terms of itself.
+const MAX_STEPS: i64 = 64
+
+# A struct alloca on its way to being split.
+struct Cell
+    ty: i64
+    splits: bool            # every use seen so far is a field's or a plain copy
+    first: i64              # its field allocas in Splits.fields
+
+# An address inside a cell: a getelementptr down constant field steps.
+struct Place
+    cell: i64
+    ty: i64                 # the type at that address
+
+struct Splits
+    cells: Vec<Cell>
+    by_name: HashMap<StrView, i64>      # alloca -> its cell
+    places: HashMap<StrView, Place>     # getelementptr -> where it points
+    fields: Vec<i64>                    # each split cell's field allocas, as values
+
+# Split the struct allocas of `m`. A field that is itself a struct is an
+# alloca of its own for the next call.
+pub fn split_allocas(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and split_fn(m, @f)
+            changed = true
+    changed
+
+fn split_fn(m: @&Module, f: @Function) -> bool
+    var s: Splits = find_cells(m, f)
+    if s.cells.len == 0
+        return false
+    while find_places(m, f, @&s)
+        pass
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            refuse_escapes(m, @inst, @&s)
+    var any: bool = false
+    for c in 0..s.cells.len
+        if s.cells.get(c).splits
+            any = true
+    if not any
+        return false
+    var renamed: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    name_fields(m, @&s)
+    for b in 0..f.nblocks
+        split_block(m, f.first_block + b, @s, @&renamed)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            rename_operands(m, blk.first + k, @renamed)
+    true
+
+fn is_struct(m: @Module, ty: i64) -> bool
+    ty >= 0 and m.types.get(m.resolve(ty)).kind == TypeKind.Struct
+
+# Is a `ty` cheaper as its fields than as one block of bytes? Not with an
+# array in it, an enum's payload among them: one copy would become several.
+fn is_field_wise(m: @Module, ty: i64) -> bool
+    if not is_struct(m, ty) or member_count(m, ty) < 1 or member_count(m, ty) > MAX_FIELDS
+        return false
+    for i in 0..member_count(m, ty)
+        let part: i64 = member(m, ty, i).ty
+        if m.types.get(m.resolve(part)).kind == TypeKind.Array
+            return false
+        if is_struct(m, part) and not is_field_wise(m, part)
+            return false
+    true
+
+fn find_cells(m: @Module, f: @Function) -> Splits
+    var s = Splits {
+        cells: vec_new<Cell>(),
+        by_name: hashmap_new<StrView, i64>(),
+        places: hashmap_new<StrView, Place>(),
+        fields: vec_new<i64>()
+    }
+    let entry: Block = m.blocks.get(f.first_block)
+    for k in 0..entry.count
+        let inst: Inst = m.insts.get(entry.first + k)
+        if inst.op != Opcode.Alloca or not agg_cell(m, @inst)
+            continue
+        if is_field_wise(m, inst.ty)
+            s.by_name.insert(sigil_name(inst.name), s.cells.len)
+            s.cells.push(Cell { ty: inst.ty, splits: true, first: 0 })
+    s
+
+# The place `vid` addresses: a cell, or a field some getelementptr found.
+fn place_of(m: @Module, s: @Splits, vid: i64) -> Option<Place>
+    let bare: StrView = local_bare(m, vid)
+    match s.by_name.get(bare)
+        Some(c) => Some(Place { cell: c, ty: s.cells.get(c).ty })
+        None => s.places.get(bare)
+
+# Record each getelementptr that steps from a known place to a field of it.
+# True when it found one: a block may come before the one its base is in.
+fn find_places(m: @Module, f: @Function, s: @&Splits) -> bool
+    var found: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.op != Opcode.Gep or inst.name.len == 0
+                continue
+            if s.places.contains(sigil_name(inst.name))
+                continue
+            let from: Place = match place_of(m, s, operand(m, @inst, 0))
+                Some(p) => p
+                None => continue
+            match field_at(m, @inst, from.ty)
+                Some(ty) =>
+                    s.places.insert(sigil_name(inst.name), Place { cell: from.cell, ty: ty })
+                    found = true
+                None => pass
+    found
+
+# The type `gep ty, base, 0, i, ...` ends at, when `base` points at a `ty`
+# and every index is a constant that names a field of a struct.
+fn field_at(m: @Module, gep: @Inst, base: i64) -> Option<i64>
+    if gep.count < 3 or not ty_eq(m, gep.ty, base)
+        return None
+    if int_of(m, operand(m, gep, 1)).unwrap_or(-1) != 0
+        return None
+    var ty: i64 = base
+    for k in 2..gep.count
+        let i: i64 = int_of(m, operand(m, gep, k)).unwrap_or(-1)
+        if not is_struct(m, ty) or i < 0 or i >= member_count(m, ty)
+            return None
+        ty = member(m, ty, i).ty
+    Some(ty)
+
+# Keep whole each cell `inst` uses in a way its fields could not serve: an
+# address stored, passed or offset by anything but a field step, a whole
+# access of another type, and an access that runs past the field it is at.
+fn refuse_escapes(m: @Module, inst: @Inst, s: @&Splits)
+    for i in 0..inst.count
+        let p: Place = match place_of(m, s, operand(m, inst, i))
+            Some(p) => p
+            None => continue
+        if not is_field_use(m, inst, i, @p, s)
+            var c: Cell = s.cells.get(p.cell)
+            c.splits = false
+            s.cells.set(p.cell, c)
+
+fn is_field_use(m: @Module, inst: @Inst, i: i64, p: @Place, s: @Splits) -> bool
+    let whole: bool = s.by_name.contains(local_bare(m, operand(m, inst, i)))
+    if inst.op == Opcode.Gep
+        return i == 0 and s.places.contains(sigil_name(inst.name))
+    let ty: i64 = match accessed_ty(m, inst, i)
+        Some(ty) => ty
+        None => return false
+    if whole
+        return ty_eq(m, ty, p.ty) and not inst.is_volatile and not inst.is_atomic
+    type_size(m, ty) <= type_size(m, p.ty)
+
+# The type a load or a store moves through its pointer, operand `i`.
+fn accessed_ty(m: @Module, inst: @Inst, i: i64) -> Option<i64>
+    if inst.op == Opcode.Load and i == 0
+        return Some(inst.ty)
+    if inst.op == Opcode.Store and i == 1
+        return Some(m.values.get(operand(m, inst, 0)).ty)
+    None
+
+fn name_fields(m: @&Module, s: @&Splits)
+    for c in 0..s.cells.len
+        var cell: Cell = s.cells.get(c)
+        if not cell.splits
+            continue
+        cell.first = s.fields.len
+        s.cells.set(c, cell)
+        for i in 0..member_count(m, cell.ty)
+            s.fields.push(add_local(m, TY_PTR, fresh_tag(m, "f")))
+
+# The cell `name` is, when it is one that splits.
+fn split_cell(s: @Splits, name: StrView) -> Option<Cell>
+    match s.by_name.get(name)
+        Some(c) =>
+            let cell: Cell = s.cells.get(c)
+            if cell.splits then Some(cell) else None
+        None => None
+
+# Block `bi` with each split cell's alloca, whole loads, whole stores and
+# field steps replaced. `renamed` gains what each dropped name stands for.
+fn split_block(m: @&Module, bi: i64, s: @Splits, renamed: @&HashMap<StrView, i64>)
+    let blk: Block = m.blocks.get(bi)
+    var keep: Vec<i64> = vec_new<i64>()
+    var touched: bool = false
+    for k in 0..blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        let first: i64 = keep.len
+        if split_inst(m, @inst, s, @&keep, renamed)
+            touched = true
+            # What replaces an instruction is on its source line.
+            for n in first..keep.len
+                var made: Inst = m.insts.get(keep.get(n))
+                made.line = inst.line
+                made.dbg = inst.dbg
+                m.insts.set(keep.get(n), made)
+        else
+            keep.push(at)
+    if touched
+        rebuild_block(m, bi, @keep)
+
+# Write what replaces `inst` to `keep`. False when `inst` stays as it is.
+fn split_inst(m: @&Module, inst: @Inst, s: @Splits, keep: @&Vec<i64>,
+              renamed: @&HashMap<StrView, i64>) -> bool
+    let cell: Cell = match split_target(m, inst, s)
+        Some(c) => c
+        None => return false
+    match inst.op
+        Opcode.Alloca => alloca_fields(m, @cell, s, keep)
+        Opcode.Load => renamed.insert(sigil_name(inst.name), load_fields(m, @cell, s, keep))
+        Opcode.Store => store_fields(m, @cell, s, operand(m, inst, 0), keep)
+        Opcode.Gep => step_from_field(m, inst, @cell, s, keep, renamed)
+        _ => return false
+    true
+
+# The split cell `inst` makes, or loads, stores or steps from.
+fn split_target(m: @Module, inst: @Inst, s: @Splits) -> Option<Cell>
+    match inst.op
+        Opcode.Alloca => split_cell(s, sigil_name(inst.name))
+        Opcode.Load | Opcode.Gep => split_cell(s, local_bare(m, operand(m, inst, 0)))
+        Opcode.Store => split_cell(s, local_bare(m, operand(m, inst, 1)))
+        _ => None
+
+fn alloca_fields(m: @&Module, cell: @Cell, s: @Splits, keep: @&Vec<i64>)
+    let none = vec_new<i64>()
+    for i in 0..member_count(m, cell.ty)
+        let name: StrView = m.values.get(s.fields.get(cell.first + i)).text
+        let made: Inst = inst_blank(Opcode.Alloca, name, member(m, cell.ty, i).ty)
+        keep.push(emit(m, made, @none))
+
+# A step to a field is that field's alloca; a longer one starts from it.
+fn step_from_field(m: @&Module, gep: @Inst, cell: @Cell, s: @Splits, keep: @&Vec<i64>,
+                   renamed: @&HashMap<StrView, i64>)
+    let i: i64 = int_of(m, operand(m, gep, 2)).unwrap_or(0)
+    let field: i64 = s.fields.get(cell.first + i)
+    if gep.count == 3
+        renamed.insert(sigil_name(gep.name), field)
+        return
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(field)
+    ops.push(operand(m, gep, 1))
+    for k in 3..gep.count
+        ops.push(operand(m, gep, k))
+    keep.push(emit(m, inst_blank(Opcode.Gep, gep.name, member(m, cell.ty, i).ty), @ops))
+
+# The struct in `cell`, put together from its fields.
+fn load_fields(m: @&Module, cell: @Cell, s: @Splits, keep: @&Vec<i64>) -> i64
+    var whole: i64 = m.add_value(value_new(ValueKind.Undef, cell.ty, "undef"))
+    for i in 0..member_count(m, cell.ty)
+        let ty: i64 = member(m, cell.ty, i).ty
+        let name: StrView = fresh_tag(m, "f")
+        var from: Vec<i64> = vec_new<i64>()
+        from.push(s.fields.get(cell.first + i))
+        keep.push(emit(m, inst_blank(Opcode.Load, name, ty), @from))
+        let part: i64 = add_local(m, ty, name)
+        whole = emit_insert(m, cell.ty, whole, part, i, keep)
+    whole
+
+fn store_fields(m: @&Module, cell: @Cell, s: @Splits, value: i64, keep: @&Vec<i64>)
+    for i in 0..member_count(m, cell.ty)
+        let part: i64 = match constant_field(m, cell.ty, value, i)
+            Some(c) => c
+            None => emit_extract(m, cell.ty, value, i, keep)
+        var ops: Vec<i64> = vec_new<i64>()
+        ops.push(part)
+        ops.push(s.fields.get(cell.first + i))
+        keep.push(emit(m, inst_blank(Opcode.Store, "", -1), @ops))
+
+# Field `i` of the constant struct `value`. None when it is not a constant.
+fn constant_field(m: @&Module, ty: i64, value: i64, i: i64) -> Option<i64>
+    let v: IrValue = m.values.get(value)
+    let part: i64 = member(m, ty, i).ty
+    match v.kind
+        ValueKind.Struct => Some(m.value_lists.get(v.first + i))
+        ValueKind.Undef => Some(m.add_value(value_new(ValueKind.Undef, part, "undef")))
+        ValueKind.Zero =>
+            match m.types.get(m.resolve(part)).kind
+                TypeKind.Int => Some(add_int(m, part, 0))
+                TypeKind.Ptr => Some(m.add_value(value_new(ValueKind.Null, part, "null")))
+                _ => Some(m.add_value(value_new(ValueKind.Zero, part, "zeroinitializer")))
+        _ => None
+
+# ------------------------------------------------------------ parameters
+
+# Give each struct parameter's fields a parameter each. The convention
+# passes a struct element by element, so callers do not change; the inliner,
+# which pairs arguments with parameters, runs before this.
+pub fn split_params(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        while split_params_once(m, fi)
+            changed = true
+    changed
+
+fn is_split_param(m: @Module, p: @Param) -> bool
+    p.attr == ParamAttr.Plain and p.name.len > 0 and is_field_wise(m, p.ty)
+
+fn split_params_once(m: @&Module, fi: i64) -> bool
+    var f: Function = m.funcs.get(fi)
+    var any: bool = false
+    for i in 0..f.nparams
+        if is_split_param(m, @m.params.get(f.first_param + i))
+            any = true
+    if not has_body(@f) or not any
+        return false
+    # The body still names the struct: a chain at its top puts it together.
+    var keep: Vec<i64> = vec_new<i64>()
+    var renamed: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    let first: i64 = m.params.len
+    for i in 0..f.nparams
+        let p: Param = m.params.get(f.first_param + i)
+        if not is_split_param(m, @p)
+            m.params.push(p)
+            continue
+        var whole: i64 = m.add_value(value_new(ValueKind.Undef, p.ty, "undef"))
+        for j in 0..member_count(m, p.ty)
+            let ty: i64 = member(m, p.ty, j).ty
+            let name: StrView = fresh_tag(m, "p")
+            m.params.push(Param {
+                ty: ty, name: name, attr: ParamAttr.Plain, attr_ty: -1, attr_align: 0
+            })
+            whole = emit_insert(m, p.ty, whole, add_local(m, ty, name), j, @&keep)
+        renamed.insert(sigil_name(p.name), whole)
+    f.first_param = first
+    f.nparams = m.params.len - first
+    m.funcs.set(fi, f)
+    let entry: Block = m.blocks.get(f.first_block)
+    for k in 0..entry.count
+        keep.push(entry.first + k)
+    rebuild_block(m, f.first_block, @keep)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            rename_operands(m, blk.first + k, @renamed)
+    true
+
+# ------------------------------------------------------------ extracts
+
+# An extractvalue of an insertvalue chain or of a constant is the field's
+# value; one that reaches past other fields reads the chain below them.
+pub fn fold_extracts(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and extracts_fn(m, @f)
+            changed = true
+    changed
+
+fn extracts_fn(m: @&Module, f: @Function) -> bool
+    let defs: HashMap<StrView, i64> = def_index(m, f)
+    var renamed: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            var steps: i64 = 0
+            while steps < MAX_STEPS and step_extract(m, @defs, at)
+                steps += 1
+            let inst: Inst = m.insts.get(at)
+            if inst.op == Opcode.ExtractValue and inst.idx_count == 0
+                renamed.insert(sigil_name(inst.name), operand(m, @inst, 0))
+    if renamed.len() == 0
+        return false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var keep: Vec<i64> = vec_new<i64>()
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op == Opcode.ExtractValue and inst.idx_count == 0
+                continue
+            var steps: i64 = 0
+            while steps < MAX_STEPS and rename_operands(m, at, @renamed)
+                steps += 1
+            keep.push(at)
+        if keep.len < blk.count
+            rebuild_block(m, f.first_block + b, @keep)
+    true
+
+# Move the extractvalue at `at` one insertvalue or one constant closer to
+# the value it reads. With no index left, its operand is that value.
+fn step_extract(m: @&Module, defs: @HashMap<StrView, i64>, at: i64) -> bool
+    var inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.ExtractValue or inst.idx_count == 0
+        return false
+    let base: i64 = operand(m, @inst, 0)
+    let field: i64 = m.ints.get(inst.idx_first)
+    var next: i64 = base
+    var into: bool = true
+    match defs.get(local_bare(m, base))
+        Some(d) =>
+            let ins: Inst = m.insts.get(d)
+            if ins.op != Opcode.InsertValue or ins.idx_count != 1
+                return false
+            into = m.ints.get(ins.idx_first) == field
+            next = operand(m, @ins, if into then 1 else 0)
+        None =>
+            let ty: i64 = m.values.get(base).ty
+            if not is_struct(m, ty)
+                return false
+            match constant_field(m, ty, base, field)
+                Some(c) => next = c
+                None => return false
+    if into
+        inst.idx_first += 1
+        inst.idx_count -= 1
+    m.insts.set(at, inst)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(next)
+    set_ops(m, at, @ops)
+    true

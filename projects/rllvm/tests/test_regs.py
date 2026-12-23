@@ -599,10 +599,10 @@ def frame_operands(code: str) -> list[str]:
     return [line for line in code.splitlines() if "(%rbp)" in line]
 
 
-def same_as_clang(rllvm_bin, tmp_path, stem: str, text: str) -> Path:
+def same_as_clang(rllvm_bin, tmp_path, stem: str, text: str, level: str = "-O2") -> Path:
     """Build `text` with rllvm and clang, check both print the same, return rllvm's object."""
-    obj, status, out = build(rllvm_bin, tmp_path, stem, text, ["-c", "-O2"])
-    _, want_status, want_out = build("clang", tmp_path, stem, text, ["-c", "-O2"])
+    obj, status, out = build(rllvm_bin, tmp_path, stem, text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, stem, text, ["-c", level])
     assert (status, out) == (want_status, want_out)
     return obj
 
@@ -850,3 +850,84 @@ entry:
     copies = [line for line in work.splitlines()
               if re.search(r"mov +%r\w+,%r\w+$", line) and "%rbp" not in line]
     assert copies == [], work
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_a_phi_input_read_out_of_a_struct_moves_with_the_others(rllvm_bin, tmp_path, level):
+    """The back edge trades %a and %b, and %b is read back out of a struct
+    it was put in: it names %b's register, which the other move overwrites."""
+    text = HEAD + PRINTF + """
+define i64 @work(i64 %n) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %a = phi i64 [ 1, %entry ], [ %back, %loop ]
+  %b = phi i64 [ 2, %entry ], [ %a, %loop ]
+  %s0 = insertvalue { i64, i64 } undef, i64 %b, 0
+  %s1 = insertvalue { i64, i64 } %s0, i64 %i, 1
+  %back = extractvalue { i64, i64 } %s1, 0
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  %x = mul i64 %a, 10
+  %y = add i64 %x, %b
+  ret i64 %y
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(i64 4)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    _, status, out = build(rllvm_bin, tmp_path, "trade", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "trade", text, ["-c", level])
+    assert (status, out) == (want_status, want_out)
+
+
+def test_a_struct_of_structs_needs_no_bytes(rllvm_bin, tmp_path):
+    """A chain whose element is itself a chain goes to the call's registers
+    field by field, and so does one that is read in a loop."""
+    text = HEAD + PRINTF + """
+%V = type { ptr, i64 }
+%S = type { %V, i64 }
+define i64 @leaf(%S %s, i64 %k) noinline {
+entry:
+  %v = extractvalue %S %s, 0
+  %n = extractvalue %V %v, 1
+  %t = extractvalue %S %s, 1
+  %a = mul i64 %n, %k
+  %b = add i64 %a, %t
+  ret i64 %b
+}
+define i64 @work(ptr %p, i64 %n, i64 %m) noinline {
+entry:
+  %v0 = insertvalue %V undef, ptr %p, 0
+  %v1 = insertvalue %V %v0, i64 %n, 1
+  %s0 = insertvalue %S undef, %V %v1, 0
+  %s1 = insertvalue %S %s0, i64 %m, 1
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %t1, %loop ]
+  %r = call i64 @leaf(%S %s1, i64 %i)
+  %t1 = add i64 %t, %r
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, 5
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %t1
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(ptr null, i64 3, i64 4)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    obj = same_as_clang(rllvm_bin, tmp_path, "nested", text)
+    loop = objdump(obj, "work")
+    copies = [line for line in frame_operands(loop) if "%r11" in line]
+    assert copies == [], loop
