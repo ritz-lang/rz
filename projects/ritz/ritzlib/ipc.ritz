@@ -13,12 +13,15 @@
 #
 # A server with nothing to read parks on a Watch of its endpoints (and the
 # input device, for the display server) rather than sleeping between polls:
-# a message, a closed peer or a key wakes it.
+# a message, a closed peer or a key wakes it. A host of virtual machines
+# watches a VM beside its guests' files and shared memory the same way.
 #
-# Linux has no channel capability; there every operation is Err(NoSys).
+# Linux has no channel capability; there every operation is Err(NoSys),
+# except a Watch of fds alone, which waits with poll(2).
 
 import ritzlib.sys {
-    syscall1, syscall2, syscall3, SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT,
+    syscall1, syscall2, syscall3, sys_poll, PollFd, POLLIN, POLLOUT,
+    SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT,
 }
 import ritzlib.errno { Errno, errno_check }
 import ritzlib.result { Result }
@@ -173,33 +176,68 @@ pub const WAIT_ENDPOINTS_MAX: i64 = 8
 # The most fds one Watch holds: with WAIT_ENDPOINTS_MAX, the kernel wait's
 # 72 sources.
 pub const WAIT_FDS_MAX: i64 = 64
+# The most shared memory objects one Watch holds.
+pub const WAIT_SHARED_MAX: i64 = 2
+# The kernel wait's sources, of every kind together.
+const WAIT_SOURCES_MAX: i64 = 72
 # The most records one wait copies out: the kernel's limit.
 const WAIT_RECORDS_MAX: i64 = 8
 
+# One fd a Watch lists.
+struct WatchedFd
+    fd: i32
+    room: bool              # for room to write, not for input
+
+# One shared memory object a Watch lists, and the posts it waits for.
+struct WatchedShm
+    handle: u64
+    bits: u32
+
 # What a wait watches: channel endpoints this process receives on, its pipe
-# and pty fds, and optionally the input device, its standard input and its
-# children's exits.
+# and pty fds, shared memory it holds, a virtual machine it made, and
+# optionally its fd 0, the input device and its children's exits.
 pub struct Watch
     endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
     count: i64
-    fds: [WAIT_FDS_MAX]i32
+    fds: [WAIT_FDS_MAX]WatchedFd
     fd_count: i64
-    input: bool
+    shared: [WAIT_SHARED_MAX]WatchedShm
+    shared_count: i64
+    vm: Option<i64>
     stdin: bool
+    input: bool
     children: bool
+
+# What ended a wait: every kind of source that was ready among the records
+# the kernel gave. All false is the timeout.
+pub struct WokenBy
+    vm: bool                # a vCPU of the watched VM needs its owner
+    fd: bool                # a watched fd, fd 0 among them
+    posted: bool            # an endpoint, shared memory, input or a child
+
+impl WokenBy
+    # The wait reached its timeout.
+    pub fn timed_out(self: @WokenBy) -> bool
+        not (self.vm or self.fd or self.posted)
 
 impl Watch
     # A watch on nothing: its wait only times out.
     pub fn new() -> Watch
         Watch {
-            endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, fds: [0; WAIT_FDS_MAX], fd_count: 0,
-            input: false, stdin: false, children: false,
+            endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0,
+            fds: [WatchedFd { fd: -1, room: false }; WAIT_FDS_MAX], fd_count: 0,
+            shared: [WatchedShm { handle: 0, bits: 0 }; WAIT_SHARED_MAX], shared_count: 0,
+            vm: None, stdin: false, input: false, children: false,
         }
+
+    # How many of the kernel's sources the watch lists.
+    fn sources(self: @Watch) -> i64
+        self.count + self.fd_count + self.shared_count + (if self.vm.is_some() then 1 else 0)
 
     # Watch `endpoint` too. False, and nothing added, when the watch
     # already holds WAIT_ENDPOINTS_MAX.
     pub fn add_endpoint(self: @&Watch, endpoint: @CapHandle) -> bool
-        if self.count >= WAIT_ENDPOINTS_MAX
+        if self.count >= WAIT_ENDPOINTS_MAX or self.sources() >= WAIT_SOURCES_MAX
             return false
         self.endpoints[self.count] = endpoint.packed()
         self.count += 1
@@ -210,10 +248,45 @@ impl Watch
     # watch already holds WAIT_FDS_MAX. Another kind of fd makes the wait
     # Err(BadF).
     pub fn add_fd(self: @&Watch, fd: @Fd) -> bool
-        if self.fd_count >= WAIT_FDS_MAX
+        self.list_fd(fd, false)
+
+    # Watch `fd`, a pipe's write end or a pty end, for room: a write that
+    # would take a byte, or fail because the other side is gone, wakes the
+    # wait. It counts against WAIT_FDS_MAX with add_fd's. Another kind of fd
+    # makes the wait Err(BadF).
+    pub fn add_room(self: @&Watch, fd: @Fd) -> bool
+        self.list_fd(fd, true)
+
+    fn list_fd(self: @&Watch, fd: @Fd, room: bool) -> bool
+        if self.fd_count >= WAIT_FDS_MAX or self.sources() >= WAIT_SOURCES_MAX
             return false
-        self.fds[self.fd_count] = fd.raw()
+        self.fds[self.fd_count] = WatchedFd { fd: fd.raw(), room: room }
         self.fd_count += 1
+        true
+
+    # Watch fd 0 too, whatever it is, the console and a file among them: a
+    # read of it that would not block wakes the wait. It needs no capability.
+    pub fn add_stdin(self: @&Watch)
+        self.stdin = true
+
+    # Watch the shared memory `handle` names for another holder's
+    # shm_notify of any of `bits`. The post is taken by the wait it wakes.
+    # A holder that exits wakes it too. False, and nothing added, past
+    # WAIT_SHARED_MAX.
+    pub fn add_shared(self: @&Watch, handle: u64, bits: u32) -> bool
+        if self.shared_count >= WAIT_SHARED_MAX or self.sources() >= WAIT_SOURCES_MAX
+            return false
+        self.shared[self.shared_count] = WatchedShm { handle: handle, bits: bits }
+        self.shared_count += 1
+        true
+
+    # Watch virtual machine `vm` too (ritzlib.vm): a started vCPU that halts,
+    # ends or makes a call its owner serves wakes the wait, and vcpu_look
+    # finds which. False, and nothing added, when the watch has one.
+    pub fn add_vm(self: @&Watch, vm: i64) -> bool
+        if self.vm.is_some() or self.sources() >= WAIT_SOURCES_MAX
+            return false
+        self.vm = Some(vm)
         true
 
     # How many fds the watch holds.
@@ -223,11 +296,6 @@ impl Watch
     # Watch the input device too: a key or pointer record wakes the wait.
     pub fn add_input(self: @&Watch)
         self.input = true
-
-    # Watch fd 0 too, whatever it is: a console byte, or bytes or a hang-up on
-    # a pty or pipe, wakes the wait. It needs no capability.
-    pub fn add_stdin(self: @&Watch)
-        self.stdin = true
 
     # Watch this process's children too: a child's exit wakes the wait,
     # once for every exit since the last wait it woke. The wait reaps
@@ -246,12 +314,16 @@ impl Watch
     # less checks once). The wait takes nothing: recv and input_poll do, and
     # what they leave keeps the next wait from parking. Err(Perm) for an
     # endpoint this process cannot receive on, or the input device without
-    # its capability; Err(NoSys) off Harland.
+    # its capability; Err(NoSys) off Harland for anything but fds.
     pub fn wait(self: @Watch, timeout: Duration) -> Result<bool, Errno>
+        Ok(not self.wait_which(timeout)?.timed_out())
+
+    # wait, saying which kinds of source were ready. More may be: the kernel
+    # gives at most WAIT_RECORDS_MAX records, and what it left out ends the
+    # next wait.
+    pub fn wait_which(self: @Watch, timeout: Duration) -> Result<WokenBy, Errno>
         let ms: i64 = if timeout.as_millis() < 0 then 0 else timeout.as_millis()
-        let woke: i64 = platform_wait(self, ms as u64)
-        errno_check(woke)?
-        Ok(woke == WAIT_COLLECTED)
+        platform_wait(self, ms)
 
 [[target_os = "harland"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
@@ -271,11 +343,18 @@ fn platform_close(handle: u64) -> i64
 struct WaitSource
     handle: u64
     mask: u32
-    kind: u32               # SOURCE_CAP or SOURCE_FD
+    kind: u32               # SOURCE_*
 
-# WaitSource.kind: a capability handle, or one of the caller's fds.
+# WaitSource.kind: a capability handle, one of the caller's fds to read or
+# to write, or a VM's capability.
 const SOURCE_CAP: u32 = 0
 const SOURCE_FD: u32 = 1
+const SOURCE_FD_ROOM: u32 = 2
+const SOURCE_VM: u32 = 3
+
+# WaitEvent.bits an fd's record has: DATA, SPACE, or STDIN for WAIT_STDIN.
+# The input device's and the children's records name handle 0 with others.
+const FD_EVENTS: u32 = 1 | 2 | 256
 
 struct WaitEvent
     handle: u64
@@ -297,24 +376,67 @@ struct WaitRequest
 const WAIT_INPUT: u32 = 1
 const WAIT_STDIN: u32 = 2
 const WAIT_CHILD: u32 = 4
-# The wait's answer when it copied records out; 1 is the deadline.
-const WAIT_COLLECTED: i64 = 2
+
+# The sources `watch` lists, written to `out` in the order endpoints, fds,
+# shared memory, the VM: how many. `out` has room for WAIT_SOURCES_MAX, and
+# every add_* keeps the watch within that.
+[[target_os = "harland"]]
+fn list_sources(watch: @Watch, out: [WaitSource]) -> i64
+    var n: i64 = 0
+    for i in 0..watch.count
+        out[n] = WaitSource { handle: watch.endpoints[i], mask: 0, kind: SOURCE_CAP }
+        n += 1
+    for i in 0..watch.fd_count
+        let kind: u32 = if watch.fds[i].room then SOURCE_FD_ROOM else SOURCE_FD
+        out[n] = WaitSource { handle: watch.fds[i].fd as u64, mask: 0, kind: kind }
+        n += 1
+    for i in 0..watch.shared_count
+        out[n] = WaitSource {
+            handle: watch.shared[i].handle, mask: watch.shared[i].bits, kind: SOURCE_CAP,
+        }
+        n += 1
+    match watch.vm
+        Some(vm) =>
+            out[n] = WaitSource { handle: vm as u64, mask: 0, kind: SOURCE_VM }
+            n += 1
+        None => pass
+    n
+
+# Which kind of source the kernel's record `event` is for. A record names
+# its source by handle, so an fd's small number is told from a capability's
+# by the generation in a packed handle's upper half, which is never 0.
+[[target_os = "harland"]]
+fn note_event(watch: @Watch, event: WaitEvent, woke: @&WokenBy)
+    let vm: bool = match watch.vm
+        Some(id) => event.handle == id as u64
+        None => false
+    let fd: bool = event.handle <= FD_HANDLE_MAX and (event.bits & FD_EVENTS) != 0
+    if vm
+        woke.vm = true
+    else if fd
+        woke.fd = true
+    else
+        woke.posted = true
+
+# An fd table has 256 entries.
+const FD_HANDLE_MAX: u64 = 255
 
 [[target_os = "harland"]]
-fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
-    var sources: [WAIT_ENDPOINTS_MAX + WAIT_FDS_MAX]WaitSource
-    for i in 0..watch.count
-        sources[i] = WaitSource { handle: watch.endpoints[i], mask: 0, kind: SOURCE_CAP }
-    for i in 0..watch.fd_count
-        sources[watch.count + i] = WaitSource { handle: watch.fds[i] as u64, mask: 0, kind: SOURCE_FD }
+fn platform_wait(watch: @Watch, deadline_ms: i64) -> Result<WokenBy, Errno>
+    var sources: [WAIT_SOURCES_MAX]WaitSource
+    let listed: i64 = list_sources(watch, @sources)
     var out: [WAIT_RECORDS_MAX]WaitEvent
     var req: WaitRequest = WaitRequest {
-        sources: @sources[0], source_count: (watch.count + watch.fd_count) as u32,
+        sources: @sources[0], source_count: listed as u32,
         out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
-        deadline: deadline_ms, out_count: 0,
+        deadline: deadline_ms as u64, out_count: 0,
         flags: wait_flags(watch),
     }
-    syscall1(SYS_SHM_WAIT, @&req as i64)
+    errno_check(syscall1(SYS_SHM_WAIT, @&req as i64))?
+    var woke = WokenBy { vm: false, fd: false, posted: false }
+    for i in 0..(req.out_count as i64)
+        note_event(watch, out[i], @&woke)
+    Ok(woke)
 
 # The WaitRequest.flags `watch` asks for.
 fn wait_flags(watch: @Watch) -> u32
@@ -327,9 +449,28 @@ fn wait_flags(watch: @Watch) -> u32
         flags = flags | WAIT_CHILD
     flags
 
+# The longest poll(2) takes in one call.
 [[target_os = "linux"]]
-fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
-    -(Errno.NoSys.code() as i64)
+const POLL_MS_MAX: i64 = 0x7FFF_FFFF
+
+[[target_os = "linux"]]
+fn platform_wait(watch: @Watch, deadline_ms: i64) -> Result<WokenBy, Errno>
+    let capabilities: bool = watch.count + watch.shared_count > 0 or watch.vm.is_some()
+    let fds: bool = watch.fd_count > 0 or watch.stdin
+    if capabilities or watch.input or watch.children or not fds
+        return Err(Errno.NoSys)
+    var polled: [WAIT_FDS_MAX + 1]PollFd
+    for i in 0..watch.fd_count
+        let events: i16 = if watch.fds[i].room then POLLOUT else POLLIN
+        polled[i] = PollFd { fd: watch.fds[i].fd, events: events, revents: 0 }
+    var n: i64 = watch.fd_count
+    if watch.stdin
+        polled[n] = PollFd { fd: 0, events: POLLIN, revents: 0 }
+        n += 1
+    let ms: i64 = if deadline_ms > POLL_MS_MAX then POLL_MS_MAX else deadline_ms
+    let ready: i32 = sys_poll(@polled[0], n, ms as i32)
+    errno_check(ready as i64)?
+    Ok(WokenBy { vm: false, fd: ready > 0, posted: false })
 
 [[target_os = "linux"]]
 fn platform_send(handle: u64, msg: @Message) -> i64

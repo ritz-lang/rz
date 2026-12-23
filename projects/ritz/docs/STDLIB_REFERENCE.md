@@ -3834,12 +3834,16 @@ pub struct Received
 | `Watch.new` | `fn() -> Watch` | A watch on nothing; its wait only times out |
 | `w.add_endpoint(h)` | `fn(@CapHandle) -> bool` | Watch an endpoint too; false past `WAIT_ENDPOINTS_MAX` (8) |
 | `w.add_fd(fd)` | `fn(@Fd) -> bool` | Watch a pipe's read end or a pty end too; false past `WAIT_FDS_MAX` (64) |
+| `w.add_room(fd)` | `fn(@Fd) -> bool` | Watch a pipe's write end or a pty end for room to write, or its other side gone; counts with `add_fd`'s |
+| `w.add_shared(handle, bits)` | `fn(u64, u32) -> bool` | Watch shared memory for another holder's `shm_notify` of any of `bits`, or its exit; the wait takes the post. False past `WAIT_SHARED_MAX` (2) |
+| `w.add_vm(vm)` | `fn(i64) -> bool` | Watch a VM for a started vCPU that needs its owner (`vcpu_look`); false for a second one |
 | `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
 | `w.add_stdin()` | `fn()` | Watch fd 0 too, whatever it is: a console byte, or bytes or a hang-up on a pty or pipe. Needs no capability |
 | `w.add_children()` | `fn()` | Watch this process's children too: an exit wakes the wait once; `Child.try_wait` reaps |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
 | `w.fds()` | `fn() -> i64` | How many fds are watched |
-| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), a room fd can be written, shared memory is posted, a VM needs its owner, input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing but shared memory's post. `Err(Perm)` for an endpoint without RECV, a VM this process has no capability for or input without the capability, `Err(BadF)` for an fd that is no pipe end or pty. On Linux only fds can be watched, else `Err(NoSys)` |
+| `w.wait_which(timeout)` | `fn(Duration) -> Result<WokenBy, Errno>` | `wait`, saying what was ready: `WokenBy.vm`, `.fd` (fd 0 among them) and `.posted` (an endpoint, shared memory, input or a child); `timed_out()` when none |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -4095,6 +4099,8 @@ fn open_vm() -> i32
 | `vcpu_set_rip` | `fn(vcpu: i64, rip: u64) -> Result<(), Errno>` | Set the vCPU's instruction pointer. `NoSys` on Linux |
 | `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Resume across kernel scheduling intervals until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
 | `vcpu_run_shared` | `fn(vcpu: i64) -> Result<(), Errno>` | As `vcpu_run`, on this CPU, but the host's other processes run whenever they want it. `NoDev` where this CPU cannot hold a guest beside the others (QEMU TCG's BSP): start it on a runner instead. `NoSys` on Linux |
+| `vcpu_look` | `fn(vm: i64) -> Result<Option<i64>, Errno>` | Serve the hypercalls `vm`'s started vCPUs are stopped at, without waiting: the ordinal of one that halted, or `None`. `Watch.add_vm` says when to look again. `NoSys` on Linux |
+| `vcpu_inject` | `fn(vcpu: i64, vector: u8) -> Result<(), Errno>` | Interrupt the vCPU with `vector`; a started one wakes from VmIdle to take it. `NoSys` on Linux |
 | `vcpu_exits` | `fn(vcpu: i64) -> Result<u64, Errno>` | How many exits the vCPU's guest has made: its hypercalls, halts and faults, not the host's interrupts. `NoSys` on Linux |
 
 ---
@@ -6191,6 +6197,7 @@ retried. `Errno` comes with the import.
 | Item | Signature | Description |
 |------|-----------|-------------|
 | `wait_readable` | `fn(fd: @Fd, timeout_ms: i32) -> Result<bool, Errno>` | `Ok(true)` once a read would not block, `Ok(false)` when the timeout passed first; `timeout_ms < 0` waits as long as it takes, `0` does not wait. An Fd that names no open file, a closed one among them, is `Err(BadF)` |
+| `wait_writable` | `fn(fd: @Fd, timeout_ms: i32) -> Result<bool, Errno>` | `wait_readable` for a write: `Ok(true)` once one would not block, or would fail because the other side is gone |
 | `read_timeout` | `fn(fd: @Fd, buf: Span<u8>, timeout_ms: i32) -> Result<TimedRead, Errno>` | `wait_readable`, then one read: `TimedRead.Read(n)` (0: the input ended) or `TimedRead.TimedOut` with `buf` untouched |
 
 ```ritz

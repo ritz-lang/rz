@@ -41,7 +41,7 @@ import proc.sched {
 import proc.forwards { Caller, forwards_note, forwards_caller }
 import trace.log { trace_note }
 import proc.table {
-    PROC_BSP_CPU, BLOCK_VCPU, proc_current_pid, proc_current_slot, proc_runnable_on,
+    PROC_BSP_CPU, BLOCK_VCPU, BLOCK_WAIT, proc_current_pid, proc_current_slot, proc_runnable_on,
     proc_block, proc_unblock_current, proc_wake_pid, proc_home,
 }
 import sync.idle { cpu_kick }
@@ -935,25 +935,45 @@ pub fn vcpu_last_cpu(id: i64) -> Option<i32>
         return None
     Some(g_vcpu[vi].last_cpu)
 
-# Inject `vector` on the next vmrun. False when the vector or the vCPU is
-# not usable, or the vCPU is running.
+# Inject `vector` into vCPU `id`. One on a runner takes it as a sibling's
+# VmIpi: it wakes from VmIdle, or leaves the guest and enters again. One its
+# owner runs takes it at its next vmrun. False when the vector or the vCPU
+# is not usable, or its owner's vcpu_run is inside it.
 pub fn vcpu_inject(id: i64, vector: u64) -> bool
-    let g: SpinGuard = spin_lock(@g_vm_lock)
-    let done: bool = match idle_vcpu(id)
-        Some(vi) => inject(vi, vector)
-        None => false
-    spin_unlock(@g_vm_lock, g)
-    done
-
-fn inject(vi: i64, vector: u64) -> bool
     if vector < 1 or vector > 255
         return false
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let vi: i64 = vcpu_index(id)
+    let sent: Injected = if vi < 0 then Injected.Refused else inject(vi, vector)
+    spin_unlock(@g_vm_lock, g)
+    match sent
+        Injected.Kick(cpu) =>
+            kick_runner(cpu)
+            true
+        Injected.NextRun => true
+        Injected.Refused => false
+
+# Where an injected vector went.
+enum Injected
+    Kick(i32)           # left for a runner on this CPU
+    NextRun             # held for its owner's next vcpu_run
+    Refused
+
+# The caller holds g_vm_lock.
+fn inject(vi: i64, vector: u64) -> Injected
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
-        return false
+        return Injected.Refused
+    match run_state(vi)
+        RunnerState.Queued | RunnerState.Running | RunnerState.Parked | RunnerState.Sleeping =>
+            return Injected.Kick(post_ipi(vi, vector))
+        RunnerState.Ended => return Injected.Refused
+        RunnerState.Owner => pass
+    if g_vcpu[vi].running
+        return Injected.Refused
     g_vcpu[vi].inject = true
     g_vcpu[vi].inject_vector = vector as u32
-    true
+    Injected.NextRun
 
 # Arm the one-shot timer of the vCPU whose hypercall this is. Inval from
 # a normal process: only a hypercall may arm it.
@@ -1972,8 +1992,20 @@ pub fn vm_runner_step(cpu: i32) -> bool
         RunnerEvent.Kill => pass
     spin_unlock(@g_vm_lock, after)
     if tell
+        # Its owner is in runner_wait, or in a ShmWait that lists the VM.
         proc_wake_pid(owner, BLOCK_VCPU)
+        proc_wake_pid(owner, BLOCK_WAIT)
     true
+
+# Leave `vector` for vCPU slot `t` to take at its next entry, waking it from
+# VmIdle: the CPU to kick, so a guest running there takes it now. The caller
+# holds g_vm_lock.
+fn post_ipi(t: i64, vector: u64) -> i32
+    # The vector before the wake: a runner that moves the target to Sleeping
+    # re-checks it after the move (vm_runner_step).
+    atomic_store(@g_vcpu[t].ipi_vector, vector)
+    run_move(t, RunnerEvent.Wake)
+    g_vcpu[t].runner_cpu
 
 # VmIpi from `vi`: inject `vector` into its VM's vCPU `ordinal`, waking it
 # from VmIdle or kicking its CPU out of the guest. Inval for a vector
@@ -1987,11 +2019,7 @@ fn send_ipi(vi: i64, ordinal: u64, vector: u64) -> Result<(), Errno>
     for t in 0..VCPU_CAP
         let sibling: bool = g_vcpu[t].used and g_vcpu[t].vm == g_vcpu[vi].vm
         if sibling and (g_vcpu[t].ordinal as u64) == ordinal
-            # The vector before the wake: a runner that moves the target to
-            # Sleeping re-checks it after the move (vm_runner_step).
-            atomic_store(@g_vcpu[t].ipi_vector, vector)
-            run_move(t, RunnerEvent.Wake)
-            cpu = g_vcpu[t].runner_cpu
+            cpu = post_ipi(t, vector)
             found = true
     spin_unlock(@g_vm_lock, g)
     if not found
@@ -2112,12 +2140,30 @@ fn scan_locked(vm_id: i64, mark: bool) -> WaitSeen
 # test) it polls.
 pub fn runner_wait(vm_id: i64) -> Result<i64, Errno>
     loop
+        match runner_look(vm_id)
+            Ok(ordinal) => return Ok(ordinal)
+            Err(e) =>
+                if e != Errno.Again
+                    return Err(e)
+                sleep_for_vcpu(vm_id)
+
+# runner_wait without the wait: serve the hypercalls parked now, then the
+# halt or end to report, or Err(Again) when there is none. At most VCPU_CAP
+# calls, so a guest that calls without pause cannot hold its owner.
+pub fn runner_look(vm_id: i64) -> Result<i64, Errno>
+    for _ in 0..VCPU_CAP
         match scan_locked(vm_id, true)
             WaitSeen.Parked(ordinal) => return Ok(ordinal)
             WaitSeen.Ended(e) => return Err(e)
             WaitSeen.Refused(e) => return Err(e)
             WaitSeen.Call(id) => runner_start(id)?
-            WaitSeen.Nothing => sleep_for_vcpu(vm_id)
+            WaitSeen.Nothing => break
+    Err(Errno.Again)
+
+# True when runner_look on `vm_id` would do or report something: a ShmWait
+# that lists the VM ends on it. Takes nothing.
+pub fn runner_has_news(vm_id: i64) -> bool
+    found_for_wait(scan_locked(vm_id, false))
 
 # Sleep until a runner reports a park or end of the caller's (BLOCK_VCPU):
 # announce, re-check, then block, so a wake between the scan and the block
@@ -2130,7 +2176,7 @@ fn sleep_for_vcpu(vm_id: i64)
     else
         disable_interrupts()
         proc_block(BLOCK_VCPU, 0)
-        if found_for_wait(scan_locked(vm_id, false))
+        if runner_has_news(vm_id)
             proc_unblock_current()
         sched_block()
     if were

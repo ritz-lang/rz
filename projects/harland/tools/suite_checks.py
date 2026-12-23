@@ -84,6 +84,7 @@ def _lx_smp(log: list[str]) -> list[str]:
         if len(cpus) != 4 or len(set(cpus)) != 4:
             problems.append(f"the workers did not run on four vCPUs: {m[1]}")
     problems += _smp_idle(text) + _smp_times(text)
+    problems += in_order(log, [r"l4: host call us \d+", r"smpinit: stall ok"])
     if [text.count(line) for line in ("smp: done", "smpinit: lx exited 0")] != [4, 4]:
         problems.append("smptest did not finish, or lx did not exit 0, in all four runs")
     return problems
@@ -159,7 +160,8 @@ CHECKS: dict[str, Check] = {
         r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
         r"l4: handler context ok", r"l4: cancelled ok", r"l4: four vcpus ok",
         r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
-        r"l4: other", r"l4: got abcd", r"l4: busy sibling ok", r"l4: done"]),
+        r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
+        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
     "lx/calls": _lx_calls,
     "lx/caps": _lx([
         r"cap: start", r"cap: fds 1024 then EMFILE", r"cap: tasks 1024 then EAGAIN",
@@ -189,7 +191,7 @@ CHECKS |= {
 
 # The vm boot self-tests the SVM backend must pass.
 _VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
-             "vm-ap-timer", "vm-runner-stop", "vm-runner")
+             "vm-ap-timer", "vm-runner-stop", "vm-runner-wake", "vm-runner")
 
 
 def vm_self_tests(log: list[str]) -> list[str]:

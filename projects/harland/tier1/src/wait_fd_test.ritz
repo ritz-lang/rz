@@ -11,6 +11,11 @@
 #   4  one wait on a pty master and a channel endpoint, the wait an idle
 #      prismterm parks in: it parks while both are quiet, a child's write to
 #      the slave wakes it, and so does a child's message to the endpoint
+#   5  room in a pipe: the wait ends while the pipe takes a write, times out
+#      once it is full, and ends again once it is read or its last reader is
+#      gone; a read end has no room to wait for, so it is Err(BadF)
+#   6  a virtual machine this process has no capability for makes the wait
+#      Err(Perm)
 #
 # `wait_fd_test write` and `wait_fd_test send` are the children of claim 4:
 # each lets the parent park, then writes to its stdout or sends on the
@@ -26,11 +31,14 @@ import ritzlib.ipc { Message, Watch, recv, send }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty, pty_open }
 import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.timedread { wait_writable }
 
 # Long enough to see a wait end at its timeout, short enough for the boot.
 const QUIET_MS: i64 = 30
 # Far longer than a ready source takes: a wait that runs this long missed it.
 const READY_MS: i64 = 5000
+# A packed handle (its generation in the upper half) that names nothing.
+const NO_SUCH_VM: i64 = 0x7FFF_0000_0001
 const THIS_PROGRAM: StrView = "/test/wait_fd_test"
 # How long a child of claim 4 leaves the parent to park. The parent's wait
 # ends no sooner than that after the spawn, or something else ended it.
@@ -46,6 +54,16 @@ fn wait_on(fd: @Fd, ms: i64) -> Woke
     var watch: Watch = Watch.new()
     if not watch.add_fd(fd)
         return Woke.Refused(Errno.Inval)
+    waited(@watch, ms)
+
+# What one wait for room in `fd` alone gave.
+fn wait_for_room(fd: @Fd, ms: i64) -> Woke
+    var watch: Watch = Watch.new()
+    if not watch.add_room(fd)
+        return Woke.Refused(Errno.Inval)
+    waited(@watch, ms)
+
+fn waited(watch: @Watch, ms: i64) -> Woke
     match watch.wait(duration_ms(ms))
         Ok(ready) => if ready then Woke.Ready else Woke.TimedOut
         Err(e) => Woke.Refused(e)
@@ -193,6 +211,50 @@ fn speak(role: StrView) -> i32
         _ => Err(Errno.Inval)
     if spoke.is_ok() then 0 else 1
 
+fn check_room() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) => return 50
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("an empty pipe had no room")
+        return 51
+    var page: [4096]u8
+    while wait_writable(@p.write, 0).unwrap_or(false)
+        match p.write.write(@page)
+            Ok(_) => pass
+            Err(_) => return 52
+    if not is_timeout(wait_for_room(@p.write, QUIET_MS))
+        say("a full pipe had room")
+        return 53
+    if not is_badf(wait_for_room(@p.read, QUIET_MS))
+        say("a pipe's read end was not refused")
+        return 54
+    match p.read.read(@page)
+        Ok(_) => pass
+        Err(_) => return 55
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("a pipe just read had no room")
+        return 56
+    while wait_writable(@p.write, 0).unwrap_or(false)
+        match p.write.write(@page)
+            Ok(_) => pass
+            Err(_) => return 57
+    let _closed = p.read.close()
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("a full pipe with no reader left was not ready")
+        return 58
+    0
+
+fn check_vm() -> i32
+    var watch: Watch = Watch.new()
+    if not watch.add_vm(NO_SUCH_VM)
+        return 60
+    match waited(@watch, QUIET_MS)
+        Woke.Refused(e) => if e.code() == Errno.Perm.code() then 0 else 61
+        Woke.Ready | Woke.TimedOut =>
+            say("a virtual machine nobody gave us was watched")
+            62
+
 pub fn main(args: Span<StrView>) -> i32
     if args.len == 2
         return speak(args[1])
@@ -205,4 +267,10 @@ pub fn main(args: Span<StrView>) -> i32
     let filed: i32 = check_file()
     if filed != 0
         return filed
-    check_pty_and_endpoint()
+    let spoken: i32 = check_pty_and_endpoint()
+    if spoken != 0
+        return spoken
+    let roomy: i32 = check_room()
+    if roomy != 0
+        return roomy
+    check_vm()

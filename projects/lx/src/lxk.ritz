@@ -5,8 +5,9 @@
 # base points at its own page (layout.PERCPU_GPA), and the entry stubs
 # keep their state at the %gs offsets layout.PC_* name. brk and anonymous
 # mmap stay in the guest page tables. A file call is a hypercall on a host
-# descriptor. A read the host cannot answer yet is posted at RING_GPA; the
-# task waits and the vCPU halts so the host can finish the read.
+# descriptor, and none of them waits: a task that must wait for the host
+# posts what it waits for on the ring at RING_GPA and gives up the vCPU, and
+# runs its call again once the host says the wait is over.
 
 import ritzlib.cpu { cpu_relax, read_tsc }
 import ritzlib.fmt.fill { Fill, fill_into }
@@ -19,13 +20,16 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import boot_abi.portio { interrupt_window }
-import libvm.hyring { ring_pending, ring_submit, ring_take_done, OP_READ, OP_WAIT, WAIT_FOREVER }
+import libvm.hyring {
+    OP_INPUT, OP_ROOM, OP_TIMER, WAIT_FOREVER, ring_has_done, ring_pending, ring_posted,
+    ring_submit, ring_take_done,
+}
 import libvm.load { plan_with, load_bias, Image }
 import libvm.machine {
-    CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, LARGE_PAGE, MAIL_GPA, MAIL_LEN, PAGE,
-    PARK_GPA, PARK_IDLE, PARK_SLICE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT,
-    RING_GPA, RING_STRIDE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, U64_MAX, VCPU_COUNT_GPA,
-    VCPU_MAX, percpu_page,
+    CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, IPI_VECTOR, LARGE_PAGE, MAIL_GPA,
+    MAIL_LEN, PAGE, PARK_GPA, PARK_IDLE, PARK_READY, PC_IDLE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES,
+    RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, U64_MAX,
+    VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
 }
 import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at }
 import libvm.stub { mail_read, write_tss_desc }
@@ -123,14 +127,15 @@ import lib.layout {
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
     NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
-    NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS,
-    NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES, SAVE_NR, SAVE_R10,
-    SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
+    NATIVE_POLL, NATIVE_READ, NATIVE_READ_NOW, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS,
+    NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, NATIVE_WRITE_NOW,
+    O_CLOEXEC, STATFS_BYTES, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
+    SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
     USER_FLAG_BITS, SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
     EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, I64_MAX,
     U32_MAX, IMAGE_HI, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
-    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE, PC_IDLE,
+    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE,
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
     LOG_BYTES,
 }
@@ -222,7 +227,6 @@ const SYSCALL_LEN: u64 = 2
 # The slice timer: its IDT vector, and the TSC cycles a task runs before
 # another may have the vCPU. Harland caps the wait it grants.
 const TIMER_VECTOR: i64 = 32
-const IPI_VECTOR: i64 = 0xF0          # the vector a sibling vCPU's IPI injects
 const SLICE_CYCLES: i64 = 10000000
 
 # What a handler interrupted: rt_sigreturn takes the x87/SSE state from
@@ -271,6 +275,7 @@ struct Task
     vm: i64
     cwd: PathBuf
     stage: StageState
+    write_done: u64         # bytes a waiting write to a host stream has written so far
     net_since: i64          # when a Wait over the mapped exchange began, in ms
     net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
     creds: Creds
@@ -419,8 +424,17 @@ var g_tty_eof: bool
 var g_termios: [TERM_BYTES]u8
 var g_poll: [8]u8
 var g_inb: [1]u8
-# Whether a terminal wait is posted on the ring.
+# Whether a terminal wait, and the idle loop's timer, are posted on the ring.
 var g_tty_posted: bool
+var g_timer_posted: bool
+# A slot was posted since a vCPU last parked. While the vCPUs run at once the
+# host reads the ring only at a park, so whoever posts sees to one.
+var g_ring_new: bool
+# The slots posted and not yet taken back. At zero nothing on the ring needs
+# a look, which keeps an idle vCPU's passes short.
+var g_ring_out: i64
+# The host's terminal has hung up: waiting for it would never wait.
+var g_tty_gone: bool
 # Whether the host's stdin is a terminal, which the line buffer reads. Any
 # other stdin is read only by the guest's own reads of it.
 var g_stdin_tty: bool
@@ -445,7 +459,16 @@ const SEEK_SET: i64 = 0
 const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
 const O_WRONLY: u64 = 1
-const RING_BYTES: i64 = 224
+const RING_BYTES: i64 = RING_COUNT * (RING_STRIDE as i64)
+# How many host streams are waited for at once, which leaves slots for the
+# timer, the terminal and the sockets. A task past them looks again after
+# HOST_RETRY_NS.
+const HOST_WAITS_MAX: i64 = 8
+const HOST_RETRY_NS: u64 = 10000000
+# When a wait for a host stream ends whatever happens, in ms: a task that
+# died waiting leaves its slot until then. Long, so that it never stands in
+# for a wake.
+const HOST_WAIT_MS: u64 = 300000
 const POLL_MAX: i64 = 16
 const POLL_WANTS: i64 = 32               # each entry may want input and room
 const POLL_FD: i64 = 8
@@ -787,14 +810,21 @@ fn log_enosys(nr: u64) -> i64
         put_byte(LOG_GPA + (7 as u64) + (i as u64), tmp[nd - 1 - i])
         i += 1
     put_byte(LOG_GPA + (7 as u64) + (nd as u64), 10)
-    hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
+    write_host_now(2, LOG_GPA, 8 + nd)
+
+# Write `n` bytes at guest physical `gpa` to host `host` without waiting:
+# what was written, which may be fewer, EAGAIN when a stream has no room, or
+# the host's errno. The guest's log and its terminal's echo are dropped
+# rather than waited for.
+fn write_host_now(host: i64, gpa: u64, n: i64) -> i64
+    hypercall(NATIVE_WRITE_NOW, host, gpa as i64, n, 0)
 
 # `text` on the guest's stderr, cut at LOG_BYTES.
 fn log_text(text: StrView)
     let n: i64 = if text.len < (LOG_BYTES as i64) then text.len else LOG_BYTES as i64
     for i in 0..n
         put_byte(LOG_GPA + (i as u64), text.get(i))
-    let _wrote: i64 = hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, n, 0)
+    let _wrote: i64 = write_host_now(2, LOG_GPA, n)
 
 # Two tag bytes, a space, the decimal, and a newline. A mapping that the
 # pool cannot place shows up here: `fu` is a full slot table, `rm` is the
@@ -818,7 +848,7 @@ fn log_dec(tag0: u8, tag1: u8, n: u64)
         put_byte(LOG_GPA + 3 + (i as u64), tmp[nd - 1 - i])
         i += 1
     put_byte(LOG_GPA + 3 + (nd as u64), '\n')
-    let _wrote: i64 = hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 4 + nd, 0)
+    let _wrote: i64 = write_host_now(2, LOG_GPA, 4 + nd)
 
 # One descriptor fewer names end `end` of pipe `id`. True when it was that
 # end's last.
@@ -1033,7 +1063,7 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
                 return EBADF
             if count == 0
                 return 0
-            transfer_pages(host, va, count, true)
+            write_host(host, va, count)
 
 # The ring in guest memory, shared with the host. It is used in place: with
 # the vCPUs running at once the host completes slots while another vCPU
@@ -1043,35 +1073,77 @@ fn ring_mem() -> Span<u8>
     span_at(RING_GPA, RING_BYTES)
 
 fn ring_is_pending() -> bool
-    ring_pending(ring_mem(), RING_COUNT)
+    g_ring_out > 0 and ring_pending(ring_mem(), RING_COUNT)
 
-# One host fd. None when the host poll fails, so the caller posts the read
-# instead of blocking this vCPU inside the hypercall.
-fn poll_host(host: i64, wait_ms: i64) -> Option<bool>
-    var i: i64 = 0
-    while i < 8
-        g_poll[i] = 0
-        i += 1
-    put_i32(@g_poll, 0, host)
-    g_poll[4] = POLLIN_BIT
-    let got: i64 = hypercall(NATIVE_POLL, @g_poll[0] as i64, 1, wait_ms, 0)
-    if got < 0
-        return None
-    if got == 0
-        return Some(false)
-    Some((g_poll[6] & POLLIN_BIT) != 0)
-
-fn post_read(host: i64, gpa: u64, n: u64) -> bool
-    match ring_submit(ring_mem(), RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
-        Some(_) => true
+# Post a request for the host. False when the ring is full.
+fn post_on_ring(op: u64, fd: u64, gpa: u64, len: u64, task: u64) -> bool
+    match ring_submit(ring_mem(), RING_COUNT, op, fd, gpa, len, task)
+        Some(_) =>
+            g_ring_new = true
+            g_ring_out += 1
+            true
         None => false
 
-fn park_for_read()
-    if not task_ok(g_cur)
-        return
-    set_kind(g_cur, RunKind.Waiting)
-    g_tasks[g_cur].retry = false
-    g_run[g_cur].sleep_until = 0
+# True when the host has yet to see a request that this vCPU's next park
+# would show it. While the vCPUs take turns it finishes none without one.
+fn awaits_host() -> bool
+    if concurrent() then g_ring_new else ring_is_pending()
+
+# Have the host say when the wait `op` (OP_INPUT, OP_ROOM) on `host` is over,
+# which wakes every task that runs its call again. One slot serves all the
+# tasks that wait for the same. False when it cannot be posted.
+fn post_host_wait(op: u64, host: i64) -> bool
+    let ring: Span<u8> = ring_mem()
+    let input = ring_posted(ring, RING_COUNT, OP_INPUT, host as u64)
+    let room = ring_posted(ring, RING_COUNT, OP_ROOM, host as u64)
+    let posted: bool = if op == OP_ROOM then room.on_fd else input.on_fd
+    if posted
+        return true
+    if input.count + room.count >= HOST_WAITS_MAX
+        return false
+    post_on_ring(op, host as u64, 0, HOST_WAIT_MS, HOST_RING_TASK)
+
+# The task's call waits for `op` on `host`, then runs again.
+fn await_host(op: u64, host: i64)
+    if post_host_wait(op, host)
+        g_yield = true
+    else
+        sleep_then_rerun(HOST_RETRY_NS)
+
+# A later segment of a vectored write asked to wait and run again. The rerun
+# would repeat the segments before it, `total` bytes, so the call ends here,
+# short, with what those and this one wrote.
+fn cut_short(total: i64) -> i64
+    let part: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    g_yield = false
+    g_sleep_ms = 0
+    g_sleep_end = SleepEnd.Done
+    total + (part as i64)
+
+# Write to a host file or stream. A stream with no room makes the task wait
+# until all of `count` is written, as a blocking write does: what the runs
+# of the call have written is kept in write_done.
+fn write_host(host: i64, va: u64, count: u64) -> i64
+    var done: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    while done < count
+        if done > U64_MAX - va
+            return done as i64
+        let at: u64 = va + done
+        let n: u64 = cap_len(at, count - done)
+        let page: u64 = match guest_translate(at, n)
+            Some(gpa) => gpa
+            None => return if done == 0 then EFAULT else done as i64
+        let moved: i64 = write_host_now(host, page, n as i64)
+        if moved == EAGAIN
+            g_tasks[g_cur].write_done = done
+            await_host(OP_ROOM, host)
+            return 0
+        if moved <= 0
+            return if done == 0 then moved else done as i64
+        done += moved as u64
+    count as i64
 
 fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     let host: i64 = g_fds.host_of(fd)
@@ -1087,19 +1159,11 @@ fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     match output_page(va, n)
         None => EFAULT
         Some(gpa) =>
-            var posted: bool = false
-            match poll_host(host, 0)
-                Some(ready) =>
-                    if not ready
-                        posted = true
-                None => posted = true
-            if not posted
-                return hypercall(NATIVE_READ, host, gpa as i64, n as i64, 0)
-            if post_read(host, gpa, n)
-                park_for_read()
+            let got: i64 = hypercall(NATIVE_READ_NOW, host, gpa as i64, n as i64, 0)
+            if got == EAGAIN
+                await_host(OP_INPUT, host)
                 return 0
-            g_yield = true
-            0
+            got
 
 fn linux_read(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
@@ -4270,6 +4334,8 @@ fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
             if total > 0
                 return total
             return wrote
+        if total > 0 and (g_yield or g_sleep_ms > 0)
+            return cut_short(total)
         total += wrote
         if (wrote as u64) < ent.len
             return total
@@ -5152,16 +5218,6 @@ fn kind_on_cpu(slot: i64) -> RunKind
         return RunKind.Free
     g_run[slot].kind
 
-fn host_waiter() -> bool
-    for i in 0..g_task_top
-        if g_run[i].vcpu == g_cpu
-            match g_run[i].kind
-                RunKind.Waiting =>
-                    if g_tasks[i].retry or g_run[i].sleep_until > 0 or g_tasks[i].stopped
-                        return true
-                RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-    false
-
 fn other_cpu_ready() -> bool
     g_runq.runnable_besides(g_cpu)
 
@@ -5240,6 +5296,15 @@ fn capture()
         regs.simd[i] = load_u64(fx + (i as u64) * 8)
     g_tasks[g_cur].regs = regs
 
+# A handler is about to interrupt `slot`. A write to a host stream that waits
+# with some of its bytes written ends there, as a short write; run again
+# after the handler it would write them twice.
+fn end_partial_write(slot: i64)
+    if g_tasks[slot].retry and g_tasks[slot].write_done != 0
+        g_tasks[slot].retry = false
+        g_tasks[slot].regs.rax = g_tasks[slot].write_done
+        g_tasks[slot].write_done = 0
+
 fn plant(slot: i64)
     if not task_ok(slot)
         return
@@ -5289,6 +5354,8 @@ fn plant(slot: i64)
         Some(sig) =>
             let bit: u64 = sig_bit(sig)
             g_tasks[slot].caught = g_tasks[slot].caught & (U64_MAX ^ bit)
+            if caught_on(slot, sig)
+                end_partial_write(slot)
             if caught_on(slot, sig) and not enter_handler(slot, sig, None)
                 user_segv()
                 return
@@ -5453,11 +5520,12 @@ fn wake_parent(slot: i64)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 # Halt this vCPU until the host runs it again at its resume entry. `why`
-# is PARK_IDLE or PARK_SLICE, kept in its own page too: with the vCPUs
+# is PARK_IDLE or PARK_READY, kept in its own page too: with the vCPUs
 # running at once that word, not PARK_GPA, tells the host whose halt is a
 # park.
 fn park_halt(why: u64) -> i64
     store_u32(cpu_page() + PC_PARK, why as u32)
+    g_ring_new = false
     unlock_kernel_idle()
     store_u64(PARK_GPA, why)
     while true
@@ -5505,31 +5573,39 @@ fn schedule()
                 post_net_park()
                 if concurrent()
                     idle_concurrent()
-                else if host_waiter() and not other_cpu_ready() and not ring_is_pending()
-                    host_progress()
-                else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
+                else if other_cpu_ready()
+                    let _parked: i64 = park_halt(PARK_READY)
+                else if not anyone_waiting() and not ring_is_pending()
                     plant(g_cur)
                     return
                 else
-                    let _parked: i64 = park_halt(PARK_IDLE)
+                    idle_in_turn()
 
-# Idle with the other vCPU running too: a request the host must finish, or
-# a sibling the host has yet to start, is a park. A wait only the host can
-# end, or a sleep or timer on either vCPU, is host_progress and a terminal
-# wait of one slice: a timer expires only while lxk runs, so this vCPU
-# must not sleep past it. Otherwise it sleeps until it is given a task.
+# Idle with the other vCPU running too. Only a park shows the host a new
+# request, or starts a sibling. Otherwise this vCPU sleeps until a vCPU
+# gives it a task or the host finishes a request.
 fn idle_concurrent()
     # The host finishes slots while this vCPU runs, not only across its
     # parks: take what is done before deciding.
     apply_ring()
-    if ring_is_pending() or awaits_first_entry()
+    if not ready_here()
+        post_idle_waits()
+    if ready_here()
+        return
+    if g_ring_new or awaits_first_entry()
         let _parked: i64 = park_halt(PARK_IDLE)
-    else if host_waiter() or anyone_sleeping()
-        host_progress()
-        if not ready_here()
-            post_tty_wait()
     else
         idle_wait()
+
+# Idle while the vCPUs take turns and none has a task to run: the host waits
+# for the ring's requests with every vCPU stopped, so one is always there.
+fn idle_in_turn()
+    post_idle_waits()
+    if ready_here()
+        return
+    if not ring_is_pending()
+        post_timer()
+    let _parked: i64 = park_halt(PARK_IDLE)
 
 fn finish(result: i64)
     if not task_ok(g_cur)
@@ -5558,6 +5634,7 @@ fn finish(result: i64)
                 g_tasks[g_cur].retry = true
             else
                 g_tasks[g_cur].wait_deadline = None
+                g_tasks[g_cur].write_done = 0
                 g_tasks[g_cur].sig_wait = 0
                 g_tasks[g_cur].regs.rax = result as u64
                 g_tasks[g_cur].retry = false
@@ -5613,17 +5690,6 @@ fn tty_line_len() -> i64
         return g_tty_len
     -1
 
-fn poll_stdin(wait_ms: i64) -> bool
-    var i: i64 = 0
-    while i < 8
-        g_poll[i] = 0
-        i += 1
-    g_poll[4] = POLLIN_BIT
-    let got: i64 = hypercall(NATIVE_POLL, @g_poll[0] as i64, 1, wait_ms, 0)
-    if got <= 0
-        return false
-    (g_poll[6] & POLLIN_BIT) != 0
-
 # One input byte. CR is a newline, the same as a cooked terminal's ICRNL.
 fn accept_byte(b: u8)
     var byte: u8 = b
@@ -5634,9 +5700,7 @@ fn accept_byte(b: u8)
             tty_push(d)
             if (term_lflag() & LFLAG_ECHO) != 0
                 g_inb[0] = d
-                let wr: i64 = hypercall(NATIVE_WRITE, 1, @g_inb[0] as i64, 1, 0)
-                if wr < 0
-                    pass
+                let _echoed: i64 = write_host_now(1, @g_inb[0] as u64, 1)
         LineEvent.Signal(sig) => signal_line_group(g_fg, sig)
         LineEvent.End => g_tty_eof = true
 
@@ -5645,38 +5709,42 @@ fn pump_tty()
         return
     var spins: i64 = 0
     while spins < 32
-        if not poll_stdin(0)
-            return
         g_inb[0] = 0
-        let got: i64 = hypercall(NATIVE_READ, 0, @g_inb[0] as i64, 1, 0)
-        if got < 0
+        let got: i64 = hypercall(NATIVE_READ_NOW, 0, @g_inb[0] as i64, 1, 0)
+        if got == EAGAIN
             return
-        if got == 0
+        if got <= 0
             g_tty_eof = true
+            g_tty_gone = true
             return
         accept_byte(g_inb[0])
         spins += 1
 
-# The ring's task for the idle loop's terminal wait, which no task owns.
+# The ring's tasks for the waits no one task owns: the terminal's and the
+# timer's, which the idle loop posts, and a host stream's.
 const TTY_RING_TASK: u64 = 0xFFFF
+const HOST_RING_TASK: u64 = 0xFFFC
 
-# Wait for terminal input without blocking this vCPU inside a hypercall,
-# which a later byte would not wake: post the wait on the ring, and the
-# host waits outside the guest. A sleeping task bounds it to one slice so
-# its time passes, and so do vCPUs running at once: a task on another vCPU
-# may start to sleep after the wait is posted. Otherwise it lasts until
-# input. At most one is posted.
-fn post_tty_wait()
-    if g_tty_posted
-        return
-    let sliced: bool = anyone_sleeping() or concurrent()
-    let limit: u64 = if sliced then SLICE_MS as u64 else WAIT_FOREVER
-    match ring_submit(ring_mem(), RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
-        Some(_) =>
-            g_tty_posted = true
-        None => pass                    # the ring is full: the next idle pass posts it
+# Post what an idle vCPU waits for besides the tasks' own requests: the
+# terminal's input, which may be a signal for a task that runs elsewhere, and
+# the time while a task sleeps, since a sleep ends only when lxk runs.
+fn post_idle_waits()
+    if g_stdin_tty and not g_tty_gone and not g_tty_posted
+        pump_tty()
+        note_line()
+        if ready_here()
+            return
+        if not g_tty_gone
+            g_tty_posted = post_on_ring(OP_INPUT, 0, 0, WAIT_FOREVER, TTY_RING_TASK)
+    if anyone_sleeping()
+        post_timer()
 
-# The posted terminal wait ended: input came, or the slice ran out.
+# Have the host wake the guest in a slice. At most one timer is posted.
+fn post_timer()
+    if not g_timer_posted
+        g_timer_posted = post_on_ring(OP_TIMER, 0, 0, SLICE_MS as u64, TTY_RING_TASK)
+
+# The posted terminal wait ended: input came.
 fn tty_wait_done()
     g_tty_posted = false
     pump_tty()
@@ -5700,14 +5768,6 @@ fn anyone_sleeping() -> bool
 fn note_line()
     if tty_line_len() >= 0 or g_tty_eof
         wake_retry()
-
-fn host_progress()
-    pump_tty()
-    note_line()
-    if ready_here()
-        return
-    if anyone_waiting()
-        post_tty_wait()
 
 # The current task sleeps g_sleep_ms. A call that runs again when the sleep
 # ends keeps its syscall number in rax, since the rerun reads it from
@@ -5915,7 +5975,7 @@ fn doom_task(slot: i64, sig: i64)
 
 # Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk.
 fn kick_vcpu(cpu: i64)
-    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR as i64, 0, 0)
 
 # End this vCPU's task, killed from another vCPU (Task.doom), and plant the
 # next one.
@@ -5960,7 +6020,9 @@ fn interrupt_wait(slot: i64, sig: i64)
         g_run[slot].sleep_until = 0
         if not g_tasks[slot].retry
             drop_waiter(slot)
-            g_tasks[slot].regs.rax = EINTR as u64
+            let written: u64 = g_tasks[slot].write_done
+            g_tasks[slot].write_done = 0
+            g_tasks[slot].regs.rax = if written != 0 then written else EINTR as u64
     else if futex_waiting(slot)
         drop_waiter(slot)
         let restart: bool = (g_tasks[sighand_of(slot)].actions[sig].flags & SA_RESTART) != 0
@@ -7236,6 +7298,7 @@ fn boot_task()
     g_tasks[0].interrupted_ns = None
     g_tasks[0].mq_receiver = None
     g_tasks[0].wait_deadline = None
+    g_tasks[0].write_done = 0
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
     g_tasks[0].ppid = 0
@@ -7524,9 +7587,9 @@ fn ready_on(cpu: i64) -> bool
     g_runq.ready_on(cpu)
 
 # Nothing to run here while another vCPU works: sleep in VmIdle, without
-# the lock, until a vCPU that readies a task here sends the IPI. The flag is
-# set under the lock, so a wake cannot fall between the check and the
-# sleep; one sent before VmIdle ends it at once.
+# the lock, until the IPI of a vCPU that readies a task here, or of the host
+# that finished a request. The flag is set under the lock, so a wake cannot
+# fall between the check and the sleep; one sent before VmIdle ends it at once.
 #
 # An IPI stays pending until the vCPU takes interrupts, and VmIdle never
 # sleeps over a pending one. One meant for a task in ring 3 can find the
@@ -7536,6 +7599,12 @@ fn ready_on(cpu: i64) -> bool
 fn idle_wait()
     let page: u64 = cpu_page()
     store_u32(page + PC_IDLE, 1)
+    # The host finishes a slot, then looks for a sleeping vCPU: with the flag
+    # set before this look, one of the two sees the other.
+    fence()
+    if g_ring_out > 0 and ring_has_done(ring_mem(), RING_COUNT)
+        store_u32(page + PC_IDLE, 0)
+        return
     unlock_kernel_idle()
     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
     interrupt_window()
@@ -7544,6 +7613,9 @@ fn idle_wait()
     # The slice timer may have been one of them. Arming it again only
     # restarts it; a slice thought armed would never end.
     g_cpus[g_cpu].slice_armed = false
+    # Whoever the host woke takes the slots for all: it may have a task of
+    # its own to run now, and not look at the ring again for long.
+    apply_ring()
 
 # How a futex wait's timeout is read.
 enum FutexClock
@@ -7581,11 +7653,20 @@ fn user_u32(va: u64) -> Option<u32>
     let bits: i64 = i32_at(@raw, 0)
     Some(bits as u32)
 
+# The current task waits until a futex wake names it: no rerun of its call,
+# so no other wake ends it.
+fn wait_for_wake()
+    if not task_ok(g_cur)
+        return
+    set_kind(g_cur, RunKind.Waiting)
+    g_tasks[g_cur].retry = false
+    g_run[g_cur].sleep_until = 0
+
 fn park_futex(key: u64, bits: u64) -> i64
     match park_waiter(g_fwait, g_cur, key, bits, g_run[g_cur].sched.rank())
         None => ENOMEM
         Some(_) =>
-            park_for_read()
+            wait_for_wake()
             0
 
 # How long a futex wait with user timespec `timeout` may sleep: 0 for no
@@ -7970,8 +8051,8 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
     let copied: i64 = copy_from_user(fds_va, @g_pfds, bytes)
     if copied < 0
         return copied
-    let ready: i64 = match poll_entries(nfds, timeout_ms)
-        Some(n) => n
+    let looked: PollPass = match poll_entries(nfds, timeout_ms)
+        Some(p) => p
         None => return 0
     var k: i64 = 0
     while k < nfds
@@ -7986,16 +8067,17 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
         if wrote < 0
             return wrote
         k += 1
-    if ready == 0 and poll_idle(nfds, timeout_ms)
+    if looked.ready == 0 and poll_idle(nfds, timeout_ms, looked.unwatched)
         return 0
-    ready
+    looked.ready
 
 # A pipe writer or an earlier timer can wake poll before its deadline.
 # Keep the original deadline across wakeups that find no ready descriptor.
-fn poll_idle(nfds: i64, timeout_ms: i64) -> bool
+# `unwatched` is PollPass's.
+fn poll_idle(nfds: i64, timeout_ms: i64, unwatched: bool) -> bool
     if timeout_ms == 0 or not task_ok(g_cur)
         return false
-    let timer: Option<u64> = poll_timer_ns(nfds)
+    let timer: Option<u64> = poll_timer_ns(nfds, unwatched)
     if timeout_ms < 0
         match timer
             Some(ns) => sleep_then_rerun(ns)
@@ -8207,9 +8289,14 @@ fn linux_itimer(nr: u64, which: u64, new_va: u64, old_va: u64) -> i64
             return wrote
     0
 
-# Answer the first `nfds` entries of g_pfds in place: their revents, and
-# how many are ready. None while the call waits on a socket.
-fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
+# What one look over the poll entries found.
+struct PollPass
+    ready: i64              # how many have an event to report
+    unwatched: bool         # a host stream no slot waits for: look again soon
+
+# Answer the first `nfds` entries of g_pfds in place: their revents. None
+# while the call waits on a socket.
+fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
     var nvalid: i64 = 0
     var wants: [POLL_WANTS]PollSock = [PollSock { sock: 0, room: false, at: 0 }; POLL_WANTS]
     var nwant: i64 = 0
@@ -8274,22 +8361,38 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
                 g_pfds[to + 6] = g_hostfds[from + 6]
                 g_pfds[to + 7] = g_hostfds[from + 7]
                 j += 1
+    let waits: bool = ready_entries(nfds) == 0 and timeout_ms != 0
+    let unwatched: bool = waits and not watch_host_fds(nvalid)
     if nwant > 0
-        var others: i64 = 0
-        for m in 0..nfds
-            if g_pfds[m * POLL_FD + 6] != 0 or g_pfds[m * POLL_FD + 7] != 0
-                others += 1
-        let wait_ms: i64 = if others > 0 then 0 else timeout_ms
+        let wait_ms: i64 = if waits then timeout_ms else 0
         if not sock_poll_wait(@wants, nwant, wait_ms)
             return None
     else if not forget_wait(g_cur)
         pass                    # the host ends it; the next staged call waits for that
+    Some(PollPass { ready: ready_entries(nfds), unwatched: unwatched })
+
+# How many of the first `nfds` entries of g_pfds have an event to report.
+fn ready_entries(nfds: i64) -> i64
     var ready: i64 = 0
     for k in 0..nfds
         let at: i64 = k * POLL_FD
         if g_pfds[at + 6] != 0 or g_pfds[at + 7] != 0
             ready += 1
-    Some(ready)
+    ready
+
+# None of the first `count` host descriptors in g_hostfds is ready: post a
+# wait for each event asked for. False when one could not be posted.
+fn watch_host_fds(count: i64) -> bool
+    var watched: bool = true
+    for j in 0..count
+        let at: i64 = j * POLL_FD
+        let host: i64 = i32_signed_at(@g_hostfds, at)
+        let events: u8 = g_hostfds[at + 4]
+        if (events & POLLIN_BIT) != 0 and not post_host_wait(OP_INPUT, host)
+            watched = false
+        if (events & POLLOUT_BIT) != 0 and not post_host_wait(OP_ROOM, host)
+            watched = false
+    watched
 
 # epoll. An instance is the set of descriptors it watches; epoll_wait
 # polls them as poll does (poll_entries), so it waits as poll waits.
@@ -8370,8 +8473,8 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
         if timeout_ms < 0
             g_yield = true
         return 0
-    match poll_entries(n, timeout_ms)
-        Some(_) => pass
+    let looked: PollPass = match poll_entries(n, timeout_ms)
+        Some(p) => p
         None => return 0
     var out: i64 = 0
     for k in 0..n
@@ -8392,7 +8495,7 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
                     g_epolls.reported(ep, watch.fd)
                     out += 1
                 None => pass
-    if out == 0 and poll_idle(n, timeout_ms)
+    if out == 0 and poll_idle(n, timeout_ms, looked.unwatched)
         return 0
     out
 
@@ -8497,8 +8600,8 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
         if timeout_ms > 0
             g_sleep_ms = timeout_ms
         return 0
-    match poll_entries(count, timeout_ms)
-        Some(_) => pass
+    let looked: PollPass = match poll_entries(count, timeout_ms)
+        Some(p) => p
         None => return 0
     var rd_out: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     var wr_out: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
@@ -8515,7 +8618,7 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
         if (g_pfds[at + 4] & POLLOUT_BIT) != 0 and (revents & (POLLOUT_BIT | POLLERR_BIT)) != 0
             fd_set_put(@&wr_out, fd)
             total += 1
-    if total == 0 and poll_idle(count, timeout_ms)
+    if total == 0 and poll_idle(count, timeout_ms, looked.unwatched)
         return 0
     let none: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     let wrote_rd: i64 = fd_set_write(rd_va, @rd_out, bytes)
@@ -8532,37 +8635,37 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
 # Take the slots the host has finished, then post the closes they freed.
 fn apply_ring()
     var closed: bool = false
+    var rerun: bool = false
     var took: bool = true
-    while took
+    while took and g_ring_out > 0
         match ring_take_done(ring_mem(), RING_COUNT)
             None => took = false
             Some(slot) =>
-                if slot.task == TTY_RING_TASK
-                    tty_wait_done()
-                    continue
-                if slot.op == OP_NET_CLOSE
-                    g_socks.closed(slot.fd as i64)
-                    closed = true
-                    continue
-                if slot.op == OP_NET
-                    net_answered(slot.task as i64)
-                    continue
-                if slot.op == OP_NET_MAP
-                    net_mapped(slot.result)
-                    continue
-                if slot.op == OP_NET_PARK
-                    g_net_park_posted = false
-                    continue
-                let task: i64 = slot.task as i64
-                if task_ok(task)
-                    match g_run[task].kind
-                        RunKind.Waiting =>
-                            g_tasks[task].regs.rax = slot.result as u64
-                            g_tasks[task].retry = false
-                            set_kind(task, RunKind.Ready)
-                        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+                g_ring_out -= 1
+                match slot.op
+                    OP_INPUT =>
+                        if slot.task == TTY_RING_TASK
+                            tty_wait_done()
+                        else
+                            rerun = true
+                    OP_ROOM =>
+                        rerun = true
+                    OP_TIMER =>
+                        g_timer_posted = false
+                    OP_NET => net_answered(slot.task as i64)
+                    OP_NET_CLOSE =>
+                        g_socks.closed(slot.fd as i64)
+                        closed = true
+                    OP_NET_MAP => net_mapped(slot.result)
+                    OP_NET_PARK =>
+                        if slot.fd == NET_PARK_ROOM
+                            g_net_room_posted = false
+                        else
+                            g_net_park_posted = false
+                    _ => unreachable("lxk posts no other operation")
     if closed
         post_closes()
+    if closed or rerun
         wake_retry()
 
 fn publish_resume()
@@ -8763,10 +8866,8 @@ fn stage_call(head: StageHead) -> i64
             let gpa: u64 = stage_gpa(g_cur)
             let sock: u64 = head.sock as u64
             let task: u64 = g_cur as u64
-            match ring_submit(ring_mem(), RING_COUNT, OP_NET, sock, gpa, STAGE_BYTES as u64, task)
-                Some(_) =>
-                    g_tasks[g_cur].stage = StageState.Posted
-                None => pass
+            if post_on_ring(OP_NET, sock, gpa, STAGE_BYTES as u64, task)
+                g_tasks[g_cur].stage = StageState.Posted
     0
 
 # How the guest's socket calls reach netd (lib.netmap).
@@ -8778,6 +8879,7 @@ enum NetPath
 
 var g_net_path: NetPath = NetPath.Unasked
 var g_net_park_posted: bool
+var g_net_room_posted: bool
 # lxk's socket state and link, in the pages the host mapped at NET_STATE_GPA.
 # Sound as plain pointers: the host maps those pages zeroed (all-zero is a
 # NetService with no sockets) for the guest's lifetime, net_state_fits()
@@ -8823,10 +8925,8 @@ fn ask_net_map()
         g_net_path = NetPath.Hypercall
         return
     let record: u64 = MAP_RECORD_BYTES as u64
-    match ring_submit(ring_mem(), RING_COUNT, OP_NET_MAP, 0, NET_MAP_GPA, record, NET_RING_TASK)
-        Some(_) =>
-            g_net_path = NetPath.Asking
-        None => pass
+    if post_on_ring(OP_NET_MAP, 0, NET_MAP_GPA, record, NET_RING_TASK)
+        g_net_path = NetPath.Asking
 
 # The host answered OP_NET_MAP with `result`: lay the link over the mapped
 # exchange, or stay on the ring. Every call waiting for the answer runs again.
@@ -8907,17 +9007,22 @@ fn sender_waiting() -> bool
                 None => pass
     false
 
-# Nothing here can run and a Wait waits for netd: ask the host to sleep
-# until netd posts to the exchange, or a slice passes while a task sleeps.
+# Nothing here can run and a Wait waits for netd: have the host say when netd
+# posts to the exchange, or WAIT_SLICE_MS passed. A sender's park hears of
+# room as well as of input, so it is posted beside one that hears of input
+# alone.
 fn post_net_park()
-    if g_net_park_posted or not net_waiting()
+    if g_net_room_posted or not net_waiting()
         return
-    let limit: i64 = if anyone_sleeping() then SLICE_MS else WAIT_SLICE_MS
-    let until: u64 = if sender_waiting() then NET_PARK_ROOM else 0
-    match ring_submit(ring_mem(), RING_COUNT, OP_NET_PARK, until, 0, limit as u64, NET_RING_TASK)
-        Some(_) =>
+    let room: bool = sender_waiting()
+    if g_net_park_posted and not room
+        return
+    let until: u64 = if room then NET_PARK_ROOM else 0
+    if post_on_ring(OP_NET_PARK, until, 0, WAIT_SLICE_MS as u64, NET_RING_TASK)
+        if room
+            g_net_room_posted = true
+        else
             g_net_park_posted = true
-        None => pass
 
 # The host answered `task`'s call: wake whoever runs a call again.
 fn net_answered(task: i64)
@@ -8936,10 +9041,11 @@ fn post_closes()
                     wake_retry()
                     continue
                 NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => pass
-            match ring_submit(ring_mem(), RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
-                Some(_) =>
-                    g_socks.close_posted(id)
-                None => return          # the ring is full: the next socket() or finished close posts it
+            if post_on_ring(OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
+                g_socks.close_posted(id)
+            else
+                # The ring is full: the next socket() or finished close posts it.
+                return
 
 # SOCK_CAP sockets in the plan's guest memory, set by adopt_plan.
 var g_loopback: [LoopSock]
@@ -10924,6 +11030,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].children_ns = 0
     g_tasks[child].mq_receiver = None
     g_tasks[child].wait_deadline = None
+    g_tasks[child].write_done = 0
     g_tasks[child].pending = 0
     g_tasks[child].shared = SharedPending.empty()
     g_tasks[child].notices = SignalQueue.empty()
@@ -12107,9 +12214,10 @@ fn object_revents(id: i64, events: u8) -> u8
     revents
 
 # The time to the soonest armed timer among the first `nfds` poll entries
-# that ask to read: a timer no entry waits on wakes nobody.
-fn poll_timer_ns(nfds: i64) -> Option<u64>
-    var soonest: Option<u64> = None
+# that ask to read: a timer no entry waits on wakes nobody. A host stream
+# the ring had no slot to wait for is looked at again after HOST_RETRY_NS.
+fn poll_timer_ns(nfds: i64, unwatched: bool) -> Option<u64>
+    var soonest: Option<u64> = if unwatched then Some(HOST_RETRY_NS) else None
     for k in 0..nfds
         let at: i64 = k * POLL_FD
         let asks_read: bool = (g_pfds[at + 4] & POLLIN_BIT) != 0
@@ -12722,7 +12830,11 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
             write_pipe_bytes(id, bytes, 0)
         Host | Stdio =>
             let target: i64 = g_fds.host_of(slot)
-            hypercall(NATIVE_WRITE, target, @bytes[0] as i64, bytes.len, 0)
+            let sent: i64 = write_host_now(target, @bytes[0] as u64, bytes.len)
+            if sent == EAGAIN
+                await_host(OP_ROOM, target)
+                return 0
+            sent
         Synth => write_synth(slot, bytes.len as u64)
         Socket | Epoll | Object => EINVAL
 
@@ -13187,9 +13299,9 @@ pub fn lxk_on_tick() -> i64
     # The host runs one vCPU at a time, each until it parks: tasks on the
     # others, and their sleeps, move only once this one gives way. So does
     # a call posted on the ring by a task this one shares the vCPU with.
-    if busy_elsewhere() or ring_is_pending()
+    if busy_elsewhere() or awaits_host()
         snapshot()
-        let _parked: i64 = park_halt(PARK_SLICE)
+        let _parked: i64 = park_halt(PARK_READY)
     schedule()
     arm_slice()
     unlock_kernel()
@@ -13213,6 +13325,8 @@ pub fn lxk_on_ipi() -> i64
     # with retry set would step rip back past that instruction.
     if task_ok(g_cur)
         g_tasks[g_cur].retry = false
+    # The host's vector, sent as this vCPU left VmIdle, may land here.
+    apply_ring()
     if doomed()
         end_doomed()
     else

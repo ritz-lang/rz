@@ -62,8 +62,8 @@ AREAS = {
         "sys_readdir_impl",
         "sys_close_handler", "sys_fsync_handler", "sys_stat_handler", "sys_fstat_handler",
         "sys_lseek_handler", "sys_mkdir_handler", "sys_unlink_handler",
-        "sys_rmdir_handler", "sys_write_handler",
-        "sys_read_handler", "sys_readdir_handler", "tty_fd_ok",
+        "sys_rmdir_handler", "sys_write_handler", "sys_write_now_handler",
+        "sys_read_handler", "sys_read_now_handler", "sys_readdir_handler", "tty_fd_ok",
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
         # TtyAttach (110): the session claims the console's input.
         "sys_tty_attach_handler",
@@ -371,8 +371,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
     # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 137 with
-    # Fcntl (0x121, an open file's status flags).
-    assert len(regs) == 137, regs
+    # Fcntl (0x121, an open file's status flags); 138 with WriteNow (0x122,
+    # a write that never waits for room); 139 with ReadNow (0x123, a read
+    # that never waits for input).
+    assert len(regs) == 139, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

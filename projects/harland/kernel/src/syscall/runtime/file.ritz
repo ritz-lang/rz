@@ -11,7 +11,7 @@
 import klog { klog, klog_serial_write_all, klog_pid1_is_boot_thread }
 import serial { StrView }
 import drivers.display.fbcon { fbcon_write }
-import tty.console { tty_console_read, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_attach, tty_console_overruns }
+import tty.console { tty_console_read, tty_console_read_now, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_attach, tty_console_overruns }
 import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
 import fs.kfs {
     kfs_get, kfs_is_durable, kfs_errno,
@@ -39,8 +39,8 @@ import fs.syscall {
 import fs.kfs { kfs_symlink, kfs_readlink }
 import fs.passage_tree { tree_passage_names }
 import fs.statfs { sys_statfs, Statfs }
-import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
-import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
+import syscall.runtime.pipe { pipe_read_now, pipe_read_wait, pipe_write_wait, pipe_write_now, pipe_changed }
+import syscall.runtime.pty { pty_read_now, pty_read_wait, pty_write_wait, pty_write_now, pty_changed }
 import tty.pty { PtyWinsize }
 import ritzlib.span { span_from_ptr, span_from_vec }
 import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry, stat_passage }
@@ -674,6 +674,22 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         klog_serial_write_all(text)
     return len
 
+# write_now(fd, buf, count): write without waiting for room. A pipe or a pty
+# takes what fits and the call returns that count, or Errno.Again when
+# nothing does; ShmWait's SOURCE_FD_ROOM says when to try again. Any other
+# fd is written as sys_write_handler writes it.
+pub fn sys_write_now_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let fd: i32 = rdi as i32
+    let queued: bool = is_pipe_fd(fd) or is_pty_fd(fd)
+    if not queued
+        return sys_write_handler(rdi, rsi, rdx, r10)
+    let len: i64 = rdx as i64
+    # SECURITY: the buffer is the caller's, readable
+    if len > 0 and uptr_check_read(rsi as *u8, rdx) != 0
+        return Errno.Fault as i64
+    let src: Span<u8> = span_from_ptr<u8>(rsi as *u8, len)
+    rax_of(if is_pipe_fd(fd) then pipe_write_now(fd, src) else pty_write_now(fd, src))
+
 # read(fd, buf, count): Linux/POSIX read convention.
 pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = rdi as i32
@@ -726,6 +742,24 @@ fn read_file(fd: i32, buf: *u8, count: u64) -> i64
     let there: i64 = sys_fs_read(fd, buf, count)
     sched_return_home()
     there
+
+# read_now(fd, buf, count): read without waiting for input. A pipe, a pty or
+# the console with none is Errno.Again; ShmWait's SOURCE_FD and WAIT_STDIN
+# say when to try again. Any other fd is read as sys_read_handler reads it.
+pub fn sys_read_now_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let fd: i32 = rdi as i32
+    let queued: bool = is_pipe_fd(fd) or is_pty_fd(fd)
+    let console: bool = fd == 0 and not (queued or is_null_fd(fd) or is_fs_fd(fd))
+    if not queued and not console
+        return sys_read_handler(rdi, rsi, rdx, r10)
+    let len: i64 = rdx as i64
+    # SECURITY: the buffer is the caller's, writable
+    if len > 0 and uptr_check_write(rsi as *u8, rdx) != 0
+        return Errno.Fault as i64
+    if console
+        return tty_console_read_now(rsi as *u8, len).unwrap_or(Errno.Again as i64)
+    let dst: Span<u8> = span_from_ptr<u8>(rsi as *u8, len)
+    rax_of(if is_pipe_fd(fd) then pipe_read_now(fd, dst) else pty_read_now(fd, dst))
 
 # A count-or-Errno as the handler's rax: the count, or -errno.
 fn rax_of(r: Result<i64, Errno>) -> i64

@@ -75,6 +75,10 @@
 # pipe's read end or a pty end (any other fd is Errno.BadF, any other kind
 # Errno.Inval): its record {fd, DATA} comes after fd 0's while a read of it
 # would not block, and any pipe or pty change wakes the wait to look again.
+# SOURCE_FD_ROOM is the same for a write, a pipe's write end or a pty end,
+# and its record is {fd, SPACE}. A source of kind SOURCE_VM is a VM the
+# caller holds with CREATE (else Errno.Perm): {handle, DATA} while VcpuWait
+# would have something to do; the runner that parks a vCPU wakes the wait.
 # A send, a close or a key wakes the wait, so a display
 # server parks on its clients and the keyboard, and a terminal client on
 # its connection and its stdin, instead of polling them on a timer.
@@ -99,7 +103,7 @@ import ritzlib.option
 import syscall.errno { Errno }
 import cap.types {
     CapEntry, CAP_TYPE_CHANNEL, CAP_TYPE_INPUT, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM,
-    CAP_RIGHT_READ, CAP_RIGHT_RECV, cap_handle_init,
+    CAP_TYPE_VM, CAP_RIGHT_CREATE, CAP_RIGHT_READ, CAP_RIGHT_RECV, cap_handle_init,
 }
 import cap.table {
     CapTable, cap_process_has, cap_table_get, cap_table_lookup, cap_revoke, cap_irq_owner,
@@ -124,11 +128,14 @@ import proc.waitset {
 }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.input { input_records_pending }
-import syscall.runtime.poll { stdin_readable, fd_source_ok, fd_readable, fd_pty_bit }
+import syscall.runtime.poll {
+    stdin_readable, fd_source_ok, fd_readable, fd_room_source_ok, fd_writable, fd_pty_bit,
+}
+import vm.svm { runner_has_news }
 import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_DATA, EVENT_INPUT, EVENT_STDIN,
     EVENT_CHILD,
-    WAIT_FLAGS, SOURCE_CAP, SOURCE_FD,
+    WAIT_FLAGS, SOURCE_CAP, SOURCE_FD, SOURCE_FD_ROOM, SOURCE_VM, EVENT_SPACE,
     WAIT_INPUT, WAIT_STDIN, WAIT_CHILD,
     WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
@@ -174,15 +181,22 @@ pub fn drv_irq_wait_park_count() -> u64
 # is a CAP_TYPE_CHANNEL handle naming an endpoint the process may receive
 # on. An ambient channel entry (object id 0) names none.
 fn held_endpoint(pid: u32, packed: u64) -> Option<u64>
+    match held_with(pid, packed, CAP_TYPE_CHANNEL, CAP_RIGHT_RECV)
+        Some(id) => if id == 0 then None else Some(id)
+        None => None
+
+# The object behind packed handle `packed` in `pid`'s table, if it is a
+# `cap_type` handle the process holds with `right`.
+fn held_with(pid: u32, packed: u64, cap_type: u8, right: u32) -> Option<u64>
     let table: *CapTable = cap_table_get(pid)
     if table == 0 as *CapTable
         return None
     let index: u32 = (packed & 0xFFFFFFFF) as u32
     let generation: u32 = (packed >> 32) as u32
     let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(index, generation))
-    if entry == 0 as *CapEntry or entry.cap_type != CAP_TYPE_CHANNEL or entry.object_id == 0
+    if entry == 0 as *CapEntry or entry.cap_type != cap_type
         return None
-    if (entry.rights & CAP_RIGHT_RECV) != CAP_RIGHT_RECV
+    if (entry.rights & right) != right
         return None
     Some(entry.object_id)
 
@@ -199,35 +213,51 @@ pub fn held_object(pid: u32, packed: u64, cap_type: u8) -> Option<u64>
         return None
     Some(entry.object_id)
 
-# A SOURCE_FD's handle as the caller's fd, or None when it names no pipe
-# read end or pty end of the caller.
-fn fd_source(handle: u64) -> Option<i32>
-    if handle > MAX_FD_SOURCE
-        return None
-    let fd: i32 = handle as i32
-    if fd_source_ok(fd) then Some(fd) else None
+# Add a source of a kind that is no capability latch or endpoint to `plan`:
+# None when it is listed, else the errno that refuses the request.
+fn add_polled(pid: u32, source: WaitSource, plan: @&WaitPlan) -> Option<Errno>
+    if source.kind == SOURCE_VM
+        return match held_with(pid, source.handle, CAP_TYPE_VM, CAP_RIGHT_CREATE)
+            Some(vm) =>
+                let _listed: bool = plan.add_vm(source.handle, vm)
+                None
+            None => Some(Errno.Perm)
+    if source.kind != SOURCE_FD and source.kind != SOURCE_FD_ROOM
+        return Some(Errno.Inval)
+    if source.handle > MAX_FD_SOURCE
+        return Some(Errno.BadF)
+    let fd: i32 = source.handle as i32
+    let room: bool = source.kind == SOURCE_FD_ROOM
+    if not (if room then fd_room_source_ok(fd) else fd_source_ok(fd))
+        return Some(Errno.BadF)
+    let _listed: bool = if room then plan.add_fd_room(fd) else plan.add_fd(fd)
+    plan.watch_ptys(fd_pty_bit(fd))
+    None
 
-# Collect the record {fd, DATA} for each of the plan's fds a read of which
-# would not block, while `got` has room under `out_cap`.
-fn collect_fds(plan: @WaitPlan, got: @&Collected, out_cap: u32)
+# What a polled source has now: DATA for an fd a read of which would not
+# block or a VM with a vCPU for its owner, SPACE for an fd a write to which
+# would not. 0 for a source waitset_collect reads.
+fn polled_bits(src: PlanSource) -> u32
+    match src.kind
+        SourceKind.Fd => if fd_readable(src.handle as i32) then EVENT_DATA else 0
+        SourceKind.FdRoom => if fd_writable(src.handle as i32) then EVENT_SPACE else 0
+        SourceKind.Vm => if runner_has_news(src.object_id as i64) then EVENT_DATA else 0
+        SourceKind.Shm | SourceKind.Channel => 0
+
+# Collect the record of each of the plan's polled sources that is ready,
+# while `got` has room under `out_cap`.
+fn collect_polled(plan: @WaitPlan, got: @&Collected, out_cap: u32)
     for s in 0..plan.source_count
         let src: PlanSource = plan.sources[s as i32]
-        match src.kind
-            SourceKind.Fd =>
-                if fd_readable(src.handle as i32)
-                    if not got.add(src.handle, EVENT_DATA, out_cap)
-                        return
-            SourceKind.Shm | SourceKind.Channel => pass
+        let bits: u32 = polled_bits(src)
+        if bits != 0 and not got.add(src.handle, bits, out_cap)
+            return
 
-# Whether a read of any of the plan's fds would not block.
-fn fds_ready(plan: @WaitPlan) -> bool
+# Whether any of the plan's polled sources is ready.
+fn polled_ready(plan: @WaitPlan) -> bool
     for s in 0..plan.source_count
-        let src: PlanSource = plan.sources[s as i32]
-        match src.kind
-            SourceKind.Fd =>
-                if fd_readable(src.handle as i32)
-                    return true
-            SourceKind.Shm | SourceKind.Channel => pass
+        if polled_bits(plan.sources[s as i32]) != 0
+            return true
     false
 
 # What copy_request found: where the records go, or the errno. Not a
@@ -270,16 +300,12 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: @&WaitPlan) -> RequestCheck
     var i: u64 = 0
     while i < count
         let source: WaitSource = *(req.sources + i)
-        if source.kind == SOURCE_FD
-            match fd_source(source.handle)
-                Some(fd) =>
-                    let _listed: bool = plan.add_fd(fd)
-                    plan.watch_ptys(fd_pty_bit(fd))
-                None => return RequestCheck.Refused(Errno.BadF)
+        if source.kind != SOURCE_CAP
+            match add_polled(pid, source, plan)
+                Some(e) => return RequestCheck.Refused(e)
+                None => pass
             i = i + 1
             continue
-        if source.kind != SOURCE_CAP
-            return RequestCheck.Refused(Errno.Inval)
         # A shm object's latch, else a channel endpoint; neither is Perm.
         let listed: bool = match held_object(pid, source.handle, CAP_TYPE_SHM)
             Some(id) => wait_plan_add(plan, source.handle, id, source.mask)
@@ -355,7 +381,7 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
             let _ = got.add(0, EVENT_STDIN, out.out_cap)
         if plan.with_children and proc_take_child_exit()
             let _ = got.add(0, EVENT_CHILD, out.out_cap)
-        collect_fds(plan, @&got, out.out_cap)
+        collect_polled(plan, @&got, out.out_cap)
         if got.count > 0
             var i: u32 = 0
             while i < got.count
@@ -379,7 +405,7 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
         let input: bool = plan.with_input and input_records_pending()
         let stdin: bool = plan.with_stdin and stdin_readable()
         let child: bool = plan.with_children and proc_child_exit_pending()
-        let sources: bool = fds_ready(plan) or waitset_pending(plan, pid as u64)
+        let sources: bool = polled_ready(plan) or waitset_pending(plan, pid as u64)
         if input or stdin or child or sources
             proc_unblock_current()
         sched_block()

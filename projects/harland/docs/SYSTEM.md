@@ -208,7 +208,9 @@ timer goes in at an entry, so the CPU's tick runs while one is armed, on an AP t
 `VcpuStart` runs an SVM vCPU from a **runner** instead: the vCPU is the idle work of a
 CPU of its own, with no process loaded there, so a process or a mailbox message on that
 CPU takes it back at the next exit. A halt, or a hypercall only the owner's space can
-serve, parks it; the owner's `VcpuWait` serves the call and reports the halt. A guest's
+serve, parks it; the owner's `VcpuWait` serves the call and reports the halt, and its
+`ShmWait` can list the VM, to wait for that and for its own fds at once
+(`vm-runner-wake` boot test). A guest's
 `VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU; like every injected
 vector it waits for the guest's IF) and `VmIdle` (sleep until one comes; it returns at
 once while one is pending, so an idle loop sets IF to take it) are served on the vCPU's

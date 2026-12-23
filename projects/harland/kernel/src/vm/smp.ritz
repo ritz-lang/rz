@@ -40,12 +40,13 @@ import io { cpu_pause }
 import klog { klog, klog_dec }
 import proc.sched { sched_start, sched_stop }
 import proc.table { proc_current_slot }
+import syscall.errno { Errno }
 import sync.mbox { mbox_kick, mbox_kicks_taken }
 import vm.runner { RunShare, runner_free_cpu }
 import vm.guest {
     GUEST_WAKES_AT, GUEST_TIMER_READY_AT, GUEST_TIMER_GO_AT, GUEST_BEAT_AT, GUEST_STOP_AT,
     GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
-    GUEST_PING_ENTRY, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
+    GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
     GUEST_MASKED_SPINS, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
     GUEST_BUSY_TOOK_AT, GUEST_BUSY_STOP_AT,
 }
@@ -55,7 +56,7 @@ import vm.smp_guest {
 }
 import vm.svm {
     vm_alloc, vm_free, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax, vcpu_set_rip, runner_start,
-    runner_wait, vcpu_last_cpu,
+    runner_wait, runner_look, runner_has_news, vcpu_inject, vcpu_exits, vcpu_last_cpu,
 }
 
 # Owners the churners make their VMs for. No process has either id, so a
@@ -534,6 +535,77 @@ pub fn vm_runner_boot_test() -> bool
             klog("[vm-runner] two sibling vCPUs took ")
             klog_dec(PING_ROUNDS as i64)
             klog(" turns each on their runners, woken by VmIpi\n")
+            true
+        Err(e) =>
+            e.report()
+            false
+
+# Wait until vCPU `id` has made an exit of its own, or KICK_WAIT_US go by.
+fn made_exit(id: i64) -> bool
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    while vcpu_exits(id).unwrap_or(0) == 0
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+# Look at `vm` until a vCPU's halt is reported, serving its calls on the
+# way: its ordinal, or the last look's error after KICK_WAIT_US.
+fn look_for_halt(vm: i64) -> Result<i64, Errno>
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    loop
+        match runner_look(vm)
+            Ok(ordinal) => return Ok(ordinal)
+            Err(e) =>
+                if e != Errno.Again or deadline_passed(deadline)
+                    return Err(e)
+        cpu_pause()
+
+# The ping guest's second vCPU, started alone, sleeps in VmIdle with a turn
+# it never gets. A look finds nothing and returns. Then the count is set to
+# its end and the vCPU's vector injected: it wakes, makes the Write only its
+# owner serves, and halts.
+fn wake_sleeper(guest: @SmpGuest) -> Result<(), SmpError>
+    let second: i64 = match vcpu_alloc(guest.vm)
+        Ok(id) => id
+        Err(e) => return Err(SmpError.Refused("vcpu", e))
+    if not vcpu_set_rip(second, GUEST_GPA + (GUEST_PING_ENTRY[1] as u64))
+        return Err(SmpError.Setup("rip"))
+    match runner_start(second)
+        Ok(_) => pass
+        Err(e) => return Err(SmpError.Run("start", e as i64))
+    if not made_exit(second)
+        return Err(SmpError.NoBeat)
+    match runner_look(guest.vm)
+        Ok(ordinal) => return Err(SmpError.Run("a look at a sleeping vCPU", ordinal))
+        Err(e) =>
+            if e != Errno.Again
+                return Err(SmpError.Run("look", e as i64))
+    if runner_has_news(guest.vm)
+        return Err(SmpError.Setup("news of a sleeping vCPU"))
+    atomic_store(guest.word(GUEST_PING_COUNT_AT), PING_ROUNDS * 2)
+    if not vcpu_inject(second, GUEST_PING_VECTOR[1] as u64)
+        return Err(SmpError.Setup("inject"))
+    match look_for_halt(guest.vm)
+        Ok(ordinal) => if ordinal == 1 then Ok(()) else Err(SmpError.Run("halt of", ordinal))
+        Err(e) => Err(SmpError.Run("no halt after the inject", e as i64))
+
+fn wake_test() -> Result<(), SmpError>
+    match first_ap()
+        Some(_) => pass
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Ping)?
+    let done: Result<(), SmpError> = wake_sleeper(@guest)
+    guest.end()
+    done
+
+# A started vCPU asleep in VmIdle woken by its owner's vcpu_inject, and
+# runner_look returning at once whether or not a vCPU needs its owner. Needs
+# SVM and a started AP.
+pub fn vm_runner_wake_boot_test() -> bool
+    match wake_test()
+        Ok(_) =>
+            klog("[vm-runner] an inject woke a sleeping vCPU\n")
             true
         Err(e) =>
             e.report()

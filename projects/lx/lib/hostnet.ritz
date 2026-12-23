@@ -5,6 +5,7 @@
 # (lib.netmap, tier 2g) once lxk asks; LX_NET=1g in the environment keeps
 # them on the ring (tier 1g).
 
+import ritzlib.ipc { Watch }
 import ritzlib.mapping { MappedMemory, mmap_anon }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
@@ -16,7 +17,7 @@ import ritzlib.timer { now_millis }
 
 import libvm.hyring { HySlot }
 import libvm.machine { RING_COUNT }
-import libvm.serve { ExitHandler, Served, WAIT_SLICE_CAP_MS, refusal }
+import libvm.serve { ExitHandler, Served, refusal }
 import libvm.window { GuestMemory }
 import libnet.records { link_mtu }
 
@@ -30,7 +31,8 @@ import lib.netcall {
 import lib.netlink { BridgeError, HarlandLink, lease_dns_server }
 import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
 import lib.netsvc {
-    NetService, PostedWait, attach_service, look_wait, net_close, net_close_all, net_serve,
+    NetService, PostedWait, WAIT_SLICE_MS, attach_service, look_wait, net_close,
+    net_close_all, net_serve,
 }
 
 # How long an island waits for netd to make it a bridge port: an attach
@@ -49,10 +51,15 @@ var g_link: HarlandLink
 pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
     g_link.join_lx0(BRIDGE_WAIT_MS)
 
-# What a ring slot's Wait has had so far.
+# How long before a Wait is looked at again although netd posted nothing, in
+# ms: its own limit, and netd's going away, are found by a look.
+const LOOK_AGAIN_MS: i64 = 10
+
+# What a ring slot's request has had so far.
 enum SlotWait
     Unseen
-    Asked(PostedWait)
+    Asked(PostedWait)       # a Wait, from its first look
+    Parked(bool)            # an OP_NET_PARK; true for one that hears of room too
 
 # Serves one guest's socket requests from this process's netd attachment.
 # It must outlive the guest's VM, which uses `state`.
@@ -102,10 +109,10 @@ impl HostNet
     fn look(self: @&HostNet, index: i64, stage: [u8], head: StageHead) -> Served
         let asked: PostedWait = match self.waits[index]
             Asked(w) => w
-            Unseen => PostedWait { since: now_millis(), limit: head.arg }
+            Unseen | Parked => PostedWait { since: now_millis(), limit: head.arg }
         self.waits[index] = SlotWait.Asked(asked)
         if not look_wait(@&g_net, @&g_link, stage, @asked, 0)
-            return Served.Pending
+            return Served.Pending(LOOK_AGAIN_MS)
         self.waits[index] = SlotWait.Unseen
         Served.Answered(0)
 
@@ -141,14 +148,29 @@ impl HostNet
         self.mapped = true
         Ok(())
 
-    # Sleep until netd posts to the mapped exchange (`room`: or takes
-    # requests), or `limit` milliseconds pass.
-    fn park(self: @HostNet, limit: u64, room: bool)
-        let cap: u64 = WAIT_SLICE_CAP_MS as u64
-        let ms: i64 = if limit > cap then cap as i64 else limit as i64
-        if self.mapped
-            if not g_link.wait(ms, room)
-                pass                        # netd is gone: the guest's next call says so
+    # The park in slot `index`, over once netd posts to the mapped exchange
+    # (`room`: or takes requests) or `limit` milliseconds pass: the second
+    # time it is offered. The first tells netd what lxk asked of it.
+    fn park(self: @&HostNet, index: i64, limit: u64, room: bool) -> Served
+        let over: bool = match self.waits[index]
+            Parked(_) => true
+            Unseen | Asked => not self.mapped
+        if over
+            self.waits[index] = SlotWait.Unseen
+            return Served.Answered(0)
+        self.waits[index] = SlotWait.Parked(room)
+        Served.Pending(if limit > (WAIT_SLICE_MS as u64) then WAIT_SLICE_MS else limit as i64)
+
+    # True when a request waits for netd to take requests, not only to post.
+    fn wants_room(self: @HostNet) -> bool
+        for wait in self.waits
+            match wait
+                Asked(_) => return true
+                Parked(room) =>
+                    if room
+                        return true
+                Unseen => pass
+        false
 
 impl ExitHandler for HostNet
     fn serve(self: @&HostNet, memory: @GuestMemory, index: i64, slot: @HySlot) -> Served
@@ -160,15 +182,14 @@ impl ExitHandler for HostNet
                 # would be a second producer.
                 if not self.mapped
                     net_close(@&g_net, @&g_link, slot.fd as i64)
-                Served.Unawaited
+                Served.Answered(0)
             OP_NET_MAP =>
                 match self.map_exchange(memory)
                     Ok(_) => Served.Answered(0)
                     Err(errno) => Served.Answered(errno)
             OP_NET_PARK =>
-                self.park(slot.len, slot.fd == NET_PARK_ROOM)
-                Served.Answered(0)
+                self.park(index, slot.len, slot.fd == NET_PARK_ROOM)
             _ => Served.Unknown
 
-    fn wait(self: @&HostNet, ms: i64) -> bool
-        g_link.wait(ms, true)
+    fn watch(self: @&HostNet, watch: @&Watch)
+        g_link.watch(watch, self.wants_room())

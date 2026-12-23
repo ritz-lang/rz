@@ -221,7 +221,9 @@ SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp:
 SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
             "smp: workers 0:99 1:97 2:98 3:100", "smp: work 4 4 100000", "smp: done",
             "smpinit: lx exited 0"]
-SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR
+# Last, l4test's stall: host calls beside threads stuck on host pipes.
+STALL = ["l4: host call us 41", "l4: ran on", "l4: fed ok", "l4: unstuck ok", "smpinit: stall ok"]
+SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR + STALL
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 
@@ -262,7 +264,7 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a guest clock that jumped", (checks["lx/smp"],
                                        _without(SMP_LOG, 14, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
         ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 14), "clock")),
-        ("three runs of four", (checks["lx/smp"], SMP_LOG[:-1], "all four runs")),
+        ("three runs of four", (checks["lx/smp"], [*SMP_IDLE, *SMP_SLICE, *SMP_ONE, *SMP_FOUR[:-1], *STALL], "all four runs")),
         ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 13), "shootdown")),
         ("an idle vCPU that spun", (checks["lx/smp"],
                                     _without(SMP_LOG, 2, "lx: vm exits 3001 net 1g"), "did not sleep")),
@@ -273,11 +275,13 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                "found 'cap: FAIL ENOMEM after MiB 512'")),
         ("no ENOMEM", (checks["lx/caps"], _without(caps, 6), "refused ENOMEM")),
         ("no toucher killed", (checks["lx/caps"], _without(caps, 7), "toucher killed")),
+        ("no stall run", (checks["lx/smp"], SMP_LOG[:-1], "stall ok")),
+        ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 18), "host call us")),
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
         ("vm-runner is not vm-runner-stop", (suite_checks.BOOT_CHECKS["lx"],
-                                             _without(VM_LOG, 9), "PASS vm-runner")),
+                                             _without(VM_LOG, 10), "PASS vm-runner")),
         ("the owner died", (suite_checks.BOOT_CHECKS["lx"], VM_LOG[:-1], "owner survived")),
         ("a self-test failed", (suite_checks.BOOT_CHECKS["lx"],
                                 [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),

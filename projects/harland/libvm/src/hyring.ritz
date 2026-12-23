@@ -1,24 +1,33 @@
-# hyring: one slot of the hypercall ring the host completes.
+# hyring: the hypercall ring, a guest's waits the host completes.
 #
-# The guest posts a request while it is running. The host writes the result
-# only after that vCPU has stopped, then the guest takes the slot back.
+# A guest kernel that must wait on the host posts what it waits for and runs
+# on; no hypercall of its own blocks. The host completes a slot whenever the
+# wait ends, whether or not a vCPU runs, and the guest takes the slot back.
+# A slot names a host fd or a time, never a guest buffer: a task that dies
+# while it waits leaves nothing the host could still write.
 
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.option { Option }
 
 pub const SLOT_BYTES: i64 = 56
-pub const RING_SLOTS: i64 = 4
+pub const RING_SLOTS: i64 = 16
 pub const STATE_EMPTY: u64 = 0
 pub const STATE_SUBMITTED: u64 = 1
 pub const STATE_DONE: u64 = 2
-pub const OP_READ: u64 = 1
-# Wait until `fd` has input or `len` milliseconds pass, WAIT_FOREVER for no
-# limit. Nothing is read: the guest reads what came without blocking.
-pub const OP_WAIT: u64 = 2
+# Each of the first three ends after `len` milliseconds, WAIT_FOREVER for
+# no limit, whatever else it waits for.
+#
+# Wait until host `fd` has input, or its other end is gone. Nothing is read:
+# the guest then reads what came without blocking.
+pub const OP_INPUT: u64 = 1
+# Wait until host `fd` has room for a write, or its other end is gone.
+pub const OP_ROOM: u64 = 2
+# Wait for the limit alone.
+pub const OP_TIMER: u64 = 3
 pub const WAIT_FOREVER: u64 = 18446744073709551615
 # The first operation of a personality's own (libvm.serve's ExitHandler):
 # libvm serves those below it.
-pub const OP_PERSONALITY: u64 = 3
+pub const OP_PERSONALITY: u64 = 4
 
 const OFF_STATE: i64 = 0
 const OFF_OP: i64 = 8
@@ -109,17 +118,41 @@ pub fn ring_complete(ring: [u8], index: i64, result: i64) -> bool
 
 # True when any of the first `slots` entries is waiting for the host.
 pub fn ring_pending(ring: [u8], slots: i64) -> bool
-    if slots < 0
-        return false
-    var i: i64 = 0
-    while i < slots
+    any_in_state(ring, slots, STATE_SUBMITTED)
+
+fn any_in_state(ring: [u8], slots: i64, state: u64) -> bool
+    for i in 0..slots
         let off: i64 = slot_at(i)
         if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
             return false
-        if endian_read_u64_le(ring, off + OFF_STATE) == STATE_SUBMITTED
+        if endian_read_u64_le(ring, off + OFF_STATE) == state
             return true
-        i += 1
     false
+
+# True when a slot is done and the guest has not taken it back.
+pub fn ring_has_done(ring: [u8], slots: i64) -> bool
+    any_in_state(ring, slots, STATE_DONE)
+
+# How many slots wait for the host on `op`, and whether one of them is for
+# `fd`.
+pub struct PostedOps
+    count: i64
+    on_fd: bool
+
+# The slots among the first `slots` the host has not finished whose
+# operation is `op`.
+pub fn ring_posted(ring: [u8], slots: i64, op: u64, fd: u64) -> PostedOps
+    var found = PostedOps { count: 0, on_fd: false }
+    for i in 0..slots
+        let off: i64 = slot_at(i)
+        if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
+            break
+        let state: u64 = endian_read_u64_le(ring, off + OFF_STATE)
+        if state == STATE_SUBMITTED and endian_read_u64_le(ring, off + OFF_OP) == op
+            found.count += 1
+            if endian_read_u64_le(ring, off + OFF_FD) == fd
+                found.on_fd = true
+    found
 
 # The first done slot, then mark that entry empty. None when nothing is done.
 pub fn ring_take_done(ring: [u8], slots: i64) -> Option<HySlot>
@@ -131,12 +164,14 @@ pub fn ring_take_done(ring: [u8], slots: i64) -> Option<HySlot>
         if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
             return None
         if endian_read_u64_le(ring, off + OFF_STATE) == STATE_DONE
+            fence()                     # the host writes the state last
             var buf: [56]u8 = [0; 56]
             var b: i64 = 0
             while b < SLOT_BYTES
                 buf[b] = ring[off + b]
                 b += 1
             let loaded: Option<HySlot> = slot_load(@buf)
+            fence()                     # the slot is read before it is given back
             endian_write_u64_le(ring, off + OFF_STATE, STATE_EMPTY)
             return loaded
         i += 1
