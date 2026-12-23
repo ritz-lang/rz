@@ -265,7 +265,8 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
     log_path, timeout, ssh_port, ssh_user, ticker = argv[0], float(argv[1]), *argv[2:5]
-    ssh = f"ssh -n -i /keys/id_ed25519 -p {ssh_port} -l {ssh_user} 10.0.2.2"
+    ssh = ("ssh -n -o StrictHostKeyChecking=accept-new -i /keys/id_ed25519 "
+           f"-p {ssh_port} -l {ssh_user} 10.0.2.2")
 
     servers = [
         Server("valet", 80, b"[valet] listening on port 80", b"GET / HTTP/1.1\r\nHost: g\r\n\r\n",
