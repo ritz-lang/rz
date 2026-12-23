@@ -1210,7 +1210,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="ps2 split resize launch edit music" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="vga gpu elevate doom tile prismd" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="vga gpu elevate doom tile logout prismd" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/vidz" SKIP_BUILD=1 '
         'bash projects/vidz/tools/test_vidz_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 '
@@ -3801,7 +3801,7 @@ BOOT_STAGE_BOOTS = [
     'Boot into Prism (the session, no serial console)',
     'Boot into Prism (the session with COM1 on a file)',
     'Boot into Prism (the PS/2 session, the M1.5 split session, calc from its launcher, and a file opened in buddhafinger)',
-    'Boot into Prism (VGA fallback, an app asks for the GPU, sudo through the trusted prompt, DOOM, tile borders and prismd)',
+    'Boot into Prism (VGA fallback, an app asks for the GPU, sudo through the trusted prompt, DOOM, tile borders, logging out and prismd)',
     'Boot into Prism (vidz plays an MJPEG AVI with audio in sync)',
     'Boot into Prism (imgview shows a picture)',
     'Boot into Prism (richtext edits and saves Markdown)',

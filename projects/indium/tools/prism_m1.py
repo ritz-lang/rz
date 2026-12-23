@@ -161,6 +161,16 @@ began, and its failure names it.
           selected terminal is the same one.
   ONCE    prism-wm was sent each of the four chords once.
 
+  prism_m1.py logout --qmp SOCK --serial LOG --shots DIR --timeout S \
+      -- QEMU ARGV...
+
+`logout` boots to the first prompt, then:
+
+  CHORD   Alt+Enter opens a second terminal, and Alt+Shift+Q has prism-wm
+          ask the session to log out.
+  LOGOUT to RELOGIN, as below: the greeter is back, both terminals and
+          prism-wm are gone with the login's job, and a second login works.
+
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
   READY   prismd logs a line naming `prismd` and `ready` on the serial
@@ -865,6 +875,9 @@ _MADE = re.compile(r"prismd: surface \d+ (\d+)x(\d+) .*\bconnection (\d+) at (-?
 # The tile stage: the chords that split a terminal, prism-wm's and prismd's lines as resize mode starts and
 # ends, and what is typed once it has.
 SPLIT_STEPS = tuple(step for step in CHORD_STEPS if step.action in (1, 2))
+QUIT_CHORD = "alt-shift-q"
+QUIT_ACTION = 20
+LOG_OUT_ASKED = "prism-wm: asked the session: log-out"
 RESIZE_CHORD = "alt-v"
 RESIZE_ACTION = 19
 ALT_DOWN = next(step for step in CHORD_STEPS if step.keys == "alt-down")
@@ -3061,6 +3074,36 @@ def mounts_listed(lines: list[str]) -> bool:
     return False
 
 
+def _logged_out(state: Watch, qmp: fbcon_screen.Qmp, first_job: int) -> bool:
+    """LOGOUT, GONE, SAMEPID and RELOGIN: the login in `first_job` ended, the
+    greeter is back under the same prismd, and it logs in again."""
+    serial = state.serial_path
+    if not state.login(qmp, "LOGOUT"):
+        return False
+    if state.wait(
+        qmp, f"authd to see job {first_job} end",
+        lambda _q: first_job in jobs_ended(_serial(serial)),
+    ) is None:
+        return False
+    print(f"GONE job {first_job} ended with every process in it, and the greeter is back")
+    pid = one_prismd(_serial(serial))
+    if pid is None:
+        print(f"FAIL: prismd did not persist across the logout: ready pids "
+              f"{prismd_pids(_serial(serial))}")
+        return False
+    print(f"SAMEPID one prismd, pid {pid}, served both logins")
+    if state.wait_screen(qmp, "the second login's prompt", lambda s: s.prompt_ready()) is None:
+        return False
+    second_job = _session_job(state, qmp, 2)
+    if second_job is None:
+        return False
+    if second_job == first_job:
+        print(f"FAIL: the second login reused job {first_job}")
+        return False
+    print(f"RELOGIN the right password opened a new terminal in a new job, {second_job}")
+    return True
+
+
 def watch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -3137,29 +3180,8 @@ def watch(args: argparse.Namespace) -> int:
 
         first_job = session_jobs(_serial(serial))[0]
         state.send(qmp, prism_session.EXIT)
-        if not state.login(qmp, "LOGOUT"):
+        if not _logged_out(state, qmp, first_job):
             return EXIT_FAIL
-        if state.wait(
-            qmp, f"authd to see job {first_job} end",
-            lambda _q: first_job in jobs_ended(_serial(serial)),
-        ) is None:
-            return EXIT_FAIL
-        print(f"GONE job {first_job} ended with every process in it, and the greeter is back")
-        pid = one_prismd(_serial(serial))
-        if pid is None:
-            print(f"FAIL: prismd did not persist across the logout: ready pids "
-                  f"{prismd_pids(_serial(serial))}")
-            return EXIT_FAIL
-        print(f"SAMEPID one prismd, pid {pid}, served both logins")
-        if state.wait_screen(qmp, "the second login's prompt", lambda s: s.prompt_ready()) is None:
-            return EXIT_FAIL
-        second_job = _session_job(state, qmp, 2)
-        if second_job is None:
-            return EXIT_FAIL
-        if second_job == first_job:
-            print(f"FAIL: the second login reused job {first_job}")
-            return EXIT_FAIL
-        print(f"RELOGIN the right password opened a new terminal in a new job, {second_job}")
 
         print("PASS: make prism boots splash, greeter, a live shell in a prismterm surface, "
               "DOOM launched beside it and back, and back to the greeter")
@@ -4140,6 +4162,52 @@ def tile(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         print("PASS: Alt+Enter and Alt+Shift+Enter split the selected terminal, Alt+V, Down and Alt+Down "
               "moved a border, and a pointer drag moved it back")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
+def _quit_chord(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """CHORD: Alt+Shift+Q with two terminals open, sent to prism-wm once."""
+    start = state.wait(qmp, "prism-wm to tile the login's terminal",
+                       lambda _q: last_shown(_serial(state.serial_path)))
+    if start is None:
+        return False
+    since = len(_serial(state.serial_path))
+    if _chord(state, qmp, SPLIT_STEPS[0], since, [start]) is None:
+        return False
+    since = len(_serial(state.serial_path))
+    state.send(qmp, QUIT_CHORD)
+    if not _wait_line(state, qmp, LOG_OUT_ASKED, since):
+        print(f"FAIL: CHORD Alt+Shift+Q: prism-wm was sent {chords_fired(_serial_since(state, since))}")
+        return False
+    sent = chords_fired(_serial_since(state, since))
+    if sent != [QUIT_ACTION]:
+        print(f"FAIL: CHORD Alt+Shift+Q reached prism-wm as {sent}, not once as {QUIT_ACTION}")
+        return False
+    print("CHORD Alt+Shift+Q with two terminals open: prism-wm asked the session to log out")
+    return True
+
+
+def logout(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        first_job = session_jobs(_serial(state.serial_path))[0]
+        if not _quit_chord(state, qmp) or not _logged_out(state, qmp, first_job):
+            return EXIT_FAIL
+        print("PASS: Alt+Shift+Q ended the login and every program in it, and the greeter logged in again")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -5518,6 +5586,8 @@ def main(argv: list[str]) -> int:
     _live_args(hm)
     ti = sub.add_parser("tile", help="boot QEMU to a prompt, split terminals and move their border by keys and pointer")
     _live_args(ti)
+    lo = sub.add_parser("logout", help="boot QEMU to a prompt, log out with Alt+Shift+Q and log in again")
+    _live_args(lo)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
     vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
@@ -5542,6 +5612,8 @@ def main(argv: list[str]) -> int:
         return linux(args)
     if args.cmd == "tile":
         return tile(args)
+    if args.cmd == "logout":
+        return logout(args)
     if args.cmd == "music":
         return music(args)
     if args.cmd == "home-move":
