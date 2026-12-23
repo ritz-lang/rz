@@ -26,6 +26,7 @@
 import ritzlib.bitset { BitSet }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.int_ops { int_max }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
@@ -39,6 +40,7 @@ import rllvm.abi
 import rllvm.inline_asm
 import rllvm.intrinsics
 import rllvm.lower_fv
+import rllvm.moves { Move, Source, emit_moves }
 import rllvm.parse { Fail, FailKind }
 import rllvm.slots { Fold, Live, Shared, by_start, free_slot, live_ranges }
 import rllvm.spill { RegStay, Resident }
@@ -332,13 +334,22 @@ struct SharedValue
     size: i64
     align: i64
 
+# The scalar value a leaf is read from: the leaf itself, or, with `at`, the
+# pointer it is loaded through at that displacement.
+struct LeafHome
+    vid: i64
+    at: Option<i64>
+
 # What the linear scan reads of a function (FnLower.scan_facts).
 struct ScanFacts
     calls: Vec<i64>         # position -> calls and other fixed forms up to it
     inline_asm: Vec<i64>    # position -> inline asm blocks up to it
     int_ops: Vec<i64>       # position -> %rax/%rdx/%rcx forms up to it
+    def_at: Vec<i64>        # value -> its definition's position, or -1
     def_first: Vec<i64>     # value -> its definition's first operand, or -1
     slot_only: Vec<bool>    # value -> kept in its stack slot
+    hints: Vec<i64>         # value -> the register the ABI brings it in or takes it from, or -1
+    abi_calls: Vec<bool>    # position -> an ABI call (is_abi_call)
 
 pub struct FnLower
     m: @Module
@@ -1195,9 +1206,9 @@ impl FnLower
         match inst.op
             Opcode.Call => return not self.clobbers_int_ops(inst)
             Opcode.Cmpxchg | Opcode.AtomicRmw => return true
-            # A scalar return only moves its one operand into %rax, so that
-            # operand may be read from any register.
-            Opcode.Ret => return not self.returns_in_rax(inst)
+            # A return moves its parts into their registers all at once; only
+            # a float or a vector goes through fixed scratch.
+            Opcode.Ret => return inst.count > 0 and has_float_or_vector(self.m, self.f.ret_ty)
             Opcode.ExtractElement | Opcode.InsertElement | Opcode.ShuffleVector => return true
             Opcode.FNeg | Opcode.FAdd | Opcode.FSub | Opcode.FMul | Opcode.FDiv | Opcode.FCmp | Opcode.FPTrunc | Opcode.FPExt | Opcode.SIToFP | Opcode.UIToFP | Opcode.FPToSI => return true
             Opcode.ICmp =>
@@ -1237,9 +1248,13 @@ impl FnLower
             return false
         self.value(self.operand(inst, 0)).kind == ValueKind.Asm
 
-    # A `ret` of nothing, or of one integer or pointer in %rax.
-    fn returns_in_rax(self: @FnLower, inst: @Inst) -> bool
-        inst.count == 0 or (self.sret == 0 and self.is_gpr(self.f.ret_ty))
+    # A call that the ABI describes: not an intrinsic's row, not inline asm.
+    # It reads its register arguments all at once and writes its result last.
+    fn is_abi_call(self: @FnLower, inst: @Inst) -> bool
+        if inst.op != Opcode.Call or inst.count == 0
+            return false
+        let callee: IrValue = self.value(self.operand(inst, 0))
+        callee.kind != ValueKind.Asm and not is_intrinsic(@callee)
 
     # Per instruction position, prefix counts of the clobbering forms, so
     # "does this range cross one" is one subtraction; per value, its
@@ -1248,9 +1263,11 @@ impl FnLower
         self.cold = self.trap_blocks()
         var facts = ScanFacts {
             calls: vec_new<i64>(), inline_asm: vec_new<i64>(), int_ops: vec_new<i64>(),
-            def_first: vec_new<i64>(), slot_only: vec_new<bool>()
+            def_at: vec_new<i64>(), def_first: vec_new<i64>(), slot_only: vec_new<bool>(), abi_calls: vec_new<bool>(),
+            hints: self.register_hints()
         }
         for v in 0..self.shared.len
+            facts.def_at.push(-1)
             facts.def_first.push(-1)
             facts.slot_only.push(self.stay.barred.contains(v))
         var calls: i64 = 0
@@ -1271,6 +1288,7 @@ impl FnLower
                 if inst.name.len > 0
                     self.note_definition(@&facts, @inst, cold)
                 facts.calls.push(calls)
+                facts.abi_calls.push(self.is_abi_call(@inst))
                 facts.inline_asm.push(inline_asm)
                 facts.int_ops.push(int_ops)
         facts
@@ -1280,11 +1298,71 @@ impl FnLower
     fn note_definition(self: @FnLower, facts: @&ScanFacts, inst: @Inst, cold: bool)
         match self.index.get(sigil_name(inst.name))
             Some(i) =>
+                facts.def_at.set(i, facts.calls.len)
                 if inst.count > 0
                     facts.def_first.set(i, self.operand(inst, 0))
-                if cold or self.clobbers_fixed(inst)
+                if cold or (self.clobbers_fixed(inst) and not self.is_abi_call(inst))
                     facts.slot_only.set(i, true)
             None => pass
+
+    # The register each value would move the least from: the one a parameter
+    # arrives in, the one a call or a return reads it from when that is its
+    # last use, and %rax for a call's result. A last use wins over the rest:
+    # it is the move the value is defined for.
+    fn register_hints(self: @FnLower) -> Vec<i64>
+        var hints = vec_new<i64>()
+        for v in 0..self.shared.len
+            hints.push(-1)
+        let plan: ArgPlan = self.param_plan()
+        for i in 0..plan.parts.len
+            let pt: Part = plan.parts.get(i)
+            let p: Param = self.m.params.get(self.f.first_param + pt.arg)
+            if pt.at == Where.Gpr and self.is_gpr(p.ty)
+                match self.index.get(sigil_name(p.name))
+                    Some(v) => hints.set(v, pt.num)
+                    None => pass
+        var pos: i64 = 0
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if self.is_abi_call(@inst)
+                    match self.index.get(sigil_name(inst.name))
+                        Some(v) => hints.set(v, RAX)
+                        None => pass
+                    let args: ArgPlan = self.call_plan(@inst)
+                    self.hint_last_uses(@&hints, @args.parts, @inst, 1, pos)
+                else if inst.op == Opcode.Ret and inst.count == 1 and self.sret == 0
+                    let rp: RetPlan = plan_ret(self.m, self.f.ret_ty)
+                    self.hint_last_uses(@&hints, @rp.parts, @inst, 0, pos)
+                pos += 1
+        hints
+
+    # Hint each value `inst`, at `pos`, is the last to read at the register
+    # its part goes in. The parts' first argument is operand `first`.
+    fn hint_last_uses(self: @FnLower, hints: @&Vec<i64>, parts: @Vec<Part>, inst: @Inst, first: i64, pos: i64)
+        for i in 0..parts.len
+            let pt: Part = parts.get(i)
+            if pt.at != Where.Gpr
+                continue
+            let vid: i64 = self.operand(inst, first + int_max(pt.arg, 0))
+            match self.leaf_home(vid, self.value(vid).ty, Leaf { ty: pt.ty, offset: pt.offset })
+                Some(h) =>
+                    if h.at.is_some()
+                        continue
+                    match self.gpr_index(h.vid)
+                        Some(v) =>
+                            if self.live.get(v).end == pos
+                                hints.set(v, pt.num)
+                        None => pass
+                None => pass
+
+    # Is `r` one of the registers this function's assignment hands out?
+    fn may_assign(self: @FnLower, r: i64) -> bool
+        for i in 0..self.alloc_count
+            if alloc_reg(i) == r
+                return true
+        false
 
     # How many operands read each shared value. A loop-carried word is read
     # again each trip; a round's temp is read once. The scan keeps the word.
@@ -1307,18 +1385,13 @@ impl FnLower
     # a branch and the basic blocks after it in the same register, and block
     # boundaries need no spills. Values a fixed-register instruction reaches
     # (clobbers_fixed) and folded constants stay in their slots. A parameter
-    # is live from position -1: the prologue writes its slot, then loads the
-    # register it is given (load_params). A trap block's calls clobber no
+    # is live from position -1: the prologue moves it to the register it is
+    # given, or writes its slot. A trap block's calls clobber no
     # value outside it (trap_blocks); the values it defines, and those a
     # dry run evicted (`stay`), stay in their slots.
     fn assign_registers(self: @&FnLower)
         self.uses = self.count_uses()
         let facts: ScanFacts = self.scan_facts()
-        let bcount: Vec<i64> = facts.calls
-        let all_count: Vec<i64> = facts.inline_asm
-        let int_ops_count: Vec<i64> = facts.int_ops
-        let def_first: Vec<i64> = facts.def_first
-        let slot_only: Vec<bool> = facts.slot_only
         var assigned = vec_new<i64>()
         for v in 0..self.shared.len
             assigned.push(-1)
@@ -1335,21 +1408,27 @@ impl FnLower
                 continue
             if not self.is_gpr(self.shared.get(v).ty)
                 continue
-            if self.is_konst(v) or slot_only.get(v)
+            if self.is_konst(v) or facts.slot_only.get(v)
                 continue
-            if self.crosses_clobber(@range, @all_count)
+            if self.crosses_clobber(@range, @facts.inline_asm)
                 continue
-            let call: bool = self.crosses_clobber(@range, @bcount)
-            let int_ops: bool = self.crosses_clobber(@range, @int_ops_count)
+            let call: bool = self.crosses_clobber(@self.across_calls(v, @facts), @facts.calls)
+            let int_ops: bool = self.crosses_clobber(@range, @facts.int_ops)
             for i in 0..self.alloc_count
                 let r: i64 = alloc_reg(i)
                 if act_v.get(r) >= 0 and act_end.get(r) < range.start
                     act_v.set(r, -1)
                     act_end.set(r, -1)
+            let hint: i64 = facts.hints.get(v)
+            if hint >= 0 and self.may_assign(hint) and act_v.get(hint) < 0 and takes(hint, int_ops, call)
+                assigned.set(v, hint)
+                act_v.set(hint, v)
+                act_end.set(hint, range.end)
+                continue
             # In place: the instruction reads its first operand before it
             # writes its result, so a result may take that operand's register
             # when the operand's last use is this very definition.
-            let fvid: i64 = def_first.get(v)
+            let fvid: i64 = facts.def_first.get(v)
             if fvid >= 0
                 match self.gpr_index(fvid)
                     Some(fi) =>
@@ -1428,6 +1507,18 @@ impl FnLower
         for r in 0..16
             cur_v.push(-1)
         self.cur_v = cur_v
+
+    # `v`'s range less an ABI call at either end: a value the call defines is
+    # written after it, and one it reads last is moved before it. A range may
+    # also start at a call it is only live into, in a block laid out ahead of
+    # its definition; that one crosses the call.
+    fn across_calls(self: @FnLower, v: i64, facts: @ScanFacts) -> Live
+        var range: Live = self.live.get(v)
+        if range.start >= 0 and facts.def_at.get(v) == range.start and facts.abi_calls.get(range.start)
+            range.start += 1
+        if 0 <= range.end < facts.abi_calls.len and facts.abi_calls.get(range.end)
+            range.end -= 1
+        range
 
     # Does a value live at a fixed-register instruction (its definition
     # included)? Then it cannot be in a caller-saved register.
@@ -1675,6 +1766,9 @@ impl FnLower
                     # address, so it keeps its own slot.
                     if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and self.flat_int_agg(v.ty)
                         continue
+                    # So does a return in registers.
+                    if inst.op == Opcode.Ret and self.sret == 0 and self.flat_int_agg(v.ty)
+                        continue
                     field_reads = false
             if reads > 0
                 if not field_reads
@@ -1845,6 +1939,62 @@ impl FnLower
                     g.op2("mov", OpSize.Byte, n, d)?
                 Ok(())
             _ => Err(fail_unsupported(g.line, "this aggregate constant"))
+
+    # The scalar value leaf `l` of value `vid` (type `ty`) is read from: the
+    # leaf itself, or the pointer of the load folded into it. None: the leaf
+    # is a slot's or a constant's.
+    fn leaf_home(self: @FnLower, vid: i64, ty: i64, l: Leaf) -> Option<LeafHome>
+        let v: IrValue = self.value(vid)
+        if v.kind != ValueKind.Local
+            return None
+        let name: StrView = sigil_name(v.text)
+        if not is_aggregate(self.m, ty)
+            return match self.agg_alias.get(name)
+                Some(fv) => if fv < 0 then None else self.leaf_home(fv, ty, l)
+                None => Some(LeafHome { vid: vid, at: None })
+        match self.folded.get(name)
+            Some(f) => return Some(LeafHome { vid: f.ptr, at: Some(f.offset + l.offset) })
+            None => pass
+        if not self.is_folded_agg(name)
+            return None
+        for j in 0..member_count(self.m, ty)
+            let e: Member = member(self.m, ty, j)
+            if e.offset <= l.offset and l.offset < e.offset + type_size(self.m, e.ty)
+                return match self.field_of_name(name, j)
+                    Some(fv) => if fv < 0 then None else self.leaf_home(fv, e.ty, Leaf { ty: l.ty, offset: l.offset - e.offset })
+                    None => None
+        None
+
+    # The register part `pt` of value `vid` is read from or through, if any.
+    fn part_source(self: @FnLower, vid: i64, pt: @Part) -> Option<Source>
+        match self.leaf_home(vid, self.value(vid).ty, Leaf { ty: pt.ty, offset: pt.offset })
+            Some(h) =>
+                match self.source_reg(h.vid)
+                    Some(reg) => Some(Source { reg: reg, at: h.at })
+                    None => None
+            None => None
+
+    # The parts that go in general registers, all read before any is written:
+    # the ones a register holds as one parallel move through `temp`, then the
+    # slots, constants and addresses. `values` is each argument's value; a
+    # return has one.
+    fn load_parts(self: @FnLower, g: @&Gen, parts: @Vec<Part>, values: @Vec<i64>, temp: i64) -> Result<(), Fail>
+        var moves = vec_new<Move>()
+        var rest = vec_new<Part>()
+        for i in 0..parts.len
+            let pt: Part = parts.get(i)
+            if pt.at != Where.Gpr
+                continue
+            let vid: i64 = values.get(int_max(pt.arg, 0))
+            match self.part_source(vid, @pt)
+                Some(from) => moves.push(Move { from: from, to: pt.num, bytes: pt.size })
+                None => rest.push(pt)
+        emit_moves(g, moves, temp)?
+        for i in 0..rest.len
+            let pt: Part = rest.get(i)
+            let vid: i64 = values.get(int_max(pt.arg, 0))
+            self.load_leaf(g, pt.num, vid, self.value(vid).ty, Leaf { ty: pt.ty, offset: pt.offset })?
+        Ok(())
 
     # Leaf `l` of value `vid` (type `ty`) into register `r`, zero-extended.
     fn load_leaf(self: @FnLower, g: @&Gen, r: i64, vid: i64, ty: i64, l: Leaf) -> Result<(), Fail>
@@ -2153,50 +2303,17 @@ impl FnLower
         self.move_parallel(g, @dsts, @srcs)
 
     # Each `dsts[i]` takes the value `srcs[i]` names, all read before any is
-    # written. Register sources move first, each once its destination is no
-    # other move's source, and a cycle goes round through %r11, which the
-    # assignment never hands out. Slot and constant sources load last.
+    # written: the register sources as one parallel move through %r11, which
+    # the assignment never hands out, then the slots and constants.
     fn move_parallel(self: @FnLower, g: @&Gen, dsts: @Vec<i64>, srcs: @Vec<i64>) -> Result<(), Fail>
-        var from = vec_new<i64>()          # the source register, when in_reg
-        var in_reg = vec_new<bool>()
-        var done = vec_new<bool>()
+        var moves = vec_new<Move>()
         for i in 0..dsts.len
             match self.source_reg(srcs.get(i))
-                Some(r) =>
-                    from.push(r)
-                    in_reg.push(true)
-                    done.push(r == dsts.get(i))
-                None =>
-                    from.push(0)
-                    in_reg.push(false)
-                    done.push(false)
-        loop
-            var moved: bool = false
-            var pending: bool = false
-            for i in 0..dsts.len
-                if done.get(i) or not in_reg.get(i)
-                    continue
-                pending = true
-                var blocked: bool = false
-                for j in 0..dsts.len
-                    if j != i and not done.get(j) and in_reg.get(j) and from.get(j) == dsts.get(i)
-                        blocked = true
-                if not blocked
-                    g.op2("mov", OpSize.Quad, r64(from.get(i)), r64(dsts.get(i)))?
-                    done.set(i, true)
-                    moved = true
-            if not pending
-                break
-            if not moved
-                # Every pending move's destination is another's source: a
-                # cycle. Park one source in %r11 and read it from there.
-                for i in 0..dsts.len
-                    if not done.get(i) and in_reg.get(i)
-                        g.op2("mov", OpSize.Quad, r64(from.get(i)), r64(R11))?
-                        from.set(i, R11)
-                        break
+                Some(r) => moves.push(Move.copy(r, dsts.get(i), 8))
+                None => pass
+        emit_moves(g, moves, R11)?
         for i in 0..dsts.len
-            if not done.get(i) and not in_reg.get(i)
+            if self.source_reg(srcs.get(i)).is_none()
                 self.load_scalar(g, dsts.get(i), srcs.get(i))?
         Ok(())
 
@@ -2294,15 +2411,15 @@ impl FnLower
             g.address(R11, "__stack_chk_guard", 0)?
             g.load(R11, R11, 0, 8)?
             g.store(R11, RBP, 0 - self.guard, 8)?
-        var first: i64 = 0
         if self.sret != 0
             g.store(self.hidden_return_reg(self.win64), RBP, 0 - self.sret, 8)?
-            first = 1
-        let specs: Vec<ArgSpec> = self.param_specs()
-        let plan: ArgPlan = if self.win64 then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
+        let plan: ArgPlan = self.param_plan()
+        var moves = vec_new<Move>()
         for i in 0..plan.parts.len
             let pt: Part = plan.parts.get(i)
             let p: Param = self.m.params.get(self.f.first_param + pt.arg)
+            if self.is_unread(p)
+                continue
             let s: ValueSlot = match self.slot_of(p.name)
                 Some(s) => s
                 None => continue
@@ -2313,6 +2430,13 @@ impl FnLower
                 if self.is_i1(pt.ty)
                     let one: Operand = g.imm(1)
                     g.op2("and", OpSize.Long, one, r32(pt.num))?
+                match self.assigned_of(p.name)
+                    Some(r) =>
+                        moves.push(Move.copy(pt.num, r, pt.size))
+                        # lower_ret reads an sret pointer back from its slot.
+                        if p.attr != ParamAttr.Sret
+                            continue
+                    None => pass
                 g.store(pt.num, RBP, disp, pt.size)?
             else if pt.at == Where.Xmm
                 store_xmm(g, @pt, RBP, disp)?
@@ -2328,13 +2452,23 @@ impl FnLower
                 g.store(R11, RBP, disp, 1)?
             else
                 g.copy(RBP, disp, RBP, from, pt.size)?
-        self.load_params(g)
+        emit_moves(g, moves, R11)?
+        self.load_stack_params(g, @plan)
 
-    # Each parameter the assignment gave a register, from the slot the
+    # A parameter nothing in the body reads: no store, no move.
+    fn is_unread(self: @FnLower, p: Param) -> bool
+        match self.index.get(sigil_name(p.name))
+            Some(i) => self.live.get(i).end < 0 and p.attr != ParamAttr.Sret
+            None => false
+
+    # Each stack argument the assignment gave a register, from the slot the
     # prologue just wrote it to.
-    fn load_params(self: @FnLower, g: @&Gen) -> Result<(), Fail>
-        for i in 0..self.f.nparams
-            let p: Param = self.m.params.get(self.f.first_param + i)
+    fn load_stack_params(self: @FnLower, g: @&Gen, plan: @ArgPlan) -> Result<(), Fail>
+        for i in 0..plan.parts.len
+            let pt: Part = plan.parts.get(i)
+            if pt.at != Where.Stack
+                continue
+            let p: Param = self.m.params.get(self.f.first_param + pt.arg)
             match self.assigned_of(p.name)
                 Some(r) =>
                     match self.slot_of(p.name)
@@ -2451,11 +2585,11 @@ impl FnLower
                 load_x87(g, @pt, RBP, home + pt.offset)?
         for i in 0..rp.parts.len
             let pt: Part = rp.parts.get(i)
-            if pt.at == Where.Gpr
-                self.load_leaf(g, pt.num, vid, ty, Leaf { ty: pt.ty, offset: pt.offset })?
-            else if pt.at == Where.Xmm
+            if pt.at == Where.Xmm
                 load_xmm(g, @pt, RBP, home + pt.offset)?
-        Ok(())
+        var values = vec_new<i64>()
+        values.push(vid)
+        self.load_parts(g, @rp.parts, @values, R11)
 
     fn lower_br(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         if inst.count == 1
@@ -3605,6 +3739,26 @@ impl FnLower
             Some(what) => Err(Fail { kind: FailKind.Unsupported, line: self.f.line, what: string_from(what) })
             None => Ok(())
 
+    fn arg_specs(self: @FnLower, inst: @Inst) -> Vec<ArgSpec>
+        var specs = vec_new<ArgSpec>()
+        for k in 1..inst.count
+            let a: IrValue = self.value(self.operand(inst, k))
+            let bt: i64 = if a.attr == ParamAttr.Byval then a.attr_ty else -1
+            specs.push(ArgSpec { ty: a.ty, byval_ty: bt, align: a.attr_align })
+        specs
+
+    # Where each argument element of the ABI call `inst` goes.
+    fn call_plan(self: @FnLower, inst: @Inst) -> ArgPlan
+        let specs: Vec<ArgSpec> = self.arg_specs(inst)
+        let first: i64 = if plan_ret(self.m, self.call_return_type(inst)).demoted then 1 else 0
+        if self.call_is_win64(inst) then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
+
+    # Where each parameter element of this function arrives.
+    fn param_plan(self: @FnLower) -> ArgPlan
+        let specs: Vec<ArgSpec> = self.param_specs()
+        let first: i64 = if self.sret != 0 then 1 else 0
+        if self.win64 then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
+
     fn lower_call(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         let cvid: i64 = self.operand(inst, 0)
         let callee: IrValue = self.value(cvid)
@@ -3621,12 +3775,7 @@ impl FnLower
         let ret_ty: i64 = self.call_return_type(inst)
         self.check_wide_call(inst, callee, ret_ty)?
         let rp: RetPlan = plan_ret(self.m, ret_ty)
-        var specs = vec_new<ArgSpec>()
-        for k in 1..inst.count
-            let a: IrValue = self.value(self.operand(inst, k))
-            let bt: i64 = if a.attr == ParamAttr.Byval then a.attr_ty else -1
-            specs.push(ArgSpec { ty: a.ty, byval_ty: bt, align: a.attr_align })
-        let first: i64 = if rp.demoted then 1 else 0
+        let specs: Vec<ArgSpec> = self.arg_specs(inst)
         let win64: bool = self.call_is_win64(inst)
         # Win64 lowers a call as variadic only when its own type says so, as
         # LLVM does: ritz1's `declare T @f(...)` called as `call T @f(args)`
@@ -3636,7 +3785,7 @@ impl FnLower
             match win64_unsupported(self.m, @specs, ret_ty)
                 Some(what) => return Err(Fail { kind: FailKind.Unsupported, line: inst.line, what: string_from(what) })
                 None => pass
-        let plan: ArgPlan = if win64 then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
+        let plan: ArgPlan = self.call_plan(inst)
         # Each argument's bytes, for the elements that move through memory.
         var homes = vec_new<i64>()
         var used: i64 = 0
@@ -3668,22 +3817,28 @@ impl FnLower
                 continue
             let vid: i64 = self.operand(inst, pt.arg + 1)
             if pt.byval
-                self.load_scalar(g, RAX, vid)?
-                g.copy(RSP, pt.num, RAX, 0, pt.size)?
+                self.load_scalar(g, R10, vid)?
+                g.copy(RSP, pt.num, R10, 0, pt.size)?
             else if pt.cls == Class.Int
                 self.load_leaf(g, R11, vid, specs.get(pt.arg).ty, Leaf { ty: pt.ty, offset: pt.offset })?
                 g.store(R11, RSP, pt.num, 8)?
             else
                 g.copy(RSP, pt.num, RBP, homes.get(pt.arg) + pt.offset, pt.size)?
+        # An indirect callee is read before the arguments overwrite the
+        # register it may be in.
+        let direct: bool = callee.kind == ValueKind.Global
+        if not direct
+            self.load_scalar(g, R11, cvid)?
+        var values = vec_new<i64>()
+        for k in 1..inst.count
+            values.push(self.operand(inst, k))
+        self.load_parts(g, @plan.parts, @values, R10)?
         if rp.demoted
             let d: Operand = g.mem(RBP, dest)
             g.op2("lea", OpSize.Quad, d, r64(self.hidden_return_reg(win64)))?
         for i in 0..plan.parts.len
             let pt: Part = plan.parts.get(i)
-            let vid: i64 = self.operand(inst, pt.arg + 1)
-            if pt.at == Where.Gpr
-                self.load_leaf(g, pt.num, vid, specs.get(pt.arg).ty, Leaf { ty: pt.ty, offset: pt.offset })?
-            else if pt.at == Where.Xmm
+            if pt.at == Where.Xmm
                 load_xmm(g, @pt, RBP, homes.get(pt.arg) + pt.offset)?
                 if win64 and variadic
                     # A variadic Win64 callee reads a float from the GPR of
@@ -3694,10 +3849,9 @@ impl FnLower
                 g.op2("xor", OpSize.Long, r32(RAX), r32(RAX))?
             else
                 g.constant(RAX, plan.xmm, 32)?
-        if callee.kind == ValueKind.Global
+        if direct
             g.call(symbol_of(callee.text))?
         else
-            self.load_scalar(g, R11, cvid)?
             g.op1("call", OpSize.Unsized, Operand.Indirect(gpr(R11, OpSize.Quad)))?
         # %rsp below the frame is %rbp - frame, whatever the call did to
         # align it, or the latest run-time alloca's floor when there is one.
@@ -3717,12 +3871,18 @@ impl FnLower
                 pop_x87(g, @pt, RBP, dest + pt.offset)?
         if not named
             return Ok(())
+        let held: Option<i64> = self.result_assign(inst)
         for i in 0..rp.parts.len
             let pt: Part = rp.parts.get(i)
             if pt.at == Where.Gpr
                 if self.is_i1(pt.ty)
                     let one: Operand = g.imm(1)
                     g.op2("and", OpSize.Long, one, r32(pt.num))?
+                match held
+                    Some(r) =>
+                        g.move_zext(pt.num, r, pt.size)?
+                        continue
+                    None => pass
                 g.store(pt.num, RBP, dest + pt.offset, pt.size)?
             else if pt.at == Where.Xmm
                 store_xmm(g, @pt, RBP, dest + pt.offset)?

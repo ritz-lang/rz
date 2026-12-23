@@ -12,6 +12,13 @@ pub struct Bounds
     lo: i64
     hi: i64
 
+# A phi with two arms: a constant start, and itself plus a constant step
+# made in block `from`.
+struct Counter
+    start: i64
+    step: i64
+    from: i64
+
 # A phi that starts at a constant and steps up by a constant, with the step
 # reached only while a signed compare against the phi still holds. The
 # overflow test of `i - k` on that phi is false for every k the lower bound
@@ -20,36 +27,32 @@ pub struct Bounds
 pub fn rising_range(m: @Module, f: @Function, phi: @Inst, bits: i64) -> Option<Bounds>
     if phi.count != 4 or phi.name.len == 0 or bits <= 1
         return None
-    let self_name: StrView = sigil_name(phi.name)
-    var start: i64 = 0
-    var step: i64 = 0
-    var step_block: i64 = -1
-    var saw_start: bool = false
-    var saw_step: bool = false
-    for arm in 0..2
-        let val: i64 = operand(m, phi, arm * 2)
-        let pred: i64 = block_by_label(m, f, m.values.get(operand(m, phi, arm * 2 + 1)).text)
-        if pred < 0
-            return None
-        match int_of(m, val)
-            Some(n) =>
-                if saw_start
-                    return None
-                start = canon(n, bits)
-                saw_start = true
-            None =>
-                match rising_step(m, f, self_name, val, pred, bits)
-                    Some(found) =>
-                        if saw_step
-                            return None
-                        step = found
-                        step_block = pred
-                        saw_step = true
-                    None => return None
-    if not saw_start or not saw_step
+    match counter_of(m, f, phi, bits)
+        Some(c) =>
+            match step_guard(m, f, sigil_name(phi.name), c.from)
+                Some(cmp) => guarded_bounds(m, @c, @cmp, bits)
+                None => None
+        None => None
+
+fn counter_of(m: @Module, f: @Function, phi: @Inst, bits: i64) -> Option<Counter>
+    # The constant arm is one of the two; the other must be the step.
+    let start_arm: i64 = if int_of(m, operand(m, phi, 0)).is_some() then 0 else 1
+    let step_arm: i64 = 1 - start_arm
+    let start: i64 = match int_of(m, operand(m, phi, start_arm * 2))
+        Some(n) => canon(n, bits)
+        None => return None
+    let from: i64 = block_by_label(m, f, m.values.get(operand(m, phi, step_arm * 2 + 1)).text)
+    if from < 0
         return None
-    let header: i64 = def_block(m, f, self_name)
-    if header < 0 or step_block == header
+    match rising_step(m, f, sigil_name(phi.name), operand(m, phi, step_arm * 2), from, bits)
+        Some(step) => Some(Counter { start: start, step: step, from: from })
+        None => None
+
+# The compare `counter < end` or `counter <= end` that ends the counter's
+# own block and whose true edge is the only way to the step in `from`.
+fn step_guard(m: @Module, f: @Function, counter: StrView, from: i64) -> Option<Inst>
+    let header: i64 = def_block(m, f, counter)
+    if header < 0 or from == header
         return None
     let head: Block = m.blocks.get(f.first_block + header)
     if head.count == 0
@@ -65,30 +68,24 @@ pub fn rising_range(m: @Module, f: @Function, phi: @Inst, bits: i64) -> Option<B
         return None
     if not cmp.pred.eq("slt") and not cmp.pred.eq("sle")
         return None
-    if not local_bare(m, operand(m, @cmp, 0)).eq(self_name)
+    if not local_bare(m, operand(m, @cmp, 0)).eq(counter)
         return None
     let yes: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 1)).text)
     let no: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 2)).text)
-    if yes < 0 or yes == no or not pred_is_only(m, f, yes, header)
+    if yes < 0 or yes == no or not pred_is_only(m, f, yes, header) or not dominates(m, f, yes, from)
         return None
-    if not dominates(m, f, yes, step_block)
-        return None
-    let top: i64 = loc_smax(bits)
-    var hi: i64 = top
+    Some(cmp)
+
+# The bounds `cmp` puts on `c`. Against an end that is not a constant, a
+# step of one still cannot pass the type's largest value.
+fn guarded_bounds(m: @Module, c: @Counter, cmp: @Inst, bits: i64) -> Option<Bounds>
     let exclusive: bool = cmp.pred.eq("slt")
-    match int_of(m, operand(m, @cmp, 1))
-        Some(n) =>
-            let end: i64 = canon(n, bits)
-            match rising_hi(start, end, step, bits, exclusive)
-                Some(bound) => hi = bound
-                None => return None
-        None =>
-            if not exclusive or step != 1
-                return None
-            hi = top
-    if start > hi
-        return None
-    Some(Bounds { lo: start, hi: hi })
+    let hi: Option<i64> = match int_of(m, operand(m, cmp, 1))
+        Some(n) => rising_hi(c.start, canon(n, bits), c.step, bits, exclusive)
+        None => if exclusive and c.step == 1 then Some(loc_smax(bits)) else None
+    match hi
+        Some(top) => if c.start > top then None else Some(Bounds { lo: c.start, hi: top })
+        None => None
 
 # The positive step added to `self_name`, when `val` is that add and it
 # lives in `pred`. The step is canon'd into `bits`.

@@ -12,6 +12,7 @@ stack operands.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -591,3 +592,261 @@ entry:
     work = objdump(obj, "work")
     loaded = [line for line in work.splitlines() if "mov " in line and "$0x" in line]
     assert loaded == [], work
+
+
+def frame_operands(code: str) -> list[str]:
+    """The lines of `code` that read or write the frame."""
+    return [line for line in code.splitlines() if "(%rbp)" in line]
+
+
+def same_as_clang(rllvm_bin, tmp_path, stem: str, text: str) -> Path:
+    """Build `text` with rllvm and clang, check both print the same, return rllvm's object."""
+    obj, status, out = build(rllvm_bin, tmp_path, stem, text, ["-c", "-O2"])
+    _, want_status, want_out = build("clang", tmp_path, stem, text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+    return obj
+
+
+def test_a_parameter_goes_straight_to_its_register(rllvm_bin, tmp_path):
+    """A leaf function's parameters stay in registers from the first
+    instruction: none is written to the frame to be read back. The narrow
+    ones arrive with rubbish above their width."""
+    text = HEAD + PRINTF + """
+define i64 @work(i64 %a, i64 %b, i32 %c, i8 %d, i1 %e, i16 %f) noinline {
+entry:
+  %c1 = zext i32 %c to i64
+  %d1 = zext i8 %d to i64
+  %e1 = zext i1 %e to i64
+  %f1 = zext i16 %f to i64
+  %s1 = sub i64 %b, %a
+  %s2 = add i64 %s1, %c1
+  %s3 = xor i64 %s2, %d1
+  %s4 = add i64 %s3, %e1
+  %s5 = sub i64 %s4, %f1
+  ret i64 %s5
+}
+@fn = global ptr @work
+define i32 @main() {
+entry:
+  %f = load volatile ptr, ptr @fn
+  %r = call i64 %f(i64 3, i64 10, i64 -4294967289, i64 -1280, i64 254, i64 -65531)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    obj = same_as_clang(rllvm_bin, tmp_path, "params", text)
+    work = objdump(obj, "work")
+    assert frame_operands(work) == [], work
+
+
+def test_a_call_result_and_its_arguments_stay_in_registers(rllvm_bin, tmp_path):
+    """A call's result is used from the register it is given, and a value
+    whose last use is a call's argument moves straight to the argument
+    register."""
+    text = HEAD + PRINTF + """
+define i64 @leaf(i64 %a, i64 %b) noinline {
+entry:
+  %r = mul i64 %a, %b
+  ret i64 %r
+}
+define i64 @work(i64 %a, i64 %b) noinline {
+entry:
+  %x = add i64 %a, 5
+  %y = xor i64 %b, 9
+  %r = call i64 @leaf(i64 %x, i64 %y)
+  %s = add i64 %r, 1
+  %t = call i64 @leaf(i64 %s, i64 %r)
+  %u = sub i64 %t, 7
+  ret i64 %u
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(i64 3, i64 10)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    obj = same_as_clang(rllvm_bin, tmp_path, "results", text)
+    work = objdump(obj, "work")
+    assert frame_operands(work) == [], work
+
+
+# Every permutation shape an argument list can ask for: a swap, a rotation of
+# all six, one register read twice while its own is overwritten, and a
+# rotation beside a constant and an address.
+SHUFFLE = HEAD + PRINTF + """
+@seen = global i64 0
+define void @show(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  %a1 = mul i64 %a, 100000
+  %b1 = mul i64 %b, 10000
+  %c1 = mul i64 %c, 1000
+  %d1 = mul i64 %d, 100
+  %e1 = mul i64 %e, 10
+  %s1 = add i64 %a1, %b1
+  %s2 = add i64 %s1, %c1
+  %s3 = add i64 %s2, %d1
+  %s4 = add i64 %s3, %e1
+  %s5 = add i64 %s4, %f
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %s5)
+  ret void
+}
+define void @swap(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  call void @show(i64 %b, i64 %a, i64 %c, i64 %d, i64 %f, i64 %e)
+  ret void
+}
+define void @rotate(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  call void @show(i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %a)
+  ret void
+}
+define void @twice(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  call void @show(i64 %b, i64 %a, i64 %a, i64 %b, i64 %c, i64 %c)
+  ret void
+}
+define void @beside(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  call void @show(i64 7, i64 %c, i64 %b, i64 8, i64 %d, i64 %e)
+  ret void
+}
+define void @through(ptr %fn, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  call void %fn(i64 %f, i64 %e, i64 %d, i64 %c, i64 %b, i64 9)
+  ret void
+}
+define {{ i64, i64 }} @pair(i64 %a, i64 %b, i64 %c) noinline {{
+entry:
+  %x = insertvalue {{ i64, i64 }} undef, i64 %c, 0
+  %y = insertvalue {{ i64, i64 }} %x, i64 %a, 1
+  ret {{ i64, i64 }} %y
+}}
+define void @unpack(ptr %p, i64 %b, i64 %c) noinline {{
+entry:
+  %q = getelementptr i8, ptr %p, i64 16
+  %x = load {{ i64, i64 }}, ptr %q
+  %y = load {{ i64, i64 }}, ptr %p
+  call void @take({{ i64, i64 }} %x, {{ i64, i64 }} %y, i64 %c, i64 %b)
+  ret void
+}}
+define void @take({{ i64, i64 }} %x, {{ i64, i64 }} %y, i64 %e, i64 %f) noinline {{
+entry:
+  %a = extractvalue {{ i64, i64 }} %x, 0
+  %b = extractvalue {{ i64, i64 }} %x, 1
+  %c = extractvalue {{ i64, i64 }} %y, 0
+  %d = extractvalue {{ i64, i64 }} %y, 1
+  call void @show(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f)
+  ret void
+}}
+define {{ i64, i64 }} @fetch(ptr %p) noinline {{
+entry:
+  %x = load {{ i64, i64 }}, ptr %p
+  ret {{ i64, i64 }} %x
+}}
+@four = global [4 x i64] [i64 4, i64 5, i64 6, i64 7]
+define i32 @main() {
+entry:
+  call void @unpack(ptr @four, i64 2, i64 3)
+  %z = call {{ i64, i64 }} @fetch(ptr @four)
+  call void @take({{ i64, i64 }} %z, {{ i64, i64 }} %z, i64 0, i64 0)
+  call void @swap(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  call void @rotate(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  call void @twice(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  call void @beside(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  call void @through(ptr @show, i64 2, i64 3, i64 4, i64 5, i64 6)
+  %p = call {{ i64, i64 }} @pair(i64 1, i64 2, i64 3)
+  %p0 = extractvalue {{ i64, i64 }} %p, 0
+  %p1 = extractvalue {{ i64, i64 }} %p, 1
+  call void @show(i64 %p0, i64 %p1, i64 0, i64 0, i64 0, i64 0)
+  ret i32 0
+}
+""".replace("{{", "{").replace("}}", "}")
+
+
+def test_arguments_move_as_if_all_at_once(rllvm_bin, tmp_path):
+    """No argument is written over one still to be read, nor over the pointer
+    a struct argument is still to be loaded through."""
+    obj = same_as_clang(rllvm_bin, tmp_path, "shuffle", SHUFFLE)
+    for fn in ("swap", "rotate", "twice", "beside", "through", "pair", "unpack", "fetch"):
+        code = objdump(obj, fn)
+        assert frame_operands(code) == [], code
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_a_value_live_into_a_call_ahead_of_its_definition(rllvm_bin, tmp_path, level):
+    """`use` is laid out before the block that defines %v, so %v's range
+    starts at the call `use` opens with. It is live across that call, not
+    defined by it. `leaf` clears every register it may."""
+    text = HEAD + PRINTF + """
+@noted = global i64 0
+define i64 @leaf(i64 %a) noinline {
+entry:
+  %s = xor i64 %a, 1
+  call void asm sideeffect "xorl %ecx, %ecx", "~{rcx}"()
+  call void asm sideeffect "xorl %edx, %edx", "~{rdx}"()
+  call void asm sideeffect "xorl %esi, %esi", "~{rsi}"()
+  call void asm sideeffect "xorl %edi, %edi", "~{rdi}"()
+  call void asm sideeffect "xorl %r8d, %r8d", "~{r8}"()
+  call void asm sideeffect "xorl %r9d, %r9d", "~{r9}"()
+  ret i64 %s
+}
+define i64 @work(i64 %n) noinline {
+entry:
+  br label %def
+use:
+  %c = call i64 @leaf(i64 7)
+  %r = add i64 %c, %v
+  ret i64 %r
+def:
+  %v = mul i64 %n, 11
+  %odd = trunc i64 %n to i1
+  br i1 %odd, label %note, label %use
+note:
+  store i64 %n, ptr @noted
+  br label %use
+}
+define i32 @main() {
+entry:
+  %a = call i64 @work(i64 4)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  %b = call i64 @work(i64 5)
+  %q2 = call i32 (ptr, ...) @printf(ptr @fmt, i64 %b)
+  ret i32 0
+}
+"""
+    _, status, out = build(rllvm_bin, tmp_path, "ahead", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "ahead", text, ["-c", level])
+    assert (status, out) == (want_status, want_out)
+
+
+def test_a_value_is_computed_where_the_abi_wants_it(rllvm_bin, tmp_path):
+    """Parameters passed on in the same places, a result computed for an
+    argument and a result returned as it came need no register copy."""
+    text = HEAD + PRINTF + """
+define i64 @leaf(i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  %r = mul i64 %a, %b
+  %s = add i64 %r, %c
+  ret i64 %s
+}
+define i64 @work(i64 %a, i64 %b, ptr %p) noinline {
+entry:
+  %c = load i64, ptr %p
+  %r = call i64 @leaf(i64 %a, i64 %b, i64 %c)
+  %s = add i64 %r, 7
+  ret i64 %s
+}
+define i32 @main() {
+entry:
+  %p = alloca i64
+  store i64 21, ptr %p
+  %r = call i64 @work(i64 3, i64 10, ptr %p)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    work = objdump(same_as_clang(rllvm_bin, tmp_path, "placed", text), "work")
+    copies = [line for line in work.splitlines()
+              if re.search(r"mov +%r\w+,%r\w+$", line) and "%rbp" not in line]
+    assert copies == [], work
