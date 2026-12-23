@@ -50,7 +50,7 @@ import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
     Sent, NtpFallback, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
     RX_FLUSHES, TX_KICK_BATCH, RX_REPOST_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
-    STREAM_NOTIFY, tcp_hold_map,
+    STREAM_NOTIFY, tcp_hold_map, HOLD_SCAN_BUDGET,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
     ICMPV6_ERROR_RATE, ICMPV6_ERROR_WINDOW_MS, PMTU_AGE_MS, IPV6_MIN_MTU,
 }
@@ -4292,6 +4292,70 @@ fn test_a_hold_on_an_unknown_stream_changes_no_event() -> i32
     assert app_hold(10, st.handle + 1, APP_HOLD_KEEP), "a stream nobody has"
     at(svc, now).service()
     assert delivered_from(svc, now, 0, 2 * FIN_SEG), "the stream's own events stand"
+    0
+
+# As many APP_HOLDs of `handle` as the request ring takes.
+fn hold_flood(handle: u32, where: u16) -> u64
+    var n: u64 = 0
+    while n < APP_REQ_DEPTH and app_hold((n as u32) + 100, handle, where)
+        n += 1
+    n
+
+# True when netd has taken every request the app published.
+fn requests_taken() -> bool
+    match g_req.used()
+        Ok(used) => used == 0
+        Err(_) => false
+
+# A flood of holds on a handle nobody has, behind a full unread ring: each
+# one would read the whole ring, so a pass reads only its budget's worth
+# and leaves the rest of the flood for the passes after it.
+[[test]]
+fn test_a_hold_flood_on_an_unknown_stream_reads_one_budget_per_pass() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, FIN_SEGS)
+    assert hold_flood(st.handle + 1, APP_HOLD_KEEP) >= APP_REQ_DEPTH - 1, "the request ring is full"
+    let before = svc.hold_reads
+    at(svc, now).service()
+    let reads = svc.hold_reads - before
+    assert reads <= HOLD_SCAN_BUDGET + APP_DEPTH, "one pass reads its budget and one request's ring"
+    assert not requests_taken(), "the rest of the flood waits"
+    var passes: i64 = 0
+    while not requests_taken() and passes < (APP_REQ_DEPTH as i64)
+        at(svc, now).service()
+        passes += 1
+    assert requests_taken(), "the flood is served, a budget per pass"
+    assert delivered_from(svc, now, 0, FIN_TOTAL), "the stream's own events stand"
+    0
+
+# A stream already kept has no unread event left to take back: the holds
+# after the first cost nothing, and one pass takes them all.
+[[test]]
+fn test_repeated_keeps_read_the_ring_once() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, FIN_SEGS)
+    assert hold_flood(st.handle, APP_HOLD_KEEP) >= APP_REQ_DEPTH - 1, "the request ring is full"
+    let before = svc.hold_reads
+    at(svc, now).service()
+    let reads = svc.hold_reads - before
+    assert reads <= 3 * APP_DEPTH, "the first keep's posted records and ring, once"
+    assert requests_taken(), "one pass takes every keep"
+    assert first_past_void() == 0, "the full ring is void"
+    assert app_hold(11, st.handle, APP_HOLD_DELIVER), "asked again"
+    at(svc, now).service()
+    assert delivered_from(svc, now, 0, FIN_TOTAL), "the ring's bytes, then the hold's, then the end"
     0
 
 # A burst wakes the app on the first posted frame and every STREAM_NOTIFY
