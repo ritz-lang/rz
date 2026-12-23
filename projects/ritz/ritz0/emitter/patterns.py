@@ -53,6 +53,25 @@ def _arms_join(incoming: list) -> bool:
             and (v.type.width == 1) == (first.width == 1))
         for v, _ in incoming)
 
+def _type_null_arms(incoming: list) -> list:
+    """A match's `null` arms retyped to the pointer type the other arms yield.
+
+    A bare `null` is emitted as a `*u8`, but it fits any pointer
+    (LANGUAGE_SPEC §3.2). Unchanged when the other arms are not all one
+    pointer type, or when every arm is `null`.
+    """
+    def is_null(val) -> bool:
+        return (isinstance(val, ir.Constant) and val.constant is None
+                and isinstance(val.type, ir.PointerType))
+
+    slots = [v.type for v, _ in incoming if not is_null(v)]
+    if not slots or not isinstance(slots[0], ir.PointerType) or any(
+            t != slots[0] for t in slots):
+        return incoming
+    return [(ir.Constant(slots[0], None) if is_null(v) else v, block)
+            for v, block in incoming]
+
+
 class PatternEmitter:
     """Pattern and match emission for `LLVMEmitter`; mixed in with its bases."""
 
@@ -1389,7 +1408,7 @@ class PatternEmitter:
             # and silently evaluated to 0 (test_match_mixed_type_arms.py).
             # Reading a NoValue raises MatchHasNoValue, located at this match
             # (it was a raw `'_Undefined' ... no attribute 'type'`).
-            incoming = self._unify_tuple_arms(incoming)  #
+            incoming = _type_null_arms(self._unify_tuple_arms(incoming))
             if incoming and not _arms_join(incoming):
                 return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:
@@ -1696,7 +1715,7 @@ class PatternEmitter:
             # phi would put an integer constant into an enum-typed phi —
             # invalid IR (angelo font.ritz ensure_cmap).
             # All-integer mixes are fine: they widen below / convert.
-            incoming = self._unify_tuple_arms(incoming)  #
+            incoming = _type_null_arms(self._unify_tuple_arms(incoming))
             if incoming and not _arms_join(incoming):
                 return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:

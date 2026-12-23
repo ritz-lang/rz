@@ -335,6 +335,10 @@ CASES = {
         "struct Box<T>\n    p: *T\n\npub fn box_get<T>(b: @Box<T>) -> T\n    *b.p\n",
         [("free-fn-method", "box_get")],
     ),
+    "free-fn-method miss: a type parameter a method could not have": (
+        "struct Arena\n    n: i64\n\npub fn arena_make<T>(a: @&Arena, v: T) -> bool\n    true\n",
+        [],
+    ),
     "free-fn-method miss: constructor": (
         "struct Counter\n    n: i64\n\npub fn counter_new() -> Counter\n    Counter { n: 0 }\n",
         [],

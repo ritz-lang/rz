@@ -4168,6 +4168,7 @@ def test_value_cycle_refused(request, tmp_path, compiler):
 # ---------------------------------------------------------------------------
 
 VEC_PRELUDE = """\
+import ritzlib.bump
 import ritzlib.memory
 import ritzlib.gvec
 import ritzlib.string
@@ -4175,18 +4176,19 @@ import ritzlib.option
 
 # An Arena behind a counting Allocator. ctx points at one of these.
 struct CountingArena
-    arena: Arena
+    arena: BumpArena
     allocs: i64
     frees: i64
     live_bytes: i64
 
 fn counting_alloc(ctx: *u8, len: i64) -> *u8
     let c: *CountingArena = ctx as *CountingArena
-    let p: *u8 = c.arena.alloc(len)
-    if p != null
-        c.allocs += 1
-        c.live_bytes += len
-    return p
+    match arena_slice<u8>(@&c.arena, len)
+        Some(block) =>
+            c.allocs += 1
+            c.live_bytes += len
+            block.ptr
+        None => null
 
 fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
     let c: *CountingArena = ctx as *CountingArena
@@ -4195,7 +4197,10 @@ fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
     return 0
 
 fn counting_new(c: *CountingArena, size: i64) -> Allocator
-    c.arena = arena_new(size)
+    match arena_new(size)
+        Some(arena) =>
+            c.arena = arena
+        None => pass      # a zeroed arena refuses every block
     c.allocs = 0
     c.frees = 0
     c.live_bytes = 0

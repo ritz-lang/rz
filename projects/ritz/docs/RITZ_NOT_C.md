@@ -78,7 +78,8 @@ fn has_config() -> bool                             # 9: not an i32 0/1
 Rows 7-8: an owning type frees itself; anything else is a `defer`.
 
 ```ritz
-import ritzlib.memory
+import ritzlib.bump
+import ritzlib.option { Option }
 import ritzlib.string
 
 fn greeting_len() -> i64                    # 7: not malloc + strcpy + free
@@ -86,10 +87,10 @@ fn greeting_len() -> i64                    # 7: not malloc + strcpy + free
     s.push_str(", world")
     s.len()                                 # freed once, at the end of the fn
 
-fn scratch(size: i64, fail: bool) -> i64    # 8: not goto cleanup
-    var arena = arena_new(size)
+fn scratch(size: i64, fail: bool) -> Option<i64>    # 8: not goto cleanup
+    var arena = arena_new(size)?
     defer arena.destroy()
     if fail
-        return 0
-    arena.used()
+        return None
+    Some(arena.used())
 ```

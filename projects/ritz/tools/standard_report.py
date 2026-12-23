@@ -72,7 +72,9 @@ fns are never counted.
                    receiver, whose integer is an argument).
   free-fn-method   a public module-level fn whose first parameter's type,
                    with references, pointers and generics stripped, is a
-                   struct or enum declared in the same file.
+                   struct or enum declared in the same file. A fn with a type
+                   parameter that type doesn't name (``make<T>(a: @&BumpArena,
+                   v: T)``) can't be a method, and isn't counted.
   raw-receiver     a ``pub`` method of an inherent impl whose ``self`` is a
                    raw pointer (``self: *T``, ``self: **T``).
   ptr-return       an API fn whose return type is, or wraps, a raw ``*T``
@@ -596,7 +598,8 @@ def _fn_sites(fn: Fn, types: set[str]) -> list[tuple[str, int, str]]:
             out.append(("raw-receiver", fn.line, f"self: {ty}"))
     if fn.in_impl is None and fn.public and fn.params:
         name, ty = fn.params[0]
-        if name != "self" and base_type(ty) in types:
+        own_generics = [g for g in fn.generics if not re.search(rf"\b{g}\b", ty)]
+        if name != "self" and base_type(ty) in types and not own_generics:
             out.append(("free-fn-method", fn.line, f"{name}: {ty}"))
     owner = fn.in_impl is not None or base_type(fn.ret) in types or (
         fn.params and base_type(fn.params[0][1]) in types)
