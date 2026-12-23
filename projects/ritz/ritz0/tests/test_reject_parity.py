@@ -224,10 +224,13 @@ CORPUS["eof/no_trailing_newline"] = Row(
 # A const array element that does not fold is refused at the
 # element, in the input's own file (ritz1 printed `<input>:<const line>:1`).
 # The programs are test_ritz1_const_array_fold's; ritz0's positions.
-for _name, _at in (("CALL", (4, 20)), ("UNKNOWN", (1, 23)), ("FILL", (1, 20))):
+for _name, _at, _elem, _why in (
+        ("CALL", (4, 20), 0, "a call is not a constant"),
+        ("UNKNOWN", (1, 23), 1, "Unknown constant 'NOPE' in constant expression"),
+        ("FILL", (1, 20), 0, "Unknown constant 'NOPE' in constant expression")):
     CORPUS[f"const_array/{_name.lower()}"] = Row(
         program=getattr(ARRAY_FOLD, f"UNFOLDABLE_{_name}"),
-        message="is not a constant integer expression",
+        message=f"const 'T': element {_elem} is not a constant integer expression ({_why})",
         at=_at,
     )
 

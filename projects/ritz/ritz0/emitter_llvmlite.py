@@ -2989,26 +2989,27 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 ty = self._ritz_type_to_llvm(item.type)
                 self._define_const(item.name, ritz_type=item.type)
                 self._literal_into_slot(item.type, item.value)
+                is_float = isinstance(ty, (ir.FloatType, ir.DoubleType))
                 if isinstance(item.value, rast.IntLit):
                     if ty == self.i1:
                         raise EmitError(bool_rules.value_into_bool(bool_rules.INTEGER),
                                         item.value.span)
                     self._define_const(item.name, (item.value.value, ty))
-                elif isinstance(item.value, rast.FloatLit):
+                elif is_float and isinstance(item.value, rast.FloatLit):
                     self._define_const(item.name, (item.value.value, ty))
-                elif (isinstance(item.value, rast.UnaryOp) and item.value.op == '-'
+                elif (is_float and isinstance(item.value, rast.UnaryOp) and item.value.op == '-'
                         and isinstance(item.value.operand, rast.FloatLit)):
                     self._define_const(item.name, (-item.value.operand.value, ty))
                 elif isinstance(item.value, (rast.ArrayLit, rast.ArrayFill)):
                     self._pending_const_data[item.name] = item
-                elif isinstance(item.value, rast.CStringLit):
+                elif isinstance(item.value, rast.CStringLit) and ty == self.i8.as_pointer():
                     gvar = ir.GlobalVariable(self.module, ty, name=item.name)
                     gvar.global_constant = True
                     gvar.linkage = "internal"
                     gvar.initializer = self._const_str_ptr(item.value.value)
                     self.globals[item.name] = (gvar, ty)
                     self.ritz_types[item.name] = item.type
-                elif isinstance(item.value, rast.StringLit):
+                elif isinstance(item.value, rast.StringLit) and not is_float:
                     # String constant - emit as global StrView
                     self._emit_const_strview(item.name, item.value.value)
                 elif isinstance(item.value, rast.Ident) and self._names_strview(item.type):

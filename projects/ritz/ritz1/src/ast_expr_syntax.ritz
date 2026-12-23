@@ -6,6 +6,7 @@
 import ast
 import types
 import diag          # every located error's prefix
+import const_fault    # why a constant expression has no value
 import tokens_gen
 import lexer
 import struct_variants   # every struct, and gated-out fns
@@ -15,6 +16,8 @@ import ritzlib.memory
 import ritzlib.io
 import ritzlib.str
 import ritzlib.cstr
+import ritzlib.option
+import ritzlib.result
 import ritzlib.strview    # strview_eq (was the local buf_eq)
 import ritzlib.string     # the chain joins: a String in the parser arena
 import ritzlib.fmt.digits { FMT_DEC_MAX }
@@ -398,79 +401,69 @@ pub fn const_resolve(consts: *ConstEntry, c: *ConstEntry) -> bool
         Pending => c.fold_state = ConstFold.Active
     if c.value_expr != null
         match const_fold_int(const_names_in(consts, c.def_file), c.value_expr, 1)
-            Some(v) =>
+            Ok(v) =>
                 c.value = const_wrap_to_type(c.const_type, v)
                 c.fold_state = ConstFold.Done
                 return true
-            None => pass
+            Err(_) => pass   # const_fold_check folds it again to say why
     c.fold_state = ConstFold.Bad
     false
 
 # The value of the integer const `name` among `names` (const_in_scope).
 # With resolve == 0 (parse time) only an
 # already-folded const counts; with resolve == 1 (emit time, every module
-# merged) a PENDING one is resolved first.  None when the name is no
+# merged) a PENDING one is resolved first.  UnknownName when the name is no
 # folded integer const.
-fn const_fold_ident(names: ConstNames, name_sv: StrView, resolve: i32) -> Option<i64>
+fn const_fold_ident(names: ConstNames, name_sv: StrView, resolve: i32) -> Result<i64, ConstFault>
     let c: *ConstEntry = const_in_scope(names, name_sv)
     if c == null
-        return None
+        return Err(ConstFault.UnknownName(name_sv))
     if c.fold_state == ConstFold.Pending and resolve == 1
         const_resolve(names.list, c)
     # A float/struct const's `value` is not its value.
     if c.fold_state != ConstFold.Done or not is_int_const_type(c.const_type)
-        return None
-    Some(c.value)
+        return Err(ConstFault.UnknownName(name_sv))
+    Ok(c.value)
 
 # The value of a constant integer expression: int / char / bool literals,
 # unary - ~ !, `as` casts to an integer type (the value is kept; the const's
 # own type governs its use), binary arithmetic, bitwise, shift, comparison
-# and logical operators, and references to integer consts in `names`.  None
-# if `e` is not such an expression (a call, an unknown name, division by
-# zero, an out-of-range shift, ...).
-pub fn const_fold_int(names: ConstNames, e: *Expr, resolve: i32) -> Option<i64>
+# and logical operators, and references to integer consts in `names`.  Else
+# the first thing, left to right, that keeps `e` from having one.
+pub fn const_fold_int(names: ConstNames, e: *Expr, resolve: i32) -> Result<i64, ConstFault>
     if e == null
-        return None
+        return Err(ConstFault.NotFoldable(ExprKind.Unset))
     match e.kind
-        ExprKind.IntLit | ExprKind.CharLit =>
-            return Some(e.int_val)
-        ExprKind.Ident =>
-            return const_fold_ident(names, e.ident, resolve)
+        ExprKind.IntLit | ExprKind.CharLit => Ok(e.int_val)
+        ExprKind.Ident => const_fold_ident(names, e.ident, resolve)
         ExprKind.Cast =>
             # A cast to a float makes the expression a float one (const_fold_f64).
             if e.type_kind == TypeKind.F32 or e.type_kind == TypeKind.F64
-                return None
-            return const_fold_int(names, e.left, resolve)
+                return Err(ConstFault.CastToFloat)
+            const_fold_int(names, e.left, resolve)
         ExprKind.Unary =>
             let x: i64 = const_fold_int(names, e.operand, resolve)?
             # The i64 holds u64 values too (0x8000000000000000 is i64::MIN), so
             # negation is two's complement and wraps by design (LARB R63).
             match e.op
-                OpKind.Neg =>
-                    return Some(0 -% x)
-                OpKind.BitNot =>
-                    return Some(0 -% x -% 1)
-                OpKind.Not =>
-                    if x == 0
-                        return Some(1)
-                    return Some(0)
-                _ => pass
-            return None
+                OpKind.Neg => Ok(0 -% x)
+                OpKind.BitNot => Ok(0 -% x -% 1)
+                OpKind.Not => Ok(if x == 0 then 1 else 0)
+                _ => Err(ConstFault.IntOperator(op_spelling(e.op)))
         ExprKind.Binary =>
             let a: i64 = const_fold_int(names, e.left, resolve)?
             let b: i64 = const_fold_int(names, e.right, resolve)?
             # The i64 `a` has lost whether it was a u64.
             if e.op == OpKind.Shr and b >= 0 and b <= 63 and const_expr_is_u64(names, e.left)
-                return Some(((a as u64) >> (b as u64)) as i64)
+                return Ok(((a as u64) >> (b as u64)) as i64)
             # So are `/`, `%` and the ordering compares over a u64.
             if const_fold_unsigned_op(e.op)
                 if const_expr_is_u64(names, e.left) or const_expr_is_u64(names, e.right)
                     return const_fold_unsigned(e.op, a as u64, b as u64)
             if const_fold_traps(names, e, a, b)
-                return None   # LARB R63: const_overflow_site names it
-            return const_fold_binary(e.op, a, b)
-        _ => pass
-    None
+                return Err(ConstFault.Overflow(e))
+            const_fold_binary(e.op, a, b)
+        _ => Err(ConstFault.NotFoldable(e.kind))
 
 # =============================================================================
 # Integer overflow (LARB R63)
@@ -479,20 +472,6 @@ pub fn const_fold_int(names: ConstNames, e: *Expr, resolve: i32) -> Option<i64>
 # `/` and `%` of the minimum by -1; `+%`, `-%` and `*%` wrap.  A run can only
 # stop, so a constant expression has no value there: "overflow in a constant
 # expression is a compile error" (ritz0's ConstEvaluator._wrap_if_requested).
-
-# `+`, `-`, `*`, `/` or `%`, as the source spells it.
-pub fn arith_op_cstr(op: OpKind) -> StrView
-    match op
-        OpKind.Add =>
-            return "+"
-        OpKind.Sub =>
-            return "-"
-        OpKind.Mul =>
-            return "*"
-        OpKind.Div =>
-            return "/"
-        _ => pass
-    "%"
 
 # 1 when `a op b` (`+`, `-` or `*`) leaves the `bits`-wide type, signed or
 # (uns == 1) unsigned.  `a` and `b` are values of that type held in an i64: a
@@ -549,41 +528,22 @@ fn const_fold_traps(names: ConstNames, e: *Expr, a: i64, b: i64) -> bool
         _ => pass
     false
 
-# The operation in constant expression `e` whose overflow keeps it from
-# folding (const_fold_traps), innermost first; null if there is none.
+# The operation whose overflow keeps constant expression `e` from folding, or
+# null when `e` folds or stops at another fault.
 pub fn const_overflow_site(names: ConstNames, e: *Expr, resolve: i32) -> *Expr
-    if e == null
-        return null
-    match e.kind
-        ExprKind.Unary =>
-            return const_overflow_site(names, e.operand, resolve)
-        ExprKind.Cast =>
-            return const_overflow_site(names, e.left, resolve)
-        ExprKind.Binary => pass
-        _ =>
-            return null
-    let inner: *Expr = const_overflow_site(names, e.left, resolve)
-    if inner != null
-        return inner
-    let inner_r: *Expr = const_overflow_site(names, e.right, resolve)
-    if inner_r != null
-        return inner_r
-    let a: i64 = match const_fold_int(names, e.left, resolve)
-        Some(v) => v
-        None => return null
-    let b: i64 = match const_fold_int(names, e.right, resolve)
-        Some(v) => v
-        None => return null
-    if const_fold_traps(names, e, a, b)
-        return e
-    null
+    match const_fold_int(names, e, resolve)
+        Ok(_) => return null
+        Err(fault) =>
+            match fault
+                Overflow(site) => return site
+                _ => return null
 
 # `<file>:<line>:<col>: error: integer overflow in `+` in constant
 # expression`, ritz0's ConstEvalError text, at the operation.
 pub fn const_overflow_report(ctx: @&ParseCtx, file: StrView, site: *Expr)
     diag_error_at(ctx, file, diag_span(site.span.line, site.span.col))
     eprints("integer overflow in `")
-    eprints(arith_op_cstr(site.op))
+    eprints(op_spelling(site.op))
     eprints("` in constant expression\n")
 
 # Is constant expression `e` a u64?  The rule of int_operand_shape in
@@ -620,66 +580,36 @@ fn const_fold_unsigned_op(op: OpKind) -> bool
     false
 
 # `op` (one const_fold_unsigned_op accepts) on two u64 operands, as the i64
-# holding its bit pattern; None for a division by zero.
-pub fn const_fold_unsigned(op: OpKind, a: u64, b: u64) -> Option<i64>
-    var r: u64 = 0
+# holding its bit pattern.
+pub fn const_fold_unsigned(op: OpKind, a: u64, b: u64) -> Result<i64, ConstFault>
     match op
-        OpKind.Div | OpKind.Mod =>
-            if b == 0
-                return None
-            if op == OpKind.Div
-                r = a / b
-            else
-                r = a % b
-        OpKind.Lt =>
-            if a < b
-                r = 1
-        OpKind.Le =>
-            if a <= b
-                r = 1
-        OpKind.Gt =>
-            if a > b
-                r = 1
-        _ =>
-            if a >= b
-                r = 1
-    Some(r as i64)
+        OpKind.Div => if b == 0 then Err(ConstFault.ZeroDivisor) else Ok((a / b) as i64)
+        OpKind.Mod => if b == 0 then Err(ConstFault.ZeroModulus) else Ok((a % b) as i64)
+        OpKind.Lt => Ok(if a < b then 1 else 0)
+        OpKind.Le => Ok(if a <= b then 1 else 0)
+        OpKind.Gt => Ok(if a > b then 1 else 0)
+        OpKind.Ge => Ok(if a >= b then 1 else 0)
+        _ => Err(ConstFault.IntOperator(op_spelling(op)))
 
 # Folding wraps: a plain `+ - *` that would wrap, and signed MIN / -1, were
 # refused before here (const_fold_traps, LARB R63), so what reaches this is
-# `+%` and its kin, or a value that fits.  None for a division by zero, a
-# shift out of 0..63, or an operator that is not a binary one.
-pub fn const_fold_binary(op: OpKind, a: i64, b: i64) -> Option<i64>
+# `+%` and its kin, or a value that fits.
+pub fn const_fold_binary(op: OpKind, a: i64, b: i64) -> Result<i64, ConstFault>
     match op
-        OpKind.Add =>
-            return Some(a +% b)
-        OpKind.Sub =>
-            return Some(a -% b)
-        OpKind.Mul =>
-            return Some(a *% b)
-        OpKind.Div | OpKind.Mod =>
-            if b == 0
-                return None
-            if op == OpKind.Div
-                return Some(a / b)
-            return Some(a % b)
-        OpKind.BitAnd =>
-            return Some(a & b)
-        OpKind.BitOr =>
-            return Some(a | b)
-        OpKind.BitXor =>
-            return Some(a ^ b)
-        OpKind.Shl | OpKind.Shr =>
-            if b < 0 or b > 63
-                return None
-            if op == OpKind.Shl
-                return Some(a << b)
-            return Some(a >> b)
-        _ => pass
-    let t: i32 = const_fold_compare(op, a, b).unwrap_or(-1)
-    if t < 0
-        return None
-    Some(t as i64)
+        OpKind.Add => Ok(a +% b)
+        OpKind.Sub => Ok(a -% b)
+        OpKind.Mul => Ok(a *% b)
+        OpKind.Div => if b == 0 then Err(ConstFault.ZeroDivisor) else Ok(a / b)
+        OpKind.Mod => if b == 0 then Err(ConstFault.ZeroModulus) else Ok(a % b)
+        OpKind.BitAnd => Ok(a & b)
+        OpKind.BitOr => Ok(a | b)
+        OpKind.BitXor => Ok(a ^ b)
+        OpKind.Shl => if b < 0 or b > 63 then Err(ConstFault.ShiftCount) else Ok(a << b)
+        OpKind.Shr => if b < 0 or b > 63 then Err(ConstFault.ShiftCount) else Ok(a >> b)
+        _ =>
+            match const_fold_compare(op, a, b)
+                Some(t) => Ok(t as i64)
+                None => Err(ConstFault.IntOperator(op_spelling(op)))
 
 # Some(1) / Some(0) for a comparison or logical operator, None if `op`
 # is neither.
@@ -1119,12 +1049,12 @@ pub fn type_array_expr(p: @&Parser, len_expr: *Expr, line: i32, col: i32, elem: 
 # const the first pass merged).  0 after reporting one that is out of range
 # or no constant, at (line, col).
 fn array_len_fold(p: @&Parser, len_expr: *Expr, line: i32, col: i32) -> i64
-    var folded: Option<i64> = const_fold_int(const_names_first(p.module.constants), len_expr, 0)
+    var folded: Option<i64> = const_fold_int(const_names_first(p.module.constants), len_expr, 0).ok()
     match folded
         Some(_) => pass
         None =>
             if p.ctx.array_len_seed != null
-                folded = const_fold_int(const_names_first(p.ctx.array_len_seed), len_expr, 1)
+                folded = const_fold_int(const_names_first(p.ctx.array_len_seed), len_expr, 1).ok()
     var v: i64 = 0
     match folded
         Some(n) =>
