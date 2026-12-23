@@ -53,9 +53,17 @@ vouches that the subsystems you changed pass **in full** on that commit.
    is in the script's header) and runs each in full. Its last line is your
    quote: `smoke <sha12> [<targets>] EXIT=0`. Only `EXIT=0` passes: else
    fix, re-squash, re-run. It refuses a dirty tree; EXIT=99 means HEAD
-   moved. A run longer than 10 minutes: start it with the Bash tool's
-   `run_in_background`, output to a log, and wait on it in foreground slices
-   under 10 minutes until it exits. Stopping a run (TaskStop) leaves its
+   moved. Only a few runs work at once on a host (`RZ_SMOKE_SLOTS`, default a
+   tenth of its cores): the rest print `WAIT smoke slot (k of N busy)` once a
+   minute until one is free. The wait can be long, and the Bash tool stops
+   what it started after 2 hours, wait included, so start the run detached:
+   ```bash
+   setsid -f bash -c 'bash .claude/skills/rz-iterate/smoke-plan.sh run; echo "run exited $?"' > "$TMPDIR/smoke.log" 2>&1
+   timeout 570 bash -c 'until grep -q "^run exited" "$TMPDIR/smoke.log"; do sleep 5; done'; tail -3 "$TMPDIR/smoke.log"
+   ```
+   Repeat the second line (Bash tool timeout 600000) until it shows `run
+   exited`; the quote is the line above it. A waiting run is not stuck: don't
+   restart it, and don't edit the tree under it. Stopping a run leaves its
    builds running; `run` refuses to start in that tree until they exit, so
    don't rebase or re-run under them: wait, or kill the PIDs `fuser -v` on
    the lock names. Failures in packages outside

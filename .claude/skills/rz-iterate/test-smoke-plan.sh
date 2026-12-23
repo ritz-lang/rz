@@ -446,6 +446,8 @@ echo "$1" >> "$RZ_TEST_RAN"
 EOF
 chmod +x "$T/runner"
 export RZ_SMOKE_RUNNER="$T/runner" RZ_TEST_RAN="$T/ran"
+# Never the host's own slots: this file runs inside a smoke run that holds one.
+export RZ_SMOKE_SLOT_DIR="$T/slots"; mkdir "$T/slots"
 h12="$(git rev-parse --short=12 HEAD)"
 : > "$T/ran"; out="$(bash "$SP" run 2>/dev/null)"; rc=$?
 eq "$rc" 0 "run exits 0 when every target passes"
@@ -498,6 +500,79 @@ while kill -0 "$orphan" 2>/dev/null; do sleep 0.1; done
 : > "$T/ran"; out="$(bash "$SP" run 2>/dev/null)"; rc=$?
 eq "$rc" 0 "run proceeds once they have exited"
 unset RZ_SMOKE_RUNNER RZ_TEST_ORPHAN
+
+# 3b. The host-wide smoke slot, shared by every tree on the host.
+R2="$T/repo2"; git clone -q "$R" "$R2"
+export RZ_SMOKE_POLL=0.1
+# until_true <command>: polls it for up to 20 s; its status is the verdict.
+until_true() { local _; for _ in $(seq 200); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+# The holder's `smoke` target runs until $T/go exists.
+cat > "$T/holder" <<'EOF'
+#!/usr/bin/env bash
+echo "$RZ_TEST_NAME $1" >> "$RZ_TEST_RAN"
+[[ "$1" != smoke ]] || until [[ -e "$RZ_TEST_GO" ]]; do sleep 0.1; done
+EOF
+chmod +x "$T/holder"
+export RZ_SMOKE_RUNNER="$T/holder" RZ_TEST_GO="$T/go"
+
+: > "$T/ran"; rm -f "$T/go"
+RZ_TEST_NAME=a RZ_SMOKE_SLOTS=1 bash "$SP" run >"$T/a.out" 2>"$T/a.err" & a=$!
+until_true 'grep -q "^a smoke$" "$T/ran"' || bad "the first run starts"
+(cd "$R2" && RZ_TEST_NAME=b RZ_SMOKE_SLOTS=1 exec bash "$SP" run) >"$T/b.out" 2>"$T/b.err" & b=$!
+until_true 'grep -q "WAIT" "$T/b.err"'
+has "$(cat "$T/b.err")" "^WAIT smoke slot \(1 of 1 busy\)$" "with one slot, a second tree's run says it waits"
+sleep 1
+eq "$(grep -c '^b ' "$T/ran")" 0 "and runs no target while it waits"
+eq "$(grep -c WAIT "$T/b.err")" 1 "and says so once a minute, not once a poll"
+touch "$T/go"; wait "$a"; eq "$?" 0 "the first run passes"
+wait "$b"; eq "$?" 0 "the second runs once the slot is free, and passes"
+eq "$(cut -d' ' -f1 "$T/ran" | uniq | paste -sd' ')" "a b" "their targets do not interleave"
+has "$(tail -1 "$T/b.out")" "^smoke $h12 \[.*\] EXIT=0$" "the waiter's last line is still its quote"
+
+# A killed run frees its slot, even while a target it started lives on.
+: > "$T/ran"; rm -f "$T/go"
+RZ_TEST_NAME=a RZ_SMOKE_SLOTS=1 bash "$SP" run >/dev/null 2>&1 & a=$!
+until_true 'grep -q "^a smoke$" "$T/ran"' || bad "the run to kill starts"
+kill -9 "$a"; wait "$a" 2>/dev/null
+(cd "$R2" && RZ_TEST_NAME=b RZ_SMOKE_SLOTS=1 exec bash "$SP" run) >/dev/null 2>"$T/b.err" & b=$!
+until_true 'grep -q "^b smoke$" "$T/ran"' && ok "a killed run frees its slot" || bad "a killed run frees its slot"
+touch "$T/go"; wait "$b"
+until_true 'flock -n "$R/.git/smoke-plan.lock" true' || bad "the killed run's target exits"
+
+# A killed waiter leaves nothing holding its tree.
+exec 7>>"$RZ_SMOKE_SLOT_DIR/slot-0"; flock -n 7 || bad "slot 0 is free again"
+RZ_SMOKE_SLOTS=1 RZ_SMOKE_POLL=30 bash "$SP" run >/dev/null 2>"$T/a.err" 7>&- & a=$!
+until_true 'grep -q WAIT "$T/a.err"'
+kill -9 "$a"; wait "$a" 2>/dev/null
+flock -n "$R/.git/smoke-plan.lock" true && ok "a killed waiter frees its tree" || bad "a killed waiter frees its tree"
+
+# What a waiter quotes is what it runs: edits made while it waited are refused.
+: > "$T/ran"
+RZ_TEST_NAME=a RZ_SMOKE_SLOTS=1 bash "$SP" run >"$T/a.out" 2>"$T/a.err" 7>&- & a=$!
+until_true 'grep -q WAIT "$T/a.err"'
+echo dirty >> docs/c.md; exec 7>&-; wait "$a"; rc=$?
+[[ $rc -ne 0 && ! -s "$T/ran" ]] && has "$(cat "$T/a.err")" "uncommitted changes" "a tree dirtied during the wait is refused" \
+    || bad "a tree dirtied during the wait is refused (rc=$rc)"
+git checkout -q -- docs/c.md
+
+# Unset, the count is a tenth of the cores, rounded, and at least one.
+mkdir -p "$T/bin"; printf '#!/bin/sh\necho "$RZ_TEST_NPROC"\n' > "$T/bin/nproc"; chmod +x "$T/bin/nproc"
+for c in 48:5 12:1 4:1; do
+    n="${c#*:}"; held=()
+    for ((i = 0; i < n; i++)); do exec {fd}>>"$RZ_SMOKE_SLOT_DIR/slot-$i"; flock -n "$fd"; held+=("$fd"); done
+    (exec 7>&-; for fd in "${held[@]}"; do exec {fd}>&-; done
+     RZ_TEST_NPROC="${c%:*}" PATH="$T/bin:$PATH" exec env -u RZ_SMOKE_SLOTS bash "$SP" run) >/dev/null 2>"$T/a.err" & a=$!
+    until_true 'grep -q "WAIT\|EXIT" "$T/a.err"'
+    has "$(cat "$T/a.err")" "^WAIT smoke slot \($n of $n busy\)$" "RZ_SMOKE_SLOTS unset on ${c%:*} cores: $n slot(s)"
+    # The last slot alone is enough to start.
+    fd="${held[-1]}"; exec {fd}>&-; wait "$a"; eq "$?" 0 "and any one of them free starts the run"
+    for fd in "${held[@]:0:n-1}"; do exec {fd}>&-; done
+done
+for v in 0 two; do
+    out="$(RZ_SMOKE_SLOTS=$v bash "$SP" run 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] && has "$out" "RZ_SMOKE_SLOTS must be a whole number" "RZ_SMOKE_SLOTS=$v is refused" || bad "RZ_SMOKE_SLOTS=$v is refused (rc=$rc)"
+done
+unset RZ_SMOKE_RUNNER RZ_SMOKE_POLL RZ_TEST_GO
 
 # 4. check: rz's REAP check of the quote.
 full="$(git rev-parse HEAD)"
