@@ -12,18 +12,19 @@
 # Each port is a type parameter; Ritz has no generic methods, so these steps
 # are free functions.
 
+import ritzlib.ipc { Watch }
 import ritzlib.keyflags { KeyTransition }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms }
 
 import input.key_event { KeyBytes, encode_key, key_bytes }
 import input.keyboard { ScrollKey, scroll_key }
 import term.control { ControlPort, RelayError }
 import term.display {
-    Buffer, ClipKey, DisplayPort, DisplayEvent, KeyInput,
+    Buffer, ClipKey, DisplayPort, DisplayEvent, KeyInput, WatchPort,
 }
 import protocol.control { GpuAnswer }
 import term.font { Face, ScreenFaces, px_for }
@@ -38,8 +39,11 @@ import types.rect { Rect, Size }
 # One read from the shell's terminal; a burst is several up to DRAIN_BUDGET.
 const READ_CHUNK: i64 = 4096
 const DRAIN_BUDGET: i64 = 65536
-# The pause between turns once the pty and the display are both idle.
-const IDLE_MS: i64 = 10
+# The longest park with everything watched: nothing is due, so any will do.
+const PARK_MAX_MS: i64 = 60000
+# The longest park while something no wait reports is due: room in the pty
+# for text still to type, or the exit of a program that closed it.
+const UNSEEN_PARK_MS: i64 = 10
 # The smallest grid a Configure may ask for, in cells.
 const MIN_COLS: i64 = 1
 const MIN_ROWS: i64 = 1
@@ -138,6 +142,12 @@ impl TermApp
     # Whether the shell has exited and been reaped.
     pub fn exited(self: @&TermApp) -> bool
         self.terminal.exited()
+
+    # Add what the program does next to `watch`: its output, or its end. False
+    # when the terminal waits for something that wakes nothing, so the caller
+    # must look again soon. A closed pty is readable for ever and is left out.
+    pub fn watch(self: @TermApp, watch: @&Watch) -> bool
+        if self.terminal.ended() then self.is_held() else self.terminal.watch(watch)
 
     # Reap the shell and release its pty; call it once the shell has exited.
     pub fn close(self: @&TermApp)
@@ -411,11 +421,19 @@ pub fn step<D: DisplayPort>(app: @&TermApp, display: @&D) -> bool
         changed = true
     changed
 
+# Park until the program, the display or the session has something for the
+# terminal.
+fn park<D: WatchPort, C: ControlPort>(app: @TermApp, display: @&D, control: @&C)
+    var watch: Watch = Watch.new()
+    let all: bool = app.watch(@&watch)
+    control.watch(@&watch)
+    display.wait_with(@&watch, duration_ms(if all then PARK_MAX_MS else UNSEEN_PARK_MS))
+
 # Run the terminal until Close, or until the shell exits and nothing of its
 # output is held, relaying the program's session-control requests to
 # `control`, then release the pty. The caller has already created the
 # surface at `size`.
-pub fn run<D: DisplayPort, C: ControlPort>(app: @&TermApp, display: @&D, control: @&C)
+pub fn run<D: DisplayPort + WatchPort, C: ControlPort>(app: @&TermApp, display: @&D, control: @&C)
     display.set_title("prismterm")
     let size: Size = display.size()
     app.configure(size.width, size.height)
@@ -423,8 +441,8 @@ pub fn run<D: DisplayPort, C: ControlPort>(app: @&TermApp, display: @&D, control
         var changed: bool = step(app, display)
         if relay(app, control) > 0
             changed = true
-        if not changed
-            sleep_ms(IDLE_MS)
+        if app.running and not changed
+            park(app, display, control)
     # A shell still running when the server closed the surface would make
     # close wait for it forever, so stop that one instead of reaping it.
     if app.terminal.exited()

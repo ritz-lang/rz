@@ -47,7 +47,7 @@ before the first round. That is `scanline_fill_antialiased`
 (`angelo/src/raster/fill.ritz`), `push_levels`, `Ring.covers`,
 `Diagonals.covers` and the rest of `angelo/src/raster` and `cell_art`, called
 from `rasterize_into`: a fixed cost of about 100 samples under KVM, 13-21% of
-a 4 s mode and most of `key`, which sleeps between keys. It is listed below
+a 4 s mode and most of `key`, which parks between keys. It is listed below
 as "start-up" and is not a per-frame cost.
 
 Two profiler defects hid most of the steady state before these numbers were
@@ -63,14 +63,16 @@ named, but its source line is its instantiating module's, not the generic's.
 `profile_term.sh`, one VM at a time on a shared 48-core host. KVM is the
 range of three passes at load 19-26; a fourth pass at load 36 ran up to 2x
 slower (`cat` 1.91 s, `v2scroll` 212 ms) and is left out. TCG is one pass
-and moves with the host's load.
+and moves with the host's load. The `key` row is one later pass at load 45:
+`key` parks on the pty for the echo, as prismterm's loop does, so it has no
+polling interval in it.
 
 | Mode | KVM | TCG |
 |---|---|---|
 | `cat` 1 MiB | 0.92-0.99 s (1.0-1.1 MiB/s) | 2.75 s |
 | `ls` 1 MiB | 1.17-1.21 s | 3.51 s |
 | `scroll`, per line | 5.5-5.9 ms | 13.2 ms |
-| `key`, per key-to-echo | 1.4-1.5 ms | 2.9 ms |
+| `key`, per key-to-echo | 0.68 ms | 6.5 ms |
 | `v2cat` 1 MiB | 2.82-3.20 s | 8.81 s |
 | `v2scroll`, per line | 124-140 ms | 333 ms |
 

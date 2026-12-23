@@ -23,7 +23,8 @@
 #
 # `key` runs the real thing: an interactive /bin/rzsh on a pty behind a
 # TermApp, a key typed into it and the frame that shows its echo, wall time
-# from the key to the painted echo.
+# from the key to the painted echo. It parks on the pty between looks, as
+# prismterm's loop does.
 #
 # Each mode repeats for at least RUN_MS of wall time so the sampler's 100 Hz
 # tick collects enough samples, and prints the rounds and the mean
@@ -32,11 +33,12 @@
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.instant { Instant }
+import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms }
 
 import backend.scanout { RamFrame }
 import term.glass { CAT_LINE, Glass, cat_text, glass_frame, ls_text }
@@ -64,7 +66,6 @@ const SCROLL_LINES: i64 = 200
 # How long the shell gets to print its first prompt, and to answer a key.
 const PROMPT_MS: i64 = 2000
 const ECHO_MS: i64 = 1000
-const POLL_MS: i64 = 1
 
 # The frame the renderer paints into.
 struct Canvas
@@ -206,16 +207,20 @@ fn run_scroll<P: Pane>(pane: @&P) -> Run
         bytes: rounds * SCROLL_LINES * CAT_LINE.len,
     }
 
-# Pump and paint `app` until it drew something or `limit_ms` has passed;
-# the microseconds that took, or -1 when nothing came.
-fn settle(app: @&TermApp, renderer: @&Renderer, out: @Surface, limit_ms: i64) -> i64
+# Pump and paint `app`, parked on its pty between looks, until it drew
+# something or `limit_ms` has passed; the microseconds that took, or None
+# when nothing came or the kernel refused the park.
+fn settle(app: @&TermApp, renderer: @&Renderer, out: @Surface, limit_ms: i64) -> Option<i64>
     let start: Instant = Instant.now()
     while start.elapsed().as_millis() < limit_ms
         if app.pump()
             let _ = renderer.render(@&app.cells, out)
-            return start.elapsed().as_micros()
-        sleep_ms(POLL_MS)
-    -1
+            return Some(start.elapsed().as_micros())
+        var watch: Watch = Watch.new()
+        let _ = app.watch(@&watch)
+        if watch.wait(duration_ms(limit_ms)).is_err()
+            return None
+    None
 
 fn key_input(code: KeyCode) -> KeyInput
     KeyInput { code: code, mods: Modifiers.none(), pressed: true, repeat: false }
@@ -239,7 +244,7 @@ fn run_key(faces: ScreenFaces, out: @Surface) -> Result<Run, String>
         Err(e) => return Err(e.describe())
     var app: TermApp = TermApp.new(terminal, cols, rows, faces, OUTPUT_W as u32)
     var renderer: Renderer = Renderer.new(face, Theme.translucent())
-    if settle(@&app, @&renderer, out, PROMPT_MS) < 0
+    if settle(@&app, @&renderer, out, PROMPT_MS).is_none()
         app.stop()
         return Err(string_from("no prompt from /bin/rzsh"))
     var rounds: i64 = 0

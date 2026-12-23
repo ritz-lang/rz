@@ -8,20 +8,33 @@
 #      nothing and ends once it has
 #   3  an fd that is no pipe read end and no pty (a pipe's write end, a
 #      file) makes the wait Err(BadF)
+#   4  one wait on a pty master and a channel endpoint, the wait an idle
+#      prismterm parks in: it parks while both are quiet, a child's write to
+#      the slave wakes it, and so does a child's message to the endpoint
+#
+# `wait_fd_test write` and `wait_fd_test send` are the children of claim 4:
+# each lets the parent park, then writes to its stdout or sends on the
+# endpoint it was seeded.
 #
 # Exit 0 only if every claim held; each failure has its own code.
+import ritzlib.cap { CAP_TYPE_CHANNEL, CapHandle, ChannelPair, channel_create, seed_of_type }
+import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, O_RDONLY, fd_open, pipe }
-import ritzlib.ipc { Watch }
+import ritzlib.fd { Fd, Pipe, O_RDONLY, fd_open, fd_stdout, pipe }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, Watch, recv, send }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty, pty_open }
-import ritzlib.time { duration_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 
 # Long enough to see a wait end at its timeout, short enough for the boot.
 const QUIET_MS: i64 = 30
 # Far longer than a ready source takes: a wait that runs this long missed it.
 const READY_MS: i64 = 5000
 const THIS_PROGRAM: StrView = "/test/wait_fd_test"
+# How long a child of claim 4 leaves the parent to park. The parent's wait
+# ends no sooner than that after the spawn, or something else ended it.
+const LEAD_MS: i64 = 200
 
 # What one wait on `fd` alone gave.
 enum Woke
@@ -112,11 +125,84 @@ fn check_file() -> i32
         return 31
     0
 
-pub fn main() -> i32
+# Which child of claim 4 speaks.
+enum Speaker
+    Writer          # writes to its stdout, the pty's slave
+    Sender          # sends on the endpoint it was seeded
+
+# Start `who` beside this process, on `pty`'s slave or seeded with `peer`.
+fn start_speaker(who: Speaker, pty: @Pty, peer: @CapHandle) -> Result<Child, Errno>
+    let role: StrView = match who
+        Writer => "write"
+        Sender => "send"
+    let argv: []StrView = ["wait_fd_test", role]
+    var cmd: Command = command(THIS_PROGRAM, @argv)
+    match who
+        Writer => cmd.stdout_to(pty.slave_fd())
+        Sender => cmd.seed_cap(peer)?
+    cmd.spawn()
+
+# Whether one wait on `pty`'s master and `mine` parks and is woken by `who`.
+fn woken_by(who: Speaker, pty: @Pty, mine: @CapHandle, peer: @CapHandle) -> bool
+    var watch: Watch = Watch.new()
+    if not watch.add_fd(pty.master_fd()) or not watch.add_endpoint(mine)
+        return false
+    let started: Instant = Instant.now()
+    var child: Child = match start_speaker(who, pty, peer)
+        Ok(c) => c
+        Err(_) => return false
+    let woke: bool = watch.wait(duration_ms(READY_MS)).unwrap_or(false)
+    let waited_ms: i64 = started.elapsed().as_millis()
+    let spoke: bool = child.wait().unwrap_or(1) == 0
+    woke and spoke and LEAD_MS <= waited_ms
+
+fn check_pty_and_endpoint() -> i32
+    let pty: Pty = match pty_open()
+        Ok(made) => made
+        Err(_) => return 40
+    let channel: ChannelPair = match channel_create()
+        Ok(made) => made
+        Err(_) => return 41
+    var both: Watch = Watch.new()
+    if not both.add_fd(pty.master_fd()) or not both.add_endpoint(@channel.endpoint_a)
+        return 42
+    if both.wait(duration_ms(QUIET_MS)).unwrap_or(true)
+        say("a quiet pty and endpoint were ready")
+        return 43
+    if not woken_by(Speaker.Sender, @pty, @channel.endpoint_a, @channel.endpoint_b)
+        say("a message did not wake the wait on a pty and an endpoint")
+        return 44
+    var msg: Message = Message.new(0)
+    if recv(@channel.endpoint_a, @&msg).is_err()
+        return 45
+    if not woken_by(Speaker.Writer, @pty, @channel.endpoint_a, @channel.endpoint_b)
+        say("a pty's output did not wake the wait on a pty and an endpoint")
+        return 46
+    0
+
+# The child `role` names: 0 once it has spoken.
+fn speak(role: StrView) -> i32
+    sleep_ms(LEAD_MS)
+    let msg: Message = Message.new(0)
+    let spoke: Result<(), Errno> = match role
+        "write" => fd_stdout().write_all("z".as_bytes())
+        "send" =>
+            match seed_of_type(CAP_TYPE_CHANNEL)
+                Some(peer) => send(@peer, @msg)
+                None => Err(Errno.Perm)
+        _ => Err(Errno.Inval)
+    if spoke.is_ok() then 0 else 1
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len == 2
+        return speak(args[1])
     let piped: i32 = check_pipe()
     if piped != 0
         return piped
     let ptyd: i32 = check_pty()
     if ptyd != 0
         return ptyd
-    check_file()
+    let filed: i32 = check_file()
+    if filed != 0
+        return filed
+    check_pty_and_endpoint()

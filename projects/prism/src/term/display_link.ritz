@@ -13,13 +13,15 @@
 # implements them over the endpoint init grants.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.int_ops { int_clamp }
+import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import ritzlib.time { Duration, duration_ms, sleep_ms }
+import ritzlib.time { Duration, duration_ms }
 import ritzlib.timer { now_millis }
 
 import api.display_client {
@@ -35,17 +37,17 @@ import input.key_event { keycode }
 import protocol.event { Modifiers }
 import term.display {
     Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, PointerButtons,
-    PointerInput, PointerSample, SurfaceConfigure,
+    PointerInput, PointerSample, SurfaceConfigure, WatchPort,
 }
 import types.hints { SizeHints }
 import types.rect { Rect, Size }
 
-# How many 1 ms turns `open` waits for the handshake before giving up.
-const HANDSHAKE_TRIES: i64 = 2000
+# How long `open` waits for the handshake before giving up.
+const HANDSHAKE_MS: i64 = 2000
 
-# The longest park while a clipboard transfer is under way: nothing wakes
-# the link for a transfer's own channel.
-const CLIP_WAIT_MS: i64 = 5
+# The longest park while the link waits for something that wakes nothing: a
+# clipboard transfer's own channel, or room in a full control channel.
+const UNSEEN_WAIT_MS: i64 = 5
 
 # Why a frame did not reach prismd.
 pub enum ChannelError
@@ -62,9 +64,11 @@ pub trait FrameChannel
     # most `frame.len()`.
     fn poll(self: @&Self, frame: [u8]) -> Option<i64>
 
-    # Park until a frame may be ready or the peer has closed, or `timeout`
-    # passes.
-    fn wait(self: @&Self, timeout: Duration)
+    # Park until a frame may be ready, the peer has closed, something in
+    # `others` is ready, or `timeout` passes. The channel adds itself to
+    # `others`, unless its peer is known to be gone: a closed channel is
+    # ready for ever, and a loop over the wait would spin.
+    fn wait_with(self: @&Self, others: @&Watch, timeout: Duration)
 
 # The shared-memory mappings prismd granted this process, by buffer id.
 pub trait BufferSource
@@ -107,6 +111,7 @@ pub struct DisplayLink<C: FrameChannel, M: BufferSource>
     next: i64                       # the first unreturned event
     pointer_in: bool                # an Enter was queued and no Leave since
     clips: ClipTransfers<GrantedPipe>   # copies and pastes under way
+    refused: bool                   # the channel had no room for the last commit
 
 impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
     # A link that holds `channel` and `memory` but has not connected yet.
@@ -121,16 +126,17 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
             next: 0,
             pointer_in: false,
             clips: ClipTransfers.new(),
+            refused: false,
         }
 
     # Connect over the channel, wait for Welcome, and create the pane's
     # surface as `spec` describes it.
     pub fn open(self: @&DisplayLink<C, M>, spec: SurfaceSpec) -> Result<(), LinkError>
-        self.connect(spec, HANDSHAKE_TRIES)
+        self.connect(spec, duration_ms(HANDSHAKE_MS))
 
-    # `open`, giving the handshake at most `tries` 1 ms turns before Timeout.
+    # `open`, giving the handshake `patience` before Timeout.
     pub fn connect(self: @&DisplayLink<C, M>, spec: SurfaceSpec,
-                   tries: i64) -> Result<(), LinkError>
+                   patience: Duration) -> Result<(), LinkError>
         var out: [MAX_CONTROL_MESSAGE]u8
         let buf: [u8] = @out
         let n: i64 = match self.client.connect(buf[0..MAX_CONTROL_MESSAGE], PROTOCOL_VERSION)
@@ -139,7 +145,7 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
         match self.channel.send(buf[0..n])
             Ok(_) => pass
             Err(e) => return Err(LinkError.Channel(e))
-        if not wait_welcome(@&self.client, @&self.channel, tries)
+        if not wait_welcome(@&self.client, @&self.channel, patience)
             return Err(LinkError.Timeout)
         let created = match self.client.create_surface(buf[0..MAX_CONTROL_MESSAGE], spec)
             Ok(c) => c
@@ -151,23 +157,24 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
         Ok(())
 
     # Read prismd's frames, queuing their events, until it has configured
-    # the surface, for at most `tries` 1 ms turns. False when no Configure
+    # the surface, for at most `patience`. False when no Configure
     # came: the surface keeps the size it asked for. The queued Configure is
     # still delivered by poll, so the terminal acknowledges it as usual.
-    pub fn wait_configured(self: @&DisplayLink<C, M>, tries: i64) -> bool
-        var turn: i64 = 0
-        while turn < tries
+    pub fn wait_configured(self: @&DisplayLink<C, M>, patience: Duration) -> bool
+        let started: Instant = Instant.now()
+        loop
             if self.surface != 0 and self.client.pending_configure(self.surface).is_some()
                 return true
+            let left: i64 = patience.as_millis() - started.elapsed().as_millis()
+            if left <= 0
+                return false
             var frame: [MAX_CONTROL_MESSAGE]u8
             let received: [u8] = @frame
             match self.channel.poll(received)
                 Some(n) =>
                     if n > 0
                         self.absorb(received[0..n])
-                None => sleep_ms(1)
-            turn += 1
-        false
+                None => self.channel.wait_with(@&Watch.new(), duration_ms(left))
 
     # The surface prismd allocated for this pane, 0 before it exists.
     pub fn surface(self: @DisplayLink<C, M>) -> u32
@@ -311,13 +318,16 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
             axis: p.axis,
         })))
 
-# Wait until Welcome completes the handshake, polling the channel.
+# Wait at most `patience` for Welcome to complete the handshake.
 fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C,
-                                 tries: i64) -> bool
-    var turn: i64 = 0
-    while turn < tries
+                                 patience: Duration) -> bool
+    let started: Instant = Instant.now()
+    loop
         if client.is_connected()
             return true
+        let left: i64 = patience.as_millis() - started.elapsed().as_millis()
+        if left <= 0
+            return false
         var frame: [MAX_CONTROL_MESSAGE]u8
         let received: [u8] = @frame
         match channel.poll(received)
@@ -326,9 +336,7 @@ fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C,
                     match client.receive(received[0..n])
                         Ok(_) => pass
                         Err(_) => pass
-            None => sleep_ms(1)
-        turn += 1
-    client.is_connected()
+            None => channel.wait_with(@&Watch.new(), duration_ms(left))
 
 # The modifiers a wire bitmask names.
 pub fn modifiers_from(bits: u32) -> Modifiers
@@ -350,6 +358,12 @@ pub fn buttons_from(bits: u32) -> PointerButtons
         right: (bits & POINTER_RIGHT) != 0,
         middle: (bits & POINTER_MIDDLE) != 0,
     }
+
+# Whether the channel may take the frame later.
+fn is_full(e: ChannelError) -> bool
+    match e
+        Full => true
+        Closed => false
 
 # A client failure as the seam reports it.
 fn display_error(e: ClientError) -> DisplayError
@@ -415,9 +429,11 @@ impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
             Err(e) => return Err(display_error(e))
         # A buffer whose frame did not start is this process's again, so a
         # later turn can draw into it.
+        self.refused = false
         match self.channel.send(buf[0..attached.frame_len()])
             Ok(_) => pass
-            Err(_) =>
+            Err(e) =>
+                self.refused = is_full(e)
                 let _ = self.client.detach(self.surface)
                 return Err(DisplayError.Closed)
         let committed: i64 = match self.client.commit(buf[0..MAX_CONTROL_MESSAGE], self.surface)
@@ -444,12 +460,8 @@ impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
                     let channel: u64 = self.clips.turn(now_millis())?
                     return Some(DisplayEvent.ClipboardReady(channel))
 
-    # Queued events are ready now; otherwise park on the channel.
     fn wait(self: @&DisplayLink<C, M>, timeout: Duration)
-        if self.next < self.events.len()
-            return
-        let soon: bool = self.clips.busy() and timeout.as_millis() > CLIP_WAIT_MS
-        self.channel.wait(if soon then duration_ms(CLIP_WAIT_MS) else timeout)
+        self.wait_with(@&Watch.new(), timeout)
 
     fn ack_configure(self: @&DisplayLink<C, M>, _serial: u32)
         if self.surface == 0
@@ -550,3 +562,12 @@ impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
         match self.channel.send(buf[0..n])
             Ok(_) => pass
             Err(_) => pass
+
+impl<C: FrameChannel, M: BufferSource> WatchPort for DisplayLink<C, M>
+    # Queued events are ready now; otherwise park on the channel.
+    fn wait_with(self: @&DisplayLink<C, M>, others: @&Watch, timeout: Duration)
+        if self.next < self.events.len()
+            return
+        let unseen: bool = self.clips.busy() or self.refused
+        let soon: bool = unseen and timeout.as_millis() > UNSEEN_WAIT_MS
+        self.channel.wait_with(others, if soon then duration_ms(UNSEEN_WAIT_MS) else timeout)

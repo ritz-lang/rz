@@ -5,6 +5,8 @@
 # field order or state transition fails here rather than on a Harland
 # screen. Several cases run a real shell on a host pty.
 
+import ritzlib.fd { fd_stdin }
+import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
@@ -108,11 +110,11 @@ fn test_wait_configured_takes_the_size_and_keeps_the_event() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
     assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
-    assert not link.wait_configured(3), "no Configure yet"
+    assert not link.wait_configured(duration_ms(3)), "no Configure yet"
     let _queued: bool = link.channel().deliver(ServerMessage.Configure(Configure {
         surface: 1, width: 1920, height: 1080, scale: 1, serial: 9,
     }))
-    assert link.wait_configured(3), "the Configure arrived"
+    assert link.wait_configured(duration_ms(WAIT_MS)), "the Configure arrived"
     let size: Size = link.size()
     assert size.width == 1920, "the configured width, not the one asked for"
     assert size.height == 1080, "the configured height"
@@ -608,7 +610,7 @@ fn test_open_times_out_without_a_welcome() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(MockChannel.new(), memory)
     assert link.acquire().is_none(), "no surface, no buffer"
-    match link.connect(pane_spec(), 2)
+    match link.connect(pane_spec(), duration_ms(2))
         Ok(_) =>
             assert false, "prismd never answered"
         Err(e) =>
@@ -624,7 +626,7 @@ fn test_open_reports_a_channel_that_cannot_send() -> i32
     channel.refuse()
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(channel, memory)
-    match link.connect(pane_spec(), 2)
+    match link.connect(pane_spec(), duration_ms(2))
         Ok(_) =>
             assert false, "a closed channel cannot open"
         Err(e) =>
@@ -837,4 +839,41 @@ fn test_a_transfer_under_way_shortens_the_wait() -> i32
     assert link.channel().waited_ms < 50, "nothing wakes the link for a transfer"
     link.wait(duration_ms(1))
     assert link.channel().waited_ms == 1, "never longer than asked"
+    0
+
+[[test]]
+fn test_wait_with_parks_on_the_channel_and_the_callers_sources() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    var others: Watch = Watch.new()
+    assert others.add_fd(@fd_stdin()), "one fd of the caller's"
+    link.wait_with(@&others, duration_ms(500))
+    assert link.channel().watched_fds == 1, "the fd is in the channel's wait"
+    assert link.channel().waited_ms == 500, "for as long as the caller asked"
+    link.wait(duration_ms(400))
+    assert link.channel().watched_fds == 0, "a plain wait watches the channel alone"
+    assert link.channel().waited_ms == 400, "for as long as it was asked"
+    0
+
+[[test]]
+fn test_a_commit_the_channel_had_no_room_for_shortens_the_wait() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+    }))
+    while link.poll().is_some()
+        pass
+    link.channel().fill()
+    let damage: [1]Rect = [Rect.new(0, 0, 8, 8)]
+    assert link.commit(1, @damage).is_err(), "no room for the frame"
+    link.wait(duration_ms(500))
+    assert link.channel().waited_ms < 50, "nothing says when there is room again"
+    link.channel().drain()
+    assert link.commit(1, @damage).is_ok(), "the retry goes through"
+    link.wait(duration_ms(500))
+    assert link.channel().waited_ms == 500, "the frame's callback ends this one"
     0

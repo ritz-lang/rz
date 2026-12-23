@@ -7,6 +7,7 @@
 # Ctrl-C reaches the pty, and a Configure resizes both the grid and the pty.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
@@ -80,10 +81,11 @@ fn wait_for_end(app: @&TermApp) -> bool
 struct Recorded
     requests: Vec<String>
     answers: Vec<GpuAnswer>
+    watches: i64            # how many parks watched this channel
 
 impl Recorded
     fn new() -> Recorded
-        Recorded { requests: vec_new<String>(), answers: vec_new<GpuAnswer>() }
+        Recorded { requests: vec_new<String>(), answers: vec_new<GpuAnswer>(), watches: 0 }
 
     fn sent(self: @&Recorded, i: i64) -> StrView
         self.requests[i].as_view()
@@ -97,6 +99,9 @@ impl ControlPort for Recorded
         if self.answers.is_empty()
             return None
         Some(self.answers.remove(0))
+
+    fn watch(self: @&Recorded, _watch: @&Watch)
+        self.watches += 1
 
 # How many pixels of the granted buffer inside the first cell are not the
 # theme background.
@@ -418,6 +423,78 @@ fn test_run_returns_when_the_shell_exits() -> i32
     var control: Recorded = Recorded.new()
     run(@&app, @&display, @&control)
     assert app.exited(), "the shell exited and was reaped"
+    0
+
+# Longer than any pause between two looks at something no wait reports.
+const LONG_MS: i64 = 1000
+
+[[test]]
+fn test_an_idle_run_parks_on_the_pty_the_display_and_the_session() -> i32
+    var font: MonoFont = repo_font()
+    var app: TermApp = match shell_app(ScreenFaces.from_font(@&font), "sleep 60", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    display.close_when_waited()
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
+    assert display.waits() == 1, "one park, on the display"
+    assert display.watched_fds() == 1, "the shell's output ends it"
+    assert control.watches == 1, "so does an answer from the session"
+    assert display.last_wait_ms() >= LONG_MS, "and nothing else is due"
+    0
+
+[[test]]
+fn test_a_run_with_text_still_to_type_looks_again_soon() -> i32
+    var font: MonoFont = repo_font()
+    var app: TermApp = match shell_app(ScreenFaces.from_font(@&font), "sleep 60", 20, 2)
+        Some(a) => a
+        None => return 0
+    # More than the pty takes from a program that never reads.
+    var paste: String = string_new()
+    for _ in 0..4096
+        paste.push_str("0123456789abcdef")
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    display.set_paste(paste.as_view())
+    display.push(DisplayEvent.ClipboardReady(1))
+    display.close_when_waited()
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
+    assert display.watched_fds() == 1, "output still ends the park"
+    assert display.last_wait_ms() < LONG_MS, "the pty having room does not, so it is short"
+    0
+
+[[test]]
+fn test_a_held_run_parks_on_the_display_alone() -> i32
+    var font: MonoFont = repo_font()
+    var app: TermApp = match shell_app(ScreenFaces.from_font(@&font), "echo kept", 60, 6)
+        Some(a) => a
+        None => return 0
+    app.hold_output()
+    var display: MockDisplay = MockDisplay.new(660, 138)
+    assert step_to_end(@&app, @&display), "the program ends"
+    assert app.is_held(), "the output is held"
+    display.close_when_waited()
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
+    assert display.watched_fds() == 0, "a closed pty is always readable: watching it would spin"
+    assert display.last_wait_ms() >= LONG_MS, "only a key or a close is left to come"
+    0
+
+[[test]]
+fn test_a_closed_pty_is_polled_until_its_program_exits() -> i32
+    var font: MonoFont = repo_font()
+    let line: StrView = "exec <&- >&- 2>&-; sleep 60"
+    var app: TermApp = match shell_app(ScreenFaces.from_font(@&font), line, 20, 2)
+        Some(a) => a
+        None => return 0
+    assert wait_for_end(@&app), "the program closes its terminal"
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    display.close_when_waited()
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
+    assert display.watched_fds() == 0, "the pty has nothing more to say"
+    assert display.last_wait_ms() < LONG_MS, "the exit is looked for soon"
     0
 
 # Step `app` until its program has exited and the loop has seen it: it is
