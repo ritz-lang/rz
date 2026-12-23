@@ -56,6 +56,7 @@ accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 os_out_build
 # The seed's login account is made on the host by authd's adduser.
 ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
@@ -95,17 +96,12 @@ SEED_FILES="$(make -s --no-print-directory -C "$INDIUM_DIR" BUILD_DIR="$WORK/bui
     --eval 'print-seed-files: ; @echo $(SSH_SEED_FILES)' print-seed-files)"
 [ -n "$SEED_FILES" ] || { echo "FAIL: NET=bridge names no seed files"; exit 1; }
 ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 # shellcheck disable=SC2086 # SEED_FILES is mkinitramfs words.
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    $SEED_FILES --output "$ESP/harland/initramfs.tar" >/dev/null \
+    $SEED_FILES --output "$WORK/system.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- mode=shell sshd=on" >"$ESP/harland/cmdline"
-# print-shell-qemu's machine boots SHELL_BOOT.img.
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || { echo "FAIL: building the boot volume failed"; exit 1; }
+root_volume "$ESP" "-- mode=shell sshd=on" "$WORK/system.tar" && root_volume_image "$ESP" || exit 1
+rm -f "$WORK/system.tar"
 
 # The desktop's disk and MAC, by the Makefile's rules for them.
 DISK="$WORK/desktop-home.qcow2"

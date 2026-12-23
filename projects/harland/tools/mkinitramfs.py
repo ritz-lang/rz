@@ -5,13 +5,13 @@ Create an initramfs TAR image for Harland.
 Creates a TAR archive containing:
 - /bin/* - User programs
 - /test/* - Test fixtures (AGAST #5092)
-- /etc/* - Configuration files: hostname, and /etc/os-release (also at
-  /usr/lib/os-release) and the motd naming the Indium version
+- /etc/* - Configuration files: hostname, and /etc/os-release and the motd
+  naming the Indium version
   (projects/indium/tools/indium_version.py; INDIUM_VERSION overrides it)
 - /etc/ssl/certs/ca-certificates.crt, /etc/ssl/cert.pem - the pinned CA
   bundle (AGAST #6082)
-- /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
-- /usr/share/fonts/JetBrainsMonoNL-Regular.ttf - the face prism rasterizes
+- /share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
+- /share/fonts/JetBrainsMonoNL-Regular.ttf - the face prism rasterizes
 - /etc/services/*.toml - the services init's svcd supervises
   (projects/indium/services, or --services DIR)
 - /etc/keys/dev/, /etc/keys/dev-signer/ - with --dev-keys only: the
@@ -31,10 +31,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "indium" / "tools"))
 import indium_version  # noqa: E402
 
-# The IANA zone files this image ships at /usr/share/zoneinfo, from the
-# harland project's pinned subset (docs/ZONEINFO.md). Harland has no
-# /usr/share/zoneinfo of its own, so ritzlib.tz cannot load a zone without
-# them.
+# The IANA zone files this image ships at /share/zoneinfo, from the
+# harland project's pinned subset (docs/ZONEINFO.md), which ritzlib.tz
+# reads there.
 ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 
 # The Mozilla-derived trust root bundle this image ships at
@@ -77,7 +76,7 @@ DEV_KEY_DESTS = (
 # MONO_FONT_PATH), from angelo's copy (SIL OFL, angelo/fonts/OFL.txt).
 MONO_FONT_PATH = (Path(__file__).resolve().parent.parent.parent
                   / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf")
-MONO_FONT_DEST = "/usr/share/fonts/JetBrainsMonoNL-Regular.ttf"
+MONO_FONT_DEST = "/share/fonts/JetBrainsMonoNL-Regular.ttf"
 
 
 def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -262,7 +261,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                   #5092). None or a missing directory: no /test entries.
         files: `SRC:DEST` host files to add at image path DEST.
         dirs: `SRC:DEST` host directory trees to add at image path DEST.
-        zoneinfo: Directory tree installed at /usr/share/zoneinfo; None
+        zoneinfo: Directory tree installed at /share/zoneinfo; None
                   means the harland project's pinned subset. A missing
                   directory adds nothing.
         localtime: The file under `zoneinfo` installed as /etc/localtime.
@@ -333,17 +332,14 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
 
             _add_text(tar, tmpdir, "./etc/hostname", "harland\n")
             _add_text(tar, tmpdir, "./etc/motd", indium_version.motd(version))
-            release = indium_version.os_release(version)
-            _add_text(tar, tmpdir, "./etc/os-release", release)
-            _add_parent_dirs(tar, added, "/usr/lib/os-release")
-            _add_text(tar, tmpdir, "./usr/lib/os-release", release)
+            _add_text(tar, tmpdir, "./etc/os-release", indium_version.os_release(version))
 
-            # /usr/share/zoneinfo and /etc/localtime: the pinned IANA data
+            # /share/zoneinfo and /etc/localtime: the pinned IANA data
             # ritzlib.tz loads on Harland, which has no host zoneinfo.
             zones = ZONEINFO_DIR if zoneinfo is None else zoneinfo
             if zones.is_dir():
-                print("  Adding /usr/share/zoneinfo...")
-                _add_extra(tar, [f"{zones}:/usr/share/zoneinfo"], added,
+                print("  Adding /share/zoneinfo...")
+                _add_extra(tar, [f"{zones}:/share/zoneinfo"], added,
                            directory=True)
                 local_file = zones / localtime
                 if not local_file.is_file():
@@ -406,7 +402,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
 
             # The terminal face, readable by every user job.
             if MONO_FONT_PATH.is_file():
-                print("  Adding /usr/share/fonts...")
+                print("  Adding /share/fonts...")
                 _add_parent_dirs(tar, added, MONO_FONT_DEST)
                 arcname = "." + MONO_FONT_DEST
                 tar.add(str(MONO_FONT_PATH), arcname=arcname,
@@ -526,7 +522,7 @@ def main():
                         help="append a prebuilt tar segment's entries "
                              "(repeatable, in order)")
     parser.add_argument("--zoneinfo-dir", type=Path, metavar="SRC",
-                        help="host tree installed at /usr/share/zoneinfo "
+                        help="host tree installed at /share/zoneinfo "
                              "(default: harland/zoneinfo)")
     parser.add_argument("--localtime", metavar="NAME", default="UTC",
                         help="file under the zoneinfo tree installed as "

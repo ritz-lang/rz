@@ -206,7 +206,7 @@ the Linux one `X.linux` (coreutils, rzsh, ls); others do the reverse with
 | `/bin/init` | `init` (Tier-1 suite) | `init_interactive` | `init_prism` |
 | `/bin` | 45 programs | same | same |
 | `/test` | 46 fixtures | same | same |
-| `/etc`, `/usr/share/zoneinfo`, `/tmp` | yes (`mkinitramfs.py:128-162`) | yes | yes |
+| `/etc`, `/share/zoneinfo`, `/tmp` | yes (`mkinitramfs.py:128-162`) | yes | yes |
 | dev-box extras (`Makefile:47-57`) | no | yes | no |
 | tar size | - | 51,179,520 B, 714 files | 38,983,680 B, 99 files |
 | disk | - | 67,108,864 B | 67,108,864 B |
@@ -957,9 +957,10 @@ the image.
 ### 7.2 One image
 
 - **`indium`**: layers `base`, `bin`, `devbox`, `src`. One
-  `initramfs.tar`, one kernel, one loader. `make shell` and `make prism`
-  boot these same bytes and differ in the command line and the QEMU
-  devices.
+  system tree, one kernel, one loader. `make shell` and `make prism`
+  boot these same bytes, packed as the root pool
+  (`projects/harland/docs/ROOT_POOL.md`), and differ in the command line and
+  the QEMU devices.
 - **`indium-test`**: `indium` plus the `test` layer, which holds every test
   case: the Tier-1 runner and its fixtures, the boot-check programs
   (`ritz_check`, `toolchain_check`, `src_check`, `tcp_test`) and the
@@ -1007,10 +1008,12 @@ The change:
   in), then each boot script writes words instead and the twenty lookups go.
 - **Userland** reads the line at `/sys/boot/cmdline`.
 - **The boot volume.** `make shell` and `make prism` lay out a directory per
-  mode, holding links to the one loader, kernel and `initramfs.tar`, and a
-  `harland/cmdline` text file, and pack it as `<directory>.img`, the FAT32
-  disk QEMU boots. QEMU can serve the directory itself (`fat:`), but as
-  FAT16, which holds 516 MB; the image outgrew it. A boot script whose image
+  mode, holding links to the one loader, kernel and the rescue shell's
+  `initramfs.tar`, and a `harland/cmdline` text file, and pack it as
+  `<directory>.img`, the FAT32 disk QEMU boots. The system tree is the root
+  pool, `<directory>.goliath`, which the command line names with
+  `root=<pool id>`. QEMU can serve a directory itself (`fat:`), but as
+  FAT16, which holds 516 MB. A boot script whose image
   has no `src` layer may still boot a directory
   (`projects/harland/tools/test_tier1_boot.sh`). A real disk image (EC2,
   laptop, ISO) is packed once with the command line it should boot with.

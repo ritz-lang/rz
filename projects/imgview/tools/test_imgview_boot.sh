@@ -1,7 +1,7 @@
 #!/bin/bash
 # The imgview gate: boot Indium with prismd and the image's /bin/imgview as
 # its one client, opening the image's sample picture (`-- client=/bin/imgview
-# /usr/share/indium/imgview-sample.png`, init's prismd boot). imgview prints
+# /share/indium/imgview-sample.png`, init's prismd boot). imgview prints
 # its status line on COM1; once it says the sample shows at 100%,
 # tools/imgview_screen.py takes screendumps until the picture's pixels are
 # on screen. Then QEMU is quit; the serial log must hold no kernel complaint.
@@ -25,7 +25,7 @@ PROJECTS_DIR="$(dirname "$IMGVIEW_DIR")"
 HARLAND_TOOLS="$PROJECTS_DIR/harland/tools"
 BOOTS="${IMGVIEW_BOOTS:-1}"
 SAMPLE="$PROJECTS_DIR/indium/assets/imgview-sample.png"
-SAMPLE_PATH=/usr/share/indium/imgview-sample.png
+SAMPLE_PATH=/share/indium/imgview-sample.png
 GOP_WIDTH=1600
 GOP_HEIGHT=900
 

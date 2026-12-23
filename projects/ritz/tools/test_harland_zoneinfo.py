@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The zoneinfo Harland ships, and that every image carries it.
 
-Harland has no /usr/share/zoneinfo, so ritzlib.tz could not load a zone
+Harland had no zone files, so ritzlib.tz could not load a zone
 there.  projects/harland/zoneinfo/ holds the pinned IANA subset the image
-installs at /usr/share/zoneinfo and /etc/localtime (docs/ZONEINFO.md), and
+installs at /share/zoneinfo and /etc/localtime (docs/ZONEINFO.md), and
 tools/mkinitramfs.py packs it into every image it builds.
 
 These tests pin both halves from the outside: the files are real TZif data
@@ -98,8 +98,8 @@ def test_mkinitramfs_packs_zoneinfo_and_localtime(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     with tarfile.open(out) as tar:
         for zone in CATALOG:
-            data = tar.extractfile(f"./usr/share/zoneinfo/{zone}")
-            assert data is not None, f"/usr/share/zoneinfo/{zone} missing"
+            data = tar.extractfile(f"./share/zoneinfo/{zone}")
+            assert data is not None, f"/share/zoneinfo/{zone} missing"
             assert data.read(4) == b"TZif", zone
         localtime = tar.extractfile("./etc/localtime")
         assert localtime is not None, "/etc/localtime missing"

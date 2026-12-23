@@ -64,7 +64,7 @@ def _make_n(*args: str) -> str:
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_packs_the_dev_box_inputs():
-    """The Indium image carries the link inputs, the src layer and /home;
+    """The Indium image carries the link inputs and the src layer;
     the toolchain ELFs come from the Indium plan."""
     out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
     for want in (
@@ -72,7 +72,6 @@ def test_shell_image_packs_the_dev_box_inputs():
         "linker_pie.ld:/lib/linker_pie.ld",
         "isr_stubs.s:/lib/isr_stubs.s",
         "isr_stubs.linux.o:/lib/isr_stubs.linux.o",
-        "devbox-home:/home",
         "e1m1.wad:/share/doom/e1m1.wad",
         "--layer build/src/src.tar",
     ):
@@ -84,8 +83,11 @@ def test_shell_image_packs_the_dev_box_inputs():
         assert f":/bin/{name}" not in out, f"{name} is staged in /bin:\n{out}"
     # /src/rz and /share/ritzlib are the src layer, staged by its one owner.
     assert "src_layer.py stage" in out, out
-    # /home is a real directory in the image, so it is writable on the guest.
-    assert "mkdir -p build/devbox-home" in out, out
+    # /home is the storage disk's. Steven's account is a starter file of a
+    # home, in the image only when the developer asks.
+    assert ":/home" not in out and "/etc/skel" not in out, out
+    asked = _make_n("RITZ1_BIN=/nonexistent/ritz1", "STEVEN_PACK_ACCOUNT=1", "STEVEN_ACCOUNT_SRC=/x/a.env")
+    assert "--dir build/steven-home:/etc/skel/harland/.steven" in asked, asked
 
 
 def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():

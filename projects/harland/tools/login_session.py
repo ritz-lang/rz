@@ -67,10 +67,9 @@ LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
 # authd's account store (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
 # The names `ls` prints in the directories above the session's mounts
-# (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
-# it is not in this image, so it is not listed.
+# (projects/authd/lib/view.ritz session_mounts).
 PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
+    "/": ["bin/", "dev/", "etc/", "home/", "share/", "sys/", "tmp/"],
     "/home": [f"{USER}/"],
     "/sys": ["boot/"],
 }

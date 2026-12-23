@@ -57,8 +57,9 @@ mounts the storage pool the same way, and exec already reads a program
 from a pool. If `root=` names a pool no disk holds, the kernel logs the id
 it wanted and runs `/boot/bin/sh` as PID 1 instead of halting.
 
-Without `root=`, nothing changes: the system tree comes from the
-initramfs, as before this document.
+Without `root=`, the system tree comes from the initramfs. The release and
+EC2 disks (#6461) and the laptop stick (#6956) still boot that way; the
+developer image, below, boots the root pool.
 
 **D4. The layout, from first principles.** There is no FHS split: no
 `/usr`, no `/sbin`, and no `/bin`+`/lib` kept small for a small boot disk.
@@ -69,7 +70,20 @@ initramfs, as before this document.
 - `/src`: the source layer.
 - `/test`: test fixtures, in the test image's root pool only.
 
-`/usr/share` moves into `/share`, and `/usr/lib/os-release` into `/etc`.
+What was `/usr/share` is in `/share`, in every image, and the release is in
+`/etc/os-release` alone. The kernel routes no `/usr` and a login's view has
+none.
+
+**A starter file for a home.** The storage pool holds `/home`, so an image
+cannot ship a file there. It ships an account's at `/etc/skel/<account>/`,
+laid out as in the home. Once the storage volume is mounted, and unlocked if
+it is encrypted, init copies each file the home lacks, syncs, and removes
+`/etc/skel` from the RAM `/etc`
+([`../../indium/src/home_seed.ritz`](../../indium/src/home_seed.ritz)). A
+file the home has is the user's and is never replaced, so a new image does
+not update it. A home under its user's key is locked when init runs and is
+passed over: it has what it was given before its first login. Today only Steven's account is shipped this way, and only in
+an image built with `STEVEN_PACK_ACCOUNT=1`.
 
 **D5. `/etc`.** `/etc` holds the image's defaults, shipped on the root
 pool, and the kernel copies it into the RAM tree when it mounts the root
@@ -86,7 +100,27 @@ id, and the boot configuration that names it switches to it: an A/B pair
 of root disks today, and clones of the system dataset once datasets land
 (#5622, signed updates #6761).
 
-## 4. Where the pieces are
+## 4. The developer image
+
+`make shell`, `make prism`, `make indium-desktop` and the encrypted-volume
+machine boot a volume of two disks:
+
+- `build/boot/<mode>.img`, the ESP: the loader, the kernel, the command line
+  and an initramfs holding only `/boot/bin/sh` (the build refuses one of
+  32 MiB or more; today it is under 1 MiB);
+- `build/boot/<mode>.goliath`, a link to `build/system.goliath`, the one root
+  pool every mode boots, attached read-only.
+
+`projects/indium/tools/root_pool.py` packs the pool from the image's tar and
+puts `root=<id>` in each command line. `system.goliath.key` holds the sha256
+of the tar and of `goliath2`; while both match, the pool is not packed again.
+Boot scripts make the same volumes with
+`projects/indium/tools/root_volume.sh`.
+
+On `make shell`'s 2 GiB machine this leaves 488,889 pages free at the prompt,
+against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
+
+## 5. Where the pieces are
 
 - Host tool: `goliath2 pack IMAGE --size N --pool-id HEX SOURCE...`
   (`projects/goliath/src/pool_pack.ritz`).

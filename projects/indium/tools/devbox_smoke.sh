@@ -77,7 +77,8 @@
 #                          TCG: x4)
 #        KEEP_WORK=DIR     copy the serial transcript (devbox.log) into DIR
 #        SHELL_BOOT=D      the boot volume: D.img is booted, packed from the
-#                          directory D (default build/boot/shell)
+#                          directory D, with the root pool D.goliath
+#                          (default build/boot/shell)
 #        SHELL_STORAGE=F   the persistent disk (default build/shell-storage.qcow2)
 #        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
 #
@@ -118,10 +119,13 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SHELL_STORAGE" \
         || { echo "FAIL: building the shell image failed"; exit 1; }
 fi
-[ -f "$SHELL_BOOT.img" ] || { echo "FAIL: not built: $SHELL_BOOT.img (run make shell-image)"; exit 1; }
+for f in "$SHELL_BOOT.img" "$SHELL_BOOT.goliath"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f (run make shell-image)"; exit 1; }
+done
 [ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
 # shellcheck source=SCRIPTDIR/../../harland/tools/work_tree.sh
 . "$HARLAND_TOOLS/work_tree.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 work_tree_need_goliath2
 
 WORK="$(mktemp -d)"
@@ -455,7 +459,7 @@ if [ -f "$SESSION_STORAGE" ]; then
     echo "dev-box: storage $(stat -c %s "$SESSION_STORAGE") bytes"
 fi
 if [ -f "$INDIUM_TAR" ]; then
-    echo "dev-box: initramfs $(stat -c %s "$INDIUM_TAR") bytes"
+    echo "dev-box: system tree $(stat -c %s "$INDIUM_TAR") bytes"
 fi
 if [ -f "$SRC_TAR" ]; then
     echo "dev-box: /src/rz $(tar tvf "$SRC_TAR" ./src/rz | awk '$1 ~ /^-/ {n++; b += $3} END {print n " files, " b " bytes"}'); src layer $(stat -c %s "$SRC_TAR") bytes"
@@ -472,6 +476,7 @@ if [ "$rc" -eq "$EXIT_SETUP" ]; then
     exit "$EXIT_SETUP"
 fi
 bash "$HARLAND_TOOLS/kernel_complaints.sh" "$LOG" || rc=1
+root_volume_booted "$LOG" || rc=1
 # The session is the deepest the gate boots: a syscall path past half the
 # stack fails here, while it still fits.
 if [ -f "$LOG" ]; then

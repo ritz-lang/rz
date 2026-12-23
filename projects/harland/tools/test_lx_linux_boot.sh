@@ -230,8 +230,8 @@ ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit \
     --file "$LXK_ELF:/bin/lxk.elf" \
-    --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
-    --file "$PROJECTS_DIR/lx/guest/nettest:/usr/share/lx/nettest" \
+    --file "$ROOTFS:/share/linux/alpine-minirootfs.tar.gz" \
+    --file "$PROJECTS_DIR/lx/guest/nettest:/share/lx/nettest" \
     --dir "$WORK/authd:/etc/authd" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -512,9 +512,9 @@ prism_build() {
     printf '%s\n' "log-input $cmdline" > "$ESP/harland/cmdline"
     python3 "$indium/tools/prism_art.py" xrgb "$indium/assets/indium.png" "$WORK/indium.xrgb" || return 1
     python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-        --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
-        --file "$indium/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
-        --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
+        --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
+        --file "$indium/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png" \
+        --file "$ROOTFS:/share/linux/alpine-minirootfs.tar.gz" \
         --output "$ESP/harland/initramfs.tar" >/dev/null || return 1
     start_fixture prism || return 1
     python3 -u "$indium/tools/prism_session.py" watch --lx-build "$FIXTURE_PORT" \

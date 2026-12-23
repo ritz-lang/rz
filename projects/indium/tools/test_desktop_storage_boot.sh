@@ -63,6 +63,7 @@ else
 fi
 . "$HARLAND_TOOLS/qemu_epoll.sh"
 . "$HARLAND_TOOLS/os_out.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 os_out_build
 
 SHELL_CMDLINE="$(make -s --no-print-directory -C "$INDIUM_DIR" print-shell-cmdline)"
@@ -72,16 +73,11 @@ WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
 ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_TOOLS/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null \
+    --output "$WORK/system.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "$SHELL_CMDLINE" > "$ESP/harland/cmdline"
-# print-shell-qemu's machine boots SHELL_BOOT.img.
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || { echo "FAIL: building the boot volume failed"; exit 1; }
+root_volume "$ESP" "$SHELL_CMDLINE" "$WORK/system.tar" && root_volume_image "$ESP" || exit 1
+rm -f "$WORK/system.tar"
 
 virtual_size() {
     qemu-img info --output=json "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])'
@@ -250,6 +246,7 @@ PY
     rc=$?
     if [ "$rc" -eq "$EXIT_SETUP" ]; then return "$rc"; fi
     bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" || rc=1
+    root_volume_booted "$log" || rc=1
     if [ "$rc" -ne 0 ]; then
         echo "----- serial tail ($session) -----"
         tail -c 2000 "$log" 2>/dev/null | tr -d '\r'

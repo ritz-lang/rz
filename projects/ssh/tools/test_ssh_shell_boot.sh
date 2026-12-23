@@ -46,6 +46,7 @@ fi
 . "$HARLAND_DIR/tools/qemu_epoll.sh"
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$INDIUM_DIR/tools/root_volume.sh"
 os_out_build
 for f in init rzsh ssh ssh-keygen; do
     [ -f "$INITRAMFS_BIN/$f.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/$f.elf"; exit 1; }
@@ -93,15 +94,11 @@ SSH_USER="$(awk '/^USER /{print $2; exit}' "$WORK/sshd.out")"
 SHELL_CMDLINE="$(make -s --no-print-directory -C "$INDIUM_DIR" print-shell-cmdline)"
 [ -n "$SHELL_CMDLINE" ] || setup_error "make print-shell-cmdline gave no command line"
 ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null \
+    --output "$WORK/system.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "$SHELL_CMDLINE services-log=console" > "$ESP/harland/cmdline"
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || { echo "FAIL: building the boot volume failed"; exit 1; }
+root_volume "$ESP" "$SHELL_CMDLINE services-log=console" "$WORK/system.tar" && root_volume_image "$ESP" || exit 1
+rm -f "$WORK/system.tar"
 
 qemu-img create -q -f qcow2 "$WORK/storage.qcow2" 512M || { echo "FAIL: qemu-img create failed"; exit 1; }
 mapfile -t QEMU_ARGV < <(make -s --no-print-directory -C "$INDIUM_DIR" print-shell-qemu \
@@ -124,6 +121,7 @@ rc=$?
 
 [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
 bash "$HARLAND_DIR/tools/kernel_complaints.sh" "$SERIAL" || rc=1
+root_volume_booted "$SERIAL" || rc=1
 if [ "$rc" -ne 0 ]; then
     echo "--- serial (tail) ---"
     tail -n 80 "$SERIAL" 2>/dev/null | tr -d '\r'

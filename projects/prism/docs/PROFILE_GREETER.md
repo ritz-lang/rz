@@ -13,7 +13,7 @@ own code with no display instead:
 
 | Mode | What one round is |
 |---|---|
-| `first` | load `/usr/share/indium/indium.xrgb`, cover the 1600x900 output prismd gives with it, lay the Iris greeter out and draw its splash (`greeter/offscreen.ritz`, the app, theme and drawing prism-greeter's host uses) |
+| `first` | load `/share/indium/indium.xrgb`, cover the 1600x900 output prismd gives with it, lay the Iris greeter out and draw its splash (`greeter/offscreen.ritz`, the app, theme and drawing prism-greeter's host uses) |
 | `key` | on a greeter built once and showing the login: type `x`, lay out and draw the damage; rub it out, lay out and draw the damage (two key-to-frames) |
 
 The measurements below were taken before the greeter became an Iris app

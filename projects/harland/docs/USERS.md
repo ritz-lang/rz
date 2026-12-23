@@ -141,7 +141,7 @@ One per login, spawned by authd into a fresh job under `users`. It holds:
 
 - its job (SPAWN, KILL, GRANT, INSPECT),
 - the user's bundle, including a NAMESPACE narrowed to that user's view
-  (read-only `/bin`, `/usr`, `/etc`; read-write `/home/<user>` and `/tmp`),
+  (read-only `/bin`, `/share`, `/etc`; read-write `/home/<user>` and `/tmp`),
 - a control channel to authd (for unlock and escalation) and one to prismd
   (for lock).
 
@@ -216,8 +216,8 @@ and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd` once
 authd's `session_view` has narrowed the tree to it, as it does first.
-authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
-session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
+authd's `session_view` (`authd/lib/view.ritz`) makes the seven mounts a
+session is spawned with, exact-caps: `/bin`, `/etc` and `/share`
 read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
 `/sys/boot` read-only, for `uname`. sshd gives a login's session the same
 view. The directories above the mounts (`/`, `/home`, `/sys`) are
@@ -258,7 +258,7 @@ under the key of whoever owns it.
 | What | Encrypted with | Unlocked when |
 |---|---|---|
 | Pool metadata: the dataset directory, allocation maps, root pointers | machine key | at boot |
-| The system dataset: `/bin`, `/usr`, `/etc`, services | machine key | at boot |
+| The system dataset: `/bin`, `/share`, `/etc`, services | machine key | at boot |
 | `/home/<user>` | that user's key | the user logs in |
 | A shared dataset | its own key, one wrapped copy per member | any member logs in |
 

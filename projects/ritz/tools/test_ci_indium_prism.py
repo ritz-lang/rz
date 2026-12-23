@@ -239,7 +239,8 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
     window a person types into was not the machine the gate proved. The two
     device lists are one: the same devices, the keyboard included, apart
     from how the boot volume is attached (a virtio-blk disk here, the
-    script's default drive there) and `make prism`'s persistent /home disk
+    script's default drive there), the root pool, which the script attaches
+    with tools/root_volume.sh's words, and `make prism`'s persistent /home disk
     (AGAST #6083), which the shared script machine this test compares
     against does not carry — that disk gets its own machine shape
     (`qemu_home`) and its own dedicated boot stage in test_prism_boot.sh.
@@ -251,6 +252,7 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
     make_devices = [
         d for d in qemu
         if not d.startswith("virtio-blk-pci,drive=boot")
+        and not d.startswith("virtio-blk-pci,drive=root")
         and not d.startswith("virtio-blk-pci,drive=storage")
         and not d.startswith("ivshmem-plain,memdev=panda-mb")
     ]
@@ -330,12 +332,13 @@ def test_prism_log_routes_serial_to_a_file_and_never_stdio():
 
 @pytest.mark.integration
 def test_prism_boots_the_one_image_in_prism_mode():
-    """The prism boot volume links the one Indium image, which installs no
+    """The prism boot volume links the one root pool, whose image installs no
     init of its own, and its command line chooses Prism mode."""
     r = _make("build/boot/prism", force=True)
     assert r.returncode == 0, r.stderr
-    assert "ln -sfr build/indium-initramfs.tar build/boot/prism/harland/initramfs.tar" in r.stdout, r.stdout
-    assert "'quiet -- mode=prism' > build/boot/prism/harland/cmdline" in r.stdout, r.stdout
+    assert "ln -sfr build/system.goliath build/boot/prism.goliath" in r.stdout, r.stdout
+    assert ("cmdline build/boot/prism.goliath 'quiet -- mode=prism' "
+            "> build/boot/prism/harland/cmdline") in r.stdout, r.stdout
     assert "ln -sfr build/art/boot-splash/splash-*.xrgb build/boot/prism/harland/" in r.stdout, r.stdout
     assert "--init" not in r.stdout, r.stdout
     assert "prism-initramfs.tar" not in r.stdout, r.stdout
@@ -350,26 +353,24 @@ def test_the_panda_boot_reads_its_assets_from_the_shipped_src_layer():
     stage = script[script.index("stage_panda() {"):script.index("# steven from the terminal:")]
     assert 'src_layer.py" stage' in stage and '--layer "$WORK/panda-src/src.tar"' in stage, stage
     assert "panic-panda/assets" not in stage and "PANDA_ASSETS" not in script, stage
-    assert 'inventory/esp_image.py" build "$PANDA_ESP_IMG"' in stage, stage
-    machine = script[script.index("qemu_panda=()"):script.index("# The steven boot:")]
-    assert 'format=raw,file=$PANDA_ESP_IMG' in machine and "fat:rw:$PANDA" not in script, machine
+    assert 'image_volume "$PANDA_ESP" "$PRISM_CMDLINE" --layer' in stage, stage
+    assert 'on_volume "$PANDA_ESP" "${qemu_machine[@]}"\nqemu_panda=("${ON_VOLUME[@]}")\n' in script
 
 
 @pytest.mark.integration
 def test_every_mode_boots_one_image_from_a_disk_image():
     """docs/DISTRIBUTION.md section 7.2: the modes differ in their command
-    line, never in the image. Each volume is packed as a FAT32 disk: QEMU's
-    `fat:` directories are FAT16 and stop at 516 MB, and the image, with
-    /src/rz in it, grows with the tree. The new disk replaces the old by
-    rename, so a guest booted from the old one keeps it."""
+    line, never in the image, which each boots as the one root pool. The new
+    ESP image replaces the old by rename, so a guest booted from the old one
+    keeps it."""
     for mode, line in (("shell", "-- mode=shell"), ("prism", "quiet -- mode=prism"),
                        ("unlock", "-- mode=unlock")):
         volume = f"build/boot/{mode}"
         r = _make(volume, force=True)
         assert r.returncode == 0, r.stderr
         out = r.stdout
-        assert f"ln -sfr build/indium-initramfs.tar {volume}/harland/initramfs.tar" in out, out
-        cmdline = f"'{line}' > {volume}/harland/cmdline"
+        assert f"ln -sfr build/system.goliath {volume}.goliath" in out, out
+        cmdline = f"cmdline {volume}.goliath '{line}' > {volume}/harland/cmdline"
         pack = (f"inventory/esp_image.py build {volume}.img.new --no-readme --label HARLAND "
                 f"--dir {volume}")
         assert cmdline in out and pack in out, out
@@ -840,14 +841,13 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     # the target does not boot. The split session is the
     # M1.5 stage, which boots `-- mode=prism-v2` itself.
     assert 'PRISM_CMDLINE="${PRISM_CMDLINE:-$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)}"' in text, text
-    assert '"-- mode=prism-v2" > "$WORK/esp/harland/cmdline"' in text, text
-    assert "harland/cmdline" in text, text
+    assert 'volume_words "$WORK/esp" "-- mode=prism-v2"' in text, text
     assert "--init" not in text, text
     assert "prism_session.py" in text, text
     # The measured machine is the target's: the NIC behind the IOMMU.
     assert NET_DEV in text, "the boot script's NIC drifted from NET_DEV"
     assert IOMMU in text, text
-    assert "mkinitramfs.py" in text and "harland/initramfs.tar" in text, text
+    assert "mkinitramfs.py" in text and "root_volume_drive" in text, text
     assert FRAME_TOOL.is_file()
 
 
@@ -903,15 +903,19 @@ def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
 
 
 @pytest.mark.unit
-def test_the_steven_boot_volume_is_a_disk_image():
-    """The steven image carries /src/rz, and QEMU's `fat:` directories stop
-    at FAT16's 516 MB: its boot volume is a FAT32 image sized to its files."""
+def test_every_prism_boot_volume_is_a_disk_image():
+    """The loader appends its log to the boot volume, and QEMU's writable
+    `fat:` directory can abort QEMU as it commits such a write: each stage
+    boots a FAT32 image, whose writes are discarded, and the root pool
+    beside it."""
     script = BOOT_SCRIPT.read_text()
-    machine = script[script.index("qemu_steven=()"):script.index("# One boot: name")]
-    assert 'format=raw,file=$STEVEN_ESP_IMG' in machine, machine
-    assert "fat:rw:$STEVEN" not in script
-    stage = script[script.index("stage_steven() {"):script.index("stage_vulkan() {")]
-    assert 'inventory/esp_image.py" build "$STEVEN_ESP_IMG"' in stage, stage
+    assert "fat:rw:" not in script
+    assert 'ESP_DRIVE="format=raw,file=$WORK/esp.img,snapshot=on"' in script
+    tail = script[script.index("machine_tail=("):script.index("qemu_machine=(")]
+    assert '-drive "$ESP_DRIVE"\n    "${ROOT_DRIVE[@]}"' in tail, tail
+    # The command line is in the image: whatever sets it packs it again.
+    assert 'root_volume_cmdline "$1" "$2" && root_volume_image "$1"' in script
+    assert script.count("root_volume_cmdline") == 1
 
 
 @pytest.mark.integration
@@ -1168,12 +1172,12 @@ def test_serial_tail_stamps_lines_ignores_a_stale_log_and_fires_on_its_marker(tm
 @pytest.mark.unit
 def test_prism_boot_script_proves_the_tools_ship_without_running_at_boot():
     """The image carries rz, ssh, scp, ssh-keygen, deckard and grab: the boot
-    script finds each in the initramfs file list, the shell runs the help of
+    script finds each in the image's file list, the shell runs the help of
     deckard, grab and ssh-keygen, and the serial-file boot, which always
     runs, must carry no tool's output."""
     text = BOOT_SCRIPT.read_text()
     assert 'SHIPPED_TOOLS="rz ssh scp ssh-keygen deckard grab"' in text, text
-    assert 'tar -tf "$WORK/initramfs.tar"' in text, text
+    assert 'tar -tf "$WORK/image.tar"' in text, text
     assert 'grep -qxF "./bin/$tool"' in text, text
     for marker in ("TOOL /bin/deckard --help", "TOOL /bin/grab --help", "TOOL /bin/ssh-keygen -h"):
         assert f'"{marker}"' in text, marker

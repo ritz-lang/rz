@@ -54,7 +54,7 @@ DOCKER_CLI_URL = ("https://dl-cdn.alpinelinux.org/alpine/v3.20/community/" + ARC
 DOCKER_CLI_MEMBER = "usr/bin/docker"
 # Where an image carries it: lx's MINIROOTFS (lib/linuxcmd.ritz), unrooted
 # as a tar member is.
-IMAGE_PATH = "usr/share/linux/alpine-minirootfs.tar.gz"
+IMAGE_PATH = "share/linux/alpine-minirootfs.tar.gz"
 
 
 def cache_dir():

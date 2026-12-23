@@ -115,7 +115,7 @@ framebuffer. It must pass before the real boot.
 `laptop-prism-img` writes the same stick booting `-- mode=prism-session`,
 the v1 Prism desktop (splash, login, wallpaper, tiled terminals), instead of
 rzsh on the console: the initramfs also carries the session's splash and
-wallpaper at `/usr/share/indium`, and the ESP the loader's boot splash at
+wallpaper at `/share/indium`, and the ESP the loader's boot splash at
 `\harland\splash-*.xrgb`.
 
 ```bash

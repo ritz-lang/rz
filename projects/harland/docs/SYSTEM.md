@@ -42,7 +42,8 @@ network stack live in ring 0; the network driver and the TCP/IP stack do not
    self-tests first.
 3. **PID 1** is `/bin/init`, or the program named by `init=PATH` on the
    command line ([`K/boot_line.ritz`](../kernel/src/boot_line.ritz)). It is
-   ELF-loaded from the initramfs at `0x100000000`.
+   ELF-loaded from the root pool, or from the initramfs without `root=`, at
+   `0x100000000`.
 
 The command line has the form `kernel words -- init words`. The kernel words
 are the boot flags (`boot-test`, `klog-dump`, `storage-format`, ...;
@@ -282,7 +283,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   makes a capability for a subdirectory with fewer rights; one narrowed
   from the whole tree is a mount, which no narrower capability above it
   reaches. A login session gets eight ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
-  `/bin`, `/usr`, `/etc`, `/share` and `/sys/boot` read-only, `/dev`, its
+  `/bin`, `/etc`, `/share` and `/sys/boot` read-only, `/dev`, its
   home and `/tmp` read-write. The directories above a mount (`/`, `/home`,
   `/sys`) can be listed, stat'ed and entered, and show only the names that
   lead to a mount.
@@ -315,7 +316,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
-| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share`, `/src` and `/usr` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
+| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share` and `/src` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
 | System | `/bin`, `/lib`, `/share`, `/src`, `/test`, when the boot config's `root=<pool id>` names a disk that holds that pool | a Goliath 2 pool mounted read-only before PID 1, read on demand; its `/etc` is copied into the runtime tree at mount. No disk: PID 1 is the rescue shell `/boot/bin/sh` ([`ROOT_POOL.md`](ROOT_POOL.md)) | yes (read-only) |
 | Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on storage device 1 (block device 1, or the first disk after the root pool's), read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
@@ -474,8 +475,10 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
   binary, in `[indium]` and `[bin.X.indium]` tables (`install`, `aliases`,
   `ship = false`). `projects/indium/tools/indium_build.py plan` prints the
   result.
-- **One image** boots every mode: `initramfs.tar`, one kernel and one
-  loader. The test image adds a `/test` layer.
+- **One image** boots every mode: one system tree, one kernel and one
+  loader. `make shell` and `make prism` boot the tree as the root pool, a
+  read-only disk of its own; the release, EC2 and laptop disks boot it as
+  `initramfs.tar`. The test image adds a `/test` layer.
 - **Build:**
   - `make -C projects/indium shell` / `prism` build the image and boot it
     in QEMU;
@@ -493,7 +496,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 | `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1`, `rz`, `lx`, ... |
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | `hostname`, `motd`, the CA bundle, `localtime` |
-| `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine minirootfs `linux` unpacks (`linux/`; the release and its sha256 are pinned in `tools/alpine_tree.py`) |
+| `/share` | `zoneinfo`, fonts, `indium` art, the Alpine minirootfs `linux` unpacks (`linux/`; the release and its sha256 are pinned in `tools/alpine_tree.py`) |
 | `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself. Read-only: build in a copy under `/home`, as the boot tests do in `/home/harland/rz` ([`tools/work_tree.sh`](../tools/work_tree.sh)) |
 | `/tmp` | RAM scratch |
 | `/var` or `/home` | the persistent subtree (section 3) |
@@ -504,10 +507,11 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 **The boot disk** is a FAT32 EFI System Partition holding:
 - `/EFI/BOOT/BOOTX64.EFI`;
 - `/harland/kernel.elf`;
-- `/harland/initramfs.tar`;
+- `/harland/initramfs.tar`, the system tree, or beside a root pool only the
+  rescue shell ([`ROOT_POOL.md`](ROOT_POOL.md));
 - `/harland/cmdline`.
 
-For QEMU it is a directory per mode; for EC2 it is a GPT disk
+For QEMU it is an image per mode; for EC2 it is a GPT disk
 ([`../../indium/tools/mkec2disk.py`](../../indium/tools/mkec2disk.py)).
 
 **Init** ([`../../indium/src/init.ritz`](../../indium/src/init.ritz),

@@ -193,7 +193,7 @@ python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --file "$WORK/known_hosts:/home/guest/.ssh/known_hosts" \
     --file "$WORK/known_hosts:/home/harland/.ssh/known_hosts" \
     --file "$WORK/known_hosts_changed:/home/guest/.ssh/known_hosts_changed" \
-    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+    --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 

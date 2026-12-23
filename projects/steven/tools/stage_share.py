@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage steven's share directory: what Indium installs at /usr/share/steven.
+"""Stage steven's share directory: what Indium installs at /share/steven.
 
 The tree is projects/steven/share (system.md and the hand-written skills),
 plus one skill per page of the Ritz rule book, so the model can fetch a page

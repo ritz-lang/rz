@@ -4,7 +4,7 @@ The terminal, the session and the unlock prompt draw JetBrains Mono NL
 Regular (SIL OFL; the file and its licence are in `angelo/fonts`) at 1:1:
 one coverage level is one screen pixel. The face is rasterized at run
 time, at any pixel size, by angelo's `MonoFont` (`angelo/src/mono.ritz`)
-from the TrueType file the image ships at `/usr/share/fonts/JetBrainsMonoNL-Regular.ttf` (`MONO_FONT_PATH` in
+from the TrueType file the image ships at `/share/fonts/JetBrainsMonoNL-Regular.ttf` (`MONO_FONT_PATH` in
 `src/term/font.ritz`; `harland/tools/mkinitramfs.py` packs it into every
 image). The session picks a size by the frame's width, so the same grid reads
 well on a small frame and on a desktop monitor.

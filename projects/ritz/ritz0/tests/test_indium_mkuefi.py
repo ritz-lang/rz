@@ -123,14 +123,16 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     text = INDIUM_MAKEFILE.read_text()
     uefi = _recipe(text, "$(UEFI_DISK)")
     assert "$(BUILD_DIR)/initramfs.tar" in uefi.split("mkuefi.py", 1)[1]
-    # `make shell` and `make prism` boot no packed disk: each mode's boot
-    # volume links the one Indium image as its harland/initramfs.tar.
+    # `make shell` and `make prism` boot the one Indium image as a root pool:
+    # each mode's boot volume links the pool, and its harland/initramfs.tar is
+    # the rescue shell's.
     # Explicit targets, not a pattern: devbox_smoke.sh passes SHELL_BOOT as
     # an absolute path, which a `$(BOOT_VOLUMES)/%` pattern never matches.
     volume = _recipe(text, "$(SHELL_BOOT)")
     assert volume == _recipe(text, "$(PRISM_BOOT)")
-    assert "ln -sfr $(INDIUM_TAR) $@/harland/initramfs.tar" in volume
-    assert "'$(CMDLINE_$(MODE))' > $@/harland/cmdline" in volume
+    assert "ln -sfr $(BOOT_TAR) $@/harland/initramfs.tar" in volume
+    assert "ln -sfr $(SYSTEM_POOL) $@.goliath" in volume
+    assert "$(ROOT_POOL) cmdline $@.goliath '$(CMDLINE_$(MODE))' > $@/harland/cmdline" in volume
     assert "$(SHELL_BOOT): MODE = shell" in text and "$(PRISM_BOOT): MODE = prism" in text
     ec2 = _recipe(text, "$(EC2_DISK)")
     # The EC2 disk is built by tools/mkec2disk.py, which writes

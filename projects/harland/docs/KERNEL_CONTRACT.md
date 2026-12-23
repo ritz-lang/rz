@@ -773,7 +773,7 @@ this table lists exactly its variants (checked by
 | -25 | ENOTTY | NotTy | Not a terminal |
 | -27 | EFBIG | FBig | File too large (past the pool's largest file) |
 | -28 | ENOSPC | NoSpc | No space left (a full pool; /tmp past its cap) |
-| -30 | EROFS | RoFs | Read-only file system (the shipped image: /bin, /lib, /share, /src, /usr; the pool after a damaged newest state) |
+| -30 | EROFS | RoFs | Read-only file system (the shipped image: /bin, /lib, /share, /src; the pool after a damaged newest state) |
 | -31 | EMLINK | MLink | Too many links to one file |
 | -32 | EPIPE | Pipe | Broken pipe (peer closed) |
 | -34 | ERANGE | Range | Buffer too small |

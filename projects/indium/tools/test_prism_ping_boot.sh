@@ -100,8 +100,8 @@ python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
-    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+    --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
+    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"

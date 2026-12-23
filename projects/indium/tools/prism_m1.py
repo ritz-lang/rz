@@ -2074,7 +2074,7 @@ def selftest() -> int:
     if missing or source_pad != pad:
         print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
         return EXIT_FAIL
-    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/", "sys/  tmp/  usr/", "rzsh>"]
+    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/", "share/  sys/  tmp/", "rzsh>"]
     more = [listed[0], "var/", *listed[1:]]
     if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
         print("FAIL: selftest `ls /` of a session's view")
@@ -2877,11 +2877,9 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 # What `ls /` lists in a login's session: the first component of each mount of
-# its view (projects/authd/lib/view.ritz session_mounts). /share is listed
-# only on an image that has it.
+# its view (projects/authd/lib/view.ritz session_mounts).
 MOUNTS_COMMAND = "ls /"
-MOUNTS_NAMES = {"bin/", "usr/", "etc/", "dev/", "home/", "tmp/", "sys/"}
-MOUNTS_OPTIONAL = {"share/"}
+MOUNTS_NAMES = {"bin/", "etc/", "share/", "dev/", "home/", "tmp/", "sys/"}
 
 
 def mounts_listed(lines: list[str]) -> bool:
@@ -2893,7 +2891,7 @@ def mounts_listed(lines: list[str]) -> bool:
     names: set[str] = set()
     for line in lines[typed[-1] + 1:]:
         if line.startswith("rzsh>"):
-            return names - MOUNTS_OPTIONAL == MOUNTS_NAMES
+            return names == MOUNTS_NAMES
         names.update(line.split())
     return False
 

@@ -75,6 +75,7 @@ fi
 . "$HARLAND_DIR/tools/qemu_epoll.sh"
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 . "$HARLAND_DIR/tools/server_ready.sh"
 os_out_build
 for f in init rzsh linux lx lxk.elf authd login session; do
@@ -93,24 +94,16 @@ WORK="$(mktemp -d)"
 MIRROR_PID=""
 trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
-# pack_esp DIR: DIR.img, the volume print-shell-qemu's machine boots.
-pack_esp() {
-    python3 "$HARLAND_DIR/inventory/esp_image.py" build "$1.img" --no-readme --label HARLAND --dir "$1" >/dev/null \
-        || { echo "FAIL: building the boot volume failed"; exit 1; }
-}
-
-# make_esp DIR CMDLINE [MKINITRAMFS_ARG...]: a boot volume in DIR and DIR.img.
+# make_esp DIR CMDLINE [MKINITRAMFS_ARG...]: a boot volume in DIR, DIR.img and
+# DIR.goliath, as print-shell-qemu's machine boots it.
 make_esp() {
     local esp="$1" cmdline="$2"
     shift 2
-    mkdir -p "$esp/EFI/BOOT" "$esp/harland"
     python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-        "${ALPINE_FILE[@]}" "$@" --output "$esp/harland/initramfs.tar" >/dev/null \
+        "${ALPINE_FILE[@]}" "$@" --output "$esp.tar" >/dev/null \
         || { echo "FAIL: mkinitramfs failed"; exit 1; }
-    cp "$LOADER_EFI" "$esp/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$esp/harland/kernel.elf"
-    printf '%s\n' "$cmdline" > "$esp/harland/cmdline"
-    pack_esp "$esp"
+    root_volume "$esp" "$cmdline" "$esp.tar" && root_volume_image "$esp" || exit 1
+    rm -f "$esp.tar"
 }
 
 ESP="$WORK/esp"
@@ -130,12 +123,13 @@ printf '%s\n' "$UNGRANTED" "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$
 python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 make_esp "$LOGIN_ESP" "-- mode=login" --dir "$WORK/authd:/etc/authd" \
-    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
-    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png"
+    --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
+    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png"
+# The login volume's files and root pool, with the desktop's command line.
 DESKTOP_ESP="$WORK/desktop-esp"
 cp -r "$LOGIN_ESP" "$DESKTOP_ESP"
-printf '%s\n' "-- mode=prism-v2" > "$DESKTOP_ESP/harland/cmdline"
-pack_esp "$DESKTOP_ESP"
+ln -s "$LOGIN_ESP.goliath" "$DESKTOP_ESP.goliath"
+root_volume_cmdline "$DESKTOP_ESP" "-- mode=prism-v2" && root_volume_image "$DESKTOP_ESP" || exit 1
 
 # shell_argv ACCEL STORAGE [ESP]: print-shell-qemu's words for a machine on
 # ACCEL, booting ESP (default the shell's) with STORAGE as its disk, into
@@ -384,4 +378,7 @@ if ! session "$WORK/shell_lx_haswell.log" "$HASWELL_TIMEOUT" "$WORK/haswell.argv
     tail -n 60 "$WORK/shell_lx_haswell.log" 2>/dev/null
     rc=1
 fi
+for boot in shell login desktop haswell; do
+    root_volume_booted "$WORK/shell_lx_$boot.log" || rc=1
+done
 exit "$rc"

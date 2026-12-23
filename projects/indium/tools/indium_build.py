@@ -507,7 +507,7 @@ LAYER_PREFIXES = (
     ("test", ("test",)),
     ("src", ("src", "share/ritzlib")),
     ("bin", ("bin",)),
-    ("base", ("etc", "tmp", "usr/lib/os-release", "usr/share/zoneinfo")),
+    ("base", ("etc", "tmp", "share/zoneinfo")),
 )
 DEVBOX_LAYER = "devbox"
 # The development signing chain (mkinitramfs.py --dev-keys): the developer

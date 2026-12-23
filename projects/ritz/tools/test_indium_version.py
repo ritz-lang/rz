@@ -189,7 +189,7 @@ def test_the_image_names_the_version(tmp_path: Path):
     with tarfile.open(tmp_path / "a.tar") as tar:
         text = tar.extractfile("./etc/os-release").read().decode()
         assert tar.getmember("./etc/os-release").mode == 0o644
-        assert tar.extractfile("./usr/lib/os-release").read().decode() == text
+        assert not [n for n in tar.getnames() if n.startswith("./usr")]
         motd = tar.extractfile("./etc/motd").read().decode()
         assert tar.extractfile("./etc/hostname").read() == b"harland\n"
     assert 'VERSION="2.3.4-dev+0123456789ab"' in text and "BUILD_ID=0123456789ab" in text

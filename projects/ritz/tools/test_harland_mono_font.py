@@ -3,7 +3,7 @@
 
 Prism's session, terminal and unlock prompt rasterize JetBrains Mono NL
 (projects/angelo/fonts, SIL OFL) at run time through angelo's MonoFont, which
-reads the TrueType file at /usr/share/fonts (prism's term/font.ritz
+reads the TrueType file at /share/fonts (prism's term/font.ritz
 MONO_FONT_PATH). tools/mkinitramfs.py installs it into every image, as it
 does the CA bundle, so no boot script can forget it.
 Mutation check: drop the font from mkinitramfs and this fails.
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.integration
 REPO = Path(__file__).resolve().parents[3]
 MKINITRAMFS = REPO / "projects" / "harland" / "tools" / "mkinitramfs.py"
 FONT = REPO / "projects" / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf"
-FONT_IN_IMAGE = "./usr/share/fonts/JetBrainsMonoNL-Regular.ttf"
+FONT_IN_IMAGE = "./share/fonts/JetBrainsMonoNL-Regular.ttf"
 # The path prism opens, which must name the file the image carries.
 PRISM_FONT_SRC = REPO / "projects" / "prism" / "src" / "term" / "font.ritz"
 
