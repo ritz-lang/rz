@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The idle boot's reading of /bin/sysrate's report: tools/prism_session.py
 reports the process section as processes and the SYSCALLS section as
-syscalls, so a syscall number is never named as a pid."""
+syscalls, so a syscall is never named as a process."""
 
 import sys
 from pathlib import Path
@@ -17,8 +17,8 @@ REPORT = [
     "8 dash 38.3/s",
     "5 prism_session 19.1/s",
     "SYSCALLS",
-    "257 257 83.1/s",
-    "259 259 40.9/s",
+    "Read 83.1/s",
+    "0x1ff 40.9/s",
     "SYSRATE OK",
 ]
 
@@ -28,7 +28,7 @@ def test_idle_rates_are_the_process_section_only():
 
 
 def test_idle_syscalls_are_the_syscall_section():
-    assert prism_session.idle_syscalls(REPORT) == ["257 83.1", "259 40.9"]
+    assert prism_session.idle_syscalls(REPORT) == ["Read 83.1", "0x1ff 40.9"]
 
 
 def test_a_report_without_a_syscall_section_is_all_processes():
@@ -38,7 +38,7 @@ def test_a_report_without_a_syscall_section_is_all_processes():
 
 
 def test_the_over_list_is_not_a_syscall():
-    lines = ["SYSRATE 5000 ms", "5 prism_session 31.2/s", "SYSCALLS", "257 257 83.2/s",
+    lines = ["SYSRATE 5000 ms", "5 prism_session 31.2/s", "SYSCALLS", "Read 83.2/s",
              "SYSRATE OVER", "5 prism_session 31.2/s"]
     assert prism_session.idle_rates(lines) == ["5 prism_session 31.2"]
-    assert prism_session.idle_syscalls(lines) == ["257 83.2"]
+    assert prism_session.idle_syscalls(lines) == ["Read 83.2"]

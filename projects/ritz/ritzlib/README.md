@@ -123,6 +123,7 @@ pub fn main() -> i32
 | `harland/abi.ritz` | `ritzlib.harland.abi` | Native syscall numbers and the records that cross the Harland boundary. |
 | `harland/dataset.ritz` | `ritzlib.harland.dataset` | Harland's file systems, as stat names them. |
 | `harland/stat.ritz` | `ritzlib.harland.stat` | The Harland file record. |
+| `harland/syscall_table.ritz` | `ritzlib.harland.syscall_table` | Each native syscall's name and argument kinds, for tracers. |
 | `harland/trace_event.ritz` | `ritzlib.harland.trace_event` | One syscall event as TraceRead copies it. |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |

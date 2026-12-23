@@ -527,6 +527,8 @@ IDLE_OUT = "/tmp/idle.txt"
 IDLE_RESULT_WAIT_S = 30.0
 # One process's line, as sysrate prints it: `<pid> <name> <rate>/s`.
 IDLE_RATE = re.compile(r"(\d+) (\S+) (\d+\.\d)/s")
+# One syscall's line: `<name> <rate>/s`, a number that is no syscall in hex.
+IDLE_SYSCALL = re.compile(r"(\S+) (\d+\.\d)/s")
 
 
 def idle_command() -> str:
@@ -549,7 +551,7 @@ def idle_verdict(lines: list[str]) -> str | None:
 def idle_sections(lines: list[str]) -> tuple[list[str], list[str]]:
     """sysrate's rate lines on the screen, split at its SYSCALLS heading:
     the processes' `<pid> <name> <rate>/s` above it and the syscalls'
-    `<nr> <nr> <rate>/s` below, up to the verdict (an OVER verdict lists
+    `<name> <rate>/s` below, up to the verdict (an OVER verdict lists
     processes again)."""
     at = next((i for i, line in enumerate(lines) if line.strip() == "SYSCALLS"), len(lines))
     end = next((i for i in range(at, len(lines)) if lines[i].startswith("SYSRATE")), len(lines))
@@ -563,9 +565,9 @@ def idle_rates(lines: list[str]) -> list[str]:
 
 
 def idle_syscalls(lines: list[str]) -> list[str]:
-    """Each busiest syscall's `<nr> <rate>`, from sysrate's SYSCALLS section."""
+    """Each busiest syscall's `<name> <rate>`, from sysrate's SYSCALLS section."""
     _, calls = idle_sections(lines)
-    return [f"{m.group(1)} {m.group(3)}" for line in calls for m in IDLE_RATE.finditer(line)]
+    return [" ".join(m.groups()) for line in calls for m in IDLE_SYSCALL.finditer(line)]
 DASH_NET_COMMAND = "rperf"
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
