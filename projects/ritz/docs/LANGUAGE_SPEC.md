@@ -2053,6 +2053,18 @@ It is the C boundary, so its signature takes raw pointers; keep each one
 inside a ritzlib wrapper that takes `StrView`, `Span<T>` or a typed value,
 and call the wrapper (S-TEXT-1).
 
+A `name:& T` parameter passes the address of the caller's place, a C `T *`, and
+its argument is borrowed as for a fn defined in Ritz (§13.4):
+
+```ritz
+extern fn modify(v:& i32)           # void modify(int *v)
+
+fn main() -> i32
+    var x: i32 = 42
+    modify(x)                       # or modify(@&x)
+    x
+```
+
 **Declaration-only fns.** A fn or method header ending in `= extern`
 instead of a body declares the fn without defining it. The body lives in
 another object, under the same symbol and ABI as in the module that defines

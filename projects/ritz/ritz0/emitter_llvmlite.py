@@ -5761,7 +5761,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _declare_extern(self, extern: rast.ExternFn) -> ir.Function:
         """Declare an external function in the LLVM module, so it can be
         linked with external object files."""
-        param_types = [self._ritz_type_to_llvm(p.type) for p in extern.params]
+        param_types = [self._param_to_llvm_type(p) for p in extern.params]
         # A procedure has one lowering, extern or defined: the
         # i32 with a dummy return that _declare_function gives `fn f()`. A
         # module whose closure holds both `extern fn f()` (harland's
