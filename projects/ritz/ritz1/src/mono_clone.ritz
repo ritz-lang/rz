@@ -505,20 +505,26 @@ fn collect_struct_types_from_decl_fields(mono: @&MonoCtx, m: *Module, fields: *S
         collect_struct_types_from_signature(mono, m, fld.elem_fn_sig)
         fld = fld.next
 
+# A fn's body, whose value lands in its return type.
 fn collect_from_fn_body(mono: @&MonoCtx, m: *Module, body: *Stmt)
+    collect_from_block(mono, m, body, mono.mono_ret_name)
+
+# A block whose last statement's value lands in a slot of mangled type `slot`
+# (slice_into_expected); empty when the block's value goes nowhere.
+fn collect_from_block(mono: @&MonoCtx, m: *Module, body: *Stmt, slot: StrView)
     var s: *Stmt = body
     while s != null
-        collect_from_stmt(mono, m, s)
+        let lands: StrView = if s.next == null then slot else strview_empty()
+        collect_from_stmt(mono, m, s, lands)
         s = s.next
 
-fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt)
+fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt, slot: StrView)
     rewrite_struct_index_stmt(mono, m, s)
     note_compound_calls(mono.index_uses, s)            # after the rewrite above
     let k: StmtKind = s.kind
     match k
         StmtKind.Expr =>
-            if s == mono.mono_tail
-                slice_into_expected(mono, m, s.expr, mono.mono_ret_name)
+            slice_into_expected(mono, m, s.expr, slot)
             collect_from_expr(mono, m, s.expr)
         StmtKind.VarDecl =>
             # Before tracking: `let t = v[1..3]` is `let t = v.slice(1, 3)`, so `t`
@@ -685,24 +691,24 @@ fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt)
             collect_from_expr(mono, m, s.assign_value)
         StmtKind.If =>
             collect_from_expr(mono, m, s.if_cond)
-            collect_from_fn_body(mono, m, s.if_then)
+            collect_from_block(mono, m, s.if_then, slot)
             if s.if_else != null
-                collect_from_fn_body(mono, m, s.if_else)
+                collect_from_block(mono, m, s.if_else, slot)
         StmtKind.While =>
             collect_from_expr(mono, m, s.while_cond)
-            collect_from_fn_body(mono, m, s.while_body)
+            collect_from_block(mono, m, s.while_body, strview_empty())
         StmtKind.For =>
             collect_from_expr(mono, m, s.for_start)
             collect_from_expr(mono, m, s.for_end)
             if s.for_end == null
                 track_for_binding(mono, m, s.for_var, s.for_start)
-            collect_from_fn_body(mono, m, s.for_body)
+            collect_from_block(mono, m, s.for_body, strview_empty())
         StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
             # Infinite loop stores its body in while_body (same slot as StmtKind.While);
             # so does `defer`.  Without this case, generic calls inside `loop { ... }` are never
             # registered for monomorphization (e.g. vec_push_bytes<u8> inside
             # vec_read_all_fd), leaving the linker with unresolved references.
-            collect_from_fn_body(mono, m, s.while_body)
+            collect_from_block(mono, m, s.while_body, strview_empty())
         StmtKind.Asm =>
             pass   # StmtKind.Asm holds no statement, expression or type.
         StmtKind.Return =>
@@ -725,7 +731,7 @@ fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt)
             # *Expr — they're real expressions, not Stmts.
             if s.if_cond != null
                 collect_from_expr(mono, m, s.if_cond)
-            collect_from_arms(mono, m, s.if_cond, s.if_then as *MatchArm)
+            collect_from_arms(mono, m, s.if_cond, s.if_then as *MatchArm, slot)
         _ => pass
 
 # `for x in xs` over a Vec or a Span binds a copy of an element (§6.3), so
@@ -759,8 +765,9 @@ fn scrutinee_instance(mono: @&MonoCtx, m: *Module, scrut: *Expr) -> StrView
 # payload binding (`Some(x)`, `Ok(x)`, `Hit(x)`) is recorded at the payload's
 # type for that arm only, and the arm's own lets go with it, so a second arm
 # binding `x` at another type finds its own.  (No outer local can share the
-# name: refuses that.)  `scrut` is null for an if.
-fn collect_from_arms(mono: @&MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm)
+# name: refuses that.)  `scrut` is null for an if.  Each arm's value, its
+# `body`, lands in `slot`.
+fn collect_from_arms(mono: @&MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm, slot: StrView)
     let tn_sv: StrView = scrutinee_instance(mono, m, scrut)
     var arm: *MatchArm = arms
     while arm != null
@@ -771,8 +778,9 @@ fn collect_from_arms(mono: @&MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm)
             arm_select_bind(arm, k)
             bind_arm_payload(mono, m, arm, tn_sv)
         arm_select_bind(arm, 0)
-        collect_from_fn_body(mono, m, arm.body_stmts)   # block arm
+        collect_from_block(mono, m, arm.body_stmts, strview_empty())   # what runs before `body`
         if arm.body != null
+            slice_into_expected(mono, m, arm.body, slot)
             collect_from_expr(mono, m, arm.body)
         mono.locals.truncate(saved_count as i64)
         arm = arm.next
@@ -1199,13 +1207,14 @@ fn sliceable_global(m: *Module, name: StrView) -> Option<*GlobalVarDef>
 # it (_emit_vec_span_slice, LANGUAGE_SPEC §3.4), not vec_slice's copy:
 # `Span$T { ptr: v.data + lo, len: hi - lo }`.  `v` is a Vec local, a `*T`,
 # `@T` or `@&T` of one (`p[lo..hi]` and `(*p)[lo..hi]` are `(*p)[lo..hi]`, R9
-# rule 2,: `p.data` reads through it), or a by-value Vec field
-# (`b.data[lo..hi]`).  `lo` appears in both fields: a call is evaluated once
-# (si_once, the emitter shares its register), and any other bound must be free
-# of calls, so reading it twice reads the same value.  A return, an argument
-# or a field of type `tn` takes the same view.  True if `e` is such a slice
-# into a Span slot `tn`; it's rewritten when its bound allows, and is
-# otherwise left as an index for the emitter to refuse, located.
+# rule 2,: `p.data` reads through it), a by-value Vec field
+# (`b.data[lo..hi]`), or a Vec element (`lists[i][lo..hi]`).  `lo` appears in
+# both fields: a call is evaluated once (si_once, the emitter shares its
+# register), and any other bound must be free of calls, so reading it twice
+# reads the same value.  A return, an argument or a field of type `tn` takes
+# the same view.  True if `e` is such a slice into a Span slot `tn`; it's
+# rewritten when its bound allows, and is otherwise left as an index for the
+# emitter to refuse, located.
 fn slice_into_span_slot(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView) -> bool
     if e == null or tn.ptr == null or tn.len < 5
         return false
@@ -1249,6 +1258,16 @@ fn slice_into_span_slot(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView) -> b
                     suf = c.suffix
                 None =>
                     return false
+    else if base == e.left and base.kind == ExprKind.Index
+        # A Vec or String element, `lists[i][0..2]`.
+        string = indexed_element_name(mono, m, base).eq("String")
+        if not string
+            match indexed_element_collection(mono, m, base)
+                Some(c) =>
+                    if c.kind != CollectionKind.Vec
+                        return false
+                    suf = c.suffix
+                None => return false
     else
         return false
     let lo: *Expr = e.right.left
@@ -1271,8 +1290,9 @@ fn slice_into_span_slot(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView) -> b
 # variant constructor passes its payload's type on: `Some(b.data[0..1])` into
 # `-> Option<[u8]>` is a view of `b.data`, `Ok(v[1..3])` into `Result<Span<T>,
 # E>` too.  A slice it can't rewrite is kept (mono.slice_kept) for the emitter to
-# refuse, located: as vec_slice's copy it was a Vec in a Span slot.  Each
-# arm of an `if` or `match` lands in the slot its whole expression does.
+# refuse, located: as vec_slice's copy it was a Vec in a Span slot.  An `if`
+# or `match` only notes the slot (mono.branch_slot): a slice of an arm's own
+# binding or local has no type until collect_from_arms walks that arm.
 fn slice_into_expected(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView)
     if e == null or tn.ptr == null or tn.len <= 0
         return
@@ -1281,10 +1301,7 @@ fn slice_into_expected(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView)
             if slice_into_span_slot(mono, m, e, tn) and e.kind == ExprKind.Index
                 mono.slice_kept = e
         ExprKind.If | ExprKind.Match =>
-            var arm: *MatchArm = e.args as *MatchArm
-            while arm != null
-                slice_into_expected(mono, m, arm.body, tn)
-                arm = arm.next
+            mono.branch_slot = BranchSlot { branch: e, type_name: tn }
         ExprKind.Call =>
             if e.call_type_suffix.len == 0 and e.args != null and e.args.next == null
                 let pay_sv: StrView = variant_payload_type(mono.pctx, m, tn, e.func_name)
@@ -1313,10 +1330,14 @@ fn assign_slot_name(mono: @&MonoCtx, m: *Module, s: *Stmt) -> StrView
         return strview_empty()
     rf.field_type_name
 
-# The return type of the fn whose body collect_from_fn_body walks, and its
-# tail statement (a `-> T` fn's value), for slice_into_expected: a plain fn's,
-# or a specialisation's, whose return type is concrete by then.
-# (MonoCtx.mono_ret_name, .mono_tail)
+# The slot slice_into_expected noted for the `if` or `match` `e`; empty when it
+# noted none.
+fn take_branch_slot(mono: @&MonoCtx, e: *Expr) -> StrView
+    if mono.branch_slot.branch != e
+        return strview_empty()
+    let slot: StrView = mono.branch_slot.type_name
+    mono.branch_slot = BranchSlot { branch: null, type_name: strview_empty() }
+    slot
 
 # If `e` is `b[i]` (or `(*b)[i]`) on a Vec or Span, the collection's "$T"
 # suffix; empty otherwise.  `b` is a tracked local (the collection itself, or
@@ -1523,11 +1544,12 @@ fn collect_from_expr(mono: @&MonoCtx, m: *Module, e: *Expr)
             # Scrutinee is e.left; arms are e.args recast as *MatchArm.
             # Each arm has body: *Expr (or null for `pass` arms).  Walking
             # arms as *Expr would crash for the same reason struct lits did.
+            let slot: StrView = take_branch_slot(mono, e)
             collect_from_expr(mono, m, e.left)
             var scrut: *Expr = null
             if k == ExprKind.Match
                 scrut = e.left
-            collect_from_arms(mono, m, scrut, e.args as *MatchArm)
+            collect_from_arms(mono, m, scrut, e.args as *MatchArm, slot)
         _ => pass
 
 # ============================================================================
@@ -1574,7 +1596,6 @@ fn collect_receiver_methods(mono: @&MonoCtx, m: *Module, f: *FnDef)
     if f == null
         return
     let saved_ret: StrView = mono.mono_ret_name
-    let saved_tail: *Stmt = mono.mono_tail
     reset_local_var_tracker(mono)
     var pp: *Param = f.params
     while pp != null
@@ -1589,7 +1610,6 @@ fn collect_receiver_methods(mono: @&MonoCtx, m: *Module, f: *FnDef)
     set_mono_fn_context(mono, f)
     collect_from_fn_body(mono, m, f.body)
     mono.mono_ret_name = saved_ret
-    mono.mono_tail = saved_tail
 
 # Rewrite every `$`-separated component of `name` that equals type_param to
 # the argument of the one-argument suffix "$arg" (new_suffix):
