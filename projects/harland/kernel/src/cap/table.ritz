@@ -35,8 +35,8 @@ import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
     CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_TYPE_DEVICE, CAP_TYPE_BLOCK,
-    CAP_TYPE_QUEUE, CAP_TYPE_TRACE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_RIGHT_ALL, CAP_RIGHT_CREATE,
-    CAP_RIGHT_GRANT,
+    CAP_TYPE_QUEUE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_RIGHT_ALL, CAP_RIGHT_CREATE,
+    CAP_RIGHT_GRANT, CAP_RIGHT_TRACE,
     CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_DERIVE, CAP_RIGHT_SPAWN,
     cap_entry_init, cap_handle_init,
@@ -45,7 +45,7 @@ import cap.types {
     CAP_RIGHT_DERIVE,
 }
 import ipc.channel { channel_ref, channel_unref, channel_from_object }
-import proc.job { ROOT_JOB }
+import proc.job { JobTable, ROOT_JOB }
 
 # ============================================================================
 # Constants
@@ -576,6 +576,19 @@ pub fn cap_process_has_on(pid: u32, cap_type: u8, object_id: u64, right: u32) ->
             return true
     false
 
+# Process `pid` holds a JOB handle with every one of `right` on job `job`
+# or, by `jobs`, on a job above it.
+pub fn cap_process_has_over_job(pid: u32, jobs: @JobTable, job: u64, right: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return false
+    for i in 0..CAP_TABLE_SIZE as i64
+        let entry: *CapEntry = @table.entries[i]
+        let holds: bool = entry.cap_type == CAP_TYPE_JOB and (entry.rights & right) == right
+        if holds and jobs.within(job, entry.object_id)
+            return true
+    false
+
 # The object id of the first capability of `cap_type` process `pid` holds
 # with every one of `right`, or None.
 pub fn cap_process_object(pid: u32, cap_type: u8, right: u32) -> Option<u64>
@@ -662,7 +675,7 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # process: power off the machine, map the display, use the ambient IPC,
 # filesystem and resolver facilities every process starts with, and read the
 # input device. A spawned child inherits the ambient facilities (see
-# cap_inherit_ambient); POWER, DISPLAY, INPUT, GPU, TRACE and AUDIO are
+# cap_inherit_ambient); POWER, DISPLAY, INPUT, GPU and AUDIO are
 # init's to grant explicitly.
 # init may narrow INPUT to a read-only copy and seed it (DERIVE, SEED), so
 # a client it lends the keyboard to loses it when init revokes that copy.
@@ -678,12 +691,11 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # 9, generation 10. BLOCK (the storage volume's header and key, which init
 # seeds into the unlock client) is index 10, generation 11.
 # QUEUE (take a queue pair the NIC's owner grants, passed to svcd like
-# DEVICE) is index 11, generation 12. TRACE (read another process's syscall
-# events, which init grants to a tracer) is index 12, generation 13.
+# DEVICE) is index 11, generation 12.
 # AUDIO (play on the HD Audio output stream, which init seeds into a
-# session) is index 13, generation 14.
+# session) is index 12, generation 13.
 # VF (take an SR-IOV virtual function the NIC's owner grants, passed to
-# svcd like QUEUE) is index 14, generation 15.
+# svcd like QUEUE) is index 13, generation 14.
 pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     let table: *CapTable = cap_table_alloc(1)
     if table == null
@@ -702,7 +714,6 @@ pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     let block_rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DERIVE | CAP_RIGHT_SEED
     bootstrap_insert(table, CAP_TYPE_BLOCK, block_rights, 0)?
     bootstrap_insert(table, CAP_TYPE_QUEUE, CAP_RIGHT_ALL, 0)?
-    bootstrap_insert(table, CAP_TYPE_TRACE, CAP_RIGHT_READ | CAP_RIGHT_GRANT, 0)?
     bootstrap_insert(table, CAP_TYPE_AUDIO, CAP_RIGHT_ALL, 0)?
     bootstrap_insert(table, CAP_TYPE_VF, CAP_RIGHT_ALL, 0)?
     Ok(())
@@ -790,7 +801,7 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
 # (IPC), NAMESPACE (the filesystem), RESOLVER (name lookups through
 # resolvd, with the parent's profile) and HYPERVISOR (make a VM). Rights
 # are copied, never widened.
-# POWER, DISPLAY, INPUT and TRACE are never inherited. A child gets display access
+# POWER, DISPLAY and INPUT are never inherited. A child gets display access
 # only when the spawn names that handle in its SpawnCaps list (cap_seed).
 # The input device belongs to one display server, which init grants it to
 # explicitly. GPU and AUDIO pass on only as a session's: a copy holding
@@ -801,8 +812,8 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
 # session's processes reach its broker on. NAMESPACE and RESOLVER
 # stay ambient until a namespace service exists. Then the child gets SPAWN and
 # GRANT on `job`, the job it is born into, as far as the parent holds them
-# on that job (cap_inherit_job): no other job's handle. The session GPU,
-# AUDIO and channels come last.
+# on that job, and a session's TRACE on it (cap_inherit_job): no other
+# job's handle. The session GPU, AUDIO and channels come last.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,
@@ -826,19 +837,28 @@ pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32, job: u64) -> Result<
 
 # The rights on its own job a child inherits, of those its parent holds:
 # start processes in it and grant into them. Creating, ending and listing
-# the job are never passed on implicitly.
+# the job are never passed on implicitly; tracing it, only by a session.
 pub const JOB_INHERITED_RIGHTS: u32 = CAP_RIGHT_SPAWN | CAP_RIGHT_GRANT
 
-# Give `to` one JOB handle on `job` with the JOB_INHERITED_RIGHTS that
-# `from`'s handles on it hold between them; none when they hold neither.
+# What a child inherits on its own job from one handle its parent holds
+# there with `rights`: JOB_INHERITED_RIGHTS, and TRACE from a session's copy
+# (inherits_in_session). init's own handle on the root job holds SEED, so a
+# service init starts cannot trace the machine.
+fn job_rights_passed_on(rights: u32) -> u32
+    let ambient: u32 = rights & JOB_INHERITED_RIGHTS
+    if (rights & CAP_RIGHT_TRACE) != 0 and inherits_in_session(rights)
+        return ambient | CAP_RIGHT_TRACE | CAP_RIGHT_INHERIT
+    ambient
+
+# Give `to` one JOB handle on `job` with the rights `from`'s handles on it
+# pass on between them (job_rights_passed_on); none when they pass none.
 # 0, or -2 when the destination table is full.
 fn cap_inherit_job(from: *CapTable, to: *CapTable, job: u64) -> i32
     var rights: u32 = 0
     for i in 0..CAP_ENTRIES
         let entry: *CapEntry = @from.entries[i as i32]
         if entry.cap_type == CAP_TYPE_JOB and entry.object_id == job
-            rights = rights | entry.rights
-    rights = rights & JOB_INHERITED_RIGHTS
+            rights = rights | job_rights_passed_on(entry.rights)
     if rights == 0
         return 0
     if cap_table_insert(to, CAP_TYPE_JOB, rights, job).index == 0xFFFFFFFF

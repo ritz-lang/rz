@@ -130,8 +130,9 @@ T1 comes first. T2 and T3 need T1. T4 and T5 need nothing from T1-T3 and can run
 ## What has landed
 
 The first slice is narrower than §1-§7. Its syscall ring is kernel-held
-and read by copy through `TraceRead`, gated by `CAP_TYPE_TRACE`, not the
-shared-memory ring `TraceAttach` maps (§1, §2); T1 replaces it. dash's
+and read by copy through `TraceRead`, not the shared-memory ring
+`TraceAttach` maps (§1); T1 replaces it. Its authority is §2's: `TRACE` on
+the job. dash's
 column (§5, T3) has landed. Packet capture (§6) is in `pcap/` but not yet
 in netd.
 
@@ -155,11 +156,30 @@ A full ring does not overwrite. The new event is dropped, `dropped`
 increases by one, and every event already stored stays whole. A read
 reports that count and then clears it, so the loss is visible once.
 
-Reading the events takes the trace capability (`CAP_TYPE_TRACE` with
-`CAP_RIGHT_READ`, `TraceRead` 0xB13). The holder may attach to any live
-pid, including one it did not spawn. Without the capability the read
-fails, writes no event, and leaves the ring as it was. The capability is
-not ambient.
+Reading the events (`TraceRead` 0xB13) takes a JOB handle with
+`CAP_RIGHT_TRACE` (`JOB_RIGHT_TRACE` in ritzlib) on the job the process is
+in, or on a job above it. A process that has exited can still be read until
+its parent collects it. For any other pid, one that does not exist
+included, the read is `Perm`: it writes no event and leaves the ring as it
+was.
+
+Who holds it:
+
+| Holder | On | So it may trace |
+|---|---|---|
+| a login's session (authd), console or Prism, and what it starts | the session's job | the user's own processes |
+| the console shell of `mode=shell`, and what it starts | the root job, the job it runs in | every process |
+| svcd | the `system` job | its services |
+| init, and whoever makes a job | that job | that job's processes |
+
+A child inherits `TRACE` only from a session's copy, one holding `INHERIT`
+and not `SEED` (`cap_inherit_job`), and only on the job it is born into.
+init's own handle holds `SEED`, so resolvd and the other programs init
+starts do not get it. An exact-caps child holds its seeds alone: svcd gives
+a service that spawns `SPAWN`, `GRANT` and `DERIVE` on its job, and sshd
+gives a remote shell `SPAWN` and `GRANT`, so neither can trace. Every
+program of a Prism session inherits the session's `TRACE` today; an app
+confined to its own capabilities is to be started without it.
 
 `/bin/strace -p PID` prints that pid's events and nothing else's, one line
 per event, then a loss line when the read reported drops:
@@ -182,7 +202,7 @@ table's own count of the process's syscalls, kept apart from the ring, so
 it includes calls the ring dropped. Reading it is the
 same `/sys` read as the other per-process files: any process may read it
 for any pid, as it may `cpu_ns` or `forwards`. It is a count only; which
-calls were made, and their results, take the trace capability. The forwarding counters
+calls were made, and their results, take `TRACE` on its job. The forwarding counters
 (`/sys/cpu/<n>/forwards`, `/sys/proc/<pid>/forwards`,
 `/sys/syscall/<nr>/count`, `/sys/syscall/<nr>/forwarded`) are unchanged.
 
@@ -219,7 +239,7 @@ process's syscalls per second since the last refresh, and the share of them
 forwarded to the BSP. `38/12%` is 38 calls a second, 12% of them forwarded.
 Both come from the `syscalls` and `forwards` columns of two reads of
 `/sys/proc/table`, the one file dash reads per refresh for every process;
-dash does not read the ring or hold the trace capability.
+dash does not read the ring or need `TRACE`.
 
 The rate takes at most three characters, rounded down: `999`, `99K`, `.9M`,
 `99M`. The cell is `-` on a process's first frame and when its count went
@@ -242,8 +262,7 @@ and empties the channel; a savefile that does not fit is refused and the
 channel keeps its frames.
 
 netd does not capture yet. A capture there needs a read-and-clear path to
-the channel behind `CAP_TYPE_TRACE`; until that exists netd keeps no
-copy. `pcap-write PATH` writes two fixed frames through the channel and
+the channel behind §6's authority; until that exists netd keeps no copy. `pcap-write PATH` writes two fixed frames through the channel and
 its drain, the path a capture will take.
 
 The savefile is classic libpcap, not pcapng:
