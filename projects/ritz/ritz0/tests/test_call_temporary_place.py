@@ -152,7 +152,7 @@ impl K
 """
 
 # A Span returned by value: what it views is `gra`, not the temporary.
-# Only the `span_` rows import ritzlib, so the rest don't pay for it.
+# Only the `span_` and `unwrap_` rows import ritzlib, so the rest don't pay for it.
 SPAN_PRELUDE = "import ritzlib.span { Span, span_from_ptr }\n\n" + PRELUDE + """\
 var gra: [2]R
 
@@ -163,8 +163,19 @@ fn mks() -> Span<R>
 
 """
 
+UNWRAP_PRELUDE = "import ritzlib.option { Option }\n\n" + PRELUDE + """\
+fn mko() -> Option<R>
+    Some(mk())
+
+fn same(r: @R) -> @R
+    r
+
+"""
+
 
 def _prelude(name: str) -> str:
+    if name.startswith("unwrap_"):
+        return UNWRAP_PRELUDE
     return SPAN_PRELUDE if name.startswith("span_") else PRELUDE
 
 
@@ -204,6 +215,12 @@ REFUSED = {
     # An element of a Span returned by value is refused as ritz1 refuses it.
     "span_mut_self_elem": ("^mks()[1].bump()", ref_rules.MUT_SELF_ON_TEMP),
     "span_addr_elem_let": ("let p: @&R = ^@&mks()[1]\np.x = 2", ref_rules.ADDR_OF_TEMP),
+    # The payload `.unwrap()` gives is a temporary too.
+    "unwrap_addr_let": ("let p: @R = ^@mko().unwrap()\nif p.x != 1\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "unwrap_store_field": ("^mko().unwrap().x = 1", ref_rules.STORE_INTO_TEMP),
+    "unwrap_mut_self": ("^mko().unwrap().bump()", ref_rules.MUT_SELF_ON_TEMP),
+    "unwrap_returned_ref": ("if same(^@mko().unwrap()).x != 1\n    return 1",
+                            ref_rules.lent_temp_escapes("@mko().unwrap()")),
 }
 
 
