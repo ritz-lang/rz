@@ -1,0 +1,260 @@
+# test/test_tls_e2e.ritz - cryptosec TLS 1.3 client <-> valet TLS server
+#
+# Both ends run in-process; records are handed across in memory, so this is a
+# loopback of the exact bytes each side would write to a socket. It catches
+# the framing traps that stop any session completing: a record-decrypt caller
+# passing `buf + 5` (the header is the AEAD's additional data), or an encrypt
+# caller wrapping tls13_record_encrypt's already-framed record in a second
+# header.
+#
+# The client trusts the server only through an explicit pinned leaf
+# certificate or a CA store; there is no "skip verification"
+# mode to fall back on.
+#
+# Fixtures: self-signed P-256 certificates generated for this test
+# (openssl req -x509 -sha256 -days 36500). They are test-only trust anchors
+# and their private keys protect nothing.
+#   CERT_VALET:  CN=valet.test, key KEY_VALET
+#   CERT_OTHER:  CN=other.test, same key KEY_VALET
+#   KEY_WRONG:   an unrelated P-256 key
+
+import ritzlib.sys
+
+import lib.tls
+import cryptosec.mem
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.memory { memzero }
+import ritzlib.endian
+import cryptosec.tls13_client
+import cryptosec.tls13_connection
+import cryptosec.tls13_handshake
+import cryptosec.tls13_record
+import cryptosec.ca_store
+import cryptosec.p256
+import ritzlib.sha256 { Sha256 }
+import cryptosec.tls13_kdf
+import cryptosec.client_hello { extension_in_record }
+
+fn key_valet() -> StrView
+    return "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNT9qgcppZH3mMfCD\nItz3rs0NZXlB9L0Ov5BudymuXlKhRANCAASzc1xpUOiT4bf/6U0rfJm8oWRsyeKg\nCPOV9iHemcqrVinp+stzc0kkTBROPewRlBOA8VKO6sWetFYJ7HOZfwvT\n-----END PRIVATE KEY-----\n"
+
+fn cert_valet() -> StrView
+    return "-----BEGIN CERTIFICATE-----\nMIIBgDCCASegAwIBAgIUYBeO4yVcgjolzrTUz2UyR0Bnfo0wCgYIKoZIzj0EAwIw\nFTETMBEGA1UEAwwKdmFsZXQudGVzdDAgFw0yNjExMDMwMjUzMTdaGA8yMTI2MTAx\nMDAyNTMxN1owFTETMBEGA1UEAwwKdmFsZXQudGVzdDBZMBMGByqGSM49AgEGCCqG\nSM49AwEHA0IABLNzXGlQ6JPht//pTSt8mbyhZGzJ4qAI85X2Id6ZyqtWKen6y3Nz\nSSRMFE497BGUE4DxUo7qxZ60Vgnsc5l/C9OjUzBRMB0GA1UdDgQWBBQ7XjL/wCDb\ncJvK9bLdWlANxl/RBTAfBgNVHSMEGDAWgBQ7XjL/wCDbcJvK9bLdWlANxl/RBTAP\nBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIAVKgSxo/pN0WRA3ohjS\nNzCrlh935KNJdvAP0AcXtNCXAiAiusA4Y6DcfcrC/mkmTWT0bqcbLZPI4a3Jcr7L\nBWDqsw==\n-----END CERTIFICATE-----\n"
+
+fn key_wrong() -> StrView
+    return "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgeKHmXU9kLuO7j0sN\nVyigxjrWp/aZH1VrSNAQzvHm4MyhRANCAARqBp311KuVw/iR1Oz9ehn2CHy74E4u\nfr9CBThIvo6TJnzPm2SX7k2ttYFGoZx/4waFc9h5vuvUlE/5m8G83bMC\n-----END PRIVATE KEY-----\n"
+
+fn cert_other() -> StrView
+    return "-----BEGIN CERTIFICATE-----\nMIIBgTCCASegAwIBAgIUJ1tZRBA9YAZIfpUS/ceuYaKG1eUwCgYIKoZIzj0EAwIw\nFTETMBEGA1UEAwwKb3RoZXIudGVzdDAgFw0yNjExMDMwMjUzMTdaGA8yMTI2MTAx\nMDAyNTMxN1owFTETMBEGA1UEAwwKb3RoZXIudGVzdDBZMBMGByqGSM49AgEGCCqG\nSM49AwEHA0IABLNzXGlQ6JPht//pTSt8mbyhZGzJ4qAI85X2Id6ZyqtWKen6y3Nz\nSSRMFE497BGUE4DxUo7qxZ60Vgnsc5l/C9OjUzBRMB0GA1UdDgQWBBQ7XjL/wCDb\ncJvK9bLdWlANxl/RBTAfBgNVHSMEGDAWgBQ7XjL/wCDbcJvK9bLdWlANxl/RBTAP\nBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIEsjF0hqkxhAywesKhxE\nr5e3tTWZs3wZ5fjH6lLCQ6KrAiEAtUcQU9OIHeAd52c61wIAcDSmg7ClJg5RTKk1\n39pDnU4=\n-----END CERTIFICATE-----\n"
+
+# Server config from PEM cert + PKCS#8 P-256 key. 0 on success.
+fn server_setup(cfg: *TlsServerConfig, der: *u8, cert: StrView, key: StrView) -> i32
+    let der_buf: [u8] = span_from_ptr<u8>(der, 8192)
+    tls_server_config_init(cfg)
+    match tls_server_config_load_cert(cfg, cert, der_buf)
+        Ok(_) => pass
+        Err(_) => return 1
+    match tls_server_config_load_ecdsa_p256_key(cfg, key)
+        Ok(_) => pass
+        Err(_) => return 2
+    return 0
+
+# Client config for `host`, pinning the first certificate of `pin`'s chain.
+fn client_setup(cfg: *TlsConfig, host: StrView, pin: *TlsServerConfig) -> i32
+    tls_config_init(cfg)
+    tls_config_set_hostname(cfg, host.ptr, host.len as i32)
+    return tls_config_pin_cert(cfg, pin.cert_chain + pin.cert_offsets[0], pin.cert_lens[0])
+
+# Run the full handshake. Returns 0 when both sides report a completed
+# handshake; otherwise a step code (the client's error is in client.conn.last_error).
+fn handshake(client: *TlsClient, server: *TlsServer) -> i32
+    var c_out: [4096]u8
+    var s_out: [16384]u8
+    var s_len: i64 = 0
+    var c_len: i64 = 0
+
+    let ch_len: i64 = tls_client_start(client, @c_out[0], 4096)
+    if ch_len <= 0
+        return 1
+    if tls_server_process(server, @c_out[0], ch_len, @s_out[0], 16384, @s_len) != TLS_RESULT_HAVE_OUTPUT
+        return 2
+    if tls_client_process(client, @s_out[0], s_len, @c_out[0], 4096, @c_len) != TLS_RESULT_HAVE_OUTPUT
+        return 3
+    if not client.conn.handshake_complete
+        return 4
+    if tls_server_process(server, @c_out[0], c_len, @s_out[0], 16384, @s_len) != TLS_RESULT_COMPLETE
+        return 5
+    if not server.conn.handshake_complete
+        return 6
+    return 0
+
+# Client -> server: one application-data record, checked byte for byte.
+fn send_to_server(client: *TlsClient, server: *TlsServer, msg: StrView) -> i32
+    let n: i64 = msg.len
+    var rec: [1024]u8
+    let rec_len: i64 = tls_client_write(client, msg.ptr, n, @rec[0], 1024)
+    if rec_len != 5 + n + 1 + 16
+        return 1  # one header, inner type byte, GCM tag
+    var got: [1024]u8
+    if tls_server_read(server, @rec[0], rec_len, @got[0], 1024) != n
+        return 2
+    if mem_eq(@got[0], msg.ptr, n as u64) != 1
+        return 3
+    return 0
+
+fn send_to_client(server: *TlsServer, client: *TlsClient, msg: StrView) -> i32
+    let n: i64 = msg.len
+    var rec: [1024]u8
+    let rec_len: i64 = tls_server_write(server, msg.ptr, n, @rec[0], 1024)
+    if rec_len != 5 + n + 1 + 16
+        return 1
+    var got: [1024]u8
+    if tls_client_read(client, @rec[0], rec_len, @got[0], 1024) != n
+        return 2
+    if mem_eq(@got[0], msg.ptr, n as u64) != 1
+        return 3
+    return 0
+# Drive a handshake up to the client's final flight, leaving it in `flight`.
+# Returns its length, or a negative step code.
+fn handshake_to_client_finished(client: *TlsClient, server: *TlsServer, flight: *u8) -> i64
+    var c_out: [4096]u8
+    var s_out: [16384]u8
+    var s_len: i64 = 0
+    var c_len: i64 = 0
+    let ch_len: i64 = tls_client_start(client, @c_out[0], 4096)
+    if ch_len <= 0
+        return -1
+    if tls_server_process(server, @c_out[0], ch_len, @s_out[0], 16384, @s_len) != TLS_RESULT_HAVE_OUTPUT
+        return -2
+    if tls_client_process(client, @s_out[0], s_len, flight, 4096, @c_len) != TLS_RESULT_HAVE_OUTPUT
+        return -3
+    return c_len
+
+# OpenSSL flushes its compatibility change_cipher_spec and its Finished in one
+
+fn all_zero(bytes: [u8]) -> bool
+    for b in bytes
+        if b != 0
+            return false
+    true
+
+[[test_helper]]
+fn setup(der: *u8, scfg: *TlsServerConfig, ccfg: *TlsConfig, client: *TlsClient, server: *TlsServer)
+    assert server_setup(scfg, der, cert_valet(), key_valet()) == 0, "server config"
+    assert client_setup(ccfg, "valet.test", scfg) == 0, "client config"
+    tls_server_init(server, scfg)
+    tls_client_init(client, ccfg)
+
+[[test]]
+fn test_server_free_wipes_the_record_keys() -> i32
+    var der: [8192]u8
+    var scfg: TlsServerConfig
+    var ccfg: TlsConfig
+    var server: TlsServer
+    var client: TlsClient
+    setup(@der[0], @scfg, @ccfg, @client, @server)
+    assert handshake(@client, @server) == 0, "handshake"
+    tls_server_free(@server)
+    let key: [u8] = @server.conn.write_state.server_key
+    assert all_zero(key), "the server write key is wiped"
+    0
+
+[[test]]
+fn test_client_free_wipes_the_record_keys() -> i32
+    var der: [8192]u8
+    var scfg: TlsServerConfig
+    var ccfg: TlsConfig
+    var server: TlsServer
+    var client: TlsClient
+    setup(@der[0], @scfg, @ccfg, @client, @server)
+    assert handshake(@client, @server) == 0, "handshake"
+    tls_client_free(@client)
+    let key: [u8] = @client.conn.write_state.client_key
+    assert all_zero(key), "the client write key is wiped"
+    0
+
+[[test]]
+fn test_supported_versions_refuses_a_version_past_its_list() -> i32
+    var ch: ParsedClientHello
+    span_from_ptr<ParsedClientHello>(@ch, 1).zero()
+    var ext: [5]u8
+    ext[0] = 3
+    ext[1] = 0x0a
+    ext[2] = 0x0a
+    ext[3] = 0x03
+    ext[4] = 0x04
+    parse_supported_versions(@ext[0], 4, @ch)
+    assert ch.supports_tls13 == 0, "the second byte lies past the extension"
+    0
+
+[[test]]
+fn test_server_refuses_data_after_the_client_finished() -> i32
+    var der: [8192]u8
+    var scfg: TlsServerConfig
+    var ccfg: TlsConfig
+    var server: TlsServer
+    var client: TlsClient
+    setup(@der[0], @scfg, @ccfg, @client, @server)
+    var fin: [4096]u8
+    let fin_len: i64 = handshake_to_client_finished(@client, @server, @fin[0])
+    assert fin_len > 0, "client flight"
+    # Reopen the client's record with the server's keys, and reseal it with
+    # one more byte.
+    var plain: [256]u8
+    var ctype: u8 = 0
+    let n: i32 = tls_record_state_client_decrypt(@server.conn.read_state, @fin[0], fin_len as i32, @plain[0], 256, @ctype)
+    assert n == 36, "a Finished"
+    server.conn.read_state.client_seq = 0
+    plain[36] = 24
+    let sealed: i32 = tls_record_state_client_encrypt(@server.conn.read_state, @plain[0], 37, 22, @fin[0], 4096)
+    assert sealed > 0, "resealed"
+    server.conn.read_state.client_seq = 0
+    var out: [1024]u8
+    var out_len: i64 = 0
+    assert tls_server_process(@server, @fin[0], sealed as i64, @out[0], 1024, @out_len) == TLS_RESULT_ERROR, "refused"
+    0
+
+[[test]]
+fn test_client_refuses_data_after_the_server_hello() -> i32
+    var der: [8192]u8
+    var scfg: TlsServerConfig
+    var ccfg: TlsConfig
+    var server: TlsServer
+    var client: TlsClient
+    setup(@der[0], @scfg, @ccfg, @client, @server)
+    var c_out: [4096]u8
+    var s_out: [16384]u8
+    var bent: [16400]u8
+    var s_len: i64 = 0
+    var c_len: i64 = 0
+    let ch_len: i64 = tls_client_start(@client, @c_out[0], 4096)
+    assert tls_server_process(@server, @c_out[0], ch_len, @s_out[0], 16384, @s_len) == TLS_RESULT_HAVE_OUTPUT, "server flight"
+    let sh_len: i64 = ((s_out[3] as i64) << 8) | (s_out[4] as i64)
+    mem_copy(@bent[0], @s_out[0], 5 + sh_len)
+    bent[3] = ((sh_len + 1) >> 8) as u8
+    bent[4] = ((sh_len + 1) & 0xff) as u8
+    bent[5 + sh_len] = 8
+    mem_copy(@bent[6 + sh_len], @s_out[5 + sh_len], s_len - 5 - sh_len)
+    assert tls_client_process(@client, @bent[0], s_len + 1, @c_out[0], 4096, @c_len) == TLS_RESULT_ERROR, "refused"
+    0
+
+[[test]]
+fn test_server_survives_a_buffer_of_empty_change_cipher_specs() -> i32
+    var der: [8192]u8
+    var scfg: TlsServerConfig
+    var ccfg: TlsConfig
+    var server: TlsServer
+    var client: TlsClient
+    setup(@der[0], @scfg, @ccfg, @client, @server)
+    var fin: [4096]u8
+    assert handshake_to_client_finished(@client, @server, @fin[0]) > 0, "client flight"
+    var flood: [4095]u8 = [0; 4095]
+    for i in 0..819
+        flood[i * 5] = 20
+        flood[i * 5 + 1] = 3
+        flood[i * 5 + 2] = 3
+    var out: [1024]u8
+    var out_len: i64 = 0
+    assert tls_server_process(@server, @flood[0], 4095, @out[0], 1024, @out_len) == TLS_RESULT_NEED_INPUT, "waits for the Finished"
+    0
