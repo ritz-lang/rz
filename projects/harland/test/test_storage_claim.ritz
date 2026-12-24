@@ -3,9 +3,10 @@
 #
 # kfs writes its goliath image to block device 1. On real hardware that can
 # be a disk with someone's data on it, so kfs claims the device only if it
-# already holds a goliath image or its first 64 sectors (the slot-header
-# area) are all zero. Any other disk is foreign and left alone, unless the
-# storage-format boot option says to format it.
+# already holds a goliath image, or its first 64 sectors (the slot-header
+# area) and its four pool labels are all zero. A pool whose labels are all
+# damaged is never formatted. Any other disk is foreign and left alone, unless
+# the storage-format boot option says to format it.
 
 import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -14,9 +15,14 @@ import ritzlib.result
 import goliath.hosted { memory_store_new }
 import goliath.blob_store { MemoryBlobStore, memory_store_free }
 import goliath.namespace { Namespace, namespace_new, namespace_write }
-import fs.g2 { KernelVolume }
+import fs.g2 { KernelDisk, KernelVolume }
 import goliath.block_store { BlockDevice, block_store_save }
+import goliath.combined_writes { CombinedWrites }
 import goliath.error { ErrorCode }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT, LABEL_SIZE }
+import goliath.pool { FormatOptions, pool_cover_bytes, pool_format_sealed }
+import goliath.pool_key { MachineKey }
+import goliath.uberblock_ring { label_byte }
 import fs.storage_claim { BlankRule, StorageClaim, storage_claim, storage_claimed, Claimed }
 
 # A RAM disk of 512-byte sectors; a read that reaches sector fail_from fails.
@@ -120,8 +126,8 @@ fn test_g1_image_is_converted_and_then_claimed_as_a_pool() -> i32
     disk.data.deinit()
     0
 
-# A disk whose first 64 sectors are zero is blank: claimed and formatted as
-# a pool. Data past the slot-header area doesn't make it foreign.
+# A disk with nothing in its header areas is blank: claimed and formatted as
+# a pool. Data between them doesn't make it foreign.
 [[test]]
 fn test_blank_disk_is_formatted_and_claimed() -> i32
     var disk: RamDisk = ram_new(POOL_SECTORS)
@@ -140,20 +146,21 @@ fn claim_under(d: *RamDisk, rule: BlankRule) -> StorageClaim
     memory_store_free(@store)
     c.verdict
 
-# Under BlankRule.Unwritten a written byte in a pool label's first block (the
-# front label sits 64 KiB in, past the slot-header area) makes the disk
-# foreign, where the plain rule would format it; an untouched disk is blank
-# under either.
+# Data where a pool keeps its labels makes a disk foreign under either rule,
+# though its slot-header area is zero; storage-format formats it as a plain
+# disk only. An untouched disk is blank under either.
 [[test]]
-fn test_unwritten_rule_refuses_a_disk_with_label_data() -> i32
-    var labelled: RamDisk = ram_new(POOL_SECTORS)
-    ram_poke(@labelled, 128, 7)
-    assert claim_under(@labelled, BlankRule.Unwritten) == StorageClaim.Foreign, "label data"
-    assert claim_under(@labelled, BlankRule.HeaderArea) == StorageClaim.Blank, "plain rule"
+fn test_data_in_the_label_area_makes_a_disk_foreign() -> i32
+    var in_label: RamDisk = ram_new(POOL_SECTORS)
+    ram_poke(@in_label, 128, 7)
+    assert claim_under(@in_label, BlankRule.Unwritten) == StorageClaim.Foreign, "encrypted"
+    assert claim_under(@in_label, BlankRule.HeaderArea) == StorageClaim.Foreign, "plain"
+    var past_ring: RamDisk = ram_new(POOL_SECTORS)
+    past_ring.data[label_at(3) + LABEL_SIZE - 1] = 1
+    assert claim(@past_ring, false) == StorageClaim.Foreign, "the last byte of the last label"
+    assert claim(@past_ring, true) == StorageClaim.Format, "storage-format"
     var untouched: RamDisk = ram_new(POOL_SECTORS)
     assert claim_under(@untouched, BlankRule.Unwritten) == StorageClaim.Blank, "nothing written"
-    labelled.data.deinit()
-    untouched.data.deinit()
     0
 
 # Claiming a blank disk, which formats it and opens the new pool, costs a
@@ -254,4 +261,103 @@ fn test_damaged_pool_is_not_claimed() -> i32
     disk.data[at] = disk.data[at] ^ 0xFF
     assert claim(@disk, false) != StorageClaim.Blank
     disk.data.deinit()
+    0
+
+# The byte label `n` of a POOL_SECTORS disk's pool starts at.
+[[test_helper]]
+fn label_at(n: i64) -> i64
+    match label_byte(pool_cover_bytes((POOL_SECTORS * 512) as i64), n)
+        Some(at) => at
+        None =>
+            assert false, "the disk holds four labels"
+            0
+
+# Every label of `disk`'s pool with one bit of its feature words flipped:
+# its magic stands and its hash does not verify.
+[[test_helper]]
+fn flip_every_label(disk: @&RamDisk)
+    for n in 0..LABEL_COUNT
+        let at: i64 = label_at(n) + 20
+        disk.data[at] = disk.data[at] ^ 1
+
+# Every label block of `disk`'s pool zeroed, the uberblock rings behind them
+# left as they are.
+[[test_helper]]
+fn zero_every_label(disk: @&RamDisk)
+    for n in 0..LABEL_COUNT
+        let at: i64 = label_at(n)
+        let block: [u8] = disk.data[at..at + BLOCK_SIZE]
+        block.zero()
+
+# `disk` is refused as a damaged pool, with and without storage-format and
+# under either rule, and no byte of it changes.
+[[test_helper]]
+fn refuses_damaged_pool(disk: @&RamDisk)
+    var before: Vec<u8> = vec_zeroed<u8>(disk.data.len())
+    let kept: [u8] = before[0..before.len()]
+    kept.copy_from(disk.data[0..disk.data.len()])
+    let plain: StorageClaim = claim(disk, false)
+    let forced: StorageClaim = claim(disk, true)
+    let encrypted: StorageClaim = claim_under(disk, BlankRule.Unwritten)
+    let now: StrView = strview_from_bytes(disk.data[0..disk.data.len()])
+    assert plain == StorageClaim.DamagedPool, "a damaged pool is not a blank disk"
+    assert forced == StorageClaim.DamagedPool, "storage-format does not format one"
+    assert encrypted == StorageClaim.DamagedPool, "nor does an encrypted volume's claim"
+    assert now.eq(strview_from_bytes(kept)), "the disk is unchanged"
+
+[[test]]
+fn test_plain_pool_with_every_label_damaged_is_not_formatted() -> i32
+    var flipped: RamDisk = ram_new(POOL_SECTORS)
+    assert claim(@flipped, false) == StorageClaim.Blank, "formatted"
+    flip_every_label(@&flipped)
+    refuses_damaged_pool(@&flipped)
+    var zeroed: RamDisk = ram_new(POOL_SECTORS)
+    assert claim(@zeroed, false) == StorageClaim.Blank, "formatted"
+    zero_every_label(@&zeroed)
+    refuses_damaged_pool(@&zeroed)
+    assert not storage_claimed(StorageClaim.DamagedPool), "not used"
+    0
+
+# A blank disk formatted as a pool under a machine key.
+[[test_helper]]
+fn sealed_disk() -> RamDisk
+    var disk: RamDisk = ram_new(POOL_SECTORS)
+    var dev: BlockDevice = ram_device(@disk)
+    let opts: FormatOptions = FormatOptions { pool_id: [7; 16], time_ns: 1 }
+    let key: MachineKey = MachineKey.new([0x5A; 32])
+    var devs: [1]CombinedWrites<KernelDisk> = [CombinedWrites.new(KernelDisk.new(@dev))]
+    let salt: [16]u8 = [3; 16]
+    match pool_format_sealed<CombinedWrites<KernelDisk>>(@devs, @opts, @key, salt)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the disk formats under the machine key"
+    disk
+
+[[test]]
+fn test_sealed_pool_with_every_label_damaged_is_not_formatted() -> i32
+    var flipped: RamDisk = sealed_disk()
+    flip_every_label(@&flipped)
+    refuses_damaged_pool(@&flipped)
+    var zeroed: RamDisk = sealed_disk()
+    zero_every_label(@&zeroed)
+    refuses_damaged_pool(@&zeroed)
+    0
+
+# A pool never writes the slot-header area, so a converted disk still has its
+# Goliath 1 headers. Once its labels are damaged it is the pool, not the old
+# image, that is there.
+[[test]]
+fn test_converted_pool_with_every_label_damaged_is_not_converted_again() -> i32
+    var disk: RamDisk = ram_new(POOL_SECTORS)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let text: Span<u8> = span_from_strview("2")
+    let written: ErrorCode = namespace_write(@ns, "/boots", @text)
+    let saved: bool = block_store_save(@dev, @ns).is_ok()
+    memory_store_free(@store)
+    assert written == ErrorCode.Ok and saved, "a Goliath 1 image"
+    assert claim(@disk, false) == StorageClaim.Converted, "converted"
+    flip_every_label(@&disk)
+    refuses_damaged_pool(@&disk)
     0

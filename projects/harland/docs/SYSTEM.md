@@ -342,7 +342,9 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   disk of that list once the root pool's is taken out of it
   ([`K/fs/root_disk.ritz`](../kernel/src/fs/root_disk.ritz)).
 - **Claiming a disk:** kfs adopts a disk that already holds a goliath image
-  or is blank; any other disk is used only with `storage-format`
+  or is blank (nothing where the headers and the pool labels go); any other
+  disk is used only with `storage-format`, and a pool whose labels are all
+  damaged is never formatted
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
 - **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the
   pool's root holds `var` and `home` and nothing else, so a persistent

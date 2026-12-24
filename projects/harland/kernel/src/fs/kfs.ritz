@@ -43,7 +43,7 @@ import mm.heap { kalloc, kfree, heap_get_free }
 import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
 pub import fs.space { KfsSpace }
 import fs.space { StoreFiles, KFS_SPACE_UNIT, memory_space, pool_space }
-import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_number, virtio_blk_read }
 import io { cpu_pause }
 import syscall.errno { Errno }
 import syscall.deep_stack { on_deep_stack }
@@ -356,14 +356,7 @@ fn mount_attach() -> i32
         klog("kfs: the encrypted volume is attached\n" as StrView)
     g_kfs_claim = claimed.verdict
     g_kfs_has_dev = storage_claimed(g_kfs_claim)
-    if g_kfs_claim == StorageClaim.Foreign
-        klog("kfs: block device 1 holds data that is not a goliath image; not using it\n" as StrView)
-    else if g_kfs_claim == StorageClaim.Format
-        klog("kfs: block device 1 holds data that is not a goliath image; storage-format set, formatting it\n" as StrView)
-    else if g_kfs_claim == StorageClaim.Converted
-        klog("kfs: block device 1 held a goliath 1 image; converted it to a goliath 2 pool\n" as StrView)
-    else if g_kfs_claim == StorageClaim.Unreadable
-        klog("kfs: storage image unreadable; not using it\n" as StrView)
+    log_claim(g_kfs_claim)
     match claimed.volume
         Some(v) =>
             g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
@@ -403,6 +396,25 @@ fn mount_attach() -> i32
     g_kfs_mounted = true
     kfs_boot(g_kfs_storage)
     KFS_OK
+
+# Say what the claim made of the storage device, by its block device number.
+# A pool and a blank disk need no line.
+fn log_claim(verdict: StorageClaim)
+    let what: StrView = match verdict
+        StorageClaim.Pool => return
+        StorageClaim.Blank => return
+        StorageClaim.Converted => " held a goliath 1 image; converted it to a goliath 2 pool\n"
+        StorageClaim.Format =>
+            " holds data that is not a goliath image; storage-format set, formatting it\n"
+        StorageClaim.Foreign => " holds data that is not a goliath image; not using it\n"
+        StorageClaim.DamagedPool =>
+            " holds a goliath pool whose labels are all damaged; not using it\n"
+        StorageClaim.Unreadable => " holds an unreadable storage image; not using it\n"
+    klog("kfs: block device ")
+    match virtio_blk_number(g_kfs_storage)
+        Some(n) => klog_dec(n as i64)
+        None => klog("?")
+    klog(what)
 
 # The encrypted volume's payload as Goliath's device: the crypt layer over
 # `raw` under the installed key (fs/crypt_volume.ritz), in g_kfs_crypt. The
@@ -502,9 +514,13 @@ pub fn kfs_get() -> *Namespace
 # The boot's "Persistent storage" line for a storage device kfs_init did
 # not claim: why it is not used.
 pub fn kfs_storage_refusal() -> StrView
-    if g_kfs_claim == StorageClaim.Foreign
-        return "\r  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n"
-    "\r  [!!] Persistent storage (image unreadable)\n"
+    match g_kfs_claim
+        StorageClaim.Foreign =>
+            "\r  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n"
+        StorageClaim.DamagedPool =>
+            "\r  [!!] Persistent storage (the pool's labels are all damaged; not formatted)\n"
+        Unreadable | Pool | Converted | Blank | Format =>
+            "\r  [!!] Persistent storage (image unreadable)\n"
 
 # The storage volume's state, as /sys/storage/state reads it.
 pub fn kfs_storage_state() -> StorageState

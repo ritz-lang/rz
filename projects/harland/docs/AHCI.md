@@ -278,7 +278,12 @@ sectors.
 
 So before the X99 boot, kfs only claims a disk that **already holds a
 goliath image, or is blank** (its first 64 sectors, where the slot headers
-go, are all zero). Any other disk is logged
+go, and its four pool labels are all zero). A pool none of whose labels
+verifies any more, told by a label's magic or by a state in its rings, is
+never formatted, `storage-format` or not: kfs logs
+`kfs: block device 1 holds a goliath pool whose labels are all damaged; not using it`
+and the operator decides, by recovering the pool or zeroing its labels. Any
+other disk is logged
 (`kfs: block device 1 holds data that is not a goliath image; not using it`)
 and the namespace runs without persistent storage. A `storage-format` boot
 option (an ESP marker file, like `net-selftest`, and a GRUB cmdline word)

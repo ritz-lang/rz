@@ -22,15 +22,21 @@
 # mdts=2 (16 KiB per command), so long transfers split at the controller's
 # limit.
 #
-# It boots three times. The guard boot has no \harland\storage-format
+# It boots four times. The guard boot has no \harland\storage-format
 # option and stops once persistent storage reports: harland-data holds data
 # that is not a goliath image, so kfs must log
 #   kfs: block device 1 holds data that is not a goliath image; not using it
 # and write nothing; every sector must still hold the pattern. The main boot
-# sets storage-format, so kfs formats harland-data.
+# sets storage-format, so kfs formats harland-data. The damaged boot then
+# gets that pool with one byte of each of its four labels flipped and the gap
+# before them zeroed, as on a disk that was blank when it was formatted. kfs
+# must log
+#   kfs: block device 1 holds a goliath pool whose labels are all damaged; not using it
+# and write nothing, storage-format or not.
 #
 # Passes only if:
 #   - the guard boot logged that line and left harland-data unchanged;
+#   - so did the damaged boot;
 #   - harland-data reports 131072 sectors, the FNV-1a of LBAs 1-200 this
 #     script wrote (read path: identify, LBA addressing, multi-page reads)
 #     and NVME_LBA_SIZE as its LBA size;
@@ -66,7 +72,7 @@
 #        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
 #                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial logs (nvme.log, nvme-guard.log,
-#                       nvme-fault.log) into DIR
+#                       nvme-damaged.log, nvme-fault.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #        NVME_LBA_SIZE  512 (default) or 4096: the NVMe logical block size
 #
@@ -82,8 +88,8 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 LBA_SIZE="${NVME_LBA_SIZE:-512}"
 case "$LBA_SIZE" in
-    512) NVME_OPTS=""; LOG_NAME=nvme.log; GUARD_LOG=nvme-guard.log; FAULT_LOG=nvme-fault.log ;;
-    4096) NVME_OPTS=",logical_block_size=4096,physical_block_size=4096,mdts=2"; LOG_NAME=nvme-4k.log; GUARD_LOG=nvme-4k-guard.log; FAULT_LOG=nvme-4k-fault.log ;;
+    512) NVME_OPTS=""; LOG_NAME=nvme.log; GUARD_LOG=nvme-guard.log; DAMAGED_LOG=nvme-damaged.log; FAULT_LOG=nvme-fault.log ;;
+    4096) NVME_OPTS=",logical_block_size=4096,physical_block_size=4096,mdts=2"; LOG_NAME=nvme-4k.log; GUARD_LOG=nvme-4k-guard.log; DAMAGED_LOG=nvme-4k-damaged.log; FAULT_LOG=nvme-4k-fault.log ;;
     *) echo "FAIL: NVME_LBA_SIZE must be 512 or 4096, not '$LBA_SIZE'"; exit 1 ;;
 esac
 
@@ -260,6 +266,26 @@ else
     rc=1
 fi
 check_storage "$SERIAL"
+
+# The damaged boot: storage-format is still set, and must not matter.
+pattern_damage_labels "$WORK/data.img" || { echo "FAIL: could not damage the pool's labels"; exit 1; }
+want_sha=$(sha256sum < "$WORK/data.img")
+DAMAGED="$WORK/$DAMAGED_LOG"
+boot "$DAMAGED" "Persistent storage \(|KERNEL PANIC"
+check_no_exception "$DAMAGED"
+if grep -aqF "kfs: block device 1 holds a goliath pool whose labels are all damaged; not using it" "$DAMAGED"; then
+    echo "PASS (damaged): kfs refused the pool whose labels are all damaged"
+else
+    grep -aE "kfs:|Persistent storage" "$DAMAGED" | head -5
+    echo "FAIL (damaged): kfs did not log that harland-data holds a damaged pool"
+    rc=1
+fi
+if [ "$(sha256sum < "$WORK/data.img")" = "$want_sha" ]; then
+    echo "PASS (damaged): harland-data is unchanged"
+else
+    echo "FAIL (damaged): the boot wrote to a pool whose labels are all damaged"
+    rc=1
+fi
 
 # The fault boot: a fresh pattern disk, formatted with fault-nvme set.
 cp "$WORK/pattern.img" "$WORK/data.img"

@@ -14,7 +14,10 @@ AGAST #4088: a second CI step runs the same boot with NVME_LBA_SIZE=4096
 translate 512-byte sectors to 4 KiB LBAs and describe multi-page transfers with PRP2 / PRP lists. The driver
 logs the LBA size it found, so the 4 KiB step cannot pass on 512-byte LBAs.
 
-AGAST #5898: each step boots a third time with \\harland\\fault-nvme, which
+Each step boots that pool again with all four of its labels damaged: kfs must
+refuse it, storage-format or not, and leave every byte as it was.
+
+AGAST #5898: each step boots once more with \\harland\\fault-nvme, which
 makes the driver give up on the first write just before its completion
 arrives. The driver must drop that late completion, reset the queue, retry,
 and still save the pool without clobbering the sectors beside it.
@@ -59,8 +62,11 @@ MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 # \harland\fault-nvme is the fault boot, which gets
 # $FAKE_FAULT_SERIAL and logs "FAULT BOOT" to $STUB_LOG. Otherwise it writes
 # $FAKE_SERIAL to the `-serial file:PATH` it was given; with FAKE_PERSIST=1
-# it also writes the stand-in goliath2's pool (one 4 KiB block just past the
-# label gap) into the drive with id=data, as the kernel's NVMe writes would.
+# it also writes the stand-in goliath2's pool (one 4 KiB block where each of a
+# pool's four labels starts) into the drive with id=data, as the kernel's NVMe
+# writes would. A data drive whose first bytes are zero, not the pattern, is
+# the damaged boot, which gets $FAKE_DAMAGED_SERIAL (default: kfs refusing the
+# pool) and writes nothing unless FAKE_DAMAGED_WRITE=1.
 # FAKE_CLOBBER=SECTOR zeroes that one 512-byte sector: in the label gap, or
 # beside the pool block, a write that landed short of a whole 4 KiB block.
 # Then it idles until killed. Every argv goes to $STUB_LOG.
@@ -76,6 +82,12 @@ for a in "$@"; do
             serial="$FAKE_FAULT_SERIAL"; echo "FAULT BOOT" >> "$STUB_LOG"
         fi ;;
     esac
+    case "$prev $a" in "-drive file="*id=data*)
+        f="${a#file=}"; f="${f%%,*}"
+        if [ "$(head -c 3 "$f")" != LBA ]; then
+            serial="${FAKE_DAMAGED_SERIAL-$DAMAGED_SERIAL}" persist="${FAKE_DAMAGED_WRITE:-0}"
+        fi ;;
+    esac
     prev="$a"
 done
 prev=""
@@ -84,8 +96,10 @@ for a in "$@"; do
     if [ "$prev" = "-drive" ] && [ "$persist" = 1 ]; then
         case "$a" in *id=data*)
             f="${a#file=}"; f="${f%%,*}"
-            { printf 'STUBPOOL\n/var/\n/var/boots\n'; head -c 4070 /dev/zero; } |
-                dd of="$f" bs=4096 seek=16 iflag=fullblock conv=notrunc status=none
+            for label in 16 80 16256 16320; do
+                { printf 'GOLIATH2\n/var/\n/var/boots\n'; head -c 4070 /dev/zero; } |
+                    dd of="$f" bs=4096 seek="$label" count=1 iflag=fullblock conv=notrunc status=none
+            done
             if [ -n "${FAKE_CLOBBER:-}" ]; then
                 dd if=/dev/zero of="$f" bs=512 seek="$FAKE_CLOBBER" count=1 conv=notrunc status=none
             fi ;;
@@ -153,7 +167,7 @@ FAULT_LINES = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line()
 DESYNC = (FAULT_GAVE_UP + r"[nvme] command 0x1 timed out\n"
           r"[nvme] completion for cid 14, expected 15\n")
 # A stand-in for goliath2 with the two commands the boot runs, on a "pool"
-# that is the 4 KiB block at the end of the label gap, "STUBPOOL\n" and then
+# that is the 4 KiB block at the end of the label gap, "GOLIATH2\n" and then
 # one path per line: `check IMAGE` passes when the block is there and `ls
 # IMAGE` lists its paths. The real tool is a package build; the boot reads
 # the real disk with it.
@@ -162,16 +176,20 @@ import sys
 with open(sys.argv[2], "rb") as f:
     f.seek(65536)
     block = f.read(4096)
-if not block.startswith(b"STUBPOOL\\n"):
+if not block.startswith(b"GOLIATH2\\n"):
     sys.exit("goliath2: no label of any device verifies")
 if sys.argv[1] == "ls":
-    for path in block[len(b"STUBPOOL\\n"):].rstrip(b"\\0").decode().split():
+    for path in block[len(b"GOLIATH2\\n"):].rstrip(b"\\0").decode().split():
         print("  " + path)
 """
 
 
 GUARD_SERIAL = (r"kfs: block device 1 holds data that is not a goliath image; not using it\n"
                 r"  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n")
+
+
+DAMAGED_SERIAL = (r"kfs: block device 1 holds a goliath pool whose labels are all damaged; not using it\n"
+                  r"  [!!] Persistent storage (the pool's labels are all damaged; not formatted)\n")
 
 
 # --------------------------------------------------------------------------
@@ -289,6 +307,7 @@ def _run(tree, serial: str = "", *, persist=True, qemu=True,
         "FAKE_FAULT_SERIAL": serial + FAULT_LINES if fault is None else fault,
         "FAKE_PERSIST": "1" if persist else "0",
         "GUARD_SERIAL": GUARD_SERIAL,
+        "DAMAGED_SERIAL": DAMAGED_SERIAL,
         **(env_extra or {}),
     }
     return subprocess.run(["/bin/bash", str(tree["script"])], env=env,
@@ -310,7 +329,7 @@ def test_all_checks_pass_on_two_nvme_disks_and_no_virtio_blk(tree):
     assert r.returncode == 0, r.stdout + r.stderr
     assert f"read back the pattern (fnv1a={_pattern_fnv()}, 512-byte LBAs)" in r.stdout
     assert "PASS: harland-data is a Goliath 2 pool that checks clean" in r.stdout
-    assert "PASS: the label gap kept the pattern; 1 whole 4 KiB blocks changed" in r.stdout
+    assert "PASS: the label gap kept the pattern; 4 whole 4 KiB blocks changed" in r.stdout
     assert ("PASS (fault): a read after the fault returned what the disk holds "
             f"(fnv1a={_pattern_fnv(DATA_SECTORS - 200)})") in r.stdout
     assert "harland-data" in (keep / "nvme.log").read_text()
@@ -320,15 +339,18 @@ def test_all_checks_pass_on_two_nvme_disks_and_no_virtio_blk(tree):
     # harland-root must come first: it is block device 0, the initramfs.
     assert argv.index("harland-root") < argv.index("harland-data")
     assert "virtio-blk" not in argv
-    # Three boots: the guard boot, the one with storage-format, then the
-    # fault boot, which alone has fault-nvme.
-    assert len(argv.splitlines()) == 4
-    assert argv.splitlines()[3] == "FAULT BOOT"
+    # Four boots: the guard boot, the one with storage-format, the damaged
+    # boot, then the fault boot, which alone has fault-nvme.
+    assert len(argv.splitlines()) == 5
+    assert argv.splitlines()[4] == "FAULT BOOT"
     assert "PASS (fault): the late completion of cid 14 was dropped" in r.stdout
     assert "fault-nvme" in (keep / "nvme-fault.log").read_text()
     assert "PASS (guard): kfs refused harland-data" in r.stdout
     assert "PASS (guard): harland-data still holds the pattern" in r.stdout
     assert "not using it" in (keep / "nvme-guard.log").read_text()
+    assert "PASS (damaged): kfs refused the pool" in r.stdout
+    assert "PASS (damaged): harland-data is unchanged" in r.stdout
+    assert "whose labels are all damaged" in (keep / "nvme-damaged.log").read_text()
 
 
 # --------------------------------------------------------------------------
@@ -351,6 +373,15 @@ def test_guard_boot_that_writes_the_data_disk_fails(tree):
     r = _run(tree, PASSED, env_extra={"FAKE_GUARD_WRITE": "1"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL (guard): the boot without storage-format wrote" in r.stdout
+
+
+@pytest.mark.integration
+def test_damaged_boot_that_formats_the_pool_fails(tree):
+    """kfs takes a pool whose four labels are damaged for a blank disk."""
+    r = _run(tree, PASSED, env_extra={"FAKE_DAMAGED_SERIAL": PERSIST, "FAKE_DAMAGED_WRITE": "1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL (damaged): kfs did not log" in r.stdout
+    assert "FAIL (damaged): the boot wrote" in r.stdout
 
 
 @pytest.mark.integration

@@ -52,6 +52,32 @@ print(h)
 EOF
 }
 
+# pattern_damage_labels IMG: flip one byte of each of the four labels of the
+# pool on IMG (goliath's label_byte: two after the gap, two at the end) and
+# zero the gap. Status 1, writing nothing, when a label is not a pool's.
+pattern_damage_labels() {
+    python3 - "$1" "$PATTERN_GAP_SECTORS" <<'EOF'
+import sys
+LABEL_SIZE = 262144
+FLIPPED = 20    # in the feature words: past the magic, under the hash
+gap = int(sys.argv[2]) * 512
+with open(sys.argv[1], "r+b") as f:
+    size = f.seek(0, 2)
+    labels = [gap, gap + LABEL_SIZE, size - 2 * LABEL_SIZE, size - LABEL_SIZE]
+    for at in labels:
+        f.seek(at)
+        if f.read(8) != b"GOLIATH2":
+            sys.exit(f"no pool label at byte {at}")
+    for at in labels:
+        f.seek(at + FLIPPED)
+        byte = f.read(1)[0]
+        f.seek(at + FLIPPED)
+        f.write(bytes([byte ^ 1]))
+    f.seek(0)
+    f.write(bytes(gap))
+EOF
+}
+
 # pattern_pool_check IMG: print a PASS or FAIL line for each check of the
 # pool kfs wrote over the pattern disk IMG; status 1 if any failed.
 #   - goliath2 check finds nothing wrong: every state the boot committed

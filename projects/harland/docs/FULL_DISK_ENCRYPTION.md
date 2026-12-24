@@ -282,9 +282,8 @@ ciphertext with probability 2^-4096, and a sector of zeros written through
 the layer is ciphertext on disk like any other.
 
 So a new volume looks blank, and its first mount formats a pool there. The
-blank test is stricter than a plain disk's (`BlankRule.Unwritten`,
-`fs/storage_claim.ritz`): the slot-header area *and* the first block of each
-of the pool's four labels must read as zero. Under a wrong key a used
+blank test is a plain disk's (`fs/storage_claim.ritz`): the slot-header area
+*and* the pool's four labels must read as zero. Under a wrong key a used
 pool's labels decrypt to noise, so it is foreign, never blank, and is not
 formatted over. What this reveals to an attacker at rest is which sectors
 were never written, which the zeros on disk already show. An attacker who

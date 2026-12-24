@@ -156,6 +156,8 @@ pub fn pmm_get_free_pages() -> u64
 # Serves sectors of the disk image blk_stub_set gave it; every 4th read fails
 # (once: the retry is the next call).
 BLK_STUB = """\
+import ritzlib.option { Option }
+
 pub struct VirtioBlkDevice
     capacity: u64
 
@@ -190,6 +192,9 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
     if n == 0
         return @g_dev
     null
+
+pub fn virtio_blk_number(dev: *VirtioBlkDevice) -> Option<i32>
+    if dev == @g_dev then Some(0) else None
 
 pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
     g_calls = g_calls + 1

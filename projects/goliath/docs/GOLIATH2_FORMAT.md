@@ -106,7 +106,11 @@ the hash id the label names, so a pool keeps verifying under the hash it
 was formatted with and the id itself is covered. `label_seal` encodes and
 stores the digest; `label_verify` returns the label only when it decodes
 and the digest matches, and None for a blank, torn or rotted label, since
-any of the four will do.
+any of the four will do. A device none of whose labels verifies does not
+mount, but it is not blank either while a label still has its magic or a
+ring a state that verifies: `label_area` (`src/label_area.ritz`) tells such a
+pool from four labels never written, and whoever formats devices unasked
+must format only the latter.
 
 **The pool hash.** A pool formatted by Goliath 2 hashes with BLAKE3-256,
 hash id 2 (`HASH_ALG_DEFAULT`): every new block, the label and the
