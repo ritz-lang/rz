@@ -191,38 +191,30 @@ def test_release_disk_ids_follow_the_version(tmp_path):
 @pytest.mark.integration
 def test_release_pack_refuses_a_bad_initramfs(repo, tmp_path):
     """The test layer, the development signing chain, another version's
-    os-release, a layer over budget: each refused, and no dist left
-    behind."""
+    os-release: each refused, and no dist left behind."""
 
-    def check(extra, budgets, want):
+    def check(extra, want):
         inputs = _inputs(tmp_path, repo, extra)
         dist = tmp_path / "dist"
-        saved = dict(ib.LAYER_BUDGETS)
-        ib.LAYER_BUDGETS.update(budgets)
-        try:
-            with pytest.raises(ib.ReleaseError, match=want):
-                ib.pack_release(repo, dist, inputs, DEV)
-        finally:
-            ib.LAYER_BUDGETS.clear()
-            ib.LAYER_BUDGETS.update(saved)
+        with pytest.raises(ib.ReleaseError, match=want):
+            ib.pack_release(repo, dist, inputs, DEV)
         assert not dist.exists() or not any(dist.iterdir()), list(dist.iterdir())
 
     other = iv.os_release(iv.Version("0.1.0", "0.1.0", "000000000000")).encode()
     assert_rows(check, [
-        ("test-layer", ({"./test/hello": b"t"}, {}, r"test layer")),
-        ("test-dir", ({"./test/": b""}, {}, r"test layer")),
-        ("dev-root", ({"./etc/keys/dev/root.pub": b"r"}, {}, r"development signing chain")),
-        ("dev-signer", ({"./etc/keys/dev-signer/release.key": b"k"}, {},
+        ("test-layer", ({"./test/hello": b"t"}, r"test layer")),
+        ("test-dir", ({"./test/": b""}, r"test layer")),
+        ("dev-root", ({"./etc/keys/dev/root.pub": b"r"}, r"development signing chain")),
+        ("dev-signer", ({"./etc/keys/dev-signer/release.key": b"k"},
                         r"development signing chain")),
-        ("os-release", ({"./etc/os-release": other}, {}, r"os-release is not version")),
-        ("budget", ({}, {"src": 512}, r"layer src: 1024 bytes, budget 512")),
+        ("os-release", ({"./etc/os-release": other}, r"os-release is not version")),
     ])
 
 
 @pytest.mark.integration
 def test_release_manifest_schema(repo, tmp_path):
     """manifest.json: the version and commit, the compiler and toolchain,
-    every file's sha256 and size, each layer, the budgets and the plan."""
+    every file's sha256 and size, each layer and the plan."""
     git(repo, "tag", "indium-v1.0.0")
     commit = git(repo, "rev-parse", "HEAD")
     inputs = _inputs(tmp_path, repo)
@@ -234,7 +226,7 @@ def test_release_manifest_schema(repo, tmp_path):
     assert out.name == "indium-1.0.0"
     assert set(m) == {"schema", "version", "version_id", "build_id", "commit", "arch",
                       "compiler", "toolchain_key", "ritz1_release", "cmdline", "files",
-                      "layers", "budgets", "plan"}
+                      "layers", "plan"}
     assert (m["schema"], m["version"], m["version_id"]) == (1, "1.0.0", "1.0.0")
     assert (m["commit"], m["build_id"], m["arch"]) == (commit, commit[:12], "x86_64")
     assert m["compiler"] == {"name": "ritz1", "sha256": ib.sha256_file(inputs.compiler_bin)}
@@ -249,7 +241,6 @@ def test_release_manifest_schema(repo, tmp_path):
     assert sum(layer["bytes"] for layer in m["layers"].values()) == \
         4 * 2 * tarfile.BLOCKSIZE
     assert all(set(layer) == {"entries", "bytes", "sha256"} for layer in m["layers"].values())
-    assert m["budgets"] == {"layers": ib.LAYER_BUDGETS, "image": ib.IMAGE_BUDGET}
     assert m["plan"] == json.loads(inputs.plan.read_text())
 
 
@@ -277,15 +268,6 @@ def test_mkinitramfs_packs_test_only_with_the_test_layer(tmp_path):
         ("shipped", (None, [])),
         ("test", (tests, ["./test", "./test/hello"])),
     ])
-
-
-def test_release_budgets_are_the_documented_ones():
-    """docs/IMAGE_SIZE.md's Budgets table is LAYER_BUDGETS and IMAGE_BUDGET."""
-    text = (INDIUM / "docs" / "IMAGE_SIZE.md").read_text()
-    section = text.split("\n## Budgets\n", 1)[1].split("\n## ", 1)[0]
-    rows = dict(re.findall(r"^\| `(\w+)` \| ([\d,]+) \|", section, re.M))
-    want = {**ib.LAYER_BUDGETS, "image": ib.IMAGE_BUDGET}
-    assert {k: int(v.replace(",", "")) for k, v in rows.items()} == want
 
 
 def _recipe(text: str, target: str) -> str:
@@ -369,3 +351,116 @@ def test_every_packed_image_is_measured_before_it_replaces_the_last():
     pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
     size = "python3 ./tools/indium_build.py size $@.new"
     assert pack.index("--output $@.new") < pack.index(size) < pack.index("mv ")
+
+
+SOURCE = ("rz.toml", "projects/ritz/ritzlib/io.ritz", "projects/rllvm/tests/corpus/hello.ll")
+RECIPE = ("--file", "build/start.o:/lib/start.o", "--dir", "build/share:/share/steven",
+          "--layer", "build/src/src.tar")
+SHIPPED = ("./etc/os-release", "./bin/init", "./tmp", "./share/zoneinfo/UTC", "./lib/start.o",
+           "./share/steven/skills/ritz.md", "./src/rz/MANIFEST.sha256", "./src/rz/SOURCE_COMMIT",
+           "./share/ritzlib/io.ritz", *(f"./src/rz/{rel}" for rel in SOURCE))
+
+
+@pytest.fixture
+def source_repo(repo):
+    for rel in SOURCE:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x\n")
+    git(repo, "add", "-f", ".")
+    git(repo, "commit", "-qm", "source")
+    return repo
+
+
+@pytest.mark.integration
+def test_image_contents_refuses_what_the_recipe_did_not_ask_for(source_repo, tmp_path, capsys):
+    """Each stray is named by the topmost path that does not belong, with
+    why; what the recipe names ships, an object file included."""
+
+    def check(strays, args, refused):
+        tar = _tar(tmp_path / "image.tar", dict.fromkeys((*SHIPPED, *strays), b"x"))
+        rc = ib.cmd_contents(source_repo, [str(tar), *args])
+        err = capsys.readouterr().err
+        named = dict(re.findall(r"^  (/\S+): (.*)$", err, re.M))
+        assert set(named) == set(refused), err
+        assert all(why in named[path] for path, why in refused.items()), err
+        assert rc == (1 if refused else 0)
+
+    output, source, outside = "build output", "not a file the source layer ships", "outside"
+    assert_rows(check, [
+        ("clean", ((), RECIPE, {})),
+        ("object", (("./etc/foo.o",), RECIPE, {"/etc/foo.o": output})),
+        ("ir", (("./share/steven/m.ll", "./share/steven/m.bc"), RECIPE,
+                {"/share/steven/m.ll": output, "/share/steven/m.bc": output})),
+        ("object-beside-a-named-one", (("./lib/other.o",), RECIPE, {"/lib/other.o": output})),
+        ("build-dir", (("./share/steven/build/debug/a", "./share/steven/build/debug/b"), RECIPE,
+                       {"/share/steven/build": output})),
+        ("cache-dir", (("./share/steven/.ritz-cache-ritz1/a",), RECIPE,
+                       {"/share/steven/.ritz-cache-ritz1": output})),
+        ("git-dir", (("./etc/.git/HEAD",), RECIPE, {"/etc/.git": output})),
+        ("untracked-source", (("./src/rz/projects/rllvm/x.o", "./src/rz/build/a"), RECIPE,
+                              {"/src/rz/projects/rllvm/x.o": source, "/src/rz/build": source})),
+        ("worktree", (("./src/rz/.claude/worktrees/a/rz.toml",), RECIPE,
+                      {"/src/rz/.claude": source})),
+        ("ritzlib-view", (("./share/ritzlib/io.o",), RECIPE, {"/share/ritzlib/io.o": source})),
+        ("second-tree", (("./src/copy/rz.toml", "./home/me/f"), RECIPE,
+                         {"/src/copy": outside, "/home": outside})),
+        ("test-layer-unasked", (("./test/hello",), RECIPE, {"/test": outside})),
+        ("test-layer", (("./test/hello",), ("--test-dir", "build/t", *RECIPE), {})),
+        ("no-source-layer", ((), RECIPE[:4], {"/src": outside, "/share/ritzlib": outside})),
+    ])
+
+
+@pytest.mark.integration
+def test_image_contents_caps_a_long_list_and_counts_the_rest(source_repo, tmp_path, capsys):
+    strays = [f"./etc/{i:03}.o" for i in range(ib.REFUSED_SHOWN + 7)]
+    tar = _tar(tmp_path / "image.tar", dict.fromkeys(strays, b"x"))
+    assert ib.cmd_contents(source_repo, [str(tar), *RECIPE]) == 1
+    err = capsys.readouterr().err
+    assert err.count(".o: ") == ib.REFUSED_SHOWN and "and 7 more" in err, err
+
+
+@pytest.mark.integration
+def test_the_shipped_recipe_passes_its_own_contents_check():
+    """The Makefile's real recipe: every file the source layer ships from
+    this tree, each --file, and each --dir tree that is in the tree."""
+    out = subprocess.run(
+        ["make", "-n", "--no-print-directory", "-C", str(INDIUM), "--eval",
+         "print-recipe: ; echo $(DEVBOX_INITRAMFS)", "print-recipe"],
+        capture_output=True, text=True, check=True).stdout.split()[1:]
+    recipe = ib.image_recipe(ROOT, out)
+    names = [f"src/rz/{f.rel}" for f in ib.shipped_source(ROOT)] + sorted(recipe.files)
+    for flag, spec in zip(out[::2], out[1::2]):
+        src, _, dest = spec.partition(":")
+        if flag == "--dir":
+            names += [f"{dest.strip('/')}/{p.relative_to(INDIUM / src)}"
+                      for p in (INDIUM / src).rglob("*")]
+    assert "lib/ritz_start.o" in names and len(names) > 1000
+    assert ib.refused_entries(names, recipe) == {}
+
+
+def test_every_packed_image_has_its_contents_checked_against_its_recipe():
+    """The check reads the arguments the packer was given, before the image
+    replaces the last one."""
+    text = (INDIUM / "Makefile").read_text()
+    pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
+    contents = ("python3 ./tools/indium_build.py contents $@.new "
+                "$(1) $(DEVBOX_INITRAMFS)")
+    assert pack.index("--output $@.new") < pack.index(contents) < pack.index("mv ")
+
+
+def test_image_size_lists_the_largest_directories_and_files(tmp_path, capsys):
+    """A report, not a limit: the largest first, REPORT_TOP of each."""
+    kib = 1024
+    entries = {f"./etc/d{i:02}/f": bytes(kib * (i + 1)) for i in range(ib.REPORT_TOP + 2)}
+    entries["./src/rz/projects/doom/a/b/c"] = bytes(300 * kib)
+    entries["./src/rz/projects/doom/d"] = bytes(200 * kib)
+    tar = _tar(tmp_path / "image.tar", entries)
+    assert ib.cmd_size(_loader(tmp_path / "ws", "0x1000000"), [str(tar)]) == 0
+    out = capsys.readouterr().out
+    dirs, files = out.split("largest directories:\n", 1)[1].split("largest files:\n", 1)
+    files = files.splitlines()[:ib.REPORT_TOP]
+    assert re.fullmatch(r"\s+0\.5 MiB  /src/rz/projects/doom", dirs.splitlines()[0]), out
+    assert files[0].endswith("0.3 MiB  /src/rz/projects/doom/a/b/c"), out
+    assert files[1].endswith("0.2 MiB  /src/rz/projects/doom/d"), out
+    assert len([ln for ln in dirs.splitlines() if " MiB  /" in ln]) == ib.REPORT_TOP, out
+    assert "/etc/d00" not in out, out

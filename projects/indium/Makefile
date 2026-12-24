@@ -625,8 +625,9 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # its content: an unchanged tree reuses build/src/src.tar. The image is
 # packed to a scratch file and moved in only when its bytes changed
 # (mkinitramfs.py packs reproducibly), so a mode that finds the image current
-# replaces nothing. $(1): mkinitramfs.py's arguments beyond /bin and the
-# dev-box layer.
+# replaces nothing. An image holding anything these arguments did not ask for
+# (build output, an untracked source file, a stray tree) is refused.
+# $(1): mkinitramfs.py's arguments beyond /bin and the dev-box layer.
 IMAGE_INPUTS = initramfs-bin $(wildcard services/*.toml) $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 define PACK_IMAGE
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
@@ -635,6 +636,7 @@ define PACK_IMAGE
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		$(1) $(DEVBOX_INITRAMFS) --output $@.new
 	python3 $(ALPINE_TREE) check-image $@.new
+	python3 ./tools/indium_build.py contents $@.new $(1) $(DEVBOX_INITRAMFS)
 	python3 ./tools/indium_build.py size $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 endef

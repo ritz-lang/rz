@@ -492,7 +492,7 @@ def boot_tree(tmp_path):
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     (root / "projects/indium/tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
-    for name in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py",
+    for name in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py", "src_layer.py",
                  "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
     (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)

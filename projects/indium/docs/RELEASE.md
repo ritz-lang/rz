@@ -80,7 +80,9 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
    ```
 
    `release` refuses a dirty tree, and an untagged commit unless
-   `RELEASE_DEV=1` (the version is then `-dev`). `test_release_boot.sh
+   `RELEASE_DEV=1` (the version is then `-dev`). It also refuses an image
+   holding build output or anything else its recipe did not ask for,
+   naming the paths ([`IMAGE_SIZE.md`](IMAGE_SIZE.md)). `test_release_boot.sh
    [DIST_DIR]` boots the newest dist's disk as a user would (the disk
    alone, under OVMF, nothing from the host), checks `SHA256SUMS`, that
    the banner names this version, and that it reaches the default mode

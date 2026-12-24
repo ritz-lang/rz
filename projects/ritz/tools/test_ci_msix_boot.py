@@ -660,7 +660,7 @@ def _make_tree(tmp_path: Path) -> dict:
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace: here, indium's init.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    for name in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py",
+    for name in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py", "src_layer.py",
                  "phase.py"):
         shutil.copy(
             REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name

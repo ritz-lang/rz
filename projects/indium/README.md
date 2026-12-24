@@ -144,14 +144,16 @@ tools/test_release_boot.sh   # boot the newest dist/indium-<ver>/ under OVMF
 `make release` refuses a dirty tree, an `INDIUM_VERSION` override and,
 without `RELEASE_DEV=1`, a commit with no `indium-v*` tag. It builds the
 shipped image (no `/test` layer, no Steven account) and the kernel with
-ritz1, then writes `dist/indium-<ver>/`:
+ritz1, refuses an image holding anything its recipe did not ask for, such
+as build output (`docs/IMAGE_SIZE.md`, What the image may hold), then writes
+`dist/indium-<ver>/`:
 
 | File | What it is |
 |---|---|
 | `indium-<ver>-x86_64.img` | the boot disk: GPT + FAT32 ESP holding `EFI/BOOT/BOOTX64.EFI`, `harland/kernel.elf`, `harland/initramfs.tar` and `harland/cmdline` (`quiet -- mode=prism-v2`), nothing else |
 | `indium-<ver>-x86_64.img.zst` | the same, zstd level 19 |
 | `BOOTX64.EFI`, `kernel.elf`, `initramfs.tar` | the boot files, loose |
-| `manifest.json` | version, commit, compiler and its sha256, toolchain key, the ritz1 release cut from the commit (if any), the command line, every file's sha256 and size, each initramfs layer's size and sha256 against its budget (`docs/IMAGE_SIZE.md`, Budgets), and the image plan |
+| `manifest.json` | version, commit, compiler and its sha256, toolchain key, the ritz1 release cut from the commit (if any), the command line, every file's sha256 and size, each initramfs layer's size and sha256, and the image plan |
 | `SHA256SUMS` | every file above |
 
 Two builds of one commit write the same bytes: the disk's GUIDs and FAT

@@ -61,7 +61,18 @@ package that fails stops no other; the last line names every one that did.
                                   headroom: how much it can grow before the
                                   UEFI loader refuses to read it
                                   (BOOT_FILE_MAX in LOADER_SRC). An image
-                                  past that limit fails
+                                  past that limit fails. Then its largest
+                                  directories and files, a report only
+  indium_build.py contents TAR [mkinitramfs.py option]...
+                                  refuse a packed image that holds anything
+                                  its recipe, the options mkinitramfs.py
+                                  packed it with, did not ask for: a file
+                                  under /src/rz or /share/ritzlib that the
+                                  source layer does not ship, build output
+                                  anywhere else (an object file, a build,
+                                  cache or .git directory) unless a --file
+                                  names it, or a path outside the recipe's
+                                  directories
 
   indium_build.py release check
                   refuse a dirty tree, an INDIUM_VERSION override and,
@@ -74,8 +85,7 @@ package that fails stops no other; the last line names every one that did.
                   release_artifacts): the boot disk holding exactly the
                   four boot files, its zstd, the loose files, manifest.json
                   and SHA256SUMS. Refuses an initramfs with a /test entry,
-                  one whose /etc/os-release names another version, and a
-                  layer over its size budget (LAYER_BUDGETS)
+                  and one whose /etc/os-release names another version
 
 Environment: COMPILER, the compiler for packages without an applied pin
 (unset: rz's default); INDIUM_WORKSPACE (default: the repository holding
@@ -96,6 +106,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -106,6 +117,8 @@ import subprocess
 import sys
 import tarfile
 import time
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -119,6 +132,7 @@ import elf_strip  # noqa: E402
 import indium_version  # noqa: E402
 import package_pool  # noqa: E402
 import phase  # noqa: E402
+import src_layer  # noqa: E402
 
 TARGET_OS = "harland"
 NAME_SUFFIX = ".harland"
@@ -558,7 +572,8 @@ def stage_one(src: Path, dest: Path, want: str, strip: bool = False) -> bool:
 
 USAGE = ("usage: indium_build.py plan [--json] | packages | "
          "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only [--with PACKAGE]... | host PACKAGE BIN | size TAR | release check | release pack ...")
+         "stage --build-only [--with PACKAGE]... | host PACKAGE BIN | size TAR | "
+         "contents TAR [mkinitramfs.py option]... | release check | release pack ...")
 
 
 def usage() -> int:
@@ -639,18 +654,21 @@ DEVBOX_LAYER = "devbox"
 # image's, whose secret release key signs anything its own root trusts. A
 # release ships neither.
 DEV_KEY_PREFIXES = ("etc/keys/dev/", "etc/keys/dev-signer/")
-# The most each layer of the shipped initramfs may take, in tar bytes, and
-# the disk image: docs/IMAGE_SIZE.md, "Budgets", holds the same table.
 MIB = 1024 * 1024
-LAYER_BUDGETS = {
-    "base": MIB // 2,
-    "bin": 192 * MIB,
-    "devbox": 16 * MIB,
-    "src": 176 * MIB,
-}
-IMAGE_BUDGET = 384 * MIB
 # The UEFI loader, whose BOOT_FILE_MAX is the largest initramfs it reads.
 LOADER_SRC = "projects/harland/boot/src/main.ritz"
+# `size` lists this many directories and files, a directory being the first
+# REPORT_DEPTH parts of a path: a package is /src/rz/projects/NAME.
+REPORT_TOP = 10
+REPORT_DEPTH = 4
+# The directories mkinitramfs.py fills in every image, whatever its options.
+PACKER_DIRS = ("bin", "etc", "tmp", "share/zoneinfo", "share/fonts")
+SOURCE_ROOT = src_layer.IMAGE_ROOT.removeprefix("./")
+RITZLIB_VIEW = src_layer.RITZLIB_VIEW.removeprefix("./")
+BUILD_OUTPUT = re.compile(r".*\.(o|ll|bc|a|pyc|ritz\.sig)|build|\.build|\.git|__pycache__|"
+                          r"worktrees|\.[\w-]*(cache|store)[\w-]*")
+# `contents` names this many refused paths, then counts the rest.
+REFUSED_SHOWN = 20
 
 
 class ReleaseError(Exception):
@@ -762,14 +780,19 @@ def cmd_size(root: Path, args: list[str]) -> int:
     if len(args) != 1:
         return usage()
     tar_path = Path(args[0])
-    layers: dict[str, int] = {}
+    layers: Counter[str] = Counter()
+    dirs: Counter[str] = Counter()
+    files: Counter[str] = Counter()
     with tarfile.open(tar_path) as tar:
         for m in tar:
-            layer = layer_of(m.name)
-            layers[layer] = layers.get(layer, 0) + _tar_bytes(m)
+            layers[layer_of(m.name)] += _tar_bytes(m)
+            if not m.isdir():
+                path = m.name.removeprefix("./")
+                files[path] = _tar_bytes(m)
+                dirs["/".join(path.split("/")[:-1][:REPORT_DEPTH])] += _tar_bytes(m)
     size, limit = tar_path.stat().st_size, loader_file_limit(root)
     parts = ", ".join(f"{name} {n / MIB:.1f}"
-                      for name, n in sorted(layers.items(), key=lambda kv: -kv[1]))
+                      for name, n in layers.most_common())
     print(f"{tar_path.name}: {size / MIB:.1f} MiB ({parts})")
     if size > limit:
         print(f"FAIL: {tar_path}: {size - limit} bytes over the {limit / MIB:.1f} MiB "
@@ -777,17 +800,122 @@ def cmd_size(root: Path, args: list[str]) -> int:
         return EXIT_FAIL
     print(f"{tar_path.name}: headroom {limit - size} bytes ({(limit - size) / MIB:.1f} MiB) "
           f"under the {limit / MIB:.1f} MiB the UEFI loader reads")
+    for title, sizes in (("directories", dirs), ("files", files)):
+        print(f"largest {title}:")
+        for path, n in sizes.most_common(REPORT_TOP):
+            print(f"{n / MIB:8.1f} MiB  /{path}")
     return 0
 
 
-def check_budgets(layers: dict, image_bytes: int) -> None:
-    over = [f"layer {name}: {entry['bytes']} bytes, budget {LAYER_BUDGETS[name]}"
-            for name, entry in layers.items() if entry["bytes"] > LAYER_BUDGETS[name]]
-    if image_bytes > IMAGE_BUDGET:
-        over.append(f"image: {image_bytes} bytes, budget {IMAGE_BUDGET}")
-    if over:
-        raise ReleaseError("over the size budget (docs/IMAGE_SIZE.md, Budgets):\n  "
-                           + "\n  ".join(over))
+def shipped_source(root: Path) -> list[src_layer.Tracked]:
+    """The files of the tree at `root` that its source layer ships."""
+    exclude = root / "projects" / "indium" / src_layer.DEFAULT_EXCLUDE.name
+    return src_layer.tracked(root, src_layer.read_exclude(exclude))
+
+
+def _with_parents(paths: Iterable[str]) -> frozenset[str]:
+    """`paths` and every directory above one."""
+    found: set[str] = set()
+    for path in paths:
+        while path and path not in found:
+            found.add(path)
+            path = path.rpartition("/")[0]
+    return frozenset(found)
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """What an image was asked to hold, as paths with no leading slash."""
+    files: frozenset[str]       # each --file
+    dirs: frozenset[str]        # the trees that may hold any file but build output
+    source: frozenset[str]      # the source layer's paths and their parents
+
+    def refuses(self, path: str, parents: frozenset[str]) -> str | None:
+        """Why the image may not hold `path`, whose own parents it may."""
+        if path in self.files or path in parents:
+            return None
+        if path.startswith((f"{SOURCE_ROOT}/", f"{RITZLIB_VIEW}/")) and self.source:
+            return None if path in self.source else "not a file the source layer ships"
+        if BUILD_OUTPUT.fullmatch(path.rpartition("/")[2]):
+            return "build output"
+        if any(path.startswith(f"{d}/") for d in self.dirs):
+            return None
+        return "outside every directory the recipe names"
+
+
+def image_recipe(root: Path, args: list[str]) -> Recipe:
+    """The recipe in mkinitramfs.py's options `args`; ValueError for one
+    this does not know. A --layer is the source layer of the tree at `root`."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    for flag in ("--file", "--dir", "--layer"):
+        parser.add_argument(flag, action="append", default=[])
+    for flag in ("--test-dir", "--dev-keys"):
+        parser.add_argument(flag)
+    try:
+        got, unknown = parser.parse_known_args(args)
+    except argparse.ArgumentError as e:
+        raise ValueError(str(e)) from e
+    if unknown:
+        raise ValueError(f"unknown recipe option: {' '.join(unknown)}")
+
+    def dests(specs: list[str]) -> list[str]:
+        return [spec.partition(":")[2].strip("/") for spec in specs]
+
+    source: list[str] = []
+    if got.layer:
+        rels = [f.rel for f in shipped_source(root)]
+        source = [f"{SOURCE_ROOT}/{rel}"
+                  for rel in (*rels, src_layer.MANIFEST, src_layer.SOURCE_COMMIT)]
+        source += [RITZLIB_VIEW + rel.removeprefix(src_layer.RITZLIB) for rel in rels
+                   if rel.startswith(f"{src_layer.RITZLIB}/")]
+    return Recipe(frozenset(dests(got.file)),
+                  frozenset((*PACKER_DIRS, *dests(got.dir), *(["test"] if got.test_dir else []))),
+                  _with_parents(source))
+
+
+def refused_entries(names: Iterable[str], recipe: Recipe) -> dict[str, str]:
+    """Each path among `names` that `recipe` did not ask for, and why. A
+    refused directory stands for everything below it."""
+    parents = _with_parents((*recipe.files, *recipe.dirs)) | recipe.source
+    allowed: set[str] = set()
+    refused: dict[str, str] = {}
+    for name in names:
+        path = ""
+        for part in name.removeprefix("./").strip("/").split("/"):
+            path = f"{path}/{part}" if path else part
+            if path in allowed:
+                continue
+            if path in refused:
+                break
+            why = recipe.refuses(path, parents)
+            if why:
+                refused[path] = why
+                break
+            allowed.add(path)
+    return refused
+
+
+def cmd_contents(root: Path, args: list[str]) -> int:
+    if not args:
+        return usage()
+    tar_path = Path(args[0])
+    try:
+        recipe = image_recipe(root, args[1:])
+    except (ValueError, src_layer.StageError) as e:
+        print(f"FAIL: {tar_path}: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    with tarfile.open(tar_path) as tar:
+        names = [m.name for m in tar]
+    refused = sorted(refused_entries(names, recipe).items())
+    if not refused:
+        print(f"{tar_path.name}: {len(names)} entries, all from the recipe")
+        return 0
+    print(f"FAIL: {tar_path} holds what its recipe did not ask for:", file=sys.stderr)
+    for path, why in refused[:REFUSED_SHOWN]:
+        print(f"  /{path}: {why}", file=sys.stderr)
+    if len(refused) > REFUSED_SHOWN:
+        print(f"  and {len(refused) - REFUSED_SHOWN} more", file=sys.stderr)
+    return EXIT_FAIL
 
 
 def ritz1_release(seeds: Path, commit: str) -> str | None:
@@ -848,7 +976,6 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
             shutil.copyfile(src, work / name)
         mkec2disk.build_release(work / img_name, work / "BOOTX64.EFI", work / "kernel.elf",
                                 work / "initramfs.tar", inputs.cmdline, v.version)
-        check_budgets(layers, (work / img_name).stat().st_size)
         compress(work / img_name, work / zst_name)
         files = [{"name": n, "sha256": sha256_file(work / n), "size": (work / n).stat().st_size}
                  for n in names if n not in ("manifest.json", "SHA256SUMS")]
@@ -866,7 +993,6 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
             "cmdline": inputs.cmdline,
             "files": files,
             "layers": layers,
-            "budgets": {"layers": dict(sorted(LAYER_BUDGETS.items())), "image": IMAGE_BUDGET},
             "plan": json.loads(inputs.plan.read_text()),
         }
         (work / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
@@ -929,6 +1055,8 @@ def main(argv: list[str]) -> int:
         return cmd_release(root, argv[1:])
     if argv[0] == "size":
         return cmd_size(root, argv[1:])
+    if argv[0] == "contents":
+        return cmd_contents(root, argv[1:])
     try:
         plan = make_plan(root)
     except PlanError as e:

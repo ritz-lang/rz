@@ -1160,7 +1160,7 @@ same dependency C4 has.
 | M7 | C6 | `indium-test`: every boot script boots it with a command line and packs nothing | no `mkinitramfs.py` call outside the image build; every boot test green; marker files retired | M6 |
 | M8 | C3 | The convention: schema keys, the planner, the rewritten guard test; `initramfs.pkgs` and `stage_initramfs.sh` deleted | the plan reproduces today's image; adding a Harland `[[bin]]` ships it with no other edit; both drift directions fail the test | M2, M3 |
 | M9 | C3 | The moves of section 5.4, one destination per change | names unchanged but for the noted exceptions; every boot test green; `projects/indium/ritz.toml` declares one binary | M8, M6 |
-| M10 | C5 | `-Os` for freestanding targets (#5515); a compressed initramfs container; hard-link entries (landed with M11); deduplicated ritzlib text; per-layer size budgets enforced by a test | the budgets in `IMAGE_SIZE.md`; the build log reports each layer; #5515 shows as one full miss, then reuse | M1, M3 |
+| M10 | C5 | `-Os` for freestanding targets (#5515); a compressed initramfs container; hard-link entries (landed with M11); deduplicated ritzlib text; a contents check that refuses build output in the image | the check in `IMAGE_SIZE.md`; the build log reports each layer; #5515 shows as one full miss, then reuse | M1, M3 |
 | M11 | C4 | The `src` layer: staging from tracked files, the exclude file, the real `rz.toml`, `/share/ritzlib` as a view, the superseded dev-box extras removed | on the guest: `rz list` shows every project, `src_check` passes, a package under `/src/rz` builds with the guest toolchain; the measured size delta is recorded | M3, M10 |
 
 M1 and M2 are independent and can run side by side after M0. M5 can start

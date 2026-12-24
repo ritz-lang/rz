@@ -46,7 +46,8 @@ from the tree at `bbafff7a5`, in MiB of tar:
   RAM, where it is unpacked.
 
 Every image build prints the per-layer line and the headroom, and fails past
-the loader's limit; `tools/indium_build.py size TAR` prints them for any tar.
+the loader's limit; `tools/indium_build.py size TAR` prints them for any tar
+([What the image may hold](#what-the-image-may-hold)).
 
 ### Without the code a program never reaches
 
@@ -285,29 +286,34 @@ exists).
 Order: **(1) first** — it is the biggest win and makes (2)'s absolute saving
 proportional, then (2), then (3). (4) is free.
 
-## Budgets
+## What the image may hold
 
-The most each layer of the shipped initramfs may take, in tar bytes (headers
-and padding included), and the release disk image. `make release` refuses a
-build over any of them (`LAYER_BUDGETS` and `IMAGE_BUDGET` in
-`tools/indium_build.py`, which a test holds to this table), and its
-`manifest.json` records each layer's size beside its budget. A layer is
-chosen by image path: `/src` and `/share/ritzlib` are `src`, `/bin` is `bin`,
-`/etc`, `/tmp` and `/share/zoneinfo` are `base`,
-and the rest is `devbox`. The release has no `test` layer.
+Nothing limits the image to a number of bytes chosen in advance: a release's
+size is a report, and what must not grow it is refused by name. Every image
+build runs two commands of `tools/indium_build.py` on the tar it packed, and
+`make release` packs its image the same way:
 
-The numbers are ceilings about 15% over the image as measured at the first
-release build (bin 167,778,304; src 153,678,848; devbox 14,515,712; base
-406,016; the tar 336,384,000 bytes). The reductions above lower them; a
-budget is never raised to fit a build.
+- `contents` compares the tar with its recipe, the arguments
+  `mkinitramfs.py` packed it with, and fails naming each path the recipe did
+  not ask for:
+  - `/src/rz` and `/share/ritzlib` hold the files `tools/src_layer.py` ships,
+    which git tracks, and nothing else;
+  - elsewhere, build output is refused (`*.o`, `*.ll`, `*.bc`, `*.a`, a
+    `build`, cache, `.git` or `worktrees` directory), except a file a `--file`
+    names, as `/lib/ritz_start.o` is;
+  - a path outside the directories the recipe fills is refused, so a second
+    source tree anywhere is.
+- `size` prints the size of each layer and the ten largest directories and
+  files. It fails only for an image over `BOOT_FILE_MAX` (1 GiB), the most
+  the UEFI loader reads.
 
-| Budget | Bytes |
-|---|---:|
-| `base` | 524,288 |
-| `bin` | 201,326,592 |
-| `devbox` | 16,777,216 |
-| `src` | 184,549,376 |
-| `image` | 402,653,184 |
+That limit is the only ceiling, and it comes from the loader. The supported
+media add none: a 40 GB card holds far more than the loader reads.
+
+A release's `manifest.json` records each layer's size. A layer is chosen by
+image path: `/src` and `/share/ritzlib` are `src`, `/bin` is `bin`, `/etc`,
+`/tmp` and `/share/zoneinfo` are `base`, and the rest is `devbox`. The release
+has no `test` layer.
 
 ## Reproduce
 
