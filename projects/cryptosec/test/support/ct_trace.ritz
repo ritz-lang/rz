@@ -15,14 +15,16 @@
 # process, so the handlers end with the test.
 
 import ritzlib.fs { read_file }
+import ritzlib.mapping { PageAccess, protect_pages }
 import ritzlib.strview { StrView }
 import ritzlib.sys {
-    sys_exit, sys_mprotect, sys_rt_sigaction, PROT_NONE, PROT_READ, SA_RESTORER, SIGSEGV, SIGTRAP,
+    sys_exit, sys_rt_sigaction, SA_RESTORER, SIGSEGV, SIGTRAP,
 }
 
 const SA_SIGINFO: i64 = 4
 const KERNEL_SIGSET_BYTES: i64 = 8
 const EXIT_LOST: i32 = 125                  # the traced code faulted by itself
+const EXIT_UNPROTECTED: i32 = 126           # mprotect(2) refused a region
 
 # siginfo_t's fields, and where x86-64's ucontext_t keeps two registers.
 const SI_CODE: i64 = 8
@@ -66,10 +68,14 @@ var g_tables: u64 = 0
 fn mix(hash: u64, value: i64) -> u64
     (hash ^ (value as u64)) *% FNV_PRIME
 
-fn protect_regions(prot: i32)
+fn protect_regions(access: PageAccess)
     for i in 0..g_region_count
-        sys_mprotect(g_regions[i].start as *u8, g_regions[i].len, prot)
-    g_exposed = prot == PROT_READ
+        match protect_pages(g_regions[i].start, g_regions[i].len, access)
+            Ok(_) => pass
+            Err(_) => sys_exit(EXIT_UNPROTECTED)
+    g_exposed = match access
+        PageAccess.Read => true
+        _ => false
 
 fn in_regions(addr: i64) -> bool
     for i in 0..g_region_count
@@ -100,16 +106,16 @@ fn on_signal(signum: i32, info: *u8, context: *u8)
             sys_exit(EXIT_LOST)
         g_table_reads += 1
         g_tables = mix(g_tables, addr)
-        protect_regions(PROT_READ)
+        protect_regions(PageAccess.Read)
         return
     if *((info + SI_CODE) as *i32) == SI_KERNEL
         *eflags = *eflags ^ EFLAGS_TF
-        protect_regions(if (*eflags & EFLAGS_TF) != 0 then PROT_NONE else PROT_READ)
+        protect_regions(if (*eflags & EFLAGS_TF) != 0 then PageAccess.NoAccess else PageAccess.Read)
         return
     g_steps += 1
     g_path = mix(g_path, rip)
     if g_exposed
-        protect_regions(PROT_NONE)
+        protect_regions(PageAccess.NoAccess)
 
 fn handle(signum: i32)
     let entry: fn(i32, *u8, *u8) = on_signal

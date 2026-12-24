@@ -153,3 +153,45 @@ LEGAL = {
 @pytest.mark.parametrize("name", sorted(LEGAL))
 def test_a_fitting_pointer_or_converted_enum_still_runs(run_with, name, compiler):
     assert run_with(compiler, name, HEADER + LEGAL[name] + "\n") == 7
+
+
+# A variant that shares its name with a const is still the variant: `Key.H`
+# beside `const H: u32` is a `Key`, not the const's integer.  Each program
+# returns 7.
+SHADOWED_HEADER = """\
+enum Key
+    G
+    H
+
+const H: u32 = 240
+
+struct Pad
+    n: i64
+
+impl Pad
+    fn press(self: @Pad, k: Key) -> i64
+        match k
+            Key.G => self.n
+            Key.H => self.n + 1
+
+fn tap(k: Key) -> i64
+    match k
+        Key.G => 1
+        Key.H => 2
+
+pub fn main() -> i32
+    let pad: Pad = Pad { n: 4 }
+"""
+
+SHADOWED = {
+    "free_call_arg": "    return (tap(Key.H) + 5) as i32",
+    "method_call_arg": "    return (pad.press(Key.H) + 2) as i32",
+    "let_slot": "    let k: Key = Key.H\n    return (tap(k) + H as i64 - 235) as i32",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(SHADOWED))
+def test_a_variant_named_like_a_const_is_the_variant(run_with, name, compiler):
+    assert run_with(compiler, name, SHADOWED_HEADER + SHADOWED[name] + "\n") == 7

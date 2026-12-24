@@ -864,6 +864,7 @@ must not outlive it.
 | `m.len()` | `fn() -> i64` | How many bytes are mapped |
 | `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the memory of the whole pages inside bytes `[start, end)` (the last page counts as whole; the range is clamped to the mapping). On Linux a page given back reads from its file again when next touched, or as zero if anonymous; Harland gives nothing back. `Err` from madvise(2) |
 | `MappedMemory.of_file` | `fn(fd: i32, len: i64, access: FileAccess) -> Result<MappedMemory, Errno>` | The first `len` bytes of the file behind `fd`, mapped `FileAccess.ReadPrivate` or `FileAccess.ReadWriteShared`; `Err(Inval)` for `len <= 0`, `BadF` for a closed fd, `Acces` for an fd without the mode `access` needs. Linux only. Takes the descriptor's number so `ritzlib.mapping` imports no `ritzlib.fd`; programs call `ritzlib.file_mapping`'s `map_read` / `map_shared`, which take an `@Fd` and give a `MappedFile` |
+| `protect_pages` | `fn(start: i64, len: i64, access: PageAccess) -> Result<(), Errno>` | Set the pages `[start, start + len)` to `PageAccess.NoAccess`, `Read` or `ReadWrite`; they need not come from this module (a program's own read-only data). `start` must be page-aligned, the last page counts as whole. `Err(Inval)` for a misaligned start, `NoMem` for a range not mapped, from mprotect(2). Linux only |
 
 A mapping that must outlive every frame (one a global's view points into)
 is held behind a pointer allocated once, since a global can't hold a `Drop`

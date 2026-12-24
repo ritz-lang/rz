@@ -165,11 +165,11 @@ KERNEL = {
     "cryptosec/lib/blake3.ritz": {
         "blake3": (1968, 1952),
         "Blake3_new": (2064, 224),
-        "Blake3_update": (480, 576),
+        "Blake3_update": (480, 592),
     },
     "cryptosec/lib/fde_header.ritz": {
         "header_parse": (18208, 3344),
-        "headers_attach": (14448, 6848),
+        "headers_attach": (14464, 6848),
         "newer_header": (3504, 128),
     },
 }
