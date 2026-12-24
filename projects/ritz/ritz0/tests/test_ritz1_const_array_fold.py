@@ -14,6 +14,7 @@ exits with something else otherwise. ritz0 is the oracle.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -282,7 +283,8 @@ def test_ritz1_emits_folded_global(ritz1_bin: Path, tmp_path: Path) -> None:
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "ir", I32_NEG_REPRO)
     assert comp.returncode == 0, comp.stderr
     ir = ll.read_text()
-    assert "@T = internal constant [3 x i32] [i32 -5, i32 3, i32 -7]" in ir, ir
+    assert re.search(r"^@T__[0-9a-f]{8} = internal constant \[3 x i32\] \[i32 -5, i32 3, i32 -7\]$",
+                     ir, re.M), ir
 
 
 @pytest.mark.integration
@@ -291,7 +293,8 @@ def test_ritz1_emits_fill_global(ritz1_bin: Path, tmp_path: Path) -> None:
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "fill_ir", FILL_EXPR)
     assert comp.returncode == 0, comp.stderr
     ir = ll.read_text()
-    assert "@T = internal constant [4 x i32] [i32 3, i32 3, i32 3, i32 3]" in ir, ir
+    assert re.search(r"^@T__[0-9a-f]{8} = internal constant \[4 x i32\] \[i32 3, i32 3, i32 3, i32 3\]$",
+                     ir, re.M), ir
     assert "inttoptr i64 0" not in ir, ir
 
 

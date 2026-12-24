@@ -1,7 +1,7 @@
 """Regression tests for AGAST #1534 — ritz1 must index a module const array
 through its global: `const T: [4]i32 = [1, 2, 3, 4]` then `T[2]`.
 
-ritz1 already emitted the table as `@T = internal constant [4 x i32] [...]`
+ritz1 already emitted the table as `@T__<file hash> = internal constant [4 x i32] [...]`
 (emit_const_array_entry), but emit_expr_index never looked at const entries:
 `T` resolved as neither a local nor a global, fell to the pointer fallback, and
 emit_expr_ident inlined the const's scalar value (0 for an array). The result
