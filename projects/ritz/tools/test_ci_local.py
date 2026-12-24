@@ -4128,3 +4128,66 @@ def test_job_verdicts_rank_failure_over_the_rest():
         not_run=["[d] (not started: needs a, which did not pass)"])
     assert got == {"a": "fail", "b": "setup", "c": "budget", "d": "not-run",
                    "e": "pass"}
+
+
+# --------------------------------------------------------------------------
+# The gate's QEMU starts, QEMU-seconds and boot-stage wall.
+# --------------------------------------------------------------------------
+
+QEMU_WF = """\
+jobs:
+  alpha:
+    steps:
+      - name: Boot two guests
+        run: |
+          . "{epoll}"
+          qemu-system-x86_64 -machine none
+          qemu-system-x86_64 -m 1G
+          qemu-system-x86_64 -m 2G
+      - name: Unit tests with a fake QEMU
+        run: |
+          . "{epoll}"
+          qemu-system-x86_64 -m 1G
+  beta:
+    steps:
+      - name: Boot one guest
+        run: |
+          . "{epoll}"
+          qemu-system-x86_64 -m 1G
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", [[], ["--parallel"]])
+def test_the_gate_prints_its_qemu_starts_and_boot_wall(tmp_path, monkeypatch, capsys, mode):
+    fake = tmp_path / "bin" / "qemu-system-x86_64"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nsleep 0.3\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    outer = tmp_path / "outer.tsv"
+    monkeypatch.setenv(ci_local.qemu_log.LOG_ENV, str(outer))
+    wf = tmp_path / "main.yml"
+    wf.write_text(QEMU_WF.format(epoll=ci_local.WORKFLOW.parents[2]
+                                 / "projects/harland/tools/qemu_epoll.sh"))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    assert ci_local.main(["--job", "alpha", "--job", "beta", *mode]) == 0
+    out = capsys.readouterr().out
+    table = out[out.index("step timings:"):]
+    assert re.search(r"Boot two guests .* rc=0  qemu: 2 starts, \d+\.\d s$", table, re.M), table
+    assert re.search(r"Boot one guest .* rc=0  qemu: 1 start, \d+\.\d s$", table, re.M), table
+    # Only a boot step's guests count: a unit test's fake is no boot.
+    assert re.search(r"Unit tests with a fake QEMU .* rc=0$", table, re.M), table
+    m = re.search(r"^boot stage: 3 QEMU starts, (\S+) QEMU-seconds, (\S+) s wall$", table, re.M)
+    assert m, table
+    assert float(m[1]) >= 0.9 and float(m[2]) >= 0.6
+    # A gate run inside another's step keeps its guests out of the outer log.
+    assert os.environ[ci_local.qemu_log.LOG_ENV] == str(outer) and not outer.exists()
+
+
+@pytest.mark.integration
+def test_a_gate_with_no_boot_prints_no_boot_stage(three_steps, capsys):
+    ci_local.main([])
+    out = capsys.readouterr().out
+    assert "boot stage:" not in out and "qemu:" not in out

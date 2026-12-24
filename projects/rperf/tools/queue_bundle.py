@@ -46,7 +46,8 @@ def main(argv):
         "HOME=" + os.environ.get("HOME", "/tmp"),
         "OVMF_CODE=" + ovmf,
     ]
-    for key in ("SKIP_BUILD", "COMPILER", "ACCEL", "TMPDIR"):
+    for key in ("SKIP_BUILD", "COMPILER", "ACCEL", "TMPDIR",
+                "RZ_QEMU_LOG", "RZ_QEMU_STEP"):
         if key in os.environ:
             proc["env"].append(f"{key}={os.environ[key]}")
     # Root in the namespaces already holds the capabilities; listing them

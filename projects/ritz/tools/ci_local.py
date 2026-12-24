@@ -216,6 +216,11 @@ not cancel the ritz1/bootstrap correctness steps -- and a run whose only
 non-passing steps were budget results exits 6, so a caller can tell it from a
 regression (1) and from "nothing was verified" (3).
 
+QEMU starts.  A boot step's row in the timing table ends in `qemu: N starts,
+S s`, and the table in `boot stage: N QEMU starts, S QEMU-seconds, W s wall`:
+the guests every boot step started, their lifetimes summed, and the time from
+a job's first guest to its last one's end (tools/qemu_log.py).
+
 Wall budgets.  After its timing table the run prints `wall
 budget: <n> breach(es)`, then one line per gate job (`--parallel`, each
 job's `job wall:` line) and boot over its ceiling in tools/boot_costs.toml,
@@ -251,6 +256,7 @@ import boot_pool
 import compiler_closure
 import compiler_ledger
 import likely_tests
+import qemu_log
 import ritz0_scope
 import shard_plan
 
@@ -807,6 +813,11 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def qemu_step(step: Step) -> str:
+    """The name `step`'s guests carry in the QEMU log."""
+    return f"[{step.job}] {step.name}"
+
+
 def timed_step(step: Step, dry_run: bool = False,
                timeout_s: float | None = None) -> tuple[int, float]:
     """Run one step between START/END lines; return (rc, seconds).
@@ -822,19 +833,29 @@ def timed_step(step: Step, dry_run: bool = False,
     extra = {} if timeout_s is None else {"timeout_s": timeout_s}
     rc = run_step(step, dry_run=dry_run, **extra)
     secs = time.monotonic() - t0
+    log = os.environ.get(qemu_log.LOG_ENV)
+    if log and not dry_run and is_boot_step(step.name):
+        qemu_log.step_done(Path(log), qemu_step(step))
     print(f"[{step.name}] END {_now()} {secs:.1f}s rc={rc}", flush=True)
     return rc, secs
 
 
-def print_timings(timings: list[tuple[str, float, int]]) -> None:
+def print_timings(timings: list[tuple[str, float, int]],
+                  guests: list[qemu_log.Guest]) -> None:
+    """The step table, each boot step with the QEMU guests it started, and
+    the gate's `boot stage:` line when it started any."""
     if not timings:
         return
     width = max(len(n) for n, _, _ in timings)
+    notes = qemu_log.step_notes(guests)
     print("step timings:")
     for name, secs, rc in timings:
-        print(f"  {name:<{width}}  {secs:8.1f}s  rc={rc}")
+        note = f"  {notes[name]}" if name in notes else ""
+        print(f"  {name:<{width}}  {secs:8.1f}s  rc={rc}{note}")
     total = sum(secs for _, secs, _ in timings)
     print(f"  {'total':<{width}}  {total:8.1f}s")
+    if guests:
+        print(qemu_log.summary(guests))
 
 
 def _cas_module():
@@ -1009,6 +1030,12 @@ def run_step(step: Step, dry_run: bool = False,
     # Inheriting it let the gate pass a test CI failed.
     inherited = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
     env = {**inherited, **step.env}
+    # Only a boot step's guests are the boot stage's; a unit test's fake QEMU
+    # is not one.
+    if is_boot_step(step.name):
+        env[qemu_log.STEP_ENV] = qemu_step(step)
+    else:
+        env.pop(qemu_log.LOG_ENV, None)
     if step.llvm_bindir:
         if not Path(step.llvm_bindir).is_dir():
             # CI's action fails here too. Running on without it would skip
@@ -1584,7 +1611,8 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
     verdicts.  `job_walls` are the parallel runner's; `output` the steps'
     text, whose `test budget:` line gives the CPU factor."""
     print(f"\n{'=' * 70}")
-    print_timings(timings)
+    log = os.environ.get(qemu_log.LOG_ENV)
+    print_timings(timings, qemu_log.read(Path(log)) if log else [])
     wall_lines, wall_rc = wall_budget(timings, job_walls or {}, output)
     print("\n".join(wall_lines))
     if cas_log is not None:
@@ -2259,9 +2287,21 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not os.environ.get(HANDOFF_ENV):
         handoff = Path(tempfile.mkdtemp(prefix="ritz-toolchain-handoff-"))
         os.environ[HANDOFF_ENV] = str(handoff)
+    # This run's own QEMU log, whatever the caller's: a gate run inside
+    # another's step reports its guests itself.
+    outer_log = os.environ.pop(qemu_log.LOG_ENV, None)
+    guests_dir = None
+    if not args.dry_run:
+        guests_dir = Path(tempfile.mkdtemp(prefix="ritz-qemu-log-"))
+        os.environ[qemu_log.LOG_ENV] = str(guests_dir / "qemu.tsv")
     try:
         return _run_selected(args, steps, selected, needs)
     finally:
+        os.environ.pop(qemu_log.LOG_ENV, None)
+        if outer_log is not None:
+            os.environ[qemu_log.LOG_ENV] = outer_log
+        if guests_dir is not None:
+            shutil.rmtree(guests_dir, ignore_errors=True)
         if handoff is not None:
             os.environ.pop(HANDOFF_ENV, None)
             shutil.rmtree(handoff, ignore_errors=True)

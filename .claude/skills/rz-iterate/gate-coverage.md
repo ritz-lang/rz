@@ -119,6 +119,13 @@ caps do. `latency.sh summary` lists the breaches in its window's gate logs,
 and `python3 projects/ritz/tools/boot_costs.py check <log>...` checks any
 recorded gate.
 
+**QEMU starts.** The timing table gives each boot step the guests it started
+(`qemu: N starts, S s`) and ends in `boot stage: N QEMU starts, S
+QEMU-seconds, W s wall`: every boot step's guests, their lifetimes summed,
+and the time from a job's first guest to its last one's end
+(`projects/ritz/tools/qemu_log.py`). Accelerator and `help` probes don't
+count.
+
 `read-set-audit` is the one job the gate does not run. It traces
 "Regression harness self-tests" and "Differential corpus regression" and
 fails on a read outside their read sets (`tools/ritz0_scope.py --trace`),

@@ -43,6 +43,7 @@ REQUIREMENTS = [
 LOCAL_MODULES = {
     "ci_local",
     "boot_pool",  # tools/boot_pool.py, the N-wide boot pool
+    "qemu_log",  # tools/qemu_log.py, the gate's QEMU guests
     "boot_costs",  # tools/boot_costs.py, the pool's longest-first costs
     "shard_plan",  # tools/shard_plan.py, the gate's job shards
     "shard_gate",  # tools/shard_gate.py, the sharded gate

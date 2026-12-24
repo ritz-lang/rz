@@ -19,12 +19,17 @@ the next qemu-system-x86_64 on PATH with the same arguments. The filter is
 inherited across exec and touches no other syscall.
 
 tools/qemu_epoll.sh puts this directory first on PATH.
+
+When $RZ_QEMU_LOG names a file, the shim also logs each guest's start and end
+there (the format is in projects/ritz/tools/qemu_log.py). QEMU keeps the
+shim's pid, so a script's `kill $pid` and `wait $pid` reach QEMU itself.
 """
 
 import ctypes
 import os
 import struct
 import sys
+import time
 
 NAME = "qemu-system-x86_64"
 
@@ -85,6 +90,56 @@ def real_qemu() -> str | None:
     return None
 
 
+def is_probe(args: list[str]) -> bool:
+    """Whether `args` asks QEMU about itself and starts no guest: accel.sh's
+    `-machine none`, a `help` list, the version."""
+    for i, arg in enumerate(args):
+        if arg == "help" or arg.endswith(",help"):
+            return True
+        if arg.startswith("-"):
+            opt = arg.lstrip("-")
+            if opt in ("h", "help", "version"):
+                return True
+            if opt in ("machine", "M") and args[i + 1:i + 2]:
+                if args[i + 1].split(",")[0] in ("none", "type=none"):
+                    return True
+    return False
+
+
+def log_guest(path: str) -> None:
+    """Log this guest's start to `path`, and leave a process behind that logs
+    its end.
+
+    That process waits on a pipe whose write end only QEMU holds: the kernel
+    closes it when QEMU is gone, a SIGKILL included. It is no child of QEMU,
+    in a session of its own, and holds none of the caller's descriptors, so
+    neither a signal to the script's process group nor a script reading
+    QEMU's output meets it.
+    """
+    log = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    alive, held = os.pipe()
+    t0, pid = time.monotonic(), os.getpid()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setsid()
+            if os.fork() == 0:
+                os.chdir("/")
+                keep = sorted((log, alive))
+                os.closerange(0, keep[0])
+                os.closerange(keep[0] + 1, keep[1])
+                os.closerange(keep[1] + 1, os.sysconf("SC_OPEN_MAX"))
+                os.read(alive, 1)
+                os.write(log, f"end\t{t0}\t{pid}\t{time.monotonic()}\n".encode())
+        finally:
+            os._exit(0)
+    os.waitpid(child, 0)
+    step = os.environ.get("RZ_QEMU_STEP", "")
+    os.write(log, f"start\t{t0}\t{pid}\t{step}\n".encode())
+    os.close(alive)
+    os.set_inheritable(held, True)
+
+
 def main() -> int:
     qemu = real_qemu()
     if qemu is None:
@@ -96,6 +151,13 @@ def main() -> int:
         print(f"{NAME} (qemu_epoll shim): cannot install the seccomp filter: {e}",
               file=sys.stderr)
         return 126
+    log = os.environ.get("RZ_QEMU_LOG")
+    if log and not is_probe(sys.argv[1:]):
+        try:
+            log_guest(log)
+        except OSError as e:
+            print(f"{NAME} (qemu_epoll shim): this guest is not counted: {e}",
+                  file=sys.stderr)
     os.execv(qemu, [qemu, *sys.argv[1:]])
 
 
