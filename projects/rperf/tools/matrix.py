@@ -16,7 +16,9 @@ harland/cmdline.
 
 Tap-bridge rows (bridge-*) and internet rows (internet-*, --peer) are
 measured by the same runner. An internet document's topology names the
-peer by host name (--peer-name), never by address. Linux-only rows do not need the Harland OS image.
+peer by host name (--peer-name), never by address. A host without
+passwordless sudo runs the bridge rows in a network namespace of its own:
+tools/matrix_netns.sh takes the same arguments. Linux-only rows do not need the Harland OS image.
 
 `run` writes one document per row, projects/rperf/results/
 <date>-<host>-<row>.json, and the raw serial and client output under the
@@ -561,7 +563,7 @@ def run_harland_linux(b: Bench, mode: str) -> list[dict]:
 
 
 def sudo_ok() -> bool:
-    return subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode == 0
+    return subprocess.run(live.as_root("true"), capture_output=True, check=False).returncode == 0
 
 
 class L2Bridge:

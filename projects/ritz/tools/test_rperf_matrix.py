@@ -478,3 +478,24 @@ def test_the_doc_table_is_the_committed_results():
     doc = mx.DOC_PATH.read_text(encoding="utf-8")
     want = mx.fill_doc(doc, mx.render_table(mx.load_results(mx.RESULTS_DIR)))
     assert doc == want, "run `python3 projects/rperf/tools/matrix.py fill`"
+
+
+def test_the_bridge_runs_as_root_of_a_namespace(monkeypatch, tmp_path):
+    """Root of a user namespace runs the bridge's commands itself; anyone
+    else goes through sudo. Either DHCP server leases from the same pool,
+    and the guest kernel can be named."""
+    monkeypatch.setattr(mx.live.os, "geteuid", lambda: 0)
+    assert mx.live.as_root("ip", "link") == ["ip", "link"]
+    monkeypatch.setattr(mx.live.os, "geteuid", lambda: 1001)
+    assert mx.live.as_root("ip", "link") == ["sudo", "-n", "ip", "link"]
+
+    conf = mx.live.udhcpd_conf(tmp_path)
+    first, last, _mask, _ttl = mx.live.DHCP_RANGE.split(",")
+    for line in (f"start {first}", f"end {last}", f"interface {mx.live.BR}",
+                 f"opt router {mx.live.HOST_IP}", f"pidfile {tmp_path}/dhcp.pid"):
+        assert line in conf.splitlines()
+
+    kernel = tmp_path / "vmlinuz"
+    kernel.write_bytes(b"k")
+    monkeypatch.setenv("RPERF_LINUX_KERNEL", str(kernel))
+    assert mx.live._host_vmlinuz(mx) == kernel

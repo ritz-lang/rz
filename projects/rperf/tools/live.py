@@ -225,10 +225,16 @@ def archive_before(path: Path) -> Path | None:
     return dest
 
 
+def as_root(*args: str) -> list[str]:
+    """`args` as root: as they are when this process is root (of the host, or
+    of the user namespace matrix_netns.sh makes), else through sudo."""
+    return list(args) if os.geteuid() == 0 else ["sudo", "-n", *args]
+
+
 def _sudo(mx, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(["sudo", "-n", *args], capture_output=True, text=True)
+    res = subprocess.run(as_root(*args), capture_output=True, text=True)
     if check and res.returncode != 0:
-        raise mx.SetupError(f"sudo {' '.join(args)}: {(res.stderr or res.stdout).strip()[-400:]}")
+        raise mx.SetupError(f"as root, {' '.join(args)}: {(res.stderr or res.stdout).strip()[-400:]}")
     return res
 
 
@@ -256,6 +262,16 @@ def public_ip() -> str:
     return text
 
 
+def udhcpd_conf(scratch: Path) -> str:
+    """busybox udhcpd's configuration for the pool dnsmasq would lease."""
+    first, last, mask, _ = DHCP_RANGE.split(",")
+    return "\n".join([
+        f"start {first}", f"end {last}", f"interface {BR}",
+        f"lease_file {scratch}/dhcp.leases", f"pidfile {scratch}/dhcp.pid",
+        f"opt subnet {mask}", f"opt router {HOST_IP}", f"opt dns {HOST_IP}",
+        "opt lease 3600", ""])
+
+
 class TapBridge:
     """One bridge, its DHCP server, and the taps QEMU opens.
 
@@ -266,7 +282,7 @@ class TapBridge:
 
     def __init__(self, mx, b, nat_iface: str | None = None, gso_max_size: int | None = None):
         if not mx.sudo_ok():
-            raise mx.SetupError("a tap bridge needs passwordless sudo")
+            raise mx.SetupError("a tap bridge needs root: passwordless sudo, or tools/matrix_netns.sh")
         self.mx = mx
         self.b = b
         self.nat_iface = nat_iface
@@ -289,25 +305,10 @@ class TapBridge:
             _sudo(mx, "ip", "link", "set", BR, "up")
             # Before any socket exists. The route device is this bridge.
             self._cap_gso(())
-            pid = self.b.scratch / "dnsmasq.pid"
-            log = self.b.scratch / "dnsmasq.log"
-            leases = self.b.scratch / "dnsmasq.leases"
-            _sudo(mx, "dnsmasq",
-                  "--conf-file=/dev/null",
-                  "--bind-interfaces",
-                  "--except-interface=lo",
-                  "--port=0",
-                  f"--interface={BR}",
-                  f"--pid-file={pid}",
-                  f"--dhcp-leasefile={leases}",
-                  f"--log-facility={log}",
-                  f"--dhcp-range={DHCP_RANGE}",
-                  f"--dhcp-option=3,{HOST_IP}",
-                  f"--dhcp-option=6,{HOST_IP}",
-                  "--dhcp-authoritative")
+            pid = self._dhcp_up()
             self._pid = pid
-            ufw = _sudo(mx, "ufw", "status", check=False)
-            if "Status: active" in (ufw.stdout or ""):
+            ufw = _sudo(mx, "ufw", "status", check=False) if shutil.which("ufw") else None
+            if ufw is not None and "Status: active" in (ufw.stdout or ""):
                 _sudo(mx, "ufw", "allow", "in", "on", BR)
                 self._ufw = True
             if self.nat_iface:
@@ -315,6 +316,32 @@ class TapBridge:
         except Exception:
             self.close()
             raise
+
+    def _dhcp_up(self) -> Path:
+        """Start the bridge's DHCP server; its pid file."""
+        scratch = self.b.scratch
+        pid = scratch / "dhcp.pid"
+        if shutil.which("dnsmasq") is None:
+            leases = scratch / "dhcp.leases"
+            leases.write_text("")
+            conf = scratch / "udhcpd.conf"
+            conf.write_text(udhcpd_conf(scratch), encoding="utf-8")
+            _sudo(self.mx, "busybox", "udhcpd", str(conf))
+            return pid
+        _sudo(self.mx, "dnsmasq",
+              "--conf-file=/dev/null",
+              "--bind-interfaces",
+              "--except-interface=lo",
+              "--port=0",
+              f"--interface={BR}",
+              f"--pid-file={pid}",
+              f"--dhcp-leasefile={scratch / 'dnsmasq.leases'}",
+              f"--log-facility={scratch / 'dnsmasq.log'}",
+              f"--dhcp-range={DHCP_RANGE}",
+              f"--dhcp-option=3,{HOST_IP}",
+              f"--dhcp-option=6,{HOST_IP}",
+              "--dhcp-authoritative")
+        return pid
 
     def _nat_up(self) -> None:
         iface = self.nat_iface
@@ -370,7 +397,8 @@ class TapBridge:
         if which not in self.taps:
             name = f"rperf{which}"
             user = os.environ.get("USER") or "aaron"
-            _sudo(self.mx, "ip", "tuntap", "add", "dev", name, "mode", "tap", "user", user)
+            owner = [] if os.geteuid() == 0 else ["user", user]
+            _sudo(self.mx, "ip", "tuntap", "add", "dev", name, "mode", "tap", *owner)
             _sudo(self.mx, "ip", "link", "set", name, "master", BR)
             _sudo(self.mx, "ip", "link", "set", name, "up")
             self._cap_gso((name,))
@@ -477,7 +505,13 @@ def run_bridge_harland_harland(mx, b, mode: str, bridge: TapBridge) -> list[dict
 
 def _host_vmlinuz(mx) -> Path:
     """The host kernel. Ubuntu ships it root-only; QEMU runs as the user,
-    so an unreadable file is copied once to a user-readable cache."""
+    so an unreadable file is copied once to a user-readable cache.
+    RPERF_LINUX_KERNEL names another image, on a host with no sudo."""
+    named = os.environ.get("RPERF_LINUX_KERNEL")
+    if named:
+        if not os.access(named, os.R_OK):
+            raise mx.SetupError(f"RPERF_LINUX_KERNEL is not readable: {named}")
+        return Path(named)
     path = Path(f"/boot/vmlinuz-{platform.release()}")
     if not path.is_file():
         raise mx.SetupError(f"no host kernel at {path}")
