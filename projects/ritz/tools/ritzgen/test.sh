@@ -10,7 +10,9 @@ COMPILER=${RZ_TEST_COMPILER:-ritz0}
 GEN=$PWD/ritzgen
 [ -x "$GEN" ] || GEN=$HERE/build/debug/ritzgen
 
-WORK=$(mktemp -d)
+# By its real path: build.py keeps the outputs of a package it reaches
+# through a symlink elsewhere.
+WORK=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/src" "$WORK/gen"
 cp "$HERE"/test/support/js_host/*.ritz "$WORK/src/"

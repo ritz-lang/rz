@@ -1,0 +1,274 @@
+# Paths with two spellings: a directory reached through a symlink is the
+# directory it leads to, for approvals, grants, rules and the sandbox.
+import ritzlib.fs { path_exists, path_join, real_path, remove_dir_all, symlink, unlink }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path_under }
+
+import lib.account { workspace_of }
+import lib.landing { landing_of }
+import lib.launch { existing_dir }
+import lib.permissions { Permissions, Verdict, permissions_new }
+import lib.sandbox { find_program }
+import lib.tool_core { ToolOutcome }
+import lib.tools { Registry }
+import test.support.workspace { file_text, put, registry_at, run, scratch }
+
+# A scratch tree: `real/ws`, `real/out` and `real/other` exist, and `link`
+# leads to `real`.
+struct Tree
+    top: String
+
+impl Tree
+    fn at(self: @Tree, rel: StrView) -> String
+        path_join(self.top.as_view(), rel)
+
+[[test_helper]]
+fn tree_in(top: String) -> Tree
+    for dir in ["real/ws", "real/out", "real/other"]
+        put(top.as_view(), path_join(dir, "kept.txt").as_view(), "KEPT")
+    let link: String = path_join(top.as_view(), "link")
+    let real: String = path_join(top.as_view(), "real")
+    assert symlink(real.as_view(), link.as_view()).is_ok(), "link leads to real, by its absolute path"
+    Tree { top: top }
+
+[[test_helper]]
+fn tree(name: StrView) -> Tree
+    let made: String = scratch(name)
+    match real_path(made.as_view())
+        Ok(top) => tree_in(top)
+        Err(_) =>
+            assert false, "the scratch directory resolves"
+            Tree { top: made }
+
+[[test_helper]]
+fn write_input(path: StrView) -> Json
+    var text: String = string_new()
+    format_into(@&text, "\{\"file_path\":\"{path}\",\"content\":\"NEW\"\}")
+    match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) =>
+            assert false, "the input is JSON"
+            Json.Null
+
+# The path the user is asked about before a write to `path`; "" for none.
+[[test_helper]]
+fn asked_about(tools: @Registry, path: StrView) -> String
+    let input: Json = write_input(path)
+    match tools.approval_needed("Write", @input)
+        Some(target) => target
+        None => string_new()
+
+[[test_helper]]
+fn bash(tools: @&Registry, line: StrView) -> ToolOutcome
+    var input: String = string_new()
+    format_into(@&input, "\{\"command\":\"{line}\"\}")
+    run(tools, "Bash", input.as_view())
+
+[[test]]
+fn test_landing_of_follows_links_and_keeps_what_does_not_exist() -> i32
+    let t: Tree = tree("landing")
+    defer remove_dir_all(t.top.as_view())
+    let file: String = t.at("real/out/kept.txt")
+    assert landing_of(t.at("link/out/kept.txt").as_view()).as_view().eq(file.as_view()), "an existing file"
+    let deep: String = t.at("real/out/a/b.txt")
+    assert landing_of(t.at("link/out/a/b.txt").as_view()).as_view().eq(deep.as_view()), "a new file in a new directory"
+    let dangling: String = t.at("real/dangling")
+    assert symlink("nowhere", dangling.as_view()).is_ok(), "a link to nothing"
+    assert landing_of(t.at("link/dangling").as_view()).as_view().eq(dangling.as_view()), "a link to nothing is itself"
+    assert landing_of("/").as_view().eq("/"), "the root"
+    assert landing_of("").is_empty(), "no path"
+    0
+
+[[test]]
+fn test_an_approved_write_through_a_link_lands_where_the_user_was_told() -> i32
+    let t: Tree = tree("link-approve")
+    defer remove_dir_all(t.top.as_view())
+    var tools: Registry = registry_at(t.at("real/ws").as_view())
+    let input: Json = write_input(t.at("link/out/new.txt").as_view())
+    let target: String = asked_about(@tools, t.at("link/out/new.txt").as_view())
+    assert target.as_view().eq(t.at("real/out/new.txt").as_view()), "asked about the file itself"
+    assert not tools.run_approved("Write", @input, target.as_view()).is_error, "written"
+    assert file_text(t.top.as_view(), "real/out/new.txt").as_view().eq("NEW"), "there"
+    0
+
+[[test]]
+fn test_a_link_swapped_in_after_the_approval_is_not_followed() -> i32
+    let t: Tree = tree("link-swap")
+    defer remove_dir_all(t.top.as_view())
+    var tools: Registry = registry_at(t.at("real/ws").as_view())
+    let link: String = t.at("link")
+    let path: String = t.at("link/out/new.txt")
+    let input: Json = write_input(path.as_view())
+    let target: String = asked_about(@tools, path.as_view())
+    assert unlink(link.as_view()).is_ok(), "the link goes"
+    put(t.top.as_view(), "elsewhere/out/kept.txt", "KEPT")
+    assert symlink("elsewhere", link.as_view()).is_ok(), "and leads elsewhere"
+    assert not tools.run_approved("Write", @input, target.as_view()).is_error, "written"
+    assert not path_exists(t.at("elsewhere/out/new.txt").as_view()), "not where the link leads now"
+    assert file_text(t.top.as_view(), "real/out/new.txt").as_view().eq("NEW"), "but where the user approved"
+    0
+
+[[test]]
+fn test_a_file_read_through_a_link_may_be_written() -> i32
+    let t: Tree = tree("link-seen")
+    defer remove_dir_all(t.top.as_view())
+    var tools: Registry = registry_at(t.at("real/ws").as_view())
+    let path: String = t.at("link/out/kept.txt")
+    var read: String = string_new()
+    format_into(@&read, "\{\"file_path\":\"{path.as_view()}\"\}")
+    assert not run(@&tools, "Read", read.as_view()).is_error, "it reads"
+    let input: Json = write_input(path.as_view())
+    let target: String = asked_about(@tools, path.as_view())
+    assert not tools.run_approved("Write", @input, target.as_view()).is_error, "it has been Read"
+    0
+
+[[test]]
+fn test_a_workspace_set_by_a_link_is_the_directory_it_leads_to() -> i32
+    let t: Tree = tree("link-env")
+    defer remove_dir_all(t.top.as_view())
+    match workspace_of(Some(t.at("link/ws").as_view()))
+        Ok(ws) =>
+            assert ws.as_view().eq(t.at("real/ws").as_view()), "so its sessions are kept under one name"
+        Err(_) =>
+            assert false, "the workspace resolves"
+    0
+
+[[test]]
+fn test_a_workspace_has_one_spelling() -> i32
+    let t: Tree = tree("link-ws")
+    defer remove_dir_all(t.top.as_view())
+    var tools: Registry = registry_at(t.at("link/ws").as_view())
+    for path in ["link/ws/a.txt", "real/ws/b.txt"]
+        let input: Json = write_input(t.at(path).as_view())
+        assert tools.approval_needed("Write", @input).is_none(), "inside, by either spelling"
+        assert not tools.run("Write", @input).is_error, "and written"
+    assert not asked_about(@tools, t.at("link/out/new.txt").as_view()).is_empty(), "beside it is outside"
+    0
+
+[[test]]
+fn test_a_grant_covers_the_directory_and_not_what_it_links_to() -> i32
+    let t: Tree = tree("link-grant")
+    defer remove_dir_all(t.top.as_view())
+    var tools: Registry = registry_at(t.at("real/ws").as_view())
+    tools.grant(t.at("link/out").as_view())
+    for path in ["link/out/a.txt", "real/out/b.txt"]
+        let input: Json = write_input(t.at(path).as_view())
+        assert tools.approval_needed("Write", @input).is_none(), "granted, by either spelling"
+        assert not tools.run("Write", @input).is_error, "and written"
+    assert symlink("../other", t.at("real/out/away").as_view()).is_ok(), "a link out of it"
+    let asked: String = asked_about(@tools, t.at("link/out/away/c.txt").as_view())
+    assert asked.as_view().eq(t.at("real/other/c.txt").as_view()), "is asked for"
+    0
+
+[[test_helper]]
+fn says(p: @Permissions, path: StrView) -> StrView
+    let input: Json = write_input(path)
+    match p.verdict("Write", @input, "/no-such-workspace")
+        Verdict.Allow => "allow"
+        Verdict.Ask => "ask"
+        Verdict.Deny => "deny"
+        Verdict.Unruled => "-"
+
+# `Edit(//<dir>/**)`.
+fn edits_under(dir: StrView) -> String
+    var rule: String = string_new()
+    format_into(@&rule, "Edit(/{dir}/**)")
+    rule
+
+[[test]]
+fn test_a_path_rule_holds_for_either_spelling() -> i32
+    let t: Tree = tree("link-rules")
+    defer remove_dir_all(t.top.as_view())
+    for named in ["link/out", "real/out"]
+        let rule: String = edits_under(t.at(named).as_view())
+        var deny: Permissions = permissions_new()
+        deny.bypass_all()
+        deny.deny_listed(rule.as_view())
+        var allow: Permissions = permissions_new()
+        allow.allow_listed(rule.as_view())
+        for path in ["link/out/new.txt", "real/out/new.txt"]
+            assert says(@deny, t.at(path).as_view()).eq("deny"), "denied, even when all else is allowed"
+            assert says(@allow, t.at(path).as_view()).eq("allow"), "allowed"
+    0
+
+[[test]]
+fn test_a_link_in_a_ruled_directory_widens_no_allow_and_dodges_no_deny() -> i32
+    let t: Tree = tree("link-widen")
+    defer remove_dir_all(t.top.as_view())
+    assert symlink("../other", t.at("real/out/away").as_view()).is_ok(), "a link out of real/out"
+    let through: String = t.at("real/out/away/c.txt")
+    let rule: String = edits_under(t.at("real/out").as_view())
+    var allow: Permissions = permissions_new()
+    allow.allow_listed(rule.as_view())
+    assert says(@allow, through.as_view()).eq("-"), "allowed under out, it lands in other"
+    var deny: Permissions = permissions_new()
+    deny.deny_listed(rule.as_view())
+    assert says(@deny, through.as_view()).eq("deny"), "it is still named under out"
+    var aimed: Permissions = permissions_new()
+    aimed.deny_listed(edits_under(t.at("real/other").as_view()).as_view())
+    assert says(@aimed, through.as_view()).eq("deny"), "and lands in other"
+    0
+
+[[test]]
+fn test_a_wildcard_in_a_linked_directorys_name_is_only_a_character() -> i32
+    let t: Tree = tree("link-wild")
+    defer remove_dir_all(t.top.as_view())
+    put(t.top.as_view(), "a*b/kept.txt", "KEPT")
+    put(t.top.as_view(), "aXb/kept.txt", "KEPT")
+    assert symlink("a*b", t.at("star").as_view()).is_ok(), "a link to a*b"
+    for spec in ["star/**", "star/kept.txt"]
+        var rule: String = string_new()
+        format_into(@&rule, "Edit(/{t.top.as_view()}/{spec})")
+        var allow: Permissions = permissions_new()
+        allow.allow_listed(rule.as_view())
+        assert says(@allow, t.at("star/kept.txt").as_view()).eq("allow"), "the directory linked to"
+        assert says(@allow, t.at("aXb/kept.txt").as_view()).eq("-"), "not one its name would match"
+    0
+
+# Sandboxed Bash in the linked workspace of `t`, with the linked `out`
+# granted, writes to both and nowhere else.
+[[test_helper]]
+fn sandbox_writes_through_links(t: @Tree)
+    var tools: Registry = registry_at(t.at("link/ws").as_view())
+    tools.grant(t.at("link/out").as_view())
+    tools.set_sandbox(true, true)
+    let granted: String = t.at("link/out/o.txt")
+    let other: String = t.at("real/other/n.txt")
+    var line: String = string_new()
+    format_into(@&line, "echo in > in.txt; echo out > {granted.as_view()}; echo no > {other.as_view()}")
+    let ran: ToolOutcome = bash(@&tools, line.as_view())
+    match find_program("bwrap")
+        Some(_) =>
+            assert file_text(t.top.as_view(), "real/ws/in.txt").as_view().eq("in\n"), "the workspace is writable"
+            assert file_text(t.top.as_view(), "real/out/o.txt").as_view().eq("out\n"), "so is the grant, by the name it was given"
+            assert not path_exists(other.as_view()), "nothing else is"
+        None =>
+            assert ran.text.as_view().contains("bwrap is not installed"), "no sandbox, no run"
+
+[[test]]
+fn test_the_sandbox_binds_a_linked_workspace_and_grant() -> i32
+    let t: Tree = tree("link-sandbox")
+    defer remove_dir_all(t.top.as_view())
+    sandbox_writes_through_links(@t)
+    0
+
+# The sandbox's /tmp is its own, so a link there is not seen in it.
+[[test]]
+fn test_the_sandbox_binds_a_grant_linked_from_tmp() -> i32
+    let top: String = sandbox_path_under("/tmp", "steventools", "link-tmp")
+    let t: Tree = tree_in(top)
+    defer remove_dir_all(t.top.as_view())
+    sandbox_writes_through_links(@t)
+    0
+
+[[test]]
+fn test_a_link_to_a_directory_is_an_existing_directory() -> i32
+    let t: Tree = tree("link-add-dir")
+    defer remove_dir_all(t.top.as_view())
+    assert existing_dir(t.top.as_view(), "link").is_some(), "a link to one"
+    assert existing_dir(t.top.as_view(), "real/out/kept.txt").is_none(), "not a file"
+    assert existing_dir(t.top.as_view(), "gone").is_none(), "nor nothing"
+    0

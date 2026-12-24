@@ -307,7 +307,7 @@ def prefetch_of(corpus: dict, part: int) -> list[str]:
 
 def portable(path: str, root: str) -> str:
     """`path`, under `root`, as the corpus writes it: from `<ROOT>`."""
-    relative = os.path.relpath(path, root)
+    relative = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
     if relative.startswith(".."):
         raise ValueError(f"{path} is outside the repository {root}")
     return "<ROOT>/" + relative

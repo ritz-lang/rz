@@ -9,14 +9,14 @@
 # the disconnected fixture uses it so a launch can prove the tool round
 # without a file.
 
-import ritzlib.path { path_resolve }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.tool_core { Reach, ToolOutcome, outside_target, tool_ok }
+import lib.landing { landing_of }
+import lib.tool_core { Reach, ToolOutcome, outside_target, tool_ok, write_target }
 import lib.tool_fs { Seen, run_edit, run_multi_edit, run_read, run_write, seen_new }
 import lib.tool_grep { run_grep }
 import lib.checkpoints { Checkpoints, checkpoints_new }
@@ -338,9 +338,10 @@ impl Registry
                 return true
         false
 
-    # The directory relative paths are under, and writes are confined to.
+    # The directory relative paths are under, and writes are confined to: the
+    # one `root` leads to, which is what a command run there calls it.
     pub fn set_root(self: @&Registry, root: StrView)
-        self.root = string_from(root)
+        self.root = landing_of(root)
 
     # A directory Read falls back to when the workspace has no such file.
     # Packaged skill pages live here, outside the workspace.
@@ -420,7 +421,7 @@ impl Registry
         for kind in CODING_TOOLS
             self.add(kind)
 
-    # The resolved path a write tool's call would change outside the
+    # The file a write tool's call would change outside the
     # workspace, when no grant covers it: the user must approve the call
     # first. None for any other call.
     pub fn approval_needed(self: @Registry, name: StrView, input: @Json) -> Option<String>
@@ -437,15 +438,27 @@ impl Registry
         self.sandbox.on = on
         self.sandbox.network = network
 
-    # Let writes into `dir`, and under it, for the rest of the session.
+    # Let writes into `dir`, and under it, for the rest of the session. The
+    # sandbox keeps the name given, for the commands that use it.
     pub fn grant(self: @&Registry, dir: StrView)
-        if not self.granted(dir)
-            self.grants.push(string_from(dir))
+        let real: String = landing_of(dir)
+        let covered: bool = self.granted(real.as_view())
+        if not covered or not real.as_view().eq(dir)
             self.sandbox.writable.push(string_from(dir))
+        if not covered
+            self.grants.push(real)
 
-    # Run a write tool's call the user approved, wherever its path lands.
-    pub fn run_approved(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
-        self.run_reaching(name, input, Reach.Anywhere)
+    # Run a write tool's call the user approved for `target`, the file
+    # approval_needed named: that file is written, whatever the call's path
+    # leads to by now.
+    pub fn run_approved(self: @&Registry, name: StrView, input: @Json, target: StrView) -> ToolOutcome
+        self.run_reaching(name, input, Reach.Outside(target))
+
+    # Run a call the settings allow, wherever its path lands.
+    pub fn run_allowed(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
+        match self.outside_write(name, input)
+            Some(target) => self.run_approved(name, input, target.as_view())
+            None => self.run_reaching(name, input, Reach.Workspace)
 
     fn outside_write(self: @Registry, name: StrView, input: @Json) -> Option<String>
         let kind: ToolKind = match tool_kind(name)
@@ -470,13 +483,12 @@ impl Registry
     # Run `name` against `input`. An unknown name is an error result, not a
     # failure of the turn: the loop sends it back and continues.
     pub fn run(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
-        var reach: Reach = Reach.Workspace
         match self.outside_write(name, input)
             Some(target) =>
                 if self.granted(target.as_view())
-                    reach = Reach.Anywhere
+                    return self.run_approved(name, input, target.as_view())
             None => pass
-        self.run_reaching(name, input, reach)
+        self.run_reaching(name, input, Reach.Workspace)
 
     fn run_reaching(self: @&Registry, name: StrView, input: @Json, reach: Reach) -> ToolOutcome
         let kind: ToolKind = match tool_kind(name)
@@ -488,7 +500,7 @@ impl Registry
         if not self.offers(kind)
             return unknown(name)
         let root: StrView = self.root.as_view()
-        self.keep_target(kind, input)
+        self.keep_target(kind, input, reach)
         match kind
             ToolKind.Read => run_read(root, self.config.as_view(), input, @&self.seen)
             ToolKind.Write => run_write(root, input, @&self.seen, reach)
@@ -512,16 +524,20 @@ impl Registry
             ToolKind.Task => ToolOutcome { text: string_from("Task runs in a session"), is_error: true, attachment: None }
 
     # Keep the file a write tool's call will change, for /rewind.
-    fn keep_target(self: @&Registry, kind: ToolKind, input: @Json)
+    fn keep_target(self: @&Registry, kind: ToolKind, input: @Json, reach: Reach)
         let field: StrView = match kind.written_path()
             Some(f) => f
             None => return
         let given: StrView = match input.string_field(field)
             Some(p) => p
             None => return
-        match path_resolve(self.root.as_view(), given)
-            Ok(target) => self.checkpoints.keep(self.root.as_view(), target.as_view())
-            Err(_) => pass
+        let root: StrView = self.root.as_view()
+        match reach
+            Reach.Outside(target) => self.checkpoints.keep(root, target)
+            Reach.Workspace =>
+                match write_target(root, given)
+                    Ok(target) => self.checkpoints.keep(root, target.as_view())
+                    Err(_) => pass
 
     fn fetch(self: @Registry, input: @Json) -> ToolOutcome
         match @self.web
