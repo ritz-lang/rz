@@ -1,0 +1,345 @@
+# ritz1/test/test_enum_names.ritz - an enum and a bare variant, found by name
+#
+# Every pass after the parse asks which enum has a name, which enum a bare
+# variant belongs to, and whether the file being checked sees it.  These pin
+# the answers, and that each is found without reading the whole program
+# again: a compile asks tens of thousands of times.  Run by `make ritz1-unit`
+# (tools/ritz1_unit.py).
+
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_helpers
+import compile_arena
+import import_vis
+import type_twins
+
+# Enough enums, lookups and files that a lookup which reads every enum of
+# the program, or a view pass that compares every pair of enums for each
+# file, does not end inside the test's time limit.
+const MANY_ENUMS: i64 = 6000
+const VARIANTS_EACH: i64 = 4
+const LOOKUP_ROUNDS: i64 = 30
+const MANY_FILES: i64 = 300
+const CLASH_LOOKUPS: i64 = 20000
+
+# `stem` and `n` in decimal, kept for the compile.
+fn numbered(stem: StrView, n: i64) -> StrView
+    var s: String = string_from(stem)
+    format_into(@&s, "{n}")
+    compile_keep(s.as_view())
+
+# A merged program under construction: enums and fns join in call order.
+struct Program
+    m: *Module
+    last_enum: *EnumDef
+    last_fn: *FnDef
+
+impl Program
+    fn new() -> Program
+        Program { m: compile_new<Module>(), last_enum: null, last_fn: null }
+
+    # An enum `name` of `form` with no variants yet.
+    fn add_enum(self: @&Program, name: StrView, form: EnumForm) -> *EnumDef
+        let e: *EnumDef = compile_new<EnumDef>()
+        e.name = name
+        e.form = form
+        if self.last_enum == null
+            self.m.enums = e
+        else
+            self.last_enum.next = e
+        self.last_enum = e
+        e
+
+    # A non-generic enum `name` declaring `a` and `b`.
+    fn add_pair(self: @&Program, name: StrView, a: StrView, b: StrView) -> *EnumDef
+        let e: *EnumDef = self.add_enum(name, EnumForm.Concrete)
+        add_variant(e, a)
+        add_variant(e, b)
+        e
+
+    # A fn of the file `file`.
+    fn add_fn(self: @&Program, file: StrView)
+        let f: *FnDef = compile_new<FnDef>()
+        f.name = "f"
+        f.def_file = file
+        if self.last_fn == null
+            self.m.functions = f
+        else
+            self.last_fn.next = f
+        self.last_fn = f
+
+# Declare `name` as `e`'s next variant.
+fn add_variant(e: *EnumDef, name: StrView)
+    let v: *EnumVariant = compile_new<EnumVariant>()
+    v.name = name
+    if e.variants == null
+        e.variants = v
+        return
+    var last: *EnumVariant = e.variants
+    while last.next != null
+        last = last.next
+    last.next = v
+
+# A context whose program is `p`.
+fn context_of(p: @Program) -> *ParseCtx
+    let ctx: *ParseCtx = parse_ctx_new()
+    enum_program_set(ctx, p.m)
+    ctx
+
+# The enum index a bare `name` is unique to, or -1.
+fn unique_enum(ctx: @&ParseCtx, name: StrView) -> i32
+    match enum_of_variant_unique(ctx, name)
+        VariantOwner.Unique(at) => at.enum_idx
+        VariantOwner.Clash(_) => -1
+        VariantOwner.Unowned => -1
+
+# True when a bare `name` is a clash between enums `first` and `second`.
+fn clash_of(ctx: @&ParseCtx, name: StrView, first: i32, second: i32) -> bool
+    match enum_of_variant_unique(ctx, name)
+        VariantOwner.Clash(c) => c.first_enum == first and c.second_enum == second
+        VariantOwner.Unique(_) => false
+        VariantOwner.Unowned => false
+
+# Make the file `site` declare a type named `name`, so that it sees it.
+fn declare_in(ctx: @&ParseCtx, site: StrView, name: StrView)
+    let own: *Module = compile_new<Module>()
+    let s: *StructDef = compile_new<StructDef>()
+    s.name = name
+    own.structs = s
+    vis_names(ctx, vis_module(ctx, site), own)
+
+[[test]]
+fn test_a_variant_one_enum_declares_is_unique_to_it() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    p.add_pair("Door", "Open", "Shut")
+    let ctx: *ParseCtx = context_of(@p)
+    match enum_of_variant_unique(ctx, "Shut")
+        VariantOwner.Unique(at) =>
+            assert at.enum_idx == 1, "Door is the second enum"
+            assert at.variant == 1, "Shut is its second variant"
+        VariantOwner.Clash(_) =>
+            assert false, "one enum declares Shut"
+        VariantOwner.Unowned =>
+            assert false, "Door declares Shut"
+    0
+
+[[test]]
+fn test_a_variant_no_enum_declares_is_unowned() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    let ctx: *ParseCtx = context_of(@p)
+    match enum_of_variant_unique(ctx, "Middle")
+        VariantOwner.Unowned => pass
+        VariantOwner.Unique(_) =>
+            assert false, "no enum declares Middle"
+        VariantOwner.Clash(_) =>
+            assert false, "no enum declares Middle"
+    0
+
+[[test]]
+fn test_a_clash_names_the_first_two_declarers_by_name() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Zebra", "Idle", "Z")
+    p.add_pair("Mule", "Idle", "M")
+    p.add_pair("Ant", "Idle", "A")
+    let ctx: *ParseCtx = context_of(@p)
+    assert clash_of(ctx, "Idle", 2, 1), "Ant then Mule, whatever order they were declared in"
+    0
+
+[[test]]
+fn test_an_enum_recorded_twice_does_not_clash_with_itself() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    p.add_pair("Tone", "Low", "High")
+    p.add_fn("/views/tone_user.ritz")
+    let ctx: *ParseCtx = context_of(@p)
+    assert unique_enum(ctx, "Low") == 0, "the first Tone"
+    twin_variant_views(ctx, p.m)
+    assert ctx.variant_views.len == 0, "and no file needs a view of it"
+    0
+
+[[test]]
+fn test_a_generic_enums_variant_is_no_bare_name() -> i32
+    var p: Program = Program.new()
+    add_variant(p.add_enum("Slot", EnumForm.Template), "Full")
+    add_variant(p.add_enum("Slot$i32", EnumForm.Instance), "Full")
+    p.add_pair("Tank", "Full", "Dry")
+    let ctx: *ParseCtx = context_of(@p)
+    assert unique_enum(ctx, "Full") == 2, "only Tank declares it bare"
+    0
+
+[[test]]
+fn test_enum_find_is_the_first_enum_of_the_name() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    p.add_pair("Door", "Open", "Shut")
+    p.add_pair("Door", "Open", "Shut")
+    let ctx: *ParseCtx = context_of(@p)
+    assert enum_find(ctx, "Door").unwrap_or(-1) == 1, "the first Door"
+    assert enum_find(ctx, "Tone").unwrap_or(-1) == 0, "Tone"
+    assert enum_find(ctx, "Gate").is_none(), "no enum Gate"
+    assert enum_find_node(ctx, "Door") == p.m.enums.next, "the same node"
+    assert enum_find_node(ctx, "Gate") == null, "no node for Gate"
+    0
+
+[[test]]
+fn test_an_enum_is_reached_by_its_index() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    add_variant(p.add_pair("Door", "Open", "Shut"), "Ajar")
+    let ctx: *ParseCtx = context_of(@p)
+    assert enum_count(ctx) == 2, "two enums"
+    assert enum_name_at(ctx, 1).eq("Door"), "the second"
+    assert enum_variant_count(ctx, 1) == 3, "Door's three variants"
+    assert enum_variant_name(ctx, 1, 2).eq("Ajar"), "its third"
+    assert enum_name_at(ctx, 2).is_empty(), "past the last"
+    assert enum_name_at(ctx, -1).is_empty(), "before the first"
+    assert enum_node_at(ctx, 1) == p.m.enums.next, "the node itself"
+    assert enum_node_at(ctx, 2) == null, "no node past the last"
+    assert enum_name_eq(enum_node_at(ctx, 0), "Tone"), "the first is Tone"
+    assert not enum_name_eq(enum_node_at(ctx, 0), "Ton"), "a name is matched whole"
+    assert not enum_name_eq(null, "Tone"), "no enum has no name"
+    assert enum_variant_slot_node(p.m.enums.next, "Ajar").unwrap_or(-1) == 2, "Ajar's tag"
+    assert enum_variant_slot_node(p.m.enums.next, "Low").is_none(), "Door has no Low"
+    assert enum_variant_slot_node(null, "Low").is_none(), "no enum has no variant"
+    0
+
+[[test]]
+fn test_a_generic_enum_owns_the_variant_it_alone_declares() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    let slot: *EnumDef = p.add_enum("Slot", EnumForm.Template)
+    add_variant(slot, "Empty")
+    add_variant(slot, "Full")
+    add_variant(slot, "Low")
+    add_variant(p.add_enum("Slot$i32", EnumForm.Instance), "Full")
+    let ctx: *ParseCtx = context_of(@p)
+    match generic_enum_of_variant(ctx, "Full")
+        Some(at) =>
+            assert at.enum_idx == 1, "Slot, not its instance"
+            assert at.variant == 1, "Full is its second variant"
+        None =>
+            assert false, "Slot alone declares Full"
+    assert generic_enum_of_variant(ctx, "Low").is_none(), "Tone declares Low too"
+    assert generic_enum_of_variant(ctx, "High").is_none(), "High is a plain enum's"
+    assert generic_enum_of_variant(ctx, "Half").is_none(), "nothing declares Half"
+    0
+
+[[test]]
+fn test_lookups_follow_a_program_that_grows() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Low", "High")
+    let ctx: *ParseCtx = context_of(@p)
+    assert enum_find(ctx, "Door").is_none(), "not yet"
+    assert unique_enum(ctx, "Shut") == -1, "not yet"
+    p.add_pair("Door", "Open", "Shut")
+    assert enum_find(ctx, "Door").unwrap_or(-1) == 1, "the enum that joined"
+    assert unique_enum(ctx, "Shut") == 1, "and its variant"
+    assert enum_count(ctx) == 2, "both"
+    0
+
+[[test]]
+fn test_lookups_follow_a_new_program() -> i32
+    var first: Program = Program.new()
+    first.add_pair("Tone", "Low", "High")
+    var second: Program = Program.new()
+    second.add_pair("Door", "Open", "Shut")
+    second.add_pair("Tone", "Low", "High")
+    let ctx: *ParseCtx = context_of(@first)
+    assert enum_find(ctx, "Tone").unwrap_or(-1) == 0, "the first program's"
+    enum_program_set(ctx, second.m)
+    assert enum_find(ctx, "Tone").unwrap_or(-1) == 1, "the second program's"
+    assert unique_enum(ctx, "Shut") == 0, "its Door"
+    enum_program_reset(ctx)
+    assert enum_find(ctx, "Tone").is_none(), "no program"
+    assert unique_enum(ctx, "Low") == -1, "no program"
+    assert enum_count(ctx) == 0, "no program"
+    0
+
+[[test]]
+fn test_a_file_that_sees_one_declarer_has_no_clash() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Idle", "High")
+    p.add_pair("Door", "Idle", "Shut")
+    p.add_fn("/views/tone_user.ritz")
+    p.add_fn("/views/both_user.ritz")
+    p.add_fn("/views/neither_user.ritz")
+    let ctx: *ParseCtx = context_of(@p)
+    declare_in(ctx, "/views/tone_user.ritz", "Tone")
+    declare_in(ctx, "/views/both_user.ritz", "Tone")
+    declare_in(ctx, "/views/both_user.ritz", "Door")
+    twin_variant_views(ctx, p.m)
+    variant_site_set(ctx, p.m.functions.def_file)
+    assert unique_enum(ctx, "Idle") == 0, "the file sees Tone alone"
+    variant_site_set(ctx, p.m.functions.next.def_file)
+    assert clash_of(ctx, "Idle", 1, 0), "the file sees both: Door then Tone"
+    variant_site_set(ctx, p.m.functions.next.next.def_file)
+    assert clash_of(ctx, "Idle", 1, 0), "the file sees neither"
+    variant_site_set(ctx, "")
+    assert clash_of(ctx, "Idle", 1, 0), "no file is being checked"
+    0
+
+[[test]]
+fn test_a_view_is_the_answer_for_its_file_and_enum_alone() -> i32
+    var p: Program = Program.new()
+    let tone: *EnumDef = p.add_pair("Tone", "Idle", "High")
+    let door: *EnumDef = p.add_pair("Door", "Idle", "Shut")
+    let ctx: *ParseCtx = context_of(@p)
+    let here: StrView = "/views/here.ritz"
+    variant_view_add(ctx, here, tone, true)
+    variant_view_add(ctx, here, door, false)
+    variant_site_set(ctx, here)
+    assert unique_enum(ctx, "Idle") == 0, "here sees Tone alone"
+    variant_site_set(ctx, "/views/elsewhere.ritz")
+    assert clash_of(ctx, "Idle", 1, 0), "a file with no view sees both"
+    variant_views_reset(ctx)
+    variant_site_set(ctx, here)
+    assert clash_of(ctx, "Idle", 1, 0), "and so does here, once the views are gone"
+    0
+
+[[test]]
+fn test_variant_lookups_stay_fast_in_a_large_program() -> i32
+    var p: Program = Program.new()
+    for i in 0..MANY_ENUMS
+        let e: *EnumDef = p.add_enum(numbered("Enum", i), EnumForm.Concrete)
+        for j in 0..VARIANTS_EACH
+            add_variant(e, numbered("V", i * VARIANTS_EACH + j))
+    let ctx: *ParseCtx = context_of(@p)
+    var found: i64 = 0
+    for round in 0..LOOKUP_ROUNDS
+        var e: *EnumDef = p.m.enums
+        for i in 0..MANY_ENUMS
+            if unique_enum(ctx, e.variants.next.name) == i as i32
+                found += 1
+            e = e.next
+    assert found == MANY_ENUMS * LOOKUP_ROUNDS, "every lookup names its enum"
+    assert enum_find(ctx, numbered("Enum", MANY_ENUMS - 1)).unwrap_or(-1) == (MANY_ENUMS - 1) as i32
+    0
+
+[[test]]
+fn test_views_and_clashes_stay_fast_across_many_files() -> i32
+    var p: Program = Program.new()
+    p.add_pair("Tone", "Idle", "High")
+    for i in 0..MANY_ENUMS / 4
+        let e: *EnumDef = p.add_enum(numbered("Enum", i), EnumForm.Concrete)
+        for j in 0..VARIANTS_EACH
+            add_variant(e, numbered("V", i * VARIANTS_EACH + j))
+    p.add_pair("Door", "Idle", "Shut")
+    for i in 0..MANY_FILES
+        p.add_fn(numbered("/views/file", i))
+    let ctx: *ParseCtx = context_of(@p)
+    declare_in(ctx, p.m.functions.def_file, "Tone")
+    twin_variant_views(ctx, p.m)
+    variant_site_set(ctx, p.m.functions.def_file)
+    var unique: i64 = 0
+    for i in 0..CLASH_LOOKUPS
+        if unique_enum(ctx, "Idle") == 0
+            unique += 1
+    assert unique == CLASH_LOOKUPS, "the first file sees Tone alone, every time"
+    variant_site_set(ctx, p.last_fn.def_file)
+    assert clash_of(ctx, "Idle", (MANY_ENUMS / 4 + 1) as i32, 0), "the last file sees neither"
+    0

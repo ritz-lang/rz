@@ -57,6 +57,9 @@ SOURCES = \
 	compile_arena \
 	field_repeat \
 	path_memo \
+	name_index \
+	enum_names \
+	impl_names \
 	decl_notes \
 	path_sets \
 	ast_helpers \
@@ -104,6 +107,7 @@ SOURCES = \
 	binder_check \
 	private_fn \
 	keep_one \
+	fn_conflicts \
 	const_owner \
 	type_name_check \
 	value_cycle \
