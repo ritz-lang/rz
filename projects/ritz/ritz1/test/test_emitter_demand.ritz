@@ -1,0 +1,132 @@
+# ritz1/test/test_emitter_demand.ritz - which held instances the IR names
+#
+# emit_module holds a generic's instances back and lowers the ones the IR
+# written so far names.  These pin what counts as naming one: a whole
+# `@symbol`, once, in the order the IR has them, read from where the last
+# read stopped.  Run by `make ritz1-unit` (tools/ritz1_unit.py).
+
+import ritzlib.option
+import ritzlib.strview
+
+import ast
+import compile_arena
+import emitter_demand
+
+# A fn to hold: only its address matters here.
+fn instance() -> *FnDef
+    compile_new<FnDef>()
+
+# True when next() hands out `want` for `ir`.
+fn hands_out(demand: @&Demand, ir: StrView, want: *FnDef) -> bool
+    match demand.next(ir)
+        Some(f) => f == want
+        None => false
+
+# True when next() hands out nothing for `ir`.
+fn hands_out_none(demand: @&Demand, ir: StrView) -> bool
+    demand.next(ir).is_none()
+
+[[test]]
+fn test_next_hands_out_the_instance_the_ir_names() -> i32
+    var demand: Demand = Demand.new()
+    let narrow: *FnDef = instance()
+    let wide: *FnDef = instance()
+    demand.hold("first$i32", narrow)
+    demand.hold("first$i64", wide)
+    let ir: StrView = "  %.1 = call i32 @first$i32(i32 3, i32 5)\n"
+    assert hands_out(@&demand, ir, narrow), "the one the call names"
+    assert hands_out_none(@&demand, ir), "and no other"
+    0
+
+[[test]]
+fn test_next_follows_the_order_the_ir_names_them_in() -> i32
+    var demand: Demand = Demand.new()
+    let a: *FnDef = instance()
+    let b: *FnDef = instance()
+    demand.hold("Vec$u8_drop", a)
+    demand.hold("Vec$u8_push", b)
+    let ir: StrView = "  call void @Vec$u8_push(ptr %.1)\n  call void @Vec$u8_drop(ptr %.1)\n"
+    assert hands_out(@&demand, ir, b), "named first"
+    assert hands_out(@&demand, ir, a), "named second"
+    assert hands_out_none(@&demand, ir), "none left"
+    0
+
+[[test]]
+fn test_an_instance_named_twice_is_handed_out_once() -> i32
+    var demand: Demand = Demand.new()
+    let f: *FnDef = instance()
+    demand.hold("id$i32", f)
+    let ir: StrView = "  call i32 @id$i32(i32 1)\n  store ptr @id$i32, ptr %.2\n"
+    assert hands_out(@&demand, ir, f), "the first naming"
+    assert hands_out_none(@&demand, ir), "the second names nothing new"
+    0
+
+[[test]]
+fn test_next_reads_what_was_written_since_the_last_read() -> i32
+    var demand: Demand = Demand.new()
+    let outer: *FnDef = instance()
+    let inner: *FnDef = instance()
+    demand.hold("outer$i32", outer)
+    demand.hold("inner$i32", inner)
+    assert hands_out(@&demand, "  call void @outer$i32()\n", outer), "the root's call"
+    assert hands_out_none(@&demand, "  call void @outer$i32()\n"), "nothing new yet"
+    # outer's own body, written after it was handed out, names inner.
+    let grown: StrView = "  call void @outer$i32()\n  call void @inner$i32()\n"
+    assert hands_out(@&demand, grown, inner), "what the new text names"
+    0
+
+[[test]]
+fn test_only_a_whole_symbol_names_an_instance() -> i32
+    var demand: Demand = Demand.new()
+    demand.hold("first$i32", instance())
+    assert hands_out_none(@&demand, "  call i32 @first$i32_wide(i32 3)\n"), "a longer symbol"
+    assert hands_out_none(@&demand, "  call i32 @first$i3(i32 3)\n"), "a shorter one"
+    assert hands_out_none(@&demand, "  ; first$i32 in a comment\n"), "no `@` before it"
+    assert hands_out_none(@&demand, "  %first$i32 = add i32 1, 2\n"), "a local of the name"
+    0
+
+[[test]]
+fn test_a_held_fn_is_named_whatever_its_symbol_is() -> i32
+    var demand: Demand = Demand.new()
+    let from: *FnDef = instance()
+    demand.hold("Hue__from", from)
+    assert hands_out(@&demand, "  call i16 @Hue__from(i8 1)\n", from), "a generated E.from"
+    0
+
+[[test]]
+fn test_a_symbol_at_the_end_of_the_ir_is_read() -> i32
+    var demand: Demand = Demand.new()
+    let f: *FnDef = instance()
+    demand.hold("last$u8", f)
+    assert hands_out_none(@&demand, "  ret ptr @"), "an `@` and nothing after it"
+    assert hands_out(@&demand, "  ret ptr @  ret ptr @last$u8", f), "the text ends in the symbol"
+    0
+
+[[test]]
+fn test_the_first_fn_of_a_symbol_is_the_one_held() -> i32
+    var demand: Demand = Demand.new()
+    let first: *FnDef = instance()
+    demand.hold("pick$Box", first)
+    demand.hold("pick$Box", instance())
+    assert hands_out(@&demand, "  call void @pick$Box()\n", first), "the first"
+    assert hands_out_none(@&demand, "  call void @pick$Box()\n"), "the second was never held"
+    0
+
+[[test]]
+fn test_named_late_counts_what_next_has_not_handed_out() -> i32
+    var demand: Demand = Demand.new()
+    demand.hold("a$i32", instance())
+    demand.hold("b$i32", instance())
+    demand.hold("c$i32", instance())
+    assert not hands_out_none(@&demand, "  call void @a$i32()\n"), "a is handed out"
+    assert demand.named_late("  call void @a$i32()\n") == 0, "nothing new"
+    let tail: StrView = "  call void @a$i32()\n@t = global ptr @b$i32\n@u = global ptr @c$i32\n"
+    assert demand.named_late(tail) == 2, "b and c, named after the fns"
+    0
+
+[[test]]
+fn test_a_demand_that_holds_nothing_hands_out_nothing() -> i32
+    var demand: Demand = Demand.new()
+    assert hands_out_none(@&demand, "  call void @first$i32()\n"), "nothing held"
+    assert demand.named_late("  call void @first$i32()\n") == 0, "nothing late"
+    0

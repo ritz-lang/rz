@@ -1,0 +1,73 @@
+# emitter_linkage: the linkage a defined fn gets.
+#
+# Linkage follows visibility: what another object may call is external, what
+# every object using it must define is one-definition, and the rest is
+# `internal`.  A generic's instance is each object's own copy.
+
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ast
+import emitter_core
+
+# True for an async fn's poll fn: its name ends in `$poll` (async_lower).
+pub fn fn_name_ends_poll(f: *FnDef) -> bool
+    f.name.ends_with("$poll")
+
+# True for a generated `E.from` (§10.4): each object that uses it defines its
+# own internal copy, as an instance's, since two files' enums `E` each
+# generate one.  Not async_lower's injected `future_poll`, and not an
+# instance, whose clone leaves `from_generated` unset.
+pub fn fn_is_enum_from(f: *FnDef) -> bool
+    if f == null or not f.from_generated
+        return false
+    f.name.ends_with("__from") and f.name.find_byte('$') == f.name.len
+
+# True when fn_linkage gives the fn a one-definition linkage.
+pub fn fn_is_odr(is_main: bool, is_monomorph: bool, is_pub: bool, from_generated: bool) -> bool
+    if is_main or is_monomorph
+        return false
+    is_pub and from_generated
+
+# Write the `$name = comdat any` line of a one-definition fn `name`, or
+# `name_suffix` when `suffix` is not empty; the caller writes ` comdat` after
+# the define's attributes.  COFF (a `*-uefi` [[bin]]) needs the group, or two
+# objects' copies are a duplicate symbol.  Functions only: a group is matched
+# by name across objects, and unrelated modules' globals share names.
+pub fn emit_odr_comdat_start(s: @&EmitterState, name: StrView, suffix: StrView)
+    let name_ir: String = ir_name(name)
+    format_into(s, "${name_ir.as_view()}")
+    if not suffix.is_empty()
+        let suffix_ir: String = ir_name(suffix)
+        format_into(s, "_{suffix_ir.as_view()}")
+    format_into(s, " = comdat any\n")
+
+# The `define` and linkage of a fn.
+#   - `main`: external (the runtime's _start calls it).
+#   - an instance: internal.  Its name says only which type *name* it is
+#     for, and two files' types `Box` (§15.3) each have a `pick$Box`.
+#   - a generated `pub` `E__from` (§10.4): weak_odr, since two files that
+#     declare the same enum each generate one.
+#   - a `pub fn`: external.
+#   - a private fn: internal.  emit_fn does not ask this for a private free
+#     fn, which is external with its file in the symbol (fn_symbol) so that a
+#     generic's instance in another object can call it.
+pub fn fn_linkage(is_main: bool, is_monomorph: bool, is_pub: bool, from_generated: bool) -> StrView
+    if is_main
+        return "define "
+    if fn_is_odr(is_main, is_monomorph, is_pub, from_generated)
+        return "define weak_odr "
+    if is_pub and not is_monomorph
+        return "define "
+    "define internal "
+
+# True for a fn each object holds its own `define internal` copy of: an
+# instance monomorphisation made, or an enum's generated `E.from`.  Only its
+# own object's IR can name it, so emit_module lowers it where that IR does
+# (emitter_demand).  An async fn's poll fn is its definer's, one per program,
+# and is no such copy.
+pub fn fn_is_own_copy(f: *FnDef) -> bool
+    if not f.is_local or f.body == null
+        return false
+    if fn_is_enum_from(f)
+        return true
+    f.name.find_byte('$') < f.name.len and not fn_name_ends_poll(f)

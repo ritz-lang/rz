@@ -47,6 +47,8 @@ import monomorph         # MonoCtx: emit_module's parameter
 import out_of_memory { out_of_memory_exit }
 import ritzlib.hashmap
 pub import emitter_consts   # split out of this file
+import emitter_linkage      # fn_linkage, fn_is_odr: split out of this file
+import emitter_demand { Demand }
 import emitter_call_lower   # below the emission modules
 import emitter_stmt_parts   # below the emission modules
 import unreachable_call     # unreachable_call_is: a tail that stops
@@ -541,88 +543,6 @@ fn tag_intrinsic_target_features(s: @&EmitterState, attr_pos: i64)
         attrs.push_str("+sha")
     attrs.push_str("\"")
     s.out_insert(attr_pos, attrs.as_view())
-
-# 1 for an async fn's poll fn: its name ends in `$poll` (async_lower).
-fn fn_name_ends_poll(f: *FnDef) -> bool
-    if f.name.ends_with("$poll")
-        return true
-    false
-
-# 1 for a generated `E.from` (§10.4): every object that uses it
-# defines its own internal copy, as an instance's (two files' enums `E` each
-# generate one).  Not async_lower's injected `future_poll` (each unit's own
-# copy, merged weak_odr), nor a monomorph instance ('$'), whose
-# `from_generated` its clone leaves unset.
-fn fn_is_enum_from(f: *FnDef) -> bool
-    if f == null or not f.from_generated
-        return false
-    let name: StrView = f.name
-    if name.ends_with("__from") and name.find_byte('$') == name.len
-        return true
-    false
-
-# 1 when fn_linkage gives the fn an ODR linkage (linkonce_odr / weak_odr).
-fn fn_is_odr(is_main: bool, is_monomorph: bool, is_pub: bool, from_generated: bool) -> bool
-    if is_main
-        return false
-    if is_monomorph
-        return false   # internal (fn_linkage)
-    if is_pub and from_generated
-        return true
-    false
-
-# an ODR *function* goes in its own same-named comdat, as clang
-# does for every C++ inline/template function.  On ELF a linkonce definition
-# is a weak symbol and the linker keeps one copy either way; on COFF (a
-# `*-uefi` [[bin]] compiles for x86_64-windows-gnu) one without a comdat is a
-# plain weak external, and lld-link reports two objects' copies of
-# `vec_push$u8` as a duplicate symbol (harland's hwinv).  ritz0 does the same
-# (_add_odr_comdats).  This writes the `$name = comdat any` line, just before
-# the define (module-level entities may come in any order); the caller writes
-# ` comdat` after the define's attributes.
-#
-# Functions only, never globals: a comdat group is matched by *name* across
-# objects, and globals of unrelated modules share names (`g_out`, every test
-# file's capture buffer).  The ritzunit runner localizes its own copy with
-# `objcopy --keep-global-symbol=main`, so the test's group was discarded in
-# its favour and the test's references bound to the discarded section --
-# `@g_out[0]` became 0 and every capture test SIGSEGVd.  A global stays
-# external or internal, never ODR; only functions get the group.
-fn emit_odr_comdat_start(s: @&EmitterState, name_sv: StrView, suffix_sv: StrView)
-    let name_ir: String = ir_name(name_sv)
-    format_into(s, "${name_ir.as_view()}")
-    if suffix_sv.ptr != null
-        let suffix_ir: String = ir_name(suffix_sv)
-        format_into(s, "_{suffix_ir.as_view()}")
-    format_into(s, " = comdat any\n")
-
-# LARB R45: a defined fn's linkage follows its visibility.
-#   - `main`: external (the runtime's _start calls it).
-#   - a monomorph ('$' in its name): internal.  Every module using it emits
-#     its own copy, as ritz0's is_monomorphized.  It was
-#     linkonce_odr, one copy kept for the program, but its name says only
-#     which type *name* it is for: two types `Box` of two files (§15.3) each
-#     have a `pick$Box`, and the linker kept one for both.
-#   - a generated `pub` `E__from` (§10.4): weak_odr. Two files declaring the
-#     same enum each generate one, as ritz0 links them.
-#   - a `pub fn`: external.
-#   - a private fn: internal, so two modules' private fns of one name stay
-#     two fns. `weak_odr` here let the linker keep either body.
-#     emit_fn does not use this for a private *free* fn: that is
-#     external with its file in the symbol (fn_symbol), like ritz0, so a
-#     generic's instance in another object can call it.  A private impl
-#     method still lands here: its symbol carries its defining file
-#     (method_symbol), so two types of one name may both define `m` without
-#     clashing.  emit_impl_method passes it as pub in a module exporting a
-#     generic, whose instances in other objects call it.
-fn fn_linkage(is_main: bool, is_monomorph: bool, is_pub: bool, from_generated: bool) -> StrView
-    if is_main
-        return "define "
-    if fn_is_odr(is_main, is_monomorph, is_pub, from_generated)
-        return "define weak_odr "
-    if is_pub and not is_monomorph
-        return "define "
-    "define internal "
 
 # The IR that opens a fn body: the scope's `!dbg` on the header, then the
 # `entry:` label.  dbg_begin_fn has set the scope by this point.
@@ -2564,6 +2484,55 @@ fn lower_ref_fields(m: *Module)
             f = f.next
         st = st.next
 
+# Hold `f` back if each object has its own copy of it (fn_is_own_copy).  True
+# when held: emit_module skips it, and emit_named_instances lowers it once named.
+fn hold_instance(demand: @&Demand, s: @&EmitterState, f: *FnDef) -> bool
+    if not fn_is_own_copy(f)
+        return false
+    var symbol: String = ir_name(s.fn_symbol(f))
+    demand.hold(symbol.into_view(), f)
+    true
+
+# Lower `f`, one fn of `m.functions`, if this object defines it and nothing
+# has to name it first.
+fn emit_listed_fn(s: @&EmitterState, mono: @&MonoCtx, m: *Module, demand: @&Demand, f: *FnDef)
+    if f.type_params != null
+        return   # a generic template: only its instances are lowered
+    # An import is declared where it is called (emit_extern_declarations).  It
+    # must not take its name's place among the emitted: this file's own fn of
+    # the name comes later in the list.  An eligible [[inline]] import is
+    # defined here available_externally, unless this file defines the name.
+    if not f.is_local
+        if inline_import_defines(mono.pctx, m, f) and not s.was_fn_emitted(f.name)
+            s.mark_fn_emitted(f.name)
+            emit_fn(s, f)
+        return
+    # The list may hold one fn more than once, through imports.
+    if s.was_fn_emitted(f.name) or hold_instance(demand, s, f)
+        return
+    s.mark_fn_emitted(f.name)
+    emit_fn(s, f)
+
+# Lower each held instance the IR names, then the ones those name.
+fn emit_named_instances(s: @&EmitterState, demand: @&Demand)
+    loop
+        match demand.next(s.ir.out.as_view())
+            Some(f) =>
+                s.mark_fn_emitted(f.name)
+                emit_fn(s, f)
+            None =>
+                break
+
+# An instance first named by what follows the fns would have no body.  Nothing
+# written there names one, so this is a compiler fault, said rather than left
+# for the linker to find.
+fn refuse_late_instances(s: @&EmitterState, demand: @&Demand)
+    let late: i64 = demand.named_late(s.ir.out.as_view())
+    if late > 0
+        eprint("error: ritz1 cannot emit: {late} generic instance(s) are named after ")
+        eprint("the functions were written\n")
+        s.count_unlocated_error(late as i32)
+
 pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
                    opts: EmitOptions) -> EmitErrors
     let freestanding: bool = target_is_freestanding(opts.target)
@@ -2748,50 +2717,12 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
     # consts stay inlined via find_const.
     emit_const_arrays(@&s)
 
-    # First pass: emit all functions (to collect externs)
-    # Deduplicate: same function may appear multiple times from imports
+    # The fns first: the sections after them are written from what the
+    # bodies noted (externs, strings, helpers).
+    var demand: Demand = Demand.new()
     var f: *FnDef = m.functions
-    var total_fns: i32 = 0
-    var skipped_generic: i32 = 0
-    var skipped_dup: i32 = 0
-    var emitted_count: i32 = 0
-
     while f != null
-        total_fns = total_fns + 1
-        # Skip generic function templates - they need monomorphization
-        # Only concrete instantiations (no type_params) should be emitted
-        if f.type_params != null
-            skipped_generic = skipped_generic + 1
-            f = f.next
-            continue
-        # skip imported fns up-front so they don't poison the
-        # was_fn_emitted dedup table. emit_fn would early-return on these
-        # anyway (not is_local path), but the loop's mark_fn_emitted
-        # below was firing FIRST — then the matching is_local copy
-        # parsed from THIS file (added later by main()) hit the dedup
-        # check and was silently skipped, leaving cross-module callers
-        # with unresolved symbols at link time. Skipping here means the
-        # local copy reaches mark_fn_emitted/emit_fn cleanly.
-        # body==null externs are also skipped so they don't pollute
-        # dedup either; emit_extern_declarations handles them via the
-        # add_extern call sites.
-        # an eligible [[inline]] import is defined here
-        # available_externally, unless this file defines the name itself;
-        # marked, so emit_extern_declarations doesn't also declare it.
-        if not f.is_local
-            if inline_import_defines(mono.pctx, m, f) and not s.was_fn_emitted(f.name)
-                s.mark_fn_emitted(f.name)
-                emit_fn(@&s, f)
-            f = f.next
-            continue
-        # Skip already-emitted functions (deduplication for imports)
-        if s.was_fn_emitted(f.name)
-            skipped_dup = skipped_dup + 1
-            f = f.next
-            continue
-        s.mark_fn_emitted(f.name)
-        emit_fn(@&s, f)
-        emitted_count = emitted_count + 1
+        emit_listed_fn(@&s, mono, m, @&demand, f)
         f = f.next
 
     # Emit impl block methods with mangled names (Type_method).
@@ -2809,6 +2740,8 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
                 emit_impl_method(@&s, ib, method)
                 method = method.next
         ib = ib.next
+
+    emit_named_instances(@&s, @&demand)
 
     # the functions are done.  The helpers below write their own
     # `ret` outside any fn body; the IR sink runs own_before_ret at each, so the
@@ -2858,6 +2791,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
         emit_edge_externs(@&s)
     # Last: the stops above (asserts, the overflow trap) note their calls.
     emit_platform_fatal_decl(@&s)
+    refuse_late_instances(@&s, @&demand)
 
     # Note: _start is provided by runtime/ritz_crt0.o which properly sets up argc/argv
 
