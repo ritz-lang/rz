@@ -267,8 +267,10 @@ than the default. So is `docker rm -f` of a running container; there is no
   container's `log`, in Docker's frames. A container started by a plain
   `lx run` is listed, but the daemon cannot attach to it or wait for it.
 - **The CLI.** Alpine's `docker-cli` package (a PIE, 26.1.5 in the boot test)
-  runs. Docker's own static binary does not load yet: it is linked at a
-  fixed address and reaches past where lxk keeps its page pool.
+  runs, and so does Docker's own static binary where it is linked at
+  `0x400000` (29.10.2 in the boot test). lxk loads fixed-address programs
+  between `0x400000` and `0x1fc00000`; Docker's 29.0 to 29.9 static binaries
+  are linked at `0x200000`, where lxk itself is, and `lx` refuses them by name.
 
 Boot test: `tools/test_lx_docker_boot.sh`.
 

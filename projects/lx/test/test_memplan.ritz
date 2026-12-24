@@ -6,7 +6,7 @@ import libvm.memory { GUEST_BYTES_MAX }
 import oci.config { DEFAULT_MEMORY_BYTES }
 
 import lib.layout {
-    ANON_LO, HEAP_ROOM, IMAGE_HI, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI,
+    ANON_LO, HEAP_ROOM, IMAGE_HI, LOW_END, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI, USER_LO,
 }
 import lib.memplan {
     flock_bytes, guest_plan, loop_bytes, GuestPlan, PlanError, TaskRoot, GUEST_BYTES_DEFAULT,
@@ -25,6 +25,7 @@ import lib.netcall { SOCK_CAP, STAGE_BYTES }
 import lib.space { AnonSpace }
 
 const MIB: u64 = 0x100000
+const CHUNK: u64 = 4 * MIB
 
 [[test_helper]]
 fn planned(bytes: u64) -> GuestPlan
@@ -99,8 +100,9 @@ fn test_default_guest_keeps_the_old_pool_and_some_tasks() -> i32
     assert plan.cow_pages >= 8192, "at least the 32 MiB copy pool of the fixed layout"
     assert plan.arena_pages >= 512, "at least the 512 tables of the fixed layout"
     assert plan.tasks == TASK_CAP, "every task lxk can hold"
-    assert plan.end <= WINDOW_GPA + GUEST_BYTES_DEFAULT, "no more than asked"
-    assert plan.window_bytes() == plan.end - WINDOW_GPA, "the host maps from the window base to the end"
+    assert plan.window_bytes() <= GUEST_BYTES_DEFAULT, "no more than asked"
+    let low_bytes: u64 = LOW_END - WINDOW_GPA
+    assert plan.window_bytes() == low_bytes + (plan.end - STACK_LO), "the host maps both runs"
     assert plan.stage_of(0) == plan.stage_gpa, "the first task's stage"
     assert plan.stage_of(plan.tasks - 1) + (STAGE_BYTES as u64) <= plan.task_gpa, "the last stage ends before the tasks"
     assert (plan.end & (LARGE_PAGE - 1)) == 0, "the end is a large page"
@@ -111,8 +113,8 @@ fn test_one_gibibyte_guest_holds_every_task() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_MAX)
     assert_regions_tile(@plan)
     assert plan.tasks == TASK_CAP, "every task the table may hold"
-    assert plan.end <= WINDOW_GPA + GUEST_BYTES_MAX, "the host's cap holds"
-    assert plan.end > WINDOW_GPA + GUEST_BYTES_MAX - LARGE_PAGE, "all but the rounding is used"
+    assert plan.window_bytes() <= GUEST_BYTES_MAX, "the host's cap holds"
+    assert plan.window_bytes() > GUEST_BYTES_MAX - LARGE_PAGE, "all but the rounding is used"
     assert (plan.cow_pages as u64) * PAGE >= 768 * MIB, "most of it is the copy pool"
     assert plan.arena_pages >= TASK_CAP * 16, "tables for every task"
     0
@@ -151,10 +153,23 @@ fn test_sizes_outside_the_caps_are_refused() -> i32
 fn test_ref_slots_cover_every_page_and_nothing_else() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_MAX)
     assert plan.ref_slot(WINDOW_GPA).unwrap_or(-1) == 0, "the first page"
+    let low_pages: i64 = ((LOW_END - WINDOW_GPA) / PAGE) as i64
+    assert plan.ref_slot(LOW_END - PAGE).unwrap_or(-1) == low_pages - 1, "the last below the hole"
+    assert plan.ref_slot(LOW_END).is_none() and plan.ref_slot(STACK_LO - PAGE).is_none(), "the hole"
+    assert plan.ref_slot(STACK_LO).unwrap_or(-1) == low_pages, "the first above it"
     assert plan.ref_slot(plan.end - PAGE).unwrap_or(-1) == plan.ref_pages - 1, "the last page"
     assert plan.ref_slot(plan.end).is_none(), "past the end"
     assert plan.ref_slot(WINDOW_GPA - PAGE).is_none(), "below the window"
     assert plan.ref_slot(WINDOW_GPA + 8).is_none(), "not a page"
+    0
+
+[[test]]
+fn test_user_memory_ends_at_the_hole() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    assert plan.is_user_memory(USER_LO) and plan.is_user_memory(LOW_END - PAGE), "the first run"
+    assert not plan.is_user_memory(USER_LO - PAGE), "lxk's stacks"
+    assert not plan.is_user_memory(LOW_END), "the hole"
+    assert not plan.is_user_memory(STACK_LO), "the stack"
     0
 
 [[test]]
@@ -221,11 +236,23 @@ fn test_anon_space_ends_short_of_four_times_guest_memory() -> i32
         Err(_) => pass
     0
 
+# captest.c maps this way in a 128 MiB guest, and bounds it alike.
+[[test]]
+fn test_a_small_guests_anon_space_is_bounded_by_its_memory_too() -> i32
+    let bytes: u64 = 128 * MIB
+    let plan: GuestPlan = planned(bytes)
+    var pool: AnonSpace = AnonSpace.empty(plan.user_room(USER_HI).anon)
+    while pool.mapped_bytes() < 4 * bytes and pool.place(0, CHUNK, false, 0, 0).is_ok()
+        pass
+    assert pool.mapped_bytes() > bytes, "more than the guest's memory"
+    assert pool.mapped_bytes() < 4 * bytes, "refused short of four times it"
+    0
+
 [[test]]
 fn test_anon_maps_continue_above_the_supervisor_pool() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
     var pool: AnonSpace = AnonSpace.empty(plan.user_room(USER_HI).anon)
-    let low = pool.place(0, STACK_LO - ANON_LO, false, 0, 0).unwrap()
+    let low = pool.place(0, LOW_END - ANON_LO, false, 0, 0).unwrap()
     match low
         Fresh(addr) =>
             assert addr == ANON_LO, "low addresses are identity mapped"
@@ -234,7 +261,7 @@ fn test_anon_maps_continue_above_the_supervisor_pool() -> i32
     let high = pool.place(0, PAGE, false, 0, 0).unwrap()
     match high
         Fresh(addr) =>
-            assert addr == plan.end, "skip the stack and supervisor memory"
+            assert addr == plan.end, "skip the hole, the stack and supervisor memory"
         Kept(_) =>
             assert false, "new mapping"
     assert not pool.contains(STACK_LO, PAGE), "the stack is reserved"
@@ -315,6 +342,8 @@ fn test_a_large_image_pushes_the_heap_and_the_maps_up() -> i32
     let room = plan.user_room(end)
     assert room.break_top == end + HEAP_ROOM, "a break above the image"
     assert room.anon.lo == room.break_top, "maps above the break"
+    let docker = plan.user_room(0x4385000)
+    assert docker.anon.lo == 0x4385000 + HEAP_ROOM, "an image past the first run of memory"
     let last = plan.user_room(IMAGE_HI)
     assert last.break_top <= STACK_LO, "the largest image leaves the stack alone"
     0

@@ -3,7 +3,8 @@
 # `docker run --rm alpine echo hi`, and pull, images, ps, logs and rm.
 #
 # c10init is init. The CLI is the binary of Alpine 3.20's docker-cli package,
-# pinned in tools/alpine_tree.py. The host runs tools/oci_registry_fixture.py,
+# pinned in tools/alpine_tree.py, as is Docker's own static CLI, which only
+# prints its version. The host runs tools/oci_registry_fixture.py,
 # a local registry serving the alpine:3.20 Docker Hub served when projects/oci
 # recorded its pull, under two names: cli:3.20, the container the CLI runs in,
 # which init pulls, and alpine:latest, which only the CLI asks for. Both the
@@ -97,6 +98,9 @@ trap cleanup EXIT
 DOCKER="$WORK/docker"
 python3 -I "$SCRIPT_DIR/alpine_tree.py" docker-cli "$DOCKER" >/dev/null || setup_error "the docker CLI cannot be had"
 
+DOCKER_STATIC="$WORK/docker-static"
+python3 -I "$SCRIPT_DIR/alpine_tree.py" docker-static "$DOCKER_STATIC" >/dev/null || setup_error "Docker's static CLI cannot be had"
+
 BINDIR="$WORK/bindir"
 mkdir -p "$BINDIR"
 cp "$INIT_ELF" "$BINDIR/c10init.elf"
@@ -106,6 +110,7 @@ ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init c10init \
     --file "$LXK_ELF:/bin/lxk.elf" --file "$DOCKER:/test/docker" \
+    --file "$DOCKER_STATIC:/test/docker-static" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
@@ -173,6 +178,7 @@ lines = [raw[:-1] if raw.endswith(b"\r") else raw for raw in log.split(b"\n")]
 pos = 0
 marks = (
     b"c10: start",
+    b"c10: docker's static CLI runs, started by lx and by a shell",
     b"c10: lx daemon serves",
     b"Unable to find image 'alpine:latest' locally",
     b"hi",

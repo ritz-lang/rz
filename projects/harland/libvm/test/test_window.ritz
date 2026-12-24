@@ -5,7 +5,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span }
 
 import libvm.error { VmError }
-import libvm.machine { CPU_GPA, WINDOW_GPA }
+import libvm.machine { CPU_GPA, KSTACK_END, PAGE, WINDOW_GPA }
 import libvm.window { GuestMemory, Window, holds_layout }
 
 import test.support.guest_window { WINDOW_BYTES, fresh_window }
@@ -63,6 +63,67 @@ fn test_within_is_only_ranges_wholly_in_guest_memory() -> i32
     assert w.within(0xFFFF_FFFF_FFFF_FFFF, 8).is_none(), "an address that would wrap"
     0
 
+const HIGH_GPA: u64 = 0x2000_0000
+const HIGH_BYTES: u64 = 4 * PAGE
+
+# The fixed layout, a hole, and HIGH_BYTES from HIGH_GPA.
+[[test_helper]]
+fn split_window() -> Window
+    match Window.split(WINDOW_BYTES + HIGH_BYTES, KSTACK_END, HIGH_GPA)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "the window splits"
+            unreachable("the assert has failed the test")
+
+[[test]]
+fn test_a_split_windows_second_run_follows_the_first_in_memory() -> i32
+    let w: Window = split_window()
+    assert w.low().gpa == WINDOW_GPA and w.low().bytes.len as u64 == WINDOW_BYTES, "the first run"
+    assert w.high().gpa == HIGH_GPA and w.high().bytes.len as u64 == HIGH_BYTES, "the second"
+    assert w.write(KSTACK_END - 1, "l") and w.write(HIGH_GPA, "h"), "both ends of the hole"
+    assert w.bytes()[WINDOW_BYTES as i64 - 1] == 'l', "the last byte of the first"
+    assert w.bytes()[WINDOW_BYTES as i64] == 'h', "then the second's first"
+    0
+
+[[test]]
+fn test_nothing_reaches_into_or_across_the_hole() -> i32
+    let w: Window = split_window()
+    assert w.within(KSTACK_END, 1).is_none(), "the hole's first byte"
+    assert w.within(HIGH_GPA - 1, 1).is_none(), "its last"
+    assert w.within(KSTACK_END - 4, 8).is_none(), "out of the first run"
+    assert w.within(HIGH_GPA - 4, 8).is_none(), "into the second"
+    assert w.within(HIGH_GPA + HIGH_BYTES - 8, 8).is_some(), "the last word"
+    assert w.within(HIGH_GPA + HIGH_BYTES - 7, 8).is_none(), "past the end"
+    0
+
+[[test]]
+fn test_a_window_of_one_run_has_no_second() -> i32
+    let w: Window = fresh_window()
+    assert w.low().bytes.len == w.bytes().len, "all of it"
+    assert w.high().bytes.len == 0, "nothing above"
+    0
+
+[[test_helper]]
+fn assert_no_split(len: u64, low_end: u64, high_gpa: u64)
+    match Window.split(len, low_end, high_gpa)
+        Ok(_) =>
+            assert false, "the split is refused"
+        Err(e) =>
+            match e
+                Guest(_) => pass
+                NoHardware | NotGranted | NoVirt | Host =>
+                    assert false, "for what was asked"
+
+[[test]]
+fn test_split_refuses_runs_that_are_no_window() -> i32
+    let len: u64 = WINDOW_BYTES + HIGH_BYTES
+    assert_no_split(len, KSTACK_END - PAGE, HIGH_GPA)
+    assert_no_split(len, KSTACK_END + 8, HIGH_GPA)
+    assert_no_split(len, KSTACK_END, HIGH_GPA + 8)
+    assert_no_split(len, KSTACK_END + PAGE, KSTACK_END)
+    assert_no_split(WINDOW_BYTES, KSTACK_END, HIGH_GPA)
+    0
+
 [[test]]
 fn test_words_are_little_endian_at_their_address() -> i32
     let w: Window = fresh_window()
@@ -89,6 +150,11 @@ fn test_map_passes_the_hosts_refusal_on() -> i32
     match memory.map(END, memory.window.fixed(WINDOW_GPA, 4096))
         Ok(_) =>
             assert false, "Linux has no VM to map into"
+        Err(e) =>
+            assert e.code() == Errno.NoSys.code(), "why"
+    match memory.map_window()
+        Ok(_) =>
+            assert false, "nor for the whole window"
         Err(e) =>
             assert e.code() == Errno.NoSys.code(), "why"
     0

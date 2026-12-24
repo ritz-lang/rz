@@ -1,8 +1,11 @@
 # The guest layout, the initial stack, and the images lx loads.
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
 import ritzlib.fs { read_file }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
 
-import libvm.load { plan_image }
+import libvm.load { Image, ImageError, plan_image }
 import libvm.machine {
     EXIT_BYTES, EXIT_GPA, GDTR_GPA, GDTR_LIMIT, GDT_GPA, GDT_LEN, KERNEL_GPA, KERNEL_LIMIT,
     KSTACK_GPA, MAIL_GPA, MAIL_LEN, PAGE, PC_PARK, PC_TSS, PERCPU_BYTES, PERCPU_GPA, PT_GPA,
@@ -10,16 +13,19 @@ import libvm.machine {
     VCPU_STUB_GPA, WINDOW_GPA,
 }
 
+import lib.launch { launch_error }
 import lib.layout {
     ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
     ELF_FILE_GPA, ELF_FILE_MAX, KERNEL_SS, KSTACK_RSP, LOG_GPA, SAVE_NR, SAVE_R10, SAVE_R11,
     SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, SAVE_RDX, SAVE_RDI, SAVE_RSI,
-    SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, USER_CS, USER_HI, USER_LO,
+    SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, USER_CS, USER_HI, USER_LO, IMAGE_HI, LOW_END,
     USER_RFLAGS, USER_SS, ANON_LO, ARG_BYTES, ARG_GPA, IDT_GPA, IDT_BYTES, IDTR_GPA, FX_BYTES,
     FX_MXCSR_OFF, FX_QWORDS, LOG_BYTES, KSTACK_EACH, PC_CALLEE, PC_FX, PC_KSTACK, PC_PF_CR2,
     PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_USER_SAVE, kstack_top, PC_CPU, PC_CUR, PC_IDLE,
 }
+import lib.linuxcmd { LinuxError }
 import lib.stack { write_linux_stack }
+import lib.vmrun { RunError, check_program }
 
 fn word_at(buf: [u8], at: i64) -> u64
     var v: u64 = 0
@@ -101,11 +107,12 @@ fn test_layout_matches_the_machine_code() -> i32
     assert KSTACK_RSP < USER_LO, "the kernel stack is below the user window"
     assert USER_LO < USER_HI, "the user window"
     assert USER_HI == ELF_FILE_GPA, "the file follows the user window"
-    assert ELF_FILE_GPA + ELF_FILE_MAX <= STACK_LO, "the stack follows the file"
+    assert ELF_FILE_GPA + ELF_FILE_MAX <= LOW_END, "the first run of memory holds the file"
+    assert LOW_END <= IMAGE_HI, "an image may run on past it, over the hole"
     assert STACK_HI - STACK_LO == (8388608 as u64), "the stack matches RLIMIT_STACK"
     assert STACK_HI - EXEC_STACK_LO == (0x10000 as u64), "exec copies the top 64 KiB"
     assert EXEC_STACK_LO > STACK_LO, "the exec stack sits inside the initial one"
-    assert STACK_HI == (0x4000000 as u64), "stack top"
+    assert STACK_HI == (0x20800000 as u64), "stack top"
     assert WINDOW_GPA == (GDT_GPA & ~(PAGE - 1)), "the window starts at the GDT's page"
     0
 
@@ -246,6 +253,87 @@ fn test_plan_image_reads_the_musl_hello() -> i32
                         Ok(_) => pass
                         Err(_) =>
                             assert false, "the hello fits the user window"
+    0
+
+const EHDR_BYTES: i64 = 64
+const PHDR_BYTES: i64 = 56
+const ONE_LOAD_BYTES: i64 = EHDR_BYTES + PHDR_BYTES
+const ET_EXEC: u16 = 2
+const EM_X86_64: u16 = 62
+const PT_LOAD: u32 = 1
+
+# A static, fixed-address program whose one load is `[start, end)`: these
+# headers, then bss.
+fn static_program(start: u64, end: u64) -> [ONE_LOAD_BYTES]u8
+    var file: [ONE_LOAD_BYTES]u8 = [0; ONE_LOAD_BYTES]
+    file[0] = 0x7F
+    file[1] = 'E'
+    file[2] = 'L'
+    file[3] = 'F'
+    file[4] = 2                                             # ELFCLASS64
+    file[5] = 1                                             # little-endian
+    endian_write_u16_le(@file, 16, ET_EXEC)
+    endian_write_u16_le(@file, 18, EM_X86_64)
+    endian_write_u64_le(@file, 24, start)                   # e_entry
+    endian_write_u64_le(@file, 32, EHDR_BYTES as u64)       # e_phoff
+    endian_write_u16_le(@file, 54, PHDR_BYTES as u16)
+    endian_write_u16_le(@file, 56, 1)                       # e_phnum
+    endian_write_u32_le(@file, EHDR_BYTES, PT_LOAD)
+    endian_write_u64_le(@file, EHDR_BYTES + 16, start)      # p_vaddr
+    endian_write_u64_le(@file, EHDR_BYTES + 32, ONE_LOAD_BYTES as u64)
+    endian_write_u64_le(@file, EHDR_BYTES + 40, end - start)
+    file
+
+[[test_helper]]
+fn planned_static(start: u64, end: u64) -> Image
+    let file: [ONE_LOAD_BYTES]u8 = static_program(start, end)
+    match plan_image(@file, 0)
+        Ok(image) => image
+        Err(_) =>
+            assert false, "a well-formed program plans"
+            unreachable("the assert has failed the test")
+
+# Docker 29.10.2's static CLI spans 0x400000 to 0x4384568.
+[[test]]
+fn test_a_static_program_past_64_mib_is_in_the_image_range() -> i32
+    let image: Image = planned_static(USER_LO, 0x4384568)
+    assert image.within(USER_LO, IMAGE_HI).is_ok(), "the loads fit"
+    assert image.program_break().unwrap_or(0) == 0x4385000, "its break is past 0x4000000"
+    0
+
+# What check_program says of a program whose load is `[start, end)`.
+fn checked(start: u64, end: u64) -> Result<(), ImageError>
+    let file: [ONE_LOAD_BYTES]u8 = static_program(start, end)
+    check_program(@file)
+
+[[test_helper]]
+fn assert_outside(start: u64, end: u64)
+    match checked(start, end)
+        Ok(_) =>
+            assert false, "outside the range"
+        Err(e) =>
+            assert e.describe().eq(ImageError.Outside.describe()), "and named as that"
+
+[[test]]
+fn test_check_program_takes_loads_up_to_the_image_range_and_no_further() -> i32
+    assert checked(USER_LO, IMAGE_HI).is_ok(), "all of the range"
+    assert_outside(USER_LO, IMAGE_HI + 1)
+    assert_outside(USER_LO - PAGE, IMAGE_HI)
+    0
+
+[[test]]
+fn test_a_program_that_cannot_load_is_named_with_a_fix() -> i32
+    let outside: LinuxError = launch_error(RunError.Program(ImageError.Outside))
+    let why: String = outside.describe()
+    assert why.as_view().eq("the program loads outside the memory it may use"), "what"
+    assert outside.fix().contains("between 0x400000 and 0x1fc00000"), "the range"
+    assert USER_LO == 0x400000 and IMAGE_HI == 0x1fc00000, "which is lxk's"
+    match check_program("#!/bin/sh")
+        Ok(_) =>
+            assert false, "a script is no program image"
+        Err(e) =>
+            let script = RunError.Program(e)
+            assert not script.fix().contains("0x400000"), "its address is not the trouble"
     0
 
 [[test]]

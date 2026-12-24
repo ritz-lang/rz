@@ -15,11 +15,28 @@ import libvm.machine { KSTACK_END, PAGE, WINDOW_GPA }
 
 const WORD_BYTES: i64 = 8
 
-# Guest memory from WINDOW_GPA, unmapped when dropped: a VM it is mapped
-# into must be gone by then. It holds at least the fixed layout, to
-# KSTACK_END.
+# Guest memory, unmapped when dropped: a VM it is mapped into must be gone by
+# then. It is one run of guest-physical addresses from WINDOW_GPA, or that
+# run and a second one above a hole. The first holds at least the fixed
+# layout, to KSTACK_END.
 pub struct Window
     memory: MappedMemory
+    low_bytes: i64          # of `memory`, the first run; the rest is the second
+    high_gpa: u64           # where the second run starts
+
+# One run of a window: guest-physical `gpa` is byte 0 of `bytes`.
+pub struct Run
+    gpa: u64
+    bytes: Span<u8>
+
+impl Run
+    fn within(self: @Run, gpa: u64, len: i64) -> Option<Span<u8>>
+        if gpa < self.gpa or len < 0 or len > self.bytes.len
+            return None
+        let off: u64 = gpa - self.gpa
+        if off > ((self.bytes.len - len) as u64)
+            return None
+        Some(self.bytes.slice(off as i64, off as i64 + len))
 
 # True when `bytes` can be guest memory: they start on a page and hold the
 # fixed layout.
@@ -35,22 +52,43 @@ impl Window
             Err(e) => return Err(VmError.Host("the guest window", e))
         if not holds_layout(memory.bytes())
             return Err(VmError.Guest("the guest window is not whole pages of the fixed layout"))
-        Ok(Window { memory: memory })
+        Ok(Window { memory: memory, low_bytes: len as i64, high_gpa: WINDOW_GPA + len })
 
-    # All of guest memory: a view that must not outlive the window.
+    # `len` bytes as mapped, whose first run ends at `low_end` and whose
+    # second starts at `high_gpa`. Err(Guest) too when those are not pages in
+    # that order, or either run would be short of the fixed layout or empty.
+    pub fn split(len: u64, low_end: u64, high_gpa: u64) -> Result<Window, VmError>
+        let paged: bool = ((low_end | high_gpa) & (PAGE - 1)) == 0
+        if not paged or low_end < KSTACK_END or low_end > high_gpa or low_end - WINDOW_GPA >= len
+            return Err(VmError.Guest("the guest window does not split there"))
+        var window: Window = Window.mapped(len)?
+        window.low_bytes = (low_end - WINDOW_GPA) as i64
+        window.high_gpa = high_gpa
+        Ok(window)
+
+    # The run from WINDOW_GPA: a view, as bytes gives.
+    pub fn low(self: @Window) -> Run
+        Run { gpa: WINDOW_GPA, bytes: self.bytes().slice(0, self.low_bytes) }
+
+    # The run above the hole: a view, empty in a window of one run.
+    pub fn high(self: @Window) -> Run
+        let bytes: Span<u8> = self.bytes()
+        Run { gpa: self.high_gpa, bytes: bytes.slice(self.low_bytes, bytes.len) }
+
+    # All of guest memory, the runs end to end: a view that must not outlive
+    # the window.
     pub fn bytes(self: @Window) -> Span<u8>
         self.memory.bytes()
 
-    # The `len` bytes at `gpa`, or None when they are not all in guest
-    # memory.
+    # The `len` bytes at `gpa`, or None when they are not all in one run of
+    # guest memory.
     pub fn within(self: @Window, gpa: u64, len: i64) -> Option<Span<u8>>
-        let bytes: Span<u8> = self.bytes()
-        if gpa < WINDOW_GPA or len < 0 or len > bytes.len
-            return None
-        let off: u64 = gpa - WINDOW_GPA
-        if off > ((bytes.len - len) as u64)
-            return None
-        Some(bytes.slice(off as i64, off as i64 + len))
+        let low: Run = self.low()
+        match low.within(gpa, len)
+            Some(range) => Some(range)
+            None =>
+                let high: Run = self.high()
+                high.within(gpa, len)
 
     # The `len` bytes at `gpa`, a range of the fixed layout.
     pub fn fixed(self: @Window, gpa: u64, len: i64) -> Span<u8>
@@ -83,3 +121,12 @@ impl GuestMemory
     # guest, into the guest at `gpa`. Err is the kernel's errno.
     pub fn map(self: @GuestMemory, gpa: u64, pages: Span<u8>) -> Result<(), Errno>
         vm_map(self.vm, gpa, pages.ptr as u64, pages.len as u64)
+
+    # Map the whole window into the guest.
+    pub fn map_window(self: @GuestMemory) -> Result<(), Errno>
+        let low: Run = self.window.low()
+        self.map(low.gpa, low.bytes)?
+        let high: Run = self.window.high()
+        if high.bytes.len == 0
+            return Ok(())
+        self.map(high.gpa, high.bytes)

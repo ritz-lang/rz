@@ -108,5 +108,34 @@ def test_cli_check_image_exits_1_on_a_missing_rootfs(alpine, tmp_path):
     assert "no Alpine minirootfs" in str(stop.value.code)
 
 
+def seed_static_release(mod, monkeypatch, binary: bytes) -> bytes:
+    """The cache holds a Docker static release whose CLI is `binary`; returns the archive."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, data in {"docker/dockerd": b"daemon", "docker/docker": binary}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    (Path(mod.cache_dir()) / mod.DOCKER_STATIC_NAME).write_bytes(out.getvalue())
+    return out.getvalue()
+
+
+def test_docker_static_writes_the_cli_of_the_pinned_release(alpine, monkeypatch, tmp_path):
+    archive = seed_static_release(alpine, monkeypatch, b"cli")
+    monkeypatch.setattr(alpine, "DOCKER_STATIC_SHA256", hashlib.sha256(archive).hexdigest())
+    dest = tmp_path / "docker"
+    assert alpine.main(["alpine_tree.py", "docker-static", str(dest)]) == 0
+    assert dest.read_bytes() == b"cli"
+    assert dest.stat().st_mode & 0o777 == 0o755
+
+
+def test_docker_static_refuses_a_release_that_is_not_the_pin(alpine, monkeypatch, tmp_path):
+    seed_static_release(alpine, monkeypatch, b"another cli")
+    dest = tmp_path / "docker"
+    with pytest.raises(SystemExit, match="sha256"):
+        alpine.main(["alpine_tree.py", "docker-static", str(dest)])
+    assert not dest.exists()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -11,9 +11,10 @@ so a second run fetches nothing.
   alpine_tree.py packages DEST PKG...    unpack PKG and its dependencies
   alpine_tree.py minirootfs DEST.tar.gz  copy the pinned minirootfs there
   alpine_tree.py docker-cli DEST         write the pinned docker CLI there
+  alpine_tree.py docker-static DEST      write Docker's own static CLI there
   alpine_tree.py check-image IMAGE.tar   the image carries it at IMAGE_PATH
 
-`packages`, `minirootfs` and `docker-cli` print what they leave. Exit 1 on any failure,
+`packages`, `minirootfs`, `docker-cli` and `docker-static` print what they leave. Exit 1 on any failure,
 a digest that is not the pin among them.
 """
 
@@ -52,6 +53,12 @@ DOCKER_CLI_SHA256 = "9066bb821872bce6d8f0a0c603cc840a74fa573ff21bf954198e9d98f47
 DOCKER_CLI_URL = ("https://dl-cdn.alpinelinux.org/alpine/v3.20/community/" + ARCH + "/"
                   + DOCKER_CLI_NAME)
 DOCKER_CLI_MEMBER = "usr/bin/docker"
+# Docker's release of the same CLI for the same test: static, linked at a
+# fixed address, 0x400000 to 0x4384568.
+DOCKER_STATIC_NAME = "docker-29.10.2.tgz"
+DOCKER_STATIC_SHA256 = "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
+DOCKER_STATIC_URL = "https://download.docker.com/linux/static/stable/" + ARCH + "/" + DOCKER_STATIC_NAME
+DOCKER_STATIC_MEMBER = "docker/docker"
 # Where an image carries it: lx's MINIROOTFS (lib/linuxcmd.ritz), unrooted
 # as a tar member is.
 IMAGE_PATH = "share/linux/alpine-minirootfs.tar.gz"
@@ -206,6 +213,17 @@ def docker_cli(dest):
     return dest
 
 
+def docker_static(dest):
+    """Write the docker binary of Docker's pinned static release to dest,
+    executable."""
+    path = fetch_pinned(DOCKER_STATIC_URL, DOCKER_STATIC_NAME, DOCKER_STATIC_SHA256)
+    with tarfile.open(path, "r:gz") as tar:
+        with tar.extractfile(DOCKER_STATIC_MEMBER) as member, open(dest, "wb") as out:
+            shutil.copyfileobj(member, out)
+    os.chmod(dest, 0o755)
+    return dest
+
+
 def check_image(image):
     """Refuse an image tar without the pinned minirootfs at IMAGE_PATH."""
     with tarfile.open(image, "r:") as tar:
@@ -237,6 +255,9 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[1] == "docker-cli":
         print(docker_cli(argv[2]))
+        return 0
+    if len(argv) == 3 and argv[1] == "docker-static":
+        print(docker_static(argv[2]))
         return 0
     if len(argv) == 3 and argv[1] == "check-image":
         print(check_image(argv[2]) + ": Alpine " + MINIROOTFS_VERSION + " at /" + IMAGE_PATH)

@@ -15,7 +15,9 @@ import libvm.memory { GUEST_BYTES_MAX, memory_end, page_slot, pages_for }
 
 import lib.fd { fd_chunk_bytes, FD_CHUNKS }
 import lib.flock { FlockRow, FLOCK_ROWS }
-import lib.layout { ANON_LO, HEAP_ROOM, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI }
+import lib.layout {
+    ANON_LO, HEAP_ROOM, LOW_END, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI, USER_LO,
+}
 import lib.loopsock { LoopSock }
 import lib.mqueue { Queue, QUEUE_CAP }
 import lib.pipebuf { PipeBuf }
@@ -27,7 +29,7 @@ import lib.space { AnonRoom }
 # cannot hold the 4 KiB leaves of a gibibyte.
 pub const POOL_GPA: u64 = STACK_HI
 
-# Guest memory from WINDOW_GPA, in bytes, when nothing sets it: 512 MiB, as
+# Guest memory in bytes, when nothing sets it: 512 MiB, as
 # `lx run`'s. `apk add nginx` alone needs more than 128 MiB. The host commits
 # all of it, and a login's two guests must fit in a 2 GiB machine.
 pub const GUEST_BYTES_DEFAULT: u64 = 0x20000000
@@ -70,6 +72,8 @@ const COW_MIN_PAGES: i64 = 4096
 # it. Bounded so that mapping until mmap fails ends in ENOMEM soon, where
 # Linux would stop at its mapping count.
 const ANON_OVERCOMMIT: u64 = 2
+# Pages of the first run of guest memory, below the hole.
+const LOW_PAGES: i64 = ((LOW_END - WINDOW_GPA) / PAGE) as i64
 # One i64 reference count per guest page.
 pub const REF_BYTES: u64 = 8
 
@@ -96,7 +100,7 @@ pub struct GuestPlan
     # fd_chunks bools, true when a table holds the chunk. It lies between
     # pipes_gpa and refs_gpa, the range lxk zeroes at boot, so none is held.
     fd_map_gpa: u64
-    refs_gpa: u64           # ref_pages i64 counts, one per page from WINDOW_GPA
+    refs_gpa: u64           # ref_pages i64 counts, one per page: the first run's, then the second's
     ref_pages: i64
     arena_map_gpa: u64      # arena_pages bytes: 1 when the table is taken
     cow_map_gpa: u64        # cow_pages bytes: 1 when the copy is taken
@@ -125,19 +129,22 @@ pub fn flock_bytes() -> u64
 pub fn loop_bytes() -> u64
     (SOCK_CAP as u64) * (sizeof(LoopSock) as u64)
 
-# The plan for `bytes` of guest memory from WINDOW_GPA. The end is rounded
+# The plan for `bytes` of guest memory, in two runs. The end is rounded
 # down to a large page, so the guest never gets more than it asked for.
 pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     if bytes > GUEST_BYTES_MAX
         return Err(PlanError.TooLarge)
-    let end: u64 = memory_end(bytes)
+    let unsplit: u64 = memory_end(bytes)
+    if unsplit <= LOW_END
+        return Err(PlanError.TooSmall)
+    let end: u64 = STACK_LO + (unsplit - LOW_END)
     if end <= POOL_GPA
         return Err(PlanError.TooSmall)
     let fit: i64 = ((end - POOL_GPA) / TASK_SHARE_BYTES) as i64
     let tasks: i64 = if fit < TASK_CAP then fit else TASK_CAP
     if tasks < TASK_MIN
         return Err(PlanError.TooSmall)
-    let ref_pages: i64 = ((end - WINDOW_GPA) / PAGE) as i64
+    let ref_pages: i64 = ((unsplit - WINDOW_GPA) / PAGE) as i64
     let wanted: i64 = tasks * TABLES_PER_TASK
     let arena_pages: i64 = if wanted > ARENA_MIN_PAGES then wanted else ARENA_MIN_PAGES
     let per_task: i64 = tasks * FD_CHUNKS_PER_TASK
@@ -184,23 +191,34 @@ impl GuestPlan
         UserRoom { break_top: top, anon: self.anon_from(top) }
 
     # The anonymous space from `lo`, which is below the stack.
-    # The stack and the kernel's direct map separate identity-mapped user
-    # pages from the virtual range backed by the guest's private page pool.
+    # The hole, the stack and the kernel's direct map separate
+    # identity-mapped user pages from the virtual range backed by the
+    # guest's private page pool. The hole is for images alone: its size
+    # does not follow guest memory's, and this space's must.
     # The range above is address space, not memory: a private page is
     # backed on its first touch, so it spans ANON_OVERCOMMIT times guest
     # memory whatever the pool holds.
     fn anon_from(self: @GuestPlan, lo: u64) -> AnonRoom
-        let reserve: u64 = self.end * ANON_OVERCOMMIT
-        let room: AnonRoom = AnonRoom.spanning(lo, self.end + reserve, STACK_LO, self.end)
+        let reserve: u64 = (WINDOW_GPA + self.window_bytes()) * ANON_OVERCOMMIT
+        let room: AnonRoom = AnonRoom.spanning(lo, self.end + reserve, LOW_END, self.end)
         room.reserving(RESERVE_LO, RESERVE_HI)
 
-    # Bytes of guest memory from WINDOW_GPA: the length of the host's window.
+    # Bytes of guest memory, both runs: the length of the host's window.
     pub fn window_bytes(self: @GuestPlan) -> u64
-        self.end - WINDOW_GPA
+        (self.ref_pages as u64) * PAGE
+
+    # Whether user page `va` may be guest page `va` itself: there is one
+    # there, and it is not lxk's or the stack's. A break above a large image
+    # is over the hole.
+    pub fn is_user_memory(self: @GuestPlan, va: u64) -> bool
+        USER_LO <= va < LOW_END
 
     # The count slot of guest page `gpa`, or None outside guest memory.
     pub fn ref_slot(self: @GuestPlan, gpa: u64) -> Option<i64>
-        page_slot(gpa, WINDOW_GPA, self.ref_pages)
+        if gpa < LOW_END
+            return page_slot(gpa, WINDOW_GPA, LOW_PAGES)
+        let above: i64 = page_slot(gpa, STACK_LO, self.ref_pages - LOW_PAGES)?
+        Some(LOW_PAGES + above)
 
     # The pool index of copy page `gpa`, or None when it is no copy.
     pub fn cow_slot(self: @GuestPlan, gpa: u64) -> Option<i64>
