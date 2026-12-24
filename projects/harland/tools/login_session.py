@@ -18,7 +18,8 @@ shell_session.py does (its Console types a byte at a time). The session:
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`), and `cat /sys/proc/P/job` is the session's
      job. `ps` lists the processes the login did not start too (OTHERS), and
-     dash lists as many processes as `ps`. Listing and reading authd's
+     dash lists as many processes as `ps` and draws the machine's CPU, memory
+     and network counters and each process's CPU and network use. Listing and reading authd's
      account store, /etc/authd, below the view's read-only /etc, and making
      a file there are refused.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
@@ -27,10 +28,11 @@ shell_session.py does (its Console types a byte at a time). The session:
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
   7. The directories above the session's mounts: `ls` of `/`, /home, /sys,
-     /sys/cpu, /run and /var lists only the names that lead to a mount;
+     /sys/net, /run and /var lists only the names that lead to a mount;
      another user's home, a file of /sys outside the view, /var/lib, where
      the account store is saved, and a new file in / are refused. /lib and
-     /src, which a build reads, take no new file.
+     /src, which a build reads, take no new file, and the /sys files in the
+     view no write.
   8. With --node, `uname -n` prints that name and the RAM override,
      /run/etc/hostname, is not there: what an earlier boot left in /var/etc
      is read through the session's view, and what it left in /run/etc is
@@ -61,7 +63,7 @@ import sys
 import tempfile
 import time
 
-from shell_session import Console, PROMPT
+from shell_session import Console, NETD_CONFIGURED, PROMPT
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
@@ -80,10 +82,14 @@ REFUSED = {
     "ls /home/root": "ls: cannot access '/home/root'",
     "ls /var/lib": "ls: cannot access '/var/lib'",
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
-    "cat /sys/cpu/table": "cat: /sys/cpu/table: Operation not permitted",
+    "cat /sys/net/arp": "cat: /sys/net/arp: Operation not permitted",
+    "ls /sys/net/eth0": "ls: cannot access '/sys/net/eth0'",
     "echo x > /new": "rzsh: cannot create /new",
     "echo x > /lib/new": "rzsh: cannot create /lib/new",
     "echo x > /src/new": "rzsh: cannot create /src/new",
+    "echo x > /sys/cpu/table": "rzsh: cannot create /sys/cpu/table",
+    "echo x > /sys/mem/free_bytes": "rzsh: cannot create /sys/mem/free_bytes",
+    "echo x > /sys/net/links": "rzsh: cannot create /sys/net/links",
 }
 # The CPUs test_login_boot.sh gives the machine: how many compiles rz runs at
 # once.
@@ -108,12 +114,27 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 OTHERS = {"init", "resolvd", "authd", "login"}
 PS_ROW = re.compile(r"\d+\t\d+\t[A-Z]+\t(\S+)")
 # dash redraws every 800 ms (projects/dash/lib/app.ritz REFRESH_MS); it is
-# left up for two of them.
+# read two of them at a time, until its figures are drawn or DASH_READS reads
+# have not shown them. Its first screen has no rates.
 DASH_UP_S = 2.0
+DASH_READS = 5
 CLEAR_SCREEN = "\x1b[2J"
 CURSOR_TO = re.compile(r"\x1b\[\d+;\d+H")
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 DASH_ROW = re.compile(r" *\d+ ")
+# The footer of a process table the screen cuts.
+DASH_COUNT = re.compile(r"\d+ of (\d+) processes")
+# What dash draws of each counter file once it reads it, anywhere on the
+# screen, and in a process's cell under a heading.
+DASH_FIGURES = {
+    "the CPU gauges": re.compile(r"cpu\d+\S* +\[.*\] +\d+\.\d%"),
+    "memory": re.compile(r"mem \d+/[1-9]\d* MB"),
+    "the interface's traffic": re.compile(r"\brx \S+/s \d+pk/s total "),
+}
+DASH_CELLS = {
+    "CPU": re.compile(r"\d+%"),
+    "NET GB/s": re.compile(r"[\d.<]+/[\d.<]+"),
+}
 
 
 def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
@@ -125,8 +146,8 @@ def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
         "/": ["bin/", "dev/", "etc/", "home/", "lib/", "run/", "share/", "src/", "sys/",
               "tmp/", "var/"],
         "/home": [f"{user}/"],
-        "/sys": ["boot/", "cpu/", "proc/"],
-        "/sys/cpu": ["count"],
+        "/sys": ["boot/", "cpu/", "mem/", "net/", "proc/"],
+        "/sys/net": ["links", "procs"],
         "/run": [],
         "/var": ["etc/"] if saved_config else [],
     }
@@ -149,13 +170,41 @@ def _printed(out: bytes | None) -> list[str] | None:
     return [ln for ln in lines if ln]
 
 
-def dash_rows(out: bytes | None) -> list[str]:
-    """The process rows of the last screen dash drew in `out`: those under
-    the heading that names COMMAND."""
+def dash_screen(out: bytes | None) -> list[str]:
+    """The lines of the last screen dash drew in `out`."""
     screen = (out or b"").decode(errors="replace").split(CLEAR_SCREEN)[-1]
-    lines = CONTROL.sub("", CURSOR_TO.sub("\n", screen)).replace("\r", "").split("\n")
-    at = next((i for i, line in enumerate(lines) if "COMMAND" in line), len(lines))
-    return [line for line in lines[at + 1:] if DASH_ROW.match(line)]
+    return CONTROL.sub("", CURSOR_TO.sub("\n", screen)).replace("\r", "").split("\n")
+
+
+def dash_table(lines: list[str]) -> tuple[str, list[str]]:
+    """The heading that names COMMAND and the process rows under it."""
+    at = next((i for i, line in enumerate(lines) if "COMMAND" in line), None)
+    if at is None:
+        return "", []
+    return lines[at], [line for line in lines[at + 1:] if DASH_ROW.match(line)]
+
+
+def dash_count(lines: list[str]) -> int:
+    """How many processes dash lists: the footer's count when the screen
+    cuts the table, else its rows."""
+    cut = next((m for line in lines if (m := DASH_COUNT.search(line))), None)
+    return int(cut.group(1)) if cut else len(dash_table(lines)[1])
+
+
+def dash_missing(lines: list[str]) -> list[str]:
+    """What the screen does not show a figure for: anything it calls
+    unavailable, each of DASH_FIGURES, and each of DASH_CELLS' columns with
+    no figure in any row. A cell is right-aligned under its heading."""
+    missing = [line.strip() for line in lines if "unavailable" in line]
+    missing += [what for what, figure in DASH_FIGURES.items()
+                if not any(figure.search(line) for line in lines)]
+    heading, rows = dash_table(lines)
+    for column, figure in DASH_CELLS.items():
+        end = heading.find(column) + len(column)
+        cells = [(row[:end].split() or [""])[-1] for row in rows]
+        if column not in heading or not any(figure.fullmatch(cell) for cell in cells):
+            missing.append(f"a process's {column}")
+    return missing
 
 
 class Session:
@@ -202,19 +251,29 @@ class Session:
         return time.monotonic()
 
     def check_processes(self) -> None:
-        """`ps` and dash both list every process, whoever started it."""
+        """`ps` and dash both list every process, whoever started it, and
+        dash has a figure for every counter it draws."""
         self.con.type_line("ps")
         out = self.expect(PROMPT)
         names = [m.group(1) for line in _printed(out) or [] if (m := PS_ROW.fullmatch(line))]
         self.check(OTHERS <= set(names), f"`ps` lists {', '.join(sorted(OTHERS))}", out)
         self.con.type_line("dash")
         # Read what it draws: a console nobody reads fills up and stops dash.
-        drawn = self.con.drain(DASH_UP_S)
+        drawn = b""
+        for _ in range(DASH_READS):
+            drawn += self.con.drain(DASH_UP_S)
+            if not dash_missing(dash_screen(drawn)):
+                break
         self.con.type_bytes(b"q")
         out = drawn + (self.expect(PROMPT) or b"")
-        rows = dash_rows(out)
-        self.check(len(rows) == len(names) > 0,
-                   f"dash lists the {len(names)} processes `ps` does (it lists {len(rows)})", out)
+        lines = dash_screen(out)
+        listed = dash_count(lines)
+        self.check(listed == len(names) > 0,
+                   f"dash lists the {len(names)} processes `ps` does (it lists {listed})", out)
+        missing = dash_missing(lines)
+        self.check(not missing,
+                   "dash shows CPU, memory, traffic, and processes' CPU and network use"
+                   + (f" (missing: {', '.join(missing)})" if missing else ""), out)
 
     def build_package(self) -> None:
         """Scaffold PACKAGE in the home, build it with the image's toolchain
@@ -241,6 +300,10 @@ class Session:
             return 1
         counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
         self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
+        # Its lease line must not land in a command's output.
+        if NETD_CONFIGURED not in self.con.seen:
+            self.expect(NETD_CONFIGURED)
+        self.check(NETD_CONFIGURED in self.con.seen, "netd has a lease", self.con.buf)
 
         sent = self.answer(self.user, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):

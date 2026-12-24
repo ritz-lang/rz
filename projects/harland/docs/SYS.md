@@ -242,8 +242,10 @@ other rights. Reaching `/sys` at all still needs the namespace `READ` the
 syscall layer checks, as every file read does.
 
 A login session holds no capability over all of `/sys`: its view
-(`authd/lib/view.ritz`) has `/sys/boot` and `/sys/proc`, read-only. It
-reads every process's entry and `/sys/proc/table`, and nothing else here.
+(`authd/lib/view.ritz`) has `/sys/boot`, `/sys/proc`, `/sys/cpu`, `/sys/mem`,
+`/sys/net/links` and `/sys/net/procs`, read-only. It reads every process's
+entry and `/sys/proc/table`, the CPU and memory counters, and the bytes each
+interface and process moved, and nothing else here.
 
 ## Examples
 

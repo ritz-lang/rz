@@ -18,10 +18,13 @@
 #     /home/harland's key for the session's job; login and the session name one job,
 #     rzsh is the shell the session started, `cat /sys/proc/<pid>/job` is
 #     that job, and `ps` and dash list every process, the machine's too;
+#   - dash draws the machine's CPU, memory and network counters and each
+#     process's CPU and network use;
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
-#   - `ls` of `/`, /home, /sys, /sys/cpu, /run and /var lists only the names
-#     that lead to the session's mounts, and what is beside them is refused;
+#   - `ls` of `/`, /home, /sys, /sys/net, /run and /var lists only the names
+#     that lead to the session's mounts, and what is beside them is refused,
+#     as is a write to the /sys files in the view;
 #   - the login builds a package in its home with the image's toolchain
 #     (/bin, /lib, /share and /src/rz, the dev box's) and runs it;
 #   - the home is a dataset of the storage disk under the account's key, made
@@ -144,7 +147,11 @@ done
 STORAGE="$WORK/storage.img"
 truncate -s 256M "$STORAGE"
 
-QEMU=(qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G
+# netd drives a NIC behind an IOMMU only.
+QEMU=(qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" -smp 4 -m 2G
+    -device intel-iommu,intremap=on,eim=on
+    -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on
+    -netdev user,id=net0
     -display none -no-reboot -monitor none
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
     -drive "file=$WORK/esp.img,format=raw,if=none,id=esp"

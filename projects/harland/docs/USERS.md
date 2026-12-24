@@ -221,19 +221,23 @@ narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd` or
 `/etc/skel` once authd's `session_view` has narrowed the tree to each, as it
 does first.
-authd's `session_view` (`authd/lib/view.ritz`) makes the thirteen mounts a
+authd's `session_view` (`authd/lib/view.ritz`) makes the sixteen mounts a
 session is spawned with, exact-caps: `/bin`, `/etc` and `/share` read-only,
 with `/run/etc` and `/var/etc`, the overrides of `/etc`; `/dev` (a
 terminal's pty), the home and `/tmp` read-write; `/sys/boot` read-only, for
 `uname`; `/sys/proc` read-only, so `ps` and `dash` list every process,
-whoever's it is; and `/lib`, `/src` and `/sys/cpu/count` read-only, which
-`rz build` reads. sshd gives a login's session the same view. The
-directories above the mounts (`/`, `/home`, `/sys`, `/sys/cpu`, `/run`,
-`/var`) are
-*passages* (`cap_ns_view`): a session can stat, list and enter one, and sees
-in it only the names that lead to its mounts and exist. The names come from
-its own capabilities, never from the real directory, and a passage carries
-no right to write, create or delete.
+whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links` and
+`/sys/net/procs` read-only, the CPU, memory and network counters `dash`
+draws; and `/lib` and `/src` read-only, which `rz build` reads with
+`/sys/cpu/count`. Of `/sys/net` a session gets those two files alone, not the
+machine's addresses, neighbours or sockets. Those sixteen and the eight
+other capabilities a display session can hold fill a spawn's 24 seeds. sshd
+gives a login's session the same view. The directories above the mounts
+(`/`, `/home`, `/sys`, `/sys/net`, `/run`, `/var`) are *passages*
+(`cap_ns_view`): a session can stat, list and enter one, and sees in it only
+the names that lead to its mounts and exist. The names come from its own
+capabilities, never from the real directory, and a passage carries no right
+to write, create or delete.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 
