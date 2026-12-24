@@ -318,10 +318,12 @@ class TapBridge:
             raise
 
     def _dhcp_up(self) -> Path:
-        """Start the bridge's DHCP server; its pid file."""
+        """Start the bridge's DHCP server; its pid file. dnsmasq changes to a
+        user of its own, which a rootless namespace does not map, so root
+        runs udhcpd."""
         scratch = self.b.scratch
         pid = scratch / "dhcp.pid"
-        if shutil.which("dnsmasq") is None:
+        if os.geteuid() == 0:
             leases = scratch / "dhcp.leases"
             leases.write_text("")
             conf = scratch / "udhcpd.conf"
