@@ -3852,6 +3852,114 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
         return 10
     0
 
+# A link narrower than Ethernet, as a WiFi NIC's is.
+const NARROW_MTU: u32 = 1442
+const IPV4_TCP_HEADERS: i64 = 40
+const IPV4_UDP_HEADERS: i64 = 28
+
+fn narrow_link() -> NetInfo
+    var link: NetInfo = link_info(1)
+    link.mtu = NARROW_MTU
+    link
+
+# The peer may take 1460-byte segments; this host's link cannot carry them.
+[[test]]
+fn test_tcp_segments_fit_a_link_narrower_than_the_peers_mss() -> i32
+    let svc = bound(10)
+    svc.set_link(narrow_link())
+    app_attach(svc)
+    match establish(svc, 80)
+        Some(st) =>
+            let body: [1600]u8 = ['x'; 1600]
+            assert app_write(2, st.handle, @body), "the write is published"
+        None =>
+            assert false, "the stream connects"
+    at(svc, 20).service()
+    match got_tcp(drv_take())
+        Some(seg) =>
+            let packet: i64 = seg.header_len() + seg.payload.len + 20
+            assert packet == NARROW_MTU as i64, "a full segment fills the link, no more"
+        None =>
+            assert false, "a segment leaves"
+    0
+
+# The same on a connection the peer opened, which offers 1460 in its SYN.
+[[test]]
+fn test_tcp_accepted_segments_fit_a_link_narrower_than_the_peers_mss() -> i32
+    let svc = bound(10)
+    svc.set_link(narrow_link())
+    app_attach(svc)
+    let listener = bound_listener(svc, 1, 8087)
+    let iss: u32 = 0x7000
+    let empty: [0]u8 = []
+    assert drv_syn_with_window_scale(40100, 8087, iss, 2), "the peer's SYN"
+    at(svc, 11).service()
+    assert resolve_peer(svc), "ARP resolves"
+    at(svc, 11).service()
+    match got_tcp(drv_take())
+        Some(sa) =>
+            assert drv_tcp(40100, 8087, seq_add(iss, 1), seq_add(sa.seq, 1), TCP_ACK, 65535, @empty), "its ACK"
+        None =>
+            assert false, "a SYN-ACK leaves"
+    at(svc, 12).service()
+    assert app_accept(2, listener), "accept"
+    at(svc, 13).service()
+    assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "accepted"
+    drv_take_all()
+    let body: [1600]u8 = ['x'; 1600]
+    assert app_write(3, g_evd.handle, @body), "the write is published"
+    at(svc, 20).service()
+    match got_tcp(drv_take())
+        Some(seg) =>
+            let packet: i64 = seg.header_len() + seg.payload.len + 20
+            assert packet == NARROW_MTU as i64, "a full segment fills the link, no more"
+        None =>
+            assert false, "a segment leaves"
+    0
+
+# Nothing here fragments: a datagram the narrow link cannot carry is a
+# send drop, one byte less is a frame.
+[[test]]
+fn test_udp_over_a_narrow_link_stops_at_its_mtu() -> i32
+    let svc = bound(0)
+    svc.set_link(narrow_link())
+    app_attach(svc)
+    app_bind(1, 5000)
+    at(svc, 1).service()
+    app_event()
+    let most: i64 = NARROW_MTU as i64 - IPV4_UDP_HEADERS
+    let peer = app_addr_v4([10, 0, 2, 3])
+    let body: [1600]u8 = ['x'; 1600]
+    let all: [u8] = @body
+    assert app_req(APP_SEND_TO, 0, 1, 7000, peer, all[0..most]), "the longest that fits"
+    at(svc, 2).service()
+    assert resolve_peer(svc), "ARP resolves"
+    at(svc, 3).service()
+    assert drv_take() == PAYLOAD_AT + most, "it leaves whole"
+    assert app_req(APP_SEND_TO, 0, 1, 7000, peer, all[0..(most + 1)]), "one byte more"
+    at(svc, 4).service()
+    let dropped: u64 = match svc.app_slot(APP_H)
+        Some(a) => svc.apps[a].counters.send_drops
+        None => 0
+    assert dropped == 1 and drv_take() == 0, "is dropped and counted"
+    0
+
+[[test]]
+fn test_tcp_offers_the_peer_an_mss_its_narrow_link_carries() -> i32
+    let svc = bound(10)
+    svc.set_link(narrow_link())
+    app_attach(svc)
+    assert app_connect(1, PEER_IP, 80), "the connect is published"
+    at(svc, 10).service()
+    assert resolve_peer(svc), "ARP resolves"
+    at(svc, 10).service()
+    match got_tcp(drv_take())
+        Some(syn) =>
+            assert syn.mss().unwrap_or(0) as i64 == NARROW_MTU as i64 - IPV4_TCP_HEADERS, "the MSS"
+        None =>
+            assert false, "a SYN leaves"
+    0
+
 # An open stream with nothing in flight waits on its timers like any other
 # quiet service: an interactive session that sends nothing must not keep
 # netd awake. Its next segment wakes netd through the re-armed interrupt.

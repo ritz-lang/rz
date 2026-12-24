@@ -156,6 +156,11 @@ AREAS = {
     # ResolverServe (237) and ResolverAttach (238): the resolver exchange.
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
+    # The object ResolverAttach and WifiAttach hand a client and its service.
+    "exchange": ["exchange_attach", "process_is_live"],
+    # WifiServe, WifiAttach and RadioCheck (0x909-0x90B): the WiFi capability.
+    "wifi": ["sys_wifi_serve_handler", "sys_wifi_attach_handler", "sys_radio_check_handler",
+             "wifi_serve_for", "wifi_attach_for", "radio_check_for"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -377,8 +382,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # Fcntl (0x121, an open file's status flags); 138 with WriteNow (0x122,
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
-    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup).
-    assert len(regs) == 142, regs
+    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup);
+    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B).
+    assert len(regs) == 145, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

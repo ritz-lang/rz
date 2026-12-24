@@ -1,0 +1,211 @@
+# wifid's decisions: who may scan, when a scan starts and ends, what it
+# keeps, and what each radio event does.
+
+import driver_abi.link { MacAddr }
+import nic.radio { FirmwarePart, RadioCaps, RadioEvent, TxFate }
+import nic.radio_wire { RadioCommand }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import test.support.frames { PRIVACY, add_element, beacon_start, ghz2, heard_on, mac_ending }
+import wifi_service { Answer, SCAN_LIMIT_MS, WifiService }
+import wifi_wire { RadioState, WifiRefusal, WifiReply, WifiRequest }
+
+fn caps() -> RadioCaps
+    RadioCaps { mac: mac_ending(9), ghz2: true, ghz5: true, ccmp: false }
+
+fn ready() -> WifiService
+    var service = WifiService.new()
+    let _ = service.event(RadioEvent.Ready(caps()), 0)
+    service
+
+[[test_helper]]
+fn ask(service: @&WifiService, request: WifiRequest, control: bool, now_ms: u64) -> Answer
+    let b: [1]u8 = request.encode()
+    service.ask(@b, control, now_ms)
+
+[[test_helper]]
+fn waits(answer: Answer) -> bool
+    match answer
+        AfterScan => true
+        Now(_) => false
+
+[[test_helper]]
+fn refuses(answer: Answer, want: WifiRefusal) -> bool
+    match answer
+        AfterScan => false
+        Now(reply) => is_refusal(Some(reply), want)
+
+[[test_helper]]
+fn is_refusal(reply: Option<WifiReply>, want: WifiRefusal) -> bool
+    match reply
+        Some(r) =>
+            match r
+                Refused(why) => why == want
+                _ => false
+        None => false
+
+# How many networks a reply lists; -1 for any other reply.
+[[test_helper]]
+fn listed(reply: WifiReply) -> i64
+    match reply
+        Networks(all) => all.len()
+        _ => -1
+
+[[test_helper]]
+fn list(service: @&WifiService, now_ms: u64) -> i64
+    match ask(service, WifiRequest.List, false, now_ms)
+        Now(reply) => listed(reply)
+        AfterScan => -1
+
+[[test_helper]]
+fn takes_scan(service: @&WifiService) -> bool
+    match service.take_command()
+        Some(command) =>
+            match command
+                Scan(request) => request.count == 41
+                Leave => false
+        None => false
+
+[[test_helper]]
+fn hear(service: @&WifiService, last: u8, now_ms: u64)
+    var b: Vec<u8> = beacon_start(mac_ending(last), PRIVACY)
+    add_element(@&b, 0, "net")
+    let _ = service.event(RadioEvent.Mgmt(heard_on(ghz2(6), b[0..b.len()])), now_ms)
+
+[[test]]
+fn test_a_scan_runs_once_and_answers_with_what_it_heard() -> i32
+    var service = ready()
+    assert service.take_command().is_none(), "nothing until asked"
+    assert waits(ask(@&service, WifiRequest.Scan, true, 0)), "the answer waits for the scan"
+    assert takes_scan(@&service), "every channel of both bands"
+    assert waits(ask(@&service, WifiRequest.Scan, true, 5)), "a second client shares it"
+    assert service.take_command().is_none(), "and starts no other"
+    hear(@&service, 1, 6)
+    hear(@&service, 2, 7)
+    match service.event(RadioEvent.ScanDone, 8)
+        Some(reply) =>
+            assert listed(reply) == 2, "both networks"
+        None =>
+            assert false, "ScanDone ends it"
+    assert service.event(RadioEvent.ScanDone, 9).is_none(), "once"
+    assert waits(ask(@&service, WifiRequest.Scan, true, 10)), "and another may start"
+    assert takes_scan(@&service), "which it does"
+    0
+
+[[test]]
+fn test_a_scan_needs_control_and_a_list_does_not() -> i32
+    var service = ready()
+    assert refuses(ask(@&service, WifiRequest.Scan, false, 0), WifiRefusal.NotPermitted), "a reader"
+    assert service.take_command().is_none(), "nothing reached the radio"
+    assert list(@&service, 0) == 0, "a reader may list"
+    0
+
+[[test]]
+fn test_a_scan_needs_a_radio() -> i32
+    var service = WifiService.new()
+    assert refuses(ask(@&service, WifiRequest.Scan, true, 0), WifiRefusal.NotReady), "starting"
+    let wanted = RadioEvent.FirmwareWanted(FirmwarePart.Main, "x.bin")
+    assert service.event(wanted, 0).is_none(), "no scan to end"
+    assert refuses(ask(@&service, WifiRequest.Scan, true, 0), WifiRefusal.NotReady), "no firmware"
+    0
+
+[[test]]
+fn test_a_request_that_means_nothing_is_refused() -> i32
+    var service = ready()
+    assert refuses(service.ask("", true, 0), WifiRefusal.BadRequest), "empty"
+    assert refuses(service.ask("zz", true, 0), WifiRefusal.BadRequest), "unknown"
+    0
+
+[[test]]
+fn test_status_says_where_the_radio_stands() -> i32
+    var service = WifiService.new()
+    let _ = service.event(RadioEvent.FirmwareWanted(FirmwarePart.Patch, "p.bin"), 0)
+    match ask(@&service, WifiRequest.Status, false, 0)
+        Now(reply) =>
+            match reply
+                Status(s) =>
+                    match s.radio
+                        WantsFirmware(name) =>
+                            assert name.as_view().eq("p.bin"), "the file it wants"
+                        _ =>
+                            assert false, "wants firmware"
+                _ =>
+                    assert false, "a status"
+        AfterScan =>
+            assert false, "at once"
+    let _ = service.event(RadioEvent.Ready(caps()), 1)
+    match ask(@&service, WifiRequest.Status, false, 1)
+        Now(reply) =>
+            match reply
+                Status(s) =>
+                    match s.radio
+                        Ready(c) =>
+                            assert c.mac[5] == 9, "its address"
+                        _ =>
+                            assert false, "ready"
+                _ =>
+                    assert false, "a status"
+        AfterScan =>
+            assert false, "at once"
+    0
+
+[[test]]
+fn test_beacons_outside_a_scan_are_not_kept() -> i32
+    var service = ready()
+    hear(@&service, 1, 0)
+    assert list(@&service, 0) == 0, "nobody was looking"
+    0
+
+[[test]]
+fn test_a_malformed_beacon_is_dropped() -> i32
+    var service = ready()
+    let _ = ask(@&service, WifiRequest.Scan, true, 0)
+    let _ = service.event(RadioEvent.Mgmt(heard_on(ghz2(6), "junk")), 1)
+    assert list(@&service, 1) == 0, "nothing to list"
+    0
+
+[[test]]
+fn test_a_scan_that_never_ends_is_given_up() -> i32
+    var service = ready()
+    assert service.tick(1_000_000).is_none(), "nothing runs"
+    assert service.sleep_ms(0, 60_000) == 60_000, "and nothing is due"
+    let _ = ask(@&service, WifiRequest.Scan, true, 100)
+    assert takes_scan(@&service), "started"
+    assert service.sleep_ms(100, 60_000) == SCAN_LIMIT_MS, "wake at its limit"
+    assert service.sleep_ms(100, 500) == 500, "or sooner when asked"
+    assert service.tick(99 + SCAN_LIMIT_MS).is_none(), "not yet"
+    assert service.sleep_ms(200 + SCAN_LIMIT_MS, 500) == 0, "overdue"
+    assert is_refusal(service.tick(100 + SCAN_LIMIT_MS), WifiRefusal.ScanFailed), "failed"
+    match service.take_command()
+        Some(command) =>
+            match command
+                Leave => pass
+                Scan(_) =>
+                    assert false, "the radio is told to stop"
+        None =>
+            assert false, "the radio is told to stop"
+    0
+
+[[test]]
+fn test_losing_the_radio_ends_the_scan() -> i32
+    var service = ready()
+    assert service.radio_lost().is_none(), "no scan ran"
+    let _ = service.event(RadioEvent.Ready(caps()), 0)
+    let _ = ask(@&service, WifiRequest.Scan, true, 0)
+    assert is_refusal(service.event(RadioEvent.Reset, 1), WifiRefusal.ScanFailed), "a chip reset"
+    assert service.take_command().is_none(), "the scan is not sent after all"
+    assert refuses(ask(@&service, WifiRequest.Scan, true, 1), WifiRefusal.NotReady), "until Ready"
+    let _ = service.event(RadioEvent.Ready(caps()), 2)
+    let _ = ask(@&service, WifiRequest.Scan, true, 2)
+    assert is_refusal(service.scan_failed(), WifiRefusal.ScanFailed), "netd refused it"
+    0
+
+[[test]]
+fn test_events_of_a_connection_change_nothing_here() -> i32
+    var service = ready()
+    let _ = ask(@&service, WifiRequest.Scan, true, 0)
+    assert service.event(RadioEvent.Eapol("x"), 1).is_none(), "EAPOL"
+    assert service.event(RadioEvent.TxStatus(TxFate.Lost), 1).is_none(), "a transmit status"
+    assert service.event(RadioEvent.BeaconLoss, 1).is_none(), "beacon loss"
+    assert service.event(RadioEvent.ScanDone, 2).is_some(), "the scan went on"
+    0

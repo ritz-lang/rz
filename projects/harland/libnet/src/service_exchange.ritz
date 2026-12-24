@@ -1,0 +1,123 @@
+# service_exchange: calls over a service's exchange, for its clients and it
+#
+# A client's attach syscall returns a handle to an exchange. It publishes a
+# request in the request slot, ShmNotifies the service, and parks in
+# ShmWait until the reply slot carries the request's seq, the service exits
+# (PEER_CLOSE) or the deadline passes. The service uses wait_events to
+# collect its clients' ATTACH, DATA and PEER_CLOSE records. The layout and
+# the slot protocol are harland driver_abi exchange.ritz.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.shm { shm_map_handle, shm_notify, shm_wait }
+import ritzlib.span { span_of_bytes }
+import ritzlib.timer { now_millis }
+
+import driver_abi.exchange { ExchangeSlot }
+import driver_abi.wait {
+    EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, WaitEvent, WaitRequest, WaitSource,
+}
+
+# Why a call over an exchange did not get a reply.
+pub enum ExchangeError
+    Closed                      # the service exited; a call in flight has no answer
+    Timeout                     # no reply before the deadline
+    TooLong                     # a request or reply over SLOT_BODY_MAX
+    Sys(Errno)                  # the wait failed
+
+# The user address of shared object `handle`, mapped.
+pub fn shm_map(handle: u64) -> Result<u64, Errno>
+    shm_map_handle(handle)
+
+# Post DATA to the other holder of `handle`. A refused post means the peer
+# is gone, which the next wait reports as PEER_CLOSE.
+pub fn notify_data(handle: u64)
+    match shm_notify(handle, EVENT_DATA)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Drop `handle` and this process's mapping of it. A failed revoke leaves
+# the entry until this process exits, which drops it.
+pub fn release(handle: u64)
+    let cap: CapHandle = CapHandle.from_packed(handle)
+    match cap.revoke()
+        Ok(_) => pass
+        Err(_) => pass
+
+# One ShmWait over `sources` for at most `deadline_ms`: the number of
+# records written to `out` (0 at the deadline). Inbox records (ATTACH) come
+# whether or not a source is listed.
+pub fn wait_events(sources: [WaitSource], out: [WaitEvent], deadline_ms: u64) -> Result<i64, Errno>
+    var req: WaitRequest = WaitRequest {
+        sources: sources.ptr, source_count: sources.len as u32,
+        out_cap: out.len as u32, out: out.ptr,
+        deadline: deadline_ms, out_count: 0, flags: 0
+    }
+    let r: i64 = shm_wait(span_of_bytes<WaitRequest>(@&req))?
+    if r == 1
+        return Ok(0)
+    Ok(req.out_count as i64)
+
+# A body copied out of `slot`, or TooLong when the slot claims more than a
+# slot holds.
+pub fn slot_copy(slot: @ExchangeSlot) -> Result<Vec<u8>, ExchangeError>
+    var buf: [4080]u8 = [0; 4080]       # SLOT_BODY_MAX
+    let dst: [u8] = @buf
+    match slot.read(dst)
+        Copied(n) =>
+            var out: Vec<u8> = vec_new<u8>()
+            out.push_span(dst[0..n])
+            Ok(out)
+        TooLong(_) => Err(ExchangeError.TooLong)
+
+# A client's end of one exchange with a service.
+pub struct ServiceExchange
+    handle: u64                 # the client's handle to the object
+    base: u64                   # where it is mapped
+    seq: u64                    # the last request's seq
+
+impl ServiceExchange
+    # The exchange an attach returned `handle` to, mapped. On an error the
+    # handle is released.
+    pub fn over(handle: u64) -> Result<ServiceExchange, Errno>
+        match shm_map(handle)
+            Ok(base) => Ok(ServiceExchange { handle: handle, base: base, seq: 0 })
+            Err(e) =>
+                release(handle)
+                Err(e)
+
+    # Send `request` and return the service's reply bytes. Waits at most
+    # `timeout_ms`; Closed when the service exits first, so a crash is an
+    # error here, never a hang.
+    pub fn call(
+        self: @&ServiceExchange, request: [u8], timeout_ms: u64
+    ) -> Result<Vec<u8>, ExchangeError>
+        let seq: u64 = self.seq + 1
+        let request_slot: ExchangeSlot = ExchangeSlot.request(self.base)
+        if not request_slot.publish(seq, request)
+            return Err(ExchangeError.TooLong)
+        self.seq = seq
+        notify_data(self.handle)
+        let reply_slot: ExchangeSlot = ExchangeSlot.reply(self.base)
+        let deadline: u64 = now_millis() as u64 + timeout_ms
+        var source: [1]WaitSource = [WaitSource.of(self.handle, EVENT_DATA)]
+        var event: [1]WaitEvent = [WaitEvent { handle: 0, bits: 0, grant: 0 }]
+        loop
+            if reply_slot.seq() == seq
+                return slot_copy(@reply_slot)
+            let now: u64 = now_millis() as u64
+            if now >= deadline
+                return Err(ExchangeError.Timeout)
+            let got: i64 = match wait_events(@source, @event, deadline - now)
+                Ok(n) => n
+                Err(e) => return Err(ExchangeError.Sys(e))
+            if got > 0 and (event[0].bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+                if reply_slot.seq() == seq
+                    return slot_copy(@reply_slot)
+                return Err(ExchangeError.Closed)
+
+    # Drop the exchange.
+    pub fn close(self: @ServiceExchange)
+        release(self.handle)

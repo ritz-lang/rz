@@ -170,7 +170,7 @@ import net_abi.app {
     APP_HOLD, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_VOID, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
-    MAX_ENDPOINTS, PING_DEADLINE_MS, EV_PORT, EV_QUEUE, EV_VF, AppPublishReq, app_publish_req,
+    MAX_ENDPOINTS, PING_DEADLINE_MS, APP_RADIO, EV_RADIO, EV_PORT, EV_QUEUE, EV_VF, AppPublishReq, app_publish_req,
 }
 import netstack.bridge { Bridge, BridgeConfig, BridgePort, BridgeError, Lx0Dest }
 import netstack.nat {
@@ -986,8 +986,14 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # Tier 3: each attachment's APP_VF waiting for netd to grant or refuse
     # it, one at a time.
     vf_asks: [APP_ATTACH_CAP]Option<VfRequest>
+    # The one APP_RADIO waiting for netd, and its payload. The next one
+    # stays on its ring until netd has taken this.
+    radio_ask: Option<RadioRequest>
+    radio_body: AppBytes
 
 const MAX_PORT: i64 = 65535
+# Event slots radio events leave for the holder's replies.
+const RADIO_EV_RESERVE: u64 = OWED_CAP as u64
 
 # An APP_QUEUE netd has to answer: the attachment and the process that
 # sent it, its request id, and the port to steer.
@@ -1005,6 +1011,15 @@ pub struct VfRequest
     serial: u32
     pid: u32
     id: u32
+
+# An APP_RADIO netd has to answer: the attachment and the process that sent
+# it, its request id, and how long its payload (radio_payload) is.
+pub struct RadioRequest
+    att: i64
+    serial: u32
+    pid: u32
+    id: u32
+    len: i64
 
 # The host's sockets hold outside ports a masquerade mapping must not take:
 # a bound UDP port or a TCP listener's (AppPorts' host scope), a live TCP
@@ -1077,6 +1092,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.queue_given = false
         for a in 0..APP_ATTACH_CAP
             self.vf_asks[a] = None
+        self.radio_ask = None
         self.out_app = None
         self.out_ping = false
         self.ping_ident = 0
@@ -2574,6 +2590,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                         # Not seen, so not acknowledged: the peer sends it again.
                         self.counters.rx_drops += 1
                         return
+                if seg.has(TCP_SYN)
+                    g_tcp.conn(i).set_link_mss(self.tcp_mss(@src))
                 self.cap_window(i, now)
                 self.arm_tso(i, MAX_REPLIES, now)
                 let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
@@ -2654,6 +2672,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         # netd has no pre-accept buffer: keep the SYN-ACK's window at zero
         # until APP_ACCEPT has a handle to deliver the peer's bytes under.
         g_tcp.conn(slot).hold_window_until_accept()
+        g_tcp.conn(slot).set_link_mss(self.tcp_mss(@src))
         self.cap_window(slot, now)
         self.arm_tso(slot, MAX_REPLIES, now)
         let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
@@ -2831,10 +2850,11 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 let acts: Actions = g_tcp.conn(i).on_frag_needed(mtu, now)
                 self.tcp_actions(i, acts, now)
 
-    # The MSS we advertise to `remote`: the path's MTU less its family's IP
-    # and TCP headers. A link MTU under the family's minimum is not one we
-    # trust: IPv4 then offers OUR_MSS (docs/TCP.md section 3), IPv6 the
-    # minimum its 1280-byte links carry.
+    # The largest segment for `remote`, the MSS we advertise to it and the
+    # most we send it: the path's MTU less its family's IP and TCP headers.
+    # A link MTU under the family's minimum is not one we trust: IPv4 then
+    # takes OUR_MSS (docs/TCP.md section 3), IPv6 the minimum its 1280-byte
+    # links carry.
     fn tcp_mss(self: @&NetSvc<N, C, W>, remote: @IpAddr) -> u16
         let mtu: i64 = self.link.mtu as i64
         match *remote
@@ -4468,6 +4488,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             if d.kind == APP_HOLD and self.hold_left == 0
                 self.app_more = true
                 return
+            if d.kind == APP_RADIO and self.radio_ask.is_some()
+                return
             # A stream write is queued straight from the slot. take() would
             # copy it into req_buf first. What the send buffer cannot hold
             # goes in the one-slot tail and the slot is released, so the app
@@ -4547,6 +4569,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             AppReq.Publish(id, host_port) => self.lx0_publish(a, id, d, host_port, len, now)
             AppReq.Queue(id, port) => self.queue_asked(a, id, port, now)
             AppReq.Vf(id) => self.vf_asked(a, id)
+            AppReq.Radio(id) => self.radio_asked(a, id, len)
             AppReq.Hold(_, handle, keep) => self.tcp_hold(a, handle, keep)
             AppReq.Inval(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             AppReq.BadF(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
@@ -4689,6 +4712,52 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     pub fn vf_refused(self: @&NetSvc<N, C, W>, r: VfRequest, status: i16)
         if self.vf_asker_live(r)
             self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
+
+    # APP_RADIO: held for netd, which owns the radio (take_radio_request).
+    # drain leaves the next one on its ring meanwhile.
+    fn radio_asked(self: @&NetSvc<N, C, W>, a: i64, id: u32, len: u32)
+        self.radio_body = self.req_buf
+        self.radio_ask = Some(RadioRequest {
+            att: a, serial: self.apps[a].serial, pid: self.apps[a].pid, id: id, len: len as i64,
+        })
+
+    # The APP_RADIO waiting for an answer, taken: netd answers it with
+    # radio_done or radio_refused. An asker gone since is dropped. The
+    # rings are drained again before netd parks: another may wait there.
+    pub fn take_radio_request(self: @&NetSvc<N, C, W>) -> Option<RadioRequest>
+        let r: RadioRequest = self.radio_ask?
+        self.radio_ask = None
+        self.app_more = true
+        if self.attachment_live(r.att, r.serial) then Some(r) else None
+
+    # The payload of `r`, the request take_radio_request just returned:
+    # valid until the next service pass.
+    pub fn radio_payload(self: @NetSvc<N, C, W>, r: RadioRequest) -> [u8]
+        let body: [u8] = @self.radio_body
+        body[0..r.len]
+
+    # True while the attachment that slot `att` held as `serial` is there.
+    pub fn attachment_live(self: @NetSvc<N, C, W>, att: i64, serial: u32) -> bool
+        self.apps[att].live and self.apps[att].serial == serial
+
+    # `r` done: EV_RADIO.
+    pub fn radio_done(self: @&NetSvc<N, C, W>, r: RadioRequest)
+        self.owe(r.att, EV_RADIO, r.id, 0, 0, 0)
+
+    # `r` refused with `status` (an APP_E* errno).
+    pub fn radio_refused(self: @&NetSvc<N, C, W>, r: RadioRequest, status: i16)
+        self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
+
+    # True when attachment `att` can be sent a radio event and still have
+    # room for the replies it is owed.
+    pub fn radio_room(self: @NetSvc<N, C, W>, att: i64) -> bool
+        match self.apps[att].ev.used()
+            Ok(used) => used + RADIO_EV_RESERVE < APP_DEPTH
+            Err(_) => false
+
+    # One radio event for the holder's attachment `att`.
+    pub fn radio_event(self: @&NetSvc<N, C, W>, att: i64, record: [u8])
+        self.publish_grant(att, EV_RADIO, 0, 0, record)
 
     fn owe(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
         self.owe_at(a, kind, id, handle, port, status, app_addr_none())

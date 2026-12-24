@@ -1,0 +1,348 @@
+# The simulated radio: a WiFi NIC over an Ethernet one (harland docs/WIFI.md
+# "The simulated radio")
+#
+# QEMU emulates no WiFi chip, so SimRadio puts 802.11 frames inside
+# Ethernet ones, on a wire that stands for the air. tools/wifi_ap.py is the
+# access point at the other end. netd runs it over the virtio-net NIC (boot
+# word wifi-sim) and the host tests over the loopback NIC, so DMA,
+# interrupts and netd's loop are the real ones.
+#
+# One air frame is one Ethernet frame to the broadcast address with
+# ethertype 0x88B5 (IEEE 802's for local experiments), then eight bytes,
+# then the 802.11 frame without its FCS:
+#
+#   0  version    AIR_VERSION
+#   1  band       radio.Band
+#   2  channel
+#   3  signal     dBm at the receiver, two's complement
+#   4  length     of the 802.11 frame, big-endian: Ethernet pads short ones
+#   6  reserved   0
+#
+# The radio hears a frame only while it is tuned to the frame's channel. It
+# is tuned while it scans; it does not join a network yet, so the link
+# stays down and nothing of the stack's reaches the wire.
+
+import driver_abi.link { NetInfo, MacAddr, ETH_HEADER_LEN }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame }
+import nic.radio {
+    Band, BssParams, Channel, FirmwarePart, MgmtFrame, Radio, RadioCaps, RadioError, RadioEvent,
+    RadioKey, ScanMode, ScanRequest, ScanStep,
+}
+import ritzlib.endian { endian_read_u16_be, endian_write_u16_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const AIR_ETHERTYPE: u16 = 0x88B5
+pub const AIR_VERSION: u8 = 1
+pub const AIR_HEADER_BYTES: i64 = 8
+const BAND_AT: i64 = 1
+const CHANNEL_AT: i64 = 2
+const SIGNAL_AT: i64 = 3
+const LENGTH_AT: i64 = 4
+const ETHERTYPE_AT: i64 = 12
+const AIR_AT: i64 = ETH_HEADER_LEN as i64
+# Where the 802.11 frame starts in the Ethernet one.
+pub const DOT11_AT: i64 = AIR_AT + AIR_HEADER_BYTES
+
+# The longest 802.11 frame a 1500-byte Ethernet payload carries.
+const ETHERNET_MTU: i64 = 1500
+pub const DOT11_MAX: i64 = ETHERNET_MTU - AIR_HEADER_BYTES
+
+# What a data frame's 1500 bytes hold besides the IP packet: the air
+# header, a QoS data header, CCMP's header and MIC, and the LLC/SNAP header
+# in place of the ethertype.
+const QOS_HEADER_BYTES: i64 = 26
+const CCMP_BYTES: i64 = 16
+const LLC_SNAP_BYTES: i64 = 8
+const DATA_OVERHEAD: i64 = AIR_HEADER_BYTES + QOS_HEADER_BYTES + CCMP_BYTES + LLC_SNAP_BYTES
+
+# How long the radio stays on a channel: past one beacon interval (102.4
+# ms) where it only listens, and past an AP's answer where it asked.
+pub const PASSIVE_DWELL_MS: u64 = 120
+pub const ACTIVE_DWELL_MS: u64 = 40
+
+# The signal of what this station sends, as the access point hears it.
+const OUR_SIGNAL_DBM: i8 = -40
+
+const BROADCAST: MacAddr = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+const DOT11_HEADER_BYTES: i64 = 24
+# Frame control: a management frame has type 0 in bits 2 and 3.
+const TYPE_MASK: u8 = 0x0C
+const PROBE_REQUEST: u8 = 0x40
+# A wildcard SSID, then the rates every 2.4 and 5 GHz station has: 6, 9, 12,
+# 18, 24, 36, 48 and 54 Mb/s in units of 500 kb/s, 6, 12 and 24 basic.
+const PROBE_BODY_BYTES: i64 = 12
+const PROBE_BYTES: i64 = DOT11_HEADER_BYTES + PROBE_BODY_BYTES
+const PROBE_BODY: [PROBE_BODY_BYTES]u8 = [0, 0, 1, 8, 0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108]
+
+# Frames heard and not yet taken. One slot stays empty: the last event's
+# bytes are the caller's until the next one.
+const HEARD_SLOTS: i64 = 32
+
+struct Heard
+    channel: Channel
+    signal_dbm: i8
+    len: i64
+    bytes: [DOT11_MAX]u8
+
+# Where a scan is.
+enum Scan
+    Idle
+    Asked                            # the first poll tunes to step 0
+    On(i64, u64)                     # the step, and when it ends
+
+pub struct SimRadio<Q>
+    inner: Q                         # the NIC whose wire is the air
+    scan: Scan
+    request: ScanRequest
+    heard: [HEARD_SLOTS]Heard
+    heard_head: i64
+    heard_count: i64
+    ready_due: bool                  # Ready has not been reported
+    done_due: bool                   # ScanDone waits behind the frames heard
+    missed: u64                      # frames lost to a full queue
+
+impl<Q: Queue + NicControl> SimRadio<Q>
+    # The radio as it is once its wire is up: ready, and idle.
+    pub fn start(self: @&SimRadio<Q>)
+        self.missed = 0
+        self.leave()
+
+    # The channel the radio listens to, or None while it is off the air.
+    pub fn tuned(self: @SimRadio<Q>) -> Option<Channel>
+        match self.scan
+            On(step, _) => Some(self.request.step(step)?.channel)
+            Idle | Asked => None
+
+    # Tune to step `step` at `now_ms`, probing if it says so; or end the
+    # scan when the last step is done.
+    fn visit(self: @&SimRadio<Q>, step: i64, now_ms: u64)
+        let next: ScanStep = match self.request.step(step)
+            Some(s) => s
+            None =>
+                self.scan = Scan.Idle
+                self.done_due = true
+                return
+        let dwell: u64 = match next.mode
+            Passive => PASSIVE_DWELL_MS
+            Active => ACTIVE_DWELL_MS
+        self.scan = Scan.On(step, now_ms + dwell)
+        if next.mode == ScanMode.Active
+            # With no buffer free the radio still listens on this channel.
+            let _ = self.probe(next.channel)
+
+    # Broadcast a wildcard probe request on `channel`.
+    fn probe(self: @&SimRadio<Q>, channel: Channel) -> Result<(), RadioError>
+        var frame: [PROBE_BYTES]u8 = [0; PROBE_BYTES]
+        let mac: MacAddr = self.inner.link().mac
+        frame[0] = PROBE_REQUEST
+        for i in 0..6
+            frame[4 + i] = BROADCAST[i]
+            frame[10 + i] = mac[i]
+            frame[16 + i] = BROADCAST[i]
+        for i in 0..PROBE_BODY_BYTES
+            frame[DOT11_HEADER_BYTES + i] = PROBE_BODY[i]
+        self.transmit(channel, @frame)
+
+    # Put one 802.11 frame on the air.
+    fn transmit(self: @&SimRadio<Q>, channel: Channel, frame: [u8]) -> Result<(), RadioError>
+        if frame.len > DOT11_MAX
+            return Err(RadioError.Invalid)
+        let mac: MacAddr = self.inner.link().mac
+        var out: TxFrame = match self.inner.tx_buffer()
+            Some(b) => b
+            None => return Err(RadioError.Busy)
+        let len: i64 = air_frame_write(out.bytes, mac, channel, OUR_SIGNAL_DBM, frame)
+        out.bytes = out.bytes[0..len]
+        var one: [1]TxFrame = [out]
+        self.inner.tx_burst(@one)
+        self.inner.kick()
+        Ok(())
+
+    # Keep the management frame of `ethernet` when it is on the tuned
+    # channel. Anything else on the wire is not ours to hear.
+    fn hear(self: @&SimRadio<Q>, ethernet: [u8])
+        let air: MgmtFrame = match air_frame_parse(ethernet)
+            Some(f) => f
+            None => return
+        let ours: bool = match self.tuned()
+            Some(channel) => channel.eq(air.channel)
+            None => false
+        if not ours or (air.bytes[0] & TYPE_MASK) != 0
+            return
+        if self.heard_count >= HEARD_SLOTS - 1
+            self.missed += 1
+            return
+        let slot: i64 = (self.heard_head + self.heard_count) % HEARD_SLOTS
+        self.heard[slot].channel = air.channel
+        self.heard[slot].signal_dbm = air.signal_dbm
+        self.heard[slot].len = air.bytes.len
+        for i in 0..air.bytes.len
+            self.heard[slot].bytes[i] = air.bytes[i]
+        self.heard_count += 1
+
+# `frame` on `channel` as an Ethernet frame from `mac`, into `out`, which
+# holds a full Ethernet frame. Its length.
+fn air_frame_write(out: [u8], mac: MacAddr, channel: Channel, signal_dbm: i8, frame: [u8]) -> i64
+    for i in 0..6
+        out[i] = BROADCAST[i]
+        out[6 + i] = mac[i]
+    endian_write_u16_be(out, ETHERTYPE_AT, AIR_ETHERTYPE)
+    let air: [u8] = out[AIR_AT..DOT11_AT]
+    air[0] = AIR_VERSION
+    air[BAND_AT] = channel.band as u8
+    air[CHANNEL_AT] = channel.number
+    air[SIGNAL_AT] = signal_dbm as u8
+    endian_write_u16_be(air, LENGTH_AT, frame.len as u16)
+    endian_write_u16_be(air, LENGTH_AT + 2, 0)
+    for i in 0..frame.len
+        out[DOT11_AT + i] = frame[i]
+    DOT11_AT + frame.len
+
+# The 802.11 frame inside an Ethernet frame, or None for one that is not an
+# air frame, names no channel, or is shorter than it says or than an
+# 802.11 header. The bytes are a view of `ethernet`.
+pub fn air_frame_parse(ethernet: [u8]) -> Option<MgmtFrame>
+    if ethernet.len < DOT11_AT + DOT11_HEADER_BYTES
+        return None
+    if endian_read_u16_be(ethernet, ETHERTYPE_AT) != AIR_ETHERTYPE
+        return None
+    let air: [u8] = ethernet[AIR_AT..DOT11_AT]
+    if air[0] != AIR_VERSION
+        return None
+    let channel: Channel = Channel.from_wire(air[BAND_AT], air[CHANNEL_AT])?
+    let len: i64 = endian_read_u16_be(air, LENGTH_AT) as i64
+    if len < DOT11_HEADER_BYTES or len > DOT11_MAX or len > ethernet.len - DOT11_AT
+        return None
+    Some(MgmtFrame {
+        channel: channel,
+        signal_dbm: air[SIGNAL_AT] as i8,
+        bytes: ethernet[DOT11_AT..(DOT11_AT + len)],
+    })
+
+# The stack's side: a NIC whose link is down. What the wire brings is the
+# radio's, and what the stack sends goes nowhere.
+impl<Q: Queue + NicControl> Queue for SimRadio<Q>
+    fn rx_burst(self: @&SimRadio<Q>, frames: [RxFrame]) -> i64
+        loop
+            let n: i64 = self.inner.rx_burst(frames)
+            if n == 0
+                return 0
+            for i in 0..n
+                self.hear(frames[i].bytes)
+            self.inner.rx_release(frames[0..n])
+            self.inner.kick()
+
+    fn rx_release(self: @&SimRadio<Q>, frames: [RxFrame])
+        self.inner.rx_release(frames)
+
+    fn tx_buffer(self: @&SimRadio<Q>) -> Option<TxFrame>
+        self.inner.tx_buffer()
+
+    fn tx_free(self: @&SimRadio<Q>) -> i64
+        self.inner.tx_free()
+
+    fn tx_burst(self: @&SimRadio<Q>, frames: [TxFrame])
+        for f in frames
+            self.inner.tx_return(f)
+
+    fn tx_return(self: @&SimRadio<Q>, frame: TxFrame)
+        self.inner.tx_return(frame)
+
+    fn kick(self: @&SimRadio<Q>)
+        self.inner.kick()
+
+    fn tx_csum_offload(self: @SimRadio<Q>) -> bool
+        false
+
+    fn tx_tso_bytes(self: @SimRadio<Q>) -> i64
+        0
+
+    fn irq_mask(self: @&SimRadio<Q>)
+        self.inner.irq_mask()
+
+    fn irq_arm(self: @&SimRadio<Q>, on: IrqOn)
+        self.inner.irq_arm(on)
+
+impl<Q: Queue + NicControl> NicControl for SimRadio<Q>
+    fn link(self: @SimRadio<Q>) -> NetInfo
+        var info: NetInfo = self.inner.link()
+        info.link_up = 0
+        info.mtu = (ETHERNET_MTU - DATA_OVERHEAD) as u32
+        info
+
+    # Every air frame is to the broadcast address, so no filter is needed.
+    fn join_multicast(self: @&SimRadio<Q>, mac: MacAddr)
+        pass
+
+    fn leave_multicast(self: @&SimRadio<Q>, mac: MacAddr)
+        pass
+
+impl<Q: Queue + NicControl> Radio for SimRadio<Q>
+    fn firmware(self: @&SimRadio<Q>, part: FirmwarePart, bytes: [u8]) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn scan(self: @&SimRadio<Q>, request: @ScanRequest) -> Result<(), RadioError>
+        match self.scan
+            Idle => pass
+            Asked | On => return Err(RadioError.Busy)
+        self.request = *request
+        self.scan = Scan.Asked
+        Ok(())
+
+    fn send_mgmt(self: @&SimRadio<Q>, channel: Channel, frame: [u8]) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn send_eapol(self: @&SimRadio<Q>, frame: [u8]) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn join(self: @&SimRadio<Q>, bss: @BssParams) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn install_key(self: @&SimRadio<Q>, key: @RadioKey) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn authorise(self: @&SimRadio<Q>) -> Result<(), RadioError>
+        Err(RadioError.Unsupported)
+
+    fn leave(self: @&SimRadio<Q>)
+        self.scan = Scan.Idle
+        self.heard_head = 0
+        self.heard_count = 0
+        self.ready_due = true
+        self.done_due = false
+
+    fn poll(self: @&SimRadio<Q>, now_ms: u64)
+        match self.scan
+            Idle => pass
+            Asked => self.visit(0, now_ms)
+            On(step, ends) =>
+                if now_ms >= ends
+                    self.visit(step + 1, now_ms)
+
+    fn next_due(self: @SimRadio<Q>) -> Option<u64>
+        match self.scan
+            Idle => None
+            Asked => Some(0)
+            On(_, ends) => Some(ends)
+
+    fn next_event(self: @&SimRadio<Q>) -> Option<RadioEvent>
+        if self.ready_due
+            self.ready_due = false
+            let mac: MacAddr = self.inner.link().mac
+            let caps = RadioCaps { mac: mac, ghz2: true, ghz5: true, ccmp: false }
+            return Some(RadioEvent.Ready(caps))
+        if self.heard_count > 0
+            let slot: i64 = self.heard_head
+            self.heard_head = (self.heard_head + 1) % HEARD_SLOTS
+            self.heard_count -= 1
+            let bytes: [u8] = @self.heard[slot].bytes
+            return Some(RadioEvent.Mgmt(MgmtFrame {
+                channel: self.heard[slot].channel,
+                signal_dbm: self.heard[slot].signal_dbm,
+                bytes: bytes[0..self.heard[slot].len],
+            }))
+        if self.done_due
+            self.done_due = false
+            return Some(RadioEvent.ScanDone)
+        None

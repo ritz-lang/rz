@@ -1,0 +1,157 @@
+# wifi_service: what wifid decides, with no system call in it
+#
+# The state wifid keeps: where the radio stands, the networks heard, and
+# the scan that is running. Requests, the radio's events and the clock go
+# in; replies and radio commands come out. wifid.ritz carries them.
+#
+# A scan is started by a client and shared: whoever asks while one runs
+# waits for its end, and its end is one reply for all of them.
+
+import bss_table { Bss, BssTable }
+import dot11 { parse_beacon }
+import nic.radio { MgmtFrame, RadioEvent }
+import nic.radio_wire { RadioCommand }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { string_from }
+import scan_plan { world_scan }
+import wifi_wire {
+    Network, RadioState, WifiRefusal, WifiReply, WifiRequest, WifiStatus, network_of,
+}
+
+# A scan of every channel is under 5 s; past this the radio is not going to
+# say it finished.
+pub const SCAN_LIMIT_MS: u64 = 15_000
+
+# When a request is answered.
+pub enum Answer
+    Now(WifiReply)
+    AfterScan                        # with the reply that ends the scan
+
+# The scan running, by when it must have ended.
+struct Scan
+    due_ms: u64
+
+pub struct WifiService
+    radio: RadioState
+    table: BssTable
+    scan: Option<Scan>
+    pending: Option<RadioCommand>
+
+impl WifiService
+    pub fn new() -> WifiService
+        WifiService {
+            radio: RadioState.Starting, table: BssTable.new(), scan: None, pending: None,
+        }
+
+    # What a client's request `b` gets. `control` is whether the client may
+    # change what the radio does.
+    pub fn ask(self: @&WifiService, b: [u8], control: bool, now_ms: u64) -> Answer
+        let request: WifiRequest = match WifiRequest.decode(b)
+            Some(r) => r
+            None => return Answer.Now(WifiReply.Refused(WifiRefusal.BadRequest))
+        match request
+            Status => Answer.Now(self.status(now_ms))
+            List => Answer.Now(self.networks(now_ms))
+            Scan =>
+                if not control
+                    return Answer.Now(WifiReply.Refused(WifiRefusal.NotPermitted))
+                self.start_scan(now_ms)
+
+    fn start_scan(self: @&WifiService, now_ms: u64) -> Answer
+        if self.scan.is_some()
+            return Answer.AfterScan
+        match self.radio
+            Ready(caps) =>
+                self.pending = Some(RadioCommand.Scan(world_scan(@caps)))
+                self.scan = Some(Scan { due_ms: now_ms + SCAN_LIMIT_MS })
+                Answer.AfterScan
+            Starting | WantsFirmware => Answer.Now(WifiReply.Refused(WifiRefusal.NotReady))
+
+    fn status(self: @&WifiService, now_ms: u64) -> WifiReply
+        self.table.expire(now_ms)
+        let radio: RadioState = match self.radio
+            Starting => RadioState.Starting
+            WantsFirmware(name) => RadioState.WantsFirmware(string_from(name.as_view()))
+            Ready(caps) => RadioState.Ready(caps)
+        WifiReply.Status(WifiStatus { radio: radio, networks: self.table.len() })
+
+    fn networks(self: @&WifiService, now_ms: u64) -> WifiReply
+        self.table.expire(now_ms)
+        let heard: Vec<Bss> = self.table.strongest_first()
+        var out: Vec<Network> = vec_new<Network>()
+        for i in 0..heard.len()
+            out.push(network_of(@heard[i]))
+        WifiReply.Networks(out)
+
+    # The command to give the radio next, once.
+    pub fn take_command(self: @&WifiService) -> Option<RadioCommand>
+        let command: Option<RadioCommand> = self.pending
+        self.pending = None
+        command
+
+    # Take one radio event. A reply when it ends the scan.
+    pub fn event(self: @&WifiService, event: RadioEvent, now_ms: u64) -> Option<WifiReply>
+        match event
+            Ready(caps) =>
+                self.radio = RadioState.Ready(caps)
+                None
+            FirmwareWanted(_, name) =>
+                self.radio = RadioState.WantsFirmware(string_from(name))
+                self.scan_failed()
+            Mgmt(frame) =>
+                self.heard(frame, now_ms)
+                None
+            ScanDone =>
+                if self.scan.is_none()
+                    return None
+                self.scan = None
+                Some(self.networks(now_ms))
+            Reset => self.radio_lost()
+            Eapol(_) => None
+            TxStatus(_) => None
+            BeaconLoss => None
+
+    # Only what a scan asked to hear is kept, so nobody fills the table by
+    # sending at a radio that is not looking.
+    fn heard(self: @&WifiService, frame: MgmtFrame, now_ms: u64)
+        if self.scan.is_none()
+            return
+        match parse_beacon(frame)
+            Ok(beacon) => self.table.heard(@beacon, frame.signal_dbm, now_ms)
+            Err(_) => pass
+
+    # The radio is gone, until its next event says where it stands. A reply
+    # when that ends the scan.
+    pub fn radio_lost(self: @&WifiService) -> Option<WifiReply>
+        self.radio = RadioState.Starting
+        self.pending = None
+        self.scan_failed()
+
+    # The scan will not finish: the reply that ends it, if one was running.
+    pub fn scan_failed(self: @&WifiService) -> Option<WifiReply>
+        if self.scan.is_none()
+            return None
+        self.scan = None
+        Some(WifiReply.Refused(WifiRefusal.ScanFailed))
+
+    # Give up on a scan past its limit, and tell the radio to. A reply when
+    # that ends it.
+    pub fn tick(self: @&WifiService, now_ms: u64) -> Option<WifiReply>
+        match self.scan
+            Some(scan) =>
+                if now_ms < scan.due_ms
+                    return None
+            None => return None
+        self.pending = Some(RadioCommand.Leave)
+        self.scan_failed()
+
+    # How long wifid may sleep, at most `idle_ms`.
+    pub fn sleep_ms(self: @WifiService, now_ms: u64, idle_ms: u64) -> u64
+        match self.scan
+            Some(scan) =>
+                if scan.due_ms <= now_ms
+                    return 0
+                let left: u64 = scan.due_ms - now_ms
+                if left < idle_ms then left else idle_ms
+            None => idle_ms

@@ -342,7 +342,7 @@ SESSION = [
     # The services' svcd beside mode=shell writes to its log, through
     # svclog, and not over the shell.
     ("cat /run/svcd.log", "the services' svcd logs to /run/svcd.log",
-     lambda ls: "[svcd] supervising 1 service(s)" in _listing(ls)),
+     lambda ls: "[svcd] supervising 2 service(s)" in _listing(ls)),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",

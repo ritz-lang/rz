@@ -134,7 +134,7 @@ fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 # and its capability table seeded from the caller's list (AGAST #5550)
 struct SpawnIo
     stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
-    caps: SpawnCaps            # { count: u32, handles: [24]u64 }
+    caps: SpawnCaps            # { count: u32, handles: [32]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
     flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): off the BSP
@@ -666,7 +666,8 @@ the LAPIC EOI itself; a driver never acknowledges an interrupt.
 ### Resolver Syscalls
 
 The exchange between a resolver client and resolvd (`docs/DNS.md`, "The
-resolver channel"; layout in `driver_abi/src/resolver.ritz`).
+resolver channel"; slot layout in `driver_abi/src/exchange.ritz`, grant word in
+`resolver.ritz`).
 
 #### SYS_RESOLVER_SERVE (237)
 
@@ -706,6 +707,46 @@ resolver_narrow(profile: 0..=0xFFFF | 0xFFFFFFFF) -> 0 | -errno
   its holder cannot serve, attach with admin or narrow to another profile.
 - Perm without a resolver capability, Inval for a profile over 0xFFFF,
   NoMem when the table is full.
+
+### WiFi Syscalls
+
+Who may drive the radio, and the exchange between a WiFi client and wifid
+(`docs/WIFI.md`; slot layout in `driver_abi/src/exchange.ritz`, grant word in
+`wifi.ritz`).
+
+#### SYS_WIFI_SERVE (0x909)
+
+```
+wifi_serve() -> 0 | -errno
+```
+
+- The caller becomes the process SYS_WIFI_ATTACH hands exchanges to.
+- Requires `CAP_TYPE_WIFI` with `CAP_RIGHT_ASSIGN` (Perm).
+- Exist while another live process serves.
+
+#### SYS_WIFI_ATTACH (0x90A)
+
+```
+wifi_attach() -> shm handle | -errno
+```
+
+- Requires `CAP_TYPE_WIFI` with READ, else Perm.
+- Creates a two-page shared object, grants the caller and wifid a read-write
+  handle each, and posts `EVENT_ATTACH` on wifid's inbox. The event's `grant`
+  word says whether the capability also has WRITE; only the kernel writes it.
+- NoDev with no live wifid, Again while its inbox is full, Inval for wifid
+  itself.
+
+#### SYS_RADIO_CHECK (0x90B)
+
+```
+radio_check(target_pid, irq_handle) -> 0 | -errno
+```
+
+- 0 when process `target_pid` may hold the radio of the device whose IRQ the
+  caller owns. netd asks it before it gives a process the radio.
+- Perm when the caller does not own that IRQ, or the target has no
+  `CAP_TYPE_WIFI` with `CAP_RIGHT_ASSIGN`. Srch when no such live process.
 
 ### Service Registration
 
@@ -1064,7 +1105,7 @@ A binary with no `.note.harland` note is not ABI version 1.
 - **The other boundary records keep their layout.** `Timespec` is in
   the abi module. These stay where they are: `Winsize` (four `u16`),
   `TtyAttrs`, `Statfs` (fifteen `i64`s), `SpawnStdio`, `SpawnCaps`
-  (`SPAWN_CAP_MAX` is 24), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
+  (`SPAWN_CAP_MAX` is 32), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
   `NetAddr`, `DmaAlloc`, `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.

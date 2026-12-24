@@ -48,7 +48,7 @@ def _under(entries: dict[str, bytes], prefix: str) -> dict[str, bytes]:
 @pytest.mark.integration
 def test_the_image_ships_its_services_and_a_test_may_replace_them(tmp_path):
     shipped = sorted(SHIPPED.glob("*.toml"))
-    assert [p.name for p in shipped] == ["netd.toml"], "netd is the image's one service"
+    assert [p.name for p in shipped] == ["netd.toml", "wifid.toml"]
     got = _under(_pack(tmp_path), "./etc/services/")
     assert got == {f"./etc/services/{p.name}": p.read_bytes() for p in shipped}
 

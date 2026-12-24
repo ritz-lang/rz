@@ -123,6 +123,7 @@ LOCAL_MODULES = {
     "builder_matrix",  # tools/builder_matrix.py, the builder-matrix package list
     "builder_src_key",  # tools/builder_src_key.py, the image's content key
     "stage_tree",  # projects/builder/stage_tree.py, on sys.path by builder_src_key.py
+    "wifi_ap",  # projects/harland/tools/, the simulated radio's access point
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder
     "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on

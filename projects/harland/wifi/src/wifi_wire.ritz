@@ -1,0 +1,208 @@
+# wifi_wire: the messages between wifid and its clients
+#
+# A request is one byte. A reply is a kind byte and what the kind names,
+# at most one exchange slot (driver_abi exchange.ritz SLOT_BODY_MAX). Both
+# decoders refuse a message with bytes missing or left over: wifid reads
+# requests from any process with the WiFi capability.
+
+import bss_table { BSS_MAX, Bss }
+import dot11 { SSID_MAX, Ssid }
+import driver_abi.link { MacAddr }
+import nic.radio { Channel, RadioCaps }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from_bytes }
+import ritzlib.strview { StrView }
+import security { Security }
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+pub enum WifiRequest: u8
+    Status = 1                       # the radio's state
+    List = 2                         # the networks heard lately
+    Scan = 3                         # scan, then the networks. Needs WRITE
+
+impl WifiRequest
+    pub fn encode(self: WifiRequest) -> [1]u8
+        [self as u8]
+
+    pub fn decode(b: [u8]) -> Option<WifiRequest>
+        if b.len != 1
+            return None
+        WifiRequest.from(b[0])
+
+# ============================================================================
+# Replies
+# ============================================================================
+
+# Where the radio stands.
+pub enum RadioState
+    Starting                         # wifid has not got it from netd yet
+    WantsFirmware(String)            # the file it cannot start without
+    Ready(RadioCaps)
+
+pub struct WifiStatus
+    radio: RadioState
+    networks: i64                    # how many List would answer with
+
+pub struct Network
+    bssid: MacAddr
+    ssid: Ssid
+    channel: Channel
+    security: Security
+    signal_dbm: i8
+
+# Why wifid did not do what it was asked. The number is the protocol's.
+pub enum WifiRefusal: u8
+    BadRequest = 1
+    NotPermitted = 2                 # the client's capability lacks WRITE
+    NotReady = 3                     # there is no radio to scan with yet
+    ScanFailed = 4
+
+impl WifiRefusal
+    # A short, lowercase phrase for a message.
+    pub fn message(self: WifiRefusal) -> StrView
+        match self
+            BadRequest => "the service did not understand the request"
+            NotPermitted => "not permitted"
+            NotReady => "the radio is not ready"
+            ScanFailed => "the scan failed"
+
+pub enum WifiReply
+    Status(WifiStatus)
+    Networks(Vec<Network>)
+    Refused(WifiRefusal)
+
+enum ReplyKind: u8
+    Status = 1                       # StateKind, the network count, then the state's fields
+    Networks = 2                     # a count, then that many networks
+    Refused = 3                      # WifiRefusal
+
+enum StateKind: u8
+    Starting = 0
+    WantsFirmware = 1                # the file's name
+    Ready = 2                        # the MAC, then a byte of bands
+
+const BAND_GHZ2: u8 = 1
+const BAND_GHZ5: u8 = 2
+const BAND_CCMP: u8 = 4
+const CAPS_ALL: u8 = BAND_GHZ2 | BAND_GHZ5 | BAND_CCMP
+
+impl WifiReply
+    # The reply's bytes; never more than SLOT_BODY_MAX for one wifid makes.
+    pub fn encode(self: @WifiReply) -> Vec<u8>
+        var out: Vec<u8> = vec_new<u8>()
+        match *self
+            Status(status) =>
+                out.push(ReplyKind.Status as u8)
+                encode_status(@&out, @status)
+            Networks(networks) =>
+                out.push(ReplyKind.Networks as u8)
+                out.push(networks.len() as u8)
+                for i in 0..networks.len()
+                    encode_network(@&out, @networks[i])
+            Refused(why) =>
+                out.push(ReplyKind.Refused as u8)
+                out.push(why as u8)
+        out
+
+    # The reply `b` holds, or None when it holds none.
+    pub fn decode(b: [u8]) -> Option<WifiReply>
+        var fields = Reader { rest: b }
+        let reply: WifiReply = match ReplyKind.from(fields.byte()?)?
+            Status => WifiReply.Status(decode_status(@&fields)?)
+            Networks =>
+                let count: i64 = fields.byte()? as i64
+                if count > BSS_MAX
+                    return None
+                var networks: Vec<Network> = vec_new<Network>()
+                for i in 0..count
+                    networks.push(decode_network(@&fields)?)
+                WifiReply.Networks(networks)
+            Refused => WifiReply.Refused(WifiRefusal.from(fields.byte()?)?)
+        if fields.rest.len == 0 then Some(reply) else None
+
+fn encode_status(out: @&Vec<u8>, status: @WifiStatus)
+    match status.radio
+        Starting =>
+            out.push(StateKind.Starting as u8)
+            out.push(status.networks as u8)
+        WantsFirmware(name) =>
+            out.push(StateKind.WantsFirmware as u8)
+            out.push(status.networks as u8)
+            out.push_view(name.as_view())
+        Ready(caps) =>
+            out.push(StateKind.Ready as u8)
+            out.push(status.networks as u8)
+            out.push_span(@caps.mac)
+            let ghz2: u8 = if caps.ghz2 then BAND_GHZ2 else 0
+            let ghz5: u8 = if caps.ghz5 then BAND_GHZ5 else 0
+            let ccmp: u8 = if caps.ccmp then BAND_CCMP else 0
+            out.push(ghz2 | ghz5 | ccmp)
+
+fn encode_network(out: @&Vec<u8>, n: @Network)
+    out.push_span(@n.bssid)
+    out.push(n.channel.band as u8)
+    out.push(n.channel.number)
+    out.push(n.security as u8)
+    out.push(n.signal_dbm as u8)
+    out.push(n.ssid.len as u8)
+    out.push_span(n.ssid.bytes())
+
+# A message's fields, taken from the front.
+struct Reader
+    rest: [u8]
+
+impl Reader
+    fn take(self: @&Reader, n: i64) -> Option<[u8]>
+        if n > self.rest.len
+            return None
+        let taken: [u8] = self.rest[0..n]
+        self.rest = self.rest[n..self.rest.len]
+        Some(taken)
+
+    fn byte(self: @&Reader) -> Option<u8>
+        let b: [u8] = self.take(1)?
+        Some(b[0])
+
+    fn mac(self: @&Reader) -> Option<MacAddr>
+        let b: [u8] = self.take(6)?
+        Some([b[0], b[1], b[2], b[3], b[4], b[5]])
+
+fn decode_status(fields: @&Reader) -> Option<WifiStatus>
+    let kind: StateKind = StateKind.from(fields.byte()?)?
+    let networks: i64 = fields.byte()? as i64
+    let radio: RadioState = match kind
+        Starting => RadioState.Starting
+        WantsFirmware => RadioState.WantsFirmware(string_from_bytes(fields.take(fields.rest.len)?))
+        Ready =>
+            let mac: MacAddr = fields.mac()?
+            let flags: u8 = fields.byte()?
+            if (flags & ~CAPS_ALL) != 0
+                return None
+            RadioState.Ready(RadioCaps {
+                mac: mac, ghz2: (flags & BAND_GHZ2) != 0, ghz5: (flags & BAND_GHZ5) != 0,
+                ccmp: (flags & BAND_CCMP) != 0,
+            })
+    Some(WifiStatus { radio: radio, networks: networks })
+
+fn decode_network(fields: @&Reader) -> Option<Network>
+    let bssid: MacAddr = fields.mac()?
+    let band: u8 = fields.byte()?
+    let channel: Channel = Channel.from_wire(band, fields.byte()?)?
+    let security: Security = Security.from(fields.byte()?)?
+    let signal: i8 = fields.byte()? as i8
+    let len: i64 = fields.byte()? as i64
+    let ssid: Ssid = Ssid.new(fields.take(len)?)?
+    Some(Network {
+        bssid: bssid, ssid: ssid, channel: channel, security: security, signal_dbm: signal,
+    })
+
+# What a client is told of `bss`.
+pub fn network_of(bss: @Bss) -> Network
+    Network {
+        bssid: bss.bssid, ssid: bss.ssid, channel: bss.channel, security: bss.security,
+        signal_dbm: bss.signal_dbm,
+    }

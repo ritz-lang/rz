@@ -115,7 +115,8 @@ import drivers.e1000e { e1000e_ring1_probe }
 import drivers.igb { IgbVfRecord, igb_ring1_probe, igb_vf }
 import drivers.virtio.window { VioWindow, vio_window_find, vio_window_bind_device }
 import syscall.stack { kstack_top }
-import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, NIC_KIND_IGB, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
+import boot_abi.handoff { HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_WIFI_SIM }
+import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO, NIC_KIND_WIFI_SIM, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
 import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
@@ -167,29 +168,43 @@ var ring1_home: i32 = 0
 # NETD_POLL_SPIN).
 var ring1_spin: bool = false
 
+# The boot words that change how the NIC is handed over.
+pub struct NicWords
+    msi: bool                    # nic-msi: plain MSI for an e1000e
+    wifi_sim: bool               # wifi-sim: a virtio-net is the simulated radio's wire
+
+# Those words in `flags`, the boot options' HARLAND_BOOT_FLAG_* bits.
+pub fn nic_words(flags: u32) -> NicWords
+    NicWords {
+        msi: (flags & HARLAND_BOOT_FLAG_NIC_MSI) != 0,
+        wifi_sim: (flags & HARLAND_BOOT_FLAG_WIFI_SIM) != 0,
+    }
+
 # Step 1, then the rest of the boot, `tail` (which starts with
 # net_ring1_spawn, and never returns). When the NIC went to the ring-1
 # driver, pid 1 exists and `tail` runs on pid 1's own kernel stack: the
 # spawn switches to the driver's page table, which lacks the boot stack.
 # On any other boot `tail` runs on the boot stack, as before.
-pub fn net_ring1_boot(tail: fn(), nic_msi: bool)
-    if net_ring1_prepare(nic_msi)
+pub fn net_ring1_boot(tail: fn(), words: NicWords)
+    if net_ring1_prepare(words)
         kstack_call(tail as u64, kstack_top(proc_current_slot()))
     else
         tail()
 
 # Step 1. True when the NIC was handed to the ring-1 driver: pid 1 exists
 # (process_create_init).
-fn net_ring1_prepare(nic_msi: bool) -> bool
+fn net_ring1_prepare(words: NicWords) -> bool
     let probed: Option<NicGrant> = match virtio_net_ring1_probe()
         Some(g) => Some(g)
         None =>
-            match e1000e_ring1_probe(nic_msi)
+            match e1000e_ring1_probe(words.msi)
                 Some(e) => Some(e)
                 None => igb_ring1_probe()
     match probed
         Some(g) =>
             ring1_grant = g
+            if words.wifi_sim and g.kind == NIC_KIND_VIRTIO
+                ring1_grant.kind = NIC_KIND_WIFI_SIM
             ring1_probed = true
         None => return false
     process_create_init()
@@ -205,13 +220,15 @@ pub fn net_ring1_vector() -> Option<u8>
         return None
     Some(ring1_grant.vector)
 
-# The ring NIC's kind as the boot log names it: "virtio-net", "e1000e" or
-# "igb".
+# The ring NIC's kind as the boot log names it: "virtio-net", "e1000e",
+# "igb" or "wifi-sim".
 pub fn net_ring1_nic_name() -> StrView
     if ring1_grant.kind == NIC_KIND_E1000E
         return "e1000e"
     if ring1_grant.kind == NIC_KIND_IGB
         return "igb"
+    if ring1_grant.kind == NIC_KIND_WIFI_SIM
+        return "wifi-sim"
     "virtio-net"
 
 # The ring NIC's scalar state for /sys (fs/sysdata.ritz declares these

@@ -274,7 +274,7 @@ client.
   process can write that word.
 - **Exchanging.** The request slot (page 0) and the reply slot (page 1)
   each carry a seq, a length and the body
-  (`driver_abi/src/resolver.ritz`). The body is `projects/dns`'s
+  (`driver_abi/src/exchange.ritz`). The body is `projects/dns`'s
   `lib/protocol.ritz`: `Resolve(name, type)` is answered with `Answer(DNS
   message)`, `Failed(ResolveError)`, `Denied` or `BadRequest`.
 - **Narrowing.** A parent that wants a child to resolve under another

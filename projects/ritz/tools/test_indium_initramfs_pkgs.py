@@ -71,6 +71,7 @@ BOOT_CONSUMERS = tuple(
         "test_grab_boot.sh", "test_deckard_boot.sh", "test_deckard_ssh_boot.sh",
         "test_deckard_monorepo_boot.sh",
         "test_resolvd_boot.sh", "test_resolve_boot.sh", "test_svcd_boot.sh",
+        "test_wifi_boot.sh",
         "test_netd_svcd_boot.sh", "test_nic_handover_boot.sh", "test_exchange_handover_boot.sh",
         "test_netd_swap_live_boot.sh", "test_netd_crash_boot.sh",
         "test_login_boot.sh",

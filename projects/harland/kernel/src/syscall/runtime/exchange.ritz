@@ -1,0 +1,77 @@
+# The exchange between a service and one of its clients
+#
+# resolver.ritz and wifi.ritz decide who may attach and what the grant word
+# says; this makes the object. It is an EXCHANGE_SIZE shared object
+# (driver_abi exchange.ritz) the client and the service hold a read-write
+# handle to each, announced by EVENT_ATTACH on the service's inbox with the
+# service's handle and the grant word.
+#
+# When either side exits or revokes its handle, the object retires and the
+# other side's latch gets PEER_CLOSE (cap_retire_held_shm on exit, the
+# object's close-on-drop on CapRevoke), so a request in flight ends in an
+# error and the service frees the client's slot.
+
+import io { disable_interrupts, enable_interrupts }
+import syscall.errno { Errno }
+import mm.pmm { PAGE_SIZE }
+import mm.shm { shm_create, shm_destroy, shm_set_close_on_drop }
+import cap.types {
+    CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, cap_handle_init,
+}
+import cap.table { cap_table_get, cap_kernel_grant, cap_revoke }
+import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
+import driver_abi.exchange { EXCHANGE_SIZE }
+import driver_abi.wait { EVENT_ATTACH }
+
+# True when `pid` is a live process: it still has a capability table.
+pub fn process_is_live(pid: u32) -> bool
+    pid != 0 and cap_table_get(pid) != null
+
+fn packed(h: CapHandle) -> u64
+    let index: u32 = h.index
+    let generation: u32 = h.generation
+    (index as u64) | ((generation as u64) << 32)
+
+fn handle_ok(h: CapHandle) -> bool
+    let index: u32 = h.index
+    index != 0xFFFFFFFF
+
+fn revoke(pid: u32, h: CapHandle)
+    if handle_ok(h)
+        let index: u32 = h.index
+        let generation: u32 = h.generation
+        cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
+
+# An exchange between `client` and the live process `service`, announced
+# with `grant`: the client's handle, or -errno. Again while the service's
+# inbox is full, NoMem without room for the object or a handle, NoDev when
+# the service has no inbox. Nothing is left behind on an errno.
+pub fn exchange_attach(client: u32, service: u32, grant: u32) -> i64
+    disable_interrupts()
+    let result: i64 = attach_locked(client, service, grant)
+    enable_interrupts()
+    result
+
+fn attach_locked(client: u32, service: u32, grant: u32) -> i64
+    if waitset_inbox_len(service as u64) >= INBOX_CAP
+        return Errno.Again as i64
+    let object_id: u64 = match shm_create(EXCHANGE_SIZE / PAGE_SIZE)
+        Some(id) => id
+        None => return Errno.NoMem as i64
+    shm_set_close_on_drop(object_id)
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let app: CapHandle = cap_kernel_grant(client, CAP_TYPE_SHM, rights, object_id)
+    if not handle_ok(app)
+        shm_destroy(object_id)
+        return Errno.NoMem as i64
+    let svc: CapHandle = cap_kernel_grant(service, CAP_TYPE_SHM, rights, object_id)
+    if not handle_ok(svc)
+        revoke(client, app)
+        shm_destroy(object_id)
+        return Errno.NoMem as i64
+    if not waitset_inbox_post_grant(service as u64, packed(svc), EVENT_ATTACH, grant)
+        revoke(service, svc)
+        revoke(client, app)
+        shm_destroy(object_id)
+        return Errno.NoDev as i64
+    packed(app) as i64

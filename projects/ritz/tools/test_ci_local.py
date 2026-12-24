@@ -1176,6 +1176,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_svcd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_svcd_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_wifi_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/dev-services" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_dev_services_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/igb" SKIP_BUILD=1 NIC=igb '
@@ -2242,7 +2244,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 78, names
+    assert len(names) == 79, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3768,6 +3770,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland and resolve one name under two resolver profiles',
     'Boot harland with svcd supervising a service from its manifest',
     'Boot harland with svcd supervising and restarting netd',
+    'Boot harland and scan for a WiFi access point on a simulated radio',
     'Boot the developer image with svcd in the shell and desktop modes',
     'Boot harland with netd on an igb PF and 2 SR-IOV VFs',
     'Boot harland with rperf on a NIC queue pair of its own',

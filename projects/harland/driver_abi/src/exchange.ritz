@@ -1,0 +1,81 @@
+# exchange: the shared object a service and one of its clients talk through
+#
+# A client attaches to a service (ResolverAttach, WifiAttach). The kernel
+# makes one shared object of EXCHANGE_SIZE bytes, hands the client a handle
+# to it, and posts EVENT_ATTACH on the service's inbox with the service's
+# handle and, in the event's `grant` word, what the client's capability
+# allows. The client cannot write that word (resolver.ritz, wifi.ritz).
+#
+# The object is two slots of one page each. The client writes the request
+# slot and the service the reply slot:
+#
+#   offset 0x0000  request slot: seq u64, len u32, pad u32, body
+#   offset 0x1000  reply slot:   seq u64, len u32, pad u32, body
+#
+# A writer stores the body and its length, then fence() and the slot's new
+# seq; a reader loads seq, then fence() and copies the body out before it
+# looks at it. A reply's seq is the seq of the request it answers. Each side
+# wakes the other with ShmNotify(EVENT_DATA); the client's wait also sees
+# EVENT_PEER_CLOSE when the service exits, so a request in flight ends in an
+# error, not a hang.
+
+# The bytes of one exchange; the kernel sizes the object from this.
+pub const EXCHANGE_SIZE: u64 = 0x2000
+
+pub const REQUEST_SLOT_OFF: u64 = 0x0000
+pub const REPLY_SLOT_OFF: u64 = 0x1000
+
+const SLOT_SEQ_OFF: u64 = 0
+const SLOT_LEN_OFF: u64 = 8
+const SLOT_BODY_OFF: u64 = 16
+
+# The largest message one slot carries.
+pub const SLOT_BODY_MAX: i64 = 0x1000 - 16
+
+# What one copy out of a slot found.
+pub enum SlotRead
+    Copied(i64)                 # this many body bytes are in the destination
+    TooLong(u64)                # the slot claims a length over the body or the destination
+
+# One slot of a mapped exchange. `base` is the slot's address in this
+# process's mapping of the object, which outlives the slot.
+pub struct ExchangeSlot
+    base: u64
+
+impl ExchangeSlot
+    # The request slot of the exchange mapped at `exchange`.
+    pub fn request(exchange: u64) -> ExchangeSlot
+        ExchangeSlot { base: exchange + REQUEST_SLOT_OFF }
+
+    # The reply slot of the exchange mapped at `exchange`.
+    pub fn reply(exchange: u64) -> ExchangeSlot
+        ExchangeSlot { base: exchange + REPLY_SLOT_OFF }
+
+    # The seq of the last message published in this slot; 0 before the first.
+    pub fn seq(self: @ExchangeSlot) -> u64
+        atomic_load((self.base + SLOT_SEQ_OFF) as *u64)
+
+    # Publish `body` under `seq`. False, with nothing written, when `body`
+    # is over SLOT_BODY_MAX.
+    pub fn publish(self: @ExchangeSlot, seq: u64, body: [u8]) -> bool
+        if body.len > SLOT_BODY_MAX
+            return false
+        let dst: *u8 = (self.base + SLOT_BODY_OFF) as *u8
+        for i in 0..body.len
+            dst[i] = body[i]
+        *((self.base + SLOT_LEN_OFF) as *u32) = body.len as u32
+        fence()
+        atomic_store((self.base + SLOT_SEQ_OFF) as *u64, seq)
+        true
+
+    # Copy the published body into `dst`. The peer may be writing the slot
+    # again, so the caller decodes the copy, never the slot.
+    pub fn read(self: @ExchangeSlot, dst: [u8]) -> SlotRead
+        fence()
+        let len: u64 = *((self.base + SLOT_LEN_OFF) as *u32) as u64
+        if len > SLOT_BODY_MAX as u64 or len > dst.len as u64
+            return SlotRead.TooLong(len)
+        let src: *u8 = (self.base + SLOT_BODY_OFF) as *u8
+        for i in 0..len as i64
+            dst[i] = src[i]
+        SlotRead.Copied(len as i64)

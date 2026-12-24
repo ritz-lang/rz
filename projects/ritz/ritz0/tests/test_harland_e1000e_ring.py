@@ -69,7 +69,7 @@ def _check_one_nic_a_boot_virtio_net_first():
     """The probe order, and the requesters TE holds out of the identity
     domain, are the same NIC's."""
     prepare = _fn_body(_code(RING1), "net_ring1_prepare")
-    _in_order(prepare, "virtio_net_ring1_probe()", "match e1000e_ring1_probe(nic_msi)",
+    _in_order(prepare, "virtio_net_ring1_probe()", "match e1000e_ring1_probe(words.msi)",
               "None => igb_ring1_probe()", "process_create_init()")
     ring = _fn_body(_code(PCI), "pci_find_ring_nic")
     _in_order(ring, "pci_find_virtio(VIRTIO_DEVICE_NET)", "return Some(vnet)", "pci_find_e1000e()",
@@ -229,7 +229,7 @@ def _check_netd_matches_the_kind_once_and_runs_one_generic_loop():
     assert main.count("match choice") == 1
     assert "Ok(_) => run<VirtioNic>(@&g_virtio, control)" in main
     assert "Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e, control)" in main
-    assert ("fn run<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(\n"
+    assert ("fn run<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(\n"
             "    svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>\n) -> i32") in netd
     assert "type E1000eSvc = NetSvc<E1000eNic<MmioRegs>, NetdClock, ShmWake>" in netd and "var g_e1000e: E1000eSvc" in netd
     # No kind test past the match: every pass is the instance's own code.

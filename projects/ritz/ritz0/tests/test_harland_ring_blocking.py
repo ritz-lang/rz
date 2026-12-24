@@ -104,6 +104,9 @@ NON_BLOCKING = {
     # VfGrant (0x80C): grants one SR-IOV VF's IRQ and register window to a
     # VF holder, records the grant and returns.
     "VfGrant",
+    # RadioCheck (0x90B): reads one process's WIFI capability and returns;
+    # netd calls it when a process asks for the radio.
+    "RadioCheck",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

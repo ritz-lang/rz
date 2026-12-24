@@ -172,7 +172,7 @@ check_mode() {
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log" && mfail "kernel exception or panic"
     bash "$HARLAND_DIR/tools/kernel_complaints.sh" "$log" || mfail "a kernel complaint"
     has "[init] the services' svcd started" || mfail "init did not start the services' svcd"
-    has "[svcd] supervising 2 service(s)" || mfail "svcd does not supervise the image's netd and netd_check"
+    has "[svcd] supervising 3 service(s)" || mfail "svcd does not supervise the image's netd, wifid and netd_check"
     has "[netd_check] done" || mfail "netd_check gave no verdict"
     grep -a "\[netd_check\] FAIL" "$log" | while read -r line; do echo "FAIL: mode=$mode: $line"; done
     has "[netd_check] FAIL" && mode_ok=0

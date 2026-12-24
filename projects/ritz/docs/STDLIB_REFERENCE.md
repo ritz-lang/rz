@@ -3370,8 +3370,8 @@ only the caller's entry, and revoking it withdraws every copy granted or
 seeded from it too. The channel closes when no handle names either endpoint.
 
 **Targets**: Linux has no capability table, so `channel_create`, `grant`,
-`revoke`, `close`, `narrow`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
-`ResolverAttach.exchange` are `Err(NoSys)` there. `resolver_narrow` of a
+`revoke`, `close`, `narrow`, `resolver_narrow`, `sysfs_register`, `serve_resolver`,
+`ResolverAttach.exchange`, `serve_wifi` and `attach_wifi` are `Err(NoSys)` there. `resolver_narrow` of a
 profile above `0xFFFF`, and `sysfs_register` of a prefix the kernel would
 refuse as `Inval`, are `Err(Inval)` on either target. `serve_resolver` and
 `exchange` take no argument the kernel would reject first.
@@ -3392,6 +3392,8 @@ pub struct ChannelPair
 | `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
 | `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
 | `serve_resolver` | `fn() -> Result<(), Errno>` | Take the resolver service. `Err(Perm)` without GRANT on a resolver capability, `Err(Exist)` while another live process serves |
+| `serve_wifi` | `fn() -> Result<(), Errno>` | Take the WiFi service. `Err(Perm)` without ASSIGN on a WiFi capability, `Err(Exist)` while another live process serves |
+| `attach_wifi` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange with the WiFi service. `Err(Perm)` without READ on a WiFi capability, `Err(NoDev)` when the service is not running, `Err(Again)` when its inbox is full |
 | `seeded_handle` | `fn(u32) -> CapHandle` | The handle spawn seed `i` lands at in a fresh table: index `i`, generation `i + 1` |
 | `seed_of_type` | `fn(u8) -> Option<CapHandle>` | The first of the caller's seeds it holds with that type: how a program started with exact capabilities finds what it was given by kind. `None` when no seed has it, and on Linux |
 
@@ -3401,7 +3403,7 @@ filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
 (4), `CAP_RIGHT_CREATE` (512), `CAP_RIGHT_DELETE` (1024) and `CAP_RIGHT_LIST`
 (2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`. The types a caller asks
 about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
-`CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
+`CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12), `CAP_TYPE_RESOLVER` (14) and `CAP_TYPE_WIFI` (26).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -3417,7 +3419,7 @@ about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
 | `h.rights()` | `fn() -> Option<u32>` | The rights the caller holds it with; `None` when it does not hold it, and on Linux |
 | `h.narrow(rights)` | `fn(u32) -> Result<CapHandle, Errno>` | A new handle on the same object holding only `rights` of this one's, to seed into a child that should do less. `Err(BadF)` without `CAP_RIGHT_DERIVE`, `Err(NoMem)` when the table is full |
 | `pair.close()` | `fn() -> Result<(), Errno>` | Drop both of the caller's handles of this `ChannelPair`, leaving the ends it granted with their holders. Both are tried; the first error is returned |
-| `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Other(19)` for the kernel's ENODEV |
+| `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Err(NoDev)` when resolvd is not running |
 
 ```ritz
 import ritzlib.cap
@@ -3762,6 +3764,7 @@ fn give_vf(target: u32, irq: u64) -> u64
 | `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
 | `queue_grant` | `fn(u32, u64, u64, [u64]) -> Result<u64, Errno>` | Lend the target pid one queue pair: the IRQ handle, the doorbell window's MMIO handle and the VAs of 1 to 8 of the caller's DMA runs. Ok is the target's VA of the doorbell window's first page. `Err(Inval)` for no runs or more than 8, a VA that does not start a run, or a window with the MSI-X table or queue registers; `Err(Perm)` when the caller does not own the IRQ or hold the window, or the target holds no QUEUE with ASSIGN; `Err(Srch)` for no such process; `Err(Busy)` when the target has DMA or a queue; `Err(NoMem)` when the share table or a page table is full |
 | `vf_grant` | `fn(u32, u64, u32) -> Result<VfGrant, Errno>` | Give the target pid VF `n` of the device whose IRQ handle is given. Ok is the target's packed IRQ and MMIO handles and the register window's length. `Err(Perm)` when the caller does not own the IRQ, or the target is init or holds no VF with ASSIGN; `Err(Inval)` for no such VF; `Err(Srch)` for no such process; `Err(Exist)` when the target has a VF; `Err(Busy)` when the VF is taken; `Err(Io)` when a reset of the VF failed; `Err(NoMem)` when the target's table is full |
+| `radio_check` | `fn(u32, u64) -> Result<(), Errno>` | Whether the target pid may hold the radio of the NIC whose IRQ handle is given. `Err(Perm)` when it holds no WIFI with ASSIGN, or the caller does not own the IRQ; `Err(Srch)` for no such process |
 
 ### frame
 

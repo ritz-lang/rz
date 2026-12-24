@@ -207,7 +207,7 @@ REPLIES = {
     "cat /sys/proc/table": ("1\t0\t1\tBLOCKED\t900\t-\t272\t0\t62\t3\tinit\t\n"
                             "2\t1\t1\tRUNNING\t800\t4096\t0\t0\t90\t40\trzsh\t/bin/rzsh\n"),
     "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
-    "cat /run/svcd.log": "[svcd] supervising 1 service(s)\n[svcd] started netd pid 4 job 3 from /bin/netd\n",
+    "cat /run/svcd.log": "[svcd] supervising 2 service(s)\n[svcd] started netd pid 4 job 3 from /bin/netd\n",
     "ls -1 /sys/pci": "0000:00:03.0\n0000:00:04.0\n",
     "ping --help": "Usage: ping [-6] [-c N] [-i secs] [-W secs] <addr|host>\n",
     "ping 1.1.1.1": "ping: NetAttach: Errno.NoDev (no network service) (-19)\n",

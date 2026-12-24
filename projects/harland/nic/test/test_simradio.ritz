@@ -1,0 +1,347 @@
+# Host tests of the simulated radio over the loopback NIC: what it hears
+# while it scans, what it sends, when a scan ends, and that the stack's
+# side stays off the air.
+
+import driver_abi.link { NetInfo }
+import nic.loopback { LoopNic }
+import nic.nic { Queue, NicControl, RxFrame, TxFrame, BURST_MAX }
+import nic.radio {
+    Band, BssParams, Channel, FirmwarePart, KeyKind, MgmtFrame, Radio, RadioError, RadioEvent,
+    RadioKey, ScanMode, ScanRequest,
+}
+import nic.simradio { SimRadio, air_frame_parse, ACTIVE_DWELL_MS, DOT11_AT, DOT11_MAX, PASSIVE_DWELL_MS }
+
+const BEACON: u8 = 0x80
+const DATA: u8 = 0x08
+const DOT11_BYTES: i64 = 40
+const FRAME_BYTES: i64 = DOT11_AT + DOT11_BYTES
+const SIGNAL_AT: i64 = 17
+const LENGTH_LOW_AT: i64 = 19
+const TX_BUFFERS: u32 = 4
+
+var g_radio: SimRadio<LoopNic>
+var g_frames: [BURST_MAX]RxFrame
+
+fn wire_info() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+fn started() -> @&SimRadio<LoopNic>
+    g_radio.inner.init(wire_info(), TX_BUFFERS)
+    g_radio.start()
+    let _ = g_radio.next_event()             # Ready
+    @&g_radio
+
+[[test_helper]]
+fn channel(band: Band, number: u8) -> Channel
+    match Channel.new(band, number)
+        Some(c) => c
+        None =>
+            assert false, "the channel exists"
+            unreachable("the failed assert ends the test")
+
+# An air frame on `band` and `number`: an 802.11 frame of DOT11_BYTES whose
+# first byte is `kind` and last is `tag`.
+fn air(kind: u8, band: u8, number: u8, tag: u8) -> [FRAME_BYTES]u8
+    var f: [FRAME_BYTES]u8 = [0; FRAME_BYTES]
+    for i in 0..6
+        f[i] = 0xFF
+    f[12] = 0x88
+    f[13] = 0xB5
+    f[14] = 1
+    f[15] = band
+    f[16] = number
+    f[SIGNAL_AT] = 0xD0                      # -48 dBm
+    f[LENGTH_LOW_AT] = DOT11_BYTES as u8
+    f[DOT11_AT] = kind
+    f[FRAME_BYTES - 1] = tag
+    f
+
+# netd's pass over the wire: nothing in it is the stack's.
+[[test_helper]]
+fn drain(r: @&SimRadio<LoopNic>)
+    assert r.rx_burst(@g_frames) == 0, "no frame is the stack's"
+
+# A scan of 2.4 GHz channel 6, then 5 GHz channel 36, started at 1000 ms.
+[[test_helper]]
+fn scanning(r: @&SimRadio<LoopNic>, mode: ScanMode)
+    var request = ScanRequest.new()
+    request.add(channel(Band.Ghz2, 6), mode)
+    request.add(channel(Band.Ghz5, 36), mode)
+    assert r.scan(@request).is_ok(), "the scan starts"
+    r.poll(1000)
+
+[[test_helper]]
+fn heard(r: @&SimRadio<LoopNic>) -> MgmtFrame
+    match r.next_event()
+        Some(e) =>
+            match e
+                Mgmt(f) => return f
+                _ => pass
+        None => pass
+    assert false, "a management frame was heard"
+    unreachable("the failed assert ends the test")
+
+[[test_helper]]
+fn ends_scan(r: @&SimRadio<LoopNic>) -> bool
+    match r.next_event()
+        Some(e) =>
+            match e
+                ScanDone => true
+                _ => false
+        None => false
+
+[[test]]
+fn test_a_started_radio_reports_ready_once_with_what_it_can_do() -> i32
+    g_radio.inner.init(wire_info(), TX_BUFFERS)
+    g_radio.start()
+    match g_radio.next_event()
+        Some(e) =>
+            match e
+                Ready(caps) =>
+                    assert caps.mac[5] == 0x56, "the wire NIC's address"
+                    assert caps.ghz2 and caps.ghz5 and not caps.ccmp, "both bands, no data path"
+                _ =>
+                    assert false, "Ready comes first"
+        None =>
+            assert false, "an event"
+    assert g_radio.next_event().is_none(), "once"
+    0
+
+[[test]]
+fn test_a_scan_hears_beacons_on_the_channel_it_is_on() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let here = air(BEACON, 1, 6, 7)
+    let other = air(BEACON, 2, 36, 8)
+    assert r.inner.inject(@here) and r.inner.inject(@other)
+    drain(r)
+    let f: MgmtFrame = heard(r)
+    assert f.channel.eq(channel(Band.Ghz2, 6)), "its channel"
+    assert f.signal_dbm == -48, "its signal"
+    assert f.bytes.len == DOT11_BYTES and f.bytes[0] == BEACON and f.bytes[DOT11_BYTES - 1] == 7, "its bytes"
+    assert r.next_event().is_none(), "channel 36 is not heard from channel 6"
+    r.poll(1000 + PASSIVE_DWELL_MS)
+    assert r.inner.inject(@other)
+    drain(r)
+    assert heard(r).channel.eq(channel(Band.Ghz5, 36)), "heard once the radio is on it"
+    0
+
+[[test]]
+fn test_scan_done_follows_the_last_channel_and_every_frame_heard() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    assert r.next_due().unwrap_or(0) == 1000 + PASSIVE_DWELL_MS, "due when the dwell ends"
+    r.poll(1000 + PASSIVE_DWELL_MS - 1)
+    assert r.tuned().is_some() and r.next_due().unwrap_or(0) == 1000 + PASSIVE_DWELL_MS, "not before"
+    r.poll(2000)
+    let last = air(BEACON, 2, 36, 9)
+    assert r.inner.inject(@last)
+    drain(r)
+    r.poll(2000 + PASSIVE_DWELL_MS)
+    assert r.tuned().is_none() and r.next_due().is_none(), "off the air"
+    assert heard(r).bytes[DOT11_BYTES - 1] == 9, "the frame first"
+    assert ends_scan(r), "then ScanDone"
+    assert r.next_event().is_none(), "once"
+    0
+
+[[test]]
+fn test_an_asked_scan_is_due_at_once_and_a_second_is_busy() -> i32
+    let r = started()
+    var request = ScanRequest.new()
+    request.add(channel(Band.Ghz2, 1), ScanMode.Passive)
+    assert r.scan(@request).is_ok()
+    assert r.next_due().unwrap_or(9) == 0, "the first poll starts it"
+    match r.scan(@request)
+        Err(e) =>
+            assert e == RadioError.Busy, "one scan at a time"
+        Ok(_) =>
+            assert false, "a second scan is refused"
+    0
+
+[[test]]
+fn test_an_empty_scan_is_done_at_the_first_poll() -> i32
+    let r = started()
+    let request = ScanRequest.new()
+    assert r.scan(@request).is_ok()
+    r.poll(5)
+    assert ends_scan(r), "ScanDone"
+    0
+
+[[test]]
+fn test_an_active_step_sends_a_probe_request_on_its_channel() -> i32
+    let r = started()
+    scanning(r, ScanMode.Active)
+    match r.inner.wire_take()
+        Some(ethernet) =>
+            match air_frame_parse(ethernet)
+                Some(f) =>
+                    assert f.channel.eq(channel(Band.Ghz2, 6)), "on the step's channel"
+                    assert f.bytes[0] == 0x40, "a probe request"
+                    assert f.bytes[4] == 0xFF and f.bytes[16] == 0xFF, "to every AP"
+                    assert f.bytes[10] == 0x52 and f.bytes[15] == 0x56, "from this station"
+                    assert f.bytes[24] == 0 and f.bytes[25] == 0, "any SSID"
+                None =>
+                    assert false, "an air frame"
+        None =>
+            assert false, "a frame on the wire"
+    assert r.next_due().unwrap_or(0) == 1000 + ACTIVE_DWELL_MS, "the shorter dwell"
+    0
+
+[[test]]
+fn test_a_passive_step_sends_nothing() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    assert r.inner.wire_count() == 0, "silent"
+    0
+
+[[test]]
+fn test_a_probe_with_no_free_buffer_still_listens() -> i32
+    let r = started()
+    for _ in 0..TX_BUFFERS
+        assert r.inner.tx_buffer().is_some()
+    scanning(r, ScanMode.Active)
+    let beacon = air(BEACON, 1, 6, 1)
+    assert r.inner.inject(@beacon)
+    drain(r)
+    assert heard(r).bytes[0] == BEACON, "heard"
+    0
+
+[[test]]
+fn test_a_radio_that_is_not_scanning_hears_nothing() -> i32
+    let r = started()
+    let beacon = air(BEACON, 1, 6, 1)
+    assert r.inner.inject(@beacon)
+    drain(r)
+    assert r.next_event().is_none(), "off the air"
+    assert r.inner.rx_waiting() == 0 and r.inner.rx_unposted() == 0, "its buffer is the device's again"
+    0
+
+[[test]]
+fn test_only_management_frames_are_reported() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let data = air(DATA, 1, 6, 1)
+    assert r.inner.inject(@data)
+    drain(r)
+    assert r.next_event().is_none(), "a data frame is not the asker's"
+    0
+
+[[test]]
+fn test_an_air_frame_that_lies_about_itself_is_not_parsed() -> i32
+    let good = air(BEACON, 1, 6, 1)
+    let all: [u8] = @good
+    assert air_frame_parse(@good).is_some(), "the frame the rest differ from"
+    for cut in 0..FRAME_BYTES
+        assert air_frame_parse(all[0..cut]).is_none(), "a truncated frame"
+    let spoiled: [6]i64 = [12, 13, 14, 15, 16, 18]
+    for at in spoiled
+        var bad = good
+        bad[at] = 0xEE
+        assert air_frame_parse(@bad).is_none(), "ethertype, version, band, channel or length"
+    var short = good
+    short[LENGTH_LOW_AT] = 23
+    assert air_frame_parse(@short).is_none(), "shorter than an 802.11 header"
+    0
+
+[[test]]
+fn test_ethernet_padding_is_not_part_of_the_frame() -> i32
+    var padded = air(BEACON, 1, 6, 1)
+    padded[LENGTH_LOW_AT] = 30
+    match air_frame_parse(@padded)
+        Some(f) =>
+            assert f.bytes.len == 30, "the length the air header names"
+        None =>
+            assert false, "a padded frame parses"
+    0
+
+[[test]]
+fn test_frames_past_the_queue_are_counted_and_the_first_are_kept() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    for i in 0..40
+        let beacon = air(BEACON, 1, 6, i as u8)
+        assert r.inner.inject(@beacon)
+    drain(r)
+    for i in 0..31
+        assert heard(r).bytes[DOT11_BYTES - 1] == i as u8, "in order"
+    assert r.next_event().is_none() and r.missed == 9, "the rest were missed"
+    0
+
+# The bytes of the last event stay the caller's while more frames land.
+[[test]]
+fn test_an_events_bytes_survive_the_frames_that_land_before_the_next() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let first = air(BEACON, 1, 6, 0xAA)
+    assert r.inner.inject(@first)
+    drain(r)
+    let f: MgmtFrame = heard(r)
+    for _ in 0..40
+        let more = air(BEACON, 1, 6, 0x55)
+        assert r.inner.inject(@more)
+    drain(r)
+    assert f.bytes[DOT11_BYTES - 1] == 0xAA, "still the first frame"
+    0
+
+[[test]]
+fn test_leave_ends_the_scan_drops_what_was_heard_and_reports_ready() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let beacon = air(BEACON, 1, 6, 1)
+    assert r.inner.inject(@beacon)
+    drain(r)
+    r.leave()
+    assert r.next_due().is_none(), "nothing left to do"
+    match r.next_event()
+        Some(e) =>
+            match e
+                Ready(_) => pass
+                _ =>
+                    assert false, "what was heard is dropped"
+        None =>
+            assert false, "where the radio stands"
+    assert r.next_event().is_none(), "nothing left to say"
+    scanning(r, ScanMode.Passive)
+    0
+
+[[test]]
+fn test_the_link_is_down_with_room_left_for_the_802_11_headers() -> i32
+    let r = started()
+    let info: NetInfo = r.link()
+    assert info.link_up == 0, "down until a network is joined"
+    assert info.mtu == 1442, "1500 less the air, QoS data, CCMP and LLC/SNAP headers"
+    assert info.mac[5] == 0x56, "the wire NIC's address"
+    0
+
+[[test]]
+fn test_what_the_stack_sends_returns_to_the_nic_unsent() -> i32
+    let r = started()
+    for _ in 0..TX_BUFFERS as i64 * 2
+        match r.tx_buffer()
+            Some(b) =>
+                var one: [1]TxFrame = [b]
+                r.tx_burst(@one)
+            None =>
+                assert false, "every buffer came back"
+    r.kick()
+    assert r.inner.wire_count() == 0 and r.inner.refused == 0, "nothing on the air"
+    assert not r.tx_csum_offload() and r.tx_tso_bytes() == 0, "no offload to a data path it lacks"
+    0
+
+[[test]]
+fn test_joining_a_network_is_not_supported() -> i32
+    let r = started()
+    let c = channel(Band.Ghz2, 6)
+    let bss = BssParams { bssid: [2, 0, 0, 0, 0, 1], channel: c, aid: 1, beacon_tu: 100 }
+    let key = RadioKey { kind: KeyKind.Pairwise, index: 0, bytes: [0; 16], receive_pn: 0 }
+    var said: [6]Result<(), RadioError> = [
+        r.firmware(FirmwarePart.Main, "x"), r.send_mgmt(c, "x"), r.send_eapol("x"),
+        r.join(@bss), r.install_key(@key), r.authorise(),
+    ]
+    for answer in said
+        match answer
+            Err(e) =>
+                assert e == RadioError.Unsupported, "says so"
+            Ok(_) =>
+                assert false, "not done silently"
+    0

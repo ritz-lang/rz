@@ -235,8 +235,8 @@ whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links` and
 `/sys/net/procs` read-only, the CPU, memory and network counters `dash`
 draws; and `/lib` and `/src` read-only, which `rz build` reads with
 `/sys/cpu/count`. Of `/sys/net` a session gets those two files alone, not the
-machine's addresses, neighbours or sockets. Those sixteen and the eight
-other capabilities a display session can hold fill a spawn's 24 seeds. sshd
+machine's addresses, neighbours or sockets. Those sixteen and the nine
+other capabilities a display session can hold are 25 of a spawn's 32 seeds. sshd
 gives a login's session the same view. The directories above the mounts
 (`/`, `/home`, `/sys`, `/sys/net`, `/run`, `/var`) are *passages*
 (`cap_ns_view`): a session can stat, list and enter one, and sees in it only

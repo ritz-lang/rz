@@ -148,7 +148,7 @@ by blocking.
 | Entry | `syscall`; return by `sysretq` (`iretq` for a non-canonical return address) ([`../kernel/syscall_entry.s`](../kernel/syscall_entry.s)) |
 | Registers | number in `rax`; arguments in `rdi`, `rsi`, `rdx`, `r10`. **Four arguments**: `r8`/`r9` are not passed to handlers |
 | Result | `rax`; an error is a negated Linux errno ([`K/syscall/errno.ritz`](../kernel/src/syscall/errno.ritz)), plus `NotNative = -256`; an unknown number is `-ENOSYS` |
-| Numbering | Harland's own, **not Linux's**: `group << 8 \| index`, index from 1. 105 calls in 13 groups |
+| Numbering | Harland's own, **not Linux's**: `group << 8 \| index`, index from 1. 140 calls in 13 groups |
 | One definition | [`ritzlib/harland/abi.ritz`](../../ritz/ritzlib/harland/abi.ritz) (`Syscall`, `SyscallGroup`); the kernel imports it |
 
 | Group | Number | Examples |
@@ -161,7 +161,7 @@ by blocking.
 | Tty | `0x6xx` | `TtySetfg` 0x601, `PtyOpen` 0x604, `TtyAttach` 0x607 |
 | Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702, `FbPresent` 0x707 |
 | Driver | `0x8xx` | `DrvIrqWait` 0x801, `DrvMmioMap` 0x802, `DrvDmaAlloc` 0x803, `InputPoll` 0x806 |
-| Net | `0x9xx` | `NetAttach` 0x904, `ResolverServe` 0x906 |
+| Net | `0x9xx` | `NetAttach` 0x904, `ResolverServe` 0x906, `WifiAttach` 0x90A |
 | Shm | `0xAxx` | `ShmMap` 0xA01, `ShmWait` 0xA02, `ShmCreate` 0xA04 |
 | System | `0xBxx` | `Mmap` 0xB01, `AcpiPoweroff` 0xB03, `GetRandom` 0xB05, `SysfsRegister` 0xB06, `PcmPlay` 0xB07 |
 | Vm | `0xCxx` | `VmCreate` 0xC01, `VcpuRun` 0xC05 |
@@ -244,7 +244,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
   INPUT (READ and GRANT) and the root JOB.
 - **A spawned child** gets:
-  - the handles its parent seeds: at most 24, each held with GRANT, none a
+  - the handles its parent seeds: at most 32, each held with GRANT, none a
     device type;
   - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
   - in a console session, the session's GPU, inherited: init and authd
@@ -440,7 +440,7 @@ ICMP, UDP, TCP). Applications reach it through
 [`../libnet`](../libnet) (`NetAttach`, shared rings). DNS is its own service,
 `resolvd` ([`DNS.md`](DNS.md)). Design: [`RING2_NET.md`](RING2_NET.md),
 [`TCP.md`](TCP.md), [`E1000E.md`](E1000E.md), [`ENA.md`](ENA.md),
-[`WIFI.md`](WIFI.md) (design, not built).
+[`WIFI.md`](WIFI.md) (so far `wifid` scans, on a simulated radio).
 
 **Without DMA translation** (a legacy BIOS boot, or ENA), the kernel keeps its
 own small stack instead: eth, ARP, IP, ICMP, UDP and DHCP, with no TCP
@@ -525,7 +525,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 
 | Path | Holds |
 |---|---|
-| `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1`, `rz`, `lx`, ... |
+| `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `wifid`, `prismd`, `ritz1`, `rz`, `lx`, ... |
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | the image's defaults, read-only: `hostname`, `motd`, the CA bundle, `localtime`, and the starter files of `/etc/skel`, which no session sees. A file in `/var/etc` (kept) or `/run/etc` (until reboot) overrides the one at the same path ([`PERSISTENT_TREE.md` §9](PERSISTENT_TREE.md#9-etc-read-only-defaults-layered-overrides)) |
 | `/run` | RAM: svcd's log, binary copies and requests, and `/run/etc` |

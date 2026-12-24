@@ -471,7 +471,7 @@ gid and mode it shows its guests.
 **The other boundary records keep their layout.** `Timespec` lives in
 `ritzlib.harland.abi`. These stay where they are: `Winsize` (four `u16`,
 `ritzlib/sys.ritz`), `TtyAttrs`, `Statfs` (the fifteen `i64` counts
-`ritzlib.fs` reads), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 24),
+`ritzlib.fs` reads), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 32),
 `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`, `NetAddr` (`driver_abi`
 `link.ritz`), `DmaAlloc`, `FbInfo` (24 bytes), `CapInfo`, `MsgHeader`,
 `Dirent`. `Getdents64` keeps filling Linux's `linux_dirent64` until the

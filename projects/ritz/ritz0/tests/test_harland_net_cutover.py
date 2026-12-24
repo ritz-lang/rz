@@ -115,7 +115,7 @@ def test_net_stack_init_prefers_a_netdevice_then_the_published_ring():
 @pytest.mark.unit
 def test_kernel_main_runs_steps_1_to_4_before_the_diagnostics_and_init():
     main = _fn_body(_code(MAIN), "kernel_main")
-    assert main.index("boot_process_tests(") < main.index("net_ring1_boot(kernel_tail, boot_option(HARLAND_BOOT_FLAG_NIC_MSI))")
+    assert main.index("boot_process_tests(") < main.index("net_ring1_boot(kernel_tail, nic_words(boot_flags))")
     assert "postinit_diagnostics(" not in main and "run_init()" not in main
     tail = _fn_body(_code(MAIN), "kernel_tail")
     assert tail.index("net_ring1_spawn(boot_option(HARLAND_BOOT_FLAG_NETD_SPIN))") < tail.index("postinit_diagnostics(") < tail.index("run_init()")
@@ -126,7 +126,7 @@ def test_boot_runs_the_tail_on_pid_1s_stack_only_when_prepare_made_pid_1():
     """Step 1, then the tail on pid 1's kernel stack: the driver's page
     table lacks the boot stack. Without pid 1 the tail runs where it is."""
     body = _fn_body(_code(RING1), "net_ring1_boot")
-    prep = body.index("net_ring1_prepare(nic_msi)")
+    prep = body.index("net_ring1_prepare(words)")
     switch = body.index("kstack_call(tail as u64, kstack_top(proc_current_slot()))")
     assert prep < switch < body.index("        tail()")
 

@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Epic | AGAST #6996 |
-| Status | Design (#6997). No code yet. Aaron decided #6998, #6999 and #7006 on 2026-12-23 ("Decisions") |
+| Status | Scanning works on the simulated radio (`wifi scan`, `tools/test_wifi_boot.sh`). No chip driver, no joining. Aaron decided #6998, #6999 and #7006 on 2026-12-23 ("Decisions") |
 | Depends on | D9: NIC drivers are libraries in `/bin/netd` (`RING2_NET.md` "Drivers inside netd (D9)"); a translating IOMMU |
 | Hardware | MediaTek MT7921 [14c3:7961] at 02:00.0 on chungus (Acer A315-24PT), its only network. Later: Intel CNVi AX211 [8086:7a70] on bangerang (ThinkPad P16) |
 
@@ -83,38 +83,37 @@ the host still builds the management frames.
 ## The chip-neutral interface
 
 A WiFi driver implements the two traits every NIC has, `Queue` and
-`NicControl`, plus a third, `Radio`, in `nic/src/radio.ritz`. The sketch below
-fixes the responsibilities; WIFI-2 (#7001) fixes the exact signatures.
+`NicControl`, plus a third, `Radio`, in
+[`nic/src/radio.ritz`](../nic/src/radio.ritz):
 
 ```ritz
-# What a radio does beyond carrying 802.3 frames.
+# What a radio does beyond carrying 802.3 frames. No call waits: what takes
+# time finishes in poll, and its outcome is an event.
 pub trait Radio
-    # Bands, channels, ciphers, MAC address, and what the chip offloads.
-    fn caps(self: @Self) -> RadioCaps
-    # The next piece of firmware file `part`; the driver checks every length.
-    fn firmware(self: @&Self, part: FirmwarePart, bytes: Span<u8>) -> Result<(), RadioError>
+    fn firmware(self: @&Self, part: FirmwarePart, bytes: [u8]) -> Result<(), RadioError>
     fn scan(self: @&Self, request: @ScanRequest) -> Result<(), RadioError>
-    # Send one management frame on `channel`; its fate is a TxStatus event.
-    fn send_mgmt(self: @&Self, channel: Channel, frame: Span<u8>) -> Result<(), RadioError>
-    # Send one EAPOL frame to the AP, before or after the link is authorised.
-    fn send_eapol(self: @&Self, frame: Span<u8>) -> Result<(), RadioError>
+    fn send_mgmt(self: @&Self, channel: Channel, frame: [u8]) -> Result<(), RadioError>
+    fn send_eapol(self: @&Self, frame: [u8]) -> Result<(), RadioError>
     fn join(self: @&Self, bss: @BssParams) -> Result<(), RadioError>
     fn install_key(self: @&Self, key: @RadioKey) -> Result<(), RadioError>
-    # Let data frames through: this is what raises the link.
-    fn authorise(self: @&Self) -> Result<(), RadioError>
-    # Drop the keys and the BSS; lowers the link.
-    fn leave(self: @&Self)
+    fn authorise(self: @&Self) -> Result<(), RadioError>     # raises the link
+    fn leave(self: @&Self)                                   # lowers it, drops keys and BSS
+    fn poll(self: @&Self, now_ms: u64)
+    fn next_due(self: @Self) -> Option<u64>
     fn next_event(self: @&Self) -> Option<RadioEvent>
 ```
 
-`RadioEvent` is one of: firmware wanted (naming the files), ready, a management
-frame with channel and signal, an EAPOL frame, scan done, transmit status,
-beacon loss, or chip reset.
+`RadioEvent` is one of: firmware wanted (naming the file), ready (with the
+MAC address, bands and what the chip offloads), a management frame with
+channel and signal, an EAPOL frame, scan done, transmit status, beacon loss,
+or chip reset.
 
 Rules that keep it neutral:
 
 - No MediaTek type, ring or command appears in `radio.ritz` or in wifid. The
   driver names its own firmware files.
+- The asker names a scan's channels, and which of them it may probe. The
+  regulatory rules are wifid's (`wifi/src/scan_plan.ritz`), not the driver's.
 - An offload the chip lacks is the driver's to supply. Header conversion and
   the CCMP replay check are shared code in `nic/` that a driver calls.
 - `iwlwifi` runs more of the connection in firmware and has its own file
@@ -124,13 +123,14 @@ Rules that keep it neutral:
 
 ### netd ↔ wifid: the radio exchange
 
-netd already serves application exchanges (`net_abi/src/app.ritz`). A new
-request kind, `APP_RADIO`, turns one into the radio's control channel, as
-`APP_QUEUE` and `APP_VF` do for their own uses. netd relays `Radio` calls and
-events and interprets neither.
+netd serves application exchanges (`net_abi/src/app.ritz`). The request kind
+`APP_RADIO` turns one into the radio's control channel, as `APP_QUEUE` and
+`APP_VF` do for their own uses. netd relays `Radio` calls and events
+(`system/src/radio_relay.ritz`, records in `nic/src/radio_wire.ritz`) and
+interprets neither.
 
-- The asker must hold `CAP_TYPE_WIFI` with the assign right, checked by the
-  kernel as `CAP_TYPE_VF` is in `syscall/runtime/vf.ritz`.
+- The asker must hold `CAP_TYPE_WIFI` with the assign right. The kernel holds
+  the capability tables, so netd asks it with `RadioCheck`.
 - One holder at a time. If wifid dies, netd calls `leave()`: the link drops
   and no keys outlive their owner.
 - If netd dies, wifid attaches to the new one and starts again from firmware
@@ -138,15 +138,19 @@ events and interprets neither.
 
 ### wifi ↔ wifid: `WifiServe` and `WifiAttach`
 
-The same rendezvous resolvd has (`syscall/runtime/resolver.ritz`, 121 lines):
-the kernel makes a shared object between wifid and a client, and writes the
-client's rights in a word the client can't change. `CAP_TYPE_WIFI` rights:
+The same rendezvous resolvd has, on the same code
+(`kernel/src/syscall/runtime/exchange.ritz`): the kernel makes a shared object
+between wifid and a client, and writes the client's rights in a word the
+client can't change. `CAP_TYPE_WIFI` rights:
 
 | Right | Allows |
 |---|---|
-| read | status, scan results |
-| write | connect, disconnect, forget, set the country |
-| assign | serve: wifid only |
+| read | `wifi status`, `wifi list` |
+| write | `wifi scan`; later connect, disconnect, forget, set the country |
+| assign | serve, and hold the radio: wifid only |
+
+A scan needs write because it transmits, and because it takes the radio off
+its channel once there is a link.
 
 Relaying this through netd would need no new kernel code, but would put every
 passphrase in the process that parses internet traffic. The kernel code is
@@ -347,7 +351,8 @@ first connect" can't be met there until that changes.
 
 QEMU can't emulate the MT7921, so `nic/src/simradio.ritz` implements `Queue`,
 `NicControl` and `Radio` over QEMU's virtio-net. A boot word, `wifi-sim`,
-selects it. DMA, interrupts and netd's loop are therefore the real ones.
+selects it (before the `--` on the kernel's command line). DMA, interrupts and
+netd's loop are therefore the real ones.
 
 ```
  guest: wifid ─ netd ─ simradio ─ virtio-net
@@ -360,8 +365,11 @@ selects it. DMA, interrupts and netd's loop are therefore the real ones.
 
 Each 802.11 frame, with its channel and signal, travels in an Ethernet frame
 under the local-experiment ethertype `0x88B5`. 802.11 headers and CCMP make a
-full-size frame larger than Ethernet's, so the simulated link reports a smaller
-MTU. WIFI-2 must check that netd honours it.
+full-size frame larger than Ethernet's, so the simulated link has an MTU of
+1442, and netd bounds its frames and TCP's segments by the link's MTU.
+
+What exists is the scan half: `wifi_ap.py` beacons and answers probes, and
+`simradio.ritz` answers the calls of a connection with `Unsupported`.
 
 - **The AP is only an AP.** It bridges the data frames it has decrypted to
   `fakelan`, which already serves the wired boot tests on a dgram netdev.
@@ -376,7 +384,7 @@ MTU. WIFI-2 must check that netd honours it.
 
 | Gate | Adds |
 |---|---|
-| WIFI-2 | scan: the AP's SSID, channel and security are listed; link stays down |
+| WIFI-2 `test_wifi_boot.sh` | scan: the AP's SSID, channel and security are listed, malformed beacons are not; link stays down; a session is refused the radio; wifid survives a netd restart |
 | WIFI-3 | open network: associate, DHCP lease, ping, DNS; reconnect after a deauth and after a netd restart |
 | WIFI-4 | WPA2: join, group rekey, wrong passphrase, replayed message 3, frame loss, passphrase not in the log |
 | WIFI-5 | WPA3 with PMF required; a forged deauth is ignored; no fallback to WPA2 |

@@ -1,0 +1,90 @@
+# The WiFi capability: WifiServe (0x909), WifiAttach (0x90A) and
+# RadioCheck (0x90B)
+#
+# wifid calls WifiServe once to become the process WifiAttach hands its
+# exchanges to (exchange.ritz). A client holding CAP_TYPE_WIFI with READ
+# calls WifiAttach; the grant word tells wifid whether the client's
+# capability also has WRITE (driver_abi wifi.ritz), so a client that may
+# only look cannot change what the radio does. A restarted wifid calls
+# WifiServe again and clients attach again.
+#
+# The radio itself is reached through netd, which owns the NIC. Before netd
+# lets a process command the radio it asks RadioCheck, since the kernel
+# holds the capability tables. The design is projects/harland/docs/WIFI.md.
+#
+# ritz0/tests/test_harland_wifi_cap.py compiles this module into a host
+# program with doubles for the capability and process tables.
+
+import ritzlib.option
+import syscall.errno { Errno }
+import cap.types {
+    CAP_TYPE_IRQ, CAP_TYPE_WIFI, CAP_RIGHT_ASSIGN, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+}
+import cap.table { cap_irq_owner, cap_process_has }
+import proc.table { PROC_ZOMBIE, proc_current_pid, proc_slot_of, proc_state }
+import driver_abi.wifi { wifi_grant }
+import syscall.runtime.driver { held_object }
+import syscall.runtime.exchange { exchange_attach, process_is_live }
+
+const PID_MAX: u64 = 0xFFFFFFFF
+
+# The process WifiAttach hands exchanges to, or 0.
+var wifi_service: u32 = 0
+
+# Make `pid` the WiFi service. It needs the WiFi capability with ASSIGN,
+# the right that lets it hold the radio, so a client cannot stand in for
+# wifid. Exist while another live process serves.
+pub fn wifi_serve_for(pid: u32) -> i64
+    if not cap_process_has(pid, CAP_TYPE_WIFI, CAP_RIGHT_ASSIGN)
+        return Errno.Perm as i64
+    if wifi_service != pid and process_is_live(wifi_service)
+        return Errno.Exist as i64
+    wifi_service = pid
+    0
+
+# WifiAttach for `client`: its exchange handle, or -errno. Perm without a
+# WiFi capability that has READ, NoDev with no live wifid, Inval for wifid
+# attaching to itself, Again while wifid's inbox is full.
+pub fn wifi_attach_for(client: u32) -> i64
+    if not cap_process_has(client, CAP_TYPE_WIFI, CAP_RIGHT_READ)
+        return Errno.Perm as i64
+    if not process_is_live(wifi_service)
+        return Errno.NoDev as i64
+    if client == wifi_service
+        return Errno.Inval as i64
+    let control: bool = cap_process_has(client, CAP_TYPE_WIFI, CAP_RIGHT_READ | CAP_RIGHT_WRITE)
+    exchange_attach(client, wifi_service, wifi_grant(control))
+
+# RadioCheck for `owner`: 0 when process `target_raw` may hold the radio of
+# the device whose IRQ `owner` holds as `irq`. Perm when `owner` does not
+# own that IRQ, or the target has no WiFi capability with ASSIGN. Srch when
+# there is no such live process. The owner check comes first, so nobody
+# but a device's driver can ask what another process holds.
+pub fn radio_check_for(owner: u32, target_raw: u64, irq: u64) -> i64
+    let device: u64 = match held_object(owner, irq, CAP_TYPE_IRQ)
+        Some(id) => id
+        None => return Errno.Perm as i64
+    if cap_irq_owner(device) != owner
+        return Errno.Perm as i64
+    if target_raw == 0 or target_raw > PID_MAX
+        return Errno.Srch as i64
+    let slot: i32 = match proc_slot_of(target_raw)
+        Some(s) => s
+        None => return Errno.Srch as i64
+    if proc_state(slot) == PROC_ZOMBIE
+        return Errno.Srch as i64
+    if not cap_process_has(target_raw as u32, CAP_TYPE_WIFI, CAP_RIGHT_ASSIGN)
+        return Errno.Perm as i64
+    0
+
+# wifi_serve() -> 0 or -errno
+pub fn sys_wifi_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    wifi_serve_for(proc_current_pid() as u32)
+
+# wifi_attach() -> the caller's exchange handle or -errno
+pub fn sys_wifi_attach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    wifi_attach_for(proc_current_pid() as u32)
+
+# radio_check(target_pid, irq_handle) -> 0 or -errno
+pub fn sys_radio_check_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    radio_check_for(proc_current_pid() as u32, rdi, rsi)

@@ -10,7 +10,8 @@
 # object), the link page, and the frame object while the kernel holds the
 # seat. The NIC's driver is a library here, behind the Queue and
 # NicControl traits (nic.nic): nic.virtio for a virtio-net, nic.e1000e for
-# an e1000e (docs/E1000E.md "One netd, chosen at boot"), nic.igb for an
+# an e1000e (docs/E1000E.md "One netd, chosen at boot"), nic.simradio for
+# a virtio-net whose wire stands for the air (docs/WIFI.md), nic.igb for an
 # 82576's physical function, whose SR-IOV virtual functions netd configures
 # but never drives (docs/NETWORK_FASTPATH.md section 2). The kernel keeps
 # PCI, bus mastering, the MSI-X table and the IDT.
@@ -79,7 +80,7 @@ import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, seeded_handle, sy
 import ritzlib.cpu { cpu_relax, read_tsc }
 import ritzlib.driver {
     VfGrant, device_assign, device_assign_frozen, drv_mmio_map, drv_notify_wait, queue_grant,
-    vf_grant,
+    radio_check, vf_grant,
 }
 import ritzlib.errno { Errno }
 import ritzlib.net_record { net_publish, net_publish_async }
@@ -101,7 +102,7 @@ import driver_abi.wait {
     EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
     APP_EXCHANGE_CAP,
 }
-import netstack.clock { NetClock }
+import netstack.clock { NetClock, NS_PER_MS }
 import nic.nic { Queue, NicControl, DmaRun, MacAddr }
 import nic.virtio {
     VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, MqDma,
@@ -118,6 +119,8 @@ import nic.igb {
     vf_default_mac,
 }
 import nic.igbvf { VfLease, VF_LEASE_BYTES }
+import nic.simradio { SimRadio }
+import system.radio_relay { MaybeRadio, RadioKernel, RadioRelay, relay_pass }
 import system.vflease { VfFail, VfKernel, lease_vf, vf_config }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
 import system.netsvc {
@@ -238,9 +241,11 @@ var g_service: ServiceBoot
 type VirtioSvc = NetSvc<VirtioNic, NetdClock, ShmWake>
 type E1000eSvc = NetSvc<E1000eNic<MmioRegs>, NetdClock, ShmWake>
 type IgbSvc = NetSvc<IgbNic<MmioRegs>, NetdClock, ShmWake>
+type WifiSimSvc = NetSvc<SimRadio<VirtioNic>, NetdClock, ShmWake>
 var g_virtio: VirtioSvc
 var g_e1000e: E1000eSvc
 var g_igb: IgbSvc
+var g_wifi_sim: WifiSimSvc
 var g_seat: FrameSeat
 var g_link_va: u64
 # The link_up of the last NetInfo the kernel took.
@@ -399,9 +404,27 @@ fn take_device(device: @CapHandle) -> Result<(), InitError>
                         sched_yield()
                     _ => return Err(InitError.Assign(e))
 
-# Step 3 on a virtio-net: the common, notify and device-config windows, the
-# rings and pools, VirtioNic.up, the first publish.
+# Step 3 on a virtio-net: the device, then the first publish.
 fn virtio_up(w: BootWindows) -> Result<(), InitError>
+    virtio_device_up(@&g_virtio.nic, w)?
+    publish_up<VirtioNic>(@&g_virtio)?
+    let info: NetInfo = g_virtio.nic.link()
+    print("[virtio-net] mtu {info.mtu}\n")
+    print("[virtio-net] up: MAC published, 32 RX buffers posted\n")
+    Ok(())
+
+# Step 3 on a virtio-net that is the simulated radio's wire.
+fn wifi_sim_up(w: BootWindows) -> Result<(), InitError>
+    virtio_device_up(@&g_wifi_sim.nic.inner, w)?
+    g_wifi_sim.nic.start()
+    publish_up<SimRadio<VirtioNic>>(@&g_wifi_sim)?
+    let info: NetInfo = g_wifi_sim.nic.link()
+    print("[wifi-sim] up: a simulated radio on a virtio-net, mtu {info.mtu}\n")
+    Ok(())
+
+# The virtio-net's common, notify and device-config windows, its rings and
+# pools, and VirtioNic.up.
+fn virtio_device_up(nic: @&VirtioNic, w: BootWindows) -> Result<(), InitError>
     g_notify_window = w.notify
     let regs: VirtioRegs = match map_virtio_regs(@g_boot, w)
         Ok(r) => r
@@ -413,7 +436,7 @@ fn virtio_up(w: BootWindows) -> Result<(), InitError>
         Ok(m) => m
         Err(e) => return Err(init_of(e))
     let msix = VirtioMsix { config: g_boot.msix_config, rx: g_boot.msix_rx, tx: g_boot.msix_tx }
-    let up: VirtioUp = match g_virtio.nic.up(regs, runs, msix, Some(mq))
+    let up: VirtioUp = match nic.up(regs, runs, msix, Some(mq))
         Ok(u) => u
         Err(e) => return Err(InitError.Up(e))
     print("[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU\n")
@@ -421,10 +444,6 @@ fn virtio_up(w: BootWindows) -> Result<(), InitError>
     log_queue(1, up.tx_num, up.tx_max)
     if up.pairs > 1
         print("[virtio-net] RSS on: {up.pairs} queue pairs, pair 1 kept for a QUEUE grant\n")
-    publish_up<VirtioNic>(@&g_virtio)?
-    let info: NetInfo = g_virtio.nic.link()
-    print("[virtio-net] mtu {info.mtu}\n")
-    print("[virtio-net] up: MAC published, 32 RX buffers posted\n")
     Ok(())
 
 # Step 3 on an e1000e: the part the record names (e1000e_part: the 82574L
@@ -557,6 +576,10 @@ impl<R: Regs> FirstDma for IgbNic<R>
     fn first_dma(self: @IgbNic<R>) -> Option<FirstRx>
         None
 
+impl<Q: Queue + NicControl> FirstDma for SimRadio<Q>
+    fn first_dma(self: @SimRadio<Q>) -> Option<FirstRx>
+        None
+
 # What netd hands out of its NIC (docs/NETWORK_FASTPATH.md section 2).
 # Tier 2: the spare queue pair for process `pid`, mapped into it, with
 # flows to `port` steered there; the grant record for EV_QUEUE, or why
@@ -668,6 +691,13 @@ impl<R: Regs> NicGrants for IgbNic<R>
         var kernel = PfOwner { irq: g_boot.irq }
         lease_vf(self, @&kernel, pid)
 
+impl<Q: Queue + NicControl> NicGrants for SimRadio<Q>
+    fn grant_queue(self: @&SimRadio<Q>, port: u16, pid: u32) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
+        Err(GrantFail.NoSteering)
+
+    fn grant_vf(self: @&SimRadio<Q>, pid: u32) -> Result<VfLease, VfFail>
+        Err(VfFail.NoVfs)
+
 # VfGrant with the PF's IRQ handle, `irq`.
 struct PfOwner
     irq: u64
@@ -677,7 +707,7 @@ impl VfKernel for PfOwner
         vf_grant(pid, self.irq, vf)
 
 # The APP_QUEUE waiting, answered: the grant record, or why not.
-fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     let r: QueueRequest = match svc.take_queue_request()
         Some(q) => q
         None => return
@@ -697,7 +727,7 @@ fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic
                 _ => print("[netd] queue: pid {pid} refused, status {status}\n")
 
 # The APP_VF waiting, answered: the lease, or why not.
-fn answer_vf<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn answer_vf<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 )
     let r: VfRequest = match svc.take_vf_request()
@@ -725,6 +755,34 @@ fn answer_vf<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
                     print("[netd] vf: the kernel refused pid {pid}'s grant (errno {code})\n")
                 _ => print("[netd] vf: pid {pid} refused, status {status}\n")
 
+# The radio: its holder's requests and its events (system/src/radio_relay.ritz),
+# and when it must be served again, in now_ns milliseconds.
+var g_radio: RadioRelay
+var g_radio_due: Option<u64> = None
+
+# RadioCheck with the NIC's IRQ handle, `irq`.
+struct RadioOwner
+    irq: u64
+
+impl RadioKernel for RadioOwner
+    fn may_hold(self: @&RadioOwner, pid: u32) -> Result<(), Errno>
+        radio_check(pid, self.irq)
+
+fn serve_radio<N: Queue + NicControl + MaybeRadio>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+    var kernel = RadioOwner { irq: g_boot.irq }
+    g_radio_due = relay_pass(@&g_radio, svc, @&kernel, now_ns() / NS_PER_MS)
+
+# The park deadline `ms`, or the radio's when that is nearer.
+fn before_radio(ms: u64) -> u64
+    let due: u64 = match g_radio_due
+        Some(at) => at
+        None => return ms
+    let now: u64 = now_ns() / NS_PER_MS
+    if due <= now
+        return 0
+    let left: u64 = due - now
+    if left < ms then left else ms
+
 # The link's state on netd's log, when it comes up or goes down.
 trait LinkLog
     fn log_link(self: @Self)
@@ -747,6 +805,13 @@ impl<R: Regs> LinkLog for E1000eNic<R>
                     print("[e1000e] link up, {mbps} Mb/s half duplex\n")
             None => print("[e1000e] link down\n")
 
+impl<Q: Queue + NicControl> LinkLog for SimRadio<Q>
+    fn log_link(self: @SimRadio<Q>)
+        if self.link().link_up != 0
+            print("[wifi-sim] link up\n")
+        else
+            print("[wifi-sim] link down\n")
+
 impl<R: Regs> LinkLog for IgbNic<R>
     fn log_link(self: @IgbNic<R>)
         match self.link_state()
@@ -758,7 +823,7 @@ impl<R: Regs> LinkLog for IgbNic<R>
                     print("[igb] link up, {mbps} Mb/s half duplex\n")
             None => print("[igb] link down\n")
 
-fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @NetSvc<N, NetdClock, ShmWake>)
+fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(svc: @NetSvc<N, NetdClock, ShmWake>)
     if g_dma_logged
         return
     let first: FirstRx = match svc.nic.first_dma()
@@ -877,7 +942,7 @@ fn seat_notes(pass: SeatPass) -> [WaitEvent]
 
 # One pass and, unless the RX ring is full, one wait, which posts the
 # pass's notifies. Returns when the address page has come.
-fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     while g_addr == 0
@@ -984,7 +1049,7 @@ fn with_control(count: i64) -> i64
 # Answer what svcd asked on the control page, if anything. Called after
 # every wait: the page's DATA ends the wait, and a request that raced it is
 # seen after the next. A Freeze ends the pass here until Thaw.
-fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @NetSvc<N, NetdClock, ShmWake>
 )
     match g_control
@@ -1090,10 +1155,11 @@ fn app_notes<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> [Wa
 # CapRevoke for each exchange it closed, and NetPublish when the address
 # record changed. The publish is fire-and-forget: none of this is on the
 # echo path, not even a wait for the BSP to take it.
-fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     log_first_dma(svc)
     answer_queue(svc)
     answer_vf(svc)
+    serve_radio(svc)
     while true
         match svc.take_revoke()
             Some(h) => cap_revoke(h)
@@ -1106,7 +1172,7 @@ fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
 
 # A config interrupt may have changed the link: publish it, and on link up
 # send DHCP's discover now, not after the wait.
-fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     match link_changed(svc)
         Some(info) =>
             svc.set_link(info)
@@ -1116,7 +1182,7 @@ fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>
 # One DrvNotifyWait over the live exchanges, at most `deadline` ms, posting
 # the notifies the passes owe; then the closes and ATTACH records it
 # brought. The wait's errno when it failed (Again excepted: netd yields).
-fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     deadline: u64
 ) -> Result<(), Errno>
@@ -1146,14 +1212,14 @@ fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNi
 # One full pass, the interrupt re-armed at its end, then the wait until a
 # frame, a request or a timer: netd's whole loop on the BSP, and its park
 # on an AP once a poll found nothing for a whole idle window.
-fn park<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn park<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     svc.service()
     clock_apply(svc)
     after_pass(svc)
     follow_link(svc)
-    let deadline: u64 = svc.park_announce(svc.deadline())
+    let deadline: u64 = svc.park_announce(before_radio(svc.deadline()))
     let waited: Result<(), Errno> = wait_and_take(svc, deadline)
     svc.park_over()
     waited
@@ -1164,7 +1230,7 @@ fn park<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
 # pass posted to, and one zero-deadline wait every POLL_CHECK_US for what
 # only a wait delivers (an ATTACH, a close, a link change). Ok when a park
 # is due; a check's failed wait is its errno.
-fn poll<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn poll<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1203,7 +1269,7 @@ fn log_placement()
 
 # One round of the loop: the poll passes when netd polls (it is on an AP),
 # then the park.
-fn run_once<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn run_once<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1213,7 +1279,7 @@ fn run_once<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
 
 # `control`: the seed svcd named as its control page (`--control SEED`),
 # None when the kernel started netd.
-fn serve<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn serve<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # netd owns /sys/net: the kernel forwards reads under it here.
@@ -1240,7 +1306,7 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
-fn run<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+fn run<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # The ports must be unpredictable or the service must not start: a CPU
@@ -1540,6 +1606,7 @@ fn adopt_nic(frozen: @VirtioFrozen) -> Result<(), AdoptError>
                 NicChoice.Virtio(b) => b
                 NicChoice.E1000e(_) => return Err(AdoptError.NotVirtio)
                 NicChoice.Igb(_) => return Err(AdoptError.NotVirtio)
+                NicChoice.WifiSim(_) => return Err(AdoptError.NotVirtio)
         Err(why) => return Err(AdoptError.Boot(why))
     match shm_map(g_boot.link)
         Ok(va) =>
@@ -1637,4 +1704,8 @@ pub fn run_netd(args: Span<StrView>) -> i32
         NicChoice.Igb(w) =>
             match igb_up(w)
                 Ok(_) => run<IgbNic<MmioRegs>>(@&g_igb, control)
+                Err(e) => init_failed(e)
+        NicChoice.WifiSim(w) =>
+            match wifi_sim_up(w)
+                Ok(_) => run<SimRadio<VirtioNic>>(@&g_wifi_sim, control)
                 Err(e) => init_failed(e)
