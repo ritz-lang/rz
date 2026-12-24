@@ -616,24 +616,24 @@ class MoveWalk:
         # The receiver is borrowed (auto-ref) unless the method takes it
         # by value. An argument moves when every method of
         # that name takes it by value.
+        unwraps = self._intrinsic_consumes_receiver(expr)
         by_value = (self._method_takes_self(expr) or self._takes_place_behind(expr)
-                    or self._intrinsic_consumes_receiver(expr))
+                    or unwraps)
         self._check_expr(expr.expr, is_move_context=by_value)
         self._check_ref_receiver(expr)
         # A receiver taken `self: @&T` or `self:& T` is a mutable borrow of
         # its place.
         if self._lends_self_mut(expr) and self._holds_by_value(expr.expr):
             self._check_mut_use(self._loan_place(expr.expr), expr.expr.span, "borrow")
-        if not self._method_lends_self(expr):
-            # A temporary receiver taken by value is moved, not dropped.
-            self._unmark_temporary(expr.expr)
         borrow_states_before = self._save_borrow_states()
         # `E.V(args)` builds a variant, which owns its payload.
         is_variant = self.types.variant_value_type(
             expr, lambda n: self.scope.lookup(n) is not None) is not None
         self._in_args += 1
         for i, arg in enumerate(expr.args):
-            self._check_expr(arg, is_move_context=is_variant or self._method_arg_moves(expr, i))
+            # `.unwrap_or(d)` hands on `d` or the payload: it takes both.
+            self._check_expr(arg, is_move_context=(
+                is_variant or unwraps or self._method_arg_moves(expr, i)))
             self._check_place_borrow(arg, self._method_param(expr, i))
         self._in_args -= 1
         self._restore_borrow_states(borrow_states_before)
@@ -654,16 +654,19 @@ class MoveWalk:
     def _intrinsic_consumes_receiver(self, call: rast.MethodCall) -> bool:
         """Does `call` move a move-only payload out of its receiver?
 
-        `.unwrap()` is the emitter's intrinsic, not an impl method: it reads
-        `Some`/`Ok`'s payload and hands it to the caller. For a move-only
-        payload the carrier is therefore moved, not borrowed (AGAST #2159);
+        `.unwrap()` is the emitter's intrinsic, not an impl method, and so is
+        `.unwrap_or(d)` where no `ritzlib.option` / `ritzlib.result` declares
+        it: it reads `Some`/`Ok`'s payload and hands it to the caller. For a
+        move-only payload the carrier is therefore moved, not borrowed (AGAST #2159);
         borrowed, its scope-end drop and the payload's binding both free it.
         The payload's own type is all that matters here, so a copy payload
         keeps the old borrowing behaviour.
         """
-        if call.method != 'unwrap':
+        if call.method not in ('unwrap', 'unwrap_or'):
             return False
         if self._receiver_is_borrowed(call.expr):
+            if call.method == 'unwrap_or':
+                return False
             # The payload has an owner elsewhere: taking it out would leave
             # two, so this is the usual "cannot move out of a reference".
             self._reject_move_out(call.expr.span)

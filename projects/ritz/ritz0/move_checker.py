@@ -910,17 +910,6 @@ class MoveChecker(MoveWalk):
         # The emitter clears the field's drop flag here.
         expr.moves_field = True
 
-    def _method_lends_self(self, call: rast.MethodCall) -> bool:
-        """Does every method named like `call` borrow its receiver?"""
-        cands = self.methods.get(call.method)
-        if not cands:
-            return False
-        for m in cands:
-            params = list(m.params)
-            if not params or params[0].name != 'self' or not _is_lending_param(params[0]):
-                return False
-        return True
-
     def _lends_self_mut(self, call: rast.MethodCall) -> bool:
         """Does `call` take its receiver `self: @&T` or `self:& T`? A mutable
         borrow of the receiver's place (AGAST #2438). Only impl methods: the
