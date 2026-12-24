@@ -564,6 +564,8 @@ rld is `projects/rld`. It reads ELF through razm's `razm.elf` records, the ones 
 
 rld does not garbage-collect sections (the pipeline passes no `--gc-sections`) and does not merge strings. A `SHN_COMMON` symbol is an error; no producer in the tree emits one.
 
+An object is untrusted input, and rld refuses three things `ld.lld` links. A relocation's whole field, not only its first byte, must lie in the section it patches. The patched section must have file bytes: a relocation section for a `SHT_NOBITS` or `SHT_NULL` one is an error. An image takes at most 2 GiB of file, because a read-only `SHT_NOBITS` section is written as zeros and its size is only a number in a header.
+
 rld relaxes `R_X86_64_GOTPCRELX` and `R_X86_64_REX_GOTPCRELX` exactly as `ld.lld` does. In an executable, a GOT load of a symbol defined in the image becomes a direct `lea` (or the direct form of the instruction), and no GOT entry is made for it. This is required, not an optimization. ritz1 marks no symbol `dso_local`, so every external data reference arrives as a GOT load. Unrelaxed, each would need a GOT entry with a load-time `R_X86_64_RELATIVE`, which the Harland loader does not apply (see [Outputs](#outputs)). Relaxed, the image has no such entries, as with `ld.lld` today.
 
 ### Linker scripts

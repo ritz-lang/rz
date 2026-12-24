@@ -10,7 +10,7 @@ import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_empty, span_from_strview }
+import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import razm.elf
@@ -33,6 +33,9 @@ pub const UNRESOLVED: i64 = -1
 # x86-64's large-model section flag ('l'): ld.lld ranks .ltext, .lrodata and
 # .ldata by it, so the reader keeps it.
 pub const SHF_X86_64_LARGE: i64 = 0x10000000
+# The most a section without file bytes may claim: x86-64's user address
+# space.
+pub const MAX_SECTION_SIZE: i64 = 1 << 47
 # The `file` of a symbol a linker script defines.
 pub const SCRIPT_FILE: i64 = -1
 # Appended to a name a private object keeps to itself: no Ritz or C
@@ -52,6 +55,7 @@ pub enum LinkError
     Unwritable(StrView)                 # output path
     Script(StrView, i64, StrView, StrView)  # script path, line, what is wrong, the word it is about
     Discarded(StrView)                  # a symbol in a section a script discarded
+    TooLarge(i64)                       # the bytes the output file would take
 
 # Whom an object's strong definitions serve when a name has two.
 pub enum Scope
@@ -65,7 +69,7 @@ pub struct InSection
     stype: i64
     flags: i64          # SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_X86_64_LARGE bits only
     align: i64
-    data: Span<u8>      # the bytes; empty for NOBITS
+    data: Span<u8>      # the bytes; empty for NOBITS and NULL
     size: i64
     discarded: bool     # a member of a COMDAT group another object kept
     out: i64            # its output section, once laid out
@@ -146,14 +150,17 @@ pub fn linker_new() -> Linker
         script: string_new()
     }
 
-# The relocation types the link applies.
-pub fn reloc_supported(rtype: i64) -> bool
+# The bytes of the field a relocation of type `rtype` patches; None for a
+# type the link does not apply.
+pub fn reloc_width(rtype: i64) -> Option<i64>
     match rtype
-        R_X86_64_NONE | R_X86_64_64 | R_X86_64_PC32 | R_X86_64_PLT32 => true
-        R_X86_64_GOTPCREL | R_X86_64_32 | R_X86_64_32S => true
-        R_X86_64_16 | R_X86_64_PC16 | R_X86_64_8 | R_X86_64_PC8 => true
-        R_X86_64_PC64 | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => true
-        _ => false
+        R_X86_64_NONE => Some(0)
+        R_X86_64_8 | R_X86_64_PC8 => Some(1)
+        R_X86_64_16 | R_X86_64_PC16 => Some(2)
+        R_X86_64_32 | R_X86_64_32S | R_X86_64_PC32 | R_X86_64_PLT32 => Some(4)
+        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => Some(4)
+        R_X86_64_64 | R_X86_64_PC64 => Some(8)
+        _ => None
 
 # The name at `at` in an ELF string table: its bytes up to the NUL the format
 # ends each name with. None when `at` or the NUL is outside the table.
@@ -167,6 +174,10 @@ fn table_name(table: StrView, at: i64) -> Option<StrView>
 # Whether [at, at + n) lies inside a buffer of `len` bytes.
 fn inside(at: i64, n: i64, len: i64) -> bool
     at >= 0 and n >= 0 and at <= len and n <= len - at
+
+# Whether a section of type `stype` has its `size` bytes in the file.
+fn has_file_bytes(stype: i64) -> bool
+    stype != SHT_NOBITS and stype != SHT_NULL
 
 fn malformed(path: StrView, what: StrView) -> LinkError
     LinkError.Malformed(path, what)
@@ -188,7 +199,8 @@ fn member_name(path: StrView, raw: StrView, long_names: StrView) -> Result<StrVi
     Ok(if line.ends_with("/") then line.take(line.len - 1) else line)
 
 # The section headers of the ELF object `text`, checked: ELF64, little-endian,
-# relocatable, x86-64, every section inside the file, no SHT_REL.
+# relocatable, x86-64, every section inside the file or of a size memory can
+# hold, no SHT_REL.
 fn section_headers(path: StrView, text: StrView) -> Result<Vec<SectionHeader>, LinkError>
     let bytes: Span<u8> = span_from_strview(text)
     if bytes.len < EHDR_SIZE or not text.starts_with(ELF_MAGIC)
@@ -210,8 +222,11 @@ fn section_headers(path: StrView, text: StrView) -> Result<Vec<SectionHeader>, L
     var headers: Vec<SectionHeader> = vec_new<SectionHeader>()
     for i in 0..shnum
         let h: SectionHeader = read_shdr(bytes, shoff + i * SHDR_SIZE)
-        if h.stype != SHT_NOBITS and h.stype != SHT_NULL and not inside(h.offset, h.size, bytes.len)
-            return Err(malformed(path, "a section lies outside the file"))
+        if has_file_bytes(h.stype)
+            if not inside(h.offset, h.size, bytes.len)
+                return Err(malformed(path, "a section lies outside the file"))
+        else if h.size < 0 or h.size > MAX_SECTION_SIZE
+            return Err(malformed(path, "a section is larger than the address space"))
         if h.stype == SHT_REL
             return Err(malformed(path, "SHT_REL relocations"))
         headers.push(h)
@@ -387,14 +402,14 @@ impl Linker
                 align = 1
             if (align & (align - 1)) != 0
                 return Err(malformed(path, "a section alignment is not a power of two"))
-            let nobits: bool = h.stype == SHT_NOBITS
+            let end: i64 = if has_file_bytes(h.stype) then h.offset + h.size else h.offset
             self.sections.push(InSection {
                 file: file,
                 name: name,
                 stype: h.stype,
                 flags: h.flags & (SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_X86_64_LARGE),
                 align: align,
-                data: if nobits or h.stype == SHT_NULL then span_empty<u8>() else bytes.slice(h.offset, h.offset + h.size),
+                data: bytes.slice(h.offset, end),
                 size: h.size,
                 discarded: false,
                 out: -1,
@@ -492,14 +507,17 @@ impl Linker
             let target: i64 = self.first_section[file] + h.info
             if not self.is_kept(target)
                 continue
+            if not has_file_bytes(headers[h.info].stype)
+                return Err(malformed(path, "relocations for a section without bytes"))
             let size: i64 = self.sections[target].size
             for r in 0..(h.size / RELA_SIZE)
                 let e: RelaEntry = read_rela(bytes, h.offset + r * RELA_SIZE)
-                if not reloc_supported(e.rtype)
-                    return Err(LinkError.UnsupportedReloc(path, e.rtype))
+                let width: i64 = match reloc_width(e.rtype)
+                    Some(w) => w
+                    None => return Err(LinkError.UnsupportedReloc(path, e.rtype))
                 if e.symbol >= nsyms
                     return Err(malformed(path, "a relocation's symbol does not exist"))
-                if not inside(e.offset, 1, size)
+                if not inside(e.offset, width, size)
                     return Err(malformed(path, "a relocation lies outside its section"))
                 self.relocs.push(InReloc {
                     section: target,

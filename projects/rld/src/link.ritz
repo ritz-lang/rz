@@ -24,6 +24,10 @@ import rld.relax { Relax, apply_relax, relax_fits, relax_kind }
 pub const BASE: i64 = 0x200000
 pub const PAGE: i64 = 0x1000
 pub const GOT_ENTRY: i64 = 8
+# The most file bytes an image takes: what x86-64's small code model reaches.
+# A read-only section without bytes is written as zeros, so an object of a
+# few hundred bytes can ask for any size.
+const MAX_IMAGE_SIZE: i64 = 1 << 31
 const PHDR_ALIGN: i64 = 8
 const ENTRY: StrView = "_start"
 const EXEC_MODE: i32 = 0x1ed      # rwxr-xr-x
@@ -210,16 +214,6 @@ pub fn names_dropped(l: @Linker, rel: InReloc) -> bool
         return false
     let sec: i64 = l.symbol_section(d)
     sec >= 0 and not l.is_kept(sec)
-
-# The bytes of the field a data relocation of type `rtype` patches; None
-# for a type no debug section carries.
-fn field_width(rtype: i64) -> Option<i64>
-    match rtype
-        R_X86_64_64 | R_X86_64_PC64 => Some(8)
-        R_X86_64_32 | R_X86_64_32S | R_X86_64_PC32 | R_X86_64_PLT32 => Some(4)
-        R_X86_64_16 | R_X86_64_PC16 => Some(2)
-        R_X86_64_8 | R_X86_64_PC8 => Some(1)
-        _ => None
 
 # Group the kept input sections into output sections by output_name, and
 # give each its offset in its output section.
@@ -515,6 +509,11 @@ pub fn extra_phdrs(output: Output, load_headers: bool) -> i64
 fn emits_abi_note(output: Output, load_headers: bool) -> bool
     output != Output.Hosted and not load_headers
 
+# Whether the output section `rel` patches has file bytes; a script's
+# (NOLOAD) one has none, whatever its inputs hold.
+fn patches_file(l: @Linker, img: @Image, rel: InReloc) -> bool
+    not img.outs[img.placed[l.sections[rel.section].out]].nobits
+
 # Apply one relocation to the image: the RELATIVE a PIE needs for it, if
 # any.
 fn apply(l: @Linker, img: @Image, bytes: @&Vec<u8>, r: i64) -> Result<Option<Relative>, LinkError>
@@ -522,10 +521,13 @@ fn apply(l: @Linker, img: @Image, bytes: @&Vec<u8>, r: i64) -> Result<Option<Rel
     if rel.rtype == R_X86_64_NONE
         return Ok(None)
     if names_dropped(l, rel)
-        let width: i64 = match field_width(rel.rtype)
+        if is_got_load(rel)
+            return Err(LinkError.Overflow(l.symbols[rel.symbol].name, rel.rtype))
+        let width: i64 = match reloc_width(rel.rtype)
             Some(w) => w
-            None => return Err(LinkError.Overflow(l.symbols[rel.symbol].name, rel.rtype))
-        patch_le(bytes, place_offset(l, img, rel), DROPPED_ADDRESS, width)
+            None => unreachable("read_relocs refuses a type without a width")
+        if patches_file(l, img, rel)
+            patch_le(bytes, place_offset(l, img, rel), DROPPED_ADDRESS, width)
         return Ok(None)
     let s: i64 = address(l, img, rel.symbol)
     let p: i64 = place_address(l, img, rel)
@@ -534,6 +536,8 @@ fn apply(l: @Linker, img: @Image, bytes: @&Vec<u8>, r: i64) -> Result<Option<Rel
     let name: StrView = l.symbols[rel.symbol].name
     let overflow: LinkError = LinkError.Overflow(name, rel.rtype)
     let load: Option<Relative> = if is_pic(img.output) and needs_relative(l, rel)? then Some(relative(p, s + a)) else None
+    if not patches_file(l, img, rel)
+        return Ok(load)
     match rel.rtype
         R_X86_64_64 => patch_le(bytes, at, s + a, 8)
         R_X86_64_PC64 => patch_le(bytes, at, s + a - p, 8)
@@ -592,7 +596,11 @@ pub fn write_image(l: @Linker, img: @Image) -> Result<Vec<u8>, LinkError>
         end = align_up(end, ABI_NOTE_ALIGN)
         note_at = end
         end += ABI_NOTE_SIZE
+    if end > MAX_IMAGE_SIZE
+        return Err(LinkError.TooLarge(end))
     var bytes: Vec<u8> = vec_zeroed<u8>(end)
+    if bytes.len != end         # out of memory
+        return Err(LinkError.TooLarge(end))
     # As ld.lld does, the padding between input sections in an executable
     # output section is int3, not zero; a NOBITS input in one stays zero.
     for o in 0..img.outs.len
