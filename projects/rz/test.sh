@@ -818,6 +818,41 @@ elif [ "$peak" -ne 3 ] || [ "$full" -lt 2 ] || [ "$back" != ++ ]; then
 else
     echo "ok: build-jobs-slots"
 fi
+# A package's targets build side by side on the same slots. The package was
+# started on one, and takes one of the 2 spare for its second target before
+# that compiles anything: -j8 runs 3 compilers, not one for each target beside
+# the 2 spare, and both slots are back after.
+mkdir -p "$JW/projects/pair/src"
+printf '%s\n' '[package]' 'name = "pair"' 'version = "0.1.0"' 'sources = ["src"]' \
+    '' '[[bin]]' 'name = "left"' 'entry = "left::main"' \
+    'target = "x86_64-unknown-linux-gnu"' 'target_os = "linux"' 'link_runtime = true' \
+    '' '[[bin]]' 'name = "right"' 'entry = "right::main"' \
+    'target = "x86_64-unknown-linux-gnu"' 'target_os = "linux"' 'link_runtime = true' \
+    >"$JW/projects/pair/ritz.toml"
+python3 - "$JW/projects/pair/src" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1])
+for side in ("left", "right"):
+    mods = [f"{side}{i}" for i in range(1, 5)]
+    for m in mods:
+        (src / f"{m}.ritz").write_text(f"pub fn {m}() -> i32\n    1\n")
+    imports = "\n".join(f"import src.{m} {{ {m} }}" for m in mods)
+    calls = " + ".join(f"{m}()" for m in mods)
+    (src / f"{side}.ritz").write_text(f"{imports}\n\nfn main() -> i32\n    {calls}\n")
+PY
+exec 8<>"$JW/slots"; printf '++' >&8
+: >"$JW/concurrency.log"
+( cd "$JW" && RZ_JOB_SLOTS=$JW/slots PATH="$JW/shim:$PATH" timeout 120 "$BIN" build pair -j8 \
+    --compiler ritz0 --no-cache ) >"$JW/build.out" 2>&1; rc=$?
+peak=$(peaks "$JW/concurrency.log")
+back=; while read -r -t 0.2 -N 1 -u 8 slot; do back+=$slot; done; exec 8>&-
+if [ $rc -ne 0 ]; then
+    echo "FAIL: build-jobs-slots-targets: exit $rc: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+elif [ "$peak" -ne 3 ] || [ "$back" != ++ ]; then
+    echo "FAIL: build-jobs-slots-targets: peak $peak compiler processes, want 3; slots back '$back', want '++'"; fails=$((fails+1))
+else
+    echo "ok: build-jobs-slots-targets"
+fi
 jrun -j0; rc=$?
 if [ $rc -eq 2 ] && grep -q -- '-j must be a positive integer' "$JW/build.out"; then
     echo "ok: build-jobs-invalid"

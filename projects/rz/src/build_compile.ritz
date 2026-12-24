@@ -1,47 +1,53 @@
 # build_compile.ritz - compile a package's modules to objects.
 #
-# Every module is emitted by the selected compiler, `clang -c`'d (or rllvm
-# for an unoptimized target), on up to `ctx.jobs` forked workers, and every
-# failure is reported, not just the first (build_pipeline.compile_modules).
-# Each worker writes to its own memfd and the parent replays the output in
-# module order, so a log is identical whatever order the workers finish in.
-# A module whose object the machine's store holds (src.object_cache) is
-# copied from it rather than compiled; one compiled here is stored for the
-# next build of any package. A store that can't be used costs a warning, not
-# the build.
+# Every module is compiled (src/build_module) on up to `ctx.jobs` forked
+# workers, and every failure is reported, not just the first
+# (build_pipeline.compile_modules). Each worker writes to its own memfd and
+# the parent replays the output in module order, so a log is identical
+# whatever order the workers finish in.
+#
+# A module whose object another build is compiling is left to that build:
+# its worker ends at once, the modules after it take their turns, and its
+# object is taken from the store when it lands there. Targets that share
+# most of their modules so compile them between them, not one behind the
+# other.
+#
+# When the package's targets share its `-j` (ctx.slots, src/job_slots), the
+# first worker here runs on the slot the target was started on and each
+# worker beside it on a slot more.
 
+import ritzlib.ascii { ascii_is_hex }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
-import ritzlib.fs { path_basename, path_stem }
+import ritzlib.fs { path_basename }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
-import ritzlib.process { ForkResult, fork, try_wait_pid }
+import ritzlib.process { ForkResult, ProcessResult, fork, try_wait_pid }
 import ritzlib.ptr { ptr_read }
 import ritzlib.result { Result }
-import ritzlib.sha256 { sha256_hex }
-import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_new, string_with_cap }
-import ritzlib.strview { StrView, strview_empty }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
-import ritzlib.time { Duration, duration_secs, sleep_ms }
-import lib.file_lock { FileLock }
+import ritzlib.time { sleep_ms }
 import lib.job_slots { JOB_SLOTS_ENV, JobSlots }
 import lib.manifest_types { string_at }
 import lib.object_cache { ObjectCache }
-import src.build_cache { module_closure, object_cache_for }
+import src.build_cache { object_cache_for }
 import src.build_ctx {
-    BuildContext, error_is_setup, owned_at, report_compile_failures, report_object_failures,
+    BuildContext, error_is_setup, report_compile_failures, report_object_failures,
     report_step_error
 }
-import src.build_hash { md5_hex }
+import src.build_module {
+    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module
+}
 import src.build_proc { capture_open, capture_read }
 import src.build_prov { obj_producer }
 import src.build_tools { ensure_tool }
-import src.build_step {
-    Artifacts, StepError, artifact_paths, emit_module, object_with, relay_warnings, stays_on_clang
-}
+import src.build_step { artifact_paths, stays_on_clang }
 import src.closure_cache { ClosureQuery }
 
 
@@ -61,15 +67,6 @@ impl CompileResult
         self.objects.len = 0
         out
 
-# What compiling one module produced: an object, compiled or from the store,
-# a compile diagnostic, or a fatal step failure.
-enum ModuleOutcome
-    Object(String)
-    Cached(String)              # the object, copied from the store
-    Compile(String, String)     # source name, diagnostic
-    ObjectFail(String)          # the object producer's diagnostic
-    Fatal(StepError)
-
 # The rllvm binary this target's objects go through, or "" when clang writes
 # them (a hosted optimized compile, or RITZ_OBJ_PRODUCER=clang).
 fn resolve_rllvm(ctx: @BuildContext, obj_flags: @Vec<StrView>,
@@ -83,103 +80,6 @@ fn resolve_rllvm(ctx: @BuildContext, obj_flags: @Vec<StrView>,
         return Ok(string_new())
     ensure_tool(ctx, "rllvm", env)
 
-# How every module of one compile is built: the shared inputs a worker reads.
-struct CompileSpec
-    obj_flags: @Vec<StrView>
-    compiler_args: @Vec<String>
-    rllvm: StrView
-    query: @ClosureQuery          # resolves a module's imports for its key
-    cache: Option<ObjectCache>    # None: compile every module
-
-# How long a module waits on another process compiling the same object
-# before compiling its own: that one may be stalled on a cgroup's memory
-# limit for far longer than any compile takes.
-const OBJECT_LOCK_WAIT_SECS: i64 = 120
-
-# One module's object: from the store when it holds it, else compiled and
-# stored. Holding the key's lock while compiling makes concurrent builds
-# missing the same key compile it once, unless the holder outlasts
-# OBJECT_LOCK_WAIT_SECS.
-fn compile_module(ctx: @BuildContext, src: StrView, scratch: StrView,
-                  spec: @CompileSpec, env: Span<StrView>) -> ModuleOutcome
-    let artifacts: Artifacts = artifact_paths(scratch, src)
-    match @spec.cache
-        Some(cache) => compile_through(@cache, ctx, src, @artifacts, spec, env)
-        None => build_module(ctx, src, @artifacts, spec, env)
-
-fn compile_through(cache: @ObjectCache, ctx: @BuildContext, src: StrView,
-                   artifacts: @Artifacts, spec: @CompileSpec,
-                   env: Span<StrView>) -> ModuleOutcome
-    let closure: Vec<String> = match module_closure(spec.query, src, env)
-        Some(files) => files
-        None => return build_module(ctx, src, artifacts, spec, env)
-    var views: Vec<StrView> = vec_new<StrView>()
-    for i in 0..closure.len
-        views.push(closure[i].as_view())
-    let material: String = match cache.material(src, span_from_vec<StrView>(@views))
-        Ok(m) => m
-        Err(e) =>
-            warn_cache(e.message().as_view())
-            return build_module(ctx, src, artifacts, spec, env)
-    let key: String = sha256_hex(material.as_view())
-    let wait: Duration = duration_secs(OBJECT_LOCK_WAIT_SECS)
-    let held: Option<FileLock> = match cache.lock_within(key.as_view(), wait)
-        Ok(guard) => guard
-        Err(e) =>
-            warn_cache(e.message().as_view())
-            return build_module(ctx, src, artifacts, spec, env)
-    if held.is_none()
-        let name: StrView = path_basename(src)
-        eprint("  ⚠ object cache: {name} is still compiling elsewhere; compiling it here\n")
-    if cache.fetch(key.as_view(), artifacts.obj.as_view())
-        return ModuleOutcome.Cached(string_from(artifacts.obj.as_view()))
-    let outcome: ModuleOutcome = build_module(ctx, src, artifacts, spec, env)
-    store_object(cache, key.as_view(), material.as_view(), @outcome)
-    outcome
-
-# Put a compiled object in the store under `key`; any other outcome stores
-# nothing.
-fn store_object(cache: @ObjectCache, key: StrView, material: StrView,
-                outcome: @ModuleOutcome)
-    match outcome
-        Object(obj) =>
-            match cache.insert(key, obj.as_view(), material)
-                Ok(_) => pass
-                Err(e) => warn_cache(e.message().as_view())
-        _ => pass
-
-# The store could not be used for one module: it is compiled all the same.
-fn warn_cache(message: StrView)
-    eprint("  ⚠ object cache: {message}\n")
-
-# Emit and object-compile one module.
-fn build_module(ctx: @BuildContext, src: StrView, artifacts: @Artifacts,
-                spec: @CompileSpec, env: Span<StrView>) -> ModuleOutcome
-    let compiler_binary: StrView = match @ctx.compiler_binary
-        Some(path) => path.as_view()
-        None => strview_empty()
-    match emit_module(ctx.compiler_name, compiler_binary,
-                      ctx.python.as_view(), ctx.ritz0.as_view(),
-                      ctx.root.as_view(), src, artifacts.ll.as_view(),
-                      ctx.pkg_dir.as_view(), ctx.deps_json.as_view(),
-                      ctx.sources_json.as_view(), @ctx.ritz1_import_args,
-                      spec.compiler_args, env)
-        Ok(out) =>
-            relay_warnings(out.out.as_view())
-        Err(e) =>
-            match e
-                StepError.Compile(name, diagnostic) =>
-                    return ModuleOutcome.Compile(name, diagnostic)
-                other =>
-                    return ModuleOutcome.Fatal(other)
-    match object_with(spec.obj_flags, artifacts.ll.as_view(),
-                      artifacts.obj.as_view(), src, spec.rllvm, env)
-        Ok(_) => ModuleOutcome.Object(string_from(artifacts.obj.as_view()))
-        Err(e) =>
-            match e
-                StepError.Object(message) => ModuleOutcome.ObjectFail(message)
-                other => ModuleOutcome.Fatal(other)
-
 # A worker's exit status says what compiling its module produced; any
 # diagnostic was written to the worker's capture first.
 const OUTCOME_OBJECT: i32 = 0
@@ -190,21 +90,45 @@ const OUTCOME_FATAL_SETUP: i32 = 12    # the capture is a rendered step error
 const OUTCOME_FATAL: i32 = 13          # the capture is a rendered step error
 const OUTCOME_UNSTARTED: i32 = -1      # the parent never spawned a worker
 const OUTCOME_WORKER: i32 = 14         # the worker could not run to an outcome
+const OUTCOME_BUSY: i32 = 15           # left to another build; the capture ends in the object's key
+
+# The length of an object's key, the sha256 a BUSY worker's capture ends in.
+const KEY_LEN: i64 = 64
+
+# How often the modules left to other builds are looked at again.
+const LOOK_AGAIN_MS: i64 = 20
+
+# How long the parent sleeps when no worker has ended and none can start,
+# and after it puts a slot back: a build that waits for one gets it only if
+# this one does not take it straight back.
+const IDLE_MS: i64 = 2
+
+# A module's turn at a compiler.
+struct Turn
+    unit: i64
+    when_busy: WhenBusy
 
 # A module compile running in a forked worker, and the memfd holding its
 # merged stdout and stderr until it is reaped.
 struct Worker
     pid: i32
-    unit: i64
+    turn: Turn
     capture: Fd
 
-# Compile one module in a worker and exit with the OUTCOME_* that says what
+# A module left to the build that is compiling its object.
+struct Waiting
+    unit: i64
+    left: LeftModule
+
+# Compile one module in a worker and return the OUTCOME_* that says what
 # happened, the diagnostic already written to the capture.
-fn worker_outcome(ctx: @BuildContext, src: StrView, scratch: StrView,
-                  spec: @CompileSpec, env: Span<StrView>) -> i32
-    match compile_module(ctx, src, scratch, spec, env)
+fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec, when_busy: WhenBusy) -> i32
+    match compile_module(ctx, src, spec, when_busy)
         Object(_) => OUTCOME_OBJECT
         Cached(_) => OUTCOME_CACHED
+        Busy(key) =>
+            prints(key.as_view())
+            OUTCOME_BUSY
         Compile(_, diagnostic) =>
             prints(diagnostic.as_view())
             OUTCOME_COMPILE
@@ -218,23 +142,20 @@ fn worker_outcome(ctx: @BuildContext, src: StrView, scratch: StrView,
             else
                 OUTCOME_FATAL
 
-# The forked side of launch_worker: point this worker's stdout and stderr at
-# its capture, compile, and exit with the outcome. It never returns: a forked
-# child has no caller to hand a result to (S-ERR-3).
-fn run_child_worker(capture: @Fd, ctx: @BuildContext, src: StrView, scratch: StrView,
-                    spec: @CompileSpec, env: Span<StrView>)
-    match capture.dup_to(1)
-        Ok(_) => pass
-        Err(_) => sys_exit(OUTCOME_FATAL)
-    match capture.dup_to(2)
-        Ok(_) => pass
-        Err(_) => sys_exit(OUTCOME_FATAL)
-    let code: i32 = worker_outcome(ctx, src, scratch, spec, env)
-    sys_exit(code)
+# The forked side of launch_worker: compile with this worker's stdout and
+# stderr on its capture; the OUTCOME_* the worker exits with.
+fn child_outcome(capture: @Fd, ctx: @BuildContext, src: StrView, spec: @CompileSpec,
+                 when_busy: WhenBusy) -> i32
+    if capture.dup_to(1).is_err() or capture.dup_to(2).is_err()
+        return OUTCOME_FATAL
+    worker_outcome(ctx, src, spec, when_busy)
 
-# Fork a worker compiling module `unit`, its stdout and stderr on one capture.
-fn launch_worker(unit: i64, ctx: @BuildContext, src: StrView, scratch: StrView,
-                 spec: @CompileSpec, env: Span<StrView>) -> Result<Worker, Errno>
+# Fork a worker for `turn`, compiling `src`, its stdout and stderr on one
+# capture. The forked side never returns: a forked child has no caller to
+# hand a result to.
+# standard-exempt: lib-exit: the forked worker of a module ends here, as its outcome
+fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView,
+                 spec: @CompileSpec) -> Result<Worker, Errno>
     var capture: Fd = capture_open("rz-compile-capture")?
     let side: ForkResult = match fork()
         Ok(forked) => forked
@@ -242,37 +163,10 @@ fn launch_worker(unit: i64, ctx: @BuildContext, src: StrView, scratch: StrView,
             capture.close()
             return Err(e)
     match side
-        Parent(pid) => Ok(Worker { pid: pid, unit: unit, capture: capture })
+        Parent(pid) => Ok(Worker { pid: pid, turn: turn, capture: capture })
         Child =>
-            run_child_worker(@capture, ctx, src, scratch, spec, env)
+            sys_exit(child_outcome(@capture, ctx, src, spec, turn.when_busy))
             Err(Errno.Other(0))
-
-# Reap worker `i` if it has exited, recording its outcome; true when it did,
-# in which case the last worker moved into its place. A worker whose status
-# was lost is a failed unit, not one to wait for forever.
-fn reap_one(workers: @&Vec<Worker>, codes: @&Vec<i32>, captures: @&Vec<String>,
-            i: i64) -> bool
-    var worker: Worker = workers.get(i)
-    match try_wait_pid(worker.pid)
-        Ok(exited) =>
-            match exited
-                Some(result) =>
-                    var captured: String = string_new()
-                    capture_read(@worker.capture, @&captured)
-                    worker.capture.close()
-                    var code: i32 = result.exit_code
-                    if result.signaled != 0
-                        code = OUTCOME_WORKER
-                    codes.set(worker.unit, code)
-                    captures.set(worker.unit, captured)
-                    worker_remove(workers, i)
-                    true
-                None => false
-        Err(_) =>
-            codes.set(worker.unit, OUTCOME_WORKER)
-            worker.capture.close()
-            worker_remove(workers, i)
-            true
 
 # Remove worker `i`, keeping the last element in its place.
 fn worker_remove(workers: @&Vec<Worker>, i: i64)
@@ -280,6 +174,136 @@ fn worker_remove(workers: @&Vec<Worker>, i: i64)
     let last: Worker = workers.pop()
     if i != last_index
         workers.set(i, last)
+
+# True when `text` has the shape of an object's key: a sha256 in hex.
+fn is_key(text: StrView) -> bool
+    if text.len != KEY_LEN
+        return false
+    for c in text
+        if not ascii_is_hex(c)
+            return false
+    true
+
+# Where the modules of one compile stand.
+struct Progress
+    codes: Vec<i32>             # each module's OUTCOME_*, by unit
+    captures: Vec<String>       # what each module's worker printed, by unit
+    workers: Vec<Worker>
+    next: i64                   # the first module that has had no turn
+    again: Vec<Turn>            # modules due another turn
+    waiting: Vec<Waiting>
+    looked: Instant             # when `waiting` was last looked at
+
+impl Progress
+    fn new(n: i64) -> Progress
+        var codes: Vec<i32> = vec_new<i32>()
+        var captures: Vec<String> = vec_new<String>()
+        for i in 0..n
+            codes.push(OUTCOME_UNSTARTED)
+            captures.push(string_new())
+        Progress {
+            codes: codes,
+            captures: captures,
+            workers: vec_new<Worker>(),
+            next: 0,
+            again: vec_new<Turn>(),
+            waiting: vec_new<Waiting>(),
+            looked: Instant.now(),
+        }
+
+    # True until every module has an outcome.
+    fn unfinished(self: @Progress) -> bool
+        self.has_turn() or self.workers.len() > 0 or self.waiting.len() > 0
+
+    # True when a module is due a turn.
+    fn has_turn(self: @Progress) -> bool
+        self.again.len() > 0 or self.next < self.codes.len()
+
+    # The turn that is due: a module due another one first, else the next
+    # module's first, which leaves a busy module to its build. Call only
+    # when has_turn.
+    fn take_turn(self: @&Progress) -> Turn
+        if self.again.len() > 0
+            return self.again.remove(0)
+        let unit: i64 = self.next
+        self.next += 1
+        Turn { unit: unit, when_busy: WhenBusy.Leave }
+
+    # Start the module whose turn it is in a worker. Call only when
+    # has_turn, with a slot for the worker.
+    fn start(self: @&Progress, ctx: @BuildContext, modules: @Vec<String>, spec: @CompileSpec)
+        let turn: Turn = self.take_turn()
+        match launch_worker(turn, ctx, string_at(modules, turn.unit), spec)
+            Ok(worker) => self.workers.push(worker)
+            Err(e) =>
+                eprint("  ✗ could not start a compile worker: {e.message()}\n")
+                self.codes.set(turn.unit, OUTCOME_WORKER)
+
+    # Reap worker `i` if it has exited, recording its outcome; true when it
+    # did, in which case the last worker moved into its place. A worker
+    # whose status was lost is a failed unit, not one to wait for forever.
+    fn reap(self: @&Progress, i: i64, modules: @Vec<String>, spec: @CompileSpec) -> bool
+        var worker: Worker = self.workers.get(i)
+        let exited: Option<ProcessResult> = match try_wait_pid(worker.pid)
+            Ok(status) => status
+            Err(_) =>
+                self.codes.set(worker.turn.unit, OUTCOME_WORKER)
+                worker.capture.close()
+                worker_remove(@&self.workers, i)
+                return true
+        let result: ProcessResult = match exited
+            Some(r) => r
+            None => return false
+        var captured: String = string_new()
+        capture_read(@worker.capture, @&captured)
+        worker.capture.close()
+        worker_remove(@&self.workers, i)
+        if result.signaled == 0 and result.exit_code == OUTCOME_BUSY
+            let obj: String = artifact_paths(spec.scratch, string_at(modules, worker.turn.unit)).obj
+            self.leave(worker.turn, captured.as_view(), obj)
+            return true
+        let code: i32 = if result.signaled != 0 then OUTCOME_WORKER else result.exit_code
+        self.codes.set(worker.turn.unit, code)
+        self.captures.set(worker.turn.unit, captured)
+        true
+
+    # The worker of `turn` left its module to the build compiling it, its
+    # capture ending in the object's key; the object belongs at `obj`. What
+    # the worker printed before the key stays the module's capture. Only a
+    # turn that leaves a busy module may say so, and only with a key: any
+    # other worker that does has not run to an outcome.
+    fn leave(self: @&Progress, turn: Turn, captured: StrView, obj: String)
+        let cut: i64 = captured.len - KEY_LEN
+        let may_leave: bool = match turn.when_busy
+            Leave => true
+            Wait(_) => false
+        if not may_leave or cut < 0 or not is_key(captured.skip(cut))
+            self.codes.set(turn.unit, OUTCOME_WORKER)
+            self.captures.set(turn.unit, string_from(captured))
+            return
+        self.captures.set(turn.unit, string_from(captured.take(cut)))
+        self.waiting.push(Waiting { unit: turn.unit, left: LeftModule {
+            key: string_from(captured.skip(cut)), obj: obj, since: Instant.now() } })
+
+    # Look again at every module left to another build, every
+    # LOOK_AGAIN_MS: one whose object has landed is done, and one whose
+    # build is not making it is due a turn here.
+    fn look_again(self: @&Progress, cache: @ObjectCache)
+        if self.waiting.len() == 0 or self.looked.elapsed().as_millis() < LOOK_AGAIN_MS
+            return
+        var i: i64 = 0
+        while i < self.waiting.len()
+            let unit: i64 = self.waiting[i].unit
+            match self.waiting[i].left.look(cache)
+                Still =>
+                    i += 1
+                Stored =>
+                    self.codes.set(unit, OUTCOME_CACHED)
+                    let _settled: Waiting = self.waiting.remove(i)
+                Ours(when_busy) =>
+                    self.again.push(Turn { unit: unit, when_busy: when_busy })
+                    let _settled: Waiting = self.waiting.remove(i)
+        self.looked = Instant.now()
 
 # Classify every module's worker outcome in module order, replaying each
 # capture, and report the failures as build_pipeline.compile_modules does.
@@ -333,11 +357,19 @@ pub fn build_slots(fifo: Option<StrView>, ceiling: i64) -> JobSlots
                     JobSlots.alone(1)
         None => JobSlots.alone(ceiling)
 
+# The slots `ctx` compiles on: its package's, while the package's targets
+# build side by side on slots of its own, else as `build_slots` has them.
+fn slots_of(ctx: @BuildContext) -> JobSlots
+    match @ctx.spare
+        Some(spare) => spare.slots(ctx.jobs)
+        None => build_slots(env_get(JOB_SLOTS_ENV), ctx.jobs)
+
 # Emit and object-compile every module on at most `ctx.jobs` workers, fewer
-# while the builds beside this one hold the slots (lib.job_slots), then
-# classify the outcomes in module order, so the log does not depend on which
-# worker finished first. `query` is the closure query of the target, its
-# entry aside: each module's imports for its store key resolve as it does.
+# while the builds or the targets beside this one hold the slots
+# (lib.job_slots), then classify the outcomes in module order, so the log
+# does not depend on which worker finished first. `query` is the closure
+# query of the target, its entry aside: each module's imports for its store
+# key resolve as it does.
 pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrView,
                        obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
                        query: @ClosureQuery, env: Span<StrView>) -> CompileResult
@@ -348,42 +380,32 @@ pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrVi
             return CompileResult {
                 objects: vec_new<String>(), failed: true, setup: true }
     let spec: CompileSpec = CompileSpec {
+        scratch: scratch,
+        env: env,
         obj_flags: obj_flags,
         compiler_args: compiler_args,
         rllvm: rllvm.as_view(),
         query: query,
         cache: object_cache_for(ctx, obj_flags, compiler_args, rllvm.as_view()),
     }
-    let n: i64 = modules.len
-    var codes: Vec<i32> = vec_new<i32>()
-    var captures: Vec<String> = vec_new<String>()
-    for i in 0..n
-        codes.push(OUTCOME_UNSTARTED)
-        captures.push(string_new())
-    var workers: Vec<Worker> = vec_new<Worker>()
-    var slots: JobSlots = build_slots(env_get(JOB_SLOTS_ENV), ctx.jobs)
-
-    var next: i64 = 0
-    while next < n or workers.len() > 0
-        while next < n and slots.admit(workers.len())
-            let src: StrView = string_at(modules, next)
-            match launch_worker(next, ctx, src, scratch, @spec, env)
-                Ok(worker) => workers.push(worker)
-                Err(_) =>
-                    eprint("  ✗ could not start a compile worker\n")
-                    codes.set(next, OUTCOME_WORKER)
-            next += 1
-        if workers.len() == 0
-            break
-        var reaped: bool = false
+    var progress: Progress = Progress.new(modules.len)
+    var slots: JobSlots = slots_of(ctx)
+    while progress.unfinished()
+        var moved: bool = false
+        while progress.has_turn() and slots.admit(progress.workers.len())
+            progress.start(ctx, modules, @spec)
+            moved = true
         var i: i64 = 0
-        while i < workers.len()
-            if reap_one(@&workers, @&codes, @&captures, i)
-                reaped = true
+        while i < progress.workers.len()
+            if progress.reap(i, modules, @spec)
+                moved = true
             else
                 i += 1
-        let returned: bool = slots.settle(workers.len())
-        if returned or not reaped
-            sleep_ms(2)
+        match @spec.cache
+            Some(cache) => progress.look_again(@cache)
+            None => pass
+        let returned: bool = slots.settle(progress.workers.len())
+        if returned or not moved
+            sleep_ms(IDLE_MS)
 
-    collect_outcomes(ctx.compiler_name, modules, scratch, @codes, @captures)
+    collect_outcomes(ctx.compiler_name, modules, scratch, @progress.codes, @progress.captures)

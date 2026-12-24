@@ -1,0 +1,459 @@
+# Tests for src/build_targets.ritz: a package's targets build side by side
+# on the package's -j and never past it, a target that ends hands its job to
+# the ones still building, a target that fails leaves the others built, and
+# the log reads as the serial build's.
+#
+# The compiler is the real ritz1 behind a shell script that marks each
+# compile while it runs (marks/run.<pid>) and can hold some of them there
+# until enough run at once.
+
+import lib.manifest { Manifest, manifest_load }
+import lib.manifest_plan { BinaryPlan, plan_binaries }
+import lib.manifest_types { Profile }
+import ritzlib.ascii { ascii_is_digit }
+import ritzlib.errno { Errno }
+import ritzlib.fs { chmod, is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.testlib { Captured, capture, sandbox_path }
+import src.build_ctx { BuildContext, BuildSpec }
+import src.build_tally { Tally }
+import src.build_targets { run_targets }
+import src.deps { Dependencies, Dependency }
+
+const MAIN: StrView = "pub fn main() -> i32\n    0\n"
+const BROKEN: StrView = "pub fn main() -> i32\n    \"zero\"\n"
+
+# The mode of the fake compiler: rwxr-xr-x.
+const EXECUTABLE: i32 = 493
+
+# =============================================================================
+# The package and its compiler
+# =============================================================================
+
+fn sandbox(name: StrView) -> String
+    let dir: String = sandbox_path("build_targets", name)
+    let _cleared: bool = remove_dir_all(dir.as_view()).is_ok()
+    dir
+
+fn put(dir: StrView, rel: StrView, text: StrView) -> bool
+    let path: String = path_join(dir, rel)
+    write_file(path.as_view(), text).is_ok()
+
+# A package at `dir` with a hosted [[bin]] per name in `bins`, each entered
+# at `main` of src/<name>.ritz. The sources are the caller's to write.
+fn write_manifest(dir: StrView, bins: [StrView]) -> bool
+    let src: String = path_join(dir, "src")
+    let marks: String = path_join(dir, "marks")
+    if mkdir_all(src.as_view()).is_err() or mkdir_all(marks.as_view()).is_err()
+        return false
+    var manifest: String = string_from("[package]\nname = \"side\"\nversion = \"0.1.0\"\n")
+    manifest.push_str("sources = [\"src\"]\n")
+    for i in 0..bins.len
+        format_into(@&manifest, "\n[[bin]]\nname = \"{bins[i]}\"\nentry = \"{bins[i]}::main\"\n")
+    put(dir, "ritz.toml", manifest.as_view())
+
+# src/<name>.ritz, a module of one function `name`.
+fn put_module(dir: StrView, name: StrView) -> bool
+    var rel: String = string_new()
+    format_into(@&rel, "src/{name}.ritz")
+    var text: String = string_new()
+    format_into(@&text, "pub fn {name}() -> i32\n    0\n")
+    put(dir, rel.as_view(), text.as_view())
+
+# src/<name>.ritz, a `main` that imports and calls each module of `imports`.
+fn put_entry(dir: StrView, name: StrView, imports: [StrView]) -> bool
+    var text: String = string_new()
+    for i in 0..imports.len
+        text.push_str("import ")
+        text.push_str(imports[i])
+        text.push_str(" { ")
+        text.push_str(imports[i])
+        text.push_str(" }\n")
+    text.push_str("\npub fn main() -> i32\n    0")
+    for i in 0..imports.len
+        format_into(@&text, " + {imports[i]}()")
+    text.push_str("\n")
+    var rel: String = string_new()
+    format_into(@&rel, "src/{name}.ritz")
+    put(dir, rel.as_view(), text.as_view())
+
+# Shell for the fake compiler. Every compile of a module under src/ marks
+# itself running and appends how many are running to marks/seen, when it
+# starts and a fifth of a second later. One whose source matches `held`
+# also waits, in between, until `want` of those run at once
+# (marks/reached); the first to wait three seconds in vain gives up for all
+# of them (marks/gave_up).
+fn hold_until(held: StrView, want: i64) -> String
+    let wanted: String = string_from_i64(want)
+    var sh: String = string_from("count() {\n    n=0\n    for f in \"$marks\"/$1.*; do\n")
+    sh.push_str("        [ -e \"$f\" ] && n=$((n+1))\n    done\n    echo \"$n\"\n}\n")
+    sh.push_str("case \"$1\" in */src/*.ritz)\n    : > \"$marks/run.$$\"\n")
+    sh.push_str("    count run >> \"$marks/seen\"\n    case \"$1\" in ")
+    sh.push_str(held)
+    sh.push_str(")\n        : > \"$marks/held.$$\"\n        tries=0\n        while :; do\n")
+    sh.push_str("            [ \"$(count held)\" -ge ")
+    sh.push_str(wanted.as_view())
+    sh.push_str(" ] && : > \"$marks/reached\"\n")
+    sh.push_str("            [ -e \"$marks/reached\" ] && break\n")
+    sh.push_str("            [ -e \"$marks/gave_up\" ] && break\n")
+    sh.push_str("            tries=$((tries+1))\n")
+    sh.push_str("            if [ \"$tries\" -ge 60 ]; then : > \"$marks/gave_up\"; break; fi\n")
+    sh.push_str("            sleep 0.05\n        done ;;\n    esac\n")
+    sh.push_str("    sleep 0.2\n    count run >> \"$marks/seen\" ;;\nesac\n")
+    sh
+
+# A ritz1 at `dir`/fake_ritz1: `before` (shell: the source is $1, the marks
+# directory $marks), then the real ritz1, then the source's name appended to
+# marks/compiled. `nonce` makes the script, and so every object key of a
+# build with it, this run's own.
+fn write_compiler(dir: StrView, before: StrView, nonce: i64) -> Option<String>
+    let real: String = match path_absolute("../ritz/ritz1/build/ritz1")
+        Ok(p) => p
+        Err(_) => return None
+    let stamp: String = string_from_i64(nonce)
+    var script: String = string_from("#!/bin/sh\n# ")
+    script.push_str(stamp.as_view())
+    script.push_str("\nmarks='")
+    script.push_str(dir)
+    script.push_str("/marks'\n")
+    script.push_str(before)
+    script.push_str("\n'")
+    script.push_str(real.as_view())
+    script.push_str("' \"$@\"\nstatus=$?\necho \"${1##*/}\" >> \"$marks/compiled\"\n")
+    script.push_str("rm -f \"$marks/run.$$\" \"$marks/held.$$\"\nexit $status\n")
+    let path: String = path_join(dir, "fake_ritz1")
+    if write_file(path.as_view(), script.as_view()).is_err()
+        return None
+    if chmod(path.as_view(), EXECUTABLE).is_err()
+        return None
+    Some(path)
+
+# Build every target of the package at `dir` with the fake compiler running
+# `before`, on `jobs` jobs. None when the package could not be set up.
+fn build_package(dir: StrView, before: StrView, jobs: i64, use_cache: bool) -> Option<Tally>
+    let compiler: String = write_compiler(dir, before, Instant.now().nanos)?
+    let root: String = match path_absolute("../ritz")
+        Ok(p) => p
+        Err(_) => return None
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let made: Result<BuildContext, String> = BuildContext.from_spec(BuildSpec {
+        pkg_dir: string_from(dir),
+        root: root,
+        compiler_name: "ritz1",
+        compiler_binary: Some(compiler),
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: path_join(dir, "build/debug"),
+        jobs: jobs,
+        use_cache: use_cache,
+    })
+    var ctx: BuildContext = match made
+        Ok(c) => c
+        Err(_) => return None
+    if mkdir_all(ctx.out_dir.as_view()).is_err()
+        return None
+    let manifest: Manifest = match manifest_load(dir)
+        Ok(m) => m
+        Err(_) => return None
+    let plan: BinaryPlan = plan_binaries(dir, manifest.package())
+    var tally: Tally = Tally.new()
+    run_targets(@&ctx, @plan, @&tally)
+    Some(tally)
+
+fn has_mark(dir: StrView, name: StrView) -> bool
+    let marks: String = path_join(dir, "marks")
+    let path: String = path_join(marks.as_view(), name)
+    is_file(path.as_view())
+
+fn mark_text(dir: StrView, name: StrView) -> String
+    let marks: String = path_join(dir, "marks")
+    let path: String = path_join(marks.as_view(), name)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+# The most compiles the fake compiler saw running at once.
+fn most_at_once(dir: StrView) -> i64
+    let seen: String = mark_text(dir, "seen")
+    var most: i64 = 0
+    var lines: SplitIter = seen.as_view().split('\n')
+    while true
+        match lines.next()
+            Some(line) =>
+                match line.parse_i64()
+                    Some(n) =>
+                        if n > most
+                            most = n
+                    None => pass
+            None => break
+    most
+
+# How many lines of marks/compiled are `name`.
+fn compiles_of(dir: StrView, name: StrView) -> i64
+    let compiled: String = mark_text(dir, "compiled")
+    var count: i64 = 0
+    var lines: SplitIter = compiled.as_view().split('\n')
+    while true
+        match lines.next()
+            Some(line) =>
+                if line.eq(name)
+                    count += 1
+            None => break
+    count
+
+fn built_binary(dir: StrView, name: StrView) -> bool
+    let out: String = path_join(dir, "build/debug")
+    let path: String = path_join(out.as_view(), name)
+    is_file(path.as_view())
+
+# =============================================================================
+# Side by side, within -j
+# =============================================================================
+
+[[test]]
+fn test_six_binaries_at_j4_compile_four_at_once_and_never_more() -> i32
+    let dir: String = sandbox("six")
+    let bins: [6]StrView = ["b1", "b2", "b3", "b4", "b5", "b6"]
+    var laid: bool = write_manifest(dir.as_view(), @bins)
+    for i in 0..6
+        var rel: String = string_from("src/")
+        rel.push_str(bins[i])
+        rel.push_str(".ritz")
+        laid = laid and put(dir.as_view(), rel.as_view(), MAIN)
+    assert laid, "the package is laid out"
+    let hold: String = hold_until("*/src/b?.ritz", 4)
+    let built: Option<Tally> = build_package(dir.as_view(), hold.as_view(), 4, false)
+    let reached: bool = has_mark(dir.as_view(), "reached")
+    let most: i64 = most_at_once(dir.as_view())
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    match built
+        Some(tally) =>
+            assert tally.failed.len == 0, "every binary builds"
+            assert tally.built.len == 6, "all six"
+        None =>
+            assert false, "the package builds"
+    assert reached, "four binaries compile at once"
+    assert most == 4, "and never more than -j"
+    0
+
+# The eight modules `wide` imports.
+const WIDE_IMPORTS: [8]StrView = [
+    "wide_a", "wide_b", "wide_c", "wide_d", "wide_e", "wide_f", "wide_g", "wide_h"]
+
+fn write_wide(dir: StrView) -> bool
+    var laid: bool = put_entry(dir, "wide", @WIDE_IMPORTS)
+    for i in 0..8
+        laid = laid and put_module(dir, WIDE_IMPORTS[i])
+    laid
+
+[[test]]
+fn test_one_binary_has_all_of_j() -> i32
+    let dir: String = sandbox("alone")
+    let bins: [1]StrView = ["wide"]
+    assert write_manifest(dir.as_view(), @bins) and write_wide(dir.as_view()), "laid out"
+    let hold: String = hold_until("*/src/wide*.ritz", 4)
+    let built: Option<Tally> = build_package(dir.as_view(), hold.as_view(), 4, false)
+    let reached: bool = has_mark(dir.as_view(), "reached")
+    let most: i64 = most_at_once(dir.as_view())
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    match built
+        Some(tally) =>
+            assert tally.failed.len == 0, "the binary builds"
+        None =>
+            assert false, "the package builds"
+    assert reached, "four of its modules compile at once"
+    assert most == 4, "and never more than -j"
+    0
+
+# `small` holds one of the four jobs while it builds, so `wide` compiles
+# three modules at once, and waits there for a fourth: only the job `small`
+# gives back when it ends can start it.
+[[test]]
+fn test_a_binary_that_ends_hands_its_job_to_the_one_still_building() -> i32
+    let dir: String = sandbox("handed")
+    let bins: [2]StrView = ["small", "wide"]
+    var laid: bool = write_manifest(dir.as_view(), @bins) and write_wide(dir.as_view())
+    laid = laid and put(dir.as_view(), "src/small.ritz", MAIN)
+    assert laid, "the package is laid out"
+    let hold: String = hold_until("*/src/wide*.ritz", 4)
+    let built: Option<Tally> = build_package(dir.as_view(), hold.as_view(), 4, false)
+    let reached: bool = has_mark(dir.as_view(), "reached")
+    let most: i64 = most_at_once(dir.as_view())
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    match built
+        Some(tally) =>
+            assert tally.failed.len == 0, "both binaries build"
+        None =>
+            assert false, "the package builds"
+    assert reached, "wide compiles four modules at once after small has ended"
+    assert most == 4, "and never more than -j"
+    0
+
+[[test]]
+fn test_a_binary_that_fails_leaves_the_others_built() -> i32
+    let dir: String = sandbox("failing")
+    let bins: [3]StrView = ["first", "broken", "third"]
+    var laid: bool = write_manifest(dir.as_view(), @bins)
+    laid = laid and put(dir.as_view(), "src/first.ritz", MAIN)
+    laid = laid and put(dir.as_view(), "src/broken.ritz", BROKEN)
+    laid = laid and put(dir.as_view(), "src/third.ritz", MAIN)
+    assert laid, "the package is laid out"
+    let built: Option<Tally> = build_package(dir.as_view(), ":", 4, false)
+    let first: bool = built_binary(dir.as_view(), "first")
+    let broken: bool = built_binary(dir.as_view(), "broken")
+    let third: bool = built_binary(dir.as_view(), "third")
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    match built
+        Some(tally) =>
+            assert tally.failed.len == 1, "one binary fails"
+            assert tally.failed[0].eq("broken"), "the broken one"
+            assert tally.built.len == 2, "the other two are built"
+            assert tally.setup_failed.len == 0, "a compile error is not a missing tool"
+        None =>
+            assert false, "the package builds"
+    assert first and third, "the binaries beside the broken one exist"
+    assert not broken, "the broken one leaves no binary"
+    0
+
+# =============================================================================
+# A module two targets share
+# =============================================================================
+
+# `one` and `two` both import `shared`, and each has one job. Whichever
+# starts on `shared` holds it in the fake compiler until an entry module is
+# being compiled, which only the other target can do, and only if it left
+# `shared` to the first rather than waiting behind it.
+[[test]]
+fn test_a_shared_module_is_compiled_once_while_the_other_target_goes_on() -> i32
+    let dir: String = sandbox("shared")
+    let bins: [2]StrView = ["one", "two"]
+    let imports: [1]StrView = ["shared"]
+    var laid: bool = write_manifest(dir.as_view(), @bins)
+    laid = laid and put_module(dir.as_view(), "shared")
+    laid = laid and put_entry(dir.as_view(), "one", @imports)
+    laid = laid and put_entry(dir.as_view(), "two", @imports)
+    assert laid, "the package is laid out"
+    var hold: String = string_from("case \"$1\" in\n*/src/shared.ritz)\n    tries=0\n")
+    hold.push_str("    while [ ! -e \"$marks/entry\" ] && [ \"$tries\" -lt 60 ]; do\n")
+    hold.push_str("        tries=$((tries+1)); sleep 0.05\n    done\n")
+    hold.push_str("    [ -e \"$marks/entry\" ] || : > \"$marks/gave_up\" ;;\n")
+    hold.push_str("*/src/one.ritz|*/src/two.ritz)\n    : > \"$marks/entry\" ;;\nesac\n")
+    let built: Option<Tally> = build_package(dir.as_view(), hold.as_view(), 2, true)
+    let gave_up: bool = has_mark(dir.as_view(), "gave_up")
+    let shared: i64 = compiles_of(dir.as_view(), "shared.ritz")
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    match built
+        Some(tally) =>
+            assert tally.failed.len == 0, "both binaries build"
+            assert tally.built.len == 2, "both"
+        None =>
+            assert false, "the package builds"
+    assert not gave_up, "the other target compiled its entry while shared was compiling"
+    assert shared == 1, "and shared was compiled once"
+    0
+
+# =============================================================================
+# The log
+# =============================================================================
+
+const BESIDE_LINE: StrView = "=== side by side ===\n"
+
+# The index past a `[+1.204s] ` stamp or a ` (1.204s)` duration at `i` of
+# `text`, or `i` when neither starts there.
+fn past_timing(text: StrView, i: i64) -> i64
+    let rest: StrView = text.skip(i)
+    var open: i64 = 0
+    var close: StrView = "s] "
+    if rest.starts_with("[+")
+        open = 2
+    else if rest.starts_with(" (")
+        open = 2
+        close = "s)"
+    else
+        return i
+    var j: i64 = open
+    while j < rest.len and (ascii_is_digit(rest.get(j)) or rest.get(j) == '.')
+        j += 1
+    if j > open and rest.skip(j).starts_with(close)
+        return i + j + close.len
+    i
+
+# `text` without its stamps and durations.
+fn untimed(text: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        let next: i64 = past_timing(text, i)
+        if next > i
+            i = next
+        else
+            out.push(text.get(i))
+            i += 1
+    out
+
+# Builds `slow` and `quick` one after the other, prints BESIDE_LINE, and
+# builds them again side by side, `slow`'s compile held a while both times.
+# Exits 0 when both builds built both and `slow`, first in the plan, was the
+# last to compile the second time.
+fn build_serially_then_beside() -> i32
+    let dir: String = sandbox("log")
+    let bins: [2]StrView = ["slow", "quick"]
+    var laid: bool = write_manifest(dir.as_view(), @bins)
+    laid = laid and put(dir.as_view(), "src/slow.ritz", MAIN)
+    laid = laid and put(dir.as_view(), "src/quick.ritz", MAIN)
+    if not laid
+        return 1
+    let hold: StrView = "case \"$1\" in */src/slow.ritz) sleep 0.4 ;; esac"
+    let serial: Option<Tally> = build_package(dir.as_view(), hold, 1, false)
+    let _emptied: bool = put(dir.as_view(), "marks/compiled", "")
+    prints(BESIDE_LINE)
+    eprints(BESIDE_LINE)
+    let beside: Option<Tally> = build_package(dir.as_view(), hold, 4, false)
+    let order: String = mark_text(dir.as_view(), "compiled")
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    var code: i32 = 0
+    match serial
+        Some(tally) =>
+            if tally.failed.len != 0 or tally.built.len != 2
+                code = 2
+        None => code = 1
+    match beside
+        Some(tally) =>
+            if tally.failed.len != 0 or tally.built.len != 2
+                code = 3
+        None => code = 1
+    if code == 0 and not order.as_view().ends_with("slow.ritz\n")
+        code = 4
+    code
+
+[[test]]
+fn test_targets_built_side_by_side_print_the_serial_build_s_log() -> i32
+    let run: Result<Captured, Errno> = capture(build_serially_then_beside)
+    match run
+        Ok(c) =>
+            assert c.status.exit_code == 0, "both builds build, slow compiling last"
+            let out: String = untimed(c.output().as_strview())
+            let err: String = untimed(c.err_output().as_strview())
+            let cut: i64 = out.as_view().find(BESIDE_LINE)
+            let err_cut: i64 = err.as_view().find(BESIDE_LINE)
+            assert cut < out.as_view().len, "the second build's stdout is found"
+            assert err_cut < err.as_view().len, "and its stderr"
+            let serial: StrView = out.as_view().take(cut)
+            let beside: StrView = out.as_view().skip(cut + BESIDE_LINE.len)
+            assert serial.contains("slow <- src/slow.ritz"), "the serial build printed its log"
+            assert beside.eq(serial), "stdout reads as the serial build's"
+            let serial_err: StrView = err.as_view().take(err_cut)
+            let beside_err: StrView = err.as_view().skip(err_cut + BESIDE_LINE.len)
+            assert beside_err.eq(serial_err), "and so does stderr"
+        Err(_) =>
+            assert false, "the builds could not be captured"
+    0

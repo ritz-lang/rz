@@ -4,33 +4,31 @@
 # package's ritz.toml through the typed model, plans its declared [[bin]] and
 # [[lib]] targets, and builds each through src/build_exec (hosted) or
 # src/build_free (freestanding), writing the same binary, archive and
-# provenance as rz0 and printing the same lines. Modules compile on at most
-# `jobs` workers (src/build_compile). A target whose manifest proves it
-# current is reused and says `= <name> up to date`; a target that rebuilds
-# takes each module's object from the machine's store when it holds one
-# (src/build_compile).
+# provenance as rz0 and printing the same lines. The targets build side by
+# side (src/build_targets) and their modules compile on at most `jobs`
+# workers between them (src/build_compile). A target whose manifest proves
+# it current is reused and says `= <name> up to date`; a target that
+# rebuilds takes each module's object from the machine's store when it holds
+# one (src/build_compile).
 #
 # The compiler is chosen by the caller (`--compiler`); with no flag the
 # self-hosted ritz1 builds the package. ritz0 and ritz1_bootstrap run only
 # for the bootstrap chain or an oracle that names them.
 
 import lib.manifest { Manifest, Package, manifest_load }
-import lib.manifest_plan { BinaryPlan, BinaryTarget, LibraryTarget, Skipped, plan_binaries }
-import lib.manifest_types { Profile, span_at }
-import ritzlib.instant { Instant }
+import lib.manifest_plan { BinaryPlan, plan_binaries }
+import lib.manifest_types { Profile }
 import ritzlib.fs { is_file, mkdir_all, path_dirname, path_join, read_link }
 import ritzlib.path { path_absolute }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.build_ctx { BuildContext, BuildSpec, Tally }
-import src.build_exec { build_bin, build_lib, link_convenience }
-import src.build_prov { ProvMemo }
+import src.build_ctx { BuildContext, BuildSpec }
+import src.build_tally { Tally }
+import src.build_targets { run_targets }
 import src.clock { print_stamped }
-import src.paths { display_path }
 import src.deps {
     Dependencies, dependency_order, import_namespaces, package_sources, parse_dependencies
 }
@@ -187,7 +185,7 @@ pub fn build_one(req: BuildRequest) -> i32
     else
         print("{pkg.name()} ({profile.name()})...\n")
 
-    let ctx: BuildContext = match build_context(req, pkg_dir.as_view(), @manifest, pkg,
+    var ctx: BuildContext = match build_context(req, pkg_dir.as_view(), @manifest, pkg,
                                                 profile, namespaces)
         Ok(c) => c
         Err(message) =>
@@ -205,64 +203,9 @@ pub fn build_one(req: BuildRequest) -> i32
                 return 1
         None => pass
     var tally: Tally = Tally.new()
-    run_targets(@ctx, @plan, @&tally)
+    run_targets(@&ctx, @plan, @&tally)
     tally.print_times(pkg.name())
     report_summary(@&tally, pkg)
-
-# Build every planned target, recording each verdict in `tally`.
-fn run_targets(ctx: @BuildContext, plan: @BinaryPlan, tally: @&Tally)
-    # A target whose source cannot be found is a failure, not an absence.
-    let unresolved: Span<Skipped> = plan.unresolved()
-    for i in 0..unresolved.len
-        let skipped: @Skipped = span_at<Skipped>(@unresolved, i)
-        eprint("  ✗ {skipped.name()}: {skipped.reason()}\n")
-        tally.failed.push(string_from(skipped.name()))
-
-    let skipped_list: Span<Skipped> = plan.skipped()
-    for i in 0..skipped_list.len
-        let skipped: @Skipped = span_at<Skipped>(@skipped_list, i)
-        print("  ⏭ {skipped.name()} skipped: {skipped.reason()}\n")
-
-    var memo: ProvMemo = ProvMemo.new()
-    let bins: Span<BinaryTarget> = plan.buildable()
-    for i in 0..bins.len
-        let bin: @BinaryTarget = span_at<BinaryTarget>(@bins, i)
-        let began: Instant = Instant.now()
-        match build_bin(ctx, bin, @&memo)
-            Ok(built) =>
-                let shown: StrView = display_path(built.path.as_view())
-                if built.reused
-                    tally.reused(bin.name(), shown, began.elapsed())
-                else
-                    tally.done(bin.name(), shown, began.elapsed())
-                # A freestanding binary never runs on the host, so it gets no
-                # `<pkg>/<name>` link (manifest.wants_convenience_link).
-                if not bin.freestanding()
-                    link_convenience(ctx.pkg_dir.as_view(), bin.name(), built.path.as_view())
-            Err(e) =>
-                if e.setup
-                    tally.setup_failed.push(string_from(bin.name()))
-                if e.import_failed
-                    tally.imports_unknown = true
-                tally.fail(bin.name())
-
-    let libs: Span<LibraryTarget> = plan.libraries()
-    for i in 0..libs.len
-        let lib: @LibraryTarget = span_at<LibraryTarget>(@libs, i)
-        var target: String = string_from("lib")
-        target.push_str(lib.name())
-        let began: Instant = Instant.now()
-        match build_lib(ctx, lib, @&memo)
-            Ok(built) =>
-                let shown: StrView = display_path(built.path.as_view())
-                if built.reused
-                    tally.reused(target.as_view(), shown, began.elapsed())
-                else
-                    tally.done(target.as_view(), shown, began.elapsed())
-            Err(e) =>
-                if e.setup
-                    tally.setup_failed.push(string_from(target.as_view()))
-                tally.fail(target.as_view())
 
 # The package-level verdict: 0, 1, or EXIT_SETUP when only tools were absent.
 fn report_summary(tally: @Tally, pkg: @Package) -> i32

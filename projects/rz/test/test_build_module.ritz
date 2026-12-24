@@ -1,0 +1,297 @@
+# Tests for src/build_module.ritz: a module whose object another build is
+# compiling is left to that build or compiled beside it, as asked; one
+# compiled here is stored; and a module that was left is taken from the
+# store when its object lands there.
+
+import lib.cache { ArtifactStore }
+import lib.file_lock { FileLock }
+import lib.manifest_types { Profile }
+import lib.object_cache { ObjectCache }
+import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.time { Duration, duration_ms, duration_secs }
+import src.build_cache { module_closure }
+import src.build_ctx { BuildContext, BuildSpec }
+import src.build_module { CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module }
+import src.build_proc { as_strings }
+import src.build_step { HOSTED_OBJ_FLAGS }
+import src.closure_cache { ClosureQuery }
+import src.deps { Dependencies, Dependency }
+
+const KEY: StrView = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const OBJECT_BYTES: StrView = "object bytes\n"
+const MODULE: StrView = "pub fn seven() -> i32\n    7\n"
+
+# Longer than a module waits for the build compiling its object.
+const TOO_LONG_SECS: i64 = 121
+
+fn sandbox(name: StrView) -> String
+    let dir: String = sandbox_path("build_module", name)
+    let _cleared: bool = remove_dir_all(dir.as_view()).is_ok()
+    dir
+
+# The cache in `root`/cas.
+fn cache_at(root: StrView) -> ObjectCache
+    let store_root: String = path_join(root, "cas")
+    let flags: [1]StrView = ["-O2"]
+    ObjectCache.new(ArtifactStore.with_root(store_root.as_view()), "ritz1", "fp",
+                    "Linux/x86_64/clang version 18", "clang:clang version 18", @flags)
+
+# =============================================================================
+# A module left to another build
+# =============================================================================
+
+fn patience(when_busy: WhenBusy) -> StrView
+    match when_busy
+        Leave => "ours, leaving"
+        Wait(d) => if d.as_nanos() == 0 then "ours, at once" else "ours, in line"
+
+fn told(left: Left) -> StrView
+    match left
+        Still => "still"
+        Stored => "stored"
+        Ours(when_busy) => patience(when_busy)
+
+# What has become of the module of KEY, left `ago` ago, its object due at
+# `root`/left.o.
+[[test_helper]]
+fn looked(cache: @ObjectCache, root: StrView, ago: Duration) -> StrView
+    let since: Instant = match Instant.now().checked_sub(ago)
+        Some(earlier) => earlier
+        None =>
+            assert false, "the clock has run for longer than the module was left"
+            return ""
+    let left: LeftModule = LeftModule {
+        key: string_from(KEY), obj: path_join(root, "left.o"), since: since }
+    told(left.look(cache))
+
+# `looked`, while another build holds KEY.
+[[test_helper]]
+fn looked_while_held(cache: @ObjectCache, root: StrView, ago: Duration) -> StrView
+    let held: FileLock = match cache.lock(KEY)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the key's lock is taken"
+            return ""
+    looked(cache, root, ago)
+
+# Store OBJECT_BYTES under KEY, as the build compiling the module does.
+[[test_helper]]
+fn land(cache: @ObjectCache, root: StrView)
+    let obj: String = path_join(root, "built.o")
+    let stored: bool = mkdir_all(root).is_ok() and write_file(obj.as_view(), OBJECT_BYTES).is_ok()
+    assert stored and cache.insert(KEY, obj.as_view(), "{}").is_ok(), "the object is stored"
+
+[[test]]
+fn test_a_left_module_is_its_build_s_while_that_holds_the_key() -> i32
+    let root: String = sandbox("still")
+    let cache: ObjectCache = cache_at(root.as_view())
+    let said: StrView = looked_while_held(@cache, root.as_view(), duration_ms(0))
+    let _removed: bool = remove_dir_all(root.as_view()).is_ok()
+    assert said.eq("still"), "its build is still compiling it"
+    0
+
+[[test]]
+fn test_a_left_module_held_too_long_is_compiled_beside_its_holder() -> i32
+    let root: String = sandbox("stalled")
+    let cache: ObjectCache = cache_at(root.as_view())
+    let said: StrView = looked_while_held(@cache, root.as_view(), duration_secs(TOO_LONG_SECS))
+    let _removed: bool = remove_dir_all(root.as_view()).is_ok()
+    assert said.eq("ours, at once"), "compiled here without waiting for the key again"
+    0
+
+[[test]]
+fn test_a_left_module_nobody_is_compiling_is_compiled_here() -> i32
+    let root: String = sandbox("dropped")
+    let cache: ObjectCache = cache_at(root.as_view())
+    let said: StrView = looked(@cache, root.as_view(), duration_ms(0))
+    let _removed: bool = remove_dir_all(root.as_view()).is_ok()
+    assert said.eq("ours, in line"), "its build let go of the key and stored nothing"
+    0
+
+[[test]]
+fn test_a_left_module_is_taken_from_the_store_when_its_object_lands() -> i32
+    let root: String = sandbox("landed")
+    let cache: ObjectCache = cache_at(root.as_view())
+    land(@cache, root.as_view())
+    let held: StrView = looked_while_held(@cache, root.as_view(), duration_ms(0))
+    let free: StrView = looked(@cache, root.as_view(), duration_ms(0))
+    let obj: String = path_join(root.as_view(), "left.o")
+    let landed: bool = match read_file(obj.as_view())
+        Ok(bytes) => bytes.eq(OBJECT_BYTES)
+        Err(_) => false
+    let _removed: bool = remove_dir_all(root.as_view()).is_ok()
+    assert held.eq("stored"), "stored before its build let go of the key"
+    assert free.eq("stored"), "and after"
+    assert landed, "the object is where the module's belongs"
+    0
+
+# =============================================================================
+# Compiling a module
+# =============================================================================
+
+# src/seven.ritz of a package in a fresh sandbox, and what compiles it.
+struct Fixture
+    dir: String
+    src: String
+    scratch: String
+    ctx: BuildContext
+
+fn fixture(name: StrView) -> Option<Fixture>
+    let dir: String = sandbox(name)
+    let src_dir: String = path_join(dir.as_view(), "src")
+    let scratch: String = path_join(dir.as_view(), "scratch")
+    if mkdir_all(src_dir.as_view()).is_err() or mkdir_all(scratch.as_view()).is_err()
+        return None
+    let src: String = path_join(src_dir.as_view(), "seven.ritz")
+    if write_file(src.as_view(), MODULE).is_err()
+        return None
+    let compiler: String = match path_absolute("../ritz/ritz1/build/ritz1")
+        Ok(p) => p
+        Err(_) => return None
+    let root: String = match path_absolute("../ritz")
+        Ok(p) => p
+        Err(_) => return None
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let made: Result<BuildContext, String> = BuildContext.from_spec(BuildSpec {
+        pkg_dir: string_from(dir.as_view()),
+        root: root,
+        compiler_name: "ritz1",
+        compiler_binary: Some(compiler),
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: path_join(dir.as_view(), "build/debug"),
+        jobs: 1,
+        use_cache: false,
+    })
+    match made
+        Ok(ctx) => Some(Fixture { dir: dir, src: src, scratch: scratch, ctx: ctx })
+        Err(_) => None
+
+impl Fixture
+    fn query(self: @Fixture) -> ClosureQuery
+        ClosureQuery {
+            entry: "",
+            project_root: self.ctx.pkg_dir.as_view(),
+            deps_json: self.ctx.deps_json.as_view(),
+            sources_json: self.ctx.sources_json.as_view(),
+        }
+
+    # The key the module is stored under in the fixture's cache.
+    fn key(self: @Fixture) -> Option<String>
+        let env: Vec<StrView> = as_strings(self.ctx.compile_env())
+        let query: ClosureQuery = self.query()
+        let closure: Vec<String> = module_closure(@query, self.src.as_view(),
+                                                  span_from_vec<StrView>(@env))?
+        let files: Vec<StrView> = as_strings(@closure)
+        let cache: ObjectCache = cache_at(self.dir.as_view())
+        match cache.key(self.src.as_view(), span_from_vec<StrView>(@files))
+            Ok(key) => Some(key)
+            Err(_) => None
+
+    # Compile the module through the fixture's cache, doing `when_busy` if
+    # another build holds its key.
+    fn compile(self: @Fixture, when_busy: WhenBusy) -> ModuleOutcome
+        let env: Vec<StrView> = as_strings(self.ctx.compile_env())
+        var flags: Vec<StrView> = vec_new<StrView>()
+        for flag in HOSTED_OBJ_FLAGS
+            flags.push(flag)
+        let no_args: Vec<String> = vec_new<String>()
+        let query: ClosureQuery = self.query()
+        let spec: CompileSpec = CompileSpec {
+            scratch: self.scratch.as_view(),
+            env: span_from_vec<StrView>(@env),
+            obj_flags: @flags,
+            compiler_args: @no_args,
+            rllvm: "",
+            query: @query,
+            cache: Some(cache_at(self.dir.as_view())),
+        }
+        compile_module(@self.ctx, self.src.as_view(), @spec, when_busy)
+
+    # `compile`, while another build holds the module's `key`. None when
+    # the key could not be held.
+    fn compile_while_held(self: @Fixture, key: StrView,
+                          when_busy: WhenBusy) -> Option<ModuleOutcome>
+        let cache: ObjectCache = cache_at(self.dir.as_view())
+        let held: FileLock = match cache.lock(key)
+            Ok(h) => h
+            Err(_) => return None
+        Some(self.compile(when_busy))
+
+    fn remove(self: @Fixture)
+        let _removed: bool = remove_dir_all(self.dir.as_view()).is_ok()
+
+fn outcome_name(outcome: @ModuleOutcome) -> StrView
+    match outcome
+        Object(_) => "object"
+        Cached(_) => "cached"
+        Busy(_) => "busy"
+        Compile(_, _) => "compile error"
+        ObjectFail(_) => "object error"
+        Fatal(_) => "fatal"
+
+# The key a module left to another build names, or "" for any other outcome.
+fn key_left(outcome: Option<ModuleOutcome>) -> String
+    match outcome
+        Some(made) =>
+            match made
+                Busy(key) => key
+                _ => string_from("")
+        None => string_from("")
+
+[[test]]
+fn test_a_module_is_compiled_once_and_then_taken_from_the_store() -> i32
+    match fixture("once")
+        Some(f) =>
+            let first: ModuleOutcome = f.compile(WhenBusy.Leave)
+            let second: ModuleOutcome = f.compile(WhenBusy.Leave)
+            f.remove()
+            assert outcome_name(@first).eq("object"), "a key nobody holds is compiled"
+            assert outcome_name(@second).eq("cached"), "and its object stored for the next"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+[[test]]
+fn test_a_module_another_build_is_compiling_is_left_to_it() -> i32
+    match fixture("left")
+        Some(f) =>
+            let key: String = match f.key()
+                Some(k) => k
+                None => string_from("no key")
+            let left: String = key_left(f.compile_while_held(key.as_view(), WhenBusy.Leave))
+            f.remove()
+            assert left.eq(key.as_view()), "it is left, and names the key it waits for"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+[[test]]
+fn test_a_module_that_may_not_wait_is_compiled_beside_its_holder() -> i32
+    match fixture("beside")
+        Some(f) =>
+            let key: String = match f.key()
+                Some(k) => k
+                None => string_from("no key")
+            let at_once: WhenBusy = WhenBusy.Wait(duration_ms(0))
+            let name: StrView = match f.compile_while_held(key.as_view(), at_once)
+                Some(made) => outcome_name(@made)
+                None => "the key could not be held"
+            let again: ModuleOutcome = f.compile(WhenBusy.Leave)
+            f.remove()
+            assert name.eq("object"), "compiled here although the key is held"
+            assert outcome_name(@again).eq("cached"), "and stored all the same"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
