@@ -70,12 +70,12 @@ PINS = {
     # "run this concurrently" helper.
     "dns": 4,
     "goliath": 0,
-    # harland: 11 in the kernel's strview_from_ptr reads of boot and
-    # initramfs bytes, netstack's tcp_interop sys_ioctl and libnet.attach's
-    # sys_yield (ritzlib has no portable yield); and 71 in tier1/src, the
-    # Tier-1 fixtures that test the raw syscall boundary itself (moved from
-    # indium with their pin).
-    "harland": 82,
+    # harland: 9 in the kernel, strview_from_ptr reads of boot, initramfs and
+    # process bytes; 3 in networking, netstack's tcp_interop sys_ioctl,
+    # libnet.attach's sys_yield (ritzlib has no portable yield) and
+    # libnet.session's span_from_ptr; and 57 in tier1/src, the Tier-1 fixtures
+    # that test the raw syscall boundary itself.
+    "harland": 69,
     # http: IoUring SQE prep_read x2, prep_write, prep_accept_from, prep_close
     # and prep_connect take the descriptor's number (raw-fd-param exempt).
     "http": 5,

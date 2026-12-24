@@ -119,7 +119,9 @@ tools-unit:
 # The tools/ tests that read compiler SOURCES (ritz0/, ritz1/, grammars/,
 # runtime/): the ritz1 ratchets, arch/metrics/emitter-import checks, the
 # kind-ladder ratchet, the ritz0/ritzgen/grammar source checks and the
-# down-only pins (test_standard_callers.py).  A subset of tools-unit (~15 s
+# down-only caller pins over every package (test_standard_callers.py,
+# test_standard_memory_callers.py: a package-only diff plans no tools-unit, so
+# they run here).  A subset of tools-unit (~15 s
 # vs ~4-6 min), run by every room's pre-REAP smoke
 # (.claude/skills/rz-iterate/smoke-plan.sh; it covers
 # test_ritz1_kind_match.py, among others) and on each train tip
@@ -131,6 +133,7 @@ tools-unit:
 TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py \
 	tools/test_grammar_*.py tools/test_enum_ast_nodes.py tools/test_corpus_parses.py \
 	tools/test_known_failures.py tools/test_ci_local.py tools/test_standard_callers.py \
+	tools/test_standard_memory_callers.py \
 	tools/test_standard_pins/*.py tools/test_tools_no_package_builds.py \
 	tools/test_undefined_names.py tools/test_indium_unit_suite.py
 TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py

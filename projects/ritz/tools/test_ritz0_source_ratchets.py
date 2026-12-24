@@ -81,6 +81,13 @@ def test_standard_caller_pins_are_a_ratchet():
     assert any("tools/test_standard_callers.py" in ln for ln in tools), tools
 
 
+def test_raw_memory_caller_pins_are_a_ratchet():
+    """A package-only diff plans no tools-unit, so tools-ratchets is the only
+    place its room sees a raw memory call over the project's pin."""
+    words = " ".join(ln for ln in _pytest_lines() if "tools/test_" in ln).split()
+    assert "tools/test_standard_memory_callers.py" in words, words
+
+
 def test_standard_pins_are_ratchets():
     """tools/test_standard_pins/ (the down-only C-shape pins over ritzlib,
     test_cshape_*.py) ran in tools-unit alone: #4820's car went 72>71 and
