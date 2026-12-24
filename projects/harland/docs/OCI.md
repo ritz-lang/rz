@@ -171,7 +171,8 @@ images.
   `-p 8080:80`; NAT to a host fixture).
 - **`linux` is a port too.** Its shell or command has an address of its own
   and NAT out, on the same code (`lx/lib/port.ritz`, `lx/lib/launch.ritz`);
-  with no lease it starts on `lo` alone. `linux -p HOST:GUEST[/udp]...
+  with no lease it starts on `lo` alone, having waited at most 1 s, and only
+  while a DHCP round is out. `linux -p HOST:GUEST[/udp]...
   [CMD...]` publishes as `lx run -p` does, with the same right: it starts
   the island as a second `linux --port-file FILE` and holds the rules until
   that exits. In the Alpine root lx changes only `/etc/resolv.conf` and, in

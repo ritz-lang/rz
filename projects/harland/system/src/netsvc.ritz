@@ -772,6 +772,7 @@ pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
         rec.ntp[i] = [0, 0, 0, 0]
     rec.search_len = 0
     rec.configured = 0
+    rec.unanswered = 0
     rec.generation = 0
     rec.dns6_count = 0
     rec.address6 = [0; 16]
@@ -911,6 +912,8 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # kernel has not sampled it yet (netd calls NetPublish).
     generation: u64
     publish_due: bool
+    # The last record's `unanswered`.
+    published_unanswered: bool
     # The last pass stopped at its RX_FLUSHES-th flush point with frames
     # maybe left, and the interrupt still masked.
     rx_more: bool
@@ -1078,6 +1081,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.ping_ident = 0
         self.generation = 0
         self.publish_due = false
+        self.published_unanswered = false
         self.rx_more = false
         self.rx_batch = 0
         self.rx_flushes = 0
@@ -4921,7 +4925,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.sntp.forget()
                 self.sntp_timeout = None
                 self.sntp_at = None
-            DhcpRecord.Keep => pass
+            DhcpRecord.Keep =>
+                if self.lease_unanswered() != self.published_unanswered
+                    self.publish(self.dhcp.lease)
         match step.send
             Some(kind) => self.dhcp_send(kind, now)
             None => pass
@@ -5055,11 +5061,18 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let lo: u64 = self.next_rand() as u64
         ((hi << 32) | lo) | 1
 
+    # No lease is held or due soon: the link is down, or DHCP's last message
+    # went unanswered.
+    fn lease_unanswered(self: @NetSvc<N, C, W>) -> bool
+        self.link.link_up == 0 or self.dhcp.unanswered()
+
     # Writer steps 1-4 of the address page (the T36 seqlock) for `lease`,
     # or the cleared record; NetPublish is netd's.
     fn publish(self: @&NetSvc<N, C, W>, lease: Option<DhcpLease>)
         var rec = addr_record(lease)
         self.v6_record(@&rec)
+        self.published_unanswered = self.lease_unanswered()
+        rec.unanswered = self.published_unanswered as u8
         self.generation = addr_publish(self.addr_page, @rec)
         self.publish_due = true
 
