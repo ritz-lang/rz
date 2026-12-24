@@ -399,12 +399,17 @@ pub fn ref_ty_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
                 return None
             return Some(ref_new(b.pointee, TypeKind.Void, b.name))
         ExprKind.Call =>
-            return ref_of_fn(ref_call_def_in(env, e))
+            let f: *FnDef = ref_call_def_in(env, e)
+            if f == null
+                return ref_builtin_call_in(env, e)
+            return ref_of_fn(f)
         ExprKind.Method =>
             let m: *FnDef = ref_call_def_in(env, e)
-            if m == null
-                return ref_unwrap_payload_in(env, e)
-            return ref_of_fn(m)
+            if m != null
+                return ref_of_fn(m)
+            match ref_unwrap_payload_in(env, e)
+                Some(payload) => return Some(payload)
+                None => return ref_builtin_method_in(env, e)
         ExprKind.Try =>
             return ref_try_payload_in(env, e)
         ExprKind.Binary =>
@@ -558,7 +563,7 @@ fn ref_call_def_in(env: *RefEnv, e: *Expr) -> *FnDef
         return rs_method_def(env.sm, e)
     if env.s != null
         return find_call_fn(env.s, e)
-    sema_call_fn(env.sm, e)
+    rs_call_fn(env.sm, e)
 
 # A step `p[i]` that reads through a pointer to an array, a Vec, Span or
 # String: its element's kind.  TypeKind.Void when `e` isn't one (index_through).
@@ -1022,7 +1027,7 @@ pub fn ref_same_pointee(a: *RefTy, slot: *RefTy) -> bool
 # LARB review 4): ref_value.ritz's checks, and ownership.ritz's
 # lending of one to a call, ask this.
 # The temporary `e` is, or is a field or element of: a call (ExprKind.Call /
-# ExprKind.Method) whose by-value result is a struct or array, or the struct
+# ExprKind.Method) whose by-value result is a struct, array or scalar, or the
 # payload a `?` unwraps from one (ExprKind.Try); null when `e` is a place.  A
 # step through a pointer (`mkp().x`, a `*T` field, `v[i]` of a Vec) reaches one.
 pub fn ref_temp_call(s: @&EmitterState, e: *Expr) -> *Expr
@@ -1048,7 +1053,7 @@ pub fn ref_temp_call_in(env: *RefEnv, e: *Expr) -> *Expr
     let rt: RefTy = match ref_ty_in(env, r)
         Some(found) => found
         None => return null
-    if rt.kind != TypeKind.Struct and rt.kind != TypeKind.Array
+    if rt.kind != TypeKind.Struct and rt.kind != TypeKind.Array and not type_is_scalar_leaf(rt.kind)
         return null
     r
 
@@ -1067,34 +1072,73 @@ pub fn ref_is_lit_temp(e: *Expr) -> bool
         ExprKind.StructLit | ExprKind.ArrayLit | ExprKind.ArrayFill => true
         _ => false
 
-# `e`, an `x?`: the struct or user enum it unwraps to (Sema's annotation, once
-# it has walked `e`).  None for a scalar.
-fn ref_try_payload_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
-    var name: StrView = no_name()
-    if env.s != null
-        name = e.value_ty_name
-    else
-        var t: SemaTy
-        if sema_expr_ty(env.sm, e, @t) == TypeKind.Struct
-            name = t.name
+# A scalar of kind `k`; None for any other kind.
+fn ref_scalar(k: TypeKind) -> Option<RefTy>
+    if type_is_scalar_leaf(k) then Some(ref_new(k, TypeKind.Void, no_name())) else None
+
+# The payload named `name`: a scalar, a struct or a user enum.  None for an
+# unnamed one.
+fn ref_payload_named(name: StrView) -> Option<RefTy>
     if unnamed(name)
         return None
-    Some(ref_new(TypeKind.Struct, TypeKind.Void, name))
+    match ref_scalar(ty_from_name(name))
+        Some(t) => Some(t)
+        None => Some(ref_new(TypeKind.Struct, TypeKind.Void, name))
+
+# The payload Sema types `e`, an `x?`, an `r.unwrap()` or an `r.unwrap_or(d)`,
+# as.  None for a pointer payload.
+fn ref_sema_payload(sm: @&Sema, e: *Expr) -> Option<RefTy>
+    ref_payload_named(sema_payload_name(sm, e))
+
+# `e`, an `x?`: the scalar, struct or user enum it unwraps to (Sema's
+# annotation, once it has walked `e`).  None for a pointer payload.
+fn ref_try_payload_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
+    if env.s != null
+        return ref_payload_named(e.value_ty_name)
+    ref_sema_payload(env.sm, e)
 
 # `e`, an `r.unwrap()` or `r.unwrap_or(d)`, the emitter's intrinsics, which no
-# FnDef types: the struct or user enum it gives.  None for any other method,
-# and for a scalar or pointer payload.
+# FnDef types: the scalar, struct or user enum it gives.  None for any other
+# method, and for a pointer payload.
 fn ref_unwrap_payload_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
-    var name: StrView = no_name()
     if env.s != null
-        name = unwrap_payload_struct_name(env.s, e)
-    else if sema_is_unwrap(e)
-        var t: SemaTy
-        if sema_expr_ty(env.sm, e, @t) == TypeKind.Struct
-            name = t.name
-    if unnamed(name)
+        return ref_payload_named(unwrap_payload_value_name(env.s, e))
+    if not sema_is_unwrap(e)
         return None
-    Some(ref_new(TypeKind.Struct, TypeKind.Void, name))
+    ref_sema_payload(env.sm, e)
+
+# The slot type Sema gives `e`: its annotation, on the emitter's side.
+fn ref_slot_kind_in(env: *RefEnv, e: *Expr) -> TypeKind
+    if env.s != null then expr_slot_ty(e) else sema_slot_ty(env.sm, e)
+
+# The scalar a compiler builtin that no FnDef types gives: `sizeof(T)`,
+# `needs_drop<T>()`, a memory builtin's read.  None for any other call.
+fn ref_builtin_call_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
+    if e.func_name.eq(NEEDS_DROP)
+        return ref_scalar(TypeKind.Bool)
+    let reads: bool = match mem_builtin_of(e.func_name)
+        Some(mem) => not mem.is_void()
+        None => e.func_name.eq("sizeof")
+    if not reads
+        return None
+    ref_scalar(ref_slot_kind_in(env, e))
+
+# The type name the method call `e` dispatches on, empty when unknown.
+fn ref_recv_name_in(env: *RefEnv, e: *Expr) -> StrView
+    if env.s != null then method_recv_type_name(env.s, e) else sbk_method_recv(env.sm, e)
+
+# The scalar a method the emitter lowers itself gives: an Option or Result's
+# `is_some()` family, a Span's `len()` and `is_empty()`, a float's `floor()`
+# family.  None for any other method.
+fn ref_builtin_method_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
+    match e.ident
+        "is_some" | "is_none" | "is_ok" | "is_err" => return ref_scalar(TypeKind.Bool)
+        _ => pass
+    let slot: TypeKind = ref_slot_kind_in(env, e)
+    if ty_is_float(slot)
+        return ref_scalar(slot)
+    var t: SemaTy
+    ref_scalar(sema_span_method_ty(ref_recv_name_in(env, e), e, @t))
 
 # True when `e`, `p[i]`, reads through a pointer to an array, a Vec, Span or
 # String (index_through), not a place in `p` itself.

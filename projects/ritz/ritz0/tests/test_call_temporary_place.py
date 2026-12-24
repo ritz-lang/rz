@@ -143,6 +143,16 @@ enum Fail
 fn mkr() -> Result<R, Fail>
     Ok(mk())
 
+fn geti() -> i32
+    calls = calls + 1
+    return 7
+
+fn ati(p: @i32) -> @i32
+    return p
+
+fn getr() -> Result<i32, Fail>
+    Ok(geti())
+
 impl K
     fn tag(self: @K) -> i32
         match *self
@@ -169,6 +179,10 @@ fn mko() -> Option<R>
 
 fn same(r: @R) -> @R
     r
+
+fn geto() -> Option<i32>
+    calls = calls + 1
+    Some(7)
 
 """
 
@@ -221,6 +235,23 @@ REFUSED = {
     "unwrap_mut_self": ("^mko().unwrap().bump()", ref_rules.MUT_SELF_ON_TEMP),
     "unwrap_returned_ref": ("if same(^@mko().unwrap()).x != 1\n    return 1",
                             ref_rules.lent_temp_escapes("@mko().unwrap()")),
+    # So is a scalar result, whatever gives it.
+    "scalar_addr_let": ("let p: @i32 = ^@geti()\nif *p != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "scalar_mut_let": ("let p: @&i32 = ^@&geti()\n*p = 2", ref_rules.ADDR_OF_TEMP),
+    "scalar_returned_ref": ("if *ati(^@geti()) != 7\n    return 1",
+                            ref_rules.lent_temp_escapes("@geti()")),
+    "scalar_builtin_let": ("let p = ^@sizeof(R)\nif *p != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "unwrap_scalar_let": ("let p = ^@geto().unwrap()\nif *p != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    # A receiver bound by a `match`, which ritz1's Sema can't type.
+    "unwrap_scalar_match_let": ("let o = match geto()\n    Some(n) => Some(n)\n    None => None\n"
+                                "let p = ^@o.unwrap()\nif *p != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "unwrap_scalar_wrong_width": ("let o: Option<u8> = Some(7)\nif at(^@o.unwrap()) != 7\n    return 1",
+                                  ref_rules.REF_TO_OTHER_TYPE),
+    # A fn value's result, which Sema types by the value's signature.
+    "fn_value_scalar_let": ("let f: fn() -> i32 = geti\nlet p = ^@f()\nif *p != 7\n    return 1",
+                            ref_rules.ADDR_OF_TEMP),
+    "fn_value_struct_let": ("let f: fn() -> R = mk\nlet p = ^@f()\nif p.x != 1\n    return 1",
+                            ref_rules.ADDR_OF_TEMP),
 }
 
 
@@ -275,6 +306,9 @@ RUNS = {
     "arg_method_temp": "var k: R\nk.x = 4\nif look(@k.me()) != 5\n    return 1",
     "arg_of_method": "var s = Sink { k: 100 }\nif s.see(@mk()) != 101\n    return 1",
     "arg_with_others": "if two(@mk(), 3) != 33\n    return 1",
+    "arg_scalar": "if at(@geti()) != 7\n    return 1",
+    "arg_scalar_mut_raw": "if raw(@&geti()) != 7\n    return 1",
+    "unwrap_arg_scalar": "if at(@geto().unwrap()) != 7\n    return 1",
     "arg_nested": "if two(@mk(), look(@mk())) != 31\n    return 1",
     "arg_in_let": "let v = look(@mk()) + at(@mk().n[0])\nif v != 11\n    return 1",
     # An array result is lent the same way.
@@ -314,6 +348,7 @@ TRY_REFUSED = {
     "try_addr_let": ("let p: @R = ^@mkr()?\nif p.x != 1\n    return Ok(1)", ref_rules.ADDR_OF_TEMP),
     "try_addr_elem_let": ("let p: *i32 = ^@mkr()?.n[1]\nif *p != 20\n    return Ok(1)",
                           ref_rules.ADDR_OF_TEMP),
+    "try_scalar_let": ("let p = ^@getr()?\nif *p != 7\n    return Ok(1)", ref_rules.ADDR_OF_TEMP),
     "try_store_field": ("^mkr()?.x = 1", ref_rules.STORE_INTO_TEMP),
 }
 
@@ -341,6 +376,7 @@ def test_at_of_a_value_with_no_place_is_refused(compile_with, name, compiler):
 
 TRY_RUNS = {
     "try_arg_whole": "if look(@mkr()?) != 1\n    return Ok(1)",
+    "try_arg_scalar": "if at(@getr()?) != 7\n    return Ok(1)",
     "try_arg_mut": "if poke(@&mkr()?) != 6\n    return Ok(1)",
     "try_arg_field": "if at(@mkr()?.x) != 1\n    return Ok(1)",
     "try_arg_elem": "if at(@mkr()?.n[1]) != 20\n    return Ok(1)",
