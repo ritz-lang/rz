@@ -150,7 +150,7 @@ as build output (`docs/IMAGE_SIZE.md`, What the image may hold), then writes
 
 | File | What it is |
 |---|---|
-| `indium-<ver>-x86_64.img` | the boot disk: GPT + FAT32 ESP holding `EFI/BOOT/BOOTX64.EFI`, `harland/kernel.elf`, `harland/initramfs.tar` and `harland/cmdline` (`quiet -- mode=prism-v2`), nothing else |
+| `indium-<ver>-x86_64.img` | the boot disk: GPT + FAT32 ESP holding `EFI/BOOT/BOOTX64.EFI`, `harland/kernel.elf`, `harland/initramfs.tar` and `harland/cmdline` (`quiet first-boot -- mode=prism-v2`), nothing else |
 | `indium-<ver>-x86_64.img.zst` | the same, zstd level 19 |
 | `BOOTX64.EFI`, `kernel.elf`, `initramfs.tar` | the boot files, loose |
 | `manifest.json` | version, commit, compiler and its sha256, toolchain key, the ritz1 release cut from the commit (if any), the command line, every file's sha256 and size, each initramfs layer's size and sha256, and the image plan |

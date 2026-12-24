@@ -162,7 +162,10 @@ AREAS = {
     # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE;
     # BlockHeaderRead (0xB12): a header region out, gated on READ.
     "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler",
-                 "sys_block_header_read_handler"],
+                 "sys_block_header_read_handler",
+                 # First-boot setup (0xB15-0xB17), gated on WRITE.
+                 "sys_block_header_write_handler", "sys_block_setup_finish_handler",
+                 "sys_setup_answers_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
     # ProcessAncestry (0x20F): a pid's parents within the caller's session;
@@ -373,8 +376,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 137 with
     # Fcntl (0x121, an open file's status flags); 138 with WriteNow (0x122,
     # a write that never waits for room); 139 with ReadNow (0x123, a read
-    # that never waits for input).
-    assert len(regs) == 139, regs
+    # that never waits for input); 142 with BlockHeaderWrite,
+    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup).
+    assert len(regs) == 142, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

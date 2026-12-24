@@ -370,6 +370,10 @@ System (group 11), 19 calls:
 | BootProgress | — | 17 | 0xB11 |
 | BlockHeaderRead | — | 18 | 0xB12 |
 | TraceRead | — | 19 | 0xB13 |
+| HomeKeyLoad | — | 20 | 0xB14 |
+| BlockHeaderWrite | — | 21 | 0xB15 |
+| BlockSetupFinish | — | 22 | 0xB16 |
+| SetupAnswers | — | 23 | 0xB17 |
 
 Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.

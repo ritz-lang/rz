@@ -51,6 +51,7 @@ LOCAL_MODULES = {
     "test_ritz1_kind_match",  # tools/, its kind-ladder scanner
     "lx_gate",  # projects/harland/tools/lx_gate.py, the lx suites' boot keys
     "fde_session",  # projects/indium/tools/fde_session.py, the encrypted boot's driver
+    "imds_fixture",  # projects/indium/tools/imds_fixture.py, the EC2 metadata of the setup boots
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema
     "packages",  # projects/ritz/packages.py, rz pack / install
     "package_link",  # projects/ritz/package_link.py, the link swap

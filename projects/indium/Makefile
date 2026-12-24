@@ -88,8 +88,9 @@ endif
 CMDLINE_unlock ?= -- mode=unlock
 # The release disk's boot line: the split Prism session with its greeter and
 # logins, which the v1 acceptance walkthrough boots. EC2's serial shell is a
-# line the AMI step writes, not another image.
-CMDLINE_release ?= quiet -- mode=prism-v2
+# line the AMI step writes, not another image. first-boot is the kernel's
+# word: a blank data disk waits for setup (docs/FIRST_BOOT.md).
+CMDLINE_release ?= quiet first-boot -- mode=prism-v2
 
 # The dev-box layer: what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -420,7 +421,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -486,8 +487,9 @@ EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 # The EC2 disk's command line is `make shell`'s, CMDLINE_shell, with the
 # boot word sshd=on: init boots the instance to an rzsh prompt on the serial
 # console instead of running its test suite and powering off, and starts
-# /bin/sshd beside it (projects/ssh/etc/sshd.toml).
-CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on
+# /bin/sshd beside it (projects/ssh/etc/sshd.toml). setup=ec2 makes the
+# instance's account from its metadata, once (docs/FIRST_BOOT.md, "EC2").
+CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on setup=ec2
 #
 # tools/mkec2disk.py builds the disk without root: no sudo, losetup, sgdisk
 # or mkfs.vfat, none of which a task room has.
@@ -1018,6 +1020,11 @@ fde-shell: $(FDE_BOOT) $(FDE_VOLUME) $(LIBSLIRP_SO)
 fde-boot-test:
 	bash ./tools/test_fde_boot.sh
 
+# First-boot setup from an answer file, by a person and on EC2, each on a
+# blank disk and booted again (tools/test_setup_boot.sh).
+setup-boot-test:
+	bash ./tools/test_setup_boot.sh
+
 # The FDE machine's argv, one word per line, silent, for a script's
 # `mapfile -t qemu < <(make -s -C projects/indium print-fde-qemu ...)`.
 print-fde-qemu:
@@ -1139,6 +1146,7 @@ help:
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
 	@echo "  fde-shell   - Boot the encrypted volume (FDE_VOLUME, default build/fde/storage.raw) to the unlock prompt: serial on this terminal, a window to type the passphrase; QMP socket FDE_QMP"
 	@echo "  fde-boot-test - Boot the known-key encrypted volume headless with the right passphrase and with three wrong ones, then a plain disk"
+	@echo "  setup-boot-test - Boot a blank disk through first-boot setup: an answer file, a person, EC2 metadata"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"

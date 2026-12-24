@@ -81,6 +81,10 @@ login, and needs an administrator's password. In a store with no
 administrator nobody could give one, so there `grant` asks for none: whoever
 holds the file decides. authd takes no such request over its channel.
 
+`Authd.add_keyed_user` adds an account whose password nobody is given, for a
+machine reached by ssh key alone: Indium's first-boot setup on EC2 makes
+`indium` with it (`projects/indium/docs/FIRST_BOOT.md`).
+
 `--phrase` chooses the personal phrase up front, for an image whose first
 login is scripted.
 

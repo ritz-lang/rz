@@ -812,10 +812,11 @@ After the moves `projects/indium` holds its init, the image definition,
 `tools/`, `docs/`, `iac/` and its tests.
 
 What `projects/indium/src` holds, and why (the move is done:
-`projects/indium/ritz.toml` declares one binary, `init`):
+`projects/indium/ritz.toml` declares `init` and `indium-setup`):
 
 | File | Why it is init's |
 |---|---|
+| `indium_setup.ritz`, `setup_*.ritz`, `init_setup.ritz` | first-boot setup and init's call to it (`docs/FIRST_BOOT.md`) |
 | `init.ritz` | PID 1: reads its mode and runs the Tier-1 suite when there is none |
 | `boot_mode.ritz` | the mode, read from the command line's words after `--` (section 7.4); `test/test_boot_mode.ritz` is its host test |
 | `init_modes.ritz`, `init_split.ritz`, `init_login.ritz` | what each mode starts: rzsh, the Prism sessions, prismd, svcd, the console login |
@@ -1054,6 +1055,7 @@ Kernel words (before `--`):
 | `log-input` | a word only, for tests: the kernel logs the first 64 records of its virtio input devices, key codes included, so what is typed at a passphrase or login prompt is on COM1 |
 | `scrub-pass=SECONDS` | how long a background scrub of the storage pool takes to read all of it, from 1 to 31536000; default a day (harland `docs/PERSISTENT_TREE.md` §7) |
 | `vm-test` | a word only, no marker file: `boot-test`'s vm self-tests and no other, the lx boot suite's (`harland/tools/suite_machine.sh`) |
+| `first-boot` | a word only, no marker file: a blank storage disk is not formatted but held for setup (`docs/FIRST_BOOT.md`); the release's line has it |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
 A word the kernel does not know is logged, and fails a `boot-test` boot
@@ -1072,6 +1074,7 @@ Init arguments (after `--`), read by indium's `init`:
 | `mode=unlock` | the same as `mode=prism-v2`; the word the FDE image boots (`make unlock-image`) |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `skip=N`, `only=NAME` | of a `mode=test` boot's tests, counted in order across its suites, run none of the first N, or only those named NAME: `harland/tools/boot_suite.py`'s resume after a crash and rerun alone |
+| `setup=ec2` | on a machine with no account, make the one its EC2 instance metadata names (`docs/FIRST_BOOT.md`, "EC2") |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 | `mode=prismd` | `/bin/prismd` with `/bin/prism_client` as its one client, granted the display endpoint on stdin; power off when the client exits (the prism boot test's prismd stage) |
 | `client=PATH [ARG...]` | the same, with `PATH` and the remaining arguments as the client (the vidz boot test: `client=/bin/vidz /test/vidz/clip.avi`) |

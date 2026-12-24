@@ -1,0 +1,182 @@
+# Harland - the disk of a first-boot setup (fs/storage_setup.ritz): what is
+# held for it, what an interruption leaves, and what a finish leaves.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import cryptosec.fde_header { HEADER_MAX_BYTES }
+import goliath.block_store { BlockDevice }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
+import fs.storage_setup {
+    SETUP_MARKER_LBA, SetupIoError, SetupRegion, setup_begin, setup_finish, setup_holds,
+    setup_write_header
+}
+
+const SECTOR: i64 = 512
+const REGION_SECTORS: u64 = 128
+const LABEL_SECTORS: u64 = 512
+# Room for a whole pool chunk and its labels between the two regions.
+const DISK_SECTORS: u64 = 41216
+const FDE_MAGIC: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0x45, 0x30, 0x30, 0x31]
+
+# A RAM disk that refuses every write once `writes_left` have landed, as one
+# whose machine lost power does.
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+    writes_left: i64
+
+fn sectors_of(d: @RamDisk, lba: u64, count: u32) -> [u8]
+    let at: i64 = lba as i64 * SECTOR
+    d.data[at..at + count as i64 * SECTOR]
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: @RamDisk = dev as @RamDisk
+    if lba + count as u64 > d.sectors
+        return -5
+    let from: [u8] = sectors_of(d, lba, count)
+    for i in 0..from.len
+        *(buf + i) = from[i]
+    0
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: @&RamDisk = dev as @&RamDisk
+    if lba + count as u64 > d.sectors or d.writes_left == 0
+        return -5
+    d.writes_left -= 1
+    let onto: [u8] = sectors_of(d, lba, count)
+    for i in 0..onto.len
+        onto[i] = *(buf + i)
+    0
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn ram_disk(sectors: u64) -> RamDisk
+    let data: Vec<u8> = vec_zeroed<u8>(sectors as i64 * SECTOR)
+    RamDisk { data: data, sectors: sectors, writes_left: 1000000 }
+
+fn device(d: @&RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: d as *u8, sectors: d.sectors, read: ram_read, write: ram_write, flush: ram_flush
+    }
+
+fn poke(d: @&RamDisk, lba: u64)
+    d.data[lba as i64 * SECTOR] = 0x5A
+
+[[test]]
+fn test_setup_holds_a_blank_disk_only_when_asked() -> i32
+    var d = ram_disk(DISK_SECTORS)
+    let dev: BlockDevice = device(@&d)
+    assert setup_holds(@dev, true), "blank and asked"
+    assert not setup_holds(@dev, false), "blank and not asked"
+    0
+
+[[test]]
+fn test_setup_never_holds_a_disk_with_data() -> i32
+    let label: i64 = match label_byte(pool_cover_bytes(DISK_SECTORS as i64 * SECTOR), 1)
+        Some(at) => at / SECTOR
+        None => 0
+    assert label > 0, "a second label"
+    let written: [4]u64 = [0, 63, label as u64, label as u64 + LABEL_SECTORS - 1]
+    for lba in written
+        var d = ram_disk(DISK_SECTORS)
+        poke(@&d, lba)
+        let dev: BlockDevice = device(@&d)
+        assert not setup_holds(@dev, true), "data where a pool or an image starts"
+    0
+
+[[test]]
+fn test_setup_never_holds_a_disk_too_small_to_encrypt() -> i32
+    var d = ram_disk(REGION_SECTORS * 2)
+    let dev: BlockDevice = device(@&d)
+    assert not setup_holds(@dev, true)
+    match setup_begin(@dev)
+        Ok(_) => return 1
+        Err(e) =>
+            match e
+                TooSmall(n) => return if n == REGION_SECTORS * 2 then 0 else 2
+                BadLength | Io | Flush => return 3
+
+# An encrypted volume a finished setup made is never held, asked or not.
+[[test]]
+fn test_setup_a_finished_volume_is_not_held() -> i32
+    var d = ram_disk(DISK_SECTORS)
+    let dev: BlockDevice = device(@&d)
+    assert setup_begin(@dev).is_ok()
+    assert setup_write_header(@dev, SetupRegion.Last, @FDE_MAGIC).is_ok()
+    assert setup_write_header(@dev, SetupRegion.First, @FDE_MAGIC).is_ok()
+    assert setup_holds(@dev, false), "headers written, not finished"
+    assert setup_finish(@dev).is_ok()
+    assert not setup_holds(@dev, false) and not setup_holds(@dev, true), "finished"
+    assert d.data[0] == FDE_MAGIC[0], "the primary header stays"
+    assert d.data[(DISK_SECTORS - REGION_SECTORS) as i64 * SECTOR] == FDE_MAGIC[0], "and the backup"
+    0
+
+# Power lost after any number of writes: the disk is held on the next boot,
+# or nothing was written at all.
+[[test]]
+fn test_setup_interrupted_at_any_write_is_held_again() -> i32
+    for landed in 0..100
+        var d = ram_disk(DISK_SECTORS)
+        d.writes_left = landed
+        let dev: BlockDevice = device(@&d)
+        let begun: bool = setup_begin(@dev).is_ok()
+        let _ = setup_write_header(@dev, SetupRegion.Last, @FDE_MAGIC)
+        let _ = setup_write_header(@dev, SetupRegion.First, @FDE_MAGIC)
+        assert setup_holds(@dev, landed == 0), "held again"
+        if landed == 0
+            assert not begun, "the marker itself did not land"
+    0
+
+# A second try starts over: the first's headers and what its key wrote where
+# a pool is looked for are gone, and only those.
+[[test]]
+fn test_setup_begin_makes_the_disk_blank_again() -> i32
+    var d = ram_disk(DISK_SECTORS)
+    let payload: i64 = (DISK_SECTORS - REGION_SECTORS * 2) as i64 * SECTOR
+    let label: i64 = match label_byte(pool_cover_bytes(payload), 3)
+        Some(at) => at / SECTOR
+        None => 0
+    let last_label: u64 = REGION_SECTORS + label as u64
+    let stale: [6]u64 = [
+        REGION_SECTORS, REGION_SECTORS + 63, last_label, last_label + 8,
+        last_label + LABEL_SECTORS - 1, DISK_SECTORS - REGION_SECTORS,
+    ]
+    for lba in stale
+        poke(@&d, lba)
+    poke(@&d, REGION_SECTORS + 5000)
+    let dev: BlockDevice = device(@&d)
+    assert setup_begin(@dev).is_ok()
+    for lba in stale
+        assert d.data[lba as i64 * SECTOR] == 0, "a stale sector is zeroed"
+    assert d.data[(REGION_SECTORS + 5000) as i64 * SECTOR] == 0x5A, "the rest is not touched"
+    0
+
+[[test]]
+fn test_setup_header_writes_stay_inside_a_header() -> i32
+    var d = ram_disk(DISK_SECTORS)
+    let dev: BlockDevice = device(@&d)
+    var long: [HEADER_MAX_BYTES + 1]u8 = [1; HEADER_MAX_BYTES + 1]
+    let bytes: [u8] = @long
+    assert setup_write_header(@dev, SetupRegion.First, bytes).is_err(), "past a header"
+    assert setup_write_header(@dev, SetupRegion.First, bytes.to(0)).is_err(), "nothing"
+    assert setup_write_header(@dev, SetupRegion.First, bytes.to(HEADER_MAX_BYTES)).is_ok()
+    assert d.data[HEADER_MAX_BYTES - 1] == 1 and d.data[HEADER_MAX_BYTES] == 0
+    assert d.data[SETUP_MARKER_LBA as i64 * SECTOR] == 0, "the marker is out of reach"
+    0
+
+# Someone's data that happens to hold the marker's text is not a setup.
+[[test]]
+fn test_setup_marker_alone_does_not_claim_a_foreign_disk() -> i32
+    var d = ram_disk(DISK_SECTORS)
+    let dev: BlockDevice = device(@&d)
+    assert setup_begin(@dev).is_ok()
+    poke(@&d, 0)
+    assert not setup_holds(@dev, true), "the disk starts with other data"
+    d.data[0] = 0
+    d.data[SETUP_MARKER_LBA as i64 * SECTOR + 100] = 1
+    assert not setup_holds(@dev, false), "the marker's sector holds more"
+    0

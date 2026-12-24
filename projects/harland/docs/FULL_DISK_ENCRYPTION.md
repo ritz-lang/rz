@@ -311,7 +311,8 @@ Indium runs this stage before every disk-backed mode (`mode=shell`,
 `/sys/storage/state`. On `locked` it seeds `/bin/fde_unlock` with narrowed
 DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them when it
 exits, checks that the state now reads `mounted` or `read-only`, and only then starts the
-mode. `none`, `plain`, `mounted`, `read-only` and `unusable` start the mode with no
+mode. `setup`, a disk setup did not finish, halts. `none`, `plain`, `mounted`,
+`read-only` and `unusable` start the mode with no
 stage: `unusable` is reported only after the mount ran and refused the
 device, never for a locked volume, and the mode runs without persistent
 storage. A state init cannot read halts with a line naming it, since an
@@ -324,6 +325,27 @@ installed. The kernel logs no key typed at the prompt; only the `log-input`
 boot word, which tests use, makes it. `make -C projects/indium
 fde-boot-test` boots all of this in QEMU
 ([`FDE_IMAGE.md`](../../indium/docs/FDE_IMAGE.md), "The boot gate").
+
+### First-boot setup
+
+With the kernel word `first-boot`, a blank storage disk is not formatted: it
+is held, `/sys/storage/state` reads `setup`, and Indium's `/bin/indium-setup`
+encrypts it with a passphrase the person chooses
+([`FIRST_BOOT.md`](../../indium/docs/FIRST_BOOT.md)). Three calls, all for a
+BLOCK capability with WRITE, serve it:
+
+- `BlockHeaderWrite(region, buf, len)` (`0xB15`) writes a header region of a
+  held disk and flushes it. The first one of a boot marks the disk
+  (`RZSETUP1` at LBA 127, `fs/storage_setup.ritz`) and zeroes what an earlier
+  attempt left: both headers and the pool's labels, whole. On any other disk it is
+  refused, so no program can overwrite the header of a volume in use.
+- `BlockSetupFinish()` (`0xB16`) removes the mark: the volume is an ordinary
+  encrypted one from then on.
+- `SetupAnswers(buf, len)` (`0xB17`) gives the boot volume's answer file
+  once, and wipes the kernel's copy.
+
+A marked disk is held at every boot, whatever the command line, so a setup
+that lost power starts over and never leaves a half-made volume in use.
 
 The alternative is a prompt in the UEFI loader with the derived key
 handed through the boot ABI. It keeps the kernel's boot order unchanged,

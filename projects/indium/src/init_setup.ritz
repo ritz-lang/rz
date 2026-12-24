@@ -1,0 +1,87 @@
+# First-boot setup, from init's side (docs/FIRST_BOOT.md): decide what this
+# boot sets up (src/setup_plan.ritz) and run /bin/indium-setup for it, before
+# sshd and before any session.
+
+import ritzlib.block { setup_answers }
+import ritzlib.cap {
+    CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_RIGHT_SEED,
+    CAP_RIGHT_WRITE,
+}
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists }
+import ritzlib.harland.abi { SETUP_ANSWERS_MAX }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import boot_mode { BootMode, wants_cloud_setup, wants_first_boot }
+import init_caps {
+    INIT_BLOCK_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE
+}
+import init_unlock { Lent, read_volume_state }
+import lib.store { StoreDirs }
+import setup_plan { SetupPlan, SetupWords, setup_plan }
+
+const SETUP_PROGRAM: StrView = "/bin/indium-setup"
+const DISPLAY_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_SEED
+const INPUT_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_SEED
+const BLOCK_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_SEED
+const FILE_RIGHTS: u32 = (CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE
+    | CAP_RIGHT_LIST | CAP_RIGHT_SEED)
+
+# Set the machine up when this is its first boot and `mode` goes on to a
+# session. False when the boot must stop: a disk is held for a setup that
+# did not finish, and the next boot starts it over. An answer file this boot
+# does not ask for is forgotten, whatever the mode.
+pub fn first_boot_setup(mode: @BootMode, cmdline: StrView) -> bool
+    let plan: SetupPlan = if mode.has_sessions() then plan_now(cmdline) else SetupPlan.Nothing
+    if not plan.asks()
+        forget_answers()
+    let word: StrView = match plan.word()
+        Some(w) => w
+        None => return true
+    print("[init] first boot: {SETUP_PROGRAM} {word}\n")
+    match run_setup(word)
+        Ok(code) =>
+            if code == 0
+                return true
+            print("[init] {SETUP_PROGRAM} exited {code}; the next boot starts the setup over\n")
+        Err(e) => print("[init] {SETUP_PROGRAM} did not run (errno {e.code()})\n")
+    # Without an account a disk in use still boots, as it did before.
+    not plan.encrypts()
+
+fn plan_now(cmdline: StrView) -> SetupPlan
+    match read_volume_state()
+        Some(state) => setup_plan(state, words_of(cmdline), StoreDirs.system().hold_a_store())
+        None => SetupPlan.Nothing
+
+fn words_of(cmdline: StrView) -> SetupWords
+    SetupWords { first_boot: wants_first_boot(cmdline), cloud: wants_cloud_setup(cmdline) }
+
+# An answer file no setup asked for: take it from the kernel and wipe it.
+fn forget_answers()
+    var page: [SETUP_ANSWERS_MAX]u8
+    let text: [u8] = @page
+    match setup_answers(text)
+        Ok(n) =>
+            if n > 0
+                print("[init] nothing to ask: the boot volume's answer file is dropped unread\n")
+        Err(_) => pass      # an older kernel has none to give
+    text.secure_zero()
+
+# DISPLAY, INPUT, BLOCK and NAMESPACE are the setup program's only
+# capabilities, revoked when it exits.
+fn run_setup(word: StrView) -> Result<i32, Errno>
+    let display: Lent = Lent.of(INIT_DISPLAY_HANDLE, DISPLAY_RIGHTS)?
+    let input: Lent = Lent.of(INIT_INPUT_HANDLE, INPUT_RIGHTS)?
+    let block: Lent = Lent.of(INIT_BLOCK_HANDLE, BLOCK_RIGHTS)?
+    let namespace: Lent = Lent.of(INIT_NAMESPACE_HANDLE, FILE_RIGHTS)?
+    let args: [2]StrView = [SETUP_PROGRAM, word]
+    var cmd: Command = command(SETUP_PROGRAM, @args)
+    cmd.exact_caps()
+    cmd.seed_cap(@display.handle)?
+    cmd.seed_cap(@input.handle)?
+    cmd.seed_cap(@block.handle)?
+    cmd.seed_cap(@namespace.handle)?
+    var child: Child = cmd.spawn()?
+    child.wait()

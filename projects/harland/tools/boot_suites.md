@@ -62,6 +62,7 @@ In the gate:
 | `test_desktop_storage_boot.sh` | a blank disk's first boot, then the disk grown |
 | `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
 | `test_root_pool_boot.sh` | the root pool's own disk, and a boot without it |
+| `test_setup_boot.sh` | a blank disk's first boot, killed and restarted, then booted again |
 | `test_g2_powercut_boot.sh` | QEMU is killed at random instants, and its disk checked between boots |
 | `test_desktop_bridge_boot.sh` | a bridged LAN and its DHCP server |
 | `test_dev_services_boot.sh` | the developer image, once in each mode |
