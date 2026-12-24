@@ -66,7 +66,11 @@ vouches that the subsystems you changed pass **in full** on that commit.
    restart it, and don't edit the tree under it. Stopping a run leaves its
    builds running; `run` refuses to start in that tree until they exit, so
    don't rebase or re-run under them: wait, or kill the PIDs `fuser -v` on
-   the lock names. Failures in packages outside
+   the lock names. **Cut off mid-run** (the 2-hour limit, a restart)? Once
+   they exit, start it again as `run --resume`, with the same range and
+   `+<target>`s: it runs only what has no `EXIT=0` for this commit and plan,
+   and prints one quote for all of it. Never assemble a quote by hand.
+   Failures in packages outside
    `projects/ritz`: compare against `origin/main` before calling them
    pre-existing.
 

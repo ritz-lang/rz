@@ -11,12 +11,15 @@
 #                                       line: `<target>\t<command>`; each
 #                                       +<target> is an extra the room adds
 #                                       (ROOM.md step 6), after the plan's
-#   smoke-plan.sh run [<rev-range>] [+<target>...]
+#   smoke-plan.sh run [--resume] [<rev-range>] [+<target>...]
 #                                       run them, every one in full (not a
 #                                       fail-fast subset: one ran 59 files
 #                                       of ~24k tests and cost two trains),
 #                                       then print the REAP quote as the
-#                                       last line; exits 0 only if all pass
+#                                       last line; exits 0 only if all pass.
+#                                       --resume: only those without an
+#                                       EXIT=0 from an earlier run of this
+#                                       commit and plan; one quote for all
 #   smoke-plan.sh check <sha> <quote>   rz's REAP check (trains.md
 #                                       step 2): 0 if <quote> covers <sha>
 #
@@ -182,6 +185,12 @@
 # rounded, at least 1) work at once on a host, whatever tree they are in; the
 # rest wait before their first target, saying so once a minute.  Train gates
 # have their own (run-gate.sh, RZ_GATE_SLOTS).
+#
+# Resuming: `run` records each target that passes in the worktree's git dir
+# (smoke-plan.passed), under the full SHA and the target list, extras included.
+# `run --resume` with another SHA or list ignores the record and runs
+# everything; `run` without --resume starts it afresh.  A target that passes
+# after ritz1-bootstrap failed is not recorded: it ran on old binaries.
 #
 # Env (tests): RZ_SMOKE_RUNNER, a program run as `<runner> <target>
 # <command>` instead of `bash -c <command>`; RZ_SMOKE_SLOT_DIR, where the slot
@@ -527,8 +536,14 @@ take_slot() {
     done
 }
 
+# cmd_run [--resume] [<rev-range>] [+<target>...]
 cmd_run() {
-    local head t rc=0 r names=() failed=() lock slots
+    local head t rc=0 r names=() failed=() lock slots a args=() resume="" record key stale=""
+    local -A passed=()
+    for a in "$@"; do
+        if [[ "$a" == --resume ]]; then resume=1; else args+=("$a"); fi
+    done
+    set -- "${args[@]}"
     require_clean
     slots="$(smoke_slots)" || exit 2
     # One run per tree. The lock is fd 9, which every target inherits, so it
@@ -549,9 +564,20 @@ cmd_run() {
     r="$(all_targets "$@")" || exit 2
     mapfile -t names <<<"$r"
     echo "smoke-plan: ${head:0:12}: ${names[*]}" >&2
+    # The record: the key, then a line per target that passed.
+    record="${lock%.lock}.passed"; key="$head ${names[*]}"
+    if [[ -n "$resume" && -f "$record" && "$(head -n 1 "$record")" == "$key" ]]; then
+        while IFS= read -r t; do passed[$t]=1; done < <(tail -n +2 "$record")
+    else
+        [[ -z "$resume" ]] || echo "smoke-plan: no record of this commit and plan: running every target" >&2
+        echo "$key" > "$record" || die "can't write $record"
+    fi
     # Targets run without fd 8: a process one of them leaks must not hold a
     # slot the whole host needs (fd 9 still marks the tree as busy).
     for t in "${names[@]}"; do
+        if [[ -n "${passed[$t]:-}" ]]; then
+            echo "=== [$t] EXIT=0 (earlier run)" >&2; continue
+        fi
         echo "=== [$t] $(cmd_of "$t")" >&2
         if [[ -n "${RZ_SMOKE_RUNNER:-}" ]]; then
             (cd "$ROOT" && "$RZ_SMOKE_RUNNER" "$t" "$(cmd_of "$t")") 8>&-; r=$?
@@ -559,7 +585,12 @@ cmd_run() {
             (cd "$ROOT" && bash -c "$(cmd_of "$t")") 8>&-; r=$?
         fi
         echo "=== [$t] EXIT=$r" >&2
-        if [[ $r -ne 0 ]]; then failed+=("$t"); [[ $rc -ne 0 ]] || rc=$r; fi
+        if [[ $r -ne 0 ]]; then
+            failed+=("$t"); [[ $r -le $rc ]] || rc=$r
+            [[ "$t" != ritz1-bootstrap ]] || stale=1
+        elif [[ -z "$stale" && "$(git -C "$ROOT" rev-parse HEAD)" == "$head" ]]; then
+            echo "$t" >> "$record"
+        fi
     done
     [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$head" ]] || { rc=99; echo "HEAD moved during the run" >&2; }
     [[ ${#failed[@]} -eq 0 ]] || echo "FAILED: ${failed[*]}" >&2
@@ -636,5 +667,5 @@ case "${1:-}" in
     plan)  shift; cmd_plan "$@" ;;
     run)   shift; cmd_run "$@" ;;
     check) shift; cmd_check "$@" ;;
-    *)     die "usage: $0 plan|run [<rev-range>] | check <sha> <quote>" ;;
+    *)     die "usage: $0 plan|run [--resume] [<rev-range>] [+<target>...] | check <sha> <quote>" ;;
 esac

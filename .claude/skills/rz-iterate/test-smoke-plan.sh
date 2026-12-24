@@ -574,6 +574,76 @@ for v in 0 two; do
 done
 unset RZ_SMOKE_RUNNER RZ_SMOKE_POLL RZ_TEST_GO
 
+# 3c. run --resume: a run cut off mid-way is finished, not repeated.
+cat > "$T/cutoff" <<'EOS'
+#!/usr/bin/env bash
+echo "$1" >> "$RZ_TEST_RAN"
+[[ "$1" != "${RZ_TEST_HOLD:-}" ]] || until [[ -e "$RZ_TEST_GO" ]]; do sleep 0.1; done
+[[ "$1" != "${RZ_TEST_MOVE:-}" ]] || git commit -q --allow-empty -m moved
+[[ " ${RZ_TEST_FAIL:-} " != *" $1 "* ]] || exit 1
+EOS
+chmod +x "$T/cutoff"
+export RZ_SMOKE_RUNNER="$T/cutoff" RZ_TEST_GO="$T/go"
+plan="smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire"
+ran() { paste -sd' ' "$T/ran"; }
+# cut_off <target> [<run arg>...]: a run killed while <target> runs.
+cut_off() {
+    local hold="$1" pid; shift
+    : > "$T/ran"; rm -f "$T/go"
+    RZ_TEST_HOLD="$hold" bash "$SP" run "$@" >/dev/null 2>&1 & pid=$!
+    until_true 'grep -qx "$hold" "$T/ran"' || bad "the run to cut off reaches $hold"
+    kill -9 "$pid"; wait "$pid" 2>/dev/null
+    touch "$T/go"
+    until_true 'flock -n "$R/.git/smoke-plan.lock" true' || bad "the cut-off run's target exits"
+}
+# resume [<run arg>...]: sets out, rc and $T/ran.
+resume() { : > "$T/ran"; out="$(bash "$SP" run --resume "$@" 2>"$T/err")"; rc=$?; }
+
+cut_off unit; resume
+eq "$rc" 0 "a cut-off run resumes, and passes"
+eq "$(ran)" "unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire" "it runs the target cut off and the rest, not those that passed"
+eq "$(tail -1 <<<"$out")" "smoke $h12 [$plan] EXIT=0" "its quote names every target, once"
+bash "$SP" check "$(git rev-parse HEAD)" "$(tail -1 <<<"$out")" >/dev/null; eq "$?" 0 "and passes check"
+has "$(cat "$T/err")" "^=== \[tools-unit\] EXIT=0 \(earlier run\)$" "the log says which results are an earlier run's"
+cut_off unit; cut_off matrix --resume; resume
+eq "$(ran)" "matrix build-all-ritz1 parity:angelo parity:rz parity:spire" "a resumed run that is cut off resumes too"
+
+: > "$T/ran"; bash "$SP" run >/dev/null 2>&1
+eq "$(ran)" "$plan" "run without --resume runs every target"
+RZ_TEST_FAIL="matrix" bash "$SP" run >/dev/null 2>&1
+RZ_TEST_FAIL="matrix" resume
+eq "$(ran) $rc" "matrix 1" "a target that failed runs again, and still fails the run"
+eq "$(tail -1 <<<"$out")" "smoke $h12 [$plan] EXIT=1" "and its quote"
+resume; eq "$(ran) $rc" "matrix 0" "until it passes"
+
+# Whatever ran on a failed bootstrap's binaries ran on stale ones.
+RZ_TEST_FAIL="ritz1-bootstrap" bash "$SP" run >/dev/null 2>&1; resume
+eq "$(ran)" "${plan#smoke suite-count }" "a bootstrap that runs again takes every later target with it"
+RZ_TEST_FAIL="ritz1-bootstrap" bash "$SP" run >/dev/null 2>&1; cut_off tools-unit --resume; resume
+eq "$(ran)" "${plan#smoke suite-count ritz1-bootstrap }" "even when that resumed run is cut off in turn"
+
+cut_off unit; resume +ritzlib-ritz1
+eq "$(ran)" "$plan ritzlib-ritz1" "another plan ignores the record"
+cut_off unit +ritzlib-ritz1; resume +ritzlib-ritz1
+eq "$(ran)" "unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire ritzlib-ritz1" "the same extras resume"
+
+cut_off unit; git commit -q --amend -m "same tree, new commit"; resume
+eq "$(ran)" "$plan" "a new commit ignores the record"
+has "$(tail -1 <<<"$out")" "^smoke $(git rev-parse --short=12 HEAD) .* EXIT=0$" "and is the one quoted"
+git reset -q --hard "$h12"
+
+# What finishes after HEAD moved did not run on the recorded commit.
+RZ_TEST_MOVE="unit" bash "$SP" run >/dev/null 2>&1; git reset -q --hard "$h12"; resume
+eq "$(ran)" "unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire" "targets that ended on another HEAD run again"
+
+cat > "$T/codes" <<'EOS'
+#!/usr/bin/env bash
+case "$1" in smoke) exit 2 ;; unit) exit 7 ;; matrix) exit 3 ;; esac
+EOS
+chmod +x "$T/codes"
+RZ_SMOKE_RUNNER="$T/codes" bash "$SP" run >/dev/null 2>&1; eq "$?" 7 "the exit code is the highest of the targets'"
+unset RZ_SMOKE_RUNNER RZ_TEST_GO
+
 # 4. check: rz's REAP check of the quote.
 full="$(git rev-parse HEAD)"
 q="smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=0"
