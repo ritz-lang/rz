@@ -17,7 +17,8 @@
 #   .claude/room-account.sh --verify <room>     the drop-in is what --install writes
 #   .claude/room-account.sh --remove <room>     drop it (teardown)
 #
-#   <room> is `ritz-task-<id>` or a bare <id>; <id> % N picks the account.
+#   <room> is `ritz-task-<id>` or a bare <id>, where <id> % N picks the
+#   account, or `ritz-survey-<slug>`, which gets the first.
 #
 # Env overrides (tests): RZ_HOST_ENV           (default ~/.config/rz/host.env)
 #                        RZ_SYSTEMD_USER_DIR   (default ~/.config/systemd/user)
@@ -32,7 +33,8 @@
 #   RZ_ROOM_ACCOUNTS=<acct0> <acct1> ...
 #
 # Room <id> runs on account <id> % N: with two accounts, even tickets get the
-# first and odd tickets the second (Aaron, 2026-11-25).  Each <acct> is
+# first and odd tickets the second (Aaron, 2026-11-25).  A survey room has no
+# ticket and gets the first.  Each <acct> is
 #   default        ~/.claude: CLAUDE_CONFIG_DIR unset
 #   /a/config/dir  that dir's stored login: CLAUDE_CONFIG_DIR=/a/config/dir
 #   /an/env/file   a host-local file of CLAUDE_CODE_OAUTH_TOKEN= and/or
@@ -104,15 +106,18 @@ case "${1:-}" in
     --remove) MODE=remove; shift ;;
 esac
 if [[ $# -ne 1 || "$1" == -* ]]; then
-    echo "usage: $0 [--describe|--env-lines|--config-dir|--install|--verify|--remove] <ritz-task-<id> | <id>>" >&2
+    echo "usage: $0 [--describe|--env-lines|--config-dir|--install|--verify|--remove] <ritz-task-<id> | <id> | ritz-survey-<slug>>" >&2
     exit 2
 fi
 if [[ "$1" =~ ^[0-9]+$ ]]; then
     ID="$1"; ROOM="ritz-task-$1"
+elif [[ "$1" =~ ^ritz-survey-[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+    # Before the <name>-<id> form: a number ending a slug is not a ticket.
+    ID=0; ROOM="$1"
 elif [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*-([0-9]+)$ ]]; then
     ID="${BASH_REMATCH[1]}"; ROOM="$1"
 else
-    echo "error: room must be <name>-<id> or <id>: '$1'" >&2
+    echo "error: room must be <name>-<id>, <id> or ritz-survey-<slug>: '$1'" >&2
     exit 2
 fi
 ID=$((10#$ID))

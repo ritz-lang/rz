@@ -3,8 +3,8 @@
 (AGAST #4699).
 
 host.env's RZ_ROOM_ACCOUNTS lists a host's accounts; room <id> gets account
-<id> % N.  The helper must (1) pick by parity, (2) beat adele.env's
-CLAUDE_CODE_OAUTH_TOKEN, which overrides any config dir's stored login,
+<id> % N, and a ritz-survey-<slug> room the first.  The helper must (1) pick
+that account, (2) beat adele.env's CLAUDE_CODE_OAUTH_TOKEN, which overrides any config dir's stored login,
 (3) refuse an account `claude auth status` reports logged out, and (4) make
 provision-room.sh --room write trust into the chosen account's .claude.json.
 
@@ -128,6 +128,33 @@ def test_one_account_serves_every_room(h):
     _host_env(h, f"RZ_ROOM_ACCOUNTS={h['acct']}")
     for room in ("ritz-task-10", "ritz-task-11"):
         assert _run(h, "--config-dir", room).stdout.strip() == str(h["acct"])
+
+
+@pytest.mark.parametrize("slug", ["indium", "ritz1-parity", "phase-3"])
+def test_a_survey_room_gets_the_first_account(h, slug):
+    """A survey has no ticket number: the first account, even when the slug
+    ends in an odd number, and install, --verify and --remove all take it."""
+    _host_env(h, f'RZ_ROOM_ACCOUNTS="{h["acct"]} default"')
+    room = f"ritz-survey-{slug}"
+    r = _run(h, "--config-dir", room)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(h["acct"])
+    assert _run(h, "--verify", room).returncode == 1  # not installed yet
+    assert _run(h, "--install", room).returncode == 0
+    r = _run(h, "--verify", room)
+    assert r.returncode == 0, r.stderr
+    assert f"room account OK for {room} (account 0 of 2" in r.stdout
+    assert _run(h, "--remove", room).returncode == 0
+    assert not _dropin(h, room).exists()
+
+
+@pytest.mark.parametrize(
+    "room", ["ritz-survey-", "ritz-survey-a/b", "ritz-survey-..", "rz", "survey-x"]
+)
+def test_other_names_without_a_number_are_refused(h, room):
+    r = _run(h, "--config-dir", room)
+    assert r.returncode == 2
+    assert "ritz-survey-<slug>" in r.stderr
 
 
 def test_no_key_leaves_the_units_environment_alone(h):

@@ -7,16 +7,16 @@
 #   .claude/provision-room.sh --verify <worktree-path>   # check only, no writes
 #   .claude/provision-room.sh --remove <worktree-path>   # drop worktree trust entry (reap)
 #
-#   --room ritz-task-<id>, before the path, with any mode: the room's Claude
-#   account (.claude/room-account.sh) decides the config file,
+#   --room ritz-task-<id> or ritz-survey-<slug>, before the path, with any
+#   mode: the room's Claude account (.claude/room-account.sh) decides the config file,
 #   so trust and the allow list land in the .claude.json the room reads.
 #   Apply installs the room's account drop-in first and refuses a logged-out
 #   account; --verify checks the drop-in; --remove drops it.  The room's
 #   unit also gets 65-rz-no-privatetmp.conf (PrivateTmp=false: bwrap
 #   needs the host's /tmp), the same way.  Without
-#   --room, a worktree on branch ritz-task-<id> is that room (how `adele
-#   room spawn` runs this hook); any other branch, the caller's
-#   environment decides.
+#   --room, a worktree on branch ritz-task-<id> or ritz-survey-<slug> is
+#   that room (how `adele room spawn` runs this hook); any other branch,
+#   the caller's environment decides.
 #
 # Config file: ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json, or the room's
 # account's with --room.  Trust is set under the
@@ -113,7 +113,7 @@ while [[ $# -gt 1 ]]; do
 done
 
 if [[ $# -ne 1 ]]; then
-    echo "usage: $0 [--verify|--remove|--check-host] [--room ritz-task-<id>] <worktree-path>" >&2
+    echo "usage: $0 [--verify|--remove|--check-host] [--room ritz-task-<id>|ritz-survey-<slug>] <worktree-path>" >&2
     exit 2
 fi
 
@@ -134,13 +134,13 @@ else
     exit 1
 fi
 
-# No --room: a worktree on branch ritz-task-<id> is that room.  `adele room
-# spawn` names the branch after the room and runs this hook as
-# `provision-room.sh <worktree>`, before it starts the unit; without this the
-# room's account drop-in would never be installed.
+# No --room: a worktree on branch ritz-task-<id> or ritz-survey-<slug> is
+# that room.  `adele room spawn` names the branch after the room and runs
+# this hook as `provision-room.sh <worktree>`, before it starts the unit;
+# without this the room's account drop-in would never be installed.
 if [[ -z "$ROOM" && $MODE != check ]]; then
     branch="$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-    if [[ "$branch" =~ ^ritz-task-[0-9]+$ ]]; then
+    if [[ "$branch" =~ ^ritz-(task-[0-9]+|survey-[A-Za-z0-9_][A-Za-z0-9_.-]*)$ ]]; then
         ROOM="$branch"
     fi
     unset branch

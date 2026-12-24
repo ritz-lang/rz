@@ -273,12 +273,12 @@ def test_verify_requires_the_systemd_run_deny(env):
 NO_PRIVATE_TMP = "65-rz-no-privatetmp.conf"
 
 
-@pytest.fixture()
-def room_env(env, tmp_path: Path):
-    """env's checkout with a worktree on branch ritz-task-9 (spawn's shape),
+@pytest.fixture(params=["ritz-task-9", "ritz-survey-indium"])
+def room_env(env, tmp_path: Path, request):
+    """env's checkout with a worktree on a room's branch (spawn's shape),
     a scratch systemd user dir, a logging fake systemctl and no host.env
     (no RZ_ROOM_ACCOUNTS: the room keeps the caller's account)."""
-    wt = tmp_path / "rz-task-9"
+    wt = tmp_path / "room-wt"
     subprocess.run(
         [
             "git",
@@ -288,7 +288,7 @@ def room_env(env, tmp_path: Path):
             "add",
             "-q",
             "-b",
-            "ritz-task-9",
+            request.param,
             str(wt),
         ],
         check=True,
@@ -306,7 +306,7 @@ def room_env(env, tmp_path: Path):
         RZ_SYSTEMD_USER_DIR=str(units),
         RZ_HOST_ENV=str(tmp_path / "no-host.env"),
     )
-    dropin = units / "adele-agent@ritz-task-9.service.d" / NO_PRIVATE_TMP
+    dropin = units / f"adele-agent@{request.param}.service.d" / NO_PRIVATE_TMP
     return {
         **env,
         "wt": str(wt.resolve()),
