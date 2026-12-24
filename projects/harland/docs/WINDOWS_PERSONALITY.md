@@ -17,6 +17,8 @@ kernel never learns what Windows is.
 | WX-D4 | **Names:** `wx` for the personality and its host program, `ntk` for the guest kernel. | Aaron |
 | WX-D5 | **We fork Wine and publish our changes.** Wine is LGPL-2.1; our changes to its Windows-side DLLs are published as Wine practice expects. | Aaron |
 
+WX-D6 to WX-D12, which settle details of the design, are in §7.
+
 The goal: the Windows programs Aaron runs under Proton on Linux (tools
 and games) run on Harland, in Prism windows, with waits and graphics at
 native speed.
@@ -75,7 +77,7 @@ We keep everything above the gate. We replace everything below it.
   owning process (`POSIX_PERSONALITY.md` §3). Files, netd, the tty, time,
   random, Prism and the GPU all go through the native ABI and are bounded
   by the island's capabilities. ntk emulates no devices.
-- **One island per session** (proposed, WX-D6), as lx does: processes of
+- **One island per session** (WX-D6), as lx does: processes of
   one login share handles by name, the registry hive and window stations.
 
 ## 4. ntk
@@ -94,7 +96,7 @@ ring, futex-style wait queues.
 | Processes, threads | `NtCreateUserProcess`, `NtCreateThreadEx`, TEB/PEB, the GS base per thread, threads across vCPUs. |
 | Exceptions | ntk builds the `CONTEXT` and `EXCEPTION_RECORD` and hands them to `KiUserExceptionDispatcher` in ntdll, as Windows does. |
 | Files | `NtCreateFile` / `NtReadFile` / `NtQueryDirectoryFile` over host handles. Drive letters map to session mounts; `C:` is the island's prefix dataset. Case-insensitive lookup lives in ntk. |
-| Registry | Hives kept on a Goliath dataset per island (proposed, WX-D8). |
+| Registry | Hives are files on one Goliath dataset per island, snapshotted with it (WX-D8). |
 | win32k | `NtUser*` / `NtGdi*`: window stations, windows, message queues, input, the DC and GDI objects. Each top-level window is a Prism toplevel (`prismd` connection, damage, focus). |
 | Unix calls | `__wine_unix_call` from PE DLLs that keep a host side (`winevulkan`, audio, the display driver) becomes an ntk call with the same function table, implemented in Ritz. |
 
@@ -129,19 +131,25 @@ Venus exposes is the ceiling; G1 measures it. Audio goes through
 `audio`'s mixer by a unix-call handler (`winealsa`'s place). Input goes
 through Prism's DisplayPort events, with XInput mapped later.
 
+G6's games, in order (WX-D12): Factorio and **ARK: Survival Evolved** (Unreal
+Engine 4, Direct3D 11) through Steam, then StarCraft II through the Battle.net
+launcher. The launchers run under wx too, and both embed Chromium. ARK's
+BattlEye guards only official servers, so single-player and unofficial servers
+are in scope.
+
 ## 6. Stages
 
 | Stage | What | Label | Needs |
 |---|---|---|---|
 | W0 | The wx host program: share the VM plumbing with lx as a library, boot a stub ntk that prints through a hypercall | heavy | |
-| W1 | Wine fork: build Wine's PE side with MinGW on the build host, with `ntdll.dll` / `win32u.dll` thunks that execute a real `syscall`; pin the Wine version and the Windows syscall table (WX-D7); publish the fork | code | |
+| W1 | Wine fork: build Wine's PE side with MinGW on the build host, with `ntdll.dll` / `win32u.dll` thunks that execute a real `syscall`; pin the Wine version and the Windows syscall table (WX-D7); publishing waits (WX-D11) | code | |
 | N1 | ntk loads a PE: sections, TEB/PEB, GS base, `KUSER_SHARED_DATA`, `NtWriteFile` to the console, `NtTerminateProcess`. A MinGW "hello" prints on the Harland console. | heavy | W0, W1 |
 | N2 | Objects and waits: the object manager, handles, the namespace, events, mutants, semaphores, timers, any/all waits, APCs | heavy | N1 |
 | N3 | Memory and files: virtual memory, sections and views, `NtCreateFile` and friends over host handles, drive letters, case-insensitive lookup | heavy | N1 |
 | N4 | Processes and threads: `NtCreateUserProcess`, threads across vCPUs, SEH dispatch. `cmd.exe` runs `dir` and a batch file in the Prism terminal. | heavy | N2, N3 |
 | N5 | The registry on a dataset; `advapi32` reads and writes it | heavy | N2 |
 | N6 | win32k on Prism, part 1: window stations, windows as Prism toplevels, message queues, keyboard and pointer input | heavy | N4 |
-| N7 | win32k, part 2: DCs, GDI objects, text through the WX-D10 rasteriser. Notepad and a GDI test program draw correctly. | heavy | N6 |
+| N7 | win32k, part 2: DCs, GDI objects, text through the WX-D10 renderer. Notepad and a GDI test program draw correctly. | heavy | N6 |
 | N8 | Conformance: `winetest` for `ntdll`, `kernel32`, `user32`, `gdi32` under ntk matches Wine on Linux, differences explained | code | N7, N5 |
 | N9 | Apps milestone: 7-Zip, Notepad++ and an NSIS installer install and run | heavy | N8 |
 | G1 | Spike: what Vulkan version and extensions does Harland's Venus path expose today? Gap list against DXVK's and VKD3D-Proton's requirements. | code | |
@@ -149,18 +157,23 @@ through Prism's DisplayPort events, with XInput mapped later.
 | G3 | DXVK: a Direct3D 11 sample, then a D3D9 one, draw through Vulkan | heavy | G2 |
 | G4 | VKD3D-Proton: a Direct3D 12 sample draws | heavy | G3 |
 | G5 | Audio and game input: an audio unix-call handler over `audio`'s mixer; XInput over Prism events | heavy | N6 |
-| G6 | Games milestone: one DX11 Steam game Aaron owns (DRM-free or Steam-less) is playable | heavy | G3, G5 |
+| G6 | Games milestone: Factorio, ARK: Survival Evolved and StarCraft II are playable, each started from its launcher (WX-D12) | heavy | G3, G5 |
 | N10 | WoW64: 32-bit programs, a 32-bit code segment, the thunks | heavy | N9 |
 
 W0, W1 and G1 can start now. The games track joins the apps track at N6:
 it needs windows before it can draw into them.
 
-## 7. Open questions
+## 7. Design questions, decided
 
-| # | Question | Proposed |
+Aaron decided WX-D6, D7, D11 and D12 on 2026-12-22, and WX-D8, D9 and D10 on
+2026-12-23, when he also confirmed ARK: Survival Evolved for WX-D12.
+
+| # | Question | Decided |
 |---|---|---|
 | WX-D6 | One wx island per session, or one per launch? | Per session, as lx (PX-D5). A sandboxed island per launch stays possible. |
 | WX-D7 | Which Windows syscall table and which Wine version? | Windows 10 22H2's numbers, so programs that make `syscall` themselves work; our `ntdll.dll` thunks use the same table, not Wine's own numbering. The current Wine stable release, rebased once a year. |
 | WX-D8 | Where does the registry live? | One Goliath dataset per island, hives as files, snapshotted with the island. |
-| WX-D9 | Where do Windows programs come from? | Installers run inside wx onto the island's `C:` dataset. No package manager until N9. |
-| WX-D10 | Fonts | Wine rasterises fonts in `win32u`'s host half with FreeType, which ntk replaces. Proposed: a Ritz rasteriser shared with Iris; porting FreeType is the fallback. N7 settles it. |
+| WX-D9 | Where do Windows programs come from? | Their own installers, run inside wx onto the island's `C:` dataset. Steam and Battle.net install G6's games this way. No package manager until N9. |
+| WX-D10 | What draws text, now that ntk replaces `win32u`'s host half and its FreeType? | A Ritz text renderer shared with Iris, not a FreeType port. N7 draws text through it. |
+| WX-D11 | Where does the Wine fork live, and when is it published? | In `projects/rosetta`, as our changes on a pinned upstream commit. Published only if wx is ever distributed, which is when the LGPL's obligations start. |
+| WX-D12 | Which games are G6's target? | Factorio and ARK: Survival Evolved through Steam, StarCraft II through Battle.net (§5.2). Aaron's own accounts supply the files; nothing is redistributed. |

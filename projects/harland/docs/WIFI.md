@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Epic | AGAST #6996 |
-| Status | Design (#6997). No code yet. Three decisions are open: #6998, #6999, #7006 ("Decisions for Aaron") |
+| Status | Design (#6997). No code yet. Aaron decided #6998, #6999 and #7006 on 2026-12-23 ("Decisions") |
 | Depends on | D9: NIC drivers are libraries in `/bin/netd` (`RING2_NET.md` "Drivers inside netd (D9)"); a translating IOMMU |
 | Hardware | MediaTek MT7921 [14c3:7961] at 02:00.0 on chungus (Acer A315-24PT), its only network. Later: Intel CNVi AX211 [8086:7a70] on bangerang (ThinkPad P16) |
 
@@ -244,8 +244,9 @@ Two files from linux-firmware, sizes and hashes as fetched on 2026-12-23:
 | `WIFI_MT7961_patch_mcu_1_2_hdr.bin` | 92,192 | `66adf9aef58a44ae8d3b572f81eb8d9c7ca7a67e72d2367ae9c2972a080d7935` |
 | `WIFI_RAM_CODE_MT7961_1.bin` | 888,788 | `2a4718927c29a557463a42b7cb79172dac985bf4a2d9889c61c8c1defece48b8` |
 
-These came from the main branch and are newer than the latest tag (20261124). A
-pin must name one commit and record the hashes at that commit.
+These came from the main branch and are newer than the latest release
+(20261124), so they are not the pin. The build pins one linux-firmware release
+and records the hashes of the files in it (WIFI-D1).
 
 **Licence** (`LICENSES/LICENCE.mediatek`): MediaTek grants permission "to use
 and redistribute" the files "for the use with devices containing MediaTek
@@ -255,8 +256,8 @@ Public License or the GNU Lesser General Public License", with no warranty. So
 they may ship as separate files in an image, with the licence text beside them.
 This is a reading of the text, not legal advice.
 
-**In the image**: `/share/firmware/mediatek/`, licence included. Whether
-the image build puts them there is #6998.
+**In the image**: `/share/firmware/mediatek/`, licence included. The image build
+downloads the files, checks their hashes and puts them there (WIFI-D1).
 
 **Loading**: netd has no filesystem access and should not gain any. The driver
 raises "firmware wanted", wifid reads the files and sends them over the radio
@@ -320,7 +321,7 @@ could find; SAE's come from the 802.11 standard.
 
 ## Credentials
 
-Fixed whatever #7006 decides:
+Saved networks live in a system store, `/var/lib/wifi` (WIFI-D3). The rules:
 
 - `wifi connect` prompts for the passphrase with echo off. It is never an
   argument, where process listings and shell history would keep it.
@@ -336,8 +337,9 @@ same network, and WPA3 needs the passphrase itself. So the passphrase is stored.
 
 **There is nowhere to save on chungus today.** The stick has no persistent
 writable filesystem, and chungus's NVMe holds Ubuntu, which Harland leaves
-alone. Until that changes, a saved network lasts until power-off and the epic's
-"no typing after the first connect" can't be met there. #7006 covers this too.
+alone. So a saved network lasts until power-off, and chungus asks for the
+passphrase once per boot for now (WIFI-D3). The epic's "no typing after the
+first connect" can't be met there until that changes.
 
 ## Testing
 
@@ -389,23 +391,27 @@ APs misbehave.
   trait: bring-up order, ring handling, the firmware parser on truncated and
   corrupt files, timeouts, transmit tokens. The model encodes our reading of
   Linux, so it can't catch a misreading.
-- **Real silicon**: #6999.
+- **Real silicon**: chungus booted by hand first, a passed-through card in a
+  gate later (WIFI-D2).
 
-## Decisions for Aaron
+## Decisions
 
-Each has a recommendation; none is decided.
+All three were decided by Aaron on 2026-12-23. The tables keep the options he
+chose from.
 
 ### WIFI-D1 (#6998): MediaTek's firmware in the image
 
 | Option | For | Against |
 |---|---|---|
 | (a) Commit the files to the tree | Builds offline; the exact bytes are in history | 1 MB of closed binaries in git for good, and again at each update |
-| (b) Fetch at build from a pinned linux-firmware commit, check the hash | Tree stays clean; image works out of the box; `tools/alpine_tree.py` already works this way | First build needs the network, and the upstream host to be up |
+| (b) Fetch at build from a pinned linux-firmware release, check the hash | Tree stays clean; image works out of the box; `tools/alpine_tree.py` already works this way | First build needs the network, and the upstream host to be up |
 | (c) Never ship; the user copies them to the stick | No closed code distributed by us | WiFi fails out of the box, on a machine whose only network is WiFi |
 
-**Recommendation: (b)**, with the licence file in the image. The cost is a
-closed binary running on the card, which is true of every option where WiFi
-works. The IOMMU confines its DMA to netd's buffers.
+**Decided: (b).** The build downloads the two files from a pinned linux-firmware
+release and checks their hashes; the files and their licence go into the image.
+Nothing closed is committed to the tree. The cost is a closed binary running on
+the card, which is true of every option where WiFi works. The IOMMU confines its
+DMA to netd's buffers.
 
 ### WIFI-D2 (#6999): testing on real silicon
 
@@ -415,14 +421,17 @@ works. The IOMMU confines its DMA to netd's buffers.
 | (b) An MT7921 card passed through (VFIO) to a Harland guest | A gate drives real silicon; quick retries | Cost of a card; a host with a slot, an IOMMU and an AP in range; the card must reset cleanly between runs |
 | (c) Both | (b) for the loop, (a) for the machine that matters | As (b) |
 
-If a card is bought, get an **MT7921 [14c3:7961]**. An MT7922 loads different
-firmware and has the known reset problem. Candidate hosts are bangerang and the
-X99 desktop; a free slot, IOMMU grouping and reset are unchecked on both.
-Chungus could also pass its own card to a guest under its Ubuntu, which costs
-nothing but still needs the laptop.
+**Decided: (c)**, starting with (a): Aaron boots chungus by hand, and nothing
+waits on buying hardware. Later, an MT7921 or MT7922 card passed through to a
+Harland guest lets a gate drive real silicon against a real access point. The
+card pays off most from WIFI-3 on, when failures depend on timing.
 
-**Recommendation: (c)**, with (a) enough to start. The card pays off most from
-WIFI-3 on, when failures depend on timing.
+Which card and which host are decided separately, when WIFI-1 is close. What is
+known so far: an MT7921 [14c3:7961] is the closer match, since an MT7922 loads
+different firmware and has the known reset problem. Candidate hosts are
+bangerang and the X99 desktop; a free slot, IOMMU grouping and reset are
+unchecked on both. Chungus could also pass its own card to a guest under its
+Ubuntu, which costs nothing but still needs the laptop.
 
 ### WIFI-D3 (#7006): where saved networks live
 
@@ -432,30 +441,31 @@ WIFI-3 on, when failures depend on timing.
 | (b) Each user's home | Encrypted until that user logs in | No network before login, so none for network login or updates; wifid must reach into homes |
 | (c) System store by default, a per-user store on request | Covers both | Two stores to explain and test |
 
-**Recommendation: (a)** for v1; (b) can be added later without changing it.
+**Decided: (a).** Only wifid can read the store, and a saved network connects at
+boot, before login. Per-user stores can be added later without changing it.
 
-It also asks where chungus saves at all, since its stick has no persistent
-storage:
+The second question was where chungus saves at all, since its stick has no
+persistent storage:
 
 | Option | Cost |
 |---|---|
-| Accept typing it once per boot, for now | #7005's chungus check waits |
-| A small writable area on the stick | New work: a USB storage write path beyond the crash file. A lost stick leaks the passphrase |
-| Give Harland a partition on chungus's NVMe | Repartitioning a disk that holds Ubuntu |
+| (i) Type the passphrase once per boot, for now | #7005's chungus check waits |
+| (ii) A small writable area on the stick | New work: a USB storage write path beyond the crash file. A lost stick leaks the passphrase |
+| (iii) Give Harland a partition on chungus's NVMe | Repartitioning a disk that holds Ubuntu |
 
-**Recommendation:** accept it for now, and don't let it hold up WIFI-1 to
-WIFI-5.
+**Decided: (i).** No writable area on the stick and no NVMe partition for now.
+This holds up none of WIFI-1 to WIFI-5.
 
 ## The cards
 
 | Card | Delivers | Needs |
 |---|---|---|
-| WIFI-1 #7000 | Kernel probe, low DMA range, MSI, quiesce; the driver through firmware load and MAC address | #6998 for the image |
+| WIFI-1 #7000 | Kernel probe, low DMA range, MSI, quiesce; the driver through firmware load and MAC address | The firmware in the image (WIFI-D1), for the chungus half |
 | WIFI-2 #7001 | `Radio`, the radio exchange, `CAP_TYPE_WIFI`, wifid's scan path, the simulated radio, the Python AP; the scan gate | |
 | WIFI-3 #7002 | Auth/assoc, data path, late MAC, reconnect; the same operations in the MT7921 driver | WIFI-2; WIFI-1 for the chungus half |
 | WIFI-4 #7003 | cryptosec's WPA2 primitives, the handshake, key install, `wifi connect` with a prompt | WIFI-3 |
 | WIFI-5 #7004 | SAE, PMF and their primitives | WIFI-4 |
-| WIFI-6 #7005 | Saved networks, connect at boot, `forget`, the Prism panel | WIFI-4, #7006 |
+| WIFI-6 #7005 | Saved networks, connect at boot, `forget`, the Prism panel | WIFI-4 |
 
 WIFI-1 and WIFI-2 are independent and can run side by side. In WIFI-3 and
 WIFI-4 the simulated half comes first and lands on its own; the chungus half
@@ -473,4 +483,4 @@ hold up the desktop.
 | The chip behaves unlike our reading of Linux | Log each bring-up step, so one boot of chungus says how far it got |
 | The stick shows no log after a failure | #6950 (kernel log saved to the stick) makes each of Aaron's boots worth more; land it before WIFI-1's first try |
 | `Radio` turns out MediaTek-shaped | Accepted; the simulated radio is a second implementation from the start |
-| A new firmware release changes behaviour | Pinned by commit and hash; updated on purpose |
+| A new firmware release changes behaviour | Pinned by release and hash; updated on purpose |
