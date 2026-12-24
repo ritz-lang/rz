@@ -14,7 +14,7 @@ import ritzlib.hashmap { HashMap, HashMapI64, hashmap_new, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.strview { StrView }
 import razm.elf
 import rld.dynamic
@@ -32,6 +32,20 @@ const PT_NOTE: i64 = 4
 const SHT_NOTE: i64 = 7
 const ABI_NOTE_SIZE: i64 = 24
 const ABI_NOTE_ALIGN: i64 = 4
+
+# What a relocation in a section no loader maps holds when the link dropped
+# the code or data it names (a collected section, a COMDAT twin): the one
+# address no code has, so a reader skips the record. ld.lld writes 0, which
+# is a real address in an image linked from 0, as a Harland program is.
+pub const DROPPED_ADDRESS: i64 = -1
+
+# Input section name prefixes whose sections share one output section, as
+# ld.lld's default rules have it: `.text.f` is part of `.text`. The first
+# match names the output, so `.data.rel.ro.` comes before `.data.`.
+const FOLDED: [12]StrView = [
+    ".text.", ".rodata.", ".data.rel.ro.", ".data.", ".bss.rel.ro.", ".bss.",
+    ".init_array.", ".fini_array.", ".ctors.", ".dtors.", ".tdata.", ".tbss.",
+]
 
 # The segments, in address order.
 const SEG_R: i64 = 0
@@ -178,8 +192,37 @@ pub fn check_undefined(l: @Linker) -> Result<(), LinkError>
             return Err(LinkError.Undefined(l.symbols[rel.symbol].name))
     Ok(())
 
-# Group the kept input sections into output sections by name, and give
-# each its offset in its output section.
+# The output section an input section named `name` goes to when no script
+# says: its own name, or the output its prefix folds into.
+fn output_name(name: StrView) -> StrView
+    for prefix in FOLDED
+        if name.starts_with(prefix)
+            return prefix.take(prefix.len - 1)
+    name
+
+# Whether `rel` is debug metadata naming something the link dropped: its
+# field takes DROPPED_ADDRESS, and the reference is no error.
+pub fn names_dropped(l: @Linker, rel: InReloc) -> bool
+    if (l.sections[rel.section].flags & SHF_ALLOC) != 0
+        return false
+    let d: i64 = l.definition(rel.symbol)
+    if d == UNRESOLVED
+        return false
+    let sec: i64 = l.symbol_section(d)
+    sec >= 0 and not l.is_kept(sec)
+
+# The bytes of the field a data relocation of type `rtype` patches; None
+# for a type no debug section carries.
+fn field_width(rtype: i64) -> Option<i64>
+    match rtype
+        R_X86_64_64 | R_X86_64_PC64 => Some(8)
+        R_X86_64_32 | R_X86_64_32S | R_X86_64_PC32 | R_X86_64_PLT32 => Some(4)
+        R_X86_64_16 | R_X86_64_PC16 => Some(2)
+        R_X86_64_8 | R_X86_64_PC8 => Some(1)
+        _ => None
+
+# Group the kept input sections into output sections by output_name, and
+# give each its offset in its output section.
 fn gather(l: @&Linker) -> Vec<OutSection>
     var outs: Vec<OutSection> = vec_new<OutSection>()
     var by_name: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -188,11 +231,12 @@ fn gather(l: @&Linker) -> Vec<OutSection>
             continue
         var s: InSection = l.sections[i]
         let nobits: bool = s.stype == SHT_NOBITS
-        let o: i64 = match by_name.get(s.name)
+        let name: StrView = output_name(s.name)
+        let o: i64 = match by_name.get(name)
             Some(o) => o
             None =>
-                outs.push(OutSection { name: s.name, stype: s.stype, flags: 0, align: 1, size: 0, nobits: true, addr: 0, lma: 0, offset: 0 })
-                by_name.insert(s.name, outs.len - 1)
+                outs.push(OutSection { name: name, stype: s.stype, flags: 0, align: 1, size: 0, nobits: true, addr: 0, lma: 0, offset: 0 })
+                by_name.insert(name, outs.len - 1)
                 outs.len - 1
         var out: OutSection = outs[o]
         out.flags = out.flags | s.flags
@@ -220,7 +264,7 @@ fn gather(l: @&Linker) -> Vec<OutSection>
 # and redo both until every relaxed load reaches its symbol.
 pub fn layout(l: @&Linker, output: Output) -> Result<Image, LinkError>
     if l.gc
-        l.collect_garbage(ENTRY)
+        l.collect_garbage(ENTRY, span_empty<i64>())
         l.drop_unkept_relocs()
     check_undefined(l)?
     let data_relatives: i64 = if is_pic(output) then count_data_relatives(l)? else 0
@@ -476,6 +520,12 @@ fn emits_abi_note(output: Output, load_headers: bool) -> bool
 fn apply(l: @Linker, img: @Image, bytes: @&Vec<u8>, r: i64) -> Result<Option<Relative>, LinkError>
     let rel: InReloc = l.relocs[r]
     if rel.rtype == R_X86_64_NONE
+        return Ok(None)
+    if names_dropped(l, rel)
+        let width: i64 = match field_width(rel.rtype)
+            Some(w) => w
+            None => return Err(LinkError.Overflow(l.symbols[rel.symbol].name, rel.rtype))
+        patch_le(bytes, place_offset(l, img, rel), DROPPED_ADDRESS, width)
         return Ok(None)
     let s: i64 = address(l, img, rel.symbol)
     let p: i64 = place_address(l, img, rel)

@@ -135,6 +135,7 @@ LOCAL_MODULES = {
     "indium_build",  # projects/indium/tools/, the image planner and stager
     "indium_version",  # projects/indium/tools/, the image's one version
     "package_pool",  # projects/indium/tools/, the image build's package pool
+    "elf_strip",  # projects/indium/tools/, a /bin program without its symbol tables
     "mkec2disk",  # projects/indium/tools/, the EC2 and release disk packer
     "mkinitramfs",  # projects/harland/tools/, the initramfs packer
     "check_call_paths",  # projects/harland/tools/, the kernel's banned call paths

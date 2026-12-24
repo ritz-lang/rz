@@ -28,6 +28,7 @@ import src.build_prov {
     ProvMemo, as_version, free_provenance, FreeProv, asm_producer, link_producer,
 }
 import src.build_tools { ensure_tool }
+import src.gc_sections { GC_SECTIONS_FLAG, SECTION_FLAGS }
 import src.closure_cache { ClosureQuery, discover_closure, recall }
 import src.import_resolver { ImportQuery }
 import src.build_step { StepError, module_list }
@@ -92,11 +93,19 @@ pub fn bin_opt_level(bin: @BinaryTarget, opt_level: i64) -> i64
         return harland_opt_level(opt_level)
     opt_level
 
+# True for a Harland program: a `pic` bin for Harland, which starts at the
+# runtime's `_start` and is found by nothing else, so its link may drop
+# whatever that does not reach (src.gc_sections). A kernel, a boot image and
+# a kernel module are found by their scripts' symbols and tables as well.
+pub fn is_harland_program(bin: @BinaryTarget) -> bool
+    bin.pic() and bin.target_os().eq("harland") and not free_is_uefi(bin)
+
 # What `bin`'s modules compile for at the profile's `opt_level`
 # (build_pipeline.freestanding_target).
 pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, OptLevelError>
     let opt_flag: Option<StrView> = opt_level_flag(bin_opt_level(bin, opt_level))?
     let uefi: bool = free_is_uefi(bin)
+    let collect: bool = is_harland_program(bin)
     let target_os: String = string_from(bin.target_os())
     var clang_flags: Vec<String> = vec_new<String>()
     var compiler_args: Vec<String> = vec_new<String>()
@@ -138,6 +147,9 @@ pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, Opt
             add_flag(@&clang_flags, model.as_view())
         if bin.no_red_zone()
             add_flag(@&clang_flags, "-mno-red-zone")
+        if collect
+            for own_section in SECTION_FLAGS
+                add_flag(@&clang_flags, own_section)
     match opt_flag
         Some(flag) => add_flag(@&clang_flags, flag)
         None => pass
@@ -161,6 +173,7 @@ pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, Opt
         clang_flags: clang_flags,
         compiler_args: compiler_args,
         pic: bin.pic(),
+        collect: collect,
         link_runtime: bin.link_runtime(),
         entry_fn: string_from(bin.entry_fn()),
         linker_script: script,
@@ -435,6 +448,18 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget, memo: @&ProvMemo,
     remove_scratch(scratch.as_view())
     Ok(Built { path: bin_path, reused: false })
 
+# The linker's mode flags for an ELF `target`, the same for rld and ld.lld:
+# a PIE with no interpreter for a `pic` bin, and for a Harland program the
+# collection its objects' sections are made for.
+pub fn link_mode(target: @FreeTarget) -> Vec<StrView>
+    var mode: Vec<StrView> = vec_new<StrView>()
+    if target.pic
+        mode.push("--pie")
+        mode.push("--no-dynamic-linker")
+    if target.collect
+        mode.push(GC_SECTIONS_FLAG)
+    mode
+
 # Link a freestanding binary: rld (or ld.lld, RITZ_LINK_PRODUCER=ld) for an
 # ELF, lld-link for a UEFI PE/COFF application. The runtime object, when
 # there is one, is the first input.
@@ -449,9 +474,9 @@ fn link_free(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
             eprint("  ✗ no linker: {message.as_view()}\n")
             return Err(BuildFailure { setup: false, import_failed: false })
     var mode: Vec<String> = vec_new<String>()
-    if target.pic
-        mode.push(string_from("--pie"))
-        mode.push(string_from("--no-dynamic-linker"))
+    let flags: Vec<StrView> = link_mode(target)
+    for i in 0..flags.len
+        mode.push(string_from(flags[i]))
     match target.linker_script
         Some(script) =>
             if is_file(script.as_view())

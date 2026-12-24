@@ -418,7 +418,8 @@ def ws(tmp_path):
     root = tmp_path / "repo"
     tools = root / "projects" / "indium" / "tools"
     tools.mkdir(parents=True)
-    for f in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
+    for f in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py",
+              "phase.py"):
         shutil.copy(INDIUM_TOOLS / f, tools / f)
     (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")

@@ -8,16 +8,19 @@
 # stores it in the field.
 import ritzlib.errno { Errno }
 import ritzlib.fs { write_file }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Bytes, Span, span_empty, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import razm.fixup { Fixup, FixupKind }
 import razm.elf
 import razm.coff
+
+# What names a section's relocation section: `.rela.text` for `.text`.
+const RELA_PREFIX: StrView = ".rela"
 
 # Symbol.section for a symbol with no section.
 const UNDEFINED: i64 = -1
@@ -100,23 +103,60 @@ struct Relocation
     via: i64
     addend: i64
 
+# Items grouped by a key in 0..n, each group in the items' own order: group
+# `k`'s are `order[first[k]..first[k + 1]]`, each an item's index.
+pub struct Grouped
+    first: Vec<i64>
+    order: Vec<i64>
+
 pub struct Object
     sections: Vec<Section>
+    section_by_name: HashMap<StrView, i64>  # keys view each Section's own name
     symbols: Vec<Symbol>
     by_name: HashMap<StrView, i64>  # keys view each Symbol's own name
     fixups: Vec<SectionFixup>
     groups: Vec<Group>
+    group_by_signature: HashMap<i64, i64>   # a signature's symbol index to its group
 
 pub fn object_new() -> Object
     Object {
         sections: vec_new<Section>(),
+        section_by_name: hashmap_new<StrView, i64>(),
         symbols: vec_new<Symbol>(),
         by_name: hashmap_new<StrView, i64>(),
         fixups: vec_new<SectionFixup>(),
-        groups: vec_new<Group>()
+        groups: vec_new<Group>(),
+        group_by_signature: hashmap_new<i64, i64>()
     }
 
-# The ELF relocation type for a field, or None when there is none.
+# The items grouped in one pass over them: `keys[i]` is item i's group in
+# 0..n, and an item with a negative key is in none. A linker and an object
+# writer both ask "which relocations patch this section" for every section.
+pub fn group_by(keys: @Vec<i64>, n: i64) -> Grouped
+    var first: Vec<i64> = vec_zeroed<i64>(n + 1)
+    var grouped: i64 = 0
+    for i in 0..keys.len
+        if keys[i] >= 0
+            first[keys[i] + 1] += 1
+            grouped += 1
+    for k in 0..n
+        first[k + 1] += first[k]
+    var next: Vec<i64> = first.clone()
+    var order: Vec<i64> = vec_zeroed<i64>(grouped)
+    for i in 0..keys.len
+        let k: i64 = keys[i]
+        if k >= 0
+            order[next[k]] = i
+            next[k] += 1
+    Grouped { first: first, order: order }
+
+# The relocations by the section they patch.
+fn by_section(relocs: @Vec<Relocation>, nsec: i64) -> Grouped
+    var keys: Vec<i64> = vec_with_cap<i64>(relocs.len)
+    for r in 0..relocs.len
+        keys.push(relocs[r].section)
+    group_by(@keys, nsec)
+
 fn reloc_type(kind: FixupKind, width: i64) -> Option<i64>
     match kind
         Absolute =>
@@ -249,7 +289,9 @@ impl Object
             size: 0,
             group: -1
         })
-        Ok(SectionId { index: self.sections.len - 1 })
+        let index: i64 = self.sections.len - 1
+        self.section_by_name.insert(self.sec(index).name.as_view(), index)
+        Ok(SectionId { index: index })
 
     # A new section in the COMDAT group whose signature is the symbol
     # `signature`; the group is made by the first section that names it.
@@ -258,22 +300,20 @@ impl Object
         let id: SectionId = self.add_section(name, kind, flags)?
         let sig: i64 = self.symbol(signature)
         self.sym_mut(sig).referenced = true
-        var group: i64 = -1
-        for g in 0..self.groups.len
-            if self.groups[g].signature == sig
-                group = g
-        if group < 0
-            self.groups.push(Group { signature: sig })
-            group = self.groups.len - 1
+        let group: i64 = match self.group_by_signature.get(sig)
+            Some(g) => g
+            None =>
+                self.groups.push(Group { signature: sig })
+                self.group_by_signature.insert(sig, self.groups.len - 1)
+                self.groups.len - 1
         self.sec_mut(id.index).group = group
         Ok(id)
 
+    # The section named `name`; None when the object has none.
     pub fn find_section(self: @Object, name: StrView) -> Option<SectionId>
-        for i in 0..self.sections.len
-            let s: @Section = self.sec(i)
-            if s.name.as_view().eq(name)
-                return Some(SectionId { index: i })
-        None
+        match self.section_by_name.get(name)
+            Some(i) => Some(SectionId { index: i })
+            None => None
 
     # The section's size: its bytes, or a NOBITS section's reserved space.
     pub fn size(self: @Object, sec: SectionId) -> i64
@@ -467,12 +507,11 @@ impl Object
             base.push(data.len)
             data.push_span(span_from_vec<u8>(@self.sec(i).data))
         let relocs: Vec<Relocation> = self.resolve(@&data, @base)?
+        let of: Grouped = by_section(@relocs, nsec)
 
-        var has_rela: Vec<bool> = vec_new<bool>()
+        var has_rela: Vec<bool> = vec_zeroed<bool>(nsec)
         for i in 0..nsec
-            has_rela.push(false)
-        for r in 0..relocs.len
-            has_rela[relocs[r].section] = true
+            has_rela[i] = of.first[i + 1] > of.first[i]
 
         # Header indices: null, the groups, each section then its .rela,
         # then .symtab, .strtab, .shstrtab.
@@ -536,22 +575,37 @@ impl Object
         var shstrtab: Vec<u8> = vec_new<u8>()
         shstrtab.push(0)
         var headers: Vec<SectionHeader> = vec_new<SectionHeader>()
+        var section_group: Vec<i64> = vec_with_cap<i64>(nsec)
+        for i in 0..nsec
+            section_group.push(self.sec(i).group)
+        let in_group: Grouped = group_by(@section_group, self.groups.len)
+        let group_name: i64 = if self.groups.len > 0 then add_name(@&shstrtab, ".group") else 0
         for g in 0..self.groups.len
             var body: Vec<u8> = vec_new<u8>()
             push_le(@&body, GRP_COMDAT, 4)
-            for i in 0..nsec
-                if self.sec(i).group == g
-                    push_le(@&body, shndx[i], 4)
-                    if has_rela[i]
-                        push_le(@&body, rela_index[i], 4)
-            let name: i64 = add_name(@&shstrtab, ".group")
+            for k in in_group.first[g]..in_group.first[g + 1]
+                let i: i64 = in_group.order[k]
+                push_le(@&body, shndx[i], 4)
+                if has_rela[i]
+                    push_le(@&body, rela_index[i], 4)
             let signature: i64 = sym_index[self.groups[g].signature]
-            headers.push(header(@&out, name, SHT_GROUP, 0, symtab_index, signature, 4, 4, span_from_vec<u8>(@body)))
+            headers.push(header(@&out, group_name, SHT_GROUP, 0, symtab_index, signature, 4, 4, span_from_vec<u8>(@body)))
+        var rname: String = string_new()
         for i in 0..nsec
             let s: @Section = self.sec(i)
             let grouped: i64 = if s.group >= 0 then SHF_GROUP else 0
             let flags: i64 = section_flag_bits(s.flags) | grouped
-            let name: i64 = add_name(@&shstrtab, s.name.as_view())
+            # A section with relocations is named by the tail of `.rela<name>`.
+            var name: i64 = 0
+            var rela_name: i64 = 0
+            if has_rela[i]
+                rname.clear()
+                rname.push_str(RELA_PREFIX)
+                rname.push_str(s.name.as_view())
+                rela_name = add_name(@&shstrtab, rname.as_view())
+                name = rela_name + RELA_PREFIX.len
+            else
+                name = add_name(@&shstrtab, s.name.as_view())
             if s.kind == SectionKind.Nobits
                 var h: SectionHeader = header(@&out, name, SHT_NOBITS, flags, 0, 0, s.align, 0, span_empty<u8>())
                 h.size = s.size
@@ -560,19 +614,15 @@ impl Object
                 let bytes: Span<u8> = span_from_vec<u8>(@data).slice(base[i], base[i] + s.size)
                 headers.push(header(@&out, name, SHT_PROGBITS, flags, 0, 0, s.align, 0, bytes))
             if has_rela[i]
-                var rela: Vec<u8> = vec_new<u8>()
-                for r in 0..relocs.len
-                    let rel: @Relocation = @relocs[r]
-                    if rel.section == i
-                        let target: i64 = if rel.symbol < 0 then 1 + rel.via else sym_index[rel.symbol]
-                        let rtype: i64 = match reloc_type(rel.kind, rel.width)
-                            Some(t) => t
-                            None => return Err(ObjectError.NoRelocation)
-                        push_rela(@&rela, RelaEntry { offset: rel.at, rtype: rtype, symbol: target, addend: rel.addend })
-                var rname: String = string_from(".rela")
-                rname.push_str(s.name.as_view())
-                let rn: i64 = add_name(@&shstrtab, rname.as_view())
-                headers.push(header(@&out, rn, SHT_RELA, SHF_INFO_LINK | grouped, symtab_index, shndx[i], 8, RELA_SIZE, span_from_vec<u8>(@rela)))
+                var rela: Vec<u8> = vec_with_cap<u8>((of.first[i + 1] - of.first[i]) * RELA_SIZE)
+                for k in of.first[i]..of.first[i + 1]
+                    let rel: @Relocation = @relocs[of.order[k]]
+                    let target: i64 = if rel.symbol < 0 then 1 + rel.via else sym_index[rel.symbol]
+                    let rtype: i64 = match reloc_type(rel.kind, rel.width)
+                        Some(t) => t
+                        None => return Err(ObjectError.NoRelocation)
+                    push_rela(@&rela, RelaEntry { offset: rel.at, rtype: rtype, symbol: target, addend: rel.addend })
+                headers.push(header(@&out, rela_name, SHT_RELA, SHF_INFO_LINK | grouped, symtab_index, shndx[i], 8, RELA_SIZE, span_from_vec<u8>(@rela)))
         let symtab_name: i64 = add_name(@&shstrtab, ".symtab")
         headers.push(header(@&out, symtab_name, SHT_SYMTAB, 0, strtab_index, first_global, 8, SYM_SIZE, span_from_vec<u8>(@symtab)))
         let strtab_name: i64 = add_name(@&shstrtab, ".strtab")
@@ -629,6 +679,7 @@ impl Object
             patch_le(@&data, base[rel.section] + rel.at, stored, rel.width)
             rtypes.push(rtype)
             count[rel.section] += 1
+        let of: Grouped = by_section(@relocs, nsec)
 
         var written: Vec<bool> = self.written(@relocs)
         # A weak definition outside a group is a weak external whose default
@@ -687,11 +738,11 @@ impl Object
                 flags = flags | IMAGE_SCN_LNK_NRELOC_OVFL
                 nfield = MAX_RELOCS
                 push_reloc(@&body, CoffReloc { at: n + 1, symbol: 0, rtype: 0 })
-            for r in 0..relocs.len
+            for k in of.first[i]..of.first[i + 1]
+                let r: i64 = of.order[k]
                 let rel: @Relocation = @relocs[r]
-                if rel.section == i
-                    let target: i64 = if rel.symbol < 0 then 2 * rel.via else sym_index[rel.symbol]
-                    push_reloc(@&body, CoffReloc { at: rel.at, symbol: target, rtype: rtypes[r] })
+                let target: i64 = if rel.symbol < 0 then 2 * rel.via else sym_index[rel.symbol]
+                push_reloc(@&body, CoffReloc { at: rel.at, symbol: target, rtype: rtypes[r] })
             let name: String = section_name(@&strtab, s.name.as_view())
             push_section_header(@&headers, CoffSection { name: name.as_view(), size: s.size, data: raw, relocs_at: relocs_at, relocs: nfield, flags: flags })
 

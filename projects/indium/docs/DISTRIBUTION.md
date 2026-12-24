@@ -746,6 +746,13 @@ compiler `stage` gives that package.
 - **`/bin` or `/test`.** `/bin` unless the package's `[indium] dir` or the
   bin's `install` says `/test`. Everything under `/test` is the `test`
   layer, which only the test image carries (section 7).
+- **Symbols.** A `/bin` program is staged without its `.symtab`, `.strtab`
+  and `.debug_line` (`tools/elf_strip.py`): the kernel loads a program by
+  its program headers and nothing on Harland reads the rest. The whole file
+  stays at `projects/<package>/build/debug/<bin>.elf`, which is the one to
+  give rdb or rprof for a `/bin` program; no loaded byte differs between
+  the two. A `/test` fixture is staged whole, because the profile and
+  debugger boots hand the staged file itself to the host tool.
 - **Init and image membership.** Not properties of a program. There is one
   `/bin/init`, indium's, and the boot parameters say what it starts.
 - **Names.** Two units that resolve to the same image path are an error at

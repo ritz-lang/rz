@@ -295,6 +295,50 @@ def test_scripted_freestanding_link_emits_the_abi_note(rld, tmp_path):
         assert note.offset >= load.offset + load.filesz or note.offset + note.size <= load.offset
 
 
+def gc_program(tmp: Path) -> list[Path]:
+    return [assemble("as", SCRIPTS / "gc.s", tmp / "gc.o")]
+
+
+def section_bytes(e: Elf, name: str) -> bytes:
+    return b"".join(e.data[s.offset:s.offset + s.size] for s in e.sections if s.name == name)
+
+
+@pytest.mark.parametrize("script, mode", [
+    (RUNTIME_HARLAND / "linker_pie.ld", PIE),
+    (SCRIPTS / "gc_keep.ld", ()),
+], ids=["harland-linker_pie", "keep"])
+def test_gc_sections_under_a_script_links_like_lld(rld, tmp_path, script, mode):
+    """A section a function and a data object, collected: the same bytes at
+    the same addresses as ld.lld's, so nothing dropped still takes room."""
+    want, got, _ = link_both(rld, script, gc_program(tmp_path), tmp_path,
+                             (*mode, "--gc-sections"))
+    assert_same_image(want, got)
+    loaded = b"".join(segment_bytes(got))
+    assert b"kept-marker" in loaded
+    assert b"dead-marker" not in loaded and b"plain-marker" not in loaded
+    assert (b"keep-marker" in loaded) == (script.name == "gc_keep.ld"), \
+        "a KEEP is a root; linker_pie.ld has none, and .keep_me is an orphan nothing reaches"
+    assert {"dead", "dead_too", "dead_str", "dead_count"}.isdisjoint(got.symbols)
+    assert got.symbols["used"] == want.symbols["used"]
+
+
+def test_gc_sections_marks_a_dropped_function_in_the_line_table(rld, tmp_path):
+    """The line table stays for the function the link kept, and the address
+    of the one it dropped is all ones, where a link without --gc-sections
+    has dead's address. ld.lld writes 0 there, which a Harland program
+    cannot tell from code: its image is linked from address 0."""
+    script = RUNTIME_HARLAND / "linker_pie.ld"
+    want, got, _ = link_both(rld, script, gc_program(tmp_path), tmp_path,
+                             (*PIE, "--gc-sections"))
+    assert struct.unpack("<QQ", section_bytes(got, ".debug_line")) == (
+        got.symbols["used"], 0xFFFFFFFFFFFFFFFF)
+    assert struct.unpack("<QQ", section_bytes(want, ".debug_line")) == (
+        want.symbols["used"], 0)
+    _, plain, _ = link_both(rld, script, gc_program(tmp_path), tmp_path, PIE)
+    assert struct.unpack("<QQ", section_bytes(plain, ".debug_line")) == (
+        plain.symbols["used"], plain.symbols["dead"])
+
+
 def test_at_offset_carries_forward(rld, tmp_path):
     want, got, _ = link_both(rld, SCRIPTS / "carry.ld", program_and_provide(tmp_path), tmp_path)
     assert_same_image(want, got)

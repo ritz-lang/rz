@@ -125,6 +125,14 @@ so a program on a ritz1-built image stops by function and offset, and
 symbol table (`.symtab`, else `.dynsym`), with ritz1's file-hash suffix
 taken off.
 
+Both tables are read from the file rdb is given, not from the guest. The
+image's `/bin` programs are staged without them, so for one of those the
+file is the build's own, `projects/<package>/build/debug/<bin>.elf`; a
+`/test` fixture is staged whole. A program linked with `--gc-sections`
+keeps the rows of the functions it kept: rld gives a row of a dropped
+function the address `0xffffffffffffffff`, and the line reader skips a
+sequence that starts there.
+
 ## Tests
 
 - `rdb_abi/test`: the codec and the engine against a fake link and target.

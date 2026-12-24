@@ -402,7 +402,8 @@ def tree(tmp_path):
                 root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / "projects/indium/tools/build_os.sh",
                 root / "projects/indium/tools/build_os.sh")
-    for name in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
+    for name in ("elf_strip.py", "indium_build.py", "indium_version.py", "package_pool.py",
+                 "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
     (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")
