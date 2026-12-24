@@ -65,6 +65,7 @@ import ritzlib.fd   # every path is a StrView up to fd_open
 import iface_text   # interface texts ritz1 writes
 import emitter_core
 import keep_one       # one fn and one global of each name
+import fn_conflicts   # one definition of a fn name in a namespace
 import const_owner { consts_mark_local }
 
 # =============================================================================
@@ -400,18 +401,8 @@ fn was_import_processed(memo: @PathMemo, path: @String) -> bool
 fn mark_import_processed(memo: @&PathMemo, path: String)
     memo.merged.push(path)
 
-# The PathMemo.merged key of the file at `path`: its canonical
-# path, as ritz0's processed_files holds Path.resolve()d ones, so a module
-# reached by two spellings (a relative import and the RITZ_PATH symlink farm,
-# or an import cycle back to the main file) is merged once.  The raw path if
-# it cannot be canonicalised.
-fn import_key(path: StrView) -> String
-    var key: String = string_new()
-    if not push_canonical_path(@key, path)
-        key.push_str(path)
-    key
-
-# import_key, its canonical path remembered in `memo`.
+# The PathMemo.merged key of the file at `path`: its canonical path, so a
+# module reached by two spellings is merged once.
 fn import_key_in(memo: @&PathMemo, path: StrView) -> String
     string_from_strview(canonical_path_in(memo, path).unwrap_or(path))
 
@@ -825,114 +816,6 @@ fn check_const_conflicts(m: *Module, other: *Module, path: StrView,
                         msg.push_str("': defined differently in multiple files")
                     eprintln_string(@msg)
                     bad = 1
-                break
-            e = e.next
-        c = c.next
-    if bad == 1
-        return true
-    false
-
-# =============================================================================
-# Function conflicts across files
-# =============================================================================
-#
-# A fn name may have at most one definition in any one file's
-# namespace (LANGUAGE_SPEC §15.3).  A private fn is in its own file's namespace
-# only: two files' private fns of one name coexist, and so do a
-# private one and a `pub` one its file doesn't import (fns_coexist);
-# keep_one_fn then keeps the one this compile sees.  Two `pub` ones always
-# conflict.  ritz0's rule (import_resolver.py _register_item, _fns_coexist):
-# bodies are not compared (an import is seen through its interface).  A
-# `[[target_os]]` fn beside an ungated one of the same name is a conflict on
-# the gated target, as for structs: after
-# filtering at most one definition survives, and gated-out fns never reach
-# the module (two gated out are struct_variants.ritz's fn_variants_check).
-# Two generated `E__from` fns come from enums already checked identical, so
-# they do not conflict.  `extern fn` declarations (body == null) are not
-# definitions.
-#
-# The diagnostic names the earlier definition first in ritz0's registration
-# order, where a file's imports come before the file's own items.
-
-# 1 if `a` and `b` are two definitions of one fn name that may not coexist.
-# [[inline]]: check_fn_conflicts calls it for every pair of fns; the 2
-# inttoptr its typed memcmp call gained put it just over
-# -O2's inline threshold, and the out-of-line call cost +6.9% Ir compiling
-# emitter_stmt.ritz.
-[[inline]]
-fn fns_conflict(ctx: @&ParseCtx, a: *FnDef, b: *FnDef) -> bool
-    if a.def_file.len == 0 or b.def_file.len == 0
-        return false
-    if a.body == null or b.body == null
-        return false
-    if a.from_generated and b.from_generated
-        return false
-    if not a.name.eq(b.name)
-        return false
-    # Only two ungated fns can share a name: a gated variant in the module
-    # is gated to the target compiled for, so it conflicts with any other.
-    if not a.target_gated and not b.target_gated and fns_coexist(ctx, a, b)
-        return false
-    true
-
-# True if two ungated fns of one name, from two files, may both exist: a private
-# fn is in its own file's namespace only, so it clashes
-# only with a `pub` fn its file imports (directly, or by `pub import`).
-fn fns_coexist(ctx: @&ParseCtx, a: *FnDef, b: *FnDef) -> bool
-    if a.def_file.eq(b.def_file)
-        return false
-    if a.is_pub and b.is_pub
-        return false
-    if not a.is_pub and not b.is_pub
-        return true
-    var private: *FnDef = a
-    var public: *FnDef = b
-    if a.is_pub
-        private = b
-        public = a
-    var key: String = import_key(private.def_file)
-    let sees: bool = vis_sees(ctx, key.as_view(), public)
-    not sees
-
-# At the later definition: struct_variants' report_fn_conflict_at.
-fn report_fn_conflict(ctx: @&ParseCtx, earlier: *FnDef, later: *FnDef)
-    report_fn_conflict_at(ctx, later.name, earlier.def_file, earlier.line,
-                          later.def_file, later.line, later.col)
-
-# Two definitions of one name inside a single freshly parsed file `m` (its
-# generated `E__from` fns included).  True if there was one, else false.
-fn check_fn_dups_in_file(ctx: @&ParseCtx, m: *Module) -> bool
-    var bad: i32 = 0
-    var f: *FnDef = m.functions
-    while f != null
-        var g: *FnDef = f.next
-        while g != null
-            if fns_conflict(ctx, f, g)
-                report_fn_conflict(ctx, f, g)
-                bad = 1
-                break
-            g = g.next
-        f = f.next
-    if bad == 1
-        return true
-    false
-
-# Every fn of `other` (an import of the file `m_path`, with everything it
-# imported merged in) that `m` already defines.  `m` holds m_path's own fns
-# and those of its earlier imports; m_path's own come after `other`'s.
-# True if there was a conflict, else false.
-fn check_fn_conflicts(ctx: @&ParseCtx, m: *Module, other: *Module, m_path: StrView) -> bool
-    var bad: i32 = 0
-    var c: *FnDef = other.functions
-    while c != null
-        var e: *FnDef = m.functions
-        while e != null
-            if fns_conflict(ctx, e, c)
-                if e.def_file.eq(m_path)
-                    report_fn_conflict(ctx, c, e)
-                else
-                    report_fn_conflict(ctx, e, c)
-                bad = 1
                 break
             e = e.next
         c = c.next

@@ -40,6 +40,7 @@ import ritzlib.str
 import ritzlib.strview
 import ritzlib.string
 import ritzlib.gvec
+import ritzlib.option
 
 import ast
 import ast_helpers       # variant_view_add / variant_views_reset
@@ -49,6 +50,7 @@ import tokens_gen
 import struct_variants   # type_note_count / type_note_at
 import import_vis        # vis_module, vis_sees_def, vis_sees_name
 import fn_cache { canonical_path_in }
+import name_index { NameIndex, name_index_new }
 
 # 1 once the first pass found twins to rename: the driver parses again.
 pub fn twin_renames_pending(ctx: @&ParseCtx) -> bool
@@ -245,15 +247,24 @@ pub fn type_twins_settle(ctx: @&ParseCtx, m: *Module, main_path: StrView) -> boo
         i = i + 1
     false
 
-# The rename of the name `text` in the module whose key is `seer`, or null.
-fn tt_rename_of(ctx: @&ParseCtx, seer: StrView, text: StrView) -> *TwinRename
+# The places in ctx.twin_renames of the renames the module `seer` sees, by
+# the name each renames.
+fn tt_renames_seen(ctx: @&ParseCtx, seer: StrView) -> NameIndex<i64>
+    var seen: NameIndex<i64> = name_index_new<i64>()
     var i: i64 = 0
     while i < ctx.twin_renames.len
         let r: *TwinRename = ctx.twin_renames.get_ptr(i)
-        if r.seer.eq(seer) and r.name.eq(text)
-            return r
+        if r.seer.eq(seer)
+            seen.add(r.name, i)
         i = i + 1
-    null
+    seen
+
+# `text` as the module whose renames are `seen` spells it: its rename's new
+# name, or itself.
+fn tt_renamed(ctx: @&ParseCtx, seen: @NameIndex<i64>, text: StrView) -> StrView
+    match seen.first(text)
+        Some(place) => ctx.twin_renames.get_ptr(seen.at(place)).new_name
+        None => text
 
 # True if the name at `toks[i]` is a variant written bare with its payload,
 # `Key(k)` in a pattern or a constructor: a type's name is never followed by
@@ -269,7 +280,9 @@ fn tt_bare_variant(toks: [Token], i: i64) -> bool
 pub fn twin_rename_tokens(ctx: @&ParseCtx, path: StrView, toks: [Token])
     if ctx.twin_renames.len == 0
         return
-    let seer: StrView = tt_mod(ctx, path).key
+    let seen: NameIndex<i64> = tt_renames_seen(ctx, tt_mod(ctx, path).key)
+    if seen.len() == 0
+        return
     var enum_depth: i32 = 0
     var enum_pending: i32 = 0
     var in_import: bool = false
@@ -294,9 +307,7 @@ pub fn twin_rename_tokens(ctx: @&ParseCtx, path: StrView, toks: [Token])
         else if kind == TOK_IDENT and not in_import and prev != TOK_DOT
             let variant_decl: bool = enum_depth == 1 and (prev == TOK_NEWLINE or prev == TOK_INDENT or prev == TOK_DEDENT)
             if not variant_decl and not tt_bare_variant(toks, i)
-                let r: *TwinRename = tt_rename_of(ctx, seer, toks[i].text)
-                if r != null
-                    toks[i].text = r.new_name
+                toks[i].text = tt_renamed(ctx, @seen, toks[i].text)
         prev = kind
         i = i + 1
 
@@ -349,46 +360,86 @@ pub fn twin_fix_ir_symbols(ctx: @&ParseCtx, m: *Module, ir: StrView) -> String
             i = i + 1
     out
 
-# 1 if `o` declares a variant named as `v`.
-fn tt_declares(o: *EnumDef, v: *EnumVariant) -> bool
-    var w: *EnumVariant = o.variants
-    while w != null
-        if w.name.eq(v.name)
-            return true
-        w = w.next
-    false
+# A variant name's first declaring enum, and whether an enum of another name
+# declares it too.
+struct VariantUse
+    enum_name: StrView
+    shared: bool
 
-# 1 if another non-generic enum than `e` declares one of `e`'s variants.
-fn tt_shares_variant(m: *Module, e: *EnumDef) -> bool
-    var v: *EnumVariant = e.variants
-    while v != null
-        var o: *EnumDef = m.enums
-        while o != null
-            if o.form == EnumForm.Concrete and o.name.eq(e.name) == false
-                if tt_declares(o, v)
-                    return true
-            o = o.next
-        v = v.next
-    false
+# Every variant name the non-generic enums of a module declare.
+struct VariantUses
+    uses: Vec<VariantUse>
+    by_variant: NameIndex<i64>   # a variant name to its place in `uses`
 
-fn tt_view_site(ctx: @&ParseCtx, m: *Module, site: StrView)
-    let vm: *VisMod = tt_mod(ctx, site)
+impl VariantUses
+    fn of(m: *Module) -> VariantUses
+        var all: VariantUses = VariantUses {
+            uses: vec_new<VariantUse>(),
+            by_variant: name_index_new<i64>()
+        }
+        var e: *EnumDef = m.enums
+        while e != null
+            if e.form == EnumForm.Concrete
+                var v: *EnumVariant = e.variants
+                while v != null
+                    all.note(v.name, e.name)
+                    v = v.next
+            e = e.next
+        all
+
+    # The enum `enum_name` declares `variant`.
+    fn note(self: @&VariantUses, variant: StrView, enum_name: StrView)
+        match self.by_variant.first(variant)
+            Some(place) =>
+                let at: i64 = self.by_variant.at(place)
+                let first: StrView = self.uses.get(at).enum_name
+                if not first.eq(enum_name)
+                    self.uses.set(at, VariantUse { enum_name: first, shared: true })
+            None =>
+                self.by_variant.add(variant, self.uses.len())
+                self.uses.push(VariantUse { enum_name: enum_name, shared: false })
+
+    # True if an enum of another name declares one of `e`'s variants.
+    fn shares(self: @VariantUses, e: *EnumDef) -> bool
+        var v: *EnumVariant = e.variants
+        while v != null
+            match self.by_variant.first(v.name)
+                Some(place) =>
+                    if self.uses.get(self.by_variant.at(place)).shared
+                        return true
+                None => pass
+            v = v.next
+        false
+
+# The non-generic enums of `m` that declare a variant another non-generic
+# enum of another name declares too, in declaration order.
+fn tt_sharing_enums(m: *Module) -> Vec<*EnumDef>
+    let all: VariantUses = VariantUses.of(m)
+    var sharing: Vec<*EnumDef> = vec_new<*EnumDef>()
     var e: *EnumDef = m.enums
     while e != null
-        if e.form == EnumForm.Concrete and tt_shares_variant(m, e)
-            variant_view_add(ctx, site, e, vis_sees_name(vm, e.name))
+        if e.form == EnumForm.Concrete and all.shares(e)
+            sharing.push(e)
         e = e.next
+    sharing
+
+# Which of the `sharing` enums the file `site` sees.
+fn tt_view_site(ctx: @&ParseCtx, sharing: @Vec<*EnumDef>, site: StrView)
+    let vm: *VisMod = tt_mod(ctx, site)
+    for i in 0..sharing.len()
+        let e: *EnumDef = sharing.get(i)
+        variant_view_add(ctx, site, e, vis_sees_name(vm, e.name))
 
 # tt_view_site, once per file (`done`: the sites already viewed).  A file
 # is its path: each parse's fns share one copy of it, so this compares few.
-fn tt_site_once(ctx: @&ParseCtx, m: *Module, done: @&Vec<StrView>, site: StrView)
+fn tt_site_once(ctx: @&ParseCtx, sharing: @Vec<*EnumDef>, done: @&Vec<StrView>, site: StrView)
     var i: i64 = 0
     while i < done.len
         if done.get(i).eq(site)
             return
         i = i + 1
     done.push(site)
-    tt_view_site(ctx, m, site)
+    tt_view_site(ctx, sharing, site)
 
 # Bare-variant ambiguity is judged over the enums a file sees:
 # for every file whose fns this compile checks or emits, which of the enums
@@ -396,23 +447,18 @@ fn tt_site_once(ctx: @&ParseCtx, m: *Module, done: @&Vec<StrView>, site: StrView
 # site is a fn's diag_fn_source_file, as the emitter and Sema set it.
 pub fn twin_variant_views(ctx: @&ParseCtx, m: *Module)
     variant_views_reset(ctx)
-    var shared: bool = false
-    var e: *EnumDef = m.enums
-    while e != null and not shared
-        if e.form == EnumForm.Concrete
-            shared = tt_shares_variant(m, e)
-        e = e.next
-    if not shared
+    let sharing: Vec<*EnumDef> = tt_sharing_enums(m)
+    if sharing.len() == 0
         return
     var done: Vec<StrView> = vec_new<StrView>()
     var f: *FnDef = m.functions
     while f != null
-        tt_site_once(ctx, m, @&done, diag_fn_source_file(ctx, f))
+        tt_site_once(ctx, @sharing, @&done, diag_fn_source_file(ctx, f))
         f = f.next
     var ib: *ImplBlock = m.impls
     while ib != null
         var meth: *FnDef = ib.methods
         while meth != null
-            tt_site_once(ctx, m, @&done, diag_fn_source_file(ctx, meth))
+            tt_site_once(ctx, @sharing, @&done, diag_fn_source_file(ctx, meth))
             meth = meth.next
         ib = ib.next
