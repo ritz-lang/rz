@@ -27,6 +27,7 @@ one optional trailing comma and nothing looser.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -249,8 +250,10 @@ def test_ritz1_rejects_malformed_array_commas(ritz1_bin, tmp_path, name):
 
 
 def _const_initializer(ll: Path, name: str) -> str:
+    # A const's global carries its file's hash: `@T__1a2b3c4d = internal constant ...`.
+    head = re.compile(rf"@{name}__[0-9a-f]{{8}} = ")
     for line in ll.read_text().splitlines():
-        if line.startswith(f"@{name} = "):
+        if head.match(line):
             return line.split(" constant ", 1)[1].strip()
     raise AssertionError(f"no @{name} global in emitted IR:\n{ll.read_text()[:2000]}")
 

@@ -91,6 +91,7 @@ SOURCES = \
 	emitter_types \
 	emitter_call_lower \
 	emitter_decl \
+	emitter_const_link \
 	emitter_stmt_parts \
 	emitter_abi \
 	emitter_dest \
@@ -99,6 +100,7 @@ SOURCES = \
 	binder_check \
 	private_fn \
 	keep_one \
+	const_owner \
 	type_name_check \
 	value_cycle \
 	named_variants \
