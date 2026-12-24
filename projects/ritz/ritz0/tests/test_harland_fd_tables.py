@@ -109,13 +109,22 @@ var g_arena: [16777216]u8
 var g_top: u64 = 0
 var g_live: i64 = 0
 
-pub fn kalloc(size: u64) -> *u8
+fn take(size: u64) -> *u8
     let n: u64 = (size + 15) & 18446744073709551600
     if g_top + n > 16777216
         return 0 as *u8
     let p: *u8 = @g_arena[0] + g_top
     g_top = g_top + n
     g_live = g_live + 1
+    p
+
+# As the kernel's, the memory is not zeroed: a field its caller forgets to
+# set reads as 0xA5, a true bool.
+pub fn kalloc(size: u64) -> *u8
+    let p: *u8 = take(size)
+    if p != null
+        for i in 0..size
+            *(p + i as i64) = 0xA5
     p
 
 pub fn kfree(ptr: *u8) -> i32
@@ -128,7 +137,7 @@ pub fn heap_live() -> i64
 # ritzlib.memory's page source, as the kernel's platform.ritz gives it:
 # the kernel heap. The arena starts zeroed and is never reused.
 pub fn ritz_platform_page_map(len: i64) -> *u8
-    kalloc(len as u64)
+    take(len as u64)
 
 pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
     kfree(p)

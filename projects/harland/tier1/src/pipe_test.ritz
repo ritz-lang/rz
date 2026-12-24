@@ -16,6 +16,12 @@
 #   4  the last writer gone: a read is EOF; the last reader gone: a write
 #      is Err(Pipe)
 #   5  a closed fd as a stream starts nothing (Err(BadF))
+#   6  a nonblocking read end: empty is WouldBlock, then the byte written,
+#      then WouldBlock again, and Eof once the writer is gone
+#   7  a nonblocking write end: WouldBlock once the pipe is full, and it
+#      takes bytes again once some are read
+#   8  O_NONBLOCK belongs to the open file: a child's end is the parent's,
+#      the pipe's other end is not, and the console refuses it
 #
 # Exit 0 only if every claim held; each failure has its own code.
 
@@ -30,6 +36,8 @@ import ritzlib.timedread { wait_readable }
 
 # More than a pipe's 4096 bytes, so the write must wait for cat.
 const BIG: i64 = 6000
+# What a pipe holds (KERNEL_CONTRACT.md, SYS_PIPE).
+const PIPE_BYTES: i64 = 4096
 
 fn fail(step: i32, what: StrView) -> i32
     print("[pipe_test] FAIL: {what}\n")
@@ -187,6 +195,116 @@ fn closed_stream() -> i32
                 return fail(51, "a closed fd: Err(BadF)")
     0
 
+# A pipe whose `read` and `write` ends are nonblocking as asked.
+fn nonblocking_pipe(read: bool, write: bool) -> Option<Pipe>
+    let p: Pipe = match new_pipe()
+        Some(made) => made
+        None => return None
+    if p.read.set_nonblocking(read).is_err() or p.write.set_nonblocking(write).is_err()
+        print("[pipe_test] set_nonblocking failed\n")
+        return None
+    Some(p)
+
+fn is_nonblocking(fd: @Fd) -> bool
+    match fd.is_nonblocking()
+        Ok(on) => on
+        Err(_) => false
+
+fn would_block(got: Result<TryRead, Errno>) -> bool
+    match got
+        Ok(r) => match r
+            WouldBlock => true
+            Data(_) => false
+            Eof => false
+        Err(_) => false
+
+# 6: a read that would wait says so.
+fn nonblocking_read() -> i32
+    var p: Pipe = match nonblocking_pipe(true, false)
+        Some(made) => made
+        None => return 60
+    var buf: [4]u8
+    if not would_block(p.read.try_read(@buf))
+        return fail(61, "an empty pipe is WouldBlock")
+    if p.write.write_str("x").is_err()
+        return fail(62, "write a byte")
+    match p.read.try_read(@buf)
+        Ok(got) => match got
+            Data(n) =>
+                if n != 1 or buf[0] != 'x'
+                    return fail(63, "the byte written is read")
+            Eof => return fail(63, "the byte written is read, not Eof")
+            WouldBlock => return fail(63, "the byte written is read, not WouldBlock")
+        Err(_) => return fail(63, "the byte written is read, not an error")
+    if not would_block(p.read.try_read(@buf))
+        return fail(64, "a drained pipe is WouldBlock")
+    p.write.close()
+    match p.read.try_read(@buf)
+        Ok(got) => match got
+            Eof => pass
+            Data(_) => return fail(65, "no writer: Eof, not data")
+            WouldBlock => return fail(65, "no writer: Eof, not WouldBlock")
+        Err(_) => return fail(65, "no writer: Eof, not an error")
+    p.close()
+    0
+
+# Write `data` to a nonblocking end until it would wait: the bytes that went
+# in, or None on an error or past `limit` bytes.
+fn fill(fd: @Fd, data: [u8], limit: i64) -> Option<i64>
+    var total: i64 = 0
+    while total <= limit
+        match fd.try_write(data)
+            Ok(put) => match put
+                Wrote(n) =>
+                    total += n
+                WouldBlock => return Some(total)
+            Err(_) => return None
+    None
+
+# 7: a write that would wait says so.
+fn nonblocking_write() -> i32
+    var p: Pipe = match nonblocking_pipe(false, true)
+        Some(made) => made
+        None => return 70
+    var chunk: [1000]u8 = [0; 1000]
+    match fill(@p.write, @chunk, BIG)
+        Some(n) =>
+            if n != PIPE_BYTES
+                return fail(71, "a full pipe is WouldBlock, with every byte it holds in")
+        None => return fail(71, "a full pipe is WouldBlock")
+    if p.read.read(@chunk).is_err()
+        return fail(72, "read some of a full pipe")
+    match fill(@p.write, @chunk, BIG)
+        Some(n) =>
+            if n != 1000
+                return fail(73, "what was read is room again")
+        None => return fail(73, "what was read is room again")
+    p.close()
+    0
+
+# 8: whose flag it is.
+fn nonblocking_is_the_open_files() -> i32
+    var p: Pipe = match nonblocking_pipe(true, false)
+        Some(made) => made
+        None => return 80
+    if not is_nonblocking(@p.read) or is_nonblocking(@p.write)
+        return fail(81, "one end's flag is not the other's")
+    # cat's stdin is this read end: its first read of the empty pipe fails.
+    let args: []StrView = ["cat"]
+    var cmd: Command = command("/bin/cat", @args)
+    cmd.stdin_from(@p.read)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(82, "spawn /bin/cat")
+    if exited_ok(@&child)
+        return fail(83, "a child's stdin is the parent's open file")
+    if p.read.set_nonblocking(false).is_err() or is_nonblocking(@p.read)
+        return fail(84, "turn it off")
+    p.close()
+    if fd_stdin().set_nonblocking(true).is_ok()
+        return fail(85, "the console's reads wait: it refuses the flag")
+    0
+
 pub fn main() -> i32
     var rc: i32 = same_process()
     if rc == 0
@@ -197,4 +315,10 @@ pub fn main() -> i32
         rc = ends_gone()
     if rc == 0
         rc = closed_stream()
+    if rc == 0
+        rc = nonblocking_read()
+    if rc == 0
+        rc = nonblocking_write()
+    if rc == 0
+        rc = nonblocking_is_the_open_files()
     rc

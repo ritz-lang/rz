@@ -4695,9 +4695,10 @@ and `Stat` from `ritzlib.sys`, and defines `SEEK_SET`, `SEEK_CUR`, `SEEK_END`.
 `fd_open` (a file `O_CREAT` makes gets `mode`), `read*`, `write*`, `seek`,
 `stat` and `close` reach the kernel; `stat` of a file fd reports the file as
 the fd opened it (a write fd's bytes land on close), and of fds 0-2 the
-console (`S_IFCHR`). `dup`, `dup_to`, `truncate`, `chmod`, `lock`,
-`sendfile` and the nonblocking calls are `Err(NoSys)` there,
-and `poll` is Linux-only (Harland: `ritzlib.timedread`). `pipe` reaches
+console (`S_IFCHR`). The nonblocking calls work on its pipes;
+`set_nonblocking(true)` is `Err(Inval)` on the console and a pty, whose
+reads always wait. `dup`, `dup_to`, `lock` and `sendfile` are `Err(NoSys)`
+there, and `poll` is Linux-only (Harland: `ritzlib.timedread`). `pipe` reaches
 Harland's pipe (29, #4955), whose fds also report `S_IFIFO`; on Linux it is
 `pipe2(O_CLOEXEC)`, so a program `ritzlib.command` starts holds only the ends
 it was given.

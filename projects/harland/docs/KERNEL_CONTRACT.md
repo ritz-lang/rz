@@ -107,6 +107,26 @@ fn sys_pipe(fds: *[2]i32) -> i32
   S_IFIFO. A pipe needs no capability. 64 pipes can be open at once.
 - **Returns**: 0, or ENFILE (no pipe free), EMFILE (no fd free), ENOMEM, EFAULT
 
+#### SYS_FCNTL (0x121)
+
+```ritz
+# The status flags of an open file: Linux's commands and flag values
+fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+```
+
+- `F_GETFL` (3) returns the access mode and status flags. `F_SETFL` (4)
+  sets or clears `O_NONBLOCK` (0x800) as `arg` has it; the access mode and
+  the creation flags in `arg` are ignored.
+- On a pipe end with `O_NONBLOCK`, a `read` of an empty pipe and a `write`
+  to a full one are EAGAIN instead of sleeping; a `write` that fits in part
+  returns the bytes that went in. A regular file keeps the flag, and its
+  reads and writes never wait anyway.
+- The flag belongs to the open file: every fd on that pipe end shares it,
+  a spawned child's included. The pipe's other end has its own.
+- **Returns**: the flags or 0; EBADF; EINVAL for another command, for a
+  changed `O_APPEND`, and for `O_NONBLOCK` on the console, a pty or
+  `/dev/null`, which do not keep it.
+
 #### SYS_SPAWN_IO (90)
 
 ```ritz

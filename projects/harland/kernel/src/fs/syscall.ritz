@@ -10,7 +10,10 @@
 
 import klog { klog }
 import serial { StrView }
-import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY }
+import fs.vfs {
+    O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY,
+    O_NONBLOCK, O_CLOEXEC
+}
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
@@ -2201,6 +2204,65 @@ pub fn fs_pipe_write(fd: i32, src: Span<u8>) -> Result<i64, Errno>
             PipeSide.Write => pipe_write(end.pipe, src)
             PipeSide.Read => Err(Errno.BadF)
         None => Err(Errno.BadF)
+
+# Whether the current process's fd is a pipe end with O_NONBLOCK set.
+pub fn fs_pipe_nonblocking(fd: i32) -> bool
+    match fs_pipe_end(fd)
+        Some(end) => end.nonblocking()
+        None => false
+
+# ============================================================================
+# Status flags (fcntl)
+# ============================================================================
+
+# Open flags that act once, at the open: no status flag of the open file.
+const OPEN_ONLY_FLAGS: i32 = O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC
+
+# The access mode and status flags of a pipe end.
+fn pipe_end_flags(end: PipeEnd) -> i32
+    let mode: i32 = match end.side
+        PipeSide.Read => O_RDONLY
+        PipeSide.Write => O_WRONLY
+    if end.nonblocking() then mode | O_NONBLOCK else mode
+
+# F_GETFL: the access mode and status flags of the current process's fd, or
+# Err(BadF) if it is not open. The console, a pty and the null device are
+# O_RDWR.
+pub fn fs_fd_flags(fd: i32) -> Result<i32, Errno>
+    let p: *FsProc = fs_current_proc()
+    if p == null
+        return Err(Errno.BadF)
+    match fs_pipe_of(p, fd)
+        Some(end) => return Ok(pipe_end_flags(end))
+        None => pass
+    let f: *FsFile = fs_file(p, fd)
+    if f != null
+        return Ok(f.flags & ~OPEN_ONLY_FLAGS)
+    match p.fds.kind(fd)
+        Some(_) => Ok(O_RDWR)
+        None => Err(Errno.BadF)
+
+# F_SETFL: set or clear O_NONBLOCK on the open file of the current process's
+# fd as `flags` has it. The access mode and the open-only flags in `flags`
+# are ignored, as Linux does. Err(BadF) if fd is not open. Err(Inval), and
+# nothing changed, for a new O_APPEND, which is fixed at the open, and for
+# O_NONBLOCK on the console, a pty or the null device, which don't keep it.
+pub fn fs_set_fd_flags(fd: i32, flags: i32) -> Result<(), Errno>
+    let current: i32 = fs_fd_flags(fd)?
+    if ((flags ^ current) & O_APPEND) != 0
+        return Err(Errno.Inval)
+    let on: bool = (flags & O_NONBLOCK) != 0
+    let p: *FsProc = fs_current_proc()
+    match fs_pipe_of(p, fd)
+        Some(end) =>
+            end.set_nonblocking(on)
+            return Ok(())
+        None => pass
+    let f: *FsFile = fs_file(p, fd)
+    if f != null
+        f.flags = if on then f.flags | O_NONBLOCK else f.flags & ~O_NONBLOCK
+        return Ok(())
+    if on then Err(Errno.Inval) else Ok(())
 
 # Where a spawned child's fds 0, 1 and 2 come from: each the parent fd it
 # shares. The spawn_io syscall's record (three i32s, ritzlib.command's

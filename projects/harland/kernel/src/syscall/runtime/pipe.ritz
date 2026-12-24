@@ -15,6 +15,10 @@
 #   write  returns once every byte is in, parking while the pipe is full; the
 #          last reader gone is Errno.Pipe, or the count written before it.
 #
+# An end with O_NONBLOCK (fcntl) never parks: where these would wait, the
+# read is Errno.Again, and the write is what already went in, or Errno.Again
+# when nothing did.
+#
 # The check and the park are one step with interrupts off (BLOCK_PIPE, as
 # read(0) does with BLOCK_TTY): pipe, read, write, close, poll and the
 # spawns are not SYS_LOCAL, so a process on an AP has them forwarded to the
@@ -31,7 +35,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.syscall { fs_pipe_open, fs_pipe_read, fs_pipe_write }
+import fs.syscall { fs_pipe_nonblocking, fs_pipe_open, fs_pipe_read, fs_pipe_write }
 import proc.table { BLOCK_PIPE, proc_block, proc_current, proc_reap_pending, proc_wake }
 import proc.sched { sched_block }
 import proc.waitq { waitq_can_park }
@@ -49,13 +53,14 @@ pub fn pipe_changed()
     if irqs_on
         enable_interrupts()
 
-# Whether the caller may park for a pipe: a process that can sleep and is
-# not on its way out.
-fn pipe_may_wait() -> bool
-    waitq_can_park() and not proc_reap_pending(proc_current())
+# Whether the caller may park for its pipe fd: the end is not O_NONBLOCK, and
+# the process can sleep and is not on its way out.
+fn pipe_may_wait(fd: i32) -> bool
+    not fs_pipe_nonblocking(fd) and waitq_can_park() and not proc_reap_pending(proc_current())
 
 # read(fd, dst) on a pipe fd: Ok(the bytes read, 0 at end of file), or
-# Err(BadF: not a read end; Again: told to exit while waiting).
+# Err(BadF: not a read end; Again: O_NONBLOCK and empty, or told to exit
+# while waiting).
 pub fn pipe_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
     # A count above i64's range came in as a negative one
     if dst.len() < 0
@@ -69,7 +74,7 @@ pub fn pipe_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
                     pipe_changed()
                 return Ok(n)
             Err(e) =>
-                if e != Errno.Again or not pipe_may_wait()
+                if e != Errno.Again or not pipe_may_wait(fd)
                     enable_interrupts()
                     return Err(e)
         # Until a writer, or the last writer's close, wakes it; IF=0 after.
@@ -78,8 +83,9 @@ pub fn pipe_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
         enable_interrupts()
 
 # write(fd, src) on a pipe fd: Ok(src.len()) once all of it is in, else
-# Ok(what went in before the reader left, or the caller was told to exit),
-# or Err when nothing did (BadF: not a write end; Pipe: no reader).
+# Ok(what went in before the reader left, an O_NONBLOCK pipe filled, or the
+# caller was told to exit), or Err when nothing did (BadF: not a write end;
+# Pipe: no reader; Again: O_NONBLOCK and full).
 pub fn pipe_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
     if src.len() < 0
         return Err(Errno.Inval)
@@ -96,7 +102,7 @@ pub fn pipe_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
                     return Ok(done)
                 continue
             Err(e) =>
-                if e != Errno.Again or not pipe_may_wait()
+                if e != Errno.Again or not pipe_may_wait(fd)
                     enable_interrupts()
                     if done > 0
                         return Ok(done)

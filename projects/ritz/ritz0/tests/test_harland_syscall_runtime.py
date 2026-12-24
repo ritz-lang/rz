@@ -82,6 +82,7 @@ AREAS = {
         "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
         # Unlinkat (0x11F), Symlinkat (0x120): ritzlib.confined's remove and link
         "user_at_path", "sys_unlinkat_handler", "sys_symlinkat_handler",
+        "sys_fcntl_handler",  # Fcntl (0x121): an open file's status flags
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -369,8 +370,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
-    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder).
-    assert len(regs) == 136, regs
+    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 137 with
+    # Fcntl (0x121, an open file's status flags).
+    assert len(regs) == 137, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

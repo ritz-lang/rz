@@ -236,7 +236,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 32 calls:
+File (group 1), 33 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -272,6 +272,7 @@ File (group 1), 32 calls:
 | Fchmod | — | 30 | 0x11E |
 | Unlinkat | — | 31 | 0x11F |
 | Symlinkat | — | 32 | 0x120 |
+| Fcntl | — | 33 | 0x121 |
 
 Process (group 2), 16 calls:
 

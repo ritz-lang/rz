@@ -423,6 +423,92 @@ def test_spawn_hands_the_child_its_stdio(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {INHERIT_CLAIMS.get(rc, f'exit {rc}')}"
 
 
+# --- O_NONBLOCK (fcntl) --------------------------------------------------------------
+
+# A pipe end's flag is the open file's: a child the end was handed to sees
+# it, and the pipe's other end does not. F_SETFL changes nothing else, and
+# refuses a file whose reads would wait whatever the flag said.
+NONBLOCK = PIPE_FD_PRELUDE + """\
+import fs.vfs { O_RDWR, O_NONBLOCK, O_APPEND }
+
+# fd's flags, or the Errno's (negative) value.
+fn flags_of(fd: i32) -> i32
+    match fs_fd_flags(fd)
+        Ok(flags) => flags
+        Err(e) => e as i32
+
+# 0, or the Errno's (negative) value.
+fn set_flags(fd: i32, flags: i32) -> i32
+    match fs_set_fd_flags(fd, flags)
+        Ok(_) => 0
+        Err(e) => e as i32
+
+fn main() -> i32
+    if fs_process_start(1) != 0
+        return 1
+    let f: PipeFds = open_pipe()
+    if flags_of(f.read) != O_RDONLY or flags_of(f.write) != O_WRONLY
+        return 2
+    if fs_pipe_nonblocking(f.read) or fs_pipe_nonblocking(f.write)
+        return 3
+    if set_flags(f.read, O_NONBLOCK) != 0 or flags_of(f.read) != O_NONBLOCK
+        return 4
+    if not fs_pipe_nonblocking(f.read) or fs_pipe_nonblocking(f.write)
+        return 5
+    if set_flags(f.write, O_WRONLY | O_NONBLOCK) != 0 or flags_of(f.write) != (O_WRONLY | O_NONBLOCK)
+        return 6
+    if set_flags(f.write, O_WRONLY) != 0 or flags_of(f.write) != O_WRONLY or not fs_pipe_nonblocking(f.read)
+        return 7
+    # the child's fd 0 is the same open file
+    if fs_process_start(2) != 0 or fs_process_select(1) != 0
+        return 8
+    match fs_process_give_stdio(2, SpawnStdio { stdin: f.read, stdout: 1, stderr: 2 })
+        Ok(_) => pass
+        Err(_) => return 8
+    if fs_process_select(2) != 0 or not fs_pipe_nonblocking(0) or set_flags(0, 0) != 0
+        return 9
+    if fs_process_end() != 1 or fs_process_select(1) != 0 or fs_pipe_nonblocking(f.read)
+        return 10
+    # a new pipe in a freed slot starts blocking
+    if set_flags(f.read, O_NONBLOCK) != 0 or sys_close(f.read) != 0 or sys_close(f.write) != 0
+        return 11
+    let g: PipeFds = open_pipe()
+    if fs_pipe_nonblocking(g.read) or fs_pipe_nonblocking(g.write)
+        return 12
+    # a file keeps the flag, and its open flags less the creation ones
+    let w: i32 = open_path("/w", O_WRONLY | O_CREAT | O_APPEND, 420) as i32
+    if flags_of(w) != (O_WRONLY | O_APPEND)
+        return 13
+    if set_flags(w, O_WRONLY | O_APPEND | O_NONBLOCK) != 0 or flags_of(w) != (O_WRONLY | O_APPEND | O_NONBLOCK)
+        return 14
+    if set_flags(w, O_WRONLY) != Errno.Inval as i32 or flags_of(w) != (O_WRONLY | O_APPEND | O_NONBLOCK)
+        return 15
+    # the console cannot honour it; clearing what is clear is fine
+    if flags_of(0) != O_RDWR or set_flags(0, O_RDWR | O_NONBLOCK) != Errno.Inval as i32 or set_flags(0, O_RDWR) != 0
+        return 16
+    if flags_of(40) != Errno.BadF as i32 or set_flags(40, 0) != Errno.BadF as i32 or flags_of(-1) != Errno.BadF as i32
+        return 17
+    0
+"""
+
+NONBLOCK_CLAIMS = {1: "init gets a table", 2: "a pipe end's flags are its direction",
+                   3: "a new pipe blocks", 4: "F_SETFL sets the read end's O_NONBLOCK",
+                   5: "and not the write end's", 6: "F_SETFL on the write end",
+                   7: "clearing one end leaves the other", 8: "hand the read end to a child",
+                   9: "the child's fd is the same open file", 10: "and what it clears is clear in the parent",
+                   11: "set it again and close the pipe", 12: "a new pipe does not inherit it",
+                   13: "a file's flags, O_CREAT left out", 14: "a file keeps O_NONBLOCK",
+                   15: "a changed O_APPEND is Inval and changes nothing",
+                   16: "the console refuses O_NONBLOCK", 17: "an fd that is not open is BadF"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_nonblock_belongs_to_the_open_file(compiler, tmp_path):
+    rc = fdt._run(compiler, tmp_path, NONBLOCK, FS_MODULES)
+    assert rc == 0, f"{compiler}: {NONBLOCK_CLAIMS.get(rc, f'exit {rc}')}"
+
+
 # --- the syscall layer (source pins) ------------------------------------------------
 
 RUNTIME = KERNEL_SRC / "syscall" / "runtime"
@@ -474,7 +560,7 @@ def test_pipe_syscalls_run_on_the_bsp():
     # of the syscalls that reach a pipe may be marked SYS_LOCAL (an AP then
     # forwards them to the BSP, docs/SMP_USER.md §2).
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Exit"}
+    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Exit", "Fcntl"}
     assert not (local & reach), local & reach
     # Poll is SYS_LOCAL so that it parks on its home, but the check that
     # reads a pipe runs on the BSP: poll_check moves there before poll_fill.
@@ -500,9 +586,10 @@ def test_blocking_pipe_io_parks_and_every_change_wakes():
         body = _fn(PIPE_RT, name)
         assert "proc_block(BLOCK_PIPE" in body and "sched_block()" in body, name
         assert "disable_interrupts()" in body, f"{name}: check and park must be atomic"
-        assert "pipe_may_wait()" in body, f"{name}: a process told to exit must stop waiting"
+        assert "not pipe_may_wait(fd)" in body, f"{name}: told to exit, or O_NONBLOCK, must not wait"
         assert "pipe_changed()" in body, name
-    assert "proc_reap_pending(" in _fn(PIPE_RT, "pipe_may_wait")
+    may_wait = _fn(PIPE_RT, "pipe_may_wait")
+    assert "proc_reap_pending(" in may_wait and "not fs_pipe_nonblocking(fd)" in may_wait
     changed = _fn(PIPE_RT, "pipe_changed")
     assert "proc_wake(BLOCK_PIPE)" in changed and "waitset_pipes_changed()" in changed
     assert "BLOCK_PIPE" in (KERNEL_SRC / "proc" / "table.ritz").read_text()
