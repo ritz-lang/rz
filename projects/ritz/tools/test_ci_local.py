@@ -1244,8 +1244,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_selfhost_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_selfbuild_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd" REQUIRE_KVM=1 SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_selfbuild_boot.sh netd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd-release" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2212,7 +2210,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 77, names
+    assert len(names) == 76, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3770,7 +3768,6 @@ BOOT_STAGE_BOOTS = [
     'Boot the Harland toolchain (ritz1 -> rllvm -> rld builds and runs a program)',
     'Boot harland with the compiler sources at /src/rz (guest sha256 manifest)',
     "Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build",
-    "Boot the dev box and build netd on the guest, byte-identical to the host's build",
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
     'Boot the dev box, build netd on the guest and restart netd with it signed',
     'Boot the dev box, edit netd on the guest and swap it live under an ssh session',

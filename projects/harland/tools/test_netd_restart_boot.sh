@@ -6,6 +6,8 @@
 # asks `svc restart netd --binary` with the unsigned build, signs it with
 # the image's development key (/bin/pkgsign) and asks again. The checks:
 #
+#   - the netd the guest built is byte for byte the one the host's toolchain
+#     builds from the same tree (tools/guest_reference.sh);
 #   - svcd refused the unsigned build, naming why, and netd kept running;
 #   - svcd restarted netd from its own copy of the signed build;
 #   - the TCP connection the check held through the old netd ended with
@@ -26,7 +28,7 @@
 #
 #   bash projects/harland/tools/test_netd_restart_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
-#   KEEP_WORK=DIR ...         keep the serial and fixture logs there
+#   KEEP_WORK=DIR ...         keep the logs and the host's netd.reference there
 #   COMPILER=ritz1 ...        which OS image (default ritz1)
 #   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
 #   REQUIRE_KVM=1             without KVM, print SKIP and exit 0 (the guest
@@ -66,6 +68,8 @@ os_out_build
 # shellcheck source=SCRIPTDIR/work_tree.sh
 . "$HARLAND_DIR/tools/work_tree.sh"
 work_tree_need_goliath2
+# shellcheck source=SCRIPTDIR/guest_reference.sh
+. "$HARLAND_DIR/tools/guest_reference.sh"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/svcd.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_BIN/pkgsign.elf" "$INITRAMFS_BIN/netd.elf" \
          "$INITRAMFS_BIN/grab.elf" "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ritz1.elf" \
@@ -73,19 +77,17 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/s
          "$INITRAMFS_TEST/netd_restart_check.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
-SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
-LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
-[ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1 Harland ELF first)"
-[ -f "$LINK_SCRIPT" ] || setup_error "linker script not found: $LINK_SCRIPT"
+guest_reference_need
 
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed"
 echo "work: $WORK"
 QEMU_PID=""
 FIXTURE_PID=""
 cleanup() {
+    guest_reference_stop
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
     [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
-    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; }
+    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$WORK/netd.reference" "$KEEP_WORK"/ 2>/dev/null; }
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -99,6 +101,8 @@ if [ "$src_rc" -ne 0 ]; then
     echo "FAIL: staging /src/rz failed"
     exit 1
 fi
+
+guest_reference_start "$WORK/src/src.tar" "$WORK" projects/harland/system netd debug
 
 files=(
     --file "$SHIM:/lib/ritz_start.o"
@@ -208,6 +212,8 @@ wall=$(( $(date +%s) - started ))
 tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
 LOG="$WORK/serial.clean.log"
 
+guest_reference_wait || exit 1
+
 ok=1
 fail() { echo "FAIL: $*"; ok=0; }
 has() { grep -aqF -- "$1" "$LOG"; }
@@ -221,7 +227,7 @@ grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or p
 grep -aqF "[fault]" "$LOG" && fail "a process faulted: $(grep -aF "[fault]" "$LOG" | head -1)"
 grep -a "^\[netd_restart\] FAIL" "$LOG" | while read -r line; do echo "FAIL: $line"; done
 grep -aq "^\[netd_restart\] FAIL" "$LOG" && ok=0
-for step in "connected to 10.0.2.2" "built " "refused unsigned" "signed" \
+for step in "connected to 10.0.2.2" "built " "elf " "refused unsigned" "signed" \
             "dropped: network service gone" "reconnected and fetched" "restarted" \
             "grab ok" "done"; do
     has "[netd_restart] $step" || fail "the check never logged: $step"
@@ -232,6 +238,7 @@ grep -aqE "^\[svcd\] passed: restarted netd pid [0-9]+ from /run/svcd/bin/1/netd
     || fail "svcd did not restart netd from its copy of the signed build"
 grep -aqE "^\[svcd\] started netd pid [0-9]+ job [0-9]+ from /bin/netd$" "$LOG" \
     || fail "svcd never started the image's netd"
+guest_reference_verdict "harland/tools/test_netd_restart_boot.sh netd-sha256" "$LOG" || ok=0
 configured=$(grep -ac "^\[netd\] configured " "$LOG")
 [ "$configured" -ge 2 ] || fail "$configured netd lease(s) configured; want one per netd"
 grep -q "answered grab" "$WORK/fixture.log" 2>/dev/null || fail "the host never answered grab"
@@ -243,5 +250,5 @@ if [ "$ok" -ne 1 ]; then
     exit 1
 fi
 grep -aE "^\[(svcd|netd_restart)\]" "$LOG"
-echo "PASS: netd rebuilt in the guest, the unsigned build refused, the signed one restarted; connection dropped, lease and grab after"
+echo "PASS: netd rebuilt in the guest, $IDENTICAL, the unsigned build refused, the signed one restarted; connection dropped, lease and grab after"
 exit 0

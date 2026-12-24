@@ -9,7 +9,8 @@ disk's copy of the monorepo, at /home/harland/rz (tools/work_tree.sh), with
 ritz1_bootstrap -> rllvm -> rld, prints the ELF's sha256 as `SELFBUILD_SHA256 <hex>` and saves
 the ELF to /var, which kfs writes to the boot's data disk. The host builds
 the same layer with the guest's plan (`rz build --image-root`) and the Linux
-tools, and the two sha256s must match. tools/selfbuild_copyout.py takes the
+tools, and the two sha256s must match (tools/guest_reference.sh, which the
+netd-restart boot holds its debug netd to as well). tools/selfbuild_copyout.py takes the
 guest's ELF out of the disk's Goliath 2 pool on the host, checked against the
 guest's size and sha256.
 
@@ -20,6 +21,7 @@ These tests pin:
     without KVM and has a timeout; the script consumes out/ read-only,
     stages the dev-box inputs, boots the guest program with a data disk and
     hands the log and the disk to the copy-out;
+  * the hash verdict both boots share, on a log and a reference;
   * the copy-out's verdicts on a log and a disk, with no QEMU and a
     stand-in goliath2 tool.
 
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +52,9 @@ SCRIPT = "projects/harland/tools/test_selfbuild_boot.sh"
 SELFHOST = "projects/harland/tools/test_selfhost_boot.sh"
 COPYOUT = REPO / "projects/harland/tools/selfbuild_copyout.py"
 GUEST = REPO / "projects/harland/tier1/src/selfbuild_check.ritz"
+REFERENCE_SH = REPO / "projects/harland/tools/guest_reference.sh"
+RESTART = "projects/harland/tools/test_netd_restart_boot.sh"
+RESTART_GUEST = REPO / "projects/harland/svc/src/netd_restart_check.ritz"
 
 _spec = importlib.util.spec_from_file_location("selfbuild_copyout", COPYOUT)
 copyout = importlib.util.module_from_spec(_spec)
@@ -104,7 +110,7 @@ def test_the_step_script_and_guest_keep_their_contract():
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
-    [boot, netd, release] = _indices(steps, SCRIPT)
+    [boot, release] = _indices(steps, SCRIPT)
     [selfhost] = _indices(steps, SELFHOST)
     step = steps[boot]
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
@@ -117,16 +123,13 @@ def test_the_step_script_and_guest_keep_their_contract():
     assert_rows(check, [
         ("order", (boot > selfhost, "runs after the self-host boot")),
         ("upload", (bool(uploads) and min(uploads) > release, "selfbuild.log is uploaded")),
-        ("netd", (netd == boot + 1 and steps[netd]["run"].rstrip().endswith("test_selfbuild_boot.sh netd")
-                  and "boot-logs/selfbuild-netd" in steps[netd]["run"],
-                  "the netd build boots next, into its own logs")),
-        ("release", (release == netd + 1
+        ("release", (release == boot + 1
                      and steps[release]["run"].rstrip().endswith("test_selfbuild_boot.sh netd-release")
                      and "boot-logs/selfbuild-netd-release" in steps[release]["run"],
-                     "the release netd build boots after it, into its own logs")),
+                     "the release netd build boots next, into its own logs")),
         ("gates", ("continue-on-error" not in step and "|| true" not in step["run"],
                    "the step gates for real")),
-        ("parsed", (len(parsed) == 3 and not any(p.is_setup for p in parsed), "ci_local runs all three")),
+        ("parsed", (len(parsed) == 2 and not any(p.is_setup for p in parsed), "ci_local runs both")),
         ("cap", (default < step["timeout-minutes"] * 60, "BOOT_TIMEOUT under the step timeout")),
         *[(word, (word in step["run"], f"the step sets {word}"))
           for word in ("REQUIRE_KVM=1", "SKIP_BUILD=1", "KEEP_WORK=", "boot-logs/selfbuild")],
@@ -141,22 +144,73 @@ def test_the_step_script_and_guest_keep_their_contract():
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
             "run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN", "selfbuild_copyout.py",
             "PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland",
-            "PACKAGE=projects/harland/system; BIN=netd", '--bin "$BIN"', '--name "$BIN"',
-            "netd-release)", "PROFILE=release", '"${RZ_PROFILE[@]}"', "build/$PROFILE/$BIN",
+            "PACKAGE=projects/harland/system; BIN=netd", '--name "$BIN"',
+            "netd-release)", "PROFILE=release",
             "$BIN$GUEST_PROFILE",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
             "tools/work_tree.sh", "work_tree_disk", "data.img", "drive=data",
             "[selfbuild] /src is read-only", '--goliath2 "$GOLIATH2"',
-            "build --image-root", "SELFBUILD_SHA256",
-            "guest sha256 $guest_sha, host sha256 $REF_SHA",
+            "tools/guest_reference.sh", "guest_reference_wait",
+            'guest_reference_verdict "harland/tools/test_selfbuild_boot.sh $SHA_CHECK"',
             "inventory/esp_image.py", "drive=esp,disable-legacy=on,bootindex=0",
-            "selfbuild: phases", 'build_reference > "$WORK/ref.log" 2>&1 &', 'wait "$ref_pid"')],
+            "selfbuild: phases")],
+        *[(f"reference {w}", (REFERENCE_SH.read_text(), w)) for w in (
+            "build --image-root", '--bin "$BIN"', "flags=(--release)", "build/$profile/$BIN")],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"--bin"', '"--release"', '"build/release"', '"/var"', "sync()",
             '"SELFBUILD_SHA256 {sha')],
     ])
     assert "fat:rw:" not in script, "the ESP is a disk image, not a vvfat directory"
+
+
+def test_the_netd_restart_boot_checks_the_debug_netd_it_builds():
+    """One boot builds the debug netd: the restart boot, which starts the
+    host's reference before QEMU and judges the guest's hash after it. The
+    guest reports the hash before pkgsign or svc sees the build."""
+    script = (REPO / RESTART).read_text()
+    guest = RESTART_GUEST.read_text()
+
+    def in_order(text, *wants):
+        at = [text.find(w) for w in wants]
+        assert -1 not in at and at == sorted(at), dict(zip(wants, at))
+
+    assert_rows(in_order, [
+        ("script", (script, "guest_reference_need\n", "guest_reference_start ", "\nqemu-system-x86_64 ",
+                    "guest_reference_wait", 'guest_reference_verdict "harland/tools/test_netd_restart_boot.sh netd-sha256"')),
+        ("guest", (guest, 'run_ok("rz build"', "report_hash()?", 'run_program("svc"', 'run_ok("pkgsign"')),
+        ("line", (guest, "fn report_hash", '"SELFBUILD_SHA256 {sha')),
+    ])
+    assert "netd)" not in (REPO / SCRIPT).read_text(), "test_selfbuild_boot.sh has no debug netd target"
+
+
+@pytest.mark.integration
+def test_the_hash_verdict_refuses_one_changed_byte(tmp_path):
+    """guest_reference_verdict passes the guest's sha256 when it is the
+    reference's, and fails when one byte of the reference differs or the
+    guest reported no hash."""
+    changed = bytearray(ELF_BYTES)
+    changed[100] ^= 1
+    line = f"SELFBUILD_SHA256 {hashlib.sha256(ELF_BYTES).hexdigest()}\r\n"
+
+    def verdict(log, reference, code, want):
+        (tmp_path / "log").write_text(log)
+        (tmp_path / "netd.reference").write_bytes(reference)
+        (tmp_path / "netd").write_bytes(ELF_BYTES)
+        r = subprocess.run(
+            ["bash", "-uc", '. "$1"; BIN=netd REFERENCE="$2/netd.reference"; '
+             'guest_reference_verdict "harland/tools/test_x_boot.sh netd-sha256" "$2/log" "$2/netd"',
+             "bash", str(REFERENCE_SH), str(tmp_path)],
+            capture_output=True, text=True,
+            env={**os.environ, "PROJECTS_DIR": str(REPO / "projects"), "OS_COMPILER": "ritz1"})
+        assert r.returncode == code and want in r.stdout, r.stdout + r.stderr
+
+    assert_rows(verdict, [
+        ("same", (line, ELF_BYTES, 0, "byte-identical: guest sha256")),
+        ("one byte", (line, bytes(changed), 1, "FAIL: the guest's netd is not the host's")),
+        ("where", (line, bytes(changed), 1, "first difference (byte offset, guest, host):   101 ")),
+        ("no line", ("[netd_restart] built\r\n", ELF_BYTES, 1, 'FAIL: no "SELFBUILD_SHA256 <hex>" line')),
+    ])
 
 
 def test_tier1_boot_reads_the_disk_through_goliath2():

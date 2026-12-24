@@ -279,8 +279,10 @@ bytes are exact and that no segment was retransmitted (W2).
 
 `rz build` already runs in the guest (the self-built ritz1 matches the host's,
 #5781). The path from a build in the guest to a live swap:
-1. **N1:** in a boot test, `rz build harland/system --bin netd` runs inside Indium,
-   and the result matches the host's build by hash.
+1. **N1 (done):** in a boot test, `rz build harland/system --bin netd` runs inside Indium,
+   and the result matches the host's build by hash:
+   `tools/test_netd_restart_boot.sh` for the debug build,
+   `tools/test_selfbuild_boot.sh netd-release` for the release one.
 2. **N2 (done):** `svc restart netd --binary <path>` restarts netd stop-start
    with that binary, after W3. It needs svcd (#6011), and the dev build is
    signed with the insecure local dev root (#6034, SUPERVISOR.md S-D6).
