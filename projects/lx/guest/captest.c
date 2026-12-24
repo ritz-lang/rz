@@ -4,7 +4,7 @@
    captest tasks   (in a 1 GiB guest) 1024 descriptors, then EMFILE; 1023
                    children, the first 127 each holding 6 MiB, then EAGAIN;
                    all reaped.
-   captest oom     (in the default guest) a child maps past guest memory
+   captest oom     (in a 128 MiB guest) a child maps past guest memory
                    and is refused ENOMEM; a child that touches what it
                    maps until no page is left is killed with SIGKILL.
 
@@ -32,7 +32,8 @@
 #define PAGE 4096L
 #define CHILD_MAP (6L * 1024 * 1024)
 #define OOM_CHUNK (4L * 1024 * 1024)
-/* lx's default guest, and four times it: more address space than lx gives. */
+/* The guest capinit runs `captest oom` in (--memory 128), and four times it:
+   more address space than lx gives it. */
 #define GUEST_BYTES (128L * 1024 * 1024)
 #define OOM_SPACE_CAP (4 * GUEST_BYTES)
 #define OOM_NOT_ENOMEM 254
