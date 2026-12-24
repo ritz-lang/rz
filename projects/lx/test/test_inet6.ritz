@@ -1,0 +1,116 @@
+# The IPv4 address behind an AF_INET6 sockaddr, and the sockaddr_in6 that
+# names an IPv4 address.
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
+import lib.netcall {
+    Inet4, SockError, AF_INET, AF_INET6, EADDRNOTAVAIL, EAFNOSUPPORT, EINVAL, ENETUNREACH,
+}
+
+const PORT: u16 = 8080
+
+# A sockaddr_in6 for `text`, port PORT, as the guest lays it out.
+[[test_helper]]
+fn raw6(text: StrView) -> [28]u8
+    var raw: [28]u8 = [0; 28]
+    raw[0] = AF_INET6 as u8
+    raw[2] = (PORT >> 8) as u8
+    raw[3] = (PORT & 0xFF) as u8
+    match Ipv6Addr.parse(text)
+        Ok(ip) =>
+            let bytes: [16]u8 = ip.to_bytes()
+            for i in 0..16
+                raw[8 + i] = bytes[i]
+        Err(_) =>
+            assert false, "the test's address parses"
+    raw
+
+[[test_helper]]
+fn addr6(text: StrView) -> SockAddr6
+    let raw: [28]u8 = raw6(text)
+    match SockAddr6.parse(@raw)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "a sockaddr_in6 parses"
+            unreachable("the assertion ended the test")
+
+fn failed(r: Result<Inet4, SockError>) -> i64
+    match r
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+[[test_helper]]
+fn is_at(r: Result<Inet4, SockError>, ip: [4]u8)
+    match r
+        Ok(a) =>
+            assert a.eq(Inet4 { ip: ip, port: PORT }), "the IPv4 address and the port"
+        Err(_) =>
+            assert false, "an address the guest has"
+
+[[test]]
+fn test_parse_refuses_a_short_or_foreign_sockaddr() -> i32
+    let raw: [28]u8 = raw6("::")
+    let whole: [u8] = @raw
+    match SockAddr6.parse(whole[0..SOCKADDR_IN6_MIN - 1])
+        Ok(_) =>
+            assert false, "one byte short"
+        Err(e) =>
+            assert e.errno() == EINVAL, "short is EINVAL"
+    assert SockAddr6.parse(whole[0..SOCKADDR_IN6_MIN]).is_ok(), "the scope id may be left out"
+    var four: [28]u8 = raw
+    four[0] = AF_INET as u8
+    match SockAddr6.parse(@four)
+        Ok(_) =>
+            assert false, "an AF_INET address"
+        Err(e) =>
+            assert e.errno() == EAFNOSUPPORT, "foreign family"
+    0
+
+[[test]]
+fn test_a_bind_to_any_is_every_ipv4_address_with_or_without_v6only() -> i32
+    is_at(addr6("::").to_bind(V6Only.Off), [0, 0, 0, 0])
+    is_at(addr6("::").to_bind(V6Only.On), [0, 0, 0, 0])
+    0
+
+[[test]]
+fn test_a_mapped_address_is_the_ipv4_one_unless_v6only() -> i32
+    let mapped: SockAddr6 = addr6("::ffff:10.0.2.2")
+    is_at(mapped.to_bind(V6Only.Off), [10, 0, 2, 2])
+    is_at(mapped.to_dial(V6Only.Off), [10, 0, 2, 2])
+    assert failed(mapped.to_bind(V6Only.On)) == EINVAL, "bind"
+    assert failed(mapped.to_dial(V6Only.On)) == ENETUNREACH, "connect"
+    0
+
+[[test]]
+fn test_an_address_the_guest_has_not_is_refused_as_without_ipv6() -> i32
+    let both: [2]V6Only = [V6Only.Off, V6Only.On]
+    for only in both
+        assert failed(addr6("::1").to_bind(only)) == EADDRNOTAVAIL, "bind ::1"
+        assert failed(addr6("::1").to_dial(only)) == EADDRNOTAVAIL, "connect ::1"
+        assert failed(addr6("2001:db8::7").to_bind(only)) == EADDRNOTAVAIL, "bind a global one"
+        assert failed(addr6("2001:db8::7").to_dial(only)) == ENETUNREACH, "connect to a global one"
+    0
+
+[[test]]
+fn test_a_connect_to_any_is_to_the_guest_itself() -> i32
+    is_at(addr6("::").to_dial(V6Only.Off), [127, 0, 0, 1])
+    assert failed(addr6("::").to_dial(V6Only.On)) == EADDRNOTAVAIL, "that would be ::1"
+    0
+
+[[test]]
+fn test_inet6_write_maps_a_peer_and_leaves_any_as_any() -> i32
+    var out: [28]u8 = [0xEE; 28]
+    assert inet6_write(Inet4 { ip: [10, 0, 2, 2], port: PORT }, @out), "it fits"
+    let want: [28]u8 = raw6("::ffff:10.0.2.2")
+    for i in 0..SOCKADDR_IN6_BYTES
+        assert out[i] == want[i], "::ffff:10.0.2.2, no flow label or scope"
+    assert inet6_write(Inet4 { ip: [0, 0, 0, 0], port: PORT }, @out), "it fits"
+    let any: [28]u8 = raw6("::")
+    for i in 0..SOCKADDR_IN6_BYTES
+        assert out[i] == any[i], "::"
+    let room: [u8] = @out
+    assert not inet6_write(Inet4.any(), room[0..SOCKADDR_IN6_BYTES - 1]), "one byte short"
+    0

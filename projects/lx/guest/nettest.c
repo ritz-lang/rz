@@ -1,6 +1,8 @@
 /* nettest: the guest's network interfaces as tools that inspect them see
  * them, one check per line: /proc/net/dev, then SIOCGIFCONF and the
- * per-interface ifreq ioctls busybox ifconfig makes, on an AF_INET socket.
+ * per-interface ifreq ioctls busybox ifconfig makes, on an AF_INET socket;
+ * then AF_INET6 servers: the pair nginx's stock config listens with, and a
+ * dual-stack one that serves an IPv4 client.
  *
  * No libc: every call is a raw syscall, so the numbers and structs are
  * exactly what musl's ioctl() and open() send. Each check prints
@@ -23,13 +25,31 @@ typedef unsigned char u8;
 #define SYS_write 1
 #define SYS_open 2
 #define SYS_close 3
+#define SYS_poll 7
 #define SYS_ioctl 16
 #define SYS_socket 41
+#define SYS_connect 42
+#define SYS_accept4 288
+#define SYS_bind 49
+#define SYS_listen 50
+#define SYS_getsockname 51
+#define SYS_setsockopt 54
 #define SYS_exit 60
 
 #define AF_INET 2
+#define AF_INET6 10
+#define SOCK_STREAM 1
 #define SOCK_DGRAM 2
+#define SOCK_NONBLOCK 0x800
+#define SOL_SOCKET 1
+#define SO_REUSEADDR 2
+#define IPPROTO_IPV6 41
+#define IPV6_V6ONLY 26
+#define POLLIN 1
+#define EAGAIN 11
 #define ENODEV 19
+#define EADDRNOTAVAIL 99
+#define ENETUNREACH 101
 
 #define SIOCGIFCONF 0x8912
 #define SIOCGIFFLAGS 0x8913
@@ -49,6 +69,14 @@ typedef unsigned char u8;
 static i64 sys3(i64 n, i64 a, i64 b, i64 c) {
     i64 ret;
     __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static i64 sys5(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e) {
+    i64 ret;
+    register i64 r10 __asm__("r10") = d;
+    register i64 r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
     return ret;
 }
 
@@ -220,7 +248,134 @@ static void interfaces(i64 sock) {
     result("eth9 is ENODEV", r == -ENODEV, "ret", r);
 }
 
-void _start(void) {
+struct in4 {
+    u16 family;
+    u16 port;
+    u8 addr[4];
+    u8 zero[8];
+};
+
+struct in6 {
+    u16 family;
+    u16 port;
+    u32 flow;
+    u8 addr[16];
+    u32 scope;
+};
+
+struct pollfd {
+    int fd;
+    u16 events;
+    u16 revents;
+};
+
+static u16 be16(u16 v) {
+    return (u16)((v << 8) | (v >> 8));
+}
+
+/* The last byte of an all-zero address: `::` for 0, `::1` for 1. */
+static struct in6 any6(u16 port, u8 last) {
+    struct in6 a = {AF_INET6, be16(port), 0, {0}, 0};
+    a.addr[15] = last;
+    return a;
+}
+
+static struct in4 at4(u16 port, u8 first, u8 last) {
+    struct in4 a = {AF_INET, be16(port), {first, 0, 0, last}, {0}};
+    return a;
+}
+
+/* True for ::ffff:127.0.0.1. */
+static int mapped_loopback(const u8 *a) {
+    static const u8 want[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
+    for (int i = 0; i < 16; i++) {
+        if (a[i] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A client at 127.0.0.1 through listener `lfd` on `port`: poll sees it,
+ * accept names it, and its bytes arrive. `size` is the peer's sockaddr's. */
+static i64 serve_loopback(const char *name, i64 lfd, u16 port, int size, struct in6 *peer) {
+    struct in4 to = at4(port, 127, 1);
+    i64 c = sys3(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    i64 r = sys3(SYS_connect, c, (i64)&to, sizeof to);
+    struct pollfd p = {(int)lfd, POLLIN, 0};
+    if (r == 0) {
+        r = sys3(SYS_poll, (i64)&p, 1, 5000);
+        r = r == 1 ? 0 : -1000 - r;
+    }
+    int n = sizeof *peer;
+    i64 a = r == 0 ? sys5(SYS_accept4, lfd, (i64)peer, (i64)&n, 0, 0) : r;
+    char got[4] = {0};
+    if (a >= 0) {
+        sys3(SYS_write, c, (i64)"six", 3);
+        r = sys3(SYS_read, a, (i64)got, 3);
+        sys3(SYS_close, a, 0, 0);
+    }
+    sys3(SYS_close, c, 0, 0);
+    result(name, a >= 0 && n == size && r == 3 && got[0] == 's' && got[2] == 'x', "ret", a >= 0 ? n : a);
+    return a;
+}
+
+static void inet6_servers(void) {
+    int on = 1;
+    int off = 0;
+    /* nginx's `listen 80; listen [::]:80`: it sets V6ONLY on the second. */
+    struct in4 any4 = at4(8600, 0, 0);
+    struct in6 six = any6(8600, 0);
+    i64 l4 = sys3(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    sys5(SYS_setsockopt, l4, SOL_SOCKET, SO_REUSEADDR, (i64)&on, 4);
+    i64 r = sys3(SYS_bind, l4, (i64)&any4, sizeof any4);
+    r = r == 0 ? sys3(SYS_listen, l4, 511, 0) : r;
+    result("listen 0.0.0.0", r == 0, "ret", r);
+    i64 l6 = sys3(SYS_socket, AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    result("socket AF_INET6", l6 >= 0, "errno", l6);
+    if (l6 < 0) {
+        return;
+    }
+    sys5(SYS_setsockopt, l6, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&on, 4);
+    r = sys3(SYS_bind, l6, (i64)&six, sizeof six);
+    r = r == 0 ? sys3(SYS_listen, l6, 511, 0) : r;
+    result("listen [::] beside it", r == 0, "ret", r);
+    struct in6 peer;
+    serve_loopback("0.0.0.0 serves 127.0.0.1", l4, 8600, sizeof(struct in4), &peer);
+    r = sys5(SYS_accept4, l6, 0, 0, 0, 0);
+    result("[::] V6ONLY hears no IPv4", r == -EAGAIN, "ret", r);
+    sys3(SYS_close, l4, 0, 0);
+    sys3(SYS_close, l6, 0, 0);
+
+    six = any6(8601, 0);
+    i64 dual = sys3(SYS_socket, AF_INET6, SOCK_STREAM, 0);
+    sys5(SYS_setsockopt, dual, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&off, 4);
+    r = sys3(SYS_bind, dual, (i64)&six, sizeof six);
+    r = r == 0 ? sys3(SYS_listen, dual, 511, 0) : r;
+    result("listen dual-stack [::]", r == 0, "ret", r);
+    r = serve_loopback("[::] serves 127.0.0.1", dual, 8601, sizeof(struct in6), &peer);
+    result("its peer is ::ffff:127.0.0.1", r >= 0 && peer.family == AF_INET6 && mapped_loopback(peer.addr), "family", peer.family);
+    struct in6 name;
+    int n = sizeof name;
+    r = sys3(SYS_getsockname, dual, (i64)&name, (i64)&n);
+    result("getsockname [::]", r == 0 && n == sizeof name && name.family == AF_INET6 && name.port == be16(8601), "len", r == 0 ? n : r);
+    sys3(SYS_close, dual, 0, 0);
+
+    /* musl's getaddrinfo ranks an address by a datagram connect to it. */
+    i64 d = sys3(SYS_socket, AF_INET6, SOCK_DGRAM, 0);
+    struct in6 lo = any6(65535, 1);
+    r = sys3(SYS_connect, d, (i64)&lo, sizeof lo);
+    result("connect ::1 is EADDRNOTAVAIL", r == -EADDRNOTAVAIL, "ret", r);
+    struct in6 far = any6(65535, 1);
+    far.addr[0] = 0x20;
+    far.addr[1] = 0x01;
+    r = sys3(SYS_connect, d, (i64)&far, sizeof far);
+    result("connect 2001::1 is ENETUNREACH", r == -ENETUNREACH, "ret", r);
+    sys3(SYS_close, d, 0, 0);
+}
+
+/* The kernel enters with the stack 8 bytes off what the ABI promises a function. */
+__attribute__((force_align_arg_pointer)) void _start(void) {
     proc_net_dev();
     i64 sock = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
     result("socket", sock >= 0, "errno", sock);
@@ -228,6 +383,7 @@ void _start(void) {
         interfaces(sock);
         sys3(SYS_close, sock, 0, 0);
     }
+    inet6_servers();
     /* One write, so the verdict reaches a shared log whole. */
     static char line[64] = "nettest: done ";
     int at = (int)len(line);

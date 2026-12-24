@@ -25,7 +25,7 @@
 # serves no package.
 #
 # Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
-# /proc/net/dev and the interface ioctls, and `linux ip addr` and `linux
+# /proc/net/dev, the interface ioctls and AF_INET6 servers, and `linux ip addr` and `linux
 # ifconfig` show eth0 on netd's lx0 bridge; then `linux apk add git curl`
 # (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
 # tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
@@ -68,9 +68,9 @@
 # Boot 5 (`-- stage=serve`) needs none of the others. A shell from `linux -p
 # 8080:80` shows an address of its own on lx0 in `ip addr`, installs nginx
 # from the mirror and starts it, all in the default guest memory; the host
-# gets the welcome page through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
-# Alpine's nginx answers 404 until it is given a site, so the shell writes
-# one that serves the page the package installs.
+# gets nginx's answer through QEMU's hostfwd of 127.0.0.1:SERVE_PORT. The
+# config is the package's own, which listens on 0.0.0.0:80 and [::]:80 and
+# answers 404 to everything.
 #
 # A sixth boot logs in to Prism and repeats the clone and build from a tile.
 #
@@ -317,14 +317,14 @@ start_fixture() {
 }
 
 # start_fetch NAME: ask the guest's published port for a page until nginx's
-# welcome page comes back, kept as $LOGDIR/page-NAME.html. stop_mirror ends it.
+# 404 comes back, kept as $LOGDIR/page-NAME.html. stop_mirror ends it.
 start_fetch() {
     local page="$LOGDIR/page-$1.html"
     rm -f "$page"
     (
         while :; do
-            if curl -fsS --max-time 10 "http://127.0.0.1:$SERVE_PORT/" -o "$WORK/page" 2>/dev/null \
-                && grep -q "Welcome to nginx!" "$WORK/page"; then
+            if [ "$(curl -sS --max-time 10 "http://127.0.0.1:$SERVE_PORT/" -o "$WORK/page" -w '%{http_code}' 2>/dev/null)" = 404 ] \
+                && grep -q "<center>nginx" "$WORK/page"; then
                 mv "$WORK/page" "$page"
                 exit 0
             fi
@@ -439,7 +439,7 @@ if stage == "install":
 elif stage == "net":
     marks = [
         b"linuxinit: start",
-        b"nettest: done 18/18",
+        b"nettest: done 29/29",
         b"/16 brd 10.88.255.255 scope global eth0",
         b"  Bcast:10.88.255.255  Mask:255.255.0.0",
         b"linuxinit: interfaces ok",
@@ -496,7 +496,7 @@ elif stage == "serve":
     if b"GET /alpine/main/x86_64/nginx-" not in served:
         bad("the mirror served no nginx")
     if not os.path.exists(sys.argv[7]):
-        bad("the host never got nginx's welcome page")
+        bad("the host never got nginx's answer")
 elif stage == "storm":
     marks = [
         b"linuxinit: start",
@@ -570,7 +570,7 @@ fi
 if wants serve; then
     boot serve serve || exit 1
     check serve serve || exit 1
-    echo "PASS (serve): linux -p $GUEST_SERVE_PORT:80, an address of its own, apk add nginx and nginx on the default memory, the host got its page"
+    echo "PASS (serve): linux -p $GUEST_SERVE_PORT:80, an address of its own, apk add nginx and nginx with its stock config on the default memory, the host got its page"
 fi
 if ! wants prism; then
     exit 0

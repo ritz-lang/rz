@@ -91,7 +91,9 @@ pub const EPROTONOSUPPORT: i64 = -93
 pub const EOPNOTSUPP: i64 = -95
 pub const EAFNOSUPPORT: i64 = -97
 pub const EADDRINUSE: i64 = -98
+pub const EADDRNOTAVAIL: i64 = -99
 pub const ENETDOWN: i64 = -100
+pub const ENETUNREACH: i64 = -101
 pub const ECONNRESET: i64 = -104
 pub const EISCONN: i64 = -106
 pub const ENOTCONN: i64 = -107
@@ -130,10 +132,12 @@ const LOOPBACK_NET: u8 = 127
 
 # Why a socket call fails before the host is asked.
 pub enum SockError
-    BadAddr                 # not a sockaddr_in
-    Family                  # a family other than AF_INET
+    BadAddr                 # not a sockaddr of the socket's family
+    Family                  # a family the socket, or lxk, does not speak
     Type                    # neither SOCK_STREAM nor SOCK_DGRAM
     Full                    # SOCK_CAP sockets are open or closing
+    NoAddress               # an address the guest has not
+    NoRoute                 # a network the guest does not reach
 
 impl SockError
     # The negative Linux errno the guest sees.
@@ -143,6 +147,8 @@ impl SockError
             Family => EAFNOSUPPORT
             Type => EPROTONOSUPPORT
             Full => EMFILE
+            NoAddress => EADDRNOTAVAIL
+            NoRoute => ENETUNREACH
 
 # A guest socket's kind, as the stage stores it.
 pub enum SockKind: u8
@@ -193,6 +199,10 @@ impl Inet4
             if self.ip[i] != other.ip[i]
                 return false
         true
+
+    # True for 0.0.0.0, every address of the guest.
+    pub fn is_any_host(self: @Inet4) -> bool
+        self.ip[0] == 0 and self.ip[1] == 0 and self.ip[2] == 0 and self.ip[3] == 0
 
     # A Linux sockaddr_in in the first sixteen bytes of `out`. False when
     # `out` is shorter.
@@ -264,7 +274,7 @@ pub fn open_kind(domain: u64, kind: u64) -> Result<SockKind, SockError>
     let base: u64 = kind & SOCK_TYPE_MASK
     if domain == AF_UNIX and base == SOCK_STREAM
         return Ok(SockKind.Stream)
-    if domain != AF_INET
+    if domain != AF_INET and domain != AF_INET6
         return Err(SockError.Family)
     if base == SOCK_STREAM
         return Ok(SockKind.Stream)
@@ -379,6 +389,7 @@ pub fn stage_answer(buf: [u8], answer: Answer) -> bool
 # What a socket was made as.
 pub enum SockFamily
     Inet
+    Inet6                   # its peers are IPv4 ones all the same (lib.inet6)
     Unix(bool)              # its peer is a socket file's server; true once that has the key
 
 struct GuestSock
@@ -522,7 +533,20 @@ impl SockTable
     pub fn is_unix(self: @SockTable, id: i64) -> bool
         match self.family_of(id)
             Unix(_) => true
-            Inet => false
+            Inet | Inet6 => false
+
+    # True when open socket `id` is AF_INET6.
+    pub fn is_inet6(self: @SockTable, id: i64) -> bool
+        match self.family_of(id)
+            Inet6 => true
+            Inet | Unix => false
+
+    # True when open socket `id` is AF_INET6 with IPV6_V6ONLY on. The guest
+    # has no IPv6 network, so nothing ever reaches such a socket.
+    pub fn is_v6_only(self: @SockTable, id: i64) -> bool
+        match self.options_of(id)
+            Some(opts) => opts.is_v6_only() and self.is_inet6(id)
+            None => false
 
     # The kind of open socket `id`, or None.
     pub fn kind_of(self: @SockTable, id: i64) -> Option<SockKind>
@@ -609,10 +633,40 @@ impl SockTable
     # has one more candidate than there are open sockets.
     pub fn loopback_address(self: @SockTable) -> Option<Inet4>
         for i in 0..(SOCK_CAP + 1)
-            let addr: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: (49152 + i) as u16 }
-            if not self.bound(addr)
-                return Some(addr)
+            let port: u16 = (49152 + i) as u16
+            if not self.port_named(port)
+                return Some(Inet4 { ip: [127, 0, 0, 1], port: port })
         None
+
+    # True when some socket is bound to `port`, of any address.
+    fn port_named(self: @SockTable, port: u16) -> bool
+        for id in 0..SOCK_CAP
+            match self.local_of(id)
+                Some(a) =>
+                    if a.port == port
+                        return true
+                None => pass
+        false
+
+    # True when a V6ONLY socket of `id`'s kind has `port` and the two do not
+    # both ask to share it. An IPv4 socket on the port is no obstacle.
+    pub fn v6_port_taken(self: @SockTable, id: i64, port: u16) -> bool
+        for other in 0..SOCK_CAP
+            if other == id or not self.is_v6_only(other)
+                continue
+            if self.is_datagram(other) != self.is_datagram(id)
+                continue
+            match self.local_of(other)
+                Some(a) =>
+                    if a.port == port and not (self.shares_port(id) and self.shares_port(other))
+                        return true
+                None => pass
+        false
+
+    fn shares_port(self: @SockTable, id: i64) -> bool
+        match self.options_of(id)
+            Some(opts) => opts.shares_port()
+            None => false
 
     # The datagram socket bound to `addr`.
     pub fn datagram_at(self: @SockTable, addr: Inet4) -> Option<i64>
@@ -641,12 +695,17 @@ impl SockTable
                 None => pass
         false
 
+    # The listener a connection to `addr` reaches: the one on that address,
+    # else one on every address that takes IPv4 peers.
     pub fn listener(self: @SockTable, addr: Inet4) -> Option<i64>
+        var wide: Option<i64> = None
         for id in 0..SOCK_CAP
             if self.is_listening(id)
                 match self.local_of(id)
                     Some(a) =>
                         if a.eq(addr)
                             return Some(id)
+                        if a.is_any_host() and a.port == addr.port and not self.is_v6_only(id)
+                            wide = Some(id)
                     None => pass
-        None
+        wide

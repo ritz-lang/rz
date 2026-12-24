@@ -12,8 +12,11 @@ import lib.netcall {
     SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, STAGE_HEAD_BYTES, STAGE_NONBLOCK,
 }
 import lib.sockopt {
-    OptValue, SockOpts, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF, SO_TYPE
+    OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF,
+    SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
 }
+
+const AF_PACKET: u64 = 17
 
 fn sockaddr(ip: [4]u8, port: u16) -> [16]u8
     var raw: [16]u8 = [0; 16]
@@ -48,7 +51,7 @@ fn test_inet4_parse_refuses_short_and_foreign_addresses() -> i32
     six[0] = AF_INET6 as u8
     match inet4_parse(@six)
         Ok(_) =>
-            assert false, "AF_INET6 is not served"
+            assert false, "lib.inet6 reads those"
         Err(e) =>
             assert e.errno() == EAFNOSUPPORT, "foreign family"
     0
@@ -67,6 +70,7 @@ fn test_inet4_write_round_trips() -> i32
     var short: [8]u8 = [0; 8]
     assert not a.write(@short), "eight bytes do not"
     assert not Inet4.any().eq(a), "any is no peer"
+    assert Inet4.any().is_any_host() and not a.is_any_host(), "0.0.0.0 alone is every address"
     0
 
 [[test]]
@@ -87,15 +91,25 @@ fn test_open_kind_takes_stream_and_datagram_inet_sockets() -> i32
                     assert false, "datagram"
         Err(_) =>
             assert false, "AF_INET datagram"
+    match open_kind(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)
+        Ok(k) =>
+            assert k == SockKind.Stream, "an AF_INET6 stream"
+        Err(_) =>
+            assert false, "AF_INET6 stream"
+    match open_kind(AF_INET6, SOCK_DGRAM)
+        Ok(k) =>
+            assert k == SockKind.Dgram, "an AF_INET6 datagram socket"
+        Err(_) =>
+            assert false, "AF_INET6 datagram"
     0
 
 [[test]]
 fn test_open_kind_refuses_other_families_and_types() -> i32
-    match open_kind(AF_INET6, SOCK_DGRAM)
+    match open_kind(AF_PACKET, SOCK_DGRAM)
         Ok(_) =>
-            assert false, "musl falls back to AF_INET on EAFNOSUPPORT"
+            assert false, "no raw frames"
         Err(e) =>
-            assert e.errno() == EAFNOSUPPORT, "inet6"
+            assert e.errno() == EAFNOSUPPORT, "AF_PACKET"
     match open_kind(AF_UNIX, SOCK_DGRAM)
         Ok(_) =>
             assert false, "syslog falls back without /dev/log"
@@ -470,4 +484,86 @@ fn test_a_unix_stream_is_told_from_an_inet_one() -> i32
     table.discard(unix)
     let again: i64 = table.open(SockKind.Stream, false).unwrap()
     assert again == unix and not table.is_unix(again), "a new socket starts plain"
+    0
+
+# A new AF_INET6 socket with option `name` of `level` on, bound to `port`
+# of every address.
+[[test_helper]]
+fn bound6(table: @&SockTable, level: u64, name: u64, port: u16) -> i64
+    let id: i64 = opened(table, SockKind.Stream, false)
+    table.set_family(id, SockFamily.Inet6)
+    turn_on(table, id, level, name)
+    table.set_local(id, Inet4 { ip: [0, 0, 0, 0], port: port })
+    id
+
+[[test_helper]]
+fn turn_on(table: @&SockTable, id: i64, level: u64, name: u64)
+    var opts: SockOpts = table.options_of(id).unwrap()
+    let on: [4]u8 = [1, 0, 0, 0]
+    match opts.set(level, name, @on)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the option is taken"
+    table.set_options(id, opts)
+
+[[test]]
+fn test_only_an_inet6_socket_is_v6_only() -> i32
+    var table: SockTable = SockTable.new()
+    let six: i64 = bound6(@&table, IPPROTO_IPV6, IPV6_V6ONLY, 80)
+    assert table.is_inet6(six) and table.is_v6_only(six), "IPV6_V6ONLY on AF_INET6"
+    let dual: i64 = opened(@&table, SockKind.Stream, false)
+    table.set_family(dual, SockFamily.Inet6)
+    assert table.is_inet6(dual) and not table.is_v6_only(dual), "off until it is set"
+    let four: i64 = opened(@&table, SockKind.Stream, false)
+    turn_on(@&table, four, IPPROTO_IPV6, IPV6_V6ONLY)
+    assert not table.is_inet6(four) and not table.is_v6_only(four), "never an AF_INET one"
+    0
+
+[[test]]
+fn test_a_listener_on_every_address_hears_loopback_unless_v6_only() -> i32
+    var table: SockTable = SockTable.new()
+    let six: i64 = bound6(@&table, IPPROTO_IPV6, IPV6_V6ONLY, 80)
+    table.set_listening(six)
+    let http: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 80 }
+    assert table.listener(http).is_none(), "a V6ONLY listener takes no IPv4 peer"
+    let four: i64 = opened(@&table, SockKind.Stream, false)
+    table.set_local(four, Inet4 { ip: [0, 0, 0, 0], port: 80 })
+    assert table.listener(http).is_none(), "bound, not listening"
+    table.set_listening(four)
+    assert table.listener(http).unwrap_or(-1) == four, "0.0.0.0:80 beside [::]:80"
+    let other: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 81 }
+    assert table.listener(other).is_none(), "another port"
+    let exact: i64 = opened(@&table, SockKind.Stream, false)
+    table.set_local(exact, http)
+    table.set_listening(exact)
+    assert table.listener(http).unwrap_or(-1) == exact, "the address itself comes first"
+    0
+
+[[test]]
+fn test_a_v6_only_port_is_taken_by_another_v6_only_socket_that_does_not_share() -> i32
+    var table: SockTable = SockTable.new()
+    let first: i64 = bound6(@&table, IPPROTO_IPV6, IPV6_V6ONLY, 80)
+    let second: i64 = opened(@&table, SockKind.Stream, false)
+    table.set_family(second, SockFamily.Inet6)
+    turn_on(@&table, second, IPPROTO_IPV6, IPV6_V6ONLY)
+    assert table.v6_port_taken(second, 80), "the first has it"
+    assert not table.v6_port_taken(second, 81), "another port"
+    assert not table.v6_port_taken(first, 80), "its own port"
+    turn_on(@&table, second, SOL_SOCKET, SO_REUSEADDR)
+    assert table.v6_port_taken(second, 80), "only one asks to share"
+    turn_on(@&table, first, SOL_SOCKET, SO_REUSEADDR)
+    assert not table.v6_port_taken(second, 80), "both do"
+    let dgram: i64 = opened(@&table, SockKind.Dgram, false)
+    assert not table.v6_port_taken(dgram, 80), "UDP has ports of its own"
+    let four: i64 = opened(@&table, SockKind.Stream, false)
+    table.set_local(four, Inet4 { ip: [0, 0, 0, 0], port: 90 })
+    assert not table.v6_port_taken(second, 90), "an IPv4 socket's port is another"
+    0
+
+[[test]]
+fn test_a_free_loopback_port_is_no_other_sockets() -> i32
+    var table: SockTable = SockTable.new()
+    let free: Inet4 = table.loopback_address().unwrap()
+    let _six: i64 = bound6(@&table, IPPROTO_IPV6, IPV6_V6ONLY, free.port)
+    assert table.loopback_address().unwrap().port != free.port, "a port bound on every address"
     0
