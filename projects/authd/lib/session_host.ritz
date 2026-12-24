@@ -18,7 +18,7 @@
 # loses its grant on the job and its end of the line with the session.
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_RECV }
-import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_TYPE_POWER, seed_of_type }
+import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_RIGHT_INSPECT, CAP_TYPE_POWER, seed_of_type }
 import ritzlib.cap { CAP_RIGHT_INHERIT, CAP_RIGHT_SEND, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -32,7 +32,7 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import lib.account { Account, Grant }
+import lib.account { Account, Bundle, Grant }
 import lib.authd { Host, JobId }
 import lib.keys { UserKeys }
 import lib.login_env { login_environment }
@@ -56,6 +56,9 @@ const SESSION_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
 # of its job. The seed drops SEED.
 const SESSION_AUDIO_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
 
+# The network service's: capturing packets, passed on to what the session starts.
+const SESSION_CAPTURE_RIGHTS: u32 = CAP_RIGHT_INSPECT | CAP_RIGHT_INHERIT | CAP_RIGHT_GRANT
+
 # Where a session's programs run, which decides how they reach the GPU and
 # AUDIO.
 pub enum SessionSeat
@@ -75,17 +78,27 @@ impl SessionSeat
             Console => SESSION_AUDIO_RIGHTS | CAP_RIGHT_INHERIT
             Display => SESSION_AUDIO_RIGHTS
 
+    # The rights on the network service a session with `bundle` is given:
+    # an administrator may capture packets, from the console. None for any
+    # other session: a capture shows every process's plaintext, and on a
+    # display the session has apps and no way to give it to only one.
+    pub fn capture_rights(self: SessionSeat, bundle: Bundle) -> Option<u32>
+        match self
+            Console => if bundle.is_admin() then Some(SESSION_CAPTURE_RIGHTS) else None
+            Display => None
+
     # The session program's argument naming its seat.
     pub fn flag(self: SessionSeat) -> StrView
         match self
             Console => "--console"
             Display => "--prism"
 
-# The devices authd narrows a copy of into each session it starts: None for
-# one init did not give it.
+# What authd narrows a copy of into the sessions it starts: None for one
+# init did not give it.
 pub struct SessionDevices
     gpu: Option<CapHandle>
     audio: Option<CapHandle>
+    network: Option<CapHandle>  # SERVICE on netd: capturing packets
 
 # The process on a display that people log in through: prism-session.
 pub struct Seat
@@ -120,7 +133,7 @@ pub struct SessionHost
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
     hypervisor: CapHandle       # making a VM, for accounts granted it
-    devices: SessionDevices     # what each session's GPU and AUDIO are narrowed from
+    devices: SessionDevices     # what each session's copies are narrowed from
     seat: Option<Seat>          # None: the text console
     seat_pid: Option<u32>       # the seat's pid, once it has said Hello
     sessions: Vec<Running>
@@ -242,6 +255,9 @@ impl SessionHost
         let seat: SessionSeat = self.seat_kind()
         seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), held)?
         seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), held)?
+        match seat.capture_rights(account.bundle)
+            Some(rights) => seed_narrowed(@&cmd, self.devices.network, rights, held)?
+            None => pass
         if account.bundle.grants(Grant.Power)
             seed_narrowed(@&cmd, seed_of_type(CAP_TYPE_POWER), CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT, held)?
         if account.bundle.grants(Grant.Hypervisor)

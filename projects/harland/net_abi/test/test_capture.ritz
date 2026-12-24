@@ -1,0 +1,174 @@
+# The capture ABI the network service and a capturer share: each constant
+# and offset is stated here, so a field added, resized or moved fails.
+
+import net_abi.app {
+    APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, APP_CAPTURE_START, APP_CAPTURE_STOP, EV_CAPTURE,
+    app_addr_v4,
+}
+import net_abi.capture {
+    CaptureDirection, CaptureFilter, CaptureStart, CaptureGrant, CaptureHeader, CaptureRecord,
+    capture_start_of, capture_grant_of, capture_stride, capture_ring_bytes, CAPTURE_MAGIC,
+    CAPTURE_RUNNING, CAPTURE_ENDED, CAPTURE_HEADER_BYTES, CAPTURE_RECORD_BYTES,
+    CAPTURE_START_BYTES, CAPTURE_GRANT_BYTES, CAPTURE_SLOTS_MAX,
+    CAPTURE_SLOTS_DEFAULT, CAPTURE_SNAPLEN_MAX, CAPTURE_SNAPLEN_DEFAULT,
+}
+
+const MIB: u64 = 1024 * 1024
+const ETHERTYPE_IPV4: u16 = 0x0800
+const PROTO_UDP: u8 = 17
+
+var g_header: CaptureHeader
+var g_record: CaptureRecord
+
+fn dns_to_gateway() -> CaptureStart
+    CaptureStart {
+        snaplen: 0x0102, slots: 0x0400,
+        filter: CaptureFilter {
+            direction: CaptureDirection.Sent, protocol: PROTO_UDP, ethertype: ETHERTYPE_IPV4,
+            port: 0x1234, host: app_addr_v4([10, 0, 2, 2]),
+        },
+    }
+
+fn ring_header() -> CaptureHeader
+    CaptureHeader {
+        magic: CAPTURE_MAGIC, stride: 152, slots: 4, snaplen: 128, state: CAPTURE_RUNNING, _pad: 0,
+        head: 0, _rest: [0; 4],
+    }
+
+[[test]]
+fn test_capture_kinds() -> i32
+    assert APP_CAPTURE_START == 17, "start"
+    assert APP_CAPTURE_STOP == 18, "stop"
+    assert EV_CAPTURE == 30, "the ring's grant"
+    0
+
+[[test]]
+fn test_capture_ring_layout() -> i32
+    assert sizeof(CaptureHeader) == 64 and CAPTURE_HEADER_BYTES == 64, "the header"
+    let h: u64 = @g_header as u64
+    assert @g_header.stride as u64 - h == 4, "stride"
+    assert @g_header.slots as u64 - h == 8, "slots"
+    assert @g_header.snaplen as u64 - h == 12, "snaplen"
+    assert @g_header.state as u64 - h == 16, "state"
+    assert @g_header.head as u64 - h == 24, "head"
+    assert sizeof(CaptureRecord) == 24 and CAPTURE_RECORD_BYTES == 24, "the record"
+    let r: u64 = @g_record as u64
+    assert @g_record.ts_sec as u64 - r == 8, "a pcap packet header follows seq"
+    assert @g_record.ts_usec as u64 - r == 12, "microseconds"
+    assert @g_record.incl_len as u64 - r == 16, "captured length"
+    assert @g_record.orig_len as u64 - r == 20, "wire length"
+    assert CAPTURE_MAGIC == 0x3150434E, "NCP1"
+    assert CAPTURE_RUNNING == 1 and CAPTURE_ENDED == 2, "states"
+    0
+
+[[test]]
+fn test_capture_ring_sizes() -> i32
+    assert capture_stride(128) == 152, "24 and 128 are aligned already"
+    assert capture_stride(1) == 32, "rounded up to 8"
+    assert capture_ring_bytes(4, 128) == 64 + 4 * 152, "header and slots"
+    assert capture_ring_bytes(CAPTURE_SLOTS_MAX, CAPTURE_SNAPLEN_MAX) <= 16 * MIB, "one shared-memory object holds the largest"
+    assert CAPTURE_SNAPLEN_DEFAULT == 128 and CAPTURE_SNAPLEN_MAX == 1514, "snaplen"
+    assert CAPTURE_SLOTS_DEFAULT == 1024, "slots"
+    0
+
+[[test]]
+fn test_capture_start_bytes() -> i32
+    let w: [32]u8 = dns_to_gateway().encode()
+    assert CAPTURE_START_BYTES == 32, "its length"
+    let head: [16]u8 = [2, 1, 0, 0, 0, 4, 0, 0, 2, 17, 0, 8, 0x34, 0x12, APP_ADDR_V4, 0]
+    for i in 0..16
+        assert w[i] == head[i], "a field's place"
+    assert w[16] == 10 and w[19] == 2 and w[20] == 0, "the host, zero-filled"
+    0
+
+[[test]]
+fn test_capture_start_round_trips() -> i32
+    let w: [32]u8 = dns_to_gateway().encode()
+    match capture_start_of(@w)
+        Some(s) =>
+            assert s.snaplen == 0x0102 and s.slots == 0x0400, "sizes"
+            assert s.filter.direction == CaptureDirection.Sent, "direction"
+            assert s.filter.protocol == PROTO_UDP, "protocol"
+            assert s.filter.ethertype == ETHERTYPE_IPV4, "ethertype"
+            assert s.filter.port == 0x1234, "port"
+            assert s.filter.host.family == APP_ADDR_V4, "host family"
+            assert s.filter.host.bytes[0] == 10 and s.filter.host.bytes[3] == 2, "host"
+        None =>
+            assert false, "a whole request decodes"
+    0
+
+# Whether the request with byte `at` replaced by `value` decodes.
+fn decodes_with(at: i64, value: u8) -> bool
+    var w: [32]u8 = dns_to_gateway().encode()
+    w[at] = value
+    capture_start_of(@w).is_some()
+
+[[test]]
+fn test_capture_start_refuses_bad_fields() -> i32
+    let w: [32]u8 = dns_to_gateway().encode()
+    let all: [u8] = @w
+    assert capture_start_of(all[0..31]).is_none(), "short"
+    assert capture_start_of(all[0..0]).is_none(), "empty"
+    assert not decodes_with(1, 0x06), "a snaplen past the maximum"
+    assert not decodes_with(2, 1), "a large snaplen"
+    assert not decodes_with(4, 1), "slots not a power of two"
+    assert not decodes_with(5, 0x20), "8192 slots"
+    assert not decodes_with(5, 0), "no slots"
+    assert not decodes_with(8, 3), "no such direction"
+    assert not decodes_with(14, 3), "no such family"
+    assert not decodes_with(15, 1), "the pad byte"
+    assert decodes_with(14, APP_ADDR_NONE) and decodes_with(14, APP_ADDR_V6), "each family"
+    0
+
+[[test]]
+fn test_capture_start_refuses_a_zero_snaplen() -> i32
+    var s: CaptureStart = dns_to_gateway()
+    s.snaplen = 0
+    let w: [32]u8 = s.encode()
+    assert capture_start_of(@w).is_none(), "nothing would be kept"
+    s.snaplen = CAPTURE_SNAPLEN_MAX
+    let most: [32]u8 = s.encode()
+    assert capture_start_of(@most).is_some(), "a whole frame is allowed"
+    0
+
+[[test]]
+fn test_capture_grant_round_trips() -> i32
+    let g = CaptureGrant { handle: 0x0000_0007_0000_0005, bytes: 0x9840 }
+    let w: [16]u8 = g.encode()
+    assert CAPTURE_GRANT_BYTES == 16, "its length"
+    assert w[0] == 5 and w[4] == 7 and w[8] == 0x40 and w[9] == 0x98, "little-endian"
+    let all: [u8] = @w
+    match capture_grant_of(all)
+        Some(back) =>
+            assert back.handle == g.handle and back.bytes == g.bytes, "both fields"
+        None =>
+            assert false, "a whole grant decodes"
+    assert capture_grant_of(all[0..15]).is_none(), "short"
+    0
+
+[[test]]
+fn test_capture_filter_all_sets_nothing() -> i32
+    let f: CaptureFilter = CaptureFilter.all()
+    assert f.direction == CaptureDirection.Both, "both ways"
+    assert f.protocol == 0 and f.ethertype == 0 and f.port == 0, "any packet"
+    assert f.host.family == APP_ADDR_NONE, "any host"
+    0
+
+[[test]]
+fn test_capture_header_fits_only_its_own_ring() -> i32
+    let bytes: u64 = 64 + 4 * 152
+    assert ring_header().fits(bytes), "exactly"
+    assert not ring_header().fits(bytes - 1), "one byte short"
+    var h: CaptureHeader = ring_header()
+    h.magic = 0
+    assert not h.fits(bytes), "no magic"
+    h = ring_header()
+    h.stride = 160
+    assert not h.fits(MIB), "a stride that is not its snaplen's"
+    h = ring_header()
+    h.slots = 3
+    assert not h.fits(MIB), "slots not a power of two"
+    h = ring_header()
+    h.snaplen = CAPTURE_SNAPLEN_MAX + 1
+    assert not h.fits(MIB), "a snaplen past the maximum"
+    0

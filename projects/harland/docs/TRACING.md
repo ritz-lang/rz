@@ -93,7 +93,7 @@ Every frame crosses netd: the NIC's driver is a library inside it (RING2_NET.md,
 - **The hooks:** where netd's run loop hands a received frame to netstack, and where it hands a frame to the NIC's `Queue` to send. When no capture is running, each hook is one load and one branch.
 - **The ring:** shared memory netd writes and the capturer maps read-only, with the same overwrite-and-count-drops rule as §1. Each record is a pcap packet header (seconds, microseconds, captured length, wire length) and the first `snaplen` bytes (default 128, up to 1514). A full ring drops; netd never waits.
 - **The filter** is a fixed struct netd evaluates before copying: direction, ethertype, IP protocol, one host, one port. No BPF in v1. It covers `host`, `port`, `tcp`/`udp`/`icmp` and `and`, which is most of what tcpdump is used for.
-- **Authority:** `CaptureStart` is a message on netd's control exchange. netd accepts it only from a client whose handle to the netd service carries `CAP_RIGHT_INSPECT`. Init grants that to the admin session, not to apps, because a capture shows other processes' plaintext.
+- **Authority:** `CaptureStart` is a message on netd's control exchange. netd accepts it only from a client that held `CAP_RIGHT_INSPECT` on the network service when it attached. Every program in an administrator's console session may capture (decided, #6566): init and authd give the session the right and what it starts inherits it. No other session gets it, because a capture shows other processes' plaintext.
 
 ### 7. `tcpdump`: standard pcap out
 
@@ -132,8 +132,8 @@ T1 comes first. T2 and T3 need T1. T4 and T5 need nothing from T1-T3 and can run
 The first slice is narrower than §1-§7. Its syscall ring is kernel-held
 and read by copy through `TraceRead`, gated by `CAP_TYPE_TRACE`, not the
 shared-memory ring `TraceAttach` maps (§1, §2); T1 replaces it. dash's
-column (§5, T3) has landed. Packet capture (§6) is in `pcap/` but not yet
-in netd.
+column (§5, T3) has landed. So has netd's capture ring (§6, T4); `tcpdump`
+(§7, T5) has not.
 
 The ring, the allow-or-deny decision, the attach text and the pcap bytes
 live in `trace_abi/` and `pcap/`; the event's 16 bytes are
@@ -241,10 +241,52 @@ the full length. A full channel drops the new copy and counts it.
 and empties the channel; a savefile that does not fit is refused and the
 channel keeps its frames.
 
-netd does not capture yet. A capture there needs a read-and-clear path to
-the channel behind `CAP_TYPE_TRACE`; until that exists netd keeps no
-copy. `pcap-write PATH` writes two fixed frames through the channel and
-its drain, the path a capture will take.
+`pcap-write PATH` writes two fixed frames through the channel and its
+drain. netd does not use this channel: it writes the shared ring below.
+
+#### The capture in netd
+
+`net_capture_start` (`libnet/src/client.ritz`) sends `APP_CAPTURE_START`
+with a `CaptureStart` (`net_abi/src/capture.ritz`): the snaplen (128 by
+default, 1514 at most), the number of slots (1024 by default, 2 to 4096, a
+power of two) and the `CaptureFilter`. netd makes the ring, grants the
+caller a READ handle to it and answers `EV_CAPTURE` with the handle and the
+size; `CaptureReader` (`libnet/src/capture_ring.ritz`) reads it.
+`net_capture_stop` ends the capture, and so does closing the exchange.
+
+- **Hooks:** a received frame before netstack parses it, on netd's own
+  receive queues and on the frame seat, and a frame as it is handed to the
+  NIC's `Queue`. With no capture each is one load and one branch
+  (`NetSvc.capture.on`).
+- **What is not seen:** traffic of a process that owns a queue pair or a
+  virtual function, which never enters netd, and frames between containers
+  on lx0. A sent frame is recorded as the NIC gets it: a checksum the NIC
+  fills in is not filled in yet, and a segment the NIC splits is one
+  record, whose wire length can exceed 1514.
+- **Overwrite:** each slot carries its own sequence. netd never waits: it
+  overwrites the oldest record, and the reader counts what it missed. The
+  reader polls; netd does not wake it.
+- **Time:** wall-clock seconds and microseconds, from the monotonic clock
+  and the offset between the two at the start. A clock set during a capture
+  does not move its timestamps.
+- **One capture at a time.** A second start is `Busy`. A live swap of netd
+  ends the capture; the capturer starts another.
+- **Authority:** the right is `CAP_RIGHT_INSPECT` on the network service (a
+  `CAP_SERVICE` entry, object 0). The kernel reports it to netd with the
+  attach (`EVENT_INSPECT`), and with each exchange a live swap hands over,
+  so gaining the right later takes a new exchange. Without it a start is
+  `Perm`. init holds the right and seeds it to the console shell and svcd;
+  authd seeds it to an administrator's console session, never to an ssh
+  session or a Prism desktop. Every program started in the console session
+  inherits it, unless it is spawned exact-caps. A service asks for it in its manifest (`kind = "network"`,
+  `rights = ["inspect"]`).
+- **The grant:** netd holds no JOB right on the capturer's job. The kernel
+  lets the network service grant shared memory, READ and nothing else, to a
+  process that holds the INSPECT right ([`USERS.md`](USERS.md)).
+
+`tools/test_netd_capture_boot.sh` is the gate: under an `icmp` filter one
+ping is one echo request and one echo reply, and a process without the
+right is refused.
 
 The savefile is classic libpcap, not pcapng:
 

@@ -35,7 +35,8 @@ import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
     CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_TYPE_DEVICE, CAP_TYPE_BLOCK,
-    CAP_TYPE_QUEUE, CAP_TYPE_TRACE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_RIGHT_ALL, CAP_RIGHT_CREATE,
+    CAP_TYPE_QUEUE, CAP_TYPE_TRACE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_TYPE_SERVICE, CAP_RIGHT_ALL,
+    CAP_RIGHT_CREATE, CAP_RIGHT_INSPECT, NET_SERVICE_OBJECT,
     CAP_RIGHT_GRANT,
     CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_DERIVE, CAP_RIGHT_SPAWN,
@@ -576,6 +577,20 @@ pub fn cap_process_has_on(pid: u32, cap_type: u8, object_id: u64, right: u32) ->
             return true
     false
 
+# The network service, process `service`, may grant its handle `handle` to
+# process `target` with `rights` though it has no authority over the
+# target's job: a packet capture's ring, a shared object to read and no
+# more, for a process that holds INSPECT on the service (TRACING.md section
+# 6). The caller has checked that `service` is the registered one.
+pub fn cap_shares_capture_ring(service: u32, handle: CapHandle, target: u32, rights: u32) -> bool
+    let table: *CapTable = cap_table_get(service)
+    if table == null or rights != CAP_RIGHT_READ
+        return false
+    let entry: *CapEntry = cap_table_lookup(table, handle)
+    if entry == null or entry.cap_type != CAP_TYPE_SHM
+        return false
+    cap_process_has_on(target, CAP_TYPE_SERVICE, NET_SERVICE_OBJECT, CAP_RIGHT_INSPECT)
+
 # The object id of the first capability of `cap_type` process `pid` holds
 # with every one of `right`, or None.
 pub fn cap_process_object(pid: u32, cap_type: u8, right: u32) -> Option<u64>
@@ -683,7 +698,9 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # AUDIO (play on the HD Audio output stream, which init seeds into a
 # session) is index 13, generation 14.
 # VF (take an SR-IOV virtual function the NIC's owner grants, passed to
-# svcd like QUEUE) is index 14, generation 15.
+# svcd like QUEUE) is index 14, generation 15. SERVICE on netd (capture
+# packets, which init seeds into an administrator's session and svcd) is
+# index 15, generation 16.
 pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     let table: *CapTable = cap_table_alloc(1)
     if table == null
@@ -705,6 +722,7 @@ pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     bootstrap_insert(table, CAP_TYPE_TRACE, CAP_RIGHT_READ | CAP_RIGHT_GRANT, 0)?
     bootstrap_insert(table, CAP_TYPE_AUDIO, CAP_RIGHT_ALL, 0)?
     bootstrap_insert(table, CAP_TYPE_VF, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_SERVICE, CAP_RIGHT_ALL, NET_SERVICE_OBJECT)?
     Ok(())
 
 # Why init's table was not made.
@@ -751,12 +769,13 @@ fn inherits_in_session(rights: u32) -> bool
     (rights & CAP_RIGHT_INHERIT) != 0 and (rights & CAP_RIGHT_SEED) == 0
 
 # True for what a session may pass on to every process it starts: a GPU, an
-# AUDIO, or a channel endpoint (object_id 0 is the right to make channels,
+# AUDIO, a SERVICE, or a channel endpoint (object_id 0 is the right to make channels,
 # which cap_inherit_type passes on).
 fn is_session_kind(entry: @CapEntry) -> bool
     match entry.cap_type
         CAP_TYPE_GPU => true
         CAP_TYPE_AUDIO => true
+        CAP_TYPE_SERVICE => true
         CAP_TYPE_CHANNEL => entry.object_id != 0
         _ => false
 
@@ -768,7 +787,7 @@ fn session_rights(cap_type: u8, rights: u32) -> u32
         return rights & ~CAP_RIGHT_GRANT
     rights
 
-# Copy the parent's session GPU, AUDIO and channel endpoints
+# Copy the parent's session GPU, AUDIO, SERVICE and channel endpoints
 # (inherits_in_session) to `to`, in the parent's table order. The copy has
 # the parent's own source, not the parent, as its source: revoking what was
 # granted into the session takes it, and the parent's exit does not.
@@ -793,16 +812,16 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
 # POWER, DISPLAY, INPUT and TRACE are never inherited. A child gets display access
 # only when the spawn names that handle in its SpawnCaps list (cap_seed).
 # The input device belongs to one display server, which init grants it to
-# explicitly. GPU and AUDIO pass on only as a session's: a copy holding
+# explicitly. GPU, AUDIO and SERVICE pass on only as a session's: a copy holding
 # INHERIT and not SEED, which init or authd seeds into a session's first
-# process, so everything started in that session can use the GPU or play
-# audio and nothing else can (cap_inherit_session). A channel endpoint
+# process, so everything started in that session can use the GPU, play
+# audio or capture packets and nothing else can (cap_inherit_session). A channel endpoint
 # granted with INHERIT passes on the same way, without its GRANT: the line a
 # session's processes reach its broker on. NAMESPACE and RESOLVER
 # stay ambient until a namespace service exists. Then the child gets SPAWN and
 # GRANT on `job`, the job it is born into, as far as the parent holds them
 # on that job (cap_inherit_job): no other job's handle. The session GPU,
-# AUDIO and channels come last.
+# AUDIO, SERVICE and channels come last.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,

@@ -203,7 +203,11 @@ These close today's ambient holes, and the model doesn't hold without them:
 - **Exact-caps spawn:** a flag that skips ambient inheritance, so the child
   gets only its seeds.
 - **CapGrant needs authority over the target:** JOB GRANT on the target's
-  job.
+  job. One exception: the network service may give a process that holds
+  INSPECT on it a READ-only handle to shared memory, the ring of a packet
+  capture (`TRACING.md` §6). The process's INSPECT is its consent. Its
+  holders are init, authd and svcd, which pass it on, every program in an
+  administrator's console session, and a service whose manifest asks for it.
 
 A process that is not spawned exact-caps inherits SPAWN and GRANT on its
 own job, as far as its parent holds them there, so ordinary programs keep
