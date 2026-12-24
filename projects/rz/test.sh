@@ -1119,7 +1119,7 @@ fi
 # rz.toml, and the path printed is one the caller can cd into from there.
 out=$(cd "$NW/projects" && exec "$BIN" new deeper 2>&1); rc=$?
 if [ $rc -eq 0 ] && [ -f "$NW/projects/deeper/ritz.toml" ] \
-    && grep -qx "Created $NW/projects/deeper (bin)" <<<"$out"; then
+    && grep -qx "Created $(cd "$NW" && pwd -P)/projects/deeper (bin)" <<<"$out"; then
     echo "ok: new-from-subdir"
 else
     echo "FAIL: new-from-subdir: rc=$rc: $out"; fails=$((fails+1))

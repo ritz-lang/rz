@@ -230,6 +230,20 @@ def check_prefetch(failures: list[str], root: Path, scratch: Path) -> None:
           f"--balance writes part_of and a portable parse_in: {keys}")
 
 
+def check_linked_root(failures: list[str], root: Path, scratch: Path) -> None:
+    """A repository named through a symlink holds the modules its closures
+    name by their real paths; a file beside it is still outside."""
+    link = scratch / "link"
+    link.symlink_to(root)
+    named = closure_reference.portable(str((root / "geo/src/vec.ritz").resolve()), str(link))
+    check(failures, named == "<ROOT>/geo/src/vec.ritz", f"a linked repository holds its files: {named}")
+    try:
+        refused = closure_reference.portable(str(scratch / "beside.ritz"), str(link))
+    except ValueError:
+        refused = ""
+    check(failures, refused == "", f"a file beside it is outside: {refused}")
+
+
 def collections_in(work, arg) -> list[int]:
     """The generations the cyclic collector visits while `work(arg)` runs,
     with a threshold so low that any allocation would start one."""
@@ -326,6 +340,7 @@ def main() -> int:
               f"a query ritz0 refuses loads what it reached first: {loaded[2]}")
 
         check_prefetch(failures, root, Path(scratch))
+        check_linked_root(failures, root, Path(scratch))
         os.environ["RITZ_CACHE_DIR"] = str(Path(scratch) / "cold3")
         check_collections(failures, queries, root)
     if failures:

@@ -8,7 +8,9 @@
 #                           when every one does.
 #   Edit(src/**)            a path glob, relative to the workspace; `//`
 #                           opens an absolute one and `~/` one in $HOME.
-#                           A path is matched once `.` and `..` are resolved.
+#                           A path is matched once `.` and `..` are resolved:
+#                           deny and ask by its name or by where its
+#                           symlinks lead, allow by where they lead.
 #                           Edit covers every tool that writes a file, and
 #                           Read covers Read, Glob and Grep.
 #   WebFetch(domain:x.com)  a fetch of that host
@@ -16,6 +18,7 @@
 # Deny wins over ask, and ask over allow. A call no rule names is left to
 # the session's own checks.
 
+import ritzlib.fs { path_dirname, path_join }
 import ritzlib.glob { glob_match }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
@@ -26,6 +29,10 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 
+import lib.landing { landing_of }
+
+# The bytes that make a glob segment more than a name.
+const GLOB_MARKS: StrView = "*?[\\"
 
 # What the rules say about one call.
 pub enum Verdict
@@ -105,11 +112,11 @@ impl Permissions
 
     # What the rules say about calling `name` with `input` in `workspace`.
     pub fn verdict(self: @Permissions, name: StrView, input: @Json, workspace: StrView) -> Verdict
-        if any_matches(@self.deny, name, input, workspace)
+        if any_matches(@self.deny, PathSense.NameOrLanding, name, input, workspace)
             return Verdict.Deny
         if self.bypass
             return Verdict.Allow
-        if any_matches(@self.ask, name, input, workspace)
+        if any_matches(@self.ask, PathSense.NameOrLanding, name, input, workspace)
             return Verdict.Ask
         if all_allowed(@self.allow, name, input, workspace)
             return Verdict.Allow
@@ -165,9 +172,14 @@ fn copy_rules(rules: @Vec<Rule>) -> Vec<Rule>
         out.push(Rule { tool: string_from(rules[i].tool.as_view()), spec: string_from(rules[i].spec.as_view()) })
     out
 
-fn any_matches(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrView) -> bool
+# What a path rule is held against.
+enum PathSense
+    Landing                     # where the path's symlinks lead
+    NameOrLanding               # that, or the path as it is named
+
+fn any_matches(rules: @Vec<Rule>, sense: PathSense, name: StrView, input: @Json, workspace: StrView) -> bool
     for i in 0..rules.len()
-        if matches(@rules[i], name, input, workspace)
+        if matches(@rules[i], sense, name, input, workspace)
             return true
     false
 
@@ -175,7 +187,7 @@ fn any_matches(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrVie
 # line by one rule or another.
 fn all_allowed(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrView) -> bool
     if not name.eq("Bash")
-        return any_matches(rules, name, input, workspace)
+        return any_matches(rules, PathSense.Landing, name, input, workspace)
     let commands: Vec<StrView> = commands_of(input.string_field("command").unwrap_or(""))
     for c in 0..commands.len()
         var covered: bool = false
@@ -189,7 +201,7 @@ fn all_allowed(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrVie
             return false
     true
 
-fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
+fn matches(rule: @Rule, sense: PathSense, name: StrView, input: @Json, workspace: StrView) -> bool
     let tool: StrView = rule.tool.as_view()
     if not covers(tool, name)
         return false
@@ -203,9 +215,36 @@ fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
     match target_path(name, input, workspace)
         Some(path) =>
             match pattern_path(spec, workspace)
-                Some(pattern) => path_matches(pattern.as_view(), path.as_view())
+                Some(pattern) => pattern_covers(pattern.as_view(), path.as_view(), sense)
                 None => false
         None => false
+
+fn pattern_covers(pattern: StrView, path: StrView, sense: PathSense) -> bool
+    let named: bool = match sense
+        NameOrLanding => path_matches(pattern, path)
+        Landing => false
+    named or path_matches(landed_pattern(pattern).as_view(), landing_of(path).as_view())
+
+# The absolute glob `pattern` with the symlinks followed in the directories
+# it names before its first wildcard.
+fn landed_pattern(pattern: StrView) -> String
+    var plain: StrView = pattern
+    for mark in GLOB_MARKS
+        plain = plain.take(plain.find_byte(mark))
+    if plain.len() == pattern.len()
+        return literal_glob(landing_of(pattern).as_view())
+    let fixed: StrView = path_dirname(pattern.take(plain.len() + 1))
+    let rest: StrView = pattern.skip(fixed.len())
+    path_join(literal_glob(landing_of(fixed).as_view()).as_view(), if rest.starts_with("/") then rest.skip(1) else rest)
+
+# The glob that matches `path` alone: its wildcards escaped.
+fn literal_glob(path: StrView) -> String
+    var out: String = string_new()
+    for b in path
+        if GLOB_MARKS.find_byte(b) < GLOB_MARKS.len()
+            out.push('\\')
+        out.push(b)
+    out
 
 # True when `path` matches `pattern`; a pattern over everything under a
 # folder (`dir/**`) covers the folder itself too, so Grep or Glob there is
@@ -213,7 +252,7 @@ fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
 fn path_matches(pattern: StrView, path: StrView) -> bool
     if glob_match(pattern, path)
         return true
-    pattern.ends_with("/**") and path.eq(pattern.take(pattern.len() - 3))
+    pattern.ends_with("/**") and glob_match(pattern.take(pattern.len() - 3), path)
 
 # True when a rule for `tool` covers a call of `name`.
 fn covers(tool: StrView, name: StrView) -> bool
