@@ -28,9 +28,9 @@ import boot_abi.cmdline { CmdlineWords }
 import boot_mode { BootMode, RunCommand, ServicesLog, run_gets_gpu }
 import init_caps {
     Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE, INIT_DISPLAY_HANDLE,
-    INIT_GPU_HANDLE, INIT_HYPERVISOR_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE,
-    INIT_POWER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE,
-    INIT_VF_HANDLE, INIT_NET_SERVICE_HANDLE,
+    INIT_GPU_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE, INIT_QUEUE_HANDLE,
+    INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE, INIT_VF_HANDLE, Loan, grant_sources,
+    service_sources,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_log { SERVICES_LOG }
@@ -87,20 +87,27 @@ impl Drop for LentCap
     fn drop(self: @&LentCap)
         let _ = self.handle.close()
 
-# Seed `holder`'s copy of init's GPU and AUDIO, and of SERVICE on netd when
-# it may capture packets, into `cmd`'s child and spawn it. init's copies are
-# closed once the child has started, or failed to.
+# Seed `holder`'s copy of init's GPU and AUDIO, and what it is lent of the
+# accounts' grants (Holder.account_caps), into `cmd`'s child and spawn it.
+# init's copies are closed once the child has started, or failed to.
 fn spawn_with_devices(cmd: @&Command, holder: Holder) -> Result<Child, Errno>
     let gpu: LentCap = LentCap.narrowed(INIT_GPU_HANDLE, holder.rights())?
     let audio: LentCap = LentCap.narrowed(INIT_AUDIO_HANDLE, holder.rights())?
     gpu.seed_into(cmd)?
     audio.seed_into(cmd)?
-    match holder.capture_rights()
-        Some(rights) =>
-            let service: LentCap = LentCap.narrowed(INIT_NET_SERVICE_HANDLE, rights)?
-            service.seed_into(cmd)?
-            cmd.spawn()
-        None => cmd.spawn()
+    let _account: Vec<LentCap> = lend_all(cmd, holder.account_caps())?
+    cmd.spawn()
+
+# Seed a copy of each of `caps` into `cmd`'s child, in order: init's copies,
+# which must live until the child has started.
+fn lend_all(cmd: @&Command, caps: Vec<Loan>) -> Result<Vec<LentCap>, Errno>
+    var held: Vec<LentCap> = vec_new<LentCap>()
+    for i in 0..caps.len()
+        let lent: LentCap = LentCap.narrowed(caps[i].packed, caps[i].rights)?
+        lent.seed_into(cmd)?
+        if not held.push(lent)
+            return Err(Errno.NoMem)
+    Ok(held)
 
 # Seed `holder`'s copy of init's capability `packed`, alone, into `cmd`'s
 # child and spawn it.
@@ -127,7 +134,7 @@ fn spawn_session(session: Command, holder: Holder) -> Result<Child, Errno>
     spawn_with_devices(@&cmd, holder)
 
 # Spawn authd, holding the GPU and AUDIO it seeds each session with, and the
-# SERVICE on netd it seeds an administrator's with.
+# source of every grant an account's bundle may name.
 pub fn spawn_authd_with_devices(cmd: @&Command) -> Result<Child, Errno>
     spawn_with_devices(cmd, Holder.Authd)
 
@@ -250,16 +257,13 @@ pub fn start_resolvd()
         Ok(_) => print("[init] resolvd started\n")
         Err(e) => print("[init] resolvd did not start (errno {e.code()})\n")
 
-# Run rzsh on the console with init's POWER seeded at index 0: the person at
-# the console may restart the machine (rzsh's `reboot`). Its children do not
-# inherit it. rzsh is a user session, holding the session's GPU and AUDIO,
-# and what it starts may capture packets.
+# Run rzsh on the console, the session of an administrator no login asked
+# for: the person at the console may do what an admin account may, and so may
+# what the shell starts.
 fn run_console_shell() -> Result<i32, Errno>
     let path: StrView = "/bin/rzsh"
     let args: [1]StrView = [path]
-    var cmd: Command = command(path, @args)
-    let power: CapHandle = CapHandle.from_packed(INIT_POWER_HANDLE)
-    cmd.seed_cap(@power)?
+    let cmd: Command = command(path, @args)
     var child: Child = spawn_session(cmd, Holder.Console)?
     child.wait()
 
@@ -561,6 +565,7 @@ fn run_svcd(root: @Job) -> Result<i32, Errno>
 fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     let args: [1]StrView = [SVCD_PATH]
     var cmd: Command = svcd_command(system, @args)?
+    let _lent: Vec<LentCap> = lend_all(@&cmd, service_sources())?
     var child: Child = cmd.spawn()?
     print("[init] svcd started (pid {child.pid()})\n")
     child.wait()
@@ -572,7 +577,8 @@ pub fn start_sshd_beside(mode: @BootMode)
     match *mode
         Shell | Login | Prism | PrismV2 | Services | Unlock =>
             seed_ssh_keys()
-            let _ = start_svcd_beside(SSHD_SERVICES_DIR, "sshd's svcd", ServicesLog.Console)
+            let _ = start_svcd_beside(
+                SSHD_SERVICES_DIR, "sshd's svcd", grant_sources(), ServicesLog.Console)
         Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
 
 # Seed the homes' authorized_keys from the image (src/ssh_seed.ritz). A home
@@ -625,7 +631,7 @@ pub fn start_services_beside(mode: @BootMode, log: ServicesLog)
     if not mode.starts_services()
         return
     let hands_over: bool = kernel_netd_runs()
-    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", log)
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", service_sources(), log)
         return
     if hands_over
         settle_network()
@@ -649,10 +655,12 @@ fn settle_network()
     print("[init] svcd's netd has no lease after {LEASE_WAIT_MS} ms\n")
 
 # A svcd, `what` in its log lines, in a `system` job of its own, supervising
-# the manifests in `dir` beside whatever the mode runs, it and its services
-# writing to `log`. init does not wait for it, and a failure to start it
-# (logged; false) leaves the mode running without it.
-fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
+# the manifests in `dir` beside whatever the mode runs, lent `sources` too,
+# it and its services writing to `log`. init does not wait for it, and a
+# failure to start it (logged; false) leaves the mode running without it.
+fn start_svcd_beside(
+    dir: StrView, what: StrView, sources: Vec<Loan>, log: ServicesLog,
+) -> bool
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let system: Job = match root.create_child()
         Ok(j) => j
@@ -662,6 +670,11 @@ fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
     let args: [2]StrView = [SVCD_PATH, dir]
     var cmd: Command = match svcd_command(@system, @args)
         Ok(c) => c
+        Err(e) =>
+            print("[init] {what} did not start (errno {e.code()})\n")
+            return false
+    let _lent: Vec<LentCap> = match lend_all(@&cmd, sources)
+        Ok(held) => held
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
             return false
@@ -716,17 +729,17 @@ fn start_svclog(input: @Fd) -> Result<Child, Errno>
     cmd.spawn()
 
 # svcd's command line `args` in `system`, holding the job with every right
-# and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE on
-# netd, and nothing else.
+# and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF. The caller
+# lends it SERVICE on netd, or what sshd's logins need, and nothing else.
 fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
     var cmd: Command = command(SVCD_PATH, args)
     cmd.in_job(system)
     cmd.exact_caps()
     let job: CapHandle = system.handle()
     cmd.seed_cap(@job)?
-    let seeds: [7]u64 = [
+    let seeds: [6]u64 = [
         INIT_CHANNEL_HANDLE, INIT_NAMESPACE_HANDLE, INIT_RESOLVER_HANDLE, INIT_DEVICE_HANDLE,
-        INIT_QUEUE_HANDLE, INIT_VF_HANDLE, INIT_NET_SERVICE_HANDLE,
+        INIT_QUEUE_HANDLE, INIT_VF_HANDLE,
     ]
     for packed in seeds
         let handle: CapHandle = CapHandle.from_packed(packed)
@@ -735,17 +748,16 @@ fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
 
 # authd's command line `args`, holding the capabilities
 # projects/authd/lib/seat.ritz's AUTHD_SEED_* lists first, in that order:
-# the users job, NAMESPACE, CHANNEL, RESOLVER, HYPERVISOR and its end of
-# the login channel. A display's seat seeds its two after these. authd runs in
-# init's job and holds nothing else.
+# the users job, NAMESPACE, CHANNEL, RESOLVER and its end of the login
+# channel. A display's seat seeds its two after these, and
+# spawn_authd_with_devices what each session is given. authd runs in init's
+# job and holds nothing else.
 pub fn authd_command(args: Span<StrView>, users: @Job, login: @CapHandle) -> Result<Command, Errno>
     var cmd: Command = command(AUTHD_PATH, args)
     cmd.exact_caps()
     let users_handle: CapHandle = users.handle()
     cmd.seed_cap(@users_handle)?
-    for packed in [
-        INIT_NAMESPACE_HANDLE, INIT_CHANNEL_HANDLE, INIT_RESOLVER_HANDLE, INIT_HYPERVISOR_HANDLE,
-    ]
+    for packed in [INIT_NAMESPACE_HANDLE, INIT_CHANNEL_HANDLE, INIT_RESOLVER_HANDLE]
         let handle: CapHandle = CapHandle.from_packed(packed)
         cmd.seed_cap(@handle)?
     cmd.seed_cap(login)?

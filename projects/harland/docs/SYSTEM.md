@@ -235,7 +235,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 ### Who gets what
 
 - **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
-  INPUT (READ and GRANT) and the root JOB.
+  INPUT (READ and GRANT), the root JOB, HYPERVISOR, CLOCK and SERVICE on
+  netd.
 - **A spawned child** gets:
   - the handles its parent seeds: at most 24, each held with GRANT, none a
     device type;
@@ -248,15 +249,23 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
     lists `gpu` for it (prism `broker/session.ritz`);
   - in a console session, the session's AUDIO, inherited the same way. A
     Prism app gets AUDIO only when its registry line lists `audio`;
+  - in a console or ssh session, what the account's bundle grants (POWER,
+    CLOCK, HYPERVISOR, INSPECT on netd), inherited the same way. A Prism
+    app is started with exact capabilities: those of the grants its
+    registry line lists, and all it starts inherits them
+    ([`USERS.md`](USERS.md), "What an account's sessions may do");
   - in a Prism session, the session's line, a channel endpoint granted with
     CAP_RIGHT_INHERIT, inherited without GRANT: on it a program asks for its
     own display connection (prism `broker/line.ritz`).
 
-  POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
-  explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to
-  the display server
+  DISPLAY and INPUT are **never inherited**; a parent must seed them
+  explicitly. Init seeds both to the display server. POWER and CLOCK are
+  inherited only as a session's, like its GPU: init lends them, with
+  HYPERVISOR and SERVICE on netd, to authd and to the svcd sshd runs under,
+  which start login sessions, and gives the `mode=shell` console what an
+  administrator's session has
   ([`../../indium/src/init_modes.ritz`](../../indium/src/init_modes.ritz)).
-- **Device capabilities** (IRQ, MMIO, BLOCK) and SHM/CLOCK objects are made
+- **Device capabilities** (IRQ, MMIO, BLOCK) and SHM objects are made
   only by the kernel. Device capabilities cannot be passed on. That is how
   `/bin/netd` alone owns the NIC.
 - **Delegation:** `CapGrant` copies a handle to another pid with the
@@ -305,9 +314,10 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like
   RESOLVER, so a kernel-spawned process cannot make a VM, and an exact-caps
   spawn (SPAWN_EXACT_CAPS) without it as a seed starts a child that cannot.
-  authd seeds it into the sessions of accounts granted it (`adduser
-  --hypervisor`, or `grant --hypervisor` for an account there is); in any
-  other login `linux` and `lx` refuse, by name.
+  Every session of an account granted it holds it, on the console, over ssh
+  and in Prism's terminal (`adduser --hypervisor`, or `grant --hypervisor`
+  for an account there is); in any other login `linux` and `lx` refuse, by
+  name.
 - **No users.** A process has no uid or gid. Mode bits are stored and shown
   by `stat` but not enforced.
   - [`USERS.md`](USERS.md) is the plan for accounts on top of capabilities.

@@ -14,16 +14,20 @@ the framebuffer, not by trusting a process's word.
   prism_m1.py apps [--parts "gpu edit music tile launch shell logout"] \
       --bin-dir DIR --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
-  prism_m1.py linux --repository URL --package NAME --qmp SOCK \
-      --serial LOG --shots DIR --timeout S -- QEMU ARGV...
+  prism_m1.py linux --repository URL --package NAME --ungranted USER \
+      --qmp SOCK --serial LOG --shots DIR --timeout S -- QEMU ARGV...
 
 `linux` boots to the first prompt, as the account that logged in, then:
 
   CONFINED `ls /home` lists the login's own home and nothing else.
+  CAPTURE `capture_check --once`: the login captures its own ping.
   ALPINE  `linux` makes the Alpine root in that home and shows ash's prompt.
   APK     `apk add NAME` from URL installs the package in that shell.
   RAN     the package runs there, and `exit` brings rzsh's prompt back.
   HOME    natively, the package's file is in the login's home.
+  REFUSED `exit` logs out, and USER, an account with no grants whose
+          password is its name, logs in: netd refuses it a capture and
+          `linux` names the grant it lacks.
 
 `apps` boots to the first prompt (READY .. JOB below) and runs its parts in
 one login, each from a cleared terminal. `shell`:
@@ -825,6 +829,12 @@ EDIT_FILE = "/tmp/native.txt"
 LINUX_HOME = "harland/"
 # Where `linux` installs Alpine for the account the greeter logs in.
 LINUX_ROOT = "/home/harland/.linux/alpine"
+# What capture_check --once says of a login that may capture packets and of
+# one that may not (harland svc/src/capture_check.ritz), and `linux` of one
+# that may not make virtual machines.
+CAPTURED = "captured one ping"
+NO_CAPTURE = "this login may not capture packets"
+NO_MACHINES = "this login may not make virtual machines"
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
 # The clipboard leg of the edit stage: a terminal's screen copied, pasted at
@@ -2676,13 +2686,16 @@ class Watch:
         self.send(qmp, prism_session.PASSWORD)
         return True
 
-    def give_name(self, qmp: fbcon_screen.Qmp, tag: str) -> bool:
-        """Type the account's name at the greeter; its password is asked
-        for next."""
-        self.send(qmp, prism_session.LOGIN_NAME)
+    def give_name(self, qmp: fbcon_screen.Qmp, tag: str,
+                  user: str | None = None) -> bool:
+        """Type the name of `user`, or of the account the greeter's
+        placeholder names, at the greeter; its password is asked for next."""
+        keys = prism_session.LOGIN_NAME if user is None else type_keys(user) + " ret"
+        asked = _art().k.placeholder if user is None else f"password for {user}"
+        self.send(qmp, keys)
         return self.wait_frame(
             qmp, f"{tag}: the greeter to ask for the password",
-            lambda f: login_field(f) == _art().k.placeholder,
+            lambda f: login_field(f) == asked,
         ) is not None
 
     def key_to_frame(self, qmp: fbcon_screen.Qmp, probe: FieldProbe,
@@ -5312,6 +5325,9 @@ def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -
                         lambda s: _printed_rows(s.lines) == [LINUX_HOME]):
         return False
     print("CONFINED /home shows the session its own home only")
+    if not _type_screen(state, qmp, "capture_check --once", "a capture of one ping", _shows(CAPTURED)):
+        return False
+    print("CAPTURE an administrator's terminal captured a ping")
     if not _type_screen(state, qmp, "linux", "ash's prompt",
                         lambda s: any(row.startswith("alpine:") for row in s.lines)):
         return False
@@ -5334,6 +5350,27 @@ def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -
     return True
 
 
+def _refused(state: Watch, qmp: fbcon_screen.Qmp, user: str) -> bool:
+    """REFUSED: log out, and in as `user`, who has no grants."""
+    state.send(qmp, prism_session.EXIT)
+    if state.wait_frame(qmp, "the greeter after the logout",
+                        lambda f: login_field(f) == _art().k.name_prompt) is None:
+        return False
+    if not state.give_name(qmp, "REFUSED", user):
+        return False
+    state.send(qmp, type_keys(user) + " ret")
+    if state.wait_screen(qmp, f"{user}'s shell prompt", lambda s: s.prompt_ready()) is None:
+        return False
+    if not _type_screen(state, qmp, "capture_check --once", f"{user}'s capture to be refused",
+                        _shows(NO_CAPTURE)):
+        return False
+    if not _type_screen(state, qmp, "linux uname -a", f"{user}'s `linux` to be refused",
+                        _shows(NO_MACHINES)):
+        return False
+    print(f"REFUSED {user}, who has no grants, can neither capture packets nor run linux")
+    return True
+
+
 def linux(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -5341,10 +5378,11 @@ def linux(args: argparse.Namespace) -> int:
     qemu = state.qemu
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        if not _to_prompt(state, qmp) or not _linux(state, qmp, args.repository, args.package):
+        if (not _to_prompt(state, qmp) or not _linux(state, qmp, args.repository, args.package)
+                or not _refused(state, qmp, args.ungranted)):
             return EXIT_FAIL
-        print(f"PASS: a desktop login's `linux` opened Alpine in {LINUX_ROOT}, "
-              f"and apk installed {args.package} there")
+        print(f"PASS: a desktop login captured packets, its `linux` opened Alpine in {LINUX_ROOT} "
+              f"and apk installed {args.package} there; {args.ungranted} was refused both")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -5846,6 +5884,8 @@ def main(argv: list[str]) -> int:
     li = sub.add_parser("linux", help="boot QEMU to a prompt, open Alpine with linux and apk add a package")
     li.add_argument("--repository", required=True, help="the apk repository's URL, as the guest reaches it")
     li.add_argument("--package", required=True, help="the package to install, a program of the same name")
+    li.add_argument("--ungranted", required=True,
+                    help="an account with no grants, whose password is its name")
     _live_args(li)
     hm = sub.add_parser("home-move", help="boot QEMU, log in onto a plain home that moves into its dataset")
     hm.add_argument("--home", required=True, help="the home kfs moves, /home/<name>")

@@ -35,7 +35,8 @@ import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
     CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_TYPE_DEVICE, CAP_TYPE_BLOCK,
-    CAP_TYPE_QUEUE, CAP_TYPE_TRACE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_TYPE_SERVICE, CAP_RIGHT_ALL,
+    CAP_TYPE_QUEUE, CAP_TYPE_TRACE, CAP_TYPE_AUDIO, CAP_TYPE_VF, CAP_TYPE_SERVICE, CAP_TYPE_CLOCK,
+    CAP_RIGHT_ALL,
     CAP_RIGHT_CREATE, CAP_RIGHT_INSPECT, NET_SERVICE_OBJECT,
     CAP_RIGHT_GRANT,
     CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
@@ -43,7 +44,6 @@ import cap.types {
     cap_entry_init, cap_handle_init,
     cap_handle_invalid, cap_handle_pack, cap_handle_unpack,
     cap_type_is_device, cap_type_is_kernel_granted,
-    CAP_RIGHT_DERIVE,
 }
 import ipc.channel { channel_ref, channel_unref, channel_from_object }
 import proc.job { ROOT_JOB }
@@ -677,8 +677,8 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # process: power off the machine, map the display, use the ambient IPC,
 # filesystem and resolver facilities every process starts with, and read the
 # input device. A spawned child inherits the ambient facilities (see
-# cap_inherit_ambient); POWER, DISPLAY, INPUT, GPU, TRACE and AUDIO are
-# init's to grant explicitly.
+# cap_inherit_ambient); POWER, DISPLAY, INPUT, GPU, TRACE, AUDIO and CLOCK
+# are init's to grant explicitly.
 # init may narrow INPUT to a read-only copy and seed it (DERIVE, SEED), so
 # a client it lends the keyboard to loses it when init revokes that copy.
 #
@@ -700,7 +700,10 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # VF (take an SR-IOV virtual function the NIC's owner grants, passed to
 # svcd like QUEUE) is index 14, generation 15. SERVICE on netd (capture
 # packets, which init seeds into an administrator's session and svcd) is
-# index 15, generation 16.
+# index 15, generation 16. CLOCK (set the wall clock) is index 16,
+# generation 17.
+# init lends POWER, CLOCK, HYPERVISOR and SERVICE, narrowed, to whatever
+# starts login sessions, so it holds DERIVE and INHERIT on each.
 pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     let table: *CapTable = cap_table_alloc(1)
     if table == null
@@ -713,7 +716,8 @@ pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     bootstrap_insert(
         table, CAP_TYPE_INPUT, CAP_RIGHT_READ | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE | CAP_RIGHT_SEED, 0)?
     bootstrap_insert(table, CAP_TYPE_JOB, CAP_RIGHT_ALL, ROOT_JOB)?
-    bootstrap_insert(table, CAP_TYPE_HYPERVISOR, CAP_RIGHT_CREATE | CAP_RIGHT_GRANT, 0)?
+    let vm_rights: u32 = CAP_RIGHT_CREATE | CAP_RIGHT_GRANT | CAP_RIGHT_INHERIT | CAP_RIGHT_DERIVE
+    bootstrap_insert(table, CAP_TYPE_HYPERVISOR, vm_rights, 0)?
     bootstrap_insert(table, CAP_TYPE_GPU, CAP_RIGHT_ALL, 0)?
     bootstrap_insert(table, CAP_TYPE_DEVICE, CAP_RIGHT_ALL, 0)?
     let block_rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DERIVE | CAP_RIGHT_SEED
@@ -723,6 +727,7 @@ pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     bootstrap_insert(table, CAP_TYPE_AUDIO, CAP_RIGHT_ALL, 0)?
     bootstrap_insert(table, CAP_TYPE_VF, CAP_RIGHT_ALL, 0)?
     bootstrap_insert(table, CAP_TYPE_SERVICE, CAP_RIGHT_ALL, NET_SERVICE_OBJECT)?
+    bootstrap_insert(table, CAP_TYPE_CLOCK, CAP_RIGHT_ALL, 0)?
     Ok(())
 
 # Why init's table was not made.
@@ -769,13 +774,16 @@ fn inherits_in_session(rights: u32) -> bool
     (rights & CAP_RIGHT_INHERIT) != 0 and (rights & CAP_RIGHT_SEED) == 0
 
 # True for what a session may pass on to every process it starts: a GPU, an
-# AUDIO, a SERVICE, or a channel endpoint (object_id 0 is the right to make channels,
-# which cap_inherit_type passes on).
+# AUDIO, a SERVICE, POWER, CLOCK, or a channel endpoint (object_id 0 is the
+# right to make channels, which cap_inherit_type passes on). HYPERVISOR
+# needs no place here, as it is ambient.
 fn is_session_kind(entry: @CapEntry) -> bool
     match entry.cap_type
         CAP_TYPE_GPU => true
         CAP_TYPE_AUDIO => true
         CAP_TYPE_SERVICE => true
+        CAP_TYPE_POWER => true
+        CAP_TYPE_CLOCK => true
         CAP_TYPE_CHANNEL => entry.object_id != 0
         _ => false
 
@@ -787,8 +795,8 @@ fn session_rights(cap_type: u8, rights: u32) -> u32
         return rights & ~CAP_RIGHT_GRANT
     rights
 
-# Copy the parent's session GPU, AUDIO, SERVICE and channel endpoints
-# (inherits_in_session) to `to`, in the parent's table order. The copy has
+# Copy the parent's session capabilities (is_session_kind,
+# inherits_in_session) to `to`, in the parent's table order. The copy has
 # the parent's own source, not the parent, as its source: revoking what was
 # granted into the session takes it, and the parent's exit does not.
 fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritError>
@@ -809,19 +817,19 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
 # (IPC), NAMESPACE (the filesystem), RESOLVER (name lookups through
 # resolvd, with the parent's profile) and HYPERVISOR (make a VM). Rights
 # are copied, never widened.
-# POWER, DISPLAY, INPUT and TRACE are never inherited. A child gets display access
+# DISPLAY, INPUT and TRACE are never inherited. A child gets display access
 # only when the spawn names that handle in its SpawnCaps list (cap_seed).
 # The input device belongs to one display server, which init grants it to
-# explicitly. GPU, AUDIO and SERVICE pass on only as a session's: a copy holding
-# INHERIT and not SEED, which init or authd seeds into a session's first
-# process, so everything started in that session can use the GPU, play
-# audio or capture packets and nothing else can (cap_inherit_session). A channel endpoint
-# granted with INHERIT passes on the same way, without its GRANT: the line a
-# session's processes reach its broker on. NAMESPACE and RESOLVER
+# explicitly. GPU, AUDIO, SERVICE, POWER and CLOCK pass on only as a
+# session's: a copy holding INHERIT and not SEED, which what starts a
+# session seeds into its first process, so everything started in that
+# session can use it and nothing else can (cap_inherit_session). A channel
+# endpoint granted with INHERIT passes on the same way, without its GRANT:
+# the line a session's processes reach its broker on. NAMESPACE and RESOLVER
 # stay ambient until a namespace service exists. Then the child gets SPAWN and
 # GRANT on `job`, the job it is born into, as far as the parent holds them
-# on that job (cap_inherit_job): no other job's handle. The session GPU,
-# AUDIO, SERVICE and channels come last.
+# on that job (cap_inherit_job): no other job's handle. The session's
+# capabilities come last.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,

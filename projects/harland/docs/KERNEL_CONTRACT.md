@@ -245,7 +245,8 @@ fn sys_clock_settime(clock_id: i32, ts: *Timespec) -> i32
   the wall-clock service (`/bin/netd`) calls it with an SNTP result (AGAST
   #5288). Only CLOCK_REALTIME (0) may be set.
 - Requires `CAP_TYPE_CLOCK` with `CAP_RIGHT_WRITE`. The kernel grants it to
-  netd at spawn; no other process has it, and it is never inherited.
+  netd at spawn. The sessions of accounts granted `clock` hold it too
+  ("Seeding and inheritance" below).
 - `tv_nsec` must be 0..999,999,999 and `tv_sec` must be non-negative and
   representable in Unix nanoseconds.
 - **Returns**: 0, or EINVAL (another clock, or a time not normalised or
@@ -875,13 +876,15 @@ rooted above it does not reach into it, so a read-only `/etc` does not reach
 `/etc/authd`. Only the whole tree reaches every mount.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
-CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL, and INPUT with READ and
+CHANNEL, NAMESPACE, RESOLVER, CLOCK and SERVICE on netd with CAP_RIGHT_ALL,
+HYPERVISOR with CREATE, GRANT, INHERIT and DERIVE, and INPUT with READ and
 GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
 list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
 with its parent's rights and object id, never widened (`cap_inherit_ambient`),
 then one JOB handle on its own job with whichever of SPAWN and GRANT its
-parent holds there, and last each GPU, AUDIO and channel endpoint of its
-parent's that holds CAP_RIGHT_INHERIT and not CAP_RIGHT_SEED
+parent holds there, and last each GPU, AUDIO, SERVICE, POWER, CLOCK and
+channel endpoint of its parent's that holds CAP_RIGHT_INHERIT and not
+CAP_RIGHT_SEED
 (`cap_inherit_session`). Such a copy has its parent's source, so revoking what
 was granted into the session takes it and its parent's exit does not. An
 exact-caps spawn (SPAWN_EXACT_CAPS) inherits none of these.
@@ -901,6 +904,13 @@ AUDIO (`PcmOpen`, `PcmPlay`; docs/HDA.md) follows the same rule: init holds
 it with every right and a session's copy, INHERIT without SEED, passes to
 everything the session starts.
 
+**What a session's account is granted.** POWER, CLOCK and SERVICE on netd
+follow the same rule: what starts a login's session seeds the ones the
+account's bundle grants, INHERIT without SEED, and everything started there
+inherits them. HYPERVISOR is ambient, so what must not have it is spawned
+with exact capabilities, as every session and every Prism app is
+(USERS.md, "What an account's sessions may do").
+
 **A session's channel.** A channel endpoint is never inherited unless whoever
 granted it asked for CAP_RIGHT_INHERIT, which GRANT on a channel includes. A
 child's copy keeps SEND, RECV and INHERIT and loses GRANT. A grant into the
@@ -910,11 +920,10 @@ another as the session's line. prism-session grants one such endpoint into
 each program of a Prism session it connects. The right to make channels
 (object 0) is ambient and not one of these.
 
-NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
+NAMESPACE and RESOLVER stay ambient until a namespace service exists.
 DISPLAY and INPUT are never inherited: only init, and whom it chooses, can
-power off or reboot the machine, map the frame or read the keyboard. It
-passes DISPLAY and INPUT to the display server, and POWER to the console
-shell in shell mode (rzsh's `reboot`), by listing them in the spawn. A handle seeded this way needs
+map the frame or read the keyboard. It passes both to the display server by
+listing them in the spawn. A handle seeded this way needs
 CAP_RIGHT_GRANT on the caller's entry (`cap_seed`), so a child cannot be
 given authority its parent may not pass on.
 

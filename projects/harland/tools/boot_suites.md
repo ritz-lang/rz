@@ -58,7 +58,7 @@ In the gate:
 | `test_usb_boot.sh` (enumerate, `keyboard-msi`, `keyboard-poll`) | kernel options: `fault-usb`, `usb-no-msix`, `usb-poll` |
 | `test_lx_linux_boot.sh` | installs Alpine on a disk, then reboots on it |
 | `test_linux_boot.sh` | an image that carries Alpine |
-| `test_shell_lx_boot.sh` | `make shell`'s own machine, and one with no SVM or VMX |
+| `test_shell_lx_boot.sh` | `make shell`'s own machine, one with no SVM or VMX, and console, ssh and desktop logins of an account with every grant and of one with none |
 | `test_desktop_storage_boot.sh` | a blank disk's first boot, then the disk grown |
 | `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
 | `test_g2_powercut_boot.sh` | QEMU is killed at random instants, and its disk checked between boots |

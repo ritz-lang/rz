@@ -28,8 +28,9 @@ Capabilities (`kernel/src/cap/table.ritz`, `types.ritz`):
   Entries have **no expiry**.
 - A child inherits CHANNEL (the ambient object 0, and an endpoint granted
   with INHERIT, which only the session line is), NAMESPACE and RESOLVER (`cap_inherit_ambient`). **NAMESPACE is object 0 with every
-  right: every process can reach the whole filesystem.** POWER, DISPLAY,
-  CLOCK and INPUT are never inherited.
+  right: every process can reach the whole filesystem.** DISPLAY and INPUT
+  are never inherited; POWER and CLOCK are only as an account's grants, by
+  what an app that lists them starts (`broker/app_caps.ritz`).
 - INPUT goes from init to prismd and nowhere else: prismd is the only
   reader of the keyboard.
 - `sys_abi` has no debugger or memory-peek call, no parent-pid query and

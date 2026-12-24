@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # lx on the machine `make shell` boots: the CPU it gets, the one it used to
-# get, and an account's logins on it.
+# get, and an account's logins on it, where what the account is granted
+# reaches every kind of session: the console's, ssh's and the desktop's.
 #
-# Four boots of `make print-shell-qemu`'s own argv, with the image carrying
+# Five boots of `make print-shell-qemu`'s own argv, with the image carrying
 # the pinned Alpine minirootfs (as test_linux_boot.sh packs it):
 #
 #   shell machine   KVM with the host's CPU where QEMU starts under it, else
@@ -14,18 +15,25 @@
 #                   `lx` say the machine has no hardware virtualisation,
 #                   with no hint to rebuild the image.
 #   login           the shell machine in mode=login, with two accounts made
-#                   by authd's adduser. harland is an administrator given
-#                   HYPERVISOR by authd's grant. Its session reaches its own
-#                   home and not /home. `linux` makes the Alpine
+#                   by authd's adduser. harland is an administrator, which
+#                   may capture packets, given HYPERVISOR by authd's grant.
+#                   Its session captures a ping (/bin/capture_check, harland
+#                   svc/src/capture_check.ritz), and reaches its own home
+#                   and not /home. `linux` makes the Alpine
 #                   root in that home and opens ash; `linux apk add` installs
 #                   a package from tools/alpine_mirror.py into it, and the
 #                   package runs. With HOME elsewhere `linux` refuses.
 #                   Then guest, which has no grant, logs in:
 #                   `linux` and `lx` refuse, naming what the login lacks,
-#                   and make no root.
-#   desktop         harland and the same machine with a display, in the
-#                   mode=prism-v2 the release image boots: the greeter's
-#                   login, then `linux` and `apk add` typed in prismterm
+#                   and make no root, and netd refuses it a capture.
+#   ssh             the same machine with sshd=on. harland, by its key, runs
+#                   `capture_check --once` and `linux uname -a`; guest is
+#                   refused both.
+#   desktop         the same accounts and machine with a display, in the
+#                   mode=prism-v2 the release image boots: harland logs in
+#                   at the greeter and types the capture, `linux` and
+#                   `apk add` in prismterm, then logs out, and guest logs in
+#                   and is refused the capture and `linux`
 #                   (prism_m1.py linux).
 #
 # The login boots run authd's host adduser, which the gate builds with
@@ -61,6 +69,8 @@ command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not 
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
 command -v make >/dev/null || setup_error "make not found"
+command -v ssh >/dev/null || setup_error "ssh not found"
+command -v ssh-keygen >/dev/null || setup_error "ssh-keygen not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -78,9 +88,11 @@ fi
 . "$SCRIPT_DIR/root_volume.sh"
 . "$HARLAND_DIR/tools/server_ready.sh"
 os_out_build
-for f in init rzsh linux lx lxk.elf authd login session; do
+for f in init rzsh linux lx lxk.elf authd login session sshd; do
     [ -f "$INITRAMFS_BIN/$f.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/$f.elf"; exit 1; }
 done
+CAPTURE_CHECK="$INITRAMFS_TEST/capture_check.elf"
+[ -f "$CAPTURE_CHECK" ] || { echo "FAIL: not built: $CAPTURE_CHECK"; exit 1; }
 for tool in "$ADDUSER" "$GRANT"; do
     [ -x "$tool" ] || { echo "FAIL: not built: $tool (./rz build authd)"; exit 1; }
 done
@@ -92,7 +104,8 @@ read -r -a ALPINE_FILE < <(make -s --no-print-directory -C "$INDIUM_DIR" print-a
 
 WORK="$(mktemp -d)"
 MIRROR_PID=""
-trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+SSH_QEMU_PID=""
+trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "$SSH_QEMU_PID" ] && kill "$SSH_QEMU_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
 # make_esp DIR CMDLINE [MKINITRAMFS_ARG...]: a boot volume in DIR, DIR.img and
 # DIR.goliath, as print-shell-qemu's machine boots it.
@@ -117,19 +130,39 @@ printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin --phrase "ha
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
 printf '%s\n' "$ACCOUNT" | "$GRANT" --store "$WORK/authd" --as "$ACCOUNT" --hypervisor "$ACCOUNT" >/dev/null \
     || { echo "FAIL: grant could not give $ACCOUNT HYPERVISOR"; exit 1; }
-printf '%s\n' "$UNGRANTED" "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$ACCOUNT" "$UNGRANTED" >/dev/null \
+printf '%s\n' "$UNGRANTED" "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$ACCOUNT" --phrase "guest was here" "$UNGRANTED" >/dev/null \
     || { echo "FAIL: adduser could not make the $UNGRANTED account"; exit 1; }
+# One key, which both accounts' homes start with.
+ssh-keygen -q -t ed25519 -N "" -C shell-lx -f "$WORK/key" || setup_error "ssh-keygen failed"
+mkdir -p "$WORK/keys"
+cp "$WORK/key.pub" "$WORK/keys/$ACCOUNT"
+cp "$WORK/key.pub" "$WORK/keys/$UNGRANTED"
 # The greeter's splash ships pre-decoded, as the image build writes it.
 python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 make_esp "$LOGIN_ESP" "-- mode=login" --dir "$WORK/authd:/etc/authd" \
+    --dir "$WORK/keys:/etc/sshd/authorized_keys" --file "$CAPTURE_CHECK:/bin/capture_check" \
     --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png"
-# The login volume's files and root pool, with the desktop's command line.
+# login_volume DIR WORDS: the login volume's files and root pool as DIR,
+# booting with WORDS.
+login_volume() {
+    cp -r "$LOGIN_ESP" "$1"
+    ln -s "$LOGIN_ESP.goliath" "$1.goliath"
+    root_volume_cmdline "$1" "$2" && root_volume_image "$1" || exit 1
+}
 DESKTOP_ESP="$WORK/desktop-esp"
-cp -r "$LOGIN_ESP" "$DESKTOP_ESP"
-ln -s "$LOGIN_ESP.goliath" "$DESKTOP_ESP.goliath"
-root_volume_cmdline "$DESKTOP_ESP" "-- mode=prism-v2" && root_volume_image "$DESKTOP_ESP" || exit 1
+login_volume "$DESKTOP_ESP" "-- mode=prism-v2"
+SSH_ESP="$WORK/ssh-esp"
+login_volume "$SSH_ESP" "-- mode=login sshd=on"
+
+# free_port: a loopback port nothing listens on.
+free_port() {
+    python3 -I -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])'
+}
 
 # shell_argv ACCEL STORAGE [ESP]: print-shell-qemu's words for a machine on
 # ACCEL, booting ESP (default the shell's) with STORAGE as its disk, into
@@ -165,6 +198,16 @@ printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/shell.argv"
 shell_argv "${ACCEL:-}" "$WORK/login.qcow2" "$LOGIN_ESP"
 printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/login.argv"
 
+# And with sshd beside the login, the guest's port 22 at SSH_PORT.
+SSH_PORT="$(free_port)"
+shell_argv "${ACCEL:-}" "$WORK/ssh.qcow2" "$SSH_ESP"
+SSH_ARGV=()
+for word in "${SHELL_ARGV[@]}"; do
+    if [ "$word" = "user,id=net0" ]; then word="$word,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"; fi
+    SSH_ARGV+=("$word")
+done
+[[ " ${SSH_ARGV[*]} " == *hostfwd=* ]] || setup_error "make print-shell-qemu's network is not user,id=net0"
+
 # And to the desktop's greeter, on `make prism`'s display and keyboard.
 shell_argv "${ACCEL:-}" "$WORK/desktop.qcow2" "$DESKTOP_ESP"
 read -r -a VIDEO < <(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-video GOP_WIDTH=1600 GOP_HEIGHT=900)
@@ -180,6 +223,9 @@ for i in "${!SHELL_ARGV[@]}"; do
 done
 printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/haswell.argv"
 
+CAPTURED="[capture_check] captured one ping"
+NO_CAPTURE="[capture_check] this login may not capture packets"
+NOT_GRANTED="this login may not make virtual machines, which Linux runs in"
 NO_VIRT="this machine has no hardware virtualisation (VMX or SVM); lx needs one"
 
 # session LOG TIMEOUT ARGV_FILE CASE: one boot under shell_session.py.
@@ -233,10 +279,7 @@ PY
 # start_mirror: alpine_mirror.py serving PACKAGE on MIRROR_PORT, a free port
 # it is given; returns once it listens.
 start_mirror() {
-    MIRROR_PORT="$(python3 -I -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])')"
+    MIRROR_PORT="$(free_port)"
     exec 4< <(exec python3 -I "$HARLAND_DIR/tools/alpine_mirror.py" serve --port "$MIRROR_PORT" \
         --log "$WORK/shell_lx_mirror.log" --minirootfs "${ALPINE_FILE[1]%%:*}" \
         --lifetime "$((TIMEOUT * 10))" "$PACKAGE" 2>"$WORK/shell_lx_mirror_err.log")
@@ -252,11 +295,12 @@ print(s.getsockname()[1])')"
 # login_boot: the login boot, driven as login_session.py drives its own.
 login_boot() {
     python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
-        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" <<'PY'
+        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" "$CAPTURED" "$NO_CAPTURE" "$NOT_GRANTED" <<'PY'
 import re
 import sys
 
 log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
+CAPTURED, NO_CAPTURE, NOT_GRANTED = sys.argv[9:12]
 sys.path.insert(0, tools_dir)
 import login_session as login
 from shell_session import NETD_CONFIGURED, PROMPT
@@ -264,7 +308,6 @@ from shell_session import NETD_CONFIGURED, PROMPT
 HOME = f"/home/{account}"
 ROOT = f"{HOME}/.linux/alpine"
 REPOSITORY = f"http://10.0.2.2:{mirror_port}/alpine/main"
-NOT_GRANTED = "this login may not make virtual machines, which Linux runs in"
 # ash's prompt; the directory and `#` that follow vary.
 ALPINE = b"alpine:"
 OSC = re.compile("\x1b\\][^\x07]*\x07")
@@ -294,6 +337,8 @@ class LinuxLogin(login.Session):
             self.expect(NETD_CONFIGURED)
         self.check(NETD_CONFIGURED in self.con.seen, "netd has a lease", self.con.buf)
 
+        self.run_line("capture_check --once", lambda ls: ls[-1:] == [CAPTURED],
+                      "an administrator captures packets")
         self.run_line("mkdir /home/.linux", lambda ls: any("mkdir: /home/.linux: " in line for line in ls),
                       "the login cannot make a directory in /home")
         opened = self.run_line(
@@ -332,6 +377,7 @@ class LinuxLogin(login.Session):
                            ("lx /bin/busybox true", "lx")):
             self.run_line(line, lambda ls, name=name: f"{name}: {NOT_GRANTED}" in ls
                           and not any("making" in row for row in ls), "refused, naming the grant")
+        self.run_line("capture_check --once", lambda ls: ls[-1:] == [NO_CAPTURE], "refused by netd")
         self.run_line(f"ls /home/{ungranted}/.linux",
                       lambda ls: any("cannot access" in row for row in ls), "made no root")
 
@@ -343,9 +389,51 @@ sys.exit(login.main([log, timeout, "1", "--", *open(argv_file).read().splitlines
 PY
 }
 
-# desktop_boot: the desktop login's boot. Its timeout covers the whole run.
+# over_ssh ACCOUNT STATUS TEXT COMMAND...: ACCOUNT runs COMMAND over ssh,
+# which exits STATUS and prints a line holding TEXT.
+over_ssh() {
+    local account="$1" want="$2" text="$3" got
+    shift 3
+    timeout "$TIMEOUT" ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=60 -o LogLevel=ERROR \
+        -p "$SSH_PORT" -i "$WORK/key" "$account@127.0.0.1" "$@" </dev/null >"$WORK/ssh.out" 2>&1
+    got=$?
+    if [ "$got" -eq "$want" ] && grep -aqF -- "$text" "$WORK/ssh.out"; then
+        echo "PASS: ssh $account@ $*: exit $got, \"$text\""
+        return 0
+    fi
+    echo "FAIL: ssh $account@ $*: exit $got (want $want), wanted \"$text\", got:"
+    tail -n 20 "$WORK/ssh.out"
+    return 1
+}
+
+# ssh_boot: both accounts' sessions over ssh.
+ssh_boot() {
+    local log="$WORK/shell_lx_ssh.log" ok=0
+    "${SSH_ARGV[@]}" -monitor none -serial "file:$log" </dev/null >"$WORK/ssh_qemu.log" 2>&1 &
+    SSH_QEMU_PID=$!
+    for _ in $(seq 1 "$TIMEOUT"); do
+        grep -aqF "sshd: listening on port 22" "$log" 2>/dev/null && { ok=1; break; }
+        kill -0 "$SSH_QEMU_PID" 2>/dev/null || break
+        sleep 1
+    done
+    if [ "$ok" -eq 1 ]; then
+        over_ssh "$ACCOUNT" 0 "$CAPTURED" capture_check --once || ok=0
+        over_ssh "$ACCOUNT" 0 "Linux " linux uname -a || ok=0
+        over_ssh "$UNGRANTED" 1 "$NO_CAPTURE" capture_check --once || ok=0
+        over_ssh "$UNGRANTED" 125 "linux: $NOT_GRANTED" linux uname -a || ok=0
+    else
+        echo "FAIL: sshd did not listen within ${TIMEOUT}s"
+    fi
+    kill "$SSH_QEMU_PID" 2>/dev/null
+    wait "$SSH_QEMU_PID" 2>/dev/null
+    SSH_QEMU_PID=""
+    [ "$ok" -eq 1 ]
+}
+
+# desktop_boot: the desktop logins' boot. Its timeout covers the whole run.
 desktop_boot() {
-    python3 "$SCRIPT_DIR/prism_m1.py" linux --package "$PACKAGE" \
+    python3 "$SCRIPT_DIR/prism_m1.py" linux --package "$PACKAGE" --ungranted "$UNGRANTED" \
         --repository "http://10.0.2.2:$MIRROR_PORT/alpine/main" --qmp "$WORK/qmp.sock" \
         --serial "$WORK/shell_lx_desktop.log" --shots "$WORK/desktop-shots" --timeout "$TIMEOUT" \
         -- "${DESKTOP_ARGV[@]}"
@@ -365,7 +453,13 @@ if ! login_boot; then
     tail -n 60 "$WORK/shell_lx_login.log" 2>/dev/null
     rc=1
 fi
-echo "--- boot: the same account's desktop login ($MODE; timeout ${TIMEOUT}s)"
+echo "--- boot: the same accounts' logins over ssh ($MODE; timeout ${TIMEOUT}s per command)"
+if ! ssh_boot; then
+    echo "----- serial (tail) -----"
+    tail -n 60 "$WORK/shell_lx_ssh.log" 2>/dev/null
+    rc=1
+fi
+echo "--- boot: the same accounts' desktop logins ($MODE; timeout ${TIMEOUT}s)"
 if ! desktop_boot; then
     echo "----- serial (tail) -----"
     tail -n 60 "$WORK/shell_lx_desktop.log" 2>/dev/null
@@ -378,7 +472,7 @@ if ! session "$WORK/shell_lx_haswell.log" "$HASWELL_TIMEOUT" "$WORK/haswell.argv
     tail -n 60 "$WORK/shell_lx_haswell.log" 2>/dev/null
     rc=1
 fi
-for boot in shell login desktop haswell; do
+for boot in shell login ssh desktop haswell; do
     root_volume_booted "$WORK/shell_lx_$boot.log" || rc=1
 done
 exit "$rc"

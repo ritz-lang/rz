@@ -208,8 +208,13 @@ The rules:
 - **A parse error is a refusal to start**, not a guess: an unknown key, an
   unknown `kind`, a right the kind doesn't have, a path that isn't
   absolute or contains `..`, or a never-grantable kind. Never grantable,
-  in any manifest: SPAWN on `system` or root, BLOCK, IRQ, MMIO and SHM.
-  These are the kernel's or svcd's own.
+  in any manifest: SPAWN on `system` or root, BLOCK, IRQ, MMIO, SHM and
+  POWER. These are the kernel's or svcd's own.
+- **`logins = true`** is for a service that starts login sessions. It is
+  seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
+  INSPECT on netd), and gives each session what its account's bundle says
+  ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
+  svcd init starts for sshd holds them; any other refuses the manifest.
 - **A manifest can't grant what svcd doesn't hold.** svcd checks each
   `cap` against its own table before it starts a job; one it can't
   satisfy fails the start and names the line.
@@ -228,7 +233,7 @@ The rules:
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| sshd | NAMESPACE `/` (read, write, create, list, execute, derive); `spawns = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed) |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); `spawns = true`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each) |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may

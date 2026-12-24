@@ -8,6 +8,10 @@
 # round shows a stopped capture leaves room for another. Without it: netd
 # refuses the capture. Each step prints a line the test reads; then it idles,
 # since svcd restarts a service that exits.
+#
+# `--once` is for a login (indium's tools/test_shell_lx_boot.sh): one such
+# capture through whichever netd runs, then exit 0; or 1 when netd refuses
+# it, as it does a session whose account is not granted capture.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ }
 import ritzlib.endian { endian_read_u16_be }
@@ -34,6 +38,7 @@ import supervised_netd { wait_for_supervised_netd }
 
 const EXIT_FAIL: i32 = 1
 const DENIED_FLAG: StrView = "--denied"
+const ONCE_FLAG: StrView = "--once"
 
 # How long netd may take to come up with a lease and answer a first ping.
 const STEP_LIMIT_MS: i64 = 60000
@@ -70,6 +75,12 @@ enum CheckFail
     Frame(StrView)              # the ring does not hold the one ping: how
 
 impl CheckFail
+    # True when netd refused for want of INSPECT.
+    fn is_denied(self: @CheckFail) -> bool
+        match *self
+            Refused(why) => why == CaptureRefusal.NotEntitled
+            _ => false
+
     # The FAIL line for this failure, on the console.
     fn report(self: @CheckFail)
         match *self
@@ -83,9 +94,13 @@ impl CheckFail
             Frame(how) => print("[capture_check] FAIL: {how}\n")
 
 # An attachment to svcd's netd once it has a lease.
-fn attach_configured() -> Result<Session, CheckFail>
+fn attach_supervised() -> Result<Session, CheckFail>
     if wait_for_supervised_netd(None, STEP_LIMIT_MS).is_none()
         return Err(CheckFail.NoNetd)
+    attach_configured()
+
+# An attachment to the running netd once it has a lease.
+fn attach_configured() -> Result<Session, CheckFail>
     let started: i64 = now_millis()
     while now_millis() - started < STEP_LIMIT_MS
         let configured: bool = match net_addr()
@@ -202,7 +217,7 @@ fn capture_ping(session: @Session) -> Result<(), CheckFail>
     Ok(())
 
 fn run_allowed() -> Result<(), CheckFail>
-    let session: Session = attach_configured()?
+    let session: Session = attach_supervised()?
     warm_up(@session)?
     for i in 0..ROUNDS
         capture_ping(@session)?
@@ -211,19 +226,36 @@ fn run_allowed() -> Result<(), CheckFail>
     Ok(())
 
 fn run_denied() -> Result<(), CheckFail>
-    let session: Session = attach_configured()?
+    let session: Session = attach_supervised()?
     let why: CheckFail = match start(@session)
         Ok(_) => CheckFail.Allowed
         Err(e) => e
-    let denied: bool = match why
-        Refused(refusal) => refusal == CaptureRefusal.NotEntitled
-        _ => false
-    if not denied
+    if not why.is_denied()
         return Err(why)
     print("[capture_check] denied without INSPECT\n")
     Ok(())
 
+# One capture of one ping, for a login: the exit status.
+fn run_once() -> i32
+    match capture_once()
+        Ok(_) =>
+            print("[capture_check] captured one ping\n")
+            0
+        Err(why) =>
+            if why.is_denied()
+                print("[capture_check] this login may not capture packets\n")
+            else
+                why.report()
+            EXIT_FAIL
+
+fn capture_once() -> Result<(), CheckFail>
+    let session: Session = attach_configured()?
+    warm_up(@session)?
+    capture_ping(@session)
+
 pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1 and args[1].eq(ONCE_FLAG)
+        return run_once()
     let denied: bool = args.len > 1 and args[1].eq(DENIED_FLAG)
     let ran: Result<(), CheckFail> = if denied then run_denied() else run_allowed()
     match ran
