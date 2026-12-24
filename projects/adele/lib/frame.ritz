@@ -4,6 +4,7 @@
 # the peer is not a server. Lengths above MAX_PAYLOAD are refused before a
 # buffer is grown to them.
 import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.endian { endian_read_u16_be, endian_read_u64_be }
 import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -13,8 +14,10 @@ import ritzlib.strview { StrView }
 
 import cryptosec.sha1 { sha1_plain }
 
-# The largest payload this client accepts. A chat is far smaller.
-pub const MAX_PAYLOAD: i64 = 262144
+# The largest payload this client accepts. A chat is far smaller, but the
+# frame a room sends on join carries its state: hundreds of kilobytes, and
+# growing with the room.
+pub const MAX_PAYLOAD: i64 = 16777216
 
 const OP_CONTINUATION: u8 = 0
 const OP_TEXT: u8 = 1
@@ -32,6 +35,16 @@ pub enum FrameError
     TooBig
     Fragment
     Encode
+
+impl FrameError
+    # Which rule refused the frame, for an error line.
+    pub fn reason(self: FrameError) -> StrView
+        match self
+            Masked => "the server masked it"
+            Reserved => "it sets a reserved bit or an unknown opcode"
+            TooBig => "its payload is over the client's limit"
+            Fragment => "its length is not minimal, or a control frame is split or over 125 bytes"
+            Encode => "it could not be encoded"
 
 # One complete server frame. `payload` is a copy of its data bytes.
 pub struct Frame
@@ -129,6 +142,28 @@ pub fn try_server_frame(buf: [u8]) -> Result<Option<Frame>, FrameError>
         payload.push(buf[header + i])
         i += 1
     Ok(Some(Frame { opcode: opcode, fin: fin, payload: payload }))
+
+# The header fields of the frame at the front of `buf`, for an error line.
+# Header bytes only: the payload may carry a secret.
+pub fn describe_head(buf: [u8]) -> String
+    var out: String = string_new()
+    if buf.len < 2
+        format_into(@&out, "{buf.len} byte(s) of header")
+        return out
+    let b0: u8 = buf[0]
+    let b1: u8 = buf[1]
+    let fin: bool = (b0 & 0x80) != 0
+    let rsv: u8 = (b0 >> 4) & 7
+    let opcode: u8 = b0 & 0x0f
+    let masked: bool = (b1 & 0x80) != 0
+    let llen: u8 = b1 & 0x7f
+    var length: u64 = llen as u64
+    if llen == 126 and buf.len >= 4
+        length = endian_read_u16_be(buf, 2) as u64
+    else if llen == 127 and buf.len >= 10
+        length = endian_read_u64_be(buf, 2)
+    format_into(@&out, "opcode {opcode}, fin {fin}, rsv {rsv}, masked {masked}, length {length}")
+    out
 
 fn known_opcode(opcode: u8) -> bool
     opcode == OP_CONTINUATION or opcode == OP_TEXT or opcode == OP_BINARY or opcode == OP_CLOSE or opcode == OP_PING or opcode == OP_PONG

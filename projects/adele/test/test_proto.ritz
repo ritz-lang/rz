@@ -1,16 +1,19 @@
 # The join URL, the chat frame, and the year-long host-token request.
+import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.string { String }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 
 import lib.chat { Gate, Inbound, classify_frame }
 import lib.encode { query_encode }
-import lib.frame { accept_value }
+import lib.error { RunError }
+import lib.frame { FrameError, MAX_PAYLOAD, accept_value, describe_head, try_server_frame }
 import lib.cli { Options, PEER_TYPE, parse_args }
 import lib.approval { approval_limit_ms }
 import lib.join { Dial, log_url, parse_server, request_target }
 import lib.oauth { code_challenge, mint_body }
 import lib.redact { redact }
+import lib.socket { refused }
 
 const SENTENCE: StrView = "The harbour bell rings at noon."
 const TOKEN: StrView = "adele-token-sentinel"
@@ -96,6 +99,96 @@ fn test_ask_only_needs_ask_claude_from_everyone() -> i32
 fn test_handshake_accept_matches_the_rfc() -> i32
     let got: String = accept_value("dGhlIHNhbXBsZSBub25jZQ==")
     assert got.as_view().eq("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC 6455 accept"
+    0
+
+[[test]]
+fn test_a_refused_frame_is_described_by_its_header() -> i32
+    let masked: [6]u8 = [0x81, 0x85, 1, 2, 3, 4]
+    match try_server_frame(@masked)
+        Ok(_) =>
+            assert false, "a masked server frame is refused"
+        Err(why) =>
+            assert why.reason().contains("masked"), "the reason names the mask"
+    let shown: String = describe_head(@masked)
+    let fields: StrView = "opcode 1, fin true, rsv 0, masked true, length 5"
+    assert shown.as_view().eq(fields), "the header fields"
+    let wide: [4]u8 = [0x01, 126, 0x10, 0x00]
+    let long: String = describe_head(@wide)
+    let sixteen: StrView = "opcode 1, fin false, rsv 0, masked false, length 4096"
+    assert long.as_view().eq(sixteen), "the 16-bit length"
+    let huge: [10]u8 = [0x82, 127, 0, 0, 1, 0, 0, 0, 0, 0]
+    let widest: String = describe_head(@huge)
+    let sixty_four: StrView = "opcode 2, fin true, rsv 0, masked false, length 1099511627776"
+    assert widest.as_view().eq(sixty_four), "the 64-bit length"
+    let one: [1]u8 = [0x81]
+    let short: String = describe_head(@one)
+    assert short.as_view().eq("1 byte(s) of header"), "too short to read"
+    assert FrameError.TooBig.reason().contains("limit"), "too big names the limit"
+    0
+
+# The size of a real room's join frame.
+const JOIN_FRAME: i64 = 289178
+
+# The header of an unmasked text frame that declares `len` bytes in 64 bits.
+fn wide_head(len: i64) -> [10]u8
+    var head: [10]u8 = [0x81, 127, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8
+        head[9 - i] = ((len >> (8 * i)) & 255) as u8
+    head
+
+[[test]]
+fn test_a_join_sized_frame_is_taken_whole() -> i32
+    let head: [10]u8 = wide_head(JOIN_FRAME)
+    var wire: Vec<u8> = vec_with_cap<u8>(10 + JOIN_FRAME)
+    for b in head
+        wire.push(b)
+    for i in 0..JOIN_FRAME
+        wire.push('a')
+    match try_server_frame(@wire)
+        Ok(found) =>
+            match found
+                Some(frame) =>
+                    assert frame.payload.len == JOIN_FRAME, "the whole payload"
+                    assert frame.fin, "one frame"
+                None =>
+                    assert false, "every byte is there"
+        Err(_) =>
+            assert false, "a join-sized frame is under the limit"
+    0
+
+# Fails the calling test unless a header declaring `len` bytes is too big.
+[[test_helper]]
+fn expect_too_big(len: i64)
+    let head: [10]u8 = wide_head(len)
+    match try_server_frame(@head)
+        Ok(_) =>
+            assert false, "refused before its payload arrives"
+        Err(why) =>
+            match why
+                FrameError.TooBig => pass
+                _ =>
+                    assert false, "refused as too big"
+
+[[test]]
+fn test_a_frame_over_the_limit_is_refused_from_its_header() -> i32
+    expect_too_big(MAX_PAYLOAD + 1)
+    expect_too_big(1099511627776)
+    let at_limit: [10]u8 = wide_head(MAX_PAYLOAD)
+    match try_server_frame(@at_limit)
+        Ok(found) =>
+            assert found.is_none(), "a frame at the limit waits for its payload"
+        Err(_) =>
+            assert false, "the limit itself is allowed"
+    0
+
+[[test]]
+fn test_a_refusal_names_the_rule_and_the_header() -> i32
+    let head: [10]u8 = wide_head(MAX_PAYLOAD + 1)
+    let err: RunError = refused(FrameError.TooBig, @head)
+    let line: StrView = err.text()
+    assert line.starts_with("the websocket frame was refused: "), "what happened"
+    assert line.contains(FrameError.TooBig.reason()), "the rule"
+    assert line.contains("(opcode 1, fin true, rsv 0, masked false, length 16777217)"), "the header"
     0
 
 [[test]]

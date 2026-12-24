@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # A TLS 1.3 peer for `adele agent`.
 #
-# `--role room` answers the host-token exchange and one room websocket: an
-# agent peer's chat that does not ask Claude (`--ignored`), then `--turns`
-# human chats of `--sentence` (the first with no askClaude flag at all), each
-# sent once the Claude lamp for the one before is out. `--answer` is what
-# the room does with a card: `allow` or `deny` an approval card, answer a
+# `--role room` answers the host-token exchange and one room websocket: the
+# room's state in one frame of JOIN_FRAME bytes, an agent peer's chat that
+# does not ask Claude (`--ignored`), then `--turns` human chats of
+# `--sentence` (the first with no askClaude flag at all), each sent once the
+# Claude lamp for the one before is out. `--answer` is what the room does
+# with a card: `allow` or `deny` an approval card, answer a
 # question card `blue`, or `none` (leave every card unanswered). Chats after
 # the first say `--later` when it is given. With `--kill-pidfile PATH`, the
 # process named in PATH is killed before each later chat is sent.
@@ -39,6 +40,7 @@ REPLY = "The bell was heard."
 MINTED = "aht_minted_for_test"
 SHORT = "short-lived-test-token"
 DEADLINE_S = 180
+JOIN_FRAME = 289178
 EARLIER_CHAT = "Earlier, the bell was cracked."
 EARLIER_ANSWER = "Then it was mended."
 
@@ -263,6 +265,12 @@ def card_answer(value, answer):
     return server_frame(1, json.dumps(reply).encode("utf-8"))
 
 
+def join_frame():
+    bare = len(json.dumps({"type": "room_state", "messages": ""}))
+    value = {"type": "room_state", "messages": "a" * (JOIN_FRAME - bare)}
+    return server_frame(1, json.dumps(value).encode("utf-8"))
+
+
 def lamp_out(value):
     return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
 
@@ -279,6 +287,7 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
         "\r\n" % accept
     )
     conn.sendall(preface.encode("ascii"))
+    conn.sendall(join_frame())
     conn.sendall(chat_frame(ignored, False, "claude", "adele-linux"))
     conn.sendall(chat_frame(sentence, None))
     left = turns
