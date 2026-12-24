@@ -1,0 +1,131 @@
+# wmd/overlay: the layout's name in the split session: the shared overlay
+# (wm/layout_osd) on a surface of prism-wm's own.
+#
+# A cycle leaves a frame to commit; committing it answers with the Place that
+# crops the surface to the name and the Assign that shows it, and expiry with
+# the Assign that hides it. The surface has prismd's overlay role, so none of
+# this moves the keyboard or the pointer.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hash { option_equals }
+import ritzlib.instant { Instant }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+
+import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace, SurfaceRef }
+import backend.scanout { RamFrame }
+import prismd.blend { opaque_word }
+import term.font { Face }
+import types.rect { Rect, Size }
+import wm.layout { Preset }
+import wm.layout_osd { LayoutOsd, osd_paint, osd_room }
+
+# A name drawn: where it goes on the screen, and its pixels.
+pub struct NameFrame
+    rect: Rect
+    pixels: Vec<u32>                # tight rows of opaque RGBA8888, `rect`'s size
+
+# The overlay's state, and what prismd has been told of it.
+pub struct Overlay
+    osd: LayoutOsd
+    face: Face                      # a view into the WM's font, which outlives it
+    surface: Option<SurfaceRef>
+    stale: bool                     # the name up is not the one last committed
+    shown_on: Option<i64>           # the desktop prismd was told to show it on
+
+impl Overlay
+    # Down, with no surface yet; names drawn in `face`.
+    pub fn new(face: Face) -> Overlay
+        Overlay {
+            osd: LayoutOsd.new(), face: face, surface: None, stale: false, shown_on: None,
+        }
+
+    # The size to make the surface: it holds every name.
+    pub fn room(self: @Overlay) -> Size
+        osd_room(self.face)
+
+    # The surface was made; it starts hidden.
+    pub fn made(self: @&Overlay, surface: SurfaceRef)
+        self.surface = Some(surface)
+
+    # The WM's id for the surface, once made.
+    pub fn surface(self: @Overlay) -> Option<u32>
+        Some(self.surface?.surface)
+
+    # Whether the WM's `surface` is the overlay's.
+    pub fn owns(self: @Overlay, surface: u32) -> bool
+        match self.surface
+            Some(s) => s.surface == surface
+            None => false
+
+    # Name `preset` from `now`, in place of any name that is up.
+    pub fn show(self: @&Overlay, preset: Preset, now: Instant)
+        self.osd.show(preset, now)
+        self.stale = true
+
+    # The screen changed size: a name that is up has a new centre.
+    pub fn recentre(self: @&Overlay)
+        self.stale = self.osd.showing().is_some()
+
+    # The frame to commit for a `screen`-sized screen, or None when prismd
+    # has the newest name, none is up, or there is no surface.
+    pub fn frame(self: @Overlay, screen: Rect) -> Option<NameFrame>
+        if not self.stale or self.surface.is_none()
+            return None
+        let rect: Rect = self.osd.rect(self.face, screen.width as i64, screen.height as i64)?
+        var drawn: RamFrame = RamFrame.new(rect.width as i64, rect.height as i64)
+        osd_paint(@self.osd, self.face, @&drawn)
+        var pixels: Vec<u32> = vec_with_cap<u32>(drawn.pixels().len())
+        for rgb in drawn.pixels()
+            pixels.push(opaque_word(rgb))
+        Some(NameFrame { rect: rect, pixels: pixels })
+
+    # The frame for `rect` was committed: the messages that show it there, on
+    # `desktop`.
+    pub fn committed(self: @&Overlay, rect: Rect, desktop: i64) -> Vec<ClientMessage>
+        self.stale = false
+        self.put_up(rect, desktop)
+
+    # The frame for `rect` could not be committed yet: the messages that show
+    # the surface on `desktop` all the same, or none when it is there. prismd
+    # keeps back the callback of a frame it has not shown, and with it the
+    # next commit, for as long as the surface is hidden.
+    pub fn blocked(self: @&Overlay, rect: Rect, desktop: i64) -> Vec<ClientMessage>
+        let here: Option<i64> = Some(desktop)
+        if option_equals(@self.shown_on, @here)
+            return vec_new<ClientMessage>()
+        self.put_up(rect, desktop)
+
+    fn put_up(self: @&Overlay, rect: Rect, desktop: i64) -> Vec<ClientMessage>
+        var out: Vec<ClientMessage> = vec_new<ClientMessage>()
+        let own: SurfaceRef = match self.surface
+            Some(s) => s
+            None => return out
+        self.shown_on = Some(desktop)
+        out.push(ClientMessage.Place(SurfacePlace {
+            client: own.client, surface: own.surface, rect: rect,
+        }))
+        out.push(assign(own, desktop, true))
+        out
+
+    # The message that hides the overlay when its time is up at `now`: Some
+    # once, and only if prismd was told to show it.
+    pub fn expire(self: @&Overlay, now: Instant) -> Option<ClientMessage>
+        if not self.osd.expire(now)
+            return None
+        self.stale = false
+        let desktop: i64 = self.shown_on?
+        self.shown_on = None
+        Some(assign(self.surface?, desktop, false))
+
+    # How long the WM may wait from `now`: `most` milliseconds, or less when
+    # the name comes down sooner.
+    pub fn wait_ms(self: @Overlay, most: i64, now: Instant) -> i64
+        match self.osd.ms_left(now)
+            Some(left) => int_min(left, most)
+            None => most
+
+fn assign(own: SurfaceRef, desktop: i64, visible: bool) -> ClientMessage
+    ClientMessage.Assign(SurfaceAssign {
+        client: own.client, surface: own.surface, desktop: desktop as u32, visible: visible,
+    })

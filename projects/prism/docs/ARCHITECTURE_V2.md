@@ -264,6 +264,7 @@ SelectionLost                       # to the owner: a later Offer replaced its o
 | `popup` | positioned relative to a parent (menus, tooltips) |
 | `layer` | wallpaper, panels, greeter, launcher; not WM-managed |
 | `cursor` | hardware or software cursor surface |
+| `overlay` | the WM's alone: above every window, taking neither the keyboard nor the pointer; refused from any other client |
 
 Roles are a bootstrap property in a `CreateSurface`; a client cannot take
 a role it was not granted by `prism-session` (the greeter's role is
@@ -481,6 +482,14 @@ terminal, and gives it back when the mode ends. An arrow answers with a
 `Place` for the tiles it changed and no others. An arrow with Alt held is
 a chord and moves the border all the same; prismd sends its repeats to the
 WM as keys. Any chord but those and `Alt+V` ends the mode and then acts.
+
+A chord that cycles the layout (`Alt+Space`, `` Alt+\ ``) shows the new
+layout's name at the centre of the screen for 800 ms after the last one
+(`wm/layout_osd.ritz`, which the v1 session shares). The WM draws it on an
+`overlay` surface made at start (`wmd/overlay.ritz`), so the keys and the
+pointer stay with the tiles under it: a new name is a commit, a `Place` that
+crops the surface to it and an `Assign` that shows it; expiry is an `Assign`
+that hides it. The WM waits no longer than the name has left.
 
 The WM names the borders of the shown desktop with `SetBorders`: each
 border's gap, and the colour the selected one is marked in. prismd draws

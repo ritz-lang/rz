@@ -1,0 +1,199 @@
+# prism-wm's layout overlay: what is drawn, and what prismd is told, as
+# cycles and time pass.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.time { duration_ms }
+
+import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace, SurfaceRef }
+import prismd.blend { opaque_word }
+import term.font { SMALL_PX, Face, MonoFont }
+import test.support.faces { repo_font }
+import types.rect { Rect, Size }
+import wm.layout { Preset }
+import wm.layout_osd { OSD_BORDER, OSD_MS, OSD_PANEL }
+import wmd.overlay { NameFrame, Overlay }
+
+const ME: u32 = 40
+const SURFACE: u32 = 3
+const DESKTOP: i64 = 4
+const IDLE_MS: i64 = 100
+
+fn screen() -> Rect
+    Rect.full(1600, 900)
+
+fn later(at: Instant, ms: i64) -> Instant
+    at.checked_add(duration_ms(ms)).unwrap()
+
+# A down overlay drawn in `face`, its surface made.
+fn overlay(face: Face) -> Overlay
+    var o: Overlay = Overlay.new(face)
+    o.made(SurfaceRef { client: ME, surface: SURFACE })
+    o
+
+# The frame `o` has to commit; the test fails when there is none.
+[[test_helper]]
+fn frame(o: @Overlay) -> NameFrame
+    match o.frame(screen())
+        Some(f) => f
+        None =>
+            assert false, "a frame to commit"
+            NameFrame { rect: Rect.zero(), pixels: vec_new<u32>() }
+
+# Commit `o`'s frame: the Place and the Assign prismd is sent, no more.
+[[test_helper]]
+fn commit(o: @&Overlay) -> SurfacePlace
+    let rect: Rect = frame(o).rect
+    var out: Vec<ClientMessage> = o.committed(rect, DESKTOP)
+    assert out.len() == 2, "placed and shown, and no keyboard asked for"
+    match out.remove(1)
+        ClientMessage.Assign(a) => shows(@a, true)
+        _ =>
+            assert false, "an Assign"
+    match out.remove(0)
+        ClientMessage.Place(p) => p
+        _ =>
+            assert false, "a Place"
+            SurfacePlace { client: 0, surface: 0, rect: Rect.zero() }
+
+[[test_helper]]
+fn shows(a: @SurfaceAssign, visible: bool)
+    assert a.client == ME and a.surface == SURFACE, "the WM's own surface"
+    assert a.desktop == DESKTOP as u32, "on the desktop shown"
+    assert a.visible == visible, "shown or hidden"
+
+[[test]]
+fn test_a_cycle_draws_the_name_centred_and_opaque() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    assert o.frame(screen()).is_none(), "nothing before a cycle"
+    o.show(Preset.Bento, Instant.now())
+    let f: NameFrame = frame(@o)
+    let w: i64 = f.rect.width as i64
+    assert f.pixels.len() == w * f.rect.height as i64, "the panel's own size"
+    assert f.pixels.get(0) == opaque_word(OSD_BORDER), "its rim"
+    assert f.pixels.get(w + 1) == opaque_word(OSD_PANEL), "the panel inside it"
+    var ink: i64 = 0
+    for p in f.pixels
+        if p != opaque_word(OSD_BORDER) and p != opaque_word(OSD_PANEL)
+            ink += 1
+    assert ink > 0, "the name"
+    let place: SurfacePlace = commit(@&o)
+    assert place.client == ME and place.surface == SURFACE, "the WM's own surface"
+    assert place.rect.x as i64 == (1600 - w) / 2, "centred across"
+    assert place.rect.y as i64 == (900 - f.rect.height as i64) / 2, "and down"
+    assert o.frame(screen()).is_none(), "one commit for one cycle"
+    0
+
+[[test]]
+fn test_a_name_fits_the_surface_made_for_it() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let room: Size = o.room()
+    o.show(Preset.Vsplit, Instant.now())
+    let r: Rect = frame(@o).rect
+    assert r.width <= room.width and r.height <= room.height, "columns, the longest"
+    0
+
+[[test]]
+fn test_a_second_cycle_replaces_the_name_and_restarts_its_time() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let at: Instant = Instant.now()
+    o.show(Preset.Vsplit, at)
+    let columns: SurfacePlace = commit(@&o)
+    o.show(Preset.Hsplit, later(at, OSD_MS / 2))
+    let rows: SurfacePlace = commit(@&o)
+    assert rows.rect.width < columns.rect.width, "rows is the shorter name"
+    assert o.expire(later(at, OSD_MS)).is_none(), "the first cycle's time is not its end"
+    assert o.expire(later(at, OSD_MS / 2 + OSD_MS)).is_some(), "the second's is"
+    0
+
+[[test]]
+fn test_expiry_hides_the_surface_once() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let at: Instant = Instant.now()
+    o.show(Preset.Bento, at)
+    let _shown = commit(@&o)
+    assert o.expire(later(at, OSD_MS - 1)).is_none(), "not before its time"
+    match o.expire(later(at, OSD_MS))
+        Some(msg) =>
+            match msg
+                ClientMessage.Assign(a) => shows(@a, false)
+                _ =>
+                    assert false, "an Assign that hides it"
+        None =>
+            assert false, "due"
+    assert o.expire(later(at, OSD_MS + 1)).is_none(), "once"
+    assert o.frame(screen()).is_none(), "and nothing left to draw"
+    0
+
+[[test]]
+fn test_a_name_never_committed_is_never_hidden() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let at: Instant = Instant.now()
+    o.show(Preset.Bento, at)
+    assert o.expire(later(at, OSD_MS)).is_none(), "prismd never showed it"
+    assert o.frame(screen()).is_none(), "too late to show it now"
+    0
+
+[[test]]
+fn test_a_name_that_cannot_be_committed_puts_its_surface_up_once() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let at: Instant = Instant.now()
+    o.show(Preset.Bento, at)
+    let rect: Rect = frame(@o).rect
+    assert o.blocked(rect, DESKTOP).len() == 2, "placed and shown, for its callback to come"
+    assert o.blocked(rect, DESKTOP).len() == 0, "said once"
+    assert o.frame(screen()).is_some(), "the name is still to commit"
+    assert o.blocked(rect, DESKTOP + 1).len() == 2, "again on another desktop"
+    assert o.expire(later(at, OSD_MS)).is_some(), "and it is hidden when due"
+    o.show(Preset.Full, later(at, OSD_MS))
+    assert o.blocked(rect, DESKTOP + 1).len() == 2, "the next name puts it up again"
+    0
+
+[[test]]
+fn test_an_overlay_with_no_surface_draws_nothing() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = Overlay.new(font.face(SMALL_PX))
+    assert not o.owns(SURFACE), "no surface yet"
+    o.show(Preset.Bento, Instant.now())
+    assert o.frame(screen()).is_none(), "nowhere to draw"
+    o.made(SurfaceRef { client: ME, surface: SURFACE })
+    assert o.owns(SURFACE) and not o.owns(SURFACE + 1), "only its own"
+    assert o.frame(screen()).is_some(), "drawn once there is"
+    0
+
+[[test]]
+fn test_a_new_screen_size_centres_the_name_again() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    o.recentre()
+    assert o.frame(screen()).is_none(), "a down overlay has nothing to move"
+    o.show(Preset.Bento, Instant.now())
+    let _shown = commit(@&o)
+    o.recentre()
+    match o.frame(Rect.full(800, 600))
+        Some(f) =>
+            assert f.rect.x as i64 == (800 - f.rect.width as i64) / 2, "the new centre"
+        None =>
+            assert false, "a frame for the new screen"
+    0
+
+[[test]]
+fn test_the_wait_ends_when_the_name_is_due_and_is_the_callers_otherwise() -> i32
+    var font: MonoFont = repo_font()
+    var o: Overlay = overlay(font.face(SMALL_PX))
+    let at: Instant = Instant.now()
+    assert o.wait_ms(IDLE_MS, at) == IDLE_MS, "down: no sooner than before"
+    o.show(Preset.Bento, at)
+    assert o.wait_ms(IDLE_MS, at) == IDLE_MS, "far from due: no longer either"
+    assert o.wait_ms(IDLE_MS, later(at, OSD_MS - 30)) == 30, "the rest of its time"
+    assert o.wait_ms(IDLE_MS, later(at, OSD_MS + 5)) == 0, "due"
+    let _hidden = o.expire(later(at, OSD_MS))
+    assert o.wait_ms(IDLE_MS, later(at, OSD_MS)) == IDLE_MS, "down again"
+    0

@@ -232,7 +232,7 @@ RESIZE_UP = "up"
 RESIZE_RIGHT = "right"
 RESIZE_DONE = "ret"
 LAYOUT_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "layout.ritz"
-OSD_SRC = ROOT / "projects" / "prism" / "src" / "session" / "layout_osd.ritz"
+OSD_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "layout_osd.ritz"
 # Each preset's name, as wm/layout.ritz Preset.name gives it.
 PRESET_NAMES = tuple(re.findall(r'=> "([a-z]+)"', LAYOUT_SRC.read_text()))
 # How long the layout overlay may take to show after its chord.
@@ -1104,7 +1104,7 @@ MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
 
 def load_osd(src: Path = OSD_SRC) -> tuple[int, tuple[int, int, int], tuple[int, int, int]]:
     """The layout overlay's inset (border plus padding) and its border and
-    panel colours, from session/layout_osd.ritz."""
+    panel colours, from wm/layout_osd.ritz."""
     text = src.read_text()
     border = int(re.search(r"const BORDER: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"const PAD: i64 = (\d+)", text).group(1))
@@ -1434,7 +1434,7 @@ def panes_show(
 def osd_rect(
     name: str, face: tuple[int, int, dict[int, str]], width: int, height: int,
 ) -> tuple[int, int, int, int]:
-    """Where session/layout_osd.ritz puts the panel naming a layout: centred,
+    """Where wm/layout_osd.ritz puts the panel naming a layout: centred,
     the name's cells plus the border and padding on every side."""
     cell_w, cell_h, _ = face
     w = len(name) * cell_w + 2 * OSD_INSET

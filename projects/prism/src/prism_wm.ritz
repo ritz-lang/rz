@@ -31,6 +31,8 @@
 # place, on the same surface; the app chosen there goes to the session as
 # `open --with APP PATH`, and Escape takes it down. Alt+Shift+Q asks the
 # session to `log-out`, which ends every program of the login, this one too.
+# A chord that cycles the layout shows its name for a moment (wmd/overlay) on
+# a surface that takes no input, over the tiles and under the launcher.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
@@ -38,7 +40,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { CpuInstant, Instant }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get_or }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
@@ -64,20 +66,22 @@ import term.control { ControlChannel, ControlPort }
 import term.display_link { FrameChannel, modifiers_from }
 import term.endpoint { EndpointChannel }
 import term.font { Face, MONO_FONT_PATH, MonoFont, px_for }
-import types.rect { Rect }
+import types.rect { Rect, Size }
 import wm.iris_panel { Panel, panel_pixels }
 import wm.launcher { Launcher, Msg }
 import wm.resident { Resident, Shift, Shown }
 import wmd.desk { Chorded, Desk }
 import wmd.framer { Framer }
 import wmd.launch { LaunchAsk, chooser_ask, launch_ask }
-import wmd.link { Link, Mapped, map_grant }
+import wmd.link { Link, Mapped, map_all }
+import wmd.overlay { NameFrame, Overlay }
 
 # A panel's surface, the launcher's or the chooser's, physical pixels: room
 # for the field and a page of rows.
 const PANEL_W: u32 = 640
 const PANEL_H: u32 = 480
 const PANEL_BUFFERS: u8 = 2
+const NAME_BUFFERS: u8 = 2
 # How many 1 ms turns prismd gets to answer Connect.
 const HANDSHAKE_TRIES: i64 = 2000
 # The longest the loop parks idle, and while the file index walks.
@@ -116,6 +120,9 @@ struct Wm
     resident: Resident              # the panels' surface, and which is up
     buffers: Vec<Mapped>            # that surface's buffers
     dirty: bool                     # it changed since the last commit
+    overlay: Overlay                # the layout's name, just after a cycle
+    name_buffers: Vec<Mapped>       # the overlay's surface's buffers
+    grants: Vec<CreateBuffer>       # granted, their surface's Configure still to come
     resizing: bool                  # resize mode, as last logged
     drag: Option<BorderDrag>        # the last motion of a border drag, not yet acted on
     asked: Option<Asked>            # when the shown panel was asked for, until its first frame
@@ -143,9 +150,31 @@ impl Wm
         self.pump_index()
         self.draw()
         self.framer.draw(@&self.link)
+        self.turn_overlay()
 
     fn idle_ms(self: @Wm) -> i64
-        if self.index.is_walking() then WALK_MS else IDLE_MS
+        let most: i64 = if self.index.is_walking() then WALK_MS else IDLE_MS
+        self.overlay.wait_ms(most, Instant.now())
+
+    # Hide the layout's name once its time is up; commit one that changed.
+    fn turn_overlay(self: @&Wm)
+        match self.overlay.expire(Instant.now())
+            Some(hide) => self.link.send(hide)
+            None => pass
+        let name: NameFrame = match self.overlay.frame(self.area)
+            Some(f) => f
+            None => return
+        let surface: u32 = match self.overlay.surface()
+            Some(s) => s
+            None => return
+        let pixels: Span<u8> = span_from_vec(@name.pixels).as_bytes()
+        let w: i64 = name.rect.width as i64
+        let h: i64 = name.rect.height as i64
+        let desktop: i64 = self.desk.active()
+        if self.link.present(surface, @self.name_buffers, pixels, w, h)
+            self.send_all(self.overlay.committed(name.rect, desktop))
+        else
+            self.send_all(self.overlay.blocked(name.rect, desktop))
 
     # Walk the file index a step; give the launcher its file search's
     # answer, down or up, so a show finds it listed and drawn.
@@ -180,10 +209,9 @@ impl Wm
             DisplayChanged(d) =>
                 self.area = d.area()
                 self.tiled(self.desk.resized(self.area))
-            CreateBuffer(b) => self.map(@b)
-            Configure(c) =>
-                if self.resident.owns(c.surface) or self.framer.owns(c.surface)
-                    self.link.ack(c.surface)
+                self.overlay.recentre()
+            CreateBuffer(b) => self.grants.push(b)
+            Configure(c) => self.configured(c.surface)
             Key(k) => self.key(@k)
             Close(surface) =>
                 if self.resident.owns(surface)
@@ -202,6 +230,9 @@ impl Wm
             Chorded.Terminal(_) =>
                 self.ask_session(ControlRequest.Launch { app: String.from(TERMINAL_APP) })
             Chorded.Send(out) => self.tiled(out)
+            Chorded.Cycled(preset, out) =>
+                self.tiled(out)
+                self.overlay.show(preset, Instant.now())
             Chorded.Launcher => self.toggle()
             Chorded.LogOut => self.ask_session(ControlRequest.LogOut)
 
@@ -298,6 +329,18 @@ impl Wm
                 self.assign(surface, false)
             None => print("prism-wm: the launcher has no surface\n")
 
+    # Make the layout's name its surface, hidden until the first cycle.
+    fn make_overlay(self: @&Wm)
+        let room: Size = self.overlay.room()
+        let spec: SurfaceSpec = SurfaceSpec.new(
+            "prism-layout", "", Role.Overlay, room.width, room.height,
+        ).with_buffers(NAME_BUFFERS).opaque()
+        match self.link.create(spec)
+            Some(surface) =>
+                self.overlay.made(SurfaceRef { client: self.link.me(), surface: surface })
+                self.assign(surface, false)
+            None => print("prism-wm: the layout's name has no surface\n")
+
     fn toggle(self: @&Wm)
         if self.resident.is_up()
             self.dismiss()
@@ -356,7 +399,7 @@ impl Wm
             Shift.Hide(_) => unreachable("a show never hides")
             Shift.Stay => pass
 
-    # Show or hide the resident `surface`, on the shown desktop.
+    # Show or hide the WM's own `surface`, on the shown desktop.
     fn assign(self: @&Wm, surface: u32, visible: bool)
         self.link.send(ClientMessage.Assign(SurfaceAssign {
             client: self.link.me(),
@@ -369,19 +412,20 @@ impl Wm
     fn named(self: @Wm) -> StrView
         if self.chooser.is_shown() then "the chooser" else "the launcher"
 
-    # Map a buffer prismd granted one of the WM's surfaces: the panel's
-    # while it waits for its buffers and the grant holds it, else a strip's.
-    fn map(self: @&Wm, grant: @CreateBuffer)
-        let made: bool = self.resident.surface().is_some()
-        let waits: bool = made and self.buffers.len() < PANEL_BUFFERS as i64
-        if not waits or grant.width < PANEL_W or grant.height < PANEL_H
-            let _taken: bool = self.framer.map(grant)
-            return
-        match map_grant(grant)
-            Some(m) =>
-                self.buffers.push(m)
+    # prismd configured the WM's `surface`. A new surface's buffers all come
+    # just before its first Configure, which is what names whose they are.
+    fn configured(self: @&Wm, surface: u32)
+        if self.resident.owns(surface)
+            if map_all(@self.grants, @&self.buffers)
                 self.dirty = true
-            None => pass
+            self.link.ack(surface)
+        else if self.overlay.owns(surface)
+            let _mapped: bool = map_all(@self.grants, @&self.name_buffers)
+            self.link.ack(surface)
+        else if self.framer.owns(surface)
+            self.framer.granted(surface, @self.grants)
+            self.link.ack(surface)
+        self.grants.clear()
 
     # One key: resize mode's while it is on, else the panel's that is up,
     # and what it asks for, done.
@@ -569,11 +613,15 @@ pub fn main(args: Span<StrView>) -> i32
         resident: Resident.new(),
         buffers: vec_new<Mapped>(),
         dirty: false,
+        overlay: Overlay.new(face),
+        name_buffers: vec_new<Mapped>(),
+        grants: vec_new<CreateBuffer>(),
         drag: None,
         resizing: false,
         asked: None,
     }
     wm.link.send(ClientMessage.ClaimChords(MOD_ALT))
+    wm.make_overlay()
     wm.make_resident()
     wm.refresh()
     print("prism-wm: up on a {area.width}x{area.height} screen, chords under Alt\n")

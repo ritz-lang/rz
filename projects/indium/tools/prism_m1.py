@@ -89,6 +89,8 @@ one login, each from a cleared terminal. `shell`:
           Alt+Shift+Up and Alt+Shift+Down swap the focused row with them,
           Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
+  OVERLAY Alt+Space and Alt+\\ each put the new layout's name over the
+          tiles, and it goes, leaving the tiles under it whole.
   DOOM    Alt+`, `doom` and Enter ask the session for `launch doom`; its
           menu and then a game over the status bar are on the screen, and
           the menu's QUIT, from Escape, ends it.
@@ -764,6 +766,7 @@ class ChordStep:
     keys: str
     action: int
     expect: object                      # (before: Shown, history: list[Shown], now: Shown) -> bool
+    names: str | None = None            # the layout whose name it puts over the tiles
 
 
 def _added_pane(before: Shown, _h: list[Shown], now: Shown) -> bool:
@@ -795,12 +798,16 @@ def _desktop_one_back(_b: Shown, history: list[Shown], now: Shown) -> bool:
     return bool(on_one) and now.desktop == 1 and now.panes == on_one[-1].panes and now.focus == on_one[-1].focus
 
 
+def _cycle(label: str, keys: str, layout: str) -> ChordStep:
+    return ChordStep(label, keys, 3, _layout(layout), layout)
+
+
 # Action values are input/chords.ritz's ChordAction.
 CHORD_STEPS: tuple[ChordStep, ...] = (
     ChordStep("Alt+Enter", "alt-ret", 1, _added_pane),
     ChordStep("Alt+Shift+Enter", "alt-shift-ret", 2, _added_pane),
-    ChordStep("Alt+Space", "alt-spc", 3, _layout("columns")),
-    ChordStep("Alt+\\", "alt-backslash", 3, _layout("rows")),
+    _cycle("Alt+Space", "alt-spc", "columns"),
+    _cycle("Alt+\\", "alt-backslash", "rows"),
     ChordStep("Alt+]", "alt-bracket_right", 4, _focus_moved),
     ChordStep("Alt+[", "alt-bracket_left", 5, _focus_back),
     ChordStep("Alt+Tab", "alt-tab", 4, _focus_moved),
@@ -2281,7 +2288,7 @@ def selftest() -> int:
             or not area_is(VIEW_ZOOMED_AREA - 100, VIEW_ZOOMED_AREA):
         print("FAIL: selftest area_is: an edge apart is the picture, a zoom step is not")
         return EXIT_FAIL
-    if not _glass_selftest():
+    if not _overlay_selftest() or not _glass_selftest():
         return EXIT_FAIL
     if not _vkwin_selftest():
         return EXIT_FAIL
@@ -2490,6 +2497,20 @@ def _tile_selftest() -> bool:
         return False
     if mark_colour(marked, was) != ink or mark_colour(frame, was) is not None:
         print(f"FAIL: selftest mark colour {mark_colour(marked, was)} and {mark_colour(frame, was)}")
+        return False
+    return True
+
+
+def _overlay_selftest() -> bool:
+    """Tiles are whole over glass alone, and not under one leftover pixel."""
+    width, height = 640, 400
+    clean = Frame(width, height, glass_paper(width, height))
+    x, y, w, h = prism_session.osd_rect("rows", _frame_face(clean), width, height)
+    rgb = bytearray(clean.rgb)
+    at = 3 * ((y + h - 1) * width + x + w - 1)
+    rgb[at:at + 3] = bytes(prism_session.OSD_BORDER)
+    if uncovered(clean, "rows") is not None or uncovered(Frame(width, height, bytes(rgb)), "rows") is None:
+        print("FAIL: selftest the tiles under a layout's name")
         return False
     return True
 
@@ -3939,15 +3960,52 @@ def _settled(state: Watch, qmp: fbcon_screen.Qmp, what: str, unlike: int | None 
     return got[0] if got else None
 
 
+def layout_named(frame: Frame) -> str | None:
+    """The layout prism-wm's overlay names on `frame`, or None while it is down."""
+    return prism_session.osd_name(frame.width, frame.height, frame.rgb, _frame_face(frame))
+
+
+def uncovered(frame: Frame, name: str) -> str | None:
+    """Why the tiles where the overlay named `name` are not whole, or None:
+    a blank terminal there shows the glass over the wallpaper everywhere."""
+    x, y, w, h = prism_session.osd_rect(name, _frame_face(frame), frame.width, frame.height)
+    paper = glass_paper(frame.width, frame.height)
+    for at in ((px, py) for py in range(y, y + h) for px in range(x, x + w)):
+        got, want = (_rgb_at(rgb, frame.width, *at) for rgb in (frame.rgb, paper))
+        if not near(got, want, GLASS_TOLERANCE):
+            return f"{at} is {got}, want the glass {want}"
+    return None
+
+
+def _name_goes(state: Watch, qmp: fbcon_screen.Qmp, step: ChordStep) -> bool:
+    """Whether `step`'s layout name leaves the screen, the tiles under it whole."""
+    frame = state.wait_frame(qmp, f"the layout's name to go after {step.label}",
+                             lambda f: layout_named(f) is None)
+    if frame is None:
+        return False
+    why = uncovered(frame, step.names)
+    if why is not None:
+        print(f"FAIL: OVERLAY {step.label}: the tiles under the name are not whole: {why}")
+        return False
+    print(f"OVERLAY {step.label} named {step.names} over the tiles, then left them whole")
+    return True
+
+
 def _chord(state: Watch, qmp: fbcon_screen.Qmp, step: ChordStep, since: int,
            history: list[Shown]) -> Shown | None:
     """Type one chord, wait for prism-wm to report the change it names, and
-    check it was sent the chord once."""
+    check it was sent the chord once. A layout's name is looked for first: it
+    is up for less than a second."""
     fired = len(chords_fired(_serial_since(state, since)))
     mark = len(_serial(state.serial_path))
     before = history[-1]
     state.send(qmp, step.keys)
     if step.action in (1, 2) and not _wait_line(state, qmp, TERMINAL_ASKED, mark):
+        return None
+    if step.names is not None and state.wait_frame(
+        qmp, f"{step.label} to name {step.names} over the tiles",
+        lambda f: layout_named(f) == step.names,
+    ) is None:
         return None
 
     def changed(_q):
@@ -3987,6 +4045,8 @@ def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         if now is None:
             return False
         history.append(now)
+        if step.names is not None and not _name_goes(state, qmp, step):
+            return False
         focus = f", focus {now.focus[0]} of {now.focus[1]}" if now.focus else ""
         print(f"CHORD {step.label}: desktop {now.desktop} {now.layout}, {now.panes} panes{focus}")
         if step.label == "Alt+2":

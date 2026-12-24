@@ -1587,7 +1587,7 @@ app_markers() {
         music) printf '%s\n' "MUSIC " "TRACK " "REFUSED " ;;
         launch) printf '%s\n' "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " \
             "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " \
-            "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
+            "CHORD Alt+Enter" "OVERLAY Alt+Space " "OVERLAY Alt+\\ " "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
             "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
             "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
             "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
