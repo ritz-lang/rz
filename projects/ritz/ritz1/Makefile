@@ -99,6 +99,7 @@ SOURCES = \
 	frame_limit \
 	binder_check \
 	private_fn \
+	keep_one \
 	type_name_check \
 	value_cycle \
 	named_variants \
