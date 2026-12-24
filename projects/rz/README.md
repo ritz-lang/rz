@@ -342,12 +342,20 @@ its modules on the same `-j` ceiling (`src/build_compile.ritz`), with each
 worker's output replayed in module order; under `--all` a package worker
 compiles one module at a time, so the sweep's `-j` stays the ceiling.
 
+A package with two or more targets builds them side by side
+(`src/build_targets.ritz`), each `[[bin]]` and `[[lib]]` in a process of its
+own, and `-j` bounds the compilers of all of them together: the targets share
+a pipe of `-j` − 1 slots, as separate builds share `$RZ_JOB_SLOTS` below. Each
+target's output is printed whole, in manifest order.
+
 Separate `rz build` runs side by side share one ceiling through
 `$RZ_JOB_SLOTS`, a FIFO holding one byte per unused compile slot
 (`lib/job_slots.ritz`). Each build compiles one module on the slot it was
 started with, takes a byte for each further one, and puts it back when that
-module ends; `-j` still bounds it. The OS image build starts its packages this
-way (`projects/indium/tools/package_pool.py`).
+module ends; `-j` still bounds it. A package's targets share through the same
+FIFO: the package takes a byte for each target beside its first, and `-j`
+then bounds each target and how many build at once. The OS image build starts
+its packages this way (`projects/indium/tools/package_pool.py`).
 
 `test` resolves the same count and hands it to every `build.py` run as
 `RITZ_BUILD_JOBS`, the package's `[test] needs` builds included. An exported

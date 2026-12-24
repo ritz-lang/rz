@@ -1,0 +1,128 @@
+# build_tally.ritz - how the targets of one package build ended.
+#
+# `Ended` is one target's ending. A target that builds in a worker process
+# sends it to the package build as a report (src/build_targets). `Tally`
+# prints each target's closing line and keeps the counts the package's
+# summary and exit status come from.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.time { Duration, duration_ns }
+import src.build_ctx { BuildFailure, Built }
+import src.clock { TargetTimes, since_origin, stamp, stamp_when, timing_on, took }
+import src.paths { display_path }
+
+# The first word of a report: how the target ended.
+const REPORT_BUILT: StrView = "built"
+const REPORT_REUSED: StrView = "reused"
+const REPORT_FAILED: StrView = "failed"
+
+# How one target's build ended.
+pub struct Ended
+    result: Result<Built, BuildFailure>
+    took: Duration      # from its first step to its last
+    at: Duration        # since the build's origin, when it ended
+
+impl Ended
+    # The ending of a target whose worker left no report: a failure, now,
+    # that is not this machine's missing tool.
+    pub fn unreported() -> Ended
+        let why: BuildFailure = BuildFailure { setup: false, import_failed: false }
+        Ended { result: Err(why), took: duration_ns(0), at: since_origin() }
+
+    # What a target's worker leaves for the package build: a line
+    # `built|reused <took ns> <at ns>` and then the output's path, or
+    # `failed <took ns> <at ns> <setup 0|1> <imports 0|1>`.
+    pub fn report(self: @Ended) -> String
+        var out: String = string_new()
+        let took: i64 = self.took.as_nanos()
+        let at: i64 = self.at.as_nanos()
+        match @self.result
+            Ok(built) =>
+                let kind: StrView = if built.reused then REPORT_REUSED else REPORT_BUILT
+                format_into(@&out, "{kind} {took} {at}\n{built.path.as_view()}")
+            Err(why) =>
+                let setup: i64 = if why.setup then 1 else 0
+                let imports: i64 = if why.import_failed then 1 else 0
+                format_into(@&out, "{REPORT_FAILED} {took} {at} {setup} {imports}\n")
+        out
+
+    # The ending `text` reports, or None when it is not a whole report: a
+    # worker that died left none, or part of one.
+    pub fn from_report(text: StrView) -> Option<Ended>
+        let line_end: i64 = text.find_byte('\n')
+        if line_end >= text.len
+            return None
+        let path: StrView = text.skip(line_end + 1)
+        var words: SplitIter = text.take(line_end).split(' ')
+        let kind: StrView = words.next()?
+        let took_text: StrView = words.next()?
+        let at_text: StrView = words.next()?
+        let took: Duration = duration_ns(took_text.parse_i64()?)
+        let at: Duration = duration_ns(at_text.parse_i64()?)
+        if kind.eq(REPORT_FAILED)
+            let setup_text: StrView = words.next()?
+            let imports_text: StrView = words.next()?
+            let why: BuildFailure = BuildFailure {
+                setup: setup_text.eq("1"), import_failed: imports_text.eq("1") }
+            return Some(Ended { result: Err(why), took: took, at: at })
+        let reused: bool = kind.eq(REPORT_REUSED)
+        if path.len == 0 or not (reused or kind.eq(REPORT_BUILT))
+            return None
+        let built: Built = Built { path: string_from(path), reused: reused }
+        Some(Ended { result: Ok(built), took: took, at: at })
+
+pub struct Tally
+    built: Vec<String>
+    failed: Vec<String>
+    setup_failed: Vec<String>
+    imports_unknown: bool      # a discovery failure hides the orphan set
+    times: TargetTimes         # each built target's duration, for the summary
+
+impl Tally
+    pub fn new() -> Tally
+        Tally {
+            built: vec_new<String>(),
+            failed: vec_new<String>(),
+            setup_failed: vec_new<String>(),
+            imports_unknown: false,
+            times: TargetTimes.new(),
+        }
+
+    # Record how target `name` ended and print its closing line: rz0's
+    # `= <name> up to date` in place of 🔨 ... ✓ for one proven current, ✓
+    # and its path for one built, ✗ for one that failed. The line is stamped
+    # when the target ended: one that built beside others is announced
+    # later, in its turn.
+    pub fn record(self: @&Tally, name: StrView, ended: @Ended)
+        let st: String = stamp_when(ended.at)
+        match @ended.result
+            Ok(built) =>
+                let path: StrView = display_path(built.path.as_view())
+                if built.reused
+                    print("{st.as_view()}  = {name} up to date: {path}\n")
+                else
+                    let dt: String = took(ended.took)
+                    print("\n{st.as_view()}  ✓ {path}{dt.as_view()}\n")
+                self.built.push(string_from(path))
+                self.times.record(name, ended.took, built.reused)
+            Err(why) =>
+                print("\n{st.as_view()}  ✗ Failed to build {name}\n")
+                if why.setup
+                    self.setup_failed.push(string_from(name))
+                if why.import_failed
+                    self.imports_unknown = true
+                self.failed.push(string_from(name))
+
+    # The slowest-targets and reuse summary, stamped, or nothing with timing
+    # off.
+    pub fn print_times(self: @Tally, package: StrView)
+        if not timing_on()
+            return
+        let lines: Vec<String> = self.times.summary(package)
+        for i in 0..lines.len
+            let st: String = stamp()
+            print("{st.as_view()}{lines[i].as_view()}\n")
