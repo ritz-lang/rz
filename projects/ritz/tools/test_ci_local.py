@@ -1097,15 +1097,13 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         # The OS image, built once per compiler; every boot below
         # consumes it read-only (SKIP_BUILD=1).
         "bash projects/indium/tools/build_os.sh",
-        # The Tier-1 boot, one step per boot. The native
+        # The Tier-1 boot, one step per ESP. The native
         # step ends with its KVM boot (SKIP, exit 0, without /dev/kvm;
         # exit 3 only for the same missing tools).
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-native" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_tier1_boot.sh kvm",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-grub" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_tier1_boot.sh grub",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-grub-reboot" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_tier1_boot.sh grub-reboot",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/inventory" SKIP_BUILD=1 '
         "bash projects/harland/inventory/test.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1652,8 +1650,7 @@ SPEC_TIER_STEPS = [
     ("build-all", "Build ritz1 for Harland (the initramfs's /bin/ritz1)"),
     ("build-all", "Build the OS image"),
     ("build-all", "Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)"),
-    ("build-all", "Boot harland under OVMF (GRUB-EFI, init Tier-1 suite)"),
-    ("build-all", "Boot harland under OVMF (GRUB-EFI reboot + Goliath 1 conversion, init Tier-1 suite)"),
+    ("build-all", "Boot harland under OVMF (GRUB-EFI, its reboot + Goliath 1 conversion, init Tier-1 suite)"),
     ("test-all", "Seed the toolchain job's build"),
     ("test-all", "Test workspace"),
     ("rz-parity", "Seed the toolchain job's build"),
@@ -2836,8 +2833,8 @@ def test_build_all_boots_the_tier1_suite_in_every_tier():
     self-hosted job that used to boot ritz1's image is gone."""
     tier1 = [s for s in ci_local.load_steps()
              if s.job == "build-all" and "test_tier1_boot.sh" in s.run]
-    # One step per boot: native (+ KVM), grub, grub-reboot.
-    assert len(tier1) == 3, [s.name for s in tier1]
+    # One step per ESP: native (+ KVM), and the grub disk's four boots.
+    assert len(tier1) == 2, [s.name for s in tier1]
     for step in tier1:
         assert ci_local.is_boot_step(step.name), step.name
         assert not ci_local.is_release_only(step), step.if_
@@ -3701,8 +3698,7 @@ def test_the_ci_compiler_gate_step_stands_aside_under_ci_local():
 # the gate is a row here.
 BOOT_STAGE_BOOTS = [
     'Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)',
-    'Boot harland under OVMF (GRUB-EFI, init Tier-1 suite)',
-    'Boot harland under OVMF (GRUB-EFI reboot + Goliath 1 conversion, init Tier-1 suite)',
+    'Boot harland under OVMF (GRUB-EFI, its reboot + Goliath 1 conversion, init Tier-1 suite)',
     'Boot the hardware-inventory stick under OVMF (dump ACPI/SMBIOS/PCI to the ESP)',
     'Boot harland with virtio-net + NVMe (MSI-X interrupt counter)',
     'Boot harland from NVMe (pattern read, initramfs, persist write)',

@@ -51,9 +51,10 @@
 # goliath, restored from that disk's goliath image at boot, and each boot
 # counts itself in /var/boots and saves the image. The first boot must log
 # "boot 1" and the reboot "boot 2": what one boot saved, the next one loaded.
-# QEMU throttles that disk's writes to 8 KiB/s, so some take several seconds,
-# as on a loaded host: the virtio-blk-burst boot test's must wait past the
-# driver's slow mark (throttled_writes) and none may time out (blk_no_timeout).
+# Until the virtio-blk-burst boot test has its verdict, QEMU throttles that
+# disk's writes to 8 KiB/s, as slow as a loaded host's: the burst must wait
+# past the driver's slow mark (throttled_writes) and no request may time out
+# (blk_no_timeout). Then the limit is lifted (throttle_lifted).
 # indium's tmp_test writes, reads, lists and removes files in
 # the kernel's RAM-only /tmp on every boot, and leaves one there; the reboot
 # must find it gone ("empty after a reboot").
@@ -74,18 +75,13 @@
 # qemu-system-x86_64, OVMF, grub-mkstandalone (x86_64-efi) and python3.
 # mtools, mkfs.vfat and xorriso are not needed.
 #
-# Usage: tools/test_tier1_boot.sh [native|grub|grub-reboot|kvm|all]
+# Usage: tools/test_tier1_boot.sh [native|grub|kvm|all]
 #        (default: all)
-#        native: the native ESP's boot. grub: the grub disk's first boot,
-#             throttled. grub-reboot: a grub disk of its own, formatted by
-#             one unthrottled grub boot (checked only for its suite and
-#             boot 1), then grub-reboot, grub-g1 and grub-g1-reboot.
-#             main.yml runs each in a step of its own (as one,
-#             a loaded gate host took the boots past the step's 10
-#             minutes). all: native, grub and the grub disk's reboots, one
-#             disk for every grub boot.
-#        native, grub, grub-reboot and all run under KVM where it works,
-#        else TCG (tools/accel.sh).
+#        native: the native ESP's boot. grub: the grub disk's four boots,
+#             grub, grub-reboot, grub-g1 and grub-g1-reboot. all: both.
+#             main.yml runs native and grub in a step each.
+#        native, grub and all run under KVM where it works, else TCG
+#        (tools/accel.sh).
 #        kvm: only the native ESP, and only under KVM. The
 #             host CPU usually has PCID and INVPCID, so this is the run that
 #             exercises the tagged-TLB path: it also checks
@@ -166,15 +162,14 @@ MODE="${1:-all}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-case "$MODE" in native|grub|grub-reboot|kvm|all) ;; *) echo "usage: $0 [native|grub|grub-reboot|kvm|all]" >&2; exit 2 ;; esac
-# The modes that boot the native ESP, and the grub disk's first and later
-# boots. all is every one but kvm's.
-BOOT_NATIVE=0; BOOT_GRUB=0; BOOT_GRUB_REBOOT=0
+case "$MODE" in native|grub|kvm|all) ;; *) echo "usage: $0 [native|grub|kvm|all]" >&2; exit 2 ;; esac
+# The modes that boot the native ESP and the grub disk. all is every boot
+# but kvm's.
+BOOT_NATIVE=0; BOOT_GRUB=0
 case "$MODE" in
     native) BOOT_NATIVE=1 ;;
     grub) BOOT_GRUB=1 ;;
-    grub-reboot) BOOT_GRUB_REBOOT=1 ;;
-    all) BOOT_NATIVE=1; BOOT_GRUB=1; BOOT_GRUB_REBOOT=1 ;;
+    all) BOOT_NATIVE=1; BOOT_GRUB=1 ;;
 esac
 COMPILER="${COMPILER:-}"
 case "$COMPILER" in
@@ -250,8 +245,10 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 
 # boot NAME ESP_DIR BLK_OPTS [QEMU_ARG...]: boot one ESP with the initramfs
 # disk on virtio-blk-pci,drive=initramfs<BLK_OPTS> and any extra QEMU_ARGs,
-# leaving the serial log in $WORK/NAME.log. Fails (returns 1) if the boot
-# reached no verdict: its log went idle for $STALL s, or it ran $TIMEOUT s.
+# leaving the serial log in $WORK/NAME.log. A QEMU_ARG that throttles writes
+# (throttling.bps-write) holds until the virtio-blk-burst boot test's verdict.
+# Fails (returns 1) if the boot reached no verdict: its log went idle for
+# $STALL s, or it ran $TIMEOUT s.
 boot() {
     local name="$1" esp="$2" blk_opts="$3" serial="$WORK/$1.log"
     shift 3
@@ -276,7 +273,8 @@ boot() {
         -drive "file=$WORK/$name-initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
         "$@" -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
-    local key_sent=0 verdict=0 stalled=0 size=0 last_size=-1
+    local key_sent=0 throttled=0 verdict=0 stalled=0 size=0 last_size=-1
+    case "$*" in *throttling.bps-write=*) throttled=1 ;; esac
     local start=$SECONDS last_change=$SECONDS
     # Stop polling once a verdict line appears (QEMU then powers off, below).
     # $SECONDS, not a count of iterations: each one takes longer than 1 s on
@@ -295,6 +293,12 @@ boot() {
             # A failed send (monitor not up yet) retries next second; a key
             # that never lands is reported by key_received.
             send_key "$SOCK_DIR/$name-mon.sock" a 2>/dev/null && key_sent=1
+        fi
+        # A failed lift retries next second too; throttle_lifted reports one
+        # that never took.
+        if [ "$throttled" = 1 ] && grep -aqE "\[boot-test\] (PASS|FAIL) virtio-blk-burst" "$serial"; then
+            lift_throttle "$SOCK_DIR/$name-mon.sock" storage 2>/dev/null \
+                && { throttled=0; : > "$WORK/$name.throttle-lifted"; }
         fi
         # Stamp the host's clock the second the kernel logs the RTC's wall
         # clock: wall_clock compares the guest's epoch with it.
@@ -379,6 +383,17 @@ s.recv(4096)  # monitor banner
 s.sendall(("sendkey %s\n" % sys.argv[2]).encode())
 time.sleep(0.5)
 s.close()
+PY
+}
+
+# lift_throttle SOCK DRIVE: remove every I/O limit from DRIVE through the QEMU
+# monitor socket SOCK. Fails if QEMU refuses.
+lift_throttle() {
+    PYTHONPATH="$SCRIPT_DIR" python3 - "$1" "$2" <<'PY'
+import sys
+from stall_dump import Monitor
+answer = Monitor(sys.argv[1]).run(f"block_set_io_throttle {sys.argv[2]} 0 0 0 0 0 0")
+sys.exit(answer if "Error" in answer else 0)
 PY
 }
 
@@ -472,6 +487,18 @@ throttled_writes() {
         echo "PASS ($1): a throttled storage write waited past the driver's slow mark"
     else
         echo "FAIL ($1): no burst write waited past the driver's slow mark: the write throttle did not hold"
+        return 1
+    fi
+}
+
+# throttle_lifted NAME: pass only if QEMU dropped the boot's write limit once
+# the burst had its verdict: every later write of the boot at 8 KiB/s takes
+# minutes and tests nothing more.
+throttle_lifted() {
+    if [ -e "$WORK/$1.throttle-lifted" ]; then
+        echo "PASS ($1): the write throttle was lifted after the burst"
+    else
+        echo "FAIL ($1): the write throttle was never lifted"
         return 1
     fi
 }
@@ -1382,10 +1409,10 @@ EOF
         || setup_error "grub-mkstandalone failed"
     qemu-img create -q -f qcow2 -o size=64M "$WORK/storage.qcow2" \
         || { echo "FAIL: qemu-img create failed"; exit 1; }
-    # Writes throttled to 8 KiB/s: QEMU holds a write until the bytes before
-    # it have drained. A lone 4 KiB block costs ~0.5 s; the virtio-blk-burst
-    # boot test's second 63.5 KiB write waits ~7.8 s, past the driver's 2 s
-    # slow mark, which throttled_writes needs.
+    # Writes throttled to 8 KiB/s until boot() lifts it: QEMU holds a write
+    # until the bytes before it have drained, so the virtio-blk-burst boot
+    # test's second 63.5 KiB write waits ~7.8 s, past the driver's 2 s slow
+    # mark, which throttled_writes needs.
     STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=8192"
              -device "virtio-blk-pci,drive=storage")
 fi
@@ -1425,24 +1452,12 @@ if [ "$BOOT_GRUB" = 1 ]; then
     persisted grub 1 || rc=1
     blk_no_timeout grub || rc=1
     throttled_writes grub || rc=1
+    throttle_lifted grub || rc=1
     converted grub no || rc=1
     saved_subtree grub || rc=1
     pool_clean grub || rc=1
     [ "$HIGH_MEM" = 1 ] && { high_memory grub || rc=1; }
-fi
 
-if [ "$BOOT_GRUB_REBOOT" = 1 ] && [ "$BOOT_GRUB" = 0 ]; then
-    # grub-reboot's own disk, formatted by a grub boot: the grub mode checks
-    # that boot in full and throttled, so here it is unthrottled (~50 s, not
-    # ~150) and only has to leave boot 1 and the /var mtime on the disk.
-    boot grub "$WORK/esp-grub" "" \
-        -drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage" \
-        -device "virtio-blk-pci,drive=storage" || rc=1
-    all_passed grub || rc=1
-    persisted grub 1 || rc=1
-fi
-
-if [ "$BOOT_GRUB_REBOOT" = 1 ]; then
     # The same storage disk, booted again: the image survives the reboot
     boot grub-reboot "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     all_passed grub-reboot || rc=1
@@ -1454,6 +1469,7 @@ if [ "$BOOT_GRUB_REBOOT" = 1 ]; then
     persisted grub-reboot 2 || rc=1
     blk_no_timeout grub-reboot || rc=1
     throttled_writes grub-reboot || rc=1
+    throttle_lifted grub-reboot || rc=1
     tmp_ok grub-reboot rebooted || rc=1
     persist_home_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1

@@ -11,8 +11,8 @@ It is a step in main.yml's build-all job, after `./rz build --all`. ci_local.py
 parses main.yml, so every room's gate (build-all and the bootstrap jobs) boots
 harland too. These tests pin two things:
 
-  * the wiring: the steps exist (one per boot: native and
-    KVM, grub, grub-reboot), together boot every ESP, gate for real, have a
+  * the wiring: the steps exist (one per ESP: native and
+    KVM, and the grub disk's four boots), together boot every ESP, gate for real, have a
     timeout, and their serial logs are uploaded whether they pass or fail;
   * the verdicts: a missing tool is a SETUP ERROR (ci_local's exit 3 -- no
     verdict, so neither a pass nor a regression), and a panic, an exception
@@ -67,15 +67,14 @@ def _index(steps: list[dict], pred) -> list[int]:
 
 
 # The script's modes build-all's Tier-1 steps run between them: every boot
-# of `all` (native, grub, grub-reboot) and the KVM pair. As one step the
-# boots ran past its 10 minutes on a loaded gate host.
-TIER1_MODES = {"native", "kvm", "grub", "grub-reboot"}
+# of `all` (native, grub) and the KVM pair.
+TIER1_MODES = {"native", "kvm", "grub"}
 
 
 def _build_all_boot_indices(steps: list[dict]) -> list[int]:
     hits = _index(steps, lambda s: BOOT_SCRIPT in str(s.get("run", "")))
-    assert len(hits) == 3, (
-        f"want three build-all steps running {BOOT_SCRIPT}, got {len(hits)}"
+    assert len(hits) == 2, (
+        f"want two build-all steps running {BOOT_SCRIPT}, got {len(hits)}"
     )
     return hits
 
@@ -121,7 +120,7 @@ def test_boot_step_is_not_a_setup_step():
         for s in ci_local.load_steps()
         if s.job == "build-all" and BOOT_SCRIPT in s.run
     ]
-    assert len(boot) == 3 and not any(s.is_setup for s in boot)
+    assert len(boot) == 2 and not any(s.is_setup for s in boot)
 
 
 def _script_default_timeout() -> int:
@@ -144,9 +143,9 @@ def _tier1_steps() -> list[tuple[str, dict]]:
 
 
 def test_tier1_boot_steps_are_found():
-    """build-all's three boot steps of the gate's ritz1 image and ritz0-os's
+    """build-all's two boot steps of the gate's ritz1 image and ritz0-os's
     of ritz0's."""
-    assert len(_tier1_steps()) == 4, [s.get("name") for _, s in _tier1_steps()]
+    assert len(_tier1_steps()) == 3, [s.get("name") for _, s in _tier1_steps()]
 
 
 def _check_boot_cap(job: str, step: dict) -> None:
@@ -390,6 +389,8 @@ def tree(tmp_path):
     # socket-dir picker.
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    # Its Monitor sends the boot's block_set_io_throttle.
+    shutil.copy(REPO / "projects/harland/tools/stall_dump.py", tools / "stall_dump.py")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh", root / "projects/ritz/tools/sock_dir.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
@@ -1477,7 +1478,7 @@ def test_a_suite_test_without_its_pass_line_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# One mode per boot: build-all's three Tier-1 steps
+# One mode per ESP: build-all's two Tier-1 steps
 # --------------------------------------------------------------------------
 
 GOLIATH2_STUB = "#!/usr/bin/env bash\nexit 0\n"
@@ -1485,7 +1486,7 @@ GRUB_STUB = """#!/usr/bin/env bash
 for a in "$@"; do case "$a" in -o) next=1 ;; *) [ "${next:-}" = 1 ] && { : > "$a"; next=; } ;; esac; done
 exit 0
 """
-# The grub disk's QEMU options: the grub boot's writes are throttled.
+# The grub disk's QEMU options: its writes start the boot throttled.
 THROTTLED = "id=storage,throttling.bps-write=8192"
 
 
@@ -1499,30 +1500,98 @@ def _booted(tree) -> list[tuple[str, bool]]:
     return out
 
 
-@pytest.mark.integration
-@pytest.mark.skipif(not Path("/usr/lib/grub/x86_64-efi").is_dir(),
-                    reason="the grub modes check for GRUB's x86_64-efi modules")
-def test_each_mode_starts_only_its_own_boots(tree):
-    """`all` is the three steps' boots in one run, and each step's mode
-    starts its own: grub the throttled first boot of the grub disk, and
-    grub-reboot a disk of its own, formatted by an unthrottled grub boot,
-    then booted throttled and taken through the Goliath 1 conversion."""
+def _grub_tree(tree) -> None:
+    """What the grub mode needs beyond the native boot's: GRUB and goliath2."""
     _stub(tree["stubs"], "grub-mkstandalone", GRUB_STUB)
     shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh",
                 tree["root"] / "projects/harland/tools/qemu_epoll.sh")
     g2 = tree["root"] / "projects/goliath/build/debug"
     g2.mkdir(parents=True)
     _stub(g2, "goliath2", GOLIATH2_STUB)
+
+
+needs_grub = pytest.mark.skipif(
+    not Path("/usr/lib/grub/x86_64-efi").is_dir(),
+    reason="the grub mode checks for GRUB's x86_64-efi modules")
+
+
+@pytest.mark.integration
+@needs_grub
+def test_each_mode_starts_only_its_own_boots(tree):
+    """`all` is the two steps' boots in one run. grub boots one disk four
+    times: its throttled first boot, a throttled reboot, and the Goliath 1
+    conversion's two."""
+    _grub_tree(tree)
+    grub = [("grub", True), ("grub-reboot", True),
+            ("grub-g1", False), ("grub-g1-reboot", False)]
     want = {
         "native": [("native", False)],
-        "grub": [("grub", True)],
-        "grub-reboot": [("grub", False), ("grub-reboot", True),
-                        ("grub-g1", False), ("grub-g1-reboot", False)],
-        "all": [("native", False), ("grub", True), ("grub-reboot", True),
-                ("grub-g1", False), ("grub-g1-reboot", False)],
+        "grub": grub,
+        "all": [("native", False), *grub],
     }
     for mode, boots in want.items():
         (tree["tmp"] / "stub.log").unlink(missing_ok=True)
         r = _run(tree, PASSED, mode=mode)
         assert r.returncode in (0, 1), (mode, r.stdout + r.stderr)
         assert _booted(tree) == boots, (mode, r.stdout + r.stderr)
+
+
+# A QEMU whose monitor answers. It logs to $EVENTS_DIR/<boot name>, in order,
+# "burst" when it writes the burst verdict to serial and each monitor command.
+# The grub-reboot boot's burst fails and its monitor refuses every command.
+QEMU_MONITOR_STUB = r"""#!/usr/bin/env python3
+import os, socket, sys, threading, time
+args = sys.argv[1:]
+if "-serial" not in args:
+    sys.exit(0)
+serial = args[args.index("-serial") + 1].removeprefix("file:")
+name = os.path.basename(serial).removesuffix(".log")
+bad = name == "grub-reboot"
+events = open(os.path.join(os.environ["EVENTS_DIR"], name), "a", buffering=1)
+answered = threading.Event()
+server = socket.socket(socket.AF_UNIX)
+server.bind(args[args.index("-monitor") + 1].removeprefix("unix:").split(",")[0])
+server.listen(1)
+
+def monitor():
+    while True:
+        c, _ = server.accept()
+        c.sendall(b"QEMU 10.2.1 monitor\r\n(qemu) ")
+        for line in c.makefile():
+            events.write(line)
+            c.sendall(b"Error: Device not found\r\n(qemu) " if bad else b"(qemu) ")
+            answered.set()
+        c.close()
+
+threading.Thread(target=monitor, daemon=True).start()
+with open(serial, "a", buffering=1) as log:
+    log.write("[boot-test] PASS virtio-blk-read\n[virtio-blk] burst: 2 writes\n")
+    time.sleep(2.5)
+    events.write("burst\n")
+    log.write(f"[boot-test] {'FAIL' if bad else 'PASS'} virtio-blk-burst\n")
+    answered.wait(3)
+    log.write("TESTS FAILED\n")
+time.sleep(0.5)
+"""
+LIFT = "block_set_io_throttle storage 0 0 0 0 0 0"
+
+
+@pytest.mark.integration
+@needs_grub
+def test_the_write_throttle_is_lifted_once_the_burst_has_run(tree):
+    """Only the burst self-test needs slow writes. A throttled boot drops the
+    limit at the burst's verdict, PASS or FAIL, and not before; one whose
+    limit QEMU would not drop fails, and an unthrottled boot asks nothing."""
+    _grub_tree(tree)
+    _stub(tree["stubs"], "qemu-system-x86_64", QEMU_MONITOR_STUB)
+    events = tree["tmp"] / "events"
+    events.mkdir()
+    r = _run(tree, mode="grub", qemu=False,
+             env_extra={"EVENTS_DIR": str(events), "BOOT_TIMEOUT": "20"})
+    out = r.stdout + r.stderr
+    seen = {p.name: p.read_text().splitlines() for p in events.iterdir()}
+    assert seen["grub"] == ["burst", LIFT], (seen, out)
+    assert seen["grub-reboot"][:2] == ["burst", LIFT], (seen, out)
+    assert seen["grub-g1"] == seen["grub-g1-reboot"] == ["burst"], (seen, out)
+    assert "PASS (grub): the write throttle was lifted after the burst" in out
+    assert "FAIL (grub-reboot): the write throttle was never lifted" in out

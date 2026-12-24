@@ -209,7 +209,7 @@ def test_sysret_selftest_requires_the_ring0_catch():
 
 def test_tier1_has_a_kvm_mode_that_skips_without_kvm():
     sh = TIER1.read_text()
-    assert re.search(r"case \"\$MODE\" in native\|grub\|grub-reboot\|kvm\|all\)", sh)
+    assert re.search(r"case \"\$MODE\" in native\|grub\|kvm\|all\)", sh)
     # Skipped, not failed, where KVM can't run, and decided before any build.
     # tools/test_tier1_boot_kvm_skip.py drives each skip (absent, unopenable,
     # accelerator fails) and the FAIL of a broken boot under working KVM.

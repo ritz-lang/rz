@@ -70,9 +70,8 @@ def test_inventory_boot_runs_after_the_tier1_boot_and_before_the_log_upload():
     assert (REPO / SCRIPT).is_file()
     steps = _build_all()
     [inv] = _step_indices(steps, SCRIPT)
-    # The Tier-1 boot is three steps, one per boot.
     boots = _step_indices(steps, BOOT_STEP)
-    assert len(boots) == 3 and inv > max(boots)
+    assert boots and inv > max(boots)
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
     assert uploads and min(uploads) > inv, "the inventory serial logs must be uploaded too"
 
