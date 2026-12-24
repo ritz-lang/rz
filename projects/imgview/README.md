@@ -120,7 +120,7 @@ request prism-open sends. The folder is `test/gate`, written by
 step on the screen and in the status lines on COM1, printing `VIEW <LEG>`
 as it passes and `FAIL: VIEW <LEG>: why` when it does not:
 
-| Leg | Keys | The screen |
+| Leg | Input | The screen |
 |---|---|---|
 | | `open` | `gatea.png`, a 160x120 PNG: its pixels of #E0307A counted |
 | | Right, `=` | `gateb.jpg`, #30B050 within 12 levels, then 1.25 times larger (200x150) |
@@ -130,6 +130,10 @@ as it passes and `FAIL: VIEW <LEG>: why` when it does not:
 | `ROTATE` | `r` | the BMP turned a quarter clockwise: its top left band at the top right |
 | `PAN` | `1`, Down, Right | at 1:1 the canvas's centre shows the band of the picture's centre, then of 40 pixels down, then right |
 | `FIT` | `0` | the turned BMP fitted again, its four corners in place |
+| `CLICK` | click Next, Left | the GIF, its status naming it, then the BMP upright |
+| `WHEEL` | `1`, two notches up off the centre | 156%: the source pixel under the pointer still there, every band where a zoom about it puts it |
+| `DRAG` | `1`, a drag | at 1:1 every band moved by the drag, so the canvas's centre shows another |
+| `DOUBLE` | double-click | the upright BMP fitted again, its four corners in place |
 | | Escape | no band colour left on the screen |
 
 `./rz test imgview` checks the pictures decode as the script says and that

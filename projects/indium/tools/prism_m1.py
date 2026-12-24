@@ -80,7 +80,14 @@ one login, each from a cleared terminal. `shell`:
           status unchanged), PREVIOUS (Left: the BMP again), ROTATE (`r`:
           turned a quarter clockwise), PAN (`1`, Down, Right: the band at
           the canvas's centre is the one 40 pixels on, as imgview's engine
-          pans), FIT (`0`: fitted, turned). Escape quits it.
+          pans), FIT (`0`: fitted, turned). Then the virtio tablet: CLICK
+          (the toolbar's Next: the GIF, then Left: the BMP, upright), WHEEL
+          (`1`, then two notches away from the user off the canvas's centre:
+          156%, the source pixel under the pointer still there and every
+          band where a zoom about it puts it), DRAG (`1`, then a press, a
+          drag and a release: the bands moved by the drag), DOUBLE (a
+          double-click: fitted). Each of these four leaves `gate: step VIEW
+          <LEG>` in the serial log where it began. Escape quits it.
   CHORD   each M3 chord, typed once, reaches prism-wm once and does what
           it names: Alt+Enter and Alt+Shift+Enter add a terminal pane,
           Alt+Space and Alt+\\ cycle the layout, Alt+] Alt+[ Alt+Tab and
@@ -664,6 +671,24 @@ VIEW_BAND_LINE = 16
 VIEW_CORNER_INSET = 4
 # The arrows' pan at 1:1, source pixels (imgview.app's PAN_STEP).
 VIEW_PAN_STEP = 40
+# The mouse legs, on the upright BMP. The wheel turns this many notches away
+# from the user, a step of 1.25 each, at this offset from the canvas's centre;
+# the drag moves by VIEW_DRAG_BY. Each leaves the pixel it names well inside
+# a band, and in another band than a zoom about the centre, or no drag, would.
+VIEW_WHEEL_NOTCHES = 2
+VIEW_WHEEL_ZOOM = 1.25 ** VIEW_WHEEL_NOTCHES
+VIEW_WHEEL_AT = (-150, -120)
+VIEW_WHEEL_STATUS = "imgview: gatec.bmp  3/4  156%"
+VIEW_DRAG_BY = (-90, 120)
+# How far inside the toolbar's right edge Next is clicked, past its padding.
+VIEW_NEXT_INSET = 16
+# The bands are read every VIEW_GRID pixels of the canvas, but not within
+# VIEW_EDGE_SLACK of a band's edge, where the painter's rounding may show
+# either side.
+VIEW_GRID = 16
+VIEW_EDGE_SLACK = 3
+# Between a double-click's events: two presses well within iris's 400 ms.
+DOUBLE_CLICK_STEP_S = 0.04
 # Shots of the GIF are spaced by a step of these, so their phase walks
 # through its frame delay rather than locking to it.
 VIEW_GIF_JITTER_S = (0.0, 0.13, 0.29, 0.41)
@@ -1127,13 +1152,6 @@ CALC_QUIET_S = 1.0
 # The click's pause between move, press and release, so prismd routes each
 # sample on its own.
 CLICK_STEP_S = 0.15
-TABLET_MAX = 32767
-
-
-def tablet_value(pixel: int, extent: int) -> int:
-    """The virtio tablet's axis value for `pixel` on an `extent`-pixel
-    axis, as prismd's axis_pixel maps it back."""
-    return round(pixel * TABLET_MAX / max(extent - 1, 1))
 
 
 def outside_point(screen: tuple[int, int], inside: tuple[int, int, int, int],
@@ -1266,6 +1284,92 @@ def centre_verdict(frame: "Frame", pan: tuple[int, int]) -> str | None:
     if got != want:
         return f"the canvas's centre at {at[0]},{at[1]} is {got}, not {want}"
     return None
+
+
+@dataclass(frozen=True)
+class ViewPlace:
+    """Where imgview shows the upright gate BMP: its canvas on the screen
+    (x, y, width, height), the screen point of the picture's top left, and
+    screen pixels to the source pixel, as imgview's View places them."""
+    canvas: tuple[int, int, int, int]
+    origin: tuple[float, float]
+    scale: float
+
+    @classmethod
+    def actual_size(cls, canvas: tuple[int, int, int, int]) -> "ViewPlace":
+        """At 1:1, the picture's centre at the canvas's."""
+        x, y, w, h = canvas
+        return cls(canvas, (x + (w - gate.BMP_SIZE[0]) / 2, y + (h - gate.BMP_SIZE[1]) / 2), 1.0)
+
+    def centre(self) -> tuple[int, int]:
+        x, y, w, h = self.canvas
+        return (x + w // 2, y + h // 2)
+
+    def zoomed(self, scale: float, at: tuple[float, float] | None = None) -> "ViewPlace":
+        """At `scale`, the source point under `at` (the canvas's centre
+        without one) staying there."""
+        x, y, w, h = self.canvas
+        ax, ay = at if at is not None else (x + w / 2, y + h / 2)
+        by = scale / self.scale
+        return ViewPlace(self.canvas, (ax - (ax - self.origin[0]) * by, ay - (ay - self.origin[1]) * by), scale)
+
+    def panned(self, by: tuple[int, int]) -> "ViewPlace":
+        return ViewPlace(self.canvas, (self.origin[0] + by[0], self.origin[1] + by[1]), self.scale)
+
+    def covers(self) -> bool:
+        """Whether the picture covers the canvas, so imgview's View, which
+        lets no edge of it in, moved it nowhere else."""
+        return all(o <= start and o + size * self.scale >= start + span
+                   for o, size, start, span in zip(self.origin, gate.BMP_SIZE, self.canvas, self.canvas[2:]))
+
+    def source(self, at: tuple[int, int]) -> tuple[float, float]:
+        """The source point under the middle of screen pixel `at`."""
+        return tuple((p + 0.5 - o) / self.scale for p, o in zip(at, self.origin))
+
+    def reads(self, at: tuple[int, int]) -> tuple[int, int, int] | None:
+        """The colour screen pixel `at` must be, or None within
+        VIEW_EDGE_SLACK of a band's edge."""
+        slack = VIEW_EDGE_SLACK / self.scale
+        source = self.source(at)
+        if any(not slack <= s % gate.BAND <= gate.BAND - slack for s in source):
+            return None
+        return gate.band_rgb(int(source[0]), int(source[1]))
+
+    def verdict(self, frame: "Frame", at: tuple[int, int], pointer: tuple[int, int]) -> str | None:
+        """None when the canvas shows the BMP placed so: screen pixel `at`,
+        and the grid over the canvas but for the arrow at `pointer`, each its
+        source pixel's band. Else what is wrong."""
+        if not self.covers():
+            return f"the BMP at {self.origin}, {self.scale} times, does not cover the canvas at {self.canvas}"
+        if self.reads(at) is None:
+            return f"the pixel at {at[0]},{at[1]} is on a band's edge, source {self.source(at)}"
+        x, y, w, h = self.canvas
+        grid = [(gx, gy) for gy in range(y + VIEW_GRID // 2, y + h, VIEW_GRID)
+                for gx in range(x + VIEW_GRID // 2, x + w, VIEW_GRID)]
+        for px, py in [at] + grid:
+            under_arrow = (0 <= px - pointer[0] < prism_session.CURSOR_W
+                           and 0 <= py - pointer[1] < prism_session.CURSOR_H)
+            want = self.reads((px, py))
+            if want is None or under_arrow and (px, py) != at:
+                continue
+            got = _rgb_at(frame.rgb, frame.width, px, py)
+            if got != want:
+                return f"the pixel at {px},{py} is {got}, not {want}, source {self.source((px, py))}"
+        return None
+
+
+def view_canvas(rect: tuple[int, int, int, int], toolbar: int) -> tuple[int, int, int, int]:
+    """imgview's canvas in its window at `rect`: all of it under the toolbar."""
+    x, y, w, h = rect
+    return (x, y + toolbar, w, h - toolbar)
+
+
+IMGVIEW_APP_SRC = ROOT / "projects" / "imgview" / "lib" / "app.ritz"
+
+
+def view_toolbar(app: Path = IMGVIEW_APP_SRC) -> int:
+    """The toolbar's height, read from imgview's source."""
+    return int(_source_number(r"^pub const TOOLBAR_HEIGHT: f32 = ([\d.]+)$", app.read_text(), app))
 
 
 def gif_frame_shown(frame: "Frame") -> int | None:
@@ -2186,8 +2290,9 @@ def selftest() -> int:
     if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
         print("FAIL: selftest `ls /` of a session's view")
         return EXIT_FAIL
-    if tablet_value(0, 1600) != 0 or tablet_value(1599, 1600) != TABLET_MAX or tablet_value(800, 1600) != 16394:
-        print(f"FAIL: selftest tablet value {tablet_value(800, 1600)}")
+    axis = [prism_session.tablet_event("x", at, 1600)["data"]["value"] for at in (0, 800, 1599)]
+    if axis != [0, 16394, prism_session.TABLET_MAX]:
+        print(f"FAIL: selftest tablet value {axis}")
         return EXIT_FAIL
     beside_cases = [
         (((0, 0, 1600, 900), calc_at), (332, 450)),       # the band left of calc is the largest
@@ -2382,12 +2487,12 @@ def selftest() -> int:
             or home_moved(moved_log, "/home/jimmy") is not None):
         print(f"FAIL: selftest home moved {moved_log!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, the apps on the image, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved, tiled borders)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, the apps on the image, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, its places under the mouse, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved, tiled borders)")
     return 0
 
 
 def _view_frame(width: int, height: int, at: tuple[int, int], shown: tuple[int, int],
-                scale: float, origin: tuple[int, int], turned: bool) -> "Frame":
+                scale: float, origin: tuple[float, float], turned: bool) -> "Frame":
     """A screen of `width` x `height` over the desktop's grey, showing the
     gate BMP as displayed (`turned` or not) in a `shown` box at `at`, its
     pixel (`origin`) at the box's top left and `scale` screen pixels to the
@@ -2395,7 +2500,7 @@ def _view_frame(width: int, height: int, at: tuple[int, int], shown: tuple[int, 
     rgb = _blank_rgb(width, height, (0x40, 0x40, 0x40))
     for y in range(shown[1]):
         for x in range(shown[0]):
-            colour = gate_shown_rgb(origin[0] + int(x / scale), origin[1] + int(y / scale), turned)
+            colour = gate_shown_rgb(int(origin[0] + x / scale), int(origin[1] + y / scale), turned)
             i = ((at[1] + y) * width + at[0] + x) * 3
             rgb[i:i + 3] = bytes(colour)
     return Frame(width, height, bytes(rgb))
@@ -2445,6 +2550,8 @@ def _view_selftest() -> bool:
         if pan != (0, 0) and centre_verdict(canvas, (0, 0)) is None:
             print(f"FAIL: selftest centre_verdict: a pan of {pan} shows another band at the centre")
             return False
+    if not _view_mouse_selftest():
+        return False
     gif = [Frame(240, 200, bytes(_blank_rgb(240, 200, (0x40, 0x40, 0x40))))]
     for colour in gate.GIF_FRAME_RGB:
         rgb = _blank_rgb(240, 200, (0x40, 0x40, 0x40))
@@ -2453,6 +2560,68 @@ def _view_selftest() -> bool:
         gif.append(Frame(240, 200, bytes(rgb)))
     if [gif_frame_shown(f) for f in gif] != [None, 0, 1]:
         print(f"FAIL: selftest gif_frame_shown: got {[gif_frame_shown(f) for f in gif]}, want [None, 0, 1]")
+        return False
+    return True
+
+
+def _view_mouse_selftest() -> bool:
+    """The mouse legs' places against screens drawn as imgview would draw
+    them, and as it would had it zoomed about the centre, missed a notch or
+    dropped the drag."""
+    canvas = view_canvas((20, 10, 600, 440), view_toolbar())
+    if canvas != (20, 50, 600, 400):
+        print(f"FAIL: selftest view_canvas: {canvas}")
+        return False
+
+    def drawn(place: ViewPlace) -> Frame:
+        x, y, w, h = canvas
+        origin = ((x - place.origin[0]) / place.scale, (y - place.origin[1]) / place.scale)
+        return _view_frame(640, 460, (x, y), (w, h), place.scale, origin, False)
+
+    start = ViewPlace.actual_size(canvas)
+    centre = start.centre()
+    at = (centre[0] + VIEW_WHEEL_AT[0], centre[1] + VIEW_WHEEL_AT[1])
+    wheeled = start.zoomed(VIEW_WHEEL_ZOOM, at)
+    back = wheeled.zoomed(1.0)
+    dragged = back.panned(VIEW_DRAG_BY)
+    end = (centre[0] + VIEW_DRAG_BY[0], centre[1] + VIEW_DRAG_BY[1])
+    shown_cases = [("1:1", start, centre, at), ("the wheel", wheeled, at, centre),
+                   ("1:1 again", back, centre, at), ("the drag", dragged, centre, end)]
+    for name, place, pixel, pointer in shown_cases:
+        why = place.verdict(drawn(place), pixel, pointer)
+        if why is not None:
+            print(f"FAIL: selftest ViewPlace, {name}: {why}")
+            return False
+    if wheeled.reads(at) != start.reads(at):
+        print("FAIL: selftest ViewPlace: a zoom about a point keeps its source pixel there")
+        return False
+    wrong_cases = [
+        ("a zoom about the centre", wheeled, start.zoomed(VIEW_WHEEL_ZOOM), at),
+        ("one notch", wheeled, start.zoomed(1.25, at), at),
+        ("no drag", dragged, back, centre),
+        ("a drag the other way", dragged, back.panned((-VIEW_DRAG_BY[0], -VIEW_DRAG_BY[1])), centre),
+        ("a drag short of its first step", dragged,
+         back.panned(tuple(d - d // DRAG_STEPS for d in VIEW_DRAG_BY)), centre),
+    ]
+    for name, place, shown, pixel in wrong_cases:
+        if place.verdict(drawn(shown), pixel, (0, 0)) is None:
+            print(f"FAIL: selftest ViewPlace: {name} is not the place asked for")
+            return False
+    if start.zoomed(VIEW_WHEEL_ZOOM).reads(at) == wheeled.reads(at):
+        print("FAIL: selftest ViewPlace: a zoom about the centre shows the same band under the pointer")
+        return False
+    if back.reads(centre) == dragged.reads(centre):
+        print("FAIL: selftest ViewPlace: the drag leaves the centre in its band")
+        return False
+    if start.panned((400, 0)).covers():
+        print("FAIL: selftest ViewPlace: a picture panned off its canvas does not cover it")
+        return False
+    painted = bytearray(drawn(dragged).rgb)
+    for row in range(prism_session.CURSOR_H):
+        i = ((end[1] + row) * 640 + end[0]) * 3
+        painted[i:i + 3 * prism_session.CURSOR_W] = bytes(3 * prism_session.CURSOR_W)
+    if dragged.verdict(Frame(640, 460, bytes(painted)), centre, end) is not None:
+        print("FAIL: selftest ViewPlace: the pointer's arrow is not the picture")
         return False
     return True
 
@@ -3606,16 +3775,20 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 def point(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
     """Move the virtio tablet to `at`."""
-    qmp.call("input-send-event", events=[
-        {"type": "abs", "data": {"axis": "x", "value": tablet_value(at[0], screen[0])}},
-        {"type": "abs", "data": {"axis": "y", "value": tablet_value(at[1], screen[1])}},
-    ])
+    prism_session.pointer_to(qmp, *screen, *at)
     time.sleep(CLICK_STEP_S)
+
+
+def mouse_button(qmp: fbcon_screen.Qmp, button: str, down: bool) -> None:
+    """Press or release `button` (QMP's name for it) where the pointer is."""
+    reply = qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": button}}])
+    if "error" in reply:
+        raise ConnectionError(f"input-send-event {button}: {reply['error']}")
 
 
 def left_button(qmp: fbcon_screen.Qmp, down: bool) -> None:
     """Press or release the left button where the pointer is."""
-    qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+    mouse_button(qmp, "left", down)
     time.sleep(CLICK_STEP_S)
 
 
@@ -3624,6 +3797,33 @@ def click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -
     point(qmp, screen, at)
     for down in (True, False):
         left_button(qmp, down)
+
+
+def double_click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
+    """Move the virtio tablet to `at` and double-click the left button there."""
+    point(qmp, screen, at)
+    for down in (True, False, True, False):
+        mouse_button(qmp, "left", down)
+        time.sleep(DOUBLE_CLICK_STEP_S)
+
+
+def wheel(qmp: fbcon_screen.Qmp, button: str, notches: int) -> None:
+    """Turn the wheel `notches` where the pointer is: `wheel-up`, away from
+    the user, or `wheel-down`."""
+    for _ in range(notches):
+        for down in (True, False):
+            mouse_button(qmp, button, down)
+        time.sleep(CLICK_STEP_S)
+
+
+def drag(qmp: fbcon_screen.Qmp, screen: tuple[int, int], start: tuple[int, int], end: tuple[int, int]) -> None:
+    """Press the left button at `start`, move to `end` in DRAG_STEPS moves,
+    and release it there."""
+    point(qmp, screen, start)
+    left_button(qmp, True)
+    for step in range(1, DRAG_STEPS + 1):
+        point(qmp, screen, tuple(a + (b - a) * step // DRAG_STEPS for a, b in zip(start, end)))
+    left_button(qmp, False)
 
 
 def _click_calc(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int],
@@ -3778,7 +3978,11 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     the BMP, the GIF and back, turn, 1:1 and pan, fit, and quit. Each leg
     prints `VIEW <LEG> ...`, or `FAIL: VIEW <LEG>: ...` when it fails."""
     since = len(_serial(state.serial_path))
+    before = len(prismd_connections(_serial(state.serial_path)))
     state.send(qmp, type_keys(VIEW_OPEN) + " ret")
+    opened = _open_window(state, qmp, "imgview", before, since, None)
+    if opened is None:
+        return False
     if not _wait_line(state, qmp, VIEW_PNG_STATUS, since):
         return False
     png = _wait_count(state, qmp, "the PNG's pixels", VIEW_PNG_RGB, 0, VIEW_AREA)
@@ -3805,7 +4009,7 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if zoomed is None:
         return False
     print(f"VIEW = zoomed in a step: {zoomed} pixels, the area x1.5625")
-    if not _view_bmp_and_gif(state, qmp):
+    if not _view_bmp_and_gif(state, qmp) or not _view_mouse(state, qmp, opened[0], since):
         return False
     state.send(qmp, VIEW_QUIT)
     gone = state.wait_frame(qmp, "the viewer's quit", lambda f: band_box(f) is None)
@@ -3925,6 +4129,86 @@ def _view_bmp_and_gif(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         return False
     print("VIEW FIT 0 fitted the turned BMP again: its four corners' bands at the screen box's corners")
     print(f"VIEW BMP..FIT took {time.monotonic() - legs_started:.1f}s")
+    return True
+
+
+def _view_mouse(state: Watch, qmp: fbcon_screen.Qmp, conn: Connection, opened: int) -> bool:
+    """VIEW's legs by the virtio tablet, in the window of `conn`, whose lines
+    are after serial offset `opened`: CLICK, WHEEL, DRAG and DOUBLE."""
+    text = _serial(state.serial_path)
+    screen = wm_screen(text)
+    rect = window_rect(text[opened:], conn.id, conn.pid)
+    if screen is None or rect is None:
+        print(f"FAIL: VIEW CLICK: prism-wm's screen is {screen}, imgview's window {rect}")
+        return False
+    toolbar = view_toolbar()
+    actual = ViewPlace.actual_size(view_canvas(rect, toolbar))
+    centre = actual.centre()
+
+    state.begin("VIEW CLICK")
+    since = len(text)
+    at = (rect[0] + rect[2] - VIEW_NEXT_INSET, rect[1] + toolbar // 2)
+    click(qmp, screen, at)
+    since = _view_status(state, qmp, "CLICK", VIEW_GIF_STATUS, since)
+    if since is None or not _view_screen(
+            state, qmp, "CLICK", lambda f: "the GIF is not on screen" if gif_frame_shown(f) is None else None):
+        return False
+    print(f"VIEW CLICK Next, clicked at {at[0]},{at[1]}, showed the next file: {VIEW_GIF_STATUS!r}")
+    state.send(qmp, VIEW_PREV)
+    since = _view_status(state, qmp, "CLICK", VIEW_BMP_FITTED, since)
+    if since is None:
+        return False
+
+    def actual_size(leg: str, place: ViewPlace, pointer: tuple[int, int], since: int) -> int | None:
+        """`1` shows the picture at `place`; the serial offset after its status."""
+        state.send(qmp, VIEW_ACTUAL)
+        end = _view_status(state, qmp, leg, VIEW_BMP_ACTUAL, since)
+        if end is None or not _view_screen(state, qmp, leg, lambda f: place.verdict(f, centre, pointer)):
+            return None
+        return end
+
+    state.begin("VIEW WHEEL")
+    since = actual_size("WHEEL", actual, at, since)
+    if since is None:
+        return False
+    at = (centre[0] + VIEW_WHEEL_AT[0], centre[1] + VIEW_WHEEL_AT[1])
+    zoomed = actual.zoomed(VIEW_WHEEL_ZOOM, at)
+    point(qmp, screen, at)
+    wheel(qmp, "wheel-up", VIEW_WHEEL_NOTCHES)
+    since = _view_status(state, qmp, "WHEEL", VIEW_WHEEL_STATUS, since)
+    if since is None:
+        return False
+    # The arrow covers the pixel it points at: move it off to read it.
+    point(qmp, screen, centre)
+    if not _view_screen(state, qmp, "WHEEL", lambda f: zoomed.verdict(f, at, centre)):
+        return False
+    source = tuple(int(s) for s in zoomed.source(at))
+    print(f"VIEW WHEEL {VIEW_WHEEL_NOTCHES} notches at {at[0]},{at[1]} zoomed to 156% about it: "
+          f"source pixel {source} is still there")
+
+    state.begin("VIEW DRAG")
+    back = zoomed.zoomed(1.0)
+    # Off the centre, the pixel read before and after the drag.
+    point(qmp, screen, at)
+    since = actual_size("DRAG", back, at, since)
+    if since is None:
+        return False
+    end = (centre[0] + VIEW_DRAG_BY[0], centre[1] + VIEW_DRAG_BY[1])
+    moved = back.panned(VIEW_DRAG_BY)
+    drag(qmp, screen, centre, end)
+    if not _view_screen(state, qmp, "DRAG", lambda f: moved.verdict(f, centre, end)):
+        return False
+    was, now = (tuple(int(s) for s in place.source(centre)) for place in (back, moved))
+    print(f"VIEW DRAG by {VIEW_DRAG_BY} at 1:1 moved the canvas's centre from source pixel {was} to {now}")
+
+    state.begin("VIEW DOUBLE")
+    double_click(qmp, screen, end)
+    if _view_status(state, qmp, "DOUBLE", VIEW_BMP_FITTED, since) is None \
+            or not _view_screen(state, qmp, "DOUBLE", lambda f: corners_verdict(f, False)):
+        return False
+    print("VIEW DOUBLE a double-click fitted the BMP again: its four corners' bands at the screen box's corners")
+    # Off the terminal's text, which is read next.
+    point(qmp, screen, (screen[0] - 1, screen[1] - 1))
     return True
 
 
@@ -4195,10 +4479,7 @@ def _drag_back(state: Watch, qmp: fbcon_screen.Qmp, panes: list[tuple[int, int]]
     if state.wait_frame(qmp, "the up-down cursor over the border", lambda f: row_cursor_at(f, (x, y))) is None:
         return False
     print(f"CURSOR the pointer over the border at {x},{y} is the up-down arrow")
-    left_button(qmp, True)
-    for step in range(1, DRAG_STEPS + 1):
-        point(qmp, screen, (x, y + (end - y) * step // DRAG_STEPS))
-    left_button(qmp, False)
+    drag(qmp, screen, (x, y), (x, end))
     if state.wait(qmp, "the drag to put the border back",
                   lambda _q: tiles_of(_serial(serial), panes) == home) is None:
         print(f"FAIL: DRAG the tiles are {tiles_of(_serial(serial), panes)}, not {home}")
@@ -4572,13 +4853,7 @@ class NoteWindow:
 
     def wheel(self, cell: tuple[int, int], button: str, notches: int) -> None:
         self.pointer(self.seen.centre(cell))
-        for _ in range(notches):
-            for down in (True, False):
-                reply = self.qmp.call("input-send-event", events=[
-                    {"type": "btn", "data": {"down": down, "button": button}}])
-                if "error" in reply:
-                    raise ConnectionError(f"input-send-event {button}: {reply['error']}")
-            time.sleep(CLICK_STEP_S)
+        wheel(self.qmp, button, notches)
         self.park()
 
     def type(self, text: str, then: str) -> None:

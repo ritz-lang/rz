@@ -148,7 +148,9 @@
 #   launch  `imgview /share/imgview/gatea.png` at the shell has the session
 #           show a PNG in imgview, Right a JPEG, = zooms, Right a BMP and an
 #           animated GIF that plays, Left the BMP, r turns it, 1 and the
-#           arrows pan it, 0 fits it, and Escape quits; Alt+` and `calc` in
+#           arrows pan it, 0 fits it, the tablet clicks Next, zooms with
+#           the wheel about the pointer, drags the picture and fits it with
+#           a double-click, and Escape quits; Alt+` and `calc` in
 #           prism-wm's launcher start calc floating, framed under its title
 #           strip, the two centred at its fixed size, and 12*3 shows 36,
 #           typed and then clicked on its buttons, a click on the terminal
@@ -1587,6 +1589,7 @@ app_markers() {
         music) printf '%s\n' "MUSIC " "TRACK " "REFUSED " ;;
         launch) printf '%s\n' "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " \
             "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " \
+            "VIEW CLICK " "VIEW WHEEL " "VIEW DRAG " "VIEW DOUBLE " \
             "CHORD Alt+Enter" "OVERLAY Alt+Space " "OVERLAY Alt+\\ " "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
             "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
             "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
