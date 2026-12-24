@@ -32,7 +32,10 @@ or staged.
                                   bins with `rz build --target-os harland`,
                                   then copy each planned ELF (and its build
                                   manifest) into <bin-dir> (/bin) or
-                                  <test-dir> (/test); both are emptied first
+                                  <test-dir> (/test); both are emptied first.
+                                  A /bin ELF is staged without its symbol
+                                  and line tables (elf_strip.py); the whole
+                                  file stays in PACKAGE/build/debug
   indium_build.py stage --build-only [--with PACKAGE]...
                                   build, stage nothing; each --with PACKAGE is
                                   built too, whole: its hosted bins as well
@@ -112,6 +115,7 @@ except ImportError:  # Python < 3.11
     import tomli as tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import elf_strip  # noqa: E402
 import indium_version  # noqa: E402
 import package_pool  # noqa: E402
 import phase  # noqa: E402
@@ -121,6 +125,12 @@ NAME_SUFFIX = ".harland"
 BIN_DIR = "/bin"
 TEST_DIR = "/test"
 IMAGE_DIRS = (BIN_DIR, TEST_DIR)
+# The directories whose programs are staged without their symbol and line
+# tables (elf_strip.py). Nothing on Harland reads a program's: the kernel
+# loads by program headers. /test keeps them, because a host profiler is
+# given a staged fixture by its path (harland tools/test_prof_boot.sh,
+# doom and prism tools/profile_*.sh, tools/rdb_smoke.sh).
+STRIPPED_DIRS = (BIN_DIR,)
 PIN_COMPILER = "ritz1"
 PIN_MAKE_TARGET = "ritz1-bootstrap"
 # A package's directories that its build compiles nothing from.
@@ -504,7 +514,8 @@ class Stager:
                 return EXIT_FAIL
             for path in unit.paths():
                 p = PurePosixPath(path)
-                if not stage_one(src, out[str(p.parent)] / f"{p.name}.elf", pins[unit.package]):
+                if not stage_one(src, out[str(p.parent)] / f"{p.name}.elf", pins[unit.package],
+                                 strip=str(p.parent) in STRIPPED_DIRS):
                     rc = EXIT_FAIL
         return rc
 
@@ -516,10 +527,19 @@ def manifest_compiler(path: Path) -> str:
         return ""
 
 
-def stage_one(src: Path, dest: Path, want: str) -> bool:
-    """Copy one ELF and its build manifest; False (with a FAIL line) when
-    `want` is set and the manifest does not name it."""
-    shutil.copyfile(src, dest)
+def stage_one(src: Path, dest: Path, want: str, strip: bool = False) -> bool:
+    """Copy one ELF and its build manifest, the ELF without its symbol and
+    line tables when `strip` (`src` keeps them); False (with a FAIL line)
+    when the ELF is damaged, or `want` is set and the manifest does not
+    name it."""
+    if strip:
+        try:
+            dest.write_bytes(elf_strip.strip(src.read_bytes()))
+        except elf_strip.StripError as e:
+            print(f"FAIL: {src.name}: {e}")
+            return False
+    else:
+        shutil.copyfile(src, dest)
     dest.chmod(0o755)
     manifest = Path(f"{src}.manifest.json")
     if manifest.is_file():

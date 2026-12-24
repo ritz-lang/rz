@@ -34,7 +34,7 @@ from the tree at `bbafff7a5`, in MiB of tar:
 
 - **What dominates** is static programs: `/bin` and `/test` hold 395 MB of
   ELF under ritz0, of which `.text` is 185 MB, `.rodata` 98 MB, the symbol
-  tables 54 MB and `.debug_line` 37 MB (rdb reads it, so it ships).
+  tables 54 MB and `.debug_line` 37 MB (both shipped then; see below).
   Byte-identical files, `bf` and `buddhafinger` the largest, repeat 16 MB.
 - **Why ritz0's is larger**: 32 MB more ELF from the same sources, 15 MB of
   it symbol names and entries, 6 MB code, 4 MB relocations and 4 MB `.data`.
@@ -45,6 +45,37 @@ from the tree at `bbafff7a5`, in MiB of tar:
 
 Every image build prints the per-layer line and the headroom, and fails past
 the loader's limit; `tools/indium_build.py size TAR` prints them for any tar.
+
+### Without the code a program never reaches
+
+A Harland program is compiled with a section a function and a data object
+(`-ffunction-sections -fdata-sections`) and linked with `--gc-sections`, so
+it holds what `_start` reaches and no more of the modules it imports; and a
+`/bin` program is staged without its `.symtab`, `.strtab` and `.debug_line`
+(`tools/elf_strip.py`: nothing on Harland reads them, and rdb and rprof are
+given the build's own file). The `make prism-image` initramfs under ritz1,
+in MiB of tar, before and after at `f2bc6c3a7`:
+
+| | Total | `bin` | `src` | `test` | `devbox` | `base` |
+|---|---:|---:|---:|---:|---:|---:|
+| every module whole, tables shipped | 498.4 | 270.7 | 160.0 | 53.3 | 13.9 | 0.4 |
+| reached code only, `/bin` stripped | 276.7 | 80.7 | 160.1 | 21.6 | 13.9 | 0.4 |
+
+`/test` is collected and not stripped: the profile and debugger boots give a
+staged fixture's path to a host tool that reads its tables. Four programs,
+in bytes, beside the same IR compiled by `clang -O2` with the same section
+flags and linked by `ld.lld --gc-sections`:
+
+| Program | Before | Built | Staged | clang + lld | stripped |
+|---|---:|---:|---:|---:|---:|
+| `cat` | 265,744 | 75,152 | 34,752 | 129,248 | 22,472 |
+| `ls` | 407,624 | 152,320 | 85,992 | 217,368 | 65,032 |
+| `calc` | 6,408,176 | 1,364,504 | 1,011,200 | 1,341,032 | 717,816 |
+| `netd` | 3,158,120 | 2,647,272 | 2,039,808 | 2,351,168 | 1,664,712 |
+
+What is left between a staged program and clang's is code density, not dead
+code: `cat`'s `.text` is 25,962 bytes from rllvm at `-O2` and 13,550 from
+clang, over the same functions.
 
 ## Artifact measured
 

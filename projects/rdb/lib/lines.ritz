@@ -30,6 +30,9 @@ const LAST_LEB_SHIFT: u64 = 63
 const ALL_ONES: u64 = 0xffffffffffffffff
 const LEB_TOO_WIDE: StrView = "a LEB128 number is wider than 64 bits"
 const ADDRESS_OVERFLOW: StrView = "an address passes 2^64"
+# The address rld writes for code a link dropped (--gc-sections): a sequence
+# set to it describes nothing in the image.
+const DROPPED_ADDRESS: u64 = 0xffffffffffffffff
 
 # Why an image's line table cannot be read.
 pub enum LineError
@@ -388,12 +391,15 @@ struct Machine
     column: u64
     is_stmt: bool
     first_row: i64
+    dropped: bool       # the open sequence is at DROPPED_ADDRESS: it makes no rows
 
 fn machine_start(h: @Header, first_row: i64) -> Machine
-    Machine { addr: 0, file: 1, line: 1, column: 0, is_stmt: h.default_is_stmt, first_row: first_row }
+    Machine { addr: 0, file: 1, line: 1, column: 0, is_stmt: h.default_is_stmt, first_row: first_row, dropped: false }
 
 impl Machine
     fn advance(self: @&Machine, by: u64) -> Result<(), LineError>
+        if self.dropped
+            return Ok(())
         match checked_add(self.addr, by)
             Some(a) => self.addr = a
             None => return Err(LineError.Malformed(ADDRESS_OVERFLOW))
@@ -614,12 +620,14 @@ impl LineTable
                         match ext
                             EndSequence =>
                                 self.append(h, @m, true)?
-                                self.close_sequence(@m)
+                                if not m.dropped
+                                    self.close_sequence(@m)
                                 m = machine_start(h, self.rows.len)
                             SetAddress =>
                                 if body.left() != ADDRESS_SIZE
                                     return Err(LineError.Unsupported("addresses that are not 8 bytes"))
                                 m.addr = body.le(ADDRESS_SIZE)?
+                                m.dropped = m.addr == DROPPED_ADDRESS
                             # A file defined in the program, and a block
                             # number: rdb uses neither. A row that names
                             # such a file is refused when it is appended.
@@ -657,11 +665,14 @@ impl LineTable
             SetEpilogueBegin => pass
         Ok(())
 
-    # Append the machine's state as a row. Err when its file is not one the
-    # unit lists, or its address is below the sequence's last row.
+    # Append the machine's state as a row, unless its sequence is dropped
+    # code. Err when its file is not one the unit lists, or its address is
+    # below the sequence's last row.
     fn append(self: @&LineTable, h: @Header, m: @Machine, end_sequence: bool) -> Result<(), LineError>
         if m.file < h.first_file or m.file - h.first_file >= h.file_count as u64
             return Err(LineError.Malformed("a row names a file the header does not list"))
+        if m.dropped
+            return Ok(())
         if self.rows.len > m.first_row and m.addr < self.rows[self.rows.len - 1].addr
             return Err(LineError.Malformed("an address goes backwards in a sequence"))
         let file: i64 = h.file_base + ((m.file - h.first_file) as i64)

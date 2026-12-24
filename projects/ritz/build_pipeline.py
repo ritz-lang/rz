@@ -290,8 +290,11 @@ HOSTED_TRIPLE = "x86_64-unknown-linux-gnu"
 # The per-module object compile. Part of every artifact-store key
 # (`cas_module_key`), so changing it can never return an object built with the
 # old flags.
+# A section a function and a data object, so a link's --gc-sections drops
+# what nothing reaches.
+SECTION_FLAGS = ["-ffunction-sections", "-fdata-sections"]
 OBJ_CLANG_FLAGS = ["-c", f"--target={HOSTED_TRIPLE}", "-O2", "-fPIC", *FREESTANDING_FLAGS,
-                   "-ffunction-sections", "-fdata-sections"]
+                   *SECTION_FLAGS]
 
 
 def _run_bounded(cmd: List[str], timeout: int, mem_mb: int) -> Tuple[Optional[int], str, str]:
@@ -2362,6 +2365,17 @@ def bin_opt_level(bin_config: BinaryConfig, opt_level: int) -> int:
     return opt_level
 
 
+def is_harland_program(bin_config: BinaryConfig) -> bool:
+    """A `pic` bin for Harland: it starts at the runtime's `_start` and is
+    found by nothing else, so its objects carry SECTION_FLAGS and its link
+    drops whatever `_start` does not reach (rz's src/gc_sections.ritz). A
+    kernel, a boot image and a kernel module are found by their scripts'
+    symbols and tables as well, and keep every section."""
+    target = bin_config.target or "x86_64-none-elf"
+    return bool(bin_config.pic) and bin_config.target_os == "harland" \
+        and "uefi" not in target.lower()
+
+
 def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
     """The Target a freestanding [[bin]] compiles its modules for at the
     profile's `opt_level`.
@@ -2428,6 +2442,8 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
             clang_flags.append(f"-mcmodel={bin_config.code_model}")
         if bin_config.no_red_zone:
             clang_flags.append("-mno-red-zone")
+        if is_harland_program(bin_config):
+            clang_flags.extend(SECTION_FLAGS)
     if opt_level > 0:
         clang_flags.append(f"-O{opt_level}")
     return Target(freestanding=True, clang_flags=tuple(clang_flags),
@@ -2577,6 +2593,8 @@ def link_freestanding_elf(bin_config: BinaryConfig, bin_path: Path,
     # (freestanding PIE doesn't need a dynamic linker)
     if bin_config.pic:
         mode.extend(["--pie", "--no-dynamic-linker"])
+    if is_harland_program(bin_config):
+        mode.append("--gc-sections")
     linker_script = bin_config.linker_script
     if linker_script:
         # Linking without the named script would still succeed, at an

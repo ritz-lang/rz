@@ -168,6 +168,8 @@ rllvm is the program those three invocations call for ELF. razm writes the objec
 | `-march=native` `-march=x86-64` `-march=x86-64-v2` `-msha` `-maes` `-mpclmul` | Accepted and ignored. rllvm emits baseline x86-64, which every accepted `-march` level includes (Harland builds at `-march=x86-64-v2`). Instruction selection of SHA, AES, and CLMUL follows the function's `"target-features"`, not the host CPU. Other `-march` values exit 1. |
 | `-mno-avx` | Accepted and ignored: rllvm emits no VEX instruction, so AVX is already off. |
 | `-g` | Accepted and ignored. v1 objects have no DWARF. |
+| `-ffunction-sections` | Each function with no `comdat` goes in its own `.text.<name>` ([Sections](#sections)). Ignored for COFF. |
+| `-fdata-sections` | Each data object goes in its own `.rodata.<name>`, `.data.<name>` or `.bss.<name>`. Ignored for COFF. |
 | `--target=<triple>` | Selects ELF vs rejection. See triples below. Absent: use the module triple, or `x86_64-unknown-linux-gnu` when the module has none. |
 
 Any other flag is an error. `-mcmodel=large` together with `-fPIC` is an error. The pipeline never passes that pair (`pic` and `large` drops `-mcmodel=large` and compiles small PIC). rllvm does not silently drop it.
@@ -205,6 +207,8 @@ Data layout, when the module does not name one: little-endian; `i8` align 1, `i1
 | `.rela.*` | Relocations against the matching section. `.rela.text.<name>` carries `SHF_GROUP`. |
 | `.group` | One `GRP_COMDAT` group per COMDAT function. `sh_link` is `.symtab`, `sh_info` is the signature symbol. Members are `.text.<name>` and, when it exists, `.rela.text.<name>`. |
 | `.symtab` `.strtab` `.shstrtab` | Symbols and names. |
+
+With `-ffunction-sections` a function with no `comdat` goes in `.text.<name>` (no group), and with `-fdata-sections` a data object goes in `.rodata.<name>`, `.data.<name>` or `.bss.<name>`, the flags of the shared section it would otherwise join. `<name>` is the symbol, so a `private` string `@.str.3` is `.rodata..str.3`. A reference between two of these sections is always a relocation, a call between two local functions included, so a linker's `--gc-sections` sees every edge: a constant leaves the link when the last function naming it does. A module whose functions and data objects would need more than 60,000 section headers (an ELF header counts them in 16 bits) is written with the shared sections instead, whatever the flags say.
 
 These names hold in every code model, including large. Clang's large model writes `.ltext`, `.ldata`, `.lbss`, and `.lrodata`; rllvm does not, so `ritz/runtime/harland/linker.ld`, which names only `.text`, `.rodata`, `.data`, and `.bss`, places a large-model rllvm object as written.
 

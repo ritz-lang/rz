@@ -568,6 +568,45 @@ def test_link_freestanding_elf_runs_rld(build, fakes, tmp_path, pic, script, wan
     assert fakes.calls("ld.lld") == []
 
 
+@pytest.mark.parametrize("producer", ["rld", "ld.lld"])
+def test_a_harland_program_is_compiled_and_linked_to_collect_sections(
+        build, fakes, tmp_path, monkeypatch, producer):
+    """A `pic` bin for Harland: a section a function and a data object, and
+    a link that drops what `_start` does not reach, whichever linker runs."""
+    if producer == "ld.lld":
+        monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    config = _pic_bin(build, tmp_path, pic=True, script=True)
+    config.target_os = "harland"
+    assert build.is_harland_program(config)
+    flags = build.freestanding_target(config).clang_flags
+    assert [f for f in flags if f.endswith("-sections")] == build.SECTION_FLAGS
+    assert build.link_freestanding_elf(config, tmp_path / "p.elf", [tmp_path / "a.o"])
+    (call,) = fakes.calls(producer)
+    assert call["args"][:5] == ["--pie", "--no-dynamic-linker", "--gc-sections",
+                                "-T", str(tmp_path / "linker.ld")]
+
+
+@pytest.mark.parametrize("fields", [
+    {"pic": False, "target_os": "harland"},
+    {"pic": True, "target_os": ""},
+    {"pic": True, "target_os": "linux", "target": "x86_64-unknown-linux-gnu"},
+    {"pic": True, "target_os": "harland", "target": "x86_64-unknown-uefi"},
+], ids=["kernel-module", "no-os", "linux", "uefi"])
+def test_only_a_harland_program_collects_sections(build, fakes, tmp_path, fields):
+    """A kernel, a kernel module, a boot image: found by their scripts'
+    symbols and tables as well as their entry, so every section stays."""
+    config = _pic_bin(build, tmp_path, pic=fields["pic"], script=True)
+    config.target_os = fields["target_os"]
+    config.target = fields.get("target", config.target)
+    assert not build.is_harland_program(config)
+    flags = build.freestanding_target(config).clang_flags
+    assert not [f for f in flags if f.endswith("-sections")]
+    if "uefi" not in config.target:
+        assert build.link_freestanding_elf(config, tmp_path / "k.elf", [tmp_path / "a.o"])
+        (call,) = fakes.calls("rld")
+        assert "--gc-sections" not in call["args"]
+
+
 def test_link_producer_ld_switches_back(build, fakes, tmp_path, monkeypatch):
     """RITZ_LINK_PRODUCER=ld: the links before rld, archives in a group."""
     monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")

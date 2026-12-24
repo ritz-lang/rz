@@ -21,7 +21,7 @@ import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import razm.elf
@@ -322,6 +322,17 @@ fn claim(l: @&Linker, s: @Script, nsec: i64, output: Output) -> ScriptClaims
                 _ => pass
     c
 
+# The object sections a KEEP() of the script claimed.
+fn kept_by_script(s: @Script, c: @ScriptClaims, nsec: i64) -> Vec<i64>
+    var roots: Vec<i64> = vec_new<i64>()
+    for d in 0..s.descs.len
+        if not s.descs[d].keep
+            continue
+        for m in c.desc_first[d]..(c.desc_first[d] + c.desc_count[d])
+            if c.members[m] < nsec
+                roots.push(c.members[m])
+    roots
+
 # Define every symbol the script assigns, and each PROVIDE an input wants.
 fn define_symbols(l: @&Linker, s: @Script) -> HashMap<StrView, i64>
     var defined: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -349,6 +360,12 @@ fn define_one(l: @&Linker, defined: @&HashMap<StrView, i64>, name: StrView, prov
 pub fn script_layout(l: @&Linker, s: @Script, path: StrView, output: Output) -> Result<Image, LinkError>
     let nsec: i64 = l.sections.len
     let got_table: Option<i64> = if l.wants(GOT_TABLE) then Some(l.define_script_symbol(GOT_TABLE)) else None
+    # The collection runs before the claims the layout places, so a dropped
+    # section is no member of any output.
+    if l.gc
+        let all: ScriptClaims = claim(l, s, nsec, output)
+        let roots: Vec<i64> = kept_by_script(s, @all, nsec)
+        l.collect_garbage(s.entry, span_from_vec<i64>(@roots))
     var lay: ScriptLayout = ScriptLayout {
         path: path,
         nsec: nsec,
@@ -360,8 +377,6 @@ pub fn script_layout(l: @&Linker, s: @Script, path: StrView, output: Output) -> 
         got_loads: false,
         output: output
     }
-    if l.gc
-        l.collect_garbage(s.entry)
     l.drop_unkept_relocs()
     for r in 0..l.relocs.len
         if is_got_load(l.relocs[r])
@@ -385,10 +400,13 @@ pub fn script_layout(l: @&Linker, s: @Script, path: StrView, output: Output) -> 
     Ok(img)
 
 # A kept relocation must not reach into a section /DISCARD/ dropped, as
-# ld.lld refuses it too.
+# ld.lld refuses it too. Debug metadata may name what the link dropped: its
+# relocation takes DROPPED_ADDRESS.
 fn check_discarded(l: @Linker) -> Result<(), LinkError>
     for r in 0..l.relocs.len
         let rel: InReloc = l.relocs[r]
+        if names_dropped(l, rel)
+            continue
         let d: i64 = l.definition(rel.symbol)
         if d == UNRESOLVED
             continue

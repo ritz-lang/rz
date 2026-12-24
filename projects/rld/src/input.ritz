@@ -6,7 +6,7 @@
 # A private object (main.ritz "--private") keeps to itself each name it and
 # a public object both define strongly.
 import ritzlib.fs { read_file }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -14,6 +14,7 @@ import ritzlib.span { Span, span_empty, span_from_strview }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import razm.elf
+import razm.object { Grouped, group_by }
 
 const ELF_MAGIC: StrView = "\x7fELF"
 const ARCHIVE_MAGIC: StrView = "!<arch>\n"
@@ -231,15 +232,10 @@ fn is_gc_root(name: StrView) -> bool
             return true
     false
 
-fn mark_live(sections: @Vec<InSection>, live: @&Vec<i64>, work: @&Vec<i64>, sec: i64)
-    if sec < 0 or sec >= sections.len
-        return
-    if sections.get(sec).discarded
-        return
-    if live.get(sec) != 0
-        return
-    live.set(sec, 1)
-    work.push(sec)
+# What --gc-sections has reached so far, and what it has yet to read.
+struct Mark
+    live: Vec<bool>     # per input section
+    work: Vec<i64>      # the live sections whose relocations are unread
 
 impl Linker
     # Read every input at `paths` in order, objects and archives, then each
@@ -636,37 +632,72 @@ impl Linker
         self.resolved = self.symbols.len
         self.symbols.len - 1
 
-    # Drop allocated sections, and debug sections, that the entry does not
-    # reach. Init and constructor sections stay: a loader runs them without
-    # a relocation from the entry. `.eh_frame` is not a root.
-    pub fn collect_garbage(self: @&Linker, entry: StrView)
-        var live: Vec<i64> = vec_new<i64>()
-        for _i in 0..self.sections.len
-            live.push(0)
-        var work: Vec<i64> = vec_new<i64>()
+    # Section `sec` is live; its relocations are still to be read.
+    fn mark(self: @Linker, m: @&Mark, sec: i64)
+        if sec < 0 or sec >= self.sections.len
+            return
+        if self.sections[sec].discarded or m.live[sec]
+            return
+        m.live[sec] = true
+        m.work.push(sec)
+
+    # The relocations grouped by the section they patch, each an index into
+    # `relocs`.
+    fn relocs_by_section(self: @Linker) -> Grouped
+        var patched: Vec<i64> = vec_with_cap<i64>(self.relocs.len)
+        for r in 0..self.relocs.len
+            patched.push(self.relocs[r].section)
+        group_by(@patched, self.sections.len)
+
+    # Whether debug section `sec` describes something live: it names a live
+    # section, or no loaded section at all (other metadata, or nothing).
+    fn describes_live(self: @Linker, index: @Grouped, m: @Mark, sec: i64) -> bool
+        var names_loaded: bool = false
+        for k in index.first[sec]..index.first[sec + 1]
+            let def: i64 = self.definition(self.relocs[index.order[k]].symbol)
+            if def == UNRESOLVED
+                continue
+            let target: i64 = self.symbol_section(def)
+            if target < 0 or (self.sections[target].flags & SHF_ALLOC) == 0
+                continue
+            if m.live[target]
+                return true
+            names_loaded = true
+        not names_loaded
+
+    # Drop the allocated sections nothing reaches from the entry, from an
+    # init or constructor section (a loader runs those without a relocation
+    # from the entry) or from a section in `roots`, which a script KEEPs.
+    # `.eh_frame` is not a root. A debug section stays with the code it
+    # describes: it is dropped when every loaded section it names is.
+    pub fn collect_garbage(self: @&Linker, entry: StrView, roots: Span<i64>)
+        let index: Grouped = self.relocs_by_section()
+        var m: Mark = Mark { live: vec_zeroed<bool>(self.sections.len), work: vec_new<i64>() }
         let start: i64 = self.lookup(entry)
         if start != UNRESOLVED
-            mark_live(@self.sections, @&live, @&work, self.symbol_section(start))
+            self.mark(@&m, self.symbol_section(start))
         for i in 0..self.sections.len
             if is_gc_root(self.sections[i].name)
-                mark_live(@self.sections, @&live, @&work, i)
+                self.mark(@&m, i)
+        for k in 0..roots.len
+            self.mark(@&m, roots[k])
         # `work` grows as a marked section's relocations name further sections.
         var w: i64 = 0
-        while w < work.len
-            let sec: i64 = work[w]
+        while w < m.work.len
+            let sec: i64 = m.work[w]
             w += 1
-            for r in 0..self.relocs.len
-                let rel: InReloc = self.relocs[r]
-                if rel.section == sec
-                    let def: i64 = self.definition(rel.symbol)
-                    if def != UNRESOLVED
-                        mark_live(@self.sections, @&live, @&work, self.symbol_section(def))
+            for k in index.first[sec]..index.first[sec + 1]
+                let def: i64 = self.definition(self.relocs[index.order[k]].symbol)
+                if def != UNRESOLVED
+                    self.mark(@&m, self.symbol_section(def))
         for i in 0..self.sections.len
-            if live[i] == 0
-                var s: InSection = self.sections[i]
-                if not s.discarded and ((s.flags & SHF_ALLOC) != 0 or s.name.starts_with(".debug"))
-                    s.discarded = true
-                    self.sections[i] = s
+            var s: InSection = self.sections[i]
+            if m.live[i] or s.discarded
+                continue
+            let debug: bool = (s.flags & SHF_ALLOC) == 0 and s.name.starts_with(".debug")
+            if (s.flags & SHF_ALLOC) != 0 or (debug and not self.describes_live(@index, @m, i))
+                s.discarded = true
+                self.sections[i] = s
 
     # Drop the relocations that patch a section the link does not keep, as
     # one a script discards.

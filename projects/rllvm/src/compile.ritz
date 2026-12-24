@@ -1,7 +1,9 @@
 # compile: a parsed module to one relocatable object (DESIGN.md "Object
 # contract", "UEFI"). Globals go to .rodata (COFF: .rdata), .data or .bss;
 # functions to .text, or a COMDAT function to its own .text.<name> (COFF:
-# .text$<name>) in the group named for it. Symbol
+# .text$<name>) in the group named for it. Under OwnSections every function
+# and data object of an ELF module has a section named for it, so a
+# constant leaves a link with the last function that names it. Symbol
 # bindings follow the linkage table; available_externally has no symbol and
 # no body.
 import ritzlib.gvec { Vec, vec_new }
@@ -22,6 +24,12 @@ import rllvm.lower { ConstAddr, FnLower, const_address, fn_lower, int_value, sym
 import rllvm.lower_fv { float_const_bits }
 import rllvm.spill { RegStay }
 import rllvm.parse { Fail, FailKind }
+
+# An ELF header counts section headers in 16 bits. A function or data object
+# in a section of its own is up to two headers, the section and its
+# relocations, and a COMDAT function a third for its group: a module that
+# would pass this many shares its sections as it does without OwnSections.
+const HEADER_BUDGET: i64 = 60000
 
 fn binding_of(l: Linkage) -> Binding
     match l
@@ -122,6 +130,14 @@ fn emit_const(g: @&Gen, m: @Module, sec: SectionId, vid: i64, ty: i64, line: i64
         ValueKind.Local | ValueKind.Asm =>
             Err(fail_malformed(line, "a global initialised with a non-constant"))
 
+# The section data object `symbol` goes in: `base`, or its own under
+# OwnSections.
+fn data_section(g: @&Gen, base: StrView, symbol: StrView, kind: SectionKind,
+                write: bool) -> Result<SectionId, Fail>
+    if g.own.data
+        return g.own_section(base, symbol, kind, write, false)
+    g.section(base, kind, write, false)
+
 fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
     g.line = gl.line
     if gl.init < 0 or gl.linkage == Linkage.AvailableExternally
@@ -138,7 +154,7 @@ fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
     else if is_zero(m, gl.init)
         sec_name = ".bss"
         kind = SectionKind.Nobits
-    let sec: SectionId = g.section(sec_name, kind, write, false)?
+    let sec: SectionId = data_section(g, sec_name, name, kind, write)?
     g.raise_align(sec, align)?
     let here: i64 = g.obj.size(sec)
     let pad: i64 = round_up(here, align) - here
@@ -186,6 +202,8 @@ fn emit_function(g: @&Gen, m: @Module, f: Function, level: OptLevel) -> Result<(
         var sec_name = string_from(if coff then ".text$" else ".text.")
         sec_name.push_str(name)
         g.sec = g.group_section(sec_name.as_view(), name)?
+    else if g.own.functions
+        g.sec = g.own_section(".text", name, SectionKind.Progbits, false, true)?
     else
         g.sec = g.section(".text", SectionKind.Progbits, false, true)?
     g.raise_align(g.sec, 16)?
@@ -219,11 +237,27 @@ fn emit_function(g: @&Gen, m: @Module, f: Function, level: OptLevel) -> Result<(
 fn defines(f: @Function) -> bool
     not f.is_decl and f.linkage != Linkage.AvailableExternally
 
+# Whether every function and data object of `m` can have a section of its
+# own inside HEADER_BUDGET.
+fn fits_own_sections(m: @Module) -> bool
+    var headers: i64 = 0
+    for i in 0..m.funcs.len
+        let f: Function = m.funcs.get(i)
+        if defines(@f)
+            headers += if f.comdat then 3 else 2
+    for i in 0..m.globals.len
+        if m.globals.get(i).init >= 0
+            headers += 2
+    headers <= HEADER_BUDGET
+
 # `m` lowered under `profile` and written to `out`: COFF under Profile.Coff,
-# else ELF. `level` decides which functions get a frame.
-pub fn compile_module(m: @Module, profile: Profile, level: OptLevel,
+# else ELF. `level` decides which functions get a frame. `own` is honoured
+# for ELF, and only while the module fits HEADER_BUDGET.
+pub fn compile_module(m: @Module, profile: Profile, level: OptLevel, own: OwnSections,
                       out: StrView) -> Result<(), Fail>
     var g: Gen = gen_new(profile)
+    if profile != Profile.Coff and fits_own_sections(m)
+        g.own = own
     for i in 0..m.funcs.len
         let f: Function = m.funcs.get(i)
         if defines(@f) and is_local_linkage(f.linkage)
