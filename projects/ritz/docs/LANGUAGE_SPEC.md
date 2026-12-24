@@ -6055,6 +6055,13 @@ fn main() -> i32
     c.wrap().v.v - 9
 ```
 
+An instance is each object's own copy, so ritz1 writes one into an object only
+when that object's code reaches it: the functions the file defines are lowered
+first, then the instances they call, then the ones those call. A trait impl's
+method at an instance nothing in the object drops, indexes or calls is checked
+but not lowered, and its callees are not linked (AGAST #7089). ritz0 lowers
+every instance it specialises.
+
 ### 11.5 Trait Bounds
 
 A type parameter of a fn, struct, enum or impl may name the traits it needs:

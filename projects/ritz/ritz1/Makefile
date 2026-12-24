@@ -92,6 +92,8 @@ SOURCES = \
 	emitter_call_lower \
 	emitter_decl \
 	emitter_const_link \
+	emitter_linkage \
+	emitter_demand \
 	emitter_stmt_parts \
 	emitter_abi \
 	emitter_dest \

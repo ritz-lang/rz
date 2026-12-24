@@ -79,8 +79,8 @@ output.ll   + a sig file (fn_cache) for the next run's fast path
 Imports are not inlined. `parse_program` marks every fn parsed from the input
 file `is_local = 1` before imports are merged; imported fns stay
 `is_local = 0`. The emitter `define`s local fns and `declare`s imported ones,
-so each `.ll` holds only its own file's bodies plus the `linkonce_odr`
-monomorph instantiations it needs. Each import is cut to its interface as it
+so each `.ll` holds only its own file's bodies plus its own `internal` copy
+of each monomorph instance those bodies reach (`emitter_demand`). Each import is cut to its interface as it
 loads (`strip_to_interface`): bodies are kept only for generic fns and methods
 the importer may instantiate, and for async fns (their locals lay out the
 future the importer allocates), so a body-only edit to an import does not change
@@ -491,6 +491,8 @@ empty. A note that belongs to a move goes on that check's own entry.
 | `emitter` | `emit_module`, `emit_fn`, impl methods; post-passes over the emitted IR text. |
 | `emitter_consts` | Module-level data: global initializers, integer const resolution, the values of const tables and struct consts. Split from `emitter` (AGAST #1818), which `pub import`s it. |
 | `emitter_const_link` | The head of a const's global (`@SYM = internal constant <type> `), which `emitter_consts` follows with the value. One function writes the type for every kind of const. |
+| `emitter_linkage` | The linkage a defined fn gets (LARB R45): external for what another object may call, one-definition for a generated `pub` `E__from` and an async fn's poll fn, `internal` for the rest. `fn_is_instance_copy` names the instances, each object's own copy. Split from `emitter`. |
+| `emitter_demand` | An instance is lowered where the object's IR names it, and an enum's generated `E.from` likewise: `emit_module` holds each one back (`Demand.hold`), writes the fns the object defines for others, then lowers the held instances the IR written so far names (`Demand.next`), until none is new. The IR is the record of what is reached, so a call the compiler writes itself (a drop, an index) counts like any other. |
 | `emitter_core` | `EmitterState` and its four parts (AGAST #4697: `IrBuf` the module's IR and what it must define at its tail, `FnCtx` the fn being emitted, `SymTab` the module's symbols, `Diag` what was reported), struct-aware type→LLVM mapping over `types`, local/struct/fn lookup, IR text helpers, member-access GEPs. Imports no emitter module above it (AGAST #1818), so it sits below the emission modules: a fn that needs one belongs in `emitter_types`. |
 | `emitter_types` | What an expression's type, struct, pointee or element is, asked before it is emitted: the expression typing the old `emitter_core` did, the through-index views (the old `index_through`), and the method-callee and deref-pointee lookups (AGAST #1818). It reaches no emission module, so it and the Sema-side checks that read it sit below the emission modules. |
 | `emitter_abi` | How a struct or array crosses a call: sret returns and byval params (AGAST #1730, #1739, #2306, #3181), their attributes, and the deferred large-struct loads and copies. Above `emitter_core`, below the emitter modules (AGAST #1818). |
