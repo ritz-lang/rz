@@ -40,7 +40,7 @@ change projects/ritz/test/t.ritz >/dev/null;    eq "$(targets)" "smoke tools-rat
 change projects/ritz/examples/e.ritz >/dev/null; eq "$(targets)" "smoke tools-ratchets examples" "examples run the examples"
 change projects/ritz/tools/t.py >/dev/null;     eq "$(targets)" "smoke tools-ratchets tools-unit" "tools run tools-unit (and the ratchets: no unit for ritz0's half)"
 change projects/ritz/scripts/s.sh >/dev/null;   eq "$(targets)" "smoke tools-ratchets harness-selftest" "scripts run the harness self-tests"
-change projects/ritz/build.py >/dev/null;       eq "$(targets)" "smoke suite-count tools-unit unit" "other ritz files run unit and tools-unit"
+change projects/ritz/build.py >/dev/null;       eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit" "other ritz files run unit and tools-unit"
 change projects/nexus/src/n.ritz >/dev/null;    eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "a package builds the compilers, then its own build and tests"
 # projects/builder has no ritz.toml (a Dockerfile, not a
 # package), so pkg:builder would be `./rz build builder`, which fails.  Its
@@ -85,7 +85,7 @@ eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit ritz1-unit ma
 change projects/ritz/tools/v.py >/dev/null
 has "$(bash "$SP" plan)" "^tools-ratchets	" "tools-unit alone does not subsume the ratchets (ritz0's -m inproc half)"
 change projects/ritz/build.py >/dev/null
-eq "$(targets)" "smoke suite-count tools-unit unit" "tools-unit and unit together do"
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit" "tools-unit and unit together do"
 
 # The tree guards (tracked *.orig/*.rej, liveness) run in tools-ratchets and
 # tools-unit, so every plan must hold one of the two.  A car once tracked
@@ -426,6 +426,18 @@ eq "$(bash "$SP" plan "$all^!" | cut -f1 | grep -xE 'ritz1-bootstrap|unit' | pas
 git reset -q --hard "$s"
 change projects/ritz/ritz0/v.py projects/ritz/tools/v.py >/dev/null
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:rz" "tools-unit (its tests run ritz1) follows ritz1-bootstrap too"
+git reset -q --hard "$s"
+# unit fails its ritz1 rows when there is no ritz1 and never builds one, so
+# whatever plans or adds it gets ritz1-bootstrap first.
+mk="$(change projects/ritz/Makefile)"
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit" "a Makefile-only diff builds ritz1 before unit"
+out="$(bash "$SP" check "$mk" "smoke ${mk:0:12} [smoke suite-count tools-unit unit] EXIT=0")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses ritz1-bootstrap\b" "check refuses a unit quote with no ritz1-bootstrap" \
+    || bad "check refuses a unit quote with no ritz1-bootstrap (rc=$rc)"
+change docs/u.md >/dev/null
+eq "$(targets +unit)" "smoke tools-ratchets ritz1-bootstrap unit" "+unit on a plan without ritz1-bootstrap adds it, first"
+eq "$(targets +unit +ritz1-bootstrap)" "smoke tools-ratchets ritz1-bootstrap unit" "once, though the room names it too"
+eq "$(targets +ritzlib)" "smoke tools-ratchets ritzlib" "an extra that needs no built ritz1 adds none"
 git reset -q --hard "$s"
 has "$(bash "$SP" plan)" "^parity:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a language diff's package builds under each compiler, then tests under ritz1 and ritz1_bootstrap"
 

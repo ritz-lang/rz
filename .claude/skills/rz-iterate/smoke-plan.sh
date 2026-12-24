@@ -66,7 +66,8 @@
 #                                        package (ritzgen: its test/ suites
 #                                        ran only by hand otherwise)
 #   projects/ritz/scripts/**             harness-selftest
-#   projects/ritz/<anything else>        unit tools-unit (build.py & co.)
+#   projects/ritz/<anything else>        unit tools-unit (build.py & co.),
+#                                        plus ritz1-bootstrap (needs_ritz1)
 #   projects/builder/**                  builder (projects/builder/test.sh:
 #                                        the image build and its in-container
 #                                        checks; no ritz.toml)
@@ -406,6 +407,13 @@ touches_language() {
 # compares sets, so a quote in the old order still passes.
 ORDER=(smoke doc-examples tools-ratchets suite-count deps-env harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
 
+# needs_ritz1 <target>: true when <target> fails without a built ritz1 and
+# does not build one, so ritz1-bootstrap must run before it.  unit alone: its
+# ritz1 fixture fails on a missing binary.  Every other target that runs ritz1
+# builds what it needs (a make prerequisite, or ./rz), and tools-unit passes
+# without one.
+needs_ritz1() { [[ "$1" == unit ]]; }
+
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
 # then ci:/entry:/parity:/pkg:/skill: targets sorted.
 plan_targets() {
@@ -468,6 +476,9 @@ plan_targets() {
     # Neither checks the ritz0 suite's test-count cap: whatever runs
     # that suite holds it to the cap too.
     [[ -z "${want[unit]:-}" ]] || want[suite-count]=1
+    for t in "${!want[@]}"; do
+        if needs_ritz1 "$t"; then want[ritz1-bootstrap]=1; fi
+    done
     # rz's test.sh runs the corpus check itself.
     [[ -z "${want[pkg:rz]:-}${want[parity:rz]:-}" ]] || unset 'want[deps-env]'
     for o in "${ORDER[@]}"; do [[ -n "${want[$o]:-}" ]] && echo "$o"; done
@@ -479,9 +490,10 @@ range_args() { if [[ $# -eq 0 ]]; then echo "HEAD^" "HEAD"; else echo "$@"; fi; 
 
 # all_targets [<rev-range>] [+<target>...]: the plan (the floor), then each
 # `+<target>` the room added by judgment (ROOM.md step 6) that the plan
-# lacks, in the order given.  An unknown extra is an error, not a skip.
+# lacks, in the order given, ritz1-bootstrap ahead of one that needs it.  An
+# unknown extra is an error, not a skip.
 all_targets() {
-    local a range=() extras=() planned t
+    local a range=() extras=() planned t u
     for a in "$@"; do
         case "$a" in +*) extras+=("${a#+}") ;; *) range+=("$a") ;; esac
     done
@@ -490,8 +502,10 @@ all_targets() {
     echo "$planned"
     for t in "${extras[@]}"; do
         cmd_of "$t" >/dev/null || exit 2
-        grep -qxF -- "$t" <<<"$planned" && continue
-        planned+=$'\n'"$t"; echo "$t"
+        for u in $(needs_ritz1 "$t" && echo ritz1-bootstrap) "$t"; do
+            grep -qxF -- "$u" <<<"$planned" && continue
+            planned+=$'\n'"$u"; echo "$u"
+        done
     done
 }
 
