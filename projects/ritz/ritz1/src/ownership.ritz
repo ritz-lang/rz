@@ -1272,22 +1272,36 @@ fn own_path_of(b: *OwnBinding, e: *Expr) -> PathHit
         None => return PathHit { path: parent.path, exact: false }
     PathHit { path: path, exact: true }
 
-# `call().f` or `x.m().f` with f a move-only field (ritz0's
-# _is_move_only_field).
+# True when `e` (`mk().f`, `S { .. }.f.g`) is a move-only field, at any depth,
+# of a temporary (ritz0's _check_unowned_field).
 fn own_temp_field_move_only(s: @&EmitterState, e: *Expr) -> bool
-    let l: *Expr = e.left
-    if l == null or (l.kind != ExprKind.Call and l.kind != ExprKind.Method)
-        return false
-    let name: StrView = own_call_ret_type(s, l)
-    if name.is_empty()
-        return false
-    let st: *StructDef = s.find_struct(name)
+    match own_temp_field(s, e)
+        Some(f) => own_field_move_only(s, f)
+        None => false
+
+# The field `e` reads of a move-only temporary. None when there's no
+# temporary, or the path to it goes through a pointer.
+fn own_temp_field(s: @&EmitterState, e: *Expr) -> Option<*StructField>
+    if e.left == null
+        return None
+    let owner: StrView = own_temp_struct(s, e.left)
+    if owner.is_empty()
+        return None
+    let st: *StructDef = s.find_struct(owner)
     if st == null
-        return false
-    let idx: i32 = match find_field_index(st, own_ident(e))
-        Some(v) => v
-        None => return false
-    own_field_move_only(s, own_struct_field(s, name, idx))
+        return None
+    let idx: i32 = find_field_index(st, own_ident(e))?
+    Some(own_struct_field(s, owner, idx))
+
+# The struct a move-only temporary `e`, or a field of one, is by value, or
+# no_name().
+fn own_temp_struct(s: @&EmitterState, e: *Expr) -> StrView
+    if e.kind != ExprKind.Member
+        let t: StructElems = own_temp_type(s, e)
+        return if t.count == 0 then t.name else no_name()
+    match own_temp_field(s, e)
+        Some(f) => if f.field_type == TypeKind.Struct then f.field_type_name else no_name()
+        None => no_name()
 
 # `x.f...`: a use of that path, or when `mv` a move of
 # it when the path's value is move-only.
@@ -1506,13 +1520,20 @@ pub fn own_start_of(e: *Expr) -> *Expr
 fn own_scrutinee_mv(s: @&EmitterState, e: *Expr) -> bool
     not ref_through(s, e) and own_element_root(s, e) == null
 
+# Is `e` the emitter's own `.unwrap()`, or its `.unwrap_or(d)` where no
+# ritzlib.option / ritzlib.result declares one?
+fn own_is_unwrap(s: @&EmitterState, e: *Expr) -> bool
+    if e.args == null
+        return own_ident(e).eq("unwrap")
+    e.args.next == null and own_ident(e).eq("unwrap_or") and ref_method_def(s, e) == null
+
 # The type of the move-only Some / Ok payload the method call `e` takes out of
 # its carrier, or no_name() when `e` is no `.unwrap()` of one.  Such an
 # `.unwrap()` consumes the carrier, so the payload has no other owner.
 # own_check refuses a borrowed receiver; a program that reaches here passed
 # that check.  A copy payload is left to the caller's receiver rule.
 fn own_unwrap_payload(s: @&EmitterState, e: *Expr) -> StrView
-    if e.args != null or not own_ident(e).eq("unwrap")
+    if not own_is_unwrap(s, e)
         return no_name()
     if e.left == null or ref_through(s, e.left)
         return no_name()
@@ -1546,9 +1567,6 @@ pub fn own_walk(s: @&EmitterState, e: *Expr, mv: bool)
             if addr and e.operand.kind == ExprKind.Ident
                 return
             own_walk(s, e.operand, false)
-            # `@S { .. }` lends its literal to a call: nobody takes it.
-            if addr and e.operand.kind == ExprKind.StructLit
-                own_mark_temp(s, e.operand)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
             if not e.shares_left
                 own_walk(s, e.left, false)
@@ -1580,8 +1598,8 @@ pub fn own_walk(s: @&EmitterState, e: *Expr, mv: bool)
                 own_mark_temp(s, e)
         ExprKind.Method =>
             # A by-value `self` takes the receiver, as a by-value param takes its
-            # argument. Any other is passed by pointer, so a call
-            # result as receiver is lent: a temporary, dropped after the call.
+            # argument. Any other is passed by pointer, so a call result or a
+            # literal as receiver is lent: a temporary, dropped after the call.
             # When ritz1 can't find the method, such a receiver
             # stays a move: a leak, where a by-value `self` dropped as a
             # temporary too would be dropped twice.
@@ -1609,6 +1627,9 @@ pub fn own_walk(s: @&EmitterState, e: *Expr, mv: bool)
             while fi != null
                 own_walk(s, fi.value, true)
                 fi = fi.next
+            # `S { .. }.m()`, `S { .. }.f` and `@S { .. }` only read it.
+            if not mv
+                own_mark_temp(s, e)
         ExprKind.ArrayLit =>
             # A literal owns its elements: each moves
             # in, as into a struct literal's field, and a literal nobody takes
