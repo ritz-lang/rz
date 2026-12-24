@@ -1320,12 +1320,13 @@ def private_keep_work(step: Step, index: int = 0) -> tuple[Step, Path | None]:
     return clone, log_dir
 
 
-# Boot scripts whose steps share one lane of the pool, so the
-# host carries one of their guests at a time.  The Prism steps were one step
-# until they moved to KVM; their guests stay busy (the session, DOOM, steven's
-# guest build), and seven of them at the pool's full width overloaded a gate
-# host: /home's 1 MiB save took 2.7 s, an MSI-X boot failed and an authd unit
-# test timed out beside them.
+# Boot scripts whose steps share one lane of the pool, so the host carries
+# one of their guests beside the other boots, and up to
+# boot_pool.DRAINED_LANE_WIDTH once only theirs are left to start.  Prism's
+# guests stay busy (the session, DOOM, steven's guest build), and seven of
+# them at the pool's full width overloaded a gate host: /home's 1 MiB save
+# took 2.7 s, an MSI-X boot failed and an authd unit test timed out beside
+# them.
 BOOT_LANES = {"projects/indium/tools/test_prism_boot.sh": "prism"}
 
 

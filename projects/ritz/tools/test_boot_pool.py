@@ -108,11 +108,7 @@ def test_mem_headroom_falls_back_to_meminfo(tmp_path):
 # --------------------------------------------------------------------------
 
 def test_independent_boots_overlap(tmp_path):
-    """Two 0.25 s boots at width 2 cost ~one boot's wall time, not two.
-
-    Jobs that share a lane never overlap one another, but the lane
-    overlaps the jobs outside it, and a free worker takes an outside job
-    instead of idling behind a busy lane."""
+    """Two 0.25 s boots at width 2 cost ~one boot's wall time, not two."""
     starts: list[float] = []
     import time
 
@@ -131,34 +127,68 @@ def test_independent_boots_overlap(tmp_path):
     assert wall < 0.45, f"boots did not overlap: {wall:.2f}s for two 0.25s boots"
     assert max(starts) - min(starts) < 0.2, "one boot waited for the other"
 
-    lock = threading.Lock()
-    live: dict[str, int] = {"prism": 0}
-    peak: dict[str, int] = {"prism": 0}
-    spans: dict[str, tuple[float, float]] = {}
 
-    def lane_job(name, lane, delay):
+@pytest.mark.parametrize("pending, running, want", [
+    (["p", "p", None], [], 0),
+    (["p", "p", None], ["p"], 2),            # an outside job is pending: one wide
+    (["p", "q"], ["p"], 1),                  # so is another lane's
+    (["p", "q"], ["p", "q"], None),
+    (["p", "p"], ["p", None, None], 0),      # outside jobs only running: drained
+    (["p", "p"], ["p", "p"], 0),
+    (["p", "p"], ["p", "p", "p"], None),     # three at most
+])
+def test_a_lane_is_one_wide_until_only_its_jobs_are_pending(pending, running, want):
+    assert boot_pool.next_job(pending, running) == want
+
+
+def test_a_drained_pool_widens_the_lane():
+    """run_pool keeps a lane to one job while an outside job is pending, then
+    runs three at once and never more, though five workers are free.
+
+    The lane's jobs come first in job order, `o1` ends at once, and every
+    other running job waits for `o5`: so a lane job started while `o5` was
+    pending shows up before it in `starts`.  Each lane job then waits until
+    three are in flight, which a one-wide lane never reaches."""
+    import time
+    lock = threading.Lock()
+    starts: list[str] = []
+    live = peak = 0
+    last_outside = threading.Event()
+    three = threading.Barrier(3, timeout=10)
+
+    def outside(name):
         def run():
-            t = time.monotonic()
             with lock:
-                if lane:
-                    live[lane] += 1
-                    peak[lane] = max(peak[lane], live[lane])
-            time.sleep(delay)
+                starts.append(name)
+            if name == "o5":
+                last_outside.set()
+            return 0 if name == "o1" or last_outside.wait(10) else 1
+        return run
+
+    def in_lane(name):
+        def run():
+            nonlocal live, peak
             with lock:
-                if lane:
-                    live[lane] -= 1
-            spans[name] = (t, time.monotonic())
+                starts.append(name)
+                live += 1
+                peak = max(peak, live)
+            try:
+                three.wait()
+                time.sleep(0.05)  # a fourth job would start meanwhile
+            finally:
+                with lock:
+                    live -= 1
             return 0
         return run
 
-    jobs = [boot_pool.BootJob("p1", lane_job("p1", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("p2", lane_job("p2", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("p3", lane_job("p3", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("other", lane_job("other", None, 0.2))]
-    results = boot_pool.run_pool(jobs, 3)
-    assert [r.rc for r in results] == [0, 0, 0, 0]
-    assert peak["prism"] == 1, "two jobs of one lane ran at once"
-    assert spans["other"][0] < spans["p1"][1], "the lane held back an outside job"
+    jobs = [boot_pool.BootJob(n, in_lane(n), lane="prism")
+            for n in ("p1", "p2", "p3", "p4", "p5", "p6")]
+    jobs += [boot_pool.BootJob(n, outside(n)) for n in ("o1", "o2", "o3", "o4", "o5")]
+    results = boot_pool.run_pool(jobs, 5)
+    before = starts[:starts.index("o5")]
+    assert [n for n in before if n.startswith("p")] == ["p1"], starts
+    assert [r.rc for r in results] == [0] * len(jobs), "the lane never ran three at once"
+    assert peak == 3
 
 
 def test_chain_stages_keep_their_order():

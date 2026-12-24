@@ -2416,8 +2416,11 @@ def test_boot_cost_model():
     assert_rows(span, [
         ("long boot last", ([(10, None)] * 5 + [(100, None)], 2, 120)),
         ("long boot first", ([(100, None)] + [(10, None)] * 5, 2, 100)),
-        ("a lane serialises", ([(50, "p"), (50, "p"), (10, None)], 3, 100)),
-        ("a free job passes a busy lane", ([(50, "p"), (50, "p"), (10, None)], 2, 100)),
+        ("a lane is one wide while others are pending",
+         ([(50, "p"), (50, "p")] + [(10, None)] * 6, 2, 100)),
+        ("a drained pool runs three of a lane",
+         ([(50, "p")] * 6 + [(10, None)], 8, 100)),
+        ("never more than the pool's width", ([(50, "p")] * 4, 2, 100)),
         ("empty", ([], 6, 0)),
     ])
     log1 = ("[Boot a] START 2026-12-15T10:00:00+00:00\n"

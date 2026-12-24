@@ -66,6 +66,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import TypeVar
 
+import boot_pool
+
 COSTS = Path(__file__).resolve().with_name("boot_costs.toml")
 _HARLAND_TOOLS = Path(__file__).resolve().parents[2] / "harland" / "tools"
 
@@ -166,16 +168,14 @@ def shard_ids(steps: Iterable, tier: str, n: int, costs: dict[str, float],
 
 def makespan(jobs: Iterable[tuple[float, str | None]], width: int) -> float:
     """The wall of `jobs` ((seconds, lane) in start order) on `width` workers,
-    as boot_pool.run_pool schedules them: a free worker takes the first
-    pending job whose lane has nothing in flight."""
+    as boot_pool.run_pool schedules them (`boot_pool.next_job`)."""
     pending = list(jobs)
     running: list[tuple[float, int, str | None]] = []  # (end, tiebreak, lane)
     now, seq, width = 0.0, 0, max(1, width)
     while pending or running:
         while len(running) < width:
-            busy = {lane for _, _, lane in running if lane is not None}
-            pick = next((k for k, (_, lane) in enumerate(pending)
-                         if lane is None or lane not in busy), None)
+            pick = boot_pool.next_job([lane for _, lane in pending],
+                                      [lane for _, _, lane in running])
             if pick is None:
                 break
             secs, lane = pending.pop(pick)

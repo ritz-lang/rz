@@ -43,6 +43,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,10 +77,9 @@ class BootJob:
     log and the tests.  A chain is still one `run`: that is what keeps its
     stages ordered.
 
-    `lane` names jobs that may overlap the rest of the pool but never one
-    another: the Prism steps each keep a busy 4-vCPU guest,
-    so the pool carries one of them at a time, as the single step it was
-    split from did.  A free worker passes over a job whose lane is busy.
+    `lane` names jobs whose guests load the host more than most (the Prism
+    steps each keep 4 vCPUs busy), so the pool limits how many of them run
+    at once: `next_job`'s rule.
     """
     name: str
     run: Callable[[], int]
@@ -234,6 +235,29 @@ def serial_tail(log: str | None, lines: int = SERIAL_TAIL_LINES) -> str:
     return "\n".join(parts)
 
 
+# How many jobs of one lane may run at once when only they are left to start.
+DRAINED_LANE_WIDTH = 3
+
+
+def next_job(pending: Sequence[str | None],
+             running: Collection[str | None]) -> int | None:
+    """The index in `pending` of the job a free worker starts, or None when
+    it must wait for one to finish.  Both arguments hold one lane per job
+    (None for a job in no lane), `pending` in start order.
+
+    The first pending job whose lane has room starts.  A lane has room for
+    one job while a job outside it is pending, since the pool is then full
+    of other guests, and for DRAINED_LANE_WIDTH once only its own are."""
+    in_flight = Counter(running)
+    for n, lane in enumerate(pending):
+        if lane is None:
+            return n
+        drained = all(other == lane for other in pending)
+        if in_flight[lane] < (DRAINED_LANE_WIDTH if drained else 1):
+            return n
+    return None
+
+
 def run_pool(jobs: list[BootJob], width: int, *,
              stop_on_failure: bool = False) -> list[BootResult]:
     """Run `jobs` with at most `width` in flight; results in job order.
@@ -248,22 +272,22 @@ def run_pool(jobs: list[BootJob], width: int, *,
     print(f"[boot pool] {len(jobs)} boot(s), width {max(1, width)}", flush=True)
     results: list[BootResult | None] = [None] * len(jobs)
     pending = list(range(len(jobs)))  # in job order; guarded by `ready`
-    busy: set[str] = set()            # lanes with a job in flight
+    running: list[str | None] = []    # the lane of each job in flight
     ready = threading.Condition()
     stop = threading.Event()
 
     def take() -> int | None:
-        """The first pending job whose lane is free, waiting while every
-        pending one is behind a busy lane; None once nothing is pending."""
+        """The job to start (`next_job`), waiting while every pending one is
+        behind a full lane; None once nothing is pending.  After a stop the
+        pending jobs drain in order, for the worker to mark skipped."""
         with ready:
             while pending:
-                for n, i in enumerate(pending):
-                    lane = jobs[i].lane
-                    if stop.is_set() or lane is None or lane not in busy:
-                        del pending[n]
-                        if lane is not None and not stop.is_set():
-                            busy.add(lane)
-                        return i
+                n = 0 if stop.is_set() else next_job(
+                    [jobs[i].lane for i in pending], running)
+                if n is not None:
+                    i = pending.pop(n)
+                    running.append(jobs[i].lane)
+                    return i
                 ready.wait()
             return None
 
@@ -280,7 +304,7 @@ def run_pool(jobs: list[BootJob], width: int, *,
                     stop.set()
             finally:
                 with ready:
-                    busy.discard(job.lane)  # type: ignore[arg-type]
+                    running.remove(job.lane)
                     ready.notify_all()
 
     with ThreadPoolExecutor(max_workers=max(1, width)) as pool:
