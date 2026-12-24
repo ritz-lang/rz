@@ -44,7 +44,7 @@ so a dev build lands in `indium-1.0.1-dev+3ceb9cc744e1/`.
 
 | File | What it is |
 |---|---|
-| `indium-<ver>-x86_64.img` | the boot disk: GPT with one EFI System Partition holding the loader, the kernel, the image and the default `harland/cmdline` (`quiet -- mode=prism-v2`) |
+| `indium-<ver>-x86_64.img` | the boot disk: GPT with one EFI System Partition holding the loader, the kernel, the image and the default `harland/cmdline` (`quiet first-boot -- mode=prism-v2`) |
 | `indium-<ver>-x86_64.img.zst` | the same disk, compressed; the asset people download |
 | `BOOTX64.EFI` | the UEFI loader, as on the disk |
 | `kernel.elf` | the Harland kernel, version-stamped, as on the disk |

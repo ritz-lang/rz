@@ -1161,6 +1161,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_fde_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_setup_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/rperf/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_resolvd_boot.sh",
@@ -2236,7 +2238,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 75, names
+    assert len(names) == 76, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3754,6 +3756,7 @@ BOOT_STAGE_BOOTS = [
     "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
     'Boot a 20G desktop disk and check df shows it on /home and /var',
     'Boot indium on an encrypted volume (right and wrong passphrase, plain disk)',
+    'Boot indium for the first time and set it up (answer file, a person, EC2)',
     'Boot indium and run /bin/rperf from rzsh against the host',
     'Boot harland and resolve through resolvd against a hermetic DNS fixture',
     'Boot harland and resolve one name under two resolver profiles',

@@ -818,7 +818,7 @@ def _image() -> dict:
 @pytest.mark.unit
 def test_init_is_the_one_init_and_prism_demo_is_a_bin_tool():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
-    assert bins == {"init"}, sorted(bins)
+    assert bins == {"init", "indium-setup"}, sorted(bins)
     # prism_session is what init's Prism mode runs. prism_demo and hello_gfx
     # stay bins. The Tier-1 fixture hello_gfx ships in /test, not /bin.
     prism_bins = {b["name"] for b in

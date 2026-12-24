@@ -344,7 +344,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 - **Claiming a disk:** kfs adopts a disk that already holds a goliath image
   or is blank (nothing where the headers and the pool labels go); any other
   disk is used only with `storage-format`, and a pool whose labels are all
-  damaged is never formatted
+  damaged is never formatted; with `first-boot` a blank one waits for setup
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
 - **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the
   pool's root holds `var` and `home` and nothing else, so a persistent
@@ -382,7 +382,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   so it is never taken for a foreign disk or formatted). An encrypted volume
   logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key; any other
   disk mounts at boot. `/sys/storage/state` reads `none`, `plain`,
-  `locked`, `mounted`, `read-only` (the pool's newest state or its intent
+  `locked`, `setup` (a blank disk held for first-boot setup,
+  [`FIRST_BOOT.md`](../../indium/docs/FIRST_BOOT.md)), `mounted`, `read-only` (the pool's newest state or its intent
   log is damaged) or `unusable`.
 - **The initramfs** is a USTAR archive, committed into the runtime tree at
   boot ([`K/fs/initramfs.ritz`](../kernel/src/fs/initramfs.ritz),

@@ -677,3 +677,41 @@ def test_a_logged_passphrase_or_key_is_a_leak():
     assert fde_session.leak_problems(REFUSED_LOG + b"ab10", "ab10")
     assert fde_session.leak_problems(
         REFUSED_LOG + b"[virtio-input] event type=1 code=30 value=1", "ab10")
+
+
+# --------------------------------------------------------------------------
+# First-boot setup: tools/test_setup_boot.sh and its metadata service
+# --------------------------------------------------------------------------
+
+import imds_fixture  # noqa: E402
+
+
+@pytest.mark.integration
+def test_make_setup_boot_test_runs_the_gate_script():
+    assert "bash ./tools/test_setup_boot.sh" in _make_n("setup-boot-test")
+    doc = (INDIUM / "docs" / "FIRST_BOOT.md").read_text()
+    assert "make -C projects/indium setup-boot-test" in doc
+
+
+def test_the_workflow_boots_first_boot_setup():
+    workflow = (REPO / ".github" / "workflows" / "main.yml").read_text()
+    assert "SKIP_BUILD=1 bash projects/indium/tools/test_setup_boot.sh" in workflow
+
+
+def test_the_metadata_fixture_answers_only_imdsv2():
+    pages = {"/latest/meta-data/local-hostname": "host"}
+    token = {imds_fixture.TOKEN_HEADER: imds_fixture.TOKEN}
+    ttl = {imds_fixture.TTL_HEADER: "60"}
+
+    def check(method, path, headers, want):
+        assert imds_fixture.answer(method, path, headers, pages) == want
+
+    name = "/latest/meta-data/local-hostname"
+    assert_rows(check, [
+        ("a token", ("PUT", imds_fixture.TOKEN_PATH, ttl, (200, imds_fixture.TOKEN))),
+        ("no ttl", ("PUT", imds_fixture.TOKEN_PATH, {}, (400, ""))),
+        ("IMDSv1", ("GET", name, {}, (401, ""))),
+        ("a wrong token", ("GET", name, {imds_fixture.TOKEN_HEADER: "x"}, (401, ""))),
+        ("a page", ("GET", name, token, (200, "host"))),
+        ("no page", ("GET", "/latest/meta-data/none", token, (404, ""))),
+    ])

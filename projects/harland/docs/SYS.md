@@ -79,7 +79,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
 | `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
 | `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
-| `/sys/storage/state` | File | StorageState | none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, read-only (the pool's newest state or its intent log is damaged), or unusable (the mount refused the device) |
+| `/sys/storage/state` | File | StorageState | none, plain (not yet mounted), locked (encrypted, waiting for its key), setup (waiting for first-boot setup), mounted, read-only (the pool's newest state or its intent log is damaged), or unusable (the mount refused the device) |
 | `/sys/storage/scrub_passes` | File | StorageScrubPasses | scrub passes of the pool that ended since it was mounted |
 | `/sys/storage/scrub_txg` | File | StorageScrubTxg | the pool's newest group when the last of them ended, 0 before the first |
 | `/sys/storage/scrub_blocks` | File | StorageScrubBlocks | blocks it visited, every copy of each counted |

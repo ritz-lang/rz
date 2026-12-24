@@ -1,0 +1,91 @@
+# Host tests for first-boot setup's answers and answer file
+# (src/setup_answers.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import cryptosec.fde_unlock { Passphrase }
+import setup_answers { AnswerError, Answers, Field, Refusal, is_hostname, parse_answers }
+
+const WHOLE: StrView = "# lab machine\nhostname = lab.example\nuser=ada\r\n\npassword = pa ss=word #1\npassphrase =  correct horse  \nrecovery = console"
+
+fn holds(secret: @Passphrase, want: StrView) -> bool
+    match secret.finish()
+        Ok(bytes) => bytes.as_strview().eq(want)
+        Err(_) => want.is_empty()
+
+# What `text` is refused with, as its line on the console; "" when it is read.
+fn refusal(text: StrView, encrypts: bool, want: StrView) -> bool
+    var a: Answers = Answers.new()
+    match parse_answers(text, encrypts, @&a)
+        Ok(_) => want.is_empty()
+        Err(e) =>
+            let said = e.describe()
+            said.as_view().eq(want)
+
+[[test]]
+fn test_answer_file_gives_every_answer() -> i32
+    var a: Answers = Answers.new()
+    assert parse_answers(WHOLE, true, @&a).is_ok()
+    assert a.hostname.as_view().eq("lab.example")
+    assert a.user.as_view().eq("ada")
+    assert holds(@a.password, "pa ss=word #1"), "a value holds spaces, = and #"
+    assert holds(@a.disk, "correct horse"), "outer spaces are not the value's"
+    assert a.show_recovery
+    0
+
+[[test]]
+fn test_answer_file_errors_name_the_line_and_never_the_value() -> i32
+    assert refusal("hostname\n", true, "line 1 is not `key = value`")
+    assert refusal("#\npasword = hunter22\n", true, "line 2: no such key")
+    assert refusal("user = ada\nuser = bob\n", true, "line 2: this key was given before")
+    assert refusal("recovery = yes", true, "line 1: recovery takes only `console`")
+    assert refusal("recovery = console\nrecovery = console", true, "line 2: this key was given before")
+    assert refusal("passphrase = short", true, "line 1: passphrase: use at least 8 characters")
+    assert refusal("password =", true, "line 1: password: this can't be empty")
+    0
+
+[[test]]
+fn test_answer_file_needs_the_passphrase_only_to_encrypt() -> i32
+    let account: StrView = "hostname = a\nuser = ada\npassword = x"
+    assert refusal(account, false, "")
+    assert refusal(account, true, "no passphrase")
+    assert refusal("hostname = a\nuser = ada", false, "no password")
+    assert refusal("", false, "no hostname")
+    0
+
+[[test]]
+fn test_hostname_rules() -> i32
+    for good in ["a", "lab-1", "ip-10-0-0-1.ec2.internal", "7"]
+        assert is_hostname(good), "a host name"
+    for bad in ["", "-a", "a-", "a..b", ".a", "a.", "a_b", "a b", "a-.b", "a/b"]
+        assert not is_hostname(bad), "not a host name"
+    0
+
+fn refused(field: Field, text: StrView, why: Refusal) -> bool
+    match field.check(text)
+        Ok(_) => false
+        Err(r) => r == why
+
+[[test]]
+fn test_checks_refuse_what_no_login_could_use() -> i32
+    assert refused(Field.User, "root", Refusal.BadUser), "sshd refuses root"
+    assert refused(Field.User, "../etc", Refusal.BadUser), "a name is one path part"
+    assert refused(Field.User, "Ada", Refusal.BadUser)
+    assert refused(Field.Password, "tab\there", Refusal.NotTypeable)
+    assert refused(Field.DiskPassphrase, "café au lait", Refusal.NotTypeable)
+    assert refused(Field.DiskPassphrase, "1234567", Refusal.TooShort)
+    assert Field.DiskPassphrase.check("12345678").is_ok()
+    0
+
+[[test]]
+fn test_a_new_answer_replaces_the_old_and_a_long_one_is_refused() -> i32
+    var a: Answers = Answers.new()
+    assert a.take(Field.Password, "longer secret").is_ok()
+    assert a.take(Field.Password, "brief").is_ok()
+    assert holds(@a.password, "brief"), "nothing of the old one is left"
+    var long: [129]u8 = ['x'; 129]
+    let bytes: [u8] = @long
+    match a.take(Field.DiskPassphrase, bytes.as_strview())
+        Ok(_) => return 1
+        Err(r) => return if r == Refusal.TooLong then 0 else 2

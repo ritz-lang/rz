@@ -44,7 +44,7 @@ import indium_build as ib  # noqa: E402
 import indium_version as iv  # noqa: E402
 import mkec2disk  # noqa: E402
 
-CMDLINE = "quiet -- mode=prism-v2"
+CMDLINE = "quiet first-boot -- mode=prism-v2"
 BOOT_FILES = {"efi/boot/bootx64.efi", "harland/kernel.elf", "harland/initramfs.tar",
               "harland/cmdline"}
 
@@ -285,7 +285,7 @@ def test_release_make_wiring():
     assert release.index("$(RELEASE) check") < release.index("$(MAKE)")
     assert "COMPILER=ritz1" in release and "STEVEN_PACK_ACCOUNT=0" in release
     assert "$(RELEASE) pack" in release and "--cmdline '$(CMDLINE_release)'" in release
-    assert "CMDLINE_release ?= quiet -- mode=prism-v2" in text
+    assert "CMDLINE_release ?= quiet first-boot -- mode=prism-v2" in text
     pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
     assert "$(DEVBOX_INITRAMFS)" in pack and "--test-dir" not in pack
     assert _recipe(text, "$(RELEASE_TAR)") == "\t$(call PACK_IMAGE,)\n"

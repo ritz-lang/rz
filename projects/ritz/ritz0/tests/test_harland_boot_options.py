@@ -119,8 +119,18 @@ def test_boot_info_v6_appends_the_boot_stack():
     code = _code(HANDOFF)
     assert _const(code, "HARLAND_BOOT_VERSION_STACK") == 6
     fields = _struct_fields(code, "pub struct HarlandBootInfo")
-    assert fields[-2:] == ["stack_phys", "stack_size"]
-    assert fields.index("cmdline_size") + 1 == fields.index("stack_phys")
+    at = fields.index("cmdline_size") + 1
+    assert fields[at:at + 2] == ["stack_phys", "stack_size"]
+
+
+def test_boot_info_v7_appends_the_setup_answers():
+    """Version 7 carries \\harland\\setup, first-boot setup's answer file,
+    and whether the loader erased it (projects/indium/docs/FIRST_BOOT.md)."""
+    code = _code(HANDOFF)
+    assert _const(code, "HARLAND_BOOT_VERSION_SETUP") == 7
+    fields = _struct_fields(code, "pub struct HarlandBootInfo")
+    assert fields[-3:] == ["setup_phys", "setup_size", "setup_erased"]
+    assert fields.index("stack_size") + 1 == fields.index("setup_phys")
 
 
 def test_loader_hands_over_the_stack_it_allocated():
@@ -156,7 +166,7 @@ def test_loader_writes_the_flags_version_and_both_options():
     loader = _imports_from(_code(BOOT_MAIN), "boot_abi.handoff")
     assert {"HARLAND_BOOT_VERSION", "HARLAND_BOOT_FLAG_NET_SELFTEST",
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= loader
-    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 6
+    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 7
     assert "boot_info.version = HARLAND_BOOT_VERSION" in _fn_body(_code(BOOT_MAIN), "build_boot_info")
 
 

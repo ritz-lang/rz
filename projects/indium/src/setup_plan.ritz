@@ -1,0 +1,106 @@
+# Which first-boot setup a boot runs, and the order its steps keep
+# (docs/FIRST_BOOT.md). A setup ends with the one step that makes it count:
+# saving the account, then for an encrypted disk releasing it to normal
+# boots. An interruption before that leaves the next boot in the same place,
+# so setup starts over.
+#
+# Pure, so test/test_setup_plan.ritz runs it on the host.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import unlock_order { VolumeState }
+
+# What a boot sets up before its session.
+pub enum SetupPlan
+    Nothing             # set up already, or nowhere to keep a setup
+    Disk                # ask; encrypt the blank disk, then make the account
+    Account             # ask; make the account on the plain disk already there
+    Cloud               # make the EC2 account from the instance's metadata
+
+impl SetupPlan
+    # The word /bin/indium-setup takes for this plan; None for Nothing.
+    pub fn word(self: SetupPlan) -> Option<StrView>
+        match self
+            Nothing => None
+            Disk => Some("disk")
+            Account => Some("account")
+            Cloud => Some("cloud")
+
+    # The plan `word` names.
+    pub fn of_word(word: StrView) -> Option<SetupPlan>
+        let plans: [3]SetupPlan = [SetupPlan.Disk, SetupPlan.Account, SetupPlan.Cloud]
+        for plan in plans
+            if plan.word().unwrap_or("").eq(word)
+                return Some(plan)
+        None
+
+    # Whether this setup makes an encrypted volume.
+    pub fn encrypts(self: SetupPlan) -> bool
+        match self
+            Disk => true
+            Nothing | Account | Cloud => false
+
+    # Whether this setup has questions, which an answer file may answer.
+    pub fn asks(self: SetupPlan) -> bool
+        match self
+            Disk | Account => true
+            Nothing | Cloud => false
+
+# What the boot's command line asks for.
+pub struct SetupWords
+    first_boot: bool            # the kernel's `first-boot`
+    cloud: bool                 # init's `setup=ec2`
+
+# What this boot sets up, from the storage volume's state, the command line
+# and whether any account exists. A disk the kernel holds for setup is always
+# set up, whatever the words: an interrupted one can only start over. A
+# volume that is not writable now is left alone.
+pub fn setup_plan(state: VolumeState, words: SetupWords, has_accounts: bool) -> SetupPlan
+    match state
+        Setup => SetupPlan.Disk
+        Mounted =>
+            if has_accounts
+                return SetupPlan.Nothing
+            if words.cloud
+                return SetupPlan.Cloud
+            if words.first_boot then SetupPlan.Account else SetupPlan.Nothing
+        NoDevice => if words.cloud and not has_accounts then SetupPlan.Cloud else SetupPlan.Nothing
+        Plain | Locked | ReadOnly | Unusable => SetupPlan.Nothing
+
+# A step that did not happen: which, and why, for the console. Never holds
+# an answer.
+pub struct StepFailure
+    step: StrView
+    why: String
+
+# The steps after the answers are in.
+pub trait SetupSteps
+    # Write the volume's headers under the passphrase, and mount it.
+    fn encrypt(self: @&Self) -> Result<(), StepFailure>
+    fn write_hostname(self: @&Self) -> Result<(), StepFailure>
+    # The account's home directory, and its ssh key when it has one.
+    fn make_home(self: @&Self) -> Result<(), StepFailure>
+    # Save the account: from here on the machine has one.
+    fn add_account(self: @&Self) -> Result<(), StepFailure>
+    # Show the recovery codes to whoever can keep them.
+    fn show_codes(self: @&Self) -> Result<(), StepFailure>
+    # Make everything written durable.
+    fn save(self: @&Self) -> Result<(), StepFailure>
+    # Release the encrypted disk to normal boots.
+    fn release_disk(self: @&Self) -> Result<(), StepFailure>
+
+# Run `plan`'s steps in order, stopping at the first that fails.
+pub fn run_steps<S: SetupSteps>(plan: SetupPlan, steps: @&S) -> Result<(), StepFailure>
+    if plan.encrypts()
+        steps.encrypt()?
+    steps.write_hostname()?
+    steps.make_home()?
+    steps.save()?
+    steps.add_account()?
+    steps.show_codes()?
+    steps.save()?
+    if plan.encrypts()
+        steps.release_disk()?
+    Ok(())

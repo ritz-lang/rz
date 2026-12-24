@@ -1,0 +1,157 @@
+# Harland - a storage volume in its first-boot setup
+#
+# Under the `first-boot` boot word a blank storage disk is held instead of
+# formatted: init's setup program writes the encryption headers, installs the
+# key and creates the first account (docs/FULL_DISK_ENCRYPTION.md, "First-boot
+# setup"). Before the first header goes to the disk, setup_begin writes a
+# marker into the primary header region, past any header, and setup_finish
+# clears it once the account is saved. A disk that carries the marker at boot
+# was interrupted: it is held again, with or without the word, and
+# setup_begin puts it back to blank, so a half-made volume is never opened.
+#
+# Pure: touches only the BlockDevice it is handed, so
+# test/test_storage_setup.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import cryptosec.fde_header { HEADER_MAX_BYTES, HEADER_REGION_BYTES, has_header_magic }
+import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
+import goliath.format { LABEL_COUNT, LABEL_SIZE }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
+import fs.storage_claim { STORAGE_CLAIM_SECTORS, disk_unwritten }
+
+const REGION_SECTORS: u64 = (HEADER_REGION_BYTES / BLOCK_SECTOR_SIZE) as u64
+# The marker's sector: the primary region's last. A header ends in its
+# region's second sector.
+pub const SETUP_MARKER_LBA: u64 = REGION_SECTORS - 1
+const SETUP_MARKER: StrView = "RZSETUP1"
+const LABEL_SECTORS: u64 = (LABEL_SIZE / BLOCK_SECTOR_SIZE) as u64
+# The most sectors one zeroing write covers.
+const ZERO_RUN_SECTORS: u64 = 64
+
+# Why a step of the setup did not happen.
+pub enum SetupIoError
+    TooSmall(u64)       # no room for both header regions and a payload: its sectors
+    BadLength(i64)      # a header record of this length
+    Io(u64)             # the disk refused this sector
+    Flush               # the disk refused to make the writes durable
+
+fn read_sectors(dev: @BlockDevice, lba: u64, out: [u8]) -> Result<(), SetupIoError>
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    if read(dev.dev, lba, (out.len / BLOCK_SECTOR_SIZE) as u32, out.as_ptr()) != 0
+        return Err(SetupIoError.Io(lba))
+    Ok(())
+
+fn write_sectors(dev: @BlockDevice, lba: u64, data: [u8]) -> Result<(), SetupIoError>
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    if write(dev.dev, lba, (data.len / BLOCK_SECTOR_SIZE) as u32, data.as_ptr()) != 0
+        return Err(SetupIoError.Io(lba))
+    Ok(())
+
+fn flush_disk(dev: @BlockDevice) -> Result<(), SetupIoError>
+    let flush: fn(*u8) -> i32 = dev.flush
+    if flush(dev.dev) != 0
+        return Err(SetupIoError.Flush)
+    Ok(())
+
+# The payload's sectors between the two header regions.
+fn payload_sectors(dev: @BlockDevice) -> Result<u64, SetupIoError>
+    if dev.sectors < REGION_SECTORS * 2 + 1
+        return Err(SetupIoError.TooSmall(dev.sectors))
+    Ok(dev.sectors - REGION_SECTORS * 2)
+
+# Whether `dev` carries the marker of an unfinished setup: the whole sector
+# as setup_begin writes it, on a disk that starts as that setup leaves it,
+# with zeros or an encryption header. A sector that can't be read is none.
+fn has_marker(dev: @BlockDevice) -> bool
+    if payload_sectors(dev).is_err()
+        return false
+    var sector: [512]u8 = [0; 512]
+    let bytes: [u8] = @sector
+    if read_sectors(dev, 0, bytes).is_err()
+        return false
+    if not has_header_magic(bytes) and not bytes.is_zero()
+        return false
+    if read_sectors(dev, SETUP_MARKER_LBA, bytes).is_err()
+        return false
+    let mark: StrView = bytes.to(SETUP_MARKER.len).as_strview()
+    mark.eq(SETUP_MARKER) and bytes.from(SETUP_MARKER.len).is_zero()
+
+# Whether first-boot setup owns `dev` this boot: an interrupted setup's
+# marker is on it, or `asked` (the `first-boot` word) and nothing was ever
+# written where a pool or an image keeps its headers. False for a disk too
+# small to encrypt.
+pub fn setup_holds(dev: @BlockDevice, asked: bool) -> bool
+    if has_marker(dev)
+        return true
+    asked and payload_sectors(dev).is_ok() and disk_unwritten(dev)
+
+# Mark `dev` as being set up, then make it blank again: no header, and zeros
+# everywhere the payload's claim looks for a pool or an image
+# (fs/storage_claim.ritz), which an earlier try's key wrote. The marker is
+# durable before anything else is touched.
+pub fn setup_begin(dev: @BlockDevice) -> Result<(), SetupIoError>
+    let payload: u64 = payload_sectors(dev)?
+    var marker: [512]u8 = [0; 512]
+    let marker_bytes: [u8] = @marker
+    marker_bytes.to(SETUP_MARKER.len).copy_from(SETUP_MARKER.as_bytes())
+    write_sectors(dev, SETUP_MARKER_LBA, marker_bytes)?
+    flush_disk(dev)?
+    zero_sectors(dev, 0, header_sectors())?
+    zero_sectors(dev, dev.sectors - REGION_SECTORS, header_sectors())?
+    let claim: u64 = if payload < STORAGE_CLAIM_SECTORS then payload else STORAGE_CLAIM_SECTORS
+    zero_sectors(dev, REGION_SECTORS, claim)?
+    let covered: i64 = pool_cover_bytes(payload as i64 * BLOCK_SECTOR_SIZE)
+    for label in 0..LABEL_COUNT
+        match label_byte(covered, label)
+            Some(at) =>
+                let first: u64 = REGION_SECTORS + (at / BLOCK_SECTOR_SIZE) as u64
+                zero_sectors(dev, first, LABEL_SECTORS)?
+            None => pass
+    flush_disk(dev)
+
+# The sectors a header record may span.
+fn header_sectors() -> u64
+    ((HEADER_MAX_BYTES + BLOCK_SECTOR_SIZE - 1) / BLOCK_SECTOR_SIZE) as u64
+
+fn zero_sectors(dev: @BlockDevice, first: u64, count: u64) -> Result<(), SetupIoError>
+    let run: u64 = if count < ZERO_RUN_SECTORS then count else ZERO_RUN_SECTORS
+    let zeros: Vec<u8> = vec_zeroed<u8>(run as i64 * BLOCK_SECTOR_SIZE)
+    var done: u64 = 0
+    while done < count
+        let left: u64 = count - done
+        let now: u64 = if left < run then left else run
+        write_sectors(dev, first + done, zeros[0..now as i64 * BLOCK_SECTOR_SIZE])?
+        done += now
+    Ok(())
+
+# Which header region a record goes to.
+pub enum SetupRegion
+    First       # the primary header, at the disk's start
+    Last        # the backup, in its last 64 KiB
+
+# Write the header record `data` at the start of `region`, its last sector
+# filled with zeros, and make it durable. Err(BadLength) for an empty record
+# or one longer than a header; nothing past a header's sectors is reachable.
+pub fn setup_write_header(dev: @BlockDevice, region: SetupRegion,
+                          data: [u8]) -> Result<(), SetupIoError>
+    if data.len == 0 or data.len > HEADER_MAX_BYTES
+        return Err(SetupIoError.BadLength(data.len))
+    let _ = payload_sectors(dev)?
+    let first: u64 = match region
+        First => 0
+        Last => dev.sectors - REGION_SECTORS
+    var record: [1024]u8 = [0; 1024]
+    let staged: [u8] = @record
+    staged.to(data.len).copy_from(data)
+    write_sectors(dev, first, staged.to(header_sectors() as i64 * BLOCK_SECTOR_SIZE))?
+    flush_disk(dev)
+
+# The setup is complete: clear the marker, durably. From the next boot the
+# disk is an encrypted volume like any other.
+pub fn setup_finish(dev: @BlockDevice) -> Result<(), SetupIoError>
+    zero_sectors(dev, SETUP_MARKER_LBA, 1)?
+    flush_disk(dev)

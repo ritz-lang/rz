@@ -21,7 +21,7 @@
 # literals) is ritzlib's, which is heap-free.
 import ritzlib.strview { StrView }
 import boot_abi.handoff {
-    HarlandBootInfo, HarlandMemEntry, HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION, HARLAND_CMDLINE_MAX,
+    HarlandBootInfo, HarlandMemEntry, HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION, HARLAND_CMDLINE_MAX, HARLAND_SETUP_MAX,
     HARLAND_BOOT_STACK_BYTES,
     HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER,
     HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_BOOT_TEST,
@@ -1176,6 +1176,11 @@ fn build_boot_info()
     boot_info.stack_phys = kernel_stack_base
     boot_info.stack_size = HARLAND_BOOT_STACK_BYTES
 
+    # First-boot setup's answers read from the ESP (0/0 if none)
+    boot_info.setup_phys = setup_addr
+    boot_info.setup_size = setup_size
+    boot_info.setup_erased = setup_erased
+
     # Set framebuffer info (populated by init_graphics)
     boot_info.framebuffer_addr = fb_addr
     boot_info.framebuffer_width = fb_width
@@ -1678,6 +1683,7 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
     # fatal here: the kernel can still find a virtio-blk initramfs disk.
     load_initramfs_from_fs(root_file)
     load_cmdline_from_fs(root_file)
+    take_setup_answers(root_file)
 
     # Boot options from the same volume.
     load_boot_options_from_fs(root_file)
@@ -1823,6 +1829,70 @@ fn load_cmdline_from_fs(root_file: u64)
             note_udec(f.size)
             note(" bytes from \\harland\\cmdline\n")
         Err(e) => note_volume_error("cmdline", e, " (no boot command line)")
+
+# ============================================================================
+# First-boot answers from the boot volume
+# ============================================================================
+
+# \harland\setup: the answers of an unattended first boot
+# (projects/indium/docs/FIRST_BOOT.md), a disk passphrase and a password
+# among them. The kernel gets the bytes in BootInfo version 7, and the file
+# is zeroed and deleted before the kernel runs, whether or not it was read:
+# it is used once. On a boot volume firmware cannot write it stays, and the
+# kernel says so.
+const SETUP_FILE: StrView = "\\harland\\setup"
+const ERASE_BLOCK_BYTES: u64 = 4096
+var setup_addr: u64 = 0
+var setup_size: u64 = 0
+var setup_erased: u64 = 0
+var erase_block: [4096]u8
+
+fn take_setup_answers(root_file: u64)
+    if not marker_present(root_file, SETUP_FILE)
+        return
+    match read_volume_file(root_file, SETUP_FILE, HARLAND_SETUP_MAX)
+        Ok(f) =>
+            setup_addr = f.addr
+            setup_size = f.size
+            note("    First-boot answers read from \\harland\\setup\n")
+        Err(e) => note_volume_error("setup", e, " (no first-boot answers)")
+    if erase_volume_file(root_file, SETUP_FILE)
+        setup_erased = 1
+    else
+        note("    ERROR: could not erase \\harland\\setup: it still holds its secrets\n")
+
+# Overwrite `path`'s bytes with zeros in place, make them durable, and
+# delete the file. False when any of it failed.
+fn erase_volume_file(root_file: u64, path: StrView) -> bool
+    ascii_to_ucs2(path, @volume_path[0])
+    let root: *EfiFile = root_file as *EfiFile
+    var file: u64 = 0
+    let mode: u64 = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE
+    if (root.open as EfiFn5)(root_file, @file as u64, @volume_path[0] as u64, mode, 0) != EFI_SUCCESS
+        return false
+    let f: *EfiFile = file as *EfiFile
+    let zeroed: bool = zero_open_file(file)
+    # Delete closes the file, whatever it answers.
+    (f.delete as EfiFn1)(file) == EFI_SUCCESS and zeroed
+
+fn zero_open_file(file: u64) -> bool
+    let f: *EfiFile = file as *EfiFile
+    var size: u64 = 0
+    if (f.set_position as EfiFn2)(file, 0xFFFFFFFFFFFFFFFF) != EFI_SUCCESS
+        return false
+    if (f.get_position as EfiFn2)(file, @size as u64) != EFI_SUCCESS
+        return false
+    if (f.set_position as EfiFn2)(file, 0) != EFI_SUCCESS
+        return false
+    var left: u64 = size
+    while left > 0
+        let want: u64 = if left < ERASE_BLOCK_BYTES then left else ERASE_BLOCK_BYTES
+        var wrote: u64 = want
+        let status: u64 = (f.write as EfiFn3)(file, @wrote as u64, @erase_block[0] as u64)
+        if status != EFI_SUCCESS or wrote != want
+            return false
+        left -= want
+    (f.flush as EfiFn1)(file) == EFI_SUCCESS
 
 # ============================================================================
 # Boot options from the boot volume

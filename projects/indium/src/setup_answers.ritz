@@ -1,0 +1,227 @@
+# What first-boot setup asks, the checks on each answer, and the answer file
+# that gives them all at once (docs/FIRST_BOOT.md):
+#
+#     # one `key = value` a line
+#     hostname   = lab
+#     user       = ada
+#     password   = ...
+#     passphrase = ...          the disk's; the unlock prompt asks for it
+#     recovery   = console      optional: print the recovery codes
+#
+# An error names the line and the key and never the value, which may be a
+# secret. Secrets are read in place into Passphrase buffers, zeroed on drop.
+#
+# Pure, so test/test_setup_answers.ritz runs it on the host.
+
+import ritzlib.ascii { ascii_is_alnum }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import cryptosec.fde_unlock { Passphrase }
+import lib.account { check_name }
+
+# A disk passphrase shorter than this is refused: the volume can be attacked
+# offline, at the attacker's leisure.
+pub const MIN_PASSPHRASE_BYTES: i64 = 8
+const MAX_HOSTNAME_BYTES: i64 = 253
+const MAX_LABEL_BYTES: i64 = 63
+const ROOT: StrView = "root"
+const RECOVERY_KEY: StrView = "recovery"
+const RECOVERY_CONSOLE: StrView = "console"
+
+# One thing setup asks.
+pub enum Field
+    Hostname
+    User
+    Password
+    DiskPassphrase
+
+impl Field
+    # Its key in the answer file.
+    pub fn key(self: Field) -> StrView
+        match self
+            Hostname => "hostname"
+            User => "user"
+            Password => "password"
+            DiskPassphrase => "passphrase"
+
+    fn of_key(key: StrView) -> Option<Field>
+        let fields: [4]Field = [
+            Field.Hostname, Field.User, Field.Password, Field.DiskPassphrase,
+        ]
+        for field in fields
+            if key.eq(field.key())
+                return Some(field)
+        None
+
+    # Whether `text` may answer this.
+    pub fn check(self: Field, text: StrView) -> Result<(), Refusal>
+        if text.is_empty()
+            return Err(Refusal.Empty)
+        match self
+            Hostname => if is_hostname(text) then Ok(()) else Err(Refusal.BadHostname)
+            User =>
+                if check_name(text).is_err() or text.eq(ROOT)
+                    return Err(Refusal.BadUser)
+                Ok(())
+            Password => if is_typeable(text) then Ok(()) else Err(Refusal.NotTypeable)
+            DiskPassphrase =>
+                if not is_typeable(text)
+                    return Err(Refusal.NotTypeable)
+                if text.len < MIN_PASSPHRASE_BYTES then Err(Refusal.TooShort) else Ok(())
+
+# Why an answer is refused.
+pub enum Refusal
+    Empty
+    TooLong
+    TooShort            # a disk passphrase under MIN_PASSPHRASE_BYTES
+    BadHostname
+    BadUser
+    NotTypeable         # a byte the unlock prompt's keyboard can't type
+
+impl Refusal
+    # What to tell the person who typed it.
+    pub fn message(self: Refusal) -> StrView
+        match self
+            Empty => "this can't be empty"
+            TooLong => "that is too long"
+            TooShort => "use at least 8 characters"
+            BadHostname => "use letters, digits and - between dots"
+            BadUser => "use a-z, 0-9, _ and -, starting with a letter; not root"
+            NotTypeable => "use only characters on a US keyboard"
+
+# Every answer. `disk` stays empty for a setup that encrypts nothing.
+pub struct Answers
+    hostname: String
+    user: String
+    password: Passphrase
+    disk: Passphrase
+    show_recovery: bool         # print the recovery codes without asking anyone
+
+impl Answers
+    pub fn new() -> Answers
+        Answers {
+            hostname: String.new(), user: String.new(),
+            password: Passphrase.new(), disk: Passphrase.new(), show_recovery: false,
+        }
+
+    # Check `text` as the answer to `field` and take it, replacing the last.
+    pub fn take(self: @&Answers, field: Field, text: StrView) -> Result<(), Refusal>
+        field.check(text)?
+        match field
+            Hostname => self.hostname = string_from(text)
+            User => self.user = string_from(text)
+            Password => return refill(@&self.password, text)
+            DiskPassphrase => return refill(@&self.disk, text)
+        Ok(())
+
+    fn has(self: @Answers, field: Field) -> bool
+        match field
+            Hostname => self.hostname.len() > 0
+            User => self.user.len() > 0
+            Password => not self.password.is_empty()
+            DiskPassphrase => not self.disk.is_empty()
+
+fn refill(onto: @&Passphrase, text: StrView) -> Result<(), Refusal>
+    while onto.backspace()
+        pass
+    for b in text
+        match onto.push(b)
+            Ok(_) => pass
+            Err(_) => return Err(Refusal.TooLong)
+    Ok(())
+
+# Whether `text` is a host name of RFC 1123: labels of letters, digits and
+# inner hyphens between dots.
+pub fn is_hostname(text: StrView) -> bool
+    if text.is_empty() or text.len > MAX_HOSTNAME_BYTES
+        return false
+    var label: i64 = 0
+    var last: u8 = '.'
+    for b in text
+        if b == '.'
+            if label == 0 or last == '-'
+                return false
+            label = 0
+        else
+            if not ascii_is_alnum(b) and (b != '-' or label == 0)
+                return false
+            label += 1
+            if label > MAX_LABEL_BYTES
+                return false
+        last = b
+    label > 0 and last != '-'
+
+fn is_typeable(text: StrView) -> bool
+    for b in text
+        if b < ' ' or b > '~'
+            return false
+    true
+
+# Why an answer file is not used, by its 1-based line.
+pub enum AnswerError
+    NotAnAnswer(i64)            # no `=` on the line
+    UnknownKey(i64)
+    Repeated(i64)
+    BadRecovery(i64)            # a `recovery` other than `console`
+    Refused(i64, Field, Refusal)
+    Missing(Field)
+
+impl AnswerError
+    # One line for the console, without the answer itself.
+    pub fn describe(self: @AnswerError) -> String
+        var out: String = String.new()
+        match *self
+            NotAnAnswer(line) => format_into(@&out, "line {line} is not `key = value`")
+            UnknownKey(line) => format_into(@&out, "line {line}: no such key")
+            Repeated(line) => format_into(@&out, "line {line}: this key was given before")
+            BadRecovery(line) => format_into(@&out, "line {line}: recovery takes only `console`")
+            Refused(line, field, why) =>
+                format_into(@&out, "line {line}: {field.key()}: {why.message()}")
+            Missing(field) => format_into(@&out, "no {field.key()}")
+        out
+
+# Read the answer file `text` into `out`: every key at most once, and every
+# field but the disk's passphrase, which only an `encrypts` setup needs. On
+# an Err `out` holds what came before it.
+pub fn parse_answers(text: StrView, encrypts: bool, out: @&Answers) -> Result<(), AnswerError>
+    var number: i64 = 0
+    var rest: StrView = text
+    while rest.len > 0
+        number += 1
+        let ends: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(ends).trim()
+        rest = rest.skip(ends + 1)
+        if line.is_empty() or line.get(0) == '#'
+            continue
+        parse_line(line, number, out)?
+    let needed: [3]Field = [Field.Hostname, Field.User, Field.Password]
+    for field in needed
+        if not out.has(field)
+            return Err(AnswerError.Missing(field))
+    if encrypts and not out.has(Field.DiskPassphrase)
+        return Err(AnswerError.Missing(Field.DiskPassphrase))
+    Ok(())
+
+fn parse_line(line: StrView, number: i64, out: @&Answers) -> Result<(), AnswerError>
+    let split = match line.split_once('=')
+        Some(s) => s
+        None => return Err(AnswerError.NotAnAnswer(number))
+    let key: StrView = split.before.trim()
+    let value: StrView = split.after.trim()
+    if key.eq(RECOVERY_KEY)
+        if out.show_recovery
+            return Err(AnswerError.Repeated(number))
+        if not value.eq(RECOVERY_CONSOLE)
+            return Err(AnswerError.BadRecovery(number))
+        out.show_recovery = true
+        return Ok(())
+    let field: Field = match Field.of_key(key)
+        Some(f) => f
+        None => return Err(AnswerError.UnknownKey(number))
+    if out.has(field)
+        return Err(AnswerError.Repeated(number))
+    match out.take(field, value)
+        Ok(_) => Ok(())
+        Err(why) => Err(AnswerError.Refused(number, field, why))

@@ -97,6 +97,9 @@ import fs.route {
 }
 pub import fs.layout { OlderSubtree }
 import fs.layout { Layout, persist_layout }
+import fs.storage_setup {
+    SetupIoError, SetupRegion, setup_begin, setup_finish, setup_holds, setup_write_header
+}
 import fs.storage_claim { BlankRule, StorageClaim, Claimed, storage_claim, storage_claimed }
 import fs.block_key { BlockKey, block_key_take, block_key_wipe }
 import fs.crypt_block { CryptDevice, CryptError, SimdGuard }
@@ -124,11 +127,15 @@ impl SectorRead for VirtioSectors
         Ok(())
 
 # The mode of the volume on `storage`, read from its header regions: an
-# encrypted volume waits for its key, anything else mounts at boot. Plain
-# without a device.
-pub fn storage_mode(storage: *VirtioBlkDevice) -> StorageMode
+# encrypted volume waits for its key, anything else mounts at boot. A disk
+# first-boot setup left unfinished, and with `first_boot` a blank one, waits
+# for the setup program. Plain without a device.
+pub fn storage_mode(storage: *VirtioBlkDevice, first_boot: bool) -> StorageMode
     if storage == 0 as *VirtioBlkDevice
         return StorageMode.Plain
+    let disk: BlockDevice = block_device_of(storage)
+    if setup_holds(@disk, first_boot)
+        return StorageMode.Setup
     var sectors = VirtioSectors { dev: storage }
     detect_storage_mode(@&sectors)
 
@@ -173,6 +180,8 @@ var g_kfs_format: bool = false
 # The volume's StorageMode, and whether its key has arrived.
 var g_kfs_mode: StorageMode = StorageMode.Plain
 var g_kfs_key_ready: bool = false
+# Whether this boot's first-boot setup has made the disk blank for its key.
+var g_kfs_setup_begun: bool = false
 # Whether kfs_mount has run (or found no device): the image is attached once.
 var g_kfs_mounted: bool = false
 # The encrypted volume's crypt layer, allocated at its first mount and kept
@@ -283,7 +292,7 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
 # with it now. 0, or the mount's errno (kfs_mount), which the syscall returns
 # to the unlock client. A plain volume has nothing to wait for: 0.
 pub fn kfs_key_installed() -> i32
-    if g_kfs_mode != StorageMode.Encrypted
+    if g_kfs_mode == StorageMode.Plain
         return KFS_OK
     g_kfs_key_ready = true
     kfs_mount()
@@ -291,7 +300,46 @@ pub fn kfs_key_installed() -> i32
 # Whether the encrypted volume is mounted: its key may not be replaced
 # under it (BlockKeyInstall answers Busy).
 pub fn kfs_volume_live() -> bool
-    g_kfs_mode == StorageMode.Encrypted and g_kfs_mounted
+    g_kfs_mode != StorageMode.Plain and g_kfs_mounted
+
+# Write one header record of a disk held for first-boot setup. The setup's
+# first write marks the disk and makes it blank (fs/storage_setup.ritz
+# setup_begin). Perm for any other volume, and once this one is mounted.
+pub fn kfs_setup_write_header(region: SetupRegion, data: [u8]) -> Result<(), Errno>
+    let disk: BlockDevice = setup_disk()?
+    if g_kfs_mounted
+        return Err(Errno.Perm)
+    if not g_kfs_setup_begun
+        setup_step(setup_begin(@disk))?
+        g_kfs_setup_begun = true
+    setup_step(setup_write_header(@disk, region, data))
+
+# First-boot setup is complete: its marker goes, and the volume is an
+# encrypted one from here on. Perm for a disk not held for setup, Busy
+# before it is mounted.
+pub fn kfs_setup_finish() -> Result<(), Errno>
+    let disk: BlockDevice = setup_disk()?
+    if not g_kfs_mounted
+        return Err(Errno.Busy)
+    setup_step(setup_finish(@disk))?
+    g_kfs_mode = StorageMode.Encrypted
+    Ok(())
+
+# The storage disk while first-boot setup owns it; Perm otherwise.
+fn setup_disk() -> Result<BlockDevice, Errno>
+    if g_kfs_mode != StorageMode.Setup or g_kfs_storage == 0 as *VirtioBlkDevice
+        return Err(Errno.Perm)
+    Ok(block_device_of(g_kfs_storage))
+
+fn setup_step(done: Result<(), SetupIoError>) -> Result<(), Errno>
+    match done
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                BadLength(_) => Err(Errno.Inval)
+                TooSmall(_) => Err(Errno.NoDev)
+                Io(_) => Err(Errno.Io)
+                Flush => Err(Errno.Io)
 
 # Mount the storage volume: attach it (the cipher layer wraps the device at
 # the BlockDevice below), open its pool, bring it to the two-subtree layout
@@ -322,14 +370,14 @@ fn mount_attach() -> i32
         return Errno.Inval as i32
     if g_kfs_mounted
         return KFS_OK
-    if g_kfs_mode == StorageMode.Encrypted and not g_kfs_key_ready
+    if g_kfs_mode != StorageMode.Plain and not g_kfs_key_ready
         return Errno.Perm as i32
     if g_kfs_storage == 0 as *VirtioBlkDevice
         kfs_boot(0 as *VirtioBlkDevice)
         g_kfs_mounted = true
         return KFS_OK
     let raw: BlockDevice = block_device_of(g_kfs_storage)
-    let encrypted: bool = g_kfs_mode == StorageMode.Encrypted
+    let encrypted: bool = g_kfs_mode != StorageMode.Plain
     var blank: BlankRule = BlankRule.HeaderArea
     if encrypted
         g_kfs_dev = match encrypted_device(raw)
@@ -457,6 +505,7 @@ fn encrypted_refused(verdict: StorageClaim) -> Errno
     storage_volume_wipe()
     block_key_wipe()
     g_kfs_key_ready = false
+    g_kfs_setup_begun = false
     if verdict == StorageClaim.Foreign
         klog("kfs: the encrypted volume holds no pool under this key; still locked\n" as StrView)
         return Errno.Acces
@@ -498,6 +547,9 @@ pub fn kfs_mount_boot(draw: fn() -> Option<[16]u8>)
     g_kfs_draw_salt = Some(draw)
     if g_kfs_mode == StorageMode.Encrypted
         klog("  [..] Persistent storage (encrypted; waiting for the volume key)\n" as StrView)
+        return
+    if g_kfs_mode == StorageMode.Setup
+        klog("  [..] Persistent storage (held for first-boot setup)\n" as StrView)
         return
     if kfs_mount() != 0
         # No "[..] Persistent storage" line was printed, so do not overwrite

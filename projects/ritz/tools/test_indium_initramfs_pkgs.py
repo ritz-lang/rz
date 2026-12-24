@@ -321,16 +321,17 @@ def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
         PROJECTS / "ritz-lsp" / "src" / "diagnostics.ritz").read_text()
 
 
-def test_indium_declares_one_binary_and_each_moved_program_ships_from_its_owner(plan):
-    """Indium is a distribution: its package is init and nothing else. Each
+def test_indium_declares_init_and_setup_and_each_moved_program_ships_from_its_owner(plan):
+    """Indium is a distribution: its package is init and the first-boot setup init runs. Each
     mode is a boot word, not a second init; /bin/echo and /bin/ps come from
     coreutils alone, and the supervisor and its boot tests' checks from
     harland's svc package, at their old image paths."""
-    assert _harland_bins(INDIUM / "ritz.toml") == ["init"]
+    assert _harland_bins(INDIUM / "ritz.toml") == ["init", "indium-setup"]
     assert not (INDIUM / "user").exists()
     paths = plan.by_path()
     want = {
         "/bin/init": ("indium", "init"),
+        "/bin/indium-setup": ("indium", "indium-setup"),
         "/bin/echo": ("coreutils", "echo"),
         "/bin/ps": ("coreutils", "ps"),
         "/bin/svcd": ("harland/svc", "svcd"),
