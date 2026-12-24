@@ -8,7 +8,8 @@
 #       forked child, stdout in `out` and stderr in `err`, exit code = its
 #       return value.
 #   spawn_background(program) -> Result<Background, Errno>: `program` beside
-#       the test, killed with what it started when the Background drops.
+#       the test, killed with what it started when the Background drops or
+#       the test dies.
 #   sandbox_path(prefix, suffix) -> String: "<tmp>/ritz_<prefix>_<pid>_<suffix>",
 #       <tmp> = $TMPDIR if set and non-empty, else /tmp
 #   sandbox_path_under(dir, prefix, suffix) -> String: the same, under `dir`
@@ -33,6 +34,13 @@ import ritzlib.timedread { TimedRead, read_timeout }
 # kill(2)'s signal that only asks whether the process exists.
 const PROBE_SIGNAL: i32 = 0
 const FIFO_CLOSE_MS: i32 = 5000
+
+# What a background process starts to keep the write end of the fifo in "$0"
+# open for as long as it lives.
+const HOLD_FIFO: StrView = "sleep 60 > \"$0\" & wait"
+
+# The fifo the bodies that die with a server running share with their test.
+var orphaned_fifo: StrView
 
 # `sh -c <script>` with no env and no stdin.
 fn sh(script: StrView) -> Result<Captured, Errno>
@@ -315,37 +323,108 @@ fn test_background_is_killed_and_collected_on_drop() -> i32
 # background process that started the grandchild has dropped.
 [[test_helper]]
 fn fifo_of_dropped_grandchild(fifo: StrView) -> Fd
-    let running: Background = background_sh("sleep 60 > \"$0\" & wait", fifo)
+    let running: Background = background_sh(HOLD_FIFO, fifo)
     match fd_open(fifo, O_RDONLY, 0)
         Ok(fd) => fd
         Err(_) =>
             assert false, "the fifo opens"
             unreachable("a failed assert ends the test")
 
-[[test]]
-fn test_background_drop_kills_what_the_program_started() -> i32
-    let fifo: String = sandbox_path("background", "fifo")
-    let args: []StrView = [fifo.as_view()]
-    let made: Result<Captured, Errno> = exec_capture("/usr/bin/mkfifo", @args,
-                                                     span_empty<StrView>(), "")
-    match made
-        Ok(c) =>
-            assert c.status.success(), "mkfifo"
-        Err(_) =>
-            assert false, "spawn mkfifo"
-    var reader: Fd = fifo_of_dropped_grandchild(fifo.as_view())
-    defer reader.close()
-    let _removed: Result<i32, Errno> = unlink(fifo.as_view())
+# A new fifo at `path`.
+[[test_helper]]
+fn make_fifo(path: StrView)
+    let args: []StrView = [path]
+    let made: Captured = expect_exec("/usr/bin/mkfifo", @args, span_empty<StrView>(), "")
+    assert made.status.success(), "mkfifo"
+
+# `reader`, a fifo a background process held open, reaches EOF: every
+# process that could write to it is gone.
+[[test_helper]]
+fn expect_writers_gone(reader: @Fd)
     var buf: [1]u8 = [0]
-    match read_timeout(@reader, @buf, FIFO_CLOSE_MS)
+    match read_timeout(reader, @buf, FIFO_CLOSE_MS)
         Ok(got) =>
             match got
                 TimedRead.Read(n) =>
                     assert n == 0, "EOF: the grandchild held the only write end"
                 TimedRead.TimedOut =>
-                    assert false, "the grandchild outlived the drop"
+                    assert false, "the grandchild outlived its test"
         Err(_) =>
             assert false, "the fifo reads"
+
+[[test]]
+fn test_background_drop_kills_what_the_program_started() -> i32
+    let fifo: String = sandbox_path("background", "fifo")
+    make_fifo(fifo.as_view())
+    var reader: Fd = fifo_of_dropped_grandchild(fifo.as_view())
+    defer reader.close()
+    let _removed: Result<i32, Errno> = unlink(fifo.as_view())
+    expect_writers_gone(@reader)
+    0
+
+# Hold orphaned_fifo open from a grandchild, then fail an assert.
+[[test_helper]]
+fn body_fails_beside_a_server() -> i32
+    let running: Background = background_sh(HOLD_FIFO, orphaned_fifo)
+    assert fd_open(orphaned_fifo, O_RDONLY, 0).is_ok(), "the grandchild opened the fifo"
+    assert running.pid() == 0, "fails on purpose"
+    0
+
+# The same, killed as the runner kills a test past its deadline.
+[[test_helper]]
+fn body_killed_beside_a_server() -> i32
+    let running: Background = background_sh(HOLD_FIFO, orphaned_fifo)
+    assert fd_open(orphaned_fifo, O_RDONLY, 0).is_ok(), "the grandchild opened the fifo"
+    assert kill(process_id(), SIGKILL).is_ok(), "SIGKILL"
+    running.pid()
+
+# `body` dies of `signal` (0 for an exit) with `why` in its stderr, and no
+# process it started outlives it.
+[[test_helper]]
+fn expect_no_orphans(body: fn() -> i32, signal: i32, why: StrView)
+    let fifo: String = sandbox_path("orphaned", "fifo")
+    make_fifo(fifo.as_view())
+    orphaned_fifo = fifo.as_view()
+    # Non-blocking, so that it opens before there is a writer.
+    var reader: Fd = match fd_open(fifo.as_view(), O_RDONLY | O_NONBLOCK, 0)
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "the fifo opens"
+            unreachable("a failed assert ends the test")
+    defer reader.close()
+    let ran: Result<Captured, Errno> = capture(body)
+    let _removed: Result<i32, Errno> = unlink(fifo.as_view())
+    match ran
+        Ok(c) =>
+            assert not c.status.success(), "the body dies"
+            assert c.status.signal == signal, "of the signal expected"
+            assert buf_contains(c.err_output(), why.as_bytes()), "for the reason expected"
+        Err(_) =>
+            assert false, "fork"
+    expect_writers_gone(@reader)
+
+[[test]]
+fn test_background_is_killed_when_its_test_fails_an_assert() -> i32
+    expect_no_orphans(body_fails_beside_a_server, 0, "fails on purpose")
+    0
+
+[[test]]
+fn test_background_is_killed_when_its_test_is_killed() -> i32
+    expect_no_orphans(body_killed_beside_a_server, SIGKILL, "")
+    0
+
+# After a Background drops, or its program does not start, this process has
+# no child left, running or uncollected.
+[[test]]
+fn test_background_leaves_no_child_behind() -> i32
+    run_and_drop()
+    var missing: Command = Command.new("/nonexistent/server")
+    assert spawn_background(@&missing).is_err(), "nothing to run"
+    match try_wait_any()
+        Ok(_) =>
+            assert false, "a child is left"
+        Err(e) =>
+            assert e.code() == Errno.Child.code(), "no children"
     0
 
 [[test]]

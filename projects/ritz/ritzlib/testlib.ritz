@@ -12,7 +12,8 @@
 #                              (process.spawn_fn) and capture its stdout and
 #                              stderr, apart
 #   * spawn_background       — start a server beside the test, killed with
-#                              what it started when its owner drops
+#                              what it started when its owner drops or the
+#                              test dies
 #   * expect_exec            — exec_capture, for a run that must start
 #   * expect_read / expect_write / expect_fixture / expect_fixture_file
 #                            — file I/O that fails the calling test
@@ -308,14 +309,58 @@ pub fn expect_capture(body: fn() -> i32, out: Span<u8>, err: Span<u8>)
 # Background processes
 # ============================================================================
 
+# Reads a process group, then waits for stdin to close and kills the group.
+# Nothing to kill when stdin closes before a group arrives.
+const GUARD_SCRIPT: StrView = "read -r group && { read -r rest; kill -s KILL -- \"-$group\"; }"
+
+# A process that kills a process group when this one ends without dropping
+# it: a failed assert, a crash and a SIGKILL run no drops, but each closes
+# the only write end of the guard's stdin.
+struct GroupGuard
+    child: Child
+    lifeline: Fd                # the guard's stdin, held by this process alone
+
+impl Drop for GroupGuard
+    # The guard dies before the lifeline closes, so it kills nothing.
+    fn drop(self: @&GroupGuard)
+        self.child.stop()
+        self.lifeline.close_quiet()
+
+impl GroupGuard
+    # Kill the group `leader` leads when this process ends.
+    fn watch(self: @GroupGuard, leader: @Child) -> Result<(), Errno>
+        var line: String = string_new()
+        format_into(@&line, "{leader.pid()}\n")
+        self.lifeline.write_str(line.as_view())
+
+# Start a guard with no group to kill yet, its output on `null_device`. It
+# leads a group of its own, so a terminal's Ctrl-C leaves it to do its work.
+fn spawn_guard(null_device: @Fd) -> Result<GroupGuard, Errno>
+    var ends: Pipe = pipe()?
+    defer ends.read.close()
+    var shell: Command = Command.new("/bin/sh")
+    shell.arg("-c")
+    shell.arg(GUARD_SCRIPT)
+    shell.stdin_from(@ends.read)
+    shell.stdout_to(null_device)
+    shell.stderr_to(null_device)
+    shell.own_group()
+    match shell.spawn()
+        Ok(child) => Ok(GroupGuard { child: child, lifeline: ends.write })
+        Err(e) =>
+            ends.write.close_quiet()
+            Err(e)
+
 # A running program and whatever it started in its process group: killed,
-# and the program collected, when this drops.  It holds the process, not a
-# pid file, so a test may remove its sandbox first.  A failed assert exits
-# the test without a drop, and leaves the program running.
+# and the program collected, when this drops or when the test process ends
+# without dropping it (a failed assert, a crash, the runner's timeout).  It
+# holds the process, not a pid file, so a test may remove its sandbox first.
 pub struct Background
     child: Child
+    guard: GroupGuard
 
 impl Drop for Background
+    # The guard, a field, drops after this: it covers the group to the end.
     fn drop(self: @&Background)
         self.child.stop_group()
 
@@ -326,15 +371,20 @@ impl Background
 
 # Start `program` in a process group of its own, with /dev/null as its
 # stdin, stdout and stderr.  Err is Command.spawn's (NoEnt for a program
-# that is not there), or why /dev/null does not open.
+# that is not there), or why /dev/null, or the /bin/sh that guards the
+# group, does not start.
 pub fn spawn_background(program: @&Command) -> Result<Background, Errno>
     var null_device: Fd = fd_open("/dev/null", O_RDWR + O_CLOEXEC, 0)?
     defer null_device.close()
+    let guard: GroupGuard = spawn_guard(@null_device)?
     program.stdin_from(@null_device)
     program.stdout_to(@null_device)
     program.stderr_to(@null_device)
     program.own_group()
-    Ok(Background { child: program.spawn()? })
+    let child: Child = program.spawn()?
+    let running: Background = Background { child: child, guard: guard }
+    running.guard.watch(@running.child)?
+    Ok(running)
 
 # Read `a` into `a_into` and `b` into `b_into` until both are at EOF,
 # reading whichever poll says is ready.  The Fds are borrowed: their owner

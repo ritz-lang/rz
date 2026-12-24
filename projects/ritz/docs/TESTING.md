@@ -181,8 +181,9 @@ A server a test talks to runs beside it: `spawn_background(program: @&Command)
 group of its own with its three streams on `/dev/null`, and dropping the
 `Background` kills the group. Hold the `Background` in the fixture, never a
 pid file in the sandbox: the sandbox is often gone before the fixture drops.
-A failed `assert` exits without drops (gotcha 3), so a failing test leaves
-its server running.
+A test that ends without drops (a failed `assert`, gotcha 3; a crash; the
+runner's timeout) still stops its server: a guard process kills the group when
+the test process is gone.
 
 Scratch files go under `sandbox_path(prefix, suffix) -> String`
 (`<tmp>/ritz_<prefix>_<pid>_<suffix>`, where `<tmp>` is `$TMPDIR` when it
