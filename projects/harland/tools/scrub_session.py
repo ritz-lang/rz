@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """One boot of tools/test_scrub_boot.sh: /var's scrub, and damage by path.
 
-    scrub_session.py PHASE LOG TIMEOUT -- QEMU_ARGV...
+    scrub_session.py PHASE LOG TIMEOUT [DISK BYTE...] -- QEMU_ARGV...
+
+DISK is the storage disk's raw file, and each BYTE an offset in it that
+`memory` and `unloaded` invert while the guest runs.
 
 PHASE is one of
 
@@ -10,11 +13,19 @@ PHASE is one of
   repair     every file reads as it was written; the first scrub pass that
              ends reports two repaired copies and no damage in
              /sys/storage; /sys/storage/damage is empty.
+  memory     KEPT is read, then both copies of its inode's node are flipped:
+             the scrub mends both, so one from memory, and loses nothing.
   damage     reading LOST fails with an I/O error and prints none of it;
              /sys/storage/damage names it; the other files still read and
              a new one can be written.
   readonly   /sys/storage/state is `read-only`; files read; a write is
              refused and the shell carries on.
+  fill       `write` with MANY_FILES small files: more tree nodes than the
+             kernel keeps loaded in a small guest.
+  unloaded   both copies of the node of UNREAD's inode, which nothing read
+             since the mount, are flipped: the scrub counts both lost,
+             /sys/storage/damage names UNREAD, reading it fails, and a file
+             of another node still reads.
 
 Each ends with `exit`: rzsh, init and the power-off in order, and QEMU exits
 by itself with status 0. It listens on a unix socket, starts QEMU with COM1
@@ -38,13 +49,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines  # noqa: E402
 
 SMALL_FILES = 200
+MANY_FILES = 2000
 # Each file and the program it is a copy of.
 FILES = {"/var/kept": "/bin/cat", "/var/lost": "/bin/ls"}
 LOST = "/var/lost"
 KEPT = "/var/kept"
-LOST_LINE = f"0 {LOST}"
-# How often /sys/storage is read while a scrub pass runs: each read is also
-# a syscall the pass may step from.
+# One of the small files, early in the tree: the kernel sheds from its start.
+UNREAD = "/var/zil/f20"
+# How often /sys/storage is read while a scrub pass runs.
 POLL_S = 0.5
 
 
@@ -53,6 +65,7 @@ KERNEL_LINE = re.compile(r"^\[\s*\d+\.\d+\] ")
 
 
 Phase = Callable[[Console, float], None]
+Flip = Callable[[], None]
 Session = Callable[[Console, subprocess.Popen, float], None]
 
 
@@ -98,23 +111,60 @@ def _reads_as_written(con: Console, path: str, timeout: float) -> None:
     _want(f"{path} reads as it was written", want == got, got)
 
 
-def write(con: Console, timeout: float) -> None:
-    out = _run(con, f"/test/zil_stress run 0 {SMALL_FILES}", timeout)
-    _want(f"{SMALL_FILES} small files are written", any("zil done" in ln for ln in out), out[-3:])
+def _damage_line(path: str) -> str:
+    """`path`'s line of /sys/storage/damage, damaged from its first byte."""
+    return f"0 {path}"
+
+
+def _read_fails(con: Console, path: str, timeout: float) -> None:
+    got = _run(con, f"cat {path}", timeout)
+    _want(f"reading {path} is an I/O error and prints none of it",
+          got == [f"cat: {path}: Input/output error"], got[:5])
+
+
+def _write_files(con: Console, timeout: float, small_files: int) -> None:
+    out = _run(con, f"/test/zil_stress run 0 {small_files}", timeout)
+    _want(f"{small_files} small files are written", any("zil done" in ln for ln in out), out[-3:])
     for path, source in FILES.items():
         _run(con, f"cp {source} {path}", timeout)
         _reads_as_written(con, path, timeout)
 
 
-def first_pass(con: Console, timeout: float) -> dict[str, int]:
-    """What /sys/storage counts once the first scrub pass has ended."""
+def write(con: Console, timeout: float) -> None:
+    _write_files(con, timeout, SMALL_FILES)
+
+
+def fill(con: Console, timeout: float) -> None:
+    _write_files(con, timeout, MANY_FILES)
+
+
+def _next_pass(con: Console, ended: int, timeout: float) -> dict[str, int]:
+    """What /sys/storage counts once more than `ended` scrub passes have ended."""
     deadline = time.monotonic() + timeout
-    while _storage(con, "scrub_passes", timeout) == 0:
+    while _storage(con, "scrub_passes", timeout) <= ended:
         if time.monotonic() > deadline:
             raise Check(f"a scrub pass ends within {timeout:.0f}s")
         time.sleep(POLL_S)
     return {n: _storage(con, f"scrub_{n}", timeout)
             for n in ("passes", "txg", "blocks", "repaired", "damaged", "lost")}
+
+
+def first_pass(con: Console, timeout: float) -> dict[str, int]:
+    """What /sys/storage counts once the first scrub pass has ended."""
+    return _next_pass(con, 0, timeout)
+
+
+def _passes_over(con: Console, flip: Flip, enough: Callable[[list[dict[str, int]]], bool],
+                 timeout: float) -> list[dict[str, int]]:
+    """`flip`, then the scrub passes that end after it until they are `enough`:
+    two at most, as the first may be past a flipped byte already: a pass goes
+    on where the boot before left it."""
+    ended = _storage(con, "scrub_passes", timeout)
+    flip()
+    seen = [_next_pass(con, ended, timeout)]
+    if not enough(seen):
+        seen.append(_next_pass(con, seen[0]["passes"], timeout))
+    return seen
 
 
 def repair(con: Console, timeout: float) -> None:
@@ -132,12 +182,37 @@ def repair(con: Console, timeout: float) -> None:
         _reads_as_written(con, path, timeout)
 
 
-def damage(con: Console, timeout: float) -> None:
-    got = _run(con, f"cat {LOST}", timeout)
-    _want(f"reading {LOST} is an I/O error and prints none of it",
-          got == [f"cat: {LOST}: Input/output error"], got[:5])
+def memory(con: Console, flip: Flip, timeout: float) -> None:
+    _reads_as_written(con, KEPT, timeout)
+
+    def repaired(seen: list[dict[str, int]]) -> int:
+        return sum(p["repaired"] for p in seen)
+
+    # Two repairs also show that the guest reads what the host wrote.
+    seen = _passes_over(con, flip, lambda s: repaired(s) == 2, timeout)
+    _want("the scrub mended both copies of a node neither of which was good",
+          repaired(seen) == 2, seen)
+    _want("it found nothing damaged or lost",
+          all(p["damaged"] == 0 and p["lost"] == 0 for p in seen), seen)
     got = _run(con, "cat /sys/storage/damage", timeout)
-    _want("/sys/storage/damage names the damaged file", got == [LOST_LINE], got)
+    _want("/sys/storage/damage is empty", got == [], got)
+    _reads_as_written(con, KEPT, timeout)
+
+
+def unloaded(con: Console, flip: Flip, timeout: float) -> None:
+    seen = _passes_over(con, flip, lambda s: s[-1]["lost"] == 2, timeout)
+    _want("the scrub counts both copies of a node not in memory lost",
+          seen[-1]["lost"] == 2 and all(p["repaired"] == 0 for p in seen), seen)
+    got = _run(con, "cat /sys/storage/damage", timeout)
+    _want(f"/sys/storage/damage names {UNREAD}", _damage_line(UNREAD) in got, got)
+    _read_fails(con, UNREAD, timeout)
+    _reads_as_written(con, KEPT, timeout)
+
+
+def damage(con: Console, timeout: float) -> None:
+    _read_fails(con, LOST, timeout)
+    got = _run(con, "cat /sys/storage/damage", timeout)
+    _want("/sys/storage/damage names the damaged file", got == [_damage_line(LOST)], got)
     _reads_as_written(con, KEPT, timeout)
     _run(con, "echo still here > /var/after", timeout)
     got = _run(con, "cat /var/after", timeout)
@@ -154,7 +229,19 @@ def readonly(con: Console, timeout: float) -> None:
     _want("and changes nothing", "kept" in got and "refused" not in got, got)
 
 
-PHASES = {"write": write, "repair": repair, "damage": damage, "readonly": readonly}
+PHASES = {"write": write, "repair": repair, "damage": damage, "readonly": readonly, "fill": fill}
+# The phases that damage the disk while the guest runs.
+LIVE_PHASES = {"memory": memory, "unloaded": unloaded}
+
+
+def flip_bytes(disk: str, places: list[int]) -> None:
+    """Invert the byte at each of `places` of the raw file `disk`."""
+    with open(disk, "r+b") as f:
+        for at in places:
+            f.seek(at)
+            byte = f.read(1)[0]
+            f.seek(at)
+            f.write(bytes([byte ^ 0xFF]))
 
 
 def power_off(con: Console, proc: subprocess.Popen, timeout: float) -> None:
@@ -169,11 +256,21 @@ def power_off(con: Console, proc: subprocess.Popen, timeout: float) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[3] != "--" or argv[0] not in PHASES:
-        print("usage: scrub_session.py write|repair|damage|readonly LOG TIMEOUT -- QEMU_ARGV...",
+    split = argv.index("--") if "--" in argv else 0
+    name, live = argv[0] if argv else "", argv[3:split]
+    if name in PHASES and split == 3:
+        phase = PHASES[name]
+    elif name in LIVE_PHASES and len(live) >= 2:
+        disk, places = live[0], [int(at) for at in live[1:]]
+
+        def phase(con: Console, timeout: float) -> None:
+            LIVE_PHASES[name](con, lambda: flip_bytes(disk, places), timeout)
+    else:
+        print(f"usage: scrub_session.py {'|'.join(PHASES)} LOG TIMEOUT -- QEMU_ARGV...\n"
+              f"       scrub_session.py {'|'.join(LIVE_PHASES)} LOG TIMEOUT DISK BYTE... -- QEMU_ARGV...",
               file=sys.stderr)
         return 2
-    return drive(argv[1], float(argv[2]), argv[4:], orderly(PHASES[argv[0]]))
+    return drive(argv[1], float(argv[2]), argv[split + 1:], orderly(phase))
 
 
 def orderly(phase: Phase) -> Session:

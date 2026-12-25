@@ -1,13 +1,15 @@
 #!/bin/bash
 # /var's background scrub on a real boot: a flipped byte in one copy of a
-# block is repaired, one in every copy is reported by path, and a pool whose
+# block is repaired, one in every copy is reported by path, a tree node bad in
+# every copy is rewritten from memory or its files named, and a pool whose
 # newest state is damaged is served read-only and says so.
 #
 # /var is a Goliath 2 pool on the second virtio-blk disk, 36 MiB: the size
 # whose one chunk keeps two copies of everything, file data too. The host
-# damages the disk between boots with `goliath2 locate`, which names each
-# copy of a file's inode node and records by its byte on the disk; `goliath2
-# check` then says whether the pool is clean. The image is the Indium shell
+# damages the disk where `goliath2 locate` names each copy of a file's inode
+# node and records by its byte: between boots, or for a node bad in every
+# copy, which a mount would refuse, while the guest runs. `goliath2 check`
+# then says whether the pool is clean. The image is the Indium shell
 # image (`-- mode=shell`, rzsh on COM1), and tools/scrub_session.py plays
 # each boot:
 #
@@ -17,18 +19,32 @@
 #              `scrub-pass=SCRUB_S` makes it run now. The files read as
 #              written, /sys/storage counts two repairs, and the pool checks
 #              clean after the shutdown.
+#   memory     both copies of the inode node of a file that was read are
+#              flipped under the running guest: the scrub mends both, the
+#              first of them from memory, and the pool checks clean after the
+#              shutdown.
 #   damage     both copies of a record are flipped: the read is EIO, the log
 #              and /sys/storage/damage name the file, the rest carries on,
 #              and `goliath2 damage` on the host names it too.
 #   readonly   both copies of a node of the newest state are flipped: the
 #              boot mounts the state before it, read-only.
 #
+# Two more boots, of a disk of their own, need a node that is not in memory.
+# The mount reads every node, so the tree is made larger than the 256 nodes a
+# guest of UNLOADED_MEM keeps, and the kernel sheds the first of them:
+#
+#   fill       2000 small files are written.
+#   unloaded   both copies of the inode node of a file nothing read are
+#              flipped under the running guest: the scrub counts them lost,
+#              the log and /sys/storage/damage name the file, and a file of
+#              another node reads.
+#
 # Usage: tools/test_scrub_boot.sh
 #        SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds to wait for each prompt (default 300; TCG: x4)
 #        ACCEL=kvm|tcg   the accelerator (default: KVM where it works; tools/accel.sh)
 #        KEEP_WORK=DIR   write the serial transcripts (<boot>.log) and the
-#                        storage disk into DIR
+#                        36 MiB storage disk into DIR
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 = pass; 1 = a check failed or a build failed; 3 = a required tool
@@ -41,6 +57,10 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 STORAGE_SIZE=36M
+# Large enough for 256 MiB chunks, so the one that keeps two copies of each
+# node has room for all of them. The file is sparse.
+UNLOADED_SIZE=1100M
+UNLOADED_MEM=256M
 # Long enough for the files to be read before the first step, and for the
 # first pass's counts to be read before a second ends.
 SCRUB_S=20
@@ -84,9 +104,14 @@ if [ -n "${KEEP_WORK:-}" ]; then
     mkdir -p "$KEEP_WORK"
     LOGS="$KEEP_WORK"
 fi
-DISK="$LOGS/storage.raw"
-rm -f "$DISK"
-qemu-img create -q -f raw "$DISK" "$STORAGE_SIZE" || { echo "FAIL: qemu-img create failed"; exit 1; }
+
+# new_disk FILE SIZE: a blank storage disk, the one the functions below use.
+new_disk() {
+    DISK="$1"
+    rm -f "$DISK"
+    qemu-img create -q -f raw "$DISK" "$2" || { echo "FAIL: qemu-img create failed"; exit 1; }
+}
+
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
@@ -104,11 +129,13 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then VARS_SRC="$p"; break; fi
 done
 
-# boot PHASE WORDS MOUNTED: one boot of the disk with kernel words WORDS, on
-# which scrub_session.py plays PHASE. The boot's "Persistent storage" line
-# must match MOUNTED.
+# boot PHASE WORDS MOUNTED [BYTE...]: one boot of the disk with kernel words
+# WORDS and MEM (default 2G) of memory, on which scrub_session.py plays PHASE,
+# flipping each BYTE of the disk while the guest runs. The boot's "Persistent
+# storage" line must match MOUNTED.
 boot() {
-    local name="$1" log="$LOGS/$1.log" vars=() brc
+    local name="$1" log="$LOGS/$1.log" vars=() live=() brc
+    [ $# -gt 3 ] && live=("$DISK" "${@:4}")
     esp "$2"
     if [ -n "$VARS_SRC" ]; then
         cp "$VARS_SRC" "$WORK/vars-$name.fd"
@@ -116,8 +143,8 @@ boot() {
     fi
     # A fresh overlay of the initramfs per boot; the storage disk is shared.
     qemu-img create -q -f qcow2 -F qcow2 -b "$WORK/initramfs.qcow2" "$WORK/initramfs-$name.qcow2"
-    python3 "$SCRIPT_DIR/scrub_session.py" "$name" "$log" "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
+    python3 "$SCRIPT_DIR/scrub_session.py" "$name" "$log" "$TIMEOUT" "${live[@]}" -- \
+        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "${MEM:-2G}" \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \
@@ -166,25 +193,45 @@ check() {
     echo "PASS ($1): goliath2 check finds the storage disk $got"
 }
 
-# flip PATH BLOCK COPY: invert a byte of copy COPY of BLOCK (`inode`, or
+# place PATH BLOCK COPY: sets AT to a byte of copy COPY of BLOCK (`inode`, or
 # `record N`) of the file PATH, past any header the block starts with.
 FLIP_AT=40
+place() {
+    AT="$("$GOLIATH2" locate "$DISK" "$1" | sed -n "s/^$2 copy $3 device 0 byte //p")"
+    [ -n "$AT" ] || { echo "FAIL: goliath2 locate names no copy $3 of the $2 of $1"; exit 1; }
+    AT=$((AT + FLIP_AT))
+}
+
+# flip PATH BLOCK COPY: invert that byte.
 flip() {
-    local at
-    at="$("$GOLIATH2" locate "$DISK" "$1" | sed -n "s/^$2 copy $3 device 0 byte //p")"
-    [ -n "$at" ] || { echo "FAIL: goliath2 locate names no copy $3 of the $2 of $1"; exit 1; }
-    python3 - "$DISK" $((at + FLIP_AT)) <<'PY' || { echo "FAIL: could not flip a byte"; exit 1; }
-import sys
-with open(sys.argv[1], "r+b") as disk:
-    disk.seek(int(sys.argv[2]))
-    byte = disk.read(1)[0]
-    disk.seek(-1, 1)
-    disk.write(bytes([byte ^ 0xFF]))
-PY
-    echo "      flipped a byte of copy $3 of the $2 of $1, at $((at + FLIP_AT))"
+    place "$@"
+    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import scrub_session
+scrub_session.flip_bytes(sys.argv[2], [int(sys.argv[3])])' "$SCRIPT_DIR" "$DISK" "$AT" \
+        || { echo "FAIL: could not flip a byte"; exit 1; }
+    echo "      flipped a byte of copy $3 of the $2 of $1, at $AT"
+}
+
+# boot_flipping PHASE PATH: boot PHASE, which flips a byte of both copies of
+# the inode node of PATH.
+boot_flipping() {
+    local first
+    place "$2" inode 0
+    first=$AT
+    place "$2" inode 1
+    boot "$1" "scrub-pass=$SCRUB_S" '^\[OK\]' "$first" "$AT"
+}
+
+# logged PHASE TEXT: the kernel's log of PHASE's boot has TEXT.
+logged() {
+    if ! grep -aqF "$2" "$LOGS/$1.log"; then
+        echo "FAIL ($1): the kernel's log does not say: $2"
+        exit 1
+    fi
+    echo "PASS ($1): the kernel's log says: $2"
 }
 
 started=$SECONDS
+new_disk "$LOGS/storage.raw" "$STORAGE_SIZE"
 boot write "" '^\[OK\]'
 check write clean
 
@@ -194,14 +241,13 @@ check "before repair" damaged
 boot repair "scrub-pass=$SCRUB_S" '^\[OK\]'
 check repair clean
 
+boot_flipping memory /var/kept
+check memory clean
+
 flip /var/lost "record 0" 0
 flip /var/lost "record 0" 1
 boot damage "" '^\[OK\]'
-if ! grep -aqF "kfs: damaged: /var/lost at byte 0" "$LOGS/damage.log"; then
-    echo "FAIL (damage): the kernel's log does not name /var/lost"
-    exit 1
-fi
-echo "PASS (damage): the kernel's log names /var/lost"
+logged damage "kfs: damaged: /var/lost at byte 0"
 if ! "$GOLIATH2" damage "$DISK" 2>&1 | grep -qE '/var/lost'; then
     echo "FAIL (damage): goliath2 damage does not name /var/lost"
     exit 1
@@ -214,4 +260,9 @@ flip /var/boots inode 0
 flip /var/boots inode 1
 boot readonly "" '^\[!!\] Persistent storage \(read-only'
 
-echo "PASS: the scrub repairs /var, damage is named by path ($((SECONDS - started)) s)"
+new_disk "$WORK/unloaded.raw" "$UNLOADED_SIZE"
+boot fill "" '^\[OK\]'
+MEM="$UNLOADED_MEM" boot_flipping unloaded /var/zil/f20
+logged unloaded "kfs: damaged: /var/zil/f20: no copy of a block it needs is good"
+
+echo "PASS: the scrub repairs /var, from memory too, and damage is named by path ($((SECONDS - started)) s)"

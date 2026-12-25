@@ -216,7 +216,10 @@ reboots.
   left alone. `goliath2 rollback` on the host makes it writable again.
 
 [`tools/test_scrub_boot.sh`](../tools/test_scrub_boot.sh) damages a disk
-between boots and checks each of these.
+between boots and under the running guest, and checks the repairs, the damage
+list and the read-only mount, all outside a home. The mount reads every node,
+so to have one that is not in memory it boots a guest of 256 MiB, which keeps
+256 nodes, on a larger tree.
 
 ### 8. A home is a dataset
 
