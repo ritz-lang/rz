@@ -277,8 +277,9 @@ def search_entry_key(real: str, entries) -> Optional[str]:
     package and checkout (ritz0 symbol_file_key, ritz1 diag_symbol_file_key:
     the same rule), so ritzlib installed at the Harland image's `/share` and
     at the host's `<image root>/share` names its private fns and its
-    `DIFile` alike (AGAST #5803).  Not a store identity: such a file keeps
-    its absolute path in the store's key (build_pipeline._cas_key).
+    `DIFile` alike (AGAST #5803).  Not a store identity: such a file's
+    absolute path and this key join the store's key
+    (build_pipeline._path_bound_modules).
     """
     best = None
     for entry in entries:

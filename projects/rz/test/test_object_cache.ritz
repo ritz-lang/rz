@@ -2,7 +2,7 @@
 
 import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, unlink, write_file }
 import ritzlib.span { span_empty }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.time { duration_ms }
@@ -31,10 +31,15 @@ fn put(dir: StrView, name: StrView, text: StrView) -> String
 
 # A cache in `root/cas` for compiler fingerprint `fp`.
 fn cache_at(root: StrView, fp: StrView) -> ObjectCache
+    cache_searching(root, fp, "")
+
+# cache_at, its compiler searching `search_path` for imports.
+fn cache_searching(root: StrView, fp: StrView, search_path: StrView) -> ObjectCache
     let store_root: String = path_join(root, "cas")
     let flags: [2]StrView = ["-c", "-O2"]
     ObjectCache.new(ArtifactStore.with_root(store_root.as_view()), "ritz1", fp,
-                    "Linux/x86_64/clang version 18", "clang:clang version 18", @flags)
+                    "Linux/x86_64/clang version 18", "clang:clang version 18", @flags,
+                    search_path)
 
 # The key of `src` importing `dep`. Fails the calling test when it can't.
 [[test_helper]]
@@ -120,6 +125,47 @@ fn test_object_cache_key_misses_a_changed_compiler() -> i32
     assert not a.eq(b.as_view()), "another fingerprint misses"
     0
 
+# The key of `f`'s module when the compiler searches `first`, then `second`.
+[[test_helper]]
+fn key_searching(f: @Fixture, first: StrView, second: StrView) -> String
+    var search_path: String = string_new()
+    format_into(@&search_path, "{first}:{second}")
+    let cache: ObjectCache = cache_searching(f.root.as_view(), "fp-a", search_path.as_view())
+    key_of(@cache, f.src.as_view(), f.dep.as_view())
+
+# A file outside every checkout spells its private symbols by its path below
+# the longest search entry that holds it: search paths that spell them
+# differently never share an object, and those that agree do.
+[[test]]
+fn test_object_cache_key_names_a_file_as_its_symbols_do() -> i32
+    let f: Fixture = fixture("search")
+    defer drop_tree(f.root.as_view())
+    let root: StrView = f.root.as_view()
+    let lib: String = path_join(root, "lib")
+    let below_root: String = key_searching(@f, root, "")
+    let below_lib: String = key_searching(@f, root, lib.as_view())
+    assert not below_root.eq(below_lib.as_view()), "lib/main.ritz is not main.ritz"
+    let swapped: String = key_searching(@f, lib.as_view(), root)
+    assert swapped.eq(below_lib.as_view()), "the longest entry, in any order"
+    let elsewhere: String = key_searching(@f, "/nowhere", root)
+    assert elsewhere.eq(below_root.as_view()), "an entry that holds no file"
+    assert not key_searching(@f, "", "/").eq(below_root.as_view()), "`/` names no install"
+    0
+
+# Two installs of one module, each on its build's search path, are one object.
+[[test]]
+fn test_object_cache_key_is_shared_by_two_installs() -> i32
+    let here: Fixture = fixture("install_a")
+    defer drop_tree(here.root.as_view())
+    let there: Fixture = fixture("install_b")
+    defer drop_tree(there.root.as_view())
+    let a: String = key_searching(@here, here.root.as_view(), "")
+    let b: String = key_searching(@there, there.root.as_view(), "")
+    let bare: String = key_searching(@there, "", "")
+    assert a.eq(b.as_view()), "one name below each search entry"
+    assert not bare.eq(b.as_view()), "off the search path it is its own path"
+    0
+
 # A miss fetches nothing; an inserted object is fetched byte for byte, and
 # its material is recorded beside it.
 [[test]]
@@ -175,7 +221,7 @@ fn test_object_cache_material_with_reads_a_shared_import_once() -> i32
         Err(_) =>
             assert false, "the module is keyed alone"
             string_from("")
-    var digests: SourceDigests = SourceDigests.new()
+    var digests: SourceDigests = cache.digests()
     let plain: [0]StrView = []
     let main: String = material_through(@cache, f.src.as_view(), f.dep.as_view(), @plain,
                                         @&digests)
@@ -198,7 +244,7 @@ fn test_object_cache_material_names_the_compile_flags() -> i32
     let f: Fixture = fixture("flags")
     defer drop_tree(f.root.as_view())
     let cache: ObjectCache = cache_at(f.root.as_view(), "fp-a")
-    var digests: SourceDigests = SourceDigests.new()
+    var digests: SourceDigests = cache.digests()
     let table: [1]StrView = ["--test-table"]
     let plain: String = material_through(@cache, f.src.as_view(), f.dep.as_view(),
                                          span_empty<StrView>(), @&digests)

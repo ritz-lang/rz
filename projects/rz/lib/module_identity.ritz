@@ -1,8 +1,11 @@
 # lib/module_identity.ritz - the name a source file has in a cache key,
 # whichever checkout it is read from.
 
-import ritzlib.fs { cwd, path_basename, path_dirname, path_exists, path_join, read_file }
+import ritzlib.fs { cwd, path_basename, path_dirname, path_exists, path_join, read_file,
+                    real_path }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
@@ -126,24 +129,80 @@ pub fn home_of(dir: StrView) -> Home
             return Home.Nowhere
         at = parent
 
-# `abs`'s path below `root` when it is there, else `ext/<basename>`.
-fn identity_below(root: StrView, abs: StrView) -> String
-    if root.len > 0
-        match relative_under(root, abs)
-            Some(rel) => return string_from(rel)
-            None => pass
-    var ext: String = string_new()
-    ext.push_str("ext/")
-    ext.push_str(path_basename(abs))
-    ext
+# `abs`'s path below `root`; None when it is not there, or `root` is empty.
+fn owned_below(root: StrView, abs: StrView) -> Option<String>
+    if root.is_empty()
+        return None
+    let rel: StrView = relative_under(root, abs)?
+    Some(string_from(rel))
+
+# Before a symbol_identity that no package or workspace gives: no path below
+# one starts with it.
+const UNANCHORED: StrView = "ext:"
 
 impl Home
-    # The identity of the absolute path `abs`, a file whose home this is.
+    # The identity of the absolute path `abs`, a file whose home this is:
+    # `ext/<basename>` when nothing names it.
     pub fn identity(self: @Home, abs: StrView, repo_root: Option<StrView>) -> String
+        match self.anchored(abs, repo_root)
+            Some(name) => return name
+            None => pass
+        var ext: String = string_from("ext/")
+        ext.push_str(path_basename(abs))
+        ext
+
+    # What ritz1 and ritz0 hash into the symbols of the private functions and
+    # types of `real`, a file whose home this is, its links resolved (ritz1's
+    # diag_symbol_file_key, cas.py's file_anchor and search_entry_key): its
+    # identity in a package or a workspace, else its path below the longest
+    # of `roots` that holds it, else the path itself. Two search paths can
+    # name one source differently, and an object built with one does not link
+    # with the importers built with the other.
+    pub fn symbol_identity(self: @Home, real: StrView, roots: @Vec<String>) -> String
+        match self.anchored(real, None)
+            Some(name) => return name
+            None => pass
+        var below: StrView = real
+        for i in 0..roots.len
+            match relative_under(roots[i].as_view(), real)
+                Some(rel) =>
+                    if not rel.is_empty() and rel.len < below.len
+                        below = rel
+                None => pass
+        var out: String = string_from(UNANCHORED)
+        out.push_str(below)
+        out
+
+    # `abs` as its package names it, or its path below `repo_root` (None: its
+    # workspace). None when neither holds it.
+    fn anchored(self: @Home, abs: StrView, repo_root: Option<StrView>) -> Option<String>
         match self
-            Package(name, dir) => package_identity(name.as_view(), dir.as_view(), abs)
-            Workspace(dir) => identity_below(repo_root.unwrap_or(dir.as_view()), abs)
-            Nowhere => identity_below(repo_root.unwrap_or(""), abs)
+            Package(name, dir) =>
+                Some(package_identity(name.as_view(), dir.as_view(), abs))
+            Workspace(dir) => owned_below(repo_root.unwrap_or(dir.as_view()), abs)
+            Nowhere => owned_below(repo_root.unwrap_or(""), abs)
+
+# `path` with its links resolved, or only made absolute when a name in it
+# does not exist.
+pub fn resolved(path: StrView) -> String
+    match real_path(path)
+        Ok(real) => real
+        Err(_) => path_absolute(path).unwrap_or(string_from(path))
+
+# Each entry of the ':'-separated `search_path`, resolved. An empty entry
+# and `/` hold no module.
+pub fn search_roots(search_path: StrView) -> Vec<String>
+    var roots: Vec<String> = vec_new<String>()
+    var entries = search_path.split(':')
+    loop
+        let entry: StrView = match entries.next()
+            Some(piece) => piece
+            None => return roots
+        if entry.is_empty()
+            continue
+        let root: String = resolved(entry)
+        if not root.eq("/")
+            roots.push(root)
 
 # A module's worktree-independent identity, as cas.py's `module_identity`.
 #

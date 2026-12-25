@@ -3,9 +3,11 @@
 # A module's object is stored under the sha256 of what compiled it: the
 # compiler's fingerprint, the target, the object flags and producer, the
 # module's identity and source digest, and the (identity, source digest) of
-# every module in its import closure (lib.cache_key). The store is
-# lib.cache's: one per machine, shared by every package, worktree and
-# worker, so a ritzlib module compiles once for all of them.
+# every module in its import closure (lib.cache_key). An identity is what the
+# compiler hashes into the file's private symbols, so two builds share an
+# object only when they spell its symbols alike. The store is lib.cache's:
+# one per machine, shared by every package, worktree and worker, so a ritzlib
+# module compiles once for all that name it alike.
 #
 # The material differs from rz0's (`emit` names this producer and the imports
 # are digested by source, never by interface), so an entry here and one of
@@ -15,7 +17,6 @@
 import ritzlib.fs { read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.path { path_absolute }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { span_empty }
@@ -30,8 +31,6 @@ import lib.file_lock { FileLock }
 const EMIT: StrView = "rz-native-object"
 # The store extension of a module object.
 const OBJECT_EXT: StrView = "o"
-# The identity prefix of a module outside the workspace and every package.
-const EXTERNAL_PREFIX: StrView = "ext/"
 
 # Where one build's module objects are kept, and what every key of the build
 # shares.
@@ -42,6 +41,7 @@ pub struct ObjectCache
     target: String          # lib.cache_key.target_id: platform, machine, clang
     producer: String        # the object producer: "clang", or rllvm's identity
     flags: Vec<String>      # the object flags, then the compiler's target arguments
+    search_path: String     # the compiler's import search path, ':'-separated
 
 # A module's store key, and the material it is the sha256 of.
 pub struct Keyed
@@ -55,9 +55,11 @@ impl Keyed
 
 impl ObjectCache
     # A cache in `store` for objects compiled by `compiler_name` (fingerprint
-    # `compiler_fp`) for `target`, through `producer` with `flags`.
+    # `compiler_fp`) for `target`, through `producer` with `flags`, its
+    # imports searched for on `search_path`: every `-I` and RITZ_PATH entry.
     pub fn new(store: ArtifactStore, compiler_name: StrView, compiler_fp: StrView,
-               target: StrView, producer: StrView, flags: [StrView]) -> ObjectCache
+               target: StrView, producer: StrView, flags: [StrView],
+               search_path: StrView) -> ObjectCache
         var owned: Vec<String> = vec_new<String>()
         for i in 0..flags.len
             owned.push(string_from(flags[i]))
@@ -68,29 +70,31 @@ impl ObjectCache
             target: string_from(target),
             producer: string_from(producer),
             flags: owned,
+            search_path: string_from(search_path),
         }
 
     # The canonical material of `source` whose import closure is `closure`
-    # (the source itself may be in it). Each file's identity is relative to
-    # its own workspace (lib.module_identity).
+    # (the source itself may be in it).
     pub fn material(self: @ObjectCache, source: StrView,
                     closure: [StrView]) -> Result<String, CacheError>
-        var digests: SourceDigests = SourceDigests.new()
+        var digests: SourceDigests = self.digests()
         self.material_with(source, closure, span_empty<StrView>(), @&digests)
+
+    # An empty memo of the files a build with this cache keys: what
+    # material_with reads through.
+    pub fn digests(self: @ObjectCache) -> SourceDigests
+        SourceDigests.for_search(self.search_path.as_view())
 
     # material of `source` compiled with `compile_flags` as well (a test
     # file's `--test-table`), each file's identity and digest taken from
-    # `digests`, or read into it: a build keying many modules reads each file
-    # once.
+    # `digests` (this cache's), or read into it: a build keying many modules
+    # reads each file once.
     pub fn material_with(self: @ObjectCache, source: StrView, closure: [StrView],
                          compile_flags: [StrView],
                          digests: @&SourceDigests) -> Result<String, CacheError>
         var flags: Flags = self.key_flags()
         for i in 0..compile_flags.len
             flags.obj.push(compile_flags[i])
-        let bound: Vec<String> = external_paths(source, closure, digests)
-        for i in 0..bound.len
-            flags.add_symbol_path(bound[i].as_view())
         material_from_digests(self.compiler_fp.as_view(), self.target.as_view(), @flags,
                               source, closure, None, digests)
 
@@ -137,8 +141,7 @@ impl ObjectCache
         self.store.put(key, OBJECT_EXT, obj)?
         self.store.put_meta(key, material)
 
-    # The flags every key of this cache shares; a module adds its own
-    # symbol paths.
+    # The flags every key of this cache shares.
     fn key_flags(self: @ObjectCache) -> Flags
         var obj: Vec<StrView> = vec_new<StrView>()
         for i in 0..self.flags.len
@@ -152,24 +155,3 @@ impl ObjectCache
             deps: None,
             symbol_paths: vec_new<StrView>(),
         }
-
-# The absolute paths of the modules among `source` and `closure` with an
-# `ext/` identity: a private fn's symbol there hashes the file's path, so two
-# directories' copies of one source are different objects.
-fn external_paths(source: StrView, closure: [StrView], digests: @&SourceDigests) -> Vec<String>
-    var out: Vec<String> = vec_new<String>()
-    push_external(@&out, source, digests)
-    for i in 0..closure.len
-        push_external(@&out, closure[i], digests)
-    out
-
-fn push_external(out: @&Vec<String>, path: StrView, digests: @&SourceDigests)
-    let abs: String = match path_absolute(path)
-        Ok(p) => p
-        Err(_) => string_from(path)
-    if not digests.identity(abs.as_view(), None).starts_with(EXTERNAL_PREFIX)
-        return
-    for i in 0..out.len
-        if out[i].eq(abs.as_view())
-            return
-    out.push(abs)

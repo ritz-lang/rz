@@ -144,8 +144,12 @@ and the Harland dev box's (`src/guest_build.ritz`, `Plan.run_through`). A
 module's key covers the compiler's bytes, the object producer, the flags and
 target, and the source digest of the module and every file of its import
 closure, so ritzlib's objects are built once per machine and every package
-and worktree after the first links them from the store; a build that reuses
-any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
+and worktree after the first links them from the store. It names each file as
+the compiler names it in the file's private symbols: below its package or
+checkout, else below the longest import search path entry holding it. Two
+packages that reach one ritzlib by search paths that name it differently
+therefore keep separate objects, which would not link together. A build that
+reuses any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
 are not cas.py's (imports are digested by source, and `emit` names the native
 producer), so neither CLI is handed an object the other built another way.
 On the host a target keys all its modules before a worker starts, reading each

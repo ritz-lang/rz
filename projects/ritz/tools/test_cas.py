@@ -635,8 +635,55 @@ def test_path_bound_modules_skips_package_modules(tmp_path):
     plain = tmp_path / "plain" / "m.ritz"
     plain.parent.mkdir()
     plain.write_text(marked.read_text())
-    assert bp._path_bound_modules(marked, []) == []
-    assert bp._path_bound_modules(plain, []) == [str(plain.resolve())]
+    assert bp._path_bound_modules(marked, [], []) == []
+    assert bp._path_bound_modules(plain, [], []) == [str(plain.resolve())]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", [
+    "struct S\n    a: i64\n",
+    "enum E\n    A\n",
+    "fn helper() -> i32\n    1\n\npub fn id<T>(x: T) -> T\n    x\n",
+], ids=["private-struct", "private-enum", "private-fn-and-generic"])
+def test_a_path_bound_module_is_keyed_by_the_search_path(tmp_path, monkeypatch, text):
+    """A file outside every checkout and package spells its symbols by its
+    path below the longest search entry, so two search paths that spell them
+    differently give two keys, and two that agree give one."""
+    bp = importlib.import_module("build_pipeline")
+    share = tmp_path / "share"
+    src = share / "lib" / "m.ritz"
+    src.parent.mkdir(parents=True)
+    src.write_text(text)
+
+    def bound(compiler, *entries):
+        monkeypatch.setenv("RITZ_PATH", ":".join(str(e) for e in entries))
+        cache = bp.BuildCache(compiler=compiler)
+        return bp._path_bound_modules(src, [], bp._symbol_search_entries(cache, compiler))
+
+    for compiler in ("ritz0", "ritz1"):
+        wide = bound(compiler, share)
+        assert wide and wide != bound(compiler, share, share / "lib")
+        assert wide == bound(compiler, "/nowhere", share)
+
+
+@pytest.mark.unit
+def test_a_public_module_is_not_path_bound(tmp_path):
+    bp = importlib.import_module("build_pipeline")
+    src = tmp_path / "m.ritz"
+    src.write_text("pub struct S\n    a: i64\n\npub fn f() -> i32\n    1\n")
+    assert bp._path_bound_modules(src, [], []) == []
+
+
+@pytest.mark.unit
+def test_ritz1_symbol_search_entries_hold_a_namespace_parent(tmp_path):
+    """ritz1_env puts the parent of a namespace named after its directory on
+    the search path; ritz0 is not given it."""
+    bp = importlib.import_module("build_pipeline")
+    dep = tmp_path / "squeeze"
+    cache = bp.BuildCache(compiler="ritz1")
+    cache.set_import_context(project_root=tmp_path, dependencies={"squeeze": (dep, ["lib"])})
+    assert str(tmp_path) in bp._symbol_search_entries(cache, "ritz1")
+    assert str(tmp_path) not in bp._symbol_search_entries(cache, "ritz0")
 
 
 def test_search_entry_key_is_the_path_below_the_longest_entry(tmp_path):

@@ -51,6 +51,7 @@ import ritzlib.fmt
 import ritzlib.fs { chdir, is_dir, mkdir_all, path_basename, path_join, stat, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
 import ritzlib.path { current_dir, path_below }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -174,6 +175,7 @@ pub struct ModuleSteps
 pub struct Plan
     out_dir: String         # <package>/build/<profile>, made before the first step
     assemble_flags: Vec<String>  # rllvm's before the .ll: -c, SECTION_FLAGS, then the profile's -O<n>
+    search_path: String     # ritz1's `-I` value for every module
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
     archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
@@ -335,7 +337,7 @@ fn add_source_root(search: @&ImportSearch, pkg_dir: StrView, source: StrView)
 # One test file's steps, once `graph` resolves every import it reaches.
 fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
                  test_source: StrView) -> Result<Plan, PlanError>
-    var plan: Plan = empty_plan(pkg, profile)?
+    var plan: Plan = empty_plan(pkg, profile, @graph.search)?
     var objects: Vec<String> = vec_new<String>()
     plan_closure(@&plan, graph, pkg.dir(), tools, test_source, test_source, @&objects)
     let main_path: String = path_join(tools.system_workspace.as_view(), RITZUNIT_MAIN)
@@ -402,7 +404,7 @@ fn plan_resolved(manifest: @Manifest, tools: @Toolchain, profile: @Profile,
 fn plan_targets(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
                 targets: Targets) -> Result<Plan, PlanError>
     let bins: Span<Bin> = pkg.bins()
-    var plan: Plan = empty_plan(pkg, profile)?
+    var plan: Plan = empty_plan(pkg, profile, @graph.search)?
     match targets
         Every =>
             for i in 0..bins.len
@@ -424,12 +426,13 @@ fn bin_named(bins: Span<Bin>, name: StrView) -> Option<i64>
     None
 
 # A plan of `profile` with no steps yet, writing below `pkg`'s
-# build/<profile>.
-fn empty_plan(pkg: @Package, profile: @Profile) -> Result<Plan, PlanError>
+# build/<profile>, its imports searched for as `search` does.
+fn empty_plan(pkg: @Package, profile: @Profile, search: @ImportSearch) -> Result<Plan, PlanError>
     let build_dir: String = path_join(pkg.dir(), "build")
     Ok(Plan {
         out_dir: path_join(build_dir.as_view(), profile.name()),
         assemble_flags: assemble_flags(profile)?,
+        search_path: search.include_path(),
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
@@ -584,8 +587,9 @@ fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrVie
 
 # The object cache a guest build of `plan` with `tools` keeps in `store`:
 # keyed on the compiler's and the assembler's bytes, the plan's assemble
-# flags and the guest target, so a debug and a release object never share a
-# key. None when either tool cannot be read; then every module compiles.
+# flags, the guest target and the names the plan's import search path gives
+# the sources, so a debug and a release object never share a key. None when
+# either tool cannot be read; then every module compiles.
 pub fn guest_object_cache(tools: @Toolchain, plan: @Plan,
                           store: ArtifactStore) -> Option<ObjectCache>
     let compiler: String = match file_sha256(tools.compiler.as_view())
@@ -601,8 +605,13 @@ pub fn guest_object_cache(tools: @Toolchain, plan: @Plan,
         flags.push(plan.assemble_flags[i].as_view())
     let target: [4]StrView = ["--target", GUEST_TRIPLE, "--target-os", GUEST_OS]
     flags.push_span(@target)
+    let plan_path: StrView = plan.search_path.as_view()
+    let inherited: StrView = env_get_or("RITZ_PATH", "")
+    var search_path: String = string_new()
+    format_into(@&search_path, "{plan_path}:{inherited}")
     Some(ObjectCache.new(store, path_basename(tools.compiler.as_view()), compiler.as_view(),
-                         GUEST_TRIPLE, producer.as_view(), span_from_vec<StrView>(@flags)))
+                         GUEST_TRIPLE, producer.as_view(), span_from_vec<StrView>(@flags),
+                         search_path.as_view()))
 
 # An object's name: the module's path below the package or the first search
 # root that holds it, `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` ->
@@ -884,7 +893,7 @@ impl Plan
     fn serve_from(self: @Plan, cache: @ObjectCache, served: @&Vec<bool>,
                   keyed: @&Vec<Option<Keyed>>) -> i64
         let fresh: Vec<bool> = self.stale_steps()
-        var digests: SourceDigests = SourceDigests.new()
+        var digests: SourceDigests = cache.digests()
         var copied: i64 = 0
         for i in 0..self.modules.len
             let m: @ModuleSteps = @self.modules[i]

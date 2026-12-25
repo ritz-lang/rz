@@ -7,9 +7,13 @@ box with the main steven's harland-app skill teaches, which fetches a URL
 through grab and libnet, neither of which its manifest names, and builds it with `rz build --image-root`: the
 same plan the guest runs.
 
+Then two packages that name one /share/ritzlib by different import search
+paths build in turn on one empty object store: the second links only if the
+store's key tells the first's objects from its own.
+
     python3 test/test_guest_image.py path/to/rz
 
-Exit 0 when the program links, 1 when it does not, and 77 (skip) when a
+Exit 0 when every program links, 1 when one does not, and 77 (skip) when a
 host tool the image needs has not been built.
 """
 
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,25 +53,37 @@ def app_source() -> str | None:
     return m.group(1) if m else None
 
 
-def manifest(image: Path) -> str:
-    """`rz new weather`'s Harland manifest, its /share/ritzlib under `image`."""
+# A program whose objects call methods of ritzlib's String, a type private to
+# its file: their symbols carry the file's path below the search entry.
+STRING_APP = """import ritzlib.io { prints }
+import ritzlib.string { String, string_from }
+
+pub fn main() -> i32
+    let s: String = string_from("hello")
+    prints(s.as_view())
+    0
+"""
+
+
+def manifest(name: str, ritzlib: Path | None) -> str:
+    """The Harland manifest `rz new <name>` writes, its ritzlib dependency at
+    `ritzlib`, or with no dependency when None."""
+    dependency = f"\n[dependencies]\nritzlib = {{ path = \"{ritzlib}\" }}\n" if ritzlib else ""
     return (
         "[package]\n"
-        "name = \"weather\"\n"
+        f"name = \"{name}\"\n"
         "version = \"0.1.0\"\n"
         "\n"
         "sources = [\"src\"]\n"
         "\n"
         "[[bin]]\n"
-        "name = \"weather\"\n"
+        f"name = \"{name}\"\n"
         "entry = \"main::main\"\n"
         "target = \"x86_64-unknown-none\"\n"
         "target_os = \"harland\"\n"
         "freestanding = true\n"
         "link_runtime = true\n"
-        "\n"
-        "[dependencies]\n"
-        f"ritzlib = {{ path = \"{image}/share/ritzlib\" }}\n")
+        + dependency)
 
 
 def stage(image: Path) -> None:
@@ -74,6 +91,46 @@ def stage(image: Path) -> None:
         link = image / rel
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(target)
+
+
+def build(rz: Path, image: Path, app: Path, manifest_text: str, source: str,
+          store: Path | None = None) -> bool:
+    """Write the package `app` and build it on `image`, through the object
+    store at `store` when given. False, saying why, when it does not link."""
+    (app / "src").mkdir(parents=True)
+    (app / "ritz.toml").write_text(manifest_text)
+    (app / "src" / "main.ritz").write_text(source)
+    env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
+    if store is not None:
+        env["RITZ_CACHE_DIR"] = str(store)
+    run = subprocess.run(
+        [str(rz), "build", "--image-root", str(image)],
+        cwd=app, env=env, capture_output=True, text=True, timeout=1200)
+    program = app / "build" / "debug" / app.name
+    if run.returncode != 0 or not program.is_file():
+        print(f"FAIL: rz build --image-root exited {run.returncode} for {app.name}")
+        print(run.stdout[-4000:])
+        print(run.stderr[-4000:])
+        return False
+    with program.open("rb") as f:
+        if f.read(4) != b"\x7fELF":
+            print(f"FAIL: {program} is not an ELF")
+            return False
+    return True
+
+
+def second_package_links(rz: Path, tmp: Path) -> bool:
+    """Build a package that depends on /share/ritzlib, as `rz new` writes it,
+    then one that names no dependency, on one store. ritzlib is a copy: the
+    checkout's is named by its repository whatever the search path."""
+    image = tmp / "shared-img"
+    stage(image)
+    ritzlib = image / "share" / "ritzlib"
+    ritzlib.unlink()
+    shutil.copytree(IMAGE["share/ritzlib"], ritzlib)
+    store = tmp / "store"
+    return (build(rz, image, tmp / "declares", manifest("declares", ritzlib), STRING_APP, store)
+            and build(rz, image, tmp / "plain", manifest("plain", None), STRING_APP, store))
 
 
 def main() -> int:
@@ -88,29 +145,17 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rz-guest-image-") as tmp:
         image = Path(tmp) / "img"
         stage(image)
-        app = Path(tmp) / "weather"
-        (app / "src").mkdir(parents=True)
-        (app / "ritz.toml").write_text(manifest(image))
         source = app_source()
         if source is None:
             print(f"FAIL: {SKILL} has no ritz block")
             return 1
-        (app / "src" / "main.ritz").write_text(source)
-        env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
-        run = subprocess.run(
-            [str(rz), "build", "--image-root", str(image)],
-            cwd=app, env=env, capture_output=True, text=True, timeout=1200)
-        program = app / "build" / "debug" / "weather"
-        if run.returncode != 0 or not program.is_file():
-            print(f"FAIL: rz build --image-root exited {run.returncode}")
-            print(run.stdout[-4000:])
-            print(run.stderr[-4000:])
+        if not build(rz, image, Path(tmp) / "weather",
+                     manifest("weather", image / "share" / "ritzlib"), source):
             return 1
-        with program.open("rb") as f:
-            if f.read(4) != b"\x7fELF":
-                print(f"FAIL: {program} is not an ELF")
-                return 1
-    print("ok: weather links against grab, http and libnet from src/rz, none declared")
+        print("ok: weather links against grab, http and libnet from src/rz, none declared")
+        if not second_package_links(rz, Path(tmp)):
+            return 1
+        print("ok: a second package with another search path links from the same store")
     return 0
 
 

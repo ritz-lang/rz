@@ -604,16 +604,30 @@ def closure_memo_put(material: dict, value: dict, files) -> None:
 
 # A top-level private fn, whose symbol carries its file, and a
 # generic declaration, whose instance is emitted in another file's object and
-# may call that fn by its symbol. Line-based and generous: a
+# may call that fn by its symbol. A private type's methods carry its file too,
+# and any importer calls them. Line-based and generous: a
 # false match only costs a store hit.
 _PRIVATE_FN_RE = re.compile(r"^(?:(?:async|const|unsafe)\s+)*fn\s+(?!main\b)\w", re.M)
 _GENERIC_DECL_RE = re.compile(
     r"^\s*(?:pub\s+)?(?:fn\s+\w+\s*<|impl\s*<|struct\s+\w+\s*<|enum\s+\w+\s*<)", re.M)
+_PRIVATE_TYPE_RE = re.compile(r"^(?:struct|enum|type)\s+\w", re.M)
 
 
-def _path_bound_modules(src: Path, closure) -> List[str]:
-    """Resolved paths of the modules among `src` and `closure` whose symbols
-    an object built in another directory would spell differently.
+def _symbol_search_entries(cache: BuildCache, compiler: str) -> List[str]:
+    """The import search path a `compiler` compile keyed by `cache` runs with
+    (`ritz1_env`, or ritz0's inherited RITZ_PATH)."""
+    if not compiler.startswith("ritz1"):
+        return os.environ.get("RITZ_PATH", "").split(os.pathsep)
+    namespaces = {name: DependencySpec(name=name, path=path, sources=sources)
+                  for name, (path, sources) in cache._import_deps.items()}
+    return ritz1_env(namespaces)["RITZ_PATH"].split(os.pathsep)
+
+
+def _path_bound_modules(src: Path, closure, search_entries) -> List[str]:
+    """The modules among `src` and `closure` whose symbols an object built in
+    another directory, or with another import search path, would spell
+    differently: each one's resolved path, then its path below the longest of
+    `search_entries` holding it, which is what its symbols hash.
 
     A private fn's symbol hashes its file's path relative to its checkout
     (ritz0 symbol_file_key, ritz1 fn_symbol; AGAST #4626), which
@@ -624,8 +638,8 @@ def _path_bound_modules(src: Path, closure) -> List[str]:
     identity `ext/<name>` only, so two directories' copies shared a key while
     their objects named different symbols: a harness compiled in one linked
     against the other's object and failed with an undefined `helper__<hash>`.
-    Such a module's path joins the key when it has a private fn that a
-    generic's instance can reach from another object.
+    Such a module's path joins the key when it has a private type, or a
+    private fn that a generic's instance can reach from another object.
     """
     bound = []
     for p in {Path(p).resolve() for p in [src, *closure]}:
@@ -635,8 +649,10 @@ def _path_bound_modules(src: Path, closure) -> List[str]:
             text = p.read_text(errors="replace")
         except OSError:
             continue
-        if _PRIVATE_FN_RE.search(text) and _GENERIC_DECL_RE.search(text):
-            bound.append(str(p))
+        if _PRIVATE_TYPE_RE.search(text) or (
+                _PRIVATE_FN_RE.search(text) and _GENERIC_DECL_RE.search(text)):
+            below = cas.search_entry_key(str(p), search_entries)
+            bound.append(str(p) if below is None else f"{p}:{below}")
     return sorted(bound)
 
 
@@ -645,7 +661,7 @@ def _cas_key_material(src: Path, closure, cache: BuildCache, compiler: str,
     """(key, material) for `src` built by `compiler`, its imports digested
     the way that compiler reads them. None if an import does not parse."""
     flags = dict(flags)
-    bound = _path_bound_modules(src, closure)
+    bound = _path_bound_modules(src, closure, _symbol_search_entries(cache, compiler))
     if bound:
         flags["symbol_paths"] = bound
     dep_digest = None

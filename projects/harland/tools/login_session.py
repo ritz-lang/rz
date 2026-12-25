@@ -47,7 +47,9 @@ shell_session.py does (its Console types a byte at a time). The session:
      opens it. Either way ~/keepsake then reads back.
  10. BOOT 1: the login builds a package in its home with the image's own
      toolchain, as `rz new` scaffolds it but for a main that imports a
-     library of the image's /src/rz it does not declare, and runs it.
+     library of the image's /src/rz it does not declare, and runs it. Then
+     it copies /src/rz into the home and builds a program there (WORKSPACE_PROGRAM),
+     through the object store the package's build filled.
  11. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
@@ -116,6 +118,10 @@ PACKAGE_MAIN = (
     "    0",
 )
 PACKAGE_PRINTS = "300286872"
+# The program the login then builds in its own copy of /src/rz. It declares no
+# dependency on /share/ritzlib, so its import search path is not the one
+# `rz new` gives PACKAGE, though both link ritzlib.
+WORKSPACE_PROGRAM = "rzsh"
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Processes of the machine, which the login did not start.
@@ -318,6 +324,17 @@ class Session:
         self.check(self.expect(LOGIN_PROMPT) is not None, f"`login: ` comes back after {name}",
                    self.con.buf)
 
+    def build_in_a_workspace_copy(self) -> None:
+        """Copy /src/rz into the home and build WORKSPACE_PROGRAM there, on
+        the object store build_package filled."""
+        self.run_line("cp -r /src/rz rz", lambda p: p == [], "copies the workspace")
+        self.run_line(f"cd /home/{self.user}/rz", lambda p: p == [], "enters the copy")
+        self.run_line(f"rz build {WORKSPACE_PROGRAM}",
+                      lambda p: any("✓" in line and WORKSPACE_PROGRAM in line for line in p),
+                      f"builds {WORKSPACE_PROGRAM} in the copy")
+        self.run_line("echo $?", lambda p: p == ["0"], "rz build exits 0")
+        self.run_line(f"cd /home/{self.user}", lambda p: p == [], "leaves the copy")
+
     def run(self) -> int:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
@@ -435,6 +452,7 @@ class Session:
                           "writes a file in the home")
         if self.boot == 1:
             self.build_package()
+            self.build_in_a_workspace_copy()
         self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
                       "reads the file the home's first login wrote")
 
