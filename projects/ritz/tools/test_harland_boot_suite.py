@@ -223,6 +223,9 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
     island = ['PRETTY_NAME="island rootfs"', "island: dotdot refused", "island: link refused",
               "island: relative link refused", "island-bound", "island: bind written",
               "island: guest done", "", "island: host sees the bind's write", "island: all done"]
+    caps = ["cap: start", "cap: fds 1024 then EMFILE", "cap: tasks 1024 then EAGAIN",
+            "cap: memory 762 MiB held", "cap: done", "", "cap: memory refused ENOMEM",
+            "cap: memory toucher killed", "cap: done", "", "cap: all done"]
     assert_rows(problems, [
         ("hello", (checks["lx/hello"], hello, "")),
         ("out of order", (checks["lx/hello"], hello[::-1], "no line 'hello'")),
@@ -242,6 +245,11 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 7), "clock")),
         ("one run of two", (checks["lx/smp"], [*SMP_ONE, *SMP_FOUR[:-1]], "both runs")),
         ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 6), "shootdown")),
+        ("caps", (checks["lx/caps"], caps, "")),
+        ("a cap that failed", (checks["lx/caps"], [*caps, "cap: FAIL ENOMEM after MiB 512"],
+                               "found 'cap: FAIL ENOMEM after MiB 512'")),
+        ("no ENOMEM", (checks["lx/caps"], _without(caps, 6), "refused ENOMEM")),
+        ("no toucher killed", (checks["lx/caps"], _without(caps, 7), "toucher killed")),
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
