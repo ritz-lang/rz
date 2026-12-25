@@ -13811,6 +13811,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         bad_exit = None
         self.builder.position_at_end(bad_block)
         if expr.method == 'unwrap_or':
+            error = next((v.fields[0] for v in variants if v.name == 'Err' and v.fields), None)
+            if error is not None and self.move_types.is_move_only(error):
+                # Nothing can take the error: it drops, and the default runs.
+                error_ptr = self.builder.gep(
+                    enum_alloca, [ir.Constant(self.i32, 0),
+                                  ir.Constant(self.i32, self._get_enum_data_index(type_name))])
+                self._emit_drop_glue(
+                    self.builder.bitcast(
+                        error_ptr, ir.PointerType(self._ritz_type_to_llvm(error))), error)
             default = expr.args[0]
             if isinstance(default, rast.StringLit) and llvm_payload_type == self.i8.as_pointer():
                 # `"q"` in a `*u8` slot is its bytes, as in a

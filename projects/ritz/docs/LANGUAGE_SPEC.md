@@ -7933,6 +7933,33 @@ fn main() -> i32
     let r: Result<i32, i64> = Err(0)
     code(@r)
 ```
+
+`r.unwrap_or(d)` is the `Ok` value, or `d` on `Err`; `o.unwrap_or(d)` is the
+`Some` value, or `d` on `None`. The default is **lazy**: `d` is evaluated only
+when the value is missing, and then once, as the right operand of `or` is
+(§7.2). It is not an ordinary by-value argument. So a value `d` would build is
+never built where it isn't needed, and a binding named as `d` moves only when it
+is taken; otherwise it stays its scope's to drop. The move check can't know
+which way the call went, so using that binding afterwards is an error either
+way (§13.2). `r` is consumed when it is move-only, and an error nothing takes
+drops before `d` is evaluated:
+
+```ritz
+var RUNS: i32 = 0
+
+fn fallback() -> i32
+    RUNS += 1
+    7
+
+fn number(some: bool) -> Option<i32>
+    if some then Some(3) else None
+
+fn main() -> i32
+    let held: i32 = number(true).unwrap_or(fallback())      # 3; fallback doesn't run
+    let missed: i32 = number(false).unwrap_or(fallback())   # 7; it runs once
+    held + missed - 10 + RUNS - 1
+```
+
 ritzlib's syscall wrappers return `Result<T, Errno>` (`ritzlib.errno`): the
 kernel's negative return is converted at the wrapper, and nothing above it
 sees a raw code.
@@ -8674,7 +8701,9 @@ fn main() -> i32
 ```
 
 A deferred statement that itself awaits is refused at the `await`, until it
-is lowered (AGAST #4013).
+is lowered (AGAST #4013). So is an `await` in the default of an `unwrap_or`,
+which runs only when the value is missing (§14.1): `match` the carrier and
+`await` in its `None` or `Err` arm.
 
 ### 16.3 Executors
 
