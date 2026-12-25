@@ -169,6 +169,10 @@ AREAS = {
     # WifiServe, WifiAttach and RadioCheck (0x909-0x90B): the WiFi capability.
     "wifi": ["sys_wifi_serve_handler", "sys_wifi_attach_handler", "sys_radio_check_handler",
              "wifi_serve_for", "wifi_attach_for", "radio_check_for"],
+    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
+    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    "service": ["sys_service_serve_handler", "sys_service_handover_handler",
+                "sys_service_connect_handler", "sys_service_narrow_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -414,8 +418,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
     # TraceAttach and TraceDetach (0xB18, 0xB19); 170 with JobSetLimits
     # (0x211, a job's memory, CPU and process limits); 171 with GroupKill
-    # (0x212, a spawn's group ended by its creator).
-    assert len(regs) == 171, regs
+    # (0x212, a spawn's group ended by its creator); 175 with ServiceServe,
+    # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
+    # the service registry.
+    assert len(regs) == 175, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
@@ -466,6 +472,20 @@ def test_channel_create_handler_gates_on_channel_capability():
     assert "cap_handle_pack(handles.endpoint_a)" in body, body
     assert "cap_handle_pack(handles.endpoint_b)" in body, body
 
+
+
+def test_service_registry_calls_run_on_the_bsp():
+    """The registry's names table (ipc/service.ritz) has no lock: it is safe
+    because every Service* call is forwarded to the BSP and runs there one at
+    a time. A Service* call marked SYS_LOCAL would race it on an AP."""
+    entry = _code(RUNTIME / "entry.ritz")
+    locals_ = _body(entry, "syscall_mark_locals")
+    marked = re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", locals_)
+    assert marked, "syscall_mark_locals lists the SYS_LOCAL calls"
+    service = [name for name in marked if name.startswith("Service")]
+    assert not service, f"registry calls marked SYS_LOCAL: {service}"
+    for call in ("ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow"):
+        assert re.search(rf"syscall_register\(Syscall\.{call},", entry), f"{call} is registered"
 
 @pytest.mark.integration   # runs ritz-metrics in a subprocess
 def test_main_sloc_dropped(tmp_path):

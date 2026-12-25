@@ -1,0 +1,436 @@
+# The service registry (ipc/service.ritz): who may serve, connect to and hand
+# over a name, what each call answers, and what a client and a server end up
+# holding. Messages over the channels are the service-registry boot test's:
+# the host has no kernel heap to queue them in.
+#
+# The registry and the process table outlive each test, so every test uses
+# names of its own and starts its own processes.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH, WaitEvent }
+import proc.table {
+    MAX_PROCS, proc_at, proc_enter_init, proc_new_child, proc_start, proc_table_reset,
+}
+import proc.waitset {
+    Collected, INBOX_CAP, WaitPlan, wait_plan_new, waitset_collect, waitset_inbox_len,
+    waitset_pending,
+}
+import cap.table {
+    CapTable, cap_grant, cap_inherit_ambient, cap_process_has, cap_revoke, cap_seed,
+    cap_table_alloc, cap_table_derive, cap_table_free_pid, cap_table_get, cap_table_insert,
+    cap_table_install, cap_table_lookup,
+}
+import cap.types {
+    CapEntry, CapHandle, CAP_RIGHT_ALL, CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT,
+    CAP_RIGHT_HANDOVER, CAP_RIGHT_INHERIT, CAP_RIGHT_READ, CAP_RIGHT_RECV, CAP_RIGHT_SEND,
+    CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_TYPE_CHANNEL, CAP_TYPE_RESOLVER, CAP_TYPE_SERVICE,
+    SERVICE_ANY_NAME, cap_handle_is_valid, cap_handle_unpack,
+}
+import ipc.channel { channel_from_object, channel_is_open }
+import ipc.service {
+    Seat, ServiceError, ServiceName, SERVICE_NAME_MAX, service_active_resolver, service_connect,
+    service_handover, service_narrow, service_serve, service_serve_resolver,
+}
+
+var g_cap_tables: [MAX_PROCS]CapTable
+var g_ready: bool = false
+
+# cap/table.ritz declares syscall/runtime/driver.ritz driver_quiesce_object
+# for the last IRQ handle dropped; on the host no device is bound.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+# sync/mbox.ritz declares syscall/runtime/net.ritz's NET_PUBLISH handler
+# net_publish_serve; this test reaches mbox through cap.table
+# but never touches net, so there is nothing to serve.
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+# mm/pmm.ritz, proc/table.ritz and fs/syscall.ritz (reached through the cap
+# table's shm and page-table code) declare the kernel's percpu cpu_index,
+# and proc/table.ritz sync/idle.ritz's cpu_kick_if_idle. On the host there
+# is one CPU, never idle.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+# mm/shm.ritz unmaps through mm/tlb.ritz, which posts to sync/mbox.ritz, and
+# that declares the kernel's IPI and EOI and ap_call_run. On the host every
+# process is on CPU 0, so every unmap is local and none of them is called.
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# A new process with an empty capability table.
+[[test_helper]]
+fn process() -> u32
+    if not g_ready
+        cap_table_install(@g_cap_tables[0])
+        proc_table_reset()
+        proc_enter_init(0)
+        g_ready = true
+    let slot: i32 = proc_new_child()
+    assert slot >= 0, "a process slot"
+    proc_start(slot)
+    let pid: u32 = proc_at(slot).pid as u32
+    assert cap_table_alloc(pid) != null, "a capability table"
+    pid
+
+# The registry's own authority in `pid`'s table: every right on any name.
+fn give_any_name(pid: u32) -> CapHandle
+    cap_table_insert(cap_table_get(pid), CAP_TYPE_SERVICE, CAP_RIGHT_ALL, SERVICE_ANY_NAME)
+
+[[test_helper]]
+fn name_of(text: StrView) -> ServiceName
+    match ServiceName.new(text)
+        Ok(name) => name
+        Err(_) =>
+            assert false, "a valid name"
+            ServiceName { len: 0, bytes: [0; SERVICE_NAME_MAX] }
+
+# A process holding `rights` on `name` alone, its connections carrying
+# `grant`.
+[[test_helper]]
+fn holder(name: StrView, rights: u32, grant: u32) -> u32
+    let pid: u32 = process()
+    let any: CapHandle = give_any_name(pid)
+    assert service_narrow(pid, any, @name_of(name), rights, grant).is_ok(), "narrow to the name"
+    assert cap_revoke(cap_table_get(pid), any), "drop the authority"
+    pid
+
+# What a call answered, as a number a failing assert can print: the errno,
+# or 0 for a success.
+fn serve_code(pid: u32, name: StrView, standby: bool) -> i64
+    match service_serve(pid, @name_of(name), standby)
+        Ok(seat) =>
+            match seat
+                Active(_) => ACTIVE
+                Standby(_) => WAITING
+        Err(e) => e.errno() as i64
+
+const ACTIVE: i64 = 1
+const WAITING: i64 = 2
+const PERM: i64 = -1
+const AGAIN: i64 = -11
+const NOMEM: i64 = -12
+const EXIST: i64 = -17
+const NODEV: i64 = -19
+const INVAL: i64 = -22
+
+fn handover_code(pid: u32, name: StrView) -> i64
+    match service_handover(pid, @name_of(name))
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
+
+fn connect_code(pid: u32, name: StrView) -> i64
+    match service_connect(pid, @name_of(name))
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
+
+# The one record on `pid`'s inbox, taken.
+[[test_helper]]
+fn attached(pid: u32) -> WaitEvent
+    var plan: WaitPlan = wait_plan_new()
+    let got: Collected = waitset_collect(@plan, pid as u64, 8)
+    assert got.count == 1, "one record"
+    got.events[0]
+
+fn entry_of(pid: u32, packed: u64) -> *CapEntry
+    cap_table_lookup(cap_table_get(pid), cap_handle_unpack(packed))
+
+[[test]]
+fn test_service_name_is_printable_text_without_spaces() -> i32
+    assert ServiceName.new("svcd.admin/etc/sshd").is_ok(), "letters, dots and slashes"
+    assert ServiceName.new("").is_err(), "empty"
+    assert ServiceName.new("two words").is_err(), "a space"
+    assert ServiceName.new("line\n").is_err(), "a control byte"
+    let longest: StrView = "0123456789012345678901234567890123456789012345678901234567890123"
+    assert ServiceName.new(longest).is_ok(), "the longest name"
+    let longer: StrView = "01234567890123456789012345678901234567890123456789012345678901234"
+    assert ServiceName.new(longer).is_err(), "one byte more"
+    0
+
+[[test]]
+fn test_service_a_name_has_one_active_server_and_one_standby() -> i32
+    let first: u32 = holder("seats", CAP_RIGHT_SERVE, 0)
+    let second: u32 = holder("seats", CAP_RIGHT_SERVE, 0)
+    let third: u32 = holder("seats", CAP_RIGHT_SERVE, 0)
+    assert serve_code(first, "seats", true) == ACTIVE, "nobody serves it yet"
+    assert serve_code(first, "seats", false) == ACTIVE, "asking again keeps the seat"
+    assert serve_code(second, "seats", false) == EXIST, "a second server"
+    assert serve_code(second, "seats", true) == WAITING, "the standby"
+    assert serve_code(second, "seats", true) == WAITING, "asking again keeps the wait"
+    assert serve_code(third, "seats", true) == EXIST, "a second standby"
+    0
+
+[[test]]
+fn test_service_handover_moves_new_connections_and_leaves_old_channels() -> i32
+    let before: u32 = holder("moves", CAP_RIGHT_SERVE, 0)
+    let after: u32 = holder("moves", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("moves", CAP_RIGHT_CONNECT, 0)
+    let mover: u32 = holder("moves", CAP_RIGHT_HANDOVER, 0)
+    assert serve_code(before, "moves", false) == ACTIVE, "the first server"
+    assert serve_code(after, "moves", true) == WAITING, "its standby"
+    assert connect_code(client, "moves") == 0, "connect to the first"
+    let old: WaitEvent = attached(before)
+    assert waitset_inbox_len(after as u64) == 0, "a standby gets no client"
+
+    assert handover_code(mover, "moves") == 0, "hand over"
+    assert connect_code(client, "moves") == 0, "connect to the second"
+    assert waitset_inbox_len(before as u64) == 0, "the old server gets no new client"
+    assert waitset_inbox_len(after as u64) == 1, "the new one does"
+    let end: *CapEntry = entry_of(before, old.handle)
+    assert end != null, "the old server keeps its end"
+    assert channel_is_open(channel_from_object(end.object_id)), "and the channel is open"
+    assert handover_code(mover, "moves") == NODEV, "no standby is left"
+    assert serve_code(before, "moves", false) == EXIST, "the name has moved"
+    0
+
+[[test]]
+fn test_service_an_exit_frees_the_seat() -> i32
+    let server: u32 = holder("exits", CAP_RIGHT_SERVE, 0)
+    let waiting: u32 = holder("exits", CAP_RIGHT_SERVE, 0)
+    let next: u32 = holder("exits", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("exits", CAP_RIGHT_CONNECT, 0)
+    let mover: u32 = holder("exits", CAP_RIGHT_HANDOVER, 0)
+    assert serve_code(server, "exits", false) == ACTIVE, "serve"
+    assert serve_code(waiting, "exits", true) == WAITING, "wait"
+    cap_table_free_pid(waiting)
+    assert handover_code(mover, "exits") == NODEV, "the standby is gone"
+    assert connect_code(client, "exits") == 0, "the server kept its seat"
+    cap_table_free_pid(server)
+    assert connect_code(client, "exits") == NODEV, "the server is gone"
+    assert serve_code(next, "exits", false) == ACTIVE, "the name is free"
+    0
+
+[[test]]
+fn test_service_names_are_printable_ascii_up_to_the_limit() -> i32
+    var name: [SERVICE_NAME_MAX + 1]u8 = ['a'; SERVICE_NAME_MAX + 1]
+    let text: StrView = StrView { ptr: @name[0], len: SERVICE_NAME_MAX }
+    assert ServiceName.new(text).is_ok(), "the longest"
+    assert ServiceName.new(StrView { ptr: @name[0], len: SERVICE_NAME_MAX + 1 }).is_err(), "longer"
+    assert ServiceName.new("").is_err(), "empty"
+    for byte in [0x00, 0x0A, 0x20, 0x7F, 0x80, 0xFF]
+        name[3] = byte as u8
+        assert ServiceName.new(text).is_err(), "a byte no name has"
+    for byte in [0x21, 0x7E]
+        name[3] = byte as u8
+        assert ServiceName.new(text).is_ok(), "the first and the last a name has"
+    0
+
+[[test]]
+fn test_service_revoking_serve_frees_the_seat() -> i32
+    let authority: u32 = process()
+    let any: CapHandle = give_any_name(authority)
+    let server: u32 = process()
+    # What seats a resolver holds no other name.
+    cap_table_insert(cap_table_get(server), CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, 0)
+    let client: u32 = holder("revoked", CAP_RIGHT_CONNECT, 0)
+    match service_narrow(authority, any, @name_of("revoked"), CAP_RIGHT_ALL, 0)
+        Ok(own) =>
+            let from: *CapTable = cap_table_get(authority)
+            cap_grant(from, own, cap_table_get(server), CAP_RIGHT_SERVE)
+            assert serve_code(server, "revoked", false) == ACTIVE, "serve"
+            assert connect_code(client, "revoked") == 0, "connect"
+            assert cap_revoke(from, own), "take the capability back"
+        Err(_) =>
+            assert false, "narrow"
+    assert connect_code(client, "revoked") == NODEV, "the seat went with it"
+    0
+
+[[test]]
+fn test_service_every_call_needs_its_right_on_that_name() -> i32
+    let server: u32 = holder("guarded", CAP_RIGHT_SERVE, 0)
+    assert serve_code(server, "guarded", false) == ACTIVE, "serve"
+    let stranger: u32 = process()
+    let other: u32 = holder("elsewhere", CAP_RIGHT_ALL, 0)
+    let client: u32 = holder("guarded", CAP_RIGHT_CONNECT, 0)
+    for pid in [stranger, other, client]
+        assert serve_code(pid, "guarded", true) == PERM, "serve without SERVE"
+        assert handover_code(pid, "guarded") == PERM, "hand over without HANDOVER"
+    for pid in [stranger, other, server]
+        assert connect_code(pid, "guarded") == PERM, "connect without CONNECT"
+    assert handover_code(server, "guarded") == PERM, "a server can't hand over"
+    0
+
+[[test]]
+fn test_service_refusal_does_not_tell_whether_a_name_exists() -> i32
+    let stranger: u32 = process()
+    assert connect_code(stranger, "never-served") == PERM, "a name nobody ever used"
+    assert serve_code(stranger, "never-served", false) == PERM, "serve it"
+    let authority: u32 = process()
+    give_any_name(authority)
+    assert connect_code(authority, "never-served") == NODEV, "the refusals made no name"
+    0
+
+[[test]]
+fn test_service_a_sys_mounts_capability_opens_no_name() -> i32
+    let mount: u32 = process()
+    for id in 1..4
+        cap_table_insert(cap_table_get(mount), CAP_TYPE_SERVICE, CAP_RIGHT_ALL, id as u64)
+    let server: u32 = holder("not-a-mount", CAP_RIGHT_SERVE, 0)
+    assert serve_code(server, "not-a-mount", false) == ACTIVE, "serve"
+    assert connect_code(mount, "not-a-mount") == PERM, "a /sys prefix is no name"
+    0
+
+[[test]]
+fn test_service_connect_stamps_the_capabilitys_grant_word() -> i32
+    let server: u32 = holder("stamped", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("stamped", CAP_RIGHT_CONNECT, 0xFFFF_0005)
+    let service: u32 = match service_serve(server, @name_of("stamped"), false)
+        Ok(seat) =>
+            match seat
+                Active(id) => id
+                Standby(_) => 0
+        Err(_) => 0
+    assert service != 0, "the id serving gives"
+    match service_connect(client, @name_of("stamped"))
+        Ok(near) =>
+            let mine: *CapEntry = cap_table_lookup(cap_table_get(client), near)
+            assert mine.cap_type == CAP_TYPE_CHANNEL, "the client's end"
+            assert mine.rights == (CAP_RIGHT_SEND | CAP_RIGHT_RECV), "send and receive only"
+        Err(_) =>
+            assert false, "connect"
+    let event: WaitEvent = attached(server)
+    assert event.grant == 0xFFFF_0005, "the grant word, every bit"
+    assert event.bits == (EVENT_ATTACH | (service << ATTACH_SERVICE_SHIFT)), "for this service"
+    let theirs: *CapEntry = entry_of(server, event.handle)
+    assert theirs.rights == (CAP_RIGHT_SEND | CAP_RIGHT_RECV), "the server's end"
+    0
+
+[[test]]
+fn test_service_a_full_inbox_is_again_and_leaves_no_channel() -> i32
+    let server: u32 = holder("crowded", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("crowded", CAP_RIGHT_CONNECT, 0)
+    assert serve_code(server, "crowded", false) == ACTIVE, "serve"
+    for _ in 0..INBOX_CAP as i64
+        assert connect_code(client, "crowded") == 0, "room for one more"
+    let held: u32 = cap_table_get(client).active_count
+    assert connect_code(client, "crowded") == AGAIN, "the inbox is full"
+    assert cap_table_get(client).active_count == held, "nothing was left behind"
+    0
+
+[[test]]
+fn test_service_a_full_server_table_is_nomem_and_leaves_no_channel() -> i32
+    let server: u32 = holder("no-slots", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("no-slots", CAP_RIGHT_CONNECT, 0)
+    assert serve_code(server, "no-slots", false) == ACTIVE, "serve"
+    let table: *CapTable = cap_table_get(server)
+    while cap_table_insert(table, CAP_TYPE_RESOLVER, 0, 0).index != 0xFFFFFFFF
+        pass
+    let held: u32 = cap_table_get(client).active_count
+    # More tries than there are channels: a leak would run out of them.
+    for _ in 0..300
+        assert connect_code(client, "no-slots") == NOMEM, "no slot for the server's end"
+    assert cap_table_get(client).active_count == held, "the client's end went too"
+    assert waitset_inbox_len(server as u64) == 0, "and no record was posted"
+    let free: u32 = holder("has-slots", CAP_RIGHT_SERVE, 0)
+    let other: u32 = holder("has-slots", CAP_RIGHT_CONNECT, 0)
+    assert serve_code(free, "has-slots", false) == ACTIVE, "serve"
+    assert connect_code(other, "has-slots") == 0, "channels are left"
+    0
+
+[[test]]
+fn test_service_a_server_does_not_connect_to_itself() -> i32
+    let server: u32 = holder("mirror", CAP_RIGHT_SERVE | CAP_RIGHT_CONNECT, 0)
+    assert serve_code(server, "mirror", false) == ACTIVE, "serve"
+    assert connect_code(server, "mirror") == INVAL, "itself"
+    0
+
+[[test]]
+fn test_service_narrow_takes_the_any_name_capability_and_only_shrinks() -> i32
+    let pid: u32 = process()
+    let any: CapHandle = give_any_name(pid)
+    let table: *CapTable = cap_table_get(pid)
+    let weak: CapHandle = cap_table_derive(table, any, CAP_RIGHT_SERVE | CAP_RIGHT_DERIVE)
+    let name: ServiceName = name_of("narrowed")
+    match service_narrow(pid, weak, @name, CAP_RIGHT_ALL, 7)
+        Ok(named) =>
+            let entry: *CapEntry = cap_table_lookup(table, named)
+            assert entry.rights == (CAP_RIGHT_SERVE | CAP_RIGHT_DERIVE), "the source's rights"
+            let regrant: bool = service_narrow(pid, named, @name, CAP_RIGHT_ALL, 1).is_ok()
+            assert not regrant, "a named capability can't take another grant word"
+        Err(_) =>
+            assert false, "narrow"
+    let fixed: CapHandle = cap_table_derive(table, any, CAP_RIGHT_SERVE)
+    assert service_narrow(pid, fixed, @name, CAP_RIGHT_SERVE, 0).is_err(), "DERIVE is needed"
+    let stranger: u32 = process()
+    assert service_narrow(stranger, any, @name, CAP_RIGHT_SERVE, 0).is_err(), "not held"
+    0
+
+[[test]]
+fn test_service_narrow_under_grant_makes_a_copy_only_to_seed() -> i32
+    let pid: u32 = process()
+    let table: *CapTable = cap_table_get(pid)
+    let held: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT
+    let supervisor: CapHandle = cap_table_derive(table, give_any_name(pid), held)
+    match service_narrow(pid, supervisor, @name_of("seeded"), CAP_RIGHT_SERVE | CAP_RIGHT_SEED, 0)
+        Ok(named) =>
+            let rights: u32 = cap_table_lookup(table, named).rights
+            assert rights == (CAP_RIGHT_SERVE | CAP_RIGHT_SEED), "GRANT includes SEED"
+            let child: u32 = process()
+            let seeded: CapHandle = cap_seed(table, named, cap_table_get(child))
+            assert cap_handle_is_valid(seeded), "the child gets it"
+            assert cap_table_lookup(cap_table_get(child), seeded).rights == CAP_RIGHT_SERVE, "alone"
+        Err(_) =>
+            assert false, "narrow"
+    0
+
+[[test]]
+fn test_service_a_sessions_connect_right_reaches_its_children() -> i32
+    let session: u32 = holder("inherited", CAP_RIGHT_CONNECT | CAP_RIGHT_INHERIT, 1)
+    let child: u32 = process()
+    assert cap_inherit_ambient(session, child, 1).is_ok(), "inherit"
+    assert cap_process_has(child, CAP_TYPE_SERVICE, CAP_RIGHT_CONNECT), "the session's name"
+    let service: u32 = holder("inherited", CAP_RIGHT_CONNECT, 1)
+    let helper: u32 = process()
+    assert cap_inherit_ambient(service, helper, 1).is_ok(), "inherit"
+    assert not cap_process_has(helper, CAP_TYPE_SERVICE, CAP_RIGHT_CONNECT), "not without INHERIT"
+    0
+
+[[test]]
+fn test_service_resolver_is_a_name_served_with_the_resolver_capability() -> i32
+    let client: u32 = process()
+    cap_table_insert(cap_table_get(client), CAP_TYPE_RESOLVER, CAP_RIGHT_READ, 0)
+    assert service_serve_resolver(client).is_err(), "a client's capability"
+    let resolvd: u32 = process()
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_GRANT
+    cap_table_insert(cap_table_get(resolvd), CAP_TYPE_RESOLVER, rights, 0)
+    assert service_active_resolver().is_none(), "nobody serves it"
+    assert service_serve_resolver(resolvd).is_ok(), "resolvd's"
+    assert service_active_resolver().unwrap_or(0) == resolvd, "and it is the server"
+    assert connect_code(resolvd, "resolver") == PERM, "it connects nobody"
+
+    let second: u32 = process()
+    cap_table_insert(cap_table_get(second), CAP_TYPE_RESOLVER, rights, 0)
+    assert service_serve_resolver(second).is_err(), "one resolver at a time"
+    let named: u32 = holder("resolver", CAP_RIGHT_SERVE, 0)
+    assert serve_code(named, "resolver", false) == EXIST, "through the registry too"
+    cap_table_free_pid(resolvd)
+    assert service_serve_resolver(second).is_ok(), "the exit freed it"
+    0
+
+[[test]]
+fn test_service_a_wait_can_leave_the_inbox_alone() -> i32
+    let server: u32 = holder("patient", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("patient", CAP_RIGHT_CONNECT, 0)
+    assert serve_code(server, "patient", false) == ACTIVE, "serve"
+    assert connect_code(client, "patient") == 0, "connect"
+    var keeping: WaitPlan = wait_plan_new()
+    keeping.leave_inbox()
+    assert not waitset_pending(@keeping, server as u64), "the record ends no wait"
+    assert waitset_collect(@keeping, server as u64, 8).count == 0, "nor is it taken"
+    assert attached(server).handle != 0, "it is there for the next wait"
+    0

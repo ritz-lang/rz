@@ -1,0 +1,85 @@
+# Harland Syscall Runtime - Service names
+#
+# ServiceServe, ServiceHandover, ServiceConnect and ServiceNarrow: the
+# caller's registers become checked values here, and ipc/service.ritz acts
+# for the calling process.
+# Each sys_*_handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
+# syscall/runtime/entry.ritz: syscall_table_init.
+
+import io { disable_interrupts, enable_interrupts }
+import serial { StrView }
+import ritzlib.result { Result }
+import mm.uptr { uptr_check_read }
+import syscall.errno { Errno }
+import cap.types { CapHandle, cap_handle_pack, cap_handle_unpack }
+import ipc.service {
+    ServiceError, ServiceName, SERVICE_NAME_MAX, service_connect, service_handover,
+    service_narrow, service_serve,
+}
+import syscall.runtime.process { current_pid }
+
+# Set in ServiceServe's answer when the caller waits as the standby.
+const SEAT_STANDBY: u64 = 1 << 32
+
+# ServiceNarrow's `spec` is the rights in the low half and the grant word in
+# the high half.
+const SPEC_GRANT_SHIFT: u64 = 32
+
+# The name at user address `ptr`, copied. Errno.Inval for one no service may
+# have, Errno.Fault when it can't be read.
+fn name_in(ptr: u64, len: u64) -> Result<ServiceName, Errno>
+    if len == 0 or len > SERVICE_NAME_MAX as u64
+        return Err(Errno.Inval)
+    if uptr_check_read(ptr as *u8, len) != 0
+        return Err(Errno.Fault)
+    match ServiceName.new(StrView { ptr: ptr as *u8, len: len as i64 })
+        Ok(name) => Ok(name)
+        Err(e) => Err(e.errno())
+
+# service_serve(name, len, standby) -> the service's id, with SEAT_STANDBY
+# when the caller waits, or -errno. `standby` is 0 or 1.
+pub fn sys_service_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdx > 1
+        return Errno.Inval as i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    match service_serve(current_pid(), @name, rdx == 1)
+        Ok(seat) =>
+            match seat
+                Active(id) => id as i64
+                Standby(id) => (id as u64 | SEAT_STANDBY) as i64
+        Err(e) => e.errno() as i64
+
+# service_handover(name, len) -> 0 or -errno.
+pub fn sys_service_handover_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    match service_handover(current_pid(), @name)
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
+
+# service_connect(name, len) -> the caller's end of the channel or -errno.
+# IF=0 until the record is posted, as ResolverAttach's.
+pub fn sys_service_connect_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    disable_interrupts()
+    let connected: Result<CapHandle, ServiceError> = service_connect(current_pid(), @name)
+    enable_interrupts()
+    match connected
+        Ok(handle) => cap_handle_pack(handle) as i64
+        Err(e) => e.errno() as i64
+
+# service_narrow(handle, name, len, spec) -> the new handle or -errno.
+pub fn sys_service_narrow_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rsi, rdx)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let rights: u32 = r10 as u32
+    let grant: u32 = (r10 >> SPEC_GRANT_SHIFT) as u32
+    match service_narrow(current_pid(), cap_handle_unpack(rdi), @name, rights, grant)
+        Ok(handle) => cap_handle_pack(handle) as i64
+        Err(e) => e.errno() as i64

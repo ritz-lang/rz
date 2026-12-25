@@ -1,7 +1,7 @@
 # svcd_trial: svcd's side of `svc rehearse` and `svc swap`
 # (docs/NETD_LIVE_SWAP.md section 4, src/svc_rehearse.ritz): the control
-# page a `control = true` service is started with, the request queue,
-# the copy of a live service's state, and the candidate's sandbox.
+# page a `control = true` service is started with, the copy of a live
+# service's state, and the candidate's sandbox.
 #
 # A candidate runs in a fresh job under `system` with exact capabilities:
 # no device and nothing of the live service's but, with `state`, a
@@ -16,33 +16,23 @@
 import ritzlib.cap { CapHandle, CAP_RIGHT_GRANT }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fs {
-    list_dir, mkdir_all, path_exists, path_join, read_file, rename, unlink, write_file,
-}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE, shm_notify, shm_wait }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 import ritzlib.instant { Instant }
-import driver_abi.wait { WaitEvent, WaitRequest, WaitSource }
+import driver_abi.wait { WAIT_KEEP_INBOX, WaitEvent, WaitRequest, WaitSource }
 import svc_control {
     AnswerError, CHECK_SCHEMA_FLAG, CONTROL_BYTES, Control, ControlOp, ControlRefusal,
     EXIT_SCHEMA_READS, EXIT_SCHEMA_REFUSED, LAPS_MAX, SCHEMA_BYTES, control_at, refusal_in,
 }
-import svc_rehearse {
-    Outcome, Request, REQUESTS_SUBDIR, REQUEST_SUFFIX, VERDICT_SUFFIX, parse_request,
-}
 
-# Where the queues of services directories in /etc are, by their full path.
-const RUN_REQUESTS_DIR: StrView = "/run/svcd/requests"
-# A verdict while svcd writes it, before the rename that publishes it.
-const PART_SUFFIX: StrView = ".part"
 # The largest state a copy carries: a netd at its caps (256 connections,
 # their buffers and holds) fits.
 pub const STATE_COPY_BYTES: i64 = 16 * 1024 * 1024
@@ -198,13 +188,14 @@ impl ControlShm
                 return true
 
     # One ShmWait on the page for the service's DATA, at most `ms`: true
-    # when the DATA came.
+    # when the DATA came. A client that connects to svcd meanwhile stays for
+    # svcd's own wait.
     fn park(self: @ControlShm, ms: i64) -> bool
         var source = WaitSource.of(self.shm.handle as u64, EVENT_DATA)
         var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
         var req = WaitRequest {
             sources: @source, source_count: 1, out_cap: 1, out: @event,
-            deadline: ms as u64, out_count: 0, flags: 0
+            deadline: ms as u64, out_count: 0, flags: WAIT_KEEP_INBOX,
         }
         match shm_wait(span_of_bytes<WaitRequest>(@&req))
             Ok(n) => n == WAIT_COLLECTED and req.out_count == 1 and (event.bits & EVENT_DATA) != 0
@@ -438,80 +429,3 @@ fn schema_verdict(code: Option<i32>, buffer: @Shm) -> Result<(), SchemaError>
                 Some(why) => Err(SchemaError.Unreadable(why))
                 None => Err(SchemaError.NoVerdict)
         Err(_) => Err(SchemaError.NoVerdict)
-
-# A request waiting in the queue: its file and what it asks, or why it is
-# refused.
-pub struct Queued
-    path: String
-    asked: Result<Request, String>
-
-# The requests directory of the svcd that supervises services directory
-# `dir`: below `dir`, or in RAM below RUN_REQUESTS_DIR for one in /etc,
-# which is read-only.
-pub fn requests_dir(dir: StrView) -> String
-    if not dir.starts_with("/etc/")
-        return path_join(dir, REQUESTS_SUBDIR)
-    var queue: String = string_from(RUN_REQUESTS_DIR)
-    queue.push_str(dir)
-    queue
-
-# The first request in `dir`'s queue that has no verdict yet.
-pub fn next_request(dir: StrView) -> Option<Queued>
-    let queue: String = requests_dir(dir)
-    let names: Vec<String> = match list_dir(queue.as_view())
-        Ok(n) => n
-        Err(_) => return None
-    for i in 0..names.len()
-        let file: StrView = names[i].as_view()
-        if not file.ends_with(REQUEST_SUFFIX)
-            continue
-        let path: String = path_join(queue.as_view(), file)
-        if path_exists(verdict_path(path.as_view()).as_view())
-            continue
-        let asked: Result<Request, String> = match read_file(path.as_view())
-            Ok(text) =>
-                match parse_request(text.as_view())
-                    Ok(r) => Ok(r)
-                    Err(e) => Err(e.describe())
-            Err(e) =>
-                var why: String = string_new()
-                format_into(@&why, "unreadable (errno {e.code()})")
-                Err(why)
-        return Some(Queued { path: path, asked: asked })
-    None
-
-# Where request `path`'s verdict goes: beside it, its request suffix, if
-# it has one, swapped for the verdict's.
-pub fn verdict_path(path: StrView) -> String
-    var stem: StrView = path
-    if path.ends_with(REQUEST_SUFFIX)
-        stem = path.take(path.len - REQUEST_SUFFIX.len)
-    var out: String = string_from(stem)
-    out.push_str(VERDICT_SUFFIX)
-    out
-
-# Answer request `path`: its verdict line beside it, the request removed.
-# The verdict is written aside and renamed into place, so `svc`, polling
-# for it, never reads a verdict half written.
-pub fn finish_request(path: StrView, outcome: Outcome, detail: StrView)
-    let line: String = outcome.line(detail)
-    print("[svcd] {line.as_view()}")
-    let verdict: String = verdict_path(path)
-    var part: String = string_from(verdict.as_view())
-    part.push_str(PART_SUFFIX)
-    match write_file(part.as_view(), line.as_view())
-        Ok(_) =>
-            match rename(part.as_view(), verdict.as_view())
-                Ok(_) => pass
-                Err(e) =>
-                    let _ = unlink(part.as_view())
-                    print("[svcd] could not write the verdict of {path} (errno {e.code()})\n")
-        Err(e) => print("[svcd] could not write the verdict of {path} (errno {e.code()})\n")
-    let _ = unlink(path)
-
-# Make the requests directory, so a client can write into it.
-pub fn make_requests_dir(dir: StrView)
-    let queue: String = requests_dir(dir)
-    match mkdir_all(queue.as_view())
-        Ok(_) => pass
-        Err(e) => print("[svcd] no requests directory {queue.as_view()} (errno {e.code()})\n")
