@@ -17,3 +17,9 @@ def payload_mismatch(variant: str, slot: str, found: str) -> str:
     `Err(e)` with `e: i64` in a `Result<i32, Errno>`.  ritz1 says the same
     words for an integer local (ritz1/src/payload_type.ritz)."""
     return f"`{variant}`'s payload is `{slot}` but this argument has type `{found}`"
+
+
+# `Some(v)`, `None`, `Ok(v)` or `Err(v)` in a slot of another type.  ritz1 says
+# the same words (ritz1/src/literal_slot.ritz).
+NO_ENUM_CONTEXT = ("variant constructor has no enum context: the parameter or slot it goes "
+                   "into is not an Option/Result")

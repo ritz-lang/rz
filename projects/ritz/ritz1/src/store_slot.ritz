@@ -43,6 +43,62 @@ pub fn store_slot(sm: @&Sema, st: *Stmt) -> Option<SemaTy>
             ss_element(sm, @field, st.while_cond)
         _ => None
 
+# The levels of the slot assignment `st` fills through a pointer, `*x` or
+# `x[i]`, when it holds a `**T` or deeper.
+pub fn store_slot_levels(sm: @&Sema, st: *Stmt) -> Option<SemaPtrLevels>
+    var target: Expr = Expr { kind: ExprKind.Index, right: st.while_cond }
+    let owner: Expr = Expr { kind: ExprKind.Ident, ident: st.var_name }
+    var base: Expr = Expr { kind: ExprKind.Member, ident: st.assign_target }
+    target.left = @base
+    match st.kind
+        StmtKind.Assign =>
+            if st.assign_target.len > 0 or st.if_cond == null
+                return None
+            return ss_place_levels(sm, st.if_cond)
+        StmtKind.IndexAssign =>
+            base.kind = ExprKind.Ident
+        StmtKind.LocalFieldIndexAssign =>
+            base.left = @owner
+        StmtKind.MemberIndexAssign =>
+            base.left = st.if_cond
+        _ => return None
+    ss_place_levels(sm, @target)
+
+fn ss_place_levels(sm: @&Sema, e: *Expr) -> Option<SemaPtrLevels>
+    if e.kind != ExprKind.Index and (e.kind != ExprKind.Unary or e.op != OpKind.Deref)
+        return None
+    if e.kind == ExprKind.Index and (e.right == null or e.right.kind == ExprKind.Range)
+        return None
+    match ss_written(sm, e)
+        Some(tr) =>
+            let written: Option<SemaPtrLevels> = ss_written_levels(sm, tr)
+            if written.is_some()
+                return written
+        None => pass
+    let held: SemaPtrLevels = match sx_ptr_levels_into(sm, e)
+        Some(whole) => whole
+        None =>
+            if e.kind != ExprKind.Index
+                return None
+            var base: SemaPtrLevels = sx_ptr_levels_into(sm, e.left)?
+            base.levels -= 1
+            base
+    if held.levels >= 2 then Some(held) else None
+
+# The levels of the written type `tr`; None for one level or none, and for a
+# generic's T.
+fn ss_written_levels(sm: @&Sema, tr: *TypeRef) -> Option<SemaPtrLevels>
+    var levels: i32 = 0
+    var at: *TypeRef = tr
+    while at != null and (at.kind == TypeKind.Ptr or at.kind == TypeKind.PtrPtr)
+        levels += 1
+        at = at.pointee
+    if at == null or levels < 2
+        return None
+    if at.kind == TypeKind.Struct and not sema_named_type(sm, tr_name(at))
+        return None
+    Some(SemaPtrLevels { levels: levels, inner: at.kind, name: tr_name(tr) })
+
 fn ss_place(sm: @&Sema, e: *Expr) -> Option<SemaTy>
     if e.kind == ExprKind.Unary and e.op == OpKind.Deref
         return ss_deref(sm, e.operand)
@@ -88,6 +144,11 @@ fn ss_element(sm: @&Sema, x: *Expr, i: *Expr) -> Option<SemaTy>
         Some(t) => return ss_through_buffer(sm, t)
         None => pass
     var b: SemaTy
+    if x.kind == ExprKind.Unary and x.op == OpKind.Deref
+        # `(*p)[i]` of a pointer to an array is `p[i]`.
+        sema_expr_ty(sm, x.operand, @b)
+        if ss_is_pointer(b.kind) and b.pointee == TypeKind.Array
+            return ss_element(sm, x.operand, i)
     sema_expr_ty(sm, x, @b)
     if b.kind == TypeKind.Unknown
         ss_lent_array(sm, x, @&b)

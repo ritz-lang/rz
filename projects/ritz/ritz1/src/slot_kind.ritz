@@ -38,6 +38,8 @@ import bool_check    # bool_sema_report_pos, sbk_member_field
 import call_check    # slot_kind_fit, SlotFit, sk_eprint_slot / _value / _kind
 import let_check     # another_struct_source
 import literal_slot  # literal_ret_pointee
+import field_slot { eprint_source_type }
+import check_state { ArmSlot, FieldSlot }
 import store_slot    # what `*p` and `x[i]` hold
 
 fn sk_report(sm: @&Sema, line: i32, col: i32) -> bool
@@ -62,13 +64,75 @@ fn sk_eprint_emitted_value(f: @SlotFit)
     lowered.value_ref = TypeKind.Ptr
     sk_eprint_value(@lowered)
 
+# --- A pointer to a pointer -----------------------------------------------------
+
+# The misfit of `v` in a slot that holds a pointer to a pointer; the pointer
+# values among them are ref_value's.
+fn sk_deep_fit(sm: @&Sema, v: *Expr) -> SlotFit
+    var f: SlotFit = skf_value(sm, v)
+    if v.kind == ExprKind.StringLit
+        f = skf_named(ValueClass.Struct, "StrView")
+    f.misfit = if f.value_class == ValueClass.Struct then SlotMisfit.Agg else skf_into_ptr(@f)
+    f
+
+fn sk_eprint_levels(slot: @SemaPtrLevels)
+    for _ in 0..slot.levels
+        eprint_char('*')
+    if slot.inner == TypeKind.Struct
+        eprint_source_type(slot.name)
+    else
+        sk_eprint_kind(slot.inner)
+
+# The levels of a slot declared as the pointer kind `t`, whose inner-pointee
+# slot is `inner`; None unless it is a `**T` or deeper.
+fn sk_levels(t: TypeKind, inner: i32, tname: StrView) -> Option<SemaPtrLevels>
+    let levels: i32 = ptr_ptr_slot_levels(inner)
+    if t != TypeKind.PtrPtr or levels < 2
+        return None
+    Some(SemaPtrLevels { levels: levels, inner: ptr_ptr_slot_inner(inner), name: tname })
+
+# `st` stores its value into `into`, a `slot` that is a pointer to a pointer.
+fn sk_store_deep(sm: @&Sema, st: *Stmt, into: StoreTarget, slot: @SemaPtrLevels)
+    let f: SlotFit = sk_deep_fit(sm, st.assign_value)
+    if f.misfit == SlotMisfit.Fits or not sk_report(sm, st.span.line, st.span.col)
+        return
+    if f.misfit == SlotMisfit.Num
+        eprints("cannot assign ")
+        sk_eprint_value(@f)
+        eprints(" to ")
+        sk_eprint_levels(slot)
+        eprint_char('\n')
+        return
+    sk_eprint_target(into)
+    eprints("cannot store ")
+    sk_eprint_emitted_value(@f)
+    eprints(" to ")
+    sk_eprint_levels(slot)
+    eprints(": mismatching types\n")
+
+fn sk_decl_deep(sm: @&Sema, st: *Stmt, slot: @SemaPtrLevels)
+    let f: SlotFit = sk_deep_fit(sm, st.var_init)
+    if f.misfit == SlotMisfit.Fits or not sk_report(sm, st.span.line, st.span.col)
+        return
+    eprints("cannot initialize ")
+    sk_eprint_levels(slot)
+    eprints(" with ")
+    sk_eprint_value(@f)
+    eprint_char('\n')
+
 # --- let / var ------------------------------------------------------------------
 
 # A `let` / `var` with a declared type: its initialiser lands in it.
 pub fn slot_kind_decl(sm: @&Sema, st: *Stmt)
     if st.var_init == null or st.var_declared_type == TypeKind.Void
         return
+    sm.arms.land(st.var_init, ArmSlot.Decl(st))
     let tname: StrView = st.var_type_name
+    match sk_levels(st.var_declared_type, st.var_inner_pointee_type, tname)
+        Some(slot) =>
+            sk_decl_deep(sm, st, @slot)
+            return
+        None => pass
     let f: SlotFit = slot_kind_fit(sm, st.var_init, st.var_declared_type, tname, st.var_pointee_type, 0)
     let k: SlotMisfit = f.misfit
     if k == SlotMisfit.Fits or not sk_report(sm, st.span.line, st.span.col)
@@ -87,15 +151,6 @@ pub fn slot_kind_decl(sm: @&Sema, st: *Stmt)
     eprints(" with ")
     sk_eprint_value(@f)
     eprint_char('\n')
-
-# An `if` / `match` initialiser is the struct its arms are, which Sema knows
-# only once it has walked them.
-pub fn slot_kind_decl_arms(sm: @&Sema, st: *Stmt)
-    if st.var_init == null
-        return
-    match st.var_init.kind
-        ExprKind.If | ExprKind.Match => slot_kind_decl(sm, st)
-        _ => pass
 
 # --- A whole array --------------------------------------------------------------
 
@@ -233,10 +288,20 @@ fn sk_eprint_stored_slot(t: TypeKind, tname: StrView, f: *SlotFit)
 fn sk_store_field(sm: @&Sema, st: *Stmt, fd: *StructField)
     if fd == null or fd.field_type == TypeKind.Array
         return
+    match sk_levels(fd.field_type, fd.inner_pointee_type, fd.field_type_name)
+        Some(slot) =>
+            sk_store_deep(sm, st, StoreTarget.Field(fd.name), @slot)
+            return
+        None => pass
     sk_store(sm, st, StoreTarget.Field(fd.name), fd.field_type, fd.field_type_name, fd.ptr_pointee)
 
 # `*p = v` and `x[i] = v`.
 fn sk_store_place(sm: @&Sema, st: *Stmt)
+    match store_slot_levels(sm, st)
+        Some(held) =>
+            sk_store_deep(sm, st, StoreTarget.Place, @held)
+            return
+        None => pass
     let slot: SemaTy = match store_slot(sm, st)
         Some(t) => t
         None => return
@@ -256,6 +321,7 @@ fn sk_store_place(sm: @&Sema, st: *Stmt)
 # `x = v`, a field store and a store through a pointer or into an element, in
 # each form the parser splits one into.
 pub fn slot_kind_assign(sm: @&Sema, st: *Stmt)
+    sm.arms.land(st.assign_value, ArmSlot.Store(st))
     match st.kind
         StmtKind.Assign =>
             if st.assign_target.len > 0
@@ -288,9 +354,15 @@ pub fn slot_kind_assign(sm: @&Sema, st: *Stmt)
 
 fn sk_store_local(sm: @&Sema, st: *Stmt)
     let v: *SemaVar = sema_find_local(sm, st.assign_target)
-    if v == null
-        return
     let into: StoreTarget = StoreTarget.Local(st.assign_target)
+    if v == null
+        sk_store_global(sm, st, into)
+        return
+    match sk_levels(v.kind, v.inner, v.type_name)
+        Some(slot) =>
+            sk_store_deep(sm, st, into, @slot)
+            return
+        None => pass
     match store_slot_lent_scalar(v)
         Some(slot) =>
             sk_store(sm, st, into, slot.kind, slot.name, slot.pointee)
@@ -298,6 +370,18 @@ fn sk_store_local(sm: @&Sema, st: *Stmt)
         None => pass
     let t: TypeKind = if v.narrow != TypeKind.Void then v.narrow else v.kind
     sk_store(sm, st, into, t, v.type_name, v.pointee)
+
+fn sk_store_global(sm: @&Sema, st: *Stmt, into: StoreTarget)
+    let g: *GlobalVarDef = sbk_global(sm, st.assign_target)
+    if g == null or g.var_type == TypeKind.Array
+        return
+    match sk_levels(g.var_type, g.inner_pointee_type, g.pointee_type_name)
+        Some(slot) =>
+            sk_store_deep(sm, st, into, @slot)
+            return
+        None => pass
+    let name: StrView = if g.var_type == TypeKind.Struct then g.type_name else g.pointee_type_name
+    sk_store(sm, st, into, g.var_type, name, g.pointee_type)
 
 # --- A struct literal's fields --------------------------------------------------
 
@@ -315,7 +399,8 @@ pub fn slot_kind_struct_lit(sm: @&Sema, e: *Expr)
             None => pass
         fi = fi.next
 
-fn sk_field(sm: @&Sema, sd: *StructDef, fd: *StructField, v: *Expr)
+pub fn sk_field(sm: @&Sema, sd: *StructDef, fd: *StructField, v: *Expr)
+    sm.arms.land(v, ArmSlot.Field(FieldSlot { owner: sd, field: fd, at: v.span }))
     if fd.field_type == TypeKind.Array
         return
     let tname: StrView = fd.field_type_name
@@ -350,6 +435,7 @@ pub fn slot_kind_return(sm: @&Sema, st: *Stmt)
     let v: *Expr = st.return_value
     if fd == null or v == null
         return
+    sm.arms.land(v, ArmSlot.Return(st))
     let tname: StrView = fd.return_type_name
     let f: SlotFit = slot_kind_fit(sm, v, fd.return_type, tname, literal_ret_pointee(tname), 0)
     let k: SlotMisfit = f.misfit

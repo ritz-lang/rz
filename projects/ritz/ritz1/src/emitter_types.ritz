@@ -402,6 +402,11 @@ pub fn resolve_expr_struct_name(s: @&EmitterState, e: *Expr) -> StrView
             if e.ident.ptr != null and e.ident.len > 0
                 return e.ident
             return no_name()
+        # Text out of an `if` / `match`: what Sema noted of its arms.
+        ExprKind.If | ExprKind.Match =>
+            let text: StrView = e.value_ty_name
+            if is_layout_equiv_pair(text, "Span$u8") or is_layout_equiv_pair(text, "StrView")
+                return text
         _ => pass
     no_name()
 
@@ -1338,6 +1343,17 @@ pub struct ElemRecord
 fn elem_record(elem: TypeKind, pointee: i32, name: StrView) -> ElemRecord
     ElemRecord { elem: elem, pointee: pointee, name: name }
 
+# What `f`, the `data` or `ptr` field of a Vec or Span, records of a pointer
+# element; a TypeKind.Void .elem for any other.
+fn buffer_elem_record(f: *StructField) -> ElemRecord
+    let holds_pointers: bool = f != null and f.field_type == TypeKind.PtrPtr
+    if not holds_pointers or f.inner_pointee_type == (TypeKind.Void as i32)
+        return elem_record(TypeKind.Void, TypeKind.Void as i32, no_name())
+    let extra: i32 = ptr_slot_extra(f.inner_pointee_type)
+    if extra == 0
+        return elem_record(TypeKind.Ptr, f.inner_pointee_type, f.field_type_name)
+    elem_record(TypeKind.PtrPtr, ptr_slot_deepen(f.inner_pointee_type, 0 - 1), f.field_type_name)
+
 # What the array that `b` = `a[i]` indexes records of its element: the element's
 # kind, what it points at (U for `[N]*U`, the packed inner-pointee slot for
 # `[N]**U`) and the struct name.  TypeKind.Void in .elem when `b`
@@ -1356,6 +1372,9 @@ pub fn array_elem_record(s: @&EmitterState, b: *Expr) -> ElemRecord
         if lv_var_type(view) == TypeKind.PtrPtr
             return elem_record(TypeKind.Ptr, lv_inner_pointee_type(view), lv_name(view))
         return none
+    # `v[i]` of a `Vec<*U>` or a `Span<*U>`.
+    if view != null
+        return buffer_elem_record(through_buffer(s, view))
     match nd_index_shape(s, b)
         Some(nd) =>
             if nd.depth == nd.shape.rank
@@ -1427,7 +1446,9 @@ pub fn expr_is_pointer(s: @&EmitterState, x: *Expr) -> bool
 pub fn is_array_elem_index(s: @&EmitterState, e: *Expr) -> bool
     if e == null or e.kind != ExprKind.Index or e.left == null or e.left.kind != ExprKind.Index
         return false
-    array_elem_pointee_kind(s, e.left) != TypeKind.Void
+    # `[]` sees through a pointer to a Vec, a Span or a String.
+    let pointee: NamedKind = array_elem_pointee(s, e.left)
+    pointee.kind != TypeKind.Void and not name_is_indexable(pointee.name)
 
 # True when `e` is `b[i][j]` over a `b: [N]**T` element (or deeper),
 # which indexes the `**T` b[i] as a pointer: `*(b[i] + j)`.  A range isn't one.
@@ -2077,7 +2098,10 @@ pub fn get_deref_store_type(s: @&EmitterState, ptr_expr: *Expr) -> TypeKind
             # `*(*(pp + i) + k) = v`.
             return deref_ptr_ptr_elem_type(s, base)
         ExprKind.Unary =>
-            # `**pp = v`.
+            # `**pp = v`: a T, or the pointer `*pp` points at.
+            let behind: i32 = ptr_levels_of(s, ptr_expr).levels - 1
+            if behind >= 1
+                return if behind == 1 then TypeKind.Ptr else TypeKind.PtrPtr
             return deref_ptr_ptr_elem_type(s, ptr_expr)
         ExprKind.Call | ExprKind.Method =>
             return call_deref_store_type(s, ptr_expr)
@@ -3076,7 +3100,10 @@ fn index_through_element(s: @&EmitterState, inner: *Expr) -> *LocalVar
     let outer: *LocalVar = index_through(s, inner)
     if outer == null
         # An array's element, which `inner` names in place: `xs[i].ptr`.
-        let elem: StrView = index_struct_value_name(s, inner)
+        # So is a pointer to one it holds.
+        var elem: StrView = index_struct_value_name(s, inner)
+        if unnamed(elem)
+            elem = array_elem_pointee(s, inner).name
         if unnamed(elem) or not name_is_indexable(elem)
             return null
         return indexable_element(s, elem)

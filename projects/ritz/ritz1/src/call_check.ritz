@@ -75,6 +75,7 @@ import field_slot    # eprint_source_type
 import payload_check # a variant's payload in its fields
 import print_check   # what a print literal can't print
 import unreachable_call   # UNREACHABLE
+import check_state { ArgSlot, ArmSlot }
 import ritzlib.memory
 import ritzlib.str
 import ritzlib.strview
@@ -304,8 +305,8 @@ fn cc_sure_int(sm: @&Sema, a: *Expr) -> i32
 # The struct argument `a` statically points at, or an empty view (the
 # emitter's arg_pointee_struct): `@x` / `@&x` of a struct local,
 # a `:&` struct param or a struct field; `x` a local `*T` / `@T` / `@&T`, T a
-# struct; a call or method whose declared return is one (Sema's
-# typer).  Anything else is empty: it fails open on shapes it cannot type.
+# struct; a call or method whose declared return is one, or an element that is
+# (Sema's typer).  Anything else is empty: it fails open on shapes it cannot type.
 fn cc_pointee_struct(sm: @&Sema, a: *Expr) -> StrView
     var name: StrView = strview_empty()
     match a.kind
@@ -341,7 +342,7 @@ fn cc_pointee_struct(sm: @&Sema, a: *Expr) -> StrView
             if v.pointee != TypeKind.Struct
                 return strview_empty()
             name = v.type_name
-        ExprKind.Call | ExprKind.Method =>
+        ExprKind.Call | ExprKind.Method | ExprKind.Index =>
             var t: SemaTy
             let k: TypeKind = sema_expr_ty(sm, a, @t)
             if (k != TypeKind.Ptr and k != TypeKind.Ref and k != TypeKind.MutRef) or t.pointee != TypeKind.Struct
@@ -562,7 +563,7 @@ pub struct SlotFit
     value_ref: TypeKind      # a pointer value's own kind: Ptr, or Ref / MutRef for `@T` / `@&T`
 
 # A fit of nothing found yet: no class on either side, `pointee` the slot's.
-fn skf_new(pointee: TypeKind) -> SlotFit
+pub fn skf_new(pointee: TypeKind) -> SlotFit
     SlotFit {
         misfit: SlotMisfit.Fits,
         slot_class: SlotClass.Unknown,
@@ -575,7 +576,7 @@ fn skf_new(pointee: TypeKind) -> SlotFit
     }
 
 # A value of class `class` whose type is named `name`.
-fn skf_named(class: ValueClass, name: StrView) -> SlotFit
+pub fn skf_named(class: ValueClass, name: StrView) -> SlotFit
     var v: SlotFit = skf_new(TypeKind.Void)
     v.value_class = class
     v.name = name
@@ -589,7 +590,7 @@ fn skf_int_name(t: TypeKind) -> StrView
 
 # The value side of `a`: its class (ValueClass.Unknown when it has none here), its
 # type's name, and a pointer's pointee.
-fn skf_value(sm: @&Sema, a: *Expr) -> SlotFit
+pub fn skf_value(sm: @&Sema, a: *Expr) -> SlotFit
     match a.kind
         ExprKind.NilLit =>
             return skf_named(ValueClass.Null, "null")
@@ -793,12 +794,8 @@ pub fn slot_kind_fit(sm: @&Sema, a: *Expr, t: TypeKind, name_sv: StrView, pointe
             skf_verdict(slot, v, skf_scalar_slot(@slot, @v, t, name_sv))
 
 # The value side of `a`, refused by a struct slot: as skf_value, with the type
-# of an `if`'s arms and of the address of a pointer (`@*u8`) spelled too.
+# of the address of a pointer (`@*u8`) spelled too.
 fn skf_refused_value(sm: @&Sema, a: *Expr) -> SlotFit
-    if a.kind == ExprKind.If and a.args != null
-        let first: *MatchArm = a.args as *MatchArm
-        if first.body != null
-            return skf_refused_value(sm, first.body)
     let v: SlotFit = skf_value(sm, a)
     if v.value_class != ValueClass.Unknown or a.kind != ExprKind.Unary or a.operand == null
         return v
@@ -811,6 +808,9 @@ fn skf_refused_value(sm: @&Sema, a: *Expr) -> SlotFit
 
 # Value `a` in the struct slot `slot`, named `name_sv`.
 fn skf_struct_slot(sm: @&Sema, a: *Expr, slot: SlotFit, name_sv: StrView, other: i32) -> SlotFit
+    # An `if` / `match` is judged by its arms, each in this slot (arm_slot).
+    if a.kind == ExprKind.If or a.kind == ExprKind.Match
+        return slot
     # A C-string literal into a StrView / `Span<u8>` is literal_slot's.
     if a.kind == ExprKind.CstringLit and skf_is_view(name_sv)
         return slot
@@ -868,7 +868,7 @@ fn skf_ptr_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
     SlotMisfit.Num
 
 # A value into a pointer slot.
-fn skf_into_ptr(v: @SlotFit) -> SlotMisfit
+pub fn skf_into_ptr(v: @SlotFit) -> SlotMisfit
     match v.value_class
         Float => SlotMisfit.Agg
         Int => if not skf_wide_int(v.name) then SlotMisfit.Num else SlotMisfit.Fits
@@ -927,13 +927,25 @@ fn cc_num_error(sm: @&Sema, a: *Expr, argno: i32, p: *Param, fit: *SlotFit)
     sk_eprint_value(fit)
     eprint_char('\n')
 
-# Each argument of `fname(args)` against `params`, numbered from `argno`.
-fn cc_kinds(sm: @&Sema, fname_sv: StrView, argno: i32, params: *Param, args: *Expr, num: i32)
+# Argument `value` of `arg`, against its param.
+pub fn cc_argument(sm: @&Sema, value: *Expr, arg: @ArgSlot)
+    cc_kind(sm, arg.fname, arg.argno, value, arg.param, arg.named as i32)
+    if arg.named
+        ca_scalar_ptr(sm, arg.call, arg.fname, arg.argno, value, arg.param)
+
+# Each argument of `call`, `fname(args)`, against `params`, numbered from
+# `argno`; `named` for a call of a named fn.
+fn cc_kinds(sm: @&Sema, fname_sv: StrView, call: *Expr, argno: i32, params: *Param, named: bool)
     var p: *Param = params
-    var a: *Expr = args
+    var a: *Expr = call.args
     var n: i32 = argno
     while p != null and a != null
-        cc_kind(sm, fname_sv, n, a, p, num)
+        sm.arms.land(a, ArmSlot.Argument(ArgSlot {
+            call: call, fname: fname_sv, argno: n, param: p, named: named, at: a.span
+        }))
+        cc_kind(sm, fname_sv, n, a, p, named as i32)
+        if named
+            ca_scalar_ptr(sm, call, fname_sv, n, a, p)
         p = p.next
         a = a.next
         n = n + 1
@@ -1020,7 +1032,7 @@ fn cc_method(sm: @&Sema, e: *Expr, fd: *FnDef, recv: i32)
     var p: *Param = fd.params
     if recv == 1
         p = p.next
-    cc_kinds(sm, e.ident, 1 + recv, p, e.args, 0)
+    cc_kinds(sm, e.ident, e, 1 + recv, p, false)
     ca_args(sm, e, e.ident, 1 + recv, p, e.args)
 
 # --- Free calls ------------------------------------------------------------------
@@ -1174,7 +1186,7 @@ pub fn call_check_call(sm: @&Sema, e: *Expr)
         # named `<expression>` as ritz0 names it.
         let sig: *FnDef = sbk_value_fn_sig(sm, e.left)
         if sig != null and not cc_arity(sm, e.span.line, e.span.col, "<expression>", sig, e.args)
-            cc_kinds(sm, "<expression>", 1, sig.params, e.args, 0)
+            cc_kinds(sm, "<expression>", e, 1, sig.params, false)
             ca_args(sm, e, "<expression>", 1, sig.params, e.args)
         return
     if cc_variant_ctor(sm, e)
@@ -1207,7 +1219,7 @@ pub fn call_check_call(sm: @&Sema, e: *Expr)
     # R10's `C_get(c)` of a `self:&` method lends c:
     # that param is a bare `self:&` or an `@&C`, neither of which cc_kind
     # judges, so it needs no lent view here.
-    cc_kinds(sm, full, 1, fd.params, e.args, (v == null) as i32)
+    cc_kinds(sm, full, e, 1, fd.params, v == null)
     # What each argument points at, against the params the
     # emitter lowers the call with: `C_get(c)` lends c to a `self:&`.
     var cf: *FnDef = fd
@@ -1745,6 +1757,26 @@ fn ca_struct_ptr(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *E
         eprints(" != *")
         eprint_bytes(want)
         eprint_char('\n')
+
+# A pointer to a scalar, or to a pointer, where a `@S` / `@&S` goes: it
+# points at no S.
+fn ca_scalar_ptr(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
+    let want: StrView = ca_param_struct(sm, p)
+    if want.ptr == null or p.param_type == TypeKind.Ptr
+        return
+    let got: SlotFit = skf_value(sm, arg)
+    let at_struct: bool = got.value_depth == 1 and got.value_pointee == TypeKind.Struct
+    if got.value_class != ValueClass.Ptr or at_struct
+        return
+    if not ca_report(sm, call, arg, fname_sv, argno)
+        return
+    eprints("parameter `")
+    eprint_bytes(p.name)
+    eprints(if p.param_type == TypeKind.MutRef then "` is declared `@&" else "` is declared `@")
+    eprint_bytes(want)
+    eprints("` but its argument is a `")
+    sk_eprint_value(@got)
+    eprints("`\n")
 
 # --- Arrays ---
 

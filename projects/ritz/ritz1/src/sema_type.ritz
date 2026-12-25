@@ -123,6 +123,11 @@ fn sema_fn_ret_ty(fd: *FnDef, t: *SemaTy) -> TypeKind
         pointee = primitive_type_from_name(fd.return_type_name)
         if pointee == TypeKind.Void and fd.return_type_name.len > 0
             pointee = TypeKind.Struct
+        # `-> @&i64` records its i64 only on the reference it returns.
+        if pointee == TypeKind.Void and fd.ret_ref != null and primitive_name_len(fd.ret_ref.param_pointee_type) > 0
+            pointee = fd.ret_ref.param_pointee_type
+        if fd.ret_ptr_array != null
+            pointee = TypeKind.Array
     sema_ty_set(t, fd.return_type, fd.return_type_name, pointee, fd.ret_fn_sig)
 
 fn sema_call_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
@@ -354,26 +359,40 @@ pub fn sema_arr_elem(a: *SemaTy, t: *SemaTy) -> TypeKind
         return sema_ty_set(t, k, a.name, TypeKind.Struct, null)
     sema_ty_set(t, k, a.name, TypeKind.Void, null)
 
+# The field holding the elements of the Vec, Span or String `bt`, or of the one
+# it points at; null for anything else.
+fn sema_buffer_field(sm: @&Sema, bt: *SemaTy) -> *StructField
+    if bt.kind != TypeKind.Struct and (not sema_is_ptr_kind(bt.kind) or bt.pointee != TypeKind.Struct)
+        return null
+    if not name_is_indexable(bt.name)
+        return null
+    let st: *StructDef = sema_find_struct(sm, bt.name)
+    if st == null
+        return null
+    match find_buffer_field(st)
+        Some(at) => get_field_type(st, at)
+        None => null
+
 # The element of a Vec, Span or String, or of what a pointer or reference to
 # one points at, `bt`: its kind (a String's bytes are u8, a Vec's or Span's
-# what its `data` / `ptr` field points at) and struct name.  Unknown for
-# anything else.  through_named_elem's sees_through / indexes_itself.
+# what its `data` / `ptr` field points at) and struct name, and what a pointer
+# element points at.  Unknown for anything else.  through_named_elem's
+# sees_through / indexes_itself.
 pub fn sema_buffer_ty(sm: @&Sema, bt: *SemaTy, t: *SemaTy) -> TypeKind
-    let kind: TypeKind = bt.kind
-    if kind != TypeKind.Struct and (not sema_is_ptr_kind(kind) or bt.pointee != TypeKind.Struct)
-        return sema_ty_none(t)
-    if not name_is_indexable(bt.name)
+    let f: *StructField = sema_buffer_field(sm, bt)
+    if f == null
         return sema_ty_none(t)
     if bt.name.eq("String")
         return sema_ty_set(t, TypeKind.U8, strview_empty(), TypeKind.Void, null)
-    let st: *StructDef = sema_find_struct(sm, bt.name)
-    if st == null
-        return sema_ty_none(t)
-    let idx: i32 = match find_buffer_field(st)
-        Some(at) => at
-        None => return sema_ty_none(t)
-    let f: *StructField = get_field_type(st, idx)
-    sema_ty_set(t, ptr_field_elem_kind(f), f.field_type_name, TypeKind.Void, null)
+    let elem: TypeKind = ptr_field_elem_kind(f)
+    if elem != TypeKind.Ptr
+        return sema_ty_set(t, elem, f.field_type_name, TypeKind.Void, null)
+    if ptr_ptr_slot_levels(f.inner_pointee_type) > 2
+        return sema_ty_set(t, TypeKind.Ptr, f.field_type_name, TypeKind.Ptr, null)
+    var pointee: TypeKind = ptr_ptr_slot_inner(f.inner_pointee_type)
+    if pointee == TypeKind.Struct and not sema_named_type(sm, f.field_type_name)
+        pointee = TypeKind.Void
+    sema_ty_set(t, TypeKind.Ptr, f.field_type_name, pointee, null)
 
 # The element of `b` (`b[i]`, or what `for x in b` binds): of an array local,
 # global or field (a row of an N-D one), of the `[N]T` a `*[N]T` local's view
@@ -970,7 +989,9 @@ pub fn sema_expr_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
         ExprKind.Member =>
             return sema_member_ty(sm, e, t)
         _ => pass
-    if (k == ExprKind.If or k == ExprKind.Match) and e.value_ty_name.ptr != null
+    if k == ExprKind.If or k == ExprKind.Match
+        if e.value_ty_name.ptr == null
+            return sx_arm_pointer_ty(sm, e, t)
         # the struct its first typed arm yields, which the walk
         # notes as it leaves that arm (sema_note_arm_value); unknown before.
         return sema_ty_set(t, TypeKind.Struct, e.value_ty_name, TypeKind.Void, null)
@@ -983,6 +1004,25 @@ pub fn sema_expr_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
             return sema_try_ty(sm, e, t)
         _ => pass
     sema_ty_none(t)
+
+# The first arm of the `if` / `match` `e` that is a pointer Sema can type from
+# outside the arm, or null.
+fn sx_pointer_arm(sm: @&Sema, e: *Expr) -> *Expr
+    var arm: *MatchArm = e.args as *MatchArm
+    while arm != null
+        if not arm.is_pass and arm.body != null
+            var held: SemaTy
+            if sema_is_ptr_kind(sema_expr_ty(sm, arm.body, @held)) and held.pointee != TypeKind.Void
+                return arm.body
+        arm = arm.next
+    null
+
+# The pointer an `if` / `match` of pointers yields.
+fn sx_arm_pointer_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
+    let arm: *Expr = sx_pointer_arm(sm, e)
+    if arm == null
+        return sema_ty_none(t)
+    sema_expr_ty(sm, arm, t)
 
 # The kind of `e`: a TYPE_*, or TypeKind.Unknown.
 pub fn sema_expr_type(sm: @&Sema, e: *Expr) -> TypeKind
@@ -1203,7 +1243,8 @@ fn sx_last(sm: @&Sema, name_sv: StrView) -> *SemaVar
     v
 
 # The `let` / `var` sema_walk just bound: a written `[N]T` or `*[N]T`, or an
-# unannotated pointer whose initialiser is one (`let q = p`, `p + k`, `@a`).
+# unannotated pointer whose initialiser is one (`let q = p`, `p + k`, `@a`,
+# `f()`).
 pub fn sema_index_note_decl(sm: @&Sema, st: *Stmt)
     let v: *SemaVar = sx_last(sm, st.var_name)
     if v == null
@@ -1239,7 +1280,7 @@ pub fn sema_index_note_decl(sm: @&Sema, st: *Stmt)
 
 # The element of the `[N]T` initialiser `init` points at (and its N-D shape
 # into *shape, its U into *pointee): a pointer local that has one, under any
-# `+ k` / `- k`, or `@a` / `@&a` of a `[N]T` local.
+# `+ k` / `- k`, `@a` / `@&a` of a `[N]T` local, or a call returning one.
 fn sx_init_elem(sm: @&Sema, init: *Expr, shape: **ArrayShape, pointee: *TypeKind) -> TypeKind
     *pointee = TypeKind.Void
     var x: *Expr = init
@@ -1254,6 +1295,13 @@ fn sx_init_elem(sm: @&Sema, init: *Expr, shape: **ArrayShape, pointee: *TypeKind
             *pointee = a.elem_pointee
             return a.index_elem
         return TypeKind.Void
+    if x.kind == ExprKind.Call
+        let fd: *FnDef = sx_call_fn(sm, x)
+        if fd == null or fd.ret_ptr_array == null
+            return TypeKind.Void
+        *shape = fd.ret_ptr_array.param_pointee_array_shape
+        *pointee = fd.ret_ptr_array.param_pointee_array_elem_pointee
+        return fd.ret_ptr_array.param_pointee_array_elem_type
     if x.kind != ExprKind.Ident
         return TypeKind.Void
     let p: *SemaVar = sema_find_local(sm, x.ident)
@@ -1379,7 +1427,18 @@ pub fn sema_note_elem_init(sm: @&Sema, st: *Stmt)
                 return
             sema_note_ptr_levels(lv, pl.levels, pl.inner, pl.name, ref_kind)
             sx_note_init_levels(init, pl.levels, pl.inner, pl.name)
-        None => pass
+        None => sx_note_held_pointer(sm, init)
+
+# `let p = v[i]` with `v: Vec<*T>`, or an `if` of pointers: the emitter's local
+# is the `*T` Sema binds.
+fn sx_note_held_pointer(sm: @&Sema, init: *Expr)
+    if init.kind != ExprKind.Index and init.kind != ExprKind.If and init.kind != ExprKind.Match
+        return
+    var t: SemaTy
+    if sema_expr_ty(sm, init, @t) != TypeKind.Ptr
+        return
+    if t.pointee == TypeKind.Struct or primitive_name_len(t.pointee) > 0
+        sx_note_init_levels(init, 1, t.pointee, t.name)
 
 # ---- The slot type the emitter reads -----------
 #
@@ -2420,7 +2479,8 @@ fn sx_array_elem_pointee_kind(sm: @&Sema, x: *Expr) -> TypeKind
 fn sx_is_array_elem_index(sm: @&Sema, e: *Expr) -> bool
     if e == null or e.kind != ExprKind.Index or e.left == null or e.left.kind != ExprKind.Index
         return false
-    sx_array_elem_pointee_kind(sm, e.left) != TypeKind.Void
+    var name: StrView = strview_empty()
+    sx_array_elem_pointee(sm, e.left, @name) != TypeKind.Void and not name_is_indexable(name)
 
 # True when `x` (past any `+ k`) is an array element `a[i]` or its address
 # `@a[i]` (elem_rooted).
@@ -2465,6 +2525,20 @@ fn sx_addr_of_elem_levels(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
         return None
     Some(sx_levels(ptr_ptr_slot_levels(pointee) + 1, ptr_ptr_slot_inner(pointee), name))
 
+# The levels of `x[i]`, an element of a Vec or Span of `**T`; None for any other.
+fn sx_buffer_elem_levels(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
+    if x.left == null or x.right == null or x.right.kind == ExprKind.Range
+        return None
+    var held: SemaTy
+    sema_expr_ty(sm, x.left, @held)
+    let f: *StructField = sema_buffer_field(sm, @held)
+    if f == null or f.field_type != TypeKind.PtrPtr
+        return None
+    let levels: i32 = ptr_ptr_slot_levels(f.inner_pointee_type) - 1
+    if levels < 2
+        return None
+    Some(sx_levels(levels, ptr_ptr_slot_inner(f.inner_pointee_type), f.field_type_name))
+
 # The static pointer levels of `x`, as emitter_core's ptr_levels_of reads
 # them, with the innermost pointee (a struct's name too); None for a plain
 # `*T` base or no pointer.
@@ -2472,6 +2546,8 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
     if x == null
         return None
     match x.kind
+        ExprKind.If | ExprKind.Match =>
+            return sx_ptr_levels_into(sm, sx_pointer_arm(sm, x))
         ExprKind.Binary =>
             if x.op == OpKind.Add or x.op == OpKind.Sub
                 return sx_ptr_levels_into(sm, x.left)
@@ -2520,6 +2596,8 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
             var elem: TypeKind = TypeKind.Void
             var el_name: StrView = strview_empty()
             sx_array_elem_record(sm, x, @elem, @slot, @el_name)
+            if elem == TypeKind.Void
+                return sx_buffer_elem_levels(sm, x)
             if elem != TypeKind.PtrPtr
                 return None
             name = el_name
@@ -2530,8 +2608,8 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
             slot = x.cast_ptr_kind
             name = x.ident
         ExprKind.Call =>
-            # `f -> **S`. The FnDef names S with a `ptr_` per
-            # level past two (monomorph's spelling); only a struct answers.
+            # `f -> **T`. The FnDef names T with a `ptr_` per
+            # level past two (monomorph's spelling).
             let fd: *FnDef = sx_call_fn(sm, x)
             if fd == null or fd.return_type != TypeKind.PtrPtr or fd.return_type_name.ptr == null
                 return None
@@ -2540,9 +2618,14 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
             while name.len > 4 and name.starts_with("ptr_")
                 name = name.skip(4)
                 extra = extra + 1
-            if sema_find_struct(sm, name) == null
+            var leaf: TypeKind = primitive_type_from_name(name)
+            if leaf != TypeKind.Void
+                name = strview_empty()
+            else if sema_find_struct(sm, name) != null
+                leaf = TypeKind.Struct
+            else
                 return None
-            slot = ptr_slot_deepen((TypeKind.Struct as i32), extra)
+            slot = ptr_slot_deepen(leaf as i32, extra)
         _ =>
             return None
     let levels: i32 = ptr_ptr_slot_levels(slot)

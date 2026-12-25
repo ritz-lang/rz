@@ -171,10 +171,13 @@ fn rv_writes_shared(sm: @&Sema, stmt: *Stmt) -> bool
 fn rv_check_write(sm: @&Sema, stmt: *Stmt)
     if not rv_writes_shared(sm, stmt)
         return
-    # `(*p).f = v` starts at the `(`, and the place at the `*`.
+    # A target in parentheses starts at the `(`, and the place inside it.
     var col: i32 = stmt.span.col
+    let target: *Expr = stmt.if_cond as *Expr
     if stmt.kind == StmtKind.MemberAssign or stmt.kind == StmtKind.MemberIndexAssign
         col = col + 1
+    else if stmt.kind == StmtKind.Assign and stmt.assign_target.len == 0 and target != null
+        col = target.span.col
     rv_error(sm, stmt.span.line, col, "cannot write through an `@T`: make it `@&T`\n")
 
 # `e` is a mutable borrow of its operand.
@@ -847,7 +850,7 @@ fn rv_is_span(slot: *RefTy) -> bool
 # --- The tails of a slot -------------------------------------------------------------
 
 fn rv_note(sm: @&Sema, e: *Expr, slot: *RefTy)
-    sm.rv.tails.push(RvTail { e: e, slot: *slot })
+    sm.rv.tails.push(RvTail { e: e, slot: *slot, arg_depth: sm.rv.arg_depth })
 
 fn rv_note_arms(sm: @&Sema, arms: *MatchArm, slot: *RefTy)
     var arm: *MatchArm = arms
@@ -890,7 +893,10 @@ fn rv_landed(sm: @&Sema, e: *Expr)
     for i in 0..tails.len()
         let t: *RvTail = tails.get_ptr(i)
         if t.e == e
+            let around: i32 = sm.rv.arg_depth
+            sm.rv.arg_depth = t.arg_depth
             rv_into(sm, e, @t.slot)
+            sm.rv.arg_depth = around
             return
 
 # --- A value lands in a slot ---------------------------------------------------------
@@ -942,7 +948,7 @@ fn rv_into(sm: @&Sema, e: *Expr, slot: *RefTy)
         let part: RefTy = rv_element(slot)
         rv_elements(sm, e, @part)
         return
-    if rv_literal_into_span(sm, e, slot)
+    if rv_literal_into_span(sm, e, slot) or rv_deep_misfit(sm, e, slot)
         return
     match rv_ty(sm, e)
         Some(found) =>
@@ -1136,16 +1142,77 @@ fn rv_mangled_array(kind: TypeKind, r: StrView) -> Option<RefTy>
 # judges `@n` of any type the tables name as another type, and a `:&` param
 # bare is a value; `@q` of a `*U` and a `**U` value stay unjudged.  It keeps T
 # (`inner`, a `**T`'s inner-pointee slot, and a struct T's name) in ptr_pointee
-# and held_name, so a `*T` value is judged as the value it is; a
-# `***T` keeps none.
+# and held_name, so a `*T` value is judged as the value it is; every depth
+# keeps its levels and T for rv_deep_misfit.
 fn rv_ptr_ptr_slot(inner: i32, name_sv: StrView) -> RefTy
+    let levels: i32 = ptr_ptr_slot_levels(inner)
+    if levels < 2
+        return ref_new(TypeKind.Ptr, TypeKind.Ptr, strview_empty())
+    rv_deep_slot(levels, ptr_ptr_slot_inner(inner), name_sv)
+
+fn rv_deep_slot(levels: i32, innermost: TypeKind, name_sv: StrView) -> RefTy
     var slot: RefTy = ref_new(TypeKind.Ptr, TypeKind.Ptr, strview_empty())
-    if ptr_ptr_slot_levels(inner) != 2
-        return slot
-    slot.ptr_pointee = ptr_ptr_slot_inner(inner)
-    if slot.ptr_pointee == TypeKind.Struct
+    slot.levels = levels
+    slot.innermost = innermost
+    if innermost == TypeKind.Struct
         slot.held_name = name_sv
+    if levels == 2
+        slot.ptr_pointee = innermost
     slot
+
+# How many pointers deep value `e` is, and to what; None when Sema can't say.
+fn rv_value_levels(sm: @&Sema, e: *Expr) -> Option<SemaPtrLevels>
+    match sx_ptr_levels_into(sm, e)
+        Some(known) =>
+            # A generic's `x: *T` at `T = **U` records only that T is a pointer.
+            return if ref_is_pointer(known.inner) then None else Some(known)
+        None => pass
+    if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
+        return rv_address_levels(sm, e.operand)
+    var t: SemaTy
+    if sema_expr_ty(sm, e, @t) != TypeKind.Ptr
+        return None
+    if t.pointee == TypeKind.Struct and sema_named_type(sm, t.name)
+        return Some(SemaPtrLevels { levels: 1, inner: TypeKind.Struct, name: t.name })
+    # A generic's `*T` can keep a name beside a scalar kind that isn't T's.
+    if primitive_name_len(t.pointee) == 0 or t.name.len > 0
+        return None
+    Some(SemaPtrLevels { levels: 1, inner: t.pointee, name: strview_empty() })
+
+# The levels of `@x`: one more than x's own.
+fn rv_address_levels(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
+    match rv_value_levels(sm, x)
+        Some(held) =>
+            return Some(SemaPtrLevels { levels: held.levels + 1, inner: held.inner, name: held.name })
+        None => pass
+    var t: SemaTy
+    let k: TypeKind = sema_expr_ty(sm, x, @t)
+    if primitive_name_len(k) > 0
+        return Some(SemaPtrLevels { levels: 1, inner: k, name: strview_empty() })
+    if k == TypeKind.Struct and sema_named_type(sm, t.name)
+        return Some(SemaPtrLevels { levels: 1, inner: k, name: t.name })
+    None
+
+# `e` lands in a `**T` slot or deeper: refused, and true, when it is a pointer
+# of another depth or T.  One level short of the slot's own T, it is the value
+# the slot refers to.  A `*u8` is the byte pointer, which fits any.  A call's
+# argument keeps its own words.
+fn rv_deep_misfit(sm: @&Sema, e: *Expr, slot: *RefTy) -> bool
+    if slot.levels < 2 or sm.rv.arg_depth > 0
+        return false
+    let v: SemaPtrLevels = match rv_value_levels(sm, e)
+        Some(found) => found
+        None => return false
+    if v.levels == 1 and v.inner == TypeKind.U8 or v.inner == TypeKind.Void or slot.innermost == TypeKind.Void
+        return false
+    let same: bool = v.inner == slot.innermost and (v.inner != TypeKind.Struct or v.name.eq(slot.held_name))
+    if same and v.levels == slot.levels
+        return false
+    if same and v.levels == slot.levels - 1
+        rv_error_value(sm, e, slot)
+    else
+        rv_error_other_type(sm, e)
+    true
 
 # The slot an `=` to the name `name` writes: what it holds, or a `**T` slot.
 fn rv_slot_of_name(sm: @&Sema, name_sv: StrView) -> Option<RefTy>
@@ -2264,6 +2331,9 @@ fn rv_walk_target(sm: @&Sema, stmt: *Stmt)
 
 # The slot `stmt` stores into through a pointer or an index, as Sema types it.
 fn rv_place_slot(sm: @&Sema, stmt: *Stmt) -> Option<RefTy>
+    match store_slot_levels(sm, stmt)
+        Some(held) => return Some(rv_deep_slot(held.levels, held.inner, held.name))
+        None => pass
     let t: SemaTy = store_slot(sm, stmt)?
     Some(ref_new(t.kind, t.pointee, t.name))
 
@@ -2359,9 +2429,10 @@ pub fn ref_value_check_stmt(sm: @&Sema, stmt: *Stmt)
             match ref_of_ident_in(rv_env(sm, @env), stmt.assign_target)
                 Some(found) =>
                     slot = found
-                    # `p[i]` of a `p: *[N]T` is the array's element, which store_slot types.
-                    let to_array: bool = slot.pointee == TypeKind.Array
-                    if slot.kind == TypeKind.Array or (ref_is_pointer(slot.kind) and not to_array)
+                    # `p[i]` of a `p: *[N]T` or a `p: @&Vec<T>` is an element of
+                    # what p points at, which store_slot types.
+                    let indexed_through: bool = slot.pointee == TypeKind.Array or name_is_indexable(slot.name)
+                    if slot.kind == TypeKind.Array or (ref_is_pointer(slot.kind) and not indexed_through)
                         part = Some(rv_element(@slot))
                 None => pass
             rv_into_place(sm, stmt, part)

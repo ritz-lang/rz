@@ -26,7 +26,7 @@ from monomorph_core import (instance_display_name, is_noted_instance, note_insta
 from tail_value import arm_diverges, slot_tails, value_gap, value_tails
 import array_rules
 from qualified_access import module_item_access_removed
-from type_slots import CARRIER_VARIANTS
+from type_slots import CARRIER_NAMES, CARRIER_VARIANTS, bare_variant_name
 from variant_fns import variant_fn_name
 from builtin_types import (BUILTIN_TYPES, PRIMITIVES, is_builtin_target,
                            target_spelling)
@@ -3957,6 +3957,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         expectation is restored for the argument after this one. `emit(arg)`
         is how the path emits the argument otherwise.
         """
+        self._refuse_carrier_in_other_slot(arg, param_type)
         param_enum = self._let_annotation_enum(param_type)
         if param_enum is not None and self._is_enum_variant_call(arg, param_enum):
             return self._emit_enum_variant_with_type(arg, param_enum)
@@ -7340,7 +7341,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         target = stmt.target if isinstance(stmt, rast.AssignStmt) else None
         value_expr = getattr(stmt, 'value', None)
         if m:
-            value = "null" if isinstance(value_expr, rast.NullLit) else self._type_spelling(
+            value = "null" if self._is_null_value(value_expr) else self._type_spelling(
                 m.group(1), self._infer_ritz_type(value_expr) if value_expr is not None else None)
             slot = self._type_spelling(
                 m.group(2), self._assign_target_ritz_type(target) if target is not None
@@ -7356,6 +7357,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return let_rules.another_struct_field(target.field, *pair)
             return f"cannot assign to field `{target.field}`: {llvm_msg}"
         return llvm_msg
+
+    @staticmethod
+    def _is_null_value(expr: Optional[rast.Expr]) -> bool:
+        """`null`, or an `if` / `match` whose every arm is."""
+        tails = list(value_tails(expr))
+        return bool(tails) and all(isinstance(tail, rast.NullLit) for tail in tails)
 
     def _assign_target_ritz_type(self, target: rast.Expr) -> Optional[rast.Type]:
         """The type of the local, struct field, `*p` or `x[i]` being assigned,
@@ -12674,6 +12681,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # a `c"..."` is a bare `*u8` with no length, so a
                 # `{ ptr, len }` slot read garbage (`.len` was 120).
                 self._refuse_cstring_in_view(tail, tail_slot)
+            elif fit:
+                self._refuse_carrier_in_other_slot(tail, tail_slot)
             if wants_ptr:
                 self._ptr_tails.add(id(tail))
             elif fit:
@@ -12788,6 +12797,27 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return
         raise EmitError(f'a `c"..."` literal is a `*u8`, not a `{name}`: '
                         f'write a plain `"..."` literal', self._value_span(tail))
+
+    def _refuse_carrier_in_other_slot(self, tail: rast.Expr,
+                                      slot: Optional[rast.Type]) -> None:
+        """`Some(v)`, `None`, `Ok(v)` and `Err(v)` build the Option or Result
+        their slot names.  A number, a struct or a pointer names none,
+        and resolving the constructor anyway would name whichever instance the
+        program happens to have."""
+        if getattr(tail, 'bare_carrier', False):
+            return
+        name = bare_variant_name(tail)
+        if name not in CARRIER_NAMES or self.variant_declarers.get(name):
+            return
+        while isinstance(slot, rast.RefType):
+            slot = resolve_alias_in(slot.inner, self.type_aliases)
+        if isinstance(slot, rast.PtrType):
+            raise EmitError(enum_rules.NO_ENUM_CONTEXT, self._value_span(tail))
+        if not isinstance(slot, rast.NamedType):
+            return
+        struct = self._get_specialized_type_name(slot) if slot.args else slot.name
+        if slot.name in PRIMITIVES or struct in self.struct_types:
+            raise EmitError(enum_rules.NO_ENUM_CONTEXT, self._value_span(tail))
 
     def _check_literal_fits(self, tail: rast.Expr, slot: rast.Type) -> None:
         """A literal that can't be `slot` is an error wherever it is (#2341)."""

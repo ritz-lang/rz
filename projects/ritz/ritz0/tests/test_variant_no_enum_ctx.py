@@ -163,9 +163,6 @@ EQ = {
 _LOCATED = "this constructor's type can't be inferred here: bind it with a typed `let` first"
 # Each row: the source, and the constructor the error is at.
 NO_ENUM = {
-    "some_into_i64": (_body("let x: i64 = Some(5)", "0"), "Some("),
-    "none_into_i64": (_body("let x: i64 = None", "0"), "None"),
-    "ok_into_i64_var": (_body("var x: i64 = Ok(5)", "0"), "Ok("),
     # Arms building an Option and a Result: at the first that differs.
     "arms_of_two_families": (_body("let o = if true then Some(5) else Ok(5)", "0"), "Ok("),
     # An arm's payload ritz1 can't name, as for a let.
@@ -174,6 +171,9 @@ NO_ENUM = {
 }
 # A slot that is no enum: the refusal, located too.
 NON_ENUM_SLOT = {
+    "some_into_i64": (_body("let x: i64 = Some(5)", "0"), "Some("),
+    "none_into_i64": (_body("let x: i64 = None", "0"), "None"),
+    "ok_into_i64_var": (_body("var x: i64 = Ok(5)", "0"), "Ok("),
     "array_of_i64": (_body("let a: [2]i64 = [Some(5), 1]", "0"), "Some("),
     "index_assign_i64": (_body("var a: [2]i64", "a[0] = None", "0"), "None"),
 }
