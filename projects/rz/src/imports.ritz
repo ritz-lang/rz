@@ -4,16 +4,23 @@
 # file the entry module imports, transitively. On Linux ritz0's list_deps.py
 # lists them; the Harland dev box has no Python, so this scan finds the same
 # files by the rules ritz1 resolves an import with. An ImportSearch holds
-# what ritz1's command line gives them: each `--dep <name>=<dir>` and the
-# `-I` roots, the first of which holds ritzlib/.
+# what ritz1's command line gives them: each `--dep <name>=<dir>`, each
+# `--source-root <dir>` and the `-I` roots, the first of which holds
+# ritzlib/.
 #
 #   `ns.a.b`       <dir>/a/b.ritz, for each `--dep ns=<dir>` in order, first
 #   `ritzlib.a.b`  <root>/ritzlib/a/b.ritz
-#   `src.a`        <dir>/src/a.ritz in the importing file's directory or the
-#                  nearest parent that has it (the package root, for a
-#                  package's own modules)
+#   `src.a`        <dir>/src/a.ritz in the importing file's directory, else
+#                  <source root>/src/a.ritz for each source root, else the
+#                  nearest parent of the importing file's directory that has
+#                  it (the package root, for a package's own modules)
 #   any name       then, for each root, <root>/src/a.ritz, and the workspace
 #                  probes <root>/src/lib/a.ritz and <root>/src/src/a.ritz
+#
+# A source root is not a `-I` root: ritz1 names a private symbol after the
+# file's path below the deepest `-I` root holding it, so a root only a test
+# build added would give a module's private symbols other names in a test
+# than in the package build whose object the test links.
 #
 # An import is a line that starts with `import ` or `pub import ` (imports
 # are top-level, so never indented); its name list, `{ ... }`, may run onto
@@ -44,10 +51,12 @@ pub struct DepRoot
     name: String
     dir: String
 
-# Where imports resolve: ritz1's `--dep` namespaces, in order, and its `-I`
-# roots, the first of which holds ritzlib/.
+# Where imports resolve: ritz1's `--dep` namespaces, in order, its
+# `--source-root` directories and its `-I` roots, the first of which holds
+# ritzlib/.
 pub struct ImportSearch
     namespaces: Vec<DepRoot>
+    source_roots: Vec<String>
     roots: Vec<String>
 
 impl ImportSearch
@@ -55,7 +64,9 @@ impl ImportSearch
     pub fn new(ritz_path: StrView) -> ImportSearch
         var roots: Vec<String> = vec_new<String>()
         roots.push(string_from(ritz_path))
-        ImportSearch { namespaces: vec_new<DepRoot>(), roots: roots }
+        ImportSearch {
+            namespaces: vec_new<DepRoot>(), source_roots: vec_new<String>(), roots: roots,
+        }
 
     # What the compiler searches for a package whose import namespaces are
     # `namespaces`: one `--dep` per source root of each, as the host's build
@@ -93,6 +104,20 @@ impl ImportSearch
                 return
         self.roots.push(string_from(dir))
 
+    # Add `--source-root dir` after the others, unless it is one already.
+    pub fn add_source_root(self: @&ImportSearch, dir: StrView)
+        for i in 0..self.source_roots.len
+            if self.source_roots[i].eq(dir)
+                return
+        self.source_roots.push(string_from(dir))
+
+    # The source roots, in order: each the value of one `--source-root`.
+    pub fn source_root_arguments(self: @ImportSearch) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        for i in 0..self.source_roots.len
+            out.push(string_from(self.source_roots[i].as_view()))
+        out
+
     # Each namespace as ritz1's `--dep` value, `name=dir`, in order.
     pub fn dependency_arguments(self: @ImportSearch) -> Vec<String>
         var out: Vec<String> = vec_new<String>()
@@ -127,7 +152,7 @@ impl ImportSearch
                     if is_file(candidate.as_view())
                         return Some(candidate)
         if not name.starts_with("ritzlib.")
-            match climb(rel.as_view(), from_dir)
+            match climb(rel.as_view(), from_dir, @self.source_roots)
                 Some(found) => return Some(found)
                 None => pass
         for i in 0..self.roots.len
@@ -277,13 +302,20 @@ fn is_name_byte(c: u8) -> bool
 pub fn resolve_import(name: StrView, from_dir: StrView, ritz_path: StrView) -> Option<String>
     ImportSearch.new(ritz_path).resolve(name, from_dir)
 
-# `<dir>/<rel>` for `from_dir` or the nearest of its parents that has it.
-fn climb(rel: StrView, from_dir: StrView) -> Option<String>
+# `<dir>/<rel>` for `from_dir`, else `<source root>/<rel>` for the first of
+# `source_roots` that has it, else for the nearest parent of `from_dir` that
+# has it: ritz1's order.
+fn climb(rel: StrView, from_dir: StrView, source_roots: @Vec<String>) -> Option<String>
     var dir: StrView = from_dir
-    for _ in 0..MAX_CLIMB
+    for level in 0..MAX_CLIMB
         let candidate: String = path_join(dir, rel)
         if is_file(candidate.as_view())
             return Some(candidate)
+        if level == 0
+            for i in 0..source_roots.len
+                match existing(path_join(source_roots[i].as_view(), rel))
+                    Some(found) => return Some(found)
+                    None => pass
         let parent: StrView = path_dirname(dir)
         if parent.eq(dir)
             return None
