@@ -1,0 +1,157 @@
+# svc_state: the states a service goes through and what moves it between
+# them (projects/harland/docs/SUPERVISOR.md section 15).
+#
+# Pure: a state and an event in, the next state and what svcd must do out.
+# Times are in ms on a clock the caller reads. test/test_svc_state.ritz runs
+# each row of the table on the host.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# Why svcd gave up on a service.
+pub enum Reason
+    Dependencies                # its manifest is in a cycle or names a missing service
+    Requires(i64)               # this service, which it requires, failed
+    Refused                     # its manifest asks for what svcd does not hold
+    Crashes                     # it crashed past the budget
+    NoRestart                   # it crashed, and its policy is never to restart
+
+# What a stopping service does once its job has ended.
+pub enum AfterStop
+    Rest
+    Listen
+    Start
+
+pub enum State
+    Inactive                    # only a request, a dependant or its timer starts it
+    Listening                   # a connect starts it
+    Waiting(i64)                # starts at this time, once its dependencies are settled
+    Starting                    # its program runs and is not ready
+    Ready
+    Stopping(AfterStop)              # its job is being ended
+    Failed(Reason)
+
+pub enum Event
+    Start(i64)                  # asked to start, no earlier than this
+    Listen                      # in the boot set, started on demand
+    Connect(i64)                # a client connected, at this time
+    Launch                      # its wait is over and its dependencies are settled
+    Ready                       # its program is ready
+    Finish                      # its program exited and is not wanted again
+    Retry(i64)                  # it crashed, and may start again at this time
+    GiveUp(Reason)
+    Stop
+    Restart
+    Idle                        # no client for its `idle_ms`
+    Ended(i64)                  # its job ended, at this time
+
+# What svcd does on entering a state.
+pub enum Effect
+    Nothing
+    Spawn                       # start the program
+    EndJob                      # end the job and all that runs in it
+
+pub struct Step
+    state: State
+    effect: Effect
+
+fn quiet(state: State) -> Option<Step>
+    Some(Step { state: state, effect: Effect.Nothing })
+
+fn ending(state: State) -> Option<Step>
+    Some(Step { state: state, effect: Effect.EndJob })
+
+impl State
+    # The step `event` causes; None when it can't happen in this state,
+    # which is a bug in the caller.
+    pub fn next(self: State, event: Event) -> Option<Step>
+        match self
+            Inactive => from_inactive(event)
+            Listening => from_listening(event)
+            Waiting(_) => from_waiting(event)
+            Starting => from_starting(event)
+            Ready => from_ready(event)
+            Stopping(after) => from_stopping(after, event)
+            Failed(_) => from_failed(event)
+
+    # True for a service that runs or is about to: one that stops with a
+    # service it requires.
+    pub fn is_active(self: State) -> bool
+        match self
+            Waiting(_) => true
+            Starting | Ready => true
+            Stopping(_) => true
+            Inactive | Listening => false
+            Failed(_) => false
+
+    pub fn word(self: State) -> StrView
+        match self
+            Inactive => "inactive"
+            Listening => "listening"
+            Waiting(_) => "waiting"
+            Starting => "starting"
+            Ready => "ready"
+            Stopping(_) => "stopping"
+            Failed(_) => "failed"
+
+fn from_inactive(event: Event) -> Option<Step>
+    match event
+        Start(at_ms) => quiet(State.Waiting(at_ms))
+        Listen => quiet(State.Listening)
+        GiveUp(why) => quiet(State.Failed(why))
+        _ => None
+
+fn from_listening(event: Event) -> Option<Step>
+    match event
+        Start(at_ms) => quiet(State.Waiting(at_ms))
+        Connect(at_ms) => quiet(State.Waiting(at_ms))
+        Stop => quiet(State.Inactive)
+        _ => None
+
+fn from_waiting(event: Event) -> Option<Step>
+    match event
+        Launch => Some(Step { state: State.Starting, effect: Effect.Spawn })
+        GiveUp(why) => quiet(State.Failed(why))
+        Stop => quiet(State.Inactive)
+        _ => None
+
+fn from_starting(event: Event) -> Option<Step>
+    match event
+        Ready => quiet(State.Ready)
+        _ => from_live(event)
+
+fn from_ready(event: Event) -> Option<Step>
+    match event
+        Idle => ending(State.Stopping(AfterStop.Listen))
+        _ => from_live(event)
+
+# What happens alike to a service whose program runs, ready or not.
+fn from_live(event: Event) -> Option<Step>
+    match event
+        Finish => ending(State.Inactive)
+        Retry(at_ms) => ending(State.Waiting(at_ms))
+        GiveUp(why) => ending(State.Failed(why))
+        Stop => ending(State.Stopping(AfterStop.Rest))
+        Restart => ending(State.Stopping(AfterStop.Start))
+        _ => None
+
+fn from_stopping(after: AfterStop, event: Event) -> Option<Step>
+    match event
+        Ended(at_ms) => quiet(after_stop(after, at_ms))
+        Connect(_) =>
+            match after
+                Listen => quiet(State.Stopping(AfterStop.Start))
+                Rest | Start => None
+        _ => None
+
+fn after_stop(after: AfterStop, at_ms: i64) -> State
+    match after
+        Rest => State.Inactive
+        Listen => State.Listening
+        Start => State.Waiting(at_ms)
+
+fn from_failed(event: Event) -> Option<Step>
+    match event
+        Start(at_ms) => quiet(State.Waiting(at_ms))
+        Stop => quiet(State.Inactive)
+        _ => None

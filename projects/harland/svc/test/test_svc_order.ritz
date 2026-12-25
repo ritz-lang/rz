@@ -1,0 +1,264 @@
+# Host tests for the services' dependencies (src/svc_order.ritz): the start
+# order, the faults that keep a service from starting, what a start and a
+# stop take with them, and when a dependency holds a start back.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_manifest { Manifest, parse_manifest }
+import svc_order { Gate, Graph, graph_new }
+import svc_state { Reason, State }
+
+# The graph of `services`, each written `name: key [names]`, e.g.
+# `web: requires ["net"]`; the kernel runs `kernel`.
+[[test_helper]]
+fn graph_beside(services: [StrView], kernel: [Manifest]) -> Graph
+    var manifests: Vec<Manifest> = vec_new<Manifest>()
+    for line in services
+        match line.split_once(':')
+            Some(pair) => manifests.push(manifest_of(pair.before, pair.after.trim()))
+            None =>
+                assert false, "a service is `name: dependencies`"
+    graph_new(@manifests, kernel)
+
+[[test_helper]]
+fn graph_of(services: [StrView]) -> Graph
+    let kernel: Vec<Manifest> = vec_new<Manifest>()
+    graph_beside(services, @kernel)
+
+# `deps` is TOML keys split by `;`, with the ` [` of a list for ` = [`.
+[[test_helper]]
+fn manifest_of(name: StrView, deps: StrView) -> Manifest
+    var text: String = string_new()
+    format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n")
+    var rest: StrView = deps
+    while rest.len > 0
+        let end: i64 = rest.find_byte(';')
+        match rest.take(end).trim().split_once(' ')
+            Some(pair) => format_into(@&text, "{pair.before} = {pair.after}\n")
+            None =>
+                assert false, "a dependency is `key [names]`"
+        rest = rest.skip(end + 1)
+    parse_manifest(text.as_view()).unwrap()
+
+# The names of `services` in `graph`, space-separated.
+fn names(graph: @Graph, services: @Vec<i64>) -> String
+    var out: String = string_new()
+    for i in 0..services.len()
+        if i > 0
+            out.push_str(" ")
+        out.push_str(graph.name(services[i]))
+    out
+
+[[test_helper]]
+fn expect_order(graph: @Graph, want: StrView)
+    let got: String = names(graph, @graph.order)
+    assert got.as_view().eq(want), "the start order"
+
+# Why service `i` is never started; "" when it may be.
+fn fault_text(graph: @Graph, i: i64) -> String
+    match graph.fault(i)
+        Some(f) => f.describe()
+        None => string_new()
+
+fn all_ready(n: i64) -> Vec<State>
+    var states: Vec<State> = vec_new<State>()
+    for _ in 0..n
+        states.push(State.Ready)
+    states
+
+# The gate's word and the service it names: "open", "held net", ...
+fn gate_text(graph: @Graph, i: i64, states: @Vec<State>) -> String
+    var out: String = string_new()
+    match graph.gate(i, states)
+        Open => out.push_str("open")
+        Held(on) => format_into(@&out, "held {graph.name(on)}")
+        Unstarted(on) => format_into(@&out, "unstarted {graph.name(on)}")
+        Broken(on) => format_into(@&out, "broken {graph.name(on)}")
+    out
+
+[[test]]
+fn test_independent_services_start_in_manifest_order() -> i32
+    let services: []StrView = ["a:", "b:", "c:"]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "a b c")
+    0
+
+[[test]]
+fn test_no_services_have_an_empty_order() -> i32
+    let manifests: Vec<Manifest> = vec_new<Manifest>()
+    let kernel: Vec<Manifest> = vec_new<Manifest>()
+    let g: Graph = graph_new(@manifests, @kernel)
+    expect_order(@g, "")
+    0
+
+[[test]]
+fn test_a_chain_of_each_kind_starts_from_its_end() -> i32
+    let services: []StrView = ["a: requires [\"b\"]", "b: wants [\"c\"]", "c: after [\"d\"]", "d:"]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "d c b a")
+    0
+
+[[test]]
+fn test_a_diamond_starts_its_shared_end_once_and_first() -> i32
+    let services: []StrView = [
+        "top: requires [\"left\", \"right\"]", "left: after [\"base\"]",
+        "right: wants [\"base\"]", "base:",
+    ]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "base left right top")
+    0
+
+[[test]]
+fn test_a_cycle_is_named_in_order_and_the_rest_start() -> i32
+    let services: []StrView = [
+        "a: after [\"b\"]", "b: wants [\"c\"]", "c: requires [\"a\"]", "other:",
+        "next: after [\"a\"]",
+    ]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "other next")
+    assert fault_text(@g, 0).as_view().eq("in a dependency cycle: a -> b -> c -> a")
+    assert fault_text(@g, 1).as_view().eq("in a dependency cycle: b -> c -> a -> b")
+    assert fault_text(@g, 2).as_view().eq("in a dependency cycle: c -> a -> b -> c")
+    assert g.fault(4).is_none(), "coming after a cycle is not being in it"
+    0
+
+[[test]]
+fn test_a_service_naming_itself_is_a_cycle() -> i32
+    let services: []StrView = ["a: after [\"a\"]", "b:"]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "b")
+    assert fault_text(@g, 0).as_view().eq("in a dependency cycle: a -> a")
+    0
+
+[[test]]
+fn test_a_missing_after_or_requires_is_named() -> i32
+    let services: []StrView = ["a: after [\"ghost\"]", "b: requires [\"spirit\"]", "c:"]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "c")
+    assert fault_text(@g, 0).as_view().eq("after `ghost`, which no manifest names")
+    assert fault_text(@g, 1).as_view().eq("requires `spirit`, which no manifest names")
+    0
+
+[[test]]
+fn test_a_missing_want_is_reported_and_ignored() -> i32
+    let services: []StrView = ["a: wants [\"ghost\", \"b\"]", "b:"]
+    let g: Graph = graph_of(@services)
+    expect_order(@g, "b a")
+    let missing: [String] = g.missing_wants(0)
+    assert missing.len == 1
+    assert missing[0].as_view().eq("ghost")
+    assert g.missing_wants(1).len == 0
+    0
+
+[[test]]
+fn test_a_service_the_kernel_runs_is_not_missing() -> i32
+    var kernel: Vec<Manifest> = vec_new<Manifest>()
+    kernel.push(manifest_of("netd", ""))
+    let services: []StrView = ["a: requires [\"netd\"]"]
+    let g: Graph = graph_beside(@services, @kernel)
+    expect_order(@g, "a")
+    0
+
+[[test]]
+fn test_a_start_takes_what_it_requires_and_wants_and_not_what_it_follows() -> i32
+    let services: []StrView = [
+        "a: requires [\"b\"]; after [\"x\"]", "b: wants [\"c\"]", "c:", "x:", "y: requires [\"a\"]",
+    ]
+    let g: Graph = graph_of(@services)
+    let started: Vec<i64> = g.start_set(0)
+    assert names(@g, @started).as_view().eq("c b a")
+    0
+
+[[test]]
+fn test_a_stop_takes_what_requires_it_dependants_first() -> i32
+    let services: []StrView = [
+        "base:", "mid: requires [\"base\"]", "top: requires [\"mid\"]", "fan: wants [\"base\"]",
+        "late: after [\"base\"]",
+    ]
+    let g: Graph = graph_of(@services)
+    let states: Vec<State> = all_ready(5)
+    let stopped: Vec<i64> = g.stop_order(0, @states)
+    assert names(@g, @stopped).as_view().eq("top mid base")
+    let alone: Vec<i64> = g.stop_order(2, @states)
+    assert names(@g, @alone).as_view().eq("top")
+    0
+
+[[test]]
+fn test_a_stop_leaves_what_no_running_service_ties_to_it() -> i32
+    let services: []StrView = ["base:", "mid: requires [\"base\"]", "top: requires [\"mid\"]"]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = all_ready(3)
+    states[1] = State.Failed(Reason.Crashes)
+    let stopped: Vec<i64> = g.stop_order(0, @states)
+    assert names(@g, @stopped).as_view().eq("base")
+    0
+
+[[test]]
+fn test_a_stop_of_a_service_that_never_starts_is_that_service() -> i32
+    let services: []StrView = ["a: requires [\"ghost\"]"]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = vec_new<State>()
+    states.push(State.Failed(Reason.Dependencies))
+    let stopped: Vec<i64> = g.stop_order(0, @states)
+    assert names(@g, @stopped).as_view().eq("a")
+    0
+
+[[test]]
+fn test_each_kind_waits_for_a_dependency_about_to_be_ready() -> i32
+    let services: []StrView = [
+        "dep:", "a: after [\"dep\"]", "w: wants [\"dep\"]", "r: requires [\"dep\"]",
+    ]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = all_ready(4)
+    let unready: [2]State = [State.Waiting(5), State.Starting]
+    for state in unready
+        states[0] = state
+        for i in 1..4
+            assert gate_text(@g, i, @states).as_view().eq("held dep")
+    let settled: [2]State = [State.Ready, State.Listening]
+    for state in settled
+        states[0] = state
+        for i in 1..4
+            assert gate_text(@g, i, @states).as_view().eq("open")
+    0
+
+[[test]]
+fn test_only_requires_minds_a_failed_or_inactive_dependency() -> i32
+    let services: []StrView = [
+        "dep:", "a: after [\"dep\"]", "w: wants [\"dep\"]", "r: requires [\"dep\"]",
+    ]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = all_ready(4)
+    states[0] = State.Failed(Reason.Crashes)
+    assert gate_text(@g, 1, @states).as_view().eq("open")
+    assert gate_text(@g, 2, @states).as_view().eq("open")
+    assert gate_text(@g, 3, @states).as_view().eq("broken dep")
+    let failed: Vec<i64> = g.failed_wants(2, @states)
+    assert names(@g, @failed).as_view().eq("dep")
+    assert g.failed_wants(1, @states).len() == 0
+    states[0] = State.Inactive
+    assert gate_text(@g, 1, @states).as_view().eq("open")
+    assert gate_text(@g, 2, @states).as_view().eq("open")
+    assert gate_text(@g, 3, @states).as_view().eq("unstarted dep")
+    0
+
+[[test]]
+fn test_a_requirement_that_never_starts_breaks_the_gate_even_when_stopped() -> i32
+    let services: []StrView = ["dep: after [\"dep\"]", "r: requires [\"dep\"]"]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = all_ready(2)
+    states[0] = State.Inactive
+    assert gate_text(@g, 1, @states).as_view().eq("broken dep")
+    0
+
+[[test]]
+fn test_a_failed_requirement_outranks_one_still_waiting() -> i32
+    let services: []StrView = ["slow:", "bad:", "r: requires [\"bad\", \"slow\"]"]
+    let g: Graph = graph_of(@services)
+    var states: Vec<State> = all_ready(3)
+    states[0] = State.Waiting(5)
+    states[1] = State.Failed(Reason.Crashes)
+    assert gate_text(@g, 2, @states).as_view().eq("broken bad")
+    0

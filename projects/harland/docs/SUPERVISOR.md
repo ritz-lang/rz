@@ -711,10 +711,11 @@ What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
 CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
-(`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
-and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
+(`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `after`,
+`wants`, `requires`, `restart` and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
 `queue`, `vf` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
+once its dependencies are settled (§16, `harland/svc/src/svc_order.ritz`),
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
 carries GRANT, because the kernel copies only a handle that has it; a
@@ -728,7 +729,9 @@ a request in svcd's requests directory, `/run/svcd/requests/etc/services`
 `svc rehearse` and `svc swap` do (`svc_rehearse.ritz`, NETD_LIVE_SWAP.md
 section 4): the request is renamed into place whole, and svcd answers it
 in `<request>.verdict`, `passed` or `refused`. A restart ends the service's job
-and starts it again at once, outside the crash budget. With `--binary`,
+and starts it again at once, outside the crash budget. `svc stop <name>` goes the
+same way: it ends the service after every running service that requires it
+(§16.3), and its verdict lists them. With `--binary`,
 svcd starts the service only if `<path>.sig` is a signed index (§10)
 whose chain holds and whose index (`binary_sig.ritz`) names the service
 and the binary's SHA-256; it starts its own copy, `/run/svcd/bin/<n>/<name>`,
@@ -749,7 +752,11 @@ state.
 Sections 15-25 are the design for milestone O (#7105): what makes svcd a
 complete service manager. They extend sections 3-6 and replace nothing in
 the swap (§7-9). Section 25 lists the decisions and which card builds what.
-None of it is built yet unless a section says so.
+None of it is built yet unless a section says so. Built (O1): the state table
+of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
+Until O3, a service is `ready` as soon as its program starts and a stop ends
+the job at once, with no `Drain`; until O4 and O5, nothing causes the events
+of `listening`, an idle stop or a timer; shutdown is O7's.
 
 ### 15.1 The states
 
@@ -799,8 +806,10 @@ Any pair not listed is a bug in svcd, not a case to handle.
 | `failed` | `inactive` | `svc stop`, which clears it |
 
 The machine is a pure module, `svc_state.ritz`: a state and an event in, a
-state and a list of actions out, on a clock the caller reads, as
-`svc_restart.ritz` is. Every row above is one host test.
+state and what svcd must do (spawn the program, end the job, or nothing) out,
+on a clock the caller reads, as `svc_restart.ritz` is. Every row above has a
+host test. A restart of a `waiting` service is a stop and a start: it cuts the
+backoff short.
 
 ### 15.3 What `ready` means
 
@@ -868,6 +877,7 @@ Checked when the manifests are read, and again at each start:
   and the log names the cycle in order. The rest start.
 - **A missing name** in `after` or `requires`: that service is `failed`,
   naming it. In `wants`: logged and ignored.
+- **A service the kernel runs** (`managed = "kernel"`) holds nothing back.
 - **A name that exists and is disabled** is not missing. `requires` and
   `wants` start it for this boot; `after` ignores it.
 

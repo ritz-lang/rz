@@ -18,6 +18,16 @@
 #   - svcd saw the crash and restarted the probe after 250 ms;
 #   - a manifest asking for a device capability (IRQ) is refused, by name.
 #
+# Beside it run the order_probe services, a chain by `requires` whose
+# manifests are read in the wrong order: order_top, order_mid, order_base.
+#
+#   - they start base, mid, top, and the base's crash restarts it alone;
+#   - `svc stop order_base` stops top, mid, base, and leaves order_check,
+#     which only comes after them, running;
+#   - `svc restart order_top` then starts base, mid, top again;
+#   - a cycle, a missing service and a service requiring one that can't
+#     start are each named, and never started.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -55,6 +65,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
+         "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/order_probe.elf" \
          "$INITRAMFS_TEST/hello.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -97,13 +108,14 @@ qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
 QEMU_PID=$!
 
-# mode=services never powers off: wait for the restarted probe to settle,
-# for QEMU to exit early, or for the boot cap.
+# mode=services never powers off: wait for the restarted probe to settle and
+# the order checks to end, for QEMU to exit early, or for the boot cap.
 waited=0
 while kill -0 "$QEMU_PID" 2>/dev/null; do
-    grep -aq "^\[svc_probe\] steady" "$SERIAL" && break
+    grep -aq "^\[svc_probe\] steady" "$SERIAL" \
+        && grep -aq "^\[order_probe\] checked" "$SERIAL" && break
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
-    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: no steady probe within ${TIMEOUT}s"; break; }
+    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
     sleep 1
     waited=$((waited + 1))
 done
@@ -154,9 +166,34 @@ has "[svcd] svc_probe exited 3" || fail "svcd did not see the probe's crash"
 has "[svcd] restarting svc_probe in 250 ms" || fail "svcd did not restart the probe after 250 ms"
 has "[svc_probe] steady" || fail "the restarted probe did not settle"
 
+# Every start and stop of the chain, in the order svcd made them.
+moves=$(sed -n 's/^\[svcd\] \(started\|stopped\) order_\(top\|mid\|base\) pid .*/\1 \2/p' "$LOG" | paste -sd, -)
+want="started base,started mid,started top"
+want+=",started base"
+want+=",stopped top,stopped mid,stopped base"
+want+=",started base,started mid,started top"
+[ "$moves" = "$want" ] || fail "the chain moved '$moves', not '$want'"
+has "[svcd] order_base exited 3" || fail "svcd did not see order_base crash"
+has "passed: stopped order_top, order_mid, order_base" || fail "svc stop did not list what it stopped"
+has "[order_probe] stop order_base exited 0" || fail "svc stop did not pass"
+has "[order_probe] restart order_top exited 0" || fail "svc restart did not pass"
+[ "$(grep -ac "^\[svcd\] started order_check " "$LOG")" -eq 1 ] || fail "order_check did not run exactly once"
+has "[svcd] stopped order_check" && fail "a stop reached a service that only comes after it"
+
+has '[svcd] order_top wants `order_ghost`, which no manifest names' || fail "the missing want was not named"
+has "[svcd] order_cycle_x not started: in a dependency cycle: order_cycle_x -> order_cycle_y -> order_cycle_x" \
+    || fail "order_cycle_x's cycle was not named"
+has "[svcd] order_cycle_y not started: in a dependency cycle: order_cycle_y -> order_cycle_x -> order_cycle_y" \
+    || fail "order_cycle_y's cycle was not named"
+has '[svcd] order_lost not started: requires `order_ghost`, which no manifest names' \
+    || fail "order_lost's missing requirement was not named"
+has "[svcd] order_heir failed: requires order_lost, which failed" || fail "order_heir did not fail with order_lost"
+has "[order_probe] restart order_lost exited 1" || fail "a restart of order_lost was not refused"
+grep -aqE "^\[svcd\] started order_(cycle_x|cycle_y|lost|heir) " "$LOG" && fail "a service that can't start was started"
+
 if [ "$ok" -eq 0 ]; then
-    echo "--- serial (svcd, svc_probe, init) ---"
-    grep -aE "^\[(svcd|svc_probe|init)\]" "$LOG" | tail -n 60
+    echo "--- serial (svcd, the probes, init) ---"
+    grep -aE "^\[(svcd|svc_probe|order_probe|init)\]" "$LOG" | tail -n 60
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
     exit 1
@@ -164,4 +201,6 @@ fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
 echo "PASS: the crashed probe came back after 250 ms in a new job with the same capabilities"
 echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was refused; an IRQ manifest was refused"
+echo "PASS: a chain by requires started base first, stopped base last and outlived the base's crash"
+echo "PASS: a cycle, a missing service and what requires one were named and not started"
 exit 0
