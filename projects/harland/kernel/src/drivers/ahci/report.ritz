@@ -1,0 +1,155 @@
+# The AHCI driver's log lines. Each is built whole and logged in one klog
+# call: another driver's interrupt can log between two calls, and its line
+# would land inside this one.
+
+import klog { klog, klog_line, KlogLine }
+import drivers.ahci.identify { IdentifyInfo }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# Where a controller sits on the PCI bus, logged as BB:DD.F.
+pub struct PciAddress
+    bus: u8
+    device: u8
+    function: u8
+
+# What the second, interrupt-driven read of a disk gave.
+pub enum ReadBack
+    Same
+    Different
+    Failed
+
+# One disk's read with interrupts on.
+pub struct MsiRead
+    waited: u64                 # commands that waited on the vector
+    interrupted: u64            # what the vector's count advanced by
+    data: ReadBack
+
+# The interrupt-remapping entry an MSI message goes through.
+pub struct MsiRoute
+    irte: u32
+    dest: u32                   # the APIC ID it reaches
+
+impl PciAddress
+    # "[ahci] BB:DD.F", the start of every controller's line.
+    fn controller_line(self: @PciAddress) -> KlogLine
+        var line: KlogLine = klog_line()
+        line.text("[ahci] ")
+        line.hex(self.bus as u64, 2)
+        line.text(":")
+        line.hex(self.device as u64, 2)
+        line.text(".")
+        line.hex(self.function as u64, 1)
+        line
+
+    # "[ahci] BB:DD.F port P: ", the start of every port's line.
+    fn port_line(self: @PciAddress, port: i32) -> KlogLine
+        var line: KlogLine = self.controller_line()
+        line.text(" port ")
+        line.dec(port as i64)
+        line.text(": ")
+        line
+
+    # `what` happened to the controller, or why it is not driven.
+    pub fn log_controller(self: @PciAddress, what: StrView)
+        var line: KlogLine = self.controller_line()
+        line.text(": ")
+        line.text(what)
+        line.text("\n")
+        klog(line.view())
+
+    # `what` happened on the port, or why its disk is skipped.
+    pub fn log_port(self: @PciAddress, port: i32, what: StrView)
+        var line: KlogLine = self.port_line(port)
+        line.text(what)
+        line.text("\n")
+        klog(line.view())
+
+    # The controller is in RAID mode, so it is not driven.
+    pub fn log_raid_mode(self: @PciAddress, vendor: u16, device: u16)
+        var line: KlogLine = self.controller_line()
+        line.text(" [")
+        line.hex(vendor as u64, 4)
+        line.text(":")
+        line.hex(device as u64, 4)
+        line.text("] is a RAID-mode SATA controller (class 01:04): not driven. ")
+        line.text("Set SATA mode to AHCI in firmware setup.\n")
+        klog(line.view())
+
+    # How many disks the controller has.
+    pub fn log_disk_count(self: @PciAddress, disks: u32)
+        var line: KlogLine = self.controller_line()
+        line.text(": ")
+        line.udec(disks as u64)
+        line.text(if disks == 1 then " disk\n" else " disks\n")
+        klog(line.view())
+
+    # The disk IDENTIFY found on the port.
+    pub fn log_disk(self: @PciAddress, port: i32, info: @IdentifyInfo)
+        var line: KlogLine = self.port_line(port)
+        line.text(info.model())
+        line.text(" ")
+        line.text(info.serial())
+        line.text(", ")
+        line.udec(info.sectors)
+        line.text(" sectors, 512-byte sectors")
+        if info.write_cache
+            line.text(", write cache")
+        line.text("\n")
+        klog(line.view())
+
+    # The hash of LBAs 1 to `last`; None when they could not be read.
+    pub fn log_fingerprint(self: @PciAddress, port: i32, last: u32, hash: Option<u64>)
+        var line: KlogLine = self.port_line(port)
+        line.text("LBA 1-")
+        line.udec(last as u64)
+        match hash
+            Some(h) =>
+                line.text(" fnv1a=")
+                line.udec(h)
+            None => line.text(" read failed")
+        line.text("\n")
+        klog(line.view())
+
+    # The controller's MSI message is on; `route` when it is remapped.
+    pub fn log_msi_on(self: @PciAddress, vector: u8, route: Option<MsiRoute>)
+        var line: KlogLine = self.controller_line()
+        line.text(": MSI on, vector ")
+        line.udec(vector as u64)
+        match route
+            Some(r) =>
+                line.text(", IRTE ")
+                line.udec(r.irte as u64)
+                line.text(" -> APIC ID ")
+                line.udec(r.dest as u64)
+            None => pass
+        line.text("\n")
+        klog(line.view())
+
+    # How LBAs 1 to `last` read on the vector compared with the polled read.
+    pub fn log_msi_read(self: @PciAddress, port: i32, last: u32, read: MsiRead)
+        var line: KlogLine = self.port_line(port)
+        line.text("MSI read LBA 1-")
+        line.udec(last as u64)
+        line.text(" waited=")
+        line.udec(read.waited)
+        line.text(", interrupted=")
+        line.udec(read.interrupted)
+        match read.data
+            ReadBack.Same => line.text(", data: same\n")
+            ReadBack.Different => line.text(", data: DIFFERENT\n")
+            ReadBack.Failed => line.text(", read failed\n")
+        klog(line.view())
+
+# Every controller's counts: interrupts taken, commands that waited, and
+# those that completed with no interrupt.
+pub fn log_msi_totals(interrupts: u64, waited: u64, missed: u64)
+    var line: KlogLine = klog_line()
+    line.text("[ahci] msi interrupts: ")
+    line.udec(interrupts)
+    line.text(", commands waited: ")
+    line.udec(waited)
+    line.text(", completions without one: ")
+    line.udec(missed)
+    line.text("\n")
+    klog(line.view())

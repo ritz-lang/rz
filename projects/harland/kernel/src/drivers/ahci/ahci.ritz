@@ -18,7 +18,6 @@
 # nothing. PxIS and then the port's IS bit are cleared after each command. An
 # HBA with no MSI capability stays polled; INTx is never used.
 
-import klog { klog, klog_dec, klog_udec }
 import io { memory_barrier, cpu_pause, rdtsc, interrupts_enabled, disable_interrupts, enable_interrupts }
 import ritzlib.span { span_from_ptr }
 import drivers.pci {
@@ -30,6 +29,7 @@ import mm.pmm { pmm_alloc_page, pmm_free_page, PAGE_SIZE }
 import mm.heap { kalloc, kfree }
 import arch.x86_64.tsc { tsc_hz }
 import arch.x86_64.tsc_calc { tsc_deadline, tsc_deadline_passed }
+import drivers.ahci.report { PciAddress, MsiRead, MsiRoute, ReadBack }
 import drivers.ahci.regs {
     ahci_port_reg, ahci_pi_has, ahci_class_action, ahci_sig_kind, ahci_rf_read,
     ahci_rf_write, ahci_handoff_init, ahci_handoff_step, AhciHandoff,
@@ -150,32 +150,8 @@ fn ahci_r32(bar: u64, off: u32) -> u32
 fn ahci_w32(bar: u64, off: u32, value: u32)
     volatile_store((bar + off as u64) as *u32, value)
 
-fn log_hex(value: u32, width: i32)
-    var i: i32 = width - 1
-    while i >= 0
-        let shift: u32 = (i * 4) as u32
-        let nib: u32 = (value >> shift) & 0xF
-        var ch: [1]u8
-        if nib < 10
-            ch[0] = (48 + nib) as u8
-        else
-            ch[0] = (87 + nib) as u8
-        klog(StrView { ptr: @ch[0], len: 1 })
-        i = i - 1
-
-fn log_bdf(pci: *PciDevice)
-    log_hex((*pci).bus as u32, 2)
-    klog(":")
-    log_hex((*pci).device as u32, 2)
-    klog(".")
-    log_hex((*pci).function as u32, 1)
-
-fn log_id(pci: *PciDevice)
-    klog("[")
-    log_hex((*pci).vendor_id as u32, 4)
-    klog(":")
-    log_hex((*pci).device_id as u32, 4)
-    klog("]")
+fn address_of(pci: *PciDevice) -> PciAddress
+    PciAddress { bus: pci.bus, device: pci.device, function: pci.function }
 
 fn ahci_elapsed_ms(start: u64) -> i64
     let hz: u64 = tsc_hz()
@@ -225,22 +201,14 @@ fn ahci_quiesce(pci: *PciDevice, bar: u64, pi: u32)
                 match ahci_wait_bit_clear(bar, cmd_off, AHCI_PXCMD_CR, AHCI_QUIESCE_MS)
                     Ok(_) => pass
                     Err(_) =>
-                        klog("[ahci] ")
-                        log_bdf(pci)
-                        klog(" port ")
-                        klog_dec(port as i64)
-                        klog(": firmware left CR set\n")
+                        address_of(pci).log_port(port, "firmware left CR set")
             cmd = ahci_r32(bar, cmd_off)
             if (cmd & (AHCI_PXCMD_FRE | AHCI_PXCMD_FR)) != 0
                 ahci_w32(bar, cmd_off, cmd & ~AHCI_PXCMD_FRE)
                 match ahci_wait_bit_clear(bar, cmd_off, AHCI_PXCMD_FR, AHCI_QUIESCE_MS)
                     Ok(_) => pass
                     Err(_) =>
-                        klog("[ahci] ")
-                        log_bdf(pci)
-                        klog(" port ")
-                        klog_dec(port as i64)
-                        klog(": firmware left FR set\n")
+                        address_of(pci).log_port(port, "firmware left FR set")
         port = port + 1
 
 fn ahci_reset(bar: u64) -> Result<(), AhciError>
@@ -565,53 +533,18 @@ fn ahci_fingerprint(pci: *PciDevice, disk: *AhciDisk)
     if (*disk).sectors <= AHCI_FINGERPRINT_SECTORS as u64
         return
     let bytes: u64 = AHCI_FINGERPRINT_SECTORS as u64 * AHCI_SECTOR_BYTES as u64
+    let at: PciAddress = address_of(pci)
+    let port: i32 = disk.port
     let mem: *u8 = kalloc(bytes)
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(" port ")
-    klog_dec((*disk).port as i64)
-    klog(": LBA 1-")
-    klog_dec(AHCI_FINGERPRINT_SECTORS as i64)
-    if mem == 0 as *u8
-        klog(" read failed (no memory)\n")
+    if mem == null
+        at.log_port(port, "no memory for the fingerprint read")
         return
     let buf: [u8] = span_from_ptr<u8>(mem, bytes as i64)
-    match ahci_disk_rw(disk, 1, buf, AhciDir.Read)
-        Ok(_) =>
-            klog(" fnv1a=")
-            klog_udec(ahci_fnv1a(buf))
-            klog("\n")
-        Err(_) => klog(" read failed\n")
+    let hash: Option<u64> = match ahci_disk_rw(disk, 1, buf, AhciDir.Read)
+        Ok(_) => Some(ahci_fnv1a(buf))
+        Err(_) => None
+    at.log_fingerprint(port, AHCI_FINGERPRINT_SECTORS, hash)
     kfree(mem)
-
-fn log_skip(pci: *PciDevice, port: i32, why: StrView)
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(" port ")
-    klog_dec(port as i64)
-    klog(": ")
-    klog(why)
-    klog("\n")
-
-fn log_disk(pci: *PciDevice, port: i32, info: @IdentifyInfo)
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(" port ")
-    klog_dec(port as i64)
-    klog(": ")
-    let model: StrView = info.model()
-    if model.len > 0
-        klog(model)
-    klog(" ")
-    let serial: StrView = info.serial()
-    if serial.len > 0
-        klog(serial)
-    klog(", ")
-    klog_dec(info.sectors as i64)
-    klog(" sectors, 512-byte sectors")
-    if info.write_cache
-        klog(", write cache")
-    klog("\n")
 
 fn ahci_program_port(bar: u64, cap: u32, port: i32, page: u64)
     let cl: u64 = page
@@ -634,28 +567,28 @@ fn ahci_claim(pci: *PciDevice, bar: u64, ctl_index: i32, port: i32, page: u64, i
     let deadline: u64 = tsc_deadline(rdtsc(), tsc_hz(), 1000000)
     while (ahci_r32(bar, tfd_off) & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) != 0
         if tsc_deadline_passed(rdtsc(), deadline)
-            log_skip(pci, port, "busy, skipped")
+            address_of(pci).log_port(port, "busy, skipped")
             return false
         cpu_pause()
     match ahci_sig_kind(ahci_r32(bar, ahci_port_reg(port, AHCI_PX_SIG)))
         SigKind.Atapi =>
-            log_skip(pci, port, "ATAPI, skipped")
+            address_of(pci).log_port(port, "ATAPI, skipped")
             return false
         SigKind.Pm =>
-            log_skip(pci, port, "port multiplier, skipped")
+            address_of(pci).log_port(port, "port multiplier, skipped")
             return false
         SigKind.Semb =>
-            log_skip(pci, port, "SEMB, skipped")
+            address_of(pci).log_port(port, "SEMB, skipped")
             return false
         SigKind.Other =>
-            log_skip(pci, port, "not an ATA disk, skipped")
+            address_of(pci).log_port(port, "not an ATA disk, skipped")
             return false
         SigKind.Ata => pass
     zero_page(id_phys)
     match ahci_identify(bar, port, page, id_phys)
         Ok(info) =>
             if ahci_disk_count >= AHCI_MAX_DISKS
-                log_skip(pci, port, "disk table full, skipped")
+                address_of(pci).log_port(port, "disk table full, skipped")
                 return false
             let slot: i32 = ahci_disk_count
             ahci_disks[slot].ctl = ctl_index
@@ -677,20 +610,20 @@ fn ahci_claim(pci: *PciDevice, bar: u64, ctl_index: i32, port: i32, page: u64, i
                         pmm_free_page(ahci_disks[slot].bounce[j])
                         ahci_disks[slot].bounce[j] = 0
                         j = j + 1
-                    log_skip(pci, port, "no DMA page below 4 GiB, skipped")
+                    address_of(pci).log_port(port, "no DMA page below 4 GiB, skipped")
                     return false
                 ahci_disks[slot].bounce[b] = bounce
                 b = b + 1
-            log_disk(pci, port, @info)
+            address_of(pci).log_disk(port, @info)
             ahci_fingerprint(pci, @ahci_disks[slot])
             ahci_disk_count = slot + 1
             return true
         Err(e) =>
             match e
-                IdentifyError.NoLba48 => log_skip(pci, port, "no LBA48, skipped")
-                IdentifyError.Sector4Kn(_) => log_skip(pci, port, "4Kn, skipped")
-                IdentifyError.Short => log_skip(pci, port, "IDENTIFY failed, skipped")
-                IdentifyError.Io => log_skip(pci, port, "IDENTIFY failed, skipped")
+                IdentifyError.NoLba48 => address_of(pci).log_port(port, "no LBA48, skipped")
+                IdentifyError.Sector4Kn(_) => address_of(pci).log_port(port, "4Kn, skipped")
+                IdentifyError.Short => address_of(pci).log_port(port, "IDENTIFY failed, skipped")
+                IdentifyError.Io => address_of(pci).log_port(port, "IDENTIFY failed, skipped")
             return false
 
 # Program, wait for and claim every implemented port of controller `ctl`.
@@ -708,16 +641,14 @@ fn ahci_scan_ports(dev: *PciDevice, ctl: i32) -> Result<u32, AhciError>
     if id_phys == 0 or not dma_low_ok(cap, id_phys)
         if id_phys != 0
             pmm_free_page(id_phys)
-        klog("[ahci] ")
-        log_bdf(dev)
-        klog(": no DMA page below 4 GiB; not driven\n")
+        address_of(dev).log_controller("no DMA page below 4 GiB; not driven")
         return Err(AhciError.NoDma)
     port = 0
     while port < 32
         if ahci_pi_has(pi, port)
             let last: u32 = ahci_port_reg(port, AHCI_PX_CI) + 4
             if last as u64 > mlen
-                log_skip(dev, port, "registers past the ABAR, skipped")
+                address_of(dev).log_port(port, "registers past the ABAR, skipped")
             else
                 let page: u64 = alloc_page()
                 if page == 0 or not dma_low_ok(cap, page)
@@ -731,9 +662,7 @@ fn ahci_scan_ports(dev: *PciDevice, ctl: i32) -> Result<u32, AhciError>
                             pages[q] = 0
                         q = q + 1
                     pmm_free_page(id_phys)
-                    klog("[ahci] ")
-                    log_bdf(dev)
-                    klog(": no DMA page below 4 GiB; not driven\n")
+                    address_of(dev).log_controller("no DMA page below 4 GiB; not driven")
                     return Err(AhciError.NoDma)
                 pages[port] = page
                 ahci_program_port(bar, cap, port, page)
@@ -775,19 +704,9 @@ fn ahci_scan_ports(dev: *PciDevice, ctl: i32) -> Result<u32, AhciError>
         port = port + 1
     Ok(found as u32)
 
-fn ahci_note_raid(pci: *PciDevice)
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(" ")
-    log_id(pci)
-    klog(" is a RAID-mode SATA controller (class 01:04): not driven. ")
-    klog("Set SATA mode to AHCI in firmware setup.\n")
-
 fn ahci_drive(pci: *PciDevice) -> Result<u32, AhciError>
     if (*pci).bar_is_io[5] != 0 or (*pci).bar[5] == 0
-        klog("[ahci] ")
-        log_bdf(pci)
-        klog(": BAR5 is not a memory BAR\n")
+        address_of(pci).log_controller("BAR5 is not a memory BAR")
         return Err(AhciError.BarNotMemory)
     pci_enable_memory(pci)
     pci_enable_bus_master(pci)
@@ -798,33 +717,25 @@ fn ahci_drive(pci: *PciDevice) -> Result<u32, AhciError>
         map_len = (*pci).bar_size[5]
     let bar: u64 = vmm_map_mmio((*pci).bar[5], map_len)
     if bar == 0
-        klog("[ahci] ")
-        log_bdf(pci)
-        klog(": could not map the ABAR\n")
+        address_of(pci).log_controller("could not map the ABAR")
         return Err(AhciError.MapFailed)
     ahci_w32(bar, AHCI_REG_GHC, AHCI_GHC_AE)
     match ahci_take_ownership(bar)
         Ok(_) => pass
         Err(_) =>
-            klog("[ahci] ")
-            log_bdf(pci)
-            klog(": firmware kept AHCI ownership; not driven\n")
+            address_of(pci).log_controller("firmware kept AHCI ownership; not driven")
             return Err(AhciError.HandoffKept)
     let pi: u32 = ahci_r32(bar, AHCI_REG_PI)
     ahci_quiesce(pci, bar, pi)
     match ahci_reset(bar)
         Ok(_) => pass
         Err(_) =>
-            klog("[ahci] ")
-            log_bdf(pci)
-            klog(": HBA reset timed out; not driven\n")
+            address_of(pci).log_controller("HBA reset timed out; not driven")
             return Err(AhciError.Timeout)
     let cap: u32 = ahci_r32(bar, AHCI_REG_CAP)
     let pi2: u32 = ahci_r32(bar, AHCI_REG_PI)
     if ahci_ctl_count >= AHCI_MAX_CTL
-        klog("[ahci] ")
-        log_bdf(pci)
-        klog(": controller table full\n")
+        address_of(pci).log_controller("controller table full")
         return Err(AhciError.CtlFull)
     let index: i32 = ahci_ctl_count
     ahci_ctls[index].pci = pci
@@ -837,14 +748,7 @@ fn ahci_drive(pci: *PciDevice) -> Result<u32, AhciError>
     ahci_ctls[index].msi_irte = MSIX_NO_IRTE
     ahci_ctl_count = ahci_ctl_count + 1
     let n: u32 = ahci_scan_ports(pci, index)?
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(": ")
-    klog_dec(n as i64)
-    if n == 1
-        klog(" disk\n")
-    else
-        klog(" disks\n")
+    address_of(pci).log_disk_count(n)
     Ok(n)
 
 # Find every AHCI HBA and identify its ATA disks. Runs once, from
@@ -860,7 +764,7 @@ pub fn ahci_probe() -> Result<u32, AhciError>
     while i < n
         let pci: *PciDevice = pci_get_device(i)
         match ahci_class_action((*pci).class_code, (*pci).subclass, (*pci).prog_if)
-            ClassAction.Raid => ahci_note_raid(pci)
+            ClassAction.Raid => address_of(pci).log_raid_mode(pci.vendor_id, pci.device_id)
             ClassAction.Drive =>
                 match ahci_drive(pci)
                     Ok(_) => pass
@@ -895,22 +799,16 @@ fn ahci_ctl_msi(c: i32) -> bool
     let m: Msi = match found
         Some(v) => v
         None =>
-            klog("[ahci] ")
-            log_bdf(pci)
-            klog(": no MSI capability, polled\n")
+            address_of(pci).log_controller("no MSI capability, polled")
             return false
     let vector: u8 = msix_vector_alloc()
     if vector == 0
-        klog("[ahci] ")
-        log_bdf(pci)
-        klog(": out of MSI vectors, polled\n")
+        address_of(pci).log_controller("out of MSI vectors, polled")
         return false
     let on: Msi = match msi_enable(m, vector)
         Ok(v) => v
         Err(_) =>
-            klog("[ahci] ")
-            log_bdf(pci)
-            klog(": MSI not enabled, polled\n")
+            address_of(pci).log_controller("MSI not enabled, polled")
             return false
     var d: i32 = 0
     while d < ahci_disk_count
@@ -924,16 +822,10 @@ fn ahci_ctl_msi(c: i32) -> bool
     ahci_ctls[c].msi_irte = on.irte
     # Last: from here a command issued with IF=1 waits on the vector.
     ahci_ctls[c].vec = vector
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(": MSI on, vector ")
-    klog_dec(vector as i64)
+    var route: Option<MsiRoute> = None
     if on.irte != MSIX_NO_IRTE
-        klog(", IRTE ")
-        klog_dec(on.irte as i64)
-        klog(" -> APIC ID ")
-        klog_dec(on.dest as i64)
-    klog("\n")
+        route = Some(MsiRoute { irte: on.irte, dest: on.dest })
+    address_of(pci).log_msi_on(vector, route)
     true
 
 # Read LBAs 1-200 of every disk on an MSI controller twice, polled (IF=0)
@@ -953,17 +845,12 @@ pub fn ahci_msi_read_check()
         d = d + 1
 
 fn ahci_msi_read_disk(disk: *AhciDisk, vec: u8, bytes: u64)
-    let pci: *PciDevice = ahci_ctls[(*disk).ctl].pci
-    klog("[ahci] ")
-    log_bdf(pci)
-    klog(" port ")
-    klog_dec((*disk).port as i64)
-    klog(": MSI read LBA 1-")
-    klog_dec(AHCI_FINGERPRINT_SECTORS as i64)
+    let at: PciAddress = address_of(ahci_ctls[disk.ctl].pci)
+    let port: i32 = disk.port
     # One allocation: the polled copy, then the interrupt-driven one.
     let mem: *u8 = kalloc(bytes * 2)
-    if mem == 0 as *u8
-        klog(" failed (no memory)\n")
+    if mem == null
+        at.log_port(port, "no memory for the MSI read")
         return
     let both: [u8] = span_from_ptr<u8>(mem, (bytes * 2) as i64)
     let polled: [u8] = both.slice(0, bytes as i64)
@@ -975,16 +862,13 @@ fn ahci_msi_read_disk(disk: *AhciDisk, vec: u8, bytes: u64)
     if not ahci_disk_rw(disk, 1, irq, AhciDir.Read).is_ok()
         ok = false
     disable_interrupts()
-    klog(" waited=")
-    klog_udec(ahci_irq_waits_n - waits_before)
-    klog(", interrupted=")
-    klog_udec(msix_vector_count(vec) - irqs_before)
-    if not ok
-        klog(", read failed\n")
-    else if ahci_fnv1a(polled) == ahci_fnv1a(irq)
-        klog(", data: same\n")
-    else
-        klog(", data: DIFFERENT\n")
+    let waited: u64 = ahci_irq_waits_n - waits_before
+    let interrupted: u64 = msix_vector_count(vec) - irqs_before
+    var data: ReadBack = ReadBack.Failed
+    if ok
+        data = if ahci_fnv1a(polled) == ahci_fnv1a(irq) then ReadBack.Same else ReadBack.Different
+    let read: MsiRead = MsiRead { waited: waited, interrupted: interrupted, data: data }
+    at.log_msi_read(port, AHCI_FINGERPRINT_SECTORS, read)
     kfree(mem)
 
 # MSI interrupts delivered by every AHCI controller so far.
