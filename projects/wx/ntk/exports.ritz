@@ -1,0 +1,117 @@
+# exports: find what a DLL exports, by name or by ordinal.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ntk.image { Budget, Image, Memory }
+import ntk.load_error { LoadError, Symbol }
+import ntk.pe { Directory, Extent }
+
+# The export directory's fields.
+const EXPORT_ORDINAL_BASE: i64 = 16
+const EXPORT_FUNCTIONS: i64 = 20
+const EXPORT_NAMES: i64 = 24
+const EXPORT_FUNCTION_TABLE: i64 = 28
+const EXPORT_NAME_TABLE: i64 = 32
+const EXPORT_INDEX_TABLE: i64 = 36
+
+const MAX_ORDINAL: i64 = 0xFFFF
+
+# An export another DLL has: `NTDLL.RtlAllocateHeap`, or `NTDLL.#8`.
+pub struct Forwarder
+    dll: StrView
+    symbol: Symbol
+
+# What an export is: code or data of the DLL, or another DLL's export.
+pub enum Export
+    At(i64)                     # its RVA
+    Forward(Forwarder)
+
+# A DLL's export directory. Its names are in byte order.
+struct ExportTable
+    memory: Memory
+    place: Extent
+    ordinal_base: i64
+    functions: i64              # how many
+    names: i64                  # how many of them have names
+    function_table: i64         # RVAs, one per function
+    name_table: i64             # RVAs of the names
+    index_table: i64            # the function each name is for
+
+# `text` as a forwarder. The last dot ends the DLL's name.
+fn parse_forwarder(text: StrView) -> Option<Forwarder>
+    let dot: i64 = text.rfind(".")
+    let wanted: StrView = text.skip(dot + 1)
+    if dot == 0 or wanted.is_empty()
+        return None
+    let dll: StrView = text.take(dot)
+    if not wanted.starts_with("#")
+        return Some(Forwarder { dll: dll, symbol: Symbol.Name(wanted) })
+    let ordinal: i64 = wanted.skip(1).parse_i64()?
+    if ordinal < 0 or ordinal > MAX_ORDINAL
+        return None
+    Some(Forwarder { dll: dll, symbol: Symbol.Ordinal(ordinal) })
+
+impl ExportTable
+    fn read(memory: Memory, place: Extent) -> Result<ExportTable, LoadError>
+        Ok(ExportTable {
+            memory: memory,
+            place: place,
+            ordinal_base: memory.u32_at(place.rva + EXPORT_ORDINAL_BASE)?,
+            functions: memory.u32_at(place.rva + EXPORT_FUNCTIONS)?,
+            names: memory.u32_at(place.rva + EXPORT_NAMES)?,
+            function_table: memory.u32_at(place.rva + EXPORT_FUNCTION_TABLE)?,
+            name_table: memory.u32_at(place.rva + EXPORT_NAME_TABLE)?,
+            index_table: memory.u32_at(place.rva + EXPORT_INDEX_TABLE)?
+        })
+
+    # The function `name` is for, by binary search.
+    fn index_of(
+        self: @ExportTable, name: StrView, budget: @&Budget
+    ) -> Result<Option<i64>, LoadError>
+        var low: i64 = 0
+        var high: i64 = self.names
+        while low < high
+            let middle: i64 = low + (high - low) / 2
+            let at: i64 = self.memory.u32_at(self.name_table + middle * 4)?
+            let candidate: StrView = self.memory.name_at(at, budget)?
+            match name.cmp(candidate)
+                Less =>
+                    high = middle
+                Greater =>
+                    low = middle + 1
+                Equal =>
+                    return Ok(Some(self.memory.u16_at(self.index_table + middle * 2)? as i64))
+        Ok(None)
+
+    # Export number `index`. None when that ordinal is unused.
+    fn at(self: @ExportTable, index: i64, budget: @&Budget) -> Result<Option<Export>, LoadError>
+        if index < 0 or index >= self.functions
+            return Ok(None)
+        let rva: i64 = self.memory.u32_at(self.function_table + index * 4)?
+        if rva == 0
+            return Ok(None)
+        self.memory.check(rva, 1)?
+        if not (self.place.rva <= rva < self.place.rva + self.place.size)
+            return Ok(Some(Export.At(rva)))
+        match parse_forwarder(self.memory.name_at(rva, budget)?)
+            Some(forwarder) => Ok(Some(Export.Forward(forwarder)))
+            None => Err(LoadError.BadExport(self.place.rva))
+
+# What `image` exports as `symbol`, or None. The names read on the way come
+# out of `budget`.
+pub fn find_export(
+    image: @Image, symbol: Symbol, budget: @&Budget
+) -> Result<Option<Export>, LoadError>
+    let place: Extent = match image.pe.directory(Directory.Export)
+        Some(extent) => extent
+        None => return Ok(None)
+    let table: ExportTable = ExportTable.read(image.memory, place)?
+    match symbol
+        Ordinal(ordinal) => table.at(ordinal - table.ordinal_base, budget)
+        Name(name) =>
+            match table.index_of(name, budget)?
+                Some(index) => table.at(index, budget)
+                None => Ok(None)

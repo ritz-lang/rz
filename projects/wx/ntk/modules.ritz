@@ -1,0 +1,160 @@
+# modules: the images of one process, and the imports between them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ntk.exports { Export, find_export }
+import ntk.image { Budget, Image, Memory }
+import ntk.load_error { LoadError, Symbol }
+import ntk.pe { Directory }
+
+# An import descriptor: one DLL, and the tables of what is wanted from it.
+const IMPORT_LEN: i64 = 20
+const IMPORT_NAMES: i64 = 0                 # the lookup table; old linkers leave it 0
+const IMPORT_DLL: i64 = 12
+const IMPORT_ADDRESSES: i64 = 16            # the table the program calls through
+
+const THUNK_LEN: i64 = 8
+const THUNK_ORDINAL: u64 = 0x8000_0000_0000_0000
+const MAX_ORDINAL: u64 = 0xFFFF
+const MAX_NAME_RVA: u64 = 0x7FFF_FFFF
+const HINT_LEN: i64 = 2                     # before an imported name
+
+const DLL_SUFFIX: StrView = ".dll"
+
+# Windows' own chains are one or two long.
+const MAX_FORWARDS: i64 = 16
+
+# A loaded image under the name imports know it by.
+pub struct Module
+    name: StrView               # `ntdll.dll`; outlives the module
+    image: Image
+
+impl Module
+    # True when an import from `dll` means this module: case does not
+    # matter, and a name with no extension is a .dll's.
+    fn answers_to(self: @Module, dll: StrView) -> bool
+        if self.name.eq_ignore_ascii_case(dll)
+            return true
+        if dll.contains(".") or self.name.len != dll.len + DLL_SUFFIX.len
+            return false
+        let stem: StrView = self.name.take(dll.len)
+        let suffix: StrView = self.name.skip(dll.len)
+        stem.eq_ignore_ascii_case(dll) and suffix.eq_ignore_ascii_case(DLL_SUFFIX)
+
+# One DLL's entry in an import directory.
+struct Import
+    dll: StrView
+    names: i64
+    addresses: i64
+
+# The descriptor at `at`, or None for the one that ends the directory.
+fn read_import(
+    memory: @Memory, at: i64, budget: @&Budget
+) -> Result<Option<Import>, LoadError>
+    let dll: i64 = memory.u32_at(at + IMPORT_DLL)?
+    let addresses: i64 = memory.u32_at(at + IMPORT_ADDRESSES)?
+    if dll == 0 or addresses == 0
+        return Ok(None)
+    let names: i64 = memory.u32_at(at + IMPORT_NAMES)?
+    Ok(Some(Import {
+        dll: memory.name_at(dll, budget)?,
+        names: if names == 0 then addresses else names,
+        addresses: addresses
+    }))
+
+# What the thunk at `at` asks for, or None for the one that ends the table.
+fn read_thunk(
+    memory: @Memory, at: i64, budget: @&Budget
+) -> Result<Option<Symbol>, LoadError>
+    budget.spend(THUNK_LEN)?
+    let thunk: u64 = memory.u64_at(at)?
+    if thunk == 0
+        return Ok(None)
+    if (thunk & THUNK_ORDINAL) != 0
+        let ordinal: u64 = thunk ^ THUNK_ORDINAL
+        if ordinal > MAX_ORDINAL
+            return Err(LoadError.BadImport(at))
+        return Ok(Some(Symbol.Ordinal(ordinal as i64)))
+    if thunk > MAX_NAME_RVA
+        return Err(LoadError.BadImport(at))
+    Ok(Some(Symbol.Name(memory.name_at((thunk as i64) + HINT_LEN, budget)?)))
+
+# The modules of a process in load order, in storage the caller lends.
+pub struct Modules
+    storage: [Module]
+    count: i64
+
+impl Modules
+    # No modules, and room for as many as `storage` holds.
+    pub fn new(storage: [Module]) -> Modules
+        Modules { storage: storage, count: 0 }
+
+    # True when `add` would be refused.
+    pub fn is_full(self: @Modules) -> bool
+        self.count >= self.storage.len
+
+    # Append `module`. Err(TooManyModules) when the storage is full.
+    pub fn add(self: @&Modules, module: Module) -> Result<(), LoadError>
+        if self.is_full()
+            return Err(LoadError.TooManyModules)
+        self.storage[self.count] = module
+        self.count += 1
+        Ok(())
+
+    # The first module an import from `dll` means.
+    pub fn find(self: @Modules, dll: StrView) -> Option<Image>
+        for i in 0..self.count
+            if self.storage[i].answers_to(dll)
+                return Some(self.storage[i].image)
+        None
+
+    # The address of `symbol` in `dll`, through up to MAX_FORWARDS forwarders.
+    # Err(MissingModule) or Err(MissingExport) names the link that is not there.
+    pub fn resolve(
+        self: @Modules, dll: StrView, symbol: Symbol, budget: @&Budget
+    ) -> Result<u64, LoadError>
+        var from: StrView = dll
+        var wanted: Symbol = symbol
+        for _ in 0..=MAX_FORWARDS
+            let image: Image = match self.find(from)
+                Some(found) => found
+                None => return Err(LoadError.MissingModule(from))
+            let export: Export = match find_export(@image, wanted, budget)?
+                Some(found) => found
+                None => return Err(LoadError.MissingExport(from, wanted))
+            match export
+                At(rva) => return Ok(image.address(rva))
+                Forward(to) =>
+                    from = to.dll
+                    wanted = to.symbol
+        Err(LoadError.ForwardLoop(dll))
+
+    # Write the address of everything `source` names into its address table.
+    fn bind_dll(
+        self: @Modules, memory: @Memory, source: Import, budget: @&Budget
+    ) -> Result<(), LoadError>
+        var offset: i64 = 0
+        loop
+            let symbol: Symbol = match read_thunk(memory, source.names + offset, budget)?
+                Some(s) => s
+                None => return Ok(())
+            let address: u64 = self.resolve(source.dll, symbol, budget)?
+            memory.put_u64(source.addresses + offset, address)?
+            offset += THUNK_LEN
+
+    # Fill `image`'s import address tables from these modules, for at most
+    # `budget`.
+    pub fn bind(self: @Modules, image: @Image, budget: @&Budget) -> Result<(), LoadError>
+        var at: i64 = match image.pe.directory(Directory.Import)
+            Some(extent) => extent.rva
+            None => return Ok(())
+        loop
+            let source: Import = match read_import(@image.memory, at, budget)?
+                Some(found) => found
+                None => return Ok(())
+            if self.find(source.dll).is_none()
+                return Err(LoadError.MissingModule(source.dll))
+            self.bind_dll(@image.memory, source, budget)?
+            at += IMPORT_LEN

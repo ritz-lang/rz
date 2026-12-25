@@ -1,0 +1,72 @@
+# loader: put PE images in a process's address space and link them.
+#
+# Every image is loaded before any is linked, since DLLs import from each
+# other, and a page gets its own protection only once linking has written to
+# it: import tables are often read-only.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ntk.image { Budget, Image }
+import ntk.load_error { LoadError }
+import ntk.modules { Module, Modules }
+import ntk.pe { Pe, Protection, Section }
+
+# Ten thousand imports of hundred-byte names take a quarter of this.
+const LINK_BUDGET: i64 = 0x400_0000
+
+# Reserved pages: where the program sees them, and ntk's view of them.
+pub struct Room
+    base: u64
+    bytes: [u8]
+
+# The address space of the process being loaded.
+pub trait AddressSpace
+    # `size` bytes that ntk can write, at `want` if that is free and
+    # somewhere else if not. None when neither is. Both numbers are the
+    # file's: `want` may be any multiple of 64 KiB, and `size` 4 GiB.
+    fn reserve(self: @&Self, want: u64, size: i64) -> Option<Room>
+
+    # Give back a room nothing was loaded in.
+    fn release(self: @&Self, room: Room)
+
+    # Let the program do only `protection` with `size` bytes at `base`,
+    # whole pages of one room. False when it could not be done.
+    fn protect(self: @&Self, base: u64, size: i64, protection: Protection) -> bool
+
+# Load the image file `file` as module `name`. `name` and `file` outlive
+# `modules`. Whatever fails, nothing of it stays in the address space.
+pub fn load_module<S: AddressSpace>(
+    space: @&S, modules: @&Modules, name: StrView, file: [u8]
+) -> Result<(), LoadError>
+    let pe: Pe = Pe.parse(file)?
+    if modules.is_full()
+        return Err(LoadError.TooManyModules)
+    let room: Room = match space.reserve(pe.preferred_base, pe.size)
+        Some(r) => r
+        None => return Err(LoadError.NoRoom)
+    match Image.lay_out(pe, room.base, room.bytes)
+        Ok(image) => modules.add(Module { name: name, image: image })
+        Err(e) =>
+            space.release(room)
+            Err(e)
+
+fn protect_image<S: AddressSpace>(space: @&S, image: @Image) -> Result<(), LoadError>
+    if not space.protect(image.base, image.pe.headers_size, Protection.Read)
+        return Err(LoadError.Unprotected)
+    for i in 0..image.pe.sections
+        let section: Section = image.pe.section(i)
+        if not space.protect(image.address(section.rva), section.size, section.protection)
+            return Err(LoadError.Unprotected)
+    Ok(())
+
+# Bind the imports of every module to the others, then give each page its
+# section's protection. After an Err the process cannot run.
+pub fn link_modules<S: AddressSpace>(space: @&S, modules: @Modules) -> Result<(), LoadError>
+    for i in 0..modules.count
+        var budget = Budget { left: LINK_BUDGET }
+        modules.bind(@modules.storage[i].image, @&budget)?
+    for i in 0..modules.count
+        protect_image(space, @modules.storage[i].image)?
+    Ok(())

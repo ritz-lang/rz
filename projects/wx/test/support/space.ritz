@@ -1,0 +1,127 @@
+# space: an address space for the loader's tests, and a hello.exe process in it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_fixture }
+
+import ntk.image { Image, Memory }
+import ntk.load_error { LoadError }
+import ntk.loader { AddressSpace, Room, link_modules, load_module }
+import ntk.modules { Module, Modules }
+import ntk.pe { Pe, Protection }
+
+pub const ELSEWHERE: u64 = 0x7FF0_0000_0000     # where a room goes when its place is taken
+const DIRTY: u8 = 0xCC
+const MAX_ROOMS: i64 = 8
+
+# What the pages at `base` were given.
+struct Grant
+    base: u64
+    size: i64
+    protection: Protection
+
+pub struct FakeSpace
+    memory: Vec<u8>
+    used: i64
+    rooms: [MAX_ROOMS]Room
+    reserved: i64
+    released: i64
+    grants: Vec<Grant>
+    grants_left: i64            # how many `protect` calls succeed
+
+# An address space of `capacity` bytes, none of them zero.
+pub fn space_of(capacity: i64) -> FakeSpace
+    var memory: Vec<u8> = vec_new<u8>()
+    for _ in 0..capacity
+        memory.push(DIRTY)
+    FakeSpace { memory: memory, grants: vec_new<Grant>(), grants_left: 1000 }
+
+impl FakeSpace
+    fn is_free(self: @FakeSpace, base: u64, size: i64) -> bool
+        for i in 0..self.reserved
+            let room: Room = self.rooms[i]
+            if base < room.base + (room.bytes.len as u64) and room.base < base + (size as u64)
+                return false
+        true
+
+    # What the page at `address` was last given, or None if nothing.
+    pub fn protection_at(self: @FakeSpace, address: u64) -> Option<Protection>
+        var found: Option<Protection> = None
+        for i in 0..self.grants.len()
+            let grant: Grant = self.grants[i]
+            if grant.base <= address < grant.base + (grant.size as u64)
+                found = Some(grant.protection)
+        found
+
+impl AddressSpace for FakeSpace
+    fn reserve(self: @&FakeSpace, want: u64, size: i64) -> Option<Room>
+        if self.reserved == MAX_ROOMS or size > self.memory.len() - self.used
+            return None
+        let base: u64 = if self.is_free(want, size) then want else ELSEWHERE + (self.used as u64)
+        let bytes: [u8] = self.memory[self.used..(self.used + size)]
+        let room = Room { base: base, bytes: bytes }
+        self.used += size
+        self.rooms[self.reserved] = room
+        self.reserved += 1
+        Some(room)
+
+    fn release(self: @&FakeSpace, room: Room)
+        self.released += 1
+
+    fn protect(self: @&FakeSpace, base: u64, size: i64, protection: Protection) -> bool
+        if self.grants_left == 0
+            return false
+        self.grants_left -= 1
+        self.grants.push(Grant { base: base, size: size, protection: protection })
+        true
+
+# The three images, for the views the loader takes of them.
+pub struct Files
+    hello: String
+    ntdll: String
+    kernel32: String
+
+pub fn read_files() -> Files
+    Files {
+        hello: expect_fixture("pe/hello.exe"),
+        ntdll: expect_fixture("pe/ntdll.dll"),
+        kernel32: expect_fixture("pe/kernel32.dll")
+    }
+
+pub fn module_storage() -> [4]Module
+    let image = Image { pe: Pe { size: 0 }, base: 0, memory: Memory { bytes: "" } }
+    let empty = Module { name: "", image: image }
+    [empty, empty, empty, empty]
+
+# Fails the calling test when `result` is an error.
+[[test_helper]]
+pub fn expect_done(result: Result<(), LoadError>)
+    match result
+        Ok(_) => pass
+        Err(e) =>
+            eprint("the image {e.describe()}\n")
+            assert false, "it loads"
+
+# hello.exe and the DLLs it needs, loaded in the order Windows would.
+[[test_helper]]
+pub fn load_files(space: @&FakeSpace, modules: @&Modules, files: @Files)
+    expect_done(load_module(space, modules, "hello.exe", files.hello.as_view().as_bytes()))
+    expect_done(load_module(space, modules, "ntdll.dll", files.ntdll.as_view().as_bytes()))
+    expect_done(load_module(space, modules, "kernel32.dll", files.kernel32.as_view().as_bytes()))
+
+# The image of module `name`. Fails the calling test when it is not loaded.
+[[test_helper]]
+pub fn image_of(modules: @Modules, name: StrView) -> Image
+    match modules.find(name)
+        Some(image) => image
+        None =>
+            assert false, "the module is loaded"
+            modules.storage[0].image
+
+# What `result` failed with, in the loader's words, or `loaded`.
+pub fn outcome(result: Result<(), LoadError>) -> StrView
+    match result
+        Ok(_) => "loaded"
+        Err(e) => e.describe()
