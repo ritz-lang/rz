@@ -11,6 +11,11 @@
 # as a session-control OSC under the terminal's token, the terminal relays
 # it, and types the session's answer back into the pane
 # (term/request_osc.ritz). The terminal's registry entry decides.
+#
+# A program that a relay runs on pipes (CONTROL_RELAY_VAR) asks the same
+# way: the relay finds the request in what the program prints, asks its
+# own terminal and writes the answer to the program's stdin
+# (api/gpu_relay.ritz).
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -31,7 +36,7 @@ import ritzlib.timedread { TimedRead, read_timeout }
 import broker.request { GPU_COMMAND }
 import protocol.control { ControlError, GpuAnswer, GpuRefusal, MSG_CONTROL, put_control }
 import protocol.control { read_gpu_answer }
-import term.control { CONTROL_TOKEN_VAR }
+import term.control { CONTROL_RELAY_VAR, CONTROL_TOKEN_VAR }
 import term.request_osc { control_request_osc, gpu_answer_in_osc }
 
 # How long the session has to answer. It answers between launches, and a
@@ -114,14 +119,30 @@ pub trait Pane
     fn typed(self: @&Self, buf: Span<u8>, patience_ms: i32) -> Result<i64, Errno>
 
 # The terminal on this process's stdin and stdout, read unechoed and byte
-# by byte while it lives, so the answer is not drawn.
+# by byte while it lives, so the answer is not drawn. Under a relay they
+# are its pipes, which echo nothing and hand over bytes as they come.
 pub struct StdioPane
-    raw: TermSession        # restores the terminal when dropped
+    raw: Option<TermSession>    # restores the terminal when dropped; None on a relay's pipes
 
 impl StdioPane
-    # This process's terminal. Err(NotTy) when stdin is none.
+    # This process's terminal, or its relay's pipes. Err(NotTy) when stdin
+    # is neither.
     pub fn open() -> Result<StdioPane, Errno>
-        Ok(StdioPane { raw: term_enter_raw(@fd_stdin())? })
+        let entered: Result<TermSession, Errno> = term_enter_raw(@fd_stdin())
+        Ok(StdioPane { raw: pane_session(entered, env_get(CONTROL_RELAY_VAR))? })
+
+# The raw mode a StdioPane holds, from what entering it on stdin came to:
+# none when stdin is no terminal and a relay feeds it (`mark`, what
+# CONTROL_RELAY_VAR holds, is set to something). Any other failure stays
+# one: a terminal that cannot be made raw would draw the answer.
+pub fn pane_session(entered: Result<TermSession, Errno>,
+                    mark: Option<StrView>) -> Result<Option<TermSession>, Errno>
+    match entered
+        Ok(raw) => Ok(Some(raw))
+        Err(e) =>
+            match e
+                NotTy => if mark.unwrap_or("").is_empty() then Err(e) else Ok(None)
+                _ => Err(e)
 
 impl Pane for StdioPane
     fn print_to(self: @&StdioPane, text: StrView) -> Result<(), Errno>
@@ -138,13 +159,20 @@ impl Pane for StdioPane
 # dropped.
 pub fn request_gpu_in_pane<P: Pane>(pane: @&P, token: StrView,
                                     pid: i32) -> Result<CapHandle, GpuRequestError>
+    answered(gpu_answer_in_pane(pane, token, pid)?)
+
+# request_gpu_in_pane, for a caller that hands the answer on instead of
+# using it: the session's answer, a refusal as much as a grant. The handle
+# of a grant is one in `pid`'s table.
+pub fn gpu_answer_in_pane<P: Pane>(pane: @&P, token: StrView,
+                                   pid: i32) -> Result<GpuAnswer, GpuRequestError>
     var request: String = string_new()
     format_into(@&request, "{GPU_COMMAND} {pid}")
     let osc: String = control_request_osc(token, request.as_view())
     match pane.print_to(osc.as_view())
         Ok(_) => pass
         Err(e) => return Err(GpuRequestError.Unreachable(e))
-    answered(await_answer(pane)?)
+    await_answer(pane)
 
 # The answer the terminal on `pane` types within ANSWER_WAIT_MS.
 fn await_answer<P: Pane>(pane: @&P) -> Result<GpuAnswer, GpuRequestError>
@@ -185,12 +213,18 @@ fn answer_in(heard: @&String) -> Option<GpuAnswer>
             Some(a) => return Some(a)
             None => pass
 
-# Ask the session for the GPU through the session terminal this process
-# runs in: None when it runs in none (CONTROL_TOKEN_VAR is unset or empty).
-pub fn request_gpu_from_terminal() -> Option<Result<CapHandle, GpuRequestError>>
+# The token of the session terminal this process runs in: None when it
+# runs in none (CONTROL_TOKEN_VAR is unset or empty).
+pub fn terminal_token() -> Option<StrView>
     let token: StrView = env_get(CONTROL_TOKEN_VAR)?
     if token.is_empty()
         return None
+    Some(token)
+
+# Ask the session for the GPU through the session terminal this process
+# runs in: None when it runs in none.
+pub fn request_gpu_from_terminal() -> Option<Result<CapHandle, GpuRequestError>>
+    let token: StrView = terminal_token()?
     var pane: StdioPane = match StdioPane.open()
         Ok(p) => p
         Err(e) => return Some(Err(GpuRequestError.Unreachable(e)))

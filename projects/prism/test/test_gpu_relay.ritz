@@ -1,0 +1,211 @@
+# A relay's part in a `gpu` request: finding what its child printed, what it
+# hands the child back, and the environment it starts the child in.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import api.gpu_access { GpuRequestError, Pane }
+import api.gpu_relay { RelayEnv, RequestScan, relayed_answer }
+
+const TOKEN: StrView = "5ec7e7"
+
+# The pid the next request in `printed` names, or -1 for none.
+fn next_pid(scan: @&RequestScan, printed: @&String) -> i32
+    match scan.next_gpu_pid(printed, TOKEN)
+        Some(pid) => pid
+        None => -1
+
+[[test]]
+fn test_a_whole_gpu_request_is_taken_out_and_its_pid_named() -> i32
+    var printed: String = string_from("before\e]5466;5ec7e7;gpu 42\x07after")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == 42, "the pid the request names"
+    assert printed.eq("beforeafter"), "the request is not the program's output"
+    assert next_pid(@&scan, @&printed) == -1, "one request"
+    assert printed.eq("beforeafter"), "and the output stays"
+    0
+
+[[test]]
+fn test_a_request_split_across_reads_waits_for_its_end() -> i32
+    var printed: String = string_from("a\e]5466;5ec7e7;gp")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "no whole request yet"
+    assert printed.eq("a\e]5466;5ec7e7;gp"), "its start is kept"
+    printed.push_str("u 7\x07b")
+    assert next_pid(@&scan, @&printed) == 7, "the request, once whole"
+    assert printed.eq("ab"), "taken out of the output"
+    0
+
+[[test]]
+fn test_a_request_split_after_its_escape_is_still_found() -> i32
+    var printed: String = string_from("a\e")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "an ESC is no request"
+    printed.push_str("]5466;5ec7e7;gpu 8\x07")
+    assert next_pid(@&scan, @&printed) == 8, "the ESC was the request's start"
+    assert printed.eq("a"), "taken out of the output"
+    0
+
+[[test]]
+fn test_each_of_two_requests_is_found_in_turn() -> i32
+    var printed: String = string_from("\e]5466;5ec7e7;gpu 1\x07-\e]5466;5ec7e7;gpu 2\x07")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == 1, "the first"
+    assert next_pid(@&scan, @&printed) == 2, "then the second"
+    assert printed.eq("-"), "both taken out"
+    0
+
+[[test]]
+fn test_a_request_under_another_token_is_output() -> i32
+    var printed: String = string_from("\e]5466;0ther;gpu 1\x07\e]5466;5ec7e7;gpu 2\x07")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == 2, "only the request that quotes the token"
+    assert printed.eq("\e]5466;0ther;gpu 1\x07"), "the other is left as printed"
+    0
+
+[[test]]
+fn test_another_osc_is_output() -> i32
+    var printed: String = string_from("\e]0;a title\x07text")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "a title asks for nothing"
+    assert printed.eq("\e]0;a title\x07text"), "left as printed"
+    0
+
+# The relay's terminal would run it as the relay's own request.
+[[test]]
+fn test_a_request_that_is_not_gpu_is_taken_out_and_carried_nowhere() -> i32
+    var printed: String = string_from("x\e]5466;5ec7e7;launch doom\x07y")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "nothing to carry"
+    assert printed.eq("xy"), "and the token is not left in the output"
+    0
+
+# `gpu` alone asks for the sender, which at the terminal is the relay.
+[[test]]
+fn test_a_gpu_request_naming_no_pid_is_taken_out_and_carried_nowhere() -> i32
+    var printed: String = string_from("\e]5466;5ec7e7;gpu\x07y")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "nobody to ask for"
+    assert printed.eq("y"), "taken out"
+    0
+
+[[test]]
+fn test_a_gpu_request_with_a_bad_pid_is_taken_out_and_carried_nowhere() -> i32
+    var printed: String = string_from("\e]5466;5ec7e7;gpu soon\x07y")
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "no pid"
+    assert printed.eq("y"), "taken out"
+    0
+
+[[test]]
+fn test_an_osc_that_never_ends_does_not_hide_a_later_request() -> i32
+    var printed: String = string_from("\e]")
+    for i in 0..300
+        printed.push('x')
+    var scan: RequestScan = RequestScan.new()
+    assert next_pid(@&scan, @&printed) == -1, "no request in it"
+    printed.push_str("\e]5466;5ec7e7;gpu 9\x07")
+    assert next_pid(@&scan, @&printed) == 9, "the request after it"
+    assert printed.len() == 302, "the unfinished OSC is left as printed"
+    0
+
+# ============================================================================
+# What the child is handed back
+# ============================================================================
+
+# A terminal the test scripts: it keeps what was printed and types one
+# scripted chunk per read, then ends the input.
+struct FakePane
+    printed: String
+    script: Vec<String>
+
+impl Pane for FakePane
+    fn print_to(self: @&FakePane, text: StrView) -> Result<(), Errno>
+        self.printed.push_str(text)
+        Ok(())
+
+    fn typed(self: @&FakePane, buf: Span<u8>, patience_ms: i32) -> Result<i64, Errno>
+        if self.script.is_empty()
+            return Err(Errno.Pipe)
+        let chunk: String = self.script.remove(0)
+        let text: StrView = chunk.as_view()
+        if text.len() > buf.len()
+            return Err(Errno.Inval)
+        for i in 0..text.len()
+            buf[i] = text.get(i)
+        Ok(text.len())
+
+[[test_helper]]
+fn pane(chunks: [StrView]) -> FakePane
+    var script: Vec<String> = vec_new<String>()
+    for c in chunks
+        script.push(string_from(c))
+    FakePane { printed: string_new(), script: script }
+
+[[test]]
+fn test_a_relayed_grant_is_what_the_terminal_would_type() -> i32
+    let typed: [StrView] = ["keys\e]5466;gpu;granted 21474836484\x07"]
+    var p: FakePane = pane(typed)
+    match relayed_answer(@&p, TOKEN, 42)
+        Ok(answer) =>
+            assert answer.eq("\e]5466;gpu;granted 21474836484\x07"), "the answer alone"
+        Err(_) =>
+            assert false, "the terminal answered"
+    assert p.printed.eq("\e]5466;5ec7e7;gpu 42\x07"), "asked for the child, under the relay's token"
+    0
+
+[[test]]
+fn test_a_relayed_refusal_is_handed_on_too() -> i32
+    let typed: [StrView] = ["\e]5466;gpu;refused 1\x07"]
+    var p: FakePane = pane(typed)
+    match relayed_answer(@&p, TOKEN, 42)
+        Ok(answer) =>
+            assert answer.eq("\e]5466;gpu;refused 1\x07"), "the session's reason, for the child"
+        Err(_) =>
+            assert false, "the terminal answered"
+    0
+
+[[test]]
+fn test_a_relay_whose_terminal_is_silent_has_nothing_to_hand_on() -> i32
+    let typed: [StrView] = []
+    var p: FakePane = pane(typed)
+    match relayed_answer(@&p, TOKEN, 42)
+        Ok(_) =>
+            assert false, "no answer came"
+        Err(e) =>
+            match e
+                NoAnswer(_) => pass
+                _ =>
+                    assert false, "NoAnswer"
+    0
+
+# ============================================================================
+# The child's environment
+# ============================================================================
+
+[[test]]
+fn test_the_relay_env_tells_the_child_its_token_and_that_it_is_relayed() -> i32
+    let parent: [4]StrView = [
+        "HOME=/home/u", "PRISM_CONTROL_TOKEN=terminal", "PRISM_CONTROL_RELAY=1", "PATH=/bin",
+    ]
+    let env: RelayEnv = RelayEnv.from(@parent, "ab12")
+    let entries: Span<StrView> = env.entries()
+    assert entries.len == 4, "one entry in place of each old one"
+    assert entries[0].eq("HOME=/home/u"), "the rest is inherited, in order"
+    assert entries[1].eq("PATH=/bin"), "all of it"
+    assert entries[2].eq("PRISM_CONTROL_TOKEN=ab12"), "the relay's token, not its terminal's"
+    assert entries[3].eq("PRISM_CONTROL_RELAY=1"), "and the mark that stdin is a relay"
+    0
+
+[[test]]
+fn test_the_relay_env_of_an_empty_parent_is_the_two_entries() -> i32
+    let parent: [StrView] = []
+    let env: RelayEnv = RelayEnv.from(parent, "ab12")
+    let entries: Span<StrView> = env.entries()
+    assert entries.len == 2, "the token and the mark"
+    0
