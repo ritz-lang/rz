@@ -196,6 +196,9 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
 pub fn virtio_blk_number(dev: *VirtioBlkDevice) -> Option<i32>
     if dev == @g_dev then Some(0) else None
 
+pub fn virtio_blk_is_read_only(dev: *VirtioBlkDevice) -> bool
+    false
+
 pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
     g_calls = g_calls + 1
     if g_inject_failures and g_calls % 4 == 0
@@ -269,7 +272,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`

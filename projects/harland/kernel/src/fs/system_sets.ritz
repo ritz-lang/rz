@@ -1,0 +1,289 @@
+# The system datasets of the root pool: which one a boot runs from, and the
+# clone an update is staged in (docs/ROOT_POOL.md, "System datasets").
+#
+# The pool's boot item names the current dataset, and with a fallback
+# whether the current one is on trial. A trial is one boot: that boot stores
+# "running" before anything runs from the dataset, and "settled" once the
+# system reports that it came up. A boot that finds "running" knows the one
+# before it never came up, and goes back to the fallback for good.
+#
+# A clone is staged from the dataset the system runs from. It has a snapshot
+# of its own there, and both go when it is discarded, or at the next boot
+# when nothing named it.
+#
+# Pure (goliath only), so test/test_system_sets.ritz runs it on a RAM disk;
+# fs/persist.ritz runs it under the pool's gate.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import goliath.block_store { BlockDevice }
+import goliath.dataset_item { BootItem, SYSTEM_DATASET, Trial }
+import goliath.names { NameError }
+import goliath.volume { DatasetInfo, SnapshotInfo, VolumeError }
+import fs.g2 { DiskAccess, G2Error, KernelVolume, g2_open_system }
+
+# What the kernel names the snapshot a staged clone is made from: this and
+# the clone's name.
+const SNAPSHOT_PREFIX: StrView = "staged-"
+
+# A system clone shares every key with its origin, so its salt has no use.
+const NO_SALT: [16]u8 = [0; 16]
+
+# Why a boot runs from the fallback.
+pub enum FellBack
+    Unreported                  # the dataset's trial boot never reported success
+    Unrecorded                  # its trial can't be stored, so nothing would end it
+    Unopened                    # it does not open
+
+# How a boot came to the dataset it runs from.
+pub enum Chosen
+    Current                     # the boot item's current one, up before
+    Trial                       # the current one, on trial in this boot
+    Fallback(FellBack)
+
+# The dataset a boot runs from.
+pub struct BootChoice
+    dataset: u64
+    how: Chosen
+
+# The clone an update is written in.
+pub struct StagedSet
+    id: u64
+    failures: u64               # the pool's failed commits when it was made
+
+# How the root pool came up, for the boot's log.
+pub struct SystemBoot
+    choice: BootChoice
+    running: String             # the chosen dataset's name; empty for the root tree
+    current: String             # the name of the one the boot item had as current
+    swept: i64                  # clones of earlier boots that were removed
+
+# The root pool's volume with the dataset the boot runs from held.
+pub struct SystemPool
+    vol: KernelVolume
+    boot: SystemBoot
+
+# What this boot runs from, by `vol`'s boot item, its trial stored before
+# this returns. The pool's root tree when it has no item.
+pub fn choose_boot(vol: @&KernelVolume) -> Result<BootChoice, VolumeError>
+    let item: BootItem = vol.v.boot()?
+    let fallback: u64 = match item.fallback_id()
+        Some(id) => id
+        None => return Ok(BootChoice { dataset: item.current, how: Chosen.Current })
+    match item.trial()
+        Settled => Ok(BootChoice { dataset: item.current, how: Chosen.Current })
+        Due =>
+            if vol.v.set_boot(@item.with_trial(Trial.Running)).is_err()
+                return Ok(fell_back(fallback, FellBack.Unrecorded))
+            Ok(BootChoice { dataset: item.current, how: Chosen.Trial })
+        Running =>
+            # Unstored, the next boot reads "running" and comes here again
+            let _ = vol.v.set_boot(@BootItem { current: fallback, fallback: None })
+            Ok(fell_back(fallback, FellBack.Unreported))
+
+fn fell_back(dataset: u64, why: FellBack) -> BootChoice
+    BootChoice { dataset: dataset, how: Chosen.Fallback(why) }
+
+# The root pool on `dev` with the dataset this boot runs from chosen, held
+# and selected, and the clones no boot can reach removed. Damaged when no
+# dataset the boot item names opens.
+pub fn open_system(dev: *BlockDevice, access: DiskAccess, now: i64) -> Result<SystemPool, G2Error>
+    var vol: KernelVolume = g2_open_system(dev, access, now)?
+    let current: String = current_name(@&vol)?
+    var choice: BootChoice = match choose_boot(@&vol)
+        Ok(picked) => picked
+        Err(_) => return Err(G2Error.Damaged)
+    vol = usable(vol, dev, access, now)?
+    if hold(@&vol, choice.dataset).is_err()
+        vol = g2_open_system(dev, access, now)?
+        choice = fell_back(other_dataset(@&vol, choice.dataset)?, FellBack.Unopened)
+        if hold(@&vol, choice.dataset).is_err()
+            return Err(G2Error.Damaged)
+    let swept: i64 = sweep(@&vol, choice.dataset).unwrap_or(0)
+    vol = usable(vol, dev, access, now)?
+    if hold(@&vol, choice.dataset).is_err()
+        return Err(G2Error.Damaged)
+    let running: String = match name_of(@&vol, choice.dataset)
+        Ok(name) => name
+        Err(_) => return Err(G2Error.Damaged)
+    let boot: SystemBoot = SystemBoot {
+        choice: choice, running: running, current: current, swept: swept
+    }
+    Ok(SystemPool { vol: vol, boot: boot })
+
+# The name of the boot item's current dataset; Damaged when the item does not
+# read or names none.
+fn current_name(vol: @&KernelVolume) -> Result<String, G2Error>
+    let item: BootItem = match vol.v.boot()
+        Ok(found) => found
+        Err(_) => return Err(G2Error.Damaged)
+    match name_of(vol, item.current)
+        Ok(name) => Ok(name)
+        Err(_) => Err(G2Error.Damaged)
+
+# `vol`, or the pool opened again when a failed commit left it unusable.
+fn usable(
+    vol: KernelVolume, dev: *BlockDevice, access: DiskAccess, now: i64,
+) -> Result<KernelVolume, G2Error>
+    if vol.v.is_poisoned() then g2_open_system(dev, access, now) else Ok(vol)
+
+# The boot item's fallback, for a boot whose `unopened` dataset does not
+# open; Damaged when there is no other.
+fn other_dataset(vol: @&KernelVolume, unopened: u64) -> Result<u64, G2Error>
+    let item: BootItem = match vol.v.boot()
+        Ok(found) => found
+        Err(_) => return Err(G2Error.Damaged)
+    match item.fallback_id()
+        Some(id) => if id == unopened then Err(G2Error.Damaged) else Ok(id)
+        None => Err(G2Error.Damaged)
+
+# Hold dataset `id` in `vol` and select it. NotFound when there is none.
+fn hold(vol: @&KernelVolume, id: u64) -> Result<(), VolumeError>
+    if id == SYSTEM_DATASET
+        return vol.v.select(id)
+    let name: String = name_of(vol, id)?
+    match vol.v.open_dataset(name.as_view())?
+        Some(_) => Ok(())
+        None => Err(VolumeError.NotFound)
+
+# The name of dataset `id`; empty for the root tree.
+pub fn name_of(vol: @&KernelVolume, id: u64) -> Result<String, VolumeError>
+    if id == SYSTEM_DATASET
+        return Ok(string_new())
+    let all: Vec<DatasetInfo> = vol.v.dataset_infos()?
+    for i in 0..all.len()
+        if all[i].id == id
+            return Ok(all[i].name.clone())
+    Err(VolumeError.NotFound)
+
+# Remove each system clone that `running` and the boot item do not name and
+# no other dataset is a clone of, with the snapshot it was made from: how
+# many. A dataset that is no clone was packed by the host and stays.
+fn sweep(vol: @&KernelVolume, running: u64) -> Result<i64, VolumeError>
+    if vol.read_only
+        return Ok(0)
+    let item: BootItem = vol.v.boot()?
+    let all: Vec<DatasetInfo> = vol.v.dataset_infos()?
+    var swept: i64 = 0
+    # A clone's id is higher than its origin's: newest first, a chain goes whole
+    var next: Option<i64> = newest_below(@all, None)
+    loop
+        let i: i64 = match next
+            Some(at) => at
+            None => return Ok(swept)
+        next = newest_below(@all, Some(all[i].id))
+        if not all[i].kind.is_system()
+            continue
+        drop_unused_snapshots(vol, all[i].id, all[i].name.as_view())?
+        if all[i].origin.is_none() or all[i].id == running or item.names(all[i].id)
+            continue
+        if vol.v.snapshots_of(all[i].id)?.len() > 0
+            continue
+        vol.v.destroy_dataset(all[i].name.as_view())?
+        swept += 1
+
+# The index in `all` of the highest id below `bound`.
+fn newest_below(all: @Vec<DatasetInfo>, bound: Option<u64>) -> Option<i64>
+    var best: Option<i64> = None
+    for i in 0..all.len()
+        let below: bool = match bound
+            Some(id) => all[i].id < id
+            None => true
+        let newer: bool = match best
+            Some(at) => all[i].id > all[at].id
+            None => true
+        if below and newer
+            best = Some(i)
+    best
+
+# Remove the snapshots of dataset `id`, named `name`, that the kernel took
+# for clones that are gone.
+fn drop_unused_snapshots(vol: @&KernelVolume, id: u64, name: StrView) -> Result<(), VolumeError>
+    let taken: Vec<SnapshotInfo> = vol.v.snapshots_of(id)?
+    for i in 0..taken.len()
+        let snapshot: StrView = taken[i].name.as_view()
+        if not snapshot.starts_with(SNAPSHOT_PREFIX)
+            continue
+        vol.v.open_dataset(name)?
+        match vol.v.destroy_snapshot(snapshot)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    VolumeError.HasClones => pass
+                    _ => return Err(why)
+    Ok(())
+
+const FIRST_VISIBLE: u8 = 0x21
+const LAST_VISIBLE: u8 = 0x7e
+
+# Ok for a name of visible ASCII. The boot log carries it, and a break, an
+# escape or a blank in it would pass for the kernel's own words.
+fn check_visible(name: StrView) -> Result<(), VolumeError>
+    for b in name
+        if b < FIRST_VISIBLE or b > LAST_VISIBLE
+            return Err(VolumeError.Name(NameError.BadByte))
+    Ok(())
+
+# Clone dataset `running` as `name`: the clone's id, committed. Exists when
+# the pool has a dataset of the name, Name when it has a byte that is not
+# visible ASCII, SystemDataset when `running` is the root tree, which takes
+# no snapshot.
+pub fn stage(vol: @&KernelVolume, running: u64, name: StrView) -> Result<u64, VolumeError>
+    check_visible(name)?
+    if running == SYSTEM_DATASET
+        return Err(VolumeError.SystemDataset)
+    let origin: String = name_of(vol, running)?
+    # What a clone that failed after its snapshot left
+    drop_unused_snapshots(vol, running, origin.as_view())?
+    var snapshot: String = string_from(SNAPSHOT_PREFIX)
+    snapshot.push_str(name)
+    vol.v.select(running)?
+    vol.v.take_snapshot(snapshot.as_view())?
+    match vol.v.clone_snapshot(snapshot.as_view(), name, NO_SALT)
+        Ok(id) => Ok(id)
+        Err(why) =>
+            if not vol.v.is_poisoned()
+                drop_unused_snapshots(vol, running, origin.as_view())?
+            Err(why)
+
+# Remove the clone `staged` of `running` and its snapshot. HandlesOpen while
+# a file of it is open.
+pub fn unstage(vol: @&KernelVolume, running: u64, staged: u64) -> Result<(), VolumeError>
+    let name: String = name_of(vol, staged)?
+    vol.v.destroy_dataset(name.as_view())?
+    let origin: String = name_of(vol, running)?
+    drop_unused_snapshots(vol, running, origin.as_view())
+
+# Have the next boot run from `staged` on trial, and go back to `running`
+# when it does not come up. False, and nothing changed, while `running` is
+# itself on trial: it is no fallback yet.
+pub fn confirm(vol: @&KernelVolume, running: u64, staged: u64) -> Result<bool, VolumeError>
+    if is_trial_of(@vol.v.boot()?, running)
+        return Ok(false)
+    vol.v.set_boot(@BootItem.on_trial(staged, running))?
+    Ok(true)
+
+# Have the next boot run from the fallback for good; false when there is
+# none.
+pub fn roll_back(vol: @&KernelVolume) -> Result<bool, VolumeError>
+    match vol.v.boot()?.fallback_id()
+        Some(id) =>
+            vol.v.set_boot(@BootItem { current: id, fallback: None })?
+            Ok(true)
+        None => Ok(false)
+
+# The boot that runs from `running` came up: its trial, if this is one, is
+# over. True when it was one.
+pub fn settle(vol: @&KernelVolume, running: u64) -> Result<bool, VolumeError>
+    let item: BootItem = vol.v.boot()?
+    if not is_trial_of(@item, running)
+        return Ok(false)
+    vol.v.set_boot(@item.with_trial(Trial.Settled))?
+    Ok(true)
+
+# Whether this boot is the trial of `running`.
+fn is_trial_of(item: @BootItem, running: u64) -> bool
+    item.current == running and item.trial() == Trial.Running

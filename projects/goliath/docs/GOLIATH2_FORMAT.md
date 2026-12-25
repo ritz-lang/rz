@@ -1085,14 +1085,22 @@ little-endian):
 |---:|---:|---|
 | 0 | 2 | version, 1 |
 | 2 | 1 | flags: 1 when there is a fallback |
-| 3 | 5 | reserved, zero |
+| 3 | 1 | the current dataset's trial: 0 settled, 1 due, 2 running |
+| 4 | 4 | reserved, zero |
 | 8 | 8 | the current dataset's id |
 | 16 | 8 | the fallback's id, zero without one |
 
 Id 0 is the root tree. A pool without the item boots its root tree and has
 no fallback, so a pool made before this item boots as it did. A value of
-another length or version, an unknown flag, a reserved byte set or a
-fallback id without its flag is refused.
+another length or version, an unknown flag or trial, a reserved byte set, or
+a trial or fallback id without the fallback's flag is refused.
+
+A dataset is on trial until a boot of it has reported success. The switch to
+a new one stores it with its trial due; the boot that tries it stores
+"running" before anything runs from it, and "settled" once the system is up.
+A boot that finds "running" knows the one before it never came up, and goes
+back to the fallback. What reports success is the system's to say
+(`projects/harland/docs/ROOT_POOL.md`).
 
 `Volume.set_boot` stores the item and commits. Both ids are in one value of
 one group, so a power cut leaves both old or both new. It refuses an id the
@@ -1104,7 +1112,7 @@ to set it again.
 
 An update is therefore: snapshot the running system's dataset, clone it,
 write the new files in the clone, commit, then set the item to the clone
-with the old one as the fallback. Before the last step a boot runs the old
+with its trial due and the old one as the fallback. Before the last step a boot runs the old
 system; after it, the new one.
 
 ## 7. File data

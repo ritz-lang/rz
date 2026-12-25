@@ -362,7 +362,7 @@ import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_link, ns_stub_write }
 import fs.links { Follow }
-import fs.route { route_is_image }
+import fs.route { Tree, route_is_image }
 
 pub const KFS_OK: i32 = 0
 
@@ -483,7 +483,7 @@ pub struct SyncMark
 pub fn kfs_sync_mark() -> SyncMark
     SyncMark { seen: 0 }
 
-pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
+pub fn kfs_fsync(tree: Tree, mark: @&SyncMark) -> Result<(), Errno>
     Ok(())
 
 # No /var with storage here: every path is the stub namespace (#4835)
@@ -645,6 +645,7 @@ import ritzlib.span { Span }
 import ritzlib.result
 import syscall.errno { Errno }
 import goliath.namespace { NsStat }
+import fs.route { Tree }
 import fs.kfs { SyncMark }
 import fs.parked { ParkedPool }
 
@@ -655,6 +656,7 @@ pub struct PoolOpen
     wrote: bool
 
 pub struct PoolList
+    tree: Tree
     ino: u64
 
 pub struct PoolWrite

@@ -2,8 +2,9 @@
 #
 # init starts svcd in the `system` job, seeded with that job (every right)
 # and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE on
-# netd, and nothing else. The svcd sshd runs under is lent the source of
-# every account grant too, for a manifest with `logins = true`. svcd reads
+# netd, and nothing else. The svcd of the system's services is lent DATASET
+# too, and the svcd sshd runs under the source of every account grant, for a
+# manifest with `logins = true`. svcd reads
 # every manifest in /etc/services, or in the directory its one argument
 # names (src/svc_manifest.ritz), and starts each service in a job of its
 # own under `system`, with exactly the capabilities its manifest lists, each
@@ -38,15 +39,21 @@
 # (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
 # the file can't change between the check and the start.
 #
+# Once every service has been up for a while (src/svc_ready.ritz) a svcd
+# holding DATASET tells the kernel that this boot came up, so the next one
+# keeps the system it runs from (ritzlib.dataset).
+#
 # Each line svcd prints starts `[svcd]`; tools/test_svcd_boot.sh reads them.
 
 import ritzlib.cap {
     CapHandle, seed_of_type, CAP_RIGHT_GRANT, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
     CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI,
     CAP_TYPE_SERVICE,
+    CAP_TYPE_DATASET,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.config { config_names, config_read }
+import ritzlib.dataset { dataset_ready }
 import ritzlib.errno { Errno }
 import ritzlib.fs { path_join }
 import ritzlib.gvec { Vec, vec_new }
@@ -65,6 +72,7 @@ import svc_control {
     ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
 }
 import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, services_dir }
+import svc_ready { Readiness }
 import svc_restart { Restarts, Verdict, restarts_new }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
@@ -98,6 +106,7 @@ struct Holdings
     vf: Option<CapHandle>
     wifi: Option<CapHandle>
     network: Option<CapHandle>
+    dataset: Option<CapHandle>
 
 impl Holdings
     # svcd's handle of `kind`, if init gave it one.
@@ -111,6 +120,7 @@ impl Holdings
             Vf => self.vf
             Wifi => self.wifi
             Network => self.network
+            Dataset => self.dataset
             Job => Some(self.system.handle())
 
 # Why svcd did not restart a service it was asked to.
@@ -241,6 +251,15 @@ impl Service
             Up(running) => Ok(running.child.pid())
             Waiting(_) => Err(RestartError.NotStarted)
             Stopped | Failed => Err(RestartError.NotStarted)
+
+    # Whether the service has done its part of the system's start: it runs,
+    # or it ended and its manifest leaves it so.
+    fn is_up(self: @Service) -> bool
+        match self.state
+            Up(_) => true
+            Stopped => true
+            Waiting(_) => false
+            Failed => false
 
     # When the service starts again, if it is waiting out its backoff.
     fn due_ms(self: @Service) -> Option<i64>
@@ -1038,6 +1057,7 @@ pub fn main(args: Span<StrView>) -> i32
         vf: seed_of_type(CAP_TYPE_VF),
         wifi: seed_of_type(CAP_TYPE_WIFI),
         network: seed_of_type(CAP_TYPE_SERVICE),
+        dataset: seed_of_type(CAP_TYPE_DATASET),
     }
     let dir: StrView = services_dir(args)
     var services: Vec<Service> = load_services(dir)
@@ -1048,6 +1068,7 @@ pub fn main(args: Span<StrView>) -> i32
     let clock: Instant = Instant.now()
     let parking: Parking = parking_new()
     var requests_ms: i64 = 0
+    var ready: Readiness = Readiness.Starting
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
         var due: Option<i64> = None
@@ -1055,10 +1076,28 @@ pub fn main(args: Span<StrView>) -> i32
             let service: @&Service = @&services[i]
             service.tick(@holdings, now_ms)
             due = earliest(due, service.due_ms())
+        if ready.came_up(all_up(@services), now_ms) and holdings.dataset.is_some()
+            report_ready()
         if desk.trials.len() > 0 or now_ms >= requests_ms
             serve_requests(@&desk, @&services, @holdings, now_ms)
             requests_ms = now_ms + REQUEST_POLL_MS
         parking.park(park_ms(now_ms, requests_ms, due, desk.trials.len() > 0))
+
+fn all_up(services: @Vec<Service>) -> bool
+    for i in 0..services.len()
+        if not services[i].is_up()
+            return false
+    true
+
+# Tell the kernel that this boot came up. A system without a root pool has
+# nothing to keep.
+fn report_ready()
+    match dataset_ready()
+        Ok(_) => print("[svcd] the system is up\n")
+        Err(e) =>
+            match e
+                NoDev => print("[svcd] the system is up\n")
+                _ => print("[svcd] could not report the system up: {e.name()}\n")
 
 # How svcd parks between rounds: woken by a child's exit, or, on a kernel
 # that will not wait on children, only by the clock.
