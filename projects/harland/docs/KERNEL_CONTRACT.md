@@ -693,6 +693,37 @@ nothing.
 
 ---
 
+### Memory object syscalls
+
+A memory object holds the pages of one file. The process that holds
+`CAP_TYPE_PAGER` (ASSIGN) for a name fills the name's objects; any other
+maps what a grant page it was given names. The rules are
+[STORAGE_SERVICE.md](STORAGE_SERVICE.md) sections 4.2 and 5.4 to 5.8, the
+records are `ritzlib.harland.abi`'s, and programs use `ritzlib.filepager`. Each
+returns `-errno` on failure; every call but `PagerServe`, `ObjectMap` and `FaultRecover`
+is `Perm` from a process that does not serve the name.
+
+| Number | Name | Purpose |
+|--------|------|---------|
+| `0xE01` | `PagerServe(shm)` | Fill the name's objects, and be told of a fault by DATA on the latch of `shm`. Busy while another process serves it |
+| `0xE02` | `PagerFaults(*ObjectFault, count)` | The faults that wait, each told once: how many |
+| `0xE03` | `PagerGrants(shm)` | `shm` holds grants of the name's objects: object id and rights, a word each |
+| `0xE04` | `ObjectMake(*ObjectSpec, count, *ids)` | Make objects: how many |
+| `0xE05` | `ObjectNext(from, *ObjectRecord)` | Walk the name's objects, those an earlier pager made too |
+| `0xE06` | `ObjectSupply(id, first, count, vaddr)` | The caller's own pages from `vaddr` become the object's: how many it took. With `SUPPLY_RESERVED`, a store to them needs no pager |
+| `0xE07` | `ObjectReserve(id, first, count, on)` | Space for rewriting the pages' records is set aside, or no longer |
+| `0xE08` | `ObjectClean(*ObjectRun, count)` | A writeback starts: when it returns, no store reaches the dirty pages without making them dirty again. How many |
+| `0xE09` | `ObjectCleanDone(*ObjectRun, count)` | What was read since the Clean is durable |
+| `0xE0A` | `ObjectEvict(*ObjectRun, count)` | Drop the clean pages, everywhere: how many |
+| `0xE0B` | `ObjectRevoke(id, errno, only_unmapped)` | End the object: every fault on it fails with `errno` |
+| `0xE0C` | `ObjectRefuse(id, first, count, errno)` | The faults that wait for these pages fail: how many |
+| `0xE0D` | `ObjectDirty(id, after, *DirtyRecord, count)` | The pages newer than the pool, oldest first |
+| `0xE0E` | `ObjectMap(shm, entry and flags, offset, length)` | Map what the entry of a grant page names, with no more than it grants: the address. Perm for a caller with any handle that can write the grant page, but the pager. Inval for a flag there is not; NoMem past 4088 mappings |
+| `0xE0F` | `FaultRecover(from, to, landing)` | A page refused at an instruction in `from..to` resumes the caller at `landing`, the errno in RAX |
+
+A process that touches a refused page anywhere else ends with status 160 and
+a `[fault]` line that names the pool, the dataset, the inode and the page.
+
 ### Resolver Syscalls
 
 The exchange between a resolver client and resolvd (`docs/DNS.md`, "The
@@ -1125,7 +1156,7 @@ A binary with no `.note.harland` note is not ABI version 1.
   with `index` starting at 1, so a value below 256 is not a native
   syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
   Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Dataset 13,
-  Debug 15. Group 14 is empty. The 97 variants of the A1 inventory and
+  Object 14, Debug 15. The 97 variants of the A1 inventory and
   the twelve Vm calls are the table in POSIX_PERSONALITY.md §5.1. Vm is
   `0xC01`..`0xC0C`. Dispatch stores `group * 32 + index` in a 512-entry
   table, so those values have slots. A number the table cannot hold, or

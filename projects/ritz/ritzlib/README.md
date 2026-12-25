@@ -104,6 +104,7 @@ pub fn main() -> i32
 | `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code |
 | `fd.ritz` | `ritzlib.fd` | Fd, an owned file descriptor with Result methods; pipe() |
 | `file_mapping.ritz` | `ritzlib.file_mapping` | a file's bytes as a MappedFile, unmapped on drop |
+| `filepager.ritz` | `ritzlib.filepager` | memory objects: file pages a pager fills (Harland) |
 | `float.ritz` | `ritzlib.float` | f64 to and from decimal text, exactly |
 | `fmt.ritz` | `ritzlib.fmt` | formatting and printing: the one import |
 | `fmt/digits.ritz` | `ritzlib.fmt.digits` | the one integer-to-text digit routine |

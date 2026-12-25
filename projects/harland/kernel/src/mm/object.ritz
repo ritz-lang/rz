@@ -1,0 +1,919 @@
+# object: memory objects, the page cache a pager service fills
+# (docs/STORAGE_SERVICE.md sections 4.2 and 5.4 to 5.8).
+#
+# An object is a sparse array of pages. What may happen to a page is
+# mm/page_entry.ritz's, and where it is kept mm/page_radix.ritz's; this module
+# keeps the dirty list and the list of mappings, and holds the object's lock
+# around each change. The lock is a leaf (SMP_USER.md section 2): under it nothing
+# is allocated or freed, nothing waits and no other lock is taken.
+#
+# An object belongs to a pager's name, not to the process that serves it: it
+# lives until it is revoked and its last mapping is gone. Its slot in the
+# table is then used again under a new generation, so an old id finds
+# nothing. Slots are never freed as memory, so a stale id may always be
+# looked up.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.page_entry { Access, FaultAnswer, PageEntry, PageState }
+import mm.page_radix { NODE_PAGES, PageRadix, PageSlot, STOCK_MAX, Stock }
+import mm.pagewait { PageAsk, page_wait_begin }
+import mm.pmm { PAGE_SIZE, pmm_alloc_contig, pmm_alloc_page, pmm_free_page }
+import mm.vmm { phys_to_virt, vmm_zero_frame }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_new, spin_set_irqsave, spin_unlock }
+import syscall.errno { Errno }
+
+pub const OBJECTS_MAX: i32 = 4096
+# The most pages an object has: a page's number fits the dirty list's links.
+pub const OBJECT_PAGES_MAX: u64 = 0xFFFF_FFFE
+
+# An id is generation << 16 | slot. Generations start at 1: 0 is no object.
+const SLOT_BITS: u64 = 16
+const SLOT_MASK: u64 = 0xFFFF
+const GENERATION_MASK: u64 = 0xFFFF_FFFF
+
+# What the service calls the file behind an object: for its own lookup after
+# a restart, and for the log.
+pub struct ObjectTag
+    pool: u64
+    dataset: u64
+    inode: u64
+
+# One range of one process's address space that maps an object
+# (mm/filemap.ritz owns them). Its process's CPU alone changes a mapping,
+# with the object's lock held; the boot CPU reads it under the same lock.
+pub struct Mapping
+    base: u64               # its first address
+    pages: u64              # 0: the record is free
+    first: u64              # the object's page at base
+    object: u64             # the object's id
+    pml4: u64
+    pid: u32
+    flags: u32              # MAPPING_*
+    next: *Mapping          # the object's list of them
+    prev: *Mapping
+    walk: u64               # the last walk that came by (object_walk_next)
+
+pub const MAPPING_WRITE: u32 = 1        # stores are allowed
+pub const MAPPING_EXEC: u32 = 2
+pub const MAPPING_PRIVATE: u32 = 4      # a store copies the page
+pub const MAPPING_HEADER: u32 = 8       # shows the header page, and no other
+
+struct MemObject
+    lock: SpinLock
+    generation: u32
+    live: bool
+    revoked: bool
+    secret: bool            # its frames are zeroed when it gives them up
+    pager: u64              # the pager name it belongs to
+    tag: ObjectTag
+    pages: u64
+    header: u64             # the header page's frame, which its pages do not count
+    table: PageRadix
+    dirty_first: u32        # page + 1; 0: the list is empty
+    dirty_last: u32
+    resident: u64           # pages with a frame
+    idle: u64               # clean pages no page table maps
+    spare: u64              # clean pages some page table maps
+    reclaim_from: u64       # where the next look for a clean page starts
+    mappings: *Mapping      # those a walk has been to are the last ones
+    mappings_end: *Mapping
+    refusal: Errno          # what a fault on it gets once revoked
+
+var object_table: *MemObject = null
+var objects_irqsave: bool = true
+# Walks of an object's mappings so far: the boot CPU's.
+var object_walks: u64 = 0
+# Where the next search for frames to take back starts.
+var reclaim_hand: u32 = 0
+
+pub enum ObjectError
+    NoObject                # no live object has that id
+    NoMemory
+    TooLarge                # no pages, or more than OBJECT_PAGES_MAX
+    TableFull
+
+# ============================================================================
+# The table
+# ============================================================================
+
+# Take the table's memory. Called once at boot, before any process. False
+# when there is none.
+pub fn object_table_init() -> bool
+    let bytes: u64 = (OBJECTS_MAX as u64) * (sizeof(MemObject) as u64)
+    let frames: u64 = (bytes + PAGE_SIZE - 1) / PAGE_SIZE
+    let at: u64 = pmm_alloc_contig(frames)
+    if at == 0
+        return false
+    for i in 0..frames
+        vmm_zero_frame(at + i * PAGE_SIZE)
+    object_table = phys_to_virt(at) as *MemObject
+    for i in 0..OBJECTS_MAX
+        let o: *MemObject = object_table + i as i64
+        o.lock = spin_new()
+        spin_set_irqsave(@o.lock, objects_irqsave)
+    true
+
+# Whether an object's lock clears IF (the kernel: on; a hosted test: off).
+# Set before object_table_init.
+pub fn object_irqsave(on: bool)
+    objects_irqsave = on
+
+fn id_of(slot: i32, generation: u32) -> u64
+    ((generation as u64) << SLOT_BITS) | (slot as u64)
+
+# A live object, its lock held.
+struct Held
+    object: *MemObject
+    guard: SpinGuard
+
+# Object `id` with its lock taken, or None when there is no such object.
+fn hold(id: u64) -> Option<Held>
+    let slot: u64 = id & SLOT_MASK
+    if object_table == null or slot >= OBJECTS_MAX as u64
+        return None
+    let o: *MemObject = object_table + slot as i64
+    let guard: SpinGuard = spin_lock(@o.lock)
+    if o.live and id == id_of(slot as i32, o.generation)
+        return Some(Held { object: o, guard: guard })
+    spin_unlock(@o.lock, guard)
+    None
+
+fn release(held: Held)
+    spin_unlock(@held.object.lock, held.guard)
+
+# A new object of `pages` absent pages and a zeroed header page, of pager
+# name `pager`: its id. A boot-CPU call, as is everything that makes or ends
+# an object.
+pub fn object_make(pager: u64, tag: ObjectTag, pages: u64, secret: bool) -> Result<u64, ObjectError>
+    if pages == 0 or pages > OBJECT_PAGES_MAX
+        return Err(ObjectError.TooLarge)
+    if object_table == null
+        return Err(ObjectError.NoMemory)
+    let header: u64 = pmm_alloc_page()
+    if header == 0
+        return Err(ObjectError.NoMemory)
+    vmm_zero_frame(header)
+    for slot in 0..OBJECTS_MAX
+        let o: *MemObject = object_table + slot as i64
+        if not o.live
+            let guard: SpinGuard = spin_lock(@o.lock)
+            o.generation = ((o.generation as u64 % GENERATION_MASK) + 1) as u32
+            o.revoked = false
+            o.secret = secret
+            o.pager = pager
+            o.tag = tag
+            o.pages = pages
+            o.header = header
+            o.table = PageRadix.empty()
+            o.dirty_first = 0
+            o.dirty_last = 0
+            o.resident = 0
+            o.idle = 0
+            o.spare = 0
+            o.reclaim_from = 0
+            o.mappings = null
+            o.mappings_end = null
+            o.refusal = Errno.NoDev
+            o.live = true
+            let id: u64 = id_of(slot, o.generation)
+            spin_unlock(@o.lock, guard)
+            return Ok(id)
+    let _ = pmm_free_page(header)
+    Err(ObjectError.TableFull)
+
+# The frame of object `id`'s header page: the object's for as long as a
+# mapping of it stands.
+pub fn object_header(id: u64) -> Option<u64>
+    let held: Held = hold(id)?
+    let frame: u64 = held.object.header
+    release(held)
+    Some(frame)
+
+# What an object is, as its pager reads it back.
+pub struct ObjectFacts
+    id: u64
+    pager: u64
+    tag: ObjectTag
+    pages: u64
+    resident: u64
+    secret: bool
+    revoked: bool
+    mapped: bool
+
+fn facts_of(id: u64, o: *MemObject) -> ObjectFacts
+    ObjectFacts {
+        id: id, pager: o.pager, tag: o.tag, pages: o.pages, resident: o.resident,
+        secret: o.secret, revoked: o.revoked, mapped: o.mappings != null,
+    }
+
+pub fn object_facts(id: u64) -> Option<ObjectFacts>
+    let held: Held = hold(id)?
+    let facts: ObjectFacts = facts_of(id, held.object)
+    release(held)
+    Some(facts)
+
+# The first live object at table slot `from` or after it, and the slot to go
+# on from.
+pub struct ObjectAt
+    facts: ObjectFacts
+    next: i32
+
+pub fn object_next(from: i32) -> Option<ObjectAt>
+    if object_table == null or from < 0
+        return None
+    for slot in from..OBJECTS_MAX
+        let o: *MemObject = object_table + slot as i64
+        if o.live
+            match object_facts(id_of(slot, o.generation))
+                Some(facts) => return Some(ObjectAt { facts: facts, next: slot + 1 })
+                None => pass
+    None
+
+# ============================================================================
+# One change of one page
+# ============================================================================
+
+fn is_listed(state: PageState) -> bool
+    match state
+        Dirty | Cleaning => true
+        Absent | Clean | Leaving => false
+
+# A clean page no process maps.
+fn is_idle(entry: PageEntry) -> bool
+    entry.is_clean() and entry.leaves() == 0
+
+# A clean page some process maps.
+fn is_spare(entry: PageEntry) -> bool
+    entry.is_clean() and entry.leaves() != 0
+
+fn list_add(o: *MemObject, page: u64, s: *PageSlot)
+    let mark: u32 = (page + 1) as u32
+    s.next = 0
+    s.prev = o.dirty_last
+    if o.dirty_last == 0
+        o.dirty_first = mark
+    else
+        o.table.slot(o.dirty_last as u64 - 1).next = mark
+    o.dirty_last = mark
+
+fn list_remove(o: *MemObject, s: *PageSlot)
+    if s.prev == 0
+        o.dirty_first = s.next
+    else
+        o.table.slot(s.prev as u64 - 1).next = s.next
+    if s.next == 0
+        o.dirty_last = s.prev
+    else
+        o.table.slot(s.next as u64 - 1).prev = s.prev
+    s.next = 0
+    s.prev = 0
+
+# `page`'s entry has become `now`: write it, and keep the dirty list and the
+# counts true to it. Every change of an entry ends here.
+fn settle(o: *MemObject, page: u64, s: *PageSlot, now: PageEntry)
+    let was: PageEntry = s.entry
+    s.entry = now
+    if not was.is_same_state(now)
+        settle_list(o, page, s, was.state(), now.state())
+        if now.frame() != 0 and was.frame() == 0
+            o.resident = o.resident + 1
+        else if was.frame() != 0 and now.frame() == 0
+            o.resident = o.resident - 1
+    else if (was.leaves() == 0) == (now.leaves() == 0)
+        return
+    if is_idle(was)
+        o.idle = o.idle - 1
+    else if is_spare(was)
+        o.spare = o.spare - 1
+    if is_idle(now)
+        o.idle = o.idle + 1
+    else if is_spare(now)
+        o.spare = o.spare + 1
+
+fn settle_list(o: *MemObject, page: u64, s: *PageSlot, was: PageState, now: PageState)
+    if is_listed(now) and not is_listed(was)
+        list_add(o, page, s)
+    else if is_listed(was) and not is_listed(now)
+        list_remove(o, s)
+
+# ============================================================================
+# The pager's side: supply, reserve, writeback done
+# ============================================================================
+
+pub enum SupplyError
+    NoObject                # gone, or revoked
+    NotAbsent               # the page has a frame already, or is still leaving
+    PastEnd                 # the object has no such page
+    NoMemory                # no frame for the object's own table
+
+# Give absent page `page` of object `id` the frame `frame`, filled. On Err the
+# frame is still the caller's.
+pub fn object_supply(id: u64, page: u64, frame: u64, reserved: bool) -> Result<(), SupplyError>
+    var stock: Stock = Stock.empty()
+    var done: Option<Result<(), SupplyError>> = supply_once(id, page, frame, reserved, @&stock)
+    if done.is_none()
+        if stock.fill(STOCK_MAX)
+            done = supply_once(id, page, frame, reserved, @&stock)
+    stock.free()
+    done.unwrap_or(Err(SupplyError.NoMemory))
+
+# None when the object's table lacks a node and `stock` had none.
+fn supply_once(
+    id: u64, page: u64, frame: u64, reserved: bool, stock: @&Stock,
+) -> Option<Result<(), SupplyError>>
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return Some(Err(SupplyError.NoObject))
+    let o: *MemObject = held.object
+    var answer: Option<Result<(), SupplyError>> = None
+    if o.revoked
+        answer = Some(Err(SupplyError.NoObject))
+    else if page >= o.pages
+        answer = Some(Err(SupplyError.PastEnd))
+    else
+        let s: *PageSlot = o.table.make_slot(page, stock)
+        if s != null
+            var now: PageEntry = s.entry
+            if now.supply(frame, reserved)
+                settle(o, page, s, now)
+                answer = Some(Ok(()))
+            else
+                answer = Some(Err(SupplyError.NotAbsent))
+    release(held)
+    answer
+
+# Which change object_mark makes.
+pub enum Mark
+    Reserve                 # space for the page's record is set aside
+    Unreserve
+    CleanDone               # what the last Clean wrote is durable
+    Protected               # every mapper's CPU has write-protected it
+
+# Make `mark`'s change to each page of `run`. A page that is not there is
+# passed over. NoObject when `id` is no object.
+pub fn object_mark(id: u64, run: PageRun, mark: Mark) -> Result<(), ObjectError>
+    var rest: PageRun = run
+    while rest.count != 0
+        let part: PageRun = rest.take_leaf()
+        let held: Held = match hold(id)
+            Some(h) => h
+            None => return Err(ObjectError.NoObject)
+        let o: *MemObject = held.object
+        for page in part.first..part.end()
+            let s: *PageSlot = o.table.slot(page)
+            if s == null
+                break
+            var now: PageEntry = s.entry
+            match mark
+                Reserve => now.reserve(true)
+                Unreserve => now.reserve(false)
+                CleanDone => now.clean_done()
+                Protected => now.protected()
+            settle(o, page, s, now)
+        release(held)
+    Ok(())
+
+# A page on the dirty list.
+pub struct DirtyPage
+    page: u64
+    cleaning: bool          # a writeback of it has begun and is not done
+
+# The pages of object `id` that are newer than the pool, oldest first, from
+# the one after `after` (None: the first), into `out`: how many. A page that
+# left the list since it was read ends the walk: 0, and the caller starts
+# again.
+pub fn object_dirty(id: u64, after: Option<u64>, out: [DirtyPage]) -> Result<i64, ObjectError>
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return Err(ObjectError.NoObject)
+    let o: *MemObject = held.object
+    var mark: u32 = match after
+        Some(page) => next_listed(o, page)
+        None => o.dirty_first
+    var n: i64 = 0
+    while mark != 0 and n < out.len
+        let page: u64 = mark as u64 - 1
+        let s: *PageSlot = o.table.slot(page)
+        out[n] = DirtyPage { page: page, cleaning: s.entry.state() == PageState.Cleaning }
+        n += 1
+        mark = s.next
+    release(held)
+    Ok(n)
+
+fn next_listed(o: *MemObject, page: u64) -> u32
+    let s: *PageSlot = o.table.slot(page)
+    if s == null or not is_listed(s.entry.state()) then 0 else s.next
+
+# `count` pages from `first`; first + count does not overflow.
+pub struct PageRun
+    first: u64
+    count: u64
+
+impl PageRun
+    # The page just past the last.
+    pub fn end(self: @PageRun) -> u64
+        self.first + self.count
+
+    # Take the pages off the front that lie in one leaf of the radix: the
+    # most an object's lock is held over. Empty once the run is.
+    pub fn take_leaf(self: @&PageRun) -> PageRun
+        let to_leaf_end: u64 = NODE_PAGES - (self.first & (NODE_PAGES - 1))
+        let count: u64 = if self.count < to_leaf_end then self.count else to_leaf_end
+        let front = PageRun { first: self.first, count: count }
+        self.first = self.first + count
+        self.count = self.count - count
+        front
+
+# ============================================================================
+# A fault
+# ============================================================================
+
+# What a fault on an object's page comes to.
+pub enum PageFault
+    Map(PageLeaf)           # map this; the leaf is counted if it is new
+    Wait(u64)               # the process is queued for the pager of that name
+    Refused(Errno)          # the object was revoked, or has no such page
+    OwnPager                # the pager would wait for itself
+
+pub struct PageLeaf
+    frame: u64
+    write: bool
+
+# Who touches a page, and how.
+pub struct Touch
+    page: u64
+    access: Access
+    is_new: bool            # its page table has no leaf for the page yet
+    slot: i32               # its process slot, to queue
+    serves: u64             # the pager name the process serves, 0 for none
+
+# The pages around a touched one that a fault may map as well: those of
+# `run`, which lies in the touched page's leaf of the radix, whose bit is set
+# in `wanted` (bit 0 the first). The touched page is not one of them.
+pub struct Around
+    run: PageRun
+    wanted: u64
+
+# Resolve one touch of object `id`. On Map the caller, on whose CPU nothing
+# else runs until it is done, writes the leaf at once.
+pub fn object_fault(id: u64, t: Touch) -> PageFault
+    object_fault_around(id, t, Around { run: PageRun { first: 0, count: 0 }, wanted: 0 }, [])
+
+# As object_fault, and on Map the frames to map read-only around the page
+# too, their new leaves counted: into `frames`, one for each page of the run,
+# which is left as it is where a page is not wanted or not present.
+pub fn object_fault_around(id: u64, t: Touch, around: Around, frames: [u64]) -> PageFault
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return PageFault.Refused(Errno.NoDev)
+    let answer: PageFault = fault_locked(id, held.object, t)
+    match answer
+        Map(_) =>
+            if around.wanted != 0
+                count_around(held.object, t.page, around, frames)
+        Wait | Refused | OwnPager => pass
+    release(held)
+    answer
+
+fn count_around(o: *MemObject, page: u64, around: Around, frames: [u64])
+    let slots: *PageSlot = o.table.slot(page) - (page - around.run.first) as i64
+    var bits: u64 = around.wanted
+    for i in 0..around.run.count
+        let s: *PageSlot = slots + i as i64
+        if (bits & 1) != 0 and s.entry.is_present()
+            var now: PageEntry = s.entry
+            if now.add_leaf()
+                settle(o, around.run.first + i, s, now)
+                frames[i as i64] = now.frame()
+        bits = bits >> 1
+
+fn fault_locked(id: u64, o: *MemObject, t: Touch) -> PageFault
+    if o.revoked
+        return PageFault.Refused(o.refusal)
+    if t.page >= o.pages
+        return PageFault.Refused(Errno.Fault)
+    let s: *PageSlot = o.table.slot(t.page)
+    var now: PageEntry = if s == null then PageEntry.absent() else s.entry
+    let answer: FaultAnswer = now.fault(t.access)
+    if answer == FaultAnswer.AskPager
+        if t.serves == o.pager
+            return PageFault.OwnPager
+        let ask = PageAsk { object: id, page: t.page, store: t.access == Access.Store }
+        page_wait_begin(t.slot, o.pager, ask)
+        return PageFault.Wait(o.pager)
+    if t.is_new and not now.add_leaf()
+        return PageFault.Refused(Errno.NoMem)
+    settle(o, t.page, s, now)
+    PageFault.Map(PageLeaf { frame: now.frame(), write: answer == FaultAnswer.MapWrite })
+
+# The leaves that mapped the pages of `run` whose bit is set in `gone` (one
+# word for 64 pages) are out of their page table and their CPU's TLB.
+pub fn object_drop_leaves(id: u64, run: PageRun, gone: [u64])
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return
+    let o: *MemObject = held.object
+    for i in 0..run.count
+        if ((gone[(i / 64) as i64] >> (i % 64)) & 1) != 0
+            let s: *PageSlot = o.table.slot(run.first + i)
+            if s != null
+                var now: PageEntry = s.entry
+                now.drop_leaf()
+                settle(o, run.first + i, s, now)
+    release(held)
+
+# The frames of the pages of `run` that are in `state`, 0 for the others.
+pub fn object_frames_in(id: u64, run: PageRun, state: PageState, frames: [u64])
+    for i in 0..run.count
+        frames[i as i64] = 0
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return
+    for i in 0..run.count
+        let s: *PageSlot = held.object.table.slot(run.first + i)
+        if s != null and s.entry.state() == state
+            frames[i as i64] = s.entry.frame()
+    release(held)
+
+# ============================================================================
+# The boot CPU's rounds: Clean, Evict, Revoke (mm/pageround.ritz)
+# ============================================================================
+
+pub enum Round
+    Clean                   # dirty pages start their writeback
+    Evict                   # clean pages leave
+    Revoke                  # every page leaves
+
+# What a round's first step did to a run in one leaf of the radix.
+pub struct RoundStart
+    changed: u64            # pages that are cleaning, or leaving
+    tell: bool              # some page table may hold a leaf to change
+
+pub fn object_round_begin(id: u64, run: PageRun, round: Round) -> RoundStart
+    var start = RoundStart { changed: 0, tell: false }
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return start
+    let o: *MemObject = held.object
+    for page in run.first..run.end()
+        let s: *PageSlot = o.table.slot(page)
+        if s == null
+            break
+        var now: PageEntry = s.entry
+        let mapped: bool = if round == Round.Clean then now.is_writable() else now.leaves() != 0
+        let changed: bool = match round
+            Clean => now.begin_clean()
+            Evict => now.begin_evict()
+            Revoke => now.begin_revoke()
+        settle(o, page, s, now)
+        if changed
+            start.changed = start.changed + 1
+            start.tell = start.tell or mapped
+    release(held)
+    start
+
+# The leaving pages of `run`, which every mapper's CPU has unmapped, are
+# absent: their frames into `frames`, the caller's to free, 0 elsewhere. A
+# page still counted as mapped keeps its frame: freeing one a CPU may reach
+# is worse than losing it. How many are kept so.
+pub fn object_round_end(id: u64, run: PageRun, frames: [u64]) -> u64
+    var kept: u64 = 0
+    for i in 0..run.count
+        frames[i as i64] = 0
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return 0
+    let o: *MemObject = held.object
+    for i in 0..run.count
+        let page: u64 = run.first + i
+        let s: *PageSlot = o.table.slot(page)
+        if s != null and s.entry.state() == PageState.Leaving
+            if s.entry.leaves() != 0
+                kept += 1
+            else
+                var now: PageEntry = s.entry
+                frames[i as i64] = now.finish_leaving().unwrap_or(0)
+                settle(o, page, s, now)
+    release(held)
+    kept
+
+# Whether a frame object `id` gives up must be zeroed first.
+pub fn object_is_secret(id: u64) -> bool
+    match hold(id)
+        Some(held) =>
+            let secret: bool = held.object.secret
+            release(held)
+            secret
+        None => false
+
+# From now on every fault on object `id` is refused with `why`, and nothing
+# can be supplied to it. False when `id` is no object.
+pub fn object_begin_revoke(id: u64, why: Errno) -> bool
+    match hold(id)
+        Some(held) =>
+            held.object.refusal = why
+            held.object.revoked = true
+            release(held)
+            true
+        None => false
+
+# The first run of pages at or after `from` that object `id` has slots for.
+pub fn object_next_run(id: u64, from: u64) -> Option<PageRun>
+    let held: Held = hold(id)?
+    let found: Option<u64> = held.object.table.next_leaf(from)
+    release(held)
+    Some(PageRun { first: found?, count: NODE_PAGES })
+
+# Object `id` is revoked and its pages are gone: its table goes, and the
+# object with it unless something still maps it, when the last unmap ends it.
+pub fn object_end_revoke(id: u64)
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return
+    let o: *MemObject = held.object
+    # A frame a page could not give up is still named here: keep the table.
+    var table: PageRadix = PageRadix.empty()
+    if o.resident == 0
+        table = o.table
+        o.table = PageRadix.empty()
+        o.dirty_first = 0
+        o.dirty_last = 0
+    let header: Option<u64> = end_if_done(o)
+    release(held)
+    table.free()
+    free_header(header)
+
+# End object `o` if it is revoked and nothing holds it: its header's frame,
+# to free with free_header once the lock is released.
+fn end_if_done(o: *MemObject) -> Option<u64>
+    if not o.revoked or o.mappings != null or not o.table.is_empty()
+        return None
+    o.live = false
+    Some(o.header)
+
+fn free_header(frame: Option<u64>)
+    match frame
+        Some(f) =>
+            let _ = pmm_free_page(f)
+        None => pass
+
+# ============================================================================
+# Mappings
+# ============================================================================
+
+# Put `m`, filled in, on its object's list. The errno a revoked object, one
+# that is gone or one too short for the range gives instead.
+pub fn object_link(m: *Mapping) -> Result<(), Errno>
+    let held: Held = match hold(m.object)
+        Some(h) => h
+        None => return Err(Errno.NoDev)
+    let o: *MemObject = held.object
+    var answer: Result<(), Errno> = Ok(())
+    if o.revoked
+        answer = Err(o.refusal)
+    else if (m.flags & MAPPING_HEADER) != 0
+        if m.pages != 1
+            answer = Err(Errno.Inval)
+    else if m.pages == 0 or m.pages > o.pages or m.first > o.pages - m.pages
+        answer = Err(Errno.Inval)
+    if answer.is_ok()
+        list_after(o, null, m)
+    release(held)
+    answer
+
+# Put `m` on `o`'s list behind `at`, or first when that is null.
+fn list_after(o: *MemObject, at: *Mapping, m: *Mapping)
+    m.prev = at
+    m.next = if at == null then o.mappings else at.next
+    if m.next == null
+        o.mappings_end = m
+    else
+        m.next.prev = m
+    if at == null
+        o.mappings = m
+    else
+        at.next = m
+
+fn unlist(o: *MemObject, m: *Mapping)
+    if m.prev == null
+        o.mappings = m.next
+    else
+        m.prev.next = m.next
+    if m.next == null
+        o.mappings_end = m.prev
+    else
+        m.next.prev = m.prev
+
+# Take `m` off its object's list and free the record. No leaf of it is left.
+pub fn object_unlink(m: *Mapping)
+    match hold(m.object)
+        Some(held) =>
+            let o: *MemObject = held.object
+            unlist(o, m)
+            m.pages = 0
+            let header: Option<u64> = end_if_done(o)
+            release(held)
+            free_header(header)
+        None => m.pages = 0
+
+# Make `m` cover only its `pages` pages from its page `skip` on. No leaf
+# outside them is left.
+pub fn object_trim(m: *Mapping, skip: u64, pages: u64)
+    match hold(m.object)
+        Some(held) =>
+            m.base = m.base + skip * PAGE_SIZE
+            m.first = m.first + skip
+            m.pages = pages
+            release(held)
+        None => pass
+
+# Make `m` cover its first `keep` pages, and `rest`, a free record, those
+# from its page `skip` on. No leaf in between is left. A walk under way has
+# been to both or to neither: `rest` has the mark of `m`, and is next to it.
+pub fn object_split(m: *Mapping, keep: u64, skip: u64, rest: *Mapping)
+    match hold(m.object)
+        Some(held) =>
+            *rest = *m
+            rest.base = m.base + skip * PAGE_SIZE
+            rest.first = m.first + skip
+            rest.pages = m.pages - skip
+            m.pages = keep
+            list_after(held.object, m, rest)
+            release(held)
+        None => pass
+
+# The part of one mapping that shows a run of its object's pages.
+pub struct MappedRun
+    pid: u32
+    pml4: u64
+    vaddr: u64
+    run: PageRun
+
+# One walk of an object's mappings by the boot CPU, which lets the lock go
+# between two of them. Each walk has a number of its own. It takes the first
+# mapping, marks it with the number and puts it last, so it is done when the
+# first one has the mark, and a mapping that goes meanwhile hides no other.
+pub fn object_walk_new() -> u64
+    object_walks = object_walks + 1
+    object_walks
+
+# The most mappings one hold of an object's lock goes past.
+const WALK_STEPS: i64 = 64
+
+# A mapping of object `id` that shows any of `run`, through which a store
+# reaches the object when `writable`, and that walk `walk` has not been to.
+pub fn object_walk_next(id: u64, run: PageRun, writable: bool, walk: u64) -> Option<MappedRun>
+    while true
+        let held: Held = hold(id)?
+        let o: *MemObject = held.object
+        var found: Option<MappedRun> = None
+        var steps: i64 = 0
+        while found.is_none() and steps < WALK_STEPS
+            let m: *Mapping = o.mappings
+            if m == null or m.walk == walk
+                break
+            unlist(o, m)
+            list_after(o, o.mappings_end, m)
+            m.walk = walk
+            if shows_pages(m, writable)
+                found = shown_by(m, run)
+            steps += 1
+        release(held)
+        if found.is_some() or steps < WALK_STEPS
+            return found
+
+fn shows_pages(m: *Mapping, writable: bool) -> bool
+    if (m.flags & MAPPING_HEADER) != 0
+        return false
+    not writable or (m.flags & (MAPPING_WRITE | MAPPING_PRIVATE)) == MAPPING_WRITE
+
+fn shown_by(m: *Mapping, run: PageRun) -> Option<MappedRun>
+    let from: u64 = if run.first > m.first then run.first else m.first
+    let map_end: u64 = m.first + m.pages
+    let to: u64 = if run.end() < map_end then run.end() else map_end
+    if from >= to
+        return None
+    let vaddr: u64 = m.base + (from - m.first) * PAGE_SIZE
+    let shown = PageRun { first: from, count: to - from }
+    Some(MappedRun { pid: m.pid, pml4: m.pml4, vaddr: vaddr, run: shown })
+
+# ============================================================================
+# Reclaim
+# ============================================================================
+
+# The most frames one call takes back.
+const RECLAIM_BATCH: i64 = 32
+
+# Free up to RECLAIM_BATCH clean pages that no page table maps, from the
+# object after the last one that gave any. Any CPU; no lock held. False when
+# there is no such page.
+pub fn object_reclaim_unmapped() -> bool
+    if object_table == null
+        return false
+    let start: u32 = atomic_load(@reclaim_hand) % OBJECTS_MAX as u32
+    for i in 0..OBJECTS_MAX as u32
+        let slot: u32 = (start + i) % OBJECTS_MAX as u32
+        if take_idle(object_table + slot as i64)
+            atomic_store(@reclaim_hand, slot)
+            return true
+    false
+
+fn take_idle(o: *MemObject) -> bool
+    # A look without the lock: a busy cache has many objects with nothing to
+    # give, and a wrong answer only skips one for this call.
+    if not o.live or volatile_load(@o.idle) == 0
+        return false
+    var frames: [RECLAIM_BATCH]u64 = [0; RECLAIM_BATCH]
+    var n: i64 = 0
+    var secret: bool = false
+    var ended: bool = false
+    # From where the last look ended, to the end, and once from the start.
+    var starts: i64 = 0
+    while n == 0 and not ended and starts < 2
+        let guard: SpinGuard = spin_lock(@o.lock)
+        if not o.live or o.idle == 0
+            ended = true
+        else
+            secret = o.secret
+            match o.table.next_leaf(o.reclaim_from)
+                Some(first) =>
+                    n = take_idle_in(o, first, @frames)
+                    o.reclaim_from = first + NODE_PAGES
+                None =>
+                    o.reclaim_from = 0
+                    starts += 1
+        spin_unlock(@o.lock, guard)
+    for i in 0..n
+        object_free_frame(frames[i], secret)
+    n != 0
+
+# Make the idle pages of the leaf at `first` absent, as many as `frames` has
+# room for: their frames, and how many.
+fn take_idle_in(o: *MemObject, first: u64, frames: [u64]) -> i64
+    let slots: *PageSlot = o.table.slot(first)
+    var n: i64 = 0
+    for i in 0..NODE_PAGES as i64
+        let s: *PageSlot = slots + i
+        if n < frames.len and is_idle(s.entry)
+            var now: PageEntry = s.entry
+            frames[n] = now.take_unmapped().unwrap_or(0)
+            settle(o, first + i as u64, s, now)
+            n += 1
+    n
+
+# Give an object's frame back to the PMM.
+pub fn object_free_frame(frame: u64, secret: bool)
+    if secret
+        vmm_zero_frame(frame)
+    let _ = pmm_free_page(frame)
+
+# The object after table slot `from` that holds a clean page some page table
+# maps, for the boot CPU's reclaim: its id, the next leaf of pages with one,
+# and the slot to go on from.
+pub struct MappedClean
+    id: u64
+    run: PageRun
+    next: i32
+
+pub fn object_next_mapped_clean(from: i32) -> Option<MappedClean>
+    if object_table == null
+        return None
+    for slot in from..OBJECTS_MAX
+        let o: *MemObject = object_table + slot as i64
+        if o.live and volatile_load(@o.spare) != 0
+            match mapped_clean_in(o)
+                Some(run) =>
+                    let id: u64 = id_of(slot, o.generation)
+                    return Some(MappedClean { id: id, run: run, next: slot + 1 })
+                None => pass
+    None
+
+# The boot CPU alone makes an object and revokes one, so `o` stays the same
+# object between two holds of its lock, or is none.
+fn mapped_clean_in(o: *MemObject) -> Option<PageRun>
+    var found: Option<PageRun> = None
+    var ended: bool = false
+    var starts: i64 = 0
+    while found.is_none() and not ended and starts < 2
+        let guard: SpinGuard = spin_lock(@o.lock)
+        if not o.live or o.revoked or o.spare == 0
+            ended = true
+        else
+            match o.table.next_leaf(o.reclaim_from)
+                Some(first) =>
+                    found = spare_run(o, first)
+                    o.reclaim_from = first + NODE_PAGES
+                None =>
+                    o.reclaim_from = 0
+                    starts += 1
+        spin_unlock(@o.lock, guard)
+    found
+
+# The leaf at `first` from its first spare page on, None when it has none.
+fn spare_run(o: *MemObject, first: u64) -> Option<PageRun>
+    let slots: *PageSlot = o.table.slot(first)
+    for i in 0..NODE_PAGES
+        if is_spare((slots + i as i64).entry)
+            return Some(PageRun { first: first + i, count: NODE_PAGES - i })
+    None

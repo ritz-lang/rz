@@ -9,7 +9,7 @@ import klog { klog_serial }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_apic_ids }
 import sync.mbox { MboxMsg, KICK_VECTOR, MBOX_SLOTS, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_install, mbox_storage_bytes, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_full_waits_count, mbox_wait_reply }
 import sync.mbox { mbox_kick_self, mbox_kicks_taken }
-import sync.mbox { MBOX_NET_PUBLISH }
+import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
 # The kernel hooks sync/mbox.ritz and sync/idle.ritz declare `extern`.
@@ -62,6 +62,19 @@ pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) ->
     g_cap_cpu = g_me
     g_cap_args = [pid, cap_type as u64, rights as u64, object_id]
     g_cap_answer
+
+# mm/pageround.ritz's hook: records the round it was asked for, on which CPU,
+# and says how many leaves it changed.
+var g_round_calls: i32 = 0
+var g_round_cpu: i32 = -1
+var g_round_args: [4]u64
+const ROUND_LEAVES: u64 = 9
+
+pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+    g_round_calls = g_round_calls + 1
+    g_round_cpu = g_me
+    g_round_args = [pml4, vaddr, object, what]
+    ROUND_LEAVES
 
 # syscall/runtime/net.ritz's NET_PUBLISH hook, on the owner.
 var g_net_publish_calls: i32 = 0
@@ -343,6 +356,48 @@ fn test_drain_serves_net_publish_with_no_reply() -> i32
     if take(0).kind != 0
         return 4
     0
+
+# A page round (OBJECT) is served by the drain of the CPU it was posted to,
+# with the four values it carries, and answered with the leaves it changed.
+[[test]]
+fn test_object_round_is_served_by_its_cpu_and_answered()
+    fresh()
+    g_round_calls = 0
+    var req: MboxMsg = mbox_msg(MBOX_OBJECT)
+    req.pid = 41
+    req.arg = [77, 0x5000, 0x40_0000, 0x1_0000_0003, 0x20_0001]
+    mbox_post(2, req)
+    assert g_round_calls == 0, "not before the owner's safe point"
+    g_me = 2
+    mbox_drain()
+    assert g_round_calls == 1 and g_round_cpu == 2, "served once, there"
+    assert g_round_args[0] == 0x5000, "the space"
+    assert g_round_args[1] == 0x40_0000, "the first page"
+    assert g_round_args[2] == 0x1_0000_0003, "the object"
+    assert g_round_args[3] == 0x20_0001, "what to do"
+    g_me = 0
+    let done: MboxMsg = mbox_wait_reply(MBOX_OBJECT_DONE, 2, 77)
+    assert done.arg[1] == ROUND_LEAVES, "the leaves it changed"
+
+# A round a reply wait meets is kept for the next drain: it changes page
+# tables the waiting code may be halfway through reading.
+[[test]]
+fn test_reply_wait_keeps_an_object_round_for_the_next_drain()
+    fresh()
+    g_round_calls = 0
+    g_me = 3
+    var req: MboxMsg = mbox_msg(MBOX_OBJECT)
+    req.arg[0] = 78
+    mbox_post(0, req)
+    var mine: MboxMsg = mbox_msg(MBOX_CAP_INSERT_DONE)
+    mine.arg[0] = 7
+    mbox_post(0, mine)
+    g_me = 0
+    let got: MboxMsg = mbox_wait_reply(MBOX_CAP_INSERT_DONE, 3, 7)
+    assert got.arg[0] == 7, "the wait returns its own reply"
+    assert g_round_calls == 0, "not served inside the wait"
+    mbox_drain()
+    assert g_round_calls == 1, "served by the drain"
 
 # A reply wait (the BSP's, for CAP_INSERT_DONE) keeps a FORWARD or RETURN it
 # meets as the move it is, drops a late reply of its kind, and returns its

@@ -1,0 +1,194 @@
+# object: what a fault on a page a memory object already holds costs
+# (harland docs/STORAGE_SERVICE.md sections 4.2 and 5.6). The process is
+# its own pager: it fills an object, maps it and touches it, so no fault
+# here waits for anyone.
+#
+# It needs a PAGER seed, which init gives storeprobe under
+# `run=/bin/storeprobe`; without one the probes print why they are skipped.
+#
+#     fault-object          a load of a page whose neighbours are absent: a
+#                           fault that maps one page, as a demand-zero one does
+#     fault-object-zero     a demand-zero fault on one page in FAULT_AROUND of
+#                           anonymous memory: what fault-object is held against
+#     fault-object-window   the same with every neighbour present: a fault
+#                           that maps FAULT_AROUND pages, and only one is used
+#     fault-object-around   a load of every page in turn: one such fault in
+#                           FAULT_AROUND touches
+#     fault-object-store    a store to each page mapped clean
+
+import ritzlib.cap { CAP_TYPE_PAGER, CapHandle, seed_of_type }
+import ritzlib.command { Child, Command }
+import ritzlib.cpu { black_box, read_tsc }
+import ritzlib.errno { Errno }
+import ritzlib.filepager {
+    FilePager, MapKind, ObjectPage, RevokeWhen, Space, grant_word, map_object,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.harland.abi { GRANT_READ, GRANT_WRITE, ObjectSpec }
+import ritzlib.mapping { MappedMemory, mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { SHM_PAGE_SIZE, Shm }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import clock { TscClock }
+import part { Part, STOREPROBE }
+import report { emit_probe, emit_skipped }
+import seat { Count, Seat }
+
+const OBJECT_PAGES: i64 = 8192
+const OBJECT_BYTES: i64 = OBJECT_PAGES * SHM_PAGE_SIZE
+const SUPPLY_BYTES: i64 = 0x2_0000
+const ROUNDS: i64 = 5
+# The pages one fault maps, aligned (the kernel's mm/filemap.ritz).
+const FAULT_AROUND: i64 = 16
+const TOUCHES_A_SAMPLE: i64 = 64
+
+struct ObjectTimes
+    alone: Vec<i64>             # ns a touch of a page with no neighbour
+    zero: Vec<i64>              # ns the same touch of untouched anonymous memory
+    window: Vec<i64>            # ns a touch of one page in FAULT_AROUND
+    around: Vec<i64>            # ns a touch, of every page in turn
+    store: Vec<i64>             # ns the first store to a page mapped clean
+
+# Which pages of an object are present. Also its entry in the grant page.
+enum Fill: u32
+    Whole = 0
+    Sparse = 1              # one page in FAULT_AROUND
+
+# An object of each Fill, and the page that grants them.
+struct Filled
+    pager: FilePager
+    grants: Shm
+    ids: [2]u64
+
+impl Filled
+    fn new() -> Result<Filled, Errno>
+        let grants: Shm = Shm.create(SHM_PAGE_SIZE)?
+        let page: [u8] = grants.map()?
+        var filled = Filled { pager: FilePager.serve(@grants)?, grants: grants, ids: [0; 2] }
+        for i in 0..filled.ids.len
+            let id: u64 = filled.pager.make(ObjectSpec {
+                pool: 0, dataset: 0, inode: i as u64 + 1, pages: OBJECT_PAGES as u64, flags: 0,
+            })?
+            filled.ids[i] = id
+            let word: u64 = grant_word(id, GRANT_READ | GRANT_WRITE)
+            atomic_store((page.as_ptr() as *u64) + i, word)
+        filled.pager.publish_grants(@filled.grants)?
+        filled.supply(Fill.Whole, SUPPLY_BYTES, SUPPLY_BYTES / SHM_PAGE_SIZE)?
+        filled.supply(Fill.Sparse, SHM_PAGE_SIZE, FAULT_AROUND)?
+        Ok(filled)
+
+    # Give the object `bytes` bytes at every `step`th page.
+    fn supply(self: @Filled, fill: Fill, bytes: i64, step: i64) -> Result<(), Errno>
+        let staging: MappedMemory = mmap_anon(bytes)?
+        var at: i64 = 0
+        while at < OBJECT_PAGES
+            staging.bytes().fill(1)
+            let to = ObjectPage { id: self.ids[fill as i64], page: at as u64 }
+            self.pager.supply(to, staging.bytes(), Space.Reserved)?
+            at += step
+        Ok(())
+
+    fn map(self: @Filled, fill: Fill, kind: MapKind) -> Result<[u8], Errno>
+        map_object(@self.grants, fill as u32, kind, 0, OBJECT_BYTES)
+
+    # The objects would outlive this process, and every page of them.
+    fn end(self: @Filled) -> Result<(), Errno>
+        for i in 0..self.ids.len
+            self.pager.revoke(self.ids[i], Errno.NoDev, RevokeWhen.Now)?
+        Ok(())
+
+    # Every mapping is a new one, so its pages fault again. The stores'
+    # come last: they leave the pages dirty.
+    fn measure(self: @Filled, clock: @TscClock) -> Result<ObjectTimes, Errno>
+        var times = ObjectTimes {
+            alone: vec_new<i64>(), zero: vec_new<i64>(), window: vec_new<i64>(),
+            around: vec_new<i64>(), store: vec_new<i64>(),
+        }
+        for _ in 0..ROUNDS
+            load_pages(clock, self.map(Fill.Sparse, MapKind.Read)?, FAULT_AROUND, @&times.alone)
+            let anonymous: MappedMemory = mmap_anon(OBJECT_BYTES)?
+            load_pages(clock, anonymous.bytes(), FAULT_AROUND, @&times.zero)
+            load_pages(clock, self.map(Fill.Whole, MapKind.Read)?, FAULT_AROUND, @&times.window)
+            load_pages(clock, self.map(Fill.Whole, MapKind.Read)?, 1, @&times.around)
+        let bytes: [u8] = self.map(Fill.Whole, MapKind.Write)?
+        for page in 0..OBJECT_PAGES
+            let _ = black_box(bytes[page * SHM_PAGE_SIZE])
+        store_pages(clock, bytes, @&times.store)
+        Ok(times)
+
+# Load a byte of every `step`th page of `bytes`: the nanoseconds a touch
+# took, one figure per TOUCHES_A_SAMPLE, pushed onto `per_touch`.
+fn load_pages(clock: @TscClock, bytes: [u8], step: i64, per_touch: @&Vec<i64>)
+    let stride: i64 = step * SHM_PAGE_SIZE
+    var at: i64 = 0
+    while at < bytes.len
+        var mixed: u8 = 0
+        let began: u64 = read_tsc()
+        for _ in 0..TOUCHES_A_SAMPLE
+            mixed = mixed ^ bytes[at]
+            at += stride
+        per_touch.push(clock.since(began) / TOUCHES_A_SAMPLE)
+        let _ = black_box(mixed)
+
+fn store_pages(clock: @TscClock, bytes: [u8], per_touch: @&Vec<i64>)
+    var at: i64 = 0
+    while at < bytes.len
+        let began: u64 = read_tsc()
+        for _ in 0..TOUCHES_A_SAMPLE
+            bytes[at] = 2
+            at += SHM_PAGE_SIZE
+        per_touch.push(clock.since(began) / TOUCHES_A_SAMPLE)
+
+fn measured(clock: @TscClock) -> Result<ObjectTimes, Errno>
+    let filled: Filled = Filled.new()?
+    let times: Result<ObjectTimes, Errno> = filled.measure(clock)
+    filled.end()?
+    times
+
+# The probes, on this process's home.
+pub fn probe_object_faults(clock: @TscClock, seat: @Seat)
+    let before: Count = seat.forwards()
+    var times: ObjectTimes = match measured(clock)
+        Ok(t) => t
+        Err(e) =>
+            emit_skipped("fault-object", e.message())
+            return
+    var extra: String = seat.extra(before)
+    format_into(@&extra, " object_pages={OBJECT_PAGES} batch={TOUCHES_A_SAMPLE}")
+    emit("fault-object", @&times.alone, @extra)
+    emit("fault-object-zero", @&times.zero, @extra)
+    emit("fault-object-window", @&times.window, @extra)
+    emit("fault-object-around", @&times.around, @extra)
+    emit("fault-object-store", @&times.store, @extra)
+
+fn emit(probe: StrView, times: @&Vec<i64>, extra: @String)
+    emit_probe(probe, times.len() * TOUCHES_A_SAMPLE, times, extra.as_view())
+
+# The probes in a child homed here and in one homed on another CPU, one
+# after the other: a name has one pager at a time.
+pub fn run_object_probes()
+    let seed: CapHandle = match seed_of_type(CAP_TYPE_PAGER)
+        Some(handle) => handle
+        None =>
+            emit_skipped("fault-object", "no PAGER seed: boot with run=/bin/storeprobe")
+            return
+    for elsewhere in [false, true]
+        match probe_in_child(@seed, elsewhere)
+            Ok(_) => pass
+            Err(e) => print("storeprobe: object child not run: {e.message()}\n")
+
+fn probe_in_child(seed: @CapHandle, elsewhere: bool) -> Result<(), Errno>
+    var cmd: Command = Command.new(STOREPROBE)
+    cmd.arg(Part.Object.word())
+    cmd.seed_cap(seed)?
+    if elsewhere
+        cmd.batch()
+    var child: Child = cmd.spawn()?
+    let code: i32 = child.wait()?
+    if code != 0
+        print("storeprobe: object child exited {code}\n")
+    Ok(())

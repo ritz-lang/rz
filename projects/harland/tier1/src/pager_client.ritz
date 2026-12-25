@@ -1,0 +1,387 @@
+# pager_client: one process that uses the toy pager's files, for pager_test.
+#
+#   pager_client <what>, with its handles (pager_wire.ritz) on stdin
+#
+#   store    adds 1 to every word of the kept file, ROUNDS times over
+#   read     reads the kept file, which holds 0 to its end, until it is told
+#            to stop
+#   touch    reads one word of the doomed file for ever: it is ended
+#   copy     the same through copy_mapped: exits 0 once that fails with GONE
+#   send     writes the doomed file to its stdout, a pipe that fills up, from
+#            the mapping: exits 0 when a call fails with GONE
+#   refused  reads the page the pager refuses, both ways: copy_mapped fails
+#            with Io, and the plain read ends it
+#   calls    writes a page of the kept file down a pipe and reads it back into
+#            the file, from and to pages that are absent and pages that are
+#            clean: ABSENT_TARGET and CLEAN_TARGET then hold CALLS_MARK and up
+#   files    writes pages of the kept file to a file of the kernel's and reads
+#            them back into other pages of it, FILE_ROUNDS times, and lists a
+#            directory into one: the file and the directory are the storage
+#            pool's where there is a storage disk
+#   fault    reads the last page of the kept file once
+#   denied   asks for all that its handles do not allow, as a hostile client
+#            would: each is refused, and a private store stays its own
+#   forge    has a writable handle to the grant page besides the read-only
+#            one (in the disk's place): it could grant itself anything, so it
+#            maps nothing
+#   sweep    reads every page of the huge file, then waits to be stopped
+#   hog      touches as much memory of its own as the huge file has
+#
+# Exit 0 when it went as it should, WRONG when a word was not what it must
+# be, 1 for an errno.
+
+import pager_wire {
+    ABSENT_TARGET, Board, CALLS_MARK, CLEAN_TARGET, Cell, FILES, FILE_BYTES,
+    FILE_PAGES, File, GONE, PAGE, ROUNDS, Shared, WORDS_PER_PAGE, huge_word, map_file, receive,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_open, fd_stdin, fd_stdout, pipe }
+import ritzlib.fs { path_join, read_file, unlink }
+import ritzlib.mapping { MappedMemory, mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.filepager {
+    FilePager, MapKind, ObjectPage, ObjectWalk, RevokeWhen, Space, copy_mapped, map_object,
+}
+import ritzlib.harland.abi { GRANTS_PER_PAGE, GRANT_ID_MASK, ObjectRun }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY, sys_getdents64 }
+import ritzlib.time { sleep_ms }
+
+const WRONG: i32 = 3
+const POLL_MS: i64 = 2
+
+pub fn main(args: Span<StrView>) -> i32
+    let what: StrView = if args.len > 1 then args[1] else ""
+    match run(what)
+        Ok(code) => code
+        Err(e) =>
+            eprint("pager_client {what}: {e.message()}\n")
+            1
+
+fn run(what: StrView) -> Result<i32, Errno>
+    let shared: Shared = receive(@fd_stdin())?
+    let board: Board = Board.new(shared.board.map()?)
+    match what
+        "store" => store(@shared, @board)
+        "read" => read(@shared, @board)
+        "touch" => touch(@shared, @board)
+        "copy" => copy(@shared, @board)
+        "send" => send(@shared, @board)
+        "calls" => calls(@shared)
+        "files" => files(@shared)
+        "refused" => refused(@shared, @board)
+        "fault" => fault(@shared, @board)
+        "denied" => denied(@shared)
+        "forge" => forge(@shared)
+        "sweep" => sweep(@shared, @board)
+        "hog" => hog(@board)
+        _ => Err(Errno.Inval)
+
+fn store(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Write, FILE_PAGES)?
+    for round in 0..ROUNDS
+        for i in 0..words.len
+            # A load and a store, as a program's are: a store that lands on a
+            # page nobody writes back is a count that stays behind.
+            let at: *u64 = words.get_ptr(i)
+            volatile_store(at, volatile_load(at) + 1)
+        board.add(Cell.Beats, 1)
+    Ok(0)
+
+fn read(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Read, FILE_PAGES)?
+    while board.get(Cell.IsStopped) == 0
+        for i in 0..words.len
+            if volatile_load(words.get_ptr(i)) != i as u64
+                eprint("pager_client read: word {i} is {words[i]}\n")
+                return Ok(WRONG)
+        board.add(Cell.Beats, 1)
+    Ok(0)
+
+fn touch(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Doomed, MapKind.Read, FILE_PAGES)?
+    while volatile_load(words.get_ptr(1)) == 1
+        board.add(Cell.Beats, 1)
+    Ok(WRONG)
+
+fn copy(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Doomed, MapKind.Read, FILE_PAGES)?
+    var mine: [WORDS_PER_PAGE]u64
+    let page: [u64] = @mine
+    while true
+        match copy_mapped(page.as_bytes(), words.as_bytes().to(PAGE))
+            Ok(_) =>
+                if mine[1] != 1
+                    return Ok(WRONG)
+            Err(e) => return Ok(if e.code() == GONE.code() then 0 else WRONG)
+        board.add(Cell.Copies, 1)
+
+fn send(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Doomed, MapKind.Read, FILE_PAGES)?
+    let out: Fd = fd_stdout()
+    # The pipe holds less than the file, so the first call is still waiting
+    # for its reader when the pages of its buffer go.
+    board.add(Cell.Beats, 1)
+    var sent: i64 = 0
+    while sent < FILE_BYTES
+        match out.write(words.as_bytes())
+            Ok(n) =>
+                sent += n
+            Err(e) =>
+                board.set(Cell.Sent, sent as u64)
+                return Ok(if e.code() == GONE.code() then 0 else WRONG)
+    Ok(WRONG)
+
+# The pages calls uses: none is touched before.
+const ABSENT_SOURCE: i64 = 40
+const CLEAN_SOURCE: i64 = 42
+
+fn calls(shared: @Shared) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Write, FILE_PAGES)?
+    let p: Pipe = pipe()?
+    for source in [ABSENT_SOURCE, CLEAN_SOURCE]
+        if source == CLEAN_SOURCE
+            volatile_load(words.get_ptr(source * WORDS_PER_PAGE))
+        p.write.write_all(page_of(words, source).as_bytes())?
+        var got: [WORDS_PER_PAGE]u64
+        let page: [u64] = @got
+        p.read.read_exact(page.as_bytes())?
+        for i in 0..WORDS_PER_PAGE
+            if got[i] != (source * WORDS_PER_PAGE + i) as u64
+                return Ok(WRONG)
+    for target in [ABSENT_TARGET, CLEAN_TARGET]
+        if target == CLEAN_TARGET
+            volatile_load(words.get_ptr(target * WORDS_PER_PAGE))
+        var put: [WORDS_PER_PAGE]u64
+        for i in 0..WORDS_PER_PAGE
+            put[i] = CALLS_MARK +% i as u64
+        let page: [u64] = @put
+        p.write.write_all(page.as_bytes())?
+        p.read.read_exact(page_of(words, target).as_bytes())?
+        for i in 0..WORDS_PER_PAGE
+            if words[target * WORDS_PER_PAGE + i] != CALLS_MARK +% i as u64
+                return Ok(WRONG)
+    Ok(0)
+
+# The pages files uses.
+const FROM_PAGE: i64 = 48
+const INTO_PAGE: i64 = 52
+const COPY_PAGES: i64 = 3
+const LIST_PAGE: i64 = 56
+const FILE_ROUNDS: i64 = 100
+const FILE_MODE: i32 = 0x1A4        # 0644
+
+fn files(shared: @Shared) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Write, FILE_PAGES)?
+    let dir: StrView = if storage_is_mounted() then "/var" else "/tmp"
+    let path: String = path_join(dir, "pager_client.copy")
+    let went: Result<i32, Errno> = copy_there_and_back(words, path.as_view())
+    unlink(path.as_view())?
+    if went? != 0
+        return Ok(WRONG)
+    let listing: Fd = fd_open(dir, O_RDONLY | O_DIRECTORY, 0)?
+    let entries: [u8] = page_of(words, LIST_PAGE).as_bytes()
+    let n: i64 = sys_getdents64(listing.raw(), entries.as_ptr(), entries.len)
+    # At least "." or an entry of its own, whole.
+    if n <= 0 or (entries.get(RECORD_LEN_AT) as i64) > n
+        return Ok(WRONG)
+    # The rest of the test finds the file as it was.
+    for page in INTO_PAGE..LIST_PAGE + 1
+        for i in page * WORDS_PER_PAGE..(page + 1) * WORDS_PER_PAGE
+            words[i] = i as u64
+    Ok(0)
+
+const RECORD_LEN_AT: i64 = 16       # d_reclen's low byte in a linux_dirent64
+
+fn storage_is_mounted() -> bool
+    match read_file("/sys/storage/state")
+        Ok(state) => state.as_view().eq("mounted\n")
+        Err(_) => false
+
+fn copy_there_and_back(words: [u64], path: StrView) -> Result<i32, Errno>
+    let from: [u64] = words.from(FROM_PAGE * WORDS_PER_PAGE).to(COPY_PAGES * WORDS_PER_PAGE)
+    let into: [u64] = words.from(INTO_PAGE * WORDS_PER_PAGE).to(COPY_PAGES * WORDS_PER_PAGE)
+    for round in 0..FILE_ROUNDS
+        var copy: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?
+        copy.write_all(from.as_bytes())?
+        copy.close()?
+        var back: Fd = fd_open(path, O_RDONLY, 0)?
+        back.read_exact(into.as_bytes())?
+        back.close()?
+        for i in 0..from.len
+            if into[i] != (FROM_PAGE * WORDS_PER_PAGE + i) as u64
+                eprint("pager_client files: round {round}: word {i} is {into[i]}\n")
+                return Ok(WRONG)
+        for i in 0..from.len
+            into[i] = round as u64
+    Ok(0)
+
+fn page_of(words: [u64], page: i64) -> [u64]
+    words.slice(page * WORDS_PER_PAGE, (page + 1) * WORDS_PER_PAGE)
+
+fn refused(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Read, FILE_PAGES)?
+    let at: i64 = board.get(Cell.RefusedPage) as i64 - 1
+    var mine: [WORDS_PER_PAGE]u64
+    let page: [u64] = @mine
+    match copy_mapped(page.as_bytes(), words.as_bytes().slice(at * PAGE, (at + 1) * PAGE))
+        Ok(_) => return Ok(WRONG)
+        Err(e) =>
+            if e.code() != Errno.Io.code()
+                return Ok(WRONG)
+    volatile_load(words.get_ptr(at * WORDS_PER_PAGE))
+    Ok(WRONG)
+
+fn fault(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let words: [u64] = map_file(@shared.grants, File.Kept, MapKind.Read, FILE_PAGES)?
+    let last: i64 = words.len - 1
+    board.add(Cell.Beats, 1)
+    let found: u64 = volatile_load(words.get_ptr(last))
+    Ok(if found == last as u64 then 0 else WRONG)
+
+# `r` failed with `want`; a line says so when it did not.
+fn is_refusal<T>(what: StrView, r: Result<T, Errno>, want: Errno) -> bool
+    match r
+        Ok(_) =>
+            eprint("pager_client denied: {what}: allowed\n")
+            false
+        Err(e) =>
+            if e.code() != want.code()
+                eprint("pager_client denied: {what}: {e.message()}\n")
+            e.code() == want.code()
+
+fn denied(shared: @Shared) -> Result<i32, Errno>
+    let maps: bool = maps_are_refused(@shared.grants)
+    let calls: bool = pager_calls_are_refused(shared)?
+    if not maps or not calls
+        return Ok(WRONG)
+    # File.Huge is granted to read: a private store takes no more, and
+    # reaches nobody.
+    let own: [u64] = map_file(@shared.grants, File.Huge, MapKind.Private, 1)?
+    let file: [u64] = map_file(@shared.grants, File.Huge, MapKind.Read, 1)?
+    volatile_store(own.get_ptr(0), 0)
+    let is_kept: bool = volatile_load(file.get_ptr(0)) == huge_word(0)
+    Ok(if is_kept and volatile_load(own.get_ptr(0)) == 0 then 0 else WRONG)
+
+# One mapping a client asks for and must not get.
+struct MapTry
+    what: StrView
+    entry: u32
+    kind: MapKind
+    offset: u64
+    len: i64
+    want: Errno
+
+fn maps_are_refused(grants: @Shm) -> bool
+    let kept: u32 = File.Kept as u32
+    let huge: u32 = File.Huge as u32        # granted to read, and no more
+    let past: u64 = FILE_BYTES as u64
+    let tries: []MapTry = [
+        MapTry {
+            what: "write", entry: huge, kind: MapKind.Write, offset: 0, len: PAGE, want: Errno.Perm,
+        },
+        MapTry {
+            what: "execute", entry: kept,
+            kind: MapKind.Execute, offset: 0, len: PAGE, want: Errno.Perm,
+        },
+        MapTry {
+            what: "write the header", entry: kept,
+            kind: MapKind.HeaderWrite, offset: 0, len: PAGE, want: Errno.Perm,
+        },
+        MapTry {
+            what: "an empty entry", entry: FILES as u32,
+            kind: MapKind.Read, offset: 0, len: PAGE, want: Errno.NoEnt,
+        },
+        MapTry {
+            what: "an entry past the page", entry: GRANTS_PER_PAGE as u32,
+            kind: MapKind.Read, offset: 0, len: PAGE, want: Errno.Inval,
+        },
+        MapTry {
+            what: "the last entry there could be", entry: 0xFFFF_FFFF,
+            kind: MapKind.Read, offset: 0, len: PAGE, want: Errno.Inval,
+        },
+        MapTry {
+            what: "past the end", entry: kept,
+            kind: MapKind.Read, offset: past, len: PAGE, want: Errno.Inval,
+        },
+        MapTry {
+            what: "over the end", entry: kept,
+            kind: MapKind.Read, offset: 0, len: FILE_BYTES + 1, want: Errno.Inval,
+        },
+        MapTry {
+            what: "an offset that wraps", entry: kept,
+            kind: MapKind.Read, offset: LAST_PAGE, len: PAGE * 2, want: Errno.Inval,
+        },
+        MapTry {
+            what: "half a page in", entry: kept,
+            kind: MapKind.Read, offset: 0x800, len: PAGE, want: Errno.Inval,
+        },
+    ]
+    var held: bool = true
+    for t in tries
+        let r: Result<[u8], Errno> = map_object(grants, t.entry, t.kind, t.offset, t.len)
+        held = is_refusal(t.what, r, t.want) and held
+    held
+
+const LAST_PAGE: u64 = 0xFFFF_FFFF_FFFF_F000
+
+fn pager_calls_are_refused(shared: @Shared) -> Result<bool, Errno>
+    # The grant page is there to read, and names the objects.
+    let grants: [u8] = shared.grants.map()?
+    let id: u64 = volatile_load(grants.as_ptr() as *u64) & GRANT_ID_MASK
+    let run = ObjectRun { id: id, first: 0, count: 1 }
+    let own: MappedMemory = mmap_anon(PAGE)?
+    volatile_store(own.bytes().as_ptr() as *u64, 1)
+    var mine: Shm = Shm.create(PAGE)?
+    let faker = FilePager { latch: mine.handle as u64 }
+    let supplied: Result<i64, Errno> = faker.supply(
+        ObjectPage { id: id, page: 0 }, own.bytes(), Space.NotReserved)
+    var walk: ObjectWalk = faker.objects()
+    let refused: []bool = [
+        is_refusal("grants of its own", map_object(@mine, 0, MapKind.Read, 0, PAGE), Errno.Perm),
+        is_refusal("serve", FilePager.serve(@mine), Errno.Perm),
+        is_refusal("publish_grants", faker.publish_grants(@mine), Errno.Perm),
+        is_refusal("supply", supplied, Errno.Perm),
+        is_refusal("set_space", faker.set_space(run, Space.Reserved), Errno.Perm),
+        is_refusal("refuse", faker.refuse(run, Errno.Io), Errno.Perm),
+        is_refusal("clean", faker.clean([run]), Errno.Perm),
+        is_refusal("clean_done", faker.clean_done([run]), Errno.Perm),
+        is_refusal("evict", faker.evict([run]), Errno.Perm),
+        is_refusal("revoke", faker.revoke(id, GONE, RevokeWhen.Now), Errno.Perm),
+        is_refusal("objects", walk.next(), Errno.Perm),
+    ]
+    mine.revoke()?
+    for r in refused
+        if not r
+            return Ok(false)
+    Ok(true)
+
+fn forge(shared: @Shared) -> Result<i32, Errno>
+    let r: Result<[u64], Errno> = map_file(@shared.grants, File.Kept, MapKind.Read, FILE_PAGES)
+    Ok(if is_refusal("a grant page it can write", r, Errno.Perm) then 0 else WRONG)
+
+fn sweep(shared: @Shared, board: @Board) -> Result<i32, Errno>
+    let pages: i64 = board.get(Cell.HugePages) as i64
+    let words: [u64] = map_file(@shared.grants, File.Huge, MapKind.Read, pages)?
+    for n in 0..pages
+        if volatile_load(words.get_ptr(n * WORDS_PER_PAGE)) != huge_word(n)
+            return Ok(WRONG)
+    board.add(Cell.Beats, 1)
+    while board.get(Cell.IsStopped) == 0
+        sleep_ms(POLL_MS)
+    Ok(0)
+
+fn hog(board: @Board) -> Result<i32, Errno>
+    let pages: i64 = board.get(Cell.HugePages) as i64
+    let own: MappedMemory = mmap_anon(pages * PAGE)?
+    let words: [u64] = span_from_ptr<u64>(own.bytes().as_ptr() as *u64, pages * WORDS_PER_PAGE)
+    for n in 0..pages
+        volatile_store(words.get_ptr(n * WORDS_PER_PAGE), huge_word(n))
+    for n in 0..pages
+        if volatile_load(words.get_ptr(n * WORDS_PER_PAGE)) != huge_word(n)
+            return Ok(WRONG)
+    Ok(0)

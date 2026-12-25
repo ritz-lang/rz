@@ -1,0 +1,198 @@
+# page_entry: the state of one page of a memory object, and every change it
+# may go through (docs/STORAGE_SERVICE.md sections 4.2 and 5.4).
+#
+# Pure: no lock, no page table, no allocation. mm/object.ritz holds the
+# object's lock around each call and does what the answer says;
+# test/test_page_proto.ritz runs the same functions in every interleaving.
+#
+# The entry is one word:
+#
+#   bits 0-2    PageState
+#   bit 3       reserved: the pool has set space aside for rewriting the
+#               page's record, so a store may make the page dirty
+#   bit 4       writable: some page table may hold a writable leaf for it
+#   bits 5-44   the frame's number, 0 when absent
+#   bits 45-63  leaves: how many page-table leaves map the frame
+
+import ritzlib.option { Option }
+
+pub enum PageState: u8
+    Absent = 0      # no frame
+    Clean = 1       # equal to what the pool durably holds
+    Dirty = 2       # newer than the pool
+    Cleaning = 3    # being written to the pool; a store makes it Dirty again
+    Leaving = 4     # being unmapped everywhere; its frame is freed after that
+
+pub enum Access
+    Load
+    Store
+
+# What a fault on a page comes to.
+pub enum FaultAnswer
+    MapRead         # map the frame read-only
+    MapWrite        # map the frame writable
+    AskPager        # wait for the pager: the page, or space to store to it
+
+const STATE_MASK: u64 = 7
+# The states of a page a mapper sees: Clean, Dirty and Cleaning.
+const PRESENT_FIRST: u64 = 1
+const PRESENT_LAST: u64 = 3
+const RESERVED: u64 = 1 << 3
+const WRITABLE: u64 = 1 << 4
+const FRAME_SHIFT: u64 = 5
+const FRAME_NUMBER_MASK: u64 = 0xFF_FFFF_FFFF
+const PAGE_SHIFT: u64 = 12
+const LEAF_SHIFT: u64 = 45
+const ONE_LEAF: u64 = 1 << LEAF_SHIFT
+# More than every process together can have (mm/filemap.ritz MAPPINGS_MAX).
+pub const LEAVES_MAX: u64 = 0x7_FFFF
+
+pub struct PageEntry
+    word: u64
+
+impl PageEntry
+    pub fn absent() -> PageEntry
+        PageEntry { word: 0 }
+
+    pub fn state(self: @PageEntry) -> PageState
+        match PageState.from((self.word & STATE_MASK) as u8)
+            Some(s) => s
+            None => PageState.Absent
+
+    pub fn frame(self: @PageEntry) -> u64
+        ((self.word >> FRAME_SHIFT) & FRAME_NUMBER_MASK) << PAGE_SHIFT
+
+    pub fn leaves(self: @PageEntry) -> u64
+        self.word >> LEAF_SHIFT
+
+    pub fn is_reserved(self: @PageEntry) -> bool
+        (self.word & RESERVED) != 0
+
+    # Some page table may hold a writable leaf for the page.
+    pub fn is_writable(self: @PageEntry) -> bool
+        (self.word & WRITABLE) != 0
+
+    # The page may be read through the frame: a mapper sees it.
+    pub fn is_present(self: @PageEntry) -> bool
+        PRESENT_FIRST <= (self.word & STATE_MASK) <= PRESENT_LAST
+
+    # `other` is in this one's state.
+    pub fn is_same_state(self: @PageEntry, other: PageEntry) -> bool
+        ((self.word ^ other.word) & STATE_MASK) == 0
+
+    pub fn is_clean(self: @PageEntry) -> bool
+        (self.word & STATE_MASK) == PageState.Clean as u8 as u64
+
+    fn set_state(self: @&PageEntry, state: PageState)
+        self.word = (self.word & ~STATE_MASK) | (state as u8 as u64)
+
+    # The pager gives the absent page `frame`. False when the page is not
+    # absent: the frame stays the pager's.
+    pub fn supply(self: @&PageEntry, frame: u64, reserved: bool) -> bool
+        if self.state() != PageState.Absent
+            return false
+        let number: u64 = (frame >> PAGE_SHIFT) & FRAME_NUMBER_MASK
+        self.word = (number << FRAME_SHIFT) | (PageState.Clean as u8 as u64)
+        if reserved
+            self.word = self.word | RESERVED
+        true
+
+    # A process touches the page through a mapping that allows `access`. A
+    # store to a page with space reserved makes it dirty here, before any
+    # writable leaf exists. The caller maps what the answer says and, for a
+    # leaf that did not exist, counts it with add_leaf under the same lock.
+    pub fn fault(self: @&PageEntry, access: Access) -> FaultAnswer
+        if not self.is_present()
+            return FaultAnswer.AskPager
+        match access
+            Load => FaultAnswer.MapRead
+            Store => self.store()
+
+    fn store(self: @&PageEntry) -> FaultAnswer
+        if self.state() != PageState.Dirty
+            if not self.is_reserved()
+                return FaultAnswer.AskPager
+            self.set_state(PageState.Dirty)
+        self.word = self.word | WRITABLE
+        FaultAnswer.MapWrite
+
+    # One more leaf maps the frame. False at LEAVES_MAX: nothing changed.
+    pub fn add_leaf(self: @&PageEntry) -> bool
+        if self.leaves() == LEAVES_MAX
+            return false
+        self.word = self.word + ONE_LEAF
+        true
+
+    # A leaf is gone from its page table and from its CPU's TLB.
+    pub fn drop_leaf(self: @&PageEntry)
+        if self.leaves() != 0
+            self.word = self.word - ONE_LEAF
+
+    # Space for the page's record is set aside, or given up. Only a present
+    # page carries the mark, and a dirty one keeps it: its space is promised.
+    pub fn reserve(self: @&PageEntry, on: bool)
+        if not self.is_present()
+            return
+        if on
+            self.word = self.word | RESERVED
+        else if self.state() != PageState.Dirty
+            self.word = self.word & ~RESERVED
+
+    # A writeback of the page's record begins, which uses its reservation up.
+    # True when the page has to be written: it was dirty, or an earlier
+    # writeback of it never finished. Its writable leaves must then be
+    # write-protected (is_writable, asked before; then protected) before
+    # anyone reads the bytes to write.
+    pub fn begin_clean(self: @&PageEntry) -> bool
+        if not self.is_present()
+            return false
+        self.word = self.word & ~RESERVED
+        if self.state() == PageState.Clean
+            return false
+        self.set_state(PageState.Cleaning)
+        true
+
+    # Every CPU has write-protected the page's leaves since begin_clean. A
+    # page stored to in between is dirty and stays writable.
+    pub fn protected(self: @&PageEntry)
+        if self.state() == PageState.Cleaning
+            self.word = self.word & ~WRITABLE
+
+    # What begin_clean wrote is durable. A page stored to since stays dirty.
+    pub fn clean_done(self: @&PageEntry)
+        if self.state() == PageState.Cleaning
+            self.set_state(PageState.Clean)
+
+    # A clean page starts to leave: no fault maps it from now on. False for
+    # any other page, which stays.
+    pub fn begin_evict(self: @&PageEntry) -> bool
+        if self.state() != PageState.Clean
+            return false
+        self.set_state(PageState.Leaving)
+        true
+
+    # Any page starts to leave, its bytes given up. False when there is
+    # nothing to unmap.
+    pub fn begin_revoke(self: @&PageEntry) -> bool
+        if self.state() == PageState.Absent
+            return false
+        self.set_state(PageState.Leaving)
+        true
+
+    # A leaving page is out of every page table and every TLB: it is absent,
+    # and its frame is the caller's to free.
+    pub fn finish_leaving(self: @&PageEntry) -> Option<u64>
+        if self.state() != PageState.Leaving
+            return None
+        let frame: u64 = self.frame()
+        self.word = 0
+        Some(frame)
+
+    # A clean page no page table maps is absent at once, and its frame is the
+    # caller's to free. None for any other page.
+    pub fn take_unmapped(self: @&PageEntry) -> Option<u64>
+        if self.state() != PageState.Clean or self.leaves() != 0
+            return None
+        let frame: u64 = self.frame()
+        self.word = 0
+        Some(frame)

@@ -1,0 +1,108 @@
+# fileio: read, write and getdents64 of a file's fd, once the handler has
+# checked the caller's buffer. A pool file parks for the disk; when the
+# buffer is in a file mapping its bytes go through a kernel buffer then
+# (syscall/runtime/bounce.ritz).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import arch.x86_64.percpu { cpu_index }
+import fs.seek { Whence }
+import fs.syscall {
+    DirPlace, fs_dir_place, fs_dir_put_back, fs_read_is_local, sys_fs_read, sys_fs_write,
+    sys_getdents64, sys_lseek
+}
+import mm.uptr { uptr_check_read, uptr_check_write }
+import mm.userlease { user_lease_held, user_lease_release }
+import proc.table { PROC_BSP_CPU }
+import syscall.errno { Errno }
+import syscall.runtime.bounce { BounceFile, Bounced, UserPages, bounce_read, bounce_write }
+
+# The most bytes moved at a time.
+const ROOM_BYTES: i64 = 0x10_0000
+
+struct FdFile
+    fd: i32
+
+impl BounceFile for FdFile
+    fn read_piece(self: @&FdFile, out: [u8]) -> i64
+        sys_fs_read(self.fd, out.as_ptr(), out.len as u64)
+
+    fn write_piece(self: @&FdFile, data: [u8]) -> i64
+        sys_fs_write(self.fd, data.as_ptr(), data.len as u64)
+
+    fn unread(self: @&FdFile, n: i64)
+        let _ = sys_lseek(self.fd, -n, Whence.Cur as i32)
+
+struct CallerPages
+
+impl UserPages for CallerPages
+    fn hold_read(self: @&CallerPages, at: [u8]) -> bool
+        uptr_check_read(at.as_ptr(), at.len as u64) == 0
+
+    fn hold_write(self: @&CallerPages, at: [u8]) -> bool
+        uptr_check_write(at.as_ptr(), at.len as u64) == 0
+
+    fn release(self: @&CallerPages)
+        user_lease_release()
+
+# A kernel buffer for up to `len` bytes, ROOM_BYTES at most.
+fn room_for(len: i64) -> Result<Vec<u8>, Errno>
+    let room: Vec<u8> = vec_zeroed<u8>(if len < ROOM_BYTES then len else ROOM_BYTES)
+    if room.len == 0
+        return Err(Errno.NoMem)
+    Ok(room)
+
+fn rax_of(r: Bounced) -> i64
+    match r
+        Moved(n) => n
+        NoPage => Errno.Fault as i64
+
+# Whether the caller's own pages may be handed to the file: nothing parks
+# with them held. An AP is given only calls that need no disk
+# (syscall/runtime/entry.ritz), and a kernel buffer is not its to allocate.
+fn goes_direct(fd: i32) -> bool
+    not user_lease_held() or cpu_index() != PROC_BSP_CPU or fs_read_is_local(fd)
+
+# read(fd, out): the bytes read, or -errno.
+pub fn fd_read_to(fd: i32, out: [u8]) -> i64
+    if goes_direct(fd)
+        return sys_fs_read(fd, out.as_ptr(), out.len as u64)
+    let room: Vec<u8> = match room_for(out.len)
+        Ok(r) => r
+        Err(e) => return e as i64
+    var file = FdFile { fd: fd }
+    var caller = CallerPages { }
+    rax_of(bounce_read(@&file, @&caller, out, span_from_vec<u8>(@room)))
+
+# write(fd, data): the bytes written, or -errno.
+pub fn fd_write_from(fd: i32, data: [u8]) -> i64
+    if goes_direct(fd)
+        return sys_fs_write(fd, data.as_ptr(), data.len as u64)
+    let room: Vec<u8> = match room_for(data.len)
+        Ok(r) => r
+        Err(e) => return e as i64
+    var file = FdFile { fd: fd }
+    var caller = CallerPages { }
+    rax_of(bounce_write(@&file, @&caller, data, span_from_vec<u8>(@room)))
+
+# A kernel buffer a directory's listing is made in, for a caller's `out` in
+# a file mapping, whose pages are let go: the listing may read the disk.
+pub fn listing_room(out: [u8]) -> Result<Vec<u8>, Errno>
+    let room: Vec<u8> = room_for(out.len)?
+    user_lease_release()
+    Ok(room)
+
+# getdents64(fd, out): the bytes of the records written.
+pub fn dir_entries(fd: i32, out: [u8]) -> Result<i64, Errno>
+    if not user_lease_held()
+        return sys_getdents64(fd, out)
+    let from: DirPlace = fs_dir_place(fd)?
+    let room: Vec<u8> = listing_room(out)?
+    let records: [u8] = span_from_vec<u8>(@room)
+    let n: i64 = sys_getdents64(fd, records)?
+    if uptr_check_write(out.as_ptr(), n as u64) != 0
+        fs_dir_put_back(fd, from)
+        return Err(Errno.Fault)
+    out.to(n).copy_from(records.to(n))
+    Ok(n)

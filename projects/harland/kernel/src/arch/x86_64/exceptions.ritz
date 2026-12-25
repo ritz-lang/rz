@@ -22,7 +22,11 @@ import drivers.usb.usb { usb_irq, usb_tick }
 import drivers.hda.stream { hda_irq, hda_tick }
 import drivers.virtio.gpu { virtio_gpu_tick }
 import syscall.runtime.process { process_kill_current, current_pid }
-import proc.table { OOM_KILL_STATUS }
+import proc.table { FILE_FAULT_STATUS, OOM_KILL_STATUS, proc_current_slot }
+import mm.filemap { FilePage, How, filemap_page }
+import mm.object { object_facts }
+import syscall.errno { Errno }
+import syscall.runtime.filefault { file_fault, frames_taken_back, recovery_at }
 import syscall.stack { syscall_stack_guard_hit }
 import proc.sched { sched_tick, sched_deadline_fired, sched_user_safe_point, sched_user_irq_end }
 import proc.waitq { waitq_wake_irq }
@@ -261,15 +265,81 @@ fn from_process(cs: u64) -> bool
 
 # The process whose page found no frame is ended as out of memory, not as a
 # crash: one "[oom]" line and OOM_KILL_STATUS. Never returns.
-fn kill_out_of_memory(rip: u64)
+fn kill_out_of_memory(rip: u64, vaddr: u64)
     klog("[oom] PID ")
     klog_dec(current_pid() as i64)
     klog(": out of memory, no free page for CR2 ")
-    klog_hex(read_cr2())
+    klog_hex(vaddr)
     klog(" at RIP ")
     klog_hex(rip)
     klog(", killing the process\n")
     process_kill_current(OOM_KILL_STATUS)
+
+const PF_ERR_WRITE: u64 = 2
+const PF_ERR_FETCH: u64 = 16
+
+fn how_of(error_code: u64) -> How
+    if (error_code & PF_ERR_FETCH) != 0
+        How.Fetch
+    else if (error_code & PF_ERR_WRITE) != 0
+        How.Store
+    else
+        How.Load
+
+# A process faulted on a page of a file mapping: mapped, once its pager has
+# brought it, or refused. A refused one goes on at the process's recovery
+# point with the errno in RAX, or ends the process. False for any other
+# fault.
+fn file_page_fault(frame: *InterruptFrame) -> bool
+    let vaddr: u64 = read_cr2()
+    if vaddr > USER_SPACE_END
+        return false
+    match file_fault(vaddr, how_of(frame.error_code))
+        Resolved => true
+        NotMine => false
+        NoMemory =>
+            kill_out_of_memory(frame.rip, vaddr)
+            true
+        Refused(why) =>
+            match recovery_at(frame.rip)
+                Some(landing) =>
+                    frame.rip = landing
+                    frame.rax = why as i64 as u64
+                None => kill_refused(frame.rip, vaddr, why)
+            true
+
+# The process touched a page of a file that can't be had and said nothing of
+# what then: one "[fault]" line that names the file, and FILE_FAULT_STATUS.
+# Never returns.
+fn kill_refused(rip: u64, vaddr: u64, why: Errno)
+    klog("[fault] PID ")
+    klog_dec(current_pid() as i64)
+    klog(": ")
+    match filemap_page(proc_current_slot(), vaddr)
+        Some(at) =>
+            log_file_page(at)
+        None => klog("a file")
+    klog(" refused with error ")
+    klog_dec(why as i64)
+    klog(" at RIP ")
+    klog_hex(rip)
+    klog(" CR2 ")
+    klog_hex(vaddr)
+    klog(", killing the process\n")
+    process_kill_current(FILE_FAULT_STATUS)
+
+fn log_file_page(at: FilePage)
+    match object_facts(at.object)
+        Some(f) =>
+            klog("pool ")
+            klog_dec(f.tag.pool)
+            klog(" dataset ")
+            klog_dec(f.tag.dataset)
+            klog(" inode ")
+            klog_dec(f.tag.inode)
+        None => klog("a file that is gone")
+    klog(" page ")
+    klog_dec(at.page)
 
 # The "[fault]" line for a user-mode exception. It must not print
 # "EXCEPTION" or "PANIC": the boot tests read those as a kernel failure.
@@ -332,9 +402,14 @@ pub fn exception_handler(frame: *InterruptFrame)
             # faults it in first and fails the syscall when it can't: one
             # that touched it directly may hold a lock, and panics below.
             if from_process((*frame).cs)
-                kill_out_of_memory((*frame).rip)
+                let vaddr: u64 = read_cr2()
+                if not frames_taken_back()
+                    kill_out_of_memory((*frame).rip, vaddr)
                 return
         NotDemand => pass
+
+    if (*frame).vector == PF_VECTOR and from_process((*frame).cs) and file_page_fault(frame)
+        return
 
     # A #GP on the syscall exit's IRETQ to a non-canonical RIP is the
     # user's fault, though CS is still the kernel's.

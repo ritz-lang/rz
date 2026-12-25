@@ -1,0 +1,76 @@
+# bounce: a file read or written through a buffer of the kernel's.
+#
+# A call on a pool file parks for the disk with the pool's gate held. If the
+# caller's buffer is itself in a file mapping, its pages can go while the
+# call is parked, and bringing them back waits for a pager, which may need
+# the pool or never answer (mm/userlease.ritz). So such a call moves its
+# bytes through a kernel buffer: the pool is only ever used with no user
+# page held, and the user's pages only with nothing else.
+#
+# The file and the user's pages are traits, so the order of the steps runs
+# in a host test.
+
+# An open file at its position.
+pub trait BounceFile
+    # Bytes from the position into `out`, moving it: how many, or -errno.
+    fn read_piece(self: @&Self, out: [u8]) -> i64
+    # `data` at the position, moving it: how many, or -errno.
+    fn write_piece(self: @&Self, data: [u8]) -> i64
+    # Give back the last `n` bytes read: the position moves back.
+    fn unread(self: @&Self, n: i64)
+
+# The calling process's own pages.
+pub trait UserPages
+    # Hold `at`'s pages to be read, or written: false when one is not there.
+    fn hold_read(self: @&Self, at: [u8]) -> bool
+    fn hold_write(self: @&Self, at: [u8]) -> bool
+    # Let every held page go.
+    fn release(self: @&Self)
+
+# How a bounced call ended.
+pub enum Bounced
+    Moved(i64)          # the bytes moved, or the file's -errno before the first
+    NoPage              # a page of the caller's was not there; nothing moved
+
+fn smaller(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+# Read `f` into the caller's `out`, `room` bytes at a time.
+pub fn bounce_read<F: BounceFile, U: UserPages>(f: @&F, user: @&U, out: [u8], room: [u8]) -> Bounced
+    var done: i64 = 0
+    while done < out.len
+        user.release()
+        let piece: [u8] = room.to(smaller(room.len, out.len - done))
+        let got: i64 = f.read_piece(piece)
+        if got <= 0
+            return Bounced.Moved(if done > 0 then done else got)
+        let dest: [u8] = out.slice(done, done + got)
+        if not user.hold_write(dest)
+            f.unread(got)
+            return if done > 0 then Bounced.Moved(done) else Bounced.NoPage
+        dest.copy_from(piece.to(got))
+        done += got
+        if got < piece.len
+            return Bounced.Moved(done)
+    Bounced.Moved(done)
+
+# Write the caller's `data` to `f`, `room` bytes at a time.
+pub fn bounce_write<F: BounceFile, U: UserPages>(
+    f: @&F, user: @&U, data: [u8], room: [u8],
+) -> Bounced
+    var done: i64 = 0
+    while done < data.len
+        let end: i64 = done + smaller(room.len, data.len - done)
+        let source: [u8] = data.slice(done, end)
+        if not user.hold_read(source)
+            return if done > 0 then Bounced.Moved(done) else Bounced.NoPage
+        let piece: [u8] = room.to(source.len)
+        piece.copy_from(source)
+        user.release()
+        let put: i64 = f.write_piece(piece)
+        if put <= 0
+            return Bounced.Moved(if done > 0 then done else put)
+        done += put
+        if put < piece.len
+            return Bounced.Moved(done)
+    Bounced.Moved(done)

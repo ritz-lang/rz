@@ -16,10 +16,12 @@
 #   3. Range must not wrap around (overflow check)
 #   4. If writable access required, pages must be writable
 
+import ritzlib.option { Option }
 import syscall.errno { Errno }
 import mm.vmm {
     phys_to_virt, vmm_pml4_phys, vmm_fault_in,
-    PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_HUGE, PTE_ADDR_MASK, PTE_DEMAND
+    vmm_pte_in,
+    PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_HUGE, PTE_ADDR_MASK, PTE_DEMAND, PTE_OBJECT
 }
 
 # ============================================================================
@@ -139,7 +141,8 @@ fn uptr_check_page_access(pml4: u64, vaddr: u64, need_write: bool) -> i32
     let pt_ptr: *u64 = phys_to_virt(pt_phys + pti * 8) as *u64
     let pt_entry: u64 = *pt_ptr
 
-    if (pt_entry & (PTE_PRESENT | PTE_DEMAND)) == 0
+    # An object's page is another check's to make: it has to stay mapped.
+    if (pt_entry & (PTE_PRESENT | PTE_DEMAND)) == 0 or (pt_entry & PTE_OBJECT) != 0
         return Errno.Fault as i32
     if (pt_entry & PTE_USER) == 0
         return Errno.Fault as i32
@@ -154,6 +157,44 @@ fn uptr_check_page_access(pml4: u64, vaddr: u64, need_write: bool) -> i32
                 NoFrame => Errno.NoMem as i32
                 NoTable => Errno.Fault as i32
                 NotDemand => Errno.Fault as i32
+
+# ============================================================================
+# Pages of file mappings
+# ============================================================================
+
+# Makes a page of a file mapping ready for the running system call to read,
+# or to write, and keeps it so until the call ends (mm/userlease.ritz).
+# UPTR_OK, Errno.Fault or Errno.NoMem. Fault too for a page the pager must
+# bring first: the call then fails, having changed nothing, and is run again
+# when the page is there.
+var uptr_mapped: Option<fn(u64, bool) -> i32> = None
+
+# Have every check that meets a page only a file mapping can explain call
+# `mapped`.
+pub fn uptr_set_mapped(mapped: fn(u64, bool) -> i32)
+    uptr_mapped = Some(mapped)
+
+fn uptr_check_page(vaddr: u64, need_write: bool) -> i32
+    let plain: i32 = uptr_check_page_access(vmm_pml4_phys(), vaddr, need_write)
+    if plain == UPTR_OK or plain == Errno.NoMem as i32
+        return plain
+    match uptr_mapped
+        Some(mapped) => mapped(vaddr, need_write)
+        None => plain
+
+# Whether the running process's bytes [addr, addr + len) can be read right
+# now, with nothing faulted in and nobody waited for: for an interrupt
+# handler, which reads them before it returns.
+pub fn uptr_is_present(addr: u64, len: u64) -> bool
+    if addr == 0 or not uptr_range_in_user_space(addr, len)
+        return false
+    var page: u64 = addr & PAGE_MASK
+    while page < addr + len
+        let leaf: u64 = vmm_pte_in(vmm_pml4_phys(), page)
+        if (leaf & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)
+            return false
+        page = page + PAGE_SIZE
+    true
 
 # ============================================================================
 # Main Validation Functions
@@ -194,7 +235,7 @@ pub fn uptr_validate_read(ptr: *u8, len: u64) -> i32
     let end_addr: u64 = addr + len
 
     while check_addr < end_addr
-        let result: i32 = uptr_check_page_access(vmm_pml4_phys(), check_addr, false)
+        let result: i32 = uptr_check_page(check_addr, false)
         if result != UPTR_OK
             return result
         check_addr = check_addr + page_size
@@ -224,7 +265,7 @@ pub fn uptr_validate_write(ptr: *u8, len: u64) -> i32
     let end_addr: u64 = addr + len
 
     while check_addr < end_addr
-        let result: i32 = uptr_check_page_access(vmm_pml4_phys(), check_addr, true)
+        let result: i32 = uptr_check_page(check_addr, true)
         if result != UPTR_OK
             return result
         check_addr = check_addr + page_size
@@ -262,7 +303,7 @@ pub fn uptr_validate_string(ptr: *u8, max_len: u64) -> i64
         # Validate page if we crossed to a new one
         let page: u64 = current_addr & 0xFFFFFFFFFFFFF000
         if page != validated_page
-            let result: i32 = uptr_check_page_access(vmm_pml4_phys(), page, false)
+            let result: i32 = uptr_check_page(page, false)
             if result != UPTR_OK
                 return result as i64
             validated_page = page

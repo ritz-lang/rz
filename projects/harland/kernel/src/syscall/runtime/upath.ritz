@@ -17,10 +17,11 @@ import serial { StrView }
 import ritzlib.path_norm { PathNormError, path_normalize_into }
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec, vec_zeroed }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { span_from_ptr, span_from_vec }
 import ritzlib.strview { strview_from_bytes }
 import syscall.errno { Errno }
 import mm.uptr { uptr_check_read, uptr_validate_string }
+import mm.userlease { user_lease_release }
 import goliath.path { GOLIATH_PATH_MAX }
 import proc.table { proc_cwd }
 import fs.kfs { kfs_resolve }
@@ -42,15 +43,19 @@ pub fn resolve_path(path: StrView, buf: [u8]) -> Result<StrView, Errno>
 # resolve_path, following the links `follow` says: Parents leaves a link
 # at the last name in place, for the calls that act on the link itself.
 pub fn resolve_path_following(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
-    let normal: StrView = match path_normalize_into(proc_cwd(), path, buf)
-        Ok(n) => n
-        Err(e) => return Err(path_norm_errno(e))
-    kfs_resolve(normal, follow, buf)
+    kfs_resolve(normal_path(path, buf)?, follow, buf)
+
+fn normal_path(path: StrView, buf: [u8]) -> Result<StrView, Errno>
+    match path_normalize_into(proc_cwd(), path, buf)
+        Ok(n) => Ok(n)
+        Err(e) => Err(path_norm_errno(e))
 
 # The (ptr, len) path argument, resolved into `buf` with the links
 # `follow` says followed: non-empty, at most GOLIATH_PATH_MAX, readable.
 # Empty is NoEnt. For a call that may run on an AP, whose buffer is on its
-# stack: the kernel heap is the BSP's (docs/SMP_USER.md §2).
+# stack: the kernel heap is the BSP's (docs/SMP_USER.md §2). The caller's
+# pages are let go before the links are followed, which may read the disk:
+# every user page the call checked before this, so it checks its others after.
 pub fn user_path_following(ptr: u64, len: u64, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
     if len == 0
         return Err(Errno.NoEnt)
@@ -58,7 +63,9 @@ pub fn user_path_following(ptr: u64, len: u64, follow: Follow, buf: [u8]) -> Res
         return Err(Errno.NameTooLong)
     if uptr_check_read(ptr as *u8, len) != 0
         return Err(Errno.Fault)
-    resolve_path_following(StrView { ptr: ptr as *u8, len: len as i64 }, follow, buf)
+    let normal: StrView = normal_path(StrView { ptr: ptr as *u8, len: len as i64 }, buf)?
+    user_lease_release()
+    kfs_resolve(normal, follow, buf)
 
 # A path argument read and resolved into a heap buffer it owns: a path's
 # worth of stack less above the pool commit a path syscall may reach.
@@ -84,6 +91,36 @@ pub fn user_path_in(ptr: u64, len: u64, follow: Follow) -> Result<UserPath, Errn
         return Err(Errno.NoMem)
     let n: i64 = user_path_following(ptr, len, follow, span_from_vec<u8>(@buf))?.len
     Ok(UserPath { buf: buf, len: n })
+
+# The `len` bytes at `ptr`, already checked readable, in a buffer of the
+# kernel's, as they are. The caller's pages are let go.
+fn copied_in(ptr: u64, len: i64) -> Result<UserPath, Errno>
+    var buf: Vec<u8> = vec_zeroed<u8>(GOLIATH_PATH_MAX)
+    if buf.len == 0
+        return Err(Errno.NoMem)
+    let room: [u8] = span_from_vec<u8>(@buf)
+    room.to(len).copy_from(span_from_ptr<u8>(ptr as *u8, len))
+    user_lease_release()
+    Ok(UserPath { buf: buf, len: len })
+
+# A NUL-terminated path argument as given, unresolved: a path relative to a
+# directory fd, a program's name, a link's target. Fault as user_cstr_in's.
+pub fn user_cstr_raw(ptr: u64) -> Result<UserPath, Errno>
+    let len: i64 = uptr_validate_string(ptr as *u8, GOLIATH_PATH_MAX as u64)
+    if len < 0
+        return Err(Errno.Fault)
+    copied_in(ptr, len)
+
+# The (ptr, len) bytes as given, unresolved: a link's target. NoEnt when
+# empty, NameTooLong at GOLIATH_PATH_MAX or more.
+pub fn user_text_raw(ptr: u64, len: u64) -> Result<UserPath, Errno>
+    if len == 0
+        return Err(Errno.NoEnt)
+    if len >= GOLIATH_PATH_MAX as u64
+        return Err(Errno.NameTooLong)
+    if uptr_check_read(ptr as *u8, len) != 0
+        return Err(Errno.Fault)
+    copied_in(ptr, len as i64)
 
 # A NUL-terminated path argument (chdir and readdir take one), as
 # user_path_in resolves it. A missing NUL, a NULL, or a pointer outside user

@@ -1,0 +1,173 @@
+# toy_pager: the smallest pager, for pager_test.
+#
+# It serves three files (pager_wire.ritz File) from a "disk" in shared
+# memory, a page a fault for the first two and a run of generated pages for
+# the huge one, and does what the board orders. It keeps nothing else, so
+# the one that starts after a kill finds the objects, the disk and the
+# faults, and goes on.
+#
+# init's PAGER capability is its seed 0. Exit 1 says what failed; it runs
+# until it is killed.
+
+import pager_wire {
+    Board, Cell, FILES, FILE_PAGES, File, GONE, Order, PAGE, Shared, WORDS_PER_PAGE, huge_word,
+    map_file, receive, wait_for_data,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdin }
+import ritzlib.harland.abi {
+    DirtyRecord, GRANT_READ, GRANT_WRITE, OBJECT_RUNS_MAX, OBJECT_SECRET, ObjectFault,
+    ObjectRecord, ObjectRun, ObjectSpec,
+}
+import ritzlib.mapping { MappedMemory, mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.filepager {
+    FilePager, MapKind, ObjectPage, ObjectWalk, RevokeWhen, Space, grant_word,
+}
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+
+# Pages of the huge file supplied at a fault.
+const HUGE_RUN: i64 = 32
+const FAULTS: i64 = 32
+# Looks at the board this often, whatever wakes it.
+const LOOK_MS: u64 = 20
+const POOL: u64 = 1
+const DATASET: u64 = 7
+
+struct Toy
+    pager: FilePager
+    board: Board
+    disk: [u8]
+    ids: [FILES]u64
+    kept: [u64]                 # File.Kept as the pager reads it to write it back
+    staging: MappedMemory       # HUGE_RUN pages of its own
+
+pub fn main() -> i32
+    match serve()
+        Ok(_) => 0
+        Err(e) =>
+            eprint("toy_pager: {e.message()}\n")
+            1
+
+fn serve() -> Result<(), Errno>
+    let shared: Shared = receive(@fd_stdin())?
+    let board: Board = Board.new(shared.board.map()?)
+    let pager: FilePager = FilePager.serve(@shared.board)?
+    let ids: [FILES]u64 = files(@pager, board.get(Cell.HugePages))?
+    let grants: [u8] = shared.grants.map()?
+    let words: [u64] = span_from_ptr<u64>(grants.as_ptr() as *u64, FILES)
+    for i in 0..FILES
+        let rights: u64 = if i == File.Huge as i64 then GRANT_READ else GRANT_READ | GRANT_WRITE
+        atomic_store(words.get_ptr(i), grant_word(ids[i], rights))
+    pager.publish_grants(@shared.grants)?
+    var toy = Toy {
+        pager: pager, board: board, disk: shared.disk.map()?, ids: ids,
+        kept: map_file(@shared.grants, File.Kept, MapKind.Read, FILE_PAGES)?,
+        staging: mmap_anon(HUGE_RUN * PAGE)?,
+    }
+    board.add(Cell.IsReady, 1)
+    while true
+        if board.get(Cell.IsPaused) == 0
+            toy.answer_faults()?
+        if board.get(Cell.Asked) != board.get(Cell.Done)
+            toy.obey()?
+        wait_for_data(toy.pager.latch(), LOOK_MS)?
+
+# The files' objects, by File: the ones an earlier pager made, or new ones.
+fn files(pager: @FilePager, huge_pages: u64) -> Result<[FILES]u64, Errno>
+    var ids: [FILES]u64 = [0; FILES]
+    var walk: ObjectWalk = pager.objects()
+    var more: bool = true
+    while more
+        match walk.next()?
+            Some(r) =>
+                if 1 <= r.spec.inode <= FILES as u64 and r.is_revoked == 0
+                    ids[r.spec.inode as i64 - 1] = r.id
+            None => more = false
+    for i in 0..FILES
+        if ids[i] == 0
+            ids[i] = pager.make(ObjectSpec {
+                pool: POOL, dataset: DATASET, inode: i as u64 + 1,
+                pages: if i == File.Huge as i64 then huge_pages else FILE_PAGES as u64,
+                flags: if i == File.Doomed as i64 then OBJECT_SECRET else 0,
+            })?
+    Ok(ids)
+
+impl Toy
+    fn answer_faults(self: @&Toy) -> Result<(), Errno>
+        var room: [FAULTS]ObjectFault
+        var more: bool = true
+        while more
+            let told: [ObjectFault] = self.pager.faults(@room)?
+            for f in told
+                self.answer(f)?
+            more = told.len != 0
+        Ok(())
+
+    fn answer(self: @&Toy, f: ObjectFault) -> Result<(), Errno>
+        let one = ObjectRun { id: f.id, first: f.page, count: 1 }
+        if f.id == self.ids[File.Kept as i64] and f.page + 1 == self.board.get(Cell.RefusedPage)
+            self.pager.refuse(one, Errno.Io)?
+            return Ok(())
+        if f.id == self.ids[File.Huge as i64]
+            return self.supply_huge(f.page as i64)
+        let at: i64 = f.page as i64 * PAGE
+        let page: [u8] = self.staging.bytes().to(PAGE)
+        page.copy_from(self.disk.slice(at, at + PAGE))
+        let space: Space = if f.is_store != 0 then Space.Reserved else Space.NotReserved
+        let taken: i64 = self.pager.supply(ObjectPage { id: f.id, page: f.page }, page, space)?
+        if f.is_store != 0
+            # The page may have been there, without its space.
+            self.pager.set_space(one, Space.Reserved)?
+            self.board.add(Cell.Stores, 1)
+        if taken != 0
+            self.board.add(Cell.Loads, 1)
+        Ok(())
+
+    fn supply_huge(self: @&Toy, page: i64) -> Result<(), Errno>
+        let first: i64 = page - page % HUGE_RUN
+        let left: i64 = self.board.get(Cell.HugePages) as i64 - first
+        let count: i64 = if left < HUGE_RUN then left else HUGE_RUN
+        let bytes: [u8] = self.staging.bytes().to(count * PAGE)
+        let words: [u64] = span_from_ptr<u64>(bytes.as_ptr() as *u64, count * WORDS_PER_PAGE)
+        for i in 0..count
+            words[i * WORDS_PER_PAGE] = huge_word(first + i)
+        let at = ObjectPage { id: self.ids[File.Huge as i64], page: first as u64 }
+        self.pager.supply(at, bytes, Space.NotReserved)?
+        self.board.add(Cell.Loads, 1)
+        Ok(())
+
+    fn obey(self: @&Toy) -> Result<(), Errno>
+        let result: i64 = match Order.from(self.board.get(Cell.Order))
+            Some(order) => self.carry_out(order)?
+            None => return Err(Errno.Inval)
+        self.board.set(Cell.Result, result as u64)
+        self.board.add(Cell.Done, 1)
+        Ok(())
+
+    fn carry_out(self: @&Toy, order: Order) -> Result<i64, Errno>
+        let kept: u64 = self.ids[File.Kept as i64]
+        match order
+            Clean => self.write_back(kept)
+            Evict => self.pager.evict([ObjectRun { id: kept, first: 0, count: FILE_PAGES as u64 }])
+            Revoke =>
+                self.pager.revoke(self.ids[File.Doomed as i64], GONE, RevokeWhen.Now)?
+                Ok(0)
+
+    # Every page of File.Kept that is dirty now goes to the disk: how many.
+    fn write_back(self: @&Toy, id: u64) -> Result<i64, Errno>
+        var room: [OBJECT_RUNS_MAX]DirtyRecord
+        let dirty: [DirtyRecord] = self.pager.dirty(id, None, @room)?
+        if dirty.len == 0
+            return Ok(0)
+        var runs: [OBJECT_RUNS_MAX]ObjectRun
+        for i in 0..dirty.len
+            runs[i] = ObjectRun { id: id, first: dirty[i].page, count: 1 }
+        let all: [ObjectRun] = @runs
+        self.pager.clean(all.to(dirty.len))?
+        for r in dirty
+            let at: i64 = r.page as i64 * PAGE
+            self.disk.slice(at, at + PAGE).copy_from(self.kept.as_bytes().slice(at, at + PAGE))
+        self.pager.clean_done(all.to(dirty.len))?
+        Ok(dirty.len)

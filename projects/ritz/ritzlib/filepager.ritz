@@ -1,0 +1,270 @@
+# ritzlib/filepager.ritz - memory objects: file pages a pager fills (Harland)
+#
+# A memory object holds the pages of one file. The process that holds PAGER
+# for a name makes the name's objects and is their FilePager: it supplies pages,
+# writes the dirty ones back, and takes pages away. Any other process maps an
+# object that a grant page the pager gave it names, with map_object, and a
+# touch of an absent page waits for the pager.
+#
+# The design is harland docs/STORAGE_SERVICE.md sections 4.2 and 5.4 to 5.7.
+# On Linux every operation is Err(NoSys), but for copy_mapped, which copies.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.harland.abi {
+    DirtyRecord, GRANT_ID_MASK, OBJECT_DIRTY_FIRST, OBJECT_MAP_EXEC, OBJECT_MAP_HEADER,
+    OBJECT_MAP_PRIVATE, OBJECT_MAP_WRITE, ObjectFault, ObjectRecord, ObjectRun, ObjectSpec,
+    SUPPLY_RESERVED, Syscall,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm, SHM_PAGE_SIZE }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.sys { syscall4 }
+
+# The process that fills one name's objects. One lives in a process, from
+# serve until it exits; the kernel checks every call.
+pub struct FilePager
+    latch: u64          # what the kernel posts DATA on at a fault: a packed handle
+
+# One page of an object, or the pages after it.
+pub struct ObjectPage
+    id: u64
+    page: u64
+
+# Whether space is set aside for rewriting the records of pages: only a
+# page with it can be stored to without asking the pager.
+pub enum Space
+    Reserved
+    NotReserved
+
+# Which object a revoke ends.
+pub enum RevokeWhen
+    Now                 # whoever maps it
+    IfUnmapped
+
+impl FilePager
+    # Serve the name this process's PAGER capability carries. The kernel
+    # posts DATA on `latch`, which the caller has mapped, whenever a fault
+    # waits. Err(Perm) without the capability, Err(Inval) when `latch` is not
+    # mapped, Err(Busy) while another process serves the name.
+    pub fn serve(latch: @Shm) -> Result<FilePager, Errno>
+        kernel(Syscall.PagerServe, latch.handle as u64, 0, 0, 0)?
+        Ok(FilePager { latch: latch.handle as u64 })
+
+    # The packed handle to wait on for faults (ritzlib.shm shm_wait).
+    pub fn latch(self: @FilePager) -> u64
+        self.latch
+
+    # The next faults into `room`: the part of it that was filled. Each is
+    # told once, so read until none is left after each DATA.
+    pub fn faults(self: @FilePager, room: [ObjectFault]) -> Result<[ObjectFault], Errno>
+        let n: i64 = kernel(Syscall.PagerFaults, room.as_ptr() as u64, room.len as u64, 0, 0)?
+        Ok(room.to(n))
+
+    # `grants`, which the caller made and mapped, holds grants from now on:
+    # an array of u64, each made by grant_word. A process given a handle to
+    # it with the read right alone maps what it names; one page of it per
+    # client keeps one client's grants from another.
+    pub fn publish_grants(self: @FilePager, grants: @Shm) -> Result<(), Errno>
+        kernel(Syscall.PagerGrants, grants.handle as u64, 0, 0, 0)?
+        Ok(())
+
+    # Make one object: its id. Err(NFile) when the kernel has no object
+    # free, Err(Inval) for one that is too large or has no page.
+    pub fn make(self: @FilePager, spec: ObjectSpec) -> Result<u64, Errno>
+        var id: u64 = 0
+        kernel(Syscall.ObjectMake, @spec as u64, 1, @&id as u64, 0)?
+        Ok(id)
+
+    # A walk of the name's objects: what a pager that takes over finds.
+    pub fn objects(self: @FilePager) -> ObjectWalk
+        ObjectWalk { at: 0 }
+
+    # Give the frames of `bytes`, whole pages of the caller's own memory that
+    # it has written, to the object from page `at`: how many were taken. The
+    # bytes are zero again afterwards. A page that is there already keeps
+    # what it has, and the caller its frame.
+    pub fn supply(self: @FilePager, at: ObjectPage, bytes: [u8], space: Space) -> Result<i64, Errno>
+        if bytes.len <= 0 or bytes.len % SHM_PAGE_SIZE != 0
+            return Err(Errno.Inval)
+        let pages: u64 = (bytes.len / SHM_PAGE_SIZE) as u64
+        let word: u64 = match space
+            Reserved => pages | SUPPLY_RESERVED
+            NotReserved => pages
+        kernel(Syscall.ObjectSupply, at.id, at.page, word, bytes.as_ptr() as u64)
+
+    # Set space aside for the records of `run`, or give it up. A store that
+    # waited for it goes on.
+    pub fn set_space(self: @FilePager, run: ObjectRun, space: Space) -> Result<(), Errno>
+        let on: u64 = match space
+            Reserved => 1
+            NotReserved => 0
+        kernel(Syscall.ObjectReserve, run.id, run.first, run.count, on)?
+        Ok(())
+
+    # Fail whoever waits for a page of `run` with `why`: how many did.
+    pub fn refuse(self: @FilePager, run: ObjectRun, why: Errno) -> Result<i64, Errno>
+        kernel(Syscall.ObjectRefuse, run.id, run.first, run.count, why.code() as u64)
+
+    # The dirty pages of object `id` after page `after`, oldest first, into
+    # `room`: the part that was filled, empty at the end.
+    pub fn dirty(
+        self: @FilePager, id: u64, after: Option<u64>, room: [DirtyRecord],
+    ) -> Result<[DirtyRecord], Errno>
+        let from: u64 = after.unwrap_or(OBJECT_DIRTY_FIRST)
+        let n: i64 = kernel(Syscall.ObjectDirty, id, from, room.as_ptr() as u64, room.len as u64)?
+        Ok(room.to(n))
+
+    # Start writing `runs` back: how many of their pages have to be written.
+    # On return no store is on its way into one, and the next one makes it
+    # dirty again, so what is read from them now is all there is to write.
+    pub fn clean(self: @FilePager, runs: [ObjectRun]) -> Result<i64, Errno>
+        kernel(Syscall.ObjectClean, runs.as_ptr() as u64, runs.len as u64, 0, 0)
+
+    # What was read from `runs` after their clean is durable.
+    pub fn clean_done(self: @FilePager, runs: [ObjectRun]) -> Result<(), Errno>
+        kernel(Syscall.ObjectCleanDone, runs.as_ptr() as u64, runs.len as u64, 0, 0)?
+        Ok(())
+
+    # Drop the clean pages of `runs`, mapped or not: how many went.
+    pub fn evict(self: @FilePager, runs: [ObjectRun]) -> Result<i64, Errno>
+        kernel(Syscall.ObjectEvict, runs.as_ptr() as u64, runs.len as u64, 0, 0)
+
+    # End object `id`: its pages leave every process and a touch of one
+    # fails with `why`. Err(Busy) for a mapped object with IfUnmapped.
+    pub fn revoke(self: @FilePager, id: u64, why: Errno, when: RevokeWhen) -> Result<(), Errno>
+        let only_unmapped: u64 = match when
+            Now => 0
+            IfUnmapped => 1
+        kernel(Syscall.ObjectRevoke, id, why.code() as u64, only_unmapped, 0)?
+        Ok(())
+
+# A walk of the objects of the name this process serves.
+pub struct ObjectWalk
+    at: u64             # what the kernel goes on from
+
+impl ObjectWalk
+    # The next object; None after the last.
+    pub fn next(self: @&ObjectWalk) -> Result<Option<ObjectRecord>, Errno>
+        var record: ObjectRecord
+        let after: i64 = kernel(Syscall.ObjectNext, self.at, @&record as u64, 0, 0)?
+        if after == 0
+            return Ok(None)
+        self.at = after as u64
+        Ok(Some(record))
+
+# A grant page's entry: object `id` with `rights`, GRANT_* of
+# ritzlib.harland.abi.
+pub fn grant_word(id: u64, rights: u64) -> u64
+    (id & GRANT_ID_MASK) | (rights & ~GRANT_ID_MASK)
+
+# What a mapping of an object is for.
+pub enum MapKind
+    Read
+    Write               # stores reach the file
+    Private             # a store copies the page, for this process alone
+    Execute
+    Header              # the object's header page, to read
+    HeaderWrite         # the same, for the pager
+
+fn map_flags(kind: MapKind) -> u64
+    match kind
+        Read => 0
+        Write => OBJECT_MAP_WRITE
+        Private => OBJECT_MAP_PRIVATE | OBJECT_MAP_WRITE
+        Execute => OBJECT_MAP_EXEC
+        Header => OBJECT_MAP_HEADER
+        HeaderWrite => OBJECT_MAP_HEADER | OBJECT_MAP_WRITE
+
+# Map `len` bytes from byte `offset` (a whole page) of the object that entry
+# `index` of the grant page `grants` names. Nothing is read until it is
+# touched. Err(Perm) when the entry grants less than `kind`, Err(NoEnt)
+# when it names no object, Err(Inval) for a range past the object's end.
+#
+# A touch of a page the pager refuses ends the process: read through
+# copy_mapped where that may happen.
+pub fn map_object(
+    grants: @Shm, index: u32, kind: MapKind, offset: u64, len: i64,
+) -> Result<[u8], Errno>
+    if len <= 0
+        return Err(Errno.Inval)
+    let what: u64 = index as u64 | map_flags(kind)
+    let at: i64 = kernel(Syscall.ObjectMap, grants.handle as u64, what, offset, len as u64)?
+    Ok(span_from_ptr<u8>(at as *u8, len))
+
+# Copy the bytes of `src` to the front of `dst`, where either may lie in a
+# mapped object. Err(Inval) when `dst` is too short; the pager's errno when
+# it refuses a page, with part of the bytes copied.
+pub fn copy_mapped(dst: [u8], src: [u8]) -> Result<(), Errno>
+    if dst.len < src.len
+        return Err(Errno.Inval)
+    if src.len == 0
+        return Ok(())
+    arm_copy()?
+    let failed: i64 = copy_or_errno(dst.as_ptr() as u64, src.as_ptr() as u64, src.len as u64)
+    if failed != 0
+        return Err(errno_from_raw(failed as i32))
+    Ok(())
+
+# 1 once copy_or_errno is this process's recovery point.
+var copy_is_armed: u64 = 0
+
+# ============================================================================
+# Harland
+# ============================================================================
+
+[[target_os = "harland"]]
+fn kernel(call: Syscall, a: u64, b: u64, c: u64, d: u64) -> Result<i64, Errno>
+    let raw: i64 = syscall4(call as i64, a as i64, b as i64, c as i64, d as i64)
+    if raw < 0
+        return Err(errno_from_raw(raw as i32))
+    Ok(raw)
+
+# The process has one recovery point, so every thread of it arms the same
+# one and an extra call changes nothing.
+[[target_os = "harland"]]
+fn arm_copy() -> Result<(), Errno>
+    if atomic_load(@copy_is_armed) != 0
+        return Ok(())
+    let copy: u64 = copy_or_errno(0, 0, 0) as u64
+    kernel(Syscall.FaultRecover, copy, copy + REP_MOVSB_BYTES, copy + REP_MOVSB_BYTES, 0)?
+    atomic_store(@copy_is_armed, 1)
+    Ok(())
+
+[[target_os = "harland"]]
+const REP_MOVSB_BYTES: u64 = 2
+
+# Copy `n` bytes: 0, or the errno (negative) the kernel puts in RAX when it
+# resumes after the `rep movsb`, the one instruction that may fault. With
+# `dst` 0 it copies nothing and returns that instruction's address.
+[[target_os = "harland"]]
+[[naked]]
+fn copy_or_errno(dst: u64, src: u64, n: u64) -> i64
+    asm x86_64:
+        testq %rdi, %rdi
+        jz 2f
+        movq %rdx, %rcx
+        xorl %eax, %eax
+        1:
+        rep movsb
+        retq
+        2:
+        leaq 1b(%rip), %rax
+        retq
+
+# ============================================================================
+# Linux: no memory objects
+# ============================================================================
+
+[[target_os = "linux"]]
+fn kernel(call: Syscall, a: u64, b: u64, c: u64, d: u64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn arm_copy() -> Result<(), Errno>
+    Ok(())
+
+[[target_os = "linux"]]
+fn copy_or_errno(dst: u64, src: u64, n: u64) -> i64
+    span_from_ptr<u8>(dst as *u8, n as i64).copy_from(span_from_ptr<u8>(src as *u8, n as i64))
+    0

@@ -1,0 +1,164 @@
+# page_radix: where a memory object keeps its pages (mm/object.ritz): a sparse
+# array of page slots, in a radix of page frames.
+#
+# The caller holds the object's lock. Under that nothing is allocated or
+# freed, so the frames a new slot may need come from a Stock filled before.
+
+import ritzlib.option { Option }
+import mm.page_entry { PageEntry }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm { phys_to_virt, vmm_zero_frame }
+
+# A leaf is a frame of NODE_PAGES page slots; a node above it a frame of
+# INNER_ENTRIES frame addresses.
+pub const NODE_PAGES: u64 = 256
+const LEAF_BITS: u64 = 8
+const INNER_BITS: u64 = 9
+const INNER_ENTRIES: u64 = 512
+const HEIGHT_MAX: u64 = 3
+# The frames one page can need at most: a new root a level, then a path.
+pub const STOCK_MAX: i64 = 8
+
+# One page: its state, and its neighbours on the object's dirty list as
+# page + 1 (0: none).
+pub struct PageSlot
+    entry: PageEntry
+    next: u32
+    prev: u32
+
+# Zeroed frames for the nodes a page may need.
+pub struct Stock
+    frames: [STOCK_MAX]u64
+    count: i64
+
+impl Stock
+    pub fn empty() -> Stock
+        Stock { frames: [0; STOCK_MAX], count: 0 }
+
+    # Bring it to `want` frames; false when there are not as many.
+    pub fn fill(self: @&Stock, want: i64) -> bool
+        while self.count < want and self.count < STOCK_MAX
+            let frame: u64 = pmm_alloc_page()
+            if frame == 0
+                return false
+            vmm_zero_frame(frame)
+            self.frames[self.count] = frame
+            self.count += 1
+        self.count >= want
+
+    # A frame, or 0 when it is empty.
+    fn take(self: @&Stock) -> u64
+        if self.count == 0
+            return 0
+        self.count -= 1
+        self.frames[self.count]
+
+    # Give what is left back to the PMM.
+    pub fn free(self: @&Stock)
+        while self.count > 0
+            let _ = pmm_free_page(self.take())
+
+pub struct PageRadix
+    root: u64               # its top frame, 0 when it is empty
+    height: u64             # levels above the leaves
+
+impl PageRadix
+    pub fn empty() -> PageRadix
+        PageRadix { root: 0, height: 0 }
+
+    pub fn is_empty(self: @PageRadix) -> bool
+        self.root == 0
+
+    # The slot of `page`, or null when nothing was ever in its leaf.
+    pub fn slot(self: @PageRadix, page: u64) -> *PageSlot
+        if self.root == 0 or page >= reach_of(self.height)
+            return null
+        var node: u64 = self.root
+        var level: u64 = self.height
+        while level > 0
+            node = *inner_at(node, inner_index(page, level))
+            if node == 0
+                return null
+            level -= 1
+        slot_in(node, page)
+
+    # As slot, making what is missing on the way from `stock`: null when that
+    # runs out, with what was made kept.
+    pub fn make_slot(self: @&PageRadix, page: u64, stock: @&Stock) -> *PageSlot
+        if self.root == 0
+            self.root = stock.take()
+            if self.root == 0
+                return null
+            self.height = height_for(page)
+        while page >= reach_of(self.height)
+            let top: u64 = stock.take()
+            if top == 0
+                return null
+            *inner_at(top, 0) = self.root
+            self.root = top
+            self.height += 1
+        var node: u64 = self.root
+        var level: u64 = self.height
+        while level > 0
+            let link: *u64 = inner_at(node, inner_index(page, level))
+            if *link == 0
+                *link = stock.take()
+            node = *link
+            if node == 0
+                return null
+            level -= 1
+        slot_in(node, page)
+
+    # The first page of the first leaf at or after the one holding `from`, or
+    # None past the last.
+    pub fn next_leaf(self: @PageRadix, from: u64) -> Option<u64>
+        var page: u64 = from & ~(NODE_PAGES - 1)
+        while self.root != 0 and page < reach_of(self.height)
+            var node: u64 = self.root
+            var level: u64 = self.height
+            while level > 0 and node != 0
+                node = *inner_at(node, inner_index(page, level))
+                if node == 0
+                    # Nothing under this entry: on to the next one.
+                    let span: u64 = reach_of(level - 1)
+                    page = (page & ~(span - 1)) + span
+                level -= 1
+            if node != 0
+                return Some(page)
+        None
+
+    # Its frames, back to the PMM. No object has it any more, so no lock is
+    # held.
+    pub fn free(self: @PageRadix)
+        free_nodes(self.root, self.height)
+
+fn free_nodes(node: u64, level: u64)
+    if node == 0
+        return
+    if level > 0
+        for i in 0..INNER_ENTRIES
+            free_nodes(*inner_at(node, i), level - 1)
+    let _ = pmm_free_page(node)
+
+fn slot_in(leaf: u64, page: u64) -> *PageSlot
+    (phys_to_virt(leaf) as *PageSlot) + (page & (NODE_PAGES - 1)) as i64
+
+fn inner_at(node: u64, index: u64) -> *u64
+    phys_to_virt(node + index * 8) as *u64
+
+# The first page number a radix of `height` levels above its leaves does not
+# reach.
+fn reach_of(height: u64) -> u64
+    1 << (LEAF_BITS + INNER_BITS * height)
+
+# The levels a radix needs above its leaves to hold `page`.
+fn height_for(page: u64) -> u64
+    var height: u64 = 0
+    while height < HEIGHT_MAX and page >= reach_of(height)
+        height += 1
+    height
+
+# Which entry of the node at `level` (1 is just above the leaves) leads to
+# `page`.
+fn inner_index(page: u64, level: u64) -> u64
+    (page >> (LEAF_BITS + INNER_BITS * (level - 1))) & (INNER_ENTRIES - 1)

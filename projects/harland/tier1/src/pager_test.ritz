@@ -1,0 +1,358 @@
+# pager_test: files' pages through a pager that is a process
+# (docs/STORAGE_SERVICE.md section 4.2).
+#
+# init seeds its PAGER handle into this test, which seeds it into
+# /test/toy_pager and starts /test/pager_client for each side of the story:
+#
+#   refused   a page the pager refuses is an errno at the recovery point, and
+#             without one the end of the process
+#   denied    a client gets nothing its grants do not give, and one that could
+#             write its own grants gets nothing at all
+#   evict     two readers, one on another CPU, see the file whole while its
+#             pages are dropped under them
+#   calls     the kernel reads and writes buffers in absent and clean pages
+#   files     the kernel moves the same pages to a file on the storage disk
+#             and back while they are written back and dropped
+#   revoke    the file ends under a reader, under a copy and under a system
+#             call that is parked with its buffer in it
+#   restart   the pager is killed: a fault waits, and the next pager answers
+#   store     a process stores to every page while the pager writes them back
+#             and drops them: the disk ends up with every store
+#   pressure  with the pager stopped and memory full of the huge file, a
+#             process still gets all the memory it asks for
+#
+# Prints a line a part. Exit 0, or 1 with the part that failed.
+
+import pager_wire {
+    ABSENT_TARGET, Board, CALLS_MARK, CLEAN_TARGET, Cell, DISK_BYTES, FILE_PAGES, Handles, Order,
+    PAGE, ROUNDS, WORDS_PER_PAGE,
+}
+import ritzlib.cap { CapHandle, seeded_handle }
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm {
+    SHM_RIGHT_GRANT, SHM_RIGHT_READ, SHM_RIGHT_WRITE, Shm, shm_notify,
+}
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+const PAGER: StrView = "/test/toy_pager"
+const CLIENT: StrView = "/test/pager_client"
+const NOTIFY_DATA: u32 = 1
+
+# What a process that touched a refused page exits with (the kernel's
+# proc/table.ritz FILE_FAULT_STATUS).
+const FILE_FAULT_STATUS: i32 = 160
+
+const REFUSED_PAGE: u64 = 5
+const EVICTIONS: i64 = 200
+# How long a client is given to park, where nothing can be seen of it.
+const SETTLE_MS: i64 = 50
+# Nothing here takes a tenth of this, but on an emulated CPU.
+const PATIENCE_MS: i64 = 60_000
+
+enum Failure
+    Os(StrView, Errno)
+    Wrong(StrView, i64)         # what was looked at, what it was
+    TooSlow(StrView)
+
+struct Test
+    board_shm: Shm
+    disk_shm: Shm
+    grants_shm: Shm
+    board: Board
+    disk: [u64]
+    pagers: u64                 # how many were started
+
+pub fn main() -> i32
+    match run()
+        Ok(_) => return 0
+        Err(f) =>
+            match f
+                Os(what, e) => print("[pager_test] FAIL: {what}: {e.message()}\n")
+                Wrong(what, got) => print("[pager_test] FAIL: {what}: {got}\n")
+                TooSlow(what) => print("[pager_test] FAIL: {what}: no answer\n")
+    1
+
+fn run() -> Result<(), Failure>
+    var t: Test = setup()?
+    var pager: Child = t.start_pager()?
+    t.a_page_is_refused()?
+    t.a_client_keeps_to_its_grants()?
+    t.pages_go_under_readers()?
+    t.calls_reach_the_pages()?
+    t.files_reach_the_pages()?
+    t.a_file_ends()?
+    pager = t.a_pager_is_replaced(pager)?
+    t.no_store_is_lost()?
+    t.memory_comes_back()?
+    pager.stop()
+    print("[pager_test] PASS\n")
+    Ok(())
+
+fn os<T>(what: StrView, r: Result<T, Errno>) -> Result<T, Failure>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(Failure.Os(what, e))
+
+fn setup() -> Result<Test, Failure>
+    let board_shm: Shm = os("board", Shm.create(PAGE))?
+    let disk_shm: Shm = os("disk", Shm.create(DISK_BYTES))?
+    let grants_shm: Shm = os("grants", Shm.create(PAGE))?
+    let disk_bytes: [u8] = os("map disk", disk_shm.map())?
+    let disk: [u64] = span_from_ptr<u64>(disk_bytes.as_ptr() as *u64, FILE_PAGES * WORDS_PER_PAGE)
+    for i in 0..disk.len
+        disk[i] = i as u64
+    let board: Board = Board.new(os("map board", board_shm.map())?)
+    board.set(Cell.HugePages, (free_pages()? * 3 / 4) as u64)
+    Ok(Test {
+        board_shm: board_shm, disk_shm: disk_shm, grants_shm: grants_shm, board: board, disk: disk,
+        pagers: 0,
+    })
+
+# Read up to a page of the doomed file, whose word i holds i, from its byte
+# `at` on: how many bytes, 0 at the end of `input`.
+fn read_doomed(input: @Fd, at: i64) -> Result<i64, Failure>
+    var room: [WORDS_PER_PAGE]u64
+    let page: [u64] = @room
+    let n: i64 = os("read the pipe", input.read(page.as_bytes()))?
+    for i in at..at + n
+        let want: u8 = (((i / 8) as u64) >> (8 * (i % 8)) as u64) as u8
+        if page.as_bytes().get(i - at) != want
+            return Err(Failure.Wrong("a byte from the parked write", i))
+    Ok(n)
+
+fn free_pages() -> Result<i64, Failure>
+    let text: String = os("free pages", read_file("/sys/mem/free_pages"))?
+    match text.as_view().trim().parse_i64()
+        Some(n) => Ok(n)
+        None => Err(Failure.Os("free pages", Errno.Inval))
+
+# What a process is to the grant page.
+enum Party
+    Pager               # writes it
+    Client              # reads it
+    Forger              # reads it, and has a writable handle to it as well
+
+impl Test
+    # Start `cmd` with handles to the shared objects on its stdin.
+    fn start(self: @Test, cmd: @&Command, party: Party) -> Result<Child, Errno>
+        let both: i64 = SHM_RIGHT_READ | SHM_RIGHT_WRITE
+        let on_grants: i64 = if party == Party.Pager then both else SHM_RIGHT_READ
+        let p: Pipe = pipe()?
+        cmd.stdin_from(@p.read)
+        let child: Child = cmd.spawn()?
+        let second: @Shm = if party == Party.Forger then @self.grants_shm else @self.disk_shm
+        var h = Handles {
+            board: self.board_shm.grant_to(child.pid(), both)?,
+            disk: second.grant_to(child.pid(), both)?,
+            grants: self.grants_shm.grant_to(child.pid(), on_grants)?,
+        }
+        p.write.write_all(span_of_bytes<Handles>(@&h))?
+        Ok(child)
+
+    fn start_pager(self: @&Test) -> Result<Child, Failure>
+        var cmd: Command = Command.new(PAGER)
+        let seed: CapHandle = seeded_handle(0)
+        os("seed the pager", cmd.seed_cap(@seed))?
+        let child: Child = os("start the pager", self.start(@&cmd, Party.Pager))?
+        self.pagers += 1
+        self.wait_until(Cell.IsReady, self.pagers, "the pager starts")?
+        Ok(child)
+
+    fn client(self: @Test, what: StrView, on_an_ap: bool) -> Result<Child, Failure>
+        var cmd: Command = Command.new(CLIENT)
+        cmd.arg(what)
+        if on_an_ap
+            cmd.batch()
+        os(what, self.start(@&cmd, Party.Client))
+
+    # Wait for `child`, which must exit with `want`.
+    fn expect(self: @Test, what: StrView, child: @&Child, want: i32) -> Result<(), Failure>
+        let give_up: i64 = now_millis() + PATIENCE_MS
+        while now_millis() < give_up
+            match os(what, child.try_wait())?
+                Some(code) =>
+                    return if code == want then Ok(()) else Err(Failure.Wrong(what, code as i64))
+                None => sleep_ms(1)
+        child.stop()
+        Err(Failure.TooSlow(what))
+
+    fn wait_until(self: @Test, cell: Cell, least: u64, what: StrView) -> Result<(), Failure>
+        let give_up: i64 = now_millis() + PATIENCE_MS
+        while self.board.get(cell) < least
+            if now_millis() >= give_up
+                return Err(Failure.TooSlow(what))
+            sleep_ms(1)
+        Ok(())
+
+    # Have the pager carry out `order`: what it came to.
+    fn order(self: @Test, order: Order, what: StrView) -> Result<i64, Failure>
+        self.board.set(Cell.Order, order as u64)
+        self.board.add(Cell.Asked, 1)
+        os(what, shm_notify(self.board_shm.handle as u64, NOTIFY_DATA))?
+        self.wait_until(Cell.Done, self.board.get(Cell.Asked), what)?
+        Ok(self.board.get(Cell.Result) as i64)
+
+    fn a_page_is_refused(self: @Test) -> Result<(), Failure>
+        self.board.set(Cell.RefusedPage, REFUSED_PAGE + 1)
+        var client: Child = self.client("refused", false)?
+        self.expect("a refused page", @&client, FILE_FAULT_STATUS)?
+        self.board.set(Cell.RefusedPage, 0)
+        print("[pager_test] refused: Io at the recovery point, then status {FILE_FAULT_STATUS}\n")
+        Ok(())
+
+    fn a_client_keeps_to_its_grants(self: @Test) -> Result<(), Failure>
+        var client: Child = self.client("denied", false)?
+        self.expect("what a client may not do", @&client, 0)?
+        var cmd: Command = Command.new(CLIENT)
+        cmd.arg("forge")
+        var forger: Child = os("forge", self.start(@&cmd, Party.Forger))?
+        self.expect("a client that can write its grants", @&forger, 0)?
+        print("[pager_test] denied: nothing past a client's grants\n")
+        Ok(())
+
+    fn pages_go_under_readers(self: @Test) -> Result<(), Failure>
+        self.board.set(Cell.Beats, 0)
+        var here: Child = self.client("read", false)?
+        var there: Child = self.client("read", true)?
+        self.wait_until(Cell.Beats, 4, "the readers read")?
+        let loads: u64 = self.board.get(Cell.Loads)
+        var dropped: i64 = 0
+        for _ in 0..EVICTIONS
+            dropped += self.order(Order.Evict, "evict")?
+        self.wait_until(Cell.Beats, self.board.get(Cell.Beats) + 4, "the readers go on")?
+        self.board.set(Cell.IsStopped, 1)
+        self.expect("a reader", @&here, 0)?
+        self.expect("a reader on another CPU", @&there, 0)?
+        self.board.set(Cell.IsStopped, 0)
+        let again: i64 = (self.board.get(Cell.Loads) - loads) as i64
+        if dropped < FILE_PAGES or again < FILE_PAGES
+            return Err(Failure.Wrong("pages dropped under the readers", dropped))
+        print("[pager_test] evict: {dropped} pages dropped, {again} supplied again\n")
+        Ok(())
+
+    fn calls_reach_the_pages(self: @&Test) -> Result<(), Failure>
+        self.order(Order.Evict, "evict before the calls")?
+        var client: Child = self.client("calls", false)?
+        self.expect("system calls on file pages", @&client, 0)?
+        let written: i64 = self.order(Order.Clean, "clean after the calls")?
+        if written != 2
+            return Err(Failure.Wrong("pages the kernel's stores made dirty", written))
+        for page in [ABSENT_TARGET, CLEAN_TARGET]
+            for i in 0..WORDS_PER_PAGE
+                if self.disk[page * WORDS_PER_PAGE + i] != CALLS_MARK + i as u64
+                    return Err(Failure.Wrong("the disk after read(pipe)", i))
+                self.disk[page * WORDS_PER_PAGE + i] = (page * WORDS_PER_PAGE + i) as u64
+        print("[pager_test] calls: write(pipe) and read(pipe) on absent and clean pages\n")
+        Ok(())
+
+    fn files_reach_the_pages(self: @Test) -> Result<(), Failure>
+        var client: Child = self.client("files", false)?
+        let give_up: i64 = now_millis() + PATIENCE_MS
+        var dropped: i64 = 0
+        while now_millis() < give_up
+            match os("files", client.try_wait())?
+                Some(code) =>
+                    if code != 0
+                        return Err(Failure.Wrong("files", code as i64))
+                    print("[pager_test] files: read and write as {dropped} pages came and went\n")
+                    return Ok(())
+                None => pass
+            self.order(Order.Clean, "clean under a file's read")?
+            dropped += self.order(Order.Evict, "evict under a file's read")?
+        client.stop()
+        Err(Failure.TooSlow("files"))
+
+    fn a_file_ends(self: @Test) -> Result<(), Failure>
+        self.board.set(Cell.Beats, 0)
+        self.board.set(Cell.Copies, 0)
+        var p: Pipe = os("a pipe", pipe())?
+        var writing: Command = Command.new(CLIENT)
+        writing.arg("send")
+        writing.stdout_to(@p.write)
+        var parked: Child = os("send", self.start(@&writing, Party.Client))?
+        os("the pipe's write end", p.write.close())?
+        self.wait_until(Cell.Beats, 1, "the writer writes")?
+        var toucher: Child = self.client("touch", true)?
+        var copier: Child = self.client("copy", false)?
+        self.wait_until(Cell.Beats, 3, "the reader of the doomed file")?
+        self.wait_until(Cell.Copies, 2, "the copier of the doomed file")?
+        # The writer's call has its whole buffer, and has filled the pipe.
+        let first: i64 = read_doomed(@p.read, 0)?
+        self.order(Order.Revoke, "revoke")?
+        self.expect("a reader of a revoked file", @&toucher, FILE_FAULT_STATUS)?
+        self.expect("a copy of a revoked file", @&copier, 0)?
+        var got: i64 = first
+        var more: i64 = first
+        while more != 0
+            more = read_doomed(@p.read, got)?
+            got += more
+        self.expect("a call parked on a revoked file", @&parked, 0)?
+        if got == 0 or got != self.board.get(Cell.Sent) as i64
+            return Err(Failure.Wrong("bytes read of those the writer sent", got))
+        print("[pager_test] revoke: a reader ended, a copy failed, ")
+        print("a parked write stopped at {got} bytes\n")
+        Ok(())
+
+    # Kill `pager` with a fault on its way: the pager that answered it.
+    fn a_pager_is_replaced(self: @&Test, pager: Child) -> Result<Child, Failure>
+        self.order(Order.Evict, "evict before the kill")?
+        var old: Child = pager
+        old.stop()
+        self.board.set(Cell.Beats, 0)
+        var client: Child = self.client("fault", true)?
+        self.wait_until(Cell.Beats, 1, "the client maps the file")?
+        sleep_ms(SETTLE_MS)
+        match os("the client", client.try_wait())?
+            Some(code) => return Err(Failure.Wrong("a fault with no pager", code as i64))
+            None => pass
+        let next: Child = self.start_pager()?
+        self.expect("a fault across a restart", @&client, 0)?
+        print("[pager_test] restart: the next pager answered the fault\n")
+        Ok(next)
+
+    fn no_store_is_lost(self: @Test) -> Result<(), Failure>
+        self.board.set(Cell.Beats, 0)
+        var client: Child = self.client("store", true)?
+        self.wait_until(Cell.Beats, 1, "the storer stores")?
+        var cleans: i64 = 0
+        var written: i64 = 0
+        while self.board.get(Cell.Beats) < ROUNDS
+            written += self.order(Order.Clean, "clean")?
+            self.order(Order.Evict, "evict a clean page")?
+            cleans += 1
+        self.expect("the storer", @&client, 0)?
+        while self.order(Order.Clean, "the last clean")? != 0
+            cleans += 1
+        for i in 0..self.disk.len
+            if self.disk[i] != i as u64 + ROUNDS
+                print("[pager_test] word {i} of the disk is {self.disk[i]}\n")
+                return Err(Failure.Wrong("stores that reached word", self.disk[i] as i64 - i))
+        let asked: u64 = self.board.get(Cell.Stores)
+        print("[pager_test] store: {ROUNDS} rounds, {cleans} cleans of {written} pages, ")
+        print("{asked} asked for space, none lost\n")
+        Ok(())
+
+    fn memory_comes_back(self: @Test) -> Result<(), Failure>
+        self.board.set(Cell.Beats, 0)
+        self.board.set(Cell.IsStopped, 0)
+        var sweeper: Child = self.client("sweep", true)?
+        self.wait_until(Cell.Beats, 1, "the huge file is read")?
+        let full: i64 = free_pages()?
+        self.board.set(Cell.IsPaused, 1)
+        var hog: Child = self.client("hog", false)?
+        self.expect("a process that needs the memory", @&hog, 0)?
+        self.board.set(Cell.IsPaused, 0)
+        self.board.set(Cell.IsStopped, 1)
+        self.expect("the process that mapped the huge file", @&sweeper, 0)?
+        let pages: u64 = self.board.get(Cell.HugePages)
+        print("[pager_test] pressure: {pages} pages mapped, {full} free, and as many given\n")
+        Ok(())

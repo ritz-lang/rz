@@ -1,0 +1,758 @@
+# The rules of a memory object's page (docs/STORAGE_SERVICE.md section 4.2),
+# checked in every interleaving.
+#
+# The changes of the page's state are the kernel's own (mm/page_entry.ritz).
+# What is modelled is who makes them, when, and with which stale translation
+# around. One object of one page, and these threads:
+#
+# - two processes, each on a CPU of its own, that load, store, make system
+#   calls whose buffer is the page (on their CPU, or forwarded to the boot
+#   CPU), unmap it and exit;
+# - the pager: it answers faults, and runs a script of writebacks,
+#   evictions and a revoke;
+# - the boot CPU, which runs one thing to its end or its park at a time: the
+#   pager's Clean, Evict or Revoke, its own eviction, or a forwarded call;
+# - a CPU short of memory, which takes the page if it is clean and unmapped.
+#
+# A step is one hold of the object's lock, one page-table or TLB change, one
+# message, or one access. A CPU in kernel code serves no message: only a
+# process in user mode or parked does (SMP_USER.md section 2, "Safe points").
+#
+# In every state: the newest stored value is in the page's frame, or in the
+# pool if there is none; and nothing reaches a frame that is not the page's.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import mm.page_entry { Access, FaultAnswer, PageEntry, PageState }
+
+const NPROC: i64 = 2
+const NFRAME: i64 = 3
+const FRAME_SIZE: u64 = 4096
+const NONE: u8 = 0
+
+# A process's operations, one letter each in its program.
+#   l load   s store   k local system call storing to the page
+#   f forwarded call storing to it   p the same, parked between its first
+#   look at the buffer and the copy   u munmap   x exit
+# The pager's script: c writeback, e evict, r revoke.
+
+pub enum Phase: u8
+    User = 0        # in user mode, about to run the next operation
+    Fault = 1       # took a page fault
+    Install = 2     # the lock's answer is known; the leaf is not written yet
+    Waiting = 3     # parked until the pager answers
+    Woken = 4       # the pager answered
+    Refused = 5     # the pager refused
+    Walk = 6        # a system call looks its buffer up
+    Copy = 7        # and stores to it
+    Piped = 8       # parked in a call for another reason than the page
+    UnmapFlush = 9  # munmap: the leaf is cleared, the TLB is not
+    UnmapCount = 10 # munmap: both are, the entry still counts the leaf
+    Gone = 11
+
+pub enum Msg: u8
+    Idle = 0
+    Protect = 1
+    Unmap = 2
+
+# How a translation (a leaf, or a TLB entry) allows its frame to be used.
+struct Leaf
+    frame: u8       # 1-based; 0 is no translation
+    write: bool
+
+struct Proc
+    pc: u8
+    phase: Phase
+    on_boot: bool
+    leaf: Leaf
+    tlb: Leaf
+    next: Leaf      # Install: the leaf to write
+    msg: Msg
+    asked: bool     # the pager has seen its fault
+    store: bool     # its fault is a store
+
+# Who has the boot CPU.
+pub enum Boot: u8
+    Free = 0
+    Pager = 1
+    Kernel = 2
+    Call = 3
+
+# Where the boot CPU's Clean, Evict or Revoke is, and then the pager's
+# writeback.
+pub enum Step: u8
+    Start = 0
+    Post = 1
+    Wait = 2
+    ReadBytes = 3
+    Write = 4
+    Done = 5
+
+struct World
+    entry: PageEntry
+    pool: u8
+    copy: u8
+    latest: u8
+    stores: u8
+    frame_val: [3]u8
+    frame_used: [3]bool
+    procs: [2]Proc
+    boot: Boot
+    pager_pc: u8
+    pager_step: Step
+    evict_step: Step
+    evicts: u8      # evictions the boot CPU may still start itself
+    takes: u8       # unmapped takes a short CPU may still make
+    revoked: bool
+
+pub enum Verdict
+    Holds
+    LostStore       # the newest value is neither in the frame nor the pool
+    FreedFrame      # a frame that is not the page's was reached
+    KernelFault     # the kernel's copy met a leaf that does not allow it
+    Stuck           # nothing can move and a thread is not done
+    LeafCount       # the entry's count differs from the leaves there are
+
+# One rule left out.
+pub enum Mutation
+    Clean
+    NoCleanWait         # Clean returns before the other CPUs have answered
+    NoEvictWait         # Evict frees before they have
+    DropBeforeFlush     # munmap uncounts its leaf before its TLB is flushed
+    ServeInKernel       # a message is served between the lock and the leaf
+    NoSecondLook        # a call that parked copies without looking again
+    NoRepost            # a fault refused by a leaving page is not asked again
+    EvictDirty          # Evict takes a dirty page
+    CleanDoneAlways     # CleanDone makes a page stored to since clean
+    NoTlbFlush          # the owner changes the leaf and leaves its TLB
+    StoreUnmarked       # a store maps a clean page writable, marking nothing
+
+struct Case
+    a: StrView
+    b: StrView
+    pager: StrView
+    evicts: u8
+    takes: u8
+    full: bool          # the pool has no space: a store is refused
+    broken: Mutation
+    seeking: Verdict    # the failure looked for; Holds is any
+
+const SEEN_SLOTS: i64 = 4194304      # a power of two
+
+struct Search
+    c: Case
+    seen: Vec<u64>
+    states: i64
+    verdict: Verdict
+
+# ============================================================================
+# The world
+# ============================================================================
+
+const NO_LEAF: Leaf = Leaf { frame: 0, write: false }
+
+fn proc_new() -> Proc
+    Proc {
+        pc: 0, phase: Phase.User, on_boot: false, leaf: NO_LEAF, tlb: NO_LEAF, next: NO_LEAF,
+        msg: Msg.Idle, asked: false, store: false,
+    }
+
+fn world_new(c: @Case) -> World
+    World {
+        entry: PageEntry.absent(), pool: 0, copy: 0, latest: 0, stores: 0,
+        frame_val: [0, 0, 0], frame_used: [false, false, false],
+        procs: [proc_new(), proc_new()],
+        boot: Boot.Free, pager_pc: 0, pager_step: Step.Start, evict_step: Step.Start,
+        evicts: c.evicts, takes: c.takes, revoked: false,
+    }
+
+fn frame_addr(n: u8) -> u64
+    (n as u64) * FRAME_SIZE
+
+fn frame_number(addr: u64) -> u8
+    (addr / FRAME_SIZE) as u8
+
+fn mix(h: u64, v: u64) -> u64
+    let x: u64 = (h ^ v) *% 0x9E37_79B9_7F4A_7C15
+    x ^ (x >> 29)
+
+fn leaf_code(l: Leaf) -> u64
+    (l.frame as u64) * 2 + (l.write as u64)
+
+fn proc_code(p: @Proc) -> u64
+    var h: u64 = p.pc as u64
+    h = h * 16 + (p.phase as u8 as u64)
+    h = h * 2 + (p.on_boot as u64)
+    h = h * 8 + leaf_code(p.leaf)
+    h = h * 8 + leaf_code(p.tlb)
+    h = h * 8 + leaf_code(p.next)
+    h = h * 4 + (p.msg as u8 as u64)
+    h = h * 2 + (p.asked as u64)
+    h * 2 + (p.store as u64)
+
+# A 64-bit fingerprint, never 0. Two states of one search sharing one is a
+# chance of about 1 in 10^7 at a million states.
+fn fingerprint(w: @World) -> u64
+    var h: u64 = mix(1, w.entry.word)
+    h = mix(h, (w.pool as u64) | (w.copy as u64) << 8 | (w.latest as u64) << 16 | (w.stores as u64) << 24)
+    for i in 0..NFRAME
+        h = mix(h, (w.frame_val[i] as u64) * 2 + (w.frame_used[i] as u64))
+    for i in 0..NPROC
+        h = mix(h, proc_code(@w.procs[i]))
+    h = mix(h, (w.boot as u8 as u64) | (w.pager_pc as u64) << 8 | (w.pager_step as u8 as u64) << 16)
+    h = mix(h, (w.evict_step as u8 as u64) | (w.evicts as u64) << 8 | (w.takes as u64) << 16)
+    h = mix(h, w.revoked as u64)
+    h | 1
+
+fn op_of(program: StrView, pc: u8) -> u8
+    if (pc as i64) < program.len then program.get(pc as i64) else NONE
+
+impl Search
+    fn program(self: @Search, i: i64) -> StrView
+        if i == 0 then self.c.a else self.c.b
+
+    fn is_broken(self: @Search, m: Mutation) -> bool
+        self.c.broken == m
+
+    fn fail(self: @&Search, v: Verdict)
+        if self.verdict == Verdict.Holds and (self.c.seeking == Verdict.Holds or self.c.seeking == v)
+            self.verdict = v
+
+    # True when the state was not seen before.
+    fn visit(self: @&Search, w: @World) -> bool
+        let mark: u64 = fingerprint(w)
+        var at: i64 = (mark & (SEEN_SLOTS as u64 - 1)) as i64
+        while self.seen[at] != 0
+            if self.seen[at] == mark
+                return false
+            at = (at + 1) & (SEEN_SLOTS - 1)
+        self.seen[at] = mark
+        self.states += 1
+        true
+
+    # Something reads or writes frame `n`: it must be the page's.
+    fn reach(self: @&Search, w: @World, n: u8)
+        if n == 0 or not w.frame_used[n as i64 - 1]
+            self.fail(Verdict.FreedFrame)
+
+    fn store_to(self: @&Search, w: @&World, n: u8)
+        self.reach(w, n)
+        w.stores = w.stores + 1
+        w.latest = w.stores
+        if n != 0
+            w.frame_val[n as i64 - 1] = w.stores
+
+    # ------------------------------------------------------------------
+    # What holds in every state
+    # ------------------------------------------------------------------
+
+    fn check(self: @&Search, w: @World)
+        if w.revoked
+            return
+        let held: bool = w.entry.frame() != 0
+        if held
+            let val: u8 = w.frame_val[frame_number(w.entry.frame()) as i64 - 1]
+            if val != w.latest
+                self.fail(Verdict.LostStore)
+        match w.entry.state()
+            Clean | Leaving | Absent =>
+                if w.pool != w.latest
+                    self.fail(Verdict.LostStore)
+            Dirty | Cleaning => pass
+
+    fn check_final(self: @&Search, w: @World)
+        if op_of(self.c.pager, w.pager_pc) != NONE or w.boot != Boot.Free
+            self.fail(Verdict.Stuck)
+        var leaves: u64 = 0
+        for i in 0..NPROC
+            let p: Proc = w.procs[i]
+            if p.leaf.frame != 0
+                leaves += 1
+            if p.phase != Phase.Gone and (p.phase != Phase.User or op_of(self.program(i), p.pc) != NONE)
+                self.fail(Verdict.Stuck)
+        if w.entry.leaves() != leaves
+            self.fail(Verdict.LeafCount)
+
+    # ------------------------------------------------------------------
+    # The owner's side of a message
+    # ------------------------------------------------------------------
+
+    fn serve(self: @&Search, w: @&World, i: i64, msg: Msg)
+        match msg
+            Protect => w.procs[i].leaf.write = false
+            Unmap =>
+                # The leaf is the page's: the frame says so.
+                if w.procs[i].leaf.frame != 0 and frame_addr(w.procs[i].leaf.frame) == w.entry.frame()
+                    w.procs[i].leaf = NO_LEAF
+                    w.entry.drop_leaf()
+            Idle => pass
+        if not self.is_broken(Mutation.NoTlbFlush)
+            w.procs[i].tlb = NO_LEAF
+
+    fn at_safe_point(self: @Search, p: @Proc) -> bool
+        match p.phase
+            User | Waiting | Woken | Refused | Piped | Gone => true
+            Install => self.is_broken(Mutation.ServeInKernel)
+            Fault | Walk | Copy | UnmapFlush | UnmapCount => false
+
+    # ------------------------------------------------------------------
+    # A process
+    # ------------------------------------------------------------------
+
+    # The lock's part of a fault, a user's or a system call's.
+    fn ask(self: @&Search, w: @&World, i: i64)
+        let calling: bool = w.procs[i].phase == Phase.Walk
+        if w.revoked
+            w.procs[i].phase = Phase.Refused
+            self.leave_boot(w, i)
+            return
+        let have: Leaf = w.procs[i].leaf
+        if calling and have.frame != 0 and (have.write or not w.procs[i].store)
+            w.procs[i].phase = Phase.Copy
+            return
+        let access: Access = if w.procs[i].store then Access.Store else Access.Load
+        var answer: FaultAnswer = w.entry.fault(access)
+        if self.is_broken(Mutation.StoreUnmarked) and w.entry.state() == PageState.Clean
+            answer = FaultAnswer.MapWrite
+        match answer
+            AskPager =>
+                w.procs[i].phase = Phase.Waiting
+                w.procs[i].asked = false
+                self.leave_boot(w, i)
+            MapRead => self.answered(w, i, false)
+            MapWrite => self.answered(w, i, true)
+
+    fn answered(self: @&Search, w: @&World, i: i64, write: bool)
+        if w.procs[i].leaf.frame == 0
+            w.entry.add_leaf()
+        w.procs[i].next = Leaf { frame: frame_number(w.entry.frame()), write: write }
+        w.procs[i].phase = Phase.Install
+
+    # A process that parks lets the boot CPU go, and stays on it.
+    fn leave_boot(self: @&Search, w: @&World, i: i64)
+        if w.procs[i].on_boot
+            w.boot = Boot.Free
+
+    fn is_call(op: u8) -> bool
+        op == 'k' or op == 'f' or op == 'p'
+
+    fn finish_op(self: @&Search, w: @&World, i: i64)
+        w.procs[i].pc = w.procs[i].pc + 1
+        w.procs[i].phase = Phase.User
+        if w.procs[i].on_boot
+            w.procs[i].on_boot = false
+            w.boot = Boot.Free
+
+    # Whether process `i` can take its next step.
+    fn proc_ready(self: @Search, w: @World, i: i64) -> bool
+        let p: Proc = w.procs[i]
+        let op: u8 = op_of(self.program(i), p.pc)
+        match p.phase
+            User => op != NONE and (op != 'f' and op != 'p' and op != 'x' or w.boot == Boot.Free)
+            Woken | Refused | Piped => not p.on_boot or w.boot == Boot.Free
+            Waiting | Gone => false
+            Fault | Install | Walk | Copy | UnmapFlush | UnmapCount => true
+
+    fn proc_step(self: @&Search, w: @&World, i: i64)
+        let p: Proc = w.procs[i]
+        let op: u8 = op_of(self.program(i), p.pc)
+        match p.phase
+            User => self.user_step(w, i, op)
+            Fault | Walk => self.ask(w, i)
+            Install =>
+                w.procs[i].leaf = p.next
+                w.procs[i].tlb = NO_LEAF
+                w.procs[i].phase = if not Search.is_call(op) then Phase.User else self.after_look(w, i, op)
+            Copy =>
+                if p.leaf.frame == 0 or not p.leaf.write
+                    self.fail(Verdict.KernelFault)
+                self.store_to(w, p.leaf.frame)
+                self.finish_op(w, i)
+            Woken =>
+                if p.on_boot
+                    w.boot = Boot.Call
+                w.procs[i].phase = if Search.is_call(op) then Phase.Walk else Phase.User
+            Refused => self.finish_op(w, i)
+            Piped =>
+                w.boot = Boot.Call
+                w.procs[i].store = true
+                w.procs[i].phase = if self.is_broken(Mutation.NoSecondLook) then Phase.Copy else Phase.Walk
+                w.procs[i].asked = true
+            UnmapFlush =>
+                w.procs[i].tlb = NO_LEAF
+                w.procs[i].phase = Phase.UnmapCount
+                if self.is_broken(Mutation.DropBeforeFlush)
+                    self.finish_op(w, i)
+            UnmapCount =>
+                w.entry.drop_leaf()
+                self.finish_op(w, i)
+            Waiting | Gone => pass
+
+    # After a call's leaf is there: the copy, but a 'p' call parks first,
+    # once (`asked` says it has).
+    fn after_look(self: @&Search, w: @&World, i: i64, op: u8) -> Phase
+        if op == 'p' and not w.procs[i].asked
+            w.boot = Boot.Free
+            return Phase.Piped
+        Phase.Copy
+
+    fn user_step(self: @&Search, w: @&World, i: i64, op: u8)
+        match op
+            'l' => self.touch(w, i, false)
+            's' => self.touch(w, i, true)
+            'k' =>
+                w.procs[i].store = true
+                w.procs[i].phase = Phase.Walk
+            'f' | 'p' =>
+                # Its CPU drops the space before the boot CPU has it.
+                w.boot = Boot.Call
+                w.procs[i].on_boot = true
+                w.procs[i].tlb = NO_LEAF
+                w.procs[i].store = true
+                w.procs[i].asked = false
+                w.procs[i].phase = Phase.Walk
+            'u' =>
+                if w.procs[i].leaf.frame == 0
+                    w.procs[i].pc = w.procs[i].pc + 1
+                    return
+                w.procs[i].leaf = NO_LEAF
+                w.procs[i].phase = Phase.UnmapFlush
+                if self.is_broken(Mutation.DropBeforeFlush)
+                    w.entry.drop_leaf()
+            _ =>
+                # Exit: on the boot CPU, its space loaded nowhere.
+                if w.procs[i].leaf.frame != 0
+                    w.entry.drop_leaf()
+                w.procs[i].leaf = NO_LEAF
+                w.procs[i].tlb = NO_LEAF
+                w.procs[i].phase = Phase.Gone
+
+    # The program's own load or store: through the TLB, else through the
+    # leaf, which the TLB then holds, else a fault.
+    fn touch(self: @&Search, w: @&World, i: i64, store: bool)
+        let tlb: Leaf = w.procs[i].tlb
+        let leaf: Leaf = w.procs[i].leaf
+        if tlb.frame != 0 and (tlb.write or not store)
+            if store
+                self.store_to(w, tlb.frame)
+            else
+                self.reach(w, tlb.frame)
+            w.procs[i].pc = w.procs[i].pc + 1
+        else if leaf.frame != 0 and (leaf.write or not store)
+            w.procs[i].tlb = leaf
+        else
+            w.procs[i].store = store
+            w.procs[i].phase = Phase.Fault
+
+    # ------------------------------------------------------------------
+    # The boot CPU: Clean, Evict, Revoke
+    # ------------------------------------------------------------------
+
+    fn post_all(self: @&Search, w: @&World, msg: Msg)
+        for i in 0..NPROC
+            if w.procs[i].on_boot
+                self.serve(w, i, msg)
+            else
+                w.procs[i].msg = msg
+
+    fn all_answered(w: @World) -> bool
+        w.procs[0].msg == Msg.Idle and w.procs[1].msg == Msg.Idle
+
+    # The next step of unmapping the page everywhere for `op`, 'e' or 'r'.
+    fn leave_step(self: @&Search, w: @&World, op: u8, at: Step) -> Step
+        match at
+            Start =>
+                if op == 'r'
+                    w.revoked = true
+                    for i in 0..NPROC
+                        if w.procs[i].phase == Phase.Waiting
+                            w.procs[i].phase = Phase.Refused
+                    return if w.entry.begin_revoke() then Step.Post else Step.Done
+                if self.is_broken(Mutation.EvictDirty) and w.entry.is_present()
+                    w.entry.begin_revoke()
+                    return Step.Post
+                if w.entry.begin_evict() then Step.Post else Step.Done
+            Post =>
+                self.post_all(w, Msg.Unmap)
+                Step.Wait
+            _ =>
+                match w.entry.finish_leaving()
+                    Some(frame) => self.free_frame(w, frame)
+                    None => pass
+                if not self.is_broken(Mutation.NoRepost)
+                    for i in 0..NPROC
+                        if w.procs[i].phase == Phase.Waiting
+                            w.procs[i].asked = false
+                Step.Done
+
+    # The frame can be anyone's from here on, so no page table and no TLB may
+    # still name it, whether or not its process would use it.
+    fn free_frame(self: @&Search, w: @&World, frame: u64)
+        let number: u8 = frame_number(frame)
+        for i in 0..NPROC
+            if w.procs[i].leaf.frame == number or w.procs[i].tlb.frame == number
+                self.fail(Verdict.FreedFrame)
+        let n: i64 = number as i64 - 1
+        w.frame_used[n] = false
+        w.frame_val[n] = 0
+
+    fn clean_step(self: @&Search, w: @&World, at: Step) -> Step
+        match at
+            Start =>
+                let writable: bool = w.entry.is_writable()
+                if not w.entry.begin_clean()
+                    return Step.Done
+                if writable then Step.Post else Step.Wait
+            Post =>
+                self.post_all(w, Msg.Protect)
+                Step.Wait
+            Wait =>
+                w.entry.protected()
+                w.boot = Boot.Free
+                Step.ReadBytes
+            ReadBytes =>
+                w.copy = w.frame_val[frame_number(w.entry.frame()) as i64 - 1]
+                Step.Write
+            Write =>
+                w.pool = w.copy
+                if self.is_broken(Mutation.CleanDoneAlways)
+                    w.entry.word = (w.entry.word & ~7) | 1
+                w.entry.clean_done()
+                Step.Done
+            Done => Step.Done
+
+    fn waits(self: @Search, w: @World, op: u8, at: Step) -> bool
+        if at != Step.Wait or Search.all_answered(w)
+            return false
+        if op == 'c' then not self.is_broken(Mutation.NoCleanWait) else not self.is_broken(Mutation.NoEvictWait)
+
+    fn pager_ready(self: @Search, w: @World) -> bool
+        let op: u8 = op_of(self.c.pager, w.pager_pc)
+        if op == NONE
+            return false
+        if w.pager_step == Step.Start
+            return w.boot == Boot.Free
+        not self.waits(w, op, w.pager_step)
+
+    fn pager_step(self: @&Search, w: @&World)
+        let op: u8 = op_of(self.c.pager, w.pager_pc)
+        if w.pager_step == Step.Start
+            w.boot = Boot.Pager
+        w.pager_step = if op == 'c' then self.clean_step(w, w.pager_step) else self.leave_step(w, op, w.pager_step)
+        if w.pager_step == Step.Done
+            if w.boot == Boot.Pager
+                w.boot = Boot.Free
+            w.pager_step = Step.Start
+            w.pager_pc = w.pager_pc + 1
+
+    fn evict_ready(self: @Search, w: @World) -> bool
+        if w.evict_step == Step.Start
+            return w.evicts > 0 and w.boot == Boot.Free and w.entry.state() == PageState.Clean
+        not self.waits(w, 'e', w.evict_step)
+
+    fn evict_step(self: @&Search, w: @&World)
+        if w.evict_step == Step.Start
+            w.boot = Boot.Kernel
+            w.evicts = w.evicts - 1
+        w.evict_step = self.leave_step(w, 'e', w.evict_step)
+        if w.evict_step == Step.Done
+            w.boot = Boot.Free
+            w.evict_step = Step.Start
+
+    # ------------------------------------------------------------------
+    # The pager answers a fault. It has more than one thread: an answer comes
+    # at any point of its script.
+    # ------------------------------------------------------------------
+
+    fn answer_ready(self: @Search, w: @World, i: i64) -> bool
+        w.procs[i].phase == Phase.Waiting and not w.procs[i].asked
+
+    fn answer(self: @&Search, w: @&World, i: i64)
+        w.procs[i].asked = true
+        if w.entry.is_present()
+            if w.procs[i].store and self.c.full
+                w.procs[i].phase = Phase.Refused
+                return
+            if w.procs[i].store
+                w.entry.reserve(true)
+            self.wake_all(w)
+            return
+        var n: i64 = 0
+        while n < NFRAME and w.frame_used[n]
+            n += 1
+        if n == NFRAME
+            self.fail(Verdict.FreedFrame)
+            return
+        w.frame_val[n] = w.pool
+        if w.entry.supply(frame_addr(n as u8 + 1), false)
+            w.frame_used[n] = true
+            self.wake_all(w)
+
+    fn wake_all(self: @&Search, w: @&World)
+        for i in 0..NPROC
+            if w.procs[i].phase == Phase.Waiting
+                w.procs[i].phase = Phase.Woken
+
+    # ------------------------------------------------------------------
+    # The search
+    # ------------------------------------------------------------------
+
+    fn explore(self: @&Search, w: @World)
+        if self.verdict != Verdict.Holds or not self.visit(w)
+            return
+        self.check(w)
+        var moved: bool = false
+        for i in 0..NPROC
+            if self.proc_ready(w, i)
+                var next: World = *w
+                self.proc_step(@&next, i)
+                self.explore(@next)
+                moved = true
+            if w.procs[i].msg != Msg.Idle and self.at_safe_point(@w.procs[i])
+                var next: World = *w
+                self.serve(@&next, i, w.procs[i].msg)
+                next.procs[i].msg = Msg.Idle
+                self.explore(@next)
+                moved = true
+            if self.answer_ready(w, i)
+                var next: World = *w
+                self.answer(@&next, i)
+                self.explore(@next)
+                moved = true
+        if self.pager_ready(w)
+            var next: World = *w
+            self.pager_step(@&next)
+            self.explore(@next)
+            moved = true
+        if self.evict_ready(w)
+            var next: World = *w
+            self.evict_step(@&next)
+            self.explore(@next)
+            moved = true
+        if w.takes > 0 and w.entry.state() == PageState.Clean and w.entry.leaves() == 0
+            var next: World = *w
+            next.takes = next.takes - 1
+            match next.entry.take_unmapped()
+                Some(frame) => self.free_frame(@&next, frame)
+                None => pass
+            self.explore(@next)
+            moved = true
+        if not moved
+            self.check_final(w)
+
+fn run(c: Case) -> Verdict
+    var s = Search { c: c, seen: vec_zeroed<u64>(SEEN_SLOTS), states: 0, verdict: Verdict.Holds }
+    let start: World = world_new(@s.c)
+    s.explore(@start)
+    s.verdict
+
+fn plain(a: StrView, b: StrView, pager: StrView) -> Case
+    Case { a: a, b: b, pager: pager, evicts: 1, takes: 1, full: false, broken: Mutation.Clean, seeking: Verdict.Holds }
+
+# Whether `c` with one rule left out can reach the failure `v`.
+fn reaches(c: Case, broken: Mutation, v: Verdict) -> bool
+    var out: Case = c
+    out.broken = broken
+    out.seeking = v
+    run(out) == v
+
+# ============================================================================
+# The rules hold
+# ============================================================================
+
+[[test]]
+fn test_two_writers_lose_no_store_to_writebacks() -> i32
+    assert run(plain("sss", "ss", "cc")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_loads_and_stores_survive_evictions() -> i32
+    assert run(plain("sls", "ls", "cec")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_local_call_copies_through_a_leaf_that_allows_it() -> i32
+    assert run(plain("kk", "sl", "cec")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_forwarded_call_copies_through_a_leaf_that_allows_it() -> i32
+    assert run(plain("ff", "ks", "cec")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_call_that_parks_looks_again() -> i32
+    assert run(plain("pp", "s", "cec")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_munmap_and_exit_leave_the_page_whole() -> i32
+    assert run(plain("susu", "slx", "cce")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_revoke_ends_every_access_and_wait() -> i32
+    assert run(plain("ssl", "fl", "cr")) == Verdict.Holds
+    assert run(plain("ps", "kx", "er")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_full_pool_refuses_a_store_and_nothing_else() -> i32
+    var c: Case = plain("sls", "kl", "ce")
+    c.full = true
+    assert run(c) == Verdict.Holds
+    0
+
+# ============================================================================
+# Each rule is needed
+# ============================================================================
+
+[[test]]
+fn test_clean_that_does_not_wait_loses_a_store() -> i32
+    assert reaches(plain("ss", "s", "cc"), Mutation.NoCleanWait, Verdict.LostStore)
+    0
+
+[[test]]
+fn test_evict_that_does_not_wait_frees_a_mapped_frame() -> i32
+    assert reaches(plain("ll", "l", "e"), Mutation.NoEvictWait, Verdict.FreedFrame)
+    0
+
+[[test]]
+fn test_munmap_that_uncounts_first_frees_a_mapped_frame() -> i32
+    assert reaches(plain("lul", "l", ""), Mutation.DropBeforeFlush, Verdict.FreedFrame)
+    0
+
+[[test]]
+fn test_a_message_served_before_the_leaf_is_written_leaves_it_stale() -> i32
+    assert reaches(plain("ll", "l", "e"), Mutation.ServeInKernel, Verdict.FreedFrame)
+    0
+
+[[test]]
+fn test_a_parked_call_that_does_not_look_again_faults_in_the_kernel() -> i32
+    assert reaches(plain("p", "s", "c"), Mutation.NoSecondLook, Verdict.KernelFault)
+    0
+
+[[test]]
+fn test_a_fault_on_a_leaving_page_must_be_asked_again() -> i32
+    assert reaches(plain("ll", "l", "e"), Mutation.NoRepost, Verdict.Stuck)
+    0
+
+[[test]]
+fn test_evicting_a_dirty_page_loses_its_store() -> i32
+    assert reaches(plain("s", "l", "e"), Mutation.EvictDirty, Verdict.LostStore)
+    0
+
+[[test]]
+fn test_clean_done_on_a_page_stored_to_since_loses_the_store() -> i32
+    assert reaches(plain("ss", "s", "c"), Mutation.CleanDoneAlways, Verdict.LostStore)
+    0
+
+[[test]]
+fn test_a_leaf_changed_without_a_flush_loses_a_store() -> i32
+    assert reaches(plain("ss", "s", "c"), Mutation.NoTlbFlush, Verdict.LostStore)
+    0
+
+[[test]]
+fn test_a_store_that_marks_nothing_is_lost() -> i32
+    assert reaches(plain("s", "l", ""), Mutation.StoreUnmarked, Verdict.LostStore)
+    0
