@@ -142,6 +142,7 @@ SOURCES = \
 	no_effect \
 	discarded_array \
 	if_arm_value \
+	arm_slot \
 	sema_index_store \
 	index_refuse \
 	interp_check \

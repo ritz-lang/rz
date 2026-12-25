@@ -213,7 +213,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | Module | Responsibility |
 |---|---|
 | `sema` | The `Sema` context: typed scope, name lookup, error reporting. |
-| `check_state` | What the checks keep while they walk, one struct per check, each a field of `Sema` (`own`, `loans`, `rv`, `calls`, `floats`, `arms`, ...), and `SemaProbe`. Data only, so `sema` can hold the fields and each check its rules. |
+| `check_state` | What the checks keep while they walk, one struct per check, each a field of `Sema` (`own`, `loans`, `rv`, `calls`, `floats`, `arms`, ...), and `SemaProbe`. Data only (but for `ArmWalk.land`, which files an arm's slot), so `sema` can hold the fields and each check its rules. |
 | `sema_type` | Types an expression from the AST and Sema's scope alone, including what `x[i]` holds (the through-index views' type facts, in `emitter_types` since #1818: a Vec, Span, String or `*[N]T` element, an `[N]*T` element's pointee). |
 | `sema_walk` | Walks the module and calls each Sema check. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
@@ -233,6 +233,12 @@ where it runs: `make arch-report` says which checks are on Sema and which
 still run mid-lowering on `EmitterState`; the emitter-side ones are all
 moved (#1816), and `tools/test_ritz1_emitter_check_freeze.py` holds the grep
 empty. A note that belongs to a move goes on that check's own entry.
+
+- `arm_slot` — the value of an `if` / `match` fits the slot the whole lands
+  in: a store, a declaration, a return, an argument or a struct-literal field.
+  The slot goes down into the arms. Once they are known to agree, each is
+  judged by the slot's own checks in the arm's scope; one refusal speaks for
+  all of them.
 
 - `array_compare` — a whole array is no `==` / `<` operand.
 

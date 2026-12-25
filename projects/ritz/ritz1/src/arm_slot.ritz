@@ -1,0 +1,93 @@
+# arm_slot: the value of an `if` or a `match`, judged against its slot.
+#
+# An arm's value can name what only the arm binds, so the slot goes down into
+# the arms (ArmWalk.land), which are held as they are walked.  Arms that don't
+# agree with each other are refused as that, so each is judged once all are
+# known, its bindings back in scope, by the same rules as a value written in
+# the slot itself.  It is reported where the whole `if` / `match` would be.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import ast
+import sema
+import check_state { ArmSlot, ArgSlot, FieldSlot }
+import call_check { cc_argument }
+import let_check   # let_check_another_struct*, return_check_another_struct
+import enum_as_int { enum_as_int_slot }
+import slot_kind { slot_kind_decl, slot_kind_assign, slot_kind_return, sk_field }
+import field_slot { field_slot_check }
+
+# An arm's value and the locals only that arm binds.
+struct HeldArm
+    value: *Expr
+    binds: Vec<SemaVar>
+
+# The arms of an `if` / `match` whose value lands in `slot`.
+pub struct ArmJudge
+    slot: ArmSlot
+    errors: i32      # what was refused before the statement they are in
+    held: Vec<HeldArm>
+
+# The judge of the arms of `owner`, an `if` / `match` or null; None when its
+# value lands in no slot.  Taken once: a second walk lands it again.
+pub fn arm_judge_take(sm: @&Sema, owner: *Expr) -> Option<ArmJudge>
+    if owner == null
+        return None
+    let slot: ArmSlot = sm.arms.slots.get(owner as i64)?
+    sm.arms.slots.remove(owner as i64)
+    Some(ArmJudge { slot: slot, errors: sm.arms.errors, held: vec_new<HeldArm>() })
+
+impl ArmJudge
+    # Hold `value`, an arm's about to be walked, whose own locals start at
+    # `mark`.  An `if` / `match` judges its own arms.
+    pub fn hold(self: @&ArmJudge, sm: @&Sema, value: *Expr, mark: i64)
+        if value.kind == ExprKind.If or value.kind == ExprKind.Match
+            sm.arms.land(value, self.slot)
+            return
+        var binds: Vec<SemaVar> = vec_new<SemaVar>()
+        for i in mark..sm.scope.len()
+            binds.push(sm.scope.get(i))
+        self.held.push(HeldArm { value: value, binds: binds })
+
+    # Every arm was walked and their scopes left: refuse the first that misfits,
+    # which speaks for them all, unless the statement was refused already.
+    pub fn settle(self: @ArmJudge, sm: @&Sema)
+        let mark: i64 = sm.scope.len()
+        for arm in @self.held
+            if sm.error_count > self.errors
+                return
+            for bound in @arm.binds
+                sm.scope.push(bound)
+            arm_slot_judge(sm, self.slot, arm.value)
+            sm.scope.truncate(mark)
+
+# `value`, an arm's, in `slot`.
+fn arm_slot_judge(sm: @&Sema, slot: ArmSlot, value: *Expr)
+    match slot
+        Store(st) =>
+            var held: Stmt = *st
+            held.assign_value = value
+            let_check_another_struct_store(sm, @held)
+            enum_as_int_slot(sm, @held)
+            slot_kind_assign(sm, @held)
+        Decl(st) =>
+            var held: Stmt = *st
+            held.var_init = value
+            let_check_another_struct(sm, @held)
+            enum_as_int_slot(sm, @held)
+            slot_kind_decl(sm, @held)
+        Return(st) =>
+            var held: Stmt = *st
+            held.return_value = value
+            return_check_another_struct(sm, value, st.span.line, st.span.col)
+            slot_kind_return(sm, @held)
+        Argument(arg) =>
+            var held: Expr = *value
+            held.span = arg.at
+            let_check_another_struct_arg(sm, arg.param, @held)
+            cc_argument(sm, @held, @arg)
+        Field(place) =>
+            var held: Expr = *value
+            held.span = place.at
+            field_slot_check(sm, place.owner, place.field, @held)
+            sk_field(sm, place.owner, place.field, @held)

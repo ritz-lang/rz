@@ -587,6 +587,7 @@ fn lit_into_local(sm: @&Sema, e: *Expr, name_sv: StrView)
         # The integer type its declaration wrote, else its kind.
         if v.narrow != TypeKind.Void
             literal_slot(sm, e, v.narrow, TypeKind.Void)
+            literal_carrier(sm, e, v.narrow, strview_empty())
         else
             literal_slot(sm, e, v.kind, v.pointee)
             literal_carrier(sm, e, v.kind, v.type_name)
@@ -595,6 +596,7 @@ fn lit_into_local(sm: @&Sema, e: *Expr, name_sv: StrView)
     let g: *GlobalVarDef = sbk_global(sm, name_sv)
     if g != null
         literal_slot(sm, e, g.var_type, g.pointee_type)
+        literal_carrier(sm, e, g.var_type, g.type_name)
 
 # `name[i] = e`: the element's slot (sema_type.ritz).
 fn lit_into_element(sm: @&Sema, e: *Expr, name_sv: StrView)
@@ -650,7 +652,9 @@ fn lit_deref_slot(sm: @&Sema, p: *Expr) -> TypeKind
 # `target = value`, in each spelling the parser has for one.
 pub fn literal_stmt(sm: @&Sema, stmt: *Stmt)
     match store_slot(sm, stmt)
-        Some(slot) => literal_view(sm, stmt.assign_value, slot.kind, slot.name)
+        Some(slot) =>
+            literal_view(sm, stmt.assign_value, slot.kind, slot.name)
+            literal_carrier(sm, stmt.assign_value, slot.kind, slot.name)
         None => pass
     match stmt.kind
         StmtKind.Assign =>
@@ -949,10 +953,34 @@ fn lit_carrier_tag(e: *Expr) -> Option<i32>
         return Some(1)
     None
 
+# True when a slot of kind `t` named `name` holds no enum: a scalar, a raw
+# pointer, or a struct Sema knows (a reference's name is its referent's).
+fn lit_slot_holds_no_enum(sm: @&Sema, t: TypeKind, name_sv: StrView) -> bool
+    if t == TypeKind.Ptr or t == TypeKind.PtrPtr
+        return true
+    if t != TypeKind.Struct and t != TypeKind.Ref and t != TypeKind.MutRef
+        return primitive_name_len(t) > 0
+    if is_tagged_enum_type(name_sv) or enum_find(sm.pctx, name_sv).is_some()
+        return false
+    sema_find_struct(sm, name_sv) != null
+
+# True for a bare `Some(v)`, `None`, `Ok(v)` or `Err(v)` no user enum declares.
+fn lit_builds_carrier(sm: @&Sema, e: *Expr) -> bool
+    let name: StrView = match e.kind
+        ExprKind.Call => e.func_name
+        ExprKind.Ident => e.ident
+        _ => return false
+    if not is_variant_carrier(name) and not is_variant_null(name)
+        return false
+    match enum_of_variant_unique(sm.pctx, name)
+        Unowned => true
+        _ => false
+
 # `e` lands in a slot of kind `t` named `name`: a `Some([..])` / `Ok([..])` /
-# `Err([..])` there carries the Option / Result the slot names.
+# `Err([..])` there carries the Option / Result the slot names, and one in a
+# slot that can hold no enum is refused, in the words of ritz0's NO_ENUM_CONTEXT.
 pub fn literal_carrier(sm: @&Sema, e: *Expr, t: TypeKind, name_sv: StrView)
-    if e == null or t != TypeKind.Struct or name_sv.is_empty()
+    if e == null
         return
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
         var arm: *MatchArm = e.args as *MatchArm
@@ -961,7 +989,11 @@ pub fn literal_carrier(sm: @&Sema, e: *Expr, t: TypeKind, name_sv: StrView)
                 literal_carrier(sm, arm.body, t, name_sv)
             arm = arm.next
         return
-    if e.kind != ExprKind.Call or e.args == null or e.args.next != null
+    if lit_slot_holds_no_enum(sm, t, name_sv) and lit_builds_carrier(sm, e)
+        if lit_report(sm, e)
+            eprints("variant constructor has no enum context: the parameter or slot it goes into is not an Option/Result\n")
+        return
+    if t != TypeKind.Struct or name_sv.is_empty() or e.kind != ExprKind.Call or e.args == null or e.args.next != null
         return
     match lit_carrier_tag(e)
         Some(tag) =>
