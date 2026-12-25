@@ -136,9 +136,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
 
         # Each expression's type comes from the typing pass's table.
         # An instance's body is a copy: `_origin` maps each node
-        # _specialize_expr built to the template node it copies (a leaf is
-        # shared, not copied), and `_instance_subst` is the instance's
-        # substitution while _scan_for_new_instantiations walks it.
+        # _specialize_expr built to the template node it copies, and
+        # `_instance_subst` is the instance's substitution while
+        # _scan_for_new_instantiations walks it.
         self._typed: Optional[Typed] = None
         self._origin: Dict[int, Tuple[rast.Expr, rast.Expr]] = {}
         self._instance_subst: Optional['TypeSubstitution'] = None
@@ -1401,18 +1401,22 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
 
     def _specialize_expr(self, expr: rast.Expr, subst: TypeSubstitution) -> rast.Expr:
         """Specialize an expression by substituting types and rewriting names;
-        a copy remembers the template node it copies (_type_of)."""
+        a copy remembers the template node it copies (_type_of).
+
+        Every node is copied, a leaf too: the move checker writes each
+        instance's ownership marks on its nodes, and on a shared leaf the last
+        instance's would replace the rest's."""
+        if expr is None:
+            return None
         new = self._specialize_expr_node(expr, subst)
-        if new is not expr and new is not None:
-            entry = self._origin.get(id(expr))
-            origin = entry[1] if entry is not None and entry[0] is expr else expr
-            self._origin[id(new)] = (new, origin)
+        if new is expr:
+            new = copy.copy(expr)
+        entry = self._origin.get(id(expr))
+        origin = entry[1] if entry is not None and entry[0] is expr else expr
+        self._origin[id(new)] = (new, origin)
         return new
 
     def _specialize_expr_node(self, expr: rast.Expr, subst: TypeSubstitution) -> rast.Expr:
-        if expr is None:
-            return None
-
         if isinstance(expr, rast.Call):
             new_func = self._specialize_expr(expr.func, subst)
             new_args = [self._specialize_expr(arg, subst) for arg in expr.args]
@@ -1544,7 +1548,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # Every other kind (Match, Grouped, TupleLit, ...): walk
             # its fields generically.  Returning it unchanged left sizeof(T),
             # casts and generic calls nested inside on the template's T.
-            # Leaves (literals, identifiers) come back as-is.
+            # Leaves (literals, identifiers) come back as-is, for
+            # _specialize_expr to copy.
             return map_child_nodes(expr,
                                    lambda e: self._specialize_expr(e, subst),
                                    lambda s: self._specialize_stmt(s, subst),
