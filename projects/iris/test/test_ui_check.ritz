@@ -1,0 +1,555 @@
+# iris.ui.check: one small view for each finding, and its fixed twin.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { round }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris.core.color { Color, contrast_ratio }
+import iris.core.geom { LayoutAxis, Length, Rect, Size }
+import iris.core.page { Look, TextPage }
+import iris.core.raster { GlyphMask, GlyphSource }
+import iris.core.style { Align, Justify }
+import iris.core.theme { Space, Surface, Theme, Tone, TypeRole }
+import iris.ui.check { Behind, Contrast, Finding, check }
+import iris.ui.node {
+    Node, Role, Truncate, button, canvas, column, icon, row, scroll, spacer, stack, text,
+    text_field, text_page
+}
+import iris.ui.testui { BlockGlyphs, TestUi }
+import iris.ui.ui { Ui }
+import test.support.keypad { Keypad, Msg, keypad }
+
+const W: f32 = 200.0
+const H: f32 = 100.0
+# Body text in the block face: 14 logical px, 7 to a character.
+const ADVANCE: f32 = 7.0
+
+fn screen() -> Size
+    Size { width: W, height: H }
+
+fn typed(text: String) -> Msg
+    Msg.Equals
+
+fn on_theme(view: Node<Msg>, theme: Theme) -> Vec<Finding>
+    var ui: Ui<Msg, BlockGlyphs> = Ui.new(BlockGlyphs.new(), theme, screen(), 1.0)
+    ui.show(view)
+    check(@&ui)
+
+fn findings(view: Node<Msg>) -> Vec<Finding>
+    on_theme(view, Theme.default())
+
+# Fails the calling test unless `view` has no finding.
+[[test_helper]]
+fn passes(view: Node<Msg>)
+    let found: Vec<Finding> = findings(view)
+    assert found.len() == 0, "nothing to report"
+
+# Fails the calling test unless `found` is one finding, about the node
+# described as `node`, that says `what`.
+[[test_helper]]
+fn is_only(found: @Vec<Finding>, node: StrView, what: StrView)
+    assert found.len() == 1, "one finding"
+    let subject: String = found[0].subject().describe()
+    assert subject.as_view().eq(node), "the node"
+    var want: String = String.from(node)
+    format_into(@&want, ": {what}")
+    let line: String = found[0].describe()
+    assert line.as_view().eq(want.as_view()), "what it says"
+
+# The contrast of the only finding. Fails the calling test when that is
+# anything else.
+[[test_helper]]
+fn low_contrast(found: @Vec<Finding>) -> Contrast
+    assert found.len() == 1, "one finding"
+    match @found[0]
+        LowContrast(_, contrast) => contrast
+        CutText | Overflow | Overlap | Unchecked | Unnamed =>
+            assert false, "a contrast finding"
+            Contrast { ratio: 0.0, needed: 0.0 }
+
+# `n` to the nearest tenth, in tenths.
+fn tenths(n: f64) -> i64
+    round(n * 10.0) as i64
+
+# ---- cut text ----------------------------------------------------------------
+
+fn narrow(room: f32) -> Node<Msg>
+    column().surface(Surface.Plain).align(Align.Start)
+        text("four").width(Length.Px(room))
+
+[[test]]
+fn test_check_reports_text_wider_than_its_box() -> i32
+    is_only(@findings(narrow(3.0 * ADVANCE)), "text \"four\" [0 0 21 17.5]",
+        "cut text, its ink [0 0 28 14] leaves its box [0 0 21 17]")
+    0
+
+[[test]]
+fn test_check_passes_text_that_fills_its_box() -> i32
+    passes(narrow(4.0 * ADVANCE))
+    0
+
+fn truncated() -> Node<Msg>
+    column().surface(Surface.Plain).align(Align.Start)
+        text("four").width(Length.Px(3.0 * ADVANCE)).truncate(Truncate.End)
+
+[[test]]
+fn test_check_passes_text_that_truncates() -> i32
+    passes(truncated())
+    0
+
+# A face whose glyphs draw one column past where they move the pen, and
+# whose masks carry an empty column on each side.
+struct WideGlyphs
+    overhang: i64
+
+impl GlyphSource for WideGlyphs
+    fn ascent(self: @&WideGlyphs, size_px: i64) -> i64
+        size_px
+
+    fn glyph(self: @&WideGlyphs, codepoint: u32, size_px: i64) -> Option<GlyphMask>
+        let inked: i64 = size_px / 2 + self.overhang
+        let width: i64 = inked + 2
+        var coverage: Vec<u8> = vec_new<u8>()
+        for _row in 0..size_px
+            coverage.push(0)
+            for _col in 0..inked
+                coverage.push(255)
+            coverage.push(0)
+        Some(GlyphMask {
+            coverage: coverage, width: width, height: size_px, left: -1, top: size_px,
+            advance: (size_px / 2) as f32
+        })
+
+fn two_letters() -> Node<Msg>
+    column().surface(Surface.Plain).align(Align.Start)
+        text("ab")
+
+fn in_wide_glyphs(overhang: i64) -> Vec<Finding>
+    let glyphs: WideGlyphs = WideGlyphs { overhang: overhang }
+    var ui: Ui<Msg, WideGlyphs> = Ui.new(glyphs, Theme.default(), screen(), 1.0)
+    ui.show(two_letters())
+    check(@&ui)
+
+[[test]]
+fn test_check_measures_ink_and_not_the_advance() -> i32
+    let found: Vec<Finding> = in_wide_glyphs(1)
+    assert found.len() == 1, "the last column is lost though the advances fit"
+    match @found[0]
+        CutText(_, cut) =>
+            assert cut.ink.width == 15.0, "two advances and the overhang"
+            assert cut.box.width == 14.0, "two advances"
+        Overflow | Overlap | LowContrast | Unchecked | Unnamed =>
+            assert false, "cut text"
+    0
+
+[[test]]
+fn test_check_ignores_a_masks_empty_columns() -> i32
+    let found: Vec<Finding> = in_wide_glyphs(0)
+    assert found.len() == 0, "the mask leaves the box, its ink does not"
+    0
+
+fn hinted_field() -> Node<Msg>
+    column().surface(Surface.Plain).align(Align.Start)
+        text_field("", typed)
+            .label("Find").placeholder("four").placeholder_tone(Tone.Normal)
+            .width(Length.Px(3.0 * ADVANCE + 8.0))
+
+[[test]]
+fn test_check_reports_a_placeholder_wider_than_its_field() -> i32
+    # A field pads its text by 4 on each side.
+    let found: Vec<Finding> = findings(hinted_field())
+    assert found.len() == 1, "one finding"
+    match @found[0]
+        CutText(at, _) =>
+            assert at.role == Role.TextField, "the field's"
+        Overflow | Overlap | LowContrast | Unchecked | Unnamed =>
+            assert false, "cut text"
+    0
+
+# ---- overflow ----------------------------------------------------------------
+
+fn boxed(child: f32) -> Node<Msg>
+    column().surface(Surface.Plain).align(Align.Start)
+        row().label("outer").pad(Space.S).width(Length.Px(50.0)).height(Length.Px(30.0))
+            row().label("inner").width(Length.Px(20.0)).height(Length.Px(child))
+
+[[test]]
+fn test_check_reports_a_child_past_its_parents_content_box() -> i32
+    is_only(@findings(boxed(24.0)), "group \"inner\" [4 4 20 24]",
+        "overflow, it leaves its parent's content box [4 4 42 22]")
+    0
+
+[[test]]
+fn test_check_passes_a_child_that_fills_the_content_box() -> i32
+    passes(boxed(22.0))
+    0
+
+fn too_tall() -> Node<Msg>
+    row().surface(Surface.Plain).align(Align.End)
+        row().label("tall").width(Length.Px(20.0)).height(Length.Px(H + 5.0))
+
+[[test]]
+fn test_check_reports_a_child_before_its_parents_start() -> i32
+    let found: Vec<Finding> = findings(too_tall())
+    is_only(@found, "group \"tall\" [0 -5 20 105]",
+        "overflow, it leaves its parent's content box [0 0 200 100]")
+    0
+
+fn scrolled(content: Node<Msg>) -> Node<Msg>
+    column().surface(Surface.Plain)
+        scroll().label("list").grow(1.0)
+            content
+
+[[test]]
+fn test_check_passes_content_longer_than_its_scroll() -> i32
+    passes(scrolled(spacer(0.0).label("long").height(Length.Px(3.0 * H))))
+    0
+
+[[test]]
+fn test_check_reports_content_that_leaves_a_scroll_sideways() -> i32
+    let found: Vec<Finding> = findings(scrolled(
+        spacer(0.0).label("wide").width(Length.Px(W + 10.0)).height(Length.Px(3.0 * H))))
+    is_only(@found, "group \"wide\" [0 0 210 300]",
+        "overflow, it leaves its parent's content box [0 0 200 100]")
+    0
+
+# Two boxes in a row whose gap is `gap` logical pixels.
+fn pair() -> Node<Msg>
+    row().surface(Surface.Plain).gap(Space.S)
+        spacer(0.0).label("left").width(Length.Px(20.0))
+        spacer(0.0).label("right").width(Length.Px(20.0))
+
+[[test]]
+fn test_check_reports_siblings_that_overlap() -> i32
+    let found: Vec<Finding> = on_theme(pair(), Theme.default().with_space(Space.S, -6.0))
+    is_only(@found, "group \"right\" [14 0 20 100]",
+        "overlaps group \"left\" [0 0 20 100]")
+    0
+
+[[test]]
+fn test_check_passes_siblings_that_touch() -> i32
+    let found: Vec<Finding> = on_theme(pair(), Theme.default().with_space(Space.S, 0.0))
+    assert found.len() == 0, "they share an edge"
+    0
+
+fn layered() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        spacer(0.0).label("below")
+        spacer(0.0).label("above")
+
+[[test]]
+fn test_check_passes_a_stacks_children_over_each_other() -> i32
+    passes(layered())
+    0
+
+# ---- contrast ----------------------------------------------------------------
+
+[[test]]
+fn test_contrast_ratio_runs_from_1_to_21() -> i32
+    let black: Color = Color.hex(0x000000)
+    let white: Color = Color.hex(0xFFFFFF)
+    assert tenths(contrast_ratio(@black, @white)) == 210, "WCAG's maximum"
+    assert tenths(contrast_ratio(@white, @black)) == 210, "either way round"
+    assert tenths(contrast_ratio(@white, @white)) == 10, "its minimum"
+    0
+
+[[test]]
+fn test_contrast_ratio_matches_published_greys() -> i32
+    # The lightest grey on white that passes 4.5, and the first that fails.
+    let white: Color = Color.hex(0xFFFFFF)
+    assert contrast_ratio(@Color.hex(0x767676), @white) >= 4.5, "0x767676 is 4.54"
+    assert contrast_ratio(@Color.hex(0x777777), @white) < 4.5, "0x777777 is 4.48"
+    0
+
+[[test]]
+fn test_color_over_composites_a_translucent_colour() -> i32
+    let half: Color = Color.rgba(0xFF, 0xFF, 0xFF, 0x80)
+    let grey: Color = half.over(@Color.hex(0x000000))
+    assert grey.eq(@Color.hex(0x808080)), "half white on black"
+    assert Color.hex(0x123456).over(@grey).eq(@Color.hex(0x123456)), "an opaque one hides it"
+    0
+
+# `ink` in normal text on black.
+fn on_black(ink: u32) -> Theme
+    let dark: Theme = Theme.default().with_surface(Surface.Plain, Color.hex(0x000000))
+    dark.with_tone(Tone.Normal, Color.hex(ink))
+
+fn words() -> Node<Msg>
+    column().surface(Surface.Plain)
+        text("words")
+
+[[test]]
+fn test_check_reports_low_contrast_and_what_it_needs() -> i32
+    let found: Vec<Finding> = on_theme(words(), on_black(0x5A5A5A))
+    let c: Contrast = low_contrast(@found)
+    assert c.needed == 4.5, "small text"
+    assert tenths(c.ratio) == 30, "0x5A5A5A on black"
+    is_only(@found, "text \"words\" [0 0 200 17.5]",
+        "low contrast 3, needs 4.5")
+    0
+
+# `ink` on `paper`, as described.
+[[test_helper]]
+fn low_contrast_line(ink: u32, paper: u32) -> String
+    let theme: Theme = on_black(ink).with_surface(Surface.Plain, Color.hex(paper))
+    let found: Vec<Finding> = on_theme(words(), theme)
+    assert found.len() == 1, "one finding"
+    found[0].describe()
+
+[[test]]
+fn test_check_gives_a_ratio_to_the_nearest_tenth() -> i32
+    let line: String = low_contrast_line(0x5A8C5A, 0x1C1C26)
+    assert line.as_view().ends_with("low contrast 4.3, needs 4.5"), "4.29"
+    let short: String = low_contrast_line(0x777777, 0xFFFFFF)
+    assert short.as_view().ends_with("low contrast 4.4, needs 4.5"), "4.48 never reads as enough"
+    0
+
+[[test]]
+fn test_check_passes_text_over_4_5() -> i32
+    let found: Vec<Finding> = on_theme(words(), on_black(0x808080))
+    assert found.len() == 0, "0x808080 on black is 5.3"
+    0
+
+[[test]]
+fn test_check_needs_3_from_24_logical_pixels() -> i32
+    # 0x606060 on black is 3.3: enough at 24, not at 23.
+    let large: Theme = on_black(0x606060).with_type(TypeRole.Body, 24.0)
+    assert on_theme(words(), large).len() == 0, "large text"
+    let small: Theme = on_black(0x606060).with_type(TypeRole.Body, 23.0)
+    let c: Contrast = low_contrast(@on_theme(words(), small))
+    assert c.needed == 4.5, "a pixel less is not"
+    0
+
+[[test]]
+fn test_check_holds_large_text_to_3() -> i32
+    let dim: Theme = on_black(0x505050).with_type(TypeRole.Body, 24.0)
+    let c: Contrast = low_contrast(@on_theme(words(), dim))
+    assert c.needed == 3.0, "large text still needs 3"
+    0
+
+fn one_row_lit() -> Node<Msg>
+    column().surface(Surface.Plain)
+        row().selected(true)
+            text("lit")
+        text("unlit")
+
+[[test]]
+fn test_check_reads_the_nearest_fill() -> i32
+    # Normal ink on the default theme passes; on a fill of its own it can't.
+    let ink: Color = Theme.default().tone(Tone.Normal)
+    let theme: Theme = Theme.default().with_surface(Surface.Selected, ink)
+    let c: Contrast = low_contrast(@on_theme(one_row_lit(), theme))
+    assert tenths(c.ratio) == 10, "ink on itself"
+    0
+
+fn on_an_overlay() -> Node<Msg>
+    column().surface(Surface.Plain)
+        row().surface(Surface.Overlay)
+            text("words")
+
+[[test]]
+fn test_check_composites_translucent_fills() -> i32
+    # White ink on half-white over black is 3.9; on black, 21.
+    let half: Color = Color.rgba(0xFF, 0xFF, 0xFF, 0x80)
+    let theme: Theme = on_black(0xFFFFFF).with_surface(Surface.Overlay, half)
+    let c: Contrast = low_contrast(@on_theme(on_an_overlay(), theme))
+    assert tenths(c.ratio) == 39, "0x808080 under white"
+    0
+
+fn empty_field() -> Node<Msg>
+    column().surface(Surface.Plain)
+        text_field("", typed).label("Find").placeholder("name")
+
+[[test]]
+fn test_check_reads_a_placeholders_own_tone() -> i32
+    let theme: Theme = Theme.default().with_tone(Tone.Muted, Color.hex(0x1C2A36))
+    let c: Contrast = low_contrast(@on_theme(empty_field(), theme))
+    assert tenths(c.ratio) == 10, "muted ink the colour of the field"
+    0
+
+fn page_view(page: TextPage) -> Node<Msg>
+    column().surface(Surface.Plain)
+        text_page(page).label("page").grow(1.0)
+
+[[test]]
+fn test_check_reads_the_worst_run_of_a_page() -> i32
+    var page: TextPage = TextPage.new(1)
+    page.set("fine", 0.0, 14.0, 14.0, Look.plain(), Tone.Strong)
+    page.set("dim", 0.0, 34.0, 14.0, Look.plain(), Tone.Accent)
+    page.set("faint", 0.0, 54.0, 14.0, Look.plain(), Tone.Muted)
+    let dim: Theme = Theme.default().with_tone(Tone.Accent, Color.hex(0x5A5A5A))
+    let theme: Theme = dim.with_tone(Tone.Muted, Color.hex(0x0B1015))
+    let c: Contrast = low_contrast(@on_theme(page_view(page), theme))
+    assert tenths(c.ratio) == 10, "the faint run"
+    0
+
+# What the only finding says is behind its text. Fails the calling test when
+# it is not an unchecked contrast.
+[[test_helper]]
+fn unchecked(found: @Vec<Finding>) -> Behind
+    assert found.len() == 1, "one finding"
+    match @found[0]
+        Unchecked(_, behind) => behind
+        CutText | Overflow | Overlap | LowContrast | Unnamed =>
+            assert false, "a contrast not checked"
+            Behind.Nothing
+
+fn score_over_canvas() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        canvas(1).label("game")
+        text("score")
+
+[[test]]
+fn test_check_says_text_over_a_canvas_is_not_checked() -> i32
+    let found: Vec<Finding> = findings(score_over_canvas())
+    assert unchecked(@found) == Behind.Picture, "the canvas is what it is read on"
+    is_only(@found, "text \"score\" [0 0 200 100]",
+        "contrast not checked, an image or a canvas is behind it")
+    0
+
+fn x_over_icon() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        icon(0).label("mark")
+        text("x")
+
+[[test]]
+fn test_check_says_text_over_an_icon_is_not_checked() -> i32
+    let found: Vec<Finding> = findings(x_over_icon())
+    assert unchecked(@found) == Behind.Picture, "the icon's ink"
+    0
+
+fn score_on_a_card() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        canvas(1).label("game")
+        row().surface(Surface.Raised)
+            text("score")
+
+[[test]]
+fn test_check_reads_text_on_a_fill_over_a_canvas() -> i32
+    passes(score_on_a_card())
+    0
+
+fn canvas_beside() -> Node<Msg>
+    row().surface(Surface.Plain)
+        canvas(1).label("left").width(Length.Px(50.0))
+        text("score")
+
+fn canvas_over() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        text("score")
+        canvas(1).label("over")
+
+[[test]]
+fn test_check_ignores_a_canvas_beside_or_over_the_text() -> i32
+    passes(canvas_beside())
+    passes(canvas_over())
+    0
+
+fn text_over_a_fill() -> Node<Msg>
+    stack().surface(Surface.Plain)
+        spacer(0.0).selected(true)
+        text("lit")
+
+[[test]]
+fn test_check_reads_a_stacks_fill_under_the_text() -> i32
+    let ink: Color = Theme.default().tone(Tone.Normal)
+    let theme: Theme = Theme.default().with_surface(Surface.Selected, ink)
+    let c: Contrast = low_contrast(@on_theme(text_over_a_fill(), theme))
+    assert tenths(c.ratio) == 10, "the layer below is what it is read on"
+    0
+
+# "progress", 56 px wide, over a bar `done` px long.
+fn over_a_bar(done: f32) -> Node<Msg>
+    stack().surface(Surface.Plain)
+        row()
+            spacer(0.0).selected(true).width(Length.Px(done))
+        text("progress")
+
+[[test]]
+fn test_check_says_text_half_on_a_fill_is_not_checked() -> i32
+    let found: Vec<Finding> = findings(over_a_bar(28.0))
+    assert unchecked(@found) == Behind.PartOfAFill, "two backgrounds"
+    passes(over_a_bar(60.0))
+    0
+
+fn unfilled() -> Node<Msg>
+    column()
+        text("words")
+
+[[test]]
+fn test_check_says_text_on_no_fill_is_not_checked() -> i32
+    let found: Vec<Finding> = findings(unfilled())
+    assert unchecked(@found) == Behind.Nothing, "what shows through is the host's"
+    0
+
+fn on_glass() -> Node<Msg>
+    column().surface(Surface.Overlay)
+        text("words")
+
+[[test]]
+fn test_check_says_text_on_only_a_translucent_fill_is_not_checked() -> i32
+    let found: Vec<Finding> = findings(on_glass())
+    assert unchecked(@found) == Behind.Nothing, "the workspace shows through"
+    0
+
+# ---- unnamed -----------------------------------------------------------------
+
+fn controls() -> Node<Msg>
+    row().surface(Surface.Plain).align(Align.Start)
+        button("", Msg.Equals).width(Length.Px(20.0)).height(Length.Px(20.0))
+        button("ok", Msg.Equals)
+        text_field("", typed).width(Length.Px(50.0))
+
+[[test]]
+fn test_check_reports_every_unnamed_control() -> i32
+    let found: Vec<Finding> = findings(controls())
+    assert found.len() == 2, "the button and the field, not the named one"
+    let first: String = found[0].describe()
+    let second: String = found[1].describe()
+    assert first.as_view().eq("button \"\" [0 0 20 20]: unnamed control"), "in tree order"
+    assert second.as_view().starts_with("text field \"\""), "the field too"
+    0
+
+fn named_controls() -> Node<Msg>
+    row().surface(Surface.Plain)
+        button("", Msg.Equals).label("Close")
+        button("", Msg.Equals).unfocusable()
+        spacer(1.0)
+
+[[test]]
+fn test_check_passes_a_labelled_control_and_one_out_of_the_focus_order() -> i32
+    passes(named_controls())
+    0
+
+# ---- TestUi and the placed tree ----------------------------------------------
+
+[[test]]
+fn test_testui_check_reports_its_apps_findings() -> i32
+    var roomy: TestUi<Keypad, Msg> = TestUi.new(keypad())
+    assert roomy.check().len() == 0, "the keypad fits"
+    var tight: TestUi<Keypad, Msg> = TestUi.sized(keypad(), Size { width: 24.0, height: 480.0 })
+    var cut: bool = false
+    let found: Vec<Finding> = tight.check()
+    for each in @found
+        match each
+            CutText => cut = true
+            Overflow | Overlap | LowContrast | Unchecked | Unnamed => pass
+    assert cut, "squeezed, its keys lose their text"
+    0
+
+[[test]]
+fn test_describe_placed_gives_each_nodes_rectangle() -> i32
+    var ui: Ui<Msg, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), screen(), 1.0)
+    ui.show(words())
+    let tree: String = ui.describe_placed()
+    assert tree.as_view().eq("group \"\" [0 0 200 100]\n  text \"words\" [0 0 200 17.5]\n"), "both"
+    let plain: String = ui.describe()
+    assert plain.as_view().eq("group \"\"\n  text \"words\"\n"), "describe is as it was"
+    0
+
+[[test]]
+fn test_size_px_is_the_type_size_at_the_surfaces_scale() -> i32
+    let ui: Ui<Msg, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), screen(), 1.5)
+    assert ui.size_px(TypeRole.Title) == 30, "20 logical pixels"
+    0

@@ -78,6 +78,11 @@ drags and double-clicks with their points the same way:
 them by accessible name: `TestUi.wheel_at("photo", at, 1)`,
 `TestUi.drag("photo", from, to)` and `TestUi.double_click("photo", at)`.
 
+`TestUi.check()` returns what a person would see wrong with the frame: text cut
+by its box, boxes that overflow or overlap, ink too faint to read, controls
+with no name (`docs/DESIGN.md` §14.6). `iris.ui.check.check(@&ui)` does the
+same on any `Ui`, in the face it is drawn with.
+
 ## Building and testing
 
 ```bash
