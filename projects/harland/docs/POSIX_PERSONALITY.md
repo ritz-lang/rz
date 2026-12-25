@@ -344,6 +344,10 @@ Net (group 9): `NetInfo` 224 → `0x901`, `NetAddr` 225 → `0x902`,
 `NetPublishAsync` 236 → `0x905`, `ResolverServe` 237 → `0x906`,
 `ResolverAttach` 238 → `0x907`, `ResolverNarrow` 239 → `0x908`.
 
+Calls added since have only a grouped number: `ServiceServe` `0x305`,
+`ServiceHandover` `0x306`, `ServiceConnect` `0x307` (group 3),
+`ServiceNarrow` `0x408` (group 4).
+
 Shm (group 10): `ShmMap` 227 → `0xA01`, `ShmWait` 229 → `0xA02`,
 `ShmNotify` 230 → `0xA03`, `ShmCreate` 235 → `0xA04`.
 

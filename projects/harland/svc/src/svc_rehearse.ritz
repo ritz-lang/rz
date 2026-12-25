@@ -1,13 +1,9 @@
-# svc_rehearse: what `svc rehearse`, `svc swap`, `svc restart` and `svc stop`
-# ask svcd, the ledger of binaries svcd has rehearsed, and the gate a swap
-# passes
-# (docs/NETD_LIVE_SWAP.md section 4).
+# svc_rehearse: what `svc` asks svcd, the ledger of binaries svcd has
+# rehearsed, and the gate a swap passes (docs/NETD_LIVE_SWAP.md section 4).
 #
-# A request is a TOML file in svcd's requests directory
-# (src/svcd_trial.ritz requests_dir): writing there takes the same authority as
-# writing a manifest, which already chooses what a service runs.
+# A request is the TOML in a message to svcd.admin (src/svc_admin.ritz):
 #
-#     action = "rehearse"         # rehearse | swap | restart | stop
+#     action = "rehearse"         # rehearse | swap | restart | stop | handover
 #     service = "netd"
 #     binary = "/test/netd"       # the candidate; a restart may name none
 #     state = true                # rehearse: dry-run a copy of the live state
@@ -17,13 +13,13 @@
 #
 # A restart stops the service and starts it at once, from `binary` if one
 # is named and its signature holds (src/svc_trust.ritz), else from what it
-# ran.
+# ran. A handover makes the standby server of the service name `service` its
+# active one (ritzlib.service): only svcd holds the right to.
 #
 # A stop ends the service and, first, every running service that requires it
 # (src/svc_order.ritz). It takes no other key.
 #
-# svcd answers each request in <request>.verdict, one line that starts
-# with its outcome word.
+# svcd answers with one line that starts with its outcome word.
 #
 # A binary is known by the SHA-256 of its bytes, so a rebuild at the same
 # path is a new candidate. The ledger lives in svcd's memory: a restarted
@@ -39,9 +35,10 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 
-pub const REQUESTS_SUBDIR: StrView = "requests"
-pub const REQUEST_SUFFIX: StrView = ".toml"
-pub const VERDICT_SUFFIX: StrView = ".verdict"
+# Bytes below the first printable one, and DELETE, control a terminal.
+const FIRST_PRINTABLE: u8 = 0x20
+const DELETE: u8 = 0x7F
+
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
 
@@ -51,11 +48,12 @@ pub enum Action
     Swap(bool)                  # allowed without a passed rehearsal
     Restart                     # now, from the signed binary if one is named
     Stop                        # with every running service that requires it
+    Handover                    # the service name's standby becomes its server
 
 pub struct Request
     action: Action
     service: String
-    binary: Option<String>      # None only for a restart or a stop
+    binary: Option<String>      # None only for a restart, a stop or a handover
     stop_start: bool            # a swap that carries no state: connections drop
     freeze_ms: Option<i64>      # a swap's freeze limit; None for svcd's own
 
@@ -81,7 +79,8 @@ impl RequestError
             Missing(k) => format_into(@&out, "no `{k}`")
             WrongType(k) => format_into(@&out, "`{k}` has the wrong type")
             BadAction(a) =>
-                format_into(@&out, "`{a.as_view()}` is not rehearse, swap, restart or stop")
+                let word: StrView = a.as_view()
+                format_into(@&out, "`{word}` is not rehearse, swap, restart, stop or handover")
             BadName(n) => format_into(@&out, "`{n.as_view()}` is not a service name")
             BadPath(p) =>
                 format_into(@&out, "binary `{p.as_view()}` is not an absolute path without ..")
@@ -107,11 +106,11 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
         Restart => optional_path(@doc)?
         Rehearse(_) => Some(path_of(required_text(@doc, "binary")?)?)
         Swap(_) => Some(path_of(required_text(@doc, "binary")?)?)
-        Stop => None
+        Stop | Handover => None
     let freeze_ms: Option<i64> = match action
         Swap(_) => freeze_limit(@doc)?
         Rehearse(_) => None
-        Restart | Stop => None
+        Restart | Stop | Handover => None
     Ok(Request {
         action: action, service: string_from(service), binary: binary,
         stop_start: flag(@doc, "stop_start")?, freeze_ms: freeze_ms,
@@ -163,10 +162,14 @@ fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
         for key in ["binary", "state", "skip_rehearsal", "stop_start", "freeze_ms"]
             refuse_key(doc, key, "stop")?
         return Ok(Action.Stop)
+    if word.eq("handover")
+        for key in ["binary", "state", "skip_rehearsal", "stop_start", "freeze_ms"]
+            refuse_key(doc, key, "handover")?
+        return Ok(Action.Handover)
     Err(RequestError.BadAction(string_from(word)))
 
 impl Request
-    # The request as the file svcd reads.
+    # The request as the text svcd reads.
     pub fn text(self: @Request) -> String
         var out: String = string_new()
         let service: StrView = self.service.as_view()
@@ -175,6 +178,7 @@ impl Request
             Swap(_) => "swap"
             Restart => "restart"
             Stop => "stop"
+            Handover => "handover"
         format_into(@&out, "action = \"{action}\"\nservice = \"{service}\"\n")
         match self.binary_path()
             Some(binary) => format_into(@&out, "binary = \"{binary}\"\n")
@@ -183,7 +187,7 @@ impl Request
             Rehearse(state) => format_into(@&out, "state = {state}\n")
             Swap(skip) =>
                 format_into(@&out, "skip_rehearsal = {skip}\nstop_start = {self.stop_start}\n")
-            Restart | Stop => pass
+            Restart | Stop | Handover => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -233,10 +237,14 @@ impl Outcome
             Failed => "failed"
             Refused => "refused"
 
-    # The verdict line: the outcome's word, then `detail`.
+    # The verdict line: the outcome's word, then `detail`, which may quote
+    # the request, with each control byte a `?` so that it stays one line.
     pub fn line(self: Outcome, detail: StrView) -> String
         var out: String = string_new()
-        format_into(@&out, "{self.word()}: {detail}\n")
+        format_into(@&out, "{self.word()}: ")
+        for byte in detail
+            out.push(if byte < FIRST_PRINTABLE or byte == DELETE then '?' else byte)
+        out.push('\n')
         out
 
 
@@ -317,7 +325,7 @@ impl SwapRefusal
             RehearsalFailed => "this binary failed its rehearsal"
 
 # The `svc` command line: the request it makes and the services directory
-# whose queue it goes in.
+# of the svcd it goes to.
 pub struct Invocation
     request: Request
     dir: StrView
@@ -337,8 +345,9 @@ impl UsageError
     pub fn describe(self: @UsageError) -> String
         var out: String = string_new()
         match *self
-            NoAction => format_into(@&out, "no action: rehearse, swap, restart or stop")
-            BadAction(a) => format_into(@&out, "`{a}` is not rehearse, swap, restart or stop")
+            NoAction => format_into(@&out, "no action: rehearse, swap, restart, stop or handover")
+            BadAction(a) =>
+                format_into(@&out, "`{a}` is not rehearse, swap, restart, stop or handover")
             NoService => format_into(@&out, "no service named")
             NoBinary => format_into(@&out, "no --binary")
             NoValue(f) => format_into(@&out, "{f} takes a value")
@@ -351,11 +360,12 @@ pub const USAGE_REHEARSE: StrView = "usage: svc rehearse SERVICE --binary PATH [
 pub const USAGE_SWAP: StrView = "       svc swap SERVICE --binary PATH [--skip-rehearsal] [--stop-start] [--freeze-ms MS] [--dir DIR]"
 pub const USAGE_RESTART: StrView = "       svc restart SERVICE [--binary PATH] [--dir DIR]"
 pub const USAGE_STOP: StrView = "       svc stop SERVICE [--dir DIR]"
+pub const USAGE_HANDOVER: StrView = "       svc handover NAME [--dir DIR]"
 
 # False for a flag of `svc` that the action `word` has no use for.
 fn takes_flag(word: StrView, flag: StrView) -> bool
     match flag
-        "--binary" => not word.eq("stop")
+        "--binary" => not word.eq("stop") and not word.eq("handover")
         "--state" => word.eq("rehearse")
         "--skip-rehearsal" => word.eq("swap")
         "--stop-start" => word.eq("swap")
@@ -364,7 +374,7 @@ fn takes_flag(word: StrView, flag: StrView) -> bool
 
 # `svc ACTION SERVICE [--binary PATH] [flags]` as the request it makes. The
 # request's own checks (a service name, an absolute binary path) are
-# svcd's, on the file.
+# svcd's.
 pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Invocation, UsageError>
     if args.len < 2
         return Err(UsageError.NoAction)
@@ -373,7 +383,8 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     let swap: bool = word.eq("swap")
     let restart: bool = word.eq("restart")
     let stop: bool = word.eq("stop")
-    if not rehearse and not swap and not restart and not stop
+    let handover: bool = word.eq("handover")
+    if not (rehearse or swap or restart or stop or handover)
         return Err(UsageError.BadAction(word))
     if args.len < 3 or args[2].starts_with("-")
         return Err(UsageError.NoService)
@@ -427,6 +438,8 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         action = Action.Restart
     else if stop
         action = Action.Stop
+    else if handover
+        action = Action.Handover
     let service: String = string_from(args[2])
     let request = Request {
         action: action, service: service, binary: path, stop_start: stop_start,

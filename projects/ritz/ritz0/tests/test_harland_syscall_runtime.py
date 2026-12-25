@@ -169,6 +169,10 @@ AREAS = {
     # WifiServe, WifiAttach and RadioCheck (0x909-0x90B): the WiFi capability.
     "wifi": ["sys_wifi_serve_handler", "sys_wifi_attach_handler", "sys_radio_check_handler",
              "wifi_serve_for", "wifi_attach_for", "radio_check_for"],
+    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
+    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    "service": ["sys_service_serve_handler", "sys_service_handover_handler",
+                "sys_service_connect_handler", "sys_service_narrow_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -409,8 +413,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # DatasetClone to DatasetReady (0xD01-0xD06, an update of the system);
     # 152 with DeviceNarrow (0x80D, a DEVICE capability on fewer devices);
     # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
-    # TraceAttach and TraceDetach (0xB18, 0xB19).
-    assert len(regs) == 169, regs
+    # TraceAttach and TraceDetach (0xB18, 0xB19); 173 with ServiceServe,
+    # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
+    # the service registry.
+    assert len(regs) == 173, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
