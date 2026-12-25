@@ -732,4 +732,41 @@ out="$(bash "$SP" check "$ritz0sha" "$(spec_q "$ritz0sha" "FULL=[*]")")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "does not cover suite-count unit matrix build-all-ritz1" "check refuses a spec gate for a compiler diff" \
     || bad "check refuses a spec gate for a compiler diff (rc=$rc)"
 
+# 6. check: a car of several commits is planned over all of them, from the
+# nearest commit already on origin/main or a train tail.
+publish() { git update-ref "refs/remotes/origin/$1" "$2"; }
+quote() { echo "smoke $(git rev-parse --short=12 "$1") [$2] EXIT=0"; }
+base="$(git rev-parse HEAD)"; publish main "$base"
+one="$(change projects/ritz/Makefile)"; two="$(change projects/nexus/src/n.ritz)"
+range="$(targets "$base..$two")"
+eq "$range" "smoke suite-count ritz1-bootstrap tools-unit unit parity:nexus" "(setup) the two commits' plan has neither tools-ratchets nor pkg:nexus"
+eq "$(targets "$two^!")" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "(setup) the tip's plan alone has both"
+out="$(bash "$SP" check "$two" "$(quote "$two" "$range")")"; rc=$?
+eq "$rc $out" "0 OK smoke ${two:0:12} [$range]" "check accepts a two-commit car's range smoke"
+tip_q="$(quote "$two" "$(targets "$two^!")")"
+out="$(bash "$SP" check "$two" "$tip_q")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses suite-count tools-unit unit " "check refuses a two-commit car whose smoke ran its tip alone" \
+    || bad "check refuses a two-commit car whose smoke ran its tip alone (rc=$rc)"
+out="$(bash "$SP" check "$two" "$(spec_q "$two" "FULL=[nexus]")")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "does not cover suite-count unit " "a spec gate quote is held to the whole car" \
+    || bad "a spec gate quote is held to the whole car (rc=$rc)"
+out="$(bash "$SP" check "$two" "verified smoke+tools-ratchets+ritz1-bootstrap+pkg:nexus on ${base:0:12}")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses suite-count tools-unit unit" "and so is the verified line" \
+    || bad "and so is the verified line (rc=$rc)"
+# rz names the commits when an earlier one has a REAP of its own.
+out="$(bash "$SP" check "$one..$two" "$tip_q")"; rc=$?
+eq "$rc $out" "0 OK smoke ${two:0:12} [$(targets "$two^!")]" "check <base>..<sha> plans the commits it names"
+out="$(bash "$SP" check "nope..$two" "$tip_q")"; rc=$?
+eq "$rc $out" "1 REFUSED: no such commit nope" "and refuses a base that is no commit"
+# The commits below the car are not the room's to smoke.
+publish "rz-train/${one:0:12}" "$one"
+bash "$SP" check "$two" "$tip_q" >/dev/null; eq "$?" 0 "a car on a train's tail is planned from that tail"
+publish "rz-train/${two:0:12}" "$two"
+bash "$SP" check "$two" "$tip_q" >/dev/null; eq "$?" 0 "a car already on a train is still checked"
+for t in "$one" "$two"; do git update-ref -d "refs/remotes/origin/rz-train/${t:0:12}"; done
+git checkout -q --detach "$base"; change docs/below.md >/dev/null
+git cherry-pick "$one" >/dev/null; publish "rz-train/picked" HEAD
+bash "$SP" check "$two" "$tip_q" >/dev/null; eq "$?" 0 "an earlier commit a train cherry-picked is not the car's"
+git checkout -q main
+
 echo; [[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

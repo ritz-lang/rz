@@ -50,7 +50,8 @@ vouches that the subsystems you changed pass **in full** on that commit.
    bash .claude/skills/rz-iterate/smoke-plan.sh run    # last line: your quote
    ```
    `run` maps the files `HEAD^..HEAD` changed to their test targets (the map
-   is in the script's header) and runs each in full. Its last line is your
+   is in the script's header) and runs each in full (a car of several commits:
+   `run <base>..HEAD`, which is what `rz` checks). Its last line is your
    quote: `smoke <sha12> [<targets>] EXIT=0`. Only `EXIT=0` passes: else
    fix, re-squash, re-run. It refuses a dirty tree; EXIT=99 means HEAD
    moved. Only a few runs work at once on a host (`RZ_SMOKE_SLOTS`, default a

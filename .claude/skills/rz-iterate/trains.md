@@ -63,7 +63,9 @@ gate on the landed SHA**.
    ```
    `OK` boards it; `REFUSED: <why>` goes back to the room (step 7). It
    accepts `smoke <sha12> [<targets>] EXIT=0` whose targets cover
-   `smoke-plan.sh plan <sha>^!`, a full gate quote `gate <log> SHA=<12>
+   the plan of the car's commits (those on neither `main` nor a train; when an
+   earlier one has a REAP of its own, name this REAP's: `check
+   <base>..<full-sha>`), a full gate quote `gate <log> SHA=<12>
    [TIER=train] EXIT=0`, a spec-tier gate quote `gate <log> SHA=<12>
    TIER=spec FULL=[<pkgs>] EXIT=0` only when the spec tier runs every
    planned target (a `pkg:` only if FULL names it), or the terminal
