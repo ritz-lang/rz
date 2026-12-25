@@ -72,6 +72,17 @@
 #     forward. The Lstats run before the Open, so they walk /tmp unindexed:
 #     a lookup there keeps no index from the AP, and nothing used the heap
 #     from the AP (heap_foreign_uses).
+#   [smp-user] pool fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1
+#   of 5, fstat forwarded 1 of 5, close forwarded 0
+#     the stub's MODE_POOL_READ and MODE_POOL_WRITE. The kernel plants
+#     /home/smp-fs in the storage pool. A process on AP K Lstats it four
+#     times and a missing name beside it four times: each path's first
+#     forwards, and the BSP keeps its answer. It opens the file, Reads it
+#     four times and Fstats it four times, none forwarded, and lets a
+#     process on the BSP append to it. Its next Read forwards and returns
+#     the appended bytes, and its next Fstat forwards and has the new size.
+#     Its Close parks. Once it has exited the copy its fd held is freed.
+#   [smp-user] pool fs skipped: no storage pool
 #
 # isolated_core_selftest, its own boot test, runs after it
 # (docs/NETWORK_FASTPATH.md F5, the boot carrying `isolate=K`):
@@ -117,7 +128,14 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
-import fs.kfs { kfs_get, kfs_write, kfs_unlink }
+import fs.kfs {
+    kfs_get, kfs_write, kfs_unlink, kfs_has_storage, kfs_persist_write, kfs_held_bytes,
+    kfs_home_unlock, kfs_homes_lock, kfs_pool_open, kfs_pool_close, kfs_pool_hold,
+    kfs_held_read, kfs_held_free, kfs_pool_kept, kfs_pool_keep, kfs_pool_names
+}
+import fs.held_file { HeldFile }
+import fs.route { Tree }
+import goliath.volume { FileHandle }
 import goliath.namespace { Namespace, namespace_resolve, namespace_store }
 import goliath.blob_id { BlobId }
 import goliath.blob_store { memory_store_refs }
@@ -154,6 +172,8 @@ const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
 const MODE_JITTER: u64 = 5   # isolated core: RSI the TSC deadline to read until
 const MODE_CLOCK: u64 = 6    # RSI 0: two monotonic reads; RSI 1: one realtime read, each reported
 const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, four Reads, a Close, OP_FS_HOLDS
+const MODE_POOL_READ: u64 = 8     # reads /home/smp-fs before and after the writer's append
+const MODE_POOL_WRITE: u64 = 9    # appends to /home/smp-fs once the reader has read it
 
 # A timespec second that still fits a u64 nanosecond count with any fraction.
 const MAX_CLOCK_SEC: u64 = 18446744073
@@ -255,6 +275,13 @@ fn reset()
         clock_second[c] = 0
         clock_n[c] = 0
         c = c + 1
+    reset_roles()
+    atomic_store(@spin_seen, 0)
+    atomic_store(@spin_stop, 0)
+    fs_holds_seen = -1
+
+# The two roles of MODE_WAKE and of the pool test start again.
+fn reset_roles()
     var r: i32 = 0
     while r < 2
         atomic_store(@wake_handle[r], 0)
@@ -263,9 +290,6 @@ fn reset()
         wake_by[r] = 0
         wake_late[r] = false
         r = r + 1
-    atomic_store(@spin_seen, 0)
-    atomic_store(@spin_stop, 0)
-    fs_holds_seen = -1
 
 # SmpUser: forwarded from an AP, so it always runs on the BSP.
 pub fn sys_smp_user_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
@@ -838,7 +862,7 @@ fn fs_forwarded(call: Syscall) -> Option<u64>
     syscall_file(call, "forwarded")
 
 fn spawn_fs(cpu: i32) -> u64
-    match process_spawn_image_ns(stub(), MODE_FS, 0, cpu)
+    match process_spawn_image_ns(stub(), MODE_FS, 0, cpu, CAP_RIGHT_READ)
         Ok(p) => p
         Err(_) => 0
 
@@ -896,6 +920,147 @@ fn fs_local(ap: i32) -> bool
     klog(" lstat forwarded 0, read forwarded 0, close forwarded 0\n")
     true
 
+# The pool file both processes open. The stub reads it four bytes at a time.
+const POOL_FILE: StrView = "/home/smp-fs"
+const POOL_TEXT: StrView = "sixteen bytes..."
+# The name the reader finds missing.
+const POOL_MISSING: StrView = "/home/smp-no"
+
+# The forwarded counts the pool test's calls may move.
+struct PoolForwards
+    lstat: u64
+    read: u64
+    fstat: u64
+    close: u64
+
+fn pool_forwards() -> Option<PoolForwards>
+    Some(PoolForwards {
+        lstat: fs_forwarded(Syscall.Lstat)?, read: fs_forwarded(Syscall.Read)?,
+        fstat: fs_forwarded(Syscall.Fstat)?, close: fs_forwarded(Syscall.Close)?
+    })
+
+# The reader on AP `ap` and the writer on the BSP, run to their exits:
+# whether both saw what they should.
+fn run_pool_pair(ap: i32) -> bool
+    let whole: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    sched_start(proc_current_slot())
+    defer sched_stop()
+    let reader: u64 = match process_spawn_image_ns(stub(), MODE_POOL_READ, 0, ap, CAP_RIGHT_READ)
+        Ok(pid) => pid
+        Err(_) => return false
+    match process_spawn_image_ns(stub(), MODE_POOL_WRITE, 1, PROC_BSP_CPU, whole)
+        Ok(writer) =>
+            let wrote: bool = process_wait(writer as i32) == 0
+            process_wait(reader as i32) == 0 and wrote
+        Err(_) =>
+            # The reader waits for the writer's turn: give it.
+            atomic_store(@wake_done[1], 1)
+            let _ = process_wait(reader as i32)
+            false
+
+# Whether a file made at a name the reader found missing is no longer
+# answered as missing.
+fn made_name_is_seen() -> bool
+    if kfs_pool_kept(POOL_MISSING).is_none()
+        return false
+    if kfs_persist_write(POOL_MISSING, POOL_TEXT.ptr, POOL_TEXT.len as u64) != 0
+        return false
+    let forgotten: bool = kfs_pool_kept(POOL_MISSING).is_none()
+    kfs_unlink(POOL_MISSING).is_ok() and forgotten
+
+# An AP reads and stats a small file of the storage pool, and probes for a
+# missing one, without the BSP, until another process writes to it.
+fn pool_local(ap: i32) -> bool
+    if not kfs_has_storage()
+        klog("[smp-user] pool fs skipped: no storage pool\n")
+        return true
+    if kfs_persist_write(POOL_FILE, POOL_TEXT.ptr, POOL_TEXT.len as u64) != 0
+        return fail("the pool test's file was not planted")
+    let held_before: u64 = kfs_held_bytes()
+    let foreign_before: u64 = heap_foreign_uses()
+    let before: PoolForwards = match pool_forwards()
+        Some(counts) => counts
+        None => return fail("a forwarded count did not read")
+    reset_roles()
+    let ran: bool = run_pool_pair(ap)
+    reset_roles()
+    let seen: bool = made_name_is_seen()
+    let removed: bool = kfs_unlink(POOL_FILE).is_ok()
+    let after: PoolForwards = match pool_forwards()
+        Some(counts) => counts
+        None => return fail("a forwarded count did not read")
+    if not ran
+        return fail("a pool-test process did not see the file as it was")
+    if not seen
+        return fail("a pool file made at a name kept as missing was still missing")
+    if after.lstat - before.lstat != 2
+        return fail("an AP's Lstats of two pool paths did not forward once each")
+    if after.read - before.read != 1
+        return fail("an AP's Reads of a pool file did not forward once, after the write")
+    if after.fstat - before.fstat != 1
+        return fail("an AP's Fstats of a pool file did not forward once, after the write")
+    if after.close != before.close
+        return fail("an AP's Close of a pool file was forwarded")
+    if kfs_held_bytes() != held_before
+        return fail("the pool-test process left a copy of its file")
+    if heap_foreign_uses() != foreign_before
+        return fail("the pool-test process used the heap from its AP")
+    if not removed
+        return fail("the pool test's file was not removed")
+    klog("[smp-user] pool fs OK: cpu ")
+    klog_dec(ap as i64)
+    klog(" lstat forwarded 2 of 8, read forwarded 1 of 5, ")
+    klog("fstat forwarded 1 of 5, close forwarded 0\n")
+    true
+
+# A home of its own for the lock check, and a file in it.
+const LOCK_HOME: StrView = "/home/smp-locked"
+const LOCK_FILE: StrView = "/home/smp-locked/f"
+const LOCK_MISSING: StrView = "/home/smp-locked/no"
+
+# Whether `copy`, held of POOL_TEXT, is served before its home locks and is
+# neither served nor in memory after.
+fn lock_wipes(copy: @HeldFile) -> bool
+    var out: [32]u8
+    if kfs_held_read(copy, 0, @out).unwrap_or(-1) != POOL_TEXT.len
+        return fail("a home's file was not held")
+    kfs_pool_keep(LOCK_MISSING, Err(Errno.NoEnt), kfs_pool_names())
+    if kfs_pool_kept(LOCK_MISSING).is_none()
+        return fail("a home's missing name was not kept")
+    kfs_homes_lock()
+    if kfs_pool_kept(LOCK_MISSING).is_some()
+        return fail("a name of a home was answered after its lock")
+    if kfs_held_read(copy, 0, @out).is_some()
+        return fail("a held copy was served after its home locked")
+    if not copy.bytes.is_zero()
+        return fail("a held copy outlived its home's lock")
+    true
+
+# Locking a home zeroes the copy an open fd holds of a file in it.
+fn home_lock() -> bool
+    if not kfs_has_storage()
+        return true
+    var key: [32]u8
+    for i in 0..32
+        key[i] = i as u8
+    if kfs_home_unlock(LOCK_HOME, @key).is_err()
+        return fail("the lock test's home did not open")
+    if kfs_persist_write(LOCK_FILE, POOL_TEXT.ptr, POOL_TEXT.len as u64) != 0
+        return fail("the lock test's file was not planted")
+    let h: FileHandle = match kfs_pool_open(LOCK_FILE)
+        Ok(opened) => opened
+        Err(_) => return fail("the lock test's file did not open")
+    let wiped: bool = match kfs_pool_hold(Tree.Persist, @h)
+        Some(copy) =>
+            let gone: bool = lock_wipes(@copy)
+            kfs_held_free(copy)
+            gone
+        None => fail("the lock test's file was not held")
+    let _ = kfs_pool_close(Tree.Persist, h)
+    if wiped
+        klog("[smp-user] home lock OK: an open file's copy wiped\n")
+    wiped
+
 # The smp-user boot test, as pid 1 on its own kernel stack.
 pub fn smp_user_selftest() -> bool
     klog("\nTesting user processes on APs...\n")
@@ -914,7 +1079,8 @@ pub fn smp_user_selftest() -> bool
     if ap == PROC_BSP_CPU
         ok = single_cpu()
     else
-        ok = clock_local(ap) and fs_local(ap) and concurrent(ap) and cross_wake(ap) and cpu_time(ap)
+        ok = clock_local(ap) and fs_local(ap) and pool_local(ap) and home_lock() and
+            concurrent(ap) and cross_wake(ap) and cpu_time(ap)
     smp_active = false
     ok
 

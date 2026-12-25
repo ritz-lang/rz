@@ -1,0 +1,132 @@
+# What the pool's paths name, as kept for the APs
+# (kernel/src/fs/path_stats.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import goliath.namespace { NsStat }
+import fs.file_gens { FileGens, FileStamp }
+import fs.path_stats { PathStats, PathAnswer, KEPT_PATH_MAX }
+
+# A megabyte, so not on a test's stack. Each test starts from an empty one.
+var g_stats: PathStats
+var g_gens: FileGens
+
+fn stat_of(file: u64) -> NsStat
+    NsStat {
+        is_dir: false, is_link: false, size: 10, modified: 0, mode: 420, file: file, links: 1
+    }
+
+fn keep_file(path: StrView, file: u64)
+    g_stats.keep(path, PathAnswer.Found(stat_of(file)), g_gens.stamp(file))
+
+fn keep_missing(path: StrView)
+    g_stats.keep(path, PathAnswer.Missing, g_gens.stamp(0))
+
+# The file `path` is kept as, or 0 when it is not kept as one.
+fn file_at(path: StrView) -> u64
+    match g_stats.find(path, @g_gens)
+        Some(a) =>
+            match a
+                Found(st) => st.file
+                Missing => 0
+                UnderFile => 0
+        None => 0
+
+fn is_kept(path: StrView) -> bool
+    g_stats.find(path, @g_gens).is_some()
+
+[[test]]
+fn test_path_stats_finds_what_it_kept() -> i32
+    g_stats.forget_every()
+    keep_file("/home/a", 3)
+    keep_missing("/home/b")
+    assert file_at("/home/a") == 3, "the file"
+    assert is_kept("/home/b"), "a missing name is an answer"
+    assert file_at("/home/b") == 0, "and it is no file"
+    assert not is_kept("/home/c"), "never kept"
+    assert not is_kept("/home"), "a kept path's directory is not kept with it"
+    0
+
+[[test]]
+fn test_path_stats_a_changed_files_stat_is_not_served() -> i32
+    g_stats.forget_every()
+    keep_file("/home/a", 3)
+    keep_missing("/home/b")
+    g_gens.changed(3)
+    assert not is_kept("/home/a"), "its size may differ now"
+    assert is_kept("/home/b"), "a missing name has no file to change"
+    keep_file("/home/a", 3)
+    assert file_at("/home/a") == 3, "kept again after the change"
+    0
+
+[[test]]
+fn test_path_stats_forget_takes_the_path_its_directory_and_all_below() -> i32
+    g_stats.forget_every()
+    keep_file("/home/u", 1)
+    keep_file("/home/u/src", 2)
+    keep_missing("/home/u/src/x")
+    keep_file("/home/u/src/d/y", 4)
+    keep_file("/home/u/srcs", 5)
+    keep_file("/home/other", 6)
+    assert g_stats.touches("/home/u/src"), "there is something to forget"
+    g_stats.forget("/home/u/src")
+    assert not is_kept("/home/u/src"), "the path"
+    assert not is_kept("/home/u"), "its directory"
+    assert not is_kept("/home/u/src/x"), "a missing name below it"
+    assert not is_kept("/home/u/src/d/y"), "a file deeper below it"
+    assert file_at("/home/u/srcs") == 5, "a longer name beside it stays"
+    assert file_at("/home/other") == 6, "a path elsewhere stays"
+    assert not g_stats.touches("/home/u/src"), "nothing is left to forget"
+    0
+
+[[test]]
+fn test_path_stats_a_new_name_with_nothing_kept_touches_nothing() -> i32
+    g_stats.forget_every()
+    keep_file("/home/u/a", 1)
+    assert not g_stats.touches("/home/u/b"), "a sibling is not disturbed"
+    assert g_stats.touches("/home/u/a/b"), "its directory's entry is"
+    0
+
+[[test]]
+fn test_path_stats_a_path_too_long_is_not_kept() -> i32
+    g_stats.forget_every()
+    var path: String = string_from("/")
+    while path.len() < KEPT_PATH_MAX
+        path.push('a')
+    keep_file(path.as_view(), 1)
+    assert file_at(path.as_view()) == 1, "the longest path kept"
+    path.push('a')
+    keep_file(path.as_view(), 2)
+    assert not is_kept(path.as_view()), "one byte longer is not"
+    assert not is_kept(""), "nor is no path"
+    0
+
+[[test]]
+fn test_path_stats_stays_right_when_paths_push_each_other_out() -> i32
+    g_stats.forget_every()
+    for i in 1..20001
+        var path: String = string_from("/home/u/f")
+        format_into(@&path, "{i}")
+        keep_file(path.as_view(), i as u64)
+        assert file_at(path.as_view()) == i as u64, "the newest is kept"
+    for i in 1..20001
+        var path: String = string_from("/home/u/f")
+        format_into(@&path, "{i}")
+        let file: u64 = file_at(path.as_view())
+        assert file == 0 or file == i as u64, "never another path's file"
+    g_stats.forget("/home/u")
+    assert not g_stats.touches("/home/u"), "every push out was counted"
+    0
+
+[[test]]
+fn test_path_stats_forget_every_leaves_no_name_behind() -> i32
+    g_stats.forget_every()
+    keep_file("/home/u/secret", 1)
+    g_stats.forget("/home/u/secret")
+    keep_file("/home/u/plans", 2)
+    g_stats.forget_every()
+    let all: Span<u8> = span_from_ptr<u8>(@g_stats as *u8, sizeof(PathStats) as i64)
+    assert all.is_zero(), "every byte of the table is zero"
+    0

@@ -647,6 +647,7 @@ import syscall.errno { Errno }
 import goliath.namespace { NsStat }
 import fs.dirent { DirentFill }
 import fs.kfs { SyncMark }
+import fs.parked { ParkedPool }
 
 # The stub tree has no pool (kfs_is_durable is false): no fd is a pool fd,
 # and these are never called.
@@ -667,6 +668,12 @@ pub enum PoolFd
     Dir(PoolList)
 
 impl PoolOpen
+    pub fn is_local(self: @PoolOpen) -> bool
+        false
+
+    pub fn parts(self: @PoolOpen, path: *u8) -> Option<ParkedPool>
+        None
+
     pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
         Err(Errno.Io)
 
@@ -700,6 +707,16 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
 
 pub fn pool_fd_abandon(opened: PoolFd)
     pass
+
+pub fn pool_fd_release(file: ParkedPool)
+    pass
+"""
+
+# goliath's file handle, which fs/parked.ritz's record of a pool fd holds.
+VOLUME_STUB = """\
+pub struct FileHandle
+    dataset: u64
+    ino: u64
 """
 
 STUBS = {
@@ -711,6 +728,7 @@ STUBS = {
     "goliath/blob_id.ritz": BLOB_ID_STUB,
     "goliath/blob_store.ritz": BLOB_STORE_STUB,
     "goliath/namespace.ritz": NAMESPACE_STUB,
+    "goliath/volume.ritz": VOLUME_STUB,
     "fs/kfs.ritz": KFS_STUB,
     "goliath/error.ritz": ERROR_STUB,
     "fs/dirent.ritz": DIRENT_STUB,
@@ -718,7 +736,7 @@ STUBS = {
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
 }
-REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -759,7 +777,8 @@ def _run(compiler, tmp_path, src, modules):
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
-              "fs/open_plan.ritz", "fs/parked.ritz",
+              "fs/open_plan.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz",
+              "goliath/volume.ritz",
               "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
@@ -1308,7 +1327,7 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # ambient capabilities: the kernel grants what it holds
     # (both image spawns share spawn_image; the pinned one names a home,
     # a home)
-    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, false)" in _fn(PROCESS, "process_spawn_image")
+    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, 0)" in _fn(PROCESS, "process_spawn_image")
     image = _fn(PROCESS, "spawn_image")
     assert "spawn_child_begin(parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), None)" in image
     assert begin.index("if kind == ChildCaps.Inherit") < begin.index("cap_inherit_ambient(")

@@ -226,6 +226,12 @@ struct DamagedAt
     ino: u64
     offset: u64
 
+# What of the pool is about to change, for what is kept of it in memory.
+pub enum PoolChange
+    File(u64)                   # the file of this number: its bytes, size, mode, time or links
+    Name(StrView)               # what this path names, and all below it
+    Everything                  # any of it: a pool opened again, a home locked or unlocked
+
 pub struct Persist
     vol: *KernelVolume          # the pool's volume
     dev: *BlockDevice           # the device the volume is on, to open it again
@@ -241,6 +247,10 @@ pub struct Persist
     deep: fn(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     # Where the scrub and a refused read write their lines: kfs gives klog.
     log: fn(StrView)
+    # Told of each change before the gate that covers it is given back: what
+    # another caller reads of the pool under the gate is never older than
+    # the last change told.
+    changing: fn(PoolChange)
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
     sync_failures: u64          # syncs and commits that failed, for each handle's SyncMark
@@ -310,6 +320,10 @@ fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
 
 # A Persist's `log` until its owner gives it another: nowhere.
 fn log_nothing(line: StrView)
+    pass
+
+# A Persist's `changing` until its owner gives it another: nothing is kept.
+fn keep_nothing(change: PoolChange)
     pass
 
 # One file's whole new contents (kfs_persist_write, an O_SYNC create, the
@@ -396,6 +410,7 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         files: files,
         deep: run_here,
         log: log_nothing,
+        changing: keep_nothing,
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         written_at_save: g2_bytes_written(),
         sync_failures: 0,
@@ -705,11 +720,23 @@ impl Persist
         if self.reopen_due
             let deep = self.deep
             deep(reopen, self)?
+            self.tell(PoolChange.Everything)
             if self.reopen_due
                 return Err(Errno.Io)
         let budget: fn() -> i64 = self.record_budget
         self.vol.v.groups().set_record_budget(budget())
         Ok(self.vol)
+
+    fn tell(self: @Persist, change: PoolChange)
+        let changing: fn(PoolChange) = self.changing
+        changing(change)
+
+    # Tell of a change to the file at `path` in the selected dataset, if
+    # one is there.
+    fn tell_file_at(self: @Persist, vol: *KernelVolume, path: StrView)
+        match vol.v.stat(path)
+            Ok(st) => self.tell(PoolChange.File(st.ino))
+            Err(_) => pass
 
     # The volume for a change: Io under fault-persist, before anything
     # changes. The caller holds the gate.
@@ -763,6 +790,7 @@ impl Persist
         defer self.gate.leave()
         self.volume()?
         var due: HomeUnlock = HomeUnlock { home: home, key: key, outcome: Err(Errno.Io) }
+        self.tell(PoolChange.Everything)
         self.unlocking = Some(@&due)
         let deep = self.deep
         let ran: Result<(), Errno> = deep(unlock, self)
@@ -878,6 +906,7 @@ impl Persist
     # Lock `home`'s dataset; the volume is opened again first when the
     # commit that goes with it fails.
     fn drop_home(self: @&Persist, vol: *KernelVolume, home: StrView)
+        self.tell(PoolChange.Everything)
         let name: StrView = home_name_of(home).unwrap_or("")
         let dropped: Result<(), VolumeError> = vol.v.unload_dataset(name)
         if dropped.is_err() or vol.v.is_poisoned()
@@ -1064,6 +1093,8 @@ impl Persist
         let mode: Option<u32> = match c.mode
             Keep => None
             Set(m) => Some(m)
+        self.tell(PoolChange.Name(c.path))
+        self.tell_file_at(vol, c.path)
         changed<()>(self, vol.v.write(c.path, c.data[0..c.data.len], mode, c.excl, c.mtime as i64))
 
     # The durable whole-file write: write_file, then a sync, so on Ok the
@@ -1096,6 +1127,7 @@ impl Persist
                     _ => return Err(volume_errno(why))
         let writable: *KernelVolume = self.for_change()?
         let empty: Vec<u8> = vec_new<u8>()
+        self.tell(PoolChange.Name(path))
         changed<()>(self, writable.v.write(path, empty[0..0], Some(mode), true, self.now()))
 
     # A handle on the regular file at `path`: IsDir for a directory, Inval
@@ -1137,6 +1169,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.tell(PoolChange.File(h.ino))
         match vol.v.write_at(h, off, data, self.now())
             Ok(_) =>
                 self.pending = true
@@ -1148,6 +1181,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.tell(PoolChange.File(h.ino))
         changed<()>(self, vol.v.truncate(h, size, self.now()))
 
     # What the file `h` holds is now.
@@ -1162,6 +1196,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.tell(PoolChange.File(h.ino))
         changed<()>(self, vol.v.set_mode_handle(h, mode, self.now()))
 
     # ------------------------------------------------------------------
@@ -1265,6 +1300,7 @@ impl Persist
                 if how.excl
                     return Err(Errno.Exist)
                 linked = st.links > 1
+                self.tell(PoolChange.File(st.ino))
                 match st.kind
                     Directory => return Err(Errno.IsDir)
                     File | Symlink => pass
@@ -1272,6 +1308,7 @@ impl Persist
                 match why
                     VolumeError.NotFound => pass
                     _ => return Err(volume_errno(why))
+        self.tell(PoolChange.Name(path))
         if linked
             self.copy_into(@s.h, path)?
             checked<()>(vol.v.close_file(s.h))?
@@ -1371,6 +1408,7 @@ impl Persist
         self.aim_look(vol, path)?
         match vol.v.make_dir(path, mode, self.now())
             Ok(_) =>
+                self.tell(PoolChange.Name(path))
                 self.pending = true
                 Ok(())
             Err(why) =>
@@ -1391,6 +1429,8 @@ impl Persist
         let vol: *KernelVolume = self.for_change()?
         self.aim_name(vol, path)?
         let st: VolumeStat = checked<VolumeStat>(vol.v.stat(path))?
+        self.tell(PoolChange.Name(path))
+        self.tell(PoolChange.File(st.ino))
         match kind
             RemoveKind.File =>
                 match st.kind
@@ -1412,6 +1452,9 @@ impl Persist
         if from.eq(to)
             checked<VolumeStat>(vol.v.stat(from))?
             return Ok(())
+        self.tell(PoolChange.Name(from))
+        self.tell(PoolChange.Name(to))
+        self.tell_file_at(vol, to)
         changed<()>(self, vol.v.move_to(from, to, self.now()))
 
     # link(2): `to` a second name of the file at `from`; the file's inode.
@@ -1426,6 +1469,8 @@ impl Persist
         match st.kind
             Directory => return Err(Errno.Perm)
             File | Symlink => pass
+        self.tell(PoolChange.File(st.ino))
+        self.tell(PoolChange.Name(to))
         changed<()>(self, vol.v.hard_link(from, to, self.now()))?
         Ok(st.ino)
 
@@ -1437,6 +1482,7 @@ impl Persist
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
         self.aim(vol, path)?
+        self.tell(PoolChange.Name(path))
         changed<()>(self, vol.v.make_symlink(path, target, modified as i64))
 
     # chmod(2) of `path`.
@@ -1445,6 +1491,7 @@ impl Persist
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
         self.aim(vol, path)?
+        self.tell_file_at(vol, path)
         changed<()>(self, vol.v.set_mode(path, mode, self.now()))
 
     # utimensat(2): `modified` as the modification time of `path`.
@@ -1453,6 +1500,7 @@ impl Persist
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
         self.aim(vol, path)?
+        self.tell_file_at(vol, path)
         changed<()>(self, vol.v.set_mtime(path, modified as i64))
 
     # The pool's size (the blocks its chunks hold), free bytes and writable

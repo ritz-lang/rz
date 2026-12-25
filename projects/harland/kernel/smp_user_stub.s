@@ -35,13 +35,25 @@
 # SmpUser). A read of zero (EOF) is success. Exits 0 when open, every
 # lstat, every read, the close and the forwarded call succeeded.
 #
+# MODE_POOL_READ: Lstats /home/smp-fs and then /home/smp-no, which is not
+# there, four times each, opens the first, and Reads four bytes of it and
+# Fstats it four times. Then it is done (OP_DONE as role 0) and waits for
+# the writer. Its next Read must return 9 bytes, what the writer appended,
+# and its next Fstat a size of 25. It Closes the file and exits 0, or 1 at
+# the first call that did otherwise.
+#
+# MODE_POOL_WRITE: waits for the reader, appends 9 bytes to /home/smp-fs,
+# closes it, and is done (role 1). Exits 0 when the calls succeeded.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
 .equ SYS_READ,            0x101
+.equ SYS_WRITE,           0x102
 .equ SYS_OPEN,            0x103
 .equ SYS_CLOSE,           0x104
 .equ SYS_EXIT,            0x201
+.equ SYS_FSTAT,           0x106
 .equ SYS_LSTAT,           0x11B
 .equ SYS_CLOCK_GETTIME,   0x502
 .equ SYS_SHM_WAIT,        0xA02
@@ -69,7 +81,17 @@
 .equ MODE_JITTER,         5
 .equ MODE_CLOCK,          6
 .equ MODE_FS,             7
+.equ MODE_POOL_READ,      8
+.equ MODE_POOL_WRITE,     9
 .equ FS_N,                4
+.equ POOL_PATH_LEN,       12
+.equ POOL_READ,           4
+.equ POOL_APPEND,         9
+.equ POOL_SIZE_AFTER,     25
+.equ STAT_BYTES,          128
+.equ STAT_SIZE,           8
+.equ E_NOENT,             -2
+.equ O_APPEND_WRITE,      0x401
 .equ WAITS_FIRST,         0
 .equ EVENT_DATA,          1
 .equ WAKE_DEADLINE_MS,    5000
@@ -90,6 +112,10 @@ smp_user_stub_start:
     je .Lsmp_clock
     cmpq $MODE_FS, %r12
     je .Lsmp_fs
+    cmpq $MODE_POOL_READ, %r12
+    je .Lsmp_pool_read
+    cmpq $MODE_POOL_WRITE, %r12
+    je .Lsmp_pool_write
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -374,6 +400,149 @@ smp_user_stub_start:
 .Lsmp_fs_bad:
     movl $1, %r14d
     jmp .Lsmp_user_exit
+
+# The reader of the pool test: r15 the path, r12 the fd, rbp a Stat's room.
+.Lsmp_pool_read:
+    subq $STAT_BYTES, %rsp
+    movq %rsp, %rbp
+    call .Lsmp_pool_missing
+    .ascii "/home/smp-no"
+.Lsmp_pool_missing:
+    popq %r15
+    movl $FS_N, %r13d
+.Lsmp_pool_probe:
+    call .Lsmp_pool_lstat
+    cmpq $E_NOENT, %rax
+    jne .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_pool_probe
+    call .Lsmp_pool_path
+    movl $FS_N, %r13d
+.Lsmp_pool_stat:
+    call .Lsmp_pool_lstat
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_pool_stat
+    xorl %edx, %edx
+    call .Lsmp_pool_open
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movq %rax, %r12
+    movl $FS_N, %r13d
+.Lsmp_pool_four:
+    movl $POOL_READ, %edx
+    call .Lsmp_pool_read_fd
+    cmpq $POOL_READ, %rax
+    jne .Lsmp_fs_bad
+    call .Lsmp_pool_fstat
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_pool_four
+    xorl %r13d, %r13d            # role 0
+    call .Lsmp_pool_done
+    call .Lsmp_pool_wait_peer
+    movl $STAT_BYTES, %edx
+    call .Lsmp_pool_read_fd
+    cmpq $POOL_APPEND, %rax
+    jne .Lsmp_fs_bad
+    call .Lsmp_pool_fstat
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    cmpq $POOL_SIZE_AFTER, STAT_SIZE(%rbp)
+    jne .Lsmp_fs_bad
+    call .Lsmp_pool_close
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+
+# The writer. Its turn ends whatever its calls did, or the reader would wait
+# for good.
+.Lsmp_pool_write:
+    movl $1, %r13d               # role 1
+    movl $1, %r14d               # the exit status until the append is made
+    call .Lsmp_pool_wait_peer
+    call .Lsmp_pool_path
+    movl $O_APPEND_WRITE, %edx
+    call .Lsmp_pool_open
+    testq %rax, %rax
+    js .Lsmp_pool_written
+    movq %rax, %r12
+    movl $SYS_WRITE, %eax
+    movl %r12d, %edi
+    movq %r15, %rsi              # any bytes: the path's own
+    movl $POOL_APPEND, %edx
+    syscall
+    cmpq $POOL_APPEND, %rax
+    jne .Lsmp_pool_written
+    call .Lsmp_pool_close
+    testq %rax, %rax
+    jnz .Lsmp_pool_written
+    xorl %r14d, %r14d
+.Lsmp_pool_written:
+    call .Lsmp_pool_done
+    jmp .Lsmp_user_exit
+
+.Lsmp_pool_path:                 # r15: the file's path
+    call .Lsmp_pool_path_after
+    .ascii "/home/smp-fs"
+.Lsmp_pool_path_after:
+    popq %r15
+    ret
+
+.Lsmp_pool_lstat:                # the path at r15, into rbp
+    movl $SYS_LSTAT, %eax
+    movq %r15, %rdi
+    movl $POOL_PATH_LEN, %esi
+    movq %rbp, %rdx
+    syscall
+    ret
+
+.Lsmp_pool_open:                 # the path at r15, flags in edx
+    movl $SYS_OPEN, %eax
+    movq %r15, %rdi
+    movl $POOL_PATH_LEN, %esi
+    xorl %r10d, %r10d
+    syscall
+    ret
+
+.Lsmp_pool_read_fd:              # edx bytes of fd r12, into rbp
+    movl $SYS_READ, %eax
+    movl %r12d, %edi
+    movq %rbp, %rsi
+    syscall
+    ret
+
+.Lsmp_pool_fstat:                # fd r12, into rbp
+    movl $SYS_FSTAT, %eax
+    movl %r12d, %edi
+    movq %rbp, %rsi
+    syscall
+    ret
+
+.Lsmp_pool_close:                # fd r12
+    movl $SYS_CLOSE, %eax
+    movl %r12d, %edi
+    syscall
+    ret
+
+.Lsmp_pool_done:                 # role r13 has had its turn
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_DONE, %edi
+    movq %r13, %rsi
+    syscall
+    ret
+
+.Lsmp_pool_wait_peer:            # until the other role has had its turn
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_PEER_DONE, %edi
+    movq %r13, %rsi
+    syscall
+    testq %rax, %rax
+    jz .Lsmp_pool_wait_peer
+    ret
 
 .global smp_user_stub_end
 smp_user_stub_end:

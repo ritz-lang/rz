@@ -1,0 +1,115 @@
+# The copy of a small pool file an fd holds, and the budget all copies
+# share (kernel/src/fs/held_file.ritz).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.namespace { NsStat }
+import fs.file_gens { FileGens }
+import fs.held_file { HeldFile, HeldFiles, HELD_FILE_MAX, HELD_BYTES_MAX, HELD_COUNT_MAX }
+
+const FILE: u64 = 5
+
+var g_gens: FileGens
+var g_held: HeldFiles
+
+fn held(text: StrView) -> HeldFile
+    HeldFile {
+        bytes: span_from_strview(text),
+        st: NsStat {
+            is_dir: false, is_link: false, size: text.len as u64, modified: 0,
+            mode: 420, file: FILE, links: 1
+        },
+        stamp: g_gens.stamp(FILE),
+        place: 0
+    }
+
+# What a read of `f` counts: -1 when it must be asked of the pool.
+fn count_of(f: @HeldFile, off: u64, out: [u8]) -> i64
+    f.read(off, out, @g_gens).unwrap_or(-1)
+
+[[test]]
+fn test_held_file_read_is_short_at_the_end_and_empty_past_it() -> i32
+    let f: HeldFile = held("harland")
+    var buf: [4]u8 = [0, 0, 0, 0]
+    assert count_of(@f, 0, @buf) == 4, "a full buffer"
+    assert strview_from_bytes(@buf).eq("harl"), "the first bytes"
+    assert count_of(@f, 4, @buf) == 3, "the rest, short"
+    assert strview_from_bytes(@buf).take(3).eq("and"), "the last bytes"
+    assert count_of(@f, 7, @buf) == 0, "at the end"
+    assert count_of(@f, 0xFFFF_FFFF_FFFF_FFFF, @buf) == 0, "far past the end"
+    0
+
+[[test]]
+fn test_held_file_of_an_empty_file_reads_nothing() -> i32
+    let f: HeldFile = held("")
+    var buf: [4]u8 = [0, 0, 0, 0]
+    assert count_of(@f, 0, @buf) == 0, "nothing to read"
+    0
+
+[[test]]
+fn test_held_file_that_changed_answers_no_read() -> i32
+    let f: HeldFile = held("harland")
+    var buf: [4]u8 = [0, 0, 0, 0]
+    g_gens.changed(FILE)
+    assert count_of(@f, 0, @buf) == -1, "its own change"
+    let again: HeldFile = held("harland")
+    g_gens.changed_every()
+    assert count_of(@again, 0, @buf) == -1, "a change to every file"
+    assert count_of(@again, 7, @buf) == -1, "even at the end"
+    0
+
+[[test]]
+fn test_held_files_refuse_a_file_over_one_record() -> i32
+    assert g_held.take(HELD_FILE_MAX + 1).is_none(), "one byte too many"
+    assert g_held.take(0xFFFF_FFFF_FFFF_FFFF).is_none(), "a size that would wrap"
+    assert g_held.used == 0, "a refusal counts nothing"
+    match g_held.take(HELD_FILE_MAX)
+        Some(place) => g_held.give(place)
+        None =>
+            assert false, "a full record is held"
+    0
+
+# Copies of `size` bytes held until one is refused, then all given back.
+[[test_helper]]
+fn fill_up(size: u64) -> i64
+    var places: Vec<i64> = vec_new()
+    var full: bool = false
+    while not full
+        match g_held.take(size)
+            Some(place) => places.push(place)
+            None => full = true
+    assert g_held.used <= HELD_BYTES_MAX, "never past the bound"
+    let held: i64 = places.len()
+    for place in places
+        g_held.give(place)
+    assert g_held.used == 0, "all given back"
+    held
+
+[[test]]
+fn test_held_files_bound_what_many_fds_hold() -> i32
+    let most: i64 = (HELD_BYTES_MAX / HELD_FILE_MAX) as i64
+    assert fill_up(HELD_FILE_MAX) == most, "as many bytes as the bound"
+    assert fill_up(HELD_FILE_MAX) == most, "and again once they are closed"
+    assert fill_up(0) == HELD_COUNT_MAX, "empty files are bounded by their number"
+    0
+
+[[test]]
+fn test_held_files_leave_no_byte_of_a_closed_or_locked_file() -> i32
+    var first: [3]u8 = [1, 2, 3]
+    var second: [2]u8 = [4, 5]
+    let closed: [u8] = @first
+    let open: [u8] = @second
+    let a: i64 = g_held.take(3).unwrap()
+    g_held.fill(a, closed)
+    let b: i64 = g_held.take(2).unwrap()
+    g_held.fill(b, open)
+    g_held.give(a)
+    assert closed.is_zero(), "a closed file's copy is zeroed"
+    assert not open.is_zero(), "the other fd's is not"
+    g_held.wipe_every()
+    assert open.is_zero(), "a lock zeroes what is still open"
+    assert g_held.used == 2, "which is held until its close"
+    g_held.give(b)
+    assert g_held.used == 0, "then given back"
+    0

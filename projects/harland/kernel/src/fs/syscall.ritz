@@ -26,8 +26,10 @@ import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
 import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
-import fs.parked { ParkedHolds }
-import fs.pool_fd { PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd_abandon }
+import fs.parked { ParkedHolds, ParkedPool }
+import fs.pool_fd {
+    PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd_abandon, pool_fd_release
+}
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan, link_rule }
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
@@ -314,7 +316,7 @@ pub fn fs_process_end() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i32
-    let _ = p.parked.settle()
+    let _ = p.parked.settle(pool_fd_release)
     var closed: i32 = 0
     for fd in 0..p.fds.cap()
         if fs_is_pipe(p, fd)
@@ -973,13 +975,19 @@ pub fn sys_close(fd: i32) -> i64
     fs_close_file(p, fd, CloseBy.Close) as i64
 
 # close(2) of a file fd on an AP, which fs_close_is_local admitted. The fd
-# row is this process's own; the hold of the last fd is parked for the BSP
+# row is this process's own; what the last fd held is parked for the BSP
 # (fs/parked.ritz) instead of released. 0, or Errno.BadF.
 pub fn sys_close_parked(fd: i32) -> i64
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
     if f == 0 as *FsFile
         return Errno.BadF as i64
+    match f.pool
+        File(o) =>
+            if p.fds.refs(fd) == 1
+                park_pool_fd(p, f, o)
+        Dir(_) => pass
+        NotPool => pass
     if p.fds.refs(fd) == 1 and f.ns != 0 as *Namespace and not blob_id_is_zero(@f.blob_id)
         if not p.parked.park(f.ns, @f.blob_id)
             unreachable("fs_close_is_local found room to park")
@@ -990,6 +998,17 @@ pub fn sys_close_parked(fd: i32) -> i64
         Ok(_) => 0
         Err(e) => e as i64
 
+# Park what `f`, the last fd on the pool file `o`, held.
+fn park_pool_fd(p: *FsProc, f: *FsFile, o: PoolOpen)
+    let file: ParkedPool = match o.parts(f.path)
+        Some(parts) => parts
+        None => unreachable("fs_close_is_local found a held copy")
+    if not p.parked.park_pool(file)
+        unreachable("fs_close_is_local found room to park")
+    f.path = null
+    f.path_len = 0
+    f.pool = PoolFd.NotPool
+
 # Release the holds the current process's closes parked on an AP. The BSP
 # calls it when the process arrives for a forwarded call, before the call
 # runs, so every forwarded call sees its earlier closes done. How many.
@@ -997,7 +1016,7 @@ pub fn fs_settle_parked() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return 0
-    p.parked.settle()
+    p.parked.settle(pool_fd_release)
 
 # Who closes an fd: the process's close(2), or its exit (fs_process_end).
 # Only the first commits an O_TRUNC fd that wrote nothing.
@@ -1968,21 +1987,23 @@ pub fn is_fs_fd(fd: i32) -> bool
     fs_file(fs_current_proc(), fd) != 0 as *FsFile
 
 # Whether a read or fstat of `fd` touches only this process's FsFile, so an
-# AP may serve it: a runtime-tree file fd. A pool fd reads the pool, which
-# is the BSP's.
+# AP may serve it: a runtime-tree file, a pool directory (its stat is the
+# open's, its read is refused) or a pool file whose fd holds a copy that is
+# current. Any other read of a pool fd reads the pool, which is the BSP's.
 pub fn fs_read_is_local(fd: i32) -> bool
     let f: *FsFile = fs_file(fs_current_proc(), fd)
     if f == 0 as *FsFile
         return false
     match f.pool
         NotPool => true
-        File(_) => false
-        Dir(_) => false
+        File(o) => o.is_local()
+        Dir(_) => true
 
 # Whether closing `fd` touches only this process's rows, so an AP may
-# serve it: a runtime-tree file with nothing to publish or free, whose
-# hold can be parked. A writable fd commits at its close, a /sys fd frees
-# its snapshot and a directory fd its path copy, so those stay on the BSP.
+# serve it: a runtime-tree file with nothing to publish or free, or a pool
+# file its fd holds a copy of, whose hold can be parked. A writable fd
+# commits at its close, a /sys fd frees its snapshot and a directory fd its
+# path copy, so those stay on the BSP.
 pub fn fs_close_is_local(fd: i32) -> bool
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
@@ -1990,7 +2011,7 @@ pub fn fs_close_is_local(fd: i32) -> bool
         return false
     match f.pool
         NotPool => pass
-        File(_) => return false
+        File(o) => return o.parts(f.path).is_some() and p.parked.has_room()
         Dir(_) => return false
     f.path == 0 as *u8 and f.wbuf == 0 as *u8 and not f.sys and
         not fs_deferred(f) and p.parked.has_room()

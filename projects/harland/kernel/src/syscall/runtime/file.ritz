@@ -16,13 +16,14 @@ import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
 import fs.kfs {
     kfs_get, kfs_is_durable, kfs_errno,
     kfs_publish_enter, kfs_publish_leave,
-    kfs_pool_stat, kfs_pool_open_dir, kfs_pool_entries, kfs_pool_tree
+    kfs_pool_stat, kfs_pool_kept, kfs_pool_keep, kfs_pool_names,
+    kfs_pool_open_dir, kfs_pool_entries, kfs_pool_tree
 }
 import goliath.volume { DirHandle, EntriesPage }
 import fs.vfs { O_CREAT }
 import fs.route { Tree, route_is_sys, route_is_null }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
-import goliath.namespace { Namespace, namespace_stat, namespace_resolve }
+import goliath.namespace { Namespace, NsStat, namespace_stat, namespace_resolve }
 import goliath.blob_id { BlobId }
 import fs.dirent { readdir_names }
 import fs.syscall {
@@ -199,6 +200,8 @@ fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
 fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> PathAttempt
     # On the stack: stat runs on an AP, and the kernel heap is the BSP's.
     var path_buf: [GOLIATH_PATH_MAX]u8
+    # Before the path is walked: what a change of names overtakes is not kept.
+    let names: u64 = kfs_pool_names()
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return refused_or_forward(e, sys_here)
@@ -219,11 +222,18 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
             Ok(st) => return PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
             Err(e) => return PathAttempt { forward: false, value: e as i64 }
     # A pool's paths (/var and /home, and the root pool's system
-    # directories) are read on the BSP only (fs/kfs.ritz)
+    # directories) are read on the BSP only, which keeps each answer for
+    # the APs (fs/kfs.ritz)
     if kfs_is_durable(path)
-        if not sys_here
-            return PathAttempt { forward: true, value: 0 }
-        return match kfs_pool_stat(path)
+        let found: Result<NsStat, Errno> = if sys_here
+            let asked: Result<NsStat, Errno> = kfs_pool_stat(path)
+            kfs_pool_keep(path, asked, names)
+            asked
+        else
+            match kfs_pool_kept(path)
+                Some(kept) => kept
+                None => return PathAttempt { forward: true, value: 0 }
+        return match found
             Ok(st) => PathAttempt { forward: false, value: stat_to_user(stat_of_pool_entry(st, st.size), rdx as *Stat) }
             Err(e) => PathAttempt { forward: false, value: e as i64 }
     let ns: *Namespace = kfs_get()
@@ -693,7 +703,7 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
             klog("[syscall] read denied (no namespace capability)\n")
             return Errno.Perm as i64
-        let read: i64 = sys_fs_read(fd, buf, count as u64)
+        let read: i64 = read_file(fd, buf, count as u64)
         proc_count_io(proc_current_slot(), IoDir.Read, read)
         return read
 
@@ -703,6 +713,19 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 
     # The console: sleeps until a line (or, raw, a byte) arrives.
     return tty_console_read(buf, count)
+
+# sys_fs_read, on the BSP when the copy the fd holds went stale after entry
+# let the call run on an AP. Entry counted it as local; this notes the
+# forward.
+fn read_file(fd: i32, buf: *u8, count: u64) -> i64
+    let here: i64 = sys_fs_read(fd, buf, count)
+    if here != Errno.Again as i64 or cpu_index() == PROC_BSP_CPU
+        return here
+    forwards_note_late(Syscall.Read as u64, cpu_index(), forwards_caller())
+    sched_forward()
+    let there: i64 = sys_fs_read(fd, buf, count)
+    sched_return_home()
+    there
 
 # A count-or-Errno as the handler's rax: the count, or -errno.
 fn rax_of(r: Result<i64, Errno>) -> i64

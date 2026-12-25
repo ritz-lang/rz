@@ -71,6 +71,9 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String }
 import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
 import fs.publish { LiveGate }
+import fs.file_gens { FileGens, FileStamp }
+import fs.held_file { HeldFile, HeldFiles }
+import fs.path_stats { PathStats, PathAnswer }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelVolume }
 pub import fs.scrub_pace { ScrubReport }
@@ -83,6 +86,7 @@ pub import fs.persist { kfs_errno, SyncMark }
 import fs.open_plan { WriteMode }
 import fs.persist {
     persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, Shadow, PoolSpaceBytes, PublishAs,
+    PoolChange,
     persist_new, remove_entry, rename_entry, link_entry, set_modified_entry, symlink_entry
 }
 import fs.persist { HomeState }
@@ -193,10 +197,19 @@ var g_kfs_fault_sync: bool = false
 # The file clock (kfs_clock), started past the image when it mounts.
 var g_kfs_clock: FileClock = FileClock { base: 0, last: 0 }
 # The publication gate of the runtime tree (docs/SMP_USER.md §2), keyed by
-# its store: a fork shares the store, so it takes that gate. The pool has
-# none: only the BSP reads it. Zero is published, keyed to no store;
-# kfs_init names the store.
+# its store: a fork shares the store, so it takes that gate. The table of
+# the pool's paths (g_pool_paths) changes inside it too. Zero is published,
+# keyed to no store; kfs_init names the store.
 var g_live: LiveGate
+# What an AP answers for the pools without reaching them (docs/SMP_USER.md
+# §2 "Pool files", "Pool paths"): the generation of each file, the copies
+# fds hold, and what paths name, changed inside g_live's gate.
+# The table is made on the BSP at the first path kept, null until then.
+var g_pool_gens: FileGens
+var g_pool_held: HeldFiles
+var g_pool_paths: *PathStats = null
+# Changes to what the storage pool's paths name. The BSP's.
+var g_pool_names: u64 = 0
 # The bytes the files of /tmp and /run hold, under the caps kfs_init sets
 # from the RAM size.
 var g_ram: RamMounts
@@ -223,8 +236,9 @@ fn kfs_may_change() -> bool
 
 # An AP's Stat, Lstat or Readlink walks the runtime tree. False when its
 # gate is closed: the caller forwards, and no count is held. A walk that
-# reaches the pool is Again (kfs_pool_*): the caller forwards then too. The BSP does not call this. Its own walks are exclusive with
-# its own commits because the kernel does not preempt itself.
+# needs the pool itself is Again (kfs_pool_*): the caller forwards then too.
+# The BSP does not call this. Its own walks are exclusive with its own
+# commits because the kernel does not preempt itself.
 pub fn kfs_publish_enter() -> bool
     g_live.enter()
 
@@ -369,6 +383,7 @@ fn mount_attach() -> i32
     g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns, kfs_clock)
     g_kfs_persist.deep = kfs_deep
     g_kfs_persist.log = klog
+    g_kfs_persist.changing = pool_changing
     g_kfs_persist.salt = drawn_salt
     if g_kfs_vol != 0 as *KernelVolume
         homes_mounted(g_kfs_vol)
@@ -1049,7 +1064,8 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
 
 # The trees userspace sees, as a LinkTable: each path is looked up in the
 # tree it routes to, the pool when it is mounted. A link the pool holds is
-# kept in `target`, which the hit views; from an AP the pool is Unread.
+# kept in `target`, which the hit views; an AP reads what is kept of the
+# pool's paths (kept_link), so it must be inside the publication gate.
 struct KfsLinks
     mounts: Mounts
     target: Vec<u8>
@@ -1069,6 +1085,8 @@ impl LinkTable for KfsLinks
 impl KfsLinks
     fn pool_link(self: @&KfsLinks, tree: Tree, path: StrView,
             follow_last: bool) -> Result<Option<LinkHit>, LinkError>
+        if cpu_index() != BSP_CPU
+            return kept_link(path, follow_last)
         let p: @&Persist = match pool_of(tree)
             Ok(found) => found
             Err(_) => return Err(LinkError.Unread)
@@ -1323,7 +1341,7 @@ pub fn kfs_homes_lock()
 # (kfs_is_durable): fs/persist.ritz under the save gate, on the BSP only.
 # The pool's tree, its nodes and the block driver are the BSP's
 # (SMP_USER.md §2): on an AP each of these is Again, the caller's cue to
-# forward the call.
+# forward the call, except those that answer from what is kept.
 
 extern fn cpu_index() -> i32
 
@@ -1383,6 +1401,146 @@ pub fn kfs_pool_close(tree: Tree, h: FileHandle) -> Result<(), Errno>
 pub fn kfs_pool_stat_handle(tree: Tree, h: @FileHandle) -> Result<NsStat, Errno>
     let st: VolumeStat = pool_of(tree)?.stat_handle(h)?
     Ok(ns_stat_of(@st))
+
+# ----------------------------------------------------------------------------
+# What an AP answers without the pool
+# ----------------------------------------------------------------------------
+
+# The storage pool is about to change, under its save gate: end what is
+# kept of the part that does. The publication gate is closed only when a
+# kept path goes.
+fn pool_changing(change: PoolChange)
+    match change
+        File(n) => g_pool_gens.changed(n)
+        Name(path) =>
+            g_pool_names += 1
+            if g_pool_paths != null and g_pool_paths.touches(path)
+                kfs_store_begin(@g_kfs_store)
+                g_pool_paths.forget(path)
+                g_live.end(@g_kfs_store)
+        Everything =>
+            g_pool_gens.changed_every()
+            g_pool_held.wipe_every()
+            g_pool_names += 1
+            if g_pool_paths != null
+                kfs_store_begin(@g_kfs_store)
+                g_pool_paths.forget_every()
+                g_live.end(@g_kfs_store)
+
+# How many times the pool's names have changed: kfs_pool_keep's `names`.
+pub fn kfs_pool_names() -> u64
+    g_pool_names
+
+# Keep for the APs that `path`, with no link before its last name, stats as
+# `st`: a stat of it on the BSP just now, begun (its links followed too) when
+# kfs_pool_names was `names`. A failure other than a missing name is not
+# kept, nor a stat that a change of names overtook.
+pub fn kfs_pool_keep(path: StrView, st: Result<NsStat, Errno>, names: u64)
+    if names != g_pool_names
+        return
+    var file: u64 = 0
+    let answer: PathAnswer = match st
+        Ok(found) =>
+            file = found.file
+            PathAnswer.Found(found)
+        Err(e) =>
+            if e == Errno.NoEnt
+                PathAnswer.Missing
+            else if e == Errno.NotDir
+                PathAnswer.UnderFile
+            else
+                return
+    if g_pool_paths == null and not make_pool_paths()
+        return
+    kfs_store_begin(@g_kfs_store)
+    g_pool_paths.keep(path, answer, g_pool_gens.stamp(file))
+    g_live.end(@g_kfs_store)
+
+# The path table, empty: false when the heap has no room for it.
+fn make_pool_paths() -> bool
+    let bytes: u64 = sizeof(PathStats) as u64
+    let room: *u8 = kalloc(bytes)
+    if room == null
+        return false
+    span_from_ptr<u8>(room, bytes as i64).zero()
+    kfs_store_begin(@g_kfs_store)
+    g_pool_paths = room as *PathStats
+    g_live.end(@g_kfs_store)
+    true
+
+# What the pool path `path` names, as kept: None when the pool must be
+# asked. An AP calls it inside the publication gate.
+fn kept_answer(path: StrView) -> Option<PathAnswer>
+    if g_pool_paths == null
+        return None
+    g_pool_paths.find(path, @g_pool_gens)
+
+# kfs_pool_stat of `path` from what is kept, for an AP inside the
+# publication gate: None when the call must be forwarded.
+pub fn kfs_pool_kept(path: StrView) -> Option<Result<NsStat, Errno>>
+    match kept_answer(path)?
+        Found(st) => Some(Ok(st))
+        Missing => Some(Err(Errno.NoEnt))
+        UnderFile => Some(Err(Errno.NotDir))
+
+# first_link of `path` from what is kept: a kept path has no link before
+# its last name. Unread when that does not say.
+fn kept_link(path: StrView, follow_last: bool) -> Result<Option<LinkHit>, LinkError>
+    match kept_answer(path)
+        Some(answer) =>
+            match answer
+                Found(st) =>
+                    if st.is_link and follow_last then Err(LinkError.Unread) else Ok(None)
+                Missing => Ok(None)
+                UnderFile => Ok(None)
+        None => Err(LinkError.Unread)
+
+# A copy of `h`'s file for its fd to hold (fs/held_file.ritz), the caller's
+# to give to kfs_held_free. None for a file too big, a budget spent, or a
+# file that cannot be read whole: its reads go to the pool, which reports
+# why.
+pub fn kfs_pool_hold(tree: Tree, h: @FileHandle) -> Option<HeldFile>
+    let stamp: FileStamp = g_pool_gens.stamp(h.ino)
+    let st: NsStat = match kfs_pool_stat_handle(tree, h)
+        Ok(now) => now
+        Err(_) => return None
+    let place: i64 = g_pool_held.take(st.size)?
+    let room: *u8 = if st.size == 0 then null else kalloc(st.size)
+    if room == null and st.size != 0
+        g_pool_held.give(place)
+        return None
+    let bytes: Span<u8> = span_from_ptr<u8>(room, st.size as i64)
+    g_pool_held.fill(place, bytes)
+    let copy: HeldFile = HeldFile { bytes: bytes, st: st, stamp: stamp, place: place }
+    let whole: bool = match kfs_pool_read(tree, h, 0, bytes)
+        Ok(n) => n as u64 == st.size
+        Err(_) => false
+    if not whole or not kfs_held_is_current(@copy)
+        kfs_held_free(copy)
+        return None
+    Some(copy)
+
+# Free a copy kfs_pool_hold gave. The BSP's: the heap is.
+pub fn kfs_held_free(copy: HeldFile)
+    g_pool_held.give(copy.place)
+    if copy.bytes.len > 0
+        kfree(copy.bytes.ptr)
+
+# Whether the file is still as `copy` has it. Any CPU.
+pub fn kfs_held_is_current(copy: @HeldFile) -> bool
+    g_pool_gens.is_current(@copy.stamp)
+
+# `copy.read`, by the pool's generations. Any CPU.
+pub fn kfs_held_read(copy: @HeldFile, off: u64, out: [u8]) -> Option<i64>
+    copy.read(off, out, @g_pool_gens)
+
+# The bytes the copies of every open fd take.
+pub fn kfs_held_bytes() -> u64
+    g_pool_held.used
+
+# Whether this CPU may call the pool (kfs_pool_*): only the BSP.
+pub fn kfs_reaches_pool() -> bool
+    cpu_index() == BSP_CPU
 
 # Bytes of `h`'s file from `off` into `out`: the count, short at the end.
 pub fn kfs_pool_read(tree: Tree, h: @FileHandle, off: u64, out: [u8]) -> Result<i64, Errno>

@@ -30,6 +30,7 @@ import goliath.combined_writes { CombinedWrites }
 import goliath.locate { Located, volume_locate }
 import goliath.error { ErrorCode }
 import goliath.inode { InodeKind }
+import goliath.namespace { NsStat }
 import goliath.ns_text { reads }
 import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle }
 import fs.scrub_pace { SCRUB_STEP_BLOCKS }
@@ -40,8 +41,10 @@ import fs.open_plan { WriteMode, OpenPlan, LinkRule, open_plan, link_rule }
 import fs.persist {
     Persist, SaveGate, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes,
     persist_new, persist_checked, record_budget_for, remove_entry, rename_entry, link_entry,
-    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs
+    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs, PoolChange
 }
+import fs.file_gens { FileGens, FileStamp }
+import fs.path_stats { PathStats, PathAnswer }
 import fs.route {
     Tree, Mounts, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
     route_is_null, HOME_DIR, TMP_DIR, TMP_MODE, DEV_DIR, NULL_DEVICE
@@ -2865,4 +2868,202 @@ fn test_a_read_only_pool_is_not_scrubbed_and_owes_nothing() -> i32
     assert not q.pending and q.scrub_report.passes == 0
     assert c.disk.writes == 0, "nothing is written"
     assert not g_log.view().contains("scrub"), "and no step failed"
+    0
+
+# ============================================================================
+# What is kept of the pool in memory hears of every change
+# ============================================================================
+#
+# The kernel answers an AP from stats and file copies it kept. Here every
+# path of a small tree is kept as the pool has it, one operation runs, and
+# whatever is still kept must be what the pool says now.
+
+var g_stats: PathStats
+var g_gens: FileGens
+
+fn forget_changed(change: PoolChange)
+    match change
+        File(n) => g_gens.changed(n)
+        Name(path) => g_stats.forget(path)
+        Everything =>
+            g_gens.changed_every()
+            g_stats.forget_every()
+
+const WATCHED: [12]StrView = [
+    "/d", "/d/f", "/d/hard", "/d/new", "/d/new/below", "/d/sub", "/d/sub/g", "/d/sub/none",
+    "/e", "/e/h", "/e/g", "/e/moved"
+]
+
+# What the pool says `path` is: None for an answer that is never kept.
+fn answer_of(p: @&Persist, path: StrView) -> Option<PathAnswer>
+    match p.stat(path)
+        Ok(st) => Some(PathAnswer.Found(NsStat {
+            is_dir: st.kind == InodeKind.Directory, is_link: st.kind == InodeKind.Symlink,
+            size: st.size, modified: st.mtime_ns as u64, mode: st.mode, file: st.ino,
+            links: st.links
+        }))
+        Err(e) =>
+            match e
+                Errno.NoEnt => Some(PathAnswer.Missing)
+                Errno.NotDir => Some(PathAnswer.UnderFile)
+                _ => None
+
+fn same_answer(a: PathAnswer, b: PathAnswer) -> bool
+    match a
+        Found(x) =>
+            match b
+                Found(y) =>
+                    x.file == y.file and x.size == y.size and x.mode == y.mode and
+                        x.links == y.links and x.modified == y.modified and
+                        x.is_dir == y.is_dir and x.is_link == y.is_link
+                _ => false
+        Missing =>
+            match b
+                Missing => true
+                _ => false
+        UnderFile =>
+            match b
+                UnderFile => true
+                _ => false
+
+# A tree with every watched path kept: /d/f and /d/hard one file, /d/sub/g,
+# /e/h, and names that are missing.
+[[test_helper]]
+fn watched(r: *Rig) -> Persist
+    var p: Persist = rig_persist(r)
+    p.changing = forget_changed
+    assert p.clear_shadows().is_ok()
+    for dir in ["/d", "/d/sub", "/e"]
+        assert p.mkdir(dir, 493).is_ok(), "a directory"
+    for file in ["/d/f", "/d/sub/g", "/e/h"]
+        assert plain(@&p, file, "text").is_ok(), "a file"
+    assert p.link("/d/f", "/d/hard").is_ok(), "a second name"
+    keep_all(@&p)
+    p
+
+fn keep_all(p: @&Persist)
+    for path in WATCHED
+        match answer_of(p, path)
+            Some(a) =>
+                let file: u64 = match a
+                    Found(st) => st.file
+                    Missing => 0
+                    UnderFile => 0
+                g_stats.keep(path, a, g_gens.stamp(file))
+            None => pass
+
+# Nothing kept differs from the pool. How many are still kept; then all
+# are kept again.
+[[test_helper]]
+fn still_right(p: @&Persist) -> i64
+    var kept: i64 = 0
+    for path in WATCHED
+        match g_stats.find(path, @g_gens)
+            Some(a) =>
+                kept += 1
+                match answer_of(p, path)
+                    Some(now) =>
+                        if not same_answer(a, now)
+                            eprint("stale: {path}\n")
+                            assert false, "a kept path is what the pool has"
+                    None =>
+                        assert false, "a kept path still has an answer"
+            None => pass
+    keep_all(p)
+    kept
+
+[[test]]
+fn test_changes_through_paths_leave_nothing_stale() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = watched(rig_wire(@rig))
+    assert still_right(@&p) == WATCHED.len, "all are kept before a change"
+    assert p.chmod("/d/f", 384).is_ok()
+    assert still_right(@&p) > 0, "chmod, seen through both names"
+    assert p.set_modified("/d/hard", 99).is_ok()
+    assert still_right(@&p) > 0, "utimensat"
+    assert plain(@&p, "/d/f", "longer text").is_ok()
+    assert still_right(@&p) > 0, "a whole-file write"
+    assert p.create("/d/new", 420, false).is_ok()
+    assert still_right(@&p) > 0, "a create, which makes a path below it NotDir"
+    assert p.remove("/d/new", RemoveKind.File).is_ok()
+    assert still_right(@&p) > 0, "an unlink"
+    assert plain(@&p, "/d/new", "made").is_ok()
+    assert still_right(@&p) > 0, "a whole-file write that makes the file"
+    assert p.remove("/d/new", RemoveKind.File).is_ok()
+    assert p.mkdir("/d/new", 493).is_ok()
+    assert still_right(@&p) > 0, "a mkdir"
+    assert p.remove("/d/new", RemoveKind.Dir).is_ok()
+    assert still_right(@&p) > 0, "an rmdir"
+    assert p.symlink("/d/new", "/e", 5).is_ok()
+    assert still_right(@&p) > 0, "a symlink"
+    assert p.link("/e/h", "/e/g").is_ok()
+    assert still_right(@&p) > 0, "a link raises the count of the other name"
+    assert p.remove("/e/g", RemoveKind.File).is_ok()
+    assert still_right(@&p) > 0, "an unlink lowers the count of the other name"
+    assert p.rename("/e/h", "/d/f").is_ok()
+    assert still_right(@&p) > 0, "a rename lowers the replaced file's count"
+    assert p.rename("/d/sub", "/e/moved").is_ok()
+    assert still_right(@&p) > 0, "a directory's rename takes what was below it"
+    0
+
+[[test]]
+fn test_changes_through_a_handle_end_the_files_stamp_alone() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = watched(rig_wire(@rig))
+    let h: FileHandle = match p.open("/d/f")
+        Ok(found) => found
+        Err(_) => return 1
+    let other: FileStamp = g_gens.stamp(live_stat(@&p, "/e/h").ino)
+    var before: FileStamp = g_gens.stamp(h.ino)
+    assert p.write_at(@h, 0, "x".as_bytes()).is_ok()
+    assert not g_gens.is_current(@before), "a write"
+    before = g_gens.stamp(h.ino)
+    assert p.truncate(@h, 1).is_ok()
+    assert not g_gens.is_current(@before), "a truncate"
+    before = g_gens.stamp(h.ino)
+    assert p.chmod_handle(@h, 256).is_ok()
+    assert not g_gens.is_current(@before), "an fchmod"
+    assert g_gens.is_current(@other), "another file is untouched"
+    assert still_right(@&p) == WATCHED.len - 2, "only the file's two names went"
+    assert p.close(h).is_ok()
+    0
+
+[[test]]
+fn test_a_published_shadow_ends_what_was_kept_of_its_path() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = watched(rig_wire(@rig))
+    for path in ["/e/h", "/d/f"]
+        let old: FileStamp = g_gens.stamp(live_stat(@&p, path).ino)
+        let s: Shadow = match p.shadow_new(path, 420)
+            Ok(made) => made
+            Err(_) => return 1
+        assert p.write_at(@s.h, 0, "shadow".as_bytes()).is_ok()
+        assert still_right(@&p) == WATCHED.len, "unpublished, it changes nothing"
+        let how: PublishAs = PublishAs { durable: false, keep: false, excl: false }
+        assert p.publish(s, path, how).is_ok()
+        assert not g_gens.is_current(@old), "the file that was there"
+        assert still_right(@&p) > 0, "every name is as the pool has it"
+    0
+
+[[test]]
+fn test_a_reopened_pool_ends_everything_kept() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = watched(r)
+    assert p.save().is_ok()
+    assert plain(@&p, "/d/f", "lost text").is_ok()
+    keep_all(@&p)
+    r.disk.fail_write = true
+    assert errno_is(p.save(), Errno.Io)
+    r.disk.fail_write = false
+    assert live_reads(@&p, "/d/f", "text"), "the committed state, reopened"
+    assert g_stats.find("/d/f", @g_gens).is_none(), "nothing kept outlives the reopen"
+    0
+
+[[test]]
+fn test_an_mkdir_of_a_directory_that_is_there_forgets_nothing() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = watched(rig_wire(@rig))
+    assert p.mkdir("/d", 493).is_ok()
+    assert still_right(@&p) == WATCHED.len, "nothing changed"
     0

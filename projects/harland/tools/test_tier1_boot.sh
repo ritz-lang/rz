@@ -1194,7 +1194,12 @@ tlb_owner_unmap() {
 # realtime forwarded 0". An AP's four cache-hit Lstats and four
 # Reads of an open file and its Close forward nothing, and the close's
 # hold is released by the next forwarded call: "[smp-user] fs OK: cpu K
-# lstat forwarded 0, read forwarded 0, close forwarded 0".
+# lstat forwarded 0, read forwarded 0, close forwarded 0". Of a file in the
+# storage pool only the first Lstat of each path forwards, and the one Read
+# and one Fstat after another process wrote to it: "[smp-user] pool fs OK: cpu K
+# lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5,
+# close forwarded 0". Locking a home zeroes the copy an open fd holds of a
+# file in it: "[smp-user] home lock OK: an open file's copy wiped".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
 # pinned there must have taken no timer tick and no interrupt in 10 s, while
 # two sharing the last AP preempted each other: "[isolated-core] OK: cpu 1 max gap
@@ -1256,6 +1261,16 @@ smp_user() {
     if [ "$fs" != "[smp-user] fs OK: cpu $last lstat forwarded 0, read forwarded 0, close forwarded 0" ]; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no fs verdict for cpu $last (got: ${fs:-none})"
+        return 1
+    fi
+    if ! grep -aqF "[smp-user] pool fs OK: cpu $last lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5, close forwarded 0" "$WORK/$1.log"; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no pool fs verdict for cpu $last"
+        return 1
+    fi
+    if ! grep -aqF "[smp-user] home lock OK: an open file's copy wiped" "$WORK/$1.log"; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no home lock verdict"
         return 1
     fi
     if [ -n "$ISOLATE_WORD" ]; then

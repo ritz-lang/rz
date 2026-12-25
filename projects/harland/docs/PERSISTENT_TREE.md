@@ -72,7 +72,7 @@ runtime tree keeps its blobs and close-time commits.
 
 ### 2. RAM is a bounded cache
 
-Three things hold RAM for the persistent tree, each bounded:
+Four things hold RAM for the persistent tree, each bounded:
 
 - **Tree nodes**, by a node budget on the pool's `Groups`
   (`Groups.set_node_budget`). Between operations the tree keeps at most
@@ -98,6 +98,10 @@ Three things hold RAM for the persistent tree, each bounded:
   among them, from reading and hashing the whole record at each, and a build
   from reading its sources again for each compiler it runs. Readahead
   (`GOLIATH2_PROPOSAL.md` §6.13) would change no interface here.
+- **What APs answer from**: a copy of each small file open for reading only
+  (at most 4 MiB for all of them), and a table of about 1 MiB of what paths
+  name (`SMP_USER.md` §2, "Pool files" and "Pool paths"). Locking a home
+  zeroes them.
 - **Dirty data** is bounded by the open group. A write puts its records on
   the device at once (copy on write to fresh blocks) and leaves only their
   tree items dirty; the intent log buffers each logged write's bytes until
@@ -149,19 +153,19 @@ guards the AP readers against a commit freeing what they walk), and Read
 and Fstat on an fd by reading its held blob. Both relied on the persistent tree
 being resident. With the pool as the only copy:
 
-- A Stat, Lstat or Readlink whose path routes to `/var` or `/home` is
-  forwarded to the BSP, which owns the pool, the block driver and the tree
-  arena (a lookup may load and shed nodes, which is a write). The runtime
-  tree's walks stay on the AP under the gate as before; the persistent
-  store's gate goes with the store (`fs/publish.ritz` `LiveGate` keys the
-  runtime store alone).
-- Read and Fstat of a persistent fd are forwarded: they reach the device.
-  A runtime-tree fd still reads on the AP.
-- The off-BSP read path (#6525: the design `SMP_USER.md` will gain for
-  cached metadata and pages on an AP) then serves persistent reads that hit the
-  node and record caches without forwarding, under a seqlock per cached
-  node (`GOLIATH2_PROPOSAL.md` §8.6, 2). Nothing here forecloses it: the
-  caches have one owner, the BSP, and only it writes them.
+- A Stat, Lstat or Readlink whose path routes to `/var` or `/home`, and a
+  Read or Fstat of a persistent fd, reach the pool on the BSP alone, which
+  owns it, the block driver and the tree arena (a lookup may load and shed
+  nodes, which is a write). The runtime tree's walks stay on the AP under
+  the gate as before; the persistent store's gate goes with the store
+  (`fs/publish.ritz` `LiveGate` keys the runtime store alone).
+- An AP answers from what the BSP kept for it: the copy a read-only fd on a
+  small file holds, and the table of what paths name (`SMP_USER.md` §2,
+  "Pool files" and "Pool paths"). Everything else is forwarded.
+- An AP reading the node and record caches themselves, under a seqlock per
+  cached node (`GOLIATH2_PROPOSAL.md` §8.6, 2), is not built. Nothing here
+  forecloses it: the caches have one owner, the BSP, and only it writes
+  them.
 
 ### 6. Encryption, conversion, layout
 
