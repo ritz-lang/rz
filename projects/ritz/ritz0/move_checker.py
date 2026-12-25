@@ -1079,10 +1079,14 @@ class MoveChecker(MoveWalk):
 
     def _method_receiver_type(self, call: rast.MethodCall) -> Optional[rast.Type]:
         """The type `call`'s method is looked up on. Auto-deref means the
-        receiver may be a pointer to it."""
+        receiver may be a pointer to it. An element, or a field of one
+        (`v[i].f`), is typed as the place it is: `_receiver_type` leaves it
+        unknown."""
         ty = self._static_receiver_type(call)
         if ty is None:
             ty = self._receiver_type(call.expr)
+        if ty is None or (isinstance(ty, rast.NamedType) and ty.name == 'unknown'):
+            ty = self.types.resolve(self._place_type(call.expr))
         while isinstance(ty, (rast.PtrType, rast.RefType)):
             ty = self.types.resolve(ty.inner)
         return ty
