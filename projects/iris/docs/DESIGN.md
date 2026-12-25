@@ -1,7 +1,8 @@
 # Iris: the Ritz UI toolkit
 
 Status: **API signed off (2026-12-05).** The decisions in §1 and the API in
-§4 and §9 are accepted (§13). Nothing is open.
+§4 and §9 are accepted (§13). The live preview, reload and MCP server (§14)
+are designed and not built.
 
 Iris is how a Ritz program draws a user interface. You describe what the
 screen *is* as a tree of components built from your state, and Iris works out
@@ -748,3 +749,228 @@ can be imported together.
 3. **Accepted: no named arguments.** Ritz stays positional; optional props
    are modifiers. Revisit as a language question only if ritzlib shows many
    unreadable bool or number call sites.
+
+## 14. The live loop
+
+Status: **designed (2026-12-25), not built.** The build cards are in §14.9.
+
+The loop is: a person or an agent edits a `.ritz` view, and sees the real app
+redrawn, where they left it, within two seconds. Until V0 lands, seeing a
+change means building and booting the Prism image.
+
+### 14.1 Decisions
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Where the preview shows | **A browser tab fed PNG frames**, and `--png` for one frame with no window. Not an X11 or Wayland client. |
+| 2 | What runs in it | The app's own `App<M>` under the same `Host` that runs it on Prism, on a `DisplayPort` held in memory. |
+| 3 | Reload | **Rebuild, restart, replay the inputs.** Not a serialised State, not a message log, not a code swap. |
+| 4 | An agent's access | `iris-mcp`, a stdio MCP server over the same supervisor. Every tool answers for the sources as they are on disk. |
+| 5 | Running Prism | The same tools with `--prism`: pixels and raw input over QMP first, roles through §7.3's endpoint after. |
+| 6 | View syntax | **Nothing to add.** The one language gap is a derived `Debug` for enums, `Option` and `Vec`. |
+
+### 14.2 Where the two seconds go
+
+A throwaway preview of jamz (its real app and theme, `AngeloFace` over
+JetBrains Mono, 392 nodes at 400 by 480) was built with ritz1 on a 64-core
+host that other builds held at a load of about 30 to 40:
+
+| Change, from the save to the PNG on disk | Objects at `-O2` (today) | At `-O0` |
+|---|---|---|
+| One line of `jamz/lib/app.ritz` | 5.3 to 6.2 s | **2.3 s** |
+| One line of `iris/lib/ui/node.ritz` | 5.4 to 6.4 s | 2.4 s |
+| Nothing | 0.35 s | 0.4 s |
+
+The two builds draw the same pixels. For scale, a first build of jamz's five
+targets, with ritz1 built and part of the shared object cache warm, took 18 s.
+
+A view edit compiles 2 of the preview's 135 modules: the app, and the preview's entry,
+which is where every generic (`JamzApp`, `Ui`, `Host`) becomes code. That
+entry is nearly the whole cost:
+
+| Step | Seconds |
+|---|---|
+| ritz1 on the entry (440 functions, 2 MB of IR) | 0.8 |
+| clang `-O2` on it, today | 3.4 |
+| rllvm `-O0` on it instead | 0.5 |
+| link | 0.07 |
+| `rz` with every object cached, its own work | about 0.5 |
+| `./rz`'s check that the compiler is current | 0.2 to 0.3 |
+| lay out, paint and encode the PNG: at `-O2` / at `-O0` | 0.02 / 0.09 |
+
+So what stands between today and the target is one flag and then about 0.3 s:
+
+1. `rz` compiles every hosted module at `-O2` whatever the manifest says. A
+   preview's `[bin.<name>.flags]` gets `opt-level = 0`, which sends its
+   objects to rllvm.
+2. The supervisor runs `rz` itself and checks the compiler once, at start: 2.2 s.
+3. The rest comes from the half second `rz` spends with nothing to compile.
+
+The cost of `-O0` is a slower app: about 12 ms for each input, and five times
+as long for a first frame. That is enough to look at and click through, but
+the preview says nothing about an app's speed.
+
+### 14.3 The preview
+
+A package that wants a preview has one more Linux `[[bin]]`, `<package>-preview`,
+whose entry names its **scenes**: the app in a state worth looking at, over
+fake devices.
+
+```ritz
+# jamz's preview: its window over ramps and a sink that plays nothing.
+pub fn main(args: Span<StrView>) -> i32
+    run_preview(args, "jamz", jamz_theme(), [
+        Scene.new("stopped", stopped),
+        Scene.new("playing", playing).ticks(tick),
+        Scene.new("choosing a file", choosing),
+        Scene.new("a track that would not open", failed),
+    ])
+```
+
+`stopped` is a `fn() -> A`. A scene can also give `ticks`, the message that
+says time has passed; `answers`, what the app's own window does with a
+request such as jamz's file chooser; and `describe`, its State as text.
+A request with no `answers` is shown and does nothing.
+
+The scenes are the package's to write because an app can't be made without
+its devices: `JamzApp<S, O, K>` needs an opener and a sink, and only jamz
+knows a good fake. A scene is also the cheapest way back to a deep state,
+better than a long replay.
+
+`run_preview` is prism's `Host` on a `PreviewDisplay`, a `DisplayPort` whose
+buffers are memory and whose events come from the supervisor. So the preview
+takes the code path the desktop takes: configure, key mapping, the compose
+key, damage, size hints, close. It lives in `projects/iris-preview`, since
+Iris can't depend on prism.
+
+**Why a browser tab.** Development hosts are remote and headless, and a tab
+works through one forwarded port. No Ritz code speaks X11 or Wayland, so a
+window would be a new protocol client used by this tool alone, and it would
+still need a display. HTTP, JSON and the PNG encoder exist. jamz's
+frame is 10 kB. What it gives up is latency on a slow link, and seeing the
+app beside real windows, which is what §14.7 is for.
+
+The page can drive the app, so it listens on 127.0.0.1 only, wants the random
+token in the URL it printed, and checks the `Host` header, which keeps other
+web pages out.
+
+### 14.4 Reload: restart and replay
+
+The supervisor (`iris-preview jamz`) outlives the app. On a save it builds, starts
+the new binary, replays the **input log** to it and swaps the frame. A build
+that fails, or an app that dies, leaves the last good frame up with the error
+beside it.
+
+The log holds what the user did, not what the app was told: `click Button
+"Shuffle"`, `press Down`, `type "foo"`, `resize 400x480`, `wait 250`. A
+pointer step is kept by role, name and the offset in the node, so it still
+lands when the edit moved the button. When a step's node is gone the replay
+stops there and says so: `stopped at step 7 of 12: no Button "Shuffle"`.
+Time stands still between steps and moves only by a logged `wait`, so a
+replay, and a screenshot, comes out the same twice.
+
+| Way to keep the State | Why not |
+|---|---|
+| Serialise the State | It isn't plain data in practice: jamz's holds a deck, a sink, an opener and a file chooser. Ritz derives no serialiser, so each app would write and maintain one, and a changed field, the commonest edit after the view, breaks the file. |
+| Log the messages | Each app's `Msg` would need the same hand-written serialiser. Renaming a variant breaks the log. |
+| Swap the code in the process | It would save the link and the start, under 0.1 s of 2.3, and not the compile. It needs a dynamic loader and stable symbols for generic code, and a State whose layout changed is memory corruption. |
+| **Log the inputs** | Chosen. One vocabulary for every app, already `TestUi`'s, and no app code. |
+
+What it costs: about 12 ms an input at `-O0` (200 clicks on jamz took 2.4 s), so
+a log of a few dozen steps fits and one of hundreds doesn't. `reset` empties
+it. Replay also relies on `update` being pure: an app that reads a clock or a
+file by itself replays to a different State.
+
+### 14.5 `iris-mcp`
+
+The MCP server is a second way into the same supervisor: JSON-RPC on stdio, started by
+the agent's client, alive across the app's restarts. It serves the browser
+page too, so a person can watch.
+
+| Tool | Does |
+|---|---|
+| `open` | starts a package's preview on a scene; with no scene, lists them |
+| `screenshot` | the frame as a PNG, or one node's part of it |
+| `tree` | every node: role, name, value, state, rectangle |
+| `click`, `double_click`, `drag`, `wheel` | on a node by role and name, with `nth` for twins and `at` for a point in it |
+| `type`, `press` | text, or a key by its `Key` name |
+| `wait` | moves the app's time on |
+| `state` | the State as text |
+| `resize`, `theme` | the window's size and scale; the theme by name |
+| `check` | the findings of §14.6 |
+| `reset` | empties the input log and starts the scene again |
+
+Two rules make it safe to use without thinking about timing:
+
+- **A tool settles first.** If a source changed since the running build, the
+  tool builds, restarts and replays before it answers. An agent that edits and
+  asks for a screenshot can't be shown the old view. When the build fails, the
+  tool fails, with the compiler's message as its error.
+- **A tool that acts says what happened**: the effect the app asked for and
+  the lines of the tree that changed. A name that matches nothing is an error
+  that lists the nearest names.
+
+`state` is `{app:?}`. The derived `Debug` covers a struct of plain fields
+today, but not an enum, an `Option` or a `Vec`, so no real app's State prints;
+until that lands (V4) a scene's `describe` gives the text.
+
+### 14.6 What `check` reports
+
+`iris.ui.check` reads a laid-out `Ui` and returns findings, each with the
+node and its numbers. `TestUi` has it too, so a finding fixed once can be kept
+fixed by a test.
+
+- **Cut text**: glyph ink outside the text's box, with no `.truncate`.
+- **Overflow**: a child outside its parent's content box and not in a
+  `scroll`, or siblings of a row or column that overlap.
+- **Low contrast**: text under WCAG's 4.5 to 1 against the nearest filled
+  ancestor, or under 3 to 1 from 24 logical pixels. Text over an image or a
+  canvas is reported as not checked.
+- **Unnamed**: a focusable node with no accessible name.
+
+The throwaway preview already shows two of these in jamz. The equaliser's
+labels lose the right edge of their last letter: at 9 px a `0` reaches 7 px
+across and advances the pen 5, which a test that draws blocks for glyphs
+can't show. And its muted ink on the window is 4.3 to 1.
+
+### 14.7 On a running Prism
+
+The last look is at the real desktop: its compositor, its scale and the
+windows beside the app. `iris-mcp --prism SOCKET` offers the same tools there,
+in two steps:
+
+1. **Pixels and raw input.** The server speaks QMP itself. A screenshot is a
+   `screendump`, or a VNC read when the display is GL and `screendump` has
+   nothing to read; clicks go to a point and keys through
+   `input-send-event`, as `indium/tools/prism_session.py` does for the boot gates.
+2. **Roles and names**, through the accessibility endpoint §7.3 reserves: an
+   app's `Host` gives prismd its tree, prismd adds where the surface is, and a
+   guest command prints it, run over ssh. This reads what other windows say, so it is a
+   capability of the logged-in session, on only in development images.
+
+`check` and `tree` need step 2. `state`, `theme` and `reset` stay the
+preview's alone. There is no reload: a changed app reaches Prism in a new
+image, and through `rz install` once the desktop has it.
+
+### 14.8 The view syntax
+
+Plain Ritz with an indented child block (§4.3) is enough for this loop. The
+`<Msg>` noise is gone wherever the expected type is known (§12.1); what is
+left of it, in `imgview/lib/app.ritz`, is cleanup. A separate view language, read at run time,
+would reload faster, but it would be a second language beside Ritz, with its
+own expressions, errors and tools, to save about two seconds. If the target can't
+be met by §14.2's steps, this is the decision to reopen.
+
+### 14.9 Build cards
+
+| Id | Card | Needs |
+|---|---|---|
+| V0 | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
+| V1 | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
+| V2 | #7126: `iris.ui.check` | |
+| V3 | #7127: `iris-mcp` | V1, V2 |
+| V4 | #7128: derived `Debug` for enums, `Option`, `Vec` | |
+| V5 | #7129: `iris-mcp --prism` | V3 |
+
+V0 is useful alone: an agent that can run a command and open a PNG has the
+edit and view half of the loop.
