@@ -4,24 +4,38 @@
 # (`-...`, `(`, `!`). The walk is preorder. Children are sorted by name, so
 # the listing is stable. `.` and `..` are not visited again. A directory is
 # descended even when it itself is not selected. Symbolic links are not
-# descended and are neither `-type f` nor `-type d`.
+# followed: each path is tested as itself, so a link is only `-type l`.
 #
 # `-name` matches a shell glob against the base name (`*`, `?`, `[...]`,
-# `**`, via ritzlib.glob). `-type` is `f` or `d`. Primaries combine with
-# implicit and, `-a`/`-and`, `-o`/`-or`, and `!`/`-not`. `or` binds looser
-# than `and`, and `not` binds tighter than both. Parentheses group.
+# `**`, via ritzlib.glob). `-type` is `f`, `d` or `l`. `-empty` is an empty
+# file or directory. `-newer FILE` selects a path modified after FILE was.
+# `-mmin N` and `-mtime N` compare the age in whole minutes or days, and
+# `-size N[cwbkMG]` the size in units (512-byte blocks unless a suffix says
+# otherwise), rounded up; `+N` means more than N and `-N` less than N.
+# `-maxdepth N` and `-mindepth N` bound the levels below the start that are
+# printed; they hold for every path wherever they stand in the expression.
+# Primaries combine with implicit and, `-a`/`-and`, `-o`/`-or`, and
+# `!`/`-not`. `or` binds looser than `and`, and `not` binds tighter than
+# both. Parentheses group.
 #
-# Exit 0 when the walk finishes, 1 when the start path is missing or a
-# directory cannot be read, 2 when the expression is not valid.
+# Exit 0 when the walk finishes, 1 when the start path or a `-newer`
+# reference is missing or a directory cannot be read, 2 when the expression
+# is not valid.
 
-import ritzlib.fs { is_dir, is_file, path_basename, path_exists, path_join }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    lstat, mode_is_dir, mode_is_file, mode_is_link, path_basename, path_exists, path_join
+}
 import ritzlib.glob { glob_match }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_sub, div_floor }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { SplitPair, StrView }
+import ritzlib.sys { Stat }
+import ritzlib.time { now_unix_ns }
 import coreutils.dirnames { DirNames, dir_names }
 import coreutils.tool {
     EXIT_FAIL, EXIT_USAGE, ToolOutput, help_output, print_output, leads_with_help
@@ -29,12 +43,80 @@ import coreutils.tool {
 
 const USAGE: StrView = "find: walk a tree and print the paths an expression selects\nusage: find [PATH] [EXPRESSION]...\n"
 
+const NS_PER_SEC: i64 = 1000000000
+const SECS_PER_MINUTE: i64 = 60
+const SECS_PER_DAY: i64 = 86400
+# -size's unit when the number has no suffix.
+const BLOCK_BYTES: i64 = 512
+
+struct SizeUnit
+    suffix: StrView
+    bytes: i64
+
+const SIZE_UNITS: [6]SizeUnit = [
+    SizeUnit { suffix: "c", bytes: 1 },
+    SizeUnit { suffix: "w", bytes: 2 },
+    SizeUnit { suffix: "b", bytes: BLOCK_BYTES },
+    SizeUnit { suffix: "k", bytes: 1024 },
+    SizeUnit { suffix: "M", bytes: 1048576 },
+    SizeUnit { suffix: "G", bytes: 1073741824 }
+]
+
+# What a primary that takes one operand does with it.
+enum Operand
+    Glob
+    Kind
+    Reference
+    Minutes
+    Days
+    Bytes
+    MaxDepth
+    MinDepth
+
+struct OperandPrimary
+    name: StrView
+    operand: Operand
+
+const OPERAND_PRIMARIES: [8]OperandPrimary = [
+    OperandPrimary { name: "-name", operand: Operand.Glob },
+    OperandPrimary { name: "-type", operand: Operand.Kind },
+    OperandPrimary { name: "-newer", operand: Operand.Reference },
+    OperandPrimary { name: "-mmin", operand: Operand.Minutes },
+    OperandPrimary { name: "-mtime", operand: Operand.Days },
+    OperandPrimary { name: "-size", operand: Operand.Bytes },
+    OperandPrimary { name: "-maxdepth", operand: Operand.MaxDepth },
+    OperandPrimary { name: "-mindepth", operand: Operand.MinDepth }
+]
+
+# How a numeric primary compares: `-N`, `N` or `+N`.
+enum Cmp
+    Less
+    Exactly
+    More
+
+struct Bound
+    cmp: Cmp
+    n: i64
+
+impl Bound
+    fn holds(self: @Bound, value: i64) -> bool
+        match self.cmp
+            Less => value < self.n
+            Exactly => value == self.n
+            More => value > self.n
+
 # One primary or operator in the expression arena. A child is its index
 # in `Expr.nodes`.
 enum Node
     Name(StrView)               # the glob, a view of the argument
     File
     Dir
+    Link
+    Empty
+    Age(Bound, i64)             # whole units of this many seconds since the last change
+    Size(Bound, i64)            # units of this many bytes, rounded up
+    Newer(i64, i64)             # the reference's change: seconds, then nanoseconds
+    Depth                       # -maxdepth or -mindepth, kept in Expr; true for every path
     Not(i64)
     And(i64, i64)
     Or(i64, i64)
@@ -42,12 +124,25 @@ enum Node
 struct Expr
     nodes: Vec<Node>
     root: Option<i64>           # None selects every path
+    max_depth: Option<i64>      # None descends every level
+    min_depth: i64
+    now_sec: i64                # when the run began, which -mmin and -mtime measure from
+    now_nsec: i64
+
+impl Expr
+    # Whether the walk goes below a directory `depth` levels under the start.
+    fn descends(self: @Expr, depth: i64) -> bool
+        match self.max_depth
+            Some(max) => depth < max
+            None => true
 
 # Why an expression does not parse. The views borrow the arguments.
 enum FindError
     EndsEarly
     Unknown(StrView)
     BadType(StrView)
+    BadNumber(StrView)
+    NoReference(StrView, Errno)     # a -newer file that cannot be read
     Unclosed
     Extra(StrView)
 
@@ -58,21 +153,130 @@ impl FindError
             EndsEarly => format_into(@&out, "find: expression ends early\n")
             Unknown(tok) => format_into(@&out, "find: unknown {tok}\n")
             BadType(tok) => format_into(@&out, "find: unknown type {tok}\n")
+            BadNumber(tok) => format_into(@&out, "find: bad number {tok}\n")
+            NoReference(name, e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "find: {name}: {why}\n")
             Unclosed => format_into(@&out, "find: unclosed (\n")
             Extra(tok) => format_into(@&out, "find: extra {tok}\n")
         out
+
+    # A missing reference is a missing file, as a missing start path is; the
+    # rest are usage errors.
+    fn status(self: @FindError) -> i32
+        match *self
+            NoReference(_, _) => EXIT_FAIL
+            EndsEarly => EXIT_USAGE
+            Unknown(_) => EXIT_USAGE
+            BadType(_) => EXIT_USAGE
+            BadNumber(_) => EXIT_USAGE
+            Unclosed => EXIT_USAGE
+            Extra(_) => EXIT_USAGE
 
 struct Parsed
     start: StrView
     expr: Expr
 
 fn expr_new() -> Expr
-    Expr { nodes: vec_new<Node>(), root: None }
+    let now: i64 = now_unix_ns()
+    Expr {
+        nodes: vec_new<Node>(),
+        root: None,
+        max_depth: None,
+        min_depth: 0,
+        now_sec: now / NS_PER_SEC,
+        now_nsec: now % NS_PER_SEC,
+    }
 
 fn push_node(expr: @&Expr, node: Node) -> i64
     let id: i64 = expr.nodes.len()
     expr.nodes.push(node)
     id
+
+# `[+|-]DIGITS` and whatever follows the digits.
+fn parse_bound(text: StrView) -> Result<(Bound, StrView), FindError>
+    var cmp: Cmp = Cmp.Exactly
+    var rest: StrView = text
+    if text.starts_with("+")
+        cmp = Cmp.More
+        rest = text.skip(1)
+    else if text.starts_with("-")
+        cmp = Cmp.Less
+        rest = text.skip(1)
+    let split: SplitPair = rest.split_digits()
+    if split.before.len == 0
+        return Err(FindError.BadNumber(text))
+    match split.before.parse_i64()
+        Some(n) => Ok((Bound { cmp: cmp, n: n }, split.after))
+        None => Err(FindError.BadNumber(text))
+
+fn parse_whole_bound(text: StrView) -> Result<Bound, FindError>
+    let parsed: (Bound, StrView) = parse_bound(text)?
+    let (bound, unit) = parsed
+    if unit.len != 0
+        return Err(FindError.BadNumber(text))
+    Ok(bound)
+
+fn size_unit(suffix: StrView) -> Option<i64>
+    if suffix.len == 0
+        return Some(BLOCK_BYTES)
+    for unit in SIZE_UNITS
+        if unit.suffix.eq(suffix)
+            return Some(unit.bytes)
+    None
+
+fn parse_size(text: StrView) -> Result<Node, FindError>
+    let parsed: (Bound, StrView) = parse_bound(text)?
+    let (bound, suffix) = parsed
+    match size_unit(suffix)
+        Some(unit) => Ok(Node.Size(bound, unit))
+        None => Err(FindError.BadNumber(text))
+
+# A depth is a plain count: no sign.
+fn parse_depth(text: StrView) -> Result<i64, FindError>
+    let bound: Bound = parse_whole_bound(text)?
+    match bound.cmp
+        Exactly => Ok(bound.n)
+        Less => Err(FindError.BadNumber(text))
+        More => Err(FindError.BadNumber(text))
+
+fn parse_type(kind: StrView) -> Result<Node, FindError>
+    if kind.eq("f")
+        return Ok(Node.File)
+    if kind.eq("d")
+        return Ok(Node.Dir)
+    if kind.eq("l")
+        return Ok(Node.Link)
+    Err(FindError.BadType(kind))
+
+# The reference is read once, at parse time, and as itself if it is a link.
+fn parse_newer(name: StrView) -> Result<Node, FindError>
+    match lstat(name)
+        Ok(st) => Ok(Node.Newer(st.mtime_sec(), st.mtime_nsec()))
+        Err(e) => Err(FindError.NoReference(name, e))
+
+# What `tok` does with the argument after it, when it is a primary that
+# takes one.
+fn operand_of(tok: StrView) -> Option<Operand>
+    for primary in OPERAND_PRIMARIES
+        if primary.name.eq(tok)
+            return Some(primary.operand)
+    None
+
+fn operand_node(expr: @&Expr, operand: Operand, value: StrView) -> Result<Node, FindError>
+    match operand
+        Glob => Ok(Node.Name(value))
+        Kind => parse_type(value)
+        Reference => parse_newer(value)
+        Minutes => Ok(Node.Age(parse_whole_bound(value)?, SECS_PER_MINUTE))
+        Days => Ok(Node.Age(parse_whole_bound(value)?, SECS_PER_DAY))
+        Bytes => parse_size(value)
+        MaxDepth =>
+            expr.max_depth = Some(parse_depth(value)?)
+            Ok(Node.Depth)
+        MinDepth =>
+            expr.min_depth = parse_depth(value)?
+            Ok(Node.Depth)
 
 fn parse_primary(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
     if at >= args.len
@@ -84,23 +288,17 @@ fn parse_primary(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64
         if next >= args.len or not args[next].eq(")")
             return Err(FindError.Unclosed)
         return Ok((id, next + 1))
-    if tok.eq("-name")
-        if at + 1 >= args.len
-            return Err(FindError.EndsEarly)
-        let named: i64 = push_node(expr, Node.Name(args[at + 1]))
-        return Ok((named, at + 2))
-    if tok.eq("-type")
-        if at + 1 >= args.len
-            return Err(FindError.EndsEarly)
-        let kind: StrView = args[at + 1]
-        if kind.eq("f")
-            let file_id: i64 = push_node(expr, Node.File)
-            return Ok((file_id, at + 2))
-        if kind.eq("d")
-            let dir_id: i64 = push_node(expr, Node.Dir)
-            return Ok((dir_id, at + 2))
-        return Err(FindError.BadType(kind))
-    Err(FindError.Unknown(tok))
+    if tok.eq("-empty")
+        let empty_id: i64 = push_node(expr, Node.Empty)
+        return Ok((empty_id, at + 1))
+    match operand_of(tok)
+        Some(operand) =>
+            if at + 1 >= args.len
+                return Err(FindError.EndsEarly)
+            let node: Node = operand_node(expr, operand, args[at + 1])?
+            let id: i64 = push_node(expr, node)
+            Ok((id, at + 2))
+        None => Err(FindError.Unknown(tok))
 
 fn parse_not(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
     if at < args.len and (args[at].eq("!") or args[at].eq("-not"))
@@ -165,47 +363,90 @@ fn parse_find(args: Span<StrView>) -> Result<Parsed, FindError>
     expr.root = Some(root)
     Ok(Parsed { start: start, expr: expr })
 
-fn node_matches(expr: @Expr, id: i64, path: StrView) -> bool
+# Whole `unit`-second spans since `st` last changed, or None when the
+# difference does not fit an i64.
+fn age_in(expr: @Expr, st: @Stat, unit: i64) -> Option<i64>
+    let secs: i64 = checked_sub(expr.now_sec, st.mtime_sec())?
+    let whole: i64 = if st.mtime_nsec() > expr.now_nsec then checked_sub(secs, 1)? else secs
+    Some(div_floor(whole, unit))
+
+fn size_in(st: @Stat, unit: i64) -> i64
+    let bytes: i64 = st.byte_size()
+    if bytes % unit != 0 then bytes / unit + 1 else bytes / unit
+
+fn changed_after(st: @Stat, sec: i64, nsec: i64) -> bool
+    st.mtime_sec() > sec or (st.mtime_sec() == sec and st.mtime_nsec() > nsec)
+
+fn is_empty(path: StrView, st: @Stat) -> bool
+    let mode: i32 = st.type_mode()
+    if mode_is_file(mode)
+        return st.byte_size() == 0
+    if not mode_is_dir(mode)
+        return false
+    match dir_names(path)
+        Ok(names) => names.len() == 0
+        Err(_) => false
+
+fn node_matches(expr: @Expr, id: i64, path: StrView, st: @Stat) -> bool
     match expr.nodes.get(id)
         Name(glob) => glob_match(glob, path_basename(path))
-        File => is_file(path)
-        Dir => is_dir(path)
-        Not(inner) => not node_matches(expr, inner, path)
-        And(left, right) => node_matches(expr, left, path) and node_matches(expr, right, path)
-        Or(left, right) => node_matches(expr, left, path) or node_matches(expr, right, path)
+        File => mode_is_file(st.type_mode())
+        Dir => mode_is_dir(st.type_mode())
+        Link => mode_is_link(st.type_mode())
+        Empty => is_empty(path, st)
+        Age(bound, unit) =>
+            match age_in(expr, st, unit)
+                Some(age) => bound.holds(age)
+                None => false
+        Size(bound, unit) => bound.holds(size_in(st, unit))
+        Newer(sec, nsec) => changed_after(st, sec, nsec)
+        Depth => true
+        Not(inner) => not node_matches(expr, inner, path, st)
+        And(left, right) => node_matches(expr, left, path, st) and node_matches(expr, right, path, st)
+        Or(left, right) => node_matches(expr, left, path, st) or node_matches(expr, right, path, st)
 
-# Whether the expression selects `path`. No expression selects everything.
-fn selects(expr: @Expr, path: StrView) -> bool
+# Whether the expression selects `path`, whose status is `st`. No
+# expression selects everything.
+fn selects(expr: @Expr, path: StrView, st: @Stat) -> bool
     match expr.root
-        Some(id) => node_matches(expr, id, path)
+        Some(id) => node_matches(expr, id, path, st)
         None => true
 
-# Print `path` when selected, then walk it when it is a directory. True when
-# every directory below it could be read; each one that could not is an
-# error in `result`, where the walk met it.
-fn visit(expr: @Expr, path: StrView, result: @&ToolOutput) -> bool
-    if selects(expr, path)
+fn report(result: @&ToolOutput, path: StrView, e: Errno)
+    let why: StrView = e.message()
+    var message: String = string_new()
+    format_into(@&message, "find: {path}: {why}\n")
+    result.error(message.as_view())
+
+# Print `path`, `depth` levels below the start, when selected, then walk it
+# when it is a directory above -maxdepth. True when every path below it
+# could be read; each one that could not is an error in `result`, where the
+# walk met it.
+fn visit(expr: @Expr, path: StrView, depth: i64, result: @&ToolOutput) -> bool
+    let st: Stat = match lstat(path)
+        Ok(found) => found
+        Err(e) =>
+            report(result, path, e)
+            return false
+    if depth >= expr.min_depth and selects(expr, path, @st)
         result.line(path)
-    if not is_dir(path)
+    if not mode_is_dir(st.type_mode()) or not expr.descends(depth)
         return true
     let names: DirNames = match dir_names(path)
         Ok(listing) => listing
         Err(e) =>
-            let why: StrView = e.message()
-            var message: String = string_new()
-            format_into(@&message, "find: {path}: {why}\n")
-            result.error(message.as_view())
+            report(result, path, e)
             return false
     var all_read: bool = true
     for i in 0..names.len()
         let child: String = path_join(path, names.name(i))
-        if not visit(expr, child.as_view(), result)
+        if not visit(expr, child.as_view(), depth + 1, result)
             all_read = false
     all_read
 
 fn failed(error: FindError) -> ToolOutput
-    var out: String = string_new()
-    ToolOutput.new(EXIT_USAGE, out, error.describe())
+    let status: i32 = error.status()
+    ToolOutput.new(status, string_new(), error.describe())
 
 # The walk `args` (the program name at index 0) asks for, written live or
 # collected. Help and usage errors never start a walk, so they are left in
@@ -222,7 +463,7 @@ fn find_run(args: Span<StrView>, live: bool) -> ToolOutput
         format_into(@&err, "find: {missing}: no such file or directory\n")
         return ToolOutput.new(EXIT_FAIL, string_new(), err)
     var result: ToolOutput = if live then ToolOutput.live() else ToolOutput.empty()
-    if not visit(@parsed.expr, parsed.start, @&result)
+    if not visit(@parsed.expr, parsed.start, 0, @&result)
         result.status = EXIT_FAIL
     result
 
