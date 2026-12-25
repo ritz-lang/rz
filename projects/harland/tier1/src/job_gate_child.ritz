@@ -6,12 +6,13 @@
 #             is refused with Perm (no SPAWN on its job)
 #   spawner   exact caps, seeded NAMESPACE and SPAWN|GRANT on its job:
 #             holds those two only, starts `job_gate_child noop`, and is
-#             refused its own trace (Perm: no TRACE)
+#             refused a trace in its own job (Perm: no TRACE)
 #   nofs      exact caps, seeded SPAWN|GRANT on its job: holds that only,
 #             and its spawn is refused with Perm (no filesystem)
 #   inherit   an ordinary child: holds a JOB handle on its own job that
-#             can spawn (noop runs), grant (into itself) and trace (itself,
-#             not init, which is in no job under it), not end it or list it
+#             can spawn (noop runs), grant (into itself) and trace (its own
+#             job, not init, which is in no job under it), not end it or
+#             list it
 #   noop      exit 0
 #   wait      read stdin until it ends, then exit 0
 #
@@ -20,7 +21,6 @@
 import ritzlib.cap { CAP_RIGHT_SEND, CapHandle, ChannelPair, channel_create, seeded_handle }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.harland.trace_event { SyscallEvent }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.job { Job, CAP_TYPE_JOB, job_of }
 import ritzlib.option { Option }
@@ -28,7 +28,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.os.pid { process_id }
-import ritzlib.trace { TraceDrain, trace_read }
+import ritzlib.trace { Tracer }
 
 const SELF: StrView = "/test/job_gate_child"
 const SEED_SCAN: u32 = 16
@@ -57,16 +57,11 @@ fn refused(code: i32) -> i32
         Ok(_) => code
         Err(e) => if e.code() == Errno.Perm.code() then 0 else code + 1
 
-# Read one of `pid`'s syscall events.
-fn trace_one(pid: u64) -> Result<TraceDrain, Errno>
-    var events: [1]SyscallEvent
-    trace_read(pid, @events)
-
-# Reading `pid`'s events is refused with Errno.Perm.
-fn trace_refused(pid: u64) -> bool
-    match trace_one(pid)
+# Tracing `pid` is refused with `want`.
+fn trace_refused(pid: u64, want: Errno) -> bool
+    match Tracer.attach(pid)
         Ok(_) => false
-        Err(e) => e.code() == Errno.Perm.code()
+        Err(e) => e.code() == want.code()
 
 fn bare() -> i32
     if held_count() != 0
@@ -86,7 +81,7 @@ fn spawner() -> i32
             if status != 0
                 return 2
         Err(_) => return 3
-    if trace_refused(process_id() as u64) then 0 else 4
+    if trace_refused(process_id() as u64, Errno.Perm) then 0 else 4
 
 fn nofs() -> i32
     if held_count() != 1 or not seeded_handle(0).is_type(CAP_TYPE_JOB)
@@ -127,12 +122,11 @@ fn inherit() -> i32
     match job.end()
         Ok(_) => return 6
         Err(_) => pass
-    match trace_one(me as u64)
-        Ok(drain) =>
-            if drain.count != 1
-                return 7
-        Err(_) => return 7
-    if trace_refused(INIT_PID) then 0 else 8
+    # The right is looked at first: with it, the caller is refused only as
+    # no target of its own.
+    if not trace_refused(me as u64, Errno.Inval)
+        return 7
+    if trace_refused(INIT_PID, Errno.Perm) then 0 else 8
 
 # Read stdin until it ends: 0, or 1 if a read fails.
 fn wait_for_eof() -> i32

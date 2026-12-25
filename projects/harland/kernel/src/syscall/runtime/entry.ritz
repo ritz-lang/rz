@@ -16,7 +16,7 @@ import fs.syscall { fs_settle_parked }
 import arch.x86_64.percpu { cpu_index }
 import proc.table { PROC_BSP_CPU }
 import proc.forwards { Caller, forwards_caller }
-import trace.log { trace_note, trace_lock_init }
+import trace.log { CallStart, trace_lock_init, trace_start }
 import proc.sched { sched_forward, sched_return_home, sched_user_safe_point }
 import syscall.runtime.filefault { file_call_begin, file_call_end, frames_keep_some }
 import syscall.stack { syscall_stack_init, syscall_stack_check }
@@ -40,7 +40,9 @@ import syscall.runtime.blockkey {
 }
 import debug.rdb { rdb_line_init }
 import syscall.runtime.prof { sys_prof_start_handler, sys_prof_stop_handler, sys_prof_drain_handler }
-import syscall.runtime.trace { sys_trace_read_handler }
+import syscall.runtime.trace {
+    sys_trace_attach_handler, sys_trace_detach_handler, sys_trace_read_handler,
+}
 import syscall.runtime.net {
     sys_net_info_handler, sys_net_addr_handler, sys_net_attach_handler, sys_net_publish_handler,
     sys_net_publish_async_handler,
@@ -275,6 +277,8 @@ fn syscall_table_init()
     syscall_register(Syscall.Reboot, sys_reboot_handler)
     syscall_register(Syscall.BootProgress, sys_boot_progress_handler)
     syscall_register(Syscall.TraceRead, sys_trace_read_handler)
+    syscall_register(Syscall.TraceAttach, sys_trace_attach_handler)
+    syscall_register(Syscall.TraceDetach, sys_trace_detach_handler)
     syscall_register(Syscall.FbInfo, sys_fb_info_handler)
     syscall_register(Syscall.FbMap, sys_fb_map_handler)
     syscall_register(Syscall.FbEpoch, sys_fb_epoch_handler)
@@ -436,14 +440,17 @@ pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.NoSys as i64
     let cpu: i32 = cpu_index()
     let who: Option<Caller> = forwards_caller()
+    # Before the forward is counted: a traced call's record says whether one was.
+    let start: CallStart = trace_start(who, cpu)
     let forwarded: bool = callsite_is_forwarded(cpu, rax, rdi, rdx, who)
     if forwarded
         sched_forward()
         let _ = fs_settle_parked()
+    if start.is_traced()
+        start.entering(rax, [rdi, rsi, rdx, r10])
     let result: i64 = dispatch_to_end(rax, rdi, rsi, rdx, r10)
-    match who
-        Some(c) => trace_note(c.slot, c.pid, rax, result)
-        None => pass
+    if start.is_traced()
+        start.returned(rax, [rdi, rsi, rdx, r10], result)
     syscall_stack_check()
     # A Ctrl-C that arrived during the syscall kills the foreground process
     # now, before it returns to ring 3. The console is the BSP's:
