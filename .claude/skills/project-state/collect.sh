@@ -64,8 +64,12 @@ LAYERS = {
     # rperf: the iperf-style network benchmark that ships in the image.
     # authd: the account service (USERS.md). lx: the Linux personality,
     # the lx launcher and the lxk guest kernel (POSIX_PERSONALITY.md).
+    # wx: its Windows counterpart, the ntk guest kernel
+    # (WINDOWS_PERSONALITY.md). rosetta: wx's Wine fork.
+    # hexdump, zloc: command-line tools that ship in the image.
     "3 · OS / userland": ["indium", "rzsh", "ls", "coreutils", "dash", "rperf",
-                          "authd", "lx", "oci"],
+                          "authd", "lx", "wx", "rosetta", "oci", "hexdump",
+                          "zloc"],
     # imaging: the PNG/JPEG codecs that feed Indium's splash and Prism's
     # compositor, so one RGBA image format across the desktop.
     # doom: the DOOM port, a fullscreen Prism client and the desktop's
@@ -74,15 +78,16 @@ LAYERS = {
     # model under rich-text editing. imgview: the image viewer's engine.
     # panic-panda: the Vulkan demo in a Prism window. vidz: the video
     # player. vulkan-samples: the Khronos Vulkan samples on the guest GPU.
+    # venus: the Vulkan driver that forwards to the host GPU.
     "4 · Desktop": ["prism", "angelo", "iris", "imaging", "doom", "jamz",
                     "audio", "media", "richtext", "imgview", "panic-panda",
-                    "vidz", "vulkan-samples"],
+                    "vidz", "vulkan-samples", "venus"],
     # buddhafinger: AGAST project 72, the editor.
-    # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes,
-    # here until P9/P10 get a row of their own.
+    # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes.
     # calc: the Tempest calculator's engine. steven: the Claude client.
+    # adele: the agent that runs Steven in a room.
     "5 · Productivity": ["tempest", "lexis", "sage", "nexus", "buddhafinger",
-                         "deckard", "rythoz", "z8", "calc", "steven"],
+                         "deckard", "rythoz", "z8", "calc", "steven", "adele"],
     # builder: AGAST project 73, the CI builder image (no .ritz).
     "Foundation · Server & infra": ["valet", "zeus", "spire", "http", "cryptosec",
                                     "squeeze", "mausoleum", "tome", "goliath",
