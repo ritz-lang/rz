@@ -1,56 +1,154 @@
-# TraceRead (0xB13): copy one process's syscall events to the caller.
+# Harland Syscall Runtime - syscall traces (docs/TRACING.md, "Syscall trace")
 #
-# rdi is the target pid, rsi the buffer, rdx its length in bytes, r10 an
-# optional pointer that receives the dropped count (0 to ignore). The
-# caller needs a JOB handle with TRACE on the target's job or on a job
-# above it. The events are staged on this stack and copied to the caller's
-# pages after the ring's lock is released. docs/TRACING.md, "Syscall trace".
+#   trace_attach(pid, events) -> the TSC's rate in Hz: record `pid`'s
+#                         syscalls from its next one on, keeping the last
+#                         `events` unread; needs TRACE on its job or above
+#   trace_read(pid, buf, len, *dropped) -> bytes of whole events, once there
+#                         is one; 0 when `pid` has exited and all were read
+#   trace_detach(pid) -> 0: stop, and free the ring
+#
+# The right is checked at attach; the trace is then the caller's until it
+# detaches or exits. All three run on the BSP, whose heap the rings are in.
 
 import ritzlib.endian { endian_write_u64_le }
-import ritzlib.harland.trace_event { SYSCALL_EVENT_LEN }
+import ritzlib.harland.trace_event {
+    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_READ_EVENTS, TRACE_RING_EVENTS_MAX,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
+import arch.x86_64.tsc { tsc_hz }
+import io { disable_interrupts, enable_interrupts }
+import mm.heap { kalloc, kfree }
 import mm.uptr { uptr_check_write }
-import proc.table { proc_current_pid }
+import proc.sched { sched_block }
+import proc.table {
+    BLOCK_TRACE, PROC_ZOMBIE, proc_block, proc_current, proc_current_pid, proc_reap_pending,
+    proc_slot_of, proc_state, proc_unblock_current,
+}
 import syscall.errno { Errno }
 import syscall.runtime.job { job_traces_process }
-import trace.log { trace_read_wire }
-import trace_abi.ring { TracePermit, TraceReader, TRACE_CAP }
+import trace.log { AttachError, trace_attach, trace_detach, trace_end, trace_read, trace_take_held }
+import trace_abi.ring { Drain }
+import trace_abi.trace { TraceRead }
 
 const DROPPED_LEN: i64 = 8
 
-# The caller's permit to read process `target`.
-fn permit_for(target: u64) -> TracePermit
-    if job_traces_process(target) then TracePermit.Held else TracePermit.Denied
+# A read's events between the trace's lock and the caller's pages. Only the
+# BSP runs TraceRead and it does not sleep between the two, so one serves
+# every reader.
+var g_stage: [TRACE_READ_EVENTS]SyscallEvent
 
-# Bytes written, or -errno. A denied read writes nothing and leaves the ring.
-pub fn sys_trace_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    let me: u64 = proc_current_pid()
-    let reader: TraceReader = TraceReader { pid: me, permit: permit_for(rdi) }
-    if not reader.may_read(rdi)
+# Memory for `events` events from the kernel heap, or None when it is out.
+fn ring_alloc(events: i64) -> Option<[SyscallEvent]>
+    let base: *u8 = kalloc(events as u64 * sizeof(SyscallEvent) as u64)
+    if base == null
+        return None
+    Some(span_from_ptr<SyscallEvent>(base as *SyscallEvent, events))
+
+fn ring_free(slots: [SyscallEvent])
+    kfree(slots.ptr as *u8)
+
+# Whether process `pid` has exited and waits for its parent to collect it.
+fn has_exited(pid: u64) -> bool
+    match proc_slot_of(pid)
+        Some(row) => proc_state(row) == PROC_ZOMBIE
+        None => true
+
+# trace_attach(pid, events): Perm without TRACE over the process's job, or
+# for no such process; Inval for the caller itself or a size out of range;
+# Srch once it has exited; Busy when it is traced already; NoMem; Again when
+# the kernel holds all the traces it can.
+pub fn sys_trace_attach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not job_traces_process(rdi)
         return Errno.Perm as i64
-    let max_bytes: u64 = (TRACE_CAP * SYSCALL_EVENT_LEN) as u64
-    let capped: u64 = if rdx < max_bytes then rdx else max_bytes
-    let bytes: i64 = capped as i64
-    if bytes > 0 and uptr_check_write(rsi as *u8, capped) != 0
+    let me: u64 = proc_current_pid()
+    if rdi == me or rsi == 0 or rsi > TRACE_RING_EVENTS_MAX as u64
+        return Errno.Inval as i64
+    if has_exited(rdi)
+        return Errno.Srch as i64
+    let slots: [SyscallEvent] = match ring_alloc(rsi as i64)
+        Some(s) => s
+        None => return Errno.NoMem as i64
+    match trace_attach(rdi, me, slots)
+        Ok(_) => tsc_hz() as i64
+        Err(e) =>
+            ring_free(slots)
+            match e
+                AttachError.NoProcess => Errno.Srch as i64
+                AttachError.Busy => Errno.Busy as i64
+                AttachError.NoRoom => Errno.Again as i64
+
+# trace_detach(pid): Srch when the caller does not trace it.
+pub fn sys_trace_detach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match trace_detach(rdi, proc_current_pid())
+        Some(slots) =>
+            ring_free(slots)
+            0
+        None => Errno.Srch as i64
+
+# Process `pid` is exiting: the traces it holds stop, and its own ends.
+pub fn trace_process_exited(pid: u64)
+    trace_end(pid)
+    loop
+        match trace_take_held(pid)
+            Some(slots) => ring_free(slots)
+            None => return
+
+# What a read of `target` by `me` returns now, or None when it is to wait.
+fn look(target: u64, me: u64, out: [SyscallEvent]) -> Option<Result<Drain, Errno>>
+    let found: TraceRead = match trace_read(target, me, out)
+        Some(r) => r
+        None => return Some(Err(Errno.Srch))
+    match found
+        TraceRead.Events(drained) => Some(Ok(drained))
+        TraceRead.Finished => Some(Ok(Drain { count: 0, dropped: 0 }))
+        TraceRead.Empty => None
+
+# The caller's next events of `target` in `out`, or an empty Drain once
+# `target` has exited and none are left; the caller sleeps until either.
+# Err(Srch) when it does not trace `target`, Err(Again) when it is itself
+# told to exit.
+fn next_events(target: u64, out: [SyscallEvent]) -> Result<Drain, Errno>
+    let me: u64 = proc_current_pid()
+    var outcome: Result<Drain, Errno> = Err(Errno.Again)
+    disable_interrupts()
+    while not proc_reap_pending(proc_current())
+        # Blocked before the look: an event recorded on another CPU after it
+        # finds this process blocked and wakes it.
+        proc_block(BLOCK_TRACE, target)
+        match look(target, me, out)
+            Some(answer) =>
+                outcome = answer
+                break
+            None => pass
+        # A kill between the loop's check and proc_block woke nobody.
+        if not proc_reap_pending(proc_current())
+            sched_block()
+    proc_unblock_current()
+    enable_interrupts()
+    outcome
+
+# trace_read(pid, buf, len, *dropped): Srch when the caller does not trace
+# `pid`, Inval when `len` is under one event. `dropped` may be null.
+pub fn sys_trace_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let room: u64 = rdx / SYSCALL_EVENT_LEN as u64
+    if room == 0
+        return Errno.Inval as i64
+    let events: i64 = if room < TRACE_READ_EVENTS as u64 then room as i64 else TRACE_READ_EVENTS
+    let bytes: i64 = events * SYSCALL_EVENT_LEN
+    if uptr_check_write(rsi as *u8, bytes as u64) != 0
         return Errno.Fault as i64
     if r10 != 0 and uptr_check_write(r10 as *u8, DROPPED_LEN as u64) != 0
         return Errno.Fault as i64
-    # Under one event nothing is read, so the ring keeps its loss for a
-    # read that can report it.
-    if bytes < SYSCALL_EVENT_LEN
-        return 0
-    var raw: [TRACE_CAP * SYSCALL_EVENT_LEN]u8
-    let staged: [u8] = @raw
-    match trace_read_wire(reader, rdi, staged[0..bytes])
-        Err(_) => Errno.Perm as i64
-        Ok(drained) =>
-            let wrote: i64 = drained.count * SYSCALL_EVENT_LEN
-            if wrote > 0
-                let dest: [u8] = span_from_ptr<u8>(rsi as *u8, wrote)
-                dest.copy_from(staged[0..wrote])
-            if r10 != 0
-                var dropped: [DROPPED_LEN]u8
-                endian_write_u64_le(@dropped, 0, drained.dropped)
-                let dout: [u8] = span_from_ptr<u8>(r10 as *u8, DROPPED_LEN)
-                dout.copy_from(@dropped)
-            wrote
+    let stage: [SyscallEvent] = @g_stage
+    let drained: Drain = match next_events(rdi, stage[0..events])
+        Ok(d) => d
+        Err(e) => return e as i64
+    let dest: [u8] = span_from_ptr<u8>(rsi as *u8, bytes)
+    for i in 0..drained.count
+        if not stage[i].store(dest, i * SYSCALL_EVENT_LEN)
+            unreachable("a drain is within the events asked for")
+    if r10 != 0
+        endian_write_u64_le(span_from_ptr<u8>(r10 as *u8, DROPPED_LEN), 0, drained.dropped)
+    drained.count * SYSCALL_EVENT_LEN

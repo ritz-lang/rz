@@ -50,7 +50,8 @@ PROC_NAME_MAX = 32
 
 # proc/table.ritz's PROC_* states and BLOCK_* reasons.
 STATES = {0: "free", 1: "running", 2: "blocked", 3: "zombie"}
-BLOCKS = {0: "none", 1: "child", 2: "tty", 3: "irq", 4: "wait", 5: "pipe", 6: "pty", 7: "job"}
+BLOCKS = {0: "none", 1: "child", 2: "tty", 3: "irq", 4: "wait", 5: "pipe", 6: "pty", 7: "job",
+          8: "vcpu", 9: "pool", 10: "trace"}
 
 # The kernel globals read, by their unmangled name.
 SYMBOLS = (

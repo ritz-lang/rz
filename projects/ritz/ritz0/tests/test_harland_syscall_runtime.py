@@ -115,8 +115,11 @@ AREAS = {
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
     "vf": ["sys_vf_grant_handler"],
-    # TraceRead (0xB13): one process's syscall events, behind TRACE on its job.
-    "trace": ["sys_trace_read_handler"],
+    # TraceRead, TraceAttach and TraceDetach (0xB13, 0xB18, 0xB19): one
+    # process's syscall events, behind TRACE on its job. trace_process_exited
+    # is process.ritz's, for a traced or tracing process's exit.
+    "trace": ["sys_trace_read_handler", "sys_trace_attach_handler", "sys_trace_detach_handler",
+              "trace_process_exited"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -383,8 +386,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
     # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup);
-    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B).
-    assert len(regs) == 145, regs
+    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B);
+    # 147 with TraceAttach and TraceDetach (0xB18, 0xB19).
+    assert len(regs) == 147, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
