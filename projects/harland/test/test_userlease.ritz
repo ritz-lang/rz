@@ -1,0 +1,179 @@
+# mm/userlease.ritz: what becomes of the pages a system call holds when they
+# are taken away while it is parked. The wait for a page is the test's own.
+
+import ritzlib.option { Option }
+import mm.object { MAPPING_WRITE, Mark, PageRun, Round, object_mark }
+import mm.pageround { object_revoke, object_round }
+import mm.pagewait { page_wait_end }
+import mm.pmm { pmm_get_free_pages }
+import mm.userlease {
+    Outcome, Waited, user_lease_begin, user_lease_end, user_lease_forget, user_lease_held,
+    user_lease_lost, user_lease_page, user_lease_release, user_lease_restore,
+}
+import mm.uptr { UPTR_OK }
+import proc.table { proc_set_current }
+import syscall.errno { Errno }
+import test.support.file_pages {
+    A, BASE, PAGER, at, fresh, is_writable, leaf, made, map, seen, supply,
+}
+
+const PAGES: u64 = 8
+
+var g_id: u64 = 0
+var g_waits: i64 = 0
+
+# A call of process A starts, with an object of PAGES reserved pages mapped.
+[[test_helper]]
+fn call_starts()
+    fresh()
+    user_lease_forget(A)
+    page_wait_end(A)
+    g_id = made(PAGES)
+    g_waits = 0
+    map(A, BASE, g_id, 0, PAGES, MAPPING_WRITE)
+    proc_set_current(A)
+    user_lease_begin(A)
+
+fn checks(page: u64, writes: bool) -> bool
+    user_lease_page(at(page), writes) == UPTR_OK
+
+fn all_pages() -> PageRun
+    PageRun { first: 0, count: PAGES }
+
+# The pager answers at once, with every page.
+[[test_helper]]
+fn supplied(pager: u64) -> Waited
+    g_waits += 1
+    page_wait_end(A)
+    supply(g_id, 0, PAGES, true)
+    Waited.Answered
+
+fn refused(pager: u64) -> Waited
+    g_waits += 1
+    page_wait_end(A)
+    Waited.Refused(Errno.NoDev)
+
+fn killed(pager: u64) -> Waited
+    page_wait_end(A)
+    Waited.Killed
+
+fn waits_for(o: Outcome) -> u64
+    match o
+        Wait(pager) => pager
+        Whole => 0
+        Lost(_) => 0
+
+fn is_lost(o: Outcome, why: Errno) -> bool
+    match o
+        Lost(e) => e == why
+        Whole => false
+        Wait(_) => false
+
+fn is_whole(o: Outcome) -> bool
+    match o
+        Whole => true
+        Lost(_) => false
+        Wait(_) => false
+
+[[test]]
+fn test_a_check_of_an_absent_page_fails_and_names_the_pager()
+    call_starts()
+    assert not checks(0, false), "the page is not there"
+    assert not user_lease_held(), "so nothing is held"
+    assert waits_for(user_lease_end(A)) == PAGER, "the call is to run again after this pager"
+
+[[test]]
+fn test_a_held_page_is_brought_back_after_an_eviction()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(3, false), "the page is there"
+    assert user_lease_held(), "and held"
+    assert object_round(g_id, all_pages(), Round.Evict) == PAGES, "every page goes"
+    assert leaf(A, at(3)) == 0, "out of the page table too"
+    user_lease_restore(supplied)
+    assert g_waits == 1, "the pager is waited for once"
+    assert seen(A, at(3)) == 3, "and the page is as it was"
+    assert is_whole(user_lease_end(A)), "nothing stood in the call's way"
+
+[[test]]
+fn test_a_page_held_to_be_written_is_writable_again_after_a_clean()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(2, true), "a reserved page takes a store"
+    let _ = object_round(g_id, all_pages(), Round.Clean)
+    let _ = object_mark(g_id, all_pages(), Mark.Reserve)
+    assert not is_writable(A, at(2)), "a clean page is read-only"
+    user_lease_restore(refused)
+    assert is_writable(A, at(2)), "the call can store again"
+    assert g_waits == 0, "with no wait: the page never left"
+
+[[test]]
+fn test_a_page_lost_for_good_is_replaced_and_the_call_fails()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(1, true), "the page is there"
+    let _ = object_revoke(g_id, Errno.NoDev, false)
+    user_lease_restore(refused)
+    assert is_writable(A, at(1)), "a copy half way through goes on, into a scratch frame"
+    assert is_lost(user_lease_end(A), Errno.NoDev), "the call comes to the pager's errno"
+    assert leaf(A, at(1)) == 0, "the program never sees the scratch frame"
+
+[[test]]
+fn test_a_call_that_asks_about_a_loss_answers_for_itself()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(1, false), "the page is there"
+    assert user_lease_lost().is_none(), "nothing is lost yet"
+    let _ = object_revoke(g_id, Errno.NoDev, false)
+    user_lease_restore(refused)
+    match user_lease_lost()
+        Some(why) =>
+            assert why == Errno.NoDev, "the pager's errno"
+        None =>
+            assert false, "the page is lost"
+    assert is_whole(user_lease_end(A)), "so the call's own result stands"
+    assert leaf(A, at(1)) == 0, "and the scratch frame is out"
+
+[[test]]
+fn test_a_kill_during_the_wait_loses_the_page()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(1, false), "the page is there"
+    let _ = object_round(g_id, all_pages(), Round.Evict)
+    user_lease_restore(killed)
+    assert is_lost(user_lease_end(A), Errno.Io), "the call ends"
+
+[[test]]
+fn test_a_released_page_is_not_brought_back()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(4, false), "the page is there"
+    user_lease_release()
+    assert not user_lease_held(), "nothing is held"
+    let _ = object_round(g_id, all_pages(), Round.Evict)
+    user_lease_restore(supplied)
+    assert g_waits == 0, "no pager is waited for"
+    assert leaf(A, at(4)) == 0, "the page stays away"
+    assert not checks(4, false), "and another check says so"
+
+[[test]]
+fn test_every_run_of_a_buffer_is_held()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    for page in [0, 1, 2, 5, 6]
+        assert checks(page as u64, true), "the page is there"
+    let _ = object_round(g_id, all_pages(), Round.Clean)
+    let _ = object_mark(g_id, all_pages(), Mark.Reserve)
+    user_lease_restore(refused)
+    for page in [0, 1, 2, 5, 6]
+        assert is_writable(A, at(page as u64)), "each page can be written again"
+
+[[test]]
+fn test_a_process_that_goes_gives_its_two_frames_back()
+    call_starts()
+    supply(g_id, 0, PAGES, true)
+    assert checks(0, false), "the page is there"
+    let _ = user_lease_end(A)
+    let before: u64 = pmm_get_free_pages()
+    user_lease_forget(A)
+    assert pmm_get_free_pages() == before + 2, "its ranges' and the scratch frame"

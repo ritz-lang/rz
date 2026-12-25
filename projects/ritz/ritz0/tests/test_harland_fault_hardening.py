@@ -137,7 +137,8 @@ def test_vmm_frees_no_device_frame():
     m_shm = re.search(r"^pub const PTE_SHM: u64 = (\d+)$", src, re.M)
     assert m_shm and int(m_shm.group(1)) in (1 << 10, 1 << 11), "vmm.ritz defines no PTE_SHM on a free OS bit"
     # A PTE_IMAGE leaf is a shared program page: its program owns the frame.
-    assert re.search(r"^const PTE_NOT_OWNED: u64 = PTE_DEVICE \| PTE_SHM \| PTE_IMAGE$", src, re.M)
+    # A PTE_OBJECT leaf is a page of a file: its memory object does.
+    assert re.search(r"^const PTE_NOT_OWNED: u64 = PTE_DEVICE \| PTE_SHM \| PTE_IMAGE \| PTE_OBJECT$", src, re.M)
     assert re.search(r"if \(pt_entry & PTE_PRESENT\) != 0 and \(pt_entry & PTE_NOT_OWNED\) == 0\n"
                      r"\s+pmm_free_page\(pt_entry & PTE_ADDR_MASK\)", body), body
 

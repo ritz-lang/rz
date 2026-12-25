@@ -1046,7 +1046,7 @@ def test_openat_and_mkdirat_handlers_resolve_the_base():
     for name in ("sys_openat_handler", "sys_mkdirat_handler"):
         body = _fn(file, name)
         assert "at_base(rdi as i32)" in body, body
-        assert "uptr_validate_string(rsi as *u8, 4096)" in body, body
+        assert "user_cstr_raw(rsi)" in body, body
     base = _fn(file, "at_base")
     assert "proc_cwd()" in base, base
     assert "fs_dir_abs_path(dirfd)" in base, base

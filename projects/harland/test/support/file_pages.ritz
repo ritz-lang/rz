@@ -1,0 +1,171 @@
+# file_pages: objects, two processes' page tables and a small RAM for the host
+# tests of mm/filemap.ritz and what stands on it, with stubs of what the
+# modules under test take from the rest of the kernel.
+
+import ritzlib.result { Result }
+import mm.filemap {
+    FileTouch, How, MapAsk, filemap_abandon, filemap_add, filemap_touch, filemap_unmap,
+}
+import mm.object {
+    ObjectFacts, ObjectTag, object_facts, object_irqsave, object_make, object_supply,
+    object_table_init,
+}
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_off, pmm_init, pmm_irqsave, pmm_mark_region_free,
+}
+import mm.vmm {
+    PTE_ADDR_MASK, PTE_WRITABLE, phys_to_virt, vmm_pte_in, vmm_set_physmap_offset,
+    vmm_set_walk_pml4, vmm_zero_frame,
+}
+import syscall.errno { Errno }
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    pass
+
+pub fn lapic_eoi()
+    pass
+
+pub fn ap_call_run(kind: u32) -> i32
+    0
+
+pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
+    0
+
+pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+    0
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    pass
+
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+pub fn channel_object_bits(object_id: u64) -> u32
+    0
+
+pub const RAM_PAGES: u64 = 2048
+pub const RAM_BYTES: i64 = 8392704      # (RAM_PAGES + 1) * PAGE_SIZE: room to align
+var g_bitmap: [256]u8
+var g_ram: [RAM_BYTES]u8
+
+pub const PAGER: u64 = 7
+pub const NOBODY: u64 = 0
+pub const BASE: u64 = 0x80_0000_0000    # the mmap region's first address
+
+# Two processes: their slots and their page tables.
+pub const A: i32 = 1
+pub const B: i32 = 2
+var g_spaces: [3]u64 = [0; 3]
+
+[[test_helper]]
+pub fn fresh()
+    pmm_irqsave(false)
+    object_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bitmap[0], RAM_PAGES)
+    pmm_mark_region_free(PAGE_SIZE, (RAM_PAGES - 1) * PAGE_SIZE)
+    assert object_table_init(), "the table has its memory"
+    for slot in 1..3
+        filemap_abandon(slot as i32)
+        g_spaces[slot] = pmm_alloc_page()
+        vmm_zero_frame(g_spaces[slot])
+
+[[test_helper]]
+pub fn made(pages: u64) -> u64
+    match object_make(PAGER, ObjectTag { pool: 1, dataset: 2, inode: 3 }, pages, false)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "an object is made"
+            0
+
+# Give `id` pages `first` up to `end`, each holding its own number.
+[[test_helper]]
+pub fn supply(id: u64, first: u64, end: u64, reserved: bool)
+    for page in first..end
+        let frame: u64 = pmm_alloc_page()
+        *(phys_to_virt(frame) as *u64) = page
+        assert object_supply(id, page, frame, reserved).is_ok(), "an absent page takes a frame"
+
+# The page table of the process in slot `slot`.
+pub fn space(slot: i32) -> u64
+    g_spaces[slot]
+
+pub fn asked(slot: i32, base: u64, id: u64, first: u64, pages: u64, flags: u32) -> Result<(), Errno>
+    filemap_add(slot, MapAsk {
+        base: base, pages: pages, object: id, first: first, pml4: g_spaces[slot], pid: slot as u32,
+        flags: flags,
+    })
+
+[[test_helper]]
+pub fn map(slot: i32, base: u64, id: u64, first: u64, pages: u64, flags: u32)
+    assert asked(slot, base, id, first, pages, flags).is_ok(), "the range is mapped"
+
+pub fn touch_as(slot: i32, vaddr: u64, how: How, serves: u64) -> FileTouch
+    vmm_set_walk_pml4(g_spaces[slot])
+    filemap_touch(slot, vaddr, how, serves)
+
+pub fn is_mapped(t: FileTouch) -> bool
+    match t
+        Mapped => true
+        Wait | Refused | NotMine | NoMemory => false
+
+pub fn is_wait(t: FileTouch) -> bool
+    match t
+        Wait(pager) => pager == PAGER
+        Mapped | Refused | NotMine | NoMemory => false
+
+pub fn is_not_mine(t: FileTouch) -> bool
+    match t
+        NotMine => true
+        Mapped | Wait | Refused | NoMemory => false
+
+pub fn is_refused(t: FileTouch, why: Errno) -> bool
+    match t
+        Refused(e) => e == why
+        Mapped | Wait | NotMine | NoMemory => false
+
+pub fn loads(slot: i32, vaddr: u64) -> bool
+    is_mapped(touch_as(slot, vaddr, How.Load, NOBODY))
+
+pub fn stores(slot: i32, vaddr: u64) -> bool
+    is_mapped(touch_as(slot, vaddr, How.Store, NOBODY))
+
+pub fn unmap(slot: i32, vaddr: u64, pages: u64) -> Result<(), Errno>
+    vmm_set_walk_pml4(g_spaces[slot])
+    filemap_unmap(slot, vaddr, pages)
+
+pub fn leaf(slot: i32, vaddr: u64) -> u64
+    vmm_pte_in(g_spaces[slot], vaddr)
+
+pub fn is_writable(slot: i32, vaddr: u64) -> bool
+    (leaf(slot, vaddr) & PTE_WRITABLE) != 0
+
+# The number the page `slot` sees at `vaddr` holds.
+pub fn seen(slot: i32, vaddr: u64) -> u64
+    *(phys_to_virt(leaf(slot, vaddr) & PTE_ADDR_MASK) as *u64)
+
+pub fn mapped_among(slot: i32, vaddr: u64, pages: u64) -> u64
+    var n: u64 = 0
+    for i in 0..pages
+        if leaf(slot, vaddr + i * PAGE_SIZE) != 0
+            n += 1
+    n
+
+pub fn at(page: u64) -> u64
+    BASE + page * PAGE_SIZE
+
+pub fn resident(id: u64) -> u64
+    match object_facts(id)
+        Some(f) => f.resident
+        None => 0

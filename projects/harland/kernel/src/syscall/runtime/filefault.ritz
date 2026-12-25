@@ -1,0 +1,195 @@
+# filefault: a process touches a page of a file mapping, itself or through a
+# system call (docs/STORAGE_SERVICE.md sections 4.2 and 5.6).
+#
+# mm/filemap.ritz maps what is there. Here is what may take time: the
+# process parks for a pager, with no deadline, or goes to the boot CPU to
+# take frames back when none is left.
+
+import ritzlib.option { Option }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { disable_interrupts, enable_interrupts, interrupts_enabled }
+import mm.filemap { How, filemap_touch }
+import klog { klog }
+import mm.object { object_table_init }
+import mm.pager { pager_notify, pager_serves }
+import mm.pageround { object_reclaim_mapped }
+import mm.pagewait { page_wait_end, page_wait_state }
+import mm.pmm { pmm_get_total_pages, pmm_pool_free_pages }
+import mm.uptr { uptr_set_mapped }
+import mm.userlease {
+    Waited, user_lease_begin, user_lease_end, user_lease_forget,
+    user_lease_page, user_lease_restore,
+}
+import proc.sched { sched_block, sched_forward, sched_return_home, sched_set_resumed }
+import proc.table {
+    BLOCK_PAGE, MAX_PROCS, PROC_BSP_CPU, proc_at, proc_block, proc_current,
+    proc_current_slot, proc_reap_pending, proc_unblock_current,
+}
+import syscall.errno { Errno }
+
+extern fn cpu_index() -> i32
+
+# Have system calls and the scheduler look after buffers in file mappings.
+# Before the first process.
+pub fn filefault_init()
+    if not object_table_init()
+        klog("[object] no memory for the table: no file can be mapped\n")
+    uptr_set_mapped(user_lease_page)
+    sched_set_resumed(restore_buffers)
+
+fn restore_buffers()
+    user_lease_restore(wait_for_page)
+
+# Park until the fault the running process has queued for `pager` is
+# answered, or the process is told to exit.
+fn wait_for_page(pager: u64) -> Waited
+    let was: bool = interrupts_enabled()
+    disable_interrupts()
+    pager_notify(pager)
+    let slot: i32 = proc_current_slot()
+    var ended: Option<Waited> = wait_over(slot)
+    while ended.is_none()
+        proc_block(BLOCK_PAGE, 0)
+        # An answer that came before the block has woken nobody.
+        if wait_over(slot).is_some()
+            proc_unblock_current()
+        sched_block()
+        ended = wait_over(slot)
+    page_wait_end(slot)
+    if was
+        enable_interrupts()
+    ended.unwrap_or(Waited.Answered)
+
+fn wait_over(slot: i32) -> Option<Waited>
+    match page_wait_state(slot)
+        Ready => return Some(Waited.Answered)
+        Refused(why) => return Some(Waited.Refused(why))
+        Pending => pass
+    if proc_reap_pending(proc_current()) then Some(Waited.Killed) else None
+
+# ============================================================================
+# The program's own touch
+# ============================================================================
+
+# What a page fault of a program came to.
+pub enum FileFault
+    Resolved            # run the access again (or exit, if the process is to)
+    Refused(Errno)      # it can never go through
+    NoMemory
+    NotMine             # no file mapping has it: any other fault
+
+# The running process faulted at `vaddr` in user mode.
+pub fn file_fault(vaddr: u64, how: How) -> FileFault
+    let slot: i32 = proc_current_slot()
+    if slot < 0
+        return FileFault.NotMine
+    let serves: u64 = pager_serves(proc_at(slot).pid)
+    while true
+        match filemap_touch(slot, vaddr, how, serves)
+            Mapped => return FileFault.Resolved
+            NotMine => return FileFault.NotMine
+            Refused(why) => return FileFault.Refused(why)
+            NoMemory =>
+                if not frames_taken_back()
+                    return FileFault.NoMemory
+            Wait(pager) =>
+                match wait_for_page(pager)
+                    Answered => pass
+                    Refused(why) => return FileFault.Refused(why)
+                    Killed => return FileFault.Resolved
+
+# Frames taken back at a time.
+const RECLAIM_FRAMES: u64 = 256
+
+# The running process, in user mode, found no frame: take clean pages of
+# files from the processes that map them. Only the boot CPU may, so an AP's
+# process goes there and comes back. False when there are none.
+pub fn frames_taken_back() -> bool
+    sched_forward()
+    let taken: u64 = object_reclaim_mapped(RECLAIM_FRAMES)
+    sched_return_home()
+    taken != 0
+
+# Memory is short below a 128th of it, or this many pages if that is less.
+const SHORT_DIVISOR: u64 = 128
+const SHORT_PAGES_MAX: u64 = 4096
+
+# After a look that found nothing, the next one is this much later.
+const RECLAIM_REST_US: u64 = 10_000
+
+var reclaim_rests_until: u64 = 0
+
+# At the end of a system call on the boot CPU, where nothing is half done:
+# while few frames are left, take clean pages of files from the processes
+# that map them, so that the kernel's own allocations, which cannot wait for
+# another CPU, seldom find none.
+pub fn frames_keep_some()
+    if cpu_index() != PROC_BSP_CPU
+        return
+    let share: u64 = pmm_get_total_pages() / SHORT_DIVISOR
+    let low: u64 = if share < SHORT_PAGES_MAX then share else SHORT_PAGES_MAX
+    if pmm_pool_free_pages() >= low or not deadline_passed(reclaim_rests_until)
+        return
+    if object_reclaim_mapped(RECLAIM_FRAMES) == 0
+        reclaim_rests_until = deadline_after_us(RECLAIM_REST_US)
+
+# ============================================================================
+# Around a system call
+# ============================================================================
+
+# The running process's system call starts, or starts again.
+pub fn file_call_begin()
+    user_lease_begin(proc_current_slot())
+
+# What a system call comes to.
+pub enum CallEnd
+    Done(i64)           # its result
+    Again               # a page of its buffer was absent and is there now: run it again
+
+# The handler returned `result`. One that failed for want of a page changed
+# nothing: the process waits for the page here.
+pub fn file_call_end(result: i64) -> CallEnd
+    match user_lease_end(proc_current_slot())
+        Whole => CallEnd.Done(result)
+        Lost(why) => CallEnd.Done(why as i64)
+        Wait(pager) =>
+            if result >= 0
+                return CallEnd.Done(result)
+            match wait_for_page(pager)
+                Answered => CallEnd.Again
+                Refused(why) => CallEnd.Done(why as i64)
+                Killed => CallEnd.Done(result)
+
+# ============================================================================
+# The recovery point
+# ============================================================================
+
+# A process's code from `from` up to `to` survives a page the pager refuses:
+# it goes on at `landing` with the errno in RAX.
+pub struct Recovery
+    from: u64
+    to: u64             # 0: none
+    landing: u64
+
+var recoveries: [MAX_PROCS]Recovery
+
+# The running process's recovery point from now on.
+pub fn recovery_set(r: Recovery)
+    let slot: i32 = proc_current_slot()
+    if slot >= 0
+        recoveries[slot] = r
+
+# Where the running process goes on when a page is refused at `rip`, if it
+# said.
+pub fn recovery_at(rip: u64) -> Option<u64>
+    let slot: i32 = proc_current_slot()
+    if slot < 0 or rip < recoveries[slot].from or rip >= recoveries[slot].to
+        return None
+    Some(recoveries[slot].landing)
+
+# The process in slot `slot` is gone, or was never started: nothing of its
+# file faults is left for the next one there.
+pub fn file_fault_forget(slot: i32)
+    page_wait_end(slot)
+    user_lease_forget(slot)
+    recoveries[slot] = Recovery { from: 0, to: 0, landing: 0 }

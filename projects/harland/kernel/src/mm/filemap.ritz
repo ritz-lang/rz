@@ -1,0 +1,502 @@
+# filemap: the ranges of a process's address space that map memory objects
+# (docs/STORAGE_SERVICE.md sections 4.2 and 5.6).
+#
+# The page tables cannot say which object an absent leaf belongs to, so each
+# process has a table of its mappings (mm/object.ritz Mapping), kept in page
+# frames of its own: a fault needs no kernel heap. The CPU a process is on is
+# the only one that changes its table or its leaves. The boot CPU, taking a
+# page away from everyone, finds the mappings on the object's list and asks
+# that CPU (mm/pageround.ritz, filemap_serve).
+#
+# A leaf that shows an object's page has PTE_OBJECT and is counted in the
+# page's entry; the page's frame is not freed while the count stands. So a
+# leaf is written right after it is counted, and uncounted only once it is
+# cleared and flushed. A private mapping's copy of a page is an ordinary
+# page of the space, with neither.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.object {
+    MAPPING_EXEC, MAPPING_HEADER, MAPPING_PRIVATE, MAPPING_WRITE, Mapping,
+    Around, PageRun, Touch, object_drop_leaves, object_fault, object_fault_around,
+    object_frames_in, object_header, object_link, object_split, object_trim, object_unlink,
+}
+import mm.page_entry { Access, PageState }
+import mm.page_radix { NODE_PAGES }
+import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
+import mm.vmm {
+    PTE_ADDR_MASK, PTE_OBJECT, PTE_PRESENT, PTE_SHM, PTE_USER, PTE_WRITABLE, frame_bytes,
+    phys_to_virt, vmm_flush_space, vmm_leaf_at, vmm_leaf_made, vmm_next_table, vmm_nx_flag,
+    vmm_put_leaf, vmm_zero_frame,
+}
+import proc.table { MAX_PROCS }
+import syscall.errno { Errno }
+
+const MAPPINGS_PER_FRAME: i64 = 56
+const MAP_FRAMES_MAX: i64 = 73
+# The most mappings a process has at once. A mapping shows a page once, so
+# with MAX_PROCS processes no page has more than LEAVES_MAX leaves
+# (mm/page_entry.ritz): one process cannot use up a page's count and have
+# the next one refused.
+pub const MAPPINGS_MAX: i64 = MAPPINGS_PER_FRAME * MAP_FRAMES_MAX
+
+# One frame of a process's table.
+struct MapFrame
+    next: u64                           # the next frame's address, 0 at the end
+    maps: [MAPPINGS_PER_FRAME]Mapping
+
+# By process slot: its table's first frame, 0 before it maps anything.
+var first_frame: [MAX_PROCS]u64
+# By process slot: the mapping its last fault was in.
+var last_found: [MAX_PROCS]*Mapping
+
+fn frame_at(phys: u64) -> *MapFrame
+    phys_to_virt(phys) as *MapFrame
+
+fn covers(m: *Mapping, vaddr: u64) -> bool
+    vaddr >= m.base and (vaddr - m.base) / PAGE_SIZE < m.pages
+
+fn find(slot: i32, vaddr: u64) -> *Mapping
+    let last: *Mapping = last_found[slot]
+    if last != null and covers(last, vaddr)
+        return last
+    var at: u64 = first_frame[slot]
+    while at != 0
+        let f: *MapFrame = frame_at(at)
+        for i in 0..MAPPINGS_PER_FRAME
+            if covers(@f.maps[i], vaddr)
+                last_found[slot] = @f.maps[i]
+                return @f.maps[i]
+        at = f.next
+    null
+
+# A free record of process slot `slot`'s table, in a new frame when the
+# others are full; null when no frame is left, or at MAPPINGS_MAX.
+fn free_record(slot: i32) -> *Mapping
+    var link: *u64 = @first_frame[slot]
+    var frames: i64 = 0
+    while *link != 0
+        frames += 1
+        let f: *MapFrame = frame_at(*link)
+        for i in 0..MAPPINGS_PER_FRAME
+            if f.maps[i].pages == 0
+                return @f.maps[i]
+        link = @f.next
+    if frames == MAP_FRAMES_MAX
+        return null
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        return null
+    vmm_zero_frame(frame)
+    *link = frame
+    @frame_at(frame).maps[0]
+
+# A mapping to make.
+pub struct MapAsk
+    base: u64           # page-aligned, in the mmap region, nothing mapped there
+    pages: u64
+    object: u64
+    first: u64          # the object's page at base
+    pml4: u64
+    pid: u32
+    flags: u32          # MAPPING_*
+
+# Record `ask` for the process in slot `slot`; no page is mapped yet. The
+# errno: NoMem, or why the object cannot be mapped (object_link).
+pub fn filemap_add(slot: i32, ask: MapAsk) -> Result<(), Errno>
+    let m: *Mapping = free_record(slot)
+    if m == null
+        return Err(Errno.NoMem)
+    *m = Mapping {
+        base: ask.base, pages: ask.pages, first: ask.first, object: ask.object, pml4: ask.pml4,
+        pid: ask.pid, flags: ask.flags, next: null, prev: null, walk: 0,
+    }
+    let linked: Result<(), Errno> = object_link(m)
+    if linked.is_err()
+        m.pages = 0
+    linked
+
+# The first address past a mapping of the process in slot `slot` that
+# overlaps the `pages` pages from `vaddr`, or None when none does.
+pub fn filemap_overlap(slot: i32, vaddr: u64, pages: u64) -> Option<u64>
+    let m: *Mapping = overlapping(slot, vaddr, pages)
+    if m == null then None else Some(m.base + m.pages * PAGE_SIZE)
+
+fn overlapping(slot: i32, vaddr: u64, pages: u64) -> *Mapping
+    var at: u64 = first_frame[slot]
+    while at != 0
+        let f: *MapFrame = frame_at(at)
+        for i in 0..MAPPINGS_PER_FRAME
+            let m: *Mapping = @f.maps[i]
+            if m.pages != 0 and overlaps(m, vaddr, pages)
+                return m
+        at = f.next
+    null
+
+fn overlaps(m: *Mapping, vaddr: u64, pages: u64) -> bool
+    if m.base >= vaddr
+        return (m.base - vaddr) / PAGE_SIZE < pages
+    (vaddr - m.base) / PAGE_SIZE < m.pages
+
+# Which page of which object a process maps somewhere.
+pub struct FilePage
+    object: u64
+    page: u64
+
+# What the process in slot `slot` maps at `vaddr`, None outside its mappings.
+pub fn filemap_page(slot: i32, vaddr: u64) -> Option<FilePage>
+    let m: *Mapping = find(slot, vaddr)
+    if m == null then None else Some(FilePage { object: m.object, page: page_of(m, vaddr) })
+
+# ============================================================================
+# A fault
+# ============================================================================
+
+# How a process touches an address.
+pub enum How
+    Load
+    Store
+    Fetch
+
+# What a touch comes to.
+pub enum FileTouch
+    Mapped              # the access can go through now
+    Wait(u64)           # queued for the pager of that name (mm/pagewait.ritz)
+    Refused(Errno)      # the object has no such page to give
+    NotMine             # no mapping there allows it
+    NoMemory            # no frame for a page table or a private copy
+
+# The process in slot `slot`, which is on this CPU, touches
+# `vaddr`: map the page if the object has it. `serves` is the pager name the
+# process serves, 0 for none.
+pub fn filemap_touch(slot: i32, vaddr: u64, how: How, serves: u64) -> FileTouch
+    let m: *Mapping = find(slot, vaddr)
+    if m == null or not allows(m.flags, how)
+        return FileTouch.NotMine
+    let at: u64 = vaddr & ~(PAGE_SIZE - 1)
+    let leaf_at: *u64 = match vmm_leaf_made(m.pml4, at)
+        Some(l) => l
+        None => return FileTouch.NoMemory
+    let leaf: u64 = *leaf_at
+    if (leaf & PTE_PRESENT) != 0 and (how != How.Store or (leaf & PTE_WRITABLE) != 0)
+        # Mapped already: the fault came from an older translation.
+        vmm_flush_space(m.pml4, at, 1)
+        return FileTouch.Mapped
+    if (m.flags & MAPPING_HEADER) != 0
+        return map_header(m, at, leaf_at)
+    let copies: bool = how == How.Store and (m.flags & MAPPING_PRIVATE) != 0
+    if copies and (leaf & PTE_PRESENT) != 0
+        return copy_private(m, at, leaf_at)
+    let access: Access = if how == How.Store and not copies then Access.Store else Access.Load
+    let touch = Touch {
+        page: page_of(m, at), access: access, is_new: (leaf & PTE_PRESENT) == 0,
+        slot: slot, serves: serves,
+    }
+    if how != How.Store
+        return load_around(m, at, leaf_at, touch)
+    match object_fault(m.object, touch)
+        Map(got) =>
+            *leaf_at = object_leaf(m, got.frame, got.write)
+            if (leaf & PTE_PRESENT) != 0
+                vmm_flush_space(m.pml4, at, 1)
+            if copies
+                return copy_private(m, at, leaf_at)
+            FileTouch.Mapped
+        Wait(pager) => FileTouch.Wait(pager)
+        Refused(why) => FileTouch.Refused(why)
+        OwnPager => FileTouch.NotMine
+
+fn allows(flags: u32, how: How) -> bool
+    match how
+        Load => true
+        Store => (flags & MAPPING_WRITE) != 0
+        Fetch => (flags & MAPPING_EXEC) != 0
+
+fn page_of(m: *Mapping, at: u64) -> u64
+    m.first + (at - m.base) / PAGE_SIZE
+
+fn object_leaf(m: *Mapping, frame: u64, write: bool) -> u64
+    var leaf: u64 = frame | PTE_PRESENT | PTE_USER | PTE_OBJECT
+    if write
+        leaf = leaf | PTE_WRITABLE
+    if (m.flags & MAPPING_EXEC) == 0
+        leaf = leaf | vmm_nx_flag()
+    leaf
+
+fn map_header(m: *Mapping, at: u64, leaf_at: *u64) -> FileTouch
+    match object_header(m.object)
+        Some(frame) =>
+            *leaf_at = object_leaf(m, frame, (m.flags & MAPPING_WRITE) != 0)
+            FileTouch.Mapped
+        None => FileTouch.Refused(Errno.NoDev)
+
+# The process's own copy, to write, of the object's page mapped at `at`.
+fn copy_private(m: *Mapping, at: u64, leaf_at: *u64) -> FileTouch
+    let shown: u64 = *leaf_at & PTE_ADDR_MASK
+    let copy: u64 = pmm_alloc_page()
+    if copy == 0
+        return FileTouch.NoMemory
+    frame_bytes(copy).copy_from(frame_bytes(shown))
+    let own: u64 = object_leaf(m, copy, true) & ~PTE_OBJECT
+    vmm_put_leaf(m.pml4, at, leaf_at, own)
+    vmm_flush_space(m.pml4, at, 1)
+    object_drop_leaves(m.object, PageRun { first: page_of(m, at), count: 1 }, [1])
+    FileTouch.Mapped
+
+# A load maps the present pages around it too: those of the AROUND_PAGES
+# aligned addresses it is among, which share its page table.
+const AROUND_PAGES: u64 = 16
+
+fn load_around(m: *Mapping, at: u64, leaf_at: *u64, touch: Touch) -> FileTouch
+    let run: PageRun = window_of(m, at)
+    let before: u64 = touch.page - run.first
+    let leaves: *u64 = leaf_at - before as i64
+    var wanted: u64 = 0
+    for i in 0..run.count
+        if *(leaves + i as i64) == 0
+            wanted = wanted | (1 << i)
+    let around = Around { run: run, wanted: wanted & ~(1 << before) }
+    var frames: [AROUND_PAGES]u64 = [0; AROUND_PAGES]
+    match object_fault_around(m.object, touch, around, @frames)
+        Map(got) =>
+            frames[before as i64] = got.frame
+            let bits: u64 = object_leaf(m, 0, false)
+            for i in 0..run.count
+                if frames[i as i64] != 0
+                    *(leaves + i as i64) = frames[i as i64] | bits
+            FileTouch.Mapped
+        Wait(pager) => FileTouch.Wait(pager)
+        Refused(why) => FileTouch.Refused(why)
+        OwnPager => FileTouch.NotMine
+
+# The pages of `m` a load at `at` may map: they share its page table and its
+# leaf of the object's radix.
+fn window_of(m: *Mapping, at: u64) -> PageRun
+    let page: u64 = page_of(m, at)
+    let in_window: u64 = (at / PAGE_SIZE) % AROUND_PAGES
+    let in_node: u64 = page % NODE_PAGES
+    let in_map: u64 = page - m.first
+    let before: u64 = least(in_window, in_node, in_map)
+    let after: u64 = least(
+        AROUND_PAGES - 1 - in_window, NODE_PAGES - 1 - in_node, m.pages - 1 - in_map,
+    )
+    PageRun { first: page - before, count: before + 1 + after }
+
+fn least(a: u64, b: u64, c: u64) -> u64
+    let ab: u64 = if a < b then a else b
+    if ab < c then ab else c
+
+# Put `frame`, which is no object's, in place of the object's page at
+# `vaddr`, writable: what the kernel reaches there when the page can no
+# longer be had (mm/userlease.ritz). filemap_unshadow takes it out.
+pub fn filemap_shadow(slot: i32, vaddr: u64, frame: u64)
+    let m: *Mapping = find(slot, vaddr)
+    if m == null
+        return
+    let at: u64 = vaddr & ~(PAGE_SIZE - 1)
+    clear_leaves(m, (at - m.base) / PAGE_SIZE, (at - m.base) / PAGE_SIZE + 1)
+    match vmm_leaf_at(m.pml4, at)
+        Some(leaf_at) =>
+            *leaf_at = frame | PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_SHM | vmm_nx_flag()
+        None => pass
+
+# Take `frame` out again if it is what `vaddr` shows.
+pub fn filemap_unshadow(slot: i32, vaddr: u64, frame: u64)
+    let m: *Mapping = find(slot, vaddr)
+    if m == null
+        return
+    let at: u64 = vaddr & ~(PAGE_SIZE - 1)
+    match vmm_leaf_at(m.pml4, at)
+        Some(leaf_at) =>
+            if (*leaf_at & PTE_SHM) != 0 and (*leaf_at & PTE_ADDR_MASK) == frame
+                *leaf_at = 0
+                vmm_flush_space(m.pml4, at, 1)
+        None => pass
+
+# The page tables of the process in slot `slot` let it, and so the kernel
+# for it, touch `vaddr` that way now.
+pub fn filemap_is_open(slot: i32, vaddr: u64, writes: bool) -> bool
+    let m: *Mapping = find(slot, vaddr)
+    if m == null
+        return false
+    let leaf: u64 = match vmm_leaf_at(m.pml4, vaddr)
+        Some(leaf_at) => *leaf_at
+        None => 0
+    let needs: u64 = if writes then PTE_PRESENT | PTE_WRITABLE else PTE_PRESENT
+    (leaf & needs) == needs
+
+# ============================================================================
+# Unmapping
+# ============================================================================
+
+# The process in slot `slot` maps no object in the `pages` pages from
+# `vaddr` any more; its private copies there are the caller's to unmap, as
+# any page it owns. NoMem, with nothing changed, when a mapping would be cut
+# in two and no frame is left for the second record.
+pub fn filemap_unmap(slot: i32, vaddr: u64, pages: u64) -> Result<(), Errno>
+    var spare: *Mapping = null
+    let around: *Mapping = find(slot, vaddr)
+    if around != null and is_cut_in_two(around, vaddr, pages)
+        spare = free_record(slot)
+        if spare == null
+            return Err(Errno.NoMem)
+    while true
+        let m: *Mapping = overlapping(slot, vaddr, pages)
+        if m == null
+            return Ok(())
+        cut(m, vaddr, pages, spare)
+
+fn is_cut_in_two(m: *Mapping, vaddr: u64, pages: u64) -> bool
+    vaddr > m.base and pages < m.pages - (vaddr - m.base) / PAGE_SIZE
+
+# Take the `pages` pages from `vaddr` out of `m`, which has some of them.
+fn cut(m: *Mapping, vaddr: u64, pages: u64, spare: *Mapping)
+    let from: u64 = if vaddr > m.base then (vaddr - m.base) / PAGE_SIZE else 0
+    let before: u64 = if m.base > vaddr then (m.base - vaddr) / PAGE_SIZE else 0
+    let left: u64 = pages - before
+    let to: u64 = if left < m.pages - from then from + left else m.pages
+    clear_leaves(m, from, to)
+    if from == 0 and to == m.pages
+        object_unlink(m)
+    else if from == 0
+        object_trim(m, to, m.pages - to)
+    else if to == m.pages
+        object_trim(m, 0, from)
+    else
+        object_split(m, from, to, spare)
+
+# Clear, flush and uncount the leaves of `m`'s pages `from` up to `to`.
+fn clear_leaves(m: *Mapping, from: u64, to: u64)
+    let end: u64 = m.base + to * PAGE_SIZE
+    var at: u64 = m.base + from * PAGE_SIZE
+    while true
+        at = match vmm_next_table(m.pml4, at, end)
+            Some(a) => a
+            None => return
+        let in_table: u64 = TABLE_PAGES - (at / PAGE_SIZE) % TABLE_PAGES
+        let left: u64 = (end - at) / PAGE_SIZE
+        let count: u64 = if left < in_table then left else in_table
+        var rest = PageRun { first: page_of(m, at), count: count }
+        at = at + rest.count * PAGE_SIZE
+        while rest.count != 0
+            clear_run(m, rest.take_leaf())
+
+const TABLE_PAGES: u64 = 512
+# One bit for each page of a radix leaf.
+const GONE_WORDS: i64 = 4
+
+fn clear_run(m: *Mapping, run: PageRun)
+    let base: u64 = m.base + (run.first - m.first) * PAGE_SIZE
+    let leaves: *u64 = match vmm_leaf_at(m.pml4, base)
+        Some(l) => l
+        None => return
+    var gone: [GONE_WORDS]u64 = [0; GONE_WORDS]
+    var any: bool = false
+    for i in 0..run.count
+        if (*(leaves + i as i64) & PTE_OBJECT) != 0
+            *(leaves + i as i64) = 0
+            gone[(i / 64) as i64] = gone[(i / 64) as i64] | (1 << (i % 64))
+            any = true
+    if not any
+        return
+    vmm_flush_space(m.pml4, base, run.count)
+    if (m.flags & MAPPING_HEADER) == 0
+        object_drop_leaves(m.object, run, @gone)
+
+# The process in slot `slot` is gone, or was never started: its address
+# space is loaded on no CPU and is about to be freed. Its mappings end and
+# its table goes.
+pub fn filemap_forget(slot: i32)
+    last_found[slot] = null
+    var at: u64 = first_frame[slot]
+    first_frame[slot] = 0
+    while at != 0
+        let f: *MapFrame = frame_at(at)
+        for i in 0..MAPPINGS_PER_FRAME
+            let m: *Mapping = @f.maps[i]
+            if m.pages != 0
+                clear_leaves(m, 0, m.pages)
+                object_unlink(m)
+        let next: u64 = f.next
+        let _ = pmm_free_page(at)
+        at = next
+
+# As filemap_forget where the address space could not be freed because a CPU
+# still has it loaded: its leaves, their counts and the records stay, and
+# with them the frames. The next process in the slot starts with no mapping.
+pub fn filemap_abandon(slot: i32)
+    last_found[slot] = null
+    first_frame[slot] = 0
+
+# ============================================================================
+# The owner's side of a round
+# ============================================================================
+
+pub const SERVE_UNMAP: u64 = 0      # clear the leaves of the leaving pages
+pub const SERVE_PROTECT: u64 = 1    # make every leaf read-only
+
+# What the CPU a process is on is asked to do to the leaves from `vaddr` in
+# `pml4`, which showed `run`, of one leaf of the radix, of object `object`.
+pub struct ServeAsk
+    pml4: u64
+    vaddr: u64
+    object: u64
+    run: PageRun
+    op: u64             # SERVE_*
+
+# Do `ask` here, on the CPU the process is on, and flush; how many leaves
+# changed. The process may have unmapped the range since it was asked, and
+# mapped something else there. So an unmap takes only a leaf that maps the
+# very frame a leaving page has; to protect one leaf too many costs a fault.
+pub fn filemap_serve(ask: ServeAsk) -> u64
+    if ask.op == SERVE_PROTECT
+        return protect_leaves(ask)
+    var changed: u64 = 0
+    var done: u64 = 0
+    while done < ask.run.count
+        let left: u64 = ask.run.count - done
+        let count: u64 = if left < SERVE_BATCH then left else SERVE_BATCH
+        let part = PageRun { first: ask.run.first + done, count: count }
+        changed = changed + unmap_leaving(ask, part, ask.vaddr + done * PAGE_SIZE)
+        done = done + count
+    changed
+
+fn protect_leaves(ask: ServeAsk) -> u64
+    var changed: u64 = 0
+    for i in 0..ask.run.count
+        match object_leaf_at(ask.pml4, ask.vaddr + i * PAGE_SIZE)
+            Some(leaf_at) =>
+                if (*leaf_at & PTE_WRITABLE) != 0
+                    *leaf_at = *leaf_at & ~PTE_WRITABLE
+                    changed += 1
+            None => pass
+    if changed != 0
+        vmm_flush_space(ask.pml4, ask.vaddr, ask.run.count)
+    changed
+
+# Pages unmapped at a time: their frames fit an idle CPU's 4 KiB stack.
+const SERVE_BATCH: u64 = 32
+
+fn unmap_leaving(ask: ServeAsk, part: PageRun, vaddr: u64) -> u64
+    var frames: [SERVE_BATCH]u64 = [0; SERVE_BATCH]
+    object_frames_in(ask.object, part, PageState.Leaving, @frames)
+    var gone: u64 = 0
+    var changed: u64 = 0
+    for i in 0..part.count
+        let frame: u64 = frames[i as i64]
+        match object_leaf_at(ask.pml4, vaddr + i * PAGE_SIZE)
+            Some(leaf_at) =>
+                if frame != 0 and (*leaf_at & PTE_ADDR_MASK) == frame
+                    *leaf_at = 0
+                    gone = gone | (1 << i)
+                    changed += 1
+            None => pass
+    if gone != 0
+        vmm_flush_space(ask.pml4, vaddr, part.count)
+        object_drop_leaves(ask.object, part, [gone])
+    changed
+
+# vaddr's leaf in `pml4` when it shows an object's page.
+fn object_leaf_at(pml4: u64, vaddr: u64) -> Option<*u64>
+    let leaf_at: *u64 = vmm_leaf_at(pml4, vaddr)?
+    if (*leaf_at & PTE_OBJECT) != 0 then Some(leaf_at) else None

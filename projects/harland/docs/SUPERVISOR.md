@@ -737,11 +737,11 @@ The stages:
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
 CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, INSPECT on the network
-service and DATASET, and restarts it on the §5.3
+service, DATASET and PAGER, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
 and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
-`queue`, `vf`, `network`, `dataset` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
+`queue`, `vf`, `network`, `dataset`, `pager` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
@@ -1365,7 +1365,7 @@ logs. It differs in who owns it and what it may hold.
 - **Its environment** is a login's: `HOME`, `USER`, `PATH`.
 
 `serves`, `start = "demand"`, `managed`, `modes`, `spawns`, `swap`,
-`root_critical` and the kinds `device`, `queue`, `vf`, `job`, `sysfs` and
+`root_critical` and the kinds `device`, `queue`, `vf`, `pager`, `job`, `sysfs` and
 `connect` are refused in a user manifest. The kernel has 64 service names a
 boot and never frees one, so users get none until it does.
 

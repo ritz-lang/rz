@@ -1,0 +1,126 @@
+# pager_wire: what pager_test, its toy pager and its clients agree on.
+#
+# They share three objects: a board of atomic words, the "disk" the toy
+# pager keeps the file on, so that a second pager finds what the first one
+# wrote, and the grant page.
+
+import driver_abi.wait { EVENT_DATA, WaitEvent, WaitRequest, WaitSource }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.option
+import ritzlib.filepager { MapKind, map_object }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm, SHM_PAGE_SIZE, shm_wait }
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
+
+pub const PAGE: i64 = SHM_PAGE_SIZE
+
+# The file both kinds of client use, and a second one that is revoked.
+pub const FILE_PAGES: i64 = 64
+pub const FILE_BYTES: i64 = FILE_PAGES * PAGE
+pub const DISK_BYTES: i64 = FILE_BYTES
+
+# Which entry of the grant page names which object. An object's inode is its
+# entry plus 1.
+pub enum File: u32
+    Kept = 0            # the disk's pages, to read and write
+    Doomed = 1          # the same bytes, revoked before the test ends
+    Huge = 2            # more than memory holds: page n holds huge_word(n)
+
+pub const FILES: i64 = 3
+
+# What a touch of File.Doomed fails with once it is revoked.
+pub const GONE: Errno = Errno.NoDev
+
+# The pages `pager_client calls` has the kernel store to, and what their
+# first words are then, one more each word.
+pub const ABSENT_TARGET: i64 = 44
+pub const CLEAN_TARGET: i64 = 46
+pub const CALLS_MARK: u64 = 0xCA11_0000_0000
+
+# How often `pager_client store` adds 1 to every word.
+pub const ROUNDS: u64 = 4000
+
+# The first word of page `n` of File.Huge.
+pub fn huge_word(n: i64) -> u64
+    (n as u64) *% 0x9E37_79B9_7F4A_7C15 +% 1
+
+# The words of the board.
+pub enum Cell: i64
+    Asked = 0           # how many orders the test has given
+    Done = 1            # how many the pager has carried out
+    Order = 2           # an Order
+    Result = 3          # what the last one came to
+    IsPaused = 4        # 1: the pager answers no fault
+    RefusedPage = 5     # the page of File.Kept it refuses, plus 1
+    IsReady = 6         # how many pagers have started to serve
+    Loads = 7           # faults it answered with a page
+    Stores = 8          # faults it answered with space
+    IsStopped = 9       # 1: the clients finish
+    Beats = 10          # rounds the clients have done
+    HugePages = 11      # pages of File.Huge
+    Sent = 12           # bytes the parked writer's calls say went in
+    Copies = 13         # pages the copier has copied
+
+const CELLS: i64 = 14
+
+# What the test has the pager do.
+pub enum Order: u64
+    Clean = 1           # write File.Kept's dirty pages to the disk: how many
+    Evict = 2           # drop File.Kept's clean pages: how many
+    Revoke = 3          # end File.Doomed
+
+pub struct Board
+    words: [u64]
+
+impl Board
+    pub fn new(bytes: [u8]) -> Board
+        Board { words: span_from_ptr<u64>(bytes.as_ptr() as *u64, CELLS) }
+
+    pub fn get(self: @Board, cell: Cell) -> u64
+        atomic_load(self.words.get_ptr(cell as i64))
+
+    pub fn set(self: @Board, cell: Cell, value: u64)
+        atomic_store(self.words.get_ptr(cell as i64), value)
+
+    pub fn add(self: @Board, cell: Cell, n: u64)
+        atomic_fetch_add(self.words.get_ptr(cell as i64), n)
+
+# The handles one process is given, as its stdin's first bytes.
+pub struct Handles
+    board: i64
+    disk: i64
+    grants: i64
+
+pub struct Shared
+    board: Shm
+    disk: Shm
+    grants: Shm
+
+# The shared objects this process was given.
+pub fn receive(input: @Fd) -> Result<Shared, Errno>
+    var h = Handles { board: 0, disk: 0, grants: 0 }
+    input.read_exact(span_of_bytes<Handles>(@&h))?
+    Ok(Shared {
+        board: Shm.from_handle(h.board, PAGE)?,
+        disk: Shm.from_handle(h.disk, DISK_BYTES)?,
+        grants: Shm.from_handle(h.grants, PAGE)?,
+    })
+
+# Map all of `file` for `kind`.
+pub fn map_file(grants: @Shm, file: File, kind: MapKind, pages: i64) -> Result<[u64], Errno>
+    let bytes: [u8] = map_object(grants, file as u32, kind, 0, pages * PAGE)?
+    Ok(span_from_ptr<u64>(bytes.as_ptr() as *u64, bytes.len / sizeof(u64)))
+
+pub const WORDS_PER_PAGE: i64 = PAGE / 8
+
+# Sleep until DATA is posted on `handle`, or `ms` have passed.
+pub fn wait_for_data(handle: u64, ms: u64) -> Result<(), Errno>
+    let sources: [1]WaitSource = [WaitSource.of(handle, EVENT_DATA)]
+    var out: [1]WaitEvent
+    var request = WaitRequest {
+        sources: @sources[0], source_count: 1, out_cap: 1, out: @out[0], deadline: ms,
+        out_count: 0, flags: 0,
+    }
+    shm_wait(span_of_bytes<WaitRequest>(@&request))?
+    Ok(())

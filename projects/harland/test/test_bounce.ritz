@@ -1,0 +1,193 @@
+# syscall/runtime/bounce.ritz: a read or a write of a file whose user buffer
+# is in a file mapping, against a file and pages that fail when told to.
+import ritzlib.span { Span }
+import syscall.runtime.bounce { BounceFile, Bounced, UserPages, bounce_read, bounce_write }
+
+const FILE_BYTES: i64 = 10
+const EIO: i64 = -5
+
+# A file of FILE_BYTES bytes, which notes a call made while pages are held.
+struct FakeFile
+    bytes: [16]u8
+    at: i64
+    calls: i64
+    fail_at: i64            # this call fails; 0: none
+    held: *bool
+
+impl FakeFile
+    fn may_go_on(self: @&FakeFile) -> bool
+        assert_released(*self.held)
+        self.calls += 1
+        self.calls != self.fail_at
+
+[[test_helper]]
+fn assert_released(held: bool)
+    assert not held, "the file is used with no user page held"
+
+impl BounceFile for FakeFile
+    fn read_piece(self: @&FakeFile, out: [u8]) -> i64
+        if not self.may_go_on()
+            return EIO
+        var n: i64 = 0
+        while n < out.len and self.at < FILE_BYTES
+            out[n] = self.bytes[self.at]
+            self.at += 1
+            n += 1
+        n
+
+    fn write_piece(self: @&FakeFile, data: [u8]) -> i64
+        if not self.may_go_on()
+            return EIO
+        for i in 0..data.len
+            self.bytes[self.at] = data[i]
+            self.at += 1
+        data.len
+
+    fn unread(self: @&FakeFile, n: i64)
+        self.at -= n
+
+# Pages of which the `gone_at`th hold fails; 0: none does.
+struct FakePages
+    holds: i64
+    gone_at: i64
+    held: *bool
+
+impl FakePages
+    fn hold(self: @&FakePages) -> bool
+        self.holds += 1
+        *self.held = self.holds != self.gone_at
+        self.holds != self.gone_at
+
+impl UserPages for FakePages
+    fn hold_read(self: @&FakePages, at: [u8]) -> bool
+        self.hold()
+
+    fn hold_write(self: @&FakePages, at: [u8]) -> bool
+        self.hold()
+
+    fn release(self: @&FakePages)
+        *self.held = false
+
+fn file_of(held: *bool) -> FakeFile
+    var f = FakeFile { bytes: [0; 16], at: 0, calls: 0, fail_at: 0, held: held }
+    for i in 0..FILE_BYTES
+        f.bytes[i] = (i + 1) as u8
+    f
+
+fn pages_of(held: *bool) -> FakePages
+    FakePages { holds: 0, gone_at: 0, held: held }
+
+[[test_helper]]
+fn moved(r: Bounced) -> i64
+    match r
+        Moved(n) => n
+        NoPage =>
+            assert false, "the pages were there"
+            0
+
+[[test_helper]]
+fn assert_no_page(r: Bounced)
+    match r
+        Moved(_) =>
+            assert false, "nothing was to be moved"
+        NoPage => pass
+
+[[test]]
+fn test_bounce_read_stops_at_the_end_of_the_file()
+    var held: bool = true
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    var out: [16]u8 = [0; 16]
+    var room: [4]u8 = [0; 4]
+    assert moved(bounce_read(@&f, @&user, @out, @room)) == FILE_BYTES, "every byte"
+    assert out[0] == 1 and out[9] == 10 and out[10] == 0, "in their places"
+    assert moved(bounce_read(@&f, @&user, @out, @room)) == 0, "then the end"
+
+[[test]]
+fn test_bounce_read_fills_only_what_was_asked_for()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    var out: [16]u8 = [0; 16]
+    var room: [4]u8 = [0; 4]
+    let asked: [u8] = @out
+    assert moved(bounce_read(@&f, @&user, asked.to(6), @room)) == 6, "as many as asked"
+    assert f.at == 6 and out[6] == 0, "and no more"
+
+[[test]]
+fn test_bounce_read_moves_nothing_when_its_first_page_is_gone()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    user.gone_at = 1
+    var out: [16]u8 = [0; 16]
+    var room: [4]u8 = [0; 4]
+    assert_no_page(bounce_read(@&f, @&user, @out, @room))
+    assert f.at == 0 and out[0] == 0, "the call can be run again"
+
+[[test]]
+fn test_bounce_read_keeps_what_it_moved_before_a_page_went()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    user.gone_at = 2
+    var out: [16]u8 = [0; 16]
+    var room: [4]u8 = [0; 4]
+    assert moved(bounce_read(@&f, @&user, @out, @room)) == 4, "the first piece"
+    assert f.at == 4 and out[4] == 0, "the second is still to be read"
+
+[[test]]
+fn test_bounce_read_gives_the_files_errno_only_before_any_byte()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    var out: [16]u8 = [0; 16]
+    var room: [4]u8 = [0; 4]
+    f.fail_at = 1
+    assert moved(bounce_read(@&f, @&user, @out, @room)) == EIO, "nothing was read"
+    f.fail_at = 3
+    assert moved(bounce_read(@&f, @&user, @out, @room)) == 4, "a piece was"
+
+[[test]]
+fn test_bounce_write_puts_every_byte_in_the_file()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    var data: [7]u8 = [21, 22, 23, 24, 25, 26, 27]
+    var room: [4]u8 = [0; 4]
+    assert moved(bounce_write(@&f, @&user, @data, @room)) == 7, "every byte"
+    assert f.bytes[0] == 21 and f.bytes[6] == 27 and f.bytes[7] == 8, "in their places"
+
+[[test]]
+fn test_bounce_write_moves_nothing_when_its_first_page_is_gone()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    user.gone_at = 1
+    var data: [7]u8 = [21, 22, 23, 24, 25, 26, 27]
+    var room: [4]u8 = [0; 4]
+    assert_no_page(bounce_write(@&f, @&user, @data, @room))
+    assert f.calls == 0, "the file was not touched"
+
+[[test]]
+fn test_bounce_write_says_what_went_in_before_a_page_went()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    user.gone_at = 2
+    var data: [7]u8 = [21, 22, 23, 24, 25, 26, 27]
+    var room: [4]u8 = [0; 4]
+    assert moved(bounce_write(@&f, @&user, @data, @room)) == 4, "the first piece"
+    assert f.bytes[3] == 24 and f.bytes[4] == 5, "and nothing of the second"
+
+[[test]]
+fn test_bounce_write_gives_the_files_errno_only_before_any_byte()
+    var held: bool = false
+    var f = file_of(@held)
+    var user = pages_of(@held)
+    var data: [7]u8 = [21, 22, 23, 24, 25, 26, 27]
+    var room: [4]u8 = [0; 4]
+    f.fail_at = 1
+    assert moved(bounce_write(@&f, @&user, @data, @room)) == EIO, "nothing went in"
+    f.fail_at = 3
+    assert moved(bounce_write(@&f, @&user, @data, @room)) == 4, "a piece did"

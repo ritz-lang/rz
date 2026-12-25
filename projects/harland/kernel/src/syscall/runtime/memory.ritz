@@ -7,6 +7,7 @@
 
 import klog { klog, klog_hex, klog_dec }
 import serial { StrView }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import mm.pmm {
     PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages, pmm_get_total_pages,
@@ -16,12 +17,14 @@ import mm.vmm {
     PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE,
     DemandError, vmm_map_page, vmm_release_page, vmm_virt_to_phys, vmm_nx_flag,
     vmm_zero_frame, vmm_reserve_demand_pages, vmm_first_in_use, vmm_leaf_in_use,
+    vmm_next_table, vmm_pml4_phys,
     vmm_is_demand_page, vmm_fault_in
 }
 import fs.syscall { fs_process_pid, fs_process_mmap_next, fs_process_set_mmap_next }
 import syscall.errno { Errno }
 import mm.uptr { uptr_check_write }
-import proc.table { proc_current_pid }
+import proc.table { proc_current_pid, proc_current_slot }
+import mm.filemap { filemap_overlap, filemap_unmap }
 import vm.svm { vm_lends_user }
 
 # ============================================================================
@@ -98,10 +101,20 @@ fn mmap_cursor_pick(next: u64, num_pages: u64) -> u64
     if addr == 0
         addr = USER_MMAP_START
     while addr < USER_MMAP_END and num_pages <= (USER_MMAP_END - addr) / PAGE_SIZE
-        match vmm_first_in_use(addr, num_pages)
-            Some(i) => addr = addr + (i + 1) * PAGE_SIZE
+        match taken_until(addr, num_pages)
+            Some(end) => addr = end
             None => return addr
     addr
+
+# An address past something mapped or reserved among the pages of a range,
+# or None when it is free. A file mapping's pages are taken before they are
+# touched (mm/filemap.ritz).
+fn taken_until(addr: u64, num_pages: u64) -> Option<u64>
+    match vmm_first_in_use(addr, num_pages)
+        Some(i) => return Some(addr + (i + 1) * PAGE_SIZE)
+        None => pass
+    let slot: i32 = proc_current_slot()
+    if slot < 0 then None else filemap_overlap(slot, addr, num_pages)
 
 # ============================================================================
 # User Stack Allocation Helper
@@ -175,7 +188,7 @@ fn mmap_hint_taken(addr: u64, num_pages: u64) -> bool
         return false
     if num_pages > (USER_MMAP_END - addr) / PAGE_SIZE
         return false
-    vmm_first_in_use(addr, num_pages).is_some()
+    taken_until(addr, num_pages).is_some()
 
 # `num_pages` free pages in this process's mmap region. The cursor stays
 # where it is: the caller moves it after the pages are mapped, and leaves
@@ -211,8 +224,24 @@ fn mmap_fits_in_memory(num_pages: u64) -> bool
 # and the user stack's teardown and allocation unwind. Page tables built
 # stay, as with munmap.
 fn unmap_user_pages(addr: u64, count: u64)
-    for i in 0..count
-        vmm_release_page(addr + i * PAGE_SIZE)
+    let end: u64 = addr + count * PAGE_SIZE
+    var at: u64 = addr
+    while at < end
+        # A file mapping may span far more than was ever mapped.
+        at = match vmm_next_table(vmm_pml4_phys(), at, end)
+            Some(a) => a
+            None => return
+        vmm_release_page(at)
+        at = at + PAGE_SIZE
+
+# As unmap_user_pages, with the file mappings there cut out first: NoMem,
+# with nothing changed, when one can't be cut in two.
+fn unmap_range(addr: u64, count: u64) -> Result<(), Errno>
+    let slot: i32 = proc_current_slot()
+    if slot >= 0
+        filemap_unmap(slot, addr, count)?
+    unmap_user_pages(addr, count)
+    Ok(())
 
 # ============================================================================
 # sys_mmap: Map anonymous memory pages
@@ -295,7 +324,9 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
     # covers the pages this call mapped. As on Linux, a MAP_FIXED that then
     # fails leaves the old mapping gone.
     if (flags & MAP_FIXED) != 0
-        unmap_user_pages(map_addr, num_pages)
+        match unmap_range(map_addr, num_pages)
+            Ok(_) => pass
+            Err(e) => return e as i64
 
     # Reserve each page; its frame comes on first touch. Only a page table
     # can run out here.
@@ -357,8 +388,9 @@ fn sys_munmap_impl(addr: u64, length: u64) -> i64
     if vm_lends_user(proc_current_pid(), addr, num_pages * PAGE_SIZE)
         return Errno.Busy as i64
 
-    unmap_user_pages(addr, num_pages)
-    return 0
+    match unmap_range(addr, num_pages)
+        Ok(_) => 0
+        Err(e) => e as i64
 
 # ============================================================================
 # Boot self-test: munmap gives back every page mmap took
