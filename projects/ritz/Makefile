@@ -569,31 +569,29 @@ ritzgen:
 
 # ritzlib's Unicode tables are generated from the pinned UCD files by the
 # Ritz tool in tools/unicode-gen.  Same drift check: regenerate into a temp
-# file and diff it against the committed copy.  Generated code is never
+# directory and diff it against the committed copies.  Generated code is never
 # hand-edited, so a difference is a stale checkout or a missing regen.
 .PHONY: unicode-regen-check
 unicode-regen-check:
-	@TMP=$$(mktemp) ; \
-	  if ! RITZ_PATH=$$PWD $(PYTHON) build.py build tools/unicode-gen >$$TMP.build.log 2>&1 ; then \
+	@TMP=$$(mktemp -d) && mkdir $$TMP/unicode && trap 'rm -rf '"$$TMP" EXIT ; \
+	  if ! RITZ_PATH=$$PWD $(PYTHON) build.py build tools/unicode-gen >$$TMP/build.log 2>&1 ; then \
 	    echo "❌ unicode-regen-check FAILED — the generator did not build:" ; \
-	    tail -10 $$TMP.build.log ; \
-	    rm -f $$TMP $$TMP.build.log ; \
+	    tail -10 $$TMP/build.log ; \
 	    exit 1 ; \
 	  fi ; \
 	  if ! tools/unicode-gen/build/debug/unicode-gen ucd/16.0.0 $$TMP ; then \
 	    echo "❌ unicode-regen-check FAILED — the generator failed" ; \
-	    rm -f $$TMP $$TMP.build.log ; \
 	    exit 1 ; \
 	  fi ; \
-	  if ! diff -q $$TMP ritzlib/unicode_tables.ritz >/dev/null 2>&1 ; then \
-	    echo "❌ unicode-regen-check FAILED — ritzlib/unicode_tables.ritz has drifted from ucd/16.0.0." ; \
-	    echo "   Regenerate with:" ; \
-	    echo "     ./rz run projects/ritz/tools/unicode-gen -- projects/ritz/ucd/16.0.0 projects/ritz/ritzlib/unicode_tables.ritz" ; \
-	    diff $$TMP ritzlib/unicode_tables.ritz | head -10 ; \
-	    rm -f $$TMP $$TMP.build.log ; \
-	    exit 1 ; \
-	  fi ; \
-	  rm -f $$TMP $$TMP.build.log
+	  for f in unicode_tables.ritz unicode/grapheme_tables.ritz ; do \
+	    if ! diff -q $$TMP/$$f ritzlib/$$f >/dev/null 2>&1 ; then \
+	      echo "❌ unicode-regen-check FAILED — ritzlib/$$f has drifted from ucd/16.0.0." ; \
+	      echo "   Regenerate with:" ; \
+	      echo "     ./rz run projects/ritz/tools/unicode-gen -- projects/ritz/ucd/16.0.0 projects/ritz/ritzlib" ; \
+	      diff $$TMP/$$f ritzlib/$$f | head -10 ; \
+	      exit 1 ; \
+	    fi ; \
+	  done
 
 # ritzlib's CRC slice-by-8 tables are generated from the two reflected
 # polynomials by the Ritz tool in tools/crc32-gen. Same drift check.

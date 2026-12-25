@@ -1,19 +1,21 @@
-# test_build_cache.ritz - what a host build's object keys share, and each
-# module's import closure.
+# test_build_cache.ritz - what a host build's object keys share, and the key
+# of each module.
 
 import lib.manifest_types { Profile }
 import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.span { span_empty }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
+import lib.cache { ArtifactStore }
 import lib.object_cache { ObjectCache }
-import src.build_cache { module_closure, object_cache_for }
+import src.build_cache { ModuleKeys, object_cache_for }
 import src.build_ctx { BuildContext, BuildSpec }
 import src.closure_cache { ClosureQuery }
 import src.deps { Dependencies, Dependency }
+import src.import_resolver { ClosureGraph, ImportQuery }
 
 fn drop_tree(path: StrView)
     match remove_dir_all(path)
@@ -125,34 +127,136 @@ fn test_object_cache_for_keys_on_the_compiler_and_the_flags() -> i32
     assert not keys[0].eq(keys[2].as_view()), "other flags miss"
     0
 
-# A module's closure is its imports, transitively, and the module; an import
-# that resolves nowhere leaves it unkeyed.
-[[test]]
-fn test_module_closure_holds_the_transitive_imports() -> i32
-    let root: String = sandbox_path("build_cache", "closure")
+# =============================================================================
+# Keying a compile's modules
+# =============================================================================
+
+fn texts(paths: @Option<Vec<String>>) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    match paths
+        Some(files) =>
+            for i in 0..files.len
+                out.push(files[i].as_view())
+        None => pass
+    out
+
+# How many of `paths` end in `name`.
+fn named(paths: [StrView], name: StrView) -> i64
+    var n: i64 = 0
+    for path in paths
+        if path.ends_with(name)
+            n += 1
+    n
+
+# A package under a fresh sandbox: main imports mid, mid imports leaf, and
+# broken imports a module that is nowhere.
+fn package(name: StrView) -> String
+    let root: String = sandbox_path("build_cache", name)
     drop_tree(root.as_view())
-    defer drop_tree(root.as_view())
     let src_dir: String = path_join(root.as_view(), "src")
-    let main: String = put(src_dir.as_view(), "main.ritz", "import src.mid { mid }\n")
+    put(src_dir.as_view(), "main.ritz", "import src.mid { mid }\n")
     put(src_dir.as_view(), "mid.ritz", "import src.leaf { leaf }\n")
     put(src_dir.as_view(), "leaf.ritz", "pub fn leaf() -> i32\n    1\n")
-    let broken: String = put(src_dir.as_view(), "broken.ritz", "import src.nowhere { x }\n")
-    let base: ClosureQuery = ClosureQuery {
-        entry: "", project_root: root.as_view(), deps_json: "", sources_json: "",
-    }
-    let found: Option<Vec<String>> = module_closure(@base, main.as_view(), span_empty<StrView>())
-    let unresolved: Option<Vec<String>> = module_closure(@base, broken.as_view(),
-                                                         span_empty<StrView>())
-    match found
-        Some(files) =>
-            var names: Vec<StrView> = vec_new<StrView>()
-            for i in 0..files.len
-                let f: StrView = files[i].as_view()
-                if f.ends_with("/main.ritz") or f.ends_with("/mid.ritz") or f.ends_with("/leaf.ritz")
-                    names.push(f)
-            assert files.len == 3, "the module and its two imports"
-            assert names.len == 3, "main, mid and leaf"
-        None =>
-            assert false, "the closure resolves"
-    assert unresolved.is_none(), "an unresolved import"
+    put(src_dir.as_view(), "broken.ritz", "import src.nowhere { x }\n")
+    root
+
+fn query_in(root: StrView) -> ClosureQuery
+    ClosureQuery { entry: "", project_root: root, deps_json: "", sources_json: "" }
+
+fn closure_in(graph: @&ClosureGraph, root: StrView, module: StrView) -> Option<Vec<String>>
+    graph.closure_of(path_join(root, module).as_view())
+
+# A module's closure is its imports, transitively, and the module, whatever
+# the graph was asked before; an import that resolves nowhere leaves only
+# its importers without one.
+[[test]]
+fn test_closure_graph_answers_every_module() -> i32
+    let root: String = package("graph")
+    defer drop_tree(root.as_view())
+    let base: ImportQuery = query_in(root.as_view()).for_resolver(span_empty<StrView>())
+    match ClosureGraph.new(@base)
+        Ok(made) =>
+            var graph: ClosureGraph = made
+            let mid: Option<Vec<String>> = closure_in(@&graph, root.as_view(), "src/mid.ritz")
+            let main: Option<Vec<String>> = closure_in(@&graph, root.as_view(), "src/main.ritz")
+            let broken: Option<Vec<String>> = closure_in(@&graph, root.as_view(), "src/broken.ritz")
+            let again: Option<Vec<String>> = closure_in(@&graph, root.as_view(), "src/leaf.ritz")
+            let mid_files: Vec<StrView> = texts(@mid)
+            let main_files: Vec<StrView> = texts(@main)
+            assert mid_files.len == 2 and named(@mid_files, "/leaf.ritz") == 1, "mid and leaf"
+            assert main_files.len == 3, "main, mid and leaf"
+            assert named(@main_files, "/main.ritz") == 1, "the module is in its closure"
+            assert broken.is_none(), "an unresolved import"
+            assert texts(@again).len == 1, "leaf imports nothing"
+        Err(_) =>
+            assert false, "the query parses"
+    0
+
+# Two modules that import each other are in each other's closure.
+[[test]]
+fn test_closure_graph_follows_a_cycle_once() -> i32
+    let root: String = package("cycle")
+    defer drop_tree(root.as_view())
+    let src_dir: String = path_join(root.as_view(), "src")
+    let leaf: String = put(src_dir.as_view(), "leaf.ritz", "import src.main { x }\n")
+    let base: ImportQuery = query_in(root.as_view()).for_resolver(span_empty<StrView>())
+    match ClosureGraph.new(@base)
+        Ok(made) =>
+            var graph: ClosureGraph = made
+            let files: Option<Vec<String>> = graph.closure_of(leaf.as_view())
+            assert texts(@files).len == 3, "leaf, main and mid"
+        Err(_) =>
+            assert false, "the query parses"
+    0
+
+# The key of src/`name` of the package at `root`, or "" for one with none.
+fn module_key(root: StrView, name: StrView, cache: @ObjectCache) -> String
+    let query: ClosureQuery = query_in(root)
+    match ModuleKeys.new(@query, span_empty<StrView>())
+        Some(made) =>
+            var keys: ModuleKeys = made
+            let src: String = path_join(path_join(root, "src").as_view(), name)
+            match keys.key_of(cache, src.as_view())
+                Ok(keyed) =>
+                    match keyed
+                        Some(k) => k.key
+                        None => string_new()
+                Err(_) => string_from("an error")
+        None => string_from("no keys")
+
+# A cache in `root` whose imports are digested as the workspace's ritz1
+# reads them.
+fn ritz1_cache(root: StrView) -> ObjectCache
+    let flags: [1]StrView = ["-c"]
+    var cache: ObjectCache = ObjectCache.new(
+        ArtifactStore.with_root(path_join(root, "cas").as_view()), "ritz1", "fp",
+        "Linux/x86_64/clang version 18", "clang:clang version 18", @flags)
+    cache.use_interfaces("../ritz/ritz1/build/ritz1")
+    cache
+
+[[test]]
+fn test_a_body_edit_rekeys_the_module_and_not_its_importers() -> i32
+    let root: String = package("body")
+    defer drop_tree(root.as_view())
+    let cache: ObjectCache = ritz1_cache(root.as_view())
+    let main: String = module_key(root.as_view(), "main.ritz", @cache)
+    let leaf: String = module_key(root.as_view(), "leaf.ritz", @cache)
+    let src_dir: String = path_join(root.as_view(), "src")
+    put(src_dir.as_view(), "leaf.ritz", "pub fn leaf() -> i32\n    2\n")
+    let main_after: String = module_key(root.as_view(), "main.ritz", @cache)
+    let leaf_after: String = module_key(root.as_view(), "leaf.ritz", @cache)
+    put(src_dir.as_view(), "leaf.ritz", "pub fn leaf() -> i64\n    2\n")
+    let main_retyped: String = module_key(root.as_view(), "main.ritz", @cache)
+    assert main.len() == 64, "main is keyed"
+    assert main_after.eq(main.as_view()), "main sees no change"
+    assert not leaf_after.eq(leaf.as_view()), "leaf is compiled again"
+    assert not main_retyped.eq(main.as_view()), "a new return type reaches main"
+    0
+
+[[test]]
+fn test_a_module_whose_import_does_not_resolve_has_no_key() -> i32
+    let root: String = package("nokey")
+    defer drop_tree(root.as_view())
+    let cache: ObjectCache = ritz1_cache(root.as_view())
+    assert module_key(root.as_view(), "broken.ritz", @cache).len() == 0, "none"
     0

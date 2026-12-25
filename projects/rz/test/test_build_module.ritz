@@ -6,8 +6,8 @@
 import lib.cache { ArtifactStore }
 import lib.file_lock { FileLock }
 import lib.manifest_types { Profile }
-import lib.object_cache { ObjectCache }
-import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import lib.object_cache { Keyed, ObjectCache }
+import ritzlib.fs { chmod, mkdir_all, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
@@ -18,11 +18,11 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.time { Duration, duration_ms, duration_secs }
-import src.build_cache { module_closure }
+import src.build_cache { ModuleKeys }
 import src.build_ctx { BuildContext, BuildSpec }
 import src.build_module { CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module }
 import src.build_proc { as_strings }
-import src.build_step { HOSTED_OBJ_FLAGS }
+import src.build_step { HostedObjects }
 import src.closure_cache { ClosureQuery }
 import src.deps { Dependencies, Dependency }
 
@@ -187,37 +187,38 @@ impl Fixture
             sources_json: self.ctx.sources_json.as_view(),
         }
 
-    # The key the module is stored under in the fixture's cache.
-    fn key(self: @Fixture) -> Option<String>
+    # What the module is stored under in the fixture's cache.
+    fn keyed(self: @Fixture) -> Option<Keyed>
         let env: Vec<StrView> = as_strings(self.ctx.compile_env())
         let query: ClosureQuery = self.query()
-        let closure: Vec<String> = module_closure(@query, self.src.as_view(),
-                                                  span_from_vec<StrView>(@env))?
-        let files: Vec<StrView> = as_strings(@closure)
+        var keys: ModuleKeys = ModuleKeys.new(@query, span_from_vec<StrView>(@env))?
         let cache: ObjectCache = cache_at(self.dir.as_view())
-        match cache.key(self.src.as_view(), span_from_vec<StrView>(@files))
-            Ok(key) => Some(key)
+        match keys.key_of(@cache, self.src.as_view())
+            Ok(keyed) => keyed
             Err(_) => None
+
+    fn key(self: @Fixture) -> Option<String>
+        let keyed: Keyed = self.keyed()?
+        Some(keyed.key)
 
     # Compile the module through the fixture's cache, doing `when_busy` if
     # another build holds its key.
     fn compile(self: @Fixture, when_busy: WhenBusy) -> ModuleOutcome
         let env: Vec<StrView> = as_strings(self.ctx.compile_env())
-        var flags: Vec<StrView> = vec_new<StrView>()
-        for flag in HOSTED_OBJ_FLAGS
-            flags.push(flag)
+        let objects: HostedObjects = HostedObjects.standard()
         let no_args: Vec<String> = vec_new<String>()
         let query: ClosureQuery = self.query()
         let spec: CompileSpec = CompileSpec {
             scratch: self.scratch.as_view(),
             env: span_from_vec<StrView>(@env),
-            obj_flags: @flags,
+            obj_flags: @objects.flags,
             compiler_args: @no_args,
             rllvm: "",
             query: @query,
             cache: Some(cache_at(self.dir.as_view())),
         }
-        compile_module(@self.ctx, self.src.as_view(), @spec, when_busy)
+        let keyed: Option<Keyed> = self.keyed()
+        compile_module(@self.ctx, self.src.as_view(), @spec, @keyed, when_busy)
 
     # `compile`, while another build holds the module's `key`. None when
     # the key could not be held.
@@ -292,6 +293,41 @@ fn test_a_module_that_may_not_wait_is_compiled_beside_its_holder() -> i32
             f.remove()
             assert name.eq("object"), "compiled here although the key is held"
             assert outcome_name(@again).eq("cached"), "and stored all the same"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+# A compiler that rewrites the module behind the build's back, as an editor
+# saving mid-build does, then compiles it.
+fn meddling_compiler(f: @Fixture) -> Option<String>
+    let real: String = match path_absolute("../ritz/ritz1/build/ritz1")
+        Ok(p) => p
+        Err(_) => return None
+    var script: String = string_from("#!/bin/sh\n")
+    format_into(@&script, "echo '# saved' >> '{f.src.as_view()}'\nexec '{real.as_view()}' \"$@\"\n")
+    let path: String = path_join(f.dir.as_view(), "ritz1")
+    if write_file(path.as_view(), script.as_view()).is_err()
+        return None
+    match chmod(path.as_view(), 493)    # 0755
+        Ok(_) => Some(path)
+        Err(_) => None
+
+[[test]]
+fn test_an_object_of_a_module_saved_mid_compile_is_not_stored() -> i32
+    match fixture("meddled")
+        Some(made) =>
+            var f: Fixture = made
+            let before: Option<String> = f.key()
+            f.ctx.compiler_binary = meddling_compiler(@f)
+            let outcome: ModuleOutcome = f.compile(WhenBusy.Leave)
+            let cache: ObjectCache = cache_at(f.dir.as_view())
+            let out: String = path_join(f.dir.as_view(), "out.o")
+            let stored: bool = match before
+                Some(key) => cache.fetch(key.as_view(), out.as_view())
+                None => true
+            f.remove()
+            assert outcome_name(@outcome).eq("object"), "the build gets its object"
+            assert not stored, "the store does not get it under the old source's key"
         None =>
             assert false, "the module and its compiler are laid out"
     0

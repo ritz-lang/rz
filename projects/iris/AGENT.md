@@ -32,6 +32,10 @@ richtext are Iris apps; jamz builds an Iris theme; Tempest lowers CSS boxes
 onto `iris.core` (`tempest/lib/layout/flow.ritz`).
 A change to a public type or function reaches all of them.
 
+To see a change, draw a real app on this host: `./rz build jamz --target-os
+linux`, then `projects/jamz/build/debug/jamz-preview --scene playing --png
+x.png` ([iris-preview](../iris-preview/README.md)). calc has one too.
+
 Iris is not a browser engine: CSS parsing and the cascade are Lexis's and
 Tempest's, and the window manager is Prism's.
 

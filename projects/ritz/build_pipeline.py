@@ -293,8 +293,20 @@ HOSTED_TRIPLE = "x86_64-unknown-linux-gnu"
 # A section a function and a data object, so a link's --gc-sections drops
 # what nothing reaches.
 SECTION_FLAGS = ["-ffunction-sections", "-fdata-sections"]
-OBJ_CLANG_FLAGS = ["-c", f"--target={HOSTED_TRIPLE}", "-O2", "-fPIC", *FREESTANDING_FLAGS,
-                   *SECTION_FLAGS]
+# The level a hosted module's object compiles at unless its [[bin]] says
+# otherwise (`[bin.NAME.flags] opt-level`).
+HOSTED_OPT_LEVEL = 2
+
+
+def hosted_obj_flags(opt_level: int) -> List[str]:
+    """A hosted module's object flags at `opt_level`. Level 0 adds no `-O`,
+    which sends the object to rllvm (producers.routes_to_rllvm)."""
+    level = [f"-O{opt_level}"] if opt_level > 0 else []
+    return ["-c", f"--target={HOSTED_TRIPLE}", *level, "-fPIC", *FREESTANDING_FLAGS,
+            *SECTION_FLAGS]
+
+
+OBJ_CLANG_FLAGS = hosted_obj_flags(HOSTED_OPT_LEVEL)
 
 
 def _run_bounded(cmd: List[str], timeout: int, mem_mb: int) -> Tuple[Optional[int], str, str]:
@@ -1155,15 +1167,18 @@ def binary_provenance(sources: list[Path], compiler: str, compiler_hash: str, pr
 
 
 def hosted_provenance(sources: list[Path], compiler: str, compiler_hash: str, profile: dict,
-                      runtime: list[Path] = (), shared_libs: list[str] | None = None) -> dict:
-    """binary_provenance for a hosted binary, plus the program that writes
-    its objects and its shim's (AGAST #4808) and the linker (AGAST #4812),
-    so switching either or rebuilding rllvm or rld relinks rather than
+                      runtime: list[Path] = (), shared_libs: list[str] | None = None,
+                      opt_level: int = HOSTED_OPT_LEVEL) -> dict:
+    """binary_provenance for a hosted binary, plus its objects' `opt_level`
+    when that is not HOSTED_OPT_LEVEL, the program that writes its objects
+    and its shim's (AGAST #4808) and the linker (AGAST #4812), so switching either or rebuilding rllvm or rld relinks rather than
     serving the old binary. A non-empty `shared_libs` records clang and
     those `-l` names: that binary is not linked by rld. Raises OSError, or
     producers.ProducerError when rllvm, rld, or clang can't be provided."""
     record = binary_provenance(sources, compiler, compiler_hash, profile, runtime=runtime)
-    record["producer"] = {"objects": producers.obj_identity(OBJ_CLANG_FLAGS),
+    if opt_level != HOSTED_OPT_LEVEL:
+        record["opt_level"] = opt_level
+    record["producer"] = {"objects": producers.obj_identity(hosted_obj_flags(opt_level)),
                           "runtime": producers.obj_identity(RUNTIME_OBJ_FLAGS)}
     if shared_libs:
         record["shared_libs"] = list(shared_libs)
@@ -1274,12 +1289,14 @@ class Target:
     # the kernel's traps and asserts must reach ritz_platform_fatal, not an
     # exit syscall.
     triple: str = ""
+    # A hosted target's object level; a freestanding one's is in clang_flags.
+    hosted_level: int = HOSTED_OPT_LEVEL
 
     @property
     def obj_flags(self) -> List[str]:
         """The flags compile_ll_to_obj runs clang with."""
         if not self.freestanding:
-            return OBJ_CLANG_FLAGS
+            return hosted_obj_flags(self.hosted_level)
         return ["-c", *self.clang_flags]
 
     @property
@@ -1291,7 +1308,9 @@ class Target:
         `-mno-red-zone` already is: entries stored before #4308 hold
         red-zone objects under the key that flag alone produces.)"""
         if not self.freestanding:
-            return None
+            if self.hosted_level == HOSTED_OPT_LEVEL:
+                return None
+            return {"hosted": True, "clang": self.obj_flags[1:]}
         flags = {"freestanding": True, "target_os": self.target_os,
                  "clang": list(self.clang_flags)}
         if self.stack_protector:
@@ -1315,6 +1334,16 @@ class Target:
 
 
 HOSTED = Target()
+
+
+def hosted_target(opt_level: Optional[int]) -> Target:
+    """The Target of a hosted [[bin]] that declares `opt_level` (None: HOSTED).
+    Raises ValueError for a level outside OPT_LEVELS."""
+    if opt_level is None:
+        return HOSTED
+    if opt_level not in OPT_LEVELS:
+        raise ValueError(f"opt-level {opt_level!r} is not one of 0-3")
+    return Target(hosted_level=opt_level)
 
 
 def _deps_json(dependencies: Optional[dict[str, DependencySpec]]) -> str:
@@ -2004,7 +2033,7 @@ def compile_package_objects(plan: package_link.Plan, all_sources: list[Path],
     return link_inputs(plan, all_sources, objects, artifact_dir)
 
 
-def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", entry: str = "", entry_fn: str = "main", on_rebuild=None, shared_libs: list[str] | None = None) -> Path:
+def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", entry: str = "", entry_fn: str = "main", on_rebuild=None, shared_libs: list[str] | None = None, opt_level: Optional[int] = None) -> Path:
     """Compile Ritz source file(s) to a binary.
 
     Args:
@@ -2022,6 +2051,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
             compile/link work starts. NOT invoked when the binary is proven up
             to date (AGAST #1382), so the caller can tell "rebuilt" from
             "already up to date" and never report work it did not do.
+        opt_level: The [[bin]]'s declared object level (hosted_target)
 
     Uses separate compilation model:
     1. Discover all source files via import resolution
@@ -2036,6 +2066,11 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     if profile is None:
         profile = {"name": "debug", "opt_level": 0, "debug": True, "lto": False}
     bin_path = out_dir / name
+    try:
+        target = hosted_target(opt_level)
+    except ValueError as e:
+        print(f"  ✗ {name}: {e}", file=sys.stderr)
+        return None
 
     # The build cache (namespaced per compiler) holds the import scans that
     # key each module in the CAS, and the compiler fingerprint.
@@ -2090,13 +2125,13 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     # this binary. A bare `touch` still hits the fast path because content
     # is what's compared. `use_cache` gates it so debug runs always rebuild.
     # each package's prebuilt archive, or why not.
-    packages_plan = plan_packages(all_sources, cache, compiler, use_cache=use_cache,
-                                  dependencies=dependencies)
+    packages_plan = plan_packages(all_sources, cache, compiler, key_flags=target.key_flags,
+                                  use_cache=use_cache, dependencies=dependencies)
     try:
         provenance = hosted_provenance(
             all_sources, compiler, cache._get_current_compiler_hash(), profile,
             runtime=[ll for ll in (RITZ_START.with_suffix(".ll"),) if ll.exists()],
-            shared_libs=shared_libs)
+            shared_libs=shared_libs, opt_level=target.hosted_level)
         if packages_plan.swaps:
             provenance["archives"] = packages_plan.records()
     except (OSError, producers.ProducerError):
@@ -2138,7 +2173,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         link_files = compile_package_objects(
             packages_plan, all_sources, artifact_dir, cache=cache, store=store,
             use_cache=use_cache, compiler=compiler, dependencies=dependencies,
-            source_roots=source_roots, pkg_dir=pkg_dir)
+            source_roots=source_roots, pkg_dir=pkg_dir, target=target)
         if link_files is None:
             return None
 
@@ -2358,8 +2393,11 @@ HARLAND_OPT_LEVEL = 2
 
 
 def bin_opt_level(bin_config: BinaryConfig, opt_level: int) -> int:
-    """The level a freestanding [[bin]]'s modules compile at under a
-    profile's `opt_level`: a Harland program's is at least HARLAND_OPT_LEVEL."""
+    """The level a freestanding [[bin]]'s modules compile at: the one it
+    declares, else the profile's `opt_level`. A Harland program's is at least
+    HARLAND_OPT_LEVEL."""
+    if bin_config.opt_level is not None:
+        opt_level = bin_config.opt_level
     if bin_config.target_os == "harland":
         return max(opt_level, HARLAND_OPT_LEVEL)
     return opt_level
@@ -2387,8 +2425,9 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
     the module then declares: any other and clang overrides it. Raises
     ValueError for a level outside OPT_LEVELS.
     """
-    if opt_level not in OPT_LEVELS:
-        raise ValueError(f"opt-level {opt_level!r} is not one of 0-3")
+    declared = opt_level if bin_config.opt_level is None else bin_config.opt_level
+    if declared not in OPT_LEVELS:
+        raise ValueError(f"opt-level {declared!r} is not one of 0-3")
     opt_level = bin_opt_level(bin_config, opt_level)
     target = bin_config.target or "x86_64-none-elf"
     if "uefi" in target.lower():
@@ -3000,7 +3039,7 @@ def _build_bin_target(bin_config: BinaryConfig, pkg_dir: Path, out_dir: Path,
             additional_sources=bin_config.additional_sources, profile=profile,
             pkg_dir=pkg_dir, entry=bin_config.entry, entry_fn=bin_config.entry_fn,
             on_rebuild=announce_rebuild, shared_libs=bin_config.shared_libs,
-            **common)
+            opt_level=bin_config.opt_level, **common)
     if not bin_path and not announced:
         # Failed before committing to a rebuild (e.g. import resolution):
         # still name the target the error belongs to.

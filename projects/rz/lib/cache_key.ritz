@@ -8,9 +8,10 @@
 #
 # Imports are digested one of two ways, and the key differs: by source sha256
 # (`material_from_source`, cas.py's `module_key` default) or by interface hash
-# (`material_from_interface`, the build's usual mode). An interface hash can
+# (`material_from_interface`, cas.py's usual mode). An interface hash can
 # only come from the front end that reads the import; the assembly around it
-# is what this module shares with rz0.
+# is what this module shares with rz0. `SourceDigests.read_interface` makes a
+# third digest, of ritz1's interface text, that only the native build uses.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.fs { cwd, is_file, path_basename, path_dirname, path_exists,
@@ -28,7 +29,8 @@ import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new,
                         string_with_cap }
 import ritzlib.strview { StrView }
-import lib.cache { CacheError, file_sha256 }
+import lib.cache { ArtifactStore, CacheError, file_sha256 }
+import lib.interface_digest { InterfaceDigester }
 
 # The key's schema: cas.py's `KEY_SCHEMA`.
 const SCHEMA: StrView = "ritz-cas-v1"
@@ -377,12 +379,14 @@ struct OwnedDep
     identity: String
     digest: String
 
-# One file as a key names it: its absolute path, its identity, and the
-# sha256 of its source or why that could not be read.
+# One file as a key names it: its absolute path, its identity, the sha256 of
+# its source or why that could not be read, and what digests it in the key of
+# a module importing it, where that is not its source's sha256.
 struct SourceDigest
     path: String
     identity: String
     digest: Result<String, Errno>
+    as_import: Option<String>
 
 # Each file's identity and source digest, worked out the first time a key
 # names the file: one build keys hundreds of modules whose closures share
@@ -409,14 +413,33 @@ impl SourceDigests
         match self.index.get(abs)
             Some(at) => return at
             None => pass
+        self.add(abs, repo_root, file_sha256(abs), None)
+
+    fn add(self: @&SourceDigests, abs: StrView, repo_root: Option<StrView>,
+           digest: Result<String, Errno>, as_import: Option<String>) -> i64
         self.entries.push(SourceDigest {
             path: string_from(abs),
             identity: module_identity(abs, repo_root),
-            digest: file_sha256(abs),
+            digest: digest,
+            as_import: as_import,
         })
         let at: i64 = self.entries.len - 1
         self.index.insert(self.entries[at].path.as_view(), at)
         at
+
+    # Read `path`, unless it is read already, to be digested in its
+    # importers' keys by the interface `digester` finds.
+    pub fn read_interface(self: @&SourceDigests, path: StrView, repo_root: Option<StrView>,
+                          digester: @InterfaceDigester, store: @ArtifactStore)
+        let abs: String = absolute(path)
+        if self.index.contains(abs.as_view())
+            return
+        match read_file(abs.as_view())
+            Ok(source) =>
+                let digest: String = sha256_hex(source.as_view())
+                let interface: String = digester.digest(store, source.as_view(), digest.as_view())
+                self.add(abs.as_view(), repo_root, Ok(digest), Some(interface))
+            Err(e) => self.add(abs.as_view(), repo_root, Err(e), None)
 
     # The identity of the absolute path `abs` (module_identity).
     pub fn identity(self: @&SourceDigests, abs: StrView, repo_root: Option<StrView>) -> StrView
@@ -430,6 +453,12 @@ impl SourceDigests
         match @self.entries[at].digest
             Ok(digest) => Ok(digest.as_view())
             Err(e) => Err(CacheError.Io(e))
+
+    # What digests entry `at` in the key of a module importing it.
+    fn import_digest_at(self: @SourceDigests, at: i64) -> Result<StrView, CacheError>
+        match @self.entries[at].as_import
+            Some(digest) => Ok(digest.as_view())
+            None => self.digest_at(at)
 
 # The canonical material of `source` built with `compiler_fp`, its `closure`
 # digested by source sha256. `closure` is the transitive import set (the
@@ -462,7 +491,7 @@ pub fn material_from_digests(compiler_fp: StrView, target: StrView, flags: @Flag
     let src_digest: StrView = digests.digest_at(src)?
     var deps: Vec<DepDigest> = vec_new<DepDigest>()
     for at in imports
-        match digests.digest_at(at)
+        match digests.import_digest_at(at)
             Ok(digest) => deps.push(dep(digests.identity_at(at), digest))
             Err(_) =>
                 # A closure names files that exist; a vanished one is not

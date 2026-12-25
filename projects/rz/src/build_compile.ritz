@@ -20,7 +20,7 @@ import ritzlib.ascii { ascii_is_hex }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
 import ritzlib.fs { path_basename }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.instant { Instant }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
@@ -35,14 +35,15 @@ import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
 import lib.job_slots { JOB_SLOTS_ENV, JobSlots }
 import lib.manifest_types { string_at }
-import lib.object_cache { ObjectCache }
-import src.build_cache { object_cache_for }
+import lib.object_cache { Keyed, ObjectCache }
+import src.build_cache { ModuleKeys, object_cache_for }
 import src.build_ctx {
     BuildContext, error_is_setup, report_compile_failures, report_object_failures,
     report_step_error
 }
 import src.build_module {
-    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module
+    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module,
+    warn_cache
 }
 import src.build_proc { capture_open, capture_read }
 import src.build_prov { obj_producer }
@@ -122,8 +123,9 @@ struct Waiting
 
 # Compile one module in a worker and return the OUTCOME_* that says what
 # happened, the diagnostic already written to the capture.
-fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec, when_busy: WhenBusy) -> i32
-    match compile_module(ctx, src, spec, when_busy)
+fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec,
+                  keyed: @Option<Keyed>, when_busy: WhenBusy) -> i32
+    match compile_module(ctx, src, spec, keyed, when_busy)
         Object(_) => OUTCOME_OBJECT
         Cached(_) => OUTCOME_CACHED
         Busy(key) =>
@@ -145,17 +147,17 @@ fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec, when_bus
 # The forked side of launch_worker: compile with this worker's stdout and
 # stderr on its capture; the OUTCOME_* the worker exits with.
 fn child_outcome(capture: @Fd, ctx: @BuildContext, src: StrView, spec: @CompileSpec,
-                 when_busy: WhenBusy) -> i32
+                 keyed: @Option<Keyed>, when_busy: WhenBusy) -> i32
     if capture.dup_to(1).is_err() or capture.dup_to(2).is_err()
         return OUTCOME_FATAL
-    worker_outcome(ctx, src, spec, when_busy)
+    worker_outcome(ctx, src, spec, keyed, when_busy)
 
-# Fork a worker for `turn`, compiling `src`, its stdout and stderr on one
-# capture. The forked side never returns: a forked child has no caller to
-# hand a result to.
+# Fork a worker for `turn`, compiling `src`, whose key is `keyed`, its stdout
+# and stderr on one capture. The forked side never returns: a forked child
+# has no caller to hand a result to.
 # standard-exempt: lib-exit: the forked worker of a module ends here, as its outcome
-fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView,
-                 spec: @CompileSpec) -> Result<Worker, Errno>
+fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView, spec: @CompileSpec,
+                 keyed: @Option<Keyed>) -> Result<Worker, Errno>
     var capture: Fd = capture_open("rz-compile-capture")?
     let side: ForkResult = match fork()
         Ok(forked) => forked
@@ -165,7 +167,7 @@ fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView,
     match side
         Parent(pid) => Ok(Worker { pid: pid, turn: turn, capture: capture })
         Child =>
-            sys_exit(child_outcome(@capture, ctx, src, spec, turn.when_busy))
+            sys_exit(child_outcome(@capture, ctx, src, spec, keyed, turn.when_busy))
             Err(Errno.Other(0))
 
 # Remove worker `i`, keeping the last element in its place.
@@ -189,7 +191,7 @@ struct Progress
     codes: Vec<i32>             # each module's OUTCOME_*, by unit
     captures: Vec<String>       # what each module's worker printed, by unit
     workers: Vec<Worker>
-    next: i64                   # the first module that has had no turn
+    next: i64                   # the first module that has had no turn and needs one
     again: Vec<Turn>            # modules due another turn
     waiting: Vec<Waiting>
     looked: Instant             # when `waiting` was last looked at
@@ -227,13 +229,32 @@ impl Progress
             return self.again.remove(0)
         let unit: i64 = self.next
         self.next += 1
+        self.skip_settled()
         Turn { unit: unit, when_busy: WhenBusy.Leave }
+
+    fn skip_settled(self: @&Progress)
+        while self.next < self.codes.len() and self.codes.get(self.next) != OUTCOME_UNSTARTED
+            self.next += 1
+
+    # Take every module `cache` holds under its key in `keys` from there,
+    # its object under `scratch`: it needs no turn.
+    fn take_stored(self: @&Progress, cache: @ObjectCache, modules: @Vec<String>,
+                   keys: @Vec<Option<Keyed>>, scratch: StrView)
+        for i in 0..keys.len
+            match @keys[i]
+                Some(k) =>
+                    let obj: String = artifact_paths(scratch, string_at(modules, i)).obj
+                    if cache.fetch(k.key.as_view(), obj.as_view())
+                        self.codes.set(i, OUTCOME_CACHED)
+                None => pass
+        self.skip_settled()
 
     # Start the module whose turn it is in a worker. Call only when
     # has_turn, with a slot for the worker.
-    fn start(self: @&Progress, ctx: @BuildContext, modules: @Vec<String>, spec: @CompileSpec)
+    fn start(self: @&Progress, ctx: @BuildContext, modules: @Vec<String>, spec: @CompileSpec,
+             keys: @Vec<Option<Keyed>>)
         let turn: Turn = self.take_turn()
-        match launch_worker(turn, ctx, string_at(modules, turn.unit), spec)
+        match launch_worker(turn, ctx, string_at(modules, turn.unit), spec, @keys[turn.unit])
             Ok(worker) => self.workers.push(worker)
             Err(e) =>
                 eprint("  ✗ could not start a compile worker: {e.message()}\n")
@@ -364,6 +385,31 @@ fn slots_of(ctx: @BuildContext) -> JobSlots
         Some(spare) => spare.slots(ctx.jobs)
         None => build_slots(env_get(JOB_SLOTS_ENV), ctx.jobs)
 
+# Each module's key in the compile's store, by unit. None for one that has
+# none, and for every module when nothing is stored: those are compiled.
+fn keys_of(modules: @Vec<String>, spec: @CompileSpec) -> Vec<Option<Keyed>>
+    var keys: Vec<Option<Keyed>> = vec_with_cap<Option<Keyed>>(modules.len)
+    match @spec.cache
+        Some(cache) =>
+            match ModuleKeys.new(spec.query, spec.env)
+                Some(made) =>
+                    var maker: ModuleKeys = made
+                    for i in 0..modules.len
+                        keys.push(key_or_warn(@&maker, @cache, string_at(modules, i)))
+                    return keys
+                None => pass
+        None => pass
+    for _ in 0..modules.len
+        keys.push(None)
+    keys
+
+fn key_or_warn(maker: @&ModuleKeys, cache: @ObjectCache, src: StrView) -> Option<Keyed>
+    match maker.key_of(cache, src)
+        Ok(keyed) => keyed
+        Err(e) =>
+            warn_cache(e.message().as_view())
+            None
+
 # Emit and object-compile every module on at most `ctx.jobs` workers, fewer
 # while the builds or the targets beside this one hold the slots
 # (lib.job_slots), then classify the outcomes in module order, so the log
@@ -388,12 +434,16 @@ pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrVi
         query: query,
         cache: object_cache_for(ctx, obj_flags, compiler_args, rllvm.as_view()),
     }
+    let keys: Vec<Option<Keyed>> = keys_of(modules, @spec)
     var progress: Progress = Progress.new(modules.len)
+    match @spec.cache
+        Some(cache) => progress.take_stored(@cache, modules, @keys, scratch)
+        None => pass
     var slots: JobSlots = slots_of(ctx)
     while progress.unfinished()
         var moved: bool = false
         while progress.has_turn() and slots.admit(progress.workers.len())
-            progress.start(ctx, modules, @spec)
+            progress.start(ctx, modules, @spec, @keys)
             moved = true
         var i: i64 = 0
         while i < progress.workers.len()

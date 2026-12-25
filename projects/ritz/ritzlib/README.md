@@ -206,6 +206,8 @@ pub fn main() -> i32
 | `tz.ritz` | `ritzlib.tz` | time zones: TZif v2/v3 files, POSIX TZ rules, local time |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
 | `unicode/grapheme.ritz` | `ritzlib.unicode.grapheme` | extended grapheme clusters (UAX #29). |
+| `unicode/grapheme_tables.ritz` | `ritzlib.unicode.grapheme_tables` | generated grapheme cluster properties from UCD 16.0.0. |
+| `unicode/ranges.ritz` | `ritzlib.unicode.ranges` | sorted runs of code points, the shape of a property table. |
 | `unicode/width.ritz` | `ritzlib.unicode.width` | terminal cell widths from East_Asian_Width. |
 | `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
 | `unicode_normalization.ritz` | `ritzlib.unicode_normalization` | Unicode normalization: NFC, NFD, NFKC, NFKD. |

@@ -65,6 +65,16 @@ def _abi_size_align(ty: ir.Type) -> tuple:
     return 8, 8
 
 
+def _is_laid_out(ty: ir.Type) -> bool:
+    """True when `_abi_size_align(ty)` is final: `ty` and every type it holds
+    by value have their bodies."""
+    if isinstance(ty, (ir.ArrayType, ir.VectorType)):
+        return _is_laid_out(ty.element)
+    if isinstance(ty, ir.BaseStructType):
+        return ty.elements is not None and all(_is_laid_out(el) for el in ty.elements)
+    return True
+
+
 @dataclass
 class FieldLayout:
     """Layout information for a single struct field."""

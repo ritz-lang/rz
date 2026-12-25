@@ -28,7 +28,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fs {
     list_dir, mode_is_dir, path_basename, path_dirname, path_join, read_file, real_path, stat
 }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.json { Json, JsonError, JsonMember, json_parse }
 import ritzlib.option { Option }
@@ -537,3 +537,96 @@ pub fn find_closure(query: @ImportQuery) -> Result<Closure, ClosureError>
         misses: sorted_unique(@resolver.misses),
         configs: sorted_unique(@resolver.configs),
     })
+
+# One file a ClosureGraph has met. `imports` indexes the graph's nodes.
+struct ImportNode
+    path: String
+    imports: Imports
+
+# What a ClosureGraph knows of a file's own imports.
+enum Imports
+    Unread
+    Broken              # the file is unreadable, or an import resolves nowhere
+    Direct(Vec<i64>)
+
+# The closures of many modules as one query's resolver finds them. Each file
+# is read and its imports resolved once, however many closures share it. A
+# file edited after it is read keeps its first imports, so a graph serves
+# one build.
+pub struct ClosureGraph
+    resolver: Resolver
+    nodes: Vec<ImportNode>
+    index: HashMap<StrView, i64>    # each node's path, viewing it, to the node
+
+impl ClosureGraph
+    # A graph that has read nothing yet. `query.entry` is only used to find
+    # the package root when the query names none.
+    pub fn new(query: @ImportQuery) -> Result<ClosureGraph, ClosureError>
+        var resolver: Resolver = Resolver.new(query)?
+        if resolver.project_root.is_none()
+            let entry: String = resolved(query.entry)
+            resolver.project_root = find_project_root(path_dirname(entry.as_view()))
+        Ok(ClosureGraph {
+            resolver: resolver,
+            nodes: vec_new<ImportNode>(),
+            index: hashmap_new<StrView, i64>(),
+        })
+
+    # The files module `entry` imports, transitively, and `entry` itself, in
+    # no promised order. None when one of them cannot be read or an import
+    # resolves nowhere.
+    pub fn closure_of(self: @&ClosureGraph, entry: StrView) -> Option<Vec<String>>
+        let first: i64 = self.node(resolved(entry))
+        var reached: Vec<i64> = vec_new<i64>()
+        var met: HashMap<i64, bool> = hashmap_new<i64, bool>()
+        reached.push(first)
+        met.insert(first, true)
+        var next: i64 = 0
+        while next < reached.len
+            let at: i64 = reached[next]
+            next += 1
+            self.read_imports(at)
+            match @self.nodes[at].imports
+                Direct(imports) =>
+                    for i in 0..imports.len
+                        let import_at: i64 = imports.get(i)
+                        if not met.contains(import_at)
+                            met.insert(import_at, true)
+                            reached.push(import_at)
+                Broken => return None
+                Unread => unreachable("read_imports read it")
+        var files: Vec<String> = vec_with_cap<String>(reached.len)
+        for at in reached
+            files.push(string_from(self.nodes[at].path.as_view()))
+        Some(files)
+
+    # The node of the resolved `path`, new when the graph has not met it.
+    fn node(self: @&ClosureGraph, path: String) -> i64
+        match self.index.get(path.as_view())
+            Some(at) => return at
+            None => pass
+        self.nodes.push(ImportNode { path: path, imports: Imports.Unread })
+        let at: i64 = self.nodes.len - 1
+        self.index.insert(self.nodes[at].path.as_view(), at)
+        at
+
+    # Resolve the imports of node `at`, unless it is done.
+    fn read_imports(self: @&ClosureGraph, at: i64)
+        match @self.nodes[at].imports
+            Unread => pass
+            _ => return
+        let file: String = string_from(self.nodes[at].path.as_view())
+        let found: Imports = self.direct_imports(file.as_view())
+        self.nodes[at].imports = found
+
+    fn direct_imports(self: @&ClosureGraph, file: StrView) -> Imports
+        let text: String = match read_file(file)
+            Ok(t) => t
+            Err(_) => return Imports.Broken
+        let names: Vec<StrView> = import_names(text.as_view())
+        var direct: Vec<i64> = vec_new<i64>()
+        for i in 0..names.len
+            match self.resolver.resolve(names[i], file)
+                Some(path) => direct.push(self.node(path))
+                None => return Imports.Broken
+        Imports.Direct(direct)

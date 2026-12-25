@@ -11,17 +11,16 @@
 # module to it (WhenBusy) and takes the object from the store when it lands.
 
 import ritzlib.fs { path_basename }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
-import ritzlib.sha256 { sha256_hex }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView, strview_empty }
 import ritzlib.time { Duration, duration_ms, duration_secs }
 import lib.file_lock { FileLock }
-import lib.object_cache { ObjectCache }
-import src.build_cache { module_closure }
+import lib.object_cache { Keyed, ObjectCache }
+import src.build_cache { ModuleKeys }
 import src.build_ctx { BuildContext }
 import src.build_step {
     Artifacts, StepError, artifact_paths, emit_module, object_with, relay_warnings
@@ -35,7 +34,7 @@ pub struct CompileSpec
     obj_flags: @Vec<StrView>
     compiler_args: @Vec<String>
     rllvm: StrView
-    query: @ClosureQuery          # resolves a module's imports for its key
+    query: @ClosureQuery          # resolves the modules' imports for their keys
     cache: Option<ObjectCache>    # None: compile every module
 
 # What compiling one module produced: an object, compiled or from the store,
@@ -63,66 +62,71 @@ const OBJECT_LOCK_WAIT_SECS: i64 = 120
 fn wait_in_line() -> WhenBusy
     WhenBusy.Wait(duration_secs(OBJECT_LOCK_WAIT_SECS))
 
-# One module's object: from the store when it holds it, else compiled and
-# stored. Holding the key's lock while compiling makes concurrent builds
-# missing the same key compile it once: a build that finds the lock held
-# does `when_busy`.
+# The object of module `src`: compiled, and stored under `keyed`, unless the
+# store holds it by then. A module without a key is only compiled. Holding
+# the key's lock while compiling makes concurrent builds missing the same key
+# compile it once: a build that finds the lock held does `when_busy`.
 pub fn compile_module(ctx: @BuildContext, src: StrView, spec: @CompileSpec,
-                      when_busy: WhenBusy) -> ModuleOutcome
+                      keyed: @Option<Keyed>, when_busy: WhenBusy) -> ModuleOutcome
+    let artifacts: Artifacts = artifact_paths(spec.scratch, src)
     match @spec.cache
-        Some(cache) => compile_through(@cache, ctx, src, spec, when_busy)
-        None =>
-            let artifacts: Artifacts = artifact_paths(spec.scratch, src)
-            build_module(ctx, src, @artifacts, spec)
+        Some(cache) =>
+            match keyed
+                Some(k) => compile_through(@cache, ctx, src, @artifacts, spec, @k, when_busy)
+                None => build_module(ctx, src, @artifacts, spec)
+        None => build_module(ctx, src, @artifacts, spec)
 
 fn compile_through(cache: @ObjectCache, ctx: @BuildContext, src: StrView,
-                   spec: @CompileSpec, when_busy: WhenBusy) -> ModuleOutcome
-    let artifacts: Artifacts = artifact_paths(spec.scratch, src)
-    let closure: Vec<String> = match module_closure(spec.query, src, spec.env)
-        Some(files) => files
-        None => return build_module(ctx, src, @artifacts, spec)
-    var views: Vec<StrView> = vec_new<StrView>()
-    for i in 0..closure.len
-        views.push(closure[i].as_view())
-    let material: String = match cache.material(src, span_from_vec<StrView>(@views))
-        Ok(m) => m
-        Err(e) =>
-            warn_cache(e.message().as_view())
-            return build_module(ctx, src, @artifacts, spec)
-    let key: String = sha256_hex(material.as_view())
+                   artifacts: @Artifacts, spec: @CompileSpec, keyed: @Keyed,
+                   when_busy: WhenBusy) -> ModuleOutcome
+    let key: StrView = keyed.key.as_view()
     let wait: Duration = match when_busy
         Leave => duration_ms(0)
         Wait(d) => d
-    let held: Option<FileLock> = match cache.lock_within(key.as_view(), wait)
+    let held: Option<FileLock> = match cache.lock_within(key, wait)
         Ok(guard) => guard
         Err(e) =>
             warn_cache(e.message().as_view())
-            return build_module(ctx, src, @artifacts, spec)
-    if cache.fetch(key.as_view(), artifacts.obj.as_view())
+            return build_module(ctx, src, artifacts, spec)
+    if cache.fetch(key, artifacts.obj.as_view())
         return ModuleOutcome.Cached(string_from(artifacts.obj.as_view()))
     if held.is_none()
         match when_busy
-            Leave => return ModuleOutcome.Busy(key)
+            Leave => return ModuleOutcome.Busy(string_from(key))
             Wait(_) =>
                 let name: StrView = path_basename(src)
                 eprint("  ⚠ object cache: {name} is still compiling elsewhere; compiling it here\n")
-    let outcome: ModuleOutcome = build_module(ctx, src, @artifacts, spec)
-    store_object(cache, key.as_view(), material.as_view(), @outcome)
+    let outcome: ModuleOutcome = build_module(ctx, src, artifacts, spec)
+    match @outcome
+        Object(obj) =>
+            if still_keyed(cache, src, spec, key)
+                store_object(cache, keyed, obj.as_view())
+        _ => pass
     outcome
 
-# Put a compiled object in the store under `key`; any other outcome stores
-# nothing.
-fn store_object(cache: @ObjectCache, key: StrView, material: StrView,
-                outcome: @ModuleOutcome)
-    match outcome
-        Object(obj) =>
-            match cache.insert(key, obj.as_view(), material)
-                Ok(_) => pass
-                Err(e) => warn_cache(e.message().as_view())
-        _ => pass
+# True when module `src` still has the key it was compiled under. A source
+# edited between the two may be what the compiler read, and the store must
+# not hold that object under the other source's key.
+fn still_keyed(cache: @ObjectCache, src: StrView, spec: @CompileSpec, key: StrView) -> bool
+    match ModuleKeys.new(spec.query, spec.env)
+        Some(made) =>
+            var keys: ModuleKeys = made
+            match keys.key_of(cache, src)
+                Ok(now) =>
+                    match now
+                        Some(k) => k.key.eq(key)
+                        None => false
+                Err(_) => false
+        None => false
+
+# Put the compiled object at `obj` in the store under `keyed`.
+fn store_object(cache: @ObjectCache, keyed: @Keyed, obj: StrView)
+    match cache.insert(keyed.key.as_view(), obj, keyed.material.as_view())
+        Ok(_) => pass
+        Err(e) => warn_cache(e.message().as_view())
 
 # The store could not be used for one module: it is compiled all the same.
-fn warn_cache(message: StrView)
+pub fn warn_cache(message: StrView)
     eprint("  ⚠ object cache: {message}\n")
 
 # Emit and object-compile one module.
