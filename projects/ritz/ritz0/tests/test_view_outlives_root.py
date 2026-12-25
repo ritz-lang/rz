@@ -9,29 +9,39 @@ and assignment. A read of a borrowing value after its root is dropped (its
 block, arm or loop body ends), moved or reassigned is an error at the read,
 naming both and where the root went.
 
-The refused rows mark the read with `^` and where the root went with `~`. The
-message carries the file, so rows aren't batched: each is its own main.ritz.
+A value that leaves the fn (a `return`, or the tail through `if` and `match`
+arms) is read after every local ended, so one that borrows from a local is the
+same error at that value. Only where the borrow is sure: a call that could have
+lent its result something else, or text a callee may have copied or made up,
+isn't.
+
+The matrices are table rows: one test per compiler and table, and a failure
+names its rows. The refused rows mark the read with `^` and where the root went
+with `~`, or both with `%`. The message carries the file, so each of them is
+its own main.ritz.
 """
 
+import functools
 import re
 
 import pytest
 
-from ref_rules import view_outlives
+from ref_rules import returned_view_outlives, view_outlives
 import test_ritz1_for_header as for_header
-import test_slice_value_local as slice_local
+import test_table_rows as table_rows
 from test_ref_into_value import COMPILERS
+from test_table_rows import Row, Run
 
-# A String needs ritzlib.string linked in (slice_local's run_with).
 compile_with = for_header.compile_with
-run_with = slice_local.run_with
 
-pytestmark = [pytest.mark.integration, pytest.mark.batched]
+pytestmark = pytest.mark.integration
 
 TYPES = """\
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.option
+import ritzlib.gvec
+import ritzlib.span
 
 struct Holder
     text: StrView
@@ -215,6 +225,259 @@ def _program(body):
     return f"{TYPES}\n{HELPERS}\nfn f(n: i64) -> i64\n{body}\npub fn main() -> i32\n    f(3) as i32\n"
 
 
+# `Words` owns the StrViews in its Vec and views their text; `Plan.command` is a
+# Span of the Vec's own buffer.
+ESCAPE_TYPES = """\
+struct Words
+    items: Vec<StrView>
+
+struct Plan
+    name: StrView
+    command: Span<StrView>
+
+enum Refused
+    Named(StrView)
+    Other
+
+fn words(n: i64) -> Option<Words>
+    var v: Vec<StrView> = vec_new<StrView>()
+    v.push("ab")
+    v.push("cde")
+    if n < 0
+        return None
+    Some(Words { items: v })
+
+fn plan_of(w: @Words) -> Option<Plan>
+    Some(Plan { name: w.items.get(0), command: w.items[0..w.items.len()] })
+
+fn no_plan() -> Plan
+    Plan { name: "", command: span_empty<StrView>() }
+
+fn text(n: i64) -> Option<String>
+    if n < 0
+        return None
+    Some(make())
+
+fn intern(pool: @&String, s: StrView) -> StrView
+    pool.push_str(s)
+    pool.as_view()
+
+fn label_of(s: @String) -> StrView
+    if s.len() > 2
+        return "long"
+    "short"
+
+fn entry_of(all: @Vec<Slot>, name: StrView) -> Option<@Slot>
+    if all.len() < name.len
+        return None
+    Some(@all[0])
+
+fn checked(s: @String) -> Result<i64, StrView>
+    if s.len() == 0
+        return Err("empty")
+    Ok(s.len())
+
+fn count_of(w: @Words) -> Result<i64, Span<StrView>>
+    if w.items.len() > 9
+        return Err(w.items[9..w.items.len()])
+    Ok(w.items.len())
+"""
+
+FN_END = "dropped at {at} (end of fn)"
+RETURN = "dropped at {at} (return)"
+
+# Each: (fn text, view or "" for a value that is no binding, root, how, scrutinee).
+ESCAPES = {
+    # The view leaves through two arms, and its root ends with the outer one.
+    "payload_of_a_dropped_owner": ("fn f(n: i64) -> Plan\n"
+                          "    match words(n)\n"
+                          "        Some(parsed) =>\n"
+                          "            ~match plan_of(@parsed)\n"
+                          "                Some(p) => ^p\n"
+                          "                None => no_plan()\n"
+                          "        None => no_plan()\n",
+                          "p", "parsed", ARM, ""),
+    # A read of the binding, so §13.5's read rule: it is `@parsed` that counts.
+    "let_bound": ("fn f(n: i64) -> Plan\n"
+                  "    let r: Plan = match words(n)\n"
+                  "        Some(parsed) =>\n"
+                  "            ~match plan_of(@parsed)\n"
+                  "                Some(p) => p\n"
+                  "                None => no_plan()\n"
+                  "        None => no_plan()\n"
+                  "    ^r\n",
+                  "r", "parsed", ARM, ""),
+    "call_in_the_tail": ("fn f(n: i64) -> Option<Plan>\n"
+                         "    let w: Words = words(n)?\n"
+                         "    %plan_of(@w)\n",
+                         "", "w", FN_END, ""),
+    "returned": ("fn f(n: i64) -> StrView\n"
+                 "    let s: String = make()\n"
+                 "    if n > 0\n"
+                 "        ~return ^s.as_view()\n"
+                 "    \"\"\n",
+                 "", "s", RETURN, ""),
+    "by_value_param": ("fn f(s: String) -> StrView\n"
+                       "    %s.as_view()\n",
+                       "", "s", FN_END, ""),
+    # An error that names a local's text.
+    "in_an_error": ("fn f(n: i64) -> Result<i64, Refused>\n"
+                    "    var name: StrView = \"x\"\n"
+                    "    var joined: String = string_new()\n"
+                    "    if n > 0\n"
+                    "        joined = make()\n"
+                    "        name = joined.as_view()\n"
+                    "    ~return ^Err(Refused.Named(name))\n",
+                    "", "joined", RETURN, ""),
+    "in_a_literal": ("fn f(n: i64) -> Holder\n"
+                     "    let s: String = make()\n"
+                     "    %Holder { text: s.as_view() }\n",
+                     "", "s", FN_END, ""),
+    "slice_of_a_vec_of_views": ("fn f(n: i64) -> Plan\n"
+                                "    var v: Vec<StrView> = vec_new<StrView>()\n"
+                                "    v.push(\"ab\")\n"
+                                "    let all: Span<StrView> = v[0..v.len()]\n"
+                                "    %Plan { name: \"\", command: all }\n",
+                                "", "v", FN_END, ""),
+    "span_through_a_call": ("fn same(s: Span<i32>) -> Span<i32>\n"
+                            "    s\n\n"
+                            "fn f(n: i64) -> Span<i32>\n"
+                            "    var a: [2]i32 = [1, 2]\n"
+                            "    ~return ^same(@a)\n",
+                            "", "a", RETURN, ""),
+    "reference_in_an_option": ("fn f(n: i64) -> Option<@Slot>\n"
+                               "    let s: Slot = Slot { n: Some(n) }\n"
+                               "    ~return ^Some(@s)\n",
+                               "", "s", RETURN, ""),
+    # A generic result's arguments, each a type of its own.
+    "span_in_a_result": ("fn all_of(w: @Words) -> Result<Span<StrView>, i64>\n"
+                         "    Ok(w.items[0..w.items.len()])\n\n"
+                         "fn f(n: i64) -> Result<Span<StrView>, i64>\n"
+                         "    match words(n)\n"
+                         "        Some(w) => %all_of(@w)\n"
+                         "        None => Err(1)\n",
+                         "", "w", ARM, ""),
+    "span_of_a_generic": ("struct Rows\n    all: Vec<Vec<i32>>\n\n"
+                          "fn all_of(r: @Rows) -> Option<Span<Vec<i32>>>\n"
+                          "    Some(r.all[0..r.all.len()])\n\n"
+                          "fn f(n: i64) -> Option<Span<Vec<i32>>>\n"
+                          "    let r: Rows = Rows { all: vec_new<Vec<i32>>() }\n"
+                          "    %all_of(@r)\n",
+                          "", "r", FN_END, ""),
+    "reference_from_a_call": ("fn slot_of(v: @Vec<Slot>) -> Option<@Slot>\n"
+                              "    Some(@v[0])\n\n"
+                              "fn f(n: i64) -> Option<@Slot>\n"
+                              "    var v: Vec<Slot> = vec_new<Slot>()\n"
+                              "    v.push(Slot { n: Some(n) })\n"
+                              "    %slot_of(@v)\n",
+                              "", "v", FN_END, ""),
+    "match_scrutinee_hint": ("fn f(n: i64) -> StrView\n"
+                             "    let o: Option<String> = text(n)\n"
+                             "    match o\n"
+                             "        Some(s) => %s.as_view()\n"
+                             "        None => \"\"\n",
+                             "", "s", ARM, "o"),
+}
+
+# Each: (fn text, what main returns, main's value).
+STAYS = {
+    # The caller owns what the Plan views.
+    "caller_owns_the_root": ("fn f(w: @Words) -> Plan\n"
+                             "    match plan_of(w)\n"
+                             "        Some(p) => p\n"
+                             "        None => no_plan()\n",
+                             "    match words(3)\n"
+                             "        Some(w) =>\n"
+                             "            let p: Plan = f(@w)\n"
+                             "            (p.command.len + p.name.len) as i32\n"
+                             "        None => 0\n", 4),
+    # The element's text is the caller's, not the Vec's.
+    "text_out_of_a_vec_of_views": ("fn f(n: i64) -> StrView\n"
+                                   "    match words(n)\n"
+                                   "        Some(w) =>\n"
+                                   "            match plan_of(@w)\n"
+                                   "                Some(p) => p.command[1]\n"
+                                   "                None => \"\"\n"
+                                   "        None => \"\"\n",
+                                   "    f(3).len as i32\n", 3),
+    # The bytes move out with their String.
+    "root_leaves_too": ("struct Both\n    owner: String\n    view: StrView\n\n"
+                        "fn f(n: i64) -> Both\n"
+                        "    let s: String = make()\n"
+                        "    let v: StrView = s.as_view()\n"
+                        "    Both { owner: s, view: v }\n",
+                        "    let b: Both = f(3)\n    b.view.len as i32\n", 4),
+    # A callee's copy: its signature is `trim`'s.
+    "interned_text": ("fn f(pool: @&String) -> StrView\n"
+                      "    let s: String = make()\n"
+                      "    intern(pool, s.as_view())\n",
+                      "    var pool: String = string_new()\n"
+                      "    f(@&pool).len as i32\n", 4),
+    # Text a callee made up.
+    "literal_text": ("fn f(n: i64) -> StrView\n"
+                     "    let s: String = make()\n"
+                     "    label_of(@s)\n",
+                     "    f(3).len as i32\n", 4),
+    "literal_error": ("fn f(n: i64) -> Result<i64, StrView>\n"
+                      "    let s: String = make()\n"
+                      "    checked(@s)\n",
+                      "    match f(3)\n"
+                      "        Ok(k) => k as i32\n"
+                      "        Err(_) => 0\n", 4),
+    # The key can't hold what the result views.
+    "looked_up_by_a_local_key": ("fn f(all: @Vec<Slot>) -> Option<@Slot>\n"
+                                 "    let key: String = string_from(\"a\")\n"
+                                 "    entry_of(all, key.as_view())\n",
+                                 "    var all: Vec<Slot> = vec_new<Slot>()\n"
+                                 "    all.push(Slot { n: Some(7) })\n"
+                                 "    match f(@all)\n"
+                                 "        Some(_) => 5\n"
+                                 "        None => 0\n", 5),
+    # `?` takes the count out: the views its error could hold aren't in it.
+    "tried_value_is_no_view": ("struct Counted\n    n: i64\n    name: StrView\n\n"
+                               "fn f(n: i64) -> Result<Counted, Span<StrView>>\n"
+                               "    match words(n)\n"
+                               "        Some(w) => Ok(Counted { n: count_of(@w)?, name: \"\" })\n"
+                               "        None => Err(span_empty<StrView>())\n",
+                               "    match f(3)\n"
+                               "        Ok(c) => c.n as i32\n"
+                               "        Err(_) => 0\n", 2),
+    # Two that could have lent it: the signature doesn't say which did.
+    "either_of_two_lent_it": ("fn first_of(a: @Words, b: @Words) -> Option<Plan>\n"
+                              "    if b.items.len() == 0\n"
+                              "        return None\n"
+                              "    plan_of(a)\n\n"
+                              "fn last_of(a: @Words, b: @Words) -> Option<Plan>\n"
+                              "    first_of(b, a)\n\n"
+                              "fn f(w: @Words) -> Option<Plan>\n"
+                              "    let other: Words = words(3)?\n"
+                              "    if w.items.len() > 9\n"
+                              "        return last_of(@other, w)\n"
+                              "    first_of(w, @other)\n",
+                              "    match words(3)\n"
+                              "        Some(w) =>\n"
+                              "            match f(@w)\n"
+                              "                Some(p) => p.command.len as i32\n"
+                              "                None => 0\n"
+                              "        None => 0\n", 2),
+    "mut_param": ("fn f(s:& String) -> StrView\n"
+                  "    s.as_view()\n",
+                  "    var s: String = make()\n    f(s).len as i32\n", 4),
+    # The payload is the viewed storage's, not the arm's.
+    "matched_in_a_span": ("fn f(all: Span<Option<String>>) -> StrView\n"
+                          "    match all[0]\n"
+                          "        Some(s) => s.as_view()\n"
+                          "        None => \"\"\n",
+                          "    var v: Vec<Option<String>> = vec_new<Option<String>>()\n"
+                          "    v.push(Some(make()))\n"
+                          "    f(@v).len as i32\n", 4),
+}
+
+
+def _escape_program(fn, main="    0\n"):
+    return f"{TYPES}\n{ESCAPE_TYPES}\n{fn}\npub fn main() -> i32\n{main}"
+
+
 def _locate(text, mark):
     """`text` without its first `mark`, and where it was as `line:col`."""
     i = text.index(mark)
@@ -222,30 +485,55 @@ def _locate(text, mark):
     return text[:i] + text[i + 1:], f"{before.count(chr(10)) + 1}:{i - before.rfind(chr(10))}"
 
 
-def _params(table):
-    for site in sorted(table):
-        for compiler in COMPILERS:
-            yield pytest.param(site, compiler, id=f"{site}-{compiler}")
-
-
-@pytest.mark.parametrize("site,compiler", list(_params(REFUSED)))
-def test_a_view_read_after_its_root_is_refused(compile_with, compiler, site):
-    body, view, root, how, scrutinee = REFUSED[site]
-    src = _program(body)
-    src, gone = _locate(src, "~")
+def _refusal(compile_with, compiler, site, marked, words):
+    """`marked` is refused at its `^`, in `words(where the root went)`: at `~`,
+    or at `%` for both."""
+    src, gone = _locate(marked.replace("%", "~^"), "~")
     src, use = _locate(src, "^")
     # `~` after `^` on one line would shift: no row does that.
     assert src.count("^") == 0 and src.count("~") == 0
-    comp, ll, _work = compile_with(compiler, site, src)
+    comp, _ll, _work = compile_with(compiler, site, src)
+    assert comp.returncode != 0, f"accepted:\n{src}"
     out = comp.stdout + comp.stderr
-    assert comp.returncode != 0, f"{compiler} accepted {site}:\n{src}"
     found = [(at, re.sub(r"\S*main\.ritz:", "main.ritz:", msg))
              for at, msg in re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)]
-    want = view_outlives(view, root, how.format(at=f"main.ritz:{gone}"), scrutinee)
-    assert (use, want) in found, f"{compiler}: {site}, wanted {use}: {want}\n{src}\n{out[-2000:]}"
+    want = words(f"main.ritz:{gone}")
+    assert (use, want) in found, f"wanted {use}: {want}, got {found}\n{src}"
 
 
-@pytest.mark.parametrize("site,compiler", list(_params(LEGAL)))
-def test_a_view_read_while_its_root_lives_runs(run_with, compiler, site):
-    body, want = LEGAL[site]
-    assert run_with(compiler, site, _program(body)) == want
+def _assert_refused(compile_with, compiler, table, program):
+    """Every row of `table`: (body, view or "", root, how, scrutinee)."""
+    def said(view, root, how, scrutinee):
+        return lambda at: (view_outlives(view, root, how.format(at=at), scrutinee) if view
+                           else returned_view_outlives(root, how.format(at=at), scrutinee))
+    table_rows.assert_checks(compiler, {
+        site: functools.partial(_refusal, compile_with, compiler, site, program(body), said(*rest))
+        for site, (body, *rest) in table.items()})
+
+
+def _assert_runs(ritz1_bin, tmp_path, compiler, programs):
+    """Every row of `programs`: (program, exit code)."""
+    table_rows.assert_ritzlib_rows(
+        compiler, [Row(site, (compiler,), Run(*row)) for site, row in programs.items()], ritz1_bin, tmp_path)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_view_read_after_its_root_is_refused(compile_with, compiler):
+    _assert_refused(compile_with, compiler, REFUSED, _program)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_view_read_while_its_root_lives_runs(ritz1_bin, tmp_path, compiler):
+    _assert_runs(ritz1_bin, tmp_path, compiler,
+                 {site: (_program(body), want) for site, (body, want) in LEGAL.items()})
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_view_that_leaves_without_its_root_is_refused(compile_with, compiler):
+    _assert_refused(compile_with, compiler, ESCAPES, _escape_program)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_view_that_leaves_with_what_it_views_runs(ritz1_bin, tmp_path, compiler):
+    _assert_runs(ritz1_bin, tmp_path, compiler,
+                 {site: (_escape_program(fn, main), want) for site, (fn, main, want) in STAYS.items()})

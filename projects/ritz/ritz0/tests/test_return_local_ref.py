@@ -350,9 +350,6 @@ NOT_CHECKED = {
     "behind_a_held_reference": "fn f(w: W) -> @i32\n    let r = @w.c\n    return @r.x\n",
     "a_pointer_as_an_integer": "fn f() -> *C\n" + C1 + "    let n: i64 = @c as i64\n    return n\n",
     "a_fn_value": "fn f(g: fn(@C) -> @C) -> @C\n" + C1 + "    return g(@c)\n",
-    "in_a_span": ("import ritzlib.span\n\nfn g(s: Span<i32>) -> Span<i32>\n    s\n\n"
-                  "fn f() -> Span<i32>\n    var a: [2]i32 = [1, 2]\n    return g(@a)\n"),
-    "in_an_option": "import ritzlib.option\n\nfn f() -> Option<@C>\n" + C1 + "    return Some(@c)\n",
 }
 
 

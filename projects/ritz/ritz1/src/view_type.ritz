@@ -3,8 +3,8 @@
 # view_life.ritz's types: whether a type Sema gave is a reference, a view
 # (StrView, Span<T>, @T, @&T, or a type holding one) or may hold one, and, for
 # the call rule, what a view-typed result views and whether a place can hold
-# that.  ritz0's twins are view_life.py's _is_view / _may_view / _targets /
-# _can_hold.
+# that, or owns it.  ritz0's twins are view_life.py's _is_view / _may_view /
+# _targets / _can_hold / _owns.
 
 import ritzlib.gvec
 import ritzlib.hash
@@ -17,6 +17,7 @@ import ast
 import ast_helpers       # enum_find_node, primitive_type_from_name
 import ast_query         # span_view_base, field_named
 import ast_type_syntax   # mangled_ref_prefix
+import monomorph         # split_mangled_args
 import sema
 import sema_type
 
@@ -63,6 +64,18 @@ fn vl_find_struct(sm: @&Sema, name: StrView) -> Option<*StructDef>
         Some(t) => Some(t)
         None => sema_find_struct(sm, name)
 
+# The generic arguments of the instance `name`, as its mangled name spells each:
+# `Span$StrView` and `i64` of `Result$Span$StrView$i64`.  None for any other
+# name.
+fn vl_instance_args(sm: @&Sema, name: StrView) -> Vec<StrView>
+    var args: Vec<StrView> = vec_new<StrView>()
+    match split_mangled_args(sm.pctx, sm.module, name.skip(name.find_byte('$')))
+        Some(suffixes) =>
+            for i in 0..suffixes.len()
+                args.push(suffixes.get(i).skip(1))     # less its `$`
+        None => pass
+    args
+
 # The struct or enum `name` (a monomorphised `Option$StrView` included) is a
 # view or holds one: an argument of a generic's instance, a field, or a
 # variant's payload does.  `seen` stops a recursive type, as ritz0's does.
@@ -77,14 +90,10 @@ fn vl_name_views(sm: @&Sema, name: StrView, seen: @&Vec<StrView>) -> bool
         if seen.get(i).eq(name)
             return false
     seen.push(name)
-    var at: i64 = name.find_byte('$')
-    if at < name.len
-        var args: StrView = name.skip(at + 1)
-        while args.len > 0
-            at = args.find_byte('$')
-            if vl_name_views(sm, args.take(at), seen)
-                return true
-            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
+    let args: Vec<StrView> = vl_instance_args(sm, name)
+    for i in 0..args.len()
+        if vl_name_views(sm, args.get(i), seen)
+            return true
     match vl_find_struct(sm, name)
         Some(st) => return st.type_params == null and vl_fields_view(sm, st.fields, seen)
         None => pass
@@ -194,13 +203,6 @@ pub fn vl_param_class(sm: @&Sema, p: *Param) -> i64
 # view-typed result only if x's type can hold what that result views.  A
 # StrView views u8s, a Span<T> and an @T view Ts.
 
-# A type as both sides of that rule read it: a struct (by name) or a scalar,
-# or a pointer, reference or array of `pointee` (the struct `name`).
-pub struct VlTy
-    kind: TypeKind
-    name: StrView
-    pointee: TypeKind
-
 pub fn vl_ty_of(t: @SemaTy) -> VlTy
     VlTy { kind: t.kind, name: t.name, pointee: t.pointee }
 
@@ -219,11 +221,17 @@ fn vl_inner(t: VlTy) -> VlTy
         k = if t.name.len > 0 then TypeKind.Struct else TypeKind.Unknown
     VlTy { kind: k, name: t.name, pointee: TypeKind.Void }
 
-# The type a mangled argument names: a scalar's, else a struct's.
+# The type a mangled argument names: a scalar's, a reference's or pointer's
+# (`ref_Slot`), else a struct's.
 fn vl_named(name: StrView) -> VlTy
     let k: TypeKind = primitive_type_from_name(name)
     if k != TypeKind.Void
         return VlTy { kind: k, name: "", pointee: TypeKind.Void }
+    let prefix: i32 = mangled_ref_prefix(name)
+    if prefix > 0
+        let of: VlTy = vl_named(name.skip(prefix as i64))
+        let kind: TypeKind = if name.starts_with("ptr_") then TypeKind.Ptr else TypeKind.Ref
+        return VlTy { kind: kind, name: of.name, pointee: of.kind }
     VlTy { kind: TypeKind.Struct, name: name, pointee: TypeKind.Void }
 
 fn vl_seen(seen: @&Vec<StrView>, name: StrView) -> bool
@@ -274,14 +282,23 @@ fn vl_name_targets(sm: @&Sema, name: StrView, out: @&Vec<VlTy>, seen: @&Vec<StrV
         return true
     if vl_seen(seen, name)
         return true
+    # Its arguments too: a payload field of an `@T` is recorded as the pointer
+    # it lowers to.
+    let args: Vec<StrView> = vl_instance_args(sm, name)
+    var known: bool = true
+    for i in 0..args.len()
+        if not vl_targets(sm, vl_named(args.get(i)), out, seen)
+            known = false
     match vl_find_struct(sm, name)
-        Some(st) => return st.type_params == null and vl_fields_targets(sm, st.fields, out, seen)
+        Some(st) =>
+            if st.type_params != null
+                return false
+            return vl_fields_targets(sm, st.fields, out, seen) and known
         None => pass
     match enum_find_node(sm.pctx, name)
         Some(ed) =>
             if ed.type_params != null
                 return false
-            var known: bool = true
             var v: *EnumVariant = ed.variants
             while v != null
                 if not vl_fields_targets(sm, v.fields, out, seen)
@@ -289,16 +306,6 @@ fn vl_name_targets(sm: @&Sema, name: StrView, out: @&Vec<VlTy>, seen: @&Vec<StrV
                 v = v.next
             return known
         None => pass
-    # An instance Sema has no declaration of: its arguments.
-    var known: bool = true
-    var at: i64 = name.find_byte('$')
-    if at < name.len
-        var args: StrView = name.skip(at + 1)
-        while args.len > 0
-            at = args.find_byte('$')
-            if not vl_name_targets(sm, args.take(at), out, seen)
-                known = false
-            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
     known
 
 # A value of `t` can hold a `target`.  What isn't known can.
@@ -339,14 +346,10 @@ fn vl_holds(sm: @&Sema, t: VlTy, target: VlTy, seen: @&Vec<StrView>) -> bool
                 v = v.next
             return false
         None => pass
-    var at: i64 = name.find_byte('$')
-    if at < name.len
-        var args: StrView = name.skip(at + 1)
-        while args.len > 0
-            at = args.find_byte('$')
-            if vl_holds(sm, vl_named(args.take(at)), target, seen)
-                return true
-            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
+    let args: Vec<StrView> = vl_instance_args(sm, name)
+    for i in 0..args.len()
+        if vl_holds(sm, vl_named(args.get(i)), target, seen)
+            return true
     false
 
 fn vl_fields_hold(sm: @&Sema, first: *StructField, target: VlTy, seen: @&Vec<StrView>) -> bool
@@ -366,3 +369,91 @@ pub fn vl_can_hold(sm: @&Sema, t: VlTy, targets: @Vec<VlTy>) -> bool
         if vl_holds(sm, t, targets.get(i), @&seen)
             return true
     false
+
+# What a value of `t` views, added to `out`; false when that isn't known.
+pub fn vl_views_of(sm: @&Sema, t: VlTy, out: @&Vec<VlTy>) -> bool
+    var seen: Vec<StrView> = vec_new<StrView>()
+    vl_targets(sm, t, out, @&seen)
+
+# --- What a place owns --------------------------------------------------------------
+#
+# A type holding views can own what they are in: a Vec<StrView> owns its
+# StrViews, and views the u8s in them.  A Span<StrView> of it views the Vec; a
+# StrView out of it views what the element did.
+
+fn vl_same(a: VlTy, b: VlTy) -> bool
+    if a.kind != b.kind
+        return false
+    match a.kind
+        TypeKind.Struct => a.name.eq(b.name)
+        TypeKind.Ref | TypeKind.MutRef | TypeKind.Ptr | TypeKind.Array =>
+            a.pointee == b.pointee and a.name.eq(b.name)
+        _ => true
+
+# A value of `t` owns a `target`: vl_holds, but not through a view or a raw
+# pointer, and nothing unknown.
+fn vl_owns(sm: @&Sema, t: VlTy, target: VlTy, seen: @&Vec<StrView>) -> bool
+    if target.kind == TypeKind.Unknown
+        return false
+    if vl_same(t, target)
+        return true
+    match t.kind
+        TypeKind.Array => return vl_owns(sm, vl_inner(t), target, seen)
+        TypeKind.Struct => pass
+        _ => return false
+    let name: StrView = t.name
+    if name.len == 0 or name.eq("StrView") or name.eq("Span") or name.starts_with("Span$")
+        return false
+    if name.eq("String")
+        return target.kind == TypeKind.U8
+    if vl_seen(seen, name)
+        return false
+    let args: Vec<StrView> = vl_instance_args(sm, name)
+    for i in 0..args.len()
+        if vl_owns(sm, vl_named(args.get(i)), target, seen)
+            return true
+    match vl_find_struct(sm, name)
+        Some(st) => return st.type_params == null and vl_fields_own(sm, st.fields, target, seen)
+        None => pass
+    match enum_find_node(sm.pctx, name)
+        Some(ed) =>
+            var v: *EnumVariant = ed.variants
+            while v != null and ed.type_params == null
+                if vl_fields_own(sm, v.fields, target, seen)
+                    return true
+                v = v.next
+            false
+        None => false
+
+fn vl_fields_own(sm: @&Sema, first: *StructField, target: VlTy, seen: @&Vec<StrView>) -> bool
+    var f: *StructField = first
+    while f != null
+        if vl_owns(sm, vl_field_ty(f), target, seen)
+            return true
+        f = f.next
+    false
+
+# A place of `t` owns one of `targets`.
+pub fn vl_owns_any(sm: @&Sema, t: VlTy, targets: @Vec<VlTy>) -> bool
+    for i in 0..targets.len()
+        var seen: Vec<StrView> = vec_new<StrView>()
+        if vl_owns(sm, t, targets.get(i), @&seen)
+            return true
+    false
+
+# A view of `targets` lent by a place of view type `t` is of the place's own
+# storage: it owns one of them, and views none like it.
+pub fn vl_lends_own(sm: @&Sema, t: VlTy, targets: @Vec<VlTy>) -> bool
+    var viewed: Vec<VlTy> = vec_new<VlTy>()
+    if not vl_views_of(sm, t, @&viewed)
+        return false
+    var own: Vec<VlTy> = vec_new<VlTy>()
+    for i in 0..targets.len()
+        let target: VlTy = targets.get(i)
+        var like: bool = false
+        for j in 0..viewed.len()
+            if vl_same(viewed.get(j), target)
+                like = true
+        if not like
+            own.push(target)
+    vl_owns_any(sm, t, @own)

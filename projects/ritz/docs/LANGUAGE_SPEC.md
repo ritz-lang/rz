@@ -7400,8 +7400,45 @@ fn main() -> i32
     v.len as i32
 ```
 
-A view passed straight into a call, a view of a parameter, a global or a `:&`
-binding, and a view whose root outlives its last read are all legal, and so is
+A value that leaves the function is read after every local has ended, so one that
+borrows from a local is the same error at that value, whether it's a `return`'s
+or the tail's, through `if` and `match` arms. (A function returning an `@T` or
+`@&T` is the return rule's.)
+
+```ritz expect-error="`p` borrows from `words`, which is dropped at"
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.span
+import ritzlib.strview
+
+struct Plan
+    command: Span<StrView>
+
+fn plan_of(words: @Vec<StrView>) -> Option<Plan>
+    if words.len() == 0
+        return None
+    Some(Plan { command: words[0..words.len()] })
+
+fn plan() -> Plan
+    var words: Vec<StrView> = vec_new<StrView>()
+    words.push("ls")
+    match plan_of(@words)
+        Some(p) => p                           # error: `words` ends with the fn
+        None => Plan { command: span_empty<StrView>() }
+```
+
+Which part of a value a view is of goes by type too. A `Vec<StrView>` owns its
+`StrView`s and only views their text: a `Span<StrView>` of it borrows from the
+`Vec`, and a `StrView` taken out of it doesn't.
+
+A return is refused only where the borrow is sure. A signature doesn't say which
+argument a result came from, so a call counts when a single argument or receiver
+could have lent it. Nor does it say that text isn't a literal, or a copy the
+callee keeps (`intern(pool, s.as_view())`), so for text only a method that reads
+its receiver and returns the view itself counts: `s.as_view()`.
+
+A view passed straight into a call, a view of a parameter that is a reference or
+a view, of a global or of a `:&` binding, and a view whose root outlives its last read are all legal, and so is
 a view assigned anew before it's read again.
 
 Nothing else is checked, and each of these can still dangle:
@@ -7413,6 +7450,9 @@ Nothing else is checked, and each of these can still dangle:
 - a field or element moved out of a root (`let t = h.s`) under a view of it;
 - a raw pointer after a cast: `@x as *u8`;
 - a read in a `defer` body;
+- a view returned from a call that could have lent it something else, text
+  returned from a call that isn't a method reading its receiver, and the error
+  a `?` returns early;
 - for the return rule: a call's result held in a binding, or passed to another
   call, and a call through a `fn(...)` value; a binding initialised from an `if`
   or `match`, or assigned its reference after its declaration, and a reference
