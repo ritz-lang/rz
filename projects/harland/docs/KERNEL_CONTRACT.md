@@ -134,7 +134,7 @@ fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 # and its capability table seeded from the caller's list (AGAST #5550)
 struct SpawnIo
     stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
-    caps: SpawnCaps            # { count: u32, handles: [24]u64 }
+    caps: SpawnCaps            # { count: u32, handles: [32]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
     flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): off the BSP
@@ -265,7 +265,8 @@ fn sys_clock_settime(clock_id: i32, ts: *Timespec) -> i32
   the wall-clock service (`/bin/netd`) calls it with an SNTP result (AGAST
   #5288). Only CLOCK_REALTIME (0) may be set.
 - Requires `CAP_TYPE_CLOCK` with `CAP_RIGHT_WRITE`. The kernel grants it to
-  netd at spawn; no other process has it, and it is never inherited.
+  netd at spawn. The sessions of accounts granted `clock` hold it too
+  ("Seeding and inheritance" below).
 - `tv_nsec` must be 0..999,999,999 and `tv_sec` must be non-negative and
   representable in Unix nanoseconds.
 - **Returns**: 0, or EINVAL (another clock, or a time not normalised or
@@ -558,7 +559,7 @@ fn sys_cap_grant(
 - **Returns**: New capability handle in target's table
 - **Errors**:
   - -EINVAL: Invalid capability
-  - -EPERM: Insufficient rights to grant
+  - -EPERM: Insufficient rights to grant, or no JOB GRANT on the target's job. The network service alone needs no JOB GRANT to give READ on shared memory to a process holding INSPECT on it (`USERS.md`)
   - -ESRCH: Target process not found
 
 #### SYS_CAP_REVOKE (41)
@@ -826,7 +827,7 @@ The ELF loader's failures are not errnos: `loader/image.ritz` returns an
 | 7 | CAP_NAMESPACE | Filesystem namespace |
 | 8 | CAP_FILE | Open file |
 | 9 | CAP_SHM | Shared memory |
-| 10 | CAP_SERVICE | Named service |
+| 10 | CAP_SERVICE | Named service; object 0 is the network service, on which INSPECT allows a packet capture (`TRACING.md` §6) |
 | 11 | CAP_POWER | ACPI power-off and reboot (AGAST #1888) |
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
 | 13 | CAP_CLOCK | Set the wall clock |
@@ -895,13 +896,15 @@ rooted above it does not reach into it, so a read-only `/etc` does not reach
 `/etc/authd`. Only the whole tree reaches every mount.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
-CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL, and INPUT with READ and
+CHANNEL, NAMESPACE, RESOLVER, CLOCK and SERVICE on netd with CAP_RIGHT_ALL,
+HYPERVISOR with CREATE, GRANT, INHERIT and DERIVE, and INPUT with READ and
 GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
 list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
 with its parent's rights and object id, never widened (`cap_inherit_ambient`),
 then one JOB handle on its own job with whichever of SPAWN and GRANT its
-parent holds there, and last each GPU, AUDIO and channel endpoint of its
-parent's that holds CAP_RIGHT_INHERIT and not CAP_RIGHT_SEED
+parent holds there, and last each GPU, AUDIO, SERVICE, POWER, CLOCK and
+channel endpoint of its parent's that holds CAP_RIGHT_INHERIT and not
+CAP_RIGHT_SEED
 (`cap_inherit_session`). Such a copy has its parent's source, so revoking what
 was granted into the session takes it and its parent's exit does not. An
 exact-caps spawn (SPAWN_EXACT_CAPS) inherits none of these.
@@ -921,6 +924,13 @@ AUDIO (`PcmOpen`, `PcmPlay`; docs/HDA.md) follows the same rule: init holds
 it with every right and a session's copy, INHERIT without SEED, passes to
 everything the session starts.
 
+**What a session's account is granted.** POWER, CLOCK and SERVICE on netd
+follow the same rule: what starts a login's session seeds the ones the
+account's bundle grants, INHERIT without SEED, and everything started there
+inherits them. HYPERVISOR is ambient, so what must not have it is spawned
+with exact capabilities, as every session and every Prism app is
+(USERS.md, "What an account's sessions may do").
+
 **A session's channel.** A channel endpoint is never inherited unless whoever
 granted it asked for CAP_RIGHT_INHERIT, which GRANT on a channel includes. A
 child's copy keeps SEND, RECV and INHERIT and loses GRANT. A grant into the
@@ -930,11 +940,10 @@ another as the session's line. prism-session grants one such endpoint into
 each program of a Prism session it connects. The right to make channels
 (object 0) is ambient and not one of these.
 
-NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
+NAMESPACE and RESOLVER stay ambient until a namespace service exists.
 DISPLAY and INPUT are never inherited: only init, and whom it chooses, can
-power off or reboot the machine, map the frame or read the keyboard. It
-passes DISPLAY and INPUT to the display server, and POWER to the console
-shell in shell mode (rzsh's `reboot`), by listing them in the spawn. A handle seeded this way needs
+map the frame or read the keyboard. It passes both to the display server by
+listing them in the spawn. A handle seeded this way needs
 CAP_RIGHT_GRANT on the caller's entry (`cap_seed`), so a child cannot be
 given authority its parent may not pass on.
 
@@ -1064,7 +1073,7 @@ A binary with no `.note.harland` note is not ABI version 1.
 - **The other boundary records keep their layout.** `Timespec` is in
   the abi module. These stay where they are: `Winsize` (four `u16`),
   `TtyAttrs`, `Statfs` (fifteen `i64`s), `SpawnStdio`, `SpawnCaps`
-  (`SPAWN_CAP_MAX` is 24), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
+  (`SPAWN_CAP_MAX` is 32), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
   `NetAddr`, `DmaAlloc`, `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.

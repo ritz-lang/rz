@@ -1,11 +1,13 @@
 # svcd: the service supervisor (projects/harland/docs/SUPERVISOR.md).
 #
 # init starts svcd in the `system` job, seeded with that job (every right)
-# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and
-# nothing else. svcd reads every manifest in /etc/services, or in the directory
-# its one argument names (src/svc_manifest.ritz), and starts each
-# service in a job of its own under `system`, with exactly the
-# capabilities its manifest lists, each narrowed to the manifest's rights.
+# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE on
+# netd, and nothing else. The svcd sshd runs under is lent the source of
+# every account grant too, for a manifest with `logins = true`. svcd reads
+# every manifest in /etc/services, or in the directory its one argument
+# names (src/svc_manifest.ritz), and starts each service in a job of its
+# own under `system`, with exactly the capabilities its manifest lists, each
+# narrowed to the manifest's rights.
 # When a service exits, svcd ends its job, so no helper outlives it, and
 # restarts it under its manifest's policy after a backoff
 # (src/svc_restart.ritz), with the same capabilities in a fresh job.
@@ -40,7 +42,7 @@
 
 import ritzlib.cap {
     CapHandle, seed_of_type, CAP_RIGHT_GRANT, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
-    CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF,
+    CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_SERVICE,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.config { config_names, config_read }
@@ -71,6 +73,8 @@ import svcd_trial {
 import svcd_binary {
     BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
 }
+import lib.grants { GRANTS, Grant }
+import lib.session_grants { session_cap, source_rights }
 import svcd_wake { REQUEST_POLL_MS, earliest, park_ms }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -91,6 +95,7 @@ struct Holdings
     device: Option<CapHandle>
     queue: Option<CapHandle>
     vf: Option<CapHandle>
+    network: Option<CapHandle>
 
 impl Holdings
     # svcd's handle of `kind`, if init gave it one.
@@ -102,6 +107,7 @@ impl Holdings
             Device => self.device
             Queue => self.queue
             Vf => self.vf
+            Network => self.network
             Job => Some(self.system.handle())
 
 # Why svcd did not restart a service it was asked to.
@@ -118,10 +124,21 @@ impl RestartError
                 format_into(@&out, "{name} did not start from {binary}")
                 out
 
+# What a seed is for.
+enum SeedKind
+    Service(CapKind)            # a [[cap]] of the manifest, or the service's job
+    Logins(Grant)               # what an account may be granted (`logins = true`)
+
+impl SeedKind
+    fn word(self: SeedKind) -> StrView
+        match self
+            Service(kind) => kind.word()
+            Logins(grant) => grant.word()
+
 # Why a service did not start.
 enum StartError
-    NotHeld(CapKind)            # svcd holds no capability of this kind
-    Narrow(CapKind, Errno)      # the kernel would not narrow svcd's handle
+    NotHeld(SeedKind)           # svcd holds no capability of this kind
+    Narrow(SeedKind, Errno)     # the kernel would not narrow svcd's handle
     Seed(Errno)                 # the spawn's seed list is full
     NewJob(Errno)               # no job for it under `system`
     Spawn(Errno)                # the program did not start
@@ -304,21 +321,32 @@ fn end_job(job: @Job, name: StrView)
                 _ => print("[svcd] could not end {name}'s job (errno {e.code()})\n")
     let _ = job.handle().revoke()
 
-# One capability to seed: svcd's handle of the kind, and the rights the
-# manifest grants of it.
+# One capability to seed: what it is for, svcd's handle to give it from, and
+# the rights the service holds it with.
 struct Seed
+    kind: SeedKind
     source: CapHandle
-    grant: CapGrant
+    rights: u32
 
-# The manifest's caps, each matched to the handle svcd gives it from:
+# The manifest's caps, each matched to the handle svcd gives it from, then
+# the source of every account grant for a service that starts logins:
 # NotHeld for a kind svcd holds none of, before anything is made.
 fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
     var seeds: Vec<Seed> = vec_new<Seed>()
     for i in 0..manifest.caps.len()
         let grant: CapGrant = manifest.caps.get(i)
+        let kind: SeedKind = SeedKind.Service(grant.kind)
         match holdings.of(grant.kind)
-            Some(source) => seeds.push(Seed { source: source, grant: grant })
-            None => return Err(StartError.NotHeld(grant.kind))
+            Some(source) => seeds.push(Seed { kind: kind, source: source, rights: grant.rights })
+            None => return Err(StartError.NotHeld(kind))
+    if manifest.logins
+        for grant in GRANTS
+            let kind: SeedKind = SeedKind.Logins(grant)
+            match seed_of_type(session_cap(grant).cap_type)
+                Some(source) =>
+                    let rights: u32 = source_rights(grant)
+                    seeds.push(Seed { kind: kind, source: source, rights: rights })
+                None => return Err(StartError.NotHeld(kind))
     Ok(seeds)
 
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
@@ -383,9 +411,9 @@ fn spawn_into(
     for i in 0..seeds.len()
         let seed: Seed = seeds.get(i)
         # A seed must carry GRANT for the kernel to copy it.
-        let handle: CapHandle = match seed.source.narrow(seed.grant.rights | CAP_RIGHT_GRANT)
+        let handle: CapHandle = match seed.source.narrow(seed.rights | CAP_RIGHT_GRANT)
             Ok(h) => h
-            Err(e) => return Err(StartError.Narrow(seed.grant.kind, e))
+            Err(e) => return Err(StartError.Narrow(seed.kind, e))
         narrowed.push(handle)
         match cmd.seed_cap(@handle)
             Ok(_) => pass
@@ -393,7 +421,7 @@ fn spawn_into(
     if manifest.spawns
         let own: CapHandle = match job.handle().narrow(SERVICE_JOB_RIGHTS)
             Ok(h) => h
-            Err(e) => return Err(StartError.Narrow(CapKind.Job, e))
+            Err(e) => return Err(StartError.Narrow(SeedKind.Service(CapKind.Job), e))
         narrowed.push(own)
         match cmd.seed_cap(@own)
             Ok(_) => pass
@@ -1005,6 +1033,7 @@ pub fn main(args: Span<StrView>) -> i32
         device: seed_of_type(CAP_TYPE_DEVICE),
         queue: seed_of_type(CAP_TYPE_QUEUE),
         vf: seed_of_type(CAP_TYPE_VF),
+        network: seed_of_type(CAP_TYPE_SERVICE),
     }
     let dir: StrView = services_dir(args)
     var services: Vec<Service> = load_services(dir)

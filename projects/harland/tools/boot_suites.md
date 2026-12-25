@@ -58,7 +58,7 @@ In the gate:
 | `test_usb_boot.sh` (enumerate, `keyboard-msi`, `keyboard-poll`) | kernel options: `fault-usb`, `usb-no-msix`, `usb-poll` |
 | `test_lx_linux_boot.sh` | installs Alpine on a disk, then reboots on it |
 | `test_linux_boot.sh` | an image that carries Alpine |
-| `test_shell_lx_boot.sh` | `make shell`'s own machine, and one with no SVM or VMX |
+| `test_shell_lx_boot.sh` | `make shell`'s own machine, one with no SVM or VMX, and console, ssh and desktop logins of an account with every grant and of one with none |
 | `test_desktop_storage_boot.sh` | a blank disk's first boot, then the disk grown |
 | `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
 | `test_root_pool_boot.sh` | the root pool's own disk, and a boot without it |
@@ -71,7 +71,7 @@ In the gate:
 | `test_prism_ping_boot.sh` | the desktop on fakelan's LAN: the display's machine and the network fixture's at once |
 | `test_netd_svcd_boot.sh` with `NIC=igb` | an igb PF with SR-IOV VFs behind an IOMMU |
 | `rperf/tools/test_vf_boot.sh` | the same PF in `mode=services`, a VF granted to each of two servers |
-| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
 | `test_login_boot.sh`, `test_sshd_boot.sh` | the mode under test is what init boots into: the console login, sshd |
 | `test_shell_boot.sh` | init's shell mode, to its exit and the power-off |

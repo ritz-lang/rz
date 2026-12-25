@@ -132,17 +132,54 @@ can be a job; and Prism can tell which job a window's client belongs to.
 - authd answers "which user owns these jobs?" for `ps`, dash and Prism.
 - There is no root account. Processes started before any login (init,
   drivers, netd, prismd) belong to system jobs and have no user. An admin
-  is a user whose bundle includes POWER and CLOCK. HYPERVISOR (making
-  virtual machines, which `linux` needs) is a grant of its own, which an
-  administrator has only when given it. Anything more goes
+  is a user whose bundle includes POWER and CLOCK. Packet capture comes
+  with `--admin`. HYPERVISOR (making virtual machines, which `linux` needs)
+  is a grant of its own, which an administrator has only when given it.
+  Anything more goes
   through #5896's trusted prompt, as a capability that is limited in scope
   and expires.
+
+### What an account's sessions may do
+
+Beyond what every session holds, a session holds what its account's bundle
+grants, and that is the same however its user logged in:
+
+| Grant | adduser and grant | The session holds | What it is for |
+|---|---|---|---|
+| `power` | `--power`, `--admin` | POWER, EXECUTE | power off, reboot |
+| `clock` | `--admin` | CLOCK, WRITE | set the wall clock |
+| `hypervisor` | `--hypervisor` | HYPERVISOR, CREATE | virtual machines: `linux`, `lx` |
+| `capture` | `--capture`, `--admin` | SERVICE on netd, INSPECT | capture the network's packets ([`TRACING.md`](TRACING.md) §6) |
+
+Each is held with GRANT and INHERIT too. One function maps the bundle to
+these, `session_caps` in [`lib/session_grants.ritz`](../../authd/lib/session_grants.ritz),
+and what starts a login's session gives them with `seed_session_caps` from
+the same module: authd for the console and Prism, sshd for ssh. Neither
+decides for itself what an account may do. The console no login starts
+(`mode=shell`) is given what an administrator's login would be.
+
+The kind of session decides only how a program reaches a grant:
+
+- **Console and ssh:** everything the shell starts inherits it.
+- **Prism:** the session holds it and starts each app with exact
+  capabilities, among them the grants the app's registry entry lists in
+  `caps` (prism `broker/app_caps.ritz`). The terminal lists them all, and what
+  is typed in it inherits them as on the console. An app that lists none
+  has none, and a command line it asks the session to run in a terminal
+  (`run LINE`) has none either: such a line holds only the grants the app
+  lists itself. A line typed into the desktop's launcher holds the
+  terminal's.
+
+A session's copies are narrowed from ones init lends authd and sshd, and are
+revoked when it ends. A changed bundle counts from the account's next login.
 
 ### The session process
 
 One per login, spawned by authd into a fresh job under `users`. It holds:
 
-- its job (SPAWN, KILL, GRANT, INSPECT, TRACE),
+- its job (SPAWN, KILL, GRANT, INSPECT, TRACE, and DERIVE to narrow a copy
+  for each Prism app). An ssh session has SPAWN and GRANT alone: it runs in
+  sshd's job, where TRACE would reach sshd and every other ssh login,
 - the user's bundle, including a NAMESPACE narrowed to that user's view
   (read-only `/bin`, `/share`, `/etc`; read-write `/home/<user>` and `/tmp`),
 - a control channel to authd (for unlock and escalation) and one to prismd
@@ -207,7 +244,11 @@ These close today's ambient holes, and the model doesn't hold without them:
 - **Exact-caps spawn:** a flag that skips ambient inheritance, so the child
   gets only its seeds.
 - **CapGrant needs authority over the target:** JOB GRANT on the target's
-  job.
+  job. One exception: the network service may give a process that holds
+  INSPECT on it a READ-only handle to shared memory, the ring of a packet
+  capture (`TRACING.md` §6). The process's INSPECT is its consent. Its
+  holders are init, authd, svcd and sshd, which pass it on, the sessions of
+  accounts granted `capture`, and a service whose manifest asks for it.
 
 A process that is not spawned exact-caps inherits SPAWN and GRANT on its
 own job, as far as its parent holds them there, so ordinary programs keep
@@ -235,8 +276,8 @@ whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links` and
 `/sys/net/procs` read-only, the CPU, memory and network counters `dash`
 draws; and `/lib` and `/src` read-only, which `rz build` reads with
 `/sys/cpu/count`. Of `/sys/net` a session gets those two files alone, not the
-machine's addresses, neighbours or sockets. Those sixteen and the eight
-other capabilities a display session can hold fill a spawn's 24 seeds. sshd
+machine's addresses, neighbours or sockets. Those sixteen and the ten
+other capabilities a display session can hold fit a spawn's 32 seeds. sshd
 gives a login's session the same view. The directories above the mounts
 (`/`, `/home`, `/sys`, `/sys/net`, `/run`, `/var`) are *passages*
 (`cap_ns_view`): a session can stat, list and enter one, and sees in it only
