@@ -1,9 +1,12 @@
 # Running a child to its end: its input, its output, its code, its deadline.
+import ritzlib.command { Child }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
 
-import lib.process { Finished, SHELL, run_to_end }
+import lib.process { Fed, Finished, Look, SHELL, Streams, finish, run_to_end, start_fed }
+import lib.progress { Progress, progress_off }
 
 [[test_helper]]
 fn ran(script: StrView, input: StrView, limit_ms: i64) -> Finished
@@ -29,4 +32,60 @@ fn test_run_to_end_stops_a_child_at_the_deadline() -> i32
     let done: Finished = ran("echo started; sleep 30", "", 300)
     assert done.code.is_none(), "no code: it was killed"
     assert done.out.as_view().eq("started\n"), "what it wrote first is kept"
+    0
+
+# A fed child watched to its end: what it wrote and its code, or None when
+# it would not start. `whole` is all of its input; with none, its input
+# stays open for as long as it is watched.
+[[test_helper]]
+fn fed_to_end(
+    script: StrView, env: [StrView], whole: Option<StrView>, limit_ms: i64
+) -> Option<Finished>
+    let argv: [3]StrView = [SHELL, "-c", script]
+    var begun: Fed = match start_fed(".", SHELL, @argv, env)
+        Ok(fed) => fed
+        Err(_) => return None
+    match whole
+        Some(text) =>
+            assert begun.input.write_str(text).is_ok(), "the child's stdin takes what is written"
+            begun.input.close_quiet()
+        None => pass
+    var child: Child = begun.child
+    var streams: Streams = begun.streams
+    var quiet: Progress = progress_off()
+    let deadline: i64 = now_millis() + limit_ms
+    var code: Option<i32> = None
+    var watching: bool = true
+    while watching
+        match streams.look(@&child, deadline, @&quiet)
+            Look.More => pass
+            Look.Over(collected) =>
+                code = collected
+                watching = false
+    let ended: Option<Finished> = match finish(@&child, streams, code, deadline, @&quiet)
+        Ok(done) => Some(done)
+        Err(_) => None
+    begun.input.close_quiet()
+    ended
+
+[[test]]
+fn test_a_fed_child_reads_what_is_written_and_has_the_environment_given() -> i32
+    let env: [1]StrView = ["FED_MARK=set"]
+    match fed_to_end("echo $FED_MARK; cat", @env, Some("hello"), 20000)
+        Some(done) =>
+            assert done.out.as_view().eq("set\nhello"), "the environment, then what was written to it"
+            assert done.code.unwrap_or(-1) == 0, "and its exit code"
+        None =>
+            assert false, "the shell starts and is collected"
+    0
+
+[[test]]
+fn test_a_fed_child_still_waiting_for_input_is_stopped_at_the_deadline() -> i32
+    let env: [1]StrView = ["FED_MARK=set"]
+    match fed_to_end("echo waiting; cat", @env, None, 300)
+        Some(done) =>
+            assert done.code.is_none(), "no code: it was killed"
+            assert done.out.as_view().eq("waiting\n"), "what it wrote first is kept"
+        None =>
+            assert false, "the shell starts and is collected"
     0

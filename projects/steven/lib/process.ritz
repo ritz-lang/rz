@@ -61,14 +61,24 @@ pub fn run_watched(
     var streams: Streams = begun.streams
     let deadline: i64 = now_millis() + limit_ms
     let drained: Option<i32> = streams.drain(@&child, deadline, progress)
-    streams.close()
-    let exited: Option<i32> = match drained
+    finish(@&child, streams, drained, deadline, progress)
+
+# The end of a run whose output has been read: `collected` is the child's
+# exit code when reading it already collected the child. Otherwise the
+# child has until `deadline` to exit, and is killed then.
+pub fn finish(
+    child: @&Child, streams: Streams, collected: Option<i32>, deadline: i64,
+    progress: @&Progress
+) -> Result<Finished, ToolError>
+    var held: Streams = streams
+    held.close()
+    let exited: Option<i32> = match collected
         Some(code) => Some(code)
-        None => wait_until(@&child, deadline, progress)?
+        None => wait_until(child, deadline, progress)?
     match exited
         Some(_) => pass
         None => child.stop()
-    Ok(Finished { out: streams.out_text, err: streams.err_text, code: exited })
+    Ok(Finished { out: held.out_text, err: held.err_text, code: exited })
 
 # `text` in a file of its own, open at its start: unlinked at once, so it
 # goes when the last descriptor does.
@@ -108,7 +118,7 @@ fn close_ends(ends: @&PipeEnds)
     ends.read.close_quiet()
     ends.write.close_quiet()
 
-# The child's stdin (a pipe nobody writes), stdout and stderr.
+# The child's stdin, stdout and stderr.
 struct ChildPipes
     input: PipeEnds
     out: PipeEnds
@@ -134,10 +144,37 @@ pub struct Started
     child: Child
     streams: Streams
 
+# A child just started, the read ends of its output, and the write end of
+# the pipe that is its stdin: what is written there it reads, and closing
+# it ends its input.
+pub struct Fed
+    child: Child
+    streams: Streams
+    input: Fd
+
 # Start `program` in `dir`, its stdout and stderr pipes this process
 # reads. Its stdin is `input`, from a file of its own, or a pipe nobody
 # writes when `input` is empty.
 pub fn start(dir: StrView, program: StrView, args: Span<StrView>, input: StrView) -> Result<Started, ToolError>
+    var begun: Fed = begin(dir, program, args, input, None)?
+    begun.input.close_quiet()
+    Ok(Started { child: begun.child, streams: begun.streams })
+
+# start, for a caller that writes the child's stdin as the child runs, in
+# the environment `env` ("KEY=VALUE" entries) instead of the one a child
+# is otherwise given.
+pub fn start_fed(
+    dir: StrView, program: StrView, args: Span<StrView>, env: Span<StrView>
+) -> Result<Fed, ToolError>
+    begin(dir, program, args, "", Some(env))
+
+# Start `program` as start does, in the environment `env` when there is
+# one, and keep the write end of its stdin pipe: nothing reads what is
+# written there when `input` is given, which is then the child's stdin.
+fn begin(
+    dir: StrView, program: StrView, args: Span<StrView>, input: StrView,
+    env: Option<Span<StrView>>
+) -> Result<Fed, ToolError>
     var pipes: ChildPipes = open_child_pipes()?
     var cmd: Command = command(program, args)
     var fed: Fd = Fd { fd: -1 }
@@ -155,12 +192,15 @@ pub fn start(dir: StrView, program: StrView, args: Span<StrView>, input: StrView
     cmd.stdout_to(@pipes.out.write)
     cmd.stderr_to(@pipes.err.write)
     cmd.current_dir(dir)
+    match env
+        Some(entries) => cmd.environment(entries)
+        None => pass
     let started: Result<Child, ToolError> = match cmd.spawn()
         Ok(child) => Ok(child)
         Err(e) => Err(ToolError.Spawn(e))
     if fed.valid()
         fed.close_quiet()
-    close_ends(@&pipes.input)
+    pipes.input.read.close_quiet()
     pipes.out.write.close_quiet()
     pipes.err.write.close_quiet()
     var streams: Streams = Streams {
@@ -170,9 +210,10 @@ pub fn start(dir: StrView, program: StrView, args: Span<StrView>, input: StrView
         err_text: string_new(),
     }
     match started
-        Ok(child) => Ok(Started { child: child, streams: streams })
+        Ok(child) => Ok(Fed { child: child, streams: streams, input: pipes.input.write })
         Err(e) =>
             streams.close()
+            pipes.input.write.close_quiet()
             Err(e)
 
 # The child's exit code once it exits, or None when `deadline` passes first.
@@ -199,6 +240,11 @@ pub struct Streams
     out_text: String
     err_text: String
 
+# What one look at a running child's output came to.
+pub enum Look
+    More                        # the child may write more: look again
+    Over(Option<i32>)           # reading is over; the exit code when the child was collected
+
 impl Streams
     # Read both pipes until both end, `deadline` passes, or the child exits
     # while they are quiet: then a pipe still open is held by a program it
@@ -208,28 +254,38 @@ impl Streams
     pub fn drain(
         self: @&Streams, child: @&Child, deadline: i64, progress: @&Progress
     ) -> Option<i32>
-        while self.out.valid() or self.err.valid()
-            progress.tick()
-            let left: i64 = deadline - now_millis()
-            if left <= 0
-                return None
-            var slice: i64 = POLL_SLICE_MS
-            if left < slice
-                slice = left
-            let read: bool = match self.read_ready(slice)
-                Ok(any) => any
-                Err(_) => return None
-            if read
-                continue
-            let state: Option<i32> = match child.try_wait()
-                Ok(found) => found
-                Err(_) => return None
-            match state
-                Some(code) =>
-                    self.read_rest()
-                    return Some(code)
-                None => pass
-        None
+        loop
+            match self.look(child, deadline, progress)
+                Look.More => pass
+                Look.Over(collected) => return collected
+
+    # One poll slice of drain, for a caller with work of its own between
+    # reads: what has arrived is in out_text and err_text.
+    pub fn look(
+        self: @&Streams, child: @&Child, deadline: i64, progress: @&Progress
+    ) -> Look
+        if not self.out.valid() and not self.err.valid()
+            return Look.Over(None)
+        progress.tick()
+        let left: i64 = deadline - now_millis()
+        if left <= 0
+            return Look.Over(None)
+        var slice: i64 = POLL_SLICE_MS
+        if left < slice
+            slice = left
+        let read: bool = match self.read_ready(slice)
+            Ok(any) => any
+            Err(_) => return Look.Over(None)
+        if read
+            return Look.More
+        let state: Option<i32> = match child.try_wait()
+            Ok(found) => found
+            Err(_) => return Look.Over(None)
+        match state
+            Some(code) =>
+                self.read_rest()
+                Look.Over(Some(code))
+            None => Look.More
 
     # Everything already in the pipes, without waiting for more.
     pub fn read_rest(self: @&Streams)

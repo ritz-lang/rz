@@ -1,0 +1,191 @@
+# gpu_relay: Bash's `gpu`, a command run so that it can ask the Prism
+# session for the GPU.
+#
+# A program asks through the terminal on its stdin and stdout
+# (prism.api.gpu_access). A command Bash runs has pipes there, and what it
+# prints comes to steven. With `gpu`, steven is the command's relay
+# (prism.api.gpu_relay): the command starts with a token of steven's
+# making, steven takes each `gpu <pid>` request out of what it prints,
+# puts it to the terminal steven itself runs in, and writes the answer to
+# the command's stdin. The session grants to the pid the request names,
+# so steven never holds the GPU, and the command never learns the
+# terminal's token.
+#
+# The command's stdin stays open while it runs, where any other Bash
+# command finds its stdin at its end: one that reads its input to the end
+# runs until the deadline.
+
+import ritzlib.command { Child }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.process { signal_ignore }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { SIGPIPE }
+import ritzlib.timer { now_millis }
+import ritzlib.tty { is_terminal }
+
+import prism.api.gpu_access { GpuRequestError, StdioPane, terminal_token }
+import prism.api.gpu_relay { RelayEnv, RequestScan, relayed_answer }
+
+import lib.process { Fed, Finished, Look, Streams, finish, start_fed }
+import lib.progress { Progress }
+import lib.tool_core { ToolError }
+
+# Whoever answers a command's request. Steven's is `OwnTerminal`; a test
+# answers as it likes.
+pub trait Asker
+    # What to write to the stdin of the command that asked for the GPU for
+    # `pid`: the session's answer, as a terminal types it. Err when none
+    # was had.
+    fn ask(self: @&Self, pid: i32) -> Result<String, GpuRequestError>
+
+# The Prism terminal steven runs in, which knows steven by `token`.
+pub struct OwnTerminal
+    token: StrView      # in steven's environment, which lasts as long as steven does
+
+impl OwnTerminal
+    # None unless a Prism terminal started steven and is still its stdin
+    # and stdout: a request printed anywhere else reaches no terminal.
+    pub fn find() -> Option<OwnTerminal>
+        let token: StrView = terminal_token()?
+        if not is_terminal(@fd_stdin()) or not is_terminal(@fd_stdout())
+            return None
+        Some(OwnTerminal { token: token })
+
+impl Asker for OwnTerminal
+    # The terminal is read for the answer only while one is awaited; keys
+    # typed meanwhile are dropped (request_gpu_in_pane).
+    fn ask(self: @&OwnTerminal, pid: i32) -> Result<String, GpuRequestError>
+        var pane: StdioPane = match StdioPane.open()
+            Ok(opened) => opened
+            Err(e) => return Err(GpuRequestError.Unreachable(e))
+        relayed_answer(@&pane, self.token, pid)
+
+# A relay's hold on one command: the write end of its stdin, the search
+# of what it has printed, and the token it was started with. Whoever makes
+# one closes `input`.
+pub struct Relay
+    input: Fd
+    scan: RequestScan
+    token: String
+
+impl Relay
+    # A relay for a command that reads `input` and was told `token`.
+    pub fn new(input: Fd, token: StrView) -> Relay
+        Relay { input: input, scan: RequestScan.new(), token: string_from(token) }
+
+    # Take the requests still in `out` out of it, unasked: the command is
+    # over, and there is nobody to answer.
+    fn drop_rest(self: @&Relay, out: @&String)
+        loop
+            match self.scan.next_gpu_pid(out, self.token.as_view())
+                Some(_) => pass
+                None => return
+
+# Put the next whole request in `out`, the command's output so far, to
+# `asker` and write its answer to the command's stdin. The request is taken
+# out of `out`. One that got no answer leaves a line in `notes`, and the
+# command is left to give up waiting.
+#
+# One ask a call, however many requests `out` holds: an ask can take as
+# long as the session takes to answer, and the caller has a deadline to
+# look at between asks.
+pub fn carry_request<A: Asker>(relay: @&Relay, out: @&String, notes: @&String, asker: @&A)
+    let pid: i32 = match relay.scan.next_gpu_pid(out, relay.token.as_view())
+        Some(named) => named
+        None => return
+    let answer: String = match asker.ask(pid)
+        Ok(typed) => typed
+        Err(e) =>
+            format_into(notes, "steven: no GPU answer for pid {pid}: {e.describe()}\n")
+            return
+    match relay.input.write_str(answer.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            format_into(notes, "steven: the GPU answer for pid {pid} did not reach the command: ")
+            format_into(notes, "{e.message()}\n")
+
+# The environment of a command that relays under `token`: what a command
+# Bash runs has when none is named for it (steven's on Linux, none on
+# Harland), and the relay's entries, the only difference `gpu` makes.
+[[target_os = "linux"]]
+fn relay_env(token: StrView) -> RelayEnv
+    RelayEnv.from(env_iter(), token)
+
+[[target_os = "harland"]]
+fn relay_env(token: StrView) -> RelayEnv
+    RelayEnv.from(span_empty<StrView>(), token)
+
+# From here on a write to a pipe nobody reads is Err(Pipe), not a SIGPIPE
+# that ends steven: a command can exit before its answer is written. Ok
+# where there are no signals to set (Harland, NoSys): the write is
+# Err(Pipe) there as it is.
+pub fn expect_closed_pipes() -> Result<(), Errno>
+    match signal_ignore(SIGPIPE)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoSys => Ok(())
+                _ => Err(e)
+
+# A command started under a relay: the child, the read ends of its output,
+# and the relay's hold on it.
+pub struct Relayed
+    child: Child
+    streams: Streams
+    relay: Relay
+
+# lib.process's start for a command that may ask for the GPU: it is told
+# `token`, under which the relay knows its requests, and that a relay runs
+# it (RelayEnv). Its stdin is a pipe the relay writes.
+pub fn start_relayed(
+    dir: StrView, program: StrView, args: Span<StrView>, token: StrView
+) -> Result<Relayed, ToolError>
+    match expect_closed_pipes()
+        Ok(_) => pass
+        Err(e) => return Err(ToolError.Spawn(e))
+    let env: RelayEnv = relay_env(token)
+    let begun: Fed = start_fed(dir, program, args, env.entries())?
+    let relay: Relay = Relay.new(begun.input, token)
+    Ok(Relayed { child: begun.child, streams: begun.streams, relay: relay })
+
+# lib.process's run_watched, from the start on, for the relayed command
+# `run`: each request it prints is put to `asker` (carry_request), and
+# what went unanswered is said at the end of its stderr. `limit_ms` counts
+# from here. An ask under way at the deadline is not cut short.
+pub fn relay_to_end<A: Asker>(
+    run: Relayed, limit_ms: i64, progress: @&Progress, asker: @&A
+) -> Result<Finished, ToolError>
+    var child: Child = run.child
+    var streams: Streams = run.streams
+    var relay: Relay = run.relay
+    var notes: String = string_new()
+    let deadline: i64 = now_millis() + limit_ms
+    var collected: Option<i32> = None
+    var watching: bool = true
+    while watching
+        match streams.look(@&child, deadline, progress)
+            Look.More => carry_request(@&relay, @&streams.out_text, @&notes, asker)
+            Look.Over(code) =>
+                collected = code
+                watching = false
+    relay.drop_rest(@&streams.out_text)
+    # The command's stdin is closed only once the command is over. Closed
+    # at the deadline, it would let a command that reads its input to the
+    # end exit by itself before it is killed, and pass for one that
+    # finished in time.
+    let ended: Result<Finished, ToolError> = finish(
+        @&child, streams, collected, deadline, progress
+    )
+    relay.input.close_quiet()
+    var done: Finished = ended?
+    if not notes.is_empty()
+        if not done.err.is_empty() and not done.err.ends_with("\n")
+            done.err.push('\n')
+        done.err.push_str(notes.as_view())
+    Ok(done)

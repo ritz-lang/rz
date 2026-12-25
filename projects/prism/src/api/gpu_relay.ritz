@@ -1,0 +1,136 @@
+# api/gpu_relay: carrying a program's `gpu` request to the terminal for it.
+#
+# A program asks for the GPU through the terminal on its stdin and stdout
+# (api/gpu_access.ritz). One that another program runs on pipes has
+# neither: what it prints goes to that program, its relay. The relay
+# starts the child with a token of its own and CONTROL_RELAY_VAR
+# (`RelayEnv`), finds the requests the child prints under that token
+# (`RequestScan`), puts each to its own terminal and writes the answer to
+# the child's stdin, as the terminal would have typed it
+# (`relayed_answer`). The session grants to the pid the request names, so
+# the relay never holds the GPU, and the child never learns the terminal's
+# token.
+#
+# Only `gpu <pid>` is carried. Any other request under the relay's token
+# is taken out of the output and goes nowhere: the terminal would run it
+# as the relay's own.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import api.gpu_access { GpuRequestError, Pane, gpu_answer_in_pane }
+import broker.request { GpuFor, parse_control_request }
+import term.control { CONTROL_RELAY_VAR, CONTROL_TOKEN_VAR }
+import term.request_osc { gpu_answer_osc, request_in_osc }
+
+# An OSC's start, and the BEL a program ends its request with
+# (control_request_osc).
+const OSC_START: StrView = "\e]"
+const ESC: StrView = "\e"
+const BEL: u8 = 0x07
+# The longest unfinished OSC that waits for its end: a request is far
+# shorter, and a longer one would be searched again at every read.
+const MAX_HELD_OSC: i64 = 256
+# What CONTROL_RELAY_VAR is set to.
+const RELAYED: StrView = "1"
+
+# The environment a relay starts its child in: the entries the child would
+# have had, with the relay's token and CONTROL_RELAY_VAR in place of any
+# values they had.
+pub struct RelayEnv
+    lines: Vec<String>
+    views: Vec<StrView>     # one per line, viewing its heap text, which a move keeps
+
+impl RelayEnv
+    # `parent` ("KEY=VALUE" entries), for a child whose requests the relay
+    # knows by `token`.
+    pub fn from(parent: Span<StrView>, token: StrView) -> RelayEnv
+        var lines: Vec<String> = vec_new<String>()
+        for entry in parent
+            if not is_relay_entry(entry)
+                lines.push(string_from(entry))
+        var told: String = string_new()
+        format_into(@&told, "{CONTROL_TOKEN_VAR}={token}")
+        lines.push(told)
+        var mark: String = string_new()
+        format_into(@&mark, "{CONTROL_RELAY_VAR}={RELAYED}")
+        lines.push(mark)
+        var views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..lines.len()
+            views.push(lines[i].as_view())
+        RelayEnv { lines: lines, views: views }
+
+    # The entries, for Command.environment; valid while this lives.
+    pub fn entries(self: @RelayEnv) -> Span<StrView>
+        span_from_vec(@self.views)
+
+# Whether `entry` sets a variable that is the relay's to set.
+fn is_relay_entry(entry: StrView) -> bool
+    let name: StrView = entry.take(entry.find_byte('='))
+    name.eq(CONTROL_TOKEN_VAR) or name.eq(CONTROL_RELAY_VAR)
+
+# The search of a child's growing output for the requests it prints.
+pub struct RequestScan
+    searched: i64       # the output before this holds no request still to be found
+
+impl RequestScan
+    # A search that has seen none of the output.
+    pub fn new() -> RequestScan
+        RequestScan { searched: 0 }
+
+    # The pid the next `gpu <pid>` request in `printed` names. Every whole
+    # request under `token` it passes on the way is taken out of `printed`,
+    # that one too. None when no such request is whole yet: call again with
+    # the same `printed` once more has been added at its end.
+    pub fn next_gpu_pid(self: @&RequestScan, printed: @&String, token: StrView) -> Option<i32>
+        loop
+            let rest: StrView = printed.as_view().skip(self.searched)
+            let found: i64 = rest.find(OSC_START)
+            if found >= rest.len()
+                # A last ESC may start an OSC whose `]` has not come yet.
+                self.searched = printed.len()
+                if rest.ends_with(ESC)
+                    self.searched = printed.len() - ESC.len()
+                return None
+            let at: i64 = self.searched + found
+            let body: StrView = rest.skip(found + OSC_START.len())
+            let end: i64 = body.find_byte(BEL)
+            if end >= body.len()
+                if body.len() <= MAX_HELD_OSC
+                    self.searched = at
+                    return None
+                self.searched = at + OSC_START.len()
+                continue
+            match request_in_osc(body.take(end), token)
+                Some(request) =>
+                    let pid: Option<i32> = gpu_pid(request)
+                    printed.remove_range(at, at + OSC_START.len() + end + 1)
+                    self.searched = at
+                    match pid
+                        Some(named) => return Some(named)
+                        None => pass
+                # Not the child's request. One may start inside it, so only
+                # its start is passed.
+                None => self.searched = at + OSC_START.len()
+
+# The pid a `gpu <pid>` request names; None for any other request.
+fn gpu_pid(request: StrView) -> Option<i32>
+    match parse_control_request(request)
+        Ok(parsed) =>
+            match parsed.gpu_target()?
+                Pid(pid) => Some(pid)
+                Sender => None
+        Err(_) => None
+
+# What a relay writes to its child's stdin for the child's request naming
+# `pid`: the answer of the session behind the terminal on `pane`, which
+# knows the relay by `token`, as that terminal would have typed it. A
+# refusal is an answer too. Err when no answer was had; the child is then
+# left to give up waiting.
+pub fn relayed_answer<P: Pane>(pane: @&P, token: StrView,
+                               pid: i32) -> Result<String, GpuRequestError>
+    Ok(gpu_answer_osc(gpu_answer_in_pane(pane, token, pid)?))
