@@ -54,6 +54,10 @@
 # linker): Harland homes it on an AP whenever one can take it, leaving the
 # BSP to the desktop and the shell. Linux has nothing to place, so there it
 # changes nothing.
+# service() marks the child as a service (a manifest's `cpu = "service"`):
+# Harland pins it off the BSP and runs it ahead of every unmarked process on
+# its CPU. The caller needs JOB_RIGHT_SERVICE on the child's job: Err(Perm)
+# without. Harland-only (Linux spawn is Err(NoSys)).
 #
 # On Harland a spawn needs SPAWN on the job the child starts in (its
 # caller's own unless in_job names another) and filesystem access
@@ -136,6 +140,14 @@ struct SpawnIo
 const SPAWN_EXACT_CAPS: u32 = 1
 # SpawnIo.flags: the child is homed off the BSP (Command.batch).
 const SPAWN_BATCH: u32 = 2
+# SpawnIo.flags: the child is a marked service (Command.service).
+const SPAWN_SERVICE: u32 = 4
+
+# How soon the child runs, against the other processes on its CPU.
+enum SpawnClass
+    Ordinary                    # in its turn
+    Batch                       # behind the others
+    Service                     # ahead of them
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -151,7 +163,7 @@ pub struct Command
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's on Linux; only TMPDIR=/tmp on Harland
     traced: bool               # under the debug stub (Harland only)
-    batch: bool                # homed off the BSP (Harland; nothing on Linux)
+    class: SpawnClass          # batch() and service(); the last call wins
     own_terminal: bool         # stdin becomes the child's controlling terminal
     own_group: bool            # it leads a process group of its own (Linux)
 
@@ -176,7 +188,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         memory_limit_bytes: 0,
         env: None,
         traced: false,
-        batch: false,
+        class: SpawnClass.Ordinary,
         own_terminal: false,
         own_group: false,
     }
@@ -271,7 +283,15 @@ impl Command
     # can take it, not on the BSP, which a tie would give it. Linux places
     # nothing, so there it changes nothing.
     pub fn batch(self: @&Command)
-        self.batch = true
+        self.class = SpawnClass.Batch
+
+    # Mark the child as a service: Harland homes it on an AP no other marked
+    # service holds while there are enough, runs it ahead of the unmarked
+    # processes there, and gives it the CPU as soon as it wakes. spawn is
+    # Err(Perm) without JOB_RIGHT_SERVICE on the job the child starts in, and
+    # Err(NoSys) on Linux.
+    pub fn service(self: @&Command)
+        self.class = SpawnClass.Service
 
     # Start the child in a new session with its stdin, which must be a
     # terminal (a pty's slave, say), as its controlling terminal: it then
@@ -312,7 +332,7 @@ impl Command
             return Err(Errno.NoMem)
         command_start(
             pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
-            self.memory_limit_bytes, self.env, self.traced, self.batch, self.own_terminal,
+            self.memory_limit_bytes, self.env, self.traced, self.class, self.own_terminal,
             self.own_group, dir)
 
     # The whole argv: the args given to command(), then arg()'s.
@@ -557,7 +577,7 @@ fn command_start(
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
-    batch: bool,
+    class: SpawnClass,
     own_terminal: bool,
     own_group: bool,
     dir: Option<StrView>
@@ -568,6 +588,9 @@ fn command_start(
         return Err(Errno.NoSys)        # no capability seeding on Linux
     if job != 0 or exact_caps
         return Err(Errno.NoSys)        # no jobs or capability tables on Linux
+    match class
+        Ordinary | Batch => pass
+        Service => return Err(Errno.NoSys)      # no marked services on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -730,7 +753,7 @@ fn command_start(
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
-    batch: bool,
+    class: SpawnClass,
     own_terminal: bool,
     own_group: bool,
     dir: Option<StrView>
@@ -754,8 +777,10 @@ fn command_start(
                 envp = env_vec.ptrs.as_ptr() as u64
         None => pass
     var flags: u32 = if exact_caps then SPAWN_EXACT_CAPS else 0
-    if batch
-        flags = flags | SPAWN_BATCH
+    match class
+        Ordinary => pass
+        Batch => flags = flags | SPAWN_BATCH
+        Service => flags = flags | SPAWN_SERVICE
     var rec: SpawnIo = SpawnIo {
         stdio: stdio, caps: caps, job: job, envc: envc, flags: flags, envp: envp
     }

@@ -15,6 +15,8 @@
 #     runs hold the same, each in a different job;
 #   - each run is refused all four things its manifest does not grant: a
 #     service holds no GPU, which only a user session inherits;
+#   - each run is a marked service, as the manifest's `cpu = "service"` asks,
+#     and homed off the boot CPU;
 #   - svcd saw the crash and restarted the probe after 250 ms;
 #   - a manifest asking for a device capability (IRQ) is refused, by name.
 #
@@ -143,6 +145,9 @@ else
     [ -n "$first_job" ] && [ "$first_job" != "0" ] || fail "the first run named no job"
     [ "$first_job" != "$second_job" ] || fail "the restart ran in the same job ($first_job)"
 fi
+
+marked=$(grep -acE "^\[svc_probe\] class service home [1-9]" "$LOG")
+[ "$marked" -ge 2 ] || fail "$marked of the two runs were a marked service off the boot CPU"
 
 for what in channel resolver spawn gpu; do
     n=$(grep -ac "^\[svc_probe\] refused $what: EPERM" "$LOG")

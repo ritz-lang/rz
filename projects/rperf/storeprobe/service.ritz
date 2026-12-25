@@ -1,0 +1,201 @@
+# service: what a request to a marked service costs (Command.service).
+#
+# The pong is the service, homed on an AP. Two arrangements: every CPU also
+# runs a busy loop and the caller is elsewhere, so each request has to take
+# the service's CPU: the same boot's shm-pingpong-park-idle rows are what
+# those are read against. And the caller shares the service's CPU, so each
+# request lends it that CPU: the caller asks an unmarked pong there too, in
+# turn with the service, so a busy spell of the host falls on both.
+
+import ritzlib.command { Child, Command }
+import ritzlib.cpu { cpu_relax }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import clock { TscClock }
+import pairs {
+    Match, Peer, SETTLE_MS, SideError, Table, join_as_ping, rally_as, report_pairing,
+    send_away, sleep_until_seated,
+}
+import part { Part, STOREPROBE }
+import pingpong { Court, Rally, Side, Wait }
+import report { emit_probe }
+import seat { Seat, cpu_count, home_of_pid }
+import solo { probe_forwarded }
+
+const QUIET_NS: i64 = 100000
+const LONG_QUIET_NS: i64 = 2000000
+const LONG_QUIET_CALLS: i64 = 1000
+const AFTER_QUIET: Rally = Rally { how: Wait.Call, warm: 0, rounds: 2000, think_ns: QUIET_NS }
+const AFTER_LONG_QUIET: Rally = Rally {
+    how: Wait.Call, warm: 0, rounds: LONG_QUIET_CALLS, think_ns: LONG_QUIET_NS
+}
+const BOOT_CPU: i64 = 0
+# The turns a caller takes with each of two pongs, and the round trips of one:
+# under a millisecond.
+const TURNS: i64 = 200
+const TURN: Rally = Rally { how: Wait.Park, warm: 0, rounds: 100, think_ns: 0 }
+
+# ============================================================================
+# The children
+# ============================================================================
+
+# The child that calls the service from another CPU, after 100 us of quiet
+# and after 2 ms, and makes a forwarded syscall after the latter.
+pub fn caller_child(clock: @TscClock, seat: @Seat) -> Result<(), SideError>
+    var joined: Match = join_as_ping(seat)?
+    let service_home: i64 = joined.pong_home
+    let court: @&Court = @&joined.court
+    rally_as("service-call-idle", court, clock, seat, service_home, AFTER_QUIET)
+    rally_as("service-call-idle", court, clock, seat, service_home, AFTER_LONG_QUIET)
+    if seat.home != BOOT_CPU
+        probe_forwarded("syscall-forwarded-idle", clock, seat, LONG_QUIET_CALLS, LONG_QUIET_NS)
+    send_away(court)
+    Ok(())
+
+# The child that plays a marked pong and an unmarked one in turn, all three
+# on one CPU: a row for each. The marked one's page arrives first.
+pub fn compare_child(clock: @TscClock, seat: @Seat) -> Result<(), SideError>
+    var marked: Match = join_as_ping(seat)?
+    var ordinary: Match = join_as_ping(seat)?
+    var with_marked: Vec<i64> = vec_with_cap<i64>(TURNS * TURN.rounds)
+    var with_ordinary: Vec<i64> = vec_with_cap<i64>(TURNS * TURN.rounds)
+    for _ in 0..TURNS
+        take_turn(@&marked, clock, @&with_marked)?
+        take_turn(@&ordinary, clock, @&with_ordinary)?
+    emit_turns("service-park", @marked, seat, @&with_marked)
+    emit_turns("unmarked-park", @ordinary, seat, @&with_ordinary)
+    send_away(@&marked.court)
+    send_away(@&ordinary.court)
+    Ok(())
+
+# One TURN with `pong`, its times pushed onto `took`.
+fn take_turn(pong: @&Match, clock: @TscClock, took: @&Vec<i64>) -> Result<(), SideError>
+    match pong.court.ping(clock, TURN)
+        Ok(times) =>
+            for ns in times
+                took.push(ns)
+            Ok(())
+        Err(e) => Err(SideError.Serving(e))
+
+fn emit_turns(probe: StrView, pong: @Match, seat: @Seat, took: @&Vec<i64>)
+    var extra: String = string_new()
+    format_into(@&extra, "ping_home={seat.home} pong_home={pong.pong_home} turns={TURNS}")
+    emit_probe(probe, took.len(), took, extra.as_view())
+
+# The child that keeps its CPU busy until it is killed.
+pub fn spin_child()
+    loop
+        cpu_relax()
+
+# ============================================================================
+# The parent
+# ============================================================================
+
+# A busy loop in a process of its own, killed when this drops.
+struct BusyLoop
+    child: Child
+    home: i64
+
+impl Drop for BusyLoop
+    fn drop(self: @&BusyLoop)
+        self.child.stop()
+
+impl BusyLoop
+    fn start() -> Result<BusyLoop, Errno>
+        var cmd: Command = Command.new(STOREPROBE)
+        cmd.arg(Part.Spin.word())
+        let child: Child = cmd.spawn()?
+        let home: i64 = home_of_pid(child.pid())?
+        Ok(BusyLoop { child: child, home: home })
+
+# A busy loop on each CPU. The kernel homes each new process where the least
+# runs, so this process's own CPU gets one last: Err(Again) when some CPU has
+# none after two for each.
+fn busy_everywhere(cpus: i64) -> Result<Vec<BusyLoop>, Errno>
+    var loops: Vec<BusyLoop> = vec_new<BusyLoop>()
+    for _ in 0..2 * cpus
+        loops.push(BusyLoop.start()?)
+        if covers(@loops, cpus)
+            return Ok(loops)
+    Err(Errno.Again)
+
+fn covers(loops: @Vec<BusyLoop>, cpus: i64) -> bool
+    for cpu in 0..cpus
+        if not has_loop_on(loops, cpu)
+            return false
+    true
+
+fn has_loop_on(loops: @Vec<BusyLoop>, cpu: i64) -> bool
+    for i in 0..loops.len()
+        if loops[i].home == cpu
+            return true
+    false
+
+# A busy loop, unless this process, which is running, is itself on `cpu`. The
+# kernel gives a tie to the boot CPU.
+fn busy_unless_home(seat: @Seat, cpu: i64) -> Result<Option<BusyLoop>, Errno>
+    if seat.home == cpu
+        return Ok(None)
+    Ok(Some(BusyLoop.start()?))
+
+# A caller and a marked service on two CPUs, with a busy loop on every CPU.
+fn call_under_load(cpus: i64) -> Result<(), Errno>
+    let loops: Vec<BusyLoop> = busy_everywhere(cpus)?
+    let table: Table = Table.lay()?
+    let court: Court = table.court()?
+    var service: Peer = Peer.start_service(Part.Round(Side.Pong))?
+    service.admit(@table.shm)?
+    sleep_until_seated(@court, Side.Pong)?
+    var caller: Peer = Peer.start(Part.Caller)?
+    caller.admit(@table.shm)?
+    caller.finish()
+    service.finish()
+    Ok(())
+
+# A caller, an unmarked pong and a marked one on one CPU, not the boot CPU: a
+# service is never homed there. The caller sleeps while the pongs start, so
+# its CPU counts as free and the unmarked pong gets it too; a CPU with a
+# service on it is the last another service is given, so one of those started
+# in turn gets it as well. Err(Again) when the kernel put them elsewhere.
+fn call_on_one_cpu(seat: @Seat, cpus: i64) -> Result<(), Errno>
+    # This process or a busy loop keeps the caller off the boot CPU.
+    let holds_boot_cpu: Option<BusyLoop> = busy_unless_home(seat, BOOT_CPU)?
+    let marked_table: Table = Table.lay()?
+    let ordinary_table: Table = Table.lay()?
+    let marked_court: Court = marked_table.court()?
+    let ordinary_court: Court = ordinary_table.court()?
+    var caller: Peer = Peer.start(Part.Compare)?
+    sleep_ms(SETTLE_MS)
+    var ordinary: Peer = Peer.start(Part.Round(Side.Pong))?
+    if ordinary.home()? != caller.home()?
+        return Err(Errno.Again)
+    ordinary.admit(@ordinary_table.shm)?
+    sleep_until_seated(@ordinary_court, Side.Pong)?
+    var elsewhere: Vec<Peer> = vec_new<Peer>()
+    for _ in 1..cpus
+        var service: Peer = Peer.start_service(Part.Round(Side.Pong))?
+        if service.home()? != caller.home()?
+            elsewhere.push(service)
+            continue
+        service.admit(@marked_table.shm)?
+        sleep_until_seated(@marked_court, Side.Pong)?
+        caller.send_page(@marked_table.shm)?
+        caller.admit(@ordinary_table.shm)?
+        caller.finish()
+        service.finish()
+        ordinary.finish()
+        return Ok(())
+    Err(Errno.Again)
+
+# Both arrangements in turn. Each says why when it was not measured, as in a
+# job that may start no marked service.
+pub fn probe_service(seat: @Seat)
+    let cpus: i64 = cpu_count().or_zero()
+    report_pairing("service-under-load", call_under_load(cpus))
+    report_pairing("service-on-one-cpu", call_on_one_cpu(seat, cpus))

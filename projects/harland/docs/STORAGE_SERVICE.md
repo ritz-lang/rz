@@ -374,7 +374,7 @@ checker only if it fits; `goliathd --check DEVICE` covers the same ground.
 | Kept memory | none: what a service knows dies with it, and the kernel holds the cipher key itself (`K/fs/block_key.ritz:68`) | memory the kernel holds for a service name and gives to whoever serves it next: the handover record, the service's ledger, and the keys, the last never read or dumped and wiped at every machine end | 6.2, 7, 8.3 |
 | A name with a state | #7021: a name has a server and at most one standby | a name is serving, frozen or adopting, and everything the kernel holds for it moves in one call | 6.2, 9.2 |
 | Kernel access to a user buffer inside a file mapping | a page that is not present or not writable is `Fault` (`K/mm/uptr.ritz:90-156`); a kernel-mode fault on it is a panic (`K/arch/x86_64/exceptions.ritz:328-332`) | resolved as the program's own fault would be | 4.2 |
-| A wake that is not a tick late | round robin at 100 Hz with no priorities (`K/proc/sched.ritz`); a woken process waits its turn | a request to a service runs the service next | 4.1 |
+| A wake that is not a tick late | built (ST7): a service class in `K/proc/table.ritz`, set by a manifest's `cpu = "service"` | a request to a service runs the service next | 4.1 |
 | A deadline on a call to a service | none | svcd and init never wait for storage without one | 6.6 |
 | A fault a program can survive | any unresolved fault ends the process with status 128 + vector (`K/arch/x86_64/exceptions.ritz:350-356`) | one registered recovery point a failed pager fault returns to with an errno | 5.6 |
 
@@ -385,8 +385,8 @@ signature check, rehearsal and swap.
 
 ### 4.1 Wake latency is part of the design
 
-The scheduler has no priorities and switches on a 10 ms tick. A service woken
-on a CPU that is running something else waits for that tick: the same effect
+The scheduler switches on a 10 ms tick. An unmarked service woken on a CPU
+that is running something else waits for that tick: the same effect
 puts a 10 ms median on netd's row when a busy-polling process shares its CPU
 (NETWORK_FASTPATH.md, the tier 1 row beside a tier 2 server: 10,022 µs p50
 [m]). A file call that took 10 ms to start would undo this design. Three
@@ -411,7 +411,23 @@ Rule 2 is not the first of its kind. The desktop's work on the same
 scheduler (#7037) gives it a batch class, a kick when an interactive
 process wakes on a CPU that runs a batch one, and a mailbox drained before
 the next process is picked. The service mark is one more class of that
-scheme, built after it (ST7), not a second mechanism.
+scheme, not a second mechanism (SMP_USER.md section 4). Rule 3 is
+`ritzlib.shm`'s `poll_before_park`, over the window `poll_window_us` gives:
+none when both sides are on one CPU, where polling keeps the peer off it.
+
+`tools/test_service_sched_boot.sh` measures the first two rules with
+`storeprobe`'s service rows. Three boots on skronk-2, a KVM guest under a host
+load of 10 to 19 [m]; each figure is the range of the boots' own:
+
+| Row | Median | Beside it, in the same boots |
+|---|---|---|
+| a request 100 µs after the last, a busy loop on every CPU, the caller polling | 9.8 to 9.9 µs | bare, both sides parked: 9.6 to 9.7 µs |
+| the same after 2 ms | 12.1 to 13.6 µs; 10th percentile 11.1 to 11.7 µs, 90th 14.4 to 24.7 µs | a forwarded call after the same quiet, under the same loops: 51 µs, 67 µs and 8.0 ms; 10th percentile 27 to 75 µs, 90th 7.7 to 8.0 ms |
+| a round trip on one CPU | 5.7 to 5.8 µs | between two unmarked processes there: 6.1 to 6.2 µs |
+
+The forwarded call has no mark, and its median is not stable: it takes tens of
+microseconds or about 8 ms, which is what is left of a 10 ms tick after the
+2 ms of quiet. Without the mark the first row is 9.9 ms.
 
 `goliathd` is pinned away from the boot CPU and, where there are CPUs
 enough, away from netd's: `place_pinned` reserves a CPU without making it

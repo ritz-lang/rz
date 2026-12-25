@@ -123,9 +123,9 @@ Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 
 ### Scheduling and SMP
 
-The scheduler is preemptive round robin with no priorities, at
-`SCHED_HZ = 100`, a 10 ms LAPIC tick
-([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). A sleep or
+The scheduler is preemptive round robin within three classes (service,
+interactive, batch; SMP_USER.md section 4), at `SCHED_HZ = 100`, a 10 ms
+LAPIC tick ([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). A sleep or
 wait-set deadline due between two ticks does not wait for the next one: a
 CPU whose tick runs takes an early one-shot to it, then one back to the
 tick's phase

@@ -23,9 +23,11 @@ import ritzlib.sys {
     syscall1, syscall2, syscall3, SYS_CAP_GRANT, SYS_CAP_REVOKE, SYS_SHM_CREATE,
     SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT,
 }
+import ritzlib.cpu { cpu_relax }
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
+import ritzlib.timer { NANOS_PER_MICRO, now_nanos }
 
 # A page, the granularity of an object's size.
 pub const SHM_PAGE_SIZE: i64 = 4096
@@ -146,6 +148,44 @@ pub fn shm_wait(request: [u8]) -> Result<i64, Errno>
     if request.len < SHM_WAIT_BYTES
         return Err(Errno.Inval)
     platform_shm_wait(request)
+
+# How long a side polls for the other's store before it sleeps, in
+# microseconds: longer than a burst of requests leaves between two, shorter
+# than a sleep is worth avoiding.
+pub const POLL_WINDOW_US: i64 = 100
+
+# Turns of a polling loop between two reads of the clock.
+const POLL_TURNS_A_LOOK: i64 = 32
+
+# What a side of a shared object waits for: the ring or word the other side
+# writes.
+pub trait Arrival
+    # True once there is something to take. One load: it is polled.
+    fn has_arrived(self: @Self) -> bool
+
+# The window for a side homed on CPU `mine` whose peer is homed on `peer`: 0
+# on one CPU, where polling only keeps the peer from the CPU it needs to
+# answer on, else POLL_WINDOW_US.
+pub fn poll_window_us(mine: i64, peer: i64) -> i64
+    if mine == peer then 0 else POLL_WINDOW_US
+
+# Poll `source` for `window_us` microseconds: true as soon as something has
+# arrived, false when nothing did and the caller should park (say so in its
+# park word, look once more, then shm_wait). A service calls it after it
+# answers, a caller after it asks. Looks once for a window of 0 or less.
+pub fn poll_before_park<A: Arrival>(source: @A, window_us: i64) -> bool
+    if source.has_arrived()
+        return true
+    if window_us <= 0
+        return false
+    let began: i64 = now_nanos()
+    loop
+        for _ in 0..POLL_TURNS_A_LOOK
+            if source.has_arrived()
+                return true
+            cpu_relax()
+        if (now_nanos() - began) / NANOS_PER_MICRO >= window_us
+            return source.has_arrived()
 
 # `size` rounded up to whole pages, or 0 for a non-positive request or one
 # past SHM_MAX_REQUEST (where the multiplication could overflow).

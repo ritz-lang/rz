@@ -52,6 +52,7 @@ In the gate:
 | `inventory/test.sh` | boots HWINV.EFI, not the kernel |
 | `test_nvme_boot.sh`, `test_ahci_boot.sh` | boots from the disk under test, and reboots on it |
 | `test_nvme_ap_boot.sh` | counts one disk's interrupts from the first command |
+| `test_service_sched_boot.sh` | 4 CPUs with nothing else on them: it compares latencies |
 | `test_msix_boot.sh`, `test_irq_dest_boot.sh` | the interrupt routing the kernel sets up as it boots, on several machines (e1000e, APIC ID 256, VT-d, AMD-Vi) |
 | `test_vm_boot.sh` | VMX needs KVM, and the SVM suite needs TCG |
 | `test_wx_boot.sh` | the test is `/bin/init`, on VMX |

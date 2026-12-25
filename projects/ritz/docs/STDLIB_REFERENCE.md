@@ -3445,6 +3445,8 @@ what the holder may do: `JOB_RIGHT_CREATE` (512) make a child job,
 `JOB_RIGHT_KILL` (256) end it and every job under it, `JOB_RIGHT_INSPECT`
 (8192) list its processes, `JOB_RIGHT_TRACE` (131072) read the syscall
 events of a process in it or in a job under it (`ritzlib.trace`),
+`JOB_RIGHT_SERVICE` (262144) start a marked service in it
+(`Command.service`; a child job's handle has it only when its maker's did),
 `JOB_RIGHT_GRANT` (8) pass the handle on and `JOB_RIGHT_DERIVE` (16) make a
 narrower copy. `CAP_TYPE_JOB` is 6 and
 `ROOT_JOB_ID` is 1.
@@ -3513,6 +3515,13 @@ page-aligned object and holds its packed `CAP_TYPE_SHM` handle;
 | `shm_map_handle` | `fn(u64) -> Result<u64, Errno>` | Map the packed handle and return its user address. A generation with the high bit set is still a handle. `Err(Perm)` when this process does not hold it, `Err(NoMem)` when the window is full |
 | `shm_notify` | `fn(u64, u32) -> Result<(), Errno>` | Post DATA (1) and/or SPACE (2) to the other holders. `Err(Inval)` for zero or any other bit, `Err(Perm)` when the handle is not held, `Other(19)` when there is no peer |
 | `shm_wait` | `fn([u8]) -> Result<i64, Errno>` | One wait. The buffer is a 40-byte WaitRequest; shorter is `Err(Inval)`. Ok is 2 when records were copied and 1 at the deadline, and the kernel writes out_count into the buffer |
+
+| `poll_window_us` | `fn(mine: i64, peer: i64) -> i64` | How long a side homed on CPU `mine` polls for a peer on CPU `peer` before it parks: `POLL_WINDOW_US` (100), or 0 on one CPU, where polling keeps the peer from running |
+| `poll_before_park` | `fn<A: Arrival>(source: @A, window_us: i64) -> bool` | Poll `source` for the window: true as soon as something has arrived, false when the caller should park. One look for a window of 0 |
+
+`Arrival` is the trait a polled ring or word implements: `has_arrived()`,
+one load. A service polls after it answers and a caller after it asks, so a
+burst of requests pays for one wake.
 
 `SHM_RIGHT_READ`, `SHM_RIGHT_WRITE` and `SHM_RIGHT_GRANT` are the rights
 bits, and `SHM_PAGE_SIZE` is 4096. There is no ambient inheritance: a
@@ -4636,10 +4645,11 @@ as it is, so a path the user chose can go through the same call.
 | Item | Signature | Description |
 |------|-----------|-------------|
 | `config_read` | `fn(path: StrView) -> Result<String, ConfigFileError>` | The winning file's whole contents |
+| `config_read_layered` | `fn(path: StrView) -> Result<LayeredConfig, ConfigFileError>` | The winning file's `text`, and the `layer` it is from: a `ConfigLayer`, one of `Temporary` (`/run/etc`), `Persistent` (`/var/etc`), `Image` (`/etc`) and `Unlayered` (a path with no overrides) |
 | `config_open` | `fn(path: StrView) -> Result<Fd, ConfigFileError>` | The winning file, open for reading |
 | `config_find` | `fn(path: StrView) -> Result<String, ConfigFileError>` | The winning file's or directory's path |
 | `config_names` | `fn(dir: StrView) -> Result<Vec<String>, ConfigFileError>` | The names in `dir` of every layer, each once, in byte order |
-| `ConfigTree.under` | `fn(root: StrView) -> ConfigTree` | The three layers below `root`, with `find`, `open`, `read` and `names`: a test's own tree |
+| `ConfigTree.under` | `fn(root: StrView) -> ConfigTree` | The three layers below `root`, with `find`, `open`, `read`, `read_layered` and `names`: a test's own tree |
 | `ConfigFileError.errno` | `fn(self: ConfigFileError) -> Errno` | `NotFound` is `NoEnt`; `Unreadable(e)` is `e` |
 | `ConfigFileError.message` | `fn(self: ConfigFileError) -> StrView` | The failure in words |
 
@@ -5847,6 +5857,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
 | `in_job` | `fn(self: @&Command, job: @Job)` | Start the child in `job` (`ritzlib.job`) instead of the caller's own job; the caller holds it with `JOB_RIGHT_SPAWN`, else `spawn` is `Err(Perm)`, and `Err(Srch)` once the job has ended. Harland only: `Err(NoSys)` on Linux |
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
+| `service` | `fn(self: @&Command)` | Mark the child as a service: Harland homes it on an AP no other marked service holds while there are enough, runs it ahead of the unmarked processes there and gives it the CPU as soon as it wakes. `spawn` is `Err(Perm)` without `JOB_RIGHT_SERVICE` on the child's job, and `Err(NoSys)` on Linux |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
 | `own_group` | `fn(self: @&Command)` | Start the child as the leader of a new process group, so `stop_group` kills what it starts with it. Linux calls setpgid(2) in the forked child; Harland has no process groups (a job is its group: `in_job`, then `Job.end`), so there it changes nothing |

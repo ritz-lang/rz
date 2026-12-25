@@ -1529,6 +1529,7 @@ refusal. "Not user" means a user manifest may not have it (§22.1).
 | `idle_ms` | integer | 0, never. Needs `start = "demand"` and `control = true` | 18.4 |
 | `log_kib` | integer, 64 to 65536 | 4096 | 20.3 |
 | `root_critical` | bool; the image's manifests only | `false` | 23.1 |
+| `cpu` | `"any"`, `"service"`; `"service"` in the image's manifests only | `"any"` | STORAGE_SERVICE.md 4.1 |
 | `[timer] every` | duration | none | 19.2 |
 | `[timer] calendar` | `"[days] HH:MM"` | none | 19.2 |
 | `[timer] after_boot` | duration | none | 19.2 |

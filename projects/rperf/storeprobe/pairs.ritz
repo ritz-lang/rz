@@ -24,7 +24,7 @@ import clock { TscClock }
 import part { Part, STOREPROBE }
 import pingpong { Court, CourtError, Gap, Rally, Side, Wait }
 import report { emit_probe, emit_skipped }
-import seat { Count, Seat, cpu_idle_ns }
+import seat { Count, Seat, cpu_idle_ns, home_of_pid }
 
 const POLL_ROUNDS: i64 = 200000
 const PARK_ROUNDS: i64 = 20000
@@ -36,7 +36,7 @@ const LONG_THINK: Rally = Rally { how: Wait.Park, warm: 0, rounds: 1000, think_n
 # How long a side is given to map the page.
 const SEAT_WAIT_MS: i64 = 10000
 # Long enough for a new child to reach its read of stdin and sleep there.
-const SETTLE_MS: i64 = 300
+pub const SETTLE_MS: i64 = 300
 
 # Why a child that is one side of a round trip stopped early.
 pub enum SideError
@@ -60,10 +60,17 @@ impl SideError
 fn back_to_back(how: Wait, rounds: i64) -> Rally
     Rally { how: how, warm: WARM_ROUNDS, rounds: rounds, think_ns: 0 }
 
-# The round trips of `plan`, and their line. It says how long each side's
-# CPU idled meanwhile: a parked side's does, a polling side's does not.
+# The round trips of `plan`, and their line, under the plan's own name.
 fn rally(court: @&Court, clock: @TscClock, seat: @Seat, pong_home: i64, plan: Rally)
     let name: String = plan.probe()
+    rally_as(name.as_view(), court, clock, seat, pong_home, plan)
+
+# The round trips of `plan`, and their line as probe `name`. It says how
+# long each side's CPU idled meanwhile: a parked side's does, a polling
+# side's does not.
+pub fn rally_as(
+    name: StrView, court: @&Court, clock: @TscClock, seat: @Seat, pong_home: i64, plan: Rally,
+)
     let before: Count = seat.forwards()
     let ping_idle: Count = cpu_idle_ns(seat.home)
     let pong_idle: Count = cpu_idle_ns(pong_home)
@@ -71,7 +78,7 @@ fn rally(court: @&Court, clock: @TscClock, seat: @Seat, pong_home: i64, plan: Ra
     var times: Vec<i64> = match court.ping(clock, plan)
         Ok(took) => took
         Err(e) =>
-            emit_skipped(name.as_view(), e.text())
+            emit_skipped(name, e.text())
             return
     let rally_ns: i64 = clock.since(began)
     let ping_idled: Count = ping_idle.until(cpu_idle_ns(seat.home))
@@ -84,7 +91,7 @@ fn rally(court: @&Court, clock: @TscClock, seat: @Seat, pong_home: i64, plan: Ra
     ping_idled.push_onto(@&extra)
     format_into(@&extra, " pong_cpu_idle_ns=")
     pong_idled.push_onto(@&extra)
-    emit_probe(name.as_view(), plan.rounds, @&times, extra.as_view())
+    emit_probe(name, plan.rounds, @&times, extra.as_view())
 
 # Every rally with the pong homed on `pong_home`, then its dismissal. Two
 # sides on one CPU yield where two apart would poll: a polling side keeps
@@ -100,6 +107,10 @@ fn play(court: @&Court, clock: @TscClock, seat: @Seat, pong_home: i64)
     rally(court, clock, seat, pong_home, SHORT_THINK)
     if not together
         rally(court, clock, seat, pong_home, LONG_THINK)
+    send_away(court)
+
+# Dismiss the pong, and say so when it could not be told.
+pub fn send_away(court: @&Court)
     match court.dismiss()
         Ok(_) => pass
         Err(e) => emit_skipped("shm-pingpong-leave", e.text())
@@ -128,16 +139,26 @@ fn spin_until_seated(court: @Court, side: Side) -> Option<i64>
             None => cpu_relax()
     None
 
-# The child that is ping: every rally with the pong on its page.
-pub fn ping_child(clock: @TscClock, seat: @Seat) -> Result<(), SideError>
-    var court: Court = match adopt_court()
+# A page with the ping's part to play and the pong's home, both seated.
+pub struct Match
+    court: Court
+    pong_home: i64
+
+# The match a child that pings joins: its next page from stdin, and the pong there.
+pub fn join_as_ping(seat: @Seat) -> Result<Match, SideError>
+    let court: Court = match adopt_court()
         Ok(c) => c
         Err(e) => return Err(SideError.NoPage(e))
     court.seat(Side.Ping, seat.home)
     let pong_home: i64 = match spin_until_seated(@court, Side.Pong)
         Some(cpu) => cpu
         None => return Err(SideError.NoPeer)
-    play(@&court, clock, seat, pong_home)
+    Ok(Match { court: court, pong_home: pong_home })
+
+# The child that is ping: every rally with the pong on its page.
+pub fn ping_child(clock: @TscClock, seat: @Seat) -> Result<(), SideError>
+    var joined: Match = join_as_ping(seat)?
+    play(@&joined.court, clock, seat, joined.pong_home)
     Ok(())
 
 # The child that is pong: it answers until ping sends it away.
@@ -156,8 +177,8 @@ pub fn pong_child(seat: @Seat) -> Result<(), SideError>
 
 # A child started as one side of a round trip, and the pipe its handle for
 # the page goes down. A child still running when this drops is killed.
-struct Peer
-    side: Side
+pub struct Peer
+    part: Part
     child: Child
     feed: Fd                    # the write end; the child's stdin is the other
 
@@ -167,27 +188,45 @@ impl Drop for Peer
         self.feed.close_quiet()
 
 impl Peer
-    fn start(side: Side) -> Result<Peer, Errno>
+    pub fn start(part: Part) -> Result<Peer, Errno>
+        var cmd: Command = Command.new(STOREPROBE)
+        Peer.launch(part, @&cmd)
+
+    # Start the child as a marked service. Err(Perm) in a job this process
+    # may not mark services in.
+    pub fn start_service(part: Part) -> Result<Peer, Errno>
+        var cmd: Command = Command.new(STOREPROBE)
+        cmd.service()
+        Peer.launch(part, @&cmd)
+
+    fn launch(part: Part, cmd: @&Command) -> Result<Peer, Errno>
         var ends: Pipe = pipe()?
         defer ends.read.close_quiet()
-        var cmd: Command = Command.new(STOREPROBE)
-        cmd.arg(Part.Round(side).word())
+        cmd.arg(part.word())
         cmd.stdin_from(@ends.read)
         match cmd.spawn()
-            Ok(child) => Ok(Peer { side: side, child: child, feed: ends.write })
+            Ok(child) => Ok(Peer { part: part, child: child, feed: ends.write })
             Err(e) =>
                 ends.write.close_quiet()
                 Err(e)
 
+    # The CPU the child runs on.
+    pub fn home(self: @Peer) -> Result<i64, Errno>
+        home_of_pid(self.child.pid())
+
     # Grant the child the page and send it the handle it now holds.
-    fn admit(self: @&Peer, shm: @Shm) -> Result<(), Errno>
+    pub fn send_page(self: @&Peer, shm: @Shm) -> Result<(), Errno>
         var handle: i64 = shm.grant_to(self.child.pid(), SHM_RIGHT_READ | SHM_RIGHT_WRITE)?
-        self.feed.write_all(span_of_bytes<i64>(@&handle))?
+        self.feed.write_all(span_of_bytes<i64>(@&handle))
+
+    # Send the child its last page.
+    pub fn admit(self: @&Peer, shm: @Shm) -> Result<(), Errno>
+        self.send_page(shm)?
         self.feed.close()
 
     # Wait for the child to exit, and say so when it did not exit cleanly.
-    fn finish(self: @&Peer)
-        let side: StrView = self.side.name()
+    pub fn finish(self: @&Peer)
+        let side: StrView = self.part.word()
         match self.child.wait()
             Ok(code) =>
                 if code != 0
@@ -196,7 +235,7 @@ impl Peer
 
 # A new shared page. This process's handle is revoked when the table
 # drops, so a court on it must not outlive it.
-struct Table
+pub struct Table
     shm: Shm
 
 impl Drop for Table
@@ -207,19 +246,19 @@ impl Drop for Table
             Err(_) => pass
 
 impl Table
-    fn lay() -> Result<Table, Errno>
+    pub fn lay() -> Result<Table, Errno>
         let shm: Shm = Shm.create(SHM_PAGE_SIZE)?
         Ok(Table { shm: shm })
 
     # The court on the page, mapped here, with both sides told to park.
-    fn court(self: @Table) -> Result<Court, Errno>
+    pub fn court(self: @Table) -> Result<Court, Errno>
         let court: Court = Court.on(@self.shm)?
         court.open()
         Ok(court)
 
 # `side`'s home once it has mapped the page, asleep between looks.
 # Err(TimedOut) after SEAT_WAIT_MS.
-fn sleep_until_seated(court: @Court, side: Side) -> Result<i64, Errno>
+pub fn sleep_until_seated(court: @Court, side: Side) -> Result<i64, Errno>
     for _ in 0..SEAT_WAIT_MS
         match court.home_of(side)
             Some(cpu) => return Ok(cpu)
@@ -231,7 +270,7 @@ fn sleep_until_seated(court: @Court, side: Side) -> Result<i64, Errno>
 fn pair_with_child(clock: @TscClock, seat: @Seat) -> Result<(), Errno>
     let table: Table = Table.lay()?
     var court: Court = table.court()?
-    var pong: Peer = Peer.start(Side.Pong)?
+    var pong: Peer = Peer.start(Part.Round(Side.Pong))?
     pong.admit(@table.shm)?
     court.seat(Side.Ping, seat.home)
     let pong_home: i64 = sleep_until_seated(@court, Side.Pong)?
@@ -244,10 +283,10 @@ fn pair_with_child(clock: @TscClock, seat: @Seat) -> Result<(), Errno>
 fn pair_children_apart() -> Result<(), Errno>
     let table: Table = Table.lay()?
     let court: Court = table.court()?
-    var ping: Peer = Peer.start(Side.Ping)?
+    var ping: Peer = Peer.start(Part.Round(Side.Ping))?
     ping.admit(@table.shm)?
     sleep_until_seated(@court, Side.Ping)?
-    var pong: Peer = Peer.start(Side.Pong)?
+    var pong: Peer = Peer.start(Part.Round(Side.Pong))?
     pong.admit(@table.shm)?
     ping.finish()
     pong.finish()
@@ -258,9 +297,9 @@ fn pair_children_apart() -> Result<(), Errno>
 fn pair_children_together() -> Result<(), Errno>
     let table: Table = Table.lay()?
     let court: Court = table.court()?
-    var ping: Peer = Peer.start(Side.Ping)?
+    var ping: Peer = Peer.start(Part.Round(Side.Ping))?
     sleep_ms(SETTLE_MS)
-    var pong: Peer = Peer.start(Side.Pong)?
+    var pong: Peer = Peer.start(Part.Round(Side.Pong))?
     pong.admit(@table.shm)?
     sleep_until_seated(@court, Side.Pong)?
     ping.admit(@table.shm)?
@@ -269,7 +308,7 @@ fn pair_children_together() -> Result<(), Errno>
     Ok(())
 
 # Print why pairing `name` did not run.
-fn report_pairing(name: StrView, ran: Result<(), Errno>)
+pub fn report_pairing(name: StrView, ran: Result<(), Errno>)
     match ran
         Ok(_) => pass
         Err(e) => print("storeprobe: shm-pingpong {name} not measured: {e.message()}\n")
