@@ -1,0 +1,234 @@
+# A sealed pool's machine key opened by passphrase and by recovery code
+# (docs/GOLIATH2_FORMAT.md F5), on simulated devices: the keyslots lie in
+# every label, survive a grown disk's relabel, and one good label is enough.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import cryptosec.fde_format { PoolKeyslots, pool_keyslots }
+import cryptosec.fde_header { Header, KdfParams, MasterKey }
+import cryptosec.fde_recovery { RecoveryText }
+import goliath.format { FormatError, LABEL_COUNT }
+import goliath.label {
+    FEATURE_ENCRYPTION, LABEL_END, LABEL_HASH_OFF, LABEL_KEYSLOTS_LEN, LABEL_KEYSLOTS_OFF,
+    PoolLabel, label_decode, label_verify
+}
+import goliath.pool { pool_format, pool_relabel }
+import goliath.pool_key { MachineKey }
+import goliath.pool_keyslots { PoolKeyslotError, pool_keyslots_write, pool_unlock }
+import goliath.pool_mount { PoolDevices, pool_label, pool_open_sealed }
+import goliath.pool_space { PoolSpace }
+import goliath.uberblock_ring { LabelDevice, label_byte }
+import goliath.volume { Volume }
+import test.support.sealed_pool { SealedVol, logged_on, salt_of, sealed_set, unlocked, vol_ok }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.sim_pool { pool_options, pool_sectors }
+
+const PASSPHRASE: StrView = "correct horse battery staple"
+
+# The bytes test.support.sealed_pool's machine key holds.
+const KEY_BYTE: u8 = 0x5A
+
+[[test_helper]]
+fn label_of(dev: @&SimLabels, l: i64) -> Option<PoolLabel>
+    var block: [4096]u8 = [0; 4096]
+    assert dev.read_at(label_byte(dev.byte_count(), l).unwrap(), @block).is_ok(), "the label reads"
+    label_verify(@block)
+
+# Keyslots for the pool on `devs`, made for `key`.
+[[test_helper]]
+fn keyslots_for(devs: [SimLabels], key: [32]u8) -> PoolKeyslots
+    let id: [16]u8 = match pool_label<SimLabels>(devs)
+        Ok(label) => label.pool_id
+        Err(_) =>
+            assert false, "the pool has a label"
+            [0; 16]
+    let master: MasterKey = MasterKey.from_bytes(key)
+    match pool_keyslots(id, @master, PASSPHRASE.as_bytes(), KdfParams.new(64, 1, 1).unwrap())
+        Ok(slots) => slots
+        Err(_) =>
+            assert false, "the keyslots are made"
+            unreachable("asserted")
+
+[[test_helper]]
+fn write(devs: [SimLabels], header: @Header)
+    match pool_keyslots_write<SimLabels>(devs, header)
+        Ok(_) => pass
+        Err(why) =>
+            eprint("write: {why.message().as_view()}\n")
+            assert false, "the labels take the keyslots"
+
+# Fails unless `line` opens a key that mounts the pool on `devs`.
+[[test_helper]]
+fn assert_mounts(devs: Vec<SimLabels>, line: [u8])
+    let key: MachineKey = match pool_unlock<SimLabels>(span_from_vec<SimLabels>(@devs), line)
+        Ok(k) => k
+        Err(why) =>
+            eprint("unlock: {why.message().as_view()}\n")
+            assert false, "the credential opens the key"
+            unreachable("asserted")
+    assert pool_open_sealed<SimLabels>(devs, @key, salt_of(7)).is_ok(), "and the key opens the pool"
+
+# Fails unless `line` is refused with a message naming `want`.
+[[test_helper]]
+fn assert_refused(devs: [SimLabels], line: [u8], want: StrView)
+    match pool_unlock<SimLabels>(devs, line)
+        Ok(_) =>
+            assert false, "nothing opens"
+        Err(why) =>
+            let text = why.message()
+            eprint("refused: {text.as_view()}\n")
+            assert text.as_view().contains(want), "the refusal is named"
+
+[[test]]
+fn test_a_passphrase_opens_a_mirror() -> i32
+    let devs: Vec<SimLabels> = sealed_set(2)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    for d in 0..2
+        for l in 0..LABEL_COUNT
+            let label: PoolLabel = label_of(@&set[d], l).unwrap()
+            assert label.has_keyslots(), "every label carries them"
+            assert label.device_id != 0, "and is still its device's own"
+    assert set.len == 2, "both devices"
+    assert_mounts(devs, PASSPHRASE.as_bytes())
+    0
+
+[[test]]
+fn test_a_recovery_code_opens_the_pool() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    let text: RecoveryText = slots.recovery_code.text()
+    assert_mounts(devs, text.as_view().as_bytes())
+    0
+
+[[test]]
+fn test_a_wrong_passphrase_and_a_pool_with_no_keyslots_are_told_apart() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert_refused(set, PASSPHRASE.as_bytes(), "no keyslot")
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    assert_refused(set, "wrong", "wrong passphrase")
+    0
+
+[[test]]
+fn test_a_plain_pool_takes_no_keyslots() -> i32
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(sim_labels(pool_sectors(1)))
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert pool_format<SimLabels>(set, @pool_options()).is_ok(), "format"
+    assert_refused(set, PASSPHRASE.as_bytes(), "not sealed")
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    match pool_keyslots_write<SimLabels>(set, @slots.header)
+        Err(why) =>
+            assert why.message().as_view().contains("not sealed"), "named"
+        Ok(_) =>
+            assert false, "a plain pool has no key to wrap"
+    0
+
+[[test]]
+fn test_another_pools_keyslots_are_not_written() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let master: MasterKey = MasterKey.from_bytes([KEY_BYTE; 32])
+    let other: Header = Header.for_pool([0xEE; 16], @master)
+    match pool_keyslots_write<SimLabels>(set, @other)
+        Err(why) =>
+            assert why.message().as_view().contains("another pool"), "named"
+        Ok(_) =>
+            assert false, "another pool's record"
+    assert not label_of(@&set[0], 0).unwrap().has_keyslots(), "the labels are as they were"
+    0
+
+[[test]]
+fn test_one_good_label_opens_and_a_relabel_keeps_the_keyslots() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    let torn: [4096]u8 = [0xFF; 4096]
+    for l in 0..LABEL_COUNT - 1
+        let at: i64 = label_byte(set[0].byte_count(), l).unwrap()
+        assert set[0].write_at(at, @torn).is_ok(), "the label is overwritten"
+    let last: PoolLabel = pool_label<SimLabels>(set).unwrap()
+    assert pool_relabel<SimLabels>(@&set[0], @last).is_ok(), "as a grown disk's mount does"
+    for l in 0..LABEL_COUNT
+        assert label_of(@&set[0], l).unwrap().has_keyslots(), "each label has them again"
+    assert_mounts(devs, PASSPHRASE.as_bytes())
+    0
+
+[[test]]
+fn test_keyslots_are_refused_outside_a_sealed_label() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    assert LABEL_KEYSLOTS_OFF == 112 and LABEL_END == 924, "the layout the format gives"
+    var plain: PoolLabel = label_of(@&set[0], 0).unwrap()
+    plain.incompat = plain.incompat & ~FEATURE_ENCRYPTION
+    var block: [4096]u8 = [0; 4096]
+    match plain.encode(@block)
+        Err(why) =>
+            match why
+                FormatError.Reserved => pass
+                _ =>
+                    assert false, "refused as reserved bytes"
+        Ok(_) =>
+            assert false, "a plain pool's label has no keyslots"
+    0
+
+[[test]]
+fn test_a_changed_keyslot_byte_is_a_torn_label() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let slots: PoolKeyslots = keyslots_for(set, [KEY_BYTE; 32])
+    write(set, @slots.header)
+    var block: [4096]u8 = [0; 4096]
+    let at: i64 = label_byte(set[0].byte_count(), 0).unwrap()
+    assert set[0].read_at(at, @block).is_ok(), "read"
+    block[LABEL_KEYSLOTS_OFF + LABEL_KEYSLOTS_LEN - 1] = 1
+    assert label_decode(@block).is_ok(), "the structure still decodes"
+    assert label_verify(@block).is_none(), "the hash covers the keyslots"
+    0
+
+# Whether the sealer of `v`'s root tree is zero.
+[[test_helper]]
+fn root_wiped(v: @SealedVol) -> bool
+    match v.g.root_sealer()
+        Some(sealer) => sealer.is_wiped()
+        None =>
+            assert false, "a sealed pool's tree has a sealer"
+            false
+
+# As the machine ends: every key derived from the machine key is zero where
+# it lay, and the volume takes nothing more.
+[[test]]
+fn test_wiping_a_volume_zeroes_the_machine_keys_sealers() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_ok(v.make_dir("/before", 493, 1))
+    v.wipe_keys()
+    assert root_wiped(@v), "the tree's nodes"
+    match @v.g.sets[0].keys.machine
+        Some(records) =>
+            assert records.data.is_wiped(), "file records"
+            assert records.log.is_wiped(), "the intent log"
+        None =>
+            assert false, "a sealed pool has record keys"
+    match @v.g.space().keys
+        Some(space) =>
+            assert space.sealer.is_wiped(), "the space map"
+        None =>
+            assert false, "a sealed pool has space keys"
+    assert v.make_dir("/after", 493, 2).is_err(), "nothing more is sealed under a zero key"
+    0
+
+[[test]]
+fn test_a_mounted_volumes_sealers_are_not_wiped() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    assert not root_wiped(@v), "the keys are in use"
+    0

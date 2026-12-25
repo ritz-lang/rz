@@ -194,6 +194,16 @@ update can then clone it and write the new system beside the running one.
 `goliath2 ls sys.img --dataset NAME` lists the files of one, and `ls` without
 it ends with a line per dataset.
 
+To seal a pool under a passphrase, which Harland's boot then asks for:
+
+```bash
+goliath2 format pool.img --size 1G --passphrase-file FILE   # prints the recovery code, once
+goliath2 check pool.img --passphrase-file FILE              # as do the other commands
+```
+
+`FILE` holds the passphrase on one line. The `--kdf-*` options fix the
+Argon2id cost for a test pool; without them it is measured on this host.
+
 For a pool that will not mount:
 
 ```bash

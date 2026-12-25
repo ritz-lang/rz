@@ -15,6 +15,8 @@ import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import proc.table { MAX_PROCS }
 import cap.table { CapTable, cap_table_install, cap_table_alloc, cap_kernel_grant }
 import cap.syscall { sys_block_header_read }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
 import fs.block_header { HeaderReadError, header_read, header_region_start }
 import fs.storage_detect { SectorRead }
 
@@ -217,6 +219,43 @@ fn test_a_refused_sector_is_an_io_error_naming_it() -> i32
             assert false, "a read over a refused sector"
     0
 
+# The smallest device a pool is formatted on, and a sealed pool's four labels.
+const POOL_SECTORS: u64 = 40960
+const LABELS: [4]HeaderRegion = [
+    HeaderRegion.Label0, HeaderRegion.Label1, HeaderRegion.Label2, HeaderRegion.Label3,
+]
+
+# Each label region starts where the pool keeps that label, and is one
+# label block long: the ring behind it is never read.
+[[test]]
+fn test_label_regions_are_the_pools_label_blocks() -> i32
+    let bytes: i64 = pool_cover_bytes(POOL_SECTORS as i64 * BLOCK_SECTOR_BYTES)
+    var block: [4096]u8
+    var over: [4097]u8
+    for i in 0..LABELS.len
+        var disk: FakeDisk = fake_disk(POOL_SECTORS)
+        assert header_read(@&disk, LABELS[i], @block).is_ok(), "a label block"
+        let first: u64 = (label_byte(bytes, i).unwrap_or(-1) / BLOCK_SECTOR_BYTES) as u64
+        assert disk.lowest == first, "from the label's first sector"
+        assert disk.highest == first + 7, "to its eighth"
+        disk.reads = 0
+        match header_read(@&disk, LABELS[i], @over)
+            Err(e) =>
+                assert bad_length(e).unwrap_or(-1) == 4097, "one byte past the label"
+            Ok(_) =>
+                assert false, "a read past the label"
+        assert disk.reads == 0, "the device is not asked"
+    0
+
+[[test]]
+fn test_a_device_too_small_for_a_pool_has_no_labels() -> i32
+    match header_region_start(HeaderRegion.Label3, SECTORS)
+        Err(e) =>
+            assert is_no_device(e), "no room for a pool"
+        Ok(_) =>
+            assert false, "a label on a device too small for one"
+    0
+
 # The gate: READ on CAP_TYPE_BLOCK reads; WRITE alone, no capability and no
 # table are Errno.Perm, before the device is asked.
 [[test]]
@@ -248,10 +287,14 @@ fn test_syscall_maps_each_refusal_to_an_errno() -> i32
     assert cap_kernel_grant(pid, CAP_TYPE_BLOCK, CAP_RIGHT_READ, 0).index != NO_HANDLE, "READ"
     var disk: FakeDisk = fake_disk(SECTORS)
     var buf: [512]u8
+    var pool: FakeDisk = fake_disk(POOL_SECTORS)
+    for n in 0..6
+        let whole: i64 = sys_block_header_read(pid, @&pool, n as u64, @buf)
+        assert whole == POOL_SECTORS as i64, "a region the ABI names"
     var none: [0]u8
     let primary: u64 = HeaderRegion.Primary as u64
     let backup: u64 = HeaderRegion.Backup as u64
-    assert sys_block_header_read(pid, @&disk, 2, @buf) == Errno.Inval as i64, "region 2"
+    assert sys_block_header_read(pid, @&disk, 6, @buf) == Errno.Inval as i64, "region 6"
     assert sys_block_header_read(pid, @&disk, primary, @none) == Errno.Inval as i64, "no bytes"
     var small: FakeDisk = fake_disk(REGION * 2)
     assert sys_block_header_read(pid, @&small, backup, @buf) == Errno.NoDev as i64, "too small"
