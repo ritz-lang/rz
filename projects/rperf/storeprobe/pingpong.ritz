@@ -1,0 +1,334 @@
+# pingpong: a request word and a response word on one shared page, and the
+# two sides of a round trip over them.
+#
+# Ping stores the next request number, pong stores it back in the response
+# word, and ping's wait for it ends the round trip. The two words are on
+# separate cache lines. The page also says how both sides wait (`Wait`):
+# ping stores it before a request, and pong reads it with each request it
+# finds, so a change takes one round trip to reach both. A word that is no
+# way to wait sends pong away: it answers that request and leaves.
+#
+# Each side stores its home CPU, plus one, in the page once it has mapped
+# it: zero means that side is not there yet.
+
+import ritzlib.cpu { cpu_relax, read_tsc }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sched { sched_yield }
+import ritzlib.shm { Shm, shm_notify, shm_wait }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+
+import driver_abi.wait { EVENT_DATA, WaitEvent, WaitRequest, WaitSource }
+
+import clock { TscClock }
+
+# Byte offsets of the page's words, a cache line apart.
+const REQUEST_AT: i64 = 0
+const RESPONSE_AT: i64 = 64
+const WAIT_AT: i64 = 128
+const PING_SEAT_AT: i64 = 192
+const PONG_SEAT_AT: i64 = 256
+const WORD_BYTES: i64 = 8
+# The bytes of a page the words take.
+const COURT_BYTES: i64 = 264
+
+# The wait word for Wait.Park; the words below it are a Gap's.
+const PARK_WORD: u64 = 3
+# The wait word ping sends pong away with.
+const LEAVE_WORD: u64 = 4
+
+# The longest one ShmWait sleeps before it looks at the word again.
+const PARK_MS: u64 = 1000
+# ShmWait's answer when it copied a record out (1 is the deadline).
+const WAIT_COLLECTED: i64 = 2
+# A side gives up when nothing arrives for this long: a polling side by the
+# clock, a parked one by that many deadlines of PARK_MS.
+const IDLE_NS: i64 = 20000000000
+const IDLE_PARKS: i64 = 20
+# A polling side reads the clock once in this many turns (a power of two).
+const IDLE_CHECK_TURNS: i64 = 1048576
+
+# The two sides of a round trip.
+pub enum Side
+    Ping                        # sends each request and times its answer
+    Pong                        # answers
+
+impl Side
+    # What the side is called: in a message, and as the argv word that
+    # starts a process as it.
+    pub fn name(self: Side) -> StrView
+        match self
+            Ping => "ping"
+            Pong => "pong"
+
+    fn seat_at(self: Side) -> i64
+        match self
+            Ping => PING_SEAT_AT
+            Pong => PONG_SEAT_AT
+
+# What a polling side does between two reads of a word.
+pub enum Gap: u8
+    Pause = 0                   # a `pause`
+    Nothing = 1                 # reads again at once
+    Yield = 2                   # gives the CPU up: the sides share one
+
+# How a side waits for the other's store.
+pub enum Wait
+    Poll(Gap)                   # reads the word in a loop
+    Park                        # sleeps in ShmWait until the other's ShmNotify
+
+impl Wait
+    # The probe's name for round trips that wait this way.
+    pub fn probe(self: Wait) -> StrView
+        match self
+            Poll(gap) =>
+                match gap
+                    Pause => "shm-pingpong-poll"
+                    Nothing => "shm-pingpong-poll-nopause"
+                    Yield => "shm-pingpong-yield"
+            Park => "shm-pingpong-park"
+
+    fn word(self: Wait) -> u64
+        match self
+            Poll(gap) => (gap as u8) as u64
+            Park => PARK_WORD
+
+    # The way to wait a wait word names; None for any other word.
+    fn of_word(word: u64) -> Option<Wait>
+        if word == PARK_WORD
+            return Some(Wait.Park)
+        if word > PARK_WORD
+            return None
+        match Gap.from(word as u8)
+            Some(gap) => Some(Wait.Poll(gap))
+            None => None
+
+# Why a round trip did not finish.
+pub enum CourtError
+    NoAnswer                    # the other side stored nothing for IDLE_NS
+    Parking(Errno)              # ShmWait refused
+    Waking(Errno)               # ShmNotify refused
+
+impl CourtError
+    # The words for it in a message.
+    pub fn text(self: CourtError) -> StrView
+        match self
+            NoAnswer => "the other side did not answer"
+            Parking(e) => e.message()
+            Waking(e) => e.message()
+
+# The round trips ping times in one go.
+pub struct Rally
+    how: Wait
+    warm: i64                   # untimed round trips first
+    rounds: i64                 # timed ones
+    think_ns: i64               # ping spins this long before each: a parked pong is asleep by then
+
+impl Rally
+    # The name of the probe these round trips are.
+    pub fn probe(self: @Rally) -> String
+        var name: String = string_from(self.how.probe())
+        if self.think_ns > 0
+            name.push_str("-idle")
+        name
+
+# How long a polling side has seen nothing arrive.
+struct Patience
+    since: Option<i64>          # the clock at its first look; None before it
+
+impl Patience
+    # Whether IDLE_NS have gone by since the first call.
+    fn is_spent(self: @&Patience) -> bool
+        let clock: i64 = now_nanos()
+        match self.since
+            Some(began) => clock - began > IDLE_NS
+            None =>
+                self.since = Some(clock)
+                false
+
+# One side's hold on the shared page.
+pub struct Court
+    page: Span<u8>              # the object's mapping here, until the handle is revoked
+    handle: u64                 # names the object to ShmNotify and ShmWait
+    sent: u64                   # the last request number ping stored
+
+impl Court
+    # The court on `page`, which this process holds as `handle`. None for a
+    # page too short for the words, or one they would not be aligned on.
+    pub fn new(page: Span<u8>, handle: i64) -> Option<Court>
+        if page.len < COURT_BYTES or (page.ptr as i64) % WORD_BYTES != 0
+            return None
+        Some(Court { page: page, handle: handle as u64, sent: 0 })
+
+    # The court on `shm`'s page, mapped into this process. Err as Shm.map
+    # gives it; Err(Inval) for an object too small for the words.
+    pub fn on(shm: @Shm) -> Result<Court, Errno>
+        let page: Span<u8> = shm.map()?
+        match Court.new(page, shm.handle)
+            Some(court) => Ok(court)
+            None => Err(Errno.Inval)
+
+    # `at` is one of the `*_AT` offsets: a multiple of WORD_BYTES inside the
+    # COURT_BYTES that `new` found there and found aligned.
+    fn load(self: @Court, at: i64) -> u64
+        atomic_load(self.page.get_ptr(at) as *u64)
+
+    fn store(self: @Court, at: i64, value: u64)
+        atomic_store(self.page.get_ptr(at) as *u64, value)
+
+    # Tell both sides to park until ping says otherwise. The page's maker
+    # calls it before either side runs, so a pong that arrives first sleeps.
+    pub fn open(self: @Court)
+        self.store(WAIT_AT, Wait.Park.word())
+
+    # Record that `side` has mapped the page, and its home CPU.
+    pub fn seat(self: @Court, side: Side, home: i64)
+        self.store(side.seat_at(), (home + 1) as u64)
+
+    # `side`'s home CPU; None until it has mapped the page.
+    pub fn home_of(self: @Court, side: Side) -> Option<i64>
+        let word: u64 = self.load(side.seat_at())
+        if word == 0
+            return None
+        Some((word - 1) as i64)
+
+    # How ping last said to wait; None once it has sent pong away.
+    fn wait_mode(self: @Court) -> Option<Wait>
+        Wait.of_word(self.load(WAIT_AT))
+
+    fn notify(self: @Court) -> Result<(), CourtError>
+        match shm_notify(self.handle, EVENT_DATA)
+            Ok(_) => Ok(())
+            Err(e) => Err(CourtError.Waking(e))
+
+    # One ShmWait for the other side's notify, at most PARK_MS: whether a
+    # notify ended it.
+    fn park(self: @Court) -> Result<bool, CourtError>
+        var source = WaitSource.of(self.handle, EVENT_DATA)
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var req = WaitRequest {
+            sources: @source, source_count: 1, out_cap: 1, out: @event,
+            deadline: PARK_MS, out_count: 0, flags: 0
+        }
+        # The kernel reads `source` and writes `event` and out_count, all of
+        # which outlive the call.
+        match shm_wait(span_of_bytes<WaitRequest>(@&req))
+            Ok(n) => Ok(n == WAIT_COLLECTED)
+            Err(e) => Err(CourtError.Parking(e))
+
+    # The word at `at` once it is not `seen`, read in a loop that does as
+    # `gap` says between reads.
+    fn await_polling(self: @Court, at: i64, seen: u64, gap: Gap) -> Result<u64, CourtError>
+        var turns: i64 = 0
+        var patience: Patience = Patience { since: None }
+        loop
+            let now: u64 = self.load(at)
+            if now != seen
+                return Ok(now)
+            match gap
+                Pause => cpu_relax()
+                Nothing => pass
+                Yield =>
+                    # A yield the kernel refuses is one more turn of the loop.
+                    let _ = sched_yield()
+            turns += 1
+            if (turns & (IDLE_CHECK_TURNS - 1)) == 0
+                if patience.is_spent()
+                    return Err(CourtError.NoAnswer)
+
+    # The word at `at` once it is not `seen`, asleep in ShmWait between
+    # reads.
+    fn await_parked(self: @Court, at: i64, seen: u64) -> Result<u64, CourtError>
+        var idle: i64 = 0
+        loop
+            let now: u64 = self.load(at)
+            if now != seen
+                return Ok(now)
+            if not self.park()?
+                idle += 1
+                if idle >= IDLE_PARKS
+                    return Err(CourtError.NoAnswer)
+
+    fn await_change(self: @Court, at: i64, seen: u64, how: Wait) -> Result<u64, CourtError>
+        match how
+            Poll(gap) => self.await_polling(at, seen, gap)
+            Park => self.await_parked(at, seen)
+
+    # One round trip: store the next request and wait, as `how` says, for
+    # pong to store it back.
+    fn round_trip(self: @&Court, how: Wait) -> Result<(), CourtError>
+        let seen: u64 = self.sent
+        self.sent = seen + 1
+        self.store(REQUEST_AT, self.sent)
+        match how
+            Park =>
+                self.notify()?
+            Poll(_) => pass
+        self.await_change(RESPONSE_AT, seen, how)?
+        Ok(())
+
+    # Store `word` as the wait word and make the request that carries it to
+    # pong, waiting for the answer as `how` says. The notify reaches a pong
+    # still parked the old way.
+    fn tell(self: @&Court, word: u64, how: Wait) -> Result<(), CourtError>
+        self.store(WAIT_AT, word)
+        let seen: u64 = self.sent
+        self.sent = seen + 1
+        self.store(REQUEST_AT, self.sent)
+        self.notify()?
+        self.await_change(RESPONSE_AT, seen, how)?
+        Ok(())
+
+    # The round trips of `plan`: the nanoseconds each timed one took.
+    pub fn ping(self: @&Court, clock: @TscClock, plan: Rally) -> Result<Vec<i64>, CourtError>
+        let how: Wait = plan.how
+        var took: Vec<i64> = vec_zeroed<i64>(plan.rounds)
+        # Zeroed memory may be pages never touched: each is written here, so
+        # no fault falls between two timed round trips.
+        for i in 0..plan.rounds
+            took.set(i, 0)
+        self.tell(how.word(), how)?
+        for _ in 0..plan.warm
+            self.round_trip(how)?
+        for i in 0..plan.rounds
+            if plan.think_ns > 0
+                spin_for(clock, plan.think_ns)
+            let began: u64 = read_tsc()
+            self.round_trip(how)?
+            took.set(i, clock.since(began))
+        Ok(took)
+
+    # Send pong away: its last request, answered before it leaves.
+    pub fn dismiss(self: @&Court) -> Result<(), CourtError>
+        self.tell(LEAVE_WORD, Wait.Park)
+
+    # Pong: answer each request until ping sends it away.
+    pub fn serve(self: @Court) -> Result<(), CourtError>
+        var seen: u64 = 0
+        # A pong sent away before it looked parks for that request, as
+        # ping's wait for its answer does.
+        var how: Wait = self.wait_mode().unwrap_or(Wait.Park)
+        loop
+            seen = self.await_change(REQUEST_AT, seen, how)?
+            let asked: Option<Wait> = self.wait_mode()
+            self.store(RESPONSE_AT, seen)
+            match asked
+                Some(next) => how = next
+                None =>
+                    self.notify()?
+                    return Ok(())
+            match how
+                Park =>
+                    self.notify()?
+                Poll(_) => pass
+
+# Spin for `ns`, staying on the CPU.
+fn spin_for(clock: @TscClock, ns: i64)
+    let began: u64 = read_tsc()
+    while clock.since(began) < ns
+        cpu_relax()

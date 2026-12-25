@@ -1,0 +1,110 @@
+# seat: a process's place in the machine, as /sys tells it: the CPU its user
+# code runs on, the syscalls forwarded for it, and how long a CPU has idled.
+#
+# A syscall made on an application processor is either answered there or
+# forwarded to the boot CPU (harland docs/SMP_USER.md), so a probe's line
+# says where its process ran and how many of its calls were forwarded.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# How many CPUs the kernel runs: a file of /sys, held in RAM.
+pub const CPU_COUNT_FILE: StrView = "/sys/cpu/count"
+
+# What a count /sys did not give prints as.
+const UNKNOWN: StrView = "?"
+
+# Why /sys gave no number.
+pub enum SysError
+    Unreadable(Errno)           # the file could not be read
+    NotANumber                  # it holds something else
+
+impl SysError
+    # The words for it in a message.
+    pub fn text(self: SysError) -> StrView
+        match self
+            Unreadable(e) => e.message()
+            NotANumber => "not a number"
+
+# A kernel counter as /sys gave it, or unknown when it did not. A probe's
+# own figures stand without one, so an unknown count prints as `?` and
+# stops nothing.
+pub struct Count
+    known: Option<i64>
+
+impl Count
+    # How far the counter moved from this reading to `later`: unknown when
+    # either reading is.
+    pub fn until(self: Count, later: Count) -> Count
+        match self.known
+            Some(first) =>
+                match later.known
+                    Some(last) => Count { known: Some(last - first) }
+                    None => Count { known: None }
+            None => Count { known: None }
+
+    # Append the count to `out`: its number, or `?` when it is unknown.
+    pub fn push_onto(self: Count, out: @&String)
+        match self.known
+            Some(n) => format_into(out, "{n}")
+            None => out.push_str(UNKNOWN)
+
+# Where a process runs.
+pub struct Seat
+    pid: i32
+    home: i64                   # the CPU its user code runs on; 0 is the boot CPU
+
+impl Seat
+    # This process's seat. Err when /sys/proc/<pid>/home gives no number,
+    # as on Linux, whose /sys has no such file.
+    pub fn mine() -> Result<Seat, SysError>
+        let pid: i32 = process_id()
+        let home: i64 = proc_number(pid, "home")?
+        Ok(Seat { pid: pid, home: home })
+
+    # The syscalls this process has had forwarded to the boot CPU. Reading
+    # it from an AP forwards some itself: `storeprobe: forwards-reading`
+    # says how many.
+    pub fn forwards(self: @Seat) -> Count
+        counted(proc_number(self.pid, "forwards"))
+
+    # `home=<cpu> fwd=<n>`: the home, and the forwards since the reading
+    # `before`.
+    pub fn extra(self: @Seat, before: Count) -> String
+        var text: String = string_new()
+        format_into(@&text, "home={self.home} fwd=")
+        before.until(self.forwards()).push_onto(@&text)
+        text
+
+# The number the /sys file at `path` holds.
+pub fn sys_number(path: StrView) -> Result<i64, SysError>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) => return Err(SysError.Unreadable(e))
+    match text.as_view().trim().parse_i64()
+        Some(n) => Ok(n)
+        None => Err(SysError.NotANumber)
+
+# How many CPUs the kernel runs.
+pub fn cpu_count() -> Count
+    counted(sys_number(CPU_COUNT_FILE))
+
+# The nanoseconds CPU `cpu` has idled since it joined the scheduler.
+pub fn cpu_idle_ns(cpu: i64) -> Count
+    var path: String = string_new()
+    format_into(@&path, "/sys/cpu/{cpu}/idle_ns")
+    counted(sys_number(path.as_view()))
+
+# The number in /sys/proc/<pid>/<leaf>.
+fn proc_number(pid: i32, leaf: StrView) -> Result<i64, SysError>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/{leaf}")
+    sys_number(path.as_view())
+
+fn counted(read: Result<i64, SysError>) -> Count
+    Count { known: read.ok() }
