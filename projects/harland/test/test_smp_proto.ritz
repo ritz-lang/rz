@@ -47,11 +47,12 @@
 # - CPU idle: idle.announce (IF=0, `xchg pc_idle, 1`), idle.recheck (a
 #   RUNNING process on this CPU or a non-empty mailbox: pc_idle = 0 and run
 #   it), idle.sleep (`sti; hlt`; on wake pc_idle = 0 and loop).
-# - Batch pick (proc/table.ritz proc_pick_next): batch.announce (`xchg`
-#   runs_batch, 1), batch.recheck (an interactive process on this CPU
-#   RUNNING: runs_batch = 0 and run it), else run the batch process in user
-#   code until a kick. The waker's batch kick (wake_word): read runs_batch
-#   after notify.wake; if 1, store the CPU's repick word, fence, kick.
+# - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
+#   the rank to beat), pick.recheck (a process of a better class on this CPU
+#   RUNNING: announce that class and run it), else run the lesser one in user
+#   code until a kick. The waker's kick (wake_word): read the rank after
+#   notify.wake; if the woken one's is better, store the CPU's repick word,
+#   fence, kick.
 #
 # Each case takes a mutation selector, and the mutation tests assert that
 # the checker turns red on the broken protocol: a model that passed
@@ -155,7 +156,7 @@ enum Mut
     NoKick                  # (e) no notify.kick / post.kick
     StiBeforeRecheck        # (f) `sti` before idle.recheck, then a plain `hlt`
     NoKickFence             # post.kick without kick.fence
-    BatchAnnounceStore      # plain store for batch.announce
+    PickAnnounceStore      # plain store for pick.announce
 
 enum Verdict
     Holds
@@ -276,22 +277,22 @@ fn idle_prog(m: Mut)
     patch(has_msg, here())
     o_store("idle.recheck", at(PC_IDLE), imm(0))
 
-# A pick that chooses batch work, on the CPU being written: it ends when the
-# interactive process PSTATE runs. PC_IDLE holds runs_batch here, and the
-# batch process in user code with no tick is a `hlt` only a kick ends.
+# A pick that chooses a lesser class, on the CPU being written: it ends when the
+# better process PSTATE runs. PC_IDLE is 1 here while its wake may preempt, and the
+# lesser process in user code with no tick is a `hlt` only a kick ends.
 # Scratch: r1.
-fn batch_prog(m: Mut)
-    let top: i64 = o_flag(K.Cli, "batch.announce")
-    if m == Mut.BatchAnnounceStore
-        o_store("batch.announce", at(PC_IDLE), imm(1))
+fn pick_prog(m: Mut)
+    let top: i64 = o_flag(K.Cli, "pick.announce")
+    if m == Mut.PickAnnounceStore
+        o_store("pick.announce", at(PC_IDLE), imm(1))
     else
-        o_xchg("batch.announce", 1, at(PC_IDLE), imm(1))
-    o_load("batch.recheck", 1, at(PSTATE))
-    let has_proc: i64 = o_beq("batch.recheck", 1, imm(RUNNING), 0)
-    o_flag(K.StiHlt, "batch.run")
-    o_jmp("batch.run", top)
+        o_xchg("pick.announce", 1, at(PC_IDLE), imm(1))
+    o_load("pick.recheck", 1, at(PSTATE))
+    let has_proc: i64 = o_beq("pick.recheck", 1, imm(RUNNING), 0)
+    o_flag(K.StiHlt, "pick.run")
+    o_jmp("pick.run", top)
     patch(has_proc, here())
-    o_store("batch.recheck", at(PC_IDLE), imm(0))
+    o_store("pick.recheck", at(PC_IDLE), imm(0))
 
 # ShmWait(handle, SEEN) on CPU 0 (proc/waitset.ritz), registered as the
 # latch's waiter. Then its CPU idles until the state is RUNNING.
@@ -679,11 +680,11 @@ fn case_idle_waker(m: Mut) -> Run
 
 # A CPU that picks batch work while its interactive process is BLOCKED;
 # CPU 1 makes that process RUNNING and kicks.
-fn case_batch_waker(m: Mut) -> Run
+fn case_pick_waker(m: Mut) -> Run
     machine_reset()
     put(@g_init, PSTATE, BLOCKED)
     on_cpu(0)
-    batch_prog(m)
+    pick_prog(m)
     on_cpu(1)
     wake_prog(m)
     check()
@@ -744,8 +745,8 @@ fn test_idle_cpu_wakes_for_a_waker() -> i32
     0
 
 [[test]]
-fn test_cpu_running_batch_work_is_kicked_for_a_waker() -> i32
-    assert holds(case_batch_waker(Mut.Clean))
+fn test_cpu_running_a_lesser_class_is_kicked_for_a_waker() -> i32
+    assert holds(case_pick_waker(Mut.Clean))
     0
 
 [[test]]
@@ -785,12 +786,12 @@ fn test_mut_idle_announce_store_is_caught() -> i32
         return 2
     0
 
-# Plain store for batch.announce, or no kick: the CPU runs its batch process
+# Plain store for pick.announce, or no kick: the CPU runs its batch process
 # on with the interactive one RUNNING.
 [[test]]
-fn test_mut_batch_announce_store_is_caught() -> i32
-    assert red(case_batch_waker(Mut.BatchAnnounceStore), Verdict.Stuck)
-    assert red(case_batch_waker(Mut.NoKick), Verdict.Stuck), "no kick"
+fn test_mut_pick_announce_store_is_caught() -> i32
+    assert red(case_pick_waker(Mut.PickAnnounceStore), Verdict.Stuck)
+    assert red(case_pick_waker(Mut.NoKick), Verdict.Stuck), "no kick"
     0
 
 # (b) Plain load + store for notify.bump is NOT a lost wake: notify.wake's

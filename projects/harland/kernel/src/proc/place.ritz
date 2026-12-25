@@ -13,7 +13,9 @@
 # link steps) gets the same pick on any boot: batch work leaves the BSP to
 # Prism and the shell, whose children keep the BSP on a tie. The kernel
 # also runs it behind interactive work (proc/table.ritz); `place-ap` changes
-# only the home.
+# only the home. A service the manifest marks (SPAWN_SERVICE) goes to an AP no
+# other marked service holds (place_service), and other spawns then keep off
+# that CPU as they do off netd's.
 #
 # The policy is place_pick, a pure function of a per-CPU snapshot, so the
 # host tests (test/test_place.ritz) run it as is. The kernel takes the
@@ -30,6 +32,21 @@ pub struct CpuLoad
     runnable: i32       # RUNNING processes homed on it
     reserved: bool      # a pinned service's CPU (place_reserve)
     isolated: bool      # reserved for the threads pinned to it by name
+    services: i32       # live marked services homed on it
+
+impl CpuLoad
+    # A service lives there: other processes go elsewhere while they can.
+    fn is_held(self: @CpuLoad) -> bool
+        self.reserved or self.services > 0
+
+    # A marked service prefers this CPU to `other`: fewer marked services,
+    # then no pinned one, then less to run.
+    fn suits_a_service_better(self: @CpuLoad, other: @CpuLoad) -> bool
+        if self.services != other.services
+            return self.services < other.services
+        if self.reserved != other.reserved
+            return other.reserved
+        self.runnable < other.runnable
 
 # The CPU index in `cpus` to home a new process on. The BSP (0) when no
 # other CPU is started.
@@ -44,7 +61,7 @@ pub fn place_pick(cpus: Span<CpuLoad>) -> i32
         let c: CpuLoad = cpus[i]
         if not c.started or c.isolated
             continue
-        if c.reserved
+        if c.is_held()
             if spare < 0 or c.runnable < spare_load
                 spare = i as i32
                 spare_load = c.runnable
@@ -56,16 +73,32 @@ pub fn place_pick(cpus: Span<CpuLoad>) -> i32
     best
 
 # Whose spawn is being placed: a child someone may be waiting on (a shell's
-# command), or batch work that should keep off the BSP.
+# command), batch work that should keep off the BSP, or a service whose
+# manifest says `cpu = "service"`.
 pub enum Placement
     Interactive         # place_pick: a tie stays on the BSP
     Batch               # place_pick_ap: an AP whenever one can take it
+    Service             # place_service: an AP of its own while there are enough
 
 # The CPU index in `cpus` to home a `kind` spawn on.
 pub fn place_home(cpus: Span<CpuLoad>, kind: Placement) -> i32
     match kind
         Interactive => place_pick(cpus)
         Batch => place_pick_ap(cpus)
+        Service => place_service(cpus)
+
+# A marked service's CPU: the started AP that is not isolated and suits it
+# best, the highest index on a tie, since other spawns fill the low CPUs
+# first. The BSP only when no AP qualifies.
+fn place_service(cpus: Span<CpuLoad>) -> i32
+    var best: i32 = BSP_CPU
+    for i in 1..cpus.len
+        let c: CpuLoad = cpus[i]
+        if not c.started or c.isolated
+            continue
+        if best == BSP_CPU or not cpus[best as i64].suits_a_service_better(@c)
+            best = i as i32
+    best
 
 # The `place-ap` boot's pick: the least-loaded started AP that is not
 # isolated, an unreserved one on a tie, the lowest index after that. The
@@ -80,10 +113,10 @@ pub fn place_pick_ap(cpus: Span<CpuLoad>) -> i32
             continue
         let lighter: bool = c.runnable < best_load
         let same: bool = c.runnable == best_load
-        if best == BSP_CPU or lighter or (same and best_reserved and not c.reserved)
+        if best == BSP_CPU or lighter or (same and best_reserved and not c.is_held())
             best = i as i32
             best_load = c.runnable
-            best_reserved = c.reserved
+            best_reserved = c.is_held()
     best
 
 # CPUs a pinned service holds: placement avoids them (place_pick). The

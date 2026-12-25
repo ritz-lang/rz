@@ -23,7 +23,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | table, then one directory per live process, named by pid |
 | `/sys/proc/table` | File | ProcTable | one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, forwards, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls, class |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -39,6 +39,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
 | `/sys/proc/<pid>/home` | File | ProcHome | the index of the CPU it is homed on, set at spawn; its user code runs only there |
 | `/sys/proc/<pid>/syscalls` | File | ProcSyscalls | syscalls it has made since it started; flat while it busy-polls |
+| `/sys/proc/<pid>/class` | File | ProcClass | service, interactive or batch: how soon it runs, set at spawn |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/table` | File | CpuTable | one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated |

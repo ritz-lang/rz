@@ -1083,7 +1083,7 @@ def test_a_batch_spawn_makes_its_child_batch_work_before_it_starts():
     src = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
     spawn = src[src.index("fn spawn_process("):]
     spawn = spawn[:spawn.index("\nfn ") if "\nfn " in spawn else len(spawn)]
-    assert spawn.index("Batch => proc_set_batch(slot)") < spawn.index("proc_start(slot)")
+    assert spawn.index("Batch => proc_set_class(slot, SchedClass.Batch)") < spawn.index("proc_start(slot)")
     bg = src[src.index("fn spawn_bg_from_user("):]
     assert "spawn_home(false, placement), placement, start," in bg[:bg.index("\nfn ")]
 

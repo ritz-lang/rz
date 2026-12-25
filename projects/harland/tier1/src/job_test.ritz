@@ -20,6 +20,8 @@
 #   26    init is outside E's session (Perm); a pid nobody has is Srch
 #   27    kill ends G, E's child and not job_test's, through KILL on J
 #   28    kill never ends init, though job_test holds KILL on the root job
+#   29    a holder of SERVICE on J starts a marked service in it
+#   30    a holder of J without SERVICE cannot (Perm), nor in a job it makes
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
@@ -27,15 +29,17 @@ import ritzlib.cap { CapHandle, seeded_handle }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { read_file }
 import ritzlib.job {
     Job, CAP_TYPE_JOB, ROOT_JOB_ID, JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_RIGHT_GRANT, job_of,
-    process_ancestry,
+    JOB_RIGHT_CREATE, JOB_RIGHT_SPAWN, process_ancestry,
 }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.process { kill }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 const CHILD: StrView = "/test/job_child"
@@ -188,6 +192,56 @@ fn check_kill_authority(f: @Fleet) -> i32
                 return fail("kill init", err, 28)
             0
 
+# The class /sys gives process `pid`.
+fn class_of(pid: i32) -> Result<String, Errno>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/class")
+    read_file(path.as_view())
+
+# Step 29: job_test holds SERVICE on J, so its marked child runs, as one.
+fn check_mark(j: @Job, hold: @Fd) -> i32
+    let args: [2]StrView = [CHILD, "wait"]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(hold)
+    cmd.in_job(j)
+    cmd.service()
+    var marked: Child = match cmd.spawn()
+        Ok(child) => child
+        Err(err) => return fail("start a marked service", err, 29)
+    let class: Result<String, Errno> = class_of(marked.pid())
+    marked.stop()
+    match class
+        Ok(name) =>
+            if name.as_view().trim().eq("service")
+                return 0
+            eprint("job_test: a marked service's class is {name.as_view().trim()}\n")
+            29
+        Err(err) => fail("a marked service's class", err, 29)
+
+# Step 30: job_child, seeded with J less SERVICE, is refused the mark there
+# and in a job of its own.
+fn check_mark_refused(j: @Job) -> i32
+    let rights: u32 = JOB_RIGHT_CREATE | JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT
+    let lesser: Job = match j.narrow(rights)
+        Ok(job) => job
+        Err(err) => return fail("narrow J to no SERVICE", err, 30)
+    let args: [2]StrView = [CHILD, "mark"]
+    var cmd: Command = command(CHILD, @args)
+    cmd.in_job(j)
+    match cmd.seed_cap(@lesser.handle())
+        Ok(_) => pass
+        Err(err) => return fail("seed J", err, 30)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(err) => return fail("start mark", err, 30)
+    match child.wait()
+        Ok(code) =>
+            if code == 0
+                return 0
+            eprint("job_test: without SERVICE, a mark went through (step {code})\n")
+            30
+        Err(err) => fail("wait for mark", err, 30)
+
 # Steps 15-20: ending J returns once A, B, D, E and G have exited.
 fn check_end(f: @&Fleet, j: @Job) -> i32
     match j.end()
@@ -315,6 +369,10 @@ pub fn main() -> i32
         step = check_rights(@j, @hold.read)
     if step == 0
         step = check_kill_authority(@fleet)
+    if step == 0
+        step = check_mark(@j, @hold.read)
+    if step == 0
+        step = check_mark_refused(@j)
     if step == 0
         step = check_end(@&fleet, @j)
     if step == 0
