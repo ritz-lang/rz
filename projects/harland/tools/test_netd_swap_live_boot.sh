@@ -149,6 +149,13 @@ role swap_stream "\"stream\", \"$STREAM_BYTES\"" false
 role swap_echo "\"echo\"" false
 role swap_sysfs "\"sysfs\"" false
 role swap_swap "\"swap\", \"$FREEZE_MS\"$(printf ', "%s"' "${STEPS[@]}")" true
+cat >>"$MANIFESTS/swap_swap.toml" <<'TOML'
+
+[[cap]]
+kind = "connect"
+service = "svcd.admin"
+rights = ["swap"]
+TOML
 
 python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
     || { echo "FAIL: pkgkeys.py dev-root failed"; exit 1; }

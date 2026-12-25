@@ -1,11 +1,11 @@
 # svcd: the service supervisor (projects/harland/docs/SUPERVISOR.md).
 #
 # init starts svcd in the `system` job, seeded with that job (every right)
-# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, PAGER and SERVICE
-# on netd, and nothing else. The svcd of the system's services is lent DATASET
-# too, and the svcd sshd runs under the source of every account grant, for a
-# manifest with `logins = true`. svcd reads
-# every manifest in /etc/services, or in the directory its one argument
+# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, WIFI, PAGER,
+# SERVICE for any name and SERVICE on netd, and nothing else. The svcd of the
+# system's services is lent DATASET too, and the svcd sshd runs under the
+# source of every account grant, for a manifest with `logins = true`. svcd
+# reads every manifest in /etc/services, or in the directory its one argument
 # names (src/svc_manifest.ritz), and starts each service in a job of its
 # own under `system`, with exactly the capabilities its manifest lists, each
 # narrowed to the manifest's rights.
@@ -23,13 +23,18 @@
 # A manifest svcd can't parse, or one asking for a kind svcd holds none
 # of, is refused and named on the console; the other services start. A
 # `managed = "kernel"` service is listed and left to the kernel. A `job`
-# cap is the `system` job itself, narrowed like every other grant.
+# cap is the `system` job itself, narrowed like every other grant. A name in
+# `serves` and a `connect` cap are each a SERVICE capability for that name
+# alone; the right to hand a name over stays svcd's.
 #
 # A manifest with `control = true` gets a control page shared with svcd
 # (src/svc_control.ritz) as one seed more, its last, which svcd names on
-# the command line as `--control SEED`. svcd answers the requests
-# `svc rehearse` and `svc swap` queue for <dir> one at a time
-# (src/svcd_trial.ritz): a rehearsal starts svcd's copy of the candidate
+# the command line as `--control SEED`.
+#
+# svcd serves `svcd.admin` (src/svc_admin.ritz, src/svcd_admin.ritz) and
+# carries out the requests `svc` sends there one at a time. A client needs a
+# capability to connect, and the swap right in it to be heard. A rehearsal
+# (src/svcd_trial.ritz) starts svcd's copy of the candidate
 # binary in a sandbox job of its own, with a copy of the live service's
 # state when asked, and records the copy's verdict in a ledger. A swap's
 # binary must be signed as a restart's is, and the bytes svcd copied must
@@ -40,11 +45,11 @@
 # successor adopts it and its device, and svcd logs the blackout. Any other
 # is a stop-start restart on the copy.
 #
-# `svc restart` queues the same way. A restart ends the service's job and
-# starts it again at once, outside the crash budget. A restart's or a
-# swap's binary is started only if its signature chains to a trusted root
-# (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
-# the file can't change between the check and the start.
+# A restart ends the service's job and starts it again at once, outside the
+# crash budget. A restart's or a swap's binary is started only if its
+# signature chains to a trusted root (src/svc_trust.ritz); svcd starts its
+# own copy of the bytes it checked, so the file can't change between the
+# check and the start.
 #
 # Once every service has been up for a while (src/svc_ready.ritz) a svcd
 # holding DATASET tells the kernel that this boot came up, so the next one
@@ -55,9 +60,7 @@
 import ritzlib.cap {
     CapHandle, seed_of_type, CAP_RIGHT_GRANT, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
     CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI,
-    CAP_TYPE_SERVICE,
-    CAP_TYPE_DATASET,
-    CAP_TYPE_PAGER,
+    CAP_TYPE_SERVICE, CAP_TYPE_DATASET, CAP_TYPE_PAGER, NET_SERVICE_OBJECT, seed_of_object,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.config { LayeredConfig, config_names, config_read_layered }
@@ -66,7 +69,8 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
-import ritzlib.ipc { Watch }
+import ritzlib.ipc { Client, Watch }
+import ritzlib.service { SERVICE_ANY_NAME, service_handover, service_narrow, service_serve }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
@@ -79,8 +83,9 @@ import ritzlib.time { duration_ms, sleep_ms }
 import svc_control {
     ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
 }
+import svc_admin { admin_service }
 import svc_manifest {
-    CapGrant, CapKind, CpuShare, Managed, Manifest, parse_manifest, services_dir,
+    CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, parse_manifest, services_dir,
 }
 import svc_order { Gate, Graph, graph_new }
 import svc_ready { Readiness }
@@ -88,15 +93,16 @@ import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
-    Candidate, ControlShm, CopyError, Finish, Queued, SchemaError, StateCopy, STATE_COPY_BYTES,
-    check_schema, control_new, finish_request, make_requests_dir, next_request, start_candidate,
+    Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
+    check_schema, control_new, start_candidate,
 }
+import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_binary {
     BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants { session_cap, source_rights }
-import svcd_wake { REQUEST_POLL_MS, earliest, park_ms }
+import svcd_wake { earliest, park_ms }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
@@ -117,9 +123,10 @@ struct Holdings
     queue: Option<CapHandle>
     vf: Option<CapHandle>
     wifi: Option<CapHandle>
-    network: Option<CapHandle>
+    network: Option<CapHandle>  # SERVICE on netd
     dataset: Option<CapHandle>
     pager: Option<CapHandle>
+    service: Option<CapHandle>  # SERVICE for any name
 
 impl Holdings
     # svcd's handle of `kind`, if init gave it one.
@@ -136,6 +143,13 @@ impl Holdings
             Dataset => self.dataset
             Pager => self.pager
             Job => Some(self.system.handle())
+
+    # svcd's handle of the source of `grant`. A capture's is SERVICE on netd,
+    # which svcd tells from its SERVICE for any name by the object.
+    fn login_source(self: @Holdings, grant: Grant) -> Option<CapHandle>
+        match grant
+            Capture => self.network
+            Power | Clock | Hypervisor => seed_of_type(session_cap(grant).cap_type)
 
 # Why svcd did not restart a service it was asked to.
 enum RestartError
@@ -165,6 +179,8 @@ impl SeedKind
 # Why a service did not start.
 enum StartError
     NotHeld(SeedKind)           # svcd holds no capability of this kind
+    NoNames                     # svcd holds no SERVICE capability to name one from
+    NarrowName(String, Errno)   # the kernel made no capability for this service name
     Narrow(SeedKind, Errno)     # the kernel would not narrow svcd's handle
     Seed(Errno)                 # the spawn's seed list is full
     NewJob(Errno)               # no job for it under `system`
@@ -176,6 +192,8 @@ impl StartError
     fn is_refusal(self: @StartError) -> bool
         match *self
             NotHeld(_) => true
+            NoNames => true
+            NarrowName(_, _) => false
             Narrow(_, _) => false
             Seed(_) => false
             NewJob(_) => false
@@ -186,6 +204,9 @@ impl StartError
         var out: String = string_new()
         match *self
             NotHeld(k) => format_into(@&out, "svcd holds no {k.word()} capability to grant")
+            NoNames => format_into(@&out, "svcd holds no service capability to grant")
+            NarrowName(name, e) =>
+                format_into(@&out, "no capability for the name {name.as_view()}: {e.name()}")
             Narrow(k, e) =>
                 format_into(@&out, "could not narrow the {k.word()} capability: {e.name()}")
             Seed(e) => format_into(@&out, "could not seed a capability: {e.name()}")
@@ -398,8 +419,8 @@ impl Seed
             Service(kind) =>
                 match kind
                     Device(scope) => self.source.narrow_device(scope, rights)
-                    Namespace | Channel | Resolver | Queue | Vf | Wifi | Dataset | Job | Network =>
-                        self.source.narrow(rights)
+                    Namespace | Channel | Resolver | Queue | Vf | Wifi => self.source.narrow(rights)
+                    Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
 
 # The manifest's caps, each matched to the handle svcd gives it from, then
@@ -416,7 +437,7 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
     if manifest.logins
         for grant in GRANTS
             let kind: SeedKind = SeedKind.Logins(grant)
-            match seed_of_type(session_cap(grant).cap_type)
+            match holdings.login_source(grant)
                 Some(source) =>
                     let rights: u32 = source_rights(grant)
                     seeds.push(Seed { kind: kind, source: source, rights: rights })
@@ -429,6 +450,8 @@ fn start_service(
     holdings: @Holdings, manifest: @Manifest, program: StrView, adopt: bool,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
+    if manifest.names.len() > 0 and holdings.service.is_none()
+        return Err(StartError.NoNames)
     let job: Job = match holdings.system.create_child()
         Ok(j) => j
         Err(e) => return Err(StartError.NewJob(e))
@@ -440,7 +463,9 @@ fn start_service(
                 end_job(@job, manifest.name.as_view())
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
-    let spawned = spawn_into(@job, manifest, program, adopt, @seeds, @control, @&narrowed)
+    let spawned = match names_into(holdings, manifest, @&narrowed)
+        Ok(_) => spawn_into(@job, manifest, program, adopt, @seeds, @control, @&narrowed)
+        Err(e) => Err(e)
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
@@ -455,9 +480,26 @@ fn start_service(
                 None => pass
             Err(e)
 
-# Spawn the program into `job` with exact capabilities: each seed narrowed
-# to its grant's rights, the narrowed handles left in `narrowed` for the
-# caller to drop once the child holds its copies.
+# One SERVICE capability for each of the manifest's names, added to
+# `narrowed`.
+fn names_into(
+    holdings: @Holdings, manifest: @Manifest, narrowed: @&Vec<CapHandle>
+) -> Result<(), StartError>
+    let any: CapHandle = match holdings.service
+        Some(h) => h
+        None => return Ok(())
+    for i in 0..manifest.names.len()
+        let wanted: @NameGrant = @manifest.names[i]
+        let name: StrView = wanted.name.as_view()
+        match service_narrow(@any, name, wanted.rights, wanted.grant)
+            Ok(h) => narrowed.push(h)
+            Err(e) => return Err(StartError.NarrowName(string_from(name), e))
+    Ok(())
+
+# Spawn the program into `job` with exact capabilities: the names already in
+# `narrowed`, then each seed narrowed to its grant's rights, the narrowed
+# handles left in `narrowed` for the caller to drop once the child holds its
+# copies.
 fn spawn_into(
     job: @Job, manifest: @Manifest, program: StrView, adopt: bool, seeds: @Vec<Seed>,
     control: @Option<ControlShm>, narrowed: @&Vec<CapHandle>,
@@ -468,13 +510,13 @@ fn spawn_into(
         argv.push(manifest.args[i].as_view())
     if adopt
         argv.push(ADOPT_FLAG)
-    # The control page is the last seed, after the manifest's and the job:
+    # The control page is the last seed, after the names, the caps and the job:
     # named by index, so the service never takes another SHM seed for it.
     var control_seed: String = string_new()
     match *control
         Some(_) =>
             let job_seeds: i64 = if manifest.spawns then 1 else 0
-            let index: i64 = seeds.len() + job_seeds
+            let index: i64 = narrowed.len() + seeds.len() + job_seeds
             format_into(@&control_seed, "{index}")
             argv.push(CONTROL_FLAG)
             argv.push(control_seed.as_view())
@@ -485,6 +527,10 @@ fn spawn_into(
     match manifest.cpu
         Any => pass
         Service => cmd.service()
+    for i in 0..narrowed.len()
+        match cmd.seed_cap(@narrowed.get(i))
+            Ok(_) => pass
+            Err(e) => return Err(StartError.Seed(e))
     for i in 0..seeds.len()
         let seed: Seed = seeds.get(i)
         let handle: CapHandle = match seed.narrowed()
@@ -683,22 +729,22 @@ impl Supervisor
 
 # A rehearsal running: the request it answers and its candidate.
 struct Trial
-    path: String
+    caller: CapHandle           # the channel its verdict goes back on
     service: String
     binary: String
     copy: String                # svcd's copy of `binary`, which the candidate runs
     digest: [32]u8
     candidate: Candidate
 
-# What svcd keeps beside its services: the services directory it
-# supervises, the ledger, and the rehearsal in flight (at most one).
+# What svcd keeps beside its services: the clients of svcd.admin, the
+# ledger, and the rehearsal in flight (at most one).
 struct Desk
-    dir: StrView
+    callers: Callers
     ledger: Ledger
     trials: Vec<Trial>
 
-# Move the request queue on: finish the rehearsal in flight, or take the
-# next request.
+# Move the requests on: finish the rehearsal in flight, or take the next
+# one.
 fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
     if desk.trials.len() > 0
         let ended: Option<Finish> = desk.trials[0].candidate.poll(now_ms)
@@ -708,34 +754,40 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
                 end_rehearsal(desk, @trial, finish)
             None => pass
         return
-    let queued: Queued = match next_request(desk.dir)
-        Some(q) => q
+    let asked: AdminRequest = match desk.callers.next()
+        Some(a) => a
         None => return
-    let path: StrView = queued.path.as_view()
-    let req: Request = match queued.asked
+    let caller: CapHandle = asked.channel
+    let req: Request = match asked.request
         Ok(r) => r
         Err(why) =>
-            finish_request(path, Outcome.Refused, why.as_view())
+            answer(@caller, Outcome.Refused, why.as_view())
             return
+    match req.action
+        Handover =>
+            hand_over(caller, req.service.as_view())
+            return
+        Restart | Stop | Rehearse(_) | Swap(_) => pass
     let at: i64 = match sup.find(req.service.as_view())
         Some(i) => i
         None =>
             var why: String = string_new()
             format_into(@&why, "svcd supervises no {req.service.as_view()}")
-            finish_request(path, Outcome.Refused, why.as_view())
+            answer(@caller, Outcome.Refused, why.as_view())
             return
     match req.action
-        Restart => restart(sup, at, path, req.binary_path(), now_ms)
-        Stop => stop(sup, at, path, now_ms)
+        Restart => restart(sup, at, caller, req.binary_path(), now_ms)
+        Stop => stop(sup, at, caller, now_ms)
         Rehearse(state) =>
-            match requested_binary(@req, path)
-                Some(b) => begin_rehearsal(desk, @sup.services[at], @sup.holdings, path, b, state)
+            match requested_binary(@req, caller)
+                Some(b) => begin_rehearsal(desk, @sup.services[at], @sup.holdings, caller, b, state)
                 None => pass
         Swap(skip) =>
-            match requested_binary(@req, path)
+            match requested_binary(@req, caller)
                 Some(b) =>
-                    swap(desk, sup, at, path, b, skip, swap_how(@req), now_ms)
+                    swap(desk, sup, at, caller, b, skip, swap_how(@req), now_ms)
                 None => pass
+        Handover => pass
 
 fn swap_how(req: @Request) -> SwapHow
     if req.stop_start
@@ -743,39 +795,51 @@ fn swap_how(req: @Request) -> SwapHow
     SwapHow.Live(req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS))
 
 # The binary of a rehearsal or a swap, which parse_request refuses without
-# one; None, once the request is answered, if there is none.
-fn requested_binary(req: @Request, path: StrView) -> Option<StrView>
+# one; None, once `caller` is answered, if there is none.
+fn requested_binary(req: @Request, caller: CapHandle) -> Option<StrView>
     let binary: Option<StrView> = req.binary_path()
     if binary.is_none()
-        finish_request(path, Outcome.Refused, "no binary")
+        answer(@caller, Outcome.Refused, "no binary")
     binary
 
-# Stop service `at` and what requires it, and answer the request at `path`.
-fn stop(sup: @&Supervisor, at: i64, path: StrView, now_ms: i64)
+# Stop service `at` and what requires it, and answer `caller`.
+fn stop(sup: @&Supervisor, at: i64, caller: CapHandle, now_ms: i64)
     let stopped: String = sup.stop(at, now_ms)
     var detail: String = string_new()
     if stopped.len() > 0
         format_into(@&detail, "stopped {stopped.as_view()}")
     else
         format_into(@&detail, "{sup.graph.name(at)} was not running")
-    finish_request(path, Outcome.Passed, detail.as_view())
+    answer(@caller, Outcome.Passed, detail.as_view())
 
-# True when service `at` can never start, once the request at `path` is
-# refused with why.
-fn refuse_unstartable(sup: @Supervisor, at: i64, path: StrView) -> bool
+# True when service `at` can never start, once `caller` is refused with why.
+fn refuse_unstartable(sup: @Supervisor, at: i64, caller: CapHandle) -> bool
     match sup.graph.fault(at)
         Some(fault) =>
             let why: String = fault.describe()
             var detail: String = string_new()
             format_into(@&detail, "{sup.graph.name(at)} can't start: {why.as_view()}")
-            finish_request(path, Outcome.Refused, detail.as_view())
+            answer(@caller, Outcome.Refused, detail.as_view())
             true
         None => false
+
+# Make the standby server of service name `name` its active one.
+fn hand_over(caller: CapHandle, name: StrView)
+    var detail: String = string_new()
+    match service_handover(name)
+        Ok(_) =>
+            format_into(@&detail, "{name} handed over to its standby")
+            answer(@caller, Outcome.Passed, detail.as_view())
+        Err(e) =>
+            match e
+                NoDev => format_into(@&detail, "{name} has no standby")
+                _ => format_into(@&detail, "a handover of {name}: {e.name()}")
+            answer(@caller, Outcome.Failed, detail.as_view())
 
 # Start a rehearsal of svcd's copy of `binary` as `service`, with a copy
 # of the live service's state when `state` is set.
 fn begin_rehearsal(
-    desk: @&Desk, service: @Service, holdings: @Holdings, path: StrView, binary: StrView,
+    desk: @&Desk, service: @Service, holdings: @Holdings, caller: CapHandle, binary: StrView,
     state: bool,
 )
     let name: StrView = service.name()
@@ -783,7 +847,7 @@ fn begin_rehearsal(
         Ok(c) => c
         Err(e) =>
             let why: String = e.describe(binary)
-            finish_request(path, Outcome.Refused, why.as_view())
+            answer(@caller, Outcome.Refused, why.as_view())
             return
     var copy: Option<StateCopy> = None
     if state
@@ -791,23 +855,22 @@ fn begin_rehearsal(
             Ok(c) => copy = Some(c)
             Err(why) =>
                 drop_copy(program.path.as_view())
-                finish_request(path, Outcome.Refused, why.as_view())
+                answer(@caller, Outcome.Refused, why.as_view())
                 return
     match start_candidate(@holdings.system, program.path.as_view(), copy)
         Ok(candidate) =>
             let pid: i32 = candidate.child.pid()
             print("[svcd] rehearsing {name} on {binary}: pid {pid}\n")
             desk.trials.push(Trial {
-                path: string_from(path), service: string_from(name),
-                binary: string_from(binary), copy: program.path, digest: program.digest,
-                candidate: candidate,
+                caller: caller, service: string_from(name), binary: string_from(binary),
+                copy: program.path, digest: program.digest, candidate: candidate,
             })
         Err(e) =>
             drop_copy(program.path.as_view())
             desk.ledger.record(name, program.digest, false)
             var why: String = string_new()
             format_into(@&why, "{name} on {binary} did not start: {e.name()}")
-            finish_request(path, Outcome.Failed, why.as_view())
+            answer(@caller, Outcome.Failed, why.as_view())
 
 # A copy of running `service`'s state through its control page, or why
 # there is none.
@@ -848,7 +911,7 @@ fn end_rehearsal(desk: @&Desk, trial: @Trial, finish: Finish)
     drop_copy(trial.copy.as_view())
     desk.ledger.record(name, trial.digest, passed)
     let outcome: Outcome = if passed then Outcome.Passed else Outcome.Failed
-    finish_request(trial.path.as_view(), outcome, why.as_view())
+    answer(@trial.caller, outcome, why.as_view())
 
 # How a swap replaces the running service.
 enum SwapHow
@@ -860,10 +923,10 @@ enum SwapHow
 # bytes, so the bytes that start are the bytes rehearsed. Live when asked
 # and the service runs with a control page (live_swap), else stop-start.
 fn swap(
-    desk: @&Desk, sup: @&Supervisor, at: i64, path: StrView, binary: StrView, skip: bool,
+    desk: @&Desk, sup: @&Supervisor, at: i64, caller: CapHandle, binary: StrView, skip: bool,
     how: SwapHow, now_ms: i64,
 )
-    if refuse_unstartable(sup, at, path)
+    if refuse_unstartable(sup, at, caller)
         return
     let name: StrView = sup.graph.name(at)
     var why: String = string_new()
@@ -872,7 +935,7 @@ fn swap(
         Err(e) =>
             let detail: String = e.describe(binary)
             format_into(@&why, "swap of {name}: {detail.as_view()}")
-            finish_request(path, Outcome.Refused, why.as_view())
+            answer(@caller, Outcome.Refused, why.as_view())
             return
     let cleared: StrView = match desk.ledger.gate(name, copy.digest, skip)
         Ok(clearance) =>
@@ -882,7 +945,7 @@ fn swap(
         Err(refusal) =>
             drop_copy(copy.path.as_view())
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
-            finish_request(path, Outcome.Refused, why.as_view())
+            answer(@caller, Outcome.Refused, why.as_view())
             return
     let started: Result<String, SwapError> = match how
         Live(freeze_ms) =>
@@ -893,11 +956,11 @@ fn swap(
     match started
         Ok(detail) =>
             format_into(@&why, "swap of {name} to {binary} ({cleared}): {detail.as_view()}")
-            finish_request(path, Outcome.Passed, why.as_view())
+            answer(@caller, Outcome.Passed, why.as_view())
         Err(e) =>
             let detail: String = e.describe(name)
             format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
-            finish_request(path, e.outcome(), why.as_view())
+            answer(@caller, e.outcome(), why.as_view())
 
 # `service`'s process, when it runs with the control page a live swap needs.
 fn live_process(service: @Service) -> Option<Running>
@@ -1204,9 +1267,9 @@ fn successor_exit(next: @Running) -> Option<i32>
     None
 
 # Restart service `at` now, from `binary` if one is given and its signature
-# holds, and answer the request at `path`.
-fn restart(sup: @&Supervisor, at: i64, path: StrView, binary: Option<StrView>, now_ms: i64)
-    if refuse_unstartable(sup, at, path)
+# holds, and answer `caller`.
+fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView>, now_ms: i64)
+    if refuse_unstartable(sup, at, caller)
         return
     let name: StrView = sup.graph.name(at)
     var detail: String = string_new()
@@ -1218,11 +1281,11 @@ fn restart(sup: @&Supervisor, at: i64, path: StrView, binary: Option<StrView>, n
                     format_into(@&detail, "restarted {name} pid {pid} from {program}")
                 Held(on) =>
                     format_into(@&detail, "{name} starts once {sup.graph.name(on)} is ready")
-            finish_request(path, Outcome.Passed, detail.as_view())
+            answer(@caller, Outcome.Passed, detail.as_view())
         Err(e) =>
             let why: String = e.describe(name, binary.unwrap_or("its binary"))
             format_into(@&detail, "a restart of {name}: {why.as_view()}")
-            finish_request(path, Outcome.Refused, detail.as_view())
+            answer(@caller, Outcome.Refused, detail.as_view())
 
 # How a restart left the service.
 enum Restarted
@@ -1279,29 +1342,37 @@ pub fn main(args: Span<StrView>) -> i32
         queue: seed_of_type(CAP_TYPE_QUEUE),
         vf: seed_of_type(CAP_TYPE_VF),
         wifi: seed_of_type(CAP_TYPE_WIFI),
-        network: seed_of_type(CAP_TYPE_SERVICE),
+        network: seed_of_object(CAP_TYPE_SERVICE, NET_SERVICE_OBJECT),
         dataset: seed_of_type(CAP_TYPE_DATASET),
         pager: seed_of_type(CAP_TYPE_PAGER),
+        service: seed_of_object(CAP_TYPE_SERVICE, SERVICE_ANY_NAME),
     }
     let dir: StrView = services_dir(args)
     var sup: Supervisor = supervisor_new(dir, holdings)
     print("[svcd] supervising {sup.services.len()} service(s)\n")
-    make_requests_dir(dir)
+    serve_admin(dir)
     make_binary_dir()
-    var desk: Desk = Desk { dir: dir, ledger: ledger_new(), trials: vec_new<Trial>() }
+    var desk: Desk = Desk {
+        callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
+    }
     let clock: Instant = Instant.now()
-    let parking: Parking = parking_new()
-    var requests_ms: i64 = 0
     var ready: Readiness = Readiness.Starting
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
         sup.round(now_ms)
         if ready.came_up(sup.all_up(), now_ms) and sup.holdings.dataset.is_some()
             report_ready()
-        if desk.trials.len() > 0 or now_ms >= requests_ms
-            serve_requests(@&desk, @&sup, now_ms)
-            requests_ms = now_ms + REQUEST_POLL_MS
-        parking.park(park_ms(now_ms, requests_ms, sup.due_ms(), desk.trials.len() > 0))
+        desk.callers.listen(now_ms)
+        serve_requests(@&desk, @&sup, now_ms)
+        let rehearsing: bool = desk.trials.len() > 0
+        var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms())
+        # A request that waits behind no rehearsal is due now.
+        if desk.callers.is_asking() and not rehearsing
+            due = Some(now_ms)
+        let clients: Vec<Client> = park(@desk.callers, park_ms(now_ms, due, rehearsing))
+        let arrived_ms: i64 = clock.elapsed().as_millis()
+        for i in 0..clients.len()
+            desk.callers.admit(@clients[i], arrived_ms)
 
 # Tell the kernel that this boot came up. A system without a root pool has
 # nothing to keep.
@@ -1313,29 +1384,34 @@ fn report_ready()
                 NoDev => print("[svcd] the system is up\n")
                 _ => print("[svcd] could not report the system up: {e.name()}\n")
 
-# How svcd parks between rounds: woken by a child's exit, or, on a kernel
-# that will not wait on children, only by the clock.
-enum Parking
-    OnChildren(Watch)
-    Sleeping
+# Take the name `svc` reaches this svcd by. Without it svcd still runs its
+# services, and svc finds nobody.
+fn serve_admin(dir: StrView)
+    let name: String = admin_service(dir)
+    match service_serve(name.as_view())
+        Ok(_) => print("[svcd] serving {name.as_view()}\n")
+        Err(e) => print("[svcd] cannot serve {name.as_view()}: {e.name()}\n")
 
-impl Parking
-    # Park `ms`, or until a child exits.
-    fn park(self: @Parking, ms: i64)
-        match *self
-            OnChildren(watch) =>
-                match watch.wait(duration_ms(ms))
-                    Ok(_) => pass
-                    Err(_) => sleep_ms(ms)
-            Sleeping => sleep_ms(ms)
+# How long svcd sleeps after a wait the kernel refused, before the next.
+const REFUSED_WAIT_MS: i64 = 100
 
-# A Watch on svcd's children if the kernel takes one, else Sleeping, named
-# on the console.
-fn parking_new() -> Parking
+# Park `ms`, or until a child exits, a silent client speaks or leaves, or a
+# new one connects: the new ones. One that connects while there is no room
+# for it stays in the kernel's hands.
+fn park(callers: @Callers, ms: i64) -> Vec<Client>
     var watch: Watch = Watch.new()
     watch.add_children()
-    match watch.wait(duration_ms(0))
-        Ok(_) => Parking.OnChildren(watch)
-        Err(e) =>
-            print("[svcd] cannot wait on its children (errno {e.code()}): polling them\n")
-            Parking.Sleeping
+    callers.watch(@&watch)
+    var refused: Option<Errno> = None
+    if callers.has_room()
+        match watch.wait_clients(duration_ms(ms))
+            Ok(clients) => return clients
+            Err(e) => refused = Some(e)
+    else
+        refused = watch.wait(duration_ms(ms)).err()
+    match refused
+        Some(e) =>
+            print("[svcd] cannot wait: {e.name()}\n")
+            sleep_ms(if ms < REFUSED_WAIT_MS then ms else REFUSED_WAIT_MS)
+        None => pass
+    vec_new<Client>()
