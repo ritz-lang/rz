@@ -67,6 +67,7 @@ typedef unsigned int u32;
 #define SYS_epoll_pwait 281
 #define SYS_epoll_create1 291
 #define SYS_prlimit64 302
+#define SYS_ppoll 271
 #define SYS_preadv 295
 #define SYS_pwritev2 328
 #define SYS_io_setup 206
@@ -1035,6 +1036,25 @@ static i64 child_exiting(int code, int delay) {
     return child;
 }
 
+/* Fork a child that stops itself and, once continued, exits with `code`. */
+static i64 child_stopping(int code) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
+        sys1(SYS_exit, code);
+    }
+    return child;
+}
+
+/* With SIGCHLD blocked, run its handler for the one pending, or the next
+ * within 10 s. A blocked SIGCHLD pends once and keeps the first siginfo,
+ * so a child that has gone on to exit does not hide its stop or continue. */
+static void take_chld(void) {
+    struct timespec64 limit = {10, 0};
+    u64 none = 0;
+    sys6(SYS_ppoll, 0, 0, (i64)&limit, (i64)&none, 8, 0);
+}
+
 /* SIGCHLD reaches the parent of a child that exits, is killed, stops or
  * continues, with its siginfo; an ignored SIGCHLD or SA_NOCLDWAIT leaves
  * no zombie. Each check ends with SIGCHLD at its default and unblocked. */
@@ -1059,35 +1079,33 @@ static void test_sigchld(void) {
           (status & 0x7f) == 10 && chld_code == CLD_KILLED && chld_pid == child && chld_status == 10, chld_code);
 
     chld_reset();
-    child = sys0(SYS_fork);
-    if (child == 0) {
-        sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
-        sys1(SYS_exit, 0);
-    }
+    sys4(SYS_rt_sigprocmask, 0, &chld, 0, 8);
+    child = child_stopping(0);
     sys4(SYS_wait4, child, &status, WUNTRACED, 0);
+    take_chld();
     check("SIGCHLD handler: a stop is CLD_STOPPED with the signal",
           chld_code == CLD_STOPPED && chld_pid == child && chld_status == SIGSTOP, chld_code);
     chld_reset();
     sys2(SYS_kill, child, SIGCONT);
     sys4(SYS_wait4, child, &status, WCONTINUED, 0);
+    take_chld();
     check("SIGCHLD handler: a continue is CLD_CONTINUED",
           chld_code == CLD_CONTINUED && chld_pid == child && chld_status == SIGCONT, chld_code);
     status_of(child);
+    sys4(SYS_rt_sigprocmask, 1, &chld, 0, 8);
 
     chld_reset();
     set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO | SA_NOCLDSTOP);
-    child = sys0(SYS_fork);
-    if (child == 0) {
-        sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
-        sys1(SYS_exit, 3);
-    }
+    sys4(SYS_rt_sigprocmask, 0, &chld, 0, 8);
+    child = child_stopping(3);
     sys4(SYS_wait4, child, &status, WUNTRACED, 0);
     sys2(SYS_kill, child, SIGCONT);
     sys4(SYS_wait4, child, &status, WCONTINUED, 0);
-    int quiet = chld_runs;
     status_of(child);
+    take_chld();
     check("SA_NOCLDSTOP: no SIGCHLD for a stop or a continue, one for the exit",
-          quiet == 0 && chld_runs == 1 && chld_code == CLD_EXITED, quiet);
+          chld_runs == 1 && chld_code == CLD_EXITED && chld_status == 3, chld_code);
+    sys4(SYS_rt_sigprocmask, 1, &chld, 0, 8);
 
     chld_reset();
     set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO);
