@@ -49,7 +49,7 @@ changes nothing else.
 | fsync, O_SYNC close | durable commit of the whole file | `Volume.sync`: one intent-log flush |
 | fstat | the stat taken at open | `Volume.stat_handle` |
 | stat, lstat, readlink, link resolution | the namespace | `Volume.stat`, `read_link`, `first_link` |
-| getdents, readdir, chdir | the held directory blob | `Volume.entries_page` from a cookie |
+| getdents, readdir, chdir | the held directory blob | `Volume.entries_page` from a name hash; getdents resumes at the fd's position, a place in hash order (`fs/pool_list.ritz`), so entries made or removed meanwhile move no other |
 | exec | the blob's bytes | the file read into a kernel buffer of its size, freed after the load |
 | mkdir, unlink, rmdir, rename, link, symlink, chmod, utimens | namespace, then mirror | the `Volume` call alone |
 | statfs | blob bytes | the pool's space map |
