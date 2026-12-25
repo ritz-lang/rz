@@ -1,1 +1,0 @@
-def pass(): pass

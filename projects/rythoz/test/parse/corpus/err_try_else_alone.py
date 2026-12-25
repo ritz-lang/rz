@@ -1,4 +1,0 @@
-try:
-    pass
-else:
-    pass
