@@ -22,7 +22,6 @@ import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pmm_set_reclaim }
 import mm.vmm { PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4, vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4 }
 import mm.uptr { uptr_validate_string, uptr_check_read }
-import mm.heap { kalloc }
 import fs.kfs { ExecImage, kfs_exec_image, kfs_flush_pending, kfs_save_later, kfs_shutdown }
 import fs.vfs { O_CREAT }
 import goliath.path { GOLIATH_PATH_MAX }
@@ -53,9 +52,8 @@ import net.ring1 { net_device_owner_exited }
 import syscall.runtime.queue { queue_target_exited }
 import syscall.runtime.vf { vf_target_exited }
 import syscall.runtime.argv {
-    ARGV_BYTES_MAX, ARGV_COUNT_MAX, ENV_BYTES_MAX, ENV_COUNT_MAX, ArgvStatus, ArgvCapture,
-    ArgvStore, ArgsLayout, CMDLINE_BYTES, EnvStatus, EnvCapture, argv_capture, argv_captured,
-    argv_store_attach, args_layout, cmdline_pack, env_capture, env_reset
+    ArgsLayout, CMDLINE_BYTES, CaptureError, SpawnArgs, UserStrings, argv_capture, args_layout,
+    cmdline_pack, env_capture
 }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
@@ -183,82 +181,34 @@ fn space_free(slot: i32, pml4: u64)
         Some(id) => program_close(id)
         None => pass
 
-# True once the spawn captures have their buffers.
-var g_argv_store_attached: bool = false
+# The errno a capture's failure maps to.
+fn capture_errno(why: CaptureError) -> Errno
+    match why
+        NoMem => Errno.NoMem
+        TooMany => Errno.TooBig
+        TooBig => Errno.TooBig
+        Fault => Errno.Fault
+        Invalid => Errno.Inval
+        BadEntry => Errno.Inval
 
-# Attach the spawn captures' buffers on the first spawn that copies an argv
-# or an environment: one heap block, kept for the kernel's life, so ~90 KiB
-# of buffers is not in the kernel image. The offsets lead, so they are
-# 8-aligned. False, with nothing attached, when the heap is exhausted.
-fn argv_store_ready() -> bool
-    if g_argv_store_attached
-        return true
-    let argv_offsets_bytes: i64 = ARGV_COUNT_MAX as i64 * 8
-    let env_offsets_bytes: i64 = ENV_COUNT_MAX as i64 * 8
-    let total: i64 = argv_offsets_bytes + env_offsets_bytes + ARGV_BYTES_MAX + ENV_BYTES_MAX
-    let block: *u8 = kalloc(total as u64)
-    if block == null
-        return false
-    let env_offsets_at: *u8 = block + argv_offsets_bytes
-    let argv_bytes_at: *u8 = env_offsets_at + env_offsets_bytes
-    argv_store_attach(ArgvStore {
-        argv_offsets: span_from_ptr<i64>(block as *i64, ARGV_COUNT_MAX as i64),
-        env_offsets: span_from_ptr<i64>(env_offsets_at as *i64, ENV_COUNT_MAX as i64),
-        argv_bytes: span_from_ptr<u8>(argv_bytes_at, ARGV_BYTES_MAX),
-        env_bytes: span_from_ptr<u8>(argv_bytes_at + ARGV_BYTES_MAX, ENV_BYTES_MAX)
-    })
-    g_argv_store_attached = true
-    true
+# A capture's strings, or its errno with a line in the log naming `what`.
+fn captured(what: StrView, got: Result<UserStrings, CaptureError>) -> Result<UserStrings, Errno>
+    match got
+        Ok(strings) => Ok(strings)
+        Err(why) =>
+            klog("[spawn_args] ")
+            klog(what)
+            klog(" capture failed: ")
+            klog(why.reason())
+            klog("\n")
+            Err(capture_errno(why))
 
-# The errno argv_capture's status maps to.
-fn argv_status_errno(s: ArgvStatus) -> i64
-    match s
-        NoStore => Errno.NoMem as i64
-        TooMany => Errno.TooBig as i64
-        TooBig => Errno.TooBig as i64
-        Fault => Errno.Fault as i64
-        Invalid => Errno.Inval as i64
-        Ok => 0
-
-# Capture the caller's argv before spawn_process switches page tables: one
-# pass, validation fused with the copy. Returns the captured
-# byte count, or a negative errno.
-fn spawn_capture_argv(argv: **u8, argc: i32) -> i64
-    if not argv_store_ready()
-        return Errno.NoMem as i64
-    let cap: ArgvCapture = argv_capture(argv, argc, uptr_check_read)
-    if cap.status != ArgvStatus.Ok
-        klog("[spawn_args] argv capture failed: ")
-        klog(cap.status.reason())
-        klog("\n")
-        return argv_status_errno(cap.status)
-    return cap.bytes
-
-# The errno env_capture's status maps to. A bad entry is Inval: the child
-# is not started with a partial environment.
-fn env_status_errno(s: EnvStatus) -> i64
-    match s
-        NoStore => Errno.NoMem as i64
-        TooMany => Errno.TooBig as i64
-        TooBig => Errno.TooBig as i64
-        Fault => Errno.Fault as i64
-        Invalid => Errno.Inval as i64
-        BadEntry => Errno.Inval as i64
-        Ok => 0
-
-# Capture the caller's extra environment before spawn_process switches page
-# tables. Returns the captured byte count, or a negative errno. envc 0
-# leaves the child with ENVIRON only.
-fn spawn_capture_env(envp: **u8, envc: i32) -> i64
-    if not argv_store_ready()
-        return Errno.NoMem as i64
-    let cap: EnvCapture = env_capture(envp, envc, uptr_check_read)
-    if cap.status != EnvStatus.Ok
-        klog("[spawn_args] env capture failed: ")
-        klog(cap.status.reason())
-        klog("\n")
-        return env_status_errno(cap.status)
-    return cap.bytes
+# Copy the caller's argv and extra environment, while its address space is
+# the current one.
+fn spawn_args_from_user(argv: **u8, argc: i32, envp: **u8, envc: i32) -> Result<SpawnArgs, Errno>
+    let args: UserStrings = captured("argv", argv_capture(argv, argc, uptr_check_read))?
+    let env: UserStrings = captured("env", env_capture(envp, envc, uptr_check_read))?
+    Ok(SpawnArgs { argv: args, env: env })
 
 # Seed `caps` (a spawn's explicit handles) into child `child_pid`, in list
 # order, before the ambient capabilities it inherits. 0, or the errno with
@@ -372,18 +322,19 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
     (*child).pml4 = child_pml4
     slot as i64
 
-# Start `path` as a child of the running process, with argc/argv (argc 0:
-# an empty argv) and the environment (argv.ritz ENVIRON, plus the last
-# env_capture) in _start's RDI/RSI/RDX. The child is runnable when this returns: its pid,
-# or a negative errno with nothing changed. Its capabilities are as `kind`
-# says (spawn_child_begin). A process's spawn (any `kind` but Kernel) also
-# needs a NAMESPACE capability with READ whose root holds the program:
-# Errno.Perm without. Its job, SPAWN on which the caller checked (job_for_spawn), is
-# `job`; None is the running process's, for a kernel spawn.
+# Start `path` as a child of the running process, with `args` (its argv, and
+# its environment after argv.ritz ENVIRON) in _start's RDI/RSI/RDX. The child
+# is runnable when this returns: its pid, or a negative errno with nothing
+# changed. The caller may sleep in here, while the program is read from a
+# pool. The child's capabilities are as `kind` says (spawn_child_begin). A
+# process's spawn (any `kind` but Kernel) also needs a NAMESPACE capability
+# with READ whose root holds the program: Errno.Perm without. Its job, SPAWN
+# on which the caller checked (job_for_spawn), is `job`; None is the running
+# process's, for a kernel spawn.
 #
 # ISOLATION: each child gets its own page table (CR3); it cannot read or
 # write the parent's user memory.
-fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, kind: ChildCaps, home: i32, start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
+fn spawn_process(path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i32, start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
     let reads_fs: bool = cap_process_has(proc_current_pid() as u32, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
     if kind != ChildCaps.Kernel and not reads_fs
         return Errno.Perm as i64
@@ -401,17 +352,13 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, kind: ChildCaps
     let image: ExecImage = match kfs_exec_image(program)
         Ok(found) => found
         Err(e) =>
-            if argc > 0 and e == Errno.NoEnt
+            if args.argv.count() > 0 and e == Errno.NoEnt
                 klog("[spawn_args] File not found: ")
                 klog(program)
                 klog("\n")
             return e as i64
     let elf_data: *u8 = image.ptr
     let file_size: u64 = image.len
-
-    # The caller's argv was captured in the handler, before this point: use
-    # that copy and never re-read the user array.
-    let total_string_bytes: i64 = argv_bytes
 
     let parent: *Proc = proc_current()
     let parent_pid: u64 = parent.pid
@@ -428,7 +375,7 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, kind: ChildCaps
     # Its arguments, from the same capture its stack gets
     # (/sys/proc/<pid>/cmdline).
     var cmdline_buf: [CMDLINE_BYTES]u8
-    proc_set_cmdline(slot, cmdline_pack(argv_captured(argv_bytes), @cmdline_buf))
+    proc_set_cmdline(slot, cmdline_pack(args.argv.as_view(), @cmdline_buf))
 
     # Its read-only pages are every such process's (loader/shared.ritz).
     let bytes: [u8] = span_from_ptr<u8>(elf_data, file_size as i64)
@@ -462,13 +409,13 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, kind: ChildCaps
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
 
-    # argv and the environment (ENVIRON plus the last capture) at the stack's top
-    let args: ArgsLayout = args_layout(USER_STACK_TOP + PAGE_SIZE, argc, total_string_bytes)
+    let laid: ArgsLayout = args_layout(USER_STACK_TOP + PAGE_SIZE, args)
     vmm_switch_pml4(parent_pml4)
 
     # _start(argc, argv, envp) in RDI/RSI/RDX; the first switch to the slot
     # enters it.
-    sched_prepare_user(slot, load_result.entry_point, args.rsp, argc as u64, args.argv, args.envp)
+    sched_prepare_user(
+        slot, load_result.entry_point, laid.rsp, args.argv.count() as u64, laid.argv, laid.envp)
     # A held child (process_spawn_program_held) stays PROC_NEW, its rows the
     # BSP's, until process_start_on.
     if start
@@ -513,8 +460,8 @@ fn spawn_home(caller_waits: bool, kind: Placement) -> i32
 pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
-    env_reset()
-    errno_result(spawn_process(path, 0, 0, ChildCaps.Kernel, PROC_BSP_CPU, true, None, spawn_caps_empty(), None))
+    let args: SpawnArgs = SpawnArgs.none()
+    errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, true, None, spawn_caps_empty(), None))
 
 # process_spawn_program, homed on CPU `cpu` (SMP_USER.md §5): kernel-only
 # placement, the spawn on the BSP, which owns the process table. The child
@@ -524,8 +471,8 @@ pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
 pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
-    env_reset()
-    errno_result(spawn_process(path, 0, 0, ChildCaps.Kernel, cpu, true, None, spawn_caps_empty(), None))
+    let args: SpawnArgs = SpawnArgs.none()
+    errno_result(spawn_process(path, @args, ChildCaps.Kernel, cpu, true, None, spawn_caps_empty(), None))
 
 # process_spawn_program, held: the child is made, loaded and
 # left PROC_NEW, so it runs nowhere until process_start_on. A kernel spawn
@@ -537,8 +484,8 @@ pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
 pub fn process_spawn_program_held(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
-    env_reset()
-    errno_result(spawn_process(path, 0, 0, ChildCaps.Kernel, PROC_BSP_CPU, false, None, spawn_caps_empty(), None))
+    let args: SpawnArgs = SpawnArgs.none()
+    errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, false, None, spawn_caps_empty(), None))
 
 # Drop held child `pid`, which never ran: everything its spawn made is given
 # back. Errno.Srch when `pid` is no held child.
@@ -678,13 +625,12 @@ fn wait_for_child(pid: u64, code: *i64) -> i32
 # spawn, blocking: start the child and sleep until it exits. Its pid, for
 # sys_wait to collect the status; a negative exit code fails the spawn with
 # -1 instead, and the child is reaped here since no wait will come.
-fn spawn_and_block(path: StrView, argc: i32, argv_bytes: i64) -> i64
+fn spawn_and_block(path: StrView, args: @SpawnArgs) -> i64
     let job: u64 = match job_for_spawn(0)
         Ok(j) => j
         Err(e) => return e as i64
-    env_reset()
     let pid: i64 = spawn_process(
-        path, argc, argv_bytes, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true,
+        path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true,
         Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))
     if pid <= 0
         return pid
@@ -697,13 +643,14 @@ fn spawn_and_block(path: StrView, argc: i32, argv_bytes: i64) -> i64
 
 # sys_spawn: run a binary from the filesystem and wait for it to exit.
 fn sys_spawn_impl(path: StrView) -> i64
-    return spawn_and_block(path, 0, 0)
+    let args: SpawnArgs = SpawnArgs.none()
+    spawn_and_block(path, @args)
 
 # sys_spawn_args: run a binary with arguments and wait for it to exit. The
 # child's _start passes (argc, argv) to main; a `pub fn main(args:
 # Span<StrView>)` gets them as views through the entry adapter.
-fn sys_spawn_args_impl(path: StrView, argc: i32, argv_bytes: i64) -> i64
-    return spawn_and_block(path, argc, argv_bytes)
+fn sys_spawn_args_impl(path: StrView, args: @SpawnArgs) -> i64
+    spawn_and_block(path, args)
 
 # sys_exit: the running process exits. Its fds are flushed and closed, its
 # address space freed, and it becomes a zombie for its parent's wait (a
@@ -956,13 +903,10 @@ pub fn sys_spawn_args_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Fault as i64
     # SECURITY: capture argv exactly once, validating each page as it is
     # copied. The impl and the child use only the copy.
-    let argc: i32 = rdx as i32
-    var argv_bytes: i64 = 0
-    if argc > 0
-        argv_bytes = spawn_capture_argv(rsi as **u8, argc)
-        if argv_bytes < 0
-            return argv_bytes
-    return sys_spawn_args_impl(strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes)
+    let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, null, 0)
+        Ok(copied) => copied
+        Err(e) => return e as i64
+    sys_spawn_args_impl(strview_from_ptr(rdi as *u8, path_result), @args)
 
 # spawn_bg(path, argv, argc): like spawn_args, but the caller doesn't wait:
 # the child's pid comes back at once, both run, and wait(pid)
@@ -987,23 +931,11 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
     let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
     if path_result < 0
         return Errno.Fault as i64
-    let argc: i32 = rdx as i32
-    if argc < 0
-        return Errno.Inval as i64
-    # Capture argv exactly once; spawn_process uses the copy.
-    var argv_bytes: i64 = 0
-    if argc > 0
-        argv_bytes = spawn_capture_argv(rsi as **u8, argc)
-        if argv_bytes < 0
-            return argv_bytes
-    # The previous spawn's extras must not reach this child.
-    env_reset()
-    if envc != 0
-        let env_bytes: i64 = spawn_capture_env(envp, envc)
-        if env_bytes < 0
-            return env_bytes
+    let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, envp, envc)
+        Ok(copied) => copied
+        Err(e) => return e as i64
     return spawn_process(
-        strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, kind,
+        strview_from_ptr(rdi as *u8, path_result), @args, kind,
         spawn_home(false, placement), start, stdio, caps, Some(job))
 
 # The capabilities a spawn_io record's `flags` give the child: Exact for

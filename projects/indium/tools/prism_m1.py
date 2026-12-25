@@ -527,15 +527,29 @@ def _rgb_at(rgb: bytes, width: int, x: int, y: int) -> Rgb:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
 
-# prismd's readiness announcement, as init reads it. One line, naming both
-# the server and the state; init's own chatter ("starting prismd") is not.
+_READY = re.compile(r"^.*prismd: ready\b.*$", re.MULTILINE)
+
+
 def parse_ready(text: str) -> str | None:
-    """The ready line in a serial transcript, or None."""
-    for line in text.splitlines():
-        low = line.lower()
-        if "prismd" in low and "ready" in low and "not ready" not in low and "starting" not in low:
-            return line
-    return None
+    """prismd's own ready line in a serial transcript, or None. init's lines
+    about it ("prismd exited 1 before it was ready") are not it."""
+    found = _READY.search(text)
+    return found.group(0) if found else None
+
+
+# init's last word on a split session that ended (init_split.ritz): no
+# greeter or prism-wm comes after it.
+SESSION_FAILED = "[init_prism] the split session failed"
+
+
+def session_failure(text: str) -> str | None:
+    """What a serial transcript says of a split session init gave up on: its
+    `prismd:` and `[init_prism]` lines up to that. None while it lives."""
+    before, failed, _ = text.partition(SESSION_FAILED)
+    if not failed:
+        return None
+    told = [line.strip() for line in before.splitlines() if line.startswith(("prismd:", "[init_prism]"))]
+    return "; ".join(told + [SESSION_FAILED])
 
 
 # prismd's ready line names its own pid: `prismd: ready, seat seat0, pid N`.
@@ -1944,19 +1958,25 @@ def _blank_rgb(width: int, height: int, colour: tuple[int, int, int]) -> bytearr
 
 def selftest() -> int:
     ready_cases = [
-        ("[prismd] ready\n", True),
-        ("prismd: ready, seat default\n", True),
-        ("log\nprismd ready after 3 frames\nmore\n", True),
+        ("log\nprismd: ready, seat seat0, pid 7\nmore\n", True),
         ("[init_prism] starting prismd...\n", False),
         ("[init_prism] starting prismd\n[init_prism] starting Indium...\n", False),
         ("[prismd] not ready\n", False),
         ("nothing here\n", False),
+        ("[init_prism] prismd exited 1 before it was ready\n", False),
     ]
     for text, want in ready_cases:
         got = parse_ready(text) is not None
         if got != want:
             print(f"FAIL: selftest ready {text!r}: got {got}, want {want}")
             return EXIT_FAIL
+
+    ended = ("prismd: usage: prismd [--broker]\n[resolvd] serving\n"
+             "[init_prism] the split session failed; running the v1 session\nprism: login up, pid 9\n")
+    told = "prismd: usage: prismd [--broker]; [init_prism] the split session failed"
+    if session_failure(ended) != told or session_failure("prismd: ready, seat seat0, pid 7\n") is not None:
+        print(f"FAIL: selftest session failure {session_failure(ended)!r}")
+        return EXIT_FAIL
 
     pid_cases = [
         ("prismd: ready, seat seat0, pid 7\nprismd: client connected (pid 9)\n", "7"),
@@ -2816,6 +2836,10 @@ class Watch:
         while time.monotonic() < self.deadline:
             if self.qemu.poll() is not None:
                 print(f"FAIL: QEMU exited ({self.qemu.returncode}) while waiting for {what}")
+                return None
+            failure = session_failure(_serial(self.serial_path))
+            if failure is not None:
+                print(f"FAIL: the split session ended while waiting for {what}: {failure}")
                 return None
             value = check(qmp)
             if value is not None and value is not False:

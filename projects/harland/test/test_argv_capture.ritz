@@ -1,143 +1,126 @@
 # Harland argv capture tests
 #
-# spawn_args validated every argv[i] in the handler (a scan of each string)
-# and then re-read the array and strings in the impl to copy them. A string
-# that changed between the two passes could make the bounded scan pass while
-# the unbounded copy ran past the buffer, and what the child received was
-# never what was validated.
-#
-# argv_capture reads the caller's argv exactly once: it validates a page and
-# then copies the bytes it just read, into one bounded kernel buffer. These
-# tests run it against ordinary memory (the checker is injectable) and prove
-# a mutation after a check is what gets copied, never a stale snapshot.
+# argv_capture and env_capture read the caller's strings exactly once: they
+# validate a page, then copy the bytes they read, into strings the spawn
+# owns. These tests run them against ordinary memory (the checker is
+# injectable) and prove that a mutation after a check is what gets copied,
+# never a stale snapshot, and that two spawns' strings never mix.
 
 import syscall.runtime.argv {
-    ArgvStatus, ArgvCapture, ArgsLayout, EnvStatus, EnvError, EnvCapture, ARGV_BYTES_MAX,
-    ARGV_COUNT_MAX, ArgvStore, CMDLINE_BYTES, ENV_BYTES_MAX, ENV_COUNT_MAX, ENVIRON, argv_capture,
-    argv_captured, argv_store_attach, args_layout, argv_buf, argv_offsets, argv_count, cmdline_pack,
-    env_capture, env_count, env_reset, check_env_entry
+    ARGV_BYTES_MAX, ARGV_COUNT_MAX, ArgsLayout, CMDLINE_BYTES, CaptureError, ENV_COUNT_MAX,
+    SpawnArgs, UserStrings, argv_capture, args_layout, cmdline_pack, env_capture, is_env_entry
 }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.span { span_empty }
-
-# The captures' buffers: the kernel attaches heap memory, a test these.
-var g_argv_bytes: [ARGV_BYTES_MAX]u8
-var g_argv_offsets: [ARGV_COUNT_MAX]i64
-var g_env_bytes: [ENV_BYTES_MAX]u8
-var g_env_offsets: [ENV_COUNT_MAX]i64
-
-fn attach_store()
-    argv_store_attach(ArgvStore {
-        argv_bytes: @g_argv_bytes,
-        argv_offsets: @g_argv_offsets,
-        env_bytes: @g_env_bytes,
-        env_offsets: @g_env_offsets
-    })
 
 fn ok_check(ptr: *u8, len: u64) -> i64
-    return 0
-
-var g_fault: bool = false
+    0
 
 fn fault_check(ptr: *u8, len: u64) -> i64
-    if g_fault
-        return -14 as i64
-    return 0
+    -14
 
 # Mutates the first source byte the first time it is asked about it, then
 # behaves. If the copy is the same pass as the check, the mutated byte is
-# what lands in the buffer.
-var g_mutate_at: *u8 = 0 as *u8
+# what is copied.
+var g_mutate_at: *u8 = null
 var g_mutated: bool = false
 
 fn mutate_check(ptr: *u8, len: u64) -> i64
-    if not g_mutated and ptr as u64 == g_mutate_at as u64
-        *ptr = 0x51  # 'Q'
+    if not g_mutated and ptr == g_mutate_at
+        *ptr = 'Q'
         g_mutated = true
-    return 0
+    0
+
+# `text` and the NUL that ends it in `buf`, as a user's argv string is laid
+# out: the address a capture reads it from.
+[[test_helper]]
+fn user_string(text: StrView, buf: @&[16]u8) -> *u8
+    assert text.len < 16, "fits with its NUL"
+    for i in 0..text.len
+        buf[i] = text.get(i)
+    buf[text.len] = 0
+    @buf[0]
+
+# The strings of a capture that must succeed.
+[[test_helper]]
+fn kept(got: Result<UserStrings, CaptureError>) -> UserStrings
+    match got
+        Ok(strings) => strings
+        Err(_) =>
+            assert false, "the capture is kept"
+            UserStrings.new()
+
+# Why a capture failed; None when it did not.
+fn refusal(got: Result<UserStrings, CaptureError>) -> Option<CaptureError>
+    match got
+        Ok(_) => None
+        Err(why) => Some(why)
+
+[[test_helper]]
+fn expect_refused(got: Result<UserStrings, CaptureError>, want: CaptureError)
+    match refusal(got)
+        Some(why) =>
+            assert why == want, "refused for the reason named"
+        None =>
+            assert false, "the capture is refused"
+
+# What a spawn of `prog arg` with the extra environment `entry` captures.
+[[test_helper]]
+fn spawn_of(prog: StrView, arg: StrView, entry: StrView) -> SpawnArgs
+    var a: [16]u8
+    var b: [16]u8
+    var e: [16]u8
+    let argv: []*u8 = [user_string(prog, @&a), user_string(arg, @&b)]
+    let env: []*u8 = [user_string(entry, @&e)]
+    SpawnArgs {
+        argv: kept(argv_capture(@argv[0], 2, ok_check)),
+        env: kept(env_capture(@env[0], 1, ok_check))
+    }
 
 [[test]]
-fn test_capture_two_args() -> i32
-    attach_store()
-    var a0: [8]u8
-    var a1: [8]u8
-    a0[0] = 0x61  # 'a'
-    a0[1] = 0x6C  # 'l'
-    a0[2] = 0x70  # 'p'
-    a0[3] = 0x68  # 'h'
-    a0[4] = 0x61  # 'a'
-    a0[5] = 0
-    a1[0] = 0x62  # 'b'
-    a1[1] = 0x65  # 'e'
-    a1[2] = 0x74  # 't'
-    a1[3] = 0x61  # 'a'
-    a1[4] = 0
-    var arr: [2]*u8
-    arr[0] = @a0 as *u8
-    arr[1] = @a1 as *u8
-
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 2, ok_check)
-    if cap.status != ArgvStatus.Ok
-        return 1
-    if cap.bytes != 11
-        return 2
-    if argv_count != 2
-        return 3
-    if argv_offsets[0] != 0
-        return 4
-    if argv_offsets[1] != 6
-        return 5
-    if argv_buf[0] != 0x61
-        return 6
-    if argv_buf[5] != 0
-        return 7
-    if argv_buf[6] != 0x62
-        return 8
-    if argv_buf[10] != 0
-        return 9
-    return 0
+fn test_capture_keeps_each_string() -> i32
+    let args: SpawnArgs = spawn_of("alpha", "beta", "KEY=VALUE")
+    assert args.argv.count() == 2, "two arguments"
+    assert args.argv.at(0).eq("alpha"), "the first"
+    assert args.argv.at(1).eq("beta"), "the second"
+    assert args.argv.as_view().eq("alpha\0beta\0"), "each with its NUL"
+    assert args.env.count() == 1, "one entry"
+    assert args.env.at(0).eq("KEY=VALUE"), "the entry"
+    0
 
 [[test]]
-fn test_capture_zero_args() -> i32
-    attach_store()
-    let cap: ArgvCapture = argv_capture(0 as **u8, 0, ok_check)
-    if cap.status != ArgvStatus.Ok
-        return 1
-    if cap.bytes != 0
-        return 2
-    if argv_count != 0
-        return 3
-    return 0
+fn test_capture_keeps_an_empty_string() -> i32
+    let args: SpawnArgs = spawn_of("prog", "", "KEY=")
+    assert args.argv.count() == 2, "the empty argument counts"
+    assert args.argv.at(1).eq(""), "and is empty"
+    assert args.env.at(0).eq("KEY="), "an empty value"
+    0
 
 [[test]]
-fn test_too_many_args_rejected() -> i32
-    attach_store()
-    let cap: ArgvCapture = argv_capture(0 as **u8, ARGV_COUNT_MAX + 1, ok_check)
-    if cap.status != ArgvStatus.TooMany
-        return 1
-    return 0
+fn test_capture_of_nothing_is_empty() -> i32
+    let argv: UserStrings = kept(argv_capture(null, 0, ok_check))
+    assert argv.count() == 0, "no strings"
+    assert argv.as_view().is_empty(), "no bytes"
+    0
 
 [[test]]
-fn test_negative_argc_rejected() -> i32
-    attach_store()
-    let cap: ArgvCapture = argv_capture(0 as **u8, -1, ok_check)
-    if cap.status != ArgvStatus.Invalid
-        return 1
-    return 0
+fn test_a_count_out_of_range_is_refused() -> i32
+    expect_refused(argv_capture(null, ARGV_COUNT_MAX + 1, ok_check), CaptureError.TooMany)
+    expect_refused(env_capture(null, ENV_COUNT_MAX + 1, ok_check), CaptureError.TooMany)
+    expect_refused(argv_capture(null, -1, ok_check), CaptureError.Invalid)
+    expect_refused(env_capture(null, -1, ok_check), CaptureError.Invalid)
+    0
 
 [[test]]
 fn test_exactly_count_max_args_captured() -> i32
-    attach_store()
-    var one: [2]u8
-    one[0] = 0x61
-    one[1] = 0
+    var one: [16]u8
     var arr: [ARGV_COUNT_MAX]*u8
     for i in 0..ARGV_COUNT_MAX
-        arr[i] = @one as *u8
-    let cap: ArgvCapture = argv_capture(@arr as **u8, ARGV_COUNT_MAX, ok_check)
-    assert cap.status == ArgvStatus.Ok, "ARGV_COUNT_MAX args fit"
-    assert argv_count == ARGV_COUNT_MAX
-    assert cap.bytes == (ARGV_COUNT_MAX as i64) * 2
+        arr[i] = user_string("a", @&one)
+    let argv: UserStrings = kept(argv_capture(@arr[0], ARGV_COUNT_MAX, ok_check))
+    assert argv.count() == ARGV_COUNT_MAX as i64, "every one"
+    assert argv.at(ARGV_COUNT_MAX as i64 - 1).eq("a"), "the last"
     0
 
 # Room for one string one byte past ARGV_BYTES_MAX, and its NUL.
@@ -153,98 +136,53 @@ fn long_arg(len: i64) -> *u8
 
 [[test]]
 fn test_exactly_byte_budget_captured() -> i32
-    attach_store()
-    var arr: [1]*u8
-    arr[0] = long_arg(ARGV_BYTES_MAX - 1)
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, ok_check)
-    assert cap.status == ArgvStatus.Ok, "ARGV_BYTES_MAX with its NUL fits"
-    assert cap.bytes == ARGV_BYTES_MAX
+    let arr: []*u8 = [long_arg(ARGV_BYTES_MAX - 1)]
+    let argv: UserStrings = kept(argv_capture(@arr[0], 1, ok_check))
+    assert argv.as_view().len == ARGV_BYTES_MAX, "ARGV_BYTES_MAX with its NUL fits"
     0
 
-# One byte past the budget, or no terminator inside it, is rejected rather
-# than copied past the buffer.
+# One byte past the budget is refused rather than copied.
 [[test]]
 fn test_one_byte_past_budget_rejected() -> i32
-    attach_store()
-    var arr: [1]*u8
-    arr[0] = long_arg(ARGV_BYTES_MAX)
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, ok_check)
-    assert cap.status == ArgvStatus.TooBig, "the NUL lands past the budget"
+    let arr: []*u8 = [long_arg(ARGV_BYTES_MAX)]
+    expect_refused(argv_capture(@arr[0], 1, ok_check), CaptureError.TooBig)
     0
 
 [[test]]
-fn test_status_reason_names_the_limit() -> i32
-    attach_store()
-    assert ArgvStatus.TooMany.reason().eq("more than ARGV_COUNT_MAX (1024) strings"), "TooMany"
-    assert ArgvStatus.TooBig.reason().eq("more than ARGV_BYTES_MAX (64 KiB) of strings"), "TooBig"
-    assert ArgvStatus.Fault.reason().eq("unreadable argv"), "Fault"
-    assert ArgvStatus.Invalid.reason().eq("negative argc"), "Invalid"
-    assert ArgvStatus.Ok.reason().eq("captured"), "Ok"
-    0
-
-# The dev box's link of ritz1 (rz build on the guest): 138 arguments, 7606
-# bytes with their NULs. Each object path here is 54 bytes, as the guest's
-# `/src/rz/projects/ritz/ritz1/build/debug/<module>.o` paths average.
-[[test]]
-fn test_ritz1_link_argv_captured() -> i32
-    attach_store()
-    var path: [56]u8
-    for i in 0..54
-        path[i] = 0x6F    # 'o'
-    path[54] = 0
-    var arr: [138]*u8
-    for i in 0..138
-        arr[i] = @path as *u8
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 138, ok_check)
-    assert cap.status == ArgvStatus.Ok, "a ritz1 link's argv fits"
-    assert cap.bytes == 138 * 55
+fn test_error_reason_names_the_limit() -> i32
+    assert CaptureError.NoMem.reason().eq("out of memory"), "NoMem"
+    assert CaptureError.Invalid.reason().eq("negative count"), "Invalid"
+    assert CaptureError.TooMany.reason().eq("too many strings (argv 1024, environment 64)"), "TooMany"
+    assert CaptureError.Fault.reason().eq("unreadable strings"), "Fault"
+    assert CaptureError.TooBig.reason().eq("too many bytes (argv 64 KiB, environment 16 KiB)"), "TooBig"
+    assert CaptureError.BadEntry.reason().eq("an entry is not NAME=VALUE"), "BadEntry"
     0
 
 [[test]]
-fn test_bad_pointer_rejected() -> i32
-    attach_store()
-    var arr: [1]*u8
-    var a0: [2]u8
-    a0[0] = 0x61
-    a0[1] = 0
-    arr[0] = @a0 as *u8
-    g_fault = true
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, fault_check)
-    g_fault = false
-    if cap.status != ArgvStatus.Fault
-        return 1
-    return 0
+fn test_an_unreadable_array_is_a_fault() -> i32
+    var a: [16]u8
+    let arr: []*u8 = [user_string("a", @&a)]
+    expect_refused(argv_capture(@arr[0], 1, fault_check), CaptureError.Fault)
+    0
 
 # The check mutates the string it is checking. The copy must contain the
 # mutated byte: bytes are read once, in the same pass, not validated then
 # fetched again.
 [[test]]
 fn test_mutation_after_validation_is_what_is_copied() -> i32
-    attach_store()
-    var a0: [8]u8
-    a0[0] = 0x61  # 'a'
-    a0[1] = 0x62  # 'b'
-    a0[2] = 0
-    var arr: [1]*u8
-    arr[0] = @a0 as *u8
-    g_mutate_at = @a0 as *u8
+    var a: [16]u8
+    let arr: []*u8 = [user_string("ab", @&a)]
+    g_mutate_at = arr[0]
     g_mutated = false
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, mutate_check)
-    if cap.status != ArgvStatus.Ok
-        return 1
-    if cap.bytes != 3
-        return 2
-    if argv_buf[0] != 0x51  # 'Q': the mutated byte was copied
-        return 3
-    if argv_buf[1] != 0x62
-        return 4
-    return 0
+    let argv: UserStrings = kept(argv_capture(@arr[0], 1, mutate_check))
+    assert argv.at(0).eq("Qb"), "the mutated byte was copied"
+    0
 
 # ============================================================================
 # The child's stack: argv and the environment
 # ============================================================================
 #
-# args_layout writes the last capture's strings, ENVIRON's, and the two
+# args_layout writes a spawn's strings, ENVIRON's, and the two
 # NULL-terminated pointer arrays below `top`. Here `top` is the end of an
 # ordinary buffer, so the pointers it writes can be followed.
 
@@ -270,16 +208,8 @@ fn in_stack(addr: u64) -> bool
 
 [[test]]
 fn test_layout_passes_argv_and_the_environment() -> i32
-    attach_store()
-    # argv_capture reads spawn_args' argv: the kernel's C ABI, an array of
-    # NUL-terminated strings, which is what these literals are.
-    env_reset()
-    var arr: [2]*u8
-    arr[0] = c"prog"
-    arr[1] = c"arg one"
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 2, ok_check)
-    assert cap.status == ArgvStatus.Ok
-    let l: ArgsLayout = args_layout(stack_top(), 2, cap.bytes)
+    let args: SpawnArgs = spawn_of("prog", "arg one", "KEY=VALUE")
+    let l: ArgsLayout = args_layout(stack_top(), @args)
     assert l.rsp % 16 == 0
     assert in_stack(l.rsp) and in_stack(l.argv) and in_stack(l.envp)
     assert l.rsp <= l.argv and l.rsp <= l.envp
@@ -287,19 +217,16 @@ fn test_layout_passes_argv_and_the_environment() -> i32
     assert vec_entry_is(l.argv, 1, "arg one")
     assert vec_is_null(l.argv, 2)
     assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
-    assert vec_is_null(l.envp, 1)
+    assert vec_entry_is(l.envp, 1, "KEY=VALUE")
+    assert vec_is_null(l.envp, 2)
     0
 
 # A spawn without arguments still gets the environment, and an empty argv
 # rather than none.
 [[test]]
-fn test_layout_without_argv_still_has_the_environment() -> i32
-    attach_store()
-    env_reset()
-    var none: [1]*u8
-    let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
-    assert cap.status == ArgvStatus.Ok
-    let l: ArgsLayout = args_layout(stack_top(), 0, cap.bytes)
+fn test_layout_of_no_arguments_is_exactly_tmpdir() -> i32
+    let args: SpawnArgs = SpawnArgs.none()
+    let l: ArgsLayout = args_layout(stack_top(), @args)
     assert l.rsp % 16 == 0
     assert in_stack(l.argv) and in_stack(l.envp)
     assert vec_is_null(l.argv, 0)
@@ -307,8 +234,31 @@ fn test_layout_without_argv_still_has_the_environment() -> i32
     assert vec_is_null(l.envp, 1)
     0
 
-# =====================================================================    0
+[[test]]
+fn test_layout_writes_the_kernel_entry_once() -> i32
+    let args: SpawnArgs = spawn_of("prog", "x", "TMPDIR=/tmp")
+    let l: ArgsLayout = args_layout(stack_top(), @args)
+    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
+    assert vec_is_null(l.envp, 1)
+    0
 
+# Spawn A captures and sleeps in its program's read; spawn B captures and is
+# laid out meanwhile. A's child still gets A's strings.
+[[test]]
+fn test_overlapping_spawns_keep_their_own_strings() -> i32
+    let a: SpawnArgs = spawn_of("prismd", "--broker", "KEY=A")
+    let b: SpawnArgs = spawn_of("resolvd", "--serve", "KEY=B")
+    let none: SpawnArgs = SpawnArgs.none()
+    let l: ArgsLayout = args_layout(stack_top(), @a)
+    assert vec_entry_is(l.argv, 0, "prismd"), "A's program"
+    assert vec_entry_is(l.argv, 1, "--broker"), "A's argument"
+    assert vec_entry_is(l.envp, 1, "KEY=A"), "A's environment"
+    assert a.argv.as_view().eq("prismd\0--broker\0"), "A's command line"
+    assert b.argv.at(0).eq("resolvd"), "B's own"
+    assert none.env.count() == 0, "a spawn with none gets neither's"
+    0
+
+# ============================================================================
 # The cmdline a process keeps (/sys/proc/<pid>/cmdline)
 # ============================================================================
 
@@ -316,7 +266,6 @@ fn test_layout_without_argv_still_has_the_environment() -> i32
 # than following it.
 [[test]]
 fn test_cmdline_pack_separates_arguments_with_nul() -> i32
-    attach_store()
     var out: [CMDLINE_BYTES]u8
     let packed: StrView = cmdline_pack("sleep\05\0", @out)
     assert packed.eq("sleep\05"), "sleep, NUL, 5"
@@ -325,40 +274,21 @@ fn test_cmdline_pack_separates_arguments_with_nul() -> i32
 # A spawn with no arguments (init, a kernel-spawned service) keeps nothing.
 [[test]]
 fn test_cmdline_pack_of_no_arguments_is_empty() -> i32
-    attach_store()
     var out: [CMDLINE_BYTES]u8
     assert cmdline_pack("", @out).len == 0, "empty"
     0
 
-# `text` and the NUL that ends it in `buf`, as a user's argv string is laid
-# out: the address argv_capture reads it from.
-[[test_helper]]
-fn user_string(text: StrView, buf: @&[16]u8) -> *u8
-    assert text.len < 16, "fits with its NUL"
-    for i in 0..text.len
-        buf[i] = text.get(i)
-    buf[text.len] = 0
-    @buf[0]
-
-# The capture argv_capture made is what a spawn packs.
+# What a capture holds is what a spawn packs.
 [[test]]
 fn test_cmdline_pack_of_a_capture() -> i32
-    attach_store()
-    var prog: [16]u8
-    var arg: [16]u8
-    var arr: [2]*u8
-    arr[0] = user_string("sleep", @&prog)
-    arr[1] = user_string("5", @&arg)
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 2, ok_check)
-    assert cap.status == ArgvStatus.Ok
+    let args: SpawnArgs = spawn_of("sleep", "5", "KEY=VALUE")
     var out: [CMDLINE_BYTES]u8
-    assert cmdline_pack(argv_captured(cap.bytes), @out).eq("sleep\05"), "captured sleep 5"
+    assert cmdline_pack(args.argv.as_view(), @out).eq("sleep\05"), "captured sleep 5"
     0
 
 # Exactly CMDLINE_BYTES fits whole, with no marker.
 [[test]]
 fn test_cmdline_pack_keeps_a_full_buffer_whole() -> i32
-    attach_store()
     var src: [CMDLINE_BYTES + 1]u8
     var i: i64 = 0
     while i < CMDLINE_BYTES
@@ -374,7 +304,6 @@ fn test_cmdline_pack_keeps_a_full_buffer_whole() -> i32
 # One byte over: cut to CMDLINE_BYTES, ending in the "..." marker.
 [[test]]
 fn test_cmdline_pack_marks_a_truncated_line() -> i32
-    attach_store()
     var src: [CMDLINE_BYTES + 2]u8
     var i: i64 = 0
     while i < CMDLINE_BYTES + 1
@@ -388,73 +317,18 @@ fn test_cmdline_pack_marks_a_truncated_line() -> i32
     assert packed.get(CMDLINE_BYTES - 4) == 'a', "the kept bytes are the first"
     0
 
-# A supplied NAME=VALUE is readable beside TMPDIR=/tmp. The child walks the
-# envp vector the way span_args does: each entry is the bytes, then a NUL.
+# One entry with no name or no '=' refuses the whole environment.
 [[test]]
-fn test_layout_with_an_extra_entry_keeps_tmpdir() -> i32
-    attach_store()
-    env_reset()
-    var prog: [16]u8
-    var arr: [1]*u8
-    arr[0] = user_string("probe", @&prog)
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, ok_check)
-    assert cap.status == ArgvStatus.Ok
-    var entry: [16]u8
-    var env: [1]*u8
-    env[0] = user_string("KEY=VALUE", @&entry)
-    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
-    assert got.status == EnvStatus.Ok
-    let l: ArgsLayout = args_layout(stack_top(), 1, cap.bytes)
-    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
-    assert vec_entry_is(l.envp, 1, "KEY=VALUE")
-    assert vec_is_null(l.envp, 2)
-    assert vec_entry_is(l.argv, 0, "probe")
-    0
-
-# No extra entries leaves exactly TMPDIR=/tmp, including after a capture
-# that was reset.
-[[test]]
-fn test_layout_without_extra_entries_is_exactly_tmpdir() -> i32
-    attach_store()
-    var entry: [16]u8
-    var env: [1]*u8
-    env[0] = user_string("KEY=VALUE", @&entry)
-    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
-    assert got.status == EnvStatus.Ok
-    env_reset()
-    var none: [1]*u8
-    let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
-    assert cap.status == ArgvStatus.Ok
-    let l: ArgsLayout = args_layout(stack_top(), 0, cap.bytes)
-    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
-    assert vec_is_null(l.envp, 1)
-    0
-
-# An entry with no '=' is refused, and the layout does not keep it.
-[[test]]
-fn test_a_bad_entry_is_refused_and_not_kept() -> i32
-    attach_store()
-    match check_env_entry("KEY=VALUE")
-        Ok(_) => pass
-        Err(_) => return 1
-    match check_env_entry("novalue")
-        Ok(_) => return 2
-        Err(e) =>
-            match e
-                EnvError.BadEntry => pass
-    match check_env_entry("=missing")
-        Ok(_) => return 3
-        Err(_) => pass
-    var entry: [16]u8
-    var env: [1]*u8
-    env[0] = user_string("novalue", @&entry)
-    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
-    assert got.status == EnvStatus.BadEntry
-    var none: [1]*u8
-    let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
-    let l: ArgsLayout = args_layout(stack_top(), 0, cap.bytes)
-    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
-    assert vec_is_null(l.envp, 1)
+fn test_a_bad_entry_is_refused() -> i32
+    assert is_env_entry("KEY=VALUE"), "a name and a value"
+    assert is_env_entry("KEY="), "an empty value"
+    assert not is_env_entry("novalue"), "no ="
+    assert not is_env_entry("=missing"), "no name"
+    assert not is_env_entry(""), "nothing"
+    var good: [16]u8
+    var bad: [16]u8
+    let env: []*u8 = [user_string("KEY=VALUE", @&good), user_string("novalue", @&bad)]
+    expect_refused(env_capture(@env[0], 2, ok_check), CaptureError.BadEntry)
     0
 
 # Two pages of ordinary memory. The entry is placed so it begins on the
@@ -490,81 +364,29 @@ fn crossing_boundary() -> u64
         boundary = boundary + PAGE_BYTES
     boundary
 
-# An entry that starts on a readable page and continues onto a page the
-# checker rejects is a fault, and nothing is kept. The load must not run
-# ahead of the check: the first check covers only the tail of the first page.
-[[test]]
-fn test_an_entry_crossing_onto_an_unmapped_page_is_a_fault() -> i32
-    attach_store()
-    env_reset()
+# "K=V" across that boundary.
+[[test_helper]]
+fn crossing_string() -> *u8
     let base: u64 = @g_cross[0] as u64
-    let boundary: u64 = crossing_boundary()
-    let start: u64 = boundary - 2
+    let start: u64 = crossing_boundary() - 2
     assert start >= base, "the entry starts in the buffer"
     assert start + 4 <= base + (CROSS_BYTES as u64), "the entry ends in the buffer"
-    let off: i64 = (start - base) as i64
-    g_cross[off] = 'K'
-    g_cross[off + 1] = '='
-    g_cross[off + 2] = 'V'
-    g_cross[off + 3] = 0
-    g_second_page = boundary
+    let text: StrView = "K=V\0"
+    for i in 0..text.len
+        g_cross[(start - base) as i64 + i] = text.get(i)
+    g_second_page = crossing_boundary()
     g_second_checked = false
-    var env: [1]*u8
-    env[0] = start as *u8
-    let got: EnvCapture = env_capture(@env as **u8, 1, reject_second_page)
-    assert got.status == EnvStatus.Fault, "the unmapped page is a fault"
-    assert g_second_checked, "the page after the first was checked"
-    assert env_count == 0, "a fault keeps nothing"
-    0
+    start as *u8
 
-# The same crossing in argv: the string's second page is rejected before
-# a byte of it is loaded.
+# A string that starts on a readable page and continues onto a page the
+# checker rejects is a fault. The load must not run ahead of the check: the
+# first check covers only the tail of the first page.
 [[test]]
-fn test_an_argv_string_crossing_onto_an_unmapped_page_is_a_fault() -> i32
-    attach_store()
-    let base: u64 = @g_cross[0] as u64
-    let boundary: u64 = crossing_boundary()
-    let start: u64 = boundary - 2
-    let off: i64 = (start - base) as i64
-    g_cross[off] = 'K'
-    g_cross[off + 1] = '='
-    g_cross[off + 2] = 'V'
-    g_cross[off + 3] = 0
-    g_second_page = boundary
+fn test_a_string_crossing_onto_an_unmapped_page_is_a_fault() -> i32
+    let strings: []*u8 = [crossing_string()]
+    expect_refused(env_capture(@strings[0], 1, reject_second_page), CaptureError.Fault)
+    assert g_second_checked, "the environment's second page was checked"
     g_second_checked = false
-    var arr: [1]*u8
-    arr[0] = start as *u8
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, reject_second_page)
-    assert cap.status == ArgvStatus.Fault, "the unmapped page is a fault"
-    assert g_second_checked, "the page after the first was checked"
-    assert argv_count == 0, "a fault keeps nothing"
-    0
-
-# Without a store, both captures refuse rather than write through an empty
-# buffer, and the kernel reports the spawn as out of memory.
-[[test]]
-fn test_capture_without_store_is_no_store() -> i32
-    argv_store_attach(ArgvStore {
-        argv_bytes: span_empty<u8>(),
-        argv_offsets: span_empty<i64>(),
-        env_bytes: span_empty<u8>(),
-        env_offsets: span_empty<i64>()
-    })
-    var a0: [2]u8
-    a0[0] = 0x61
-    a0[1] = 0
-    var arr: [1]*u8
-    arr[0] = @a0 as *u8
-    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, ok_check)
-    assert cap.status == ArgvStatus.NoStore, "argv capture without a store"
-    var e0: [4]u8
-    e0[0] = 0x41  # 'A'
-    e0[1] = 0x3D  # '='
-    e0[2] = 0x31  # '1'
-    e0[3] = 0
-    var env: [1]*u8
-    env[0] = @e0 as *u8
-    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
-    assert got.status == EnvStatus.NoStore, "env capture without a store"
-    attach_store()
+    expect_refused(argv_capture(@strings[0], 1, reject_second_page), CaptureError.Fault)
+    assert g_second_checked, "argv's second page was checked"
     0

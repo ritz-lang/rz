@@ -134,5 +134,7 @@ against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
 - Test: `tools/test_root_pool_boot.sh` packs the image's tree into a root
   pool and boots it with an initramfs holding only `/boot/bin/sh`:
   `tier1/src/root_pool_check.ritz` reads every `/bin` program off the pool
-  and checks the read-only routes and the `/etc` seed. A second boot with
-  no root disk checks the rescue shell.
+  and checks the read-only routes and the `/etc` seed. A second boot runs
+  `tier1/src/spawn_race_test.ritz`: spawns that overlap in a pool read keep
+  their own arguments and environment. A third, with no root disk, checks
+  the rescue shell. A step of the gate.

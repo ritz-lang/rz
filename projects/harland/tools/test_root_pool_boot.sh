@@ -1,5 +1,5 @@
 #!/bin/bash
-# The system tree off a root pool (docs/ROOT_POOL.md), two boots.
+# The system tree off a root pool (docs/ROOT_POOL.md), three boots.
 #
 # The Indium image's tree (/bin, /lib, /share, /src, /test, /etc) is packed
 # with `goliath2 pack` into a pool whose id is the first 32 hex digits of the
@@ -13,7 +13,12 @@
 #    (tier1/src/root_pool_check.ritz), which reads every /bin program whole,
 #    checks /bin, /share, /src and /etc refuse writes with EROFS and /etc was
 #    seeded.
-# 2. The rescue boot. The same cmdline with the root disk left out: the
+# 2. The spawn race. The same machine, `run=/test/spawn_race_test`
+#    (tier1/src/spawn_race_test.ritz): processes spawn copies of a program off
+#    /var at once, and each child must get its own arguments and environment.
+#    It runs here because the storage disk is large and not throttled: spawns
+#    overlap in its reads often enough to catch a mix-up on every boot.
+# 3. The rescue boot. The first boot's cmdline with the root disk left out: the
 #    kernel says `[!!] Root pool` and loads /boot/bin/sh as PID 1. The boot
 #    is stopped once that shell is loaded.
 #
@@ -36,7 +41,6 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 WORKSPACE_DIR="$(dirname "$PROJECTS_DIR")"
 
 GUEST_MEM="${GUEST_MEM:-2G}"
-PROGRAM=/test/root_pool_check
 GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 # Room for the tree and the pool's own metadata; the image is sparse.
 ROOT_SIZE=4G
@@ -69,7 +73,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 fi
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/rzsh.elf" \
-         "$INITRAMFS_TEST/root_pool_check.elf" "$GOLIATH2"; do
+         "$INITRAMFS_TEST/root_pool_check.elf" "$INITRAMFS_TEST/spawn_race_test.elf" "$GOLIATH2"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -97,13 +101,11 @@ with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as tar:
 EOF
 qemu-img convert -q -f raw -O qcow2 "$WORK/rescue.tar" "$WORK/rescue.qcow2" \
     || { echo "FAIL: qemu-img convert failed"; exit 1; }
-qemu-img create -q -f raw "$WORK/storage.raw" "$STORAGE_SIZE" || { echo "FAIL: qemu-img create failed"; exit 1; }
 
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "root=$POOL_ID -- run=$PROGRAM" > "$ESP/harland/cmdline"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -152,50 +154,64 @@ serial_tail() {
 
 rc=0
 
-# 1. The root boot.
-LOG="$WORK/root_pool.log"
-echo "--- boot 1: root=$POOL_ID, the tree on the root pool (timeout ${TIMEOUT}s)"
-boot "$LOG" \
-    -device virtio-blk-pci,drive=root \
-    -drive "file=$WORK/root.goliath,format=raw,if=none,id=root,readonly=on" \
-    -device virtio-blk-pci,drive=storage \
-    -drive "file=$WORK/storage.raw,format=raw,if=none,id=storage"
-qrc=$?
-boot1=0
-if [ "$qrc" -eq 124 ]; then
-    echo "FAIL: the boot did not power off within ${TIMEOUT}s"
-    boot1=1
-elif [ "$qrc" -ne 0 ]; then
-    echo "FAIL: QEMU exited $qrc"
-    boot1=1
-fi
-kernel_clean "$LOG" || boot1=1
-mounted="$(grep -aoE '\[(OK|!!)\] Root pool[^[:cntrl:]]*' "$LOG" | tail -1)"
-case "$mounted" in
-    "[OK] Root pool (block device 1, read-only)") echo "PASS: $mounted" ;;
-    *) echo "FAIL: the root pool did not mount on block device 1: ${mounted:-no Root pool line}"; boot1=1 ;;
-esac
-storage="$(grep -aoE '\[(OK|!!)\] Persistent storage[^[:cntrl:]]*' "$LOG" | tail -1)"
-case "$storage" in
-    "[OK]"*) echo "PASS: storage beside the root pool: $storage" ;;
-    *) echo "FAIL: storage did not mount: ${storage:-no Persistent storage line}"; boot1=1 ;;
-esac
-verdict="$(grep -aoE 'root_pool: (PASS|FAIL)[^[:cntrl:]]*' "$LOG" | tail -1)"
-case "$verdict" in
-    "root_pool: PASS"*) echo "PASS: ${verdict#root_pool: PASS }" ;;
-    *) echo "FAIL: ${verdict:-no root_pool verdict on the serial console}"; boot1=1 ;;
-esac
-exit_line="$(grep -aoE "\[init\] run $PROGRAM exited -?[0-9]+" "$LOG" | head -1)"
-if [ "${exit_line##* }" != 0 ]; then
-    echo "FAIL: ${exit_line:-no \"[init] run $PROGRAM exited N\" line}"
-    boot1=1
-fi
-[ "$boot1" -eq 0 ] || { serial_tail "$LOG"; rc=1; }
+# root_run NAME PROGRAM VERDICT: boot off the root pool, with a blank storage
+# disk, and run PROGRAM, which prints a line starting "VERDICT PASS".
+root_run() {
+    local log="$WORK/$1.log" program="$2" verdict="$3" ok=0 qrc mounted storage said exit_line
+    printf '%s\n' "root=$POOL_ID -- run=$program" > "$ESP/harland/cmdline"
+    rm -f "$WORK/storage.raw"
+    qemu-img create -q -f raw "$WORK/storage.raw" "$STORAGE_SIZE" || { echo "FAIL: qemu-img create failed"; return 1; }
+    boot "$log" \
+        -device virtio-blk-pci,drive=root \
+        -drive "file=$WORK/root.goliath,format=raw,if=none,id=root,readonly=on" \
+        -device virtio-blk-pci,drive=storage \
+        -drive "file=$WORK/storage.raw,format=raw,if=none,id=storage"
+    qrc=$?
+    if [ "$qrc" -eq 124 ]; then
+        echo "FAIL: the boot did not power off within ${TIMEOUT}s"
+        ok=1
+    elif [ "$qrc" -ne 0 ]; then
+        echo "FAIL: QEMU exited $qrc"
+        ok=1
+    fi
+    kernel_clean "$log" || ok=1
+    mounted="$(grep -aoE '\[(OK|!!)\] Root pool[^[:cntrl:]]*' "$log" | tail -1)"
+    case "$mounted" in
+        "[OK] Root pool (block device 1, read-only)") echo "PASS: $mounted" ;;
+        *) echo "FAIL: the root pool did not mount on block device 1: ${mounted:-no Root pool line}"; ok=1 ;;
+    esac
+    storage="$(grep -aoE '\[(OK|!!)\] Persistent storage[^[:cntrl:]]*' "$log" | tail -1)"
+    case "$storage" in
+        "[OK]"*) echo "PASS: storage beside the root pool: $storage" ;;
+        *) echo "FAIL: storage did not mount: ${storage:-no Persistent storage line}"; ok=1 ;;
+    esac
+    said="$(tr -d '\r' < "$log" | grep -aF -e "$verdict PASS" -e "$verdict FAIL" | tail -1)"
+    case "$said" in
+        *"$verdict PASS"*) echo "PASS: $said" ;;
+        *) echo "FAIL: ${said:-no \"$verdict\" verdict on the serial console}"; ok=1 ;;
+    esac
+    exit_line="$(grep -aoE "\[init\] run $program exited -?[0-9]+" "$log" | head -1)"
+    if [ "${exit_line##* }" != 0 ]; then
+        echo "FAIL: ${exit_line:-no \"[init] run $program exited N\" line}"
+        ok=1
+    fi
+    [ "$ok" -eq 0 ] || serial_tail "$log"
+    return "$ok"
+}
 
-# 2. The rescue boot: no root disk. The shell waits on the console, so the
+# 1. The root boot.
+echo "--- boot 1: root=$POOL_ID, the tree on the root pool (timeout ${TIMEOUT}s)"
+root_run root_pool /test/root_pool_check "root_pool:" || rc=1
+
+# 2. The spawn race.
+echo "--- boot 2: spawns that overlap in a pool read (timeout ${TIMEOUT}s)"
+root_run spawn_race /test/spawn_race_test "[spawn_race_test]" || rc=1
+
+# 3. The rescue boot: no root disk. The shell waits on the console, so the
 #    boot is stopped once it is loaded.
 LOG="$WORK/rescue.log"
-echo "--- boot 2: root=$POOL_ID with no disk holding it (timeout ${TIMEOUT}s)"
+printf '%s\n' "root=$POOL_ID -- run=/test/root_pool_check" > "$ESP/harland/cmdline"
+echo "--- boot 3: root=$POOL_ID with no disk holding it (timeout ${TIMEOUT}s)"
 : > "$LOG"
 boot "$LOG" &
 qpid=$!
@@ -227,5 +243,5 @@ fi
 if [ "$rc" -ne 0 ]; then
     exit 1
 fi
-echo "PASS: the system tree boots off the root pool, and the rescue shell without it ($ACCEL)"
+echo "PASS: the system tree boots off the root pool, overlapping spawns keep their own arguments, and the rescue shell boots without it ($ACCEL)"
 exit 0

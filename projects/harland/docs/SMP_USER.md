@@ -53,6 +53,8 @@ With `MAX_PROCS = 8` the table is small enough that "per-CPU queue" is a filtere
 
 This keeps today's invariant where it matters. Owned state is written by one CPU, which is not preemptible in the kernel, so the code that touches it keeps its current reasoning: "no lock, because one CPU". What changes is *which* CPU, and the rule that no other CPU writes it.
 
+That reasoning holds only until the code sleeps. A block driver parks its caller while the disk works, and another process's syscall runs on the BSP meanwhile, so nothing a syscall still needs after a pool read may sit in a global. A spawn's argv and environment belong to that spawn (`syscall/runtime/argv.ritz` `SpawnArgs`) for this reason; `/test/spawn_race_test` holds it to that.
+
 #### The inventory and its owners
 
 These are the globals an AP-resident process reaches through its syscalls, IRQs and faults. They come from module-level `var`s in `kernel/src` (about 60 files have them). "Home" is the home CPU of the process the row belongs to (§1). The BSP owns every shared row: today it runs everything, so those rows keep exactly their current code.
