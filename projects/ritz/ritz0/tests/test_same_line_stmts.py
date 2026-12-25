@@ -8,8 +8,11 @@ follows a block's DEDENT with no NEWLINE token between: they must still
 compile everywhere.
 """
 
+from functools import partial
+
 import pytest
 
+import test_table_rows as table_rows
 from parser import ParseError, parse
 from test_ritz1_move_param import _compile
 
@@ -81,27 +84,43 @@ def test_ritz0_parser_accepts(name):
     parse(ACCEPTED[name], "main.ritz")
 
 
+# One table per compiler, not a case per row: the suite's test count is capped.
+# Each row compiles alone, in its own directory, and is named when it fails.
+def _assert_each(request, tmp_path, compiler, rows, check):
+    if compiler != "ritz0":
+        request.getfixturevalue("ritz1_bin")
+
+    def run(name):
+        work = tmp_path / name
+        work.mkdir()
+        check(compiler, work, rows[name])
+
+    table_rows.assert_checks(compiler, {name: partial(run, name) for name in sorted(rows)})
+
+
+def _refused(compiler, work, row):
+    program, where, fragment = row
+    comp, _ = _compile(compiler, work, program)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0, f"compiled:\n{out[-2000:]}"
+    assert f"main.ritz:{where}:" in out, f"not at {where}:\n{out[-2000:]}"
+    assert fragment in out, f"no {fragment!r}:\n{out[-2000:]}"
+
+
+def _accepted(compiler, work, program):
+    comp, ll = _compile(compiler, work, program)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode == 0 and ll.exists(), f"exit {comp.returncode}:\n{out[-2000:]}"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_same_line_statement_refused(request, tmp_path, compiler, name):
+def test_same_line_statement_refused(request, tmp_path, compiler):
     """AGAST #4283. Before the fix ritz0 compiled each."""
-    if compiler != "ritz0":
-        request.getfixturevalue("ritz1_bin")
-    program, where, fragment = REFUSED[name]
-    comp, _ = _compile(compiler, tmp_path, program)
-    out = comp.stdout + comp.stderr
-    assert comp.returncode != 0, f"{compiler} {name} compiled:\n{out[-2000:]}"
-    assert f"main.ritz:{where}:" in out, f"{compiler} {name}: not at {where}:\n{out[-2000:]}"
-    assert fragment in out, f"{compiler} {name}: no {fragment!r}:\n{out[-2000:]}"
+    _assert_each(request, tmp_path, compiler, REFUSED, _refused)
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(ACCEPTED))
-def test_statement_after_block_accepted(request, tmp_path, compiler, name):
-    if compiler != "ritz0":
-        request.getfixturevalue("ritz1_bin")
-    comp, ll = _compile(compiler, tmp_path, ACCEPTED[name])
-    out = comp.stdout + comp.stderr
-    assert comp.returncode == 0 and ll.exists(), f"{compiler} {name}:\n{out[-2000:]}"
+def test_statement_after_block_accepted(request, tmp_path, compiler):
+    _assert_each(request, tmp_path, compiler, ACCEPTED, _accepted)
