@@ -18,6 +18,7 @@ import proc.table { PROC_BSP_CPU }
 import proc.forwards { Caller, forwards_caller }
 import trace.log { trace_note, trace_lock_init }
 import proc.sched { sched_forward, sched_return_home, sched_user_safe_point }
+import syscall.runtime.filefault { file_call_begin, file_call_end, frames_keep_some }
 import syscall.stack { syscall_stack_init, syscall_stack_check }
 import syscall.runtime.process {
     sys_exit_handler, sys_open_handler, sys_spawn_handler, sys_spawn_args_handler,
@@ -88,6 +89,13 @@ import vm.call {
     sys_vm_create_handler, sys_vcpu_create_handler, sys_vm_map_handler, sys_vm_destroy_handler,
     sys_vcpu_run_handler, sys_vcpu_regs_handler, sys_vcpu_inject_handler, sys_vm_timer_handler,
     sys_vcpu_start_handler, sys_vcpu_wait_handler, sys_vm_guest_only_handler,
+}
+import syscall.runtime.object {
+    sys_pager_serve_handler, sys_pager_faults_handler, sys_pager_grants_handler,
+    sys_object_make_handler, sys_object_next_handler, sys_object_supply_handler,
+    sys_object_reserve_handler, sys_object_clean_handler, sys_object_clean_done_handler,
+    sys_object_evict_handler, sys_object_revoke_handler, sys_object_refuse_handler,
+    sys_object_dirty_handler, sys_object_map_handler, sys_fault_recover_handler,
 }
 import arch.x86_64.cpu_smp { sys_smp_test_handler }
 import syscall.runtime.smp_user { sys_smp_user_handler, sys_smp_user_local_handler }
@@ -327,6 +335,21 @@ fn syscall_table_init()
     syscall_register(Syscall.VcpuWait, sys_vcpu_wait_handler)
     syscall_register(Syscall.VmIpi, sys_vm_guest_only_handler)
     syscall_register(Syscall.VmIdle, sys_vm_guest_only_handler)
+    syscall_register(Syscall.PagerServe, sys_pager_serve_handler)
+    syscall_register(Syscall.PagerFaults, sys_pager_faults_handler)
+    syscall_register(Syscall.PagerGrants, sys_pager_grants_handler)
+    syscall_register(Syscall.ObjectMake, sys_object_make_handler)
+    syscall_register(Syscall.ObjectNext, sys_object_next_handler)
+    syscall_register(Syscall.ObjectSupply, sys_object_supply_handler)
+    syscall_register(Syscall.ObjectReserve, sys_object_reserve_handler)
+    syscall_register(Syscall.ObjectClean, sys_object_clean_handler)
+    syscall_register(Syscall.ObjectCleanDone, sys_object_clean_done_handler)
+    syscall_register(Syscall.ObjectEvict, sys_object_evict_handler)
+    syscall_register(Syscall.ObjectRevoke, sys_object_revoke_handler)
+    syscall_register(Syscall.ObjectRefuse, sys_object_refuse_handler)
+    syscall_register(Syscall.ObjectDirty, sys_object_dirty_handler)
+    syscall_register(Syscall.ObjectMap, sys_object_map_handler)
+    syscall_register(Syscall.FaultRecover, sys_fault_recover_handler)
     syscall_register(Syscall.SmpUser, sys_smp_user_handler)
     syscall_register(Syscall.SmpUserLocal, sys_smp_user_local_handler)
     syscall_register(Syscall.PanicTest, sys_panic_test_handler)
@@ -370,6 +393,15 @@ fn syscall_mark_locals()
     # BSP's tick only tries.
     syscall_mark_local(Syscall.FbEpoch)
     syscall_mark_local(Syscall.FbPresent)
+    # A pager's own calls: an object's pages under its lock, the wait rows by
+    # compare-and-swap, and its own page table.
+    syscall_mark_local(Syscall.PagerFaults)
+    syscall_mark_local(Syscall.ObjectSupply)
+    syscall_mark_local(Syscall.ObjectReserve)
+    syscall_mark_local(Syscall.ObjectCleanDone)
+    syscall_mark_local(Syscall.ObjectRefuse)
+    syscall_mark_local(Syscall.ObjectDirty)
+    syscall_mark_local(Syscall.FaultRecover)    # its own row
 
 # The SMP self-test runs before syscall_init: the BSP registers its one
 # handler as it brings the per-CPU state up.
@@ -378,6 +410,15 @@ pub fn syscall_register_smp_test()
     # Every CPU spins in this handler at once, the BSP included: forwarded,
     # it would never be served (SMP_USER.md §2, the survey's point 1).
     syscall_mark_local(Syscall.Smp)
+
+# Run the call's handler, again each time a page of its buffer was absent
+# and has come (syscall/runtime/filefault.ritz): its result.
+fn dispatch_to_end(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    while true
+        file_call_begin()
+        match file_call_end(syscall_dispatch(rax, rdi, rsi, rdx, r10))
+            Done(result) => return result
+            Again => pass
 
 # Syscall handler (called from assembly)
 # Arguments: rax=syscall#, rdi=arg1, rsi=arg2, rdx=arg3, r10=arg4
@@ -399,7 +440,7 @@ pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if forwarded
         sched_forward()
         let _ = fs_settle_parked()
-    let result: i64 = syscall_dispatch(rax, rdi, rsi, rdx, r10)
+    let result: i64 = dispatch_to_end(rax, rdi, rsi, rdx, r10)
     match who
         Some(c) => trace_note(c.slot, c.pid, rax, result)
         None => pass
@@ -409,6 +450,7 @@ pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # an AP's local syscall leaves it to the BSP.
     if cpu_index() == PROC_BSP_CPU
         tty_console_check_intr()
+    frames_keep_some()
     if forwarded
         sched_return_home()
     sched_user_safe_point()

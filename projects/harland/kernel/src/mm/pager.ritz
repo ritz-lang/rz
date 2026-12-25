@@ -1,0 +1,81 @@
+# pager: which process fills the memory objects of a pager name
+# (docs/STORAGE_SERVICE.md section 5.4).
+#
+# Objects and the faults that wait on them belong to the name. The process
+# that serves it comes and goes: with none there, or a dead one, faults stay
+# queued (mm/pagewait.ritz) and the next one to serve is told of them all.
+#
+# The boot CPU alone writes a row. Any CPU reads it to wake the pager, so a
+# row is open only while its pid is set, last in and first out.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import driver_abi.wait { EVENT_DATA }
+import mm.pagewait { page_wait_requeue }
+import proc.waitset { shm_latch_post }
+
+const PAGERS_MAX: i32 = 8
+
+struct Pager
+    name: u64           # 0: the row was never used
+    pid: u64            # who serves it, 0 for nobody; atomic
+    latch: u64          # the shared memory object whose latch wakes it; atomic
+
+var pagers: [PAGERS_MAX]Pager
+
+fn row_of(name: u64) -> Option<i32>
+    for i in 0..PAGERS_MAX
+        if pagers[i].name == name
+            return Some(i)
+    None
+
+pub enum ServeError
+    Taken               # another process serves the name
+    AlreadyServes       # this one serves a name
+    TooMany             # no row is left for a new name
+
+# Process `pid` serves `name` from now on, and is woken through its latch on
+# shared memory object `latch`. Every fault still open is asked again.
+pub fn pager_serve(name: u64, pid: u64, latch: u64) -> Result<(), ServeError>
+    if pager_serves(pid) != 0
+        return Err(ServeError.AlreadyServes)
+    let row: i32 = match row_of(name)
+        Some(r) => r
+        None => row_of(0).unwrap_or(-1)
+    if row < 0
+        return Err(ServeError.TooMany)
+    if pagers[row].pid != 0
+        return Err(ServeError.Taken)
+    pagers[row].name = name
+    atomic_store(@pagers[row].latch, latch)
+    atomic_store(@pagers[row].pid, pid)
+    pager_notify(name)
+    Ok(())
+
+# The name process `pid` serves, or 0. Any CPU.
+pub fn pager_serves(pid: u64) -> u64
+    if pid == 0
+        return 0
+    for i in 0..PAGERS_MAX
+        if atomic_load(@pagers[i].pid) == pid
+            return pagers[i].name
+    0
+
+# There is something for `name`'s pager to read (page_wait_take). Any CPU,
+# interrupts off, no object's lock held. With no pager there, the next one
+# reads it when it starts to serve: this loads the pid after the fault was
+# queued, and pager_serve stores it before its pager first looks.
+pub fn pager_notify(name: u64)
+    match row_of(name)
+        Some(i) =>
+            let pid: u64 = atomic_load(@pagers[i].pid)
+            if pid != 0
+                let _ = shm_latch_post(atomic_load(@pagers[i].latch), pid, EVENT_DATA)
+        None => pass
+
+# Process `pid` is gone. If it served a name, its faults wait for the next.
+pub fn pager_gone(pid: u64)
+    for i in 0..PAGERS_MAX
+        if pid != 0 and pagers[i].pid == pid
+            atomic_store(@pagers[i].pid, 0)
+            page_wait_requeue(pagers[i].name)

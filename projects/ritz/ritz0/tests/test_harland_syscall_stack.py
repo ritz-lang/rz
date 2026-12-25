@@ -158,7 +158,7 @@ def test_check_panics_and_runs_where_syscalls_leave_the_kernel():
     entry = (RUNTIME / "entry.ritz").read_text()
     assert "syscall_stack_init()" in _body(entry, "syscall_init")
     handler = _body(entry, "syscall_handler")
-    assert handler.index("syscall_dispatch(") < handler.index(
+    assert handler.index("dispatch_to_end(") < handler.index(
         "syscall_stack_check()"
     ), handler
     exit_body = _body((RUNTIME / "process.ritz").read_text(), "sys_exit_impl")

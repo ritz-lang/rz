@@ -1,0 +1,491 @@
+# object: the system calls of memory objects
+# (docs/STORAGE_SERVICE.md sections 4.2 and 5.4 to 5.8).
+#
+# A process that holds PAGER for a name makes the name's objects, fills them
+# and takes their pages back. Every other process has one call, ObjectMap,
+# and maps what the grant page the pager gave it names. The records are
+# ritzlib.harland.abi's.
+#
+# A call that takes a page away from other processes runs on the boot CPU
+# (mm/pageround.ritz), as do the ones that make objects or read the table of
+# shared memory; the rest run where their process is.
+
+import ritzlib.harland.abi {
+    DirtyRecord, GRANTS_PER_PAGE, GRANT_ID_MASK, OBJECT_DIRTY_FIRST, OBJECT_MAP_INDEX_MASK,
+    OBJECT_RUNS_MAX, OBJECT_RUN_PAGES_MAX, OBJECT_SECRET, ObjectFault, ObjectRecord, ObjectRun,
+    ObjectSpec, SUPPLY_RESERVED,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cap.table {
+    CapTable, cap_process_has_on, cap_process_object, cap_table_get, cap_table_lookup,
+}
+import cap.types {
+    CAP_RIGHT_ASSIGN, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_TYPE_PAGER, CAP_TYPE_SHM, CapEntry,
+    cap_handle_unpack,
+}
+import fs.syscall { fs_process_set_mmap_next }
+import mm.filemap { MapAsk, filemap_add, filemap_overlap }
+import mm.object {
+    DirtyPage, Mark, ObjectAt, ObjectError, ObjectFacts, ObjectTag, PageRun, Round, SupplyError,
+    object_dirty, object_facts, object_make, object_mark, object_next, object_supply,
+}
+import mm.pager { pager_serve, pager_serves }
+import mm.pageround { object_revoke, object_round }
+import mm.pagewait { PageAsk, page_wait_answer, page_wait_refuse, page_wait_take }
+import mm.pmm { PAGE_SIZE }
+import mm.shm { shm_grants_of, shm_live, shm_page, shm_set_grants }
+import mm.uptr { uptr_check_read, uptr_check_write, uptr_in_user_space, uptr_range_in_user_space }
+import mm.vmm { phys_to_virt, vmm_give_back, vmm_take_owned }
+import proc.table { proc_at, proc_current_pid, proc_current_slot }
+import proc.waitset { shm_latch_held }
+import syscall.errno { Errno }
+import syscall.runtime.filefault { Recovery, recovery_set }
+import syscall.runtime.memory { user_mmap_reserve }
+import syscall.runtime.grant { mapping_flags }
+import vm.svm { vm_lends_user }
+
+fn answered(r: Result<i64, Errno>) -> i64
+    match r
+        Ok(n) => n
+        Err(e) => e as i64
+
+# The pager name the caller serves, or Perm.
+fn served_here() -> Result<u64, Errno>
+    let name: u64 = pager_serves(proc_current_pid())
+    if name == 0 then Err(Errno.Perm) else Ok(name)
+
+# Object `id` as its pager may use it: Perm when the caller is not that,
+# NoEnt when there is no such object.
+fn own_object(id: u64) -> Result<ObjectFacts, Errno>
+    let name: u64 = served_here()?
+    match object_facts(id)
+        Some(facts) => if facts.pager == name then Ok(facts) else Err(Errno.Perm)
+        None => Err(Errno.NoEnt)
+
+# The `count` pages from `first` of an object of the caller's. Inval when
+# there are none, more than OBJECT_RUN_PAGES_MAX, or some past its end.
+fn own_run(id: u64, first: u64, count: u64) -> Result<PageRun, Errno>
+    let facts: ObjectFacts = own_object(id)?
+    if count == 0 or count > OBJECT_RUN_PAGES_MAX or count > facts.pages
+        return Err(Errno.Inval)
+    if first > facts.pages - count
+        return Err(Errno.Inval)
+    Ok(PageRun { first: first, count: count })
+
+# A shared memory handle of the caller's.
+struct HeldShm
+    id: u64
+    rights: u32
+
+fn held_shm(packed: u64) -> Result<HeldShm, Errno>
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    if table == null
+        return Err(Errno.Perm)
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_unpack(packed))
+    if entry == null or entry.cap_type != CAP_TYPE_SHM
+        return Err(Errno.Perm)
+    Ok(HeldShm { id: entry.object_id, rights: entry.rights })
+
+# ============================================================================
+# Serving a name
+# ============================================================================
+
+# pager_serve(shm) -> 0: the caller fills the objects of the name its PAGER
+# capability carries, and is told of a fault by DATA on its latch of `shm`,
+# which it has mapped. Every fault that waits is told again. Perm without
+# the capability or the handle; Inval when the caller has not mapped it, or
+# serves already; Busy while another process serves the name; NoMem when no
+# more names can be served.
+pub fn sys_pager_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(serve(rdi))
+
+fn serve(latch: u64) -> Result<i64, Errno>
+    let pid: u64 = proc_current_pid()
+    let name: u64 = match cap_process_object(pid as u32, CAP_TYPE_PAGER, CAP_RIGHT_ASSIGN)
+        Some(n) => n
+        None => return Err(Errno.Perm)
+    let shm: HeldShm = held_shm(latch)?
+    if name == 0 or not shm_latch_held(shm.id, pid)
+        return Err(Errno.Inval)
+    match pager_serve(name, pid, shm.id)
+        Ok(_) => Ok(0)
+        Err(e) =>
+            match e
+                Taken => Err(Errno.Busy)
+                AlreadyServes => Err(Errno.Inval)
+                TooMany => Err(Errno.NoMem)
+
+# The most faults one call reports.
+const FAULTS_MAX: i64 = 32
+
+# pager_faults(*ObjectFault, count) -> how many faults were reported, each
+# once: 0 when there are no more. A pager reads until 0 after each DATA.
+pub fn sys_pager_faults_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(faults(rdi as *ObjectFault, rsi))
+
+fn faults(out: *ObjectFault, count: u64) -> Result<i64, Errno>
+    let name: u64 = served_here()?
+    if count == 0
+        return Err(Errno.Inval)
+    let most: i64 = if count < FAULTS_MAX as u64 then count as i64 else FAULTS_MAX
+    if uptr_check_write(out as *u8, (most * sizeof(ObjectFault)) as u64) != 0
+        return Err(Errno.Fault)
+    var asked: [FAULTS_MAX]PageAsk
+    let room: [PageAsk] = @asked
+    let taken: i64 = page_wait_take(name, room.to(most))
+    for i in 0..taken
+        let ask: PageAsk = asked[i]
+        *(out + i) = ObjectFault { id: ask.object, page: ask.page, is_store: ask.store as u64 }
+    Ok(taken)
+
+# pager_grants(shm) -> 0: `shm`, which the caller can write, holds grants of
+# the name's objects from now on, one page of them for each client: a
+# process given a handle to it that can only read may map what it names. The
+# caller answers for whoever else can write it: they can grant themselves
+# anything through a second process. So it is a page the pager or its
+# supervisor made, never a client's. NoDev when the object is retired.
+pub fn sys_pager_grants_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(set_grants(rdi))
+
+fn set_grants(packed: u64) -> Result<i64, Errno>
+    let name: u64 = served_here()?
+    let shm: HeldShm = held_shm(packed)?
+    if (shm.rights & CAP_RIGHT_WRITE) == 0
+        return Err(Errno.Perm)
+    if shm_set_grants(shm.id, name) then Ok(0) else Err(Errno.NoDev)
+
+# ============================================================================
+# Objects
+# ============================================================================
+
+# object_make(*ObjectSpec, count, *u64) -> how many objects were made, their
+# ids at the third argument: fewer than `count` when the table or memory ran
+# out. The errno that stopped the first.
+pub fn sys_object_make_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(make(rdi as *ObjectSpec, rsi, rdx as *u64))
+
+fn make(specs: *ObjectSpec, count: u64, ids: *u64) -> Result<i64, Errno>
+    let name: u64 = served_here()?
+    if count == 0 or count > OBJECT_RUNS_MAX as u64
+        return Err(Errno.Inval)
+    if uptr_check_read(specs as *u8, count * sizeof(ObjectSpec) as u64) != 0
+        return Err(Errno.Fault)
+    if uptr_check_write(ids as *u8, count * sizeof(u64) as u64) != 0
+        return Err(Errno.Fault)
+    for i in 0..count as i64
+        let spec: ObjectSpec = *(specs + i)
+        if (spec.flags & ~OBJECT_SECRET) != 0
+            return if i != 0 then Ok(i) else Err(Errno.Inval)
+        let tag = ObjectTag { pool: spec.pool, dataset: spec.dataset, inode: spec.inode }
+        match object_make(name, tag, spec.pages, (spec.flags & OBJECT_SECRET) != 0)
+            Ok(id) => *(ids + i) = id
+            Err(e) =>
+                return if i != 0 then Ok(i) else Err(make_errno(e))
+    Ok(count as i64)
+
+fn make_errno(e: ObjectError) -> Errno
+    match e
+        NoObject => Errno.NoEnt
+        NoMemory => Errno.NoMem
+        TooLarge => Errno.Inval
+        TableFull => Errno.NFile
+
+# object_next(from, *ObjectRecord) -> the value to ask with for the next
+# object, with this one's record written: 0 when the name has no more. A
+# walk starts at 0.
+pub fn sys_object_next_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(next_object(rdi, rsi as *ObjectRecord))
+
+fn next_object(from: u64, out: *ObjectRecord) -> Result<i64, Errno>
+    let name: u64 = served_here()?
+    if from > OBJECTS_END
+        return Err(Errno.Inval)
+    if uptr_check_write(out as *u8, sizeof(ObjectRecord) as u64) != 0
+        return Err(Errno.Fault)
+    var at: i32 = from as i32
+    while true
+        let found: ObjectAt = match object_next(at)
+            Some(f) => f
+            None => return Ok(0)
+        at = found.next
+        if found.facts.pager == name
+            *out = record_of(found.facts)
+            return Ok(at as i64)
+
+# Past every slot of the object table.
+const OBJECTS_END: u64 = 0xFFFF
+
+fn record_of(f: ObjectFacts) -> ObjectRecord
+    let spec = ObjectSpec {
+        pool: f.tag.pool, dataset: f.tag.dataset, inode: f.tag.inode, pages: f.pages,
+        flags: if f.secret then OBJECT_SECRET else 0,
+    }
+    ObjectRecord {
+        id: f.id, spec: spec, resident: f.resident, is_mapped: f.mapped as u64,
+        is_revoked: f.revoked as u64,
+    }
+
+# object_revoke(id, errno, only_unmapped) -> 0: the object ends. Its pages
+# leave every process that maps it and are freed, and a fault on it fails
+# with `errno` (a positive number). With `only_unmapped` not 0, Busy while a
+# process maps it. NoEnt for no such object.
+pub fn sys_object_revoke_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(revoke(rdi, rsi, rdx != 0))
+
+fn revoke(id: u64, why: u64, only_unmapped: bool) -> Result<i64, Errno>
+    own_object(id)?
+    object_revoke(id, errno_of(why)?, only_unmapped)?
+    Ok(0)
+
+# The Errno a pager names by its positive number.
+fn errno_of(n: u64) -> Result<Errno, Errno>
+    if n == 0 or n > ERRNO_MAX
+        return Err(Errno.Inval)
+    match Errno.from(-(n as i64))
+        Some(e) => Ok(e)
+        None => Err(Errno.Inval)
+
+const ERRNO_MAX: u64 = 4095
+
+# ============================================================================
+# Pages
+# ============================================================================
+
+# Pages moved with one flush of the pager's own translations.
+const SUPPLY_BATCH: i64 = 32
+
+# object_supply(id, first, count | SUPPLY_RESERVED, vaddr) -> how many pages
+# were taken: the frames of the caller's own pages from `vaddr` become the
+# object's `count` pages from `first`, and the caller has fresh, zeroed
+# pages there. A page of the object that is present, or still leaving,
+# keeps what it has, and the caller its frame. Every process that waits for
+# one of the pages looks again. Fault when a page at `vaddr` is not one the
+# caller has written and owns alone.
+pub fn sys_object_supply_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(supply(rdi, rsi, rdx, r10))
+
+fn supply(id: u64, first: u64, count_word: u64, vaddr: u64) -> Result<i64, Errno>
+    let reserved: bool = (count_word & SUPPLY_RESERVED) != 0
+    let run: PageRun = own_run(id, first, count_word & ~SUPPLY_RESERVED)?
+    if (vaddr & (PAGE_SIZE - 1)) != 0 or not uptr_range_in_user_space(vaddr, run.count * PAGE_SIZE)
+        return Err(Errno.Inval)
+    if vm_lends_user(proc_current_pid(), vaddr, run.count * PAGE_SIZE)
+        return Err(Errno.Busy)
+    if filemap_overlap(proc_current_slot(), vaddr, run.count).is_some()
+        return Err(Errno.Fault)
+    var taken: i64 = 0
+    var stopped: Option<Errno> = None
+    var done: u64 = 0
+    while done < run.count and stopped.is_none()
+        let left: u64 = run.count - done
+        let count: u64 = if left < SUPPLY_BATCH as u64 then left else SUPPLY_BATCH as u64
+        let part = PageRun { first: run.first + done, count: count }
+        let end: PartEnd = supply_part(id, part, vaddr + done * PAGE_SIZE, reserved)
+        taken += end.taken
+        stopped = end.stopped
+        done = done + count
+    page_wait_answer(id, run.first, run.count)
+    match stopped
+        Some(e) => if taken != 0 then Ok(taken) else Err(e)
+        None => Ok(taken)
+
+struct PartEnd
+    taken: i64
+    stopped: Option<Errno>      # why no more pages can be supplied
+
+fn supply_part(id: u64, part: PageRun, vaddr: u64, reserved: bool) -> PartEnd
+    var frames: [SUPPLY_BATCH]u64 = [0; SUPPLY_BATCH]
+    # Out of the caller's page table and TLB before any other process can
+    # see a frame as the object's.
+    let pml4: u64 = proc_at(proc_current_slot()).pml4
+    let room: [u64] = @frames
+    if not vmm_take_owned(pml4, vaddr, room.to(part.count as i64))
+        return PartEnd { taken: 0, stopped: Some(Errno.Fault) }
+    var end = PartEnd { taken: 0, stopped: None }
+    for i in 0..part.count
+        let frame: u64 = frames[i as i64]
+        if end.stopped.is_none()
+            match object_supply(id, part.first + i, frame, reserved)
+                Ok(_) =>
+                    end.taken += 1
+                    continue
+                Err(e) =>
+                    end.stopped = stops_supply(e)
+        vmm_give_back(pml4, vaddr + i * PAGE_SIZE, frame)
+    end
+
+# The errno that ends a supply; None when only that page was not taken.
+fn stops_supply(e: SupplyError) -> Option<Errno>
+    match e
+        NotAbsent => None
+        NoObject => Some(Errno.NoEnt)
+        PastEnd => Some(Errno.Inval)
+        NoMemory => Some(Errno.NoMem)
+
+# object_reserve(id, first, count, on) -> 0: space for rewriting the records
+# of the pages is set aside, so a store to one goes through; or, with `on`
+# 0, it no longer is. A dirty page keeps its reservation. Every process
+# that waits to store to one looks again.
+pub fn sys_object_reserve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(reserve(rdi, rsi, rdx, r10 != 0))
+
+fn reserve(id: u64, first: u64, count: u64, on: bool) -> Result<i64, Errno>
+    let run: PageRun = own_run(id, first, count)?
+    mark(id, run, if on then Mark.Reserve else Mark.Unreserve)?
+    if on
+        page_wait_answer(id, first, count)
+    Ok(0)
+
+fn mark(id: u64, run: PageRun, how: Mark) -> Result<(), Errno>
+    match object_mark(id, run, how)
+        Ok(_) => Ok(())
+        Err(e) => Err(make_errno(e))
+
+# object_refuse(id, first, count, errno) -> how many processes that waited
+# for one of the pages fail with `errno` (a positive number). A page past
+# the object's end may be named: it is refused already.
+pub fn sys_object_refuse_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(refuse(rdi, rsi, rdx, r10))
+
+fn refuse(id: u64, first: u64, count: u64, why: u64) -> Result<i64, Errno>
+    own_object(id)?
+    Ok(page_wait_refuse(id, first, count, errno_of(why)?))
+
+# object_dirty(id, after, *DirtyRecord, count) -> how many pages newer than
+# the pool were listed, oldest first, from the one after page `after`
+# (OBJECT_DIRTY_FIRST: from the first). 0 at the end, and when `after` left
+# the list meanwhile.
+pub fn sys_object_dirty_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(dirty(rdi, rsi, rdx as *DirtyRecord, r10))
+
+const DIRTY_MAX: i64 = 128
+
+fn dirty(id: u64, after: u64, out: *DirtyRecord, count: u64) -> Result<i64, Errno>
+    let facts: ObjectFacts = own_object(id)?
+    if count == 0 or (after != OBJECT_DIRTY_FIRST and after >= facts.pages)
+        return Err(Errno.Inval)
+    let most: i64 = if count < DIRTY_MAX as u64 then count as i64 else DIRTY_MAX
+    if uptr_check_write(out as *u8, (most * sizeof(DirtyRecord)) as u64) != 0
+        return Err(Errno.Fault)
+    var pages: [DIRTY_MAX]DirtyPage
+    let from: Option<u64> = if after == OBJECT_DIRTY_FIRST then None else Some(after)
+    let room: [DirtyPage] = @pages
+    match object_dirty(id, from, room.to(most))
+        Ok(n) =>
+            for i in 0..n
+                let p: DirtyPage = pages[i]
+                *(out + i) = DirtyRecord { page: p.page, is_cleaning: p.cleaning as u64 }
+            Ok(n)
+        Err(e) => Err(make_errno(e))
+
+# object_clean(*ObjectRun, count) -> how many pages have to be written: the
+# dirty ones of the runs, and those an earlier Clean named that was never
+# finished. No store is left on its way into one: the next store to it makes
+# it dirty again.
+pub fn sys_object_clean_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(each_run(rdi as *ObjectRun, rsi, RunJob.Clean))
+
+# object_clean_done(*ObjectRun, count) -> 0: what was read from the pages
+# after their last Clean is durable. One stored to since stays dirty.
+pub fn sys_object_clean_done_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(each_run(rdi as *ObjectRun, rsi, RunJob.CleanDone))
+
+# object_evict(*ObjectRun, count) -> how many pages were dropped: the clean
+# ones, unmapped everywhere, their frames free.
+pub fn sys_object_evict_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(each_run(rdi as *ObjectRun, rsi, RunJob.Evict))
+
+enum RunJob
+    Clean
+    CleanDone
+    Evict
+
+# Do `job` to each of the caller's `count` runs: the pages it changed, in
+# all. The runs are copied and checked before the first one is changed: a
+# round takes pages from the caller too, and the list may lie in one.
+fn each_run(list: *ObjectRun, count: u64, job: RunJob) -> Result<i64, Errno>
+    if count == 0 or count > OBJECT_RUNS_MAX as u64
+        return Err(Errno.Inval)
+    if uptr_check_read(list as *u8, count * sizeof(ObjectRun) as u64) != 0
+        return Err(Errno.Fault)
+    var runs: [OBJECT_RUNS_MAX]ObjectRun
+    for i in 0..count as i64
+        runs[i] = *(list + i)
+        own_run(runs[i].id, runs[i].first, runs[i].count)?
+    var changed: u64 = 0
+    for i in 0..count as i64
+        let run = PageRun { first: runs[i].first, count: runs[i].count }
+        match job
+            Clean => changed = changed + object_round(runs[i].id, run, Round.Clean)
+            Evict => changed = changed + object_round(runs[i].id, run, Round.Evict)
+            CleanDone => mark(runs[i].id, run, Mark.CleanDone)?
+    Ok(changed as i64)
+
+# ============================================================================
+# Mapping
+# ============================================================================
+
+# object_map(shm, index | OBJECT_MAP_*, offset, length) -> the address: map
+# `length` bytes from `offset` of the object that entry `index` of grant
+# page `shm` names, where the kernel finds room. No page is mapped until it
+# is touched. The mapping can do what the entry grants and no more. Perm
+# when the entry grants too little, `shm` is no grant page, or the caller has
+# a handle that can write it; NoEnt when it names no object; Inval for a range past the
+# object's end and for a flag there is not. NoMem at the most mappings a
+# process has (mm/filemap.ritz MAPPINGS_MAX).
+pub fn sys_object_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    answered(map_object(rdi, rsi, rdx, r10))
+
+fn map_object(packed: u64, what: u64, offset: u64, length: u64) -> Result<i64, Errno>
+    if (offset & (PAGE_SIZE - 1)) != 0 or length == 0 or length > LENGTH_MAX
+        return Err(Errno.Inval)
+    let shm: HeldShm = held_shm(packed)?
+    let name: u64 = shm_grants_of(shm.id)
+    let serves: bool = name != 0 and pager_serves(proc_current_pid()) == name
+    if name == 0 or (shm.rights & CAP_RIGHT_READ) == 0
+        return Err(Errno.Perm)
+    # Who can write the page, through whichever handle, could grant itself
+    # anything.
+    let pid: u32 = proc_current_pid() as u32
+    if not serves and cap_process_has_on(pid, CAP_TYPE_SHM, shm.id, CAP_RIGHT_WRITE)
+        return Err(Errno.Perm)
+    let grant: u64 = grant_at(shm.id, what & OBJECT_MAP_INDEX_MASK)?
+    let id: u64 = grant & GRANT_ID_MASK
+    match object_facts(id)
+        Some(facts) =>
+            if facts.pager != name
+                return Err(Errno.NoEnt)
+        None => return Err(Errno.NoEnt)
+    let flags: u32 = mapping_flags(what, grant, serves)?
+    let pages: u64 = (length + PAGE_SIZE - 1) / PAGE_SIZE
+    let base: u64 = user_mmap_reserve(pages)?
+    let slot: i32 = proc_current_slot()
+    filemap_add(slot, MapAsk {
+        base: base, pages: pages, object: id, first: offset / PAGE_SIZE, pml4: proc_at(slot).pml4,
+        pid: pid, flags: flags,
+    })?
+    fs_process_set_mmap_next(base + pages * PAGE_SIZE)
+    Ok(base as i64)
+
+const LENGTH_MAX: u64 = 1 << 47
+
+# Entry `index` of grant page `shm`, read once: its pager may change it at
+# any time. NoDev when the page is gone, Inval past its end.
+fn grant_at(shm: u64, index: u64) -> Result<u64, Errno>
+    if not shm_live(shm)
+        return Err(Errno.NoDev)
+    let frame: u64 = shm_page(shm, index / GRANTS_PER_PAGE)
+    if frame == 0
+        return Err(Errno.Inval)
+    Ok(atomic_load((phys_to_virt(frame) as *u64) + (index % GRANTS_PER_PAGE) as i64))
+
+# fault_recover(from, to, landing) -> 0: when the pager refuses a page that
+# the caller's instruction at an address from `from` up to `to` touches, the
+# caller goes on at `landing` with the errno, negative, in RAX. One such
+# point a process; `to` 0 takes it away.
+pub fn sys_fault_recover_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not uptr_in_user_space(rdi) or not uptr_in_user_space(rsi) or not uptr_in_user_space(rdx)
+        return Errno.Inval as i64
+    recovery_set(Recovery { from: rdi, to: rsi, landing: rdx })
+    0

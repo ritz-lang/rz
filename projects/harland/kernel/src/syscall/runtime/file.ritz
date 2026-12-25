@@ -12,7 +12,8 @@ import klog { klog, klog_serial_write_all, klog_pid1_is_boot_thread }
 import serial { StrView }
 import drivers.display.fbcon { fbcon_write }
 import tty.console { tty_console_read, tty_console_read_now, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_attach, tty_console_overruns }
-import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
+import mm.uptr { uptr_check_read, uptr_check_write }
+import mm.userlease { user_lease_held, user_lease_release }
 import fs.kfs {
     kfs_get, kfs_is_durable, kfs_errno,
     kfs_publish_enter, kfs_publish_leave,
@@ -28,10 +29,10 @@ import goliath.blob_id { BlobId }
 import fs.dirent { readdir_names }
 import fs.syscall {
     sys_close, sys_close_parked, fs_close_is_local,
-    sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir,
+    sys_fstat, sys_lseek, sys_mkdir,
     sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir,
     sys_unlink_at, sys_symlink_at,
-    sys_rename, sys_getdents64, is_fs_fd, is_null_fd, is_pipe_fd, is_pty_fd,
+    sys_rename, is_fs_fd, is_null_fd, is_pipe_fd, is_pty_fd,
     fs_pty_end, fs_pty_get_flags, fs_pty_set_flags, fs_pty_set_fg, fs_pty_overruns,
     fs_pty_winsize, fs_pty_set_winsize, fs_sync, sys_fsync, sys_ftruncate, sys_link,
     sys_chmod, sys_fchmod, sys_set_modified, SetModified, fs_fd_flags, fs_set_fd_flags
@@ -39,16 +40,20 @@ import fs.syscall {
 import fs.kfs { kfs_symlink, kfs_readlink }
 import fs.passage_tree { tree_passage_names }
 import fs.statfs { sys_statfs, Statfs }
+import syscall.runtime.fileio { dir_entries, fd_read_to, fd_write_from, listing_room }
 import syscall.runtime.pipe { pipe_read_now, pipe_read_wait, pipe_write_wait, pipe_write_now, pipe_changed }
 import syscall.runtime.pty { pty_read_now, pty_read_wait, pty_write_wait, pty_write_now, pty_changed }
 import tty.pty { PtyWinsize }
+import ritzlib.gvec { Vec }
 import ritzlib.span { span_from_ptr, span_from_vec }
 import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry, stat_passage }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
 import goliath.path { GOLIATH_PATH_MAX }
-import syscall.runtime.upath { UserPath, user_path_in, user_cstr_in, user_path_following }
+import syscall.runtime.upath {
+    UserPath, user_cstr_in, user_cstr_raw, user_path_following, user_path_in, user_text_raw,
+}
 import fs.links { Follow }
 import syscall.runtime.process { current_pid }
 import syscall.numbers { Syscall }
@@ -82,7 +87,7 @@ fn sys_readdir_impl(path_view: StrView, buf: *u8, buf_size: i64) -> i64
     # A pool's paths (/var and /home, the root pool's) are listed from it
     # (fs/kfs.ritz).
     if kfs_is_durable(path_view)
-        return match pool_readdir_names(path_view, out)
+        return match pool_readdir_to_user(path_view, out)
             Ok(n) => n
             Err(e) => e as i64
     let ns: *Namespace = kfs_get()
@@ -92,6 +97,19 @@ fn sys_readdir_impl(path_view: StrView, buf: *u8, buf_size: i64) -> i64
         Ok(id) => id
         Err(e) => return e as i64
     readdir_names(ns, @dir, out)
+
+# pool_readdir_names into the caller's `out`, checked again once the disk
+# has been read when it is in a file mapping (syscall/runtime/bounce.ritz).
+fn pool_readdir_to_user(path: StrView, out: Span<u8>) -> Result<i64, Errno>
+    if not user_lease_held()
+        return pool_readdir_names(path, out)
+    let room: Vec<u8> = listing_room(out)?
+    let names: [u8] = span_from_vec<u8>(@room)
+    let n: i64 = pool_readdir_names(path, names)?
+    if uptr_check_write(out.as_ptr(), n as u64) != 0
+        return Err(Errno.Fault)
+    out.to(n).copy_from(names.to(n))
+    Ok(n)
 
 # readdir of a pool directory: its names into `out`, each NUL-terminated,
 # as many whole names as fit, page by page: the bytes written.
@@ -208,8 +226,6 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
     let view: NsView = cap_ns_view(current_pid(), path, CAP_RIGHT_READ)
     if view == NsView.Outside
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
-    if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
-        return PathAttempt { forward: false, value: Errno.Fault as i64 }
     if view == NsView.Passage
         return PathAttempt { forward: false, value: stat_to_user(stat_passage(), rdx as *Stat) }
     if route_is_null(path)
@@ -254,8 +270,6 @@ fn refused_or_forward(e: Errno, here: bool) -> PathAttempt
 # does; the console fds' stays ungated, as their read and write do.
 pub fn sys_fstat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = rdi as i32
-    if uptr_check_write(rsi as *u8, sizeof(Stat) as u64) != 0
-        return Errno.Fault as i64
     if is_fs_fd(fd) and not cap_process_has_any(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ | CAP_RIGHT_WRITE)
         klog("[syscall] fstat denied (no namespace capability)\n")
         return Errno.Perm as i64
@@ -263,9 +277,12 @@ pub fn sys_fstat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Some(st) => return stat_to_user(st, rsi as *Stat)
         None => return Errno.BadF as i64
 
-# Write `st` to the caller's record `out` (checked writable): stat's and
-# fstat's 0.
+# Write `st` to the caller's record `out`: stat's and fstat's 0, or Fault.
+# Checked here, when the disk has been read: a call holds no user page while
+# it waits for that.
 fn stat_to_user(st: Stat, out: *Stat) -> i64
+    if uptr_check_write(out as *u8, sizeof(Stat) as u64) != 0
+        return Errno.Fault as i64
     *out = st
     0
 
@@ -332,16 +349,13 @@ pub fn sys_openat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if (flags & O_CREAT) != 0 and not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] openat(O_CREAT) denied (no create right)\n")
         return Errno.Perm as i64
-    # SECURITY: validate and measure the NUL-terminated path once; openat
-    # composes it into a kernel buffer before anything resolves it.
-    let path_len: i64 = uptr_validate_string(rsi as *u8, 4096)
-    if path_len < 0
-        return Errno.Fault as i64
-    let path: StrView = StrView { ptr: rsi as *u8, len: path_len }
+    let path_arg: UserPath = match user_cstr_raw(rsi)
+        Ok(p) => p
+        Err(e) => return e as i64
     let base: StrView = match at_base(rdi as i32)
         Ok(b) => b
         Err(e) => return e as i64
-    return sys_open_at(base, path, flags, r10 as u32)
+    return sys_open_at(base, path_arg.view(), flags, r10 as u32)
 
 # mkdirat(dirfd, path, mode): as mkdir, with the path relative to `dirfd`
 # (or the cwd) and `mode` the new directory's permission bits.
@@ -349,22 +363,13 @@ pub fn sys_mkdirat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] mkdirat denied (no namespace capability)\n")
         return Errno.Perm as i64
-    let path_len: i64 = uptr_validate_string(rsi as *u8, 4096)
-    if path_len < 0
-        return Errno.Fault as i64
-    let path: StrView = StrView { ptr: rsi as *u8, len: path_len }
+    let path_arg: UserPath = match user_cstr_raw(rsi)
+        Ok(p) => p
+        Err(e) => return e as i64
     let base: StrView = match at_base(rdi as i32)
         Ok(b) => b
         Err(e) => return e as i64
-    return sys_mkdir_at(base, path, rdx as u32)
-
-# A NUL-terminated syscall path of at most 4096 bytes, checked readable and
-# measured once: Fault when it is not.
-fn user_at_path(addr: u64) -> Result<StrView, Errno>
-    let len: i64 = uptr_validate_string(addr as *u8, 4096)
-    if len < 0
-        return Err(Errno.Fault)
-    Ok(StrView { ptr: addr as *u8, len: len })
+    return sys_mkdir_at(base, path_arg.view(), rdx as u32)
 
 # unlinkat(dirfd, path, flags): as unlink, or as rmdir with AT_REMOVEDIR,
 # with the path relative to `dirfd` (or the cwd). A link at the last name is
@@ -373,13 +378,13 @@ pub fn sys_unlinkat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE)
         klog("[syscall] unlinkat denied (no namespace capability)\n")
         return Errno.Perm as i64
-    let path: StrView = match user_at_path(rsi)
+    let path_arg: UserPath = match user_cstr_raw(rsi)
         Ok(p) => p
         Err(e) => return e as i64
     let base: StrView = match at_base(rdi as i32)
         Ok(b) => b
         Err(e) => return e as i64
-    errno_rc(sys_unlink_at(base, path, rdx as i32))
+    errno_rc(sys_unlink_at(base, path_arg.view(), rdx as i32))
 
 # symlinkat(target, dirfd, path): as symlink, with the link's name relative
 # to `dirfd` (or the cwd), both NUL-terminated as Linux's. Exist when the
@@ -388,18 +393,18 @@ pub fn sys_symlinkat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] symlinkat denied (no namespace capability)\n")
         return Errno.Perm as i64
-    let target: StrView = match user_at_path(rdi)
+    let target: UserPath = match user_cstr_raw(rdi)
         Ok(t) => t
         Err(e) => return e as i64
     if target.len == 0
         return Errno.NoEnt as i64
-    let path: StrView = match user_at_path(rdx)
+    let path_arg: UserPath = match user_cstr_raw(rdx)
         Ok(p) => p
         Err(e) => return e as i64
     let base: StrView = match at_base(rsi as i32)
         Ok(b) => b
         Err(e) => return e as i64
-    errno_rc(sys_symlink_at(base, path, target))
+    errno_rc(sys_symlink_at(base, path_arg.view(), target.view()))
 
 # unlink(path, len) and rmdir(path, len): Linux's numbers, the path as bytes
 # and length like mkdir's. Removing an entry needs CAP_RIGHT_DELETE in the
@@ -456,20 +461,16 @@ pub fn sys_symlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] symlink denied (no namespace capability)\n")
         return Errno.Perm as i64
-    if rsi == 0
-        return Errno.NoEnt as i64
-    if rsi >= GOLIATH_PATH_MAX as u64
-        return Errno.NameTooLong as i64
-    if uptr_check_read(rdi as *u8, rsi) != 0
-        return Errno.Fault as i64
-    let target: StrView = StrView { ptr: rdi as *u8, len: rsi as i64 }
+    let target: UserPath = match user_text_raw(rdi, rsi)
+        Ok(t) => t
+        Err(e) => return e as i64
     let path_arg: UserPath = match user_path_in(rdx, r10, Follow.Parents)
         Ok(p) => p
         Err(e) => return e as i64
     let path: StrView = path_arg.view()
     if route_is_sys(path) or not cap_ns_allows(current_pid(), path, CAP_RIGHT_CREATE)
         return Errno.Perm as i64
-    errno_rc(kfs_symlink(path, target))
+    errno_rc(kfs_symlink(path, target.view()))
 
 # readlink(path, path_len, buf, buf_len): the target of the link at `path`
 # into `buf`, cut to `buf_len` as readlink(2)'s, with no NUL: the bytes
@@ -512,12 +513,12 @@ fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> Path
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
-    if uptr_check_write(rdx as *u8, r10) != 0
-        return PathAttempt { forward: false, value: Errno.Fault as i64 }
     var target_buf: [GOLIATH_PATH_MAX]u8
     let target: StrView = match kfs_readlink(path, @target_buf)
         Ok(t) => t
         Err(e) => return refused_or_forward(e, sys_here)
+    if uptr_check_write(rdx as *u8, r10) != 0
+        return PathAttempt { forward: false, value: Errno.Fault as i64 }
     let n: i64 = if (target.len as u64) < r10 then target.len else r10 as i64
     let out: Span<u8> = span_from_ptr<u8>(rdx as *u8, n)
     for i in 0..n
@@ -603,6 +604,7 @@ pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             if msec > (9223372036854775807 - mnsec) / 1000000000
                 return Errno.Inval as i64
             when = SetModified.At(msec * 1000000000 + mnsec)
+    user_lease_release()
     errno_rc(sys_set_modified(path, when))
 
 # statfs(path, path_len, *Statfs): Linux's number, the path as bytes and
@@ -617,10 +619,10 @@ pub fn sys_statfs_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = path_arg.view()
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
         return Errno.Perm as i64
-    if uptr_check_write(rdx as *u8, sizeof(Statfs) as u64) != 0
-        return Errno.Fault as i64
     match sys_statfs(path)
         Ok(st) =>
+            if uptr_check_write(rdx as *u8, sizeof(Statfs) as u64) != 0
+                return Errno.Fault as i64
             *(rdx as *Statfs) = st
             0
         Err(e) => e as i64
@@ -630,6 +632,8 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = rdi as i32
     let buf: *u8 = rsi as *u8
     let len: i64 = rdx as i64
+    if len < 0
+        return Errno.Inval as i64
 
     # SECURITY: Validate user buffer is readable
     if len > 0
@@ -656,7 +660,7 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_WRITE)
             klog("[syscall] write denied (no namespace capability)\n")
             return Errno.Perm as i64
-        let written: i64 = sys_fs_write(fd, buf, len as u64)
+        let written: i64 = fd_write_from(fd, span_from_ptr<u8>(buf, len))
         proc_count_io(proc_current_slot(), IoDir.Write, written)
         return written
 
@@ -695,6 +699,8 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = rdi as i32
     let buf: *u8 = rsi as *u8
     let count: i64 = rdx as i64
+    if count < 0
+        return Errno.Inval as i64
 
     # SECURITY: Validate user buffer is writable
     if count > 0
@@ -719,7 +725,7 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
             klog("[syscall] read denied (no namespace capability)\n")
             return Errno.Perm as i64
-        let read: i64 = read_file(fd, buf, count as u64)
+        let read: i64 = read_file(fd, span_from_ptr<u8>(buf, count))
         proc_count_io(proc_current_slot(), IoDir.Read, read)
         return read
 
@@ -730,16 +736,16 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # The console: sleeps until a line (or, raw, a byte) arrives.
     return tty_console_read(buf, count)
 
-# sys_fs_read, on the BSP when the copy the fd holds went stale after entry
+# fd_read_to, on the BSP when the copy the fd holds went stale after entry
 # let the call run on an AP. Entry counted it as local; this notes the
 # forward.
-fn read_file(fd: i32, buf: *u8, count: u64) -> i64
-    let here: i64 = sys_fs_read(fd, buf, count)
+fn read_file(fd: i32, out: [u8]) -> i64
+    let here: i64 = fd_read_to(fd, out)
     if here != Errno.Again as i64 or cpu_index() == PROC_BSP_CPU
         return here
     forwards_note_late(Syscall.Read as u64, cpu_index(), forwards_caller())
     sched_forward()
-    let there: i64 = sys_fs_read(fd, buf, count)
+    let there: i64 = fd_read_to(fd, out)
     sched_return_home()
     there
 
@@ -799,7 +805,7 @@ pub fn sys_getdents64_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # writable user memory.
     if rdx > 0 and uptr_check_write(rsi as *u8, rdx) != 0
         return Errno.Fault as i64
-    match sys_getdents64(rdi as i32, span_from_ptr<u8>(rsi as *u8, rdx as i64))
+    match dir_entries(rdi as i32, span_from_ptr<u8>(rsi as *u8, rdx as i64))
         Ok(n) => n
         Err(e) => e as i64
 

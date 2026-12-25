@@ -130,6 +130,7 @@ itself.
    - [cpu](#cpu) - x86_64 instructions: TSC, CPUID, XCR0, pause, optimisation barriers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
+   - [filepager](#filepager) - Memory objects: a file's pages, mapped by programs and filled by a pager (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
    - [profiler](#profiler) - Sample a process's CPU time with the kernel's profiler (Harland)
    - [trace](#trace) - Read one process's syscall events (Harland)
@@ -3589,6 +3590,55 @@ pub fn main() -> i32
             shm.revoke()
         Err(_) => pass                  # NoSys off Harland
     0
+```
+
+### filepager
+
+**Module**: `ritzlib.filepager`
+
+A memory object holds a file's pages. One process, its **pager**, makes it,
+fills it and writes it back; any other maps it, and waits at a page that is
+not there until the pager supplies it (Harland; on Linux every operation but
+`copy_mapped` is `Err(NoSys)`). The rules are
+`projects/harland/docs/STORAGE_SERVICE.md` sections 4.2 and 5.4 to 5.8.
+
+A mapper needs a `Shm` handle to a page of grants, with the read right alone:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `map_object` | `fn(grants: @Shm, index: u32, kind: MapKind, offset: u64, len: i64) -> Result<[u8], Errno>` | Map part of the object that entry `index` names. `MapKind` is `Read`, `Write`, `Private`, `Execute`, `Header` or `HeaderWrite`. `Err(Perm)` when the entry grants less, `Err(NoEnt)` when it names no object, `Err(Inval)` past the object's end |
+| `copy_mapped` | `fn(dst: [u8], src: [u8]) -> Result<(), Errno>` | Copy to or from a mapping; a page the pager refuses is its errno. Any other touch of such a page ends the process |
+| `grant_word` | `fn(id: u64, rights: u64) -> u64` | A grant page's entry, with `GRANT_*` of `ritzlib.harland.abi` |
+
+A pager holds a `CAP_TYPE_PAGER` seed. `FilePager` has one method a kernel
+operation:
+
+| Member | Signature | What it does |
+|--------|-----------|--------------|
+| `FilePager.serve` | `fn(latch: @Shm) -> Result<FilePager, Errno>` | Serve the capability's name; DATA on `latch` says a fault waits. `Err(Busy)` while another process does |
+| `latch` | `fn() -> u64` | The packed handle to wait on |
+| `faults` | `fn(room: [ObjectFault]) -> Result<[ObjectFault], Errno>` | The next faults, each told once; read until none is left |
+| `publish_grants` | `fn(grants: @Shm) -> Result<(), Errno>` | A page of `grant_word`s for a client |
+| `make` | `fn(spec: ObjectSpec) -> Result<u64, Errno>` | One object: its id |
+| `objects` | `fn() -> ObjectWalk` | A walk of the name's objects, an earlier pager's too: `walk.next()` is `Result<Option<ObjectRecord>, Errno>` |
+| `supply` | `fn(at: ObjectPage, bytes: [u8], space: Space) -> Result<i64, Errno>` | Give whole pages of the caller's memory to the object, which leaves zeroed ones in their place: how many it took |
+| `set_space` | `fn(run: ObjectRun, space: Space) -> Result<(), Errno>` | Whether a store to the pages may go ahead without asking |
+| `refuse` | `fn(run: ObjectRun, why: Errno) -> Result<i64, Errno>` | Fail the faults that wait for the pages |
+| `dirty` | `fn(id: u64, after: Option<u64>, room: [DirtyRecord]) -> Result<[DirtyRecord], Errno>` | Pages stored to and not yet written, oldest first |
+| `clean`, `clean_done` | `fn(runs: [ObjectRun])` | A writeback's start (`Result<i64, Errno>`, pages to write) and end (`Result<(), Errno>`) |
+| `evict` | `fn(runs: [ObjectRun]) -> Result<i64, Errno>` | Drop clean pages |
+| `revoke` | `fn(id: u64, why: Errno, when: RevokeWhen) -> Result<(), Errno>` | End the object |
+
+```ritz
+import ritzlib.errno { Errno }
+import ritzlib.filepager { MapKind, copy_mapped, map_object }
+import ritzlib.shm { Shm }
+
+# The first bytes of the file entry 0 of `grants` names, or why the pager
+# has no such page.
+fn read_start(grants: @Shm, out: [u8]) -> Result<(), Errno>
+    let file: [u8] = map_object(grants, 0, MapKind.Read, 0, out.len)?
+    copy_mapped(out, file)
 ```
 
 ### profiler
