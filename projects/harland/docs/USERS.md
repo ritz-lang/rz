@@ -344,6 +344,17 @@ added later, and the passphrase slot can stay as a fallback for TPM. The
 unlock client and keyslot code are FDE's (E2, E3): they wrap the machine
 key instead of a block-device key.
 
+The keyslots are in the pool's own labels, in the clear
+([`GOLIATH2_FORMAT.md`](../../goliath/docs/GOLIATH2_FORMAT.md) section 12.1):
+slot 0 for the passphrase and slot 1 for a recovery code, made with the pool
+and shown once. At boot the kernel finds a sealed pool by its labels and
+waits; the unlock client asks for the passphrase or the recovery code before
+prismd starts and installs the machine key with `BlockKeyInstall`; the
+kernel mounts the pool with it (`kernel/src/fs/sealed_pool.ritz`). Three
+wrong passphrases halt the boot. The kernel keeps the key while the pool is
+mounted, to open it again after a failed commit, and wipes it with every key
+derived from it as the machine ends. The root pool (`root=`) is not sealed.
+
 Pool metadata is encrypted, so scrub, check and repair now need the
 machine key. They never need a user key: a user dataset's Refs hash its
 ciphertext, so its blocks can be checked and repaired while it is locked.

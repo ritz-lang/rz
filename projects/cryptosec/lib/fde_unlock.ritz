@@ -6,6 +6,10 @@
 #   KEK --ChaCha20-Poly1305 open of the slot--> master key
 #   master key --HKDF-SHA256(volume uuid, "fde-v1")--> cipher key
 #
+# A Goliath pool's keyslots (`fde_header`, KeyUse.Pool) stop one step
+# earlier: the master key is the pool's machine key, which the kernel hands to
+# the pool as it is.
+#
 # The header parser (`fde_header`) decoded the slot and built the associated
 # data the tag binds; this module derives the KEK from the passphrase and the
 # slot's stored cost, opens the slot, and derives the cipher key. It never
@@ -19,10 +23,11 @@
 
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 import argon2 { Argon2Inputs, Argon2Params, Argon2Error }
-import fde_header { Header, HeaderError, KdfParams, Keyslot, MasterKey, keyslot_open }
+import fde_header { Header, HeaderError, KdfParams, KeyUse, Keyslot, MasterKey, keyslot_open }
+import fde_recovery { RecoveryCode }
 import hkdf { Hkdf }
 
 # The largest passphrase the client accepts. The slot's KDF cost is the real
@@ -172,6 +177,13 @@ fn derive_cipher_key(master: @MasterKey,
         Ok(_) => Ok(CipherKey { bytes: out })
         Err(_) => Err(UnlockError.Header(HeaderError.CryptoRefused))
 
+# A pool's machine key: the master key's own bytes.
+fn machine_key(master: @MasterKey) -> Result<CipherKey, UnlockError>
+    var key: CipherKey = CipherKey { bytes: [0; CIPHER_KEY_BYTES] }
+    match master.copy_to(@key.bytes)
+        Ok(_) => Ok(key)
+        Err(e) => Err(UnlockError.Header(e))
+
 # The whole schedule: validate the passphrase, read slot `index` of
 # `header`, derive the KEK from its stored cost, open it, and derive the
 # cipher key bound to the volume. `passphrase` is a view the caller owns;
@@ -200,11 +212,45 @@ pub fn unlock_secret(secret: Span<u8>, header: @Header,
     defer kek_view.secure_zero()
     let opened: Result<MasterKey, HeaderError> = keyslot_open(kek, index, header, @slot)
     match opened
-        Ok(master) => derive_cipher_key(@master, header.volume_uuid())
+        Ok(master) =>
+            match header.key_use()
+                KeyUse.Volume(_) => derive_cipher_key(@master, header.volume_uuid())
+                KeyUse.Pool => machine_key(@master)
         Err(e) =>
             match e
                 SlotAuthenticationFailed => Err(UnlockError.WrongPassphrase)
                 _ => Err(UnlockError.Header(e))
+
+# The key `secret` opens from any live slot of `header`: a credential whose
+# position is not known. Err(WrongPassphrase) when it opens none.
+fn unlock_any(secret: Span<u8>, header: @Header) -> Result<CipherKey, UnlockError>
+    for index in 0..header.keyslot_count()
+        if not header.is_live(index)
+            continue
+        match unlock_secret(secret, header, index)
+            Ok(key) => return Ok(key)
+            Err(e) =>
+                match e
+                    WrongPassphrase => pass
+                    _ => return Err(e)
+    Err(UnlockError.WrongPassphrase)
+
+# The key the line typed at the prompt opens: the passphrase of slot `index`,
+# or a recovery code, whose slot is found by trying each. A line that reads as
+# a recovery code and opens nothing as one is tried as the passphrase too,
+# since a volume may have been given that text.
+pub fn unlock_typed(line: Span<u8>, header: @Header,
+                    index: i64) -> Result<CipherKey, UnlockError>
+    match RecoveryCode.parse(strview_from_bytes(line))
+        Ok(code) =>
+            match unlock_any(code.secret(), header)
+                Ok(key) => return Ok(key)
+                Err(e) =>
+                    match e
+                        WrongPassphrase => pass
+                        _ => return Err(e)
+        Err(_) => pass                  # not a recovery code: a passphrase
+    unlock(line, header, index)
 
 # The wait before the next attempt after `failed_attempts` consecutive
 # failures: 0 before any failure, then RETRY_BASE_MS doubling to

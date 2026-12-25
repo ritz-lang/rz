@@ -42,6 +42,13 @@
 # `--key FILE`, anywhere after the command, names the machine key: a file
 # of 32 bytes. format seals the new pool under it; every other command
 # needs it for a pool formatted so.
+#
+# `--passphrase-file FILE` stands in for `--key`: a file of one line. format
+# seals the new pool under a random machine key that the line opens, and
+# prints a recovery code, once, that opens it too; `--kdf-memory-kib`,
+# `--kdf-passes` and `--kdf-lanes` fix the Argon2id cost it otherwise
+# calibrates to this machine. Every other command takes the passphrase or the
+# recovery code. A secret is never an argument.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { prints }
@@ -51,15 +58,21 @@ import ritzlib.span { span_from_vec }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.span { Span }
+import ritzlib.int_ops { parse_int }
 import ritzlib.strview { StrView }
 import ritzlib.time { now }
 import goliath.pool { FormatOptions }
 import goliath.pool_dump { DumpPart }
 import goliath.pool_key { MachineKey }
+import cryptosec.fde_format { calibrate_passes }
+import cryptosec.fde_header { KdfParams }
+import cryptosec.fde_recovery { RecoveryCode, RecoveryText }
+import cryptosec.fde_unlock { Passphrase }
 import goliath.pool_image {
-    ImageError, dataset_key_load, machine_key_load, image_format, image_check, image_dump,
-    image_import, image_list, image_datasets, image_snapshots, image_pack, image_cat,
-    image_export_g1, image_damage, image_rollback,
+    ImageError, dataset_key_load, machine_key_load, passphrase_load, image_unlock,
+    image_format_locked, image_format, image_check, image_dump, image_import, image_list,
+    image_datasets, image_snapshots, image_pack, image_cat, image_export_g1, image_damage,
+    image_rollback,
     image_salvage_list, image_salvage_export, image_scrub, image_locate
 }
 import goliath.uberblock_ring { RingState }
@@ -77,9 +90,18 @@ const EXPORT_ARGS: StrView = "IMAGE [IMAGE] --txg T DIR [--scan] [--home NAME=KE
 # The images a pool takes: one, or two for Mirror(2).
 const MAX_IMAGES: i64 = 2
 
+# The Argon2id cost of a new pool's keyslots: the memory and lanes, and how
+# long one derivation takes here when no pass count is given.
+const KDF_MEMORY_KIB: u32 = 65536
+const KDF_LANES: u32 = 4
+const KDF_TARGET_MS: i64 = 500
+
 const KIB: i64 = 1024
 const NS_PER_SEC: i64 = 1000000000
 const NS_PER_US: i64 = 1000
+
+const COST_NEEDS: StrView = "the --kdf options go with format --passphrase-file"
+const FORMAT_TAKES: StrView = "format takes IMAGE [IMAGE] --size N"
 
 fn print_usage()
     print("usage: goliath2 format IMAGE [IMAGE] --size N[K|M|G]\n")
@@ -97,6 +119,8 @@ fn print_usage()
     print("       goliath2 salvage list IMAGE [IMAGE]\n")
     print("       goliath2 salvage export {EXPORT_ARGS}\n")
     print("  --key FILE: the pool's 32-byte machine key\n")
+    print("  --passphrase-file FILE: the line that opens it, or the recovery code\n")
+    print("  --kdf-memory-kib N --kdf-passes N --kdf-lanes N: format's keyslot cost\n")
     print("  --home NAME=KEYFILE: a file of the 32-byte key of NAME's home; goliath2 cannot get\n")
     print("      that key out of authd's account store, where a password seals it\n")
 
@@ -127,16 +151,82 @@ fn parse_size(text: StrView) -> Option<i64>
 fn image_count_ok(images: Span<StrView>) -> bool
     images.len >= 1 and images.len <= MAX_IMAGES
 
+# The identity of a new pool: a random id, made now.
+fn new_pool() -> Option<FormatOptions>
+    var opts: FormatOptions = FormatOptions { pool_id: [0; 16], time_ns: 0 }
+    if random_fill(@opts.pool_id).is_err()
+        return None
+    let tv = now()
+    opts.time_ns = (tv.tv_sec * NS_PER_SEC + tv.tv_usec * NS_PER_US) as u64
+    Some(opts)
+
+# The keyslot cost options as given: each absent unless named.
+struct CostFlags
+    memory_kib: Option<u32>
+    passes: Option<u32>
+    lanes: Option<u32>
+
+impl CostFlags
+    fn none() -> CostFlags
+        CostFlags { memory_kib: None, passes: None, lanes: None }
+
+    fn given(self: @CostFlags) -> bool
+        self.memory_kib.is_some() or self.passes.is_some() or self.lanes.is_some()
+
+    # The cost to store: calibrated to this machine unless a pass count is
+    # given. None for one no keyslot may hold.
+    fn params(self: @CostFlags) -> Option<KdfParams>
+        let memory: u32 = self.memory_kib.unwrap_or(KDF_MEMORY_KIB)
+        let lanes: u32 = self.lanes.unwrap_or(KDF_LANES)
+        let made = match self.passes
+            Some(passes) => KdfParams.new(memory, passes, lanes)
+            None =>
+                match calibrate_passes(memory, lanes, KDF_TARGET_MS)
+                    Ok(params) => return Some(params)
+                    Err(_) => return None
+        match made
+            Ok(params) => Some(params)
+            Err(_) => None
+
+# Format a pool that `line` opens, and print its recovery code.
+fn cmd_format_locked(args: Span<StrView>, line: @Passphrase, cost: @CostFlags) -> i32
+    let flag: i64 = args.len - 2
+    if args.len < 5 or not args[flag].eq("--size") or not image_count_ok(args[2..flag])
+        return usage_error(FORMAT_TAKES)
+    let bytes: i64 = match parse_size(args[flag + 1])
+        Some(n) => n
+        None => return usage_error("--size wants a positive byte count")
+    let params: KdfParams = match cost.params()
+        Some(p) => p
+        None => return usage_error("no keyslot may have that --kdf cost")
+    let opts: FormatOptions = match new_pool()
+        Some(o) => o
+        None => return usage_error("no randomness for the pool id")
+    match image_format_locked(args[2..flag], bytes, @opts, line, params)
+        Ok(code) => print_recovery_code(@code)
+        Err(why) => failed(@why)
+
+# The recovery code, the one secret this program prints. A failed write is a
+# failure: the code cannot be had again.
+fn print_recovery_code(code: @RecoveryCode) -> i32
+    let text: RecoveryText = code.text()
+    let out: Fd = fd_stdout()
+    let parts: [3]StrView = ["recovery code: ", text.as_view(), "\n"]
+    for part in parts
+        match out.write_all(part.as_bytes())
+            Ok(_) => pass
+            Err(_) =>
+                eprint("goliath2: the recovery code could not be printed; format again\n")
+                return EXIT_USAGE
+    EXIT_CLEAN
+
 fn cmd_format(images: Span<StrView>, size: StrView, key: Option<@MachineKey>) -> i32
     let bytes: i64 = match parse_size(size)
         Some(n) => n
         None => return usage_error("--size wants a positive byte count")
-    var opts: FormatOptions = FormatOptions { pool_id: [0; 16], time_ns: 0 }
-    match random_fill(@opts.pool_id)
-        Ok(_) => pass
-        Err(_) => return usage_error("no randomness for the pool id")
-    let tv = now()
-    opts.time_ns = (tv.tv_sec * NS_PER_SEC + tv.tv_usec * NS_PER_US) as u64
+    let opts: FormatOptions = match new_pool()
+        Some(o) => o
+        None => return usage_error("no randomness for the pool id")
     match image_format(images, bytes, @opts, key)
         Ok(_) => EXIT_CLEAN
         Err(why) => failed(@why)
@@ -501,26 +591,114 @@ fn dump_part(flag: StrView) -> Option<DumpPart>
         "--tree" => Some(DumpPart.Tree)
         _ => None
 
-pub fn main(argv: Span<StrView>) -> i32
-    var rest: Vec<StrView> = vec_new<StrView>()
-    var key_path: Option<StrView> = None
+# What opens the pool's machine key, as the arguments name it.
+enum KeySource
+    Unsealed
+    KeyFile(StrView)
+    PassphraseFile(StrView)
+
+# The options that may stand anywhere, and the arguments they leave.
+struct Options
+    rest: Vec<StrView>
+    source: KeySource
+    cost: CostFlags
+
+# The options of `argv`; an Err is what is wrong with them.
+fn options_of(argv: Span<StrView>) -> Result<Options, StrView>
+    var out: Options = Options {
+        rest: vec_new<StrView>(),
+        source: KeySource.Unsealed,
+        cost: CostFlags.none(),
+    }
     var i: i64 = 0
     while i < argv.len
-        if argv[i].eq("--key")
-            if i + 1 >= argv.len
-                return usage_error("--key takes a key file")
-            key_path = Some(argv[i + 1])
-            i += 2
+        let name: StrView = argv[i]
+        if not is_global(name)
+            out.rest.push(name)
+            i += 1
             continue
-        rest.push(argv[i])
-        i += 1
-    let args: Span<StrView> = span_from_vec<StrView>(@rest)
-    match key_path
-        Some(path) =>
+        if i + 1 >= argv.len
+            return Err(lacks_value(name))
+        let value: StrView = argv[i + 1]
+        i += 2
+        match name
+            "--key" => out.source = one_source(out.source, KeySource.KeyFile(value))?
+            "--passphrase-file" =>
+                out.source = one_source(out.source, KeySource.PassphraseFile(value))?
+            "--kdf-memory-kib" => out.cost.memory_kib = Some(cost_of(value)?)
+            "--kdf-passes" => out.cost.passes = Some(cost_of(value)?)
+            "--kdf-lanes" => out.cost.lanes = Some(cost_of(value)?)
+            _ => unreachable("is_global named it")
+    Ok(out)
+
+fn lacks_value(name: StrView) -> StrView
+    if name.eq("--key") then "--key takes a key file" else "an option lacks its value"
+
+fn is_global(name: StrView) -> bool
+    match name
+        "--key" => true
+        "--passphrase-file" => true
+        "--kdf-memory-kib" => true
+        "--kdf-passes" => true
+        "--kdf-lanes" => true
+        _ => false
+
+# A keyslot cost option's value.
+fn cost_of(text: StrView) -> Result<u32, StrView>
+    match parse_int<u32>(text, 10)
+        Ok(n) => Ok(n)
+        Err(_) => Err("a --kdf cost is a number")
+
+# `next`, when no other source of the key was named before it.
+fn one_source(before: KeySource, next: KeySource) -> Result<KeySource, StrView>
+    match before
+        KeySource.Unsealed => Ok(next)
+        KeySource.KeyFile | KeySource.PassphraseFile =>
+            Err("give one of --key and --passphrase-file, once")
+
+# Where the first image of the command `args` is: any one of a pool's
+# devices has its keyslots. None for a command that opens no pool.
+fn first_image(args: Span<StrView>) -> Option<StrView>
+    if args.len < 3
+        return None
+    let at: i64 = match args[1]
+        "import" => 3
+        "salvage" => 3
+        "pack" => return None
+        _ => 2
+    if at < args.len then Some(args[at]) else None
+
+# Run the command on the pool that the line in the file at `path` opens.
+fn run_with_passphrase(args: Span<StrView>, path: StrView, cost: @CostFlags) -> i32
+    let line: Passphrase = match passphrase_load(path)
+        Ok(p) => p
+        Err(why) => return failed(@why)
+    if args.len > 1 and args[1].eq("format")
+        return cmd_format_locked(args, @line, cost)
+    if cost.given()
+        return usage_error(COST_NEEDS)
+    let image: StrView = match first_image(args)
+        Some(p) => p
+        None => return usage_error("that command takes no --passphrase-file")
+    var one: [1]StrView = [image]
+    match image_unlock(@one, @line)
+        Ok(key) => run(args, Some(@key))
+        Err(why) => failed(@why)
+
+pub fn main(argv: Span<StrView>) -> i32
+    let opts: Options = match options_of(argv)
+        Ok(o) => o
+        Err(why) => return usage_error(why)
+    let args: Span<StrView> = span_from_vec<StrView>(@opts.rest)
+    match opts.source
+        KeySource.PassphraseFile(path) => run_with_passphrase(args, path, @opts.cost)
+        KeySource.KeyFile(path) =>
+            if opts.cost.given()
+                return usage_error(COST_NEEDS)
             match machine_key_load(path)
                 Ok(key) => run(args, Some(@key))
                 Err(why) => failed(@why)
-        None => run(args, None)
+        KeySource.Unsealed => if opts.cost.given() then usage_error(COST_NEEDS) else run(args, None)
 
 fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
     if args.len < 2
@@ -537,7 +715,7 @@ fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
         "format" =>
             let flag: i64 = args.len - 2
             if args.len < 5 or not args[flag].eq("--size") or not image_count_ok(args[2..flag])
-                return usage_error("format takes IMAGE [IMAGE] --size N")
+                return usage_error(FORMAT_TAKES)
             cmd_format(args[2..flag], args[flag + 1], key)
         "check" =>
             if not image_count_ok(args[2..args.len])

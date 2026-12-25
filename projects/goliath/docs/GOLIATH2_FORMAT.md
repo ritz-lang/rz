@@ -79,8 +79,9 @@ is `LABEL_BLOCK_SIZE = 4096` bytes (`src/label.ritz`):
 | 64 | 8 | device size | bytes, when the pool was formatted: its layout |
 | 72 | 8 | chunk size | blocks |
 | 80 | 32 | hash | under the label's hash id |
+| 112 | 812 | machine-key keyslots | a sealed pool's keyslot record (section 12.1), or zero for none |
 
-The block is zero past byte 112. `label_decode` refuses a short block, a
+The block is zero past byte 924, and past 112 in a pool that is not sealed. `label_decode` refuses a short block, a
 wrong magic (`BadMagic`) or version (`BadVersion`), a hash id other than
 1 or 2, an incompatible feature bit this reader does not know
 (`BadFeature`), a device smaller than
@@ -1835,6 +1836,23 @@ copy, the resilver of a lagging device (`pool_copies.ritz`) copies sealed
 blocks as raw bytes, needing no key. It leaves alone a key table whose
 copy did not verify in the copy it resilvers from, since the lagging
 device's copy may be the only good one.
+
+**The keyslots** (F5, `src/label.ritz`, `src/pool_keyslots.ritz`) let a
+passphrase or a recovery code stand in for the 32-byte key. They are FDE's
+header record (harland
+[`FULL_DISK_ENCRYPTION.md`](../../harland/docs/FULL_DISK_ENCRYPTION.md),
+"On-disk header and keyslots") at bytes 112 to 924 of each label, with
+cipher id 3 (a pool), the pool id for the volume UUID and a zero payload
+geometry. A slot's tag covers those fields, so a slot copied to another pool
+or presented as a volume's does not open. An opened slot's master key *is*
+the machine key: no second derivation, since the key table's salts already
+separate every use. `goliath2 format --passphrase-file FILE` draws the
+machine key, fills slot 0 for the passphrase and slot 1 for a recovery code,
+and prints the code once. A pool may instead be sealed under a key its
+caller keeps (`--key FILE`), and then has no keyslots. All four labels carry
+the same record. The label's hash is not keyed: someone who can write the
+disk can remove the keyslots or replace the pool, as they can FDE's header,
+but cannot learn the key or make another one open this pool.
 
 **Nonces never repeat.** Each mount that writes adds an entry with a salt
 from the system's random source and seals everything under that new index,

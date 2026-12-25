@@ -9,6 +9,10 @@
 # Encrypted, so the unlock client names its error and the plain mount never
 # claims, or formats, a damaged encrypted volume as a foreign disk.
 #
+# A device without the magic may hold a pool sealed under a machine key,
+# which its labels say (goliath docs/GOLIATH2_FORMAT.md): that is Sealed, and
+# waits for its key the same way.
+#
 # Pure: reads only the SectorRead it is handed, so
 # test/test_storage_detect.ritz runs it on the host.
 
@@ -16,6 +20,10 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import syscall.errno { Errno }
 import cryptosec.fde_header { HEADER_REGION_BYTES, has_header_magic }
+import goliath.format { LABEL_COUNT }
+import goliath.label { LABEL_BLOCK_SIZE, PoolLabel, label_verify }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
 
 # The unit a SectorRead reads: virtio-blk's sector, whatever the volume's
 # own sector size.
@@ -23,18 +31,25 @@ pub const DETECT_SECTOR_BYTES: i64 = 512
 
 const REGION_SECTORS: u64 = (HEADER_REGION_BYTES / DETECT_SECTOR_BYTES) as u64
 
-# Whether the storage volume is plain or encrypted, which decides when its
-# image may be mounted.
+# What the storage volume needs before its image may be mounted.
 pub enum StorageMode
     Plain            # no cipher layer: mount at boot
     Encrypted        # mount after the volume key is installed
     Setup            # first-boot setup owns it (fs/storage_setup.ritz): mount after its key
+    Sealed           # a pool to mount after its machine key is installed
+
+impl StorageMode
+    # Whether the volume waits for a key.
+    pub fn needs_key(self: StorageMode) -> bool
+        match self
+            StorageMode.Plain => false
+            StorageMode.Encrypted | StorageMode.Setup | StorageMode.Sealed => true
 
 # What /sys/storage/state reports.
 pub enum StorageState
     NoDevice         # no storage device
     Plain            # a plain volume, not yet mounted
-    Locked           # an encrypted volume waiting for its key
+    Locked           # an encrypted volume or a sealed pool waiting for its key
     Setup            # a disk waiting for first-boot setup
     Mounted          # the pool is attached and saves go to it
     ReadOnly         # the pool is damaged, and attached without taking changes
@@ -68,9 +83,35 @@ fn region_has_magic<D: SectorRead>(dev: @&D, lba: u64) -> bool
         Ok(_) => has_header_magic(@sector)
         Err(_) => false
 
+# The pool label whose block starts at byte `at`, if it can be read and
+# verifies.
+fn label_at<D: SectorRead>(dev: @&D, at: i64) -> Option<PoolLabel>
+    var block: [LABEL_BLOCK_SIZE]u8 = [0; LABEL_BLOCK_SIZE]
+    let whole: [u8] = @block
+    for i in 0..LABEL_BLOCK_SIZE / DETECT_SECTOR_BYTES
+        let from: i64 = i * DETECT_SECTOR_BYTES
+        let lba: u64 = (at / DETECT_SECTOR_BYTES + i) as u64
+        if dev.read_sector(lba, whole.slice(from, from + DETECT_SECTOR_BYTES)).is_err()
+            return None
+    label_verify(whole)
+
+# Whether the device, of `sectors` sectors, holds a sealed pool. The first
+# label that verifies answers, as it does for the mount.
+fn holds_sealed_pool<D: SectorRead>(dev: @&D, sectors: u64) -> bool
+    let bytes: i64 = pool_cover_bytes(sectors as i64 * DETECT_SECTOR_BYTES)
+    for n in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, n)
+            Some(byte) => byte
+            None => return false
+        match label_at(dev, at)
+            Some(label) => return label.is_encrypted()
+            None => pass
+    false
+
 # Encrypted when the primary or the backup header region starts with the
-# header magic; Plain for anything else (blank, a Goliath image, foreign
-# data, an empty device). A device smaller than a region has no backup.
+# header magic; Sealed when a pool label says the pool is under a machine
+# key; Plain for anything else (blank, a Goliath image, foreign data, an
+# empty device). A device smaller than a region has no backup.
 pub fn detect_storage_mode<D: SectorRead>(dev: @&D) -> StorageMode
     let total: u64 = dev.sectors()
     if total == 0
@@ -79,6 +120,8 @@ pub fn detect_storage_mode<D: SectorRead>(dev: @&D) -> StorageMode
         return StorageMode.Encrypted
     if total >= REGION_SECTORS and region_has_magic(dev, total - REGION_SECTORS)
         return StorageMode.Encrypted
+    if holds_sealed_pool(dev, total)
+        return StorageMode.Sealed
     StorageMode.Plain
 
 # The state of the storage volume: whether there is a device, its mode,
@@ -94,5 +137,5 @@ pub fn storage_state(has_device: bool, mode: StorageMode, mounted: bool,
         return if read_only then StorageState.ReadOnly else StorageState.Mounted
     match mode
         StorageMode.Plain => StorageState.Plain
-        StorageMode.Encrypted => StorageState.Locked
+        StorageMode.Encrypted | StorageMode.Sealed => StorageState.Locked
         StorageMode.Setup => StorageState.Setup

@@ -1,0 +1,93 @@
+# pool_keyslots: opening a sealed pool's machine key with a passphrase or a
+# recovery code (docs/GOLIATH2_FORMAT.md sections 2 and 12, F5)
+#
+# The keyslots wrap the machine key and lie in every label of every device.
+# They are full-disk encryption's record and are made, sealed and opened by
+# cryptosec (fde_format, fde_unlock); this module reads and writes them where
+# the pool keeps them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import cryptosec.fde_header { Header, HeaderError }
+import cryptosec.fde_unlock { CipherKey, UnlockError, unlock_typed }
+import goliath.label { PoolLabel }
+import goliath.pool { PoolError, pool_relabel }
+import goliath.pool_key { MachineKey }
+import goliath.pool_mount { MountError, pool_label }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+
+# Why a pool's keyslots could not be used or written.
+pub enum PoolKeyslotError
+    Label(MountError)           # no label could be read
+    NotSealed                   # the pool has no machine key
+    NoKeyslot                   # its key opens with no passphrase
+    Header(HeaderError)         # the keyslots are damaged, or another pool's
+    Unlock(UnlockError)         # the credential does not open them
+    Write(PoolError)            # a label could not be written
+
+impl PoolKeyslotError
+    # One line naming why.
+    pub fn message(self: @PoolKeyslotError) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            PoolKeyslotError.Label(why) => format_into(@&out, "{why.message().as_view()}")
+            PoolKeyslotError.NotSealed =>
+                format_into(@&out, "a passphrase was given, and the pool is not sealed")
+            PoolKeyslotError.NoKeyslot =>
+                format_into(@&out, "the pool has no keyslot: give its machine key")
+            PoolKeyslotError.Header(why) => format_into(@&out, "keyslots: {why.message()}")
+            PoolKeyslotError.Unlock(why) => format_into(@&out, "{why.message()}")
+            PoolKeyslotError.Write(why) => format_into(@&out, "{why.message().as_view()}")
+        out
+
+# The label of the sealed pool on `devs`.
+fn sealed_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, PoolKeyslotError>
+    match pool_label<D>(devs)
+        Ok(label) => if label.is_encrypted() then Ok(label) else Err(PoolKeyslotError.NotSealed)
+        Err(why) => Err(PoolKeyslotError.Label(why))
+
+# Make `header` the keyslots of the sealed pool on `devs`: every label of
+# each device in turn is written again and made durable. Err(Header) for
+# keyslots of another pool, and then nothing is written.
+pub fn pool_keyslots_write<D: LabelDevice>(
+    devs: [D],
+    header: @Header,
+) -> Result<(), PoolKeyslotError>
+    for d in 0..devs.len
+        let label: PoolLabel = sealed_label<D>(devs[d..d + 1])?
+        let keyed: PoolLabel = match label.with_keyslots(header)
+            Ok(l) => l
+            Err(why) => return Err(PoolKeyslotError.Header(why))
+        match keyed.keyslot_header()
+            Ok(_) => pass
+            Err(why) => return Err(PoolKeyslotError.Header(why))
+        match pool_relabel<D>(@&devs[d], @keyed)
+            Ok(_) => pass
+            Err(why) => return Err(PoolKeyslotError.Write(why))
+        match devs[d].flush()
+            Ok(_) => pass
+            Err(why) => return Err(PoolKeyslotError.Write(PoolError.Io(why)))
+    Ok(())
+
+# The machine key that `line`, the pool's passphrase or its recovery code,
+# opens.
+pub fn pool_unlock<D: LabelDevice>(devs: [D], line: [u8]) -> Result<MachineKey, PoolKeyslotError>
+    let label: PoolLabel = sealed_label<D>(devs)?
+    if not label.has_keyslots()
+        return Err(PoolKeyslotError.NoKeyslot)
+    let header: Header = match label.keyslot_header()
+        Ok(h) => h
+        Err(why) => return Err(PoolKeyslotError.Header(why))
+    let slot: i64 = match header.passphrase_slot()
+        Some(i) => i
+        None => return Err(PoolKeyslotError.NoKeyslot)
+    let opened: CipherKey = match unlock_typed(line, @header, slot)
+        Ok(key) => key
+        Err(why) => return Err(PoolKeyslotError.Unlock(why))
+    var bytes: [32]u8 = [0; 32]
+    let view: [u8] = @bytes
+    defer view.secure_zero()
+    match opened.copy_to(view)
+        Ok(_) => Ok(MachineKey.new(bytes))
+        Err(why) => Err(PoolKeyslotError.Unlock(why))

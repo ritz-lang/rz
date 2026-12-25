@@ -3,7 +3,8 @@
 # the waits and the last frame recorded. Three wrong passphrases end the
 # client with TooManyAttempts and no key; two wrong then the right one opens
 # it; each wrong attempt is counted on the status line, and the retry delay
-# is the failure count's alone.
+# is the failure count's alone. A pool's recovery code opens it as its
+# passphrase does, and hands over the machine key itself.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -14,6 +15,7 @@ import ritzlib.strview { StrView }
 
 import cryptosec.argon2 { Argon2Inputs, Argon2Params }
 import cryptosec.fde_header { CipherId, Header, KdfId, KdfParams, Keyslot, MasterKey, keyslot_seal }
+import cryptosec.fde_format { PoolKeyslots, pool_keyslots }
 import cryptosec.fde_unlock { CipherKey, Passphrase, retry_delay_ms }
 import fde_attempts { MAX_ATTEMPTS, ClientError, Status, UnlockSession, unlock_attempts }
 import fde_slot { SlotInput }
@@ -31,6 +33,7 @@ struct FakeSession
     read: i64
     statuses: Vec<Status>           # the status each prompt was shown with
     installs: i64
+    installed: [32]u8               # the key last installed
     waits: Vec<i64>
     last: Option<Status>            # what show_final drew
 
@@ -50,6 +53,8 @@ impl UnlockSession for FakeSession
 
     fn install_key(self: @&FakeSession, key: @CipherKey) -> Result<(), ClientError>
         self.installs += 1
+        if key.copy_to(@self.installed).is_err()
+            return Err(ClientError.KeyboardUnavailable)
         Ok(())
 
     fn wait_ms(self: @&FakeSession, ms: i64)
@@ -64,6 +69,7 @@ fn session_typing(lines: [StrView]) -> FakeSession
         read: 0,
         statuses: vec_new<Status>(),
         installs: 0,
+        installed: [0; 32],
         waits: vec_new<i64>(),
         last: None,
     }
@@ -151,6 +157,45 @@ fn test_fde_attempts_two_wrong_then_right_opens() -> i32
     assert session.read == 3, "three prompts"
     assert session.installs == 1, "the key is installed once"
     assert session.last.is_none(), "an open volume draws no failure"
+    0
+
+fn is_machine_key(key: [u8]) -> bool
+    for b in key
+        if b != 0x20
+            return false
+    true
+
+# A sealed pool's keyslots: the recovery code is typed as a person would
+# copy it, lower-case and without its dashes, after a wrong passphrase.
+[[test]]
+fn test_fde_attempts_a_pools_recovery_code_installs_its_machine_key() -> i32
+    let master: MasterKey = MasterKey.from_bytes([0x20; 32])
+    let params: KdfParams = KdfParams.new(TEST_MEMORY_KIB, 1, 1).unwrap()
+    let made: PoolKeyslots = match pool_keyslots(test_uuid(), @master, RIGHT.as_bytes(), params)
+        Ok(slots) => slots
+        Err(_) =>
+            assert false, "the keyslots are made"
+            return 1
+    let slot: SlotInput = SlotInput { header: made.header, index: 0 }
+    let shown = made.recovery_code.text()
+    var typed: String = String.new()
+    for b in shown.as_view()
+        if b != '-'
+            typed.push(if 'A' <= b <= 'Z' then b + 32 else b)
+    let lines: [2]StrView = [WRONG, typed.as_view()]
+    var session: FakeSession = session_typing(@lines)
+    match unlock_attempts(@&session, @slot)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the recovery code opens the pool"
+    assert is_machine_key(@session.installed), "the machine key, as it is"
+    let right: [1]StrView = [RIGHT]
+    var again: FakeSession = session_typing(@right)
+    match unlock_attempts(@&again, @slot)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the passphrase opens it too"
+    assert is_machine_key(@again.installed), "to the same key"
     0
 
 [[test]]

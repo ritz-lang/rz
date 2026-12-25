@@ -421,7 +421,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -1015,8 +1015,10 @@ fde-shell: $(FDE_BOOT) $(FDE_VOLUME) $(LIBSLIRP_SO)
 	$(FDE_QEMU) $(call audiodev,$(AUDIO_BACKEND)) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the encrypted volume headless with its passphrase typed at the prompt,
-# with three wrong ones, and a plain disk (tools/test_fde_boot.sh). The script
-# builds the OS image and the formatter; SKIP_BUILD=1 takes them as they are.
+# with three wrong ones, and a plain disk; then a pool sealed under a machine
+# key, with its passphrase, three wrong ones and its recovery code
+# (tools/test_fde_boot.sh). The script builds the OS image and the formatters;
+# SKIP_BUILD=1 takes them as they are.
 fde-boot-test:
 	bash ./tools/test_fde_boot.sh
 
@@ -1049,6 +1051,9 @@ print-prism-cmdline:
 # given: test_prism_boot.sh boots its machines on it.
 print-prism-video:
 	@echo '$(PRISM_VIDEO)'
+
+print-unlock-cmdline:
+	@echo '$(CMDLINE_unlock)'
 
 print-shell-cmdline:
 	@echo '$(CMDLINE_shell)'
@@ -1145,7 +1150,7 @@ help:
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
 	@echo "  fde-shell   - Boot the encrypted volume (FDE_VOLUME, default build/fde/storage.raw) to the unlock prompt: serial on this terminal, a window to type the passphrase; QMP socket FDE_QMP"
-	@echo "  fde-boot-test - Boot the known-key encrypted volume headless with the right passphrase and with three wrong ones, then a plain disk"
+	@echo "  fde-boot-test - Boot the known-key encrypted volume headless with the right passphrase and with three wrong ones, then a plain disk and a sealed pool"
 	@echo "  setup-boot-test - Boot a blank disk through first-boot setup: an answer file, a person, EC2 metadata"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"

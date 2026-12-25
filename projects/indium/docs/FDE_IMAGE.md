@@ -170,6 +170,19 @@ mode, typing at the unlock prompt over QMP (`tools/fde_session.py`):
 | `read` | the right one | the file reads back |
 | `plain` | none | `make shell`'s disk reaches rzsh with no unlock stage |
 
+The same script then boots a pool sealed under a machine key, which
+`goliath2 format --passphrase-file` makes with the same passphrase and which
+the same prompt unlocks (harland [`USERS.md`](../../harland/docs/USERS.md)
+part 2b):
+
+| Boot | Typed | Must happen |
+|---|---|---|
+| `sealed-write` | the passphrase | as `write` |
+| `sealed-refuse` | three wrong ones | as `refuse` |
+| `sealed-greeter` | the passphrase | `mode=unlock` goes on to Prism and the greeter's login is drawn |
+| `sealed-recovery` | the recovery code `format` printed | the same |
+| `sealed-read` | the recovery code | the file `sealed-write` wrote reads back |
+
 ## The machine's argv
 
 `make -s print-fde-qemu` prints the same argv one word per line, silent
