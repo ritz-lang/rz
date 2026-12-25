@@ -1,23 +1,25 @@
 # The root pool: the read-only system tree on a disk (docs/ROOT_POOL.md)
 #
 # `root=<pool id>` names the pool; root_find scans the disks' labels for it
-# and root_mount opens it read-only, makes the system directories' mount
-# points in the runtime tree and copies its /etc there (fs/root_seed.ritz).
-# From then on fs/route.ritz sends /bin, /lib, /share, /src and /test to
-# it, and fs/kfs.ritz's pool calls reach it through root_pool(). Below
-# kfs: it reaches the runtime tree only through the namespace it is given.
+# and root_mount opens it at the system dataset its boot item names
+# (fs/system_sets.ritz), makes the system directories' mount points in the
+# runtime tree and copies its /etc there (fs/root_seed.ritz). From then on
+# fs/route.ritz sends /bin, /lib, /share, /src and /test to it, and
+# fs/kfs.ritz's pool calls reach it through root_pool(). Below kfs: it
+# reaches the runtime tree only through the namespace it is given.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import serial { StrView }
 import arch.x86_64.tsc { time_ns }
 import mm.heap { kalloc }
-import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init_nth }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init_nth, virtio_blk_is_read_only }
 import syscall.errno { Errno }
 import syscall.deep_stack { on_deep_stack }
 import goliath.block_store { BlockDevice }
-import fs.g2 { KernelVolume, G2Error, g2_pool_id, g2_open_read_only }
-import fs.persist { Persist, persist_new, persist_checked }
+import fs.g2 { DiskAccess, KernelVolume, G2Error, g2_pool_id }
+import fs.persist { Persist, PoolChange, persist_system, persist_checked }
+import fs.system_sets { SystemBoot, SystemPool, open_system }
 import fs.root_disk { DiskLabels, find_root }
 import fs.root_seed { SeedError, seed_etc }
 import fs.route { SYSTEM_DIRS }
@@ -28,8 +30,8 @@ import klog { klog }
 import goliath.namespace { Namespace, namespace_mkdir }
 
 # The root pool's device, volume and Persist, kept for the life of the
-# kernel once root_mount opens them; the Persist only reads, as its volume
-# refuses every change.
+# kernel once root_mount opens them. The Persist changes a staged clone and
+# the boot item, never the dataset the system runs from.
 var g_root_dev: BlockDevice
 var g_root_vol: *KernelVolume = 0 as *KernelVolume
 var g_root: Persist
@@ -72,27 +74,33 @@ pub enum RootError
     Seed(SeedError)             # its /etc could not be copied into the runtime tree
 
 # root_mount's open, run on the deep stack: the disk, the file clock the
-# pool's Persist reads, and how it went.
+# pool's Persist reads, whom it tells of each change, and how it went.
 struct RootJob
     disk: i32
     file_clock: fn() -> u64
-    done: Result<(), RootError>
+    changing: fn(PoolChange)
+    done: Result<SystemBoot, RootError>
 
-# Mount the root pool on block device `disk` (root_find) read-only: the
-# system directories route to it from now on, their mount points are made in
-# the runtime tree `ns` so readdir of / lists them, and the pool's /etc is
-# copied into `ns`. `file_clock` is the file clock (fs/kfs.ritz kfs_clock). Runs
-# once, after the initramfs loads and before the storage pool mounts. On any
-# error nothing routes to the pool.
-pub fn root_mount(disk: i32, ns: *Namespace, file_clock: fn() -> u64) -> Result<(), RootError>
-    var job: RootJob = RootJob { disk: disk, file_clock: file_clock, done: Err(RootError.NoDisk) }
+# Mount the root pool on block device `disk` (root_find): the system
+# directories route to it from now on, their mount points are made in the
+# runtime tree `ns` so readdir of / lists them, and the pool's /etc is copied
+# into `ns`. `file_clock` is the file clock (fs/kfs.ritz kfs_clock), and
+# `changing` ends what is kept of the pool (fs/kfs.ritz pool_changing). Runs
+# once, after the initramfs loads and before the storage pool mounts.
+# Returns how the boot's dataset was chosen; on an error nothing routes to
+# the pool.
+pub fn root_mount(
+    disk: i32, ns: *Namespace, file_clock: fn() -> u64, changing: fn(PoolChange),
+) -> Result<SystemBoot, RootError>
+    var job: RootJob = RootJob {
+        disk: disk, file_clock: file_clock, changing: changing, done: Err(RootError.NoDisk)
+    }
     match on_deep_stack<RootJob>(open_root, @&job)
         Ok(_) => pass
         Err(why) => return Err(RootError.Deep(deep_errno(why)))
-    job.done?
-    let filled: Result<(), RootError> = fill_runtime_tree(ns)
-    match filled
-        Ok(_) => Ok(())
+    let boot: SystemBoot = job.done?
+    match fill_runtime_tree(ns)
+        Ok(_) => Ok(boot)
         Err(why) =>
             g_root_mounted = false
             Err(why)
@@ -114,8 +122,9 @@ fn open_root(job: @&RootJob)
         job.done = Err(RootError.NoDisk)
         return
     g_root_dev = block_device_of(dev)
-    let opened: KernelVolume = match g2_open_read_only(@g_root_dev, time_ns() as i64)
-        Ok(v) => v
+    let access: DiskAccess = disk_access(dev)
+    let opened: SystemPool = match open_system(@g_root_dev, access, time_ns() as i64)
+        Ok(pool) => pool
         Err(why) =>
             job.done = Err(RootError.Unopened(why))
             return
@@ -123,14 +132,20 @@ fn open_root(job: @&RootJob)
     if g_root_vol == 0 as *KernelVolume
         job.done = Err(RootError.NoMemory)
         return
-    *g_root_vol = opened
-    g_root = persist_new(g_root_vol, @g_root_dev, kfs_gate(), time_ns, job.file_clock)
+    *g_root_vol = opened.vol
+    let running: u64 = opened.boot.choice.dataset
+    g_root = persist_system(
+        g_root_vol, @g_root_dev, running, kfs_gate(), time_ns, job.file_clock)
     g_root.deep = kfs_deep
     g_root.log = klog
+    g_root.changing = job.changing
     g_root.set_node_budget(pool_node_budget())
     g_root.record_budget = pool_record_budget
     g_root_mounted = true
-    job.done = Ok(())
+    job.done = Ok(opened.boot)
+
+fn disk_access(dev: *VirtioBlkDevice) -> DiskAccess
+    if virtio_blk_is_read_only(dev) then DiskAccess.ReadOnly else DiskAccess.ReadWrite
 
 # The directory `dir` in `ns`: made, or found already there.
 fn mount_point(ns: *Namespace, dir: StrView) -> Result<(), Errno>

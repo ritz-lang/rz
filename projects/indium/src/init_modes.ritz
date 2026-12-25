@@ -30,7 +30,7 @@ import init_caps {
     CONSOLE_JOB_RIGHTS, Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE,
     INIT_DISPLAY_HANDLE, INIT_GPU_HANDLE, INIT_HYPERVISOR_HANDLE, INIT_INPUT_HANDLE,
     INIT_NAMESPACE_HANDLE, INIT_POWER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE,
-    INIT_ROOT_JOB_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE,
+    INIT_ROOT_JOB_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE, INIT_DATASET_HANDLE,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_log { SERVICES_LOG }
@@ -544,7 +544,8 @@ pub fn services_mode() -> i32
 
 # Start svcd in a new `system` job and wait for it; then end the job, and
 # every service in it. svcd holds the job with every right and init's
-# CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and WIFI, and nothing else.
+# CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, WIFI and DATASET, and
+# nothing else.
 fn run_svcd(root: @Job) -> Result<i32, Errno>
     let system: Job = root.create_child()?
     let ran: Result<i32, Errno> = spawn_svcd(@system)
@@ -556,7 +557,7 @@ fn run_svcd(root: @Job) -> Result<i32, Errno>
 
 fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     let args: [1]StrView = [SVCD_PATH]
-    var cmd: Command = svcd_command(system, @args)?
+    var cmd: Command = svcd_command(system, @args, Supervises.System)?
     var child: Child = cmd.spawn()?
     print("[init] svcd started (pid {child.pid()})\n")
     child.wait()
@@ -568,7 +569,9 @@ pub fn start_sshd_beside(mode: @BootMode)
     match *mode
         Shell | Login | Prism | PrismV2 | Services | Unlock =>
             seed_ssh_keys()
-            let _ = start_svcd_beside(SSHD_SERVICES_DIR, "sshd's svcd", ServicesLog.Console)
+            let _ = start_svcd_beside(
+                SSHD_SERVICES_DIR, "sshd's svcd", Supervises.Sshd, ServicesLog.Console,
+            )
         Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
 
 # Seed the homes' authorized_keys from the image (src/ssh_seed.ritz). A home
@@ -621,7 +624,7 @@ pub fn start_services_beside(mode: @BootMode, log: ServicesLog)
     if not mode.starts_services()
         return
     let hands_over: bool = kernel_netd_runs()
-    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", log)
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", Supervises.System, log)
         return
     if hands_over
         settle_network()
@@ -648,7 +651,9 @@ fn settle_network()
 # the manifests in `dir` beside whatever the mode runs, it and its services
 # writing to `log`. init does not wait for it, and a failure to start it
 # (logged; false) leaves the mode running without it.
-fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
+fn start_svcd_beside(
+    dir: StrView, what: StrView, supervises: Supervises, log: ServicesLog,
+) -> bool
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let system: Job = match root.create_child()
         Ok(j) => j
@@ -656,7 +661,7 @@ fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
             print("[init] no job for {what} (errno {e.code()})\n")
             return false
     let args: [2]StrView = [SVCD_PATH, dir]
-    var cmd: Command = match svcd_command(@system, @args)
+    var cmd: Command = match svcd_command(@system, @args, supervises)
         Ok(c) => c
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
@@ -711,10 +716,17 @@ fn start_svclog(input: @Fd) -> Result<Child, Errno>
     cmd.seed_cap(@namespace)?
     cmd.spawn()
 
+# What a svcd supervises.
+enum Supervises
+    System                      # the image's services: when they are up, so is the system
+    Sshd                        # sshd's own manifest, beside them
+
 # svcd's command line `args` in `system`, holding the job with every right
 # and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and WIFI, and
-# nothing else.
-fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
+# nothing else; DATASET too for the system's services.
+fn svcd_command(
+    system: @Job, args: Span<StrView>, supervises: Supervises,
+) -> Result<Command, Errno>
     var cmd: Command = command(SVCD_PATH, args)
     cmd.in_job(system)
     cmd.exact_caps()
@@ -727,6 +739,11 @@ fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
     for packed in seeds
         let handle: CapHandle = CapHandle.from_packed(packed)
         cmd.seed_cap(@handle)?
+    match supervises
+        System =>
+            let dataset: CapHandle = CapHandle.from_packed(INIT_DATASET_HANDLE)
+            cmd.seed_cap(@dataset)?
+        Sshd => pass
     Ok(cmd)
 
 # authd's command line `args`, holding the capabilities

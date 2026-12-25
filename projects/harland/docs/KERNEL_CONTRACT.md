@@ -664,6 +664,26 @@ the LAPIC EOI itself; a driver never acknowledges an interrupt.
 
 ---
 
+### Dataset Syscalls
+
+An update of the system ([ROOT_POOL.md](ROOT_POOL.md) section 3;
+`K/syscall/runtime/dataset.ritz`, wrapped by `ritzlib.dataset`). Each needs a
+`CAP_TYPE_DATASET` capability with the right named, checked first: Perm
+without it, and nothing changes. NoDev without a root pool, RoFs when its
+disk takes no writes. `DatasetClone` takes (name, name_len); the others take
+nothing.
+
+| Number | Call | Right | What it does |
+|---|---|---|---|
+| `0xD01` | `DatasetClone` | WRITE | Stages a clone of the running system dataset under the caller's name for it. Busy (one is staged), Exist, Inval (a name with a `/` or a byte that is not visible ASCII, or a pool without datasets), NameTooLong, NoSpc |
+| `0xD02` | `DatasetOpen` | WRITE | The packed handle of a NAMESPACE capability rooted at `/staged`, the clone, which no other capability reaches. It reaches nothing once the clone is confirmed or discarded. NoEnt (none staged), NoMem |
+| `0xD03` | `DatasetConfirm` | BOOT | The next boot runs from the clone, on trial, with the running dataset as its fallback. NoEnt, Busy (this boot is itself on trial), Io (a write to the clone was lost) |
+| `0xD04` | `DatasetRollback` | BOOT | The next boot runs from the fallback, for good. NoEnt (there is none) |
+| `0xD05` | `DatasetDiscard` | WRITE | Removes the clone. NoEnt, Busy (a file of it is open) |
+| `0xD06` | `DatasetReady` | BOOT | This boot came up: its trial, if it is one, is over |
+
+---
+
 ### Resolver Syscalls
 
 The exchange between a resolver client and resolvd (`docs/DNS.md`, "The
@@ -1088,8 +1108,8 @@ A binary with no `.note.harland` note is not ABI version 1.
 - **Numbered by subsystem.** A variant's value is `group << 8 | index`,
   with `index` starting at 1, so a value below 256 is not a native
   syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
-  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Debug 15.
-  Groups 13 and 14 are empty. The 97 variants of the A1 inventory and
+  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Dataset 13,
+  Debug 15. Group 14 is empty. The 97 variants of the A1 inventory and
   the twelve Vm calls are the table in POSIX_PERSONALITY.md §5.1. Vm is
   `0xC01`..`0xC0C`. Dispatch stores `group * 32 + index` in a 512-entry
   table, so those values have slots. A number the table cannot hold, or

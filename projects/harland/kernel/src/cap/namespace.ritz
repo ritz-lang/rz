@@ -19,6 +19,13 @@
 # (syscall/runtime/upath.ritz), so a `..` was folded before the check and a
 # link that leads out of a root is judged by where it leads.
 #
+# One place no other capability reaches, the whole tree's included: the
+# staged clone of the system (fs/route.ritz STAGED_DIR). Only a capability
+# rooted there does, and DatasetOpen makes the first of those, so writing an
+# update takes the DATASET capability. An object id there names the clone
+# too, by its epoch, so none reaches the clone after it, however many copies
+# were made or wherever they are.
+#
 # The directories between "/" and a mount are passages: a process can stat
 # and list one, and sees in it only the names that lead to its mounts. A
 # passage is made from the process's own roots, never read from the tree, so
@@ -27,17 +34,20 @@
 #
 # Narrowing only shrinks: a subdirectory of the source's root, a subset of
 # its rights, as Goliath 2's directory capabilities (GOLIATH2_PROPOSAL.md
-# §7.4). Roots are interned, so one path has one id for the whole boot and
-# the table grows only by distinct paths.
+# §7.4). Roots are interned, so one path has one id for the whole boot (one
+# per clone, in the staged clone) and the table grows only by distinct paths.
 
 import serial { StrView }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.errno { Errno }
-import fs.route { route_is_dir }
-import cap.table { CapTable, CAP_TABLE_SIZE, cap_table_get, cap_table_lookup, cap_table_insert }
+import fs.route { STAGED_DIR, route_is_dir, route_is_staged }
+import cap.table {
+    CapTable, CAP_TABLE_SIZE, cap_table_get, cap_table_insert, cap_table_lookup,
+}
 import cap.types {
-    CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_RIGHT_DERIVE, CAP_RIGHT_LIST, CAP_RIGHT_READ,
+    CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_DERIVE,
+    CAP_RIGHT_GRANT, CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_RIGHT_WRITE, cap_handle_is_valid,
 }
 
 # The object id of a NAMESPACE capability over the whole tree.
@@ -54,12 +64,22 @@ struct NsRoot
     bytes: [128]u8
     mount: bool         # narrowed from the whole tree at least once
 
-# Root k (id k + 1) is ns_roots[k], for k < ns_roots_count. Only NsNarrow
-# writes them, and it is not SYS_LOCAL, so every write runs on the BSP. A
-# slot is written in full, then fenced, before the count that publishes it,
-# so a reader on another CPU never sees a counted slot half-written.
+# Root k (id k + 1) is ns_roots[k], for k < ns_roots_count. NsNarrow and
+# DatasetOpen write them, and neither is SYS_LOCAL, so every write runs on
+# the BSP. A slot is written in full, then fenced, before the count that
+# publishes it, so a reader on another CPU never sees a counted slot
+# half-written.
 var ns_roots: [64]NsRoot
 var ns_roots_count: i64 = 0
+
+# An object id is a root's number, with the staged clone's epoch above it for
+# a root in there.
+const NS_SLOT_BITS: u64 = 32
+const NS_SLOT_MASK: u64 = 0xFFFFFFFF
+# Which clone /staged is, counted from the boot. Written on the BSP, before
+# the next clone is made. An AP reads it for a Stat inside the publication
+# gate, where nothing kept of a later clone can appear (fs/kfs.ritz).
+var ns_staged_epoch: u64 = 0
 
 # Why a NAMESPACE capability was not narrowed.
 pub enum NsNarrowError
@@ -89,10 +109,19 @@ pub fn ns_root_holds(root: StrView, path: StrView) -> bool
 pub fn ns_root_path(id: u64) -> Option<StrView>
     if id == NS_ROOT_WHOLE
         return Some(WHOLE_TREE)
-    if id > ns_roots_count as u64
+    let slot: u64 = id & NS_SLOT_MASK
+    if slot == 0 or slot > ns_roots_count as u64
         return None
-    let k: i64 = (id - 1) as i64
-    Some(StrView { ptr: @ns_roots[k].bytes[0], len: ns_roots[k].len })
+    let k: i64 = (slot - 1) as i64
+    if id != ns_object_id(k)
+        return None
+    Some(ns_root_at(k))
+
+# The object id of the root in slot k: its number, and for a root in the
+# staged clone the epoch of the clone that is there now.
+fn ns_object_id(k: i64) -> u64
+    let slot: u64 = (k + 1) as u64
+    if route_is_staged(ns_root_at(k)) then (ns_staged_epoch << NS_SLOT_BITS) | slot else slot
 
 fn ns_root_at(k: i64) -> StrView
     StrView { ptr: @ns_roots[k].bytes[0], len: ns_roots[k].len }
@@ -108,7 +137,7 @@ fn ns_root_intern(path: StrView, mount: bool) -> Result<u64, NsNarrowError>
         if ns_root_at(k).eq(path)
             if mount
                 ns_roots[k].mount = true
-            return Ok((k + 1) as u64)
+            return Ok(ns_object_id(k))
     if ns_roots_count >= NS_ROOTS_MAX
         return Err(NsNarrowError.Full)
     let slot: i64 = ns_roots_count
@@ -118,7 +147,7 @@ fn ns_root_intern(path: StrView, mount: bool) -> Result<u64, NsNarrowError>
     ns_roots[slot].mount = mount
     fence()
     ns_roots_count = slot + 1
-    Ok((slot + 1) as u64)
+    Ok(ns_object_id(slot))
 
 # Whether mount k lies strictly between `root` and `path`.
 fn ns_mount_between(k: i64, root: StrView, path: StrView) -> bool
@@ -127,13 +156,14 @@ fn ns_mount_between(k: i64, root: StrView, path: StrView) -> bool
         return false
     ns_root_holds(root, mount) and ns_root_holds(mount, path)
 
-# Whether a capability rooted at `root` reaches `path`: `root` holds it,
-# and unless `root` is the whole tree, no other mount between them does.
+# Whether a capability rooted at `root` reaches `path`: `root` holds it, and
+# no other mount between them does. The whole tree reaches into every mount
+# but the staged clone.
 fn ns_root_reaches(root: StrView, path: StrView) -> bool
     if not ns_root_holds(root, path)
         return false
     if root.eq(WHOLE_TREE)
-        return true
+        return not route_is_staged(path)
     for k in 0..ns_roots_count
         if ns_mount_between(k, root, path)
             return false
@@ -239,6 +269,28 @@ pub fn cap_ns_next_name(pid: u32, dir: StrView, from: i64) -> Option<NsName>
             Some(found) => return Some(found)
             None => pass
     None
+
+# The rights of the capability DatasetOpen makes over the staged clone:
+# everything the file calls ask for, and passing it on narrowed.
+const STAGED_RIGHTS: u32 = (CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE |
+    CAP_RIGHT_LIST | CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT)
+
+# A NAMESPACE capability over the staged clone in `pid`'s table. Full when
+# there is no room for it. The caller has checked the DATASET capability.
+pub fn cap_ns_open_staged(pid: u32) -> Result<CapHandle, NsNarrowError>
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return Err(NsNarrowError.NotHeld)
+    let id: u64 = ns_root_intern(STAGED_DIR, true)?
+    let opened: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, STAGED_RIGHTS, id)
+    if not cap_handle_is_valid(opened)
+        return Err(NsNarrowError.Full)
+    Ok(opened)
+
+# The staged clone is gone: from now on every capability over it, or a part
+# of it, reaches nothing.
+pub fn cap_ns_end_staged()
+    ns_staged_epoch += 1
 
 # A new NAMESPACE capability in `pid`'s table rooted at `path` (absolute
 # and normal), with `rights` as far as `handle` holds them. `handle` must

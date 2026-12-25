@@ -28,7 +28,9 @@
 #             here refuses them with RoFs (fs/route.ritz route_is_read_only)
 #   * the root pool: with `root=`, the system directories come from a
 #             read-only pool on a disk of its own, found by its id
-#             (docs/ROOT_POOL.md, fs/root_pool.ritz), and /etc is seeded from it
+#             (docs/ROOT_POOL.md, fs/root_pool.ritz), and /etc is seeded from it.
+#             A clone of its tree is written at /staged, the kernel's one
+#             change to that pool beside the boot item
 #
 # One global runtime namespace (kfs_get). Calls on it take the *Namespace so
 # callers read like the goliath API they wrap.
@@ -85,9 +87,9 @@ import ritzlib.option
 pub import fs.persist { kfs_errno, SyncMark }
 import fs.open_plan { WriteMode }
 import fs.persist {
-    persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, Shadow, PoolSpaceBytes, PublishAs,
-    PoolChange,
-    persist_new, remove_entry, rename_entry, link_entry, set_modified_entry, symlink_entry
+    persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, Shadow, PoolSpaceBytes,
+    PublishAs, PoolChange, SystemDone, SystemStep, persist_new, remove_entry, rename_entry,
+    link_entry, set_modified_entry, symlink_entry
 }
 import fs.persist { HomeState }
 import fs.homes { homes_mounted }
@@ -698,18 +700,51 @@ fn kfs_group_commit()
         klog(" (repeats not logged)\n")
     g_kfs_commit_failure = rc
 
-# Whether the storage pool has work due for its thread (fs/persist.ritz
-# Persist.work_due). The BSP's timer tick asks, so a pool still being
-# mounted, whose Persist may be half made, has none.
-pub fn kfs_work_due() -> bool
+# The root pool's group commit, which only a staged clone's files owe: one
+# that fails fails the clone's confirm, so nothing is logged here.
+fn staged_commit()
+    match root_pool()
+        Some(p) =>
+            if not p.gate.held
+                let _ = p.save_later(SAVE_WINDOW_NS)
+        None => pass
+
+# Take one step of an update of the system (fs/persist.ritz change_system):
+# NoDev without a root pool, Again on an AP.
+pub fn kfs_change_system(step: SystemStep) -> Result<SystemDone, Errno>
+    pool_of(Tree.System)?.change_system(step)
+
+# Whether a clone of the system is staged. NoDev without a root pool, Again
+# on an AP.
+pub fn kfs_system_staged() -> Result<bool, Errno>
+    Ok(pool_of(Tree.System)?.has_staged())
+
+# Whether the storage pool has work due (fs/persist.ritz Persist.work_due).
+# A pool still being mounted, whose Persist may be half made, has none.
+fn storage_work_due() -> bool
     g_kfs_mounted and kfs_has_storage() and g_kfs_persist.work_due(SAVE_WINDOW_NS)
 
-# What the storage pool has due, a turn of its thread (fs/pool_thread.ritz):
-# the open group's commit, the next scrub step (Persist.scrub_later) and a
-# step of sealing a grafted home's records again (Persist.reseal_later). The
-# pool reports a step that fails; one the deep stack turned away stays due.
+# Whether the root pool owes a commit. It is never scrubbed: the system
+# that runs from it is not written.
+fn staged_commit_due() -> bool
+    match root_pool()
+        Some(p) => p.commit_due(SAVE_WINDOW_NS)
+        None => false
+
+# Whether a pool has work due for the pools' thread. The BSP's timer tick
+# asks.
+pub fn kfs_work_due() -> bool
+    storage_work_due() or staged_commit_due()
+
+# What the pools have due, a turn of their thread (fs/pool_thread.ritz):
+# the root pool's commit; then the storage pool's open group's commit, the
+# next scrub step (Persist.scrub_later) and a step of sealing a grafted
+# home's records again (Persist.reseal_later). The pool reports a step that
+# fails; one the deep stack turned away stays due.
 pub fn kfs_work()
-    if not kfs_work_due()
+    if staged_commit_due()
+        staged_commit()
+    if not storage_work_due()
         return
     kfs_group_commit()
     let _ = g_kfs_persist.scrub_later()
@@ -719,9 +754,13 @@ pub fn kfs_work()
 pub fn kfs_sync_mark() -> SyncMark
     g_kfs_persist.sync_mark()
 
-# fsync of a /var or /home fd holding `mark` (fs/persist.ritz Persist.fsync). NoDev
-# without storage.
-pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
+# fsync of a pool's fd of `tree` holding `mark` (fs/persist.ritz
+# Persist.fsync). NoDev without that pool. A staged clone has no log, so its
+# files are committed: what a failed commit lost, the clone's confirm
+# reports, not a later fsync.
+pub fn kfs_fsync(tree: Tree, mark: @&SyncMark) -> Result<(), Errno>
+    if tree == Tree.Staged
+        return pool_of(tree)?.save()
     if not kfs_has_storage()
         return Err(Errno.NoDev)
     g_kfs_persist.fsync(mark)
@@ -782,12 +821,13 @@ pub fn kfs_mounts() -> Mounts
     Mounts { storage: kfs_has_storage(), root: root_pool().is_some() }
 
 # Whether a pool serves `path`: a persistent subtree with the storage pool
-# mounted, or a system directory with the root pool mounted. Without them
-# the runtime tree serves it.
+# mounted, or a system directory with the root pool mounted; without them
+# the runtime tree serves it. The staged clone's place is always a pool's.
 pub fn kfs_is_durable(path: StrView) -> bool
     match route(path, kfs_mounts())
         Persist => true
         System => true
+        Staged => true
         Runtime => false
         Sys => false
 
@@ -948,10 +988,9 @@ pub fn kfs_rmdir(path: StrView) -> Result<(), Errno>
 pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     refuse_image(from)?
     refuse_image(to)?
-    let durable: bool = kfs_is_durable(from)
-    if durable != kfs_is_durable(to)
+    if kfs_pool_tree(from) != kfs_pool_tree(to)
         return Err(Errno.Xdev)
-    if not durable
+    if not kfs_is_durable(from)
         return rename_runtime(from, to)
     if route_is_persist_root(from) or route_is_persist_root(to)
         return Err(Errno.Perm)
@@ -1063,10 +1102,9 @@ fn dir_file_bytes(ns: *Namespace, dir: *BlobId) -> u64
 pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
     refuse_image(from)?
     refuse_image(to)?
-    let durable: bool = kfs_is_durable(from)
-    if durable != kfs_is_durable(to)
+    if kfs_pool_tree(from) != kfs_pool_tree(to)
         return Err(Errno.Xdev)
-    if not durable
+    if not kfs_is_durable(from)
         return link_entry(kfs_get(), from, to)
     pool_at(from)?.link(from, to)
 
@@ -1127,6 +1165,7 @@ impl LinkTable for KfsLinks
         match route(path, self.mounts)
             Persist => self.pool_link(Tree.Persist, path, follow_last)
             System => self.pool_link(Tree.System, path, follow_last)
+            Staged => self.pool_link(Tree.Staged, path, follow_last)
             Runtime =>
                 let ns: *Namespace = kfs_get()
                 if ns == 0 as *Namespace
@@ -1147,7 +1186,11 @@ impl KfsLinks
                 match hit
                     Some(link) => link
                     None => return Ok(None)
-            Err(_) => return Err(LinkError.Failed)
+            Err(e) =>
+                # No clone is staged: nothing is there, a link included
+                if e == Errno.NoEnt
+                    return Ok(None)
+                return Err(LinkError.Failed)
         if found.target.len() > GOLIATH_PATH_MAX
             return Err(LinkError.TooLong)
         self.target = found.target
@@ -1413,6 +1456,11 @@ fn pool_of(tree: Tree) -> Result<@&Persist, Errno>
             match root_pool()
                 Some(p) => return Ok(p)
                 None => pass
+        # A path there names nothing until a clone is staged
+        Staged =>
+            match root_pool()
+                Some(p) => return Ok(p)
+                None => return Err(Errno.NoEnt)
         Runtime => pass
         Sys => pass
     Err(Errno.NoDev)
@@ -1458,10 +1506,12 @@ pub fn kfs_pool_stat_handle(tree: Tree, h: @FileHandle) -> Result<NsStat, Errno>
 # What an AP answers without the pool
 # ----------------------------------------------------------------------------
 
-# The storage pool is about to change, under its save gate: end what is
-# kept of the part that does. The publication gate is closed only when a
-# kept path goes.
-fn pool_changing(change: PoolChange)
+# A pool is about to change, under its save gate: end what is kept of the
+# part that does. Files of the two pools, and of a staged clone and the
+# system it is cloned from, may share a number: a change to one then ends
+# the other's copies too, which costs a forwarded call. The publication
+# gate is closed only when a kept path goes.
+pub fn pool_changing(change: PoolChange)
     match change
         File(n) => g_pool_gens.changed(n)
         Name(path) =>
@@ -1614,7 +1664,10 @@ pub fn kfs_pool_write(tree: Tree, h: @FileHandle, off: u64, data: [u8]) -> Resul
                 if done == 0
                     return Err(e)
                 return Ok(done as u64)
-        kfs_group_commit()
+        if tree == Tree.Staged
+            staged_commit()
+        else
+            kfs_group_commit()
     Ok(done as u64)
 
 # Cut `h`'s file to `size`, or grow it with zeros.
@@ -1631,8 +1684,9 @@ pub fn kfs_pool_create(path: StrView, mode: u32, excl: bool) -> Result<(), Errno
     refuse_image(path)?
     pool_at(path)?.create(path, mode, excl)
 
-# A truncating open's shadow for `path`: where its writes go until the close. Shadows
-# are the storage pool's: nothing writes the root pool.
+# A truncating open's shadow for `path`: where its writes go until the
+# close. Shadows are the storage pool's: nobody runs from a staged clone, so
+# its files are written in place.
 pub fn kfs_pool_shadow(path: StrView, mode: u32) -> Result<Shadow, Errno>
     pool_of(Tree.Persist)?.shadow_new(path, mode)
 

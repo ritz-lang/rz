@@ -3697,6 +3697,58 @@ pub fn main() -> i32
     0
 ```
 
+### dataset
+
+**Module**: `ritzlib.dataset`
+
+Updates of a Harland system. The system runs from a read-only dataset of the
+root pool; an update is written into a clone of it at `STAGED_DIR`
+(`/staged`) with the ordinary file calls, and the next boot runs from the
+clone once it is confirmed. That boot is a trial: unless `dataset_ready` is
+called in it, which `svcd` does once the services are up, the boot after it
+goes back to the dataset before. What runs now keeps running from where it
+started.
+
+Each call needs a `CAP_TYPE_DATASET` capability: with `CAP_RIGHT_WRITE` to
+clone, open and discard, with `CAP_RIGHT_BOOT` for the others. Without it the
+call is `Err(Perm)` and nothing changes.
+
+**Targets**: on Linux every call is `Err(NoSys)`. On Harland a system without
+a root pool gives `Err(NoDev)`, and one whose disk takes no writes
+`Err(RoFs)`.
+
+```ritz
+import ritzlib.cap { CapHandle }
+import ritzlib.dataset
+import ritzlib.errno { Errno }
+import ritzlib.fs
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# Have the next boot run the tool `text` as /bin/hello.
+fn update(version: StrView, text: StrView) -> Result<(), Errno>
+    dataset_clone(version)?
+    let tree: CapHandle = dataset_open()?
+    if write_file("/staged/bin/hello", text).is_err()
+        tree.close()?
+        return dataset_discard()
+    dataset_confirm()
+
+fn main() -> i32
+    match update("2.1", "#!/bin/sh\n")
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `dataset_clone` | `fn(StrView) -> Result<(), Errno>` | Clone the running dataset under this name: 1 to 248 visible ASCII bytes, no `/`. `Err(Busy)` while a clone is staged, `Err(Exist)` for a name the pool has, `Err(NameTooLong)` or `Err(Inval)` for one it does not take or a pool without named datasets, `Err(NoSpc)` when it is full. A clone nobody confirms is gone at the next boot |
+| `dataset_open` | `fn() -> Result<CapHandle, Errno>` | A NAMESPACE capability over `STAGED_DIR`, which no other capability reaches. Once the clone is confirmed or discarded, it and every copy of it reach nothing. `Err(NoEnt)` with no clone, `Err(NoMem)` when the table is full |
+| `dataset_confirm` | `fn() -> Result<(), Errno>` | Boot the clone next, on trial. `Err(NoEnt)` with no clone, `Err(Busy)` while this boot is itself on trial, `Err(Io)` when a write to the clone was lost |
+| `dataset_rollback` | `fn() -> Result<(), Errno>` | Boot the dataset before this one next, for good. `Err(NoEnt)` when there is none |
+| `dataset_discard` | `fn() -> Result<(), Errno>` | Remove the clone. `Err(NoEnt)` with none, `Err(Busy)` while a file of it is open |
+| `dataset_ready` | `fn() -> Result<(), Errno>` | This boot came up: keep its dataset. Nothing changes in a boot that is no trial |
+
 ### driver
 
 **Module**: `ritzlib.driver`

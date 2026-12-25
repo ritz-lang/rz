@@ -89,6 +89,7 @@ In no gate, run by hand:
 | `test_crash_export_boot.sh`, `test_crash_usb_boot.sh` | a deliberate panic, and what it exports |
 | `test_ps2_boot.sh`, `test_virtio_keyboard_boot.sh`, `test_hda_boot.sh` | one input or sound device alone; HD Audio with and without MSI |
 | `test_laptop_boot.sh`, `test_laptop_prism_boot.sh`, `test_release_boot.sh` | the disk image a user boots |
+| `test_dataset_boot.sh` | six boots of one root pool, updated, rolled back and fallen back from |
 | `test_intent_log_boot.sh`, `test_pool_scale_boot.sh`, `test_oom_build_boot.sh` | hard kills, a disk or a memory size of their own |
 | `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh`, `test_rz_test_boot.sh` | the test is `/bin/init` |
 | `test_netd_rehearse_boot.sh` | services of its own |

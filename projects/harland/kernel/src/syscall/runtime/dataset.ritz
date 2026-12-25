@@ -1,0 +1,106 @@
+# Harland Syscall Runtime - updating the system (docs/ROOT_POOL.md, "System
+# datasets")
+#
+# DatasetClone (0xD01) stages a clone of the dataset the system runs from,
+# DatasetOpen (0xD02) gives the caller a NAMESPACE capability over it, and
+# DatasetConfirm (0xD03) has the next boot run from it, on trial.
+# DatasetRollback (0xD04) goes back to the fallback at the next boot,
+# DatasetDiscard (0xD05) removes the clone, and DatasetReady (0xD06) says
+# that this boot came up.
+#
+# Each asks for a DATASET capability before it looks at anything else, so a
+# process without one learns nothing: WRITE for the clone's own calls, BOOT
+# for the three that change what a boot runs from.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import cap.namespace { cap_ns_end_staged, cap_ns_open_staged }
+import cap.table { cap_process_has }
+import cap.types { CAP_RIGHT_BOOT, CAP_RIGHT_WRITE, CAP_TYPE_DATASET, cap_handle_pack }
+import fs.kfs { kfs_change_system, kfs_system_staged }
+import fs.persist { SystemStep }
+import goliath.names { NAME_MAX_LEN }
+import klog { klog, klog_dec }
+import mm.uptr { uptr_check_read }
+import syscall.errno { Errno }
+import syscall.runtime.process { current_pid }
+
+# The caller holds a DATASET capability with `right`.
+fn allowed(right: u32) -> Result<(), Errno>
+    if cap_process_has(current_pid() as u32, CAP_TYPE_DATASET, right)
+        return Ok(())
+    Err(Errno.Perm)
+
+# `step`, taken by a caller with `right`, and logged as `did`.
+fn take(right: u32, step: SystemStep, did: StrView) -> Result<(), Errno>
+    allowed(right)?
+    kfs_change_system(step)?
+    klog("[root] pid ")
+    klog_dec(current_pid() as i64)
+    klog(did)
+    Ok(())
+
+fn status(done: Result<(), Errno>) -> i64
+    match done
+        Ok(_) => 0
+        Err(e) => e as i64
+
+# The clone's name, copied before it is checked: the caller's memory may be
+# shared with a process that changes it.
+fn name_in(ptr: u64, len: u64) -> Result<String, Errno>
+    if len == 0
+        return Err(Errno.Inval)
+    if len > NAME_MAX_LEN as u64
+        return Err(Errno.NameTooLong)
+    if uptr_check_read(ptr as *u8, len) != 0
+        return Err(Errno.Fault)
+    Ok(string_from(StrView { ptr: ptr as *u8, len: len as i64 }))
+
+fn clone(ptr: u64, len: u64) -> Result<(), Errno>
+    allowed(CAP_RIGHT_WRITE)?
+    let name: String = name_in(ptr, len)?
+    take(CAP_RIGHT_WRITE, SystemStep.Clone(name.as_view()), " staged a clone of the system\n")
+
+# dataset_clone(name, name_len): Busy while a clone is staged, Exist for a
+# name the pool has, NameTooLong and Inval for one it does not take.
+pub fn sys_dataset_clone_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    status(clone(rdi, rsi))
+
+# dataset_open(): the packed NAMESPACE handle over the clone. NoEnt with
+# none staged, NoMem when the caller's table is full.
+pub fn sys_dataset_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match opened()
+        Ok(packed) => packed as i64
+        Err(e) => e as i64
+
+fn opened() -> Result<u64, Errno>
+    allowed(CAP_RIGHT_WRITE)?
+    if not kfs_system_staged()?
+        return Err(Errno.NoEnt)
+    match cap_ns_open_staged(current_pid() as u32)
+        Ok(handle) => Ok(cap_handle_pack(handle))
+        Err(why) => Err(why.errno())
+
+# dataset_confirm(): NoEnt with no clone, Busy while this boot is itself on
+# trial, Io when a write to the clone was lost.
+pub fn sys_dataset_confirm_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    status(ended(CAP_RIGHT_BOOT, SystemStep.Confirm, " confirmed it for the next boot\n"))
+
+# dataset_rollback(): NoEnt without a fallback.
+pub fn sys_dataset_rollback_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    status(take(CAP_RIGHT_BOOT, SystemStep.RollBack, " rolled the next boot back\n"))
+
+# dataset_discard(): NoEnt with no clone, Busy while a file of it is open.
+pub fn sys_dataset_discard_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    status(ended(CAP_RIGHT_WRITE, SystemStep.Discard, " discarded the system's clone\n"))
+
+# `take` for a step that ends the clone: no capability over it is any use.
+fn ended(right: u32, step: SystemStep, did: StrView) -> Result<(), Errno>
+    take(right, step, did)?
+    cap_ns_end_staged()
+    Ok(())
+
+# dataset_ready(): this boot came up, so its trial, if it is one, is over.
+pub fn sys_dataset_ready_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    status(take(CAP_RIGHT_BOOT, SystemStep.Settle, " reported that the system came up\n"))

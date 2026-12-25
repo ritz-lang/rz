@@ -331,13 +331,14 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 
 ## 3. Filesystems
 
-Userspace sees one tree. The kernel's kfs routes each path to one of four
+Userspace sees one tree. The kernel's kfs routes each path to one of five
 trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
 | Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share`, `/src` and `/etc` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) and `/run` live here, each capped at 1/8 of RAM (ENOSPC) | no |
-| System | `/bin`, `/lib`, `/share`, `/src`, `/test`, when the boot config's `root=<pool id>` names a disk that holds that pool | a Goliath 2 pool mounted read-only before PID 1, read on demand; its `/etc` is copied into the runtime tree at mount. No disk: PID 1 is the rescue shell `/boot/bin/sh` ([`ROOT_POOL.md`](ROOT_POOL.md)) | yes (read-only) |
+| System | `/bin`, `/lib`, `/share`, `/src`, `/test`, when the boot config's `root=<pool id>` names a disk that holds that pool | the dataset a Goliath 2 pool's boot item names, mounted read-only before PID 1, read on demand; its `/etc` is copied into the runtime tree at mount. No disk: PID 1 is the rescue shell `/boot/bin/sh` ([`ROOT_POOL.md`](ROOT_POOL.md)) | yes (read-only) |
+| Staged | `/staged`, for the holder of `DatasetOpen`'s capability | a clone of the system's dataset, written until it is confirmed for the next boot ([`ROOT_POOL.md`](ROOT_POOL.md) section 3) | once confirmed, as System |
 | Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on storage device 1 (block device 1, or the first disk after the root pool's), read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
 

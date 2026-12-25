@@ -18,6 +18,7 @@ _RITZ0_TESTS = "projects/ritz/ritz0/test/"
 _SERVES = "the kernel's own side: it does the work that the ritzlib fn of this name asks for by syscall"
 _STAND_IN = "stands in for the kernel's fn of this name, which the module under test links against"
 _LANGUAGE = "a compiler test: the fn is the code under test, so an import would test ritzlib's instead"
+_FIXTURE = "shares only a word with dataset.dataset_ready: it makes the value under test"
 
 # {kind: {entry: reason}}
 EXEMPT = {
@@ -41,6 +42,9 @@ EXEMPT = {
             "ritzlib.datetime formats into Strings and is not in ritzlib's freestanding core",
         "projects/harland/test/test_callsite.ritz:sched_yield": _STAND_IN,
         "projects/harland/test/test_sysservice.ritz:sched_yield": _STAND_IN,
+        "projects/harland/test/test_vm_vtimer.ritz:ready": _FIXTURE,
+        "projects/harland/wifi/test/test_wifi_service.ritz:ready": _FIXTURE,
+        "projects/prism/test/test_greeter.ritz:ready": _FIXTURE,
         _RITZ0_TESTS: _LANGUAGE,
     },
     "body-match": {

@@ -2,7 +2,8 @@
 
 The shipped system tree (every program, its runtime objects, its data,
 the source layer and the test fixtures) is a Goliath 2 pool on a disk of
-its own, built on the host and mounted read-only by the kernel at boot. The
+its own, built on the host and mounted read-only by the kernel at boot; an
+update is a clone of it that the next boot runs from (section 3). The
 ESP keeps only the loader, the kernel, the boot configuration and a small
 initramfs. This document records the decisions (AGAST #6805, agreed with
 Aaron 2026-12-19) and how the pieces fit.
@@ -27,14 +28,13 @@ table (`K/fs/route.ritz`) from several sources:
 | `/etc` | RAM, seeded at boot from the root pool's `/etc` | refused, EROFS (see D5) |
 | `/boot` | RAM, from the initramfs | refused |
 | `/tmp`, `/run`, everything else | RAM | yes, gone at reboot |
+| `/staged` | the **root pool**: a clone of the system, for the holder of its capability (section 3) | yes, until confirmed |
 | `/sys` | the kernel, generated on read | refused |
 
-A single pool holding a read-only system dataset next to the user's data
-would need Goliath datasets (G3, #5622: today a pool has one directory
-tree), and a host build cannot write into an encrypted per-machine pool.
-The route table is the same either way, so when datasets land (a
-single-disk laptop) the root pool can become a dataset of the storage
-pool without changing the layout.
+One pool could hold a read-only system dataset next to the user's data, but
+a host build cannot write into an encrypted per-machine pool. The route
+table is the same either way, so on a single-disk laptop the root pool can
+become a dataset of the storage pool without changing the layout.
 
 **D2. Finding the root disk: by pool id.** The boot configuration carries
 `root=<32 hex digits>`: the root pool's id. `goliath2 pack --pool-id` sets
@@ -95,15 +95,101 @@ the bottom layer of that lookup.
 
 ## 3. Updates
 
-The root pool is replaced as a whole. A new image is a new pool with a new
-id, and the boot configuration that names it switches to it: an A/B pair
-of root disks today. The pool format can also hold the system as a dataset
-beside the root tree (`goliath2 pack --dataset NAME`): an update clones it,
-writes the new files in the clone, and changes the pool's boot item, which
-names the dataset to boot and the one to fall back to
-(`projects/goliath/docs/GOLIATH2_FORMAT.md`, sections 6.3 and 6.4). The
-kernel does not read the boot item yet, so such a pool boots its empty root
-tree (#6012, signed updates #6761).
+The root pool can be replaced as a whole. A new image is a new pool with a
+new id, and the boot configuration that names it switches to it: an A/B
+pair of root disks.
+
+It can also be updated in place, when the system is a named dataset of it.
+
+### System datasets
+
+`goliath2 pack --dataset NAME` packs the tree into a dataset beside the
+pool's own root tree, and names it in the pool's **boot item**: the current
+dataset, and with a fallback, whether the current one is on trial
+([`GOLIATH2_FORMAT.md`](../../goliath/docs/GOLIATH2_FORMAT.md) section 6.4).
+The kernel mounts the dataset the item names. A pool without an item runs
+from its root tree and takes no updates.
+
+An update is a clone. It shares every block it does not change, so it costs
+what it changes:
+
+1. **Clone** the running dataset under a new name. It takes a snapshot named
+   `staged-<name>` and clones that.
+2. **Open** the clone: a NAMESPACE capability rooted at `/staged`, where the
+   ordinary file calls read and write it. Nothing else reaches `/staged`, a
+   capability over the whole tree included: opening it fails with Perm.
+3. **Confirm**: everything written so far is committed together with a boot
+   item naming the clone, on trial, and the running dataset as its fallback.
+   From here the clone is as read-only as the rest. Or **discard** it.
+
+Only one clone is staged at a time. One that nobody confirmed is removed at
+the next boot, as is one that was rolled back from.
+
+**The running system does not change.** `/bin` is the dataset the boot
+chose until the next boot, for running programs and for new ones, and it is
+EROFS to everyone, the holder of the capability included. The kernel writes
+to the root pool for these calls and for the boot item, and for nothing
+else. On a disk attached read-only the system runs and every call is RoFs.
+
+### The trial
+
+A confirmed dataset gets one boot to show that it works. The state is in the
+boot item, in the pool:
+
+| Trial | Written | The next boot |
+|---|---|---|
+| due | by confirm | runs from the current dataset, and stores *running* before anything runs from it |
+| running | by that boot | finds that the boot before never reported: goes back to the fallback for good |
+| settled | by the report | runs from the current dataset; the fallback stays, for a rollback |
+
+**What reports success:** the svcd that supervises `/etc/services`, once
+every service it starts has been up for three seconds at once, or has ended
+and is to stay so (`svc/src/svc_ready.ritz`). So these boots report nothing,
+and a trial that runs one falls back at the boot after it: one in a mode
+that starts no services (`run=`, the test suite), one where a service keeps
+failing, and one that is switched off too soon.
+
+The fallback also runs when the current dataset does not open, and when a
+trial can't be recorded, since nothing would end that one. Each is logged:
+
+```
+[root] system dataset 2.1, on trial: the next boot falls back unless this one reports success
+[root] system dataset 2.0, the fallback: 2.1 never reported a successful boot
+[root] removed 1 clone(s) no boot runs from
+```
+
+While a trial runs, confirm is Busy: the running dataset is not yet known to
+work, so it can't be a fallback. **Rollback** has the next boot run from the
+fallback for good, whatever the trial's state.
+
+### Who may
+
+The calls are `DatasetClone` to `DatasetReady`
+([`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md), `ritzlib.dataset`), and each
+needs a `CAP_TYPE_DATASET` capability: WRITE to clone, open and discard, BOOT
+to confirm, roll back and report. init holds it and seeds it into the
+services' svcd alone, which grants it from a manifest
+(`kind = "dataset"`, `rights = ["write", "boot"]`). It is never inherited.
+Without it a call is Perm and nothing changes.
+
+The `/staged` capability can be narrowed and passed on. Its object names the
+one clone it was opened for, so it reaches nothing once that clone is
+confirmed or discarded, and never the next clone.
+
+### Limits
+
+- A dataset that a later one was cloned from can't be removed while the later
+  one is kept: it holds the blocks they share. A chain of confirmed updates
+  keeps its ancestors.
+- A symbolic link in the clone with an absolute target leads into the running
+  tree, not into the clone.
+- `/etc` is seeded from the booted dataset, so a change to it also takes
+  effect at the next boot.
+- **A live switch of `/bin`** (DL4, #6765) is not here. It would need a held
+  reference from each running program to the dataset it started from, so
+  that one moves to the new dataset as it is started again; a route whose
+  dataset is chosen per process or per capability, where today `/bin` means
+  one dataset for the machine; and an answer for `/etc`, which is a copy.
 
 ## 4. The developer image
 
@@ -130,8 +216,8 @@ against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
 - Host tool: `goliath2 pack IMAGE --size N --pool-id HEX [--dataset NAME] SOURCE...`
   (`projects/goliath/src/pool_pack.ritz`).
 - Kernel: the `root=` word (`K/boot_options.ritz`), the label read and the
-  read-only open (`K/fs/g2.ritz`), the scan and the mount
-  (`K/fs/root_pool.ritz`), the boot's plan and log lines
+  open (`K/fs/g2.ritz`), which dataset a boot runs from and the staged clone
+  (`K/fs/system_sets.ritz`), the scan and the mount (`K/fs/root_pool.ritz`), the boot's plan and log lines
   (`K/fs/root_boot.ritz`), the `/etc` copy with its caps on depth and size
   (`K/fs/root_seed.ritz`), which disk is which (`K/fs/root_disk.ritz`), the
   routes (`K/fs/route.ritz`), and the pool calls that serve both pools
@@ -143,3 +229,7 @@ against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
   `tier1/src/spawn_race_test.ritz`: spawns that overlap in a pool read keep
   their own arguments and environment. A third, with no root disk, checks
   the rescue shell. A step of the gate.
+- Test: `tools/test_dataset_boot.sh` updates a packed dataset over six boots:
+  confirm, report, rollback, and a trial nobody reports.
+  `test/test_system_sets.ritz` runs the same choices on a RAM disk, with the
+  disk failing at every write.
