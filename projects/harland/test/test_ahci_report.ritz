@@ -1,0 +1,124 @@
+# The AHCI driver's log lines: each reaches the log whole, in one take of
+# klog_lock, so no other driver's line can land inside it.
+
+import klog {
+    klog_serial, klog_clock_off, klog_takes_given, ring_clear, ring_copy, RING_BUFFER_SIZE,
+}
+import drivers.ahci.identify { IdentifyInfo, ahci_parse_identify }
+import drivers.ahci.report { PciAddress, MsiRead, MsiRoute, ReadBack, log_msi_totals }
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+const HBA: PciAddress = PciAddress { bus: 0, device: 0x1f, function: 2 }
+
+var g_ring: [65536]u8
+var g_id: [512]u8
+var g_takes: u32 = 0
+
+fn start()
+    klog_serial(false)
+    klog_clock_off()
+    ring_clear()
+    g_takes = klog_takes_given()
+
+# Everything logged since start() is `want`, written in one take of the lock.
+[[test_helper]]
+fn logged_whole(want: StrView)
+    let takes: u32 = klog_takes_given() - g_takes
+    let n: i64 = ring_copy(@g_ring[0], RING_BUFFER_SIZE as i64)
+    let got: StrView = StrView { ptr: @g_ring[0], len: n }
+    assert got.eq(want), "the line's text"
+    assert takes == 1, "one console write"
+
+[[test]]
+fn test_msi_read_is_one_write_for_every_outcome() -> i32
+    start()
+    HBA.log_msi_read(1, 200, MsiRead { waited: 2, interrupted: 3, data: ReadBack.Same })
+    logged_whole("[ahci] 00:1f.2 port 1: MSI read LBA 1-200 waited=2, interrupted=3, data: same\n")
+    start()
+    HBA.log_msi_read(1, 200, MsiRead { waited: 2, interrupted: 3, data: ReadBack.Different })
+    logged_whole("[ahci] 00:1f.2 port 1: MSI read LBA 1-200 waited=2, interrupted=3, data: DIFFERENT\n")
+    start()
+    HBA.log_msi_read(0, 200, MsiRead { waited: 0, interrupted: 0, data: ReadBack.Failed })
+    logged_whole("[ahci] 00:1f.2 port 0: MSI read LBA 1-200 waited=0, interrupted=0, read failed\n")
+    0
+
+[[test]]
+fn test_msi_on_is_one_write_with_and_without_an_irte() -> i32
+    start()
+    HBA.log_msi_on(64, None)
+    logged_whole("[ahci] 00:1f.2: MSI on, vector 64\n")
+    start()
+    HBA.log_msi_on(64, Some(MsiRoute { irte: 7, dest: 0 }))
+    logged_whole("[ahci] 00:1f.2: MSI on, vector 64, IRTE 7 -> APIC ID 0\n")
+    0
+
+[[test]]
+fn test_msi_totals_are_one_write() -> i32
+    start()
+    log_msi_totals(6, 4, 0)
+    logged_whole("[ahci] msi interrupts: 6, commands waited: 4, completions without one: 0\n")
+    0
+
+[[test]]
+fn test_controller_and_port_notes_are_one_write() -> i32
+    start()
+    HBA.log_controller("HBA reset timed out; not driven")
+    logged_whole("[ahci] 00:1f.2: HBA reset timed out; not driven\n")
+    let second: PciAddress = PciAddress { bus: 0xa0, device: 3, function: 0 }
+    start()
+    second.log_port(31, "ATAPI, skipped")
+    logged_whole("[ahci] a0:03.0 port 31: ATAPI, skipped\n")
+    start()
+    HBA.log_raid_mode(0x8086, 0x02a2)
+    logged_whole("[ahci] 00:1f.2 [8086:02a2] is a RAID-mode SATA controller (class 01:04): not driven. Set SATA mode to AHCI in firmware setup.\n")
+    0
+
+[[test]]
+fn test_disk_count_is_singular_for_one() -> i32
+    start()
+    HBA.log_disk_count(1)
+    logged_whole("[ahci] 00:1f.2: 1 disk\n")
+    start()
+    HBA.log_disk_count(0)
+    logged_whole("[ahci] 00:1f.2: 0 disks\n")
+    0
+
+[[test]]
+fn test_fingerprint_is_one_write_read_or_not() -> i32
+    start()
+    HBA.log_fingerprint(1, 200, Some(4294967295))
+    logged_whole("[ahci] 00:1f.2 port 1: LBA 1-200 fnv1a=4294967295\n")
+    start()
+    HBA.log_fingerprint(1, 200, None)
+    logged_whole("[ahci] 00:1f.2 port 1: LBA 1-200 read failed\n")
+    0
+
+fn put_word(word: i64, value: u32)
+    g_id[word * 2] = (value & 0xFF) as u8
+    g_id[word * 2 + 1] = (value >> 8) as u8
+
+# The longest line an IDENTIFY can ask for: every character of the model and
+# the serial used, the largest LBA48 capacity, and the write cache on.
+[[test]]
+fn test_longest_disk_line_fits_with_its_newline() -> i32
+    let id: [u8] = @g_id
+    id.zero()
+    for w in 10..20
+        put_word(w, 0x5353)                 # "SS": the serial, 20 characters
+    for w in 27..47
+        put_word(w, 0x4d4d)                 # "MM": the model, 40 characters
+    put_word(76, 0x100)
+    put_word(83, 0x400)
+    put_word(85, 0x20)
+    for w in 100..103
+        put_word(w, 0xFFFF)
+    match ahci_parse_identify(id)
+        Ok(info) =>
+            start()
+            HBA.log_disk(31, @info)
+            logged_whole("[ahci] 00:1f.2 port 31: MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM SSSSSSSSSSSSSSSSSSSS, 281474976710655 sectors, 512-byte sectors, write cache\n")
+        Err(_) =>
+            assert false, "the IDENTIFY parses"
+    0
