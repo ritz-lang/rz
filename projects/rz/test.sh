@@ -684,6 +684,7 @@ slots_package big 12
 mkdir -p "$W/shim"
 # A compile in `dies` kills the package build that started it, once four run:
 # the shim's parent is the module's worker, and that one's is the build.
+# Every compile in `dies` outlives the build's reap by two seconds.
 cat >"$W/shim/python3" <<EOF
 #!/bin/bash
 case "\$*" in *ritz0.py*/src/*.ritz*) ;; *) exec "$REAL" "\$@" ;; esac
@@ -693,6 +694,10 @@ sleep 0.4
 if [ "\$pkg" = dies ] && [ "\$(grep -c '^START dies' "\$SLOTS_LOG")" -ge 4 ] && mkdir "\$SLOTS_LOG.killed" 2>/dev/null; then
     build=\$(ps -o ppid= -p "\$PPID" | tr -d ' ')
     [ "\$(cat "/proc/\$build/comm")" = rz ] && kill -9 "\$build"
+fi
+if [ "\$pkg" = dies ]; then
+    for i in \$(seq 50); do [ -d "\$SLOTS_LOG.killed" ] && break; sleep 0.1; done
+    sleep 2
 fi
 "$REAL" "\$@"; rc=\$?
 echo "END \$pkg \$(date +%s%N)" >>"\$SLOTS_LOG"
@@ -743,6 +748,9 @@ slots_check sweep-slots-killed-build killed 1 4 after 4
 if ! grep -q '^PKG FAIL dies$' "$W/killed.out" || ! grep -q '^PKG PASS after$' "$W/killed.out"; then
     echo "FAIL: sweep-slots-killed-verdicts: $(grep '^PKG' "$W/killed.out")"; fails=$((fails+1))
 fi
+rmdir "$W/killed.log.killed"
+slots_run killed-test killed test --all -j4; rc=$?
+slots_check sweep-slots-killed-test killed-test 1 4 after 4
 # A jobs file raised while the only package left is building widens it.
 for i in build test; do
     echo 1 >"$W/share"

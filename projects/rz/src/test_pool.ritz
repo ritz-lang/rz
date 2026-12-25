@@ -24,7 +24,7 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
-import lib.job_slots { JobShare }
+import lib.job_slots { JobShare, Seat }
 import src.build_proc { capture_open, capture_read }
 import src.proc { run_inherited_env }
 import src.schedule { Edge, Scheduler, scheduler_new, scheduler_with_costs }
@@ -129,7 +129,8 @@ impl UnitWork
             Nothing => true
             Command | Native => false
 
-fn launch(spec: @UnitSpec, unit: i64, share: JobShare) -> Result<Slot, Errno>
+# Fork a worker that runs `spec` on `seat`, which it keeps.
+fn launch(spec: @UnitSpec, unit: i64, share: JobShare, seat: Seat) -> Result<Slot, Errno>
     var out: Fd = capture_open("rz-test-capture")?
     var pid: i32 = -1
     let began: Instant = Instant.now()
@@ -175,7 +176,10 @@ impl Pool
     # worker (nothing to run, gated off, worker refused) are pushed on
     # `finished`.
     fn start_ready(self: @&Pool, finished: @&Vec<i64>)
-        while self.sched.can_start() and self.workers.admit(self.sched.running)
+        while self.sched.can_start()
+            let seat: Seat = match self.workers.seat()
+                Some(free) => free
+                None => break
             let unit: i64 = match self.sched.start()
                 Some(u) => u
                 None => break
@@ -188,7 +192,7 @@ impl Pool
                 self.sched.finish(unit, 0)
                 finished.push(unit)
             else
-                match launch(@self.specs[unit], unit, self.workers.share())
+                match launch(@self.specs[unit], unit, self.workers.share(), seat)
                     Ok(slot) => self.slots.push(slot)
                     Err(_) =>
                         self.sched.finish(unit, EXIT_NO_WORKER)
@@ -228,7 +232,6 @@ impl Pool
                 Some(jobs) => self.sched.set_jobs(jobs)
                 None => pass
             self.start_ready(@&finished)
-            self.workers.settle(self.sched.running)
             if finished.len() > 0 or self.sched.all_done()
                 return Ok(finished)
             if self.sched.stuck()
@@ -243,4 +246,8 @@ impl Pool
                                     return Ok(finished)
                                 None => pass
                         None => sleep_ms(POLL_MS)
-                Err(_) => return Err(PoolError.Cycle)
+                Err(e) =>
+                    match e
+                        # No worker runs: what a killed build left holds every slot.
+                        Child => sleep_ms(POLL_MS)
+                        _ => return Err(PoolError.Cycle)

@@ -3,10 +3,12 @@
 import ritzlib.errno { Errno }
 import ritzlib.fs { unlink, write_file }
 import ritzlib.option { Option }
+import ritzlib.process { spawn_fn }
 import ritzlib.result { Result }
 import ritzlib.string { String }
-import ritzlib.testlib { sandbox_path }
-import lib.job_slots { JobShare, JobSlots }
+import ritzlib.testlib { capture, sandbox_path }
+import ritzlib.time { sleep_ms }
+import lib.job_slots { JobShare, JobSlots, Seat }
 import src.jobs { JobsFile }
 import src.sweep_slots { SweepSlots }
 
@@ -33,26 +35,88 @@ fn build_in(sweep: @SweepSlots) -> JobSlots
             assert false, "a sweep's build shares its slots"
             unreachable("a failed assert ends the test")
 
+# How long a forked worker in these tests holds its seat.
+const WORKER_MS: i64 = 300
+# How long a test waits for a seat to come free.
+const SEAT_WAIT_MS: i64 = 5000
+const SEAT_POLL_MS: i64 = 20
+# The exit status of a worker killed by SIGKILL.
+const KILLED: i32 = 137
+
+[[test_helper]]
+fn seat_of(sweep: @SweepSlots) -> Seat
+    match sweep.seat()
+        Some(seat) => seat
+        None =>
+            assert false, "a slot is free"
+            unreachable("a failed assert ends the test")
+
+# The worker on `seat` ends, and with it its hold on the slot.
+[[test_helper]]
+fn worker_ends(seat: Seat)
+    pass
+
+# A compile of a worker that is killed: it runs on for WORKER_MS.
+fn orphaned_compile() -> i32
+    sleep_ms(WORKER_MS)
+    0
+
+# A worker that starts a compile and is killed while it runs.
+fn killed_build() -> i32
+    match spawn_fn(orphaned_compile)
+        Ok(_) => KILLED
+        Err(_) => 1
+
+# Run a worker on `seat`, which it keeps, until it is killed and reaped.
+[[test_helper]]
+fn killed_worker(seat: Seat)
+    match capture(killed_build)
+        Ok(ended) =>
+            assert ended.status.exit_code == KILLED, "the worker started its compile and ended"
+        Err(_) =>
+            assert false, "the worker runs"
+
+# Whether `sweep` has a free slot within SEAT_WAIT_MS.
+[[test_helper]]
+fn seat_comes_free(sweep: @SweepSlots) -> bool
+    for _ in 0..SEAT_WAIT_MS / SEAT_POLL_MS
+        match sweep.seat()
+            Some(_) => return true
+            None => sleep_ms(SEAT_POLL_MS)
+    false
+
 [[test]]
 fn test_a_build_has_the_slots_no_worker_needs() -> i32
     var sweep: SweepSlots = sweep_on(3, JobsFile.none())
+    let first: Seat = seat_of(@sweep)
     var build: JobSlots = build_in(@sweep)
-    assert sweep.admit(0), "the worker that runs the build"
-    assert sweep.admit(1), "another worker"
+    let other: Seat = seat_of(@sweep)
+    assert build.admit(0), "the build compiles on its worker's slot"
     assert build.admit(1), "the third slot is the build's"
     assert not build.admit(2), "and there is no fourth"
-    assert not sweep.admit(2), "for a worker either"
-    sweep.settle(1)
+    assert sweep.seat().is_none(), "for a worker either"
+    worker_ends(other)
     assert build.admit(2), "the other worker's, once it has ended"
     build.settle(0)
+    worker_ends(first)
+    0
+
+[[test]]
+fn test_a_killed_workers_slot_is_taken_until_its_compiles_end() -> i32
+    var sweep: SweepSlots = sweep_on(1, JobsFile.none())
+    killed_worker(seat_of(@sweep))
+    assert sweep.seat().is_none(), "its compile still runs on it"
+    assert seat_comes_free(@sweep), "and gives it back as it ends"
     0
 
 [[test]]
 fn test_one_worker_leaves_a_build_one_compile() -> i32
     var sweep: SweepSlots = sweep_on(1, JobsFile.none())
+    let worker: Seat = seat_of(@sweep)
     var build: JobSlots = build_in(@sweep)
     assert build.admit(0), "on the worker's own slot"
     assert not build.admit(1), "and no more"
+    assert sweep.seat().is_none(), "nor another worker"
     assert sweep.follow().is_none(), "no jobs file, no new count"
     assert sweep.count_text().as_view().eq("1"), "one worker"
     0
@@ -62,6 +126,7 @@ fn test_the_slots_follow_the_jobs_file() -> i32
     let path: String = sandbox_path("rz_sweep_slots", "share")
     assert write_file(path.as_view(), "3\n").is_ok(), "the share"
     var sweep: SweepSlots = sweep_on(1, JobsFile.at(path.as_view()))
+    let worker: Seat = seat_of(@sweep)
     var build: JobSlots = build_in(@sweep)
     assert not build.admit(1), "one slot before the file is read"
     let now: Option<i64> = sweep.follow()

@@ -11,7 +11,9 @@
 # builds, share slots among them the same way with no name: they inherit a
 # file with a byte for each slot, and a slot is taken by locking its byte
 # (SpareSlots). The kernel unlocks what a process held when it dies, once the
-# compiles it started have ended too.
+# compiles it started have ended too. A sweep starts each build on a slot of
+# its own (Seat), locked the same way, so a build that is killed keeps its
+# first slot until the last compile it started ends.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, TryRead, fd_open, memfd_create, O_CLOEXEC, O_RDWR }
@@ -175,21 +177,43 @@ impl SpareSlots
     # does not open again: each JobSlots needs an opening of its own to lock
     # with.
     pub fn slots(self: @SpareSlots, ceiling: i64) -> Result<JobSlots, Errno>
-        var path: String = string_new()
-        format_into(@&path, "/proc/self/fd/{self.file.raw()}")
-        let locks: RangeLocks = RangeLocks.open(path.as_view())?
+        let locks: RangeLocks = self.open_again()?
         var slots: JobSlots = JobSlots.alone(ceiling)
         slots.spare = Spare.Inherited(LockedSlots { locks: locks, held: vec_new<i64>() })
         Ok(slots)
 
-    # The slots of the processes themselves: one for each started past the
-    # first.
-    pub fn workers(self: @SpareSlots) -> Result<JobSlots, Errno>
-        self.slots(NO_CEILING)
+    # A slot nobody holds, for a process about to be forked to run on; None
+    # when every slot is taken or the file does not open again.
+    pub fn seat(self: @SpareSlots) -> Option<Seat>
+        let locks: RangeLocks = match self.open_again()
+            Ok(opened) => opened
+            Err(_) => return None
+        if lock_one(@locks) then Some(Seat { locks: locks }) else None
+
+    # An opening of the file of its own, holding no lock.
+    fn open_again(self: @SpareSlots) -> Result<RangeLocks, Errno>
+        var path: String = string_new()
+        format_into(@&path, "/proc/self/fd/{self.file.raw()}")
+        RangeLocks.open(path.as_view())
 
     # Close this process's hold on the file.
     pub fn close(self: @&SpareSlots)
         self.file.close_quiet()
+
+# Lock one slot of the file `locks` opens that no other opening holds; false
+# when there is none.
+fn lock_one(locks: @RangeLocks) -> bool
+    let count: i64 = locks.len().unwrap_or(0)
+    for slot in 0..count
+        if locks.try_lock(slot, 1).unwrap_or(false)
+            return true
+    false
+
+# The slot a process is forked to run on, in an opening of the file of a
+# SpareSlots that the process and everything it forks inherit. It is free
+# again once the Seat is dropped and all of those have ended.
+pub struct Seat
+    locks: RangeLocks
 
 # What bounds the module compiles of one build.
 pub struct JobShare

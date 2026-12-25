@@ -22,7 +22,7 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
 import ritzlib.instant { Instant }
 import ritzlib.time { sleep_ms }
-import lib.job_slots { JobShare }
+import lib.job_slots { JobShare, Seat }
 import src.clock { stamp, start_clock }
 import src.build_one { BuildRequest, Compiler, build_one, compiler_from_text, compiler_text }
 import src.build_proc { capture_open, capture_read }
@@ -85,11 +85,11 @@ pub struct SweepMode
     release: bool
     use_cache: bool
 
-# Fork a worker that builds `unit`, its compiles bounded by `share`. stdout
-# and stderr are the capture fds; in merged mode they are the same memfd, as
-# rz0's parallel unit merges them.
+# Fork a worker that builds `unit` on `seat`, which it keeps, its compiles
+# bounded by `share`. stdout and stderr are the capture fds; in merged mode
+# they are the same memfd, as rz0's parallel unit merges them.
 fn launch(unit: i64, project_dir: StrView, mode: SweepMode, compiler: Compiler,
-          merged: bool, share: JobShare) -> Result<Slot, Errno>
+          merged: bool, share: JobShare, seat: Seat) -> Result<Slot, Errno>
     var out: Fd = worker_capture()
     if not out.valid()
         return Err(Errno.NoMem)
@@ -170,12 +170,15 @@ fn emit_released(sched: @&Scheduler, printer: @&Printer, caps: @&Captures,
 fn start_ready(sched: @&Scheduler, printer: @&Printer, slots: @&Vec<Slot>,
                caps: @&Captures, projects: @Vec<String>, mode: SweepMode,
                compiler: Compiler, merged: bool, workers: @&SweepSlots)
-    while sched.can_start() and workers.admit(sched.running)
+    while sched.can_start()
+        let seat: Seat = match workers.seat()
+            Some(free) => free
+            None => break
         match sched.start()
             Some(unit) =>
                 let dir: String = path_join("projects", projects[unit].as_view())
                 match launch(unit, dir.as_view(), mode, compiler, merged,
-                             workers.share())
+                             workers.share(), seat)
                     Ok(slot) => slots.push(slot)
                     Err(_) =>
                         eprint("rz: could not start a build worker\n")
@@ -319,7 +322,6 @@ fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, merged: bool,
             None => pass
         start_ready(@&sched, @&printer, @&slots, @&caps, projects, mode,
                     compiler, merged, workers)
-        workers.settle(sched.running)
         if sched.all_done()
             break
         if sched.stuck()
@@ -336,9 +338,13 @@ fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, merged: bool,
                             None => pass
                     None =>
                         sleep_ms(2)
-            Err(_) =>
-                cycle = true
-                break
+            Err(e) =>
+                match e
+                    # No worker runs: what a killed build left holds every slot.
+                    Child => sleep_ms(2)
+                    _ =>
+                        cycle = true
+                        break
 
     if cycle
         eprint("rz: circular dependency among workspace projects\n")
