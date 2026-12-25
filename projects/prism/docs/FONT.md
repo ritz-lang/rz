@@ -65,12 +65,41 @@ reference angelo's `src/mono_test.ritz` measures the rasterizer against
 outline glyphs' mean coverage difference stays under `MEAN_DIFF_MAX` and each
 glyph's under `GLYPH_MEAN_DIFF_MAX`.
 
-Before it rasterizes a glyph, angelo applies a light vertical hint
-(`angelo/src/raster/hint.ritz`): every flat horizontal edge snaps to a whole
-pixel row, a stem keeps at least one row, and the points between edges move
-with them. Without it a one-pixel bar (`_`, `-`, the arms of `E`) straddles
-two rows at half ink and reads as a grey smear. Nothing is hinted
-horizontally.
+Coverage is exact: each pixel's level is the area of it the outline covers
+(`angelo/src/raster/coverage.ritz`), not a count of samples.
+
+Before it rasterizes a glyph, angelo fits it to the pixel rows the way
+FreeType's light autohinter does (`angelo/src/raster/hint.ritz`): the
+baseline, x-height, capitals, ascender and descender go to whole rows, round
+letters lose the overshoot that would blur them, and a stem keeps its
+thickness, at least a row, with a side on or near a row. Without it a
+one-pixel bar (`_`, `-`, the arms of `E`) straddles two rows at half ink and
+reads as a grey smear. Nothing is hinted horizontally.
+
+An Iris app's text (`AngeloFace`, `iris/lib/core/text.ritz`) goes through the
+same fit, with the font's unrounded advances and the pen on quarter pixels.
+
+`python3 projects/iris/tools/text_proof.py --out PNG` draws one line at 12,
+14, 16 and 18px and measures it. Each size is four rows: the baked face, the
+terminal's, an app's, and FreeType's light hinting with fractional advances.
+[`text_proof.png`](../../iris/docs/text_proof.png) is that picture, and
+[`text_proof_before.png`](../../iris/docs/text_proof_before.png) the same
+with 4 samples a pixel, only flat edges snapped and app text unhinted at
+whole-pixel advances. The mean difference on 0..255, over the pixels either
+row inks:
+
+| Size | Terminal against baked: before | now | App against FreeType: before | now |
+|---|---|---|---|---|
+| 12px | 22.0 | 4.4 | 115.6 | 4.7 |
+| 14px | 22.4 | 5.7 | 122.5 | 3.7 |
+| 16px | 21.8 | 5.8 | 131.7 | 4.3 |
+| 18px | 22.8 | 7.9 | 141.3 | 5.3 |
+
+Two things the comparison leaves alone. The table's 16 levels are at most
+8 of 255 from the true coverage, as the baked table's were. Ink is blended in
+the screen's own encoding, as the baked face was and as most desktops do: in
+linear light the regular weight reads as bold on a dark background and as
+thin on a light one.
 
 ## Reading a screen back
 

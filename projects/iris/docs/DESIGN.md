@@ -406,6 +406,9 @@ The launcher's six `LAUNCHER_*` colour constants become the default theme.
 Layout runs in logical pixels. Each surface has a scale factor (1.0, 1.25,
 1.5, 2.0) from prismd. Iris multiplies at paint time and asks angelo for
 glyphs at the physical size, so text is crisp rather than scaled bitmaps.
+Advances are not rounded: a glyph's pen stands on the nearest quarter of a
+pixel. `AngeloFace` draws each glyph once per size and quarter and keeps it.
+How close the result is to FreeType's is in `prism/docs/FONT.md`.
 Hit testing divides back.
 
 ## 7. Input

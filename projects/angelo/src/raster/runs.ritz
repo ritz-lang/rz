@@ -1,0 +1,138 @@
+# runs: the horizontal runs of a glyph's outline, which hint fits to rows.
+#
+# A run is a flat edge or the flat of a curve's top or bottom. A bottom run
+# and the top run just above it are the two sides of a horizontal stem.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import raster.bezier { Point2D }
+import raster.path { PathPoint, path_points }
+import types { Contour, GlyphOutline, OutlinePoint }
+
+# Which way a horizontal run of outline faces.
+pub enum Side
+    Top         # ink below it
+    Bottom      # ink above it
+
+# One horizontal run of an outline, or several at one height.
+pub struct Run
+    y: f32                      # font units
+    side: Side
+    length: f32                 # font units
+    partner: Option<i64>        # the run on the other side of its stem
+    row: Option<f32>            # pixels above the baseline, once placed
+
+# `outline`'s horizontal runs at least `min_length` long, lowest first: its
+# flat edges, and the flat of each curve's top and bottom.
+pub fn runs_of(outline: @GlyphOutline, min_length: f32) -> Vec<Run>
+    var all: Vec<Run> = vec_new<Run>()
+    var area: f32 = 0.0
+    for contour in @outline.contours
+        let points: Vec<PathPoint> = path_points(@contour)
+        let n: i64 = points.len()
+        for i in 0..n
+            let a: PathPoint = points[i]
+            let b: PathPoint = points[(i + 1) % n]
+            area += a.at.x * b.at.y - b.at.x * a.at.y
+            if a.at.y == b.at.y and a.at.x != b.at.x
+                let side: Side = if b.at.x > a.at.x then Side.Top else Side.Bottom
+                add_run(@&all, a.at.y, side, distance(a.at.x, b.at.x))
+    # A TrueType outline runs clockwise. One drawn the other way has its ink
+    # on the other side of every run.
+    let reversed: bool = area > 0.0
+    var long: Vec<Run> = vec_new<Run>()
+    for run in all
+        if run.length >= min_length
+            var kept: Run = run
+            if reversed
+                kept.side = opposite(run.side)
+            long.push(kept)
+    long
+
+fn opposite(side: Side) -> Side
+    match side
+        Side.Top => Side.Bottom
+        Side.Bottom => Side.Top
+
+# A run of `length` at `y` put into `runs`, ascending in height, or added to
+# the one there already.
+fn add_run(runs: @&Vec<Run>, y: f32, side: Side, length: f32)
+    var at: i64 = 0
+    while at < runs.len() and runs[at].y < y
+        at += 1
+    var same: i64 = at
+    while same < runs.len() and runs[same].y == y
+        if runs[same].side == side
+            runs[same].length += length
+            return
+        same += 1
+    runs.insert(at, Run { y: y, side: side, length: length, partner: None, row: None })
+
+# Makes partners of each bottom run and the next run up, when that is a top
+# no more than `max_stem` above it: the two sides of a horizontal stem.
+pub fn pair_stems(runs: @&Vec<Run>, max_stem: f32)
+    for i in 1..runs.len()
+        let below: Run = runs[i - 1]
+        let above: Run = runs[i]
+        let faces_out: bool = below.side == Side.Bottom and above.side == Side.Top
+        if faces_out and above.y - below.y <= max_stem
+            runs[i - 1].partner = Some(i)
+            runs[i].partner = Some(i - 1)
+
+# How far apart two heights or two places are.
+pub fn distance(a: f32, b: f32) -> f32
+    if a < b then b - a else a - b
+
+# A contour through `points`, all of them corners.
+[[test_helper]]
+fn polygon(points: [Point2D]) -> GlyphOutline
+    var contour = Contour.new()
+    for p in points
+        contour.add_point(OutlinePoint.new(p.x as i16, p.y as i16, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    outline
+
+[[test]]
+fn test_a_box_has_a_bottom_and_a_top_run() -> i32
+    let corners: [4]Point2D = [
+        Point2D.new(0.0, 10.0), Point2D.new(0.0, 90.0),
+        Point2D.new(300.0, 90.0), Point2D.new(300.0, 10.0),
+    ]
+    let box = polygon(@corners)
+    let runs = runs_of(@box, 0.0)
+    assert runs.len() == 2, "its two flat sides"
+    assert runs[0].y == 10.0 and runs[0].side == Side.Bottom, "the lower first"
+    assert runs[1].y == 90.0 and runs[1].side == Side.Top, "then the upper"
+    assert runs[1].length == 300.0, "as long as the box is wide"
+    let none = runs_of(@box, 301.0)
+    assert none.is_empty(), "both are shorter than that"
+    0
+
+[[test]]
+fn test_a_box_drawn_the_other_way_has_the_same_runs() -> i32
+    let corners: [4]Point2D = [
+        Point2D.new(300.0, 10.0), Point2D.new(300.0, 90.0),
+        Point2D.new(0.0, 90.0), Point2D.new(0.0, 10.0),
+    ]
+    let box = polygon(@corners)
+    let runs = runs_of(@box, 0.0)
+    assert runs[0].side == Side.Bottom and runs[1].side == Side.Top, "ink is inside either way"
+    0
+
+[[test]]
+fn test_only_near_sides_make_a_stem() -> i32
+    let corners: [4]Point2D = [
+        Point2D.new(0.0, 10.0), Point2D.new(0.0, 90.0),
+        Point2D.new(300.0, 90.0), Point2D.new(300.0, 10.0),
+    ]
+    let box = polygon(@corners)
+    var near = runs_of(@box, 0.0)
+    pair_stems(@&near, 80.0)
+    assert near[0].partner.unwrap_or(-1) == 1, "the box's top"
+    assert near[1].partner.unwrap_or(-1) == 0, "and its bottom"
+    var far = runs_of(@box, 0.0)
+    pair_stems(@&far, 79.0)
+    assert far[0].partner.is_none() and far[1].partner.is_none(), "too far apart"
+    0

@@ -1,165 +1,471 @@
-# hint: a light vertical hint, so a horizontal stem lands on whole pixel rows.
+# hint: a light vertical hint, so text stands on whole pixel rows.
 #
-# An unhinted outline puts the top and bottom of a bar (`_`, `-`, the arms of
-# `E`) wherever the scale takes them, so a one-pixel bar straddles two rows
-# at half ink and reads as a grey smear. This snaps every flat horizontal
-# edge (two on-curve points in a row at the same height) to the nearest
-# pixel row, keeps every stem at least one row tall, and moves each other
-# point by interpolating between the snapped edges above and below it, as
-# TrueType's IUP does along y. Nothing moves horizontally.
+# At text sizes a stem is about a pixel thick, and an unhinted one lands
+# across two rows as a grey smear. A Hinter fits a glyph to the rows the way
+# FreeType's light autohinter does, vertically only:
+#
+#   - the font's own alignment heights (baseline, x-height, capitals,
+#     ascender, descender), measured from its letters, go to whole rows, and
+#     round letters lose the overshoot that would blur them;
+#   - the whole glyph is scaled so the x-height is a whole number of rows;
+#   - a horizontal stem keeps its thickness, at least a row, and one of its
+#     sides sits on or near a row;
+#   - an upright stroke that ends off every zone ends on a row or half one;
+#   - every other point is carried along between the sides around it.
+#
+# The result is a GlyphFit: a map from font units to pixels, for the
+# rasterizer to place the outline with.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.f32 { floor_f32, max_f32, round_f32 }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
 
+import font { Font }
+import raster.runs { Run, Side, distance, pair_stems, runs_of }
 import types { Contour, GlyphOutline, OutlinePoint }
 
-# One flat edge: its height in font units and the height, in pixels from the
-# baseline, it is snapped to.
-struct SnappedEdge
-    units: i64
+# A flat run shorter than this part of the em is a detail, not a stem.
+const MIN_RUN: f32 = 0.04
+# Two sides further apart than this part of the em are not one stem.
+const MAX_STEM: f32 = 0.2
+# A side this close to a zone, in parts of the em, is on it.
+const ZONE_SLACK: f32 = 0.003
+# The x-height rounds up from this much of a row: a taller x-height reads better.
+const X_HEIGHT_ROUNDS_UP_AT: f32 = 0.375
+# An overshoot shows from half a row, whole from three quarters of one.
+const HALF_OVERSHOOT_AT: f32 = 0.5
+const WHOLE_OVERSHOOT_AT: f32 = 0.75
+# A stem thinner than this many rows is placed by its middle, a thicker one
+# by its nearer side.
+const THIN_STEM: f32 = 1.5
+# How far a thin stem's middle may sit below or above the row line nearest it.
+const MIDDLE_BELOW: f32 = 0.59375
+const MIDDLE_ABOVE: f32 = 0.40625
+
+# A height the font lines its letters up on, in font units: where flat
+# letters reach it and where round ones overshoot to.
+struct Zone
+    side: Side
+    flat: f32
+    round: f32
+
+# The letters a zone is measured from.
+struct ZoneLetters
+    side: Side
+    flat: u8
+    round: StrView
+
+const X_HEIGHT: ZoneLetters = ZoneLetters { side: Side.Top, flat: 'x', round: "oesc" }
+const OTHER_ZONES: [4]ZoneLetters = [
+    ZoneLetters { side: Side.Top, flat: 'H', round: "OCSQ" },
+    ZoneLetters { side: Side.Top, flat: 'd', round: "f" },
+    ZoneLetters { side: Side.Bottom, flat: 'x', round: "oesc" },
+    ZoneLetters { side: Side.Bottom, flat: 'p', round: "g" },
+]
+
+# One height and the pixels above the baseline it goes to.
+struct Placed
+    y: f32
     px: f32
 
-# `outline` with its flat horizontal edges on whole pixel rows at `size_px`
-# pixels per em, and every other point carried along between them. An
-# outline with no flat edge comes back unchanged.
-pub fn snap_horizontal_edges(
-    outline: @GlyphOutline, units_per_em: u16, size_px: u32
-) -> GlyphOutline
-    let scale: f32 = size_px as f32 / units_per_em as f32
-    let edges: Vec<SnappedEdge> = snapped_edges(outline, scale)
-    var hinted = GlyphOutline.new()
-    hinted.x_min = outline.x_min
-    hinted.x_max = outline.x_max
-    hinted.y_min = outline.y_min
-    hinted.y_max = outline.y_max
-    for contour in @outline.contours
-        var moved = Contour.new()
-        for point in @contour.points
-            let y: i64 = point.y as i64
-            let px: f32 = if edges.len() == 0 then y as f32 * scale else hinted_px(@edges, y, scale)
-            let units: f32 = px / scale
-            let rounded: f32 = if units < 0.0 then units - 0.5 else units + 0.5
-            moved.add_point(OutlinePoint.new(point.x, rounded as i16, point.on_curve))
-        hinted.add_contour(moved)
-    hinted
+# Where each point of one glyph goes at one size.
+pub struct GlyphFit
+    x_scale: f32                # pixels per font unit across
+    y_scale: f32                # and up, away from any placed height
+    placed: Vec<Placed>         # ascending in both
 
-# Every distinct flat-edge height in `outline`, lowest first, each snapped to
-# the nearest row and pushed up a row where it would land on the one below:
-# a stem keeps at least one row.
-fn snapped_edges(outline: @GlyphOutline, scale: f32) -> Vec<SnappedEdge>
-    var heights: Vec<i64> = vec_new<i64>()
-    for contour in @outline.contours
-        let n: i64 = contour.points.len()
-        for i in 0..n
-            let a: OutlinePoint = contour.points[i]
-            let b: OutlinePoint = contour.points[(i + 1) % n]
-            if a.on_curve and b.on_curve and a.y == b.y and a.x != b.x
-                insert_sorted(@&heights, a.y as i64)
-    var edges: Vec<SnappedEdge> = vec_new<SnappedEdge>()
-    for i in 0..heights.len()
-        let units: i64 = heights[i]
-        var px: f32 = round_px(units as f32 * scale)
-        if i > 0
-            let below: f32 = edges[i - 1].px
-            if px <= below
-                px = below + 1.0
-        edges.push(SnappedEdge { units: units, px: px })
-    edges
+impl GlyphFit
+    # `size_px` pixels an em, and nothing moved to a row.
+    pub fn unhinted(units_per_em: u16, size_px: u32) -> GlyphFit
+        let scale: f32 = size_px as f32 / units_per_em as f32
+        GlyphFit { x_scale: scale, y_scale: scale, placed: vec_new<Placed>() }
 
-# `y` font units as pixels above the baseline, moved as the snapped edges
-# around it moved: between two edges in proportion, past the last by its
-# shift. `edges` is not empty.
-fn hinted_px(edges: @Vec<SnappedEdge>, y: i64, scale: f32) -> f32
-    let last: i64 = edges.len() - 1
-    if y <= edges[0].units
-        return edges[0].px + (y - edges[0].units) as f32 * scale
-    if y >= edges[last].units
-        return edges[last].px + (y - edges[last].units) as f32 * scale
-    var above: i64 = 1
-    while edges[above].units < y
-        above += 1
-    let lo: SnappedEdge = edges[above - 1]
-    let hi: SnappedEdge = edges[above]
-    let t: f32 = (y - lo.units) as f32 / (hi.units - lo.units) as f32
-    lo.px + t * (hi.px - lo.px)
+    # unhinted, and `times` as wide.
+    pub fn widened(units_per_em: u16, size_px: u32, times: i64) -> GlyphFit
+        var fit: GlyphFit = GlyphFit.unhinted(units_per_em, size_px)
+        fit.x_scale = fit.x_scale * times as f32
+        fit
 
-# `px` rounded to the nearest whole pixel, halves away from zero.
-fn round_px(px: f32) -> f32
-    let shifted: f32 = if px < 0.0 then px - 0.5 else px + 0.5
-    (shifted as i64) as f32
+    # `x` font units right of the origin in pixels.
+    pub fn across(self: @GlyphFit, x: f32) -> f32
+        x * self.x_scale
 
-# `value` put into ascending `heights` unless it is there already.
-fn insert_sorted(heights: @&Vec<i64>, value: i64)
-    var at: i64 = 0
-    while at < heights.len() and heights[at] < value
-        at += 1
-    if at < heights.len() and heights[at] == value
-        return
-    heights.insert(at, value)
+    # Height `y`, in font units above the baseline, in pixels above it.
+    pub fn up(self: @GlyphFit, y: f32) -> f32
+        let n: i64 = self.placed.len()
+        if n == 0
+            return y * self.y_scale
+        let lowest: Placed = self.placed[0]
+        if y <= lowest.y
+            return lowest.px + (y - lowest.y) * self.y_scale
+        for i in 1..n
+            let above: Placed = self.placed[i]
+            if y <= above.y
+                let below: Placed = self.placed[i - 1]
+                return below.px + (y - below.y) * (above.px - below.px) / (above.y - below.y)
+        let highest: Placed = self.placed[n - 1]
+        highest.px + (y - highest.y) * self.y_scale
 
-# A bar `bottom..top` font units high and 1000 wide, as one rectangle.
-[[test_helper]]
-fn bar(bottom: i16, top: i16) -> GlyphOutline
-    var contour = Contour.new()
-    contour.add_point(OutlinePoint.new(0, bottom, true))
-    contour.add_point(OutlinePoint.new(0, top, true))
-    contour.add_point(OutlinePoint.new(1000, top, true))
-    contour.add_point(OutlinePoint.new(1000, bottom, true))
-    var outline = GlyphOutline.new()
-    outline.add_contour(contour)
-    outline
+# One font's vertical fit.
+pub struct Hinter
+    units_per_em: u16
+    x_height: Option<f32>       # how high its round lower-case letters reach
+    zones: Vec<Zone>
 
-# The y of every point of the first contour.
-[[test_helper]]
-fn ys(outline: @GlyphOutline) -> Vec<i64>
-    var out: Vec<i64> = vec_new<i64>()
-    for point in @outline.contours[0].points
-        out.push(point.y as i64)
+impl Hinter
+    # The fit for `font`, its zones measured from the Latin letters it has.
+    # One with none of them still has its stems fitted.
+    pub fn new(font: @&Font) -> Hinter
+        var zones: Vec<Zone> = vec_new<Zone>()
+        var x_height: Option<f32> = None
+        match measured_zone(font, X_HEIGHT)
+            Some(zone) =>
+                x_height = Some(zone.round)
+                zones.push(zone)
+            None => pass
+        for letters in OTHER_ZONES
+            match measured_zone(font, letters)
+                Some(zone) => zones.push(zone)
+                None => pass
+        Hinter { units_per_em: font.metrics().units_per_em, x_height: x_height, zones: zones }
+
+    # Where `outline`'s points go at `size_px` pixels an em.
+    pub fn fit(self: @Hinter, outline: @GlyphOutline, size_px: u32) -> GlyphFit
+        let em: f32 = self.units_per_em as f32
+        let scale: f32 = self.scale_at(size_px)
+        var runs: Vec<Run> = runs_of(outline, em * MIN_RUN)
+        pair_stems(@&runs, em * MAX_STEM)
+        self.place_on_zones(@&runs, scale)
+        place_free_stems(@&runs, scale)
+        place_lone_runs(@&runs, scale)
+        GlyphFit { x_scale: size_px as f32 / em, y_scale: scale, placed: placed_heights(@runs) }
+
+    # Pixels per font unit at `size_px`, adjusted so the x-height is a whole
+    # number of rows.
+    fn scale_at(self: @Hinter, size_px: u32) -> f32
+        let plain: f32 = size_px as f32 / self.units_per_em as f32
+        match self.x_height
+            Some(units) =>
+                let px: f32 = units * plain
+                let rows: f32 = floor_f32(px + 1.0 - X_HEIGHT_ROUNDS_UP_AT)
+                if rows >= 1.0 then plain * rows / px else plain
+            None => plain
+
+    # Puts each run that lies on a zone on the zone's row, and the other
+    # side of its stem a stem's thickness away.
+    fn place_on_zones(self: @Hinter, runs: @&Vec<Run>, scale: f32)
+        for i in 0..runs.len()
+            if runs[i].row.is_none()
+                match self.zone_row(@runs[i], scale)
+                    Some(px) => place_stem(runs, i, px, scale)
+                    None => pass
+
+    # The row of the zone `run` lies on, with as much of its overshoot as
+    # `scale` can show; None when it lies on none.
+    fn zone_row(self: @Hinter, run: @Run, scale: f32) -> Option<f32>
+        let slack: f32 = self.units_per_em as f32 * ZONE_SLACK
+        for zone in self.zones
+            let low: f32 = if zone.flat < zone.round then zone.flat else zone.round
+            let high: f32 = max_f32(zone.flat, zone.round)
+            if run.side == zone.side and low - slack <= run.y <= high + slack
+                let row: f32 = round_f32(zone.flat * scale)
+                if distance(run.y, zone.flat) <= distance(run.y, zone.round)
+                    return Some(row)
+                let over: f32 = shown_overshoot(distance(zone.flat, zone.round) * scale)
+                return Some(if zone.side == Side.Top then row + over else row - over)
+        None
+
+# The zone `letters` measures in `font`; None when it lacks the flat letter.
+# Without a round one the zone has no overshoot.
+fn measured_zone(font: @&Font, letters: ZoneLetters) -> Option<Zone>
+    let flat: f32 = letter_extreme(font, letters.flat, letters.side)?
+    var rounds: Vec<f32> = vec_new<f32>()
+    for letter in letters.round
+        match letter_extreme(font, letter, letters.side)
+            Some(y) => insert_ascending(@&rounds, y)
+            None => pass
+    let round: f32 = if rounds.is_empty() then flat else rounds[rounds.len() / 2]
+    Some(Zone { side: letters.side, flat: flat, round: round })
+
+# The height of `letter`'s highest (or lowest) horizontal run.
+fn letter_extreme(font: @&Font, letter: u8, side: Side) -> Option<f32>
+    let id: u16 = font.glyph_id(letter as u32)?
+    let outline: GlyphOutline = font.glyph_outline(id)?
+    let runs: Vec<Run> = runs_of(@outline, 0.0)
+    if runs.is_empty()
+        return None
+    match side
+        Side.Top => Some(runs[runs.len() - 1].y)
+        Side.Bottom => Some(runs[0].y)
+
+# Puts each stem no zone placed near a row, where the lowest placed run
+# carries it, and never below the run under it.
+fn place_free_stems(runs: @&Vec<Run>, scale: f32)
+    var carried: f32 = 0.0
+    match lowest_placed(runs)
+        Some(lowest) => carried = lowest.px - lowest.y * scale
+        None => pass
+    var under: Option<f32> = None
+    for i in 0..runs.len()
+        let run: Run = runs[i]
+        if run.row.is_some()
+            under = run.row
+            continue
+        if run.side == Side.Top
+            continue
+        let above: i64 = match run.partner
+            Some(top) => top
+            None => continue
+        let bottom: f32 = run.y * scale + carried
+        let top_px: f32 = runs[above].y * scale + carried
+        let px: f32 = stem_bottom(bottom, top_px, thickness(@run, @runs[above], scale))
+        let clear: f32 = max_f32(px, under.unwrap_or(px))
+        place_stem(runs, i, clear, scale)
+        under = Some(clear)
+
+# Puts the run at `at` on `px`, and the other side of its stem, if it has
+# one, a stem's thickness away.
+fn place_stem(runs: @&Vec<Run>, at: i64, px: f32, scale: f32)
+    let run: Run = runs[at]
+    runs[at].row = Some(px)
+    match run.partner
+        Some(other) =>
+            let thick: f32 = thickness(@run, @runs[other], scale)
+            let far: f32 = match run.side
+                Side.Bottom => px + thick
+                Side.Top => px - thick
+            runs[other].row = Some(far)
+        None => pass
+
+# Puts the ends of upright strokes that no zone or stem holds: the lowest on
+# a row when nothing else is placed, any other past the placed runs a whole
+# number of half rows from the lowest. One between placed runs is carried.
+fn place_lone_runs(runs: @&Vec<Run>, scale: f32)
+    for i in 0..runs.len()
+        let run: Run = runs[i]
+        if run.row.is_some() or between_placed(runs, i)
+            continue
+        match lowest_placed(runs)
+            Some(lowest) =>
+                let away: f32 = (run.y - lowest.y) * scale
+                runs[i].row = Some(lowest.px + round_f32(away * 2.0) * 0.5)
+            None => runs[i].row = Some(round_f32(run.y * scale))
+
+# The lowest run that has a row.
+fn lowest_placed(runs: @Vec<Run>) -> Option<Placed>
+    for run in runs
+        match run.row
+            Some(px) => return Some(Placed { y: run.y, px: px })
+            None => pass
+    None
+
+# True when a run below the one at `at` has a row and so has one above it.
+fn between_placed(runs: @Vec<Run>, at: i64) -> bool
+    var below: bool = false
+    for i in 0..at
+        below = below or runs[i].row.is_some()
+    for i in at + 1..runs.len()
+        if runs[i].row.is_some()
+            return below
+    false
+
+# Where the bottom of a stem `thick` rows tall goes, for one the scale puts
+# from `bottom` to `top`.
+fn stem_bottom(bottom: f32, top: f32, thick: f32) -> f32
+    let middle: f32 = (bottom + top) * 0.5
+    if thick >= THIN_STEM
+        let on_bottom: f32 = round_f32(bottom)
+        let on_top: f32 = round_f32(top) - thick
+        let wanted: f32 = middle - thick * 0.5
+        let bottom_is_nearer: bool = distance(on_bottom, wanted) <= distance(on_top, wanted)
+        return if bottom_is_nearer then on_bottom else on_top
+    let row: f32 = round_f32(middle)
+    let below: f32 = row - (if thick <= 1.0 then 0.5 else MIDDLE_BELOW)
+    let above: f32 = row + (if thick <= 1.0 then 0.5 else MIDDLE_ABOVE)
+    let nearer: f32 = if distance(middle, below) < distance(middle, above) then below else above
+    nearer - thick * 0.5
+
+# How many rows tall the stem between two runs is drawn: at least one.
+fn thickness(a: @Run, b: @Run, scale: f32) -> f32
+    max_f32(distance(a.y, b.y) * scale, 1.0)
+
+# How much of an overshoot `px` rows tall is drawn.
+fn shown_overshoot(px: f32) -> f32
+    if px < HALF_OVERSHOOT_AT
+        return 0.0
+    if px < WHOLE_OVERSHOOT_AT then HALF_OVERSHOOT_AT else 1.0
+
+# The runs that have a row, a height once each, none below the one under it.
+fn placed_heights(runs: @Vec<Run>) -> Vec<Placed>
+    var out: Vec<Placed> = vec_new<Placed>()
+    for run in runs
+        match run.row
+            Some(px) =>
+                let n: i64 = out.len()
+                if n == 0
+                    out.push(Placed { y: run.y, px: px })
+                else if out[n - 1].y != run.y
+                    out.push(Placed { y: run.y, px: max_f32(px, out[n - 1].px) })
+            None => pass
     out
 
+fn insert_ascending(values: @&Vec<f32>, value: f32)
+    var at: i64 = 0
+    while at < values.len() and values[at] < value
+        at += 1
+    values.insert(at, value)
+
+# A Hinter for a 1000-unit em whose flat letters are 550 and whose round ones
+# are 560 high, over a baseline round letters reach 10 below.
+[[test_helper]]
+fn latin_hinter() -> Hinter
+    var zones: Vec<Zone> = vec_new<Zone>()
+    zones.push(Zone { side: Side.Top, flat: 550.0, round: 560.0 })
+    zones.push(Zone { side: Side.Bottom, flat: 0.0, round: -10.0 })
+    Hinter { units_per_em: 1000, x_height: Some(560.0), zones: zones }
+
+# A stem's bottom and top heights.
+struct Bar
+    bottom: i16
+    top: i16
+
+fn bar(bottom: i16, top: i16) -> Bar
+    Bar { bottom: bottom, top: top }
+
+# One stem 1000 units wide for each of `heights`.
+[[test_helper]]
+fn bars(heights: [Bar]) -> GlyphOutline
+    var outline = GlyphOutline.new()
+    for one in heights
+        var contour = Contour.new()
+        contour.add_point(OutlinePoint.new(0, one.bottom, true))
+        contour.add_point(OutlinePoint.new(0, one.top, true))
+        contour.add_point(OutlinePoint.new(1000, one.top, true))
+        contour.add_point(OutlinePoint.new(1000, one.bottom, true))
+        outline.add_contour(contour)
+    outline
+
+[[test_helper]]
+fn assert_near(got: f32, want: f32)
+    assert distance(got, want) < 0.001, "the height goes there"
+
 [[test]]
-fn test_a_bar_lands_on_whole_rows() -> i32
-    # 100..190 units at 16 px per 1000 is 1.6..3.04 px: rows 2..3.
-    let plain = bar(100, 190)
-    let hinted = snap_horizontal_edges(@plain, 1000, 16)
-    let y: Vec<i64> = ys(@hinted)
-    assert y[0] == 125, "125 units is 2 px"
-    assert y[1] == 187 or y[1] == 188, "3 px is 187.5 units"
+fn test_round_and_flat_letters_share_their_rows() -> i32
+    # 14 px: the x-height is 7.84 px, so 8 rows.
+    let stems: [2]Bar = [bar(0, 80), bar(470, 550)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(0.0), 0.0)
+    assert_near(rows.up(550.0), 8.0)
+    let round_stems: [2]Bar = [bar(-10, 70), bar(480, 560)]
+    let round_outline = bars(@round_stems)
+    let round_rows = latin_hinter().fit(@round_outline, 14)
+    assert_near(round_rows.up(-10.0), 0.0)
+    assert_near(round_rows.up(560.0), 8.0)
     0
 
 [[test]]
-fn test_a_thin_stem_keeps_a_row() -> i32
-    # 100..120 units at 16 px is 1.6..1.92 px: both round to 2.
-    let plain = bar(100, 120)
-    let hinted = snap_horizontal_edges(@plain, 1000, 16)
-    let y: Vec<i64> = ys(@hinted)
-    assert y[1] - y[0] >= 62, "the top is pushed a row above the bottom"
+fn test_a_stem_on_a_zone_keeps_its_thickness() -> i32
+    # 80 units at 14 px, scaled by 8 / 7.84: 1.143 rows.
+    let stems: [2]Bar = [bar(0, 80), bar(470, 550)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(80.0), 1.142857)
+    assert_near(rows.up(470.0), 8.0 - 1.142857)
     0
 
 [[test]]
-fn test_points_between_edges_are_carried_along() -> i32
+fn test_a_thin_stem_is_a_row_tall_and_on_a_row() -> i32
+    # 40 units is 0.6 of a row. Alone, it is placed by its middle: 4.7 px.
+    let stems: [1]Bar = [bar(300, 340)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(300.0), 4.0)
+    assert_near(rows.up(340.0), 5.0)
+    0
+
+[[test]]
+fn test_a_thick_stem_has_its_nearer_side_on_a_row() -> i32
+    # 32 px: 18 rows of x-height, so 100..180 is 3.21..5.79 and 3 is nearer.
+    let stems: [1]Bar = [bar(100, 180)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 32)
+    assert_near(rows.up(100.0), 3.0)
+    assert_near(rows.up(180.0), 3.0 + 80.0 * 18.0 / 560.0)
+    0
+
+[[test]]
+fn test_an_upright_stroke_ends_on_a_row() -> i32
+    # A `|` from -110 to 830: -1.57 px goes to -2, and its top 13.43 px up
+    # to 13.5 above that.
+    let stems: [1]Bar = [bar(-110, 830)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(-110.0), -2.0)
+    assert_near(rows.up(830.0), 11.5)
+    0
+
+[[test]]
+fn test_heights_between_stems_are_carried_along() -> i32
+    let stems: [2]Bar = [bar(0, 80), bar(470, 550)]
+    let outline = bars(@stems)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(275.0), 4.0)
+    assert_near(rows.up(650.0), 8.0 + 100.0 * 8.0 / 560.0)
+    0
+
+[[test]]
+fn test_an_overshoot_shows_once_there_is_room() -> i32
+    # 10 units are half a row at 50 px and a whole one at 80 px.
+    let half_stems: [1]Bar = [bar(-10, 70)]
+    let half_outline = bars(@half_stems)
+    let half = latin_hinter().fit(@half_outline, 52)
+    assert_near(half.up(-10.0), -0.5)
+    let whole_stems: [1]Bar = [bar(-10, 70)]
+    let whole_outline = bars(@whole_stems)
+    let whole = latin_hinter().fit(@whole_outline, 80)
+    assert_near(whole.up(-10.0), -1.0)
+    0
+
+[[test]]
+fn test_an_outline_drawn_the_other_way_fits_the_same() -> i32
     var contour = Contour.new()
-    contour.add_point(OutlinePoint.new(0, 100, true))
-    contour.add_point(OutlinePoint.new(500, 100, true))
-    contour.add_point(OutlinePoint.new(500, 145, true))
-    contour.add_point(OutlinePoint.new(1000, 190, true))
-    contour.add_point(OutlinePoint.new(0, 190, true))
+    contour.add_point(OutlinePoint.new(1000, 0, true))
+    contour.add_point(OutlinePoint.new(1000, 80, true))
+    contour.add_point(OutlinePoint.new(0, 80, true))
+    contour.add_point(OutlinePoint.new(0, 0, true))
     var outline = GlyphOutline.new()
     outline.add_contour(contour)
-    let hinted = snap_horizontal_edges(@outline, 1000, 16)
-    let y: Vec<i64> = ys(@hinted)
-    assert y[2] > y[0] and y[2] < y[4], "the middle point stays between the edges"
-    assert y[2] == 156 or y[2] == 157, "half way between 125 and 188"
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(0.0), 0.0)
+    assert_near(rows.up(80.0), 1.142857)
     0
 
 [[test]]
-fn test_an_outline_with_no_flat_edge_is_unchanged() -> i32
+fn test_a_curve_top_is_a_run() -> i32
+    # A dome: its top is flat between two control points at one height.
+    var contour = Contour.new()
+    contour.add_point(OutlinePoint.new(0, 0, true))
+    contour.add_point(OutlinePoint.new(0, 560, false))
+    contour.add_point(OutlinePoint.new(500, 560, false))
+    contour.add_point(OutlinePoint.new(500, 0, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    let rows = latin_hinter().fit(@outline, 14)
+    assert_near(rows.up(560.0), 8.0)
+    0
+
+[[test]]
+fn test_an_outline_with_no_run_is_only_scaled() -> i32
     var contour = Contour.new()
     contour.add_point(OutlinePoint.new(0, 0, true))
     contour.add_point(OutlinePoint.new(500, 700, true))
     contour.add_point(OutlinePoint.new(1000, 10, true))
     var outline = GlyphOutline.new()
     outline.add_contour(contour)
-    let hinted = snap_horizontal_edges(@outline, 1000, 16)
-    let y: Vec<i64> = ys(@hinted)
-    assert y[0] == 0 and y[1] == 700 and y[2] == 10, "no point moves"
+    let plain = GlyphFit.unhinted(1000, 16)
+    assert_near(plain.up(700.0), 11.2)
+    let hinter = Hinter { units_per_em: 1000, x_height: None, zones: vec_new<Zone>() }
+    assert_near(hinter.fit(@outline, 16).up(700.0), 11.2)
     0

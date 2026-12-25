@@ -1052,15 +1052,22 @@ def mono_face_dump(px: int) -> str:
     return run.stdout
 
 
+# How much of the way from a cell's paper to its darkest pixel is ink. No
+# ratio of two of a face's 16 levels is within 1/60 of it, so paper that
+# varies a little (glass over the wallpaper) never moves a pixel across it,
+# as it does at a half.
+INK_FROM = 29 / 60
+
+
 def load_face(dump: str, codes: list[int]) -> tuple[int, int, dict[int, str]]:
     """(cell width, cell height, glyph point mask -> character) of the face
     `mono-face` printed as `dump`.
 
     Each glyph's line is its packed coverage, 16 levels, two pixels per byte
     high nibble first, from the byte its first pixel is in. A pixel is ink
-    when it is past half the glyph's own darkest level: the threshold
-    `cell_glyph` puts halfway between a cell's lightest and darkest pixel,
-    so a glyph with no fully inked pixel reads back as itself.
+    when it is past INK_FROM of the glyph's own darkest level, the threshold
+    `cell_glyph` puts between a cell's paper and its darkest pixel, so a
+    glyph with no fully inked pixel reads back as itself.
     """
     lines = dump.split()
     width, height = int(lines[0]), int(lines[1])
@@ -1077,7 +1084,7 @@ def load_face(dump: str, codes: list[int]) -> tuple[int, int, dict[int, str]]:
         darkest = max(glyph)
         mask = 0
         for p, level in enumerate(glyph):
-            if level * 2 > darkest:
+            if level > darkest * INK_FROM:
                 mask |= 1 << p
         glyphs.setdefault(mask, chr(codes[i]))
     return width, height, glyphs
@@ -2194,17 +2201,15 @@ def cell_glyph(samples: list[int], area: int, glyphs: dict[int, str]) -> str:
     lo, hi = min(samples), max(samples)
     mask = 0
     if hi - lo > 6:
-        mid = (lo + hi) / 2
-        lit = 0
-        for p, s in enumerate(samples):
-            if s > mid:
-                mask |= 1 << p
-                lit += 1
+        step = (hi - lo) * INK_FROM
+        lit = sum(s > lo + step for s in samples)
         # A reverse-video cell (a status line, the editor's mode bar)
         # fills the cell with the light colour and draws the glyph in
         # the dark one: its glyph is the dark pixels, not the light.
-        if lit * 2 > area:
-            mask ^= (1 << area) - 1
+        reverse = lit * 2 > area
+        for p, s in enumerate(samples):
+            if (s < hi - step) if reverse else (s > lo + step):
+                mask |= 1 << p
     return glyphs.get(mask, "?")
 
 

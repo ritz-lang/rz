@@ -2,8 +2,7 @@
 # damaged boxes only. Inside a damaged box the result is exactly what a full
 # repaint gives: the box is cleared and every item touching it repaints,
 # back to front, clipped to it.
-import ritzlib.gvec { Vec }
-import ritzlib.int_ops { int_max }
+import ritzlib.int_ops { div_floor, int_max }
 import ritzlib.math.bits { sqrt }
 import ritzlib.math.f64 { min_f64 }
 import ritzlib.math.round { round }
@@ -26,22 +25,30 @@ const SLANT: f32 = 0.2
 const UNDERLINE_DEPTH: f32 = 0.12
 const UNDERLINE_THICKNESS: f32 = 0.06
 
-# One glyph's coverage at one physical size.
+# How many places in a pixel a glyph's pen can stand at: text with
+# fractional advances keeps its spacing to a quarter of a pixel.
+pub const PEN_PHASES: i64 = 4
+
+# One glyph's coverage at one physical size: a view into its source, good
+# until the source is asked for another.
 pub struct GlyphMask
-    coverage: Vec<u8>           # width * height alpha bytes, rows top to bottom
+    coverage: [u8]              # width * height alpha bytes, rows top to bottom
     width: i64
     height: i64
-    left: i64                   # from the pen to the mask's left column
+    left: i64                   # from the pen's pixel to the mask's left column
     top: i64                    # from the baseline up to the mask's top row
-    advance: f32                # physical pixels to the next pen position
 
 # Where text's glyphs come from: a face, asked at physical sizes so text is
 # rasterised crisp at every scale. `iris.core.text` adapts an angelo font.
 pub trait GlyphSource
     # The distance from a line's top down to its baseline at `size_px`.
     fn ascent(self: @&Self, size_px: i64) -> i64
-    # The mask for `codepoint` at `size_px`; None when the face lacks it.
-    fn glyph(self: @&Self, codepoint: u32, size_px: i64) -> Option<GlyphMask>
+    # How far `codepoint` moves the pen at `size_px`, in physical pixels;
+    # none when the face lacks it.
+    fn advance(self: @&Self, codepoint: u32, size_px: i64) -> f32
+    # The mask for `codepoint` at `size_px` with the pen `phase` of
+    # PEN_PHASES into its pixel; None when the face lacks it.
+    fn glyph(self: @&Self, codepoint: u32, size_px: i64, phase: i64) -> Option<GlyphMask>
 
 # Paints `list` into `out` inside each box of `damage`. Colours come from
 # `theme`; `PaintOp.Image(i)` draws `images[i]`, `PaintOp.Icon(i, _)` its
@@ -148,6 +155,18 @@ fn fill_rounded(bounds: @Rect, radius: f32, c: Color, clip: @PixelRect, out: @&P
                 if cover > 0.0
                     c.at_coverage(round(cover * 255.0) as u8).blend_over(out.at(x, y))
 
+# Where a pen stands: a pixel column, and how many PEN_PHASES into it.
+struct PenPlace
+    column: i64
+    phase: i64
+
+impl PenPlace
+    # The place nearest `x` physical pixels.
+    fn nearest(x: f32) -> PenPlace
+        let steps: i64 = round(x as f64 * PEN_PHASES as f64) as i64
+        let column: i64 = div_floor(steps, PEN_PHASES)
+        PenPlace { column: column, phase: steps - column * PEN_PHASES }
+
 # One line of UTF-8 `text` at `size_px`, its first pen position at `box`'s
 # left and its baseline the face's ascent below `box`'s top; only pixels
 # inside `clip` are touched.
@@ -166,12 +185,13 @@ fn draw_text<G: GlyphSource>(
     while i < text.len
         let unit: Utf8Unit = utf8_unit_at(text, i)
         i += unit.len
-        match glyphs.glyph(unit.cp, size_px)
+        let at: PenPlace = PenPlace.nearest(pen)
+        pen += glyphs.advance(unit.cp, size_px)
+        match glyphs.glyph(unit.cp, size_px, at.phase)
             Some(mask) =>
-                let x0: i64 = round(pen as f64) as i64 + mask.left
+                let x0: i64 = at.column + mask.left
                 let y0: i64 = baseline - mask.top
                 draw_mask(@mask, x0, y0, ink, clip, out)
-                pen += mask.advance
             None => pass
 
 # `page`'s runs, then its marks over them, placed from `box`'s top-left.
@@ -221,9 +241,11 @@ fn draw_run<G: GlyphSource>(
     while i < text.len
         let unit: Utf8Unit = utf8_unit_at(text, i)
         i += unit.len
-        match glyphs.glyph(unit.cp, size_px)
+        let at: PenPlace = PenPlace.nearest(pen)
+        pen += glyphs.advance(unit.cp, size_px)
+        match glyphs.glyph(unit.cp, size_px, at.phase)
             Some(mask) =>
-                let x0: i64 = round(pen as f64) as i64 + mask.left
+                let x0: i64 = at.column + mask.left
                 let y0: i64 = baseline - mask.top
                 if run.look.italic
                     draw_slanted(@mask, x0, y0, baseline, ink, clip, out)
@@ -233,7 +255,6 @@ fn draw_run<G: GlyphSource>(
                     draw_mask(@mask, x0, y0, ink, clip, out)
                     if run.look.bold
                         draw_mask(@mask, x0 + embolden, y0, ink, clip, out)
-                pen += mask.advance
             None => pass
     if run.look.underline
         let size: f32 = size_px as f32

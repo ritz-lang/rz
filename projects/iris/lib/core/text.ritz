@@ -1,42 +1,103 @@
 # iris.core text: an angelo font as the glyph source text is painted with.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.math.round { ceil }
 import ritzlib.option { Option }
 
 import angelo.font { Font }
-import angelo.raster.render { rasterize_glyph }
-import angelo.types { FontMetrics, Glyph, RasterizedGlyph }
-import iris.core.raster { GlyphMask, GlyphSource }
+import angelo.raster.hint { Hinter, GlyphFit }
+import angelo.raster.render { rasterize_fitted }
+import angelo.types { FontMetrics, GlyphOutline, RasterizedGlyph }
+import iris.core.raster { GlyphMask, GlyphSource, PEN_PHASES }
 
-const ANTIALIAS: bool = true
+# The most coverage kept; past it every glyph is let go and drawn again as
+# it is asked for. A page of text in a few sizes needs a tenth of it.
+const CACHE_BYTES: i64 = 1048576
+# The largest type drawn, in pixels per em.
+const MAX_SIZE_PX: i64 = 1024
+
+# One drawn glyph: where its mask lies in the cache's coverage, and its box.
+struct Drawn
+    start: i64
+    width: i64
+    height: i64
+    left: i64
+    top: i64
 
 # One angelo face, shaped one codepoint at a time and rasterised at the
-# physical size paint asks for.
+# physical size paint asks for: hinted vertically only, so its letters keep
+# their widths and spacing. Each glyph is drawn once and then kept.
 pub struct AngeloFace
     font: Font
+    hinter: Hinter
+    drawn: HashMap<i64, Drawn>      # by drawn_key
+    coverage: Vec<u8>               # every kept mask, one after another
 
 impl AngeloFace
     # Paints text with `font`, which the face now owns.
     pub fn new(font: Font) -> AngeloFace
-        AngeloFace { font: font }
+        var owned: Font = font
+        let hinter: Hinter = Hinter.new(@&owned)
+        AngeloFace {
+            font: owned, hinter: hinter, drawn: hashmap_new<i64, Drawn>(), coverage: vec_new<u8>()
+        }
+
+    # How many glyphs are kept, each size and phase of one counted.
+    pub fn kept(self: @AngeloFace) -> i64
+        self.drawn.len()
+
+    # Draws `codepoint` and keeps it under `key`.
+    fn draw(self: @&AngeloFace, codepoint: u32, size_px: i64, phase: i64, key: i64) -> Option<Drawn>
+        let id: u16 = self.font.glyph_id(codepoint)?
+        let outline: GlyphOutline = self.font.glyph_outline(id)?
+        let fit: GlyphFit = self.hinter.fit(@outline, size_px as u32)
+        let part: f32 = phase as f32 / PEN_PHASES as f32
+        let r: RasterizedGlyph = rasterize_fitted(@outline, @fit, part)
+        if self.coverage.len() + r.bitmap.len() > CACHE_BYTES
+            self.drawn.clear()
+            self.coverage.clear()
+        let made: Drawn = Drawn {
+            start: self.coverage.len(),
+            width: r.width as i64,
+            height: r.height as i64,
+            left: r.bearing_x as i64,
+            top: r.bearing_y as i64,
+        }
+        for level in r.bitmap
+            self.coverage.push(level)
+        self.drawn.insert(key, made)
+        Some(made)
+
+# The one number a codepoint at a size and phase is kept under. The size is
+# at most MAX_SIZE_PX and the phase below PEN_PHASES.
+fn drawn_key(codepoint: u32, size_px: i64, phase: i64) -> i64
+    (codepoint as i64 * (MAX_SIZE_PX + 1) + size_px) * PEN_PHASES + phase
 
 impl GlyphSource for AngeloFace
     fn ascent(self: @&AngeloFace, size_px: i64) -> i64
         let m: FontMetrics = self.font.metrics()
         ceil(m.ascender as f64 * size_px as f64 / m.units_per_em as f64) as i64
 
-    fn glyph(self: @&AngeloFace, codepoint: u32, size_px: i64) -> Option<GlyphMask>
-        let id: u16 = self.font.glyph_id(codepoint)?
-        let g: Glyph = self.font.get_glyph(id)?
-        let upem: u16 = self.font.metrics().units_per_em
-        let advance: u16 = g.metrics.advance_width
-        let bearing: i16 = g.metrics.left_side_bearing
-        let size: u32 = size_px as u32
-        let r: RasterizedGlyph = rasterize_glyph(g.outline, upem, size, advance, bearing, ANTIALIAS)
+    fn advance(self: @&AngeloFace, codepoint: u32, size_px: i64) -> f32
+        let id: u16 = match self.font.glyph_id(codepoint)
+            Some(found) => found
+            None => return 0.0
+        match self.font.glyph_metrics(id)
+            Some(m) =>
+                m.advance_width as f32 * size_px as f32 / self.font.metrics().units_per_em as f32
+            None => 0.0
+
+    fn glyph(self: @&AngeloFace, codepoint: u32, size_px: i64, phase: i64) -> Option<GlyphMask>
+        if size_px < 1 or size_px > MAX_SIZE_PX
+            return None
+        let key: i64 = drawn_key(codepoint, size_px, phase)
+        let place: Drawn = match self.drawn.get(key)
+            Some(known) => known
+            None => self.draw(codepoint, size_px, phase, key)?
         Some(GlyphMask {
-            coverage: r.bitmap,
-            width: r.width as i64,
-            height: r.height as i64,
-            left: r.bearing_x as i64,
-            top: r.bearing_y as i64,
-            advance: r.advance as f32
+            coverage: self.coverage[place.start..place.start + place.width * place.height],
+            width: place.width,
+            height: place.height,
+            left: place.left,
+            top: place.top,
         })

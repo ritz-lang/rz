@@ -2,204 +2,127 @@
 #
 # Converts glyph outlines to bitmaps.
 
-import types { GlyphOutline, Contour, OutlinePoint, RasterizedGlyph, FontMetrics }
-import raster.bezier { Point2D, QuadBezier, flatten_quad_bezier, implied_on_curve }
-import raster.edge { Edge, EdgeTable }
-import raster.fill { Bitmap, scanline_fill_simple, scanline_fill_antialiased }
-import ritzlib.gvec
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.f32 { ceil_f32, floor_f32, max_f32, min_f32 }
 
-# Tolerance for bezier flattening (in font units)
-const FLATTEN_TOLERANCE: f32 = 0.5
+import raster.bezier { LineSegment, Point2D }
+import raster.coverage { Coverage }
+import raster.edge { EdgeTable }
+import raster.fill { Bitmap, scanline_fill_simple }
+import raster.hint { GlyphFit }
+import raster.path { PathPoint, path_points, push_lines }
+import types { Contour, GlyphOutline, OutlinePoint, RasterizedGlyph }
 
-# Expanded point with on_curve flag (replaces tuple)
-struct ExpandedPoint
-    p: Point2D
-    on_curve: bool
+# The widest or tallest glyph drawn, in pixels; a larger one draws nothing.
+const MAX_SIDE: i64 = 1024
+# A sliver of a pixel thinner than half of one of 255 coverage levels, so
+# rounding in the scale does not add an empty row or column.
+const INVISIBLE: f32 = 0.0019
 
-impl ExpandedPoint
-    fn new(p: Point2D, on_curve: bool) -> ExpandedPoint
-        ExpandedPoint { p: p, on_curve: on_curve }
-
-# Convert a contour to edges
-fn contour_to_edges(contour: @Contour, scale: f32, edge_table:& EdgeTable)
-    let n = contour.len()
-    if n < 2
-        return
-
-    # TrueType contours can have:
-    # - On-curve points (actual outline points)
-    # - Off-curve points (bezier control points)
-    # Two consecutive off-curve points have an implied on-curve between them
-
-    # First, expand the contour to handle implied points
-    var points = vec_new<ExpandedPoint>()
-
-    for i in 0..n
-        let curr = contour.points[i]
-        let next_idx = (i + 1) % n
-        let next = contour.points[next_idx]
-
-        # TrueType y grows up, bitmap y grows down: negate y so the edges are
-        # in pixel space and bitmap row 0 is the glyph's top.
-        let p = Point2D.new(curr.x as f32 * scale, 0.0 - curr.y as f32 * scale)
-        points.push(ExpandedPoint.new(p, curr.on_curve))
-
-        # If both current and next are off-curve, add implied on-curve
-        if not curr.on_curve and not next.on_curve
-            let next_p = Point2D.new(next.x as f32 * scale, 0.0 - next.y as f32 * scale)
-            let implied = p.midpoint(next_p)
-            points.push(ExpandedPoint.new(implied, true))
-
-    # Now process the expanded points
-    let expanded_n = points.len()
-    if expanded_n < 2
-        return
-
-    # Find first on-curve point to start
-    var start_idx = 0usize
-    for i in 0..expanded_n
-        let ep = points[i]
-        if ep.on_curve
-            start_idx = i
-            break
-
-    # Walk through points, emitting edges
-    var curr_on_curve = points[start_idx].p
-    var i = 1usize
-
-    while i <= expanded_n
-        let idx = (start_idx + i) % expanded_n
-        let ep = points[idx]
-
-        if ep.on_curve
-            # Line segment from curr_on_curve to p
-            edge_table.add_line(curr_on_curve, ep.p)
-            curr_on_curve = ep.p
-        else
-            # This is a control point - look for next on-curve
-            let next_idx = (start_idx + i + 1) % expanded_n
-            let next_ep = points[next_idx]
-
-            if next_ep.on_curve
-                # Quadratic bezier: curr_on_curve -> ep.p (control) -> next_ep.p
-                let flattened = flatten_quad_bezier(@curr_on_curve, @ep.p, @next_ep.p, FLATTEN_TOLERANCE)
-
-                # Add edges for flattened segments
-                for j in 0..flattened.len() - 1
-                    edge_table.add_line(flattened[j], flattened[j + 1])
-
-                curr_on_curve = next_ep.p
-                i = i + 1  # Skip the next point since we used it
-            else
-                # Next is also off-curve, implied point between
-                let implied = ep.p.midpoint(next_ep.p)
-                let flattened = flatten_quad_bezier(@curr_on_curve, @ep.p, @implied, FLATTEN_TOLERANCE)
-
-                for j in 0..flattened.len() - 1
-                    edge_table.add_line(flattened[j], flattened[j + 1])
-
-                curr_on_curve = implied
-
-        i = i + 1
-
-# Convert a glyph outline to an edge table
-fn outline_to_edges(outline: @GlyphOutline, scale: f32) -> EdgeTable
-    var edge_table = EdgeTable.new()
-
+# `outline` as closed runs of lines in a bitmap's pixels, y down, placed by
+# `fit` with the origin (the pen on the baseline) at `origin`.
+pub fn outline_lines(outline: @GlyphOutline, fit: @GlyphFit, origin: Point2D) -> Vec<LineSegment>
+    var lines: Vec<LineSegment> = vec_new<LineSegment>()
     for contour in @outline.contours
-        contour_to_edges(@contour, scale, @&edge_table)
+        var points: Vec<PathPoint> = path_points(@contour)
+        for i in 0..points.len()
+            let at: Point2D = points[i].at
+            points[i].at = Point2D.new(origin.x + fit.across(at.x), origin.y - fit.up(at.y))
+        push_lines(@points, @&lines)
+    lines
 
-    edge_table.sort()
-    edge_table
+# The whole-pixel box around some lines: its top-left corner and its sides.
+pub struct PixelBox
+    x: i64
+    y: i64
+    width: i64
+    height: i64
 
-# Rasterize a glyph outline at a given pixel size
-# Returns a bitmap with alpha values (0-255)
-pub fn rasterize_outline(outline: @GlyphOutline, units_per_em: u16, size_px: u32, antialias: bool) -> RasterizedGlyph
-    if outline.is_empty()
-        # Return empty glyph (e.g., space character)
-        return RasterizedGlyph.new(0, 0)
-
-    # Calculate scale factor
-    let scale = size_px as f32 / units_per_em as f32
-
-    # Convert outline to edges
-    var edge_table = outline_to_edges(outline, scale)
-
-    if edge_table.is_empty()
-        return RasterizedGlyph.new(0, 0)
-
-    # Get bounding box
-    let bounds = edge_table.bounds()
-    let x_min = bounds.x_min
-    let y_min = bounds.y_min
-    let x_max = bounds.x_max
-    let y_max = bounds.y_max
-
-    # Add padding for antialiasing
-    let padding = 1u32
-
-    # Calculate bitmap dimensions
-    let width = (x_max - x_min).ceil() as u32 + padding * 2
-    let height = (y_max - y_min).ceil() as u32 + padding * 2
-
-    # Sanity check
-    if width > 1024 or height > 1024
-        # Something went wrong, return empty
-        return RasterizedGlyph.new(0, 0)
-
-    var bitmap = Bitmap.new(width, height)
-
-    # Rasterize
-    let x_offset = x_min - padding as f32
-    let y_offset = y_min - padding as f32
-
-    if antialias
-        scanline_fill_antialiased(@&edge_table, @&bitmap, y_offset, x_offset)
-    else
-        scanline_fill_simple(@&edge_table, @&bitmap, y_offset, x_offset)
-
-    # Create result
-    var result = RasterizedGlyph {
-        bitmap: bitmap.data,
-        width: width,
-        height: height,
-        bearing_x: x_min.floor() as i32,
-        # Edges are y-down, so the glyph's top is at y_min; bearing_y is the
-        # distance from the baseline up to that top.
-        bearing_y: (0.0 - y_min).ceil() as i32,
-        advance: 0  # Caller should set this from hmtx
+# The smallest box of whole pixels holding every one of `lines`, less ink
+# too thin to show; an empty one for no lines.
+pub fn pixel_box(lines: @Vec<LineSegment>) -> PixelBox
+    if lines.is_empty()
+        return PixelBox { x: 0, y: 0, width: 0, height: 0 }
+    var low: Point2D = lines[0].p0
+    var high: Point2D = low
+    for line in lines
+        low = Point2D.new(min_f32(low.x, line.p1.x), min_f32(low.y, line.p1.y))
+        high = Point2D.new(max_f32(high.x, line.p1.x), max_f32(high.y, line.p1.y))
+    let x: i64 = floor_f32(low.x + INVISIBLE) as i64
+    let y: i64 = floor_f32(low.y + INVISIBLE) as i64
+    PixelBox {
+        x: x,
+        y: y,
+        width: ceil_f32(high.x - INVISIBLE) as i64 - x,
+        height: ceil_f32(high.y - INVISIBLE) as i64 - y,
     }
 
-    result
+# `lines` drawn in the smallest bitmap that holds them. Its bearings put
+# each pixel back where the lines had it, relative to the origin.
+fn draw(lines: @Vec<LineSegment>, antialias: bool) -> RasterizedGlyph
+    let box: PixelBox = pixel_box(lines)
+    if box.width <= 0 or box.height <= 0 or box.width > MAX_SIDE or box.height > MAX_SIDE
+        return RasterizedGlyph.new(0, 0)
+    var bitmap = Bitmap.new(box.width as u32, box.height as u32)
+    let corner: Point2D = Point2D.new(box.x as f32, box.y as f32)
+    if antialias
+        fill_exact(lines, corner, @&bitmap)
+    else
+        var edges = EdgeTable.new()
+        for line in lines
+            edges.add_line(line.p0, line.p1)
+        edges.sort()
+        scanline_fill_simple(@&edges, @&bitmap, corner.y, corner.x)
+    RasterizedGlyph {
+        bitmap: bitmap.data,
+        width: box.width as u32,
+        height: box.height as u32,
+        bearing_x: box.x as i32,
+        bearing_y: (0 - box.y) as i32,
+        advance: 0,
+    }
 
-# Draw `outline` antialiased into `bitmap` at `size_px` pixels per em, its
-# origin (the pen on the baseline) at `origin` in the bitmap's pixels.
-# Coverage adds to what the bitmap holds; ink outside it is clipped.
+# Adds the exact coverage of `lines` to `bitmap`, whose top-left corner is
+# at `corner` in the lines' pixels.
+pub fn fill_exact(lines: @Vec<LineSegment>, corner: Point2D, bitmap: @&Bitmap)
+    var cover = Coverage.new(bitmap.width as i64, bitmap.height as i64)
+    for line in lines
+        cover.line(LineSegment.new(line.p0.sub(corner), line.p1.sub(corner)))
+    cover.add_to(bitmap)
+
+# Rasterize a glyph outline at a given pixel size
+# Returns a bitmap with alpha values (0-255), its bearings where it lies
+# from the origin and its advance 0: the caller knows the metrics.
+pub fn rasterize_outline(
+    outline: @GlyphOutline, units_per_em: u16, size_px: u32, antialias: bool
+) -> RasterizedGlyph
+    let fit: GlyphFit = GlyphFit.unhinted(units_per_em, size_px)
+    let lines = outline_lines(outline, @fit, Point2D.zero())
+    draw(@lines, antialias)
+
+# `outline` antialiased where `fit` places it, its origin `phase` of a pixel
+# (0 up to 1) right of a pixel's left edge.
+pub fn rasterize_fitted(outline: @GlyphOutline, fit: @GlyphFit, phase: f32) -> RasterizedGlyph
+    let lines = outline_lines(outline, fit, Point2D.new(phase, 0.0))
+    draw(@lines, true)
+
+# Draw `outline` antialiased into `bitmap` where `fit` places it, its origin
+# (the pen on the baseline) at `origin` in the bitmap's pixels. Coverage adds
+# to what the bitmap holds; ink outside it is clipped.
 pub fn rasterize_into(
-    outline: @GlyphOutline, units_per_em: u16, size_px: u32, bitmap: @&Bitmap, origin: Point2D
+    outline: @GlyphOutline, fit: @GlyphFit, bitmap: @&Bitmap, origin: Point2D
 )
-    if outline.is_empty()
-        return
-    let scale = size_px as f32 / units_per_em as f32
-    var edge_table = outline_to_edges(outline, scale)
-    scanline_fill_antialiased(@&edge_table, bitmap, 0.0 - origin.y, 0.0 - origin.x)
+    let lines = outline_lines(outline, fit, origin)
+    fill_exact(@lines, Point2D.zero(), bitmap)
 
-# Rasterize a glyph with metrics
+# Rasterize a glyph with metrics: rasterize_outline, with the advance
+# rounded to a whole pixel.
 pub fn rasterize_glyph(
-    outline: GlyphOutline,
-    units_per_em: u16,
-    size_px: u32,
-    advance_width: u16,
-    left_side_bearing: i16,
-    antialias: bool
+    outline: GlyphOutline, units_per_em: u16, size_px: u32, advance_width: u16, antialias: bool
 ) -> RasterizedGlyph
     var result = rasterize_outline(@outline, units_per_em, size_px, antialias)
-
-    # Scale metrics
-    let scale = size_px as f32 / units_per_em as f32
+    let scale: f32 = size_px as f32 / units_per_em as f32
     result.advance = (advance_width as f32 * scale).round() as u32
-    result.bearing_x = (left_side_bearing as f32 * scale).round() as i32
-
     result
 
 # Tests
@@ -396,7 +319,7 @@ fn unit_square(units: i16) -> GlyphOutline
 fn test_rasterize_into_places_the_origin_on_the_baseline() -> i32
     let square = unit_square(1000)
     var bitmap = Bitmap.new(6, 6)
-    rasterize_into(@square, 1000, 2, @&bitmap, Point2D.new(1.0, 4.0))
+    rasterize_into(@square, @GlyphFit.unhinted(1000, 2), @&bitmap, Point2D.new(1.0, 4.0))
     assert bitmap.get(1, 2) == 255 and bitmap.get(2, 3) == 255, "the square's two by two pixels"
     assert bitmap.get(0, 3) == 0 and bitmap.get(3, 3) == 0, "nothing beside it"
     assert bitmap.get(1, 1) == 0 and bitmap.get(1, 4) == 0, "nothing above or below the baseline"
@@ -406,9 +329,9 @@ fn test_rasterize_into_places_the_origin_on_the_baseline() -> i32
 fn test_rasterize_into_adds_to_the_bitmap() -> i32
     let half = unit_square(500)
     var bitmap = Bitmap.new(4, 4)
-    rasterize_into(@half, 1000, 2, @&bitmap, Point2D.new(0.5, 2.0))
+    rasterize_into(@half, @GlyphFit.unhinted(1000, 2), @&bitmap, Point2D.new(0.5, 2.0))
     let once: u8 = bitmap.get(0, 1)
-    rasterize_into(@half, 1000, 2, @&bitmap, Point2D.new(0.5, 2.0))
+    rasterize_into(@half, @GlyphFit.unhinted(1000, 2), @&bitmap, Point2D.new(0.5, 2.0))
     assert once > 0 and once < 255, "half a pixel is partly covered"
     assert bitmap.get(0, 1) > once, "a second draw adds coverage"
     0
@@ -417,8 +340,37 @@ fn test_rasterize_into_adds_to_the_bitmap() -> i32
 fn test_rasterize_into_clips_at_the_edge() -> i32
     let square = unit_square(1000)
     var bitmap = Bitmap.new(4, 4)
-    rasterize_into(@square, 1000, 4, @&bitmap, Point2D.new(2.0, 4.0))
+    rasterize_into(@square, @GlyphFit.unhinted(1000, 4), @&bitmap, Point2D.new(2.0, 4.0))
     assert bitmap.get(3, 0) == 255 and bitmap.get(2, 3) == 255, "the part inside is drawn"
     let wrapped: bool = bitmap.get(0, 0) != 0 or bitmap.get(1, 3) != 0
     assert not wrapped, "the part past the right edge does not wrap"
+    0
+
+[[test]]
+fn test_a_glyph_keeps_its_place_on_the_pixel_grid() -> i32
+    # A 2 px square a quarter pixel right of the pen, on the baseline.
+    var contour = Contour.new()
+    for point in [
+        OutlinePoint.new(25, 0, true), OutlinePoint.new(25, 200, true),
+        OutlinePoint.new(225, 200, true), OutlinePoint.new(225, 0, true),
+    ]
+        contour.add_point(point)
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    let result = rasterize_outline(@outline, 100, 1, true)
+    assert result.bearing_x == 0 and result.bearing_y == 2, "from the pen's own pixel up two rows"
+    assert result.width == 3 and result.height == 2, "no empty rows or columns"
+    assert result.get_pixel_alpha(0, 0) == 191, "three quarters of the first column"
+    assert result.get_pixel_alpha(1, 1) == 255, "all of the second"
+    assert result.get_pixel_alpha(2, 1) == 64, "a quarter of the third"
+    0
+
+[[test]]
+fn test_phase_moves_the_ink_right() -> i32
+    let square = unit_square(1000)
+    let rows = GlyphFit.unhinted(1000, 1)
+    let result = rasterize_fitted(@square, @rows, 0.75)
+    assert result.bearing_x == 0 and result.width == 2, "over two columns"
+    assert result.get_pixel_alpha(0, 0) == 64, "a quarter left in the first"
+    assert result.get_pixel_alpha(1, 0) == 191, "the rest in the next"
     0

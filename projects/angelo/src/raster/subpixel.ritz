@@ -9,11 +9,18 @@
 # we effectively get 3x horizontal resolution.
 
 import types { GlyphOutline, RasterizedGlyph, Contour, OutlinePoint }
-import raster.bezier { Point2D, flatten_quad_bezier }
-import raster.edge { EdgeTable }
-import raster.fill { Bitmap, scanline_fill_antialiased }
-import raster.render { rasterize_outline }
+import raster.bezier { Point2D }
+import raster.fill { Bitmap }
+import raster.hint { GlyphFit }
+import raster.render { PixelBox, fill_exact, outline_lines, pixel_box, rasterize_outline }
 import ritzlib.gvec
+import ritzlib.int_ops { div_floor }
+
+# The stripes, red, green and blue, in a pixel.
+const SUBPIXELS: i64 = 3
+# The widest glyph, in stripes, and the tallest that are drawn.
+const MAX_WIDTH_3X: i64 = 4096
+const MAX_HEIGHT: i64 = 1024
 
 # RGB pixel value
 pub struct RGB
@@ -131,51 +138,24 @@ fn rasterize_subpixel_rgb(
     if outline.is_empty()
         return SubpixelGlyph.new(0, 0)
 
-    # Scale at 3x horizontal resolution
-    let scale = size_px as f32 / units_per_em as f32
-    let scale_x = scale * (3 as f32)  # 3x for subpixels
-    let scale_y = scale
-
-    # Convert outline to edges at 3x horizontal scale
-    var edge_table = EdgeTable.new()
-
-    for contour in @outline.contours
-        contour_to_edges_scaled(@contour, scale_x, scale_y, @&edge_table)
-
-    edge_table.sort()
-
-    if edge_table.is_empty()
+    let fit: GlyphFit = GlyphFit.widened(units_per_em, size_px, SUBPIXELS)
+    let lines = outline_lines(outline, @fit, Point2D.zero())
+    let ink: PixelBox = pixel_box(@lines)
+    if ink.width <= 0 or ink.height <= 0 or ink.width > MAX_WIDTH_3X or ink.height > MAX_HEIGHT
         return SubpixelGlyph.new(0, 0)
 
-    # Get bounding box
-    let bounds = edge_table.bounds()
-
-    # Calculate dimensions
-    let padding: u32 = 3  # Extra pixels for filtering
-    let width_3x = (bounds.x_max - bounds.x_min).ceil() as u32 + padding * 2
-    let height = (bounds.y_max - bounds.y_min).ceil() as u32 + padding * 2
-
-    # Sanity check
-    if width_3x > 4096
-        return SubpixelGlyph.new(0, 0)
-    if height > 1024
-        return SubpixelGlyph.new(0, 0)
-
-    # Render at 3x resolution
+    # A whole pixel is left on each side for the filter to spread into.
+    let left: i64 = div_floor(ink.x, SUBPIXELS) - 1
+    let right: i64 = div_floor(ink.x + ink.width - 1, SUBPIXELS) + 2
+    let final_width: u32 = (right - left) as u32
+    let width_3x: u32 = final_width * SUBPIXELS as u32
+    let height: u32 = ink.height as u32
     var bitmap_3x = Bitmap.new(width_3x, height)
-    let x_offset = bounds.x_min - padding as f32
-    let y_offset = bounds.y_min - padding as f32
+    fill_exact(@lines, Point2D.new((left * SUBPIXELS) as f32, ink.y as f32), @&bitmap_3x)
 
-    scanline_fill_antialiased(@&edge_table, @&bitmap_3x, y_offset, x_offset)
-
-    # Downsample to RGB with filtering
-    let final_width = width_3x / 3
     var result = SubpixelGlyph.new(final_width, height)
-
-    # Scale bearing back
-    result.bearing_x = (bounds.x_min / (3 as f32)).floor() as i32
-    # Edges are y-down: the top is at y_min, bearing_y is baseline-to-top.
-    result.bearing_y = (0.0 - bounds.y_min).ceil() as i32
+    result.bearing_x = left as i32
+    result.bearing_y = (0 - ink.y) as i32
 
     # Apply filter and downsample
     for y in 0..height
@@ -231,78 +211,6 @@ fn filter_sample(bitmap: @Bitmap, x: u32, y: u32, width: u32) -> u8
 
     # Filter weights sum to 256, so divide by 256
     (sum / 256) as u8
-
-# Point with on_curve flag for contour processing
-struct ContourPoint
-    p: Point2D
-    on_curve: bool
-
-# Convert contour to edges with separate X/Y scaling
-fn contour_to_edges_scaled(contour: @Contour, scale_x: f32, scale_y: f32, edge_table:& EdgeTable)
-    let n = contour.len()
-    if n < 2
-        return
-
-    # Build expanded point list
-    var points: Vec<ContourPoint> = vec_new<ContourPoint>()
-
-    for i in 0..n
-        let curr = contour.points[i]
-        let next_idx = (i + 1) % n
-        let next = contour.points[next_idx]
-
-        # Negate y: TrueType y grows up, bitmap y grows down.
-        let p = Point2D.new(curr.x as f32 * scale_x, 0.0 - curr.y as f32 * scale_y)
-        points.push(ContourPoint { p: p, on_curve: curr.on_curve })
-
-        # If both current and next are off-curve, add implied on-curve
-        if not curr.on_curve and not next.on_curve
-            let next_p = Point2D.new(next.x as f32 * scale_x, 0.0 - next.y as f32 * scale_y)
-            let implied = p.midpoint(next_p)
-            points.push(ContourPoint { p: implied, on_curve: true })
-
-    let expanded_n = points.len()
-    if expanded_n < 2
-        return
-
-    # Find first on-curve point
-    var start_idx: usize = 0
-    for i in 0..expanded_n
-        if points[i].on_curve
-            start_idx = i
-            break
-
-    # Walk through points, emitting edges
-    var curr_on_curve = points[start_idx].p
-    var i: usize = 1
-
-    let tolerance = (1 as f32) / (2 as f32) * scale_x  # Adjust tolerance for scale
-
-    while i <= expanded_n
-        let idx = (start_idx + i) % expanded_n
-        let pt = points[idx]
-
-        if pt.on_curve
-            edge_table.add_line(curr_on_curve, pt.p)
-            curr_on_curve = pt.p
-        else
-            let next_idx = (start_idx + i + 1) % expanded_n
-            let next_pt = points[next_idx]
-
-            if next_pt.on_curve
-                let flattened = flatten_quad_bezier(@curr_on_curve, @pt.p, @next_pt.p, tolerance)
-                for j in 0..flattened.len() - 1
-                    edge_table.add_line(flattened[j], flattened[j + 1])
-                curr_on_curve = next_pt.p
-                i = i + 1
-            else
-                let implied = pt.p.midpoint(next_pt.p)
-                let flattened = flatten_quad_bezier(@curr_on_curve, @pt.p, @implied, tolerance)
-                for j in 0..flattened.len() - 1
-                    edge_table.add_line(flattened[j], flattened[j + 1])
-                curr_on_curve = implied
-
-        i = i + 1
 
 # Tests
 
@@ -460,4 +368,22 @@ fn test_subpixel_implied_on_curve_point_is_flipped() -> i32
 
     let result = rasterize_subpixel(@outline, 100, 20, SubpixelOrder.RGB)
     assert result.bearing_y == 20
+    0
+
+[[test]]
+fn test_subpixel_rgb_keeps_the_glyph_in_its_pixels() -> i32
+    # A 10 px square on the pen: its middle is white from its first column.
+    var contour = Contour.new()
+    contour.add_point(OutlinePoint.new(0, 0, true))
+    contour.add_point(OutlinePoint.new(0, 100, true))
+    contour.add_point(OutlinePoint.new(100, 100, true))
+    contour.add_point(OutlinePoint.new(100, 0, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    let result = rasterize_subpixel(@outline, 100, 10, SubpixelOrder.RGB)
+    assert result.bearing_x == -1 and result.width == 12, "a pixel each side for the filter"
+    let inside = result.get_pixel(5, 5)
+    assert inside.r == 255 and inside.g == 255 and inside.b == 255, "inked whole"
+    let edge = result.get_pixel(0, 5)
+    assert edge.r == 0 and edge.b > 0, "only the filter's spill, nearest the glyph"
     0
