@@ -59,6 +59,7 @@ PRISM_CMDLINE="$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdli
 [ -n "$PRISM_CMDLINE" ] || setup_error "make print-prism-cmdline gave no command line"
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$HARLAND_DIR/tools/esp_disk.sh"
 os_out_build
 FAKELAN="$PROJECTS_DIR/fakelan/build/debug/fakelan"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -102,13 +103,13 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png" \
-    --output "$WORK/initramfs.tar" >/dev/null \
+    --output "$WORK/esp/harland/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 # log-input: prism_session.py times the splash keys by the kernel's key lines.
 printf '%s\n' "log-input $PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+esp_disk "$WORK/esp" || exit 1
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -146,7 +147,7 @@ python3 "$SCRIPT_DIR/prism_session.py" watch --ping "$NAME" "$ANSWER" \
     -device "virtio-keyboard-pci,romfile=" \
     -no-reboot -monitor none -display none -serial "file:$WORK/serial.log" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$WORK/esp" || rc=$?
+    "${ESP_DISK[@]}" || rc=$?
 [ "$rc" -eq 3 ] && setup_error "QEMU could not be started"
 
 # The lookup went over the LAN to the lease's server, not around it.

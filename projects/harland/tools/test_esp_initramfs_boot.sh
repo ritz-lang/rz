@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot Harland under OVMF with no block device at all, two ways, and check
+# Boot Harland under OVMF with no disk but the ESP, two ways, and check
 # the loader refuses to load a kernel it can't claim memory for:
 #
 #   esp   the initramfs is \harland\initramfs.tar on the ESP, beside the
@@ -20,9 +20,10 @@
 # the kernel unpacks it from memory and only falls back to virtio-blk when
 # BootInfo carries no initramfs.
 #
-# The ESP is a QEMU vvfat directory (EFI/BOOT/BOOTX64.EFI, harland/kernel.elf,
-# harland/initramfs.tar). QEMU gets no -drive besides the ESP and the OVMF
-# flash, and no virtio-blk, NVMe or other disk device.
+# The ESP is a FAT32 image (EFI/BOOT/BOOTX64.EFI, harland/kernel.elf,
+# harland/initramfs.tar; tools/esp_disk.sh) on q35's AHCI. QEMU gets no
+# -drive besides the ESP and the OVMF flash, and no virtio-blk or NVMe
+# device.
 #
 # Passes only if, for each mode run:
 #   - esp: the loader logged that it read harland\initramfs.tar (its size in
@@ -96,6 +97,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 os_out_build
 
 NEED=("$KERNEL_ELF" "$INITRAMFS_BIN/init.elf")
@@ -112,11 +114,12 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     --output "$TAR" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 TAR_SIZE=$(stat -c %s "$TAR")
 
-# boot NAME ESP_DIR: boot OVMF from the vvfat ESP_DIR, the only disk (no
+# boot NAME ESP_DIR: boot OVMF from ESP_DIR's image, the only disk (no
 # virtio-blk, no NVMe), with serial to $WORK/NAME-initramfs.log, until a
 # verdict, a panic, a loader FATAL, QEMU's exit or BOOT_TIMEOUT. Sets
 # timed_out.
 boot() {
+    esp_disk "$2" ide-hd,bus=ide.0 || exit 1
     local vars=()
     if [ -n "$OVMF_VARS" ]; then
         cp "$OVMF_VARS" "$WORK/$1-vars.fd"
@@ -124,10 +127,10 @@ boot() {
     fi
     local serial="$WORK/$1-initramfs.log"
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35 "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-        -drive "format=raw,file=fat:rw:$2" \
+        "${ESP_DISK[@]}" \
         -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
     timed_out=1
@@ -138,6 +141,7 @@ boot() {
     done
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    rm -f "$2.img"
 
     echo "----- $1 boot: initramfs lines -----"
     grep -aE "Boot protocol|initramfs|Initramfs|VirtIO block|KERNEL PANIC" "$serial" | head -20
@@ -173,7 +177,7 @@ check() {
 # make_esp DIR: the native ESP: the loader, the kernel and the initramfs.
 make_esp() {
     mkdir -p "$1/EFI/BOOT" "$1/harland"
-    cp "$TAR" "$1/harland/initramfs.tar"
+    ln -s "$TAR" "$1/harland/initramfs.tar"
     cp "$LOADER_EFI" "$1/EFI/BOOT/BOOTX64.EFI"
     cp "$KERNEL_ELF" "$1/harland/kernel.elf"
 }

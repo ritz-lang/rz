@@ -195,6 +195,9 @@ def tree(tmp_path):
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/esp_disk.sh", tools / "esp_disk.sh")
+    (root / "projects/harland/inventory").mkdir()
+    shutil.copy(REPO / "projects/harland/inventory/esp_image.py", root / "projects/harland/inventory")
     shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh", tools / "qemu_epoll.sh")
     shutil.copy(REPO / "projects/harland/tools/pattern_disk.sh", tools / "pattern_disk.sh")
     goliath2 = root / "projects/goliath/build/debug/goliath2"

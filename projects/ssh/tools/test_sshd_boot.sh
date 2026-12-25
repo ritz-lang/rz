@@ -62,6 +62,7 @@ accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$HARLAND_DIR/tools/esp_disk.sh"
 os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/svcd.elf" \
          "$INITRAMFS_BIN/sshd.elf" "$INITRAMFS_BIN/rzsh.elf" "$ADDUSER"; do
@@ -100,6 +101,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 printf '%s\n' "-- mode=shell sshd=on" > "$WORK/esp/harland/cmdline"
+esp_disk "$WORK/esp" || exit 1
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -124,7 +126,7 @@ qemu-system-x86_64 -audio none -smp 4 -m 2G \
     -display none -no-reboot -monitor none \
     -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$WORK/esp" </dev/null >"$WORK/qemu.err" 2>&1 &
+    "${ESP_DISK[@]}" </dev/null >"$WORK/qemu.err" 2>&1 &
 QEMU_PID=$!
 
 listening=0

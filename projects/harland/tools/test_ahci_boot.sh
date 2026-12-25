@@ -79,6 +79,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 os_out_build
 
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
@@ -127,6 +128,8 @@ else
     }
 fi
 
+esp_disk "$WORK/esp" usb-storage,bus=xhci.0 || exit 1
+
 vars=()
 if [ -n "$OVMF_VARS" ]; then
     cp "$OVMF_VARS" "$WORK/vars.fd"
@@ -162,8 +165,7 @@ run_qemu() {
         -nodefaults -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -device qemu-xhci,id=xhci \
-        -drive "if=none,id=esp,format=raw,file=fat:rw:$WORK/esp" \
-        -device usb-storage,drive=esp,bus=xhci.0,bootindex=0 \
+        "${ESP_DISK[@]}" \
         "${disks[@]}" \
         -serial "file:$serial" >/dev/null 2>"${serial%.log}-qemu.log" &
     local pid=$!

@@ -70,8 +70,9 @@ if [ "${1:-}" = "-device" ] && [ "${2:-}" = "help" ]; then
 fi
 echo "$@" >> "$STUB_LOG"
 for a in "$@"; do
-    case "$a" in *fat:rw:*)
-        cat "${a#*fat:rw:}/harland/cmdline" 2>/dev/null >> "$STUB_LOG.cmdline" \
+    case "$a" in file=*.img,*id=esp,*)
+        esp="${a#file=}"
+        cat "${esp%%.img,*}/harland/cmdline" 2>/dev/null >> "$STUB_LOG.cmdline" \
             || echo "(none)" >> "$STUB_LOG.cmdline" ;;
     esac
 done
@@ -285,6 +286,9 @@ def tree(tmp_path):
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/esp_disk.sh", tools / "esp_disk.sh")
+    (root / "projects/harland/inventory").mkdir()
+    shutil.copy(REPO / "projects/harland/inventory/esp_image.py", root / "projects/harland/inventory")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -452,7 +456,7 @@ def test_no_tier1_verdict_fails(tree):
 # harland/ listing and command line, then the exit code the test asks for.
 FBCON_STUB = """import os, sys
 open(os.environ["FBCON_ARGV"], "w").write("\\n".join(sys.argv[1:]))
-esp = [a.split("fat:rw:", 1)[1] for a in sys.argv if "fat:rw:" in a][0]
+esp = [a.split(".img,")[0].removeprefix("file=") for a in sys.argv if "id=esp," in a][0]
 open(os.environ["FBCON_ARGV"] + ".esp", "w").write("\\n".join(sorted(os.listdir(os.path.join(esp, "harland")))))
 cmdline = os.path.join(esp, "harland", "cmdline")
 open(os.environ["FBCON_ARGV"] + ".cmdline", "w").write(open(cmdline).read() if os.path.exists(cmdline) else "(none)")

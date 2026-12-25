@@ -176,6 +176,7 @@ fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1000}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 . "$SCRIPT_DIR/server_ready.sh"
 os_out_build
 
@@ -346,6 +347,7 @@ boot() {
     local place=""
     if [ "$stage" = net ]; then place="place-ap "; fi
     printf '%s-- stage=%s mirror=%s fixture=%s untrusted=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" "$UNTRUSTED_PORT" > "$ESP/harland/cmdline"
+    esp_disk "$ESP" || return 1
     start_mirror "$name"
     local netdev="user,id=net0"
     case "$stage" in
@@ -360,8 +362,7 @@ boot() {
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none -serial "file:$log" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-        -drive "file=fat:rw:$ESP,format=raw,if=none,id=boot" \
-        -device "virtio-blk-pci,drive=boot,bootindex=1" \
+        "${ESP_DISK[@]}" \
         -drive "file=$HOME_DISK,format=qcow2,if=none,id=home" \
         -device "virtio-blk-pci,drive=home,disable-legacy=on" \
         -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
@@ -590,6 +591,7 @@ prism_build() {
         --file "$indium/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png" \
         --file "$ROOTFS:/share/linux/alpine-minirootfs.tar.gz" \
         --output "$ESP/harland/initramfs.tar" >/dev/null || return 1
+    esp_disk "$ESP" || return 1
     start_fixture prism || return 1
     python3 -u "$indium/tools/prism_session.py" watch --lx-build "$FIXTURE_PORT" \
         --qmp "$WORK/prism.sock" --shots "$LOGDIR/prism-shots" --timeout "$TIMEOUT" \
@@ -599,8 +601,7 @@ prism_build() {
         -device "VGA,edid=on,xres=1600,yres=900" -device "virtio-keyboard-pci,romfile=" \
         -display none -no-reboot -monitor none -serial "file:$LOGDIR/prism.log" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-        -drive "file=fat:rw:$ESP,format=raw,if=none,id=boot" \
-        -device "virtio-blk-pci,drive=boot,bootindex=1" \
+        "${ESP_DISK[@]}" \
         -drive "file=$HOME_DISK,format=qcow2,if=none,id=home" \
         -device "virtio-blk-pci,drive=home,disable-legacy=on" \
         -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \

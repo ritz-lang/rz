@@ -14,12 +14,17 @@ test needs on top of that:
     laptop.img, put a `harland/fault-kernel-reserve` marker on it and boot it
     into the deliberately-failed path.
 
+harland/tools/esp_disk.sh boots a directory as such an image. No boot the gate
+runs may hand the firmware an initramfs through QEMU's `fat:` directory.
+
 Run with:
     python3 -m pytest projects/ritz/tools/test_harland_esp_image.py -q
 """
 
 from __future__ import annotations
 
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -156,3 +161,54 @@ def test_an_explicit_size_too_small_is_refused_with_the_size_needed(tmp_path, ca
         esp_image.main(["build", str(tmp_path / "s.img"), "--size-mib", "64",
                         "--file", f"harland/initramfs.tar={src}"])
     assert "--size-mib" in capsys.readouterr().err
+
+
+# --- harland/tools/esp_disk.sh ------------------------------------------------
+
+ESP_DISK_SH = REPO / "projects/harland/tools/esp_disk.sh"
+
+
+def _esp_disk(*args: str) -> subprocess.CompletedProcess:
+    """Source the helper, run `esp_disk ARGS`, print ESP_DISK a word a line."""
+    return subprocess.run(
+        ["bash", "-uc", '. "$0"; esp_disk "$@" || exit; printf "%s\\n" "${ESP_DISK[@]}"',
+         str(ESP_DISK_SH), *args],
+        capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.integration
+def test_esp_disk_boots_a_directory_as_a_fat32_image(tmp_path):
+    esp = tmp_path / "esp"
+    (esp / "harland").mkdir(parents=True)
+    (esp / "harland/kernel.elf").write_bytes(b"\x7fELF-kernel")
+    (tmp_path / "image.tar").write_bytes(b"tar-bytes-here")
+    (esp / "harland/initramfs.tar").symlink_to(tmp_path / "image.tar")
+    drive = ["-drive", f"file={esp}.img,format=raw,if=none,id=esp,snapshot=on"]
+
+    r = _esp_disk(str(esp))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == [*drive, "-device", "virtio-blk-pci,drive=esp,bootindex=0"]
+    assert esp_image.read_files(f"{esp}.img") == {
+        "harland/kernel.elf": b"\x7fELF-kernel",
+        "harland/initramfs.tar": b"tar-bytes-here",
+    }
+
+    r = _esp_disk(str(esp), "ide-hd,bus=ide.0")
+    assert r.stdout.splitlines() == [*drive, "-device", "ide-hd,bus=ide.0,drive=esp,bootindex=0"]
+
+    r = _esp_disk(str(tmp_path / "missing"))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "FAIL: building the boot disk" in r.stderr
+
+
+def test_no_gate_boot_reads_its_initramfs_from_a_vvfat_esp():
+    """OVMF reads a 364 MB TAR out of a `fat:` directory in 12-63 s, and out
+    of a FAT32 image on virtio-blk in 1-2 s."""
+    workflow = (REPO / ".github/workflows/main.yml").read_text()
+    gate = {name: (REPO / name).read_text()
+            for name in set(re.findall(r"projects/[\w./-]+\.sh", workflow))
+            if (REPO / name).is_file()}
+    on_esp = {name for name, text in gate.items() if "harland/initramfs.tar" in text}
+    assert {"projects/harland/tools/test_esp_initramfs_boot.sh",
+            "projects/indium/tools/test_prism_ping_boot.sh"} <= on_esp
+    assert sorted(name for name in on_esp if "fat:rw" in gate[name]) == []

@@ -4,7 +4,7 @@
 # "Tests": the xHCI bring-up boot.
 #
 # The initramfs is on the ESP beside the kernel (as test_esp_initramfs_boot.sh
-# boots it), so the boot needs no block device. The kernel brings the
+# boots it), so the kernel reads no disk for it. The kernel brings the
 # controller up in kernel_main (BIOS handoff, reset, rings, interrupter 0 on
 # an MSI-X vector aimed at the BSP); the keyboard then enumerates on events
 # alone: port reset, Enable Slot, Address Device, the device and
@@ -134,6 +134,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 os_out_build
 
 need_built=("$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf")
@@ -159,6 +160,7 @@ cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 # The fallback boots: plain MSI, or the BSP tick's poll.
 [ "$MODE" = keyboard-msi ] && : > "$ESP/harland/usb-no-msix"
 [ "$MODE" = keyboard-poll ] && : > "$ESP/harland/usb-poll"
+esp_disk "$ESP" || exit 1
 
 vars=()
 if [ -n "$OVMF_VARS" ]; then
@@ -249,7 +251,7 @@ if [ "$KBD" = 1 ]; then
         qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
         -machine q35,i8042=off -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-        -drive "format=raw,file=fat:rw:$ESP" \
+        "${ESP_DISK[@]}" \
         -device "qemu-xhci,id=xhci0$XHCI_OPT" -device "qemu-xhci,id=xhci1$XHCI_OPT" -device usb-kbd,id=kbd,bus=xhci1.0
     rc=$?
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
@@ -267,7 +269,7 @@ SERIAL="$WORK/usb.log"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP" \
+    "${ESP_DISK[@]}" \
     -device qemu-xhci,id=xhci0 -device usb-kbd,bus=xhci0.0 \
     -device usb-kbd,bus=xhci0.0,usb_version=1 \
     -device qemu-xhci,id=xhci1 -device usb-kbd,bus=xhci1.0 \

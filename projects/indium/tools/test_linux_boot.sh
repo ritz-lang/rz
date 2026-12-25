@@ -66,6 +66,7 @@ accel_tcg "lx's guest runs under SVM and a KVM host CPU may have none" "$HARLAND
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$HARLAND_DIR/tools/esp_disk.sh"
 os_out_build
 for f in init rzsh linux lx lxk.elf; do
     [ -f "$INITRAMFS_BIN/$f.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/$f.elf"; exit 1; }
@@ -93,6 +94,7 @@ fi
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 printf '%s\n' "$SHELL_CMDLINE" > "$ESP/harland/cmdline"
+esp_disk "$ESP" || exit 1
 qemu-img create -q -f qcow2 "$WORK/storage.qcow2" 512M || { echo "FAIL: qemu-img create failed"; exit 1; }
 VERSION="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import alpine_tree; print(alpine_tree.MINIROOTFS_VERSION)' "$HARLAND_DIR/tools")"
 
@@ -101,8 +103,7 @@ printf '%s\n' qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
-    -drive "file=fat:rw:$ESP,format=raw,if=none,id=boot" \
-    -device virtio-blk-pci,drive=boot,bootindex=1 \
+    "${ESP_DISK[@]}" \
     -drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage" \
     -device virtio-blk-pci,drive=storage > "$ARGV_FILE"
 

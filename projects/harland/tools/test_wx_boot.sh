@@ -53,6 +53,7 @@ fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 . "$SCRIPT_DIR/os_out.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 os_out_build
 
 # The image names a staged file <name>.elf, so /bin/ntk.elf is ntk.elf.elf.
@@ -83,6 +84,7 @@ python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$BINDIR" --init wx \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+esp_disk "$ESP" || exit 1
 
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -97,7 +99,7 @@ echo "--- boot: wx and ntk on $BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP"
+    "${ESP_DISK[@]}"
 qemu_rc=$?
 
 fail=0

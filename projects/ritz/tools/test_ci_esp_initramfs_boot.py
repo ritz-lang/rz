@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""CI must boot harland with the initramfs in boot memory and no block device.
+"""CI must boot harland with the initramfs in boot memory and no disk but the ESP.
 
 Three modes (AGAST #4253, #4258, #5009); CI runs all three (no argument = all):
 
 esp: projects/harland/tools/test_esp_initramfs_boot.sh boots the kernel under
-OVMF with only a vvfat ESP: EFI/BOOT/BOOTX64.EFI, harland/kernel.elf and
-harland/initramfs.tar. There is no virtio-blk or NVMe disk, as on EC2 Nitro or
-a laptop. It passes only if BOOTX64.EFI logs that it read the TAR (its exact
+OVMF with only an ESP, a FAT32 image on AHCI: EFI/BOOT/BOOTX64.EFI,
+harland/kernel.elf and harland/initramfs.tar. There is no virtio-blk or NVMe
+disk, as on a laptop. It passes only if BOOTX64.EFI logs that it read the TAR (its exact
 size), the kernel loads the initramfs from boot memory (the BootInfo hand-off,
 not a disk) and init's Tier-1 suite passes.
 
@@ -58,17 +58,19 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 TAR_SIZE = 3072
 
 # The QEMU stub writes $FAKE_SERIAL to the `-serial file:PATH` it was given
-# ($FAKE_SERIAL_RESERVE when its vvfat ESP carries harland/fault-kernel-reserve;
+# ($FAKE_SERIAL_RESERVE when its ESP carries harland/fault-kernel-reserve;
 # $FAKE_SERIAL_GRUB, if set, when the ESP has no harland/ directory: the grub
-# boot's), then idles until killed. Every argv goes to $STUB_LOG.
+# boot's), then idles until killed. Every argv goes to $STUB_LOG. The ESP is
+# read from the directory its image was built from, beside it.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
 serial="$FAKE_SERIAL"
 for a in "$@"; do
     case "$a" in
-        *fat:rw:*)
-            [ -e "${a#*fat:rw:}/harland/fault-kernel-reserve" ] && serial="${FAKE_SERIAL_RESERVE:-}"
-            [ ! -d "${a#*fat:rw:}/harland" ] && [ -n "${FAKE_SERIAL_GRUB:-}" ] && serial="$FAKE_SERIAL_GRUB"
+        file=*.img,*id=esp,*)
+            esp="${a#file=}"; esp="${esp%%.img,*}"
+            [ -e "$esp/harland/fault-kernel-reserve" ] && serial="${FAKE_SERIAL_RESERVE:-}"
+            [ ! -d "$esp/harland" ] && [ -n "${FAKE_SERIAL_GRUB:-}" ] && serial="$FAKE_SERIAL_GRUB"
             ;;
     esac
 done
@@ -191,6 +193,9 @@ def tree(tmp_path):
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/esp_disk.sh", tools / "esp_disk.sh")
+    (root / "projects/harland/inventory").mkdir()
+    shutil.copy(REPO / "projects/harland/inventory/esp_image.py", root / "projects/harland/inventory")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -255,6 +260,17 @@ def _run(
     )
 
 
+def _assert_the_esp_is_the_only_disk(argv: str) -> None:
+    """One boot whose drives are the ESP, on q35's AHCI, and the OVMF flash."""
+    words = argv.split()
+    drives = [b for a, b in zip(words, words[1:]) if a == "-drive" and "if=pflash" not in b]
+    assert len(drives) == 1 and "id=esp" in drives[0], drives
+    assert "ide-hd,bus=ide.0,drive=esp,bootindex=0" in words
+    assert words[words.index("-machine") + 1] == "q35"
+    for dev in ("virtio-blk", "nvme", "-hda", "-cdrom"):
+        assert dev not in argv
+
+
 @pytest.mark.integration
 def test_missing_qemu_is_a_setup_error(tree):
     r = _run(tree, qemu=False)
@@ -270,12 +286,7 @@ def test_passes_with_the_initramfs_from_boot_memory_and_only_the_esp(tree):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "from boot memory" in (keep / "esp-initramfs.log").read_text()
     argv = (tree["tmp"] / "stub.log").read_text()
-    # The ESP is the only disk: a vvfat drive and the OVMF flash, nothing else.
-    drives = [a for a in argv.split() if a.startswith(("format=", "file=", "if="))]
-    assert len([d for d in drives if "fat:rw:" in d]) == 1
-    assert not [d for d in drives if "fat:rw:" not in d and "pflash" not in d], drives
-    for dev in ("virtio-blk", "nvme", "-hda", "-cdrom"):
-        assert dev not in argv
+    _assert_the_esp_is_the_only_disk(argv)
 
 
 @pytest.mark.integration
@@ -353,11 +364,7 @@ def test_grub_passes_with_the_initramfs_module_and_only_the_esp(tree):
     grub_argv = (tree["tmp"] / "grub.log").read_text()
     assert "boot/initramfs.tar=" in grub_argv and "boot/harland.elf=" in grub_argv
     argv = (tree["tmp"] / "stub.log").read_text()
-    drives = [a for a in argv.split() if a.startswith(("format=", "file=", "if="))]
-    assert len([d for d in drives if "fat:rw:" in d]) == 1
-    assert not [d for d in drives if "fat:rw:" not in d and "pflash" not in d], drives
-    for dev in ("virtio-blk", "nvme", "-hda", "-cdrom"):
-        assert dev not in argv
+    _assert_the_esp_is_the_only_disk(argv)
 
 
 @pytest.mark.integration
@@ -452,7 +459,7 @@ def test_reserve_passes_when_the_loader_stops_on_the_fatal(tree):
     assert "FATAL: cannot reserve" in (keep / "reserve-initramfs.log").read_text()
     # Only the reserve boot: its ESP, with the marker beside the kernel.
     argv = (tree["tmp"] / "stub.log").read_text()
-    assert argv.count("fat:rw:") == 1 and "esp-reserve" in argv
+    assert argv.count("drive=esp") == 1 and "esp-reserve.img" in argv
 
 
 @pytest.mark.integration

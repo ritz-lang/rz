@@ -45,7 +45,7 @@ In the gate:
 | Script | Why it has its own boot |
 |---|---|
 | `test_tier1_boot.sh` | the boot is the test: firmware, loader, GRUB, a reboot |
-| `test_esp_initramfs_boot.sh` | the loader, with no block device |
+| `test_esp_initramfs_boot.sh` | the loader, with no disk but the ESP |
 | `test_splash_boot.sh` | the loader's splash, and a deliberate panic |
 | `test_fbcon_boot.sh` | no serial port, and a deliberate panic |
 | `test_laptop_klog_boot.sh` | the laptop's stick, with no keyboard and no serial port, read back after a power cut |
