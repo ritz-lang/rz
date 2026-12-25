@@ -11354,6 +11354,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return (isinstance(expr, (rast.Index, rast.SliceExpr))
                 and (isinstance(expr, rast.SliceExpr) or isinstance(expr.index, rast.Range)))
 
+    def _has_range_index_tail(self, expr: rast.Expr) -> bool:
+        """`expr` is `v[lo..hi]`, or an `if` / `match` one of whose arms gives one."""
+        return any(self._is_range_index(tail) for tail in value_tails(expr))
+
     def _emit_for_slot(self, expr: rast.Expr, slot: Optional[rast.Type]) -> ir.Value:
         """Emit `expr` into a `slot`-typed place, whose type it may take: a Vec
         slice into a Span slot is a view (_expects_span), as for a Span let
@@ -13001,7 +13005,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._check_variant_unambiguous(*ctor, field_enum)
         if field_enum is not None:
             field_val = self._emit_enum_variant_with_type(field_expr, field_enum)
-        elif self._is_range_index(field_expr):
+        elif self._has_range_index_tail(field_expr):
             # a `Span<T>` field is a view slot, as for a let.
             field_val = self._emit_for_slot(field_expr, expected_type)
         elif self._is_generic_static_call(field_expr):

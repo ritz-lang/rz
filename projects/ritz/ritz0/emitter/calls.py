@@ -498,7 +498,7 @@ class CallEmitter:
     def _emit_param_value(self, a: rast.Expr, slot: Optional[rast.Type]) -> ir.Value:
         """Emit the argument `a` into a by-value param of type `slot`, a fn's
         or a method's alike (AGAST #4837: a method's took the copy)."""
-        if (self._is_range_index(a)
+        if (self._has_range_index_tail(a)
                 or self._builtin_type_receiver(a) is not None
                 or self._is_generic_static_call(a)):
             # a Vec slice into a `Span<T>` param is a view
