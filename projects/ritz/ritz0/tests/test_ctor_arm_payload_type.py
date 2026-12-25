@@ -121,6 +121,12 @@ REFUSED = {
         _TYPES + _main("let d = match some_code()", "    Some(c) => Some(c.text())",
                        "    None => None", "Some(show(d) as i64)", fn="fn go() -> Option<i64>\n")
         + _main("0"), "Some(c.text())", _misfit("i64")),
+    # Bare `Http(3)` would be the slot's Remote; this one names its enum.
+    "a_plain_enum_sharing_a_generic_ones_variant": (
+        "enum Fault\n    Http(i64)\nenum Remote<S>\n    Http(S)\n"
+        + _main("let r: Option<Remote<i64>> = Some(Fault.Http(3))", "0"),
+        "Some(Fault.Http(3))",
+        "`Some`'s payload is `Remote$i64` but this argument has type `Fault`"),
 }
 
 _UNNAMED = "this constructor's type can't be inferred here: bind it with a typed `let` first"
