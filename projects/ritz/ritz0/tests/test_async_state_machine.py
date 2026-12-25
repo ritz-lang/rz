@@ -415,6 +415,11 @@ REFUSALS = {
                            "pub fn main() -> i32\n    var p: P = P { n: 3 }\n    await go(@p, true)\n",
                            "cannot infer the type of the `if`'s value, which `go`'s future holds across "
                            "an `await`: cast an arm (`x as i32`)"),
+    # `unwrap_or`'s default runs only on None / Err: hoisted, it always ran.
+    "unwrap_or_default": (_DBL + "fn some() -> Option<i32>\n    Some(1)\n\nasync fn go(n: i32) -> i32\n"
+                          "    some().unwrap_or(^await dbl(n))\n\n"
+                          "pub fn main() -> i32\n    await go(3)\n",
+                          _UNPLACED.format(what="the default of an `unwrap_or`")),
     # A deferred statement that itself awaits would need its own states on
     # every exit edge: refused at the `await`.
     "defer_body_awaits": (_DBL + "async fn go(n: i32) -> i32\n    defer ^await dbl(n)\n    n\n\n"

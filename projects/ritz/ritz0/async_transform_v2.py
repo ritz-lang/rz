@@ -1505,6 +1505,12 @@ class _CfgBuilder:
             if under is None and _has_await(node.right):
                 self._short_circuit(node)
                 return
+        if isinstance(node, rast.MethodCall) and node.method == 'unwrap_or':
+            # Its default runs only on None / Err; an await there has no state.
+            self._hoist(node.expr, under)
+            for arg in node.args:
+                self._hoist(arg, under or "the default of an `unwrap_or`")
+            return
         if isinstance(node, rast.Block):
             under = under or "a block inside an expression"
         for child in _child_nodes(node):

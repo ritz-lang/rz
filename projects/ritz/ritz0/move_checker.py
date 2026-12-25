@@ -1093,7 +1093,8 @@ class MoveChecker(MoveWalk):
     def _owned_scrutinee_type(self, scrut: rast.Expr) -> Optional[rast.Type]:
         """The type of a match scrutinee the match owns, or None: a
         move-only binding it just moved, a move-only field it just moved
-        out of a binding, or a by-value call's move-only result."""
+        out of a binding, or the move-only value a call, a method call
+        (`.unwrap()` too) or `?` gives."""
         while isinstance(scrut, rast.Grouped):
             scrut = scrut.expr
         # A constructor (`Some(make(1))`, `@Full(make(1))`) builds a value
@@ -1109,7 +1110,7 @@ class MoveChecker(MoveWalk):
         elif isinstance(scrut, rast.Field):
             moved = getattr(scrut, 'moves_field', False)
         else:
-            moved = isinstance(scrut, rast.Call)
+            moved = isinstance(scrut, (rast.Call, rast.MethodCall, rast.TryOp))
         if not moved:
             return None
         ty = self._field_path_type(scrut)

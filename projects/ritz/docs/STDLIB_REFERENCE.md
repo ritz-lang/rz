@@ -227,10 +227,11 @@ enum Option<T>
 |----------|-----------|-------------|
 | `option_is_some` | `fn<T>(opt: *Option<T>) -> i32` | Returns 1 if Some, 0 if None |
 | `option_is_none` | `fn<T>(opt: *Option<T>) -> i32` | Returns 1 if None, 0 if Some |
-| `option_unwrap_or` | `fn<T>(opt: *Option<T>, default: T) -> T` | Returns value or default |
+| `option_unwrap_or` | `fn<T>(opt: *Option<T>, default: T) -> T` | Returns value or default, an ordinary argument: evaluated either way |
 
 **Methods**: `o.is_some()` and `o.is_none()` read the Option; `o.unwrap_or(default)`
-takes it and returns its value, or `default`.
+takes it and returns its value, or `default`, which is evaluated only on `None`
+(LANGUAGE_SPEC §14.1).
 
 **Example**:
 ```ritz
@@ -269,7 +270,7 @@ enum Result<T, E>
 |--------|-----------|-------------|
 | `r.is_ok()` | `fn() -> bool` | Whether it is `Ok` |
 | `r.is_err()` | `fn() -> bool` | Whether it is `Err` |
-| `r.unwrap_or(default)` | `fn(self, default: T) -> T` | Takes `r`: the `Ok` value, or `default` |
+| `r.unwrap_or(default)` | `fn(self, default: T) -> T` | Takes `r`: the `Ok` value, or `default`, evaluated lazily: only on `Err`, not as an ordinary by-value argument |
 | `r.ok()` | `fn(self) -> Option<T>` | Takes `r`: the `Ok` value as an Option, the error dropped |
 | `r.err()` | `fn(self) -> Option<E>` | Takes `r`: the `Err` value as an Option, the `Ok` value dropped |
 

@@ -2128,70 +2128,95 @@ fn try_emit_enum_unwrap(s: @&EmitterState, e: *Expr, type_name: StrView, receive
     if is_unwrap
         emit_unwrap_tag_trap(s, tag_reg)
 
-    # payload = the Ok / Some payload at field 2, loaded at its
-    # own width and widened to i64 because ritz1's call/arith paths expect
-    # i64-width scalars; aggregate unwrap returns would need a more careful
-    # type-oracle pass — deferred.
-    let pay_ptr: i32 = s.next_reg()
-    s.gep_struct_open(pay_ptr, type_name)
-    format_into(s, ", ptr %.{scrut_slot}, i32 0, i32 2\n")
-    # a struct payload (`Option<P>`) loads as its `%P`, as `?`
-    # does (emit_try's aggregate arm); an i64 load gave clang `store %P <i64>`.
-    # `unwrap_or(d)` selects between that `%P` and the
-    # default's `%P`; it selected i64s, so a struct (`Vec$E`) default was an
-    # aggregate where clang wanted an i64.
-    # a user-enum payload (`Option<HotkeyAction>`) is its `%E`
-    # aggregate as well, as `Some(x)` builds it: an i64 load gave
-    # `match o.unwrap()` clang's `store %E <i64>` (prism's test_input).
-    var pay_name: StrView = s.tagged_enum_payload_named(type_name, true)
+    match kind
+        UnwrapKind.UnwrapOr => Some(emit_unwrap_or(s, e, type_name, scrut_slot, tag_reg))
+        _ => Some(emit_unwrap_payload(s, type_name, scrut_slot))
+
+# The `%P` a Some / Ok payload of the carrier `type_name` loads as: a struct,
+# a user enum or a carrier, or `%unit` for a `Result<(), E>`.  no_name() for a
+# scalar, float or pointer payload.
+fn unwrap_payload_aggregate(s: @&EmitterState, type_name: StrView) -> StrView
     if is_unit_arg(s.tagged_enum_arg(type_name, 0))
-        pay_name = s.unit_type_name()   # `Result<(), E>`: `unwrap_or(())` selects a %unit
-    if pay_name.ptr != null
-        return Some(emit_unwrap_struct_payload(s, e, is_unwrap, pay_name, pay_ptr, tag_reg))
-    let payload: i32 = s.emit_tagged_payload_load(pay_ptr, type_name, 0)
+        return s.unit_type_name()
+    s.tagged_enum_payload_named(type_name, true)
 
-    if is_unwrap
-        # unwrap(): the tag check above already trapped on None / Err.
-        return Some(payload)
+# The Some / Ok payload of the carrier at `slot`: its `%P`, its float, or a
+# scalar widened to i64, which ritz1's call and arithmetic paths expect.
+fn emit_unwrap_payload(s: @&EmitterState, type_name: StrView, slot: i32) -> i32
+    let at: i32 = s.next_reg()
+    s.gep_struct_open(at, type_name)
+    format_into(s, ", ptr %.{slot}, i32 0, i32 2\n")
+    let aggregate: StrView = unwrap_payload_aggregate(s, type_name)
+    if unnamed(aggregate)
+        return s.emit_tagged_payload_load(at, type_name, 0)
+    let ty: String = ir_name(aggregate)
+    let payload: i32 = s.next_reg()
+    format_into(s, "  %.{payload} = load %{ty.as_view()}, ptr %.{at}  ; unwrap struct payload\n")
+    payload
 
-    # unwrap_or(default): select payload when tag==0, else default.
-    let tag_ok: i32 = s.next_reg()
-    format_into(s, "  %.{tag_ok} = icmp eq i8 %.{tag_reg}, 0  ; unwrap_or tag check (Ok/Some == 0)\n")
+# `x.unwrap_or(d)`, x's carrier at `slot` and its tag in `tag_reg`: `d` is
+# evaluated in the None / Err block alone, and the two values meet in a phi.
+fn emit_unwrap_or(s: @&EmitterState, e: *Expr, type_name: StrView, slot: i32, tag_reg: i32) -> i32
+    let held: i32 = s.next_reg()
+    format_into(s, "  %.{held} = icmp eq i8 %.{tag_reg}, 0  ; unwrap_or tag check (Ok/Some == 0)\n")
+    let held_label: i32 = s.next_label()
+    let missed_label: i32 = s.next_label()
+    let end_label: i32 = s.next_label()
+    format_into(s, "  br i1 %.{held}, label %L{held_label}, label %L{missed_label}\n")
 
-    # a `"q"` default of a `*u8` payload is its bytes, as in any
-    # `*u8` slot (literal_slot.ritz's lit_into_ptr): Sema never types this
-    # argument, so it stayed a `%Span$u8` in an i64 select.
+    s.begin_block(held_label)
+    let payload: i32 = emit_unwrap_payload(s, type_name, slot)
+    let held_exit: i32 = s.fcx.current_label
+    format_into(s, "  br label %L{end_label}\n")
+
+    s.begin_block(missed_label)
+    own_unwrap_or_missed(s, e, slot, type_name)
+    let default: i32 = emit_unwrap_default(s, e.args, type_name, s.reg_is_ptr(payload))
+    let missed_exit: i32 = s.fcx.current_label
+    format_into(s, "  br label %L{end_label}\n")
+
+    # A PHI must open its block: probe the edge after it, not before.
+    s.begin_block_before_phi(end_label)
+    let value: i32 = s.next_reg()
+    let ty: String = unwrap_phi_type(s, type_name, s.reg_is_ptr(payload))
+    format_into(s, "  %.{value} = phi {ty.as_view()} [ %.{payload}, %L{held_exit} ], [ %.{default}, %L{missed_exit} ]\n")
+    if s.edge_counters_on()
+        s.emit_edge_probe()
+    value
+
+# The LLVM type emit_unwrap_payload's register has.
+fn unwrap_phi_type(s: @&EmitterState, type_name: StrView, is_ptr: bool) -> String
+    let aggregate: StrView = unwrap_payload_aggregate(s, type_name)
+    let float: TypeKind = s.tagged_enum_float_type(type_name, 0)
+    var ty: String = string_new()
+    if not unnamed(aggregate)
+        ty.push('%')
+        let name: String = ir_name(aggregate)
+        ty.push_str(name.as_view())
+    else if float != TypeKind.Void
+        ty.push_str(float_llvm_name(float))
+    else
+        ty.push_str(if is_ptr then "ptr" else "i64")
+    ty
+
+# The default `d` of `x.unwrap_or(d)` as a value of the payload's type, as a
+# `let` of that type takes it; `is_ptr` when the payload is a pointer.
+fn emit_unwrap_default(s: @&EmitterState, d: *Expr, type_name: StrView, is_ptr: bool) -> i32
+    let aggregate: StrView = unwrap_payload_aggregate(s, type_name)
+    if not unnamed(aggregate)
+        return emit_store_into_slot(s, d, TypeKind.Struct, aggregate)
+    # a `"q"` default of a `*u8` payload is its bytes, as in any `*u8` slot
+    # (literal_slot.ritz's lit_into_ptr): Sema never types this argument.
     let arg: StrView = s.tagged_enum_arg(type_name, 0)
-    if e.args.kind == ExprKind.StringLit and arg.ptr != null and arg.eq("ptr_u8")
-        e.args.kind = ExprKind.CstringLit
-    var default_reg: i32 = emit_expr(s, e.args)
-    # A float payload selects at its own width; the default is brought to that
-    # type first, as store_variant_value does for a value stored into a float
-    # payload.
-    let ft: TypeKind = s.tagged_enum_float_type(type_name, 0)
-    if ft != TypeKind.Void
-        default_reg = s.emit_float_coerce(default_reg, float_arg_src_type(s, e.args, ft), ft)
-        return Some(emit_float_select(s, ft, tag_ok, payload, default_reg))
-    Some(s.emit_value_select(tag_ok, payload, default_reg))
-
-# The struct payload `%P` of an unwrap at `pay_ptr`: unwrap() is its load;
-# unwrap_or(d) selects between it and d's `%P` by the tag.
-fn emit_unwrap_struct_payload(s: @&EmitterState, e: *Expr, is_unwrap: bool, pay_name: StrView, pay_ptr: i32, tag_reg: i32) -> i32
-    let pay_ir: String = ir_name(pay_name)
-    let pay_ty: StrView = pay_ir.as_view()
-    let agg: i32 = s.next_reg()
-    format_into(s, "  %.{agg} = load %{pay_ty}, ptr %.{pay_ptr}  ; unwrap struct payload\n")
-    if is_unwrap
-        return agg
-    let ok_agg: i32 = s.next_reg()
-    format_into(s, "  %.{ok_agg} = icmp eq i8 %.{tag_reg}, 0  ; unwrap_or tag check (Ok/Some == 0)\n")
-    # the default is a value of the payload's type, as a
-    # `let` of it is: a `"/"` is rebuilt from its `%Span$u8` into the
-    # `%StrView` the select wants, and a struct element is its copy.
-    let def_agg: i32 = emit_store_into_slot(s, e.args, TypeKind.Struct, pay_name)
-    let sel_agg: i32 = s.next_reg()
-    format_into(s, "  %.{sel_agg} = select i1 %.{ok_agg}, %{pay_ty} %.{agg}, %{pay_ty} %.{def_agg}\n")
-    sel_agg
+    if d.kind == ExprKind.StringLit and arg.ptr != null and arg.eq("ptr_u8")
+        d.kind = ExprKind.CstringLit
+    let value: i32 = emit_expr(s, d)
+    let float: TypeKind = s.tagged_enum_float_type(type_name, 0)
+    if float != TypeKind.Void
+        return s.emit_float_coerce(value, float_arg_src_type(s, d, float), float)
+    if is_ptr
+        return s.reg_as_ptr(value)
+    if s.reg_is_ptr(value) then s.reg_as_i64(value) else value
 
 # =============================================================================
 # BitOps intrinsics on integer-primitive receivers

@@ -627,13 +627,14 @@ class MoveWalk:
             self._check_mut_use(self._loan_place(expr.expr), expr.expr.span, "borrow")
         borrow_states_before = self._save_borrow_states()
         # `E.V(args)` builds a variant, which owns its payload.
-        is_variant = self.types.variant_value_type(
+        args_move = self.types.variant_value_type(
             expr, lambda n: self.scope.lookup(n) is not None) is not None
+        # `unwrap_or`'s default is the call's value, imported from ritzlib or not.
+        if expr.method == 'unwrap_or' and self._carrier_fields(expr.expr):
+            args_move = True
         self._in_args += 1
         for i, arg in enumerate(expr.args):
-            # `.unwrap_or(d)` hands on `d` or the payload: it takes both.
-            self._check_expr(arg, is_move_context=(
-                is_variant or unwraps or self._method_arg_moves(expr, i)))
+            self._check_expr(arg, is_move_context=args_move or self._method_arg_moves(expr, i))
             self._check_place_borrow(arg, self._method_param(expr, i))
         self._in_args -= 1
         self._restore_borrow_states(borrow_states_before)
@@ -664,23 +665,28 @@ class MoveWalk:
         """
         if call.method not in ('unwrap', 'unwrap_or'):
             return False
-        if self._receiver_is_borrowed(call.expr):
-            if call.method == 'unwrap_or':
-                return False
+        # `unwrap_or` takes its carrier whole: an error it doesn't give back
+        # is dropped.
+        fields = self._carrier_fields(call.expr)
+        taken = fields[:1] if call.method == 'unwrap' else fields
+        moves = any(self.types.is_move_only(f) for f in taken)
+        if (moves or call.method == 'unwrap') and self._receiver_is_borrowed(call.expr):
             # The payload has an owner elsewhere: taking it out would leave
             # two, so this is the usual "cannot move out of a reference".
             self._reject_move_out(call.expr.span)
             return False
-        ty = self.types.resolve(self._receiver_type(call.expr) or self._place_type(call.expr))
+        return moves
+
+    def _carrier_fields(self, receiver: rast.Expr) -> List[rast.Type]:
+        """The payload types of the Option or Result `receiver` is or refers
+        to, the `Some` / `Ok` one first; empty for any other type."""
+        ty = self.types.resolve(self._receiver_type(receiver) or self._place_type(receiver))
         while isinstance(ty, (rast.PtrType, rast.RefType)):
             ty = self.types.resolve(ty.inner)
         if not isinstance(ty, rast.NamedType):
-            return False
-        base = ty.name.split('$', 1)[0]
-        if base not in ('Option', 'Result'):
-            return False
-        fields = self._variant_fields(ty, 'Some' if base == 'Option' else 'Ok')
-        return bool(fields) and self.types.is_move_only(fields[0])
+            return []
+        variants = {'Option': ('Some',), 'Result': ('Ok', 'Err')}.get(ty.name.split('$', 1)[0], ())
+        return [f for v in variants for f in self._variant_fields(ty, v) or []]
 
     def _expr_grouped(self, expr: rast.Grouped, is_move_context: bool) -> None:
         self._check_expr(expr.expr, is_move_context=is_move_context)
