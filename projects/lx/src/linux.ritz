@@ -37,7 +37,8 @@ import ritzlib.strview { StrView }
 import oci.publish { PortPublish }
 
 import lib.args { Accounts, Bind, GuestSetup, GuestUser }
-import lib.guestpath { Binds, PathBuf, guest_absolute, host_path }
+import lib.guestpath { Binds }
+import lib.guestprog { CommandSpace, GuestProgram }
 import lib.linuxcmd {
     AlpineHome, Invocation, LinuxError, LinuxRun, EXIT_NOT_STARTED, LINUX_PATH, LXK_PATH,
     MEMORY_VAR, MINIROOTFS, ROOT_MARK, SHELL, alpine_home, guest_memory_of,
@@ -129,9 +130,12 @@ fn run_island(run: @LinuxRun, login: @AlpineHome) -> Result<i32, LinuxError>
         Ok(path) => path
         Err(_) => string_new()
     let start_in: StrView = login.guest_cwd(host_cwd.as_view())
-    let exe: PathBuf = match invocation
-        Invocation.Shell => command_path(login, SHELL, start_in)?
-        Invocation.Run(_) => command_path(login, words[0], start_in)?
+    let name: StrView = match invocation
+        Invocation.Shell => SHELL
+        Invocation.Run(typed) => typed[0]
+    let home: Binds = login.bind_table()
+    let space = CommandSpace { root: root, binds: @home, path: GUEST_PATH, cwd: start_in }
+    let program: GuestProgram = space.load(name, words)?
     let env: GuestEnv = guest_env(login.home.as_view())
     var env_views: [5]StrView = env.views()
     let memory: u64 = guest_memory_of(env_get(MEMORY_VAR))?
@@ -145,15 +149,10 @@ fn run_island(run: @LinuxRun, login: @AlpineHome) -> Result<i32, LinuxError>
     let lxk: String = match read_file(LXK_PATH)
         Ok(text) => text
         Err(_) => return Err(LinuxError.NoLx(LXK_PATH))
-    let elf_path: PathBuf = match on_host(login, exe.view())
-        Some(hp) => hp
-        None => return Err(LinuxError.NotFound(words[0]))
-    let elf: String = match read_file(elf_path.view())
-        Ok(text) => text
-        Err(_) => return Err(LinuxError.NotFound(words[0]))
     setup.nic = lx0_nic(run.port_file)?
     let etc = alpine_etc(login, lease_dns_server())
-    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup, @etc)
+    let argv: Vec<StrView> = program.words()
+    run_in_terminal(lxk.as_view(), program.elf.as_view(), @argv, program.exe.view(), @setup, @etc)
 
 # The guest's `eth0`: this process's own port on the lx0 bridge. None when
 # netd gives guests no uplink (uplink_nic waits for a lease while a DHCP
@@ -199,40 +198,3 @@ fn ensure_root(root: StrView) -> Result<(), LinuxError>
     match write_file(mark.as_view(), "")
         Ok(_) => Ok(())
         Err(e) => Err(LinuxError.MakeRoot(root, e))
-
-# Where the guest path lives on the host, for a guest of `login`; None when
-# that path is too long.
-fn on_host(login: @AlpineHome, guest: StrView) -> Option<PathBuf>
-    let home: Binds = login.bind_table()
-    match host_path(login.root.as_view(), @home, guest)
-        Ok(hp) => Some(hp)
-        Err(_) => None
-
-# True when the guest path names a file in the root.
-fn in_root(login: @AlpineHome, guest: StrView) -> bool
-    match on_host(login, guest)
-        Some(hp) => is_file(hp.view())
-        None => false
-
-# The guest path of `name`: itself (made absolute against `start_in`) when
-# it has a slash, else the first PATH directory holding a file of that name.
-fn command_path(
-    login: @AlpineHome, name: StrView, start_in: StrView
-) -> Result<PathBuf, LinuxError>
-    if name.find_byte('/') < name.len
-        let path: PathBuf = match guest_absolute(start_in, name)
-            Ok(p) => p
-            Err(_) => return Err(LinuxError.NotFound(name))
-        if not in_root(login, path.view())
-            return Err(LinuxError.NotFound(name))
-        return Ok(path)
-    var dirs: StrView = GUEST_PATH
-    while dirs.len > 0
-        let colon: i64 = dirs.find_byte(':')
-        let joined: PathBuf = match guest_absolute(dirs.take(colon), name)
-            Ok(p) => p
-            Err(_) => return Err(LinuxError.NotFound(name))
-        if in_root(login, joined.view())
-            return Ok(joined)
-        dirs = dirs.skip(colon + 1)
-    Err(LinuxError.NotFound(name))

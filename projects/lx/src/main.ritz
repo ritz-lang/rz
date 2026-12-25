@@ -16,12 +16,13 @@ import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from }
 
 import lib.args { ARGV_CAP, Accounts, Bind, GuestSetup, GuestUser }
-import lib.guestpath { Binds, PathBuf, guest_absolute }
+import lib.guestpath { PathBuf }
+import lib.guestprog { CommandSpace, GuestProgram }
 import lib.engine { lx_daemon }
 import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run, lx_start }
 import lib.etcnet { HostEntry, IslandNames }
 import lib.ident { AccountFiles }
-import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in, script_argv }
+import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in }
 import lib.launch {
     GuestEnv, IslandEtc, Launch, account_files, alpine_etc, bridge_nic, guest_env, join_port,
     plan_launch, require_vm, run_in_terminal,
@@ -31,8 +32,6 @@ import lib.linuxcmd {
 }
 import lib.memplan { GUEST_BYTES_DEFAULT }
 
-import lib.rootpath { Resolved, RootPathError, resolve_file }
-import lib.shebang { parse_shebang }
 import lib.netlink { lease_dns_server, uplink_nic }
 import lib.vmrun { GuestReport, run }
 
@@ -136,7 +135,7 @@ fn run_file(args: Span<StrView>) -> i32
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
             match e
-                NotFound(_) => EXIT_NOT_FOUND
+                NotFound | NoInterp => EXIT_NOT_FOUND
                 _ => EXIT_NOT_STARTED
 
 # The login's Alpine root once `linux` has made it, else None. A HOME that
@@ -211,12 +210,10 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
         Some(dir) => dir
         None => PathBuf.slash()
     let path: StrView = path_in(@env)
-    let program: Resolved = find_program(root, @run.binds, path, start_in.view(), run.words[0])?
-    # The path has no link left in it, and nothing else writes the root
-    # before this guest starts: `lx run` gives each container its own.
-    let first: String = match read_file(program.host.view())
-        Ok(text) => text
-        Err(e) => return Err(LinuxError.Unreadable(run.words[0], e))
+    let space = CommandSpace { root: root, binds: @run.binds, path: path, cwd: start_in.view() }
+    # Nothing else writes the root before this guest starts: `lx run` gives
+    # each container its own.
+    let program: GuestProgram = space.load(run.words[0], words)?
     let bind_views: Vec<Bind> = run.bind_views()
     let setup = GuestSetup {
         cpus: run.cpus, root: root, cwd: start_in.view(), env: span_from_vec<StrView>(@env_views),
@@ -224,20 +221,8 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
         nic: uplink_nic(),
         accounts: Accounts.Image,
     }
-    let lxk_text: StrView = lxk.as_view()
-    match parse_shebang(span_from_strview(first.as_view()))
-        Some(line) =>
-            let cwd: StrView = start_in.view()
-            let interp: Resolved = find_program(root, @run.binds, path, cwd, line.interp)?
-            let elf: String = match read_file(interp.host.view())
-                Ok(text) => text
-                Err(e) => return Err(LinuxError.Unreadable(line.interp, e))
-            let argv: Vec<StrView> = script_argv(@line, program.guest.view(), words)
-            if argv.len() > ARGV_CAP
-                return Err(LinuxError.TooManyArgs(argv.len()))
-            let script_words: Span<StrView> = span_from_vec<StrView>(@argv)
-            start_island(run, lxk_text, elf.as_view(), script_words, interp.guest.view(), setup)
-        None => start_island(run, lxk_text, first.as_view(), words, program.guest.view(), setup)
+    let argv: Vec<StrView> = program.words()
+    start_island(run, lxk.as_view(), program.elf.as_view(), @argv, program.exe.view(), setup)
 
 # Start the island's guest: on its own lx0 port when the words ask for one.
 fn start_island(
@@ -264,34 +249,6 @@ fn run_as_port(
     }
     let etc = IslandEtc.Container(names)
     run_in_terminal(lxk, elf, words, exe, @setup, @etc)
-
-# The island's file `name` runs: with a slash, that path from `cwd`;
-# without, the first of `path`'s directories holding it, as a shell finds
-# a command. Links are the root's.
-fn find_program(
-    root: StrView, binds: @Binds, path: StrView, cwd: StrView, name: StrView
-) -> Result<Resolved, LinuxError>
-    if name.find_byte('/') < name.len
-        let exe: PathBuf = match guest_absolute(cwd, name)
-            Ok(p) => p
-            Err(_) => return Err(LinuxError.NotFound(name))
-        return match resolve_file(root, binds, exe.view())
-            Ok(found) => Ok(found)
-            Err(_) => Err(LinuxError.NotFound(name))
-    var dirs: StrView = path
-    while dirs.len > 0
-        let colon: i64 = dirs.find_byte(':')
-        let dir: StrView = dirs.take(colon)
-        dirs = dirs.skip(colon + 1)
-        if not dir.starts_with("/")
-            continue
-        let exe: PathBuf = match guest_absolute(dir, name)
-            Ok(p) => p
-            Err(_) => continue
-        match resolve_file(root, binds, exe.view())
-            Ok(found) => return Ok(found)
-            Err(_) => pass
-    Err(LinuxError.NotFound(name))
 
 # lx's container commands, by the first word.
 fn subcommand(args: Span<StrView>) -> Option<i32>

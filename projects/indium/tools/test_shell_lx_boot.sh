@@ -19,7 +19,8 @@
 #                   home and not /home. `linux` makes the Alpine
 #                   root in that home and opens ash; `linux apk add` installs
 #                   a package from tools/alpine_mirror.py into it, and the
-#                   package runs. With HOME elsewhere `linux` refuses.
+#                   package runs, by its name and by a link's. With HOME
+#                   elsewhere `linux` refuses.
 #                   Then guest, which has no grant, logs in:
 #                   `linux` and `lx` refuse, naming what the login lacks,
 #                   and make no root.
@@ -311,6 +312,11 @@ class LinuxLogin(login.Session):
                       and not any("ERROR" in line for line in ls), "installs the package")
         self.run_line(f"linux {package} /etc/apk",
                       lambda ls: any("directories" in line for line in ls), "the package runs")
+        self.run_line(f"linux sh -c 'cd /usr/bin; ln -s {package} beside; ln -s /usr/bin/beside linked'",
+                      lambda ls: ls == [], "links to it")
+        self.run_line("linux linked /etc/apk",
+                      lambda ls: any("directories" in line for line in ls),
+                      "a command that is an absolute link to a relative one runs")
         self.run_line(f"ls {ROOT}/usr/bin/{package}",
                       lambda ls: ls == [f"{ROOT}/usr/bin/{package}"], "it is in the login's home")
 

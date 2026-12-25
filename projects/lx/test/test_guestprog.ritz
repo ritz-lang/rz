@@ -1,0 +1,170 @@
+# The program a command word starts: links followed in the root, scripts
+# started by their interpreter.
+
+import ritzlib.fs { remove_dir_all }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.args { ARGV_CAP }
+import lib.guestpath { Binds }
+import lib.guestprog { CommandSpace, GuestProgram }
+import lib.linuxcmd { LinuxError, GUEST_PATH }
+import test.support.scratch_root { put_dir, put_file, put_link }
+
+# A root with python as Alpine's package lays it out, and each kind of link.
+[[test_helper]]
+fn make_root() -> String
+    let root: String = sandbox_path("lx", "guestprog")
+    let r: StrView = root.as_view()
+    for dir in ["bin", "usr/bin", "opt"]
+        put_dir(r, dir)
+    put_file(r, "bin/busybox", "busybox elf")
+    put_file(r, "usr/bin/python3.14", "python elf")
+    put_file(r, "usr/bin/pydoc3.14", "#!/usr/bin/python3 -I\n")
+    put_file(r, "usr/bin/orphan", "#!/usr/bin/perl\n")
+    put_link(r, "usr/bin/python3", "python3.14")
+    put_link(r, "usr/bin/python", "python3")
+    put_link(r, "usr/bin/vi", "/bin/busybox")
+    put_link(r, "usr/bin/ed", "../../bin/busybox")
+    put_link(r, "usr/bin/climber", "../../../../../../bin/busybox")
+    put_link(r, "usr/bin/escape", "../../../../../../etc/hostname")
+    put_link(r, "usr/bin/hostfile", "/etc/hostname")
+    put_link(r, "usr/bin/dangling", "nothing")
+    put_link(r, "usr/bin/loop", "loop")
+    put_link(r, "usr/bin/pydoc3", "pydoc3.14")
+    put_link(r, "opt/tool", "/usr/bin/python")
+    root
+
+fn load_in(root: @String, name: StrView, argv: [StrView]) -> Result<GuestProgram, LinuxError>
+    let binds = Binds {}
+    let space = CommandSpace { root: root.as_view(), binds: @binds, path: GUEST_PATH, cwd: "/opt" }
+    space.load(name, argv)
+
+# How `name` starts: `<exe> [<elf>] <argv>`, or how it is refused.
+fn started(root: @String, name: StrView) -> String
+    let argv: [StrView] = [name, "-V"]
+    match load_in(root, name, argv)
+        Ok(program) =>
+            var out: String = string_new()
+            format_into(@&out, "{program.exe.view()} [{program.elf.as_view()}]")
+            let words: Vec<StrView> = program.words()
+            for word in words
+                out.push(' ')
+                out.push_str(word)
+            out
+        Err(e) => e.describe()
+
+# Whether `said`, from started, is that there is no command `name`.
+fn is_missing(said: @String, name: StrView) -> bool
+    let expect: String = LinuxError.NotFound(name).describe()
+    said.eq(expect.as_view())
+
+[[test]]
+fn test_load_follows_a_relative_link() -> i32
+    let root: String = make_root()
+    let sibling: String = started(@root, "python3")
+    let up: String = started(@root, "ed")
+    remove_dir_all(root.as_view())
+    assert sibling.eq("/usr/bin/python3.14 [python elf] python3 -V"), "a link beside its target"
+    assert up.eq("/bin/busybox [busybox elf] ed -V"), "a link through `..`"
+    0
+
+[[test]]
+fn test_load_follows_an_absolute_link_in_the_root() -> i32
+    let root: String = make_root()
+    let got: String = started(@root, "vi")
+    remove_dir_all(root.as_view())
+    assert got.eq("/bin/busybox [busybox elf] vi -V"), "the root's busybox, called vi"
+    0
+
+[[test]]
+fn test_load_follows_a_chain_of_links() -> i32
+    let root: String = make_root()
+    let relative: String = started(@root, "python")
+    let mixed: String = started(@root, "/opt/tool")
+    remove_dir_all(root.as_view())
+    assert relative.eq("/usr/bin/python3.14 [python elf] python -V"), "two relative links"
+    assert mixed.eq("/usr/bin/python3.14 [python elf] /opt/tool -V"), "an absolute link, then two"
+    0
+
+[[test]]
+fn test_load_takes_a_linked_command_by_its_path() -> i32
+    let root: String = make_root()
+    let absolute: String = started(@root, "/usr/bin/python3")
+    let relative: String = started(@root, "./tool")
+    remove_dir_all(root.as_view())
+    assert absolute.eq("/usr/bin/python3.14 [python elf] /usr/bin/python3 -V"), "an absolute path"
+    assert relative.eq("/usr/bin/python3.14 [python elf] ./tool -V"), "a path from the cwd"
+    0
+
+[[test]]
+fn test_load_never_follows_a_link_out_of_the_root() -> i32
+    let root: String = make_root()
+    let climber: String = started(@root, "climber")
+    let escape: String = started(@root, "escape")
+    let hostfile: String = started(@root, "hostfile")
+    remove_dir_all(root.as_view())
+    assert climber.eq("/bin/busybox [busybox elf] climber -V"), "`..` stops at the root"
+    assert is_missing(@escape, "escape"), "the host's file is not the root's"
+    assert is_missing(@hostfile, "hostfile"), "nor by an absolute link"
+    0
+
+[[test]]
+fn test_load_does_not_find_a_link_to_nothing() -> i32
+    let root: String = make_root()
+    let dangling: String = started(@root, "dangling")
+    let looped: String = started(@root, "loop")
+    let missing: String = started(@root, "missing")
+    remove_dir_all(root.as_view())
+    assert is_missing(@dangling, "dangling"), "a dangling link"
+    assert is_missing(@looped, "loop"), "a link to itself"
+    assert is_missing(@missing, "missing"), "no file at all"
+    0
+
+[[test]]
+fn test_load_starts_a_linked_script_by_its_linked_interpreter() -> i32
+    let root: String = make_root()
+    let got: String = started(@root, "pydoc3")
+    remove_dir_all(root.as_view())
+    let expect: StrView = "/usr/bin/python3.14 [python elf] /usr/bin/python3 -I /usr/bin/pydoc3 -V"
+    assert got.eq(expect), "the interpreter, its argument, the script as it was found"
+    0
+
+[[test]]
+fn test_load_names_a_script_and_its_missing_interpreter() -> i32
+    let root: String = make_root()
+    let argv: [StrView] = ["orphan"]
+    let refused: Result<GuestProgram, LinuxError> = load_in(@root, "orphan", argv)
+    remove_dir_all(root.as_view())
+    match refused
+        Ok(_) =>
+            assert false, "there is no perl"
+        Err(e) =>
+            let expect: StrView = "orphan: its interpreter /usr/bin/perl is not in the root"
+            assert e.describe().eq(expect), "what"
+            assert e.fix().starts_with("fix: install "), "a fix line"
+    0
+
+# An interpreter's words count too.
+[[test]]
+fn test_load_refuses_a_script_whose_words_pass_the_limit() -> i32
+    let root: String = make_root()
+    let argv: [ARGV_CAP]StrView = ["word"; ARGV_CAP]
+    let plain: Result<GuestProgram, LinuxError> = load_in(@root, "python3", @argv)
+    let script: Result<GuestProgram, LinuxError> = load_in(@root, "pydoc3", @argv)
+    remove_dir_all(root.as_view())
+    assert plain.is_ok(), "a full argument list fits an ELF"
+    match script
+        Ok(_) =>
+            assert false, "two words more do not"
+        Err(e) =>
+            match e
+                TooManyArgs(n) =>
+                    assert n == ARGV_CAP + 2, "the count"
+                _ =>
+                    assert false, "the reason is the count"
+    0
