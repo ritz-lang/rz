@@ -9,7 +9,9 @@ This is the design for stage S0 of the service-update epic (AGAST #6009),
 from `USERS.md` part 2b, "Updating services while running". Section 1
 records what main does today. Sections 2-12 give the design. Section 13
 lists the decisions, each decided on its card. Section 14 maps the work
-onto the S1-S4 cards.
+onto the S1-S4 cards. Sections 15-25 are the orchestration model (milestone
+O, #7105): service states, dependencies, start on demand, schedules, logs,
+the admin protocol, user services and root-critical ones.
 
 Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 `prism/docs/ELEVATION.md` (the trusted prompt, `sudo`, P1-P5),
@@ -123,10 +125,10 @@ init keeps only what can't move:
 - svcd's restart: when svcd exits, init starts it again with the same
   seeds, after the same backoff as any service (§5.3).
 
-svcd starts the services. The mode-specific programs stay init's: rzsh in
-`mode=shell`, the test suite, `run=`. In the Prism modes, init starts svcd
-and svcd starts prismd and the greeter path; the v1 fallback stays in init
-until the split session replaces it.
+svcd starts the services, and there is one svcd (§17.4). The mode-specific
+programs stay init's: rzsh in `mode=shell`, the test suite, `run=`. In the
+Prism modes, init starts svcd and svcd starts prismd and the greeter path;
+the v1 fallback stays in init until the split session replaces it.
 
 ### 3.2 svcd crashing does not stop services
 
@@ -165,13 +167,14 @@ svcd. The new svcd **adopts** them:
 the system dataset** (S-D4, #6027). A manifest arrives in the same signed package as
 its binary, so a swap changes both together and an attacker who can't
 sign can't change either. TOML because the tree already parses it
-(`/etc/resolve.toml`, `dns` loader).
+(`/etc/resolve.toml`, `dns` loader). Section 24 lists the keys the
+orchestration model adds.
 
 ```toml
 name = "authd"
 exec = "/bin/authd"
 args = []
-after = []                   # names that must be ready first
+after = []                   # names that must be ready first (§16)
 restart = "on-failure"       # on-failure | always | never
 swap = "overlap"             # overlap | stop-start | reboot (§8)
 health_ms = 5000             # how long it has to become ready
@@ -228,7 +231,7 @@ The rules:
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| sshd | NAMESPACE `/` (read, write, create, list, execute, derive); `spawns = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed) |
+| sshd | NAMESPACE `/` (read, write, create, list, execute, derive); `spawns = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed) |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may
@@ -278,7 +281,7 @@ svcd and each service share one channel. The messages:
 | From | Message | Meaning |
 |---|---|---|
 | service | `Ready` | started, and holding its names (as standby during a swap) |
-| svcd | `Ping(n)` / service `Pong(n)` | alive and its loop turning |
+| svcd | `Ping(n)` / service `Pong(n, clients)` | alive and its loop turning, with this many clients (§18.4) |
 | svcd | `Activate` | the name is yours: you may write state now |
 | svcd | `Drain` | stop taking new work, finish what is in flight, then `Drained` |
 | service | `Drained` | nothing in flight, nothing more will be written; kill me |
@@ -286,13 +289,21 @@ svcd and each service share one channel. The messages:
 A service that serves a name says `Ready` after `ServiceServe` succeeds;
 one that serves none says it when its loop starts.
 
+The channel is the control page netd has today (`svc_control.ritz`,
+`control = true`), which carries a live swap's `Freeze`, `Adopt` and `Thaw`.
+`Ready` is the service's first DATA post on it with nothing asked, as a
+swap's successor already does. `Ping`, `Activate` and `Drain` are three more
+ops on it; the answer to `Ping` is `Pong`, and to `Drain`, `Drained`. The page
+holds one request at a time, so svcd sends no `Ping` while another op is
+unanswered. A service without a control page is not pinged or drained; §15.3
+says when it is ready.
+
 ### 5.2 Start-up
 
-svcd reads every manifest, orders them by `after` and starts them in that
-order. A service is started when its `after` list is ready. A cycle or a
-missing name is reported and those services are not started; the others
-are. A service not `Ready` within `health_ms` is killed and counts as a
-crash.
+svcd reads every manifest and starts the boot set (§17), each service once
+its dependencies are settled (§16). A cycle or a missing name is reported and
+those services are not started; the others are. A service not `Ready` within
+`health_ms` is killed and counts as a crash.
 
 ### 5.3 Restart on crash
 
@@ -306,7 +317,8 @@ A crash is: the job's first process exits non-zero or faults; three
 
 The budget is five restarts in ten minutes. Past it the service is
 `failed`: its name stays unregistered, so clients get `NoDev` instead of
-hanging; svcd logs it and leaves it until `svc restart <name>` or a reboot.
+hanging; svcd logs it and leaves it until `svc start` or `svc restart
+<name>`, or a reboot. (A root-critical service is never given up on, §23.1.)
 A clean exit (status 0) restarts only under `restart = "always"`.
 
 A service's clients are not restarted with it. They reconnect (§7.2).
@@ -637,6 +649,11 @@ was considered and not adopted.
 | A bad build that passes its health check | The watch window rolls back; a package is all or nothing; S0 stays bootable | A bug that shows after 30 s: manual rollback |
 | prismd restarted to bypass a lock | A restarted prismd locks every session | — |
 | Two builds writing one state | A standby doesn't write; the old one stops at `Drain` | A service that breaks the contract, which its tests must cover |
+| A user service that asks for more than its user holds | Checked against the account at `enable` and every start (§22.3) | A bug in that check: svcd holds the whole tree |
+| A user's manifest or binary that links outside the home | svcd opens both through `ritzlib.confined` and starts its own copy (§22.3) | — |
+| One user acting on another's services | The account comes from the sender's job, never from the request (§22.2) | A wrong announcement by authd or sshd, which hold `sessions` |
+| A connect flood that starts services | CONNECT is checked before anything starts; the crash budget; one start per hold (§18) | A client with CONNECT can keep an on-demand service running |
+| A service that floods its log | Bounds in RAM and on disk; lost lines are counted (§20) | — |
 
 Out of scope: an attacker with the kernel, init or svcd; physical access.
 
@@ -722,3 +739,832 @@ which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
 and `svcd.admin` (S4), any process may ask: the signature, not the asker,
 decides what runs, and the cert sequence ratchet waits for S2's installed
 state.
+
+## 15. Orchestration: the service states
+
+Sections 15-25 are the design for milestone O (#7105): what makes svcd a
+complete service manager. They extend sections 3-6 and replace nothing in
+the swap (§7-9). Section 25 lists the decisions and which card builds what.
+None of it is built yet unless a section says so.
+
+### 15.1 The states
+
+A service is in one state. svcd holds it, writes it to `/run/svcd/state`
+before acting on it (§3.2), and `svc status` prints it.
+
+| State | Meaning | Job | Its names (§18.1) |
+|---|---|---|---|
+| `inactive` | not running, and nothing will start it but a request, a dependant or its timer | none | closed: `NoDev` |
+| `listening` | on demand, not running; a connect starts it | none | held: a connect waits |
+| `waiting` | wants to start; a dependency is not ready, or a backoff runs. Carries which, and until when | none | held |
+| `starting` | its program runs and is not ready yet | live | held |
+| `ready` | does its work (§15.3) | live | open: a connect reaches it |
+| `stopping` | asked to drain, or being ended. Carries why: a request, a dependency's stop, idle, a swap, shutdown | live | held if it comes back by itself, else closed |
+| `failed` | svcd gave up. Carries why | none | closed |
+
+A swap is not a state: the service stays `ready` while its successor starts
+beside it (§7.1). A `stop-start` swap goes through `stopping` and `starting`.
+
+### 15.2 The transitions
+
+Any pair not listed is a bug in svcd, not a case to handle.
+
+| From | To | Caused by |
+|---|---|---|
+| `inactive` | `waiting` | it is in the boot set (§17), `svc start`, a dependant's start (§16.2), or its timer (§19) |
+| `inactive` | `listening` | it is in the boot set and `start = "demand"` |
+| `inactive` | `failed` | svcd: its manifest is in a cycle or names a missing service (§16.2) |
+| `listening` | `waiting` | the first connect to one of its names (§18.2), or `svc start` |
+| `listening` | `inactive` | `svc stop`, or `svc disable --now` |
+| `waiting` | `starting` | svcd: every dependency is settled (§16.1) and the backoff is over |
+| `waiting` | `failed` | svcd: a required service failed, or can't be started |
+| `waiting` | `inactive` | `svc stop`, the stop of a service it requires, or shutdown |
+| `starting` | `ready` | the service (§15.3) |
+| `starting` | `inactive` | a one-shot (§19.1) exits 0; it never enters `ready` |
+| `starting` | `waiting` | a crash (§5.3) inside the budget: an exit, a fault, or `health_ms` passed |
+| `starting` | `failed` | a crash past the budget; a crash under `restart = "never"`; a refusal (svcd holds no such capability) |
+| `starting`, `ready` | `stopping` | `svc stop` or `svc restart`; the stop of a service it requires; shutdown |
+| `ready` | `stopping` | svcd: idle for `idle_ms` (§18.4) |
+| `ready` | `waiting` | a crash inside the budget; a clean exit under `restart = "always"` |
+| `ready` | `inactive` | a clean exit otherwise |
+| `ready` | `failed` | a crash past the budget, or under `restart = "never"` |
+| `stopping` | `inactive` | its job ended after a stop |
+| `stopping` | `listening` | its job ended after an idle stop |
+| `stopping` | `waiting` | its job ended after a restart, or a connect came during an idle stop |
+| `failed` | `waiting` | `svc start` or `svc restart`, which also clears the crash count; a dependant's start does not. A failed one-shot also at its timer's next run (§19.1) |
+| `failed` | `inactive` | `svc stop`, which clears it |
+
+The machine is a pure module, `svc_state.ritz`: a state and an event in, a
+state and a list of actions out, on a clock the caller reads, as
+`svc_restart.ritz` is. Every row above is one host test.
+
+### 15.3 What `ready` means
+
+| The service | Is ready when | Can be pinged, drained, stopped when idle |
+|---|---|---|
+| has `control = true` | it says `Ready` on its control page (§5.1) | yes |
+| has `serves` and no control page | the kernel has seated it on every name in `serves`; svcd holds the names and is told of each seat (§18.1) | no |
+| has neither | its program started | no |
+
+So a program that knows nothing of svcd still runs as a service, and one
+that serves a name can still be depended on. `health_ms` bounds the first
+two rows. A service that can't be drained is ended at once on a stop.
+
+### 15.4 Limits
+
+What the kernel has room for bounds how many services run at once
+(`MAX_JOBS` 64, `MAX_PROCS` 128, `PIPE_MAX` 64, 64 service names per boot).
+Each running service costs a job, a pipe and two processes (its own and its
+log collector, §20.2). A start the kernel refuses for room is a crash like
+any other, and `svc status` names the resource. O7 checks the shipped set
+against these and raises what it needs. Two more bind user services (§22): 16
+home-key leases at once (`HOME_LEASES_MAX`), of which each logged-in account
+takes one more for its services job, and 64 distinct narrowed paths
+(`NS_ROOTS_MAX`).
+
+## 16. Dependencies
+
+### 16.1 The three kinds
+
+**Decided (D1).** Each is a list of service names in the manifest.
+
+| Key | Starts the other too | Waits for it | If it can't start | When it is stopped by request |
+|---|---|---|---|---|
+| `after` | no | yes, if it is starting anyway | carry on | nothing |
+| `wants` | yes | yes | carry on, logged | nothing |
+| `requires` | yes | yes | this service is `failed`, naming it | this service stops first |
+
+`requires` and `wants` imply the order: a service that starts another also
+waits for it. A manifest never repeats a name in `after`.
+
+A dependency is **settled**, and stops holding a start back, when it is:
+
+- `ready` or `listening` (a connect will start it);
+- a one-shot job that has exited 0 this boot;
+- for `after` and `wants` only: `failed`, or `inactive` with nothing about
+  to start it.
+
+### 16.2 Starting
+
+A start of S, whoever asks, takes everything S `requires` and `wants`,
+and what those do, and moves each that is `inactive` to `waiting`. Each
+then starts as its own dependencies settle, so independent services start
+together. svcd starts nothing one at a time.
+
+Checked when the manifests are read, and again at each start:
+
+- **A cycle** through any of the three keys: the services in it are `failed`
+  and the log names the cycle in order. The rest start.
+- **A missing name** in `after` or `requires`: that service is `failed`,
+  naming it. In `wants`: logged and ignored.
+- **A name that exists and is disabled** is not missing. `requires` and
+  `wants` start it for this boot; `after` ignores it.
+
+### 16.3 Stopping
+
+Stop order is the reverse of start order. `svc stop S` first stops every
+running service that requires S, and what requires those, dependants before
+their dependencies; the reply lists them. Services that only want S, or come
+after it, keep running. What S had started for itself keeps running too.
+
+Stopping one service: names closed, `Drain`, then `Drained` or `drain_ms`,
+then the job is ended. The restart policy never acts on a stop.
+
+**Decided (D2): a crash does not cascade.** When a required service crashes
+and restarts, its dependants keep running and reconnect by name (§7.2):
+their connects wait, because the name is held through the backoff and the
+start. `svc restart` and `svc swap` are the same to a dependant.
+
+A required service that is `failed` for good leaves its dependants running
+too. Their connects get `NoDev`, and their `svc status` says
+`requires netd: failed`. Only a request to stop cascades. (O-D1, #7120, is
+open; this is the recommendation.)
+
+**Shutdown.** init asks svcd over its channel (§3.1) to stop everything, on
+an orderly `poweroff` or `reboot`. svcd stops every service in reverse order,
+at most 10 s in all, flushes the logs (§20.3) and answers. A process that
+holds POWER and calls the kernel directly skips this, as a power cut does.
+
+## 17. Enabled and started
+
+### 17.1 Two different things
+
+**Started** is now: a state (§15), lost at reboot. **Enabled** is at boot: a
+record, which starts and stops nothing by itself. `svc enable --now` and
+`svc disable --now` do both.
+
+The **boot set** is every service that is enabled and whose `modes` include
+the boot's mode. svcd starts it, and what it requires and wants.
+
+### 17.2 Where it is recorded
+
+The manifest's `enabled` key is the image's default (true when absent).
+`/etc` is read-only and an override replaces a whole file
+(PERSISTENT_TREE.md §9), so overriding the manifest just to turn a service
+off would freeze an old copy of it across updates. The record is a file of
+its own beside the manifest, read through the same layers:
+
+```toml
+# /var/etc/services/sshd.state
+enabled = true
+```
+
+| Command | Writes |
+|---|---|
+| `svc enable NAME`, `svc disable NAME` | `/var/etc/services/<name>.state`, and removes the `/run/etc` one |
+| the same with `--until-reboot` | `/run/etc/services/<name>.state` |
+
+The first layer that has the file wins, then the manifest's key. The file
+has the one key. One that does not parse is an error svcd logs and shows in
+`svc status`, and the service counts as disabled.
+
+With no writable pool, `/var` is RAM: the record is made, and the reply says
+it lasts until reboot. For a service in `/etc/services` whose manifest is
+replaced in `/var/etc/services`, the override is used whole, and
+`svc status` says which layer the manifest came from.
+
+svcd reads a manifest again at each start of its service, so a changed file
+takes effect at the next start. `svc status` says when the running service
+was started from an older one.
+
+### 17.3 Boot modes
+
+init passes svcd its mode as `--mode shell|login|prism|services`
+(`prism-session`, `prism-v2` and `unlock` are `prism`). `modes` lists the
+modes that start the service; absent, all four. Boots that power off after a
+program (`mode=test`, `mode=prismd`, `run=`, `client=`) start no svcd.
+
+### 17.4 One svcd
+
+**Decided (D7).** One svcd supervises every service. Today `sshd=on` makes
+init start a second one on `/etc/sshd`; that goes:
+
+- sshd's manifest moves to `/etc/services/sshd.toml` with `enabled = false`.
+- `sshd=on` and `sshd=off` make init write `/run/etc/services/sshd.state`
+  before it starts svcd. The boot word therefore wins for one boot, and
+  `svc enable sshd` is the lasting form.
+- svcd keeps its directory argument for tests, which replaces
+  `/etc/services`. The name `svcd.admin<dir>` (#7021) goes with the second
+  svcd: there is one `svcd.admin`.
+
+`mode=login` starts svcd too, and `authd`, `prismd` and `resolvd` become
+manifests as §4.2 has them, so init no longer starts any service but svcd.
+
+**Decided (D8).** The names stay `svcd` and `svc`.
+
+## 18. Start on first connect
+
+### 18.1 Held names
+
+The registry (§6, #7021) answers `NoDev` for a name nobody serves. Two more
+calls let svcd make a connect wait instead:
+
+| Call | Needs | Does |
+|---|---|---|
+| `ServiceHold(name, limit_ms)` | HANDOVER | holds `name`: every connect to it parks, whether or not a server is seated, for at most `limit_ms` from that connect |
+| `ServiceRelease(name, open)` | HANDOVER | ends the hold. `open`: the parked callers, in order, and every later one get the active server. Not `open`: they get `NoDev` |
+
+The kernel posts two records on the holder's inbox, each carrying the
+service's id: `EVENT_WANTED` at the first connect after a hold, once per
+hold, and `EVENT_SERVED` when a server takes a seat on a held name. If the
+inbox is full, that connect returns `Again` and the client tries again. Every
+name is released when its holder exits: to its server if one is seated,
+else `NoDev`. A dead svcd never leaves a client parked.
+
+svcd holds every name in a manifest's `serves` while the service's state
+says so (§15.1), not only for services on demand. So **decided (D3)**: a
+connect to a service that is starting, restarting or being started on demand
+waits for it, and there is one mechanism for all three.
+
+`ServiceConnect` gains a patience in ms, and the caller parks for the lesser
+of that and the hold's limit. 0 never parks and gives `Again` on a held name.
+`service_connect_within` passes what is left of its own patience, so §7.2's
+10 s bound still holds. `ResolverAttach` honours a hold on `resolver`; netd's
+slot does not until it becomes the name `net`.
+
+### 18.2 The sequence
+
+A service with `start = "demand"` must have `serves`. At boot svcd holds its
+names and it is `listening`. Then:
+
+1. A client calls `ServiceConnect`. The kernel checks its capability first,
+   so a caller without CONNECT gets `Perm` and starts nothing.
+2. The caller parks. `EVENT_WANTED` wakes svcd, which moves the service to
+   `waiting` and starts it with its dependencies (§16.2).
+3. The service serves its names and becomes `ready`. svcd releases them, and
+   the parked callers get their channels.
+
+### 18.3 The timeout
+
+`health_ms` runs from the service's own start. A caller may also be waiting
+for its dependencies, so `limit_ms` is the largest sum of `health_ms` along
+any chain of dependencies not yet settled, the service included; svcd holds
+the name again with a new limit when a backoff adds to it. A caller gets
+`NoDev`:
+
+- at `limit_ms`, or its own patience;
+- as soon as the service is `failed`. Past the crash budget every connect
+  gets `NoDev` at once until `svc start`.
+
+svcd never connects to a service it supervises, and nothing it needs may
+wait on one: it would park on itself. Clients of svcd ask; svcd answers. Two
+services that connect to each other before they are ready time out at
+`health_ms`; the manifest should say `after`, which reports it as a cycle.
+
+### 18.4 Idle stop
+
+`idle_ms` stops a service on demand once it has had no client for that long.
+0, the default, never does. It needs `control = true`, since only the service
+knows whether it is busy: its answer to `Ping` carries how many client
+channels it has open, or requests in hand (§5.1).
+
+svcd holds the names **before** it sends `Drain`. A client that connects
+during the stop parks, and svcd starts the service again when the old job has
+ended. No connect is lost to the race.
+
+A service reached any other way than by name can't be on demand. sshd is the
+case in point: its clients reach a TCP port, so it runs whenever it is
+enabled.
+
+## 19. Schedules
+
+### 19.1 One-shot jobs
+
+`kind = "oneshot"` is a program that runs and ends. The default, `"service"`,
+is one that keeps running. For a one-shot:
+
+- Exit 0 is success: the state is `inactive`, and `svc status` says when it
+  ran and for how long. Anything else is a failure.
+- `restart` defaults to `"never"`: a failure is `failed` until the next run
+  or `svc start`. `"on-failure"` tries again on §5.3's backoff and budget.
+  `"always"` is refused.
+- `health_ms` is how long it may run; it is ended past that, a failure. 0,
+  the default for a one-shot, is no limit.
+- It may not have `serves`, `start = "demand"` or `idle_ms`.
+- A dependant waits for its exit 0 (§16.1), so a set-up step is a one-shot
+  that others require.
+
+Without a `[timer]`, an enabled one-shot runs once each boot.
+
+### 19.2 The timer
+
+**Decided (D4): a `[timer]` table in the service's own manifest.** The
+service must be a one-shot, and it runs when the timer is due, not at boot.
+Its capabilities, dependencies and log are as any service's.
+
+```toml
+name = "scrub-report"
+exec = "/bin/scrub-report"
+kind = "oneshot"
+
+[timer]
+calendar = "mon-fri 03:00"
+missed = "run"
+```
+
+| Key | Form | Due |
+|---|---|---|
+| `every` | a duration: `"90s"`, `"15m"`, `"6h"`, `"1d"` | that long after the last run started |
+| `calendar` | `"[days] HH:MM"` | at that local time on those days |
+| `after_boot` | a duration | that long after svcd started its boot set |
+| `missed` | `"run"` or `"skip"` | what a run missed while the machine was off does (§19.3) |
+
+One of `every` and `calendar`, or neither with `after_boot`. `after_boot`
+beside `every` sets the first run; without it the first is one interval in.
+`after_boot` beside `calendar` is refused. The shortest `every` is 1 s.
+
+`days` is `daily` (the default), weekdays (`mon`, `mon,thu`, `mon-fri`) or
+days of the month (`1`, `1,15`). `HH` may be `*`, every hour. A day the month
+does not have is skipped. Anything else is a parse error.
+
+- **The clock.** `every` and `after_boot` count on the monotonic clock.
+  `calendar` is local time (`ritzlib.tz`, `/etc/localtime`). A time that a
+  daylight-saving change skips runs at the first minute after the gap; one it
+  repeats runs the first time only.
+- **A clock step.** svcd works out the next run again whenever the wall clock
+  moves against the monotonic one, which it checks at each wake, at least
+  every 60 s. A step forward over one or more due times runs the job once. A
+  step back never repeats a time already run.
+- **No wall clock** (the RTC could not be read): calendar timers wait, and
+  `svc status` says so.
+- **Still running** when the next run is due: that run is skipped and
+  logged. Runs never stack. A failed run does not stop the timer.
+- `svc start NAME` runs the job now and does not move the schedule.
+  `svc disable` stops the timer from the next boot, `--now` at once.
+
+### 19.3 Missed runs
+
+**Decided (D5): a run missed while the machine was off runs once at the next
+boot, however many were missed.** `missed = "skip"` opts out.
+
+svcd records the due time and the start of each run in
+`/var/lib/svcd/timers/<name>`, before the program starts. At boot, a timer
+whose next due time after that record has passed is due now. Missed runs
+start once the boot set has settled, one at a time.
+
+- A run that a power cut ended has started, so it is not missed: a job that
+  crashes the machine must not run at every boot. `svc status` says
+  `interrupted`.
+- An `every` shorter than an hour is not recorded and has no missed runs. It
+  would write the pool all day to save nothing.
+- A timer with no record, such as a new one, has missed nothing.
+- With no writable pool, or before the wall clock is known, nothing is missed.
+
+## 20. Logs
+
+### 20.1 The decision
+
+**Decided (D6): every service's output is kept on disk, rotated and
+bounded.** Every line goes to RAM first and one process moves it to disk.
+That one path covers a running system, early boot, a machine with no pool,
+and the storage service itself, whose log must never wait for storage.
+
+```
+service ─ stdout+stderr ─ pipe ─ svclog (one per service)
+                                    │ segments in /run/svcd/log/<name>/
+                                    ▼
+                                 svcstore (one) ── /var/log/svc/<name>/
+```
+
+### 20.2 The collector
+
+Each service's stdout and stderr share one pipe, read by its own `svclog`
+process. svcd can't read them itself: a pipe holds 4 KiB, svcd waits seconds
+inside a live swap, and a service whose pipe is full stops at its next
+`print`. The collectors run in one job, `system/logs`, so they outlive an
+svcd crash as the services do. A collector ends when the last writer has
+gone, so a dying service's last lines are kept.
+
+A record is one line: the time (UTC, to the ms; `+12.345` since boot while
+the wall clock is unknown), a space, and the text. A line past 4 KiB is
+split. svcd's own `[svcd]` lines are a log of their own, `svcd`.
+
+The collector writes a segment and closes it after 16 KiB or 1 s, since a
+file's bytes are visible at its close. It keeps at most 128 KiB a service in
+RAM: past that it drops the oldest segment and writes `lost N lines` in its
+place. It never waits for the disk.
+
+`services-log=console` makes every collector copy each line to the console
+as well, which the boot tests read. `/run/svcd.log` goes.
+
+### 20.3 On disk
+
+`svcstore` moves closed segments to `/var/log/svc/<name>/`, a state dataset
+(§9.1) under the machine key; until datasets exist it is a directory of the
+pool. It appends every second, syncs every 5 s and at once when a service
+crashes, and removes a segment only once it is synced. A power cut costs at
+most the last 5 s.
+
+`current` rotates to `1`, `2` and `3` at a quarter of the service's
+`log_kib`, 4096 by default (1 MiB a file). The oldest is removed. A line
+`-- boot <id> --` marks where each boot starts.
+
+- **Early boot.** Until the pool is mounted there is no svcstore, and the
+  segments stay in RAM under the same bound. When init says the storage has
+  settled (§23.2), svcd starts svcstore, which moves them in order.
+- **No writable pool** (the laptop stick; `/sys/storage/state` is `none`,
+  `read-only` or `unusable`). No svcstore starts. The newest 128 KiB of each
+  service stay in RAM, `svc logs` works on them, and `svc status` and the
+  first line of `svc logs` say the log is lost at reboot.
+- **A full pool.** svcstore keeps the segments in RAM and tries again each
+  minute; the RAM bound drops the oldest.
+
+svcstore does all of svcd's reads and writes of the pool: logs, `.state`
+files, timer records and overriding manifests. svcd sends it requests and
+never waits for one. svcd must be able to restart the storage service, so it
+can't be stuck in a call to it (§23). Until O6 builds svcstore, O2 and O5
+write through one module, `svc_store.ritz`, that O6 moves behind it.
+
+### 20.4 Reading it
+
+`svc logs NAME` prints the last 100 lines; `-n N` the last N; `-f` follows;
+`--boot` starts at this boot. svcd checks the right (§21), has svcstore read
+the files, adds the segments still in RAM, and sends the lines. `svc` prints
+bytes that would control the terminal as `?`.
+
+At each crash svcd keeps a record: the time, the exit status or fault, how
+long the service had run, and the last 20 lines. `svc status` shows the
+newest; the last five are kept in the log's directory.
+
+## 21. The admin protocol
+
+### 21.1 The exchange
+
+`svcd.admin` (§6.2, #7021): a client connects, sends one request, a TOML
+message with an `action`, and svcd closes the channel after one verdict line
+that starts `passed`, `failed` or `refused`. New here: before the verdict
+svcd may send any number of `MSG_BODY` messages, each whole records or lines.
+`svc`'s exit status is unchanged: 0 passed, 1 failed or refused, 2 usage, 3
+no answer.
+
+A request that waits for a service (a start, a stop) is answered when the
+service gets there. svcd serves other requests meanwhile; a second change to
+the same service waits its turn. At most four clients follow logs at once.
+
+### 21.2 The verbs
+
+| `svc` | Keys beside `service` | Right | Body | `passed` when |
+|---|---|---|---|---|
+| `list` | none (and no `service`) | `view` | one line a service: name, state, enabled, since when | sent |
+| `status` | | `view` | TOML: state and why, enabled and by which layer, job, pid, uptime, restarts, last exit, next run, what it requires, the crash record | sent |
+| `logs` | `lines`, `follow`, `boot` | `view` | lines | sent, or the client left |
+| `start` | | `control` | what started with it | `ready`; a one-shot, at exit 0 |
+| `stop` | | `control` | what stopped with it | its job has ended |
+| `restart` | | `control` or `swap` | | `ready` again |
+| `restart` | `binary` | `swap` | | as today (§14) |
+| `rehearse`, `swap`, `handover`, `rollback` | as today; §9.2 | `swap` | | as today |
+| `enable`, `disable` | `now`, `until_reboot` | `enable` | | recorded, and done if `now` |
+| `install` | `manifest` (its text), `binary` | none to propose, `install` to approve (§21.5) | the capabilities it asks for | installed |
+| `remove` | | `install` | | stopped, disabled and deleted |
+
+Any of these except `rehearse`, `swap`, `handover`, `rollback`, `install`
+and `remove` takes `user = true`, `svc --user` (§22.3).
+
+Three more are for services, not for `svc`:
+
+| Action | Right | From | Does |
+|---|---|---|---|
+| `session-started`, `session-held`, `session-ended` | `sessions` | authd, sshd | says which job is whose session (§22.2) |
+| `account` | `sessions` | authd | an account's bundle, at authd's start and when it changes (§22.5) |
+| `describe`, `mint` | `mint` | prism-session | what an elevation would allow, then the capability for it (§21.4) |
+
+### 21.3 The grant word
+
+The low 16 bits are rights. The high 16 say which service they are for: 0
+for every one, else its number in `/run/svcd/state`, which a restarted svcd
+keeps. A refusal names the right that is missing.
+
+| Bit | Word in `rights` | Bit | Word |
+|---|---|---|---|
+| 0 | `swap` (#7021) | 4 | `install` |
+| 1 | `view` | 5 | `sessions` |
+| 2 | `control` | 6 | `user` |
+| 3 | `enable` | 7 | `mint` |
+
+A manifest may name any of them for `service = "svcd.admin"`. The kernel
+takes the first capability a process holds for a name, so a service with two
+lists the one it connects with first.
+
+### 21.4 Who holds what
+
+| Holder | Rights |
+|---|---|
+| the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
+| a session authd starts | `user` |
+| authd | `sessions`; and `user`, to seed into sessions |
+| sshd | the same two |
+| prism-session | `mint` |
+| `updated` (§11) | `swap` |
+
+A session's `user` right reaches its own services and nothing of the
+system's, not even `view`. authd seeds it with INHERIT, so what the session
+starts has it and an exact-caps app does not. A display session already fills
+a spawn's 24 seeds (USERS.md), so O8 has to make room for one more.
+
+**Elevation.** ELEVATION.md's `Service` kind is how a user acts on a system
+service. `sudo --service sshd -- svc stop sshd`:
+
+1. prism-session asks svcd to `describe` the service, and the prompt shows
+   the answer.
+2. On approval it asks svcd to `mint`: svcd makes a CONNECT capability for
+   `svcd.admin` whose grant word is `view`, `control` and `enable` for that
+   one service (`install` instead for a pending install) and grants it to
+   prism-session. No one else can narrow the name, and `CapDerive` keeps the
+   grant word (#7021).
+3. prism-session grants it to `sudo` with SEED, as it does every elevation,
+   and `sudo` seeds it into `svc`. A seed comes before what a child inherits,
+   so `svc` connects with it and not with the session's `user` right.
+4. The lease ends as any does: prism-session revokes its copy.
+
+Off the display there is no trusted prompt, so the text console and ssh can't
+elevate yet (O-D4, #7123).
+
+### 21.5 Installing a system service
+
+A user who built a program makes it a system service so:
+
+1. Sign it: `pkgsign` writes an index that names the manifest's and the
+   binary's SHA-256. The key is one this machine trusts. A developer adds
+   their own once, through the prompt (S-D6); svcd keeps it in
+   `/var/lib/svcd/keys/`, beside the image's in `/etc/keys`.
+2. `svc install ./web.toml --binary ./web` sends the manifest's text. svcd
+   parses it, checks the signature, copies the binary, and answers with the
+   capabilities it asks for. Nothing is installed: it is pending, for ten
+   minutes.
+3. `sudo --service web -- svc install --approve web`. The prompt shows the
+   manifest's capabilities, from svcd, not from the asker.
+4. svcd writes `/var/etc/services/web.toml` and
+   `/var/lib/svcd/installed/web/` (the binary, the index), disabled.
+   `svc enable --now web` is the next command.
+
+svcd checks the signature and the hashes again at every start, since the pool
+can be written by others that hold the whole tree. An install can't take the
+name of a service in the image, or one marked root-critical: that is an
+update (§10, §11). Never-grantable kinds (§4.1) stay so. With no writable
+pool an install is refused.
+
+## 22. User services
+
+### 22.1 What one is
+
+**Decided (D9).** A user can have their own program run as a service, holding
+no more than they do, that keeps running after they log out. It is a service
+in every way sections 15-20 describe: states, dependencies, timers, budget,
+logs. It differs in who owns it and what it may hold.
+
+- **Its name** is per account: aaron's `web` and jimmy's are two services.
+  A dependency names one of the same user's services.
+- **Its manifest** is `~/.config/services/<name>.toml`, in the user's home
+  dataset, beside its `.state` file. `enabled` defaults to false: a file
+  that lands in the directory starts nothing. It is not signed; it holds
+  nothing its author does not.
+- **Its job** is under the `users` job, never `system`. authd answers whose
+  it is (USERS.md, "Users").
+- **Its environment** is a login's: `HOME`, `USER`, `PATH`.
+
+`serves`, `start = "demand"`, `managed`, `modes`, `spawns`, `swap`,
+`root_critical` and the kinds `device`, `queue`, `vf`, `job`, `sysfs` and
+`connect` are refused in a user manifest. The kernel has 64 service names a
+boot and never frees one, so users get none until it does.
+
+### 22.2 How svcd knows whose session asks
+
+Not from the request. The kernel stamps the sender's pid on it, a pid is
+never reused, and `/sys/proc/<pid>/job` gives its job. svcd knows whose job
+that is because the process that made the session told it:
+
+1. authd starts a session's job and sends `session-started`: the job's id,
+   the account's id, name and home, and its bundle.
+2. svcd makes the account's **services job**, `users/<account>`, if there is
+   none, grants authd SPAWN on it, and answers with the handle.
+3. authd loads the home key for that job too (`HomeKeyLoad`), while it has
+   the key in hand, and sends `session-held`. svcd never sees a key. Then
+   svcd starts the user's enabled services.
+4. `session-ended` when the session is over.
+
+authd waits at most 1 s for svcd, and a login goes on without user services
+if it does not answer. After svcd restarts, authd sends its live sessions
+again. sshd sends the same for its logins, and so gives each login a job of
+its own, where today they share sshd's; it has no home key to load, so the
+home is already open or the login had no keys to read.
+
+A caller in no announced job is refused: a system service, or the console of
+a machine without accounts, whose user already administers the system set.
+
+### 22.3 What it may hold
+
+**The capability list must be a subset of what the session holds.** svcd
+checks each `[[cap]]` against the announced account, at `enable`, at every
+start, and names the first one that is too wide:
+
+| Kind | Allowed when |
+|---|---|
+| `namespace` | `path` is at or under a mount of the account's view (authd `session_mounts`), with no right that mount lacks |
+| `channel`, `resolver` | the rights are ones a session has; never `serve` |
+| `hypervisor` | the account's bundle has it |
+| `gpu`, `audio` | the machine has one: every session is then given it |
+
+The last three are kinds only a user manifest may name, and init seeds svcd
+with them for this. POWER stays never-grantable.
+
+svcd cuts each capability from **its own**, never from one the session hands
+over. A copy dies with the process that granted it (`cap_revoke`, SYSTEM.md
+"Delegation"), so a service holding its session's copies would lose them at
+logout. The check is what keeps svcd's wider authority out of it, so it is a
+pure function with a test for each kind, and `/ritz-sec` runs on it.
+
+svcd holds the whole tree and the user writes the files, so it opens a
+manifest or a binary under a home through `ritzlib.confined`, which follows
+no link. It starts the service from its own copy of the binary in
+`/run/svcd/bin`, removed once the program is loaded, so the file can't change
+between the check and the start. A log under a home is written the same way.
+
+`svc --user` verbs reach the caller's own account only. There is no way to
+name another's.
+
+### 22.4 After logout
+
+Services outlive the session because their job is not the session's. The home
+key is held for the services job, so the home stays readable to them.
+
+**This weakens a promise.** USERS.md part 2b says logout wipes a user's key.
+With a user service running, it does not: the key goes when the services job
+ends. svcd ends that job at logout if nothing runs in it, and when its last
+service stops after a logout, so a user without services loses nothing.
+`svc --user enable` prints what it means. (O-D2, #7121, is open; this is the
+recommendation.)
+
+The log of such a service is in the home, `~/.local/state/services/<name>/`,
+under the user's key, with the RAM stage as for any other (§20.2).
+
+### 22.5 After a reboot
+
+The home is encrypted under a key that comes from the user's password. Until
+they log in, nobody can read their manifests, their binaries or their files,
+svcd included. So there are two kinds, and the manifest says which:
+
+| | `start = "login"` (the default) | `start = "boot"` |
+|---|---|---|
+| Starts | when the user first logs in after a boot | with the boot set, nobody logged in |
+| Runs from | the home | svcd's copy of the manifest and binary, made by `enable`, in `/var/lib/svcd/users/<account id>/<name>/`, under the machine key |
+| May hold | §22.3 | §22.3, less every path under the home |
+| Its job | the services job, which holds the home key | `users/<account>.boot`, which does not |
+| Its log | in the home | `/var/log/svc/` |
+| Changing it | edit and restart | `enable` again, which copies again |
+
+A `boot` service has no storage of its own but `/tmp`: svcd grants nothing
+the session does not hold. A shared dataset (USERS.md, K5) will be the way to
+give it some.
+
+svcd checks a `boot` service against the account's bundle again at each boot,
+so it starts them once authd has sent its `account` messages. A removed
+account, or one whose bundle no longer covers the service, does not start it;
+if it runs, it is stopped. Any account may have them (O-D3, #7122, is open;
+this is the recommendation).
+
+A login over ssh with a key brings no password and unlocks no home. On a
+machine reached only that way, `start = "boot"` is the form that survives a
+reboot.
+
+## 23. Root-critical services
+
+### 23.1 The class
+
+**Decided (D10).** Some services hold up the ones that would repair them. The
+storage service is the first: #7116 designs it. svcd leaves room for the class
+with `root_critical = true` in a manifest, which changes these rules:
+
+| | Any service | Root-critical |
+|---|---|---|
+| Starts | once storage has settled | first, before any pool is mounted |
+| Its manifest | the three layers of `/etc` | the image's `/etc/services` only |
+| Its binary | read from `exec` at each start | copied to `/run/svcd/bin` at svcd's start; only ever started from there |
+| May depend on | any | root-critical ones |
+| `svc stop`, `svc disable`, an idle stop | yes | refused, whatever right the caller has |
+| `restart` | its policy | always, any exit |
+| The crash budget | five, then `failed` | never `failed`: it is tried every 8 s, and each crash is logged |
+| At shutdown | reverse order | last, after svcstore has synced |
+
+`kind = "oneshot"`, `[timer]`, `start`, `modes` and `enabled` are refused
+beside it, and so is the key in an installed or user manifest. Every service
+that is not root-critical depends on them all without saying so.
+
+### 23.2 Two phases of boot
+
+1. init starts svcd, which starts the root-critical services and holds
+   everything else.
+2. init unlocks and mounts the storage (FULL_DISK_ENCRYPTION.md, "Unlock"),
+   and tells svcd over its channel that the storage has **settled**: mounted,
+   read-only, absent or unusable. svcd starts svcstore if the pool is
+   writable, reads the manifests with their `/var/etc` layer, and starts the
+   boot set.
+
+While storage is in the kernel the first phase is empty, and init may start
+svcd after the unlock, as it does today.
+
+### 23.3 Nothing may need the disk
+
+From the moment a root-critical service stops until the next one is ready,
+nothing on the path that restarts it may touch the pool:
+
+- svcd and the collectors are started from RAM (the initramfs, or a copy in
+  `/run/svcd/bin` that init makes), and svcd's own state is in `/run`.
+- Only svcstore opens a pool path (§20.3). It may block; svcd does not.
+- Verbs that need the pool (`enable`, `install`, `logs` past the RAM
+  segments) are refused as `storage is restarting`.
+
+`/run` is capped at an eighth of RAM, 16 MiB at least (PERSISTENT_TREE.md
+§4), and shared. svcd refuses to start a swap whose binary would not fit
+beside the copies it must keep.
+
+### 23.4 The swap
+
+The swap is netd's (NETD_LIVE_SWAP.md §3) with a stricter ladder. svcd keeps
+three things in RAM until the watch window (§7.1 step 7) ends: the new
+binary, the old one, and the frozen state. `skip_rehearsal` is refused.
+
+| Fails | svcd |
+|---|---|
+| before the device moves | thaws the old service. Nothing happened |
+| after the device moves, or in the watch window | starts the old binary from its RAM copy with the frozen state, if that state is still true of the device |
+| that too, or the state is stale | starts the old binary afresh from its RAM copy, and again every 8 s |
+
+No step reads a binary from the disk, because there may be no disk to read.
+When the window ends the new copy becomes the one svcd keeps. What the frozen
+state holds, when it goes stale, which device capabilities the manifest
+names, and what callers see meanwhile are #7116's to decide.
+
+## 24. The manifest keys
+
+Every key milestone O adds or gives a default to. The rest are §4.1's, and
+`serves` and `kind = "connect"` are #7021's. An unknown key is still a
+refusal. "Not user" means a user manifest may not have it (§22.1).
+
+| Key | Type | Default | Section |
+|---|---|---|---|
+| `kind` | `"service"`, `"oneshot"` | `"service"` | 19.1 |
+| `after` | list of names | `[]` | 16.1 |
+| `wants` | list of names | `[]` | 16.1 |
+| `requires` | list of names | `[]` | 16.1 |
+| `start` | `"boot"`, `"demand"` (not user), `"login"` (user only) | `"boot"`; user: `"login"`. Refused beside `[timer]` | 17.1, 18.2, 22.5 |
+| `enabled` | bool | `true`; user: `false` | 17.2 |
+| `modes` | list of `"shell"`, `"login"`, `"prism"`, `"services"`; not user | all | 17.3 |
+| `restart` | as §4.1 | `"on-failure"`; a one-shot: `"never"` | 5.3, 19.1 |
+| `health_ms` | integer, 0 to 600000 | 5000; a one-shot: 0, no limit | 15.3, 19.1 |
+| `drain_ms` | integer, 0 to 60000 | 2000 | 16.3 |
+| `idle_ms` | integer | 0, never. Needs `start = "demand"` and `control = true` | 18.4 |
+| `log_kib` | integer, 64 to 65536 | 4096 | 20.3 |
+| `root_critical` | bool; the image's manifests only | `false` | 23.1 |
+| `[timer] every` | duration | none | 19.2 |
+| `[timer] calendar` | `"[days] HH:MM"` | none | 19.2 |
+| `[timer] after_boot` | duration | none | 19.2 |
+| `[timer] missed` | `"run"`, `"skip"` | `"run"` | 19.3 |
+| `[[cap]] kind = "hypervisor"`, `"gpu"`, `"audio"` | user only; `rights = ["use"]` | none | 22.3 |
+
+A `health_ms` of 0 on a service is refused: it would never be ready in time.
+A duration is a whole number and one of `s`, `m`, `h`, `d`. A `.state` file
+has one key, `enabled`.
+
+## 25. Decisions, and who builds what
+
+Aaron decided these on 2026-12-24 (#7106):
+
+| # | Decided | Section |
+|---|---|---|
+| D1 | Three dependency kinds: `after`, `wants`, `requires` | 16.1 |
+| D2 | A crash does not cascade; dependants reconnect by name | 16.3 |
+| D3 | A connect to a service that is starting waits for it | 18.1 |
+| D4 | A schedule is a `[timer]` table in the service's manifest | 19.2 |
+| D5 | Missed runs run once at the next boot; a timer may opt out | 19.3 |
+| D6 | Logs on disk for every service, rotated and bounded | 20 |
+| D7 | One svcd | 17.4 |
+| D8 | The names stay `svcd` and `svc` | 17.4 |
+| D9 | User services, holding a subset of the session's capabilities | 22 |
+| D10 | Room for root-critical services such as storage | 23 |
+
+Still open, each written above as recommended:
+
+| # | Question | Recommended | Card |
+|---|---|---|---|
+| O-D1 | A required service fails for good | Dependants keep running | #7120 |
+| O-D2 | A user service outlives the session | The home key stays loaded while it runs | #7121 |
+| O-D3 | Who may start a user service before login | Any account | #7122 |
+| O-D4 | Elevating on the text console and over ssh | authd asks on the console; none over ssh yet | #7123 |
+
+| Card | Builds | From sections |
+|---|---|---|
+| O1 #7107 | the state machine, the dependency kinds, start and stop order | 15, 16 |
+| O2 #7108 | the verbs, their rights, the grant word, enabled and disabled | 17.1, 17.2, 21.1-21.3 |
+| O3 #7109 | `Ready`, `Ping`, `Drain` on the control page; what `ready` means | 5.1, 5.3, 15.3 |
+| O4 #7110 | held names in the kernel, start on connect, idle stop | 18 |
+| O5 #7111 | one-shots, timers, missed runs | 19 |
+| O6 #7112 | collectors, svcstore, `svc logs`, crash records | 20 |
+| O7 #7113 | one svcd, boot modes, the shipped manifests, shutdown | 15.4, 16.3, 17.3, 17.4 |
+| O8 #7114 | user services, elevation and installing | 21.4, 21.5, 22 |
+| #7116 | the storage service; it adds `root_critical` | 23 |
+
+Two things several of these lean on are not built. `JobOpen` (§3.2): until it
+is, a restarted svcd can't adopt, so init ends `system` and every service
+starts afresh, and svcd must end the user services jobs it left too. State
+datasets (§9.1): until they are, `/var/lib/svcd` and `/var/log/svc` are
+directories of the pool, under the key the pool has.
