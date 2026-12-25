@@ -2,13 +2,15 @@
 #
 # The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
 # producer copy, built with build.py and published exactly as producers.py
-# does when it is missing or stale. The copy is reused only while its
-# manifest proves it current, and a producer is built at most once per run.
+# does when it is missing or stale. The copy is reused only when its
+# manifest proves it current. That is proven once per run, and a producer is
+# built at most once per run.
 # The producer-build line goes to stderr, so this runs before the target's
 # rebuild line.
 
+import ritzlib.errno { Errno }
 import ritzlib.fs { copy_file, is_file, mkdir_all, path_dirname, path_join, read_file, rename,
-                    write_file }
+                    unlink, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.json { Json, json_parse }
@@ -21,10 +23,10 @@ import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import lib.cache { file_sha256 }
 import lib.file_lock { FileLock, lock_file }
-import src.build_ctx { BuildContext }
+import src.build_ctx { BuildContext, replace_file }
 import src.build_fingerprint { compiler_hash }
 import src.build_proc { as_strings, run_merged }
-import src.clock { run_origin }
+import src.clock { run_id, run_origin }
 
 # The compiler the producer build runs, and the one whose fingerprint a
 # cached copy's manifest must match.
@@ -32,6 +34,9 @@ const TOOL_COMPILER: StrView = "ritz0"
 
 # rwxr-xr-x, the mode a published producer copy is given.
 const EXECUTABLE_MODE: i32 = 493
+
+# What a producer's `.proven` record says of its published copy.
+const CURRENT: StrView = "current"
 
 fn tool_env_name(name: StrView) -> String
     var out: String = string_from("RITZ_")
@@ -89,8 +94,8 @@ fn pairs_unchanged(entries: @Json) -> bool
 # at least one source, and every source and runtime file still hashes the
 # same. A copy this tree's ritz0 built also requires ritz0 to be unchanged;
 # a copy another compiler published (a builder image without llvmlite) is
-# judged on its sources alone. Any doubt is a rebuild, so a producer is
-# never served after its own sources changed.
+# judged on its sources alone. Any doubt is a rebuild, so a run never serves
+# a producer whose own sources changed before the run asked for it.
 pub fn producer_is_current(binary: StrView, root: StrView) -> bool
     var manifest: String = string_from(binary)
     manifest.push_str(".manifest.json")
@@ -117,7 +122,7 @@ pub fn producer_is_current(binary: StrView, root: StrView) -> bool
         let recorded_hash: StrView = match field_string(@doc, "compiler_hash")
             Some(s) => s
             None => return false
-        let today: String = compiler_hash(root, TOOL_COMPILER, None)
+        let today: String = ritz0_hash(root)
         if not recorded_hash.eq(today.as_view())
             return false
 
@@ -140,6 +145,91 @@ pub fn producer_dir(root: StrView) -> String
     dir.push_str("/build/producers/")
     dir.push_str(root_sha.as_view().take(12))
     dir
+
+# `<tools_dir>/<name><suffix>`.
+fn beside_producer(tools_dir: StrView, name: StrView, suffix: StrView) -> String
+    var path: String = path_join(tools_dir, name)
+    path.push_str(suffix)
+    path
+
+# What this run proved of `name`, or None when it has proven nothing yet:
+# no record, or another run's.
+fn proven(tools_dir: StrView, name: StrView) -> Option<String>
+    let record: String = beside_producer(tools_dir, name, ".proven")
+    let text: String = match read_file(record.as_view())
+        Ok(t) => t
+        Err(_) => return None
+    let pair = text.as_view().split_once(' ')?
+    if not pair.before.eq(run_id().as_view())
+        return None
+    Some(string_from(pair.after))
+
+# Record `fact` as what this run proved of `name`, for every process of the
+# run. A record that can't be written only costs a later request its own proof.
+fn record_proof(tools_dir: StrView, name: StrView, fact: StrView)
+    let record: String = beside_producer(tools_dir, name, ".proven")
+    var text: String = run_id()
+    text.push(' ')
+    text.push_str(fact)
+    match replace_file(record.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# compiler_hash of this tree's ritz0, computed once per run: every producer
+# ritz0 built is judged by it. The lock makes concurrent requests wait for
+# one computation; without it each computes its own.
+fn ritz0_hash(root: StrView) -> String
+    let tools_dir: String = producer_dir(root)
+    let lock_path: String = beside_producer(tools_dir.as_view(), TOOL_COMPILER, ".lock")
+    let _held: Result<FileLock, Errno> = lock_file(lock_path.as_view())
+    match proven(tools_dir.as_view(), TOOL_COMPILER)
+        Some(hash) => return hash
+        None => pass
+    let today: String = compiler_hash(root, TOOL_COMPILER, None)
+    record_proof(tools_dir.as_view(), TOOL_COMPILER, today.as_view())
+    today
+
+# Forget the run's ritz0 hash, so the next proof takes it again. A producer
+# just built names ritz0 as the build read it: were ritz0 edited since the run
+# hashed it, the old hash would judge the new producer stale at every request.
+fn forget_ritz0_hash(tools_dir: StrView)
+    let record: String = beside_producer(tools_dir, TOOL_COMPILER, ".proven")
+    match unlink(record.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# True when this run has proven `name`'s published copy current and the copy
+# is still there.
+fn proven_current(tools_dir: StrView, name: StrView) -> bool
+    let published: String = path_join(tools_dir, name)
+    match proven(tools_dir, name)
+        Some(fact) => fact.eq(CURRENT) and is_file(published.as_view())
+        None => false
+
+# Prove `name`'s published copy current and record it for the run. The caller
+# holds the producer's lock, so concurrent requests share one proof.
+fn prove_current(tools_dir: StrView, name: StrView, root: StrView) -> bool
+    let published: String = path_join(tools_dir, name)
+    if not producer_is_current(published.as_view(), root)
+        return false
+    record_proof(tools_dir, name, CURRENT)
+    true
+
+# Take `name`'s producer lock, making the producer directory if it is missing.
+fn lock_producer(tools_dir: StrView, name: StrView) -> Result<FileLock, String>
+    match mkdir_all(tools_dir)
+        Ok(_) => pass
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot create {tools_dir}: {e.message()}")
+            return Err(message)
+    let lock_path: String = beside_producer(tools_dir, name, ".lock")
+    match lock_file(lock_path.as_view())
+        Ok(held) => Ok(held)
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot lock {lock_path.as_view()}: {e.message()}")
+            Err(message)
 
 # True when `record` says the producer failed to build at or after `origin`:
 # during this run, in this process or one sharing its origin.
@@ -165,10 +255,10 @@ fn record_failure(record: StrView)
 # package replaces it, and a target whose provenance records the producer's
 # digest would then rebuild from cold.
 #
-# A producer is built at most once per run. The build holds the producer's
-# lock (the one producers.py takes), so a concurrent rz or build.py waits
-# and then reuses what it built. A failed build is recorded beside the lock,
-# and every later request in the run fails at once with a one-line
+# A producer is proven current, or built, at most once per run. Both hold the
+# producer's lock (the one producers.py takes), so a concurrent rz or
+# build.py waits and then reuses the answer. A failed build is recorded beside
+# the lock, and every later request in the run fails at once with a one-line
 # reference to it instead of building again.
 pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Result<String, String>
     let override_name: String = tool_env_name(name)
@@ -188,30 +278,22 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
     built.push_str("/build/debug/")
     built.push_str(name)
     let published: String = path_join(tools_dir.as_view(), name)
-    if producer_is_current(published.as_view(), root)
+    if proven_current(tools_dir.as_view(), name)
         return Ok(published)
 
     let origin: Instant = run_origin()
-    match mkdir_all(tools_dir.as_view())
-        Ok(_) => pass
-        Err(e) =>
-            var message: String = string_new()
-            format_into(@&message, "cannot create {tools_dir.as_view()}: {e.message()}")
-            return Err(message)
-    var lock_path: String = path_join(tools_dir.as_view(), name)
-    lock_path.push_str(".lock")
-    let held: FileLock = match lock_file(lock_path.as_view())
+    let _held: FileLock = match lock_producer(tools_dir.as_view(), name)
         Ok(l) => l
-        Err(e) =>
-            var message: String = string_new()
-            format_into(@&message, "cannot lock {lock_path.as_view()}: {e.message()}")
+        Err(message) =>
+            # A tree this process can't write to may still hold a current copy.
+            if producer_is_current(published.as_view(), root)
+                return Ok(published)
             return Err(message)
-    # While this process waited, another may have built the producer or
-    # failed to.
-    if producer_is_current(published.as_view(), root)
+    # While this process waited, another may have proven or built the
+    # producer, or failed to.
+    if proven_current(tools_dir.as_view(), name) or prove_current(tools_dir.as_view(), name, root)
         return Ok(published)
-    var record: String = path_join(tools_dir.as_view(), name)
-    record.push_str(".failed")
+    let record: String = beside_producer(tools_dir.as_view(), name, ".failed")
     if failed_since(record.as_view(), origin)
         var message: String = string_new()
         format_into(@&message, "{name} failed to build above; not retried in this run")
@@ -220,6 +302,7 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
                                                             built.as_view(), published.as_view())
     if outcome.is_err()
         record_failure(record.as_view())
+    forget_ritz0_hash(tools_dir.as_view())
     outcome
 
 fn build_and_publish(ctx: @BuildContext, name: StrView, pkg: StrView, built: StrView,

@@ -2,13 +2,16 @@
 # once per rz run and served from the compiler root's producer directory,
 # never from a package build of the same tool. A failed build is remembered
 # and every later request for the producer fails at once; concurrent
-# processes share one build through the producer's lock.
+# processes share one build through the producer's lock. A run proves a
+# producer current once and every process of it takes that answer; the next
+# run proves it again.
 #
 # Each test is a fake compiler tree in a sandbox whose build.py is
 # testdata/fake_producer/build.py: it counts its runs in `<dir>/runs` and
 # ends the way `<dir>/mode` says.
 
-import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fs { chmod, is_file, mkdir_all, path_join, read_file, remove_dir_all, unlink,
+                    write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.process { ForkResult, fork, wait_pid }
 import ritzlib.sha256 { sha256_hex }
@@ -19,11 +22,16 @@ import ritzlib.sys { sys_exit }
 import ritzlib.testlib { sandbox_path }
 import lib.manifest_types { Profile }
 import src.build_ctx { BuildContext, BuildSpec }
+import src.build_fingerprint { compiler_hash }
 import src.build_tools { ensure_tool, producer_dir }
 import src.deps { Dependencies, Dependency }
 import src.runtime_shim { ShimLowering, shim_lowering }
 
 const FAKE_BUILD_PY: StrView = "testdata/fake_producer/build.py"
+
+# r-xr-xr-x and rwxr-xr-x, a producer directory closed to and opened for writing.
+const READ_ONLY_DIR: i32 = 365
+const WRITABLE_DIR: i32 = 493
 
 # Write `text` to `path`, or stop the test.
 [[test_helper]]
@@ -95,6 +103,59 @@ fn put_package_build(dir: StrView, bytes: StrView)
     record.push_str(sha256_hex("source").as_view())
     record.push_str("\"]]}")
     put(manifest.as_view(), record.as_view())
+
+# Publish `name` in the tree's producer directory as this tree's ritz0 built
+# it: its manifest names today's ritz0 and an unchanged source.
+[[test_helper]]
+fn put_published(ctx: @BuildContext, dir: StrView, name: StrView)
+    let root: StrView = ctx.root.as_view()
+    let tools: String = producer_dir(root)
+    match mkdir_all(tools.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the producer directory"
+    let source: String = path_join(dir, "main.ritz")
+    put(source.as_view(), "source")
+    let binary: String = path_join(tools.as_view(), name)
+    put(binary.as_view(), name)
+    var manifest: String = string_from(binary.as_view())
+    manifest.push_str(".manifest.json")
+    var record: String = string_from("{\"binary_sha256\": \"")
+    record.push_str(sha256_hex(name).as_view())
+    record.push_str("\", \"compiler\": \"ritz0\", \"compiler_hash\": \"")
+    record.push_str(compiler_hash(root, "ritz0", None).as_view())
+    record.push_str("\", \"sources\": [[\"")
+    record.push_str(source.as_view())
+    record.push_str("\", \"")
+    record.push_str(sha256_hex("source").as_view())
+    record.push_str("\"]]}")
+    put(manifest.as_view(), record.as_view())
+
+# Change ritz0's identity: its build driver gains a comment.
+[[test_helper]]
+fn change_ritz0(ctx: @BuildContext)
+    let script: String = match read_file(ctx.build_py.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fake build.py"
+            string_from("")
+    var changed: String = string_from(script.as_view())
+    changed.push_str("# changed\n")
+    put(ctx.build_py.as_view(), changed.as_view())
+
+# Make what this run proved read as another run's, as the next `rz` finds it.
+[[test_helper]]
+fn end_run(ctx: @BuildContext)
+    let tools: String = producer_dir(ctx.root.as_view())
+    for name in ["rllvm.proven", "ritz0.proven"]
+        let path: String = path_join(tools.as_view(), name)
+        if is_file(path.as_view())
+            let record: String = match read_file(path.as_view())
+                Ok(text) => text
+                Err(_) => string_from("")
+            var earlier: String = string_from("0-")
+            earlier.push_str(record.as_view())
+            put(path.as_view(), earlier.as_view())
 
 # How many times the tree's build.py ran.
 fn build_runs(dir: StrView) -> i64
@@ -259,6 +320,129 @@ fn test_ensure_tool_never_serves_a_package_build_of_the_producer() -> i32
     assert later.eq(published.as_view()), "rebuilding the package does not move the producer"
     assert build_runs(dir.as_view()) == 1
     cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_proves_a_producer_once_per_run() -> i32
+    let dir: String = fake_tree("prove_once", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    provided_rllvm(@ctx)
+    let source: String = path_join(dir.as_view(), "main.ritz")
+    put(source.as_view(), "changed")
+    provided_rllvm(@ctx)
+    let child: i32 = request_in_child(@ctx)
+    assert child > 0, "fork"
+    assert exit_code_of(child) == 0
+    assert build_runs(dir.as_view()) == 0
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_hashes_ritz0_once_for_every_producer() -> i32
+    let dir: String = fake_tree("ritz0_once", "fail")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    put_published(@ctx, dir.as_view(), "rld")
+    provided_rllvm(@ctx)
+    change_ritz0(@ctx)
+    match ensure_tool(@ctx, "rld", no_env())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rld is judged by the ritz0 rllvm was"
+    assert build_runs(dir.as_view()) == 0
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_rebuilds_after_a_source_changed_between_runs() -> i32
+    let dir: String = fake_tree("source_changed", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    provided_rllvm(@ctx)
+    let source: String = path_join(dir.as_view(), "main.ritz")
+    put(source.as_view(), "changed")
+    end_run(@ctx)
+    provided_rllvm(@ctx)
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_rebuilds_after_the_binary_changed_between_runs() -> i32
+    let dir: String = fake_tree("binary_changed", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    let published: String = provided_rllvm(@ctx)
+    put(published.as_view(), "damaged")
+    end_run(@ctx)
+    provided_rllvm(@ctx)
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_rebuilds_after_ritz0_changed_between_runs() -> i32
+    let dir: String = fake_tree("ritz0_changed", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    provided_rllvm(@ctx)
+    change_ritz0(@ctx)
+    end_run(@ctx)
+    provided_rllvm(@ctx)
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+# A build reads ritz0 as it is then, whatever the run hashed before.
+[[test]]
+fn test_ensure_tool_builds_once_when_ritz0_changed_during_the_run() -> i32
+    let dir: String = fake_tree("ritz0_mid_run", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rld")
+    match ensure_tool(@ctx, "rld", no_env())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rld is provided"
+    change_ritz0(@ctx)
+    let hash_path: String = path_join(dir.as_view(), "ritz0-hash")
+    put(hash_path.as_view(), compiler_hash(ctx.root.as_view(), "ritz0", None).as_view())
+    for _ in 0..3
+        provided_rllvm(@ctx)
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_rebuilds_a_producer_deleted_during_the_run() -> i32
+    let dir: String = fake_tree("deleted", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    let published: String = provided_rllvm(@ctx)
+    match unlink(published.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "delete the published copy"
+    provided_rllvm(@ctx)
+    assert is_file(published.as_view()), "it is published again"
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_serves_a_current_producer_it_cannot_lock() -> i32
+    let dir: String = fake_tree("read_only", "fail")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_published(@ctx, dir.as_view(), "rllvm")
+    let tools: String = producer_dir(ctx.root.as_view())
+    let closed: bool = chmod(tools.as_view(), READ_ONLY_DIR).is_ok()
+    let served: bool = ensure_tool(@ctx, "rllvm", no_env()).is_ok()
+    let opened: bool = chmod(tools.as_view(), WRITABLE_DIR).is_ok()
+    let runs: i64 = build_runs(dir.as_view())
+    cleanup(dir.as_view())
+    assert closed and opened, "the directory's mode"
+    assert served, "a current copy needs no lock"
+    assert runs == 0
     0
 
 # By default a runtime shim is lowered through the provided rllvm, and its
