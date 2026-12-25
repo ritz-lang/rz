@@ -1,0 +1,221 @@
+# The arguments of one diskperf run.
+#
+# `diskperf DIR` runs every workload on a data file and a directory of small
+# files it makes under DIR, then removes them. `--label` is the second word
+# of each report line: the layer the run measured. `--size` is the data
+# file's length, `--ops` the count of 4 KiB random reads and of random
+# writes, `--sync-ops` the count of random writes each made durable before
+# the next, and `--files` the count of small files. `--run` names the
+# workloads to run, in the order given: a run that leaves out `remove` keeps
+# its files, so a later boot's `--run seq-read` reads them cold.
+
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# The unit of the random workloads, and of the stamp every workload checks.
+pub const BLOCK_BYTES: i64 = 4096
+
+const KIB: i64 = 1024
+const MIB: i64 = 1048576
+const GIB: i64 = 1073741824
+
+const DEFAULT_SIZE: i64 = GIB
+const DEFAULT_OPS: i64 = 4096
+const DEFAULT_SYNC_OPS: i64 = 256
+const DEFAULT_FILES: i64 = 2000
+
+# A data file of one block has nowhere else to seek to.
+const MIN_SIZE: i64 = 2 * BLOCK_BYTES
+const MAX_SIZE: i64 = 1024 * GIB
+const MAX_COUNT: i64 = 100000000
+
+const USAGE: StrView = "diskperf: file throughput and IOPS under a directory\n  diskperf DIR [--label NAME] [--size BYTES[K|M|G]] [--ops N] [--sync-ops N]\n               [--files N] [--run WORKLOAD[,WORKLOAD...]]\n  workloads: seq-write seq-read rand-read rand-write sync-write create read-files remove\n"
+
+# One measured step. The order here is the order a full run takes.
+pub enum Workload
+    SeqWrite                    # the data file, written start to end, made durable
+    SeqRead                     # the data file, read start to end
+    RandRead                    # one block read at a random block offset
+    RandWrite                   # a block written at a random offset, durable at the end
+    SyncWrite                   # the same, each write durable before the next
+    Create                      # small files written into one directory, durable once at the end
+    ReadFiles                   # each small file read back
+    Remove                      # every file the run made, unlinked
+
+pub const WORKLOAD_COUNT: i64 = 8
+
+const ALL_WORKLOADS: [8]Workload = [
+    Workload.SeqWrite, Workload.SeqRead, Workload.RandRead, Workload.RandWrite,
+    Workload.SyncWrite, Workload.Create, Workload.ReadFiles, Workload.Remove,
+]
+
+impl Workload
+    # The word that names it in `--run` and in a report line.
+    pub fn name(self: Workload) -> StrView
+        match self
+            SeqWrite => "seq-write"
+            SeqRead => "seq-read"
+            RandRead => "rand-read"
+            RandWrite => "rand-write"
+            SyncWrite => "sync-write"
+            Create => "create"
+            ReadFiles => "read-files"
+            Remove => "remove"
+
+    # The workload `word` names.
+    pub fn parse(word: StrView) -> Option<Workload>
+        for w in ALL_WORKLOADS
+            if w.name().eq(word)
+                return Some(w)
+        None
+
+# The workloads of one run, in order.
+pub struct Steps
+    list: [8]Workload
+    count: i64
+
+impl Steps
+    # Every workload, in a full run's order.
+    pub fn all() -> Steps
+        Steps { list: ALL_WORKLOADS, count: WORKLOAD_COUNT }
+
+    # The i'th step. `i` must be below `count`.
+    pub fn get(self: @Steps, i: i64) -> Workload
+        self.list[i]
+
+# One parsed invocation.
+pub struct DiskPlan
+    dir: StrView                # a view of the argument
+    label: StrView              # a view of the argument, or the default's literal
+    size: i64                   # bytes of the data file, a whole number of blocks
+    ops: i64
+    sync_ops: i64
+    files: i64
+    steps: Steps
+
+# Why the arguments were rejected. Help is not a failure of the program.
+pub enum DiskPlanError
+    Help
+    Usage
+    NoDir
+    BadNumber
+    BadSize
+    BadWorkload
+    TooManyWorkloads
+
+impl DiskPlanError
+    # Print what was wrong and return the exit status: 0 for help (on
+    # stdout), 2 for a bad invocation (on stderr).
+    pub fn reject(self: DiskPlanError) -> i32
+        match self
+            Help =>
+                prints(USAGE)
+                return 0
+            Usage => eprints("diskperf: unknown or incomplete argument\n")
+            NoDir => eprints("diskperf: no directory given\n")
+            BadNumber => eprints("diskperf: a count must be a whole number of at least 1\n")
+            BadSize =>
+                eprints("diskperf: --size is BYTES or a count of K, M or G, two 4 KiB blocks or more\n")
+            BadWorkload => eprints("diskperf: --run names an unknown workload\n")
+            TooManyWorkloads => eprints("diskperf: --run names more workloads than there are\n")
+        eprints(USAGE)
+        2
+
+fn count_of(text: StrView) -> Result<i64, DiskPlanError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 1 or n > MAX_COUNT
+                return Err(DiskPlanError.BadNumber)
+            Ok(n)
+        None => Err(DiskPlanError.BadNumber)
+
+# `BYTES`, or a whole number of K, M or G (binary), as bytes rounded down to
+# whole blocks.
+pub fn parse_size(text: StrView) -> Result<i64, DiskPlanError>
+    if text.is_empty()
+        return Err(DiskPlanError.BadSize)
+    var digits: StrView = text
+    var unit: i64 = 1
+    let last: u8 = text.get(text.len - 1)
+    if last == 'K' or last == 'M' or last == 'G'
+        digits = text.take(text.len - 1)
+        if last == 'K'
+            unit = KIB
+        else if last == 'M'
+            unit = MIB
+        else
+            unit = GIB
+    let n: i64 = match digits.parse_i64()
+        Some(v) => v
+        None => return Err(DiskPlanError.BadSize)
+    if n < 1 or n > MAX_SIZE / unit
+        return Err(DiskPlanError.BadSize)
+    let bytes: i64 = n * unit / BLOCK_BYTES * BLOCK_BYTES
+    if bytes < MIN_SIZE
+        return Err(DiskPlanError.BadSize)
+    Ok(bytes)
+
+# `a,b,c` as the steps of a run, in that order.
+fn parse_steps(text: StrView) -> Result<Steps, DiskPlanError>
+    var steps = Steps { list: ALL_WORKLOADS, count: 0 }
+    var rest: StrView = text
+    var more: bool = true
+    while more
+        let comma: i64 = rest.find_byte(',')
+        if steps.count >= WORKLOAD_COUNT
+            return Err(DiskPlanError.TooManyWorkloads)
+        match Workload.parse(rest.take(comma))
+            Some(w) => steps.list[steps.count] = w
+            None => return Err(DiskPlanError.BadWorkload)
+        steps.count += 1
+        more = comma < rest.len
+        rest = rest.skip(comma + 1)
+    Ok(steps)
+
+# `args` as a DiskPlan. Index 0 is the program name.
+pub fn parse_disk_plan(args: Span<StrView>) -> Result<DiskPlan, DiskPlanError>
+    var dir: Option<StrView> = None
+    var label: StrView = "disk"
+    var size: i64 = DEFAULT_SIZE
+    var ops: i64 = DEFAULT_OPS
+    var sync_ops: i64 = DEFAULT_SYNC_OPS
+    var files: i64 = DEFAULT_FILES
+    var steps: Steps = Steps.all()
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args.get(i)
+        if arg.eq("-h") or arg.eq("--help")
+            return Err(DiskPlanError.Help)
+        if not arg.starts_with("-")
+            if dir.is_some()
+                return Err(DiskPlanError.Usage)
+            dir = Some(arg)
+            i += 1
+            continue
+        if i + 1 >= args.len
+            return Err(DiskPlanError.Usage)
+        let value: StrView = args.get(i + 1)
+        match arg
+            "--label" => label = value
+            "--size" => size = parse_size(value)?
+            "--ops" => ops = count_of(value)?
+            "--sync-ops" => sync_ops = count_of(value)?
+            "--files" => files = count_of(value)?
+            "--run" => steps = parse_steps(value)?
+            _ => return Err(DiskPlanError.Usage)
+        i += 2
+    match dir
+        Some(d) =>
+            Ok(DiskPlan {
+                dir: d,
+                label: label,
+                size: size,
+                ops: ops,
+                sync_ops: sync_ops,
+                files: files,
+                steps: steps,
+            })
+        None => Err(DiskPlanError.NoDir)

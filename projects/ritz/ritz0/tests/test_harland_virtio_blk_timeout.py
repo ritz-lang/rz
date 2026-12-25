@@ -661,6 +661,11 @@ pub fn deadline_after_us(us: u64) -> u64
 
 pub fn deadline_passed(deadline: u64) -> bool
     rdtsc() >= deadline
+
+# blk.ritz times each transfer for the device's counters. No test here reads
+# them, and a clock read would jump the deadlines the tests do count.
+pub fn time_ns() -> u64
+    0
 """
 
 # ritzlib.str's memset and memmove, which Span.zero (drivers/ahci/fis.ritz,
@@ -701,7 +706,8 @@ STUBS = {
     "mm/vmm.ritz": VMM_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
+REAL = ["drivers/virtio/blk.ritz", "drivers/blk_stats.ritz",
+        "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",

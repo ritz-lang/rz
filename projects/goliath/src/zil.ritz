@@ -31,7 +31,7 @@
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Bytes, span_from_vec }
+import ritzlib.span { Bytes, Span, span_from_vec }
 import ritzlib.strview { StrView }
 import goliath.format { FormatError, BLOCK_SIZE, Hash256, hash256_zero }
 import goliath.ref { Laddr }
@@ -153,15 +153,19 @@ impl IntentLog
         self.pending.push(Pending { txg: txg, bytes: bytes })
         Ok(())
 
-    # Forget the records of every group up to `txg`, which committed.
+    # Forget the records of every group up to `txg`, which committed. One
+    # pass, whatever the count: the newest are lifted off the end and put
+    # back in their order.
     fn committed_through(self: @&IntentLog, txg: u64)
-        var i: i64 = 0
-        while i < self.pending.len()
-            if self.pending[i].txg <= txg
-                self.pending_bytes -= self.pending[i].bytes.len()
-                self.pending.remove_at(i)
+        var newest_first: Vec<Pending> = vec_new<Pending>()
+        while self.pending.len() > 0
+            let record: Pending = self.pending.pop()
+            if record.txg > txg
+                newest_first.push(record)
             else
-                i += 1
+                self.pending_bytes -= record.bytes.len()
+        while newest_first.len() > 0
+            self.pending.push(newest_first.pop())
 
 fn encoded(txg: u64, entry: @LogEntry) -> Result<Vec<u8>, LogError>
     var out: Vec<u8> = vec_zeroed<u8>(entry.size())
@@ -274,10 +278,10 @@ pub fn log_run<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     op: @LogOp,
 ) -> Result<(), LogError>
     let txg: u64 = g.open_txg()
-    let records: Vec<Vec<u8>> = records_of(txg, op)?
+    var records: Vec<Vec<u8>> = records_of(txg, op)?
     log_apply(g, h, op)?
     for i in 0..records.len()
-        log.push(txg, records[i].clone())?
+        log.push(txg, records[i].take())?
     Ok(())
 
 # Make every operation run so far durable: write the buffer as one batch and
@@ -314,8 +318,8 @@ fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
         var used: i64 = 0
         while i < log.pending.len() and used + log.pending[i].bytes.len() <= LOG_RECORDS_MAX
             let rec: @Vec<u8> = @log.pending[i].bytes
-            for b in 0..rec.len()
-                payload.set(used + b, rec.get(b))
+            let room: [u8] = payload[used..used + rec.len()]
+            room.copy_from(rec[0..rec.len()])
             used += rec.len()
             i += 1
         let part: BatchPart = if i == log.pending.len() then BatchPart.Last else BatchPart.Inner
