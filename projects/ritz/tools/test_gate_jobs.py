@@ -47,7 +47,23 @@ TARGETS = {
     "matrix-full": "tools/run_regression_matrix.py",
 }
 
-JOB_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J", "REGRESSION_JOBS")
+JOB_KNOBS = (
+    "RZ_GATE_JOBS",
+    "RZ_GATE_JOBS_FILE",
+    "RITZ1_JOBS",
+    "PYTEST_J",
+    "RATCHETS_J",
+    "REGRESSION_JOBS",
+)
+
+
+@pytest.fixture(autouse=True)
+def inside_a_gate(monkeypatch):
+    """Every test here runs with a gate's own knobs set, as the tools-tests
+    step does, so one that reaches a command under test fails anywhere."""
+    for knob in JOB_KNOBS:
+        monkeypatch.setenv(knob, "7")
+    monkeypatch.setenv("RZ_GATE_JOBS_FILE", "/gate/own.jobs")
 
 
 def _env(jobs: str | None) -> dict[str, str]:
