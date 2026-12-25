@@ -1014,6 +1014,36 @@ sed -i 's/^    3$/    30/' "$JW/projects/common/lib/c3.ritz"
 orun pb; ocheck object-cache-edit-misses pb "1 of 4" 42 4
 orun pa --no-cache; ocheck object-cache-off pa none 32 5
 
+# A relink from a full store reads a source as often whether 3 modules import
+# it or 12: the target's modules are keyed together, not one walk each. In
+# chain<n>, m1 imports m2, and so on to m<n>, which every module reaches.
+counter=$PWD/test/count_opens.py
+for n in 3 12; do
+    mkdir -p "$JW/projects/chain$n/src"
+    sed "s/\"pa\"/\"chain$n\"/; /^\[dependencies\]/,\$d" "$JW/projects/pa/ritz.toml" \
+        >"$JW/projects/chain$n/ritz.toml"
+    for ((i = 1; i < n; i++)); do
+        printf 'import src.m%d { f%d }\n\npub fn f%d() -> i32\n    f%d() + 1\n' \
+            $((i + 1)) $((i + 1)) "$i" $((i + 1)) >"$JW/projects/chain$n/src/m$i.ritz"
+    done
+    printf 'pub fn f%d() -> i32\n    1\n' "$n" >"$JW/projects/chain$n/src/m$n.ritz"
+    printf 'import src.m1 { f1 }\n\nfn main() -> i32\n    f1()\n' \
+        >"$JW/projects/chain$n/src/main.ritz"
+    orun "chain$n"; rm -rf "$JW/projects/chain$n/build"
+    opens=$(cd "$JW" && python3 "$counter" "projects/chain$n/src/m$n.ritz" -- \
+        timeout 120 "$BIN" build "chain$n" -j1 --compiler ritz0 2>"$JW/build.out"); rc=$?
+    if [ $rc -ne 0 ] || ! grep -q "♻ $((n + 1)) of $((n + 1)) module" "$JW/build.out"; then
+        echo "FAIL: object-cache-reads-chain$n: exit $rc: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+    fi
+    declare "opens_$n=$opens"
+done
+if [ "$opens_3" -gt 0 ] && [ "$opens_3" -eq "$opens_12" ]; then
+    echo "ok: object-cache-reads-once ($opens_3 opens)"
+else
+    echo "FAIL: object-cache-reads-once: the last module is opened $opens_3 times in a chain of 3," \
+        "$opens_12 in one of 12, want the same"; fails=$((fails+1))
+fi
+
 # Two builds that miss together into an empty store: each module compiles
 # once (the first to take its key's lock compiles it, the other copies it),
 # both link the right program, and no write leaves a torn or temp file.

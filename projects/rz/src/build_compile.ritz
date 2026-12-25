@@ -6,6 +6,10 @@
 # the parent replays the output in module order, so a log is identical
 # whatever order the workers finish in.
 #
+# The parent keys every module first and copies the objects the store holds
+# itself, so the modules read their shared imports once between them and
+# only one that has to compile costs a worker.
+#
 # A module whose object another build is compiling is left to that build:
 # its worker ends at once, the modules after it take their turns, and its
 # object is taken from the store when it lands there. Targets that share
@@ -35,14 +39,14 @@ import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
 import lib.job_slots { JOB_SLOTS_ENV, JobSlots }
 import lib.manifest_types { string_at }
-import lib.object_cache { ObjectCache }
-import src.build_cache { object_cache_for }
+import lib.object_cache { Keyed, ObjectCache }
+import src.build_cache { ModuleKeys, object_cache_for }
 import src.build_ctx {
     BuildContext, error_is_setup, report_compile_failures, report_object_failures,
     report_step_error
 }
 import src.build_module {
-    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module
+    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module, key_module
 }
 import src.build_proc { capture_open, capture_read }
 import src.build_prov { obj_producer }
@@ -122,8 +126,9 @@ struct Waiting
 
 # Compile one module in a worker and return the OUTCOME_* that says what
 # happened, the diagnostic already written to the capture.
-fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec, when_busy: WhenBusy) -> i32
-    match compile_module(ctx, src, spec, when_busy)
+fn worker_outcome(ctx: @BuildContext, src: StrView, keyed: @Option<Keyed>, spec: @CompileSpec,
+                  when_busy: WhenBusy) -> i32
+    match compile_module(ctx, src, keyed, spec, when_busy)
         Object(_) => OUTCOME_OBJECT
         Cached(_) => OUTCOME_CACHED
         Busy(key) =>
@@ -144,17 +149,17 @@ fn worker_outcome(ctx: @BuildContext, src: StrView, spec: @CompileSpec, when_bus
 
 # The forked side of launch_worker: compile with this worker's stdout and
 # stderr on its capture; the OUTCOME_* the worker exits with.
-fn child_outcome(capture: @Fd, ctx: @BuildContext, src: StrView, spec: @CompileSpec,
-                 when_busy: WhenBusy) -> i32
+fn child_outcome(capture: @Fd, ctx: @BuildContext, src: StrView, keyed: @Option<Keyed>,
+                 spec: @CompileSpec, when_busy: WhenBusy) -> i32
     if capture.dup_to(1).is_err() or capture.dup_to(2).is_err()
         return OUTCOME_FATAL
-    worker_outcome(ctx, src, spec, when_busy)
+    worker_outcome(ctx, src, keyed, spec, when_busy)
 
 # Fork a worker for `turn`, compiling `src`, its stdout and stderr on one
 # capture. The forked side never returns: a forked child has no caller to
 # hand a result to.
 # standard-exempt: lib-exit: the forked worker of a module ends here, as its outcome
-fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView,
+fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView, keyed: @Option<Keyed>,
                  spec: @CompileSpec) -> Result<Worker, Errno>
     var capture: Fd = capture_open("rz-compile-capture")?
     let side: ForkResult = match fork()
@@ -165,7 +170,7 @@ fn launch_worker(turn: Turn, ctx: @BuildContext, src: StrView,
     match side
         Parent(pid) => Ok(Worker { pid: pid, turn: turn, capture: capture })
         Child =>
-            sys_exit(child_outcome(@capture, ctx, src, spec, turn.when_busy))
+            sys_exit(child_outcome(@capture, ctx, src, keyed, spec, turn.when_busy))
             Err(Errno.Other(0))
 
 # Remove worker `i`, keeping the last element in its place.
@@ -184,12 +189,25 @@ fn is_key(text: StrView) -> bool
             return false
     true
 
+# Copy module `src`'s object from the store to where it belongs; false when
+# the store does not hold it, or the module has no key.
+fn fetch_stored(spec: @CompileSpec, src: StrView, keyed: @Option<Keyed>) -> bool
+    let key: StrView = match keyed
+        Some(k) => k.key.as_view()
+        None => return false
+    let obj: String = artifact_paths(spec.scratch, src).obj
+    match @spec.cache
+        Some(cache) => cache.fetch(key, obj.as_view())
+        None => false
+
 # Where the modules of one compile stand.
 struct Progress
     codes: Vec<i32>             # each module's OUTCOME_*, by unit
     captures: Vec<String>       # what each module's worker printed, by unit
     workers: Vec<Worker>
-    next: i64                   # the first module that has had no turn
+    keys: Vec<Option<Keyed>>    # each module's store key, by unit; None: it has none
+    missed: Vec<i64>            # the modules the store does not hold, in order
+    next: i64                   # the first of `missed` that has had no turn
     again: Vec<Turn>            # modules due another turn
     waiting: Vec<Waiting>
     looked: Instant             # when `waiting` was last looked at
@@ -205,11 +223,28 @@ impl Progress
             codes: codes,
             captures: captures,
             workers: vec_new<Worker>(),
+            keys: vec_new<Option<Keyed>>(),
+            missed: vec_new<i64>(),
             next: 0,
             again: vec_new<Turn>(),
             waiting: vec_new<Waiting>(),
             looked: Instant.now(),
         }
+
+    # Key every module and copy each object the store holds; every other
+    # module is due a turn. Call once, first.
+    fn serve_stored(self: @&Progress, modules: @Vec<String>, spec: @CompileSpec)
+        var keys: ModuleKeys = ModuleKeys.new(spec.query, spec.env)
+        for unit in 0..modules.len
+            let src: StrView = string_at(modules, unit)
+            let keyed: Option<Keyed> = match @spec.cache
+                Some(cache) => key_module(@&keys, @cache, src)
+                None => None
+            if fetch_stored(spec, src, @keyed)
+                self.codes.set(unit, OUTCOME_CACHED)
+            else
+                self.missed.push(unit)
+            self.keys.push(keyed)
 
     # True until every module has an outcome.
     fn unfinished(self: @Progress) -> bool
@@ -217,7 +252,7 @@ impl Progress
 
     # True when a module is due a turn.
     fn has_turn(self: @Progress) -> bool
-        self.again.len() > 0 or self.next < self.codes.len()
+        self.again.len() > 0 or self.next < self.missed.len()
 
     # The turn that is due: a module due another one first, else the next
     # module's first, which leaves a busy module to its build. Call only
@@ -225,7 +260,7 @@ impl Progress
     fn take_turn(self: @&Progress) -> Turn
         if self.again.len() > 0
             return self.again.remove(0)
-        let unit: i64 = self.next
+        let unit: i64 = self.missed[self.next]
         self.next += 1
         Turn { unit: unit, when_busy: WhenBusy.Leave }
 
@@ -233,7 +268,7 @@ impl Progress
     # has_turn, with a slot for the worker.
     fn start(self: @&Progress, ctx: @BuildContext, modules: @Vec<String>, spec: @CompileSpec)
         let turn: Turn = self.take_turn()
-        match launch_worker(turn, ctx, string_at(modules, turn.unit), spec)
+        match launch_worker(turn, ctx, string_at(modules, turn.unit), @self.keys[turn.unit], spec)
             Ok(worker) => self.workers.push(worker)
             Err(e) =>
                 eprint("  ✗ could not start a compile worker: {e.message()}\n")
@@ -389,6 +424,7 @@ pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrVi
         cache: object_cache_for(ctx, obj_flags, compiler_args, rllvm.as_view()),
     }
     var progress: Progress = Progress.new(modules.len)
+    progress.serve_stored(modules, @spec)
     var slots: JobSlots = slots_of(ctx)
     while progress.unfinished()
         var moved: bool = false

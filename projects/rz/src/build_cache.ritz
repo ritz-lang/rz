@@ -2,20 +2,22 @@
 #
 # lib.object_cache keys and keeps the objects; this names what a host build's
 # keys share (the compiler's and the object producer's identity, the target
-# and flags) and resolves each module's import closure for its key.
+# and flags) and keys each module by its import closure.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
-import lib.cache { ArtifactStore, file_sha256 }
-import lib.cache_key { clang_line_of, target_id }
-import lib.object_cache { ObjectCache }
+import lib.cache { ArtifactStore, CacheError, file_sha256 }
+import lib.cache_key { SourceDigests, clang_line_of, target_id }
+import lib.object_cache { Keyed, ObjectCache }
 import src.build_ctx { BuildContext }
 import src.build_fingerprint { compiler_hash }
-import src.closure_cache { ClosureQuery, ritz_path_of }
-import src.import_resolver { ImportQuery, find_closure }
+import src.build_proc { as_strings }
+import src.closure_cache { ClosureQuery }
+import src.import_resolver { ClosureFinder }
 
 # The cache a build's compile of these flags goes through, or None when the
 # build reuses nothing (--no-cache) or the compiler or producer cannot be
@@ -66,19 +68,32 @@ fn producer_identity(target: StrView, rllvm: StrView) -> Option<String>
             Some(out)
         Err(_) => None
 
-# The import closure of module `src`, resolved as `base` resolves its
-# entry's, natively whatever the compiler (the resolvers agree; the key only
-# needs the files). None when an import does not resolve: the compile
-# reports it.
-pub fn module_closure(base: @ClosureQuery, src: StrView,
-                      env: Span<StrView>) -> Option<Vec<String>>
-    let query: ImportQuery = ImportQuery {
-        entry: src,
-        project_root: base.project_root,
-        deps_json: base.deps_json,
-        sources_json: base.sources_json,
-        ritz_path: ritz_path_of(env),
-    }
-    match find_closure(@query)
-        Ok(closure) => Some(closure.files)
-        Err(_) => None
+# Keys the modules of one target. A file is read, resolved and digested once
+# however many of the modules reach it, so every key is of the tree as it
+# was first read: an object compiled later belongs under its key only if a
+# fresh ModuleKeys still gives that key.
+pub struct ModuleKeys
+    finder: ClosureFinder
+    digests: SourceDigests
+
+impl ModuleKeys
+    # Keys for modules whose imports resolve as `base` resolves its entry's,
+    # natively whatever the compiler (the resolvers agree; the key only needs
+    # the files). It views `base`'s texts and `env`, which must outlive it.
+    pub fn new(base: @ClosureQuery, env: Span<StrView>) -> ModuleKeys
+        ModuleKeys {
+            finder: ClosureFinder.new(base.for_resolver(env)),
+            digests: SourceDigests.new(),
+        }
+
+    # The key of module `src` in `cache`. None when an import does not
+    # resolve: the compile reports it.
+    pub fn key(self: @&ModuleKeys, cache: @ObjectCache,
+               src: StrView) -> Result<Option<Keyed>, CacheError>
+        let closure: Vec<String> = match self.finder.closure(src)
+            Ok(files) => files
+            Err(_) => return Ok(None)
+        let files: Vec<StrView> = as_strings(@closure)
+        let material: String = cache.material_with(src, span_from_vec<StrView>(@files),
+                                                   span_empty<StrView>(), @&self.digests)?
+        Ok(Some(Keyed.of(material)))

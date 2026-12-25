@@ -32,7 +32,6 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.json { Json, JsonError, JsonMember, json_parse }
 import ritzlib.option { Option }
-import ritzlib.path { path_absolute }
 import ritzlib.result { Result }
 import ritzlib.sort { sort_by }
 import ritzlib.span { Span }
@@ -41,6 +40,7 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, toml_parse }
 import src.build_step { Closure }
 import src.deps { package_sources }
+import src.import_probes { ModuleNames, Probes, exists, normalized }
 import src.imports { import_names }
 
 const MANIFEST: StrView = "ritz.toml"
@@ -90,6 +90,26 @@ struct DependencyRoot
     root: String
     sources: Vec<String>
 
+# A module a walk has reached.
+struct Module
+    path: String                    # resolved
+    imports: Option<Vec<i64>>       # its imports, as indexes of modules; None: not read yet
+
+# The modules one walk has reached, by index, in the order it did.
+struct Reached
+    order: Vec<i64>
+    marked: Vec<bool>               # by module index: in `order`; false past the end
+
+impl Reached
+    # Reach module `at`, unless the walk already has.
+    fn add(self: @&Reached, at: i64)
+        while self.marked.len <= at
+            self.marked.push(false)
+        if self.marked[at]
+            return
+        self.marked.set(at, true)
+        self.order.push(at)
+
 struct Resolver
     project_root: Option<String>
     ritz_path_roots: Vec<String>    # every RITZ_PATH entry, existing or not
@@ -98,9 +118,9 @@ struct Resolver
     source_roots: Vec<String>       # this package's, existing or not
     dependency_roots: Vec<DependencyRoot>
     recorded: Vec<String>           # names whose ritz.toml files are recorded
-    files: Vec<String>              # resolved, the entry first
-    seen: HashMap<StrView, i64>     # each of `files`, viewing it, to its index
-    misses: Vec<String>
+    modules: Vec<Module>            # every module a walk has reached
+    index: HashMap<StrView, i64>    # each module's path, viewing it, to its index
+    probes: Probes
     configs: Vec<String>
 
 # `path` with `.`, `..` and symbolic links resolved, as Python's
@@ -108,19 +128,7 @@ struct Resolver
 fn resolved(path: StrView) -> String
     match real_path(path)
         Ok(p) => p
-        Err(_) => absolute(path)
-
-# `path` made absolute and normal without reading the file system.
-fn absolute(path: StrView) -> String
-    match path_absolute(path)
-        Ok(p) => p
-        Err(_) => string_from(path)
-
-# True when something exists at `path`, following symbolic links.
-fn exists(path: StrView) -> bool
-    match stat(path)
-        Ok(_) => true
-        Err(_) => false
+        Err(_) => normalized(path)
 
 # True when `path` is a directory, following symbolic links.
 fn is_directory(path: StrView) -> bool
@@ -247,39 +255,12 @@ fn find_project_root(dir: StrView) -> Option<String>
             return Some(current)
         current = string_from(parent)
 
-# `root/rel` resolved when it exists; else None, with the candidate
-# recorded in `misses`.
-fn probe(root: StrView, rel: StrView, misses: @&Vec<String>) -> Option<String>
-    let candidate: String = path_join(root, rel)
-    if exists(candidate.as_view())
-        return Some(resolved(candidate.as_view()))
-    misses.push(absolute(candidate.as_view()))
-    None
-
-# The spellings of one module under a root: `a/b.ritz`, then `a.b.ritz`.
-struct ModuleNames
-    nested: String
-    flat: String
-
-# The module at `root` under either of its `names`.
-fn probe_root(root: StrView, names: @ModuleNames, misses: @&Vec<String>) -> Option<String>
-    match probe(root, names.nested.as_view(), misses)
-        Some(found) => Some(found)
-        None => probe(root, names.flat.as_view(), misses)
-
-# The module under the first of `roots` that has it.
-fn search(roots: @Vec<String>, names: @ModuleNames, misses: @&Vec<String>) -> Option<String>
-    for i in 0..roots.len
-        match probe_root(roots[i].as_view(), names, misses)
-            Some(found) => return Some(found)
-            None => pass
-    None
-
 impl Resolver
     fn new(query: @ImportQuery) -> Result<Resolver, ClosureError>
+        var probes: Probes = Probes.new()
         var project_root: Option<String> = None
         if query.project_root.len > 0
-            project_root = Some(resolved(query.project_root))
+            project_root = Some(probes.resolved(query.project_root))
 
         var ritz_path_roots: Vec<String> = vec_new<String>()
         var rest: StrView = query.ritz_path
@@ -291,7 +272,7 @@ impl Resolver
                     rest = pair.after
                 None => rest = rest.skip(rest.len)
             if entry.len > 0
-                ritz_path_roots.push(resolved(entry))
+                ritz_path_roots.push(probes.resolved(entry))
 
         let namespaces: Vec<Namespace> = explicit_namespaces(query.deps_json)?
         let explicit_count: i64 = namespaces.len
@@ -303,9 +284,9 @@ impl Resolver
             source_roots: vec_new<String>(),
             dependency_roots: vec_new<DependencyRoot>(),
             recorded: vec_new<String>(),
-            files: vec_new<String>(),
-            seen: hashmap_new<StrView, i64>(),
-            misses: vec_new<String>(),
+            modules: vec_new<Module>(),
+            index: hashmap_new<StrView, i64>(),
+            probes: probes,
             configs: vec_new<String>(),
         }
         resolver.detect_ritz_path_namespaces()
@@ -355,16 +336,17 @@ impl Resolver
             match @self.project_root
                 Some(base) =>
                     if not root.starts_with("/")
-                        self.source_roots.push(resolved(path_join(base.as_view(), root).as_view()))
+                        let joined: String = path_join(base.as_view(), root)
+                        self.source_roots.push(self.probes.resolved(joined.as_view()))
                         continue
                 None => pass
-            self.source_roots.push(resolved(root))
+            self.source_roots.push(self.probes.resolved(root))
         Ok(())
 
     fn add_dependency_roots(self: @&Resolver)
         for i in 0..self.namespaces.len
             let ns: @Namespace = @self.namespaces[i]
-            let root: String = resolved(ns.path.as_view())
+            let root: String = self.probes.resolved(ns.path.as_view())
             match @self.project_root
                 Some(own) =>
                     if own.eq(root.as_view())
@@ -374,7 +356,8 @@ impl Resolver
             for j in 0..ns.sources.len
                 let source: StrView = ns.sources[j].as_view()
                 if not source.starts_with("!")
-                    sources.push(resolved(path_join(root.as_view(), source).as_view()))
+                    let joined: String = path_join(root.as_view(), source)
+                    sources.push(self.probes.resolved(joined.as_view()))
             self.dependency_roots.push(DependencyRoot { root: root, sources: sources })
 
     # The index of namespace `name`, or None when there is none.
@@ -403,9 +386,9 @@ impl Resolver
                 dirs.push(string_from(root.as_view()))
             dirs.push(path_join(root.as_view(), name))
             for j in 0..dirs.len
-                let toml: String = absolute(path_join(dirs[j].as_view(), MANIFEST).as_view())
+                let toml: String = normalized(path_join(dirs[j].as_view(), MANIFEST).as_view())
                 if not exists(toml.as_view())
-                    self.misses.push(toml)
+                    self.probes.misses.push(toml)
                     continue
                 self.configs.push(toml)
                 match index
@@ -465,7 +448,7 @@ impl Resolver
                 let ns: @Namespace = @self.namespaces[index]
                 for i in 0..ns.sources.len
                     let dir: String = path_join(ns.path.as_view(), ns.sources[i].as_view())
-                    match probe(dir.as_view(), rel.as_view(), @&self.misses)
+                    match self.probes.probe(dir.as_view(), rel.as_view())
                         Some(found) => return Some(found)
                         None => pass
                 return None
@@ -475,65 +458,135 @@ impl Resolver
             nested: module_path(@parts, 0, '/' as u8),
             flat: module_path(@parts, 0, '.' as u8),
         }
-        match probe_root(path_dirname(from_file), @names, @&self.misses)
+        match self.probes.probe_root(path_dirname(from_file), @names)
             Some(found) => return Some(found)
             None => pass
         let home: Vec<String> = self.home_roots(from_file)
-        match search(@home, @names, @&self.misses)
+        match self.probes.search(@home, @names)
             Some(found) => return Some(found)
             None => pass
-        match search(@self.source_roots, @names, @&self.misses)
+        match self.probes.search(@self.source_roots, @names)
             Some(found) => return Some(found)
             None => pass
         match @self.project_root
             Some(root) =>
-                match probe_root(root.as_view(), @names, @&self.misses)
+                match self.probes.probe_root(root.as_view(), @names)
                     Some(found) => return Some(found)
                     None => pass
             None => pass
-        search(@self.ritz_path_roots, @names, @&self.misses)
+        self.probes.search(@self.ritz_path_roots, @names)
 
-    # Add `path` to the closure.
-    fn add_file(self: @&Resolver, path: String)
-        self.files.push(path)
-        let at: i64 = self.files.len - 1
-        self.seen.insert(self.files[at].as_view(), at)
+    # The index of the module at `path`, added when it is new.
+    fn module_at(self: @&Resolver, path: String) -> i64
+        match self.index.get(path.as_view())
+            Some(known) => return known
+            None => pass
+        self.modules.push(Module { path: path, imports: None })
+        let at: i64 = self.modules.len - 1
+        self.index.insert(self.modules[at].path.as_view(), at)
+        at
 
-    # Add every module `entry` imports, transitively, to `files`.
-    fn walk(self: @&Resolver, entry: String) -> Result<(), ClosureError>
-        self.add_file(entry)
-        var next: i64 = 0
-        while next < self.files.len
-            let file: String = string_from(self.files[next].as_view())
-            next += 1
-            let text: String = match read_file(file.as_view())
-                Ok(t) => t
-                Err(e) => return Err(ClosureError.Unreadable(file, e))
-            let names: Vec<StrView> = import_names(text.as_view())
-            for i in 0..names.len
-                match self.resolve(names[i], file.as_view())
-                    Some(found) =>
-                        if not self.seen.contains(found.as_view())
-                            self.add_file(found)
-                    None => return Err(ClosureError.NotFound(string_from(names[i])))
+    # Read module `at` and resolve what it imports, unless that is done.
+    fn read_imports(self: @&Resolver, at: i64) -> Result<(), ClosureError>
+        if self.modules[at].imports.is_some()
+            return Ok(())
+        let file: String = string_from(self.modules[at].path.as_view())
+        let text: String = match read_file(file.as_view())
+            Ok(t) => t
+            Err(e) => return Err(ClosureError.Unreadable(file, e))
+        let names: Vec<StrView> = import_names(text.as_view())
+        var imports: Vec<i64> = vec_new<i64>()
+        for i in 0..names.len
+            match self.resolve(names[i], file.as_view())
+                Some(found) => imports.push(self.module_at(found))
+                None => return Err(ClosureError.NotFound(string_from(names[i])))
+        self.modules[at].imports = Some(imports)
         Ok(())
+
+    # Every module the one at `first` needs, itself first.
+    fn reach(self: @&Resolver, first: i64) -> Result<Vec<i64>, ClosureError>
+        var reached: Reached = Reached { order: vec_new<i64>(), marked: vec_new<bool>() }
+        reached.add(first)
+        var next: i64 = 0
+        while next < reached.order.len
+            let at: i64 = reached.order[next]
+            next += 1
+            self.read_imports(at)?
+            match @self.modules[at].imports
+                Some(imports) =>
+                    for i in 0..imports.len
+                        reached.add(imports[i])
+                None => unreachable("read_imports leaves a module read")
+        Ok(reached.order)
+
+    # The closure of the module at `entry`, a resolved path: what it imports,
+    # transitively, sorted by path, then the entry.
+    fn closure(self: @&Resolver, entry: String) -> Result<Vec<String>, ClosureError>
+        let first: i64 = self.module_at(entry)
+        let reached: Vec<i64> = self.reach(first)?
+        var paths: Vec<String> = vec_new<String>()
+        for i in 1..reached.len
+            paths.push(string_from(self.modules[reached[i]].path.as_view()))
+        var files: Vec<String> = sorted_unique(@paths)
+        files.push(string_from(self.modules[first].path.as_view()))
+        Ok(files)
+
+# The closures of the modules of one build, as `find_closure` gives each. A
+# module is read, and its imports resolved, once however many closures hold
+# it, so a finder answers for the tree as it first read it.
+pub struct ClosureFinder
+    query: ImportQuery              # what every module resolves by, `entry` aside
+    resolvers: Vec<Resolver>        # one per project root its modules have
+
+impl ClosureFinder
+    # A finder that has read nothing yet. It views `query`'s texts, which
+    # must outlive it.
+    pub fn new(query: ImportQuery) -> ClosureFinder
+        ClosureFinder { query: query, resolvers: vec_new<Resolver>() }
+
+    # The closure of module `entry`: its imports sorted by path, then itself.
+    pub fn closure(self: @&ClosureFinder, entry: StrView) -> Result<Vec<String>, ClosureError>
+        let at: i64 = self.resolver_for(entry)?
+        let path: String = self.resolvers[at].probes.resolved(entry)
+        self.resolvers[at].closure(path)
+
+    # The index of the resolver for the module at `entry`. A query that names
+    # no project root leaves each module its own.
+    fn resolver_for(self: @&ClosureFinder, entry: StrView) -> Result<i64, ClosureError>
+        let named: bool = self.query.project_root.len > 0
+        if named and self.resolvers.len > 0
+            return Ok(0)
+        var root: Option<String> = None
+        if not named
+            let path: String = resolved(entry)
+            root = find_project_root(path_dirname(path.as_view()))
+            for i in 0..self.resolvers.len
+                if same_path(@self.resolvers[i].project_root, @root)
+                    return Ok(i)
+        var resolver: Resolver = Resolver.new(@self.query)?
+        if not named
+            resolver.project_root = root
+        self.resolvers.push(resolver)
+        Ok(self.resolvers.len - 1)
+
+# True when `a` and `b` are the same path, or neither is one.
+fn same_path(a: @Option<String>, b: @Option<String>) -> bool
+    match a
+        Some(x) =>
+            match b
+                Some(y) => x.eq(y.as_view())
+                None => false
+        None => b.is_none()
 
 # The closure `query` asks for, as list_deps.py --record answers it: the
 # imports sorted by path with the entry last, and the sorted misses and
 # configs.
 pub fn find_closure(query: @ImportQuery) -> Result<Closure, ClosureError>
-    var resolver: Resolver = Resolver.new(query)?
-    let entry: String = resolved(query.entry)
-    if resolver.project_root.is_none()
-        resolver.project_root = find_project_root(path_dirname(entry.as_view()))
-    resolver.walk(string_from(entry.as_view()))?
-    var imports: Vec<String> = vec_new<String>()
-    for i in 1..resolver.files.len
-        imports.push(string_from(resolver.files[i].as_view()))
-    var files: Vec<String> = sorted_unique(@imports)
-    files.push(entry)
+    var finder: ClosureFinder = ClosureFinder.new(*query)
+    let files: Vec<String> = finder.closure(query.entry)?
+    let resolver: @Resolver = @finder.resolvers[0]
     Ok(Closure {
         files: files,
-        misses: sorted_unique(@resolver.misses),
+        misses: sorted_unique(@resolver.probes.misses),
         configs: sorted_unique(@resolver.configs),
     })

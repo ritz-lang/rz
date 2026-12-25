@@ -1,12 +1,12 @@
 # Tests for src/build_module.ritz: a module whose object another build is
 # compiling is left to that build or compiled beside it, as asked; one
-# compiled here is stored; and a module that was left is taken from the
-# store when its object lands there.
+# compiled here is stored, unless its sources moved since it was keyed; and
+# a module that was left is taken from the store when its object lands there.
 
 import lib.cache { ArtifactStore }
 import lib.file_lock { FileLock }
 import lib.manifest_types { Profile }
-import lib.object_cache { ObjectCache }
+import lib.object_cache { Keyed, ObjectCache }
 import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
@@ -18,9 +18,11 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.time { Duration, duration_ms, duration_secs }
-import src.build_cache { module_closure }
+import src.build_cache { ModuleKeys }
 import src.build_ctx { BuildContext, BuildSpec }
-import src.build_module { CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module }
+import src.build_module {
+    CompileSpec, Left, LeftModule, ModuleOutcome, WhenBusy, compile_module, key_module
+}
 import src.build_proc { as_strings }
 import src.build_step { HOSTED_OBJ_FLAGS }
 import src.closure_cache { ClosureQuery }
@@ -187,21 +189,27 @@ impl Fixture
             sources_json: self.ctx.sources_json.as_view(),
         }
 
-    # The key the module is stored under in the fixture's cache.
-    fn key(self: @Fixture) -> Option<String>
+    # The module's key in the fixture's cache, for its sources now.
+    fn keyed(self: @Fixture) -> Option<Keyed>
         let env: Vec<StrView> = as_strings(self.ctx.compile_env())
         let query: ClosureQuery = self.query()
-        let closure: Vec<String> = module_closure(@query, self.src.as_view(),
-                                                  span_from_vec<StrView>(@env))?
-        let files: Vec<StrView> = as_strings(@closure)
         let cache: ObjectCache = cache_at(self.dir.as_view())
-        match cache.key(self.src.as_view(), span_from_vec<StrView>(@files))
-            Ok(key) => Some(key)
-            Err(_) => None
+        var keys: ModuleKeys = ModuleKeys.new(@query, span_from_vec<StrView>(@env))
+        key_module(@&keys, @cache, self.src.as_view())
+
+    # The key the module is stored under in the fixture's cache.
+    fn key(self: @Fixture) -> Option<String>
+        let keyed: Keyed = self.keyed()?
+        Some(keyed.key)
 
     # Compile the module through the fixture's cache, doing `when_busy` if
     # another build holds its key.
     fn compile(self: @Fixture, when_busy: WhenBusy) -> ModuleOutcome
+        let keyed: Option<Keyed> = self.keyed()
+        self.compile_keyed(@keyed, when_busy)
+
+    # `compile`, the module keyed as `keyed` when its sources were read.
+    fn compile_keyed(self: @Fixture, keyed: @Option<Keyed>, when_busy: WhenBusy) -> ModuleOutcome
         let env: Vec<StrView> = as_strings(self.ctx.compile_env())
         var flags: Vec<StrView> = vec_new<StrView>()
         for flag in HOSTED_OBJ_FLAGS
@@ -217,7 +225,7 @@ impl Fixture
             query: @query,
             cache: Some(cache_at(self.dir.as_view())),
         }
-        compile_module(@self.ctx, self.src.as_view(), @spec, when_busy)
+        compile_module(@self.ctx, self.src.as_view(), keyed, @spec, when_busy)
 
     # `compile`, while another build holds the module's `key`. None when
     # the key could not be held.
@@ -292,6 +300,66 @@ fn test_a_module_that_may_not_wait_is_compiled_beside_its_holder() -> i32
             f.remove()
             assert name.eq("object"), "compiled here although the key is held"
             assert outcome_name(@again).eq("cached"), "and stored all the same"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+# Key the module of a fresh fixture `name`, write `text` to `moved` in its
+# src/ before it compiles, and put its source back after: whether the object
+# made in between was compiled, and whether one is now stored for the source
+# as it was keyed. None when the fixture could not be laid out.
+fn moved_under(name: StrView, module: StrView, moved: StrView,
+               text: StrView) -> Option<(bool, bool)>
+    let f: Fixture = fixture(name)?
+    let src_dir: String = path_join(f.dir.as_view(), "src")
+    let lib_dir: String = path_join(src_dir.as_view(), "src")
+    let six: String = path_join(src_dir.as_view(), "six.ritz")
+    if mkdir_all(lib_dir.as_view()).is_err() or write_file(six.as_view(), SIX).is_err()
+        return None
+    if write_file(f.src.as_view(), module).is_err()
+        return None
+    let keyed: Option<Keyed> = f.keyed()
+    if write_file(path_join(src_dir.as_view(), moved).as_view(), text).is_err()
+        return None
+    let made: ModuleOutcome = f.compile_keyed(@keyed, WhenBusy.Leave)
+    let cache: ObjectCache = cache_at(f.dir.as_view())
+    let obj: String = path_join(f.dir.as_view(), "fetched.o")
+    let stored: bool = match @keyed
+        Some(k) => cache.fetch(k.key.as_view(), obj.as_view())
+        None => return None
+    f.remove()
+    Some((outcome_name(@made).eq("object"), stored))
+
+const SIX: StrView = "pub fn six() -> i32\n    6\n"
+const IMPORTS_SIX: StrView = "import src.six { six }\n\npub fn seven() -> i32\n    six() + 1\n"
+
+[[test]]
+fn test_an_object_of_a_source_edited_since_it_was_keyed_is_not_stored() -> i32
+    match moved_under("edited", MODULE, "seven.ritz", "pub fn seven() -> i32\n    8\n")
+        Some(got) =>
+            assert got.0, "the edited source is compiled"
+            assert not got.1, "and not stored for the one that was keyed"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+[[test]]
+fn test_an_object_whose_import_was_edited_since_it_was_keyed_is_not_stored() -> i32
+    match moved_under("edited_import", IMPORTS_SIX, "six.ritz", "pub fn six() -> i32\n    60\n")
+        Some(got) =>
+            assert got.0, "the module is compiled against the edited import"
+            assert not got.1, "and not stored for the import that was keyed"
+        None =>
+            assert false, "the module and its compiler are laid out"
+    0
+
+# src/src/six.ritz is where the import is looked for first.
+[[test]]
+fn test_an_object_whose_import_was_shadowed_since_it_was_keyed_is_not_stored() -> i32
+    match moved_under("shadowed", IMPORTS_SIX, "src/six.ritz", "pub fn six() -> i32\n    60\n")
+        Some(got) =>
+            assert got.0, "the module is compiled against the file that shadows its import"
+            assert not got.1, "and not stored for the import that was keyed"
         None =>
             assert false, "the module and its compiler are laid out"
     0
