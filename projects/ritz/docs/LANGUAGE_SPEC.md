@@ -7771,6 +7771,49 @@ and an older one after it. A temporary in an `if` or `while`
 condition is dropped once the condition has been evaluated, before the
 branch is taken.
 
+A call or literal owns its operands only once all of them have been evaluated.
+Until then a `?` in one operand (§14.2) can still leave the function, so on
+that exit every operand already evaluated and every binding not yet moved drops
+exactly once:
+
+- an operand that is a binding, or a field of one, still belongs to that
+  binding, whichever side of the `?` it is on, and drops in the binding's place;
+- any other operand is a temporary, and drops by age as one.
+
+The default of `r.unwrap_or(d)` is no such operand of it: `d` runs only once `r`
+is spent (§14.1), so a `?` in `d` leaves nothing of `r` to drop.
+
+```ritz
+import ritzlib.result { Result }
+
+var ORDER: i64 = 0
+
+struct Tracked
+    id: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        ORDER = ORDER * 10 + self.id
+
+struct Entry
+    key: Tracked
+    size: i64
+    value: Tracked
+
+fn size_of(ok: bool) -> Result<i64, i64>
+    if ok then Ok(8) else Err(1)
+
+fn build(ok: bool) -> Result<i64, i64>
+    let value: Tracked = Tracked { id: 1 }
+    let entry: Entry = Entry { key: Tracked { id: 2 }, size: size_of(ok)?, value: value }
+    Ok(entry.size)
+
+pub fn main() -> i32
+    if build(false).is_ok()        # the key, a temporary, then `value`
+        return 1
+    return (ORDER - 21) as i32     # 0
+```
+
 ```ritz
 trait Drop
     fn drop(self: @&Self)

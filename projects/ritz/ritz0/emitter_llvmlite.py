@@ -952,6 +952,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._lent_temps: List[List[ir.AllocaInstr]] = []
         # (id of the expr, slot) of the last temporary _own_temporary kept.
         self._last_temp: Optional[Tuple[int, ir.AllocaInstr]] = None
+        # Operands of the calls and literals being emitted, by their
+        # `operands_key`: the drop flags to clear once one is complete, and the
+        # temporaries' slots it then owns (_release_operands).
+        self._late_moves: List[Tuple[int, List[ir.AllocaInstr]]] = []
+        self._held_operands: List[Tuple[int, ir.Value]] = []
         # Per open loop: len(_temp_frames) at the loop (see _loop_drop_depth).
         self._loop_temp_depth: List[int] = []
 
@@ -3868,13 +3873,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         the first registered enum with that variant name.
         """
         carrier = self._slot_carrier_ctor(expr, enum_type_name)
+        if carrier is None and isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
+            carrier = expr.func.name, expr.args, expr.span
         if carrier is not None:
             name, args, span = carrier
-            return self._emit_enum_variant_constructor_for_type(name, args, enum_type_name, span)
-        if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
-            variant_name = expr.func.name
-            return self._emit_enum_variant_constructor_for_type(variant_name, expr.args, enum_type_name, expr.span)
-        elif isinstance(expr, rast.Ident):
+            val = self._emit_enum_variant_constructor_for_type(name, args, enum_type_name, span)
+            self._finish_value(expr, val)
+            return val
+        if isinstance(expr, rast.Ident):
             # Unit variant without parens.  Its span locates a name the
             # slot's enum doesn't declare: `return Block` in an
             # `Option<i32>` fn is refused at `Block`.
@@ -4814,12 +4820,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """Clear (a move out, 0) or set (re-owned by assignment, 1) the drop
         flags of the field `expr` (`b.f.g`) of the binding `b` and of its
         parts, which go and come back with it (AGAST #2171, #2232)."""
+        for flag in self._field_flags_within(expr):
+            self.builder.store(ir.Constant(self.i1, value), flag)
+
+    def _field_flags_within(self, expr: rast.Field) -> List[ir.AllocaInstr]:
+        """The drop flags of the field `expr` of a binding and of its parts."""
         path = field_path(expr)
         if path is None or self.builder.block.is_terminated:
-            return
-        for fpath, flag in self._field_flags_of(path[0]).items():
-            if path_within(fpath, path[1]):
-                self.builder.store(ir.Constant(self.i1, value), flag)
+            return []
+        return [flag for fpath, flag in self._field_flags_of(path[0]).items()
+                if path_within(fpath, path[1])]
 
     def _store_reach(self, place: rast.Expr) -> Optional[str]:
         """How the store target `place` is reached, by the nearest indirection
@@ -4987,8 +4997,49 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         at run time also covers a move on only some paths."""
         if getattr(expr, 'moves_binding', False):
             flag = self._drop_flag_of(expr.name)
-            if flag is not None:
+            if flag is None:
+                return
+            key = getattr(expr, 'moves_late', None)
+            if key is None:
                 self.builder.store(ir.Constant(self.i1, 0), flag)
+            else:
+                self._late_moves.append((key, [flag]))
+
+    def _note_field_move(self, expr: rast.Field) -> None:
+        """`expr` moves a field out of its binding: the binding's drop must
+        skip it, from here or, with a later operand that can exit, from when
+        its call or literal is complete."""
+        flags = self._field_flags_within(expr)
+        key = getattr(expr, 'moves_late', None)
+        if key is not None:
+            self._late_moves.append((key, flags))
+            return
+        for flag in flags:
+            self.builder.store(ir.Constant(self.i1, 0), flag)
+
+    def _release_operands(self, taker: rast.Expr) -> None:
+        """The call or literal `taker` is complete, so it owns its operands
+        (move_checker._hold_operands): the bindings they were moved out of no
+        longer do, and the ones held as temporaries are no longer ours."""
+        key = getattr(taker, 'operands_key', None)
+        if key is None:
+            return
+        for moved_for, flags in self._late_moves:
+            if moved_for == key:
+                for flag in flags:
+                    self.builder.store(ir.Constant(self.i1, 0), flag)
+        self._late_moves = [m for m in self._late_moves if m[0] != key]
+        done = {id(slot) for held_for, slot in self._held_operands if held_for == key}
+        self._held_operands = [h for h in self._held_operands if h[0] != key]
+        for frame in self._temp_frames:
+            frame[:] = [entry for entry in frame if id(entry[0]) not in done]
+
+    def _finish_value(self, expr: rast.Expr, val: ir.Value) -> Optional[ir.Value]:
+        """`expr` is evaluated to `val`: it owns its operands, and gets an
+        owner itself if it is a temporary or a held operand. Returns the slot
+        that owns it, if any."""
+        self._release_operands(expr)
+        return self._own_temporary(expr, val)
 
     def _drop_loop_scopes(self) -> None:
         """break / continue: drop the scopes and temporaries opened inside the
@@ -5049,23 +5100,33 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _own_temporary(self, expr: rast.Expr, val: ir.Value) -> Optional[ir.Value]:
         """A move-only value nobody takes ownership of (the move checker
         marked `expr.drop_temp` with its type) is a temporary: keep a copy
-        for the innermost temporary frame to drop (§13.6, AGAST #2161).
+        for the innermost temporary frame to drop (§13.6, AGAST #2161). So is
+        an operand held for its call or literal (`expr.hold_type`), until
+        _release_operands.
         Returns the slot holding that copy, if there is one."""
-        ty = getattr(expr, 'drop_temp', None)
+        ty = getattr(expr, 'drop_temp', None) or getattr(expr, 'hold_type', None)
         if (ty is None or not self._temp_frames or not self.drop_scope_stack
                 or self.current_fn is None or val is None
                 or isinstance(val.type, ir.VoidType)
                 or self.builder.block.is_terminated):
             return None
         slot = self._alloca_in_entry_block(val.type, "tmp.drop")
-        flag = self._new_drop_flag("tmp")
         self.builder.store(val, slot)
+        self._own_slot(expr, slot, ty)
+        return slot
+
+    def _own_slot(self, expr: rast.Expr, slot: ir.Value, ty: rast.Type) -> None:
+        """The temporary or held operand `expr`, a `ty`, is in `slot`: the
+        innermost temporary frame drops it there."""
+        flag = self._new_drop_flag("tmp")
         self.builder.store(ir.Constant(self.i1, 1), flag)
         self.drop_flags[id(slot)] = flag
         self._drop_seq += 1
         self._temp_frames[-1].append((slot, flag, ty, self._drop_seq))
         self._last_temp = (id(expr), slot)
-        return slot
+        key = getattr(expr, 'held_for', None)
+        if key is not None:
+            self._held_operands.append((key, slot))
 
     def _drop_temp_frame(self, frame) -> None:
         """Drop a frame's live temporaries, newest first. Each flag is
@@ -6235,6 +6296,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._loop_drop_depth.clear()
         self._loop_temp_depth.clear()
         self._temp_frames.clear()
+        self._late_moves.clear()
+        self._held_operands.clear()
         self._drop_seq = 0
         self.simd_expected_type = None  # Clear SIMD type context from previous function
         self.expected_ritz_type = None  # Expected Ritz type of the value being emitted
@@ -9914,7 +9977,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(it, rast.Ident):
             self._note_move(it)
         elif isinstance(it, rast.Field) and getattr(it, 'moves_field', False):
-            self._set_field_flag(it, 0)
+            self._note_field_move(it)
         self._reading_place = 1
         try:
             addr = self._emit_lvalue_addr(it)
@@ -12996,6 +13059,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 or self._sret_struct_type(ty) is None):
             return False
         self._emit_struct_lit_into(expr, dest)
+        self._release_operands(expr)
+        if getattr(expr, 'hold_type', None) is not None:
+            self._own_slot(expr, dest, expr.hold_type)
         return True
 
     def _emit_struct_lit_into(self, expr: rast.StructLit, dest: ir.Value) -> None:
@@ -13220,8 +13286,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         the entire struct into a register (which can crash LLVM for large structs).
         """
         if getattr(expr, 'moves_field', False):
-            # Moved out: the binding's drop must skip it.
-            self._set_field_flag(expr, 0)
+            self._note_field_move(expr)
         # `m.K` / `m.f`: no `module.item` access (§15.3).  Was a
         # flat lookup of K, so it compiled while `m.f()` did not.
         if isinstance(expr.expr, rast.Ident):

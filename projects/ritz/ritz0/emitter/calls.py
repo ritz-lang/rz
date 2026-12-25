@@ -795,7 +795,7 @@ class CallEmitter:
         if receiver_is_lvalue:
             self._evaluate_place_operands(expr.expr)
         receiver_probe = self._emit_expr_core(expr.expr)
-        receiver_slot = self._own_temporary(expr.expr, receiver_probe)
+        receiver_slot = self._finish_value(expr.expr, receiver_probe)
         self._evaluated_once[id(expr.expr)] = receiver_probe
         # `mw().p.get()`: a field of an rvalue is a value, not a place,
         # so it's lent as any rvalue is, from a spill.

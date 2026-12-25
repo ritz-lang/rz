@@ -13,7 +13,8 @@ This runs after parsing/name resolution, before code generation.
 """
 
 import copy
-from typing import Dict, Set, List, Optional, Tuple
+import itertools
+from typing import Dict, Set, List, NamedTuple, Optional, Tuple
 import array_rules
 from instance_site import add_notes
 import ref_rules
@@ -27,6 +28,19 @@ from move_state import (  # noqa: F401 (re-exported)
     _is_lending_param, _lends_mut, MoveTypes, _type_key, _subst,
 )
 from move_walk import MoveWalk
+
+
+# Ties a call's or literal's marked operands to it, for the emitter. Unique
+# across checkers: a node's marks outlive the checker that made them.
+_operand_keys = itertools.count(1)
+
+
+class Operand(NamedTuple):
+    """One operand of a call or literal, once checked."""
+    expr: rast.Expr
+    taken: bool                      # by value: the call or literal owns it
+    slot_type: Optional[rast.Type]   # what the slot it fills declares, if known
+    can_exit: bool                   # a `?` in it can leave the function
 
 
 class MoveChecker(MoveWalk):
@@ -93,6 +107,8 @@ class MoveChecker(MoveWalk):
         self._loop_scopes: List[Scope] = []
         # Defers already refused, so one reached by several exits is one error.
         self._refused_defers: Set[int] = set()
+        # How many `?`s the walk has met: an operand that raises it can exit.
+        self._tries = 0
 
     def check(self, module: rast.Module) -> List[OwnershipError]:
         """Check ownership rules for a module.
@@ -596,6 +612,69 @@ class MoveChecker(MoveWalk):
         if self.types.is_move_only(ty):
             expr.drop_temp = ty
 
+    def _check_operand(self, operand: rast.Expr, taken: bool,
+                       slot_type: Optional[rast.Type] = None) -> Operand:
+        """Check one operand of a call or literal, which takes it by value or
+        only borrows it, into a slot declared `slot_type` (None: unknown)."""
+        tries = self._tries
+        self._check_expr(operand, is_move_context=taken)
+        return Operand(operand, taken, slot_type, self._tries > tries)
+
+    def _hold_operands(self, taker: rast.Expr, operands: List[Operand]) -> None:
+        """Mark the operands of `taker`, a call or literal, that need an owner
+        while a later operand's `?` can still leave the function (§13.6).
+
+        `operands` are in evaluation order. A binding, or a field of one,
+        keeps its owner until `taker` is complete (`moves_late`); any other
+        move-only value is held as a temporary until then (`hold_type`).
+        `operands_key` ties both to `taker` for the emitter. A block can't
+        open inside `(`, `{` or `[`, so a `?` is the only exit an operand can
+        hold."""
+        exits = [i for i, op in enumerate(operands) if op.can_exit]
+        if not exits:
+            return
+        if getattr(taker, 'operands_key', None) is None:
+            taker.operands_key = next(_operand_keys)
+        for op in operands[:exits[-1]]:
+            if op.taken:
+                self._hold_operand(op, taker.operands_key)
+
+    def _payload_slots(self, call: rast.Expr) -> List[rast.Type]:
+        """The payload types of the variant that `call` builds, `V(..)` or
+        `E.V(..)`: of its own type's, else of the only non-generic enum that
+        declares V. Empty when it builds none."""
+        if isinstance(call, rast.MethodCall):
+            ty = self.types.variant_value_type(call, lambda _name: False)
+            return (ty and self._variant_fields(ty, call.method)) or []
+        if not isinstance(call.func, rast.Ident):
+            return []
+        name = call.func.name
+        fields = self._variant_fields(self._infer_expr_type(call), name)
+        if fields is None:
+            owners = [ed for ed in self.types.enums.values() if not ed.type_params
+                      and any(v.name == name for v in ed.variants)]
+            if len(owners) == 1:
+                fields = next(v.fields for v in owners[0].variants if v.name == name)
+        return fields or []
+
+    def _hold_operand(self, op: Operand, key: int) -> None:
+        """Mark one operand that `taker` (its `operands_key`: `key`) takes."""
+        place = op.expr
+        while isinstance(place, (rast.Grouped, rast.Cast)):
+            place = place.expr
+        if isinstance(place, rast.Ident) or getattr(place, 'moves_field', False):
+            place.moves_late = key
+            return
+        value = op.expr
+        while isinstance(value, rast.Grouped):
+            value = value.expr
+        # An `if` is typed by the pass, though EXPR_TYPES leaves it out.
+        for ty in (self._infer_expr_type(value), self._type_from_table(value), op.slot_type):
+            if ty is not None and self.types.is_move_only(ty):
+                value.hold_type = ty
+                value.held_for = key
+                return
+
     def _fill_value_type(self, value: rast.Expr) -> Optional[rast.Type]:
         """The type of a fill's value: a binding, call or literal as
         `_infer_expr_type` has it, else a place (`*p`, `p[i]`)."""
@@ -615,6 +694,15 @@ class MoveChecker(MoveWalk):
         return (isinstance(expr, (rast.Call, rast.MethodCall))
                 and isinstance(
                     self.types.resolve(self._infer_expr_type(expr)), rast.ArrayType))
+
+    @staticmethod
+    def _lent_value(expr: rast.Expr) -> rast.Expr:
+        """What `expr` borrows (`v` of `@v`), or `expr` itself."""
+        while isinstance(expr, rast.Grouped):
+            expr = expr.expr
+        if isinstance(expr, rast.UnaryOp) and expr.op in ('@', '&', '@&', '&mut'):
+            return expr.operand
+        return expr
 
     @staticmethod
     def _unmark_temporary(expr: rast.Expr) -> None:
@@ -989,6 +1077,23 @@ class MoveChecker(MoveWalk):
             found.append(params[i] if i < len(params) else None)
         return found
 
+    def _method_receiver_type(self, call: rast.MethodCall) -> Optional[rast.Type]:
+        """The type `call`'s method is looked up on. Auto-deref means the
+        receiver may be a pointer to it."""
+        ty = self._static_receiver_type(call)
+        if ty is None:
+            ty = self._receiver_type(call.expr)
+        while isinstance(ty, (rast.PtrType, rast.RefType)):
+            ty = self.types.resolve(ty.inner)
+        return ty
+
+    def _calls_fn_field(self, call: rast.MethodCall) -> bool:
+        """`h.f(x)` calls the fn value in h's field `f`, not a method."""
+        ty = self._method_receiver_type(call)
+        return (isinstance(ty, rast.NamedType)
+                and not self.type_methods.get((ty.name, call.method))
+                and any(name == call.method for name, _ in self.types.struct_fields(ty)))
+
     def _method_arg_moves(self, call: rast.MethodCall, i: int) -> bool:
         """Does argument `i` of `call` move? A receiver type the method is
         known on answers from that type's own param (see below); otherwise
@@ -999,12 +1104,10 @@ class MoveChecker(MoveWalk):
         methods. `Vec<u8>.push(item: u8)` and `Vec<*u8>.push(item: *u8)` share
         the name, and a `*T` param reads as lending, so a `v.push(x)` argument
         was taken as lent and `x` was dropped after being copied into the Vec
-        (AGAST #4537). Auto-deref means the receiver may be a pointer."""
-        ty = self._static_receiver_type(call)
-        if ty is None:
-            ty = self._receiver_type(call.expr)
-        while isinstance(ty, (rast.PtrType, rast.RefType)):
-            ty = self.types.resolve(ty.inner)
+        (AGAST #4537)."""
+        if self._calls_fn_field(call):
+            return True     # as an argument of any other fn value does
+        ty = self._method_receiver_type(call)
         if isinstance(ty, rast.NamedType):
             cands = self.type_methods.get((ty.name, call.method))
             if cands:
@@ -1021,6 +1124,8 @@ class MoveChecker(MoveWalk):
 
     def _method_param(self, call: rast.MethodCall, i: int) -> Optional[rast.Param]:
         """Param `i` of the method `call` can only mean, or None."""
+        if self._calls_fn_field(call):
+            return None
         params = self._method_arg_params(call, i)
         return params[0] if len(params) == 1 else None
 
@@ -1099,10 +1204,7 @@ class MoveChecker(MoveWalk):
             scrut = scrut.expr
         # A constructor (`Some(make(1))`, `@Full(make(1))`) builds a value
         # only the match holds, borrowed or not.
-        built = scrut
-        if isinstance(built, rast.UnaryOp) and built.op in ('@', '&', '@&', '&mut'):
-            built = built.operand
-        ctor = self._ctor_type(built)
+        ctor = self._ctor_type(self._lent_value(scrut))
         if ctor is not None:
             return ctor if self.types.is_move_only(ctor) else None
         if isinstance(scrut, rast.Ident):

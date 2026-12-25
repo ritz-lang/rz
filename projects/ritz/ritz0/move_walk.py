@@ -601,11 +601,15 @@ class MoveWalk:
         params = (self.fn_params.get(expr.func.name)
                   if isinstance(expr.func, rast.Ident) else None)
         self._in_args += 1
+        slots = [p.type for p in params] if params else self._payload_slots(expr)
+        operands = []
         for i, arg in enumerate(expr.args):
             param = params[i] if params and i < len(params) else None
-            self._check_expr(arg, is_move_context=not _is_lending_param(param))
+            operands.append(self._check_operand(
+                arg, not _is_lending_param(param), slots[i] if i < len(slots) else None))
             self._check_place_borrow(arg, param)
         self._in_args -= 1
+        self._hold_operands(expr, operands)
 
         # Release borrows that were created for this call
         # (borrows don't outlive the call unless stored somewhere)
@@ -619,7 +623,7 @@ class MoveWalk:
         unwraps = self._intrinsic_consumes_receiver(expr)
         by_value = (self._method_takes_self(expr) or self._takes_place_behind(expr)
                     or unwraps)
-        self._check_expr(expr.expr, is_move_context=by_value)
+        operands = [self._check_operand(expr.expr, by_value)]
         self._check_ref_receiver(expr)
         # A receiver taken `self: @&T` or `self:& T` is a mutable borrow of
         # its place.
@@ -627,16 +631,22 @@ class MoveWalk:
             self._check_mut_use(self._loan_place(expr.expr), expr.expr.span, "borrow")
         borrow_states_before = self._save_borrow_states()
         # `E.V(args)` builds a variant, which owns its payload.
-        args_move = self.types.variant_value_type(
+        is_variant = self.types.variant_value_type(
             expr, lambda n: self.scope.lookup(n) is not None) is not None
         # `unwrap_or`'s default is the call's value, imported from ritzlib or not.
-        if expr.method == 'unwrap_or' and self._carrier_fields(expr.expr):
-            args_move = True
+        lazy_default = expr.method == 'unwrap_or' and bool(self._carrier_fields(expr.expr))
         self._in_args += 1
+        slots = self._payload_slots(expr) if is_variant else []
         for i, arg in enumerate(expr.args):
-            self._check_expr(arg, is_move_context=args_move or self._method_arg_moves(expr, i))
-            self._check_place_borrow(arg, self._method_param(expr, i))
+            param = self._method_param(expr, i)
+            slot = slots[i] if i < len(slots) else param.type if param else None
+            taken = is_variant or lazy_default or self._method_arg_moves(expr, i)
+            operands.append(self._check_operand(arg, taken, slot))
+            self._check_place_borrow(arg, param)
         self._in_args -= 1
+        # The default runs once the carrier is spent, so nothing is left to hold.
+        if not lazy_default:
+            self._hold_operands(expr, operands)
         self._restore_borrow_states(borrow_states_before)
         self._mark_temporary(expr, is_move_context)
 
@@ -748,15 +758,27 @@ class MoveWalk:
                 self._check_expr(bound, is_move_context=False)
 
     def _expr_struct_lit(self, expr: rast.StructLit, is_move_context: bool) -> None:
-        for _, value in expr.fields:
-            self._check_expr(value, is_move_context=True)
+        slots = dict(self.types.struct_fields(self._infer_expr_type(expr)))
+        operands = []
+        for name, value in expr.fields:
+            operands.append(self._check_operand(value, True, slots.get(name)))
+        self._hold_operands(expr, operands)
         self._mark_temporary(expr, is_move_context)
 
     def _expr_elements(self, expr, is_move_context: bool) -> None:
         """An array or tuple literal owns its elements, wherever the literal
         itself goes (AGAST #2238)."""
-        for element in expr.elements:
-            self._check_expr(element, is_move_context=True)
+        ty = self.types.resolve(self._infer_expr_type(expr))
+        if isinstance(ty, rast.ArrayType):
+            slots = [ty.inner] * len(expr.elements)
+        elif isinstance(ty, rast.TupleType) and len(ty.elements) == len(expr.elements):
+            slots = ty.elements
+        else:
+            slots = [None] * len(expr.elements)
+        operands = []
+        for element, slot in zip(expr.elements, slots):
+            operands.append(self._check_operand(element, True, slot))
+        self._hold_operands(expr, operands)
         self._mark_temporary(expr, is_move_context)
 
     def _expr_interp_string(self, expr: rast.InterpString, is_move_context: bool) -> None:
@@ -783,6 +805,8 @@ class MoveWalk:
         # The match owns a scrutinee it moved.
         owned = self._owned_scrutinee_type(expr.expr)
         expr.owns_scrutinee = owned
+        if owned is not None:
+            self._unmark_temporary(self._lent_value(expr.expr))
         lent = None if owned is not None else self._lent_scrutinee_type(expr.expr)
         # Each arm starts from the state before the match. After it, a
         # binding is moved if an arm that falls through moved it; an arm
@@ -837,6 +861,7 @@ class MoveWalk:
         # the returned Err even when the expression's value is discarded, so
         # the carrier is moved, not dropped at its scope end.
         self._check_expr(expr.expr, is_move_context=True)
+        self._tries += 1
         # The Err path returns through every block's defers; the Ok path
         # goes on, so their moves don't carry past the `?`.
         if self._defers and any(self._defers):

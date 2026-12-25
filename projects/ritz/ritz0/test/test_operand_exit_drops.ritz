@@ -1,0 +1,532 @@
+# A `?` in one operand of a call or literal can leave before the others have a
+# new owner: each of them still drops exactly once (LANGUAGE_SPEC §13.6).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The numbers of the values dropped, one digit each, in order.
+var ORDER: i64 = 0
+
+struct Tracked
+    n: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        ORDER = ORDER * 10 + self.n
+
+impl Tracked
+    fn plus(self: Tracked, a: i64) -> i64
+        self.n + a
+
+struct Pair
+    a: i64
+    inner: Tracked
+
+struct Riap
+    inner: Tracked
+    a: i64
+
+struct Three
+    x: Tracked
+    a: i64
+    y: Tracked
+
+# Too large to return in registers: a literal of it is built in place.
+struct Large
+    inner: Tracked
+    pad: [40]i64
+
+struct LargeRiap
+    large: Large
+    a: i64
+
+struct OptionRiap
+    inner: Option<Tracked>
+    a: i64
+
+struct Callback
+    run: fn(Tracked, i64) -> i64
+
+enum Event
+    Moved(Tracked, i64)
+    Shared(Option<Tracked>, i64)
+    Empty
+
+fn make(n: i64) -> Tracked
+    Tracked { n: n }
+
+fn get(ok: bool) -> Result<i64, i64>
+    if ok then Ok(1) else Err(2)
+
+fn try_make(ok: bool, n: i64) -> Result<Tracked, i64>
+    if ok then Ok(make(n)) else Err(2)
+
+fn take_last(a: i64, t: Tracked) -> i64
+    a + t.n
+
+fn take_first(t: Tracked, a: i64) -> i64
+    a + t.n
+
+fn take_option(o: Option<Tracked>, a: i64) -> i64
+    match o
+        Some(t) => a + t.n
+        None => a
+
+fn take_pair(p: Pair, a: i64) -> i64
+    p.a + p.inner.n + a
+
+fn take_two(ts: [2]Tracked, a: i64) -> i64
+    ts[0].n + ts[1].n + a
+
+# What dropped while `r` was computed, which must have left through its `?`.
+[[test_helper]]
+fn order_on_exit(r: Result<i64, i64>) -> i64
+    assert r.is_err(), "the `?` leaves"
+    let order: i64 = ORDER
+    ORDER = 0
+    order
+
+# What dropped while `r` was computed, which must have run to its end.
+[[test_helper]]
+fn order_on_ok(r: Result<i64, i64>) -> i64
+    assert r.is_ok(), "no `?` leaves"
+    let order: i64 = ORDER
+    ORDER = 0
+    order
+
+fn literal_moves_last(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let p: Pair = Pair { a: get(ok)?, inner: t }
+    Ok(p.a)
+
+fn literal_moves_first(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let p: Riap = Riap { inner: t, a: get(ok)? }
+    Ok(p.a)
+
+fn call_moves_last(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_last(get(ok)?, t))
+
+fn call_moves_first(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_first(t, get(ok)?))
+
+[[test]]
+fn test_literal_operand_drops_once_when_a_later_one_exits() -> i32
+    assert order_on_exit(literal_moves_first(false)) == 1
+    assert order_on_ok(literal_moves_first(true)) == 1
+    0
+
+[[test]]
+fn test_literal_operand_drops_once_when_an_earlier_one_exits() -> i32
+    assert order_on_exit(literal_moves_last(false)) == 1
+    assert order_on_ok(literal_moves_last(true)) == 1
+    0
+
+[[test]]
+fn test_argument_drops_once_when_a_later_one_exits() -> i32
+    assert order_on_exit(call_moves_first(false)) == 1
+    assert order_on_ok(call_moves_first(true)) == 1
+    0
+
+[[test]]
+fn test_argument_drops_once_when_an_earlier_one_exits() -> i32
+    assert order_on_exit(call_moves_last(false)) == 1
+    assert order_on_ok(call_moves_last(true)) == 1
+    0
+
+fn moves_around(ok: bool) -> Result<i64, i64>
+    let x: Tracked = make(1)
+    let y: Tracked = make(2)
+    let t: Three = Three { x: x, a: get(ok)?, y: y }
+    Ok(t.a)
+
+[[test]]
+fn test_locals_moved_on_both_sides_drop_in_reverse_declaration_order() -> i32
+    assert order_on_exit(moves_around(false)) == 21
+    assert order_on_ok(moves_around(true)) == 12
+    0
+
+fn temporary_argument(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let sum: i64 = take_first(make(2), get(ok)?)
+    Ok(sum + t.n)
+
+fn temporary_field(ok: bool) -> Result<i64, i64>
+    let p: Riap = Riap { inner: make(1), a: get(ok)? }
+    Ok(p.a)
+
+fn large_temporary_field(ok: bool) -> Result<i64, i64>
+    let p: LargeRiap = LargeRiap { large: Large { inner: make(1), pad: [0; 40] }, a: get(ok)? }
+    Ok(p.a)
+
+fn option_field(ok: bool) -> Result<i64, i64>
+    let p: OptionRiap = OptionRiap { inner: Some(make(1)), a: get(ok)? }
+    Ok(p.a)
+
+fn tried_argument(ok: bool) -> Result<i64, i64>
+    Ok(take_first(try_make(true, 1)?, get(ok)?))
+
+[[test]]
+fn test_temporary_operand_drops_once_when_a_later_one_exits() -> i32
+    assert order_on_exit(temporary_argument(false)) == 21
+    assert order_on_ok(temporary_argument(true)) == 21
+    assert order_on_exit(temporary_field(false)) == 1
+    assert order_on_ok(temporary_field(true)) == 1
+    assert order_on_exit(large_temporary_field(false)) == 1
+    assert order_on_ok(large_temporary_field(true)) == 1
+    assert order_on_exit(option_field(false)) == 1
+    assert order_on_ok(option_field(true)) == 1
+    assert order_on_exit(tried_argument(false)) == 1
+    assert order_on_ok(tried_argument(true)) == 1
+    0
+
+fn nested_literal(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_pair(Pair { a: 3, inner: t }, get(ok)?))
+
+fn nested_call(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    Ok(take_first(u, take_first(t, get(ok)?)))
+
+fn finished_call(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_first(t, 0) + get(ok)?)
+
+[[test]]
+fn test_nested_operands_drop_once() -> i32
+    assert order_on_exit(nested_literal(false)) == 1
+    assert order_on_ok(nested_literal(true)) == 1
+    assert order_on_exit(nested_call(false)) == 21
+    assert order_on_ok(nested_call(true)) == 12
+    0
+
+[[test]]
+fn test_operand_of_a_finished_call_is_not_dropped_again() -> i32
+    assert order_on_exit(finished_call(false)) == 1
+    assert order_on_ok(finished_call(true)) == 1
+    0
+
+fn field_first(ok: bool) -> Result<i64, i64>
+    let p: Pair = Pair { a: 3, inner: make(1) }
+    Ok(take_first(p.inner, get(ok)?))
+
+fn field_last(ok: bool) -> Result<i64, i64>
+    let p: Pair = Pair { a: 3, inner: make(1) }
+    Ok(take_last(get(ok)?, p.inner))
+
+[[test]]
+fn test_moved_field_drops_once_with_its_binding() -> i32
+    assert order_on_exit(field_first(false)) == 1
+    assert order_on_ok(field_first(true)) == 1
+    assert order_on_exit(field_last(false)) == 1
+    assert order_on_ok(field_last(true)) == 1
+    0
+
+fn payload(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    match Event.Moved(t, get(ok)?)
+        Moved(moved, a) => Ok(moved.n + a)
+        Shared(_, a) => Ok(a)
+        Empty => Ok(0)
+
+fn temporary_payload(ok: bool) -> Result<i64, i64>
+    match Event.Moved(make(1), get(ok)?)
+        Moved(moved, a) => Ok(moved.n + a)
+        Shared(_, a) => Ok(a)
+        Empty => Ok(0)
+
+fn local_in_a_variant(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let event: Event = Event.Shared(Some(t), get(ok)?)
+    Ok(1)
+
+fn variant_in_a_variant(ok: bool) -> Result<i64, i64>
+    match Shared(Some(make(1)), get(ok)?)
+        Moved(moved, a) => Ok(moved.n + a)
+        Shared(_, a) => Ok(a)
+        Empty => Ok(0)
+
+fn finished_variant(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_option(Some(t), get(ok)?))
+
+[[test]]
+fn test_variant_payload_drops_once() -> i32
+    assert order_on_exit(payload(false)) == 1
+    assert order_on_ok(payload(true)) == 1
+    assert order_on_exit(temporary_payload(false)) == 1
+    assert order_on_ok(temporary_payload(true)) == 1
+    assert order_on_exit(local_in_a_variant(false)) == 1
+    assert order_on_ok(local_in_a_variant(true)) == 1
+    assert order_on_exit(variant_in_a_variant(false)) == 1
+    assert order_on_ok(variant_in_a_variant(true)) == 1
+    assert order_on_exit(finished_variant(false)) == 1
+    assert order_on_ok(finished_variant(true)) == 1
+    0
+
+fn borrowed_scrutinee(ok: bool) -> Result<i64, i64>
+    match @Moved(make(1), get(ok)?)
+        Moved(moved, a) => Ok(moved.n + a)
+        Shared(_, a) => Ok(a)
+        Empty => Ok(0)
+
+fn size_of_event(event: @Event, size: i64) -> i64
+    match event
+        Moved(_, a) => a + size
+        Shared(_, a) => a + size
+        Empty => size
+
+fn lent_variant_beside_an_exit(ok: bool) -> Result<i64, i64>
+    Ok(size_of_event(@Moved(make(1), 1), get(ok)?))
+
+fn lent_variant_around_an_exit(ok: bool) -> Result<i64, i64>
+    Ok(size_of_event(@Event.Moved(make(1), get(ok)?), 1))
+
+[[test]]
+fn test_borrowed_variant_drops_once() -> i32
+    assert order_on_exit(borrowed_scrutinee(false)) == 1
+    assert order_on_ok(borrowed_scrutinee(true)) == 1
+    assert order_on_exit(lent_variant_beside_an_exit(false)) == 1
+    assert order_on_ok(lent_variant_beside_an_exit(true)) == 1
+    assert order_on_exit(lent_variant_around_an_exit(false)) == 1
+    assert order_on_ok(lent_variant_around_an_exit(true)) == 1
+    0
+
+fn receiver(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(t.plus(get(ok)?))
+
+fn temporary_receiver(ok: bool) -> Result<i64, i64>
+    Ok(make(1).plus(get(ok)?))
+
+[[test]]
+fn test_receiver_taken_by_value_drops_once() -> i32
+    assert order_on_exit(receiver(false)) == 1
+    assert order_on_ok(receiver(true)) == 1
+    assert order_on_exit(temporary_receiver(false)) == 1
+    assert order_on_ok(temporary_receiver(true)) == 1
+    0
+
+fn argument_of_fn_value(ok: bool) -> Result<i64, i64>
+    let run: fn(Tracked, i64) -> i64 = take_first
+    Ok(run(if ok then make(1) else make(2), get(ok)?))
+
+fn argument_of_fn_field(ok: bool) -> Result<i64, i64>
+    let callback: Callback = Callback { run: take_first }
+    let t: Tracked = make(1)
+    Ok(callback.run(t, 0) + callback.run(make(2), get(ok)?))
+
+[[test]]
+fn test_argument_of_a_fn_value_drops_once() -> i32
+    assert order_on_exit(argument_of_fn_value(false)) == 2
+    assert order_on_ok(argument_of_fn_value(true)) == 1
+    assert order_on_exit(argument_of_fn_field(false)) == 12
+    assert order_on_ok(argument_of_fn_field(true)) == 12
+    0
+
+fn array_elements(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let ts: [3]Tracked = [t, make(2), try_make(ok, 3)?]
+    Ok(ts[0].n)
+
+fn carrier_of_unwrap_or(held: bool, ok: bool) -> Result<i64, i64>
+    let t: Tracked = try_make(held, 1).unwrap_or(try_make(ok, 2)?)
+    Ok(t.n)
+
+fn refuse(n: i64) -> Result<Tracked, Tracked>
+    Err(make(n))
+
+fn error_of_unwrap_or(ok: bool) -> Result<i64, i64>
+    let r: Result<Tracked, Tracked> = refuse(3)
+    let t: Tracked = r.unwrap_or(try_make(ok, 2)?)
+    Ok(t.n)
+
+[[test]]
+fn test_carrier_of_unwrap_or_is_spent_before_its_default_exits() -> i32
+    assert order_on_ok(carrier_of_unwrap_or(true, false)) == 1
+    assert order_on_exit(carrier_of_unwrap_or(false, false)) == 0
+    assert order_on_ok(carrier_of_unwrap_or(false, true)) == 2
+    assert order_on_exit(error_of_unwrap_or(false)) == 3
+    assert order_on_ok(error_of_unwrap_or(true)) == 32
+    0
+
+fn before_a_default(held: bool, ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_first(t, get(held).unwrap_or(get(ok)?)))
+
+fn after_a_default(held: bool, ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    Ok(take_last(get(held).unwrap_or(get(ok)?), t))
+
+[[test]]
+fn test_operand_beside_an_unwrap_or_drops_once_when_its_default_exits() -> i32
+    assert order_on_exit(before_a_default(false, false)) == 1
+    assert order_on_ok(before_a_default(true, false)) == 1
+    assert order_on_ok(before_a_default(false, true)) == 1
+    assert order_on_exit(after_a_default(false, false)) == 1
+    assert order_on_ok(after_a_default(true, false)) == 1
+    assert order_on_ok(after_a_default(false, true)) == 1
+    0
+
+fn default_then_exit(held: bool, ok: bool) -> Result<i64, i64>
+    let d: Tracked = make(2)
+    Ok(take_first(try_make(held, 1).unwrap_or(d), get(ok)?))
+
+[[test]]
+fn test_default_taken_or_not_drops_once_when_a_later_operand_exits() -> i32
+    assert order_on_exit(default_then_exit(false, false)) == 2
+    assert order_on_exit(default_then_exit(true, false)) == 12
+    assert order_on_ok(default_then_exit(false, true)) == 2
+    assert order_on_ok(default_then_exit(true, true)) == 12
+    0
+
+fn keep(t: Tracked, _size: i64) -> Tracked
+    t
+
+fn operand_in_a_default(held: bool, ok: bool) -> Result<i64, i64>
+    let d: Tracked = make(2)
+    let t: Tracked = try_make(held, 1).unwrap_or(keep(d, get(ok)?))
+    Ok(t.n)
+
+[[test]]
+fn test_operand_inside_a_default_drops_once() -> i32
+    assert order_on_exit(operand_in_a_default(false, false)) == 2
+    assert order_on_ok(operand_in_a_default(true, false)) == 12
+    assert order_on_ok(operand_in_a_default(false, true)) == 2
+    0
+
+fn unannotated_array(ok: bool) -> Result<i64, i64>
+    let ts = [make(1), if ok then make(2) else make(4), try_make(ok, 3)?]
+    Ok(ts[0].n)
+
+fn array_argument(ok: bool) -> Result<i64, i64>
+    Ok(take_two([make(1), make(2)], get(ok)?))
+
+fn tuple_elements(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let pair: (Tracked, i64) = (t, get(ok)?)
+    Ok(pair.1)
+
+[[test]]
+fn test_array_and_tuple_elements_drop_once() -> i32
+    assert order_on_exit(array_elements(false)) == 21
+    assert order_on_ok(array_elements(true)) == 123
+    assert order_on_exit(unannotated_array(false)) == 41
+    assert order_on_ok(unannotated_array(true)) == 123
+    assert order_on_exit(array_argument(false)) == 12
+    assert order_on_ok(array_argument(true)) == 12
+    assert order_on_exit(tuple_elements(false)) == 1
+    assert order_on_ok(tuple_elements(true)) == 1
+    0
+
+fn exit_in_a_branch(ok: bool, asks: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    let r: Three = Three { x: t, a: if asks then get(ok)? else 5, y: u }
+    Ok(r.a)
+
+fn picked_operand(ok: bool, first: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    Ok(take_first(if first then t else u, get(ok)?))
+
+[[test]]
+fn test_exit_in_one_branch_of_an_operand() -> i32
+    assert order_on_exit(exit_in_a_branch(false, true)) == 21
+    assert order_on_ok(exit_in_a_branch(true, true)) == 12
+    assert order_on_ok(exit_in_a_branch(false, false)) == 12
+    0
+
+[[test]]
+fn test_operand_picked_by_a_condition_drops_once() -> i32
+    assert order_on_exit(picked_operand(false, true)) == 12
+    assert order_on_exit(picked_operand(false, false)) == 21
+    assert order_on_ok(picked_operand(true, true)) == 12
+    assert order_on_ok(picked_operand(true, false)) == 21
+    0
+
+fn maybe(some: bool) -> Option<i64>
+    if some then Some(1) else None
+
+fn exits_on_none(some: bool) -> Option<i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    Some(take_first(t, maybe(some)?) + take_first(u, 0))
+
+[[test]]
+fn test_operands_drop_once_when_an_option_exits() -> i32
+    ORDER = 0
+    assert exits_on_none(false).is_none(), "the `?` leaves"
+    assert ORDER == 21
+    ORDER = 0
+    assert exits_on_none(true).is_some(), "no `?` leaves"
+    assert ORDER == 12
+    ORDER = 0
+    0
+
+fn two_exits(first: bool, second: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    Ok(take_first(t, get(first)?) + take_first(u, get(second)?))
+
+[[test]]
+fn test_each_of_two_exits_drops_what_is_left() -> i32
+    assert order_on_exit(two_exits(false, true)) == 21
+    assert order_on_exit(two_exits(true, false)) == 12
+    assert order_on_ok(two_exits(true, true)) == 12
+    0
+
+fn exits_on_the_second_pass(ok: bool) -> Result<i64, i64>
+    var sum: i64 = 0
+    for i in 1..3
+        let t: Tracked = make(i)
+        sum += take_first(t, get(ok or i == 1)?)
+    Ok(sum)
+
+fn replaced(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    var p: Riap = Riap { inner: make(2), a: 0 }
+    p = Riap { inner: t, a: get(ok)? }
+    Ok(p.a)
+
+[[test]]
+fn test_operand_moved_in_a_loop_drops_once_each_pass() -> i32
+    assert order_on_exit(exits_on_the_second_pass(false)) == 12
+    assert order_on_ok(exits_on_the_second_pass(true)) == 12
+    0
+
+[[test]]
+fn test_exit_from_an_assigned_literal_leaves_the_old_value() -> i32
+    assert order_on_exit(replaced(false)) == 21
+    assert order_on_ok(replaced(true)) == 21
+    0
+
+async fn awaitless_call(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    Ok(take_first(t, get(ok)?) + take_first(make(3), u.n))
+
+async fn awaitless_literal(ok: bool) -> Result<i64, i64>
+    let t: Tracked = make(1)
+    let u: Tracked = make(2)
+    let r: Three = Three { x: t, a: get(ok)?, y: u }
+    Ok(r.a)
+
+[[test]]
+fn test_operands_in_an_async_fn_drop_once() -> i32
+    var call_exits = awaitless_call(false)
+    assert future_poll(@&call_exits), "nothing to wait for"
+    assert order_on_exit(await call_exits) == 21
+    var call_ends = awaitless_call(true)
+    assert future_poll(@&call_ends), "nothing to wait for"
+    assert order_on_ok(await call_ends) == 132
+    var literal_exits = awaitless_literal(false)
+    assert future_poll(@&literal_exits), "nothing to wait for"
+    assert order_on_exit(await literal_exits) == 21
+    var literal_ends = awaitless_literal(true)
+    assert future_poll(@&literal_ends), "nothing to wait for"
+    assert order_on_ok(await literal_ends) == 12
+    0

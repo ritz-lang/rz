@@ -57,8 +57,7 @@ class ExprEmitter:
         finally:
             self._emit_span = saved_span
             self._place_use = saved_use
-        if getattr(expr, 'drop_temp', None) is not None:
-            self._own_temporary(expr, val)
+        self._finish_value(expr, val)
         self._value_origin[id(val)] = (val, expr)
         if id(expr) in self._ptr_tails:
             self._ptr_tails.discard(id(expr))
