@@ -15,6 +15,7 @@ import fs.kfs { ExecImage, kfs_exec_image }
 import loader.elf { USER_IMAGE_BASE }
 import loader.image { Elf64Ehdr }
 import loader.shared { program_frames, program_reclaim }
+import mm.heap { heap_grown_pages }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages }
 import mm.uptr { uptr_check_write }
 import mm.vmm {
@@ -32,15 +33,20 @@ const CR0_WP: u64 = 0x10000
 struct Held
     pid: u64
     pml4: u64
-    cost: u64                   # the pages its spawn took
+    cost: i64                   # the pages its spawn took, the heap's growth aside
+
+# The free pages, and those the kernel heap has grown by: a spawn that makes
+# the heap grow does not pay for it, and the heap keeps what it grew.
+fn spare_pages() -> i64
+    pmm_get_free_pages() as i64 + heap_grown_pages()
 
 fn held_spawn() -> Option<Held>
-    let before: u64 = pmm_get_free_pages()
+    let before: i64 = spare_pages()
     let pid: u64 = match process_spawn_program_held(PROGRAM)
         Ok(p) => p
         Err(_) => return None
     let slot: i32 = proc_slot_of(pid)?
-    Some(Held { pid: pid, pml4: proc_at(slot).pml4, cost: before - pmm_get_free_pages() })
+    Some(Held { pid: pid, pml4: proc_at(slot).pml4, cost: before - spare_pages() })
 
 fn held_drop(p: @Held)
     match process_drop_held(p.pid)
@@ -101,13 +107,13 @@ fn break_at(p: @Held, entry: u64) -> bool
 fn pair_shares(a: @Held, b: @Held, entry: u64) -> bool
     let leaf_a: u64 = vmm_pte_in(a.pml4, entry)
     let leaf_b: u64 = vmm_pte_in(b.pml4, entry)
-    let shared: u64 = program_frames()
+    let shared: i64 = program_frames() as i64
     klog("  the first process took ")
-    klog_dec(a.cost as i64)
+    klog_dec(a.cost)
     klog(" pages, the second ")
-    klog_dec(b.cost as i64)
+    klog_dec(b.cost)
     klog("; shared ")
-    klog_dec(shared as i64)
+    klog_dec(shared)
     klog("\n")
     let same: bool = (leaf_a & PTE_IMAGE) != 0 and leaf_a == leaf_b
     if not expect(same, "the text is not one set of frames")
@@ -147,13 +153,14 @@ pub fn spawn_share_self_test() -> bool
         None =>
             klog("  skipped: /bin/init is not in the runtime tree\n")
             return true
-    # Once unmeasured: the heap and the slots' stacks stay allocated.
+    # Once before the count of pages given back: the slots' stacks stay
+    # allocated.
     drop_idle_programs()
     if not spawn_pair(entry)
         return false
     drop_idle_programs()
-    let before: u64 = pmm_get_free_pages()
+    let before: i64 = spare_pages()
     let ok: bool = spawn_pair(entry)
     drop_idle_programs()
-    let all_back: bool = pmm_get_free_pages() == before and program_frames() == 0
+    let all_back: bool = spare_pages() == before and program_frames() == 0
     ok and expect(all_back, "pages were not all given back")
