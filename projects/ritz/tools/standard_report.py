@@ -55,7 +55,9 @@ fns are never counted.
                    unless the pointee is itself a pointer (an argv array),
                    hands to a ``sys_*(`` / ``syscallN(`` call.
   null-return      API fn returning ``*T``/``@T``/``@&T`` whose body has
-                   ``return null``.
+                   ``return null``, or returns an Option turned back into
+                   null (``return x.unwrap_or(null)``, or that or a bare
+                   ``null`` as its tail), or a match arm whose value is null.
   raw-ptr-param    each ``*T`` parameter of an API fn, and each ``*T``
                    parameter of a fn-type parameter (``handler: fn(*Task)
                    -> i32``): a raw pointer in a callback type makes every
@@ -215,7 +217,12 @@ SYSCALL_RE = re.compile(SYSCALL_CALL)
 # `==`, `!=`, `<=`, `>=` or `=>`.
 ASSIGN_OP_RE = re.compile(r"(?:<<|>>|[-+*/%|&^])?(?<![=!<>])=(?![=>])")
 CTYPE_PRED_RE = re.compile(r"^is[a-z]+$")
-NULL_RETURN_RE = re.compile(r"^\s*return\s+null\b")
+NULL_RETURN_RE = re.compile(r"^\s*(?:\S.*=>\s*)?return\s+null\b")
+# `return x.unwrap_or(null)`, or that or a bare `null` as the tail.
+UNWRAP_NULL_RETURN_RE = re.compile(r"^\s*return\s+.*\.unwrap_or\(null\)\s*$")
+UNWRAP_NULL_TAIL_RE = re.compile(r"^\s*(?:null|\S.*\.unwrap_or\(null\))\s*$")
+# A match arm whose value is null (`None => null`, `None => null as *T`).
+NULL_ARM_RE = re.compile(r"^\s*\S.*=>\s*null(?:\s+as\s+\*\w+)?\s*$")
 FN_RE = re.compile(r"^(\s*)(pub\s+)?(?:async\s+)?fn\s+(\w+)")
 TYPE_DECL_RE = re.compile(r"^(?:pub\s+)?(struct|enum)\s+(\w+)")
 IMPL_RE = re.compile(r"^(\s*)impl\b(?:<[^>]*>)?\s*(.*)$")
@@ -373,6 +380,14 @@ def passes_negative_up(body: list[tuple[int, str]]) -> bool:
     `return r`, a callee's negative status handed back to the caller."""
     tested = {m.group(1) for _, c in body if (m := NEG_TEST_RE.match(c))}
     return any((m := RETURN_RE.match(c)) and m.group(1) in tested for _, c in body)
+
+
+def returns_null(body: list[tuple[int, str]]) -> bool:
+    """A ``return null`` or a ``=> null`` arm, or an Option handed back as null:
+    returned, or the tail."""
+    if any(NULL_RETURN_RE.match(c) or UNWRAP_NULL_RETURN_RE.match(c) or NULL_ARM_RE.match(c) for _, c in body):
+        return True
+    return bool(body) and UNWRAP_NULL_TAIL_RE.match(strip_comment(body[-1][1])) is not None
 
 
 def only_returns_zero(body: list[tuple[int, str]]) -> bool:
@@ -573,7 +588,7 @@ def _fn_sites(fn: Fn, types: set[str]) -> list[tuple[str, int, str]]:
                    for _, c in fn.body):
                 sig = f"{name}:& {ty}" if mode == "&" else f"{name}: {ty}"
                 out.append(("out-param", fn.line, sig))
-        if fn.ret[:1] in ("*", "@") and any(NULL_RETURN_RE.match(c) for _, c in fn.body):
+        if fn.ret[:1] in ("*", "@") and returns_null(fn.body):
             out.append(("null-return", fn.line, f"-> {fn.ret}"))
         if RAW_RET_RE.search(fn.ret):
             out.append(("ptr-return", fn.line, f"-> {fn.ret}"))

@@ -29,9 +29,10 @@ import ownership
 
 # The address of the array array_ptr_shape recognised behind `e`.
 pub fn emit_array_ptr_value(s: @&EmitterState, e: *Expr) -> i32
-    let loc: *LocalVar = array_ptr_local(s, e)
-    if loc != null
-        return emit_array_ptr_base(s, loc)
+    match array_ptr_local(s, e)
+        Some(loc) =>
+            return emit_array_ptr_base(s, loc)
+        None => pass
     let val: i32 = emit_expr(s, e)
     let ptr: i32 = s.reg_as_ptr(val)
     ptr
@@ -39,26 +40,31 @@ pub fn emit_array_ptr_value(s: @&EmitterState, e: *Expr) -> i32
 # The address of the place array_place_shape recognised in `value`.
 pub fn emit_array_place_ptr(s: @&EmitterState, value: *Expr) -> i32
     if value.kind == ExprKind.Unary
-        let inner: *Expr = addr_of_array_place(s, value.operand)
-        if inner != null
-            return emit_array_place_ptr(s, inner)   # `*@a`
-        lent_array_local(s, value.operand)
+        match addr_of_array_place(s, value.operand)
+            Some(inner) =>
+                return emit_array_place_ptr(s, inner)   # `*@a`
+            None => pass
         return emit_array_ptr_value(s, value.operand)
-    let lent: *LocalVar = lent_array_local(s, value)
-    if lent != null
-        return lent.reg
-    let loc: *LocalVar = s.find_local_struct_name(value.ident)
-    if loc != null
-        return loc.reg
+    match lent_array_local(s, value)
+        Some(lent) =>
+            return lent.reg
+        None => pass
+    match s.find_local_struct_name(value.ident)
+        Some(loc) =>
+            return loc.reg
+        None => pass
     # The read-only global of a module const array, as a `*[N]T` any
     # whole-array copy reads.
-    let ce: *ConstEntry = const_array_source(s, value.ident)
-    if ce != null
-        let ptr: i32 = s.next_reg()
-        let g: String = ir_name(s.const_symbol(ce))
-        format_into(s, "  %.{ptr} = getelementptr i8, ptr @{g.as_view()}, i64 0\n")
-        return ptr
-    return emit_global_array_ptr(s, s.find_global(value.ident))
+    match const_array_source(s, value.ident)
+        Some(ce) =>
+            let ptr: i32 = s.next_reg()
+            let g: String = ir_name(s.const_symbol(ce))
+            format_into(s, "  %.{ptr} = getelementptr i8, ptr @{g.as_view()}, i64 0\n")
+            return ptr
+        None => pass
+    match s.find_global(value.ident)
+        Some(glob) => emit_global_array_ptr(s, glob)
+        None => unreachable("array_place_shape recognises no other array place")
 
 # store the `[N x T]` that call `value` returns (`ra` is its
 # return as a param) at `dst_ptr`.  A large one's call value is
@@ -135,36 +141,38 @@ fn emit_array_field_copy_from(s: @&EmitterState, field_ptr: i32, field: *StructF
                     src_size = mr.field.array_size
                     src_et = mr.field.array_elem_type
                     src_name = mr.field.array_elem_type_name
-            else if call_ret_array(s, value) != null
-                # a call's `[N x T]`, through a temporary.
-                let cra: *Param = call_ret_array(s, value)
-                src_ptr = emit_call_array_temp(s, value, cra)
-                src_size = cra.param_array_size
-                src_et = cra.param_array_elem_type
-                src_name = cra.param_type_name
-            else if value.kind == ExprKind.If or value.kind == ExprKind.Match
-                # an array-valued `if` / `match`, its arms held to the
-                # field's N and T, built in a temporary (an arm may read the field).
-                src_ptr = s.next_reg()
-                s.entry_alloca_reg_begin(src_ptr)
-                emit_local_array_llvm_type(s, field.array_size, field.array_elem_type, field.array_elem_type_name)
-                format_into(s, "  ; #4918 array arm value\n")
-                s.entry_alloca_reg_end()
-                emit_array_local_whole_assign_impl(s, src_ptr, field.array_size, field.array_elem_type, field.array_elem_type_name, value)
-                src_size = field.array_size
-                src_et = field.array_elem_type
-                src_name = field.array_elem_type_name
             else
-                match try_array_payload(s, value)
-                    Some(tap) =>
-                        # `x?`'s array payload, read from the carrier's spill.
-                        src_ptr = match emit_try_array_ptr(s, value)
-                            Some(p) => p
-                            None => return   # refused, located
-                        src_size = tap.size
-                        src_et = tap.elem
-                        src_name = tap.name
-                    None => pass
+                match call_ret_array(s, value)
+                    Some(cra) =>
+                        # a call's `[N x T]`, through a temporary.
+                        src_ptr = emit_call_array_temp(s, value, cra)
+                        src_size = cra.param_array_size
+                        src_et = cra.param_array_elem_type
+                        src_name = cra.param_type_name
+                    None =>
+                        if value.kind == ExprKind.If or value.kind == ExprKind.Match
+                            # an array-valued `if` / `match`, its arms held to the
+                            # field's N and T, built in a temporary (an arm may read the field).
+                            src_ptr = s.next_reg()
+                            s.entry_alloca_reg_begin(src_ptr)
+                            emit_local_array_llvm_type(s, field.array_size, field.array_elem_type, field.array_elem_type_name)
+                            format_into(s, "  ; #4918 array arm value\n")
+                            s.entry_alloca_reg_end()
+                            emit_array_local_whole_assign_impl(s, src_ptr, field.array_size, field.array_elem_type, field.array_elem_type_name, value)
+                            src_size = field.array_size
+                            src_et = field.array_elem_type
+                            src_name = field.array_elem_type_name
+                        else
+                            match try_array_payload(s, value)
+                                Some(tap) =>
+                                    # `x?`'s array payload, read from the carrier's spill.
+                                    src_ptr = match emit_try_array_ptr(s, value)
+                                        Some(p) => p
+                                        None => return   # refused, located
+                                    src_size = tap.size
+                                    src_et = tap.elem
+                                    src_name = tap.name
+                                None => pass
     if src_ptr < 0
         s.emit_ir_error_sv(value.span, "whole-array assignment to a struct field from this value is not supported by ritz1 (only array literals, local arrays, array fields and `*p` for `p: *[N]T`)")
         return
@@ -204,6 +212,12 @@ fn emit_array_local_copy_from_field(s: @&EmitterState, dst_ptr: i32, dst_size: i
     emit_array_field_copy(s, field, mr.reg, dst_ptr)
     true
 
+# The shape of the `*[N][M]..T` that `value`, a `*p`, dereferences, or None.
+fn whole_deref_shape(s: @&EmitterState, value: *Expr) -> Option<*ArrayShape>
+    if value.kind != ExprKind.Unary or value.op != OpKind.Deref or value.operand == null
+        return None
+    deref_nd_shape(s, value.operand)
+
 # initialise the N-D slot at `dst_ptr` (shape `sh`) from `value`
 # when it is a whole N-D place: a field (`h.m`, `p.m` through `p: *H`, a
 # chain), or a local or global `[N][M]..T` (`var b = a`).  Copied as
@@ -214,33 +228,35 @@ fn emit_array_local_copy_from_field(s: @&EmitterState, dst_ptr: i32, dst_size: i
 # emit_nd_index_ptr takes), copied from the address that GEP gives.
 pub fn emit_nd_array_init_copy(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape, value: *Expr) -> bool
     # a call's `-> [N][M]T`, stored straight into the slot.
-    let cra: *Param = call_ret_array(s, value)
-    if cra != null and cra.param_array_shape != null
-        if not array_shapes_match(cra.param_array_shape, sh)
-            s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
-            return true
-        emit_call_array_store(s, value, cra, dst_ptr)
-        return true
+    match call_ret_array(s, value)
+        Some(cra) =>
+            if cra.param_array_shape != null
+                if not array_shapes_match(cra.param_array_shape, sh)
+                    s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
+                    return true
+                emit_call_array_store(s, value, cra, dst_ptr)
+                return true
+        None => pass
     # `*p`, the whole array behind a `*[N][M]..T` (deref_nd_shape).
-    var dsh: *ArrayShape = null
-    if value.kind == ExprKind.Unary and value.op == OpKind.Deref and value.operand != null
-        dsh = deref_nd_shape(s, value.operand)
-    if dsh != null
-        if not array_shapes_match(dsh, sh)
-            s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
+    match whole_deref_shape(s, value)
+        Some(deref_sh) =>
+            if not array_shapes_match(deref_sh, sh)
+                s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
+                return true
+            var from: i32 = 0
+            if plane_ptr_shape(s, value.operand).is_some()
+                from = emit_plane_ptr(s, value.operand)
+            else
+                from = emit_array_ptr_value(s, value.operand)   # `*(p + k)`
+            emit_nd_plane_copy(s, sh, 0, dst_ptr, from)
             return true
-        var from: i32 = 0
-        if plane_ptr_shape(s, value.operand) != null
-            from = emit_plane_ptr(s, value.operand)
-        else
-            from = emit_array_ptr_value(s, value.operand)   # `*(p + k)`
-        emit_nd_plane_copy(s, sh, 0, dst_ptr, from)
-        return true
-    var src_sh: *ArrayShape = nd_array_base_shape(s, value)
-    if src_sh == null
-        src_sh = nd_plane_shape(s, value)
-    if src_sh == null
-        return false
+        None => pass
+    let src_sh: *ArrayShape = match nd_array_base_shape(s, value)
+        Some(base_sh) => base_sh
+        None =>
+            match nd_plane_shape(s, value)
+                Some(plane_sh) => plane_sh
+                None => return false
     if not array_shapes_match(src_sh, sh)
         s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
         return true
@@ -256,11 +272,12 @@ pub fn emit_nd_array_init_copy(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape,
                 return true
             src_ptr = mr.reg
         _ =>
-            let loc: *LocalVar = s.find_local_struct_name(value.ident)
-            if loc != null
-                src_ptr = loc.reg
-            else
-                src_ptr = emit_global_array_ptr(s, s.find_global(value.ident))
+            match s.find_local_struct_name(value.ident)
+                Some(loc) => src_ptr = loc.reg
+                None =>
+                    match s.find_global(value.ident)
+                        Some(glob) => src_ptr = emit_global_array_ptr(s, glob)
+                        None => unreachable("nd_array_base_shape names a local or a global")
     emit_nd_plane_copy(s, sh, 0, dst_ptr, src_ptr)
     true
 
@@ -375,14 +392,15 @@ fn emit_array_place_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et:
     if emit_array_local_copy_from_field(s, dst_ptr, dst_size, dst_et, dst_name, value)
         return
     # a call's `[N x T]` value is stored whole.
-    let cra: *Param = call_ret_array(s, value)
-    if cra != null
-        if not array_len_matches(s, value, cra.param_array_size, dst_size, "array length does not match the local array's length")
+    match call_ret_array(s, value)
+        Some(cra) =>
+            if not array_len_matches(s, value, cra.param_array_size, dst_size, "array length does not match the local array's length")
+                return
+            if not array_store_fits(s, value, cra.param_array_elem_type, cra.param_type_name, dst_et, dst_name)
+                return
+            emit_call_array_store(s, value, cra, dst_ptr)
             return
-        if not array_store_fits(s, value, cra.param_array_elem_type, cra.param_type_name, dst_et, dst_name)
-            return
-        emit_call_array_store(s, value, cra, dst_ptr)
-        return
+        None => pass
     match try_array_payload(s, value)
         Some(tap) =>
             emit_try_array_into(s, dst_ptr, dst_size, dst_et, dst_name, value, tap)
@@ -663,16 +681,17 @@ pub fn emit_array_fill_into(s: @&EmitterState, base_reg: i32, arr_size: i32, ele
     # `[T { .. }; N]`: the element is the literal's own struct type, stored
     # as a `%T` aggregate built once by the rvalue lowering.
     if fill_val != null and fill_val.kind == ExprKind.StructLit
-        let lit_st: *StructDef = s.find_struct(fill_val.ident)
-        if lit_st != null
-            let agg: i32 = emit_struct_lit_value(s, fill_val)
-            emit_array_fill_struct_loop(s, base_reg, arr_size, lit_st.name, agg)
-            return
+        match s.find_struct(fill_val.ident)
+            Some(lit_st) =>
+                let agg: i32 = emit_struct_lit_value(s, fill_val)
+                emit_array_fill_struct_loop(s, base_reg, arr_size, lit_st.name, agg)
+                return
+            None => pass
     # A named aggregate element: a struct, or an enum (not a StructDef), as
     # emit_array_lit_into takes one.
     if elem_ty == TypeKind.Struct and fill_val != null and elem_name_sv.len > 0
         # `[c; N]` with `c:& C` into a `[N]C` fills with the referent.
-        if s.find_struct(elem_name_sv) != null and lent_referent_local(s, fill_val) != null
+        if s.find_struct(elem_name_sv).is_some() and lent_referent_local(s, fill_val).is_some()
             let referent: i32 = emit_lent_referent(s, fill_val, elem_name_sv)
             if referent != 0
                 emit_array_fill_struct_loop(s, base_reg, arr_size, elem_name_sv, referent)
@@ -844,7 +863,7 @@ pub fn lent_lit_shape(s: @&EmitterState, e: *Expr) -> ArrayLitElem
 # queued when it is move-only.  None when `e` names no struct.
 pub fn emit_struct_lit_addr(s: @&EmitterState, e: *Expr) -> Option<i32>
     let lname: StrView = tuple_lit_name(s, e, no_name()).unwrap_or(no_name())
-    if unnamed(lname) or s.find_struct(lname) == null
+    if unnamed(lname) or s.find_struct(lname).is_none()
         return None
     let st_ir: String = ir_name(lname)
     let slot: i32 = s.next_reg()
@@ -884,7 +903,7 @@ fn struct_lit_field_ptr(s: @&EmitterState, st: *StructDef, base_reg: i32, field_
 pub fn emit_struct_lit_array_fill_field(s: @&EmitterState, st: *StructDef, field_idx: i32, value: *Expr, base_reg: i32) -> bool
     if value == null or (value.kind != ExprKind.ArrayFill and value.kind != ExprKind.ArrayLit)
         return false
-    let field: *StructField = get_field_type(st, field_idx)
+    let field: *StructField = indexed_field(st, field_idx)
     if field.field_type != TypeKind.Array
         return false
     let field_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
@@ -914,7 +933,7 @@ pub fn emit_struct_lit_field(s: @&EmitterState, st: *StructDef, field_idx: i32, 
         emit_struct_lit_field_store(s, st, field_idx, value, base_reg)
     if own_is_held(s, value)
         let field_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
-        own_hold_field(s, value, field_ptr, get_field_type(st, field_idx))
+        own_hold_field(s, value, field_ptr, indexed_field(st, field_idx))
 
 # Evaluate struct-literal field `field_idx` of `st` and store it into the
 # struct at `base_reg`, at the field's own width.
@@ -930,7 +949,7 @@ pub fn emit_struct_lit_field(s: @&EmitterState, st: *StructDef, field_idx: i32, 
 # narrow fields `trunc` first.
 # An unlowerable field type is a located error, never a silent skip.
 pub fn emit_struct_lit_field_store(s: @&EmitterState, st: *StructDef, field_idx: i32, value: *Expr, base_reg: i32)
-    let field: *StructField = get_field_type(st, field_idx)
+    let field: *StructField = indexed_field(st, field_idx)
     let field_ty_sv: StrView = field.field_type_name
     # a tuple field (`Box<(u32, u32)> { v: (1, 2) }`, a nested
     # tuple) names a nameless tuple literal.
@@ -1007,16 +1026,20 @@ fn emit_struct_lit_large_field(s: @&EmitterState, field: *StructField, value: *E
     let stored: i32 = coerce_struct_ret_value(s, value, val, ty)
     emit_struct_store_or_copy(s, TypeKind.Struct, ty, stored, field_ptr)
 
+# The struct the literal `e` builds (tuple_lit_name), or None.
+fn lit_struct(s: @&EmitterState, e: *Expr) -> Option<*StructDef>
+    let lname: StrView = tuple_lit_name(s, e, no_name()).unwrap_or(no_name())
+    if unnamed(lname)
+        return None
+    s.find_struct(lname)
 # Emit a struct literal into an existing alloca and return the alloca register
 # Used for returning struct literals from functions
 pub fn emit_struct_lit_to_alloca(s: @&EmitterState, e: *Expr, alloca_reg: i32) -> i32
-    let lname: StrView = tuple_lit_name(s, e, no_name()).unwrap_or(no_name())
-    var st: *StructDef = null
-    if not unnamed(lname)
-        st = s.find_struct(lname)
-    if st == null
-        s.emit_ir_error_sv(e.span, "struct not found for literal")
-        return alloca_reg
+    let st: *StructDef = match lit_struct(s, e)
+        Some(found) => found
+        None =>
+            s.emit_ir_error_sv(e.span, "struct not found for literal")
+            return alloca_reg
 
     # Iterate through field initializers
     var fi: *FieldInit = e.args as *FieldInit
@@ -1111,15 +1134,13 @@ pub fn emit_struct_lit_zero_omitted(s: @&EmitterState, st: *StructDef, e: *Expr,
 # Unknown struct names are a located error (from emit_struct_lit_to_alloca's
 # lookup), never a silently wrong value.
 pub fn emit_struct_lit_value(s: @&EmitterState, e: *Expr) -> i32
-    let lname: StrView = tuple_lit_name(s, e, no_name()).unwrap_or(no_name())
-    var st: *StructDef = null
-    if not unnamed(lname)
-        st = s.find_struct(lname)
-    if st == null
-        s.emit_ir_error_sv(e.span, "struct not found for literal")
-        let zero: i32 = s.next_reg()
-        format_into(s, "  %.{zero} = add i64 0, 0\n")
-        return zero
+    let st: *StructDef = match lit_struct(s, e)
+        Some(found) => found
+        None =>
+            s.emit_ir_error_sv(e.span, "struct not found for literal")
+            let zero: i32 = s.next_reg()
+            format_into(s, "  %.{zero} = add i64 0, 0\n")
+            return zero
     let slot: i32 = emit_call_dest_slot(s, e, st.name)
     emit_struct_lit_to_alloca(s, e, slot)
     let val: i32 = s.next_reg()

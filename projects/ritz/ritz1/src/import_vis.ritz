@@ -173,19 +173,20 @@ pub fn vis_edge(ctx: @&ParseCtx, from: *VisMod, key: StrView, imp: *ImportDecl)
 fn vis_bucket(name: StrView) -> i64
     (fnv1a_str(span_from_strview(name)) % (VIS_BUCKETS as u64)) as i64
 
-fn vis_find(ctx: @&ParseCtx, name_sv: StrView) -> *VisEntry
+# The entry for `name`; None when it has none or no input was tabled.
+fn vis_find(ctx: @&ParseCtx, name_sv: StrView) -> Option<*VisEntry>
     if ctx.vis_names == null
-        return null
+        return None
     var e: *VisEntry = ctx.vis_names[vis_bucket(name_sv)]
     while e != null
         if e.name.eq(name_sv)
-            return e
+            return Some(e)
         e = e.next
-    null
+    None
 
 fn vis_put(ctx: @&ParseCtx, name_sv: StrView, hidden: i32, origin: Option<StrView>,
            via: Option<StrView>)
-    if vis_find(ctx, name_sv) != null
+    if vis_find(ctx, name_sv).is_some()
         return
     let e: *VisEntry = compile_new<VisEntry>()
     e.name = name_sv
@@ -311,19 +312,21 @@ pub fn vis_compute(ctx: @&ParseCtx, main: *VisMod)
     # is, unless some visible module declares that name itself.
     var vi: *VisImpl = ctx.vis_impls
     while vi != null
-        let t: *VisEntry = vis_find(ctx, vi.ty)
-        if t != null and t.hidden == 1
-            # Type_method,
-            vis_put(ctx, compile_join3(vi.ty, "_", vi.method), 1, t.origin, t.via)
+        match vis_find(ctx, vi.ty)
+            Some(t) =>
+                if t.hidden == 1
+                    # Type_method,
+                    vis_put(ctx, compile_join3(vi.ty, "_", vi.method), 1, t.origin, t.via)
+            None => pass
         vi = vi.next
 
-# The hidden entry for `name`, or null when it is visible, unknown or no
+# The hidden entry for `name`; None when it is visible, unknown or no
 # input was tabled.
-pub fn vis_hidden(ctx: @&ParseCtx, name_sv: StrView) -> *VisEntry
-    let e: *VisEntry = vis_find(ctx, name_sv)
-    if e == null or e.hidden == 0
-        return null
-    e
+pub fn vis_hidden(ctx: @&ParseCtx, name_sv: StrView) -> Option<*VisEntry>
+    let e: *VisEntry = vis_find(ctx, name_sv)?
+    if e.hidden == 0
+        return None
+    Some(e)
 
 # =============================================================================
 # LARB R54 (LANGUAGE_SPEC §15.1)
@@ -356,17 +359,18 @@ fn vis_private_fn(fd: *FnDef) -> bool
         return false
     not fd.from_generated and fd.def_file.len > 0
 
-# `name` in `n`'s list.  Of [[target_os]] variants, one that isn't a private
-# fn wins, so the private-fn error needs every variant private.
-fn vis_in_list(n: *VisName, name_sv: StrView) -> *VisName
-    var private: *VisName = null
+# `name` in `n`'s list; None when it is not there.  Of [[target_os]]
+# variants, one that isn't a private fn wins, so the private-fn error needs
+# every variant private.
+fn vis_in_list(n: *VisName, name_sv: StrView) -> Option<*VisName>
+    var private: Option<*VisName> = None
     var at: *VisName = n
     while at != null
         if at.name.eq(name_sv)
             if not vis_private_fn(at.fd)
-                return at
-            if private == null
-                private = at
+                return Some(at)
+            if private.is_none()
+                private = Some(at)
         at = at.next
     private
 
@@ -378,21 +382,22 @@ fn vis_listed(it: *ImportItem, name_sv: StrView) -> bool
         at = at.next
     false
 
-# The declaration of `name` that `vm` defines, or null.  Its own come first;
-# then its `pub import`s', in source order.  A `pub import` cycle adds nothing.
-fn vis_defined(vm: *VisMod, name_sv: StrView) -> *VisName
-    let own: *VisName = vis_in_list(vm.names, name_sv)
-    if own != null
+# The declaration of `name` that `vm` defines; None when it defines none.
+# Its own come first; then its `pub import`s', in source order.  A `pub
+# import` cycle adds nothing.
+fn vis_defined(vm: *VisMod, name_sv: StrView) -> Option<*VisName>
+    let own: Option<*VisName> = vis_in_list(vm.names, name_sv)
+    if own.is_some()
         return own
-    let tr: *VisName = vis_in_list(vm.traits, name_sv)
-    if tr != null
+    let tr: Option<*VisName> = vis_in_list(vm.traits, name_sv)
+    if tr.is_some()
         return tr
     if vm.r54_active == 1
-        return null
+        return None
     vm.r54_active = 1
-    var found: *VisName = null
+    var found: Option<*VisName> = None
     var e: *VisEdge = vm.edges
-    while e != null and found == null
+    while e != null and found.is_none()
         if e.is_pub
             # A name `m`'s `pub import t { x }` lists that `t` doesn't
             # define is `m`'s error, reported when `m` is compiled.
@@ -411,10 +416,11 @@ pub fn vis_sees(ctx: @&ParseCtx, key: StrView, fd: *FnDef) -> bool
     let vm: *VisMod = vis_module(ctx, key)
     var e: *VisEdge = vm.edges
     while e != null
-        let n: *VisName = vis_defined(e.target, fd.name)
-        if n != null and n.fd != null
-            if n.fd.is_pub and n.fd.def_file.len > 0 and n.fd.def_file.eq(fd.def_file)
-                return true
+        match vis_defined(e.target, fd.name)
+            Some(n) =>
+                if n.fd != null and n.fd.is_pub and n.fd.def_file.len > 0 and n.fd.def_file.eq(fd.def_file)
+                    return true
+            None => pass
         e = e.next
     false
 
@@ -427,9 +433,11 @@ pub fn vis_sees_def(vm: *VisMod, name_sv: StrView, owner: *VisMod) -> bool
         return true
     var e: *VisEdge = vm.edges
     while e != null
-        let n: *VisName = vis_defined(e.target, name_sv)
-        if n != null and n.owner == owner
-            return true
+        match vis_defined(e.target, name_sv)
+            Some(n) =>
+                if n.owner == owner
+                    return true
+            None => pass
         e = e.next
     false
 
@@ -449,30 +457,31 @@ pub fn vis_selective_check(ctx: @&ParseCtx, main: *VisMod, file: StrView) -> i32
     while e != null
         var it: *ImportItem = e.decl.items
         while it != null
-            let d: *VisName = vis_defined(e.target, it.name)
-            if d == null
-                diag_error_at(ctx, file, diag_span(it.line, it.col))
-                eprint_char('`')
-                vis_eprint(it.name)
-                eprints("` is not defined in ")
-                eprints(e.shown)
-                eprint_char('\n')
-                errors = errors + 1
-            else if vis_private_fn(d.fd)
-                diag_error_at(ctx, file, diag_span(it.line, it.col))
-                eprint_char('`')
-                vis_eprint(it.name)
-                eprints("` is private to ")
-                eprints(path_basename(d.fd.def_file))
-                eprints("; mark it `pub` (#3413)\n")
-                eprints(d.fd.def_file)
-                eprint_char(':')
-                eprint_int(d.fd.line as i64)
-                eprint_char(':')
-                eprint("{d.fd.col as i64}: note: `")
-                vis_eprint(it.name)
-                eprints("` is declared here\n")
-                errors = errors + 1
+            match vis_defined(e.target, it.name)
+                None =>
+                    diag_error_at(ctx, file, diag_span(it.line, it.col))
+                    eprint_char('`')
+                    vis_eprint(it.name)
+                    eprints("` is not defined in ")
+                    eprints(e.shown)
+                    eprint_char('\n')
+                    errors = errors + 1
+                Some(d) =>
+                    if vis_private_fn(d.fd)
+                        diag_error_at(ctx, file, diag_span(it.line, it.col))
+                        eprint_char('`')
+                        vis_eprint(it.name)
+                        eprints("` is private to ")
+                        eprints(path_basename(d.fd.def_file))
+                        eprints("; mark it `pub` (#3413)\n")
+                        eprints(d.fd.def_file)
+                        eprint_char(':')
+                        eprint_int(d.fd.line as i64)
+                        eprint_char(':')
+                        eprint("{d.fd.col as i64}: note: `")
+                        vis_eprint(it.name)
+                        eprints("` is declared here\n")
+                        errors = errors + 1
             it = it.next
         e = e.next
     errors

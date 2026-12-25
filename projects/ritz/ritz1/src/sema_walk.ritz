@@ -156,9 +156,11 @@ fn sema_vis_alias_target(sm: @&Sema, name: StrView) -> bool
     let end: i32 = vis_alias_uses_to(sm.pctx)
     while i < end
         var span: SrcSpan
-        let alias: *AliasEntry = type_alias_find(sm.pctx, alias_use_at(sm.pctx, i, @span))
-        if alias != null and alias.type_name.eq(name)
-            return true
+        match type_alias_find(sm.pctx, alias_use_at(sm.pctx, i, @span))
+            Some(alias) =>
+                if alias.type_name.eq(name)
+                    return true
+            None => pass
         i = i + 1
     false
 
@@ -182,9 +184,9 @@ fn sema_vis_report(sm: @&Sema, line: i32, col: i32, name: StrView)
     # any module loaded, imported plainly or not.
     if is_heap_new(name.take(n))
         return
-    let h: *VisEntry = vis_hidden(sm.pctx, name.take(n))
-    if h == null
-        return
+    let h: *VisEntry = match vis_hidden(sm.pctx, name.take(n))
+        Some(v) => v
+        None => return
     sema_error_at(sm, line, col)
     eprint_char('`')
     eprint_bytes(name.take(n))
@@ -215,7 +217,7 @@ fn sema_note_arm_value(sm: @&Sema, owner: *Expr, arm: *MatchArm)
     # two enums declare on such a scrutinee.
     if arm.body != null and arm.body.kind == ExprKind.Method and rl_qualified_variant(sm, arm.body)
         return
-    if arm.body != null and arm.body.kind == ExprKind.Member and sema_enum_name(sm, arm.body.left) != null
+    if arm.body != null and arm.body.kind == ExprKind.Member and sema_enum_name(sm, arm.body.left).is_some()
         return
     var t: SemaTy
     if sema_expr_ty(sm, arm.body, @t) == TypeKind.Struct and t.name.ptr != null and t.name.len > 0
@@ -597,13 +599,13 @@ fn sema_bind_decl(sm: @&Sema, st: *Stmt)
         # `let t = take` holds fn `take`, so `t(..)` takes its
         # params (its kind stays unknown, as the bare name's).
         let init: *Expr = st.var_init
-        if t.fn_sig == null and init != null and init.kind == ExprKind.Ident and sema_find_local(sm, init.ident) == null
-            t.fn_sig = sema_find_fn(sm, init.ident)
-    var tref: Option<*TypeRef> = None
-    if st.var_declared_type == TypeKind.Void
-        tref = sema_expr_tref(sm, st.var_init)
-    else if st.var_ty != null
-        tref = Some(st.var_ty)
+        if t.fn_sig == null and init != null and init.kind == ExprKind.Ident and sema_find_local(sm, init.ident).is_none()
+            match sema_find_fn(sm, init.ident)
+                Some(f) =>
+                    t.fn_sig = f
+                None => pass
+    let declared: bool = st.var_declared_type != TypeKind.Void
+    let tref: Option<*TypeRef> = if declared then nonnull(st.var_ty) else sema_expr_tref(sm, st.var_init)
     sema_bind_ty(sm, st.var_name, @t, st.var_is_let)
     sema_note_tref(sm, st.var_name, tref)
     # `let r = @q` with `q` a scalar `*T` is a `**T` held as a
@@ -611,19 +613,21 @@ fn sema_bind_decl(sm: @&Sema, st: *Stmt)
     # reads a T.  Sema's source typer has only the `@`'s PTR.
     if st.var_declared_type == TypeKind.Void and (sm.scope.len() as i32) > 0 and st.var_init != null
         if st.var_init.kind == ExprKind.Unary and (st.var_init.op == OpKind.Addr or st.var_init.op == OpKind.AddrMut) and st.var_init.operand != null and st.var_init.operand.kind == ExprKind.Ident
-            let src: *SemaVar = sema_find_local(sm, st.var_init.operand.ident)
-            if src != null and (src.kind == TypeKind.Ptr or src.kind == TypeKind.PtrPtr) and src.type_name.len == 0
-                var inner: i32 = (src.pointee as i32)
-                if src.kind == TypeKind.PtrPtr
-                    inner = src.inner
-                let leaf: TypeKind = ptr_ptr_slot_inner(inner)
-                if type_is_scalar_leaf(leaf)
-                    if src.kind == TypeKind.PtrPtr
-                        inner = ptr_slot_deepen(inner, 1)
-                    let lv0: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
-                    lv0.kind = TypeKind.PtrPtr
-                    lv0.pointee = TypeKind.Ptr
-                    lv0.inner = inner
+            match sema_find_local(sm, st.var_init.operand.ident)
+                Some(src) =>
+                    if (src.kind == TypeKind.Ptr or src.kind == TypeKind.PtrPtr) and src.type_name.len == 0
+                        var inner: i32 = (src.pointee as i32)
+                        if src.kind == TypeKind.PtrPtr
+                            inner = src.inner
+                        let leaf: TypeKind = ptr_ptr_slot_inner(inner)
+                        if type_is_scalar_leaf(leaf)
+                            if src.kind == TypeKind.PtrPtr
+                                inner = ptr_slot_deepen(inner, 1)
+                            let lv0: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
+                            lv0.kind = TypeKind.PtrPtr
+                            lv0.pointee = TypeKind.Ptr
+                            lv0.inner = inner
+                None => pass
     # an unannotated local's slot is its initialiser's, which
     # emit_var_decl infers (a float method's width, else i64).  The initialiser
     # has been walked and annotated, so read that here.
@@ -648,11 +652,13 @@ fn sema_bind_decl(sm: @&Sema, st: *Stmt)
             # other bases keep Sema's source typing (and the emitter's own
             # inference mirrors it).
             if st.var_init != null and st.var_init.kind == ExprKind.Index and st.var_init.left != null and st.var_init.left.kind == ExprKind.Ident and st.var_init.right != null and st.var_init.right.kind != ExprKind.Range
-                let src: *SemaVar = sema_find_local(sm, st.var_init.left.ident)
-                if src != null and src.kind == TypeKind.Unknown and src.lent != null and src.lent.param_pointee_type == TypeKind.Array
-                    lv.init_slot = src.lent.param_pointee_array_elem_type
-                    if src.lent.param_pointee_array_elem_pointee != TypeKind.Void
-                        lv.pointee = src.lent.param_pointee_array_elem_pointee
+                match sema_find_local(sm, st.var_init.left.ident)
+                    Some(src) =>
+                        if src.kind == TypeKind.Unknown and src.lent != null and src.lent.param_pointee_type == TypeKind.Array
+                            lv.init_slot = src.lent.param_pointee_array_elem_type
+                            if src.lent.param_pointee_array_elem_pointee != TypeKind.Void
+                                lv.pointee = src.lent.param_pointee_array_elem_pointee
+                    None => pass
         # an untyped `let a = [@p,..]` is an `[N]*T`; keep the
         # element's pointee T so `*a[i]` loads its width.
         if st.var_init != null and (st.var_init.kind == ExprKind.ArrayLit or st.var_init.kind == ExprKind.ArrayFill)
@@ -741,16 +747,18 @@ fn sema_tuple_pattern_check(sm: @&Sema, st: *Stmt, tup: *SemaTy)
     var name: StrView = tup.name
     var sd: *StructDef = null
     if tup.kind == TypeKind.Struct and name.ptr != null and name.len > 0
-        sd = sema_recv_struct(sm, tup)
-        if sd == null
-            return   # an enum, not a named struct
+        match sema_recv_struct(sm, tup)
+            Some(d) =>
+                sd = d
+            None => return   # an enum, not a named struct
     else
         name = sbk_receiver(sm, st.var_init)
         if name.ptr == null or name.len <= 0
             return
-        sd = sema_find_struct(sm, name)
-        if sd == null
-            return
+        match sema_find_struct(sm, name)
+            Some(d) =>
+                sd = d
+            None => return
     if sd.fields != null and sd.fields.name.len == 1 and *sd.fields.name.ptr == '0'
         sema_tuple_count_check(sm, st, sd)
         return   # a tuple: its elements are fields "0", "1", ...
@@ -820,8 +828,10 @@ fn sema_bind_param(sm: @&Sema, p: *Param)
         t.name = sm.cur_impl.type_name
     sema_bind_ty(sm, p.name, @t, false)
     # A `name:& T` param reads as its T.
-    let ptr: *TypeRef = if p.is_borrow then tr_pointee(p.param_ty) else p.param_ty
-    sema_note_tref(sm, p.name, if ptr == null then None else Some(ptr))
+    if p.is_borrow
+        sema_note_tref(sm, p.name, tr_pointee(p.param_ty))
+    else
+        sema_note_tref(sm, p.name, nonnull(p.param_ty))
     # As sema_bind_decl: `ws[i].f` of a `ws: [N]S` param.
     sema_index_note_param(sm, p)
     if (p.is_borrow or p.is_self_borrow) and (sm.scope.len() as i32) > 0

@@ -554,25 +554,28 @@ fn lit_args(sm: @&Sema, params: *Param, args: *Expr)
 pub fn literal_call(sm: @&Sema, e: *Expr)
     if e.func_name.len == 0
         # `(h.f)(..)`, `t[i](..)`: the fn value's own signature.
-        let sig: *FnDef = sbk_value_fn_sig(sm, e.left)
-        if sig != null
-            lit_args(sm, sig.params, e.args)
+        match sbk_value_fn_sig(sm, e.left)
+            Some(sig) => lit_args(sm, sig.params, e.args)
+            None => pass
         return
-    let v: *SemaVar = sema_find_local(sm, e.func_name)
-    if v != null
-        if v.fn_sig != null
-            lit_args(sm, v.fn_sig.params, e.args)
-        return
-    let fd: *FnDef = sema_call_fn(sm, e)
-    if fd != null
-        lit_args(sm, fd.params, e.args)
+    match sema_find_local(sm, e.func_name)
+        Some(v) =>
+            if v.fn_sig != null
+                lit_args(sm, v.fn_sig.params, e.args)
+            return
+        None => pass
+    match sema_call_fn(sm, e)
+        Some(fd) => lit_args(sm, fd.params, e.args)
+        None => pass
 
 pub fn literal_method(sm: @&Sema, e: *Expr)
     let tn: StrView = sbk_method_recv(sm, e)
     if tn.ptr == null
         return
-    let fd: *FnDef = sema_method_fn(sm, tn, e.ident)
-    if fd == null or fd.params == null
+    let fd: *FnDef = match sema_method_fn(sm, tn, e.ident)
+        Some(m) => m
+        None => return
+    if fd.params == null
         return
     # `self` is the receiver, not the first argument.
     # let_check's let_another_struct_method agrees.
@@ -582,21 +585,23 @@ pub fn literal_method(sm: @&Sema, e: *Expr)
         lit_args(sm, fd.params, e.args)
 
 fn lit_into_local(sm: @&Sema, e: *Expr, name_sv: StrView)
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v != null
-        # The integer type its declaration wrote, else its kind.
-        if v.narrow != TypeKind.Void
-            literal_slot(sm, e, v.narrow, TypeKind.Void)
-            literal_carrier(sm, e, v.narrow, strview_empty())
-        else
-            literal_slot(sm, e, v.kind, v.pointee)
-            literal_carrier(sm, e, v.kind, v.type_name)
-            literal_view(sm, e, v.kind, v.type_name)
-        return
-    let g: *GlobalVarDef = sbk_global(sm, name_sv)
-    if g != null
-        literal_slot(sm, e, g.var_type, g.pointee_type)
-        literal_carrier(sm, e, g.var_type, g.type_name)
+    match sema_find_local(sm, name_sv)
+        Some(v) =>
+            # The integer type its declaration wrote, else its kind.
+            if v.narrow != TypeKind.Void
+                literal_slot(sm, e, v.narrow, TypeKind.Void)
+                literal_carrier(sm, e, v.narrow, strview_empty())
+            else
+                literal_slot(sm, e, v.kind, v.pointee)
+                literal_carrier(sm, e, v.kind, v.type_name)
+                literal_view(sm, e, v.kind, v.type_name)
+            return
+        None => pass
+    match sbk_global(sm, name_sv)
+        Some(g) =>
+            literal_slot(sm, e, g.var_type, g.pointee_type)
+            literal_carrier(sm, e, g.var_type, g.type_name)
+        None => pass
 
 # `name[i] = e`: the element's slot (sema_type.ritz).
 fn lit_into_element(sm: @&Sema, e: *Expr, name_sv: StrView)
@@ -611,7 +616,9 @@ fn lit_into_target(sm: @&Sema, e: *Expr, target: *Expr)
         ExprKind.Ident =>
             lit_into_local(sm, e, target.ident)
         ExprKind.Member =>
-            lit_field(sm, e, sbk_member_field(sm, target))
+            match sbk_member_field(sm, target)
+                Some(f) => lit_field(sm, e, f)
+                None => pass
         ExprKind.Index =>
             var kind: TypeKind = TypeKind.Void
             var pointee: TypeKind = TypeKind.Void
@@ -665,16 +672,15 @@ pub fn literal_stmt(sm: @&Sema, stmt: *Stmt)
         StmtKind.IndexAssign =>
             lit_into_element(sm, stmt.assign_value, stmt.assign_target)
         StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
-            let v: *SemaVar = sema_find_local(sm, stmt.var_name)
-            if v == null
-                return
-            let st: *StructDef = sema_find_struct(sm, v.type_name)
-            if st == null
-                return
-            let idx: i32 = match find_field_index(st, stmt.assign_target)
-                Some(at) => at
+            let v: *SemaVar = match sema_find_local(sm, stmt.var_name)
+                Some(found) => found
                 None => return
-            let f: *StructField = get_field_type(st, idx)
+            let st: *StructDef = match sema_find_struct(sm, v.type_name)
+                Some(found) => found
+                None => return
+            let f: *StructField = match field_named(st, stmt.assign_target)
+                Some(found) => found
+                None => return
             if stmt.kind == StmtKind.LocalFieldAssign
                 lit_field(sm, stmt.assign_value, f)
             else if f.field_type == TypeKind.Array
@@ -740,14 +746,13 @@ pub fn literal_fn_tail(sm: @&Sema, stmt: *Stmt)
 
 # `S { f: v, .. }`: each value lands in its field.
 pub fn literal_struct_lit(sm: @&Sema, e: *Expr)
-    let st: *StructDef = sema_find_struct(sm, e.ident)
-    if st == null
-        return
+    let st: *StructDef = match sema_find_struct(sm, e.ident)
+        Some(found) => found
+        None => return
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        match find_field_index(st, fi.name)
-            Some(idx) =>
-                lit_field(sm, fi.value, get_field_type(st, idx))
+        match field_named(st, fi.name)
+            Some(f) => lit_field(sm, fi.value, f)
             None => pass
         fi = fi.next
 
@@ -799,10 +804,9 @@ fn lit_leaf_type(sm: @&Sema, e: *Expr) -> TypeKind
             sema_index_slot(sm, e, @kind, @pointee)
             return kind
         ExprKind.Method =>
-            let fd: *FnDef = sbk_method_def(sm, e)
-            if fd == null
-                return TypeKind.Unknown
-            return fd.return_type
+            match sbk_method_def(sm, e)
+                Some(fd) => return fd.return_type
+                None => return TypeKind.Unknown
         _ => pass
     sema_expr_type(sm, e)
 
@@ -877,11 +881,12 @@ pub fn literal_expr(sm: @&Sema, e: *Expr)
 fn lit_payload_array(sm: @&Sema, enum_name: StrView, tag: i32) -> Option<ArrayArg>
     if enum_name.ptr == null or enum_name.len <= 0
         return None
-    let uf: *StructField = user_enum_tuple_field(sm.pctx, enum_name, tag)
-    if uf != null
-        if uf.field_type != TypeKind.Array or uf.array_size <= 0
-            return None
-        return Some(ArrayArg { elem: uf.array_elem_type, pointee: uf.array_elem_pointee })
+    match user_enum_tuple_field(sm.pctx, enum_name, tag)
+        Some(uf) =>
+            if uf.field_type != TypeKind.Array or uf.array_size <= 0
+                return None
+            return Some(ArrayArg { elem: uf.array_elem_type, pointee: uf.array_elem_pointee })
+        None => pass
     let arg: StrView = tagged_enum_arg_in(sm.pctx, @sm.struct_map, sm.module, enum_name, tag)
     if arg.ptr == null or arg.len <= 0
         return None
@@ -892,9 +897,9 @@ fn lit_payload_array(sm: @&Sema, enum_name: StrView, tag: i32) -> Option<ArrayAr
 fn lit_payload_is_ptr_u8(sm: @&Sema, enum_name: StrView, tag: i32) -> bool
     if enum_name.ptr == null or enum_name.len <= 0
         return false
-    let uf: *StructField = user_enum_tuple_field(sm.pctx, enum_name, tag)
-    if uf != null
-        return uf.field_type == TypeKind.Ptr and uf.ptr_pointee == TypeKind.U8
+    match user_enum_tuple_field(sm.pctx, enum_name, tag)
+        Some(uf) => return uf.field_type == TypeKind.Ptr and uf.ptr_pointee == TypeKind.U8
+        None => pass
     let arg: StrView = tagged_enum_arg_in(sm.pctx, @sm.struct_map, sm.module, enum_name, tag)
     arg.eq("ptr_u8")
 
@@ -919,7 +924,7 @@ pub fn literal_variant(sm: @&Sema, e: *Expr)
         let q: *Expr = e.left
         if q == null or q.kind != ExprKind.Ident or e.args == null or e.args.next != null
             return
-        if sema_find_local(sm, q.ident) != null or sbk_global(sm, q.ident) != null
+        if sema_find_local(sm, q.ident).is_some() or sbk_global(sm, q.ident).is_some()
             return
         let ei: i32 = match enum_find(sm.pctx, q.ident)
             Some(at) => at
@@ -962,7 +967,7 @@ fn lit_slot_holds_no_enum(sm: @&Sema, t: TypeKind, name_sv: StrView) -> bool
         return primitive_name_len(t) > 0
     if is_tagged_enum_type(name_sv) or enum_find(sm.pctx, name_sv).is_some()
         return false
-    sema_find_struct(sm, name_sv) != null
+    sema_find_struct(sm, name_sv).is_some()
 
 # True for a bare `Some(v)`, `None`, `Ok(v)` or `Err(v)` no user enum declares.
 fn lit_builds_carrier(sm: @&Sema, e: *Expr) -> bool
