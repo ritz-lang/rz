@@ -1,0 +1,184 @@
+# Host tests for the service state machine (src/svc_state.ritz): each row of
+# the transition table in docs/SUPERVISOR.md section 15.2, and pairs that
+# are not in it.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import svc_state { AfterStop, Effect, Event, Reason, State, Step }
+
+const NOW_MS: i64 = 100
+const LATER_MS: i64 = 350
+
+# The step from `state` on `event`; fails the calling test if there is none.
+[[test_helper]]
+fn step(state: State, event: Event) -> Step
+    match state.next(event)
+        Some(s) => s
+        None =>
+            assert false, "the transition is in the table"
+            Step { state: state, effect: Effect.Nothing }
+
+# When `state` may start, for a waiting one; fails the calling test otherwise.
+[[test_helper]]
+fn waits_until(state: State) -> i64
+    match state
+        Waiting(at_ms) => at_ms
+        _ =>
+            assert false, "the state is waiting"
+            0
+
+fn is_inactive(state: State) -> bool
+    match state
+        Inactive => true
+        _ => false
+
+fn is_listening(state: State) -> bool
+    match state
+        Listening => true
+        _ => false
+
+fn is_ready(state: State) -> bool
+    match state
+        Ready => true
+        _ => false
+
+fn is_failed(state: State) -> bool
+    match state
+        Failed(_) => true
+        _ => false
+
+fn after_stop_of(state: State) -> Option<AfterStop>
+    match state
+        Stopping(after) => Some(after)
+        _ => None
+
+fn ends_job(s: Step) -> bool
+    match s.effect
+        EndJob => true
+        Spawn | Nothing => false
+
+[[test]]
+fn test_an_inactive_service_is_started_listened_for_or_rejected() -> i32
+    assert waits_until(step(State.Inactive, Event.Start(NOW_MS)).state) == NOW_MS
+    assert is_listening(step(State.Inactive, Event.Listen).state), "start on demand"
+    let rejected: Step = step(State.Inactive, Event.GiveUp(Reason.Dependencies))
+    assert is_failed(rejected.state), "a cycle or a missing name"
+    assert not ends_job(rejected), "it has no job"
+    0
+
+[[test]]
+fn test_a_listening_service_starts_on_a_connect_or_a_request() -> i32
+    assert waits_until(step(State.Listening, Event.Connect(NOW_MS)).state) == NOW_MS
+    assert waits_until(step(State.Listening, Event.Start(NOW_MS)).state) == NOW_MS
+    assert is_inactive(step(State.Listening, Event.Stop).state), "svc stop closes its names"
+    0
+
+[[test]]
+fn test_a_waiting_service_is_launched_failed_or_stopped() -> i32
+    let launched: Step = step(State.Waiting(NOW_MS), Event.Launch)
+    match launched.state
+        Starting => pass
+        _ =>
+            assert false, "a launch is starting"
+    match launched.effect
+        Spawn => pass
+        EndJob | Nothing =>
+            assert false, "a launch spawns the program"
+    match step(State.Waiting(NOW_MS), Event.GiveUp(Reason.Requires(3))).state
+        Failed(reason) =>
+            match reason
+                Requires(on) =>
+                    assert on == 3
+                _ =>
+                    assert false, "the reason names the required service"
+        _ =>
+            assert false, "a failed requirement fails it"
+    assert is_inactive(step(State.Waiting(NOW_MS), Event.Stop).state), "stopped while waiting"
+    0
+
+[[test]]
+fn test_a_starting_service_becomes_ready_or_finishes() -> i32
+    assert is_ready(step(State.Starting, Event.Ready).state), "ready"
+    let finished: Step = step(State.Starting, Event.Finish)
+    assert is_inactive(finished.state), "a one-shot's exit 0"
+    assert ends_job(finished), "its helpers go too"
+    0
+
+[[test]]
+fn test_a_crash_waits_out_its_backoff_or_fails() -> i32
+    let live: [2]State = [State.Starting, State.Ready]
+    for state in live
+        let retried: Step = step(state, Event.Retry(LATER_MS))
+        assert waits_until(retried.state) == LATER_MS
+        assert ends_job(retried), "no helper outlives a crash"
+        let failed: Step = step(state, Event.GiveUp(Reason.Crashes))
+        assert is_failed(failed.state), "past the budget"
+        assert ends_job(failed), "no helper outlives a failure"
+    0
+
+[[test]]
+fn test_a_ready_service_finishes_on_a_clean_exit() -> i32
+    let finished: Step = step(State.Ready, Event.Finish)
+    assert is_inactive(finished.state), "a clean exit"
+    assert ends_job(finished), "its helpers go too"
+    0
+
+[[test]]
+fn test_a_stop_ends_the_job_and_then_rests() -> i32
+    let live: [2]State = [State.Starting, State.Ready]
+    for state in live
+        let stopping: Step = step(state, Event.Stop)
+        assert ends_job(stopping), "a stop ends the job"
+        assert after_stop_of(stopping.state).is_some(), "stopping"
+        assert is_inactive(step(stopping.state, Event.Ended(NOW_MS)).state), "then inactive"
+    0
+
+[[test]]
+fn test_a_restart_ends_the_job_and_then_waits_to_start() -> i32
+    let live: [2]State = [State.Starting, State.Ready]
+    for state in live
+        let stopping: Step = step(state, Event.Restart)
+        assert ends_job(stopping), "a restart ends the job"
+        assert waits_until(step(stopping.state, Event.Ended(NOW_MS)).state) == NOW_MS
+    0
+
+[[test]]
+fn test_an_idle_stop_listens_unless_a_connect_comes() -> i32
+    let stopping: Step = step(State.Ready, Event.Idle)
+    assert ends_job(stopping), "an idle stop ends the job"
+    assert is_listening(step(stopping.state, Event.Ended(NOW_MS)).state), "then listening"
+    let wanted: Step = step(stopping.state, Event.Connect(NOW_MS))
+    assert not ends_job(wanted), "the job is ending already"
+    assert waits_until(step(wanted.state, Event.Ended(LATER_MS)).state) == LATER_MS
+    0
+
+[[test]]
+fn test_a_failed_service_starts_on_request_or_is_cleared() -> i32
+    let failed: State = State.Failed(Reason.Crashes)
+    assert waits_until(step(failed, Event.Start(NOW_MS)).state) == NOW_MS
+    assert is_inactive(step(failed, Event.Stop).state), "svc stop clears it"
+    0
+
+[[test]]
+fn test_a_pair_outside_the_table_has_no_step() -> i32
+    assert State.Inactive.next(Event.Stop).is_none(), "nothing to stop"
+    assert State.Inactive.next(Event.Launch).is_none(), "a launch waits first"
+    assert State.Listening.next(Event.Launch).is_none(), "nothing connected"
+    assert State.Waiting(NOW_MS).next(Event.Ready).is_none(), "no program to be ready"
+    assert State.Starting.next(Event.Idle).is_none(), "only a ready service idles"
+    assert State.Ready.next(Event.Start(NOW_MS)).is_none(), "started already"
+    assert State.Failed(Reason.Refused).next(Event.Launch).is_none(), "a request comes first"
+    let stopping: State = State.Stopping(AfterStop.Rest)
+    assert stopping.next(Event.Connect(NOW_MS)).is_none(), "its names are closed"
+    0
+
+[[test]]
+fn test_only_a_waiting_or_live_service_stops_with_what_it_requires() -> i32
+    assert State.Waiting(NOW_MS).is_active(), "waiting"
+    assert State.Starting.is_active(), "starting"
+    assert State.Ready.is_active(), "ready"
+    assert State.Stopping(AfterStop.Rest).is_active(), "stopping"
+    assert not State.Inactive.is_active(), "inactive"
+    assert not State.Listening.is_active(), "listening"
+    assert not State.Failed(Reason.Crashes).is_active(), "failed"
+    0
