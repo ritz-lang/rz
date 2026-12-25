@@ -1,0 +1,242 @@
+# pe: read the headers of a PE32+ image: Microsoft's "PE Format", with the
+# layout rules Windows holds an image to before it maps one.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import libvm.machine { PAGE, U64_MAX }
+
+import ntk.load_error { LoadError }
+
+const DOS_HEADER_LEN: i64 = 64
+const DOS_MAGIC: u16 = 0x5A4D               # "MZ"
+const DOS_NT_OFFSET: i64 = 0x3C             # e_lfanew
+
+# The PE signature and the COFF file header behind it.
+const NT_HEADER_LEN: i64 = 24
+const PE_SIGNATURE: u32 = 0x4550            # "PE\0\0"
+const NT_MACHINE: i64 = 4
+const NT_SECTIONS: i64 = 6
+const NT_OPTIONAL_LEN: i64 = 20
+const NT_CHARACTERISTICS: i64 = 22
+const MACHINE_AMD64: u16 = 0x8664
+const FILE_RELOCS_STRIPPED: u16 = 0x0001
+const FILE_EXECUTABLE_IMAGE: u16 = 0x0002
+
+# The optional header.
+const OPTIONAL_MAGIC: u16 = 0x20B
+const OPTIONAL_LEN: i64 = 112               # before the data directories
+const OPTIONAL_ENTRY: i64 = 16
+const OPTIONAL_BASE: i64 = 24
+const OPTIONAL_ALIGNMENT: i64 = 32
+const OPTIONAL_IMAGE_SIZE: i64 = 56
+const OPTIONAL_HEADERS_SIZE: i64 = 60
+const OPTIONAL_DIRECTORIES: i64 = 108
+const DIRECTORY_LEN: i64 = 8
+const MAX_DIRECTORIES: i64 = 16
+const BASE_ALIGNMENT: u64 = 0x10000
+
+const SECTION_LEN: i64 = 40
+const SECTION_VIRTUAL_SIZE: i64 = 8
+const SECTION_RVA: i64 = 12
+const SECTION_RAW_SIZE: i64 = 16
+const SECTION_RAW: i64 = 20
+const SECTION_CHARACTERISTICS: i64 = 36
+const SCN_EXECUTE: u32 = 0x2000_0000
+const SCN_READ: u32 = 0x4000_0000
+const SCN_WRITE: u32 = 0x8000_0000
+
+const PAGE_BYTES: i64 = PAGE as i64
+
+# What a program may do with a page. x86-64 has no page that can be written
+# or executed but not read.
+pub enum Protection
+    NoAccess
+    Read
+    ReadWrite
+    Execute
+    ExecuteWrite
+
+fn protection_of(flags: u32) -> Protection
+    let write: bool = (flags & SCN_WRITE) != 0
+    if (flags & SCN_EXECUTE) != 0
+        return if write then Protection.ExecuteWrite else Protection.Execute
+    if write
+        return Protection.ReadWrite
+    if (flags & SCN_READ) != 0 then Protection.Read else Protection.NoAccess
+
+# The data directories the loader reads, by their place in the table.
+pub enum Directory: u8
+    Export = 0
+    Import = 1
+    BaseRelocation = 5
+
+# A run of an image's bytes.
+pub struct Extent
+    rva: i64
+    size: i64
+
+# One section, as it lies in the file and in the image.
+pub struct Section
+    rva: i64
+    size: i64                   # up to the next section
+    raw: i64                    # where its bytes are in the file
+    raw_len: i64                # how many of them the image holds; the rest is zero
+    protection: Protection
+
+# The checked headers of one image file. Its sections follow the headers and
+# each other without a gap, and end where the image does.
+pub struct Pe
+    file: [u8]                  # the caller's, for as long as this is used
+    nt: i64                     # where the PE signature is
+    preferred_base: u64
+    size: i64
+    alignment: i64              # of every section, a power of two
+    headers_len: i64            # the bytes of the file that are its headers
+    headers_size: i64           # their room in the image, up to the first section
+    entry: Option<i64>          # an RVA; a DLL may have none
+    can_move: bool              # false when the linker dropped its relocations
+    directories: i64            # how many the table has
+    sections: i64
+
+# `n` rounded up to a multiple of `alignment`, a power of two. Both are u32
+# fields, so the sum is far from i64's end.
+fn align_up(n: i64, alignment: i64) -> i64
+    (n + alignment - 1) & (0 - alignment)
+
+# Where the PE signature is, once the COFF header behind it is known to be an
+# x86-64 image's.
+fn find_nt_header(file: [u8]) -> Result<i64, LoadError>
+    if file.len < 2
+        return Err(LoadError.Truncated)
+    if endian_read_u16_le(file, 0) != DOS_MAGIC
+        return Err(LoadError.NotPe)
+    if file.len < DOS_HEADER_LEN
+        return Err(LoadError.Truncated)
+    let nt: i64 = endian_read_u32_le(file, DOS_NT_OFFSET) as i64
+    if nt > file.len - NT_HEADER_LEN
+        return Err(LoadError.Truncated)
+    if endian_read_u32_le(file, nt) != PE_SIGNATURE
+        return Err(LoadError.NotPe)
+    if endian_read_u16_le(file, nt + NT_MACHINE) != MACHINE_AMD64
+        return Err(LoadError.WrongMachine)
+    if (endian_read_u16_le(file, nt + NT_CHARACTERISTICS) & FILE_EXECUTABLE_IMAGE) == 0
+        return Err(LoadError.NotExecutable)
+    Ok(nt)
+
+# The length of the optional header at `optional`, which holds a PE32+
+# header's fixed part and all of it is in `file`.
+fn optional_len(file: [u8], nt: i64) -> Result<i64, LoadError>
+    let optional: i64 = nt + NT_HEADER_LEN
+    let len: i64 = endian_read_u16_le(file, nt + NT_OPTIONAL_LEN) as i64
+    if len > file.len - optional
+        return Err(LoadError.Truncated)
+    if len < 2 or endian_read_u16_le(file, optional) != OPTIONAL_MAGIC
+        return Err(LoadError.NotPe32Plus)
+    if len < OPTIONAL_LEN
+        return Err(LoadError.BadHeader)
+    Ok(len)
+
+impl Pe
+    # The headers of `file`, a whole image file. Every section and every
+    # header field but the directories is checked against the file and the
+    # image; a directory is checked where it is used.
+    pub fn parse(file: [u8]) -> Result<Pe, LoadError>
+        let nt: i64 = find_nt_header(file)?
+        let optional: i64 = nt + NT_HEADER_LEN
+        let len: i64 = optional_len(file, nt)?
+        let listed: i64 = endian_read_u32_le(file, optional + OPTIONAL_DIRECTORIES) as i64
+        let directories: i64 = int_min(listed, MAX_DIRECTORIES)
+        if directories * DIRECTORY_LEN > len - OPTIONAL_LEN
+            return Err(LoadError.BadHeader)
+
+        let alignment: i64 = endian_read_u32_le(file, optional + OPTIONAL_ALIGNMENT) as i64
+        let is_power_of_two: bool = (alignment & (alignment - 1)) == 0
+        if alignment < PAGE_BYTES or not is_power_of_two
+            return Err(LoadError.BadHeader)
+        let image_size: i64 = endian_read_u32_le(file, optional + OPTIONAL_IMAGE_SIZE) as i64
+        let size: i64 = align_up(image_size, alignment)
+        let preferred_base: u64 = endian_read_u64_le(file, optional + OPTIONAL_BASE)
+        if (preferred_base & (BASE_ALIGNMENT - 1)) != 0 or preferred_base > U64_MAX - (size as u64)
+            return Err(LoadError.BadHeader)
+        let entry: i64 = endian_read_u32_le(file, optional + OPTIONAL_ENTRY) as i64
+        if entry >= size
+            return Err(LoadError.BadHeader)
+
+        let sections: i64 = endian_read_u16_le(file, nt + NT_SECTIONS) as i64
+        let headers_len: i64 = endian_read_u32_le(file, optional + OPTIONAL_HEADERS_SIZE) as i64
+        if headers_len > file.len
+            return Err(LoadError.Truncated)
+        if sections * SECTION_LEN > headers_len - (optional + len)
+            return Err(LoadError.BadHeader)
+
+        let characteristics: u16 = endian_read_u16_le(file, nt + NT_CHARACTERISTICS)
+        let pe = Pe {
+            file: file,
+            nt: nt,
+            preferred_base: preferred_base,
+            size: size,
+            alignment: alignment,
+            headers_len: headers_len,
+            headers_size: align_up(headers_len, alignment),
+            entry: if entry == 0 then None else Some(entry),
+            can_move: (characteristics & FILE_RELOCS_STRIPPED) == 0,
+            directories: directories,
+            sections: sections
+        }
+        pe.check_sections()?
+        Ok(pe)
+
+    fn check_sections(self: @Pe) -> Result<(), LoadError>
+        var end: i64 = self.headers_size
+        for i in 0..self.sections
+            let at: i64 = self.section_header(i)
+            let raw_size: i64 = endian_read_u32_le(self.file, at + SECTION_RAW_SIZE) as i64
+            let section: Section = self.section(i)
+            if section.rva != end or section.size == 0
+                return Err(LoadError.BadSection(i))
+            if raw_size > 0 and section.raw > self.file.len - raw_size
+                return Err(LoadError.Truncated)
+            end += section.size
+        if end != self.size
+            return Err(LoadError.BadHeader)
+        Ok(())
+
+    fn optional(self: @Pe) -> i64
+        self.nt + NT_HEADER_LEN
+
+    fn section_header(self: @Pe, index: i64) -> i64
+        let len: i64 = endian_read_u16_le(self.file, self.nt + NT_OPTIONAL_LEN) as i64
+        self.optional() + len + index * SECTION_LEN
+
+    # Section `index`, which is below `sections`.
+    pub fn section(self: @Pe, index: i64) -> Section
+        let at: i64 = self.section_header(index)
+        let raw_size: i64 = endian_read_u32_le(self.file, at + SECTION_RAW_SIZE) as i64
+        let virtual_size: i64 = endian_read_u32_le(self.file, at + SECTION_VIRTUAL_SIZE) as i64
+        let used: i64 = if virtual_size == 0 then raw_size else virtual_size
+        Section {
+            rva: endian_read_u32_le(self.file, at + SECTION_RVA) as i64,
+            size: align_up(used, self.alignment),
+            raw: endian_read_u32_le(self.file, at + SECTION_RAW) as i64,
+            raw_len: int_min(raw_size, align_up(used, PAGE_BYTES)),
+            protection: protection_of(endian_read_u32_le(self.file, at + SECTION_CHARACTERISTICS))
+        }
+
+    # Where `which` says it is, unchecked. None when the image has none.
+    pub fn directory(self: @Pe, which: Directory) -> Option<Extent>
+        let index: i64 = which as i64
+        if index >= self.directories
+            return None
+        let at: i64 = self.optional() + OPTIONAL_LEN + index * DIRECTORY_LEN
+        let rva: i64 = endian_read_u32_le(self.file, at) as i64
+        let size: i64 = endian_read_u32_le(self.file, at + 4) as i64
+        if rva == 0 or size == 0 then None else Some(Extent { rva: rva, size: size })
+
+    # The RVA of the header field that says where the image is loaded. The
+    # headers are mapped at the image's start, so it is also a file offset.
+    pub fn base_field(self: @Pe) -> i64
+        self.optional() + OPTIONAL_BASE

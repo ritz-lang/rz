@@ -1,0 +1,171 @@
+# pe: the headers of a PE32+ file are read, and each kind of bad one is named.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ntk.pe { Directory, Pe, Protection, Section }
+
+import test.support.bytes { DIRECTORIES, NT, OPTIONAL, SECTIONS, fixture_bytes, poke16, poke32 }
+
+const TEXT: i64 = SECTIONS                  # the first section's header
+const LAST: i64 = SECTIONS + 120            # the fourth's
+
+# What is wrong with `file`, or `fine`.
+fn verdict(file: [u8]) -> StrView
+    match Pe.parse(file)
+        Ok(_) => "fine"
+        Err(e) => e.describe()
+
+# The verdict on hello.exe with the 32-bit field at `at` changed.
+[[test_helper]]
+fn with_field(at: i64, value: u32) -> StrView
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&bytes, at, value)
+    verdict(@bytes)
+
+[[test_helper]]
+fn with_half(at: i64, value: u16) -> StrView
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke16(@&bytes, at, value)
+    verdict(@bytes)
+
+# The protection a section with these characteristics gets.
+[[test_helper]]
+fn protection_for(flags: u32) -> Protection
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&bytes, TEXT + 36, flags)
+    match Pe.parse(@bytes)
+        Ok(pe) => pe.section(0).protection
+        Err(_) =>
+            assert false, "the headers are fine"
+            Protection.NoAccess
+
+[[test]]
+fn test_parse_reads_hello() -> i32
+    let bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    match Pe.parse(@bytes)
+        Ok(pe) =>
+            assert pe.preferred_base == 0x1_4000_0000, "ImageBase"
+            assert pe.size == 0x7000, "SizeOfImage"
+            assert pe.entry.unwrap_or(0) == 0x1000, "the entry"
+            assert pe.can_move, "it has relocations"
+            assert pe.sections == 4, "four sections"
+            let data: Section = pe.section(2)
+            assert data.rva == 0x3000 and data.size == 0x3000, ".data and its zeros"
+            assert data.raw == 0x800 and data.raw_len == 0x200, "its bytes in the file"
+            match pe.directory(Directory.Import)
+                Some(extent) =>
+                    assert extent.rva == 0x201C and extent.size == 0x3C, "the imports"
+                None =>
+                    assert false, "hello.exe has imports"
+            assert pe.directory(Directory.Export).is_none(), "and no exports"
+        Err(_) =>
+            assert false, "hello.exe parses"
+    0
+
+[[test]]
+fn test_every_prefix_of_a_file_is_refused() -> i32
+    let bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    let whole: [u8] = bytes[0..bytes.len()]
+    for len in 0..whole.len
+        let cut: StrView = verdict(whole[0..len])
+        assert cut.eq("is cut short"), "a prefix"
+    assert verdict(whole).eq("fine"), "the whole"
+    0
+
+[[test]]
+fn test_another_kind_of_file_is_named() -> i32
+    assert verdict("\x7FELF").eq("is not a PE file"), "ELF"
+    assert with_field(NT, 0x454E).eq("is not a PE file"), "a 16-bit NE program"
+    assert with_field(0x3C, 0xFFFF_FFF8).eq("is cut short"), "a header far outside"
+    assert with_half(NT + 4, 0x14C).eq("is not for x86-64"), "i386"
+    assert with_half(OPTIONAL, 0x10B).eq("is not a 64-bit PE file"), "PE32"
+    assert with_half(NT + 20, 0).eq("is not a 64-bit PE file"), "no optional header"
+    assert with_half(NT + 22, 0x20).eq("is not an executable image"), "a failed link"
+    0
+
+[[test]]
+fn test_a_bad_header_field_is_refused() -> i32
+    let bad: StrView = "has a bad header"
+    assert with_half(NT + 20, 111).eq(bad), "an optional header with no room for its fields"
+    assert with_half(NT + 20, 239).eq(bad), "nor for its directories"
+    assert with_field(OPTIONAL + 32, 0x800).eq(bad), "sections closer than a page"
+    assert with_field(OPTIONAL + 32, 0x3000).eq(bad), "an alignment that is no power of two"
+    assert with_field(OPTIONAL + 32, 0).eq(bad), "no alignment"
+    assert with_field(OPTIONAL + 24, 0x4000_1000).eq(bad), "a base off 64 KiB"
+    assert with_field(OPTIONAL + 16, 0x7000).eq(bad), "an entry past the end"
+    assert with_field(OPTIONAL + 56, 0x8000).eq(bad), "an image longer than its sections"
+    assert with_field(OPTIONAL + 56, 0x6000).eq(bad), "and shorter"
+    assert with_field(OPTIONAL + 60, 0x100).eq(bad), "headers that end before the section table"
+    assert with_field(OPTIONAL + 60, 0xFFFF_FFFF).eq("is cut short"), "headers past the file"
+    assert with_half(NT + 6, 0xFFFF).eq(bad), "more sections than the headers hold"
+    0
+
+[[test]]
+fn test_a_base_whose_image_wraps_is_refused() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&bytes, OPTIONAL + 24, 0xFFFF_0000)
+    poke32(@&bytes, OPTIONAL + 28, 0xFFFF_FFFF)
+    assert verdict(@bytes).eq("fine"), "64 KiB below the top holds 28 KiB"
+    poke32(@&bytes, OPTIONAL + 56, 0x2_0000)
+    poke32(@&bytes, LAST + 8, 0x1_A000)
+    assert verdict(@bytes).eq("has a bad header"), "but not 128"
+    0
+
+[[test]]
+fn test_a_directory_past_the_table_is_absent() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&bytes, OPTIONAL + 108, 1)
+    match Pe.parse(@bytes)
+        Ok(pe) =>
+            assert pe.directory(Directory.Import).is_none(), "the table has the exports alone"
+        Err(_) =>
+            assert false, "a short table is fine"
+    assert with_field(OPTIONAL + 108, 0xFFFF_FFFF).eq("fine"), "only 16 are ever read"
+    0
+
+[[test]]
+fn test_a_bad_section_is_refused() -> i32
+    let bad: StrView = "has a bad section"
+    assert with_field(TEXT + 12, 0x2000).eq(bad), "a gap"
+    assert with_field(TEXT + 12, 0).eq(bad), "over the headers"
+    assert with_field(TEXT + 8, 0x1001).eq(bad), "over the next"
+    assert with_field(TEXT + 8, 0xFFFF_FFFF).eq(bad), "longer than any image"
+    assert with_field(TEXT + 20, 0xFFFF_FE00).eq("is cut short"), "bytes far outside the file"
+    assert with_field(TEXT + 16, 0xFFFF_FFFF).eq("is cut short"), "more bytes than the file has"
+    var empty: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&empty, TEXT + 8, 0)
+    assert verdict(@empty).eq("fine"), "no virtual size: the file's is used"
+    poke32(@&empty, TEXT + 16, 0)
+    assert verdict(@empty).eq(bad), "no size at all"
+    var last: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&last, OPTIONAL + 56, 0x6000)
+    poke32(@&last, LAST + 8, 0)
+    poke32(@&last, LAST + 16, 0)
+    assert verdict(@last).eq(bad), "nor for the last, where nothing follows"
+    0
+
+[[test]]
+fn test_a_section_copies_no_more_than_its_pages() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    for _ in 0..0x2000
+        bytes.push(0xEE)
+    poke32(@&bytes, TEXT + 16, 0x2000)
+    match Pe.parse(@bytes)
+        Ok(pe) =>
+            assert pe.section(0).raw_len == 0x1000, "one page"
+        Err(_) =>
+            assert false, "padding in the file is fine"
+    0
+
+[[test]]
+fn test_a_sections_protection_is_its_characteristics() -> i32
+    assert protection_for(0x4000_0040) == Protection.Read, "read"
+    assert protection_for(0xC000_0040) == Protection.ReadWrite, "read and write"
+    assert protection_for(0x8000_0040) == Protection.ReadWrite, "write alone"
+    assert protection_for(0x6000_0020) == Protection.Execute, "execute"
+    assert protection_for(0x2000_0020) == Protection.Execute, "execute alone"
+    assert protection_for(0xE000_0020) == Protection.ExecuteWrite, "all three"
+    assert protection_for(0x0000_0040) == Protection.NoAccess, "none"
+    0

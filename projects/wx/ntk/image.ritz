@@ -1,0 +1,166 @@
+# image: a PE image laid out in memory, moved to the base it was given.
+
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u64_le
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import libvm.machine { U64_MAX }
+
+import ntk.load_error { LoadError }
+import ntk.pe { Directory, Extent, Pe, Section }
+
+# The longest name an import, an export or a forwarder may have.
+const MAX_NAME: i64 = 4096
+
+# A relocation block: a page's RVA, the block's length, then 16-bit entries,
+# each a kind and an offset in the page.
+const BLOCK_HEADER_LEN: i64 = 8
+const RELOCATION_LEN: i64 = 2
+const OFFSET_MASK: u16 = 0xFFF
+
+enum RelocationKind: u8
+    Padding = 0
+    Dir64 = 10                  # a 64-bit address
+
+# What linking one image may still cost, in bytes of names read. Imports can
+# share names and forwarders, so a small file could otherwise ask for hours.
+pub struct Budget
+    left: i64
+
+impl Budget
+    # Take `cost` from it. Err(TooMuchWork) when that is more than is left.
+    pub fn spend(self: @&Budget, cost: i64) -> Result<(), LoadError>
+        if cost > self.left
+            return Err(LoadError.TooMuchWork)
+        self.left -= cost
+        Ok(())
+
+# An image's bytes, addressed by RVA. Tables in it come from the file and may
+# since have been relocated over, so every access is checked: one that is not
+# wholly inside the image is Err(OutsideImage).
+pub struct Memory
+    bytes: [u8]
+
+impl Memory
+    # Ok when `len` bytes at `rva` are in the image.
+    pub fn check(self: @Memory, rva: i64, len: i64) -> Result<(), LoadError>
+        if rva < 0 or len < 0 or len > self.bytes.len or rva > self.bytes.len - len
+            return Err(LoadError.OutsideImage(rva))
+        Ok(())
+
+    # The little-endian field at `rva`.
+    pub fn u16_at(self: @Memory, rva: i64) -> Result<u16, LoadError>
+        self.check(rva, 2)?
+        Ok(endian_read_u16_le(self.bytes, rva))
+
+    # A 32-bit field, widened: most are RVAs and counts.
+    pub fn u32_at(self: @Memory, rva: i64) -> Result<i64, LoadError>
+        self.check(rva, 4)?
+        Ok(endian_read_u32_le(self.bytes, rva) as i64)
+
+    # A 64-bit field: a thunk or an address.
+    pub fn u64_at(self: @Memory, rva: i64) -> Result<u64, LoadError>
+        self.check(rva, 8)?
+        Ok(endian_read_u64_le(self.bytes, rva))
+
+    # Write a 64-bit field.
+    pub fn put_u64(self: @Memory, rva: i64, value: u64) -> Result<(), LoadError>
+        self.check(rva, 8)?
+        endian_write_u64_le(self.bytes, rva, value)
+        Ok(())
+
+    # The NUL-terminated name at `rva`, without the NUL: a view of the image.
+    # Its length comes out of `budget`. Err(LongName) when no NUL follows within
+    # MAX_NAME bytes or before the image ends.
+    pub fn name_at(self: @Memory, rva: i64, budget: @&Budget) -> Result<StrView, LoadError>
+        self.check(rva, 1)?
+        let rest: StrView = self.bytes.as_strview().skip(rva).take(MAX_NAME)
+        let len: i64 = rest.find_byte(0)
+        if len >= rest.len
+            return Err(LoadError.LongName(rva))
+        budget.spend(len + 1)?
+        Ok(rest.take(len))
+
+    # Copy `from` to `rva`.
+    fn put(self: @Memory, rva: i64, from: [u8]) -> Result<(), LoadError>
+        self.check(rva, from.len)?
+        let to: [u8] = self.bytes[rva..(rva + from.len)]
+        to.copy_from(from)
+        Ok(())
+
+    # Apply the relocation `entry` of the page at `page`.
+    fn relocate_one(self: @Memory, page: i64, entry: u16, delta: u64) -> Result<(), LoadError>
+        let at: i64 = page + ((entry & OFFSET_MASK) as i64)
+        let kind: RelocationKind = match RelocationKind.from((entry >> 12) as u8)
+            Some(k) => k
+            None => return Err(LoadError.BadRelocation(at))
+        match kind
+            Padding => Ok(())
+            Dir64 =>
+                let address: u64 = self.u64_at(at)?
+                self.put_u64(at, address +% delta)
+
+    # Add `delta` to every address `table` lists. A block of no length ends
+    # the table early, as linkers that pad it expect.
+    fn relocate(self: @Memory, table: Extent, delta: u64) -> Result<(), LoadError>
+        self.check(table.rva, table.size)?
+        let end: i64 = table.rva + table.size
+        var at: i64 = table.rva
+        while at < end
+            if end - at < BLOCK_HEADER_LEN
+                return Err(LoadError.BadRelocation(at))
+            let page: i64 = self.u32_at(at)?
+            let len: i64 = self.u32_at(at + 4)?
+            if len == 0
+                return Ok(())
+            if len < BLOCK_HEADER_LEN or len > end - at or len % RELOCATION_LEN != 0
+                return Err(LoadError.BadRelocation(at))
+            for i in 0..((len - BLOCK_HEADER_LEN) / RELOCATION_LEN)
+                let entry: u16 = self.u16_at(at + BLOCK_HEADER_LEN + i * RELOCATION_LEN)?
+                self.relocate_one(page, entry, delta)?
+            at += len
+        Ok(())
+
+# One loaded image. `pe` and `memory` view what the caller keeps.
+pub struct Image
+    pe: Pe
+    base: u64                   # the address of its first byte in the guest
+    memory: Memory
+
+impl Image
+    # Lay out `pe` in `bytes`, which the program will see at `base`, and
+    # relocate it when that is not where it prefers to be. An image with no
+    # relocations that does not say they were dropped has no addresses to
+    # move. Err(NoRoom) when `bytes` is not the image's size or its end wraps.
+    pub fn lay_out(pe: Pe, base: u64, bytes: [u8]) -> Result<Image, LoadError>
+        if bytes.len != pe.size or base > U64_MAX - (pe.size as u64)
+            return Err(LoadError.NoRoom)
+        let memory = Memory { bytes: bytes }
+        bytes.zero()
+        memory.put(0, pe.file[0..pe.headers_len])?
+        for i in 0..pe.sections
+            let section: Section = pe.section(i)
+            if section.raw_len > 0
+                memory.put(section.rva, pe.file[section.raw..(section.raw + section.raw_len)])?
+        if base != pe.preferred_base
+            if not pe.can_move
+                return Err(LoadError.FixedBase)
+            match pe.directory(Directory.BaseRelocation)
+                Some(table) => memory.relocate(table, base -% pe.preferred_base)?
+                None => pass
+            memory.put_u64(pe.base_field(), base)?
+        Ok(Image { pe: pe, base: base, memory: memory })
+
+    # The address the program sees `rva` at. `rva` is in the image.
+    pub fn address(self: @Image, rva: i64) -> u64
+        self.base + (rva as u64)
+
+    # Where the program starts, or None for a DLL with no entry.
+    pub fn entry(self: @Image) -> Option<u64>
+        match self.pe.entry
+            Some(rva) => Some(self.address(rva))
+            None => None

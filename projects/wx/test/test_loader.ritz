@@ -1,0 +1,488 @@
+# loader: hello.exe and its DLLs map, move and link. Every number expected
+# here is llvm-readobj's reading of the fixtures (test/fixtures/pe).
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ntk.image { Budget, Image }
+import ntk.load_error { LoadError, Symbol }
+import ntk.loader { link_modules, load_module }
+import ntk.modules { Module, Modules }
+import ntk.pe { Protection }
+
+import test.support.bytes { DIRECTORIES, NT, OPTIONAL, SECTIONS, fixture_bytes, poke16, poke32 }
+import test.support.space {
+    ELSEWHERE, FakeSpace, Files, expect_done, image_of, load_files, module_storage, outcome,
+    read_files, space_of
+}
+
+const HELLO_BASE: u64 = 0x1_4000_0000
+const NTDLL_BASE: u64 = 0x1_8000_0000
+const PAGE_SIZE: i64 = 4096
+const CAPACITY: i64 = 0x20000
+
+const DIR_IMPORT: i64 = DIRECTORIES + 8
+const DIR_RELOCATION: i64 = DIRECTORIES + 40
+
+# The fixtures' .rdata is at RVA 0x2000 and file offset 0x600.
+const RDATA_IN_FILE: i64 = 0x600 - 0x2000
+const HELLO_IMPORTS: i64 = 0x201C
+const HELLO_NAMES: i64 = 0x2058             # the lookup table for kernel32.dll
+
+[[test_helper]]
+fn word(image: @Image, rva: i64) -> u64
+    match image.memory.u64_at(rva)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the word is in the image"
+            0
+
+[[test_helper]]
+fn word32(image: @Image, rva: i64) -> i64
+    match image.memory.u32_at(rva)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the word is in the image"
+            0
+
+[[test_helper]]
+fn expect_protection(space: @FakeSpace, address: u64, want: Protection)
+    match space.protection_at(address)
+        Some(got) =>
+            assert got == want, "the page's protection"
+        None =>
+            assert false, "the page has a protection"
+
+# How loading and linking `hello` with the two DLLs ends.
+[[test_helper]]
+fn outcome_with(hello: @Vec<u8>) -> StrView
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    match load_module(@&space, @&modules, "hello.exe", hello)
+        Ok(_) => pass
+        Err(e) => return e.describe()
+    let ntdll: [u8] = files.ntdll.as_view().as_bytes()
+    let kernel32: [u8] = files.kernel32.as_view().as_bytes()
+    expect_done(load_module(@&space, @&modules, "ntdll.dll", ntdll))
+    expect_done(load_module(@&space, @&modules, "kernel32.dll", kernel32))
+    outcome(link_modules(@&space, @modules))
+
+# How loading and linking kernel32.dll beside ntdll.dll ends, with
+# ntdll.dll first when `ntdll_first`, so kernel32.dll has to move.
+[[test_helper]]
+fn outcome_moving(kernel32: @Vec<u8>) -> StrView
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    expect_done(load_module(@&space, @&modules, "ntdll.dll", files.ntdll.as_view().as_bytes()))
+    outcome(load_module(@&space, @&modules, "kernel32.dll", kernel32))
+
+[[test]]
+fn test_every_import_of_hello_and_its_dlls_resolves() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    expect_done(link_modules(@&space, @modules))
+
+    let hello: Image = image_of(@modules, "hello.exe")
+    let ntdll: Image = image_of(@modules, "ntdll.dll")
+    let kernel32: Image = image_of(@modules, "kernel32.dll")
+    assert hello.base == HELLO_BASE, "hello.exe is where it prefers"
+    assert hello.entry().unwrap_or(0) == HELLO_BASE + 0x1000, "the entry"
+    assert ntdll.entry().is_none(), "ntdll.dll has none"
+    assert word(@hello, 0x2098) == kernel32.base + 0x1000, "ExitProcess, by name"
+    assert word(@hello, 0x20A0) == NTDLL_BASE + 0x1050, "forwarded to an ordinal"
+    assert word(@hello, 0x20A8) == NTDLL_BASE + 0x1030, "forwarded to a name"
+    assert word(@hello, 0x20B0) == NTDLL_BASE + 0x1030, "forwarded twice"
+    assert word(@hello, 0x20B8) == 0, "the table's end is kept"
+    assert word(@hello, 0x20C0) == NTDLL_BASE + 0x1050, "by ordinal"
+    assert word(@hello, 0x20C8) == NTDLL_BASE + 0x1000, "NtWriteFile, by name"
+    assert word(@kernel32, 0x2120) == NTDLL_BASE + 0x1020, "a DLL's own import"
+    0
+
+[[test]]
+fn test_an_image_moves_when_its_base_is_taken() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    let ntdll: Image = image_of(@modules, "ntdll.dll")
+    let kernel32: Image = image_of(@modules, "kernel32.dll")
+    assert ntdll.base == NTDLL_BASE, "the first to ask gets the base"
+    assert word(@ntdll, 0x2008) == NTDLL_BASE + 0x1010, "its addresses are as linked"
+    assert kernel32.base >= ELSEWHERE, "the second moves"
+    assert word(@kernel32, 0x2000) == kernel32.base + 0x1000, "its addresses move with it"
+    assert word(@kernel32, OPTIONAL + 24) == kernel32.base, "its header says where it is"
+    0
+
+[[test]]
+fn test_sections_are_laid_out_and_the_rest_is_zero() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    let hello: Image = image_of(@modules, "hello.exe")
+    let file: [u8] = files.hello.as_view().as_bytes()
+    let bytes: [u8] = hello.memory.bytes
+    assert bytes.len == 0x7000, "SizeOfImage"
+    for i in 0..0x400
+        assert bytes[i] == file[i], "the headers"
+    for i in 0..0x200
+        assert bytes[0x1000 + i] == file[0x400 + i], ".text"
+    for i in 0x400..0x1000
+        assert bytes[i] == 0, "after the headers"
+    for i in 0x3200..0x6000
+        assert bytes[i] == 0, ".bss"
+    0
+
+[[test]]
+fn test_every_page_gets_its_sections_protection() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    expect_done(link_modules(@&space, @modules))
+    expect_protection(@space, HELLO_BASE, Protection.Read)
+    expect_protection(@space, HELLO_BASE + 0x1000, Protection.Execute)
+    expect_protection(@space, HELLO_BASE + 0x2000, Protection.Read)
+    expect_protection(@space, HELLO_BASE + 0x3000, Protection.ReadWrite)
+    expect_protection(@space, HELLO_BASE + 0x5FFF, Protection.ReadWrite)
+    expect_protection(@space, HELLO_BASE + 0x6000, Protection.Read)
+    for i in 0..modules.count
+        let image: Image = modules.storage[i].image
+        for page in 0..(image.pe.size / PAGE_SIZE)
+            let address: u64 = image.address(page * PAGE_SIZE)
+            assert space.protection_at(address).is_some(), "no page is left out"
+    0
+
+[[test]]
+fn test_a_refused_protection_stops_the_link() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    space.grants_left = 0
+    assert outcome(link_modules(@&space, @modules)).eq("could not be protected"), "the headers"
+    space.grants_left = 1
+    assert outcome(link_modules(@&space, @modules)).eq("could not be protected"), "a section"
+    0
+
+[[test]]
+fn test_an_image_that_cannot_move_needs_its_base() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke16(@&bytes, NT + 22, 0x2023)        # its characteristics, with RELOCS_STRIPPED
+    assert outcome_moving(@bytes).eq("cannot move from its base, which is taken"), "stripped"
+    # No relocation directory and no such flag: it has no addresses to move.
+    var bare: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&bare, DIR_RELOCATION, 0)
+    assert outcome_moving(@bare).eq("loaded"), "nothing to relocate"
+    0
+
+[[test]]
+fn test_a_bad_relocation_block_is_refused() -> i32
+    let block: i64 = relocations_in_file()
+    let bad: StrView = "has a bad relocation"
+    var odd: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&odd, block + 4, 11)
+    poke32(@&odd, DIR_RELOCATION + 4, 0x200)
+    assert outcome_moving(@odd).eq(bad), "an odd length"
+    var short: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&short, block + 4, 6)
+    assert outcome_moving(@short).eq(bad), "shorter than its own header"
+    var long: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&long, block + 4, 14)
+    assert outcome_moving(@long).eq(bad), "past the directory"
+    var tail: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&tail, DIR_RELOCATION + 4, 13)
+    assert outcome_moving(@tail).eq(bad), "a header cut short"
+    var kind: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke16(@&kind, block + 8, 0x3000)
+    assert outcome_moving(@kind).eq(bad), "a kind PE32+ does not have"
+    0
+
+[[test]]
+fn test_a_relocation_outside_the_image_is_refused() -> i32
+    let block: i64 = relocations_in_file()
+    let outside: StrView = "refers outside itself"
+    var target: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&target, block, 0x3000)
+    poke16(@&target, block + 8, 0xAFF9)     # the last 7 bytes of the image
+    assert outcome_moving(@target).eq(outside), "an address half outside"
+    poke32(@&target, block, 0xFFFF_F000)
+    assert outcome_moving(@target).eq(outside), "a page far outside"
+    var table: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&table, DIR_RELOCATION + 4, 0xFFFF_FFFF)
+    assert outcome_moving(@table).eq(outside), "the table itself"
+    0
+
+[[test]]
+fn test_a_block_of_no_length_ends_the_relocations() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&bytes, DIR_RELOCATION + 4, 0x200)
+    assert outcome_moving(@bytes).eq("loaded"), "the zeros after the one block"
+    0
+
+# The file offset of kernel32.dll's relocation block, whose section is last.
+[[test_helper]]
+fn relocations_in_file() -> i64
+    let bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    let at: i64 = 0x800
+    assert bytes[at + 1] == 0x20 and bytes[at + 4] == 12, "a 12-byte block for page 0x2000"
+    at
+
+[[test]]
+fn test_a_missing_dll_or_export_is_named() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    expect_done(load_module(@&space, @&modules, "hello.exe", files.hello.as_view().as_bytes()))
+    match link_modules(@&space, @modules)
+        Err(e) =>
+            match e
+                MissingModule(dll) =>
+                    assert dll.eq("kernel32.dll"), "the DLL"
+                _ =>
+                    assert false, "a missing module"
+        Ok(_) =>
+            assert false, "kernel32.dll is not loaded"
+    # ntdll.dll under the other's name has none of its exports.
+    expect_done(load_module(@&space, @&modules, "KERNEL32.DLL", files.ntdll.as_view().as_bytes()))
+    match link_modules(@&space, @modules)
+        Err(e) =>
+            match e
+                MissingExport(dll, symbol) =>
+                    assert dll.eq("kernel32.dll"), "the DLL"
+                    match symbol
+                        Name(name) =>
+                            assert name.eq("ExitProcess"), "the first import"
+                        Ordinal(_) =>
+                            assert false, "it is by name"
+                _ =>
+                    assert false, "a missing export"
+        Ok(_) =>
+            assert false, "ntdll.dll has no ExitProcess"
+    0
+
+[[test]]
+fn test_a_bad_import_table_is_refused() -> i32
+    let outside: StrView = "refers outside itself"
+    let bad: StrView = "has a bad import"
+    var directory: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&directory, DIR_IMPORT, 0x6FF0)
+    assert outcome_with(@directory).eq(outside), "a descriptor half outside"
+    var dll: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&dll, HELLO_IMPORTS + RDATA_IN_FILE + 12, 0x7000)
+    assert outcome_with(@dll).eq(outside), "the DLL's name"
+    var addresses: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&addresses, HELLO_IMPORTS + RDATA_IN_FILE + 16, 0x6FFC)
+    assert outcome_with(@addresses).eq(outside), "the address table"
+    var thunk: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&thunk, HELLO_NAMES + RDATA_IN_FILE + 4, 1)
+    assert outcome_with(@thunk).eq(bad), "a name's RVA over 31 bits"
+    poke32(@&thunk, HELLO_NAMES + RDATA_IN_FILE + 4, 0x8000_0001)
+    assert outcome_with(@thunk).eq(bad), "an ordinal over 16 bits"
+    0
+
+[[test]]
+fn test_an_import_with_no_lookup_table_uses_the_address_table() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    poke32(@&bytes, HELLO_IMPORTS + RDATA_IN_FILE, 0)
+    assert outcome_with(@bytes).eq("loaded"), "the address table starts as a copy"
+    0
+
+# How linking hello.exe ends when it may cost `left`.
+[[test_helper]]
+fn outcome_within(left: i64) -> StrView
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    let hello: Image = image_of(@modules, "hello.exe")
+    var budget = Budget { left: left }
+    outcome(modules.bind(@hello, @&budget))
+
+[[test]]
+fn test_linking_stops_when_its_budget_is_spent() -> i32
+    let spent: StrView = "takes too much work to link"
+    assert outcome_within(0).eq(spent), "nothing to spend"
+    assert outcome_within(100).eq(spent), "part way"
+    assert outcome_within(1000).eq("loaded"), "enough for six imports"
+    0
+
+[[test]]
+fn test_forwarders_that_go_round_are_refused() -> i32
+    let files: Files = read_files()
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    # KERNEL32.HeapAlloc, the target of HeapAllocTwice, becomes itself:
+    # HeapAlloc's function entry is made HeapAllocTwice's.
+    let functions: i64 = export_functions(@bytes)
+    for i in 0..4
+        bytes[functions + 3 * 4 + i] = bytes[functions + 4 * 4 + i]
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    expect_done(load_module(@&space, @&modules, "ntdll.dll", files.ntdll.as_view().as_bytes()))
+    expect_done(load_module(@&space, @&modules, "kernel32.dll", @bytes))
+    var budget = Budget { left: 10000 }
+    match modules.resolve("kernel32", Symbol.Name("HeapAllocTwice"), @&budget)
+        Err(e) =>
+            assert e.describe().eq("imports through forwarders that do not end"), "a loop"
+        Ok(_) =>
+            assert false, "it has no end"
+    0
+
+# The file offset of kernel32.dll's table of functions.
+[[test_helper]]
+fn export_functions(bytes: @Vec<u8>) -> i64
+    let place: i64 = little32(bytes, DIRECTORIES)
+    let table: i64 = little32(bytes, place + RDATA_IN_FILE + 28)
+    table + RDATA_IN_FILE
+
+fn little32(bytes: @Vec<u8>, at: i64) -> i64
+    var value: i64 = 0
+    for i in 0..4
+        value += (bytes[at + i] as i64) << (8 * i)
+    value
+
+# What kernel32.dll, changed to `kernel32`, answers for `symbol`.
+[[test_helper]]
+fn answer(kernel32: @Vec<u8>, symbol: Symbol) -> StrView
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    expect_done(load_module(@&space, @&modules, "ntdll.dll", files.ntdll.as_view().as_bytes()))
+    expect_done(load_module(@&space, @&modules, "kernel32.dll", kernel32))
+    var budget = Budget { left: 10000 }
+    match modules.resolve("kernel32", symbol, @&budget)
+        Ok(_) => "found"
+        Err(e) => e.describe()
+
+[[test]]
+fn test_an_ordinal_with_no_export_is_missing() -> i32
+    let missing: StrView = "imports what a DLL does not export"
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    assert answer(@bytes, Symbol.Ordinal(1)).eq("found"), "the first"
+    assert answer(@bytes, Symbol.Ordinal(5)).eq("found"), "the last"
+    assert answer(@bytes, Symbol.Ordinal(0)).eq(missing), "below the first"
+    assert answer(@bytes, Symbol.Ordinal(6)).eq(missing), "past the last"
+    let functions: i64 = export_functions(@bytes)
+    poke32(@&bytes, functions, 0)
+    assert answer(@bytes, Symbol.Ordinal(1)).eq(missing), "an unused ordinal"
+    assert answer(@bytes, Symbol.Name("ExitProcess")).eq(missing), "and its name"
+    0
+
+[[test]]
+fn test_a_bad_export_table_is_refused() -> i32
+    let outside: StrView = "refers outside itself"
+    var directory: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    let place: i64 = little32(@directory, DIRECTORIES) + RDATA_IN_FILE
+    poke32(@&directory, DIRECTORIES, 0xFFFF_FFF0)
+    assert answer(@directory, Symbol.Ordinal(1)).eq(outside), "the directory"
+    var functions: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&functions, place + 20, 0xFFFF_FFFF)
+    assert answer(@functions, Symbol.Ordinal(0xFFFF)).eq(outside), "a count past the image"
+    var names: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke32(@&names, place + 24, 0xFFFF_FFFF)
+    assert answer(@names, Symbol.Name("ExitProcess")).eq(outside), "a name count past the image"
+    var export: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    let table: i64 = export_functions(@export)
+    poke32(@&export, table, 0x4000_0000)
+    assert answer(@export, Symbol.Ordinal(1)).eq(outside), "an export"
+    0
+
+[[test]]
+fn test_a_malformed_forwarder_is_refused() -> i32
+    let bad: StrView = "has a bad export table"
+    assert forwarding_to("NTDLL.#8").eq("found"), "as linked"
+    assert forwarding_to("NTDLL.#9").eq("found"), "another ordinal"
+    assert forwarding_to("NTDLL.#x").eq(bad), "an ordinal that is no number"
+    assert forwarding_to("NTDLL8#8").eq(bad), "no dot"
+    assert forwarding_to("NTDLL##.").eq(bad), "no symbol"
+    assert forwarding_to(".NTDLL#8").eq(bad), "no DLL"
+    assert forwarding_to("N.#65536").eq(bad), "an ordinal over 16 bits"
+    assert forwarding_to("NTDL1.#8").eq("imports from a DLL that is not loaded"), "another DLL"
+    0
+
+# What kernel32.dll's `NTDLL.#8` answers once it reads `text`, as long.
+[[test_helper]]
+fn forwarding_to(text: StrView) -> StrView
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    let whole: [u8] = bytes[0..bytes.len()]
+    let at: i64 = whole.as_strview().find("NTDLL.#8")
+    assert at < whole.len and text.len == 8, "the forwarder"
+    let to: [u8] = whole[at..(at + 8)]
+    to.copy_from(text.as_bytes())
+    answer(@bytes, Symbol.Ordinal(3))
+
+[[test]]
+fn test_a_name_with_no_end_is_refused() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/hello.exe")
+    # The DLL's name becomes the last byte of the image, made nonzero: .reloc
+    # keeps its size and brings a page of bytes from the end of the file.
+    let data: i64 = bytes.len()
+    for _ in 0..PAGE_SIZE
+        bytes.push('n')
+    poke32(@&bytes, SECTIONS + 120 + 16, PAGE_SIZE as u32)
+    poke32(@&bytes, SECTIONS + 120 + 20, data as u32)
+    poke32(@&bytes, HELLO_IMPORTS + RDATA_IN_FILE + 12, 0x6FFF)
+    assert outcome_with(@bytes).eq("has a name with no end"), "the image ends first"
+    0
+
+[[test]]
+fn test_a_module_is_found_with_or_without_its_extension() -> i32
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    assert modules.find("NTDLL").is_some(), "no extension"
+    assert modules.find("NtDll.DLL").is_some(), "another case"
+    assert modules.find("hello").is_none(), "an .exe needs its extension"
+    assert modules.find("ntdll.exe").is_none(), "another extension"
+    assert modules.find("").is_none(), "no name"
+    0
+
+[[test]]
+fn test_a_failed_load_gives_its_room_back() -> i32
+    var bytes: Vec<u8> = fixture_bytes("pe/kernel32.dll")
+    poke16(@&bytes, NT + 22, 0x2023)
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(CAPACITY)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    expect_done(load_module(@&space, @&modules, "ntdll.dll", files.ntdll.as_view().as_bytes()))
+    let fixed: StrView = outcome(load_module(@&space, @&modules, "kernel32.dll", @bytes))
+    assert fixed.starts_with("cannot move"), "it cannot move"
+    assert space.released == 1, "the room"
+    assert modules.count == 1, "no module"
+    0
+
+[[test]]
+fn test_no_room_and_no_slot_are_refused() -> i32
+    let files: Files = read_files()
+    let ntdll: [u8] = files.ntdll.as_view().as_bytes()
+    var small: FakeSpace = space_of(0x2000)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    let no_room: StrView = outcome(load_module(@&small, @&modules, "ntdll.dll", ntdll))
+    assert no_room.eq("does not fit the address space"), "no room"
+    var space: FakeSpace = space_of(CAPACITY)
+    for _ in 0..4
+        expect_done(load_module(@&space, @&modules, "ntdll.dll", ntdll))
+    let no_slot: StrView = outcome(load_module(@&space, @&modules, "ntdll.dll", ntdll))
+    assert no_slot.eq("is one module too many"), "no slot"
+    assert space.reserved == 4, "no room is asked for"
+    0
