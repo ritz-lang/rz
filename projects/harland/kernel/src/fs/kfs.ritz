@@ -180,9 +180,9 @@ var g_kfs_mounted: bool = false
 var g_kfs_crypt: *CryptDevice = 0 as *CryptDevice
 # Its commits and saves: the gate, `pending`, the faults (fs/persist.ritz)
 var g_kfs_persist: Persist
-# The result of kfs_group_tick's last commit (KFS_OK, or a negative Errno):
-# a failure is logged once per run, not at every syscall.
-var g_kfs_tick_failure: i32 = KFS_OK
+# The result of kfs_group_commit's last commit (KFS_OK, or a negative Errno):
+# a failure is logged once per run, not at every retry.
+var g_kfs_commit_failure: i32 = KFS_OK
 # kfs_mount's verdict on the storage device (fs/storage_claim.ritz)
 var g_kfs_claim: StorageClaim = StorageClaim.Unreadable
 var g_kfs_initialized: bool = false
@@ -605,28 +605,23 @@ const SAVE_WINDOW_NS: u64 = GROUP_INTERVAL_NS as u64
 # Commit the pool's open group if a change is owed one and SAVE_WINDOW_NS
 # has passed since the last save ended, or the group passed its dirty limit
 # (fs/persist.ritz Persist.save_later): at a persistent file's close, a
-# process exit, and a read or write (kfs_group_tick). A lone change after a
-# quiet spell saves at once. 0, or an Errno (NoDev without storage).
+# process exit, between the pieces of a write and in the pool's thread
+# (kfs_group_commit). A lone change after a quiet spell saves at once. 0, or
+# an Errno (NoDev without storage).
 pub fn kfs_save_later() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
     kfs_rc(g_kfs_persist.save_later(SAVE_WINDOW_NS))
 
-# kfs_save_later at a read or write syscall on the BSP, which owns the pool
-# (syscall/runtime/file.ritz): an active system's group commit runs on a
-# process's syscall stack (the idle context's is too small for it). The
-# syscall has no use for the error: a failure is retried a window later. A
-# held save gate is left to its holder.
-#
-# A failing device fails every retry, and the tick runs at every read and
-# write: the failure is logged when it starts (or its errno changes) and its
-# end when a commit succeeds again, so the console a program shares with
-# klog is not flooded with one line per syscall.
-pub fn kfs_group_tick()
+# kfs_save_later for a caller with no use for the error: a failure is
+# retried a window later. A held save gate is left to its holder. A failing
+# device fails every retry, so the failure is logged when it starts (or its
+# errno changes) and its end when a commit succeeds again.
+fn kfs_group_commit()
     if not kfs_has_storage() or g_kfs_persist.gate.held
         return
     let rc: i32 = kfs_save_later()
-    if rc == g_kfs_tick_failure
+    if rc == g_kfs_commit_failure
         return
     if rc == KFS_OK
         klog("kfs: group commit recovered\n")
@@ -634,17 +629,22 @@ pub fn kfs_group_tick()
         klog("kfs: group commit failed: errno ")
         klog_dec(0 - rc as i64)
         klog(" (repeats not logged)\n")
-    g_kfs_tick_failure = rc
+    g_kfs_commit_failure = rc
 
-# Take the storage pool's next scrub step if it is due (fs/persist.ritz
-# Persist.scrub_later), and a step of sealing a grafted home's records
-# again if one is (Persist.reseal_later), from the same syscalls as
-# kfs_group_tick. The pool
-# reports a step that fails; one the gate or the deep stack turned away is
-# taken at a later tick.
-pub fn kfs_scrub_tick()
-    if not kfs_has_storage() or g_kfs_persist.gate.held
+# Whether the storage pool has work due for its thread (fs/persist.ritz
+# Persist.work_due). The BSP's timer tick asks, so a pool still being
+# mounted, whose Persist may be half made, has none.
+pub fn kfs_work_due() -> bool
+    g_kfs_mounted and kfs_has_storage() and g_kfs_persist.work_due(SAVE_WINDOW_NS)
+
+# What the storage pool has due, a turn of its thread (fs/pool_thread.ritz):
+# the open group's commit, the next scrub step (Persist.scrub_later) and a
+# step of sealing a grafted home's records again (Persist.reseal_later). The
+# pool reports a step that fails; one the deep stack turned away stays due.
+pub fn kfs_work()
+    if not kfs_work_due()
         return
+    kfs_group_commit()
     let _ = g_kfs_persist.scrub_later()
     let _ = g_kfs_persist.reseal_later()
 
@@ -1404,7 +1404,7 @@ pub fn kfs_pool_write(tree: Tree, h: @FileHandle, off: u64, data: [u8]) -> Resul
                 if done == 0
                     return Err(e)
                 return Ok(done as u64)
-        kfs_group_tick()
+        kfs_group_commit()
     Ok(done as u64)
 
 # Cut `h`'s file to `size`, or grow it with zeros.

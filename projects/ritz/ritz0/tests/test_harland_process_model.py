@@ -912,6 +912,65 @@ def _kernel_sources():
     return sorted(KERNEL_SRC.rglob("*.ritz"))
 
 
+# A kernel thread: a slot the scheduler runs like any other, which no pid,
+# parent or kill reaches.
+KERNEL_THREAD = """\
+import syscall.errno { Errno }
+import proc.table
+
+fn main() -> i32
+    proc_table_reset()
+    proc_enter_init(0)
+    let init: i32 = proc_current_slot()
+    let t: i32 = proc_new_kernel("pool", 0x5000).unwrap_or(-1)
+    if t < 0 or proc_state(t) != PROC_NEW or proc_at(t).pml4 != 0x5000
+        return 1
+    if proc_at(t).pid != 0 or proc_at(t).parent != -1 or proc_job(t) != 0
+        return 2
+    let c: i32 = proc_new_child()
+    if proc_at(c).pid != 2
+        return 3
+    proc_abort_child(c)
+    proc_start(t)
+    if proc_pick_next() != t or proc_on(t) != PROC_BSP_CPU
+        return 4
+    proc_set_current(t)
+    proc_block(BLOCK_POOL, 0)
+    proc_set_current(init)
+    proc_wake(BLOCK_IRQ)
+    if proc_state(t) != PROC_BLOCKED
+        return 5
+    proc_wake(BLOCK_POOL)
+    if proc_state(t) != PROC_RUNNING
+        return 6
+    if proc_mark_exit(0).is_ok() or proc_slot_of(0).is_some() or proc_mark_exit_fg(1, true, 130) != 0
+        return 7
+    var made: i32 = 0
+    while proc_new_child() >= 0
+        made += 1
+    if made != MAX_PROCS - 2 or proc_new_kernel("late", 0).is_some()
+        return 8
+    0
+"""
+
+KERNEL_THREAD_CLAIMS = {
+    1: "a kernel thread takes a NEW slot with the page table it was given",
+    2: "it has no pid, no parent and no job",
+    3: "it takes no pid from the processes",
+    4: "once started, the BSP picks it",
+    5: "another reason's wake leaves it asleep",
+    6: "its own reason's wake runs it",
+    7: "no kill and no pid lookup reaches it",
+    8: "it holds one slot of the table; a full table refuses another",
+}
+
+
+@pytest.mark.integration
+def test_kernel_thread_is_scheduled_and_unreachable_by_pid(tmp_path):
+    rc = _run(tmp_path, KERNEL_THREAD)
+    assert rc == 0, KERNEL_THREAD_CLAIMS.get(rc, f"exit {rc}")
+
+
 @pytest.mark.parametrize("name", ["g_parent_ctx", "g_parent_frame", "g_has_parent",
                                   "g_child_pid", "g_child_pml4", "g_child_exit_code", "g_cwd"])
 def test_no_single_parent_globals(name):

@@ -180,12 +180,14 @@ Every `/var` and `/home` change runs through the pool's intent log
 open group and buffers its record. `fsync` (`persist_fsync`) writes the
 buffer as one batch and flushes it: one log write and one flush, shared by
 every change since the last, and no group commit. The open group commits
-at most once per `GROUP_INTERVAL_NS` (5 s) from a close, an exit, or a
-read or write on the BSP (`kfs_group_tick`; never the idle context, whose
-stack is too small), at once past the volume's dirty limit,
-on `Sync` and at power-off. A boot mount replays the log before `/var`
-and `/home` open. A log write or a group commit that fails, whoever made it
-(a tick, another process's close, a home's lock), is reported once, at the
+at most once per `GROUP_INTERVAL_NS` (5 s) from a close, an exit, or the
+pool's kernel thread (`fs/pool_thread.ritz`), at once past the volume's
+dirty limit, on `Sync` and at power-off. The thread runs on the BSP, on a
+stack of its own since the idle context's is too small, and takes the save
+gate like any caller. The BSP's tick wakes it when `kfs_work_due` says a
+commit, a scrub step or a reseal step is due, and not otherwise. A boot
+mount replays the log before `/var` and `/home` open. A log write or a group commit that fails, whoever made it
+(the pool's thread, another process's close, a home's lock), is reported once, at the
 next fsync of every fd open when it failed (`SyncMark`, contract rule 7).
 After a failed log write each fsync is a group commit until one starts a
 new chain. After a failed commit the pool is reopened, and what no fsync

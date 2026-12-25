@@ -14,7 +14,12 @@ one of
   mount:MS   QEMU gets SIGKILL MS milliseconds after the kernel starts to open
              the pool: during the mount, its log replay or the commit after
              it. STATE stays as it was.
-  final      `powercut check N`, then `exit` and an orderly power-off.
+  idle:K     the files idle boots 1 to K-1 wrote hold their lines; this one
+             writes its own with no fsync and leaves the machine idle for
+             IDLE_S seconds, the last QUIET_S of which must write nothing to
+             the storage disk. Then QEMU gets SIGKILL. STATE stays as it was.
+  final:K    `powercut check N`, and the files of idle boots 1 to K hold their
+             lines; then `exit` and an orderly power-off.
   scrub      `powercut check N`, then the first scrub pass must repair one
              copy and find nothing damaged or lost; then the check again,
              and `exit`.
@@ -42,6 +47,10 @@ REPLAYED = b"kfs: intent log replayed"
 STATE_LINE = re.compile(r"powercut state (\d+)$")
 SYNCED = re.compile(rb"powercut synced (\d+)\r?\n")
 FULL = re.compile(rb"powercut full \d+")
+# The pool commits an owed change within 5 s; the rest is for a slow host.
+IDLE_S = 15
+QUIET_S = 5
+STORAGE_DRIVE = re.compile(r"file=([^,]+),.*\bid=storage$")
 FAILED = re.compile(rb"powercut FAIL[^\r\n]*")
 
 
@@ -56,13 +65,19 @@ def check(con: Console, acked: int, timeout: float) -> int:
     return at
 
 
+def listen(con: Console, seconds: float) -> bool:
+    """Read what the guest sends for `seconds`; False once it has hung up."""
+    deadline = time.monotonic() + seconds
+    con.conn.settimeout(0.02)
+    while time.monotonic() < deadline:
+        if not con._recv():
+            return False
+    return True
+
+
 def kill_after(con: Console, proc: subprocess.Popen, ms: int) -> None:
     """SIGKILL QEMU in `ms` milliseconds, and read what it had sent."""
-    deadline = time.monotonic() + ms / 1000
-    alive = True
-    con.conn.settimeout(0.02)
-    while alive and time.monotonic() < deadline:
-        alive = con._recv()
+    alive = listen(con, ms / 1000)
     proc.kill()
     proc.wait()
     while con._recv():
@@ -93,6 +108,32 @@ def mount(con: Console, proc: subprocess.Popen, timeout: float, ms: int) -> None
     print(f"PASS: cut {ms} ms into the mount, {done} its log replay ended")
 
 
+def storage_image(qemu: list[str]) -> Path:
+    """The host file behind the guest's storage disk."""
+    return next(Path(m[1]) for arg in qemu if (m := STORAGE_DRIVE.match(arg)))
+
+
+def idle_files(con: Console, count: int, timeout: float) -> None:
+    for k in range(1, count + 1):
+        got = _run(con, f"cat /var/idle-{k}", timeout)
+        _want(f"/var/idle-{k}, written before an idle spell and a cut, holds its line",
+              got == [f"written by idle boot {k}"], got)
+
+
+def idle(con: Console, proc: subprocess.Popen, timeout: float, disk: Path, k: int) -> None:
+    idle_files(con, k - 1, timeout)
+    # The first change after a quiet spell commits at its close, so the second
+    # is the one left to the group's interval.
+    _run(con, "echo first > /var/idle-first", timeout)
+    _run(con, f"echo written by idle boot {k} > /var/idle-{k}", timeout)
+    listen(con, IDLE_S - QUIET_S)
+    settled = disk.stat().st_mtime_ns
+    kill_after(con, proc, QUIET_S * 1000)
+    _want(f"an idle machine that owes no commit writes nothing for {QUIET_S} s",
+          disk.stat().st_mtime_ns == settled, disk.stat().st_mtime_ns - settled)
+    print(f"PASS: cut {IDLE_S} s after the last write, the machine idle since")
+
+
 def scrub(con: Console, timeout: float) -> None:
     seen = first_pass(con, timeout)
     _want("the first scrub pass repaired the flipped copy and found nothing damaged or lost",
@@ -103,23 +144,27 @@ def main(argv: list[str]) -> int:
     if len(argv) < 6 or argv[4] != "--":
         print("usage: powercut_session.py MODE STATE LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
         return 2
-    kind, _, ms = argv[0].partition(":")
+    kind, _, arg = argv[0].partition(":")
     state, log, timeout, qemu = Path(argv[1]), argv[2], float(argv[3]), argv[5:]
 
     def session(con: Console, proc: subprocess.Popen, limit: float) -> None:
         if kind == "cut":
-            cut(con, proc, limit, state, int(ms))
+            cut(con, proc, limit, state, int(arg))
         elif kind == "mount":
-            mount(con, proc, limit, int(ms))
+            mount(con, proc, limit, int(arg))
+        elif kind == "idle":
+            idle(con, proc, limit, storage_image(qemu), int(arg))
         else:
             acked = int(state.read_text())
             at = check(con, acked, limit)
             if kind == "scrub":
                 scrub(con, limit)
                 check(con, at, limit)
+            else:
+                idle_files(con, int(arg), limit)
             power_off(con, proc, limit)
 
-    if kind not in ("cut", "mount", "final", "scrub"):
+    if kind not in ("cut", "mount", "idle", "final", "scrub"):
         print(f"powercut_session.py: no mode {kind}", file=sys.stderr)
         return 2
     return drive(log, timeout, qemu, session, at_prompt=kind != "mount")

@@ -1,0 +1,38 @@
+# The storage pool's thread: the kernel thread that commits the pool's open
+# group once it is due and steps the background scrub, so a machine on which
+# no program makes a syscall still saves what was written.
+#
+# It runs on the BSP, which owns the pool, on a process-sized kernel stack
+# of its own: a commit is too deep for the idle context, and it parks in the
+# storage driver and at the save gate as any process does. Between turns it
+# is blocked (BLOCK_POOL). The BSP's tick wakes it, and only when the pool
+# has work due (proc/sched.ritz sched_tick_global), so an idle machine that
+# owes nothing never runs it. The tick asks again each time, so no wake can
+# be lost.
+
+import ritzlib.option { Option }
+import klog { klog }
+import io { enable_interrupts }
+import mm.vmm { vmm_kernel_pml4 }
+import fs.kfs { kfs_work }
+import proc.sched { sched_block, sched_prepare_kernel }
+import proc.table { BLOCK_POOL, proc_block, proc_new_kernel, proc_start }
+
+const POOL_THREAD_NAME: StrView = "kpool"
+
+fn pool_thread_main()
+    # A thread is entered with IF=0; a commit waits for its device's interrupt.
+    enable_interrupts()
+    loop
+        kfs_work()
+        proc_block(BLOCK_POOL, 0)
+        sched_block()
+
+# Start the thread, once pid 1 exists. Without a free process slot there is
+# none, which the log says: changes then commit at closes and exits only.
+pub fn pool_thread_start()
+    match proc_new_kernel(POOL_THREAD_NAME, vmm_kernel_pml4())
+        Some(slot) =>
+            sched_prepare_kernel(slot, pool_thread_main)
+            proc_start(slot)
+        None => klog("kfs: no process slot for the pool's thread; an idle machine will not commit\n")

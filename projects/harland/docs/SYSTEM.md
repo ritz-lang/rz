@@ -83,7 +83,8 @@ Image end, debug `harland.elf`, headroom below physical 8 MiB:
 | | |
 |---|---|
 | Table | `MAX_PROCS = 128`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
-| States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job, vcpu), ZOMBIE, FREE |
+| States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job, vcpu, pool), ZOMBIE, FREE |
+| Kernel threads | one, `kpool`, the storage pool's (§3): a slot of the table with no pid, so nothing lists, waits for or kills it ([`K/fs/pool_thread.ritz`](../kernel/src/fs/pool_thread.ritz)) |
 | Threads | none; a process is one thread. Its vCPUs can run elsewhere: a started vCPU runs from a kernel runner on its own CPU (§1) |
 | Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
 | Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |
@@ -362,11 +363,16 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
     writes go to a shadow file its last close moves over the path, so a
     save is the old file or the new one;
   - the open group commits debounced, every 5 s, sooner past its dirty or
-    log limit;
+    log limit: at a close or an exit, and in the pool's kernel thread, which
+    the BSP's tick wakes once a commit is owed and due, whatever programs
+    do. A power cut loses at most the changes of the last 5 s and the
+    commit under way; a file made and written across a commit may be there
+    with part of its bytes for that long. An idle machine that owes no
+    commit writes nothing;
   - closing an `O_SYNC` file is a durable commit;
   - power-off and reboot save;
   - a save writes only what changed.
-- **Scrub:** the same tick steps a background scrub that reads every copy
+- **Scrub:** the same thread steps a background scrub that reads every copy
   the pool holds, a pass a day (`scrub-pass=SECONDS`), and rewrites a bad
   one from a good one, or a tree node from memory. A file record with no
   good copy reads `EIO`; it, and the files of a tree node with none, are

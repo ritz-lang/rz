@@ -175,9 +175,9 @@ under `/var` or `/home` with `Volume.move_to`.
 
 The kernel scrubs the storage pool in the background
 ([`fs/scrub_pace.ritz`](../kernel/src/fs/scrub_pace.ritz), Persist's
-`scrub_later`). The tick that commits the open group, at read and write
-syscalls on the BSP, also takes a scrub step when one is due: 32 blocks
-visited, on the deep stack, under the save gate. A step is followed by its
+`scrub_later`). The pool's kernel thread, which commits the open group
+([`fs/pool_thread.ritz`](../kernel/src/fs/pool_thread.ritz)), also takes a
+scrub step when one is due, on an idle machine too: 32 blocks visited, on the deep stack, under the save gate. A step is followed by its
 share of the pass, so a pass is spread over a day (`scrub-pass=SECONDS`
 says otherwise), by at least a second, and by at least nine times what it
 took. The first waits five minutes after the mount. The scrub's cursor is

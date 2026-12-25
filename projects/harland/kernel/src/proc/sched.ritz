@@ -75,9 +75,10 @@ import arch.x86_64.apic {
     lapic_local_tick_start, lapic_deadline_arm
 }
 import fs.syscall { fs_process_select }
+import fs.kfs { kfs_work_due }
 import syscall.stack { kstack_top }
 import proc.table {
-    Proc, PROC_RUNNING, PROC_BSP_CPU, BLOCK_IRQ, proc_at, proc_state,
+    Proc, PROC_RUNNING, PROC_BSP_CPU, BLOCK_IRQ, BLOCK_POOL, proc_at, proc_state,
     proc_current_slot, proc_pick_next, proc_set_current, proc_wake,
     proc_runnable_on, proc_homed_count, proc_home, proc_set_on, proc_take_placed,
     proc_run_start, proc_run_stop
@@ -123,8 +124,8 @@ const USER_RFLAGS: u64 = 0x202     # IF=1: the timer can preempt it
 const KERNEL_RFLAGS: u64 = 0x2     # IF=0 until proc_first_entry's iretq
 
 # sched_switch's frame, then the fake return address an entered function
-# expects above it (the idle context's first switch).
-const IDLE_FRAME_WORDS: u64 = 9
+# expects above it (sched_kernel_frame).
+const KERNEL_FRAME_WORDS: u64 = 9
 
 # One CPU's scheduler counters.
 struct SchedCounts
@@ -400,21 +401,29 @@ pub fn sched_user_safe_point()
     if was
         enable_interrupts()
 
-# Make this CPU's idle context: a sched_switch frame at the top of its idle
-# stack that "returns" into sched_idle_main with IF=0, as
-# sched_prepare_user's does into proc_first_entry.
+# A sched_switch frame at the top `top` of a kernel stack that "returns"
+# into `entry` with IF=0, as sched_prepare_user's does into
+# proc_first_entry: the RSP to switch to. `entry` never returns.
+fn sched_kernel_frame(top: u64, entry: fn()) -> u64
+    let sw: *u64 = (top - KERNEL_FRAME_WORDS * 8) as *u64
+    for i in 0..KERNEL_FRAME_WORDS
+        *(sw + i) = 0
+    *sw = KERNEL_RFLAGS
+    *(sw + SWITCH_RET) = entry as u64
+    sw as u64
+
+# Build a kernel thread's first frame on slot's kernel stack: the first
+# switch to the slot enters `entry`, in ring 0 with IF=0. It never returns.
+pub fn sched_prepare_kernel(slot: i32, entry: fn())
+    let p: *Proc = proc_at(slot)
+    p.ksp = sched_kernel_frame(kstack_top(slot), entry)
+    simd_reset_slot(slot)
+
+# Make this CPU's idle context, entered at sched_idle_main on its idle stack.
 fn sched_make_idle(cpu: i32)
     if sched_idle_made[cpu]
         return
-    let top: u64 = cpu_stack_top(cpu, CPU_IDLE)
-    let sw: *u64 = (top - IDLE_FRAME_WORDS * 8) as *u64
-    var i: u64 = 0
-    while i < IDLE_FRAME_WORDS
-        *(sw + i) = 0
-        i = i + 1
-    *sw = KERNEL_RFLAGS
-    *(sw + SWITCH_RET) = sched_idle_main as u64
-    sched_idle_ksp[cpu] = sw as u64
+    sched_idle_ksp[cpu] = sched_kernel_frame(cpu_stack_top(cpu, CPU_IDLE), sched_idle_main)
     sched_idle_made[cpu] = true
     cputime_join(cpu, rdtsc())
 
@@ -564,6 +573,8 @@ fn sched_tick_global(from_user: bool)
     # once the BSP's watchdog expires.
     if lapic_watchdog_expired()
         proc_wake(BLOCK_IRQ)
+    if kfs_work_due()
+        proc_wake(BLOCK_POOL)
     # A klog_soon line's hold: COM1 starts draining it once the hold is out.
     klog_tick()
     # SHM_DETACH_TIMEOUT_MS: a retired object's mapping its holder

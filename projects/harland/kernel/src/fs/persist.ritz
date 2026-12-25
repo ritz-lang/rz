@@ -19,7 +19,10 @@
 #     per window, sooner when the group passes its dirty or log limit.
 #   * a sync (fsync, an O_SYNC write) writes the intent log and flushes:
 #     every change so far survives a crash.
-#   * the scrub (Persist.scrub_later) is stepped by the same tick as the
+#   * the pool's thread (fs/pool_thread.ritz) commits what is owed once its
+#     window has passed, whatever programs do: Persist.work_due says when it
+#     has something to do.
+#   * the scrub (Persist.scrub_later) is stepped by the same thread as the
 #     commit, at the pace of fs/scrub_pace.ritz: it reads every copy the
 #     pool holds and rewrites the bad ones from good ones, or a tree node
 #     from memory. A file record no copy of which is good is damage: a read
@@ -502,9 +505,9 @@ fn scrub_failure(why: @ScrubError) -> StrView
         ScrubError.Space(_) => "a bitmap could not be changed"
 
 impl Persist
-    # Take a scrub step if one is due: what kfs's tick calls after the
-    # group's commit. A pool mounted read-only is not scrubbed: a repair is
-    # a write. Again when the gate or the deep stack is another's; the step
+    # Take a scrub step if one is due: what the pool's thread calls after
+    # the group's commit. A pool mounted read-only is not scrubbed: a repair
+    # is a write. Again when the gate or the deep stack is another's; the step
     # stays due. The error of a pool that does not reopen; the step then
     # waits as after any failure.
     pub fn scrub_later(self: @&Persist) -> Result<(), Errno>
@@ -517,7 +520,7 @@ impl Persist
         match self.volume()
             Ok(_) => pass
             Err(e) =>
-                # A reopen is too costly for every tick to try
+                # A reopen is too costly to try at once again
                 let clock: fn() -> u64 = self.clock
                 self.scrub_pace.failed(clock())
                 return Err(e)
@@ -525,7 +528,7 @@ impl Persist
         deep(scrub_body, self)
 
     # A reseal_step, if one is due at the pace of fs/scrub_pace.ritz
-    # ResealPace: what kfs's tick calls beside the scrub.
+    # ResealPace: what the pool's thread calls beside the scrub.
     pub fn reseal_later(self: @&Persist) -> Result<(), Errno>
         let clock: fn() -> u64 = self.clock
         let began: u64 = clock()
@@ -960,20 +963,36 @@ impl Persist
     fn save_due(self: @Persist, window_ns: u64) -> bool
         if not self.pending
             return false
-        if self.group_full()
-            return true
+        self.group_full() or self.window_passed(window_ns)
+
+    fn window_passed(self: @Persist, window_ns: u64) -> bool
         match self.saved_at
             Some(at) =>
                 let clock: fn() -> u64 = self.clock
                 elapsed(clock(), at) >= window_ns
             None => true
 
+    # Whether the pool's thread has something to do: an owed commit whose
+    # window has passed, or a scrub or reseal step due. False while the gate
+    # is held: its holder is served first. Reads a few words and takes
+    # nothing, so the timer interrupt may ask; a word it catches half
+    # written costs one needless or late wake, since the thread checks again
+    # under the gate and the next tick asks again.
+    pub fn work_due(self: @Persist, window_ns: u64) -> bool
+        if self.vol == 0 as *KernelVolume or self.gate.held
+            return false
+        if self.pending and self.window_passed(window_ns)
+            return true
+        let clock: fn() -> u64 = self.clock
+        self.scrub_due() or self.reseal_pace.is_due(clock())
+
     # Save if a change is owed one and its window has passed (save_due):
     # what a written file's close, a process's exit and each piece of a
     # long write call, so a build's changes cost a commit per window, not
     # one each, and a long write's log never passes LOG_LIMIT by more than a
-    # piece. A save still owed after the burst is made by the next of these
-    # past the window, by Sync, or by the power-off (flush_pending).
+    # piece. A save still owed after the burst is made by the pool's thread
+    # once the window has passed, by Sync, or by the power-off
+    # (flush_pending). One that fails is tried again a window later.
     pub fn save_later(self: @&Persist, window_ns: u64) -> Result<(), Errno>
         if not self.save_due(window_ns)
             return Ok(())
@@ -982,7 +1001,11 @@ impl Persist
         # A save the gate's holder made may have paid what was owed
         if not self.save_due(window_ns)
             return Ok(())
-        self.save_held()
+        let saved: Result<(), Errno> = self.save_held()
+        if saved.is_err()
+            let clock: fn() -> u64 = self.clock
+            self.saved_at = Some(clock())
+        saved
 
     # Save if a change is owed one: the power-off and init's exit save. It
     # takes the gate like any save, so if a parked caller holds it, this

@@ -136,9 +136,13 @@ def test_run_init_keeps_an_existing_pid_1_and_the_driver():
     """No table reset (it would free the driver's slot) and no second
     sched_start when pid 1 already exists."""
     body = _fn_body(_code(MAIN), "run_init")
-    guard = body.index("if proc_current() == 0 as *Proc")
-    assert guard < body.index("process_enter_init()") < body.index("jump_to_userspace(")
+    assert body.index("process_enter_init()") < body.index("jump_to_userspace(")
     assert "proc_table_reset" not in body and "sched_start" not in body
+    create = " ".join(_fn_body(_code(PROCESS), "process_create_init").split())
+    guard = "if proc_current() != 0 as *Proc return"
+    assert create.index(guard) < create.index("proc_table_reset()")
+    start = " ".join(_fn_body(_code(KERNEL_SRC / "proc" / "sched.ritz"), "sched_start").split())
+    assert start.index("if sched_running[cpu] return") < start.index("lapic_timer_start(")
 
 
 @pytest.mark.unit

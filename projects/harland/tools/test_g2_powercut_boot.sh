@@ -16,7 +16,11 @@
 #              QEMU gets SIGKILL a random time in, up to past the 5 s group
 #              commit. Every MOUNT_EVERY-th cut falls in the mount instead,
 #              around its log replay.
-#   final      the check again, and an orderly power-off.
+#   idle-K     a file written with no fsync, then 15 s with no input and the
+#              cut: the group commits with no syscall to ask it, and a machine
+#              that owes no commit writes nothing. On 4 CPUs, then on 1.
+#   final      the check again, the idle boots' files too, and an orderly
+#              power-off.
 #   scrub      copy 1 of a file record is flipped on the disk between boots:
 #              the first scrub pass repairs it.
 #
@@ -67,6 +71,8 @@ MOUNT_CUT_MAX=800
 RECORDS_FILE=/var/pc/f7
 FLIP_AT=40
 SCRUB_S=5
+# The CPUs of each idle boot.
+IDLE_CPUS=(4 1)
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -112,8 +118,9 @@ done
 # files, LOGS its transcripts, DISK its storage, STATE the operations
 # acknowledged so far.
 
-# boot NAME MODE WORDS: one boot of the lane's disk with kernel words WORDS,
-# on which powercut_session.py plays MODE. Ends the lane when it fails.
+# boot NAME MODE WORDS [CPUS]: one boot of the lane's disk with kernel words
+# WORDS on CPUS CPUs (4), on which powercut_session.py plays MODE. Ends the
+# lane when it fails.
 boot() {
     local name="$1" log="$LOGS/$1.log" esp="$LANE_DIR/esp" vars=() brc
     mkdir -p "$esp/EFI/BOOT" "$esp/harland"
@@ -126,7 +133,7 @@ boot() {
     fi
     qemu-img create -q -f qcow2 -F qcow2 -b "$WORK/initramfs.qcow2" "$LANE_DIR/initramfs.qcow2"
     python3 "$SCRIPT_DIR/powercut_session.py" "$2" "$STATE" "$log" "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$MEM" \
+        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "${4:-4}" -m "$MEM" \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$esp" \
@@ -215,13 +222,17 @@ lane() {
         fi
         pool "cut-$i" clean
     done
-    boot final final ""
+    for i in "${!IDLE_CPUS[@]}"; do
+        boot "idle-$((i + 1))" "idle:$((i + 1))" "" "${IDLE_CPUS[$i]}"
+        pool "idle-$((i + 1))" clean
+    done
+    boot final "final:${#IDLE_CPUS[@]}" ""
     pool final clean
     flip
     pool "before the scrub" damaged
     boot scrub scrub "scrub-pass=$SCRUB_S"
     pool scrub clean
-    echo "PASS: lane $1: $CUTS cuts, $(cat "$STATE") operations acknowledged, and the scrub repaired a flipped block"
+    echo "PASS: lane $1: $CUTS cuts, ${#IDLE_CPUS[@]} after an idle spell, $(cat "$STATE") operations acknowledged, and the scrub repaired a flipped block"
 }
 
 echo "power cuts: $LANES lanes of $CUTS, SEED=$SEED"
