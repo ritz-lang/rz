@@ -10,7 +10,7 @@
 #   e1000e_ring1_probe: 8086:10d3 (the 82574L, QEMU's -device e1000e) or
 #     8086:15a1 (the I218-V). Bus master off, BAR0 mapped for the kernel,
 #     the NIC's private DMA domain and only then bus master
-#     (nic_private_domain), the fault probe (a TX descriptor naming an IOVA
+#     (device_private_domain), the fault probe (a TX descriptor naming an IOVA
 #     nothing maps must fault with the NIC's source ID), a reset, the
 #     interrupt on one vector at the BSP, and BAR0 recorded as one
 #     CAP_TYPE_MMIO window (drivers/virtio/window.ritz, the queue-address
@@ -37,13 +37,13 @@ import serial { StrView }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { vmm_map_mmio, phys_to_virt }
 import mm.dma { dma_alloc_zeroed, dma_free_pages, dma_quarantine }
-import drivers.pci { PciDevice, pci_find_e1000e, pci_disable_bus_master, pci_enable_memory, pci_dev_sid, pci_find_capability, E1000E_DEVICE_I218V }
+import drivers.pci { PciDevice, pci_find_e1000e, pci_disable_bus_master, pci_enable_memory, pci_dev_sid, pci_dma_requesters, pci_find_capability, E1000E_DEVICE_I218V }
 import drivers.msix { MsixInfo, MsixRanges, Msi, msix_ranges, PCI_CAP_MSIX }
 import drivers.msi_cap { MsiPick, msi_pick, PCI_CAP_MSI }
 import drivers.virtio.window { phys_range, vio_window_add, vio_window_find, vio_window_guarded }
 import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir { dma_translation_on, dma_domain_enter, dma_domain_leave, dma_domain_hole }
-import drivers.nic { NicGrant, NicReset, NicIrq, NIC_PROBE_LEN, NIC_MSIX_ENTRIES, klog_bdf, nic_ring1_refused, nic_private_domain, nic_log_dmar_units, nic_ring1_allowed, nic_msix_bsp, nic_msi_bsp, nic_faults_drain, nic_fault_seen }
+import drivers.nic { DeviceGrant, DeviceReset, DeviceIrq, NIC_PROBE_LEN, NIC_MSIX_ENTRIES, klog_bdf, nic_ring1_refused, device_private_domain, nic_log_dmar_units, device_ring1_allowed, nic_msix_bsp, nic_msi_bsp, nic_faults_drain, nic_fault_seen }
 import driver_abi.boot { NIC_KIND_E1000E, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN }
 import nic.mmio { Regs }
 import nic.e1000e { PchReset, PhyError, phy_error_name, pch_reset }
@@ -217,7 +217,7 @@ fn e1000e_fault_probe(regs: u64, dom: u32, sid: u32, device_id: u16) -> bool
 # The vector and how it is raised (e1000e_irq).
 struct E1000eVector
     vector: u8
-    irq: NicIrq
+    irq: DeviceIrq
 
 # The NIC's interrupt at the BSP: MSI-X entries 0-2 or its MSI message, as
 # msi_pick chooses with `prefer_msi` (nic-msi). None, logged, when the
@@ -231,15 +231,15 @@ fn e1000e_irq(dev: *PciDevice, prefer_msi: bool) -> Option<E1000eVector>
     match pick
         MsiPick.Msix =>
             let vector: u8 = nic_msix_bsp(dev, @e1000e_msix_info, "e1000e", "rx, tx and other")?
-            Some(E1000eVector { vector: vector, irq: NicIrq.Msix(e1000e_msix_info.table_virt, NIC_MSIX_ENTRIES as u32) })
+            Some(E1000eVector { vector: vector, irq: DeviceIrq.Msix(e1000e_msix_info.table_virt, NIC_MSIX_ENTRIES as u32) })
         MsiPick.Msi =>
             let m: Msi = nic_msi_bsp(dev, "e1000e", "rx, tx and link")?
-            Some(E1000eVector { vector: m.vector, irq: NicIrq.Msi(m) })
+            Some(E1000eVector { vector: m.vector, irq: DeviceIrq.Msi(m) })
 
 # The probe (the header): the NIC's grant, or None when there is no e1000e,
 # DMA is not translated, or the NIC is refused. `prefer_msi` is the nic-msi
 # boot option.
-pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
+pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<DeviceGrant>
     let dev: *PciDevice = match pci_find_e1000e()
         Some(d) => d
         None => return None
@@ -260,7 +260,7 @@ pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
         return nic_ring1_refused("BAR0 did not map")
     # Quiet from the start: no cause raises anything until netd arms one.
     wr(regs, E1K_REG_IMC, E1K_IMC_ALL)
-    let dom: u32 = match nic_private_domain(dev)
+    let dom: u32 = match device_private_domain(dev)
         Some(d) => d
         None => return nic_ring1_refused("the NIC is not isolated")
     let sid: u32 = pci_dev_sid(dev)
@@ -274,7 +274,7 @@ pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
                 klog(e1000e_reset_name(r))
                 klog("\n")
                 return nic_ring1_refused("the NIC did not reset")
-    if not nic_ring1_allowed(dev, dom)
+    if not device_ring1_allowed(dev, dom)
         return nic_ring1_refused("translation, remapping or blocked compatibility format is off")
     nic_log_dmar_units("e1000e", sid)
     let on: E1000eVector = match e1000e_irq(dev, prefer_msi)
@@ -295,7 +295,7 @@ pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
     klog_dec((E1000E_BAR0_LEN / 1024) as i64)
     klog(" KiB; the MSI-X table stays the kernel's\n")
     klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd\n")
-    var grant: NicGrant = NicGrant { kind: NIC_KIND_E1000E, pci_device: device_id, vector: on.vector, sid: sid, dom: dom, reset: NicReset.E1000e(regs, device_id), irq: on.irq, msix: @e1000e_msix_info, window_count: 1, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
+    var grant: DeviceGrant = DeviceGrant { kind: NIC_KIND_E1000E, pci_device: device_id, vector: on.vector, requesters: pci_dma_requesters(dev), dom: dom, reset: DeviceReset.E1000e(regs, device_id), irq: on.irq, msix: @e1000e_msix_info, window_count: 1, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
     grant.window_ids[0] = window
     grant.window_types[0] = E1000E_WINDOW_BAR0
     Some(grant)

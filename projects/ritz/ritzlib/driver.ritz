@@ -13,6 +13,7 @@
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.harland.device { DeviceScope }
 import ritzlib.result { Result }
 import ritzlib.span
 import ritzlib.sys
@@ -86,10 +87,12 @@ pub fn drv_notify_wait<N>(irq: u64, request: [u8], notes: [N]) -> Result<i64, Er
         return Err(Errno.Inval)
     wait_notify<N>(irq, request, notes)
 
-# Become the owner of the device `device` names: a CAP_TYPE_DEVICE handle
-# with CAP_RIGHT_ASSIGN. On Ok the kernel has granted the caller the
-# device's IRQ, MMIO windows and link page (mapped first, at the driver
-# ring base, with its DriverBoot record) and an address page as ATTACH.
+# Become the owner of the one device in `scope` that `device`, a
+# CAP_TYPE_DEVICE handle with CAP_RIGHT_ASSIGN, covers. On Ok the kernel has
+# granted the caller the device's IRQ and MMIO windows and mapped a boot
+# page holding its DriverBoot record, whose address is returned. A NIC's is
+# its link page, mapped first, at the driver ring base, and an address page
+# comes with it as ATTACH.
 # From an owner that called device_freeze the device comes whole: its DMA
 # runs are mapped in the caller at the addresses the owner had, the device
 # was not reset, and the server end of each app exchange the owner served
@@ -97,35 +100,38 @@ pub fn drv_notify_wait<N>(irq: u64, request: [u8], notes: [N]) -> Result<i64, Er
 # see no close). From any other owner it comes reset, as a new
 # device: Err(Again) while that owner is still leaving: the kernel has
 # told it to exit, so call again shortly. Err(Perm) without the handle or
-# its ASSIGN right. Err(NoDev) on a boot with no assignable device.
+# its ASSIGN right, or when it covers no device in `scope`. Err(NoDev) on a
+# boot with no device in `scope`; Err(Inval) when several are covered: name
+# one by its function.
 # Err(Io) when the device's last quiesce did not confirm its reset or left
 # DMA quarantined: it can't be handed on until reboot. Err(NoMem) when its
 # grants or pages were not made. Err(NoSpc) when a frozen owner's app
 # exchanges, which move with the device, have no room in the caller's
 # capability table: nothing moved, the owner keeps the device. Err(NoSys)
 # on Linux.
-pub fn device_assign(device: @CapHandle) -> Result<(), Errno>
-    assign_device(device.packed(), ASSIGN_ANY)
+pub fn device_assign(device: @CapHandle, scope: DeviceScope) -> Result<u64, Errno>
+    assign_device(device.packed(), scope, ASSIGN_ANY)
 
-# The device `device` names, only from an owner that froze it
+# The device device_assign would give, only from an owner that froze it
 # (device_freeze): handed over whole, as device_assign does. Err(Again)
 # while the owner is live and not frozen, or there is none; no owner is
 # told to exit, so a live swap's successor calls it until the owner
 # freezes. The other errors are device_assign's.
-pub fn device_assign_frozen(device: @CapHandle) -> Result<(), Errno>
-    assign_device(device.packed(), ASSIGN_FROZEN_ONLY)
+pub fn device_assign_frozen(device: @CapHandle, scope: DeviceScope) -> Result<u64, Errno>
+    assign_device(device.packed(), scope, ASSIGN_FROZEN_ONLY)
 
 # DeviceAssign's modes (the kernel's AssignMode).
 const ASSIGN_ANY: i64 = 0
 const ASSIGN_FROZEN_ONLY: i64 = 1
 
-# The owner stops touching the device `device` names, so the next
-# device_assign takes it whole, without a reset. Call it after the last
-# access, before the successor's device_assign. Err(Perm) without the
-# handle or its ASSIGN right, or when the caller is not the owner.
-# Err(NoDev) on a boot with no assignable device. Err(NoSys) on Linux.
-pub fn device_freeze(device: @CapHandle) -> Result<(), Errno>
-    freeze_device(device.packed())
+# The owner stops touching the one device in `scope` that `device` covers,
+# so the next device_assign takes it whole, without a reset. Call it after
+# the last access, before the successor's device_assign. Err(Perm) without the
+# handle or its ASSIGN right, when it covers no device in `scope`, or when
+# the caller is not the owner. Err(Inval) when it covers several.
+# Err(NoDev) with no assignable device in `scope`. Err(NoSys) on Linux.
+pub fn device_freeze(device: @CapHandle, scope: DeviceScope) -> Result<(), Errno>
+    freeze_device(device.packed(), scope)
 
 # Lend process `target_pid` one queue pair of the device this process owns:
 # `irq` is the device's CAP_TYPE_IRQ handle, `notify` the CAP_TYPE_MMIO
@@ -137,7 +143,7 @@ pub fn device_freeze(device: @CapHandle) -> Result<(), Errno>
 # the window). The target exits if this process exits or frees a run.
 # Err(Inval) for no runs or more than QUEUE_GRANT_RUNS_MAX, before the
 # call, and when a VA is not the start of one of this process's runs of
-# the device, or the window is not that device's doorbell window.
+# the device, or the window is not that device's doorbell window, or the device is a disk.
 # Err(Perm) when this process does not own the device's IRQ or hold the
 # window, or the target holds no CAP_TYPE_QUEUE with CAP_RIGHT_ASSIGN.
 # Err(Srch) when there is no such process. Err(Busy) when a run is lent
@@ -190,21 +196,21 @@ fn map_mmio(handle: u64) -> Result<i64, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]
-fn assign_device(handle: u64, mode: i64) -> Result<(), Errno>
-    device_rc(syscall2(SYS_DEVICE_ASSIGN, handle as i64, mode))?
-    Ok(())
+fn assign_device(handle: u64, scope: DeviceScope, mode: i64) -> Result<u64, Errno>
+    let rc: i64 = syscall3(SYS_DEVICE_ASSIGN, handle as i64, scope.pack() as i64, mode)
+    Ok(device_rc(rc)? as u64)
 
 [[target_os = "linux"]]
-fn assign_device(handle: u64, mode: i64) -> Result<(), Errno>
+fn assign_device(handle: u64, scope: DeviceScope, mode: i64) -> Result<u64, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]
-fn freeze_device(handle: u64) -> Result<(), Errno>
-    device_rc(syscall1(SYS_DEVICE_FREEZE, handle as i64))?
+fn freeze_device(handle: u64, scope: DeviceScope) -> Result<(), Errno>
+    device_rc(syscall2(SYS_DEVICE_FREEZE, handle as i64, scope.pack() as i64))?
     Ok(())
 
 [[target_os = "linux"]]
-fn freeze_device(handle: u64) -> Result<(), Errno>
+fn freeze_device(handle: u64, scope: DeviceScope) -> Result<(), Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]

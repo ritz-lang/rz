@@ -25,6 +25,12 @@
 #     path = "/"
 #     rights = ["read", "list"]
 #
+#     [[cap]]
+#     kind = "device"
+#     class = "block"              # net (the default) | block, or instead
+#     address = "00:05.0"          # one PCI function
+#     rights = ["assign"]
+#
 # Anything else is a refusal, not a guess: an unknown key or kind, a right
 # the kind does not have, a cap with no rights, an exec that is not an
 # absolute path free of "..", more caps than a spawn seeds, and a kind no
@@ -40,6 +46,7 @@ import ritzlib.cap {
     CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_INSPECT, CAP_RIGHT_BOOT,
     CAP_RIGHT_DERIVE, SPAWN_SEEDS_MAX,
 }
+import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
 import ritzlib.config { ConfigLayer }
 import ritzlib.gvec { Vec, vec_new }
@@ -58,6 +65,9 @@ pub const DEFAULT_SERVICES_DIR: StrView = "/etc/services"
 # The only namespace the kernel can hand out today: the whole tree.
 const NAMESPACE_ROOT: StrView = "/"
 
+# What a device cap that names no class or address covers.
+const DEFAULT_DEVICE_CLASS: DeviceClass = DeviceClass.Net
+
 # Who starts the service and restarts it.
 pub enum Managed
     Supervisor                  # svcd
@@ -73,7 +83,7 @@ pub enum CapKind
     Namespace                   # the filesystem
     Channel                     # making IPC channels
     Resolver                    # name lookups; `serve` to be the resolver
-    Device                      # a device; `assign` to claim it as its owner
+    Device(DeviceScope)         # the devices it covers; `assign` to claim one as its owner
     Queue                       # a queue pair a device's owner grants; `assign` to take one
     Vf                          # a virtual function a device's owner grants; `assign` to take one
     Wifi                        # the WiFi service; `assign` to be it and hold the radio
@@ -129,6 +139,7 @@ pub enum ManifestError
     UnknownRight(StrView, String)       # the kind, the right it does not have
     NoRights(StrView)                   # a cap of this kind that allows nothing
     NarrowNamespace(String)             # a namespace path other than "/"
+    ClassAndAddress                     # a device cap that names both
     TooManyCaps(i64)                    # how many caps the manifest lists
 
 impl ManifestError
@@ -155,6 +166,8 @@ impl ManifestError
             NarrowNamespace(p) =>
                 let path: StrView = p.as_view()
                 format_into(@&out, "namespace `{path}`: only / is grantable until one narrows")
+            ClassAndAddress =>
+                format_into(@&out, "a device capability names a class or an address, not both")
             TooManyCaps(n) =>
                 format_into(@&out, "{n} caps; a spawn seeds at most {SPAWN_SEEDS_MAX}")
         out
@@ -364,21 +377,51 @@ fn caps_of(doc: @TomlDocument, beside: i64) -> Result<Vec<CapGrant>, ManifestErr
 # One `[[cap]]` table.
 fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
     let fields: Span<TomlEntry> = table.fields()
-    for i in 0..fields.len
-        let key: StrView = fields[i].key.as_view()
-        if not key.eq("kind") and not key.eq("rights") and not key.eq("path")
-            return Err(ManifestError.UnknownKey(string_from(key)))
     let word: StrView = match table.get_field("kind")
         Some(k) => text_of(k, "kind")?
         None => return Err(ManifestError.Missing("kind"))
-    let kind: CapKind = kind_of(word)?
+    var kind: CapKind = kind_of(word)?
+    for i in 0..fields.len
+        let key: StrView = fields[i].key.as_view()
+        if not is_cap_key(kind, key)
+            return Err(ManifestError.UnknownKey(string_from(key)))
     match kind
         Namespace => namespace_path_ok(table)?
-        Channel | Resolver | Device | Queue | Vf | Wifi | Dataset | Job | Network => pass
+        Device => kind = CapKind.Device(device_scope(table)?)
+        Channel | Resolver | Queue | Vf | Wifi | Dataset | Job | Network => pass
     let rights: u32 = rights_of(table, kind)?
     if rights == 0
         return Err(ManifestError.NoRights(kind.word()))
     Ok(CapGrant { kind: kind, rights: rights })
+
+# Whether a cap of `kind` may have `key`.
+fn is_cap_key(kind: CapKind, key: StrView) -> bool
+    if key.eq("kind") or key.eq("rights") or key.eq("path")
+        return true
+    match kind
+        Device => key.eq("class") or key.eq("address")
+        Namespace | Channel | Resolver | Queue | Vf | Wifi | Dataset | Job | Network => false
+
+# The devices a device cap covers: its `address`, else its `class`.
+fn device_scope(table: @TomlValue) -> Result<DeviceScope, ManifestError>
+    let class: Option<@TomlValue> = table.get_field("class")
+    let address: StrView = match table.get_field("address")
+        Some(v) => text_of(v, "address")?
+        None => return device_class(class)
+    if class.is_some()
+        return Err(ManifestError.ClassAndAddress)
+    match pci_function(address)
+        Some(sid) => Ok(DeviceScope.Function(sid))
+        None => Err(ManifestError.BadValue("address", string_from(address)))
+
+# The class `value` names, or DEFAULT_DEVICE_CLASS when there is none.
+fn device_class(value: Option<@TomlValue>) -> Result<DeviceScope, ManifestError>
+    let word: StrView = match value
+        Some(v) => text_of(v, "class")?
+        None => return Ok(DeviceScope.Class(DEFAULT_DEVICE_CLASS))
+    match DeviceClass.named(word)
+        Some(class) => Ok(DeviceScope.Class(class))
+        None => Err(ManifestError.BadValue("class", string_from(word)))
 
 fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
     if word.eq("namespace")
@@ -388,7 +431,7 @@ fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
     if word.eq("resolver")
         return Ok(CapKind.Resolver)
     if word.eq("device")
-        return Ok(CapKind.Device)
+        return Ok(CapKind.Device(DeviceScope.Class(DEFAULT_DEVICE_CLASS)))
     if word.eq("queue")
         return Ok(CapKind.Queue)
     if word.eq("vf")

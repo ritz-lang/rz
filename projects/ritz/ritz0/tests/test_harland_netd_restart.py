@@ -30,6 +30,7 @@ NET_RT = KERNEL_SRC / "syscall" / "runtime" / "net.ritz"
 PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 PROC_TABLE = KERNEL_SRC / "proc" / "table.ritz"
 DRIVER_RT = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
+DEVICE_RT = KERNEL_SRC / "syscall" / "runtime" / "device.ritz"
 
 
 def _code(path):
@@ -67,7 +68,7 @@ def test_exit_resets_the_nic_then_retires_then_frees_it_for_the_next_owner():
     netd's DMA runs and address space are gone."""
     body = _fn_body(_code(PROCESS), "sys_exit_impl")
     _in_order(body, "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
-              "drv_dma_process_end(", "space_free(proc_current_slot(), my_pml4)", "net_device_owner_exited(me.pid)",
+              "drv_dma_process_end(", "space_free(proc_current_slot(), my_pml4)", "device_owner_exited(me.pid)",
               "(*me).pml4 = g_kernel_pml4", "proc_exit_current(")
 
 
@@ -137,15 +138,18 @@ def test_the_address_snapshot_remembers_its_publisher():
 D9_RESTART_ROWS = (
     ("a new owner: the old one gone, then the NIC's fitness, then its MSI-X entries unmasked "
      "and the grants",
-     RING1, "net_device_assign",
-     ("if current != 0", "net_device_evict(current, pid)", "drv_device_fit(ring1_obj)",
-      "Err(AssignError.Unfit)", "drv_device_unmask(ring1_obj)", "ring1_take(pid, Taken.Fresh, @none)"),
+     DEVICE_RT, "device_assign",
+     ("devices.plan(i, pid, mode)", "Unfit => Err(AssignError.Unfit)", "evict(i, owner, pid)",
+      "Fresh => take_fresh(i, pid)"),
      ("process_spawn", "net_frame_replace")),
+    ("a new owner: isolated still, its MSI-X entries unmasked, then the grants", DEVICE_RT, "take_fresh",
+     ("is_isolated(@devices.rows[i].hw)", "Err(AssignError.Unfit)",
+      "drv_device_unmask(devices.rows[i].object_id)", "net_device_take(i, pid)"), ()),
     ("fitness is sticky: a quiesce that did not read status 0 back clears it",
-     DRIVER_RT, "driver_quiesce", ("drv_devices[i].fit = drv_devices[i].fit and clean",), ()),
+     DRIVER_RT, "driver_quiesce", ("quiesce_device(", "devices.quiesced(i, clean)"), ()),
     ("a device is fit only with its reset read back and no run on dma_quarantine",
-     DRIVER_RT, "quiesce_device", ("irq_quiet(dev.irq)", "reset_ok and quarantined == 0"), ()),
-    ("DeviceAssign asks the device record", DRIVER_RT, "drv_device_fit", ("drv_devices[slot].fit",), ()),
+     DRIVER_RT, "quiesce_device", ("irq_quiet(dev.hw.irq)", "reset_ok and quarantined == 0"), ()),
+    ("DeviceAssign asks the device record", DRIVER_RT, "drv_device_fit", ("devices.rows[i].fit",), ()),
     ("a new owner unmasks what the quiesce masked", DRIVER_RT, "drv_device_unmask", ("msix_unmask_entries(",), ()),
     ("the address page is granted, not mapped", NET_RT, "net_service_page",
      ("shm_create(1)", "CAP_RIGHT_PUBLISH"), ("shm_map(",)),

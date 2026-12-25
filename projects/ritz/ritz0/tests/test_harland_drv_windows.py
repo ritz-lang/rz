@@ -152,6 +152,17 @@ fn main() -> i32
         None => 0
     if edge == 0 or guarded(edge) or not vio_window_remove(edge)
         return 15
+    # 17: a device's register pages are those of the windows bound to it
+    if vio_window_device_at(BAR + 0x4000).is_some()
+        return 17
+    if not vio_window_bind_device(straddle, 77) or not vio_window_bind_device(common, 78)
+        return 17
+    if vio_window_device_at(BAR + 0x4000).unwrap_or(0) != 77
+        return 17
+    if vio_window_device_at(BAR + 0x5000).unwrap_or(0) != 77
+        return 17
+    if vio_window_device_at(BAR).unwrap_or(0) != 78 or vio_window_device_at(BAR + 0x6000).is_some()
+        return 17
     # 11: a removed id is gone and is not handed out again
     if not vio_window_remove(below) or not none_found(below) or vio_window_remove(below)
         return 11

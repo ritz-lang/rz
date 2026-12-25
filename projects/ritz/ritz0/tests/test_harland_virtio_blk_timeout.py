@@ -691,6 +691,25 @@ pub fn memmove(dest: *u8, src: *u8, n: i64) -> *u8
     return dest
 """
 
+# No disk is left for a service: every one is the kernel's.
+SERVICE_DISK_STUB = """\
+import drivers.pci { PciDevice, pci_find_virtio_nth }
+import ritzlib.option { Option }
+
+pub fn kernel_virtio_disk(n: i32) -> Option<*PciDevice>
+    let dev: *PciDevice = pci_find_virtio_nth(2, n)
+    if dev == null then None else Some(dev)
+
+pub fn kernel_virtio_disk_count() -> i32
+    var n: i32 = 0
+    while kernel_virtio_disk(n).is_some()
+        n += 1
+    n
+
+pub fn service_disk_leave(sid: u32)
+    return
+"""
+
 STUBS = {
     "libc_mem.ritz": MEM_STUB,
     "boot_options.ritz": BOOT_OPTIONS_STUB,
@@ -698,6 +717,7 @@ STUBS = {
     "klog.ritz": KLOG_STUB,
     "io.ritz": IO_STUB,
     "drivers/pci.ritz": PCI_STUB,
+    "drivers/service_disk.ritz": SERVICE_DISK_STUB,
     "drivers/nvme/nvme.ritz": NVME_STUB,
     "drivers/ahci/ahci.ritz": AHCI_STUB,
     "drivers/msix.ritz": MSIX_STUB,
@@ -769,7 +789,7 @@ fn fill(b: u8)
         i = i + 1
 
 fn main() -> i32
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     let vq: *Virtqueue = (*dev).request_queue

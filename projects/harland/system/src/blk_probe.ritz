@@ -1,0 +1,198 @@
+# /test/blk_probe: a disk the kernel leaves for a service, taken by one
+# service after another (docs/STORAGE_SERVICE.md section 9;
+# tools/test_blk_assign_boot.sh). svcd starts it in four roles:
+#
+#   first    takes the disk, reads PROBE_SECTOR and keeps reading, so it is
+#            killed with the device live.
+#   second   waits for first's read, asks for the same disk, which kills
+#            first, and gets it with device_status 0: the kernel reset it.
+#            It reads the sector, freezes the disk and waits for third, then
+#            finds that it can no longer reach the disk's registers.
+#   third    takes the frozen disk whole: DRIVER_OK is still set.
+#   refused  holds the capability on NICs only, and is refused the disk by
+#            class, by address, and with a handle that is no DEVICE.
+#
+# Each prints "[blk_probe] FAIL: <why>" and exits 1 on a failed check.
+
+import ritzlib.cap { CAP_TYPE_DEVICE, CAP_TYPE_NAMESPACE, CapHandle, seed_of_type }
+import ritzlib.driver { device_assign, device_freeze, drv_mmio_map }
+import ritzlib.errno { Errno }
+import ritzlib.fs { write_file }
+import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.time { sleep_ms }
+import driver_abi.boot { BLOCK_KIND_VIRTIO, DriverBoot, driver_boot_at }
+import nic.virtio { status_driver_ok }
+import system.blk_disk { Disk, DiskError, SECTOR_BYTES, status_before_use }
+import system.nicmap { dma_run }
+import system.probe { TakeError, assign_retrying, await_path }
+
+const READ_PATH: StrView = "/tmp/blk_probe.read"
+const FROZEN_PATH: StrView = "/tmp/blk_probe.frozen"
+const TAKEN_PATH: StrView = "/tmp/blk_probe.taken"
+const STALE_PATH: StrView = "/tmp/blk_probe.stale"
+
+# Where the test script writes its line.
+const PROBE_SECTOR: u64 = 3
+
+const IDLE_MS: i64 = 1000
+
+const EXIT_FAIL: i32 = 1
+
+enum ProbeError
+    Usage
+    NoCap(StrView)                   # the seed that is missing
+    Call(StrView, Errno)             # the call that was refused
+    AssignTimeout                    # the previous owner never left
+    Kind(u16)                        # DriverBoot.kind is no virtio disk
+    Disk(DiskError)
+    NotReset(u8)                     # device_status a new owner found
+    WasReset(u8)                     # device_status a frozen owner's successor found
+    Wait(StrView)                    # the path that never appeared
+    Allowed(StrView)                 # a request that should have been refused
+
+fn report(e: ProbeError)
+    match e
+        Usage => print("[blk_probe] FAIL: usage: blk_probe first|second|third|refused\n")
+        NoCap(what) => print("[blk_probe] FAIL: no {what} capability\n")
+        Call(what, errno) => print("[blk_probe] FAIL: {what}: {errno.name()}\n")
+        AssignTimeout => print("[blk_probe] FAIL: the previous owner never left\n")
+        Kind(kind) => print("[blk_probe] FAIL: a device of kind {kind}, not a virtio disk\n")
+        Disk(why) => print("[blk_probe] FAIL: {why.name()}\n")
+        NotReset(s) => print("[blk_probe] FAIL: device_status {s}: the disk was not reset\n")
+        WasReset(s) => print("[blk_probe] FAIL: device_status {s}: the frozen disk was reset\n")
+        Wait(path) => print("[blk_probe] FAIL: {path} never appeared\n")
+        Allowed(what) => print("[blk_probe] FAIL: {what} was allowed\n")
+
+fn of_disk<T>(r: Result<T, DiskError>) -> Result<T, ProbeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(ProbeError.Disk(e))
+
+fn seed(cap_type: u8, what: StrView) -> Result<CapHandle, ProbeError>
+    match seed_of_type(cap_type)
+        Some(h) => Ok(h)
+        None => Err(ProbeError.NoCap(what))
+
+fn post(path: StrView) -> Result<(), ProbeError>
+    match write_file(path, "1\n")
+        Ok(_) => Ok(())
+        Err(e) => Err(ProbeError.Call("write", e))
+
+fn await_file(path: StrView) -> Result<(), ProbeError>
+    if await_path(path) then Ok(()) else Err(ProbeError.Wait(path))
+
+# The disk is this process's, once its owner has left: its boot record.
+fn take_disk(role: StrView, device: @CapHandle) -> Result<DriverBoot, ProbeError>
+    let at: u64 = match assign_retrying(device, DeviceScope.Class(DeviceClass.Block))
+        Ok(va) => va
+        Err(why) =>
+            match why
+                Refused(e) => return Err(ProbeError.Call("device_assign", e))
+                Timeout => return Err(ProbeError.AssignTimeout)
+    let boot: DriverBoot = *driver_boot_at(at)
+    if boot.kind != BLOCK_KIND_VIRTIO
+        return Err(ProbeError.Kind(boot.kind))
+    let pid: i32 = process_id()
+    print("[blk_probe] {role}: pid {pid} owns the disk\n")
+    Ok(boot)
+
+# Read the script's line off the disk and print it.
+fn read_line(role: StrView, disk: @&Disk) -> Result<(), ProbeError>
+    let sector: Span<u8> = of_disk<Span<u8>>(disk.read(PROBE_SECTOR))?
+    let text: StrView = strview_from_bytes(sector)
+    print("[blk_probe] {role}: read '{text.take(text.find_byte('\n'))}'\n")
+    Ok(())
+
+fn first() -> Result<(), ProbeError>
+    let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
+    let boot: DriverBoot = take_disk("first", @device)?
+    var disk: Disk = of_disk<Disk>(Disk.up(@boot))?
+    read_line("first", @&disk)?
+    post(READ_PATH)?
+    loop
+        of_disk<Span<u8>>(disk.read(PROBE_SECTOR))?
+
+fn second() -> Result<(), ProbeError>
+    let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
+    await_file(READ_PATH)?
+    let boot: DriverBoot = take_disk("second", @device)?
+    let status: u8 = of_disk<u8>(status_before_use(@boot))?
+    if status != 0
+        return Err(ProbeError.NotReset(status))
+    var disk: Disk = of_disk<Disk>(Disk.up(@boot))?
+    read_line("second", @&disk)?
+    match device_freeze(@device, DeviceScope.Class(DeviceClass.Block))
+        Ok(_) => pass
+        Err(e) => return Err(ProbeError.Call("device_freeze", e))
+    post(FROZEN_PATH)?
+    await_file(TAKEN_PATH)?
+    expect_let_go(@boot, @disk)
+
+# The disk went to third, though this process still holds its handles: the
+# registers it had mapped are gone, and neither they nor a DMA run come back.
+fn expect_let_go(boot: @DriverBoot, disk: @Disk) -> Result<(), ProbeError>
+    # The kernel copies the byte, and finds no page there: EFAULT.
+    let registers: StrView = strview_from_bytes(disk.registers())
+    match write_file(STALE_PATH, registers)
+        Ok(_) => return Err(ProbeError.Allowed("a former owner's register mapping"))
+        Err(e) => print("[blk_probe] former owner's registers: {e.name()}\n")
+    match drv_mmio_map(boot.windows[0].handle)
+        Ok(_) => return Err(ProbeError.Allowed("a former owner's drv_mmio_map"))
+        Err(e) => print("[blk_probe] former owner's drv_mmio_map: {e.name()}\n")
+    match dma_run(boot.irq, SECTOR_BYTES)
+        Ok(_) => return Err(ProbeError.Allowed("a former owner's drv_dma_alloc"))
+        Err(_) => print("[blk_probe] former owner's drv_dma_alloc: refused\n")
+    Ok(())
+
+fn third() -> Result<(), ProbeError>
+    let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
+    await_file(FROZEN_PATH)?
+    let boot: DriverBoot = take_disk("third", @device)?
+    let status: u8 = of_disk<u8>(status_before_use(@boot))?
+    if not status_driver_ok(status)
+        return Err(ProbeError.WasReset(status))
+    post(TAKEN_PATH)?
+    print("[blk_probe] done\n")
+    loop
+        sleep_ms(IDLE_MS)
+
+fn expect_refused(what: StrView, device: @CapHandle, scope: DeviceScope) -> Result<(), ProbeError>
+    match device_assign(device, scope)
+        Ok(_) => Err(ProbeError.Allowed(what))
+        Err(e) =>
+            print("[blk_probe] refused {what}: {e.name()}\n")
+            Ok(())
+
+# `address`: the disk's, as the manifest writes it.
+fn refused(address: StrView) -> Result<(), ProbeError>
+    let nics: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
+    let files: CapHandle = seed(CAP_TYPE_NAMESPACE, "namespace")?
+    let sid: u32 = match pci_function(address)
+        Some(at) => at
+        None => return Err(ProbeError.Usage)
+    let disks: DeviceScope = DeviceScope.Class(DeviceClass.Block)
+    expect_refused("a disk by class", @nics, disks)?
+    expect_refused("a disk by address", @nics, DeviceScope.Function(sid))?
+    expect_refused("a disk without a device capability", @files, disks)
+
+fn run(args: Span<StrView>) -> Result<(), ProbeError>
+    if args.len < 2
+        return Err(ProbeError.Usage)
+    match args[1]
+        "first" => first()
+        "second" => second()
+        "third" => third()
+        "refused" => if args.len < 3 then Err(ProbeError.Usage) else refused(args[2])
+        _ => Err(ProbeError.Usage)
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            EXIT_FAIL

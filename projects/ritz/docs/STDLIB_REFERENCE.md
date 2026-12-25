@@ -3067,6 +3067,42 @@ fn epoch() -> Timespec
 | `FileKind` | `enum : u8`. `None` 0, `File` 1, `Dir` 2, `Console` 3, `Pipe` 4, `Pty` 5 |
 | `Timespec` | `tv_sec: i64`, `tv_nsec: i64` |
 
+### harland.device
+
+**Module**: `ritzlib.harland.device`
+
+Which devices a Harland DEVICE capability covers. The capability's object id
+is a packed `DeviceScope`: every assignable device, one class of them, or one
+PCI function. `device_assign`, `device_assign_frozen` and `device_freeze`
+(`ritzlib.driver`) and `CapHandle.narrow_device` (`ritzlib.cap`) take one. A
+PCI function is its requester id: segment, bus, device and function in one
+word.
+
+**Targets**: hosted and freestanding; the module makes no system call.
+
+```ritz
+import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
+
+# What a manifest's `address`, or else its `class`, names.
+fn scope_of(address: StrView, class: StrView) -> Option<DeviceScope>
+    if address.len > 0
+        return Some(DeviceScope.Function(pci_function(address)?))
+    Some(DeviceScope.Class(DeviceClass.named(class)?))
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `pci_function` | `fn(StrView) -> Option<u32>` | The requester id of `BB:DD.F` or `SSSS:BB:DD.F`, in hex; `None` for anything else |
+
+| Method | Signature | Description |
+|--------|---------|-----------|
+| `DeviceClass.named` | `fn(StrView) -> Option<DeviceClass>` | The class `"net"` or `"block"` names; `None` for any other word |
+| `DeviceClass.word` | `fn(self) -> StrView` | The word that names the class |
+| `DeviceScope.pack` | `fn(self) -> u64` | The scope as a capability's object id; 0 is every device |
+| `DeviceScope.unpack` | `fn(u64) -> Option<DeviceScope>` | The scope a word packs; `None` for one `pack` never makes |
+| `DeviceScope.covers` | `fn(self, DeviceClass, u32) -> bool` | Whether the device of that class at that requester id is in the scope |
+| `DeviceScope.contains` | `fn(self, DeviceScope, Option<DeviceClass>) -> bool` | Whether every device of the inner scope is in this one. The class is that of the device an inner `Function` names, `None` when there is none |
+
 ### harland.stat
 
 **Module**: `ritzlib.harland.stat`
@@ -3422,6 +3458,7 @@ and `CAP_TYPE_WIFI` (26).
 | `h.cap_type()` | `fn() -> Option<u8>` | The handle's capability type; `None` when the caller does not hold it, and on Linux |
 | `h.rights()` | `fn() -> Option<u32>` | The rights the caller holds it with; `None` when it does not hold it, and on Linux |
 | `h.narrow(rights)` | `fn(u32) -> Result<CapHandle, Errno>` | A new handle on the same object holding only `rights` of this one's, to seed into a child that should do less. `Err(BadF)` without `CAP_RIGHT_DERIVE`, `Err(NoMem)` when the table is full |
+| `h.narrow_device(scope, rights)` | `fn(DeviceScope, u32) -> Result<CapHandle, Errno>` | A new DEVICE handle on the devices of `scope` only, with `rights` as far as this one holds them. `Err(BadF)` when this is no DEVICE handle, `Err(Perm)` without `CAP_RIGHT_DERIVE` or for a device this one does not cover, `Err(NoMem)` when the table is full |
 | `pair.close()` | `fn() -> Result<(), Errno>` | Drop both of the caller's handles of this `ChannelPair`, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 | `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Err(NoDev)` when resolvd is not running |
 
@@ -3774,7 +3811,8 @@ queue pair of the device the caller owns: up to eight of its DMA runs,
 mapped at the same VAs, and the doorbell window. `vf_grant` gives another
 process one SR-IOV virtual function of that device: the kernel puts the
 VF's IRQ and register window in the target's table and returns those
-handles as a `VfGrant`. The sizes are the ones
+handles as a `VfGrant`. `device_assign`, `device_assign_frozen` and
+`device_freeze` move a whole device from one owner to the next. The sizes are the ones
 `driver_abi/test/test_layout.ritz` pins. A request the kernel would reject
 is `Err(Inval)` or `Err(NoMem)` before the call.
 
@@ -3827,6 +3865,9 @@ fn give_vf(target: u32, irq: u64) -> u64
 | `drv_mmio_map` | `fn(u64) -> Result<u64, Errno>` | The user VA of the MMIO window. `Err(Perm)` without the window, `Err(Inval)` when it is not a window or a page holds the MSI-X table, `Err(NoMem)` when the window or a page table is full |
 | `drv_dma_alloc` | `fn(u64, u64, [u8]) -> Result<u64, Errno>` | One zeroed run for the IRQ, of the given size. The buffer holds one 16-byte record. Ok is the user VA. `Err(Inval)` for a size of 0 or a short buffer, `Err(NoMem)` above 4 MiB or when no run is free, `Err(Perm)` without the IRQ handle |
 | `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
+| `device_assign` | `fn(@CapHandle, DeviceScope) -> Result<u64, Errno>` | Become the owner of the one device in the scope that the DEVICE handle covers. Ok is the address of its boot page. A frozen owner's device comes whole, without a reset; any other owner is told to exit. `Err(Again)` while it leaves; `Err(Perm)` without the handle or its ASSIGN right, or for a device it does not cover; `Err(NoDev)` for none in the scope; `Err(Inval)` for several; `Err(Io)` when a past reset failed; `Err(NoMem)` when the grants were not made; `Err(NoSpc)` when a frozen owner's exchanges do not fit the caller's table |
+| `device_assign_frozen` | `fn(@CapHandle, DeviceScope) -> Result<u64, Errno>` | The same, only from an owner that froze the device: `Err(Again)` otherwise, and nobody is told to exit |
+| `device_freeze` | `fn(@CapHandle, DeviceScope) -> Result<(), Errno>` | The caller, the device's owner, stops touching it, so the next `device_assign` takes it whole. `Err(Perm)` when it is not the owner |
 | `queue_grant` | `fn(u32, u64, u64, [u64]) -> Result<u64, Errno>` | Lend the target pid one queue pair: the IRQ handle, the doorbell window's MMIO handle and the VAs of 1 to 8 of the caller's DMA runs. Ok is the target's VA of the doorbell window's first page. `Err(Inval)` for no runs or more than 8, a VA that does not start a run, or a window with the MSI-X table or queue registers; `Err(Perm)` when the caller does not own the IRQ or hold the window, or the target holds no QUEUE with ASSIGN; `Err(Srch)` for no such process; `Err(Busy)` when the target has DMA or a queue; `Err(NoMem)` when the share table or a page table is full |
 | `vf_grant` | `fn(u32, u64, u32) -> Result<VfGrant, Errno>` | Give the target pid VF `n` of the device whose IRQ handle is given. Ok is the target's packed IRQ and MMIO handles and the register window's length. `Err(Perm)` when the caller does not own the IRQ, or the target is init or holds no VF with ASSIGN; `Err(Inval)` for no such VF; `Err(Srch)` for no such process; `Err(Exist)` when the target has a VF; `Err(Busy)` when the VF is taken; `Err(Io)` when a reset of the VF failed; `Err(NoMem)` when the target's table is full |
 | `radio_check` | `fn(u32, u64) -> Result<(), Errno>` | Whether the target pid may hold the radio of the NIC whose IRQ handle is given. `Err(Perm)` when it holds no WIFI with ASSIGN, or the caller does not own the IRQ; `Err(Srch)` for no such process |

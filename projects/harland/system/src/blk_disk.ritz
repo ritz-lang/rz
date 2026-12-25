@@ -1,0 +1,263 @@
+# blk_disk: a virtio-blk driven through a DriverBoot record, one read at a
+# time. What /test/blk_probe needs to show that the disk it was assigned is
+# live: bring-up, one request, and its interrupt.
+
+import ritzlib.driver { drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
+import ritzlib.strview { StrView }
+import driver_abi.boot { DriverBoot, DriverWindow }
+import driver_abi.wait { WaitEvent, WaitRequest }
+import nic.nic { DmaRun }
+import nic.virtio { BootBad, BootWindows, COMMON_LEN, NOTIFY_LEN, boot_windows }
+import system.nicmap { MapError, dma_run, map_window }
+import virtio_abi.features {
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, virtio_driver_features, virtio_features_hi,
+    virtio_features_join, virtio_features_lo,
+}
+import virtio_abi.virtq {
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, Virtqueue, virtq_avail_phys, virtq_desc_phys,
+    virtq_init, virtq_ring_bytes, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc,
+    vq_get_used, vq_submit,
+}
+
+pub const SECTOR_BYTES: u64 = 512
+
+# The common configuration block (virtio 1.1 section 4.1.4.3): COMMON_LEN
+# bytes of little-endian registers, each read and written at its own width.
+struct CommonCfg
+    device_feature_select: u32
+    device_feature: u32
+    driver_feature_select: u32
+    driver_feature: u32
+    msix_config: u16
+    num_queues: u16
+    device_status: u8
+    config_generation: u8
+    queue_select: u16
+    queue_size: u16
+    queue_msix_vector: u16
+    queue_enable: u16
+    queue_notify_off: u16
+    queue_desc: [2]u32               # each address as its low and high halves
+    queue_driver: [2]u32
+    queue_device: [2]u32
+
+const STATUS_ACKNOWLEDGE: u8 = 1
+const STATUS_DRIVER: u8 = 2
+const STATUS_DRIVER_OK: u8 = 4
+const STATUS_FEATURES_OK: u8 = 8
+
+const MSI_NO_VECTOR: u16 = 0xFFFF
+
+# The one request queue, and as many entries as one read needs and more.
+const REQUEST_QUEUE: u16 = 0
+const QUEUE_ENTRIES: u16 = 8
+const RESET_POLLS: u32 = 10_000_000
+
+# virtio-blk's request (virtio 1.1 section 5.2.6): a header the device
+# reads, the data, and a status byte it writes.
+struct RequestHeader
+    kind: u32
+    reserved: u32
+    sector: u64
+
+const REQUEST_READ: u32 = 0
+const REQUEST_OK: u8 = 0
+const HEADER_BYTES: u64 = 16
+
+# The request run: the header, the status byte and the data, the data at a
+# sector's alignment.
+const STATUS_AT: u64 = HEADER_BYTES
+const DATA_AT: u64 = 512
+const REQUEST_RUN_BYTES: u64 = DATA_AT + SECTOR_BYTES
+
+const WAIT_MS: u64 = 1000
+# Waits for one read's interrupt before it is given up.
+const READ_WAITS: i64 = 10
+
+# Why the disk did not come up or a read failed.
+pub enum DiskError
+    Boot                             # the DriverBoot record names no modern virtio device
+    Map(MapError)
+    Reset                            # device_status never read 0
+    Features                         # no VERSION_1 or ACCESS_PLATFORM, or they were refused
+    Queue                            # the request queue is missing or too small
+    Vector                           # an MSI-X entry read back as none
+    Doorbell                         # the queue's doorbell is outside the notify window
+    Wait(Errno)
+    NoInterrupt                      # the read never raised the device's interrupt
+    Status(u8)                       # the device's status byte for the read
+
+impl DiskError
+    pub fn name(self: @DiskError) -> StrView
+        match *self
+            Boot => "the DriverBoot record was refused"
+            Map(_) => "a window or a DMA run was refused"
+            Reset => "device_status never read 0"
+            Features => "the features were refused"
+            Queue => "no request queue"
+            Vector => "an MSI-X entry was refused"
+            Doorbell => "the doorbell is outside its window"
+            Wait(_) => "the interrupt wait was refused"
+            NoInterrupt => "a read raised no interrupt"
+            Status(_) => "the device failed the read"
+
+pub struct Disk
+    cfg: *CommonCfg
+    doorbell: u64
+    irq: u64
+    queue: Virtqueue
+    request: DmaRun
+
+fn mapped<T>(r: Result<T, MapError>) -> Result<T, DiskError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(DiskError.Map(e))
+
+fn store_address(halves: *[2]u32, a: u64)
+    volatile_store(@(*halves)[0], (a & 0xFFFF_FFFF) as u32)
+    volatile_store(@(*halves)[1], (a >> 32) as u32)
+
+# The common block of the virtio device `boot` describes.
+fn common_block(boot: @DriverBoot) -> Result<*CommonCfg, DiskError>
+    let w: BootWindows = match boot_windows(*boot)
+        Ok(found) => found
+        Err(_) => return Err(DiskError.Boot)
+    Ok(mapped<u64>(map_window(boot, w.common, COMMON_LEN))? as *CommonCfg)
+
+# device_status of the device `boot` describes, read before anything is
+# written to it: 0 for one that was reset.
+pub fn status_before_use(boot: @DriverBoot) -> Result<u8, DiskError>
+    let cfg: *CommonCfg = common_block(boot)?
+    Ok(volatile_load(@cfg.device_status))
+
+impl Disk
+    # Reset the device and bring its request queue up, its completions on
+    # the MSI-X entry the record names.
+    pub fn up(boot: @DriverBoot) -> Result<Disk, DiskError>
+        let cfg: *CommonCfg = common_block(boot)?
+        reset(cfg)?
+        negotiate(cfg)?
+        volatile_store(@cfg.msix_config, boot.msix_config)
+        if volatile_load(@cfg.msix_config) == MSI_NO_VECTOR
+            return Err(DiskError.Vector)
+        volatile_store(@cfg.queue_select, REQUEST_QUEUE)
+        if volatile_load(@cfg.queue_size) < QUEUE_ENTRIES
+            return Err(DiskError.Queue)
+        volatile_store(@cfg.queue_size, QUEUE_ENTRIES)
+        volatile_store(@cfg.queue_msix_vector, boot.msix_rx)
+        if volatile_load(@cfg.queue_msix_vector) == MSI_NO_VECTOR
+            return Err(DiskError.Vector)
+        let doorbell: u64 = doorbell_of(boot, volatile_load(@cfg.queue_notify_off))?
+        let ring: DmaRun = mapped<DmaRun>(dma_run(boot.irq, virtq_ring_bytes(QUEUE_ENTRIES)))?
+        let request: DmaRun = mapped<DmaRun>(dma_run(boot.irq, REQUEST_RUN_BYTES))?
+        var disk = Disk { cfg: cfg, doorbell: doorbell, irq: boot.irq, request: request }
+        virtq_init(@disk.queue, REQUEST_QUEUE, QUEUE_ENTRIES, ring.virt, ring.iova)
+        store_address(@cfg.queue_desc, virtq_desc_phys(@disk.queue))
+        store_address(@cfg.queue_driver, virtq_avail_phys(@disk.queue))
+        store_address(@cfg.queue_device, virtq_used_phys(@disk.queue))
+        volatile_store(@cfg.queue_enable, 1)
+        add_status(cfg, STATUS_DRIVER_OK)
+        Ok(disk)
+
+    # The first byte of its common registers.
+    pub fn registers(self: @Disk) -> Span<u8>
+        span_from_ptr<u8>(self.cfg as *u8, 1)
+
+    # Read sector `sector`. The bytes are the disk's own until the next
+    # read.
+    pub fn read(self: @&Disk, sector: u64) -> Result<Span<u8>, DiskError>
+        let header: *RequestHeader = self.request.virt as *RequestHeader
+        *header = RequestHeader { kind: REQUEST_READ, reserved: 0, sector: sector }
+        let status: *u8 = (self.request.virt + STATUS_AT) as *u8
+        volatile_store(status, 0xFF)
+        let at: u64 = self.request.iova
+        let last: u16 = self.chain(at + STATUS_AT, 1, VRING_DESC_F_WRITE, 0)
+        let data: u16 = self.chain(
+            at + DATA_AT, SECTOR_BYTES as u32, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, last)
+        let head: u16 = self.chain(at, HEADER_BYTES as u32, VRING_DESC_F_NEXT, data)
+        vq_submit(@self.queue, head)
+        fence()
+        volatile_store(self.doorbell as *u16, REQUEST_QUEUE)
+        self.await_used()?
+        for d in [head, data, last]
+            vq_free_desc(@self.queue, d)
+        let ended: u8 = volatile_load(status)
+        if ended != REQUEST_OK
+            return Err(DiskError.Status(ended))
+        Ok(span_from_ptr<u8>((self.request.virt + DATA_AT) as *u8, SECTOR_BYTES as i64))
+
+    # A descriptor of `len` bytes at `iova`, before descriptor `next`. One
+    # read is in flight at a time, so the queue always has three.
+    fn chain(self: @&Disk, iova: u64, len: u32, flags: u16, next: u16) -> u16
+        let d: u16 = vq_alloc_desc(@self.queue) as u16
+        let desc = vq_get_desc(@self.queue, d)
+        desc.addr = iova
+        desc.len = len
+        desc.flags = flags
+        desc.next = next
+        d
+
+    # Park on the device's interrupt until the read completes.
+    fn await_used(self: @&Disk) -> Result<(), DiskError>
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        let no_notes: [1]WaitEvent = [event]
+        for _ in 0..READ_WAITS
+            var req = WaitRequest {
+                sources: null, source_count: 0, out_cap: 1, out: @event,
+                deadline: WAIT_MS, out_count: 0, flags: 0,
+            }
+            let notes: [WaitEvent] = @no_notes
+            let woke: Result<i64, Errno> = drv_notify_wait<WaitEvent>(
+                self.irq, span_of_bytes<WaitRequest>(@&req), notes[0..0])
+            match woke
+                Ok(_) => pass
+                Err(e) => return Err(DiskError.Wait(e))
+            if req.out_count == 1 and vq_get_used(@self.queue) >= 0
+                return Ok(())
+        Err(DiskError.NoInterrupt)
+
+fn add_status(cfg: *CommonCfg, bits: u8)
+    volatile_store(@cfg.device_status, volatile_load(@cfg.device_status) | bits)
+
+fn reset(cfg: *CommonCfg) -> Result<(), DiskError>
+    volatile_store(@cfg.device_status, 0)
+    for _ in 0..RESET_POLLS
+        if volatile_load(@cfg.device_status) == 0
+            add_status(cfg, STATUS_ACKNOWLEDGE)
+            add_status(cfg, STATUS_DRIVER)
+            return Ok(())
+    Err(DiskError.Reset)
+
+# Take a modern device whose DMA goes through its domain, and nothing else.
+fn negotiate(cfg: *CommonCfg) -> Result<(), DiskError>
+    volatile_store(@cfg.device_feature_select, 0)
+    let low: u32 = volatile_load(@cfg.device_feature)
+    volatile_store(@cfg.device_feature_select, 1)
+    let high: u32 = volatile_load(@cfg.device_feature)
+    let needed: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM
+    let taken: u64 = virtio_driver_features(virtio_features_join(low, high), needed)
+    if (taken & needed) != needed
+        return Err(DiskError.Features)
+    volatile_store(@cfg.driver_feature_select, 0)
+    volatile_store(@cfg.driver_feature, virtio_features_lo(taken))
+    volatile_store(@cfg.driver_feature_select, 1)
+    volatile_store(@cfg.driver_feature, virtio_features_hi(taken))
+    add_status(cfg, STATUS_FEATURES_OK)
+    if (volatile_load(@cfg.device_status) & STATUS_FEATURES_OK) == 0
+        return Err(DiskError.Features)
+    Ok(())
+
+# The doorbell at `notify_off` in the notify window, mapped.
+fn doorbell_of(boot: @DriverBoot, notify_off: u16) -> Result<u64, DiskError>
+    let w: BootWindows = match boot_windows(*boot)
+        Ok(found) => found
+        Err(_) => return Err(DiskError.Boot)
+    let window: DriverWindow = boot.windows[w.notify]
+    let at: u64 = notify_off as u64 * window.notify_multiplier as u64
+    if at + NOTIFY_LEN as u64 > window.length as u64
+        return Err(DiskError.Doorbell)
+    Ok(mapped<u64>(map_window(boot, w.notify, NOTIFY_LEN))? + at)

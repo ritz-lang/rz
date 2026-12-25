@@ -20,6 +20,7 @@
 import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type }
 import ritzlib.driver { device_assign, device_freeze }
 import ritzlib.errno { Errno }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.fs { read_file, write_file }
 import ritzlib.os.pid { process_id }
 import ritzlib.span { Span }
@@ -32,16 +33,13 @@ import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUpError,
 import nic.virtio { COMMON_LEN }
 import nic.virtio { common_device_status, status_driver_ok }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
+import system.probe { TakeError, assign_retrying, await_path }
 import system.nicmap { MapError, map_window, map_virtio_regs, virtio_dma_runs }
 import system.handover { FrozenRing, RingIndexes, RecordError, read_ring_indexes, parse_record }
 
 const FROZEN_PATH: StrView = "/tmp/nic_handover.frozen"
 const TAKEN_PATH: StrView = "/tmp/nic_handover.taken"
 
-# give's device_assign waits for the previous owner (the kernel's first
-# netd) to leave: about 5 s.
-const ASSIGN_RETRY_MS: i64 = 20
-const ASSIGN_TRIES: i64 = 250
 # The gateway's ARP answer: polled every POLL_MS for about 5 s, the request
 # sent again each second without one.
 const POLL_MS: i64 = 10
@@ -49,9 +47,6 @@ const REPLY_POLLS: i64 = 500
 const RESEND_POLLS: i64 = 100
 # After the answer, so a straggler lands before the indexes are read.
 const SETTLE_MS: i64 = 200
-# The other role's file: polled every FILE_POLL_MS for about 60 s.
-const FILE_POLL_MS: i64 = 100
-const FILE_POLLS: i64 = 600
 const IDLE_MS: i64 = 1000
 
 # QEMU user networking: the guest's address and the gateway, which answers
@@ -146,15 +141,13 @@ fn mapped<T>(r: Result<T, MapError>) -> Result<T, HandoverError>
 
 # DeviceAssign until the NIC is this process's, while the previous owner
 # leaves.
-fn assign_retrying(device: @CapHandle) -> Result<(), HandoverError>
-    for _ in 0..ASSIGN_TRIES
-        match device_assign(device)
-            Ok(_) => return Ok(())
-            Err(e) =>
-                match e
-                    Errno.Again => sleep_ms(ASSIGN_RETRY_MS)
-                    _ => return Err(HandoverError.Assign(e))
-    Err(HandoverError.AssignTimeout)
+fn take_nic(device: @CapHandle) -> Result<(), HandoverError>
+    match assign_retrying(device, DeviceScope.Class(DeviceClass.Net))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                Refused(e) => Err(HandoverError.Assign(e))
+                Timeout => Err(HandoverError.AssignTimeout)
 
 # ============================================================================
 # give
@@ -204,15 +197,11 @@ fn exchange_arp() -> Result<(), HandoverError>
 
 # Wait for `path` to exist.
 fn await_file(path: StrView) -> Result<(), HandoverError>
-    for _ in 0..FILE_POLLS
-        match read_file(path)
-            Ok(_) => return Ok(())
-            Err(_) => sleep_ms(FILE_POLL_MS)
-    Err(HandoverError.Wait(path))
+    if await_path(path) then Ok(()) else Err(HandoverError.Wait(path))
 
 fn give() -> Result<(), HandoverError>
     let device: CapHandle = device_cap()?
-    assign_retrying(@device)?
+    take_nic(@device)?
     let pid: i32 = process_id()
     print("[nic_handover] give: pid {pid} owns the NIC\n")
     let w: BootWindows = virtio_windows()?
@@ -226,7 +215,7 @@ fn give() -> Result<(), HandoverError>
     let num: u16 = g_nic.q.rx.num
     let rx: RingIndexes = read_ring_indexes(runs.rx_ring.virt, num)
     let ring = FrozenRing { ring_va: runs.rx_ring.virt, queue_size: num, rx: rx }
-    match device_freeze(@device)
+    match device_freeze(@device, DeviceScope.Class(DeviceClass.Net))
         Ok(_) => pass
         Err(e) => return Err(HandoverError.Freeze(e))
     let text = ring.record()
@@ -254,7 +243,7 @@ fn frozen_ring() -> Result<FrozenRing, HandoverError>
 fn take() -> Result<(), HandoverError>
     let device: CapHandle = device_cap()?
     let was: FrozenRing = frozen_ring()?
-    match device_assign(@device)
+    match device_assign(@device, DeviceScope.Class(DeviceClass.Net))
         Ok(_) => pass
         Err(e) => return Err(HandoverError.Assign(e))
     let pid: i32 = process_id()

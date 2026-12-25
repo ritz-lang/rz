@@ -1,0 +1,140 @@
+# A DEVICE capability narrowed to fewer devices (cap/device.ritz): it only
+# ever shrinks, in devices and in rights, and only a holder with DERIVE
+# narrows it.
+#
+# The tables are the hosted copy cap/table.ritz installs; each test uses its
+# own pids, since the registry outlives each test function.
+
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cap.device { DeviceNarrowError, cap_device_narrow, cap_device_scope }
+import cap.table { CapTable, cap_table_alloc, cap_table_insert, cap_table_install }
+import cap.types {
+    CapHandle, CAP_RIGHT_ALL, CAP_RIGHT_ASSIGN, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT,
+    CAP_TYPE_CHANNEL, CAP_TYPE_DEVICE,
+}
+import proc.table { MAX_PROCS }
+
+const DISK_SID: u32 = 0x28
+
+var g_cap_tables: [MAX_PROCS]CapTable
+
+# The kernel symbols cap/table.ritz's imports declare; on the host there is
+# one CPU, no device and no other CPU to ask (test_cap_policy.ritz's set).
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# A fresh table for `pid` holding init's DEVICE capability, on every device.
+fn every_device(pid: u32) -> CapHandle
+    cap_table_install(@g_cap_tables[0])
+    let table: *CapTable = cap_table_alloc(pid)
+    cap_table_insert(table, CAP_TYPE_DEVICE, CAP_RIGHT_ALL, 0)
+
+fn block() -> DeviceScope
+    DeviceScope.Class(DeviceClass.Block)
+
+# `pid`'s new capability from narrowing `from` to `want`, a disk if a
+# function; fails the calling test if it is refused.
+[[test_helper]]
+fn narrowed(pid: u32, from: CapHandle, want: DeviceScope, rights: u32) -> CapHandle
+    match cap_device_narrow(pid, from, want, Some(DeviceClass.Block), rights)
+        Ok(h) => return h
+        Err(_) =>
+            assert false, "narrows"
+    from
+
+[[test_helper]]
+fn expect_refused(pid: u32, from: CapHandle, want: DeviceScope, class: Option<DeviceClass>, why: DeviceNarrowError)
+    match cap_device_narrow(pid, from, want, class, CAP_RIGHT_ALL)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e == why, "for this reason"
+
+[[test]]
+fn test_a_narrowed_capability_covers_what_it_names() -> i32
+    let pid: u32 = 400
+    let all: CapHandle = every_device(pid)
+    let disks: CapHandle = narrowed(pid, all, block(), CAP_RIGHT_ASSIGN)
+    match cap_device_scope(pid, disks, CAP_RIGHT_ASSIGN)
+        Some(scope) =>
+            assert scope.pack() == block().pack(), "the disks"
+        None =>
+            assert false, "it holds ASSIGN"
+    assert cap_device_scope(pid, disks, CAP_RIGHT_GRANT).is_none(), "and no right it was not given"
+    match cap_device_scope(pid, all, CAP_RIGHT_ASSIGN)
+        Some(scope) =>
+            assert scope.pack() == 0, "the source still covers every device"
+        None =>
+            assert false, "the source is untouched"
+    0
+
+[[test]]
+fn test_narrowing_never_widens_a_capability() -> i32
+    let pid: u32 = 401
+    let all: CapHandle = every_device(pid)
+    let disk_class: Option<DeviceClass> = Some(DeviceClass.Block)
+    let disks: CapHandle = narrowed(pid, all, block(), CAP_RIGHT_ASSIGN | CAP_RIGHT_DERIVE)
+    expect_refused(pid, disks, DeviceScope.All, disk_class, DeviceNarrowError.Outside)
+    expect_refused(pid, disks, DeviceScope.Class(DeviceClass.Net), disk_class, DeviceNarrowError.Outside)
+    expect_refused(pid, disks, DeviceScope.Function(0x18), Some(DeviceClass.Net), DeviceNarrowError.Outside)
+    expect_refused(pid, disks, DeviceScope.Function(0x99), None, DeviceNarrowError.Outside)
+    let one: CapHandle = narrowed(pid, disks, DeviceScope.Function(DISK_SID), CAP_RIGHT_ALL)
+    assert cap_device_scope(pid, one, CAP_RIGHT_ASSIGN).is_some(), "ASSIGN came through"
+    assert cap_device_scope(pid, one, CAP_RIGHT_GRANT).is_none(), "GRANT was lost on the way"
+    expect_refused(pid, one, block(), disk_class, DeviceNarrowError.Outside)
+    0
+
+[[test]]
+fn test_only_a_device_capability_with_derive_narrows() -> i32
+    let pid: u32 = 402
+    let all: CapHandle = every_device(pid)
+    let fixed: CapHandle = narrowed(pid, all, block(), CAP_RIGHT_ASSIGN)
+    expect_refused(pid, fixed, block(), None, DeviceNarrowError.NoDerive)
+    let table: *CapTable = cap_table_alloc(403)
+    let channel: CapHandle = cap_table_insert(table, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, 0)
+    expect_refused(403, channel, block(), None, DeviceNarrowError.NotHeld)
+    assert cap_device_scope(403, channel, CAP_RIGHT_ASSIGN).is_none(), "a channel covers no device"
+    # An object id no scope packs to covers nothing.
+    let odd: CapHandle = cap_table_insert(table, CAP_TYPE_DEVICE, CAP_RIGHT_ALL, 1)
+    assert cap_device_scope(403, odd, CAP_RIGHT_ASSIGN).is_none(), "no scope"
+    expect_refused(403, odd, block(), None, DeviceNarrowError.NotHeld)
+    expect_refused(404, all, block(), None, DeviceNarrowError.NotHeld)
+    0
+
+[[test]]
+fn test_a_full_table_takes_no_narrowed_capability() -> i32
+    let pid: u32 = 405
+    let all: CapHandle = every_device(pid)
+    var refused: bool = false
+    for i in 0..4096
+        match cap_device_narrow(pid, all, block(), None, CAP_RIGHT_ASSIGN)
+            Ok(_) => pass
+            Err(e) =>
+                assert e == DeviceNarrowError.Full, "only for room"
+                refused = true
+                break
+    assert refused, "the table fills"
+    0

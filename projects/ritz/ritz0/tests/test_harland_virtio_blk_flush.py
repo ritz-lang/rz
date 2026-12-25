@@ -59,7 +59,7 @@ var g_buf: [{LONG_WRITE_SECTORS * 512}]u8
 
 fn main() -> i32
     fake_dev_offer({VIRTIO_BLK_F_FLUSH})
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     if fake_dev_accepted() != {VIRTIO_BLK_F_FLUSH}
@@ -84,7 +84,7 @@ import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init, virtio_blk_flush }
 import io { fake_dev_accepted, fake_dev_flushes }
 
 fn main() -> i32
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     if fake_dev_accepted() != 0
@@ -105,7 +105,7 @@ import io { fake_cpu_set_if, fake_waitq_allow, fake_dev_irq_only, fake_sched_yie
 var g_buf: [512]u8
 
 fn main() -> i32
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     fake_waitq_allow(true)

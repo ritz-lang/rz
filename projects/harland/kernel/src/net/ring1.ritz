@@ -15,13 +15,13 @@
 #
 #   1. net_ring1_prepare: the probe (virtio_net_ring1_probe, else
 #      e1000e_ring1_probe: the NIC isolated in its private domain, MSI-X
-#      entries 0-2 on one vector at the BSP, its windows recorded), then
+#      entries 0-2 on one vector at the BSP, its windows recorded), the
+#      device's row and IRQ object (drv_device_record), then
 #      process_create_init. Pid 1
 #      exists, at CPL 0, with the scheduler stopped. kernel_main moves onto
 #      pid 1's kernel stack (the boot stack is not in a child's page table)
 #      and calls net_ring1_spawn there.
-#   2. net_ring1_spawn: the device's IRQ object (latched by the vector,
-#      bound to the domain, recorded for driver_quiesce); the spawn of
+#   2. net_ring1_spawn: the spawn of
 #      /bin/netd with no capabilities of its own; then the grants
 #      (ring1_grant_to): a link page with the publish right, mapped first
 #      (DRV_RING_BASE) with the DriverBoot record in it; the frame object
@@ -64,7 +64,7 @@
 # MSI-X masked, its reset read back, its DMA out of the domain, NetInfo
 # NoDev), invalidates NetAddr and retires netd's exchanges. The kernel
 # starts no other. svcd supervises netd, and the netd it starts takes the
-# NIC with DeviceAssign (net_device_assign below), only while every quiesce
+# NIC with DeviceAssign (net_device_take below), only while every quiesce
 # left it fit. On a boot with no svcd a dead netd leaves networking down.
 #
 # A refused NIC, a missing ELF or a netd that exits before it parks leaves
@@ -76,14 +76,14 @@ import klog { KlogLine, klog, klog_dec, klog_line, klog_soon }
 import serial { StrView }
 import ritzlib.option
 import ritzlib.result { Result }
-import mm.shm { shm_create, shm_destroy, shm_page, shm_map }
+import mm.shm { shm_page }
 import mm.vmm { phys_to_virt }
-import cap.types { CapHandle, CAP_TYPE_CLOCK, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_PUBLISH }
+import cap.types { CapHandle, CAP_TYPE_CLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_PUBLISH, cap_handle_is_valid }
 import cap.table { CapTable, cap_kernel_grant, cap_table_get }
 import proc.table { Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, proc_state_of, proc_at, proc_current, proc_current_slot, proc_detach, PROC_BSP_CPU }
 import proc.sched { sched_is_running, sched_start, sched_yield, sched_block }
 import proc.table { proc_block }
-import proc.waitset { irq_object_register, irq_object_bind_domain, waitset_arm, waitset_disarm }
+import proc.waitset { waitset_arm, waitset_disarm }
 import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import driver_abi.link { NetAddr }
 import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_close }
@@ -96,27 +96,29 @@ import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_
 import syscall.runtime.net {
     ServicePage, net_service_page, net_service_boot, net_service_attach_page,
     net_service_pid,
-    net_addr_configured_by, net_addr_snapshot, pml4_of,
+    net_addr_configured_by, net_addr_snapshot,
     ExchangeMove, StageError, net_service_handed,
 }
-import syscall.runtime.driver {
-    HandOver, drv_device_bind, drv_device_fit, drv_device_unmask, drv_device_hand_over,
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import syscall.runtime.device_grants {
+    AssignError, BootPage, device_boot, device_boot_page, device_boot_write, device_handles,
+    device_move, device_moved_log,
 }
+import syscall.runtime.driver { devices, drv_device_record }
 import syscall.runtime.vf { VfDevice, vf_register }
 import syscall.runtime.process {
-    process_create_init, process_spawn_program, process_spawn_program_held, process_start_on,
-    process_mark_exit,
+    process_create_init, process_drop_held, process_mark_exit, process_spawn_program,
+    process_spawn_program_held, process_start_on,
 }
-import drivers.nic { NicGrant, NicIrq, NicReset, NIC_MSIX_ENTRIES, nic_msix_aim, nic_msi_aim }
+import drivers.nic { DeviceGrant, DeviceIrq, DeviceReset, NIC_MSIX_ENTRIES, nic_msix_aim, nic_msi_aim }
 import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import proc.place { place_reserve }
 import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
 import drivers.igb { IgbVfRecord, igb_ring1_probe, igb_vf }
-import drivers.virtio.window { VioWindow, vio_window_find, vio_window_bind_device }
 import syscall.stack { kstack_top }
 import boot_abi.handoff { HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_WIFI_SIM }
-import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO, NIC_KIND_WIFI_SIM, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
+import driver_abi.boot { netd_poll_us, DriverBoot, DRV_RING_BASE, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO, NIC_KIND_WIFI_SIM }
 import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
@@ -124,9 +126,6 @@ import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 const MSIX_CONFIG: u16 = 0
 const MSIX_RX: u16 = 1
 const MSIX_TX: u16 = 2
-
-# The NIC's IRQ object: above every id a boot test uses, one per requester.
-const NIC_IRQ_OBJECT_BASE: u64 = 1 << 40
 
 # Run body() on the kernel stack whose top is `top` (proc_switch.s).
 extern fn kstack_call(body: u64, top: u64)
@@ -148,19 +147,8 @@ enum Home
     Pinned
     Shared
 
-# The probe's grant, from net_ring1_prepare to net_ring1_spawn (which runs
-# on another stack, through kstack_call, so takes no arguments), and the
-# device's IRQ object; both again for each new owner (net_device_assign).
-var ring1_grant: NicGrant
-var ring1_probed: bool = false
-var ring1_obj: u64 = 0
 # The first netd's pid (step 2), 0 before or without one.
 var ring1_pid: u64 = 0
-# The device's owner: the netd holding its grants, 0 once that process
-# has exited and its DMA left the domain (net_device_owner_exited). Written
-# on the BSP; DeviceFreeze reads it on the owner's own CPU, so every access
-# is atomic.
-var ring1_owner: u64 = 0
 # netd's home (SMP_USER.md section 5): the last started AP,
 # which runs nothing else, or the BSP with no AP (-smp 1).
 var ring1_home: i32 = 0
@@ -180,6 +168,13 @@ pub fn nic_words(flags: u32) -> NicWords
         wifi_sim: (flags & HARLAND_BOOT_FLAG_WIFI_SIM) != 0,
     }
 
+# The ring NIC's row in the devices' table, None on a boot that handed no
+# NIC over.
+fn ring_nic() -> Option<i32>
+    match devices.pick(DeviceScope.All, DeviceScope.Class(DeviceClass.Net))
+        Ok(i) => Some(i)
+        Err(_) => None
+
 # Step 1, then the rest of the boot, `tail` (which starts with
 # net_ring1_spawn, and never returns). When the NIC went to the ring-1
 # driver, pid 1 exists and `tail` runs on pid 1's own kernel stack: the
@@ -191,24 +186,31 @@ pub fn net_ring1_boot(tail: fn(), words: NicWords)
     else
         tail()
 
-# Step 1. True when the NIC was handed to the ring-1 driver: pid 1 exists
-# (process_create_init).
+# Step 1. True when the NIC goes to the ring-1 driver: it is in the
+# devices' table and pid 1 exists (process_create_init).
 fn net_ring1_prepare(words: NicWords) -> bool
-    let probed: Option<NicGrant> = match virtio_net_ring1_probe()
+    let probed: Option<DeviceGrant> = match virtio_net_ring1_probe()
         Some(g) => Some(g)
         None =>
             match e1000e_ring1_probe(words.msi)
                 Some(e) => Some(e)
                 None => igb_ring1_probe()
     match probed
-        Some(g) =>
-            ring1_grant = g
-            if words.wifi_sim and g.kind == NIC_KIND_VIRTIO
-                ring1_grant.kind = NIC_KIND_WIFI_SIM
-            ring1_probed = true
+        Some(found) =>
+            let g: DeviceGrant = as_driven(found, words)
+            if not ring1_record(g)
+                return ring1_fail("the device's IRQ object was not made")
         None => return false
     process_create_init()
     proc_current() != 0 as *Proc
+
+# `g` as netd drives it: on a wifi-sim boot a virtio-net is the simulated
+# radio's wire.
+fn as_driven(g: DeviceGrant, words: NicWords) -> DeviceGrant
+    var driven: DeviceGrant = g
+    if words.wifi_sim and g.kind == NIC_KIND_VIRTIO
+        driven.kind = NIC_KIND_WIFI_SIM
+    driven
 
 # The pid of the first netd (step 2), 0 before or without one.
 pub fn net_ring1_pid() -> u64
@@ -216,18 +218,19 @@ pub fn net_ring1_pid() -> u64
 
 # The ring NIC's vector, None when no NIC was handed over (step 1).
 pub fn net_ring1_vector() -> Option<u8>
-    if not ring1_probed
-        return None
-    Some(ring1_grant.vector)
+    match ring_nic()
+        Some(i) => Some(devices.rows[i].hw.vector)
+        None => None
 
 # The ring NIC's kind as the boot log names it: "virtio-net", "e1000e",
 # "igb" or "wifi-sim".
 pub fn net_ring1_nic_name() -> StrView
-    if ring1_grant.kind == NIC_KIND_E1000E
+    let kind: u16 = net_ring1_kind()
+    if kind == NIC_KIND_E1000E
         return "e1000e"
-    if ring1_grant.kind == NIC_KIND_IGB
+    if kind == NIC_KIND_IGB
         return "igb"
-    if ring1_grant.kind == NIC_KIND_WIFI_SIM
+    if kind == NIC_KIND_WIFI_SIM
         return "wifi-sim"
     "virtio-net"
 
@@ -235,28 +238,17 @@ pub fn net_ring1_nic_name() -> StrView
 # `extern`: it may not import this module, which imports the process layer
 # that imports the fs layer). No NIC handed over reads as 0 or NONE.
 pub fn net_ring1_kind() -> u16
-    if not ring1_probed
-        return 0
-    ring1_grant.kind
+    match ring_nic()
+        Some(i) => devices.rows[i].hw.kind
+        None => 0
 
 pub fn net_ring1_vector_num() -> u8
-    if not ring1_probed
-        return 0
-    ring1_grant.vector
+    net_ring1_vector().unwrap_or(0)
 
 pub fn net_ring1_pci_sid() -> u32
-    if not ring1_probed
-        return 0
-    ring1_grant.sid
-
-fn packed(h: CapHandle) -> u64
-    let index: u32 = h.index
-    let generation: u32 = h.generation
-    (index as u64) | ((generation as u64) << 32)
-
-fn granted(h: CapHandle) -> bool
-    let index: u32 = h.index
-    index != 0xFFFFFFFF
+    match ring_nic()
+        Some(i) => devices.rows[i].sid
+        None => 0
 
 fn ring1_fail(why: StrView) -> bool
     klog("[net-ring1] ")
@@ -264,27 +256,16 @@ fn ring1_fail(why: StrView) -> bool
     klog(": the NIC has no owner on this boot\n")
     false
 
-# The device as an IRQ object: latched by the grant's vector, its runs
-# mapped in its private domain, recorded for driver_quiesce (its reset
-# and MSI-X table through the kernel's own mappings), and named by each of
-# its MMIO windows, so QueueGrant lends its doorbells under its IRQ only.
-# An igb's VFs become devices of their own beside it (ring1_vf_objects).
-fn ring1_device_object(g: NicGrant) -> Option<u64>
-    let obj: u64 = NIC_IRQ_OBJECT_BASE | g.sid as u64
-    if not irq_object_register(obj, g.vector)
-        return None
-    if not irq_object_bind_domain(obj, g.dom)
-        return None
-    if not drv_device_bind(obj, g.reset, g.irq)
-        return None
-    var i: u32 = 0
-    while i < g.window_count and i < DRIVER_BOOT_WINDOWS
-        if not vio_window_bind_device(g.window_ids[i], obj)
-            return None
-        i = i + 1
+# Record the NIC in the devices' table (drv_device_record), and an igb's VFs
+# beside it as devices of their own (ring1_vf_objects). False when it was
+# not recorded.
+fn ring1_record(g: DeviceGrant) -> bool
+    let obj: u64 = match drv_device_record(Some(DeviceClass.Net), g)
+        Some(id) => id
+        None => return false
     if g.kind == NIC_KIND_IGB
         ring1_vf_objects(obj, g.vf_count)
-    Some(obj)
+    true
 
 # Each of the `count` VFs the igb probe brought up as a device of its own
 # under the PF's object `pf`, for VfGrant. A VF whose object is not made
@@ -301,95 +282,67 @@ fn ring1_vf_objects(pf: u64, count: u16)
             klog(": no device object; it is not granted on this boot\n")
             return
 
-# VF `n` of the PF `pf` as the PF is made: an IRQ object latched by its own
-# vector, its runs mapped in its own domain, recorded for driver_quiesce
-# (its own reset, its MSI-X entries through the kernel's mapping), naming
-# its register window, and registered for VfGrant. Nobody owns it until a
-# grant.
+# VF `n` of the PF `pf` recorded as the PF is, with its own reset, its
+# MSI-X entries through the kernel's mapping and its register window, and
+# registered for VfGrant. It has no class: DeviceAssign never gives it.
 fn ring1_vf_object(pf: u64, n: u16, vf: IgbVfRecord) -> bool
-    let obj: u64 = NIC_IRQ_OBJECT_BASE | vf.sid as u64
-    if not irq_object_register(obj, vf.vector) or not irq_object_bind_domain(obj, vf.dom)
-        return false
-    let irq: NicIrq = NicIrq.Msix(vf.msix_table, NIC_MSIX_ENTRIES as u32)
-    if not drv_device_bind(obj, NicReset.IgbVf(vf.regs), irq)
-        return false
-    if not vio_window_bind_device(vf.window, obj)
-        return false
+    let irq: DeviceIrq = DeviceIrq.Msix(vf.msix_table, NIC_MSIX_ENTRIES as u32)
+    var g: DeviceGrant = DeviceGrant.bare(vf.sid, DeviceReset.IgbVf(vf.regs), irq)
+    g.dom = vf.dom
+    g.vector = vf.vector
+    g.window_ids[0] = vf.window
+    g.window_count = 1
+    let obj: u64 = match drv_device_record(None, g)
+        Some(id) => id
+        None => return false
     let device = VfDevice {
         pf: pf, index: n as u32, object_id: obj, regs: vf.window, regs_len: vf.regs_len,
         dom: vf.dom, vector: vf.vector,
     }
     vf_register(device)
 
-# The device grants to netd `pid`, a child that has not run, and its boot
-# record (step 2, and each DeviceAssign): a link page with the publish right,
-# mapped first so it sits at DRV_RING_BASE, where netd finds DriverBoot;
-# with `with_seat` (step 2 only, as pid 1) the frame object, mapped into
-# netd and pid 1 (the seat); the IRQ; one MMIO handle per window. The
-# record is written on the link page through the physmap before netd runs;
-# netd copies it once and checks it, and the kernel trusts none of it. A
-# later owner's record names no frame object. A netd the kernel did not start
-# on its home (Home.Shared) is told not to poll: its CPU runs others too.
-fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool, home: Home) -> bool
-    let pml4: u64 = pml4_of(pid as u32)
-    if pml4 == 0
-        return ring1_fail("netd has no page table")
+# The NIC in row `i` granted to netd `pid`, a child that has not run or the
+# caller of DeviceAssign, and its boot record (step 2, and each
+# DeviceAssign): a link page with the publish right, mapped first so it sits
+# at DRV_RING_BASE, where netd finds DriverBoot; with `with_seat` (step 2
+# only, as pid 1) the frame object, mapped into netd and pid 1 (the seat);
+# the IRQ; one MMIO handle per window. The record is written on the link
+# page through the physmap before netd reads it; netd copies it once and
+# checks it, and the kernel trusts none of it. A later owner's record names
+# no frame object. A netd the kernel did not start on its home (Home.Shared)
+# is told not to poll: its CPU runs others too.
+fn ring1_grant_to(i: i32, pid: u64, with_seat: bool, home: Home) -> bool
+    let g: @DeviceGrant = @devices.rows[i].hw
     # The link page: only netd maps it; NetPublish samples it.
-    let link_obj: u64 = match shm_create(1)
-        Some(id) => id
-        None => return ring1_fail("no link page")
-    let link: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_SHM, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_PUBLISH, link_obj)
-    if not granted(link)
-        shm_destroy(link_obj)
-        return ring1_fail("the link page was not granted")
-    if shm_map(pid as u32, pml4, link_obj, true) != DRV_RING_BASE as i64
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_PUBLISH
+    let link: BootPage = match device_boot_page(pid, rights)
+        Ok(p) => p
+        Err(why) => return ring1_fail(why)
+    if link.va != DRV_RING_BASE
         # netd's exit (the caller marks it) drops the handle and the object.
         return ring1_fail("the link page is not netd's first mapping")
-    net_link_register(link_obj)
-    var frame: u64 = 0
+    net_link_register(link.object_id)
+    var boot: DriverBoot = device_boot(g, @link)
     if with_seat
-        frame = match ring_seat_open(pid)
+        boot.frame = match ring_seat_open(pid)
             SeatOpen.Opened(h) => h
             _ => return ring1_fail("the frame object was not made")
-    let irq: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_IRQ, CAP_RIGHT_READ, obj)
-    if not granted(irq)
-        return ring1_fail("the IRQ capability was not granted")
+    match device_handles(pid, devices.rows[i].object_id, g, @&boot)
+        Ok(_) => pass
+        Err(why) => return ring1_fail(why)
     # netd is the wall-clock service: once DHCP names NTP servers it steps
     # CLOCK_REALTIME through clock_settime.
     let clock: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_CLOCK, CAP_RIGHT_WRITE, 0)
-    if not granted(clock)
+    if not cap_handle_is_valid(clock)
         return ring1_fail("the wall-clock capability was not granted")
-    var boot: DriverBoot
-    boot.magic = DRIVER_BOOT_MAGIC
-    boot.window_count = 0
-    boot.irq = packed(irq)
-    boot.frame = frame
-    boot.link = packed(link)
     boot.msix_config = MSIX_CONFIG
     boot.msix_rx = MSIX_RX
     boot.msix_tx = MSIX_TX
-    boot.nic = g.kind
     boot.cpu = ring1_home as u32
     boot.poll_us = match home
         Home.Pinned => netd_poll_us(ring1_home as u32, ring1_spin)
         Home.Shared => 0
-    boot.pci_device = g.pci_device
-    boot.vf_count = g.vf_count
-    boot.irq_mode = match g.irq
-        NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX
-        NicIrq.Msi(_) => DRIVER_IRQ_MSI
-    var i: u32 = 0
-    while i < g.window_count and i < DRIVER_BOOT_WINDOWS
-        let w: VioWindow = match vio_window_find(g.window_ids[i])
-            Some(x) => x
-            None => return ring1_fail("a recorded window is gone")
-        let h: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_MMIO, CAP_RIGHT_READ | CAP_RIGHT_WRITE, w.id)
-        if not granted(h)
-            return ring1_fail("an MMIO window was not granted")
-        boot.windows[i] = DriverWindow { handle: packed(h), offset: w.offset as u32, length: w.length as u32, notify_multiplier: w.notify_multiplier, cfg_type: g.window_types[i], _pad: [0, 0, 0] }
-        boot.window_count = i + 1
-        i = i + 1
-    *driver_boot_at(phys_to_virt(shm_page(link_obj, 0))) = boot
+    device_boot_write(i, @link, @boot)
     true
 
 # `pid` is parked on its own wait set (DrvIrqWait).
@@ -409,10 +362,13 @@ fn ring1_parked(pid: u64) -> bool
 # boot whose netd never ran (no /bin/netd in its initramfs, say: a q35
 # boot test's default e1000e) would otherwise run init with no tick.
 pub fn net_ring1_spawn(spin: bool)
-    if not ring1_probed or ring1_pid != 0 or sched_is_running()
+    if ring1_pid != 0 or sched_is_running()
         return
+    let nic: i32 = match ring_nic()
+        Some(i) => i
+        None => return
     ring1_spin = spin
-    let netd: Option<u64> = ring1_spawn_netd()
+    let netd: Option<u64> = ring1_spawn_netd(nic)
     # Step 4: the tick from now on; run_init does not start it again.
     sched_start(proc_current_slot())
     let spawned: u64 = match netd
@@ -427,16 +383,9 @@ pub fn net_ring1_spawn(spin: bool)
         klog_dec(spawned as i64)
         klog(" missed its first park: the seat handoff waits for its link\n")
 
-# Steps 2 and 3: the device object, netd's spawn and grants, and netd's run
-# to its first park. Its pid, or None when there is no netd (logged).
-fn ring1_spawn_netd() -> Option<u64>
-    let g: NicGrant = ring1_grant
-    let obj: u64 = match ring1_device_object(g)
-        Some(id) => id
-        None =>
-            ring1_fail("the device's IRQ object was not made")
-            return None
-    ring1_obj = obj
+# Steps 2 and 3 for the NIC in row `i`: netd's spawn and grants, and netd's
+# run to its first park. Its pid, or None when there is no netd (logged).
+fn ring1_spawn_netd(i: i32) -> Option<u64>
     # Its home (SMP_USER.md section 5): the last started AP, else the BSP.
     let home: i32 = place_pinned(-1)
     ring1_home = home
@@ -453,14 +402,15 @@ fn ring1_spawn_netd() -> Option<u64>
             return None
     # Nobody waits for netd: its exit leaves no zombie.
     proc_detach(pid)
-    if not ring1_grant_to(pid, obj, g, true, Home.Pinned)
+    devices.own(i, pid)
+    if not ring1_grant_to(i, pid, true, Home.Pinned)
         # It exits on its way to user mode (reap_if_marked); the seat and
         # every grant go with it. A held child runs only once started.
         process_mark_exit(pid)
         process_start_on(pid, home)
         sched_yield()
         return None
-    ring1_aim(g, home)
+    ring1_aim(devices.rows[i].hw, home)
     klog("[net-ring1] /bin/netd pid ")
     klog_dec(pid as i64)
     klog(" on cpu ")
@@ -470,9 +420,10 @@ fn ring1_spawn_netd() -> Option<u64>
         Result.Ok(_) => pass
         Result.Err(_) =>
             ring1_fail("netd was not started")
+            devices.owner_exited(pid)
+            let _ = process_drop_held(pid)
             return None
     ring1_pid = pid
-    atomic_store(@ring1_owner, pid)
     # Step 3: netd runs until its first park: uninterrupted on the BSP, on
     # its AP beside pid 1, whose yields serve its forwarded syscalls.
     let deadline: u64 = deadline_after_us(NETD_FIRST_PARK_US)
@@ -485,18 +436,18 @@ fn ring1_spawn_netd() -> Option<u64>
 # aimed at ..." for an e1000e on its one MSI message (through its
 # IRTE). One no MSI can aim there goes back on the BSP, logged: the BSP's
 # IRQ then wakes netd through a cross-CPU kick, slower but whole.
-fn ring1_aim(g: NicGrant, home: i32)
+fn ring1_aim(g: DeviceGrant, home: i32)
     if home == PROC_BSP_CPU
         return
     let apic: u32 = match cpu_map_apic_id(home)
         Some(a) => a
         None => return
     let what: StrView = match g.irq
-        NicIrq.Msix(_, _) => "entries 0-2"
-        NicIrq.Msi(_) => "MSI"
+        DeviceIrq.Msix(_, _) => "entries 0-2"
+        DeviceIrq.Msi(_) => "MSI"
     let aimed: bool = match g.irq
-        NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)
-        NicIrq.Msi(m) => nic_msi_aim(m, apic)
+        DeviceIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)
+        DeviceIrq.Msi(m) => nic_msi_aim(m, apic)
     if aimed
         klog("[msix] NIC ")
         klog(what)
@@ -514,8 +465,8 @@ fn ring1_aim(g: NicGrant, home: i32)
     match cpu_map_apic_id(PROC_BSP_CPU)
         Some(bsp) =>
             let back: bool = match g.irq
-                NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, bsp)
-                NicIrq.Msi(m) => nic_msi_aim(m, bsp)
+                DeviceIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, bsp)
+                DeviceIrq.Msi(m) => nic_msi_aim(m, bsp)
             if not back
                 klog("[msix] NIC interrupt not back on the BSP either: netd's interrupt is lost\n")
         None => pass
@@ -652,81 +603,57 @@ pub fn net_seat_handoff()
 # ============================================================================
 # DeviceAssign: a DEVICE holder takes the NIC (docs/SUPERVISOR.md 4.3)
 # ============================================================================
-
-# Why DeviceAssign gave the caller nothing.
-pub enum AssignError
-    NoDevice                         # no ring NIC on this boot
-    Leaving                          # the previous owner is told to exit and has not yet
-    Unfit                            # a quiesce did not confirm the reset, or quarantined DMA
-    Grants                           # the device grants or the link page were not made
-    Page                             # the address page was not made
-    Exchanges                        # the caller's table has no room for the owner's exchanges
-    Mounts                           # nor for its /sys prefixes
-
-# The process `pid` takes the NIC: the caller of DeviceAssign, holding a
-# DEVICE capability with ASSIGN, before it has mapped any shared object.
-# Two paths:
 #
-#   - A frozen owner (DeviceFreeze) hands the device over whole: its DMA
-#     runs move to the caller at the same addresses, the domain and the
-#     device untouched, no reset (net_device_hand_over), and with them the
-#     server end of every app exchange it serves (ExchangeMove.stage, then
-#     commit), listed in the caller's address page, and its /sys prefixes
-#     (MountMove). When the caller's table has no room for them, nothing
-#     moves: Exchanges or Mounts, the owner still owns the device, frozen.
-#     If the DMA runs can't all move, the exchanges and prefixes stay and
-#     the owner is told to exit, as below.
-#   - Otherwise a new owner: a live owner is told to exit (Leaving: call
-#     again), and once it is gone the device goes over only if every
-#     quiesce confirmed its reset and quarantined nothing. The caller's
-#     bring-up resets the device, as every bring-up does.
-#
-# Either way the caller gets the IRQ, MMIO windows
-# and a link page at DRV_RING_BASE, and an address page as ATTACH, and is
-# the registered service. A FrozenOnly caller (a live swap's successor)
-# takes the device only from a frozen owner: anything else is Leaving,
-# with no owner told to exit.
-pub fn net_device_assign(pid: u64, mode: AssignMode) -> Result<(), AssignError>
-    if not ring1_probed
-        return Err(AssignError.NoDevice)
-    let current: u64 = atomic_load(@ring1_owner)
-    if current == pid
-        return Ok(())
-    let frozen: bool = current != 0 and atomic_load(@ring1_frozen) == current
-    match mode
-        FrozenOnly =>
-            if not frozen
-                return Err(AssignError.Leaving)
-        Any => pass
-    if frozen
-        let owner: u64 = current
-        let moving: ExchangeMove = match ExchangeMove.stage(owner as u32, pid as u32)
-            Ok(m) => m
-            Err(e) =>
-                exchanges_refused(owner, pid, e)
-                return Err(AssignError.Exchanges)
-        let prefixes: MountMove = match MountMove.stage(owner as u32, pid as u32)
-            Ok(m) => m
-            Err(_) =>
-                moving.unstage()
-                mounts_refused(owner, pid)
-                return Err(AssignError.Mounts)
-        match net_device_hand_over(owner, pid)
-            Some(runs) =>
-                let handed: HandedExchanges = moving.commit()
-                prefixes.commit()
-                return ring1_take(pid, Taken.HandedOver(runs), @handed)
-            None =>
-                moving.unstage()
-                prefixes.unstage()
-    if current != 0
-        net_device_evict(current, pid)
-        return Err(AssignError.Leaving)
-    if not drv_device_fit(ring1_obj)
-        return Err(AssignError.Unfit)
-    drv_device_unmask(ring1_obj)
+# syscall/runtime/device.ritz decides that a caller may have the NIC. This
+# is what a NIC's owner needs beyond the device: its boot page is the link
+# page at DRV_RING_BASE, it gets an address page as ATTACH, and it is the
+# registered service.
+
+# Give the NIC in row `i`, which nobody owns, to `pid`. The caller's
+# bring-up resets the device, as every bring-up does.
+pub fn net_device_take(i: i32, pid: u64) -> Result<(), AssignError>
     let none: HandedExchanges = HandedExchanges.empty()
-    ring1_take(pid, Taken.Fresh, @none)
+    ring1_take(i, pid, @none)
+
+# Move the NIC in row `i` whole from its frozen `owner` to `pid`: its DMA
+# runs (device_move), and with them the server end of every app exchange the
+# owner serves (ExchangeMove.stage, then commit), listed in the caller's
+# address page, and its /sys prefixes (MountMove). When the caller's table
+# has no room for them, nothing moves: Exchanges or Mounts, the owner still
+# owns the device, frozen. False when the DMA runs can't all move: the
+# exchanges and prefixes stay too.
+pub fn net_device_hand_over(i: i32, owner: u64, pid: u64) -> Result<bool, AssignError>
+    let moving: ExchangeMove = match ExchangeMove.stage(owner as u32, pid as u32)
+        Ok(m) => m
+        Err(e) =>
+            exchanges_refused(owner, pid, e)
+            return Err(AssignError.Exchanges)
+    let prefixes: MountMove = match MountMove.stage(owner as u32, pid as u32)
+        Ok(m) => m
+        Err(_) =>
+            moving.unstage()
+            mounts_refused(owner, pid)
+            return Err(AssignError.Mounts)
+    let runs: u32 = match device_move(i, owner, pid)
+        Some(n) => n
+        None =>
+            moving.unstage()
+            prefixes.unstage()
+            return Ok(false)
+    let handed: HandedExchanges = moving.commit()
+    prefixes.commit()
+    ring1_take(i, pid, @handed)?
+    device_moved_log(i, owner, pid, runs)
+    var line: KlogLine = klog_line()
+    line.text("[device] nic: ")
+    line.dec(handed.count as i64)
+    line.text(" exchanges handed over from pid ")
+    line.dec(owner as i64)
+    line.text(" to pid ")
+    line.dec(pid as i64)
+    line.text("\n")
+    klog_soon(line.view())
+    Ok(true)
 
 # Logs "[device] nic: not handed over to pid P: no room for N exchanges of
 # pid A; nothing moved".
@@ -750,127 +677,19 @@ fn mounts_refused(owner: u64, taker: u64)
     klog_dec(owner as i64)
     klog("; nothing moved\n")
 
-# How the device came to its new owner.
-enum Taken
-    Fresh                            # from no owner, its reset checked
-    HandedOver(u32)                  # from a frozen owner, whole: how many DMA runs moved
-
-# Give `pid` the device's grants and an address page listing the exchanges
-# `handed`, register it as the service and record it as the owner. Logs
-# "[device] nic -> pid P: a new owner, its reset checked", or "[device] nic
-# -> pid P: handed over whole from frozen pid A, N DMA runs, no reset" and
-# "[device] nic: M exchanges handed over from pid A to pid P".
-fn ring1_take(pid: u64, how: Taken, handed: @HandedExchanges) -> Result<(), AssignError>
-    let from: u64 = atomic_load(@ring1_owner)
+# Give `pid` the grants of the NIC in row `i` and an address page listing
+# the exchanges `handed`, and register it as the service.
+fn ring1_take(i: i32, pid: u64, handed: @HandedExchanges) -> Result<(), AssignError>
     # The owner from here on, grants or not: a handover already moved the
     # DMA runs and the IRQ to it, and its exit is what frees the device.
-    atomic_store(@ring1_owner, pid)
-    atomic_store(@ring1_frozen, 0)
-    if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Shared)
+    devices.own(i, pid)
+    if not ring1_grant_to(i, pid, false, Home.Shared)
         return Err(AssignError.Grants)
     match netd_service_page(pid, handed)
         Some(_) => pass
         None => return Err(AssignError.Page)
     net_service_register(pid as u32)
-    match how
-        Taken.Fresh =>
-            klog("[device] nic -> pid ")
-            klog_dec(pid as i64)
-            klog(": a new owner, its reset checked\n")
-        # A live swap's blackout is running: these go out without waiting
-        # on COM1.
-        Taken.HandedOver(moved) =>
-            var whole: KlogLine = klog_line()
-            whole.text("[device] nic -> pid ")
-            whole.dec(pid as i64)
-            whole.text(": handed over whole from frozen pid ")
-            whole.dec(from as i64)
-            whole.text(", ")
-            whole.dec(moved as i64)
-            whole.text(" DMA runs, no reset\n")
-            klog_soon(whole.view())
-            var moved_line: KlogLine = klog_line()
-            moved_line.text("[device] nic: ")
-            moved_line.dec(handed.count as i64)
-            moved_line.text(" exchanges handed over from pid ")
-            moved_line.dec(from as i64)
-            moved_line.text(" to pid ")
-            moved_line.dec(pid as i64)
-            moved_line.text("\n")
-            klog_soon(moved_line.view())
     Ok(())
-
-# Whom DeviceAssign may take the device from.
-pub enum AssignMode: u64
-    Any = 0                          # any owner: a live one is told to exit
-    FrozenOnly = 1                   # only a frozen owner, whole; never one told to exit
-
-# The owner that said it is frozen (DeviceFreeze), 0 for none: it stopped
-# touching the device, so the device may move from it whole. DeviceFreeze
-# stores it on the owner's CPU; every access is atomic.
-var ring1_frozen: u64 = 0
-
-# Why DeviceFreeze changed nothing.
-pub enum FreezeError
-    NoDevice                         # no ring NIC on this boot
-    NotOwner                         # the caller does not own it
-
-# The owner `pid` has stopped touching the NIC (DeviceFreeze): the next
-# DeviceAssign takes it whole, without a reset.
-pub fn net_device_freeze(pid: u64) -> Result<(), FreezeError>
-    if not ring1_probed
-        return Err(FreezeError.NoDevice)
-    if atomic_load(@ring1_owner) != pid
-        return Err(FreezeError.NotOwner)
-    atomic_store(@ring1_frozen, pid)
-    # The live swap's blackout starts here: logged without waiting on COM1.
-    var line: KlogLine = klog_line()
-    line.text("[device] nic: owner pid ")
-    line.dec(pid as i64)
-    line.text(" frozen\n")
-    klog_soon(line.view())
-    Ok(())
-
-# Move the NIC from frozen `owner` to `taker` (the running process) whole:
-# drv_device_hand_over. The number of DMA runs moved, or None with nothing
-# moved, logged.
-fn net_device_hand_over(owner: u64, taker: u64) -> Option<u32>
-    let taker_pml4: u64 = pml4_of(taker as u32)
-    let why: StrView = match drv_device_hand_over(owner as u32, taker as u32, taker_pml4, ring1_obj)
-        HandOver.Moved(n) => return Some(n)
-        HandOver.NotOwner => "it does not own the IRQ"
-        HandOver.NotFresh => "the taker has DMA of its own"
-        HandOver.NoRoom => "a DMA run would not map"
-    klog("[device] nic: not handed over from frozen pid ")
-    klog_dec(owner as i64)
-    klog(": ")
-    klog(why)
-    klog("; it is told to exit and the device reset\n")
-    None
-
-# The pid an owner was last told to exit for, so the line is logged once.
-var ring1_evicted: u64 = 0
-
-# Tell `owner` to exit so `taker` can have the device. Logs "[device] nic:
-# owner pid P told to exit for pid Q" the first time.
-fn net_device_evict(owner: u64, taker: u64)
-    if ring1_evicted == owner
-        return
-    ring1_evicted = owner
-    klog("[device] nic: owner pid ")
-    klog_dec(owner as i64)
-    klog(" told to exit for pid ")
-    klog_dec(taker as i64)
-    klog("\n")
-    # One already on its way out is not an error: the next call sees it gone.
-    let _ = process_mark_exit(owner)
-
-# Process `pid` has exited, its DMA out of the domain (sys_exit_impl): if
-# it owned the NIC, the device has no owner until the next is given it.
-pub fn net_device_owner_exited(pid: u64)
-    if pid != 0 and pid == atomic_load(@ring1_owner)
-        atomic_store(@ring1_owner, 0)
-        atomic_store(@ring1_frozen, 0)
 
 # ============================================================================
 # The netd latency window (the \harland\net-responder option)
