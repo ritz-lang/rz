@@ -93,6 +93,7 @@ FAKE_QEMU = textwrap.dedent("""\
                 "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\\n"
                 "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\\n"
                 "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 0\\n"
+                "[smp-user] display OK: cpu 3 FbEpoch, FbPresent, InputPoll and InputRead forwarded 0\\n"
                 "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close forwarded 0\\n"
                 "[smp-user] pool fs OK: cpu 3 lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5, close forwarded 0\\n"
                 "[smp-user] home lock OK: an open file's copy wiped\\n"

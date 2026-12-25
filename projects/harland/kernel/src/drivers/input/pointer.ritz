@@ -4,11 +4,13 @@
 # posted whole or not at all, so a reader never sees motion without the
 # sync that closes it.
 #
-# Ownership: the BSP, with interrupts off: the xHCI interrupt posts, and a
-# syscall reads with interrupts off, as the console key queue is.
+# The xHCI interrupt posts on the BSP and the display session reads on its
+# own CPU: each change and pop is under the input lock (drivers/input/lock).
 
 import ritzlib.option
+import sync.spin { SpinGuard }
 import drivers.input.console { ConsoleEvent }
+import drivers.input.lock { input_lock, input_unlock }
 
 pub const POINTER_RING: i64 = 256
 
@@ -27,29 +29,35 @@ pub fn pointer_queue_init()
 # Queue `packet`'s records, in order. False, with nothing queued, when they
 # do not all fit.
 pub fn pointer_post(packet: [ConsoleEvent]) -> bool
-    if packet.len > POINTER_RING - g_pointer.count
-        return false
-    for r in packet
-        g_pointer.records[g_pointer.head] = r
-        g_pointer.head = (g_pointer.head + 1) % POINTER_RING
-        g_pointer.count += 1
-    true
+    let g: SpinGuard = input_lock()
+    let fits: bool = packet.len <= POINTER_RING - g_pointer.count
+    if fits
+        for r in packet
+            g_pointer.records[g_pointer.head] = r
+            g_pointer.head = (g_pointer.head + 1) % POINTER_RING
+            g_pointer.count += 1
+    input_unlock(g)
+    fits
 
 # The oldest queued record; None when the queue is empty.
 pub fn pointer_read() -> Option<ConsoleEvent>
-    if g_pointer.count == 0
-        return None
-    let r: ConsoleEvent = g_pointer.records[g_pointer.tail]
-    g_pointer.tail = (g_pointer.tail + 1) % POINTER_RING
-    g_pointer.count -= 1
-    Some(r)
+    let g: SpinGuard = input_lock()
+    var r: Option<ConsoleEvent> = None
+    if g_pointer.count > 0
+        r = Some(g_pointer.records[g_pointer.tail])
+        g_pointer.tail = (g_pointer.tail + 1) % POINTER_RING
+        g_pointer.count -= 1
+    input_unlock(g)
+    r
 
-# How many records wait to be read.
+# How many records wait to be read: one word, read without the lock.
 pub fn pointer_count() -> i64
-    g_pointer.count
+    atomic_load(@g_pointer.count)
 
 # Drop every queued record: no session owns the input (tty/console.ritz).
 pub fn pointer_discard()
+    let g: SpinGuard = input_lock()
     g_pointer.head = 0
     g_pointer.tail = 0
     g_pointer.count = 0
+    input_unlock(g)

@@ -76,6 +76,9 @@ import virtio_abi.virtq {
     Virtqueue, vq_free_desc, vq_get_desc, vq_get_used,
 }
 import drivers.virtio.gpu_chain { CtrlWindow }
+import drivers.virtio.gpu_change {
+    virtio_gpu_change_waiting, virtio_gpu_change_raise, virtio_gpu_change_taken,
+}
 import virtio_abi.features { VIRTIO_F_VERSION_1 }
 import virtio_abi.gpu {
     VIRTIO_GPU_WANTED_FEATURES, VIRTIO_GPU_F_VIRGL, VIRTIO_GPU_F_EDID, VIRTIO_GPU_F_RESOURCE_BLOB,
@@ -193,9 +196,6 @@ var g_gpu_lock: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: false, _pad: [0, 0, 0, 0, 0, 0, 0]
 }
 
-# 1 from the tick that took a display event until a follow takes it.
-var g_change_waiting: u32 = 0
-
 # kernel_main's virtio-gpu step, after PCI enumeration: bring the device up
 # and make its scanout the display. No device is a normal boot.
 pub fn virtio_gpu_boot()
@@ -259,17 +259,14 @@ pub fn virtio_gpu_tick()
                 send_pair()
     spin_unlock(@g_gpu_lock, guard)
 
-# True when the device raised a display change no follow has taken yet:
-# the display owner's input read has work.
-pub fn virtio_gpu_change_waiting() -> bool
-    atomic_load(@g_change_waiting) != 0
-
 # The display owner's input read: when the device raised a display change,
 # put a frame of scanout 0's new mode on it and tell the display. Runs in
-# the reading process. When the tick holds the device, or a command is
-# still out with it, the change waits for the next read.
+# the reading process, on the BSP, which owns the frames' memory: a read on
+# another CPU forwards while a change waits (syscall/callsite.ritz). When
+# the tick holds the device, or a command is still out with it, the change
+# waits for the next read.
 pub fn virtio_gpu_follow()
-    if not g_gpu.ready or not virtio_gpu_change_waiting()
+    if not g_gpu.ready or not lapic_is_bsp() or not virtio_gpu_change_waiting()
         return
     let guard: SpinGuard = match spin_trylock(@g_gpu_lock)
         Some(g) => g
@@ -277,7 +274,7 @@ pub fn virtio_gpu_follow()
     if not finish_pair()
         spin_unlock(@g_gpu_lock, guard)
         return
-    atomic_store(@g_change_waiting, 0)
+    virtio_gpu_change_taken()
     match rescan()
         Ok(_) => pass
         Err(e) =>
@@ -401,7 +398,7 @@ fn take_events() -> GpuEvents
 # A display change waits for the display owner's next input read.
 fn note_events(events: GpuEvents)
     if events.display()
-        atomic_store(@g_change_waiting, 1)
+        virtio_gpu_change_raise()
 
 # Whether presents flip pages, for a boot gate to see.
 fn log_flip()

@@ -501,7 +501,7 @@ def test_input_events_are_attached_with_the_console():
     The console is attached from boot, so an event before init reads it is
     kept."""
     drain = _body(_code(VIRTIO_INPUT), "virtio_input_discard")
-    assert "virtio_input_poll()" in drain and "ring_init()" in drain, \
+    assert "poll_devices()" in drain and "ring_init()" in drain, \
         "the drain takes what the device holds, then empties the ring"
     rt = _code(INPUT_RT)
     for name in ("sys_input_read_impl", "sys_input_poll_impl"):

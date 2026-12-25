@@ -421,7 +421,7 @@ SYS_LOCAL_ALLOWLIST = {
     "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
     "SmpUserLocal", "GetRandom", "NetPublishAsync", "VcpuRun", "VmTimer", "VcpuStart",
-    "VcpuWait", "ClockGettime", "DeviceFreeze", "Poll",
+    "VcpuWait", "ClockGettime", "DeviceFreeze", "Poll", "FbEpoch", "FbPresent",
 }
 
 

@@ -710,6 +710,7 @@ REAL = ["drivers/virtio/blk.ritz", "drivers/blk_stats.ritz",
         "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",
+        "drivers/input/lock.ritz", "sync/spin.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
         "syscall/errno.ritz"]
 # The virtqueue, feature negotiation and shared memory regions the drivers

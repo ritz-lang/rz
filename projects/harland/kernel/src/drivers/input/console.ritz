@@ -4,7 +4,12 @@
 # keyboard) is up, this queue is a device: its events are the keys in the
 # order they were struck, chords included, and an empty read is Empty. With
 # none it is NoDevice, so a session keeps reading terminal bytes. Nothing is
-# queued before the first read arms the queue.
+# queued before the first read arms the queue. The IRQ posts on the BSP and
+# the display session reads on its own CPU, under the input lock
+# (drivers/input/lock).
+
+import sync.spin { SpinGuard }
+import drivers.input.lock { input_lock, input_unlock }
 
 const EV_KEY: u16 = 1
 const RING: i64 = 256
@@ -49,9 +54,11 @@ pub fn console_keys_init()
 # Drop queued edges. The armed flag stays: a session that has already looked
 # still receives the next modifier. This does not clear a virtio block.
 pub fn console_keys_discard()
+    let g: SpinGuard = input_lock()
     g_queue.head = 0
     g_queue.tail = 0
     g_queue.count = 0
+    input_unlock(g)
 
 # A virtio keyboard delivers the same keys itself. While blocked, a console
 # edge is not posted beside it.
@@ -67,30 +74,35 @@ pub fn console_keyboard_up()
 # virtio keyboard is already delivering the same keys. `down` is the press.
 # A code of 0 names no key and is not posted.
 pub fn input_post_key(code: u16, down: bool)
-    if code == 0 or not g_armed or g_blocked
-        return
-    if g_queue.count >= RING
+    if code == 0
         return
     let value: i32 = if down then PRESS else RELEASE
     let event: ConsoleEvent = ConsoleEvent { event_type: EV_KEY, code: code, value: value }
-    g_queue.events[g_queue.head] = event
-    g_queue.head = (g_queue.head + 1) % RING
-    g_queue.count += 1
+    let g: SpinGuard = input_lock()
+    if g_armed and not g_blocked and g_queue.count < RING
+        g_queue.events[g_queue.head] = event
+        g_queue.head = (g_queue.head + 1) % RING
+        g_queue.count += 1
+    input_unlock(g)
 
-# Whether an edge is queued for the next read.
+# Whether an edge is queued for the next read: one word, read without the
+# lock.
 pub fn console_keys_pending() -> bool
-    g_queue.count > 0
+    atomic_load(@g_queue.count) > 0
 
 # The next console edge. An empty read, the first one included, arms the
 # queue; it is Empty when the queue is the keyboard's whole key stream and
 # NoDevice when it is not, so the caller keeps its byte path.
 pub fn console_key_read() -> ConsolePoll
+    let g: SpinGuard = input_lock()
+    var polled: ConsolePoll = ConsolePoll.NoDevice
     if g_queue.count > 0
-        let event: ConsoleEvent = g_queue.events[g_queue.tail]
+        polled = ConsolePoll.Event(g_queue.events[g_queue.tail])
         g_queue.tail = (g_queue.tail + 1) % RING
         g_queue.count -= 1
-        return ConsolePoll.Event(event)
-    g_armed = true
-    if g_keyboard_up
-        return ConsolePoll.Empty
-    ConsolePoll.NoDevice
+    else
+        g_armed = true
+        if g_keyboard_up
+            polled = ConsolePoll.Empty
+    input_unlock(g)
+    polled

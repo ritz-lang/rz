@@ -1191,7 +1191,9 @@ tlb_owner_unmap() {
 # under 10%: "[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%".
 # ClockGettime on cpu K forwards nothing, CLOCK_MONOTONIC or
 # CLOCK_REALTIME: "[smp-user] clock OK: cpu K monotonic forwarded 0,
-# realtime forwarded 0". An AP's four cache-hit Lstats and four
+# realtime forwarded 0". Nor do the display session's pointer-path calls:
+# "[smp-user] display OK: cpu K FbEpoch, FbPresent, InputPoll and InputRead
+# forwarded 0". An AP's four cache-hit Lstats and four
 # Reads of an open file and its Close forward nothing, and the close's
 # hold is released by the next forwarded call: "[smp-user] fs OK: cpu K
 # lstat forwarded 0, read forwarded 0, close forwarded 0". Of a file in the
@@ -1255,6 +1257,12 @@ smp_user() {
     if [ "$clock" != "[smp-user] clock OK: cpu $last monotonic forwarded 0, realtime forwarded 0" ]; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no clock verdict for cpu $last (got: ${clock:-none})"
+        return 1
+    fi
+    display="$(grep -aoE '\[smp-user\] display OK: cpu [0-9]+ FbEpoch, FbPresent, InputPoll and InputRead forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    if [ "$display" != "[smp-user] display OK: cpu $last FbEpoch, FbPresent, InputPoll and InputRead forwarded 0" ]; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no display-call verdict for cpu $last (got: ${display:-none})"
         return 1
     fi
     fs="$(grep -aoE '\[smp-user\] fs OK: cpu [0-9]+ lstat forwarded 0, read forwarded 0, close forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"

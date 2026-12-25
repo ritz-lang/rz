@@ -19,6 +19,8 @@
 import boot_options { boot_log_input }
 import klog { klog, klog_hex, klog_hex_width, klog_dec }
 import drivers.input.console { console_block, console_keys_init }
+import drivers.input.lock { input_lock, input_unlock }
+import sync.spin { SpinGuard }
 import drivers.input.evdev {
     AxisRange, InputCaps, InputKind, PacketGate, EV_SYN, EV_KEY, EV_REL, EV_ABS, ABS_X, ABS_Y,
 }
@@ -216,7 +218,7 @@ fn ring_push(event: *VirtioInputEvent) -> bool
     g_input_ring.count = g_input_ring.count + 1
     return true
 
-pub fn ring_pop(event: *VirtioInputEvent) -> bool
+fn ring_pop(event: *VirtioInputEvent) -> bool
     if g_input_ring.count == 0
         return false  # Buffer empty
 
@@ -225,8 +227,9 @@ pub fn ring_pop(event: *VirtioInputEvent) -> bool
     g_input_ring.count = g_input_ring.count - 1
     return true
 
+# The records on the ring: one word, read without the input lock.
 pub fn ring_count() -> i32
-    return g_input_ring.count
+    atomic_load(@g_input_ring.count)
 
 # ============================================================================
 # Device Config
@@ -491,6 +494,14 @@ fn device_poll(dev: @&VirtioInputDevice) -> i32
 
 # Move every device's new records onto the ring. Returns how many there were.
 pub fn virtio_input_poll() -> i32
+    let g: SpinGuard = input_lock()
+    let total: i32 = poll_devices()
+    input_unlock(g)
+    total
+
+# virtio_input_poll's body. The caller holds the input lock: the devices'
+# queues and the ring are read on the session's CPU and reset from the BSP.
+fn poll_devices() -> i32
     var total: i32 = 0
     for i in 0..g_input_count
         total = total + device_poll(@&g_inputs[i])
@@ -501,17 +512,19 @@ pub fn virtio_input_poll() -> i32
 # ============================================================================
 
 pub fn virtio_input_get_event(event: *VirtioInputEvent) -> bool
-    # First poll for new events
-    virtio_input_poll()
-
-    # Then try to get from ring buffer
-    return ring_pop(event)
+    let g: SpinGuard = input_lock()
+    poll_devices()
+    let popped: bool = ring_pop(event)
+    input_unlock(g)
+    popped
 
 # Drop every event the devices have sent and the ring holds: no session owns
 # the input, so none of it may reach the next one (tty/console.ritz).
 pub fn virtio_input_discard()
-    virtio_input_poll()
+    let g: SpinGuard = input_lock()
+    poll_devices()
     ring_init()
+    input_unlock(g)
 
 # ============================================================================
 # Device Queries

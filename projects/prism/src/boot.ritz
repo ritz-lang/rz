@@ -334,6 +334,50 @@ fn epoch_word() -> u64
         Ok(word) => word
         Err(_) => 0
 
+# What one read of the input device brought: something to paint (a key, a
+# display change, a pointer button), and pointer motion for the arrow.
+struct InputTaken
+    changed: bool
+    moved: bool
+
+# Read every event the device has waiting into `ws`. The pointer's lag is
+# timed from the read that found the queue empty: `quiet_us` when nothing
+# was waiting, the clock's reading when something was.
+fn take_input(
+    ws: @&Workspace, display: @&DisplayFollower, gop: @&Gop, art: @&Art, lag: @&PointerLag,
+    started: Instant, quiet_us: i64
+) -> InputTaken
+    var taken: InputTaken = InputTaken { changed: false, moved: false }
+    var handled: bool = false
+    loop
+        match input_poll()
+            InputPoll.Event(event) =>
+                handled = true
+                if follow_display(display, event, gop, art)
+                    ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
+                    taken.changed = true
+                else if is_pointer_event(event)
+                    # Motion only moves the arrow; what else a pointer
+                    # record changed is in needs_paint.
+                    ws.pointer_event(event)
+                    if ws.take_motion()
+                        lag.moved(started.elapsed().as_micros())
+                        taken.moved = true
+                else
+                    ws.key_event(event)
+                    taken.changed = true
+            InputPoll.Empty =>
+                lag.drained(if handled then started.elapsed().as_micros() else quiet_us)
+                return taken
+            InputPoll.NoDevice => return taken
+
+# Put the arrow where the pointer is and show it, before anything else is
+# painted.
+fn place_arrow(ws: @&Workspace, gop: @&Gop, lag: @&PointerLag, started: Instant)
+    workspace_place_cursor(ws, gop)
+    show(gop)
+    lag.shown(started.elapsed().as_micros())
+
 # The desktop loop: typed keys and chords go to the focused pane, every
 # pane's shell is pumped and reaped, a guest tile turns while it is up, and
 # the frame is repainted when something changed. A client that maps the
@@ -369,28 +413,9 @@ fn run_workspace<C: ControlPort>(
             # A client the shell ran holds no input capability, so the
             # session reads the device even while the client owns the
             # frame: its keys reach the client through the pane's pty.
-            var handled: bool = false
-            loop
-                match input_poll()
-                    InputPoll.Event(event) =>
-                        handled = true
-                        if follow_display(@&display, event, gop, art)
-                            ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
-                            changed = true
-                        else if is_pointer_event(event)
-                            # Motion only moves the arrow; what else a
-                            # pointer record changed is in needs_paint.
-                            ws.pointer_event(event)
-                            if ws.take_motion()
-                                lag.moved(started.elapsed().as_micros())
-                                moved = true
-                        else
-                            ws.key_event(event)
-                            changed = true
-                    InputPoll.Empty =>
-                        lag.drained(if handled then started.elapsed().as_micros() else woke_us)
-                        break
-                    InputPoll.NoDevice => break
+            let taken: InputTaken = take_input(ws, @&display, gop, art, @&lag, started, woke_us)
+            changed = taken.changed
+            moved = taken.moved
         else
             # Modifier events are for the client that holds the frame. While
             # the session owns it, drop them so a later client does not
@@ -413,9 +438,7 @@ fn run_workspace<C: ControlPort>(
         # The arrow goes where the pointer is before the shells are pumped or
         # anything is repainted, so neither can hold it back.
         if moved and clock.paint_after_input()
-            workspace_place_cursor(ws, gop)
-            show(gop)
-            lag.shown(started.elapsed().as_micros())
+            place_arrow(ws, gop, @&lag, started)
         match ws.pump()
             Pumped.Changed =>
                 changed = true
@@ -426,6 +449,16 @@ fn run_workspace<C: ControlPort>(
                 streaming = true
                 paint_hold.fed(woke_us, true)
             Pumped.Quiet => pass
+        # Pumping a pane that streams output can take longer than a frame:
+        # motion that came meanwhile goes on the frame now, not after the
+        # paint and the park.
+        if keys
+            let later: InputTaken = take_input(
+                ws, @&display, gop, art, @&lag, started, started.elapsed().as_micros())
+            if later.changed
+                changed = true
+            if later.moved and clock.paint_after_input()
+                place_arrow(ws, gop, @&lag, started)
         if ws.reap()
             changed = true
         let _forwarded: i64 = forward_launches(ws, control)
