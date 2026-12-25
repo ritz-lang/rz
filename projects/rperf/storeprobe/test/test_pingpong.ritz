@@ -1,0 +1,153 @@
+# The words of the shared page: who has mapped it, how the sides wait, and
+# pong's last answer.
+#
+# A page of this process's own memory stands for the shared one. Linux has
+# no ShmNotify, so a wake is refused here with NoSys: the tests of a
+# dismissal look at what was stored before that.
+import ritzlib.mapping { MappedMemory, mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { SHM_PAGE_SIZE, Shm }
+
+import storeprobe.clock { TscClock }
+import storeprobe.pingpong { Court, CourtError, Gap, Rally, Side, Wait }
+
+const HANDLE: i64 = 1
+# Where the page keeps the last request pong answered.
+const RESPONSE_AT: i64 = 64
+
+# A zeroed page. Fails the calling test when there is no memory for one.
+[[test_helper]]
+fn fresh_page() -> MappedMemory
+    match mmap_anon(SHM_PAGE_SIZE)
+        Ok(page) => page
+        Err(_) =>
+            assert false, "a page maps"
+            unreachable("the assert stops the test")
+
+# The court on `page`. Fails the calling test when the page does not hold one.
+[[test_helper]]
+fn court_on(page: @MappedMemory) -> Court
+    match Court.new(page.bytes(), HANDLE)
+        Some(court) => court
+        None =>
+            assert false, "a whole page holds a court"
+            unreachable("the assert stops the test")
+
+# True when `r` is a wake the kernel refused with NoSys.
+fn wake_refused(r: Result<(), CourtError>) -> bool
+    match r
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Waking(why) => why.name().eq("ENOSYS")
+                Parking(_) => false
+                NoAnswer => false
+
+[[test]]
+fn test_court_new_refuses_a_page_too_short_for_the_words() -> i32
+    let page: MappedMemory = fresh_page()
+    let bytes: [u8] = page.bytes()
+    assert Court.new(bytes[0..256], HANDLE).is_none(), "the pong seat does not fit"
+    assert Court.new(bytes[0..264], HANDLE).is_some(), "the last word just fits"
+    0
+
+[[test]]
+fn test_court_new_refuses_words_it_could_not_align() -> i32
+    let page: MappedMemory = fresh_page()
+    let bytes: [u8] = page.bytes()
+    assert Court.new(bytes[4..SHM_PAGE_SIZE], HANDLE).is_none(), "four bytes off"
+    0
+
+[[test]]
+fn test_court_on_passes_on_a_map_the_kernel_refuses() -> i32
+    match Shm.from_handle(HANDLE, SHM_PAGE_SIZE)
+        Ok(shm) =>
+            match Court.on(@shm)
+                Ok(_) =>
+                    assert false, "Linux maps no shared object"
+                Err(why) =>
+                    assert why.name().eq("ENOSYS"), "the map's own errno"
+        Err(_) =>
+            assert false, "a positive handle of one page is a Shm"
+    0
+
+[[test]]
+fn test_a_side_has_no_home_until_it_is_seated() -> i32
+    let page: MappedMemory = fresh_page()
+    let court: Court = court_on(@page)
+    assert court.home_of(Side.Ping).is_none(), "ping is not there yet"
+    assert court.home_of(Side.Pong).is_none(), "nor pong"
+    court.seat(Side.Pong, 3)
+    assert court.home_of(Side.Pong).unwrap_or(-1) == 3, "pong's home"
+    assert court.home_of(Side.Ping).is_none(), "ping still is not"
+    0
+
+[[test]]
+fn test_the_boot_cpu_is_a_home_too() -> i32
+    let page: MappedMemory = fresh_page()
+    let court: Court = court_on(@page)
+    court.seat(Side.Ping, 0)
+    assert court.home_of(Side.Ping).unwrap_or(-1) == 0, "CPU 0, not absence"
+    0
+
+[[test]]
+fn test_two_courts_on_one_page_see_each_other() -> i32
+    let page: MappedMemory = fresh_page()
+    let ping: Court = court_on(@page)
+    let pong: Court = court_on(@page)
+    pong.seat(Side.Pong, 2)
+    assert ping.home_of(Side.Pong).unwrap_or(-1) == 2, "what pong stored, ping reads"
+    0
+
+[[test]]
+fn test_a_dismissed_pong_answers_once_and_leaves() -> i32
+    let page: MappedMemory = fresh_page()
+    var ping: Court = court_on(@page)
+    let pong: Court = court_on(@page)
+    ping.open()
+    assert wake_refused(ping.dismiss()), "the request is stored, then the wake refused"
+    assert wake_refused(pong.serve()), "pong returns after one answer, its wake refused"
+    assert page.bytes()[RESPONSE_AT] == 1, "request 1 was answered"
+    0
+
+[[test]]
+fn test_a_rally_stops_at_a_wake_the_kernel_refuses() -> i32
+    let page: MappedMemory = fresh_page()
+    var ping: Court = court_on(@page)
+    let clock: TscClock = TscClock { per_ms: 1000000 }
+    let plan: Rally = Rally { how: Wait.Park, warm: 0, rounds: 4, think_ns: 0 }
+    match ping.ping(@clock, plan)
+        Ok(_) =>
+            assert false, "no pong answered"
+        Err(e) =>
+            let stopped: Result<(), CourtError> = Err(e)
+            assert wake_refused(stopped), "the wake that carries how to wait"
+    0
+
+[[test]]
+fn test_wait_names_its_probe() -> i32
+    assert Wait.Poll(Gap.Pause).probe().eq("shm-pingpong-poll"), "a pause between reads"
+    assert Wait.Poll(Gap.Nothing).probe().eq("shm-pingpong-poll-nopause"), "nothing between"
+    assert Wait.Poll(Gap.Yield).probe().eq("shm-pingpong-yield"), "a yield between"
+    assert Wait.Park.probe().eq("shm-pingpong-park"), "asleep between"
+    0
+
+[[test]]
+fn test_a_rally_with_think_time_is_the_idle_probe() -> i32
+    let busy: Rally = Rally { how: Wait.Park, warm: 10, rounds: 10, think_ns: 0 }
+    let spaced: Rally = Rally { how: Wait.Park, warm: 0, rounds: 10, think_ns: 1000 }
+    assert busy.probe().as_view().eq("shm-pingpong-park"), "back to back"
+    assert spaced.probe().as_view().eq("shm-pingpong-park-idle"), "spaced"
+    0
+
+[[test]]
+fn test_sides_are_named_for_their_argv_word() -> i32
+    assert Side.Ping.name().eq("ping"), "ping"
+    assert Side.Pong.name().eq("pong"), "pong"
+    0
+
+[[test]]
+fn test_court_error_has_words_for_a_silent_peer() -> i32
+    assert CourtError.NoAnswer.text().eq("the other side did not answer"), "no answer"
+    0

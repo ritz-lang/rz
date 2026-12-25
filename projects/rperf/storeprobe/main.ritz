@@ -1,0 +1,141 @@
+# storeprobe: what the pieces of a storage service cost on Harland.
+#
+# The pieces: a syscall that stays on its CPU and one an AP forwards to the
+# boot CPU, a read of a cached file, a round trip between two processes
+# over shared memory, a demand-zero page fault and a memory copy.
+#
+# With no argument it prints a line per probe (report.ritz has the form):
+# the syscall, file and fault probes here and again in a child the kernel
+# homes on another CPU, the copy, and the round trip between each pair of
+# homes it can arrange. A process's home is in every line, because a
+# syscall made on an AP is either local or forwarded (harland
+# docs/SMP_USER.md).
+#
+# Given a word, it is one of the children that the run with no argument
+# starts (part.ritz).
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import clock { TscClock }
+import pairs { SideError, ping_child, pong_child, probe_pairs }
+import part { Part, STOREPROBE }
+import seat { Seat, SysError, cpu_count }
+import solo { probe_copies, run_suite }
+
+const EXIT_OK: i32 = 0
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# What the process that starts the others is called in its lines.
+const ALL: StrView = "all"
+
+# Why a process stopped before it did its part.
+enum Refusal
+    NoTsc                       # the TSC did not advance against the kernel's clock
+    NoSeat(SysError)            # /sys did not give this process's home CPU
+    Playing(SideError)          # a round-trip child's own trouble
+
+impl Refusal
+    fn describe(self: Refusal) -> String
+        var out: String = string_new()
+        match self
+            NoTsc => out.push_str("the TSC did not advance")
+            NoSeat(e) => format_into(@&out, "no home CPU in /sys/proc: {e.text()}")
+            Playing(e) => out.push_str(e.text())
+        out
+
+fn stopwatch() -> Result<TscClock, Refusal>
+    match TscClock.calibrate()
+        Some(clock) => Ok(clock)
+        None => Err(Refusal.NoTsc)
+
+fn my_seat() -> Result<Seat, Refusal>
+    match Seat.mine()
+        Ok(seat) => Ok(seat)
+        Err(e) => Err(Refusal.NoSeat(e))
+
+fn announce(role: StrView, clock: @TscClock, seat: @Seat)
+    var line: String = string_new()
+    format_into(@&line, "storeprobe: process role={role} pid={seat.pid} home={seat.home} cpus=")
+    cpu_count().push_onto(@&line)
+    format_into(@&line, " tsc_khz={clock.khz()}\n")
+    prints(line.as_view())
+
+# Run the suite again in a child, which the kernel homes away from this
+# running process when it can.
+fn suite_in_child() -> Result<(), Errno>
+    var cmd: Command = Command.new(STOREPROBE)
+    cmd.arg(Part.Suite.word())
+    var child: Child = cmd.spawn()?
+    let code: i32 = child.wait()?
+    if code != 0
+        print("storeprobe: suite child exited {code}\n")
+    Ok(())
+
+fn run_all() -> Result<(), Refusal>
+    let clock: TscClock = stopwatch()?
+    let seat: Seat = my_seat()?
+    announce(ALL, @clock, @seat)
+    run_suite(@clock, @seat)
+    probe_copies(@clock)
+    match suite_in_child()
+        Ok(_) => pass
+        Err(e) => print("storeprobe: suite child not run: {e.message()}\n")
+    probe_pairs(@clock, @seat)
+    print("storeprobe: done\n")
+    Ok(())
+
+fn run_suite_child() -> Result<(), Refusal>
+    let clock: TscClock = stopwatch()?
+    let seat: Seat = my_seat()?
+    announce(Part.Suite.word(), @clock, @seat)
+    run_suite(@clock, @seat)
+    Ok(())
+
+fn in_round(played: Result<(), SideError>) -> Result<(), Refusal>
+    match played
+        Ok(_) => Ok(())
+        Err(e) => Err(Refusal.Playing(e))
+
+fn run_ping() -> Result<(), Refusal>
+    let clock: TscClock = stopwatch()?
+    let seat: Seat = my_seat()?
+    in_round(ping_child(@clock, @seat))
+
+fn run_pong() -> Result<(), Refusal>
+    let seat: Seat = my_seat()?
+    in_round(pong_child(@seat))
+
+fn run(part: Part) -> Result<(), Refusal>
+    match part
+        Suite => run_suite_child()
+        Round(side) =>
+            match side
+                Ping => run_ping()
+                Pong => run_pong()
+
+# The exit status for how `role` ended; a refusal goes to stderr.
+fn exit_status(role: StrView, ran: Result<(), Refusal>) -> i32
+    match ran
+        Ok(_) => EXIT_OK
+        Err(e) =>
+            eprint("storeprobe: {role}: {e.describe().as_view()}\n")
+            EXIT_FAILED
+
+# `storeprobe [suite|ping|pong]`. Exits 0 once its part has run, 1 when it
+# could not start it and 2 for any other word.
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        return exit_status(ALL, run_all())
+    match Part.of_word(args[1])
+        Some(part) => exit_status(part.word(), run(part))
+        None =>
+            eprint("usage: storeprobe [suite|ping|pong]\n")
+            EXIT_USAGE
