@@ -1,0 +1,336 @@
+# iris.ui check: what a person would see wrong with the frame on show, found
+# from its nodes (docs/DESIGN.md §14.6): text cut by its own box, boxes that
+# leave their parent or cover a sibling, ink too faint to read, and controls
+# with no name.
+#
+# A `text_page`'s runs are placed by its app, so only their contrast is
+# checked. Contrast is read from the fills as they show now, a hovered
+# button's included.
+import ritzlib.float { format_f64 }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.math.f32 { min_f32 }
+import ritzlib.math.round { floor, round }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris.core.color { Color, contrast_ratio }
+import iris.core.geom { LayoutAxis, Rect }
+import iris.core.pixels { PixelRect }
+import iris.core.raster { GlyphSource, text_ink }
+import iris.core.theme { Tone }
+import iris.core.tree { Kind, NodeId }
+import iris.ui.node { Role }
+import iris.ui.ui { Ui, UiNode }
+
+# WCAG 2 AA: the least contrast text needs, and the least from LARGE_TEXT
+# logical pixels up.
+const TEXT_CONTRAST: f64 = 4.5
+const LARGE_TEXT_CONTRAST: f64 = 3.0
+const LARGE_TEXT: f32 = 24.0
+
+# How far past an edge, in logical pixels, is only layout's rounding.
+const SLACK: f32 = 0.01
+
+# The node a finding is about.
+pub struct Subject
+    role: Role
+    name: String
+    box: Rect                   # on the surface, in logical pixels
+
+impl Subject
+    # Its role, name and box, as `Ui.describe_placed` gives them.
+    pub fn describe(self: @Subject) -> String
+        var out: String = String.new()
+        let box: String = self.box.describe()
+        format_into(@&out, "{self.role.describe()} \"{self.name.as_view()}\" {box.as_view()}")
+        out
+
+# Text its box cuts, in logical pixels on the surface.
+pub struct Cut
+    ink: Rect                   # around every pixel its glyphs draw
+    box: Rect                   # the pixels it may draw in
+
+# A text's WCAG 2 contrast, and the least that would do.
+pub struct Contrast
+    ratio: f64
+    needed: f64
+
+impl Contrast
+    # The ratio to a tenth: the nearest, or the one below where that would
+    # read as enough.
+    fn shown_ratio(self: @Contrast) -> f64
+        let nearest: f64 = round(self.ratio * 10.0) / 10.0
+        if nearest < self.needed then nearest else floor(self.ratio * 10.0) / 10.0
+
+# Why a text's contrast can't be read from the theme.
+pub enum Behind
+    Nothing                     # no opaque fill: what is behind the surface shows through
+    Picture                     # an image, an icon or a canvas
+    PartOfAFill                 # a fill that ends under the text
+
+impl Behind
+    # It in a few words, as a finding gives it.
+    pub fn describe(self: Behind) -> StrView
+        match self
+            Nothing => "no opaque fill is behind it"
+            Picture => "an image or a canvas is behind it"
+            PartOfAFill => "a fill ends behind it"
+
+# One thing wrong with a frame.
+pub enum Finding
+    CutText(Subject, Cut)
+    Overflow(Subject, Rect)     # its parent's content box, which it leaves
+    Overlap(Subject, Subject)   # the sibling before it, which it covers part of
+    LowContrast(Subject, Contrast)
+    Unchecked(Subject, Behind)  # its contrast is for a person to judge
+    Unnamed(Subject)            # it takes focus and has no accessible name
+
+impl Finding
+    # One line: its node, what is wrong with it, and the numbers.
+    pub fn describe(self: @Finding) -> String
+        var out: String = self.subject().describe()
+        match self
+            CutText(_, cut) =>
+                let ink: String = cut.ink.describe()
+                let box: String = cut.box.describe()
+                format_into(@&out, ": cut text, its ink {ink.as_view()}")
+                format_into(@&out, " leaves its box {box.as_view()}")
+            Overflow(_, room) =>
+                let box: String = room.describe()
+                format_into(@&out, ": overflow, it leaves its parent's content box {box.as_view()}")
+            Overlap(_, sibling) =>
+                let other: String = sibling.describe()
+                format_into(@&out, ": overlaps {other.as_view()}")
+            LowContrast(_, contrast) =>
+                let ratio: String = format_f64(contrast.shown_ratio())
+                let needed: String = format_f64(contrast.needed)
+                format_into(@&out, ": low contrast {ratio.as_view()}, needs {needed.as_view()}")
+            Unchecked(_, behind) =>
+                format_into(@&out, ": contrast not checked, {behind.describe()}")
+            Unnamed(_) => out.push_str(": unnamed control")
+        out
+
+    # The node it is about.
+    pub fn subject(self: @Finding) -> @Subject
+        match self
+            CutText(at, _) => @at
+            Overflow(at, _) => @at
+            Overlap(at, _) => @at
+            LowContrast(at, _) => @at
+            Unchecked(at, _) => @at
+            Unnamed(at) => @at
+
+# Everything wrong with the frame on `ui`, in tree order; empty when nothing
+# is, or before the first frame. Text is measured in `ui`'s own face.
+pub fn check<M, G: GlyphSource>(ui: @&Ui<M, G>) -> Vec<Finding>
+    var found: Vec<Finding> = vec_new<Finding>()
+    let unseen: Option<i64> = None
+    # The last child with an area seen so far of each element, by its index.
+    var last_child: Vec<Option<i64>> = vec_with_cap<Option<i64>>(ui.len())
+    for i in 0..ui.len()
+        last_child.push(unseen)
+        note(@&found, cut_text(ui, i))
+        note(@&found, overflow(ui, i))
+        match ui.elements[i].parent
+            Some(parent) =>
+                note(@&found, overlap(ui, last_child[parent], i))
+                if not ui.shown[i].rect.is_empty()
+                    last_child[parent] = Some(i)
+            None => pass
+        note(@&found, contrast(ui, i))
+        note(@&found, unnamed(ui, i))
+    found
+
+fn note(found: @&Vec<Finding>, finding: Option<Finding>)
+    match finding
+        Some(f) => found.push(f)
+        None => pass
+
+fn subject<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Subject
+    let node: UiNode = UiNode { index: i }
+    Subject { role: ui.role(node), name: String.from(ui.name(node)), box: ui.bounds(node) }
+
+fn unnamed<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Option<Finding>
+    let node: UiNode = UiNode { index: i }
+    if not ui.is_focusable(node) or ui.name(node).len > 0
+        return None
+    Some(Finding.Unnamed(subject(ui, i)))
+
+# ---- cut text ----------------------------------------------------------------
+
+# What is cut off element `i`'s text, or the hint of an empty field, by its
+# box. None when nothing is, or when the text gives way with an ellipsis.
+fn cut_text<M, G: GlyphSource>(ui: @&Ui<M, G>, i: i64) -> Option<Finding>
+    if ui.elements[i].truncate.is_some()
+        return None
+    let inner: Rect = ui.shown[i].rect.inset(@ui.elements[i].pad)
+    let scale: f32 = ui.scale()
+    let box: PixelRect = PixelRect.inside(@inner, scale)
+    let size_px: i64 = ui.size_px(ui.elements[i].type_role)
+    let el = @ui.elements[i]
+    let text: StrView = if el.content.len() > 0 then el.content.as_view() else el.hint.as_view()
+    let ink: PixelRect = text_ink(text.as_bytes(), @box, size_px, @&ui.glyphs)
+    if ink.is_empty() or ink.union(@box).eq(@box)
+        return None
+    let cut: Cut = Cut { ink: ink.logical(scale), box: box.logical(scale) }
+    Some(Finding.CutText(subject(ui, i), cut))
+
+# ---- overflow ----------------------------------------------------------------
+
+# Element `i` leaving the content box of what holds it, other than along a
+# scroll. None for a root and a box with no area.
+fn overflow<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Option<Finding>
+    let box: Rect = ui.shown[i].rect
+    if box.is_empty()
+        return None
+    let holder: NodeId = ui.tree.parent(ui.elements[i].layout)?
+    let laid: Rect = ui.tree.rect(holder)?.inset(@ui.tree.style(holder).pad)
+    let room: Rect = laid.moved(ui.shown[i].seen.shift)
+    let checked: Rect = match ui.tree.kind(holder)
+        Scroll(axis) => across(@box, @room, axis)
+        Row | Column | Grid | Stack | Leaf => box
+    if checked.is_within(@room, SLACK)
+        return None
+    Some(Finding.Overflow(subject(ui, i), room))
+
+# `box` with its place on `axis` taken from `room`: only how it lies across
+# `axis` is left of it.
+fn across(box: @Rect, room: @Rect, axis: LayoutAxis) -> Rect
+    match axis
+        Horizontal => Rect { x: room.x, y: box.y, width: room.width, height: box.height }
+        Vertical => Rect { x: box.x, y: room.y, width: box.width, height: room.height }
+
+# Element `i` covering part of `before`, the sibling before it, in a row or
+# a column, whose children are never meant to.
+fn overlap<M, G: GlyphSource>(ui: @Ui<M, G>, before: Option<i64>, i: i64) -> Option<Finding>
+    let sibling: i64 = before?
+    match ui.tree.kind(ui.tree.parent(ui.elements[i].layout)?)
+        Row | Column => pass
+        Grid | Stack | Scroll | Leaf => return None
+    if not meet(@ui.shown[sibling].rect, @ui.shown[i].rect)
+        return None
+    Some(Finding.Overlap(subject(ui, i), subject(ui, sibling)))
+
+# True when the boxes share more than layout's rounding.
+fn meet(a: @Rect, b: @Rect) -> bool
+    let shared: Rect = a.intersect(b)
+    shared.width > SLACK and shared.height > SLACK
+
+# ---- contrast ----------------------------------------------------------------
+
+# Text in one ink at one size.
+struct Ink
+    tone: Tone
+    size: f32                   # logical pixels
+
+impl Ink
+    fn needed(self: Ink) -> f64
+        if self.size >= LARGE_TEXT then LARGE_TEXT_CONTRAST else TEXT_CONTRAST
+
+# Each ink element `i` draws text in: its own or its hint's, or its page's
+# runs'.
+fn inks<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Vec<Ink>
+    var out: Vec<Ink> = vec_new<Ink>()
+    let el = @ui.elements[i]
+    let size: f32 = ui.theme.type_size(el.type_role)
+    if el.content.len() > 0
+        out.push(Ink { tone: el.tone, size: size })
+    else if el.hint.len() > 0
+        out.push(Ink { tone: el.hint_tone, size: size })
+    match @el.page
+        Some(page) =>
+            for r in 0..page.run_count()
+                match page.run(r)
+                    Some(run) => out.push(Ink { tone: run.tone, size: run.size })
+                    None => unreachable("every index below run_count is a run")
+        None => pass
+    out
+
+# What is wrong with the contrast of element `i`'s text: of its inks, the one
+# that falls furthest short. None when every one is enough, or it has none.
+fn contrast<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Option<Finding>
+    let drawn: Vec<Ink> = inks(ui, i)
+    if drawn.len() == 0
+        return None
+    let below: Color = match backdrop(ui, i)
+        Solid(c) => c
+        Unknown(behind) => return Some(Finding.Unchecked(subject(ui, i), behind))
+    var worst: Option<Contrast> = None
+    var least: f64 = 1.0        # the smallest share of what it needs that an ink has
+    for ink in @drawn
+        let shown: Color = ui.theme.tone(ink.tone).over(@below)
+        let ratio: f64 = contrast_ratio(@shown, @below)
+        let needed: f64 = ink.needed()
+        if ratio / needed < least
+            least = ratio / needed
+            worst = Some(Contrast { ratio: ratio, needed: needed })
+    Some(Finding.LowContrast(subject(ui, i), worst?))
+
+# What a text is read on.
+enum Backdrop
+    Solid(Color)
+    Unknown(Behind)
+
+impl Backdrop
+    # This with `fill` over all of it.
+    fn under(self: Backdrop, fill: Color) -> Backdrop
+        match self
+            Solid(c) => Backdrop.Solid(fill.over(@c))
+            Unknown(_) => if fill.is_opaque() then Backdrop.Solid(fill) else self
+
+# What element `i`'s text is read on: the fills of its ancestors and its own,
+# and where one of them lays its children over each other, what the children
+# below draw there.
+fn backdrop<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Backdrop
+    var path: Vec<i64> = vec_new<i64>()     # from `i` up to the root
+    var at: Option<i64> = Some(i)
+    loop
+        match at
+            Some(node) =>
+                path.push(node)
+                at = ui.elements[node].parent
+            None => break
+    var out: Backdrop = Backdrop.Unknown(Behind.Nothing)
+    while path.len() > 0
+        let around: i64 = path.pop()
+        match ui.fill(UiNode { index: around })
+            Some(fill) => out = out.under(ui.theme.surface(fill))
+            None => pass
+        if path.len() > 0 and layers_children(ui, around)
+            for below in (around + 1)..path[path.len() - 1]
+                out = with_layer(ui, out, below, i)
+    out
+
+# True when `i` lays its children over each other, first to last.
+fn layers_children<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> bool
+    match ui.tree.kind(ui.elements[i].layout)
+        Stack | Grid | Scroll => true
+        Row | Column | Leaf => false
+
+# Where element `i`'s text is: its line as wide as it draws, or all of the
+# box a hint or a page is in.
+fn written_box<M, G: GlyphSource>(ui: @Ui<M, G>, i: i64) -> Rect
+    let el = @ui.elements[i]
+    var box: Rect = ui.shown[i].rect.inset(@el.pad)
+    if el.content.len() > 0
+        box.width = min_f32(box.width, el.ink)
+    box
+
+# `under` with what element `layer`, drawn before `text`, puts below it.
+fn with_layer<M, G: GlyphSource>(
+    ui: @Ui<M, G>, under: Backdrop, layer: i64, text: i64
+) -> Backdrop
+    let box: Rect = ui.shown[layer].rect
+    let written: Rect = written_box(ui, text)
+    if not meet(@box, @written)
+        return under
+    let el = @ui.elements[layer]
+    if el.art.is_some() or el.canvas.is_some()
+        return Backdrop.Unknown(Behind.Picture)
+    match ui.fill(UiNode { index: layer })
+        Some(fill) =>
+            if written.is_within(@box, SLACK)
+                return under.under(ui.theme.surface(fill))
+            Backdrop.Unknown(Behind.PartOfAFill)
+        None => under

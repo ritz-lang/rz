@@ -755,11 +755,11 @@ can be imported together.
 
 ## 14. The live loop
 
-Status: **V0 and V1 are built**: a scene to a PNG, headless
-(`projects/iris-preview`, `jamz-preview`, `calc-preview`), and `iris-preview
+Status: **V0, V1 and V2 are built**: a scene to a PNG, headless
+(`projects/iris-preview`, `jamz-preview`, `calc-preview`), `iris-preview
 PACKAGE`, which keeps the app live in a browser tab across saves by replaying
-the input log. The rest is designed (2026-12-25), not built. The build cards
-are in §14.9.
+the input log, and `iris.ui.check` (§14.6). The rest is designed (2026-12-25),
+not built. The build cards are in §14.9.
 
 The loop is: a person or an agent edits a `.ritz` view, and sees the real app
 redrawn, where they left it, within two seconds. V0 gives the redrawn app, in
@@ -937,22 +937,28 @@ names it, and an `impl Debug` for its type settles that.
 
 ### 14.6 What `check` reports
 
-`iris.ui.check` reads a laid-out `Ui` and returns findings, each with the
-node and its numbers. `TestUi` has it too, so a finding fixed once can be kept
-fixed by a test.
+`check(@&ui)` (`iris.ui.check`) reads the frame on show and returns findings
+in tree order, each a variant with its node's role, name and rectangle and the
+numbers behind it; `finding.describe()` is one line of text. `TestUi.check()`
+is the same, in the test face, so a finding fixed once can be kept fixed by a
+test.
 
-- **Cut text**: glyph ink outside the text's box, with no `.truncate`.
-- **Overflow**: a child outside its parent's content box and not in a
-  `scroll`, or siblings of a row or column that overlap.
-- **Low contrast**: text under WCAG's 4.5 to 1 against the nearest filled
-  ancestor, or under 3 to 1 from 24 logical pixels. Text over an image or a
-  canvas is reported as not checked.
-- **Unnamed**: a focusable node with no accessible name.
+- **`CutText`**: glyph ink outside the text's box, with no `.truncate`.
+- **`Overflow`**: a child outside its parent's content box, other than along a
+  `scroll`. **`Overlap`**: siblings of a row or column that cover each other.
+- **`LowContrast`**: text under WCAG's 4.5 to 1 on the nearest fill behind it,
+  translucent fills composited, or under 3 to 1 from 24 logical pixels.
+  **`Unchecked`**: text over an image, an icon or a canvas, over the edge of a
+  fill, or with no opaque fill behind it, whose contrast nothing can compute.
+- **`Unnamed`**: a focusable node with no accessible name.
 
-The throwaway preview already shows two of these in jamz. The equaliser's
-labels lose the right edge of their last letter: at 9 px a `0` reaches 7 px
-across and advances the pen 5, which a test that draws blocks for glyphs
-can't show. And its muted ink on the window is 4.3 to 1.
+`ui.describe_placed()` is `ui.describe()` with each node's rectangle, for the
+`tree` tool. `jamz/test/test_check.ritz` and `calc/test/test_check.ritz` hold
+those apps' preview scenes to it in the face Prism draws them in, at 1x and
+2x: a test that draws blocks for glyphs can't show a cut letter. Each has one
+finding left. In calc, JetBrains Mono's `⌫` is wider than the pen's step, and
+its left edge is cut. In jamz at 1x, a line box (1.25 em) is shorter than the
+face's ascent and descent (1.32 em), so a descender loses its bottom row.
 
 ### 14.7 On a running Prism
 
@@ -988,7 +994,7 @@ be met by §14.2's steps, this is the decision to reopen.
 |---|---|---|
 | V0, built | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
 | V1, built | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
-| V2 | #7126: `iris.ui.check` | |
+| V2, built | #7126: `iris.ui.check` | |
 | V3 | #7127: `iris-mcp` | V1, V2 |
 | V4 | #7128: derived `Debug` for enums, `Option`, `Vec` | |
 | V5 | #7129: `iris-mcp --prism` | V3 |
