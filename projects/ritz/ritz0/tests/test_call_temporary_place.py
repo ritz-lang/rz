@@ -186,8 +186,21 @@ fn geto() -> Option<i32>
 
 """
 
+# `Vec` owns its elements through a `*T`, so a result that may be one holds a pointer.
+VEC_PRELUDE = ("import ritzlib.gvec { Vec, vec_new }\nimport ritzlib.option { Option }\n"
+               "import ritzlib.result { Result }\n\n" + PRELUDE + """\
+fn load(r: @R) -> Result<Vec<u8>, i32>
+    if r.x == 0 then Err(1) else Ok(vec_new<u8>())
+
+fn pick(o: @Option<i32>) -> @Option<i32>
+    o
+
+""")
+
 
 def _prelude(name: str) -> str:
+    if name.startswith("vec_"):
+        return VEC_PRELUDE
     if name.startswith("unwrap_"):
         return UNWRAP_PRELUDE
     return SPAN_PRELUDE if name.startswith("span_") else PRELUDE
@@ -235,6 +248,14 @@ REFUSED = {
     "unwrap_mut_self": ("^mko().unwrap().bump()", ref_rules.MUT_SELF_ON_TEMP),
     "unwrap_returned_ref": ("if same(^@mko().unwrap()).x != 1\n    return 1",
                             ref_rules.lent_temp_escapes("@mko().unwrap()")),
+    "vec_returned_result": ("let v = load(^@mk())", ref_rules.lent_temp_escapes("@mk()")),
+    # Option's own variant, which no slot here names an instance for.
+    "vec_some_returned_ref": ("let n: i32 = 7\nlet o = pick(^@Some(n))",
+                              ref_rules.lent_temp_escapes("@Some(n)")),
+    # A variant is a value with no place, as a call's result is.
+    "variant_let": ("let p: @K = ^@K.V(3)", ref_rules.ADDR_OF_TEMP),
+    "variant_scrutinee": ("match ^@K.V(3)\n    V(n) => return 1\n    U => pass", ref_rules.ADDR_OF_TEMP),
+    "bare_variant_let": ("let p: @K = ^@V(3)", ref_rules.ADDR_OF_TEMP),
     # So is a scalar result, whatever gives it.
     "scalar_addr_let": ("let p: @i32 = ^@geti()\nif *p != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
     "scalar_mut_let": ("let p: @&i32 = ^@&geti()\n*p = 2", ref_rules.ADDR_OF_TEMP),
@@ -306,6 +327,7 @@ RUNS = {
     "arg_method_temp": "var k: R\nk.x = 4\nif look(@k.me()) != 5\n    return 1",
     "arg_of_method": "var s = Sink { k: 100 }\nif s.see(@mk()) != 101\n    return 1",
     "arg_with_others": "if two(@mk(), 3) != 33\n    return 1",
+    "arg_bare_variant": "if K_tag(@V(3)) != 3 or mk().x != 1\n    return 1",
     "arg_scalar": "if at(@geti()) != 7\n    return 1",
     "arg_scalar_mut_raw": "if raw(@&geti()) != 7\n    return 1",
     "unwrap_arg_scalar": "if at(@geto().unwrap()) != 7\n    return 1",

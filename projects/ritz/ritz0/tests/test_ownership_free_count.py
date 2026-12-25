@@ -187,8 +187,20 @@ fn both(t: @Tracked, n: i32) -> i32
 
 """
 
+# Callees taking a lent `Slot`, for an `@<variant>` argument.
+LENT_SLOT = SLOT + """\
+fn held(s: @Slot) -> i32
+    match s
+        Full(t) => t.id
+        Empty => 0
+
+fn refill(s: @&Slot)
+    *s = Slot.Full(make(4))
+
+"""
+
 # Callees that hand back what they were lent.
-LENT_ESCAPE = """\
+LENT_ESCAPE = SLOT + """\
 fn id(t: @Tracked) -> @Tracked
     return t
 
@@ -205,6 +217,30 @@ struct Wrap
 impl Wrap
     fn of(t: @&Tracked) -> Wrap
         return Wrap { p: t }
+
+fn same_slot(s: @Slot) -> @Slot
+    return s
+
+struct Picker
+    pick: fn(@Tracked) -> @Tracked
+
+fn picker() -> fn(@Tracked) -> @Tracked
+    return id
+
+# An owner's raw pointer counts: `Loaded` may be `Buf`, which holds one.
+struct Buf
+    data: *u8
+
+impl Drop for Buf
+    fn drop(self: @&Buf)
+        DROPS = DROPS + 1
+
+enum Loaded
+    Got(Buf)
+    Failed(i32)
+
+fn load(t: @Tracked) -> Loaded
+    return Loaded.Failed(t.id)
 
 """
 
@@ -1169,6 +1205,50 @@ pub fn main() -> i32
     let n = both(@make(1), look(@make(2)))
     return n * 100 + ORDER
 """, 121, {}),
+
+    # A variant built in the argument is a temporary as a call's result is.
+    "lent_temp_qualified_variant": (LENT_SLOT + """\
+pub fn main() -> i32
+    return held(@Slot.Full(make(1))) * 10 + DROPS
+""", 11, {}),
+
+    "lent_temp_bare_variant": (LENT_SLOT + """\
+pub fn main() -> i32
+    return held(@Full(make(1))) * 10 + DROPS
+""", 11, {}),
+
+    # The variant takes the local, so it drops once, with the variant.
+    "lent_temp_variant_takes_a_local": (LENT_SLOT + """\
+fn f() -> i32
+    let t = make(1)
+    return held(@Full(t)) * 10 + DROPS
+
+pub fn main() -> i32
+    return f() * 10 + DROPS
+""", 111, {}),
+
+    # The store drops the variant's 1, the call's return the 4 stored over it.
+    "lent_temp_variant_mut_arg": (LENT_SLOT + """\
+pub fn main() -> i32
+    refill(@&Full(make(1)))
+    return ORDER * 10 + DROPS
+""", 142, {}),
+
+    "lent_temp_variant_in_loop": (LENT_SLOT + """\
+pub fn main() -> i32
+    for i in 0..3
+        let _ = held(@Slot.Full(make(i as i32)))
+    return DROPS
+""", 3, {}),
+
+    # A match owns the variant its scrutinee borrows, and drops it once.
+    "borrowed_variant_scrutinee": (LENT_SLOT + """\
+pub fn main() -> i32
+    let n = match @Full(make(1))
+        Full(t) => t.id
+        Empty => 0
+    return n * 10 + DROPS
+""", 11, {}),
 
     # Lent from a local, the reference `id` returns outlives the call:
     # the local drops at the block's end.
@@ -3488,6 +3568,38 @@ pub fn main() -> i32
 pub fn main() -> i32
     return id(@Tracked { id: 5 }).id
 """, "@Tracked { .. }", 2, 15),
+    # So is a variant, qualified or bare.
+    "lent_variant_returned_ref": ("""\
+pub fn main() -> i32
+    let r = same_slot(@Slot.Full(make(1)))
+    return 0
+""", "@Slot.Full(make(1))", 2, 23),
+    "lent_bare_variant_returned_ref": ("""\
+pub fn main() -> i32
+    let r = same_slot(@Full(make(1)))
+    return 0
+""", "@Full(make(1))", 2, 23),
+    # A fn value's signature says what a call through it returns.
+    "lent_temp_fn_field": ("""\
+pub fn main() -> i32
+    let p = Picker { pick: id }
+    return p.pick(@make(1)).id
+""", "@make(1)", 3, 19),
+    "lent_temp_fn_element": ("""\
+pub fn main() -> i32
+    let fs: [1]fn(@Tracked) -> @Tracked = [id]
+    return fs[0](@make(1)).id
+""", "@make(1)", 3, 18),
+    "lent_temp_returned_fn": ("""\
+pub fn main() -> i32
+    return picker()(@make(1)).id
+""", "@make(1)", 2, 21),
+    # A result that only owns its pointer is refused all the same.
+    "lent_temp_returned_owner": ("""\
+pub fn main() -> i32
+    let l = load(@make(1))
+    return 0
+""", "@make(1)", 2, 18),
 }
 
 

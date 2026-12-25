@@ -1354,13 +1354,15 @@ fn rv_temp_call(sm: @&Sema, e: *Expr) -> *Expr
     var env: RefEnv
     ref_temp_call_in(rv_env(sm, @env), e)
 
-# True when `x` is, or is a part of, a call's temporary.  A method on a receiver
-# Sema can't type counts as one: the emitter may still type it, and would lend
-# a slot nothing here had checked.
+# True when `x` is a variant built in place, or is, or is a part of, a call's
+# temporary.  A method on a receiver Sema can't type counts as one: the emitter
+# may still type it, and would lend a slot nothing here had checked.
 fn rv_is_temp(sm: @&Sema, x: *Expr) -> bool
-    if rv_temp_call(sm, x) != null
+    if x == null
+        return false
+    if rl_builds_variant(sm, x) or rv_temp_call(sm, x) != null
         return true
-    if x == null or x.kind != ExprKind.Method or rs_method_def(sm, x) != null
+    if x.kind != ExprKind.Method or rs_method_def(sm, x) != null
         return false
     var recv: SemaTy
     sema_expr_ty(sm, x.left, @recv) == TypeKind.Unknown
@@ -1690,7 +1692,10 @@ fn rv_walk(sm: @&Sema, e: *Expr)
             if f != null
                 p = f.params
             rv_lend_literals(sm, e.args, p)
-            rv_check_lent_escape(sm, e.args, f)
+            # A nameless callee (`t.f`, `fs[i]`, `mk()`) is a fn value: its
+            # signature says what it returns.
+            let returns: *FnDef = if e.func_name.is_empty() then sx_value_fn_sig(sm, e.left) else f
+            rv_check_lent_escape(sm, e.args, returns)
             rv_args(sm, e.args, f, p)
         ExprKind.Method =>
             match rv_qualified_variant(sm, e)
@@ -1738,7 +1743,9 @@ fn rv_walk(sm: @&Sema, e: *Expr)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
             rv_walk(sm, e.left)
             rv_walk(sm, e.right)
-        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.Match | ExprKind.If =>
+        ExprKind.Match =>
+            rv_walk_scrutinee(sm, e.left)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.If =>
             if k == ExprKind.Cast and e.cast_array != null
                 var target: RefTy = ref_new_elem(e.cast_array)
                 rv_into(sm, e.left, @target)
@@ -1747,6 +1754,13 @@ fn rv_walk(sm: @&Sema, e: *Expr)
                 rv_cast_value_to_ref(sm, e)
             rv_walk(sm, e.left)
         _ => pass
+
+# A `match`'s scrutinee.  The match owns the variant a bare `@Some(x)` builds, so
+# that `@` outlives nothing.  A qualified `@E.V(x)` is refused, as in ritz0.
+fn rv_walk_scrutinee(sm: @&Sema, e: *Expr)
+    let borrows: bool = e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
+    let bare: bool = borrows and e.operand.kind == ExprKind.Call
+    rv_walk(sm, if bare and rl_builds_variant(sm, e.operand) then e.operand else e)
 
 # --- What Sema's scope doesn't keep -------------------------------------------------
 
@@ -2392,7 +2406,9 @@ pub fn ref_value_check_stmt(sm: @&Sema, stmt: *Stmt)
             rv_walk(sm, stmt.return_value)
         StmtKind.Expr =>
             ref_value_check_value(sm, stmt.expr)
-        StmtKind.Match | StmtKind.If | StmtKind.Assert =>
+        StmtKind.Match =>
+            rv_walk_scrutinee(sm, stmt.if_cond as *Expr)
+        StmtKind.If | StmtKind.Assert =>
             rv_walk(sm, stmt.if_cond as *Expr)
         StmtKind.While =>
             rv_walk(sm, stmt.while_cond)

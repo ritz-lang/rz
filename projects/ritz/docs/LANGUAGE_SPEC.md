@@ -6753,6 +6753,9 @@ passed straight to a call, `sum(@Point { x: 1, y: 2 })` or `total(@[1, 2, 3])`,
 lends it until that call returns, when it is dropped. Anywhere else it is an
 error: bind the literal to a local first. An array literal into a `[T]`
 parameter needs no `@`: `total([1, 2, 3])` lends it the same way (§3.4).
+An enum variant built with a payload, `look(@Slot.Full(t))` or `look(@Full(t))`,
+is a temporary too, by the same rule. A `match` may also borrow a bare one,
+`match @Full(t)`: the match owns the value, and drops it.
 
 ```ritz
 struct Point
@@ -6780,7 +6783,10 @@ A call whose result is a reference or pointer (`@T`, `@&T`, `*T`, or a struct,
 tuple or enum holding one) can't take a lent temporary at all: the temporary is
 dropped as the call returns, so the result would point at a dropped value. This
 holds even when the result points into a different argument (`find(@make_key(),
-@table) -> @Entry`); binding the temporary to a local first is always the fix.
+@table) -> @Entry`), and when it owns what it points at: a `Vec<u8>` holds a
+`*u8`, so a call returning `Result<Vec<u8>, E>` is refused as well. A call
+through a fn value goes by the value's signature. Binding the temporary to a
+local first is always the fix.
 
 ```ritz expect-error="this call returns a reference, and `@make()` lends a temporary that's dropped when the call returns: bind it to a local first"
 struct Counter
