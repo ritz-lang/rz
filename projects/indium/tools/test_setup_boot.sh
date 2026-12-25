@@ -119,6 +119,10 @@ checked() {
     bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" || rc=1
     root_volume_booted "$log" || rc=1
     [ "$rc" -eq 0 ] && return
+    if [ -s "$WORK/qemu.err" ]; then
+        echo "----- QEMU stderr -----"
+        cat "$WORK/qemu.err"
+    fi
     echo "----- serial tail ($log) -----"
     tail -c 3000 "$log" 2>/dev/null | tr -d '\r'
     echo
@@ -171,11 +175,9 @@ ssh-keygen -q -t ed25519 -N "" -C launch -f "$WORK/launch" || setup_error "ssh-k
 ssh-keygen -q -t ed25519 -N "" -C other -f "$WORK/other" || setup_error "ssh-keygen failed"
 CLOUD_NAME=ip-169-254-169-15.ec2.internal
 IMDS_LOG="$WORK/imds.log"
-cat > "$SOCKS/imds" <<EOF
-#!/bin/sh
-exec python3 -I "$SCRIPT_DIR/imds_fixture.py" --key "$WORK/launch.pub" --hostname $CLOUD_NAME --log "$IMDS_LOG"
-EOF
-chmod 700 "$SOCKS/imds"
+# slirp runs the command itself (searching PATH, parsing it as a shell
+# would) rather than a script of ours, which /tmp mounted noexec refuses.
+IMDS_CMD="python3 -I '$SCRIPT_DIR/imds_fixture.py' --key '$WORK/launch.pub' --hostname $CLOUD_NAME --log '$IMDS_LOG'"
 CLOUD_DISK="$WORK/cloud.qcow2"
 indium_make "$CLOUD_DISK" SHELL_STORAGE="$CLOUD_DISK" || fail "make could not create the plain disk"
 root_volume_cmdline "$ESP" "-- mode=shell sshd=on setup=ec2" && root_volume_image "$ESP" || exit 1
@@ -185,18 +187,24 @@ CLOUD_NET="user,id=net0,net=169.254.169.0/24"
 SSH=(ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=60 -o LogLevel=ERROR)
 
-# cloud_boot SESSION NETDEV_WORDS: boot the EC2 disk, and log in with the
-# launch key.
+# cloud_boot SESSION NETDEV_OPTIONS: boot the EC2 disk, its -netdev ending
+# with NETDEV_OPTIONS (",opt=..."), and log in with the launch key.
 cloud_boot() {
-    local log="$LOGS/setup-$1.log" port got name
+    local log="$LOGS/setup-$1.log" port got name netdev i
     echo "--- boot: $1"
     port=$(python3 -I -c 'import socket
 s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])')
+    netdev="$CLOUD_NET,hostfwd=tcp:127.0.0.1:$port-:22"
     mapfile -t MACHINE < <(indium_make print-shell-qemu OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" \
-        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$CLOUD_NET,hostfwd=tcp:127.0.0.1:$port-:22$2")
+        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$netdev")
     [ "${#MACHINE[@]}" -gt 0 ] || fail "make print-shell-qemu gave no machine"
+    # Added after make, which splits words on the command's spaces.
+    for i in "${!MACHINE[@]}"; do
+        [ "${MACHINE[$i]}" = "$netdev" ] && { MACHINE[$i]="$netdev$2"; netdev=""; }
+    done
+    [ -z "$netdev" ] || fail "make print-shell-qemu gave no -netdev $netdev"
     : > "$log"
     "${MACHINE[@]}" -display none -no-reboot -serial "file:$log" </dev/null >/dev/null 2>"$WORK/qemu.err" &
     QEMU_PID=$!
@@ -218,7 +226,7 @@ print(s.getsockname()[1])')
     checked "$log" 0
 }
 
-cloud_boot cloud ",guestfwd=tcp:169.254.169.254:80-cmd:$SOCKS/imds"
+cloud_boot cloud ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD"
 cat > "$WORK/imds.want" <<EOF
 PUT /latest/api/token 200
 GET /latest/meta-data/public-keys/0/openssh-key 200
