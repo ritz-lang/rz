@@ -894,8 +894,11 @@ HOME_PERSIST_TOKEN = "prism-home-persists"
 # Typed without Enter (removesuffix("ret")), so prompt_base is captured once
 # the command is on the prompt line and the line is no longer bare, the same
 # two-step send the sleep/ping scenarios use.
-HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}").removesuffix("ret")
-HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}"
+# Written by its name alone and read back by its path: a pane's shell starts
+# in the home.
+HOME_PERSIST_NAME = HOME_PERSIST_FILE.rsplit("/", 1)[1]
+HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_NAME}").removesuffix("ret")
+HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_NAME}"
 HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
 HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
 

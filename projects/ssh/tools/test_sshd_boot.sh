@@ -10,6 +10,7 @@
 # a key this script generates. The host forwards a free loopback port to the
 # guest's port 22, and once the serial console says sshd listens:
 #
+#   home       `ssh indium@ pwd` prints /home/indium, and so does `pwd` on a pty
 #   exec       `ssh indium@ uname -a` prints the guest's uname and exits 0;
 #              `ssh indium@ exit 3` exits 3 (the command's status comes back)
 #   store      `ssh indium@ cat /etc/authd/accounts` fails and prints nothing
@@ -151,6 +152,13 @@ else
     [ "$got" -eq 0 ] || fail "uname -a exited $got"
     [ -s "$WORK/uname.out" ] || fail "uname -a printed nothing"
 
+    timeout 120 "${SSH[@]}" -i "$WORK/good" "$ACCOUNT@127.0.0.1" pwd \
+        >"$WORK/pwd.out" 2>"$WORK/pwd.err"
+    got=$?
+    [ "$got" -eq 0 ] || fail "pwd exited $got"
+    [ "$(cat "$WORK/pwd.out")" = "/home/$ACCOUNT" ] \
+        || fail "a command starts in '$(cat "$WORK/pwd.out")', not /home/$ACCOUNT"
+
     # Peers that connect and say nothing must not keep anyone else out:
     # while eight hold a connection each, as many as sshd serves, a login
     # still completes.
@@ -180,12 +188,14 @@ time.sleep(90)' "$PORT" &
     [ "$got" -ne 0 ] || fail "a session read authd's account store"
     ! grep -q argon2 "$WORK/store.out" || fail "a session was given an account's password hash"
 
-    printf 'echo hello-pty\nexit\n' | timeout 120 "${SSH[@]}" -tt -i "$WORK/good" \
+    printf 'echo hello-pty\npwd\nexit\n' | timeout 120 "${SSH[@]}" -tt -i "$WORK/good" \
         "$ACCOUNT@127.0.0.1" >"$WORK/pty.out" 2>"$WORK/pty.err"
     got=$?
     [ "$got" -eq 0 ] || fail "the pty session exited $got"
     tr -d '\r' <"$WORK/pty.out" | grep -qx 'hello-pty' \
         || fail "the shell on the pty did not print hello-pty"
+    tr -d '\r' <"$WORK/pty.out" | grep -qx "/home/$ACCOUNT" \
+        || fail "the shell on the pty did not start in /home/$ACCOUNT"
 
     timeout 120 "${SSH[@]}" -i "$WORK/bad" "$ACCOUNT@127.0.0.1" true \
         >"$WORK/badkey.out" 2>"$WORK/badkey.err"
@@ -209,7 +219,7 @@ grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or p
 grep -aqF "[fault]" "$LOG" && fail "a process faulted"
 
 if [ "$rc" -ne 0 ]; then
-    for f in uname stall status pty badkey root; do
+    for f in uname pwd stall status pty badkey root; do
         [ -e "$WORK/$f.err" ] && { echo "--- $f: stderr"; cat "$WORK/$f.err"; echo "--- $f: stdout"; tr -d '\r' <"$WORK/$f.out" | tail -n 20; }
     done
     echo "--- serial (init, svcd, sshd) ---"
@@ -219,5 +229,5 @@ if [ "$rc" -ne 0 ]; then
     echo
     exit 1
 fi
-echo "PASS: sshd on Harland: key login, uname -a, exit status, a pty shell, wrong key and root refused"
+echo "PASS: sshd on Harland: key login into the home, uname -a, exit status, a pty shell, wrong key and root refused"
 exit 0

@@ -2,7 +2,8 @@
 """Drive the console login (init's mode=login) over a guest's serial console.
 
     login_session.py LOG TIMEOUT BOOT [--user NAME --password PASSWORD]
-                     [--home new|kept] [--node NAME] -- QEMU_ARGV...
+                     [--home new|kept] [--node NAME] [--homeless NAME]
+                     -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a byte at a time). The session:
@@ -14,7 +15,8 @@ shell_session.py does (its Console types a byte at a time). The session:
   3. The right password (harland): the kernel holds the account's home key for the
      session's job (`[keys] /home/USER: key held for job J`), login
      reports `login: session job J started`, the session `session: job J
-     console`, and rzsh prompts.
+     console`, and rzsh prompts, in the home: `pwd`, the first command,
+     prints /home/USER.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`), and `cat /sys/proc/P/job` is the session's
      job. `strace -p P` prints the shell's own syscalls, and `strace -p 1` is
@@ -49,6 +51,9 @@ shell_session.py does (its Console types a byte at a time). The session:
  11. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
+ 12. With --homeless, the account NAME (password NAME), whose home its session
+     cannot enter, logs in all the same: the session says why and that it
+     starts in /, `pwd` prints `/`, and `exit` brings `login: ` back.
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
@@ -75,6 +80,7 @@ REJECT_DELAY = 1.0
 STARTED = re.compile(rb"login: session job (\d+) started")
 SESSION = re.compile(rb"session: job (\d+) console")
 SHELL = re.compile(rb"session: shell is pid (\d+)")
+NO_HOME = re.compile(rb"session: cannot enter (\S+): [^;\r\n]+; starting in /\r?\n")
 PID = re.compile(rb"PID: (\d+)")
 # Where the image ships authd's accounts (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
@@ -211,7 +217,7 @@ def dash_missing(lines: list[str]) -> list[str]:
 
 class Session:
     def __init__(self, con: Console, timeout: float, boot: int, user: str, password: str,
-                 home: str, node: str | None):
+                 home: str, node: str | None, homeless: str | None):
         self.boot = boot
         self.keepsake = f"/home/{user}/keepsake"
         self.new_home = home == "new"
@@ -219,6 +225,7 @@ class Session:
         self.user = user
         self.password = password
         self.node = node
+        self.homeless = homeless
         self.home_key = re.compile(
             rb"\[keys\] /home/%s: key held for job (\d+)" % re.escape(user.encode()))
         self.timeout = timeout
@@ -279,10 +286,9 @@ class Session:
 
     def build_package(self) -> None:
         """Scaffold PACKAGE in the home, build it with the image's toolchain
-        and run it."""
+        and run it. The shell is still in the home it started in."""
         source = f"{PACKAGE}/src/main.ritz"
         program = f"{PACKAGE}/build/debug/{PACKAGE}"
-        self.run_line(f"cd /home/{self.user}", lambda p: p == [], "enters the home")
         self.run_line(f"rz new {PACKAGE}",
                       lambda p: any(f"Created {PACKAGE} (bin)" in line for line in p),
                       "scaffolds a package")
@@ -295,6 +301,22 @@ class Session:
         self.run_line("echo $?", lambda p: p == ["0"], "rz build exits 0")
         self.run_line(program, lambda p: p == [PACKAGE_PRINTS],
                       f"the program runs and prints {PACKAGE_PRINTS}")
+
+    def check_homeless(self, name: str) -> None:
+        """An account whose home can't be entered still gets a prompt, in /."""
+        if not self.check(self.answer(name, name) is not None,
+                          f"login asks for {name}'s password", self.con.buf):
+            return
+        out = self.expect(PROMPT)
+        if not self.check(out is not None, f"{name}, whose home can't be entered, gets a prompt",
+                          self.con.buf):
+            return
+        self.check(NO_HOME.search(out) is not None,
+                   "the session says it cannot enter the home and starts in /", out)
+        self.run_line("pwd", lambda p: p == ["/"], "the shell starts in /")
+        self.con.type_line("exit")
+        self.check(self.expect(LOGIN_PROMPT) is not None, f"`login: ` comes back after {name}",
+                   self.con.buf)
 
     def run(self) -> int:
         out = self.expect(LOGIN_PROMPT)
@@ -329,6 +351,9 @@ class Session:
         if not self.check(out is not None, f"{self.user}/{self.password} logs in to an rzsh prompt",
                           self.con.buf):
             return 1
+        self.check(NO_HOME.search(out) is None, "the session enters the home", out)
+        self.run_line("pwd", lambda p: p == [f"/home/{self.user}"],
+                      "the first command runs in the home")
         started = STARTED.search(out)
         session = SESSION.search(out)
         shell = SHELL.search(out)
@@ -425,7 +450,9 @@ class Session:
         out = self.expect(ended)
         self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
         out = self.expect(LOGIN_PROMPT)
-        self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
+        back = self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
+        if back and self.homeless is not None:
+            self.check_homeless(self.homeless)
         return 1 if self.failed else 0
 
 
@@ -440,6 +467,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--home", choices=("new", "kept"), default="new",
                         help="whether an earlier login made the user's home dataset")
     parser.add_argument("--node", help="the machine name `uname -n` must print")
+    parser.add_argument("--homeless", metavar="NAME",
+                        help="an account (password NAME) whose home its session cannot enter")
     opts = parser.parse_args(argv[:split])
     qemu = argv[split + 1:]
     if not qemu:
@@ -468,7 +497,7 @@ def main(argv: list[str]) -> int:
             return 1
         with open(opts.log, "wb") as log:
             return Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
-                           opts.password, opts.home, opts.node).run()
+                           opts.password, opts.home, opts.node, opts.homeless).run()
     finally:
         if proc.poll() is None:
             proc.kill()

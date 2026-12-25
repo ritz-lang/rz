@@ -4,8 +4,10 @@
 # --console and /bin/login; a login starts a session whose rzsh runs on the
 # console in the session's job, and its logout brings the prompt back.
 #
-# The image carries two accounts made on the host by authd's adduser into
-# /etc/authd: operator, an administrator, and harland (password harland).
+# The image carries three accounts made on the host by authd's adduser into
+# /etc/authd: operator, an administrator, harland (password harland), and
+# stray (password stray), whose stored home is /srv/stray, outside the view
+# its session gets.
 #
 # Four boots share a storage disk, blank at the first
 # (docs/PERSISTENT_TREE.md). In boot 1 harland logs in from the image's
@@ -20,7 +22,8 @@
 #     that job, and `ps` and dash list every process, the machine's too;
 #   - dash draws the machine's CPU, memory and network counters and each
 #     process's CPU and network use;
-#   - the shell has the account's HOME, USER, LOGNAME and SHELL;
+#   - the shell starts in the home, and has the account's HOME, USER,
+#     LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
 #   - `ls` of `/`, /home, /sys, /sys/net, /run and /var lists only the names
 #     that lead to the session's mounts, and what is beside them is refused,
@@ -30,7 +33,8 @@
 #   - the home is a dataset of the storage disk under the account's key, made
 #     at the login, where ~/keepsake is written, and locked at its logout;
 #   - `exit` ends the session, its job's end wipes the home key, authd
-#     reports `authd: session job J ended` and `login: ` comes back.
+#     reports `authd: session job J ended` and `login: ` comes back;
+#   - stray, whose home cannot be entered, is told so and gets a shell in /.
 #
 # Then, on the same disk:
 #
@@ -66,6 +70,7 @@ START_OBJECT="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 ACCOUNT=harland
 ADMIN=operator
+HOMELESS=stray
 LAYERS_CHECK=/test/etc_layers_check
 
 EXIT_SETUP=3
@@ -108,6 +113,13 @@ printf '%s\n' "$ADMIN-pw" | "$ADDUSER" --store "$WORK/authd" --admin "$ADMIN" >/
 printf '%s\n' "$ACCOUNT" "$ADMIN-pw" \
     | "$ADDUSER" --store "$WORK/authd" --as "$ADMIN" "$ACCOUNT" >/dev/null \
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
+printf '%s\n' "$HOMELESS" "$ADMIN-pw" \
+    | "$ADDUSER" --store "$WORK/authd" --as "$ADMIN" "$HOMELESS" >/dev/null \
+    || { echo "FAIL: adduser could not make the $HOMELESS account"; exit 1; }
+# The third field of an account's line is its home (projects/authd/lib/store.ritz).
+sed -i "s|^\($HOMELESS\t[0-9]*\t\)/home/$HOMELESS\t|\1/srv/$HOMELESS\t|" "$WORK/authd/accounts"
+grep -q "/srv/$HOMELESS" "$WORK/authd/accounts" \
+    || { echo "FAIL: the $HOMELESS account's home could not be moved"; exit 1; }
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
 src_rc=$?
@@ -196,7 +208,7 @@ login() {
 }
 
 echo "=== Boot 1: mode=login on a blank storage disk, the image's accounts"
-login "$LOGS/login1.log" 1
+login "$LOGS/login1.log" 1 --homeless "$HOMELESS"
 
 echo "=== Boot 2: mode=login, the home boot 1 made"
 login "$LOGS/login2.log" 2 --home kept
@@ -229,5 +241,5 @@ for text in keepsake still-here-after-the-reboot; do
         exit 1
     fi
 done
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not"
 exit 0

@@ -205,6 +205,7 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           greeter is gone and the user's terminal is what is on screen.
   JOB     authd started the login's session in a job of its own, and every
           process prism-session connected for it is inside that job.
+  PWD     `pwd`, the terminal's first command, prints the login's home.
   TAB     `ec<TAB>` completes to `echo` (AGAST #5470's path, now through
           prismd's input routing rather than the console).
   ECHO    a completed command's output appears in the framebuffer.
@@ -3262,6 +3263,7 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 # its view (projects/authd/lib/view.ritz session_mounts). /share, /lib
 # and /src are listed only on an image that has them.
 MOUNTS_COMMAND = "ls /"
+LOGIN_HOME = "/home/harland"
 MOUNTS_NAMES = {"bin/", "etc/", "dev/", "home/", "tmp/", "sys/", "run/", "var/"}
 MOUNTS_OPTIONAL = {"share/", "lib/", "src/"}
 
@@ -3350,6 +3352,12 @@ def watch(args: argparse.Namespace) -> int:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
         if not _to_prompt(state, qmp):
             return EXIT_FAIL
+
+        state.send(qmp, type_keys("pwd") + " ret")
+        if state.wait_screen(qmp, f"`pwd` to print {LOGIN_HOME}",
+                             lambda s: s.has(LOGIN_HOME)) is None:
+            return EXIT_FAIL
+        print(f"PWD the terminal's shell starts in {LOGIN_HOME}")
 
         state.send(qmp, prism_session.TAB_COMMAND)
         if state.wait_screen(

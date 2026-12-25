@@ -150,7 +150,10 @@ One per login, spawned by authd into a fresh job under `users`. It holds:
 
 It starts the login's first programs (the window manager and the desktop
 in Prism; rzsh on a text console), launches programs that its apps ask for,
-and handles:
+and handles logout and lock. All of them start in the user's home, which the
+session enters first; when it can't, it says why and they start in `/`
+(`authd/lib/start_dir.ritz`, the rule sshd's logins follow too).
+
 
 - **Logout:** kill the job, then exit. prismd survives and the greeter
   returns.

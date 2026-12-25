@@ -6,13 +6,16 @@
 # read-write) and SPAWN on sshd's job so the shell can run programs, with
 # HOME, USER and TERM set. When the client asked for a terminal the program
 # runs on a new pty sized as asked; otherwise its stdin and stdout are pipes
-# and its stderr shares stdout. The view's handles are revoked when the
-# session ends, and with them every copy the program made.
+# and its stderr shares stdout. It starts in the home, or in / when that
+# can't be entered: sshd logs why, and a terminal shows it too. The view's
+# handles are revoked when the session ends, and with them every copy the
+# program made.
 
 import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, TryRead, pipe, fd_borrow }
+import ritzlib.fs { chdir }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.job { CAP_TYPE_JOB, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
 import ritzlib.option { Option }
@@ -24,6 +27,7 @@ import ritzlib.sys { Winsize }
 import ritzlib.term { Pty, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
 
+import lib.start_dir { enter_home }
 import lib.view { ViewError, revoke_all, session_view }
 
 import ssh.server.channel { ClientPty }
@@ -31,6 +35,8 @@ import ssh.server.channel { ClientPty }
 pub const SHELL: StrView = "/bin/rzsh"
 const DEFAULT_TERM: StrView = "dumb"
 const MAX_DIM: u32 = 1000
+# Where sshd itself runs.
+const SSHD_DIR: StrView = "/"
 
 # Why a session's program did not start.
 pub enum LoginError
@@ -168,7 +174,7 @@ fn clamp(n: u32) -> u16
     n as u16
 
 # Start `user`'s session: rzsh, or `rzsh -c command`, in `home`, on a pty
-# when `pty` is Some.
+# when `pty` is Some. A home that can't be entered leaves it in / and says so.
 pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
                      cmd_line: Option<StrView>) -> Result<Login, LoginError>
     let whole: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
@@ -213,9 +219,20 @@ pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
         Err(e) =>
             abandon(@view, @job)
             return Err(LoginError.Spawn(e))
-    match pty
-        Some(request) => spawn_on_pty(@&cmd, @request, view, job)
+    var notice: String = string_new()
+    match enter_home(home)
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            format_into(@&notice, "sshd: {why.as_view()}\n")
+            print("sshd: user={user}: {why.as_view()}\n")
+    # The program starts in the directory sshd is in, which is the home only
+    # until it has started.
+    let login: Result<Login, LoginError> = match pty
+        Some(request) => spawn_on_pty(@&cmd, @request, notice.as_view(), view, job)
         None => spawn_on_pipes(@&cmd, view, job)
+    let _ = chdir(SSHD_DIR)
+    login
 
 fn seed_all(cmd: @&Command, view: @Vec<CapHandle>, job: @CapHandle) -> Result<(), Errno>
     cmd.seed_cap(job)?
@@ -227,7 +244,8 @@ fn abandon(view: @Vec<CapHandle>, job: @CapHandle)
     revoke_all(view)
     let _ = job.revoke()
 
-fn spawn_on_pty(cmd: @&Command, request: @ClientPty, view: Vec<CapHandle>,
+# Start `cmd` on a new pty, which shows `notice` first.
+fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView, view: Vec<CapHandle>,
                 job: CapHandle) -> Result<Login, LoginError>
     var pty: Pty = match pty_open()
         Ok(p) => p
@@ -235,6 +253,8 @@ fn spawn_on_pty(cmd: @&Command, request: @ClientPty, view: Vec<CapHandle>,
             abandon(@view, @job)
             return Err(LoginError.Pty(e))
     let _ = set_winsize(pty.master_fd(), @winsize(request.cols(), request.rows()))
+    # Best effort: sshd's log has the notice too.
+    let _ = pty.slave_fd().write_all(notice.as_bytes())
     cmd.stdin_from(pty.slave_fd())
     cmd.stdout_to(pty.slave_fd())
     cmd.stderr_to(pty.slave_fd())
