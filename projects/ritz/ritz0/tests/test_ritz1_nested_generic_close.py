@@ -382,7 +382,7 @@ pub fn main() -> i32
     c.id = 7
     var v: Vec<Connection>
     v.item = c
-    var n: Network
+    var n: Network = Network {}
     n.connections.value = v
     let hm: HashMap<Key, Vec<Connection>> = n.connections
     let v2: Vec<Connection> = hm.value

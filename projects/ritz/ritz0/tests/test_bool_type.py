@@ -269,10 +269,10 @@ ACCEPTED = {
                                    "    f(@s)\n", 3),
     "bool_field_of_deref": (_S + "fn f(p: *S) -> i32\n    if (*p).b\n        return 3\n    0\n"
                             "fn main() -> i32\n    var s: S = S { b: true, n: 1 }\n    f(@s)\n", 3),
-    "bool_field_of_element": (_S + "fn main() -> i32\n    var a: [2]S\n    a[1].b = true\n"
+    "bool_field_of_element": (_S + "fn main() -> i32\n    var a: [2]S = [S {}; 2]\n    a[1].b = true\n"
                               "    if a[1].b and not a[0].b\n        return 3\n    0\n", 3),
     "bool_field_of_pointer_element": (_S + "fn f(p: *S) -> i32\n    if p[1].b\n        return 3\n    0\n"
-                                      "fn main() -> i32\n    var a: [2]S\n    a[1].b = true\n"
+                                      "fn main() -> i32\n    var a: [2]S = [S {}; 2]\n    a[1].b = true\n"
                                       "    f(@a[0])\n", 3),
     "bool_field_of_nested": (_S + "struct T\n    s: S\nfn main() -> i32\n"
                              "    var t: T = T { s: S { b: true, n: 1 } }\n"
@@ -289,7 +289,7 @@ ACCEPTED = {
                              "    var t: T = T { s: S { b: true, n: 1 } }\n"
                              "    if t.s.ok()\n        return 3\n    0\n", 3),
     "bool_method_on_element": (_S + "impl S\n    fn ok(self) -> bool\n        self.b\n"
-                               "fn main() -> i32\n    var a: [2]S\n    a[1].b = true\n"
+                               "fn main() -> i32\n    var a: [2]S = [S {}; 2]\n    a[1].b = true\n"
                                "    if a[1].ok()\n        return 3\n    0\n", 3),
     "bool_builtin_is_some": ("import ritzlib.option\nfn main() -> i32\n"
                              "    let o: Option<i32> = Some(1)\n"
@@ -302,7 +302,7 @@ ACCEPTED = {
     "bool_module_const": ("import colors\nfn main() -> i32\n    if ON\n        return 3\n"
                           "    0\n", 3, {"colors.ritz": "pub const ON: bool = true\n"}),
     "bool_element_of_array_pointer": ("fn f(p: *[3]bool) -> i32\n    if p[1]\n        return 3\n    0\n"
-                                      "fn main() -> i32\n    var a: [3]bool\n    a[1] = true\n"
+                                      "fn main() -> i32\n    var a: [3]bool = [false; 3]\n    a[1] = true\n"
                                       "    f(@a)\n", 3),
     "bool_array": ("fn main() -> i32\n    var a: [2]bool = [false, true]\n"
                    "    if a[1] and not a[0]\n        return 3\n    0\n", 3),

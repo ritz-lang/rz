@@ -77,20 +77,20 @@ ARRAY_LITERAL = {
 _W = "struct W\n    a: [2]Option<i32>\n"
 _G = "var g: [2]Option<i32>\n"
 INDEX_ASSIGN = {
-    "index_assign": (_body("var a: [2]Option<i32>", "a[1] = Some(5)", *_match("a[1]", *_SOME)), 5),
+    "index_assign": (_body("var a: [2]Option<i32> = [None; 2]", "a[1] = Some(5)", *_match("a[1]", *_SOME)), 5),
     "index_assign_none": (_body("var a: [2]Option<i32> = [Some(1), Some(2)]", "a[0] = None",
                                 *_match("a[0]", *_NONE)), 3),
-    "index_assign_err": (_body("var a: [2]Result<i32, i32>", "a[1] = Err(5)",
+    "index_assign_err": (_body("var a: [2]Result<i32, i32> = [Ok(0); 2]", "a[1] = Err(5)",
                                *_match("a[1]", "Ok(v) => 1", "Err(e) => e")), 5),
-    "field_index_assign": (_W + _body("var w: W", "w.a[1] = Some(5)",
+    "field_index_assign": (_W + _body("var w: W = W {}", "w.a[1] = Some(5)",
                                       *_match("w.a[1]", *_SOME)), 5),
     "global_index_assign": (_G + _body("g[1] = Some(5)", *_match("g[1]", *_SOME)), 5),
     "field_index_assign_through_a_pointer": (
         _W + "fn set(w: *W)\n    w.a[1] = Some(5)\n"
-        + _body("var w: W", "set(@w)", *_match("w.a[1]", *_SOME)), 5),
+        + _body("var w: W = W {}", "set(@w)", *_match("w.a[1]", *_SOME)), 5),
     "nested_field_index_assign": (
         _W + "struct V\n    w: W\n"
-        + _body("var n: V", "n.w.a[1] = Some(5)", *_match("n.w.a[1]", *_SOME)), 5),
+        + _body("var n: V = V {}", "n.w.a[1] = Some(5)", *_match("n.w.a[1]", *_SOME)), 5),
     # Not an index, but the same undeclared `%Option$i32`: a global's own type.
     "global_option": ("var h: Option<i32>\n" + _body("h = Some(5)", *_match("h", *_SOME)), 5),
 }
@@ -175,7 +175,7 @@ NO_ENUM = {
 # A slot that is no enum: the refusal, located too.
 NON_ENUM_SLOT = {
     "array_of_i64": (_body("let a: [2]i64 = [Some(5), 1]", "0"), "Some("),
-    "index_assign_i64": (_body("var a: [2]i64", "a[0] = None", "0"), "None"),
+    "index_assign_i64": (_body("var a: [2]i64 = [0; 2]", "a[0] = None", "0"), "None"),
 }
 
 # An Err("abc") needs its own Result registered on ritz0.

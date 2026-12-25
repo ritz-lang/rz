@@ -2,7 +2,7 @@
 field copies (AGAST #1302, #2250, #2279, #2337).
 
     fn mk(c:& C) -> R
-        var r: R
+        var r: R = R {}
         r.ch = @&c
 
 `c` is an alias of the caller's place, so it has type `C` all through the body and
@@ -92,13 +92,13 @@ pub fn main() -> i32
 STORES = {
     "assign": TYPES + """
 fn mk(c:& C) -> R
-    var r: R
+    var r: R = R {}
     r.ch = @&c
     return r
 """ + MAIN_R,
     "assign_ptr_field": TYPES + """
 fn mk(c:& C) -> P
-    var p: P
+    var p: P = P {}
     p.ch = @c
     return p
 
@@ -110,7 +110,7 @@ pub fn main() -> i32
 """,
     "assign_at_amp_field": TYPES + """
 fn mk(c:& C) -> A
-    var a: A
+    var a: A = A {}
     a.ch = @&c
     return a
 
@@ -126,7 +126,7 @@ fn fill(r: *R, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 1, y: 0 }
-    var r: R
+    var r: R = R {}
     fill(@r, @&c)
     r.ch.x = r.ch.x + 2
     return c.x
@@ -226,7 +226,7 @@ pub fn main() -> i32
 STORES.update({
     "nested_primitive": PRIMITIVE + """
 fn mk(n:& i32) -> O
-    var o: O
+    var o: O = O {}
     o.q.p = @n
     return o
 
@@ -238,7 +238,7 @@ pub fn main() -> i32
 """,
     "nested_literal_primitive": PRIMITIVE + """
 fn mk(n:& i32) -> O
-    var o: O
+    var o: O = O {}
     o.q = Q { p: @n }
     return o
 
@@ -266,14 +266,14 @@ fn fill(a: *QA, n:& i32)
 
 pub fn main() -> i32
     var n: i32 = 1
-    var a: QA
+    var a: QA = QA {}
     fill(@a, @&n)
     *a.a[1].p = 3
     return n
 """,
     "local_array_element_field_primitive": PRIMITIVE + """
 fn run(n:& i32)
-    var a: [2]Q
+    var a: [2]Q = [Q {}; 2]
     a[1].p = @n
     *a[1].p = 3
 
@@ -297,7 +297,7 @@ pub fn main() -> i32
     # A `:&` or `@&` field of a primitive lowers to a `*T` field.
     "borrow_field_primitive": PRIMITIVE + """
 fn mk(n:& i32) -> RI
-    var r: RI
+    var r: RI = RI {}
     r.p = @&n
     return r
 
@@ -319,7 +319,7 @@ pub fn main() -> i32
 """,
     "at_amp_field_primitive": PRIMITIVE + """
 fn mk(n:& i32) -> AI
-    var a: AI
+    var a: AI = AI {}
     a.p = @&n
     return a
 
@@ -414,7 +414,7 @@ impl O
         return Q { p: @n }
 
 pub fn main() -> i32
-    var o: O
+    var o: O = O {}
     var n: i32 = 1
     var q: Q = o.keep(@&n)
     *q.p = 3
@@ -464,7 +464,7 @@ fn fill(l: *L, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 1 }
-    var l: L
+    var l: L = L {}
     fill(@l, @&c)
     l.ch.x = l.ch.x + 2
     return c.x
@@ -476,7 +476,7 @@ CONTROLS = {
     # of the caller's pointer variable.
     "referent_is_a_pointer": TYPES + """
 fn mk(c:& *C) -> P
-    var p: P
+    var p: P = P {}
     p.ch = c
     return p
 
@@ -528,7 +528,7 @@ struct V
     c: C
 
 fn mk(c:& C) -> V
-    var v: V
+    var v: V = V {}
     v.c = c
     return v
 
@@ -557,7 +557,7 @@ struct I
     n: i32
 
 fn mk(n:& i32) -> I
-    var v: I
+    var v: I = I {}
     v.n = n
     return v
 
@@ -689,7 +689,7 @@ pub fn main() -> i32
 MAIN_FILL_V = """
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
-    var v: V
+    var v: V = V {}
     fill(@v, @&c)
     c.x = 9
     return v.c.x
@@ -708,7 +708,7 @@ pub fn main() -> i32
 CONTROLS.update({
     "by_value_field_reads_the_copy": BY_VALUE + """
 fn mk(c:& C) -> V
-    var v: V
+    var v: V = V {}
     v.c = c
     return v
 """ + MAIN_V,
@@ -718,13 +718,13 @@ fn mk(c:& C) -> V
 """ + MAIN_V,
     "by_value_nested": BY_VALUE + """
 fn mk(c:& C) -> O
-    var o: O
+    var o: O = O {}
     o.v.c = c
     return o
 """ + MAIN_O,
     "by_value_nested_literal": BY_VALUE + """
 fn mk(c:& C) -> O
-    var o: O
+    var o: O = O {}
     o.v = V { c: c }
     return o
 """ + MAIN_O,
@@ -760,7 +760,7 @@ pub fn main() -> i32
 """,
     "by_value_generic_struct_assign": BY_VALUE + """
 fn mk(c:& C) -> GV<C>
-    var g: GV<C>
+    var g: GV<C> = GV<C> {}
     g.v = c
     return g
 
@@ -782,7 +782,7 @@ pub fn main() -> i32
 """,
     "by_value_enum_field": BY_VALUE + """
 fn mk(e:& E) -> HE
-    var h: HE
+    var h: HE = HE {}
     h.e = e
     return h
 """ + MAIN_E,
@@ -830,7 +830,7 @@ impl O
         return V { c: c }
 
 pub fn main() -> i32
-    var o: O
+    var o: O = O {}
     var c: C = C { x: 3, y: 0 }
     var v: V = o.wrap(@&c)
     c.x = 9
@@ -878,7 +878,7 @@ fn fill(a: *VA, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
-    var a: VA
+    var a: VA = VA {}
     fill(@a, @&c)
     c.x = 9
     return a.a[1].x
@@ -892,14 +892,14 @@ fn fill(o: *OV, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
-    var o: OV
+    var o: OV = OV {}
     fill(@o, @&c)
     c.x = 9
     return o.va.a[1].x
 """,
     "by_value_local_field_array_element": BY_VALUE + """
 fn run(c:& C) -> i32
-    var a: VA
+    var a: VA = VA {}
     a.a[1] = c
     c.x = 9
     return a.a[1].x
@@ -910,7 +910,7 @@ pub fn main() -> i32
 """,
     "by_value_local_array_element": BY_VALUE + """
 fn run(c:& C) -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = c
     c.x = 9
     return a[1].x
@@ -925,7 +925,7 @@ fn fill(p: *C, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     fill(@a[0], @&c)
     c.x = 9
     return a[1].x
@@ -937,7 +937,7 @@ fn fill(p: *C, d: C)
     p[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     var d: C = C { x: 2, y: 7 }
     fill(@a[0], d)
@@ -953,7 +953,7 @@ fn fill(d: C)
     GP[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     GP = @a[0]
     var d: C = C { x: 2, y: 7 }
@@ -969,7 +969,7 @@ fn fill(r: **C, d: C)
     (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     var p: *C = @a[0]
     var d: C = C { x: 2, y: 7 }
@@ -983,7 +983,7 @@ fn fill(r: @&*C, d: C)
     (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     var p: *C = @a[0]
     var d: C = C { x: 2, y: 7 }
@@ -1001,7 +1001,7 @@ fn fill(r: @&*i32, d: i32)
     (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[0] = 1
     var p: *i32 = @a[0]
     fill(@&p, 2)
@@ -1012,7 +1012,7 @@ fn fill(r: @*i32, d: i32)
     (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[0] = 1
     var p: *i32 = @a[0]
     fill(@p, 2)
@@ -1023,7 +1023,7 @@ fn get(r: @*i32) -> i32
     (*r)[1]
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[0] = 1
     a[1] = 258
     var p: *i32 = @a[0]
@@ -1034,7 +1034,7 @@ fn get(r: @&*i16) -> i16
     (*r)[1]
 
 pub fn main() -> i32
-    var a: [2]i16
+    var a: [2]i16 = [0; 2]
     a[0] = 1
     a[1] = 258
     var p: *i16 = @a[0]
@@ -1048,7 +1048,7 @@ fn get(r: **C) -> i64
     c.y
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     a[1] = C { x: 2, y: 258 }
     var p: *C = @a[0]
@@ -1059,7 +1059,7 @@ fn get(r: @&*C) -> C
     (*r)[1]
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     a[1] = C { x: 2, y: 258 }
     var p: *C = @a[0]
@@ -1076,7 +1076,7 @@ impl F
         (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[0] = 1
     var p: *i32 = @a[0]
     let f = F { k: 2 }
@@ -1090,7 +1090,7 @@ fn get(r: **C) -> i64
     (*r)[1].y
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = C { x: 1, y: 3 }
     var p: *C = @a[0]
     return get(@p) as i32
@@ -1100,7 +1100,7 @@ fn get(r: @*C) -> i64
     (*r)[1].y
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = C { x: 1, y: 3 }
     var p: *C = @a[0]
     return get(@p) as i32
@@ -1110,14 +1110,14 @@ fn get(r: @&*C) -> i64
     (*r)[1].y
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = C { x: 1, y: 3 }
     var p: *C = @a[0]
     return get(@&p) as i32
 """,
     "read_local_deref_ref_pointer_element_field": BY_VALUE + """
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = C { x: 1, y: 3 }
     var p: *C = @a[0]
     let r: @*C = @p
@@ -1125,7 +1125,7 @@ pub fn main() -> i32
 """,
     "read_local_deref_mut_ref_pointer_element_field": BY_VALUE + """
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1] = C { x: 1, y: 3 }
     var p: *C = @a[0]
     let r: @&*C = @&p
@@ -1141,7 +1141,7 @@ fn set(r: **C)
     (*r)[1].y = 2
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 0, y: 0 }
     a[1] = C { x: 0, y: 0 }
     var p: *C = @a[0]
@@ -1154,7 +1154,7 @@ fn set(r: @*C)
     (*r)[1].y = 2
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 0, y: 0 }
     a[1] = C { x: 0, y: 0 }
     var p: *C = @a[0]
@@ -1167,7 +1167,7 @@ fn set(r: @&*C)
     (*r)[1].y = 2
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 0, y: 0 }
     a[1] = C { x: 0, y: 0 }
     var p: *C = @a[0]
@@ -1176,7 +1176,7 @@ pub fn main() -> i32
 """,
     "plain_local_deref_ref_pointer_element_field": BY_VALUE + """
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 0, y: 0 }
     a[1] = C { x: 0, y: 0 }
     var p: *C = @a[0]
@@ -1187,7 +1187,7 @@ pub fn main() -> i32
 """,
     "plain_local_deref_mut_ref_pointer_element_field": BY_VALUE + """
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 0, y: 0 }
     a[1] = C { x: 0, y: 0 }
     var p: *C = @a[0]
@@ -1202,7 +1202,7 @@ fn fill(r: *[2]C, d: C)
     (*r)[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0] = C { x: 1, y: 0 }
     var d: C = C { x: 2, y: 7 }
     fill(@a, d)
@@ -1216,7 +1216,7 @@ fn fill(r: **C, c:& C)
 
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     var p: *C = @a[0]
     fill(@p, @&c)
     c.x = 9
@@ -1267,7 +1267,7 @@ pub fn main() -> i32
 MISMATCHES = {
     "width": MISMATCHED + """
 fn mk(n:& i32) -> W
-    var w: W
+    var w: W = W {}
     w.p = ^n
     return w
 """ + ENTRY,
@@ -1347,7 +1347,7 @@ struct PP
     p: **i64
 
 fn mk(n:& i64) -> PP
-    var w: PP
+    var w: PP = PP {}
     w.p = ^n
     return w
 """,
@@ -1386,7 +1386,7 @@ struct PP
     p: **i64
 
 fn mk(q: *i64) -> PP
-    var w: PP
+    var w: PP = PP {}
     w.p = ^q
     return w
 """,
@@ -1455,7 +1455,7 @@ struct F
     f: f64
 
 fn mk(n:& f64) -> F
-    var v: F
+    var v: F = F {}
     v.f = n
     return v
 
@@ -1481,7 +1481,7 @@ struct B
     b: bool
 
 fn mk(n:& bool) -> B
-    var v: B
+    var v: B = B {}
     v.b = n
     return v
 
@@ -1508,7 +1508,7 @@ pub fn main() -> i32
 """,
     "by_value_from_at_amp_param": BY_VALUE + """
 fn mk(c: @&C) -> V
-    var v: V
+    var v: V = V {}
     v.c = c
     return v
 
@@ -1560,7 +1560,7 @@ struct H
     a: [2]i32
 
 fn mk(a:& [2]i32) -> H
-    var h: H
+    var h: H = H {}
     h.a = a
     return h
 
@@ -1738,7 +1738,7 @@ fn f(b:& B) -> B
     return b
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.x = 3
     var d: B = f(@&b)
     return d.x
@@ -1748,7 +1748,7 @@ fn f(b:& B) -> B
     b
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.x = 3
     var d: B = f(@&b)
     return d.x
@@ -1759,7 +1759,7 @@ fn f(b:& B) -> i32
     return d.x
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.x = 3
     return f(@&b)
 """,
@@ -1771,7 +1771,7 @@ fn f(b:& B) -> i32
     return g(b)
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.x = 3
     return f(@&b)
 """,
@@ -1866,7 +1866,7 @@ fn f(b:& B) -> B
     return b
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.x = 2
     var d: B = f(@&b)
     return d.x + DROPS
@@ -1933,7 +1933,7 @@ fn fill(h: *H, a:& [2]i32)
 
 pub fn main() -> i32
     var a: [2]i32 = [1, 3]
-    var h: H
+    var h: H = H {}
     fill(@h, @&a)
     return h.a[1]
 """,
@@ -1946,7 +1946,7 @@ fn fill(o: *O, a:& [2]i32)
 
 pub fn main() -> i32
     var a: [2]i32 = [1, 3]
-    var o: O
+    var o: O = O {}
     fill(@o, @&a)
     return o.h.a[1]
 """,
@@ -1957,7 +1957,7 @@ impl H
 
 pub fn main() -> i32
     var a: [2]i32 = [1, 3]
-    var h: H
+    var h: H = H {}
     h.set(@&a)
     return h.a[1]
 """,
@@ -2014,12 +2014,12 @@ pub fn main() -> i32
 """,
     "array_referent_of_structs": BY_VALUE + """
 fn mk(a:& [2]C) -> VA
-    var h: VA
+    var h: VA = VA {}
     h.a = a
     return h
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1].x = 3
     var h: VA = mk(@&a)
     return h.a[1].x
@@ -2033,7 +2033,7 @@ fn fill(h: *H, a:& [2]u8)
 
 pub fn main() -> i32
     var a: [2]u8 = [1, 3]
-    var h: H
+    var h: H = H {}
     fill(@h, @&a)
     return h.a[1] as i32
 """,
@@ -2045,9 +2045,9 @@ fn fill(h: *H, a:& [64]i64)
     h.a = a
 
 pub fn main() -> i32
-    var a: [64]i64
+    var a: [64]i64 = [0; 64]
     a[63] = 3
-    var h: H
+    var h: H = H {}
     fill(@h, @&a)
     return h.a[63] as i32
 """,
@@ -2057,7 +2057,7 @@ fn fill<T>(h: *H, a:& [2]T)
 
 pub fn main() -> i32
     var a: [2]i32 = [1, 3]
-    var h: H
+    var h: H = H {}
     fill<i32>(@h, @&a)
     return h.a[1]
 """,
@@ -2066,9 +2066,9 @@ fn fill<T>(h: *VA, a:& [2]T)
     h.a = a
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[1].x = 3
-    var h: VA
+    var h: VA = VA {}
     fill<C>(@h, @&a)
     return h.a[1].x
 """,
@@ -2439,7 +2439,7 @@ fn fill(g: *G<i32>, a:& [2]i32)
 
 pub fn main() -> i32
     var a: [2]i32 = [1, 3]
-    var g: G<i32>
+    var g: G<i32> = G<i32> {}
     fill(@g, @&a)
     return g.a[1]
 """,
@@ -2548,7 +2548,7 @@ struct V
 DROP_STORES = {
     "assign": RES + """
 fn mk(t:& Res) -> H
-    var h: H
+    var h: H = H {}
     h.r = @&t
     return h
 
@@ -2689,7 +2689,7 @@ pub fn main() -> i32
 MOVE_OUT = {
     "assign": RES + """
 fn mk(t:& Res) -> V
-    var v: V
+    var v: V = V {}
     v.r = t
     return v
 
@@ -2726,7 +2726,7 @@ struct O
     v: V
 
 fn mk(t:& Res) -> O
-    var o: O
+    var o: O = O {}
     o.v.r = t
     return o
 
@@ -3178,7 +3178,7 @@ pub fn main() -> i32
 """,
     "array_element": """\
 fn f(n:& i32)
-    var a: [2]*i32
+    var a: [2]*i32 = [null; 2]
     a[1] = @n
     *a[1] = 3
 
@@ -3195,7 +3195,7 @@ struct PP
 fn f(n:& i32)
     var q: *i32 = @n
     let w = PP { p: @q }
-    var v: PP
+    var v: PP = PP {}
     v.p = @q
     let r: *i32 = *v.p
     let t: *i32 = *w.p
@@ -3298,7 +3298,7 @@ struct V
     c: C
 
 fn mk(c:& **C) -> V
-    var v: V
+    var v: V = V {}
     ^v.c = c
     return v
 
@@ -3339,12 +3339,12 @@ struct V
     c: C
 
 fn mk(c:& [2]C) -> V
-    var v: V
+    var v: V = V {}
     v.c = c
     return v
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     var v: V = mk(@&a)
     return v.c.x
@@ -3364,7 +3364,7 @@ fn mk(c:& [2]C) -> C
     return c
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     var v: C = mk(@&a)
     return v.x
@@ -3374,7 +3374,7 @@ fn mk(c:& [2]C) -> C
     c
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     var v: C = mk(@&a)
     return v.x
@@ -3385,7 +3385,7 @@ fn mk(c:& [2]C) -> i32
     return d.x
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     return mk(@&a)
 """,
@@ -3397,7 +3397,7 @@ fn mk(c:& [2]C) -> i32
     return g(c)
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     return mk(@&a)
 """,
@@ -3407,7 +3407,7 @@ fn mk<T>(c:& [2]T) -> T
     return c
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     var v: C = mk<C>(@&a)
     return v.x
@@ -3417,12 +3417,12 @@ struct V
     c: C
 
 fn mk<T>(c:& [2]T) -> V
-    var v: V
+    var v: V = V {}
     v.c = c
     return v
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     var v: V = mk<C>(@&a)
     return v.c.x
@@ -3454,7 +3454,7 @@ pub fn main() -> i32
     # Not a borrow at all: an array local isn't its first element either.
     "array_local_return": TYPES + """
 fn f() -> C
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     a[0].x = 3
     return a
 
@@ -3472,7 +3472,7 @@ struct H
     a: [2]i32
 
 fn mk(a:& [3]i32) -> H
-    var h: H
+    var h: H = H {}
     h.a = a
     return h
 
@@ -3495,7 +3495,7 @@ struct H
     a: [2]i32
 
 fn mk(a:& [2]i64) -> H
-    var h: H
+    var h: H = H {}
     h.a = a
     return h
 
@@ -3862,7 +3862,7 @@ fn fill(r:& *C, d: C)
     (*r)^[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     var p: *C = @a[0]
     fill(@&p, C { x: 3, y: 0 })
     return a[1].x
@@ -3873,7 +3873,7 @@ fn get(r:& *C) -> i32
     return c.x
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     var p: *C = @a[0]
     return get(@&p)
 """),
@@ -3882,7 +3882,7 @@ fn fill(r:& *i32, d: i32)
     (*r)^[1] = d
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     var p: *i32 = @a[0]
     fill(@&p, 3)
     return a[1]
@@ -3892,7 +3892,7 @@ fn get(r:& *i32) -> i32
     (*r)^[1]
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[1] = 3
     var p: *i32 = @a[0]
     return get(@&p)
@@ -3902,7 +3902,7 @@ fn fill(p: *C, d: C)
     (*p)^[1] = d
 
 pub fn main() -> i32
-    var a: [2]C
+    var a: [2]C = [C {}; 2]
     fill(@a[0], C { x: 3, y: 0 })
     return a[1].x
 """),
@@ -3911,7 +3911,7 @@ fn get(p: *i32) -> i32
     (*p)^[1]
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     a[1] = 3
     return get(@a[0])
 """),

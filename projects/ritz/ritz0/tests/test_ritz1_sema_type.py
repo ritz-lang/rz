@@ -127,7 +127,7 @@ fn recv(pp: *Q) -> i32
     let e = E.A(d)
     let m = d.me()
     let (a, n) = tup()
-    var qs: [2]Q
+    var qs: [2]Q = [Q {}; 2]
     qs[0] = d
     qs[1] = d
     var t: i32 = 0
@@ -165,8 +165,8 @@ fn slot() -> i32
         Nada => 0
 
 fn elems(pb: *u8, bs: [2]bool) -> i32
-    var m: [2][3]i32
-    var cube: [2][2][3]i32
+    var m: [2][3]i32 = [ [0; 3]; 2]
+    var cube: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     let a: i32 = m[1][2] + cube[1][0][2]
     let c: u8 = pb[3]
     let f: bool = bs[1]
@@ -440,12 +440,12 @@ _ELEM_SETUP = """\
     x[0] = 1
     x[1] = 2
     x[2] = 3
-    var a: [2]*i16
+    var a: [2]*i16 = [null; 2]
     a[0] = @x[1]
     a[1] = @x[0]
 """
 
-_PTR_PTR_SETUP = "    var q: *i16 = @x[0]\n    var b: [2]**i16\n    b[1] = @q\n"
+_PTR_PTR_SETUP = "    var q: *i16 = @x[0]\n    var b: [2]**i16 = [null; 2]\n    b[1] = @q\n"
 
 ELEMENT_SHAPES = {
     # `[N]**T`: the element is a `**T`, `*b[1]` a `*T`, `**b[1]` a T.
@@ -454,9 +454,9 @@ ELEMENT_SHAPES = {
     # `@a[i]` with `a: [N]*T` is the same `**T`.
     "ptr_ptr_address": "    let r = @a[1]\n    if **r != 1\n        return 3\n    return 0\n",
     # `[N][M]*T`: its full-rank leaf is a `*T`.
-    "nd_ptr_leaf": "    var b: [2][2]*i16\n    b[1][1] = @x[0]\n    if *b[1][1] != 1\n        return 4\n    return 0\n",
-    "nd_ptr_leaf_inferred": "    var b: [2][2]*i16\n    b[1][1] = @x[0]\n    let q = b[1][1]\n    if *q != 1\n        return 5\n    return 0\n",
-    "nd_ptr_leaf_address": "    var b: [2][2]*i16\n    b[1][1] = @x[0]\n    let r = @b[1][1]\n    if **r != 1\n        return 6\n    return 0\n",
+    "nd_ptr_leaf": "    var b: [2][2]*i16 = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n    if *b[1][1] != 1\n        return 4\n    return 0\n",
+    "nd_ptr_leaf_inferred": "    var b: [2][2]*i16 = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n    let q = b[1][1]\n    if *q != 1\n        return 5\n    return 0\n",
+    "nd_ptr_leaf_address": "    var b: [2][2]*i16 = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n    let r = @b[1][1]\n    if **r != 1\n        return 6\n    return 0\n",
     # `@a[i][j]` over `a: [N]*T` is `a[i] + j`, a `*T`.
     "elem_address_sum": "    let r = @a[1][1]\n    if *r != 2\n        return 7\n    return 0\n",
     # A `& [N]**T` borrow param: its array is the param's, not a LocalVar

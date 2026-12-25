@@ -125,10 +125,10 @@ _MAIN = ("pub fn main() -> i32\n    var h: H\n    h.k = 9\n    h.f = dbl\n"
 # receiver reaches H's `k` (or `get`) through Box's Deref.
 REACH = {
     # A `for` variable over an array: sema_bind_for over sema_elem_ty.
-    "for_variable": ("", ("    var bs: [2]Box<H>\n    bs[0] = b\n    bs[1] = b\n    var t: i64 = 0\n"
+    "for_variable": ("", ("    var bs: [2]Box<H> = [Box<H> {}; 2]\n    bs[0] = b\n    bs[1] = b\n    var t: i64 = 0\n"
                          "    for x in bs\n        t = t + x.k\n    t as i32\n"), 18),
     # A fn field called on a `for` variable (R41's rewrite, same typing).
-    "fn_field_on_a_for_variable": ("", ("    var hs: [2]H\n    hs[0] = h\n    hs[1] = h\n    var t: i64 = 0\n"
+    "fn_field_on_a_for_variable": ("", ("    var hs: [2]H = [H {}; 2]\n    hs[0] = h\n    hs[1] = h\n    var t: i64 = 0\n"
                                        "    for y in hs\n        t = t + y.f(1)\n    t as i32\n"), 4),
     # A match arm's payload binding, the scrutinee an inferred `let` of `E.V(..)`:
     # sema_arm_payload_ty, and sema_expr_ty's `E.V(..)` for the `let`.
@@ -145,7 +145,7 @@ REACH = {
     # A tuple binding: sema_bind_tuple.
     "tuple_binding": ("", "    let (c, n) = two(b)\n    (c.k as i32) + n\n", 10),
     # An inferred `let` of an element: sema_expr_ty's `a[i]` (sema_elem_ty).
-    "inferred_element": ("", ("    var bs: [2]Box<H>\n    bs[0] = b\n    let c = bs[0]\n"
+    "inferred_element": ("", ("    var bs: [2]Box<H> = [Box<H> {}; 2]\n    bs[0] = b\n    let c = bs[0]\n"
                              "    c.k as i32\n"), 9),
     # An inferred `let` of an element of a `@Vec<Box<H>>`: the Vec's element,
     # not the Vec (sema_elem_ty through a reference).

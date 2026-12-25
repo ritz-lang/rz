@@ -75,7 +75,7 @@ fn make() -> C
 """
 
 C1 = "var c = C { x: 1, y: 2 }\n    "
-B1 = "var b: Big\n    b.x = 1\n    b.a[3] = 1\n    "
+B1 = "var b: Big = Big {}\n    b.x = 1\n    b.a[3] = 1\n    "
 
 # name: (type, extra params, the body, the receiver, its arguments, what main does
 # around `{call}`, the answer). `{s}` is the receiver's name in the body.
@@ -101,7 +101,7 @@ ROWS = {
     "receiver_is_a_field": ("C", "", "{s}.x = 9\n{s}.x", "w.c", "",
                             "var w = W { c: C { x: 1, y: 2 } }\n    {call}\n    w.c.x", 1),
     "receiver_is_an_element": ("C", "", "{s}.x = 9\n{s}.x", "a[1]", "",
-                               "var a: [2]C\n    a[1].x = 1\n    {call}\n    a[1].x", 1),
+                               "var a: [2]C = [C {}; 2]\n    a[1].x = 1\n    {call}\n    a[1].x", 1),
     "receiver_is_a_call": ("C", "", "{s}.x = {s}.x + 1\n{s}.x", "make()", "", "{call}", 5),
     "receiver_is_a_literal": ("C", "", "{s}.x = {s}.x + 1\n{s}.x", "C { x: 2, y: 0 }", "", "{call}", 3),
     # Past the sret threshold it goes `byval`: a different path, and the same answer.
@@ -112,7 +112,7 @@ ROWS = {
     "big_write_by_an_argument_expression": ("Big", ", n: i32", "{s}.x", "b", "bump_big(@&b)", B1 + "{call}", 1),
     "big_write_to_a_global": ("Big", "", "GB.x = 9\n{s}.x", "GB", "", "GB.x = 1\n    {call}", 1),
     "big_receiver_is_a_field": ("Big", "", "{s}.x = 9\n{s}.x", "h.b", "",
-                                "var h: Holder\n    h.b.x = 1\n    {call}\n    h.b.x", 1),
+                                "var h: Holder = Holder {}\n    h.b.x = 1\n    {call}\n    h.b.x", 1),
     "tagged_enum_write_stays": ("E", "", "{s} = E.N\n0", "e", "",
                                 "var e = E.V(3)\n    {call}\n    match e\n        E.V(n) => n\n        E.N => 0", 3),
     "plain_enum_write_stays": ("Level", "", "{s} = Level.High\n0", "l", "",
@@ -507,7 +507,7 @@ def test_an_imported_method_is_declared_as_it_is_defined(compiler, tmp_path):
     binary = RITZ1_BUILD / compiler
     (tmp_path / "lib.ritz").write_text(IMPORTED)
     (tmp_path / "main.ritz").write_text(
-        "import lib\n\npub fn main() -> i32\n    var s = S { x: 1, y: 2 }\n    var l: L\n    l.x = 1\n"
+        "import lib\n\npub fn main() -> i32\n    var s = S { x: 1, y: 2 }\n    var l: L = L {}\n    l.x = 1\n"
         "    s.w() + l.w(1) + s.x + l.x\n")
     env = {**os.environ, "RITZ_PATH": f"{RITZ_ROOT}:{tmp_path}"}
     for name in ("main", "lib"):

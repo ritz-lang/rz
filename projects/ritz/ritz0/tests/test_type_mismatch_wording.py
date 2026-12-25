@@ -179,7 +179,7 @@ ROWS = {
         _borrow("    var p: i32 = 1\n    wa(^p)\n"),
         "argument 1 of `wa` has the wrong type: the parameter points at an array"),
     "place_of_another_array": (
-        _borrow("    var b: [5]i32\n    wa(^b)\n"),
+        _borrow("    var b: [5]i32 = [0; 5]\n    wa(^b)\n"),
         "argument 1 of `wa` has the wrong type: the array isn't the one the parameter points at"),
     # A whole array is no number or struct.
     "var_array_into_int": (
@@ -188,9 +188,9 @@ ROWS = {
         "const K: [4]i32 = [0, 0, 0, 3]\n\nfn main() -> i32\n    var x: i64 = ^K\n    0\n",
         WHOLE_ARRAY),
     "assign_array_to_int": (
-        _borrow("    var b: [2]i32\n    var x: i64 = 0\n    x = ^b\n"), WHOLE_ARRAY),
+        _borrow("    var b: [2]i32 = [0; 2]\n    var x: i64 = 0\n    x = ^b\n"), WHOLE_ARRAY),
     "assign_array_to_struct_field": (
-        _borrow("    var b: [2]D\n    var h: Holds\n    h.d = ^b\n"), WHOLE_ARRAY),
+        _borrow("    var b: [2]D = [D {}; 2]\n    var h: Holds\n    h.d = ^b\n"), WHOLE_ARRAY),
     "lent_array_into_struct": (
         BORROWS + "fn mk(c:& [2]D) -> i32\n    let d: D = ^c\n    d.x\n\nfn main() -> i32\n    0\n",
         WHOLE_ARRAY),

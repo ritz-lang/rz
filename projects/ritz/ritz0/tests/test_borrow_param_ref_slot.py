@@ -173,7 +173,7 @@ fn go(c:& C, k: i32)
 """ + GO_K,
     "array_literal": "fn go(c:& C)\n    var a: [1]SLOT = [ADDRc]\n    a[0].x = 3\n" + GO,
     "array_fill": "fn go(c:& C)\n    var a: [2]SLOT = [ADDRc; 2]\n    a[1].x = 3\n" + GO,
-    "array_store": "fn go(c:& C)\n    var a: [1]SLOT\n    a[0] = ADDRc\n    a[0].x = 3\n" + GO,
+    "array_store": "fn go(c:& C)\n    var a: [1]SLOT = [ADDRc]\n    a[0] = ADDRc\n    a[0].x = 3\n" + GO,
     "tuple": "fn go(c:& C)\n    let t: (SLOT, i32) = (ADDRc, 1)\n    t.0.x = 3\n" + GO,
     "tuple_return": """\
 fn id(c:& C) -> (SLOT, i32)
@@ -291,7 +291,7 @@ struct A
     ch: @&C
 
 fn go(c:& C, k: i32)
-    var a: A
+    var a: A = A {}
     a.ch = if k == 0
         @&c
     else
@@ -583,7 +583,7 @@ fn id(t:& T, k: i32) -> {slot}
 """ + DROP_MAIN.replace("return BODY", f"let p: {slot} = id(@&t, 0)\n    return p.id"),
         f"array_store_{slot_name}": DROP + f"""\
 fn f(t:& T) -> i32
-    var a: [1]{slot}
+    var a: [1]{slot} = [{addr}t]
     a[0] = {addr}t
     return a[0].id
 """ + DROP_MAIN.replace("BODY", "f(@&t)"),

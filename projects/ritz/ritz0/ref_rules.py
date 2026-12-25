@@ -98,6 +98,15 @@ def view_outlives(view: str, root: str, how: str, scrutinee: str = "") -> str:
     return f"`{view}` borrows from `{root}`, which is {how}; {hint}"
 
 
+# A fn's value that is, or holds, a view of a local root (LANGUAGE_SPEC §13.5),
+# located where `name` was lent.  ritz1 prints the same words (view_life.ritz).
+def view_escapes(name: str, is_param: bool) -> str:
+    if is_param:
+        return (f"cannot return a view of parameter `{name}`: it ends with the fn; "
+                f"take `{name}` by `@` or `@&`, or return an owned value")
+    return f"cannot return a view of local `{name}`: it ends with the fn; return an owned value"
+
+
 # `@x` of a `let`'s own storage where an `@&T` or `:&` goes: the emitter's wording
 # for `@&x` of one, since both ask for the same thing.
 def let_into_mut(name: str) -> str:

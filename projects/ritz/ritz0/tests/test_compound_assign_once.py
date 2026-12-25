@@ -51,7 +51,7 @@ fn sp(p: *S) -> *S
 
 """
 
-_S = "    var s: S\n    s.x = 4\n    s.arr[0] = 1\n    s.arr[1] = 2\n    s.arr[2] = 3\n"
+_S = "    var s: S = S {}\n    s.x = 4\n    s.arr[0] = 1\n    s.arr[1] = 2\n    s.arr[2] = 3\n"
 _PS = "    var t: S\n    var ps: [2]*S = [@s, @t]\n"
 
 PROGRAMS = {
@@ -61,7 +61,7 @@ PROGRAMS = {
     # `name[k] op= v`.
     "index_call": _COUNT + "pub fn main() -> i32\n    var a: [3]i32 = [10, 20, 30]\n"
                   "    a[idx(1)] += 7\n    return a[1] - 27 + calls * 10\n",
-    "nested_index_calls": _COUNT + "pub fn main() -> i32\n    var g: [2][3]i32\n    g[1][2] = 1\n"
+    "nested_index_calls": _COUNT + "pub fn main() -> i32\n    var g: [2][3]i32 = [ [0; 3]; 2]\n    g[1][2] = 1\n"
                           "    g[idx(1)][idx(2)] -= 8\n    return g[1][2] + 7 + calls * 5\n",
     # `*p op= v`.
     "deref_call": _COUNT + "pub fn main() -> i32\n    var x: i32 = 20\n"

@@ -76,7 +76,7 @@ fn zero<T>() -> T
     0 as T
 
 fn wrap<A, B>(a: A) -> Pair<A, B>
-    var p: Pair<A, B>
+    var p: Pair<A, B> = Pair<A, B> {}
     p.a = a
     p
 

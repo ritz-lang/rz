@@ -140,7 +140,7 @@ pub struct BlobId
     hash: [32]u8
 
 pub fn blob_id_zero() -> BlobId
-    var z: BlobId
+    var z: BlobId = BlobId {}
     var i: i32 = 0
     while i < 32
         z.hash[i] = 0
@@ -164,7 +164,7 @@ pub fn blob_id_eq(a: *BlobId, b: *BlobId) -> bool
     true
 
 pub fn blob_id_copy(src: *BlobId) -> BlobId
-    var dst: BlobId
+    var dst: BlobId = BlobId {}
     var i: i32 = 0
     while i < 32
         dst.hash[i] = (*src).hash[i]
@@ -268,7 +268,7 @@ fn is_stub_dir(path: StrView) -> bool
     path.len == 2 and *path.ptr == 47 and *(path.ptr + 1) == 100
 
 pub fn namespace_resolve(ns: *Namespace, path: StrView) -> BlobId
-    var id: BlobId
+    var id: BlobId = BlobId {}
     var i: i32 = 0
     while i < 32
         id.hash[i] = 0

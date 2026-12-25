@@ -46,7 +46,7 @@ struct Grid
     cells: [2][2]Pt
 
 fn big_new() -> Big
-    var b: Big
+    var b: Big = Big {}
     b.n = 1
     return b
 

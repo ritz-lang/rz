@@ -168,7 +168,7 @@ SUM = "var t: i32 = 0\nfor x in {it}\n    t = t + x\nif t != 7\n    return 1\nre
 SEED = (1, 2, 4)
 FILL_V = _new("i32", SEED)
 VH = "struct VH\n    k: i64\n    v: Vec<i32>\n    z: i64\n\n"
-FILL_H = "    var h: VH\n    h.v = vec_new<i32>()\n" + _pushes("h.v", SEED)
+FILL_H = "    var h: VH = VH {}\n    h.v = vec_new<i32>()\n" + _pushes("h.v", SEED)
 OUTER = "struct O\n    n: i32\n    h: VH\n\n"
 # A Vec field of a generic struct.  `B$i32` held a `%Vec$T`.
 # ritz0 cannot monomorphise a generic struct whose field names `Vec<T>` now
@@ -228,7 +228,7 @@ HOLDERS = {
     "field": _in_main("h.v", FILL_H, VH),
     "addr_of_field": _in_main("@h.v", FILL_H, VH),
     "addr_mut_of_field": _in_main("@&h.v", FILL_H, VH),
-    "nested_field": _in_main("o.h.v", "    var o: O\n    o.h.v = vec_new<i32>()\n"
+    "nested_field": _in_main("o.h.v", "    var o: O = O {}\n    o.h.v = vec_new<i32>()\n"
                              + _pushes("o.h.v", SEED), VH + OUTER),
     "field_through_pointer": _callee("h: *VH", "h.v", "f(@h)", FILL_H, VH),
     "field_through_reference": _callee("h: @VH", "h.v", "f(@h)", FILL_H, VH),
@@ -240,7 +240,7 @@ HOLDERS = {
     "addr_of_self_field": (GVEC + VH + "impl VH\n    fn f(self: @VH) -> i32\n"
                            + _body(SUM.format(it="@self.v"), " " * 8) + "\n" + MAIN + FILL_H
                            + "    return h.f()\n"),
-    "pointer_field": _in_main("q.p", FILL_V + "    var q: PH\n    q.p = @v\n", PH),
+    "pointer_field": _in_main("q.p", FILL_V + "    var q: PH = PH {}\n    q.p = @v\n", PH),
     "global": _in_main("gp", _alloc_v(), GV),
     "addr_of_global": _in_main("*gp", _alloc_v(), GV),
     "global_pointer": _in_main("gp", FILL_V + "    gp = @v\n", "var gp: *Vec<i32> = null\n\n"),
@@ -251,7 +251,7 @@ HOLDERS = {
                              "    v.push(a + 1)\n    v.push(a + 3)\n    return v\n\n"),
     "method_call": (GVEC + "struct K\n    n: i32\n\nimpl K\n    fn mk(self: @K) -> Vec<i32>\n"
                     + _body(FILL_V, "    ") + "        return v\n\n" + MAIN
-                    + "    var k: K\n" + _body(SUM.format(it="k.mk()"))),
+                    + "    var k: K = K {}\n" + _body(SUM.format(it="k.mk()"))),
     "field_of_a_call": _in_main("mk().v", "", VH + "fn mk() -> VH\n" + FILL_H + "    return h\n\n"),
     "generic_fn": (GVEC + "fn f<T>(v: @Vec<T>) -> i32\n" + _body(SUM.format(it="v")) + "\n" + MAIN
                    + FILL_V + "    return f<i32>(@v)\n"),
@@ -389,7 +389,7 @@ def test_a_struct_is_walked_at_its_own_stride(run_with, compiler, it, name):
 def test_a_struct_field_vec_is_walked_at_its_stride(run_with, compiler, it):
     pre, values, check = STRUCTS["twenty_four_bytes"]
     program = (GVEC + pre + "struct H\n    k: i32\n    v: Vec<S>\n\n" + MAIN
-               + "    var h: H\n    h.v = vec_new<S>()\n" + _pushes("h.v", values)
+               + "    var h: H = H {}\n    h.v = vec_new<S>()\n" + _pushes("h.v", values)
                + _body(_walk(it, 3, check)))
     assert run_with(compiler, "field", program) == 0
 
@@ -409,7 +409,7 @@ POINTERS = {
              "        var w: u8 = *x\n        if w != 200\n            if w != 201\n"
              "                return 1\n        t = t + 1\n    if t != 2\n        return 2\n"
              "    return 0\n"),
-    "struct": (GVEC + "struct P\n    a: i64\n    b: i32\n\n" + MAIN + "    var p: P\n    p.b = 5\n"
+    "struct": (GVEC + "struct P\n    a: i64\n    b: i32\n\n" + MAIN + "    var p: P = P {{}}\n    p.b = 5\n"
                "    var v: Vec<*P> = vec_new<*P>()\n    v.push(@p)\n    var t: i32 = 0\n"
                "    for x in {it}\n        t = t + x.b\n    if t != 5\n        return 1\n"
                "    return 0\n"),
@@ -665,7 +665,7 @@ PUSHES = {
     "pointer_param": _trips_in("v: *Vec<i32>", "v", "v", "f(@v)"),
     "field": (GVEC + VH + MAIN + FILL_H + "    var p: *Vec<i32> = @h.v\n"
               + _body(_TRIPS.format(it="h.v", place="(*p)"))),
-    "nested_field": (GVEC + VH + OUTER + MAIN + "    var o: O\n    o.h.v = vec_new<i32>()\n"
+    "nested_field": (GVEC + VH + OUTER + MAIN + "    var o: O = O {}\n    o.h.v = vec_new<i32>()\n"
                      + _pushes("o.h.v", SEED) + "    var p: *Vec<i32> = @o.h.v\n"
                      + _body(_TRIPS.format(it="o.h.v", place="(*p)"))),
     "field_through_pointer": _trips_in("h: *VH", "h.v", "h.v", "f(@h)", FILL_H, VH),
@@ -684,7 +684,7 @@ PUSHES = {
     "addr_of_field": GVEC + VH + MAIN + FILL_H + _body(_TRIPS.format(it="@h.v", place="h.v")),
     "addr_of_global": (GVEC + GV + MAIN + _alloc_v()
                        + _body(_TRIPS_AT.format(it="*gp", place="(*gp)"))),
-    "pointer_field": (GVEC + PH + MAIN + FILL_V + "    var q: PH\n    q.p = @v\n"
+    "pointer_field": (GVEC + PH + MAIN + FILL_V + "    var q: PH = PH {}\n    q.p = @v\n"
                       + _body(_TRIPS.format(it="q.p", place="v"))),
     "deref": (GVEC + MAIN + FILL_V + "    var p: *Vec<i32> = @v\n"
               + _body(_TRIPS.format(it="*p", place="v"))),
@@ -701,7 +701,7 @@ PUSHES = {
     "field_behind_a_box": (GVEC + "struct Box<T>\n    ptr: *T\n\n"
                            "impl<T> Deref for Box<T>\n    fn deref(self: @Box<T>) -> @T\n"
                            "        @*self.ptr\n\n" + VH + MAIN + FILL_H
-                           + "    var b: Box<VH>\n    b.ptr = @h\n"
+                           + "    var b: Box<VH> = Box<VH> {}\n    b.ptr = @h\n"
                            + _body(_TRIPS.format(it="b.v", place="h.v"))),
 }
 @pytest.mark.integration
@@ -779,7 +779,7 @@ def _moves(it: str, place: str) -> str:
 
 
 _EIGHT = "    var v: Vec<i32> = vec_new<i32>()\n    for k in 0..8\n        v.push(1)\n"
-_EIGHT_H = "    var h: VH\n    h.v = vec_new<i32>()\n    for k in 0..8\n        h.v.push(1)\n"
+_EIGHT_H = "    var h: VH = VH {}\n    h.v = vec_new<i32>()\n    for k in 0..8\n        h.v.push(1)\n"
 MOVES = {
     "local": (GVEC + MAIN + _EIGHT + "    var p: *Vec<i32> = @v\n"
               + _body(_moves("v", "(*p)"))),
@@ -1058,7 +1058,7 @@ def test_a_span_of_a_wider_element(run_with, compiler):
 @pytest.mark.parametrize("compiler", RITZ1S)
 def test_a_users_as_bytes_is_not_a_span(compile_with, compiler):
     program = ("struct U\n    n: i32\n\nimpl U\n    fn as_bytes(self: @U) -> i32\n        return 1\n\n"
-               + MAIN + "    var u: U\n    var t: i32 = 0\n    for b in u.as_bytes()\n"
+               + MAIN + "    var u: U = U {}\n    var t: i32 = 0\n    for b in u.as_bytes()\n"
                "        t = t + 1\n    return t\n")
     comp, ll, _ = compile_with(compiler, "user", program)
     _is_refused(comp, ll, "error: " + UNSUPPORTED, program)
@@ -1067,20 +1067,20 @@ def test_a_users_as_bytes_is_not_a_span(compile_with, compiler):
 # Not a header, whatever it looks like.  ritz0 runs the first, as anything that
 # opens with a pointer and an integer; ritz1 only takes the types it knows.
 NOT_A_HEADER = {
-    "user_struct": ("struct L\n    d: *i32\n    n: i64\n\n" + MAIN + "    var l: L\n    var t: i32 = 0\n"
+    "user_struct": ("struct L\n    d: *i32\n    n: i64\n\n" + MAIN + "    var l: L = L {}\n    var t: i32 = 0\n"
                     "    for x in l\n        t = t + 1\n    return t\n"),
     "len_first": ("struct Vec<T>\n    len: i64\n    data: *T\n\n" + MAIN
-                  + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
+                  + "    var v: Vec<i32> = Vec<i32> {}\n    var t: i32 = 0\n    for x in v\n"
                   "        t = t + 1\n    return t\n"),
     "narrow_len": ("struct Vec<T>\n    data: *T\n    len: i32\n\n" + MAIN
-                   + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
+                   + "    var v: Vec<i32> = Vec<i32> {}\n    var t: i32 = 0\n    for x in v\n"
                    "        t = t + 1\n    return t\n"),
     "no_pointer": ("struct Vec<T>\n    len: i64\n    cap: i64\n    x: T\n\n" + MAIN
-                   + "    var v: Vec<i32>\n    var t: i32 = 0\n    for x in v\n"
+                   + "    var v: Vec<i32> = Vec<i32> {}\n    var t: i32 = 0\n    for x in v\n"
                    "        t = t + 1\n    return t\n"),
-    "no_field": (GVEC + VH + MAIN + "    var h: VH\n    var t: i32 = 0\n    for x in h.nope\n"
+    "no_field": (GVEC + VH + MAIN + "    var h: VH = VH {}\n    var t: i32 = 0\n    for x in h.nope\n"
                  "        t = t + 1\n    return t\n"),
-    "addr_of_pointer_field": (GVEC + PH + MAIN + "    var q: PH\n    var t: i32 = 0\n"
+    "addr_of_pointer_field": (GVEC + PH + MAIN + "    var q: PH = PH {}\n    var t: i32 = 0\n"
                               "    for x in @q.p\n        t = t + 1\n    return t\n"),
     "scalar_call": ("fn mk() -> i32\n    return 1\n\n" + MAIN + "    var t: i32 = 0\n"
                     "    for x in mk()\n        t = t + 1\n    return t\n"),
@@ -1150,9 +1150,9 @@ REFUSED_ELEMENTS = {
     "array": (GVEC + MAIN + "    var v: Vec<[2]i32> = vec_new<[2]i32>()\n" + _T.format(it="v"),
               ELEMENT),
     "pointer_to_an_array": ("struct Vec<T>\n    data: *[2]i32\n    len: i64\n\n" + MAIN
-                            + "    var v: Vec<i32>\n" + _T.format(it="v"), ELEMENT),
+                            + "    var v: Vec<i32> = Vec<i32> {}\n" + _T.format(it="v"), ELEMENT),
     "pointer_to_void": ("struct Vec<T>\n    data: *void\n    len: i64\n\n" + MAIN
-                        + "    var v: Vec<i32>\n" + _T.format(it="v"), ELEMENT),
+                        + "    var v: Vec<i32> = Vec<i32> {}\n" + _T.format(it="v"), ELEMENT),
     "pointer_to_a_pointer": (GVEC + MAIN + "    var v: Vec<**i32> = vec_new<**i32>()\n"
                              + _T.format(it="v"), ELEMENT),
     "pointer_to_a_pointer_to_a_struct": (GVEC + "struct S\n    a: i64\n\n" + MAIN

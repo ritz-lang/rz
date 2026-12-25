@@ -1753,7 +1753,19 @@ let mut x = 5
 Compound assignment operators are `+=`, `-=`, `*=`, `/=`. There is no `%=`,
 `&=`, `|=`, `^=`, `<<=` or `>>=`.
 
-A `var` with no initialiser, `var x: T`, owns nothing yet. When T can be split
+A `var` with no initialiser, `var x: T`, must be written before it's read, on
+every path: §13.6 has the rule, and an array counts as written only when it's
+assigned whole.
+
+```ritz expect-error="`big` may be unwritten: `big` has no initialiser (§13.6)"
+fn larger(a: i32, b: i32) -> i32
+    var big: i32
+    if a > b
+        big = a
+    big           # not written when a <= b
+```
+
+Until then it owns nothing either. When T can be split
 (`splittable`: a struct with no `drop` of its own), it may be written field by
 field: each part with drop glue starts unwritten, and writing every such part
 on every path before x is moved, lent, returned or dropped is enough. LARB
@@ -2744,7 +2756,7 @@ struct H
     a: [3]i32
 
 fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a[0] = 1
     h.a[1] = 2
     h.a[2] = 4
@@ -3817,7 +3829,7 @@ impl<T> DerefMut for Tagged<T>
         @&self.value
 
 fn main() -> i32
-    var t: Tagged<Point>
+    var t: Tagged<Point> = Tagged<Point> {}
     t.tag = 7                   # Tagged's own field
     t.x = 1                     # deref_mut
     t.y += 2                    # deref_mut, once
@@ -3884,7 +3896,7 @@ fn main() -> i32
 ### 7.8 Array Indexing
 
 ```ritz body
-var arr: [4]i32
+var arr: [4]i32 = [0; 4]
 arr[0] = 7              # Index assignment
 let v = arr[0]          # Index access
 ```
@@ -3969,8 +3981,7 @@ fn second_row(p: *[3]i32) -> i32
     r[0]
 
 fn main() -> i32
-    var g: [2][3]i32
-    g[0][1] = 0
+    var g: [2][3]i32 = [ [0; 3]; 2]
     g[1][0] = 4
     bump(@g[0], 1)
     var pts: [3]Point
@@ -4105,7 +4116,7 @@ impl IndexSet for M                             # m[k] = v, which may insert
         self.cells[key] = value
 
 fn main() -> i32
-    var m: M
+    var m: M = M {}
     m[0] = Cell { v: 2 }                        # index_set
     m[1].v = 3                                  # index_mut
     m[0].v + m[1].v - 5                         # index
@@ -4159,7 +4170,7 @@ struct Point
     x: i32
 
 fn main() -> i32
-    var p: Point
+    var p: Point = Point { x: 1 }
     p[0]
 ```
 
@@ -7305,9 +7316,55 @@ fn main() -> i32
     v.len as i32
 ```
 
-A view passed straight into a call, a view of a parameter, a global or a `:&`
-binding, and a view whose root outlives its last read are all legal, and so is
-a view assigned anew before it's read again.
+A function's own locals, its by-value parameters among them, are gone when it
+returns. So a function can't return a value that is, or holds, a view of one:
+in a struct, tuple or enum it builds, an `Option` or `Result` payload, or a
+binding that borrows. The error is where the local was lent:
+
+```ritz expect-error="cannot return a view of parameter `t`: it ends with the fn; take `t` by `@` or `@&`, or return an owned value"
+struct Token
+    value: [16]u8
+    len: i64
+
+fn text_of(t: Token) -> StrView            # `t` is this fn's own copy
+    StrView { ptr: @t.value[0], len: t.len }
+```
+
+```ritz expect-error="cannot return a view of local `args`: it ends with the fn; return an owned value"
+struct Command
+    path: StrView
+    args: [StrView]
+
+fn command(path: StrView, args: [StrView]) -> Command
+    Command { path: path, args: args }
+
+fn shell() -> Command
+    let args: [2]StrView = ["-c", "ls"]
+    command("/bin/sh", @args)              # the Command's `args` views this frame
+```
+
+Taking the parameter by `@` makes it the caller's value:
+
+```ritz
+struct Token
+    value: [16]u8
+    len: i64
+
+fn text_of(t: @Token) -> StrView
+    StrView { ptr: @t.value[0], len: t.len }
+```
+
+A call's result is judged by type here too, and only when it can be nothing
+else. The call must be lent the local with `@x`, or by a method whose `self` is
+an `@T`; the result must view something the local's type owns (its fields, or
+the buffer a type with a `drop` points at); and no other argument may reach the
+same thing from outside the function. A method called on a view passes on what
+the view borrows. An owner that moves out beside a view of it
+(`(s, s.as_view())` with `s` moved) takes the view's target with it.
+
+A view passed straight into a call, a view of an `@T`, `@&T` or `:&` parameter
+or of a global, and a view whose root outlives its last read are all legal, and
+so is a view assigned anew before it's read again.
 
 Nothing else is checked, and each of these can still dangle:
 
@@ -7321,7 +7378,11 @@ Nothing else is checked, and each of these can still dangle:
 - for the return rule: a call's result held in a binding, or passed to another
   call, and a call through a `fn(...)` value; a binding initialised from an `if`
   or `match`, or assigned its reference after its declaration, and a reference
-  taken behind such a binding: `@r.f`.
+  taken behind such a binding: `@r.f`;
+- for a returned view: the result of a call that was passed a view of a local
+  as an argument (`trim(s.as_view())`), or lent the local to change (`@&x`,
+  `:&`), since either fn may keep a copy or hand the buffer over; what a call
+  views in a local's enum payload; and the views in a call's `Err`.
 
 ### 13.6 Drop
 
@@ -7383,8 +7444,48 @@ because there is no old value. Until every path has written it:
   end of its block. An x unwritten whole owns nothing until it is assigned, so
   nothing is dropped and there's no error.
 
-Only drop glue is tracked: a field without it that is read before it's written
-reads whatever the stack held, as any `var` of a copy type does.
+**Every other part must be written before it's read.** The parts of `var x: T`
+are T's fields, followed down through structs and tuples to the first of
+another kind; `StrView` and `Span<T>` split into `ptr` and `len`. Reading a
+place needs each part it covers written on every path to the read, so `x` whole
+needs them all, and `x.f` only its own. The error is at `x`, in the place read.
+
+- `if`, `match` and loops join their paths: a part is written after them only
+  if every path that reaches there wrote it. A path that leaves (`return`,
+  `break`, `continue`, `unreachable`) joins nothing, and only a `break` leaves
+  `loop` or `while true`.
+- An array is one part. Storing an element doesn't write it: assign it whole,
+  or give it an initialiser, such as `[0; N]`. `a.len` isn't a read.
+- Handing a place over to be written counts as writing it: `@&x`, a `:&`
+  argument, an `asm` block's `out` operand, and an `@x` that goes anywhere but
+  an `@T` parameter (a raw pointer, a span, a cast). An `@x` lent to an `@T`
+  parameter or an `@T` receiver is a read, and so is an `asm` block's `in` or
+  `inout` operand.
+- A store through an unwritten pointer or span (`*x.p = v`) reads it.
+- A `defer` body isn't checked.
+
+```ritz expect-error="`crc` may be unwritten: `crc` has no initialiser (§13.6); an element store doesn't write the array: give it one, as `[0; N]`"
+fn table() -> [4]u32
+    var crc: [4]u32
+    crc[0] = 1
+    crc[1] = 7
+    crc                    # nobody wrote elements 2 and 3
+```
+
+```ritz
+struct Range
+    lo: i32
+    hi: i32
+
+fn ordered(a: i32, b: i32) -> Range
+    var r: Range
+    if a < b
+        r.lo = a
+        r.hi = b
+    else
+        r = Range { lo: b, hi: a }
+    r                      # both fields are written on both paths
+```
 
 Code that fills x through a raw pointer says so with a cast: `@x as *U` counts
 as writing every unwritten part of x, from there on. Getting the bytes right is
@@ -7447,7 +7548,7 @@ fn port_of(p: i32) -> i32
     c.port                 # c drops here, and c.fd was never written
 ```
 
-To build a value whose other fields may stay zero, use a struct literal, whose
+To build a value whose other fields are zero, use a struct literal, whose
 omitted fields are zero (§9.2), not a `var` with no initialiser.
 
 Assigning to a move-only field of a binding (`h.t = v`, or deeper,
@@ -9400,7 +9501,7 @@ every secret wipe. Use plain `memzero` for zeroing that only initialises.
 import ritzlib.memory
 
 fn derive(seed: u8) -> u8
-    var key: [32]u8
+    var key: [32]u8 = [0; 32]
     for i in 0..32
         key[i] = seed + i as u8
     let tag: u8 = key[0] ^ key[31]

@@ -44,7 +44,7 @@ var calls: i32 = 0
 
 fn mk() -> R
     calls = calls + 1
-    var r: R
+    var r: R = R {}
     r.x = 1
     r.n[0] = 10
     r.n[1] = 20
@@ -66,7 +66,7 @@ impl R
         self.x = self.x + 1
     fn me(self: @R) -> R
         calls = calls + 1
-        var r: R
+        var r: R = R {}
         r.x = self.x + 1
         return r
 
@@ -100,7 +100,7 @@ fn suma(a: @[3]i32) -> i32
 # 320 bytes: returned through sret (SRET_MIN_BYTES, #3181).
 fn mkbig() -> [40]i64
     calls = calls + 1
-    var a: [40]i64
+    var a: [40]i64 = [0; 40]
     a[0] = 5
     a[39] = 7
     return a
@@ -122,13 +122,13 @@ struct O
 
 fn mo() -> O
     calls = calls + 1
-    var o: O
+    var o: O = O {}
     o.r.x = 1
     return o
 
 fn mra() -> [2]R
     calls = calls + 1
-    var a: [2]R
+    var a: [2]R = [R {}; 2]
     a[1].x = 1
     a[1].n[2] = 30
     return a
@@ -194,7 +194,7 @@ REFUSED = {
     "store_field": ("^mk().x = 1", ref_rules.STORE_INTO_TEMP),
     "store_elem": ("^mk().n[1] = 3", ref_rules.STORE_INTO_TEMP),
     "store_compound": ("^mk().x += 1", ref_rules.STORE_INTO_TEMP),
-    "store_method_temp": ("var k: R\n^k.me().x = 4", ref_rules.STORE_INTO_TEMP),
+    "store_method_temp": ("var k: R = R {}\n^k.me().x = 4", ref_rules.STORE_INTO_TEMP),
     "mut_self_ref": ("^mk().bump()", ref_rules.MUT_SELF_ON_TEMP),
     "mut_self_borrow": ("^mk().tick()", ref_rules.MUT_SELF_ON_TEMP),
     # A field of the temporary is in it: the store is as lost.
@@ -203,13 +203,13 @@ REFUSED = {
     # So is an element of an array temporary: it reads as a field
     # does, and a store into it is as lost.
     "store_array_elem_field": ("^mra()[1].x = 3", ref_rules.STORE_INTO_TEMP),
-    "store_array_elem": ("var k: R\n^mra()[1] = k", ref_rules.STORE_INTO_TEMP),
+    "store_array_elem": ("var k: R = R {}\n^mra()[1] = k", ref_rules.STORE_INTO_TEMP),
     "mut_self_array_elem": ("^mra()[1].bump()", ref_rules.MUT_SELF_ON_TEMP),
     # `@` that outlives the statement.
     "addr_let": ("let p: @R = ^@mk()\nif p.x != 1\n    return 1", ref_rules.ADDR_OF_TEMP),
     "addr_mut_let": ("let p: @&R = ^@&mk()\np.x = 2", ref_rules.ADDR_OF_TEMP),
     "addr_elem_let": ("let p: *i32 = ^@mk().n[1]\nif *p != 20\n    return 1", ref_rules.ADDR_OF_TEMP),
-    "addr_field_store": ("var b: Box\nb.p = ^@mk().x", ref_rules.ADDR_OF_TEMP),
+    "addr_field_store": ("var b: Box = Box {}\nb.p = ^@mk().x", ref_rules.ADDR_OF_TEMP),
     # A struct literal's field is no call's argument: the Box outlives it.
     "addr_struct_lit": ("let b = Box { p: ^@mk().n[2] }", ref_rules.ADDR_OF_TEMP),
     # An element of a Span returned by value is refused as ritz1 refuses it.
@@ -272,7 +272,7 @@ RUNS = {
     "arg_field": "if at(@mk().x) != 1\n    return 1",
     "arg_elem": "if at(@mk().n[1]) != 20\n    return 1",
     "arg_raw_ptr": "if raw(@mk().n[2]) != 30\n    return 1",
-    "arg_method_temp": "var k: R\nk.x = 4\nif look(@k.me()) != 5\n    return 1",
+    "arg_method_temp": "var k: R = R {}\nk.x = 4\nif look(@k.me()) != 5\n    return 1",
     "arg_of_method": "var s = Sink { k: 100 }\nif s.see(@mk()) != 101\n    return 1",
     "arg_with_others": "if two(@mk(), 3) != 33\n    return 1",
     "arg_nested": "if two(@mk(), look(@mk())) != 31\n    return 1",

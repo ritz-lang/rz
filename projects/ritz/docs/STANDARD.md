@@ -482,8 +482,9 @@ let p: *u8 = "hello"
 
 **Status: ENFORCED**
 
-A function doesn't return a reference to its own local. Return the value, or
-take the destination as `@&T` (LARB R2, #2340).
+A function doesn't return a reference to its own local, nor a value holding a
+view of one, a by-value parameter included (LANGUAGE_SPEC §13.5). Return the
+value, or take the destination as `@&T` (LARB R2, #2340).
 
 ```ritz expect-error="cannot return a reference to local `c`: it ends with the fn"
 struct Counter
@@ -1171,10 +1172,10 @@ directory. See [`TESTING.md`](TESTING.md) for the harness.
 
 **Status: ADVISORY**
 
-`var x: i32` with no initialiser compiles, so this is up to review. Use
-`[0; N]` for an array: ritz0 lowers a large fill to a `memset`, so it costs no
-more than leaving the array uninitialised. Use `let` unless the binding is
-reassigned.
+A read of a `var` that some path hasn't written is an error (LANGUAGE_SPEC
+§13.6), but `var x: i32` alone compiles, so giving it a value is up to review.
+Use `[0; N]` for an array: storing elements never counts as writing it. Use
+`let` unless the binding is reassigned.
 
 ```ritz body
 var count: i64 = 0

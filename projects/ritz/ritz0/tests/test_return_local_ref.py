@@ -13,7 +13,7 @@ an error to return:
 
 This is a check for the definite case. A `var` stops being definite once it's
 written or has its address taken, or inside a loop it was declared outside: the
-loop can reach a later write first.
+loop can reach a later write first. VIEWS are what the walk over views adds.
 
 Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
@@ -33,7 +33,7 @@ ritz1s, as it was.
 
 import pytest
 
-from ref_rules import returns_local
+from ref_rules import returns_local, view_escapes
 from test_ref_into_value import COMPILERS, _ids, _main, _run
 from test_table_rows import assert_refusals, assert_runs
 
@@ -302,8 +302,6 @@ ALLOWED = {
     # A `var` that may hold something else isn't definite.
     "var_written_first": ("fn g(p: @C) -> @C\n    var d = C { x: 1 }\n    var r = @d\n    r = p\n    return r\n",
                           "let r = g(@c)\n    c.x = r.x + 3", 4),
-    "var_written_in_an_arm": ("fn g(p: @C, b: i32) -> @C\n    var d = C { x: 1 }\n    var r = @d\n    if b > 0\n"
-                              "        r = p\n    return r\n", "let r = g(@c, 1)\n    c.x = r.x + 4", 5),
     "var_written_in_a_loop": ("fn g(n: *Node) -> *Node\n    var head = Node { next: n, x: 0 }\n"
                               "    var cur: *Node = @head\n    while cur.next != null\n"
                               "        cur = cur.next\n    return cur\n",
@@ -328,6 +326,25 @@ ALLOWED = {
 # ritz1 stores a nested `-> @C` result as a `C`, which clang refuses.
 UNCHECKED_GAPS = {}
 
+# What a view holds is followed further than a bare reference (view_life.py):
+# into a call's result, an aggregate, and a `var` written on some path.
+VIEWS = {
+    "a_reference_in_a_field": ("fn f() -> @C\n" + C1 + "    let h = H { p: null, r: @^c }\n    return h.r\n", "c"),
+    "a_call_result_held": ("fn f() -> @C\n" + C1 + "    let r = sid(@^c)\n    return r\n", "c"),
+    "an_arm_held": ("fn f(b: i32, p: @C) -> @C\n" + C1 + "    let r: @C = if b > 0\n        @^c\n    else\n"
+                    "        p\n    return r\n", "c"),
+    "assigned_not_initialised": ("fn f() -> @C\n" + C1 + "    var r: @C = null\n    r = @^c\n    return r\n", "c"),
+    "a_fn_value": ("fn f(g: fn(@C) -> @C) -> @C\n" + C1 + "    return g(@^c)\n", "c"),
+    "in_a_span": ("import ritzlib.span\n\nfn g(s: Span<i32>) -> Span<i32>\n    s\n\n"
+                  "fn f() -> Span<i32>\n    var a: [2]i32 = [1, 2]\n    return g(@^a)\n", "a"),
+    "in_an_option": ("import ritzlib.option\n\nfn f() -> Option<@C>\n" + C1 + "    return Some(@^c)\n", "c"),
+    "var_written_in_an_arm": ("fn f(p: @C, b: i32) -> @C\n    var d = C { x: 1 }\n    var r = @^d\n    if b > 0\n"
+                              "        r = p\n    return r\n", "d"),
+    # Lent where nothing can point it elsewhere.
+    "var_lent_to_be_read": ("fn s(q: @@C)\n    pass\n\nfn f(p: @C, b: i32) -> @C\n    var d = C { x: 1 }\n    var r = @^d\n"
+                            "    if b > 0\n        r = p\n    s(@r)\n    return r\n", "d"),
+}
+
 # Compiles, and that's all that's asked: §13.5 says these aren't checked, and most
 # of them dangle. A row here that starts failing means the check has grown past
 # what the ruling asks.
@@ -335,9 +352,7 @@ NOT_CHECKED = {
     "a_cast": "fn f() -> *C\n" + C1 + "    return (@c as *u8) as *C\n",
     "a_cast_binding": "fn f() -> *u8\n" + C1 + "    let p = @c as *u8\n    return p\n",
     "a_stored_reference": "fn f(h: @&H) -> *C\n" + C1 + "    h.p = @c\n    return h.p\n",
-    "a_reference_in_a_field": "fn f() -> @C\n" + C1 + "    let h = H { p: null, r: @c }\n    return h.r\n",
     "a_reference_in_a_global": "fn f() -> @C\n" + C1 + "    GR = @c\n    return GR\n",
-    "a_call_result_held": "fn f() -> @C\n" + C1 + "    let r = sid(@c)\n    return r\n",
     "a_call_of_a_call": "fn f() -> @C\n" + C1 + "    return sid(sid(@c))\n",
     # An `@T` param takes an address-returning call or method as is.
     "a_call_of_a_method": "fn f() -> @C\n" + C1 + "    return sid(c.me())\n",
@@ -345,14 +360,8 @@ NOT_CHECKED = {
     "a_call_of_a_mutable_call":"fn f() -> @C\n" + C1 + "    var d = C { x: 1 }\n    return sid(id(@&d))\n",
     "a_raw_call": "fn f() -> *C\n" + C1 + "    return rawid(@c)\n",
     "a_raw_method": "fn f() -> *C\n" + C1 + "    return c.raw()\n",
-    "an_arm_held": "fn f(b: i32, p: @C) -> @C\n" + C1 + "    let r: @C = if b > 0\n        @c\n    else\n        p\n    return r\n",
-    "assigned_not_initialised": "fn f() -> @C\n" + C1 + "    var r: @C = null\n    r = @c\n    return r\n",
     "behind_a_held_reference": "fn f(w: W) -> @i32\n    let r = @w.c\n    return @r.x\n",
     "a_pointer_as_an_integer": "fn f() -> *C\n" + C1 + "    let n: i64 = @c as i64\n    return n\n",
-    "a_fn_value": "fn f(g: fn(@C) -> @C) -> @C\n" + C1 + "    return g(@c)\n",
-    "in_a_span": ("import ritzlib.span\n\nfn g(s: Span<i32>) -> Span<i32>\n    s\n\n"
-                  "fn f() -> Span<i32>\n    var a: [2]i32 = [1, 2]\n    return g(@a)\n"),
-    "in_an_option": "import ritzlib.option\n\nfn f() -> Option<@C>\n" + C1 + "    return Some(@c)\n",
 }
 
 
@@ -366,7 +375,9 @@ def _refusal_rows():
                                                                     returns_local(table[site][1]))
             for prefix, table in (("address", ADDRESSES), ("landing", LANDINGS),
                                   ("binding", BINDINGS), ("call", CALLS))
-            for site in _ids(table)}
+            for site in _ids(table)} | {
+        f"a_view_of_a_local_is_refused[{site}]": (_wrap(VIEWS[site][0]), view_escapes(VIEWS[site][1], False))
+        for site in _ids(VIEWS)}
 
 
 def _allowed_rows():

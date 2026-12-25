@@ -1,6 +1,7 @@
 """
-A view must not outlive the value it borrows from (LANGUAGE_SPEC §13.5's second
-rule, AGAST #6246).
+What a local holds at each point of a fn body, for two rules: a view must not
+outlive the value it borrows from (LANGUAGE_SPEC §13.5's second rule), and a
+local must be written before it's read (§13.6, init_parts.py).
 
 A **view type** is `StrView`, `Span<T>`, `@T` or `@&T`, or a struct, enum,
 tuple, array or generic argument holding one. A raw `*T` isn't one.
@@ -20,21 +21,26 @@ that borrows from a gone root, on any path, is an error at the read naming
 both. The walk is flow-sensitive: branches join, a path that leaves (`return`,
 `break`, `continue`) joins nothing after it, and a loop body runs until what
 reaches its head stops changing, so a view read at the top of an iteration
-sees the last iteration's root.
+sees the last iteration's root. A fn's value that borrows from any local root,
+by-value parameters included, is an error where the root was lent: every one
+goes as the fn returns.
 
 Not checked: a view stored through a reference or pointer, in a global, or by
 a callee (`v.push(s.as_view())`); a part of a root moved out (`h.s`); `defer`
-bodies. ritz1's twin is view_life.ritz, and test_view_outlives_root.py holds
-all three compilers to the same words.
+bodies. ritz1's twin is view_life.ritz; test_view_outlives_root.py,
+test_view_escapes_fn.py and test_read_before_write.py hold all three compilers
+to the same words.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set, Tuple
 
+import init_parts
 import ritz_ast as rast
 from match_place import Matched, write_reaches
-from move_state import OwnershipError, _is_lending_param, _type_key
-from ref_rules import view_outlives
+from move_state import OwnershipError, _is_lending_param, _subst, _type_key
+from ref_rules import view_escapes, view_outlives
+from unreachable_call import is_unreachable_call
 
 
 @dataclass(eq=False)
@@ -47,6 +53,15 @@ class _Binding:
     lent: bool = False
     # The match that bound it, for a payload.
     matched: Optional[Matched] = None
+    # Its type where it was lent: `ty`, or a payload's as the typing pass has it.
+    lent_as: Optional[rast.Type] = None
+    # A parameter; `name:& T` holds the caller's place, not one of its own.
+    is_param: bool = False
+    is_borrow: bool = False
+    # A `var` with no initialiser: the parts it's written by (init_parts.py),
+    # and the bit of the first in State.unwritten.
+    parts: List[init_parts.Part] = field(default_factory=list)
+    first_part: int = 0
 
 
 @dataclass(frozen=True)
@@ -60,26 +75,75 @@ class _Gone:
     pending: bool = False
 
 
-# What a value borrows from: (root, None) while the root lives, (root, gone)
-# after. A tuple, in the order the roots were met, so reports are stable.
-Roots = Tuple[Tuple[_Binding, Optional[_Gone]], ...]
-State = Dict[_Binding, Roots]
+@dataclass(frozen=True)
+class _Root:
+    """A borrow of `binding`: `gone` is None while it lives. `at` is where it
+    was first lent, and `sure` is whether the value can only be that borrow: a
+    call's result may be something else its fn could reach. Two borrows that
+    differ only in those are one."""
+    binding: _Binding
+    gone: Optional[_Gone]
+    at: rast.Span = field(compare=False)
+    sure: bool = field(default=True, compare=False)
+
+    @property
+    def pending(self) -> bool:
+        return self.gone is not None and self.gone.pending
+
+
+# What a value borrows from, in the order the roots were met, so reports are
+# stable.
+Roots = Tuple[_Root, ...]
 
 NONE: Roots = ()
 
 
+@dataclass
+class State:
+    """What each binding borrows from, and the parts no path here has surely
+    written: a bit each (_Binding.first_part)."""
+    borrows: Dict[_Binding, Roots] = field(default_factory=dict)
+    unwritten: int = 0
+
+    def copy(self) -> 'State':
+        return State(dict(self.borrows), self.unwritten)
+
+
 def _union(*sets: Roots) -> Roots:
-    out: List = []
+    out: List[_Root] = []
     for s in sets:
         for entry in s:
             if entry not in out:
                 out.append(entry)
+            elif entry.sure:
+                i = out.index(entry)
+                if not out[i].sure:
+                    out[i] = entry
     return tuple(out)
+
+
+@dataclass(frozen=True)
+class _Viewed:
+    """What a view points at: a `ty`, or a `run` of them (StrView, Span<T>)."""
+    ty: rast.Type
+    run: bool
+
+
+@dataclass(frozen=True)
+class _Lender:
+    """An argument or receiver of a call: `ty` is its place's type when it's
+    lent (`owns`), else its value's. A `held` one the fn could keep for
+    itself: a place lent mutably (`s.into_view()` hands out the buffer), or
+    a view passed as an argument (`keep(s.as_view())` may copy it)."""
+    roots: Roots
+    ty: Optional[rast.Type]
+    owns: bool
+    held: bool
 
 
 def _strip(roots: Roots) -> Roots:
     """`roots` less the moves in flight."""
-    return tuple(e for e in roots if e[1] is None or not e[1].pending)
+    return tuple(r for r in roots if not r.pending)
 
 
 def _at(span) -> str:
@@ -108,20 +172,32 @@ class ViewLife:
         self.mc = mc
         self.types = mc.types
         self.errors: List[OwnershipError] = []
-        self.state: Optional[State] = {}
+        self.escapes: List[OwnershipError] = []
+        self.state: Optional[State] = State()
         self.scope = _Scope(None)
         self._fn: Optional[rast.FnDef] = None
+        # A type parameter in scope -> the methods its bounds give it.
+        self._bound_methods: Dict[Tuple[str, str], List[rast.Param]] = {}
+        self._traits: Dict[str, rast.TraitDef] = {}
         self._reported: Set[Tuple[int, _Gone]] = set()
+        self._escaped: Set[_Binding] = set()
+        self._read_unwritten: Set[int] = set()
+        self._part_count = 0
+        self._decl_parts: Dict[int, Tuple[int, List[init_parts.Part]]] = {}
         # Per open loop: the states at its `break`s and `continue`s.
         self._loops: List[Dict[str, List[State]]] = []
 
     def check(self, module: rast.Module) -> List[OwnershipError]:
+        self._traits = {i.name: i for i in module.items if isinstance(i, rast.TraitDef)}
         for item in module.items:
             if isinstance(item, rast.FnDef):
                 self._check_fn(item)
             elif isinstance(item, rast.ImplBlock):
                 for m in item.methods:
                     self._check_fn(m)
+        # §13.5's return rule on a bare reference is the typing pass's.
+        if not self.mc.typed or not self.mc.typed.errors:
+            self.errors += self.escapes
         return self.errors
 
     # ---- types ---------------------------------------------------------------
@@ -175,61 +251,131 @@ class ViewLife:
     # ---- state ---------------------------------------------------------------
 
     def _copy(self) -> Optional[State]:
-        return None if self.state is None else dict(self.state)
+        return None if self.state is None else self.state.copy()
 
     @staticmethod
     def _join(states) -> Optional[State]:
         live = [s for s in states if s is not None]
         if not live:
             return None
-        out: State = {}
+        out = State()
         for s in live:
-            for b, roots in s.items():
-                out[b] = _union(out.get(b, NONE), roots)
+            out.unwritten |= s.unwritten
+            for b, roots in s.borrows.items():
+                out.borrows[b] = _union(out.borrows.get(b, NONE), roots)
         return out
 
     def _kill(self, root: _Binding, gone: _Gone, *pending: Roots) -> List[Roots]:
         """`root` is gone: so is every borrow of it, in the state and in
         `pending` (values in flight, an arm's tail); those come back."""
         def kill(roots: Roots) -> Roots:
-            return tuple((r, gone if r is root and g is None else g) for r, g in roots)
+            return tuple(replace(r, gone=gone) if r.binding is root and r.gone is None else r
+                         for r in roots)
         if self.state is not None:
-            for b in list(self.state):
-                self.state[b] = kill(self.state[b])
+            for b, roots in self.state.borrows.items():
+                self.state.borrows[b] = kill(roots)
         return [kill(p) for p in pending]
 
     def _settle(self, roots: Roots) -> Roots:
         """A value that leaves the fn's locals (a call's argument, a return):
         a root moved in it is gone for every view of it."""
-        for root, gone in roots:
-            if gone is not None and gone.pending:
-                self._kill(root, _Gone(gone.how))
+        for r in roots:
+            if r.pending:
+                self._kill(r.binding, _Gone(r.gone.how))
         return _strip(roots)
 
     def _reroot(self, roots: Roots, owner: _Binding) -> Roots:
         """A value stored in local `owner`: a root moved in it now lives as
         long as `owner` does, and so do the views of it (the heap a `String`
         or `Vec` owns moves with it)."""
-        moved = [r for r, g in roots if g is not None and g.pending]
+        moved = [r.binding for r in roots if r.pending]
         def move(rs: Roots) -> Roots:
-            return _union(tuple((owner if r in moved and g is None else r, g) for r, g in rs))
+            return _union(tuple(replace(r, binding=owner) if r.binding in moved and r.gone is None else r
+                                for r in rs))
         if moved and self.state is not None:
-            for b in list(self.state):
-                self.state[b] = move(self.state[b])
+            for b, held in self.state.borrows.items():
+                self.state.borrows[b] = move(held)
         return move(_strip(roots))
 
     def _use(self, b: _Binding, span) -> None:
         if self.state is None:
             return
-        for root, gone in self.state.get(b, NONE):
-            if gone is None or gone.pending:
+        for r in self.state.borrows.get(b, NONE):
+            if r.gone is None or r.pending:
                 continue
-            key = (id(b), gone)
+            key = (id(b), r.gone)
             if key not in self._reported:
                 self._reported.add(key)
                 self.errors.append(OwnershipError(
-                    view_outlives(b.name, root.name, gone.how, gone.scrutinee), span))
+                    view_outlives(b.name, r.binding.name, r.gone.how, r.gone.scrutinee), span))
             return
+
+    def _escape(self, roots: Roots) -> Roots:
+        """`roots`, borrowed by the fn's value: a local one is an error. One
+        that moved out with the value lives on; one read after it went was
+        reported there."""
+        fn_type = self._fn.ret_type
+        if self.state is None or fn_type is None or not self._is_view(fn_type):
+            return roots
+        moved = [r.binding for r in roots if r.pending]
+        told = [gone for _b, gone in self._reported]
+        viewed = self._targets(fn_type)
+        for r in roots:
+            b = r.binding
+            if not r.sure or b in moved or b.is_borrow or b in self._escaped or r.gone in told:
+                continue
+            if not self._owns(b.lent_as, viewed):
+                continue
+            self._escaped.add(b)
+            self.escapes.append(OwnershipError(view_escapes(b.name, b.is_param), r.at))
+        return roots
+
+    # ---- definite initialisation (init_parts.py) -------------------------------
+
+    def _start_unwritten(self, b: _Binding, decl: rast.Stmt, ty: Optional[rast.Type]) -> None:
+        """`decl` is `var b: ty` with no initialiser. A loop body's keeps its
+        parts from one walk to the next."""
+        if id(decl) not in self._decl_parts:
+            self._decl_parts[id(decl)] = (self._part_count, init_parts.parts_of(self.types, ty))
+            self._part_count += len(self._decl_parts[id(decl)][1])
+        b.first_part, b.parts = self._decl_parts[id(decl)]
+        if self.state is not None:
+            self.state.unwritten |= ((1 << len(b.parts)) - 1) << b.first_part
+
+    def _parts_at(self, place: rast.Expr) -> Optional[init_parts.Place]:
+        """The parts of an uninitialised `var` that `place` covers or is in."""
+        steps: List[rast.Expr] = []
+        while isinstance(place, (rast.Field, rast.Index, rast.Grouped)):
+            if not isinstance(place, rast.Grouped):
+                steps.append(place)
+            place = place.expr
+        if not isinstance(place, rast.Ident):
+            return None
+        b = self.scope.lookup(place.name)
+        if b is None or not b.parts:
+            return None
+        return init_parts.Place(b, place.span, steps[::-1])
+
+    def _read_parts(self, place: rast.Expr) -> None:
+        """`place` is read: each part it covers must be written by now."""
+        at = self._parts_at(place)
+        if at is None or self.state is None or at.binding.first_part in self._read_unwritten or at.is_array_len():
+            return
+        part = at.first_unwritten(self.state.unwritten)
+        if part is not None:
+            self._read_unwritten.add(at.binding.first_part)
+            self.errors.append(OwnershipError(init_parts.read_before_write(at.binding.name, part), at.span))
+
+    def _write_parts(self, place: rast.Expr) -> None:
+        """`place` is written, or handed over to be."""
+        at = self._parts_at(place)
+        if at is not None and self.state is not None:
+            self.state.unwritten &= ~at.mask()
+
+    def _write_named(self, name: str) -> None:
+        b = self.scope.lookup(name)
+        if b is not None and b.parts and self.state is not None:
+            self.state.unwritten &= ~init_parts.Place(b, None, []).mask()
 
     # ---- scopes --------------------------------------------------------------
 
@@ -237,7 +383,7 @@ class ViewLife:
         b = _Binding(name, ty)
         self.scope.names[name] = b
         if self.state is not None:
-            self.state[b] = roots
+            self.state.borrows[b] = roots
         return b
 
     def _push(self) -> None:
@@ -249,12 +395,13 @@ class ViewLife:
         scope = self.scope
         self.scope = scope.parent
         for b in scope.names.values():
-            if any(r is b and g is not None and g.pending for r, g in tail):
+            if any(r.binding is b and r.pending for r in tail):
                 continue      # moved out as the scope's value
             gone = _Gone(f"dropped at {_at(span)} ({why})", b.scrutinee)
             tail = self._kill(b, gone, tail)[0]
             if self.state is not None:
-                self.state.pop(b, None)
+                self.state.borrows.pop(b, None)
+                self.state.unwritten &= ~init_parts.Place(b, None, []).mask()
         return tail
 
     @staticmethod
@@ -273,38 +420,55 @@ class ViewLife:
         impl = self.mc.method_impl.get(id(fn))
         self.types.set_params(
             list(fn.type_params or []) + list((impl.type_params or []) if impl else []))
+        self._bound_methods = {
+            (param, sig.name): sig.params
+            for owner in (impl, fn) if owner is not None
+            for param, bounds in owner.type_param_bounds.items()
+            for trait in bounds if trait in self._traits
+            for sig in self._traits[trait].methods}
         self._fn = fn
-        self.state = {}
+        self.state = State()
         self.scope = _Scope(None)
+        self._part_count = 0
+        self._decl_parts = {}
+        self._read_unwritten = set()
         try:
             for p in fn.params:
-                self._define(p.name, p.type, NONE)
-            self._settle(self._block(fn.body))
+                b = self._define(p.name, p.type, NONE)
+                b.is_param = True
+                b.is_borrow = p.borrow == rast.Borrow.MUTABLE
+            self._settle(self._escape(self._block(fn.body)))
         finally:
             self.types.set_params(())
             self._fn = None
 
     def _block(self, block: rast.Block) -> Roots:
         """The statements of `block`, in the current scope; its tail's roots."""
+        tail = NONE
         for stmt in block.stmts:
-            self._stmt(stmt)
+            self._settle(tail)
+            # An `unsafe` block's bindings are the enclosing block's.
+            tail = self._block(stmt.body) if isinstance(stmt, rast.UnsafeBlock) else self._stmt(stmt)
         if block.expr is not None:
+            self._settle(tail)
             return self._expr(block.expr)
-        return NONE
+        return tail
 
     def _scoped_block(self, block: rast.Block, why: str) -> Roots:
         self._push()
         tail = self._block(block)
         return self._pop(self._last_span(block), why, tail)
 
-    def _stmt(self, stmt: rast.Stmt) -> None:
+    def _stmt(self, stmt: rast.Stmt) -> Roots:
         if isinstance(stmt, (rast.LetStmt, rast.VarStmt)):
             roots = self._expr(stmt.value) if stmt.value is not None else NONE
             ty = stmt.type or (self._type(stmt.value) if stmt.value is not None else None)
             b = self._define(stmt.name, ty, NONE)
+            if stmt.value is None:
+                self._start_unwritten(b, stmt, ty)
             roots = self._reroot(roots, b)
             if self.state is not None and self._may_view(self.types.resolve(ty)):
-                self.state[b] = roots
+                self.state.borrows[b] = roots
         elif isinstance(stmt, rast.LetTupleStmt):
             roots = self._settle(self._expr(stmt.value))
             for name in stmt.names:
@@ -314,7 +478,7 @@ class ViewLife:
         elif isinstance(stmt, rast.AssertStmt):
             self._settle(self._expr(stmt.condition))
         elif isinstance(stmt, rast.ReturnStmt):
-            self._settle(self._expr(stmt.value))
+            self._settle(self._escape(self._expr(stmt.value)))
             self.state = None
         elif isinstance(stmt, rast.AssignStmt):
             self._assign(stmt.target, stmt.value)
@@ -327,11 +491,18 @@ class ViewLife:
             self._leave('breaks')
         elif isinstance(stmt, rast.ContinueStmt):
             self._leave('continues')
-        # `defer` and `asm`: not checked (module docstring).
+        elif isinstance(stmt, rast.AsmStmt):
+            for operand in stmt.operands:
+                if operand.direction != 'out':
+                    self._read_parts(rast.Ident(operand.span, operand.name))
+            for operand in stmt.operands:
+                self._write_named(operand.name)
+        # `defer`: not checked (module docstring).
+        return NONE
 
     def _leave(self, kind: str) -> None:
         if self._loops and self.state is not None:
-            self._loops[-1][kind].append(dict(self.state))
+            self._loops[-1][kind].append(self.state.copy())
         self.state = None
 
     def _assign(self, target: rast.Expr, value: rast.Expr) -> None:
@@ -344,7 +515,8 @@ class ViewLife:
             self._kill(b, _Gone(f"reassigned at {_at(target.span)}"))
             roots = self._reroot(roots, b)
             if self.state is not None:
-                self.state[b] = roots if self._may_view(self.types.resolve(b.ty)) else NONE
+                self.state.borrows[b] = roots if self._may_view(self.types.resolve(b.ty)) else NONE
+            self._write_parts(target)
             return
         # A store into a part of a local adds to what it borrows.
         self._walk_place(target)
@@ -354,11 +526,15 @@ class ViewLife:
             return
         roots = self._reroot(roots, b)
         if self.state is not None and self._may_view(self._type(target)):
-            self.state[b] = _union(self.state.get(b, NONE), roots)
+            self.state.borrows[b] = _union(self.state.borrows.get(b, NONE), roots)
 
     def _walk_place(self, target: rast.Expr) -> None:
         """The reads in a store's target, `a[i].f`: its index and the base
         behind a reference, not the root it writes into."""
+        if self._through_pointer(target):
+            self._read_parts(target)
+        elif not self._stores_element(target):
+            self._write_parts(target)
         while isinstance(target, (rast.Field, rast.Index, rast.Grouped)):
             if isinstance(target, rast.Index):
                 self._expr(target.index)
@@ -369,10 +545,12 @@ class ViewLife:
     def _loop(self, body: rast.Block, cond: Optional[rast.Expr] = None,
               var: Optional[str] = None, var_roots: Roots = NONE) -> None:
         """A loop: its body runs until the state at its head stops growing."""
+        if isinstance(cond, rast.BoolLit) and cond.value:
+            cond = None      # `loop`
         head = self._copy()
         exits: List[Optional[State]] = []
         for _ in range(8):
-            self.state = dict(head) if head is not None else None
+            self.state = head.copy() if head is not None else None
             frame: Dict[str, List[State]] = {'breaks': [], 'continues': []}
             self._loops.append(frame)
             try:
@@ -423,10 +601,28 @@ class ViewLife:
         if b is None:
             return NONE
         self._use(b, expr.span)
-        roots = self.state.get(b, NONE) if self.state is not None else NONE
+        roots = self.state.borrows.get(b, NONE) if self.state is not None else NONE
         if getattr(expr, 'moves_binding', False):
-            roots = _union(roots, ((b, _Gone(f"moved at {_at(expr.span)}", pending=True)),))
+            gone = _Gone(f"moved at {_at(expr.span)}", pending=True)
+            roots = _union(roots, (_Root(b, gone, expr.span),))
         return roots
+
+    def _read_ident(self, expr: rast.Ident) -> Roots:
+        self._read_parts(expr)
+        return self._ident(expr)
+
+    def _base(self, place: rast.Expr) -> Roots:
+        """The place under a field or index step: only the part the whole
+        place names is read, which its caller has judged."""
+        if isinstance(place, rast.Ident):
+            return self._ident(place)
+        if isinstance(place, rast.Grouped):
+            return self._base(place.expr)
+        if isinstance(place, rast.Field):
+            return self._field_of(place)
+        if isinstance(place, rast.Index):
+            return self._index_of(place)
+        return self._expr(place)
 
     def _place_root(self, place: rast.Expr) -> Optional[_Binding]:
         while isinstance(place, (rast.Field, rast.Index, rast.Grouped, rast.SliceExpr)):
@@ -435,10 +631,16 @@ class ViewLife:
             return self.scope.lookup(place.name)
         return None
 
-    def _lent(self, place: rast.Expr) -> Roots:
+    def _lent(self, place: rast.Expr, reads: bool = False, owns: bool = True) -> Roots:
         """What `@place` borrows from: its root, or what a reference root
-        refers to. Walks the place."""
-        roots = self._expr(place)
+        refers to. Walks the place, `reads` being a loan nothing can write
+        through; any other hands it over to be written. `owns` is whether the
+        borrower can view the place itself, and not just what it views."""
+        roots = self._base(place)
+        if reads or self._through_pointer(place):
+            self._read_parts(place)
+        else:
+            self._write_parts(place)
         root = place
         while isinstance(root, (rast.Field, rast.Index, rast.Grouped, rast.SliceExpr)):
             root = root.expr
@@ -446,9 +648,15 @@ class ViewLife:
         if b is None:
             return roots
         root_ty = self.types.resolve(b.ty) if b.ty is not None else self._type(root)
-        if (b.lent and not self._reads_copy(b, place)) or self._is_ref(root_ty) or self._is_view(root_ty) or self._through_pointer(place):
+        if not reads and self._is_ref(root_ty) and self.state is not None and not self._through_pointer(place):
+            # The borrower may point the reference somewhere else.
+            self.state.borrows[b] = tuple(replace(r, sure=False) for r in self.state.borrows.get(b, NONE))
+        if not owns:
             return roots
-        return _union(roots, ((b, None),))
+        b.lent_as = root_ty
+        if (b.lent and not self._reads_copy(b, place)) or self._is_ref(root_ty) or self._through_pointer(place):
+            return roots
+        return _union(roots, (_Root(b, None, root.span),))
 
     def _reads_copy(self, b: Optional[_Binding], use: rast.Expr) -> bool:
         """`@b` at `use` is lent payload `b`'s own copy: its place, or the
@@ -461,12 +669,25 @@ class ViewLife:
         return False
 
     def _through_pointer(self, place: rast.Expr) -> bool:
-        """A step of `place` reads through a reference or pointer."""
+        """A step of `place` reads through a reference or pointer, or an
+        element of a view."""
         while isinstance(place, (rast.Field, rast.Index, rast.Grouped, rast.SliceExpr)):
-            if self._is_ref(self._type(place.expr)):
+            base = self._type(place.expr)
+            if self._is_ref(base):
+                return True
+            if isinstance(place, rast.Index) and isinstance(base, rast.NamedType) and base.name in ('Span', 'StrView'):
                 return True
             place = place.expr
         return isinstance(place, rast.UnaryOp) and place.op == '*'
+
+    @staticmethod
+    def _stores_element(place: rast.Expr) -> bool:
+        """A store to `place` writes inside an array."""
+        while isinstance(place, (rast.Field, rast.Index, rast.Grouped)):
+            if isinstance(place, rast.Index):
+                return True
+            place = place.expr
+        return False
 
     @staticmethod
     def _root_ident(place: rast.Expr) -> rast.Expr:
@@ -484,7 +705,7 @@ class ViewLife:
         roots = self._expr(expr.operand)
         return roots if expr.op == '*' else self._settle(roots)
 
-    def _arg(self, arg: rast.Expr, param: Optional[rast.Param], targets) -> Roots:
+    def _arg(self, arg: rast.Expr, param: Optional[rast.Param], targets) -> _Lender:
         """What argument `arg` of a call whose result views `targets` can lend
         it: a place lent to a `:&` param or as `@place`, if that place can
         hold what the result views, else what the argument's value borrows."""
@@ -494,9 +715,77 @@ class ViewLife:
         elif param is not None and getattr(param, 'borrow', None) == rast.Borrow.MUTABLE \
                 and not self._is_ref(self._type(arg)):
             place = arg
-        if place is not None and self._can_hold(self._type(place), targets):
-            return self._lent(place)
-        return self._expr(place if place is not None else arg)
+        if place is None:
+            return _Lender(self._expr(arg), self._value_type(arg), owns=False, held=True)
+        roots = self._lent(place, reads=self._only_reads(param), owns=self._can_lend(place, targets))
+        return _Lender(roots, self._type(place), owns=True, held=place is arg or arg.op in ('@&', '&mut'))
+
+    def _sure(self, lenders: List[_Lender], result: Optional[rast.Type]) -> Roots:
+        """What `lenders` lend a call's `result`, each marked `sure` when the
+        result views something the lender has and nothing that outlives the fn
+        could have lent: an owned string can only come from `@local`, but
+        `find(table, @key)` may view the table. What only a `Result`'s error
+        views counts for nothing: errors carry literals. Neither does what a
+        lender keeps in an enum, whose text is often its variant's name."""
+        if isinstance(result, rast.NamedType) and result.name == 'Result' and result.args:
+            result = result.args[0]
+        targets = self._targets(result) or []
+        out: List[_Root] = []
+        for lender in lenders:
+            rest = [other for other in lenders if other is not lender]
+            sure = any(self._has(lender, t) and not any(self._outlives_fn(other, t) for other in rest)
+                       for t in targets)
+            out += [r if sure else replace(r, sure=False) for r in lender.roots]
+        return _union(tuple(out))
+
+    def _has(self, lender: _Lender, target: _Viewed) -> bool:
+        if lender.held:
+            return False
+        if lender.owns:
+            return self._owns(lender.ty, [target], in_enum=False) and not self._views(lender.ty, target)
+        return self._views(lender.ty, target)
+
+    def _views(self, ty: Optional[rast.Type], target: _Viewed) -> bool:
+        return any(v.run == target.run and self._key(v.ty) == self._key(target.ty)
+                   for v in self._targets(ty) or [])
+
+    def _owns_alone(self, ty: Optional[rast.Type], target: _Viewed) -> bool:
+        """`ty` holds a `target` of its own and no view of one, which it could
+        pass on instead."""
+        return self._owns(ty, [target]) and not self._views(ty, target)
+
+    def _key(self, ty: Optional[rast.Type]) -> str:
+        return _type_key(self.types.resolve(ty))
+
+    def _outlives_fn(self, lender: _Lender, target: _Viewed) -> bool:
+        """`lender` may lend a `target` that isn't one of this fn's locals'."""
+        if lender.roots and not any(r.binding.is_borrow for r in lender.roots):
+            return False
+        if lender.owns:
+            return self._can_hold(lender.ty, [target])
+        if isinstance(lender.ty, rast.PtrType):
+            return self._can_hold(lender.ty.inner, [target])
+        # A view's own place isn't lent: only what it views is.
+        viewed = self._targets(lender.ty) if self._is_view(lender.ty) else []
+        return viewed is None or any(self._can_hold(v.ty, [target]) for v in viewed)
+
+    def _value_type(self, arg: rast.Expr) -> Optional[rast.Type]:
+        """`arg`'s type. The typing pass leaves a slice to its slot: one of a
+        view (`text[a..b]`) is a view like it."""
+        ty = self._type(arg)
+        sliced = isinstance(arg, rast.SliceExpr) or isinstance(arg, rast.Index) and isinstance(arg.index, rast.Range)
+        if ty is not None or not sliced:
+            return ty
+        base = self._type(arg.expr)
+        while self._is_ref(base):
+            base = self.types.resolve(base.inner)
+        return base if isinstance(base, rast.NamedType) and base.name in ('Span', 'StrView') else None
+
+    def _only_reads(self, param: Optional[rast.Param]) -> bool:
+        """`param` is an `@T`, which its fn can't write through."""
+        ty = self.types.resolve(param.type) if param is not None else None
+        return isinstance(ty, rast.RefType) and not ty.mutable \
+            and param.borrow != rast.Borrow.MUTABLE
 
     # ---- what a view views ---------------------------------------------------
     #
@@ -505,12 +794,12 @@ class ViewLife:
     # `StrView` views `u8`s, a `Span<T>` and an `@T` view `T`s.
 
     def _targets(self, ty: Optional[rast.Type], seen: Optional[Set[str]] = None):
-        """The types a value of `ty` views, or None when that isn't known."""
+        """What a value of `ty` views (_Viewed), or None when that isn't known."""
         ty = self.types.resolve(ty)
         if ty is None:
             return None
         if isinstance(ty, rast.RefType):
-            return [ty.inner]
+            return [_Viewed(ty.inner, run=False)]
         if isinstance(ty, rast.ArrayType):
             return self._targets(ty.inner, seen)
         if isinstance(ty, rast.TupleType):
@@ -518,9 +807,9 @@ class ViewLife:
         if not isinstance(ty, rast.NamedType) or self.types._is_param(ty):
             return []
         if ty.name == 'StrView':
-            return [rast.NamedType(ty.span, 'u8', [])]
+            return [_Viewed(rast.NamedType(ty.span, 'u8', []), run=True)]
         if ty.name == 'Span':
-            return list(ty.args[:1]) if ty.args else None
+            return [_Viewed(ty.args[0], run=True)] if ty.args else None
         seen = set() if seen is None else seen
         if ty.name in seen:
             return []
@@ -542,11 +831,54 @@ class ViewLife:
             return None
         return [t for p in parts for t in p]
 
+    def _can_lend(self, place: rast.Expr, targets) -> bool:
+        """Can a view of `targets` view into `place` itself, and not just what
+        `place` views?"""
+        ty = self._type(place)
+        if not self._is_view(ty):
+            return self._can_hold(ty, targets)
+        return any(self._owns_alone(ty, t) for t in targets or [])
+
+    def _owns(self, ty: Optional[rast.Type], targets, in_enum: bool = True) -> bool:
+        """Does a value of `ty` surely hold one of `targets` as its own? What
+        it reaches through a reference, or through a raw pointer no `drop` of
+        its type frees, is someone else's; a type that isn't known holds
+        none. `in_enum`: a variant's payload counts."""
+        return targets is not None and any(self._owns_one(ty, t, set(), in_enum) for t in targets)
+
+    def _owns_one(self, ty: Optional[rast.Type], target: _Viewed, seen: Set[str], in_enum: bool) -> bool:
+        ty = self.types.resolve(ty)
+        if ty is None:
+            return False
+        key = self._key(target.ty)
+        if not target.run and _type_key(ty) == key:
+            return True
+        if isinstance(ty, rast.ArrayType):
+            return ty.size != 0 and (self._key(ty.inner) == key
+                                     or self._owns_one(ty.inner, target, seen, in_enum))
+        if isinstance(ty, rast.TupleType):
+            return any(self._owns_one(t, target, seen, in_enum) for t in ty.elements)
+        if not isinstance(ty, rast.NamedType) or self.types._is_param(ty) or _type_key(ty) in seen:
+            return False
+        seen.add(_type_key(ty))
+        if ty.name in self.types.enums:
+            if not in_enum:
+                return False
+            ed = self.types.enums[ty.name]
+            subst = dict(zip(ed.type_params or [], ty.args))
+            parts = [_subst(t, subst) for v in ed.variants for t in v.fields]
+        else:
+            parts = [t for _n, t in self.types.struct_fields(ty)]
+        if self.types.has_own_drop(ty):
+            # What a type frees, it owns: a run of it, as a Vec's buffer is.
+            parts = [rast.ArrayType(t.span, 1, t.inner) if isinstance(t, rast.PtrType) else t for t in parts]
+        return any(self._owns_one(t, target, seen, in_enum) for t in parts)
+
     def _can_hold(self, ty: Optional[rast.Type], targets) -> bool:
         """Can a place of type `ty` hold one of `targets`? Unknown: yes."""
         if targets is None or ty is None:
             return True
-        return any(self._holds(ty, t, set()) for t in targets)
+        return any(self._holds(ty, t.ty, set()) for t in targets)
 
     def _holds(self, ty: Optional[rast.Type], target: rast.Type, seen: Set[str]) -> bool:
         ty = self.types.resolve(ty)
@@ -584,24 +916,37 @@ class ViewLife:
         """`Some(x)`, `Ok(x)`, `Err(x)`: the value holds what it's given."""
         return isinstance(func, rast.Ident) and func.name in ('Some', 'Ok', 'Err')
 
-    def _args(self, args, params, result: Optional[rast.Type], keeps: bool = False) -> Roots:
-        """What a call's arguments lend its result; `keeps`: the result holds
-        the arguments themselves (a variant), so their moves land with it."""
-        out = NONE
-        targets = None if keeps else self._targets(result)
+    def _lenders(self, args, params, result: Optional[rast.Type]) -> List[_Lender]:
+        """A call's arguments, walked: what each lends its `result`."""
+        targets = self._targets(result)
+        out: List[_Lender] = []
         for i, arg in enumerate(args):
             param = params[i] if params is not None and i < len(params) else None
             got = self._arg(arg, param, targets)
-            out = _union(out, got if keeps else self._settle(got))
-        return out if keeps or self._may_view(result) else NONE
+            out.append(replace(got, roots=self._settle(got.roots)))
+        return out
+
+    def _lent_result(self, lenders: List[_Lender], result: Optional[rast.Type]) -> Roots:
+        return self._sure(lenders, result) if self._may_view(result) else NONE
+
+    def _held(self, args) -> Roots:
+        """What a variant built of `args` borrows: it holds the arguments
+        themselves, so their moves land with it."""
+        return _union(*[self._arg(arg, None, None).roots for arg in args])
 
     def _call(self, expr: rast.Call) -> Roots:
         if isinstance(expr.func, rast.Ident) and expr.func.name == 'sizeof':
             return NONE
+        if is_unreachable_call(expr):
+            self.state = None
+            return NONE
         self._expr(expr.func)
         params = (self.mc.fn_params.get(expr.func.name)
                   if isinstance(expr.func, rast.Ident) else None)
-        return self._args(expr.args, params, self._type(expr), self._builds_variant(expr.func))
+        if self._builds_variant(expr.func):
+            return self._held(expr.args)
+        result = self._type(expr)
+        return self._lent_result(self._lenders(expr.args, params, result), result)
 
     def _method_params(self, ty: Optional[rast.Type], method: str) -> Optional[List[rast.Param]]:
         """The params of `ty`'s one method `method`, or None."""
@@ -609,6 +954,8 @@ class ViewLife:
             ty = self.types.resolve(ty.inner)
         if not isinstance(ty, rast.NamedType):
             return None
+        if self.types._is_param(ty):
+            return self._bound_methods.get((ty.name, method))
         cands = self.mc.type_methods.get((ty.name, method)) or []
         return list(cands[0].params) if len(cands) == 1 else None
 
@@ -618,39 +965,58 @@ class ViewLife:
         if isinstance(recv, rast.Ident) and self.scope.lookup(recv.name) is None:
             # `Type.f(..)` or a global's method: every argument is an argument.
             static = self.types.resolve(rast.NamedType(recv.span, recv.name, []))
-            variant = isinstance(static, rast.NamedType) and static.name in self.types.enums
-            return self._args(expr.args, self._method_params(static, expr.method), result, variant)
+            ed = self.types.enums.get(static.name) if isinstance(static, rast.NamedType) else None
+            if ed is not None and any(v.name == expr.method for v in ed.variants):
+                return self._held(expr.args)
+            params = self._method_params(static, expr.method)
+            return self._lent_result(self._lenders(expr.args, params, result), result)
         recv_ty = self._type(recv)
         params = self._method_params(recv_ty, expr.method)
         has_self = bool(params) and params[0].name == 'self'
         lends = has_self and _is_lending_param(params[0])
-        if (self._is_ref(recv_ty) or self._is_view(recv_ty) or not lends or self._lent_payload(recv)
-                or not self._can_hold(recv_ty, self._targets(result))):
-            got = self._settle(self._expr(recv))
+        by_place = lends and not self._is_ref(recv_ty)
+        if by_place:
+            owns = not self._lent_payload(recv) and self._can_lend(recv, self._targets(result))
+            got = self._lent(recv, reads=self._only_reads(params[0]), owns=owns)
         else:
-            got = self._lent(recv)
-        if not self._may_view(result):
-            got = NONE
-        return _union(got, self._args(expr.args, params[1:] if has_self else None, result))
+            got = self._expr(recv)
+        held = lends and not self._only_reads(params[0])
+        receiver = _Lender(self._settle(got), recv_ty, by_place, held)
+        rest = self._lenders(expr.args, params[1:] if has_self else None, result)
+        return self._lent_result([receiver] + rest, result)
 
     def _field(self, expr: rast.Field) -> Roots:
-        roots = self._expr(expr.expr)
+        self._read_parts(expr)
+        return self._field_of(expr)
+
+    def _field_of(self, expr: rast.Field) -> Roots:
+        roots = self._base(expr.expr)
         return roots if self._may_view(self._type(expr)) else NONE
 
     def _index(self, expr: rast.Index) -> Roots:
-        roots = self._expr(expr.expr)
+        if not isinstance(expr.index, rast.Range):
+            self._read_parts(expr)
+        return self._index_of(expr)
+
+    def _index_of(self, expr: rast.Index) -> Roots:
+        if isinstance(expr.index, rast.Range):
+            return self._sliced(expr.expr, expr.index)
+        roots = self._base(expr.expr)
         self._settle(self._expr(expr.index))
         return roots
 
     def _slice(self, expr: rast.SliceExpr) -> Roots:
-        self._settle(self._expr(expr.start))
-        self._settle(self._expr(expr.end))
-        if self._is_view(self._type(expr.expr)):
-            return self._settle(self._expr(expr.expr))
-        if self._is_view(self._type(expr)):
-            return self._lent(expr.expr)
-        self._settle(self._expr(expr.expr))
-        return NONE
+        return self._sliced(expr.expr, expr)
+
+    def _sliced(self, base: rast.Expr, bounds) -> Roots:
+        """`base[a..b]`: a view's slice borrows what the view does, any
+        other's the base."""
+        self._settle(self._expr(bounds.start))
+        self._settle(self._expr(bounds.end))
+        ty = self._type(base)
+        if isinstance(ty, rast.NamedType) and ty.name in ('Span', 'StrView') or self._is_ref(ty):
+            return self._settle(self._expr(base))
+        return self._lent(base)
 
     def _struct_lit(self, expr: rast.StructLit) -> Roots:
         return _union(*[self._expr(v) for _n, v in expr.fields])
@@ -677,7 +1043,7 @@ class ViewLife:
 
     def _leaves(self, expr) -> Roots:
         if getattr(expr, 'value', None) is not None:
-            self._settle(self._expr(expr.value))
+            self._settle(self._escape(self._expr(expr.value)))
         if isinstance(expr, rast.BreakExpr):
             self._leave('breaks')
         elif isinstance(expr, rast.ContinueExpr):
@@ -710,10 +1076,13 @@ class ViewLife:
         outs: List[Optional[State]] = []
         value = NONE
         for arm in expr.arms:
-            self.state = dict(before) if before is not None else None
+            self.state = before.copy() if before is not None else None
             self._push()
+            held = scrut
+            if isinstance(arm.pattern, rast.VariantPattern) and arm.pattern.name == 'Err':
+                held = tuple(replace(r, sure=False) for r in scrut)      # as _sure has it
             for name in self._pattern_names(arm.pattern):
-                b = self._define(name, None, scrut)
+                b = self._define(name, None, held)
                 b.scrutinee, b.lent = hint, lent
                 b.matched = Matched(arm, expr.expr)
             if isinstance(arm.body, rast.Block):
@@ -742,7 +1111,7 @@ class ViewLife:
         return self._scoped_block(expr, "end of block")
 
     EXPRS = {
-        rast.Ident: _ident,
+        rast.Ident: _read_ident,
         rast.UnaryOp: _unary,
         rast.Call: _call,
         rast.MethodCall: _method_call,

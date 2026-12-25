@@ -379,7 +379,7 @@ ORDER_CASES = {
 pub fn main() -> i32
     var src: Big = fresh(5)
     let p: *Big = @src
-    var arr: [2]Big
+    var arr: [2]Big = [Big {}; 2]
     arr[bump_idx(p)] = *p
     return arr[1].count
 """,

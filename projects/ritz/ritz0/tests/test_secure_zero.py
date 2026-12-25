@@ -36,7 +36,7 @@ import ritzlib.span
 
 [[noinline]]
 fn derive(seed: u8) -> i32
-    var key: [37]u8
+    var key: [37]u8 = [1; 37]     # not zero, which the wipe stores
     for i in 0..37
         key[i] = seed + i as u8
     var sum: i32 = 0

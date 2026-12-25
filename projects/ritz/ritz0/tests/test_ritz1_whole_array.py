@@ -53,6 +53,7 @@ import test_table_rows as table_rows
 from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT, _batch_build, _batch_compile, _run
 from test_table_rows import Prefix, Refused, Row, Run, Whole
+from zero_init import zero_locals
 
 COMPILERS = ("ritz0", "ritz1_bootstrap")
 
@@ -193,14 +194,14 @@ def _lines(fn, var, size, indent=""):
 
 def _program(route: str, elem: str, size: int) -> str:
     e = ELEMS[elem]
-    return PRELUDE + ROUTES[route].format(
+    return PRELUDE + zero_locals(ROUTES[route].format(
         ty=f"[{size}]{elem}",
         fill_a=_lines(e["fill"], "a", size),
         check_a=_lines(e["check"], "a", size),
         check_a_method=_lines(e["check"], "a", size, "    "),
         check_b=_lines(e["check"], "b", size),
         check_g=_lines(e["check"], "G", size),
-    )
+    ))
 
 
 GRID = [(r, e, n) for r in ROUTES for e in ELEMS for n in SIZES]
@@ -226,7 +227,7 @@ fn g<T>(a: [3]Box<T>) -> T
     return a[2].v
 
 pub fn main() -> i32
-    var a: [3]Box<i32>
+    var a: [3]Box<i32> = [Box<i32> {}; 3]
     a[2].v = 3
     return g<i32>(a)
 """,
@@ -270,7 +271,7 @@ fn g(a: [4]i32) -> i32
     return a[3]
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a = [0, 0, 0, 3]
     return g(h.a)
 """,
@@ -320,7 +321,7 @@ fn g(a: [100]i32) -> i32
     return a[99]
 
 pub fn main() -> i32
-    var a: [100]i32
+    var a: [100]i32 = [0; 100]
     a[99] = 3
     return g(a)
 """,
@@ -349,7 +350,7 @@ fn g(a: [3]*i32) -> i32
 
 pub fn main() -> i32
     var n: i32 = 3
-    var a: [3]*i32
+    var a: [3]*i32 = [null; 3]
     a[2] = @n
     return g(a)
 """,
@@ -370,7 +371,7 @@ fn g<T>(a: [3]T) -> i32
     return 3
 
 pub fn main() -> i32
-    var a: [3]P
+    var a: [3]P = [P {}; 3]
     return g<P>(a)
 """,
     "static_method": """\
@@ -508,7 +509,7 @@ struct S
 var G: [3]S
 
 pub fn main() -> i32
-    var a: [3]S
+    var a: [3]S = [S {}; 3]
     a[2].y = 3
     G = a
     return G[2].y as i32
@@ -526,7 +527,7 @@ struct H
     a: [4]i32
 
 fn f(a: [4]i32) -> i32
-    var h: H
+    var h: H = H {}
     h.a = a
     return h.a[3]
 
@@ -554,7 +555,7 @@ fn g(a:& [4]i32) -> i32
     return b[3]
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a[3] = 3
     return g(h.a)
 """,
@@ -621,7 +622,7 @@ fn g(a: @[3]S) -> i64
     return b[2].y
 
 pub fn main() -> i32
-    var a: [3]S
+    var a: [3]S = [S {}; 3]
     a[2].y = 3
     return g(@a) as i32
 """,
@@ -688,13 +689,13 @@ fn g(a: [4]i32) -> i32
     return a[3]
 
 pub fn main() -> i32
-    var m: [2][4]i32
+    var m: [2][4]i32 = [ [0; 4]; 2]
     m[1][3] = 3
     return g(m[1])
 """,
     "aoa_row_read": """\
 pub fn main() -> i32
-    var m: [2][4]i32
+    var m: [2][4]i32 = [ [0; 4]; 2]
     m[1][3] = 3
     var r: [4]i32 = m[1]
     return r[3]
@@ -770,7 +771,7 @@ fn f() -> [4]i32
     return a
 
 pub fn main() -> i32
-    var b: [4]i32
+    var b: [4]i32 = [0; 4]
     b = f()
     return b[3]
 """,
@@ -853,7 +854,7 @@ struct P
     y: i64
 
 fn f() -> [3]P
-    var a: [3]P
+    var a: [3]P = [P {}; 3]
     a[2].x = 3
     a[2].y = 4
     return a
@@ -876,7 +877,7 @@ pub fn main() -> i32
 var N: i32 = 3
 
 fn f() -> [2]*i32
-    var a: [2]*i32
+    var a: [2]*i32 = [null; 2]
     a[1] = @N
     return a
 
@@ -897,7 +898,7 @@ pub fn main() -> i32
 """,
     "ret_generic": """\
 fn f<T>(v: T) -> [4]T
-    var a: [4]T
+    var a: [4]T = [v; 4]
     a[3] = v
     return a
 
@@ -960,7 +961,7 @@ fn f() -> [4]i32
     return [0, 0, 0, 3]
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a = f()
     return h.a[3]
 """,
@@ -972,7 +973,7 @@ fn s(p: *[4]i32)
     *p = f()
 
 pub fn main() -> i32
-    var b: [4]i32
+    var b: [4]i32 = [0; 4]
     s(@b)
     return b[3]
 """,
@@ -1030,7 +1031,7 @@ fn s(p: *[4]i32)
     *(p + 1) = a
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     s(@b as *[4]i32)
     return b[7]
 """,
@@ -1040,7 +1041,7 @@ fn s(p: *[4]i32)
     *((p + 2) - 1) = a
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     s(@b as *[4]i32)
     return b[7]
 """,
@@ -1050,7 +1051,7 @@ fn s(p: *[4]i32) -> i32
     return c[3]
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     b[7] = 3
     return s(@b as *[4]i32)
 """,
@@ -1070,7 +1071,7 @@ struct W
 
 pub fn main() -> i32
     var a: [4]i32 = [0, 0, 0, 3]
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     var w: W = W { p: @b as *[4]i32 }
     *(w.p + 1) = a
     return b[7]
@@ -1102,7 +1103,7 @@ struct W
     p: *[4]i32
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     b[4] = 3
     b[5] = 4
     P = @b as *[4]i32
@@ -1153,7 +1154,7 @@ fn s(p: *[4]i32) -> i32
     return c[3]
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     b[7] = 3
     return s(@b as *[4]i32)
 """,
@@ -1308,7 +1309,7 @@ fn g(s: StrView) -> i32
 pub fn main() -> i32
     var a: [3]u8 = [0, 0, 4]
     var b: [3]i8 = [0, 0, 2]
-    var h: H
+    var h: H = H {}
     h.a[2] = 4
     G[2] = 1
     return g(a) + g(@a) + g(b) + g(h.a) + g(G) + g(@G) - 160
@@ -1335,7 +1336,7 @@ fn g(s: Span<i32>) -> i64
     return s.len + (s.ptr[2] as i64)
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a[2] = 4
     return g(@h.a) as i32
 """,
@@ -1348,7 +1349,7 @@ struct H
 var G: [3]i32
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.a[2] = 4
     let s: Span<i32> = @G
     var t: Span<i32> = @h.a
@@ -1402,7 +1403,7 @@ fn h<T>(a: T) -> T
 pub fn main() -> i32
     var a: [3]u8 = [0, 0, 3]
     var b: [3]u8 = g<[3]u8>(a)
-    var c: [2]C
+    var c: [2]C = [C {}; 2]
     c[1].y = 4
     var d: [2]C = h<[2]C>(c)
     var e: [5]i64 = [0, 0, 0, 0, 7]
@@ -1471,7 +1472,7 @@ fn g<T>(a: T) -> T
     a
 
 pub fn main() -> i32
-    var c: [2]C
+    var c: [2]C = [C {}; 2]
     c[1].y = 3
     var d: [2]C = g(c)
     return d[1].y as i32
@@ -1482,7 +1483,7 @@ fn g<T>(a: T) -> T
 
 pub fn main() -> i32
     var x: i32 = 3
-    var p: [2]*i32
+    var p: [2]*i32 = [null; 2]
     p[1] = @x
     var q: [2]*i32 = g(p)
     return *q[1]
@@ -1690,7 +1691,7 @@ fn g(a: [2][3]i32) -> i32
     return a[1][2]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return g(a)
 """,
@@ -1808,7 +1809,7 @@ pub fn main() -> i32
 """,
     "ret_local_wrong_elem": """\
 fn f() -> [4]i32
-    var a: [4]i64
+    var a: [4]i64 = [0; 4]
     return a
 
 pub fn main() -> i32
@@ -1860,7 +1861,7 @@ fn s(p: *[4]i32)
     *(p + 1) = a
 
 pub fn main() -> i32
-    var b: [8]i32
+    var b: [8]i32 = [0; 8]
     s(@b as *[4]i32)
     return b[7]
 """,
@@ -1952,7 +1953,7 @@ fn g(a: [2]A) -> i32
     return a[1].x
 
 pub fn main() -> i32
-    var a: [2]B
+    var a: [2]B = [B {}; 2]
     a[1].x = 3
     return g(a)
 """,
@@ -2111,7 +2112,7 @@ fn g(p: *u8) -> i32
     return 3
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     return g(h.a)
 """,
     "const_scalar": """\
@@ -2266,11 +2267,11 @@ fn g(n: i32, a: [4]i32, b: [3]S, c: [2]*i32, d: [3]bool, e: [2]f32) -> i32
     return n
 
 pub fn main() -> i32
-    var a: [4]i32
-    var b: [3]S
-    var c: [2]*i32
-    var d: [3]bool
-    var e: [2]f32
+    var a: [4]i32 = [0; 4]
+    var b: [3]S = [S {}; 3]
+    var c: [2]*i32 = [null; 2]
+    var d: [3]bool = [false; 3]
+    var e: [2]f32 = [0.0; 2]
     return g(3, a, b, c, d, e)
 """
 
@@ -2306,7 +2307,7 @@ IF_WRONG_LEN = {
     "match_let": """\
 pub fn main() -> i32
     var a: [4]i32 = [0, 0, 0, 1]
-    var b: [3]i32
+    var b: [3]i32 = [0; 3]
     let c: i32 = 1
     var q: [4]i32 = match c
         0 => a
@@ -2315,7 +2316,7 @@ pub fn main() -> i32
 """,
     "match_tail": """\
 fn h(c: i32) -> [4]i32
-    var b: [3]i32
+    var b: [3]i32 = [0; 3]
     match c
         0 => [0, 0, 0, 3]
         _ => b
@@ -2327,7 +2328,7 @@ pub fn main() -> i32
     "let": """\
 pub fn main() -> i32
     var a: [4]i32 = [0, 0, 0, 1]
-    var b: [3]i32
+    var b: [3]i32 = [0; 3]
     var q: [4]i32 = if 1 == 2 then a else b
     return q[3]
 """,
@@ -2336,7 +2337,7 @@ fn f() -> [4]i32
     [0, 0, 0, 3]
 
 fn h(c: i32) -> [4]i32
-    var b: [3]i32
+    var b: [3]i32 = [0; 3]
     if c == 0
         f()
     else

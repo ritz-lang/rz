@@ -111,9 +111,9 @@ PAYLOADS = {
     "field_i32": (_T + _on("Some(t.x)", "Some(v) => v", "_ => 2", before=_T_LOCAL), 5),
     "field_f32": (_T + _on("Some(t.f)", "Some(v) => (v * 2.0) as i32", "_ => 2",
                            before=_T_LOCAL), 5),
-    "element": (_on("Some(a[1])", "Some(v) => v", "_ => 2", before="var a: [2]i32\na[1] = 5"), 5),
+    "element": (_on("Some(a[1])", "Some(v) => v", "_ => 2", before="var a: [2]i32 = [0; 2]\na[1] = 5"), 5),
     "struct_element": (_P + _on("Some(a[1])", "Some(v) => v.a + v.b", "_ => 2",
-                                before="var a: [2]Pair\na[1] = Pair { a: 2, b: 3 }"), 5),
+                                before="var a: [2]Pair = [Pair {}; 2]\na[1] = Pair { a: 2, b: 3 }"), 5),
     "deref": (_on("Some(*p)", "Some(v) => v", "_ => 2",
                   before="var x: i32 = 5\nlet p: *i32 = @x"), 5),
     "char": (_on("Some('a')", "Some(v) => v as i32", "_ => 2"), 97),
@@ -258,7 +258,7 @@ UNNAMED = {
     "pointer_call": "fn g() -> *i32\n    null\n" + _on("Some(g())", "Some(v) => 7", "_ => 2"),
     "borrow": _on("Some(@x)", "Some(v) => 7", "_ => 2", before="var x: i32 = 5"),
     "null": _on("Some(null)", "Some(v) => 7", "_ => 2"),
-    "array": _on("Some(a)", "Some(v) => 7", "_ => 2", before="var a: [2]i32"),
+    "array": _on("Some(a)", "Some(v) => 7", "_ => 2", before="var a: [2]i32 = [0; 2]"),
 }
 
 # Two enums declaring `None` leave it ambiguous: refused, never read as the Option's

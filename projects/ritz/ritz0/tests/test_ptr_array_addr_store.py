@@ -2,7 +2,7 @@
 
     pub fn main() -> i32
         var n: i32 = 1
-        var a: [2]*i32       # a global `var a: [2]*i32` too
+        var a: [2]*i32 = [null; 2]       # a global `var a: [2]*i32` too
         a[0] = @&n
         return 0
 
@@ -45,7 +45,7 @@ def _program(where: str, pointee: str, addr: str) -> str:
         decls += f"var G: [2]{ty}\n\n"
     body = local
     if where == "local":
-        body += f"    var a: [2]{ty}\n"
+        body += f"    var a: [2]{ty} = [null; 2]\n"
     body += f"    {arr}[1] = {ADDRS[addr]}\n"
     # Read the element back through the array.
     body += f"    if {place.format(e=f'{arr}[1]')} != 1\n        return 1\n"
@@ -70,9 +70,9 @@ def test_an_address_stored_into_a_pointer_array(tmp_path, compiler, where, point
 # struct, a global one, and one reached through an `@&H` reference.  ritz1
 # narrowed the element with inttoptr there too (emit_field_array_elem_store).
 FIELD_PLACES = {
-    "local": ("", "    var h: H\n", "h"),
+    "local": ("", "    var h: H = H {}\n", "h"),
     "global": ("var GH: H\n\n", "", "GH"),
-    "ref": ("", "    var h: H\n    let r: @&H = @&h\n", "r"),
+    "ref": ("", "    var h: H = H {}\n    let r: @&H = @&h\n", "r"),
 }
 
 
@@ -104,7 +104,7 @@ def _ptr_field_program(pointee: str, addr: str) -> str:
     """`h.f[1] = @&n` where `f: **T` points into a local `[2]*T` (#3170)."""
     decls, local, ty, place = POINTEES[pointee]
     decls += f"struct P\n    f: *{ty}\n\n"
-    body = local + f"    var a: [2]{ty}\n    var h: P\n    h.f = @a[0]\n"
+    body = local + f"    var a: [2]{ty} = [null; 2]\n    var h: P = P {{}}\n    h.f = @a[0]\n"
     body += f"    h.f[1] = {ADDRS[addr]}\n"
     body += f"    if {place.format(e='a[1]')} != 1\n        return 1\n"
     body += f"    let p: {ty} = h.f[1]\n"

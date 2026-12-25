@@ -3,7 +3,7 @@
     struct P
         n: i64
         p: *i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     a[1].p = @x[0]
     *(a[1].p + 1)          # ritz0 20, ritz1 0: the `+` stepped one byte, SILENT
 
@@ -99,15 +99,15 @@ def _in_fn(param: str, a: str, arg: str, setup: str, c: str = "c") -> str:
 
 
 STRIDES = {
-    "local": _main("a", "    var a: [2]P\n"),
+    "local": _main("a", "    var a: [2]P = [P {}; 2]\n"),
     "global": _main("g"),
-    "local_field": _main("h.a", "    var h: H\n"),
+    "local_field": _main("h.a", "    var h: H = H {}\n"),
     "global_field": _main("gh.a"),
-    "array_ref_param": _in_fn("@[2]P", "x", "@c", "    var c: [2]P\n"),
-    "array_mut_ref_param": _in_fn("@&[2]P", "x", "@&c", "    var c: [2]P\n"),
-    "holder_ref_param": _in_fn("@H", "x.a", "@hh", "    var hh: H\n", "hh.a"),
-    "holder_mut_ref_param": _in_fn("@&H", "x.a", "@&hh", "    var hh: H\n", "hh.a"),
-    "holder_ptr_param": _in_fn("*H", "x.a", "@hh", "    var hh: H\n", "hh.a"),
+    "array_ref_param": _in_fn("@[2]P", "x", "@c", "    var c: [2]P = [P {}; 2]\n"),
+    "array_mut_ref_param": _in_fn("@&[2]P", "x", "@&c", "    var c: [2]P = [P {}; 2]\n"),
+    "holder_ref_param": _in_fn("@H", "x.a", "@hh", "    var hh: H = H {}\n", "hh.a"),
+    "holder_mut_ref_param": _in_fn("@&H", "x.a", "@&hh", "    var hh: H = H {}\n", "hh.a"),
+    "holder_ptr_param": _in_fn("*H", "x.a", "@hh", "    var hh: H = H {}\n", "hh.a"),
 }
 
 

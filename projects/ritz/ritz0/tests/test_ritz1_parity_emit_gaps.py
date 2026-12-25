@@ -90,7 +90,7 @@ ROW_STORE = {
     # The ticket's repro (was test_ritz1_whole_array.py's ROW_GAPS).
     "aoa_row_store": ("""\
 pub fn main() -> i32
-    var m: [2][4]i32
+    var m: [2][4]i32 = [ [0; 4]; 2]
     var r: [4]i32 = [0, 0, 0, 3]
     m[1] = r
     return m[1][3]
@@ -105,20 +105,20 @@ pub fn main() -> i32
 """, 37),
     "row_from_row": ("""\
 pub fn main() -> i32
-    var m: [2][4]i32
+    var m: [2][4]i32 = [ [0; 4]; 2]
     var n: [2][4]i32 = [ [1, 2, 3, 4], [5, 6, 7, 8] ]
     m[0] = n[1]
     m[0][0] + m[0][3]
 """, 13),
     "row_from_literal": ("""\
 pub fn main() -> i32
-    var m: [2][3]u8
+    var m: [2][3]u8 = [ [0; 3]; 2]
     m[1] = [4, 5, 6]
     (m[1][0] + m[1][2]) as i32
 """, 10),
     "row_from_fill": ("""\
 pub fn main() -> i32
-    var m: [2][3]i16
+    var m: [2][3]i16 = [ [0; 3]; 2]
     m[0] = [7; 3]
     (m[0][0] + m[0][2]) as i32
 """, 14),
@@ -133,7 +133,7 @@ pub fn main() -> i32
 fn pick(i: i64) -> i64
     i
 pub fn main() -> i32
-    var m: [3][2]i32
+    var m: [3][2]i32 = [ [0; 2]; 3]
     m[pick(2)] = [8, 9]
     m[2][1]
 """, 9),
@@ -146,7 +146,7 @@ pub fn main() -> i32
     "row_from_global": ("""\
 var R: [3]i32 = [1, 2, 3]
 pub fn main() -> i32
-    var m: [2][3]i32
+    var m: [2][3]i32 = [ [0; 3]; 2]
     m[1] = R
     m[1][2]
 """, 3),
@@ -154,7 +154,7 @@ pub fn main() -> i32
 struct H
     m: [2][3]i32
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.m[1] = [9, 8, 7]
     h.m[1][0] + h.m[1][2]
 """, 16),
@@ -163,22 +163,22 @@ struct W
     a: [2]i64
 pub fn main() -> i32
     let w = W { a: [5, 6] }
-    var m: [2][2]i64
+    var m: [2][2]i64 = [ [0; 2]; 2]
     m[1] = w.a
     m[1][1] as i32
 """, 6),
     # A 3-D array: `c[1] = p` stores a plane, `c[0][1] = r` a row.
     "plane_store_3d": ("""\
 pub fn main() -> i32
-    var c: [2][2][3]u8
-    var p: [2][3]u8
+    var c: [2][2][3]u8 = [ [ [0; 3]; 2]; 2]
+    var p: [2][3]u8 = [ [0; 3]; 2]
     p[1][2] = 5
     c[1] = p
     c[1][1][2] as i32
 """, 5),
     "row_store_3d": ("""\
 pub fn main() -> i32
-    var c: [2][2][3]i32
+    var c: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     let r: [3]i32 = [1, 2, 3]
     c[0][1] = r
     c[1][0] = [7; 3]
@@ -190,7 +190,7 @@ struct Pt
     x: i32
     y: i32
 pub fn main() -> i32
-    var m: [2][2]Pt
+    var m: [2][2]Pt = [ [Pt {}; 2]; 2]
     let r: [2]Pt = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
     m[1] = r
     m[1][1].x + m[1][0].y

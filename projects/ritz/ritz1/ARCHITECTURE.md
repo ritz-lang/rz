@@ -222,7 +222,11 @@ an entry here, and every entry names a module that exists (`--check`).
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
 | `ptr_arith` | Pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`: any other arithmetic operand that is a pointer or reference is refused (§7.1, #4657). |
 | `intrinsic_check` | The x86 / SIMD intrinsics' table: each one's arity and operand types, refused in ritz0's words (#4657). |
-| `view_type` | `view_life`'s types: whether a type is a reference, a view or may hold one, what a view-typed value views and whether a place can hold that (§13.5). |
+| `view_type` | `view_life`'s types: whether a type is a reference, a view or may hold one, what a view-typed value views, and whether a place can hold that or surely owns it (§13.5). |
+| `own_type` | Which types are move-only, over the module Sema is walking: `ownership`'s rules asked of a name or a field, for `own_check`, `view_type` and `init_note`. |
+| `view_state` | What a fn's bindings borrow at one point of `view_life`'s walk, and how two paths' states join (§13.5): data only. |
+| `init_parts` | The parts of a `var` with no initialiser (§13.6) and the set of those a path hasn't written: data only, walked by `view_life`. ritz0's twin is `init_parts.py`. |
+| `init_note` | A declared type's part tree, built while Sema's scope knows the type. |
 
 **Checks**
 
@@ -483,10 +487,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   type.
 
 - `view_life` — a view read after the local it borrows from was dropped,
-  moved or reassigned (§13.5, #6246). Hooks note each node's view class
-  while Sema's scope is live; after the move check, a second, flow-sensitive
-  walk of the fn's body (loops re-walked to a fixed point) mirrors ritz0's
-  `view_life.py`. Its errors are printed after the move check's.
+  moved or reassigned (§13.5, #6246); a fn's value that views one of its own
+  locals or by-value parameters (§13.5); a local read before every path has
+  written it (§13.6). Hooks note each node's view class while Sema's scope is
+  live; after the move check, a second, flow-sensitive walk of the fn's body
+  (loops re-walked to a fixed point) mirrors ritz0's `view_life.py`. Its
+  errors are printed after the move check's.
 
 - `wrapping` — `+%` / `-%` / `*%` wrap an integer: a float or a pointer
   operand is refused where the source wrote the operation (LARB R63, §7.1,

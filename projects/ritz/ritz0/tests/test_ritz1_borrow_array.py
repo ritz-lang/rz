@@ -308,7 +308,7 @@ fn f(a:& [2]P)
     g(@&a[1])
 
 pub fn main() -> i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     f(@&a)
     return a[1].x
 """,
@@ -318,7 +318,7 @@ fn f(a:& [2]*i32) -> i32
 
 pub fn main() -> i32
     var x: i32 = 3
-    var a: [2]*i32
+    var a: [2]*i32 = [null; 2]
     a[1] = @x
     return f(@&a)
 """,
@@ -328,7 +328,7 @@ fn f(a:& [3]P) -> i32
     return a[2].x
 
 pub fn main() -> i32
-    var a: [3]P
+    var a: [3]P = [P {}; 3]
     a[1].x = 9
     a[2].x = 3
     return f(@&a)
@@ -338,7 +338,7 @@ fn f(a:& [3]P)
     a[1].x = 3
 
 pub fn main() -> i32
-    var a: [3]P
+    var a: [3]P = [P {}; 3]
     a[0].y = 7
     a[1].y = 7
     a[2].x = 7
@@ -352,7 +352,7 @@ fn f(a:& [3]Tiny)
     a[1].b = 3
 
 pub fn main() -> i32
-    var a: [3]Tiny
+    var a: [3]Tiny = [Tiny {}; 3]
     a[0].b = 7
     a[2].b = 7
     f(@&a)
@@ -365,7 +365,7 @@ fn f(a:& [2]P)
     a[1].x += 2
 
 pub fn main() -> i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     a[1].x = 1
     f(@&a)
     return a[1].x
@@ -375,7 +375,7 @@ fn f(a:& [3]P)
     a[1] = P { x: 3, y: 4 }
 
 pub fn main() -> i32
-    var a: [3]P
+    var a: [3]P = [P {}; 3]
     a[0].y = 7
     a[2].x = 7
     f(@&a)
@@ -388,7 +388,7 @@ fn f(a:& [2]S)
     a[1].v[2] = 3
 
 pub fn main() -> i32
-    var a: [2]S
+    var a: [2]S = [S {}; 2]
     a[1].v[1] = 7
     f(@&a)
     if a[1].v[1] != 7
@@ -404,7 +404,7 @@ fn f(a:& [2]P) -> i32
     return a[1].get()
 
 pub fn main() -> i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     a[1].x = 3
     return f(@&a)
 """,
@@ -625,7 +625,7 @@ fn f(a:& [3]i32) -> i32
     return a[2]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     return f(@&g[1])
 """,
     "from_pointer_param": """
@@ -710,8 +710,8 @@ fn f<T>(a:& [2]T, v: T)
     a[1] = v
 
 pub fn main() -> i32
-    var a: [2]P
-    var p: P
+    var a: [2]P = [P {}; 2]
+    var p: P = P {}
     p.x = 3
     f<P>(@&a, p)
     return a[1].x
@@ -747,7 +747,7 @@ fn f(a:& [2][3]i32) -> i32
     return a[1][2]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return f(@&a)
 """,
@@ -756,7 +756,7 @@ fn f(a:& [2][3]i8)
     a[0][2] = 3
 
 pub fn main() -> i32
-    var a: [2][3]i8
+    var a: [2][3]i8 = [ [0; 3]; 2]
     a[0][1] = 7
     a[1][0] = 7
     f(@&a)
@@ -769,7 +769,7 @@ fn f(a:& [2][3]f64, i: i32, j: i32)
     a[i][j] = 3.0
 
 pub fn main() -> i32
-    var a: [2][3]f64
+    var a: [2][3]f64 = [ [0.0; 3]; 2]
     a[1][0] = 7.0
     f(@&a, 0, 2)
     if a[1][0] != 7.0 or a[0][2] != 3.0
@@ -781,7 +781,7 @@ fn f(a:& [2][2][2]i16)
     a[1][0][1] = 3
 
 pub fn main() -> i32
-    var a: [2][2][2]i16
+    var a: [2][2][2]i16 = [ [ [0; 2]; 2]; 2]
     a[1][0][0] = 7
     a[1][1][0] = 7
     f(@&a)
@@ -795,7 +795,7 @@ fn f(a:& [2][2]P) -> i32
     return a[1][0].x
 
 pub fn main() -> i32
-    var a: [2][2]P
+    var a: [2][2]P = [ [P {}; 2]; 2]
     return f(@&a)
 """,
     "nested_address_of_element": """
@@ -805,7 +805,7 @@ fn f(a:& [2][3]i32) -> i32
     return a[1][1]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """,
     "nested_flat_read": """
@@ -814,7 +814,7 @@ fn f(a:& [2][3]i32) -> i32
     return p[5]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return f(@&a)
 """,
@@ -826,7 +826,7 @@ fn f(a:& [2][3]i32) -> i32
     return g(a)
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return f(@&a)
 """,
@@ -838,7 +838,7 @@ fn f(a:& [2][3]i32) -> i32
     return g(@&a[1])
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return f(@&a)
 """,
@@ -858,7 +858,7 @@ fn f<T>(a:& [2][3]T, v: T)
 
 pub fn main() -> i32
     var b: [2][3]i8
-    var c: [2][3]i64
+    var c: [2][3]i64 = [ [0; 3]; 2]
     b[0][2] = 7
     c[0][2] = 7
     f<i8>(@&b, 1)
@@ -873,7 +873,7 @@ fn f(a:& [2][3]i32) -> i32
     return 3
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """,
     "nested_reference_param": """
@@ -881,7 +881,7 @@ fn g(a: @[2][3]i32) -> i32
     return 3
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return g(@a)
 """,
     "nested_generic": """
@@ -889,7 +889,7 @@ fn f<T>(a:& [2][3]T) -> T
     return a[1][2]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 3
     return f<i32>(@&a)
 """,
@@ -898,7 +898,7 @@ fn f<T>(a:& [2][3]T, v: T)
     a[1][2] = v
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     f<i32>(@&a, 3)
     return a[1][2]
 """,
@@ -1048,7 +1048,7 @@ fn f(a:& [2]P) -> i32
     return a[1].x
 
 pub fn main() -> i32
-    var a: [2]Tiny
+    var a: [2]Tiny = [Tiny {}; 2]
     return f(@&a)
 """),
     "wrong_length_global": (NOT_THAT_ARRAY, """
@@ -1071,7 +1071,7 @@ fn f(a:& [5]i32) -> i32
     return a[4]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     return f(@&g[1])
 """),
     "wrong_length_pointer_param": (NOT_THAT_ARRAY, """
@@ -1130,7 +1130,7 @@ fn f(a:& [2][4]i32)
     a[1][3] = 5
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     f(@&a)
     return 0
 """),
@@ -1139,7 +1139,7 @@ fn g(a:& [6]i32) -> i32
     return a[5]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return g(@&a)
 """),
     "nested_into_flat": (NOT_THAT_ARRAY, """
@@ -1147,7 +1147,7 @@ fn f(a:& [2]i32) -> i32
     return a[1]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """),
     "flat_into_nested": (NOT_THAT_ARRAY, """
@@ -1174,7 +1174,7 @@ fn f(a:& [2][3]i32) -> i32
     return g(@*a)
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """),
     "nested_wrong_leaf": (NOT_THAT_ARRAY, """
@@ -1182,7 +1182,7 @@ fn f(a:& [2][3]i64)
     a[1][2] = 5
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     f(@&a)
     return 0
 """),
@@ -1194,7 +1194,7 @@ fn f(a:& [2][3]i32) -> i32
     return g(a)
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """),
     "nested_row_wrong": (NOT_THAT_ARRAY, """
@@ -1205,7 +1205,7 @@ fn f(a:& [2][3]i32) -> i32
     return g(@&a[1])
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """),
     "nested_reference_param_wrong": (NOT_THAT_ARRAY, """
@@ -1213,7 +1213,7 @@ fn g(a: @[2][4]i32) -> i32
     return 3
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return g(@a)
 """),
     "address_of_scalar": (NOT_AN_ARRAY, """
@@ -1229,7 +1229,7 @@ fn f(a:& [2]i32) -> i32
     return a[1]
 
 pub fn main() -> i32
-    var p: P
+    var p: P = P {}
     return f(@&p)
 """),
     "address_of_element": (NOT_AN_ARRAY, """
@@ -1237,7 +1237,7 @@ fn f(a:& [2]i32) -> i32
     return a[1]
 
 pub fn main() -> i32
-    var a: [2]i32
+    var a: [2]i32 = [0; 2]
     return f(@&a[0])
 """),
     "address_of_scalar_field": (NOT_AN_ARRAY, """
@@ -1245,7 +1245,7 @@ fn f(a:& [2]i32) -> i32
     return a[1]
 
 pub fn main() -> i32
-    var p: P
+    var p: P = P {}
     return f(@&p.y)
 """),
     "address_of_nested_element": (NOT_AN_ARRAY, """
@@ -1253,7 +1253,7 @@ fn f(a:& [2]i32) -> i32
     return a[1]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     return f(@&g[1][2])
 """),
     "bare_scalar": (NOT_AN_ARRAY, """
@@ -1283,7 +1283,7 @@ fn g(c:& P) -> i32
     return f(c)
 
 pub fn main() -> i32
-    var p: P
+    var p: P = P {}
     return g(@p)
 """),
     # `*a` reads the array, and that's all it does.
@@ -1320,7 +1320,7 @@ fn f(a:& [2][3]i32)
     *a = 5
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     f(@&a)
     return 0
 """),
@@ -1347,7 +1347,7 @@ fn f(a:& [2][3]i32) -> i32
     return x
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     return f(@&a)
 """),
     "slice": (NO_SLICE, """
@@ -1512,7 +1512,7 @@ fn f(a:& [2][3]i32, b:& [2][3]i32)
     a = b
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     var b: [2][3]i32
     b[1][2] = 3
     f(@&a, @&b)
@@ -1529,8 +1529,8 @@ fn get(b:& [2][3]i32) -> i32
     return l[0][1] + l[1][0]
 
 pub fn main() -> i32
-    var a: [2][3]i32
-    var g: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             a[i][j] = 9
@@ -1570,7 +1570,7 @@ fn f(a:& [4]P)
     a[1] = a[3]
 
 pub fn main() -> i32
-    var a: [4]P
+    var a: [4]P = [P {}; 4]
     a[3].x = 3
     f(@&a)
     return a[1].x
@@ -1583,7 +1583,7 @@ fn f(a:& [2]P) -> i32
     return g(a[1])
 
 pub fn main() -> i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     a[1].x = 3
     return f(@&a)
 """,
@@ -1593,7 +1593,7 @@ fn f(a:& [2]P) -> i32
     return p.x
 
 pub fn main() -> i32
-    var a: [2]P
+    var a: [2]P = [P {}; 2]
     a[1].x = 3
     return f(@&a)
 """,
@@ -1683,7 +1683,7 @@ fn f(a:& [2][2]i32) -> i32
     return 3
 
 pub fn main() -> i32
-    var a: [2][2]i32
+    var a: [2][2]i32 = [ [0; 2]; 2]
     return f(@&a)
 """,
     # Not `:&`: a declared type was overridden by the array's, so this copied

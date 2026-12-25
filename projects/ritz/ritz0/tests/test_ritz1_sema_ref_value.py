@@ -122,10 +122,6 @@ OPEN = {
     "lent_self": "impl C\n    fn mine(self:&) -> @i32\n        @self.x\n",
     # A `var` written again does not definitely refer to its first root.
     "var_rewritten": ("fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    p = g\n    p\n"),
-    # ...and a loop can reach that write before the return.
-    "var_written_in_a_loop": ("fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    var i = 0\n"
-                              "    while i < 2\n        if i == 1\n            return p\n"
-                              "        p = g\n        i = i + 1\n    g\n"),
     # `@&x` into an `@&T` param may be written through: it does not count.
     "lent_to_a_call": ("fn reset(q: @&@C, g: @C)\n    *q = g\n\n"
                        "fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    reset(@&p, g)\n    p\n"),

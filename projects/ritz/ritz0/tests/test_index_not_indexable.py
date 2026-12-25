@@ -65,7 +65,7 @@ NOT_INDEXABLES = {
     "vec_element_store": ("S", STRUCTS, "    sv[0]@[1] = S { x: 0, y: 0 }\n    return 0\n"),
     "vec_scalar_element": ("i32", _new("i32", (10, 20, 30)), "    return v[0]@[1]\n"),
     "through_pointer": ("S", STRUCTS + "    let p: *Vec<S> = @sv\n", "    return p[0]@[1].x\n"),
-    "array_element": ("S", "    var a: [2]S\n", "    return a[0]@[1].x\n"),
+    "array_element": ("S", "    var a: [2]S = [S {}; 2]\n", "    return a[0]@[1].x\n"),
     "array_scalar_element": ("i32", "    var a: [3]i32 = [10, 20, 30]\n", "    return a[0]@[1]\n"),
     "struct_local": ("S", "    var s: S = S { x: 1, y: 2 }\n", "    return s@[1].x\n"),
     # A scalar local.  ritz0 said "Cannot index type: i32" unlocated;
@@ -164,9 +164,9 @@ LEGAL = {
                    "    var vv: Vec<Vec<i32>> = vec_new<Vec<i32>>()\n    vv.push(v)\n",
                    "    return vv[0][1]\n", 20),
     "vec_element_field": (STRUCTS, "    return sv[1].y\n", 20),
-    "array_of_arrays": ("    var g: [2][3]i32\n    g[1][2] = 20\n", "    return g[1][2]\n", 20),
+    "array_of_arrays": ("    var g: [2][3]i32 = [ [0; 3]; 2]\n    g[1][2] = 20\n", "    return g[1][2]\n", 20),
     # A `*[3]i32` element indexes the array, not a raw buffer of arrays.
-    "array_pointer_element": ("    var g: [2][3]i32\n    g[0][1] = 20\n    var pg: [1]*[3]i32\n"
+    "array_pointer_element": ("    var g: [2][3]i32 = [ [0; 3]; 2]\n    g[0][1] = 20\n    var pg: [1]*[3]i32 = [null; 1]\n"
                               "    pg[0] = @g[0]\n", "    return pg[0][1]\n", 20),
     "deref_of_pointer": (_new("i32", (10, 20, 30)) + "    let p: *Vec<i32> = @v\n",
                          "    return (*p)[1]\n", 20),
@@ -175,7 +175,7 @@ LEGAL = {
 }
 
 # An element that's a pointer is a raw buffer: `pv[0][1]` is `*(pv[0] + 1)`.
-POINTERS = ("    var a: [2]S\n    a[1].x = 20\n    var pv: Vec<*S> = vec_new<*S>()\n"
+POINTERS = ("    var a: [2]S = [S {}; 2]\n    a[1].x = 20\n    var pv: Vec<*S> = vec_new<*S>()\n"
             "    pv.push(@a[0])\n")
 POINTER_ELEMENT = "    let s: S = pv[0][1]\n    return s.x\n"
 
@@ -216,9 +216,9 @@ def test_an_element_that_is_a_pointer_is_not_refused(compile_with, compiler):
 
 # A `*[N]T` element is a pointer to one array (R9): `pg[i][j]` is `(*pg[i])[j]`,
 # element j at stride T, not `*(pg[i] + j)`.
-ARRAYS = ("    var g: [2][3]i32\n    g[0][1] = 20\n    var pg: [2]*[3]i32\n"
+ARRAYS = ("    var g: [2][3]i32 = [ [0; 3]; 2]\n    g[0][1] = 20\n    var pg: [2]*[3]i32 = [null; 2]\n"
           "    pg[1] = @g[0]\n    var r: [2][3]S\n    r[1][2].x = 20\n"
-          "    var pr: [1]*[3]S\n    pr[0] = @r[1]\n")
+          "    var pr: [1]*[3]S = [null; 1]\n    pr[0] = @r[1]\n")
 
 # Each place `pg[1][1]` is.  ritz1 indexed `pg[1]` as a raw byte
 # buffer, so `pg[1][1]` read byte 1 of g[0][0], SILENT; `pr[0][2].x` was
@@ -273,7 +273,7 @@ impl Index for L
         @self.n[key]
 
 pub fn main() -> i32
-    var l: L
+    var l: L = L {{}}
     l.n[0] = 10
     l.n[1] = 20
     var lv: Vec<L> = vec_new<L>()
@@ -293,7 +293,7 @@ SELF_TYPES = {
     # Big enough to return through a hidden pointer (sret).
     "big": "struct R\n    x: i32\n    a: i64\n    b: i64\n    c: i64\n    d: i64\n",
 }
-SELF_MAIN = ("pub fn main() -> i32\n    var k: R\n    k.x = 3\n"
+SELF_MAIN = ("pub fn main() -> i32\n    var k: R = R {}\n    k.x = 3\n"
              "    return k.me().x\n")
 
 
@@ -306,7 +306,7 @@ SELF_VALUE_DEREFS = {
     "typed_self": _self_program("small", "self: R", "        return ^*self\n"),
     "bare_self_sret": _self_program("big", "self", "        return ^*self\n"),
     "free_param": ("struct R\n    x: i32\n\nfn me(r: R) -> R\n    return ^*r\n\n"
-                   "pub fn main() -> i32\n    var k: R\n    k.x = 3\n    return me(k).x\n"),
+                   "pub fn main() -> i32\n    var k: R = R {}\n    k.x = 3\n    return me(k).x\n"),
 }
 
 

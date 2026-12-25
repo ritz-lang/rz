@@ -96,7 +96,7 @@ READS = {
     "reference_param": _in_fn("b: @Box<H>", "@b"),
     "field_of_a_struct": (_BOX + _H + "struct S\n    n: i32\n    b: Box<H>\n\n" + MAIN + _FILL
                           + "    var s: S\n    s.b.ptr = @h\n" + _READS.format(b="s.b")),
-    "array_element": (_BOX + _H + MAIN + _FILL + "    var bs: [2]Box<H>\n    bs[1].ptr = @h\n"
+    "array_element": (_BOX + _H + MAIN + _FILL + "    var bs: [2]Box<H> = [Box<H> {}; 2]\n    bs[1].ptr = @h\n"
                       + _READS.format(b="bs[1]")),
     # A module-level Box (ritz0 typed the global `i8`).
     "global": (_BOX + _H + "var gb: Box<H>\n\n" + MAIN + _FILL + "    gb.ptr = @h\n"
@@ -203,7 +203,7 @@ COUNTED_RUNS = {
     # The own field wins (rule 4): `w.v` is Cell's, and calls neither.
     "own_field": ("    let c = w.v\n    if c.n != 3 or READS != 0 or WRITES != 0\n        return 1\n    0\n"),
 }
-_COUNTED_MAIN = ("pub fn main() -> i32\n    var w: Cell<C>\n    w.v.n = 3\n    w.v.a[0] = 6\n"
+_COUNTED_MAIN = ("pub fn main() -> i32\n    var w: Cell<C> = Cell<C> {}\n    w.v.n = 3\n    w.v.a[0] = 6\n"
                  "    w.v.a[1] = 0\n")
 
 
@@ -241,9 +241,9 @@ def test_a_for_over_a_field_through_deref_alone(run_with, compiler):
 _WRAP = "struct Wrap<T>\n    ptr: *T\n\n"
 _PLAIN_BOX = "struct Box<T>\n    value: T\n\n"
 REFUSALS = {
-    "no_deref_hint": (_WRAP + _H + MAIN + _FILL + "    var w: Wrap<H>\n    w.ptr = @h\n"
+    "no_deref_hint": (_WRAP + _H + MAIN + _FILL + "    var w: Wrap<H> = Wrap<H> {}\n    w.ptr = @h\n"
                       "    return w.^k as i32\n", no_field("Wrap<H>", "k", "w.ptr.k")),
-    "no_deref_store": (_WRAP + _H + MAIN + _FILL + "    var w: Wrap<H>\n    w.ptr = @h\n"
+    "no_deref_store": (_WRAP + _H + MAIN + _FILL + "    var w: Wrap<H> = Wrap<H> {}\n    w.ptr = @h\n"
                        "    w.^k = 1\n    return 0\n", no_field("Wrap<H>", "k", "w.ptr.k")),
     # The crash on ritz0: a user Box is an ordinary struct.
     "user_box_no_deref": ("struct P\n    x: i32\n\n" + _PLAIN_BOX + MAIN
@@ -301,7 +301,7 @@ _MOVE_ONLY = ("struct R\n    n: i32\n\nimpl Drop for R\n    fn drop(self: @&R)\n
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_move_only_field_through_deref_is_not_moved(compile_with, compiler):
-    marked = (_BOX + _MOVE_ONLY + MAIN + "    var w: W\n    var b: Box<W>\n    b.ptr = @w\n"
+    marked = (_BOX + _MOVE_ONLY + MAIN + "    var w: W = W {}\n    var b: Box<W>\n    b.ptr = @w\n"
               "    let x = ^b.r\n    return x.n\n")
     _refused(compile_with, compiler, "move_out", marked, MOVE_OUT_OF_REF)
 

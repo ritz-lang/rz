@@ -284,7 +284,7 @@ RITZ1_EXTRA_ACCEPTED = {
         "    (t.f)(n)\n"),
     "tail_call_through_a_fn_array": (
         _PROC + "fn f(n: i64) -> i64\n"
-        "    var fs: [1]fn(i64)\n"
+        "    var fs: [1]fn(i64) = [g]\n"
         "    fs[0] = g\n"
         "    fs[0](n)\n"),
     "inline_if": (
@@ -397,7 +397,7 @@ fn ws(n: i64) -> Small
         return Small { v: 0 }
 
 fn wl(n: i64) -> Large
-    var l: Large
+    var l: Large = Large {}
     l.d = n
     loop
         return l

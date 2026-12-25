@@ -78,7 +78,7 @@ def run_with(ritz1_bin, tmp_path):
 
 _S = "struct S\n    x: i32\n    y: i64\n\n"
 # q points at a[0], so *(q + 1) is a[1]: x = 5, y = 6.
-_MAIN = ("\n\npub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    a[1].y = 6\n"
+_MAIN = ("\n\npub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    a[1].y = 6\n"
          "    return f(@a[0]) as i32\n")
 
 
@@ -119,7 +119,7 @@ def test_a_whole_struct_deref_is_not_a_number(compile_with, name, compiler):
 
 def _on_local(stmt: str) -> str:
     """`stmt`, line 7 of a main with a struct local `s`."""
-    return _S + "pub fn main() -> i32\n    var s: S\n    " + stmt + "\n    0\n"
+    return _S + "pub fn main() -> i32\n    var s: S = S {}\n    " + stmt + "\n    0\n"
 
 
 # An arithmetic, bitwise, shift, ordering or unary operator refuses a struct
@@ -136,8 +136,8 @@ STRUCT_ARITHMETIC = {
     "negated": (_on_local("let n: i64 = -s"), "-", 7, 19),
     "complemented": (_on_local("let n: i64 = ~s"), "~", 7, 19),
     "param": (_S + "fn g(s: S) -> i64\n    return s * 2\n\npub fn main() -> i32\n"
-              "    var s: S\n    return g(s) as i32\n", "*", 6, 12),
-    "element": (_S + "pub fn main() -> i32\n    var a: [3]S\n    let n: i64 = a[1] * 2\n"
+              "    var s: S = S {}\n    return g(s) as i32\n", "*", 6, 12),
+    "element": (_S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    let n: i64 = a[1] * 2\n"
                 "    return n as i32\n", "*", 7, 18),
     "deref": (_f("    return *(q + 1) + 1"), "+", 6, 12),
 }
@@ -164,7 +164,7 @@ STRUCT_DEREF_COPIES = {
     "returned_as_struct": _S + "fn h(q: *S) -> S\n    return *(q + 1)\n\nfn f(q: *S) -> i64\n    let s = h(q)\n"
     + "    return s.y" + _MAIN,
     "field": _f("    return (*(q + 1)).y"),
-    "stored": _f("    var s: S\n    s = *(q + 1)\n    return s.y"),
+    "stored": _f("    var s: S = S {}\n    s = *(q + 1)\n    return s.y"),
     "stored_through": _f("    *q = *(q + 1)\n    return q[0].y"),
     "if_arm": _f("    let s: S = if q[1].x == 5 then *(q + 1) else *q\n    return s.y"),
 }
@@ -185,8 +185,8 @@ def test_a_whole_struct_deref_copies(run_with, name, compiler):
 # (slot_kind.ritz; ritz1 said "a whole struct is not a value here"
 # at the init).
 _VALUE_LET = (_S + "impl S\n    fn dup(self: @S) -> S\n        return *self\n\n"
-              "fn mk() -> S\n    var s: S\n    s.y = 6\n    return s\n\n"
-              "pub fn main() -> i32\n    var l: S\n    l.y = 6\n")
+              "fn mk() -> S\n    var s: S = S {}\n    s.y = 6\n    return s\n\n"
+              "pub fn main() -> i32\n    var l: S = S {}\n    l.y = 6\n")
 _VALUE_LET_LINE = _VALUE_LET.count("\n") + 1
 STRUCT_VALUE_FORMS = {"local": "l", "call": "mk()", "method": "l.dup()"}
 INT_WIDTHS = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
