@@ -114,11 +114,13 @@ and `NetSvc` and `AppWake` in `system/src/netsvc.ritz`.
   Each takes a VF and a DHCP lease of its own from slirp; the host adds a
   forward to each address on QEMU's monitor and measures each in turn.
   The servers' addresses differ from each other and from netd's, and each
-  answers every request its client counted. netd's frame counters
-  (`/sys/net/eth0/rx_packets`, `tx_packets`) move by less than 1% of the
-  requests while a server runs: through netd every request would cost it
-  two frames, and the few that move are netd's own traffic (neighbour
-  discovery, ARP, broadcasts the switch copies to every pool).
+  answers every request its client counted. No request reaches netd by
+  either way there is. On the wire (QEMU's capture of the NIC, read by
+  `tools/vf_wire.py`) every frame of a server's traffic carries its VF's
+  MAC, so none was addressed to netd. And netd's
+  `/sys/net/eth0/rx_otherhost` does not move while a server runs, so the
+  switch gave it no copy of a VF's unicast. Both are counts that must be
+  zero, so neither depends on how many requests a busy host gets through.
 - **The load balancer** Aaron described is tier 3: a VF with its own MAC
   and IP, its own RX/TX queues and MSI-X vector, polled from an isolated core
   (F5). Ideally it makes no system calls at all in the steady state.

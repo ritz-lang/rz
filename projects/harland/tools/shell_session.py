@@ -984,7 +984,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    fails += _ok(entries == {"addr", "addr6", "dns6", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
+    fails += _ok(entries == {"addr", "addr6", "dns6", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_otherhost", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
     # The parent lists the service's prefix: /sys/net is a
     # child of /sys that opens, so a listing of /sys must name it, and only

@@ -204,7 +204,7 @@ def run(cmd):
         # opens, net included.
         return ["boot", "cpu", "irq", "klog", "mem", "net", "pci", "proc", "storage", "syscall", "vm"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
-        return ["addr", "addr6", "dns6", "drops", "mac", "rx_bytes", "rx_packets",
+        return ["addr", "addr6", "dns6", "drops", "mac", "rx_bytes", "rx_otherhost", "rx_packets",
                 "tx_bytes", "tx_packets"], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

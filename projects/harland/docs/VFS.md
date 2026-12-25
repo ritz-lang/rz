@@ -105,6 +105,7 @@ the live stack state. The one NIC a boot is named `eth0`.
 | `/sys/net/eth0/tx_packets` | File | frames sent |
 | `/sys/net/eth0/rx_bytes` | File | Ethernet-frame bytes received |
 | `/sys/net/eth0/tx_bytes` | File | Ethernet-frame bytes sent |
+| `/sys/net/eth0/rx_otherhost` | File | frames received for another host's MAC, and dropped: a switch's leak, or promiscuous mode |
 | `/sys/net/eth0/drops` | File | frames dropped by the stack, plus failed sends |
 | `/sys/net/version` | File | the running netd's version (`NETD_VERSION`, `system/src/version.ritz`), so a swap to a new build shows |
 | `/sys/net/arp` | File | one `A.B.C.D aa:bb:cc:dd:ee:ff` line per live neighbour |

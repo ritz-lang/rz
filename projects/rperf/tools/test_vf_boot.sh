@@ -19,17 +19,18 @@
 #     netd's own;
 #   - each client finished its run, and the servers answered exactly the
 #     requests the clients counted;
-#   - netd is on neither server's data path: while each server ran, netd's
-#     frame counters (read by the server before it listens and after its
-#     client's stop) moved by less than 1% of the requests it answered. A
-#     server behind netd moves them by two frames a request; what moves
-#     them here is netd's own traffic (neighbour discovery, ARP, the
-#     broadcasts the NIC's switch copies to every pool);
+#   - no request went through netd. It could have in two ways, and each is a
+#     count that must be zero, however many requests the host's load let
+#     through. Addressed to netd: on the wire (QEMU's capture of the NIC's
+#     netdev, vf_wire.py) every frame of a server's traffic carries its
+#     VF's MAC. Copied to netd by the NIC's switch: netd's count of frames
+#     for another host's MAC (/sys/net/eth0/rx_otherhost, read by the server
+#     before it listens and after its client's stop) does not move;
 #   - no panic, exception or kernel complaint.
 #
 #   bash projects/rperf/tools/test_vf_boot.sh
 #   SKIP_BUILD=1 bash ...     consume the existing out/<compiler>/<profile>/ image
-#   KEEP_WORK=DIR ...         keep the serial, client and QEMU logs there
+#   KEEP_WORK=DIR ...         keep the serial, client and QEMU logs and the capture there
 #   RPERF_SECONDS=N ...       each client's run (default 3)
 #   RPERF_SIZE=N ...          the request and response size (default 64)
 #   OS_PROFILE=release ...    the release image and Linux rperf (matrix.py)
@@ -80,7 +81,7 @@ WORK="$(mktemp -d)"
 QEMU_PID=""
 cleanup() {
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
-    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; }
+    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$WORK"/wire.pcap "$KEEP_WORK"/ 2>/dev/null; }
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -117,14 +118,25 @@ qemu-system-x86_64 -audio none \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
     -device igb,netdev=net0,romfile= \
     -netdev user,id=net0 \
+    -object "filter-dump,id=wire,netdev=net0,file=$WORK/wire.pcap,maxlen=128" \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
 QEMU_PID=$!
 
 LOG="$WORK/serial.clean.log"
-clean_log() { tr -d '\r' <"$SERIAL" >"$LOG"; }
+# LOG from the ready line of the netd svcd started. The kernel's netd serves
+# until that one takes the NIC, and a VF it granted goes with it: a server
+# that got one so early is started again, and only its second start counts.
+SERVED="$WORK/served.log"
+clean_log() {
+    tr -d '\r' <"$SERIAL" >"$LOG"
+    awk '/\[netd\] the NIC is assigned to this process$/ { owned = 1; on = 0; n = 0 }
+         owned && /\[netd\] ready: / { on = 1; n = 0 }
+         on { line[n++] = $0 }
+         END { for (i = 0; i < n; i++) print line[i] }' "$LOG" >"$SERVED"
+}
 # The servers' addresses, in the order they were logged.
-addresses() { clean_log; sed -n 's/^rperf: VF [0-9]* up, MAC [0-9a-f:]*, address \([0-9.]*\)$/\1/p' "$LOG"; }
-listening() { clean_log; grep -ac "^rperf: listening $SERVER_PORT$" "$LOG"; }
+addresses() { clean_log; sed -n 's/^rperf: VF [0-9]* up, MAC [0-9a-f:]*, address \([0-9.]*\)$/\1/p' "$SERVED"; }
+listening() { clean_log; grep -ac "^rperf: listening $SERVER_PORT$" "$SERVED"; }
 
 # Both servers leased and listening, QEMU gone, a panic, or the cap.
 waited=0
@@ -180,7 +192,7 @@ done
 settle=0
 while kill -0 "$QEMU_PID" 2>/dev/null && [ "$settle" -lt 30 ]; do
     clean_log
-    [ "$(grep -ac '^rperf: netd frames during the run: ' "$LOG")" -ge 2 ] && break
+    [ "$(grep -ac '^rperf: netd frames during the run: ' "$SERVED")" -ge 2 ] && break
     sleep 1
     settle=$((settle + 1))
 done
@@ -196,15 +208,15 @@ grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or p
 bash "$HARLAND_DIR/tools/kernel_complaints.sh" "$LOG" || ok=0
 
 for vf in 0 1; do
-    grep -aqE "^(\[ *[0-9.]+\] )?\[vf\] pid [0-9]+ -> pid [0-9]+: VF $vf," "$LOG" \
+    grep -aqE "^(\[ *[0-9.]+\] )?\[vf\] pid [0-9]+ -> pid [0-9]+: VF $vf," "$SERVED" \
         || fail "the kernel did not grant VF $vf"
-    grep -aqE "^\[netd\] vf: VF $vf to pid [0-9]+, MAC " "$LOG" || fail "netd did not give VF $vf a MAC"
+    grep -aqE "^\[netd\] vf: VF $vf to pid [0-9]+, MAC " "$SERVED" || fail "netd did not give VF $vf a MAC"
 done
-pids=$(sed -n 's/^\[netd\] vf: VF [0-9]* to pid \([0-9]*\),.*/\1/p' "$LOG" | sort -u | wc -l)
+pids=$(sed -n 's/^\[netd\] vf: VF [0-9]* to pid \([0-9]*\),.*/\1/p' "$SERVED" | sort -u | wc -l)
 [ "$pids" -eq 2 ] || fail "the VFs did not go to two processes ($pids)"
 
 mapfile -t addrs < <(addresses)
-netd_addr=$(sed -n 's/^\[netd\] configured \([0-9.]*\)$/\1/p' "$LOG" | tail -n 1)
+netd_addr=$(sed -n 's/^\[netd\] configured \([0-9.]*\)$/\1/p' "$SERVED" | tail -n 1)
 if [ "${#addrs[@]}" -ne 2 ]; then
     fail "${#addrs[@]} VF servers took a lease, not 2"
 else
@@ -222,25 +234,26 @@ for c in 0 1; do
     [ -n "$n" ] || fail "client $c did not report: $(tail -n 3 "$WORK/client-$c.log" 2>/dev/null)"
     client_counts="$client_counts ${n:-none}"
 done
-server_counts=$(sed -n 's/^rperf: rr server udp count \([0-9]*\)$/\1/p' "$LOG" | sort -n | tr '\n' ' ')
+server_counts=$(sed -n 's/^rperf: rr server udp count \([0-9]*\)$/\1/p' "$SERVED" | sort -n | tr '\n' ' ')
 want_counts=$(printf '%s\n' $client_counts | sort -n | tr '\n' ' ')
 [ "$server_counts" = "$want_counts" ] \
     || fail "the servers answered [${server_counts% }], their clients counted [${want_counts% }]"
 
-# Each server's count and netd's frames during its run, in log order: the
-# count line comes just before its server's counter line.
-runs=$(sed -n -e 's/^rperf: rr server udp count \([0-9]*\)$/count \1/p' \
-    -e 's/^rperf: netd frames during the run: rx \([0-9-]*\), tx \([0-9-]*\)$/moved \1 \2/p' "$LOG")
-[ "$(grep -c '^moved' <<<"$runs")" -eq 2 ] || fail "the servers did not both read netd's counters"
-served=0
-while read -r what a b; do
-    case "$what" in
-        count) served=$a ;;
-        moved)
-            [ "$a" -ge 0 ] && [ "$b" -ge 0 ] && [ $((a * 100)) -lt "$served" ] && [ $((b * 100)) -lt "$served" ] \
-                || fail "netd's frame counters moved rx $a, tx $b while a VF server answered $served requests" ;;
-    esac
-done <<<"$runs"
+# The frames netd's stack got for a MAC not its own while each server ran.
+otherhost=$(sed -n 's/^rperf: netd frames during the run: .*, otherhost \([0-9-]*\)$/\1/p' "$SERVED")
+[ "$(grep -c . <<<"$otherhost")" -eq 2 ] || fail "the servers did not both read netd's counters"
+for n in $otherhost; do
+    [ "$n" -eq 0 ] || fail "netd received $n frames for another host's MAC while a VF server ran"
+done
+
+# Each VF's MAC, its server's address and what that server answered: client
+# N measured the Nth address logged.
+vfs=()
+while read -r mac addr; do
+    n=$(counted "${#vfs[@]}")
+    vfs+=("$mac,$addr,${n:-0}")
+done < <(sed -n 's/^rperf: VF [0-9]* up, MAC \([0-9a-f:]*\), address \([0-9.]*\)$/\1 \2/p' "$SERVED")
+python3 -I "$SCRIPT_DIR/vf_wire.py" "$WORK/wire.pcap" "$SERVER_PORT" "${vfs[@]}" || ok=0
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, netd, vf, igb, rperf) ---"
@@ -254,5 +267,5 @@ if [ "$ok" -eq 0 ]; then
 fi
 grep -ah "^rperf: rr udp" "$WORK"/client-*.log
 echo "PASS: two rperf servers, each on its own VF with its own stack, leased ${addrs[0]} and ${addrs[1]} (netd ${netd_addr:-none})"
-echo "PASS: they answered every request of their clients ($want_counts); netd's frames meanwhile: $(sed -n 's/^rperf: netd frames during the run: //p' "$LOG" | tr '\n' ';')"
+echo "PASS: they answered every request of their clients ($want_counts); netd's frames meanwhile: $(sed -n 's/^rperf: netd frames during the run: //p' "$SERVED" | tr '\n' ';')"
 exit 0

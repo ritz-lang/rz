@@ -99,8 +99,8 @@ import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, BURST_MAX }
 import nic.rss { RSS_TABLE_LEN }
 import ritzlib.endian { endian_read_u16_be, endian_read_u32_be }
 import netstack.ethernet {
-    MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
-    eth_header_write,
+    MacAddr, EtherType, EthDrop, EthRx, SendError, ETH_PAYLOAD_OFF,
+    eth_demux, eth_header_write,
 }
 import netstack.arp {
     ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ArpEntryView,
@@ -442,6 +442,7 @@ pub struct NetCounters
     rx_bytes: u64                    # their Ethernet-frame bytes
     rx_rejects: u64                  # bad frames before the stack (the seat's slots)
     rx_drops: u64                    # dropped by a protocol check
+    rx_otherhost: u64                # of those, addressed to another host's MAC
     udp_unbound: u64                 # UDP for a port no one serves
     tx_frames: u64                   # submitted to the NIC
     tx_bytes: u64                    # their Ethernet-frame bytes
@@ -1093,7 +1094,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.rand = seed
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
-        self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0, lx0_drops: 0, nat_drops: 0 }
+        self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, rx_otherhost: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0, lx0_drops: 0, nat_drops: 0 }
         self.tcp = TcpStats.new()
         g_tcp.init()
         for i in 0..MAX_CONN
@@ -1870,8 +1871,13 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
 
     fn on_frame(self: @&NetSvc<N, C, W>, frame: [u8], csum_ok: bool, now: u64)
         match eth_demux(frame, self.link.mac)
-            Err(_) =>
+            Err(why) =>
                 self.counters.rx_drops += 1
+                match why
+                    EthDrop.ForeignMac =>
+                        self.counters.rx_otherhost += 1
+                    EthDrop.Short => pass
+                    EthDrop.Ethertype => pass
             Ok(eth) =>
                 match eth.ethertype
                     EtherType.Arp => self.on_arp(eth.payload, now)
@@ -5171,6 +5177,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             IfField.TxPackets => sys_put_u64_line(out, self.counters.tx_frames)
             IfField.RxBytes => sys_put_u64_line(out, self.counters.rx_bytes)
             IfField.TxBytes => sys_put_u64_line(out, self.counters.tx_bytes)
+            IfField.RxOtherhost => sys_put_u64_line(out, self.counters.rx_otherhost)
             IfField.Drops => sys_put_u64_line(out, self.drops())
 
     # Frames refused, dropped or not sent: eth0's `drops`.
@@ -5349,7 +5356,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     SysLookup.File(_) => SysAnswer.failed(SYS_E_INVAL)
 
 # The files under /sys/net/eth0, as its listing names them.
-const IF_FILES: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
+const IF_FILES: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\nrx_otherhost\ndrops\n"
 
 # True when the address to publish differs from the one last published.
 fn v6_moved(next: Option<Ipv6Addr>, last: Option<Ipv6Addr>) -> bool
@@ -5383,6 +5390,7 @@ enum IfField
     TxPackets
     RxBytes
     TxBytes
+    RxOtherhost                      # frames received for another host's MAC
     Drops
 
 # What sys_get/sys_list found: a directory, a file's bytes, a listing's
@@ -5441,6 +5449,7 @@ fn sys_if_field(name: StrView) -> Option<IfField>
         "tx_packets" => Some(IfField.TxPackets)
         "rx_bytes" => Some(IfField.RxBytes)
         "tx_bytes" => Some(IfField.TxBytes)
+        "rx_otherhost" => Some(IfField.RxOtherhost)
         "drops" => Some(IfField.Drops)
         _ => None
 
