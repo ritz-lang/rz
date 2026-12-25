@@ -1,0 +1,154 @@
+# What a device's owner is given, whatever its class (docs/SUPERVISOR.md
+# section 4.3): a boot page with the DriverBoot record, the IRQ and one MMIO
+# handle per register window; and the move of a device between two owners.
+# syscall/runtime/device.ritz decides who gets a device; net/ring1.ritz adds
+# what a NIC's owner needs besides.
+
+import klog { KlogLine, klog, klog_line, klog_soon }
+import serial { StrView }
+import cap.table { cap_kernel_grant }
+import cap.types {
+    CapHandle, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM,
+    cap_handle_is_valid, cap_handle_pack,
+}
+import driver_abi.boot {
+    DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, DRIVER_IRQ_MSI,
+    DRIVER_IRQ_MSIX, driver_boot_at,
+}
+import drivers.device_grant { DeviceGrant, DeviceIrq }
+import drivers.virtio.window { VioWindow, vio_window_find }
+import mm.shm { shm_create, shm_destroy, shm_map, shm_page }
+import mm.vmm { phys_to_virt }
+import ritzlib.harland.device { DeviceClass }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.runtime.driver { HandOver, devices, drv_device_hand_over }
+import syscall.runtime.net { pml4_of }
+
+# Why DeviceAssign gave the caller nothing.
+pub enum AssignError
+    NoDevice                         # no device in the scope asked for on this boot
+    NotCovered                       # there is one, but not under the caller's capability
+    Several                          # more than one: the call must name a function
+    Leaving                          # the previous owner is told to exit and has not yet
+    Unfit                            # a quiesce did not confirm the reset, or quarantined DMA
+    Grants                           # the device grants or the boot page were not made
+    Page                             # a NIC's address page was not made
+    Exchanges                        # the caller's table has no room for the owner's exchanges
+    Mounts                           # nor for its /sys prefixes
+
+# The page a device's owner reads its DriverBoot record from.
+pub struct BootPage
+    object_id: u64
+    handle: CapHandle
+    va: u64                          # where it is mapped in the owner
+
+# A new boot page held by process `pid` with `rights` and mapped in it. Err
+# says what was not made; a page that was granted goes with the process.
+pub fn device_boot_page(pid: u64, rights: u32) -> Result<BootPage, StrView>
+    let pml4: u64 = pml4_of(pid as u32)
+    if pml4 == 0
+        return Err("the owner has no page table")
+    let object_id: u64 = match shm_create(1)
+        Some(id) => id
+        None => return Err("no boot page")
+    let handle: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_SHM, rights, object_id)
+    if not cap_handle_is_valid(handle)
+        shm_destroy(object_id)
+        return Err("the boot page was not granted")
+    let writable: bool = (rights & CAP_RIGHT_WRITE) != 0
+    let va: i64 = shm_map(pid as u32, pml4, object_id, writable)
+    if va < 0
+        return Err("the boot page did not map")
+    Ok(BootPage { object_id: object_id, handle: handle, va: va as u64 })
+
+# The record of the device `g` in `page`, its handles not granted yet.
+pub fn device_boot(g: @DeviceGrant, page: @BootPage) -> DriverBoot
+    let irq_mode: u16 = match g.irq
+        DeviceIrq.Msix(_, _) => DRIVER_IRQ_MSIX
+        DeviceIrq.Msi(_) => DRIVER_IRQ_MSI
+    DriverBoot {
+        magic: DRIVER_BOOT_MAGIC,
+        link: cap_handle_pack(page.handle),
+        kind: g.kind,
+        pci_device: g.pci_device,
+        vf_count: g.vf_count,
+        irq_mode: irq_mode,
+    }
+
+# Grant process `pid` the IRQ `object_id` and each of `g`'s windows, their
+# handles in `boot`. Err says which was not granted.
+pub fn device_handles(
+    pid: u64, object_id: u64, g: @DeviceGrant, boot: @&DriverBoot,
+) -> Result<(), StrView>
+    let irq: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_IRQ, CAP_RIGHT_READ, object_id)
+    if not cap_handle_is_valid(irq)
+        return Err("the IRQ capability was not granted")
+    boot.irq = cap_handle_pack(irq)
+    let rw: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    for i in 0..g.window_count
+        if i >= DRIVER_BOOT_WINDOWS
+            break
+        let w: VioWindow = match vio_window_find(g.window_ids[i])
+            Some(x) => x
+            None => return Err("a recorded window is gone")
+        let h: CapHandle = cap_kernel_grant(pid as u32, CAP_TYPE_MMIO, rw, w.id)
+        if not cap_handle_is_valid(h)
+            return Err("an MMIO window was not granted")
+        boot.windows[i] = DriverWindow {
+            handle: cap_handle_pack(h), offset: w.offset as u32, length: w.length as u32,
+            notify_multiplier: w.notify_multiplier, cfg_type: g.window_types[i],
+        }
+        boot.window_count = i + 1
+    Ok(())
+
+# Write `boot` in `page` and record where the owner of row `i` finds it.
+pub fn device_boot_write(i: i32, page: @BootPage, boot: @DriverBoot)
+    *driver_boot_at(phys_to_virt(shm_page(page.object_id, 0))) = *boot
+    devices.rows[i].boot_va = page.va
+
+# A log line that starts with row `i`'s name: "[device] nic", or "[device]
+# block SSSS:BB:DD.F".
+pub fn device_line(i: i32) -> KlogLine
+    var line: KlogLine = klog_line()
+    line.text("[device] ")
+    if not devices.is_class(i, DeviceClass.Block)
+        line.text("nic")
+        return line
+    line.text("block ")
+    line.pci_address(devices.rows[i].sid)
+    line
+
+# Move row `i` from its frozen `owner` to `taker` (the running process)
+# whole: drv_device_hand_over. The number of DMA runs moved, or None with
+# nothing moved, logged.
+pub fn device_move(i: i32, owner: u64, taker: u64) -> Option<u32>
+    let object_id: u64 = devices.rows[i].object_id
+    let pml4: u64 = pml4_of(taker as u32)
+    let why: StrView = match drv_device_hand_over(owner as u32, taker as u32, pml4, object_id)
+        HandOver.Moved(n) => return Some(n)
+        HandOver.NotOwner => "it does not own the IRQ"
+        HandOver.NotFresh => "the taker has DMA of its own"
+        HandOver.NoRoom => "a DMA run would not map"
+    var line: KlogLine = device_line(i)
+    line.text(": not handed over from frozen pid ")
+    line.dec(owner as i64)
+    line.text(": ")
+    line.text(why)
+    line.text("; it is told to exit and the device reset\n")
+    klog(line.view())
+    None
+
+# Logs "[device] D -> pid P: handed over whole from frozen pid A, N DMA
+# runs, no reset". A live swap's blackout is running, so it goes out without
+# waiting on COM1.
+pub fn device_moved_log(i: i32, owner: u64, taker: u64, runs: u32)
+    var line: KlogLine = device_line(i)
+    line.text(" -> pid ")
+    line.dec(taker as i64)
+    line.text(": handed over whole from frozen pid ")
+    line.dec(owner as i64)
+    line.text(", ")
+    line.dec(runs as i64)
+    line.text(" DMA runs, no reset\n")
+    klog_soon(line.view())

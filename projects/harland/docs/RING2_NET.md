@@ -192,7 +192,7 @@ The implementation is PR 8 in `RING1_DRIVER.md` (#4875).
 - **The seat.** `system/src/seat.ritz` is netd's half of the frame object until the handoff, generic over `Queue`. It takes RX in bursts; a frame that finds the RX ring full stays on the NIC, not released, and goes first on the next pass. A TX slot with no free device buffer stays on the ring. `seat_hand_over` is the drain: the kernel's TX slots through the stack's send, then every RX slot from the kernel's `rx_read`, and any frame a full ring left on the NIC, through the stack. netd logs `[netd] seat taken: T TX and R RX frames from the kernel`.
 - **The records.** `DriverBoot` is at `DRIVER_BOOT_OFF` (0x40) of the link page, the first cache line past `link_seq`. The address page is granted and not mapped. netd `ShmMap`s it when its `ATTACH` arrives and checks `ServiceBoot` there, at whatever address that returns. `ServiceBoot.frame` is 0, because `DriverBoot` names the frame object. App `ATTACH` records that arrive in the same wait as the address page are attached once the service runs.
 - **The wait.** With every timer far off, netd's deadline is `WAIT_IDLE_MS`, which `DrvIrqWait` caps at 1 s. A quiet link costs netd one wake a second.
-- **Death.** netd holds an IRQ capability, so its death retires each app exchange with `DRIVER_GONE`, not `PEER_CLOSE`. Apps detach on either. `driver_quiesce` records whether the reset read back 0 and nothing was quarantined (`drv_device_fit`, sticky). `net_device_assign` refuses an unfit NIC and unmasks the MSI-X entries before the grants. The first netd is spawned at step 2 and detached, so its exit leaves no zombie.
+- **Death.** netd holds an IRQ capability, so its death retires each app exchange with `DRIVER_GONE`, not `PEER_CLOSE`. Apps detach on either. `driver_quiesce` records whether the reset read back 0 and nothing was quarantined (`drv_device_fit`, sticky). `DeviceAssign` refuses an unfit NIC and unmasks the MSI-X entries before the grants. The first netd is spawned at step 2 and detached, so its exit leaves no zombie.
 
 **The drain loop (#4876).** A wake-up takes every frame that is waiting, up to a bound, not one. Taking one frame per wake-up means sleeping and being woken straight away, at a switch pair and a syscall each time. `NetSvc.service` (`system/src/netsvc.ritz`) is NAPI-shaped:
 
@@ -774,7 +774,7 @@ svcd owns the restart policy for `netd` (Placement, "Service binary and respawn"
 
 The kernel does not restart a dead ring-1 driver in this cutover. The frame-seat section covers that case. Under D9 the driver is restarted with netd, after the NIC reset, within netd's budget.
 
-The 21 per-CPU and syscall-stack checks exercise the current kernel. The handoff is implemented (AGAST #4744: `kernel/src/net/ring1.ritz` `net_seat_handoff`), and so is the exit-or-fault path (AGAST #4745: `kernel/src/syscall/runtime/process.ritz` `sys_exit_impl`; under D9, #4875, `driver_quiesce`). The next netd takes the NIC with `DeviceAssign` (`net_device_assign`). `tools/test_msix_boot.sh`'s shell boots check that takeover on each NIC kind, and `tools/test_netd_crash_boot.sh` crashes netd under traffic.
+The 21 per-CPU and syscall-stack checks exercise the current kernel. The handoff is implemented (AGAST #4744: `kernel/src/net/ring1.ritz` `net_seat_handoff`), and so is the exit-or-fault path (AGAST #4745: `kernel/src/syscall/runtime/process.ritz` `sys_exit_impl`; under D9, #4875, `driver_quiesce`). The next netd takes the NIC with `DeviceAssign` (`syscall/runtime/device.ritz`). `tools/test_msix_boot.sh`'s shell boots check that takeover on each NIC kind, and `tools/test_netd_crash_boot.sh` crashes netd under traffic.
 
 ## Userspace interface
 
@@ -1177,7 +1177,7 @@ keep) shows the same: no direction outside the spread.
 
 ## Open questions
 
-One netd for every NIC, linking each NIC's library, or one netd per device. D9 puts the driver inside netd but does not choose. `E1000E.md` "One netd, chosen at boot" (#4893) took the smallest answer for now: one `/bin/netd` links both `Nic` implementations, the kernel hands it one NIC a boot, and `DriverBoot.nic` picks the loop's instance. Whether a boot with two NICs gets two netds is still open. ENA is a `Queue` implementation too (`ENA.md`), not yet linked into netd: EC2 boots still run the in-kernel ENA `NetDevice`.
+One netd for every NIC, linking each NIC's library, or one netd per device. D9 puts the driver inside netd but does not choose. `E1000E.md` "One netd, chosen at boot" (#4893) took the smallest answer for now: one `/bin/netd` links both `Nic` implementations, the kernel hands it one NIC a boot, and `DriverBoot.kind` picks the loop's instance. Whether a boot with two NICs gets two netds is still open. ENA is a `Queue` implementation too (`ENA.md`), not yet linked into netd: EC2 boots still run the in-kernel ENA `NetDevice`.
 
 ARP lifetime, the pending-send cap, the ping deadline, DHCP retransmission, and the lease timers are decided above. TCP retransmission and congestion numbers are not open on this cutover. They belong to the TCP milestone, which is not part of it.
 

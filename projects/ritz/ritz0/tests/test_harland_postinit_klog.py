@@ -117,9 +117,10 @@ MAIN_SLOC_BEFORE = 595
 # its two (the nvme import and the arm call before the block devices come
 # up); the boot stages add five (the import and a call after each of the
 # loader, core, driver and filesystem phases); the vm-test boot option adds
-# its two (the test of the option and the call); the cap holds the rest of
+# its two (the test of the option and the call); the devices handed out by
+# class add one (the devices_boot import); the cap holds the rest of
 # main.ritz at 381.
-MAIN_SLOC_AFTER_MAX = 402
+MAIN_SLOC_AFTER_MAX = 403
 
 
 def _code(path):
@@ -281,7 +282,7 @@ def test_kernel_main_keeps_the_boot_order():
         # The boot-test process phase needs SYSCALL set up.
         r"\bboot_process_tests\(",
         # The probe and pid 1, then the spawn on pid 1's stack
-        r"\bnet_ring1_boot\(kernel_tail, nic_words\(boot_flags\)\)",
+        r"\bdevices_boot\(kernel_tail, nic_words\(boot_flags\)\)",
         r"\bnet_ring1_spawn\(boot_option\(HARLAND_BOOT_FLAG_NETD_SPIN\)\)",
         r"\bpostinit_diagnostics\(run_net_selftests, run_net_responder, run_crash_export\)",
         # The opt-in ring dump shows the whole boot log before init runs.

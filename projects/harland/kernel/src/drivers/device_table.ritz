@@ -1,0 +1,184 @@
+# drivers/device_table.ritz - the devices the kernel hands out
+#
+# One row per device a process may own: a NIC, a disk left for a service, or
+# an SR-IOV virtual function. The rows are filled at boot. A DEVICE
+# capability names rows by scope (ritzlib.harland.device), and DeviceAssign
+# (syscall/runtime/device.ritz) gives a row to one owner at a time: this
+# module decides which row a call means and what to do about its owner, and
+# touches no hardware. `H` is the hardware half of a row, so
+# test/test_device_table.ritz runs the rules on the host.
+#
+# Rows are written on the BSP. DeviceFreeze runs on the owner's own CPU, so
+# every access to `owner` and `frozen` is atomic; it reads nothing else that
+# changes after boot.
+
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# One row per IRQ object (proc/waitset.ritz IRQ_OBJECT_MAX).
+pub const DEVICE_MAX: i32 = 16
+
+pub struct DeviceRow<H>
+    in_use: bool
+    # Every quiesce so far confirmed the device's reset and left no DMA run
+    # on dma_quarantine. Sticky once false: nobody gets it until reboot.
+    fit: bool
+    # What DeviceAssign may give it as. None: only its physical function's
+    # owner gives it (VfGrant).
+    class: Option<DeviceClass>
+    sid: u32                # the PCI function's requester id
+    object_id: u64          # its CAP_TYPE_IRQ object
+    owner: u64              # the pid it was assigned to, 0 for none
+    frozen: u64             # the owner that stopped touching it, so it may move whole
+    told: u64               # the owner last told to exit for another
+    boot_va: u64            # where the owner's DriverBoot page is mapped
+    hw: H
+
+pub struct DeviceTable<H>
+    rows: [DEVICE_MAX]DeviceRow<H>
+
+# Whom DeviceAssign may take the device from.
+pub enum AssignMode: u64
+    Any = 0                 # any owner: a live one is told to exit
+    FrozenOnly = 1          # only a frozen owner, whole; never one told to exit
+
+# Why a call names no one device.
+pub enum PickError
+    NoDevice                # nothing assignable in the scope asked for
+    NotCovered              # there is, but not under this capability
+    Several                 # more than one: the call must name a function
+
+# What DeviceAssign does for a caller.
+pub enum TakePlan
+    Held                    # it owns the device already
+    HandOver(u64)           # move the device whole from this frozen owner
+    Evict(u64)              # tell this live owner to exit; the caller asks again
+    Wait                    # FrozenOnly, and the owner is not frozen
+    Unfit                   # a past quiesce did not confirm the reset
+    Fresh                   # nobody owns it: give it, reset
+
+impl<H> DeviceTable<H>
+    # Record the device at PCI function `sid` with IRQ object `object_id`.
+    # False for object 0, one already recorded, or a full table.
+    pub fn add(
+        self: @&DeviceTable<H>, object_id: u64, sid: u32, class: Option<DeviceClass>, hw: H,
+    ) -> bool
+        if object_id == 0 or self.find(object_id).is_some()
+            return false
+        for i in 0..DEVICE_MAX
+            if not self.rows[i].in_use
+                self.rows[i] = DeviceRow<H> {
+                    in_use: true, fit: true, class: class, sid: sid, object_id: object_id,
+                    owner: 0, frozen: 0, told: 0, boot_va: 0, hw: hw,
+                }
+                return true
+        false
+
+    # The row of the device whose IRQ object is `object_id`.
+    pub fn find(self: @DeviceTable<H>, object_id: u64) -> Option<i32>
+        for i in 0..DEVICE_MAX
+            if self.rows[i].in_use and self.rows[i].object_id == object_id
+                return Some(i)
+        None
+
+    # Forget the device (a boot test's double; a probed one lives until
+    # reboot).
+    pub fn remove(self: @&DeviceTable<H>, object_id: u64)
+        match self.find(object_id)
+            Some(i) => self.rows[i].in_use = false
+            None => pass
+
+    # Whether row `i` is assigned as a `class` device. False for one that only
+    # VfGrant gives.
+    pub fn is_class(self: @DeviceTable<H>, i: i32, class: DeviceClass) -> bool
+        match self.rows[i].class
+            Some(c) => c == class
+            None => false
+
+    # Whether row `i` is an assignable device in `scope`.
+    fn in_scope(self: @DeviceTable<H>, i: i32, scope: DeviceScope) -> bool
+        if not self.rows[i].in_use
+            return false
+        match self.rows[i].class
+            Some(class) => scope.covers(class, self.rows[i].sid)
+            None => false
+
+    # The row of the one device in `asked` that a capability on `held` covers.
+    pub fn pick(
+        self: @DeviceTable<H>, held: DeviceScope, asked: DeviceScope,
+    ) -> Result<i32, PickError>
+        var found: Option<i32> = None
+        var exists: bool = false
+        for i in 0..DEVICE_MAX
+            if self.in_scope(i, asked)
+                exists = true
+                if self.in_scope(i, held)
+                    if found.is_some()
+                        return Err(PickError.Several)
+                    found = Some(i)
+        match found
+            Some(i) => Ok(i)
+            None => if exists then Err(PickError.NotCovered) else Err(PickError.NoDevice)
+
+    # The class of the assignable device at function `sid`.
+    pub fn class_at(self: @DeviceTable<H>, sid: u32) -> Option<DeviceClass>
+        for i in 0..DEVICE_MAX
+            if self.in_scope(i, DeviceScope.Function(sid))
+                return self.rows[i].class
+        None
+
+    # What to do for process `pid`, which asks for row `i`.
+    pub fn plan(self: @DeviceTable<H>, i: i32, pid: u64, mode: AssignMode) -> TakePlan
+        let current: u64 = atomic_load(@self.rows[i].owner)
+        if current == pid
+            return TakePlan.Held
+        let whole: bool = current != 0 and atomic_load(@self.rows[i].frozen) == current
+        if whole and self.rows[i].fit
+            return TakePlan.HandOver(current)
+        match mode
+            FrozenOnly => TakePlan.Wait
+            Any =>
+                if current != 0
+                    return TakePlan.Evict(current)
+                if self.rows[i].fit then TakePlan.Fresh else TakePlan.Unfit
+
+    # Row `i` is `pid`'s, live, its boot page still to be made.
+    pub fn own(self: @&DeviceTable<H>, i: i32, pid: u64)
+        self.rows[i].boot_va = 0
+        atomic_store(@self.rows[i].owner, pid)
+        atomic_store(@self.rows[i].frozen, 0)
+
+    # The process that owns row `i`, 0 for none.
+    pub fn owner(self: @DeviceTable<H>, i: i32) -> u64
+        atomic_load(@self.rows[i].owner)
+
+    # `pid` stopped touching row `i`. False when it does not own it.
+    pub fn freeze(self: @&DeviceTable<H>, i: i32, pid: u64) -> bool
+        if atomic_load(@self.rows[i].owner) != pid
+            return false
+        atomic_store(@self.rows[i].frozen, pid)
+        true
+
+    # Note that `owner` is told to exit. False when it was told before.
+    pub fn tell_to_exit(self: @&DeviceTable<H>, i: i32, owner: u64) -> bool
+        if self.rows[i].told == owner
+            return false
+        self.rows[i].told = owner
+        true
+
+    # Process `pid` has exited, its DMA out of each device's domain: every
+    # row it owned has no owner.
+    pub fn owner_exited(self: @&DeviceTable<H>, pid: u64)
+        if pid == 0
+            return
+        for i in 0..DEVICE_MAX
+            if self.rows[i].in_use and atomic_load(@self.rows[i].owner) == pid
+                self.own(i, 0)
+
+    # Row `i` was quiesced: `clean` when its reset read back and no DMA run
+    # was quarantined. It was reset, so its owner has nothing left to hand
+    # over whole.
+    pub fn quiesced(self: @&DeviceTable<H>, i: i32, clean: bool)
+        atomic_store(@self.rows[i].frozen, 0)
+        self.rows[i].fit = self.rows[i].fit and clean

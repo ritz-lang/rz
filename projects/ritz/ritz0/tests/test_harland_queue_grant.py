@@ -232,6 +232,13 @@ var handles: [32]Handle
 var handle_count: i32 = 0
 var leaves: [32]Leaf
 var fail_phys: u64 = 0
+var a_disk: u64 = 0
+
+pub fn double_disk(object_id: u64)
+    a_disk = object_id
+
+pub fn drv_device_lends_queues(object_id: u64) -> bool
+    object_id != a_disk
 
 pub fn double_hold(pid: u32, packed: u64, cap_type: u8, object_id: u64)
     handles[handle_count] = Handle { pid: pid, cap_type: cap_type, _pad: [0, 0, 0], packed: packed, object_id: object_id }
@@ -343,7 +350,7 @@ import mm.dma_runs { DmaRun, dma_run_add }
 import mm.vmm { PTE_DEVICE, DRV_DMA_BASE, DRV_MMIO_BASE, double_dma_busy }
 import proc.table { double_proc, double_current }
 import syscall.errno { Errno }
-import syscall.runtime.driver { Leaf, double_hold, double_fail_map_of, double_leaves, double_leaves_in, double_leaf_at }
+import syscall.runtime.driver { double_disk, Leaf, double_hold, double_fail_map_of, double_leaves, double_leaves_in, double_leaf_at }
 import syscall.runtime.net { pml4_of }
 import syscall.runtime.process { double_marked, double_was_marked, double_unmark }
 import syscall.runtime.queue {
@@ -539,6 +546,11 @@ fn main() -> i32
         return 4
     if not refused(T1 as u64, req(H_IRQ_A, H_DOORS_B, 1, 0), GrantError.NotDoorbells)
         return 4
+    # 21: the same request for a disk's own queue
+    double_disk(NIC_A)
+    if not refused(T1 as u64, lend(1, 0), GrantError.NotDoorbells)
+        return 21
+    double_disk(0)
     # 5: count 0, and one above QUEUE_GRANT_RUNS_MAX
     if not refused(T1 as u64, lend(0, 0), GrantError.BadCount) or not refused(T1 as u64, lend(QUEUE_GRANT_RUNS_MAX + 1, 0), GrantError.BadCount)
         return 5
@@ -650,6 +662,7 @@ CLAIMS = {
     12: "TargetBusy (a queue already)", 13: "RunLent", 14: "the handler's grant",
     15: "queue_target_exited", 16: "TableFull", 17: "queue_revoke_run",
     18: "queue_revoke_device", 19: "queue_revoke_owner", 20: "a failed map undone",
+    21: "a disk lends no queue",
 }
 
 

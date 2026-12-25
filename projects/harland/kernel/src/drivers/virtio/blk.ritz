@@ -26,7 +26,8 @@
 # sends VIRTIO_BLK_T_FLUSH where goliath needs the writes on the media.
 
 import klog { klog, klog_dec, klog_hex_width }
-import drivers.pci { PciDevice, pci_find_virtio_nth, VIRTIO_DEVICE_BLOCK }
+import drivers.pci { PciDevice }
+import drivers.service_disk { kernel_virtio_disk, kernel_virtio_disk_count, service_disk_leave }
 import drivers.msix { MsixInfo, msix_vector_count }
 import drivers.irq_wait { irq_wait_vector }
 import drivers.blk_stats { BlkKind, BlkStats }
@@ -189,10 +190,10 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
     if blk_devices[n] != 0 as *VirtioBlkDevice
         return blk_devices[n]
 
-    # Find the Nth VirtIO block device
-    let pci_dev: *PciDevice = pci_find_virtio_nth(VIRTIO_DEVICE_BLOCK, n)
-    if pci_dev == 0 as *PciDevice
-        return blk_init_nvme(n)
+    # The Nth virtio disk, not counting one left for a service
+    let pci_dev: *PciDevice = match kernel_virtio_disk(n)
+        Some(found) => found
+        None => return blk_init_nvme(n)
 
     # Initialize VirtIO common layer
     let vdev: *VirtioDevice = vio_init_device(pci_dev)
@@ -294,9 +295,7 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
 # Block device n when there are fewer than n+1 virtio disks: NVMe namespace
 # n - (number of virtio disks), in PCI then namespace order.
 fn blk_init_nvme(n: i32) -> *VirtioBlkDevice
-    var virtio_count: i32 = 0
-    while pci_find_virtio_nth(VIRTIO_DEVICE_BLOCK, virtio_count) != 0 as *PciDevice
-        virtio_count = virtio_count + 1
+    let virtio_count: i32 = kernel_virtio_disk_count()
     nvme_probe()
     let ns: *NvmeNamespace = nvme_get_namespace(n - virtio_count)
     if ns == 0 as *NvmeNamespace
@@ -329,9 +328,7 @@ fn blk_init_ahci(n: i32) -> *VirtioBlkDevice
     let _disks: u32 = match ahci_probe()
         Ok(count) => count
         Err(_) => 0
-    var virtio_count: i32 = 0
-    while pci_find_virtio_nth(VIRTIO_DEVICE_BLOCK, virtio_count) != 0 as *PciDevice
-        virtio_count = virtio_count + 1
+    let virtio_count: i32 = kernel_virtio_disk_count()
     nvme_probe()
     var nvme_count: i32 = 0
     while nvme_get_namespace(nvme_count) != 0 as *NvmeNamespace
@@ -360,8 +357,12 @@ fn blk_init_ahci(n: i32) -> *VirtioBlkDevice
     klog(" MB)\n" as StrView)
     return dev
 
-# Initialize the first VirtIO block device (backwards compatible)
-pub fn virtio_blk_init() -> *VirtioBlkDevice
+# Bring up the kernel's first block device, leaving the disk at requester
+# id `left` for a service; null with none to drive.
+pub fn virtio_blk_init(left: Option<u32>) -> *VirtioBlkDevice
+    match left
+        Some(sid) => service_disk_leave(sid)
+        None => pass
     # Empty ich9-ahci on a q35 boot still has to log its summary. nvme_probe
     # only runs when a block index has no virtio disk, so this is the call
     # every boot reaches.

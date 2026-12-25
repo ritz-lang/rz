@@ -74,7 +74,7 @@ In the gate:
 | `test_prism_ping_boot.sh` | the desktop on fakelan's LAN: the display's machine and the network fixture's at once |
 | `test_netd_svcd_boot.sh` with `NIC=igb` | an igb PF with SR-IOV VFs behind an IOMMU |
 | `rperf/tools/test_vf_boot.sh` | the same PF in `mode=services`, a VF granted to each of two servers |
-| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_blk_assign_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
 | `test_wifi_boot.sh` | the boot word `wifi-sim`, and an access point on the other end of the NIC |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
 | `test_login_boot.sh`, `test_sshd_boot.sh` | the mode under test is what init boots into: the console login, sshd |

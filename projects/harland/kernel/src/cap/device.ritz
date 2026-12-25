@@ -1,0 +1,73 @@
+# DEVICE capabilities (docs/SUPERVISOR.md section 4.3)
+#
+# A CAP_TYPE_DEVICE capability's object id is a packed DeviceScope: the
+# devices it covers. init's covers every one; DeviceNarrow makes one on
+# fewer, which is how svcd gives a service the devices its manifest names.
+# Which devices exist is the devices' table's to say
+# (drivers/device_table.ritz), so this module is pure:
+# test/test_device_narrow.ritz runs it on the host.
+
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_narrow }
+import cap.types {
+    CapEntry, CapHandle, CAP_RIGHT_DERIVE, CAP_TYPE_DEVICE, cap_handle_is_valid,
+}
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.errno { Errno }
+
+# Why DeviceNarrow made nothing.
+pub enum DeviceNarrowError
+    NotHeld                 # the handle is no DEVICE capability of the caller's
+    NoDerive                # it may not be narrowed
+    Outside                 # the scope has a device it does not cover
+    Full                    # no room in the caller's table
+
+impl DeviceNarrowError
+    # The errno the DeviceNarrow syscall answers.
+    pub fn errno(self: DeviceNarrowError) -> Errno
+        match self
+            NotHeld => Errno.BadF
+            NoDerive | Outside => Errno.Perm
+            Full => Errno.NoMem
+
+# `pid`'s DEVICE capability `handle`, or None when it is none.
+fn device_entry(pid: u32, handle: CapHandle) -> Option<*CapEntry>
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return None
+    let entry: *CapEntry = cap_table_lookup(table, handle)
+    if entry == null or entry.cap_type != CAP_TYPE_DEVICE
+        return None
+    Some(entry)
+
+# The devices `pid`'s DEVICE capability `handle` covers, when it is one and
+# has every right in `rights`.
+pub fn cap_device_scope(pid: u32, handle: CapHandle, rights: u32) -> Option<DeviceScope>
+    let entry: *CapEntry = device_entry(pid, handle)?
+    if (entry.rights & rights) != rights
+        return None
+    DeviceScope.unpack(entry.object_id)
+
+# A new DEVICE capability in `pid`'s table on `want`, with `rights` as far
+# as `handle` holds them. `handle` must have CAP_RIGHT_DERIVE and cover all
+# of `want`. `class` is that of the device a Function names, None when
+# there is no such device. Revoking `handle` revokes the new one.
+pub fn cap_device_narrow(
+    pid: u32, handle: CapHandle, want: DeviceScope, class: Option<DeviceClass>, rights: u32,
+) -> Result<CapHandle, DeviceNarrowError>
+    let entry: *CapEntry = match device_entry(pid, handle)
+        Some(e) => e
+        None => return Err(DeviceNarrowError.NotHeld)
+    let held: DeviceScope = match DeviceScope.unpack(entry.object_id)
+        Some(s) => s
+        None => return Err(DeviceNarrowError.NotHeld)
+    if (entry.rights & CAP_RIGHT_DERIVE) == 0
+        return Err(DeviceNarrowError.NoDerive)
+    if not held.contains(want, class)
+        return Err(DeviceNarrowError.Outside)
+    let kept: u32 = entry.rights & rights
+    let made: CapHandle = cap_table_narrow(cap_table_get(pid), handle, kept, want.pack())
+    if not cap_handle_is_valid(made)
+        return Err(DeviceNarrowError.Full)
+    Ok(made)

@@ -88,7 +88,7 @@ fn took(r: Option<DmaRange>, vaddr: u64, iova: u64, pages: u64) -> bool
 
 fn main() -> i32
     # 1: a live run is taken only by its exact pid, device, VA and length
-    if not dma_run_room() or not dma_run_add(run(5, NIC, BASE, IOVA, 2))
+    if not dma_run_room(NIC) or not dma_run_add(run(5, NIC, BASE, IOVA, 2))
         return 1
     if dma_run_take(6, NIC, BASE, 2).is_some() or dma_run_take(5, BLK, BASE, 2).is_some()
         return 1
@@ -143,20 +143,26 @@ fn main() -> i32
     dma_holes_drop_pid(5)
     if n != 2 or dma_runs_held(5) != 0 or dma_runs_held(9) != 1 or dma_hole_floor(5, BASE) != BASE
         return 10
-    # 11: 64 live runs fill the table; the 65th is refused before anything
+    # 11: a device's 64 live runs are its share; the 65th is refused before
+    # anything, and another device's owner still has room
     var k: u64 = 1
     while k < 64
         if not dma_run_add(run(9, NIC, BASE + k * P, 0, 1))
             return 11
         k = k + 1
-    if dma_run_room() or dma_run_add(run(9, NIC, BASE + 99 * P, 0, 1))
+    if dma_run_room(NIC) or dma_run_add(run(9, NIC, BASE + 999 * P, 0, 1))
         return 11
-    # 12: a full free list drops the range (never reused) and keeps the rest
+    if not dma_run_room(BLK) or not dma_run_add(run(8, BLK, BASE, 0, 1))
+        return 11
+    # 12: a device's 33rd hole is dropped (never reused), and the rest kept
     var h: u64 = 0
     while h < 33
         dma_hole_put(3, NIC, range(BASE + h * 2 * P, 0, 1))
         h = h + 1
     if dma_runs_held(3) != 32 or dma_hole_take(3, NIC, 1, false).is_none()
+        return 12
+    dma_hole_put(3, BLK, range(BASE + 500 * P, 0, 1))
+    if dma_hole_take(3, BLK, 1, false).is_none()
         return 12
     # 13: driver_quiesce takes the runs of one pid and device only (#4733)
     while dma_run_take_pid(9).is_some()
@@ -217,7 +223,7 @@ def _pin_alloc_reuses_a_hole_and_keeps_the_bump_above_holes():
     its IOVA; a live run is recorded so DrvDmaFree can find it."""
     src = DRIVER.read_text()
     body = _body(src, "drv_dma_alloc")
-    assert "dma_run_room()" in body and body.index("dma_run_room()") < body.index("dma_alloc_zeroed(")
+    assert "dma_run_room(object_id)" in body and body.index("dma_run_room(") < body.index("dma_alloc_zeroed(")
     assert "dma_hole_take(pid, object_id, pages, dom != 0)" in body
     assert "dma_hole_floor(pid," in _body(src, "dma_window_room")
     assert "dma_domain_enter_at(dom, range.iova, phys, pages)" in body

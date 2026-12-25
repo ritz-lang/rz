@@ -1274,10 +1274,10 @@ def test_nic_bus_master_waits_for_its_private_domain():
                      r"if isolate\s+vdev = vio_init_device_isolated\(pci_dev\)", init), init
     assert init.index("virtio_net_isolate(pci_dev, vdev)") < init.index("virtio_net_setup_msix")
     iso = _body(net, "virtio_net_isolate")
-    assert iso.index("nic_private_domain(pci_dev)") < iso.index("virtio_net_fault_probe(vdev, pci_dev_sid(pci_dev))")
+    assert iso.index("device_private_domain(pci_dev)") < iso.index("virtio_net_fault_probe(vdev, pci_dev_sid(pci_dev))")
     assert "None => return false" in iso
     # The domain before bus master is every ring NIC's (drivers/nic.ritz).
-    nicd = _body(_code(NIC), "nic_private_domain")
+    nicd = _body(_code(NIC), "device_private_domain")
     named = nicd.index("if not req.named")
     dom = nicd.index("dma_private_domain(span_from_ptr<u32>(@req.sids[0], req.count as i64))")
     bm = nicd.index("pci_enable_bus_master(dev)")
@@ -1313,8 +1313,8 @@ def test_nic_dma_goes_through_its_domain():
     assert "match dma_fault_next()" in seen and "f.sid == sid and (f.iova == hole or no_address)" in seen
     # only a record with no address (QEMU's amd-iommu writes 0) stands in for the hole
     assert "no_address = f.iova == 0" in seen
-    assert "nic_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)" in _body(net, "net_ring1_allowed")
-    allowed = _body(_code(NIC), "nic_ring1_allowed")
+    assert "device_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)" in _body(net, "net_ring1_allowed")
+    allowed = _body(_code(NIC), "device_ring1_allowed")
     assert "dma_isolation_live()" in allowed and "dma_requester_isolated(" in allowed
 
 
@@ -1322,9 +1322,12 @@ def test_nic_dma_goes_through_its_domain():
 def test_ir_init_holds_the_nic_out_of_the_identity_domain():
     ir = _code(IR)
     body = _body(ir, "ir_init")
-    assert "var nic: DmaRequesters = nic_requesters()" in body
-    assert "vtd_dma_init(pmm_top_phys(), span_from_ptr<u32>(@nic.sids[0], nic.count as i64))" in body
-    assert "pci_dma_requesters(nic)" in _body(ir, "nic_requesters")
+    assert "let held: HeldRequesters = held_requesters()" in body
+    assert "vtd_dma_init(pmm_top_phys(), held.view())" in body
+    # The ring NIC and the disk left for a service, every alias of each.
+    held = _body(ir, "held_requesters")
+    assert "pci_find_ring_nic()" in held and "service_disk()" in held
+    assert "pci_dma_requesters(" in ir[ir.index("impl HeldRequesters"):ir.index("fn held_requesters")]
     # the private-domain calls reach VT-d when it translates
     for fn in ("dma_private_domain", "dma_requester_isolated", "dma_isolation_live"):
         assert "vtd_" in _body(ir, fn), fn

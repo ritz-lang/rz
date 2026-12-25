@@ -56,7 +56,7 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     # held, granted, its MSI-X aimed at its home, then started.
     body = _fn_body(_code(RING1), "ring1_spawn_netd")
     _in_order(body, "place_pinned(", 'process_spawn_program_held("/bin/netd")',
-              "ring1_grant_to(", "ring1_aim(g, home)", "process_start_on(pid, ")
+              "ring1_grant_to(", "ring1_aim(devices.rows[i].hw, home)", "process_start_on(pid, ")
     assert "process_spawn_program(" not in body
     aim = _fn_body(_code(RING1), "ring1_aim")
     _in_order(aim, "cpu_map_apic_id(home)", "nic_msix_aim(g.msix, g.vector, apic)")
@@ -91,8 +91,8 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     _in_order(body, "msix_set_entry_to(", "msix_entry_dest(")
     # An e1000e on plain MSI has one message: re-aimed at netd's
     # home through its IRTE, MSI off meanwhile, the destination read back.
-    _in_order(aim, "NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)",
-              "NicIrq.Msi(m) => nic_msi_aim(m, apic)")
+    _in_order(aim, "DeviceIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)",
+              "DeviceIrq.Msi(m) => nic_msi_aim(m, apic)")
     _in_order(_fn_body(_code(NIC), "nic_msi_aim"), "msi_retarget(m, apic)", "msi_dest(on) == apic")
     _in_order(_fn_body(_code(MSIX), "msi_retarget"), "m.irte == MSIX_NO_IRTE", "irq_route_dest(want)",
               "msi_off(m)", "ir_set(m.irte, m.vector, want, false, pci_dev_sid(m.dev))", "msi_on(m)")

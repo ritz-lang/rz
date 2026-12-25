@@ -481,7 +481,7 @@ def test_ir_routes_dma_domains_to_amdvi():
         assert amd in _body(code, fn), fn
     # the NIC is held out of pass-through from the start, as under VT-d
     init = _body(code, "ir_init")
-    assert "amdvi_dma_init(" in init and "nic_requesters()" in init, init
+    assert "amdvi_dma_init(" in init and "held_requesters()" in init, init
 
 
 @pytest.mark.unit

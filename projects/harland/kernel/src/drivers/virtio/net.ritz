@@ -36,14 +36,14 @@ import io { memory_barrier, read_barrier, interrupts_enabled, cpu_pause }
 import ritzlib.option
 import ritzlib.span
 import drivers.irq_wait { irq_wait_vector }
-import drivers.pci { PciDevice, pci_find_virtio, pci_dev_sid, VIRTIO_DEVICE_NET }
-import drivers.nic { NicGrant, NicReset, NicIrq, NIC_MSIX_ENTRIES, NIC_PROBE_LEN, klog_bdf, nic_ring1_refused, nic_private_domain, nic_faults_drain, nic_fault_seen, nic_ring1_allowed, nic_msix_bsp }
+import drivers.pci { PciDevice, pci_find_virtio, pci_dev_sid, pci_dma_requesters, VIRTIO_DEVICE_NET }
+import drivers.nic { DeviceGrant, DeviceReset, DeviceIrq, NIC_MSIX_ENTRIES, NIC_PROBE_LEN, klog_bdf, nic_ring1_refused, device_private_domain, nic_faults_drain, nic_fault_seen, device_ring1_allowed, nic_msix_bsp }
 import driver_abi.boot { NIC_KIND_VIRTIO }
 import mm.vmm { phys_to_virt }
 import mm.dma { dma_alloc_zeroed, dma_free_pages, dma_quarantine }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import drivers.msix { MsixInfo, msix_probe, msix_enable, msix_vector_alloc, msix_set_entry, msix_vector_count }
-import drivers.virtio.common { VirtioDevice, VIO_TRANSPORT_MMIO, VIRTIO_MSI_NO_VECTOR, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, vio_init_device, vio_init_device_isolated, vio_add_status, vio_reset, vio_get_status, vio_device_ready, vio_get_features, vio_set_features, vio_features_ok, vio_get_queue_size, vio_queue_alloc, vio_queue_reset, vio_queue_program, vio_queue_pages, vio_read_isr, vio_note_msix_on, vio_set_config_msix_vector, vio_read_config8, vio_read_config16, vq_notify }
+import drivers.virtio.common { VirtioDevice, VIO_TRANSPORT_MMIO, VIRTIO_MSI_NO_VECTOR, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, vio_init_device, vio_init_device_isolated, vio_add_status, vio_reset, vio_get_status, vio_device_ready, vio_get_features, vio_set_features, vio_features_ok, vio_get_queue_size, vio_queue_alloc, vio_queue_reset, vio_queue_program, vio_queue_pages, vio_read_isr, vio_note_msix_on, vio_status_va, vio_set_config_msix_vector, vio_read_config8, vio_read_config16, vq_notify }
 import virtio_abi.features { VIRTIO_F_ACCESS_PLATFORM }
 import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir { dma_translation_on, dma_domain_enter, dma_domain_hole, dma_domain_phys }
@@ -384,7 +384,7 @@ fn virtio_net_fault_probe(vdev: *VirtioDevice, sid: u32) -> bool
 # leave the device reset with ACKNOWLEDGE | DRIVER. False refuses the NIC:
 # its bus master stays off.
 fn virtio_net_isolate(pci_dev: *PciDevice, vdev: *VirtioDevice) -> bool
-    virtio_net_dom = match nic_private_domain(pci_dev)
+    virtio_net_dom = match device_private_domain(pci_dev)
         Some(d) => d
         None => return false
     virtio_net_fault_probe(vdev, pci_dev_sid(pci_dev))
@@ -394,9 +394,9 @@ fn virtio_net_isolate(pci_dev: *PciDevice, vdev: *VirtioDevice) -> bool
     vio_add_status(vdev, VIRTIO_STATUS_DRIVER)
     return true
 
-# Could a ring-1 driver own the NIC (drivers/nic.ritz nic_ring1_allowed)?
+# Could a ring-1 driver own the NIC (drivers/nic.ritz device_ring1_allowed)?
 pub fn net_ring1_allowed() -> bool
-    nic_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)
+    device_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)
 
 pub fn virtio_net_init() -> i32
     let pci_dev: *PciDevice = pci_find_virtio(VIRTIO_DEVICE_NET)
@@ -585,11 +585,8 @@ fn virtio_net_fail(vdev: *VirtioDevice, why: StrView) -> i32
 # bus master, then the fault probe), records its capability windows and
 # points MSI-X table entries 0-2 (config, RX, TX) at one vector on the BSP.
 # It allocates no virtqueue for the device to use and never sets
-# DRIVER_OK: the driver does, after its own reset. net/ring1.ritz makes the
-# IRQ object and spawns the driver from what this returns.
-
-# virtio_pci_common_cfg.device_status (virtio 1.1 section 4.1.4.3)
-const VIRTIO_COMMON_DEVICE_STATUS: u64 = 0x14
+# DRIVER_OK: the driver does, after its own reset. net/ring1.ritz records
+# the device and spawns the driver from what this returns.
 
 # A virtio-net was found on a translating boot: its owner is the ring-1
 # driver, so netdev_init leaves it alone, whether or not the probe below
@@ -600,7 +597,7 @@ pub fn virtio_net_ring1_boot() -> bool
 
 # The probe (above): the NIC's grant, or None when there is no virtio-net,
 # DMA is not translated (virtio_net_init owns it), or the NIC is refused.
-pub fn virtio_net_ring1_probe() -> Option<NicGrant>
+pub fn virtio_net_ring1_probe() -> Option<DeviceGrant>
     let pci_dev: *PciDevice = pci_find_virtio(VIRTIO_DEVICE_NET)
     if pci_dev == 0 as *PciDevice or not dma_translation_on()
         return None
@@ -630,7 +627,7 @@ pub fn virtio_net_ring1_probe() -> Option<NicGrant>
         None => return nic_ring1_refused("MSI-X is not on at the BSP")
     vio_note_msix_on(vdev)
     klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd\n")
-    var grant: NicGrant = NicGrant { kind: NIC_KIND_VIRTIO, pci_device: (*pci_dev).device_id, vector: vector, sid: pci_dev_sid(pci_dev), dom: virtio_net_dom, reset: NicReset.Virtio((*vdev).mmio_common + VIRTIO_COMMON_DEVICE_STATUS), irq: NicIrq.Msix(virtio_net_msix.table_virt, NIC_MSIX_ENTRIES as u32), msix: @virtio_net_msix, window_count: (*vdev).window_count, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
+    var grant: DeviceGrant = DeviceGrant { kind: NIC_KIND_VIRTIO, pci_device: (*pci_dev).device_id, vector: vector, requesters: pci_dma_requesters(pci_dev), dom: virtio_net_dom, reset: DeviceReset.Virtio(vio_status_va(vdev)), irq: DeviceIrq.Msix(virtio_net_msix.table_virt, NIC_MSIX_ENTRIES as u32), msix: @virtio_net_msix, window_count: (*vdev).window_count, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
     for i in 0..8
         grant.window_ids[i] = (*vdev).window_ids[i]
         grant.window_types[i] = (*vdev).window_types[i]

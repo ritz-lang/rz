@@ -37,6 +37,7 @@ NVME = KERNEL_SRC / "drivers" / "nvme" / "nvme.ritz"
 TABLE = KERNEL_SRC / "proc" / "table.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
+GRANTS = KERNEL_SRC / "syscall" / "runtime" / "device_grants.ritz"
 RING = KERNEL_SRC / "net" / "ring.ritz"
 
 
@@ -45,7 +46,7 @@ def _code(path):
 
 
 def _fn_body(src, name):
-    m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", src + "\nEND", re.M | re.S)
+    m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^[^\s)])", src + "\nEND", re.M | re.S)
     assert m, f"no fn {name}"
     return m.group(0)
 
@@ -93,7 +94,7 @@ def test_the_probe_arms_nothing_the_driver_owns():
 
     # MSI-X is refused unless every entry is routed to the BSP:
     # drivers/nic.ritz, every ring NIC's.
-    msix = _fn_body(_code(NIC), "nic_msix_bsp")
+    msix = _fn_body(_code(NIC), "device_msix_bsp")
     assert "let bsp: u32 = lapic_id()" in msix
     assert "msix_set_entry_to(info, e, vector, bsp) != 0 or msix_entry_dest(info, e) != bsp" in msix
     assert "return None" in msix and "return 0" not in msix
@@ -115,7 +116,7 @@ def test_net_stack_init_prefers_a_netdevice_then_the_published_ring():
 @pytest.mark.unit
 def test_kernel_main_runs_steps_1_to_4_before_the_diagnostics_and_init():
     main = _fn_body(_code(MAIN), "kernel_main")
-    assert main.index("boot_process_tests(") < main.index("net_ring1_boot(kernel_tail, nic_words(boot_flags))")
+    assert main.index("boot_process_tests(") < main.index("devices_boot(kernel_tail, nic_words(boot_flags))")
     assert "postinit_diagnostics(" not in main and "run_init()" not in main
     tail = _fn_body(_code(MAIN), "kernel_tail")
     assert tail.index("net_ring1_spawn(boot_option(HARLAND_BOOT_FLAG_NETD_SPIN))") < tail.index("postinit_diagnostics(") < tail.index("run_init()")
@@ -160,20 +161,19 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     body = _fn_body(_code(RING1), "net_ring1_spawn")
     assert "sched_is_running()" in body.split("\n", 2)[1]     # a second call does nothing
     netd = _fn_body(_code(RING1), "ring1_spawn_netd")
-    obj = netd.index("ring1_device_object(g)")
     # Held, granted, then started on its home; the first park is a
     # deadline (test_harland_netd_ap.py).
     spawn = netd.index('process_spawn_program_held("/bin/netd")')
     detach = netd.index("proc_detach(pid)")
-    grant = netd.index("ring1_grant_to(pid, obj, g, true, Home.Pinned)")
+    grant = netd.index("ring1_grant_to(i, pid, true, Home.Pinned)")
     start = netd.index("match process_start_on(pid, home)")
     yields = netd.index("while not ring1_parked(pid) and not deadline_passed(deadline)\n        sched_yield()")
-    assert obj < spawn < detach < grant < start < yields
+    assert spawn < detach < netd.index("devices.own(i, pid)") < grant < start < yields
     assert "sched_start(" not in netd
     # Step 4 once, after steps 2-3 whatever they did: pid 1 exists, so
     # run_init starts no scheduler of its own (a boot with no
     # /bin/netd ran init with no tick).
-    assert body.index("ring1_spawn_netd()") < body.index("sched_start(proc_current_slot())") < body.index("None => return")
+    assert body.index("ring1_spawn_netd(nic)") < body.index("sched_start(proc_current_slot())") < body.rindex("None => return")
     assert body.count("sched_start(") == 1
     assert "/bin/netd pid " in body and "parked: generation 2 published" in body
 
@@ -184,13 +184,18 @@ def test_the_link_page_is_netds_first_mapping_and_holds_the_record():
     then the frame object only when the seat goes with the spawn; the record
     is written on the link page, the page every spawn of netd gets."""
     body = _fn_body(_code(RING1), "ring1_grant_to")
-    _in_order(body, "shm_create(1)", "CAP_RIGHT_PUBLISH", "shm_map(pid as u32", "DRV_RING_BASE",
-              "net_link_register(link_obj)", "if with_seat", "ring_seat_open(pid)", "CAP_TYPE_IRQ",
-              "CAP_TYPE_MMIO", "driver_boot_at(phys_to_virt(shm_page(link_obj, 0)))")
-    assert "boot.magic = DRIVER_BOOT_MAGIC" in body
-    assert "i < DRIVER_BOOT_WINDOWS" in body
-    # A later owner's record names no frame object.
-    assert "var frame: u64 = 0" in body
+    _in_order(body, "CAP_RIGHT_PUBLISH", "device_boot_page(pid, rights)", "link.va != DRV_RING_BASE",
+              "net_link_register(link.object_id)", "device_boot(g, @link)", "if with_seat",
+              "ring_seat_open(pid)", "device_handles(pid, devices.rows[i].object_id, g, @&boot)",
+              "device_boot_write(i, @link, @boot)")
+    grants = _code(GRANTS)
+    _in_order(_fn_body(grants, "device_boot_page"), "shm_create(1)", "CAP_TYPE_SHM", "shm_map(pid as u32")
+    # A later owner's record names no frame object: only `with_seat` sets it.
+    record = _fn_body(grants, "device_boot")
+    assert "magic: DRIVER_BOOT_MAGIC" in record and "frame" not in record
+    handles = _fn_body(grants, "device_handles")
+    _in_order(handles, "CAP_TYPE_IRQ", "i >= DRIVER_BOOT_WINDOWS", "CAP_TYPE_MMIO")
+    assert "driver_boot_at(phys_to_virt(shm_page(page.object_id, 0)))" in _fn_body(grants, "device_boot_write")
 
 
 @pytest.mark.unit
@@ -232,9 +237,13 @@ def test_d9_wait_deadline_and_handoff_rows():
 
 @pytest.mark.unit
 def test_the_device_object_is_bound_to_the_domain_and_recorded_for_quiesce():
-    body = _fn_body(_code(RING1), "ring1_device_object")
-    assert body.index("irq_object_register(obj, g.vector)") < body.index("irq_object_bind_domain(obj, g.dom)")
-    assert "drv_device_bind(obj, g.reset, g.irq)" in body
+    """And a device whose windows were not all bound leaves no row to assign."""
+    body = _fn_body(_code(DRIVER), "drv_device_record")
+    _in_order(body, "irq_object_register(obj, g.vector)", "irq_object_bind_domain(obj, g.dom)",
+              "devices.add(obj, g.sid(), class, g)", "vio_window_bind_device(g.window_ids[i], obj)",
+              "devices.remove(obj)")
+    prepare = _fn_body(_code(RING1), "net_ring1_prepare")
+    _in_order(prepare, "ring1_record(g)", "process_create_init()")
 
 
 @pytest.mark.unit

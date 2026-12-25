@@ -72,18 +72,18 @@ def test_quiesce_masks_resets_invalidates_then_unpublishes():
     dev = _fn_body(src, "quiesce_device")
     # The interrupt is masked through irq_quiet: the MSI-X entries,
     # or an MSI's enable off (no per-vector mask).
-    mask = dev.index("irq_quiet(dev.irq)")
+    mask = dev.index("irq_quiet(dev.hw.irq)")
     assert "msix_mask_entries(" in _fn_body(src, "irq_quiet")
-    reset = dev.index("device_reset(dev.reset)")
+    reset = dev.index("device_reset(dev.hw.reset)")
     leave = dev.index("run_left_domain(")
     assert mask < reset < leave
-    assert re.search(r"let reset_ok: bool = match reset\n\s+DeviceReset\.Done => true\n\s+_ => false", dev), dev
-    assert 'DeviceReset.Done => klog("0")' in dev
+    assert re.search(r"let reset_ok: bool = match reset\n\s+ResetEnd\.Done => true\n\s+_ => false", dev), dev
+    assert 'ResetEnd.Done => klog("0")' in dev
     # The reset is the device's kind's: virtio's status
     # readback, or the e1000e's two waits, 0 only when both succeeded.
     kinds = _fn_body(src, "device_reset")
-    assert "if status == 0 then DeviceReset.Done else DeviceReset.Status(status)" in kinds
-    assert re.search(r"NicReset\.E1000e\(regs, device_id\) =>\n\s+let end: E1000eReset = e1000e_reset\(regs, device_id\)\n\s+match end\n\s+E1000eReset\.Done => DeviceReset\.Done\n\s+_ => DeviceReset\.Stuck\(", kinds), kinds
+    assert "if status == 0 then ResetEnd.Done else ResetEnd.Status(status)" in kinds
+    assert re.search(r"DeviceReset\.E1000e\(regs, device_id\) =>\n\s+let end: E1000eReset = e1000e_reset\(regs, device_id\)\n\s+match end\n\s+E1000eReset\.Done => ResetEnd\.Done\n\s+_ => ResetEnd\.Stuck\(", kinds), kinds
     assert re.search(r"if reset_ok and left\b", dev), dev
     assert "quarantine_leaves(" in dev and "dma_quarantine_iova(" in dev
     assert "dma_free_pages" not in dev

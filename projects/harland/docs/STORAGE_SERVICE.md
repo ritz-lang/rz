@@ -6,8 +6,10 @@ a faster driver is swapped in on the running machine, as netd is. The same move
 gives the system a real page cache, file `mmap`, and a path from an application
 to its cached data that makes no system call.
 
-Status: design (AGAST #7116). Nothing here is built. Sections 3 to 9 are
-written as recommended; section 12 says which choices are decided by this
+Status: design (AGAST #7116). ST1 is built: a DEVICE capability names
+devices by class or address, and a service can own a virtio disk the kernel
+leaves alone (9.1 to 9.3, 9.6 say what is there and what is not). The rest
+is not. Sections 3 to 9 are written as recommended; section 12 says which choices are decided by this
 document and which are open `[decision]` cards. Section 13 is the build plan.
 
 Aaron, 2026-12-24: "we can restart netd. I also want to be able to restart the
@@ -367,7 +369,7 @@ checker only if it fits; `goliathd --check DEVICE` covers the same ground.
 
 | Mechanism | Today [c] | Needed | Section |
 |---|---|---|---|
-| A storage device a process can own | DEVICE means "the ring NIC": the object id is unused (`K/cap/types.ritz:59-62`), the backing is `NicReset` and singletons in `K/net/ring1.ritz` | DEVICE names a device; reset and handover per class | 9 |
+| A storage device a process can own | built for virtio-blk (ST1): DEVICE names devices, and the table of them is `K/drivers/device_table.ritz` | the NVMe and AHCI resets, and a freeze of several devices at once | 9 |
 | An exchange with a named service | one kernel slot for netd (`K/syscall/runtime/net.ritz:99-110, 489-537`): one exchange a process, 64 in all, 8.2 MiB each, allocated whole | the registry of #7021 hands out exchanges, sized by the service, whose arena pages are allocated when touched | 5.2 |
 | Memory objects with a pager | SHM objects: allocated whole, 16 MiB at most, 96 in all, mapped whole (`K/mm/shm.ritz:57-62, 151-196, 352-389`); no fault reaches another process | sparse objects of any size, mapped in part, whose missing pages are asked of the service that made them | 5.4 to 5.8 |
 | Write tracking | a write fault on a present read-only page kills the process; accessed and dirty bits are unused (`K/mm/vmm.ritz:25-26`) | a clean page is mapped read-only; the first write marks it dirty | 5.7 |
@@ -1441,38 +1443,53 @@ state is saved for it (5.10).
 
 ### 9.1 DEVICE names a device
 
-Today a DEVICE capability's object id is unused: there is one assignable
-device (`K/cap/types.ritz:59-62`; `K/syscall/runtime/device.ritz:57-68`).
-
-- **The kernel keeps a table of assignable devices,** filled at PCI probe:
-  the PCI function, its class (`net`, `block`), its requester ids
-  (`pci_dma_requesters`, already generic), its DMA domain, its IRQ object,
-  its owner and its frozen flag. `DrvDevice` (`K/syscall/runtime/driver.ritz:850-859`)
-  and ring1's singletons (`K/net/ring1.ritz:153-162, 794`) become rows of it.
-- **A DEVICE capability's object id is a row or a class.** init's bootstrap
-  capability covers every row; svcd narrows it to what a manifest names
-  (9.6). `DeviceAssign(handle, device, mode)` gains the device.
-- **Reset and quiet are per class.** `NicReset` (`K/drivers/nic_reset.ritz:9-13`)
-  becomes `DeviceReset` with three more variants, each the kernel's own
-  check that a dead owner's device is silent before anyone else gets it:
+- **The kernel keeps a table of assignable devices**
+  (`K/drivers/device_table.ritz`), filled at boot: the PCI function, its
+  class (`net`, `block`), its requester ids (`pci_dma_requesters`), its DMA
+  domain, its IRQ object, its owner and its frozen flag. The ring NIC, the
+  disk left for a service and each SR-IOV VF are its rows; a VF has no
+  class, since only its physical function's owner gives it (`VfGrant`).
+- **A DEVICE capability's object id is a scope**
+  (`ritzlib.harland.device.DeviceScope`): every device, a class, or one PCI
+  function. init's bootstrap capability covers every device; svcd narrows it
+  with `DeviceNarrow` (`0x80D`) to what a manifest names (9.6).
+  `DeviceAssign(handle, scope, mode)` and `DeviceFreeze(handle, scope)` pick
+  the one device in both scopes: none is `NoDev`, one the handle does not
+  cover `Perm`, several `Inval`.
+- **The kernel leaves a disk alone when it is told to.** The boot word
+  `service-disk=BB:DD.F` names a virtio disk by PCI address, on segment 0: the
+  kernel's own storage stack counts and drives the other disks as if it were
+  absent, and its bus mastering is off until a service's grant. A word that
+  names anything else is logged, and the kernel keeps every disk. One disk,
+  virtio only, until the resets below exist and goliathd owns them all. A
+  disk that does not offer `VIRTIO_F_ACCESS_PLATFORM` goes to nobody: its DMA
+  goes past the IOMMU, whatever domain it is in.
+- **An owner that let go reaches nothing.** When a device is handed over, or
+  its owner drops the IRQ, the kernel takes the device's register pages out of
+  the old owner's page table. The handles it still holds map no window,
+  allocate no DMA and wake it for no interrupt.
+- **Reset and quiet are per device.** `DeviceReset`
+  (`K/drivers/device_reset.ritz`) is the kernel's own check that a dead
+  owner's device is silent before anyone else gets it. virtio-blk is built;
+  NVMe and AHCI come with their drivers (ST12):
 
 | Device | Reset the kernel performs and reads back |
 |---|---|
-| virtio-blk | the status register to 0, as virtio-net (`Virtio(status VA)` is already not net-specific) |
+| virtio-blk | the status register to 0, as virtio-net (`DeviceReset.Virtio(status VA)` serves both) |
 | NVMe | `CC.EN` to 0, wait for `CSTS.RDY` to clear within the controller's own timeout (`CAP.TO`) |
 | AHCI | `GHC.HR`, wait for it to clear |
 
 The kernel keeps no driver: it knows three reset sequences and which
 registers a process may not map. `DrvMmioMap` already refuses the MSI-X
 table and, for a requester it cannot isolate, the registers that hold queue
-addresses (`K/syscall/runtime/driver.ritz:589-606`); the NVMe admin and I/O
+addresses (`drv_mmio_map`, `K/syscall/runtime/driver.ritz`); the NVMe admin and I/O
 queue base registers and AHCI's command-list base join that rule.
 
 ### 9.2 Assign, freeze, hand over
 
 - **A new owner** (boot, a crash): the device is reset, the reset read
   back, no DMA run quarantined; else it is not assigned (the sticky `fit`
-  rule, `driver.ritz:855-858`). A storage device a boot cannot quiet is
+  rule, `K/drivers/device_table.ritz`). A storage device a boot cannot quiet is
   reported, and that boot has no pool on it; when it is the root disk the
   machine restarts (7).
 - **A frozen owner** (a swap): `ServiceFreeze` freezes every device of the
@@ -1494,18 +1511,24 @@ queue base registers and AHCI's command-list base join that rule.
 
 ### 9.3 DMA domains
 
-The kernel gives every storage function a private domain at probe, before
-bus mastering, exactly as it gives the NIC one (`K/drivers/nic.ritz:109-131`).
-The list of requesters kept out of the identity domain stops being the NIC's
-(`K/drivers/iommu/ir.ritz:95-102`) and becomes every assignable device's.
-The limits grow with it: 8 domains a unit (`vtd.ritz:122`, `amdvi.ritz:476`),
-64 DMA runs in all (`K/mm/dma_runs.ritz:29-30`).
+Every assignable device has a private domain before it masters the bus, the
+disk left for a service as the NIC (`device_private_domain`,
+`K/drivers/nic.ritz`), and its requesters are held out of the identity
+domain from the moment translation comes on (`held_requesters`,
+`K/drivers/iommu/ir.ritz`). A disk the kernel drives itself stays in the
+identity domain: its driver runs before the IOMMU does and programs physical
+addresses. Each gets a domain of its own when it becomes a service's, which
+is every one of them at ST14. The limits are 32 domains a unit (fewer where
+the unit has fewer) and 64 DMA runs a device, so no owner uses up another's.
 
 Only the DMA arena is mapped in a storage domain. A memory object's frames
 never are: a device must not be able to write a page an application is
 reading, and one copy from the arena is the price (10.1).
 
 ### 9.4 Without DMA translation
+
+Not built: such a boot gives the disk `service-disk=` names to nobody, and
+says so.
 
 EC2 has no IOMMU a guest can use, a legacy BIOS boot has none, and a machine
 may have it switched off. There the kernel gives no NIC to netd and keeps its
@@ -1786,7 +1809,7 @@ than one CPU.
 
 | Card | Slice | What | Depends on |
 |---|---|---|---|
-| ST1 #7149 | 1 | kernel: assignable devices by class; DEVICE names a device; a private DMA domain for each storage function; the virtio-blk reset; manifest `class` and `address` (9.1 to 9.3, 9.6) | |
+| ST1 #7149 (built) | 1 | kernel: assignable devices by class; DEVICE names a device; a private DMA domain for each disk a service owns; `service-disk=`; the virtio-blk reset; manifest `class` and `address` (9.1 to 9.3, 9.6) | |
 | ST2 #7150 | 1 | `blockdrv`: the block driver library in user space, virtio-blk first, queue depth above one, freeze and adopt (5.10, 9.2) | ST1 |
 | ST3 #7151 | 1 | `goliathd` v0: Goliath 2 in a process; the exchange; the kernel's proxy; a pool on a disk of its own; then requests that overlap (5.1 to 5.3) | ST1, ST2, #7021 |
 | ST4 #7152 | 1 | Goliath: the adopting open that writes nothing, holds taken before any reap, one flush for a sync, the successor's salt and the key-table rules (6.2, 7, 8.5) | |
