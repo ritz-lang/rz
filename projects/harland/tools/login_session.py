@@ -19,7 +19,7 @@ shell_session.py does (its Console types a byte at a time). The session:
      prints /home/USER.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`), and `cat /sys/proc/P/job` is the session's
-     job. `strace -p P` prints the shell's own syscalls, and `strace -p 1` is
+     job. `strace -p P` attaches to the shell until Ctrl-C, and `strace -p 1` is
      refused: init is outside the session's job. `ps` lists the processes the
      login did not start too (OTHERS), and dash lists as many processes as
      `ps` and draws the machine's CPU, memory and network counters and each
@@ -74,7 +74,7 @@ import sys
 import tempfile
 import time
 
-from shell_session import Console, NETD_CONFIGURED, PROMPT, strace_line
+from shell_session import Console, NETD_CONFIGURED, PROMPT
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
@@ -417,10 +417,13 @@ class Session:
             self.check(job is not None and _printed(out) == [job.decode()],
                        f"`{cat}`: the session's job", out)
             own = pid.group(1).decode()
-            line = strace_line(own)
-            self.run_line(f"strace -p {own}",
-                          lambda p: p != [] and all(line.fullmatch(ln) for ln in p),
-                          "prints the syscalls of a process in the session's job")
+            self.con.type_line(f"strace -p {own}")
+            time.sleep(1.0)               # strace is now asleep in its read
+            self.con.type_bytes(b"\x03")
+            out = self.expect(PROMPT)
+            self.check(out is not None and b"^C" in out and b"strace:" not in out,
+                       f"`strace -p {own}`: attaches to a process in the session's job, "
+                       f"until Ctrl-C", out)
         self.run_line("strace -p 1",
                       lambda p: p == ["strace: Operation not permitted"],
                       "refused, init is outside the session's job")

@@ -1,0 +1,79 @@
+# trace_abi.trace: one tracer's trace of one process.
+#
+# The kernel keeps a fixed number of these and hands a free one to each
+# attach. It is Live while the process runs, Ended from its exit until the
+# tracer lets go, and then Free again. docs/TRACING.md, "Syscall trace".
+
+import ritzlib.harland.trace_event { SyscallEvent }
+import ritzlib.option { Option }
+import trace_abi.ring { Drain, EventRing }
+
+pub enum TraceState
+    Free        # nobody's: a zeroed Trace
+    Live        # recording
+    Ended       # the process has exited; its last events can still be read
+
+# What a read found.
+pub enum TraceRead
+    Events(Drain)
+    Empty       # nothing yet, and the reader is owed a wake
+    Finished    # the process has exited and every event was read
+
+pub struct Trace
+    state: TraceState
+    target: u64             # the pid traced
+    owner: u64              # the tracer's pid
+    owed: bool              # a read found nothing: the next change wakes the owner
+    ring: EventRing
+
+impl Trace
+    # `owner` starts tracing `target` into `slots`, at least one of them,
+    # which stay the trace's until `release` gives them back.
+    pub fn new(target: u64, owner: u64, slots: [SyscallEvent]) -> Trace
+        Trace {
+            state: TraceState.Live, target: target, owner: owner, owed: false,
+            ring: EventRing.new(slots),
+        }
+
+    pub fn is_free(self: @Trace) -> bool
+        self.state == TraceState.Free
+
+    # Whether it is `owner`'s, live or ended.
+    pub fn is_owned_by(self: @Trace, owner: u64) -> bool
+        not self.is_free() and self.owner == owner
+
+    # Record `ev` when `pid` is the process traced: the owner's pid when it
+    # waits for an event and is to be woken.
+    pub fn record(self: @&Trace, pid: u64, ev: SyscallEvent) -> Option<u64>
+        if self.state != TraceState.Live or self.target != pid
+            return None
+        self.ring.record(ev)
+        self.take_wake()
+
+    # Process `pid` has exited: the owner's pid when `pid` was the process
+    # traced and the owner is to be woken.
+    pub fn end(self: @&Trace, pid: u64) -> Option<u64>
+        if self.state != TraceState.Live or self.target != pid
+            return None
+        self.state = TraceState.Ended
+        self.take_wake()
+
+    # Take the oldest events into `out`, at least one long.
+    pub fn read(self: @&Trace, out: [SyscallEvent]) -> TraceRead
+        let drained: Drain = self.ring.read(out)
+        if drained.count > 0
+            return TraceRead.Events(drained)
+        if self.state == TraceState.Ended
+            return TraceRead.Finished
+        self.owed = true
+        TraceRead.Empty
+
+    # Let go: the trace is Free and its memory is the caller's again.
+    pub fn release(self: @&Trace) -> [SyscallEvent]
+        self.state = TraceState.Free
+        self.ring.slots
+
+    fn take_wake(self: @&Trace) -> Option<u64>
+        let owed: bool = self.owed
+        self.owed = false
+        if owed then Some(self.owner) else None

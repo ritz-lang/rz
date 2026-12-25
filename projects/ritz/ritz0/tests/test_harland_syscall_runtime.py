@@ -120,8 +120,11 @@ AREAS = {
         "sys_dataset_clone_handler", "sys_dataset_open_handler", "sys_dataset_confirm_handler",
         "sys_dataset_rollback_handler", "sys_dataset_discard_handler", "sys_dataset_ready_handler",
     ],
-    # TraceRead (0xB13): one process's syscall events, behind TRACE on its job.
-    "trace": ["sys_trace_read_handler"],
+    # TraceRead, TraceAttach and TraceDetach (0xB13, 0xB18, 0xB19): one
+    # process's syscall events, behind TRACE on its job. trace_process_exited
+    # is process.ritz's, for a traced or tracing process's exit.
+    "trace": ["sys_trace_read_handler", "sys_trace_attach_handler", "sys_trace_detach_handler",
+              "trace_process_exited"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -405,8 +408,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B); 151 with
     # DatasetClone to DatasetReady (0xD01-0xD06, an update of the system);
     # 152 with DeviceNarrow (0x80D, a DEVICE capability on fewer devices);
-    # 167 with the pager's and the memory objects' (0xE01 to 0xE0F).
-    assert len(regs) == 167, regs
+    # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
+    # TraceAttach and TraceDetach (0xB18, 0xB19).
+    assert len(regs) == 169, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

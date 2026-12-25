@@ -1,33 +1,61 @@
-# ritzlib.harland.trace_event: the 16 bytes TraceRead copies per event.
-import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
+# ritzlib.harland.trace_event: the bytes TraceRead copies per event.
+import ritzlib.harland.trace_event {
+    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_FORWARDED, TRACE_NO_RETURN,
+}
 
 const I64_MAX: i64 = 0x7FFF_FFFF_FFFF_FFFF
 
-# A failure is stored as its two's-complement bits, number first, both
-# little-endian.
+# An event no two of whose fields hold the same bytes.
+fn sample() -> SyscallEvent
+    SyscallEvent {
+        seq: 0x0102030405060708, tsc_in: 1000, tsc_out: 1500, nr: 0x101, cpu: 3,
+        flags: TRACE_FORWARDED, args: [11, 0x7FFF_0000_1000, 33, 44], result: -2,
+    }
+
+# Each field sits at its documented offset, little-endian; a failure is its
+# two's-complement bits.
 [[test]]
-fn test_store_keeps_a_negative_result() -> i32
+fn test_store_puts_each_field_at_its_offset() -> i32
     var buf: [SYSCALL_EVENT_LEN]u8
-    let ev = SyscallEvent { nr: 0x101, result: -1 }
-    assert ev.store(@buf, 0), "sixteen bytes"
-    assert buf[0] == 0x01 and buf[1] == 0x01, "the syscall, little-endian"
-    assert buf[2] == 0 and buf[7] == 0, "the rest of the number"
-    for i in 8..SYSCALL_EVENT_LEN
-        assert buf[i] == 0xFF, "the failure's bits"
+    assert sample().store(@buf, 0), "72 bytes hold one event"
+    assert buf[0] == 8 and buf[7] == 1, "seq"
+    assert buf[8] == 0xE8 and buf[9] == 0x03, "tsc_in"
+    assert buf[16] == 0xDC and buf[17] == 0x05, "tsc_out"
+    assert buf[24] == 0x01 and buf[25] == 0x01 and buf[26] == 0, "nr"
+    assert buf[28] == 3 and buf[29] == 0, "cpu"
+    assert buf[30] == 1 and buf[31] == 0, "flags"
+    assert buf[32] == 11 and buf[48] == 33 and buf[56] == 44, "the arguments"
+    assert buf[41] == 0x10 and buf[45] == 0x7F, "all 64 bits of an argument"
+    assert buf[64] == 0xFE and buf[71] == 0xFF, "the failure's bits"
     0
 
-# The bytes load back as the same event, failure included.
+# The bytes load back as the same event.
 [[test]]
-fn test_load_reads_back_a_stored_failure() -> i32
+fn test_load_reads_back_a_stored_event() -> i32
     var buf: [SYSCALL_EVENT_LEN * 2]u8
-    let ev = SyscallEvent { nr: 0x101, result: -2 }
-    assert ev.store(@buf, SYSCALL_EVENT_LEN), "the second event"
+    assert sample().store(@buf, SYSCALL_EVENT_LEN), "the second event"
     match SyscallEvent.load(@buf, SYSCALL_EVENT_LEN)
         Some(got) =>
-            assert got.nr == 0x101, "the syscall"
+            assert got.seq == 0x0102030405060708, "seq"
+            assert got.tsc_in == 1000 and got.tsc_out == 1500, "both times"
+            assert got.nr == 0x101 and got.cpu == 3, "the call and its CPU"
+            assert got.args[0] == 11 and got.args[1] == 0x7FFF_0000_1000, "the first arguments"
+            assert got.args[2] == 33 and got.args[3] == 44, "the last arguments"
             assert got.result == -2, "the failure"
+            assert got.is_forwarded() and got.returned(), "its flags"
         None =>
-            assert false, "sixteen bytes are one event"
+            assert false, "72 bytes are one event"
+    0
+
+# A call's time never goes negative, and one that does not return has none.
+[[test]]
+fn test_cycles_are_the_time_in_the_call() -> i32
+    var ev = sample()
+    assert ev.cycles() == 500, "out less in"
+    ev.tsc_out = 900
+    assert ev.cycles() == 0, "a TSC behind the entry's"
+    ev.flags = TRACE_NO_RETURN
+    assert not ev.returned() and not ev.is_forwarded(), "the other flag"
     0
 
 # A buffer, or the room left after an offset, under one event stores and
@@ -36,12 +64,11 @@ fn test_load_reads_back_a_stored_failure() -> i32
 fn test_short_room_stores_and_loads_nothing() -> i32
     var short: [SYSCALL_EVENT_LEN - 1]u8
     short[0] = 0x5A
-    let ev = SyscallEvent { nr: 1, result: 0 }
-    assert not ev.store(@short, 0), "fifteen bytes hold no event"
+    assert not sample().store(@short, 0), "71 bytes hold no event"
     assert short[0] == 0x5A, "nothing written"
-    assert SyscallEvent.load(@short, 0).is_none(), "fifteen bytes are no event"
+    assert SyscallEvent.load(@short, 0).is_none(), "71 bytes are no event"
     var buf: [SYSCALL_EVENT_LEN]u8
-    assert not ev.store(@buf, 1), "one byte in leaves fifteen"
+    assert not sample().store(@buf, 1), "one byte in leaves 71"
     assert SyscallEvent.load(@buf, 1).is_none(), "nor loads them"
     0
 
@@ -50,9 +77,8 @@ fn test_short_room_stores_and_loads_nothing() -> i32
 [[test]]
 fn test_out_of_range_offsets_are_refused() -> i32
     var buf: [SYSCALL_EVENT_LEN]u8
-    let ev = SyscallEvent { nr: 1, result: 0 }
-    assert not ev.store(@buf, -1), "before the buffer"
-    assert not ev.store(@buf, I64_MAX), "an offset whose end overflows"
+    assert not sample().store(@buf, -1), "before the buffer"
+    assert not sample().store(@buf, I64_MAX), "an offset whose end overflows"
     assert SyscallEvent.load(@buf, -1).is_none(), "before the buffer"
     assert SyscallEvent.load(@buf, I64_MAX).is_none(), "an offset whose end overflows"
     0

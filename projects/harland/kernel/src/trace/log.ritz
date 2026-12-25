@@ -1,70 +1,186 @@
-# The per-process syscall event rings (docs/TRACING.md, "Syscall trace").
+# The kernel's syscall traces (docs/TRACING.md, "Syscall trace").
 #
-# One PidRing per process-table slot, each behind its own lock, so a
-# syscall only waits for a reader of its own slot. syscall_handler and the
-# VM hypercall record on the way out. TraceRead drains one ring under its
-# lock into kernel memory; the copy to the caller happens after the lock
-# is released. A process can run on an AP while the read runs on the BSP,
-# so the rings are not per-CPU state.
+# A traced process's table row names its trace, one of MAX_PROCS here, each
+# behind its own lock. syscall_handler and the VM hypercall ask trace_start
+# on the way in: for an untraced process that is one load and a branch, and
+# nothing else here runs. A traced call records on the way out, on whichever
+# CPU it then is, while the tracer reads on the BSP: hence the lock.
+#
+# Attaching, detaching and an exit's clean-up run on the BSP only, so only
+# it moves a trace between free and held. The memory a ring records into is
+# the caller's to allocate and free; it comes back once no CPU can write it.
 
-import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
+import ritzlib.harland.syscall_table { SYSCALL_ARGS }
+import ritzlib.harland.trace_event { SyscallEvent, TRACE_FORWARDED, TRACE_NO_RETURN }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import proc.table { MAX_PROCS }
+import io { rdtsc }
+import proc.forwards { Caller, forwards_of_process }
+import proc.table {
+    BLOCK_TRACE, MAX_PROCS, proc_set_trace, proc_slot_of, proc_trace, proc_wake_pid,
+}
 import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock }
-import trace_abi.pid_ring { PidRing }
-import trace_abi.ring { Drain, TraceError, TraceReader, TRACE_CAP }
+import syscall.numbers { Syscall }
+import trace_abi.trace { Trace, TraceRead }
 
 struct TraceSlot
     lock: SpinLock
-    events: PidRing
+    trace: Trace
 
-var g_slots: [MAX_PROCS]TraceSlot
+var g_traces: [MAX_PROCS]TraceSlot
+
+# Why an attach was refused.
+pub enum AttachError
+    NoProcess       # no process has that pid
+    Busy            # someone traces it already
+    NoRoom          # every trace is held, or no memory was given to record into
+
+# What a syscall's record needs from before the call ran.
+pub struct CallStart
+    trace: Option<i64>      # the caller's trace; None and the rest 0 when untraced
+    pid: u64
+    cpu: u16
+    tsc: u64
+    forwards: u64           # the caller's forwards so far (proc/forwards.ritz)
+
+impl CallStart
+    pub fn is_traced(self: @CallStart) -> bool
+        self.trace.is_some()
+
+    # The traced call is about to run. Exit is recorded here, as it never
+    # comes back to `returned`.
+    pub fn entering(self: @CallStart, nr: u64, args: [SYSCALL_ARGS]u64)
+        if nr != Syscall.Exit as u64
+            return
+        var ev: SyscallEvent = self.event(nr, args)
+        ev.flags = ev.flags | TRACE_NO_RETURN
+        self.record(ev)
+
+    # The traced call returned `result`.
+    pub fn returned(self: @CallStart, nr: u64, args: [SYSCALL_ARGS]u64, result: i64)
+        var ev: SyscallEvent = self.event(nr, args)
+        ev.tsc_out = rdtsc()
+        ev.result = result
+        self.record(ev)
+
+    # The event as far as the start tells it. A call was forwarded when its
+    # process's forwards moved: that counts a handler that forwards itself too.
+    fn event(self: @CallStart, nr: u64, args: [SYSCALL_ARGS]u64) -> SyscallEvent
+        let forwarded: bool = forwards_of_process(self.pid) != self.forwards
+        SyscallEvent {
+            seq: 0, tsc_in: self.tsc, tsc_out: self.tsc, nr: nr as u32, cpu: self.cpu,
+            flags: if forwarded then TRACE_FORWARDED else 0, args: args, result: 0,
+        }
+
+    # Record on the trace, unless it was let go meanwhile, and wake a tracer
+    # that waits. The wake is after the lock: it takes no part in it.
+    fn record(self: @CallStart, ev: SyscallEvent)
+        let at: i64 = match self.trace
+            Some(i) => i
+            None => return
+        let held: SpinGuard = spin_lock(@g_traces[at].lock)
+        let waiting: Option<u64> = g_traces[at].trace.record(self.pid, ev)
+        spin_unlock(@g_traces[at].lock, held)
+        wake(waiting)
 
 # The kernel default: taking a lock clears IF. Host tests never call this
 # (syscall_init is the only caller), so a zeroed lock leaves IF alone.
 pub fn trace_lock_init()
     for i in 0..MAX_PROCS
-        g_slots[i].lock = spin_new()
+        g_traces[i].lock = spin_new()
 
-# One returned dispatch by `pid` in process slot `slot`. pid 0 is not a
-# process; a slot outside the table records nothing.
-pub fn trace_note(slot: i32, pid: u64, nr: u64, result: i64)
-    if pid == 0 or slot < 0 or slot >= MAX_PROCS
-        return
-    let held: SpinGuard = spin_lock(@g_slots[slot].lock)
-    g_slots[slot].events.record(pid, SyscallEvent { nr: nr, result: result })
-    spin_unlock(@g_slots[slot].lock, held)
+# `who` starts a syscall on CPU `cpu`.
+pub fn trace_start(who: Option<Caller>, cpu: i32) -> CallStart
+    let untraced: CallStart = CallStart { trace: None, pid: 0, cpu: 0, tsc: 0, forwards: 0 }
+    let caller: Caller = match who
+        Some(c) => c
+        None => return untraced
+    let at: i64 = match proc_trace(caller.slot)
+        Some(i) => i
+        None => return untraced
+    CallStart {
+        trace: Some(at), pid: caller.pid, cpu: cpu as u16, tsc: rdtsc(),
+        forwards: forwards_of_process(caller.pid),
+    }
 
-# `pid`'s oldest events into `out` when `reader` may read them. Denied
-# writes nothing. A pid with no ring yields an empty drain.
-pub fn trace_read(reader: TraceReader, pid: u64, out: [SyscallEvent]) -> Result<Drain, TraceError>
-    if not reader.may_read(pid)
-        return Err(TraceError.Denied)
+fn wake(waiting: Option<u64>)
+    match waiting
+        Some(pid) => proc_wake_pid(pid, BLOCK_TRACE)
+        None => pass
+
+# `owner` traces `target` from its next syscall on, recording into `slots`,
+# which are the trace's until trace_detach or trace_take_held returns them.
+pub fn trace_attach(target: u64, owner: u64, slots: [SyscallEvent]) -> Result<(), AttachError>
+    let row: i32 = match proc_slot_of(target)
+        Some(i) => i
+        None => return Err(AttachError.NoProcess)
+    if proc_trace(row).is_some()
+        return Err(AttachError.Busy)
+    if slots.len == 0
+        return Err(AttachError.NoRoom)
     for i in 0..MAX_PROCS
-        let held: SpinGuard = spin_lock(@g_slots[i].lock)
-        let mine: bool = g_slots[i].events.holds(pid)
-        var drained: Result<Drain, TraceError> = Ok(Drain { count: 0, dropped: 0 })
-        if mine
-            drained = g_slots[i].events.read(reader, pid, out)
-        spin_unlock(@g_slots[i].lock, held)
-        if mine
-            return drained
-    Ok(Drain { count: 0, dropped: 0 })
+        if g_traces[i].trace.is_free()
+            let held: SpinGuard = spin_lock(@g_traces[i].lock)
+            g_traces[i].trace = Trace.new(target, owner, slots)
+            spin_unlock(@g_traces[i].lock, held)
+            proc_set_trace(row, Some(i))
+            return Ok(())
+    Err(AttachError.NoRoom)
 
-# `pid`'s oldest events as TraceRead's bytes, as many whole events as
-# `out` holds (at most TRACE_CAP). `count` is the events written. A buffer
-# under one event takes nothing, so the ring keeps its events and its loss.
-pub fn trace_read_wire(reader: TraceReader, pid: u64, out: [u8]) -> Result<Drain, TraceError>
-    if not reader.may_read(pid)
-        return Err(TraceError.Denied)
-    let fit: i64 = out.len / SYSCALL_EVENT_LEN
-    let room: i64 = if fit < TRACE_CAP then fit else TRACE_CAP
-    if room == 0
-        return Ok(Drain { count: 0, dropped: 0 })
-    var stage: [TRACE_CAP]SyscallEvent
-    let staged: [SyscallEvent] = @stage
-    let drained: Drain = trace_read(reader, pid, staged[0..room])?
-    for i in 0..drained.count
-        if not stage[i].store(out, i * SYSCALL_EVENT_LEN)
-            unreachable("room is whole events of out")
-    Ok(drained)
+# `owner`'s trace of `target`, live or ended.
+fn trace_of(target: u64, owner: u64) -> Option<i64>
+    for i in 0..MAX_PROCS
+        if g_traces[i].trace.is_owned_by(owner) and g_traces[i].trace.target == target
+            return Some(i)
+    None
+
+# Stop trace `at` and give back its memory. The process stops asking first;
+# a call already on its way out finds the trace free.
+fn let_go(at: i64) -> [SyscallEvent]
+    let target: u64 = g_traces[at].trace.target
+    match proc_slot_of(target)
+        Some(row) =>
+            if proc_trace(row).unwrap_or(-1) == at
+                proc_set_trace(row, None)
+        None => pass
+    let held: SpinGuard = spin_lock(@g_traces[at].lock)
+    let slots: [SyscallEvent] = g_traces[at].trace.release()
+    spin_unlock(@g_traces[at].lock, held)
+    slots
+
+# `owner` stops tracing `target`: the memory it recorded into, or None when
+# `owner` does not trace it.
+pub fn trace_detach(target: u64, owner: u64) -> Option<[SyscallEvent]>
+    let at: i64 = trace_of(target, owner)?
+    Some(let_go(at))
+
+# Stop one trace `owner` still holds: its memory, or None when it holds none.
+pub fn trace_take_held(owner: u64) -> Option<[SyscallEvent]>
+    for i in 0..MAX_PROCS
+        if g_traces[i].trace.is_owned_by(owner)
+            return Some(let_go(i))
+    None
+
+# Process `pid` has made its last syscall: its trace, if it has one, ends.
+pub fn trace_end(pid: u64)
+    let row: i32 = match proc_slot_of(pid)
+        Some(i) => i
+        None => return
+    let at: i64 = match proc_trace(row)
+        Some(i) => i
+        None => return
+    proc_set_trace(row, None)
+    let held: SpinGuard = spin_lock(@g_traces[at].lock)
+    let waiting: Option<u64> = g_traces[at].trace.end(pid)
+    spin_unlock(@g_traces[at].lock, held)
+    wake(waiting)
+
+# Take `owner`'s oldest events of `target` into `out`, at least one long;
+# None when `owner` does not trace it. After TraceRead.Empty the next event,
+# or `target`'s exit, wakes an `owner` blocked on BLOCK_TRACE.
+pub fn trace_read(target: u64, owner: u64, out: [SyscallEvent]) -> Option<TraceRead>
+    let at: i64 = trace_of(target, owner)?
+    let held: SpinGuard = spin_lock(@g_traces[at].lock)
+    let found: TraceRead = g_traces[at].trace.read(out)
+    spin_unlock(@g_traces[at].lock, held)
+    Some(found)

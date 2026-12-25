@@ -19,8 +19,9 @@ opens them the other way round. The two FIFOs are made when missing.
 Unset, QEMU_ARGV is exactly as above.
 
 After SESSION, cmdline_session() checks that a background `sleep 60`'s
-/sys/proc/<pid>/cmdline reads `sleep`, NUL, `60` and that `strace -p <pid>`
-prints its syscalls, and tty_session() checks that the console is a terminal (#4254):
+/sys/proc/<pid>/cmdline reads `sleep`, NUL, `60`, strace_session() that
+`strace -p <pid>` follows a running process to its exit and lets go of one on
+Ctrl-C, and tty_session() checks that the console is a terminal (#4254):
 rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
 each, and Ctrl-C at the prompt leaving rzsh alive. paste_session() pastes
@@ -1116,20 +1117,27 @@ def paste_session(con: "Console", timeout: float) -> int:
     return fails
 
 
+SHELL_PID = re.compile(rb"PID: (\d+)")
 JOB_NOTICE = re.compile(rb"\[\d+\] (\d+)")
 
 
-def strace_line(pid: str) -> re.Pattern[str]:
-    """A line `strace -p <pid>` prints: a call's name and its result, a number
-    or an errno's name, or how many events the ring lost."""
-    return re.compile(rf"{pid} ([A-Z][A-Za-z0-9]* (-?\d+|E[A-Z0-9]+)|lost \d+)")
+# A line strace prints: when and where a call was made, its arguments, and its
+# result (a number or an errno's name) with how long it took, or `?` for one
+# that never returns; or how many events the trace overwrote.
+STRACE_LINE = re.compile(
+    r"\d+\.\d{6} cpu\d+(>bsp)? [A-Z][A-Za-z0-9]*\([-0-9a-fx, ]*\) = "
+    r"((-?\d+|E[A-Z0-9]+) \d+\.\dus|\?)|lost \d+")
+# A shell that sleeps, long enough for strace to attach, and then moves: the
+# calls strace shows are the ones after the attach.
+TRACED = "rzsh -c 'sleep 6; cd /tmp' &"
+STRACE_EXIT = re.compile(r".* Exit\(0\) = \?")
 
 
 def cmdline_session(con: "Console", timeout: float) -> int:
     """A process keeps its argv, and the shell may trace it: `sleep 60 &`
-    runs in the background, its job notice names its pid,
-    /sys/proc/<pid>/cmdline reads `sleep`, NUL, `60`, and `strace -p <pid>`
-    prints events of that pid alone and exits 0. Returns the failures."""
+    runs in the background, its job notice names its pid, and
+    /sys/proc/<pid>/cmdline reads `sleep`, NUL, `60`. Then
+    strace_session(). Returns the failures."""
     con.type_line("sleep 60 &")
     out = con.expect(PROMPT, timeout)
     job = JOB_NOTICE.search(out or b"")
@@ -1141,20 +1149,55 @@ def cmdline_session(con: "Console", timeout: float) -> int:
     out = con.expect(PROMPT, timeout)
     fails = _ok(out is not None and b"sleep\x0060\n" in out.replace(b"\r", b""),
                 f"`{cat}`: the cmdline is `sleep`, NUL, `60`", out)
-    strace = f"strace -p {pid}; echo strace=$?"
-    con.type_line(strace)
-    out = con.expect(PROMPT, timeout)
-    printed = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
-    line = strace_line(pid)
-    fails += _ok(len(printed) > 1 and printed[-1] == "strace=0"
-                 and all(line.fullmatch(ln) for ln in printed[:-1]),
-                 f"`{strace}`: prints the sleep's syscalls and exits 0", out)
     con.type_line(f"kill {pid}")
     if con.expect(PROMPT, timeout) is None:
         fails += _ok(False, "`kill`: ends the background sleep")
     con.type_line("wait")
     if con.expect(PROMPT, timeout) is None:
         fails += _ok(False, "`wait`: reaps the background sleep")
+    return fails + strace_session(con, timeout)
+
+
+def strace_session(con: "Console", timeout: float) -> int:
+    """`strace -p` follows a running process: TRACED's calls after its sleep,
+    its Exit last, and strace exits 0 with it. On the shell itself, asleep
+    until strace is done, Ctrl-C ends strace with 130 and lets the shell go,
+    so the next strace attaches too. (Ctrl-C ends every process under the
+    shell, so no background job could be attached to again.) Returns the
+    failures."""
+    con.type_line(TRACED)
+    out = con.expect(PROMPT, timeout)
+    job = JOB_NOTICE.search(out or b"")
+    if _ok(job is not None, f"`{TRACED}`: prints its job notice", out):
+        return 1
+    strace = f"strace -p {job.group(1).decode()}; echo strace=$?"
+    con.type_line(strace)
+    out = con.expect(PROMPT, timeout)
+    printed = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    calls = printed[:-2]
+    fails = _ok(len(printed) > 2 and printed[-1] == "strace=0"
+                and STRACE_EXIT.fullmatch(printed[-2])
+                and all(STRACE_LINE.fullmatch(ln) for ln in printed[:-1])
+                and any(" Chdir(" in ln for ln in calls),
+                f"`{strace}`: prints the calls made after it attached, to the exit, and exits 0",
+                out)
+    con.type_line("pid")
+    out = con.expect(PROMPT, timeout)
+    shell = SHELL_PID.search(out or b"")
+    if _ok(shell is not None, "`pid`: names the shell's pid", out):
+        return fails + 1
+    strace = f"strace -p {shell.group(1).decode()}"
+    for again in ("", " again"):
+        con.type_line(strace)
+        time.sleep(1.0)                   # strace is now asleep in its read
+        con.type_bytes(b"\x03")
+        out = con.expect(PROMPT, timeout)
+        fails += _ok(out is not None and b"^C" in out and b"strace:" not in out,
+                     f"`{strace}`{again}: attaches, and Ctrl-C ends it", out)
+    con.type_line("echo $?")
+    out = con.expect(PROMPT, timeout)
+    fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+                 "strace ended by Ctrl-C exits 130", out)
     return fails
 
 

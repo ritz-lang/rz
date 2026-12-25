@@ -1,42 +1,99 @@
 # ritzlib/harland/trace_event.ritz - One syscall event as TraceRead copies it.
-
-# The kernel and a tracer share it: the syscall number, then the result's
-# two's-complement bits, each little-endian. Heap-free, so the kernel
-# compiles it too. projects/harland/docs/TRACING.md, "Syscall trace".
-import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+# The kernel and a tracer share it, so it is heap-free. Every field is
+# little-endian, in the struct's order, with no padding.
+# projects/harland/docs/TRACING.md, "Syscall trace".
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.harland.syscall_table { SYSCALL_ARGS }
 import ritzlib.option { Option }
 
 # Bytes one event occupies in a TraceRead buffer.
-pub const SYSCALL_EVENT_LEN: i64 = 16
+pub const SYSCALL_EVENT_LEN: i64 = 72
 
-# Events the kernel keeps per process, and the most one TraceRead copies.
-# A power of two: the ring indexes by mask.
-pub const TRACE_RING_EVENTS: i64 = 16
+# Events a trace keeps unless its tracer asks for another number, and the
+# most it may ask for.
+pub const TRACE_RING_EVENTS: i64 = 512
+pub const TRACE_RING_EVENTS_MAX: i64 = 8192
 
-# One dispatch that returned. `result` is what the caller got back; a
-# negative value is the failure.
+# The most events one TraceRead copies.
+pub const TRACE_READ_EVENTS: i64 = 64
+
+# SyscallEvent.flags.
+pub const TRACE_FORWARDED: u16 = 1      # some of the call ran on the BSP, not on `cpu`
+pub const TRACE_NO_RETURN: u16 = 2      # recorded on the way in: the call never returns
+
+# Where each field starts in the bytes.
+const AT_SEQ: i64 = 0
+const AT_TSC_IN: i64 = 8
+const AT_TSC_OUT: i64 = 16
+const AT_NR: i64 = 24
+const AT_CPU: i64 = 28
+const AT_FLAGS: i64 = 30
+const AT_ARGS: i64 = 32
+const AT_RESULT: i64 = 64
+const ARG_LEN: i64 = 8
+
+# One syscall a traced process made.
 pub struct SyscallEvent
-    nr: u64
-    result: i64
+    seq: u64                    # its place in the trace, from 0; a gap is events lost
+    tsc_in: u64                 # the TSC as the call entered the kernel
+    tsc_out: u64                # and as it left; tsc_in again under TRACE_NO_RETURN
+    nr: u32                     # the native syscall number
+    cpu: u16                    # the CPU the process made the call on
+    flags: u16                  # TRACE_FORWARDED | TRACE_NO_RETURN
+    args: [SYSCALL_ARGS]u64     # the argument registers; what a pointer names is not read
+    result: i64                 # what the caller got; negative is the failure
 
 impl SyscallEvent
-    # The event as 16 bytes at `at` in `out`. False, and nothing written,
-    # when those bytes do not all lie in `out`.
+    # Whether some of the call ran on the BSP and not on `cpu`.
+    pub fn is_forwarded(self: @SyscallEvent) -> bool
+        (self.flags & TRACE_FORWARDED) != 0
+
+    # False for a call recorded on its way in, whose `result` means nothing.
+    pub fn returned(self: @SyscallEvent) -> bool
+        (self.flags & TRACE_NO_RETURN) == 0
+
+    # The cycles the call took: 0 when it did not return, or when the CPU it
+    # left on reads a TSC behind the one it entered on.
+    pub fn cycles(self: @SyscallEvent) -> u64
+        if self.tsc_out > self.tsc_in then self.tsc_out - self.tsc_in else 0
+
+    # The event as SYSCALL_EVENT_LEN bytes at `at` in `out`. False, and
+    # nothing written, when those bytes do not all lie in `out`.
     pub fn store(self: @SyscallEvent, out: [u8], at: i64) -> bool
         if not fits(out.len, at)
             return false
-        endian_write_u64_le(out, at, self.nr)
-        endian_write_u64_le(out, at + 8, self.result as u64)
+        endian_write_u64_le(out, at + AT_SEQ, self.seq)
+        endian_write_u64_le(out, at + AT_TSC_IN, self.tsc_in)
+        endian_write_u64_le(out, at + AT_TSC_OUT, self.tsc_out)
+        endian_write_u32_le(out, at + AT_NR, self.nr)
+        endian_write_u16_le(out, at + AT_CPU, self.cpu)
+        endian_write_u16_le(out, at + AT_FLAGS, self.flags)
+        for i in 0..SYSCALL_ARGS
+            endian_write_u64_le(out, at + AT_ARGS + i * ARG_LEN, self.args[i])
+        endian_write_u64_le(out, at + AT_RESULT, self.result as u64)
         true
 
-    # The event `store` wrote at `at` in `raw`, or None when those 16 bytes
-    # do not all lie in `raw`.
+    # The event `store` wrote at `at` in `raw`, or None when its bytes do
+    # not all lie in `raw`.
     pub fn load(raw: [u8], at: i64) -> Option<SyscallEvent>
         if not fits(raw.len, at)
             return None
-        let nr: u64 = endian_read_u64_le(raw, at)
-        let bits: u64 = endian_read_u64_le(raw, at + 8)
-        Some(SyscallEvent { nr: nr, result: bits as i64 })
+        var ev = SyscallEvent {
+            seq: endian_read_u64_le(raw, at + AT_SEQ),
+            tsc_in: endian_read_u64_le(raw, at + AT_TSC_IN),
+            tsc_out: endian_read_u64_le(raw, at + AT_TSC_OUT),
+            nr: endian_read_u32_le(raw, at + AT_NR),
+            cpu: endian_read_u16_le(raw, at + AT_CPU),
+            flags: endian_read_u16_le(raw, at + AT_FLAGS),
+            args: [0; SYSCALL_ARGS],
+            result: endian_read_u64_le(raw, at + AT_RESULT) as i64,
+        }
+        for i in 0..SYSCALL_ARGS
+            ev.args[i] = endian_read_u64_le(raw, at + AT_ARGS + i * ARG_LEN)
+        Some(ev)
 
 # Whether one event at `at` lies in `len` bytes. `at > len - width`, not
 # `at + width > len`: an offset near i64's top must not overflow into a pass.
