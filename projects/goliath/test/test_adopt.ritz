@@ -1,0 +1,903 @@
+# Taking a pool over from a writer that left it open (handover.ritz,
+# adopt.ritz), on simulated devices that count what is written.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.adopt { Adopter, GivenKey, activate, adopt }
+import goliath.chunk_map { ChunkMap }
+import goliath.dataset_key { DatasetKey, DATASET_KEYS_KEPT, DATASET_MAX_KEYS }
+import goliath.handover {
+    Handover, HeldKey, HeldShadows, forget_successors, full_table, hand_over, record_successors,
+    thaw
+}
+import goliath.pool { device_id }
+import goliath.pool_key { MachineKey }
+import goliath.record { KIND_EXTENT, link_key }
+import goliath.ref { Laddr, edge_decode }
+import goliath.txg { DeferredFree }
+import goliath.volume { FileHandle, MODE_DIR, Volume }
+import goliath.zil { NoSink, ReplaySink, ReplayedWrite }
+import test.support.homes {
+    KEY_A, NOT_FOUND, T1, T2, Vol, clean, commit_now, copied, crashed, held, holds, homes_on,
+    key_of, logged, made, ok, powered_off, put, refused, salt, shortened, two_homes
+}
+import test.support.sealed_pool { machine_key, sealed_findings, sealed_set, unlocked }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { POOL_SECTORS, damage_copy, formatted_on, opened }
+import test.support.systems { COVERS, Cover, has_dataset, one_system, still_clean_as }
+import test.support.swap {
+    GONE, LAST_SHADOW, LATE, SHADOW, SHADOW_NUMBER, SHADOW_PATH, Scene, activated, adopted, died,
+    drawn_salt, held_holds, home_keys, left, left_with, no_salt, opened_file, prepared, scene,
+    scene_shadows, taken, traffic, traffic_on, try_taken, turned_away
+}
+
+const READ_ONLY: StrView = "the pool is mounted read-only"
+const NOT_OPEN: StrView = "the file is not open"
+
+# Every file of the scene reads through `v`, by its name or its handle.
+[[test_helper]]
+fn scene_reads(v: @&Vol, s: @SceneFiles)
+    ok(v.select(0))
+    holds(v, "/s", 5000, 1)
+    holds(v, "/late", LATE, 8)
+    refused<Vec<u8>>(v.read("/gone"), NOT_FOUND)
+    held_holds(v, @s.gone, GONE, 4)
+    held_holds(v, @s.shadow, SHADOW, 5)
+    held(v, "b")
+    holds(v, "/f", 9000, 3)
+    holds(v, "/late", LATE, 10)
+    held(v, "a")
+    holds(v, "/f", LATE, 7)
+    holds(v, "/late", LATE, 9)
+    refused<Vec<u8>>(v.read("/gone"), NOT_FOUND)
+    held_holds(v, @s.home_gone, GONE, 6)
+    held_holds(v, @s.past, 9000, 2)
+    ok(v.select(0))
+
+# The handles of a scene, once its volume is gone.
+struct SceneFiles
+    gone: FileHandle
+    home_gone: FileHandle
+    past: FileHandle
+    shadow: FileHandle
+
+# A scene handed over: its devices, and what its writer left.
+struct Left
+    devs: Vec<SimLabels>
+    from: Handover
+    files: SceneFiles
+
+[[test_helper]]
+fn scene_left(devices: i64) -> Left
+    let s: Scene = scene(devices)
+    var v: Vol = s.v
+    let from: Handover = left_with(@&v, scene_shadows(@s.shadow))
+    let files: SceneFiles = SceneFiles {
+        gone: s.gone, home_gone: s.home_gone, past: s.past, shadow: s.shadow
+    }
+    # What a power cut leaves: the handover's sync flushed all of it.
+    Left { devs: powered_off(v), from: from, files: files }
+
+[[test]]
+fn test_adopt_writes_nothing_until_activation() -> i32
+    let l: Left = scene_left(1)
+    let before: i64 = traffic_on(@l.devs)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    scene_reads(@&v, @l.files)
+    assert traffic(@&v) == before, "no write and no flush"
+    assert v.dataset() == 0, "the system dataset is selected"
+    0
+
+[[test]]
+fn test_adopt_refuses_changes_until_activation() -> i32
+    let l: Left = scene_left(1)
+    let before: i64 = traffic_on(@l.devs)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    let data: [4]u8 = [1, 2, 3, 4]
+    refused<()>(v.write("/new", @data, None, false, T2), READ_ONLY)
+    refused<()>(v.remove("/s", T2), READ_ONLY)
+    refused<()>(v.write_at(@l.files.gone, 0, @data, T2), READ_ONLY)
+    assert v.commit().is_err(), "no commit"
+    assert not v.close_due(1_000_000_000_000), "none is due"
+    assert traffic(@&v) == before, "nothing reached the device"
+    activated(@&v)
+    put(@&v, "/new", 100, 11)
+    commit_now(@&v)
+    holds(@&v, "/new", 100, 11)
+    0
+
+[[test]]
+fn test_adopt_keeps_unlinked_files_past_its_commits() -> i32
+    let l: Left = scene_left(1)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    activated(@&v)
+    for i in 0..4
+        put(@&v, "/w", 4000 + i, i)
+        commit_now(@&v)
+    ok(v.remove("/late", T2))
+    put(@&v, "/late", LATE, 8)
+    scene_reads(@&v, @l.files)
+    ok(v.close_file(l.files.gone))
+    ok(v.close_file(l.files.home_gone))
+    for _ in 0..4
+        put(@&v, "/w", 10, 1)
+        commit_now(@&v)
+    refused<()>(v.close_file(FileHandle { dataset: 0, ino: l.files.gone.ino }), NOT_OPEN)
+    clean(v)
+    0
+
+[[test]]
+fn test_adopt_carries_the_shadow_and_its_numbering() -> i32
+    let l: Left = scene_left(1)
+    assert l.from.shadows.last == LAST_SHADOW, "the next shadow is numbered past it"
+    assert l.from.shadows.open.len() == 1, "one is open"
+    assert l.from.shadows.open[0].number == SHADOW_NUMBER, "under its number"
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    activated(@&v)
+    held_holds(@&v, @l.from.shadows.open[0].file, SHADOW, 5)
+    ok(v.move_to(SHADOW_PATH, "/s", T2))
+    ok(v.close_file(l.files.shadow))
+    commit_now(@&v)
+    holds(@&v, "/s", SHADOW, 5)
+    clean(v)
+    0
+
+[[test]]
+fn test_adopt_counts_each_handle_of_a_file() -> i32
+    var v: Vol = two_homes(1)
+    let one: FileHandle = opened_file(@&v, "/s")
+    let two: FileHandle = opened_file(@&v, "/s")
+    assert one.ino == two.ino, "one file"
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    activated(@&next)
+    ok(next.close_file(one))
+    held_holds(@&next, @two, 5000, 1)
+    ok(next.close_file(FileHandle { dataset: 0, ino: two.ino }))
+    refused<()>(next.close_file(two), NOT_OPEN)
+    0
+
+[[test]]
+fn test_adopt_a_second_time_after_the_first_died() -> i32
+    let l: Left = scene_left(1)
+    let first: Vol = taken(l.devs, @l.from, Adopter.First)
+    var second: Vol = taken(died(first), @l.from, Adopter.Later(drawn_salt))
+    scene_reads(@&second, @l.files)
+    let third: Vol = taken(died(second), @l.from, Adopter.Later(drawn_salt))
+    var v: Vol = third
+    activated(@&v)
+    scene_reads(@&v, @l.files)
+    held(@&v, "a")
+    put(@&v, "/more", 300, 12)
+    ok(v.sync())
+    # Its own salts are on the device before anything names them.
+    var back: Vol = crashed(v)
+    held(@&back, "a")
+    ok(back.load_key(key_of(KEY_A), salt(40)))
+    holds(@&back, "/more", 300, 12)
+    holds(@&back, "/late", LATE, 9)
+    clean(back)
+    0
+
+[[test]]
+fn test_adopt_first_syncs_to_its_logs_at_once() -> i32
+    let l: Left = scene_left(1)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    activated(@&v)
+    let state: u64 = v.groups().device().newest().txg
+    put(@&v, "/w", 500, 13)
+    held(@&v, "a")
+    put(@&v, "/w", 500, 14)
+    ok(v.sync())
+    assert v.groups().device().newest().txg == state, "no group was committed"
+    var back: Vol = crashed(v)
+    holds(@&back, "/w", 500, 13)
+    held(@&back, "a")
+    ok(back.load_key(key_of(KEY_A), salt(41)))
+    holds(@&back, "/w", 500, 14)
+    holds(@&back, "/late", LATE, 9)
+    clean(back)
+    0
+
+# Both adopters, activated, cut at every write until one commits: the pool
+# mounts with every synced file.
+[[test_helper]]
+fn cut_at_every_write(adopter: Adopter)
+    let l: Left = scene_left(1)
+    var cut: i64 = 0
+    loop
+        var devs: Vec<SimLabels> = copied(@l.devs)
+        devs[0].sim.set_write_calls(cut)
+        var v: Vol = taken(devs, @l.from, adopter)
+        var whole: bool = activate(@&v).is_ok()
+        if whole
+            whole = v.commit().is_ok()
+        var back: Vol = crashed(v)
+        holds(@&back, "/s", 5000, 1)
+        holds(@&back, "/late", LATE, 8)
+        held(@&back, "a")
+        ok(back.load_key(key_of(KEY_A), salt(42)))
+        holds(@&back, "/f", LATE, 7)
+        holds(@&back, "/late", LATE, 9)
+        clean(back)
+        if whole
+            assert cut > 3, "there were writes to cut"
+            return
+        cut += 1
+
+[[test]]
+fn test_adopt_power_cuts_through_the_first_commit() -> i32
+    cut_at_every_write(Adopter.First)
+    0
+
+[[test]]
+fn test_adopt_power_cuts_through_a_later_adopters_first_commit() -> i32
+    cut_at_every_write(Adopter.Later(drawn_salt))
+    0
+
+[[test]]
+fn test_adopt_goes_on_after_a_failed_activation() -> i32
+    let l: Left = scene_left(1)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    v.groups().device().devs[0].sim.set_write_calls(0)
+    assert activate(@&v).is_err(), "the blocks can not be written"
+    assert v.is_poisoned(), "and the volume refuses everything"
+    0
+
+# What the replay told of each write.
+struct Told
+    bytes: i64
+    datasets: Vec<u64>
+
+impl ReplaySink for Told
+    fn replayed(self: @&Told, write: @ReplayedWrite)
+        self.bytes += write.data.len
+        self.datasets.push(write.dataset)
+
+[[test]]
+fn test_adopt_tells_of_each_replayed_write() -> i32
+    let l: Left = scene_left(1)
+    let keys: Vec<GivenKey> = home_keys()
+    var told: Told = Told { bytes: 0, datasets: vec_new<u64>() }
+    let from: @Handover = @l.from
+    var v: Vol = adopted(
+        adopt<SimLabels, Told>(l.devs, from, None, keys[0..keys.len()], Adopter.First, @&told)
+    )
+    assert told.bytes == 3 * LATE, "/late of each dataset, whole"
+    let last: i64 = told.datasets.len() - 1
+    assert told.datasets[0] == 0 and told.datasets[last] == 2, "in the datasets' order"
+    ok(v.select(0))
+    0
+
+[[test]]
+fn test_adopt_a_locked_dataset_waits_for_its_key() -> i32
+    let devs: Vec<SimLabels> = powered_off(two_homes(1))
+    var v: Vol = logged(opened(devs))
+    held(@&v, "a")
+    commit_now_system(@&v)
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    held(@&next, "a")
+    assert next.is_locked(), "as it was"
+    activated(@&next)
+    held(@&next, "a")
+    ok(next.load_key(key_of(KEY_A), salt(43)))
+    holds(@&next, "/f", 9000, 2)
+    clean(next)
+    0
+
+[[test_helper]]
+fn commit_now_system(v: @&Vol)
+    ok(v.select(0))
+    commit_now(v)
+
+[[test]]
+fn test_adopt_numbers_inodes_past_the_last_writers() -> i32
+    var v: Vol = two_homes(1)
+    put(@&v, "/x", 10, 1)
+    let gone: FileHandle = opened_file(@&v, "/x")
+    ok(v.close_file(FileHandle { dataset: 0, ino: gone.ino }))
+    ok(v.remove("/x", T2))
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    activated(@&next)
+    put(@&next, "/y", 10, 1)
+    let made: FileHandle = opened_file(@&next, "/y")
+    assert made.ino > gone.ino, "a number is not given twice"
+    0
+
+[[test]]
+fn test_adopt_takes_the_newest_time_from_the_last_writer() -> i32
+    var v: Vol = two_homes(1)
+    ok(v.set_mtime("/s", T2 + 5))
+    assert v.newest_ns() == T2 + 5, "a time given to a file"
+    held(@&v, "a")
+    put(@&v, "/w", 10, 1)
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    assert next.newest_ns() == T2 + 5, "the system dataset's"
+    held(@&next, "a")
+    assert next.newest_ns() == T2, "and a's own"
+    0
+
+[[test]]
+fn test_adopt_views_opened_after_get_ids_of_their_own() -> i32
+    let l: Left = scene_left(1)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    activated(@&v)
+    held(@&v, "b")
+    ok(v.take_snapshot("s2"))
+    match v.open_snapshot("s2")
+        Ok(id) =>
+            assert id != l.files.past.dataset, "not the held one's"
+        Err(_) =>
+            assert false, "a second snapshot opens"
+    held_holds(@&v, @l.files.past, 9000, 2)
+    0
+
+# A handle on a snapshot closed long ago must not come to mean another one.
+[[test]]
+fn test_adopt_gives_no_closed_views_id_again() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("s1"))
+    let closed: u64 = v.open_snapshot("s1").unwrap()
+    ok(v.close_snapshot())
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    activated(@&next)
+    held(@&next, "a")
+    assert next.open_snapshot("s1").unwrap() > closed, "an id of its own"
+    0
+
+# A handle on a dataset destroyed before the handover must not come to mean
+# the next one made.
+[[test]]
+fn test_adopt_gives_no_destroyed_datasets_id_again() -> i32
+    var v: Vol = two_homes(1)
+    let gone: u64 = made(@&v, "c", 7)
+    ok(v.select(0))
+    ok(v.destroy_dataset("c"))
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    activated(@&next)
+    assert made(@&next, "d", 8) > gone, "an id of its own"
+    0
+
+[[test]]
+fn test_adopt_goes_without_a_device_that_was_lost() -> i32
+    let l: Left = scene_left(2)
+    var from: Handover = l.from
+    let lost: u64 = device_id(1)
+    from.absent.push(lost)
+    let before: i64 = l.devs[1].sim.write_count()
+    var v: Vol = taken(l.devs, @from, Adopter.First)
+    activated(@&v)
+    commit_now(@&v)
+    scene_reads(@&v, @l.files)
+    assert v.groups().device().devs[1].sim.write_count() == before, "it is not written"
+    clean(crashed(v))
+    0
+
+[[test]]
+fn test_adopt_repairs_a_damaged_copy_only_once_active() -> i32
+    var v: Vol = two_homes(2)
+    let map: ChunkMap = v.groups().space().chunk_map()
+    let h: FileHandle = opened_file(@&v, "/s")
+    let at: Laddr = first_block(@&v, h.ino)
+    ok(v.close_file(h))
+    let from: Handover = left(@&v)
+    var devs: Vec<SimLabels> = powered_off(v)
+    damage_copy(devs[0..2], @map, 0, at, 9)
+    let before: i64 = traffic_on(@devs)
+    var next: Vol = taken(devs, @from, Adopter.First)
+    holds(@&next, "/s", 5000, 1)
+    assert traffic(@&next) == before, "the repair waits"
+    activated(@&next)
+    put(@&next, "/w", 10, 1)
+    commit_now(@&next)
+    clean(next)
+    0
+
+# The first block of record 0 of inode `ino`.
+[[test_helper]]
+fn first_block(v: @&Vol, ino: u64) -> Laddr
+    let key: [17]u8 = link_key(ino, KIND_EXTENT, 0)
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match edge_decode(value[0..value.len()])
+                        Ok(edge) => return edge.hint.at
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the file has a record"
+    unreachable("the assert stops the test")
+
+# ---- Refusals ----
+
+[[test]]
+fn test_adopt_refuses_a_state_that_moved_on() -> i32
+    var v: Vol = two_homes(1)
+    let from: Handover = left(@&v)
+    ok(thaw(@&v))
+    put(@&v, "/w", 10, 1)
+    commit_now(@&v)
+    turned_away<Vol>(try_taken(powered_off(v), @from, Adopter.First), "other state")
+    0
+
+[[test]]
+fn test_adopt_refuses_another_hash_slot_or_group() -> i32
+    let l: Left = scene_left(1)
+    var from: Handover = l.from
+    from.state.hash.bytes[0] = from.state.hash.bytes[0] ^ 1
+    turned_away<Vol>(try_taken(copied(@l.devs), @from, Adopter.First), "other state")
+    from.state.hash.bytes[0] = from.state.hash.bytes[0] ^ 1
+    from.state.slot += 1
+    turned_away<Vol>(try_taken(copied(@l.devs), @from, Adopter.First), "other state")
+    from.state.slot -= 1
+    from.state.txg += 1
+    turned_away<Vol>(try_taken(copied(@l.devs), @from, Adopter.First), "other state")
+    from.state.txg -= 1
+    taken(l.devs, @from, Adopter.First)
+    0
+
+[[test]]
+fn test_adopt_refuses_a_log_that_went_on() -> i32
+    let l: Left = scene_left(1)
+    var v: Vol = taken(l.devs, @l.from, Adopter.First)
+    activated(@&v)
+    put(@&v, "/w", 500, 13)
+    ok(v.sync())
+    turned_away<Vol>(
+        try_taken(died(v), @l.from, Adopter.Later(drawn_salt)), "other log"
+    )
+    0
+
+[[test]]
+fn test_adopt_refuses_an_inode_past_the_next_one() -> i32
+    let l: Left = scene_left(1)
+    var from: Handover = l.from
+    from.datasets[0].next_ino = 2
+    turned_away<Vol>(try_taken(l.devs, @from, Adopter.First), "other inodes")
+    0
+
+[[test]]
+fn test_adopt_refuses_a_free_of_free_or_repeated_blocks() -> i32
+    let l: Left = scene_left(1)
+    var from: Handover = l.from
+    assert from.frees.len() > 0, "the scene leaves some pending"
+    let one: DeferredFree = from.frees[0]
+    from.frees.push(one)
+    turned_away<Vol>(try_taken(copied(@l.devs), @from, Adopter.First), "bad free")
+    from.frees.pop()
+    let outside: Laddr = Laddr { block: 0xFFFFFFFFFFFFFFFF }
+    from.frees.push(DeferredFree { txg: one.txg, at: outside, blocks: 1 })
+    turned_away<Vol>(try_taken(copied(@l.devs), @from, Adopter.First), "bad free")
+    from.frees.pop()
+    from.frees[0] = DeferredFree { txg: from.state.txg + 1, at: one.at, blocks: one.blocks }
+    turned_away<Vol>(try_taken(l.devs, @from, Adopter.First), "bad free")
+    0
+
+[[test]]
+fn test_adopt_refuses_a_missing_or_wrong_key() -> i32
+    let l: Left = scene_left(1)
+    var sink: NoSink = NoSink {}
+    var keys: Vec<GivenKey> = home_keys()
+    keys.pop()
+    turned_away<Vol>(
+        adopt<SimLabels, NoSink>(
+            copied(@l.devs), @l.from, None, keys[0..keys.len()], Adopter.First, @&sink
+        ),
+        "no key",
+    )
+    keys.push(GivenKey { dataset: 2, key: key_of(KEY_A) })
+    turned_away<Vol>(
+        adopt<SimLabels, NoSink>(l.devs, @l.from, None, keys[0..keys.len()], Adopter.First, @&sink),
+        "volume",
+    )
+    0
+
+[[test]]
+fn test_adopt_refuses_an_entry_the_table_lacks() -> i32
+    let l: Left = scene_left(1)
+    var from: Handover = l.from
+    from.datasets[1].key = HeldKey.Loaded(0x80000999)
+    turned_away<Vol>(try_taken(l.devs, @from, Adopter.First), "no entry")
+    0
+
+[[test]]
+fn test_adopt_later_needs_a_salt() -> i32
+    let l: Left = scene_left(1)
+    turned_away<Vol>(try_taken(l.devs, @l.from, Adopter.Later(no_salt)), "no salt")
+    0
+
+[[test]]
+fn test_adopt_refuses_devices_all_lost() -> i32
+    let l: Left = scene_left(1)
+    var from: Handover = l.from
+    from.absent.push(device_id(0))
+    turned_away<Vol>(try_taken(l.devs, @from, Adopter.First), "mount")
+    0
+
+# ---- The side that leaves ----
+
+[[test]]
+fn test_hand_over_refuses_a_volume_that_lost_changes() -> i32
+    var v: Vol = two_homes(1)
+    prepared(@&v)
+    v.groups().poison()
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unsaved")
+    0
+
+[[test]]
+fn test_hand_over_holds_the_volume_until_a_thaw() -> i32
+    var v: Vol = two_homes(1)
+    let from: Handover = left(@&v)
+    let data: [4]u8 = [1, 2, 3, 4]
+    refused<()>(v.write("/w", @data, None, false, T2), READ_ONLY)
+    assert v.commit().is_err(), "no commit"
+    holds(@&v, "/s", 5000, 1)
+    ok(thaw(@&v))
+    put(@&v, "/w", 10, 1)
+    commit_now(@&v)
+    holds(@&v, "/w", 10, 1)
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unprepared")
+    0
+
+# Entries in the key table of the selected dataset, its key `seed`.
+[[test_helper]]
+fn table_len(v: @&Vol, seed: u8) -> i64
+    let key: DatasetKey = key_of(seed)
+    match v.verified_record(@key)
+        Ok(r) => r.table.len()
+        Err(_) =>
+            assert false, "the record verifies"
+            0
+
+[[test]]
+fn test_hand_over_an_abandoned_successor_goes_with_the_next_commit() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let held_entries: i64 = table_len(@&v, KEY_A)
+    prepared(@&v)
+    assert table_len(@&v, KEY_A) == held_entries + 1, "one for the successor"
+    prepared(@&v)
+    assert table_len(@&v, KEY_A) == held_entries + 1, "in place of the first"
+    left_with(@&v, HeldShadows.none())
+    ok(thaw(@&v))
+    commit_now(@&v)
+    var back: Vol = crashed(v)
+    held(@&back, "a")
+    # Its load drops what no block names and adds its own.
+    ok(back.load_key(key_of(KEY_A), salt(44)))
+    assert table_len(@&back, KEY_A) == held_entries + 1, "only the load's own is new"
+    0
+
+[[test]]
+fn test_hand_over_needs_successors_of_every_loaded_key() -> i32
+    var v: Vol = two_homes(1)
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unprepared")
+    held(@&v, "a")
+    ok(v.unload_key())
+    prepared(@&v)
+    held(@&v, "a")
+    ok(v.load_key(key_of(KEY_A), salt(45)))
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unprepared")
+    put(@&v, "/w", 10, 1)
+    left(@&v)
+    0
+
+[[test]]
+fn test_record_successors_without_a_salt_changes_nothing() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let held_entries: i64 = table_len(@&v, KEY_A)
+    turned_away<()>(record_successors(@&v, no_salt), "no salt")
+    assert v.dataset() == 1, "the selection stays"
+    assert table_len(@&v, KEY_A) == held_entries, "nor is an entry left"
+    0
+
+[[test]]
+fn test_forget_successors_calls_a_swap_off_before_its_freeze() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let held_entries: i64 = table_len(@&v, KEY_A)
+    prepared(@&v)
+    ok(forget_successors(@&v))
+    assert v.dataset() == 1 and table_len(@&v, KEY_A) == held_entries, "its entry went"
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unprepared")
+    commit_now(@&v)
+    0
+
+[[test]]
+fn test_hand_over_a_failed_sync_leaves_the_volume_going() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    prepared(@&v)
+    put(@&v, "/w", 700, 1)
+    v.groups().device().devs[0].sim.set_write_calls(0)
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "volume")
+    assert v.dataset() == 1, "the selection stays"
+    v.groups().device().devs[0].sim.set_write_calls(SIM_UNLIMITED)
+    put(@&v, "/w", 700, 2)
+    let from: Handover = left_with(@&v, HeldShadows.none())
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    held(@&next, "a")
+    holds(@&next, "/w", 700, 2)
+    0
+
+# Salts `few_salts` still gives.
+var g_few: i64 = 0
+
+fn few_salts() -> Option<[16]u8>
+    if g_few == 0
+        return None
+    g_few -= 1
+    drawn_salt()
+
+[[test]]
+fn test_record_successors_cut_short_leaves_no_entry_behind() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let held_entries: i64 = table_len(@&v, KEY_A)
+    g_few = 2
+    turned_away<()>(record_successors(@&v, few_salts), "no salt")
+    assert v.dataset() == 1 and g_few == 0, "a had its salt, b none"
+    assert table_len(@&v, KEY_A) == held_entries, "a's entry went again"
+    turned_away<Handover>(hand_over(@&v, HeldShadows.none()), "unprepared")
+    0
+
+[[test]]
+fn test_record_successors_needs_a_log() -> i32
+    let devs: Vec<SimLabels> = powered_off(two_homes(1))
+    var v: Vol = match Volume.open(opened(devs), T1)
+        Ok(plain) => plain
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    turned_away<()>(record_successors(@&v, drawn_salt), "unlogged")
+    0
+
+[[test]]
+fn test_record_successors_names_a_full_table() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    var loads: i64 = 0
+    while v.has_key_room().unwrap()
+        put(@&v, "/n", 10, loads)
+        commit_now(@&v)
+        ok(v.unload_key())
+        ok(v.load_key(key_of(KEY_A), salt(100 + loads as u8)))
+        put(@&v, file_named(loads), 5000, loads)
+        commit_now(@&v)
+        loads += 1
+        assert loads <= DATASET_MAX_KEYS, "the table fills"
+    turned_away<()>(record_successors(@&v, drawn_salt), "dataset table full")
+    shortened(@&v)
+    assert v.has_key_room().unwrap(), "a shorter one has room"
+    prepared(@&v)
+    0
+
+[[test]]
+fn test_hand_over_keeps_the_successors_entry_through_a_shortening() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    for i in 0..DATASET_KEYS_KEPT + 2
+        put(@&v, file_named(i), 5000, i)
+        commit_now(@&v)
+        ok(v.unload_key())
+        ok(v.load_key(key_of(KEY_A), salt(100 + i as u8)))
+    prepared(@&v)
+    let before: i64 = table_len(@&v, KEY_A)
+    shortened(@&v)
+    assert table_len(@&v, KEY_A) < before, "entries went"
+    let from: Handover = left_with(@&v, HeldShadows.none())
+    taken(powered_off(v), @from, Adopter.First)
+    0
+
+fn file_named(n: i64) -> StrView
+    match n % 4
+        0 => "/n0"
+        1 => "/n1"
+        2 => "/n2"
+        _ => "/n3"
+
+# ---- Many swaps ----
+
+[[test]]
+fn test_adopt_forty_times_keeps_the_key_tables_short() -> i32
+    var v: Vol = two_homes(1)
+    for i in 0..40
+        put(@&v, "/w", 100 + i, i)
+        held(@&v, "a")
+        put(@&v, "/w", 100 + i, i)
+        shortened(@&v)
+        let from: Handover = left(@&v)
+        v = taken(powered_off(v), @from, Adopter.First)
+        activated(@&v)
+    held(@&v, "a")
+    assert table_len(@&v, KEY_A) <= DATASET_KEYS_KEPT + 2, "entries go as fast as they come"
+    holds(@&v, "/w", 139, 39)
+    assert full_table(@&v).unwrap().is_none(), "one more swap has room"
+    commit_now(@&v)
+    clean(v)
+    0
+
+[[test]]
+fn test_adopt_restart_loop_leaves_no_entry() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let held_entries: i64 = table_len(@&v, KEY_A)
+    let from: Handover = left(@&v)
+    var devs: Vec<SimLabels> = died(taken(powered_off(v), @from, Adopter.First))
+    for _ in 0..5
+        devs = died(taken(devs, @from, Adopter.Later(drawn_salt)))
+    var last: Vol = taken(devs, @from, Adopter.Later(drawn_salt))
+    activated(@&last)
+    commit_now(@&last)
+    held(@&last, "a")
+    assert table_len(@&last, KEY_A) == held_entries + 1, "the last one's alone"
+    clean(last)
+    0
+
+# The system dataset's nodes are not under its own key, so a writer that
+# changes no file seals nothing under its entry.
+[[test]]
+fn test_adopt_drops_the_entries_of_writers_that_sealed_nothing() -> i32
+    var v: Vol = logged(opened(formatted_on(1, POOL_SECTORS)))
+    put(@&v, "/s", 5000, 1)
+    ok(v.assign_key(key_of(KEY_A), salt(KEY_A)))
+    commit_now(@&v)
+    var keys: Vec<GivenKey> = vec_new<GivenKey>()
+    keys.push(GivenKey { dataset: 0, key: key_of(KEY_A) })
+    for _ in 0..6
+        let from: Handover = left(@&v)
+        var sink: NoSink = NoSink {}
+        let devs: Vec<SimLabels> = powered_off(v)
+        v = adopted(
+            adopt<SimLabels, NoSink>(devs, @from, None, keys[0..1], Adopter.First, @&sink)
+        )
+        activated(@&v)
+        commit_now(@&v)
+    assert table_len(@&v, KEY_A) <= 2, "the first writer's, at most, and this one's"
+    holds(@&v, "/s", 5000, 1)
+    0
+
+# ---- Its cost ----
+
+# A pool this size holds the inodes of either case below.
+const WIDE_SECTORS: i64 = 131072
+const FILES_A_DIR: i64 = 100
+
+# Reads of the device an adoption takes on a pool of `files` files.
+[[test_helper]]
+fn reads_with(files: i64) -> i64
+    var v: Vol = homes_on(formatted_on(1, WIDE_SECTORS))
+    for i in 0..files
+        if i % FILES_A_DIR == 0
+            var dir: String = string_new()
+            format_into(@&dir, "/d{i / FILES_A_DIR}")
+            ok(v.make_dir(dir.as_view(), MODE_DIR, T1))
+        var path: String = string_new()
+        format_into(@&path, "/d{i / FILES_A_DIR}/{i}")
+        put(@&v, path.as_view(), 10, i)
+        if i % FILES_A_DIR == 0
+            commit_now(@&v)
+    let from: Handover = left(@&v)
+    let devs: Vec<SimLabels> = powered_off(v)
+    let before: i64 = devs[0].sim.read_count()
+    var next: Vol = taken(devs, @from, Adopter.First)
+    next.groups().device().devs[0].sim.read_count() - before
+
+[[test]]
+fn test_adopt_reads_as_much_whatever_the_pool_holds() -> i32
+    let few: i64 = reads_with(100)
+    let many: i64 = reads_with(4000)
+    # A tree a level or two deeper on each of the few paths it walks.
+    assert many <= few + 24, "forty times the files, a few reads more"
+    0
+
+# ---- Under a machine key ----
+
+[[test_helper]]
+fn sealed_taken(devs: Vec<SimLabels>, from: @Handover, adopter: Adopter) -> Vol
+    let machine: MachineKey = machine_key()
+    let keys: Vec<GivenKey> = home_keys()
+    var sink: NoSink = NoSink {}
+    adopted(
+        adopt<SimLabels, NoSink>(devs, from, Some(@machine), keys[0..keys.len()], adopter, @&sink)
+    )
+
+[[test_helper]]
+fn sealed_homes() -> Vol
+    var v: Vol = logged(unlocked(sealed_set(1), 2))
+    put(@&v, "/s", 5000, 1)
+    match v.create_dataset("a", key_of(KEY_A), salt(KEY_A), 0x41ED, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the dataset is made"
+    put(@&v, "/f", 9000, 2)
+    ok(v.select(0))
+    commit_now(@&v)
+    v
+
+[[test]]
+fn test_adopt_a_sealed_pool() -> i32
+    var v: Vol = sealed_homes()
+    prepared(@&v)
+    put(@&v, "/late", LATE, 8)
+    let from: Handover = left_with(@&v, HeldShadows.none())
+    let devs: Vec<SimLabels> = powered_off(v)
+    let before: i64 = traffic_on(@devs)
+    var first: Vol = sealed_taken(devs, @from, Adopter.First)
+    holds(@&first, "/late", LATE, 8)
+    assert traffic(@&first) == before, "nothing is written"
+    activated(@&first)
+    put(@&first, "/w", 500, 13)
+    let state: u64 = first.groups().device().newest().txg
+    ok(first.sync())
+    assert first.groups().device().newest().txg == state, "its entry is durable: a log write"
+    var back: Vol = logged(unlocked(powered_off(first), 9))
+    holds(@&back, "/w", 500, 13)
+    holds(@&back, "/late", LATE, 8)
+    let end: Vec<SimLabels> = died(back)
+    assert sealed_findings(end[0..end.len()]).len() == 0, "the pool checks clean"
+    0
+
+[[test]]
+fn test_adopt_a_sealed_pool_a_second_time_commits_first() -> i32
+    var v: Vol = sealed_homes()
+    let from: Handover = left(@&v)
+    let first: Vol = sealed_taken(powered_off(v), @from, Adopter.First)
+    var second: Vol = sealed_taken(died(first), @from, Adopter.Later(drawn_salt))
+    activated(@&second)
+    let state: u64 = second.groups().device().newest().txg
+    put(@&second, "/w", 500, 13)
+    ok(second.sync())
+    assert second.groups().device().newest().txg > state, "its entry goes to the device first"
+    let entry: u32 = second.groups().space().writer().unwrap()
+    assert entry == from.machine.unwrap(), "in the first adopter's place"
+    var back: Vol = logged(unlocked(powered_off(second), 9))
+    holds(@&back, "/w", 500, 13)
+    let end: Vec<SimLabels> = died(back)
+    assert sealed_findings(end[0..end.len()]).len() == 0, "the pool checks clean"
+    0
+
+[[test]]
+fn test_adopt_a_sealed_pool_needs_the_machine_key() -> i32
+    var v: Vol = sealed_homes()
+    let from: Handover = left(@&v)
+    turned_away<Vol>(try_taken(powered_off(v), @from, Adopter.First), "mount")
+    0
+
+# ---- A system dataset beside the root tree ----
+
+[[test_helper]]
+fn taken_as(cover: Cover, devs: Vec<SimLabels>, from: @Handover) -> Vol
+    match cover
+        Bare => taken(devs, from, Adopter.First)
+        Keyed => sealed_taken(devs, from, Adopter.First)
+
+[[test]]
+fn test_adopt_holds_a_system_dataset_that_was_read() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        prepared(@&v)
+        put(@&v, "/late", LATE, 8)
+        let from: Handover = left_with(@&v, HeldShadows.none())
+        var next: Vol = taken_as(cover, powered_off(v), @from)
+        assert has_dataset(@&next, "one"), "it is held"
+        holds(@&next, "/etc/conf", 9000, 3)
+        holds(@&next, "/late", LATE, 8)
+        activated(@&next)
+        put(@&next, "/w", 500, 13)
+        commit_now(@&next)
+        holds(@&next, "/w", 500, 13)
+        still_clean_as(cover, @&next)
+    0

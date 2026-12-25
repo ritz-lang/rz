@@ -14,7 +14,7 @@ import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
 import goliath.chunk_table { ChunkTable }
 import goliath.txg { Space, SpaceSeal, SpaceBlock, FreeRun, TxgError }
 import goliath.pool { key_table_edge }
-import goliath.pool_key { KeyTable, Sealer }
+import goliath.pool_key { KeyError, KeyTable, Sealer, MAX_KEY_ENTRIES }
 import goliath.tier { Tier }
 
 # The space map's share of a sealed pool's keys.
@@ -23,6 +23,7 @@ pub struct SpaceKeys
     table: KeyTable             # the key table with this mount's entry
     at: Option<Laddr>           # the key table block the newest state names
     written: bool               # `table` is in a block a seal wrote
+    successor: Option<u32>      # the entry recorded for the next writer (`record_successor`)
 
 # This mount's key table, encoded into the block a seal writes it to.
 struct KeyTableWrite
@@ -31,6 +32,27 @@ struct KeyTableWrite
     retired: Option<Laddr>      # the key table block it replaces
 
 impl SpaceKeys
+    # Record `salt` for the writer that takes over from this one, in place
+    # of one recorded before: the next seal writes the table. TableFull,
+    # with nothing recorded, when it has no room; SaltReused when an entry
+    # has that salt.
+    fn record_successor(self: @&SpaceKeys, salt: [16]u8) -> Result<(), KeyError>
+        self.forget_successor()
+        if self.table.holds_salt(salt)
+            return Err(KeyError.SaltReused)
+        self.successor = Some(self.table.add(salt)?)
+        self.written = false
+        Ok(())
+
+    # Drop the entry recorded for a successor that never came.
+    fn forget_successor(self: @&SpaceKeys)
+        let gone: u32 = match self.successor
+            Some(index) => index
+            None => return
+        self.table.remove(gone)
+        self.successor = None
+        self.written = false
+
     # Encode the key table into a block at `at`, written in group `txg`, and
     # note it as the newest: the block it replaces is retired.
     fn table_write(self: @&SpaceKeys, at: Laddr, txg: u64) -> Result<KeyTableWrite, TxgError>
@@ -177,6 +199,41 @@ impl PoolSpace
                 Err(_) => pass
         None
 
+    # True when the pool's key table has room for one more entry; always for
+    # a plain pool. An entry already recorded for a successor is not counted:
+    # the next one replaces it.
+    pub fn has_key_room(self: @PoolSpace) -> bool
+        match @self.keys
+            Some(k) =>
+                let spare: i64 = if k.successor.is_some() then 1 else 0
+                k.table.len() - spare < MAX_KEY_ENTRIES
+            None => true
+
+    # Have the next seal's key table hold an entry for `salt` that the next
+    # writer of the pool seals under; nothing on a plain pool.
+    pub fn record_successor(self: @&PoolSpace, salt: [16]u8) -> Result<(), KeyError>
+        match @&self.keys
+            Some(k) => k.record_successor(salt)
+            None => Ok(())
+
+    # Have the next seal's key table hold no entry for a successor.
+    pub fn forget_successor(self: @&PoolSpace)
+        match @&self.keys
+            Some(k) => k.forget_successor()
+            None => pass
+
+    # The entry recorded for the next writer; None on a plain pool.
+    pub fn successor(self: @PoolSpace) -> Option<u32>
+        match @self.keys
+            Some(k) => k.successor
+            None => None
+
+    # The entry this mount seals under; None on a plain pool.
+    pub fn writer(self: @PoolSpace) -> Option<u32>
+        match @self.keys
+            Some(k) => Some(k.sealer.key_index())
+            None => None
+
     # True when this mount's key table is in no block yet.
     fn key_table_unwritten(self: @PoolSpace) -> bool
         match @self.keys
@@ -302,6 +359,9 @@ impl Space for PoolSpace
         for c in 0..self.bitmaps.len()
             n += self.bitmaps[c].block_count()
         n
+
+    fn owes_keys(self: @PoolSpace) -> bool
+        self.key_table_unwritten()
 
     # The chunk table, and the key table while this mount's is unwritten.
     fn seal_blocks(self: @PoolSpace) -> i64
