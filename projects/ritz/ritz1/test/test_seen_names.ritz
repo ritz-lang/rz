@@ -1,0 +1,163 @@
+# ritz1/test/test_seen_names.ritz - which of some names a file sees
+#
+# A bare variant is judged over the enums its file sees (LANGUAGE_SPEC
+# §15.3), so a compile asks that of every file and every enum that shares a
+# variant's name.  These pin the namespace: a file's own names, its imports',
+# and what those `pub import`; and that the names of every module are not
+# read again for each question.  Run by `make ritz1-unit`
+# (tools/ritz1_unit.py).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_helpers
+import compile_arena
+import import_vis
+import seen_names
+
+# Enough modules, names and questions that reading each module's names for
+# each question does not end inside the test's time limit.
+const MANY_MODULES: i64 = 300
+const NAMES_EACH: i64 = 100
+const IMPORTS_EACH: i64 = 20
+
+# `stem` and `n` in decimal, kept for the compile.
+fn numbered(stem: StrView, n: i64) -> StrView
+    var s: String = string_from(stem)
+    format_into(@&s, "{n}")
+    compile_keep(s.as_view())
+
+# Whether an import passes on what it brings in.
+enum Reexport
+    Plain
+    Pub
+
+# Make the module `key` declare a type named `name`.
+fn declare_in(ctx: @&ParseCtx, key: StrView, name: StrView)
+    let own: *Module = compile_new<Module>()
+    let s: *StructDef = compile_new<StructDef>()
+    s.name = name
+    own.structs = s
+    vis_names(ctx, vis_module(ctx, key), own)
+
+# `from` imports `target`, listing `listed`, or everything when it is empty.
+fn import_into(ctx: @&ParseCtx, from: StrView, target: StrView, how: Reexport, listed: StrView)
+    let decl: *ImportDecl = compile_new<ImportDecl>()
+    decl.is_pub = match how
+        Reexport.Pub => true
+        Reexport.Plain => false
+    if not listed.is_empty()
+        decl.items = compile_new<ImportItem>()
+        decl.items.name = listed
+    vis_edge(ctx, vis_module(ctx, from), target, decl)
+
+# Does the module `key` see `name`, one of `Tone` and `Door`?
+[[test_helper]]
+fn sees(ctx: @&ParseCtx, key: StrView, name: StrView) -> bool
+    var asked: Vec<StrView> = vec_new<StrView>()
+    asked.push("Tone")
+    asked.push("Door")
+    let names: SeenNames = seen_names_of(ctx, @asked)
+    let seen: Vec<bool> = names.seen_by(vis_module(ctx, key))
+    assert seen.len() == 2, "an answer for each name"
+    for i in 0..asked.len()
+        if asked.get(i).eq(name)
+            return seen.get(i)
+    false
+
+[[test]]
+fn test_a_module_sees_its_own_names_and_its_imports() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    declare_in(ctx, "a", "Tone")
+    declare_in(ctx, "b", "Door")
+    import_into(ctx, "a", "b", Reexport.Plain, "")
+    assert sees(ctx, "a", "Tone"), "its own"
+    assert sees(ctx, "a", "Door"), "its import's"
+    assert sees(ctx, "b", "Door"), "b's own"
+    assert not sees(ctx, "b", "Tone"), "an importer's names are not the import's"
+    assert not sees(ctx, "elsewhere", "Tone"), "a file outside the closure"
+    0
+
+[[test]]
+fn test_only_a_pub_import_passes_a_name_on() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    declare_in(ctx, "deep", "Tone")
+    declare_in(ctx, "deep", "Door")
+    import_into(ctx, "shut", "deep", Reexport.Plain, "")
+    import_into(ctx, "open", "deep", Reexport.Pub, "")
+    import_into(ctx, "wider", "open", Reexport.Pub, "")
+    import_into(ctx, "picky", "wider", Reexport.Pub, "Door")
+    import_into(ctx, "from_shut", "shut", Reexport.Plain, "")
+    import_into(ctx, "from_wider", "wider", Reexport.Plain, "")
+    import_into(ctx, "from_picky", "picky", Reexport.Plain, "")
+    assert sees(ctx, "shut", "Tone"), "a plain import is its own file's"
+    assert not sees(ctx, "from_shut", "Tone"), "and no further"
+    assert sees(ctx, "from_wider", "Tone"), "through two `pub import`s"
+    assert sees(ctx, "from_picky", "Door"), "a listed name passes on"
+    assert not sees(ctx, "from_picky", "Tone"), "one left out of the list does not"
+    0
+
+[[test]]
+fn test_a_trait_is_seen_by_its_importers() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    let vm: *VisMod = vis_module(ctx, "traits")
+    let name: *VisName = compile_new<VisName>()
+    name.name = "Tone"
+    vm.traits = name
+    import_into(ctx, "user", "traits", Reexport.Plain, "")
+    assert sees(ctx, "user", "Tone"), "an import's trait has the name"
+    assert not sees(ctx, "traits", "Tone"), "a file's own traits are no types of its own"
+    0
+
+[[test]]
+fn test_a_pub_import_cycle_adds_nothing() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    import_into(ctx, "a", "b", Reexport.Pub, "")
+    import_into(ctx, "b", "c", Reexport.Pub, "")
+    import_into(ctx, "c", "a", Reexport.Pub, "")
+    declare_in(ctx, "c", "Tone")
+    import_into(ctx, "user", "a", Reexport.Plain, "")
+    assert sees(ctx, "user", "Tone"), "round the cycle to c"
+    assert sees(ctx, "b", "Tone"), "and from inside it"
+    assert not sees(ctx, "user", "Door"), "no module of it declares Door"
+    0
+
+[[test]]
+fn test_a_name_asked_about_twice_is_answered_twice() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    declare_in(ctx, "a", "Tone")
+    var asked: Vec<StrView> = vec_new<StrView>()
+    asked.push("Tone")
+    asked.push("Door")
+    asked.push("Tone")
+    let names: SeenNames = seen_names_of(ctx, @asked)
+    let seen: Vec<bool> = names.seen_by(vis_module(ctx, "a"))
+    assert seen.get(0) and seen.get(2), "both Tones"
+    assert not seen.get(1), "no Door"
+    0
+
+[[test]]
+fn test_every_file_is_asked_about_every_name_fast() -> i32
+    let ctx: *ParseCtx = parse_ctx_new()
+    var asked: Vec<StrView> = vec_new<StrView>()
+    var keys: Vec<StrView> = vec_new<StrView>()
+    for i in 0..MANY_MODULES
+        let key: StrView = numbered("m", i)
+        keys.push(key)
+        for j in 0..NAMES_EACH
+            declare_in(ctx, key, numbered("T", i * NAMES_EACH + j))
+        asked.push(numbered("T", i * NAMES_EACH))
+    for i in 0..MANY_MODULES
+        for k in 1..IMPORTS_EACH + 1
+            import_into(ctx, keys.get(i), keys.get((i + k) % MANY_MODULES), Reexport.Plain, "")
+    let names: SeenNames = seen_names_of(ctx, @asked)
+    var count: i64 = 0
+    for i in 0..MANY_MODULES
+        for seen in names.seen_by(vis_module(ctx, keys.get(i)))
+            if seen
+                count += 1
+    assert count == MANY_MODULES * (IMPORTS_EACH + 1), "its own and one of each import's"
+    0

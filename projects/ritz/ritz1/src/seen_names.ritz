@@ -1,0 +1,116 @@
+# seen_names: which of some names each module of the closure sees.
+#
+# A module's namespace (LANGUAGE_SPEC §15.1) is its own names, its imports',
+# and what those `pub import`.  A pass that asks about many names from many
+# files gets every answer from one read of each module's names, where
+# import_vis's vis_defined reads them again for each question.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import ast
+import import_vis { vis_mods_head }
+import name_index { NameIndex, name_index_new }
+
+pub struct SeenNames
+    count: i64                # how many names were asked about
+    places: NameIndex<i64>    # a name to its places among them
+    # Whether importing a module brings a name in, a module's `count` answers
+    # together, from its VisMod.place * count.
+    given: Vec<bool>
+
+# What the modules recorded so far declare and pass on of `names`.
+pub fn seen_names_of(ctx: @&ParseCtx, names: @Vec<StrView>) -> SeenNames
+    let mods: *VisMod = vis_mods_head(ctx)
+    let mod_count: i64 = if mods == null then 0 else mods.place + 1
+    var seen: SeenNames = SeenNames {
+        count: names.len(),
+        places: name_index_new<i64>(),
+        given: vec_zeroed<bool>(mod_count * names.len())
+    }
+    for i in 0..names.len()
+        seen.places.add(names.get(i), i)
+    var vm: *VisMod = mods
+    while vm != null
+        let row: i64 = seen.row_of(vm)
+        mark_names(@seen.places, vm.names, @&seen.given, row)
+        mark_names(@seen.places, vm.traits, @&seen.given, row)
+        vm = vm.next
+    seen.pass_on(mods)
+    seen
+
+impl SeenNames
+    # Whether the module `vm` sees each name, in the order asked about.  Its
+    # own traits are no types, so they don't count; an import's do.
+    pub fn seen_by(self: @SeenNames, vm: *VisMod) -> Vec<bool>
+        var seen: Vec<bool> = vec_zeroed<bool>(self.count)
+        mark_names(@self.places, vm.names, @&seen, 0)
+        var e: *VisEdge = vm.edges
+        while e != null
+            let row: i64 = self.row_of(e.target)
+            for i in 0..self.count
+                if self.given.get(row + i)
+                    seen.set(i, true)
+            e = e.next
+        seen
+
+    fn row_of(self: @SeenNames, vm: *VisMod) -> i64
+        vm.place * self.count
+
+    # Give each module what its `pub import`s give, until none gains a name:
+    # they may form a cycle.
+    fn pass_on(self: @&SeenNames, mods: *VisMod)
+        var gained: bool = true
+        while gained
+            gained = false
+            var vm: *VisMod = mods
+            while vm != null
+                var e: *VisEdge = vm.edges
+                while e != null
+                    if e.is_pub and self.pass_edge(self.row_of(vm), e)
+                        gained = true
+                    e = e.next
+                vm = vm.next
+
+    # Give the module at `to` what its `pub import` `e` brings in: every name
+    # the target gives, or those its list names.  True if it gained one.
+    fn pass_edge(self: @&SeenNames, to: i64, e: *VisEdge) -> bool
+        let from: i64 = self.row_of(e.target)
+        var gained: bool = false
+        if e.decl.items == null
+            for i in 0..self.count
+                if self.pass_name(to, from, i)
+                    gained = true
+            return gained
+        var item: *ImportItem = e.decl.items
+        while item != null
+            var place: Option<i64> = self.places.first(item.name)
+            loop
+                let at: i64 = match place
+                    Some(p) => p
+                    None => break
+                if self.pass_name(to, from, self.places.at(at))
+                    gained = true
+                place = self.places.following(at)
+            item = item.next
+        gained
+
+    fn pass_name(self: @&SeenNames, to: i64, from: i64, i: i64) -> bool
+        if self.given.get(to + i) or not self.given.get(from + i)
+            return false
+        self.given.set(to + i, true)
+        true
+
+# Set the answers, from `row` in `marks`, of the names the list `n` holds.
+fn mark_names(places: @NameIndex<i64>, n: *VisName, marks: @&Vec<bool>, row: i64)
+    var name: *VisName = n
+    while name != null
+        var place: Option<i64> = places.first(name.name)
+        loop
+            let at: i64 = match place
+                Some(p) => p
+                None => break
+            marks.set(row + places.at(at), true)
+            place = places.following(at)
+        name = name.next

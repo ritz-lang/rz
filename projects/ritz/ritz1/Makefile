@@ -58,6 +58,7 @@ SOURCES = \
 	field_repeat \
 	path_memo \
 	name_index \
+	newest_text \
 	enum_names \
 	impl_names \
 	decl_notes \
@@ -188,6 +189,7 @@ SOURCES = \
 	import_paths \
 	module_text \
 	closure_scan \
+	seen_names \
 	type_twins \
 	main_abi \
 	main
