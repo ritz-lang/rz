@@ -368,6 +368,9 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   one from a good one. A file record with no good copy reads `EIO`, is
   logged by path (a home's by inode) and listed in `/sys/storage/damage`
   ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §7).
+- **Speed:** [`DISK_PERFORMANCE.md`](DISK_PERFORMANCE.md) has each layer's
+  MB/s and IOPS, where the time goes, and the runner that measures them
+  (`projects/rperf/tools/disk_layers.sh`).
 - **Encryption:** a full-disk-encryption layer
   ([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md),
   `crypt_block.ritz`, `BlockKeyInstall`) is implemented and self-tested.

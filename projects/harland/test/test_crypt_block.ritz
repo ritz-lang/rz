@@ -8,6 +8,7 @@
 # (cipher id 2) is the same layout with the payload sector as the XTS tweak.
 
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
 import ritzlib.endian { endian_write_u64_be }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
@@ -28,6 +29,7 @@ struct RamDisk
     data: Vec<u8>
     sectors: u64
     sector_bytes: i64
+    writes: i64                 # write requests taken
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
@@ -47,6 +49,7 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let disk: [u8] = d.data[base..base + count as i64 * d.sector_bytes]
     let src: [u8] = span_from_ptr<u8>(buf, disk.len)
     disk.copy_from(src)
+    d.writes += 1
     0
 
 fn ram_flush(dev: *u8) -> i32
@@ -58,6 +61,7 @@ fn ram_new(sectors: u64, sector_bytes: i64) -> RamDisk
         data: vec_zeroed<u8>(bytes),
         sectors: sectors,
         sector_bytes: sector_bytes,
+        writes: 0,
     }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
@@ -198,6 +202,43 @@ fn test_crypt_multi_sector_transfer_round_trips() -> i32
     let ok: bool = dev_read(dev, 1, count, @got[0]) == 0 and bytes_equal(@got[0], @want[0], len)
     ram_free(@ram)
     if ok then 0 else 2
+
+# The device's write requests for one write of `count` 512-byte sectors that
+# reads back as written, or None when it does not.
+fn requests_for(count: u32) -> Option<i64>
+    let len: i64 = CRYPT_SECTOR_512 as i64 * count as i64
+    var ram: RamDisk = test_disk(count as u64 + 2, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    if not attach_ok(@ram, @crypt, count as u64 + 2, CRYPT_SECTOR_512)
+        ram_free(@ram)
+        return None
+    let dev: BlockDevice = crypt.block_device()
+    var plain: Vec<u8> = vec_zeroed<u8>(len)
+    var got: Vec<u8> = vec_zeroed<u8>(len)
+    fill(plain.as_ptr(), len, 0x55)
+    let written: bool = dev_write(dev, 1, count, plain.as_ptr()) == 0
+    let requests: i64 = ram.writes
+    let read: bool = dev_read(dev, 1, count, got.as_ptr()) == 0
+    let same: bool = bytes_equal(plain.as_ptr(), got.as_ptr(), len)
+    ram_free(@ram)
+    if written and read and same then Some(requests) else None
+
+# A write the size of Goliath's longest (256 KiB) is one request to the
+# device, as it is on a plain disk: a request costs the same whatever it
+# moves. A longer one is cut, and every piece keeps its sectors' nonces.
+[[test]]
+fn test_crypt_write_asks_the_device_once_for_a_combined_write() -> i32
+    match requests_for(512)
+        Some(requests) =>
+            assert requests == 1, "512 sectors, one request"
+        None =>
+            assert false, "512 sectors round-trip"
+    match requests_for(513)
+        Some(requests) =>
+            assert requests == 2, "one sector more, a second request"
+        None =>
+            assert false, "513 sectors round-trip"
+    0
 
 # ---------------------------------------------------------------------------
 # Sector addressing and nonces

@@ -1,0 +1,116 @@
+# What a workload asked of the storage device underneath it.
+#
+# Harland counts the storage volume's requests in /sys/storage/io:
+#   reads <calls> sectors <sectors> ns <ns>
+#   writes <calls> sectors <sectors> ns <ns>
+#   flushes <calls> ns <ns>
+# A reading before a workload and one after give the device's share of it:
+# how many requests the layers above made, how large, and how much of the
+# workload's time was spent inside the block driver. The line reads
+#   diskperf: <label> <workload> device <n> reads <bytes> bytes <seconds> s
+#       <n> writes <bytes> bytes <seconds> s <n> flushes <seconds> s
+# on one line.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.disk_plan { Workload }
+import lib.disk_report { push_fixed }
+
+const SECTOR_BYTES: i64 = 512
+const NANOS_PER_MILLI: i64 = 1000000
+
+# The requests of one kind.
+pub struct IoTally
+    calls: i64
+    sectors: i64
+    ns: i64
+
+impl IoTally
+    fn since(self: IoTally, earlier: IoTally) -> IoTally
+        IoTally {
+            calls: self.calls - earlier.calls,
+            sectors: self.sectors - earlier.sectors,
+            ns: self.ns - earlier.ns,
+        }
+
+    fn push_seconds(self: IoTally, out: @&String)
+        push_fixed(out, self.ns / NANOS_PER_MILLI, 3)
+
+pub struct DeviceIo
+    reads: IoTally
+    writes: IoTally
+    flushes: IoTally
+
+# The word at the head of `rest`, which moves past it.
+fn next_word(rest: @&StrView) -> StrView
+    let text: StrView = rest.trim_start()
+    let end: i64 = text.find_byte(' ')
+    *rest = text.skip(end)
+    text.take(end)
+
+fn next_number(rest: @&StrView) -> Option<i64>
+    match next_word(rest).parse_i64()
+        Some(n) => if n < 0 then None else Some(n)
+        None => None
+
+# `<kind> <calls> [sectors <sectors>] ns <ns>` as a tally.
+fn tally_of(line: StrView, kind: StrView, has_sectors: bool) -> Option<IoTally>
+    var rest: StrView = line
+    if not next_word(@&rest).eq(kind)
+        return None
+    let calls: i64 = next_number(@&rest)?
+    var sectors: i64 = 0
+    if has_sectors
+        if not next_word(@&rest).eq("sectors")
+            return None
+        sectors = next_number(@&rest)?
+    if not next_word(@&rest).eq("ns")
+        return None
+    let ns: i64 = next_number(@&rest)?
+    Some(IoTally { calls: calls, sectors: sectors, ns: ns })
+
+# The text of /sys/storage/io as a DeviceIo; None for anything else.
+pub fn parse_device_io(text: StrView) -> Option<DeviceIo>
+    let first = text.split_once('\n')?
+    let second = first.after.split_once('\n')?
+    let third = second.after.split_once('\n')?
+    let reads: IoTally = tally_of(first.before, "reads", true)?
+    let writes: IoTally = tally_of(second.before, "writes", true)?
+    let flushes: IoTally = tally_of(third.before, "flushes", false)?
+    Some(DeviceIo { reads: reads, writes: writes, flushes: flushes })
+
+impl DeviceIo
+    pub fn zero() -> DeviceIo
+        let none = IoTally { calls: 0, sectors: 0, ns: 0 }
+        DeviceIo { reads: none, writes: none, flushes: none }
+
+    # What was asked after the reading `earlier`.
+    pub fn since(self: DeviceIo, earlier: DeviceIo) -> DeviceIo
+        DeviceIo {
+            reads: self.reads.since(earlier.reads),
+            writes: self.writes.since(earlier.writes),
+            flushes: self.flushes.since(earlier.flushes),
+        }
+
+    # The device line of `workload` on the layer `label`, without its newline.
+    pub fn text(self: @DeviceIo, label: StrView, workload: Workload) -> String
+        let name: StrView = workload.name()
+        let reads: i64 = self.reads.calls
+        let read_bytes: i64 = self.reads.sectors * SECTOR_BYTES
+        let writes: i64 = self.writes.calls
+        let write_bytes: i64 = self.writes.sectors * SECTOR_BYTES
+        let flushes: i64 = self.flushes.calls
+        var read_s: String = string_new()
+        self.reads.push_seconds(@&read_s)
+        var write_s: String = string_new()
+        self.writes.push_seconds(@&write_s)
+        var flush_s: String = string_new()
+        self.flushes.push_seconds(@&flush_s)
+        var out: String = string_new()
+        format_into(@&out, "diskperf: {label} {name} device")
+        format_into(@&out, " {reads} reads {read_bytes} bytes {read_s.as_view()} s")
+        format_into(@&out, " {writes} writes {write_bytes} bytes {write_s.as_view()} s")
+        format_into(@&out, " {flushes} flushes {flush_s.as_view()} s")
+        out

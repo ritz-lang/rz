@@ -1,0 +1,102 @@
+# The one-line report of a measured disk workload, and the stamp that makes
+# every block of the benchmark's data distinct.
+#
+# A line reads
+#   diskperf: <label> <workload> <bytes> bytes <ops> ops <seconds> s <MB/s> MB/s <ops/s> ops/s
+# MB is 1,000,000 bytes, printed to one decimal place; seconds are printed
+# to the millisecond. A clock reading under one microsecond is one
+# microsecond, so a rate is never a division by zero.
+
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.disk_plan { BLOCK_BYTES, Workload }
+
+const NANOS_PER_MICRO: i64 = 1000
+const MICROS_PER_SEC: i64 = 1000000
+const MICROS_PER_MILLI: i64 = 1000
+
+# What one workload moved and how long it took.
+pub struct Sample
+    workload: Workload
+    bytes: i64
+    ops: i64
+    elapsed_us: i64
+
+# The sample of `bytes` moved in `ops` operations over `elapsed_ns`.
+# Negative counts are zero.
+pub fn sample(workload: Workload, bytes: i64, ops: i64, elapsed_ns: i64) -> Sample
+    var us: i64 = elapsed_ns / NANOS_PER_MICRO
+    if us < 1
+        us = 1
+    var moved: i64 = bytes
+    if moved < 0
+        moved = 0
+    var done: i64 = ops
+    if done < 0
+        done = 0
+    Sample { workload: workload, bytes: moved, ops: done, elapsed_us: us }
+
+# A number with `places` digits after the point, given as `scaled`, the
+# number times 10^places, appended to `out`.
+pub fn push_fixed(out: @&String, scaled: i64, places: i64)
+    var unit: i64 = 1
+    for _ in 0..places
+        unit *= 10
+    out.push_i64(scaled / unit)
+    out.push('.')
+    var frac: i64 = scaled % unit
+    var digit: i64 = unit / 10
+    while digit > 0
+        out.push_i64(frac / digit)
+        frac = frac % digit
+        digit = digit / 10
+
+impl Sample
+    # Tenths of a megabyte per second: a byte per microsecond is one MB/s.
+    pub fn mb_per_sec_x10(self: @Sample) -> i64
+        self.bytes * 10 / self.elapsed_us
+
+    pub fn ops_per_sec(self: @Sample) -> i64
+        self.ops * MICROS_PER_SEC / self.elapsed_us
+
+    # The report line for the layer `label`, without its newline.
+    pub fn text(self: @Sample, label: StrView) -> String
+        let name: StrView = self.workload.name()
+        let bytes: i64 = self.bytes
+        let ops: i64 = self.ops
+        let rate: i64 = self.ops_per_sec()
+        var seconds: String = string_new()
+        push_fixed(@&seconds, self.elapsed_us / MICROS_PER_MILLI, 3)
+        var mb: String = string_new()
+        push_fixed(@&mb, self.mb_per_sec_x10(), 1)
+        var out: String = string_new()
+        format_into(@&out, "diskperf: {label} {name} {bytes} bytes {ops} ops")
+        format_into(@&out, " {seconds.as_view()} s {mb.as_view()} MB/s {rate} ops/s")
+        out
+
+    # The report line on stdout, as one write.
+    pub fn print(self: @Sample, label: StrView)
+        var line: String = self.text(label)
+        line.push('\n')
+        prints(line.as_view())
+
+# Write block number `first`, `first + 1`, ... at the head of each whole
+# block of `data`, so no two blocks of a file hold the same bytes and a read
+# can tell which block it got.
+pub fn stamp_blocks(data: [u8], first: i64)
+    let blocks: i64 = data.len / BLOCK_BYTES
+    for b in 0..blocks
+        endian_write_u64_le(data, b * BLOCK_BYTES, (first + b) as u64)
+
+# The first block of `data`, numbered from `first`, whose stamp is not its
+# own number; None when every whole block's is.
+pub fn first_bad_block(data: [u8], first: i64) -> Option<i64>
+    let blocks: i64 = data.len / BLOCK_BYTES
+    for b in 0..blocks
+        if endian_read_u64_le(data, b * BLOCK_BYTES) != (first + b) as u64
+            return Some(first + b)
+    None

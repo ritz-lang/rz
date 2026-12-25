@@ -29,6 +29,7 @@ import klog { klog, klog_dec, klog_hex_width }
 import drivers.pci { PciDevice, pci_find_virtio_nth, VIRTIO_DEVICE_BLOCK }
 import drivers.msix { MsixInfo, msix_vector_count }
 import drivers.irq_wait { irq_wait_vector }
+import drivers.blk_stats { BlkKind, BlkStats }
 import drivers.virtio.vmsix { VIO_MSIX_ENTRY, vio_msix_setup }
 import drivers.virtio.common { VirtioDevice, vio_init_device, vio_device_ready, vio_get_features, vio_set_features, vio_features_ok, vio_setup_queue, vio_setup_queue_vec, VIO_TRANSPORT_MMIO, vio_read_config64, vq_notify }
 import virtio_abi.virtq { Virtqueue, VringDesc, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_has_used, vq_get_used, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE }
@@ -39,7 +40,7 @@ import mm.heap { kalloc, kfree }
 import mm.vmm { phys_to_virt }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, PAGE_SIZE }
 import io { interrupts_enabled, cpu_pause }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed, time_ns }
 import arch.x86_64.tsc_calc { US_PER_SEC }
 import syscall.errno { Errno }
 import ritzlib.option { Option }
@@ -112,6 +113,7 @@ pub struct VirtioBlkDevice
     _padding: u32
     nvme: *NvmeNamespace        # Non-null: an NVMe namespace, not virtio
     ahci: *AhciDisk             # Non-null: an AHCI disk, not virtio or NVMe
+    stats: BlkStats             # what it has been asked for since boot
 
 # Size constants
 const VIRTIO_BLK_REQ_HDR_SIZE: u64 = 16  # sizeof(VirtioBlkReqHdr)
@@ -207,6 +209,7 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
     (*dev).virtio_dev = vdev
     (*dev).nvme = 0 as *NvmeNamespace
     (*dev).ahci = 0 as *AhciDisk
+    dev.stats = BlkStats.zero()
     (*dev).block_size = 512  # Default
 
     # The one feature the driver takes is the flush command
@@ -308,6 +311,7 @@ fn blk_init_nvme(n: i32) -> *VirtioBlkDevice
     (*dev)._padding = 0
     (*dev).nvme = ns
     (*dev).ahci = 0 as *AhciDisk
+    dev.stats = BlkStats.zero()
     blk_devices[n] = dev
     blk_device_count = blk_device_count + 1
     klog("[blk] Device " as StrView)
@@ -345,6 +349,7 @@ fn blk_init_ahci(n: i32) -> *VirtioBlkDevice
     (*dev)._padding = 0
     (*dev).nvme = 0 as *NvmeNamespace
     (*dev).ahci = disk
+    dev.stats = BlkStats.zero()
     blk_devices[n] = dev
     blk_device_count = blk_device_count + 1
     klog("[blk] Device " as StrView)
@@ -499,6 +504,13 @@ fn blk_ahci_rw(disk: *AhciDisk, sector: u64, count: u32, buf: *u8, write: bool) 
 pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
     if dev == 0 as *VirtioBlkDevice
         return -1
+    let kind: BlkKind = if write then BlkKind.Write else BlkKind.Read
+    let started: u64 = time_ns()
+    let rc: i32 = blk_transfer(dev, sector, count, buf, write)
+    dev.stats.note(kind, count as u64, time_ns() -% started)
+    rc
+
+fn blk_transfer(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
     if (*dev).ahci != 0 as *AhciDisk
         return blk_ahci_rw((*dev).ahci, sector, count, buf, write)
     if (*dev).nvme != 0 as *NvmeNamespace
@@ -716,6 +728,12 @@ impl VirtioBlkDevice
 pub fn virtio_blk_flush(dev: *VirtioBlkDevice) -> i32
     if dev == 0 as *VirtioBlkDevice
         return -1
+    let started: u64 = time_ns()
+    let rc: i32 = blk_flush(dev)
+    dev.stats.note(BlkKind.Flush, 0, time_ns() -% started)
+    rc
+
+fn blk_flush(dev: *VirtioBlkDevice) -> i32
     if (*dev).nvme != 0 as *NvmeNamespace
         return nvme_ns_flush((*dev).nvme)
     if dev.ahci != 0 as *AhciDisk or not dev.flushes()

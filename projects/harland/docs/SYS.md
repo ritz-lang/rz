@@ -87,6 +87,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/scrub_damaged` | File | StorageScrubDamaged | file records it newly found no good copy of |
 | `/sys/storage/scrub_lost` | File | StorageScrubLost | tree nodes, log blocks and records of homes it found no good copy of |
 | `/sys/storage/damage` | File | StorageDamage | every damaged record of a file, `<offset> <path>` a line, a home's file as `/home/<user> (inode N)` while the home is open: a read of it is EIO until it is written again |
+| `/sys/storage/io` | File | StorageIo | what the storage device was asked for since boot, a line a kind: `reads <calls> sectors <512-byte sectors> ns <time in the driver>`, `writes` the same, `flushes <calls> ns <time>`; all zero without a device |
 | `/sys/vm` | Dir | Dir | the virtual machine host |
 | `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
 | `/sys/syscall` | Dir | Dir | one directory per registered syscall, named by its number |

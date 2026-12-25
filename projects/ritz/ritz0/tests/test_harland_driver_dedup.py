@@ -63,8 +63,12 @@ def test_one_virtio_blk_request_path():
         f"virtio-blk requests are built in more than one place: {_callers(b, 'vq_submit')}"
     # The burst self-test holds the device lock across its read and both
     # writes, so it issues its requests itself.
-    assert _callers(b, "blk_request") == ["virtio_blk_burst_self_test", "virtio_blk_flush", "virtio_blk_rw"], \
-        f"blk_request is reached from {_callers(b, 'blk_request')}, not only virtio_blk_rw, virtio_blk_flush and the burst self-test"
+    assert _callers(b, "blk_request") == ["blk_flush", "blk_transfer", "virtio_blk_burst_self_test"], \
+        f"blk_request is reached from {_callers(b, 'blk_request')}, not only blk_transfer, blk_flush and the burst self-test"
+    # virtio_blk_rw and virtio_blk_flush time the device's work for its
+    # counters; each does that work in one private function of its own.
+    for entry, work in (("virtio_blk_rw", "blk_transfer"), ("virtio_blk_flush", "blk_flush")):
+        assert _callers(b, work) == [entry], f"{work} is reached from {_callers(b, work)}, not only {entry}"
     for wrapper in ("virtio_blk_read", "virtio_blk_write"):
         body = [ln for ln in b[wrapper].splitlines() if ln.strip()]
         assert len(body) == 1 and "virtio_blk_rw(" in body[0], \
