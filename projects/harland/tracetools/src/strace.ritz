@@ -1,24 +1,29 @@
-# strace: print one process's syscall events (docs/TRACING.md).
+# strace: print a running process's syscalls as it makes them
+# (docs/TRACING.md).
 #
 # Usage: strace -p PID
 #
-# main asks TraceRead for that pid's events and prints them, including
-# the loss line when the ring dropped any.
+# Follows PID until it exits (status 0) or Ctrl-C ends strace, sleeping in
+# the kernel between events. PID runs on either way: its trace ends with
+# strace.
 
-import ritzlib.harland.trace_event { SyscallEvent }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.harland.trace_event { SyscallEvent, TRACE_READ_EVENTS }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import ritzlib.trace { trace_read }
-import trace_abi.ring { TRACE_CAP }
+import ritzlib.trace { TraceDrain, Tracer }
 import tracetools.attach { report_of }
 
 # The arguments were not `strace -p PID`.
 const EXIT_USAGE: i32 = 2
 
-# TraceRead failed. The reason was printed on stderr.
-const EXIT_READ: i32 = 1
+# The trace could not be started or read, or its lines not written. The
+# reason was printed on stderr.
+const EXIT_FAILED: i32 = 1
 
 # The pid in `strace -p PID`, or None when the arguments are not that.
 fn pid_arg(args: Span<StrView>) -> Option<u64>
@@ -28,19 +33,27 @@ fn pid_arg(args: Span<StrView>) -> Option<u64>
         Some(n) => if n > 0 then Some(n as u64) else None
         None => None
 
+# Print `pid`'s syscalls until it exits.
+fn follow(pid: u64) -> Result<(), Errno>
+    let out: Fd = fd_stdout()
+    var tracer: Tracer = Tracer.attach(pid)?
+    var events: [TRACE_READ_EVENTS]SyscallEvent
+    loop
+        let drained: TraceDrain = tracer.read(@events)?
+        if drained.count == 0
+            return Ok(())
+        let text: String = report_of(@events, drained, tracer.tsc_hz)
+        out.write_str(text.as_view())?
+
 pub fn main(args: Span<StrView>) -> i32
     let pid: u64 = match pid_arg(args)
         Some(n) => n
         None =>
             eprint("usage: strace -p PID\n")
             return EXIT_USAGE
-    var events: [TRACE_CAP]SyscallEvent
-    match trace_read(pid, @events)
+    match follow(pid)
+        Ok(_) => 0
         Err(e) =>
             let why: StrView = e.message()
             eprint("strace: {why}\n")
-            EXIT_READ
-        Ok(drained) =>
-            let text: String = report_of(pid, @events, drained)
-            print("{text.as_view()}")
-            0
+            EXIT_FAILED

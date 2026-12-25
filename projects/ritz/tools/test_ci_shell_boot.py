@@ -55,7 +55,7 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # blocked in a cooked read (each line it reads is echoed back) and `spin`
 # never prompts; Ctrl-C prints ^C and ends either one at a fresh prompt (or
 # drops the line at the prompt). $FAKE_NO_RUBOUT=1 takes DEL as a byte and
-# $FAKE_NO_INTR=1 ignores Ctrl-C.
+# $FAKE_NO_INTR=PROGRAM has that one ignore Ctrl-C.
 #
 # With RZSH_DEBUG_TTY_WINDOW=1 set, an external command first prints
 # "rzsh: tty window" and waits in a cooked read: Ctrl-C there is echoed and
@@ -71,7 +71,7 @@ s.connect(path)
 prompt = os.environ.get("FAKE_PROMPT", "rzsh> ").encode()
 replies = json.loads(os.environ.get("FAKE_REPLIES", "{}"))
 rubout = os.environ.get("FAKE_NO_RUBOUT") != "1"
-intr = os.environ.get("FAKE_NO_INTR") != "1"
+deaf = os.environ.get("FAKE_NO_INTR")
 window_kills = os.environ.get("FAKE_WINDOW_KILLS") == "1"
 window = False
 
@@ -106,7 +106,7 @@ while True:
             s.close()
             sys.exit(0)
         continue
-    if b == b"\x03" and intr:
+    if b == b"\x03" and (fg is None or fg != deaf):
         s.sendall(b"^C\r\n" + prompt)
         line, fg = b"", None
         continue
@@ -152,6 +152,9 @@ while True:
     if cmd == "/test/spin":
         fg = "spin"
         s.sendall(b"spin: running\r\n")
+        continue
+    if cmd == "strace -p 2":  # the shell's: nothing to print until Ctrl-C
+        fg = "strace"
         continue
     if cmd in ("/test/paste_check", "/test/paste_check overrun"):  # a 16 KiB queue, the rest an overrun
         s.sendall(b"paste_check: ready\r\n")
@@ -227,11 +230,16 @@ REPLIES = {
     "deckard -C /tmp/home-repo status --short": "?? seen\n",
     "echo after-cat": "after-cat\n",
     # A background sleep's job notice names its pid, the kernel keeps its argv
-    # (cmdline_session reads it back, NUL-separated), and strace prints its
-    # syscalls.
+    # (cmdline_session reads it back, NUL-separated), and strace follows a
+    # second background job to its exit.
     "sleep 60 &": "[1] 51\n",
     "cat /sys/proc/51/cmdline": "sleep\x0060\n",
-    "strace -p 51; echo strace=$?": "51 Read 4096\n51 Open ENOENT\nstrace=0\n",
+    "pid": "PID: 2\n",
+    "rzsh -c 'sleep 6; cd /tmp' &": "[2] 53\n",
+    "strace -p 53; echo strace=$?": (
+        "12.003118 cpu2>bsp WaitAny(0x7fff0010, 1) = 54 41.7us\n"
+        "12.003201 cpu2>bsp Chdir(0x7fff0010, 4) = 0 3.0us\n"
+        "12.003300 cpu2>bsp Exit(0) = ?\nstrace=0\n"),
     # The coreutils staged by the image, exercised by SESSION on a real
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would
@@ -573,20 +581,21 @@ def test_a_different_prompt_fails(tree):
 
 
 # Answers a later check reads: cmdline_session takes the pid for its
-# `cat /sys/proc/<pid>/cmdline` and `strace -p <pid>` from `sleep 60 &`'s job
-# notice, so they are checked only when the notice is right.
-FEEDS = ("sleep 60 &",)
+# `cat /sys/proc/<pid>/cmdline` from `sleep 60 &`'s job notice, and
+# strace_session its `strace -p <pid>` from the traced job's and `pid`, so
+# they are checked only when the answer is right.
+FEEDS = ("sleep 60 &", "rzsh -c 'sleep 6; cd /tmp' &", "pid")
 
 
 @pytest.mark.integration
 def test_a_wrong_answer_fails(tree):
-    """Every scripted command's answer is checked.  Two sessions, not one per
-    command: one gets every answer wrong but FEEDS, the other only FEEDS
-    wrong, and each command must be named FAIL in the session that got its
-    answer wrong.  It was a 42-row matrix, 42 boots and ~240 s; this is two
-    boots and one collected test (test_tools_budget.py's cap)."""
+    """Every scripted command's answer is checked.  Four sessions, not one per
+    command: one gets every answer wrong but FEEDS, and one each a single
+    FEEDS answer wrong, and each command must be named FAIL in the session
+    that got its answer wrong.  It was a 42-row matrix, 42 boots and ~240 s;
+    this is four boots and one collected test (test_tools_budget.py's cap)."""
     sessions = {}
-    for wrong in ([c for c in REPLIES if c not in FEEDS], list(FEEDS)):
+    for wrong in ([c for c in REPLIES if c not in FEEDS], *([c] for c in FEEDS)):
         r = _run(tree, replies=dict(REPLIES, **{c: "nope\n" for c in wrong}))
         assert r.returncode == 1, r.stdout + r.stderr
         sessions.update(dict.fromkeys(wrong, r.stdout))
@@ -691,10 +700,13 @@ def test_no_rubout_fails(tree):
 @pytest.mark.integration
 def test_ctrl_c_ignored_fails(tree):
     """Ctrl-C that never reaches the foreground program: no prompt comes back."""
-    r = _run(tree, env_extra={"FAKE_NO_INTR": "1"})
+    r = _run(tree, env_extra={"FAKE_NO_INTR": "cat"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "PASS: cooked read(0)" in r.stdout
     assert "FAIL: Ctrl-C kills cat blocked in read(0)" in r.stdout
+    r = _run(tree, env_extra={"FAKE_NO_INTR": "strace"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: `strace -p 2`: attaches, and Ctrl-C ends it" in r.stdout
 
 
 @pytest.mark.integration

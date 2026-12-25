@@ -114,8 +114,11 @@ AREAS = {
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
     "vf": ["sys_vf_grant_handler"],
-    # TraceRead (0xB13): one process's syscall events, behind TRACE on its job.
-    "trace": ["sys_trace_read_handler"],
+    # TraceRead, TraceAttach and TraceDetach (0xB13, 0xB15, 0xB16): one
+    # process's syscall events, behind TRACE on its job. trace_process_exited
+    # is process.ritz's, for a traced or tracing process's exit.
+    "trace": ["sys_trace_read_handler", "sys_trace_attach_handler", "sys_trace_detach_handler",
+              "trace_process_exited"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -369,8 +372,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
-    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder).
-    assert len(regs) == 136, regs
+    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 138 with
+    # TraceAttach and TraceDetach (0xB15, 0xB16).
+    assert len(regs) == 138, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

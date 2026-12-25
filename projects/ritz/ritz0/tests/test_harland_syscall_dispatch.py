@@ -100,7 +100,7 @@ DISPATCHED = {
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "PcmOpen", "PcmWrite", "PcmStatus", "PcmClose", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
     "BlockKeyInstall", "BlockKeyWipe", "BlockHeaderRead", "ProfStart", "ProfStop", "ProfDrain",
-    "Reboot", "BootProgress", "TraceRead", "PanicTest", "JobCreate", "JobKill", "JobList", "ProcessAncestry", "HomeKeyLoad",
+    "Reboot", "BootProgress", "TraceRead", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "ProcessAncestry", "HomeKeyLoad",
     "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",
     "VcpuRun", "VcpuRegs", "VcpuInject", "VmTimer", "VcpuStart", "VcpuWait", "VmIpi", "VmIdle",
 }
@@ -185,7 +185,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 137, len(abi)
+    assert len(abi) == 139, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8

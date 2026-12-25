@@ -1,17 +1,19 @@
-# trace_abi.report: the text `strace -p` prints.
-#
-# One line per event, in the order the ring gave them, then a loss line
-# when the read reported drops. The line names that pid only: the caller
-# passes one pid's events. docs/TRACING.md, "Syscall trace".
+# trace_abi.report: a trace's events as the lines strace prints
+# (docs/TRACING.md, "Syscall trace").
 
 import ritzlib.errno { Errno, errno_from_raw }
-import ritzlib.harland.syscall_table { syscall_row }
+import ritzlib.harland.syscall_table { ArgKind, SYSCALL_ARGS, syscall_row }
 import ritzlib.harland.trace_event { SyscallEvent }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_from_hex, string_new }
+import ritzlib.string { String, string_from_hex, string_from_i64, string_new }
+import ritzlib.strview { StrView }
 
 # The largest errno: a result below its negative is not a failure's code.
 const ERRNO_MAX: i64 = 4095
+
+const US_PER_S: u64 = 1000000
+const TENTHS_PER_S: u64 = 10000000      # tenths of a microsecond in a second
+const TENTHS: u64 = 10
 
 # Syscall `nr`'s name, or `0x<hex>` for a number that is no Syscall. The
 # caller owns the string.
@@ -30,20 +32,73 @@ fn named_errno(result: i64) -> Option<Errno>
         _ => false
     if unnamed then None else Some(err)
 
-# `<pid> <syscall> <result>` for each of `events`, and `<pid> lost <dropped>`
-# when `dropped` is not zero. A failure's result is its errno's name. The
-# caller owns the string.
-pub fn strace_report(pid: u64, events: [SyscallEvent], dropped: u64) -> String
-    var text = string_new()
-    let shown: i64 = pid as i64
-    for ev in events
-        let call: String = syscall_label(ev.nr)
-        format_into(@&text, "{shown} {call.as_view()} ")
-        match named_errno(ev.result)
-            Some(err) => text.push_str(err.name())
-            None => format_into(@&text, "{ev.result}")
-        text.push_str("\n")
+# `cycles` of a `hz` TSC in units of which `per_second` make a second. The
+# whole seconds go first: cycles times a million overflows within hours.
+fn cycles_in(cycles: u64, hz: u64, per_second: u64) -> u64
+    if hz == 0
+        return 0
+    cycles / hz * per_second + cycles % hz * per_second / hz
+
+# `<seconds>.<microseconds>` of the TSC since it started.
+fn push_time(text: @&String, tsc: u64, hz: u64)
+    let us: u64 = cycles_in(tsc, hz, US_PER_S)
+    let seconds: u64 = us / US_PER_S
+    # A leading 1 keeps the fraction's own leading zeros.
+    let padded: String = string_from_i64((US_PER_S + us % US_PER_S) as i64)
+    format_into(text, "{seconds}.{padded.as_view().skip(1)}")
+
+# One argument as its kind reads: numbers in decimal, addresses and bits in
+# hex. Never what a pointer names, which the kernel does not record.
+fn push_arg(text: @&String, kind: ArgKind, value: u64)
+    match kind
+        Int | Length => format_into(text, "{value as i64}")
+        Fd => format_into(text, "{value as i32}")
+        Pointer | Path | Flags | Empty =>
+            let hex: String = string_from_hex(value)
+            text.push_str(hex.as_view())
+
+# The arguments the call reads, or every register for a call with no row.
+fn push_args(text: @&String, ev: @SyscallEvent)
+    let kinds: [SYSCALL_ARGS]ArgKind = match syscall_row(ev.nr as u64)
+        Some(row) => row.args
+        None => [ArgKind.Pointer; SYSCALL_ARGS]
+    for i in 0..SYSCALL_ARGS
+        if kinds[i] == ArgKind.Empty
+            return
+        if i > 0
+            text.push_str(", ")
+        push_arg(text, kinds[i], ev.args[i])
+
+# ` = <result> <duration>us`, a failure by its errno's name, or ` = ?` for a
+# call that never returns.
+fn push_outcome(text: @&String, ev: @SyscallEvent, hz: u64)
+    if not ev.returned()
+        text.push_str(" = ?")
+        return
+    match named_errno(ev.result)
+        Some(err) => format_into(text, " = {err.name()}")
+        None => format_into(text, " = {ev.result}")
+    let tenths: u64 = cycles_in(ev.cycles(), hz, TENTHS_PER_S)
+    format_into(text, " {tenths / TENTHS}.{tenths % TENTHS}us")
+
+# `<time> cpu<n>[>bsp] <syscall>(<args>) = <result> <duration>us`
+fn push_event(text: @&String, ev: @SyscallEvent, hz: u64)
+    push_time(text, ev.tsc_in, hz)
+    let on: StrView = if ev.is_forwarded() then ">bsp" else ""
+    let call: String = syscall_label(ev.nr as u64)
+    format_into(text, " cpu{ev.cpu}{on} {call.as_view()}(")
+    push_args(text, ev)
+    text.push_str(")")
+    push_outcome(text, ev, hz)
+    text.push_str("\n")
+
+# What strace prints for one read: `lost <dropped>` when that many older
+# events were overwritten, then a line for each of `events`, timed by a TSC
+# of `hz`. The caller owns the string.
+pub fn strace_report(events: [SyscallEvent], dropped: u64, hz: u64) -> String
+    var text: String = string_new()
     if dropped != 0
-        let lost: i64 = dropped as i64
-        format_into(@&text, "{shown} lost {lost}\n")
+        format_into(@&text, "lost {dropped}\n")
+    for i in 0..events.len
+        push_event(@&text, @events[i], hz)
     text
