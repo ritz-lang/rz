@@ -25,6 +25,7 @@
 import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, seed_of_type }
 import ritzlib.driver { device_assign, device_freeze }
 import ritzlib.errno { Errno }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.fs { read_file, write_file }
 import ritzlib.os.pid { process_id }
 import ritzlib.shm { Shm, SHM_PAGE_SIZE, shm_notify, shm_wait }
@@ -35,6 +36,7 @@ import ritzlib.time { sleep_ms }
 import driver_abi.boot { HandedExchange, HandedExchanges, handed_exchanges_at }
 import driver_abi.wait { APP_EXCHANGE_SIZE, EVENT_ATTACH, EVENT_DATA, WaitSource, WaitEvent, WaitRequest }
 import libnet.session { Session, SessionError, ParkNotice }
+import system.probe { TakeError, assign_retrying, await_path }
 
 const SERVING_PATH: StrView = "/tmp/exchange_handover.serving"
 const CLIENT_PATH: StrView = "/tmp/exchange_handover.client"
@@ -49,12 +51,6 @@ const TAKE_MARK: StrView = "written by take"
 const SERVE_MARK_OFF: i64 = 0
 const TAKE_MARK_OFF: i64 = 64
 
-# serve's device_assign waits for the kernel's first netd to leave: ~5 s.
-const ASSIGN_RETRY_MS: i64 = 20
-const ASSIGN_TRIES: i64 = 250
-# The other roles' files: polled every FILE_POLL_MS for about 90 s.
-const FILE_POLL_MS: i64 = 100
-const FILE_POLLS: i64 = 900
 # One inbox wait, and how many before an ATTACH counts as missing.
 const INBOX_WAIT_MS: u64 = 1000
 const INBOX_WAITS: i64 = 60
@@ -140,23 +136,17 @@ fn put_file(path: StrView, text: StrView) -> Result<(), ExchangeError>
 
 # Wait for `path` to exist.
 fn await_file(path: StrView) -> Result<(), ExchangeError>
-    for _ in 0..FILE_POLLS
-        match read_file(path)
-            Ok(_) => return Ok(())
-            Err(_) => sleep_ms(FILE_POLL_MS)
-    Err(ExchangeError.Wait(path))
+    if await_path(path) then Ok(()) else Err(ExchangeError.Wait(path))
 
 # DeviceAssign until the NIC is this process's, while the previous owner
 # leaves.
-fn assign_retrying(device: @CapHandle) -> Result<(), ExchangeError>
-    for _ in 0..ASSIGN_TRIES
-        match device_assign(device)
-            Ok(_) => return Ok(())
-            Err(e) =>
-                match e
-                    Errno.Again => sleep_ms(ASSIGN_RETRY_MS)
-                    _ => return Err(ExchangeError.Assign(e))
-    Err(ExchangeError.AssignTimeout)
+fn take_nic(device: @CapHandle) -> Result<(), ExchangeError>
+    match assign_retrying(device, DeviceScope.Class(DeviceClass.Net))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                Refused(e) => Err(ExchangeError.Assign(e))
+                Timeout => Err(ExchangeError.AssignTimeout)
 
 # The `mark.len` bytes at `off` of a mapped exchange.
 fn mark_bytes(region: Span<u8>, off: i64, mark: StrView) -> Span<u8>
@@ -225,7 +215,7 @@ fn handed_record() -> Result<HandedExchanges, ExchangeError>
 
 fn serve() -> Result<(), ExchangeError>
     let device: CapHandle = seed(CAP_TYPE_DEVICE, "DEVICE")?
-    assign_retrying(@device)?
+    take_nic(@device)?
     let pid: i32 = process_id()
     print("[exchange_handover] serve: pid {pid} owns the NIC\n")
     let fresh: HandedExchanges = handed_record()?
@@ -239,7 +229,7 @@ fn serve() -> Result<(), ExchangeError>
     print("[exchange_handover] serve: pid {attach.grant} attached, marked\n")
     await_file(CLIENT_PATH)?
     sleep_ms(PARK_SETTLE_MS)
-    match device_freeze(@device)
+    match device_freeze(@device, DeviceScope.Class(DeviceClass.Net))
         Ok(_) => pass
         Err(e) => return Err(ExchangeError.Freeze(e))
     put_file(FROZEN_PATH, "frozen\n")?
@@ -305,7 +295,7 @@ fn full() -> Result<(), ExchangeError>
     let made: i64 = fill_table(@ns)
     let pid: i32 = process_id()
     print("[exchange_handover] full: pid {pid} filled its table with {made} handles\n")
-    match device_assign(@device)
+    match device_assign(@device, DeviceScope.Class(DeviceClass.Net))
         Ok(_) => return Err(ExchangeError.AssignNotRefused)
         Err(e) =>
             match e
@@ -332,7 +322,7 @@ fn take() -> Result<(), ExchangeError>
     let device: CapHandle = seed(CAP_TYPE_DEVICE, "DEVICE")?
     await_file(REFUSED_PATH)?
     let want: u32 = client_pid()?
-    match device_assign(@device)
+    match device_assign(@device, DeviceScope.Class(DeviceClass.Net))
         Ok(_) => pass
         Err(e) => return Err(ExchangeError.Assign(e))
     let pid: i32 = process_id()

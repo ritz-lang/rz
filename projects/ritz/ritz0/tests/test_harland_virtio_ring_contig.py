@@ -102,7 +102,7 @@ import virtio_abi.virtq { Virtqueue }
 import mm.pmm { pmm_owner_of }
 
 fn main() -> i32
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     let vq: *Virtqueue = (*dev).request_queue

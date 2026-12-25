@@ -109,8 +109,8 @@ AREAS = {
     # GpuSubmit (0x705) and GpuMap (0x706): one virtio-gpu command, and the
     # host-visible window.
     "gpu": ["sys_gpu_submit_handler", "sys_gpu_map_handler"],
-    # DeviceAssign (0x809): a DEVICE holder takes the NIC.
-    "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
+    # DeviceAssign (0x809): a DEVICE holder takes a NIC or a disk.
+    "device": ["sys_device_assign_handler", "sys_device_freeze_handler", "sys_device_narrow_handler"],
     # QueueGrant (0x80B): the NIC's owner lends a queue pair to a QUEUE holder.
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
@@ -377,8 +377,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # Fcntl (0x121, an open file's status flags); 138 with WriteNow (0x122,
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
-    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup).
-    assert len(regs) == 142, regs
+    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup); 143 with
+    # DeviceNarrow (0x80D, a DEVICE capability on fewer devices).
+    assert len(regs) == 143, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

@@ -26,8 +26,13 @@
 import ritzlib.option
 
 const DMA_RUN_PAGE: u64 = 4096
-pub const DMA_RUN_MAX: i32 = 64
-const DMA_HOLE_MAX: i32 = 32
+# A device's live runs and its holes, so no owner takes another's room. The
+# tables hold that many for each of the 16 devices the kernel hands out
+# (drivers/device_table.ritz DEVICE_MAX).
+const DMA_RUN_DEVICE_MAX: i32 = 64
+const DMA_HOLE_DEVICE_MAX: i32 = 32
+pub const DMA_RUN_MAX: i32 = 1024
+const DMA_HOLE_MAX: i32 = 512
 
 # A live run: what DrvDmaFree needs to take it out of the device's domain
 # and give its frames back.
@@ -58,29 +63,35 @@ struct DmaRunSlot
     in_use: bool
     _pad: [7]u8
 
-var dma_runs: [64]DmaRunSlot
-var dma_holes: [32]DmaHole
+var dma_runs: [DMA_RUN_MAX]DmaRunSlot
+var dma_holes: [DMA_HOLE_MAX]DmaHole
 
 # ============================================================================
 # Live runs
 # ============================================================================
 
-fn dma_run_free_slot() -> Option<i32>
-    var i: i32 = 0
-    while i < DMA_RUN_MAX
+# A free slot for a run of device `object_id`, None when it has its share.
+fn dma_run_free_slot(object_id: u64) -> Option<i32>
+    var free: Option<i32> = None
+    var held: i32 = 0
+    for i in 0..DMA_RUN_MAX
         if not dma_runs[i].in_use
-            return Some(i)
-        i = i + 1
-    None
+            if free.is_none()
+                free = Some(i)
+        else if dma_runs[i].run.object_id == object_id
+            held += 1
+    if held < DMA_RUN_DEVICE_MAX then free else None
 
-# Is there room to record one more run? DrvDmaAlloc asks before it
-# allocates anything, so a run is never made that can't be freed.
-pub fn dma_run_room() -> bool
-    dma_run_free_slot().is_some()
+# Is there room to record one more run of device `object_id`? DrvDmaAlloc
+# asks before it allocates anything, so a run is never made that can't be
+# freed.
+pub fn dma_run_room(object_id: u64) -> bool
+    dma_run_free_slot(object_id).is_some()
 
-# Record `run` as live: false (nothing recorded) when the table is full.
+# Record `run` as live: false (nothing recorded) when its device has
+# DMA_RUN_DEVICE_MAX already or the table is full.
 pub fn dma_run_add(run: DmaRun) -> bool
-    let slot: i32 = match dma_run_free_slot()
+    let slot: i32 = match dma_run_free_slot(run.object_id)
         Some(s) => s
         None => return false
     dma_runs[slot].run = run
@@ -189,15 +200,25 @@ pub fn dma_hole_put(pid: u32, object_id: u64, r: DmaRange)
             merged = DmaRange { vaddr: h.vaddr, iova: h.iova, pages: h.pages + merged.pages }
         else
             merged = DmaRange { vaddr: merged.vaddr, iova: merged.iova, pages: merged.pages + h.pages }
-    var i: i32 = 0
-    while i < DMA_HOLE_MAX
+    let i: i32 = match dma_hole_free_slot(object_id)
+        Some(slot) => slot
+        None => return
+    dma_holes[i].pid = pid
+    dma_holes[i].object_id = object_id
+    dma_holes[i].range = merged
+    dma_holes[i].in_use = true
+
+# A free slot for a hole of device `object_id`, None when it has its share.
+fn dma_hole_free_slot(object_id: u64) -> Option<i32>
+    var free: Option<i32> = None
+    var held: i32 = 0
+    for i in 0..DMA_HOLE_MAX
         if not dma_holes[i].in_use
-            dma_holes[i].pid = pid
-            dma_holes[i].object_id = object_id
-            dma_holes[i].range = merged
-            dma_holes[i].in_use = true
-            return
-        i = i + 1
+            if free.is_none()
+                free = Some(i)
+        else if dma_holes[i].object_id == object_id
+            held += 1
+    if held < DMA_HOLE_DEVICE_MAX then free else None
 
 # Take `pages` pages for `pid` and device `object_id` from the front of the
 # first hole that has them, with an IOVA when `translated` (the device has

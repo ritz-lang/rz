@@ -1,0 +1,87 @@
+# drivers/virtio/blk_service.ritz - the probe of a disk left for a service
+#
+# On a boot that translates DMA, the disk `service-disk=` names
+# (drivers/service_disk.ritz) goes to the service that asks for it with
+# DeviceAssign. As with the ring NIC (drivers/virtio/net.ritz
+# virtio_net_ring1_probe) the kernel keeps PCI, bus mastering, the MSI-X
+# table and the private domain: this probe isolates the disk, then lets it
+# master the bus, routes its MSI-X entries and records its register windows.
+# It sets up no queue and never sets DRIVER_OK; the owner does, after its own
+# reset.
+
+import klog { klog }
+import serial { StrView }
+import driver_abi.boot { BLOCK_KIND_VIRTIO }
+import drivers.iommu.ir { dma_translation_on }
+import drivers.msix { MsixInfo }
+import drivers.nic {
+    DeviceGrant, DeviceIrq, DeviceReset, device_msix_bsp, device_private_domain,
+    device_ring1_allowed, klog_sid,
+}
+import drivers.pci { PciDevice, pci_dev_sid, pci_disable_bus_master, pci_dma_requesters }
+import drivers.service_disk { service_disk }
+import drivers.virtio.common {
+    VIO_TRANSPORT_MMIO, VirtioDevice, vio_device_features, vio_init_device_isolated,
+    vio_note_msix_on, vio_status_reset, vio_status_va,
+}
+import ritzlib.option { Option }
+import virtio_abi.features { VIRTIO_F_ACCESS_PLATFORM }
+
+# The MSI-X entries the owner may use, all on one vector: configuration
+# changes and the request queue.
+const BLK_MSIX_ENTRIES: u16 = 2
+
+var service_disk_msix: MsixInfo
+
+# The disk is there and nobody gets it: its DMA stays off.
+fn refused(dev: *PciDevice, why: StrView) -> Option<DeviceGrant>
+    pci_disable_bus_master(dev)
+    klog("[device] block ")
+    klog_sid(pci_dev_sid(dev))
+    klog(": ")
+    klog(why)
+    klog("; no service can take it on this boot\n")
+    None
+
+# The grant of the disk left for a service. None when the boot line leaves
+# none, or, logged, when this machine can't isolate it.
+pub fn service_disk_probe() -> Option<DeviceGrant>
+    let dev: *PciDevice = service_disk()?
+    if not dma_translation_on()
+        return refused(dev, "DMA is not translated")
+    let vdev: *VirtioDevice = vio_init_device_isolated(dev)
+    if vdev == null
+        return refused(dev, "no usable virtio transport")
+    if vdev.transport != VIO_TRANSPORT_MMIO
+        return refused(dev, "a legacy-only virtio disk")
+    # Without it the device's DMA goes past the IOMMU, whatever its domain.
+    if (vio_device_features(vdev) & VIRTIO_F_ACCESS_PLATFORM) == 0
+        return refused(dev, "its DMA does not go through the IOMMU")
+    if vio_status_reset(vio_status_va(vdev)) != 0
+        return refused(dev, "it did not reset")
+    let dom: u32 = match device_private_domain(dev)
+        Some(d) => d
+        None => return refused(dev, "it is not isolated")
+    if not device_ring1_allowed(dev, dom)
+        return refused(dev, "translation, remapping or blocked compatibility format is off")
+    let causes: StrView = "config and requests"
+    let routed: Option<u8> = device_msix_bsp(
+        dev, @service_disk_msix, "virtio-blk", causes, BLK_MSIX_ENTRIES)
+    let vector: u8 = match routed
+        Some(v) => v
+        None => return refused(dev, "MSI-X is not on at the BSP")
+    vio_note_msix_on(vdev)
+    Some(DeviceGrant {
+        kind: BLOCK_KIND_VIRTIO,
+        pci_device: dev.device_id,
+        vector: vector,
+        requesters: pci_dma_requesters(dev),
+        dom: dom,
+        reset: DeviceReset.Virtio(vio_status_va(vdev)),
+        irq: DeviceIrq.Msix(service_disk_msix.table_virt, BLK_MSIX_ENTRIES as u32),
+        msix: @service_disk_msix,
+        window_count: vdev.window_count,
+        window_ids: vdev.window_ids,
+        window_types: vdev.window_types,
+        vf_count: 0,
+    })

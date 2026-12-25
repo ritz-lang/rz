@@ -1,78 +1,289 @@
 # DeviceAssign (0x809): the caller takes a device as its owner
 # (docs/SUPERVISOR.md section 4.3). DeviceFreeze (0x80A): the owner stops
 # touching it, so the next DeviceAssign takes it whole, without a reset
-# (docs/NETD_LIVE_SWAP.md section 3).
+# (docs/NETD_LIVE_SWAP.md section 3). DeviceNarrow (0x80D): a DEVICE
+# capability on fewer devices, from one the caller holds.
 #
-# The argument of each is a packed CAP_TYPE_DEVICE handle with
-# CAP_RIGHT_ASSIGN. init holds the one DEVICE capability and passes it to
-# svcd, which seeds it into the service that drives the device; that
-# service calls DeviceAssign before it maps anything. The kernel keeps
-# every check of the device's safety (net/ring1.ritz net_device_assign): a
-# new owner gets it only once the previous one is gone and its quiesce
-# confirmed the reset, and a frozen owner's successor only when every DMA
-# run moves, and with them the server end of every app exchange the owner
-# serves.
+# Each takes a packed CAP_TYPE_DEVICE handle and a packed DeviceScope
+# (ritzlib.harland.device). init's capability covers every device; it passes
+# it to svcd, which narrows it to what a manifest names and seeds that into
+# the service that drives the device. The service calls DeviceAssign before
+# it maps anything. The devices' table (drivers/device_table.ritz) picks the
+# device and says what to do about its owner: a new owner gets it only once
+# the previous one is gone and its quiesce confirmed the reset, and a frozen
+# owner's successor only when every DMA run moves. What the owner is given
+# besides the device is its class's: net/ring1.ritz for the NIC, whose app
+# exchanges move with it, and nothing more for a disk.
 
-import cap.table { CapTable, cap_table_get, cap_table_lookup }
-import cap.types { CapEntry, CapHandle, CAP_TYPE_DEVICE, CAP_RIGHT_ASSIGN, cap_handle_init }
-import net.ring1 { AssignError, AssignMode, net_device_assign, net_device_freeze }
+import klog { KlogLine, klog, klog_soon }
+import serial { StrView }
+import cap.device { cap_device_narrow, cap_device_scope }
+import cap.types { CapHandle, CAP_RIGHT_ASSIGN, CAP_RIGHT_READ, cap_handle_pack, cap_handle_unpack }
+import driver_abi.boot { DriverBoot }
+import drivers.device_grant { DeviceGrant }
+import drivers.device_table { AssignMode, PickError }
+import drivers.iommu.ir { dma_requester_isolated }
+import drivers.virtio.blk_service { service_disk_probe }
+import net.ring1 { net_device_hand_over, net_device_take, net_ring1_boot }
 import proc.table { proc_current_pid }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import syscall.errno { Errno }
+import syscall.runtime.device_grants {
+    AssignError, BootPage, device_boot, device_boot_page, device_boot_write, device_handles,
+    device_line, device_move, device_moved_log,
+}
+import syscall.runtime.driver { devices, drv_device_record, drv_device_unmask }
+import syscall.runtime.process { process_mark_exit }
 
-const HANDLE_WORD_MASK: u64 = 0xFFFFFFFF
+# The MSI-X entry a disk's request queue raises; entry 0 is its
+# configuration changes.
+const BLK_MSIX_REQUESTS: u16 = 1
 
-# device_assign(handle, mode) -> 0, or -errno: Inval for a mode that is no
-# AssignMode; Perm without the handle or its
-# ASSIGN right; NoDev with no assignable device; Again while the previous
-# owner leaves; Io for a device that may not be handed on; NoMem when its
-# grants were not made; NoSpc when a frozen owner's exchanges have no room
-# in the caller's table (nothing moved). Mode FrozenOnly: Again unless the
-# owner is frozen, and no owner is told to exit.
+# At boot, before any service runs: record the devices a service may take,
+# the disk left for one and then the ring NIC, and run the rest of the boot,
+# `tail` (net_ring1_boot, which starts the NIC's first owner). Never
+# returns.
+pub fn devices_boot(tail: fn(), nic_msi: bool)
+    service_disk_record()
+    net_ring1_boot(tail, nic_msi)
+
+# Record the disk left for a service, if there is one this machine can
+# isolate.
+fn service_disk_record()
+    let g: DeviceGrant = match service_disk_probe()
+        Some(found) => found
+        None => return
+    match drv_device_record(Some(DeviceClass.Block), g)
+        Some(obj) =>
+            match devices.find(obj)
+                Some(i) => log_line(i, ": ready for a service")
+                None => pass
+        None =>
+            klog("[device] the disk left for a service has no record; nobody can take it\n")
+
+fn log_line(i: i32, what: StrView)
+    var line: KlogLine = device_line(i)
+    line.text(what)
+    line.text("\n")
+    klog(line.view())
+
+# ============================================================================
+# The syscalls
+# ============================================================================
+
+# device_assign(handle, scope, mode) -> the VA of the DriverBoot page, or
+# -errno: Inval for a scope or mode that is none, or a scope with several
+# devices the handle covers; Perm without the handle or its ASSIGN right, or
+# when it covers no device in the scope; NoDev with no device there; Again
+# while the previous owner leaves; Io for a device that may not be handed
+# on; NoMem when its grants were not made; NoSpc when a frozen owner's
+# exchanges have no room in the caller's table (nothing moved). Mode
+# FrozenOnly: Again unless the owner is frozen, and no owner is told to
+# exit.
 pub fn sys_device_assign_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let pid: u64 = proc_current_pid()
-    if not holds_assign(pid, rdi)
-        return Errno.Perm as i64
-    let mode: AssignMode = match AssignMode.from(rsi)
+    let device: CapHandle = cap_handle_unpack(rdi)
+    let held: DeviceScope = match cap_device_scope(pid as u32, device, CAP_RIGHT_ASSIGN)
+        Some(s) => s
+        None => return Errno.Perm as i64
+    let asked: DeviceScope = match DeviceScope.unpack(rsi)
+        Some(s) => s
+        None => return Errno.Inval as i64
+    let mode: AssignMode = match AssignMode.from(rdx)
         Some(m) => m
         None => return Errno.Inval as i64
-    match net_device_assign(pid, mode)
-        Ok(_) => 0
+    match device_assign(pid, held, asked, mode)
+        Ok(va) => va as i64
         Err(e) => assign_errno(e) as i64
 
-# device_freeze(handle) -> 0, or -errno: Perm without the handle or its
-# ASSIGN right, or for a caller that is not the owner; NoDev with no
-# assignable device.
+# device_freeze(handle, scope) -> 0, or -errno: Perm without the handle or
+# its ASSIGN right, when it covers no device in the scope, or for a caller
+# that is not the owner; Inval and NoDev as for device_assign.
 pub fn sys_device_freeze_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let pid: u64 = proc_current_pid()
-    if not holds_assign(pid, rdi)
+    let device: CapHandle = cap_handle_unpack(rdi)
+    let held: DeviceScope = match cap_device_scope(pid as u32, device, CAP_RIGHT_ASSIGN)
+        Some(s) => s
+        None => return Errno.Perm as i64
+    let asked: DeviceScope = match DeviceScope.unpack(rsi)
+        Some(s) => s
+        None => return Errno.Inval as i64
+    let i: i32 = match devices.pick(held, asked)
+        Ok(found) => found
+        Err(e) => return assign_errno(pick_error(e)) as i64
+    if not devices.freeze(i, pid)
         return Errno.Perm as i64
-    match net_device_freeze(pid)
-        Ok(_) => 0
-        Err(e) =>
-            match e
-                NoDevice => Errno.NoDev as i64
-                NotOwner => Errno.Perm as i64
+    # A live swap's blackout starts here: logged without waiting on COM1.
+    var line: KlogLine = device_line(i)
+    line.text(": owner pid ")
+    line.dec(pid as i64)
+    line.text(" frozen\n")
+    klog_soon(line.view())
+    0
 
-# `pid` holds the DEVICE handle `packed` names, with ASSIGN.
-fn holds_assign(pid: u64, packed: u64) -> bool
-    if pid > HANDLE_WORD_MASK
-        return false
-    let table: *CapTable = cap_table_get(pid as u32)
-    if table == null
-        return false
-    let index: u32 = (packed & HANDLE_WORD_MASK) as u32
-    let handle: CapHandle = cap_handle_init(index, (packed >> 32) as u32)
-    let entry: *CapEntry = cap_table_lookup(table, handle)
-    if entry == null
-        return false
-    entry.cap_type == CAP_TYPE_DEVICE and (entry.rights & CAP_RIGHT_ASSIGN) == CAP_RIGHT_ASSIGN
+# device_narrow(handle, scope, rights) -> a packed handle on the devices of
+# `scope`, with `rights` as far as `handle` holds them, or -errno: BadF when
+# `handle` is no DEVICE capability; Inval for a scope that is none; Perm
+# without DERIVE on it or for a device it does not cover; NoMem when the
+# caller's table is full.
+pub fn sys_device_narrow_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let want: DeviceScope = match DeviceScope.unpack(rsi)
+        Some(s) => s
+        None => return Errno.Inval as i64
+    let class: Option<DeviceClass> = match want
+        Function(sid) => devices.class_at(sid)
+        All | Class => None
+    let pid: u32 = proc_current_pid() as u32
+    match cap_device_narrow(pid, cap_handle_unpack(rdi), want, class, rdx as u32)
+        Ok(h) => cap_handle_pack(h) as i64
+        Err(e) => e.errno() as i64
+
+fn pick_error(e: PickError) -> AssignError
+    match e
+        NoDevice => AssignError.NoDevice
+        NotCovered => AssignError.NotCovered
+        Several => AssignError.Several
 
 fn assign_errno(e: AssignError) -> Errno
     match e
         NoDevice => Errno.NoDev
+        NotCovered => Errno.Perm
+        Several => Errno.Inval
         Leaving => Errno.Again
         Unfit => Errno.Io
         Grants => Errno.NoMem
         Page => Errno.NoMem
         Exchanges => Errno.NoSpc
         Mounts => Errno.NoSpc
+
+# ============================================================================
+# Taking a device
+# ============================================================================
+
+# Process `pid` takes the one device in `asked` that `held` covers, before
+# it has mapped any shared object. Where its DriverBoot page is.
+#
+#   - A frozen owner (DeviceFreeze) hands the device over whole: its DMA
+#     runs move to the caller at the same addresses, the domain and the
+#     device untouched, no reset. If they can't all move, the owner is told
+#     to exit, as below.
+#   - Any other owner is told to exit (Leaving: call again), and once it is
+#     gone the device goes over only if every quiesce confirmed its reset
+#     and quarantined nothing.
+#
+# A FrozenOnly caller (a live swap's successor) takes the device only from a
+# frozen owner: anything else is Leaving, with no owner told to exit.
+fn device_assign(
+    pid: u64, held: DeviceScope, asked: DeviceScope, mode: AssignMode,
+) -> Result<u64, AssignError>
+    let i: i32 = match devices.pick(held, asked)
+        Ok(found) => found
+        Err(e) => return Err(pick_error(e))
+    match devices.plan(i, pid, mode)
+        Held => boot_va(i)
+        Wait => Err(AssignError.Leaving)
+        Unfit => Err(AssignError.Unfit)
+        Evict(owner) =>
+            evict(i, owner, pid)
+            Err(AssignError.Leaving)
+        HandOver(owner) => hand_over(i, owner, pid)
+        Fresh => take_fresh(i, pid)
+
+# Where row `i`'s owner finds its record. Grants for one whose grants were
+# not all made: it owns the device until it exits.
+fn boot_va(i: i32) -> Result<u64, AssignError>
+    let va: u64 = devices.rows[i].boot_va
+    if va == 0 then Err(AssignError.Grants) else Ok(va)
+
+# Every source ID the device's DMA carries is in its private domain still.
+fn is_isolated(g: @DeviceGrant) -> bool
+    for k in 0..g.requesters.count
+        if not dma_requester_isolated(g.requesters.sids[k])
+            return false
+    g.requesters.named and g.requesters.count > 0
+
+# Give row `i`, which nobody owns and whose reset was read back, to `pid`.
+# Logs "[device] D -> pid P: a new owner, its reset checked".
+fn take_fresh(i: i32, pid: u64) -> Result<u64, AssignError>
+    if not is_isolated(@devices.rows[i].hw)
+        return Err(AssignError.Unfit)
+    drv_device_unmask(devices.rows[i].object_id)
+    if devices.is_class(i, DeviceClass.Net)
+        net_device_take(i, pid)?
+    else
+        disk_take(i, pid)?
+    var line: KlogLine = device_line(i)
+    line.text(" -> pid ")
+    line.dec(pid as i64)
+    line.text(": a new owner, its reset checked\n")
+    klog(line.view())
+    boot_va(i)
+
+# Take row `i` whole from its frozen `owner`, or, when its DMA runs can't
+# all move, tell the owner to exit.
+fn hand_over(i: i32, owner: u64, pid: u64) -> Result<u64, AssignError>
+    let moved: bool = match devices.is_class(i, DeviceClass.Net)
+        true => net_device_hand_over(i, owner, pid)?
+        false => disk_hand_over(i, owner, pid)?
+    if moved
+        return boot_va(i)
+    evict(i, owner, pid)
+    Err(AssignError.Leaving)
+
+# Tell `owner` to exit so `taker` can have row `i`. Logs "[device] D: owner
+# pid P told to exit for pid Q" the first time.
+fn evict(i: i32, owner: u64, taker: u64)
+    if not devices.tell_to_exit(i, owner)
+        return
+    var line: KlogLine = device_line(i)
+    line.text(": owner pid ")
+    line.dec(owner as i64)
+    line.text(" told to exit for pid ")
+    line.dec(taker as i64)
+    line.text("\n")
+    klog(line.view())
+    # One already on its way out is not an error: the next call sees it gone.
+    let _ = process_mark_exit(owner)
+
+# ============================================================================
+# A disk's owner
+# ============================================================================
+
+# Give `pid` the disk in row `i`: a boot page it can only read, the IRQ and
+# the register windows.
+fn disk_take(i: i32, pid: u64) -> Result<(), AssignError>
+    # The owner from here on, grants or not: its exit is what frees the
+    # device, whatever it was given.
+    devices.own(i, pid)
+    match disk_grants(i, pid)
+        Ok(_) => Ok(())
+        Err(why) =>
+            var line: KlogLine = device_line(i)
+            line.text(" -> pid ")
+            line.dec(pid as i64)
+            line.text(": ")
+            line.text(why)
+            line.text("\n")
+            klog(line.view())
+            Err(AssignError.Grants)
+
+fn disk_grants(i: i32, pid: u64) -> Result<(), StrView>
+    let g: @DeviceGrant = @devices.rows[i].hw
+    let page: BootPage = device_boot_page(pid, CAP_RIGHT_READ)?
+    var boot: DriverBoot = device_boot(g, @page)
+    device_handles(pid, devices.rows[i].object_id, g, @&boot)?
+    boot.msix_rx = BLK_MSIX_REQUESTS
+    device_boot_write(i, @page, @boot)
+    Ok(())
+
+# Move the disk in row `i` whole to `pid`. False, with nothing moved, when
+# a DMA run would not.
+fn disk_hand_over(i: i32, owner: u64, pid: u64) -> Result<bool, AssignError>
+    match device_move(i, owner, pid)
+        Some(runs) =>
+            disk_take(i, pid)?
+            device_moved_log(i, owner, pid, runs)
+            Ok(true)
+        None => Ok(false)

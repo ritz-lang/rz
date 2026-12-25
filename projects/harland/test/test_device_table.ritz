@@ -1,0 +1,227 @@
+# The assignable devices' table (drivers/device_table.ritz): which device a
+# DEVICE capability and a call pick, and what DeviceAssign does about its
+# owner. The hardware half is the table's parameter; here it is a number.
+
+import drivers.device_table { AssignMode, DeviceTable, PickError, TakePlan, DEVICE_MAX }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+const NIC_SID: u32 = 0x18
+const DISK_SID: u32 = 0x28
+const DISK2_SID: u32 = 0x30
+const VF_SID: u32 = 0x100
+const NIC_OBJ: u64 = 1018
+const DISK_OBJ: u64 = 1028
+const DISK2_OBJ: u64 = 1030
+const VF_OBJ: u64 = 1100
+
+const NET: i32 = 0
+const DISK: i32 = 1
+
+const A: u64 = 7
+const B: u64 = 8
+
+# A table with no device, zeroed as the kernel's global is.
+var no_devices: DeviceTable<u64>
+
+# A NIC in row 0, two disks in rows 1 and 2, and a VF nobody can be assigned.
+[[test_helper]]
+fn machine() -> DeviceTable<u64>
+    var t: DeviceTable<u64> = no_devices
+    assert t.add(NIC_OBJ, NIC_SID, Some(DeviceClass.Net), 10), "the NIC"
+    assert t.add(DISK_OBJ, DISK_SID, Some(DeviceClass.Block), 20), "a disk"
+    assert t.add(DISK2_OBJ, DISK2_SID, Some(DeviceClass.Block), 30), "another"
+    let none: Option<DeviceClass> = None
+    assert t.add(VF_OBJ, VF_SID, none, 40), "a VF"
+    t
+
+fn block() -> DeviceScope
+    DeviceScope.Class(DeviceClass.Block)
+
+fn net() -> DeviceScope
+    DeviceScope.Class(DeviceClass.Net)
+
+# The row `held` and `asked` pick, or the refusal: -1 for no such device,
+# -2 for one not covered, -3 for several.
+fn picked(t: @DeviceTable<u64>, held: DeviceScope, asked: DeviceScope) -> i32
+    match t.pick(held, asked)
+        Ok(slot) => slot
+        Err(e) =>
+            match e
+                NoDevice => -1
+                NotCovered => -2
+                Several => -3
+
+[[test]]
+fn test_a_device_is_recorded_once() -> i32
+    var t: DeviceTable<u64> = machine()
+    assert not t.add(NIC_OBJ, 1, Some(DeviceClass.Net), 1), "its object is recorded already"
+    assert not t.add(0, 1, Some(DeviceClass.Net), 1), "object 0 is no device"
+    match t.find(DISK_OBJ)
+        Some(slot) =>
+            assert slot == DISK, "the row it went in"
+            assert t.rows[slot].hw == 20 and t.rows[slot].fit, "its hardware half, fit"
+        None =>
+            assert false, "recorded"
+    t.remove(DISK_OBJ)
+    assert t.find(DISK_OBJ).is_none(), "removed"
+    0
+
+[[test]]
+fn test_a_full_table_takes_no_device() -> i32
+    var t: DeviceTable<u64> = no_devices
+    for i in 0..DEVICE_MAX
+        assert t.add(i as u64 + 1, i as u32, Some(DeviceClass.Block), 0), "room"
+    assert not t.add(500, 500, Some(DeviceClass.Block), 0), "full"
+    0
+
+[[test]]
+fn test_a_call_picks_the_one_device_it_names() -> i32
+    let t: DeviceTable<u64> = machine()
+    let all: DeviceScope = DeviceScope.All
+    assert picked(@t, all, net()) == NET, "the NIC by class"
+    assert picked(@t, net(), all) == NET, "the one device the capability covers"
+    assert picked(@t, block(), DeviceScope.Function(DISK_SID)) == DISK, "a disk by address"
+    assert picked(@t, DeviceScope.Function(DISK_SID), block()) == DISK, "the covered disk"
+    assert picked(@t, block(), block()) == -3, "two disks: it must name one"
+    assert picked(@t, all, all) == -3, "so must this"
+    0
+
+[[test]]
+fn test_a_capability_reaches_only_its_own_devices() -> i32
+    let t: DeviceTable<u64> = machine()
+    assert picked(@t, net(), block()) == -2, "a NIC's service gets no disk"
+    assert picked(@t, net(), DeviceScope.Function(DISK_SID)) == -2, "not by address either"
+    assert picked(@t, DeviceScope.Function(DISK_SID), DeviceScope.Function(DISK2_SID)) == -2, "nor another"
+    assert picked(@t, DeviceScope.All, DeviceScope.Function(0x99)) == -1, "no device there"
+    assert picked(@t, DeviceScope.All, DeviceScope.Function(VF_SID)) == -1, "a VF is never assigned"
+    assert picked(@no_devices, DeviceScope.All, DeviceScope.All) == -1, "no device at all"
+    0
+
+[[test]]
+fn test_class_at_is_the_device_there() -> i32
+    let t: DeviceTable<u64> = machine()
+    match t.class_at(DISK_SID)
+        Some(c) =>
+            assert c == DeviceClass.Block, "a disk"
+        None =>
+            assert false, "a device"
+    assert t.class_at(VF_SID).is_none(), "a VF has none"
+    assert t.class_at(0x99).is_none(), "nothing there"
+    0
+
+# What plan() says, as a letter and the pid it names.
+fn planned(t: @DeviceTable<u64>, slot: i32, pid: u64, mode: AssignMode) -> (u8, u64)
+    match t.plan(slot, pid, mode)
+        Held => ('h', 0)
+        HandOver(from) => ('o', from)
+        Evict(from) => ('e', from)
+        Wait => ('w', 0)
+        Unfit => ('u', 0)
+        Fresh => ('f', 0)
+
+[[test_helper]]
+fn expect(t: @DeviceTable<u64>, pid: u64, mode: AssignMode, what: u8, from: u64)
+    let (got, who) = planned(t, DISK, pid, mode)
+    assert got == what, "the step"
+    assert who == from, "the owner it names"
+
+[[test]]
+fn test_an_ownerless_device_goes_to_the_first_caller() -> i32
+    var t: DeviceTable<u64> = machine()
+    expect(@t, A, AssignMode.Any, 'f', 0)
+    expect(@t, A, AssignMode.FrozenOnly, 'w', 0)
+    t.own(DISK, A)
+    t.rows[DISK].boot_va = 0x5000
+    expect(@t, A, AssignMode.Any, 'h', 0)
+    assert t.rows[DISK].boot_va == 0x5000, "kept for a second call"
+    # The other devices are untouched.
+    let (other, _) = planned(@t, NET, B, AssignMode.Any)
+    assert other == 'f', "the NIC still has no owner"
+    0
+
+[[test]]
+fn test_a_live_owner_is_told_to_exit_and_a_frozen_one_hands_over() -> i32
+    var t: DeviceTable<u64> = machine()
+    t.own(DISK, A)
+    expect(@t, B, AssignMode.Any, 'e', A)
+    expect(@t, B, AssignMode.FrozenOnly, 'w', 0)
+    assert not t.freeze(DISK, B), "only the owner freezes it"
+    assert not t.freeze(NET, A), "and only a device it owns"
+    assert t.freeze(DISK, A), "the owner freezes it"
+    expect(@t, B, AssignMode.Any, 'o', A)
+    expect(@t, B, AssignMode.FrozenOnly, 'o', A)
+    t.own(DISK, B)
+    expect(@t, A, AssignMode.Any, 'e', B)
+    0
+
+[[test]]
+fn test_an_owner_is_told_to_exit_once() -> i32
+    var t: DeviceTable<u64> = machine()
+    t.own(DISK, A)
+    assert t.tell_to_exit(DISK, A), "the first time"
+    assert not t.tell_to_exit(DISK, A), "not again"
+    t.own(DISK, B)
+    assert t.tell_to_exit(DISK, B), "the next owner is told too"
+    0
+
+# Every device the dead process owned, and no other's.
+[[test]]
+fn test_a_dead_owner_leaves_its_devices() -> i32
+    var t: DeviceTable<u64> = machine()
+    t.own(NET, A)
+    t.own(DISK, A)
+    t.own(2, B)
+    assert t.freeze(DISK, A), "frozen"
+    t.owner_exited(A)
+    expect(@t, B, AssignMode.Any, 'f', 0)
+    expect(@t, B, AssignMode.FrozenOnly, 'w', 0)
+    let (nic, _) = planned(@t, NET, B, AssignMode.Any)
+    assert nic == 'f', "both of A's"
+    let (kept, who) = planned(@t, 2, A, AssignMode.Any)
+    assert kept == 'e' and who == B, "B still owns its disk"
+    # Pid 0 is no process: an ownerless device stays ownerless.
+    t.owner_exited(0)
+    expect(@t, B, AssignMode.Any, 'f', 0)
+    0
+
+# One reset not confirmed keeps the device from every later owner.
+[[test]]
+fn test_an_unconfirmed_reset_is_sticky() -> i32
+    var t: DeviceTable<u64> = machine()
+    t.quiesced(DISK, true)
+    expect(@t, A, AssignMode.Any, 'f', 0)
+    t.quiesced(DISK, false)
+    expect(@t, A, AssignMode.Any, 'u', 0)
+    t.quiesced(DISK, true)
+    expect(@t, A, AssignMode.Any, 'u', 0)
+    let (other, _) = planned(@t, 2, A, AssignMode.Any)
+    assert other == 'f', "the other disk is still fit"
+    0
+
+# A quiesce resets the device, so a frozen owner has nothing left to hand over
+# whole, and an unfit device is never handed over.
+[[test]]
+fn test_a_quiesced_device_is_not_handed_over() -> i32
+    var t: DeviceTable<u64> = machine()
+    t.own(DISK, A)
+    assert t.freeze(DISK, A), "frozen"
+    t.quiesced(DISK, true)
+    expect(@t, B, AssignMode.Any, 'e', A)
+    t.quiesced(DISK, false)
+    assert t.freeze(DISK, A), "frozen again"
+    expect(@t, B, AssignMode.Any, 'e', A)
+    expect(@t, B, AssignMode.FrozenOnly, 'w', 0)
+    0
+
+# A row's class is asked of the row; a virtual function has none.
+[[test]]
+fn test_is_class_is_the_rows_own() -> i32
+    var t: DeviceTable<u64> = machine()
+    assert t.is_class(NET, DeviceClass.Net), "the NIC"
+    assert not t.is_class(NET, DeviceClass.Block), "is no disk"
+    assert t.is_class(DISK, DeviceClass.Block), "the disk"
+    t.rows[DISK].class = None
+    assert not t.is_class(DISK, DeviceClass.Block), "a device with no class"
+    0

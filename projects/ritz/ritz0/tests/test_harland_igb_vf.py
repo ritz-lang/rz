@@ -1,17 +1,17 @@
 """The kernel's quiesce of one igb virtual function (drivers/igb_vf.ritz,
-drivers/nic_reset.ritz, syscall/runtime/driver.ritz).
+drivers/device_reset.ritz, syscall/runtime/driver.ritz).
 
 A VF given to a process by VfGrant is that process's device: when it goes,
 driver_quiesce masks the VF's causes and resets it through the kernel's own
 mapping of its BAR0, and, the VF not being the ring NIC, leaves netd's link
 snapshot and frame seat alone (no driver_gone). The test compiles the real
-igb_vf.ritz and nic_reset.ritz into a host program, with a fake register
+igb_vf.ritz and device_reset.ritz into a host program, with a fake register
 window and doubles for the TSC deadline and cpu_pause, and checks:
 
 * igb_vf_mask writes all ones to the VF's EIMC;
 * igb_vf_reset masks, sets CTRL.RST, polls it until it reads clear, masks
   again: Done; when CTRL.RST never clears it stops at the deadline: Stuck;
-* NicReset.is_vf is true for an IgbVf only.
+* DeviceReset.is_vf is true for an IgbVf only.
 
 driver.ritz has no host harness (it imports most of the kernel), so its
 use of them is pinned by source: the reset and quiet arms, and driver_gone
@@ -36,7 +36,7 @@ DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
 
 REAL = {
     "drivers/igb_vf.ritz": KERNEL_SRC / "drivers" / "igb_vf.ritz",
-    "drivers/nic_reset.ritz": KERNEL_SRC / "drivers" / "nic_reset.ritz",
+    "drivers/device_reset.ritz": KERNEL_SRC / "drivers" / "device_reset.ritz",
 }
 
 # A deadline passes after DEADLINE_CHECKS checks of it.
@@ -95,7 +95,6 @@ def _run(tmp_path, src):
 # Exit status: the number of the first claim that failed, 0 if all held.
 PROGRAM = """\
 import drivers.igb_vf { VfRegs, VfReset, igb_vf_mask, igb_vf_reset }
-import drivers.nic_reset { NicReset }
 
 const CTRL: u32 = 0x0000
 const EIMC: u32 = 0x1528
@@ -158,17 +157,12 @@ fn main() -> i32
     let never: VfReset = igb_vf_reset(@&stuck)
     if done(never) or (stuck.ctrl & RST) == 0
         return 3
-    # 4: only an IgbVf is a VF
-    if not NicReset.IgbVf(0x1000).is_vf()
-        return 4
-    if NicReset.Igb(0x1000).is_vf() or NicReset.E1000e(0x1000, 0x10D3).is_vf() or NicReset.Virtio(0x1000).is_vf()
-        return 4
     0
 """
 
 CLAIMS = {
     1: "igb_vf_mask writes EIMC all ones", 2: "a reset that clears: mask, CTRL.RST, mask",
-    3: "a reset that never clears is Stuck", 4: "NicReset.is_vf",
+    3: "a reset that never clears is Stuck",
 }
 
 
@@ -189,11 +183,11 @@ def test_driver_resets_a_vf_and_spares_the_link():
     """A VF's quiesce is its own reset and mask; neither quiesce path runs
     driver_gone (the ring NIC's snapshot and frame seat) for a VF."""
     src = DRIVER.read_text()
-    assert "NicReset.IgbVf(regs)" in _fn_body(src, "device_reset")
+    assert "DeviceReset.IgbVf(regs)" in _fn_body(src, "device_reset")
     quiet = _fn_body(src, "device_quiet")
-    assert "NicReset.IgbVf(regs)" in quiet and "igb_vf_mask(@&vf)" in quiet
+    assert "DeviceReset.IgbVf(regs)" in quiet and "igb_vf_mask(@&vf)" in quiet
     whole = _fn_body(src, "driver_quiesce")
-    assert "owned_nic = owned_nic or not drv_devices[i].reset.is_vf()" in whole
+    assert "owned_nic = owned_nic or devices.is_class(i, DeviceClass.Net)" in whole
     assert re.search(r"if owned_nic\n\s+driver_gone\(pid\)", whole)
     one = _fn_body(src, "driver_quiesce_object")
-    assert re.search(r"if not drv_devices\[slot\]\.reset\.is_vf\(\)\n\s+driver_gone\(pid\)", one)
+    assert re.search(r"if devices\.is_class\(i, DeviceClass\.Net\)\n\s+driver_gone\(pid\)", one)

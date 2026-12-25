@@ -74,7 +74,7 @@ fn holds_sector(sector: u64) -> bool
 
 fn main() -> i32
     fake_msix_present(true)
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     let vec: u8 = virtio_blk_msix_vector(0)
@@ -134,7 +134,7 @@ var g_buf: [512]u8
 
 fn main() -> i32
     fake_cpu_set_if(true)
-    let dev: *VirtioBlkDevice = virtio_blk_init()
+    let dev: *VirtioBlkDevice = virtio_blk_init(None)
     if dev == 0 as *VirtioBlkDevice
         return 1
     if virtio_blk_msix_vector(0) != 0

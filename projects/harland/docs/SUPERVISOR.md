@@ -245,12 +245,23 @@ register only the prefixes its manifest lists (`kind = "sysfs"`,
 Device capabilities (IRQ, MMIO, BLOCK, a DMA window) are the kernel's to
 give: no manifest grants one. What a manifest can grant is the device as
 a whole: **a DEVICE capability with an ASSIGN right** (S-D5, superseded).
-init holds it (the tenth capability of its bootstrap table) and seeds it
-into svcd, which seeds it, narrowed to ASSIGN, into the service whose
-manifest lists `kind = "device"`, `rights = ["assign"]`. That service
-calls `DeviceAssign` (ritzlib.driver `device_assign`) before it maps
-anything, and the kernel gives it the device's IRQ, MMIO windows, link
-page and address page, as it gave them to the netd it spawned. The
+init holds it (the tenth capability of its bootstrap table), on every
+device, and seeds it into svcd, which seeds it, narrowed to ASSIGN and to
+the devices named, into the service whose manifest lists `kind = "device"`,
+`rights = ["assign"]`:
+
+| Key | Values | Default | The capability covers |
+|---|---|---|---|
+| `class` | `"net"`, `"block"` | `"net"` | every device of the class |
+| `address` | a PCI address, `"00:09.0"` or `"0000:00:09.0"` | none | that one device; not with `class` |
+
+That service calls `DeviceAssign` (ritzlib.driver `device_assign`) with the
+class or address it wants before it maps anything, and the kernel gives it
+the device's IRQ, its MMIO windows and a boot page that describes them; a
+NIC's owner also gets the link page and address page the kernel gave the
+netd it spawned. A device outside the capability is `Perm`. A disk can be
+had only when the boot line's `service-disk=` leaves it
+([STORAGE_SERVICE.md](STORAGE_SERVICE.md) section 9.1). The
 kernel keeps its safety checks; only the choice of process moved:
 
 - **A new owner.** A live owner is told to exit (`DeviceAssign` answers
@@ -260,7 +271,8 @@ kernel keeps its safety checks; only the choice of process moved:
 - **A frozen owner.** An owner that called `DeviceFreeze` hands the device
   over whole: its DMA runs are mapped in the caller at the same addresses,
   the domain and IOVAs untouched, and the device is not reset
-  ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3). If any run can't move,
+  ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3). The old owner's
+  mappings of its registers go. If any run can't move,
   the owner is told to exit and the new-owner path applies.
 
 The kernel never restarts netd: svcd does, from netd's manifest
@@ -272,7 +284,9 @@ uses it. `tools/test_netd_svcd_boot.sh` is the gate: svcd starts netd, a
 `tools/test_netd_crash_boot.sh` kills it under an rperf stream and an ssh
 session, then until svcd gives up;
 `tools/test_nic_handover_boot.sh` hands the NIC between two test
-processes and checks its RX ring indices survive.
+processes and checks its RX ring indices survive;
+`tools/test_blk_assign_boot.sh` does the same with a disk, and kills an
+owner in the middle of its reads.
 
 ## 5. Start, health and restart
 

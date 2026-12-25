@@ -42,6 +42,8 @@ PCI = KERNEL_SRC / "drivers" / "pci.ritz"
 IR = KERNEL_SRC / "drivers" / "iommu" / "ir.ritz"
 RING1 = KERNEL_SRC / "net" / "ring1.ritz"
 DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
+DEVICE_RT = KERNEL_SRC / "syscall" / "runtime" / "device.ritz"
+GRANTS = KERNEL_SRC / "syscall" / "runtime" / "device_grants.ritz"
 NETD = HARLAND / "system" / "src" / "netd.ritz"
 NICBOOT = HARLAND / "system" / "src" / "nicboot.ritz"
 BOOT_ABI = HARLAND / "driver_abi" / "src" / "boot.ritz"
@@ -78,24 +80,24 @@ def _check_one_nic_a_boot_virtio_net_first():
     assert "E1000E_DEVICE_82574L" in e1k and "E1000E_DEVICE_I218V" in e1k
     assert re.search(r"E1000E_DEVICE_82574L: u16 = 0x10D3\b", PCI.read_text())
     assert re.search(r"E1000E_DEVICE_I218V: u16 = 0x15A1\b", PCI.read_text())
-    assert "pci_find_ring_nic()" in _fn_body(_code(IR), "nic_requesters")
+    assert "pci_find_ring_nic()" in _fn_body(_code(IR), "held_requesters")
 
 
 def _check_the_probe_isolates_before_bus_master_and_routes_msix_at_the_bsp():
     probe = _fn_body(_code(E1000E), "e1000e_ring1_probe")
     assert "not dma_translation_on()" in probe
     _in_order(probe, "pci_disable_bus_master(dev)", "vmm_map_mmio(bar0, E1000E_BAR0_LEN as u64)",
-              "wr(regs, E1K_REG_IMC, E1K_IMC_ALL)", "nic_private_domain(dev)",
-              "e1000e_fault_probe(regs, dom, sid, device_id)", "nic_ring1_allowed(dev, dom)",
+              "wr(regs, E1K_REG_IMC, E1K_IMC_ALL)", "device_private_domain(dev)",
+              "e1000e_fault_probe(regs, dom, sid, device_id)", "device_ring1_allowed(dev, dom)",
               "e1000e_irq(dev, prefer_msi)", "vio_window_add(")
     irq = _fn_body(_code(E1000E), "e1000e_irq")
     assert "msi_pick(pci_find_capability(dev, PCI_CAP_MSIX) != 0, pci_find_capability(dev, PCI_CAP_MSI) != 0, prefer_msi)" in irq
     _in_order(irq, "MsiPick.Msix =>", 'nic_msix_bsp(dev, @e1000e_msix_info, "e1000e",',
-              "NicIrq.Msix(e1000e_msix_info.table_virt, NIC_MSIX_ENTRIES as u32)",
-              "MsiPick.Msi =>", 'nic_msi_bsp(dev, "e1000e",', "NicIrq.Msi(m)")
+              "DeviceIrq.Msix(e1000e_msix_info.table_virt, NIC_MSIX_ENTRIES as u32)",
+              "MsiPick.Msi =>", 'nic_msi_bsp(dev, "e1000e",', "DeviceIrq.Msi(m)")
     # A NIC whose fault probe failed is handed out only once it resets.
     assert re.search(r"if not e1000e_fault_probe\(regs, dom, sid, device_id\)\n\s+match e1000e_reset\(regs, device_id\)\n\s+E1000eReset\.Done => pass", probe)
-    # The kernel never turns bus master on itself: nic_private_domain does,
+    # The kernel never turns bus master on itself: device_private_domain does,
     # after the domain.
     assert "pci_enable_bus_master(" not in _code(E1000E)
 
@@ -110,7 +112,7 @@ def _check_bar0_whole_is_the_one_window_and_never_the_msix_table():
     assert "if vio_window_guarded(w)\n                return nic_ring1_refused(" in probe
     assert "window_count: 1" in probe
     assert "grant.window_ids[0] = window" in probe and "grant.window_types[0] = E1000E_WINDOW_BAR0" in probe
-    assert "kind: NIC_KIND_E1000E" in probe and "reset: NicReset.E1000e(regs, device_id)" in probe
+    assert "kind: NIC_KIND_E1000E" in probe and "reset: DeviceReset.E1000e(regs, device_id)" in probe
     assert "pci_device: device_id" in probe and "irq: on.irq" in probe
     # BAR3 is named nowhere: the table is msix.ritz's mapping.
     assert "bar[3]" not in _code(E1000E)
@@ -178,7 +180,7 @@ def _check_the_i218_resets_with_the_shared_pch_sequence():
     # The window is the kernel's mapping behind the shared register trait,
     # and the quiesce carries the part, so it runs the same branch.
     assert "impl Regs for KernelRegs" in src
-    assert "NicReset.E1000e(regs, device_id)" in _fn_body(_code(DRIVER), "device_reset")
+    assert "DeviceReset.E1000e(regs, device_id)" in _fn_body(_code(DRIVER), "device_reset")
     names = _fn_body(src, "e1000e_reset_name")
     _in_order(names, "E1000eReset.LanInitStuck =>", "E1000eReset.PhyAccessStuck =>",
               "E1000eReset.PhyStuck(e) => phy_error_name(e)")
@@ -186,41 +188,41 @@ def _check_the_i218_resets_with_the_shared_pch_sequence():
 
 def _check_drv_device_records_the_kind_and_quiesce_resets_by_it():
     src = _code(DRIVER)
-    assert "reset: NicReset" in src
-    assert "pub fn drv_device_bind(object_id: u64, reset: NicReset, irq: NicIrq) -> bool" in src
+    assert "pub var devices: DeviceTable<DeviceGrant>" in src
     q = _fn_body(src, "quiesce_device")
     # The e1000e's causes (IMC) before its interrupt, then the reset.
-    _in_order(q, "device_quiet(dev.reset)", "irq_quiet(dev.irq)", "device_reset(dev.reset)",
+    _in_order(q, "device_quiet(dev.hw.reset)", "irq_quiet(dev.hw.irq)", "device_reset(dev.hw.reset)",
               "run_left_domain(")
-    assert "NicReset.E1000e(regs, _) => e1000e_mask(regs)" in _fn_body(src, "device_quiet")
+    assert "DeviceReset.E1000e(regs, _) => e1000e_mask(regs)" in _fn_body(src, "device_quiet")
     quiet = _fn_body(src, "irq_quiet")
-    assert "NicIrq.Msix(table_va, entries) => msix_mask_entries(table_va, entries)" in quiet
-    assert "NicIrq.Msi(m) => msi_off(m)" in quiet
+    assert "DeviceIrq.Msix(table_va, entries) => msix_mask_entries(table_va, entries)" in quiet
+    assert "DeviceIrq.Msi(m) => msi_off(m)" in quiet
     unmask = _fn_body(src, "drv_device_unmask")
-    assert "NicIrq.Msix(table_va, entries) => msix_unmask_entries(table_va, entries)" in unmask
-    assert "NicIrq.Msi(m) => msi_on(m)" in unmask
+    assert "DeviceIrq.Msix(table_va, entries) => msix_unmask_entries(table_va, entries)" in unmask
+    assert "DeviceIrq.Msi(m) => msi_on(m)" in unmask
     # Only Done is a completed reset: a stuck wait is logged by name.
     reset = _fn_body(src, "device_reset")
-    assert "E1000eReset.Done => DeviceReset.Done" in reset
-    assert "_ => DeviceReset.Stuck(e1000e_reset_name(end))" in reset
+    assert "E1000eReset.Done => ResetEnd.Done" in reset
+    assert "_ => ResetEnd.Stuck(e1000e_reset_name(end))" in reset
     assert 'klog("stuck: ")' in q
-    # The next owner's grant asks only drv_device_fit: a stuck e1000e reset
+    # The next owner's grant asks the row's `fit`: a stuck e1000e reset
     # leaves the device unfit, as a virtio status that never read 0 does.
-    assert "if not drv_device_fit(ring1_obj)\n        return Err(AssignError.Unfit)" in _fn_body(_code(RING1), "net_device_assign")
+    assert "devices.quiesced(i, clean)" in _fn_body(src, "driver_quiesce")
+    assert "Unfit => Err(AssignError.Unfit)" in _fn_body(_code(DEVICE_RT), "device_assign")
 
 
 def _check_driver_boot_carries_the_kind():
     abi = BOOT_ABI.read_text()
-    assert re.search(r"^\s+nic: u16\s+# NIC_KIND_\*", abi, re.M)
+    assert re.search(r"^\s+kind: u16\s+# NIC_KIND_\*", abi, re.M)
     assert "_pad: u16" not in abi.split("pub struct DriverBoot", 1)[1].split("pub fn", 1)[0]
-    grant = _fn_body(_code(RING1), "ring1_grant_to")
-    assert "boot.nic = g.kind" in grant
+    grant = _fn_body(_code(GRANTS), "device_boot")
+    assert "kind: g.kind" in grant
     # The part and the interrupt mode, for netd's e1000e_part.
-    assert "boot.pci_device = g.pci_device" in grant
-    _in_order(grant, "boot.irq_mode = match g.irq", "NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX",
-              "NicIrq.Msi(_) => DRIVER_IRQ_MSI")
+    assert "pci_device: g.pci_device" in grant
+    _in_order(grant, "let irq_mode: u16 = match g.irq", "DeviceIrq.Msix(_, _) => DRIVER_IRQ_MSIX",
+              "DeviceIrq.Msi(_) => DRIVER_IRQ_MSI")
     choice = _fn_body(_code(NICBOOT), "nic_choice")
-    assert "match b.nic" in choice and "_ => Err(BootRefused.Kind)" in choice
+    assert "match b.kind" in choice and "_ => Err(BootRefused.Kind)" in choice
 
 
 def _check_netd_matches_the_kind_once_and_runs_one_generic_loop():

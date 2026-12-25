@@ -337,7 +337,7 @@ const H_APP2: u64 = 0x500000004
 
 pub fn cap_irq_owner(object_id: u64) -> u32
     if object_id == IRQ
-        return DRIVER as u32
+        return irq_owner as u32
     0
 
 fn park(slot: i32)
@@ -369,6 +369,9 @@ fn is_no_peer(n: Notify) -> bool
 
 fn has(got: *Collected, i: u32, handle: u64, bits: u32) -> bool
     got.events[i as i32].handle == handle and got.events[i as i32].bits == bits
+
+# Who owns IRQ, as cap_irq_owner answers.
+var irq_owner: u64 = DRIVER
 
 # The driver's wait: the IRQ, then the frame object and LONE.
 fn driver_plan(frame_mask: u32) -> WaitPlan
@@ -569,6 +572,16 @@ fn main() -> i32
         return 39
     if not shm_latch_held(APP1, APP) or not is_no_peer(shm_notify(APP1, APP, EVENT_DATA))
         return 40
+    # A process whose device went to another owner neither sees nor takes that
+    # owner's interrupt, whatever plan it is parked on.
+    irq_owner = APP
+    if not irq_object_latch(IRQ)
+        return 41
+    var stale: WaitPlan = wait_plan_irq(H_IRQ, IRQ)
+    if waitset_pending(@stale, DRIVER) or waitset_collect(@stale, DRIVER, 1).count != 0
+        return 41
+    if not waitset_pending(@stale, APP) or not waitset_collect(@stale, APP, 1).irq
+        return 42
     0
 """
 

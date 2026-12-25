@@ -181,7 +181,7 @@ no MSI-X, function-level reset advertised, command register 0 at handoff.
 | Probe | 14c3:7961 in the NIC probe order after the wired NICs, and in `pci_find_ring_nic`, so the AMD IOMMU translates it and doesn't pass it through |
 | Grant | BAR0, one MSI through `nic_msi_bsp`, a private DMA domain; `NIC_KIND_MT7921` in `driver_abi/src/boot.ritz` |
 | **DMA below 4 GiB** | The chip's descriptors hold 32-bit addresses, and Linux sets a 32-bit DMA mask. Harland's private domains hand out addresses from 64 GiB up (`AMDVI_IOVA_BASE`, `VTD_IOVA_BASE`). A domain needs an optional low range, clear of the interrupt window at `0xFEE00000` |
-| Quiesce | A new `NicReset` variant: stop WFDMA, wait for idle, mask interrupts, reset the WiFi subsystem (`WFSYS_SW_RST_B`). Then the domain is torn down as for any NIC |
+| Quiesce | A new `DeviceReset` variant: stop WFDMA, wait for idle, mask interrupts, reset the WiFi subsystem (`WFSYS_SW_RST_B`). Then the domain is torn down as for any NIC |
 
 The low range gives up one property: the 64 GiB base makes a stray identity
 address fault. Only a domain that asks for it should get one.
