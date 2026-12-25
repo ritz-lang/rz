@@ -176,7 +176,7 @@ def test_module_calling_its_own_private_fn_is_silent(tmp_path, compiler):
     pytest.param(A_DECL, MAIN_EXTERN, False, id="written_decl"),
 ])
 def test_from_interface_text(tmp_path, compiler, a_src, main_src, refused):
-    """An import read from ritz0's interface text (main.ritz load_and_parse)
+    """An import read from ritz0's interface text (module_text.ritz import_text)
     is held to the same rule.  The text turns every body it drops into a
     `fn .. = extern`; only one written so (#1900) goes unchecked."""
     import module_interface as mi

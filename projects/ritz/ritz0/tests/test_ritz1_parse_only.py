@@ -3,7 +3,7 @@
 #4374's FIRST-set dispatch changed how long a parse takes, and the only way to
 measure that before was a throwaway patch to main.ritz: an early return right
 after `parse_program`.  The mode is now supported: it lexes and parses (the
-alias second pass included), prints the wall time to stderr, and exits 0
+scan of the imports included), prints the wall time to stderr, and exits 0
 before anything reads the AST.
 
 PROGRAM below is syntactically valid but refused by Sema (an arity error,
@@ -32,7 +32,7 @@ fn main() -> i32
 REFUSAL = "called with 2 argument(s) but defined with 1"
 
 # The timing line RITZ1_PARSE_ONLY prints on stderr.
-TIMING = re.compile(r"^ritz1 parse-only: path=.+ lex_ns=\d+ parse_ns=\d+$", re.M)
+TIMING = re.compile(r"^ritz1 parse-only: path=.+ lex_ns=\d+ parse_ns=\d+ files=1 lexes=1 parses=1$", re.M)
 
 
 def _run(ritz1_bin, tmp_path, env_extra=None, extra_args=()):

@@ -10,17 +10,16 @@
 # rule is import_resolver.py `_settle_type_twins`; this is the same, in
 # ritz1's terms:
 #
-#   - The parser notes every type it parses (struct_variants.ritz
-#     type_note), with its file and a hash of its tokens; identical repeats
-#     are one definition when both are `pub` or in one file (tt_one_def).
-#     Once the closure is resolved, type_twins_settle asks every module of
-#     it (import_vis.ritz) which definitions it sees.
+#   - Before any file is parsed, closure_scan notes every type whose name
+#     another shares (struct_variants.ritz type_note), with its file and a
+#     hash of its tokens; identical repeats are one definition when both are
+#     `pub` or in one file (tt_one_def).  type_twins_settle asks every module
+#     of the closure (import_vis.ritz) which definitions it sees.
 #     One that sees two is an error, in ritz0's words.
 #   - Otherwise the definition the input sees keeps its name, and every
-#     other is renamed `Name__<file hash>` in the files that see it: the
-# driver parses everything again (main.ritz, as for aliases),
-#     and load_and_parse renames the tokens (twin_rename_tokens).  One
-#     merged module then holds both, as ritz0's does.
+#     other is renamed `Name__<file hash>` in the tokens of the files that
+#     see it (twin_rename_tokens), so the parse never meets the shared name.
+#     One merged module then holds both, as ritz0's does.
 #   - A method's symbol carries its defining file (`T_m__<hash>`), so twins
 #     may both have a method of one name without clashing.  A renamed
 #     twin's methods keep the symbol its own object defines
@@ -52,7 +51,7 @@ import import_vis        # vis_module, vis_sees_def, vis_sees_name
 import fn_cache { canonical_path_in }
 import name_index { NameIndex, name_index_new }
 
-# 1 once the first pass found twins to rename: the driver parses again.
+# True when some file has a twin renamed.
 pub fn twin_renames_pending(ctx: @&ParseCtx) -> bool
     if ctx.twin_renames.len > 0
         return true
@@ -74,9 +73,6 @@ fn tt_keep(s: @&String) -> StrView
 
 fn tt_name(n: *StructVariant) -> StrView
     n.name
-
-fn tt_same_name(a: *StructVariant, b: *StructVariant) -> bool
-    tt_name(a).eq(tt_name(b))
 
 fn tt_kind_word(kind: TypeNote) -> StrView
     match kind
@@ -154,31 +150,34 @@ fn tt_new_name(ctx: @&ParseCtx, ts: *TwinSet, name_sv: StrView, g: i32) -> StrVi
     out.push_str(tag.as_view())
     tt_keep(@&out)
 
-# Settle the definitions of the name noted at `i`.  true once reported.
-fn tt_settle_name(ctx: @&ParseCtx, m: *Module, i: i64, main_path: StrView) -> bool
-    let a: *StructVariant = type_note_at(ctx, i)
+# Settle the definitions of the name whose first note is at `first` of
+# `notes`.  true once reported.
+fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, main_path: StrView) -> bool
+    let a: *StructVariant = type_note_at(ctx, notes.at(first))
     let name_sv: StrView = tt_name(a)
-    let n: i64 = type_note_count(ctx)
     var ts: TwinSet
     ts.grp = vec_new<i32>()
     ts.mods = vec_new<*VisMod>()
     ts.pubs = vec_new<bool>()
     ts.first = vec_new<i64>()
     ts.groups = 0
-    var j: i64 = i
-    while j < n
-        let b: *StructVariant = type_note_at(ctx, j)
-        if b.exists == 1 and tt_same_name(a, b) and b.file.len > 0
-            var g: i32 = 0
-            while g < ts.groups and not tt_one_def(ctx, type_note_at(ctx, ts.first.get(g as i64)), b)
-                g = g + 1
-            if g == ts.groups
-                ts.first.push(j)
-                ts.groups = ts.groups + 1
-            ts.grp.push(g)
-            ts.mods.push(tt_mod(ctx, b.file))
-            ts.pubs.push(b.is_pub)
-        j = j + 1
+    var place: Option<i64> = Some(first)
+    loop
+        match place
+            Some(at) =>
+                let j: i64 = notes.at(at)
+                let b: *StructVariant = type_note_at(ctx, j)
+                var g: i32 = 0
+                while g < ts.groups and not tt_one_def(ctx, type_note_at(ctx, ts.first.get(g as i64)), b)
+                    g = g + 1
+                if g == ts.groups
+                    ts.first.push(j)
+                    ts.groups = ts.groups + 1
+                ts.grp.push(g)
+                ts.mods.push(tt_mod(ctx, b.file))
+                ts.pubs.push(b.is_pub)
+                place = notes.following(at)
+            None => break
     if ts.groups < 2
         return false
     # Two definitions in one file are that file's error, not twins.
@@ -225,26 +224,18 @@ fn tt_settle_name(ctx: @&ParseCtx, m: *Module, i: i64, main_path: StrView) -> bo
         g3 = g3 + 1
     false
 
-# After the closure of `main_path` is resolved (parse_program).  Nothing on
-# the second pass: its names are the renamed ones.  true once reported.
-pub fn type_twins_settle(ctx: @&ParseCtx, m: *Module, main_path: StrView) -> bool
-    if ctx.twin_renames.len > 0
-        return false
-    let n: i64 = type_note_count(ctx)
-    var i: i64 = 0
-    while i < n
-        let a: *StructVariant = type_note_at(ctx, i)
-        var first: i32 = a.exists
-        var j: i64 = 0
-        while first == 1 and j < i
-            let b: *StructVariant = type_note_at(ctx, j)
-            if b.exists == 1 and tt_same_name(a, b)
-                first = 0
-            j = j + 1
-        if first == 1
-            if tt_settle_name(ctx, m, i, main_path)
-                return true
-        i = i + 1
+# Judge the noted types of the closure of `main_path`, and decide which files
+# spell which of them renamed (ctx.twin_renames).  true once reported.
+pub fn type_twins_settle(ctx: @&ParseCtx, main_path: StrView) -> bool
+    var notes: NameIndex<i64> = name_index_new<i64>()
+    for i in 0..type_note_count(ctx)
+        notes.add(tt_name(type_note_at(ctx, i)), i)
+    for i in 0..type_note_count(ctx)
+        match notes.first(tt_name(type_note_at(ctx, i)))
+            Some(first) =>
+                if notes.at(first) == i and tt_settle_name(ctx, @notes, first, main_path)
+                    return true
+            None => pass
     false
 
 # The places in ctx.twin_renames of the renames the module `seer` sees, by
@@ -272,8 +263,18 @@ fn tt_renamed(ctx: @&ParseCtx, seen: @NameIndex<i64>, text: StrView) -> StrView
 fn tt_bare_variant(toks: [Token], i: i64) -> bool
     i + 1 < toks.len and toks[i + 1].kind == TOK_LPAREN
 
+# Is a twin renamed in the file at `path`?
+pub fn twin_renames_seen(ctx: @&ParseCtx, path: StrView) -> bool
+    if ctx.twin_renames.len == 0
+        return false
+    let seer: StrView = tt_mod(ctx, path).key
+    for i in 0..ctx.twin_renames.len
+        if ctx.twin_renames.get(i).seer.eq(seer)
+            return true
+    false
+
 # Rename the twins the file at `path` sees in its tokens, before it is parsed
-# (load_and_parse).  A name is a type's wherever it is written except after
+# (closure_scan).  A name is a type's wherever it is written except after
 # a `.` (a field, a method, a variant), as a variant's name in an enum's
 # body, before a `(` (a bare variant with its payload), and in an import's
 # list (R54 reads that as written).

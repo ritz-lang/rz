@@ -10,7 +10,7 @@ Three contracts of the `ritz1 src -o out.ll` driver, on both ritz1 binaries
   issue one `sys_write` and ignore what it returned: a full disk
   (`/dev/full`, ENOSPC) or a file-size limit that cut the write short left
   a missing or truncated `.ll` behind an exit code of 0.
-* A source bigger than the read chunk compiles: `read_source_file` appends whole
+* A source bigger than the read chunk compiles: `read_text_file` appends whole
   chunks (`push_bytes`), not one `push` per byte.  The source check pins
   the per-byte loop gone; the large-source compile pins the chunking right.
 """
@@ -121,14 +121,14 @@ def test_source_larger_than_a_chunk_compiles(compiler_bin, tmp_path):
 
 
 def _fn_body(text: str, name: str) -> str:
-    m = re.search(rf"^fn {name}\(.*?(?=^\S)", text, re.MULTILINE | re.DOTALL)
+    m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", text, re.MULTILINE | re.DOTALL)
     assert m, f"fn {name} not found"
     return m.group(0)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("path,fn", [
-    ("main.ritz", "read_text_file"),
+    ("module_text.ritz", "read_text_file"),
     ("no_effect.ritz", "ne_read_file"),
 ])
 def test_read_helpers_append_whole_chunks(path, fn):

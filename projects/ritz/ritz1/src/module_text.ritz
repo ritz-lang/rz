@@ -1,0 +1,219 @@
+# module_text: a source file as the compile reads it, lexed and parsed.
+#
+# The input is lexed from its source. An import is lexed from its interface
+# text when the store holds one, else from its source, whose interface text is
+# made from the same tokens for the next compile. The interface format, the
+# store and its key are iface_text's.
+
+import ritzlib.bump
+import ritzlib.fd
+import ritzlib.gvec
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.os.env
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_helpers      # parser_report_unreported
+import compile_arena { compile_keep }
+import iface_text
+import lexer
+import out_of_memory { out_of_memory_exit }
+import parser_gen
+import path_memo { PathMemo }
+import tokens_gen
+
+const LOG_FILE_MODE: i32 = 420          # 0644
+# Room for a parse's nodes: a few 128-byte nodes per token, and a floor.
+const PARSE_ARENA_BASE: i64 = 4096
+const PARSE_ARENA_PER_TOKEN: i64 = 1024
+const PARSE_ARENA_MIN_BYTES: i64 = 4194304
+# Source bytes per token, about: what a file's token list is first sized to.
+const BYTES_PER_TOKEN: i64 = 4
+
+# What a module was lexed from, and what that says about its interface text.
+pub enum IfaceUse
+    Stored(StrView)     # the interface text the store holds
+    Made(Vec<u8>)       # the source; its interface text, to store once it has parsed
+    Unmade              # the source, which has no interface text to store
+
+# One file of the closure, read and lexed once.
+pub struct ModuleText
+    key: StrView              # its canonical path (import_key_in)
+    path: StrView             # its path as resolved: what diagnostics name
+    src: StrView
+    iface: IfaceUse
+    store_path: String        # where the store keeps its interface text
+    emptied: Vec<bool>        # the lines lexed that its interface text empties
+    tokens: Vec<Token>        # taken by the parse
+    lex_errors: Vec<String>   # each a whole line, not printed yet
+    merged: bool              # its parse is merged into the program
+
+# Print "<prefix><path>" as an error line; false, for the caller to return.
+pub fn err2(prefix: StrView, path: StrView) -> bool
+    var s: String = string_from(prefix)
+    s.push_str(path)
+    eprintln_string(@s)
+    false
+
+# The bytes of the file at `path` and a NUL after them, or None when it
+# does not open. A read that fails keeps the bytes before it.
+pub fn read_text_file(path: StrView) -> Option<Vec<u8>>
+    var file: Fd = fd_open(path, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
+    if not file.valid()
+        return None
+    var buf: Vec<u8> = vec_new<u8>()
+    match file.read_to_vec(@&buf)
+        Ok(_) => pass
+        Err(_) => pass
+    file.close()
+    buf.push(0)
+    Some(buf)
+
+# Lex `src`, the text of `path`, onto `tokens`, and each error onto `errors`
+# as "error: <path>:<line>:<col>: <what>", like the parser's diagnostics.
+fn lex_text(ctx: @&ParseCtx, path: StrView, src: StrView, tokens: @&Vec<Token>,
+            errors: @&Vec<String>)
+    # Its tokens are views into `src`: give them positions.
+    src_register(ctx, src)
+    var lex: Lexer
+    lex.string_buf = vec_new<i8>()   # write the owning field before the borrow
+    lexer_init(@lex, src)
+    loop
+        let tok: Token = lexer_next(@lex)
+        tokens.push(tok)
+        if tok.kind == TOK_EOF
+            break
+        if tok.kind == TOK_ERROR
+            var what: StrView = "Lexer error: unexpected character"
+            if lex.error_msg.len > 0
+                what = lex.error_msg
+                lex.error_msg = ""
+            var line: String = string_new()
+            format_into(@&line, "error: {path}:{tok.line}:{tok.col}: {what}")
+            errors.push(line)
+
+# lex_text, its errors printed: how many there were.
+pub fn tokenize(ctx: @&ParseCtx, path: StrView, src: StrView, tokens: @&Vec<Token>) -> i64
+    var errors: Vec<String> = vec_new<String>()
+    lex_text(ctx, path, src, tokens, @&errors)
+    for i in 0..errors.len()
+        eprintln_string(@errors[i])
+    errors.len()
+
+# Parse `tokens`, the whole of ctx.parse_file, or null once reported.
+pub fn parse_tokens(ctx: @&ParseCtx, tokens: [Token]) -> *Module
+    var p: Parser
+    parse_tokens_into(@&p, ctx, tokens)
+
+# parse_tokens with the caller's parser, for a caller that builds more nodes
+# on its arena after the parse (add_variant_fns).
+pub fn parse_tokens_into(p: @&Parser, ctx: @&ParseCtx, tokens: [Token]) -> *Module
+    let need: i64 = parse_nodes_bytes(tokens)
+    match arena_new(if need < PARSE_ARENA_MIN_BYTES then PARSE_ARENA_MIN_BYTES else need)
+        Some(arena) => parser_init(p, ctx, tokens, arena)
+        None => out_of_memory_exit()
+    parse_all(p)
+
+# The most the nodes of `tokens` can take. An arena has no bound check, so it
+# must have this much left; untouched pages of its mapping cost nothing.
+pub fn parse_nodes_bytes(tokens: [Token]) -> i64
+    PARSE_ARENA_BASE + tokens.len * PARSE_ARENA_PER_TOKEN
+
+# The module of every token `p` was given, or null once reported.
+pub fn parse_all(p: @&Parser) -> *Module
+    let m: *Module = parse_module(p)
+    if p.error
+        parser_report_unreported(p)
+        return null
+    m
+
+# RITZ1_PARSE_LOG=<file> appends the path of every *source* the compile lexes
+# and parses (the input's too, interface texts not), like ritz0's
+# RITZ0_PARSE_LOG.
+fn parse_log_note(path: StrView)
+    let log: StrView = env_get_or("RITZ1_PARSE_LOG", "")
+    if log.len == 0
+        return
+    let flags: i32 = O_WRONLY + O_CREAT + O_APPEND
+    var file: Fd = fd_open(log, flags, LOG_FILE_MODE).unwrap_or(fd_adopt(-1))
+    if not file.valid()
+        return
+    var line: String = string_from(path)
+    line.push('\n')
+    file.write_str(line.as_view())
+    file.close()
+
+# The input, whose source is `src`, lexed.
+pub fn input_text(ctx: @&ParseCtx, key: StrView, path: StrView, src: StrView) -> ModuleText
+    parse_log_note(path)
+    lexed(ctx, key, path, src, src)
+
+# The import at `path`, read and lexed, or None when it can't be read.
+pub fn import_text(ctx: @&ParseCtx, key: StrView, path: StrView) -> Option<ModuleText>
+    let src: StrView = source_text_of(@&ctx.paths, path)?
+    let store_path: String = iface_text_path(src)
+    match stored_iface_text(@store_path)
+        Some(text) =>
+            var stored: ModuleText = lexed(ctx, key, path, src, text)
+            stored.iface = IfaceUse.Stored(text)
+            return Some(stored)
+        None => pass
+    parse_log_note(path)
+    var m: ModuleText = lexed(ctx, key, path, src, src)
+    m.store_path = store_path
+    var made: Vec<u8> = vec_new<u8>()
+    if not m.lex_errors.is_empty()
+        return Some(m)
+    match iface_text_build(src, @m.tokens, @&made)
+        Some(emptied) =>
+            m.iface = IfaceUse.Made(made)
+            m.emptied = emptied
+        None => pass
+    Some(m)
+
+# The module at `path` with source `src`, lexed from `text`.
+fn lexed(ctx: @&ParseCtx, key: StrView, path: StrView, src: StrView, text: StrView) -> ModuleText
+    var m: ModuleText = ModuleText {
+        key: compile_keep(key),
+        path: compile_keep(path),
+        src: src,
+        iface: IfaceUse.Unmade,
+        store_path: string_new(),
+        emptied: vec_new<bool>(),
+        tokens: vec_with_cap<Token>(text.len / BYTES_PER_TOKEN + 16),
+        lex_errors: vec_new<String>(),
+        merged: false
+    }
+    ctx.files_lexed += 1
+    lex_text(ctx, m.path, text, @&m.tokens, @&m.lex_errors)
+    m
+
+# Parse module `m`, freeing its tokens. Null once an error is reported.
+pub fn parse_file(ctx: @&ParseCtx, m: @&ModuleText) -> *Module
+    parser_set_source_file(ctx, m.path)   # what parse diagnostics name
+    ctx.emptied_lines = m.emptied.take()
+    let tokens: Vec<Token> = m.tokens.take()
+    ctx.files_parsed += 1
+    let parsed: *Module = parse_tokens(ctx, @tokens)
+    ctx.emptied_lines.clear()
+    ctx.tuple_body_regs = null
+    parsed
+
+# The source at `file` as the compile first read it (a probe may have).
+fn source_text_of(memo: @&PathMemo, file: StrView) -> Option<StrView>
+    match memo.source_of(file)
+        Some(known) => return Some(known)
+        None => pass
+    let src: Vec<u8> = read_text_file(file)?
+    Some(memo.remember_source(file, src.as_view().take(src.len - 1)))
+
+# The interface text stored at `store_path`, kept for the compile.
+fn stored_iface_text(store_path: @String) -> Option<StrView>
+    if store_path.is_empty()
+        return None
+    let text: Vec<u8> = read_text_file(store_path.as_view())?
+    Some(compile_keep(text.as_view().take(text.len - 1)))

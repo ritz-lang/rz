@@ -182,6 +182,9 @@ SOURCES = \
 	emitter \
 	iface_text \
 	fn_cache \
+	import_paths \
+	module_text \
+	closure_scan \
 	type_twins \
 	main_abi \
 	main

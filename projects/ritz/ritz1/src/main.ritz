@@ -8,15 +8,13 @@
 #                                          # $TMPDIR/ritz1_dashdash_<pid>.ll
 #
 # Pipeline:
-#   1. Read source file
-#   2. Tokenize (lexer.ritz)
-#   3. Parse to AST using generated parser
-#   4. Resolve imports (recursively merge modules)
-#   5. Monomorphize generics
-#   6. Emit LLVM IR
-#   7. Write to output file
+#   1. Read and tokenize the source file (module_text.ritz)
+#   2. Read, tokenize and outline every file it imports (closure_scan.ritz)
+#   3. Parse each file once and merge the imports
+#   4. Monomorphize generics
+#   5. Emit LLVM IR
+#   6. Write to output file
 
-import ritzlib.cstr
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.str
@@ -34,12 +32,10 @@ import ritzlib.timer   # RITZ1_PARSE_ONLY's wall clock
 # Lexer and parser infrastructure
 import compile_arena   # the `--` output path, kept for the compile
 import out_of_memory { out_of_memory_report_for, out_of_memory_exit }
-import tokens_gen
-import lexer
+import tokens_gen { Token }
 import ast
 import check_state { SemaProbe }
 import ast_helpers
-import parser_gen
 import monomorph
 import mono_clone   # cloning
 import interp       # interp_parse_expr, MonoCtx.interp_parse
@@ -61,24 +57,15 @@ import import_vis     # a plain import is private
 import sema_probe     # RITZ1_SEMA_PROBE
 import emitter
 import fn_cache
-import path_memo { PathMemo, SymbolKeys, Canon, SourceText }
+import closure_scan { Closure, closure_scan }
+import import_paths
+import module_text
 import ritzlib.fd   # every path is a StrView up to fd_open
 import iface_text   # interface texts ritz1 writes
 import emitter_core
 import keep_one       # one fn and one global of each name
 import fn_conflicts   # one definition of a fn name in a namespace
 import const_owner { consts_mark_local }
-
-# =============================================================================
-# Error Reporting Helpers
-# =============================================================================
-
-# Print "prefix<path>suffix\n" as a single error line, then signal failure.
-fn err2(prefix: StrView, path: StrView) -> bool
-    var s: String = string_from_strview(prefix)
-    s.push_str(path)
-    eprintln_string(@s)
-    false
 
 # =============================================================================
 # File I/O Helpers
@@ -106,27 +93,6 @@ fn ir_arena_open() -> BumpArena
     out_of_memory_exit()
     unreachable("out_of_memory_exit returned")
 
-fn read_source_file(path: StrView) -> Vec<u8>
-    match read_text_file(path)
-        Some(buf) => buf
-        None =>
-            err2("Error: Cannot open file: ", path)
-            vec_new<u8>()
-
-# The bytes of the file at `path` and a NUL after them, or None when it
-# does not open. A read that fails keeps the bytes before it.
-fn read_text_file(path: StrView) -> Option<Vec<u8>>
-    var file: Fd = fd_open(path, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
-    if not file.valid()
-        return None
-    var buf: Vec<u8> = vec_new<u8>()
-    match file.read_to_vec(@&buf)
-        Ok(_) => pass
-        Err(_) => pass
-    file.close()
-    buf.push(0)
-    Some(buf)
-
 fn write_output_file(path: StrView, data: StrView) -> bool
     var file: Fd = fd_open(path, O_WRONLY + O_CREAT + O_TRUNC, 420).unwrap_or(fd_adopt(-1))
     if not file.valid()
@@ -140,83 +106,6 @@ fn write_output_file(path: StrView, data: StrView) -> bool
     if file.close().is_err()
         return err2("Error: Cannot write output file: ", path)
     true
-
-# =============================================================================
-# Tokenizer
-# =============================================================================
-
-fn tokenize(ctx: @&ParseCtx, path: StrView, src: StrView, tokens: *Vec<Token>) -> i32
-    # Its tokens are views into `src`: give them positions.
-    src_register(ctx, src)
-    # The scanner is code: nothing to build per file.
-    var lex: Lexer
-    lex.string_buf = vec_new<i8>()   # write the owning field before the borrow
-    lexer_init(@lex, src)
-
-    var errors: i32 = 0
-    loop
-        var tok: Token = lexer_next(@lex)
-        let kind: i32 = tok.kind
-        let line: i32 = tok.line
-        let col: i32 = tok.col
-        # Always push the token first (moves tok)
-        tokens.push(tok)
-        # Then check conditions on kind (not tok)
-        if kind == TOK_EOF
-            break
-        if kind == TOK_ERROR
-            # "error: <path>:<line>:<col>: <what>", like the parser's
-            # diagnostics.
-            var msg: String = string_from("error: ")
-            msg.push_str(path)
-            msg.push_str(":")
-            msg.push_i64(line as i64)
-            msg.push_str(":")
-            msg.push_i64(col as i64)
-            msg.push_str(": ")
-            if lex.error_msg.len > 0
-                msg.push_str(lex.error_msg)
-                lex.error_msg = ""
-            else
-                msg.push_str("Lexer error: unexpected character")
-            eprintln_string(@msg)
-            errors = errors + 1
-
-    errors
-
-# =============================================================================
-# Parser
-# =============================================================================
-
-fn parse_tokens(ctx: @&ParseCtx, tokens: [Token]) -> *Module
-    var p: Parser
-    parse_tokens_into(@&p, ctx, tokens)
-
-# parse_tokens with the caller's parser, for a caller that builds more nodes
-# on its arena after the parse (add_variant_fns).
-fn parse_tokens_into(p: @&Parser, ctx: @&ParseCtx, tokens: [Token]) -> *Module
-    # Arena for AST nodes, sized to the input.  A fixed 4 MB
-    # is not enough: ritz1's own emitter_stmt.ritz overran it, and with no
-    # bound check the overrun silently corrupts the heap.  Use interp.ritz's
-    # bound (a few 128-byte nodes per token, 1 KB per token) with the old
-    # 4 MB as a floor.  Untouched pages of the mapping cost nothing.
-    var arena_bytes: i64 = 4096 + tokens.len * 1024
-    if arena_bytes < 4194304
-        arena_bytes = 4194304
-    match arena_new(arena_bytes)
-        Some(arena) => parser_init(p, ctx, tokens, arena)
-        None => out_of_memory_exit()
-
-    let m: *Module = parse_module(p)
-
-    if p.error
-        # Every failure module_require_eof produces is already reported at
-        # a line and column; only an unreported one gets a (located) line
-        # here, never a second, unlocated "Parse error at pos N".
-        parser_report_unreported(p)
-        return null
-
-    m
 
 # =============================================================================
 # E.from (LANGUAGE_SPEC §10.4)
@@ -248,7 +137,7 @@ fn add_enum_from_fns(ctx: @&ParseCtx, m: *Module, path: StrView) -> bool
     if gen_len == 0
         return true
     var tokens: Vec<Token> = vec_with_cap<Token>(1024)
-    if tokenize(ctx, path, text.as_view(), @tokens) > 0
+    if tokenize(ctx, path, text.as_view(), @&tokens) > 0
         err2("Lexer errors in the generated from() of: ", path)
         return false
     let gm: *Module = parse_tokens(ctx, @tokens)
@@ -329,7 +218,7 @@ fn add_variant_fns(ctx: @&ParseCtx, m: *Module, mono: @&MonoCtx) -> bool
         var text: String = string_new()
         variant_fn_source(@req, @&text)
         var tokens: Vec<Token> = vec_with_cap<Token>(64)
-        if tokenize(ctx, req.enum_def.def_file, text.as_view(), @tokens) > 0
+        if tokenize(ctx, req.enum_def.def_file, text.as_view(), @&tokens) > 0
             return err2("Lexer errors in the generated constructor: ", req.name)
         var p: Parser
         let gm: *Module = parse_tokens_into(@&p, ctx, @tokens)
@@ -370,7 +259,7 @@ fn lower_main(ctx: @&ParseCtx, m: *Module, path: StrView) -> bool
     main_abi_source(f, @&text, ctx.target_os.eq("harland"))
     let gen: StrView = text.as_view()
     var tokens: Vec<Token> = vec_with_cap<Token>(1024)
-    if tokenize(ctx, path, gen, @tokens) > 0
+    if tokenize(ctx, path, gen, @&tokens) > 0
         err2("Lexer errors in the generated main adapter of: ", path)
         return false
     let gm: *Module = parse_tokens(ctx, @tokens)
@@ -392,306 +281,6 @@ fn lower_main(ctx: @&ParseCtx, m: *Module, path: StrView) -> bool
 fn keep_source_alive(ctx: @&ParseCtx, text:= String)
     ctx.kept_sources.push(text)
 
-fn was_import_processed(memo: @PathMemo, path: @String) -> bool
-    for i in 0..memo.merged.len()
-        if memo.merged[i].eq_string(path)
-            return true
-    false
-
-fn mark_import_processed(memo: @&PathMemo, path: String)
-    memo.merged.push(path)
-
-# The PathMemo.merged key of the file at `path`: its canonical path, so a
-# module reached by two spellings is merged once.
-fn import_key_in(memo: @&PathMemo, path: StrView) -> String
-    string_from_strview(canonical_path_in(memo, path).unwrap_or(path))
-
-# Return the parent directory view of `dir` (which is expected to end in '/').
-# E.g. parent_dir_view("/a/b/c/") -> "/a/b/" with len pointing at trailing slash.
-# Returns an empty StrView when there is no parent component.
-fn parent_dir_view(dir: StrView) -> StrView
-    if dir.len <= 1
-        return dir.take(0)
-    # Skip the trailing '/'.
-    var i: i64 = dir.len - 2
-    while i >= 0
-        if dir.get(i) == '/'
-            return dir.take(i + 1)
-        i -= 1
-    dir.take(0)
-
-# Build "dir/seg1/seg2/....ritz" from a dir view and import segment list.
-# Caller owns the returned String.
-fn build_import_path(dir: StrView, imp: *ImportPath) -> String
-    var out: String = string_from_strview(dir)
-    # Ensure separator between dir and segments (only if dir doesn't end with '/').
-    if out.len() > 0
-        if out.char_at(out.len() - 1) != '/'
-            out.push('/')
-    var seg: *ImportPath = imp
-    while seg != null
-        out.push_span(Span<u8> { ptr: seg.segment.ptr, len: (seg.segment.len) as i64 })
-        if seg.next != null
-            out.push('/')
-        seg = seg.next
-    out.push_str(".ritz")
-    out
-
-# Build "dir/<pkg>/<sub>/<rest...>.ritz" — inserts `sub` after the first
-# import segment (the package name). Used to honor `sources = ["lib", "src"]`
-# in workspace ritz.toml files: ritz0 reads ritz.toml at resolve time; ritz1
-# probes the two values that every workspace project actually uses (lib, src).
-# Returns an empty String when there is no remaining segment after the pkg
-# name (e.g. bare `import pkg`) — the subdir probe would be meaningless.
-fn build_import_path_with_sub(dir: StrView, imp: *ImportPath, sub: StrView) -> String
-    if imp == null
-        return string_new()
-    if imp.next == null
-        return string_new()
-    var out: String = string_from_strview(dir)
-    if out.len() > 0
-        if out.char_at(out.len() - 1) != '/'
-            out.push('/')
-    # First segment: the package name.
-    out.push_span(Span<u8> { ptr: imp.segment.ptr, len: (imp.segment.len) as i64 })
-    out.push('/')
-    # The subdir (e.g. "lib" or "src").
-    out.push_str(sub)
-    out.push('/')
-    # Remaining segments.
-    var seg: *ImportPath = imp.next
-    while seg != null
-        out.push_span(Span<u8> { ptr: seg.segment.ptr, len: (seg.segment.len) as i64 })
-        if seg.next != null
-            out.push('/')
-        seg = seg.next
-    out.push_str(".ritz")
-    out
-
-# True when the import candidate at `candidate` opens; its canonical path
-# and its bytes, read from the same open, are remembered in `memo` for its
-# import key and its parse.  A miss is recorded for the sig's fast path
-# (dep_record_miss).
-fn probe_candidate(memo: @&PathMemo, candidate: StrView) -> bool
-    var file: Fd = fd_open(candidate, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
-    if not file.valid()
-        dep_record_miss(memo, candidate)
-        return false
-    if memo.canonical(candidate).is_none()
-        match fd_canonical_path(@file)
-            Some(canon) => memo.remember_canonical(candidate, Canon.Found(canon.as_view()))
-            None => memo.remember_canonical(candidate, Canon.Missing)
-    if memo.source_of(candidate).is_none()
-        var bytes: Vec<u8> = vec_new<u8>()
-        if file.read_to_vec(@&bytes).is_ok()
-            memo.remember_source(candidate, bytes.as_view())
-    file.close()
-    true
-
-# Does the first segment of this import path equal "ritzlib"?
-fn import_is_ritzlib(imp: *ImportPath) -> bool
-    if imp == null
-        return false
-    var seg_view: StrView
-    seg_view.ptr = imp.segment.ptr
-    seg_view.len = imp.segment.len
-    seg_view.eq("ritzlib")
-
-# `import <name>.<rest>` against each `--dep <name>=<dir>`, in order:
-# `<dir>/<rest>.ritz`, as ritz0's DependencyMapping.resolve_import probes
-# `<path>/<source>/<rest>`.  The first file that opens wins; every miss
-# before it is recorded.  An empty String when none opens.
-#
-# Unlike ritz0, a miss falls through to the source-dir and RITZ_PATH probes:
-# those are what resolved every namespace before, and a dep that lacks
-# the module must not break a build that resolved it there.
-fn try_open_dep_import(memo: @&PathMemo, imp: *ImportPath) -> String
-    let deps: StrView = memo.dep_dirs
-    if imp == null or deps.len == 0
-        return string_new()
-    if imp.next == null
-        return string_new()
-    var ds: i64 = 0
-    var di: i64 = 0
-    while di <= deps.len
-        if di == deps.len or deps.get(di) == ':'
-            let entry: StrView = deps.slice(ds, di)
-            let eq: i64 = entry.find_byte('=')
-            if eq + 1 < entry.len and imp.segment.eq(entry.take(eq))
-                var candidate: String = build_import_path(entry.skip(eq + 1), imp.next)
-                if probe_candidate(memo, candidate.as_view())
-                    return candidate
-            ds = di + 1
-        di = di + 1
-    string_new()
-
-# `import a.b` against each `--source-root <dir>`, in order: `<dir>/a/b.ritz`.
-# The first file that opens wins, named as a source-dir hit is; every miss
-# before it is recorded.  An empty String when none opens.
-fn try_open_source_root_import(memo: @&PathMemo, imp: *ImportPath) -> String
-    let roots: StrView = memo.source_roots
-    var rs: i64 = 0
-    var ri: i64 = 0
-    while ri <= roots.len
-        if ri == roots.len or roots.get(ri) == ':'
-            if ri > rs
-                var candidate: String = build_import_path(roots.slice(rs, ri), imp)
-                if probe_candidate(memo, candidate.as_view())
-                    return resolved_import_path(memo, candidate.as_view())
-            rs = ri + 1
-        ri = ri + 1
-    string_new()
-
-# The path a source-dir hit is named by: `candidate` itself when absolute,
-# else its canonical path.  ritz0 names every import it resolves by its
-# realpath (ImportResolver's candidate.resolve()); under a relative source
-# dir ("./" for `ritz1 main.ritz`, "sub/") ritz1 named it relative, so a note
-# in it read "./a.ritz:8:1" where ritz0 says "/abs/a.ritz:8:1".
-fn resolved_import_path(memo: @&PathMemo, candidate: StrView) -> String
-    if candidate.starts_with("/")
-        return string_from_strview(candidate)
-    string_from_strview(canonical_path_in(memo, candidate).unwrap_or(candidate))
-
-# A resolved import's key in PathMemo. A ritzlib import does not depend on
-# the importing file's directory, so every file shares that answer. Any
-# other import is keyed with its source directory, where the walk starts.
-fn import_cache_key(imp: *ImportPath, source_dir: StrView) -> String
-    var key: String = string_new()
-    if not import_is_ritzlib(imp)
-        key.push_str(source_dir)
-        key.push('\n')
-    append_import_display(@key, imp)
-    key
-
-# Try to open an import file, checking source-dir first, then each colon-
-# separated entry in RITZ_PATH (mirroring ritz0/Python's os.pathsep semantics).
-# Returns a fresh String with the resolved path, or empty String if not found.
-# Sets *found_via_ritz_path to 1 when RITZ_PATH was used.
-#
-# Every candidate probed and missed before the hit goes to dep_record_miss():
-# a file appearing there later would win, so the sig's fast path must check
-# it is still missing.
-#
-# Multi-path RITZ_PATH support is essential for the workspace builds: `./rz`
-# orchestrates dependencies across many sibling projects (zeus, valet, nexus,
-# ...) and constructs RITZ_PATH like `/path/ritz:/path/zeus:/path/cryptosec`.
-# Earlier ritz1 only honored the first path, so any cross-project import
-# beyond ritzlib failed with "Could not read import: <module>".
-fn try_open_import(memo: @&PathMemo, imp: *ImportPath, source_dir: StrView, ritz_path: StrView,
-                   found_via_ritz_path: *i32) -> String
-    let cache_key: String = import_cache_key(imp, source_dir)
-    match memo.import_of(cache_key.as_view())
-        Some(hit) =>
-            *found_via_ritz_path = hit.via
-            return string_from_strview(hit.path)
-        None => pass
-    let resolved: String = try_open_import_walk(memo, imp, source_dir, ritz_path,
-                                                found_via_ritz_path)
-    memo.remember_import(cache_key.as_view(), resolved.as_view(), *found_via_ritz_path)
-    resolved
-
-fn try_open_import_walk(memo: @&PathMemo, imp: *ImportPath, source_dir: StrView,
-                        ritz_path: StrView, found_via_ritz_path: *i32) -> String
-    *found_via_ritz_path = 0
-
-    # Declared namespaces first, as ritz0 checks its --deps first.
-    var dep_hit: String = try_open_dep_import(memo, imp)
-    if dep_hit.len() > 0
-        return dep_hit
-
-    # ritzlib imports skip source-dir and resolve only via RITZ_PATH.
-    let is_ritzlib: bool = import_is_ritzlib(imp)
-
-    # First try relative to source file (unless this is a ritzlib import),
-    # then the package's source roots, as ritz0 tries the importing file's
-    # directory before its --sources.  Past them we walk up the source_dir
-    # ancestry, probing `<ancestor>/<imp>.ritz` at each level, which resolves
-    # intra-project imports like `lib.m7m_types` (mausoleum) or `src.store`
-    # (nexus) from the project root, as ritz0's --project-root does.
-    # Cap the climb at 8 levels — workspace projects never go deeper.
-    if not is_ritzlib
-        var dir: StrView = source_dir
-        var levels: i32 = 0
-        while levels < 8
-            if dir.len <= 0
-                levels = 8
-            else
-                var candidate: String = build_import_path(dir, imp)
-                if probe_candidate(memo, candidate.as_view())
-                    return resolved_import_path(memo, candidate.as_view())
-                if levels == 0
-                    var root_hit: String = try_open_source_root_import(memo, imp)
-                    if root_hit.len() > 0
-                        return root_hit
-
-                # Climb to parent directory.
-                let parent: StrView = parent_dir_view(dir)
-                if parent.len == 0
-                    levels = 8
-                else
-                    if parent.len == dir.len
-                        # Defensive: parent didn't shrink — bail out.
-                        levels = 8
-                    else
-                        dir = parent
-                        levels += 1
-
-    # Then try each colon-separated entry in RITZ_PATH.
-    if ritz_path.len > 0
-        var remaining: StrView = ritz_path
-        while remaining.len > 0
-            var seg: StrView = remaining
-            var rest: StrView = strview_empty()
-            var had_delim: i32 = 0
-            match remaining.split_once(':')
-                Some(p) =>
-                    seg = p.before
-                    rest = p.after
-                    had_delim = 1
-                None => pass
-
-            if seg.len > 0
-                # Direct probe: <entry>/<pkg>/<rest>.ritz
-                # Required for ritzlib (laid out flat under <entry>/ritzlib/).
-                var candidate: String = build_import_path(seg, imp)
-                if probe_candidate(memo, candidate.as_view())
-                    *found_via_ritz_path = 1
-                    return candidate
-
-                # Workspace probes: <entry>/<pkg>/lib/<rest>.ritz and
-                # <entry>/<pkg>/src/<rest>.ritz. Mirrors ritz0's
-                # _auto_detect_dependencies_from_ritz_path: every workspace
-                # project (valet, zeus, nexus, mausoleum, tome, ...) puts its
-                # public API under one of `sources = [...]` in ritz.toml. We
-                # probe lib then src — those are the only two values used by
-                # the app stack, and ritz1 gets to skip the TOML parser.
-                var c_lib: String = build_import_path_with_sub(seg, imp, "lib")
-                if c_lib.len() > 0 and probe_candidate(memo, c_lib.as_view())
-                    *found_via_ritz_path = 1
-                    return c_lib
-
-                var c_src: String = build_import_path_with_sub(seg, imp, "src")
-                if c_src.len() > 0 and probe_candidate(memo, c_src.as_view())
-                    *found_via_ritz_path = 1
-                    return c_src
-
-            if had_delim == 0
-                # No more delimiters; we already tried `seg` (the full
-                # remaining view), so we're done.
-                remaining = strview_empty()
-            else
-                remaining = rest
-
-    string_new()
-
-# Append the human-readable dotted import path ("foo.bar.baz") to a String.
-fn append_import_display(s: *String, imp: *ImportPath)
-    var seg: *ImportPath = imp
-    while seg != null
-        s.push_span(Span<u8> { ptr: seg.segment.ptr, len: (seg.segment.len) as i64 })
-        if seg.next != null
-            s.push('.')
-        seg = seg.next
 
 # =============================================================================
 # Constant conflicts across files
@@ -875,79 +464,15 @@ fn merge_module_into(m: *Module, other: *Module)
         m.impls = other.impls
 
 # =============================================================================
-# Interface texts (G9c)
+# The parse of one file
 # =============================================================================
 #
-# ritz0 stores each module's interface as Ritz source next to its own
-# (pickled) interface: the module with every body strip_to_interface drops
-# turned into a declaration-only `fn ... = extern`, and its lines
-# emptied, so every kept line and column is the source's.  The format and
-# the key are defined in ritz0/module_interface.py ("Interface text"):
-#
-#   <store>/objects/<k[:2]>/<k>.rzi.ritz
-#   k = sha256_hex("ritz-iface-text-v3\n" + sha256_hex(source bytes))
-#   <store> = $RITZ_CACHE_DIR, else ~/.cache/ritz/cas, else
-#             /var/cache/ritz/cas (iface_store_root, as rz's ArtifactStore)
-#
-# The key holds the source's bytes only, never a path or a compiler, so an
-# import is lexed and parsed from its interface whenever one is stored,
-# under the import's real path for diagnostics.  On a miss the source is
-# parsed, and ritz1 stores its text (iface_text.ritz) for the
-# next compile, byte-identical to the one ritz0 writes.
-#
-# The file-level fast path records each import by its interface text
-# (dep_record_note below), so a body-only edit of an import that keeps its
-# text keeps the importer's sig valid (fn_cache sig_deps_unchanged).
-#
-# RITZ1_PARSE_LOG=<file> appends the path of every *source* this process
-# lexes and parses (the main file included, interface texts not), like
-# ritz0's RITZ0_PARSE_LOG.
-#
-# RITZ1_PARSE_ONLY=1 (or `--parse-only`) stops after the parse
-# and its alias second pass, before any check reads the AST, and reports the
-# lex and parse wall time to stderr.  See fn main.
-
-# The source at `file` as the compile first read it (a probe may have),
-# remembered in `memo`. None when it can't be read, already reported.
-fn source_text_of(memo: @&PathMemo, file: StrView) -> Option<SourceText>
-    match memo.source_of(file)
-        Some(known) => return Some(known)
-        None => pass
-    let src: Vec<u8> = read_source_file(file)
-    if src.len == 0
-        return None
-    Some(memo.remember_source(file, src.as_view().take(src.len - 1)))
-
-# The interface text stored for the source at `file`, looked up at
-# `text_path` (its iface_text_path) unless `memo` knows it. None when none
-# is stored.
-fn stored_iface_text(memo: @&PathMemo, file: StrView, source: @SourceText,
-                     text_path: @String) -> Option<StrView>
-    match source.iface
-        Stored(text) => return Some(text)
-        Unasked => pass
-    if text_path.len() == 0
-        return None
-    match read_text_file(text_path.as_view())
-        Some(text) => Some(memo.remember_iface(file, text.as_view().take(text.len - 1)))
-        None => None
-
-# RITZ1_PARSE_LOG: note that `path`'s source is being lexed and parsed.
-fn parse_log_note(path: StrView)
-    let log: StrView = env_get_or("RITZ1_PARSE_LOG", strview_empty())
-    if log.len == 0
-        return
-    var file: Fd = fd_open(log, O_WRONLY + O_CREAT + O_APPEND, 420).unwrap_or(fd_adopt(-1))
-    if not file.valid()
-        return
-    var line: String = string_new()
-    line.push_str(path)
-    line.push('\n')
-    file.write_str(line.as_view())
-    file.close()
+# RITZ1_PARSE_ONLY=1 (or `--parse-only`) stops after the parse, before any
+# check reads the AST, and reports the lex and parse wall time to stderr.
+# See fn main.
 
 # 1 when environment variable `name` holds a truthy value; 0 when it is
-# unset, empty or "0".  (RITZ1_PARSE_ONLY,.)
+# unset, empty or "0".  (RITZ1_PARSE_ONLY.)
 fn env_flag(name: StrView) -> bool
     let v: StrView = env_get_or(name, strview_empty())
     if v.len == 0
@@ -1021,66 +546,41 @@ fn iface_fix_extern_decls(m: *Module, text: StrView, src: StrView)
             mt = mt.next
         ib = ib.next
 
-# Read / tokenize / parse a single import: its stored interface text if
-# there is one, else its source.  Returns a parsed Module, or null on any
-# failure (already reported to stderr).  The texts the AST points into are
-# ctx.paths' copies, read once per compile: the second pass reads nothing.
-fn load_and_parse(ctx: @&ParseCtx, path: @&String) -> *Module
-    let file: StrView = path.as_view()
-    let source: SourceText = match source_text_of(@&ctx.paths, file)
-        Some(s) => s
-        None => return null
-    let src_text: StrView = source.src
-
-    # Its store key is a sha256 of the source, asked once the memo does not
-    # know the text: for the lookup and for the store on a miss.
-    let text_path: String = match source.iface
-        Stored(_) => string_new()
-        Unasked => iface_text_path(src_text)
-    let stored: Option<StrView> = stored_iface_text(@&ctx.paths, file, @source, @text_path)
-    let lex_text: StrView = stored.unwrap_or(src_text)
-    if stored.is_none()
-        parse_log_note(file)
-
-    var tokens: Vec<Token> = vec_with_cap<Token>(24000)
-    let lex_err: i32 = tokenize(ctx, file, lex_text, @tokens)
-    if lex_err > 0
+# The import at `at` of the closure, parsed from the tokens closure_scan
+# lexed, which are freed here. Null on any failure (already reported).
+fn parse_import(ctx: @&ParseCtx, closure: @&Closure, at: i64) -> *Module
+    let file: StrView = closure.modules[at].path
+    if not closure.modules[at].lex_errors.is_empty()
+        report_lex_errors(@closure.modules[at])
         err2("Lexer errors in: ", file)
         return null
 
-    # A miss: the interface text, from the tokens as the lexer made them.
-    var made: Vec<u8> = vec_new<u8>()
-    var made_ok: bool = false
-    if stored.is_none() and iface_text_build(src_text, @tokens, @&made) == 0
-        made_ok = true
-
-    # the twins this file sees, renamed for the second pass;
-    # after the interface text is made, which keeps the source's names.
-    twin_rename_tokens(ctx, file, @tokens)
-
-    # Name the file in parse diagnostics.
-    parser_set_source_file(ctx, file)
-    let mod: *Module = parse_tokens(ctx, @tokens)
+    let mod: *Module = parse_file(ctx, @&closure.modules[at])
     if mod == null
         err2("Parse error in: ", file)
         return null
-    # The cached IR depends on the interface text: the
-    # one read, or the one stored now.  If none could be stored, on the
-    # source's bytes, which fn_cache's check reads when there is no text.
-    var dep_text: StrView = src_text
-    match stored
-        Some(text) =>
-            iface_fix_extern_decls(mod, text, src_text)
-            dep_text = text
-        None =>
+    # The cached IR depends on the interface text: the one read, or the one
+    # stored now.  If none could be stored, on the source's bytes, which
+    # fn_cache's check reads when there is no text.
+    let src: StrView = closure.modules[at].src
+    match @closure.modules[at].iface
+        Stored(text) =>
+            iface_fix_extern_decls(mod, text, src)
+            dep_record_note(@&ctx.paths, file, text)
+        Made(text) =>
             # Stored only once the source has parsed, as ritz0 does.
-            if made_ok and iface_text_store(@text_path, made.as_view())
-                dep_text = ctx.paths.remember_iface(file, made.as_view())
+            if iface_text_store(@closure.modules[at].store_path, text.as_view())
+                dep_record_note(@&ctx.paths, file, text.as_view())
+            else
+                dep_record_note(@&ctx.paths, file, src)
+        Unmade => dep_record_note(@&ctx.paths, file, src)
     if not add_enum_from_fns(ctx, mod, file)
         return null
-
-    dep_record_note(@&ctx.paths, file, dep_text)
     mod
+
+fn report_lex_errors(m: @ModuleText)
+    for i in 0..m.lex_errors.len()
+        eprintln_string(@m.lex_errors[i])
 
 # =============================================================================
 # Module interfaces (G9b)
@@ -1102,7 +602,7 @@ fn load_and_parse(ctx: @&ParseCtx, path: @&String) -> *Module
 # on what ritz0's interface hash covers, which is what build.py keys ritz1
 # objects on (cas_module_key).
 #
-# An import read from its interface text (load_and_parse) holds
+# An import read from its interface text (parse_import) holds
 # `= extern` declarations where the bodies were; they share the same
 # stripped_body() sentinel, so stripping it again changes nothing.
 
@@ -1136,15 +636,15 @@ fn strip_to_interface(ctx: @&ParseCtx, m: *Module)
 
 # Resolve imports recursively, merging into the main module.
 # `m_path` is m's own file (check_fn_conflicts' ordering).
-fn resolve_imports(ctx: @&ParseCtx, m: *Module, m_path: StrView, source_dir: StrView, ritz_path: StrView) -> bool
+fn resolve_imports(ctx: @&ParseCtx, closure: @&Closure, m: *Module, m_path: StrView,
+                   source_dir: StrView, ritz_path: StrView) -> bool
     var m_key: String = import_key_in(@&ctx.paths, m_path)
     let vm: *VisMod = vis_module(ctx, m_key.as_view())
+    vis_edges_reset(vm)
     var imp: *ImportDecl = m.imports
     while imp != null
         # Find the import file.
-        var found_via_ritz_path: i32 = 0
-        var path: String = try_open_import(@&ctx.paths, imp.path, source_dir, ritz_path,
-                                           @found_via_ritz_path)
+        var path: String = try_open_import(@&ctx.paths, imp.path, source_dir, ritz_path)
         if path.is_empty()
             var msg: String = string_from("Cannot find module: ")
             append_import_display(@msg, imp.path)
@@ -1156,15 +656,20 @@ fn resolve_imports(ctx: @&ParseCtx, m: *Module, m_path: StrView, source_dir: Str
         var key: String = import_key_in(@&ctx.paths, path.as_view())
         vis_edge(ctx, vm, key.as_view(), imp)
         let import_vm: *VisMod = vis_module(ctx, key.as_view())
-        if was_import_processed(@ctx.paths, @key)
+        let at: i64 = match closure.find(key.as_view())
+            Some(place) => place
+            None =>
+                err2("Error: Cannot open file: ", path.as_view())
+                return false
+        if closure.modules[at].merged
             imp = imp.next
             continue
-        mark_import_processed(@&ctx.paths, key)
+        closure.modules[at].merged = true
 
         let decl_mark: i32 = type_decl_log_count(ctx)
         let trait_mark: i32 = trait_declared_count(ctx)
         let gated_mark: i32 = gated_decl_count(ctx)
-        let import_module: *Module = load_and_parse(ctx, @&path)
+        let import_module: *Module = parse_import(ctx, closure, at)
         if import_module == null
             return false
         strip_to_interface(ctx, import_module)
@@ -1187,7 +692,7 @@ fn resolve_imports(ctx: @&ParseCtx, m: *Module, m_path: StrView, source_dir: Str
         # special-cases ritzlib.* and skips source_dir for those, so
         # they continue to flow through RITZ_PATH.
         let child_dir: StrView = path_dir(path.as_view())
-        if not resolve_imports(ctx, import_module, path.as_view(), child_dir, ritz_path)
+        if not resolve_imports(ctx, closure, import_module, path.as_view(), child_dir, ritz_path)
             return false
 
         if check_const_conflicts(m, import_module, path.as_view(), m_path)
@@ -1476,15 +981,14 @@ fn print_usage()
     eprintln("              [--no-red-zone] [--dep <name>=<dir>]... [--source-root <dir>]...")
     eprintln("       ritz1 -- <input.ritz>")
 
-# Parse the main file's tokens, mark its fns local, and resolve (parse and
+# Parse the input's tokens, mark its fns local, and resolve (parse and
 # merge) its imports.  Returns null on any failure (already reported).
-# Called twice when the first pass records a type alias.
-fn parse_program(ctx: @&ParseCtx, tokens: [Token], input_path: StrView, source_dir: StrView, ritz_path: StrView) -> *Module
-    # Parse
-    parser_set_source_file(ctx, input_path)
+fn parse_program(ctx: @&ParseCtx, closure: @&Closure, input_path: StrView,
+                 source_dir: StrView, ritz_path: StrView) -> *Module
+
     let decl_mark: i32 = type_decl_log_count(ctx)
     let alias_mark: i32 = alias_use_count(ctx)
-    let m: *Module = parse_tokens(ctx, tokens)
+    let m: *Module = parse_file(ctx, @&closure.modules[0])
     vis_alias_uses_set(ctx, alias_mark, alias_use_count(ctx))
     if m == null
         return null
@@ -1530,20 +1034,14 @@ fn parse_program(ctx: @&ParseCtx, tokens: [Token], input_path: StrView, source_d
     # conflict with themselves.
     var main_key: String = import_key_in(@&ctx.paths, input_path)
     let main_vm: *VisMod = vis_module(ctx, main_key.as_view())
-    vis_edges_reset(main_vm)   # a second pass lists its imports afresh
     vis_names(ctx, main_vm, m)   # before its imports merge in
     vis_type_names(ctx, main_vm, decl_mark)   # its enums and aliases
-    mark_import_processed(@&ctx.paths, main_key)
-    if not resolve_imports(ctx, m, input_path, source_dir, ritz_path)
+    closure.modules[0].merged = true
+    if not resolve_imports(ctx, closure, m, input_path, source_dir, ritz_path)
         eprintln("Error: Import resolution failed")
         return null
     keep_one_fn(@&ctx.paths.keys, m)   # one of each name the input sees
     keep_one_global(m)   # likewise each global
-    # two definitions of one type name conflict only where a
-    # file sees both; a twin the input doesn't see is renamed by the second
-    # pass (main), so this pass's other checks see both under one name.
-    if type_twins_settle(ctx, m, input_path)
-        return null
     # every struct of the closure is noted now, gated out or not.
     if struct_variants_check(ctx)
         return null
@@ -1584,19 +1082,21 @@ pub fn main(argv: Span<StrView>) -> i32
                                           edge_counters)
 
     # Read source file
-    var src: Vec<u8> = read_source_file(args.input_path)
-    if src.len == 0
-        return 1
-    # The source's text, without the NUL read_source_file appends.
+    let src: Vec<u8> = match read_text_file(args.input_path)
+        Some(bytes) => bytes
+        None =>
+            err2("Error: Cannot open file: ", args.input_path)
+            return 1
+    # The source's text, without the NUL read_text_file appends.
     let src_text: StrView = src.as_view().take(src.len - 1)
 
     # The interface text alone: lexed, never parsed.
     if args.iface_text == 1
         var itoks: Vec<Token> = vec_with_cap<Token>(24000)
-        if tokenize(ctx, args.input_path, src_text, @itoks) > 0
+        if tokenize(ctx, args.input_path, src_text, @&itoks) > 0
             return 1
         var itext: Vec<u8> = vec_new<u8>()
-        if iface_text_build(src_text, @itoks, @&itext) < 0
+        if iface_text_build(src_text, @itoks, @&itext).is_none()
             err2("Error: a declared fn has no body lines in: ", args.input_path)
             return 1
         if not write_output_file(args.output_path, itext.as_view())
@@ -1623,77 +1123,36 @@ pub fn main(argv: Span<StrView>) -> i32
         println_string(@skip_msg)
         return 0
 
-    # Tokenize. Typical compiler input files produce under 20K tokens;
-    # bigger files realloc organically.
-    parse_log_note(args.input_path)
-    var tokens: Vec<Token> = vec_with_cap<Token>(24000)
+    let ritz_path: StrView = normalize_ritz_path(args.ritz_path)
     let lex_start: i64 = if parse_only == 1 then now_nanos() else 0
-    let lex_errors: i32 = tokenize(ctx, args.input_path, src_text, @tokens)
+    let input_key: String = import_key_in(@&ctx.paths, args.input_path)
+    let input: ModuleText = input_text(ctx, input_key.as_view(), args.input_path, src_text)
     let lex_end: i64 = if parse_only == 1 then now_nanos() else 0
+    let lex_errors: i64 = input.lex_errors.len()
     if lex_errors > 0
-        var msg: String = string_from("Lexer errors: ")
-        msg.push_i64(lex_errors as i64)
-        eprintln_string(@msg)
+        report_lex_errors(@input)
+        eprint("Lexer errors: {lex_errors}\n")
         return 1
 
     # Get source directory for relative imports
     let source_dir: StrView = path_dir(args.input_path)
-    let ritz_path: StrView = normalize_ritz_path(args.ritz_path)
 
     # Parse this file and everything it imports.
     let parse_start: i64 = if parse_only == 1 then now_nanos() else 0
-    var m: *Module = parse_program(ctx, @tokens, args.input_path, source_dir, ritz_path)
+    var closure: Closure = match closure_scan(ctx, input, ritz_path)
+        Some(scanned) => scanned
+        None => return 1
+    let m: *Module = parse_program(ctx, @&closure, args.input_path, source_dir, ritz_path)
     if m == null
         return 1
-
-    # type aliases resolve at parse time (type_named replays the
-    # target's parse state).  The first pass can't see an alias used before
-    # its declaration, or declared in an imported module (imports are parsed
-    # after their importer), so if it recorded any alias, parse everything
-    # again with the alias table populated.  Programs without aliases (ritz1
-    # itself included) pay nothing.
-    # likewise an array length naming a const the first pass
-    # hadn't parsed yet (imported, or declared later): the second pass folds
-    # it against every const the first one merged.
-    # likewise a twin type to rename (type_twins.ritz).
-    # the second pass parses an importer before its imports, so
-    # it can replay an alias's first-pass snapshot (`[N]u8` with an imported
-    # N, not folded yet) before the alias's own file records the folded one.
-    # alias_stale() says a use did; parse once more, against settled aliases.
-    # Each such pass settles at least one more alias (an alias of an alias,
-    # each in its own module, settles one link per pass), so the alias count
-    # plus two passes always suffice; past that the table is cycling.
-    var passes: i32 = 1
-    var again: bool = type_alias_count(ctx) > 0 or array_len_pending(ctx) > 0 or twin_renames_pending(ctx)
-    while again
-        again = false
-        alias_stale_clear(ctx)
-        array_len_seed(ctx, m.constants)
-        ctx.paths.merged.clear()
-        dep_record_reset(@&ctx.paths)
-        enum_program_reset(ctx)
-        tuple_regs_reset(ctx)
-        tn_notes_reset(ctx)
-        test_fns_reset(ctx)
-        struct_variants_reset(ctx)
-        named_forms_reset(ctx)
-        # Fresh views: ritz0's move checker treats StrView as move-only
-        # so the first pass's copies can't be passed again.
-        let source_dir2: StrView = path_dir(args.input_path)
-        let ritz_path2: StrView = normalize_ritz_path(args.ritz_path)
-        m = parse_program(ctx, @tokens, args.input_path, source_dir2, ritz_path2)
-        if m == null
-            return 1
-        passes = passes + 1
-        again = alias_stale(ctx) and passes < type_alias_count(ctx) + 2
     if alias_stale(ctx)
         # Never emit what a stale snapshot built (a `[0 x T]` global).
-        eprintln("error: type aliases did not settle: a use keeps replaying a changed alias")
+        eprintln("error: type aliases did not settle: a use replayed an alias another declaration changed")
         return 1
     let parse_end: i64 = if parse_only == 1 then now_nanos() else 0
     twin_variant_views(ctx, m)
 
-    # RITZ1_PARSE_ONLY: the parse phase, alias second pass
+    # RITZ1_PARSE_ONLY: the parse phase, the scan of the imports
     # included, is done; every phase after this point reads the AST.  Report
     # the wall time and stop with success, writing neither IR nor a sig.
     if parse_only == 1
@@ -1703,7 +1162,9 @@ pub fn main(argv: Span<StrView>) -> i32
         # (ritzlib.timer imports its impls), and the seed that builds stage 1
         # may predate show's Result (TOOLCHAIN.md, "Seeding the bootstrap").
         var times: String = string_new()
-        format_into(@&times, " lex_ns={lex_end - lex_start} parse_ns={parse_end - parse_start}\n")
+        format_into(@&times, " lex_ns={lex_end - lex_start} parse_ns={parse_end - parse_start}")
+        let files: i64 = closure.modules.len()
+        format_into(@&times, " files={files} lexes={ctx.files_lexed} parses={ctx.files_parsed}\n")
         eprint_string(@times)
         return 0
 
