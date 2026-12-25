@@ -180,6 +180,24 @@ def test_noop_rebuild_compiles_nothing(tree: Path) -> None:
 
 
 @pytest.mark.integration
+def test_a_module_the_compiler_skips_is_not_compiled_again(tree: Path) -> None:
+    """A source newer than its .ll with the same text: ritz0's cache answers
+    and leaves the .ll as it was. One make settles it, not every make."""
+    log = tree / "asked.log"
+    skipping = tree / "skipping_ritz0.sh"
+    skipping.write_text(f'#!/bin/sh\necho "$1" >> {log}\n')
+    skipping.chmod(0o755)
+    _make_newer(tree, tree / "ritz1" / "src" / "tokens_gen.ritz")
+    first = _make_proc(tree, f"RITZ0={skipping}")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "src/tokens_gen.ritz" in log.read_text().split()
+    log.unlink()
+    second = _make_proc(tree, f"RITZ0={skipping}")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert not log.exists(), log.read_text()
+
+
+@pytest.mark.integration
 def test_struct_change_rebuilds_every_importer(tree: Path) -> None:
     _edit_struct(tree / "ritz1" / "src" / "ast.ritz")
     compiled = set(_make(tree))

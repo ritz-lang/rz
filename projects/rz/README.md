@@ -142,16 +142,25 @@ Both native builds compile through it (`lib/object_cache.ritz`, AGAST #6091):
 the host pipeline (`src/build_compile.ritz`, glue in `src/build_cache.ritz`)
 and the Harland dev box's (`src/guest_build.ritz`, `Plan.run_through`). A
 module's key covers the compiler's bytes, the object producer, the flags and
-target, and the source digest of the module and every file of its import
-closure, so ritzlib's objects are built once per machine and every package
-and worktree after the first links them from the store. It names each file as
-the compiler names it in the file's private symbols: below its package or
-checkout, else below the longest import search path entry holding it. Two
+target, the source digest of the module and a digest of every file of its
+import closure, so ritzlib's objects are built once per machine and every
+package and worktree after the first links them from the store. It names each
+file as the compiler names it in the file's private symbols: below its package
+or checkout, else below the longest import search path entry holding it. Two
 packages that reach one ritzlib by search paths that name it differently
 therefore keep separate objects, which would not link together. A build that
 reuses any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
-are not cas.py's (imports are digested by source, and `emit` names the native
-producer), so neither CLI is handed an object the other built another way.
+are not cas.py's (`emit` names the native producer, and imports may be
+digested by interface text), so neither CLI is handed an object the other
+built another way.
+
+Under ritz1 an import's digest is of its interface text (`ritz1 --iface-text`,
+the source with the bodies no importer compiles left out), which is all of it
+an importer's object depends on: an edit inside such a body recompiles its own
+module only. `lib/interface_digest.ritz` asks the compiler once per source and
+records the answer in the store. Under any other compiler the digest is of the
+source.
+
 On the host a target keys all its modules before a worker starts, reading each
 source once (`src/import_resolver.ritz`'s `ClosureFinder`), copies the stored
 objects itself and forks a worker only for a miss. A worker stores its object

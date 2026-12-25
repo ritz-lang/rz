@@ -115,6 +115,7 @@ def canonical(config: dict) -> dict:
                 "no-red-zone": flags.get("no-red-zone", False),
                 "stack-protector": flags.get("stack-protector", False),
                 "pic": flags.get("pic", False),
+                "opt-level": flags.get("opt-level"),
             },
         })
 

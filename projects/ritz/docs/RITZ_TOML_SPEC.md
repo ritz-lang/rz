@@ -165,6 +165,7 @@ Code generation.
 | `no-red-zone` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Disable the red zone. |
 | `stack-protector` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Pass the compiler `--stack-protector`: every function but a `[[naked]]` one gets LLVM `sspstrong`. The binary must define `__stack_chk_guard` and `__stack_chk_fail`. |
 | `pic` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Position-independent code. |
+| `opt-level` | integer |  | `projects/ritz/manifest.py plan_binaries` | LLVM optimisation level, 0-3, of this binary's objects. A hosted binary's are `-O2` without it, whatever the profile says; at 0 they are rllvm's, built in a fraction of the time. A freestanding binary's level is this in place of the profile's (a Harland program's is still at least 2). |
 
 ### `[indium]`
 

@@ -32,6 +32,7 @@ fn show_splash(file: [u8])
 | `imaging.decode` | `decode_image(bytes)` picks the decoder by signature; `decode_frames(bytes, limits) -> Result<ImageFrames, ImageError>` keeps an animated GIF's frames, `ImageFrames` (`frames`, `looping`, `ImageFrames.still(image)`), `ImageFrame` (`image`, `delay_ms`), `FrameLimits` (`max_bytes`, `max_frames`); `sniff_format(bytes) -> Option<ImageFormat>`; `format_for_extension(ext) -> Option<ImageFormat>` for a file name |
 | `imaging.png_decode` | `png_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.png_encode` | `png_encode(@image) -> Result<Vec<u8>, ImageError>` |
+| `imaging.golden` | `matches_golden(@image, path)`, for a test: fails unless `image` is the PNG at `path`; `GOLDEN_BLESS=1` writes it instead |
 | `imaging.jpeg_decode` | `jpeg_decode(bytes) -> Result<Image, ImageError>`; `JpegDecoder` (`new()`, `decode_into(bytes, @&image) -> Result<i64, ImageError>`, the bytes used) |
 | `imaging.jpeg_markers` | `is_jpeg(bytes)`, `MarkerReader` |
 | `imaging.mjpeg` | `MjpegDecoder` (`new()`, `decode_into(packet, @&frame)`); `field_order(bytes) -> FieldOrder` |

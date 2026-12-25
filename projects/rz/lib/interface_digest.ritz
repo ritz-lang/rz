@@ -1,0 +1,114 @@
+# interface_digest.ritz - what an importer's object can see of a module.
+#
+# ritz1 parses an import from its interface text: the source with the body of
+# every fn an importer does not instantiate emptied, its lines kept
+# (ritz1/src/iface_text.ritz). An importer's object therefore depends on that
+# text and not on the source, and a key that digests imports by it survives
+# an edit inside a fn body.
+#
+# The text is the compiler's own answer (`ritz1 --iface-text`), asked once
+# per compiler and source and recorded in the shared store. A module it makes
+# no text of is digested by its source, which is always enough.
+#
+# A header the text ends in `= extern` reads the same whether the source
+# declares the fn or defines it, and ritz1 tells the two apart by the
+# source's line. So the digest covers which source lines say `= extern` too.
+
+import ritzlib.fs { read_file, write_file }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore, discard }
+
+# The key-material name of this digest (`Flags.with_deps`), and part of every
+# record's key: a digest made another way needs another name.
+pub const INTERFACE_SCHEMA: StrView = "rz-interface-text-v1"
+# The store extension of a recorded digest.
+const DIGEST_EXT: StrView = "rzid"
+const EXTERN_MARK: StrView = "= extern"
+const SHA256_HEX_LEN: i64 = 64
+
+# Reads interface digests through one compiler.
+pub struct InterfaceDigester
+    compiler: String        # a ritz1 binary
+    compiler_fp: String     # its identity
+
+impl InterfaceDigester
+    pub fn new(compiler: StrView, compiler_fp: StrView) -> InterfaceDigester
+        InterfaceDigester {
+            compiler: string_from(compiler),
+            compiler_fp: string_from(compiler_fp),
+        }
+
+    # The interface digest of the module whose text is `source` and whose
+    # sha256 is `source_digest`: the one recorded in `store`, else made by
+    # the compiler and recorded.
+    pub fn digest(self: @InterfaceDigester, store: @ArtifactStore, source: StrView,
+                  source_digest: StrView) -> String
+        let key: String = self.record_key(source_digest)
+        match read_file(store.path(key.as_view(), DIGEST_EXT).as_view())
+            Ok(record) =>
+                if record.len() == SHA256_HEX_LEN
+                    return record
+            Err(_) => pass
+        let made: String = match self.interface_text(store, key.as_view(), source)
+            Some(text) => interface_digest(text.as_view(), source)
+            None => return string_from(source_digest)
+        # A digest that can't be recorded is made again by the next build.
+        match store.put_bytes(key.as_view(), DIGEST_EXT, made.as_view())
+            Ok(_) => pass
+            Err(_) => pass
+        made
+
+    fn record_key(self: @InterfaceDigester, source_digest: StrView) -> String
+        var material: String = string_from(INTERFACE_SCHEMA)
+        for field in [self.compiler_fp.as_view(), source_digest]
+            material.push(0)
+            material.push_str(field)
+        sha256_hex(material.as_view())
+
+    # The interface text of `source`, or None when the compiler makes none.
+    # It reads a private copy, so an edit to the module meanwhile can't put
+    # one source's text under another's key.
+    fn interface_text(self: @InterfaceDigester, store: @ArtifactStore, key: StrView,
+                      source: StrView) -> Option<String>
+        let copy: String = store.private_path(key, "ritz").ok()?
+        let text: String = store.private_path(key, "text").ok()?
+        var read: Option<String> = None
+        if write_file(copy.as_view(), source).is_ok() and self.run(copy.as_view(), text.as_view())
+            read = read_file(text.as_view()).ok()
+        discard(copy.as_view())
+        discard(text.as_view())
+        read
+
+    # True when the compiler wrote the interface text of the file at
+    # `source` to `out`.
+    fn run(self: @InterfaceDigester, source: StrView, out: StrView) -> bool
+        match spawn(self.compiler.as_view(), [source, "-o", out, "--iface-text"])
+            Ok(started) =>
+                var compiler: Process = started
+                # Its report is the compile's to print; read so it never blocks.
+                compiler.read_stdout_all()
+                compiler.read_stderr_all()
+                match compiler.wait()
+                    Ok(result) => result.success()
+                    Err(_) => false
+            Err(_) => false
+
+# The sha256 of an interface `text` and of which lines of `source`, the
+# module it was made from, say `= extern`.
+pub fn interface_digest(text: StrView, source: StrView) -> String
+    var material: String = string_from(text)
+    material.push(0)
+    var line_number: i64 = 0
+    var rest: StrView = source
+    while rest.len > 0
+        let line: StrView = rest.take(rest.find_byte('\n'))
+        line_number += 1
+        if line.contains(EXTERN_MARK)
+            format_into(@&material, "{line_number}\n")
+        rest = rest.skip(line.len + 1)
+    sha256_hex(material.as_view())

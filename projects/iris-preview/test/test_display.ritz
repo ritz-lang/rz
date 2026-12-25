@@ -1,0 +1,174 @@
+# The in-memory display: what a commit shows, when a buffer is to be had,
+# and what a configure changes.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import imaging.image { Image, Rgba }
+import iris_preview.display { PreviewDisplay }
+import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort }
+import prism.types.hints { SizeHints }
+import prism.types.rect { Rect, Size }
+
+const WIDTH: u32 = 8
+const HEIGHT: u32 = 4
+const WHITE: u8 = 255
+
+# A display the app has acknowledged at WIDTH by HEIGHT.
+[[test_helper]]
+fn configured() -> PreviewDisplay
+    var display: PreviewDisplay = PreviewDisplay.new()
+    display.configure(Size.new(WIDTH, HEIGHT), 1)
+    match display.poll()
+        Some(event) =>
+            match event
+                Configure(c) => display.ack_configure(c.serial)
+                _ =>
+                    assert false, "the event is the configure"
+        None =>
+            assert false, "a configure is an event"
+    display
+
+# The idle buffer; fails the calling test when there is none.
+[[test_helper]]
+fn lent(display: @&PreviewDisplay) -> Buffer
+    let buffer: Option<Buffer> = display.acquire()
+    assert buffer.is_some(), "a buffer is idle"
+    buffer.unwrap()
+
+# Fills the buffer with `value` and commits it with `damage`.
+[[test_helper]]
+fn fill(display: @&PreviewDisplay, value: u8, damage: [Rect])
+    let buffer: Buffer = lent(display)
+    let pixels: [u8] = buffer.pixels()
+    for i in 0..pixels.len
+        pixels[i] = value
+    assert display.commit(buffer.id(), damage).is_ok(), "the commit is taken"
+
+# How many pixels of the frame on show are white.
+[[test_helper]]
+fn white(display: @PreviewDisplay) -> i64
+    let shown: Option<Image> = display.frame()
+    assert shown.is_some(), "a frame is on show"
+    let frame: Image = shown.unwrap()
+    var n: i64 = 0
+    for i in 0..(frame.width * frame.height)
+        if frame.bytes()[i * 4] == WHITE
+            n += 1
+    n
+
+[[test]]
+fn test_display_has_no_buffer_until_a_configure_is_acknowledged() -> i32
+    var display: PreviewDisplay = PreviewDisplay.new()
+    assert display.acquire().is_none(), "not configured"
+    display.configure(Size.new(WIDTH, HEIGHT), 1)
+    assert display.acquire().is_none(), "not acknowledged"
+    display.ack_configure(9)
+    assert display.acquire().is_none(), "another serial acknowledges nothing"
+    display.ack_configure(1)
+    let buffer: Buffer = lent(@&display)
+    assert buffer.width() == 8
+    assert buffer.height() == 4
+    0
+
+[[test]]
+fn test_display_shows_only_the_damage_a_commit_names() -> i32
+    var display: PreviewDisplay = configured()
+    fill(@&display, WHITE, [Rect.new(1, 1, 2, 2)])
+    assert white(@display) == 4, "two by two of a buffer all white"
+    fill(@&display, WHITE, [Rect.new(5, 0, 1, 1), Rect.new(7, 3, 1, 1)])
+    assert white(@display) == 6, "each area of the second commit"
+    fill(@&display, 0, [])
+    assert white(@display) == 6, "no damage changes nothing on show"
+    assert display.commits() == 3
+    0
+
+[[test]]
+fn test_display_holds_damage_to_the_surface() -> i32
+    var display: PreviewDisplay = configured()
+    fill(@&display, WHITE, [Rect.new(-3, -3, 4, 4), Rect.new(7, 3, 50, 50), Rect.new(20, 20, 2, 2)])
+    assert white(@display) == 2, "the corner each one reaches"
+    0
+
+[[test]]
+fn test_display_refuses_a_commit_of_a_buffer_not_lent() -> i32
+    var display: PreviewDisplay = configured()
+    match display.commit(1, [])
+        Ok(_) =>
+            assert false, "nothing was acquired"
+        Err(e) =>
+            assert e == DisplayError.NoBuffer, "no buffer is out"
+    let buffer: Buffer = lent(@&display)
+    match display.commit(buffer.id() + 1, [])
+        Ok(_) =>
+            assert false, "no such buffer"
+        Err(e) =>
+            assert e == DisplayError.NoBuffer, "no such buffer"
+    assert display.frame().is_none(), "neither was a commit"
+    0
+
+[[test]]
+fn test_display_given_back_takes_no_frame() -> i32
+    var display: PreviewDisplay = configured()
+    let buffer: Buffer = lent(@&display)
+    display.destroy_surface()
+    match display.commit(buffer.id(), [])
+        Ok(_) =>
+            assert false, "the surface is gone"
+        Err(e) =>
+            assert e == DisplayError.Closed, "the surface is gone"
+    assert display.acquire().is_none(), "and lends nothing"
+    0
+
+[[test]]
+fn test_display_configure_starts_a_blank_frame() -> i32
+    var display: PreviewDisplay = configured()
+    fill(@&display, WHITE, [Rect.new(0, 0, WIDTH, HEIGHT)])
+    display.configure(Size.new(3, 2), 2)
+    display.ack_configure(2)
+    assert display.size().width == 3
+    assert display.size().height == 2
+    assert display.frame().is_none(), "nothing drawn at the new size"
+    0
+
+[[test]]
+fn test_display_frame_has_straight_alpha() -> i32
+    var display: PreviewDisplay = configured()
+    let buffer: Buffer = lent(@&display)
+    let half_red: [4]u8 = [128, 0, 0, 128]
+    let _ = buffer.pixels().copy_from(@half_red)
+    assert display.commit(buffer.id(), [Rect.new(0, 0, 1, 1)]).is_ok(), "committed"
+    let shown: Option<Image> = display.frame()
+    assert shown.is_some(), "a frame is on show"
+    let pixel: Rgba = shown.unwrap().pixel(0, 0).unwrap()
+    assert pixel.r == 255, "full red, half covering"
+    assert pixel.a == 128
+    0
+
+[[test]]
+fn test_display_answers_a_paste_as_an_empty_clipboard() -> i32
+    var display: PreviewDisplay = PreviewDisplay.new()
+    display.request_text()
+    match display.poll()
+        Some(event) =>
+            match event
+                ClipboardRefused(_) => pass
+                _ =>
+                    assert false, "a refusal"
+        None =>
+            assert false, "an answer waits"
+    assert display.poll().is_none(), "and nothing else"
+    assert display.receive_text(1).is_err(), "nothing to read"
+    assert display.send_text(1, "copied").is_err(), "nowhere to write"
+    0
+
+[[test]]
+fn test_display_keeps_the_size_hint() -> i32
+    var display: PreviewDisplay = PreviewDisplay.new()
+    assert display.size_hint().is_none(), "none sent"
+    display.set_size_hint(SizeHints.fixed(Size.new(30, 20)))
+    match display.size_hint()
+        Some(hint) =>
+            assert hint.preferred().width == 30
+        None =>
+            assert false, "the hint is kept"
+    0

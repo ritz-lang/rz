@@ -13,6 +13,8 @@
 # the time it takes reveals nothing of a secret it hashes.
 
 import ritzlib.ascii { ascii_hex_digit }
+import ritzlib.cpu { cpuid }
+import ritzlib.option { Option }
 import ritzlib.string { String, string_with_cap }
 import ritzlib.strview { StrView }
 
@@ -41,16 +43,100 @@ const K: [64]u32 = [
 fn rotr(x: u32, n: u32) -> u32
     (x >> n) | (x << (32 - n))
 
+# The big-endian word at `at`.
+fn word_at(bytes: [u8], at: i64) -> u32
+    let b0: u32 = bytes[at] as u32
+    let b1: u32 = bytes[at + 1] as u32
+    let b2: u32 = bytes[at + 2] as u32
+    let b3: u32 = bytes[at + 3] as u32
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+# How this CPU compresses a block.
+enum Compressor
+    Rounds          # `block`, on any CPU
+    ShaExtensions   # `blocks_sha_ni`, on one with the SHA instructions
+
+# CPUID says which, once: under a hypervisor each CPUID is a trap. Threads
+# that race to ask store the same answer.
+var g_compressor: Option<Compressor> = None
+
+const LEAF_MAX: u32 = 0
+const LEAF_EXTENDED: u32 = 7
+const EBX_SHA: u32 = 1 << 29               # CPUID.7.0:EBX bit 29
+
+fn compressor() -> Compressor
+    match g_compressor
+        Some(known) => return known
+        None => pass
+    let has_sha: bool = (cpuid(LEAF_MAX, 0).eax >= LEAF_EXTENDED
+                         and (cpuid(LEAF_EXTENDED, 0).ebx & EBX_SHA) != 0)
+    let found: Compressor = if has_sha then Compressor.ShaExtensions else Compressor.Rounds
+    g_compressor = Some(found)
+    found
+
+impl Compressor
+    # Absorb `bytes`, whole 64-byte blocks, into the state `h`.
+    fn absorb(self: Compressor, h: @&[8]u32, bytes: [u8])
+        match self
+            ShaExtensions => blocks_sha_ni(h, bytes)
+            Rounds =>
+                for i in 0..(bytes.len / BLOCK_BYTES)
+                    block(h, bytes.slice(i * BLOCK_BYTES, (i + 1) * BLOCK_BYTES))
+
+# Absorb `bytes`, whole 64-byte blocks, into `h` on a CPU with the SHA
+# instructions, which want the state as two vectors, {f, e, b, a} and
+# {h, g, d, c} from the lowest lane, and run two rounds each. The four `w`
+# vectors are the 16 words of the message schedule the next rounds need.
+fn blocks_sha_ni(h: @&[8]u32, bytes: [u8])
+    var abef_words: [4]u32 = [h[5], h[4], h[1], h[0]]
+    var cdgh_words: [4]u32 = [h[7], h[6], h[3], h[2]]
+    var abef: v4i32 = lanes(@abef_words, 0)
+    var cdgh: v4i32 = lanes(@cdgh_words, 0)
+    var at: i64 = 0
+    while at < bytes.len
+        var words: [16]u32
+        for i in 0..16
+            words[i] = word_at(bytes, at + i * 4)
+        var w0: v4i32 = lanes(@words, 0)
+        var w1: v4i32 = lanes(@words, 4)
+        var w2: v4i32 = lanes(@words, 8)
+        var w3: v4i32 = lanes(@words, 12)
+        let abef_before: v4i32 = abef
+        let cdgh_before: v4i32 = cdgh
+        for i in 0..16
+            let keyed: v4i32 = simd_add(w0, lanes(@K, i * 4))
+            cdgh = sha256rnds2(cdgh, abef, keyed)
+            abef = sha256rnds2(abef, cdgh, simd_shuffle(keyed, keyed, 2, 3, 2, 3))
+            let sum: v4i32 = simd_add(sha256msg1(w0, w1), simd_shuffle(w2, w3, 1, 2, 3, 4))
+            w0 = w1
+            w1 = w2
+            w2 = w3
+            w3 = sha256msg2(sum, w3)
+        abef = simd_add(abef, abef_before)
+        cdgh = simd_add(cdgh, cdgh_before)
+        at += BLOCK_BYTES
+    simd_storeu(@abef_words[0] as *i32, abef)
+    simd_storeu(@cdgh_words[0] as *i32, cdgh)
+    h[0] = abef_words[3]
+    h[1] = abef_words[2]
+    h[2] = cdgh_words[3]
+    h[3] = cdgh_words[2]
+    h[4] = abef_words[1]
+    h[5] = abef_words[0]
+    h[6] = cdgh_words[1]
+    h[7] = cdgh_words[0]
+
+# The four words from `at`, the first in the lowest lane.
+[[inline]]
+fn lanes(words: [u32], at: i64) -> v4i32
+    simd_loadu(@words[at] as *i32)
+
 # Absorb one 64-byte block into the state `h`. Every addition wraps mod 2^32,
 # which is the algorithm (FIPS 180-4 §4.1.2).
 fn block(h: @&[8]u32, bytes: [u8])
     var w: [64]u32
     for i in 0..16
-        let b0: u32 = bytes[i * 4] as u32
-        let b1: u32 = bytes[i * 4 + 1] as u32
-        let b2: u32 = bytes[i * 4 + 2] as u32
-        let b3: u32 = bytes[i * 4 + 3] as u32
-        w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        w[i] = word_at(bytes, i * 4)
     for i in 16..64
         let x15: u32 = w[i - 15]
         let x2: u32 = w[i - 2]
@@ -108,11 +194,20 @@ pub struct Sha256
     pending_len: i64
     # Every byte fed so far.
     total: u64
+    compressor: Compressor
 
 impl Sha256
     # A hasher with nothing fed yet; its finish is the digest of no bytes.
     pub fn new() -> Sha256
-        Sha256 { h: H0, pending: [0; 64], pending_len: 0, total: 0 }
+        Sha256.with_compressor(compressor())
+
+    # `new` without the CPU's SHA instructions, even where it has them: what
+    # every other CPU runs. The digest is the same.
+    pub fn portable() -> Sha256
+        Sha256.with_compressor(Compressor.Rounds)
+
+    fn with_compressor(chosen: Compressor) -> Sha256
+        Sha256 { h: H0, pending: [0; 64], pending_len: 0, total: 0, compressor: chosen }
 
     # Feed the next `bytes`. Any split gives the same digest as one call.
     pub fn update(self: @&Sha256, bytes: [u8])
@@ -125,11 +220,11 @@ impl Sha256
                 at += 1
             if self.pending_len < BLOCK_BYTES
                 return
-            block(@&self.h, @self.pending)
+            self.compressor.absorb(@&self.h, @self.pending)
             self.pending_len = 0
-        while bytes.len - at >= BLOCK_BYTES
-            block(@&self.h, bytes.slice(at, at + BLOCK_BYTES))
-            at += BLOCK_BYTES
+        let whole: i64 = bytes.len - (bytes.len - at) % BLOCK_BYTES
+        self.compressor.absorb(@&self.h, bytes.slice(at, whole))
+        at = whole
         while at < bytes.len
             self.pending[self.pending_len] = bytes[at]
             self.pending_len += 1
@@ -153,9 +248,7 @@ impl Sha256
         for j in 0..8
             tail[tail_len - 1 - j] = ((bits >> ((j * 8) as u32)) & 255) as u8
         let padded: [u8] = @tail
-        block(@&h, padded.slice(0, BLOCK_BYTES))
-        if tail_len > BLOCK_BYTES
-            block(@&h, padded.slice(BLOCK_BYTES, tail_len))
+        self.compressor.absorb(@&h, padded.slice(0, tail_len))
         var out: [32]u8 = [0; 32]
         for i in 0..8
             out[i * 4] = (h[i] >> 24) as u8

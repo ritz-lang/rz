@@ -1,0 +1,195 @@
+# display: a prism display held in memory, for running a hosted app with no
+# prismd (projects/iris/docs/DESIGN.md §14.3).
+#
+# The app draws into the back buffer, and a commit moves only the areas its
+# damage names to the front frame. So the front frame is what a compositor
+# would show, and a change the app forgot to mark is missing from it.
+#
+# Nothing is drawn until the surface has been configured and the app has
+# acknowledged it: `acquire` has no buffer before that.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.int_ops { int_max, int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+
+import imaging.image { Image }
+import iris.core.pixels { RGBA_BYTES }
+import prism.api.clipboard { ClipError }
+import prism.api.display_protocol { ClipRefusal }
+import prism.term.display {
+    Buffer, DisplayError, DisplayEvent, DisplayPort, SurfaceConfigure
+}
+import prism.types.hints { SizeHints }
+import prism.types.rect { Rect, Size }
+
+# The one buffer's id.
+const BACK: u32 = 1
+
+# The size an app is laid out at until its surface is configured.
+const FIRST_WIDTH: u32 = 640
+const FIRST_HEIGHT: u32 = 480
+
+# A surface in memory, and the events its owner queued for the app.
+pub struct PreviewDisplay
+    size: Size                  # physical pixels, as last acknowledged
+    asked: Option<SurfaceConfigure>     # the configure the app has yet to acknowledge
+    serial: u32                 # the last configure's
+    back: Vec<u8>               # what the app draws into; empty until configured
+    front: Vec<u8>              # what the commits have shown
+    lent: bool                  # the app holds the back buffer
+    commits: i64
+    events: Vec<DisplayEvent>
+    hint: Option<SizeHints>
+    is_closed: bool             # the app gave the surface back
+
+impl PreviewDisplay
+    # A surface not configured yet, with no event waiting.
+    pub fn new() -> PreviewDisplay
+        PreviewDisplay {
+            size: Size.new(FIRST_WIDTH, FIRST_HEIGHT),
+            asked: None,
+            serial: 0,
+            back: vec_new<u8>(),
+            front: vec_new<u8>(),
+            lent: false,
+            commits: 0,
+            events: vec_new<DisplayEvent>(),
+            hint: None,
+            is_closed: false,
+        }
+
+    # Queues `event` for the app's next look.
+    pub fn push(self: @&PreviewDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+    # Asks the app to be `size` physical pixels at `scale`. The surface is
+    # that size, and blank, once the app acknowledges it.
+    pub fn configure(self: @&PreviewDisplay, size: Size, scale: u32)
+        self.serial += 1
+        let asked: SurfaceConfigure = SurfaceConfigure {
+            width: size.width, height: size.height, scale: scale, serial: self.serial
+        }
+        self.asked = Some(asked)
+        self.push(DisplayEvent.Configure(asked))
+
+    # The size hint the app sent, or None before it has.
+    pub fn size_hint(self: @PreviewDisplay) -> Option<SizeHints>
+        self.hint
+
+    # The frames the app has committed.
+    pub fn commits(self: @PreviewDisplay) -> i64
+        self.commits
+
+    # The frame on show, its alpha straight as an image file's is, or None
+    # before the first commit at this size.
+    pub fn frame(self: @PreviewDisplay) -> Option<Image>
+        if self.commits == 0
+            return None
+        var pixels: Vec<u8> = self.front.clone()
+        for i in 0..(pixels.len() / RGBA_BYTES)
+            straighten(pixels[(i * RGBA_BYTES)..((i + 1) * RGBA_BYTES)])
+        match Image.with_pixels(self.size.width as i64, self.size.height as i64, pixels)
+            Ok(image) => Some(image)
+            Err(_) => None
+
+    # Shows `r`, held to the surface, as the back buffer has it.
+    fn show(self: @&PreviewDisplay, r: Rect)
+        let width: i64 = self.size.width as i64
+        let x0: i64 = int_max(r.x as i64, 0)
+        let x1: i64 = int_min(r.x as i64 + r.width as i64, width)
+        let y0: i64 = int_max(r.y as i64, 0)
+        let y1: i64 = int_min(r.y as i64 + r.height as i64, self.size.height as i64)
+        if x0 >= x1
+            return
+        for y in y0..y1
+            let from: i64 = (y * width + x0) * RGBA_BYTES
+            let to: i64 = (y * width + x1) * RGBA_BYTES
+            let shown: [u8] = self.front[from..to]
+            let _ = shown.copy_from(self.back[from..to])
+
+# One premultiplied RGBA pixel, made straight.
+fn straighten(pixel: [u8])
+    let alpha: i64 = pixel[3] as i64
+    if alpha == 0 or alpha == 255
+        return
+    for c in 0..3
+        pixel[c] = int_min((pixel[c] as i64 * 255 + alpha / 2) / alpha, 255) as u8
+
+impl DisplayPort for PreviewDisplay
+    fn size(self: @PreviewDisplay) -> Size
+        self.size
+
+    fn acquire(self: @&PreviewDisplay) -> Option<Buffer>
+        if self.back.is_empty() or self.is_closed
+            return None
+        self.lent = true
+        let width: i64 = self.size.width as i64
+        let height: i64 = self.size.height as i64
+        Some(Buffer.new(BACK, width, height, width * RGBA_BYTES, span_from_vec(@self.back)))
+
+    fn commit(self: @&PreviewDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
+        if self.is_closed
+            return Err(DisplayError.Closed)
+        if buffer != BACK or not self.lent
+            return Err(DisplayError.NoBuffer)
+        self.lent = false
+        for r in damage
+            self.show(r)
+        self.commits += 1
+        Ok(())
+
+    fn poll(self: @&PreviewDisplay) -> Option<DisplayEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # Returns at once: only the owner queues events, and it is the caller.
+    fn wait(self: @&PreviewDisplay, timeout: Duration)
+        pass
+
+    fn ack_configure(self: @&PreviewDisplay, serial: u32)
+        let asked: SurfaceConfigure = match self.asked
+            Some(c) => c
+            None => return
+        if asked.serial != serial
+            return
+        self.asked = None
+        self.size = Size.new(asked.width, asked.height)
+        let bytes: i64 = asked.width as i64 * asked.height as i64 * RGBA_BYTES
+        self.back = vec_zeroed<u8>(bytes)
+        self.front = vec_zeroed<u8>(bytes)
+        self.lent = false
+        self.commits = 0
+
+    fn set_title(self: @&PreviewDisplay, title: StrView)
+        pass
+
+    fn set_size_hint(self: @&PreviewDisplay, hints: SizeHints)
+        self.hint = Some(hints)
+
+    fn set_text_anchor(self: @&PreviewDisplay, anchor: Option<Rect>)
+        pass
+
+    fn ack_close(self: @&PreviewDisplay)
+        pass
+
+    fn destroy_surface(self: @&PreviewDisplay)
+        self.is_closed = true
+
+    # The preview has no clipboard: a copy goes nowhere and a paste is
+    # answered as an empty one.
+    fn offer_text(self: @&PreviewDisplay)
+        pass
+
+    fn request_text(self: @&PreviewDisplay)
+        self.push(DisplayEvent.ClipboardRefused(ClipRefusal.Empty))
+
+    fn send_text(self: @&PreviewDisplay, channel: u64, text: StrView) -> Result<(), ClipError>
+        Err(ClipError.Refused(ClipRefusal.Empty))
+
+    fn receive_text(self: @&PreviewDisplay, channel: u64) -> Result<String, ClipError>
+        Err(ClipError.Refused(ClipRefusal.Empty))
