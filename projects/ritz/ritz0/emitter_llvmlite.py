@@ -15436,12 +15436,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         method = expr.method
         if method not in ('ceil', 'floor', 'round', 'trunc', 'abs'):
             return None
-        if len(expr.args) != 0:
-            raise self._err(f"{method}() takes no arguments")
 
         recv = receiver if receiver is not None else self._emit_expr(expr.expr)
         if not isinstance(recv.type, (ir.FloatType, ir.DoubleType)):
-            return None
+            return None     # an impl's own `round`, with whatever parameters
+        if len(expr.args) != 0:
+            raise self._err(f"{method}() takes no arguments")
 
         def _unary(name, *args):
             fn_type = ir.FunctionType(recv.type, [recv.type] * len(args))
