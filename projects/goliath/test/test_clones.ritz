@@ -1,0 +1,572 @@
+# Clones of a snapshot and system datasets beside the root tree
+# (docs/GOLIATH2_FORMAT.md sections 6.1 and 6.3): a clone writes no data,
+# neither it nor its origin sees the other's changes, its destruction gives
+# back what it wrote, and all of it holds on a plain pool and on one under
+# the machine key.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.dataset_key { DatasetKey, DatasetRecord, dataset_record_decode, dataset_record_key }
+import goliath.label { FEATURE_CLONES, FEATURE_SYSTEM_DATASETS }
+import goliath.chunk_map { ChunkMap }
+import goliath.file_records { extent_of }
+import goliath.pool_mount { pool_label }
+import goliath.ref { Edge }
+import goliath.scrub { ScrubStep, scrub_pass }
+import goliath.volume { Carried, DatasetInfo, FileHandle, ShareEdit, VolumeError, MODE_DIR }
+import test.support.homes {
+    Vol, KEY_A, KEY_B, LOCKED, NOT_FOUND, T1, T2, commit_now, held, holds, key_of, ok, put,
+    refused, salt, two_homes
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy }
+import test.support.systems {
+    BIG, COVERS, Cover, clean_as, cloned, cut, free_now, has_dataset, made_system, one_system,
+    one_system_on, still_clean_as
+}
+
+const HAS_CLONES: StrView = "the snapshot has clones"
+const HAS_SNAPSHOTS: StrView = "the dataset has snapshots"
+const NO_KEY: StrView = "the dataset has no key"
+const TAKES_NO_KEY: StrView = "a system dataset takes no key of its own"
+const IS_CLONE: StrView = "the dataset is a clone, sealed under its origin's key"
+const EXISTS: StrView = "the path already exists"
+
+# "one" with its snapshot "base", selected.
+[[test_helper]]
+fn based(cover: Cover) -> Vol
+    var v: Vol = one_system(cover)
+    ok(v.take_snapshot("base"))
+    v
+
+fn incompat_of(v: @&Vol) -> u64
+    match pool_label(v.groups().device().all())
+        Ok(label) => label.incompat
+        Err(_) => 0
+
+[[test]]
+fn test_clones_a_system_dataset_holds_a_tree_of_its_own_over_mounts() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        assert not v.is_locked() and not v.has_key(), "there is no key to load"
+        assert v.is_system_dataset(v.dataset()), "it is a system one"
+        refused(v.stat("/s"), NOT_FOUND)
+        still_clean_as(cover, @&v)
+        for mount in 3..8
+            v = cut(cover, v, mount as u8)
+            holds(@&v, "/s", 5000, 1)
+            refused(v.stat("/etc"), NOT_FOUND)
+            held(@&v, "one")
+            holds(@&v, "/big", BIG, 2)
+            holds(@&v, "/etc/conf", 9000, 3 + (mount - 3))
+            put(@&v, "/etc/conf", 9000, 4 + (mount - 3))
+            commit_now(@&v)
+            still_clean_as(cover, @&v)
+    0
+
+# Nothing of the root tree is left under the first mount's entry of the
+# machine key's table: what the system dataset wrote then still needs it.
+[[test]]
+fn test_clones_a_system_dataset_keeps_the_pools_entries_it_was_written_under() -> i32
+    var v: Vol = one_system(Cover.Keyed)
+    for mount in 3..8
+        v = cut(Cover.Keyed, v, mount as u8)
+        put(@&v, "/s", 5000, mount)
+        put(@&v, "/more", BIG, mount)
+        free_now(@&v)
+        held(@&v, "one")
+        holds(@&v, "/big", BIG, 2)
+    0
+
+[[test]]
+fn test_clones_a_system_dataset_replays_its_log() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        put(@&v, "/late", 7000, 9)
+        ok(v.sync())
+        var w: Vol = cut(cover, v, 3)
+        held(@&w, "one")
+        assert w.replayed() > 0, "the sync was one of its log"
+        holds(@&w, "/late", 7000, 9)
+        commit_now(@&w)
+        still_clean_as(cover, @&w)
+    0
+
+[[test]]
+fn test_clones_one_writes_no_data_block() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let before: i64 = free_now(@&v)
+        cloned(@&v, "base", "two", 50)
+        let taken: i64 = before - free_now(@&v)
+        eprintln("a clone of {BIG} bytes took {taken} blocks")
+        assert taken <= 2, "its log's blocks: its record fits the root tree's nodes"
+        holds(@&v, "/big", BIG, 2)
+        holds(@&v, "/etc/conf", 9000, 3)
+        still_clean_as(cover, @&v)
+        assert (incompat_of(@&v) & FEATURE_CLONES) != 0, "an older reader is kept out"
+        assert (incompat_of(@&v) & FEATURE_SYSTEM_DATASETS) != 0
+    0
+
+[[test]]
+fn test_clones_a_clone_and_its_origin_change_apart() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let two: u64 = cloned(@&v, "base", "two", 50)
+        put(@&v, "/etc/conf", 12000, 7)
+        ok(v.remove("/big", T2))
+        let one: u64 = held(@&v, "one")
+        holds(@&v, "/etc/conf", 9000, 3)
+        holds(@&v, "/big", BIG, 2)
+        put(@&v, "/etc/conf", 3000, 8)
+        put(@&v, "/only", 100, 9)
+        ok(v.select(two))
+        holds(@&v, "/etc/conf", 12000, 7)
+        refused(v.stat("/only"), NOT_FOUND)
+        commit_now(@&v)
+        still_clean_as(cover, @&v)
+        var w: Vol = cut(cover, v, 3)
+        assert held(@&w, "two") == two and held(@&w, "one") == one
+        holds(@&w, "/etc/conf", 3000, 8)
+        holds(@&w, "/big", BIG, 2)
+        held(@&w, "two")
+        holds(@&w, "/etc/conf", 12000, 7)
+        refused(w.stat("/big"), NOT_FOUND)
+        held(@&w, "one")
+        match w.open_snapshot("base")
+            Ok(_) => holds(@&w, "/etc/conf", 9000, 3)
+            Err(_) =>
+                assert false, "the snapshot opens"
+        still_clean_as(cover, @&w)
+    0
+
+[[test]]
+fn test_clones_destroying_one_gives_back_what_it_wrote_and_no_more() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let before: i64 = free_now(@&v)
+        cloned(@&v, "base", "two", 50)
+        put(@&v, "/other", 200000, 7)
+        ok(v.remove("/big", T2))
+        put(@&v, "/new", BIG, 8)
+        commit_now(@&v)
+        assert before - free_now(@&v) > 300, "it wrote files of its own"
+        ok(v.destroy_dataset("two"))
+        assert free_now(@&v) == before, "every block it wrote is free"
+        still_clean_as(cover, @&v)
+        held(@&v, "one")
+        holds(@&v, "/big", BIG, 2)
+        holds(@&v, "/etc/conf", 9000, 3)
+        ok(v.destroy_snapshot("base"))
+        ok(v.destroy_dataset("one"))
+        still_clean_as(cover, @&v)
+        holds(@&v, "/s", 5000, 1)
+    0
+
+[[test]]
+fn test_clones_one_destroyed_as_it_was_made_frees_nothing_of_its_origin() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let before: i64 = free_now(@&v)
+        cloned(@&v, "base", "two", 50)
+        var w: Vol = cut(cover, v, 3)
+        ok(w.destroy_dataset("two"))
+        assert free_now(@&w) == before
+        held(@&w, "one")
+        holds(@&w, "/big", BIG, 2)
+        still_clean_as(cover, @&w)
+    0
+
+[[test]]
+fn test_clones_hold_their_origin_in_place() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        cloned(@&v, "base", "two", 50)
+        held(@&v, "one")
+        refused(v.destroy_snapshot("base"), HAS_CLONES)
+        refused(v.destroy_dataset("one"), HAS_SNAPSHOTS)
+        var w: Vol = cut(cover, v, 3)
+        held(@&w, "one")
+        refused(w.destroy_snapshot("base"), HAS_CLONES)
+        ok(w.destroy_dataset("two"))
+        held(@&w, "one")
+        ok(w.destroy_snapshot("base"))
+        still_clean_as(cover, @&w)
+    0
+
+# "one" cloned as "two", changed, snapshotted as "mid" and cloned as
+# "three", which changes too; "three" is selected.
+[[test_helper]]
+fn chained(cover: Cover) -> Vol
+    var v: Vol = based(cover)
+    cloned(@&v, "base", "two", 50)
+    put(@&v, "/etc/conf", 150000, 7)
+    ok(v.take_snapshot("mid"))
+    cloned(@&v, "mid", "three", 51)
+    ok(v.remove("/big", T2))
+    put(@&v, "/etc/conf", 150000, 8)
+    put(@&v, "/three", 60000, 9)
+    commit_now(@&v)
+    v
+
+[[test]]
+fn test_clones_of_a_clone_read_and_go_in_any_order() -> i32
+    for cover in COVERS
+        var v: Vol = chained(cover)
+        still_clean_as(cover, @&v)
+        var w: Vol = cut(cover, v, 3)
+        held(@&w, "three")
+        holds(@&w, "/etc/conf", 150000, 8)
+        held(@&w, "two")
+        holds(@&w, "/etc/conf", 150000, 7)
+        holds(@&w, "/big", BIG, 2)
+        refused(w.destroy_snapshot("mid"), HAS_CLONES)
+        ok(w.destroy_dataset("three"))
+        still_clean_as(cover, @&w)
+        held(@&w, "two")
+        ok(w.destroy_snapshot("mid"))
+        holds(@&w, "/etc/conf", 150000, 7)
+        ok(w.destroy_dataset("two"))
+        still_clean_as(cover, @&w)
+        held(@&w, "one")
+        holds(@&w, "/etc/conf", 9000, 3)
+    0
+
+[[test]]
+fn test_clones_snapshots_of_a_clone_list_only_what_it_wrote() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let before: i64 = free_now(@&v)
+        cloned(@&v, "base", "two", 50)
+        put(@&v, "/etc/conf", 90000, 7)
+        ok(v.take_snapshot("early"))
+        put(@&v, "/etc/conf", 90000, 8)
+        ok(v.remove("/big", T2))
+        ok(v.take_snapshot("late"))
+        put(@&v, "/etc/conf", 90000, 9)
+        commit_now(@&v)
+        still_clean_as(cover, @&v)
+        ok(v.destroy_snapshot("early"))
+        still_clean_as(cover, @&v)
+        ok(v.destroy_snapshot("late"))
+        holds(@&v, "/etc/conf", 90000, 9)
+        still_clean_as(cover, @&v)
+        ok(v.destroy_dataset("two"))
+        assert free_now(@&v) == before, "nothing of the clone is left"
+        held(@&v, "one")
+        holds(@&v, "/big", BIG, 2)
+    0
+
+[[test]]
+fn test_clones_of_a_users_dataset_open_with_its_key_alone() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/kept", 9000, 5)
+    ok(v.take_snapshot("base"))
+    cloned(@&v, "base", "copy", 50)
+    assert v.has_key() and not v.is_locked()
+    put(@&v, "/f", 9000, 7)
+    commit_now(@&v)
+    for mount in 0..4
+        v = cut(Cover.Bare, v, 0)
+        held(@&v, "copy")
+        refused(v.stat("/f"), LOCKED)
+        refused(v.load_key(key_of(KEY_B), salt(60)), "the key is not the dataset's")
+        ok(v.load_key(key_of(KEY_A), salt(61 + mount as u8)))
+        holds(@&v, "/f", 9000, 7)
+        holds(@&v, "/kept", 9000, 5)
+        put(@&v, "/mine", 6000, 10 + mount)
+        held(@&v, "a")
+        ok(v.load_key(key_of(KEY_A), salt(70 + mount as u8)))
+        holds(@&v, "/f", 9000, 2)
+        commit_now(@&v)
+        still_clean_as(Cover.Bare, @&v)
+    0
+
+fn small_file(i: i64) -> String
+    var path: String = string_new()
+    format_into(@&path, "/file{i}")
+    path
+
+# The clone's tree has more than one level, and what still needs the key
+# entry /kept was written under lies in a leaf it shares and never names.
+[[test]]
+fn test_clones_of_a_users_dataset_keep_the_entries_deep_in_what_they_share() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/kept", 9000, 5)
+    commit_now(@&v)
+    ok(v.unload_key())
+    ok(v.load_key(key_of(KEY_A), salt(40)))
+    for i in 0..300
+        put(@&v, small_file(i).as_view(), 100, i)
+    commit_now(@&v)
+    ok(v.take_snapshot("base"))
+    cloned(@&v, "base", "copy", 50)
+    put(@&v, "/file299", 100, 7)
+    commit_now(@&v)
+    for mount in 0..2
+        v = cut(Cover.Bare, v, 0)
+        held(@&v, "copy")
+        ok(v.load_key(key_of(KEY_A), salt(61 + mount as u8)))
+        holds(@&v, "/file299", 100, 7)
+        holds(@&v, "/kept", 9000, 5)
+        commit_now(@&v)
+    still_clean_as(Cover.Bare, @&v)
+    0
+
+# The selected dataset's key record.
+[[test_helper]]
+fn record_of(v: @&Vol) -> DatasetRecord
+    let key: [17]u8 = dataset_record_key()
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match dataset_record_decode(value[0..value.len()])
+                        Ok(record) => return record
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the dataset has a key record"
+    let none: DatasetKey = key_of(0)
+    DatasetRecord.new(@none, 1)
+
+[[test]]
+fn test_clones_of_a_users_dataset_share_its_family_and_never_a_salt() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    ok(v.take_snapshot("base"))
+    let again: [16]u8 = salt(KEY_A)
+    refused(v.clone_snapshot("base", "copy", again), "the dataset's record keys could not be made")
+    let origin: DatasetRecord = record_of(@&v)
+    let c: u64 = cloned(@&v, "base", "copy", 50)
+    let mine: DatasetRecord = record_of(@&v)
+    assert mine.family == origin.family, "one key family"
+    assert mine.table.len() == origin.table.len() + 1, "the origin's entries and its own"
+    held(@&v, "b")
+    assert record_of(@&v).family != origin.family, "another dataset, another family"
+    ok(v.select(a))
+    ok(v.unload_key())
+    ok(v.load_key(key_of(KEY_A), salt(51)))
+    let later: DatasetRecord = record_of(@&v)
+    let theirs = later.table.entries[later.table.len() - 1]
+    let ours = mine.table.entries[mine.table.len() - 1]
+    assert theirs.index == ours.index, "each table counts on by itself"
+    let their_salt: [u8] = @theirs.salt
+    let our_salt: [u8] = @ours.salt
+    assert not their_salt.eq(@our_salt), "so the salts tell their keys apart"
+    ok(v.select(c))
+    ok(v.unload_key())
+    ok(v.load_key(key_of(KEY_A), salt(52)))
+    holds(@&v, "/f", 9000, 2)
+    0
+
+[[test]]
+fn test_clones_refuse_a_rotation_of_their_origins_key() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("base"))
+    cloned(@&v, "base", "copy", 50)
+    var edit: ShareEdit = ShareEdit.new()
+    edit.rotate(key_of(KEY_B), salt(51))
+    refused(v.share_change(edit), IS_CLONE)
+    holds(@&v, "/f", 9000, 2)
+    0
+
+[[test]]
+fn test_clones_a_system_dataset_takes_no_key() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        refused(v.assign_key(key_of(KEY_A), salt(51)), TAKES_NO_KEY)
+        refused(v.load_key(key_of(KEY_A), salt(51)), NO_KEY)
+        refused(v.unload_key(), NO_KEY)
+        var edit: ShareEdit = ShareEdit.new()
+        edit.assign(key_of(KEY_A), salt(51))
+        refused(v.share_change(edit), TAKES_NO_KEY)
+        refused(v.graft("/etc", 100, T1), NO_KEY)
+        holds(@&v, "/etc/conf", 9000, 3)
+    0
+
+[[test]]
+fn test_clones_refuse_what_is_not_there_and_a_name_that_is() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        refused(v.clone_snapshot("other", "two", salt(50)), NOT_FOUND)
+        refused(v.clone_snapshot("base", "one", salt(50)), EXISTS)
+        refused(v.create_system_dataset("one", MODE_DIR, T1), EXISTS)
+        refused(v.clone_snapshot("base", "", salt(50)), "a name in the path is not a valid name")
+        ok(v.select(0))
+        refused(v.clone_snapshot("base", "two", salt(50)), NOT_FOUND)
+        assert not has_dataset(@&v, "two"), "nothing was made"
+        holds(@&v, "/s", 5000, 1)
+        v.groups().refuse_writes()
+        held(@&v, "one")
+        refused(v.clone_snapshot("base", "two", salt(50)), "the pool is mounted read-only")
+    0
+
+[[test]]
+fn test_clones_a_locked_origin_is_not_cloned() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("base"))
+    ok(v.unload_key())
+    refused(v.clone_snapshot("base", "copy", salt(50)), LOCKED)
+    assert not has_dataset(@&v, "copy")
+    0
+
+[[test]]
+fn test_clones_are_told_from_other_datasets_by_their_origin() -> i32
+    var v: Vol = two_homes(1)
+    let one: u64 = made_system(@&v, "one")
+    ok(v.take_snapshot("base"))
+    let two: u64 = cloned(@&v, "base", "two", 50)
+    let all: Vec<DatasetInfo> = match v.dataset_infos()
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the datasets list"
+            vec_new<DatasetInfo>()
+    assert all.len() == 4
+    for i in 0..all.len()
+        let info: @DatasetInfo = @all[i]
+        assert info.kind.is_system() == (info.id == one or info.id == two)
+        match info.origin
+            Some(of) =>
+                assert info.id == two and info.name.as_view().eq("two") and of.dataset == one
+            None =>
+                assert info.id != two, "a clone names its origin"
+    0
+
+fn no_salt() -> Option<[16]u8>
+    None
+
+[[test]]
+fn test_clones_a_reopen_reads_the_system_datasets_it_had() -> i32
+    for cover in COVERS
+        var v: Vol = based(cover)
+        let two: u64 = cloned(@&v, "base", "two", 50)
+        put(@&v, "/etc/conf", 4000, 7)
+        let h: FileHandle = match v.open_file("/etc/conf")
+            Ok(file) => file
+            Err(_) =>
+                assert false, "the file opens"
+                return 1
+        ok(v.sync())
+        var carried: Carried = v.carried()
+        var w: Vol = cut(cover, v, 3)
+        assert w.adopt(@carried, no_salt).is_ok(), "no key is needed"
+        ok(w.select(two))
+        holds(@&w, "/etc/conf", 4000, 7)
+        ok(w.close_file(h))
+        assert carried.forget_key(two), "it was read"
+        assert not carried.forget_key(two), "and is left out now"
+    0
+
+[[test]]
+fn test_clones_devices_check_clean_after_the_volume_closes() -> i32
+    for cover in COVERS
+        var v: Vol = chained(cover)
+        let devs: Vec<SimLabels> = v.into_groups().close().close()
+        clean_as(cover, span_from_vec<SimLabels>(@devs))
+    0
+
+# One scrub pass over the whole pool.
+[[test_helper]]
+fn scrub_step_of(v: @&Vol) -> ScrubStep
+    match scrub_pass<SimLabels>(v.groups(), 1000000)
+        Ok(step) =>
+            assert step.done, "one step is the pass"
+            step
+        Err(_) =>
+            assert false, "the scrub runs"
+            unreachable("asserted")
+
+# The faults one scrub pass met.
+[[test_helper]]
+fn scrubbed(v: @&Vol) -> i64
+    let step: ScrubStep = scrub_step_of(v)
+    step.findings.len()
+
+# Damage every copy of the blocks `edge` names.
+[[test_helper]]
+fn damage_all(v: @&Vol, edge: @Edge)
+    let map: ChunkMap = v.groups().device().chunk_map()
+    for c in 0..map.copies(edge.hint.at)
+        damage_copy(v.groups().device().all(), @map, c, edge.hint.at, 200)
+
+# A system dataset's node opens with the pool's keys, or none, and was sealed
+# by a writer the tree does not hold: made again it is the block the disk had.
+[[test]]
+fn test_clones_scrub_rewrites_a_system_node_from_memory() -> i32
+    for cover in COVERS
+        var v: Vol = one_system_on(cover, 2)
+        let root: Edge = match v.groups().committed_root()
+            Some(edge) => edge
+            None => return 1
+        damage_all(@&v, @root)
+        let step: ScrubStep = scrub_step_of(@&v)
+        assert step.totals.repaired_copies() == 2, "both copies"
+        assert step.totals.lost == 0 and step.lost.len() == 0, "nothing is lost"
+        commit_now(@&v)
+        still_clean_as(cover, @&v)
+        v = cut(cover, v, 3)
+        held(@&v, "one")
+        holds(@&v, "/etc/conf", 9000, 3)
+    0
+
+[[test]]
+fn test_clones_scrub_notes_a_lost_record_in_its_system_dataset() -> i32
+    for cover in COVERS
+        var v: Vol = one_system_on(cover, 2)
+        let one: u64 = v.dataset()
+        let ino: u64 = match v.stat("/etc/conf")
+            Ok(found) => found.ino
+            Err(_) => return 1
+        let record: Edge = match extent_of(v.groups(), ino, 0)
+            Ok(found) =>
+                match found
+                    Some(edge) => edge
+                    None => return 2
+            Err(_) => return 3
+        damage_all(@&v, @record)
+        let step: ScrubStep = scrub_step_of(@&v)
+        assert step.totals.lost == 0, "it has a name"
+        assert step.damaged.len() == 1, "noted once"
+        assert step.damaged[0].dataset == one, "in the dataset that holds it"
+        assert step.damaged[0].record.ino == ino, "as the file's"
+    0
+
+# The root of a clone's tree, the one of its origin and the one of the
+# origin's snapshot, each with one copy of a mirror damaged.
+[[test]]
+fn test_clones_scrub_mends_each_tree_from_its_other_copy() -> i32
+    for cover in COVERS
+        var v: Vol = one_system_on(cover, 2)
+        var roots: Vec<Edge> = vec_new<Edge>()
+        for name in ["one", "two"]
+            if name.eq("two")
+                ok(v.take_snapshot("base"))
+                put(@&v, "/etc/conf", 9000, 4)
+                cloned(@&v, "base", name, 50)
+                put(@&v, "/etc/conf", 9000, 5)
+            commit_now(@&v)
+            match v.groups().committed_root()
+                Some(root) => roots.push(root)
+                None => return 1
+        held(@&v, "one")
+        match v.groups().committed_root()
+            Some(root) => roots.push(root)
+            None => return 2
+        let map: ChunkMap = v.groups().device().chunk_map()
+        for i in 0..roots.len()
+            damage_copy(v.groups().device().all(), @map, i % 2, roots[i].hint.at, 200)
+        assert scrubbed(@&v) == 3, "each is met once"
+        commit_now(@&v)
+        assert scrubbed(@&v) == 0, "and mended"
+        still_clean_as(cover, @&v)
+    0

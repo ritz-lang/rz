@@ -39,6 +39,15 @@
 # are freed. Its tree is read through a view, a dataset held here that takes
 # no change.
 #
+# A clone is a dataset whose first root is a snapshot's, its origin. The
+# snapshot holds every reference born before it and is not destroyed while it
+# has a clone, so a clone that drops one leaves it to the snapshot and
+# neither lists nor frees it.
+#
+# A system dataset beside the root tree is under the root tree's keys, or
+# plain with it. Every tree under them seals its nodes with one writer, and
+# its records with one, so no two blocks have one nonce.
+#
 # A failed sync leaves the volume's last committed state on the device and
 # poisons the Groups: nothing more is written until the volume is opened
 # again from the device.
@@ -53,7 +62,9 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView, strview_from_bytes }
 import cryptosec.hash { HashId }
 import goliath.format { FormatError, NODE_SIZE }
-import goliath.label { FEATURE_DATASETS, FEATURE_SNAPSHOTS }
+import goliath.label {
+    FEATURE_CLONES, FEATURE_DATASETS, FEATURE_SNAPSHOTS, FEATURE_SYSTEM_DATASETS
+}
 import goliath.ref { Edge, Laddr, Place, edge_decode }
 import goliath.chunk { ChunkUse }
 import goliath.chunk_bitmap { SpaceError }
@@ -64,13 +75,15 @@ import goliath.tree {
     Tree, TreeLeaf, NodeId, Item, KeySpan, NodeStore, StoreError, TreeError, PlaceError,
     NODE_BLOCKS,
     tree_new, tree_open, tree_reload, tree_unread, tree_get, tree_insert, tree_remove, tree_seek,
-    tree_key_after, tree_leaf, tree_span, tree_touch, tree_write_node, gang_header_any,
+    tree_key_after, tree_leaf, tree_span, tree_touch, tree_write_node, tree_write_node_under,
+    gang_header_any,
     gang_header_write, place_read, read_verified, same_edge
 }
-import goliath.tree_block { SealedEdges, VerifiedNode, names_extent, node_verify_sealed }
+import goliath.tree_block { NodeCover, NodeEdges, VerifiedNode, names_extent, node_verify_shut }
 import goliath.record { extent_key_of, record_blocks }
 import goliath.dataset_item {
-    DatasetKind, NameItem, TreeItem, SYSTEM_DATASET, is_item_of, is_name_under, is_public_key,
+    BootItem, DatasetKind, NameItem, TreeItem, SYSTEM_DATASET, boot_item_key, is_item_of,
+    is_name_under, is_public_key,
     name_item_decode, name_item_encode, name_item_hash, name_item_key, public_item_key,
     public_item_own_key, tree_item_id, tree_item_key
 }
@@ -169,7 +182,7 @@ pub enum RecordFault
 pub trait RecordStore
     # Each key index a node, record or log block of `dataset` in the
     # committed states the store held when it was opened names: what a key
-    # table keeps. The machine key's are the root tree's, SYSTEM_DATASET.
+    # table keeps. Indices below DATASET_INDEX_BIT are the machine key's.
     fn named_keys(self: @&Self, dataset: u64) -> Vec<u32>
     # How many copies the blocks at `at` have.
     fn record_copies(self: @&Self, at: Laddr) -> i64
@@ -221,6 +234,10 @@ pub enum TxgError
     NoSnapshot(SnapshotId)  # the pool has no such snapshot, or it is being destroyed
     Snapshots               # the dataset has a snapshot
     Torn(SnapshotId)        # the snapshot's deadlist is not as long as its record says
+    Clones(SnapshotId)      # a dataset was made from the snapshot and is still there
+    Boots(u64)              # the boot item names the dataset
+    NotSystem(u64)          # the dataset is not a system one
+    Key(KeyError)           # the pool's keys could not be copied for a dataset
 
 # Where a block of some blocks was given room: one run, or, when no free
 # run is long enough, a gang (gang.ritz) whose header is still to write.
@@ -359,10 +376,20 @@ pub struct DatasetTree
     node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
     grafted: bool           # holds records a graft brought, sealed as the system dataset's are
     view: Option<SnapshotId>    # the snapshot whose tree this is: it takes no change
+    origin: Option<SnapshotId>  # the snapshot it is a clone of
     newest: Option<u64>     # the group that took its newest living snapshot
     dropped: Vec<DeadEntry> # what the open group dropped and a snapshot may hold
 
 impl DatasetTree
+    # True when the snapshot the dataset is a clone of holds a reference born
+    # in group `born`.
+    fn is_origins(self: @DatasetTree, born: u64) -> bool
+        born < origin_group(self.origin)
+
+    # Whether its nodes are sealed, in a pool that seals its own when `sealed`.
+    fn cover(self: @DatasetTree, sealed: bool) -> NodeCover
+        cover_of(self.kind, sealed)
+
     # True when the dataset's newest snapshot holds a reference born in
     # group `born`.
     fn is_kept(self: @DatasetTree, born: u64) -> bool
@@ -381,6 +408,7 @@ impl DatasetTree
 pub struct Groups<D, A>
     dev: D
     space: A
+    nodes: Option<Sealer>   # seals the nodes of the root tree and each system dataset
     sets: Vec<DatasetTree>
     at: i64                 # the dataset operations go to: an index of `sets`
     frozen: Option<Frozen>
@@ -397,6 +425,20 @@ pub struct Groups<D, A>
 const VIEW_IDS: u64 = 0x8000000000000000
 
 const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+
+# The group that took `origin`; 0, which no reference is born before,
+# without one.
+fn origin_group(origin: Option<SnapshotId>) -> u64
+    match origin
+        Some(of) => of.taken
+        None => 0
+
+# What the nodes of a dataset of `kind` are under, in a pool that seals its
+# own when `sealed`.
+fn cover_of(kind: DatasetKind, sealed: bool) -> NodeCover
+    match kind
+        System => if sealed then NodeCover.Sealed else NodeCover.Plain
+        User => NodeCover.Sealed
 
 fn is_view_id(id: u64) -> bool
     id >= VIEW_IDS
@@ -435,7 +477,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
     kind: TreeKind,
     hash: HashId,
 ) -> Groups<D, A>
-    groups_of(dev, space, system_tree(tree_new(kind, hash, 1), Keyring.plain()), None)
+    groups_of(dev, space, system_tree(tree_new(kind, hash, 1), Keyring.plain()), None, None)
 
 fn system_tree(tree: Tree, keys: Keyring) -> DatasetTree
     DatasetTree {
@@ -451,16 +493,24 @@ fn system_tree(tree: Tree, keys: Keyring) -> DatasetTree
         node_budget: NODES_UNBOUNDED,
         grafted: false,
         view: None,
+        origin: None,
         newest: None,
         dropped: vec_new<DeadEntry>(),
     }
 
-fn groups_of<D, A>(dev: D, space: A, system: DatasetTree, last: Option<Committed>) -> Groups<D, A>
+fn groups_of<D, A>(
+    dev: D,
+    space: A,
+    system: DatasetTree,
+    nodes: Option<Sealer>,
+    last: Option<Committed>,
+) -> Groups<D, A>
     var sets: Vec<DatasetTree> = vec_new<DatasetTree>()
     sets.push(system)
     Groups {
         dev: dev,
         space: space,
+        nodes: nodes,
         sets: sets,
         at: 0,
         frozen: None,
@@ -508,10 +558,20 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
     keys: Keyring,
 ) -> Result<Groups<D, A>, TxgError>
     var device: D = dev
-    let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1, node)
+    let opens: Option<Sealer> = reader_of(@node)?
+    let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1, opens)
         Ok(t) => t
         Err(e) => return Err(TxgError.Tree(e))
-    Ok(groups_of(device, space, system_tree(tree, keys), Some(last)))
+    Ok(groups_of(device, space, system_tree(tree, keys), node, Some(last)))
+
+# A sealer that opens what `keys` does, for a tree to hold.
+fn reader_of(keys: @Option<Sealer>) -> Result<Option<Sealer>, TxgError>
+    match keys
+        Some(k) =>
+            match k.reader_copy()
+                Ok(copy) => Ok(Some(copy))
+                Err(why) => Err(TxgError.Key(why))
+        None => Ok(None)
 
 # A dataset's loaded nodes and record keys, or their absence: what
 # `load_keys` puts in place of what is there.
@@ -533,7 +593,18 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # True when file records and log records are written sealed: under the
     # machine key or the dataset's, or locked without the dataset's.
     pub fn seals_data(self: @Groups<D, A>) -> bool
+        if self.is_pools()
+            return self.is_sealed()
         self.sets[self.at].keys.seals()
+
+    # True when the pool is under a machine key.
+    fn is_sealed(self: @Groups<D, A>) -> bool
+        self.sets[0].keys.refuses_plain()
+
+    # True when the selected dataset is a system one beside the root tree,
+    # whose records are under the pool's keys.
+    fn is_pools(self: @Groups<D, A>) -> bool
+        self.at != 0 and self.dataset_kind().is_system()
 
     # True when a plain record is refused: the pool is under the machine
     # key, or the dataset has been under its own since it was made, so
@@ -541,7 +612,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # takes the system dataset's plain records until they are sealed again:
     # its sealed leaves hold each record's hash.
     pub fn refuses_plain(self: @Groups<D, A>) -> bool
-        (self.at != 0 and not self.sets[self.at].grafted) or self.sets[0].keys.refuses_plain()
+        let is_keyed: bool = self.at != 0 and not self.is_pools()
+        (is_keyed and not self.is_grafted()) or self.is_sealed()
 
     # True when the selected dataset holds records a graft brought.
     pub fn is_grafted(self: @Groups<D, A>) -> bool
@@ -556,9 +628,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # plain pool, whose records are written as they are, and Locked when the
     # dataset's key is not loaded.
     pub fn seal_data(self: @&Groups<D, A>, pt: [u8], ct: [u8]) -> Result<Sealing, KeyError>
-        match self.sets[self.at].keys.writer()?
+        match self.writer()?
             Some(k) => Ok(Sealing.Sealed(k.data.seal("", pt, ct)?))
             None => Ok(Sealing.Plain)
+
+    # The keys the selected dataset's records are sealed with: None when they
+    # are written plain, Locked when its key is not loaded.
+    fn writer(self: @&Groups<D, A>) -> Result<Option<@&RecordKeys>, KeyError>
+        if self.is_pools()
+            return Ok(self.sets[0].keys.machine_writer())
+        self.sets[self.at].keys.writer()
 
     # Open a sealed record's `ct` into `pt` under the key `tag` names:
     # Locked when that key is the dataset's and it is not loaded, NoEntry
@@ -567,16 +646,17 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.ring_for(tag.key_index).opener(tag.key_index)?.data.open(tag, "", ct, pt)
 
     # The keyring that opens a record under key index `index`: a grafted
-    # record under the machine key opens with the system dataset's.
+    # record or a system dataset's, under the machine key, opens with the
+    # root tree's.
     fn ring_for(self: @Groups<D, A>, index: u32) -> @Keyring
-        if self.sets[self.at].grafted and index < DATASET_INDEX_BIT
+        if (self.is_grafted() or self.is_pools()) and index < DATASET_INDEX_BIT
             return @self.sets[0].keys
         @self.sets[self.at].keys
 
     # The sealer new log records are sealed with: None when they are
     # written plain, Locked when the dataset's key is not loaded.
     pub fn log_sealer(self: @&Groups<D, A>) -> Result<Option<@&Sealer>, KeyError>
-        match self.sets[self.at].keys.writer()?
+        match self.writer()?
             Some(k) => Ok(Some(@&k.log))
             None => Ok(None)
 
@@ -589,7 +669,9 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         ct: [u8],
         pt: [u8],
     ) -> Result<(), KeyError>
-        self.sets[self.at].keys.opener(tag.key_index)?.log.open(tag, aad, ct, pt)
+        let is_machines: bool = self.is_pools() and tag.key_index < DATASET_INDEX_BIT
+        let ring: @Keyring = @self.sets[if is_machines then 0 else self.at].keys
+        ring.opener(tag.key_index)?.log.open(tag, aad, ct, pt)
 
     # Seal and open the dataset's records with `keys` from now on, or, with
     # None, lock them: a record under the dataset's key then neither reads
@@ -680,7 +762,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # gained in group `born` and dropped in the open one, once no tree among
     # the three newest committed can reach it: every run of a gang, read from
     # its header now. One the dataset's newest snapshot holds goes on its
-    # deadlist as the group closes.
+    # deadlist as the group closes; one the snapshot it is a clone of holds
+    # stays that snapshot's.
     pub fn free_later(
         self: @&Groups<D, A>,
         at: Laddr,
@@ -688,6 +771,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         born: u64,
     ) -> Result<(), TxgError>
         self.check_changeable()?
+        if self.sets[self.at].is_origins(born)
+            return Ok(())
         if self.sets[self.at].is_kept(born)
             let entry = DeadEntry { at: at, born: born, blocks: blocks as u32 }
             self.sets[self.at].dropped.push(entry)
@@ -986,6 +1071,14 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn dataset(self: @Groups<D, A>) -> u64
         self.sets[self.at].id
 
+    # What it is for.
+    pub fn dataset_kind(self: @Groups<D, A>) -> DatasetKind
+        self.sets[self.at].kind
+
+    # The snapshot it is a clone of; None for a dataset made empty.
+    pub fn origin(self: @Groups<D, A>) -> Option<SnapshotId>
+        self.sets[self.at].origin
+
     # Send operations to dataset `id`, one opened here or SYSTEM_DATASET.
     pub fn select(self: @&Groups<D, A>, id: u64) -> Result<(), TxgError>
         match self.index_of(id)
@@ -1044,9 +1137,10 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
                 None => return Ok(None)
 
     # Make an empty dataset of `kind` named `name` under `parent`, selected
-    # and in the open group: it has no key yet, and no commit takes it until
-    # `load_keys` gives it one. NameTaken when the name is. A device that
-    # does not take the feature bit fails the Groups, as in a sync.
+    # and in the open group. A user's has no key yet, and no commit takes it
+    # until `load_keys` gives it one; a system one is under the pool's.
+    # NameTaken when the name is. A device that does not take the feature
+    # bit fails the Groups, as in a sync.
     pub fn create_dataset(
         self: @&Groups<D, A>,
         kind: DatasetKind,
@@ -1060,12 +1154,132 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         if self.get_in(0, @key)?.is_some()
             return Err(TxgError.NameTaken)
         let id: u64 = self.next_dataset()?
+        let txg: u64 = self.open_txg()
+        let tree: Tree = self.keyed_for(kind, tree_new(TreeKind.Dataset, self.hash_id(), txg))?
         self.mark_feature(FEATURE_DATASETS)?
+        if kind.is_system()
+            self.mark_feature(FEATURE_SYSTEM_DATASETS)?
         let value: Vec<u8> = name_item_encode(id, name)
         self.insert_in(0, @key, value[0..value.len()])?
-        let txg: u64 = self.open_txg()
-        self.adopt(id, kind, txg, tree_new(TreeKind.Dataset, self.hash_id(), txg), None)
+        self.adopt(id, kind, txg, tree, None)
         Ok(id)
+
+    # Make a clone of living snapshot `of`, named `name` under `parent`, in
+    # the open group: a dataset of the kind of the one the snapshot is of,
+    # whose tree is the snapshot's, selected and locked as `open_dataset`
+    # leaves one. NoSnapshot when the pool has none, NameTaken when the name
+    # is. A failure after the first item is stored poisons the groups.
+    pub fn create_clone(
+        self: @&Groups<D, A>,
+        of: SnapshotId,
+        parent: u64,
+        hash: u64,
+        name: StrView,
+    ) -> Result<u64, TxgError>
+        self.check_writable()?
+        self.check_set(0)?
+        let snap: SnapshotItem = self.living(of)?
+        let kind: DatasetKind = self.record_of(of.dataset)?.kind
+        let key: [25]u8 = name_item_key(parent, hash)
+        if self.get_in(0, @key)?.is_some()
+            return Err(TxgError.NameTaken)
+        let id: u64 = self.next_dataset()?
+        let txg: u64 = self.open_txg()
+        let tree: Tree = self.keyed_for(kind, tree_unread(TreeKind.Dataset, self.hash_id(), txg))?
+        self.mark_feature(FEATURE_CLONES)?
+        let value: Vec<u8> = name_item_encode(id, name)
+        self.insert_in(0, @key, value[0..value.len()])?
+        let item = TreeItem { kind: kind, created: txg, root: snap.root, origin: Some(of) }
+        match self.store_record(id, @item)
+            Ok(_) => pass
+            Err(why) =>
+                self.poisoned = true
+                return Err(why)
+        self.adopt(id, kind, txg, tree, Some(snap.root))
+        self.sets[self.at].origin = Some(of)
+        Ok(id)
+
+    # `tree`, of a dataset of `kind`, opening its nodes with the pool's keys
+    # when it is a system one's and the pool has some.
+    fn keyed_for(self: @Groups<D, A>, kind: DatasetKind, tree: Tree) -> Result<Tree, TxgError>
+        var out: Tree = tree
+        match kind
+            System =>
+                match reader_of(@self.nodes)?
+                    Some(keys) => out.seal_under(keys)
+                    None => pass
+            User => pass
+        Ok(out)
+
+    # Dataset `id`'s record; NoDataset when the pool has none of that id.
+    pub fn record_of(self: @&Groups<D, A>, id: u64) -> Result<TreeItem, TxgError>
+        let key: [17]u8 = tree_item_key(id)
+        let value: Vec<u8> = match self.get_in(0, @key)?
+            Some(v) => v
+            None => return Err(TxgError.NoDataset(id))
+        match TreeItem.decode(value[0..value.len()])
+            Ok(found) => Ok(found)
+            Err(why) => Err(TxgError.Item(why))
+
+    fn store_record(self: @&Groups<D, A>, id: u64, item: @TreeItem) -> Result<(), TxgError>
+        let value: Vec<u8> = match item.encode()
+            Ok(v) => v
+            Err(why) => return Err(TxgError.Item(why))
+        let key: [17]u8 = tree_item_key(id)
+        self.insert_in(0, @key, value[0..value.len()])
+
+    # Dataset `id`, then the one its origin is a snapshot of, and so on to a
+    # dataset that is no clone: every dataset whose blocks its tree may name.
+    pub fn origin_line(self: @&Groups<D, A>, id: u64) -> Result<Vec<u64>, TxgError>
+        var out: Vec<u64> = vec_new<u64>()
+        var at: u64 = id
+        loop
+            out.push(at)
+            if at == SYSTEM_DATASET
+                return Ok(out)
+            match self.record_of(at)?.origin
+                Some(of) =>
+                    if of.dataset >= at
+                        return Err(TxgError.Item(FormatError.Overflow))
+                    at = of.dataset
+                None => return Ok(out)
+
+    # The system datasets a boot runs from; the root tree alone when the
+    # pool has no boot item.
+    pub fn boot(self: @&Groups<D, A>) -> Result<BootItem, TxgError>
+        let key: [17]u8 = boot_item_key()
+        let value: Vec<u8> = match self.get_in(0, @key)?
+            Some(v) => v
+            None => return Ok(BootItem.root_only())
+        match BootItem.decode(value[0..value.len()])
+            Ok(found) => Ok(found)
+            Err(why) => Err(TxgError.Item(why))
+
+    # Have a boot run from the datasets of `item` once the open group commits:
+    # one item, so both change or neither does. NoDataset for one the pool
+    # does not have, NotSystem for a user's.
+    pub fn set_boot(self: @&Groups<D, A>, item: @BootItem) -> Result<(), TxgError>
+        self.check_system(item.current)?
+        match item.fallback
+            Some(id) => self.check_system(id)?
+            None => pass
+        let key: [17]u8 = boot_item_key()
+        let value: [24]u8 = item.encode()
+        self.insert_in(0, @key, @value)
+
+    # Ok when dataset `id` is a system one.
+    fn check_system(self: @&Groups<D, A>, id: u64) -> Result<(), TxgError>
+        if id == SYSTEM_DATASET or self.record_of(id)?.kind.is_system()
+            return Ok(())
+        Err(TxgError.NotSystem(id))
+
+    # Ok when no boot needs the selected dataset: Boots when the boot item
+    # names it.
+    pub fn check_unbooted(self: @&Groups<D, A>) -> Result<(), TxgError>
+        let id: u64 = self.dataset()
+        if self.dataset_kind().is_system() and self.boot()?.names(id)
+            return Err(TxgError.Boots(id))
+        Ok(())
 
     # Have the pool's labels carry `feature` before a commit needs it. A
     # device that does not take it fails the Groups, as in a sync.
@@ -1088,7 +1302,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     )
         let locked: bool = root.is_some()
         var keys: Keyring = Keyring.plain()
-        keys.load(None)
+        if not kind.is_system()
+            keys.load(None)
         let budget: i64 = self.sets[0].node_budget
         self.sets.push(DatasetTree {
             id: id,
@@ -1103,6 +1318,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             node_budget: budget,
             grafted: false,
             view: None,
+            origin: None,
             newest: None,
             dropped: vec_new<DeadEntry>(),
         })
@@ -1161,25 +1377,22 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn open_dataset(self: @&Groups<D, A>, id: u64) -> Result<(), TxgError>
         if self.index_of(id).is_some()
             return self.select(id)
-        let key: [17]u8 = tree_item_key(id)
-        let value: Vec<u8> = match self.get_in(0, @key)?
-            Some(v) => v
-            None => return Err(TxgError.NoDataset(id))
-        let item: TreeItem = match TreeItem.decode(value[0..value.len()])
-            Ok(found) => found
-            Err(why) => return Err(TxgError.Item(why))
+        let item: TreeItem = self.record_of(id)?
         let snapshots: Vec<Snapshot> = self.snapshots(id)?
-        let tree: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
+        let unread: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
+        let tree: Tree = self.keyed_for(item.kind, unread)?
         self.adopt(id, item.kind, item.created, tree, Some(item.root))
+        self.sets[self.at].origin = item.origin
         self.sets[self.at].newest = newest_living(@snapshots, U64_MAX)
         Ok(())
 
     # Drop the selected dataset, which holds no uncommitted change, from the
     # pool in the open group, its key loaded or not, and select the root
     # tree: every item the root tree has of it and its name go, and every
-    # node and file record its committed tree reaches is freed. Its intent
-    # log's blocks are the caller's to free. Nothing changes when a node of
-    # it does not read: what is below it is unknown.
+    # node and file record its committed tree reaches is freed, but those the
+    # snapshot it is a clone of holds. Its intent log's blocks are the
+    # caller's to free. Boots when the boot item names it. Nothing changes
+    # when a node of it does not read: what is below it is unknown.
     pub fn destroy_dataset(self: @&Groups<D, A>, parent: u64, hash: u64) -> Result<(), TxgError>
         self.check_writable()?
         self.check_set(0)?
@@ -1188,6 +1401,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             return Err(TxgError.NoDataset(id))
         if self.snapshots(id)?.len() > 0
             return Err(TxgError.Snapshots)
+        self.check_unbooted()?
         if self.frozen.is_some() or self.is_dirty()
             return Err(TxgError.Unsaved)
         let runs: Vec<FreeRun> = match self.sets[self.at].root
@@ -1305,10 +1519,12 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Begin the destruction of snapshot `id` in the open group: its tree is
     # read no more, and `reap_snapshot` frees what it alone held. NoSnapshot
-    # when the pool has none.
+    # when the pool has none, Clones while a dataset is a clone of it.
     pub fn drop_snapshot(self: @&Groups<D, A>, id: SnapshotId) -> Result<(), TxgError>
         self.check_writable()?
         self.check_set(0)?
+        if self.has_clone(id)?
+            return Err(TxgError.Clones(id))
         let root: @&Tree = @&self.sets[0].tree
         let found = via_deadlist<Option<SnapshotItem>>(snapshot_get(root, @&self.dev, id))?
         var item: SnapshotItem = match found
@@ -1322,15 +1538,28 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             None => pass
         Ok(())
 
+    # True when a dataset is a clone of snapshot `id`.
+    fn has_clone(self: @&Groups<D, A>, id: SnapshotId) -> Result<bool, TxgError>
+        let all: Vec<u64> = self.dataset_ids()?
+        for i in 0..all.len()
+            match self.record_of(all[i])?.origin
+                Some(of) =>
+                    if of.dataset == id.dataset and of.taken == id.taken
+                        return Ok(true)
+                None => pass
+        Ok(false)
+
     # One step of destroying the dying snapshot `id` in the open group: the
     # last segment of its deadlist goes, each entry to the deadlist of the
     # newest older snapshot when that holds it, else freed. True while the
     # record is left. Corrupt, nothing changed, when an entry names a block
-    # that is not allocated, or one the segment named already.
+    # that is not allocated, one the segment named already, or one the
+    # snapshot the dataset is a clone of holds.
     pub fn reap_snapshot(self: @&Groups<D, A>, id: SnapshotId) -> Result<bool, TxgError>
         self.check_writable()?
         let all: Vec<Snapshot> = self.snapshots(id.dataset)?
         let older: Option<u64> = newest_living(@all, id.taken)
+        let origins: u64 = origin_group(self.record_of(id.dataset)?.origin)
         let mine: SnapshotItem = match self.dying(id)?
             Some(item) => item
             None => return Ok(false)
@@ -1341,6 +1570,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         var seen: HashMapI64 = hashmap_i64_new()
         for i in 0..tail.len()
             let entry: DeadEntry = tail[i]
+            if entry.born < origins
+                return Err(TxgError.Tree(TreeError.Corrupt(entry.at)))
             if entry.born < older.unwrap_or(0)
                 kept.push(entry)
             else
@@ -1424,7 +1655,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             if seen.contains(edge.hint.at.block as i64)
                 continue
             seen.insert(edge.hint.at.block as i64, 1)
-            let found: SealedEdges = self.sealed_edges(@edge)?
+            let found: NodeEdges = self.edges_at(@edge, NodeCover.Sealed)?
             for i in 0..found.edges.len()
                 note_key(@&out, found.edges[i].want.key_index)
                 if found.level > 0
@@ -1433,22 +1664,27 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Hold the tree of living snapshot `id` here, selected, as a dataset of
     # the id returned that takes no change: locked, until `load_keys` and
-    # `unlock` as `open_dataset` leaves one. NoSnapshot when the pool has none.
+    # `unlock` as `open_dataset` leaves one; a system dataset's needs no
+    # `load_keys`. NoSnapshot when the pool has none.
     pub fn open_view(self: @&Groups<D, A>, id: SnapshotId) -> Result<u64, TxgError>
         self.check_set(0)?
-        let root: @&Tree = @&self.sets[0].tree
-        let found = via_deadlist<Option<SnapshotItem>>(snapshot_get(root, @&self.dev, id))?
-        let item: SnapshotItem = match found
-            Some(it) => it
-            None => return Err(TxgError.NoSnapshot(id))
-        if not item.is_living()
-            return Err(TxgError.NoSnapshot(id))
+        let item: SnapshotItem = self.living(id)?
+        let kind: DatasetKind = self.record_of(id.dataset)?.kind
+        let unread: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
+        let tree: Tree = self.keyed_for(kind, unread)?
         let view: u64 = self.next_view
         self.next_view += 1
-        let tree: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
-        self.adopt(view, DatasetKind.User, id.taken, tree, Some(item.root))
+        self.adopt(view, kind, id.taken, tree, Some(item.root))
         self.sets[self.at].view = Some(id)
         Ok(view)
+
+    # The record of living snapshot `id`; NoSnapshot when the pool has none.
+    fn living(self: @&Groups<D, A>, id: SnapshotId) -> Result<SnapshotItem, TxgError>
+        let root: @&Tree = @&self.sets[0].tree
+        let found = via_deadlist<Option<SnapshotItem>>(snapshot_get(root, @&self.dev, id))?
+        match found
+            Some(item) => if item.is_living() then Ok(item) else Err(TxgError.NoSnapshot(id))
+            None => Err(TxgError.NoSnapshot(id))
 
     # Drop the selected view, wiped, and select the root tree. A dataset that
     # is no view stays, and stays selected.
@@ -1465,21 +1701,28 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn is_view(self: @Groups<D, A>) -> bool
         self.sets[self.at].view.is_some()
 
-    # Every run the committed tree at `root` of a dataset beside the root
-    # tree holds, followed by its nodes' plaintext copies. Corrupt for a tree
-    # that names a block twice or one that is not allocated: those copies are
-    # what the disk says, and freeing such a block would free another's.
+    # Every run the committed tree at `root` of the selected dataset, one
+    # beside the root tree, holds and the snapshot it is a clone of does not,
+    # followed by what its nodes name in the clear. Corrupt for a tree that
+    # names a block twice or one that is not allocated: those names are what
+    # the disk says, and freeing such a block would free another's.
     fn dataset_runs(self: @&Groups<D, A>, root: Edge) -> Result<Vec<FreeRun>, TxgError>
         var out: Vec<FreeRun> = vec_new<FreeRun>()
+        let origins: u64 = origin_group(self.origin())
+        if root.hint.born.raw < origins
+            return Ok(out)
+        let cover: NodeCover = self.sets[self.at].cover(self.is_sealed())
         var seen: HashMapI64 = hashmap_i64_new()
         var todo: Vec<Edge> = vec_new<Edge>()
         self.claim(@&seen, @&out, root.hint.at, NODE_BLOCKS)?
         todo.push(root)
         while todo.len() > 0
             let edge: Edge = todo.pop()
-            let found: SealedEdges = self.sealed_edges(@edge)?
+            let found: NodeEdges = self.edges_at(@edge, cover)?
             for i in 0..found.edges.len()
                 let below: Edge = found.edges[i]
+                if below.hint.born.raw < origins
+                    continue
                 if found.level > 0
                     self.claim(@&seen, @&out, below.hint.at, NODE_BLOCKS)?
                     todo.push(below)
@@ -1520,15 +1763,40 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.records.clear()
         self.open_records.clear()
 
-    # What the sealed node `edge` points at names, read from the first of its
-    # copies that verifies.
-    fn sealed_edges(self: @&Groups<D, A>, edge: @Edge) -> Result<SealedEdges, TxgError>
+    # True when a node the committed tree of dataset `id`, one beside the
+    # root tree, reaches does not read from any copy. The dataset's key is
+    # not needed.
+    pub fn has_unread_node(self: @&Groups<D, A>, id: u64) -> Result<bool, TxgError>
+        let record: TreeItem = self.record_of(id)?
+        let cover: NodeCover = cover_of(record.kind, self.is_sealed())
+        var seen: HashMapI64 = hashmap_i64_new()
+        var todo: Vec<Edge> = vec_new<Edge>()
+        todo.push(record.root)
+        while todo.len() > 0
+            let edge: Edge = todo.pop()
+            if seen.contains(edge.hint.at.block as i64)
+                continue
+            seen.insert(edge.hint.at.block as i64, 1)
+            let found: NodeEdges = match self.edges_at(@edge, cover)
+                Ok(edges) => edges
+                Err(_) => return Ok(true)
+            if found.level > 0
+                todo.push_span(found.edges[0..found.edges.len()])
+        Ok(false)
+
+    # What the node `edge` points at, of a dataset beside the root tree,
+    # names, read unopened from the first of its copies that verifies.
+    fn edges_at(
+        self: @&Groups<D, A>,
+        edge: @Edge,
+        cover: NodeCover,
+    ) -> Result<NodeEdges, TxgError>
         let at: Laddr = edge.hint.at
         for c in 0..self.dev.node_copies(at)
             var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
             if place_read(@&self.dev, c, at, block[0..NODE_SIZE]).is_err()
                 continue
-            match node_verify_sealed(block, @edge.want, at)
+            match node_verify_shut(block, @edge.want, at, cover)
                 Ok(node) =>
                     return match node.edges()
                         Ok(found) => Ok(found)
@@ -1570,19 +1838,20 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.settle_dropped(i, txg)
 
     # Write dataset `i`'s dirty nodes as part of group `txg` and store its new
-    # root in its record. Locked when it was never given a key: nothing of a
-    # dataset beside the root tree is written plain.
+    # root in its record. Locked when it is a user's and was never given a
+    # key: nothing of one is written plain.
     fn write_dataset(self: @&Groups<D, A>, i: i64, txg: u64) -> Result<(), TxgError>
-        if not self.sets[i].tree.is_sealed()
+        if not self.sets[i].kind.is_system() and not self.sets[i].tree.is_sealed()
             return Err(TxgError.Locked)
         let root: Edge = self.write_tree(i, self.sets[i].tree.root(), txg)?
         self.sets[i].root = Some(root)
-        let item = TreeItem { kind: self.sets[i].kind, created: self.sets[i].created, root: root }
-        let value: Vec<u8> = match item.encode()
-            Ok(v) => v
-            Err(why) => return Err(TxgError.Item(why))
-        let key: [17]u8 = tree_item_key(self.sets[i].id)
-        self.insert_in(0, @key, value[0..value.len()])
+        let item = TreeItem {
+            kind: self.sets[i].kind,
+            created: self.sets[i].created,
+            root: root,
+            origin: self.sets[i].origin,
+        }
+        self.store_record(self.sets[i].id, @item)
 
     # Write the quiesced group and make it the committed state.
     pub fn sync(self: @&Groups<D, A>) -> Result<Committed, TxgError>
@@ -1662,7 +1931,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.sets[self.at].promised = 0
 
     # The selected dataset's root in the newest committed state.
-    fn committed_root(self: @Groups<D, A>) -> Option<Edge>
+    pub fn committed_root(self: @Groups<D, A>) -> Option<Edge>
         self.committed_root_of(self.at)
 
     # Dataset `i`'s root in the newest committed state.
@@ -1772,7 +2041,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
                         Ok(_) => pass
                         Err(why) => return Err(txg_place_error(header, why))
         for n in 0..dirty.len()
-            match tree_write_node(@&self.sets[i].tree, @&self.dev, dirty[n], txg)
+            match self.write_node(i, dirty[n], txg)
                 Ok(_) => pass
                 Err(e) => return Err(TxgError.Tree(e))
         let root: Edge = match self.sets[i].tree.edge_of(top)
@@ -1781,12 +2050,23 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         let retired: Vec<Place> = self.sets[i].tree.take_retired(txg)
         for n in 0..retired.len()
             let was: Place = retired[n]
+            if self.sets[i].is_origins(was.born.raw)
+                continue
             if self.sets[i].is_kept(was.born.raw)
                 let entry = DeadEntry { at: was.at, born: was.born.raw, blocks: NODE_BLOCKS as u32 }
                 self.sets[i].dropped.push(entry)
             else
                 self.free_place_in(txg, was.at, NODE_BLOCKS)?
         Ok(root)
+
+    # Write `node` of dataset `i`, under the pool's writer or its own key.
+    fn write_node(self: @&Groups<D, A>, i: i64, node: NodeId, txg: u64) -> Result<Edge, TreeError>
+        let tree: @&Tree = @&self.sets[i].tree
+        if self.sets[i].kind.is_system()
+            match @&self.nodes
+                Some(keys) => return tree_write_node_under(tree, @&self.dev, node, txg, keys)
+                None => pass
+        tree_write_node(tree, @&self.dev, node, txg)
 
     fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
         self.space.set_ahead(false)

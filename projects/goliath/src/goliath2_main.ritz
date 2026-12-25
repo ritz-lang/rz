@@ -4,8 +4,8 @@
 #     goliath2 check IMAGE [IMAGE]
 #     goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --chunks | --tree]
 #     goliath2 import G1_IMAGE IMAGE [IMAGE]
-#     goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX SOURCE...
-#     goliath2 ls IMAGE [IMAGE]
+#     goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX [--dataset NAME] SOURCE...
+#     goliath2 ls IMAGE [IMAGE] [--dataset NAME]
 #     goliath2 damage IMAGE [IMAGE]
 #     goliath2 scrub IMAGE [IMAGE]
 #     goliath2 rollback IMAGE [IMAGE]
@@ -18,14 +18,16 @@
 # A pool is one image, or a Mirror(2) of two. check prints one line per
 # fault and exits 1 when it finds any, 0 for a clean pool; damage prints one
 # line per damaged file range and exits the same way; ls prints each path of
-# the system dataset, then a line per snapshot of the others; locate prints where
+# the pool's root tree, or of the system dataset --dataset names, then a line
+# per dataset beside the root tree and one per snapshot; locate prints where
 # on the images each copy of a file's blocks starts; scrub verifies every
 # copy of every block, rewrites each that does not verify from one that
 # does, and exits 1 when some block no copy holds; rollback returns a pool
 # whose newest state is damaged, and so mounts read-only, to read-write.
 # salvage, for a pool that will not mount, lists every state a label slot
 # still holds and copies one out to a new directory, read-only; with --scan
-# it finds by hash the blocks whose Place is wrong. Each user's home is
+# it finds by hash the blocks whose Place is wrong. The root tree is copied
+# to DIR and each system dataset to DIR/datasets/NAME. Each user's home is
 # sealed under a key of its own: `--home NAME=KEYFILE`, once for each, gives
 # a file of that key's 32 bytes, and the home is copied to DIR/home/NAME. It
 # exits 1 when something of the state is not in DIR, naming each: a home no
@@ -33,8 +35,9 @@
 # intent log holds changes past its last commit. pack makes a new pool holding the tree
 # its sources lay down, directories or tar archives in order, a later
 # entry replacing an earlier one; the same sources and pool id make the
-# same image bytes. Any command exits 2 on bad usage or when
-# an image cannot be read at all.
+# same image bytes. With --dataset the tree is a system dataset of that name,
+# which the pool then boots, and the root tree is empty.
+# Any command exits 2 on bad usage or when an image cannot be read at all.
 #
 # `--key FILE`, anywhere after the command, names the machine key: a file
 # of 32 bytes. format seals the new pool under it; every other command
@@ -55,8 +58,8 @@ import goliath.pool_dump { DumpPart }
 import goliath.pool_key { MachineKey }
 import goliath.pool_image {
     ImageError, dataset_key_load, machine_key_load, image_format, image_check, image_dump,
-    image_import, image_list, image_snapshots, image_pack, image_cat, image_export_g1,
-    image_damage, image_rollback,
+    image_import, image_list, image_datasets, image_snapshots, image_pack, image_cat,
+    image_export_g1, image_damage, image_rollback,
     image_salvage_list, image_salvage_export, image_scrub, image_locate
 }
 import goliath.uberblock_ring { RingState }
@@ -83,8 +86,8 @@ fn print_usage()
     print("       goliath2 check IMAGE [IMAGE]\n")
     print("       goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --chunks | --tree]\n")
     print("       goliath2 import G1_IMAGE IMAGE [IMAGE]\n")
-    print("       goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX SOURCE...\n")
-    print("       goliath2 ls IMAGE [IMAGE]\n")
+    print("       goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX [--dataset NAME] SOURCE...\n")
+    print("       goliath2 ls IMAGE [IMAGE] [--dataset NAME]\n")
     print("       goliath2 damage IMAGE [IMAGE]\n")
     print("       goliath2 scrub IMAGE [IMAGE]\n")
     print("       goliath2 rollback IMAGE [IMAGE]\n")
@@ -172,29 +175,40 @@ struct PackArgs
     image: StrView
     bytes: i64
     pool_id: [16]u8
+    dataset: Option<StrView>
     sources: Vec<StrView>
 
 fn pack_args(args: Span<StrView>) -> Option<PackArgs>
     var plain: Vec<StrView> = vec_new<StrView>()
     var bytes: Option<i64> = None
     var pool_id: Option<[16]u8> = None
+    var dataset: Option<StrView> = None
     var i: i64 = 0
     while i < args.len
-        if args[i].eq("--size") or args[i].eq("--pool-id")
-            if i + 1 >= args.len
-                return None
-            if args[i].eq("--size")
-                bytes = Some(parse_size(args[i + 1])?)
-            else
-                pool_id = Some(parse_pool_id(args[i + 1])?)
-            i += 2
+        let is_option: bool = match args[i]
+            "--size" | "--pool-id" | "--dataset" => true
+            _ => false
+        if not is_option
+            plain.push(args[i])
+            i += 1
             continue
-        plain.push(args[i])
-        i += 1
+        if i + 1 >= args.len
+            return None
+        match args[i]
+            "--size" => bytes = Some(parse_size(args[i + 1])?)
+            "--pool-id" => pool_id = Some(parse_pool_id(args[i + 1])?)
+            _ => dataset = Some(args[i + 1])
+        i += 2
     if plain.len() < 2
         return None
     let image: StrView = plain.remove(0)
-    Some(PackArgs { image: image, bytes: bytes?, pool_id: pool_id?, sources: plain })
+    Some(PackArgs {
+        image: image,
+        bytes: bytes?,
+        pool_id: pool_id?,
+        dataset: dataset,
+        sources: plain,
+    })
 
 # A pool id: exactly 32 hex digits.
 fn parse_pool_id(text: StrView) -> Option<[16]u8>
@@ -207,24 +221,45 @@ fn parse_pool_id(text: StrView) -> Option<[16]u8>
 fn cmd_pack(args: Span<StrView>) -> i32
     let parsed: PackArgs = match pack_args(args)
         Some(a) => a
-        None => return usage_error("pack takes IMAGE --size N --pool-id HEX (32 digits) SOURCE...")
+        None =>
+            return usage_error(
+                "pack takes IMAGE --size N --pool-id HEX (32 digits) [--dataset NAME] SOURCE..."
+            )
     let opts: FormatOptions = FormatOptions { pool_id: parsed.pool_id, time_ns: 0 }
     var one: [1]StrView = [parsed.image]
-    match image_pack(@one, parsed.bytes, @opts, span_from_vec<StrView>(@parsed.sources))
+    let sources: [StrView] = span_from_vec<StrView>(@parsed.sources)
+    match image_pack(@one, parsed.bytes, @opts, parsed.dataset, sources)
         Ok(done) =>
             print("packed {done.files} files, {done.dirs} directories, {done.links} links, ")
             print("{done.bytes} bytes\n")
             EXIT_CLEAN
         Err(why) => failed(@why)
 
-# Every path of the pool's directory tree, one per line, indented two
-# spaces; a directory's ends in a slash.
-fn cmd_ls(images: Span<StrView>, key: Option<@MachineKey>) -> i32
-    let paths = match image_list(images, key)
+# `ls`: the images, and after them the dataset to list, if one is named.
+fn cmd_ls_args(args: Span<StrView>, key: Option<@MachineKey>) -> i32
+    var images: Span<StrView> = args
+    var dataset: Option<StrView> = None
+    if args.len >= 3 and args[args.len - 2].eq("--dataset")
+        images = args[0..args.len - 2]
+        dataset = Some(args[args.len - 1])
+    if not image_count_ok(images)
+        return usage_error("ls takes IMAGE [IMAGE] [--dataset NAME]")
+    cmd_ls(images, dataset, key)
+
+# Every path of the pool's directory tree, or of `dataset`'s, one per line,
+# indented two spaces; a directory's ends in a slash. Then the pool's
+# datasets and its snapshots.
+fn cmd_ls(images: Span<StrView>, dataset: Option<StrView>, key: Option<@MachineKey>) -> i32
+    let paths = match image_list(images, dataset, key)
         Ok(p) => p
         Err(why) => return failed(@why)
     for i in 0..paths.len()
         print("  {paths[i].as_view()}\n")
+    let datasets = match image_datasets(images, key)
+        Ok(lines) => lines
+        Err(why) => return failed(@why)
+    for i in 0..datasets.len()
+        print("  {datasets[i].as_view()}\n")
     let snapshots = match image_snapshots(images, key)
         Ok(lines) => lines
         Err(why) => return failed(@why)
@@ -519,10 +554,7 @@ fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
             match dump_part(last)
                 Some(part) => cmd_dump(args[2..args.len - 1], part, key)
                 None => usage_error("dump part is --labels, --uberblocks, --chunks or --tree")
-        "ls" =>
-            if not image_count_ok(args[2..args.len])
-                return usage_error("ls takes IMAGE [IMAGE]")
-            cmd_ls(args[2..args.len], key)
+        "ls" => cmd_ls_args(args[2..args.len], key)
         "damage" =>
             if not image_count_ok(args[2..args.len])
                 return usage_error("damage takes IMAGE [IMAGE]")

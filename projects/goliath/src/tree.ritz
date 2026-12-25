@@ -1088,12 +1088,46 @@ fn item_copy(t: @Tree, node: NodeId, i: i64) -> Item
     let item: @Item = @t.nodes[node.index].leaves[i]
     Item { key: item.key.clone(), value: item.value.clone() }
 
-# A node as `node_seal` takes it.
+# What a node's block is made of (tree_block.node_seal), and where it goes.
 struct NodeParts
     header: NodeHeader
     body: Vec<u8>
     copies: Vec<u8>
     places: Vec<u8>
+    at: Laddr
+    hash: HashId
+
+# A node's block, sealed when its tree is, and the Ref that names it.
+struct NodeBlock
+    want: Ref
+    bytes: Vec<u8>
+
+# Write the dirty `node` at the address set for it, as part of group `txg`,
+# and return the Edge its parent (or the uberblock) will hold. Every child
+# must already be written.
+pub fn tree_write_node<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    node: NodeId,
+    txg: u64,
+) -> Result<Edge, TreeError>
+    let parts: NodeParts = node_parts(t, node)?
+    let block: NodeBlock = parts.sealed(t.sealer_mut())?
+    write_block(t, store, node, txg, @block)
+
+# `tree_write_node` sealing with `keys`, whose nodes the tree's own sealer
+# opens: trees under one key share its writer, whose counter then never
+# gives two nodes one nonce.
+pub fn tree_write_node_under<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    node: NodeId,
+    txg: u64,
+    keys: @&Sealer,
+) -> Result<Edge, TreeError>
+    let parts: NodeParts = node_parts(t, node)?
+    let block: NodeBlock = parts.sealed(Some(keys))?
+    write_block(t, store, node, txg, @block)
 
 # The header, items, copies and Places `node` is encoded from. Unwritten
 # when a child of it is.
@@ -1138,7 +1172,29 @@ fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
         codec: Codec.Raw,
         encrypted: false,
     }
-    Ok(NodeParts { header: header, body: body, copies: copies, places: places })
+    Ok(NodeParts {
+        header: header,
+        body: body,
+        copies: copies,
+        places: places,
+        at: t.nodes[node.index].at,
+        hash: t.hash,
+    })
+
+impl NodeParts
+    # The node's block, under `keys` when there are some.
+    fn sealed(self: @NodeParts, keys: Option<@&Sealer>) -> Result<NodeBlock, TreeError>
+        var out: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+        let want: Ref = self.seal_into(out[0..NODE_SIZE], keys)?
+        Ok(NodeBlock { want: want, bytes: out })
+
+    fn seal_into(self: @NodeParts, out: [u8], keys: Option<@&Sealer>) -> Result<Ref, TreeError>
+        let body: [u8] = all_bytes(@self.body)
+        let copies: [u8] = all_bytes(@self.copies)
+        let places: [u8] = all_bytes(@self.places)
+        match node_seal(self.hash, @self.header, body, copies, places, self.at, out, keys)
+            Ok(want) => Ok(want)
+            Err(fault) => Err(TreeError.Seal(fault))
 
 # True when both name one block: the same address and the same hash.
 pub fn same_edge(a: @Edge, b: @Edge) -> bool
@@ -1182,33 +1238,20 @@ pub fn tree_span<S: NodeStore>(t: @&Tree, store: @&S, edge: @Edge) -> Option<Key
                 Err(_) => pass
     None
 
-# Write the dirty `node` at the address set for it, as part of group `txg`,
-# and return the Edge its parent (or the uberblock) will hold. Every child
-# must already be written.
-pub fn tree_write_node<S: NodeStore>(
+# Write `block`, `node` of `t`, and note it written by group `txg`.
+fn write_block<S: NodeStore>(
     t: @&Tree,
     store: @&S,
     node: NodeId,
     txg: u64,
+    block: @NodeBlock,
 ) -> Result<Edge, TreeError>
     let at: Laddr = t.nodes[node.index].at
-    let parts: NodeParts = node_parts(t, node)?
-    var out: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
-    let block: [u8] = out[0..NODE_SIZE]
-    let body: [u8] = all_bytes(@parts.body)
-    let copies: [u8] = all_bytes(@parts.copies)
-    let places: [u8] = all_bytes(@parts.places)
-    let hash: HashId = t.hash
-    let keys: Option<@&Sealer> = t.sealer_mut()
-    let sealed = node_seal(hash, @parts.header, body, copies, places, at, block, keys)
-    let want: Ref = match sealed
-        Ok(r) => r
-        Err(fault) => return Err(TreeError.Seal(fault))
-    match place_write(store, at, block)
+    match place_write(store, at, all_bytes(@block.bytes))
         Ok(_) => pass
         Err(e) => return Err(tree_place_error(at, e))
     let edge: Edge = Edge {
-        want: want,
+        want: block.want,
         hint: Place { at: at, born: Txg { raw: txg }, written: Txg { raw: txg } },
     }
     t.nodes[node.index].written = Some(edge)

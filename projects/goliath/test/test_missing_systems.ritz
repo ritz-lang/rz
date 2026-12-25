@@ -1,0 +1,161 @@
+# A pool mounted without tree nodes no copy holds, when a system dataset or a
+# clone lost them: each dataset whose tree is cut is named, and none reads as
+# if it were whole (docs/GOLIATH2_FORMAT.md section 2, rule 6)
+
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprintln }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.chunk_map { ChunkMap }
+import goliath.dataset_item { BootItem }
+import goliath.pool_mount { MountError, Mounted, pool_mount, pool_mount_sealed }
+import goliath.pool_missing { Missing }
+import goliath.ref { Laddr }
+import goliath.txg { HELD_STATES }
+import test.support.homes {
+    Vol, IO, KEY_A, T1, commit_now, held, holds, key_of, logged, made, ok, powered_off, put, refused,
+    salt, tree_root
+}
+import test.support.missing {
+    INLINE_BYTES, fill, missing_in, names, rot_every_copy, rotted, volume_of
+}
+import test.support.sealed_pool { machine_key, salt_of }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened }
+import test.support.systems { Cover, COVERS, cloned, made_system, one_system_on }
+
+[[test_helper]]
+fn mounted(cover: Cover, devs: Vec<SimLabels>) -> Mounted<SimLabels>
+    let key = machine_key()
+    let tried: Result<Mounted<SimLabels>, MountError> = match cover
+        Bare => pool_mount<SimLabels>(devs)
+        Keyed => pool_mount_sealed<SimLabels>(devs, @key, salt_of(9))
+    match tried
+        Ok(m) => m
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the pool mounts"
+            unreachable("the assert stops the test")
+
+# Put /lost in the selected dataset, in a leaf apart from its first and last.
+[[test_helper]]
+fn spread(v: @&Vol)
+    fill(v, "/a")
+    put(v, "/lost", INLINE_BYTES, 77)
+    fill(v, "/b")
+    put(v, "/kept", 9000, 78)
+
+# Commit changes of the root tree alone, until every held state has the other
+# datasets as they are now.
+[[test_helper]]
+fn age(v: @&Vol)
+    ok(v.select(0))
+    for i in 0..HELD_STATES as i64
+        put(v, "/s", 5000, i)
+        commit_now(v)
+
+# The selected dataset, spread and with the snapshot "base", cloned as "two",
+# which changes far from /lost, and as "three", which then removes it.
+[[test_helper]]
+fn clone_twice(v: @&Vol, origin: StrView)
+    spread(v)
+    commit_now(v)
+    ok(v.take_snapshot("base"))
+    cloned(v, "base", "two", 40)
+    put(v, "/new", 100, 5)
+    held(v, origin)
+    cloned(v, "base", "three", 41)
+    ok(v.remove("/lost", T1))
+    age(v)
+
+# The mount of `m`, whose origin `origin` and its clones share the one lost
+# node, names those that still hold it and no other.
+[[test_helper]]
+fn names_the_holders(m: @Mounted<SimLabels>, origin: StrView)
+    let missing: @Missing = missing_in(m)
+    assert missing.nodes.len() == 1, "one node"
+    assert names(missing, origin), "the origin"
+    assert names(missing, "dataset two"), "the clone that shares the node"
+    assert not names(missing, "dataset three"), "not the clone that dropped it"
+    assert missing.names.len() == 2, "and nothing else"
+
+# The selected dataset reads but for /lost.
+[[test_helper]]
+fn reads_but_for_lost(v: @&Vol)
+    holds(v, "/kept", 9000, 78)
+    refused(v.read("/lost"), IO)
+    refused(v.entries("/"), IO)
+
+[[test]]
+fn test_a_node_a_system_clone_shares_names_each_dataset_that_holds_it() -> i32
+    for cover in COVERS
+        for devices in 1..3
+            var v: Vol = one_system_on(cover, devices)
+            clone_twice(@&v, "one")
+            held(@&v, "one")
+            let lost: [StrView] = ["/lost"]
+            let m = mounted(cover, rotted(v, lost, true))
+            names_the_holders(@m, "dataset one")
+            var after: Vol = volume_of(m)
+            for name in ["one", "two"]
+                held(@&after, name)
+                reads_but_for_lost(@&after)
+            holds(@&after, "/new", 100, 5)
+            held(@&after, "three")
+            holds(@&after, "/kept", 9000, 78)
+            assert after.entries("/").is_ok(), "what dropped the node lists whole"
+    0
+
+[[test]]
+fn test_a_node_a_users_clone_shares_names_each_dataset_that_holds_it() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    clone_twice(@&v, "a")
+    held(@&v, "a")
+    let lost: [StrView] = ["/lost"]
+    let m = mounted(Cover.Bare, rotted(v, lost, true))
+    names_the_holders(@m, "dataset a")
+    var after: Vol = volume_of(m)
+    held(@&after, "two")
+    ok(after.load_key(key_of(KEY_A), salt(50)))
+    reads_but_for_lost(@&after)
+    0
+
+[[test]]
+fn test_a_system_dataset_without_its_root_is_an_io_error() -> i32
+    for cover in COVERS
+        var v: Vol = one_system_on(cover, 1)
+        age(@&v)
+        let root: Laddr = tree_root(@&v, "one")
+        let map: ChunkMap = v.groups().device().chunk_map()
+        let devs: Vec<SimLabels> = powered_off(v)
+        rot_every_copy(@devs, @map, root)
+        let m = mounted(cover, devs)
+        let missing: @Missing = missing_in(@m)
+        assert missing.names.len() == 1 and names(missing, "dataset one"), "that dataset alone"
+        var after: Vol = volume_of(m)
+        refused(after.open_dataset("one"), IO)
+        refused(after.stat("/etc"), IO)
+        refused(after.open_dataset("one"), IO)
+        ok(after.select(0))
+        holds(@&after, "/s", 5000, HELD_STATES as i64 - 1)
+    0
+
+# The first leaf of the root tree has the boot item, the datasets' records and
+# the top directory.
+[[test]]
+fn test_a_lost_boot_item_does_not_read_as_none() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    spread(@&v)
+    let id: u64 = made_system(@&v, "one")
+    ok(v.set_boot(@BootItem { current: id, fallback: None }))
+    ok(v.select(0))
+    for i in 0..HELD_STATES as i64
+        put(@&v, "/kept", 9000, i)
+        commit_now(@&v)
+    let lost: [StrView] = ["/", "/lost"]
+    var after: Vol = volume_of(mounted(Cover.Bare, rotted(v, lost, true)))
+    refused(after.boot(), IO)
+    refused(after.datasets(), IO)
+    refused(after.open_dataset("one"), IO)
+    0

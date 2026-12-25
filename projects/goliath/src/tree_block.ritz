@@ -23,8 +23,8 @@
 # and address are checked without the key, as a plain node's are.
 # `node_verify` opens it, refuses it when a decrypted Ref or Edge differs
 # from its copy, and keeps both the stored bytes (what a repair writes) and
-# the plaintext node (what the tree reads). `node_verify_sealed` leaves it
-# sealed: `VerifiedNode.edges` still names everything below it.
+# the plaintext node (what the tree reads). `node_verify_shut` opens
+# nothing: `VerifiedNode.edges` still names everything below it.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
@@ -338,30 +338,68 @@ fn check_extent_copies(body: [u8], places: [u8], count: i64, copies: [u8]) -> Re
         return Err(BlockFault.RefCopy)
     Ok(())
 
+# Whether the nodes of a tree are sealed.
+pub enum NodeCover
+    Plain                   # a system dataset's, in a pool without a machine key
+    Sealed                  # every other dataset's
+
 # The node of a Dataset tree in `block`, checked as `node_open` checks it
-# and left sealed: what a walk without the dataset's key believes. Its
-# `edges` are what the key holder wrote, since the Ref's hash covers them.
-# A plain node is refused.
-pub fn node_verify_sealed(block: Vec<u8>, want: @Ref, at: Laddr) -> Result<VerifiedNode, BlockFault>
+# and not opened: what a walk without the dataset's key believes. Its
+# `edges` are what the tree's writer named, since the Ref's hash covers
+# them. A node that is not under `cover` is refused, Plain or Sealed.
+pub fn node_verify_shut(
+    block: Vec<u8>,
+    want: @Ref,
+    at: Laddr,
+    cover: NodeCover,
+) -> Result<VerifiedNode, BlockFault>
     let view: NodeView = node_open(block[0..block.len()], want, at, TreeKind.Dataset)?
-    if not view.header.encrypted
-        return Err(BlockFault.Plain)
-    if not sealed_body_fits(@view)
-        return Err(BlockFault.Length(view.header.stored_body_len))
+    match cover
+        Plain =>
+            if view.header.encrypted
+                return Err(BlockFault.Sealed)
+        Sealed =>
+            if not view.header.encrypted
+                return Err(BlockFault.Plain)
+            if not sealed_body_fits(@view)
+                return Err(BlockFault.Length(view.header.stored_body_len))
     Ok(VerifiedNode { at: at, want: *want, block: block, plain: vec_new<u8>() })
 
 # A node's level and the Edges of what it names, in order: a branch's
 # children, a leaf's file records.
-pub struct SealedEdges
+pub struct NodeEdges
     level: u8
     edges: Vec<Edge>
 
+# The edges of the plain node `view` shows.
+fn plain_edges(view: @NodeView) -> Result<NodeEdges, FormatError>
+    let count: i64 = view.header.count as i64
+    let level: u8 = view.header.level
+    var out: Vec<Edge> = vec_new<Edge>()
+    if level > 0
+        match decode_branch_body(view.body, view.places, count)
+            Ok(children) =>
+                for i in 0..children.len()
+                    out.push(Edge { want: children[i].want, hint: children[i].hint })
+            Err(_) => return Err(FormatError.BadLength(view.header.stored_body_len))
+        return Ok(NodeEdges { level: level, edges: out })
+    match decode_leaf_body(view.body, view.places, count)
+        Ok(items) =>
+            for i in 0..items.len()
+                if names_extent(items[i].key, items[i].value)
+                    out.push(edge_decode(items[i].value)?)
+        Err(_) => return Err(FormatError.BadLength(view.header.stored_body_len))
+    Ok(NodeEdges { level: level, edges: out })
+
 impl VerifiedNode
-    # What a sealed Dataset tree node names, from its plaintext copies.
-    pub fn edges(self: @VerifiedNode) -> Result<SealedEdges, FormatError>
+    # What a Dataset tree node names: a sealed one from its plaintext
+    # copies, a plain one from its items.
+    pub fn edges(self: @VerifiedNode) -> Result<NodeEdges, FormatError>
         let view: NodeView = decode_node(self.block[0..self.block.len()])?
         let h: @NodeHeader = @view.header
-        if not h.encrypted or not sealed_body_fits(@view)
+        if not h.encrypted
+            return plain_edges(@view)
+        if not sealed_body_fits(@view)
             return Err(FormatError.BadLength(h.stored_body_len))
         let copies: [u8] = view.body[h.body_len as i64 + TAG_LEN..view.body.len]
         var out: Vec<Edge> = vec_new<Edge>()
@@ -373,7 +411,7 @@ impl VerifiedNode
                 let want: Ref = ref_decode(copies[i * REF_SIZE..(i + 1) * REF_SIZE])?
                 let hint: Place = place_decode(view.places[i * PLACE_SIZE..(i + 1) * PLACE_SIZE])?
                 out.push(Edge { want: want, hint: hint })
-        Ok(SealedEdges { level: h.level, edges: out })
+        Ok(NodeEdges { level: h.level, edges: out })
 
     # Where the node was read from.
     pub fn at(self: @VerifiedNode) -> Laddr

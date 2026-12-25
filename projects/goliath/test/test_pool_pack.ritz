@@ -6,14 +6,18 @@
 import ritzlib.fs { chmod, hard_link, mkdir_all, read_file, symlink, write_file_bytes_mode }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.span { span_empty }
 import ritzlib.testlib { exec_capture, sandbox_path }
+import goliath.dataset_item { BootItem }
 import goliath.image_device { ImageDevice, Access }
 import goliath.inode { InodeKind }
 import goliath.pool { FormatOptions }
-import goliath.pool_image { ImageError, image_check, image_list, image_pack }
+import goliath.pool_image {
+    ImageError, image_check, image_datasets, image_dump, image_list, image_pack
+}
+import goliath.pool_dump { DumpPart }
 import goliath.pool_mount { PoolDevices, pool_open }
 import goliath.pool_pack { PackError }
 import goliath.pool_space { PoolSpace }
@@ -65,10 +69,15 @@ fn staged(name: StrView) -> String
 
 [[test_helper]]
 fn packed(name: StrView, sources: [StrView]) -> String
+    packed_as(name, None, sources)
+
+# `packed` into the dataset `dataset`, when one is named.
+[[test_helper]]
+fn packed_as(name: StrView, dataset: Option<StrView>, sources: [StrView]) -> String
     let path: String = sandbox_path(name, ".g2")
     var paths: [1]StrView = [path.as_view()]
     let opts: FormatOptions = options()
-    match image_pack(@paths, IMAGE_BYTES, @opts, sources)
+    match image_pack(@paths, IMAGE_BYTES, @opts, dataset, sources)
         Ok(_) => pass
         Err(_) =>
             assert false, "the pack runs"
@@ -76,8 +85,12 @@ fn packed(name: StrView, sources: [StrView]) -> String
 
 [[test_helper]]
 fn opened(image: StrView) -> Volume<PoolDevices<ImageDevice>, PoolSpace>
+    opened_for(image, Access.ReadOnly)
+
+[[test_helper]]
+fn opened_for(image: StrView, access: Access) -> Volume<PoolDevices<ImageDevice>, PoolSpace>
     var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
-    match ImageDevice.open(image, Access.ReadOnly)
+    match ImageDevice.open(image, access)
         Ok(d) => devs.push(d)
         Err(_) =>
             assert false, "the image opens"
@@ -99,7 +112,7 @@ fn test_image_pack_makes_a_pool_that_checks_clean_and_lists_the_tree() -> i32
     let image: String = packed("pack_ls", @sources)
     var paths: [1]StrView = [image.as_view()]
     let opts: FormatOptions = options()
-    match image_pack(@paths, IMAGE_BYTES, @opts, @sources)
+    match image_pack(@paths, IMAGE_BYTES, @opts, None, @sources)
         Ok(_) => pass
         Err(_) =>
             assert false, "packing over an existing image replaces it"
@@ -108,7 +121,7 @@ fn test_image_pack_makes_a_pool_that_checks_clean_and_lists_the_tree() -> i32
             assert found.len() == 0, "the pool checks clean"
         Err(_) =>
             assert false, "check reads the image"
-    match image_list(@paths, None)
+    match image_list(@paths, None, None)
         Ok(listed) =>
             var want: [11]StrView = [
                 "/bin/", "/bin/link", "/bin/ls", "/bin/sh", "/etc/", "/etc/secret", "/lib/",
@@ -253,7 +266,7 @@ fn test_image_pack_refuses_a_missing_source() -> i32
     var paths: [1]StrView = [image.as_view()]
     var sources: [1]StrView = ["/no/such/source/6805"]
     let opts: FormatOptions = options()
-    match image_pack(@paths, IMAGE_BYTES, @opts, @sources)
+    match image_pack(@paths, IMAGE_BYTES, @opts, None, @sources)
         Ok(_) =>
             assert false, "a missing source is refused"
         Err(why) =>
@@ -266,4 +279,155 @@ fn test_image_pack_refuses_a_missing_source() -> i32
                             assert false, "the source is unreadable"
                 _ =>
                     assert false, "a pack error"
+    0
+
+# The bytes of the image at `path`.
+[[test_helper]]
+fn image_bytes(path: StrView) -> String
+    match read_file(path)
+        Ok(data) => data
+        Err(_) =>
+            assert false, "the image reads"
+            string_new()
+
+[[test]]
+fn test_image_pack_into_a_dataset_leaves_the_root_tree_empty_and_boots_it() -> i32
+    let tree: String = staged("pack_ds")
+    var sources: [1]StrView = [tree.as_view()]
+    let image: String = packed_as("pack_ds", Some("system"), @sources)
+    var paths: [1]StrView = [image.as_view()]
+    match image_check(@paths, None)
+        Ok(found) =>
+            assert found.len() == 0, "the pool checks clean"
+        Err(_) =>
+            assert false, "check reads the image"
+    match image_list(@paths, None, None)
+        Ok(listed) =>
+            assert listed.len() == 0, "nothing is in the root tree"
+        Err(_) =>
+            assert false, "ls reads the root tree"
+    match image_list(@paths, Some("system"), None)
+        Ok(listed) =>
+            assert listed.len() == 12, "the whole tree is in the dataset"
+        Err(_) =>
+            assert false, "ls reads the dataset"
+    match image_list(@paths, Some("other"), None)
+        Ok(_) =>
+            assert false, "there is no such dataset"
+        Err(why) =>
+            assert why.message().as_view().eq("the pool has no dataset other")
+    match image_datasets(@paths, None)
+        Ok(lines) =>
+            assert lines.len() == 1
+            assert lines[0].as_view().eq("system (system, booted)")
+        Err(_) =>
+            assert false, "ls reads the datasets"
+    match image_dump(@paths, DumpPart.Tree, None)
+        Ok(text) =>
+            assert text.as_view().contains("dataset 1: system, made by group"), "the record"
+            assert text.as_view().contains("boot dataset 1\n"), "the boot item"
+        Err(_) =>
+            assert false, "dump reads the image"
+    var vol = opened(image.as_view())
+    match vol.open_dataset("system")
+        Ok(found) =>
+            assert found.is_some()
+        Err(_) =>
+            assert false, "the dataset opens"
+    match vol.read("/bin/ls")
+        Ok(got) => same(@got, @bytes_of(BIG_BYTES, 5))
+        Err(_) =>
+            assert false, "ls reads"
+    0
+
+[[test]]
+fn test_image_pack_into_a_dataset_makes_the_same_bytes() -> i32
+    let tree: String = staged("pack_ds_same")
+    var sources: [1]StrView = [tree.as_view()]
+    let first: String = packed_as("pack_ds_same_a", Some("system"), @sources)
+    let second: String = packed_as("pack_ds_same_b", Some("system"), @sources)
+    let plain: String = packed("pack_ds_same_c", @sources)
+    let a: String = image_bytes(first.as_view())
+    let b: String = image_bytes(second.as_view())
+    let c: String = image_bytes(plain.as_view())
+    assert a.len() == IMAGE_BYTES and a.as_view().eq(b.as_view()), "the same bytes"
+    assert not a.as_view().eq(c.as_view()), "a pool without the dataset is another"
+    0
+
+# `path` of the dataset `name` holds `bytes_of(BIG_BYTES, seed)`.
+[[test_helper]]
+fn holds_in(
+    vol: @&Volume<PoolDevices<ImageDevice>, PoolSpace>,
+    name: StrView,
+    path: StrView,
+    seed: i64,
+)
+    match vol.open_dataset(name)
+        Ok(found) =>
+            assert found.is_some(), "the dataset is there"
+        Err(_) =>
+            assert false, "the dataset opens"
+    match vol.read(path)
+        Ok(got) => same(@got, @bytes_of(BIG_BYTES, seed))
+        Err(_) =>
+            assert false, "the file reads"
+
+# An update beside the packed system: a clone, one file replaced in it, and
+# the boot switched to it, all still there when the image is opened again.
+[[test]]
+fn test_image_pack_a_packed_dataset_is_updated_in_a_clone() -> i32
+    let tree: String = staged("pack_clone")
+    var sources: [1]StrView = [tree.as_view()]
+    let image: String = packed_as("pack_clone", Some("system"), @sources)
+    var paths: [1]StrView = [image.as_view()]
+    var vol = opened_for(image.as_view(), Access.ReadWrite)
+    holds_in(@&vol, "system", "/bin/sh", 5)
+    assert vol.take_snapshot("base").is_ok(), "the snapshot is taken"
+    assert vol.commit().is_ok()
+    let old: u64 = vol.dataset()
+    let before: i64 = vol.groups().space().free_blocks()
+    let next: u64 = match vol.clone_snapshot("base", "next", [1; 16])
+        Ok(id) => id
+        Err(_) => return 1
+    assert vol.commit().is_ok()
+    let taken: i64 = before - vol.groups().space().free_blocks()
+    assert taken <= 8, "no record of the tree is written again"
+    let newer: Vec<u8> = bytes_of(BIG_BYTES, 6)
+    assert vol.write("/bin/sh", newer[0..newer.len()], None, false, 0).is_ok(), "sh is replaced"
+    assert vol.commit().is_ok()
+    assert vol.set_boot(@BootItem { current: next, fallback: Some(old) }).is_ok(), "the switch"
+    vol = opened(image.as_view())
+    holds_in(@&vol, "system", "/bin/sh", 5)
+    holds_in(@&vol, "next", "/bin/sh", 6)
+    match image_check(@paths, None)
+        Ok(found) =>
+            assert found.len() == 0, "the pool checks clean"
+        Err(_) => return 2
+    match image_datasets(@paths, None)
+        Ok(lines) =>
+            assert lines.len() == 2
+            for i in 0..2
+                let line: StrView = lines[i].as_view()
+                let is_old: bool = line.eq("system (system, fallback)")
+                assert is_old or line.eq("next (system, clone of system@base, booted)"), "each line"
+        Err(_) => return 3
+    match image_dump(@paths, DumpPart.Tree, None)
+        Ok(text) =>
+            assert text.as_view().contains(", clone of dataset 1's snapshot group"), "the origin"
+            assert text.as_view().contains("boot dataset 2, else dataset 1\n"), "the boot item"
+        Err(_) => return 4
+    0
+
+[[test]]
+fn test_image_pack_refuses_a_name_no_dataset_can_have() -> i32
+    let tree: String = staged("pack_ds_bad")
+    let image: String = sandbox_path("pack_ds_bad", ".g2")
+    var paths: [1]StrView = [image.as_view()]
+    var sources: [1]StrView = [tree.as_view()]
+    let opts: FormatOptions = options()
+    match image_pack(@paths, IMAGE_BYTES, @opts, Some(""), @sources)
+        Ok(_) =>
+            assert false, "a dataset has a name"
+        Err(why) =>
+            assert why.message().as_view().eq("the dataset: a name in the path is not a valid name")
     0
