@@ -29,6 +29,10 @@ SCALE_LIMIT = 500
 # took under a third of its share, 3x for the host's core speeds, was timed by
 # a guest clock running at another rate.
 CLOCK_FACTOR = 3
+# VM exits of `smptest idle`, all vCPUs together. A vCPU asleep makes none, so
+# the count is the test's own calls and IPIs, ~950 whatever the host's load;
+# one vCPU kept awake by an IPI it never takes makes over ten thousand.
+IDLE_EXITS_MAX = 3000
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 
@@ -73,15 +77,27 @@ def _lx_smp(log: list[str]) -> list[str]:
     problems = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
     problems += in_order(log, [r"smp: spread .*"]) + in_order(log, [r"smp: futex 10000 \d+ \d+.*"])
     problems += in_order(log, [r"smp: shootdown ok"]) + in_order(log, [r"smp: done"])
+    problems += in_order(log, [r"smp: slice 100"])
     text = "\n".join(log)
     if m := re.search(r"^smp: spread ([\d ]+)$", text, re.M):
         cpus = m[1].split()
         if len(cpus) != 4 or len(set(cpus)) != 4:
             problems.append(f"the workers did not run on four vCPUs: {m[1]}")
-    problems += _smp_times(text)
-    if [text.count(line) for line in ("smp: done", "smpinit: lx exited 0")] != [2, 2]:
-        problems.append("smptest did not finish, or lx did not exit 0, in both runs")
+    problems += _smp_idle(text) + _smp_times(text)
+    if [text.count(line) for line in ("smp: done", "smpinit: lx exited 0")] != [4, 4]:
+        problems.append("smptest did not finish, or lx did not exit 0, in all four runs")
     return problems
+
+
+def _smp_idle(text: str) -> list[str]:
+    """What is wrong with the idle run's VM exits, which lx prints as the
+    guest ends."""
+    m = re.search(r"^smp: idle \d+\nsmp: done\nlx: vm exits (\d+) ", text, re.M)
+    if m is None:
+        return ["no VM exit count from the idle run"]
+    if int(m[1]) > IDLE_EXITS_MAX:
+        return [f"idle vCPUs did not sleep: {m[1]} VM exits, of at most {IDLE_EXITS_MAX}"]
+    return []
 
 
 def _smp_times(text: str) -> list[str]:
@@ -173,7 +189,7 @@ CHECKS |= {
 
 # The vm boot self-tests the SVM backend must pass.
 _VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
-             "vm-runner-stop", "vm-runner")
+             "vm-ap-timer", "vm-runner-stop", "vm-runner")
 
 
 def vm_self_tests(log: list[str]) -> list[str]:

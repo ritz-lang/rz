@@ -21,6 +21,10 @@
 # ends (the interrupt window), not at some later exit. The iret test runs
 # one guest whose timer ends its sti;hlt: the handler's iret goes on past
 # the hlt rather than halting again.
+#
+# The AP timer test runs a guest on an otherwise idle AP that arms its timer
+# and then never leaves the CPU by itself: the AP has no tick of its own
+# then, and nothing else would bring the guest back to an entry.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -34,6 +38,8 @@ import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import io { cpu_pause }
 import klog { klog, klog_dec }
+import proc.sched { sched_start, sched_stop }
+import proc.table { proc_current_slot }
 import sync.mbox { mbox_kick, mbox_kicks_taken }
 import vm.runner { RunShare, runner_free_cpu }
 import vm.guest {
@@ -41,6 +47,7 @@ import vm.guest {
     GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
     GUEST_PING_ENTRY, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
     GUEST_MASKED_SPINS, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
+    GUEST_BUSY_TOOK_AT, GUEST_BUSY_STOP_AT,
 }
 import vm.smp_guest {
     GUEST_GPA, USER_BSP, USER_AP, ROUNDS, PING_ROUNDS, SmpError, GuestKind, SmpGuest, first_ap,
@@ -425,6 +432,44 @@ pub fn vm_hlt_iret_boot_test() -> bool
     match iret_test()
         Ok(_) =>
             klog("[vm-smp] a timer that ended a halt returned past the hlt\n")
+            true
+        Err(e) =>
+            e.report()
+            false
+
+# Run the busy guest on AP `cpu` and see its timer reach it while it loops;
+# then stop the loop, which a timer that came has left already.
+fn run_busy(guest: @SmpGuest, cpu: i32) -> Result<(), SmpError>
+    g_ap_vcpu = guest.vcpu
+    g_ap_run = -1
+    let call: ApCall = ap_call_post(cpu, AP_CALL_VM_SMP)
+    let took: bool = word_moved(guest, GUEST_BUSY_TOOK_AT, 0, KICK_WAIT_US)
+    atomic_store(guest.word(GUEST_BUSY_STOP_AT), 1)
+    match ap_call_wait(call)
+        Ok(_) => if took then Ok(()) else Err(SmpError.TimerLate)
+        Err(e) =>
+            match e
+                ApCallError.NoAnswer => Err(SmpError.ApCall)
+                ApCallError.Failed => Err(SmpError.Run("ap", g_ap_run))
+
+fn ap_timer_test() -> Result<(), SmpError>
+    let cpu: i32 = match first_ap()
+        Some(c) => c
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Busy)?
+    # An AP's tick runs at the rate this calibrates.
+    sched_start(proc_current_slot())
+    let done: Result<(), SmpError> = run_busy(@guest, cpu)
+    sched_stop()
+    guest.end()
+    done
+
+# A guest on an AP with nothing else to run arms its timer and loops with
+# IF set: the timer interrupts the loop. Needs SVM and a started AP.
+pub fn vm_ap_timer_boot_test() -> bool
+    match ap_timer_test()
+        Ok(_) =>
+            klog("[vm-smp] a guest that never left its AP was given its timer\n")
             true
         Err(e) =>
             e.report()

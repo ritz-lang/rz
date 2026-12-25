@@ -212,13 +212,16 @@ def test_what_shares_the_console_with_prismds_client_prints_whole_lines(source):
     assert [p for p in printed if not p.endswith("\\n")] == []
 
 
-# `smptest work` on one vCPU, then all of smptest on four.
+# `smptest idle` and `smptest slice` on two vCPUs, `smptest work` on one, then
+# all of smptest on four.
+SMP_IDLE = ["smp: idle 100", "smp: done", "lx: vm exits 3000 net 1g", "smpinit: lx exited 0"]
+SMP_SLICE = ["smp: slice 100", "smp: done", "smpinit: lx exited 0"]
 SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
            "smpinit: lx exited 0"]
 SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
             "smp: workers 0:99 1:97 2:98 3:100", "smp: work 4 4 100000", "smp: done",
             "smpinit: lx exited 0"]
-SMP_LOG = SMP_ONE + SMP_FOUR
+SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 
@@ -252,15 +255,19 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("no such call", (checks["lx/calls"], ["enosys 41", "c6: done 60/60"], "enosys 41")),
         ("calls cut off", (checks["lx/calls"], [], "did not finish")),
         ("smp", (checks["lx/smp"], SMP_LOG, "")),
-        ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 4, "smp: spread 0 1 1 3"), "four vCPUs")),
-        ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 8, "smp: work 4 4 186000"), "500 per mille")),
-        ("scaling under the limit", (checks["lx/smp"], _without(SMP_LOG, 8, "smp: work 4 4 185000"), "")),
-        ("no work time", (checks["lx/smp"], _without(SMP_LOG, 8), "no work time")),
+        ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 11, "smp: spread 0 1 1 3"), "four vCPUs")),
+        ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 15, "smp: work 4 4 186000"), "500 per mille")),
+        ("scaling under the limit", (checks["lx/smp"], _without(SMP_LOG, 15, "smp: work 4 4 185000"), "")),
+        ("no work time", (checks["lx/smp"], _without(SMP_LOG, 15), "no work time")),
         ("a guest clock that jumped", (checks["lx/smp"],
-                                       _without(SMP_LOG, 7, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
-        ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 7), "clock")),
-        ("one run of two", (checks["lx/smp"], [*SMP_ONE, *SMP_FOUR[:-1]], "both runs")),
-        ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 6), "shootdown")),
+                                       _without(SMP_LOG, 14, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
+        ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 14), "clock")),
+        ("three runs of four", (checks["lx/smp"], SMP_LOG[:-1], "all four runs")),
+        ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 13), "shootdown")),
+        ("an idle vCPU that spun", (checks["lx/smp"],
+                                    _without(SMP_LOG, 2, "lx: vm exits 3001 net 1g"), "did not sleep")),
+        ("no slice", (checks["lx/smp"], _without(SMP_LOG, 4), "slice")),
+        ("no exit count", (checks["lx/smp"], _without(SMP_LOG, 2), "no VM exit count")),
         ("caps", (checks["lx/caps"], caps, "")),
         ("a cap that failed", (checks["lx/caps"], [*caps, "cap: FAIL ENOMEM after MiB 512"],
                                "found 'cap: FAIL ENOMEM after MiB 512'")),
@@ -270,7 +277,7 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
         ("vm-runner is not vm-runner-stop", (suite_checks.BOOT_CHECKS["lx"],
-                                             _without(VM_LOG, 8), "PASS vm-runner")),
+                                             _without(VM_LOG, 9), "PASS vm-runner")),
         ("the owner died", (suite_checks.BOOT_CHECKS["lx"], VM_LOG[:-1], "owner survived")),
         ("a self-test failed", (suite_checks.BOOT_CHECKS["lx"],
                                 [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),

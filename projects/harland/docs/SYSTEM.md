@@ -202,18 +202,22 @@ hypercalls run as syscalls of the process that owns it. An SVM vCPU runs on the 
 calls it, the process's home, several at once; a VMX one moves to the BSP. A host interrupt
 or NMI never reaches a guest: it exits the guest, the run loop takes it in a host interrupt
 window, and every guest register and its x87/SSE/AVX state come back to it unchanged
-(`vm-smp-intr` boot test: kicks to an AP while its guest spins with IF set).
+(`vm-smp-intr` boot test: kicks to an AP while its guest spins with IF set). A guest's
+timer goes in at an entry, so the CPU's tick runs while one is armed, on an AP too
+(`vm-ap-timer`).
 `VcpuStart` runs an SVM vCPU from a **runner** instead: the vCPU is the idle work of a
 CPU of its own, with no process loaded there, so a process or a mailbox message on that
 CPU takes it back at the next exit. A halt, or a hypercall only the owner's space can
 serve, parks it; the owner's `VcpuWait` serves the call and reports the halt. A guest's
 `VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU; like every injected
-vector it waits for the guest's IF) and `VmIdle` (sleep until one comes) are served on
-the vCPU's own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
+vector it waits for the guest's IF) and `VmIdle` (sleep until one comes; it returns at
+once while one is pending, so an idle loop sets IF to take it) are served on the vCPU's
+own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
 lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
 a new thread takes the next vCPU, and lxk's page-table changes reach a sibling running
 the same tables by IPI before the call returns (the lx suite's `smp`: four threads on
-four vCPUs, a futex ping-pong, an mprotect against a writer on another vCPU).
+four vCPUs, a futex ping-pong, an mprotect against a writer on another vCPU; an idle
+vCPU makes no exits).
 
 ## 2. Isolation and capabilities
 

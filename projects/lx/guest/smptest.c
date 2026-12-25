@@ -19,6 +19,19 @@
  * the boot suite lx runs it on one vCPU, then the whole test on four,
  * and compares the two times.
  *
+ * `smptest idle` prints only this line, and wants two vCPUs:
+ *
+ *   smp: idle N              N times, a thread blocked on a futex while the
+ *                            other vCPU's TLB shootdowns were reaching its
+ *                            own, which then had nothing to run. A vCPU
+ *                            asleep makes no VM exits, so the suite bounds
+ *                            the count lx prints (LX_EXITS)
+ *
+ * `smptest slice` too:
+ *
+ *   smp: slice N             N times, two busy threads on one vCPU took turns
+ *                            after their slice ran out while it slept
+ *
  * A failed check prints "smp: FAIL <what>" and exits 1.
  *
  * musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread \
@@ -211,6 +224,100 @@ static void work(long vcpus) {
     printf("smp: work %ld %d %ld\n", vcpus, WORKERS, best);
 }
 
+/* --- idle: a shootdown's IPI that finds its vCPU already in the kernel,
+ * on its way to sleep, must not keep it awake. Each round the sleeper heads
+ * for its futex AIM_STEP loops later into the other thread's SHOOTDOWNS, so
+ * some rounds meet an IPI on the way in. It is then left asleep for
+ * IDLE_SPINS loops, long enough for a vCPU that spins to show. */
+
+#define IDLE_ROUNDS 100
+#define SHOOTDOWNS 6
+#define AIM_STEP 600
+#define IDLE_SPINS 10000000UL
+
+static atomic_int idle_go;
+static atomic_int idle_woke;
+
+static void burn(unsigned long loops) {
+    for (unsigned long i = 0; i < loops; i++) __asm__ volatile("" ::: "memory");
+}
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    if (cpu_now() == 0) fail("the sleeper on main's vCPU");
+    for (int r = 1; r <= IDLE_ROUNDS; r++) {
+        while (atomic_load(&idle_go) < 2 * r - 1) {}
+        burn((unsigned long)r * AIM_STEP);
+        while (atomic_load(&idle_go) == 2 * r - 1) futex_wait(&idle_go, 2 * r - 1);
+        atomic_store(&idle_woke, r);
+    }
+    return 0;
+}
+
+static void idle(void) {
+    void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) fail("mmap");
+    *(volatile char *)p = 1;
+    pthread_t th;
+    start(&th, sleeper, 0);
+    for (int r = 1; r <= IDLE_ROUNDS; r++) {
+        atomic_store(&idle_go, 2 * r - 1);
+        for (int i = 0; i < SHOOTDOWNS; i++)
+            if (mprotect(p, 4096, i % 2 ? PROT_READ | PROT_WRITE : PROT_READ) != 0) fail("mprotect");
+        burn(IDLE_SPINS);
+        atomic_store(&idle_go, 2 * r);
+        futex_wake(&idle_go);
+        while (atomic_load(&idle_woke) != r) {}
+    }
+    join(th);
+    printf("smp: idle %d\n", IDLE_ROUNDS);
+}
+
+/* --- slice: the slice timer is armed while one of two threads runs, and
+ * runs out while both are blocked and their vCPU sleeps. Each then spins
+ * until it has seen the other run, with nothing but the next slice to stop
+ * it. */
+
+#define SLICE_ROUNDS 100
+
+static atomic_int slice_go;
+static atomic_int slice_blocked;
+static atomic_int slice_ran[2];
+
+static void *slicer(void *arg) {
+    int me = (int)(long)arg;
+    if (cpu_now() == 0) fail("a slice thread on main's vCPU");
+    for (int r = 1; r <= SLICE_ROUNDS; r++) {
+        atomic_fetch_add(&slice_blocked, 1);
+        while (atomic_load(&slice_go) < r) futex_wait(&slice_go, r - 1);
+        atomic_store(&slice_ran[me], r);
+        while (atomic_load(&slice_ran[1 - me]) < r) {}
+    }
+    return 0;
+}
+
+static void *bystander(void *arg) {
+    (void)arg;
+    return 0;
+}
+
+static void slice(void) {
+    pthread_t skip, th[2];
+    start(&th[0], slicer, (void *)0L);
+    start(&skip, bystander, 0);         /* takes main's vCPU, the next in turn */
+    start(&th[1], slicer, (void *)1L);
+    for (int r = 1; r <= SLICE_ROUNDS; r++) {
+        while (atomic_load(&slice_blocked) != 2 * r) {}
+        burn(IDLE_SPINS);
+        atomic_store(&slice_go, r);
+        syscall(SYS_futex, &slice_go, FUTEX_WAKE_PRIVATE, 2, 0, 0, 0);
+    }
+    join(skip);
+    join(th[0]);
+    join(th[1]);
+    printf("smp: slice %d\n", SLICE_ROUNDS);
+}
+
 static void spread(void) {
     printf("smp: spread");
     for (long i = 0; i < WORKERS; i++) printf(" %d", worker_cpu[i]);
@@ -226,6 +333,18 @@ int main(int argc, char **argv) {
     if (vcpus < 1) fail("vCPU count");
     if (argc > 1 && strcmp(argv[1], "work") == 0) {
         work(vcpus);
+        printf("smp: done\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "idle") == 0) {
+        if (vcpus != 2) fail("vCPU count");
+        idle();
+        printf("smp: done\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "slice") == 0) {
+        if (vcpus != 2) fail("vCPU count");
+        slice();
         printf("smp: done\n");
         return 0;
     }

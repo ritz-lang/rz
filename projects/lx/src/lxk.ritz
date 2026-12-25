@@ -18,6 +18,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
+import boot_abi.portio { interrupt_window }
 import libvm.hyring { ring_pending, ring_submit, ring_take_done, OP_READ, OP_WAIT, WAIT_FOREVER }
 import libvm.load { plan_with, load_bias, Image }
 import libvm.machine {
@@ -7526,13 +7527,23 @@ fn ready_on(cpu: i64) -> bool
 # the lock, until a vCPU that readies a task here sends the IPI. The flag is
 # set under the lock, so a wake cannot fall between the check and the
 # sleep; one sent before VmIdle ends it at once.
+#
+# An IPI stays pending until the vCPU takes interrupts, and VmIdle never
+# sleeps over a pending one. One meant for a task in ring 3 can find the
+# vCPU already in lxk, so the IPI is taken here, before the look for work
+# that follows: left pending, every later VmIdle would return at once, and
+# this vCPU would spin on the kernel lock the others need.
 fn idle_wait()
     let page: u64 = cpu_page()
     store_u32(page + PC_IDLE, 1)
     unlock_kernel_idle()
     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
+    interrupt_window()
     lock_kernel()
     store_u32(page + PC_IDLE, 0)
+    # The slice timer may have been one of them. Arming it again only
+    # restarts it; a slice thought armed would never end.
+    g_cpus[g_cpu].slice_armed = false
 
 # How a futex wait's timeout is read.
 enum FutexClock
@@ -13898,7 +13909,7 @@ pub fn lxk_vcpu_entry()
 # The slice timer. From user mode the whole context is spilled where the
 # syscall entry puts it, with the interrupted rip, flags and stack taken
 # from the frame. Lxk runs with interrupts off, so a tick in kernel mode
-# can only be one Harland delivered at a halt: it returns at once.
+# can only be one taken idle (idle_wait): it returns at once.
 [[naked]]
 pub fn timer_entry()
     asm x86_64:
@@ -13935,7 +13946,7 @@ pub fn timer_entry()
         call lxk_on_tick
         jmp enter_scheduled
 
-# A sibling vCPU's IPI. In ring 0 it only ended a halt or VmIdle, so it
+# A sibling vCPU's IPI. In ring 0 it only ended a VmIdle, so it
 # returns touching nothing. In ring 3 the task's context is spilled as the
 # slice timer's is, and lxk_on_ipi decides what runs next.
 [[naked]]

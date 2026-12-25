@@ -50,7 +50,7 @@ ASM_ALLOWED = {
     "projects/harland/boot/":
         "the UEFI loader: ring 0 before the kernel, control registers and the jump into it",
     "projects/harland/boot_abi/src/portio.ritz":
-        "the loader's port I/O, one asm function per instruction",
+        "the ring-0 port I/O and interrupt window the loader and the kernels share, one asm function each",
     "projects/harland/inventory/":
         "HWINV.EFI, a UEFI application at ring 0: its fatal hook stops the CPU with cli; hlt",
     "projects/harland/tier1/src/fault_child.ritz":
