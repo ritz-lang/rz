@@ -5,9 +5,9 @@
 # fd holds a goliath FileHandle (or a DirHandle), and the tree it came from,
 # and every read, write and stat goes to that pool through fs/kfs.ritz's
 # kfs_pool_* calls. A read-only fd on a small file also holds a copy of it
-# (fs/held_file.ritz), which answers while the file has not changed. The
-# root pool is read-only: only the storage pool's fds write, and only they
-# have shadows.
+# (fs/held_file.ritz), which answers while the file has not changed. In the
+# root pool only the staged clone's fds write, in place: only the storage
+# pool's have shadows.
 #
 # A truncating open (O_TRUNC on a writable fd, or a create an O_SYNC open
 # defers to its close) writes a shadow file and its last close moves the
@@ -99,7 +99,8 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
                     return Err(Errno.NotDir)
             None => return Err(Errno.NoEnt)
         return open_list(path)
-    match open_plan(found.is_some(), flags, true)?
+    let shadowed: bool = kfs_pool_tree(path) == Tree.Persist
+    match open_plan(found.is_some(), flags, shadowed)?
         Existing =>
             let st: NsStat = match found
                 Some(existing) => existing
@@ -108,12 +109,14 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
                 if writes(flags)
                     return Err(Errno.IsDir)
                 return open_list(path)
-            if truncates(flags)
+            if not truncates(flags)
+                return open_target(path, flags)
+            if shadowed
                 return open_shadow(path, st.mode, false, false)
-            open_target(path, flags)
+            open_emptied(path)
         CreateNow =>
             kfs_pool_create(path, mode, (flags & O_EXCL) != 0)?
-            if truncates(flags)
+            if truncates(flags) and shadowed
                 return open_shadow(path, mode, false, false)
             open_target(path, flags)
         CreateAtClose => open_shadow(path, mode, true, (flags & O_EXCL) != 0)
@@ -130,6 +133,20 @@ fn open_target(path: StrView, flags: i32) -> Result<PoolFd, Errno>
     let open: PoolOpen = PoolOpen {
         tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false,
         held: held
+    }
+    Ok(PoolFd.File(open))
+
+# The file at `path` cut to nothing, to be written in place.
+fn open_emptied(path: StrView) -> Result<PoolFd, Errno>
+    let tree: Tree = kfs_pool_tree(path)
+    let h: FileHandle = kfs_pool_open(path)?
+    let cut: Result<(), Errno> = kfs_pool_truncate(tree, @h, 0)
+    if cut.is_err()
+        let _ = kfs_pool_close(tree, h)
+        cut?
+    let open: PoolOpen = PoolOpen {
+        tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false,
+        held: None
     }
     Ok(PoolFd.File(open))
 
@@ -193,7 +210,7 @@ impl PoolOpen
         let n: u64 = kfs_pool_write(self.tree, @h, at, data)?
         self.wrote = true
         if is_sync(flags) and self.shadow.is_none()
-            kfs_fsync(mark)?
+            kfs_fsync(self.tree, mark)?
         Ok(PoolWrite { at: at, count: n })
 
     # The file as fstat reports it: the shadow's bytes and mode while there
@@ -235,7 +252,7 @@ impl PoolOpen
                 self.deferred = false
                 self.excl = false
             None => pass
-        kfs_fsync(mark)
+        kfs_fsync(self.tree, mark)
 
     # The fd's last close: a shadow published through `path` when the close
     # commits (`commits`, the rule in this module's header, or a byte

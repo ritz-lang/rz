@@ -115,6 +115,11 @@ AREAS = {
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
     "vf": ["sys_vf_grant_handler"],
+    # DatasetClone to DatasetReady (0xD01-0xD06): an update of the system.
+    "dataset": [
+        "sys_dataset_clone_handler", "sys_dataset_open_handler", "sys_dataset_confirm_handler",
+        "sys_dataset_rollback_handler", "sys_dataset_discard_handler", "sys_dataset_ready_handler",
+    ],
     # TraceRead (0xB13): one process's syscall events, behind TRACE on its job.
     "trace": ["sys_trace_read_handler"],
     # DrvIrqWait (220)
@@ -383,8 +388,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
     # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup);
-    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B).
-    assert len(regs) == 145, regs
+    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B); 151 with
+    # DatasetClone to DatasetReady (0xD01-0xD06, an update of the system).
+    assert len(regs) == 151, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

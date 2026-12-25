@@ -20,8 +20,9 @@
 #              3  reserved 5 x u8
 #              8  created u64 (group)     boot       0  version  u16 (1)
 #              16 root    Edge (80 bytes)            2  flags    u8 (1: fallback)
-#              96 origin dataset u64                 3  reserved 5 x u8
-#              104 origin group u64                  8  current  u64
+#              96 origin dataset u64                 3  trial    u8 (0, 1, 2)
+#              104 origin group u64                  4  reserved 4 x u8
+#                                                    8  current  u64
 #                                                    16 fallback u64
 #
 # A record of version 1 ends at its root; one of version 2 is a clone's, and
@@ -74,7 +75,8 @@ const NAME_VALUE_OFF: i64 = 8
 pub const BOOT_VERSION: u16 = 1
 pub const BOOT_ITEM_SIZE: i64 = 24
 const BOOT_FLAGS_OFF: i64 = 2
-const BOOT_RESERVED_OFF: i64 = 3
+const BOOT_TRIAL_OFF: i64 = 3
+const BOOT_RESERVED_OFF: i64 = 4
 const BOOT_CURRENT_OFF: i64 = 8
 const BOOT_FALLBACK_OFF: i64 = 16
 const BOOT_HAS_FALLBACK: u8 = 1
@@ -97,10 +99,21 @@ pub struct TreeItem
     root: Edge                  # its tree's committed root
     origin: Option<SnapshotId>  # the snapshot a clone was made from
 
+# Whether the current system dataset has come up yet.
+pub enum Trial: u8
+    Settled = 0                 # it has, or no boot has to show it
+    Due = 1                     # the next boot is its trial
+    Running = 2                 # a boot is trying it and has not reported success
+
+# What a boot runs from when the current dataset does not come up.
+pub struct BootFallback
+    dataset: u64
+    trial: Trial                # the current dataset's
+
 # Which system datasets a boot runs from. SYSTEM_DATASET is the root tree.
 pub struct BootItem
     current: u64
-    fallback: Option<u64>       # the one to boot when the current one does not come up
+    fallback: Option<BootFallback>  # a dataset is on trial only while there is one
 
 # The key of dataset `id`'s record.
 pub fn tree_item_key(id: u64) -> [17]u8
@@ -264,24 +277,53 @@ impl BootItem
     pub fn root_only() -> BootItem
         BootItem { current: SYSTEM_DATASET, fallback: None }
 
+    # `current` with its trial due and `fallback` for when it fails.
+    pub fn on_trial(current: u64, fallback: u64) -> BootItem
+        BootItem {
+            current: current, fallback: Some(BootFallback { dataset: fallback, trial: Trial.Due })
+        }
+
+    pub fn fallback_id(self: @BootItem) -> Option<u64>
+        match self.fallback
+            Some(kept) => Some(kept.dataset)
+            None => None
+
+    # The current dataset's trial: Settled without a fallback.
+    pub fn trial(self: @BootItem) -> Trial
+        match self.fallback
+            Some(kept) => kept.trial
+            None => Trial.Settled
+
+    # The same datasets, the trial at `trial`; the item as it is without a
+    # fallback.
+    pub fn with_trial(self: @BootItem, trial: Trial) -> BootItem
+        match self.fallback
+            Some(kept) =>
+                BootItem {
+                    current: self.current,
+                    fallback: Some(BootFallback { dataset: kept.dataset, trial: trial }),
+                }
+            None => *self
+
     # True when dataset `id` is the current one or the fallback.
     pub fn names(self: @BootItem, id: u64) -> bool
-        self.current == id or self.fallback.unwrap_or(self.current) == id
+        self.current == id or self.fallback_id().unwrap_or(self.current) == id
 
     pub fn encode(self: @BootItem) -> [24]u8
         var out: [24]u8 = [0; 24]
         endian_write_u16_le(@out, 0, BOOT_VERSION)
         endian_write_u64_le(@out, BOOT_CURRENT_OFF, self.current)
         match self.fallback
-            Some(id) =>
+            Some(kept) =>
                 out[BOOT_FLAGS_OFF] = BOOT_HAS_FALLBACK
-                endian_write_u64_le(@out, BOOT_FALLBACK_OFF, id)
+                out[BOOT_TRIAL_OFF] = kept.trial as u8
+                endian_write_u64_le(@out, BOOT_FALLBACK_OFF, kept.dataset)
             None => pass
         out
 
-    # The boot item in `value`. Refuses another length or version, a flag
-    # this reader does not know, a reserved byte set, and a fallback id
-    # without its flag.
+    # The boot item in `value`. Refuses another length or version, a flag or
+    # trial this reader does not know, a reserved byte set, and a trial or a
+    # fallback id without the fallback's flag.
     pub fn decode(value: [u8]) -> Result<BootItem, FormatError>
         if value.len != BOOT_ITEM_SIZE
             return Err(FormatError.BadLength(value.len as u32))
@@ -294,10 +336,16 @@ impl BootItem
         for i in BOOT_RESERVED_OFF..BOOT_CURRENT_OFF
             if value[i] != 0
                 return Err(FormatError.Reserved)
-        let fallback: u64 = endian_read_u64_le(value, BOOT_FALLBACK_OFF)
-        if flags == 0 and fallback != 0
+        let trial: Trial = match Trial.from(value[BOOT_TRIAL_OFF])
+            Some(known) => known
+            None => return Err(FormatError.Reserved)
+        let kept = BootFallback {
+            dataset: endian_read_u64_le(value, BOOT_FALLBACK_OFF),
+            trial: trial,
+        }
+        if flags == 0 and (kept.dataset != 0 or kept.trial != Trial.Settled)
             return Err(FormatError.Reserved)
         Ok(BootItem {
             current: endian_read_u64_le(value, BOOT_CURRENT_OFF),
-            fallback: if flags == 0 then None else Some(fallback),
+            fallback: if flags == 0 then None else Some(kept),
         })

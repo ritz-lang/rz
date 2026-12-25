@@ -1,0 +1,89 @@
+# ritzlib/dataset.ritz - Update the system: clone, write, confirm, roll back (Harland)
+#
+# The system runs from a read-only dataset of the root pool. An update is
+# written into a clone of it, at STAGED_DIR, and the next boot runs from the
+# clone once it is confirmed:
+#
+#     dataset_clone("2.1")?                  # a clone of what is running
+#     let tree: CapHandle = dataset_open()?  # STAGED_DIR is writable now
+#     write_file("/staged/bin/ls", new_ls)?  # the ordinary file calls
+#     dataset_confirm()?                     # boot it next
+#
+# That boot is a trial. Once the services are up svcd calls dataset_ready;
+# a boot that never gets there is followed by one from the dataset confirmed
+# before. dataset_rollback goes back there at the next boot in any case.
+# What runs now keeps running from where it started.
+#
+# Every call needs a CAP_TYPE_DATASET capability: with CAP_RIGHT_WRITE to
+# clone, open and discard, with CAP_RIGHT_BOOT for the rest. Err(Perm)
+# without it, and nothing changed. Err(NoDev) on a system without a root
+# pool, Err(RoFs) when its disk takes no writes, Err(NoSys) on Linux.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.harland.abi { Syscall }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+
+# Where the clone is, for the holder of dataset_open's capability.
+pub const STAGED_DIR: StrView = "/staged"
+
+# Clone the dataset the system runs from as `name`: 1 to 248 bytes of visible
+# ASCII, no '/'. A clone nobody confirms is gone at the next boot. Err(Busy)
+# while a clone is staged, Err(Exist) when the pool has a dataset of the
+# name, Err(NameTooLong) and Err(Inval) for a name it does not take,
+# Err(NoSpc) when the pool is full. Err(Inval) as well when the system runs
+# from a pool without named datasets.
+pub fn dataset_clone(name: StrView) -> Result<(), Errno>
+    dataset_call(Syscall.DatasetClone, name)?
+    Ok(())
+
+# A NAMESPACE capability over STAGED_DIR, which no other one reaches: while
+# the caller holds it, the file calls read and write the clone there. It is
+# passed on and narrowed as any NAMESPACE capability. Once the clone is
+# confirmed or discarded it reaches nothing, nor does any copy of it: close
+# it then. Err(NoEnt) with no
+# clone staged, Err(NoMem) when the caller's table is full.
+pub fn dataset_open() -> Result<CapHandle, Errno>
+    Ok(CapHandle.from_packed(dataset_call(Syscall.DatasetOpen, "")? as u64))
+
+# Have the next boot run from the clone, with everything written to it so
+# far, on trial. Err(NoEnt) with no clone staged, Err(Busy) while this boot
+# is itself on trial, Err(Io) when a write to the clone did not reach the
+# disk: discard it and start again.
+pub fn dataset_confirm() -> Result<(), Errno>
+    dataset_call(Syscall.DatasetConfirm, "")?
+    Ok(())
+
+# Have the next boot run from the dataset this one was updated from, for
+# good, and drop a confirmed update that has not booted yet. Err(NoEnt) when
+# there is none to go back to.
+pub fn dataset_rollback() -> Result<(), Errno>
+    dataset_call(Syscall.DatasetRollback, "")?
+    Ok(())
+
+# Remove the clone. Err(NoEnt) with none staged, Err(Busy) while a file of
+# it is open.
+pub fn dataset_discard() -> Result<(), Errno>
+    dataset_call(Syscall.DatasetDiscard, "")?
+    Ok(())
+
+# Say that this boot came up: the next ones keep its dataset. Ok and nothing
+# changed when the boot is no trial.
+pub fn dataset_ready() -> Result<(), Errno>
+    dataset_call(Syscall.DatasetReady, "")?
+    Ok(())
+
+# Make `call`, whose arguments are `name`'s: what it returns, or its errno.
+# The calls that take none leave the registers unread.
+[[target_os = "harland"]]
+fn dataset_call(call: Syscall, name: StrView) -> Result<i64, Errno>
+    let rc: i64 = syscall2(call as i64, name.ptr as i64, name.len)
+    if -4095 <= rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+[[target_os = "linux"]]
+fn dataset_call(call: Syscall, name: StrView) -> Result<i64, Errno>
+    Err(Errno.NoSys)

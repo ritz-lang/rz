@@ -42,6 +42,10 @@
 # opened in. While the key is away the home reads as Acces, all but its
 # name. Commits and syncs cover every dataset whose key is loaded.
 #
+# The root pool's Persist (persist_system) serves the system datasets
+# instead (fs/system_sets.ritz): the one the boot runs from, which no call
+# changes, and while an update is staged its clone, at /staged.
+#
 # The runtime tree's own changes (fs/kfs.ritz) share this module's checks:
 # remove_entry, rename_entry, link_entry, symlink_entry and
 # set_modified_entry act on a goliath Namespace.
@@ -76,8 +80,12 @@ import goliath.lost { Lost, LostPart }
 import fs.lost_files { lost_line, lost_part_name }
 import fs.homes { home_graft, home_of_path }
 import fs.home_keys { home_name_of }
-import fs.route { HOME_DIR }
-import fs.g2 { KernelVolume, g2_open, g2_bytes_written, log_lost_write, log_torn_write }
+import fs.route { HOME_DIR, STAGED_DIR, route_is_dir }
+import fs.g2 {
+    G2Error, KernelVolume, g2_open, g2_open_system, DiskAccess, g2_bytes_written, log_lost_write,
+    log_torn_write
+}
+import fs.system_sets { StagedSet, confirm, roll_back, settle, stage, unstage }
 import fs.scrub_pace {
     ScrubPace, ResealPace, ScrubReport, SCRUB_PASS_NS, SCRUB_STEP_BLOCKS, damaged_name,
     push_damage_line
@@ -237,8 +245,51 @@ pub enum PoolChange
     Name(StrView)               # what this path names, and all below it
     Everything                  # any of it: a pool opened again, a home locked or unlocked
 
+# The datasets a pool's paths lead into.
+pub enum PoolSets
+    Homes                       # /var and /home: the root tree, and each home's own dataset
+    System(SystemSets)          # the root pool
+
+# The root pool's datasets while the system runs.
+pub struct SystemSets
+    running: u64                # what the boot runs from: never changed
+    staged: Option<StagedSet>   # the clone at STAGED_DIR, the one dataset calls may change
+
+# Where a path leads: a dataset, selected, and the path within it.
+struct Place
+    dataset: u64
+    path: StrView
+
+# One step of an update of the system (fs/system_sets.ritz).
+pub enum SystemStep
+    Clone(StrView)              # stage a clone of the running dataset, of this name
+    Confirm                     # boot the clone next, on trial
+    RollBack                    # boot the fallback next, for good
+    Discard                     # remove the clone
+    Settle                      # this boot came up: its trial is over
+
+# What a step did.
+pub enum SystemDone
+    Changed
+    Unchanged                   # Settle in a boot that is no trial
+
+impl SystemSets
+    fn staged_set(self: @SystemSets) -> Result<StagedSet, Errno>
+        match self.staged
+            Some(clone) => Ok(clone)
+            None => Err(Errno.NoEnt)
+
+# A step being run, and how it went.
+struct SystemJob
+    step: SystemStep
+    outcome: Result<SystemDone, Errno>
+
 pub struct Persist
     vol: *KernelVolume          # the pool's volume
+    sets: PoolSets
+    # Opens the volume again from the device.
+    open_again: fn(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    stepping: Option<*SystemJob>    # what change_system hands its body on the `deep` stack
     dev: *BlockDevice           # the device the volume is on, to open it again
     reopen_due: bool            # a commit failed: open the volume again first
     gate: SaveGate
@@ -406,6 +457,9 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
     let mounted_at: u64 = clock()
     Persist {
         vol: vol,
+        sets: PoolSets.Homes,
+        open_again: g2_open,
+        stepping: None,
         dev: dev,
         reopen_due: false,
         gate: gate,
@@ -433,14 +487,56 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         fault_sync: false
     }
 
+# The root pool's tree on `vol`, which open_system opened with dataset
+# `running` held, on `dev`; as persist_new otherwise.
+pub fn persist_system(
+    vol: *KernelVolume, dev: *BlockDevice, running: u64, gate: SaveGate, clock: fn() -> u64,
+    files: fn() -> u64,
+) -> Persist
+    var p: Persist = persist_new(vol, dev, gate, clock, files)
+    p.sets = PoolSets.System(SystemSets { running: running, staged: None })
+    p.open_again = open_system_again
+    p
+
+# The root pool opened again after a failed commit, which only a disk that
+# takes writes can have had.
+fn open_system_again(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    g2_open_system(dev, DiskAccess.ReadWrite, now)
+
+# Persist.aim in the root pool.
+fn aim_system(sets: @SystemSets, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    var at: Place = Place { dataset: sets.running, path: path }
+    if route_is_dir(path, STAGED_DIR)
+        let below: StrView = path.skip(STAGED_DIR.len())
+        let clone: StagedSet = sets.staged_set()?
+        at = Place { dataset: clone.id, path: if below.is_empty() then "/" else below }
+    checked<()>(vol.v.select(at.dataset))?
+    Ok(at)
+
+# A step's outcome on `p`: a commit that failed has the volume opened again
+# before its next use.
+fn stepped<T>(p: @&Persist, r: Result<T, VolumeError>) -> Result<T, Errno>
+    if p.vol.v.is_poisoned()
+        p.lose_group()
+    checked<T>(r)
+
+# change_system's body, on the `deep` stack.
+fn run_step(p: @&Persist)
+    match p.stepping
+        Some(asked) =>
+            let due: @&SystemJob = @&*asked
+            due.outcome = p.step_held(due.step)
+        None => pass
+
 # A reopen's body: the volume opened again from the device, its log
 # replayed, holding the handles and the datasets the old one held, their
 # keys with them, under its node budget; `reopen_due` stays set when it
 # does not open. A home whose key does not load again is locked.
 fn reopen(p: @&Persist)
     var carried: Carried = p.vol.v.carried()
+    let open_again = p.open_again
     loop
-        var opened: KernelVolume = match g2_open(p.dev, p.now())
+        var opened: KernelVolume = match open_again(p.dev, p.now())
             Ok(fresh) => fresh
             Err(_) => return
         opened.v.groups().set_node_budget(p.node_budget)
@@ -757,32 +853,133 @@ impl Persist
     # Homes
     # ------------------------------------------------------------------
 
-    # Send the next call on `vol` to the dataset `path` is in, and say
-    # which: a home's, when the pool has one for it, else the system one.
-    fn aim(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<u64, Errno>
+    # Send the next call on `vol` to the dataset `path` is in, and say where
+    # that is: a home's, when the pool has one for it, else the system one;
+    # in the root pool the staged clone's for a path at STAGED_DIR (NoEnt
+    # without one), else the running one's.
+    fn aim(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+        match self.sets
+            Homes => self.aim_home(vol, path)
+            System(sets) => aim_system(@sets, vol, path)
+
+    fn aim_home(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         checked<()>(vol.v.select(SYSTEM_DATASET))?
+        let system: Place = Place { dataset: SYSTEM_DATASET, path: path }
         let name: StrView = match home_of_path(path)
             Some(home) => home_name_of(home).unwrap_or("")
-            None => return Ok(SYSTEM_DATASET)
+            None => return Ok(system)
         match checked<Option<u64>>(vol.v.open_dataset(name))?
-            Some(id) => Ok(id)
-            None => Ok(SYSTEM_DATASET)
+            Some(id) => Ok(Place { dataset: id, path: path })
+            None => Ok(system)
 
     # `aim` for a call that only looks at `path`'s name: the mount point of
     # a locked home stands in for it, so /home lists and stats whole.
-    fn aim_look(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<(), Errno>
-        self.aim(vol, path)?
+    fn aim_look(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+        let at: Place = self.aim(vol, path)?
         if vol.v.is_locked() and is_home(path)
             checked<()>(vol.v.select(SYSTEM_DATASET))?
-        Ok(())
+        Ok(at)
 
-    # `aim` for a call that removes, replaces or moves the entry at `path`:
-    # Busy for a home with a dataset, which is mounted there.
-    fn aim_name(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<u64, Errno>
-        let id: u64 = self.aim(vol, path)?
-        if id != SYSTEM_DATASET and is_home(path)
+    # Ok when calls may change dataset `id`: in the root pool only the staged
+    # clone, whatever handle the caller holds.
+    fn may_change(self: @Persist, id: u64) -> Result<(), Errno>
+        let staged: Option<StagedSet> = match self.sets
+            Homes => return Ok(())
+            System(sets) => sets.staged
+        match staged
+            Some(clone) => if clone.id == id then Ok(()) else Err(Errno.RoFs)
+            None => Err(Errno.RoFs)
+
+    # `aim` for a call that changes `path`.
+    fn aim_change(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+        let at: Place = self.aim(vol, path)?
+        self.may_change(at.dataset)?
+        Ok(at)
+
+    # `aim_change` for a call that removes, replaces or moves the entry at
+    # `path`: Busy for a dataset's own root, a home's or the staged clone's.
+    fn aim_name(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+        let at: Place = self.aim_change(vol, path)?
+        if at.path.eq("/") or (at.dataset != SYSTEM_DATASET and is_home(path))
             return Err(Errno.Busy)
-        Ok(id)
+        Ok(at)
+
+    # ------------------------------------------------------------------
+    # The root pool's updates
+    # ------------------------------------------------------------------
+
+    # Take one step of an update of the system, stored on the disk when this
+    # returns. NoDev for a pool that is not the root pool, RoFs when its disk
+    # takes no writes.
+    # Clone: Busy while a clone is staged, Exist for a name the pool has,
+    # Inval for a system that runs from the pool's bare root tree.
+    # Confirm and Discard: NoEnt with no clone staged. Confirm is Io once a
+    # commit failed since the clone was made, as it may have lost some of
+    # what was written, and Busy while the running dataset is itself on trial.
+    # Discard is Busy while a file of the clone is open.
+    # RollBack: NoEnt without a fallback.
+    pub fn change_system(self: @&Persist, step: SystemStep) -> Result<SystemDone, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        if vol.read_only
+            return Err(Errno.RoFs)
+        var due: SystemJob = SystemJob { step: step, outcome: Err(Errno.Io) }
+        self.tell(PoolChange.Name(STAGED_DIR))
+        self.stepping = Some(@&due)
+        let deep = self.deep
+        let ran: Result<(), Errno> = deep(run_step, self)
+        self.stepping = None
+        ran?
+        due.outcome
+
+    # change_system's step, under the gate, on the `deep` stack.
+    fn step_held(self: @&Persist, step: SystemStep) -> Result<SystemDone, Errno>
+        let sets: SystemSets = match self.sets
+            Homes => return Err(Errno.NoDev)
+            System(found) => found
+        let vol: *KernelVolume = self.vol
+        match step
+            Clone(name) => self.clone_held(sets, name)
+            Confirm => self.confirm_held(sets)
+            RollBack =>
+                if stepped<bool>(self, roll_back(@&*vol))?
+                    return Ok(SystemDone.Changed)
+                Err(Errno.NoEnt)
+            Discard =>
+                let clone: StagedSet = sets.staged_set()?
+                stepped<()>(self, unstage(@&*vol, sets.running, clone.id))?
+                self.sets = PoolSets.System(SystemSets { running: sets.running, staged: None })
+                Ok(SystemDone.Changed)
+            Settle =>
+                let was_trial: bool = stepped<bool>(self, settle(@&*vol, sets.running))?
+                Ok(if was_trial then SystemDone.Changed else SystemDone.Unchanged)
+
+    fn clone_held(self: @&Persist, sets: SystemSets, name: StrView) -> Result<SystemDone, Errno>
+        if sets.staged.is_some()
+            return Err(Errno.Busy)
+        let vol: *KernelVolume = self.vol
+        let id: u64 = stepped<u64>(self, stage(@&*vol, sets.running, name))?
+        let clone: StagedSet = StagedSet { id: id, failures: self.sync_failures }
+        self.sets = PoolSets.System(SystemSets { running: sets.running, staged: Some(clone) })
+        Ok(SystemDone.Changed)
+
+    fn confirm_held(self: @&Persist, sets: SystemSets) -> Result<SystemDone, Errno>
+        let clone: StagedSet = sets.staged_set()?
+        if clone.failures != self.sync_failures
+            return Err(Errno.Io)
+        let vol: *KernelVolume = self.vol
+        if not stepped<bool>(self, confirm(@&*vol, sets.running, clone.id))?
+            return Err(Errno.Busy)
+        self.pending = false
+        self.sets = PoolSets.System(SystemSets { running: sets.running, staged: None })
+        Ok(SystemDone.Changed)
+
+    # Whether a clone is staged.
+    pub fn has_staged(self: @Persist) -> bool
+        match self.sets
+            Homes => false
+            System(sets) => sets.staged.is_some()
 
     # Load `key` for the home `home` (/home/<name>) from here until
     # lock_home. Its dataset is opened, or made when the pool has none, and
@@ -815,11 +1012,11 @@ impl Persist
     fn unlock_held(self: @&Persist, home: StrView, key: @DatasetKey) -> Result<HomeState, Errno>
         let vol: *KernelVolume = self.vol
         let draw: fn() -> Option<[16]u8> = self.salt
-        if self.aim(vol, home)? != SYSTEM_DATASET and not vol.v.is_locked()
+        if self.aim(vol, home)?.dataset != SYSTEM_DATASET and not vol.v.is_locked()
             return if vol.v.holds_key(key) then Ok(HomeState.Unlocked) else Err(Errno.Acces)
         if not vol.read_only
             self.save_held()?
-        let id: u64 = self.aim(vol, home)?
+        let id: u64 = self.aim(vol, home)?.dataset
         if id == SYSTEM_DATASET and vol.read_only
             return Ok(HomeState.Plain)
         let salt: [16]u8 = match draw()
@@ -1018,10 +1215,15 @@ impl Persist
     pub fn work_due(self: @Persist, window_ns: u64) -> bool
         if self.vol == 0 as *KernelVolume or self.gate.held
             return false
-        if self.pending and self.window_passed(window_ns)
+        if self.commit_due(window_ns)
             return true
         let clock: fn() -> u64 = self.clock
         self.scrub_due() or self.reseal_pace.is_due(clock())
+
+    # work_due's part for a pool that is not scrubbed: an owed commit whose
+    # window has passed.
+    pub fn commit_due(self: @Persist, window_ns: u64) -> bool
+        self.pending and not self.gate.held and self.window_passed(window_ns)
 
     # Save if a change is owed one and its window has passed (save_due):
     # what a written file's close, a process's exit and each piece of a
@@ -1097,13 +1299,13 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim(vol, c.path)?
+        let at: Place = self.aim_change(vol, c.path)?
         let mode: Option<u32> = match c.mode
             Keep => None
             Set(m) => Some(m)
         self.tell(PoolChange.Name(c.path))
-        self.tell_file_at(vol, c.path)
-        changed<()>(self, vol.v.write(c.path, c.data[0..c.data.len], mode, c.excl, c.mtime as i64))
+        self.tell_file_at(vol, at.path)
+        changed<()>(self, vol.v.write(at.path, c.data[0..c.data.len], mode, c.excl, c.mtime as i64))
 
     # The durable whole-file write: write_file, then a sync, so on Ok the
     # file survives a crash. On a failed sync the file is published but not
@@ -1121,8 +1323,8 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim(vol, path)?
-        match vol.v.stat(path)
+        let at: Place = self.aim(vol, path)?
+        match vol.v.stat(at.path)
             Ok(st) =>
                 if excl
                     return Err(Errno.Exist)
@@ -1134,9 +1336,10 @@ impl Persist
                     VolumeError.NotFound => pass
                     _ => return Err(volume_errno(why))
         let writable: *KernelVolume = self.for_change()?
+        self.may_change(at.dataset)?
         let empty: Vec<u8> = vec_new<u8>()
         self.tell(PoolChange.Name(path))
-        changed<()>(self, writable.v.write(path, empty[0..0], Some(mode), true, self.now()))
+        changed<()>(self, writable.v.write(at.path, empty[0..0], Some(mode), true, self.now()))
 
     # A handle on the regular file at `path`: IsDir for a directory, Inval
     # for a link (the caller resolves links first).
@@ -1144,8 +1347,8 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim(vol, path)?
-        checked<FileHandle>(vol.v.open_file(path))
+        let at: Place = self.aim(vol, path)?
+        checked<FileHandle>(vol.v.open_file(at.path))
 
     # A second handle on the file `h` holds (a dup into another process).
     pub fn hold(self: @&Persist, h: @FileHandle) -> Result<FileHandle, Errno>
@@ -1177,6 +1380,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.may_change(h.dataset)?
         self.tell(PoolChange.File(h.ino))
         match vol.v.write_at(h, off, data, self.now())
             Ok(_) =>
@@ -1189,6 +1393,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.may_change(h.dataset)?
         self.tell(PoolChange.File(h.ino))
         changed<()>(self, vol.v.truncate(h, size, self.now()))
 
@@ -1204,6 +1409,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.may_change(h.dataset)?
         self.tell(PoolChange.File(h.ino))
         changed<()>(self, vol.v.set_mode_handle(h, mode, self.now()))
 
@@ -1242,7 +1448,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim(vol, path)?
+        self.aim_change(vol, path)?
         self.shadows += 1
         let id: u64 = self.shadows
         var buf: [40]u8
@@ -1300,7 +1506,7 @@ impl Persist
         if how.durable
             self.sync_held()?
         # A home made since the shadow's open is another dataset
-        if self.aim_name(vol, path)? != s.h.dataset
+        if self.aim_name(vol, path)?.dataset != s.h.dataset
             return Err(Errno.Xdev)
         var linked: bool = false
         match vol.v.stat(path)
@@ -1365,16 +1571,16 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim_look(vol, path)?
-        checked<VolumeStat>(vol.v.stat(path))
+        let at: Place = self.aim_look(vol, path)?
+        checked<VolumeStat>(vol.v.stat(at.path))
 
     # The target of the link at `path`: Inval for a file or directory.
     pub fn read_link(self: @&Persist, path: StrView) -> Result<Vec<u8>, Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim(vol, path)?
-        checked<Vec<u8>>(vol.v.read_link(path))
+        let at: Place = self.aim(vol, path)?
+        checked<Vec<u8>>(vol.v.read_link(at.path))
 
     # The first link on `path`: every name but the last, and the last when
     # `follow_last`. None when there is none or the walk leaves the tree.
@@ -1382,16 +1588,21 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim_look(vol, path)?
-        checked<Option<VolumeLink>>(vol.v.first_link(path, follow_last))
+        let at: Place = self.aim_look(vol, path)?
+        let found = checked<Option<VolumeLink>>(vol.v.first_link(at.path, follow_last))?
+        # Its end is counted in the path the caller gave
+        let above: i64 = if at.path.eq("/") then 0 else path.len() - at.path.len()
+        match found
+            Some(link) => Ok(Some(VolumeLink { end: link.end + above, target: link.target }))
+            None => Ok(None)
 
     # The directory at `path`, to list a page at a time.
     pub fn open_dir(self: @&Persist, path: StrView) -> Result<DirHandle, Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim(vol, path)?
-        checked<DirHandle>(vol.v.open_dir(path))
+        let at: Place = self.aim(vol, path)?
+        checked<DirHandle>(vol.v.open_dir(at.path))
 
     # Up to `max` entries of `d` from the cookie `from`, and the next cookie.
     pub fn entries_page(self: @&Persist, d: @DirHandle, from: u64, max: i64) -> Result<EntriesPage, Errno>
@@ -1405,16 +1616,17 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        self.aim(vol, path)?
-        checked<Vec<VolumeEntry>>(vol.v.entries(path))
+        let at: Place = self.aim(vol, path)?
+        checked<Vec<VolumeEntry>>(vol.v.entries(at.path))
 
     # mkdir with permission bits `mode`. A directory already there is Ok.
     pub fn mkdir(self: @&Persist, path: StrView, mode: u32) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim_look(vol, path)?
-        match vol.v.make_dir(path, mode, self.now())
+        let at: Place = self.aim_look(vol, path)?
+        self.may_change(at.dataset)?
+        match vol.v.make_dir(at.path, mode, self.now())
             Ok(_) =>
                 self.tell(PoolChange.Name(path))
                 self.pending = true
@@ -1422,7 +1634,7 @@ impl Persist
             Err(why) =>
                 match why
                     VolumeError.Exists =>
-                        match vol.v.stat(path)
+                        match vol.v.stat(at.path)
                             Ok(st) =>
                                 match st.kind
                                     Directory => Ok(())
@@ -1435,18 +1647,18 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim_name(vol, path)?
-        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(path))?
+        let at: Place = self.aim_name(vol, path)?
+        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(at.path))?
         self.tell(PoolChange.Name(path))
         self.tell(PoolChange.File(st.ino))
         match kind
             RemoveKind.File =>
                 match st.kind
                     Directory => Err(Errno.IsDir)
-                    File | Symlink => changed<()>(self, vol.v.remove(path, self.now()))
+                    File | Symlink => changed<()>(self, vol.v.remove(at.path, self.now()))
             RemoveKind.Dir =>
                 match st.kind
-                    Directory => changed<()>(self, vol.v.remove_dir(path, self.now()))
+                    Directory => changed<()>(self, vol.v.remove_dir(at.path, self.now()))
                     File | Symlink => Err(Errno.NotDir)
 
     # rename(2) within the tree. `from` == `to` is Ok and changes nothing.
@@ -1454,32 +1666,34 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        let home: u64 = self.aim_name(vol, from)?
-        if self.aim_name(vol, to)? != home
+        let source: Place = self.aim_name(vol, from)?
+        let target: Place = self.aim_name(vol, to)?
+        if target.dataset != source.dataset
             return Err(Errno.Xdev)
         if from.eq(to)
-            checked<VolumeStat>(vol.v.stat(from))?
+            checked<VolumeStat>(vol.v.stat(source.path))?
             return Ok(())
         self.tell(PoolChange.Name(from))
         self.tell(PoolChange.Name(to))
-        self.tell_file_at(vol, to)
-        changed<()>(self, vol.v.move_to(from, to, self.now()))
+        self.tell_file_at(vol, target.path)
+        changed<()>(self, vol.v.move_to(source.path, target.path, self.now()))
 
     # link(2): `to` a second name of the file at `from`; the file's inode.
     pub fn link(self: @&Persist, from: StrView, to: StrView) -> Result<u64, Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        let home: u64 = self.aim(vol, from)?
-        if self.aim(vol, to)? != home
+        let source: Place = self.aim(vol, from)?
+        let target: Place = self.aim_change(vol, to)?
+        if target.dataset != source.dataset
             return Err(Errno.Xdev)
-        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(from))?
+        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(source.path))?
         match st.kind
             Directory => return Err(Errno.Perm)
             File | Symlink => pass
         self.tell(PoolChange.File(st.ino))
         self.tell(PoolChange.Name(to))
-        changed<()>(self, vol.v.hard_link(from, to, self.now()))?
+        changed<()>(self, vol.v.hard_link(source.path, target.path, self.now()))?
         Ok(st.ino)
 
     # symlink(2): `path` a link to `target`, stamped `modified`.
@@ -1489,27 +1703,27 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim(vol, path)?
+        let at: Place = self.aim_change(vol, path)?
         self.tell(PoolChange.Name(path))
-        changed<()>(self, vol.v.make_symlink(path, target, modified as i64))
+        changed<()>(self, vol.v.make_symlink(at.path, target, modified as i64))
 
     # chmod(2) of `path`.
     pub fn chmod(self: @&Persist, path: StrView, mode: u32) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim(vol, path)?
-        self.tell_file_at(vol, path)
-        changed<()>(self, vol.v.set_mode(path, mode, self.now()))
+        let at: Place = self.aim_change(vol, path)?
+        self.tell_file_at(vol, at.path)
+        changed<()>(self, vol.v.set_mode(at.path, mode, self.now()))
 
     # utimensat(2): `modified` as the modification time of `path`.
     pub fn set_modified(self: @&Persist, path: StrView, modified: u64) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        self.aim(vol, path)?
-        self.tell_file_at(vol, path)
-        changed<()>(self, vol.v.set_mtime(path, modified as i64))
+        let at: Place = self.aim_change(vol, path)?
+        self.tell_file_at(vol, at.path)
+        changed<()>(self, vol.v.set_mtime(at.path, modified as i64))
 
     # The pool's size (the blocks its chunks hold), free bytes and writable
     # bytes, for statfs.

@@ -1,0 +1,216 @@
+# dataset_check: a system update, boot by boot (harland docs/ROOT_POOL.md,
+# "System datasets"), for tools/test_dataset_boot.sh.
+#
+# A service of svcd whose manifest grants DATASET. It counts the boots in
+# /var and plays its part of each: the update replaces /bin/true by
+# /bin/false's bytes, so /bin/true's exit status says which system runs.
+#
+#   1  clone, discard, clone, write, confirm: /bin/true is still the old one
+#   2  the new one runs (svcd reports the boot)
+#   3  the new one still runs; roll back, and leave a clone unconfirmed
+#   4  the old one runs and the clone is gone; update again
+#   5  the new one runs, with no svcd to report the boot
+#   6  the old one is back, though nobody rolled back
+#
+# `dataset_check outsider` is the same program without DATASET: every call
+# is refused and the clone is out of reach. Each boot ends with
+# `dataset: boot N PASS` or a FAIL line.
+
+import ritzlib.cap {
+    CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_TYPE_DATASET, CAP_TYPE_NAMESPACE, CapHandle, seed_of_type,
+}
+import ritzlib.command { Child, Command }
+import ritzlib.dataset
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, sync, write_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const SELF: StrView = "/test/dataset_check"
+const OUTSIDER: StrView = "outsider"
+const TOOL: StrView = "/bin/true"
+const OTHER_TOOL: StrView = "/bin/false"
+const STAGED_TOOL: StrView = "/staged/bin/true"
+const BOOTS: StrView = "/var/dataset-boots"
+
+const OLD: i32 = 0                  # /bin/true's exit status
+const NEW: i32 = 1                  # and /bin/false's
+
+# The step that went wrong, and how.
+enum CheckError
+    Failed(StrView, Errno)
+    Allowed(StrView)                # it worked, and must be refused
+    Refused(StrView, Errno)         # refused with the wrong error
+    Wrong(StrView)
+
+impl CheckError
+    fn describe(self: CheckError) -> String
+        var out: String = string_new()
+        match self
+            Failed(step, e) => format_into(@&out, "{step}: {e.name()}")
+            Allowed(step) => format_into(@&out, "{step} was allowed")
+            Refused(step, e) => format_into(@&out, "{step} was refused {e.name()}")
+            Wrong(what) => out.push_str(what)
+        out
+
+fn must<T>(step: StrView, r: Result<T, Errno>) -> Result<T, CheckError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(CheckError.Failed(step, e))
+
+fn refused<T>(step: StrView, r: Result<T, Errno>, want: Errno) -> Result<(), CheckError>
+    match r
+        Ok(_) => Err(CheckError.Allowed(step))
+        Err(e) => if e.code() == want.code() then Ok(()) else Err(CheckError.Refused(step, e))
+
+# `path` run with `argument`, if one is given: its exit status.
+fn status_of(path: StrView, argument: Option<StrView>) -> Result<i32, Errno>
+    var cmd: Command = Command.new(path)
+    match argument
+        Some(text) =>
+            cmd.arg(text)
+            # The whole tree, and no DATASET: what a spawn passes on by itself
+            let tree: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
+                Some(held) => held
+                None => return Err(Errno.BadF)
+            cmd.seed_cap(@tree)?
+            cmd.exact_caps()
+        None => pass
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+fn tool_is(want: i32) -> Result<(), CheckError>
+    let status: i32 = must("run /bin/true", status_of(TOOL, None))?
+    if status == want then Ok(()) else Err(CheckError.Wrong("the wrong /bin/true runs"))
+
+fn outsider_is_refused() -> Result<(), CheckError>
+    match must("start the outsider", status_of(SELF, Some(OUTSIDER)))?
+        0 => Ok(())
+        _ => Err(CheckError.Wrong("the outsider got through"))
+
+# Write the new /bin/true into the clone, which only `dataset_open` allows.
+fn write_update() -> Result<(), CheckError>
+    let bytes: String = must("read /bin/false", read_file(OTHER_TOOL))?
+    let text: StrView = bytes.as_view()
+    refused("a write before the open", write_file(STAGED_TOOL, text), Errno.Perm)?
+    let tree: CapHandle = must("open the clone", dataset_open())?
+    must("write the clone", write_file(STAGED_TOOL, text))?
+    let back: String = must("read the clone", read_file(STAGED_TOOL))?
+    if not back.as_view().eq(text)
+        return Err(CheckError.Wrong("the clone reads back different"))
+    refused("a write to /bin", write_file(TOOL, text), Errno.RoFs)?
+    outsider_is_refused()?
+    if not tree.is_type(CAP_TYPE_NAMESPACE)
+        return Err(CheckError.Wrong("dataset_open gave no NAMESPACE"))
+    let reader: CapHandle = must("narrow it", tree.narrow(CAP_RIGHT_READ | CAP_RIGHT_LIST))?
+    must("close it", tree.close())?
+    refused("a write with only read", write_file(STAGED_TOOL, text), Errno.Perm)?
+    must("read with only read", read_file(STAGED_TOOL))?
+    must("open it again", dataset_open())?
+    if not reader.is_type(CAP_TYPE_NAMESPACE)
+        return Err(CheckError.Wrong("the narrowed copy is gone too soon"))
+    Ok(())
+
+# The clone is gone, and every capability over it.
+fn nothing_staged() -> Result<(), CheckError>
+    refused("a read of the clone after it", read_file(STAGED_TOOL), Errno.Perm)?
+    refused("an open with no clone", dataset_open(), Errno.NoEnt)?
+    refused("a confirm with no clone", dataset_confirm(), Errno.NoEnt)?
+    refused("a discard with no clone", dataset_discard(), Errno.NoEnt)
+
+fn update(name: StrView) -> Result<(), CheckError>
+    must("clone", dataset_clone(name))?
+    write_update()?
+    must("confirm", dataset_confirm())?
+    nothing_staged()?
+    tool_is(OLD)
+
+fn first_boot() -> Result<(), CheckError>
+    tool_is(OLD)?
+    outsider_is_refused()?
+    nothing_staged()?
+    refused("a rollback with no fallback", dataset_rollback(), Errno.NoEnt)?
+    refused("a clone with no name", dataset_clone(""), Errno.Inval)?
+    refused("a clone of a taken name", dataset_clone("base"), Errno.Exist)?
+    must("clone", dataset_clone("draft"))?
+    refused("a second clone", dataset_clone("other"), Errno.Busy)?
+    write_update()?
+    must("discard", dataset_discard())?
+    nothing_staged()?
+    update("next")
+
+fn third_boot() -> Result<(), CheckError>
+    tool_is(NEW)?
+    must("roll back", dataset_rollback())?
+    tool_is(NEW)?
+    must("clone", dataset_clone("leftover"))
+
+fn fourth_boot() -> Result<(), CheckError>
+    tool_is(OLD)?
+    nothing_staged()?
+    # Free again: the clone nobody confirmed and the one rolled back from
+    must("clone", dataset_clone("leftover"))?
+    must("discard", dataset_discard())?
+    update("next")
+
+fn last_boot() -> Result<(), CheckError>
+    tool_is(OLD)?
+    refused("a rollback after the fallback", dataset_rollback(), Errno.NoEnt)
+
+# Every call without the capability, and the clone by its path.
+fn run_outsider() -> Result<(), CheckError>
+    if seed_of_type(CAP_TYPE_DATASET).is_some()
+        return Err(CheckError.Wrong("the outsider holds DATASET"))
+    refused("clone", dataset_clone("mine"), Errno.Perm)?
+    refused("open", dataset_open(), Errno.Perm)?
+    refused("confirm", dataset_confirm(), Errno.Perm)?
+    refused("rollback", dataset_rollback(), Errno.Perm)?
+    refused("discard", dataset_discard(), Errno.Perm)?
+    refused("ready", dataset_ready(), Errno.Perm)?
+    refused("a read of the clone", read_file(STAGED_TOOL), Errno.Perm)?
+    refused("a write to the clone", write_file(STAGED_TOOL, "x"), Errno.Perm)
+
+# Which boot this is, counted in /var, from 1.
+fn count_boot() -> Result<i64, CheckError>
+    let before: i64 = match read_file(BOOTS)
+        Ok(text) => text.as_view().parse_i64().unwrap_or(0)
+        Err(_) => 0
+    let boot: i64 = before + 1
+    var text: String = string_new()
+    format_into(@&text, "{boot}")
+    must("count the boot", write_file(BOOTS, text.as_view()))?
+    must("sync the count", sync())?
+    Ok(boot)
+
+fn play(boot: i64) -> Result<(), CheckError>
+    match boot
+        1 => first_boot()
+        2 => tool_is(NEW)
+        3 => third_boot()
+        4 => fourth_boot()
+        5 => tool_is(NEW)
+        6 => last_boot()
+        _ => Err(CheckError.Wrong("no such boot"))
+
+fn verdict(what: StrView, r: Result<(), CheckError>) -> i32
+    match r
+        Ok(_) =>
+            print("dataset: {what} PASS\n")
+            0
+        Err(e) =>
+            let why: String = e.describe()
+            print("dataset: {what} FAIL: {why.as_view()}\n")
+            1
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1 and args[1].eq(OUTSIDER)
+        return verdict(OUTSIDER, run_outsider())
+    let boot: i64 = match count_boot()
+        Ok(n) => n
+        Err(e) => return verdict("count", Err(e))
+    var what: String = string_new()
+    format_into(@&what, "boot {boot}")
+    verdict(what.as_view(), play(boot))

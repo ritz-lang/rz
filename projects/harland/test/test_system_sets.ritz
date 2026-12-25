@@ -1,0 +1,641 @@
+# Harland - the root pool's system datasets (fs/system_sets.ritz and the
+# root pool's side of fs/persist.ritz)
+#
+# On a RAM disk, each boot opening what the one before left there: the boot
+# item's dataset is the one that runs, a confirmed clone gets one boot to
+# report that it came up, and a write that fails anywhere in a boot still
+# leaves it a dataset to run from. Nothing but the staged clone takes a
+# change.
+
+import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.block_store { BlockDevice }
+import goliath.dataset_item { BootItem }
+import goliath.txg { Committed }
+import goliath.volume { DatasetInfo, DirHandle, FileHandle, VolumeError, VolumeStat }
+import fs.file_gens { FileGens, FileStamp }
+import fs.g2 { DiskAccess, G2Error, KernelVolume, g2_format }
+import fs.open_plan { WriteMode }
+import fs.path_stats { PathAnswer, PathStats }
+import fs.persist {
+    FileCommit, Persist, PoolChange, RemoveKind, SaveGate, SystemDone, SystemStep, persist_system,
+}
+import fs.system_sets { Chosen, FellBack, SystemBoot, SystemPool, open_system }
+import syscall.errno { Errno }
+
+const POOL_SECTORS: u64 = 40960
+const SECTOR_BYTES: u64 = 512
+const UNLIMITED: i64 = -1
+# More writes than one boot makes.
+const MANY_WRITES: i64 = 400
+const FILL_PIECE: i64 = 262144
+const TOOL: StrView = "/bin/tool"
+const STAGED_TOOL: StrView = "/staged/bin/tool"
+
+struct RamDisk
+    data: Vec<u8>
+    allowed: i64                # writes that still land; UNLIMITED for all
+    refused: i64
+
+fn ram_run(dev: *u8, lba: u64, count: u32) -> Option<[u8]>
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > POOL_SECTORS
+        return None
+    Some(d.data[(lba * SECTOR_BYTES) as i64..((lba + count as u64) * SECTOR_BYTES) as i64])
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                *(buf + i) = disk[i]
+            0
+        None => -5
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.allowed == 0
+        d.refused += 1
+        return -5
+    if d.allowed > 0
+        d.allowed -= 1
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                disk[i] = *(buf + i)
+            0
+        None => -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn no_park() -> bool
+    false
+
+fn no_wake()
+    pass
+
+fn clock() -> u64
+    7
+
+# A machine with the root disk in it, one boot at a time. Wired in place so
+# the pointers into it hold.
+struct Machine
+    dev: BlockDevice
+    disk: RamDisk
+    vol: Box<KernelVolume>
+
+fn machine_on(data: Vec<u8>) -> Machine
+    Machine {
+        dev: BlockDevice {
+            dev: null, sectors: POOL_SECTORS, read: ram_read, write: ram_write, flush: ram_flush
+        },
+        disk: RamDisk { data: data, allowed: UNLIMITED, refused: 0 },
+        vol: box_empty<KernelVolume>()
+    }
+
+# The machine after a power cut now.
+fn cut(m: *Machine) -> Machine
+    machine_on(m.disk.data.clone())
+
+[[test_helper]]
+fn worked<T>(r: Result<T, VolumeError>) -> T
+    match r
+        Ok(v) => v
+        Err(why) =>
+            let phrase: StrView = why.phrase()
+            eprint("volume: {phrase}\n")
+            unreachable("the volume call works")
+
+# A disk with system dataset "base" holding /bin/tool "old", as `goliath2
+# pack --dataset base` makes one; the bare root tree holds it instead with
+# `bare`.
+[[test_helper]]
+fn packed(bare: bool) -> Machine
+    var m: Machine = machine_on(vec_zeroed<u8>((POOL_SECTORS * SECTOR_BYTES) as i64))
+    m.dev.dev = @m.disk as *u8
+    var vol: KernelVolume = match g2_format(@m.dev, 1)
+        Ok(v) => v
+        Err(_) => unreachable("the pool formats")
+    if not bare
+        let id: u64 = worked(vol.v.create_system_dataset("base", 493, 1))
+        worked(vol.v.set_boot(@BootItem { current: id, fallback: None }))
+        worked(vol.v.select(id))
+    worked(vol.v.make_dir("/bin", 493, 1))
+    worked(vol.v.write(TOOL, span_from_strview("old"), Some(493), true, 1))
+    worked(vol.v.commit())
+    m
+
+struct Booted
+    p: Persist
+    log: SystemBoot
+
+fn try_boot(m: *Machine, access: DiskAccess) -> Result<Booted, G2Error>
+    m.dev.dev = @m.disk as *u8
+    let up: SystemPool = open_system(@m.dev, access, 1)?
+    m.vol = box_new<KernelVolume>(up.vol)
+    let gate: SaveGate = SaveGate { held: false, waits: 0, park: no_park, wake: no_wake }
+    let running: u64 = up.boot.choice.dataset
+    Ok(Booted {
+        p: persist_system(m.vol.as_ptr(), @m.dev, running, gate, clock, clock), log: up.boot
+    })
+
+# Boot `m`, expecting dataset `running`, come to as `how` says.
+[[test_helper]]
+fn boots(m: *Machine, running: StrView, how: StrView) -> Booted
+    match try_boot(m, DiskAccess.ReadWrite)
+        Ok(b) =>
+            let got: StrView = b.log.running.as_view()
+            let why: StrView = how_name(b.log.choice.how)
+            eprint("booted '{got}', {why}\n")
+            assert got.eq(running) and why.eq(how), "what the boot runs from"
+            b
+        Err(_) => unreachable("the root pool opens")
+
+fn how_name(how: Chosen) -> StrView
+    match how
+        Chosen.Current => "current"
+        Chosen.Trial => "trial"
+        Chosen.Fallback(why) => fell_name(why)
+
+fn fell_name(why: FellBack) -> StrView
+    match why
+        FellBack.Unreported => "unreported"
+        FellBack.Unrecorded => "unrecorded"
+        FellBack.Unopened => "unopened"
+
+[[test_helper]]
+fn ok<T>(r: Result<T, Errno>)
+    match r
+        Ok(_) => pass
+        Err(e) =>
+            let code: i64 = e as i64
+            eprint("errno {code}\n")
+            assert false, "the call works"
+
+[[test_helper]]
+fn refused<T>(r: Result<T, Errno>, want: Errno)
+    match r
+        Ok(_) =>
+            assert false, "the call is refused"
+        Err(e) =>
+            assert e as i64 == want as i64, "with the errno expected"
+
+fn wrote(p: @&Persist, path: StrView, text: StrView) -> Result<(), Errno>
+    let c: FileCommit = FileCommit {
+        path: path, data: span_from_strview(text), mode: WriteMode.Keep, mtime: 7, excl: false
+    }
+    p.write_file(@c)
+
+[[test_helper]]
+fn reads(p: @&Persist, path: StrView, want: StrView)
+    match text_at(p, path)
+        Ok(got) =>
+            assert got.as_view().eq(want), "the file's text"
+        Err(_) =>
+            assert false, "the file reads"
+
+fn text_at(p: @&Persist, path: StrView) -> Result<String, Errno>
+    let h: FileHandle = p.open(path)?
+    defer p.close(h)
+    let size: i64 = p.stat_handle(@h)?.size as i64
+    var bytes: Vec<u8> = vec_zeroed<u8>(size)
+    let n: i64 = p.read_at(@h, 0, bytes[0..size])?
+    var out: String = string_new()
+    out.push_bytes(bytes[0..n])
+    Ok(out)
+
+# Stage clone `name` with /bin/tool saying `text`, and confirm it.
+[[test_helper]]
+fn updated(p: @&Persist, name: StrView, text: StrView)
+    ok(p.change_system(SystemStep.Clone(name)))
+    ok(wrote(p, STAGED_TOOL, text))
+    ok(p.change_system(SystemStep.Confirm))
+
+# The names of the pool's datasets, a space after each.
+[[test_helper]]
+fn datasets(m: *Machine) -> String
+    var out: String = string_new()
+    let all: Vec<DatasetInfo> = worked(m.vol.v.dataset_infos())
+    for i in 0..all.len()
+        out.push_str(all[i].name.as_view())
+        out.push(' ')
+    out
+
+[[test]]
+fn test_a_boot_runs_from_the_boot_items_dataset() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    reads(@&b.p, TOOL, "old")
+    assert b.log.swept == 0, "nothing to remove"
+    0
+
+[[test]]
+fn test_a_pool_without_a_boot_item_runs_from_its_root_tree_and_takes_no_clone() -> i32
+    var m: Machine = packed(true)
+    var b: Booted = boots(@m, "", "current")
+    reads(@&b.p, TOOL, "old")
+    refused(b.p.change_system(SystemStep.Clone("next")), Errno.Inval)
+    refused(b.p.change_system(SystemStep.Confirm), Errno.NoEnt)
+    refused(b.p.change_system(SystemStep.RollBack), Errno.NoEnt)
+    0
+
+[[test]]
+fn test_only_the_staged_clone_takes_a_change() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    refused(wrote(@&b.p, TOOL, "new"), Errno.RoFs)
+    refused(b.p.stat("/staged"), Errno.NoEnt)
+    refused(wrote(@&b.p, STAGED_TOOL, "new"), Errno.NoEnt)
+    let held: FileHandle = b.p.open(TOOL).unwrap()
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    refused(wrote(@&b.p, TOOL, "new"), Errno.RoFs)
+    refused(b.p.mkdir("/etc", 493), Errno.RoFs)
+    refused(b.p.create("/bin/other", 493, true), Errno.RoFs)
+    refused(b.p.remove(TOOL, RemoveKind.File), Errno.RoFs)
+    refused(b.p.rename(TOOL, "/bin/other"), Errno.RoFs)
+    refused(b.p.chmod(TOOL, 511), Errno.RoFs)
+    refused(b.p.set_modified(TOOL, 9), Errno.RoFs)
+    refused(b.p.symlink("/bin/ln", TOOL, 9), Errno.RoFs)
+    refused(b.p.shadow_new(TOOL, 493), Errno.RoFs)
+    refused(b.p.write_at(@held, 0, span_from_strview("new")), Errno.RoFs)
+    refused(b.p.truncate(@held, 0), Errno.RoFs)
+    refused(b.p.chmod_handle(@held, 511), Errno.RoFs)
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    refused(b.p.rename(STAGED_TOOL, "/bin/other"), Errno.RoFs)
+    refused(b.p.link(TOOL, "/staged/bin/other"), Errno.Xdev)
+    refused(b.p.remove("/staged", RemoveKind.Dir), Errno.Busy)
+    reads(@&b.p, TOOL, "old")
+    reads(@&b.p, STAGED_TOOL, "new")
+    0
+
+[[test]]
+fn test_a_confirmed_clone_runs_at_the_next_boot_and_not_before() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    let tool: FileHandle = b.p.open(TOOL).unwrap()
+    updated(@&b.p, "next", "new")
+    reads(@&b.p, TOOL, "old")
+    var bytes: [3]u8 = [0; 3]
+    assert b.p.read_at(@tool, 0, @bytes).unwrap() == 3 and bytes[0] == 'o', "a running program"
+    refused(b.p.stat(STAGED_TOOL), Errno.NoEnt)
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "next", "trial")
+    reads(@&second.p, TOOL, "new")
+    refused(wrote(@&second.p, TOOL, "x"), Errno.RoFs)
+    0
+
+[[test]]
+fn test_a_reported_boot_keeps_its_dataset_and_a_rollback_goes_back() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "next", "trial")
+    assert is_changed(second.p.change_system(SystemStep.Settle)), "the trial is over"
+    assert not is_changed(second.p.change_system(SystemStep.Settle)), "once"
+    var m3: Machine = cut(@m2)
+    var third: Booted = boots(@m3, "next", "current")
+    ok(third.p.change_system(SystemStep.RollBack))
+    refused(third.p.change_system(SystemStep.RollBack), Errno.NoEnt)
+    reads(@&third.p, TOOL, "new")
+    var m4: Machine = cut(@m3)
+    var fourth: Booted = boots(@m4, "base", "current")
+    reads(@&fourth.p, TOOL, "old")
+    assert fourth.log.swept == 1, "the clone rolled back from is gone"
+    assert datasets(@m4).as_view().eq("base "), "one dataset left"
+    0
+
+[[test_helper]]
+fn is_changed(r: Result<SystemDone, Errno>) -> bool
+    match r
+        Ok(done) =>
+            match done
+                SystemDone.Changed => true
+                SystemDone.Unchanged => false
+        Err(_) => unreachable("the step works")
+
+[[test]]
+fn test_a_boot_that_never_reports_falls_back_for_good() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    var m2: Machine = cut(@m)
+    boots(@m2, "next", "trial")
+    var m3: Machine = cut(@m2)
+    var third: Booted = boots(@m3, "base", "unreported")
+    assert third.log.current.as_view().eq("next"), "the log names what fell back"
+    reads(@&third.p, TOOL, "old")
+    assert not is_changed(third.p.change_system(SystemStep.Settle)), "the fallback is no trial"
+    var m4: Machine = cut(@m3)
+    boots(@m4, "base", "current")
+    0
+
+[[test]]
+fn test_a_clone_nobody_confirmed_is_gone_at_the_next_boot() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    ok(b.p.save())
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "base", "current")
+    assert second.log.swept == 1, "removed"
+    assert datasets(@m2).as_view().eq("base "), "one dataset left"
+    updated(@&second.p, "next", "newer")
+    0
+
+[[test]]
+fn test_a_clone_is_discarded_and_its_name_is_free_again() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    refused(b.p.change_system(SystemStep.Discard), Errno.NoEnt)
+    refused(b.p.change_system(SystemStep.Clone("base")), Errno.Exist)
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    refused(b.p.change_system(SystemStep.Clone("other")), Errno.Busy)
+    let open: FileHandle = b.p.open(STAGED_TOOL).unwrap()
+    refused(b.p.change_system(SystemStep.Discard), Errno.Busy)
+    ok(b.p.close(open))
+    ok(b.p.change_system(SystemStep.Discard))
+    refused(b.p.stat(STAGED_TOOL), Errno.NoEnt)
+    updated(@&b.p, "next", "new")
+    0
+
+# What fs/kfs.ritz keeps of a pool's paths and files for the other CPUs.
+var g_stats: PathStats
+var g_gens: FileGens
+
+fn forget_changed(change: PoolChange)
+    match change
+        File(n) => g_gens.changed(n)
+        Name(path) => g_stats.forget(path)
+        Everything =>
+            g_gens.changed_every()
+            g_stats.forget_every()
+
+# Keep the clone's tool as missing, which is what a stat says with no clone
+# staged.
+fn keep_missing()
+    g_stats.keep(STAGED_TOOL, PathAnswer.Missing, g_gens.stamp(0))
+
+fn is_kept(path: StrView) -> bool
+    g_stats.find(path, @g_gens).is_some()
+
+# Cloning and discarding change what every path at /staged names, and a write
+# there ends the copies fds hold of the file; what is kept of the running
+# system's names stays.
+[[test]]
+fn test_nothing_kept_of_the_staged_tree_outlives_a_change_to_it() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    b.p.changing = forget_changed
+    g_stats.keep("/bin/none", PathAnswer.Missing, g_gens.stamp(0))
+    keep_missing()
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    assert not is_kept(STAGED_TOOL), "the clone has the tool"
+    let open: FileHandle = b.p.open(STAGED_TOOL).unwrap()
+    let copied: FileStamp = g_gens.stamp(open.ino)
+    ok(b.p.write_at(@open, 0, span_from_strview("new")))
+    assert not g_gens.is_current(@copied), "a write through a handle"
+    let again: FileStamp = g_gens.stamp(open.ino)
+    ok(wrote(@&b.p, STAGED_TOOL, "newer"))
+    assert not g_gens.is_current(@again), "a write by path"
+    ok(b.p.close(open))
+    keep_missing()
+    ok(b.p.create("/staged/bin/more", 493, true))
+    assert is_kept(STAGED_TOOL), "another file's create"
+    ok(b.p.remove(STAGED_TOOL, RemoveKind.File))
+    assert not is_kept(STAGED_TOOL), "its removal"
+    keep_missing()
+    ok(b.p.change_system(SystemStep.Discard))
+    assert not is_kept(STAGED_TOOL), "the clone is gone"
+    keep_missing()
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    keep_missing()
+    ok(b.p.change_system(SystemStep.Confirm))
+    assert not is_kept(STAGED_TOOL), "nothing is staged once it is confirmed"
+    assert is_kept("/bin/none"), "the running system did not change"
+    0
+
+# The pools' thread commits what a clone's files owe.
+[[test]]
+fn test_a_change_to_the_clone_is_owed_a_commit_until_it_is_saved() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    assert not b.p.commit_due(0), "the clone itself is stored"
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    assert b.p.commit_due(0), "a file of it is not"
+    b.p.gate.held = true
+    assert not b.p.commit_due(0), "while the pool is another's"
+    b.p.gate.held = false
+    ok(b.p.save_later(0))
+    assert not b.p.commit_due(0), "saved"
+    0
+
+# The boot a trial runs in is no fallback until it reports: confirming from
+# it would leave the next boot nothing known to work.
+[[test]]
+fn test_a_boot_on_trial_confirms_nothing() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "two", "2")
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "two", "trial")
+    ok(second.p.change_system(SystemStep.Clone("three")))
+    refused(second.p.change_system(SystemStep.Confirm), Errno.Busy)
+    ok(second.p.change_system(SystemStep.Settle))
+    ok(wrote(@&second.p, STAGED_TOOL, "3"))
+    ok(second.p.change_system(SystemStep.Confirm))
+    # A report after the confirm is the running dataset's, not the clone's
+    assert not is_changed(second.p.change_system(SystemStep.Settle)), "nothing to settle"
+    var m3: Machine = cut(@m2)
+    var third: Booted = boots(@m3, "three", "trial")
+    reads(@&third.p, TOOL, "3")
+    ok(third.p.change_system(SystemStep.Settle))
+    0
+
+# A write of a file the clone was told is whole, lost with a failed commit,
+# must not be booted.
+[[test]]
+fn test_a_clone_whose_commit_failed_is_not_confirmed() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    m.disk.allowed = 0
+    assert b.p.save().is_err(), "the commit fails"
+    m.disk.allowed = UNLIMITED
+    refused(b.p.change_system(SystemStep.Confirm), Errno.Io)
+    ok(b.p.change_system(SystemStep.Discard))
+    updated(@&b.p, "next", "newer")
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "next", "trial")
+    reads(@&second.p, TOOL, "newer")
+    0
+
+[[test]]
+fn test_a_disk_that_takes_no_writes_runs_and_refuses_every_step() -> i32
+    var m: Machine = packed(false)
+    m.disk.allowed = 0
+    match try_boot(@m, DiskAccess.ReadOnly)
+        Ok(up) =>
+            var b: Booted = up
+            reads(@&b.p, TOOL, "old")
+            refused(b.p.change_system(SystemStep.Clone("next")), Errno.RoFs)
+            refused(b.p.change_system(SystemStep.Settle), Errno.RoFs)
+            refused(wrote(@&b.p, TOOL, "new"), Errno.RoFs)
+        Err(_) =>
+            assert false, "it opens"
+    assert m.disk.refused == 0, "and asks it for none"
+    0
+
+[[test]]
+fn test_a_trial_that_cannot_be_recorded_runs_the_fallback() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    var m2: Machine = cut(@m)
+    m2.disk.allowed = 0
+    var second: Booted = boots(@m2, "base", "unrecorded")
+    reads(@&second.p, TOOL, "old")
+    var m3: Machine = cut(@m2)
+    boots(@m3, "next", "trial")
+    0
+
+# A boot whose disk stops taking writes after any number of them runs from
+# one of the two datasets, whole, or finds the pool's labels half written
+# and does not open it. The boot after it, on a disk that works, always runs.
+[[test]]
+fn test_a_boot_that_loses_its_disk_at_any_write_is_followed_by_one_that_runs() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    var on_trial: Machine = cut(@m)
+    boots(@on_trial, "next", "trial")
+    let starts: [2]*Machine = [@m, @on_trial]
+    for start in starts
+        var writes: i64 = 0
+        loop
+            assert writes < MANY_WRITES, "the boot ends"
+            var hurt: Machine = cut(start)
+            hurt.disk.allowed = writes
+            let opened: bool = runs_one_of_two(@hurt)
+            let ended: bool = hurt.disk.refused == 0
+            assert opened or not ended, "a disk that took every write opens"
+            var after: Machine = cut(@hurt)
+            assert runs_one_of_two(@after), "the boot after it runs"
+            if ended
+                break
+            writes += 1
+    0
+
+# Whether `m` boots, from "base" or "next" and with that one's tool.
+[[test_helper]]
+fn runs_one_of_two(m: *Machine) -> bool
+    match try_boot(m, DiskAccess.ReadWrite)
+        Ok(up) =>
+            var b: Booted = up
+            let want: StrView = if b.log.running.as_view().eq("base") then "old" else "new"
+            reads(@&b.p, TOOL, want)
+            true
+        Err(_) => false
+
+# A review of the clone before the confirm holds only when nothing written
+# after it gets in.
+[[test]]
+fn test_a_confirmed_clone_refuses_a_handle_opened_before() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    let held: FileHandle = b.p.open(STAGED_TOOL).unwrap()
+    ok(b.p.change_system(SystemStep.Confirm))
+    refused(b.p.write_at(@held, 0, span_from_strview("bad")), Errno.RoFs)
+    refused(b.p.truncate(@held, 0), Errno.RoFs)
+    refused(b.p.chmod_handle(@held, 511), Errno.RoFs)
+    ok(b.p.change_system(SystemStep.Clone("later")))
+    refused(b.p.write_at(@held, 0, span_from_strview("bad")), Errno.RoFs)
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "next", "trial")
+    reads(@&second.p, TOOL, "new")
+    0
+
+# An open directory does not hold the clone, and must not read the next one.
+[[test]]
+fn test_a_directory_of_a_discarded_clone_refuses_to_list() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    let bin: DirHandle = b.p.open_dir("/staged/bin").unwrap()
+    assert b.p.entries_page(@bin, 0, 8).is_ok(), "it lists"
+    ok(b.p.change_system(SystemStep.Discard))
+    assert b.p.entries_page(@bin, 0, 8).is_err(), "gone"
+    ok(b.p.change_system(SystemStep.Clone("later")))
+    assert b.p.entries_page(@bin, 0, 8).is_err(), "nor the next clone's"
+    0
+
+fn repeated(b: u8, count: i64) -> String
+    var out: String = string_new()
+    for _ in 0..count
+        out.push(b)
+    out
+
+# The kernel logs the name, so a line break in it would write a log line.
+[[test]]
+fn test_a_clone_refuses_a_name_that_is_not_plain_text() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    let names: [5]StrView = ["a\n[root] system dataset base", "a\x1b[2J", "a b", "a/b", ".."]
+    for name in names
+        refused(b.p.change_system(SystemStep.Clone(name)), Errno.Inval)
+    refused(b.p.change_system(SystemStep.Clone(repeated('n', 249).as_view())), Errno.NameTooLong)
+    assert not b.p.has_staged(), "nothing is staged"
+    ok(b.p.change_system(SystemStep.Clone(repeated('n', 248).as_view())))
+    ok(b.p.change_system(SystemStep.Discard))
+    ok(b.p.change_system(SystemStep.Clone("0.9.1-rc_2")))
+    0
+
+# Whoever writes a clone can fill the pool. That costs the clone, not the
+# system.
+[[test]]
+fn test_a_clone_that_fills_the_pool_is_discarded_and_the_next_update_runs() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("fat")))
+    ok(b.p.create("/staged/fill", 420, true))
+    fill(@&b.p, "/staged/fill")
+    var m2: Machine = cut(@m)
+    ok(b.p.change_system(SystemStep.Discard))
+    updated(@&b.p, "next", "new")
+    var after: Machine = cut(@m)
+    boots(@after, "next", "trial")
+    var cold: Booted = boots(@m2, "base", "current")
+    updated(@&cold.p, "next", "new")
+    var m3: Machine = cut(@m2)
+    boots(@m3, "next", "trial")
+    0
+
+# Write to the file at `path` until the pool has no room.
+[[test_helper]]
+fn fill(p: @&Persist, path: StrView)
+    var piece: Vec<u8> = vec_zeroed<u8>(FILL_PIECE)
+    # No zeros, which would be stored as a hole
+    for i in 0..FILL_PIECE
+        piece[i] = 0x5a
+    let h: FileHandle = p.open(path).unwrap()
+    var at: u64 = 0
+    while at < POOL_SECTORS * SECTOR_BYTES
+        match p.write_at(@h, at, piece[0..FILL_PIECE])
+            Ok(_) =>
+                at += FILL_PIECE as u64
+            Err(e) =>
+                assert e as i64 == Errno.NoSpc as i64, "full, and nothing else"
+                ok(p.close(h))
+                return
+        ok(p.save())
+    unreachable("the disk is smaller than what was written")

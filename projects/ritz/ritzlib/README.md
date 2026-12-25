@@ -93,6 +93,7 @@ pub fn main() -> i32
 | `crc32_tables.ritz` | `ritzlib.crc32_tables` | generated slice-by-8 tables for CRC-32 and CRC-32C. |
 | `cstr.ritz` | `ritzlib.cstr` | C interop only; StrView/String everywhere else |
 | `ct.ritz` | `ritzlib.ct` | Constant-time comparison |
+| `dataset.ritz` | `ritzlib.dataset` | Update the system: clone, write, confirm, roll back (Harland) |
 | `datetime.ritz` | `ritzlib.datetime` | civil time: UTC calendar, RFC 3339, HTTP and git date text |
 | `deque.ritz` | `ritzlib.deque` | Growable ring buffer with O(1) push and pop at both ends |
 | `diff.ritz` | `ritzlib.diff` | line diff: edit scripts (Myers, patience) and unified output |
