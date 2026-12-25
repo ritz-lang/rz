@@ -148,8 +148,12 @@ and worktree after the first links them from the store; a build that reuses
 any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
 are not cas.py's (imports are digested by source, and `emit` names the native
 producer), so neither CLI is handed an object the other built another way.
-On the host a worker holds the key's lock while it compiles, so concurrent
-builds that miss together compile once. A worker waits on another's lock for
+On the host a target keys all its modules before a worker starts, reading each
+source once (`src/import_resolver.ritz`'s `ClosureFinder`), copies the stored
+objects itself and forks a worker only for a miss. A worker stores its object
+only if the module's sources, read again, still give its key. It holds the
+key's lock while it compiles, so concurrent builds that miss together compile
+once. A worker waits on another's lock for
 at most two minutes, then compiles the module itself: a holder stalled on its
 cgroup's memory limit must not stall every build that shares the store.
 `--no-cache` bypasses the store.
