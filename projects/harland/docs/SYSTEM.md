@@ -395,7 +395,9 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   the first sector of the volume's primary and backup header regions, and
   the FDE header magic in either makes it encrypted (a damaged header too,
   so it is never taken for a foreign disk or formatted). An encrypted volume
-  logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key; any other
+  logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key. So does a pool sealed under a
+  machine key, which its labels name (`(sealed pool; waiting for the machine
+  key)`, [`K/fs/sealed_pool.ritz`](../kernel/src/fs/sealed_pool.ritz)). Any other
   disk mounts at boot. `/sys/storage/state` reads `none`, `plain`,
   `locked`, `setup` (a blank disk held for first-boot setup,
   [`FIRST_BOOT.md`](../../indium/docs/FIRST_BOOT.md)), `mounted`, `read-only` (the pool's newest state or its intent

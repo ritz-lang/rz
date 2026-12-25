@@ -626,6 +626,25 @@ def test_the_workflow_boots_the_encrypted_volume():
     assert "SKIP_BUILD=1 bash projects/indium/tools/test_fde_boot.sh" in workflow
 
 
+def test_the_gate_boots_a_sealed_pool_to_the_greeter_both_ways():
+    script = (INDIUM / "tools" / "test_fde_boot.sh").read_text()
+    boots = re.findall(r'^boot (\S+) (\S+) "\$(\w+)" --sealed', script, re.M)
+    assert boots == [
+        ("sealed-write", "write", "PASSPHRASE"),
+        ("sealed-refuse", "refuse", "PASSPHRASE"),
+        ("sealed-greeter", "greeter", "PASSPHRASE"),
+        ("sealed-recovery", "greeter", "CODE"),
+        ("sealed-read", "read", "CODE"),
+    ]
+    assert 'cmp "$WORK/before.raw" "$SEALED"' in script, "a refusal must not write"
+
+
+@pytest.mark.integration
+def test_the_prompt_is_not_the_greeter():
+    prompt = b"P6\n64 48\n255\n" + fde_session.PROMPT_BG * (64 * 48)
+    assert not fde_session.is_login(prompt)
+
+
 def test_a_clean_refusal_has_no_problems():
     assert fde_session.refusal_problems(REFUSED_LOG) == []
 
@@ -638,7 +657,8 @@ def test_a_refusal_that_is_not_clean_fails():
             for line in fde_session.REFUSED]
     rows += [(f"with {extra!r}", (REFUSED_LOG + extra,))
              for extra in (b"rzsh> ", b"KERNEL PANIC",
-                           b"kfs: the encrypted volume is attached")]
+                           b"kfs: the encrypted volume is attached",
+                           b"kfs: the sealed pool is unlocked")]
     rows.append(("a key was installed",
                  (REFUSED_LOG.replace(b"none installed", b"one installed"),)))
     assert_rows(check, rows)

@@ -168,7 +168,9 @@ KERNEL = {
         "Blake3_update": (480, 592),
     },
     "cryptosec/lib/fde_header.ritz": {
-        "header_parse": (18208, 3344),
+        "header_parse": (1840, 1872),
+        "pool_header_parse": (1840, 1872),
+        "record_body": (3728, 2032),
         "headers_attach": (14464, 6848),
         "newer_header": (3504, 128),
     },

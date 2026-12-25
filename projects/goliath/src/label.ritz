@@ -4,7 +4,7 @@
 # The block says which pool a device belongs to and how that pool was
 # formatted. It is written at format time and when the device set changes,
 # never per transaction group, so it carries no txg. The block is 4096
-# bytes; everything after the hash is zero:
+# bytes; everything after the keyslots is zero:
 #
 #   0    magic             8 x u8  ("GOLIATH2")
 #   8    format version    u16     (1)
@@ -18,7 +18,15 @@
 #   64   device size       u64     (bytes)
 #   72   chunk size        u64     (blocks, a power of two)
 #   80   hash              32 x u8
-#   112  zero to 4096
+#   112  keyslots          812 x u8
+#   924  zero to 4096
+#
+# The keyslots wrap a sealed pool's machine key under a passphrase and a
+# recovery code, in full-disk encryption's record (cryptosec fde_header,
+# pool_header_parse), which binds them to the pool id. They are zero in a
+# plain pool, and in a sealed one opened only with its key itself. The four
+# labels are rewritten in order when they change, so any one that verifies
+# will do.
 #
 # The hash is computed over the whole block with the hash field zero, under
 # the hash id the label names, so a pool keeps verifying under the hash it
@@ -29,6 +37,7 @@ import ritzlib.result { Result }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le
 }
+import cryptosec.fde_header { Header, HeaderError, HEADER_MAX_BYTES, pool_header_parse }
 import cryptosec.hash { hash_256 }
 import goliath.format {
     FormatError, BLOCK_SIZE, HASH_LEN, MIN_DEVICE_BYTES, format_fits, format_transfer,
@@ -86,7 +95,9 @@ pub const LABEL_DEVICE_ID_OFF: i64 = 56
 pub const LABEL_DEVICE_BYTES_OFF: i64 = 64
 pub const LABEL_CHUNK_BLOCKS_OFF: i64 = 72
 pub const LABEL_HASH_OFF: i64 = 80
-pub const LABEL_END: i64 = LABEL_HASH_OFF + HASH_LEN
+pub const LABEL_KEYSLOTS_OFF: i64 = LABEL_HASH_OFF + HASH_LEN
+pub const LABEL_KEYSLOTS_LEN: i64 = HEADER_MAX_BYTES
+pub const LABEL_END: i64 = LABEL_KEYSLOTS_OFF + LABEL_KEYSLOTS_LEN
 
 # One device's view of the pool it belongs to.
 pub struct PoolLabel
@@ -99,11 +110,28 @@ pub struct PoolLabel
     device_bytes: u64
     chunk_blocks: u64
     hash: [32]u8
+    keyslots: [LABEL_KEYSLOTS_LEN]u8    # the keyslot record, or zero for none
 
 impl PoolLabel
     # True when the pool's metadata is sealed under a machine key.
     pub fn is_encrypted(self: @PoolLabel) -> bool
         (self.incompat & FEATURE_ENCRYPTION) != 0
+
+    # True when a passphrase or a recovery code can open the pool's key.
+    pub fn has_keyslots(self: @PoolLabel) -> bool
+        not zero_from(@self.keyslots, 0, LABEL_KEYSLOTS_LEN)
+
+    # The keyslots of the pool's machine key. Err(BadMagic) for a label with
+    # none, which has_keyslots tells apart from a damaged record.
+    pub fn keyslot_header(self: @PoolLabel) -> Result<Header, HeaderError>
+        pool_header_parse(@self.keyslots, self.pool_id)
+
+    # This label carrying `header` as its keyslots.
+    pub fn with_keyslots(self: @PoolLabel, header: @Header) -> Result<PoolLabel, HeaderError>
+        var out: PoolLabel = *self
+        out.keyslots = [0; LABEL_KEYSLOTS_LEN]
+        header.encode(@out.keyslots)?
+        Ok(out)
 
     # The checks encode and decode share, so a label made by hand is refused
     # exactly where the same bytes from a device would be.
@@ -120,6 +148,8 @@ impl PoolLabel
         let too_big: bool = chunk > MAX_LABEL_CHUNK_BLOCKS as u64
         if too_small or too_big or (chunk & (chunk - 1)) != 0
             return Err(FormatError.BadSize(chunk))
+        if not self.is_encrypted() and self.has_keyslots()
+            return Err(FormatError.Reserved)
         Ok(())
 
     # The label encoded into the first LABEL_BLOCK_SIZE bytes of `out`, with
@@ -142,7 +172,8 @@ impl PoolLabel
         endian_write_u64_le(out, LABEL_DEVICE_BYTES_OFF, self.device_bytes)
         endian_write_u64_le(out, LABEL_CHUNK_BLOCKS_OFF, self.chunk_blocks)
         let hash_view: [u8] = @self.hash
-        format_transfer(out, LABEL_HASH_OFF, hash_view, 0, HASH_LEN)
+        format_transfer(out, LABEL_HASH_OFF, hash_view, 0, HASH_LEN)?
+        format_transfer(out, LABEL_KEYSLOTS_OFF, @self.keyslots, 0, LABEL_KEYSLOTS_LEN)
 
     # The label encoded into `out` with its hash filled in; the hash the
     # label carries is not used.
@@ -175,6 +206,8 @@ pub fn label_decode(block: [u8]) -> Result<PoolLabel, FormatError>
     format_transfer(@pool_id, 0, block, LABEL_POOL_ID_OFF, POOL_ID_LEN)?
     var hash: [32]u8
     format_transfer(@hash, 0, block, LABEL_HASH_OFF, HASH_LEN)?
+    var keyslots: [LABEL_KEYSLOTS_LEN]u8 = [0; LABEL_KEYSLOTS_LEN]
+    format_transfer(@keyslots, 0, block, LABEL_KEYSLOTS_OFF, LABEL_KEYSLOTS_LEN)?
     let l: PoolLabel = PoolLabel {
         hash_alg: block[LABEL_HASH_ALG_OFF],
         compat: endian_read_u64_le(block, LABEL_COMPAT_OFF),
@@ -185,6 +218,7 @@ pub fn label_decode(block: [u8]) -> Result<PoolLabel, FormatError>
         device_bytes: endian_read_u64_le(block, LABEL_DEVICE_BYTES_OFF),
         chunk_blocks: endian_read_u64_le(block, LABEL_CHUNK_BLOCKS_OFF),
         hash: hash,
+        keyslots: keyslots,
     }
     l.checked()?
     Ok(l)

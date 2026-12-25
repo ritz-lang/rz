@@ -1,0 +1,228 @@
+# Harland - a pool sealed under the machine key, opened with the installed
+# key (fs/sealed_pool.ritz)
+#
+# A RAM disk stands in for the storage device. The pool is formatted sealed
+# the way the installer does, then opened through the block-key store as
+# BlockKeyInstall's mount opens it. A refused open must leave the disk as it
+# was: a sealed pool is never taken for a blank or foreign disk.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.block_store { BlockDevice }
+import goliath.combined_writes { CombinedWrites }
+import goliath.pool { FormatOptions, pool_format_sealed }
+import goliath.pool_key { MachineKey }
+import fs.block_key { block_key_install, block_key_wipe }
+import fs.g2 { G2Error, KernelDisk, KernelVolume, g2_open }
+import fs.open_plan { WriteMode }
+import fs.persist { FileCommit, Persist, SaveGate, persist_new }
+import fs.sealed_pool { sealed_pool_open }
+import syscall.errno { Errno }
+
+const SECTOR_BYTES: i64 = 512
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: i64 = 40960
+const NOW: i64 = 1
+const KEY: [32]u8 = [0x5C; 32]
+const OTHER_KEY: [32]u8 = [0x5D; 32]
+const XTS_KEY: [64]u8 = [0x5C; 64]
+
+type PoolDisk = CombinedWrites<KernelDisk>
+
+struct RamDisk
+    data: Vec<u8>
+    failing: bool               # every write fails
+
+# The bytes of `count` sectors from `lba`, or None past the disk's end.
+fn sectors_at(disk: @RamDisk, lba: u64, count: u32) -> Option<[u8]>
+    if lba + count as u64 > POOL_SECTORS as u64
+        return None
+    let from: i64 = lba as i64 * SECTOR_BYTES
+    Some(disk.data[from..from + count as i64 * SECTOR_BYTES])
+
+# BlockDevice's callbacks take the raw pointers its C-shaped table holds.
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    match sectors_at(@*(dev as *RamDisk), lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                *(buf + i) = disk[i]
+            0
+        None => -5
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let ram: *RamDisk = dev as *RamDisk
+    if ram.failing
+        return -5
+    match sectors_at(@*ram, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                disk[i] = *(buf + i)
+            0
+        None => -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+# The disk as a BlockDevice. `disk` outlives it.
+fn ram_device(disk: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: disk as *u8,
+        sectors: POOL_SECTORS as u64,
+        read: ram_read,
+        write: ram_write,
+        flush: ram_flush,
+    }
+
+fn ram_new() -> RamDisk
+    RamDisk { data: vec_zeroed<u8>(POOL_SECTORS * SECTOR_BYTES), failing: false }
+
+# The byte the last salt was made of: each differs from the one before.
+var g_draws: u8 = 0xA0
+
+fn draw_salt() -> Option<[16]u8>
+    g_draws += 1
+    Some([g_draws; 16])
+
+fn draw_nothing() -> Option<[16]u8>
+    None
+
+# `dev` formatted as an empty pool sealed under KEY, its key installed.
+[[test_helper]]
+fn seal_disk(dev: *BlockDevice)
+    let opts: FormatOptions = FormatOptions { pool_id: [9; 16], time_ns: NOW as u64 }
+    var one: Vec<PoolDisk> = vec_new<PoolDisk>()
+    one.push(CombinedWrites.new(KernelDisk.new(dev)))
+    let key: MachineKey = MachineKey.new(KEY)
+    let set: [PoolDisk] = span_from_vec<PoolDisk>(@one)
+    let made = pool_format_sealed<PoolDisk>(set, @opts, @key, [0xF0; 16])
+    assert made.is_ok(), "the sealed pool formats"
+    assert block_key_install(@KEY).is_ok(), "the machine key installs"
+
+[[test_helper]]
+fn opened(dev: *BlockDevice) -> KernelVolume
+    match sealed_pool_open(dev, draw_salt, NOW)
+        Ok(vol) => vol
+        Err(_) =>
+            assert false, "the sealed pool opens"
+            unreachable("asserted")
+
+# The errno a refused open reports; None when it opened.
+fn refusal(dev: *BlockDevice, draw: fn() -> Option<[16]u8>) -> Option<Errno>
+    match sealed_pool_open(dev, draw, NOW)
+        Ok(_) => None
+        Err(why) => Some(why.errno())
+
+[[test_helper]]
+fn refused_with(dev: *BlockDevice, draw: fn() -> Option<[16]u8>, want: Errno)
+    match refusal(dev, draw)
+        Some(errno) =>
+            assert errno == want, "the errno the unlock client is given"
+        None =>
+            assert false, "the open is refused"
+
+fn disk_holds(disk: @RamDisk, text: StrView) -> bool
+    let all: [u8] = span_from_vec<u8>(@disk.data)
+    all.as_strview().contains(text)
+
+# What is written under the installed key reads back at the next mount, and
+# neither its name nor its text is on the disk in the clear.
+[[test]]
+fn test_sealed_pool_opens_with_the_installed_key_and_reads_back() -> i32
+    var disk: RamDisk = ram_new()
+    var dev: BlockDevice = ram_device(@disk)
+    seal_disk(@dev)
+    var first: KernelVolume = opened(@dev)
+    let text: [u8] = span_from_strview("kept across boots")
+    assert first.v.write("/marker-name", text, None, false, NOW).is_ok(), "a write"
+    assert first.v.commit().is_ok(), "its commit"
+    assert not disk_holds(@disk, "marker-name"), "the name is sealed on the disk"
+    assert not disk_holds(@disk, "kept across boots"), "and so is its text"
+    var again: KernelVolume = opened(@dev)
+    match again.v.read("/marker-name")
+        Ok(got) =>
+            assert span_from_vec<u8>(@got).as_strview().eq("kept across boots"), "the file"
+        Err(_) =>
+            assert false, "the file reads"
+    block_key_wipe()
+    0
+
+# No key, another pool's key, a key of a cipher's length and no random
+# source are each refused by name, and none writes to the disk.
+[[test]]
+fn test_sealed_pool_refusals_name_the_cause_and_leave_the_disk_alone() -> i32
+    var disk: RamDisk = ram_new()
+    var dev: BlockDevice = ram_device(@disk)
+    seal_disk(@dev)
+    let before: Vec<u8> = disk.data.clone()
+    refused_with(@dev, draw_nothing, Errno.NoDev)
+    block_key_wipe()
+    refused_with(@dev, draw_salt, Errno.Perm)
+    assert block_key_install(@OTHER_KEY).is_ok(), "another pool's key"
+    refused_with(@dev, draw_salt, Errno.Acces)
+    assert block_key_install(@XTS_KEY).is_ok(), "a cipher's key"
+    refused_with(@dev, draw_salt, Errno.Acces)
+    let kept: [u8] = span_from_vec<u8>(@before)
+    assert span_from_vec<u8>(@disk.data).eq(@kept), "the disk is as it was"
+    block_key_wipe()
+    0
+
+# Without the key the plain open says so, which is what keeps the storage
+# claim from formatting the disk.
+[[test]]
+fn test_plain_open_of_a_sealed_pool_is_sealed() -> i32
+    var disk: RamDisk = ram_new()
+    var dev: BlockDevice = ram_device(@disk)
+    seal_disk(@dev)
+    match g2_open(@dev, NOW)
+        Err(why) =>
+            assert why == G2Error.Sealed, "named, not damaged"
+        Ok(_) =>
+            assert false, "a sealed pool opened without its key"
+    block_key_wipe()
+    0
+
+fn park() -> bool
+    false
+
+fn wake()
+    pass
+
+fn clock() -> u64
+    NOW as u64
+
+fn open_held(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    sealed_pool_open(dev, draw_salt, now)
+
+fn keep(p: @&Persist, path: StrView) -> bool
+    let data: [u8] = span_from_strview("text")
+    let c = FileCommit { path: path, data: data, mode: WriteMode.Keep, mtime: 7, excl: false }
+    p.write_file(@c).is_ok()
+
+# A commit the disk fails reopens the pool under the same key and a new
+# salt: a salt drawn once and used by both mounts would repeat nonces.
+[[test]]
+fn test_failed_commit_reopens_a_sealed_pool_under_a_new_salt() -> i32
+    var disk: RamDisk = ram_new()
+    var dev: BlockDevice = ram_device(@disk)
+    seal_disk(@dev)
+    var vol: KernelVolume = opened(@dev)
+    let gate: SaveGate = SaveGate { held: false, waits: 0, park: park, wake: wake }
+    var p: Persist = persist_new(@vol, @dev, gate, clock, clock)
+    p.open_pool = open_held
+    assert keep(@&p, "/f"), "a write"
+    assert p.save().is_ok(), "its commit"
+    assert keep(@&p, "/g"), "another"
+    let draws: u8 = g_draws
+    disk.failing = true
+    assert p.save().is_err(), "the disk fails the commit"
+    disk.failing = false
+    assert p.stat("/f").is_ok(), "the committed file, after the reopen"
+    assert not p.reopen_due, "reopened"
+    assert g_draws == draws + 1, "the reopen drew its own salt"
+    assert keep(@&p, "/h"), "a write after it"
+    assert p.save().is_ok(), "and its commit"
+    let salt: [16]u8 = [g_draws; 16]
+    assert disk_holds(@disk, strview_from_bytes(@salt)), "the key table names the reopen's salt"
+    block_key_wipe()
+    0

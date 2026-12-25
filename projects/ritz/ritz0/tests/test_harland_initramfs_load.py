@@ -269,14 +269,14 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
 # runs the one its first argument names.  They share one build: the
 # kernel's fs modules with goliath and cryptosec are the cost of this file.
 SCENARIOS = {"initramfs": "s_initramfs", "borrowed": "s_borrowed", "two_phase": "s_two_phase",
-             "home_import": "s_two_phase"}
+             "home_import": "s_two_phase", "sealed": "s_two_phase"}
 
 MAIN = "import ritzlib.span { Span }\nimport serial { StrView }\n" + "".join(
     f"import {mod} {{ run_{name} }}\n" for name, mod in SCENARIOS.items()) + """
@@ -329,7 +329,7 @@ def program(tmp_path_factory):
     """The one build every scenario in this file runs."""
     return _build(tmp_path_factory.mktemp("pkg"),
                   {SCENARIOS["initramfs"]: INITRAMFS, SCENARIOS["borrowed"]: KFS_BORROWED,
-                   SCENARIOS["two_phase"]: TWO_PHASE + HOME_IMPORT})
+                   SCENARIOS["two_phase"]: TWO_PHASE + HOME_IMPORT + SEALED})
 
 
 def _run(program, tmp_path, scenario):
@@ -757,6 +757,78 @@ pub fn run_home_import() -> i32
     0
 """
 
+# A pool sealed under a machine key: another key leaves it locked with that
+# key wiped, its own key mounts it, and a reopen after a failed commit opens
+# it with the key still installed.
+SEALED = """
+import goliath.combined_writes { CombinedWrites }
+import goliath.pool { FormatOptions, pool_format_sealed }
+import goliath.pool_key { MachineKey }
+import ritzlib.gvec { vec_new }
+import ritzlib.span { span_from_vec }
+import fs.block_key { block_key_installed }
+import fs.g2 { KernelDisk }
+import fs.kfs { kfs_mount_boot, kfs_reopen_due, kfs_volume_live }
+
+type SealedDisk = CombinedWrites<KernelDisk>
+
+var g_salt: u8 = 0
+
+fn next_salt() -> Option<[16]u8>
+    g_salt += 1
+    Some([g_salt; 16])
+
+fn write_sealed_pool() -> bool
+    let dev: BlockDevice = raw_disk()
+    let opts: FormatOptions = FormatOptions { pool_id: [9; 16], time_ns: 1 }
+    let key: MachineKey = MachineKey.new(volume_key())
+    var one: Vec<SealedDisk> = vec_new<SealedDisk>()
+    one.push(CombinedWrites.new(KernelDisk.new(@dev)))
+    let set: [SealedDisk] = span_from_vec<SealedDisk>(@one)
+    pool_format_sealed<SealedDisk>(set, @opts, @key, [0xF0; 16]).is_ok()
+
+pub fn run_sealed() -> i32
+    blk_stub_inject(false)
+    blk_stub_set(@g_store_disk[0], 25165824)
+    if not write_sealed_pool()
+        return 90
+    if kfs_init(blk_stub_dev(), true, StorageMode.Sealed, OlderSubtree.Var) != 0
+        return 91
+    kfs_mount_boot(next_salt)
+    if kfs_has_storage() or kfs_mount() != Errno.Perm as i32
+        return 1
+    let other: [32]u8 = [0x6C; 32]
+    if block_key_install(@other).is_err()
+        return 92
+    if kfs_key_installed() != Errno.Acces as i32
+        return 2
+    if block_key_installed() or kfs_volume_live() or kfs_has_storage()
+        return 3
+    let key: [32]u8 = volume_key()
+    if block_key_install(@key).is_err()
+        return 92
+    if kfs_key_installed() != 0
+        return 4
+    if not kfs_volume_live() or not pool_file_is("/var/boots", "1")
+        return 5
+    kfs_reopen_due()
+    if not pool_file_is("/var/boots", "1")
+        return 6
+    0
+"""
+
+SEALED_CLAIMS = {
+    1: "a sealed pool waits for its key",
+    2: "another pool's key is Acces",
+    3: "after a refused key the pool is locked and the key wiped",
+    4: "its own key mounts it, storage-format or not",
+    5: "the pool is live and the boot is counted",
+    6: "a reopen finds the key still installed",
+    90: "test setup: format the sealed pool",
+    91: "test setup: kfs_init",
+    92: "test setup: install a key",
+}
+
 HOME_IMPORT_CLAIMS = {
     1: "the older image mounts",
     2: "the volume is mounted",
@@ -820,3 +892,9 @@ def test_kfs_mount_waits_for_the_key_and_never_shadows_the_initramfs(program, tm
 def test_kfs_mount_moves_an_older_home_pool_under_home(program, tmp_path):
     rc = _run(program, tmp_path, "home_import")
     assert rc == 0, f"home import claim failed: {HOME_IMPORT_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+@pytest.mark.integration
+def test_kfs_mounts_a_sealed_pool_with_its_own_key_only(program, tmp_path):
+    rc = _run(program, tmp_path, "sealed")
+    assert rc == 0, f"sealed pool claim failed: {SEALED_CLAIMS.get(rc, f'exit {rc}')}"

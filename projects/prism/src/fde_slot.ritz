@@ -1,12 +1,18 @@
-# src/fde_slot.ritz - the unlock client's keyslot: the volume's two header
-# copies read, attached, and the passphrase slot picked.
+# src/fde_slot.ritz - the unlock client's keyslot: the volume's keyslot
+# record read, and the passphrase slot picked.
+#
+# An encrypted volume and a pool sealed under a machine key both keep their
+# keyslots in the clear, in different places.
 #
 # The primary and backup headers are the volume's first and last 64 KiB
 # (harland docs/FULL_DISK_ENCRYPTION.md, "On-disk header and keyslots").
 # The kernel copies the start of either region (BlockHeaderRead, ritzlib
 # block_header_read); `read_slot` reads both through HeaderSource, so a
 # hosted test hands it a fake volume, and leaves the choice between a torn
-# copy and the other to cryptosec's headers_attach.
+# copy and the other to cryptosec's headers_attach. A volume with neither
+# header is a pool: its four labels each carry the same record (goliath
+# docs/GOLIATH2_FORMAT.md section 12), and the first that verifies is used,
+# as the mount uses it.
 
 import ritzlib.block { block_header_read }
 import ritzlib.errno { Errno }
@@ -15,7 +21,15 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
-import cryptosec.fde_header { HEADER_MAX_BYTES, Header, HeaderError, Keyslot, headers_attach }
+import cryptosec.fde_header {
+    HEADER_MAX_BYTES, Header, HeaderError, has_header_magic, headers_attach,
+}
+import goliath.label { LABEL_BLOCK_SIZE, PoolLabel, label_verify }
+
+# A sealed pool's labels, in the order the mount tries them.
+const LABELS: [4]HeaderRegion = [
+    HeaderRegion.Label0, HeaderRegion.Label1, HeaderRegion.Label2, HeaderRegion.Label3,
+]
 
 # Why the client has no slot to open.
 pub enum SlotError
@@ -25,7 +39,7 @@ pub enum SlotError
     # Both regions were read and no header attaches: each copy torn or
     # absent, or two different records at one generation.
     Header(HeaderError)
-    # The header holds no live keyslot.
+    # The header, or the sealed pool's labels, hold no live keyslot.
     NoKeyslot
 
 impl SlotError
@@ -42,7 +56,7 @@ pub struct SlotInput
     header: Header
     index: i64
 
-# Where the two header regions come from.
+# Where the clear regions come from.
 pub trait HeaderSource
     # Fill `out` from the start of `region`. Ok is the device's size in
     # BLOCK_SECTOR_BYTES sectors; Err writes nothing.
@@ -55,24 +69,32 @@ impl HeaderSource for VolumeHeaders
     fn read_region(self: @&VolumeHeaders, region: HeaderRegion, out: [u8]) -> Result<u64, Errno>
         block_header_read(region, out)
 
-# The lowest live slot. The formatter seals the passphrase first, so that is
-# its slot; a recovery code or a later credential sits after it.
-fn passphrase_slot(header: @Header) -> Result<i64, SlotError>
-    for i in 0..header.keyslot_count()
-        let slot: Option<Keyslot> = header.slot(i)
-        match slot
-            Some(s) =>
-                if not s.is_empty()
-                    return Ok(i)
+# The label of the pool `src` holds: the first that reads and verifies.
+fn pool_label_of<S: HeaderSource>(src: @&S) -> Option<PoolLabel>
+    var block: [LABEL_BLOCK_SIZE]u8 = [0; LABEL_BLOCK_SIZE]
+    for region in LABELS
+        if src.read_region(region, @block).is_err()
+            continue
+        match label_verify(@block)
+            Some(label) => return Some(label)
             None => pass
-    Err(SlotError.NoKeyslot)
+    None
 
-# Read both header copies from `src`, attach them, and pick the passphrase
-# slot. A torn or unreadable copy falls back to the other. Err(Unreadable)
-# when neither region reads, naming the primary's refusal; Err(Header) when
-# neither copy parses or the two disagree at one generation; Err(NoKeyslot)
-# when the header has no live slot.
-pub fn read_slot<S: HeaderSource>(src: @&S) -> Result<SlotInput, SlotError>
+# The keyslots of the sealed pool `src` holds. None when it holds none: no
+# label verifies, or the pool is a plain one.
+fn pool_header<S: HeaderSource>(src: @&S) -> Option<Result<Header, SlotError>>
+    let label: PoolLabel = pool_label_of(src)?
+    if not label.is_encrypted()
+        return None
+    if not label.has_keyslots()
+        return Some(Err(SlotError.NoKeyslot))
+    match label.keyslot_header()
+        Ok(header) => Some(Ok(header))
+        Err(e) => Some(Err(SlotError.Header(e)))
+
+# The header `src` carries: an encrypted volume's from its two copies, or a
+# sealed pool's from its labels when neither copy is there.
+fn read_header<S: HeaderSource>(src: @&S) -> Result<Header, SlotError>
     # A region the source refuses stays zero, which no header parses, so
     # headers_attach takes the other copy.
     var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
@@ -85,8 +107,21 @@ pub fn read_slot<S: HeaderSource>(src: @&S) -> Result<SlotInput, SlotError>
             match backup_read
                 Ok(n) => n
                 Err(_) => return Err(SlotError.Unreadable(refused))
-    let header: Header = match headers_attach(@primary, @backup, sectors, BLOCK_SECTOR_BYTES as u32)
-        Ok(h) => h
-        Err(e) => return Err(SlotError.Header(e))
-    let index: i64 = passphrase_slot(@header)?
-    Ok(SlotInput { header: header, index: index })
+    if not has_header_magic(@primary) and not has_header_magic(@backup)
+        match pool_header(src)
+            Some(found) => return found
+            None => pass
+    match headers_attach(@primary, @backup, sectors, BLOCK_SECTOR_BYTES as u32)
+        Ok(h) => Ok(h)
+        Err(e) => Err(SlotError.Header(e))
+
+# Read the keyslot record from `src` and pick the passphrase slot. A torn or
+# unreadable copy falls back to another. Err(Unreadable) when neither header
+# region reads, naming the primary's refusal; Err(Header) when no copy
+# parses or an encrypted volume's two disagree at one generation;
+# Err(NoKeyslot) when there is no live slot.
+pub fn read_slot<S: HeaderSource>(src: @&S) -> Result<SlotInput, SlotError>
+    let header: Header = read_header(src)?
+    match header.passphrase_slot()
+        Some(index) => Ok(SlotInput { header: header, index: index })
+        None => Err(SlotError.NoKeyslot)

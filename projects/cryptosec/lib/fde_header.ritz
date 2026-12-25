@@ -15,7 +15,7 @@
 #   0    8  magic "RZFDE001"
 #   8    2  version (2)
 #   10   2  header size in bytes
-#   12   2  cipher id (1 = ChaCha20, 2 = AES-256-XTS)
+#   12   2  cipher id (1 = ChaCha20, 2 = AES-256-XTS, 3 = none: a pool's key)
 #   14   2  KDF id (1 = Argon2id)
 #   16   8  payload first sector
 #   24   8  payload sector count
@@ -50,6 +50,13 @@
 # credential marks its record empty (KDF id 0) and leaves the others where
 # they are; a later credential reuses the free position. Trailing empty
 # records are dropped so the count stays the highest occupied index plus one.
+#
+# A Goliath pool keeps its machine key in the same record, inside its labels
+# (GOLIATH2_FORMAT.md section 2): cipher id 3, the pool id as the volume UUID,
+# and a zero payload, since the pool encrypts its own blocks. A slot of it
+# opens to the machine key. `header_parse` refuses such a record and
+# `pool_header_parse` refuses a volume's, and the tag binds the cipher id, so
+# neither kind of slot opens as the other.
 #
 # Nothing here trusts the device. Every count and length is checked against
 # the buffer and the device geometry before a byte is read, and no field is
@@ -106,6 +113,8 @@ const MASTER_CHECK_AT: i64 = 60
 # The HKDF-Expand label of the master-key check, apart from the cipher key's.
 const MASTER_CHECK_LABEL: StrView = "fde-check"
 const FLAGS_NONE: u16 = 0
+# The cipher id of a record whose master key is a Goliath machine key.
+const POOL_CIPHER_ID: u16 = 3
 # The last generation a header can carry before it must be re-formatted.
 const GENERATION_MAX: u64 = 18446744073709551615
 
@@ -129,6 +138,23 @@ impl CipherId
             1 => Some(CipherId.ChaCha20)
             2 => Some(CipherId.Xts)
             _ => None
+
+# What a record's master key is for.
+pub enum KeyUse
+    Volume(CipherId)    # a volume's payload, under a key derived from it
+    Pool                # a Goliath pool's machine key
+
+impl KeyUse
+    # The use the wire id names, or None for an id v2 does not define.
+    fn from_id(id: u16) -> Option<KeyUse>
+        if id == POOL_CIPHER_ID
+            return Some(KeyUse.Pool)
+        Some(KeyUse.Volume(CipherId.from(id)?))
+
+    fn id(self: KeyUse) -> u16
+        match self
+            KeyUse.Volume(cipher) => cipher as u16
+            KeyUse.Pool => POOL_CIPHER_ID
 
 # The passphrase KDF a keyslot names. An empty slot has no credential and
 # names no KDF; it marks a free position a later credential may use.
@@ -164,8 +190,10 @@ pub enum HeaderError
     UnsupportedVersion(u16)
     # The declared size is not 92 + keyslot count * 90, or does not fit.
     BadHeaderSize(i64)
-    # The cipher id is not a CipherId.
+    # The cipher id is not one the reader accepts here.
     UnknownCipher(u16)
+    # The pool id is not the one the keyslots were written for.
+    OtherPool
     # The KDF id is not a KdfId.
     UnknownKdf(u16)
     # A flag bit v2 does not define is set.
@@ -213,6 +241,7 @@ impl HeaderError
             HeaderError.UnsupportedVersion(_) => "unsupported version"
             HeaderError.BadHeaderSize(_) => "bad header size"
             HeaderError.UnknownCipher(_) => "unknown cipher"
+            HeaderError.OtherPool => "the keyslots are another pool's"
             HeaderError.UnknownKdf(_) => "unknown KDF"
             HeaderError.UnknownFlags(_) => "unknown flags"
             HeaderError.TooManyKeyslots(_) => "too many keyslots"
@@ -373,7 +402,7 @@ impl MasterKey
 
 # The decoded primary or backup header.
 pub struct Header
-    cipher: CipherId
+    key_use: KeyUse
     kdf: KdfId
     payload_first_sector: u64
     payload_sector_count: u64
@@ -400,7 +429,7 @@ impl Header
         if payload_sectors == 0
             return Err(HeaderError.EmptyPayload)
         Ok(Header {
-            cipher: cipher,
+            key_use: KeyUse.Volume(cipher),
             kdf: kdf,
             payload_first_sector: first,
             payload_sector_count: payload_sectors,
@@ -411,6 +440,22 @@ impl Header
             keyslot_count: 0,
             slots: [EMPTY_SLOT; MAX_KEYSLOTS]
         })
+
+    # An empty record for the pool `pool_id`, whose slots will wrap its
+    # machine key `master`: generation one, no keyslots, no payload.
+    pub fn for_pool(pool_id: [16]u8, master: @MasterKey) -> Header
+        Header {
+            key_use: KeyUse.Pool,
+            kdf: KdfId.Argon2id,
+            payload_first_sector: 0,
+            payload_sector_count: 0,
+            volume_uuid: pool_id,
+            generation: 1,
+            flags: FLAGS_NONE,
+            master_check: master.check(pool_id),
+            keyslot_count: 0,
+            slots: [EMPTY_SLOT; MAX_KEYSLOTS]
+        }
 
     # A copy of this header with `slot` appended, or Err(TooManyKeyslots)
     # when all MAX_KEYSLOTS are used.
@@ -475,9 +520,31 @@ impl Header
             out.keyslot_count -= 1
         Ok(out)
 
-    # The cipher the payload is encrypted with.
-    pub fn cipher(self: @Header) -> CipherId
-        self.cipher
+    # What the master key the slots wrap is for.
+    pub fn key_use(self: @Header) -> KeyUse
+        self.key_use
+
+    # The cipher the payload is encrypted with; None for a pool's record,
+    # which has no payload.
+    pub fn cipher(self: @Header) -> Option<CipherId>
+        match self.key_use
+            KeyUse.Volume(cipher) => Some(cipher)
+            KeyUse.Pool => None
+
+    # True when the record at `index` holds a credential.
+    pub fn is_live(self: @Header, index: i64) -> bool
+        if index < 0 or index >= self.keyslot_count
+            return false
+        not self.slots[index].is_empty()
+
+    # The lowest live slot, which is the passphrase's: a format seals the
+    # passphrase first, so a recovery code or a later credential sits after
+    # it. None when no slot is live.
+    pub fn passphrase_slot(self: @Header) -> Option<i64>
+        for i in 0..self.keyslot_count
+            if self.is_live(i)
+                return Some(i)
+        None
 
     # The KDF the format was created with; each slot carries its own id too.
     pub fn kdf(self: @Header) -> KdfId
@@ -554,7 +621,7 @@ impl Header
             out[i] = MAGIC[i]
         endian_write_u16_be(out, 8, VERSION)
         endian_write_u16_be(out, 10, size as u16)
-        endian_write_u16_be(out, 12, self.cipher as u16)
+        endian_write_u16_be(out, 12, self.key_use.id())
         endian_write_u16_be(out, 14, self.kdf as u16)
         endian_write_u64_be(out, 16, self.payload_first_sector)
         endian_write_u64_be(out, 24, self.payload_sector_count)
@@ -595,7 +662,7 @@ fn checked_slot_index(index: i64) -> Result<i64, HeaderError>
 # match, in the order the layout names.
 fn write_aad(out: [u8], index: i64, header: @Header, kdf: KdfId) -> void
     endian_write_u16_be(out, 0, index as u16)
-    endian_write_u16_be(out, 2, header.cipher as u16)
+    endian_write_u16_be(out, 2, header.key_use.id())
     endian_write_u16_be(out, 4, kdf as u16)
     endian_write_u64_be(out, 6, header.payload_first_sector)
     endian_write_u64_be(out, 14, header.payload_sector_count)
@@ -652,13 +719,17 @@ pub fn has_header_magic(bytes: [u8]) -> bool
             return false
     true
 
-# Decode a header from `bytes` on a device of `device_sectors` sectors of
-# `sector_bytes` bytes. The geometry is part of the check: a header written
-# for another device, sector size or cipher does not parse as this one.
-# Every return of Err leaves `bytes` untouched; nothing is read past the
-# header size the record declares.
-pub fn header_parse(bytes: [u8], device_sectors: u64,
-                    sector_bytes: u32) -> Result<Header, HeaderError>
+# What a record's fixed fields say, before its keyslots are read.
+struct RecordHead
+    key_use: KeyUse
+    kdf: KdfId
+    flags: u16
+    keyslot_count: i64
+
+# The fixed fields of the record in `bytes`, whose declared size holds every
+# keyslot it counts. The payload geometry is not checked: each parser below
+# checks what its own kind allows there.
+fn record_head(bytes: [u8]) -> Result<RecordHead, HeaderError>
     if bytes.len < FIXED_HEADER_BYTES
         return Err(HeaderError.BufferTooShort(bytes.len))
     if not has_header_magic(bytes)
@@ -670,8 +741,8 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
     if declared_size < FIXED_HEADER_BYTES or declared_size > bytes.len
         return Err(HeaderError.BadHeaderSize(declared_size))
     let cipher_id: u16 = endian_read_u16_be(bytes, 12)
-    let cipher: CipherId = match CipherId.from(cipher_id)
-        Some(c) => c
+    let key_use: KeyUse = match KeyUse.from_id(cipher_id)
+        Some(use) => use
         None => return Err(HeaderError.UnknownCipher(cipher_id))
     let kdf_id: u16 = endian_read_u16_be(bytes, 14)
     let kdf: KdfId = match KdfId.from(kdf_id)
@@ -688,6 +759,44 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
     let expected_size: i64 = FIXED_HEADER_BYTES + count * KEYSLOT_BYTES
     if declared_size != expected_size or expected_size > bytes.len
         return Err(HeaderError.BadHeaderSize(declared_size))
+    Ok(RecordHead { key_use: key_use, kdf: kdf, flags: flags, keyslot_count: count })
+
+# The volume UUID field of a record record_head has read.
+fn record_uuid(bytes: [u8]) -> [16]u8
+    var uuid: [16]u8 = [0; 16]
+    for i in 0..16
+        uuid[i] = bytes[32 + i]
+    uuid
+
+# The header in `bytes`, whose fixed fields are `head`. The parsers return it
+# as it is, so a Header is held once on the kernel's stack.
+fn record_body(bytes: [u8], head: @RecordHead) -> Result<Header, HeaderError>
+    var check: [MASTER_CHECK_BYTES]u8 = [0; MASTER_CHECK_BYTES]
+    for i in 0..MASTER_CHECK_BYTES
+        check[i] = bytes[MASTER_CHECK_AT + i]
+    var slots: [MAX_KEYSLOTS]Keyslot = [EMPTY_SLOT; MAX_KEYSLOTS]
+    for i in 0..head.keyslot_count
+        slots[i] = keyslot_parse(bytes, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)?
+    Ok(Header {
+        key_use: head.key_use,
+        kdf: head.kdf,
+        payload_first_sector: endian_read_u64_be(bytes, 16),
+        payload_sector_count: endian_read_u64_be(bytes, 24),
+        volume_uuid: record_uuid(bytes),
+        generation: endian_read_u64_be(bytes, 48),
+        flags: head.flags,
+        master_check: check,
+        keyslot_count: head.keyslot_count,
+        slots: slots
+    })
+
+# Ok when `head` is a volume's and the payload `bytes` names fits a device of
+# `device_sectors` sectors of `sector_bytes` bytes.
+fn check_volume(bytes: [u8], head: @RecordHead, device_sectors: u64,
+                sector_bytes: u32) -> Result<(), HeaderError>
+    match head.key_use
+        KeyUse.Volume(_) => pass
+        KeyUse.Pool => return Err(HeaderError.UnknownCipher(POOL_CIPHER_ID))
     let first_sector: u64 = endian_read_u64_be(bytes, 16)
     let payload_sectors: u64 = endian_read_u64_be(bytes, 24)
     let region: u64 = header_sectors(sector_bytes)?
@@ -699,27 +808,37 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
         return Err(HeaderError.EmptyPayload)
     if payload_sectors > device_sectors - region * 2
         return Err(HeaderError.DeviceTooSmall(device_sectors))
-    var uuid: [16]u8 = [0; 16]
-    for i in 0..16
-        uuid[i] = bytes[32 + i]
-    var check: [MASTER_CHECK_BYTES]u8 = [0; MASTER_CHECK_BYTES]
-    for i in 0..MASTER_CHECK_BYTES
-        check[i] = bytes[MASTER_CHECK_AT + i]
-    var slots: [MAX_KEYSLOTS]Keyslot = [EMPTY_SLOT; MAX_KEYSLOTS]
-    for i in 0..count
-        slots[i] = keyslot_parse(bytes, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)?
-    Ok(Header {
-        cipher: cipher,
-        kdf: kdf,
-        payload_first_sector: first_sector,
-        payload_sector_count: payload_sectors,
-        volume_uuid: uuid,
-        generation: endian_read_u64_be(bytes, 48),
-        flags: flags,
-        master_check: check,
-        keyslot_count: count,
-        slots: slots
-    })
+    Ok(())
+
+# Ok when `head` is the pool `pool_id`'s and `bytes` claims no payload.
+fn check_pool(bytes: [u8], head: @RecordHead, pool_id: [16]u8) -> Result<(), HeaderError>
+    match head.key_use
+        KeyUse.Pool => pass
+        KeyUse.Volume(cipher) => return Err(HeaderError.UnknownCipher(cipher as u16))
+    let first_sector: u64 = endian_read_u64_be(bytes, 16)
+    if first_sector != 0 or endian_read_u64_be(bytes, 24) != 0
+        return Err(HeaderError.PayloadStartMismatch(first_sector))
+    let written_for: [16]u8 = record_uuid(bytes)
+    if mem_eq(@written_for[0], @pool_id[0], 16) != 1
+        return Err(HeaderError.OtherPool)
+    Ok(())
+
+# Decode a volume's header from `bytes` on a device of `device_sectors`
+# sectors of `sector_bytes` bytes. The geometry is part of the check: a
+# header written for another device, sector size or cipher does not parse as
+# this one, and neither does a pool's record.
+pub fn header_parse(bytes: [u8], device_sectors: u64,
+                    sector_bytes: u32) -> Result<Header, HeaderError>
+    let head: RecordHead = record_head(bytes)?
+    check_volume(bytes, @head, device_sectors, sector_bytes)?
+    record_body(bytes, @head)
+
+# Decode the keyslots of the pool `pool_id` from `bytes`. A volume's header,
+# another pool's record and one that claims a payload are refused.
+pub fn pool_header_parse(bytes: [u8], pool_id: [16]u8) -> Result<Header, HeaderError>
+    let head: RecordHead = record_head(bytes)?
+    check_pool(bytes, @head, pool_id)?
+    record_body(bytes, @head)
 
 # ============================================================================
 # Encoding

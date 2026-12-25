@@ -5,6 +5,10 @@
 # credential it is given: the passphrase always, a recovery code (fde_recovery)
 # when asked. A passphrase the unlock client would refuse is refused here.
 #
+# A Goliath pool's machine key is wrapped the same way (pool_keyslots), always
+# with a recovery code; the pool's labels hold the record, so nothing here
+# writes it.
+#
 # Nothing is written until both existing copies have been read: a device with
 # a valid header is refused without Overwrite.Force, and one whose keyslots
 # cannot be read is refused even with it, because replacing it would destroy
@@ -36,17 +40,17 @@ pub enum Overwrite
 
 # Everything a format needs besides the device. `passphrase` is borrowed for
 # the duration of the call and not stored.
-pub struct FormatOptions
+pub struct FdeFormatOptions
     passphrase: [u8]
     params: KdfParams
     overwrite: Overwrite
     recovery: bool
 
-impl FormatOptions
+impl FdeFormatOptions
     # Options for a new volume at `params`, refusing an existing header and
     # creating no recovery slot.
-    pub fn new(passphrase: [u8], params: KdfParams) -> FormatOptions
-        FormatOptions {
+    pub fn new(passphrase: [u8], params: KdfParams) -> FdeFormatOptions
+        FdeFormatOptions {
             passphrase: passphrase,
             params: params,
             overwrite: Overwrite.Refuse,
@@ -54,15 +58,15 @@ impl FormatOptions
         }
 
     # The same options, replacing an existing header instead of refusing it.
-    pub fn with_overwrite(self: @FormatOptions, overwrite: Overwrite) -> FormatOptions
-        var out: FormatOptions = *self
+    pub fn with_overwrite(self: @FdeFormatOptions, overwrite: Overwrite) -> FdeFormatOptions
+        var out: FdeFormatOptions = *self
         out.overwrite = overwrite
         out
 
     # The same options, also wrapping the master key under a recovery code
     # the report returns.
-    pub fn with_recovery(self: @FormatOptions) -> FormatOptions
-        var out: FormatOptions = *self
+    pub fn with_recovery(self: @FdeFormatOptions) -> FdeFormatOptions
+        var out: FdeFormatOptions = *self
         out.recovery = true
         out
 
@@ -113,7 +117,7 @@ impl FormatReport
         self.payload_first_sector
 
 # Why a format did not happen. No variant carries key material.
-pub enum FormatError
+pub enum FdeFormatError
     # A valid header is present and Overwrite.Refuse was chosen.
     AlreadyFormatted
     # A header copy is present but does not parse, so its keyslots cannot be
@@ -136,9 +140,9 @@ pub enum FormatError
     # Argon2id refused the credential or cost.
     Argon2(Argon2Error)
 
-impl FormatError
+impl FdeFormatError
     # A message for the user, naming the refusal and what to do about it.
-    pub fn describe(self: @FormatError) -> String
+    pub fn describe(self: @FdeFormatError) -> String
         var out: String = string_new()
         match *self
             AlreadyFormatted =>
@@ -171,10 +175,11 @@ enum Existing
 
 # One copy read through the seam; a device error makes the copy unreadable,
 # which is enough to refuse.
-fn read_header_copy<T: HeaderIo>(io: @&T, copy: HeaderCopy, out: [u8]) -> Result<i64, FormatError>
+fn read_header_copy<T: HeaderIo>(io: @&T, copy: HeaderCopy,
+                                 out: [u8]) -> Result<i64, FdeFormatError>
     match io.read_header(copy, out)
         Ok(n) => Ok(n)
-        Err(_) => Err(FormatError.UnreadableHeader)
+        Err(_) => Err(FdeFormatError.UnreadableHeader)
 
 # A region with no bytes, or bytes that do not start with the magic, has
 # never held a header. Anything else that fails to parse might hold keyslots
@@ -207,7 +212,7 @@ fn combine(primary: Existing, backup: Existing) -> Existing
 # formatted. Nothing is written here, so a refusal leaves the device alone.
 fn check_existing<T: HeaderIo>(io: @&T, device_sectors: u64,
                                sector_bytes: u32,
-                               overwrite: Overwrite) -> Result<(), FormatError>
+                               overwrite: Overwrite) -> Result<(), FdeFormatError>
     var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     let primary_len: i64 = read_header_copy(io, HeaderCopy.Primary, @primary)?
@@ -215,68 +220,95 @@ fn check_existing<T: HeaderIo>(io: @&T, device_sectors: u64,
     let primary_state: Existing = classify(@primary, primary_len, device_sectors, sector_bytes)
     let backup_state: Existing = classify(@backup, backup_len, device_sectors, sector_bytes)
     match combine(primary_state, backup_state)
-        Existing.Unreadable => Err(FormatError.UnreadableHeader)
+        Existing.Unreadable => Err(FdeFormatError.UnreadableHeader)
         Existing.Readable =>
             match overwrite
-                Overwrite.Refuse => Err(FormatError.AlreadyFormatted)
+                Overwrite.Refuse => Err(FdeFormatError.AlreadyFormatted)
                 Overwrite.Force => Ok(())
         Existing.Absent => Ok(())
 
 # A header-codec result as a format result, so `?` passes a refusal on.
-fn header_step<T>(result: Result<T, HeaderError>) -> Result<T, FormatError>
+fn header_step<T>(result: Result<T, HeaderError>) -> Result<T, FdeFormatError>
     match result
         Ok(value) => Ok(value)
-        Err(e) => Err(FormatError.Header(e))
+        Err(e) => Err(FdeFormatError.Header(e))
 
-fn fill_random(out: [u8]) -> Result<(), FormatError>
+fn fill_random(out: [u8]) -> Result<(), FdeFormatError>
     if random_bytes(out.as_ptr(), out.len as u64) != 0
-        return Err(FormatError.Random)
+        return Err(FdeFormatError.Random)
     Ok(())
 
-# Seal `master` into a new slot at `index` under the KEK `credential`
-# derives with a fresh salt and nonce. The KEK is wiped on every path.
-fn seal_slot(header: @Header, index: i64, credential: [u8], master: @MasterKey,
-             params: KdfParams) -> Result<Keyslot, FormatError>
+# Ok for a passphrase the unlock prompt takes.
+fn check_passphrase(passphrase: [u8]) -> Result<(), FdeFormatError>
+    if passphrase.len == 0
+        return Err(FdeFormatError.EmptyPassphrase)
+    if passphrase.len > MAX_PASSPHRASE_BYTES
+        return Err(FdeFormatError.PassphraseTooLong(passphrase.len))
+    Ok(())
+
+# `header` with `master` sealed into a new last slot under the KEK
+# `credential` derives with a fresh salt and nonce. The KEK is wiped on every
+# path.
+fn with_credential(header: @Header, credential: [u8], master: @MasterKey,
+                   params: KdfParams) -> Result<Header, FdeFormatError>
     var rng: SystemCsprng = SystemCsprng {}
     let slot: Keyslot = match fresh_keyslot(@&rng, params)
         Ok(s) => s
-        Err(_) => return Err(FormatError.Random)
+        Err(_) => return Err(FdeFormatError.Random)
     let kek: [32]u8 = match credential_kek(credential, @slot)
         Ok(k) => k
         Err(e) =>
             match e
-                KeyslotError.Header(h) => return Err(FormatError.Header(h))
-                KeyslotError.Derivation(a) => return Err(FormatError.Argon2(a))
+                KeyslotError.Header(h) => return Err(FdeFormatError.Header(h))
+                KeyslotError.Derivation(a) => return Err(FdeFormatError.Argon2(a))
     let kek_view: [u8] = @kek
     defer kek_view.secure_zero()
-    header_step(keyslot_seal(kek, master, index, header, @slot))
+    let sealed: Keyslot = header_step(keyslot_seal(kek, master, header.keyslot_count(), header,
+                                                   @slot))?
+    header_step(header.add_slot(sealed))
 
 # A fresh recovery code from the CSPRNG.
-fn draw_recovery_code() -> Result<RecoveryCode, FormatError>
+fn draw_recovery_code() -> Result<RecoveryCode, FdeFormatError>
     var rng: SystemCsprng = SystemCsprng {}
     match generate_recovery_code(@&rng)
         Ok(code) => Ok(code)
-        Err(_) => Err(FormatError.Random)
+        Err(_) => Err(FdeFormatError.Random)
+
+# A pool's keyslots and the recovery code that opens the second of them.
+pub struct PoolKeyslots
+    header: Header
+    recovery_code: RecoveryCode     # to show once; wiped when dropped
+
+# Keyslots for the pool `pool_id` whose machine key is `master`: slot 0 opens
+# to `passphrase`, slot 1 to a fresh recovery code, each at cost `params`.
+# Err(EmptyPassphrase) and Err(PassphraseTooLong) for a passphrase the unlock
+# prompt would refuse.
+pub fn pool_keyslots(pool_id: [16]u8, master: @MasterKey, passphrase: [u8],
+                     params: KdfParams) -> Result<PoolKeyslots, FdeFormatError>
+    check_passphrase(passphrase)?
+    let blank: Header = Header.for_pool(pool_id, master)
+    let first: Header = with_credential(@blank, passphrase, master, params)?
+    let code: RecoveryCode = draw_recovery_code()?
+    let both: Header = with_credential(@first, code.secret(), master, params)?
+    Ok(PoolKeyslots { header: both, recovery_code: code })
 
 # Format the device behind `io`. Reads both copies, refuses per
-# FormatOptions.overwrite, draws a UUID and master key, seals the passphrase
+# FdeFormatOptions.overwrite, draws a UUID and master key, seals the passphrase
 # slot and any recovery slot, and writes both copies spare first. Ok is what
 # was written; every Err leaves the device untouched as far as a refusal is
 # concerned, and a device error is reported as a header error.
 pub fn format_volume<T: HeaderIo>(io: @&T,
-                                  options: @FormatOptions) -> Result<FormatReport, FormatError>
-    if options.passphrase.len == 0
-        return Err(FormatError.EmptyPassphrase)
-    if options.passphrase.len > MAX_PASSPHRASE_BYTES
-        return Err(FormatError.PassphraseTooLong(options.passphrase.len))
+                                  options: @FdeFormatOptions
+                                  ) -> Result<FormatReport, FdeFormatError>
+    check_passphrase(options.passphrase)?
 
     let device_sectors: u64 = io.device_sectors()
     let sector_bytes: u32 = io.sector_bytes()
     if sector_bytes == 0 or HEADER_REGION_BYTES % sector_bytes as i64 != 0
-        return Err(FormatError.Header(HeaderError.BadSectorSize(sector_bytes)))
+        return Err(FdeFormatError.Header(HeaderError.BadSectorSize(sector_bytes)))
     let header_sectors: u64 = HEADER_REGION_BYTES as u64 / sector_bytes as u64
     if device_sectors <= 2 * header_sectors
-        return Err(FormatError.DeviceTooSmall(device_sectors))
+        return Err(FdeFormatError.DeviceTooSmall(device_sectors))
     let payload_sectors: u64 = device_sectors - 2 * header_sectors
 
     check_existing(io, device_sectors, sector_bytes, options.overwrite)?
@@ -294,15 +326,12 @@ pub fn format_volume<T: HeaderIo>(io: @&T,
     let blank: Header = header_step(Header.format(volume_uuid, sector_bytes, payload_sectors,
                                                   CipherId.ChaCha20, KdfId.Argon2id,
                                                   @master))?
-    let passphrase_slot: Keyslot = seal_slot(@blank, 0, options.passphrase,
-                                             @master, options.params)?
-    var header: Header = header_step(blank.add_slot(passphrase_slot))?
+    var header: Header = with_credential(@blank, options.passphrase, @master, options.params)?
 
     var recovery_code: Option<RecoveryCode> = None
     if options.recovery
         let code: RecoveryCode = draw_recovery_code()?
-        let recovery_slot: Keyslot = seal_slot(@header, 1, code.secret(), @master, options.params)?
-        header = header_step(header.add_slot(recovery_slot))?
+        header = with_credential(@header, code.secret(), @master, options.params)?
         recovery_code = Some(code)
 
     let written: Header = header_step(headers_write(io, @header))?
@@ -319,7 +348,7 @@ pub fn format_volume<T: HeaderIo>(io: @&T,
     })
 
 # How long one Argon2id derivation at this cost takes.
-fn calibration_millis(memory_kib: u32, passes: u32, lanes: u32) -> Result<i64, FormatError>
+fn calibration_millis(memory_kib: u32, passes: u32, lanes: u32) -> Result<i64, FdeFormatError>
     var params: Argon2Params = Argon2Params.new()
     params = params.with_memory_kib(memory_kib)
     params = params.with_passes(passes)
@@ -330,20 +359,20 @@ fn calibration_millis(memory_kib: u32, passes: u32, lanes: u32) -> Result<i64, F
     let start: Instant = Instant.now()
     match inputs.derive_key(@params)
         Ok(_) => Ok(start.elapsed().as_millis())
-        Err(e) => Err(FormatError.Argon2(e))
+        Err(e) => Err(FdeFormatError.Argon2(e))
 
 # The smallest pass count at this memory and lane count whose derivation
 # takes at least `target_millis`, capped at MAX_KDF_PASSES. Doubling keeps
 # the number of timed runs logarithmic. A target of zero asks for one pass.
 # Never exceeds what a keyslot may store, so the result is always usable.
 pub fn calibrate_passes(memory_kib: u32, lanes: u32,
-                        target_millis: i64) -> Result<KdfParams, FormatError>
+                        target_millis: i64) -> Result<KdfParams, FdeFormatError>
     if memory_kib == 0 or lanes == 0 or target_millis < 0
-        return Err(FormatError.BadCalibrationTarget)
+        return Err(FdeFormatError.BadCalibrationTarget)
     if lanes > MAX_KDF_LANES or memory_kib < 8 * lanes
-        return Err(FormatError.BadCalibrationTarget)
+        return Err(FdeFormatError.BadCalibrationTarget)
     if memory_kib > MAX_KDF_MEMORY_KIB
-        return Err(FormatError.BadCalibrationTarget)
+        return Err(FdeFormatError.BadCalibrationTarget)
 
     var passes: u32 = 1
     while passes < MAX_KDF_PASSES and calibration_millis(memory_kib, passes, lanes)? < target_millis
@@ -352,4 +381,4 @@ pub fn calibrate_passes(memory_kib: u32, lanes: u32,
             passes = MAX_KDF_PASSES
     match KdfParams.new(memory_kib, passes, lanes)
         Ok(params) => Ok(params)
-        Err(_) => Err(FormatError.BadCalibrationTarget)
+        Err(_) => Err(FdeFormatError.BadCalibrationTarget)

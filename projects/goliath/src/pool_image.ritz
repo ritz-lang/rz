@@ -13,7 +13,7 @@ import ritzlib.random { random_fill }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new, string_with_cap }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 import goliath.image_device { ImageDevice, Access }
 import goliath.pool { PoolError, FormatOptions, pool_format, pool_format_sealed }
 import goliath.pool_finding { Finding }
@@ -26,6 +26,11 @@ import goliath.pool_mount {
 import goliath.pool_space { PoolSpace }
 import goliath.dataset_key { DatasetKey, DatasetKeyError }
 import goliath.pool_key { MachineKey, MACHINE_KEY_LEN }
+import goliath.pool_keyslots { PoolKeyslotError, pool_keyslots_write, pool_unlock }
+import cryptosec.fde_format { FdeFormatError, PoolKeyslots, pool_keyslots }
+import cryptosec.fde_header { KdfParams, MasterKey }
+import cryptosec.fde_recovery { RecoveryCode }
+import cryptosec.fde_unlock { MAX_PASSPHRASE_BYTES, Passphrase }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.tree { NodeStore }
 import goliath.g1_disk { G1Disk, g1_device }
@@ -61,7 +66,10 @@ pub enum ImageError
     Damaged(u64)                # the file asked for is lost from this byte on its devices
     NotReadOnly                 # the pool mounts read-write: there is nothing to roll back
     KeyFile(i64)                # the key file's length, read up to a byte past a key's
-    Random(Errno)               # the host gave no randomness for a salt
+    PassphraseFile              # the passphrase file is not one line the unlock prompt takes
+    Keyslots(PoolKeyslotError)  # the pool's keyslots did not open, or were not written
+    Seal(FdeFormatError)        # the keyslots could not be made
+    Random(Errno)               # the host gave no randomness for a salt or a key
     Salvage(SalvageError)       # a salvage stopped
     Scrub(ScrubError)           # the scrub stopped, or its repairs did not commit
 
@@ -94,8 +102,13 @@ impl ImageError
                     format_into(@&out, "the key file holds more than {MACHINE_KEY_LEN} bytes")
                 else
                     format_into(@&out, "the key file holds {n} bytes, not {MACHINE_KEY_LEN}")
+            ImageError.PassphraseFile =>
+                format_into(@&out, "the passphrase file is not one line of 1 to ")
+                format_into(@&out, "{MAX_PASSPHRASE_BYTES} printable bytes")
+            ImageError.Keyslots(why) => format_into(@&out, "{why.message().as_view()}")
+            ImageError.Seal(why) => format_into(@&out, "{why.describe().as_view()}")
             ImageError.Random(why) =>
-                format_into(@&out, "no randomness for a key salt (errno {why.code()})")
+                format_into(@&out, "no randomness for a key or its salt (errno {why.code()})")
             ImageError.Salvage(why) => format_into(@&out, "{why.message().as_view()}")
             ImageError.Scrub(stopped) =>
                 match stopped
@@ -157,6 +170,51 @@ pub fn dataset_key_load(path: StrView) -> Result<DatasetKey, ImageError>
             match why
                 DatasetKeyError.Length(n) => Err(ImageError.KeyFile(n))
 
+# The bytes the unlock prompt never types: a control byte is dropped, and
+# DELETE rubs one out. A passphrase that held one could not be entered.
+const FIRST_PRINTABLE: u8 = 0x20
+const DELETE: u8 = 0x7F
+
+# The one line in the file at `path`, without the newline that ends it.
+pub fn passphrase_load(path: StrView) -> Result<Passphrase, ImageError>
+    var fd: Fd = match fd_open(path, O_RDONLY + O_CLOEXEC, 0)
+        Ok(f) => f
+        Err(why) => return Err(ImageError.File(why))
+    defer fd.close()
+    # A full buffer is a longer file: the longest line and its newline leave
+    # a byte over.
+    var buf: [MAX_PASSPHRASE_BYTES + 2]u8 = [0; MAX_PASSPHRASE_BYTES + 2]
+    let bytes: [u8] = @buf
+    defer bytes.secure_zero()
+    let n: i64 = match fd.read_full(bytes)
+        Ok(read) => read
+        Err(why) => return Err(ImageError.File(why))
+    if n == bytes.len
+        return Err(ImageError.PassphraseFile)
+    let text: StrView = strview_from_bytes(bytes[0..n])
+    let line: StrView = text.take(text.find_byte('\n'))
+    if line.len == 0 or text.len > line.len + 1
+        return Err(ImageError.PassphraseFile)
+    var out: Passphrase = Passphrase.new()
+    for b in line
+        if b < FIRST_PRINTABLE or b == DELETE
+            return Err(ImageError.PassphraseFile)
+        match out.push(b)
+            Ok(_) => pass
+            Err(_) => return Err(ImageError.PassphraseFile)
+    Ok(out)
+
+# The machine key that `line`, the passphrase or the recovery code of the
+# pool on the images at `paths`, opens.
+pub fn image_unlock(paths: [StrView], line: @Passphrase) -> Result<MachineKey, ImageError>
+    let devs: Vec<ImageDevice> = open_all(paths)?
+    let typed: [u8] = match line.finish()
+        Ok(view) => view
+        Err(_) => return Err(ImageError.PassphraseFile)
+    match pool_unlock<ImageDevice>(span_from_vec<ImageDevice>(@devs), typed)
+        Ok(key) => Ok(key)
+        Err(why) => Err(ImageError.Keyslots(why))
+
 # A salt for a new key table entry, from the host's random source.
 fn fresh_salt() -> Result<[16]u8, ImageError>
     var salt: [16]u8 = [0; 16]
@@ -181,6 +239,40 @@ pub fn image_format(
     match key
         Some(k) => pool_step(pool_format_sealed<ImageDevice>(set, opts, k, fresh_salt()?))
         None => pool_step(pool_format<ImageDevice>(set, opts))
+
+# A new pool, as image_format makes it, sealed under a random machine key
+# that `line` and the recovery code returned open. The key itself is kept
+# nowhere else.
+pub fn image_format_locked(
+    paths: [StrView],
+    bytes: i64,
+    opts: @FormatOptions,
+    line: @Passphrase,
+    cost: KdfParams,
+) -> Result<RecoveryCode, ImageError>
+    let typed: [u8] = match line.finish()
+        Ok(view) => view
+        Err(_) => return Err(ImageError.PassphraseFile)
+    var secret: [32]u8 = [0; 32]
+    let view: [u8] = @secret
+    defer view.secure_zero()
+    match random_fill(view)
+        Ok(_) => pass
+        Err(why) => return Err(ImageError.Random(why))
+    let master: MasterKey = MasterKey.from_bytes(secret)
+    let slots: PoolKeyslots = match pool_keyslots(opts.pool_id, @master, typed, cost)
+        Ok(made) => made
+        Err(why) => return Err(ImageError.Seal(why))
+    let key: MachineKey = MachineKey.new(secret)
+    image_format(paths, bytes, opts, Some(@key))?
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadWrite)
+            Ok(dev) => devs.push(dev)
+            Err(why) => return Err(ImageError.File(why))
+    match pool_keyslots_write<ImageDevice>(span_from_vec<ImageDevice>(@devs), @slots.header)
+        Ok(_) => Ok(slots.recovery_code)
+        Err(why) => Err(ImageError.Keyslots(why))
 
 # Every fault on the pool whose devices are the images at `paths`.
 pub fn image_check(paths: [StrView], key: Option<@MachineKey>) -> Result<Vec<Finding>, ImageError>
