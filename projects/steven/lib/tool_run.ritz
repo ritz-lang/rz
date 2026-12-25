@@ -12,6 +12,10 @@
 # program that never exits cannot hold the turn: at the deadline it is
 # killed and the result is an error carrying the output read so far
 # (lib.process runs the child).
+#
+# With `gpu` a foreground command may ask the Prism session for the GPU:
+# steven carries its request to the terminal steven runs in
+# (lib.gpu_relay). A background shell has no relay.
 
 import ritzlib.command { Child }
 import ritzlib.gvec { Vec, vec_new }
@@ -23,6 +27,9 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import prism.term.control { make_token }
+
+import lib.gpu_relay { OwnTerminal, Relayed, relay_to_end, start_relayed }
 import lib.sandbox { Sandbox }
 import lib.process { Finished, SHELL, Started, Streams, run_watched, start }
 import lib.progress { Progress }
@@ -33,6 +40,9 @@ pub const MAX_TIMEOUT_MS: i64 = 600000
 
 # The most output one run returns; the end is kept, where errors are.
 pub const OUTPUT_CAP: i64 = 30000
+
+# The input field that lets a command ask the Prism session for the GPU.
+const GPU_FIELD: StrView = "gpu"
 
 
 # Run `command` with the shell, in the workspace root. A foreground run
@@ -49,6 +59,8 @@ pub fn run_bash(
 fn background(root: StrView, input: @Json, shells: @&Shells, sandbox: @Sandbox) -> ToolOutcome
     if root.is_empty()
         return ToolError.NoWorkspace.outcome("")
+    if field_flag(input, GPU_FIELD)
+        return ToolError.NoRelay("a background command has no relay").outcome("")
     let line: StrView = match need(input, "command")
         Ok(l) => l
         Err(e) => return e.outcome("")
@@ -69,7 +81,10 @@ fn bash(
         Some(w) => w
         None => return Err(ToolError.NoSandbox)
     let argv: Vec<StrView> = views_of(@words)
-    capture(root, argv[0], span_from_vec<StrView>(@argv), timeout_of(input), progress)
+    let args: Span<StrView> = span_from_vec<StrView>(@argv)
+    if field_flag(input, GPU_FIELD)
+        return capture_asking(root, argv[0], args, timeout_of(input), progress)
+    capture(root, argv[0], args, timeout_of(input), progress)
 
 # Views of `words`, for an argument list.
 fn views_of(words: @Vec<String>) -> Vec<StrView>
@@ -131,11 +146,28 @@ fn cap_output(text: String) -> String
 fn capture(
     dir: StrView, program: StrView, args: Span<StrView>, limit_ms: i64, progress: @&Progress
 ) -> Result<Ran, ToolError>
-    let done: Finished = run_watched(dir, program, args, "", limit_ms, progress)?
+    Ok(ran_from(run_watched(dir, program, args, "", limit_ms, progress)?, limit_ms))
+
+# capture, for a command that may ask the Prism session for the GPU. It
+# does not run when steven has no Prism terminal to carry the request to.
+fn capture_asking(
+    dir: StrView, program: StrView, args: Span<StrView>, limit_ms: i64, progress: @&Progress
+) -> Result<Ran, ToolError>
+    var terminal: OwnTerminal = match OwnTerminal.find()
+        Some(found) => found
+        None => return Err(ToolError.NoRelay("steven is not running in a Prism terminal"))
+    let token: String = match make_token()
+        Ok(made) => made
+        Err(e) => return Err(ToolError.Spawn(e))
+    let begun: Relayed = start_relayed(dir, program, args, token.as_view())?
+    Ok(ran_from(relay_to_end(begun, limit_ms, progress, @&terminal)?, limit_ms))
+
+# What a run that had `limit_ms` wrote, and how it ended.
+fn ran_from(done: Finished, limit_ms: i64) -> Ran
     let end: RunEnd = match done.code
         Some(code) => RunEnd.Exited(code)
         None => RunEnd.TimedOut(limit_ms)
-    Ok(Ran { text: join_output(done.out, done.err), end: end })
+    Ran { text: join_output(done.out, done.err), end: end }
 
 fn join_output(out_text: String, err_text: String) -> String
     if err_text.as_view().is_empty()

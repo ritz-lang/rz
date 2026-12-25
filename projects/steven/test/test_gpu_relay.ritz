@@ -1,0 +1,207 @@
+# Bash's gpu: a command's request put to an asker, the answer on the
+# command's stdin, and what is left when no answer is had.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import prism.api.gpu_access { GpuRequestError }
+
+import lib.gpu_relay { Asker, OwnTerminal, Relay, Relayed, carry_request, expect_closed_pipes }
+import lib.gpu_relay { relay_to_end, start_relayed }
+import lib.process { Finished, SHELL }
+import lib.progress { Progress, progress_off }
+
+import test.support.workspace { put, scratch }
+
+const TOKEN: StrView = "5ec7e7"
+const REQUEST: StrView = "\e]5466;5ec7e7;gpu 42\x07"
+# What the terminal types for a grant.
+const GRANT: StrView = "\e]5466;gpu;granted 77\x07"
+# A command that tells the relay's environment, asks, and copies the answer
+# it is written: the last cat copies its stdin as it comes.
+const ASKING: StrView = "echo $PRISM_CONTROL_TOKEN $PRISM_CONTROL_RELAY; cat request; cat"
+
+# An asker that answers as the test says, and keeps who it was asked for.
+struct FixedAsker
+    answer: Option<StrView>
+    asked: Vec<i32>
+
+impl Asker for FixedAsker
+    fn ask(self: @&FixedAsker, pid: i32) -> Result<String, GpuRequestError>
+        self.asked.push(pid)
+        match self.answer
+            Some(text) => Ok(string_from(text))
+            None => Err(GpuRequestError.NoAnswer(Errno.TimedOut))
+
+fn granting() -> FixedAsker
+    FixedAsker { answer: Some(GRANT), asked: vec_new<i32>() }
+
+fn silent() -> FixedAsker
+    FixedAsker { answer: None, asked: vec_new<i32>() }
+
+# Everything written to the pipe `p`, whose write end is closed. Its read
+# end is closed here.
+fn fed_through(p: @&Pipe) -> String
+    var text: String = string_new()
+    let _: Result<i64, Errno> = p.read.read_to_end(@&text)
+    p.read.close_quiet()
+    text
+
+# `script` run by the shell in `dir` under a relay that knows it by TOKEN.
+[[test_helper]]
+fn relayed(dir: StrView, script: StrView, limit_ms: i64, asker: @&FixedAsker) -> Finished
+    let argv: [3]StrView = [SHELL, "-c", script]
+    var quiet: Progress = progress_off()
+    let begun: Relayed = match start_relayed(dir, SHELL, @argv, TOKEN)
+        Ok(run) => run
+        Err(_) =>
+            assert false, "the shell starts"
+            return Finished { out: string_new(), err: string_new(), code: None }
+    match relay_to_end(begun, limit_ms, @&quiet, asker)
+        Ok(done) => done
+        Err(_) =>
+            assert false, "the shell is collected"
+            Finished { out: string_new(), err: string_new(), code: None }
+
+[[test]]
+fn test_steven_under_a_test_has_no_terminal_to_ask() -> i32
+    assert OwnTerminal.find().is_none(), "a test's output is captured: it is no terminal"
+    0
+
+[[test]]
+fn test_a_request_is_asked_and_its_answer_reaches_the_commands_input() -> i32
+    var p: Pipe = pipe().unwrap()
+    var relay: Relay = Relay.new(p.write, TOKEN)
+    var asker: FixedAsker = granting()
+    var out: String = string_from("before\e]5466;5ec7e7;gpu 42\x07after")
+    var notes: String = string_new()
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    relay.input.close_quiet()
+    let fed: String = fed_through(@&p)
+    assert asker.asked.len() == 1, "one request, asked once"
+    assert asker.asked[0] == 42, "for the pid it names"
+    assert fed.eq(GRANT), "the answer is on the command's stdin"
+    assert out.eq("beforeafter"), "the request is not the command's output"
+    assert notes.is_empty(), "and there is nothing to say"
+    0
+
+# One ask a call: whoever runs the command looks at its deadline between
+# asks, so a flood of requests cannot hold a turn past it.
+[[test]]
+fn test_each_call_asks_for_one_request_in_the_order_printed() -> i32
+    var p: Pipe = pipe().unwrap()
+    var relay: Relay = Relay.new(p.write, TOKEN)
+    var asker: FixedAsker = granting()
+    var out: String = string_from("\e]5466;5ec7e7;gpu 1\x07-\e]5466;5ec7e7;gpu 2\x07")
+    var notes: String = string_new()
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    assert asker.asked.len() == 1, "the first call asks once"
+    assert asker.asked[0] == 1, "for the request printed first"
+    assert out.eq("-\e]5466;5ec7e7;gpu 2\x07"), "and the second request waits its turn"
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    relay.input.close_quiet()
+    let fed: String = fed_through(@&p)
+    assert asker.asked.len() == 2, "the second call asks for the other, and a third finds none"
+    assert asker.asked[1] == 2, "in the order they were printed"
+    assert fed.len() == 2 * GRANT.len(), "both were answered"
+    assert out.eq("-"), "and both taken out"
+    0
+
+[[test]]
+fn test_output_with_no_request_asks_nobody() -> i32
+    var p: Pipe = pipe().unwrap()
+    var relay: Relay = Relay.new(p.write, TOKEN)
+    var asker: FixedAsker = granting()
+    var out: String = string_from("plain\n\e]5466;0ther;gpu 9\x07")
+    var notes: String = string_new()
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    relay.input.close_quiet()
+    let fed: String = fed_through(@&p)
+    assert asker.asked.len() == 0, "another token's request is not the command's"
+    assert fed.is_empty(), "nothing is written"
+    assert out.eq("plain\n\e]5466;0ther;gpu 9\x07"), "and the output is as printed"
+    0
+
+[[test]]
+fn test_a_request_nobody_answers_leaves_a_note_and_writes_nothing() -> i32
+    var p: Pipe = pipe().unwrap()
+    var relay: Relay = Relay.new(p.write, TOKEN)
+    var asker: FixedAsker = silent()
+    var out: String = string_from("drawing\e]5466;5ec7e7;gpu 42\x07")
+    var notes: String = string_new()
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    relay.input.close_quiet()
+    let fed: String = fed_through(@&p)
+    assert asker.asked.len() == 1, "it was asked"
+    assert fed.is_empty(), "the command is left to give up waiting"
+    assert out.eq("drawing"), "the request is still taken out"
+    assert notes.eq("steven: no GPU answer for pid 42: the session did not answer\n"), "why is noted"
+    0
+
+[[test]]
+fn test_an_answer_the_command_no_longer_reads_leaves_a_note() -> i32
+    assert expect_closed_pipes().is_ok(), "a write to a closed pipe is an error, not a signal"
+    var p: Pipe = pipe().unwrap()
+    p.read.close_quiet()
+    var relay: Relay = Relay.new(p.write, TOKEN)
+    var asker: FixedAsker = granting()
+    var out: String = string_from(REQUEST)
+    var notes: String = string_new()
+    carry_request(@&relay, @&out, @&notes, @&asker)
+    relay.input.close_quiet()
+    assert out.is_empty(), "the request is taken out"
+    let lost: StrView = "steven: the GPU answer for pid 42 did not reach the command: "
+    assert notes.as_view().starts_with(lost), "the lost answer is noted, with the write's error"
+    assert notes.len() > lost.len() + 1, "which is named"
+    0
+
+[[test]]
+fn test_a_relayed_command_gets_its_answer_and_the_relays_environment() -> i32
+    let dir: String = scratch("relay")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "request", REQUEST)
+    var asker: FixedAsker = granting()
+    let done: Finished = relayed(dir.as_view(), ASKING, 2000, @&asker)
+    assert done.code.is_none(), "its input stays open under a relay: cat runs to the deadline"
+    assert asker.asked.len() == 1, "its request was asked"
+    assert asker.asked[0] == 42, "for the pid it names"
+    var expected: String = string_from("5ec7e7 1\n")
+    expected.push_str(GRANT)
+    assert done.out.eq(expected.as_view()), "it was told the relay's token, and read the answer"
+    assert done.err.is_empty(), "with nothing to note"
+    0
+
+[[test]]
+fn test_a_relayed_command_that_asks_nothing_runs_as_any_other() -> i32
+    var asker: FixedAsker = granting()
+    let done: Finished = relayed(".", "echo plain", 20000, @&asker)
+    assert done.code.unwrap_or(-1) == 0, "it exits as it would"
+    assert done.out.eq("plain\n"), "with its output"
+    assert asker.asked.len() == 0, "and nobody is asked"
+    0
+
+[[test]]
+fn test_a_request_printed_as_the_command_ends_is_not_its_output() -> i32
+    let dir: String = scratch("relayend")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "request", REQUEST)
+    var asker: FixedAsker = silent()
+    let done: Finished = relayed(dir.as_view(), "cat request", 20000, @&asker)
+    assert done.code.unwrap_or(-1) == 0, "the command ran to its end"
+    assert done.out.is_empty(), "asked or not, the request is taken out"
+    0
+
+[[test]]
+fn test_a_relayed_command_is_stopped_at_the_deadline() -> i32
+    var asker: FixedAsker = granting()
+    let done: Finished = relayed(".", "echo started; sleep 30", 300, @&asker)
+    assert done.code.is_none(), "no code: it was killed"
+    assert done.out.eq("started\n"), "what it wrote first is kept"
+    0
