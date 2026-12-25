@@ -1,197 +1,250 @@
-# The syscall ring, the capability decision and the strace report.
+# The event ring, a trace's life and the strace report.
 # docs/TRACING.md, "Syscall trace".
-import ritzlib.harland.trace_event { SyscallEvent }
-import trace_abi.ring { Drain, EventRing, TraceError, TracePermit, TraceReader, TRACE_CAP }
-import trace_abi.pid_ring { PidRing }
+import ritzlib.harland.syscall_table { SYSCALL_ARGS }
+import ritzlib.harland.trace_event { SyscallEvent, TRACE_FORWARDED, TRACE_NO_RETURN }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
 import trace_abi.report { strace_report, syscall_label }
+import trace_abi.ring { Drain, EventRing }
+import trace_abi.trace { Trace, TraceRead }
 
-# A reader that did not spawn the target. The capability is what lets it
-# attach; the pid is someone else's.
-const READER: u64 = 4
 const TARGET: u64 = 7
+const OWNER: u64 = 4
 const OTHER: u64 = 9
+const CAP: i64 = 4
+const HZ: u64 = 1000000000              # a cycle is a nanosecond
 
-fn holder() -> TraceReader
-    TraceReader { pid: READER, permit: TracePermit.Held }
+fn event(nr: u32, result: i64) -> SyscallEvent
+    SyscallEvent {
+        seq: 0, tsc_in: 0, tsc_out: 0, nr: nr, cpu: 0, flags: 0, args: [0; SYSCALL_ARGS],
+        result: result,
+    }
 
-fn denied() -> TraceReader
-    TraceReader { pid: READER, permit: TracePermit.Denied }
-
-fn event(nr: u64, result: i64) -> SyscallEvent
-    SyscallEvent { nr: nr, result: result }
-
-# `slot`'s events for `pid`. Fails the calling test when the holder is refused.
+# The events a read took. Fails the calling test when it took none.
 [[test_helper]]
-fn drained(slot: @&PidRing, pid: u64, out: [SyscallEvent]) -> Drain
-    match slot.read(holder(), pid, out)
-        Ok(d) => d
-        Err(_) =>
-            assert false, "the holder reads"
+fn drained(trace: @&Trace, out: [SyscallEvent]) -> Drain
+    match trace.read(out)
+        Events(d) => d
+        _ =>
+            assert false, "the trace has events"
             Drain { count: 0, dropped: 0 }
 
-# Two different syscalls come back in the order they were recorded.
+fn finds_nothing_yet(trace: @&Trace, out: [SyscallEvent]) -> bool
+    match trace.read(out)
+        Empty => true
+        _ => false
+
+fn is_finished(trace: @&Trace, out: [SyscallEvent]) -> bool
+    match trace.read(out)
+        Finished => true
+        _ => false
+
+# Different syscalls come back in the order they were recorded, numbered.
 [[test]]
-fn test_record_reads_distinct_syscalls_in_order() -> i32
-    var slot = PidRing.new()
-    slot.record(TARGET, event(1, 12))
-    slot.record(TARGET, event(3, -1))
-    var out: [4]SyscallEvent
-    let d = drained(@&slot, TARGET, @out)
-    assert d.count == 2, "both of the target's calls"
-    assert d.dropped == 0, "the ring had room"
-    assert out[0].nr == 1 and out[0].result == 12, "the first call"
-    assert out[1].nr == 3 and out[1].result == -1, "the second call, a failure"
+fn test_ring_reads_events_in_order() -> i32
+    var slots: [CAP]SyscallEvent
+    var ring = EventRing.new(@slots)
+    ring.record(event(1, 12))
+    ring.record(event(3, -1))
+    assert ring.len() == 2, "both stored"
+    var out: [CAP]SyscallEvent
+    let d = ring.read(@out)
+    assert d.count == 2 and d.dropped == 0, "both, none lost"
+    assert out[0].nr == 1 and out[0].result == 12 and out[0].seq == 0, "the first call"
+    assert out[1].nr == 3 and out[1].result == -1 and out[1].seq == 1, "the second, a failure"
+    assert ring.len() == 0, "read once"
     0
 
-# One event past the bound is dropped. The events that remain are the
-# first TRACE_CAP, whole, and the loss is visible once.
+# A full ring keeps the newest events, whole; the older ones are counted
+# once and leave a gap in `seq`.
 [[test]]
-fn test_full_ring_drops_the_newest_and_keeps_whole_events() -> i32
-    var slot = PidRing.new()
-    for i in 0..TRACE_CAP + 1
-        slot.record(TARGET, event(i as u64, i))
-    var out: [TRACE_CAP + 1]SyscallEvent
-    let d = drained(@&slot, TARGET, @out)
-    assert d.count == TRACE_CAP, "the ring's own events"
-    assert d.dropped == 1, "the one that did not fit"
-    for i in 0..TRACE_CAP
-        assert out[i].nr == i as u64, "the early call, whole"
-        assert out[i].result == i, "its result, whole"
-    assert drained(@&slot, TARGET, @out).dropped == 0, "the loss is reported once"
+fn test_full_ring_keeps_the_newest_and_counts_the_rest() -> i32
+    var slots: [CAP]SyscallEvent
+    var ring = EventRing.new(@slots)
+    for i in 0..CAP + 3
+        ring.record(event(i as u32, i * 10))
+    var out: [CAP + 3]SyscallEvent
+    let d = ring.read(@out)
+    assert d.count == CAP, "a ring of events"
+    assert d.dropped == 3, "the three overwritten"
+    for i in 0..CAP
+        assert out[i].nr as i64 == i + 3, "the newest calls, in order"
+        assert out[i].result == (i + 3) * 10, "each with its own result"
+        assert out[i].seq as i64 == i + 3, "numbered past the lost ones"
+    ring.record(event(99, 0))
+    let after = ring.read(@out)
+    assert after.count == 1 and after.dropped == 0, "the loss is reported once"
+    assert out[0].seq as i64 == CAP + 3, "the numbering goes on"
     0
 
-# A read that takes part of the ring leaves the rest, and records after it
-# wrap past the end of the slot array in call order.
+# A read of part of the ring leaves the rest, and events recorded after it
+# wrap past the end of the slots in call order.
 [[test]]
 fn test_ring_wraps_after_a_partial_read() -> i32
-    var ring = EventRing.new()
-    for i in 0..TRACE_CAP
-        ring.record(event(i as u64, 0))
-    var three: [3]SyscallEvent
-    match ring.read(holder(), TARGET, @three)
-        Ok(d) =>
-            assert d.count == 3, "a partial read"
-        Err(_) =>
-            assert false, "the holder reads"
-    assert ring.len() == TRACE_CAP - 3, "the rest stays"
-    for i in 0..3
-        ring.record(event((100 + i) as u64, 0))
-    assert ring.len() == TRACE_CAP, "full again, after wrapping"
-    var all: [TRACE_CAP]SyscallEvent
-    match ring.read(holder(), TARGET, @all)
-        Ok(d) =>
-            assert d.count == TRACE_CAP, "every stored event"
-            assert d.dropped == 0, "the wrapped records fit"
-            assert all[0].nr == 3, "the oldest unread call"
-            assert all[TRACE_CAP - 4].nr == (TRACE_CAP - 1) as u64, "the last before the wrap"
-            assert all[TRACE_CAP - 3].nr == 100, "the first after it"
-            assert all[TRACE_CAP - 1].nr == 102, "the newest"
-        Err(_) =>
-            assert false, "the holder reads"
+    var slots: [CAP]SyscallEvent
+    var ring = EventRing.new(@slots)
+    for i in 0..CAP
+        ring.record(event(i as u32, 0))
+    var two: [2]SyscallEvent
+    assert ring.read(@two).count == 2, "a partial read"
+    ring.record(event(100, 0))
+    ring.record(event(101, 0))
+    var out: [CAP]SyscallEvent
+    let d = ring.read(@out)
+    assert d.count == CAP and d.dropped == 0, "the room the read made was used"
+    assert out[0].nr == 2 and out[1].nr == 3, "the oldest unread"
+    assert out[2].nr == 100 and out[3].nr == 101, "then the newest"
     0
 
-# A slot taken over by a new process starts empty: no event or loss
-# of the old pid reaches the new one, and the old pid reads nothing.
+# A read with no room takes nothing, the loss included.
 [[test]]
-fn test_reused_slot_starts_with_an_empty_ring() -> i32
-    var slot = PidRing.new()
-    for i in 0..TRACE_CAP + 2
-        slot.record(OTHER, event(0x200, i))
-    slot.record(TARGET, event(0x101, 5))
-    var out: [TRACE_CAP]SyscallEvent
-    let d = drained(@&slot, TARGET, @out)
-    assert d.count == 1, "one event, the new process's"
-    assert d.dropped == 0, "the old ring's loss is gone too"
-    assert out[0].nr == 0x101 and out[0].result == 5, "its call"
-    assert drained(@&slot, OTHER, @out).count == 0, "the old pid reads nothing"
+fn test_empty_read_keeps_the_loss() -> i32
+    var slots: [1]SyscallEvent
+    var ring = EventRing.new(@slots)
+    ring.record(event(1, 0))
+    ring.record(event(2, 0))
+    var out: [1]SyscallEvent
+    let all: [SyscallEvent] = @out
+    assert ring.read(all[0..0]).dropped == 0, "nothing reported"
+    let d = ring.read(all)
+    assert d.count == 1 and d.dropped == 1 and out[0].nr == 2, "the event and the loss"
     0
 
-# A slot that is not the pid's, or no pid at all, yields an empty drain and
-# leaves the slot's own ring; pid 0 records nothing.
+# A trace records its target's calls and no other pid's.
 [[test]]
-fn test_other_pids_and_pid_zero_touch_nothing() -> i32
-    var slot = PidRing.new()
-    slot.record(0, event(1, 1))
-    assert slot.ring.len() == 0, "pid 0 is not a process"
-    slot.record(TARGET, event(2, 2))
-    var out: [2]SyscallEvent
-    assert drained(@&slot, OTHER, @out).count == 0, "not OTHER's slot"
-    assert slot.ring.len() == 1, "the target's event stays"
-    match slot.read(holder(), 0, @out)
-        Ok(_) =>
-            assert false, "pid 0 is not readable"
-        Err(e) =>
-            assert e == TraceError.Denied, "Denied"
+fn test_trace_records_only_its_target() -> i32
+    var slots: [CAP]SyscallEvent
+    var trace = Trace.new(TARGET, OWNER, @slots)
+    assert trace.is_owned_by(OWNER) and not trace.is_owned_by(OTHER), "the tracer's"
+    trace.record(OTHER, event(1, 0))
+    trace.record(TARGET, event(2, 0))
+    var out: [CAP]SyscallEvent
+    assert drained(@&trace, @out).count == 1 and out[0].nr == 2, "the target's call alone"
     0
 
-# Without the capability the read fails, the caller's buffer is unchanged,
-# and a later holder still sees the events and the loss.
+# An owner that found nothing is woken by the next event, once, and one that
+# never waited is not.
 [[test]]
-fn test_read_without_the_capability_writes_nothing() -> i32
-    var slot = PidRing.new()
-    for i in 0..TRACE_CAP + 1
-        slot.record(TARGET, event(5, i))
-    var out: [TRACE_CAP]SyscallEvent
-    out[0] = event(99, 99)
-    match slot.read(denied(), TARGET, @out)
-        Ok(_) =>
-            assert false, "a denied read is not a drain"
-        Err(e) =>
-            assert e == TraceError.Denied, "Denied"
-            assert out[0].nr == 99 and out[0].result == 99, "no event written"
-    match slot.read(denied(), OTHER, @out)
-        Ok(_) =>
-            assert false, "an unknown pid still needs the capability"
-        Err(e) =>
-            assert e == TraceError.Denied, "Denied"
-    let d = drained(@&slot, TARGET, @out)
-    assert d.count == TRACE_CAP, "the events are still there"
-    assert d.dropped == 1, "and the loss"
-    assert out[0].nr == 5 and out[0].result == 0, "the same call"
+fn test_trace_wakes_a_waiting_owner_once() -> i32
+    var slots: [CAP]SyscallEvent
+    var trace = Trace.new(TARGET, OWNER, @slots)
+    assert trace.record(TARGET, event(1, 0)).is_none(), "nobody waits"
+    var out: [CAP]SyscallEvent
+    assert drained(@&trace, @out).count == 1, "the event"
+    assert finds_nothing_yet(@&trace, @out), "then nothing"
+    assert trace.record(OTHER, event(9, 0)).is_none(), "another pid's call wakes nobody"
+    assert trace.record(TARGET, event(2, 0)).unwrap_or(0) == OWNER, "the owner is woken"
+    assert trace.record(TARGET, event(3, 0)).is_none(), "once"
     0
 
-# A reader with no pid, or a target of 0, may not read; a holder may read
-# a pid it did not spawn.
+# The target's exit wakes a waiting owner. Its last events are read first,
+# then the end; it records nothing more.
 [[test]]
-fn test_may_read_needs_the_permit_and_real_pids() -> i32
-    assert holder().may_read(TARGET), "the holder, any pid"
-    assert not denied().may_read(TARGET), "no capability"
-    assert not holder().may_read(0), "no target"
-    let nobody = TraceReader { pid: 0, permit: TracePermit.Held }
-    assert not nobody.may_read(TARGET), "no reader"
+fn test_trace_ends_after_its_last_events() -> i32
+    var slots: [CAP]SyscallEvent
+    var trace = Trace.new(TARGET, OWNER, @slots)
+    var out: [CAP]SyscallEvent
+    assert finds_nothing_yet(@&trace, @out), "nothing yet"
+    assert trace.end(OTHER).is_none(), "another process's exit"
+    assert finds_nothing_yet(@&trace, @out), "still running"
+    assert trace.end(TARGET).unwrap_or(0) == OWNER, "the exit wakes the owner"
+    assert is_finished(@&trace, @out), "the end"
+
+    var late = Trace.new(TARGET, OWNER, @slots)
+    late.record(TARGET, event(1, 0))
+    late.end(TARGET)
+    late.record(TARGET, event(2, 0))
+    assert drained(@&late, @out).count == 1 and out[0].nr == 1, "the last event before it"
+    assert is_finished(@&late, @out), "then the end"
+    assert late.is_owned_by(OWNER), "the owner's until it lets go"
     0
 
-# strace -p for a pid this reader did not spawn names that pid's syscall
-# and its result, then the loss. This is the function the tool's main prints.
+# Release gives back the memory attach was given, and the trace is nobody's.
 [[test]]
-fn test_strace_report_names_the_pid_its_calls_and_the_loss() -> i32
-    var events: [2]SyscallEvent
-    events[0] = event(0x101, 4)
-    events[1] = event(0x103, -2)
-    let text = strace_report(TARGET, @events, 1)
-    assert text.as_view().eq("7 Read 4\n7 Open ENOENT\n7 lost 1\n"), "pid, both calls, the loss"
-    let quiet = strace_report(TARGET, @events, 0)
-    assert not quiet.as_view().contains("lost"), "no loss line without drops"
+fn test_release_returns_the_memory() -> i32
+    var slots: [CAP]SyscallEvent
+    var trace = Trace.new(TARGET, OWNER, @slots)
+    let back: [SyscallEvent] = trace.release()
+    let mine: [SyscallEvent] = @slots
+    assert back.ptr == mine.ptr and back.len == CAP, "the same memory"
+    assert trace.is_free() and not trace.is_owned_by(OWNER), "nobody's"
+    assert trace.record(TARGET, event(1, 0)).is_none(), "and records nothing"
+    assert trace.ring.len() == 0, "into memory it gave back"
+    0
+
+[[test_helper]]
+fn check_line(ev: SyscallEvent, want: StrView)
+    let one: [1]SyscallEvent = [ev]
+    let text: String = strace_report(@one, 0, HZ)
+    assert text.as_view().eq(want), "the line"
+
+# A line is when, where, the call, its result and how long it took.
+[[test]]
+fn test_strace_report_says_when_where_and_how_long() -> i32
+    var ev = event(0x101, 4)
+    ev.tsc_in = 12003118400
+    ev.tsc_out = 12003160150
+    ev.cpu = 2
+    ev.args = [3, 0x7FFF0010, 512, 77]
+    check_line(ev, "12.003118 cpu2 Read(3, 0x7fff0010, 512) = 4 41.7us\n")
+    ev.flags = TRACE_FORWARDED
+    ev.nr = 0x103
+    ev.args = [0x4000, 11, 0x241, 0x1B6]
+    ev.result = -2
+    check_line(ev, "12.003118 cpu2>bsp Open(0x4000, 11, 0x241, 0x1b6) = ENOENT 41.7us\n")
+    0
+
+# A call that never returns has no result and no time.
+[[test]]
+fn test_strace_report_marks_a_call_that_does_not_return() -> i32
+    var ev = event(0x201, 0)
+    ev.flags = TRACE_NO_RETURN
+    ev.args = [(-1) as u64, 0, 0, 0]
+    check_line(ev, "0.000000 cpu0 Exit(-1) = ?\n")
     0
 
 # A negative result that is no named errno keeps its number.
 [[test]]
 fn test_strace_report_keeps_a_result_it_cannot_name() -> i32
-    var events: [3]SyscallEvent
-    events[0] = event(0x101, -95)
-    events[1] = event(0x101, -4096)
-    events[2] = event(0x101, -4294967298)
-    let text = strace_report(TARGET, @events, 0)
-    assert text.as_view().eq("7 Read -95\n7 Read -4096\n7 Read -4294967298\n"), "the numbers"
+    check_line(event(0x104, -95), "0.000000 cpu0 Close(0) = -95 0.0us\n")
+    check_line(event(0x104, -4096), "0.000000 cpu0 Close(0) = -4096 0.0us\n")
+    check_line(event(0x104, -4294967298), "0.000000 cpu0 Close(0) = -4294967298 0.0us\n")
     0
 
-# A number with no row is hex, as ritzlib.harland.abi writes them.
+# The loss comes before the events that outlived it, and only when there is
+# one.
 [[test]]
-fn test_syscall_label_is_the_name_or_the_hex_number() -> i32
+fn test_strace_report_puts_the_loss_first() -> i32
+    let two: [2]SyscallEvent = [event(0x104, 0), event(0x104, 1)]
+    let lines: StrView = "0.000000 cpu0 Close(0) = 0 0.0us\n0.000000 cpu0 Close(0) = 1 0.0us\n"
+    let lossy: String = strace_report(@two, 3, HZ)
+    assert lossy.as_view().starts_with("lost 3\n"), "the loss"
+    assert lossy.as_view().ends_with(lines), "then both calls"
+    let whole: String = strace_report(@two, 0, HZ)
+    assert whole.as_view().eq(lines), "no loss, no line"
+    0
+
+# Weeks of uptime do not overflow the clock, and a rate of 0 is not divided
+# by.
+[[test]]
+fn test_strace_report_times_a_long_uptime() -> i32
+    var ev = event(0x104, 0)
+    ev.tsc_in = 9000000500000000
+    ev.tsc_out = 9000000500000000
+    check_line(ev, "9000000.500000 cpu0 Close(0) = 0 0.0us\n")
+    let one: [1]SyscallEvent = [ev]
+    let text: String = strace_report(@one, 0, 0)
+    assert text.as_view().starts_with("0.000000 "), "no rate, no time"
+    0
+
+# A number with no row is hex, as ritzlib.harland.abi writes them, with
+# every register.
+[[test]]
+fn test_a_syscall_with_no_row_prints_its_number() -> i32
     assert syscall_label(0x104).as_view().eq("Close"), "a Syscall"
     assert syscall_label(0x1FF).as_view().eq("0x1ff"), "no Syscall"
-    var events: [1]SyscallEvent
-    events[0] = event(0x1FF, -38)
-    let text = strace_report(TARGET, @events, 0)
-    assert text.as_view().eq("7 0x1ff ENOSYS\n"), "strace prints the same"
+    var ev = event(0x1FF, -38)
+    ev.args = [1, 2, 3, 4]
+    check_line(ev, "0.000000 cpu0 0x1ff(0x1, 0x2, 0x3, 0x4) = ENOSYS 0.0us\n")
     0

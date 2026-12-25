@@ -73,6 +73,7 @@
 # (proc/sched.ritz sched_move).
 
 import syscall.errno { Errno }
+import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 import arch.x86_64.tsc_calc { tsc_cycles_to_ns }
@@ -115,6 +116,7 @@ pub const BLOCK_JOB: u8 = 7         # for a job it ends to empty (syscall/runtim
 pub const BLOCK_VCPU: u8 = 8        # for one of its vCPUs to park (vm/svm.ritz runner_wait)
 pub const BLOCK_POOL: u8 = 9        # for the storage pool to have work due (fs/pool_thread.ritz)
 pub const BLOCK_PAGE: u8 = 10       # for a pager to answer its page fault (mm/pagewait.ritz)
+pub const BLOCK_TRACE: u8 = 11      # for a syscall of a process it traces (syscall/runtime/trace.ritz)
 
 # BLOCK_CHILD's wait_tag when the process waits on a set of its children
 # (wait_any): any child's exit wakes it, and it looks at its set again.
@@ -222,6 +224,7 @@ pub struct Proc
     detached: u8            # its parent exited: its exit frees it, no zombie
     flags: u8               # PROC_REAP
     class: SchedClass       # fixed once started
+    trace: u8               # 1 + its trace (trace/log.ritz), 0 untraced; atomic
     reap_status: i32        # the exit status PROC_REAP uses
     pml4: u64               # page table (CR3)
     ksp: u64                # kernel RSP saved by sched_switch while it isn't running
@@ -363,6 +366,7 @@ fn proc_free(i: i32)
     procs[i].block = BLOCK_NONE
     procs[i].detached = 0
     procs[i].flags = 0
+    atomic_store(@procs[i].trace, 0)
     procs[i].reap_status = 0
     procs[i].wait_tag = 0
     procs[i].name_len = 0
@@ -1177,6 +1181,25 @@ pub fn proc_io_bytes(slot: i32, dir: IoDir) -> u64
     match dir
         IoDir.Read => atomic_load(@procs[slot].io.read)
         IoDir.Write => atomic_load(@procs[slot].io.written)
+
+# The trace recording slot `slot`'s process, or None: one load, on every
+# syscall's path. None for a slot outside the table.
+pub fn proc_trace(slot: i32) -> Option<i64>
+    if slot < 0 or slot >= MAX_PROCS
+        return None
+    let held: u8 = atomic_load(@procs[slot].trace)
+    if held == 0 then None else Some(held as i64 - 1)
+
+# Slot `slot`'s process is recorded by trace `trace` (below MAX_PROCS) from
+# its next syscall on, or by none. The BSP sets it, whichever CPU the
+# process is on.
+pub fn proc_set_trace(slot: i32, trace: Option<i64>)
+    if slot < 0 or slot >= MAX_PROCS
+        return
+    let held: u8 = match trace
+        Some(at) => (at + 1) as u8
+        None => 0
+    atomic_store(@procs[slot].trace, held)
 
 # Slot `slot`'s process made one syscall. Only the CPU running it writes its
 # count (a forwarded call runs in its own context on the BSP while its home

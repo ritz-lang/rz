@@ -133,7 +133,7 @@ itself.
    - [filepager](#filepager) - Memory objects: a file's pages, mapped by programs and filled by a pager (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
    - [profiler](#profiler) - Sample a process's CPU time with the kernel's profiler (Harland)
-   - [trace](#trace) - Read one process's syscall events (Harland)
+   - [trace](#trace) - Trace one process's syscalls (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -3485,8 +3485,8 @@ under init's root job. A `Job` is a JOB capability handle; its rights say
 what the holder may do: `JOB_RIGHT_CREATE` (512) make a child job,
 `JOB_RIGHT_SPAWN` (128) start a process inside it (`Command.in_job`),
 `JOB_RIGHT_KILL` (256) end it and every job under it, `JOB_RIGHT_INSPECT`
-(8192) list its processes, `JOB_RIGHT_TRACE` (131072) read the syscall
-events of a process in it or in a job under it (`ritzlib.trace`),
+(8192) list its processes, `JOB_RIGHT_TRACE` (131072) trace the
+syscalls of a process in it or in a job under it (`ritzlib.trace`),
 `JOB_RIGHT_SERVICE` (524288) start a marked service in it
 (`Command.service`; a child job's handle has it only when its maker's did),
 `JOB_RIGHT_GRANT` (8) pass the handle on and `JOB_RIGHT_DERIVE` (16) make a
@@ -3684,56 +3684,92 @@ pub fn main() -> i32
 
 **Module**: `ritzlib.trace`
 
-Read one process's syscall events (Harland; `Err(NoSys)` on Linux). The
-kernel keeps a ring of events per process. `trace_read` copies the oldest
-events into the caller's span, at most `TRACE_RING_EVENTS` per call, and
-reports how many the ring dropped since the previous read. The caller needs
-`JOB_RIGHT_TRACE` (`ritzlib.job`) on the process's job or on a job above it
+Trace one process's syscalls (Harland; `Err(NoSys)` on Linux). A `Tracer`
+is the caller's trace of a process: from attach until it is dropped, or the
+caller exits, the kernel records every syscall the process starts. A process
+has one tracer. When the tracer falls behind, the oldest events are
+overwritten and counted; the process never waits
 (`projects/harland/docs/TRACING.md`).
 
-| Function | Signature | What it does |
-|----------|-----------|--------------|
-| `trace_read` | `fn(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>` | Copy `pid`'s oldest events into `out`: `count` written and `dropped` since the previous read; `Err(Inval)` for an empty span, `Err(Perm)` without `JOB_RIGHT_TRACE` over its job, or for no such pid |
+```ritz
+pub struct Tracer               # move-only: dropping it ends the trace
+    pid: u64
+    tsc_hz: u64                 # an event's TSC ticks in a second
 
-The caller owns `out`; the first `TraceDrain.count` events are the read's.
+pub struct TraceDrain
+    count: i64                  # events written; 0 once the process has exited and all were read
+    dropped: u64                # events overwritten since the previous read
+```
+
+| Method | Signature | What it does |
+|--------|-----------|--------------|
+| `Tracer.attach(pid)` | `fn(u64) -> Result<Tracer, Errno>` | Trace `pid`, keeping its last `TRACE_RING_EVENTS` unread events. `Err(Perm)` without `JOB_RIGHT_TRACE` (`ritzlib.job`) on its job or a job above it, or for no such pid; `Err(Busy)` when it is traced already; `Err(Srch)` once it has exited; `Err(Inval)` for the caller itself |
+| `Tracer.with_capacity(pid, events)` | `fn(u64, i64) -> Result<Tracer, Errno>` | `attach`, keeping `events`: `Err(Inval)` unless 1 to `TRACE_RING_EVENTS_MAX` |
+| `t.read(out)` | `fn(self: @&Tracer, out: [SyscallEvent]) -> Result<TraceDrain, Errno>` | Take the oldest events, at most `TRACE_READ_EVENTS`, sleeping until there is one or the process has exited; `Err(Inval)` for an empty span |
 
 ```ritz
-import ritzlib.harland.trace_event { SyscallEvent, TRACE_RING_EVENTS }
-import ritzlib.trace { trace_read }
+import ritzlib.errno { Errno }
+import ritzlib.harland.trace_event { SyscallEvent, TRACE_READ_EVENTS }
+import ritzlib.result { Result }
+import ritzlib.trace { TraceDrain, Tracer }
 
-pub fn main() -> i32
-    var events: [TRACE_RING_EVENTS]SyscallEvent
-    match trace_read(1, @events)
-        Ok(_) => pass                  # events copied, and how many the ring dropped
-        Err(_) => pass                 # Perm without JOB_RIGHT_TRACE over its job, NoSys off Harland
-    0
+# The syscalls `pid` makes from now until it exits.
+pub fn count_calls(pid: u64) -> Result<i64, Errno>
+    var tracer: Tracer = Tracer.attach(pid)?
+    var events: [TRACE_READ_EVENTS]SyscallEvent
+    var calls: i64 = 0
+    loop
+        let drained: TraceDrain = tracer.read(@events)?
+        if drained.count == 0
+            return Ok(calls)
+        calls += drained.count + drained.dropped as i64
 ```
 
 ### harland.trace_event
 
 **Module**: `ritzlib.harland.trace_event`
 
-One syscall event as TraceRead copies it: the native syscall number, then
-the value the call returned, 8 little-endian bytes each
-(`SYSCALL_EVENT_LEN`, 16). A negative result is its two's-complement bits.
-Heap-free; the kernel and a tracer share it. `TRACE_RING_EVENTS` (16) is
-the events the kernel keeps per process and the most one read copies.
+One syscall event as TraceRead copies it, `SYSCALL_EVENT_LEN` (72) bytes, each
+field little-endian in the struct's order. Heap-free; the kernel and a tracer
+share it. `TRACE_RING_EVENTS` (512) is what a trace keeps by default,
+`TRACE_RING_EVENTS_MAX` (8192) the most it can, and `TRACE_READ_EVENTS` (64)
+the most one read copies.
+
+```ritz
+import ritzlib.harland.syscall_table { SYSCALL_ARGS }
+
+pub struct SyscallEvent
+    seq: u64                    # its place in the trace, from 0; a gap is events lost
+    tsc_in: u64                 # the TSC as the call entered the kernel
+    tsc_out: u64                # and as it left
+    nr: u32                     # the native syscall number
+    cpu: u16                    # the CPU the process made the call on
+    flags: u16                  # TRACE_FORWARDED | TRACE_NO_RETURN
+    args: [SYSCALL_ARGS]u64     # the argument registers
+    result: i64                 # negative is the failure
+```
 
 | Method | Signature | What it does |
 |--------|-----------|--------------|
-| `store` | `fn(self: @SyscallEvent, out: [u8], at: i64) -> bool` | Write the event's 16 bytes at `at`; false, writing nothing, when they do not all lie in `out` |
-| `SyscallEvent.load` | `fn(raw: [u8], at: i64) -> Option<SyscallEvent>` | The event at `at`; `None` when its 16 bytes do not all lie in `raw` |
+| `is_forwarded` | `fn(self: @SyscallEvent) -> bool` | Whether some of the call ran on the BSP and not on `cpu` |
+| `returned` | `fn(self: @SyscallEvent) -> bool` | False for `Exit`, recorded on its way in: `result` means nothing |
+| `cycles` | `fn(self: @SyscallEvent) -> u64` | The cycles the call took; 0 when it did not return |
+| `store` | `fn(self: @SyscallEvent, out: [u8], at: i64) -> bool` | Write the event's bytes at `at`; false, writing nothing, when they do not all lie in `out` |
+| `SyscallEvent.load` | `fn(raw: [u8], at: i64) -> Option<SyscallEvent>` | The event at `at`; `None` when its bytes do not all lie in `raw` |
 
 ```ritz
 import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
 
 pub fn main() -> i32
     var buf: [SYSCALL_EVENT_LEN]u8
-    let ev = SyscallEvent { nr: 0x101, result: -1 }
+    let ev = SyscallEvent {
+        seq: 0, tsc_in: 100, tsc_out: 350, nr: 0x101, cpu: 2, flags: 0, args: [3, 0, 0, 0],
+        result: -1,
+    }
     if not ev.store(@buf, 0)
         return 1
     match SyscallEvent.load(@buf, 0)
-        Some(back) => if back.result == -1 then 0 else 1
+        Some(back) => if back.result == -1 and back.cycles() == 250 then 0 else 1
         None => 1
 ```
 
