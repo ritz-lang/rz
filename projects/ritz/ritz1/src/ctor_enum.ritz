@@ -1,0 +1,262 @@
+# ritz1/src/ctor_enum.ritz - the Option / Result an untyped let's constructors build
+#
+#     let line = match reply          # Option<Text>
+#         Some(r) => Some(r.text())
+#         None => None
+#
+# No slot names this enum, so its payloads do, and a payload is typed where it
+# is written: `r` is in scope only inside its arm.  sema_walk notes a type on
+# each constructor's payload and each arm's value as it leaves them
+# (ctor_note_value); once the initialiser is walked, ctor_let_enum names the
+# enum from the notes.  sema_bind_decl binds the local to that enum and leaves
+# the name on the Stmt (var_ctor_enum), where the emitter reads the slot's type.
+#
+# A payload Sema can't type is a located error here.  It is never taken for an
+# i64: a wider payload would be truncated into that slot.
+
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_empty }
+
+import ast
+import types
+import ast_helpers
+import ast_query
+import compile_arena
+import sema
+import sema_type
+
+# --- Naming a type --------------------------------------------------------
+
+# "ptr_", "ref_" or "refmut_" before what `t` points at.  Empty when Sema
+# doesn't know the pointee, or it is itself a pointer.
+fn pointer_spelling(t: @SemaTy) -> StrView
+    let prefix: StrView = match t.kind
+        TypeKind.Ptr => "ptr_"
+        TypeKind.Ref => "ref_"
+        TypeKind.MutRef => "refmut_"
+        _ => return strview_empty()
+    let pointee: StrView = if t.name.len > 0 then t.name else primitive_name_sv(t.pointee)
+    if pointee.len == 0
+        return pointee
+    compile_join2(prefix, pointee)
+
+# `t` as a type argument is spelled in a mangled name; empty when it has no
+# such spelling.
+fn type_arg_spelling(sm: @&Sema, t: @SemaTy) -> StrView
+    if t.kind == TypeKind.Struct
+        # A nameless tuple's struct is Sema's own: no slot can spell it.
+        return if sema_tuple_struct(sm, t.name) != null then strview_empty() else t.name
+    let scalar: StrView = primitive_name_sv(t.kind)
+    if scalar.len > 0 then scalar else pointer_spelling(t)
+
+# The type of the value `e`, spelled as a type argument, with the scope of the
+# walk at `e`; empty when Sema can't say.
+fn value_spelling(sm: @&Sema, e: *Expr) -> StrView
+    var t: SemaTy
+    if sema_expr_ty(sm, e, @t) != TypeKind.Unknown
+        return type_arg_spelling(sm, @t)
+    # `*p` and the like, which only the slot typer reads.  Its i64 is also its
+    # "don't know".
+    let slot: TypeKind = sema_slot_ty(sm, e)
+    if slot == TypeKind.I64 then strview_empty() else primitive_name_sv(slot)
+
+# Note the type of `e`, a constructor's payload or an arm's value, on it.
+# An if / match and an `x?` carry their own note, a constructor's is its
+# payload's, and `@x` lends a place the enum would outlive.
+pub fn ctor_note_value(sm: @&Sema, e: *Expr)
+    if e == null or e.value_ty_name.len > 0 or is_arms(e)
+        return
+    if e.kind == ExprKind.Try or is_builtin_ctor(sm, e)
+        return
+    if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
+        return
+    e.value_ty_name = value_spelling(sm, e)
+
+# Note what the constructor call `e` gives its enum, its arguments walked: each
+# payload's type on the payload, and a builtin's type argument on `e` itself.
+# Any other call is left alone.
+pub fn ctor_note_call(sm: @&Sema, e: *Expr)
+    let carrier: bool = is_variant_carrier(e.func_name) or is_variant_null(e.func_name)
+    if not carrier and generic_enum_of_variant(sm.pctx, e.func_name).is_none()
+        return
+    var payload: *Expr = e.args
+    while payload != null
+        ctor_note_value(sm, payload)
+        payload = payload.next
+    if e.args != null and is_builtin_ctor(sm, e)
+        e.value_ty_name = payload_spelling(sm, e.args)
+
+# --- The constructors a value ends in -------------------------------------
+
+fn is_arms(e: *Expr) -> bool
+    e.kind == ExprKind.If or e.kind == ExprKind.Match
+
+# True when `e` is a Some / None / Ok / Err of the builtin enums: not a user
+# enum's variant of that name, nor a value named `None`.
+fn is_builtin_ctor(sm: @&Sema, e: *Expr) -> bool
+    if e.kind == ExprKind.Call
+        if not is_variant_carrier(e.func_name) and not is_variant_null(e.func_name)
+            return false
+        return user_variant_ctor_enum(sm.pctx, e).len == 0
+    if e.kind != ExprKind.Ident or not e.ident.eq("None") or user_enum_declares(sm.pctx, e.ident)
+        return false
+    sema_find_local(sm, e.ident) == null and not sema_names_value(sm, e.ident)
+
+# What the arms of a value end in, through nested ones.
+struct CtorLeaves
+    any: Option<*Expr>      # the first constructor
+    val: Option<*Expr>      # the first Some / Ok
+    err: Option<*Expr>      # the first Err
+    mixed: Option<*Expr>    # the first building the other family from any's
+    known: StrView          # the Option / Result of the first arm that is a value of one
+
+fn ctor_leaves(sm: @&Sema, e: *Expr) -> CtorLeaves
+    var found = CtorLeaves { any: None, val: None, err: None, mixed: None, known: strview_empty() }
+    collect_leaves(sm, e, @&found)
+    found
+
+fn collect_leaves(sm: @&Sema, e: *Expr, found: @&CtorLeaves)
+    if e == null
+        return
+    if is_arms(e)
+        var arm: *MatchArm = e.args as *MatchArm
+        while arm != null
+            if not arm.is_pass
+                collect_leaves(sm, arm.body, found)
+            arm = arm.next
+        return
+    if not is_builtin_ctor(sm, e)
+        if found.known.len == 0 and is_tagged_enum_type(e.value_ty_name)
+            found.known = e.value_ty_name
+        return
+    match found.any
+        Some(first) =>
+            if found.mixed.is_none() and ctor_builds_option(e) != ctor_builds_option(first)
+                found.mixed = Some(e)
+        None =>
+            found.any = Some(e)
+    if e.kind != ExprKind.Call or e.args == null
+        return
+    if e.func_name.eq("Err")
+        if found.err.is_none()
+            found.err = Some(e)
+    else if found.val.is_none()
+        found.val = Some(e)
+
+# --- Naming the enum ------------------------------------------------------
+
+# Why constructors have no enum: the one to report.
+struct Unnamed
+    ctor: *Expr
+
+# The type `payload` gives its enum, from its note.  A nested constructor, or
+# arms ending in some, is that enum; other arms are their first typed value's
+# type.  Empty when nothing says.
+fn payload_spelling(sm: @&Sema, payload: *Expr) -> StrView
+    let leaves: CtorLeaves = ctor_leaves(sm, payload)
+    match leaves.any
+        Some(first) =>
+            return match leaves_enum(first, @leaves)
+                Ok(name) => name
+                Err(_) => strview_empty()
+        None => pass
+    if not is_arms(payload) or payload.value_ty_name.len > 0
+        return payload.value_ty_name
+    var arm: *MatchArm = payload.args as *MatchArm
+    while arm != null
+        if not arm.is_pass
+            let spelled: StrView = payload_spelling(sm, arm.body)
+            if spelled.len > 0
+                return spelled
+        arm = arm.next
+    strview_empty()
+
+# The type argument constructor `ctor` gives; i64 when no arm builds that
+# variant, where any type would do.
+fn type_arg_of(ctor: Option<*Expr>) -> Result<StrView, Unnamed>
+    match ctor
+        Some(c) =>
+            if c.value_ty_name.len > 0 then Ok(c.value_ty_name) else Err(Unnamed { ctor: c })
+        None => Ok("i64")
+
+# The enum `leaves`, `first` their first constructor, build: from an arm that is one, else from their payloads:
+# an Option's T from the first Some, a Result's T and E from the first Ok and Err.
+fn leaves_enum(first: *Expr, leaves: @CtorLeaves) -> Result<StrView, Unnamed>
+    match leaves.mixed
+        Some(m) => return Err(Unnamed { ctor: m })
+        None => pass
+    if leaves.known.len > 0 and ctor_family_is(first, leaves.known)
+        return Ok(leaves.known)
+    let t: StrView = type_arg_of(leaves.val)?
+    if ctor_builds_option(first)
+        return Ok(compile_join2("Option$", t))
+    let e: StrView = type_arg_of(leaves.err)?
+    Ok(compile_join3(compile_join2("Result$", t), "$", e))
+
+# The generic enum whose bare constructor `payload` is, and its variant: with no
+# slot, nothing gives the instance.
+fn open_generic_of(sm: @&Sema, payload: *Expr) -> Option<VariantAt>
+    if payload == null
+        return None
+    match payload.kind
+        ExprKind.Call => generic_enum_of_variant(sm.pctx, payload.func_name)
+        ExprKind.Ident => generic_enum_of_variant(sm.pctx, payload.ident)
+        _ => None
+
+# Report constructor `ctor`, which builds no enum Sema can name: at its payload
+# when that is a generic enum's constructor.
+fn report_unnamed(sm: @&Sema, ctor: *Expr)
+    match open_generic_of(sm, ctor.args)
+        Some(at) =>
+            let variant: StrView = enum_variant_name(sm.pctx, at.enum_idx, at.variant)
+            let why: String = open_instance_text(enum_name_at(sm.pctx, at.enum_idx), variant)
+            sema_error_at(sm, ctor.args.span.line, ctor.args.span.col)
+            eprint("{why.as_view()}\n")
+        None =>
+            sema_error_at(sm, ctor.span.line, ctor.span.col)
+            eprint("this constructor's type can't be inferred here: ")
+            eprint("bind it with a typed `let` first\n")
+
+# The enum the constructors `init`'s value ends in build, for a `let` / `var`
+# with no annotation: the fn's return type when that is of their family and no
+# arm is a value of one, else leaves_enum's.  None when it ends in none, or
+# after a located error.
+pub fn ctor_let_enum(sm: @&Sema, init: *Expr) -> Option<StrView>
+    let leaves: CtorLeaves = ctor_leaves(sm, init)
+    let first: *Expr = leaves.any?
+    let ret: StrView = if sm.cur_fn == null then strview_empty() else sm.cur_fn.return_type_name
+    if leaves.mixed.is_none() and leaves.known.len == 0 and ctor_family_is(first, ret)
+        check_payloads(sm, init, ret)
+        return Some(ret)
+    match leaves_enum(first, @leaves)
+        Ok(name) =>
+            check_payloads(sm, init, name)
+            Some(name)
+        Err(why) =>
+            report_unnamed(sm, why.ctor)
+            None
+
+# --- The other payloads fit it --------------------------------------------
+
+# Report each constructor `e` ends in whose payload is not what `name` holds.
+fn check_payloads(sm: @&Sema, e: *Expr, name: StrView)
+    if e == null
+        return
+    if is_arms(e)
+        var arm: *MatchArm = e.args as *MatchArm
+        while arm != null
+            if not arm.is_pass
+                check_payloads(sm, arm.body, name)
+            arm = arm.next
+        return
+    if e.kind != ExprKind.Call or e.args == null or not is_builtin_ctor(sm, e)
+        return
+    let want: StrView = sema_tagged_arg(sm, name, e.func_name.eq("Err"))
+    let got: StrView = noted_value_type(e.args)
+    if not payload_misfits(want, got)
+        return
+    sema_error_at(sm, e.args.span.line, e.args.span.col)
+    let why: String = payload_misfit_text(e.func_name, want, got)
+    eprint("{why.as_view()}\n")

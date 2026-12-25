@@ -58,7 +58,7 @@ struct DeclTy
     var_pointee_array_shape: *ArrayShape
 
 # Name the local's type: the struct it is, or the one it points at.
-fn set_decl_name(dt: *DeclTy, name: StrView)
+pub fn set_decl_name(dt: *DeclTy, name: StrView)
     dt.var_type_name = name
 
 # The parser's facts, where the inference starts.
@@ -692,47 +692,16 @@ pub fn inferred_int_init(s: @&EmitterState, stmt: *Stmt, int_kind: BoolKind) -> 
     # the literal being m's type (LARB R21), so `n` is a u32 slot.
     shape.narrow_kind()
 
-# 1 when `name` is an enum `ctor` builds: an Option for Some / None, a Result
-# for Ok / Err.
-pub fn ctor_family_is(ctor: *Expr, name_sv: StrView) -> bool
-    let family: StrView = if builds_option(ctor) then "Option$" else "Result$"
-    name_sv.starts_with(family)
-
-# True when the constructor `ctor` builds an Option (Some or None), false for
-# a Result (Ok or Err).
-fn builds_option(ctor: *Expr) -> bool
-    if ctor.kind == ExprKind.Ident
-        return true
-    let callee: StrView = ctor.func_name
-    callee.eq("Some") or callee.eq("None")
-
-# an unannotated `let o = Some(5)` (or None, Ok, Err) is the enum
-# it builds.  The local stayed an i64, the constructor had no enum to build and
-# lowered to a zero, and `match o` read that.  The enum is the fn's return type
-# when that is one of the constructor's family, as on ritz0 (`let o = None`
-# then `o` in a `-> Option<i32>` fn); otherwise the one its payload names, as a
-# scrutinee's.  1 when it typed the local; a payload nothing names is a
-# located error, never the zero.
-pub fn infer_ctor_let(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
-    let init: *Expr = stmt.var_init
-    if stmt.var_declared_type != TypeKind.Void or init == null
-        return false
-    if not is_tagged_ctor(s, init)
-        return false
-    if init.kind == ExprKind.Call
-        let uc_name: StrView = user_variant_ctor_enum(s.sym.mono.pctx, init)
-        if uc_name.ptr != null
-            return false   # a user enum's own variant
-    let ret_name: StrView = s.fcx.ret_type_name
-    var name: StrView = ret_name
-    if not ctor_family_is(init, ret_name)
-        name = ctor_scrutinee_enum(s, init)
-    if name.ptr == null
-        emit_ctor_type_error(s, init)
-        return false
-    dt.var_type = TypeKind.Struct
-    set_decl_name(dt, name)
-    true
+# The enum Sema named for an unannotated `let` / `var` whose value ends in
+# Some / None / Ok / Err (Stmt.var_ctor_enum), queued for its type decl.
+# no_name() when it ends in none.
+pub fn ctor_let_name(s: @&EmitterState, stmt: *Stmt) -> StrView
+    let name: StrView = stmt.var_ctor_enum
+    if name.is_empty()
+        return no_name()
+    if namelist_find(@s.ir.late_enums, name).is_none()
+        namelist_push(@s.ir.late_enums, name)
+    name
 
 # 1 when `e` is a Some/None/Ok/Err the builtin Option / Result builds: not a
 # user enum's own `Ok` / `Some`.
@@ -744,122 +713,6 @@ pub fn builtin_tagged_ctor(s: @&EmitterState, e: *Expr) -> bool
         if uc_name.ptr != null
             return false
     true
-
-# The arms an if / match expression ends in, through nested ones (`else if`,
-# a match arm that is one).
-struct ArmLeaves
-    any: Option<*Expr>      # the first constructor
-    val: Option<*Expr>      # the first Some / Ok
-    err: Option<*Expr>      # the first Err
-    mixed: Option<*Expr>    # the first building the other family from any's
-    typed: Option<*Expr>    # the first arm that is no constructor: its type is known
-
-fn ctor_arm_leaves(s: @&EmitterState, e: *Expr) -> ArmLeaves
-    var found = ArmLeaves { any: None, val: None, err: None, mixed: None, typed: None }
-    collect_arm_leaves(s, e, @&found)
-    found
-
-fn collect_arm_leaves(s: @&EmitterState, e: *Expr, found: @&ArmLeaves)
-    if e == null
-        return
-    if e.kind == ExprKind.If or e.kind == ExprKind.Match
-        var arm: *MatchArm = e.args as *MatchArm
-        while arm != null
-            if not arm.is_pass
-                collect_arm_leaves(s, arm.body, found)
-            arm = arm.next
-        return
-    if not builtin_tagged_ctor(s, e)
-        if found.typed.is_none()
-            found.typed = Some(e)
-        return
-    match found.any
-        Some(first) =>
-            if found.mixed.is_none() and builds_option(e) != builds_option(first)
-                found.mixed = Some(e)
-        None =>
-            found.any = Some(e)
-    if e.kind != ExprKind.Call
-        return   # None
-    let callee: StrView = e.func_name
-    if callee.eq("Err")
-        if found.err.is_none()
-            found.err = Some(e)
-    else if found.val.is_none()
-        found.val = Some(e)
-
-# A constructor's payload, spelled for its enum's name; i64 when there is
-# none (None, or no arm of that variant).  Empty when ritz1 can't name it.
-fn arm_payload_spelling(s: @&EmitterState, ctor: Option<*Expr>) -> StrView
-    match ctor
-        Some(c) => if c.args == null then "i64" else ctor_payload_spelling(s, c.args)
-        None => "i64"
-
-# an unannotated `let o = if c then Some(5) else None`, or a
-# match expression whose arms build one, is the enum the arms build.  The
-# arms had no enum, lowered to `add i64 0, 0`, and `match o` read that zero.
-# The type of an arm that is no constructor (`f(x)`) when it is the arms'
-# family; else, as infer_ctor_let, the fn's return type when it is
-# the arms' family; else the one their payloads name: an Option's T from its first
-# Some, a Result's T from its first Ok and E from its first Err, i64 where no
-# arm gives one.  ArmsCtor.Named and the name when it named one; ArmsCtor.Plain
-# when no arm ends in a constructor.  Arms building both
-# an Option and a Result, or a payload ritz1 can't name, are a located error:
-# ArmsCtor.Refused, and the caller emits nothing more for them.
-pub enum ArmsCtor
-    Plain
-    Named
-    Refused
-
-# What infer_ctor_arms made of a let's arms: the enum's name when Named.
-pub struct CtorArms
-    kind: ArmsCtor
-    name: StrView
-
-fn ctor_arms(kind: ArmsCtor) -> CtorArms
-    CtorArms { kind: kind, name: no_name() }
-
-pub fn infer_ctor_arms(s: @&EmitterState, stmt: *Stmt) -> CtorArms
-    let init: *Expr = stmt.var_init
-    if stmt.var_declared_type != TypeKind.Void or init == null
-        return ctor_arms(ArmsCtor.Plain)
-    if init.kind != ExprKind.If and init.kind != ExprKind.Match
-        return ctor_arms(ArmsCtor.Plain)
-    let leaves: ArmLeaves = ctor_arm_leaves(s, init)
-    let any: *Expr = match leaves.any
-        Some(c) => c
-        None => return ctor_arms(ArmsCtor.Plain)
-    match leaves.mixed
-        Some(m) =>
-            emit_ctor_type_error(s, m)
-            return ctor_arms(ArmsCtor.Refused)
-        None => pass
-    # A constructor's payloads can't name an Err's type from an Ok, or a T
-    # from a None: a known arm names the enum whole.
-    match leaves.typed
-        Some(t) =>
-            let known: StrView = tuple_decl_struct_name(s, t)
-            if known.len > 0 and ctor_family_is(any, known)
-                return CtorArms { kind: ArmsCtor.Named, name: known }
-        None => pass
-    if ctor_family_is(any, s.fcx.ret_type_name)
-        return CtorArms { kind: ArmsCtor.Named, name: s.fcx.ret_type_name }
-    let t: StrView = arm_payload_spelling(s, leaves.val)
-    if t.len <= 0
-        emit_ctor_type_error(s, leaves.val.unwrap_or(any))
-        return ctor_arms(ArmsCtor.Refused)
-    var name: StrView = no_name()
-    if builds_option(any)
-        name = ctor_join(s, "Option$", t, "")
-    else
-        let e: StrView = arm_payload_spelling(s, leaves.err)
-        if e.len <= 0
-            emit_ctor_type_error(s, leaves.err.unwrap_or(any))
-            return ctor_arms(ArmsCtor.Refused)
-        name = ctor_join(s, ctor_join(s, "Result$", t, "$"), e, "")
-    if namelist_find(@s.ir.late_enums, name).is_none()
-        namelist_push(@s.ir.late_enums, name)
-    CtorArms { kind: ArmsCtor.Named, name: name }
 
 # the struct returned by the method call `init` on a call's
 # result (`mk<T>(u, v).flip()`), or no_name(): the callee's return names the
@@ -2931,6 +2784,11 @@ pub fn ctor_payload_spelling(s: @&EmitterState, e: *Expr) -> StrView
         return "StrView"   # layout-equal to the %Span$u8 it lowers to
     if bool_kind(s, e) == BoolKind.Bool   # `true` is an ExprKind.IntLit to get_expr_type
         return "bool"
+    if e.kind == ExprKind.If or e.kind == ExprKind.Match
+        return arms_value_spelling(e)
+    # Sema typed it where it is written, its arm's bindings in scope.
+    if not e.value_ty_name.is_empty()
+        return e.value_ty_name
     let aggregate: StrView = variant_payload_aggregate(s, e)
     if not unnamed(aggregate)
         return aggregate
@@ -2938,10 +2796,29 @@ pub fn ctor_payload_spelling(s: @&EmitterState, e: *Expr) -> StrView
     # can call an i64: `Some(t.m())`, `Some(a[1])`.
     if not unnamed(match_scrutinee_type(s, e))
         return no_name()
-    let ty: TypeKind = expr_slot_ty(e)
-    if ty == TypeKind.Ptr
-        return ctor_pointer_spelling(s, e)
-    primitive_name_sv(ty)
+    match expr_slot_ty(e)
+        TypeKind.Ptr => ctor_pointer_spelling(s, e)
+        # Also the slot of anything Sema can't type, a struct among them.
+        TypeKind.I64 => if i64_slot_is_scalar(e) then "i64" else no_name()
+        ty => primitive_name_sv(ty)
+
+# True when `e`, whose slot is an i64 and which names no struct, is an integer:
+# a literal, a local or arithmetic.  A call, a field or an element Sema can't
+# type may be anything.
+fn i64_slot_is_scalar(e: *Expr) -> bool
+    match e.kind
+        ExprKind.IntLit | ExprKind.Ident | ExprKind.Binary | ExprKind.Unary | ExprKind.Cast => true
+        _ => false
+
+# The type of the first arm of `e`, an if / match, that Sema typed; empty when
+# it typed none.
+fn arms_value_spelling(e: *Expr) -> StrView
+    var arm: *MatchArm = e.args as *MatchArm
+    while arm != null
+        if not arm.is_pass and noted_value_type(arm.body).len > 0
+            return noted_value_type(arm.body)
+        arm = arm.next
+    e.value_ty_name
 
 # The enum tagged constructor `scr` builds, named by its payload alone: i64 for a
 # type argument nothing gives.  no_name() when its payload can't be named.
@@ -2950,7 +2827,10 @@ fn tagged_ctor_enum_name(s: @&EmitterState, scr: *Expr) -> StrView
     let is_none: bool = scr.kind == ExprKind.Ident or is_ident_none(callee)
     var arg: StrView = "i64"
     if not is_none and scr.args != null
-        arg = ctor_payload_spelling(s, scr.args)
+        # Sema's name for it, else the payload's own form (a tuple literal's).
+        arg = scr.value_ty_name
+        if arg.is_empty()
+            arg = ctor_payload_spelling(s, scr.args)
         if arg.len <= 0
             return no_name()
     if is_none or callee.eq("Some")

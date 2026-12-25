@@ -124,13 +124,13 @@ USED = {
     "an_option_in_a_result_fn": (
         "fn f() -> Result<i32, i32>\n    let o = None\n    match o\n        Some(v) => Err(1)\n"
         "        None => Ok(6)\n" + _body("match f()", "    Ok(v) => v", "    Err(e) => 2"), 6),
-    "reassigned": (_body("var o = None", "o = Some(5)", "match o", "    Some(v) => v",
+    "reassigned": (_body("var o = None", "o = Some(5)", "match o", "    Some(v) => v as i32",
                          "    _ => 2"), 5),
-    "copied": (_body("let o = Some(5)", "let p = o", "match p", "    Some(v) => v",
+    "copied": (_body("let o = Some(5)", "let p = o", "match p", "    Some(v) => v as i32",
                      "    _ => 2"), 5),
     "matched_twice": (_body("let o = Some(2)", "var r: i32 = 0", "match o",
-                            "    Some(v) =>", "        r = v", "    _ =>", "        r = 9",
-                            "match o", "    Some(v) => r + v + 1", "    _ => 9"), 5),
+                            "    Some(v) =>", "        r = v as i32", "    _ =>", "        r = 9",
+                            "match o", "    Some(v) => r + v as i32 + 1", "    _ => 9"), 5),
     "two_payload_types": (_body("let x: u8 = 2", "let a = Some(x)", "let b = Some(3)",
                                 "match a", "    Some(v) =>", "        match b",
                                 "            Some(w) => v as i32 + w as i32",

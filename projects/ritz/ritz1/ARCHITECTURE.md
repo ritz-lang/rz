@@ -266,6 +266,11 @@ empty. A note that belongs to a move goes on that check's own entry.
   bare name, a store's target, and the base of a member or method, which may
   name a value or a type but never a module (§15.3).
 
+- `ctor_enum` — the Option / Result an untyped `let`'s constructors build
+  (§4.4). A payload is typed where it is written, its arm's bindings in scope,
+  and noted on the AST (`Expr.value_ty_name`, `Stmt.var_ctor_enum`) for the
+  emitter. One Sema can't type is refused, never taken for an i64.
+
 - `deref_field` — `.` through a struct's `Deref` / `DerefMut` (§7.7, R17).
   Sema also resolves such a `.` into step calls, each annotated
   (`Expr.deref_step`), before the other checks read the statement; the

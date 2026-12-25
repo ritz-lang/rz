@@ -140,6 +140,7 @@ SOURCES = \
 	sema_type \
 	sema_probe \
 	must_use \
+	ctor_enum \
 	no_effect \
 	discarded_array \
 	if_arm_value \
