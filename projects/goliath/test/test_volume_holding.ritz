@@ -1,0 +1,125 @@
+# A recovering open that keeps the files a dead writer's clients still have
+# open (volume_open_holding).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.volume { FileHandle, volume_load_key, volume_open_holding }
+import goliath.zil { ReplaySink, ReplayedWrite }
+import test.support.homes {
+    KEY_A, NOT_FOUND, T1, T2, Pool, Vol, clean, commit_now, held, holds, key_of, ok, powered_off,
+    put, refused, salt, two_homes
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { opened }
+import test.support.swap { held_holds, opened_file }
+
+const NOT_OPEN: StrView = "the file is not open"
+
+# The bytes a replay told of, by dataset.
+struct Told
+    system: i64
+    home: i64
+
+impl ReplaySink for Told
+    fn replayed(self: @&Told, write: @ReplayedWrite)
+        if write.dataset == 0
+            self.system += write.data.len
+        else
+            self.home += write.data.len
+
+[[test_helper]]
+fn recovered(devs: Vec<SimLabels>, holds: Vec<FileHandle>, told: @&Told) -> Vol
+    var g: Pool = opened(devs)
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_holding(g, T1, id, holds, told)
+        Ok(v) => v
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+fn same_file(h: @FileHandle) -> FileHandle
+    FileHandle { dataset: h.dataset, ino: h.ino }
+
+# Files open in the system dataset and in "a" whose names went in a synced
+# log, so that the replay itself makes them orphans.
+struct Crash
+    devs: Vec<SimLabels>
+    gone: FileHandle
+    home_gone: FileHandle
+
+[[test_helper]]
+fn crash() -> Crash
+    var v: Vol = two_homes(1)
+    let gone: FileHandle = opened_file(@&v, "/s")
+    ok(v.remove("/s", T2))
+    put(@&v, "/w", 800, 1)
+    held(@&v, "a")
+    let home_gone: FileHandle = opened_file(@&v, "/f")
+    ok(v.remove("/f", T2))
+    put(@&v, "/w", 900, 2)
+    ok(v.sync())
+    Crash { devs: powered_off(v), gone: gone, home_gone: home_gone }
+
+[[test_helper]]
+fn commits(v: @&Vol)
+    for i in 0..4
+        put(v, "/again", 100, i)
+        commit_now(v)
+
+[[test]]
+fn test_volume_holding_keeps_unlinked_files_from_the_first_commit() -> i32
+    let c: Crash = crash()
+    var list: Vec<FileHandle> = vec_new<FileHandle>()
+    list.push(same_file(@c.gone))
+    list.push(same_file(@c.home_gone))
+    var told: Told = Told { system: 0, home: 0 }
+    var v: Vol = recovered(c.devs, list, @&told)
+    assert told.system == 800 and told.home == 0, "a's log waits for its key"
+    commits(@&v)
+    held_holds(@&v, @c.gone, 5000, 1)
+    held(@&v, "a")
+    ok(volume_load_key(@&v, key_of(KEY_A), salt(50), @&told))
+    assert told.home == 900, "a's replayed write"
+    commits(@&v)
+    held_holds(@&v, @c.home_gone, 9000, 2)
+    ok(v.close_file(same_file(@c.gone)))
+    ok(v.close_file(same_file(@c.home_gone)))
+    commits(@&v)
+    refused<()>(v.close_file(same_file(@c.gone)), NOT_OPEN)
+    clean(v)
+    0
+
+[[test]]
+fn test_volume_holding_a_dataset_held_later_keeps_its_file_while_locked() -> i32
+    let c: Crash = crash()
+    var list: Vec<FileHandle> = vec_new<FileHandle>()
+    list.push(same_file(@c.home_gone))
+    var told: Told = Told { system: 0, home: 0 }
+    var v: Vol = recovered(c.devs, list, @&told)
+    commits(@&v)
+    held(@&v, "a")
+    assert v.is_locked(), "its key comes later"
+    ok(v.select(0))
+    commits(@&v)
+    held(@&v, "a")
+    ok(v.load_key(key_of(KEY_A), salt(51)))
+    held_holds(@&v, @c.home_gone, 9000, 2)
+    0
+
+[[test]]
+fn test_volume_holding_drops_a_hold_on_a_file_the_crash_lost() -> i32
+    var v: Vol = two_homes(1)
+    put(@&v, "/lost", 100, 1)
+    let lost: FileHandle = opened_file(@&v, "/lost")
+    var list: Vec<FileHandle> = vec_new<FileHandle>()
+    list.push(same_file(@lost))
+    var told: Told = Told { system: 0, home: 0 }
+    var back: Vol = recovered(powered_off(v), list, @&told)
+    refused<Vec<u8>>(back.read("/lost"), NOT_FOUND)
+    refused<()>(back.close_file(same_file(@lost)), NOT_OPEN)
+    put(@&back, "/next", 100, 2)
+    let next: FileHandle = opened_file(@&back, "/next")
+    assert next.ino > lost.ino, "no new file takes the lost one's number"
+    0

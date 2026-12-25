@@ -1606,13 +1606,22 @@ what it has been shown not to do.
   back, rotates one's key, and scrubs and checks them without a key.
   `test/test_dataset_key_table.ritz` loads a key more times than its table
   has entries, in one mount and across mounts, and cuts the power after every
-  write of a load that shortens the table.
+  write of a pass that shortens the table, and changes files between its
+  steps.
   `test/test_dataset_crash.ritz` cuts the power after every write of a
   commit and of a sync that touch both: each comes back whole and of the
   same group. `test/test_sec_datasets.ritz` stores what a disk writer
   could: every refusal of section 6.1, a scrub cursor out of range, and a
   leaf whose Edge copies differ from its items.
 
+- **Handing a pool over.** `test/test_adopt.ritz` takes a pool with open
+  unlinked files, an open snapshot, a truncating open's shadow and keyed
+  datasets from its writer on a device that counts writes: none before
+  activation, by a first adopter or a later one, and the power cut after
+  every write of the first commit. It counts reads as the files grow, and
+  gets every refusal. `test/test_sec_adopt.ritz` cuts a log short and takes
+  the disk back to an older state. `test/test_volume_holding.ritz` recovers with handles
+  held, and `test/test_volume_sync.ritz` counts the flushes of a sync.
 - **Snapshots.** `test/test_snapshots.ritz` takes snapshots of a dataset and
   moves it on: one costs no data block, each reads its own bytes, and in
   whatever order they are destroyed the pool's free blocks are those of one
@@ -1805,17 +1814,19 @@ same load drops every entry that no node, record or log block of the held
 states names (the mount's walk) and that no earlier load of the volume
 added. A read-only load adds nothing and opens with every entry.
 
-**The table stays short.** A load that leaves more than 32 entries
-(`DATASET_KEYS_KEPT`) shortens the table once it has caught up
-(`Volume.shorten_table`), so 64 bounds neither the loads of a mount nor the
-mounts whose blocks are still reached:
+**The table stays short.** The caller shortens a table of more than 32
+entries (`DATASET_KEYS_KEPT`) in the background, a step at a time between
+its other work (`Volume.shorten_keys`), so 64 bounds neither the loads of a
+mount nor the mounts whose blocks are still reached. A load does no part of
+it, and is refused (`TableFull`) on a table nobody shortened. One pass:
 
 1. It walks the dataset's tree and counts the blocks of the nodes and
    records under each entry (`src/key_usage.ritz`).
 2. While more than 16 entries seal something, it writes what the smallest of
-   them seal again, under the entry it just added: at most 64 MiB in one
-   load, or, past 48 entries, whatever leaves 48. The small remains of many
+   them seal again, under the entry loaded now: at most 64 MiB in one
+   pass, or, past 48 entries, whatever leaves 48. The small remains of many
    sessions merge, and an entry that holds most of the dataset is left alone.
+   The walk of step 1 then runs again, over the tree as it is by then.
 3. It stores the record without the entries that no longer seal anything.
 
 An entry a living snapshot's tree names is never one to write again or drop
@@ -1825,7 +1836,7 @@ of step 2 by one, to 47 at most.
 Each step is an ordinary group. The record drops an entry in the group that
 holds the last block written again from under it, or a later one, so every
 committed state's record has each entry its own tree names, and a cut leaves
-a longer table for the next load. The salts of the entries that stay do not
+a longer table for the next pass. The salts of the entries that stay do not
 change and a dropped entry's key seals nothing more, so no (key, nonce) pair
 repeats. A pool with no room to write blocks again still drops the entries
 that seal nothing. A volume opened without its log also keeps every entry
@@ -1843,3 +1854,59 @@ written under. A Ref hashes the ciphertext, so check and scrub verify and
 mend a keyed dataset's records without its key. A plain record is refused
 only on a pool under the machine key: a plain pool authenticates nothing,
 so a dataset keyed there still reads the plain records written before.
+
+## 13. Handing a pool to another writer
+
+A writer can leave a pool to another while files are open, without a mount
+between them: the storage service's swap
+(`projects/harland/docs/STORAGE_SERVICE.md`, sections 6 to 8). Nothing on
+disk is new. What the disk does not say goes by memory, in a `Handover`
+(`src/handover.ritz`): the caller carries it, and vouches for it.
+
+**The writer that leaves** calls `record_successors`, a commit that adds to
+the machine key's table and to each loaded dataset's an entry under a fresh
+salt that it never seals under, and refuses (`TableFull`, naming the table)
+when one has no room. It goes on until `hand_over`, which syncs every dataset
+and gives the Handover:
+
+| It holds | Because |
+|---|---|
+| the group, ring slot and uberblock hash of the newest state | the next writer refuses any other (`OtherState`) |
+| each dataset held: its handles, next inode number and newest time, and whether its key was loaded | a mount reaps what no handle holds, and seeks every inode for the other two |
+| where each log ends and which blocks it holds | replay must reach that end (`OtherLog`), and the committed space map does not hold the blocks |
+| the frees that committed groups deferred (section 8) | a mount finds them by walking the held states' trees |
+| each entry of a dataset's key table a block may name | the same walk finds those |
+| the entries recorded for the next writer | it seals under them |
+| the devices that missed a write | one may have failed since the last commit, and its labels do not say so |
+| open snapshots, the id of the next one, the caller's shadows | they are in memory only |
+
+The volume then refuses changes until `thaw`. The entries of a swap that
+came to nothing go with the commit after it.
+
+**The writer that comes** calls `adopt` (`src/adopt.ritz`). It checks the
+state, reads the space map, holds the logs' blocks, checks each deferred free
+against the map (`BadFree`), replays the logs into the open group and holds
+every handle. It commits, reaps and scans nothing. The blocks that replay
+writes stay in memory (`src/held_writes.ritz`), and a flush, a commit and a
+label are refused, so the disk is as it was until `activate` and a second
+adopter can take the same Handover. It reads the space map and a path a
+dataset: 33 reads with a thousand files and 37 with a million, where the
+mount of the same pools reads 287 and 213,002 blocks.
+
+**Nonces.** The first adopter seals under the entries recorded for it, whose
+salts nothing sealed under before and which are durable, so its first sync
+may be a log write. One that is not the first can not know what an earlier
+one sealed: it draws its own salts, leaves the recorded entries out, and its
+first sync is a commit, which has its entries on disk before any log block
+names them. The caller says which it is (`Adopter`).
+
+A dataset's table loses the entries no block names at each adoption. The
+machine key's table is only shortened by a mount, so it bounds the swaps
+between two mounts: each takes one of its 170 entries.
+
+**After a crash** there is no Handover, but clients may hold files.
+`volume_open_holding` recovers as a mount does and takes a list of handles
+before its first commit; one on an inode the crash lost is dropped, and its
+number is not given again. Both opens tell a `ReplaySink` of each write they
+replay, so that a caller that keeps files' pages need not copy what a page
+already holds.

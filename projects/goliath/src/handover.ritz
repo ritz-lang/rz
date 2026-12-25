@@ -1,0 +1,380 @@
+# handover: what one writer of a pool leaves for the writer that takes the
+# pool over while its files stay open (docs/GOLIATH2_FORMAT.md section 13).
+#
+# The writer that leaves goes in three steps:
+#
+#   record_successors   a commit that puts, in the machine key's table and in
+#                       that of each dataset whose key is loaded, an entry
+#                       its successor will seal under. It goes on as before.
+#   hand_over           a sync of every dataset, then the Handover: the
+#                       committed state the device holds, and what is in
+#                       memory only and a successor can neither read there
+#                       nor do without. The volume changes nothing from here.
+#   thaw                only when no successor came: it goes on.
+#
+# The successor opens the pool with the Handover (adopt.ritz). It checks
+# what the device can confirm and takes the rest as said: a Handover comes
+# from memory the kernel kept, never from the pool or from a client. It
+# holds no key and no file's bytes.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.format { Hash256, BLOCK_SIZE }
+import goliath.key_usage { is_among }
+import goliath.pool_key { KeyError }
+import goliath.pool_mount { MountError, PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.pool_walk { NamedKey }
+import goliath.ref { Laddr }
+import goliath.snapshot_item { SnapshotId }
+import goliath.tree { NodeStore }
+import goliath.txg { Committed, DeferredFree }
+import goliath.uberblock { Uberblock, uberblock_slot }
+import goliath.uberblock_ring { LabelDevice, uberblock_seal, uberblock_verify }
+import goliath.volume { DatasetState, FileHandle, KeyState, OpenFiles, Volume, VolumeError }
+import goliath.zil { IntentLog }
+import goliath.zil_block { LogHead }
+
+# No key table has an entry of this index.
+const NO_ENTRY: u32 = 0
+
+# Which committed state the device must hold.
+pub struct StateMark
+    txg: u64
+    slot: u64                   # of the label's ring
+    hash: Hash256               # of the uberblock there
+
+# An open file, and how many handles hold it.
+pub struct HeldFile
+    ino: u64
+    handles: i64
+
+# A dataset's intent log since the committed state.
+pub struct LogMark
+    end: LogHead                # where its chain continues
+    blocks: Vec<Laddr>          # what it holds, the next block to write included
+
+# What a dataset's key was at the handover.
+pub enum HeldKey
+    Unkeyed
+    Locked                      # not loaded: its log, if any, waits for the key
+    Loaded(u32)                 # the key table entry recorded for the successor
+
+# A dataset the volume held.
+pub struct HeldDataset
+    id: u64
+    name: String                # empty for the system dataset
+    key: HeldKey
+    files: Vec<HeldFile>
+    next_ino: u64               # above every inode the dataset has
+    newest_ns: i64
+    log: Option<LogMark>        # None while the key is not loaded
+
+# A snapshot that was open, under the dataset id its handles name.
+pub struct HeldView
+    id: u64
+    of: SnapshotId
+    files: Vec<HeldFile>
+
+# A truncating open's new contents, a file of the caller's own naming that
+# replaces another at the close. Its handle is one of the volume's.
+pub struct HeldShadow
+    number: u64
+    file: FileHandle
+
+# The caller's shadows. The volume knows nothing of them but their handles;
+# they travel so that a successor neither sweeps nor numbers over them.
+pub struct HeldShadows
+    last: u64                   # the highest number given out
+    open: Vec<HeldShadow>
+
+impl HeldShadows
+    pub fn none() -> HeldShadows
+        HeldShadows { last: 0, open: vec_new<HeldShadow>() }
+
+pub struct Handover
+    state: StateMark
+    absent: Vec<u64>            # ids of the devices that missed a write
+    frees: Vec<DeferredFree>    # made by committed groups, still to be applied
+    named: Vec<NamedKey>        # each entry of a dataset's key table a block may name
+    machine: Option<u32>        # the machine key's entry for the successor, in a sealed pool
+    datasets: Vec<HeldDataset>  # the system dataset first
+    views: Vec<HeldView>
+    next_view: u64              # the id the next snapshot opened gets
+    shadows: HeldShadows
+
+# Whose key table has no room for one more entry.
+pub enum FullTable
+    Machine
+    Dataset(u64)
+
+# Why a pool was not handed over, or not taken.
+pub enum HandoverError
+    Volume(VolumeError)         # an operation of the volume failed
+    Mount(MountError)           # the pool did not open
+    Key(KeyError)               # the machine key's table took no entry
+    TableFull(FullTable)        # a swap needs an entry, and the table has none
+    NoSalt                      # the caller's random source gave none
+    Unlogged                    # the volume keeps no intent log
+    Unprepared                  # no commit recorded a successor's salts, or one is missing
+    Unsaved                     # a change is not durable and no sync can make it so
+    OtherState                  # the device's newest state is not the one named
+    OtherLog(u64)               # the dataset's log does not end where it is said to
+    OtherInodes(u64)            # the dataset has an inode at or above the next one named
+    BadFree(Laddr)              # a pending free of blocks not allocated, or freed twice
+    NoKey(u64)                  # the dataset's key was loaded, and is not given
+    NoEntry(u64)                # the dataset's key table lacks the entry named
+
+# `r` with the volume's refusal as a handover's.
+pub fn via_volume<T>(r: Result<T, VolumeError>) -> Result<T, HandoverError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(HandoverError.Volume(why))
+
+# The state `u` names, as a label holds it; None when it does not encode.
+pub fn state_mark(u: @Uberblock) -> Option<StateMark>
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    if uberblock_seal(u, block[0..BLOCK_SIZE]).is_err()
+        return None
+    let sealed: Uberblock = uberblock_verify(block[0..BLOCK_SIZE])?
+    Some(StateMark { txg: u.txg, slot: uberblock_slot(u.txg), hash: sealed.hash })
+
+# The first key table with no room for one more entry, of the machine key's
+# and each loaded dataset's: a swap would fail on it. None when every one
+# has room.
+pub fn full_table<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+) -> Result<Option<FullTable>, VolumeError>
+    if not v.groups().space().has_key_room()
+        return Ok(Some(FullTable.Machine))
+    let mine: u64 = v.dataset()
+    var full: Option<FullTable> = None
+    let ids: Vec<u64> = loaded_ids(v)
+    for i in 0..ids.len()
+        v.select(ids[i])?
+        if full.is_none() and not v.has_key_room()?
+            full = Some(FullTable.Dataset(ids[i]))
+    v.select(mine)?
+    Ok(full)
+
+# The datasets whose key is loaded.
+fn loaded_ids<D: LabelDevice + NodeStore>(v: @Volume<PoolDevices<D>, PoolSpace>) -> Vec<u64>
+    var out: Vec<u64> = vec_new<u64>()
+    for i in 0..v.sets.len()
+        if is_loaded(v, v.sets[i].id)
+            out.push(v.sets[i].id)
+    out
+
+# True when `v` holds dataset `id` with its key loaded.
+fn is_loaded<D: LabelDevice + NodeStore>(
+    v: @Volume<PoolDevices<D>, PoolSpace>,
+    id: u64,
+) -> bool
+    for i in 0..v.sets.len()
+        if v.sets[i].id != id
+            continue
+        match @v.sets[i].key
+            KeyState.Loaded(_) => return true
+            Plain | Locked | Unread => return false
+    false
+
+# Commit every change so far and, with them, an entry in each key table for
+# the writer that takes the pool over, under a salt drawn from `salt`, the
+# system's random source; one recorded before is replaced. The volume goes
+# on: more commits may come before `hand_over`. TableFull, nothing recorded,
+# when a table has no room. A dataset whose key is loaded, assigned or
+# rotated after this needs it called again.
+pub fn record_successors<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    salt: fn() -> Option<[16]u8>,
+) -> Result<(), HandoverError>
+    if not v.logged
+        return Err(HandoverError.Unlogged)
+    match via_volume<Option<FullTable>>(full_table(v))?
+        Some(full) => return Err(HandoverError.TableFull(full))
+        None => pass
+    let mine: u64 = v.dataset()
+    match record_entries(v, salt)
+        Ok(_) => pass
+        Err(why) =>
+            via_volume<()>(forget_successors(v))?
+            via_volume<()>(v.select(mine))?
+            return Err(why)
+    via_volume<()>(v.select(SYSTEM_DATASET))?
+    via_volume<Committed>(v.commit())?
+    v.prepared = true
+    via_volume<()>(v.select(mine))
+
+fn record_entries<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    salt: fn() -> Option<[16]u8>,
+) -> Result<(), HandoverError>
+    match v.groups().space().record_successor(drawn(salt)?)
+        Ok(_) => pass
+        Err(why) => return Err(HandoverError.Key(why))
+    let ids: Vec<u64> = loaded_ids(v)
+    for i in 0..ids.len()
+        via_volume<()>(v.select(ids[i]))?
+        via_volume<()>(v.record_successor(drawn(salt)?))?
+    Ok(())
+
+# What `salt` gives; NoSalt when it has none.
+pub fn drawn(salt: fn() -> Option<[16]u8>) -> Result<[16]u8, HandoverError>
+    match salt()
+        Some(fresh) => Ok(fresh)
+        None => Err(HandoverError.NoSalt)
+
+# Drop the entries `record_successors` recorded, in the open group: the swap
+# is off, and the next commit leaves them out.
+pub fn forget_successors<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+) -> Result<(), VolumeError>
+    v.prepared = false
+    v.groups().space().forget_successor()
+    let mine: u64 = v.dataset()
+    let ids: Vec<u64> = loaded_ids(v)
+    for i in 0..ids.len()
+        v.select(ids[i])?
+        v.forget_successor()?
+    v.select(mine)
+
+# Make every change so far durable, with one flush where the logs can carry
+# them, and give what the next writer needs. The volume refuses every change
+# from here until `thaw`; reads go on. `shadows` are the caller's, passed on
+# as they are. On an error the volume goes on as before.
+pub fn hand_over<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    shadows: HeldShadows,
+) -> Result<Handover, HandoverError>
+    if v.is_poisoned() or v.groups().quiesced_txg().is_some()
+        return Err(HandoverError.Unsaved)
+    if not v.prepared
+        return Err(HandoverError.Unprepared)
+    let mine: u64 = v.dataset()
+    via_volume<()>(v.select(SYSTEM_DATASET))?
+    let left: Result<Handover, HandoverError> = match v.sync()
+        Ok(_) => record_of(v, shadows)
+        Err(why) => Err(HandoverError.Volume(why))
+    via_volume<()>(v.select(mine))?
+    if left.is_ok()
+        v.groups().hold_changes()
+    left
+
+# Take changes again after `hand_over`, no successor having come. The
+# entries recorded for it go with the next commit.
+pub fn thaw<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+) -> Result<(), VolumeError>
+    v.groups().resume_changes()
+    forget_successors(v)
+
+fn record_of<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    shadows: HeldShadows,
+) -> Result<Handover, HandoverError>
+    let state: StateMark = match state_mark(@v.groups().device().newest())
+        Some(mark) => mark
+        None => return Err(HandoverError.Unsaved)
+    let machine: Option<u32> = v.groups().space().successor()
+    if v.groups().space().writer().is_some() and machine.is_none()
+        return Err(HandoverError.Unprepared)
+    var named: Vec<NamedKey> = names_kept(v)
+    var datasets: Vec<HeldDataset> = vec_new<HeldDataset>()
+    var views: Vec<HeldView> = vec_new<HeldView>()
+    for i in 0..v.sets.len()
+        let set: @DatasetState = @v.sets[i]
+        match set.view
+            Some(of) =>
+                views.push(HeldView { id: set.id, of: of, files: files_of(@set.open) })
+            None => datasets.push(dataset_of(set)?)
+    for i in 0..datasets.len()
+        via_volume<()>(v.select(datasets[i].id))?
+        name_entries(v, @&named)?
+    Ok(Handover {
+        state: state,
+        absent: v.groups().device().absent_ids(),
+        frees: v.groups().committed_frees(),
+        named: named,
+        machine: machine,
+        datasets: datasets,
+        views: views,
+        next_view: v.groups().next_view,
+        shadows: shadows,
+    })
+
+fn files_of(open: @OpenFiles) -> Vec<HeldFile>
+    var out: Vec<HeldFile> = vec_new<HeldFile>()
+    for i in 0..open.inos.len()
+        out.push(HeldFile { ino: open.inos[i], handles: open.count(open.inos[i]) })
+    out
+
+fn dataset_of(set: @DatasetState) -> Result<HeldDataset, HandoverError>
+    let key: HeldKey = match @set.key
+        KeyState.Plain => HeldKey.Unkeyed
+        KeyState.Locked => HeldKey.Locked
+        KeyState.Unread => return Err(HandoverError.Volume(VolumeError.Io))
+        KeyState.Loaded(_) =>
+            match set.successor
+                Some(index) => HeldKey.Loaded(index)
+                None => return Err(HandoverError.Unprepared)
+    let log: Option<LogMark> = match key
+        HeldKey.Unkeyed => Some(log_mark(@set.log)?)
+        HeldKey.Loaded(_) => Some(log_mark(@set.log)?)
+        HeldKey.Locked => None
+    Ok(HeldDataset {
+        id: set.id,
+        name: set.name.clone(),
+        key: key,
+        files: files_of(@set.open),
+        next_ino: set.next_ino,
+        newest_ns: set.newest_ns,
+        log: log,
+    })
+
+# Where `log` ends and what it holds. Unsaved when a change is not in it.
+fn log_mark(log: @IntentLog) -> Result<LogMark, HandoverError>
+    if log.pending_records() > 0 or not log.is_writable()
+        return Err(HandoverError.Unsaved)
+    var blocks: Vec<Laddr> = vec_new<Laddr>()
+    blocks.push_span(log.blocks())
+    Ok(LogMark { end: log.end(), blocks: blocks })
+
+# The entries blocks may name of the datasets whose key is not loaded: those
+# this volume's opening found, and those its loads sealed under before the
+# key was unloaded. `name_entries` gives the others'.
+fn names_kept<D: LabelDevice + NodeStore>(v: @&Volume<PoolDevices<D>, PoolSpace>) -> Vec<NamedKey>
+    let found: Vec<NamedKey> = v.groups().device().named_keys.clone()
+    var out: Vec<NamedKey> = vec_new<NamedKey>()
+    for i in 0..found.len()
+        if not is_loaded(v, found[i].dataset)
+            out.push(found[i])
+    for i in 0..v.sets.len()
+        let set: @DatasetState = @v.sets[i]
+        if is_loaded(v, set.id)
+            continue
+        for k in 0..set.loads.len()
+            out.push(NamedKey { dataset: set.id, index: set.loads[k] })
+    out
+
+# Add the entries of the selected dataset's table, its key loaded, that a
+# block may name: not the successor's, nor the one loaded now while it has
+# sealed nothing.
+fn name_entries<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    named: @&Vec<NamedKey>,
+) -> Result<(), HandoverError>
+    if not v.has_key() or v.is_locked()
+        return Ok(())
+    let unspent: u32 = match v.groups().own_writer()
+        Some(entry) => if entry.spent then NO_ENTRY else entry.index
+        None => NO_ENTRY
+    let id: u64 = v.dataset()
+    let used: Vec<u32> = v.entries_in_use()
+    let held: Vec<u32> = via_volume<Vec<u32>>(v.table_entries())?
+    for i in 0..held.len()
+        if is_among(used[0..used.len()], held[i]) and held[i] != unspent
+            named.push(NamedKey { dataset: id, index: held[i] })
+    Ok(())

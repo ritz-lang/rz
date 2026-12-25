@@ -80,7 +80,9 @@ import goliath.deadlist {
 }
 import goliath.snapshot_item { DeadEntry, SnapshotId, SnapshotItem, SnapshotState }
 import goliath.tree_cost { deadlist_nodes, levels_of }
-import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT }
+import goliath.pool_key {
+    EntrySpent, KeyError, Keyring, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT
+}
 import goliath.record_cache { RecordCache }
 import goliath.open_records { OpenRecords }
 import goliath.tier { Tier }
@@ -150,6 +152,10 @@ pub trait Space
     fn free_blocks(self: @Self) -> i64
     fn total_blocks(self: @Self) -> i64
     fn seal_blocks(self: @Self) -> i64
+    # True when what is sealed from now on is under a key table entry that
+    # only the next `seal` records: until a commit, a crash leaves bytes no
+    # mount can open.
+    fn owes_keys(self: @Self) -> bool
     # Whether the blocks allocated from now on are for the group after the
     # one the next seal records: that seal leaves them free, since no state
     # it is part of reaches them.
@@ -340,7 +346,8 @@ struct Frozen
     txg: u64
     root: NodeId
 
-struct DeferredFree
+# A run group `txg` stopped reaching, free once no held state reaches it.
+pub struct DeferredFree
     txg: u64
     at: Laddr
     blocks: u64
@@ -389,6 +396,7 @@ pub struct Groups<D, A>
     leaves_older: bool      # the next group's commit leaves every older state unreachable
     poisoned: bool
     read_only: bool
+    held: bool              # changes are refused until `resume_changes`
     next_view: u64          # the id of the next view opened here
     records: RecordCache    # file records already read and checked
     open_records: OpenRecords   # file records the open group is still changing
@@ -469,6 +477,7 @@ fn groups_of<D, A>(dev: D, space: A, system: DatasetTree, last: Option<Committed
         leaves_older: false,
         poisoned: false,
         read_only: false,
+        held: false,
         next_view: VIEW_IDS,
         records: RecordCache.new(),
         open_records: OpenRecords.new(),
@@ -529,6 +538,19 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # for a commit.
     pub fn is_read_only(self: @Groups<D, A>) -> bool
         self.read_only
+
+    # Refuse every change with TxgError.ReadOnly until `resume_changes`,
+    # keeping those the open group already holds.
+    pub fn hold_changes(self: @&Groups<D, A>)
+        self.held = true
+
+    # Take changes again after `hold_changes`.
+    pub fn resume_changes(self: @&Groups<D, A>)
+        self.held = false
+
+    # True from `hold_changes` until `resume_changes`.
+    pub fn is_held(self: @Groups<D, A>) -> bool
+        self.held
 
     # True when file records and log records are written sealed: under the
     # machine key or the dataset's, or locked without the dataset's.
@@ -640,6 +662,26 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # Frees made but not yet applied: they wait FREE_DELAY groups.
     pub fn pending_frees(self: @Groups<D, A>) -> i64
         self.frees.len()
+
+    # The frees the committed groups made and no group has applied yet.
+    pub fn committed_frees(self: @Groups<D, A>) -> Vec<DeferredFree>
+        var out: Vec<DeferredFree> = vec_new<DeferredFree>()
+        let open: u64 = self.open_txg()
+        for i in 0..self.frees.len()
+            if self.frees[i].txg < open
+                out.push(self.frees[i])
+        out
+
+    # The entry of its own key table the selected dataset seals under, and
+    # whether it has sealed anything since the key was loaded; None when it
+    # seals under no key of its own.
+    pub fn own_writer(self: @Groups<D, A>) -> Option<EntrySpent>
+        let set: @DatasetTree = @self.sets[self.at]
+        var found: EntrySpent = set.keys.own_writer()?
+        match set.tree.sealer()
+            Some(node) => found.spent = found.spent or (self.at != 0 and node.has_sealed())
+            None => pass
+        Some(found)
 
     pub fn device(self: @&Groups<D, A>) -> @&D
         @&self.dev
@@ -1435,7 +1477,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # the id returned that takes no change: locked, until `load_keys` and
     # `unlock` as `open_dataset` leaves one. NoSnapshot when the pool has none.
     pub fn open_view(self: @&Groups<D, A>, id: SnapshotId) -> Result<u64, TxgError>
+        let view: u64 = self.next_view
+        self.open_view_as(id, view)?
+        Ok(view)
+
+    # `open_view` under the id `view`, which an earlier Groups of the pool
+    # gave it. NoDataset when that is no view's id, or is taken.
+    pub fn open_view_as(self: @&Groups<D, A>, id: SnapshotId, view: u64) -> Result<(), TxgError>
         self.check_set(0)?
+        if not is_view_id(view) or view == U64_MAX or self.index_of(view).is_some()
+            return Err(TxgError.NoDataset(view))
         let root: @&Tree = @&self.sets[0].tree
         let found = via_deadlist<Option<SnapshotItem>>(snapshot_get(root, @&self.dev, id))?
         let item: SnapshotItem = match found
@@ -1443,12 +1494,12 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             None => return Err(TxgError.NoSnapshot(id))
         if not item.is_living()
             return Err(TxgError.NoSnapshot(id))
-        let view: u64 = self.next_view
-        self.next_view += 1
+        if view >= self.next_view
+            self.next_view = view + 1
         let tree: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
         self.adopt(view, DatasetKind.User, id.taken, tree, Some(item.root))
         self.sets[self.at].view = Some(id)
-        Ok(view)
+        Ok(())
 
     # Drop the selected view, wiped, and select the root tree. A dataset that
     # is no view stays, and stays selected.
@@ -1608,7 +1659,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.sync()
 
     fn check_writable(self: @Groups<D, A>) -> Result<(), TxgError>
-        if self.read_only
+        if self.read_only or self.held
             return Err(TxgError.ReadOnly)
         Ok(())
 

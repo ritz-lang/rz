@@ -75,6 +75,7 @@ import goliath.chunk_map { ChunkMap, device_index, map_read_copy, map_write_copy
 import goliath.chunk_table { ChunkTable }
 import goliath.tree { NodeStore, NodeFault, StoreError, gang_header_any }
 import goliath.gang { GangHeader }
+import goliath.held_writes { HeldRun, HeldWrites }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
@@ -241,6 +242,7 @@ pub struct PoolDevices<D>
     scanning: bool              # a block no copy holds is looked for by hash (salvage)
     scan: BlockScan
     named_keys: Vec<NamedKey>   # each key index a block of the held states names, by dataset
+    held: Option<HeldWrites>    # Some while nothing may reach the devices: what was written since
 
 impl<D: LabelDevice> PoolDevices<D>
     # The devices of a salvage mount of state `next`, its blocks placed by
@@ -266,6 +268,7 @@ impl<D: LabelDevice> PoolDevices<D>
             scanning: scanning,
             scan: BlockScan.new(),
             named_keys: vec_new<NamedKey>(),
+            held: None,
         }
 
     pub fn count(self: @PoolDevices<D>) -> i64
@@ -390,7 +393,44 @@ impl<D: LabelDevice> PoolDevices<D>
     fn read_one(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
         if self.copy_absent(copy, at)
             return Err(StoreError.Io)
+        match @self.held
+            Some(writes) =>
+                let held: i64 = writes.count(at, into)
+                if held * BLOCK_SIZE < into.len
+                    self.read_device(copy, at, into)?
+                if held > 0
+                    writes.read_over(at, into)
+                Ok(())
+            None => self.read_device(copy, at, into)
+
+    fn read_device(
+        self: @PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        into: [u8],
+    ) -> Result<(), StoreError>
         map_read_copy<D>(@self.map, span_from_vec<D>(@self.devs), copy, at, into)
+
+    # Let nothing reach the devices until `release_writes`: a block written
+    # is kept in memory and read from there, and a flush, a commit and a
+    # label's change are refused ReadOnly.
+    pub fn hold_writes(self: @&PoolDevices<D>)
+        self.held = Some(HeldWrites.new())
+
+    # True from `hold_writes` until `release_writes`.
+    pub fn holds_writes(self: @PoolDevices<D>) -> bool
+        self.held.is_some()
+
+    # Write what `hold_writes` kept back, and hold nothing from here on. A
+    # commit is what makes it durable, as for any block.
+    pub fn release_writes(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        let runs: Vec<HeldRun> = match @&self.held
+            Some(writes) => writes.take_runs()
+            None => return Ok(())
+        self.held = None
+        for i in 0..runs.len()
+            self.write_every(runs[i].at, runs[i].bytes[0..runs[i].bytes.len()])?
+        Ok(())
 
     # Write `from` to every copy of the blocks at `at` on a present device.
     # A device that fails is dropped while another holds the block; Io when
@@ -398,6 +438,11 @@ impl<D: LabelDevice> PoolDevices<D>
     fn write_every(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         if self.read_only
             return Err(StoreError.ReadOnly)
+        match @&self.held
+            Some(writes) =>
+                writes.write(at, from)
+                return Ok(())
+            None => pass
         var landed: i64 = 0
         for c in 0..self.map.copies(at)
             if self.copy_absent(c, at)
@@ -619,6 +664,8 @@ impl<D: LabelDevice> RecordStore for PoolDevices<D>
 impl<D: LabelDevice> RootSink for PoolDevices<D>
     # The queued repairs, then a flush of every present device.
     fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        if self.held.is_some()
+            return Err(StoreError.ReadOnly)
         self.write_repairs()?
         self.drop_unflushable()?
         Ok(())
@@ -627,7 +674,7 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
     # durable before the first commit that needs it: that commit's flush
     # comes before its uberblock.
     fn mark_feature(self: @&PoolDevices<D>, feature: u64) -> Result<(), StoreError>
-        if self.read_only
+        if self.read_only or self.held.is_some()
             return Err(StoreError.ReadOnly)
         for d in 0..self.devs.len()
             if not self.present[d]
@@ -659,7 +706,7 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         table: Option<FreeRun>,
         keys: Option<Edge>,
     ) -> Result<(), StoreError>
-        if self.read_only
+        if self.read_only or self.held.is_some()
             return Err(StoreError.ReadOnly)
         var u: Uberblock = self.next
         u.txg = txg
@@ -869,7 +916,7 @@ fn newest_whole<D: LabelDevice + NodeStore>(
     None
 
 # How a state is opened as groups.
-struct Opening
+pub struct Opening
     newest: Uberblock           # the newest state on disk
     last: Committed             # what the groups continue from
     read_only: bool
@@ -879,6 +926,7 @@ struct Opening
     present: Vec<bool>          # per device: its labels verified at mount
     markers: bool               # the pool records commit markers
     resilvered: Resilvered      # what the mount's resilver of devices behind did
+    keys_written: bool          # the key table the sealers write under is the newest state's own
 
 # The readers of a pool mounted under `key`: Some for a sealed pool, from
 # the key table the newest state `uber` names, after checking `key` against
@@ -948,7 +996,6 @@ fn open_with<D: LabelDevice + NodeStore>(
     readers: Option<PoolKeys>,
 ) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
     var space: PoolSpace = mapped
-    let map: ChunkMap = space.chunk_map()
     for s in 0..reach.held.len()
         let log_runs: @Vec<BlockRun> = @reach.held[s].held.log_runs
         for r in 0..log_runs.len()
@@ -957,6 +1004,33 @@ fn open_with<D: LabelDevice + NodeStore>(
                 Ok(_) => pass
                 Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
     let sealers: Option<PoolKeys> = mount_sealers(key, readers, @reach, @space.table, @opening)?
+    let read_only: bool = opening.read_only
+    var g = groups_on<D>(devs, space, ring, opening, sealers, keys_named(@reach.held))?
+    for s in 0..reach.states.len() - 1
+        let newer: @Held = @reach.held[s].held
+        let older: @Held = @reach.held[s + 1].held
+        for r in 0..older.runs.len()
+            let run = older.runs[r]
+            if not newer.has(run.start)
+                let at: Laddr = Laddr { block: run.start as u64 }
+                g.free_made_in(reach.states[s].txg, at, run.count as u64)
+    if read_only
+        g.refuse_writes()
+    Ok(g)
+
+# Groups over `devs` and `mapped` from the state `opening.last` names, which
+# open and seal with `sealers`. `named` is each key index a block of the pool
+# may name.
+pub fn groups_on<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    mapped: PoolSpace,
+    ring: Ring,
+    opening: Opening,
+    sealers: Option<PoolKeys>,
+    named: Vec<NamedKey>,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    var space: PoolSpace = mapped
+    let map: ChunkMap = space.chunk_map()
     let pool: PoolDevices<D> = PoolDevices {
         devs: devs,
         map: map,
@@ -971,36 +1045,29 @@ fn open_with<D: LabelDevice + NodeStore>(
         renew_lineage: opening.forked,
         scanning: false,
         scan: BlockScan.new(),
-        named_keys: keys_named(@reach.held),
+        named_keys: named,
+        held: None,
     }
     let opened = match sealers
         Some(w) =>
             if not opening.read_only
                 let at: Option<Laddr> = opening.key_table
-                let keys = SpaceKeys { sealer: w.space, table: w.table, at: at, written: false }
+                let keys = SpaceKeys {
+                    sealer: w.space, table: w.table, at: at, written: opening.keys_written,
+                    successor: None
+                }
                 space.keys = Some(keys)
             let records: RecordKeys = RecordKeys { data: w.data, log: w.log }
             groups_open_sealed(pool, space, POOL_TREE, HashId.Blake3, opening.last, w.node, records)
         None => groups_open(pool, space, POOL_TREE, HashId.Blake3, opening.last)
-    var g: Groups<PoolDevices<D>, PoolSpace> = match opened
-        Ok(o) => o
-        Err(why) => return Err(MountError.Txg(why))
-    for s in 0..reach.states.len() - 1
-        let newer: @Held = @reach.held[s].held
-        let older: @Held = @reach.held[s + 1].held
-        for r in 0..older.runs.len()
-            let run = older.runs[r]
-            if not newer.has(run.start)
-                let at: Laddr = Laddr { block: run.start as u64 }
-                g.free_made_in(reach.states[s].txg, at, run.count as u64)
-    if opening.read_only
-        g.refuse_writes()
-    Ok(g)
+    match opened
+        Ok(g) => Ok(g)
+        Err(why) => Err(MountError.Txg(why))
 
 # The last group present device `d` holds every block of: the newest
 # state its own labels hold and, when the pool records them, no later than
 # its commit marker in `newest`.
-fn device_since(rings: @RingSlots, d: i64, newest: @Uberblock, markers: bool) -> u64
+pub fn device_since(rings: @RingSlots, d: i64, newest: @Uberblock, markers: bool) -> u64
     let own: u64 = rings.newest_on(d)
     if markers and newest.markers[d] < own
         return newest.markers[d]
@@ -1086,7 +1153,7 @@ fn read_write<D>(mounted: Mounted<D>) -> Result<Groups<PoolDevices<D>, PoolSpace
         MountMode.Partial(missing) => Err(MountError.Damaged(missing.fault))
 
 # What the labels of a pool's devices say, before any state is walked.
-struct HeldStates
+pub struct HeldStates
     label: PoolLabel
     present: Vec<bool>          # per device: its labels verified
     markers: bool               # the pool records commit markers
@@ -1096,7 +1163,12 @@ struct HeldStates
     states: Vec<Uberblock>      # the held states, newest first
     readers: Option<PoolKeys>   # what a sealed pool opens with
 
-fn find_states<D: LabelDevice>(set: [D], key: Option<@MachineKey>) -> Result<HeldStates, MountError>
+# Read the labels of `set`, and check `key` against them: every state the
+# pool holds. Nothing is written.
+pub fn find_states<D: LabelDevice>(
+    set: [D],
+    key: Option<@MachineKey>,
+) -> Result<HeldStates, MountError>
     match pool_devices<D>(set)
         Ok(_) => pass
         Err(why) => return Err(MountError.Pool(why))
@@ -1159,6 +1231,7 @@ fn mount_writable<D: LabelDevice + NodeStore>(
         present: found.present.clone(),
         markers: found.markers,
         resilvered: Resilvered { examined: 0, copied: 0 },
+        keys_written: false,
     }
     let markers_before: [16]u64 = uber.markers
     let pages: Vec<PageCopy> = loaded.pages()
@@ -1235,6 +1308,7 @@ fn open_frozen<D: LabelDevice + NodeStore>(
         present: found.present.clone(),
         markers: found.markers,
         resilvered: Resilvered { examined: 0, copied: 0 },
+        keys_written: false,
     }
     open_with<D>(devs, space, found.ring, opening, reach, key, found.readers)
 
@@ -1348,6 +1422,7 @@ fn rollback_under<D: LabelDevice + NodeStore>(
         present: found.present.clone(),
         markers: found.markers,
         resilvered: Resilvered { examined: 0, copied: 0 },
+        keys_written: false,
     }
     # No bitmap page: the rollback's commit writes every one to every device.
     opening.resilvered = resilver_behind<D>(

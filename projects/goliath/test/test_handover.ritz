@@ -1,0 +1,265 @@
+# What the layers under a handover (handover.ritz) promise one by one: the
+# key table, the space map, the groups and the devices.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE }
+import goliath.handover { StateMark, state_mark }
+import goliath.pool_key {
+    KeyError, KeyTable, Keyring, MachineKey, MAX_KEY_ENTRIES, PoolKeys
+}
+import goliath.ref { Laddr }
+import goliath.snapshot_item { SnapshotId }
+import goliath.tree { StoreError }
+import goliath.txg { TxgError }
+import goliath.uberblock { Uberblock, uberblock_slot }
+import test.support.homes {
+    Vol, commit_now, held, logged, ok, put, salt, two_homes
+}
+import test.support.sealed_pool { machine_key, sealed_set, unlocked }
+import test.support.sealers { dataset_writers }
+
+[[test]]
+fn test_key_table_holds_a_salt_until_its_entry_goes() -> i32
+    var table: KeyTable = KeyTable.new()
+    assert not table.holds_salt(salt(1)), "an empty one has none"
+    assert table.add(salt(1)).unwrap() == 1 and table.add(salt(2)).unwrap() == 2, "two entries"
+    assert table.holds_salt(salt(1)) and table.holds_salt(salt(2)), "both"
+    table.remove(1)
+    assert not table.holds_salt(salt(1)) and table.holds_salt(salt(2)), "the other stays"
+    table.remove(9)
+    assert table.len() == 1, "no such entry"
+    0
+
+[[test]]
+fn test_pool_keys_under_a_recorded_entry() -> i32
+    let master: MachineKey = machine_key()
+    var table: KeyTable = KeyTable.new()
+    let index: u32 = table.add(salt(1)).unwrap()
+    match PoolKeys.under(@master, @table, index)
+        Ok(keys) =>
+            assert keys.node.key_index() == index, "seals under it"
+            assert keys.table.len() == 1, "and adds none"
+        Err(_) =>
+            assert false, "the table has the entry"
+    match PoolKeys.under(@master, @table, index + 1)
+        Ok(_) =>
+            assert false, "the table lacks it"
+        Err(why) =>
+            match why
+                KeyError.NoEntry => pass
+                _ =>
+                    assert false, "NoEntry"
+    0
+
+[[test]]
+fn test_keyring_tells_whether_its_writer_sealed() -> i32
+    var ring: Keyring = Keyring.plain()
+    assert ring.own_writer().is_none(), "no dataset key"
+    ring.load(Some(dataset_writers(3, salt(3))))
+    assert not spent(@ring), "nothing sealed"
+    let text: [8]u8 = [7; 8]
+    var sealed: Vec<u8> = vec_zeroed<u8>(8)
+    match ring.writer()
+        Ok(found) =>
+            match found
+                Some(keys) =>
+                    assert keys.log.seal(@text, @text, sealed[0..8]).is_ok(), "seals"
+                None =>
+                    assert false, "a writer"
+        Err(_) =>
+            assert false, "a writer"
+    assert spent(@ring), "a log record counts"
+    ring.load(None)
+    assert ring.own_writer().is_none(), "locked"
+    0
+
+[[test_helper]]
+fn spent(ring: @Keyring) -> bool
+    match ring.own_writer()
+        Some(entry) => entry.spent
+        None =>
+            assert false, "a writer"
+            false
+
+[[test]]
+fn test_space_records_one_successor_at_a_time() -> i32
+    var v: Vol = logged(unlocked(sealed_set(1), 2))
+    commit_now(@&v)
+    let mine: u32 = v.groups().space().writer().unwrap()
+    assert v.groups().space().record_successor(salt(20)).is_ok(), "recorded"
+    let next: u32 = v.groups().space().successor().unwrap()
+    assert next > mine, "an entry of its own"
+    match v.groups().space().record_successor(salt(21))
+        Ok(_) =>
+            assert v.groups().space().successor().unwrap() == next, "in the first one's place"
+        Err(_) =>
+            assert false, "recorded again"
+    v.groups().space().forget_successor()
+    assert v.groups().space().successor().is_none(), "forgotten"
+    match v.groups().space().record_successor(writers_salt(@&v))
+        Ok(_) =>
+            assert false, "a salt in use is refused"
+        Err(why) =>
+            match why
+                KeyError.SaltReused => pass
+                _ =>
+                    assert false, "SaltReused"
+    0
+
+# The salt this mount of `v` seals under.
+[[test_helper]]
+fn writers_salt(v: @&Vol) -> [16]u8
+    let index: u32 = v.groups().space().writer().unwrap()
+    match @v.groups().space().keys
+        Some(k) =>
+            match k.table.entry(index)
+                Some(entry) => return entry.salt
+                None => pass
+        None => pass
+    assert false, "the mount has an entry"
+    [0; 16]
+
+[[test]]
+fn test_space_refuses_a_successor_its_table_has_no_room_for() -> i32
+    var v: Vol = logged(unlocked(sealed_set(1), 2))
+    commit_now(@&v)
+    match @&v.groups().space().keys
+        Some(k) =>
+            while k.table.len() < MAX_KEY_ENTRIES
+                var fresh: [16]u8 = [0xEE; 16]
+                fresh[0] = k.table.len() as u8
+                assert k.table.add(fresh).is_ok(), "room"
+        None =>
+            assert false, "a sealed pool"
+    assert not v.groups().space().has_key_room(), "full"
+    match v.groups().space().record_successor(salt(22))
+        Ok(_) =>
+            assert false, "no room"
+        Err(why) =>
+            match why
+                KeyError.TableFull => pass
+                _ =>
+                    assert false, "TableFull"
+    0
+
+[[test]]
+fn test_space_of_a_plain_pool_has_no_successor() -> i32
+    var v: Vol = two_homes(1)
+    assert v.groups().space().has_key_room(), "there is no table to fill"
+    assert v.groups().space().record_successor(salt(23)).is_ok(), "nothing to record"
+    assert v.groups().space().successor().is_none(), "nor recorded"
+    assert v.groups().space().writer().is_none(), "it seals nothing"
+    v.groups().space().forget_successor()
+    0
+
+[[test]]
+fn test_groups_held_refuse_changes_and_keep_what_they_have() -> i32
+    var v: Vol = two_homes(1)
+    put(@&v, "/w", 100, 1)
+    v.groups().hold_changes()
+    assert v.groups().is_held() and v.groups().is_dirty(), "the change stays"
+    match v.groups().commit()
+        Ok(_) =>
+            assert false, "no commit"
+        Err(why) =>
+            match why
+                TxgError.ReadOnly => pass
+                _ =>
+                    assert false, "ReadOnly"
+    v.groups().resume_changes()
+    assert not v.groups().is_held(), "taken again"
+    commit_now(@&v)
+    0
+
+[[test]]
+fn test_groups_list_only_the_frees_a_commit_made() -> i32
+    var v: Vol = two_homes(1)
+    put(@&v, "/s", 5000, 9)
+    commit_now(@&v)
+    let made: i64 = v.groups().committed_frees().len()
+    assert made > 0, "the old file and the old tree"
+    ok(v.remove("/s", 5))
+    let state: u64 = v.groups().open_txg()
+    let listed = v.groups().committed_frees()
+    for i in 0..listed.len()
+        assert listed[i].txg < state, "none of the open group's"
+    0
+
+[[test]]
+fn test_groups_open_a_view_only_under_a_free_views_id() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("s1"))
+    let view: u64 = v.open_snapshot("s1").unwrap()
+    let of: SnapshotId = v.sets[v.at].view.unwrap()
+    no_dataset(v.groups().open_view_as(of, view))
+    no_dataset(v.groups().open_view_as(of, 1))
+    no_dataset(v.groups().open_view_as(of, 0xFFFFFFFFFFFFFFFF))
+    assert v.groups().open_view_as(of, view + 5).is_ok(), "a free one"
+    assert v.groups().next_view == view + 6, "the next is past it"
+    0
+
+[[test_helper]]
+fn no_dataset(r: Result<(), TxgError>)
+    match r
+        Ok(_) =>
+            assert false, "the id is refused"
+        Err(why) =>
+            match why
+                TxgError.NoDataset(_) => pass
+                _ =>
+                    assert false, "NoDataset"
+
+[[test]]
+fn test_pool_devices_keep_writes_back_until_they_are_released() -> i32
+    var v: Vol = two_homes(1)
+    let dev = v.groups().device()
+    assert not dev.holds_writes(), "writes go out"
+    dev.hold_writes()
+    assert dev.holds_writes(), "until held"
+    let before: i64 = dev.devs[0].sim.write_count()
+    let zeros: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let bytes: [u8] = zeros[0..BLOCK_SIZE]
+    let at: Laddr = Laddr { block: 4000 }
+    assert dev.write_every(at, bytes).is_ok(), "taken"
+    read_only(dev.flush())
+    read_only(dev.mark_feature(1))
+    assert dev.devs[0].sim.write_count() == before, "nothing went out"
+    assert dev.release_writes().is_ok(), "released"
+    assert dev.devs[0].sim.write_count() == before + dev.map.copies(at), "every copy"
+    assert dev.release_writes().is_ok(), "nothing more to release"
+    assert dev.flush().is_ok() and not dev.holds_writes(), "as before"
+    0
+
+[[test_helper]]
+fn read_only(r: Result<(), StoreError>)
+    match r
+        Ok(_) =>
+            assert false, "held back"
+        Err(why) =>
+            match why
+                StoreError.ReadOnly => pass
+                _ =>
+                    assert false, "ReadOnly"
+
+[[test]]
+fn test_state_mark_names_the_state_by_group_slot_and_hash() -> i32
+    var v: Vol = two_homes(1)
+    let one: Uberblock = v.groups().device().newest()
+    commit_change(@&v)
+    let two: Uberblock = v.groups().device().newest()
+    let a: StateMark = state_mark(@one).unwrap()
+    let b: StateMark = state_mark(@two).unwrap()
+    assert a.txg == one.txg and b.txg == two.txg, "the group"
+    assert a.slot == uberblock_slot(one.txg), "its slot"
+    let x: [u8] = @a.hash.bytes
+    let y: [u8] = @b.hash.bytes
+    assert not x.eq(@y), "another hash"
+    0
+
+[[test_helper]]
+fn commit_change(v: @&Vol)
+    put(v, "/w", 100, 1)
+    commit_now(v)

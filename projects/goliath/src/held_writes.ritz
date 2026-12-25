@@ -1,0 +1,57 @@
+# held_writes: the blocks a pool's writer has written but must not put on the
+# device yet, kept in memory in their place.
+#
+# A service that takes a pool over from another (adopt.ritz) replays its
+# intent log before it may write. The records and gang headers that replay
+# writes wait here: a read of one of their blocks takes the bytes from here,
+# and once the pool may be written they go out in the order they came.
+
+import ritzlib.gvec { Vec, vec_new, vec_from_span }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.option { Option }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+
+# Whole blocks written at `at`.
+pub struct HeldRun
+    at: Laddr
+    bytes: Vec<u8>
+
+pub struct HeldWrites
+    runs: Vec<HeldRun>          # in the order written
+    newest: HashMapI64          # block -> the run that wrote it last
+
+impl HeldWrites
+    pub fn new() -> HeldWrites
+        HeldWrites { runs: vec_new<HeldRun>(), newest: hashmap_i64_new() }
+
+    # Keep `bytes`, whole blocks, as what the blocks at `at` hold.
+    pub fn write(self: @&HeldWrites, at: Laddr, bytes: [u8])
+        for b in 0..bytes.len / BLOCK_SIZE
+            self.newest.insert(at.block as i64 + b, self.runs.len())
+        self.runs.push(HeldRun { at: at, bytes: vec_from_span<u8>(bytes) })
+
+    # How many of the blocks at `at` that `into` spans are held here.
+    pub fn count(self: @HeldWrites, at: Laddr, into: [u8]) -> i64
+        var n: i64 = 0
+        for b in 0..into.len / BLOCK_SIZE
+            if self.newest.contains(at.block as i64 + b)
+                n += 1
+        n
+
+    # Copy each block held here of those at `at` over its place in `into`.
+    pub fn read_over(self: @HeldWrites, at: Laddr, into: [u8])
+        for b in 0..into.len / BLOCK_SIZE
+            let block: i64 = at.block as i64 + b
+            match self.newest.get(block)
+                Some(r) =>
+                    let run: @HeldRun = @self.runs[r]
+                    let from: i64 = (block - run.at.block as i64) * BLOCK_SIZE
+                    let to: [u8] = into[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE]
+                    to.copy_from(run.bytes[from..from + BLOCK_SIZE])
+                None => pass
+
+    # Every write kept, in order; none is held from here on.
+    pub fn take_runs(self: @&HeldWrites) -> Vec<HeldRun>
+        self.newest.clear()
+        self.runs.take()

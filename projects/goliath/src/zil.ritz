@@ -85,13 +85,33 @@ pub struct IntentLog
     pending: Vec<Pending>
     pending_bytes: i64      # the encoded bytes `pending` holds
     stream_txg: u64         # the group of the newest record buffered
-    anchored: bool          # a committed head names this chain
+    anchored: bool          # a committed head names this chain, and any mount can open its blocks
     failed: bool
 
 # Where a block falls in the batch it is written in.
 enum BatchPart
     Inner
     Last
+
+# A write replay applied: `data` at `offset` of inode `ino` of `dataset`.
+pub struct ReplayedWrite
+    dataset: u64
+    ino: u64
+    offset: u64
+    data: [u8]                  # valid during the call only
+
+# Who is told of each write a replay applies, in the log's order, after the
+# tree took it: a caller that keeps files' bytes of its own copies the write
+# into them, or, where they already hold it, only marks them changed.
+pub trait ReplaySink
+    fn replayed(self: @&Self, write: @ReplayedWrite)
+
+# A caller that keeps no bytes of its own.
+pub struct NoSink
+
+impl ReplaySink for NoSink
+    fn replayed(self: @&NoSink, write: @ReplayedWrite)
+        pass
 
 # A log opened by replay, and how many operations it applied.
 pub struct LogReplay
@@ -138,6 +158,35 @@ impl IntentLog
     # True when a log write failed since the last commit.
     pub fn is_failed(self: @IntentLog) -> bool
         self.failed
+
+    # Where the chain continues.
+    pub fn end(self: @IntentLog) -> LogHead
+        self.at
+
+    # The blocks the log holds: those taken since the committed head.
+    pub fn blocks(self: @IntentLog) -> [Laddr]
+        self.held[0..self.held.len()]
+
+    # True when a sync may write this log: its last write did not fail, a
+    # committed head names its chain, and any mount can open its blocks.
+    pub fn is_writable(self: @IntentLog) -> bool
+        self.anchored and not self.failed
+
+    # Have the next sync commit a group instead of writing the log: what the
+    # log's blocks would be sealed under is not durable yet.
+    pub fn await_commit(self: @&IntentLog)
+        self.anchored = false
+
+    # The batches `log_write` wrote are durable: forget what they hold.
+    pub fn flushed(self: @&IntentLog)
+        self.pending.clear()
+        self.pending_bytes = 0
+
+    # A write or the flush of a sync this log took part in failed. Its chain
+    # may hold a batch no flush made durable, so nothing more goes there: the
+    # next commit starts a new one.
+    pub fn give_up(self: @&IntentLog)
+        self.failed = true
 
     # Buffer a record of group `txg`. The first record of a later group
     # follows the GroupClosed of the group before it, which is dropped with
@@ -294,16 +343,29 @@ pub fn log_sync<D: NodeStore + RootSink + RecordStore, A: Space>(
     if not log.anchored
         log_commit(log, g)?
         return Ok(())
-    match write_batch(log, g)
+    match log_batch(log, g)
         Ok(_) =>
-            log.pending.clear()
-            log.pending_bytes = 0
+            log.flushed()
             Ok(())
         Err(why) =>
-            log.failed = true
+            log.give_up()
             Err(why)
 
-fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
+# Write the buffer as one batch and flush it.
+fn log_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+) -> Result<(), LogError>
+    log_write(log, g)?
+    match g.device().flush()
+        Ok(_) => Ok(())
+        Err(why) => Err(LogError.Store(why))
+
+# Write the buffer of a log that `is_writable` as one batch, without the
+# flush that makes it durable: a sync of several datasets writes each log,
+# then flushes once. Each log of that sync is then told `flushed`, or, when
+# any write or the flush failed, `give_up`.
+pub fn log_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     log: @&IntentLog,
     g: @&Groups<D, A>,
 ) -> Result<(), LogError>
@@ -320,9 +382,6 @@ fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
             i += 1
         let part: BatchPart = if i == log.pending.len() then BatchPart.Last else BatchPart.Inner
         write_block(log, g, batch, part, payload[0..used])?
-    match g.device().flush()
-        Ok(_) => pass
-        Err(why) => return Err(LogError.Store(why))
     log.batch = batch
     Ok(())
 
@@ -456,9 +515,19 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
     h: @H,
     pool_id: [16]u8,
 ) -> Result<LogReplay, LogError>
-    let key: [17]u8 = log_head_key()
-    let stored: Option<Vec<u8>> = via_txg(g.get(@key))?
-    let value: Vec<u8> = match stored
+    var sink: NoSink = NoSink {}
+    log_replay_to(g, h, pool_id, @&sink)
+
+# `log_replay`, telling `sink` of each write it applies.
+pub fn log_replay_to<
+    D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash, S: ReplaySink
+>(
+    g: @&Groups<D, A>,
+    h: @H,
+    pool_id: [16]u8,
+    sink: @&S,
+) -> Result<LogReplay, LogError>
+    let value: Vec<u8> = match stored_head(g)?
         Some(v) => v
         None => return log_start(g, pool_id)
     let head: LogHead = match log_head_decode(value[0..value.len()])
@@ -475,7 +544,7 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
                 return Err(LogError.Broken(gap.at))
             true
         Torn | Reserved => false
-    let replay: Replaying = replay_walk(g, h, @walk, mounted, cut, @pool_id)?
+    let replay: Replaying = replay_walk(g, h, @walk, mounted, cut, @pool_id, sink)?
     var log: IntentLog = IntentLog {
         pool_id: pool_id,
         at: walk.end,
@@ -484,7 +553,7 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
         pending: vec_new<Pending>(),
         pending_bytes: 0,
         stream_txg: 0,
-        anchored: true,
+        anchored: not g.space().owes_keys(),
         failed: outlived,
     }
     # A new head is not cut, and past what the cut left out.
@@ -494,6 +563,79 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
         Some(at) => Some(at)
         None => if cut.is_some() then walk.damaged() else walk.torn()
     Ok(LogReplay { log: log, applied: replay.applied, torn: torn })
+
+# The selected dataset's committed log head item.
+fn stored_head<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+) -> Result<Option<Vec<u8>>, LogError>
+    let key: [17]u8 = log_head_key()
+    via_txg(g.get(@key))
+
+# Open the selected dataset's log where another writer stopped, `end` being
+# where its chain continues, and apply what the chain holds past the
+# committed state to the open group, telling `sink` of each write. No commit:
+# the log goes on from `end` as if this writer had written it. None, before
+# anything is applied, when the chain does not end at `end` with a whole
+# batch, a block of it is not allocated, or a rollback cut it: the device is
+# not as the other writer left it.
+pub fn log_resume<
+    D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash, S: ReplaySink
+>(
+    g: @&Groups<D, A>,
+    h: @H,
+    pool_id: [16]u8,
+    end: @LogHead,
+    sink: @&S,
+) -> Result<Option<LogReplay>, LogError>
+    let value: Vec<u8> = match stored_head(g)?
+        Some(v) => v
+        None => return Ok(None)
+    let head: LogHead = match log_head_decode(value[0..value.len()])
+        Ok(hd) => hd
+        Err(why) => return Err(LogError.Format(why))
+    let walk: LogWalk = log_walk<D>(g.device(), @pool_id, @head)
+    let blocks: Vec<Laddr> = walk.reach(@head)
+    let batch: Option<u64> = whole_batches(@walk)
+    let cut: bool = log_head_last(value[0..value.len()]).is_some()
+    if cut or batch.is_none() or not same_place(@walk.end, end) or not all_held(g, @blocks)
+        return Ok(None)
+    let mounted: u64 = g.dataset_txg()
+    let replay: Replaying = replay_walk(g, h, @walk, mounted, None, @pool_id, sink)?
+    let log: IntentLog = IntentLog {
+        pool_id: pool_id,
+        at: walk.end,
+        batch: batch.unwrap_or(0),
+        held: blocks,
+        pending: vec_new<Pending>(),
+        pending_bytes: 0,
+        stream_txg: 0,
+        anchored: not g.space().owes_keys(),
+        failed: false,
+    }
+    Ok(Some(LogReplay { log: log, applied: replay.applied, torn: None }))
+
+# The number of the last batch of `walk`, 0 for a chain of no blocks; None
+# when the chain ends inside a batch, or in a block a sync had made durable.
+fn whole_batches(walk: @LogWalk) -> Option<u64>
+    match @walk.stop
+        LogEnd.Broken(_) => return None
+        Torn | Reserved => pass
+    let n: i64 = walk.blocks.len()
+    if n == 0
+        return Some(0)
+    let last: @LogBlock = @walk.blocks[n - 1].header
+    if last.ends_batch then Some(last.batch) else None
+
+fn same_place(a: @LogHead, b: @LogHead) -> bool
+    let x: [u8] = @a.previous.bytes
+    let y: [u8] = @b.previous.bytes
+    a.at.block == b.at.block and a.sequence == b.sequence and x.eq(@y)
+
+fn all_held<D: NodeStore + RootSink, A: Space>(g: @&Groups<D, A>, blocks: @Vec<Laddr>) -> bool
+    for i in 0..blocks.len()
+        if not g.space().holds(blocks[i], 1)
+            return false
+    true
 
 # A new chain of the selected dataset, its first block at `at`.
 fn chain_start<D: NodeStore + RootSink, A: Space>(
@@ -624,13 +766,16 @@ enum BlockReplay
 # The first group is the one after `mounted`, except in a dataset beside the
 # root tree: the pool commits groups that change nothing of it, so the first
 # group past `mounted` the log names is the next that did.
-fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+fn replay_walk<
+    D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash, S: ReplaySink
+>(
     g: @&Groups<D, A>,
     h: @H,
     walk: @LogWalk,
     mounted: u64,
     last: Option<u64>,
     pool_id: [u8],
+    sink: @&S,
 ) -> Result<Replaying, LogError>
     let started: bool = g.dataset() == SYSTEM_DATASET
     var at: Replaying = Replaying {
@@ -654,9 +799,9 @@ fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
                     return Ok(at)
             match opened
                 Some(plain) =>
-                    step = replay_block(g, h, span_from_vec<u8>(@plain), @&at)?
+                    step = replay_block(g, h, span_from_vec<u8>(@plain), @&at, sink)?
                 None =>
-                    step = replay_block(g, h, span_from_vec<u8>(@block.payload), @&at)?
+                    step = replay_block(g, h, span_from_vec<u8>(@block.payload), @&at, sink)?
             match step
                 BlockReplay.Stop => return Ok(at)
                 BlockReplay.Next => pass
@@ -664,11 +809,14 @@ fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     Ok(at)
 
 # Apply the records `records` of one block from where `at` is, moving it on.
-fn replay_block<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+fn replay_block<
+    D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash, S: ReplaySink
+>(
     g: @&Groups<D, A>,
     h: @H,
     records: [u8],
     at: @&Replaying,
+    sink: @&S,
 ) -> Result<BlockReplay, LogError>
     var each: LogRecords = LogRecords.new(records)
     loop
@@ -692,3 +840,8 @@ fn replay_block<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
             LogEntry.Op(op) =>
                 if replay_op(g, h, @op)?
                     at.applied += 1
+                    match write_of(@op)
+                        Some(w) => sink.replayed(@ReplayedWrite {
+                            dataset: g.dataset(), ino: w.ino, offset: w.offset, data: w.data
+                        })
+                        None => pass
