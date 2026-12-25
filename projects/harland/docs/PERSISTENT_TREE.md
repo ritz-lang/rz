@@ -136,8 +136,8 @@ disk either.
 
 `/tmp` and `/run` are RAM, both made by the kernel at boot. `/tmp` is
 anyone's scratch space (mode 01777). `/run` (0755) is what the running
-system keeps until reboot: svcd's log, binary copies and request queue, and
-the overrides in `/run/etc`.
+system keeps until reboot: svcd's log and binary copies, and the
+overrides in `/run/etc`.
 
 Each one's files' bytes are counted on their own (`RamMounts` in
 `fs/ram_cap.ritz`): a commit or a write that would take them past the cap
@@ -334,9 +334,6 @@ a store. A saved store that cannot be read stops authd: falling back would
 bring back a password someone changed. No session reaches either directory:
 `/var/lib` is outside its view, and `session_view` makes `/etc/authd` a
 mount of its own, which the view's `/etc` does not reach.
-
-svcd's request queue for a services directory in `/etc` is
-`/run/svcd/requests/<that directory's path>`.
 
 `tools/test_login_boot.sh` is the acceptance: `/etc` refuses writes, both
 overrides win in order and fall back, and after a reboot the account added

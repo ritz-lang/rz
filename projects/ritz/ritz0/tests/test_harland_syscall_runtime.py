@@ -156,6 +156,10 @@ AREAS = {
     # ResolverServe (237) and ResolverAttach (238): the resolver exchange.
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
+    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
+    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    "service": ["sys_service_serve_handler", "sys_service_handover_handler",
+                "sys_service_connect_handler", "sys_service_narrow_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -253,15 +257,26 @@ def _body(code, fn):
     return m.group(0)
 
 
-@pytest.mark.parametrize("area", sorted(AREAS))
-def test_area_module_defines_its_code(area):
-    path = _area(area)
-    assert path.exists(), f"{path.relative_to(KERNEL_SRC)} does not exist"
-    code = _code(path)
-    missing = sorted(set(AREAS[area]) - set(_fns(code)))
-    assert not missing, f"not defined in {area}.ritz: {missing}"
-    assert not set(VARS.get(area, [])) - _vars(code), sorted(set(VARS.get(area, [])) - _vars(code))
-    assert not set(CONSTS.get(area, [])) - _consts(code), sorted(set(CONSTS.get(area, [])) - _consts(code))
+def test_each_area_module_defines_its_code():
+    """Every area's module exists and holds its handlers, vars and consts. One
+    test over the table: a case per area would spend the suite's cap on text
+    checks (tools/test_budget.toml)."""
+    wrong = []
+    for area in sorted(AREAS):
+        path = _area(area)
+        if not path.exists():
+            wrong.append(f"{path.relative_to(KERNEL_SRC)} does not exist")
+            continue
+        code = _code(path)
+        for kind, want, have in (
+            ("fn", AREAS[area], _fns(code)),
+            ("var", VARS.get(area, []), _vars(code)),
+            ("const", CONSTS.get(area, []), _consts(code)),
+        ):
+            missing = sorted(set(want) - set(have))
+            if missing:
+                wrong.append(f"{area}.ritz defines no {kind} {missing}")
+    assert not wrong, "\n".join(wrong)
 
 
 def test_process_logs_paths_through_klog():
@@ -377,8 +392,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # Fcntl (0x121, an open file's status flags); 138 with WriteNow (0x122,
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
-    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup).
-    assert len(regs) == 142, regs
+    # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup);
+    # 146 with ServiceServe, ServiceHandover, ServiceConnect and
+    # ServiceNarrow (0x305-0x307, 0x408), the service registry.
+    assert len(regs) == 146, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

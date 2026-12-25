@@ -265,9 +265,11 @@ client.
   profile number, READ lets the holder resolve, WRITE gives it the admin
   right and GRANT lets it serve. init is seeded with it (profile 0, every
   right) and every child inherits its parent's.
-- **Serving.** resolvd calls `ResolverServe` (237); it needs GRANT, and is
-  refused while another live process serves.
-- **Attaching.** A client calls `ResolverAttach` (238, `admin` 0 or 1). The
+- **Serving.** resolvd calls `ResolverServe`; it needs GRANT, and is
+  refused while another live process serves. The seat is the name `resolver`
+  in the kernel's registry of services ([SUPERVISOR.md](SUPERVISOR.md)
+  section 6).
+- **Attaching.** A client calls `ResolverAttach` (`admin` 0 or 1). The
   kernel makes a two-page shared object, gives the client a handle, and
   posts `EVENT_ATTACH` on resolvd's inbox with resolvd's handle and, in the
   event's `grant` word, the capability's profile and admin right. No

@@ -1,0 +1,309 @@
+# The service registry: which process serves a name
+# (docs/SUPERVISOR.md section 6).
+#
+# A name has at most one active server and one standby. ServiceConnect gives
+# the active one a channel to the caller, as an ATTACH record on its inbox;
+# ServiceHandover makes the standby active in one step, and the channels
+# made before it stay with the process that got them. Nothing is undone when
+# a server exits: a seat counts only while its holder still has the
+# capability it was taken with, so an exit or a revoke frees the name.
+#
+# A SERVICE capability's object id says which name it is for and the grant
+# word its connections carry (service_object). One for any name is the
+# registry's own authority: init holds it, svcd is seeded it, and
+# ServiceNarrow makes every other from it. A caller without a capability for
+# a name gets NoRight whether or not the name exists.
+#
+# None of the calls is SYS_LOCAL, so everything here runs on the BSP, one
+# call at a time, and the table needs no lock.
+
+import serial { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.errno { Errno }
+import cap.types {
+    CapEntry, CapHandle, CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT,
+    CAP_RIGHT_HANDOVER, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_SERVE, CAP_TYPE_CHANNEL,
+    CAP_TYPE_RESOLVER, CAP_TYPE_SERVICE, SERVICE_ANY_NAME, SERVICE_NAMED, cap_handle_is_valid,
+    cap_handle_pack,
+}
+import cap.table {
+    CapTable, CAP_TABLE_SIZE, cap_process_has, cap_revoke, cap_table_get, cap_table_insert,
+    cap_table_lookup, grantable_rights,
+}
+import ipc.channel {
+    ChannelEndpoint, ChannelPair, channel_close, channel_create, channel_object,
+}
+import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
+import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH }
+
+# The longest name, in bytes.
+pub const SERVICE_NAME_MAX: i64 = 64
+# Distinct names per boot. A name keeps its id until the reboot.
+pub const SERVICES_MAX: i64 = 64
+
+# The name ResolverServe and ResolverAttach work on.
+const RESOLVER_NAME: StrView = "resolver"
+
+const FIRST_NAME_BYTE: u8 = 0x21
+const LAST_NAME_BYTE: u8 = 0x7E
+
+# Why a registry call did nothing.
+pub enum ServiceError
+    BadName         # empty, too long, or not printable ASCII without spaces
+    NoRight         # no capability for the name with the right the call needs
+    Taken           # the seat has a live holder
+    NoServer        # no live active server, or no live standby to hand over to
+    Itself          # the caller is the server it would connect to
+    Busy            # the server's inbox is full
+    NoRoom          # no channel, name or capability slot is free
+
+impl ServiceError
+    # The errno the syscall answers.
+    pub fn errno(self: ServiceError) -> Errno
+        match self
+            BadName => Errno.Inval
+            NoRight => Errno.Perm
+            Taken => Errno.Exist
+            NoServer => Errno.NoDev
+            Itself => Errno.Inval
+            Busy => Errno.Again
+            NoRoom => Errno.NoMem
+
+# A checked service name in the kernel's own memory.
+pub struct ServiceName
+    len: i64
+    bytes: [SERVICE_NAME_MAX]u8
+
+impl ServiceName
+    # A copy of `text`, which may be memory its owner can still write: the
+    # copy is what is checked and used. Err(BadName) for a name no service
+    # may have.
+    pub fn new(text: StrView) -> Result<ServiceName, ServiceError>
+        if text.len <= 0 or text.len > SERVICE_NAME_MAX
+            return Err(ServiceError.BadName)
+        var name: ServiceName = ServiceName { len: text.len, bytes: [0; SERVICE_NAME_MAX] }
+        for i in 0..text.len
+            let byte: u8 = text.get(i)
+            if byte < FIRST_NAME_BYTE or byte > LAST_NAME_BYTE
+                return Err(ServiceError.BadName)
+            name.bytes[i] = byte
+        Ok(name)
+
+    fn view(self: @ServiceName) -> StrView
+        StrView { ptr: @self.bytes[0], len: self.len }
+
+# One name and the pids in its two seats, 0 for nobody.
+struct Service
+    name: ServiceName
+    active: u32
+    standby: u32
+
+# The service with id k + 1 is services[k], for k < services_count.
+var services: [SERVICES_MAX]Service
+var services_count: i64 = 0
+
+# The object id of a SERVICE capability for the service with id `service`,
+# whose connections carry `grant`. Service 0 is any name.
+pub fn service_object(service: u32, grant: u32) -> u64
+    SERVICE_NAMED | ((service as u64) << 32) | grant as u64
+
+# The service id in a registry capability's object id. The mask drops
+# SERVICE_NAMED.
+fn object_service(object_id: u64) -> u32
+    ((object_id >> 32) & 0x7FFFFFFF) as u32
+
+fn find(name: @ServiceName) -> Option<u32>
+    for k in 0..services_count
+        if services[k].name.view().eq(name.view())
+            return Some((k + 1) as u32)
+    None
+
+# The id of `name`, given one when it is new. Only for a caller that may name
+# any service: ids are never reused, so another could use them all up.
+fn intern(name: @ServiceName) -> Result<u32, ServiceError>
+    match find(name)
+        Some(id) => return Ok(id)
+        None => pass
+    if services_count >= SERVICES_MAX
+        return Err(ServiceError.NoRoom)
+    services[services_count] = Service { name: *name, active: 0, standby: 0 }
+    services_count += 1
+    Ok(services_count as u32)
+
+# The object id of the first registry capability `pid` holds for exactly
+# `service` with `right`.
+fn held_object_for(pid: u32, service: u32, right: u32) -> Option<u64>
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return None
+    for i in 0..CAP_TABLE_SIZE as i64
+        let entry: @CapEntry = @table.entries[i]
+        if entry.cap_type != CAP_TYPE_SERVICE or (entry.object_id & SERVICE_NAMED) == 0
+            continue
+        if object_service(entry.object_id) == service and (entry.rights & right) == right
+            return Some(entry.object_id)
+    None
+
+fn may_name_any(pid: u32, right: u32) -> bool
+    held_object_for(pid, 0, right).is_some()
+
+# The grant word `pid` may use `right` on `service` with, or None when it may
+# not. A capability for the name itself goes before one for any name.
+fn grant_for(pid: u32, service: u32, right: u32) -> Option<u32>
+    match held_object_for(pid, service, right)
+        Some(object) => Some(object as u32)
+        None => if may_name_any(pid, right) then Some(0) else None
+
+# The id of `name` for a caller holding `right` on it. A name that has no id
+# is NoServer to a caller that may use any name and NoRight to every other.
+fn authorized(pid: u32, name: @ServiceName, right: u32) -> Result<u32, ServiceError>
+    match find(name)
+        Some(service) =>
+            if grant_for(pid, service, right).is_none()
+                return Err(ServiceError.NoRight)
+            Ok(service)
+        None =>
+            if may_name_any(pid, right)
+                return Err(ServiceError.NoServer)
+            Err(ServiceError.NoRight)
+
+# Whether `pid` still holds what lets it sit in `service`. False for a
+# process that has exited: it has no table, and a pid is never reused.
+fn may_serve(pid: u32, service: u32) -> bool
+    if pid == 0
+        return false
+    if grant_for(pid, service, CAP_RIGHT_SERVE).is_some()
+        return true
+    let is_resolver: bool = services[service as i64 - 1].name.view().eq(RESOLVER_NAME)
+    is_resolver and cap_process_has(pid, CAP_TYPE_RESOLVER, CAP_RIGHT_GRANT)
+
+# The live active server of `service`.
+fn active_of(service: u32) -> Option<u32>
+    let pid: u32 = services[service as i64 - 1].active
+    if may_serve(pid, service) then Some(pid) else None
+
+fn standby_of(service: u32) -> Option<u32>
+    let pid: u32 = services[service as i64 - 1].standby
+    if may_serve(pid, service) then Some(pid) else None
+
+# Which seat a server got.
+pub enum Seat
+    Active(u32)         # the service's id, which its ATTACH records carry
+    Standby(u32)
+
+# Seat `pid`, which may serve `service`.
+fn take_seat(pid: u32, service: u32, standby: bool) -> Result<Seat, ServiceError>
+    let slot: i64 = service as i64 - 1
+    let active: u32 = active_of(service).unwrap_or(0)
+    if active == pid
+        return Ok(Seat.Active(service))
+    if active == 0
+        services[slot].active = pid
+        if services[slot].standby == pid
+            services[slot].standby = 0
+        return Ok(Seat.Active(service))
+    let waiting: u32 = standby_of(service).unwrap_or(0)
+    if not standby or (waiting != 0 and waiting != pid)
+        return Err(ServiceError.Taken)
+    services[slot].standby = pid
+    Ok(Seat.Standby(service))
+
+# ServiceServe: seat `pid` as `name`'s server. With no live active server it
+# is active, whatever `standby` says; with one it waits as the standby when
+# `standby` is set, and is Taken otherwise or when another already waits.
+# Asking again gives the seat it has.
+pub fn service_serve(pid: u32, name: @ServiceName, standby: bool) -> Result<Seat, ServiceError>
+    if may_name_any(pid, CAP_RIGHT_SERVE)
+        return take_seat(pid, intern(name)?, standby)
+    take_seat(pid, authorized(pid, name, CAP_RIGHT_SERVE)?, standby)
+
+# ResolverServe: seat `pid` as the resolver. It needs GRANT on a resolver
+# capability, so a client whose parent narrowed its own cannot stand in for
+# resolvd.
+pub fn service_serve_resolver(pid: u32) -> Result<Seat, ServiceError>
+    if not cap_process_has(pid, CAP_TYPE_RESOLVER, CAP_RIGHT_GRANT)
+        return Err(ServiceError.NoRight)
+    let name: ServiceName = ServiceName.new(RESOLVER_NAME)?
+    take_seat(pid, intern(@name)?, false)
+
+# The live resolver ResolverAttach hands an exchange to.
+pub fn service_active_resolver() -> Option<u32>
+    match ServiceName.new(RESOLVER_NAME)
+        Ok(name) => active_of(find(@name)?)
+        Err(_) => None
+
+# ServiceHandover: `name`'s standby becomes its active server. NoServer
+# without a live standby, and the active one keeps its seat.
+pub fn service_handover(pid: u32, name: @ServiceName) -> Result<(), ServiceError>
+    let service: u32 = authorized(pid, name, CAP_RIGHT_HANDOVER)?
+    match standby_of(service)
+        Some(next) =>
+            services[service as i64 - 1].active = next
+            services[service as i64 - 1].standby = 0
+            Ok(())
+        None => Err(ServiceError.NoServer)
+
+# ServiceConnect: a new channel from `pid` to `name`'s active server. The
+# server's end is in the ATTACH record posted to it, with the grant word of
+# the capability `pid` connected with. Neither end carries GRANT, so the
+# server knows whom it answers. An error leaves nothing behind.
+pub fn service_connect(pid: u32, name: @ServiceName) -> Result<CapHandle, ServiceError>
+    let service: u32 = authorized(pid, name, CAP_RIGHT_CONNECT)?
+    let grant: u32 = grant_for(pid, service, CAP_RIGHT_CONNECT).unwrap_or(0)
+    let server: u32 = match active_of(service)
+        Some(s) => s
+        None => return Err(ServiceError.NoServer)
+    if server == pid
+        return Err(ServiceError.Itself)
+    if waitset_inbox_len(server as u64) >= INBOX_CAP
+        return Err(ServiceError.Busy)
+    attach(pid, server, EVENT_ATTACH | (service << ATTACH_SERVICE_SHIFT), grant)
+
+# The channel itself: an end in each table, and the record on `server`'s
+# inbox. A channel nobody was given is closed end by end; an end in a table
+# closes with its entry.
+fn attach(pid: u32, server: u32, bits: u32, grant: u32) -> Result<CapHandle, ServiceError>
+    let pair: ChannelPair = channel_create()
+    if pair.endpoint_a == null
+        return Err(ServiceError.NoRoom)
+    let near: CapHandle = insert_end(pid, pair.endpoint_a)
+    if not cap_handle_is_valid(near)
+        channel_close(pair.endpoint_a)
+        channel_close(pair.endpoint_b)
+        return Err(ServiceError.NoRoom)
+    let far: CapHandle = insert_end(server, pair.endpoint_b)
+    if not cap_handle_is_valid(far)
+        cap_revoke(cap_table_get(pid), near)
+        channel_close(pair.endpoint_b)
+        return Err(ServiceError.NoRoom)
+    if not waitset_inbox_post_grant(server as u64, cap_handle_pack(far), bits, grant)
+        cap_revoke(cap_table_get(pid), near)
+        cap_revoke(cap_table_get(server), far)
+        return Err(ServiceError.NoServer)
+    Ok(near)
+
+fn insert_end(pid: u32, end: *ChannelEndpoint) -> CapHandle
+    let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+    cap_table_insert(cap_table_get(pid), CAP_TYPE_CHANNEL, rights, channel_object(end))
+
+# ServiceNarrow: a new capability in `pid`'s table for `name` alone, with
+# `rights` as far as `handle` holds them (GRANT includes SEED), whose
+# connections carry `grant`. `handle` must be for any name and hold DERIVE:
+# a capability for one name is narrowed by CapDerive, which keeps its grant
+# word.
+pub fn service_narrow(
+    pid: u32, handle: CapHandle, name: @ServiceName, rights: u32, grant: u32
+) -> Result<CapHandle, ServiceError>
+    let table: *CapTable = cap_table_get(pid)
+    let entry: *CapEntry = cap_table_lookup(table, handle)
+    if entry == null or entry.cap_type != CAP_TYPE_SERVICE
+        return Err(ServiceError.NoRight)
+    if entry.object_id != SERVICE_ANY_NAME or (entry.rights & CAP_RIGHT_DERIVE) == 0
+        return Err(ServiceError.NoRight)
+    let held: u32 = grantable_rights(entry.cap_type, entry.rights)
+    let object: u64 = service_object(intern(name)?, grant)
+    let narrowed: CapHandle = cap_table_insert(table, CAP_TYPE_SERVICE, held & rights, object)
+    if not cap_handle_is_valid(narrowed)
+        return Err(ServiceError.NoRoom)
+    Ok(narrowed)

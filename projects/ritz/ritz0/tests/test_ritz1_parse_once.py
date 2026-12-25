@@ -45,6 +45,21 @@ CLOSURES = {
         "left": "import right { Tag }\npub fn one() -> i32\n    let t: Tag = Tag { y: 1, z: 2 }\n    t.y\n",
         "right": "pub struct Tag\n    y: i32\n    z: i32\n",
     },
+    "const_continued_after_an_operator": {
+        "main": "import size { ROWS, WIDE }\nstruct Grid\n    rows: [ROWS]i32\npub fn main() -> i32\n"
+                "    if WIDE then sizeof(Grid) as i32 else 0\n",
+        # At its own indent, deeper, past a comment, and after a `>`.
+        "size": "pub const ROWS: i32 = COLS *   # each\n\n    # twice\n    2 +\n1\n"
+                "pub const WIDE: bool = COLS >\n    2\nconst COLS: i32 = 3\n",
+    },
+    "lines_that_end_in_a_generic_list": {
+        "main": "import row { WIDTH, HEIGHT }\nstruct Grid\n    cells: [WIDTH]i32\n    rows: [HEIGHT]i32\n"
+                "pub fn main() -> i32\n    sizeof(Grid) as i32\n",
+        # A const after each: a line read too far takes it along.
+        "row": "pub struct Box<T>\n    value: T\npub type Rows = Box<Box<i32>>\npub const WIDTH: i32 = 4\n"
+               "pub fn boxed() -> Box<i32>\n    let n: i32 = WIDTH\n    Box<i32> { value: n }\n"
+               "pub const HEIGHT: i32 = 5\n",
+    },
     "all_three": {
         "main": MAIN + "\nstruct Tag\n    x: i32\n",
         "row": "import cell { Line }\npub type Path = Line\npub fn first(p: @Path) -> i32\n    p[0]\n",
@@ -151,3 +166,14 @@ def test_an_array_length_names_its_own_files_const(ritz1_bin, tmp_path):
     proc = _compile(ritz1_bin, tmp_path, files)
     assert proc.returncode == 0, proc.stderr
     assert re.search(r"^@grid.* global \[5 x i32\]", (tmp_path / "main.ll").read_text(), re.M)
+
+
+def test_a_continued_const_has_its_whole_value(ritz1_bin, tmp_path):
+    """An array length sees the operands past the first line."""
+    files = {
+        "main": "import size { ROWS }\nvar grid: [ROWS]i32\npub fn main() -> i32\n    grid[0]\n",
+        "size": "pub const ROWS: i32 = COLS *\n    2 +\n1\nconst COLS: i32 = 3\n",
+    }
+    proc = _compile(ritz1_bin, tmp_path, files)
+    assert proc.returncode == 0, proc.stderr
+    assert re.search(r"^@grid.* global \[7 x i32\]", (tmp_path / "main.ll").read_text(), re.M)

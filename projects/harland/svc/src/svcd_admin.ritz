@@ -1,0 +1,152 @@
+# svcd_admin: svcd's side of `svcd.admin` (src/svc_admin.ritz): who has
+# connected, what each asked, and the verdicts.
+#
+# A client without ADMIN_SWAP is refused as it connects, before anything it
+# sent is read. Any other has PATIENCE_MS to send its request and then waits
+# its turn: svcd carries out one request at a time, in the order they came,
+# and skips one whose client has left.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Client, MSG_MAX_PAYLOAD, Message, WAIT_ENDPOINTS_MAX, Watch, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import svc_admin { ADMIN_SWAP, MSG_REQUEST, MSG_VERDICT }
+import svc_rehearse { Outcome, Request, parse_request }
+import svcd_wake { earliest }
+
+# How long a client has to send its request once it has connected.
+pub const PATIENCE_MS: i64 = 5000
+# Clients svcd keeps at once, silent and asking together: as many as it can
+# watch, so none of them can fill its capability table.
+pub const CALLERS_MAX: i64 = WAIT_ENDPOINTS_MAX
+
+# A client that has not sent its request.
+struct Silent
+    channel: CapHandle
+    until_ms: i64               # when svcd gives up on it
+
+# A client's request, or why it is refused, and the channel its verdict
+# goes back on.
+pub struct AdminRequest
+    channel: CapHandle
+    request: Result<Request, String>
+
+# The clients of `svcd.admin`.
+pub struct Callers
+    silent: Vec<Silent>
+    asked: Vec<AdminRequest>    # in the order they asked
+
+pub fn callers_new() -> Callers
+    Callers { silent: vec_new<Silent>(), asked: vec_new<AdminRequest>() }
+
+impl Callers
+    # Whether svcd takes another client now.
+    pub fn has_room(self: @Callers) -> bool
+        self.count() < CALLERS_MAX
+
+    # The clients svcd has.
+    pub fn count(self: @Callers) -> i64
+        self.silent.len() + self.asked.len()
+
+    # Whether a request waits its turn.
+    pub fn is_asking(self: @Callers) -> bool
+        self.asked.len() > 0
+
+    # When the first silent client runs out of patience.
+    pub fn due_ms(self: @Callers) -> Option<i64>
+        var due: Option<i64> = None
+        for i in 0..self.silent.len()
+            due = earliest(due, Some(self.silent.get(i).until_ms))
+        due
+
+    # Have `watch` wake for a silent client's request. A client that has
+    # asked is not watched: its leaving would end every wait at once.
+    pub fn watch(self: @Callers, watch: @&Watch)
+        for i in 0..self.silent.len()
+            let _ = watch.add_endpoint(@self.silent.get(i).channel)
+
+    # Take `client`, which connected at `now_ms`, or refuse it: one without
+    # the swap right, or one more than there is room for, since a wait can
+    # bring several at once.
+    pub fn admit(self: @&Callers, client: @Client, now_ms: i64)
+        if (client.grant & ADMIN_SWAP) == 0
+            answer(@client.channel, Outcome.Refused, "the caller has no swap right")
+            return
+        if not self.has_room()
+            answer(@client.channel, Outcome.Refused, "svcd has too many callers: ask again")
+            return
+        self.silent.push(Silent { channel: client.channel, until_ms: now_ms + PATIENCE_MS })
+
+    # Read the requests that have come by `now_ms`; let go of the clients
+    # that left, or said nothing in time.
+    pub fn listen(self: @&Callers, now_ms: i64)
+        var kept: Vec<Silent> = vec_new<Silent>()
+        for i in 0..self.silent.len()
+            let caller: Silent = self.silent.get(i)
+            match heard_from(@caller.channel)
+                Asks(request) =>
+                    self.asked.push(AdminRequest { channel: caller.channel, request: request })
+                Quiet =>
+                    if now_ms < caller.until_ms
+                        kept.push(caller)
+                    else
+                        answer(@caller.channel, Outcome.Refused, "no request came")
+                Gone =>
+                    let _ = caller.channel.close()
+        self.silent = kept
+
+    # The next request, whose client svcd owes an answer from here on; None
+    # when nobody still connected has asked anything.
+    pub fn next(self: @&Callers) -> Option<AdminRequest>
+        while self.asked.len() > 0
+            let first: AdminRequest = self.asked.remove(0)
+            match heard_from(@first.channel)
+                Gone =>
+                    let _ = first.channel.close()
+                Asks(_) => return Some(first)
+                Quiet => return Some(first)
+        None
+
+# What a client's channel holds.
+enum Heard
+    Asks(Result<Request, String>)
+    Quiet
+    Gone
+
+fn heard_from(channel: @CapHandle) -> Heard
+    var msg: Message = Message.new(0)
+    match recv(channel, @&msg)
+        Ok(_) => Heard.Asks(request_in(@msg))
+        Err(e) =>
+            match e
+                Again => Heard.Quiet
+                _ => Heard.Gone
+
+# The request `msg` carries, or why it is none.
+pub fn request_in(msg: @Message) -> Result<Request, String>
+    if msg.msg_type() != MSG_REQUEST
+        return Err(string_from("not a request"))
+    let text: StrView = match msg.text()
+        Some(t) => t
+        None => return Err(string_from("a request longer than its message"))
+    match parse_request(text)
+        Ok(request) => Ok(request)
+        Err(e) => Err(e.describe())
+
+# The message that carries verdict `line`, cut short when it is too long.
+pub fn verdict_message(line: StrView) -> Message
+    var msg: Message = Message.new(MSG_VERDICT)
+    if not msg.set_text(line)
+        let _ = msg.set_text(line.take(MSG_MAX_PAYLOAD))
+    msg
+
+# Answer the request that came on `channel` and close it. A client that has
+# left misses its verdict, which is on svcd's console too.
+pub fn answer(channel: @CapHandle, outcome: Outcome, detail: StrView)
+    let line: String = outcome.line(detail)
+    print("[svcd] {line.as_view()}")
+    let _ = send(channel, @verdict_message(line.as_view()))
+    let _ = channel.close()

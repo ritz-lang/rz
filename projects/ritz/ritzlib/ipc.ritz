@@ -13,8 +13,10 @@
 #
 # A server with nothing to read parks on a Watch of its endpoints (and the
 # input device, for the display server) rather than sleeping between polls:
-# a message, a closed peer or a key wakes it. A host of virtual machines
-# watches a VM beside its guests' files and shared memory the same way.
+# a message, a closed peer or a key wakes it. The server of a named service
+# (ritzlib.service) parks with wait_clients, which also gives it the clients
+# that connected. A host of virtual machines watches a VM beside its guests'
+# files and shared memory the same way.
 #
 # Linux has no channel capability; there every operation is Err(NoSys),
 # except a Watch of fds alone, which waits with poll(2).
@@ -24,10 +26,12 @@ import ritzlib.sys {
     SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT,
 }
 import ritzlib.errno { Errno, errno_check }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd }
 import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.instant { Instant }
 import ritzlib.time { Duration, duration_ms }
 
@@ -88,6 +92,25 @@ impl Message
         if clamped > MSG_MAX_PAYLOAD
             clamped = MSG_MAX_PAYLOAD
         self.header.payload_len = clamped as u32
+
+    # Make `text` the whole payload. False, and nothing changed, when it is
+    # longer than MSG_MAX_PAYLOAD.
+    pub fn set_text(self: @&Message, text: StrView) -> bool
+        if text.len > MSG_MAX_PAYLOAD
+            return false
+        for i in 0..text.len
+            self.payload[i] = text.get(i)
+        self.set_payload_len(text.len)
+        true
+
+    # The payload as text, viewing the message; None when the sender's header
+    # claims more than a payload holds. The bytes are the sender's: nothing
+    # says they are UTF-8.
+    pub fn text(self: @Message) -> Option<StrView>
+        if self.payload_len() > MSG_MAX_PAYLOAD
+            return None
+        let bytes: [u8] = @self.payload
+        Some(strview_from_bytes(bytes[0..self.payload_len()]))
 
     # Put `value` big-endian at payload byte `off`. False when four bytes do
     # not fit there.
@@ -192,6 +215,12 @@ struct WatchedFd
 struct WatchedShm
     handle: u64
     bits: u32
+
+# A client of a service this process serves, as it connects.
+pub struct Client
+    channel: CapHandle      # this end of its channel, now this process's to close
+    grant: u32              # the grant word of the capability it connected with
+    service: u32            # the service it asked for: the id service_serve gave
 
 # What a wait watches: channel endpoints this process receives on, its pipe
 # and pty fds, shared memory it holds, a virtual machine it made, and
@@ -314,7 +343,9 @@ impl Watch
     # less checks once). The wait takes nothing: recv and input_poll do, and
     # what they leave keeps the next wait from parking. Err(Perm) for an
     # endpoint this process cannot receive on, or the input device without
-    # its capability; Err(NoSys) off Harland for anything but fds.
+    # its capability; Err(NoSys) off Harland for anything but fds. A client
+    # that connects to a service this process serves neither ends the wait
+    # nor is lost: the next wait_clients gives it.
     pub fn wait(self: @Watch, timeout: Duration) -> Result<bool, Errno>
         Ok(not self.wait_which(timeout)?.timed_out())
 
@@ -322,8 +353,15 @@ impl Watch
     # gives at most WAIT_RECORDS_MAX records, and what it left out ends the
     # next wait.
     pub fn wait_which(self: @Watch, timeout: Duration) -> Result<WokenBy, Errno>
-        let ms: i64 = if timeout.as_millis() < 0 then 0 else timeout.as_millis()
-        platform_wait(self, ms)
+        let woke: Woke = platform_wait(self, wait_ms(timeout), wait_flags(self) | WAIT_KEEP_INBOX)?
+        Ok(woke.by)
+
+    # wait, ended by a client's connecting too: the clients that did, in
+    # order, and none when something else ended the wait. Watch their
+    # channels from the next wait on. wait's errors.
+    pub fn wait_clients(self: @Watch, timeout: Duration) -> Result<Vec<Client>, Errno>
+        let woke: Woke = platform_wait(self, wait_ms(timeout), wait_flags(self))?
+        Ok(woke.clients)
 
 [[target_os = "harland"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
@@ -372,10 +410,15 @@ struct WaitRequest
     flags: u32
 
 # WaitRequest.flags: the input device, the caller's fd 0 and its children's
-# exits are sources.
+# exits are sources; the inbox, where clients connect, is not one.
 const WAIT_INPUT: u32 = 1
 const WAIT_STDIN: u32 = 2
 const WAIT_CHILD: u32 = 4
+const WAIT_KEEP_INBOX: u32 = 8
+# WaitEvent.bits: a client connected, and `handle` is its channel.
+const EVENT_ATTACH: u32 = 64
+# Where such a record's bits hold the service's id.
+const ATTACH_SERVICE_SHIFT: u32 = 16
 
 # The sources `watch` lists, written to `out` in the order endpoints, fds,
 # shared memory, the VM: how many. `out` has room for WAIT_SOURCES_MAX, and
@@ -421,21 +464,38 @@ fn note_event(watch: @Watch, event: WaitEvent, woke: @&WokenBy)
 # An fd table has 256 entries.
 const FD_HANDLE_MAX: u64 = 255
 
+# What one wait gave: the kinds of source that were ready, and the clients
+# that connected, which a wait with WAIT_KEEP_INBOX leaves for a later one.
+struct Woke
+    by: WokenBy
+    clients: Vec<Client>
+
+# A wait that has given nothing yet.
+fn woke_by_nothing() -> Woke
+    Woke { by: WokenBy { vm: false, fd: false, posted: false }, clients: vec_new<Client>() }
+
+# `timeout` as the kernel's deadline: one below zero checks once.
+fn wait_ms(timeout: Duration) -> i64
+    if timeout.as_millis() < 0 then 0 else timeout.as_millis()
+
 [[target_os = "harland"]]
-fn platform_wait(watch: @Watch, deadline_ms: i64) -> Result<WokenBy, Errno>
+fn platform_wait(watch: @Watch, deadline_ms: i64, flags: u32) -> Result<Woke, Errno>
     var sources: [WAIT_SOURCES_MAX]WaitSource
     let listed: i64 = list_sources(watch, @sources)
     var out: [WAIT_RECORDS_MAX]WaitEvent
     var req: WaitRequest = WaitRequest {
         sources: @sources[0], source_count: listed as u32,
         out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
-        deadline: deadline_ms as u64, out_count: 0,
-        flags: wait_flags(watch),
+        deadline: deadline_ms as u64, out_count: 0, flags: flags,
     }
     errno_check(syscall1(SYS_SHM_WAIT, @&req as i64))?
-    var woke = WokenBy { vm: false, fd: false, posted: false }
+    var woke: Woke = woke_by_nothing()
     for i in 0..(req.out_count as i64)
-        note_event(watch, out[i], @&woke)
+        note_event(watch, out[i], @&woke.by)
+        if (out[i].bits & EVENT_ATTACH) != 0
+            let channel: CapHandle = CapHandle.from_packed(out[i].handle)
+            let service: u32 = out[i].bits >> ATTACH_SERVICE_SHIFT
+            woke.clients.push(Client { channel: channel, grant: out[i].grant, service: service })
     Ok(woke)
 
 # The WaitRequest.flags `watch` asks for.
@@ -454,7 +514,7 @@ fn wait_flags(watch: @Watch) -> u32
 const POLL_MS_MAX: i64 = 0x7FFF_FFFF
 
 [[target_os = "linux"]]
-fn platform_wait(watch: @Watch, deadline_ms: i64) -> Result<WokenBy, Errno>
+fn platform_wait(watch: @Watch, deadline_ms: i64, _flags: u32) -> Result<Woke, Errno>
     let capabilities: bool = watch.count + watch.shared_count > 0 or watch.vm.is_some()
     let fds: bool = watch.fd_count > 0 or watch.stdin
     if capabilities or watch.input or watch.children or not fds
@@ -470,7 +530,9 @@ fn platform_wait(watch: @Watch, deadline_ms: i64) -> Result<WokenBy, Errno>
     let ms: i64 = if deadline_ms > POLL_MS_MAX then POLL_MS_MAX else deadline_ms
     let ready: i32 = sys_poll(@polled[0], n, ms as i32)
     errno_check(ready as i64)?
-    Ok(WokenBy { vm: false, fd: ready > 0, posted: false })
+    var woke: Woke = woke_by_nothing()
+    woke.by.fd = ready > 0
+    Ok(woke)
 
 [[target_os = "linux"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
