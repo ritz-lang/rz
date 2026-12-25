@@ -3111,12 +3111,13 @@ jobs:
   quick:
     steps:
       - name: Quick
-        run: sleep 0.3
+        run: timeout 30 bash -c 'until [ -e sweep-started ]; do sleep 0.02; done'
   sweep:
     steps:
       - name: Sweep
         run: |
           echo START=$RZ_GATE_JOBS/$(cat "$RZ_GATE_JOBS_FILE")
+          touch sweep-started
           timeout 30 bash -c 'until [ "$(cat "$RZ_GATE_JOBS_FILE")" = 12 ]; do sleep 0.02; done'
           echo WIDENED=$(cat "$RZ_GATE_JOBS_FILE")
 """
@@ -3129,6 +3130,7 @@ def test_parallel_raises_a_running_jobs_share_as_others_exit(
     # train) for its whole run, though it ran alone for the last ~500 s.
     # quick and sweep start together on 12: 6 each, in RZ_GATE_JOBS and in
     # the job's jobs file.  When quick exits, sweep's file says 12.
+    # quick waits for sweep to have read its share, however slow the host.
     wf = tmp_path / "main.yml"
     wf.write_text(PARITY_FREED_WF)
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
