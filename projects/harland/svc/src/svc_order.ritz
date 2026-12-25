@@ -1,0 +1,299 @@
+# svc_order: which services start before which, from their manifests'
+# `after`, `wants` and `requires` (projects/harland/docs/SUPERVISOR.md
+# section 16).
+#
+# A graph names each service by its place in the manifests it was made
+# from. A service in a cycle, or naming a missing service in `after` or
+# `requires`, has a fault and never starts; the others have a place in
+# `order`, every service after all it depends on.
+#
+# Pure: test/test_svc_order.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc_manifest { Manifest }
+import svc_state { State }
+
+pub enum DepKind
+    After                       # wait for it if it is starting anyway
+    Wants                       # start it and wait; carry on if it fails
+    Requires                    # start it and wait; fail if it fails
+
+impl DepKind
+    # The manifest's key for the kind.
+    pub fn word(self: DepKind) -> StrView
+        match self
+            After => "after"
+            Wants => "wants"
+            Requires => "requires"
+
+    # True when a start of the dependant starts the dependency too.
+    fn starts_it(self: DepKind) -> bool
+        match self
+            After => false
+            Wants | Requires => true
+
+struct Dep
+    kind: DepKind
+    on: i64                     # the service depended on
+
+# Why a service is never started.
+pub enum DepFault
+    Missing(DepKind, String)    # the key, and the name no manifest has
+    Cycle(Vec<String>)          # the cycle in order, the service first and last
+
+impl DepFault
+    # One line saying what is wrong, for svcd's log.
+    pub fn describe(self: @DepFault) -> String
+        var out: String = string_new()
+        match *self
+            Missing(kind, name) =>
+                format_into(@&out, "{kind.word()} `{name.as_view()}`, which no manifest names")
+            Cycle(names) =>
+                out.push_str("in a dependency cycle: ")
+                for i in 0..names.len()
+                    if i > 0
+                        out.push_str(" -> ")
+                    out.push_str(names[i].as_view())
+        out
+
+struct Node
+    name: String
+    deps: Vec<Dep>
+    missing_wants: Vec<String>
+    fault: Option<DepFault>
+
+# Whether a service whose wait is over may start.
+pub enum Gate
+    Open
+    Held(i64)                   # not until this service is ready
+    Unstarted(i64)              # not until this one, which nothing is starting, is started
+    Broken(i64)                 # never: it requires this service, which failed
+
+pub struct Graph
+    nodes: Vec<Node>
+    order: Vec<i64>             # the services that may start, dependencies first
+
+# The graph of `manifests`. A dependency on one of `kernel`, the services
+# the kernel runs, holds nothing back.
+pub fn graph_new(manifests: [Manifest], kernel: [Manifest]) -> Graph
+    var nodes: Vec<Node> = vec_new<Node>()
+    for i in 0..manifests.len
+        nodes.push(node_of(manifests, i, kernel))
+    for i in 0..nodes.len()
+        if nodes[i].fault.is_some()
+            continue
+        match cycle_through(@nodes, i)
+            Some(names) => nodes[i].fault = Some(DepFault.Cycle(names))
+            None => pass
+    let order: Vec<i64> = order_of(@nodes)
+    Graph { nodes: nodes, order: order }
+
+fn node_of(manifests: [Manifest], i: i64, kernel: [Manifest]) -> Node
+    let m: @Manifest = @manifests[i]
+    var node = Node {
+        name: string_from(m.name.as_view()), deps: vec_new<Dep>(),
+        missing_wants: vec_new<String>(), fault: None,
+    }
+    node.depend(DepKind.After, @m.after, manifests, kernel)
+    node.depend(DepKind.Wants, @m.wants, manifests, kernel)
+    node.depend(DepKind.Requires, @m.requires, manifests, kernel)
+    node
+
+impl Node
+    # Add the dependencies `names` lists under `kind`'s key.
+    fn depend(
+        self: @&Node, kind: DepKind, names: [String], manifests: [Manifest], kernel: [Manifest],
+    )
+        for i in 0..names.len
+            let name: StrView = names[i].as_view()
+            match service_named(manifests, name)
+                Some(on) => self.deps.push(Dep { kind: kind, on: on })
+                None =>
+                    if service_named(kernel, name).is_none()
+                        self.miss(kind, name)
+
+    fn miss(self: @&Node, kind: DepKind, name: StrView)
+        match kind
+            Wants => self.missing_wants.push(string_from(name))
+            After | Requires =>
+                if self.fault.is_none()
+                    self.fault = Some(DepFault.Missing(kind, string_from(name)))
+
+fn service_named(manifests: [Manifest], name: StrView) -> Option<i64>
+    for i in 0..manifests.len
+        if manifests[i].name.as_view().eq(name)
+            return Some(i)
+    None
+
+# A service a search came to, and which of its steps it came from.
+struct Visit
+    service: i64
+    from: i64
+
+# The names along a shortest cycle from `start` back to it; None when it is
+# in none.
+fn cycle_through(nodes: @Vec<Node>, start: i64) -> Option<Vec<String>>
+    var seen: Vec<bool> = flags(nodes.len())
+    var visits: Vec<Visit> = vec_new<Visit>()
+    visits.push(Visit { service: start, from: 0 })
+    var step: i64 = 0
+    while step < visits.len()
+        let at: i64 = visits[step].service
+        for d in 0..nodes[at].deps.len()
+            let on: i64 = nodes[at].deps[d].on
+            if on == start
+                return Some(cycle_names(nodes, @visits, step))
+            if not seen[on]
+                seen[on] = true
+                visits.push(Visit { service: on, from: step })
+        step += 1
+    None
+
+# The names from the search's start to its step `last`, and the start again.
+fn cycle_names(nodes: @Vec<Node>, visits: @Vec<Visit>, last: i64) -> Vec<String>
+    var back: Vec<i64> = vec_new<i64>()
+    back.push(visits[0].service)
+    var step: i64 = last
+    while step != 0
+        back.push(visits[step].service)
+        step = visits[step].from
+    back.push(visits[0].service)
+    var names: Vec<String> = vec_new<String>()
+    for i in 0..back.len()
+        names.push(string_from(nodes[back[back.len() - 1 - i]].name.as_view()))
+    names
+
+# The services with no fault, each after those it depends on, and in the
+# manifests' order where nothing decides. With the cycles faulted, each
+# pass places at least one.
+fn order_of(nodes: @Vec<Node>) -> Vec<i64>
+    var order: Vec<i64> = vec_new<i64>()
+    var placed: Vec<bool> = flags(nodes.len())
+    var before: i64 = -1
+    while order.len() > before
+        before = order.len()
+        for i in 0..nodes.len()
+            if nodes[i].fault.is_none() and not placed[i] and may_follow(nodes, i, @placed)
+                placed[i] = true
+                order.push(i)
+    order
+
+# True when all that service `i` depends on is placed or never starts.
+fn may_follow(nodes: @Vec<Node>, i: i64, placed: @Vec<bool>) -> bool
+    for d in 0..nodes[i].deps.len()
+        let on: i64 = nodes[i].deps[d].on
+        if not placed[on] and nodes[on].fault.is_none()
+            return false
+    true
+
+fn flags(n: i64) -> Vec<bool>
+    var out: Vec<bool> = vec_new<bool>()
+    for _ in 0..n
+        out.push(false)
+    out
+
+impl Graph
+    pub fn name(self: @Graph, i: i64) -> StrView
+        self.nodes[i].name.as_view()
+
+    # Why service `i` never starts; None when it may.
+    pub fn fault(self: @Graph, i: i64) -> Option<@DepFault>
+        match @self.nodes[i].fault
+            Some(f) => Some(@f)
+            None => None
+
+    # The names in service `i`'s `wants` that no manifest has.
+    pub fn missing_wants(self: @Graph, i: i64) -> [String]
+        @self.nodes[i].missing_wants
+
+    # Whether service `i` may start, with each service in its state in
+    # `states`. A failed requirement is told before one to wait for.
+    pub fn gate(self: @Graph, i: i64, states: [State]) -> Gate
+        var gate: Gate = Gate.Open
+        for d in 0..self.nodes[i].deps.len()
+            let dep: Dep = self.nodes[i].deps[d]
+            match self.gate_of(dep, states[dep.on])
+                Broken(on) => return Gate.Broken(on)
+                Unstarted(on) => gate = Gate.Unstarted(on)
+                Held(on) => gate = Gate.Held(on)
+                Open => pass
+        gate
+
+    # Whether `dep` alone, in `state`, lets its dependant start.
+    fn gate_of(self: @Graph, dep: Dep, state: State) -> Gate
+        if self.nodes[dep.on].fault.is_some()
+            return unmet(dep, Gate.Broken(dep.on))
+        match state
+            Ready | Listening => Gate.Open
+            Waiting(_) => Gate.Held(dep.on)
+            Starting => Gate.Held(dep.on)
+            Stopping(_) => Gate.Held(dep.on)
+            Inactive => unmet(dep, Gate.Unstarted(dep.on))
+            Failed(_) => unmet(dep, Gate.Broken(dep.on))
+
+    # The services service `i` wants that have failed: it starts without them.
+    pub fn failed_wants(self: @Graph, i: i64, states: [State]) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        for d in 0..self.nodes[i].deps.len()
+            let dep: Dep = self.nodes[i].deps[d]
+            if dep.kind != DepKind.Wants
+                continue
+            match states[dep.on]
+                Failed(_) => out.push(dep.on)
+                _ => pass
+        out
+
+    # What a start of service `i` starts: all it requires and wants, and
+    # what those do, in start order, itself last.
+    pub fn start_set(self: @Graph, i: i64) -> Vec<i64>
+        var wanted: Vec<bool> = flags(self.nodes.len())
+        wanted[i] = true
+        # Dependants come later in the order, so one pass from its end has
+        # marked every reason to start a service before reaching it.
+        for back in 0..self.order.len()
+            let at: i64 = self.order[self.order.len() - 1 - back]
+            if not wanted[at]
+                continue
+            for d in 0..self.nodes[at].deps.len()
+                let dep: Dep = self.nodes[at].deps[d]
+                if dep.kind.starts_it()
+                    wanted[dep.on] = true
+        var out: Vec<i64> = vec_new<i64>()
+        for k in 0..self.order.len()
+            if wanted[self.order[k]]
+                out.push(self.order[k])
+        out
+
+    # What a stop of service `i` stops: every active service that requires
+    # it, and those that require them, in reverse start order, itself last.
+    pub fn stop_order(self: @Graph, i: i64, states: [State]) -> Vec<i64>
+        var stops: Vec<bool> = flags(self.nodes.len())
+        stops[i] = true
+        for k in 0..self.order.len()
+            let at: i64 = self.order[k]
+            if states[at].is_active() and self.requires_any(at, @stops)
+                stops[at] = true
+        var out: Vec<i64> = vec_new<i64>()
+        for back in 0..self.order.len()
+            let at: i64 = self.order[self.order.len() - 1 - back]
+            if stops[at] and at != i
+                out.push(at)
+        out.push(i)
+        out
+
+    # True when service `i` requires a service marked in `marked`.
+    fn requires_any(self: @Graph, i: i64, marked: @Vec<bool>) -> bool
+        for d in 0..self.nodes[i].deps.len()
+            let dep: Dep = self.nodes[i].deps[d]
+            if dep.kind == DepKind.Requires and marked[dep.on]
+                return true
+        false
+
+# What a dependency that will not be ready does: only `requires` minds.
+fn unmet(dep: Dep, gate: Gate) -> Gate
+    match dep.kind
+        Requires => gate
+        After | Wants => Gate.Open
