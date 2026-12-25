@@ -59,10 +59,10 @@ re-encrypted.
 ## Tools
 
 ```
-printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin|--power|--hypervisor]... [--display NAME] [--phrase PHRASE] USER
+printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin|--power|--hypervisor|--capture]... [--display NAME] [--phrase PHRASE] USER
 printf 'old\nnew\n' | passwd --store DIR USER
 printf 'RECOVERY-CODE\nnew\n' | passwd --store DIR --recover USER
-printf 'admin\n' | grant --store DIR [--as ADMIN] (--admin|--power|--hypervisor)... USER
+printf 'admin\n' | grant --store DIR [--as ADMIN] (--admin|--power|--hypervisor|--capture)... USER
 ```
 
 Passwords come on standard input, never in arguments: adduser reads the new
@@ -73,9 +73,12 @@ tools serve their one request in-process, so an image's first account can be
 made before it boots.
 
 A session gets only what its account's bundle grants beyond the ordinary:
-`--power` is POWER, `--admin` POWER and CLOCK, and `--hypervisor`
-HYPERVISOR, the right to make the virtual machine `linux` runs in. They add
-up, and an administrator has HYPERVISOR only when given it. `adduser` gives
+`--power` is POWER, `--admin` POWER, CLOCK and packet capture,
+`--hypervisor` HYPERVISOR, the right to make the virtual machine `linux` runs
+in, and `--capture` packet capture alone. They add up, and an administrator
+has HYPERVISOR only when given it. An administrator whose stored bundle is
+`power,clock` is given capture with `grant --capture`. The grants are the
+same in every kind of session (`lib/session_grants.ritz`). `adduser` gives
 them to a new account; `grant` adds them to one there is, from its next
 login, and needs an administrator's password. In a store with no
 administrator nobody could give one, so there `grant` asks for none: whoever

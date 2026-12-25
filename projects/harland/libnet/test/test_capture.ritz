@@ -1,0 +1,152 @@
+# libnet's packet-capture calls against a fake service: the requests they
+# send, the grant they return, and each refusal they report.
+
+import net_abi.app {
+    AppDesc, app_addr_none, APP_REGION_SIZE, APP_CAPTURE_START, APP_CAPTURE_STOP, EV_CAPTURE,
+    EV_CLOSED, EV_ERROR,
+}
+import net_abi.capture { CaptureFilter, CaptureGrant, CaptureStart, capture_start_of }
+import libnet.ring {
+    AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring,
+}
+import libnet.client { NetExchange, CaptureResult, CaptureStopResult }
+import libnet.error {
+    CaptureRefusal, capture_refusal, ERRNO_BADF, ERRNO_BUSY, ERRNO_INVAL, ERRNO_NFILE, ERRNO_PERM,
+}
+
+var g_region: [APP_REGION_SIZE / 8]u64
+var g_exchange: NetExchange
+var g_payload: AppBytes
+
+fn reset() -> u64
+    for i in 0..(APP_REGION_SIZE / 8)
+        g_region[i] = 0
+    let region = @g_region as u64
+    g_exchange.init(app_req_ring(region), app_ev_ring(region))
+    region
+
+fn icmp() -> CaptureStart
+    var filter: CaptureFilter = CaptureFilter.all()
+    filter.protocol = 1
+    CaptureStart { snaplen: 128, slots: 64, filter: filter }
+
+# The one request published, its payload in g_payload.
+[[test_helper]]
+fn request(region: u64) -> AppDesc
+    var con = AppConsumer.new(app_req_ring(region))
+    match con.poll()
+        AppPoll.Ready(desc) =>
+            match con.take(desc, @&g_payload)
+                AppTake.Desc(d, _) => return d
+                _ => pass
+        _ => pass
+    assert false, "a valid request was published"
+    unreachable("the assert above failed")
+
+[[test_helper]]
+fn answer(region: u64, kind: u16, id: u32, status: i32, payload: [u8])
+    var svc = AppProducer.new(app_ev_ring(region))
+    match svc.publish(kind, id, 0, 0, status as i16, app_addr_none(), payload)
+        AppPublish.Done => pass
+        _ =>
+            assert false, "the event ring takes the answer"
+
+fn nothing() -> [u8]
+    let all: [u8] = @g_payload
+    all[0..0]
+
+fn start_pending() -> bool
+    let ask: CaptureStart = icmp()
+    match g_exchange.net_capture_start(@ask)
+        CaptureResult.Pending => true
+        CaptureResult.Started(_) => false
+        CaptureResult.Refused(_) => false
+
+fn stop_pending() -> bool
+    match g_exchange.net_capture_stop()
+        CaptureStopResult.Pending => true
+        CaptureStopResult.Stopped => false
+        CaptureStopResult.Refused(_) => false
+
+[[test]]
+fn test_net_capture_start_asks_once_and_returns_the_grant() -> i32
+    let region = reset()
+    assert start_pending(), "pending until netd answers"
+    let d = request(region)
+    assert d.kind == APP_CAPTURE_START, "the request"
+    let sent: [u8] = @g_payload
+    match capture_start_of(sent[0..d.length as i64])
+        Some(s) =>
+            assert s.snaplen == 128 and s.slots == 64 and s.filter.protocol == 1, "what was asked"
+        None =>
+            assert false, "the payload decodes"
+    assert start_pending(), "still pending"
+    assert g_exchange.take_published() == 1, "asked once"
+    let grant = CaptureGrant { handle: 0x0000_0003_0000_0007, bytes: 40960 }
+    let record: [16]u8 = grant.encode()
+    answer(region, EV_CAPTURE, d.id, 0, @record)
+    let ask: CaptureStart = icmp()
+    match g_exchange.net_capture_start(@ask)
+        CaptureResult.Started(g) =>
+            assert g.handle == grant.handle and g.bytes == grant.bytes, "the ring"
+        _ =>
+            assert false, "EV_CAPTURE starts it"
+    0
+
+[[test]]
+fn test_net_capture_start_reports_netds_refusal() -> i32
+    let region = reset()
+    assert start_pending(), "asked"
+    answer(region, EV_ERROR, request(region).id, ERRNO_PERM, nothing())
+    let ask: CaptureStart = icmp()
+    match g_exchange.net_capture_start(@ask)
+        CaptureResult.Refused(why) =>
+            assert why == CaptureRefusal.NotEntitled, "EPERM"
+        _ =>
+            assert false, "EV_ERROR refuses it"
+    0
+
+[[test]]
+fn test_net_capture_start_refuses_a_grant_it_cannot_read() -> i32
+    let region = reset()
+    assert start_pending(), "asked"
+    let short: [3]u8 = [1, 2, 3]
+    answer(region, EV_CAPTURE, request(region).id, 0, @short)
+    let ask: CaptureStart = icmp()
+    match g_exchange.net_capture_start(@ask)
+        CaptureResult.Refused(why) =>
+            assert why == CaptureRefusal.Io, "not a grant"
+        _ =>
+            assert false, "a short grant is refused"
+    0
+
+[[test]]
+fn test_net_capture_stop_answers_stopped_or_why_not() -> i32
+    var region = reset()
+    assert stop_pending(), "asked"
+    let d = request(region)
+    assert d.kind == APP_CAPTURE_STOP and d.length == 0, "the request, with nothing else"
+    answer(region, EV_CLOSED, d.id, 0, nothing())
+    match g_exchange.net_capture_stop()
+        CaptureStopResult.Stopped => pass
+        _ =>
+            assert false, "EV_CLOSED stops it"
+    region = reset()
+    assert stop_pending(), "asked"
+    answer(region, EV_ERROR, request(region).id, ERRNO_BADF, nothing())
+    match g_exchange.net_capture_stop()
+        CaptureStopResult.Refused(why) =>
+            assert why == CaptureRefusal.NotRunning, "EBADF"
+        _ =>
+            assert false, "nothing was running"
+    0
+
+[[test]]
+fn test_capture_refusal_names_each_status() -> i32
+    assert capture_refusal(ERRNO_PERM) == CaptureRefusal.NotEntitled, "EPERM"
+    assert capture_refusal(ERRNO_BUSY) == CaptureRefusal.Busy, "EBUSY"
+    assert capture_refusal(ERRNO_INVAL) == CaptureRefusal.Invalid, "EINVAL"
+    assert capture_refusal(ERRNO_BADF) == CaptureRefusal.NotRunning, "EBADF"
+    assert capture_refusal(ERRNO_NFILE) == CaptureRefusal.Io, "anything else is Io"
+    assert capture_refusal(ERRNO_BUSY).message().eq("another capture is running"), "its message"
+    0

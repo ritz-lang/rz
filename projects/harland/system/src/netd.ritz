@@ -86,7 +86,7 @@ import ritzlib.errno { Errno }
 import ritzlib.net_record { net_publish, net_publish_async }
 import ritzlib.random { random_nonzero_u32 }
 import ritzlib.sched { sched_yield }
-import ritzlib.shm { shm_map_handle, shm_notify }
+import ritzlib.shm { Shm, SHM_RIGHT_READ, shm_map_handle, shm_notify }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -99,8 +99,8 @@ import driver_abi.boot {
 import driver_abi.link { NetInfo, link_publish }
 import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE,
-    EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
-    APP_EXCHANGE_CAP,
+    EVENT_ATTACH, EVENT_INSPECT, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP,
+    DEVICE_WAIT_MS, APP_EXCHANGE_CAP,
 }
 import netstack.clock { NetClock, NS_PER_MS }
 import nic.nic { Queue, NicControl, DmaRun, MacAddr }
@@ -132,6 +132,8 @@ import netstack.snap { RestoreError }
 import system.nic_snapshot { virtio_frozen_of }
 import netstack.app { APP_EIO, APP_EPERM, APP_EEXIST, APP_ENOSYS, APP_EBUSY }
 import system.nicmap { MapError, map_virtio_regs, dma_run, virtio_dma_runs, virtio_mq_runs, pool_runs }
+import system.netcapture { CaptureRequest }
+import net_abi.capture { CaptureGrant, capture_ring_bytes }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
@@ -258,10 +260,12 @@ var g_sources: [WAIT_SOURCE_CAP]WaitSource
 var g_events: [WAIT_OUT_CAP]WaitEvent
 # The notifies the next wait posts.
 var g_notes: [WAIT_NOTIFY_CAP]WaitEvent
-# An app's ATTACH that came before the service ran: its handle and pid.
+# An app's ATTACH that came before the service ran: its handle and pid, and
+# whether the app may capture packets.
 struct EarlyAttach
     handle: u64
     pid: u32
+    inspect: bool
 
 # App exchanges that arrived in the wait that brought the address page.
 var g_early: [8]EarlyAttach
@@ -783,6 +787,71 @@ fn before_radio(ms: u64) -> u64
     let left: u64 = due - now
     if left < ms then left else ms
 
+# The running capture's ring, netd's handle to it; None while none runs.
+var g_capture: Option<CapHandle> = None
+
+# The handle of a capture that ended goes back to the kernel. The capturer's
+# own keeps the ring, so what it has not read stays readable; a revoke
+# would take it away.
+fn release_capture<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+    if not svc.take_capture_ended()
+        return
+    match g_capture
+        Some(ring) => close_ring(ring)
+        None => pass
+    g_capture = None
+
+fn close_ring(ring: CapHandle)
+    match ring.close()
+        Ok(_) => pass
+        Err(e) =>
+            let code: i32 = e.code()
+            print("[netd] capture: the ring did not close (errno {code})\n")
+
+# The APP_CAPTURE_START waiting, answered: a new ring the asker maps
+# read-only, or EIO.
+fn answer_capture<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+    let r: CaptureRequest = match svc.take_capture_request()
+        Some(c) => c
+        None => return
+    let pid: u32 = r.pid
+    let ring: Shm = match Shm.create(capture_ring_bytes(r.start.slots, r.start.snaplen) as i64)
+        Ok(made) => made
+        Err(e) =>
+            capture_failed(svc, r, e)
+            return
+    let mine = CapHandle.from_packed(ring.handle as u64)
+    match share_ring(@ring, pid)
+        Ok(shared) =>
+            g_capture = Some(mine)
+            svc.capture_started(r, shared.region, shared.grant)
+            print("[netd] capture: started for pid {pid}\n")
+        Err(e) =>
+            close_ring(mine)
+            capture_failed(svc, r, e)
+
+# A capture ring in both processes: where netd writes it, and the
+# capturer's handle.
+struct SharedRing
+    region: u64
+    grant: CaptureGrant
+
+fn share_ring(ring: @Shm, pid: u32) -> Result<SharedRing, Errno>
+    let bytes: [u8] = ring.map()?
+    let theirs: i64 = ring.grant_to(pid as i32, SHM_RIGHT_READ)?
+    Ok(SharedRing {
+        region: bytes.ptr as u64,
+        grant: CaptureGrant { handle: theirs as u64, bytes: bytes.len as u64 },
+    })
+
+fn capture_failed<N: Queue + NicControl>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>, r: CaptureRequest, e: Errno
+)
+    let pid: u32 = r.pid
+    let code: i32 = e.code()
+    print("[netd] capture: no ring for pid {pid} (errno {code})\n")
+    svc.capture_refused(r, APP_EIO)
+
 # The link's state on netd's log, when it comes up or goes down.
 trait LinkLog
     fn log_link(self: @Self)
@@ -890,10 +959,10 @@ fn wait_once(count: i64, deadline: u64, notes: [WaitEvent]) -> Result<[WaitEvent
 # An ATTACH before the service runs: the address page when it maps and
 # holds a ServiceBoot; any other handle is an app's exchange for process
 # `pid`, kept for the service.
-fn seat_attach(h: u64, pid: u32)
+fn seat_attach(h: u64, pid: u32, inspect: bool)
     if g_addr != 0
         if g_early_count < 8
-            g_early[g_early_count] = EarlyAttach { handle: h, pid: pid }
+            g_early[g_early_count] = EarlyAttach { handle: h, pid: pid, inspect: inspect }
             g_early_count += 1
         else
             cap_revoke(h)
@@ -914,7 +983,7 @@ fn seat_attach(h: u64, pid: u32)
 # goes unanswered, and its reader gets Io.
 fn successor_note(ev: @WaitEvent)
     if (ev.bits & EVENT_ATTACH) != 0
-        seat_attach(ev.handle, ev.grant)
+        seat_attach(ev.handle, ev.grant, (ev.bits & EVENT_INSPECT) != 0)
     else if (ev.bits & EVENT_SYS) != 0 and g_early_sys_count < EARLY_SYS_MAX
         g_early_sys[g_early_sys_count] = ev.handle
         g_early_sys_count += 1
@@ -970,7 +1039,7 @@ fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + 
                     if ev.handle == g_boot.irq
                         continue
                     if (ev.bits & EVENT_ATTACH) != 0
-                        seat_attach(ev.handle, ev.grant)
+                        seat_attach(ev.handle, ev.grant, (ev.bits & EVENT_INSPECT) != 0)
                     else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0 and g_seat.attached and ev.handle == g_seat.handle
                         seat_detach()
             Err(e) =>
@@ -1014,7 +1083,7 @@ fn take_over<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, seed: 
     svc.set_link(link)
     svc.nic.kick()
     for i in 0..g_early_count
-        attach(svc, g_early[i].handle, g_early[i].pid)
+        attach(svc, g_early[i].handle, g_early[i].pid, g_early[i].inspect)
     g_early_count = 0
     true
 
@@ -1050,12 +1119,14 @@ fn with_control(count: i64) -> i64
 # every wait: the page's DATA ends the wait, and a request that raced it is
 # seen after the next. A Freeze ends the pass here until Thaw.
 fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic + MaybeRadio>(
-    svc: @NetSvc<N, NetdClock, ShmWake>
+    svc: @&NetSvc<N, NetdClock, ShmWake>
 )
     match g_control
         Some(link) =>
             match serve_control(@link, svc, now_ns() / 1000000, g_device, now_ns)
-                Turn.Frozen => stay_frozen(@link)
+                Turn.Frozen =>
+                    svc.capture_end()
+                    stay_frozen(@link)
                 Turn.Serving => pass
         None => pass
 
@@ -1096,12 +1167,16 @@ fn register_sysfs() -> Result<(), Errno>
     Ok(())
 
 # An ATTACH record's exchange for process `pid` (the record's grant word):
-# map it and serve it, or drop it.
-fn attach<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, h: u64, pid: u32)
+# map it and serve it, or drop it. `inspect` is the record's EVENT_INSPECT.
+fn attach<N: Queue + NicControl>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>, h: u64, pid: u32, inspect: bool
+)
     match shm_map(h)
         Ok(va) =>
             if not svc.attach(h, va, pid)
                 cap_revoke(h)
+            else if inspect
+                svc.allow_capture(h)
         Err(_) => cap_revoke(h)
 
 # One forwarded /sys/net request (EVENT_SYS): map the request
@@ -1160,6 +1235,8 @@ fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic +
     answer_queue(svc)
     answer_vf(svc)
     serve_radio(svc)
+    release_capture(svc)
+    answer_capture(svc)
     while true
         match svc.take_revoke()
             Some(h) => cap_revoke(h)
@@ -1194,7 +1271,7 @@ fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNi
             serve_asked(svc)
             for i in 0..events.len
                 if (events[i].bits & EVENT_ATTACH) != 0
-                    attach(svc, events[i].handle, events[i].grant)
+                    attach(svc, events[i].handle, events[i].grant, (events[i].bits & EVENT_INSPECT) != 0)
                 else if (events[i].bits & EVENT_SYS) != 0
                     serve_sys(svc, events[i].handle)
             # A flood stopped the pass at its last flush point: the wait
@@ -1577,7 +1654,7 @@ fn adopt(link: @ControlLink, ask: AdoptAsk, laps: @&Laps) -> Result<Adopted, Ado
     laps.lap()
     let got: Adopted = adopt_handed(svc)
     for i in 0..g_early_count
-        attach(svc, g_early[i].handle, g_early[i].pid)
+        attach(svc, g_early[i].handle, g_early[i].pid, g_early[i].inspect)
     g_early_count = 0
     serve_early_sys(svc)
     laps.lap()
@@ -1650,7 +1727,9 @@ fn adopt_handed(svc: @&VirtioSvc) -> Adopted
     for m in moved
         match shm_map(m.handle)
             Ok(va) =>
-                handed[n] = HandedApp { handle: m.handle, region: va, pid: m.app_pid }
+                handed[n] = HandedApp {
+                    handle: m.handle, region: va, pid: m.app_pid, inspect: m.inspect != 0,
+                }
                 n += 1
             Err(_) => cap_revoke(m.handle)
     let all: [HandedApp] = @handed

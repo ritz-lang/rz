@@ -1,0 +1,75 @@
+# session_grants: the capabilities a login session holds because its
+# account's bundle grants them (projects/harland/docs/USERS.md, "What an
+# account's sessions may do").
+#
+# Every kind of session is given these by seed_session_caps, authd's on the
+# console and on a display and sshd's alike, so what a login may do depends
+# on the account and never on where its user sits. A shell passes them on to
+# all it starts, as they carry INHERIT. On a display the session process
+# starts each app with exactly its own capabilities, and an app has one of
+# these when the app registry lists it (prism broker.app_caps).
+#
+# A process that starts sessions holds the source of each, which init lends
+# it with source_rights.
+
+import ritzlib.cap {
+    CAP_RIGHT_CREATE, CAP_RIGHT_DERIVE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT,
+    CAP_RIGHT_INSPECT, CAP_RIGHT_WRITE, CAP_TYPE_CLOCK, CAP_TYPE_HYPERVISOR, CAP_TYPE_POWER,
+    CAP_TYPE_SERVICE, CapHandle, seed_of_type,
+}
+import ritzlib.command { Command }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.grants { Bundle, GRANTS, Grant }
+
+# A capability a session holds: its type and rights.
+pub struct SessionCap
+    cap_type: u8
+    rights: u32
+
+# The capability a session of an account granted `grant` holds: the right to
+# use it, to grant it on, and to pass it to every process it starts.
+pub fn session_cap(grant: Grant) -> SessionCap
+    let pass_on: u32 = CAP_RIGHT_GRANT | CAP_RIGHT_INHERIT
+    match grant
+        Power => SessionCap { cap_type: CAP_TYPE_POWER, rights: CAP_RIGHT_EXECUTE | pass_on }
+        Clock => SessionCap { cap_type: CAP_TYPE_CLOCK, rights: CAP_RIGHT_WRITE | pass_on }
+        Hypervisor =>
+            SessionCap { cap_type: CAP_TYPE_HYPERVISOR, rights: CAP_RIGHT_CREATE | pass_on }
+        # The one SERVICE a session builder holds is netd's.
+        Capture => SessionCap { cap_type: CAP_TYPE_SERVICE, rights: CAP_RIGHT_INSPECT | pass_on }
+
+# Every capability `bundle` grants a session, in GRANTS' order.
+pub fn session_caps(bundle: Bundle) -> Vec<SessionCap>
+    var caps: Vec<SessionCap> = vec_new<SessionCap>()
+    for grant in GRANTS
+        if bundle.grants(grant)
+            caps.push(session_cap(grant))
+    caps
+
+# The rights a process that starts sessions holds `grant`'s capability with,
+# to narrow a copy for each.
+pub fn source_rights(grant: Grant) -> u32
+    session_cap(grant).rights | CAP_RIGHT_DERIVE
+
+# Seed into `cmd`, a session's first process, every capability `bundle`
+# grants, each narrowed from the caller's own seed of its type. The
+# narrowed handles go in `held`, for the caller to revoke when the session
+# ends. One the caller was not given is reported and left out.
+pub fn seed_session_caps(cmd: @&Command, bundle: Bundle,
+                         held: @&Vec<CapHandle>) -> Result<(), Errno>
+    let caps: Vec<SessionCap> = session_caps(bundle)
+    for i in 0..caps.len()
+        let cap: SessionCap = caps[i]
+        match seed_of_type(cap.cap_type)
+            Some(source) =>
+                let copy: CapHandle = source.narrow(cap.rights)?
+                if not held.push(copy)
+                    let _ = copy.revoke()
+                    return Err(Errno.NoMem)
+                cmd.seed_cap(@copy)?
+            None => eprint("session: no capability of type {cap.cap_type} here to give\n")
+    Ok(())

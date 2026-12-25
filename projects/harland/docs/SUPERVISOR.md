@@ -214,8 +214,13 @@ The rules:
 - **A parse error is a refusal to start**, not a guess: an unknown key, an
   unknown `kind`, a right the kind doesn't have, a path that isn't
   absolute or contains `..`, or a never-grantable kind. Never grantable,
-  in any manifest: SPAWN on `system` or root, BLOCK, IRQ, MMIO and SHM.
-  These are the kernel's or svcd's own.
+  in any manifest: SPAWN on `system` or root, BLOCK, IRQ, MMIO, SHM and
+  POWER. These are the kernel's or svcd's own.
+- **`logins = true`** is for a service that starts login sessions. It is
+  seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
+  INSPECT on netd), and gives each session what its account's bundle says
+  ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
+  svcd init starts for sshd holds them; any other refuses the manifest.
 - **A manifest can't grant what svcd doesn't hold.** svcd checks each
   `cap` against its own table before it starts a job; one it can't
   satisfy fails the start and names the line.
@@ -235,7 +240,7 @@ The rules:
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| sshd | NAMESPACE `/` (read, write, create, list, execute, derive); `spawns = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed) |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); `spawns = true`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each) |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may
@@ -709,11 +714,12 @@ The stages:
 
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
-CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and restarts it on the §5.3
+CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and INSPECT on the network
+service, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
 and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
-`queue`, `vf` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
+`queue`, `vf`, `network` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
@@ -1272,8 +1278,8 @@ lists the one it connects with first.
 
 A session's `user` right reaches its own services and nothing of the
 system's, not even `view`. authd seeds it with INHERIT, so what the session
-starts has it and an exact-caps app does not. A display session holds 25 of
-a spawn's 32 seeds (USERS.md), so there is room for it.
+starts has it and an exact-caps app does not. A display session takes 27
+of a spawn's 32 seeds (USERS.md), which leaves room for it.
 
 **Elevation.** ELEVATION.md's `Service` kind is how a user acts on a system
 service. `sudo --service sshd -- svc stop sshd`:

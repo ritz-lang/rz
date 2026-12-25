@@ -1,0 +1,267 @@
+# The capture filter against frames netstack's own writers build, and
+# against frames cut short or fragmented by hand (docs/TRACING.md section 6).
+
+import ritzlib.net_addr { Ipv6Addr }
+import driver_abi.link { NetInfo }
+import net_abi.app { AppAddr, app_addr_v4, app_addr_v6 }
+import net_abi.capture { CaptureDirection, CaptureFilter }
+import netstack.arp { arp_request_write }
+import netstack.capture { capture_matches }
+import netstack.ethernet { MacAddr, SendError, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6 }
+import netstack.icmp { icmp_echo_request_frame_write }
+import netstack.udp { udp_frame_write, udp6_frame_write }
+
+const OUR_IP: u32 = 0x0A00020F        # 10.0.2.15
+const PEER_IP: u32 = 0x0A000202       # 10.0.2.2
+const PROTO_ICMP: u8 = 1
+const PROTO_TCP: u8 = 6
+const PROTO_UDP: u8 = 17
+const PROTO_ICMPV6: u8 = 58
+const SRC_PORT: u16 = 40000
+const DNS: u16 = 53
+const SENT: bool = true
+const RECEIVED: bool = false
+
+# Offsets in the frames below: a 14-byte Ethernet header, then IP.
+const IP: i64 = 14
+const V6_BODY: i64 = 54
+
+var g_frame: [256]u8
+
+fn peer_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]
+
+fn link() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+fn our_v6() -> Ipv6Addr
+    Ipv6Addr.from_bytes([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+fn peer_v6() -> Ipv6Addr
+    Ipv6Addr.from_bytes([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+
+[[test_helper]]
+fn frame_of(written: Result<i64, SendError>) -> [u8]
+    let all: [u8] = @g_frame
+    match written
+        Ok(n) => all[0..n]
+        Err(_) =>
+            assert false, "the frame is written"
+            all[0..0]
+
+[[test_helper]]
+fn ping() -> [u8]
+    let out: [u8] = @g_frame
+    frame_of(icmp_echo_request_frame_write(out, link(), peer_mac(), OUR_IP, PEER_IP, 7, 1, "ping"))
+
+[[test_helper]]
+fn dns() -> [u8]
+    let out: [u8] = @g_frame
+    frame_of(udp_frame_write(out, link(), peer_mac(), OUR_IP, PEER_IP, SRC_PORT, DNS, "question"))
+
+[[test_helper]]
+fn dns6() -> [u8]
+    let out: [u8] = @g_frame
+    frame_of(udp6_frame_write(out, link(), peer_mac(), our_v6(), peer_v6(), SRC_PORT, DNS, "question"))
+
+[[test_helper]]
+fn arp() -> [u8]
+    let out: [u8] = @g_frame
+    frame_of(arp_request_write(out, link(), OUR_IP, PEER_IP))
+
+# The first `len` bytes of `frame`.
+fn cut(frame: [u8], len: i64) -> [u8]
+    frame[0..len]
+
+fn protocol(number: u8) -> CaptureFilter
+    var f: CaptureFilter = CaptureFilter.all()
+    f.protocol = number
+    f
+
+fn port(number: u16) -> CaptureFilter
+    var f: CaptureFilter = CaptureFilter.all()
+    f.port = number
+    f
+
+fn host(addr: AppAddr) -> CaptureFilter
+    var f: CaptureFilter = CaptureFilter.all()
+    f.host = addr
+    f
+
+fn ethertype(value: u16) -> CaptureFilter
+    var f: CaptureFilter = CaptureFilter.all()
+    f.ethertype = value
+    f
+
+fn direction(way: CaptureDirection) -> CaptureFilter
+    var f: CaptureFilter = CaptureFilter.all()
+    f.direction = way
+    f
+
+fn keeps(f: CaptureFilter, frame: [u8]) -> bool
+    capture_matches(@f, SENT, frame)
+
+[[test]]
+fn test_capture_empty_filter_keeps_every_frame() -> i32
+    let frame: [u8] = ping()
+    assert keeps(CaptureFilter.all(), frame), "a ping"
+    assert keeps(CaptureFilter.all(), cut(frame, 5)), "a runt"
+    assert keeps(CaptureFilter.all(), cut(frame, 0)), "even an empty one"
+    0
+
+[[test]]
+fn test_capture_direction() -> i32
+    let frame: [u8] = ping()
+    let sent: CaptureFilter = direction(CaptureDirection.Sent)
+    let received: CaptureFilter = direction(CaptureDirection.Received)
+    assert capture_matches(@sent, SENT, frame), "sent"
+    assert not capture_matches(@sent, RECEIVED, frame), "not received"
+    assert capture_matches(@received, RECEIVED, frame), "received"
+    assert not capture_matches(@received, SENT, frame), "not sent"
+    0
+
+[[test]]
+fn test_capture_ethertype() -> i32
+    assert keeps(ethertype(ETHERTYPE_ARP), arp()), "arp"
+    assert not keeps(ethertype(ETHERTYPE_ARP), ping()), "a ping is not arp"
+    assert keeps(ethertype(ETHERTYPE_IPV4), ping()), "it is ipv4"
+    assert keeps(ethertype(ETHERTYPE_IPV6), dns6()), "ipv6"
+    assert not keeps(ethertype(ETHERTYPE_ARP), cut(arp(), 13)), "cut before the ethertype"
+    0
+
+[[test]]
+fn test_capture_protocol() -> i32
+    assert keeps(protocol(PROTO_ICMP), ping()), "icmp keeps a ping"
+    assert not keeps(protocol(PROTO_ICMP), dns()), "not udp"
+    assert not keeps(protocol(PROTO_ICMP), arp()), "nor arp, which has no protocol"
+    assert keeps(protocol(PROTO_UDP), dns()), "udp over ipv4"
+    assert keeps(protocol(PROTO_UDP), dns6()), "udp over ipv6"
+    assert not keeps(protocol(PROTO_TCP), dns()), "udp is not tcp"
+    assert not keeps(protocol(PROTO_ICMP), cut(ping(), IP + 19)), "a cut ipv4 header"
+    0
+
+[[test]]
+fn test_capture_port_matches_either_end() -> i32
+    assert keeps(port(DNS), dns()), "the destination"
+    assert keeps(port(SRC_PORT), dns()), "the source"
+    assert not keeps(port(80), dns()), "neither"
+    assert keeps(port(DNS), dns6()), "over ipv6"
+    assert not keeps(port(DNS), cut(dns(), IP + 23)), "cut inside the ports"
+    let frame: [u8] = ping()
+    let type_and_code: u16 = 0x0800
+    assert not keeps(port(type_and_code), frame), "icmp has no ports"
+    0
+
+[[test]]
+fn test_capture_port_follows_the_ipv4_header_length() -> i32
+    let frame: [u8] = dns()
+    frame[IP] = 0x46                     # one option word: the ports are 4 later
+    assert not keeps(port(SRC_PORT), frame), "the old place is an option"
+    frame[IP + 24] = 0x00
+    frame[IP + 25] = 0x35
+    assert keeps(port(DNS), frame), "past the option"
+    frame[IP] = 0x41
+    assert not keeps(port(DNS), frame), "a header length below the minimum"
+    0
+
+[[test]]
+fn test_capture_port_of_a_later_fragment_is_unknown() -> i32
+    let frame: [u8] = dns()
+    frame[IP + 6] = 0x20                 # more fragments, offset 0
+    assert keeps(port(DNS), frame), "the first fragment has the ports"
+    frame[IP + 7] = 1
+    assert not keeps(port(DNS), frame), "a later one has payload there"
+    assert keeps(protocol(PROTO_UDP), frame), "its protocol is known"
+    0
+
+[[test]]
+fn test_capture_host_matches_either_end() -> i32
+    let peer: AppAddr = app_addr_v4([10, 0, 2, 2])
+    let us: AppAddr = app_addr_v4([10, 0, 2, 15])
+    let other: AppAddr = app_addr_v4([10, 0, 2, 3])
+    assert keeps(host(peer), ping()), "the destination"
+    assert keeps(host(us), ping()), "the source"
+    assert not keeps(host(other), ping()), "neither"
+    assert keeps(host(peer), arp()), "arp's target"
+    assert keeps(host(us), arp()), "arp's sender"
+    assert not keeps(host(peer), cut(arp(), IP + 27)), "a cut arp"
+    assert not keeps(host(peer), dns6()), "ipv6 has no ipv4 host"
+    0
+
+[[test]]
+fn test_capture_ipv6_host_matches_either_end() -> i32
+    let peer: AppAddr = app_addr_v6(peer_v6().to_bytes(), 0)
+    let us: AppAddr = app_addr_v6(our_v6().to_bytes(), 0)
+    let other: AppAddr = app_addr_v6([0; 16], 0)
+    assert keeps(host(peer), dns6()), "the destination"
+    assert keeps(host(us), dns6()), "the source"
+    assert not keeps(host(other), dns6()), "neither"
+    assert not keeps(host(peer), cut(dns6(), IP + 39)), "a cut ipv6 header"
+    assert not keeps(host(peer), ping()), "ipv4 has no ipv6 host"
+    0
+
+# dns6's frame with the eight-byte extension header `kind` before its UDP
+# header.
+[[test_helper]]
+fn dns6_behind(kind: u8) -> [u8]
+    let n: i64 = dns6().len
+    let all: [u8] = @g_frame
+    for i in 0..(n - V6_BODY)
+        let from: i64 = n - 1 - i
+        all[from + 8] = all[from]
+    for i in 0..8
+        all[V6_BODY + i] = 0
+    all[IP + 6] = kind
+    all[V6_BODY] = PROTO_UDP
+    all[0..(n + 8)]
+
+[[test]]
+fn test_capture_steps_over_ipv6_extension_headers() -> i32
+    let hop_by_hop: u8 = 0
+    let destination: u8 = 60
+    let fragment: u8 = 44
+    assert keeps(port(DNS), dns6_behind(hop_by_hop)), "hop-by-hop"
+    assert keeps(protocol(PROTO_UDP), dns6_behind(destination)), "destination options"
+    assert keeps(port(DNS), dns6_behind(fragment)), "a first fragment"
+    let later: [u8] = dns6_behind(fragment)
+    later[V6_BODY + 3] = 8
+    assert not keeps(port(DNS), later), "a later fragment's ports are unknown"
+    assert keeps(protocol(PROTO_UDP), later), "its protocol is known"
+    0
+
+[[test]]
+fn test_capture_ipv6_extension_longer_than_the_frame() -> i32
+    let frame: [u8] = dns6_behind(60)
+    frame[V6_BODY + 1] = 255
+    assert not keeps(port(DNS), frame), "its ports are past the end"
+    assert not keeps(protocol(PROTO_ICMPV6), frame), "and it is still not icmpv6"
+    0
+
+# A frame cut at each length, its other bytes still in memory behind the cut:
+# a filter that read past the end would find the field and match.
+[[test]]
+fn test_capture_refuses_a_field_past_the_end_of_the_frame() -> i32
+    let ports_len: i64 = 4
+    let v4: [u8] = dns()
+    let v4_ports_end: i64 = IP + 20 + ports_len
+    for n in 0..v4.len
+        assert keeps(port(DNS), v4[0..n]) == (n >= v4_ports_end), "IPv4: the ports are there"
+        assert keeps(protocol(PROTO_UDP), v4[0..n]) == (n >= IP + 20), "IPv4: the header is there"
+    let v6: [u8] = dns6_behind(60)
+    let v6_ports_end: i64 = V6_BODY + 8 + ports_len
+    for n in 0..v6.len
+        assert keeps(port(DNS), v6[0..n]) == (n >= v6_ports_end), "IPv6: the ports are there"
+        assert keeps(protocol(PROTO_UDP), v6[0..n]) == (n >= V6_BODY + 8), "IPv6: the extension is there"
+    0
+
+[[test]]
+fn test_capture_every_set_field_must_match() -> i32
+    var f: CaptureFilter = port(DNS)
+    f.protocol = PROTO_TCP
+    assert not keeps(f, dns()), "the port but not the protocol"
+    f.protocol = PROTO_UDP
+    f.host = app_addr_v4([10, 0, 2, 2])
+    assert keeps(f, dns()), "all three"
+    f.host = app_addr_v4([10, 0, 2, 9])
+    assert not keeps(f, dns()), "not the host"
+    0

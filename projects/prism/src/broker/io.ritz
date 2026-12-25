@@ -28,6 +28,10 @@
 # channel (protocol.prompt), whose other end it keeps. A user session asks
 # prism-session to lock it on its grant line (`lock_seat`).
 #
+# A user session starts each child with exact capabilities (`set_app_caps`,
+# broker.app_caps). prism-session, whose children belong to no account,
+# starts them with what it passes on to any child.
+#
 # A user session holds the login's GPU (`set_gpu`) and grants a child a
 # copy that can submit when the session decides it may have one
 # (`broker.session`); the answer goes back on the child's control line.
@@ -41,9 +45,9 @@
 # NoSys and the session fails closed: a child whose grant failed is killed
 # and reaped, never tracked.
 
-import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
-import ritzlib.cap { CAP_RIGHT_WRITE, CAP_TYPE_POWER, seed_of_type }
-import broker.registry { TERMINAL_PROGRAM }
+import ritzlib.cap {
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_WRITE,
+}
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
@@ -57,8 +61,9 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
+import broker.app_caps { AppCaps }
 import broker.bundle { BUFFERS_PER_SURFACE, DisplayAccess }
-import broker.registry { DisplayRole }
+import broker.registry { AppGrants, DisplayRole }
 import broker.route { DisplayPeer, GrantLine, Wired }
 import broker.session { AudioGrantError, BrokerIo, GpuGrantError }
 import protocol.broker { BrokerMessage }
@@ -148,6 +153,7 @@ pub struct ProcessIo
     control: Vec<ControlLine>
     gpu: Option<CapHandle>      # the login's GPU, which children ask for
     audio: Option<CapHandle>    # the login's audio output, granted at launch
+    app_caps: Option<AppCaps>   # a user session's; None starts children as usual
 
 impl ProcessIo
     # An io with no children and no display: every display grant fails NoSys.
@@ -173,6 +179,7 @@ impl ProcessIo
             control: vec_new<ControlLine>(),
             gpu: None,
             audio: None,
+            app_caps: None,
         }
 
     # Grant copies of `gpu` to the children the session lets have one.
@@ -182,6 +189,11 @@ impl ProcessIo
     # Grant copies of `audio` to the children the session starts with it.
     pub fn set_audio(self: @&ProcessIo, audio: CapHandle)
         self.audio = Some(audio)
+
+    # Start every child from now on with exactly `caps` and the account
+    # grants the session names for it.
+    pub fn set_app_caps(self: @&ProcessIo, caps: AppCaps)
+        self.app_caps = Some(caps)
 
     # Send `answer` on the control line the child `pid` holds. Err(Srch)
     # when it holds none.
@@ -256,7 +268,7 @@ impl ProcessIo
             Prismd(_) => pass
             Seat(_) => return Err(Errno.NoSys)
         let no_args: [0]StrView = []
-        let pid: i32 = self.spawn(program, @no_args)?
+        let pid: i32 = self.spawn(program, @no_args, AppGrants.none())?
         match self.hand_prompt(@route, pid)
             Ok(child) => Ok(child)
             Err(e) =>
@@ -450,7 +462,8 @@ impl ProcessIo
         spawned.feed = None
 
 impl BrokerIo for ProcessIo
-    fn spawn(self: @&ProcessIo, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
+    fn spawn(self: @&ProcessIo, program: StrView, args: Span<StrView>,
+             grants: AppGrants) -> Result<i32, Errno>
         var argv: Vec<StrView> = vec_new<StrView>()
         if not argv.push(program)
             return Err(Errno.NoMem)
@@ -458,11 +471,9 @@ impl BrokerIo for ProcessIo
             if not argv.push(args.get(i))
                 return Err(Errno.NoMem)
         var cmd: Command = command(program, span_from_vec(@argv))
-        # Only an interactive terminal may pass the login's power right to its shell.
-        if program.eq(TERMINAL_PROGRAM) and args.len() == 0
-            match seed_of_type(CAP_TYPE_POWER)
-                Some(power) => cmd.seed_cap(@power)?
-                None => pass
+        match @self.app_caps
+            Some(caps) => caps.seed_into(@&cmd, grants)?
+            None => pass
         var p: Pipe = pipe()?
         cmd.stdin_from(@p.read)
         cmd.environment(env_iter())

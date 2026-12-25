@@ -1,0 +1,198 @@
+# net_abi.capture: what a packet capturer and the network service share.
+#
+# The APP_CAPTURE_START payload (what to keep, and how much of it), the
+# EV_CAPTURE payload (the ring's handle), and the bytes of the capture ring
+# the service writes and the capturer maps read-only: a CaptureHeader, then
+# `slots` slots of `stride` bytes, each a CaptureRecord and the frame's
+# first bytes. libnet.capture_ring holds the ring's two halves.
+# docs/TRACING.md section 6.
+
+import net_abi.app {
+    AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, APP_ADDR_BYTES, app_addr_none,
+}
+
+# Bytes kept of each frame: what a capturer asks for unless it says, and
+# the most it can have, a whole untagged Ethernet frame.
+pub const CAPTURE_SNAPLEN_DEFAULT: u32 = 128
+pub const CAPTURE_SNAPLEN_MAX: u32 = 1514
+
+# Slots in the ring, a power of two.
+pub const CAPTURE_SLOTS_DEFAULT: u32 = 1024
+pub const CAPTURE_SLOTS_MIN: u32 = 2
+pub const CAPTURE_SLOTS_MAX: u32 = 4096
+
+# Which way a frame crosses the NIC.
+pub enum CaptureDirection: u8
+    Both = 0
+    Received = 1
+    Sent = 2
+
+# The frames to keep: each field that is set must match.
+pub struct CaptureFilter
+    direction: CaptureDirection
+    protocol: u8                     # the IP protocol number; 0 is any
+    ethertype: u16                   # 0 is any
+    port: u16                        # TCP or UDP, either end; 0 is any
+    host: AppAddr                    # either end; family APP_ADDR_NONE is any
+
+impl CaptureFilter
+    # Every frame, both ways.
+    pub fn all() -> CaptureFilter
+        CaptureFilter {
+            direction: CaptureDirection.Both, protocol: 0, ethertype: 0, port: 0,
+            host: app_addr_none(),
+        }
+
+# APP_CAPTURE_START's payload: CAPTURE_START_BYTES little-endian bytes,
+#   0..4 snaplen, 4..8 slots, 8 direction, 9 protocol, 10..12 ethertype,
+#   12..14 port, 14 host family, 15 zero, 16..32 host address.
+pub const CAPTURE_START_BYTES: u32 = 32
+
+pub struct CaptureStart
+    snaplen: u32                     # 1..=CAPTURE_SNAPLEN_MAX
+    slots: u32                       # a power of two in CAPTURE_SLOTS_MIN..=CAPTURE_SLOTS_MAX
+    filter: CaptureFilter
+
+impl CaptureStart
+    # The payload bytes, in the layout above.
+    pub fn encode(self: @CaptureStart) -> [32]u8
+        var w: [32]u8 = [0; 32]
+        for i in 0..4
+            w[i] = ((self.snaplen >> (8 * i) as u32) & 0xFF) as u8
+            w[4 + i] = ((self.slots >> (8 * i) as u32) & 0xFF) as u8
+        w[8] = self.filter.direction as u8
+        w[9] = self.filter.protocol
+        w[10] = (self.filter.ethertype & 0xFF) as u8
+        w[11] = (self.filter.ethertype >> 8) as u8
+        w[12] = (self.filter.port & 0xFF) as u8
+        w[13] = (self.filter.port >> 8) as u8
+        w[14] = self.filter.host.family
+        for i in 0..APP_ADDR_BYTES
+            w[16 + i] = self.filter.host.bytes[i]
+        w
+
+fn u16_at(bytes: [u8], at: i64) -> u16
+    (bytes[at] as u16) | ((bytes[at + 1] as u16) << 8)
+
+fn u32_at(bytes: [u8], at: i64) -> u32
+    (u16_at(bytes, at) as u32) | ((u16_at(bytes, at + 2) as u32) << 16)
+
+fn u64_at(bytes: [u8], at: i64) -> u64
+    (u32_at(bytes, at) as u64) | ((u32_at(bytes, at + 4) as u64) << 32)
+
+# Whether a ring may have `slots` slots.
+fn slots_ok(slots: u32) -> bool
+    CAPTURE_SLOTS_MIN <= slots <= CAPTURE_SLOTS_MAX and (slots & (slots - 1)) == 0
+
+fn direction_of(byte: u8) -> Option<CaptureDirection>
+    match byte
+        0 => Some(CaptureDirection.Both)
+        1 => Some(CaptureDirection.Received)
+        2 => Some(CaptureDirection.Sent)
+        _ => None
+
+fn snaplen_ok(snaplen: u32) -> bool
+    1 <= snaplen <= CAPTURE_SNAPLEN_MAX
+
+# An APP_CAPTURE_START payload, or None when it is not CAPTURE_START_BYTES
+# long or a field is outside what CaptureStart allows.
+pub fn capture_start_of(bytes: [u8]) -> Option<CaptureStart>
+    if bytes.len != CAPTURE_START_BYTES as i64 or bytes[15] != 0
+        return None
+    let snaplen: u32 = u32_at(bytes, 0)
+    let slots: u32 = u32_at(bytes, 4)
+    if not snaplen_ok(snaplen) or not slots_ok(slots)
+        return None
+    let direction: CaptureDirection = direction_of(bytes[8])?
+    let family: u8 = bytes[14]
+    if family != APP_ADDR_NONE and family != APP_ADDR_V4 and family != APP_ADDR_V6
+        return None
+    var host: AppAddr = app_addr_none()
+    host.family = family
+    for i in 0..APP_ADDR_BYTES
+        host.bytes[i] = bytes[16 + i]
+    Some(CaptureStart {
+        snaplen: snaplen, slots: slots,
+        filter: CaptureFilter {
+            direction: direction, protocol: bytes[9], ethertype: u16_at(bytes, 10),
+            port: u16_at(bytes, 12), host: host,
+        },
+    })
+
+# EV_CAPTURE's payload: CAPTURE_GRANT_BYTES little-endian bytes, 0..8 the
+# ring's shared-memory handle in the capturer's table, READ only, and 8..16
+# its size.
+pub const CAPTURE_GRANT_BYTES: u32 = 16
+
+pub struct CaptureGrant
+    handle: u64
+    bytes: u64
+
+impl CaptureGrant
+    # The payload bytes, in the layout above.
+    pub fn encode(self: @CaptureGrant) -> [16]u8
+        var w: [16]u8 = [0; 16]
+        for i in 0..8
+            w[i] = ((self.handle >> (8 * i) as u32) & 0xFF) as u8
+            w[8 + i] = ((self.bytes >> (8 * i) as u32) & 0xFF) as u8
+        w
+
+# An EV_CAPTURE payload, or None when it is not CAPTURE_GRANT_BYTES long.
+pub fn capture_grant_of(bytes: [u8]) -> Option<CaptureGrant>
+    if bytes.len != CAPTURE_GRANT_BYTES as i64
+        return None
+    Some(CaptureGrant { handle: u64_at(bytes, 0), bytes: u64_at(bytes, 8) })
+
+# CaptureHeader.magic: "NCP1", the first layout.
+pub const CAPTURE_MAGIC: u32 = 0x3150434E
+
+# CaptureHeader.state: frames may still arrive, or none will.
+pub const CAPTURE_RUNNING: u32 = 1
+pub const CAPTURE_ENDED: u32 = 2
+
+# The start of the ring. All but `state` and `head` are set before the
+# capturer has the handle and never change.
+pub struct CaptureHeader
+    magic: u32
+    stride: u32                      # bytes from one slot to the next
+    slots: u32
+    snaplen: u32
+    state: u32                       # CAPTURE_*
+    _pad: u32
+    head: u64                        # frames ever written
+    _rest: [4]u64
+
+# One slot's header; the frame's first `incl_len` bytes follow it. The last
+# four fields are a pcap packet header.
+pub struct CaptureRecord
+    # One more than the frame's number, counting from 0. 0 while the slot is
+    # being written: a reader that finds anything but the number it wants,
+    # before or after it copies, has a frame that was overwritten.
+    seq: u64
+    ts_sec: u32
+    ts_usec: u32
+    incl_len: u32                    # bytes kept
+    orig_len: u32                    # bytes on the wire
+
+# sizeof the two structs.
+pub const CAPTURE_HEADER_BYTES: u64 = 64
+pub const CAPTURE_RECORD_BYTES: u64 = 24
+
+# Bytes from one slot to the next: the record and `snaplen` frame bytes,
+# rounded up so every `seq` is aligned.
+pub fn capture_stride(snaplen: u32) -> u64
+    (CAPTURE_RECORD_BYTES + snaplen as u64 + 7) & ~7
+
+# Bytes of a whole ring.
+pub fn capture_ring_bytes(slots: u32, snaplen: u32) -> u64
+    CAPTURE_HEADER_BYTES + slots as u64 * capture_stride(snaplen)
+
+impl CaptureHeader
+    # Whether a ring of `bytes` bytes can start with this header: a reader
+    # that checks a private copy never leaves its mapping.
+    pub fn fits(self: @CaptureHeader, bytes: u64) -> bool
+        if self.magic != CAPTURE_MAGIC or not slots_ok(self.slots) or not snaplen_ok(self.snaplen)
+            return false
+        if self.stride as u64 != capture_stride(self.snaplen)
+            return false
+        capture_ring_bytes(self.slots, self.snaplen) <= bytes

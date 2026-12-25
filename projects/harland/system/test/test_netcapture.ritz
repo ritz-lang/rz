@@ -1,0 +1,446 @@
+# Packet capture in the network service (docs/TRACING.md section 6): who may
+# start one, what netd is asked for, which frames reach the ring, and every
+# way a capture ends.
+#
+# src/netsvc.ritz on a loopback NIC with two apps: ASKER, whose process
+# holds INSPECT on the service, and OTHER, whose process may or may not.
+
+import driver_abi.link { NetInfo }
+import driver_abi.wait { WaitEvent, EVENT_PEER_CLOSE }
+import test.support.svc { TestSvc, at, host_reset }
+import system.netcapture { CaptureRequest }
+import system.netsvc { HandedApp, tcp_hold_map }
+import net_abi.app {
+    AppDesc, app_addr_none, APP_CAPTURE_START, APP_CAPTURE_STOP, APP_EV_DEPTH,
+    APP_REGION_SIZE, APP_REQ_ARENA_OFF, APP_SLOT, EV_CAPTURE, EV_CLOSED, EV_ERROR,
+}
+import net_abi.capture {
+    CaptureDirection, CaptureFilter, CaptureGrant, CaptureStart, capture_grant_of,
+    capture_ring_bytes, CAPTURE_GRANT_BYTES,
+}
+import libnet.capture_ring { CaptureNext, CaptureReader }
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, app_req_ring, app_ev_ring }
+
+const ASKER: i64 = 0
+const OTHER: i64 = 1
+const ASKER_HANDLE: u64 = 30
+const ASKER_PID: u32 = 100
+
+const STATUS_EPERM: i16 = -1
+const STATUS_EBADF: i16 = -9
+const STATUS_EIO: i16 = -5
+const STATUS_EBUSY: i16 = -16
+const STATUS_EINVAL: i16 = -22
+
+const SLOTS: u32 = 8
+const SNAPLEN: u32 = 64
+const RING_WORDS: i64 = 128
+const TX_LIMIT: u32 = 2
+const FRAME: i64 = 60
+
+const WALL_SEC: u32 = 1797984000
+const WALL_NS: u64 = 1_797_984_000_000_000_000
+
+var g_page: [512]u64
+var g_svc: TestSvc
+var g_asker_region: [APP_REGION_SIZE / 8]u64
+var g_other_region: [APP_REGION_SIZE / 8]u64
+var g_req: [2]AppProducer
+var g_ev: [2]AppConsumer
+var g_evd: AppDesc
+var g_evbuf: [APP_SLOT]u8
+var g_ring: [RING_WORDS]u64
+var g_frame: [64]u8
+var g_out: [64]u8
+
+fn link_info() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+# A service with nothing queued and no address, its clock at 0.
+[[test_helper]]
+fn started() -> @&TestSvc
+    for i in 0..512
+        g_page[i] = 0
+    g_svc.nic.init(link_info(), TX_LIMIT)
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the holds map"
+    host_reset(@&g_svc)
+    g_svc.init(@g_page as u64, 0x1234)
+    g_svc.ready(link_info())
+    @&g_svc
+
+fn region(app: i64) -> u64
+    if app == ASKER
+        return @g_asker_region as u64
+    @g_other_region as u64
+
+fn handle(app: i64) -> u64
+    ASKER_HANDLE + app as u64
+
+[[test_helper]]
+fn attach(svc: @&TestSvc, app: i64)
+    let r: u64 = region(app)
+    let words = r as *u64
+    for i in 0..(APP_REQ_ARENA_OFF / 8) as i64
+        *(words + i) = 0
+    g_req[app] = AppProducer.new(app_req_ring(r))
+    g_ev[app] = AppConsumer.new(app_ev_ring(r))
+    assert svc.attach(handle(app), r, ASKER_PID + app as u32), "the service takes the exchange"
+
+[[test_helper]]
+fn attach_inspector(svc: @&TestSvc, app: i64)
+    attach(svc, app)
+    svc.allow_capture(handle(app))
+
+[[test_helper]]
+fn send(svc: @&TestSvc, app: i64, kind: u16, id: u32, payload: [u8])
+    var req = g_req[app]
+    let done = match req.publish(kind, id, 0, 0, 0, app_addr_none(), payload)
+        AppPublish.Done => true
+        _ => false
+    g_req[app] = req
+    assert done, "the request is published"
+    svc.service()
+
+fn all_frames() -> CaptureStart
+    CaptureStart { snaplen: SNAPLEN, slots: SLOTS, filter: CaptureFilter.all() }
+
+[[test_helper]]
+fn send_start(svc: @&TestSvc, app: i64, id: u32, start: CaptureStart)
+    let w: [32]u8 = start.encode()
+    send(svc, app, APP_CAPTURE_START, id, @w)
+
+[[test_helper]]
+fn send_stop(svc: @&TestSvc, app: i64, id: u32)
+    let b: [u8] = @g_evbuf
+    send(svc, app, APP_CAPTURE_STOP, id, b[0..0])
+
+# The app's next event into g_evd (its payload in g_evbuf); false for none.
+fn event(app: i64) -> bool
+    var ev = g_ev[app]
+    let d = match ev.poll()
+        AppPoll.Ready(x) => x
+        _ => return false
+    let buf: [u8] = @g_evbuf
+    ev.copy_from_slot(d, 0, buf)
+    ev.consume()
+    g_ev[app] = ev
+    g_evd = d
+    true
+
+[[test_helper]]
+fn expect(app: i64, kind: u16, id: u32, status: i16)
+    assert event(app), "an event is posted"
+    assert g_evd.kind == kind, "its kind"
+    assert g_evd.id == id, "its request"
+    assert g_evd.status == status, "its status"
+
+[[test_helper]]
+fn held(svc: @&TestSvc) -> CaptureRequest
+    match svc.take_capture_request()
+        Some(r) => r
+        None =>
+            assert false, "the request is held for netd"
+            unreachable("the assert above failed")
+
+fn grant() -> CaptureGrant
+    CaptureGrant { handle: 0x0000_0002_0000_0009, bytes: capture_ring_bytes(SLOTS, SNAPLEN) }
+
+# ASKER's capture of what `start` asks for, granted over g_ring.
+[[test_helper]]
+fn capturing(svc: @&TestSvc, start: CaptureStart)
+    for i in 0..RING_WORDS
+        g_ring[i] = 0
+    send_start(svc, ASKER, 1, start)
+    svc.capture_started(held(svc), @g_ring as u64, grant())
+    expect(ASKER, EV_CAPTURE, 1, 0)
+
+[[test_helper]]
+fn reader() -> CaptureReader
+    match CaptureReader.open(@g_ring as u64, sizeof([RING_WORDS]u64) as u64)
+        Some(r) => r
+        None =>
+            assert false, "the ring opens"
+            unreachable("the assert above failed")
+
+# A frame of one byte value, no use to the stack.
+fn frame(mark: u8) -> [u8]
+    for i in 0..FRAME
+        g_frame[i] = mark
+    let all: [u8] = @g_frame
+    all[0..FRAME]
+
+# The first byte of the next captured frame; None when there is none.
+fn next_mark(r: @&CaptureReader) -> Option<u8>
+    match r.next(@g_out)
+        CaptureNext.Frame(_) => Some(g_out[0])
+        CaptureNext.Empty => None
+        CaptureNext.Ended => None
+
+fn has_ended(r: @&CaptureReader) -> bool
+    match r.next(@g_out)
+        CaptureNext.Ended => true
+        CaptureNext.Frame(_) => false
+        CaptureNext.Empty => false
+
+fn received(svc: @&TestSvc, mark: u8)
+    svc.nic.inject(frame(mark))
+    svc.service()
+
+[[test]]
+fn test_capture_start_without_inspect_is_refused() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    send_start(svc, ASKER, 1, all_frames())
+    expect(ASKER, EV_ERROR, 1, STATUS_EPERM)
+    assert svc.take_capture_request().is_none(), "netd is not asked"
+    0
+
+[[test]]
+fn test_capture_start_is_held_for_netd() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    var start: CaptureStart = all_frames()
+    start.filter.protocol = 17
+    send_start(svc, ASKER, 1, start)
+    assert not event(ASKER), "no answer until netd's"
+    let r: CaptureRequest = held(svc)
+    assert r.pid == ASKER_PID, "who maps the ring"
+    assert r.start.slots == SLOTS and r.start.snaplen == SNAPLEN, "its size"
+    assert r.start.filter.protocol == 17, "its filter"
+    assert svc.take_capture_request().is_none(), "taken once"
+    0
+
+[[test]]
+fn test_capture_start_with_bad_fields_is_inval() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    var start: CaptureStart = all_frames()
+    start.slots = 3
+    send_start(svc, ASKER, 1, start)
+    expect(ASKER, EV_ERROR, 1, STATUS_EINVAL)
+    assert svc.take_capture_request().is_none(), "netd is not asked"
+    0
+
+[[test]]
+fn test_capture_grant_reaches_the_asker() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    capturing(svc, all_frames())
+    let payload: [u8] = @g_evbuf
+    assert g_evd.length == CAPTURE_GRANT_BYTES, "a grant"
+    match capture_grant_of(payload[0..CAPTURE_GRANT_BYTES as i64])
+        Some(g) =>
+            assert g.handle == grant().handle and g.bytes == grant().bytes, "the ring's handle and size"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_capture_refused_answers_the_asker() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    send_start(svc, ASKER, 1, all_frames())
+    svc.capture_refused(held(svc), STATUS_EIO)
+    svc.service()
+    expect(ASKER, EV_ERROR, 1, STATUS_EIO)
+    0
+
+[[test]]
+fn test_capture_one_at_a_time() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    attach_inspector(svc, OTHER)
+    send_start(svc, ASKER, 1, all_frames())
+    send_start(svc, OTHER, 2, all_frames())
+    expect(OTHER, EV_ERROR, 2, STATUS_EBUSY)
+    svc.capture_started(held(svc), @g_ring as u64, grant())
+    send_start(svc, OTHER, 3, all_frames())
+    expect(OTHER, EV_ERROR, 3, STATUS_EBUSY)
+    0
+
+[[test]]
+fn test_capture_copies_received_and_sent_frames() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    received(svc, 1)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    received(svc, 2)
+    svc.send_frame(frame(3))
+    assert next_mark(@&r).unwrap_or(0) == 2, "the received frame, not the one before the start"
+    assert next_mark(@&r).unwrap_or(0) == 3, "the sent one"
+    assert next_mark(@&r).is_none(), "each once"
+    0
+
+[[test]]
+fn test_capture_sees_a_queued_frame_when_it_leaves() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    for mark in 1..(TX_LIMIT as i64 + 2)
+        svc.send_frame(frame(mark as u8))
+    assert next_mark(@&r).unwrap_or(0) == 1, "sent at once"
+    assert next_mark(@&r).unwrap_or(0) == 2, "sent at once"
+    assert next_mark(@&r).is_none(), "the third waits for a buffer"
+    while svc.nic.wire_take().is_some()
+        pass
+    svc.service()
+    assert next_mark(@&r).unwrap_or(0) == 3, "then it leaves"
+    0
+
+[[test]]
+fn test_capture_sees_a_frame_from_the_kernels_seat() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    svc.rx_frame(frame(4))
+    assert next_mark(@&r).unwrap_or(0) == 4, "it is a received frame"
+    0
+
+[[test]]
+fn test_capture_copies_only_what_the_filter_keeps() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    var start: CaptureStart = all_frames()
+    start.filter.direction = CaptureDirection.Sent
+    capturing(svc, start)
+    var r: CaptureReader = reader()
+    received(svc, 2)
+    svc.send_frame(frame(3))
+    assert next_mark(@&r).unwrap_or(0) == 3, "only the sent frame"
+    0
+
+[[test]]
+fn test_capture_dates_frames_with_the_wall_clock() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    at(svc, 5000)
+    svc.clock.wall = Some(WALL_NS)
+    capturing(svc, all_frames())
+    let reads = svc.clock.wall_reads
+    var r: CaptureReader = reader()
+    at(svc, 6250)
+    svc.send_frame(frame(3))
+    match r.next(@g_out)
+        CaptureNext.Frame(f) =>
+            assert f.ts_sec == WALL_SEC + 1 and f.ts_usec == 250000, "1.25 s after the start"
+        _ =>
+            assert false, "a frame is there"
+    assert svc.clock.wall_reads == reads, "no wall clock read per frame"
+    0
+
+[[test]]
+fn test_capture_stop_ends_the_ring_and_answers() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    assert not svc.take_capture_ended(), "it runs"
+    send_stop(svc, ASKER, 2)
+    expect(ASKER, EV_CLOSED, 2, 0)
+    received(svc, 2)
+    assert has_ended(@&r), "no frame after the stop, and the reader is told"
+    assert svc.take_capture_ended(), "netd releases the ring"
+    assert not svc.take_capture_ended(), "once"
+    capturing(svc, all_frames())
+    0
+
+[[test]]
+fn test_capture_stop_is_only_the_capturers() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    attach_inspector(svc, OTHER)
+    send_stop(svc, ASKER, 1)
+    expect(ASKER, EV_ERROR, 1, STATUS_EBADF)
+    capturing(svc, all_frames())
+    send_stop(svc, OTHER, 2)
+    expect(OTHER, EV_ERROR, 2, STATUS_EBADF)
+    assert not svc.take_capture_ended(), "it still runs"
+    0
+
+[[test_helper]]
+fn closes(svc: @&TestSvc, app: i64)
+    var evs: [1]WaitEvent = [WaitEvent { handle: handle(app), bits: EVENT_PEER_CLOSE, grant: 0 }]
+    svc.app_wake(@evs)
+
+[[test]]
+fn test_capture_ends_when_its_process_does() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    attach_inspector(svc, OTHER)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    closes(svc, OTHER)
+    assert not svc.take_capture_ended(), "another process's exit does not end it"
+    closes(svc, ASKER)
+    assert has_ended(@&r), "the ring ends"
+    assert svc.take_capture_ended(), "netd releases it"
+    0
+
+[[test]]
+fn test_capture_request_goes_with_its_process() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    send_start(svc, ASKER, 1, all_frames())
+    closes(svc, ASKER)
+    assert svc.take_capture_request().is_none(), "nobody to grant it to"
+    0
+
+[[test]]
+fn test_capture_right_is_the_attachments_not_the_slots() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    closes(svc, ASKER)
+    let _ = svc.take_revoke()
+    attach(svc, ASKER)
+    send_start(svc, ASKER, 1, all_frames())
+    expect(ASKER, EV_ERROR, 1, STATUS_EPERM)
+    0
+
+[[test]]
+fn test_capture_ends_when_netd_stops_serving() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    capturing(svc, all_frames())
+    var r: CaptureReader = reader()
+    svc.capture_end()
+    assert has_ended(@&r), "the reader is told"
+    assert svc.take_capture_ended(), "netd releases the ring"
+    svc.capture_end()
+    assert not svc.take_capture_ended(), "nothing to end twice"
+    0
+
+[[test]]
+fn test_capture_grant_the_ring_cannot_take_ends_it() -> i32
+    let svc = started()
+    attach_inspector(svc, ASKER)
+    send_start(svc, ASKER, 1, all_frames())
+    let r: CaptureRequest = held(svc)
+    let none: [u8] = @g_evbuf
+    for i in 0..APP_EV_DEPTH
+        svc.apps[ASKER].ev.publish(EV_CLOSED, 9, 0, 0, 0, app_addr_none(), none[0..0])
+    svc.capture_started(r, @g_ring as u64, grant())
+    assert svc.take_capture_ended(), "nobody has the ring's handle"
+    0
+
+[[test]]
+fn test_capture_right_moves_with_a_handed_exchange() -> i32
+    let svc = started()
+    attach_inspector(svc, OTHER)
+    attach_inspector(svc, ASKER)
+    var moved: [2]HandedApp = [
+        HandedApp { handle: 40, region: region(ASKER), pid: ASKER_PID, inspect: false },
+        HandedApp { handle: 41, region: region(OTHER), pid: 777, inspect: true },
+    ]
+    svc.adopt_exchanges(@moved)
+    send_start(svc, ASKER, 1, all_frames())
+    expect(ASKER, EV_ERROR, 1, STATUS_EPERM)
+    g_req[OTHER] = AppProducer.new(app_req_ring(region(OTHER)))
+    send_start(svc, OTHER, 2, all_frames())
+    assert held(svc).pid == 777, "an app that attached during the swap keeps its right"
+    0

@@ -7,10 +7,10 @@
 # ends, at logout, and the session's processes never see it. It is spawned
 # with exactly its capabilities: its job, the CHANNEL and RESOLVER
 # capabilities, the account's view (lib/view.ritz), on a display a line
-# to the seat (lib/seat.ritz), the session's GPU, AUDIO and WIFI when authd
-# holds them, and POWER and HYPERVISOR when the account's bundle grants
-# them. All of them on a display fit a spawn (SPAWN_SEEDS_MAX).
-# Nothing else of authd's reaches it.
+# to the seat (lib/seat.ritz), the session's GPU, AUDIO and WIFI when
+# authd holds them, and what the account's bundle grants
+# (lib/session_grants.ritz). All of them on a display fit a spawn
+# (SPAWN_SEEDS_MAX). Nothing else of authd's reaches it.
 #
 # Every capability a session or its seat holds is a copy of one authd
 # keeps, and revoking authd's copy revokes theirs. So authd keeps them while
@@ -18,7 +18,6 @@
 # loses its grant on the job and its end of the line with the session.
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_RECV }
-import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_TYPE_POWER, seed_of_type }
 import ritzlib.cap { CAP_RIGHT_INHERIT, CAP_RIGHT_READ, CAP_RIGHT_SEND, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -26,7 +25,8 @@ import ritzlib.fs { mkdir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Message, send }
 import ritzlib.job {
-    Job, JOB_RIGHT_GRANT, JOB_RIGHT_INSPECT, JOB_RIGHT_KILL, JOB_RIGHT_SPAWN, JOB_RIGHT_TRACE,
+    Job, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_INSPECT, JOB_RIGHT_KILL, JOB_RIGHT_SPAWN,
+    JOB_RIGHT_TRACE,
 }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -34,19 +34,23 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import lib.account { Account, Grant }
+import lib.account { Account }
 import lib.authd { Host, JobId }
 import lib.keys { UserKeys }
 import lib.login_env { login_environment }
 import lib.seat { MSG_SEAT, NewSession, SeatMessage }
+import lib.session_grants { seed_session_caps }
 import lib.system_host { SystemHost, system_host }
 import lib.view { HOME_MOUNT, ViewError, revoke_all, session_view }
 
 # The program every session runs.
 pub const SESSION_PROGRAM: StrView = "/bin/session"
 # What a session does with its own job: start and end processes in it, grant
-# into them, and list them. It makes no child jobs.
-const RUN_JOB: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_KILL | JOB_RIGHT_GRANT | JOB_RIGHT_INSPECT
+# into them, list them, and narrow a copy for each app it starts. It makes
+# no child jobs.
+const RUN_JOB: u32 = (
+    JOB_RIGHT_SPAWN | JOB_RIGHT_KILL | JOB_RIGHT_GRANT | JOB_RIGHT_INSPECT | JOB_RIGHT_DERIVE
+)
 # What a session holds on its own job: RUN_JOB, and TRACE, which INHERIT
 # without SEED passes on to everything the session starts (harland
 # cap/table.ritz cap_inherit_job).
@@ -96,8 +100,8 @@ impl SessionSeat
             Console => "--console"
             Display => "--prism"
 
-# The devices authd narrows a copy of into each session it starts: None for
-# one init did not give it.
+# What authd narrows a copy of into the sessions it starts: None for one
+# init did not give it.
 pub struct SessionDevices
     gpu: Option<CapHandle>
     audio: Option<CapHandle>
@@ -135,24 +139,23 @@ pub struct SessionHost
     whole: CapHandle            # NAMESPACE over the whole tree, with DERIVE
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
-    hypervisor: CapHandle       # making a VM, for accounts granted it
-    devices: SessionDevices     # what each session's GPU, AUDIO and WIFI are narrowed from
+    devices: SessionDevices     # what each session's copies are narrowed from
     seat: Option<Seat>          # None: the text console
     seat_pid: Option<u32>       # the seat's pid, once it has said Hello
     sessions: Vec<Running>
 
 impl SessionHost
     # A host that starts sessions under `users` from `whole`, `channel`,
-    # `resolver`, `hypervisor` and `devices`, for `seat` (None for the text console).
+    # `resolver` and `devices`, for `seat` (None for the text console). What an
+    # account's bundle grants comes from the caller's own seeds.
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               hypervisor: CapHandle, devices: SessionDevices, seat: Option<Seat>) -> SessionHost
+               devices: SessionDevices, seat: Option<Seat>) -> SessionHost
         SessionHost {
             clock: system_host(),
             users: users,
             whole: whole,
             channel: channel,
             resolver: resolver,
-            hypervisor: hypervisor,
             devices: devices,
             seat: seat,
             seat_pid: None,
@@ -259,10 +262,7 @@ impl SessionHost
         seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), held)?
         seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), held)?
         seed_narrowed(@&cmd, self.devices.wifi, seat.wifi_rights(), held)?
-        if account.bundle.grants(Grant.Power)
-            seed_narrowed(@&cmd, seed_of_type(CAP_TYPE_POWER), CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT, held)?
-        if account.bundle.grants(Grant.Hypervisor)
-            cmd.seed_cap(@self.hypervisor)?
+        seed_session_caps(@&cmd, account.bundle, held)?
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>

@@ -3,13 +3,14 @@
 # A session is rzsh, or `rzsh -c COMMAND` for `ssh host COMMAND`, started as
 # authd starts a console session: with exactly the user's view of the tree
 # (authd's lib/view.ritz: the system read-only, /dev, the home and /tmp
-# read-write) and SPAWN on sshd's job so the shell can run programs, with
-# HOME, USER and TERM set. When the client asked for a terminal the program
+# read-write), SPAWN on sshd's job so the shell can run programs, and what
+# the account's bundle grants (authd's lib/session_grants.ritz), with HOME,
+# USER and TERM set. When the client asked for a terminal the program
 # runs on a new pty sized as asked; otherwise its stdin and stdout are pipes
 # and its stderr shares stdout. It starts in the home, or in / when that
-# can't be entered: sshd logs why, and a terminal shows it too. The view's
-# handles are revoked when the session ends, and with them every copy the
-# program made.
+# can't be entered: sshd logs why, and a terminal shows it too. sshd's
+# handles of all it gave are revoked when the session ends, and with them
+# every copy the program made.
 
 import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
 import ritzlib.command { Child, Command, command }
@@ -27,10 +28,13 @@ import ritzlib.sys { Winsize }
 import ritzlib.term { Pty, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
 
+import lib.session_grants { seed_session_caps }
 import lib.start_dir { enter_home }
 import lib.view { ViewError, revoke_all, session_view }
 
 import ssh.server.channel { ClientPty }
+
+import sshd_accounts { LoginAccount }
 
 pub const SHELL: StrView = "/bin/rzsh"
 const DEFAULT_TERM: StrView = "dumb"
@@ -43,6 +47,7 @@ pub enum LoginError
     NoNamespace                  # sshd holds no namespace to narrow
     NoJob                        # sshd holds no job to spawn in
     View(ViewError)              # the user's view could not be made
+    Grants(Errno)                # what the account is granted could not be given
     Pty(Errno)
     Pipe(Errno)
     Spawn(Errno)
@@ -53,6 +58,7 @@ impl LoginError
             NoNamespace => "no namespace to narrow"
             NoJob => "no job to spawn in"
             View(_) => "the user's view could not be made"
+            Grants(_) => "the account's grants could not be given"
             Pty(_) => "no pty"
             Pipe(_) => "no pipe"
             Spawn(_) => "the shell did not start"
@@ -63,15 +69,14 @@ pub enum Output
     Nothing                      # nothing waiting
     Ended                        # the program's end is closed
 
-# A running login: the program, the ends sshd holds and the view it was
-# given.
+# A running login: the program, the ends sshd holds and the capabilities it
+# was given.
 pub struct Login
     child: Child
     pty: Option<Pty>             # the terminal; its master is input and output
     stdin: Option<Fd>            # the write end of stdin's pipe, without a pty
     stdout: Option<Fd>           # the read end of stdout's pipe, without a pty
-    view: Vec<CapHandle>
-    job: CapHandle               # the narrowed job the program was given
+    held: Vec<CapHandle>         # sshd's copies of all the program was given
     exited: Option<i32>
 
 impl Login
@@ -156,9 +161,7 @@ impl Login
     pub fn end(self: @&Login)
         if self.exited.is_none()
             self.child.stop()
-        for i in 0..self.view.len()
-            let _ = self.view[i].revoke()
-        let _ = self.job.revoke()
+        revoke_all(@self.held)
         match self.pty
             Some(p) =>
                 var held: Pty = p
@@ -173,9 +176,10 @@ fn clamp(n: u32) -> u16
         return 0
     n as u16
 
-# Start `user`'s session: rzsh, or `rzsh -c command`, in `home`, on a pty
-# when `pty` is Some. A home that can't be entered leaves it in / and says so.
-pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
+# Start `user`'s session: rzsh, or `rzsh -c command`, in the home of
+# `account`, with what its bundle grants, on a pty when `pty` is Some. A home
+# that can't be entered leaves it in / and says so.
+pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPty>,
                      cmd_line: Option<StrView>) -> Result<Login, LoginError>
     let whole: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
         Some(h) => h
@@ -183,14 +187,15 @@ pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
     let own: CapHandle = match seed_of_type(CAP_TYPE_JOB)
         Some(h) => h
         None => return Err(LoginError.NoJob)
-    let view: Vec<CapHandle> = match session_view(user, @whole)
+    var held: Vec<CapHandle> = match session_view(user, @whole)
         Ok(v) => v
         Err(e) => return Err(LoginError.View(e))
     let job: CapHandle = match own.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
         Ok(h) => h
         Err(e) =>
-            revoke_all(@view)
+            revoke_all(@held)
             return Err(LoginError.Spawn(e))
+    held.push(job)
     var term: String = string_new()
     match @pty
         Some(p) =>
@@ -199,7 +204,7 @@ pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
             format_into(@&term, "TERM={name}")
         None => format_into(@&term, "TERM={DEFAULT_TERM}")
     var env_home: String = string_new()
-    format_into(@&env_home, "HOME={home}")
+    format_into(@&env_home, "HOME={account.home.as_view()}")
     var env_user: String = string_new()
     format_into(@&env_user, "USER={user}")
     let env: [3]StrView = [env_home.as_view(), env_user.as_view(), term.as_view()]
@@ -213,14 +218,18 @@ pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
     var cmd: Command = command(SHELL, span_from_vec<StrView>(@argv))
     cmd.exact_caps()
     cmd.environment(@env)
-    let seeded: Result<(), Errno> = seed_all(@&cmd, @view, @job)
-    match seeded
+    match seed_all(@&cmd, @held)
         Ok(_) => pass
         Err(e) =>
-            abandon(@view, @job)
+            revoke_all(@held)
             return Err(LoginError.Spawn(e))
+    match seed_session_caps(@&cmd, account.bundle, @&held)
+        Ok(_) => pass
+        Err(e) =>
+            revoke_all(@held)
+            return Err(LoginError.Grants(e))
     var notice: String = string_new()
-    match enter_home(home)
+    match enter_home(account.home.as_view())
         Ok(_) => pass
         Err(e) =>
             let why: String = e.describe()
@@ -229,28 +238,23 @@ pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
     # The program starts in the directory sshd is in, which is the home only
     # until it has started.
     let login: Result<Login, LoginError> = match pty
-        Some(request) => spawn_on_pty(@&cmd, @request, notice.as_view(), view, job)
-        None => spawn_on_pipes(@&cmd, view, job)
+        Some(request) => spawn_on_pty(@&cmd, @request, notice.as_view(), held)
+        None => spawn_on_pipes(@&cmd, held)
     let _ = chdir(SSHD_DIR)
     login
 
-fn seed_all(cmd: @&Command, view: @Vec<CapHandle>, job: @CapHandle) -> Result<(), Errno>
-    cmd.seed_cap(job)?
-    for i in 0..view.len()
-        cmd.seed_cap(@view[i])?
+fn seed_all(cmd: @&Command, caps: @Vec<CapHandle>) -> Result<(), Errno>
+    for i in 0..caps.len()
+        cmd.seed_cap(@caps[i])?
     Ok(())
 
-fn abandon(view: @Vec<CapHandle>, job: @CapHandle)
-    revoke_all(view)
-    let _ = job.revoke()
-
 # Start `cmd` on a new pty, which shows `notice` first.
-fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView, view: Vec<CapHandle>,
-                job: CapHandle) -> Result<Login, LoginError>
+fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView,
+                held: Vec<CapHandle>) -> Result<Login, LoginError>
     var pty: Pty = match pty_open()
         Ok(p) => p
         Err(e) =>
-            abandon(@view, @job)
+            revoke_all(@held)
             return Err(LoginError.Pty(e))
     let _ = set_winsize(pty.master_fd(), @winsize(request.cols(), request.rows()))
     # Best effort: sshd's log has the notice too.
@@ -265,25 +269,24 @@ fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView, view: Vec<
         Ok(child) =>
             Ok(Login {
                 child: child, pty: Some(pty), stdin: None, stdout: None,
-                view: view, job: job, exited: None
+                held: held, exited: None
             })
         Err(e) =>
             let _ = pty.close()
-            abandon(@view, @job)
+            revoke_all(@held)
             Err(LoginError.Spawn(e))
 
-fn spawn_on_pipes(cmd: @&Command, view: Vec<CapHandle>,
-                  job: CapHandle) -> Result<Login, LoginError>
+fn spawn_on_pipes(cmd: @&Command, held: Vec<CapHandle>) -> Result<Login, LoginError>
     var input: Pipe = match pipe()
         Ok(p) => p
         Err(e) =>
-            abandon(@view, @job)
+            revoke_all(@held)
             return Err(LoginError.Pipe(e))
     var output: Pipe = match pipe()
         Ok(p) => p
         Err(e) =>
             let _ = input.close()
-            abandon(@view, @job)
+            revoke_all(@held)
             return Err(LoginError.Pipe(e))
     cmd.stdin_from(@input.read)
     cmd.stdout_to(@output.write)
@@ -295,10 +298,10 @@ fn spawn_on_pipes(cmd: @&Command, view: Vec<CapHandle>,
         Ok(child) =>
             Ok(Login {
                 child: child, pty: None, stdin: Some(input.write), stdout: Some(output.read),
-                view: view, job: job, exited: None
+                held: held, exited: None
             })
         Err(e) =>
             let _ = input.write.close()
             let _ = output.read.close()
-            abandon(@view, @job)
+            revoke_all(@held)
             Err(LoginError.Spawn(e))
