@@ -97,8 +97,13 @@ the bottom layer of that lookup.
 
 The root pool is replaced as a whole. A new image is a new pool with a new
 id, and the boot configuration that names it switches to it: an A/B pair
-of root disks today, and clones of the system dataset once datasets land
-(#5622, signed updates #6761).
+of root disks today. The pool format can also hold the system as a dataset
+beside the root tree (`goliath2 pack --dataset NAME`): an update clones it,
+writes the new files in the clone, and changes the pool's boot item, which
+names the dataset to boot and the one to fall back to
+(`projects/goliath/docs/GOLIATH2_FORMAT.md`, sections 6.3 and 6.4). The
+kernel does not read the boot item yet, so such a pool boots its empty root
+tree (#6012, signed updates #6761).
 
 ## 4. The developer image
 
@@ -122,7 +127,7 @@ against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
 
 ## 5. Where the pieces are
 
-- Host tool: `goliath2 pack IMAGE --size N --pool-id HEX SOURCE...`
+- Host tool: `goliath2 pack IMAGE --size N --pool-id HEX [--dataset NAME] SOURCE...`
   (`projects/goliath/src/pool_pack.ritz`).
 - Kernel: the `root=` word (`K/boot_options.ritz`), the label read and the
   read-only open (`K/fs/g2.ritz`), the scan and the mount

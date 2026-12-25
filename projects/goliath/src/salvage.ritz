@@ -10,11 +10,12 @@
 # the tree is read through, writing nothing, until no block is left to
 # look for, and only then copied out.
 #
-# Each home is a dataset beside the system one, under a key of its own. The
-# ones whose key the request gives are exported below home/NAME; every
-# other is named, since its files are not in the export. A dataset is
-# exported as its last commit left it: its intent log is not replayed, and
-# one that holds anything past that commit is named too.
+# Other datasets lie beside the root tree. A system dataset needs no key but
+# the pool's, and is exported below datasets/NAME. Each home is under a key
+# of its own: the ones whose key the request gives are exported below
+# home/NAME, and every other is named, since its files are not in the
+# export. A dataset is exported as its last commit left it: its intent log
+# is not replayed, and one that holds anything past that commit is named too.
 #
 # Nothing is ever written to the devices: the mount refuses every write, and
 # the image tools open them read-only.
@@ -46,8 +47,10 @@ const DIR_MODE: i32 = 493
 # damaged tree whose names loop, is named damaged instead.
 const MAX_DEPTH: i64 = 256
 
-# The directory of an export that holds the homes, as a pool's path.
+# The directories of an export that hold the homes and the system datasets
+# beside the root tree, as a pool's paths.
 const HOMES: StrView = "/home"
+const SYSTEMS: StrView = "/datasets"
 
 # A frozen volume's key loads seal nothing, so they draw no salt.
 const UNUSED_SALT: [16]u8 = [0; 16]
@@ -102,7 +105,7 @@ impl SalvageError
 
 # A dataset whose intent log holds something its export does not.
 pub struct LogLeft
-    path: String                # `/` for the system dataset, /home/NAME for a home
+    path: String                # `/` for the root tree, /home/NAME or /datasets/NAME
     tail: LogRemains            # Changes or Damaged
 
 # What an export copied out, and what it could not.
@@ -142,12 +145,12 @@ pub fn salvage_states<D: LabelDevice>(devs: [D]) -> Result<Vec<RingState>, Salva
 
 # Mount the state `ask` names on `devs` read-only and copy it into the
 # directory `ask.out`, which the export makes: it must not exist, so nothing
-# of the host's is written through. The system dataset's tree goes to its
-# root and each home of `ask.homes` below home/NAME. WrongKey and NoHome are
-# refused before anything is made.
+# of the host's is written through. The root tree goes to its root, each
+# system dataset beside it below datasets/NAME and each home of `ask.homes`
+# below home/NAME. WrongKey and NoHome are refused before anything is made.
 # Under ScanMode.ByHash, the trees are read through, a scan pass after each
 # read that noted a block no copy at its Place holds, until none is left to
-# look for; only then are they copied out. A file, directory, link or home
+# look for; only then are they copied out. A file, directory, link or dataset
 # that cannot be read whole is named in `damaged` and the export goes on; a
 # host write that fails stops it. Every home's key is wiped from the volume
 # before this returns; `ask.homes` stays the caller's to drop.
@@ -171,59 +174,80 @@ fn export_state<D: LabelDevice + NodeStore>(
     v: @&Volume<PoolDevices<D>, FrozenSpace>,
     ask: @SalvageRequest,
 ) -> Result<Salvaged, SalvageError>
-    var homes: Homes = open_homes(v, ask)?
+    var beside: Beside = open_beside(v, ask)?
     while v.groups().device().scanning()
         var probe: Salvaged = Salvaged.new()
-        export_all(v, @homes, ask.out, Pass.Probe, @&probe)?
+        export_all(v, @beside, ask.out, Pass.Probe, @&probe)?
         let pool: @&PoolDevices<D> = v.groups().device()
         if not pool.scan_due()
             break
         match pool.rescan()
             Ok(_) => pass
             Err(why) => return Err(SalvageError.Scan(why))
-        homes = open_homes(v, ask)?
+        beside = open_beside(v, ask)?
     host_step(mkdir(ask.out, DIR_MODE))?
     var done: Salvaged = Salvaged.new()
-    export_all(v, @homes, ask.out, Pass.Copy, @&done)?
+    export_all(v, @beside, ask.out, Pass.Copy, @&done)?
     done.relocated = v.groups().device().relocated_count()
     Ok(done)
 
-# The homes of a state, by what an export can do with each.
-struct Homes
-    open: Vec<OpenHome>
-    locked: Vec<String>         # no key was given
-    lost: Vec<String>           # does not open under its key, or HOMES when the names do not read
+# The datasets beside the root tree of a state, by what an export can do
+# with each.
+struct Beside
+    open: Vec<OpenDataset>
+    locked: Vec<String>         # a home no key was given for
+    lost: Vec<String>           # does not open, or HOMES when the names do not read
 
-struct OpenHome
+struct OpenDataset
     id: u64
-    path: String                # HOMES/NAME
+    parent: StrView             # HOMES or SYSTEMS
+    path: String                # parent/NAME
 
-fn home_path(name: StrView) -> String
-    child_path(HOMES, name.as_bytes())
+fn dataset_path(parent: StrView, name: StrView) -> String
+    child_path(parent, name.as_bytes())
 
-# Find every home of the state and load the keys given, those not loaded
-# yet. A home whose nodes do not read is lost, until a scan finds them.
-fn open_homes<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
+# Find every dataset beside the root tree, open the system ones and load the
+# homes' keys given, those not loaded yet. One whose nodes do not read is
+# lost, until a scan finds them.
+fn open_beside<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     v: @&Volume<D, A>,
     ask: @SalvageRequest,
-) -> Result<Homes, SalvageError>
-    var out: Homes = Homes {
-        open: vec_new<OpenHome>(), locked: vec_new<String>(), lost: vec_new<String>()
+) -> Result<Beside, SalvageError>
+    var out: Beside = Beside {
+        open: vec_new<OpenDataset>(), locked: vec_new<String>(), lost: vec_new<String>()
     }
     match v.datasets()
         Ok(names) =>
             for i in 0..names.len()
                 let name: StrView = names[i].as_view()
-                if not ask.has_key_for(name)
-                    out.locked.push(home_path(name))
+                if is_system(v, name)
+                    let path: String = dataset_path(SYSTEMS, name)
+                    let id: u64 = match v.open_dataset(name).unwrap_or(None)
+                        Some(found) => found
+                        None =>
+                            out.lost.push(path)
+                            continue
+                    out.open.push(OpenDataset { id: id, parent: SYSTEMS, path: path })
+                else if not ask.has_key_for(name)
+                    out.locked.push(dataset_path(HOMES, name))
         Err(_) => out.lost.push(string_from(HOMES))
     for i in 0..ask.homes.len
         let given: @HomeKey = @ask.homes[i]
-        let path: String = home_path(given.name)
+        let path: String = dataset_path(HOMES, given.name)
         match open_home(v, given)?
-            Some(id) => out.open.push(OpenHome { id: id, path: path })
+            Some(id) => out.open.push(OpenDataset { id: id, parent: HOMES, path: path })
             None => out.lost.push(path)
     Ok(out)
+
+# True when the dataset `name` is known to be a system one: one whose record
+# does not read is taken for a home, which is named and not opened.
+fn is_system<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
+    v: @&Volume<D, A>,
+    name: StrView,
+) -> bool
+    match v.dataset_info(name).unwrap_or(None)
+        Some(info) => info.kind.is_system()
+        None => false
 
 # The dataset of the home `given` names, its key loaded; None when what the
 # pool holds of it does not read or verify.
@@ -231,6 +255,8 @@ fn open_home<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     v: @&Volume<D, A>,
     given: @HomeKey,
 ) -> Result<Option<u64>, SalvageError>
+    if is_system(v, given.name)
+        return Err(SalvageError.NoHome(given.name))
     let id: u64 = match v.open_dataset(given.name)
         Ok(found) =>
             match found
@@ -246,46 +272,47 @@ fn open_home<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
                 VolumeError.WrongKey => Err(SalvageError.WrongKey(given.name))
                 _ => Ok(None)
 
-# Walk the system dataset and then every open home, and name the others.
+# Walk the root tree and then every open dataset, and name the others.
 fn export_all<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     v: @&Volume<D, A>,
-    homes: @Homes,
+    beside: @Beside,
     out: StrView,
     mode: Pass,
     done: @&Salvaged,
 ) -> Result<(), SalvageError>
     let root: Destination = Destination { host: out, prefix: "", mode: mode }
     export_dataset(v, SYSTEM_DATASET, @root, done)?
-    for i in 0..homes.open.len()
-        let home: @OpenHome = @homes.open[i]
+    for i in 0..beside.open.len()
+        let set: @OpenDataset = @beside.open[i]
         var host: String = string_from(out)
-        host.push_str(home.path.as_view())
+        host.push_str(set.path.as_view())
         let ready: bool = match mode
-            Copy => home_dir(out, home.path.as_view(), done)?
+            Copy => dataset_dir(out, set, done)?
             Probe => true
         if not ready
-            done.damaged.push(home.path.clone())
+            done.damaged.push(set.path.clone())
             continue
         let to: Destination = Destination {
-            host: host.as_view(), prefix: home.path.as_view(), mode: mode
+            host: host.as_view(), prefix: set.path.as_view(), mode: mode
         }
-        export_dataset(v, home.id, @to, done)?
-    for i in 0..homes.lost.len()
-        done.damaged.push(homes.lost[i].clone())
-    for i in 0..homes.locked.len()
-        done.locked.push(homes.locked[i].clone())
+        export_dataset(v, set.id, @to, done)?
+    for i in 0..beside.lost.len()
+        done.damaged.push(beside.lost[i].clone())
+    for i in 0..beside.locked.len()
+        done.locked.push(beside.locked[i].clone())
     Ok(())
 
-# Make the directory `path` (HOMES/NAME) of the export `out`, new and empty:
-# in place of the empty one a pool keeps where a home is mounted. False,
-# with nothing changed, when the name cannot be joined to a host path or
-# something else is there: a home is written through neither files the
-# system dataset had there nor a link.
-fn home_dir(out: StrView, path: StrView, done: @&Salvaged) -> Result<bool, SalvageError>
-    if not host_safe(path.skip(HOMES.len + 1).as_bytes())
+# Make the directory `set.path` of the export `out`, new and empty: in place
+# of the empty one a pool keeps where a home is mounted. False, with nothing
+# changed, when the name cannot be joined to a host path or something else
+# is there: a dataset is written through neither files the root tree had
+# there nor a link.
+fn dataset_dir(out: StrView, set: @OpenDataset, done: @&Salvaged) -> Result<bool, SalvageError>
+    let path: StrView = set.path.as_view()
+    if not host_safe(path.skip(set.parent.len + 1).as_bytes())
         return Ok(false)
     var parent: String = string_from(out)
-    parent.push_str(HOMES)
+    parent.push_str(set.parent)
     if lstat(parent.as_view()).is_err()
         host_step(mkdir(parent.as_view(), DIR_MODE))?
         done.dirs += 1
@@ -303,7 +330,7 @@ fn home_dir(out: StrView, path: StrView, done: @&Salvaged) -> Result<bool, Salva
 # One dataset's tree in an export.
 struct Destination
     host: StrView               # the host directory its root goes to
-    prefix: StrView             # its root as a path of the pool: empty, or HOMES/NAME
+    prefix: StrView             # its root as a path of the pool: empty, or OpenDataset.path
     mode: Pass
 
 impl Destination

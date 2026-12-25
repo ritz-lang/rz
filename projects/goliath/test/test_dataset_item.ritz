@@ -6,7 +6,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import goliath.dataset_item {
-    DatasetKind, NameItem, TreeItem, KIND_NAME, KIND_TREE, is_item_of, is_name_key,
+    BootItem, DatasetKind, NameItem, TreeItem, BOOT_ITEM_SIZE, CLONE_ITEM_SIZE, KIND_BOOT,
+    KIND_NAME, KIND_TREE, TREE_ITEM_SIZE, boot_item_key, is_boot_key, is_item_of, is_name_key,
     is_name_under, is_public_item, is_public_key, name_item_decode, name_item_encode, name_item_key,
     public_item_key, public_item_own_key, tree_item_id, tree_item_key
 }
@@ -14,6 +15,7 @@ import goliath.dataset_key { dataset_record_key }
 import goliath.format { Hash256, hash256_zero }
 import goliath.record { link_key }
 import goliath.ref { Codec, Edge, Laddr, Place, Ref, Txg, HASH_ALG_DEFAULT }
+import goliath.snapshot_item { SnapshotId }
 import goliath.zil_block { log_head_key }
 
 fn sample() -> TreeItem
@@ -35,7 +37,14 @@ fn sample() -> TreeItem
             },
             hint: Place { at: Laddr { block: 77 }, born: Txg { raw: 5 }, written: Txg { raw: 5 } },
         },
+        origin: None,
     }
+
+# `sample` as a clone of dataset 0x0B0A's snapshot group 0x0D0C took.
+fn sample_clone() -> TreeItem
+    var item: TreeItem = sample()
+    item.origin = Some(SnapshotId { dataset: 0x0B0A, taken: 0x0D0C })
+    item
 
 [[test_helper]]
 fn encoded(item: @TreeItem) -> Vec<u8>
@@ -139,4 +148,112 @@ fn test_dataset_item_name_round_trips_and_refuses_an_empty_one() -> i32
             assert false, "the name decodes"
     let empty: Vec<u8> = name_item_encode(7, "")
     assert name_item_decode(empty[0..empty.len()]).is_err(), "no name"
+    0
+
+[[test]]
+fn test_dataset_item_record_names_a_clones_origin_after_the_root() -> i32
+    let clone: TreeItem = sample_clone()
+    let bytes: Vec<u8> = encoded(@clone)
+    assert bytes.len() == CLONE_ITEM_SIZE and CLONE_ITEM_SIZE == 112
+    assert bytes.get(0) == 2 and bytes.get(1) == 0, "version 2"
+    let tail: []u8 = [0x0A, 0x0B, 0, 0, 0, 0, 0, 0, 0x0C, 0x0D, 0, 0, 0, 0, 0, 0]
+    let want: [u8] = @tail
+    let origin: [u8] = bytes[TREE_ITEM_SIZE..CLONE_ITEM_SIZE]
+    assert origin.eq(@want), "the origin's dataset, then its group, little-endian"
+    match TreeItem.decode(bytes[0..bytes.len()])
+        Ok(back) =>
+            match back.origin
+                Some(of) =>
+                    assert of.dataset == 0x0B0A and of.taken == 0x0D0C
+                None =>
+                    assert false, "the origin decodes"
+        Err(_) =>
+            assert false, "the record decodes"
+    0
+
+[[test]]
+fn test_dataset_item_record_without_an_origin_is_version_1() -> i32
+    let item: TreeItem = sample()
+    let bytes: Vec<u8> = encoded(@item)
+    assert bytes.len() == TREE_ITEM_SIZE and TREE_ITEM_SIZE == 96
+    assert bytes.get(0) == 1 and bytes.get(1) == 0, "version 1"
+    match TreeItem.decode(bytes[0..bytes.len()])
+        Ok(back) =>
+            assert back.origin.is_none(), "no clone"
+        Err(_) =>
+            assert false, "the record decodes"
+    0
+
+[[test]]
+fn test_dataset_item_record_refuses_an_origin_no_snapshot_can_be() -> i32
+    var item: TreeItem = sample_clone()
+    item.origin = Some(SnapshotId { dataset: 0, taken: 7 })
+    let system: Vec<u8> = encoded(@item)
+    assert TreeItem.decode(system[0..system.len()]).is_err(), "the system dataset has no snapshot"
+    item.origin = Some(SnapshotId { dataset: 3, taken: 0 })
+    let never: Vec<u8> = encoded(@item)
+    assert TreeItem.decode(never[0..never.len()]).is_err(), "group 0 takes none"
+    let clone: TreeItem = sample_clone()
+    let bytes: Vec<u8> = encoded(@clone)
+    assert TreeItem.decode(bytes[0..TREE_ITEM_SIZE]).is_err(), "version 2 without its origin"
+    assert TreeItem.decode(bytes[0..CLONE_ITEM_SIZE - 1]).is_err(), "short"
+    var plain: Vec<u8> = bytes.clone()
+    plain.set(0, 1)
+    assert TreeItem.decode(plain[0..plain.len()]).is_err(), "version 1 with one"
+    0
+
+[[test]]
+fn test_dataset_item_boot_item_is_24_bytes_under_a_key_of_its_own() -> i32
+    let key: [17]u8 = boot_item_key()
+    let want: [17]u8 = [0, 0, 0, 0, 0, 0, 0, 0, KIND_BOOT, 0, 0, 0, 0, 0, 0, 0, 0]
+    let want_key: [u8] = @want
+    let key_view: [u8] = @key
+    assert key_view.eq(@want_key), "object 0, the kind, 0"
+    let other: [17]u8 = tree_item_key(0)
+    assert is_boot_key(@key) and not is_boot_key(@other)
+    let item = BootItem { current: 0x0102, fallback: Some(3) }
+    let bytes: [24]u8 = item.encode()
+    let layout: [24]u8 = [1, 0, 1, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+    let want_bytes: [u8] = @layout
+    let view: [u8] = @bytes
+    assert view.eq(@want_bytes), "version, flag, current, fallback"
+    match BootItem.decode(@bytes)
+        Ok(back) =>
+            assert back.current == 0x0102 and back.fallback.unwrap_or(0) == 3
+        Err(_) =>
+            assert false, "the item decodes"
+    0
+
+[[test]]
+fn test_dataset_item_boot_item_tells_no_fallback_from_the_root_tree() -> i32
+    let none: [24]u8 = BootItem { current: 4, fallback: None }.encode()
+    match BootItem.decode(@none)
+        Ok(back) =>
+            assert back.fallback.is_none(), "none"
+            assert back.names(4) and not back.names(0), "only the current one"
+        Err(_) =>
+            assert false, "the item decodes"
+    let root: [24]u8 = BootItem { current: 4, fallback: Some(0) }.encode()
+    match BootItem.decode(@root)
+        Ok(back) =>
+            assert back.fallback.unwrap_or(9) == 0, "the root tree"
+            assert back.names(4) and back.names(0)
+        Err(_) =>
+            assert false, "the item decodes"
+    0
+
+[[test]]
+fn test_dataset_item_boot_item_refuses_what_its_encoder_never_writes() -> i32
+    let good: [24]u8 = BootItem { current: 4, fallback: None }.encode()
+    let whole: [u8] = @good
+    assert whole.len == BOOT_ITEM_SIZE
+    assert BootItem.decode(whole[0..BOOT_ITEM_SIZE - 1]).is_err(), "short"
+    assert BootItem.decode("").is_err(), "empty"
+    for i in 0..8
+        var changed: [24]u8 = good
+        changed[i] = changed[i] ^ 0x40
+        assert BootItem.decode(@changed).is_err(), "a version, flag or reserved byte"
+    var unflagged: [24]u8 = good
+    unflagged[16] = 5
+    assert BootItem.decode(@unflagged).is_err(), "a fallback without its flag"
     0

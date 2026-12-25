@@ -188,6 +188,12 @@ links and symlinks are kept. Every entry is stamped with time 0, so the
 same sources and pool id always pack to the same image bytes. The pool is
 not sealed, so `pack` takes no `--key`.
 
+With `--dataset NAME` the tree goes into a system dataset of that name
+beside the root tree, which stays empty, and the pool boots that dataset. An
+update can then clone it and write the new system beside the running one.
+`goliath2 ls sys.img --dataset NAME` lists the files of one, and `ls` without
+it ends with a line per dataset.
+
 For a pool that will not mount:
 
 ```bash
@@ -199,7 +205,8 @@ goliath2 salvage export pool.img --txg 7 out/ --home ann=ann.key  # and ann's ho
 
 `salvage` opens the images read-only and never writes them. `list` prints
 each state's group, lineage, root block and the `device:label` slots that
-hold it. `export` copies every file, directory and link it can read and
+hold it. `export` copies every file, directory and link it can read, a
+system dataset's below `out/datasets/NAME`, and
 exits 1 when something of the state is not in the export, naming each:
 
 - `damaged: PATH`: a path it could not copy whole, or one whose place in

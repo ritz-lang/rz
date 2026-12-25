@@ -25,6 +25,7 @@ import goliath.pool_mount {
 }
 import goliath.pool_space { PoolSpace }
 import goliath.dataset_key { DatasetKey, DatasetKeyError }
+import goliath.snapshot_item { SnapshotId }
 import goliath.pool_key { MachineKey, MACHINE_KEY_LEN }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.tree { NodeStore }
@@ -37,7 +38,10 @@ import goliath.hosted { memory_store_new }
 import goliath.namespace { Namespace, namespace_new }
 import goliath.import_g1 { ImportError, Imported, import_namespace, load_namespace }
 import goliath.pool_pack { PackError, pack_sources }
-import goliath.volume { SnapshotInfo, Volume, VolumeError, VolumeEntry, DamagedPath }
+import goliath.dataset_item { BootItem }
+import goliath.volume {
+    DatasetInfo, SnapshotInfo, Volume, VolumeError, VolumeEntry, DamagedPath, MODE_DIR
+}
 import goliath.inode { InodeKind }
 import goliath.uberblock_ring { RingState }
 import goliath.salvage {
@@ -55,6 +59,8 @@ pub enum ImageError
     NotGoliath1                 # the source holds no Goliath 1 image
     Source(ErrorCode)           # the Goliath 1 image does not load
     Volume(VolumeError)         # the pool's directory tree did not open
+    NoDataset(String)           # the pool has no dataset of this name
+    Dataset(VolumeError)        # the dataset to pack into was not made
     Path(VolumeError)           # the tree opened; the path asked for did not resolve
     Import(ImportError)         # the import stopped
     Pack(PackError)             # the pack stopped
@@ -77,6 +83,9 @@ impl ImageError
             ImageError.NotGoliath1 => format_into(@&out, "the source is not a Goliath 1 image")
             ImageError.Source(_) => format_into(@&out, "the Goliath 1 image is damaged")
             ImageError.Volume(_) => format_into(@&out, "the pool's directory tree does not open")
+            ImageError.NoDataset(name) =>
+                format_into(@&out, "the pool has no dataset {name.as_view()}")
+            ImageError.Dataset(why) => format_into(@&out, "the dataset: {why.phrase()}")
             ImageError.Path(why) => format_into(@&out, "{why.phrase()}")
             ImageError.Damaged(offset) =>
                 format_into(@&out, "offset {offset}: damaged, no copy holds it")
@@ -247,12 +256,15 @@ pub fn image_import(
 
 # A new pool of `bytes`-byte devices at `paths`, as image_format makes it,
 # holding the tree `sources` lay down (pool_pack's pack_sources): directories
-# and tar archives, a later one's entries replacing an earlier one's. The
-# same sources and `opts` make the same image bytes.
+# and tar archives, a later one's entries replacing an earlier one's. With
+# `dataset` the tree is a new system dataset of that name beside the pool's
+# root tree, which stays empty, and is the one the pool boots. The same
+# sources, name and `opts` make the same image bytes.
 pub fn image_pack(
     paths: [StrView],
     bytes: i64,
     opts: @FormatOptions,
+    dataset: Option<StrView>,
     sources: [StrView],
 ) -> Result<Imported, ImageError>
     image_format(paths, bytes, opts, None)?
@@ -266,9 +278,22 @@ pub fn image_pack(
     var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, stamp)
         Ok(v) => v
         Err(why) => return Err(ImageError.Volume(why))
-    match pack_sources(@&volume, sources)
-        Ok(done) => Ok(done)
-        Err(why) => Err(ImageError.Pack(why))
+    var boot: Option<BootItem> = None
+    match dataset
+        Some(name) =>
+            match volume.create_system_dataset(name, MODE_DIR, stamp)
+                Ok(id) => boot = Some(BootItem { current: id, fallback: None })
+                Err(why) => return Err(ImageError.Dataset(why))
+        None => pass
+    let done: Imported = match pack_sources(@&volume, sources)
+        Ok(d) => d
+        Err(why) => return Err(ImageError.Pack(why))
+    match boot
+        Some(item) =>
+            match volume.set_boot(@item)
+                Ok(_) => Ok(done)
+                Err(why) => Err(ImageError.Dataset(why))
+        None => Ok(done)
 
 fn list_below<D: NodeStore + RootSink + RecordStore, A: Space>(
     v: @&Volume<D, A>,
@@ -292,12 +317,80 @@ fn list_below<D: NodeStore + RootSink + RecordStore, A: Space>(
             list_below(v, path.as_view(), out)?
     Ok(())
 
-# Every path of the directory tree of the pool at `paths`, depth first, a
-# directory's ending in a slash. The images are opened read-only.
-pub fn image_list(paths: [StrView], key: Option<@MachineKey>) -> Result<Vec<String>, ImageError>
+# Every path of the directory tree of the pool at `paths`, or of its dataset
+# `dataset`, depth first, a directory's ending in a slash. The images are
+# opened read-only. NoDataset when the pool has none of the name.
+pub fn image_list(
+    paths: [StrView],
+    dataset: Option<StrView>,
+    key: Option<@MachineKey>,
+) -> Result<Vec<String>, ImageError>
     var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
+    match dataset
+        Some(name) =>
+            match volume.open_dataset(name)
+                Ok(found) =>
+                    if found.is_none()
+                        return Err(ImageError.NoDataset(string_from(name)))
+                Err(why) => return Err(ImageError.Volume(why))
+        None => pass
     var out: Vec<String> = vec_new<String>()
     list_below(@&volume, "/", @&out)?
+    Ok(out)
+
+# A line for each dataset of the pool at `paths`, as `volume_dataset_lines`.
+# The images are opened read-only.
+pub fn image_datasets(
+    paths: [StrView],
+    key: Option<@MachineKey>,
+) -> Result<Vec<String>, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
+    match volume_dataset_lines(@&volume)
+        Ok(lines) => Ok(lines)
+        Err(why) => Err(ImageError.Volume(why))
+
+# `name (system)` for each dataset of `volume` beside its root tree, or
+# `(user)`, with the snapshot it is a clone of and whether it is what the
+# pool boots or the fallback. No dataset's key is needed.
+pub fn volume_dataset_lines<D: NodeStore + RootSink, A: Space>(
+    volume: @&Volume<D, A>,
+) -> Result<Vec<String>, VolumeError>
+    let boot: BootItem = volume.boot()?
+    let all: Vec<DatasetInfo> = volume.dataset_infos()?
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..all.len()
+        let info: @DatasetInfo = @all[i]
+        let kind: StrView = if info.kind.is_system() then "system" else "user"
+        var line: String = string_new()
+        format_into(@&line, "{info.name.as_view()} ({kind}")
+        match info.origin
+            Some(of) =>
+                let origin: String = snapshot_label(volume, @all, of)?
+                format_into(@&line, ", clone of {origin.as_view()}")
+            None => pass
+        if boot.current == info.id
+            line.push_str(", booted")
+        else if boot.names(info.id)
+            line.push_str(", fallback")
+        line.push(')')
+        out.push(line)
+    Ok(out)
+
+# `dataset@snapshot` for snapshot `of`, of one of `all`.
+fn snapshot_label<D: NodeStore + RootSink, A: Space>(
+    volume: @&Volume<D, A>,
+    all: @Vec<DatasetInfo>,
+    of: SnapshotId,
+) -> Result<String, VolumeError>
+    var out: String = string_new()
+    for i in 0..all.len()
+        if all[i].id == of.dataset
+            out.push_str(all[i].name.as_view())
+    out.push('@')
+    let taken: Vec<SnapshotInfo> = volume.snapshots_of(of.dataset)?
+    for i in 0..taken.len()
+        if taken[i].taken == of.taken
+            out.push_str(taken[i].name.as_view())
     Ok(out)
 
 # A line for each snapshot of each dataset of the pool at `paths`, as
@@ -318,15 +411,13 @@ pub fn volume_snapshot_lines<D: NodeStore + RootSink, A: Space>(
     volume: @&Volume<D, A>,
 ) -> Result<Vec<String>, VolumeError>
     var out: Vec<String> = vec_new<String>()
-    let names: Vec<String> = volume.datasets()?
-    for i in 0..names.len()
-        if volume.open_dataset(names[i].as_view())?.is_none()
-            continue
-        let all: Vec<SnapshotInfo> = volume.snapshots()?
+    let sets: Vec<DatasetInfo> = volume.dataset_infos()?
+    for i in 0..sets.len()
+        let all: Vec<SnapshotInfo> = volume.snapshots_of(sets[i].id)?
         for j in 0..all.len()
             let name: StrView = all[j].name.as_view()
             var line: String = string_new()
-            format_into(@&line, "{names[i].as_view()}@{name} (group {all[j].taken})")
+            format_into(@&line, "{sets[i].name.as_view()}@{name} (group {all[j].taken})")
             out.push(line)
     Ok(out)
 

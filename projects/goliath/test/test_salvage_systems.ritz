@@ -1,0 +1,119 @@
+# Salvage of the system datasets beside the root tree: under no key of their
+# own, each is exported below datasets/NAME (docs/GOLIATH2_PROPOSAL.md 6.12).
+
+import ritzlib.fs { lstat, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import goliath.block_scan { ScanMode }
+import goliath.chunk_map { ChunkMap }
+import goliath.pool_key { MachineKey }
+import goliath.ref { Edge }
+import goliath.salvage { HomeKey, SalvageError, SalvageRequest, Salvaged, salvage_export }
+import test.support.homes { KEY_A, Vol, commit_now, held, key_of, ok, put }
+import test.support.salvaged { exported_as }
+import test.support.sealed_pool { machine_key }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy }
+import test.support.systems { BIG, COVERS, Cover, cloned, one_system }
+
+# The newest committed group of `v` exported to `out`.
+[[test_helper]]
+fn export_of(
+    cover: Cover,
+    v: Vol,
+    homes: @Vec<HomeKey>,
+    out: StrView,
+) -> Result<Salvaged, SalvageError>
+    var volume: Vol = v
+    let txg: u64 = match volume.groups().last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "the pool has a committed group"
+            0
+    let devs: Vec<SimLabels> = volume.into_groups().close().close()
+    let machine: MachineKey = machine_key()
+    let key: Option<@MachineKey> = match cover
+        Bare => None
+        Keyed => Some(@machine)
+    let ask = SalvageRequest {
+        txg: txg,
+        key: key,
+        homes: span_from_vec<HomeKey>(homes),
+        mode: ScanMode.Off,
+        out: out,
+    }
+    salvage_export<SimLabels>(devs, @ask)
+
+# `export_of` with no home's key, which must run.
+[[test_helper]]
+fn exported(cover: Cover, v: Vol, out: StrView) -> Salvaged
+    let none: Vec<HomeKey> = vec_new<HomeKey>()
+    match export_of(cover, v, @none, out)
+        Ok(done) => done
+        Err(why) =>
+            eprintln("salvage: {why.message().as_view()}")
+            assert false, "the export runs"
+            unreachable("asserted")
+
+[[test]]
+fn test_salvage_exports_every_system_dataset_without_a_key() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        ok(v.take_snapshot("base"))
+        cloned(@&v, "base", "two", 50)
+        put(@&v, "/etc/conf", 9000, 5)
+        commit_now(@&v)
+        let out: String = sandbox_path("g2_systems", ".d")
+        let done: Salvaged = exported(cover, v, out.as_view())
+        exported_as(path_join(out.as_view(), "s").as_view(), 5000, 1)
+        exported_as(path_join(out.as_view(), "datasets/one/big").as_view(), BIG, 2)
+        exported_as(path_join(out.as_view(), "datasets/one/etc/conf").as_view(), 9000, 3)
+        exported_as(path_join(out.as_view(), "datasets/two/big").as_view(), BIG, 2)
+        exported_as(path_join(out.as_view(), "datasets/two/etc/conf").as_view(), 9000, 5)
+        let home: bool = lstat(path_join(out.as_view(), "home").as_view()).is_ok()
+        remove_dir_all(out.as_view())
+        assert not home, "neither is a home"
+        assert not done.is_partial(), "nothing is left out"
+        assert done.files == 5, "each dataset's files"
+    0
+
+[[test]]
+fn test_salvage_names_a_system_dataset_whose_root_no_copy_holds() -> i32
+    for cover in COVERS
+        var v: Vol = one_system(cover)
+        let root: Edge = match v.groups().committed_root()
+            Some(edge) => edge
+            None => return 1
+        let map: ChunkMap = v.groups().device().chunk_map()
+        for c in 0..map.copies(root.hint.at)
+            damage_copy(v.groups().device().all(), @map, c, root.hint.at, 200)
+        let out: String = sandbox_path("g2_systems_lost", ".d")
+        let done: Salvaged = exported(cover, v, out.as_view())
+        exported_as(path_join(out.as_view(), "s").as_view(), 5000, 1)
+        remove_dir_all(out.as_view())
+        assert done.damaged.len() == 1, "one thing is damaged"
+        assert done.damaged[0].as_view().eq("/datasets/one"), "the system dataset"
+        assert done.locked.len() == 0, "which no key would open"
+    0
+
+[[test]]
+fn test_salvage_refuses_a_home_key_for_a_system_dataset() -> i32
+    var homes: Vec<HomeKey> = vec_new<HomeKey>()
+    homes.push(HomeKey { name: "one", key: key_of(KEY_A) })
+    let out: String = sandbox_path("g2_systems_key", ".d")
+    let done = export_of(Cover.Bare, one_system(Cover.Bare), @homes, out.as_view())
+    let was_made: bool = lstat(out.as_view()).is_ok()
+    remove_dir_all(out.as_view())
+    match done
+        Ok(_) =>
+            assert false, "one is no home"
+        Err(why) =>
+            assert why.message().as_view().eq("home one: the state has no such home")
+    assert not was_made, "refused before anything is made"
+    0

@@ -715,6 +715,11 @@ before its origin are deadlisted, never released, while the origin exists.
 **Promote** swaps the roles of a clone and its origin's dataset, so a
 long-lived clone does not pin its ancestor forever.
 
+As built (GOLIATH2_FORMAT.md section 6.3) a clone's drop of a reference born
+before its origin is not listed: the origin holds the block and is not
+destroyed while it has a clone, so nothing would read the list. There is no
+promote yet.
+
 **Rollback** to S makes S's root the live root. The dataset's live
 deadlist is discarded, because those blocks are live again. The old live
 tree is then destroyed in the background: every reference in it born
@@ -864,7 +869,8 @@ so each lookup is a random read of an index that outgrows memory.
 - **Salvage** is the offline tool for a pool that will not mount: mount an
   earlier uberblock or a snapshot read-only; and, because a hash names
   its block, rebuild lost Places by scanning for blocks that match.
-  An export takes each dataset at its last commit. A user's home is a
+  An export takes each dataset at its last commit. A system dataset beside
+  the root tree is exported below `datasets/NAME`. A user's home is a
   dataset under its own key (6.16): given that key it is exported below
   `home/NAME`, in place of the empty directory the system dataset keeps
   there and never through anything else; without it the home is named.

@@ -90,7 +90,7 @@ map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
 
-Four incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+Six incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
 the pool is sealed under a machine key (section 12). Bit 1
 (`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
 (below). `format` sets bit 1 on every new pool; a reader that does not know
@@ -99,7 +99,12 @@ takes for a non-zero reserved one. Bit 2 (`FEATURE_DATASETS`): the pool
 holds, or once held, datasets beside the system one (section 6.1). It is
 set when the first is made; a reader that does not know it would take their
 blocks for leaked ones. Bit 3 (`FEATURE_SNAPSHOTS`): the same of snapshots
-(section 6.2), whose blocks such a reader would free.
+(section 6.2), whose blocks such a reader would free. Bit 4
+(`FEATURE_SYSTEM_DATASETS`): a system dataset lies beside the root tree, its
+nodes under the pool's keys or plain (section 6.1). Bit 5
+(`FEATURE_CLONES`): a dataset may share blocks with the snapshot it was made
+from (section 6.3), which a reader that does not know it would free. Each is
+set before the first commit that needs it, and none is ever cleared.
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
 the hash id the label names, so a pool keeps verifying under the hash it
@@ -599,9 +604,10 @@ descent impossible to construct.
 | Object | content id | (dataset, inode) of a sealed object, a hint |
 
 The table is the whole design. This revision encodes the root and dataset
-trees as section 6.1 says, and snapshots and their deadlists as section 6.2
-does: the root tree is the system dataset's own tree, and deferred frees, usage and the chunk, refcount and object
-trees take their items when their cards land.
+trees as section 6.1 says, snapshots and their deadlists as section 6.2
+does, clones as 6.3 and the boot item as 6.4: the root tree is the system
+dataset's own tree, and deferred frees, usage and the chunk, refcount and
+object trees take their items when their cards land.
 
 A dataset-tree key is (object u64, kind u8, offset u64), 17 bytes,
 big-endian, so byte order is key order. The byte layout implemented by
@@ -715,7 +721,8 @@ it, else it is counted lost, and one the newest state holds is reported by
 the inodes whose items it held (`src/lost.ritz`); a record no copy of which
 verifies is recorded as damage while its file still holds it (one only an
 older state holds, replaced or unlinked since, is no file's damage, and the
-pass goes on; one only a snapshot holds is counted lost); a bitmap page that does not load is
+pass goes on; one only a snapshot holds, a clone's shared one too, is
+counted lost); a bitmap page that does not load is
 written again, every page of its chunk into its other slot; and a bitmap
 that lacks a block the held states reach is given it. A bitmap holding a
 block nothing reaches is reported and left. After each step the cursor
@@ -856,17 +863,21 @@ is also the `readdir` cursor.
 
 The uberblock's root Edge names the root tree, which is the tree of the
 system dataset, id 0, as well: a pool with no other dataset is laid out as
-one always was. Every other dataset is a tree of its own, made with its key
-and never without one: its nodes, file records and log records are sealed
-under keys derived from that key (section 12.2), so nothing of it but the
-items below can be read or changed while the key is away. What the pool
+one always was. Every other dataset is a tree of its own, of one of two
+kinds. A **user** dataset is made with its key and never without one: its
+nodes, file records and log records are sealed under keys derived from that
+key (section 12.2), so nothing of it but the items below can be read or
+changed while the key is away. A **system** dataset holds a system tree
+beside the root tree and takes no key: its nodes, file records and log
+records are under the pool's machine key when it has one, as the root tree's
+are, and plain when it has none. It is never locked. What the pool
 must find without the key is in the root tree, under object 0
 (`src/dataset_item.ritz`; integers in keys big-endian, in values
 little-endian):
 
 | Kind | Key | Value |
 |---|---|---|
-| 17 Dataset record | (0, 17, id u64): 17 bytes | version u16 (1), kind u8 (0 system, 1 user), 5 reserved zero bytes, the group that made it u64, the Edge of its tree's root (80): 96 bytes |
+| 17 Dataset record | (0, 17, id u64): 17 bytes | version u16 (1, or 2 for a clone), kind u8 (0 system, 1 user), 5 reserved zero bytes, the group that made it u64, the Edge of its tree's root (80): 96 bytes. Version 2 goes on with the snapshot it is a clone of, that one's dataset u64 and group u64: 112 bytes (section 6.3) |
 | 17 Public item | (0, 17, id u64, kind u8, offset u64): 26 bytes | the dataset's own item (0, kind, offset), its value unchanged: the log head (6), the key record (9) and the share items (12 to 16) |
 | 18 Name | (0, 18, parent u64, name hash u64): 25 bytes | the dataset's id u64, then its name (at least one byte) |
 
@@ -874,11 +885,13 @@ A dataset's record sorts just before its public items. The name hash is the
 root directory's (section 6, "The name hash"), the parent is 0 in this
 revision, and two names of one hash are not both taken
 (`TxgError.NameTaken`). An id is one past the highest in the root tree. A
-record of another length or version, an unknown kind, a reserved byte set or
-a bad Edge is refused, and check names the node that holds it
+record of another version, a length that is not its version's, an unknown
+kind, a reserved byte set, a bad Edge or an origin that is a snapshot of
+dataset 0 or of group 0 is refused, and check names the node that holds it
 (`Finding.Dataset`).
 
-A **commit** covers every dataset whose key is loaded: each changed tree is
+A **commit** covers every system dataset and every other whose key is
+loaded: each changed tree is
 written, children first, and its record stored with the new root Edge; then
 the root tree is written and the uberblock names it. One uberblock
 therefore commits all of them or none. Creating a dataset stores its name,
@@ -889,7 +902,10 @@ in one group.
 **Walks without the key.** Mount, check, scrub and destroy follow a sealed
 tree by the plaintext copies its nodes carry (section 12, F2): a branch's
 Ref copies, and in a leaf an Edge copy for each Extent item, which is how
-they reach the file records. A walk goes over the root tree and its log,
+they reach the file records. The nodes of a system dataset of a plain pool
+have no copies and are read as they are; a plain node in a dataset that must
+be sealed is a damaged one, and so is a sealed node in one that must be
+plain. A walk goes over the root tree and its log,
 then each dataset's tree and log in id order, its snapshots' trees after
 them (section 6.2). It verifies every block of a
 locked dataset and can mend a copy from another. What it cannot do is name
@@ -1014,6 +1030,82 @@ stay:
 - the key table keeps every entry a snapshot names (section 12.2, "The table
   stays short"), and a snapshot that would leave the table with 48 entries
   or more after that is refused (`SnapshotKeys`).
+
+### 6.3 Clones
+
+A clone is a dataset whose first root is a snapshot's. That snapshot is its
+**origin**: its record is of version 2 and names it, for as long as the
+clone lives. A clone is of its origin's kind, has a higher id than the
+origin's dataset, and may have snapshots, and so clones, of its own.
+
+**Making one** (`Volume.clone_snapshot`) stores a name, a record, a log head
+and, for a user's, a key record, in one group. No file record is written,
+and of the snapshot's nodes only copies of those the new items change.
+
+**The rule.** A reference in a clone born before its origin's group is the
+origin's; one born in or after that group is the clone's own. The clone
+drops its own as section 6.2 says. One of the origin's it only forgets: the
+block is not freed, and is put on no deadlist. The origin holds it, and
+cannot go while the clone names it, so there is nothing to remember: when
+the origin is destroyed, no clone is left. (A promote, which would let the
+origin's dataset go first, would need those entries; it can find them by
+comparing the two trees.)
+
+- Destroying a clone frees what it wrote and leaves its origin whole.
+- `destroy_snapshot` is refused while the snapshot has a clone
+  (`VolumeError.HasClones`), found by going over the dataset records; so its
+  dataset stays too (`HasSnapshots`).
+
+**A user's clone** opens with its origin's key alone. Its key record is a
+copy of the origin's, of the same key family, with one more entry (section
+12.2). It takes none of the origin's share items: whoever is to open it is
+given it anew. Its key is not rotated (`VolumeError.IsClone`), since the
+blocks it shares are never sealed again.
+
+**What the walk checks.** The walk goes over datasets in id order, so a
+clone's origin before the clone. In the clone's tree it passes over each
+reference born before the origin. These are findings:
+
+- an origin that is no living snapshot, is of a dataset of another kind or
+  of no lower id, or was taken in or after the group that made the clone
+  (`Finding.Dataset`);
+- a block passed over that no tree of the clone's line of origins holds
+  (`Finding.Borrowed`): the pool may give it to another. This is not judged
+  when a node on the way did not read;
+- an entry on the deadlist of a clone's snapshot that is the origin's
+  (`Finding.Dead`), which is refused before it is freed as well.
+
+### 6.4 The boot item
+
+Which system dataset a boot runs from is one item of the root tree, key
+(0, 22, 0), 17 bytes (`BootItem`, `src/dataset_item.ritz`; integers
+little-endian):
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 2 | version, 1 |
+| 2 | 1 | flags: 1 when there is a fallback |
+| 3 | 5 | reserved, zero |
+| 8 | 8 | the current dataset's id |
+| 16 | 8 | the fallback's id, zero without one |
+
+Id 0 is the root tree. A pool without the item boots its root tree and has
+no fallback, so a pool made before this item boots as it did. A value of
+another length or version, an unknown flag, a reserved byte set or a
+fallback id without its flag is refused.
+
+`Volume.set_boot` stores the item and commits. Both ids are in one value of
+one group, so a power cut leaves both old or both new. It refuses an id the
+pool has no dataset of (`NotFound`) and a user's dataset (`NotSystem`). A
+dataset the item names is not destroyed (`BootDataset`). An item that does
+not decode, or names a dataset that is not there or is a user's, is
+`Finding.Boot`; a mount still opens the state, since a rescue must be able
+to set it again.
+
+An update is therefore: snapshot the running system's dataset, clone it,
+write the new files in the clone, commit, then set the item to the clone
+with the old one as the fallback. Before the last step a boot runs the old
+system; after it, the new one.
 
 ## 7. File data
 
@@ -1168,8 +1260,9 @@ state's tree verifies, it mounts the newest without the nodes no copy holds
 (`MountMode.Partial`, section 2 rule 6), as read-only as above. Its reason
 names each lost node, the paths of the inodes whose items it held, as far as
 the directory entries left tell them, and the datasets whose trees it was
-of; `test/test_pool_missing.ritz` proves it. `pool_open` and `pool_rollback`
-refuse that pool as damaged.
+of, a clone that shares the node with its origin among them;
+`test/test_pool_missing.ritz` and `test/test_missing_systems.ritz` prove it.
+`pool_open` and `pool_rollback` refuse that pool as damaged.
 `pool_rollback(devs, to)` (`goliath2 rollback IMAGE`) returns it to
 read-write: it opens that state, which may be the newest when the pool mounts
 read-only at it, rebuilds the space map from the blocks it reaches, and
@@ -1774,7 +1867,7 @@ little-endian:
 | 0 | 4 | magic `0x32534447` (`GDS2`) |
 | 4 | 2 | version, 1 |
 | 6 | 2 | entry count, at most 64 |
-| 8 | 4 | key family id (1 until K5 gives each family its own) |
+| 8 | 4 | key family id: one past the id of the dataset the key was first given to; a clone keeps its origin's |
 | 12 | 4 | master key generation: 1, raised by each rotation |
 | 16 | 32 | key check: HMAC-SHA256 under the master key of `goliath2 dataset key check 1` |
 | 48 | 24 × count | entries: key index u32, master key generation u32, salt [16]u8 |
@@ -1834,6 +1927,24 @@ record no copy holds keeps its entry, and a tree with a node no copy holds
 is not shortened, for what is under it is unknown.
 A record a graft brought (section 6.1) is under no entry of the dataset's
 table: this pass leaves it to the graft's own.
+
+**System datasets and clones repeat no nonce either.** What could go wrong
+is two trees that share blocks, or a key, counting from the same number:
+
+- Every system dataset, a clone or not, is written under the machine key
+  entry of the mount (section 12.1), the one the root tree is written under.
+  There is one writer for the nodes of all these trees and one for their
+  records and logs, each with one counter that goes up before each seal, so
+  two datasets never draw the same number. A tree itself holds only a copy
+  that opens and does not seal.
+- A user's clone is written under an entry of its own, added as it is made,
+  whose salt is new to the record it copies (`SaltReused` otherwise). Its
+  origin adds its entries to its own record from then on. The two records
+  may give one key index to two entries, but each has its own random salt,
+  so the derived keys differ, and a (key, nonce) pair seals one plaintext.
+- What a clone shares it opens with the entries it copied. It never seals
+  under one: each load that writes adds an entry. Those entries stay in its
+  record while its origin's blocks name them.
 
 The records of the dataset open only under its key: the machine key alone
 names a dataset index it does not hold (`KeyError.NoEntry`), and an

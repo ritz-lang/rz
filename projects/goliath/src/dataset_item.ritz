@@ -9,16 +9,23 @@
 #   (0, 17, id)                     the dataset record: what the dataset is and where its tree is
 #   (0, 17, id, kind, offset)       the dataset's public item (kind, offset)
 #   (0, 18, parent, name hash)      the dataset of that name under dataset `parent`
+#   (0, 22, 0)                      the boot item: the system datasets a boot runs from
 #
 # A public item is one the dataset itself names (LOG_OBJECT, kind, offset):
 # its log head, its key record and its share items. The values are the same
 # in either place. Integers in keys are big-endian, in values little-endian.
 #
-#   record     0  version u16 (1)     namespace  0  id   u64
+#   record     0  version u16 (1, 2)  namespace  0  id   u64
 #              2  kind    u8                     8  name bytes
 #              3  reserved 5 x u8
-#              8  created u64 (group)
-#              16 root    Edge (80 bytes)
+#              8  created u64 (group)     boot       0  version  u16 (1)
+#              16 root    Edge (80 bytes)            2  flags    u8 (1: fallback)
+#              96 origin dataset u64                 3  reserved 5 x u8
+#              104 origin group u64                  8  current  u64
+#                                                    16 fallback u64
+#
+# A record of version 1 ends at its root; one of version 2 is a clone's, and
+# names the snapshot it was made from. Kinds 20 and 21 are snapshot_item.ritz's.
 
 import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
@@ -34,12 +41,14 @@ import goliath.ref { Edge, EDGE_SIZE, edge_decode, edge_encode }
 import goliath.record { LINK_KEY_SIZE, link_key }
 import goliath.zil_block { LOG_OBJECT, KIND_LOG }
 import goliath.dataset_key { KIND_DATASET, KIND_SHARE, KIND_REKEY }
+import goliath.snapshot_item { SnapshotId }
 
 # The root tree, which is also the system dataset's.
 pub const SYSTEM_DATASET: u64 = 0
 
 pub const KIND_TREE: u8 = 17
 pub const KIND_NAME: u8 = 18
+pub const KIND_BOOT: u8 = 22
 
 pub const PUBLIC_KEY_SIZE: i64 = 26
 pub const NAME_KEY_SIZE: i64 = 25
@@ -52,22 +61,46 @@ const KEY_NAME_HASH_OFF: i64 = 17
 
 pub const TREE_ITEM_VERSION: u16 = 1
 pub const TREE_ITEM_SIZE: i64 = 16 + EDGE_SIZE
+pub const CLONE_ITEM_VERSION: u16 = 2
+pub const CLONE_ITEM_SIZE: i64 = TREE_ITEM_SIZE + 16
 const ITEM_KIND_OFF: i64 = 2
 const ITEM_RESERVED_OFF: i64 = 3
 const ITEM_CREATED_OFF: i64 = 8
 const ITEM_ROOT_OFF: i64 = 16
+const ITEM_ORIGIN_OFF: i64 = TREE_ITEM_SIZE
+const ITEM_ORIGIN_TAKEN_OFF: i64 = ITEM_ORIGIN_OFF + 8
 const NAME_VALUE_OFF: i64 = 8
+
+pub const BOOT_VERSION: u16 = 1
+pub const BOOT_ITEM_SIZE: i64 = 24
+const BOOT_FLAGS_OFF: i64 = 2
+const BOOT_RESERVED_OFF: i64 = 3
+const BOOT_CURRENT_OFF: i64 = 8
+const BOOT_FALLBACK_OFF: i64 = 16
+const BOOT_HAS_FALLBACK: u8 = 1
 
 # What a dataset of the pool is for.
 pub enum DatasetKind: u8
-    System = 0
+    System = 0                  # a system tree: plain, or under the pool's machine key
     User = 1                    # a user's home
+
+impl DatasetKind
+    pub fn is_system(self: DatasetKind) -> bool
+        match self
+            System => true
+            User => false
 
 # A dataset record.
 pub struct TreeItem
     kind: DatasetKind
     created: u64                # the group that made the dataset
     root: Edge                  # its tree's committed root
+    origin: Option<SnapshotId>  # the snapshot a clone was made from
+
+# Which system datasets a boot runs from. SYSTEM_DATASET is the root tree.
+pub struct BootItem
+    current: u64
+    fallback: Option<u64>       # the one to boot when the current one does not come up
 
 # The key of dataset `id`'s record.
 pub fn tree_item_key(id: u64) -> [17]u8
@@ -166,29 +199,105 @@ pub fn name_item_decode(value: [u8]) -> Result<NameItem, FormatError>
 
 impl TreeItem
     pub fn encode(self: @TreeItem) -> Result<Vec<u8>, FormatError>
-        var out: Vec<u8> = vec_zeroed<u8>(TREE_ITEM_SIZE)
-        endian_write_u16_le(out[0..TREE_ITEM_SIZE], 0, TREE_ITEM_VERSION)
+        let size: i64 = if self.origin.is_some() then CLONE_ITEM_SIZE else TREE_ITEM_SIZE
+        let version: u16 = if self.origin.is_some() then CLONE_ITEM_VERSION else TREE_ITEM_VERSION
+        var out: Vec<u8> = vec_zeroed<u8>(size)
+        endian_write_u16_le(out[0..size], 0, version)
         out[ITEM_KIND_OFF] = self.kind as u8
         endian_write_u64_le(out[0..TREE_ITEM_SIZE], ITEM_CREATED_OFF, self.created)
         edge_encode(@self.root, out[ITEM_ROOT_OFF..TREE_ITEM_SIZE])?
+        match self.origin
+            Some(of) =>
+                endian_write_u64_le(out[0..size], ITEM_ORIGIN_OFF, of.dataset)
+                endian_write_u64_le(out[0..size], ITEM_ORIGIN_TAKEN_OFF, of.taken)
+            None => pass
         Ok(out)
 
-    # The dataset record in `value`. Refuses another length or version, a
-    # kind this reader does not know, a reserved byte set and a bad Edge.
+    # The dataset record in `value`. Refuses a version this reader does not
+    # know, a length that is not the version's, an unknown kind, a reserved
+    # byte set, a bad Edge, and an origin no snapshot can be: one of the
+    # system dataset, or taken by no group.
     pub fn decode(value: [u8]) -> Result<TreeItem, FormatError>
-        if value.len != TREE_ITEM_SIZE
+        if value.len < TREE_ITEM_SIZE
             return Err(FormatError.BadLength(value.len as u32))
         let version: u16 = endian_read_u16_le(value, 0)
-        if version != TREE_ITEM_VERSION
-            return Err(FormatError.BadVersion(version))
+        let size: i64 = match version
+            TREE_ITEM_VERSION => TREE_ITEM_SIZE
+            CLONE_ITEM_VERSION => CLONE_ITEM_SIZE
+            _ => return Err(FormatError.BadVersion(version))
+        if value.len != size
+            return Err(FormatError.BadLength(value.len as u32))
         let kind: DatasetKind = match DatasetKind.from(value[ITEM_KIND_OFF])
             Some(k) => k
             None => return Err(FormatError.BadKind(value[ITEM_KIND_OFF]))
         for i in ITEM_RESERVED_OFF..ITEM_CREATED_OFF
             if value[i] != 0
                 return Err(FormatError.Reserved)
+        var origin: Option<SnapshotId> = None
+        if version == CLONE_ITEM_VERSION
+            let of = SnapshotId {
+                dataset: endian_read_u64_le(value, ITEM_ORIGIN_OFF),
+                taken: endian_read_u64_le(value, ITEM_ORIGIN_TAKEN_OFF),
+            }
+            if of.dataset == SYSTEM_DATASET or of.taken == 0
+                return Err(FormatError.Reserved)
+            origin = Some(of)
         Ok(TreeItem {
             kind: kind,
             created: endian_read_u64_le(value, ITEM_CREATED_OFF),
             root: edge_decode(value[ITEM_ROOT_OFF..TREE_ITEM_SIZE])?,
+            origin: origin,
+        })
+
+# The key of the pool's boot item.
+pub fn boot_item_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_BOOT, 0)
+
+# True for the key of the pool's boot item.
+pub fn is_boot_key(key: [u8]) -> bool
+    let own: [17]u8 = boot_item_key()
+    let mine: [u8] = @own
+    key.eq(@mine)
+
+impl BootItem
+    # What a pool without the item boots: its root tree, and nothing else.
+    pub fn root_only() -> BootItem
+        BootItem { current: SYSTEM_DATASET, fallback: None }
+
+    # True when dataset `id` is the current one or the fallback.
+    pub fn names(self: @BootItem, id: u64) -> bool
+        self.current == id or self.fallback.unwrap_or(self.current) == id
+
+    pub fn encode(self: @BootItem) -> [24]u8
+        var out: [24]u8 = [0; 24]
+        endian_write_u16_le(@out, 0, BOOT_VERSION)
+        endian_write_u64_le(@out, BOOT_CURRENT_OFF, self.current)
+        match self.fallback
+            Some(id) =>
+                out[BOOT_FLAGS_OFF] = BOOT_HAS_FALLBACK
+                endian_write_u64_le(@out, BOOT_FALLBACK_OFF, id)
+            None => pass
+        out
+
+    # The boot item in `value`. Refuses another length or version, a flag
+    # this reader does not know, a reserved byte set, and a fallback id
+    # without its flag.
+    pub fn decode(value: [u8]) -> Result<BootItem, FormatError>
+        if value.len != BOOT_ITEM_SIZE
+            return Err(FormatError.BadLength(value.len as u32))
+        let version: u16 = endian_read_u16_le(value, 0)
+        if version != BOOT_VERSION
+            return Err(FormatError.BadVersion(version))
+        let flags: u8 = value[BOOT_FLAGS_OFF]
+        if flags != 0 and flags != BOOT_HAS_FALLBACK
+            return Err(FormatError.Reserved)
+        for i in BOOT_RESERVED_OFF..BOOT_CURRENT_OFF
+            if value[i] != 0
+                return Err(FormatError.Reserved)
+        let fallback: u64 = endian_read_u64_le(value, BOOT_FALLBACK_OFF)
+        if flags == 0 and fallback != 0
+            return Err(FormatError.Reserved)
+        Ok(BootItem {
+            current: endian_read_u64_le(value, BOOT_CURRENT_OFF),
+            fallback: if flags == 0 then None else Some(fallback),
         })

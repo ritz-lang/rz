@@ -1,0 +1,295 @@
+# What a pool's clones and boot item refuse from bytes no key holder wrote
+# (docs/GOLIATH2_FORMAT.md sections 6.3 and 6.4). Both are plain items of the
+# root tree, so on a pool without a machine key whoever writes the disk can
+# store any of them with every hash right: a test does that by putting the
+# item in the open root tree.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.dataset_item { BootItem, TreeItem, boot_item_key, tree_item_key }
+import goliath.deadlist { Snapshot }
+import goliath.pool_check { pool_check }
+import goliath.pool_finding { Finding }
+import goliath.pool_mount { MountError, pool_open }
+import goliath.ref { Edge }
+import goliath.snapshot_item {
+    DeadEntry, SnapshotId, SnapshotItem, SnapshotState, dead_key, segment_encode, snapshot_key
+}
+import goliath.tree { NODE_BLOCKS }
+import test.support.homes { Vol, commit_now, held, logged, ok, powered_off, put, two_homes }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { opened }
+import test.support.systems { Cover, cloned, made_system, one_system }
+
+# A dataset no pool of a test has.
+const NOWHERE: u64 = 4000
+
+# Which fault check is to name.
+enum Forged
+    Record
+    Borrowed
+    Boot
+    Dead
+
+# Store `value` under `key` in the root tree, committed.
+[[test_helper]]
+fn plant(v: @&Vol, key: [u8], value: [u8])
+    ok(v.select(0))
+    assert v.groups().insert(key, value).is_ok(), "the item is stored"
+    commit_now(v)
+
+# Make dataset `id` a clone of `of`, whatever it was.
+[[test_helper]]
+fn plant_origin(v: @&Vol, id: u64, of: SnapshotId)
+    let created: u64 = record_of(v, id).created
+    plant_made(v, id, of, created)
+
+# `plant_origin`, the clone made in the group after `of` was taken.
+[[test_helper]]
+fn plant_clone(v: @&Vol, id: u64, of: SnapshotId)
+    plant_made(v, id, of, of.taken + 1)
+
+[[test_helper]]
+fn plant_made(v: @&Vol, id: u64, of: SnapshotId, created: u64)
+    var item: TreeItem = record_of(v, id)
+    item.created = created
+    item.origin = Some(of)
+    let key: [17]u8 = tree_item_key(id)
+    match item.encode()
+        Ok(value) => plant(v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+
+[[test_helper]]
+fn record_of(v: @&Vol, id: u64) -> TreeItem
+    match v.groups().record_of(id)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the dataset has a record"
+            unreachable("asserted")
+
+# The newest snapshot of dataset `id`.
+[[test_helper]]
+fn newest_of(v: @&Vol, id: u64) -> Snapshot
+    var all: Vec<Snapshot> = match v.groups().snapshots(id)
+        Ok(found) => found
+        Err(_) => vec_new<Snapshot>()
+    assert all.len() > 0, "the dataset has a snapshot"
+    all.pop()
+
+fn is_named(f: @Finding, want: Forged) -> bool
+    match *f
+        Finding.Dataset(_, _, _) => want == Forged.Record
+        Finding.Borrowed(_, _, _) => want == Forged.Borrowed
+        Finding.Boot(_, _, _) => want == Forged.Boot
+        Finding.Dead(_, _, _) => want == Forged.Dead
+        _ => false
+
+# Check names `want` on the pool of `devs`.
+[[test_helper]]
+fn check_names(devs: @Vec<SimLabels>, want: Forged)
+    match pool_check<SimLabels>(devs[0..devs.len()])
+        Ok(found) =>
+            var named: bool = false
+            for i in 0..found.len()
+                if is_named(@found[i], want)
+                    named = true
+                else
+                    eprintln("also: {found[i].message().as_view()}")
+            assert named, "check names what was forged"
+        Err(_) =>
+            assert false, "the pool is checked"
+
+# The pool of `v`, powered off and on, does not open for writing, and check
+# names `want`.
+[[test_helper]]
+fn no_mount(v: Vol, want: Forged)
+    let devs: Vec<SimLabels> = powered_off(v)
+    check_names(@devs, want)
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "the forged state is not opened"
+        Err(why) =>
+            match why
+                MountError.Damaged(_) => pass
+                _ =>
+                    assert false, "as a damaged one"
+
+# "one" with its snapshot "base", and "two", a clone of it with a file of
+# its own, selected.
+[[test_helper]]
+fn two_systems() -> Vol
+    var v: Vol = one_system(Cover.Bare)
+    ok(v.take_snapshot("base"))
+    cloned(@&v, "base", "two", 50)
+    put(@&v, "/new", 20000, 9)
+    commit_now(@&v)
+    v
+
+[[test]]
+fn test_sec_clones_refuse_an_origin_that_is_not_there() -> i32
+    var v: Vol = two_systems()
+    let one: u64 = held(@&v, "one")
+    let two: u64 = held(@&v, "two")
+    let base: SnapshotId = newest_of(@&v, one).id
+    plant_origin(@&v, two, SnapshotId { dataset: one, taken: base.taken - 1 })
+    no_mount(v, Forged.Record)
+    0
+
+# The snapshot is there and older than the record says the clone is. A line
+# of origins that came back to its start would never end.
+[[test]]
+fn test_sec_clones_refuse_an_origin_of_itself_or_of_a_newer_dataset() -> i32
+    for of in ["one", "two"]
+        var v: Vol = two_systems()
+        let one: u64 = held(@&v, "one")
+        let two: u64 = held(@&v, "two")
+        ok(v.take_snapshot("s"))
+        let s: SnapshotId = newest_of(@&v, two).id
+        plant_clone(@&v, if of.eq("one") then one else two, s)
+        no_mount(v, Forged.Record)
+    0
+
+[[test]]
+fn test_sec_clones_refuse_an_origin_taken_after_the_clone_was_made() -> i32
+    var v: Vol = two_systems()
+    let two: u64 = held(@&v, "two")
+    let one: u64 = held(@&v, "one")
+    put(@&v, "/etc/conf", 9000, 4)
+    ok(v.take_snapshot("later"))
+    let later: SnapshotId = newest_of(@&v, one).id
+    plant_origin(@&v, two, later)
+    no_mount(v, Forged.Record)
+    0
+
+# A user's tree called a system one's origin.
+[[test]]
+fn test_sec_clones_refuse_an_origin_of_another_kind() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    ok(v.take_snapshot("s"))
+    let one: u64 = made_system(@&v, "one")
+    commit_now(@&v)
+    let s: SnapshotId = newest_of(@&v, a).id
+    plant_origin(@&v, one, s)
+    no_mount(v, Forged.Record)
+    0
+
+# The blocks of the clone's own file, called its origin's: destroying the
+# clone would leave them allocated, and nothing says the origin holds them.
+[[test]]
+fn test_sec_clones_refuse_a_block_its_origin_does_not_hold() -> i32
+    var v: Vol = one_system(Cover.Bare)
+    let one: u64 = v.dataset()
+    let other: u64 = made_system(@&v, "other")
+    put(@&v, "/mine", 20000, 9)
+    commit_now(@&v)
+    held(@&v, "one")
+    ok(v.take_snapshot("later"))
+    let later: SnapshotId = newest_of(@&v, one).id
+    plant_clone(@&v, other, later)
+    no_mount(v, Forged.Borrowed)
+    0
+
+# Make snapshot `s` a dying one whose deadlist is `entry` alone.
+[[test_helper]]
+fn plant_dying(v: @&Vol, s: @Snapshot, entry: DeadEntry)
+    var entries: Vec<DeadEntry> = vec_new<DeadEntry>()
+    entries.push(entry)
+    let segment: Vec<u8> = segment_encode(entries[0..1])
+    let at: [33]u8 = dead_key(s.id.dataset, s.id.taken, 0)
+    plant(v, @at, segment[0..segment.len()])
+    let dying = SnapshotItem {
+        state: SnapshotState.Dying,
+        dead: 1,
+        root: s.item.root,
+        name: s.item.name.clone(),
+    }
+    let key: [25]u8 = snapshot_key(s.id.dataset, s.id.taken)
+    match dying.encode()
+        Ok(value) => plant(v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+
+# A dying snapshot of a clone, its deadlist naming a block of the origin's:
+# the walk reports it, and the volume that has the pool open does not free it.
+[[test]]
+fn test_sec_clones_refuse_an_origins_block_on_a_clones_deadlist() -> i32
+    var v: Vol = two_systems()
+    let one: u64 = held(@&v, "one")
+    let root: Edge = newest_of(@&v, one).item.root
+    let two: u64 = held(@&v, "two")
+    ok(v.take_snapshot("s"))
+    let s: Snapshot = newest_of(@&v, two)
+    let size: u32 = NODE_BLOCKS as u32
+    plant_dying(@&v, @s, DeadEntry { at: root.hint.at, born: root.hint.born.raw, blocks: size })
+    assert v.groups().reap_snapshot(s.id).is_err(), "it is not freed"
+    no_mount(v, Forged.Dead)
+    0
+
+# A block no tree holds, said to be older than the clone: destroying the
+# snapshot would be refused at every mount.
+[[test]]
+fn test_sec_clones_refuse_a_dead_block_said_to_be_the_origins() -> i32
+    var v: Vol = two_systems()
+    let two: u64 = held(@&v, "two")
+    let root: Edge = match v.groups().committed_root()
+        Some(edge) => edge
+        None => return 1
+    ok(v.take_snapshot("s"))
+    put(@&v, "/new", 20000, 10)
+    commit_now(@&v)
+    let s: Snapshot = newest_of(@&v, two)
+    plant_dying(@&v, @s, DeadEntry { at: root.hint.at, born: 1, blocks: NODE_BLOCKS as u32 })
+    for _ in 0..4
+        commit_now(@&v)
+    no_mount(v, Forged.Dead)
+    0
+
+# Check names the item, and a rescue can still mount the pool and set it.
+[[test_helper]]
+fn boot_is_mended(v: Vol)
+    let devs: Vec<SimLabels> = powered_off(v)
+    check_names(@devs, Forged.Boot)
+    var w: Vol = logged(opened(devs))
+    let one: u64 = held(@&w, "one")
+    ok(w.set_boot(@BootItem { current: one, fallback: None }))
+    match w.boot()
+        Ok(item) =>
+            assert item.current == one, "the boot item is set again"
+        Err(_) =>
+            assert false, "the boot item reads"
+
+[[test]]
+fn test_sec_clones_name_a_boot_item_of_no_system_dataset() -> i32
+    let key: [17]u8 = boot_item_key()
+    var v: Vol = one_system(Cover.Bare)
+    let one: u64 = v.dataset()
+    let lost: [24]u8 = BootItem { current: NOWHERE, fallback: None }.encode()
+    plant(@&v, @key, @lost)
+    boot_is_mended(v)
+    var w: Vol = one_system(Cover.Bare)
+    let no_way_back: [24]u8 = BootItem { current: one, fallback: Some(NOWHERE) }.encode()
+    plant(@&w, @key, @no_way_back)
+    boot_is_mended(w)
+    var u: Vol = two_homes(1)
+    let a: u64 = held(@&u, "a")
+    made_system(@&u, "one")
+    let users: [24]u8 = BootItem { current: a, fallback: None }.encode()
+    plant(@&u, @key, @users)
+    boot_is_mended(u)
+    0
+
+[[test]]
+fn test_sec_clones_name_a_boot_item_that_does_not_decode() -> i32
+    let key: [17]u8 = boot_item_key()
+    var v: Vol = one_system(Cover.Bare)
+    plant(@&v, @key, "nonsense")
+    match v.boot()
+        Ok(_) =>
+            assert false, "it is not believed"
+        Err(_) => pass
+    boot_is_mended(v)
+    0
