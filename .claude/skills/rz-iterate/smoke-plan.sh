@@ -21,7 +21,10 @@
 #                                       EXIT=0 from an earlier run of this
 #                                       commit and plan; one quote for all
 #   smoke-plan.sh check <sha> <quote>   rz's REAP check (trains.md
-#                                       step 2): 0 if <quote> covers <sha>
+#                                       step 2): 0 if <quote> covers <sha>'s
+#                                       car: its commits that are on neither
+#                                       origin/main nor a train (car_range).
+#                                       <base>..<sha> names them instead
 #
 # <rev-range> defaults to HEAD^..HEAD: a room's one squashed commit.  A
 # range is anything `git diff --name-only` takes (A..B, A B, <sha>^!).
@@ -421,7 +424,7 @@ plan_targets() {
     local -A want=()
     files="$(git -C "$ROOT" diff --name-only "$@")" || die "bad range: $*"
     # The commit whose tree says where packages are (pkg_of): the range's
-    # far end, so rz's `check <sha>` and the room's `run` agree.
+    # far end, so rz's `check` and the room's `run` agree.
     last="${*: -1}"
     case "$last" in
         *^!) tip="${last%^!}" ;;
@@ -631,11 +634,40 @@ spec_covers() {
     esac
 }
 
-# cmd_check <sha> <quote...>: does the REAP quote cover <sha>?
+# car_range <sha>: the range <sha>'s car boards with: from the nearest commit
+# below it that is on origin/main or a train's tail, by SHA or by patch (a
+# train cherry-picks its cars; train.sh's build_on matches them the same way).
+# <sha> alone if it is one commit, or is itself on main or a tail.
+car_range() {
+    local sha="$1" refs=refs/remotes/origin c p base commits=() bases=()
+    local -A landed=() patch=()
+    mapfile -t bases < <(git -C "$ROOT" for-each-ref --format='%(objectname)' "$refs/main" "$refs/rz-train/")
+    if [[ ${#bases[@]} -gt 0 ]]; then
+        mapfile -t commits < <(git -C "$ROOT" rev-list --first-parent "$sha" --not "${bases[@]}")
+    fi
+    [[ ${#commits[@]} -gt 1 ]] || { echo "$sha^!"; return; }
+    while read -r p c; do landed[$p]=1; done \
+        < <(git -C "$ROOT" log -p --no-color --format='commit %H' "${bases[@]}" --not "$sha" | git patch-id --verbatim)
+    while read -r p c; do patch[$c]="$p"; done \
+        < <(git -C "$ROOT" log -p --no-color --format='commit %H' "$sha" --not "${bases[@]}" | git patch-id --verbatim)
+    base="${commits[-1]}^"
+    for c in "${commits[@]:1}"; do
+        p="${patch[$c]:-}"
+        if [[ -n "$p" && -n "${landed[$p]:-}" ]]; then base="$c"; break; fi
+    done
+    echo "$base..$sha"
+}
+
+# cmd_check [<base>..]<sha> <quote...>: does the REAP quote cover <sha>'s car?
 cmd_check() {
-    [[ $# -ge 2 ]] || die "usage: $0 check <sha> <quote>"
-    local sha q got want missing=() t
+    [[ $# -ge 2 ]] || die "usage: $0 check [<base>..]<sha> <quote>"
+    local sha q got want missing=() t base="" range
+    if [[ "$1" == *..* ]]; then
+        base="$(git -C "$ROOT" rev-parse -q --verify "${1%%..*}^{commit}")" || { echo "REFUSED: no such commit ${1%%..*}"; return 1; }
+        set -- "${1##*..}" "${@:2}"
+    fi
     sha="$(git -C "$ROOT" rev-parse -q --verify "$1^{commit}")" || { echo "REFUSED: no such commit $1"; return 1; }
+    range="${base:+$base..$sha}"; range="${range:-$(car_range "$sha")}"
     shift; q="$*"
     if [[ "$q" =~ ^gate\ [^\ ]+\ SHA=([0-9a-f]{7,40})(\ TIER=(train|release))?\ EXIT=(0|2\ budget-only:.*)$ ]]; then
         [[ "$sha" == "${BASH_REMATCH[1]}"* ]] || { echo "REFUSED: gate quote is for ${BASH_REMATCH[1]}, not ${sha:0:12}"; return 1; }
@@ -644,7 +676,7 @@ cmd_check() {
     if [[ "$q" =~ ^gate\ [^\ ]+\ SHA=([0-9a-f]{7,40})\ TIER=spec\ FULL=\[([^]]*)\]\ EXIT=(0|2\ budget-only:.*)$ ]]; then
         [[ "$sha" == "${BASH_REMATCH[1]}"* ]] || { echo "REFUSED: spec gate quote is for ${BASH_REMATCH[1]}, not ${sha:0:12}"; return 1; }
         local full=" ${BASH_REMATCH[2]} "
-        want="$(plan_targets "$sha^!")"
+        want="$(plan_targets "$range")"
         while IFS= read -r t; do spec_covers "$t" "$full" || missing+=("$t"); done <<<"$want"
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "REFUSED: spec gate for ${sha:0:12} does not cover ${missing[*]} (FULL=[${BASH_REMATCH[2]}]; the plan: $(tr '\n' ' ' <<<"$want" | sed 's/ $//')): quote a smoke run or a train-tier gate"
@@ -658,7 +690,7 @@ cmd_check() {
             echo "REFUSED: verified line reports failures: $paren"; return 1
         fi
         got=" ${tl//+/ } "
-        want="$(plan_targets "$sha^!")"
+        want="$(plan_targets "$range")"
         while IFS= read -r t; do [[ "$got" == *" $t "* ]] || missing+=("$t"); done <<<"$want"
         [[ ${#missing[@]} -eq 0 ]] || { echo "REFUSED: verified line for ${sha:0:12} misses ${missing[*]}"; return 1; }
         echo "OK verified (interim form) ${sha:0:12}"; return 0
@@ -669,7 +701,7 @@ cmd_check() {
     [[ "$sha" == "${BASH_REMATCH[1]}"* ]] || { echo "REFUSED: smoke quote is for ${BASH_REMATCH[1]}, not ${sha:0:12}"; return 1; }
     [[ "${BASH_REMATCH[3]}" == 0 ]] || { echo "REFUSED: smoke EXIT=${BASH_REMATCH[3]}"; return 1; }
     got=" ${BASH_REMATCH[2]} "
-    want="$(plan_targets "$sha^!")"
+    want="$(plan_targets "$range")"
     while IFS= read -r t; do [[ "$got" == *" $t "* ]] || missing+=("$t"); done <<<"$want"
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo "REFUSED: smoke quote for ${sha:0:12} misses ${missing[*]} (the plan: $(tr '\n' ' ' <<<"$want"| sed 's/ $//'))"; return 1
@@ -681,5 +713,5 @@ case "${1:-}" in
     plan)  shift; cmd_plan "$@" ;;
     run)   shift; cmd_run "$@" ;;
     check) shift; cmd_check "$@" ;;
-    *)     die "usage: $0 plan|run [--resume] [<rev-range>] [+<target>...] | check <sha> <quote>" ;;
+    *)     die "usage: $0 plan|run [--resume] [<rev-range>] [+<target>...] | check [<base>..]<sha> <quote>" ;;
 esac
