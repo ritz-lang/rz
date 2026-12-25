@@ -12,6 +12,7 @@ init prints, for each suite a `mode=test suite=...` boot runs
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -195,6 +196,21 @@ def test_a_check_fails_a_test_that_exited_well_and_reruns_it_alone():
 
 
 # --- suite_checks.py -------------------------------------------------------
+
+# What writes to the serial line while init says how prismd's client ended.
+PRISMD_CONSOLE = ("prism/src/prismd.ritz", "indium/src/init_modes.ritz")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", PRISMD_CONSOLE)
+def test_what_shares_the_console_with_prismds_client_prints_whole_lines(source):
+    """The kernel keeps one write whole, not one line: a line printed in two
+    can have another process's line inside it, which `_client` then misses."""
+    text = (Path(__file__).resolve().parents[2] / source).read_text()
+    printed = re.findall(r'^\s*(?:print|eprint)\("(.*)"\)', text, re.M)
+    assert printed, f"no print in {source}"
+    assert [p for p in printed if not p.endswith("\\n")] == []
+
 
 # `smptest work` on one vCPU, then all of smptest on four.
 SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
@@ -440,6 +456,27 @@ def test_a_failure_reruns_alone_and_a_pass_alone_is_isolation():
         ("leak/first", "PASS", True),
         ("leak/victim", "ISOLATION: FAIL in the suite, PASS alone", False)]
     assert run.alone["leak/victim"].verdict == "PASS"
+
+
+@pytest.mark.unit
+def test_report_prints_a_bad_tests_lines_from_the_suite_and_no_others(capsys):
+    """The rerun's log is not the failure's, and the logs' directory may be
+    gone by the time the gate log is read."""
+    last = boot_suite.EXCERPT_LINES
+    in_suite = [f"line {i}" for i in range(last + 2)]
+    tests = [boot_suite.TestRun("good", "PASS", 0.1, ["good's line"]),
+             boot_suite.TestRun("victim", "FAIL", 0.1, in_suite),
+             boot_suite.TestRun("meant", "FAIL", 0.1, ["meant's line"])]
+    boot = boot_suite.Boot([boot_suite.SuiteRun("s", 1.0, tests, done=True)])
+    rows = [boot_suite.Result("s/good", "PASS", 0.1, True),
+            boot_suite.Result("s/victim", "ISOLATION: FAIL in the suite, PASS alone", 0.1, False),
+            boot_suite.Result("s/meant", "FAIL", 0.1, True)]
+    alone = {"s/victim": boot_suite.TestRun("victim", "PASS", 0.1, ["alone's line"])}
+    assert boot_suite.report(boot, rows, None, alone) == 1
+    printed = capsys.readouterr().out.splitlines()
+    assert [line for line in printed if "line" in line] == [
+        f"----- s/victim in the suite: the last {last} of {last + 2} lines -----",
+        *(f"  | {line}" for line in in_suite[2:])]
 
 
 @pytest.mark.unit

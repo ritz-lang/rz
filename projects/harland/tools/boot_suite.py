@@ -55,8 +55,9 @@ already on disk, without booting.
 
 The results land in DIR/suite-results.tsv, the rows ci_local.py reports as a
 step each, with each test's excerpt beside them (SUITE.TEST.log, and
-SUITE.TEST.alone.log for its rerun). Exit 1 when any test, suite or boot did
-not do what it should.
+SUITE.TEST.alone.log for its rerun). The end of a bad test's excerpt, as it
+ran in the suite, is printed too: DIR may not outlive the gate. Exit 1 when
+any test, suite or boot did not do what it should.
 
 Before the boots, it plans the step's share of the suites:
 
@@ -117,6 +118,10 @@ POWER_OFF = "off"
 PANIC = "panic"
 SILENT = "silent"
 TIMED_OUT = "timeout"
+
+# How much of a bad test's log `report` prints, from its end: the host's
+# findings are the last lines.
+EXCERPT_LINES = 60
 
 # How often the serial log is read in a boot with drivers: the next test's
 # recording starts within this of the last one's end.
@@ -506,10 +511,25 @@ def _excerpt(path: Path, t: TestRun) -> None:
     path.write_text("".join(f"{line}\n" for line in t.log))
 
 
+def _print_bad(boot: Boot, results: list[Result]) -> None:
+    """The last EXCERPT_LINES lines each bad test logged in the suite."""
+    bad = {r.key for r in results if not r.ok}
+    for suite in boot.suites:
+        for t in suite.tests:
+            key = f"{suite.name}/{t.name}"
+            if key not in bad:
+                continue
+            shown = t.log[-EXCERPT_LINES:]
+            print(f"----- {key} in the suite: the last {len(shown)} of {len(t.log)} lines -----")
+            for line in shown:
+                print(f"  | {line}")
+
+
 def report(boot: Boot, results: list[Result], out: Path | None,
            alone: Mapping[str, TestRun]) -> int:
-    """Print the results and the boot's overhead, write them and each test's
-    excerpt under `out`, and return the exit status: 1 when any row is bad."""
+    """Print the results, the boot's overhead and the bad tests' last lines,
+    write the results and each test's excerpt under `out`, and return the
+    exit status: 1 when any row is bad."""
     for suite in boot.suites:
         if suite.error is not None:
             print(f"SUITE {suite.name} ERROR {suite.error}")
@@ -517,6 +537,7 @@ def report(boot: Boot, results: list[Result], out: Path | None,
         mark = "ok " if r.ok else "BAD"
         print(f"  {mark} {r.key:<32} {r.verdict:<10} secs={_fmt_secs(r.secs)}")
     print(f"BOOT OVERHEAD secs={_fmt_secs(boot.overhead_secs)}")
+    _print_bad(boot, results)
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
         write_results(out / RESULTS_NAME, results)
