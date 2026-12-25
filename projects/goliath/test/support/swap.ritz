@@ -1,0 +1,218 @@
+# A pool handed from one writer to the next: the scene the adoption tests
+# leave open, and the steps of a swap.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.adopt { Adopter, GivenKey, activate, adopt }
+import goliath.handover {
+    FullTable, Handover, HandoverError, HeldShadow, HeldShadows, hand_over, record_successors
+}
+import goliath.volume { FileHandle }
+import goliath.zil { NoSink }
+import test.support.file_volume { bytes_of, same }
+import test.support.homes { Vol, KEY_A, KEY_B, T2, commit_now, held, key_of, ok, put, two_homes }
+import test.support.sim_labels { SimLabels }
+
+# Where `drawn_salt` is in its sequence.
+var g_salts: u64 = 0
+
+# A salt drawn nowhere else in a test, told from `salt`'s by its tail.
+pub fn drawn_salt() -> Option<[16]u8>
+    g_salts += 1
+    var out: [16]u8 = [0xD7; 16]
+    out[0] = (g_salts & 0xFF) as u8
+    out[1] = (g_salts >> 8) as u8
+    Some(out)
+
+# A random source that has nothing.
+pub fn no_salt() -> Option<[16]u8>
+    None
+
+# The keys of `two_homes`' datasets, by id.
+pub fn home_keys() -> Vec<GivenKey>
+    var out: Vec<GivenKey> = vec_new<GivenKey>()
+    out.push(GivenKey { dataset: 1, key: key_of(KEY_A) })
+    out.push(GivenKey { dataset: 2, key: key_of(KEY_B) })
+    out
+
+# What a refusal says, for a test's comparison.
+pub fn why_name(why: @HandoverError) -> StrView
+    match *why
+        HandoverError.Volume(_) => "volume"
+        HandoverError.Mount(_) => "mount"
+        HandoverError.Key(_) => "key"
+        HandoverError.TableFull(full) =>
+            match full
+                FullTable.Machine => "machine table full"
+                FullTable.Dataset(_) => "dataset table full"
+        HandoverError.NoSalt => "no salt"
+        HandoverError.Unlogged => "unlogged"
+        HandoverError.Unprepared => "unprepared"
+        HandoverError.Unsaved => "unsaved"
+        HandoverError.OtherState => "other state"
+        HandoverError.OtherLog(_) => "other log"
+        HandoverError.OtherInodes(_) => "other inodes"
+        HandoverError.BadFree(_) => "bad free"
+        HandoverError.NoKey(_) => "no key"
+        HandoverError.NoEntry(_) => "no entry"
+
+[[test_helper]]
+pub fn turned_away<T>(r: Result<T, HandoverError>, want: StrView)
+    match r
+        Ok(_) =>
+            assert false, "the swap is refused"
+        Err(why) =>
+            if not why_name(@why).eq(want)
+                eprintln("refused: {why_name(@why)}")
+            assert why_name(@why).eq(want), "refused for the expected reason"
+
+[[test_helper]]
+pub fn prepared(v: @&Vol)
+    match record_successors(v, drawn_salt)
+        Ok(_) => pass
+        Err(why) =>
+            eprintln("refused: {why_name(@why)}")
+            assert false, "the successors are recorded"
+
+[[test_helper]]
+pub fn left_with(v: @&Vol, shadows: HeldShadows) -> Handover
+    match hand_over(v, shadows)
+        Ok(h) => h
+        Err(why) =>
+            eprintln("refused: {why_name(@why)}")
+            assert false, "the volume is handed over"
+            unreachable("the assert stops the test")
+
+# Record successors and hand over, no shadow open.
+[[test_helper]]
+pub fn left(v: @&Vol) -> Handover
+    prepared(v)
+    left_with(v, HeldShadows.none())
+
+# `adopt` with the keys of `two_homes`, on a pool without a machine key.
+pub fn try_taken(
+    devs: Vec<SimLabels>,
+    from: @Handover,
+    adopter: Adopter,
+) -> Result<Vol, HandoverError>
+    let keys: Vec<GivenKey> = home_keys()
+    var sink: NoSink = NoSink {}
+    adopt<SimLabels, NoSink>(devs, from, None, keys[0..keys.len()], adopter, @&sink)
+
+[[test_helper]]
+pub fn taken(devs: Vec<SimLabels>, from: @Handover, adopter: Adopter) -> Vol
+    adopted(try_taken(devs, from, adopter))
+
+[[test_helper]]
+pub fn adopted(r: Result<Vol, HandoverError>) -> Vol
+    match r
+        Ok(v) => v
+        Err(why) =>
+            eprintln("refused: {why_name(@why)}")
+            assert false, "the pool is adopted"
+            unreachable("the assert stops the test")
+
+# The devices of `v`, as its process's death leaves them: every write that
+# reached them is there, flushed or not.
+pub fn died(v: Vol) -> Vec<SimLabels>
+    v.into_groups().close().close()
+
+# Writes and flushes the devices have taken.
+pub fn traffic(v: @&Vol) -> i64
+    var n: i64 = 0
+    let devs: @Vec<SimLabels> = @v.groups().device().devs
+    for i in 0..devs.len()
+        n += devs[i].sim.write_count() + devs[i].sim.flush_count()
+    n
+
+pub fn traffic_on(devs: @Vec<SimLabels>) -> i64
+    var n: i64 = 0
+    for i in 0..devs.len()
+        n += devs[i].sim.write_count() + devs[i].sim.flush_count()
+    n
+
+[[test_helper]]
+pub fn opened_file(v: @&Vol, path: StrView) -> FileHandle
+    match v.open_file(path)
+        Ok(h) => h
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the file opens"
+            unreachable("the assert stops the test")
+
+# The file `h` holds reads as `bytes_of(len, seed)`.
+[[test_helper]]
+pub fn held_holds(v: @&Vol, h: @FileHandle, len: i64, seed: i64)
+    let want: Vec<u8> = bytes_of(len, seed)
+    var got: Vec<u8> = vec_zeroed<u8>(len)
+    match v.read_at(h, 0, got[0..len])
+        Ok(n) =>
+            assert n == len, "the whole file"
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the open file reads"
+    same(@got, @want)
+
+# A volume in use: files and handles in the system dataset, in the keyed
+# datasets "a" and "b", and in a snapshot of "a".
+pub struct Scene
+    v: Vol
+    gone: FileHandle            # of the system dataset: open, its name removed
+    home_gone: FileHandle       # the same in "a"
+    past: FileHandle            # /f in the snapshot "s1" of "a"
+    shadow: FileHandle          # the new contents of /s, not in place yet
+
+pub const GONE: i64 = 6000
+pub const SHADOW: i64 = 3000
+pub const LATE: i64 = 7000
+pub const SHADOW_NUMBER: u64 = 7
+pub const LAST_SHADOW: u64 = 9
+pub const SHADOW_PATH: StrView = "/.shadow-7"
+
+# The scene on `devices` devices, its last changes in the logs only. The
+# system dataset is selected.
+[[test_helper]]
+pub fn scene(devices: i64) -> Scene
+    var v: Vol = two_homes(devices)
+    put(@&v, "/gone", GONE, 4)
+    put(@&v, SHADOW_PATH, SHADOW, 5)
+    let gone: FileHandle = opened_file(@&v, "/gone")
+    let shadow: FileHandle = opened_file(@&v, SHADOW_PATH)
+    held(@&v, "a")
+    put(@&v, "/gone", GONE, 6)
+    let home_gone: FileHandle = opened_file(@&v, "/gone")
+    ok(v.take_snapshot("s1"))
+    let view: u64 = match v.open_snapshot("s1")
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the snapshot opens"
+            0
+    let past: FileHandle = opened_file(@&v, "/f")
+    assert past.dataset == view, "the handle is the snapshot's"
+    held(@&v, "a")
+    put(@&v, "/f", LATE, 7)
+    ok(v.remove("/gone", T2))
+    ok(v.select(0))
+    ok(v.remove("/gone", T2))
+    commit_now(@&v)
+    prepared(@&v)
+    put(@&v, "/late", LATE, 8)
+    held(@&v, "a")
+    put(@&v, "/late", LATE, 9)
+    held(@&v, "b")
+    put(@&v, "/late", LATE, 10)
+    ok(v.select(0))
+    Scene { v: v, gone: gone, home_gone: home_gone, past: past, shadow: shadow }
+
+# The scene's shadows, as its writer hands them on.
+pub fn scene_shadows(shadow: @FileHandle) -> HeldShadows
+    var out: HeldShadows = HeldShadows { last: LAST_SHADOW, open: vec_new<HeldShadow>() }
+    let file: FileHandle = FileHandle { dataset: shadow.dataset, ino: shadow.ino }
+    out.open.push(HeldShadow { number: SHADOW_NUMBER, file: file })
+    out
+
+[[test_helper]]
+pub fn activated(v: @&Vol)
+    ok(activate(v))

@@ -989,8 +989,7 @@ serving(A) --ServiceFreeze, by A--> frozen(A) --ServiceAdopt, by B--> adopting(B
    - syncs: every dataset's pending log records and one flush for all of
      them, or a commit where a pending change is one the log cannot carry.
      Every change that was applied is now on the device, acknowledged or
-     not. (Today's `Volume.sync` flushes once a dataset,
-     `G/volume.ritz:1373-1387`; one flush is a requirement on ST4.);
+     not;
    - writes the handover record (6.3) into the name's kept memory, which
      the kernel holds. It is not in svcd's buffer, as netd's is;
    - calls `ServiceFreeze`: the name is frozen, and with it every device of
@@ -1018,17 +1017,19 @@ serving(A) --ServiceFreeze, by A--> frozen(A) --ServiceAdopt, by B--> adopting(B
    requests and serves, and tells svcd, which ends A.
 7. **Watch,** 30 s (SUPERVISOR.md 7.1, step 7).
 
-Adopting mode is new work in Goliath, and it is its own card (13, ST4),
-because today's open is not it [c]:
+Adopting mode is an open of its own (`G/handover.ritz`, `G/adopt.ritz`;
+GOLIATH2_FORMAT.md section 13), because a mount or a key load is not it [c]:
 
-| Today's open or key load | Why a successor cannot do it |
+| A mount or a key load | Why a successor cannot do it |
 |---|---|
-| replay commits what it replayed (`G/zil.ritz:491-492`) | a write before `Activate` makes the record untrue for a second adopter |
-| `settle` and the reaper run at mount and at every commit; holds are in memory only, "a mount reaps every orphan" (`G/volume.ritz:501-503, 929-938`) | an unlinked file that a client holds open or mapped would be reaped before the hold arrives |
-| `scan` seeks every inode of a dataset to find the next inode number and the newest time (`G/volume.ritz:2254-2276`) | seconds on a real pool; the record carries both |
-| loading a key draws a salt and commits it (`G/volume.ritz:1652-1680`) | a write, and one more key-table entry (8.5) |
+| replay commits what it replayed | a write before `Activate` makes the record untrue for a second adopter |
+| `settle` and the reaper run at mount and at every commit; holds are in memory only, so a mount reaps every orphan | an unlinked file that a client holds open or mapped would be reaped before the hold arrives |
+| `scan` seeks every inode of a dataset to find the next inode number and the newest time | seconds on a real pool; the record carries both |
+| the mount walks the trees of the held states, for the blocks whose frees were still deferred and the key-table entries that blocks name | as long again; the record carries both, and B checks each free against the space map |
+| the mount brings a device that missed a write up to date | a write; B goes on without the device, and the next mount repairs it |
+| loading a key draws a salt and commits it | a write, and one more key-table entry (8.5) |
 | the binding sweeps the shadows of truncating opens at mount and restarts their numbering (`K/fs/kfs.ritz:472`; `K/fs/persist.ritz:1098, 1128`) | a shadow belongs to an open that is being carried |
-| open snapshots are not carried (`G/volume.ritz:1475-1483`) | a handle inside a snapshot would fail, and calls park, they do not fail |
+| open snapshots are not carried | a handle inside a snapshot would fail, and calls park, they do not fail |
 
 ### 6.3 What Freeze carries
 
@@ -1044,7 +1045,7 @@ because today's open is not it [c]:
 | Mapped files | the kernel's list of objects that have mappers | held the same way |
 | Ring indices, owed requests | the handover record | |
 | Each device's queue state (virtio: the ring indices; NVMe: queue heads and tails) | the handover record, as netd's `VirtioFrozen` (`system/src/nic_snapshot.ritz`) | adopts the queues at their addresses |
-| The state it must find: per pool, the group number, the uberblock's slot and hash; per dataset, the log's head, the next inode number and the newest time | the handover record, as a hint B verifies | refuses to adopt if the device disagrees |
+| The state it must find: per pool, the group number, the uberblock's slot and hash; per dataset, the log's end and its blocks, the next inode number and the newest time; the deferred frees, the key-table entries in use, the devices that missed a write | the handover record, as a hint B verifies where the device can tell | refuses to adopt if the device disagrees |
 | Master keys | kept memory, secret (8.3) | moves with the name; B derives its working keys under the salt A recorded for it in Prepare |
 | What is applied and what is durable, a dataset | the ledger, in kept memory (7) | checks that they are equal |
 | Datasets held, and which were unlocked | the handover record (names and ids only) | |
@@ -1068,7 +1069,7 @@ virtio-blk, and **every row but the first two is an estimate**:
 | A write-protects what the sync must write, where it is mapped writable | 0.03 ms a record a mapper [m, 10.1], and the wait for that mapper's CPU (5.7) | nothing for a file nobody maps writable |
 | A writes the handover record | 0.1 to 0.5 ms [e] | netd writes its state in 0.1 ms [m] |
 | The handover | 0.8 ms for an 8 MiB arena [e]; under 0.2 ms for the exchanges and objects [e] | netd's `DeviceAssign` moves 4,100 DMA pages in 1.6 ms [m]: 0.39 µs a page. Objects and exchanges change owner without a page moving |
-| B opens the pools in adopting mode | 1 to 2 ms [e]: one uberblock and the path to each root | **not today's open**, which took 9 and 16 ms on two nearly empty pools [m, 1.2] and seeks every inode [c]: seconds on a full one. The budget does not hold until ST4 lands |
+| B opens the pools in adopting mode | 4.4 ms of CPU and 37 block reads with a million files, 1.5 ms and 33 reads with a thousand [m: a debug build on a device in memory, so a real one's read latency comes on top] | the rings, the space map and a path a dataset. A mount of the same million files takes 11.9 s and 213,002 reads [m] |
 | B replays the tail | under 1 ms [e] | it is what swap mode bounded |
 | B holds handles, derives keys, re-arms | 2 ms [e] | netd's adoption after the device moved is 2 ms [m] |
 
@@ -1243,11 +1244,10 @@ The order of recovery matters, and it is this:
    and holds the inode of every one that is, blind: a hold on an inode that
    turns out not to exist is dropped later.
 2. **Recover the pools with those holds in place.** Today's mount reaps
-   every unlinked file, because nothing that held one survives it
-   (`G/volume.ritz:501-503`). Here something does: a program whose binary
-   was replaced while it ran still maps the old one. The holds have to be
-   there before the first commit of the recovery, and replay itself commits
-   (6.2). This is the second thing ST4 adds to Goliath's open.
+   every unlinked file, because nothing that held one survives it. Here
+   something does: a program whose binary was replaced while it ran still
+   maps the old one. The holds have to be there before the first commit of the recovery, and replay itself commits
+   (6.2): `volume_open_holding` (`G/volume.ritz`).
 3. **Replay copies nothing into a current object.** Its pages hold what the
    log holds, or a store made since; a replayed write marks them dirty and
    leaves them. Into anything else replay writes as it does today. When
@@ -1419,19 +1419,23 @@ is locked, not guessed at.
 
 **The key table is small, and a writer costs an entry.** A dataset's table
 holds 64 entries and is shortened, past 32, by resealing what old entries
-still reach, 64 MiB at a load (`G/dataset_key.ritz:75-79`;
-`G/key_usage.ritz:24-34`). A machine that mounts once a boot never notices.
+still reach, 64 MiB a pass (`G/dataset_key.ritz`, `G/key_usage.ritz`). A machine that mounts once a boot never notices.
 A developer who swaps thirty times in an afternoon would, and a service in
 a crash loop would fill a table in minutes and lock a home for writing.
-Three rules, all ST4's:
+Three rules:
 
 - an entry that no stored block was sealed under is dropped at the next
   commit: the salt of an abandoned swap, and the salt of a restart that
   died before it wrote;
-- shortening is the service's background work, run while it serves and
-  stopped for a swap, not a step inside loading a key;
+- shortening is the service's background work (`Volume.shorten_keys`), run
+  while it serves and stopped for a swap, not a step inside loading a key;
 - Prepare refuses a swap while any loaded key's table cannot take one more
   entry, and says which.
+
+A pool under a machine key has one more table, of 170 entries. Only a mount
+finds out which of those are in use, so each swap takes one until the next
+mount: Prepare refuses the 170th swap or so of one boot, and names this
+table.
 
 **Who may inherit.** Whoever svcd starts as `storage` gets the keys. svcd
 starts only a binary whose signature chain it checked (SUPERVISOR.md

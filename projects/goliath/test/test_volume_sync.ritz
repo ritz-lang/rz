@@ -1,0 +1,97 @@
+# A sync of the whole pool: the logs of every dataset that changed, then one
+# flush (Volume.sync).
+
+import test.support.homes {
+    IO, KEY_A, KEY_B, Vol, clean, crashed, held, holds, key_of, ok, put, refused, salt, two_homes
+}
+import test.support.sim_device { SimDevice, SIM_UNLIMITED }
+
+fn device(v: @&Vol) -> @&SimDevice
+    @&v.groups().device().devs[0].sim
+
+# A small file changed in each of the three datasets; the system one is
+# selected.
+[[test_helper]]
+fn all_dirty(v: @&Vol, seed: i64)
+    held(v, "a")
+    put(v, "/w", 700, seed)
+    held(v, "b")
+    put(v, "/w", 700, seed + 1)
+    ok(v.select(0))
+    put(v, "/w", 700, seed + 2)
+
+# `v` after a power cut, both keys loaded, holds what `all_dirty` wrote.
+[[test_helper]]
+fn all_there(v: Vol, seed: i64)
+    var back: Vol = crashed(v)
+    held(@&back, "a")
+    ok(back.load_key(key_of(KEY_A), salt(60)))
+    holds(@&back, "/w", 700, seed)
+    held(@&back, "b")
+    ok(back.load_key(key_of(KEY_B), salt(61)))
+    holds(@&back, "/w", 700, seed + 1)
+    ok(back.select(0))
+    holds(@&back, "/w", 700, seed + 2)
+    clean(back)
+
+[[test]]
+fn test_volume_sync_of_three_datasets_is_one_flush() -> i32
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 20)
+    let state: u64 = v.groups().device().newest().txg
+    let before: i64 = device(@&v).flush_count()
+    ok(v.sync())
+    assert device(@&v).flush_count() == before + 1, "one for all of them"
+    assert v.groups().device().newest().txg == state, "and no commit"
+    assert v.dataset() == 0, "the selection stays"
+    all_there(v, 20)
+    0
+
+[[test]]
+fn test_volume_sync_with_nothing_changed_reaches_no_device() -> i32
+    var v: Vol = two_homes(1)
+    let flushes: i64 = device(@&v).flush_count()
+    let writes: i64 = device(@&v).write_count()
+    ok(v.sync())
+    assert device(@&v).flush_count() == flushes, "no flush"
+    assert device(@&v).write_count() == writes, "no write"
+    0
+
+# A sync cut after `calls` writes fails, and the next is a commit that has
+# every change, each once.
+[[test_helper]]
+fn recovers_after(calls: i64)
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 30)
+    device(@&v).set_write_calls(calls)
+    refused<()>(v.sync(), IO)
+    assert v.dataset() == 0, "the selection stays"
+    device(@&v).set_write_calls(SIM_UNLIMITED)
+    let state: u64 = v.groups().device().newest().txg
+    ok(v.sync())
+    assert v.groups().device().newest().txg > state, "a commit"
+    let before: i64 = device(@&v).flush_count()
+    all_dirty(@&v, 40)
+    ok(v.sync())
+    assert device(@&v).flush_count() == before + 1, "the logs go on after it"
+    all_there(v, 40)
+
+[[test]]
+fn test_volume_sync_after_a_failed_write_commits() -> i32
+    recovers_after(0)
+    recovers_after(1)
+    recovers_after(2)
+    0
+
+[[test]]
+fn test_volume_sync_failed_and_never_made_good_loses_no_older_sync() -> i32
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 50)
+    ok(v.sync())
+    put(@&v, "/w2", 700, 1)
+    held(@&v, "a")
+    put(@&v, "/w2", 700, 1)
+    device(@&v).set_write_calls(1)
+    refused<()>(v.sync(), IO)
+    all_there(v, 50)
+    0

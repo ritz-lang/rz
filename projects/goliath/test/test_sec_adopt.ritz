@@ -1,0 +1,132 @@
+# What a pool's disk can hold by the time its next writer adopts it
+# (adopt.ritz), when someone else could write to it since it was handed
+# over: anything but the state and the logs that were left is refused, and a
+# locked dataset stays locked.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import goliath.adopt { Adopter }
+import goliath.chunk_map { ChunkMap }
+import goliath.format { LABEL_COUNT }
+import goliath.handover { Handover, HeldShadows }
+import goliath.ref { Laddr }
+import goliath.uberblock_ring { ring_slot_byte }
+import goliath.volume { FileHandle }
+import goliath.zil_block { LOG_HEADER_SIZE }
+import test.support.homes {
+    KEY_A, LOCKED, Vol, held, key_of, ok, powered_off, put, refused, salt,
+    two_homes
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy }
+import test.support.swap {
+    activated, drawn_salt, left, left_with, opened_file, prepared, taken, try_taken,
+    turned_away
+}
+
+# The last block written of the log of dataset `i` of `from`: the one after
+# it is only reserved.
+[[test_helper]]
+fn last_logged(from: @Handover, i: i64) -> Laddr
+    match @from.datasets[i].log
+        Some(log) =>
+            let n: i64 = log.blocks.len()
+            assert n >= 2, "a written block, and the one reserved"
+            return log.blocks[n - 2]
+        None => pass
+    assert false, "the dataset has a log"
+    unreachable("the assert stops the test")
+
+# A pool handed over with a synced change of "a" in its log only.
+struct Tampered
+    devs: Vec<SimLabels>
+    map: ChunkMap
+    from: Handover
+
+[[test_helper]]
+fn handed_over() -> Tampered
+    var v: Vol = two_homes(1)
+    prepared(@&v)
+    held(@&v, "a")
+    put(@&v, "/w", 700, 1)
+    let from: Handover = left_with(@&v, HeldShadows.none())
+    let map: ChunkMap = v.groups().space().chunk_map()
+    Tampered { devs: powered_off(v), map: map, from: from }
+
+# The last synced block of a log is damaged: replaying what is before it
+# would lose an acknowledged change without a word.
+[[test]]
+fn test_adopt_refuses_a_log_cut_short() -> i32
+    let t: Tampered = handed_over()
+    var devs: Vec<SimLabels> = t.devs
+    let last: Laddr = last_logged(@t.from, 1)
+    for copy in 0..t.map.copies(last)
+        damage_copy(devs[0..1], @t.map, copy, last, LOG_HEADER_SIZE + 8)
+    turned_away<Vol>(try_taken(devs, @t.from, Adopter.First), "other log")
+    0
+
+# The newest state's slots are wiped in every label: the disk shows an older
+# state of the same pool, whole and correctly signed.
+[[test]]
+fn test_adopt_refuses_a_disk_taken_back_to_an_older_state() -> i32
+    let t: Tampered = handed_over()
+    var devs: Vec<SimLabels> = t.devs
+    for label in 0..LABEL_COUNT
+        match ring_slot_byte(devs[0].sim.byte_count(), label, t.from.state.slot as i64)
+            Some(byte) => devs[0].sim.damage_byte(byte + 9, 0xFF)
+            None =>
+                assert false, "a slot"
+    turned_away<Vol>(try_taken(devs, @t.from, Adopter.First), "other state")
+    0
+
+# A handle carried over does not open the file of a dataset whose key was
+# not loaded, before activation or after.
+[[test]]
+fn test_adopt_refuses_a_locked_datasets_file_to_its_handle() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let h: FileHandle = opened_file(@&v, "/f")
+    ok(v.unload_key())
+    let from: Handover = left(@&v)
+    var next: Vol = taken(powered_off(v), @from, Adopter.First)
+    var into: Vec<u8> = vec_zeroed<u8>(100)
+    refused<i64>(next.read_at(@h, 0, into[0..100]), LOCKED)
+    activated(@&next)
+    refused<i64>(next.read_at(@h, 0, into[0..100]), LOCKED)
+    held(@&next, "a")
+    ok(next.load_key(key_of(KEY_A), salt(70)))
+    match next.read_at(@h, 0, into[0..100])
+        Ok(n) =>
+            assert n == 100, "with the key it reads"
+        Err(_) =>
+            assert false, "with the key it reads"
+    0
+
+# The two writers of one handover never seal under one salt.
+[[test]]
+fn test_adopt_refuses_a_later_adopter_the_recorded_entry() -> i32
+    let t: Tampered = handed_over()
+    let first: Vol = taken(t.devs, @t.from, Adopter.First)
+    var one: Vol = first
+    held(@&one, "a")
+    let key = key_of(KEY_A)
+    let first_salt: [16]u8 = newest_salt(@&one)
+    let gone: Vec<SimLabels> = one.into_groups().close().close()
+    var two: Vol = taken(gone, @t.from, Adopter.Later(drawn_salt))
+    held(@&two, "a")
+    match two.verified_record(@key)
+        Ok(record) =>
+            assert not record.table.holds_salt(first_salt), "the first one's salt is gone"
+        Err(_) =>
+            assert false, "the record verifies"
+    0
+
+# The salt of the last entry of the selected dataset's table, "a"'s.
+[[test_helper]]
+fn newest_salt(v: @&Vol) -> [16]u8
+    let key = key_of(KEY_A)
+    match v.verified_record(@key)
+        Ok(record) => record.table.entries[record.table.len() - 1].salt
+        Err(_) =>
+            assert false, "the record verifies"
+            [0; 16]

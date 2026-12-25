@@ -1,0 +1,386 @@
+# adopt: open a pool where another writer left it, its files still open
+# (docs/GOLIATH2_FORMAT.md section 13).
+#
+# A mount recovers a pool: it finishes torn commits, walks the trees of the
+# held states for the frees and key entries they left, reads every inode,
+# commits what it replayed and reaps each unlinked file. An adoption goes by
+# the Handover the last writer made (handover.ritz) instead, and until
+# `activate` writes nothing at all: a second adopter can take the same
+# Handover when the first dies. What it reads does not grow with the files
+# the pool holds.
+#
+#   adopt      find the state the Handover names, take what was held open,
+#              and replay each log into the open group. The blocks that
+#              writes stay in memory (held_writes.ritz). Reads work, and
+#              every change is refused ReadOnly.
+#   activate   write those blocks, and take changes from then on.
+#
+# The first adopter seals under the entries the last writer recorded for it,
+# which are durable already, so its first sync can be a log write. A later
+# one never seals under them: it draws salts of its own, and its first sync
+# is a commit, which records them and leaves the others out.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.cmp { Ord, Ordering, cmp_i64 }
+import ritzlib.sort { sort }
+import ritzlib.span { span_from_vec }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.dataset_key { DatasetKey, DatasetRecord }
+import goliath.handover {
+    Handover, HandoverError, HeldDataset, HeldFile, HeldKey, HeldView, LogMark, StateMark,
+    drawn, state_mark, via_volume
+}
+import goliath.names { SipNames }
+import goliath.mount_space { SpaceLoss, load_space }
+import goliath.pool { PoolError, device_id }
+import goliath.pool_copies { Resilvered }
+import goliath.pool_key { KeyError, KeyTable, MachineKey, PoolKeys, RecordKeys, Sealer }
+import goliath.pool_mount {
+    HeldStates, MountError, Opening, PoolDevices, device_since, find_states, groups_on
+}
+import goliath.pool_read { space_sealer }
+import goliath.pool_space { PoolSpace }
+import goliath.record { link_key }
+import goliath.ref { Laddr }
+import goliath.tree { NodeStore }
+import goliath.txg { Committed, DeferredFree, Groups, Space, TreeKeys, TxgError }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { LabelDevice }
+import goliath.volume { DatasetState, KeyState, Volume, VolumeError, log_error }
+import goliath.zil { ReplaySink, log_resume }
+
+# Which adopter of a Handover this is.
+pub enum Adopter
+    First                           # seals under the entries recorded for it
+    Later(fn() -> Option<[16]u8>)   # one before it may have run: draws its own salts
+
+# The master key of a dataset whose key was loaded.
+pub struct GivenKey
+    dataset: u64
+    key: DatasetKey
+
+fn via_mount<T>(r: Result<T, MountError>) -> Result<T, HandoverError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(HandoverError.Mount(why))
+
+fn via_groups<T>(r: Result<T, TxgError>) -> Result<T, HandoverError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(HandoverError.Mount(MountError.Txg(why)))
+
+# Open the pool on `devs` as `from` says its last writer left it: its
+# datasets held, each loaded with its key in `keys` when it was loaded then,
+# its open files and snapshots held, and its logs replayed in memory, `sink`
+# told of each write. `machine` is the machine key of a sealed pool. Nothing
+# is written: on any error, and until `activate`, the devices are as they
+# were, and `from` still says so. The system dataset is selected.
+# OtherState, OtherLog, OtherInodes or BadFree when the device is not as
+# `from` says.
+pub fn adopt<D: LabelDevice + NodeStore, S: ReplaySink>(
+    devs: Vec<D>,
+    from: @Handover,
+    machine: Option<@MachineKey>,
+    keys: [GivenKey],
+    adopter: Adopter,
+    sink: @&S,
+) -> Result<Volume<PoolDevices<D>, PoolSpace>, HandoverError>
+    var groups = open_state<D>(devs, from, machine, adopter)?
+    let pool_id: [16]u8 = groups.device().pool_id()
+    let system: DatasetState = DatasetState.locked(SYSTEM_DATASET, true)
+    var v: Volume<PoolDevices<D>, PoolSpace> = Volume.blank(groups, system, true, pool_id)
+    for i in 0..from.datasets.len()
+        take_dataset(@&v, @from.datasets[i], keys, adopter, sink)?
+    for i in 0..from.views.len()
+        take_view(@&v, @from.views[i])?
+    if v.groups().next_view < from.next_view
+        v.groups().next_view = from.next_view
+    if v.groups().last_id < from.last_id
+        v.groups().last_id = from.last_id
+    v.groups().hold_changes()
+    via_volume<()>(v.select(SYSTEM_DATASET))?
+    Ok(v)
+
+# Take changes from now on: the blocks the replay wrote go to the devices,
+# and the caller's Handover is no longer true of them. A failure leaves the
+# volume refusing everything: open the pool again.
+pub fn activate<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+) -> Result<(), VolumeError>
+    v.groups().resume_changes()
+    match v.groups().device().release_writes()
+        Ok(_) => Ok(())
+        Err(_) =>
+            v.groups().poison()
+            Err(VolumeError.Io)
+
+# True when what `adopter` seals under is durable already.
+fn recorded(adopter: Adopter) -> bool
+    match adopter
+        Adopter.First => true
+        Adopter.Later(_) => false
+
+fn same_state(a: @StateMark, b: @StateMark) -> bool
+    let x: [u8] = @a.hash.bytes
+    let y: [u8] = @b.hash.bytes
+    a.txg == b.txg and a.slot == b.slot and x.eq(@y)
+
+# The pool's groups at the state `from` names, writing nothing: its space
+# map as committed, the logs' blocks held and the pending frees restored.
+fn open_state<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    from: @Handover,
+    machine: Option<@MachineKey>,
+    adopter: Adopter,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, HandoverError>
+    let set: [D] = span_from_vec<D>(@devs)
+    let found: HeldStates = via_mount<HeldStates>(find_states<D>(set, machine))?
+    let uber: Uberblock = found.states[0]
+    match state_mark(@uber)
+        Some(mark) =>
+            if not same_state(@mark, @from.state)
+                return Err(HandoverError.OtherState)
+        None => return Err(HandoverError.OtherState)
+    let sealer: Option<@Sealer> = space_sealer(@found.readers)
+    var space: PoolSpace = match load_space<D>(set, @uber, @found.label, sealer)
+        Ok(loaded) => loaded.space
+        Err(why) =>
+            let refusal: MountError = match why
+                SpaceLoss.KeyRefused => MountError.KeyRefused
+                SpaceLoss.Damaged(fault) => MountError.Damaged(fault)
+            return Err(HandoverError.Mount(refusal))
+    check_frees(@space, from)?
+    hold_logs(@&space, from)?
+    let sealers: Option<PoolKeys> = match machine
+        Some(key) => Some(machine_keys(key, @found.readers, from, adopter)?)
+        None => None
+    let opening: Opening = Opening {
+        newest: uber,
+        last: Committed { txg: uber.txg, root: uber.root },
+        read_only: false,
+        forked: false,
+        key_table: uber.key_table_at(),
+        salt: [0; 16],
+        present: whole_devices<D>(set, @found, @uber, from)?,
+        markers: found.markers,
+        resilvered: Resilvered { examined: 0, copied: 0 },
+        keys_written: recorded(adopter),
+    }
+    var g = via_mount<Groups<PoolDevices<D>, PoolSpace>>(
+        groups_on<D>(devs, space, found.ring, opening, sealers, from.named.clone())
+    )?
+    g.device().hold_writes()
+    for i in 0..from.frees.len()
+        g.free_made_in(from.frees[i].txg, from.frees[i].at, from.frees[i].blocks)
+    Ok(g)
+
+# Which devices hold all the pool committed and logged: those whose labels
+# verify, that hold the newest state and that the last writer did not lose.
+# The rest are absent here, as after a failed write, and the next mount
+# brings them up to date. NoDevices when none is left.
+fn whole_devices<D: LabelDevice>(
+    set: [D],
+    found: @HeldStates,
+    uber: @Uberblock,
+    from: @Handover,
+) -> Result<Vec<bool>, HandoverError>
+    var present: Vec<bool> = found.present.clone()
+    var left: i64 = 0
+    for d in 0..set.len
+        if device_since(@found.rings, d, uber, found.markers) < uber.txg
+            present.set(d, false)
+        for lost in from.absent
+            if lost == device_id(d)
+                present.set(d, false)
+        if present[d]
+            left += 1
+    if left == 0
+        return Err(HandoverError.Mount(MountError.NoDevices))
+    Ok(present)
+
+# The machine key's sealers: under the entry `from` names for the first
+# adopter; for a later one under a new entry, the one named left out.
+fn machine_keys(
+    key: @MachineKey,
+    readers: @Option<PoolKeys>,
+    from: @Handover,
+    adopter: Adopter,
+) -> Result<PoolKeys, HandoverError>
+    let table: @KeyTable = match @*readers
+        Some(r) => @r.table
+        None => return Err(HandoverError.Mount(MountError.NotSealed))
+    let entry: u32 = match from.machine
+        Some(index) => index
+        None => return Err(HandoverError.Unprepared)
+    let made: Result<PoolKeys, KeyError> = match adopter
+        Adopter.First => PoolKeys.under(key, table, entry)
+        Adopter.Later(salt) =>
+            let fresh: [16]u8 = drawn(salt)?
+            if table.holds_salt(fresh)
+                return Err(HandoverError.Key(KeyError.SaltReused))
+            var kept: KeyTable = table.clone()
+            kept.remove(entry)
+            PoolKeys.new(key, @kept, fresh)
+    match made
+        Ok(k) => Ok(k)
+        Err(why) => Err(HandoverError.Key(why))
+
+# A run by its first block.
+struct FreedRun
+    block: i64
+    blocks: i64
+
+impl Ord for FreedRun
+    fn compare(self: @FreedRun, other: @FreedRun) -> Ordering
+        cmp_i64(self.block, other.block)
+
+# Ok when every pending free is of blocks the space map holds, each freed
+# once, by a group the state has committed: any other would hand out a block
+# that is in use.
+fn check_frees(space: @PoolSpace, from: @Handover) -> Result<(), HandoverError>
+    var runs: Vec<FreedRun> = vec_new<FreedRun>()
+    for i in 0..from.frees.len()
+        let free: DeferredFree = from.frees[i]
+        let in_pool: bool = free.blocks as i64 > 0 and free.blocks as i64 <= space.total_blocks()
+        if free.txg > from.state.txg or not in_pool or not space.holds(free.at, free.blocks)
+            return Err(HandoverError.BadFree(free.at))
+        runs.push(FreedRun { block: free.at.block as i64, blocks: free.blocks as i64 })
+    sort<FreedRun>(@&runs)
+    for i in 1..runs.len()
+        if runs[i - 1].block + runs[i - 1].blocks > runs[i].block
+            return Err(HandoverError.BadFree(Laddr { block: runs[i].block as u64 }))
+    Ok(())
+
+# Hold the blocks of every log, which the committed space map does not have
+# yet, before the first replay takes a block.
+fn hold_logs(space: @&PoolSpace, from: @Handover) -> Result<(), HandoverError>
+    for i in 0..from.datasets.len()
+        match @from.datasets[i].log
+            Some(log) => hold_blocks(space, @log.blocks)?
+            None => pass
+    Ok(())
+
+fn hold_blocks(space: @&PoolSpace, blocks: @Vec<Laddr>) -> Result<(), HandoverError>
+    for i in 0..blocks.len()
+        match space.hold(blocks[i], 1)
+            Ok(_) => pass
+            Err(why) => return Err(HandoverError.Mount(MountError.Pool(PoolError.Space(why))))
+    Ok(())
+
+# Hold the dataset `held` as the last writer did, and bring it up to its
+# log's end.
+fn take_dataset<D: LabelDevice + NodeStore, S: ReplaySink>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    held: @HeldDataset,
+    keys: [GivenKey],
+    adopter: Adopter,
+    sink: @&S,
+) -> Result<(), HandoverError>
+    via_volume<()>(v.hold_dataset(held.id, held.name.as_view()))?
+    take_files(v, @held.files)
+    v.sets[v.at].next_ino = held.next_ino
+    v.sets[v.at].newest_ns = held.newest_ns
+    match held.key
+        HeldKey.Unkeyed =>
+            if held.id != SYSTEM_DATASET
+                if not v.is_pools()
+                    return Err(HandoverError.NoKey(held.id))
+                # Under the pool's keys, which `open_state` loaded.
+                via_groups<()>(v.groups().unlock())?
+            v.sets[v.at].key = KeyState.Plain
+        HeldKey.Locked =>
+            if held.id == SYSTEM_DATASET
+                return Err(HandoverError.NoKey(held.id))
+            return Ok(())
+        HeldKey.Loaded(entry) => take_key(v, given(keys, held.id)?, entry, adopter)?
+    match @held.log
+        Some(log) =>
+            take_log(v, @log, sink)?
+            if v.has_key() and not recorded(adopter)
+                # Its record, with the entry sealed under, is not durable.
+                v.sets[v.at].log.await_commit()
+        None => return Err(HandoverError.OtherLog(held.id))
+    let next: [17]u8 = link_key(held.next_ino, 0, 0)
+    if via_groups(v.groups().seek(@next))?.is_some()
+        return Err(HandoverError.OtherInodes(held.id))
+    Ok(())
+
+fn given(keys: [GivenKey], id: u64) -> Result<DatasetKey, HandoverError>
+    for i in 0..keys.len
+        if keys[i].dataset == id
+            return Ok(keys[i].key.clone())
+    Err(HandoverError.NoKey(id))
+
+fn take_files<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    files: @Vec<HeldFile>,
+)
+    for i in 0..files.len()
+        for _ in 0..files[i].handles
+            v.sets[v.at].open.take(files[i].ino)
+
+# Load `key` into the selected dataset, sealing under `entry` of its table
+# for the first adopter, whose record then lacks the entries no block names,
+# and for a later one under a new entry, with `entry` left out too.
+fn take_key<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    key: DatasetKey,
+    entry: u32,
+    adopter: Adopter,
+) -> Result<(), HandoverError>
+    var record: DatasetRecord = via_volume<DatasetRecord>(v.verified_record(@key))?
+    let held: i64 = record.table.len()
+    if record.table.entry(entry).is_none()
+        return Err(HandoverError.NoEntry(v.dataset()))
+    var used: Vec<u32> = via_volume<Vec<u32>>(v.entries_in_use())?
+    let keys: TreeKeys = match adopter
+        Adopter.First =>
+            used.push(entry)
+            record.retain(used[0..used.len()])
+            if record.table.len() < held
+                via_volume<()>(v.store_record(@record, @key))?
+            let records: RecordKeys = match record.writers(@key, entry)
+                Ok(k) => k
+                Err(why) => return Err(HandoverError.Volume(VolumeError.Keys(why)))
+            v.sets[v.at].loads.push(entry)
+            via_volume<TreeKeys>(v.tree_keys(records, @record, @key, Some(entry)))?
+        Adopter.Later(salt) =>
+            let fresh: [16]u8 = drawn(salt)?
+            if record.table.holds_salt(fresh)
+                return Err(HandoverError.Volume(VolumeError.Keys(KeyError.SaltReused)))
+            record.retain(used[0..used.len()])
+            via_volume<TreeKeys>(v.add_load(@&record, @key, fresh))?
+    via_volume<()>(v.take_key(key, keys))
+
+# Replay the selected dataset's log into the open group, up to where the
+# last writer left it, and go on from there.
+fn take_log<D: LabelDevice + NodeStore, S: ReplaySink>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    left: @LogMark,
+    sink: @&S,
+) -> Result<(), HandoverError>
+    let id: u64 = v.dataset()
+    let names: SipNames = v.names
+    match log_resume(v.groups(), @names, v.pool_id, @left.end, sink)
+        Ok(found) =>
+            match found
+                Some(replay) =>
+                    v.sets[v.at].log = replay.log
+                    v.sets[v.at].replayed = replay.applied
+                    v.sets[v.at].replay_due = false
+                None => return Err(HandoverError.OtherLog(id))
+        Err(why) => return Err(HandoverError.Volume(log_error(why)))
+    v.promise_log()
+    Ok(())
+
+# Hold the snapshot `held` open under the id its handles name.
+fn take_view<D: LabelDevice + NodeStore>(
+    v: @&Volume<PoolDevices<D>, PoolSpace>,
+    held: @HeldView,
+) -> Result<(), HandoverError>
+    via_volume<()>(v.select(held.of.dataset))?
+    via_volume<()>(v.view_snapshot(held.of, Some(held.id)))?
+    take_files(v, @held.files)
+    Ok(())
