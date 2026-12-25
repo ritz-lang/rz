@@ -11,9 +11,11 @@
 # selects the running process's FsProc on every switch.
 #
 # This table only decides who runs: the state machine below and the pick,
-# round robin within two classes. Batch work (a SPAWN_BATCH spawn and all it
-# starts) runs when no interactive process on its CPU can, and for one tick
-# after it has waited BATCH_PATIENCE_TICKS. The switch itself (page table,
+# round robin within three classes (SchedClass). A process runs when none of
+# a better class on its CPU can, and for one tick after a better class has
+# kept it waiting PATIENCE_TICKS. A service a process on its own CPU wakes
+# borrows that process's place in the round robin: it runs next, and the
+# process after it (proc_next_by_cpu). The switch itself (page table,
 # TSS.rsp0, kernel stack, the saved kernel RSP `ksp`) is proc/sched.ritz. The
 # table is pure Ritz (only errno), so the host tests in
 # projects/ritz/ritz0/test_harland_process_model.py run it as it is.
@@ -49,8 +51,8 @@
 #   BLOCKED -> RUNNING any waker: CAS on the whole word ("notify.wake"); a
 #                      failed CAS means it was already running or the slot
 #                      was reused: nothing to do. Then the process's CPU is
-#                      kicked if it is idle, or runs batch work and the
-#                      process is interactive ("notify.kick")
+#                      kicked if it is idle, or if it runs a process of a
+#                      lesser class ("notify.kick")
 # The other fields (block, wait_tag, flags) are written only by the CPU that
 # owns the slot's part they belong to; a waker reads `block` after it has
 # seen BLOCKED (TSO keeps the owner's earlier stores before its xchg).
@@ -140,6 +142,30 @@ pub enum MarkError
 pub const PROC_CHILD_EXITED: i32 = 0
 pub const PROC_CHILD_LIVE: i32 = 1
 
+# How soon a process runs. The value is its rank: a lower one goes first.
+pub enum SchedClass: u8
+    Service = 1         # a manifest's `cpu = "service"`: its wake takes the CPU at once
+    Interactive = 2     # every process with no other mark
+    Batch = 3           # a SPAWN_BATCH spawn and all it starts
+
+impl SchedClass
+    fn rank(self: SchedClass) -> u32
+        self as u32
+
+    # The word /sys/proc/<pid>/class reads.
+    pub fn name(self: SchedClass) -> StrView
+        match self
+            Service => "service"
+            Interactive => "interactive"
+            Batch => "batch"
+
+    # The class a process of this class starts its children in: the mark of
+    # a service is its own.
+    fn of_child(self: SchedClass) -> SchedClass
+        match self
+            Service | Interactive => SchedClass.Interactive
+            Batch => SchedClass.Batch
+
 pub const PROC_CWD_MAX: i64 = 255
 
 # A process's name: the basename of the program it was spawned from
@@ -191,7 +217,7 @@ pub struct Proc
     block: u8               # BLOCKED: why (BLOCK_*)
     detached: u8            # its parent exited: its exit frees it, no zombie
     flags: u8               # PROC_REAP
-    batch: bool             # its scheduling class (fixed once started): batch, or interactive
+    class: SchedClass       # fixed once started
     reap_status: i32        # the exit status PROC_REAP uses
     pml4: u64               # page table (CR3)
     ksp: u64                # kernel RSP saved by sched_switch while it isn't running
@@ -204,6 +230,7 @@ pub struct Proc
     name_len: u8
     cwd: Cwd
     cmdline: Cmdline
+    lender: i32             # the slot, plus one, that lent this service its CPU; 0: none
     image_bias: u64         # added to its ELF's link-time addresses (elf_bias): 0 for a static image
     program: Option<i64>    # its use of a shared program (loader/shared.ritz program_open)
     job: u64                # its job (proc/job.ritz); 0 only before init's is set
@@ -213,6 +240,11 @@ pub struct Proc
     child_exits: ChildExits
 
 var procs: [MAX_PROCS]Proc
+# 1 for a slot that may hold a process, 0 for a free one (atomic words). The
+# scans every switch makes read it first: `procs` is two cache lines a slot,
+# most of them free. Set before the slot leaves PROC_FREE and cleared before
+# it returns, so a scan never passes over a process.
+var proc_slot_used: [MAX_PROCS]u32
 # This CPU's current slot plus one, by CPU index: 0 is none (before init, or
 # on the CPU's idle context), so the zeroed BSS means "nothing running".
 var proc_cur_by_cpu: [64]i32
@@ -224,16 +256,24 @@ var proc_next_pid: u64 = 2
 # (proc_take_repick): a CPU busy in user mode with no tick would otherwise
 # never look.
 var proc_repick: [64]u32
-# This CPU runs batch work an interactive wake may preempt (u32: an atomic
-# word, 0 or 1): proc_pick_next announces it, wakers read it.
-var proc_runs_batch: [64]u32
-# Ticks in a row that found batch work runnable on this CPU but not running.
-var proc_batch_waited: [64]i32
+# The rank a woken process must beat to take this CPU before its next pick (an
+# atomic word): proc_pick_next announces the best runnable class's, wakers
+# read it.
+var proc_rank_to_beat: [64]u32
+# The slot, plus one, this CPU runs next if its class may run: the service
+# its process woke, then the process that lent it the CPU. 0: round robin.
+var proc_next_by_cpu: [64]i32
+# Ticks in a row this CPU's processes have waited.
+var proc_waited: [64]Waits
 
-# The ticks in a row batch work waits behind interactive processes on its
-# CPU before it has the CPU until the next tick: one tick in eleven when an
-# interactive process never sleeps.
-pub const BATCH_PATIENCE_TICKS: i32 = 10
+struct Waits
+    behind_service: i32     # unmarked processes, while a service ran
+    batch: i32              # batch work, while an interactive process ran
+
+# The ticks in a row a better class may keep a process waiting before it has
+# the CPU until the next tick: one tick in eleven when the better class never
+# sleeps.
+pub const PATIENCE_TICKS: i32 = 10
 
 const STATE_MASK: u64 = 0xFFFFFFFF
 
@@ -274,10 +314,22 @@ fn wake_word(i: i32, w: u64) -> bool
     if atomic_cmpxchg(@procs[i].word, w, word_make(word_gen(w), PROC_RUNNING)) != w
         return false
     let cpu: i32 = proc_on(i)
-    cpu_kick_if_idle(cpu)
-    if not procs[i].batch and atomic_load(@proc_runs_batch[cpu]) != 0
+    if procs[i].class == SchedClass.Service and cpu == cpu_index()
+        lend_cpu_to(i, cpu)
+    if procs[i].class.rank() < atomic_load(@proc_rank_to_beat[cpu])
         ask_repick(cpu)
+    else
+        cpu_kick_if_idle(cpu)
     true
+
+# The running process of CPU `cpu`, this one, has woken service `i`, also on
+# it: the service runs next, and hands the CPU back when it sleeps.
+fn lend_cpu_to(i: i32, cpu: i32)
+    let me: i32 = cur()
+    if me < 0 or me == i
+        return
+    procs[i].lender = me + 1
+    proc_next_by_cpu[cpu] = i + 1
 
 # CPU `cpu` picks again at its next safe point, which the kick brings on
 # at once when it runs user code. On this CPU the kick does nothing: the
@@ -297,6 +349,7 @@ pub fn proc_wake_seen(i: i32, w: u64) -> bool
     wake_word(i, w)
 
 fn proc_free(i: i32)
+    atomic_store(@proc_slot_used[i], 0)
     set_state(i, PROC_FREE)
     procs[i].home = PROC_BSP_CPU
     atomic_store(@procs[i].on, PROC_BSP_CPU as u32)
@@ -317,7 +370,8 @@ fn proc_free(i: i32)
     procs[i].io = IoBytes { read: 0, written: 0 }
     atomic_store(@procs[i].syscalls, 0)
     procs[i].child_exits = ChildExits { posted: 0, seen: 0 }
-    procs[i].batch = false
+    procs[i].class = SchedClass.Interactive
+    procs[i].lender = 0
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -331,8 +385,9 @@ pub fn proc_table_reset()
         proc_cur_by_cpu[c] = 0
         proc_last_by_cpu[c] = 0
         atomic_store(@proc_repick[c], 0)
-        atomic_store(@proc_runs_batch[c], 0)
-        proc_batch_waited[c] = 0
+        atomic_store(@proc_rank_to_beat[c], 0)
+        proc_next_by_cpu[c] = 0
+        proc_waited[c] = Waits { behind_service: 0, batch: 0 }
         c = c + 1
     proc_next_pid = 2
 
@@ -399,10 +454,20 @@ pub fn proc_homed_count(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
     while i < MAX_PROCS
-        let st: u8 = proc_state(i)
-        if st != PROC_FREE and st != PROC_ZOMBIE and procs[i].home == cpu
+        if is_slot_used(i) and procs[i].home == cpu and proc_state(i) != PROC_ZOMBIE
             n = n + 1
         i = i + 1
+    n
+
+# Live marked services homed on CPU `cpu`: what a new one's placement keeps
+# away from (proc/place.ritz).
+pub fn proc_services_homed(cpu: i32) -> i32
+    var n: i32 = 0
+    for i in 0..MAX_PROCS
+        let st: u8 = proc_state(i)
+        let live: bool = st != PROC_FREE and st != PROC_ZOMBIE
+        if live and procs[i].home == cpu and procs[i].class == SchedClass.Service
+            n += 1
     n
 
 # Slot `slot`'s home CPU.
@@ -427,18 +492,23 @@ pub fn proc_set_home(slot: i32, cpu: i32)
     procs[slot].home = cpu
     atomic_store(@procs[slot].on, cpu as u32)
 
-fn proc_free_slot() -> i32
-    var i: i32 = 0
-    while i < MAX_PROCS
+# Slot `i` may hold a process: false for a free one.
+fn is_slot_used(i: i32) -> bool
+    atomic_load(@proc_slot_used[i]) != 0
+
+# A free slot for a new process or kernel thread, marked used: the caller
+# fills it. -1 when the table is full.
+fn proc_take_slot() -> i32
+    for i in 0..MAX_PROCS
         if proc_state(i) == PROC_FREE
+            atomic_store(@proc_slot_used[i], 1)
             return i
-        i = i + 1
     -1
 
 # The running process becomes init: pid 1, no parent, cwd "/", page table
 # `pml4`. 0, or Errno.Again if the table is full.
 pub fn proc_enter_init(pml4: u64) -> i32
-    let slot: i32 = proc_free_slot()
+    let slot: i32 = proc_take_slot()
     if slot < 0
         return Errno.Again as i32
     let p: *Proc = @procs[slot]
@@ -477,7 +547,7 @@ pub fn proc_new_child() -> i32
     let me: i32 = cur()
     if me < 0
         return Errno.Srch as i32
-    let slot: i32 = proc_free_slot()
+    let slot: i32 = proc_take_slot()
     if slot < 0
         return Errno.Again as i32
     let parent: *Proc = @procs[me]
@@ -512,7 +582,8 @@ pub fn proc_new_child() -> i32
     # Born into its parent's job; a spawn into another job sets it with
     # proc_set_job before the child starts.
     c.job = parent.job
-    c.batch = parent.batch
+    c.class = parent.class.of_child()
+    c.lender = 0
     (*c).cwd = (*parent).cwd
     slot
 
@@ -522,7 +593,7 @@ pub fn proc_new_child() -> i32
 # caller builds its first frame (proc/sched.ritz sched_prepare_kernel) and
 # proc_start()s it. None when the table is full.
 pub fn proc_new_kernel(name: StrView, pml4: u64) -> Option<i32>
-    let slot: i32 = proc_free_slot()
+    let slot: i32 = proc_take_slot()
     if slot < 0
         return None
     let t: *Proc = @procs[slot]
@@ -553,7 +624,7 @@ pub fn proc_start(slot: i32)
     ask_repick(home)
 
 # CPU `cpu` was asked to pick again (a process started there, or an
-# interactive one woken behind batch work) since the last call.
+# one woken behind a lesser class) since the last call.
 pub fn proc_take_repick(cpu: i32) -> bool
     atomic_xchg(@proc_repick[cpu], 0) != 0
 
@@ -561,15 +632,17 @@ pub fn proc_take_repick(cpu: i32) -> bool
 pub fn proc_repick_asked(cpu: i32) -> bool
     atomic_load(@proc_repick[cpu]) != 0
 
-# Make NEW slot `slot` batch work, before proc_start. A started process
-# keeps its class: refused.
-pub fn proc_set_batch(slot: i32)
+# Put NEW slot `slot` in `class`, before proc_start. A started process keeps
+# its class: refused.
+pub fn proc_set_class(slot: i32, class: SchedClass)
     if proc_state(slot) == PROC_NEW
-        procs[slot].batch = true
+        procs[slot].class = class
 
-# Slot `slot`'s process is batch work; false for a slot outside the table.
-pub fn proc_is_batch(slot: i32) -> bool
-    0 <= slot < MAX_PROCS and procs[slot].batch
+# The class of slot `slot`'s process; Interactive for a slot outside the table.
+pub fn proc_class(slot: i32) -> SchedClass
+    if slot < 0 or slot >= MAX_PROCS
+        return SchedClass.Interactive
+    procs[slot].class
 
 # Undo proc_new_child for a child that never ran (a failed load): its slot is
 # freed, and nobody can wait for it.
@@ -855,66 +928,163 @@ pub fn proc_slot_of(pid: u64) -> Option<i32>
         i = i + 1
     None
 
-# What this CPU runs next, or -1 if no process is runnable here: an
-# interactive process before batch work, unless batch work has its turn
-# (BATCH_PATIENCE_TICKS), and round robin within a class.
+# The first runnable slot of each class on one CPU, after the slot it last
+# switched to, wrapping, that one last (so it keeps running when nothing else
+# in its class can). -1 for none.
+struct Runnable
+    service: i32
+    interactive: i32
+    batch: i32
+
+impl Runnable
+    fn on(cpu: i32) -> Runnable
+        var found = Runnable { service: -1, interactive: -1, batch: -1 }
+        let start: i32 = proc_last_by_cpu[cpu]
+        for n in 0..MAX_PROCS
+            let i: i32 = (start + n) % MAX_PROCS
+            if is_slot_used(i) and proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+                found.note(i)
+        found
+
+    fn note(self: @&Runnable, i: i32)
+        match procs[i].class
+            Service =>
+                if self.service < 0
+                    self.service = i
+            Interactive =>
+                if self.interactive < 0
+                    self.interactive = i
+            Batch =>
+                if self.batch < 0
+                    self.batch = i
+
+    fn any(self: @Runnable) -> bool
+        self.service >= 0 or self.any_unmarked()
+
+    fn any_unmarked(self: @Runnable) -> bool
+        self.interactive >= 0 or self.batch >= 0
+
+    # The best class with a runnable process; Batch when there is none.
+    fn best(self: @Runnable) -> SchedClass
+        if self.service >= 0
+            return SchedClass.Service
+        if self.interactive >= 0
+            return SchedClass.Interactive
+        SchedClass.Batch
+
+    # The slot CPU `cpu` runs: the best class's, unless one that waited has
+    # its turn.
+    fn choose(self: @Runnable, cpu: i32) -> i32
+        let lent: bool = proc_waited[cpu].service_owes_turn() and self.any_unmarked()
+        if self.service >= 0 and not lent
+            return self.service
+        let owed: bool = proc_waited[cpu].batch_has_turn() and self.batch >= 0
+        if self.interactive >= 0 and not owed
+            return self.interactive
+        self.batch
+
+impl Waits
+    fn service_owes_turn(self: @Waits) -> bool
+        self.behind_service >= PATIENCE_TICKS
+
+    fn batch_has_turn(self: @Waits) -> bool
+        self.batch >= PATIENCE_TICKS
+
+# What this CPU runs next, or -1 if no process is runnable here: a process of
+# the best runnable class, unless a lesser one has its turn (PATIENCE_TICKS),
+# and in that class the one proc_next_by_cpu names, or round robin.
 #
-# Picking batch work is a handshake with a waker of an interactive process,
-# as the idle loop's is (sync/idle.ritz): "batch.announce" is a locked op,
-# so either "batch.recheck" sees the woken process or its waker sees the
-# announcement and kicks. In its turn batch work is not announced, so no
-# wake cuts the turn short.
+# The pick is a handshake with a waker of a better class, as the idle loop's
+# is (sync/idle.ritz): announce_best is a locked op when it makes more wakes
+# take the CPU, so either the look after it sees the woken process or its
+# waker sees the announcement and kicks. The best runnable class is announced
+# even when a lesser one has its turn, so a wake cuts a turn short only when
+# its class was not the one that kept the turn's owner waiting.
 pub fn proc_pick_next() -> i32
     let cpu: i32 = cpu_index()
-    let person: i32 = next_in_class(cpu, false)
-    let work: i32 = next_in_class(cpu, true)
-    if work < 0 or person >= 0
-        atomic_store(@proc_runs_batch[cpu], 0)
-        return if work >= 0 and batch_has_turn(cpu) then work else person
-    atomic_xchg(@proc_runs_batch[cpu], 1)
-    let woken: i32 = next_in_class(cpu, false)
-    if woken < 0
-        return work
-    atomic_store(@proc_runs_batch[cpu], 0)
-    woken
+    return_borrowed_cpu(cpu)
+    var ready: Runnable = Runnable.on(cpu)
+    while ready.any() and announce_best(cpu, ready.best())
+        ready = Runnable.on(cpu)
+    let turn: i32 = ready.choose(cpu)
+    let named: i32 = proc_next_by_cpu[cpu] - 1
+    if named < 0 or turn < 0
+        return turn
+    if proc_state(named) != PROC_RUNNING or proc_on(named) != cpu
+        proc_next_by_cpu[cpu] = 0
+        return turn
+    # Still named when a better class goes first: its turn comes after.
+    if procs[named].class != procs[turn].class
+        return turn
+    proc_next_by_cpu[cpu] = 0
+    named
 
-# The first runnable slot of one class on CPU `cpu`, this one, after the
-# slot it last switched to, wrapping, that one last (so it keeps running
-# when nothing else in its class can). -1 for none.
-fn next_in_class(cpu: i32, batch: bool) -> i32
-    let start: i32 = proc_last_by_cpu[cpu]
-    for n in 0..MAX_PROCS
-        let i: i32 = (start + n) % MAX_PROCS
-        if proc_state(i) == PROC_RUNNING and procs[i].batch == batch and proc_on(i) == cpu
-            return i
-    -1
+# When the running process is a service that sleeps, the process that lent it
+# this CPU is the next to run.
+fn return_borrowed_cpu(cpu: i32)
+    let me: i32 = cur()
+    if me < 0 or procs[me].lender == 0 or proc_state(me) != PROC_BLOCKED
+        return
+    proc_next_by_cpu[cpu] = procs[me].lender
+    procs[me].lender = 0
 
-fn batch_has_turn(cpu: i32) -> bool
-    proc_batch_waited[cpu] >= BATCH_PATIENCE_TICKS
+# Announce `best` as the class a wake must beat on this CPU ("pick.announce").
+# True when that lets in wakes the last announcement did not: the caller
+# looks again ("pick.recheck").
+fn announce_best(cpu: i32, best: SchedClass) -> bool
+    let announced: u32 = atomic_load(@proc_rank_to_beat[cpu])
+    if best.rank() > announced
+        atomic_xchg(@proc_rank_to_beat[cpu], best.rank())
+        return true
+    if best.rank() < announced
+        atomic_store(@proc_rank_to_beat[cpu], best.rank())
+    false
 
-# This CPU's periodic tick, before its pick: batch work's wait grows by one,
-# or starts over when it runs, when none is runnable, or when the tick ends
-# its turn.
+# This CPU's periodic tick, before its pick: whoever a better class keeps
+# waiting has waited one more, or starts over when it runs, when it is not
+# runnable, or when the tick ends its turn. A lent CPU is not handed back
+# past the tick, which ends the lender's share too.
 pub fn proc_tick()
     let cpu: i32 = cpu_index()
-    if batch_has_turn(cpu) or proc_is_batch(cur()) or next_in_class(cpu, true) < 0
-        proc_batch_waited[cpu] = 0
+    let me: i32 = cur()
+    proc_next_by_cpu[cpu] = 0
+    if me >= 0
+        procs[me].lender = 0
+    let ready: Runnable = Runnable.on(cpu)
+    let running: SchedClass = proc_class(me)
+    let waits: @&Waits = @&proc_waited[cpu]
+    if running != SchedClass.Service or waits.service_owes_turn() or not ready.any_unmarked()
+        waits.behind_service = 0
     else
-        proc_batch_waited[cpu] += 1
+        waits.behind_service += 1
+    if running == SchedClass.Batch or ready.batch < 0
+        waits.batch = 0
+    else if running == SchedClass.Interactive
+        waits.batch = if waits.batch_has_turn() then 0 else waits.batch + 1
 
-# This CPU's tick should give the CPU to another process: batch work has its
-# turn, or two or more processes of the class it runs are runnable.
+# This CPU's tick should give the CPU to another process: a class that waited
+# has its turn, or two or more processes of the best class are runnable.
 pub fn proc_contended() -> bool
     let cpu: i32 = cpu_index()
-    var people: i32 = 0
-    var work: i32 = 0
+    let ready: Runnable = Runnable.on(cpu)
+    if not ready.any()
+        return false
+    let best: SchedClass = ready.best()
+    let waits: @Waits = @proc_waited[cpu]
+    if best == SchedClass.Service and waits.service_owes_turn() and ready.any_unmarked()
+        return true
+    if best == SchedClass.Interactive and waits.batch_has_turn()
+        return true
+    runnable_in_class(cpu, best) >= 2
+
+fn runnable_in_class(cpu: i32, class: SchedClass) -> i32
+    var n: i32 = 0
     for i in 0..MAX_PROCS
+        if not is_slot_used(i) or procs[i].class != class
+            continue
         if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
-            if procs[i].batch
-                work += 1
-            else
-                people += 1
-    if people == 0 then work >= 2 else people >= 2 or batch_has_turn(cpu)
+            n += 1
+    n
 
 # Slot `slot` is now this CPU's running process (the scheduler has switched
 # to it), or -1: the CPU is on its idle context.

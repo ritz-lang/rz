@@ -14,6 +14,10 @@
 #                                  # login sessions with; a seed for each
 #     control = false              # true: a control page shared with svcd
 #                                  # (src/svc_control.ritz), one seed more
+#     cpu = "any"                  # any | service: marked a service, on a CPU
+#                                  # of its own where there is one, and run
+#                                  # ahead of what is not marked. Only the
+#                                  # image's own manifests may ask for it.
 #
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | queue | vf |
@@ -37,6 +41,7 @@ import ritzlib.cap {
     CAP_RIGHT_DERIVE, SPAWN_SEEDS_MAX,
 }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
+import ritzlib.config { ConfigLayer }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -57,6 +62,11 @@ const NAMESPACE_ROOT: StrView = "/"
 pub enum Managed
     Supervisor                  # svcd
     Kernel                      # the kernel: svcd only lists it
+
+# How the kernel schedules the service.
+pub enum CpuShare
+    Any                         # as any other process
+    Service                     # marked: Command.service
 
 # A capability kind a manifest may grant.
 pub enum CapKind
@@ -102,6 +112,7 @@ pub struct Manifest
     spawns: bool                # seeded SPAWN on its own job, to start programs
     logins: bool                # seeded the source of every account grant
     control: bool               # seeded a control page shared with svcd
+    cpu: CpuShare
 
 # Why a manifest is refused. Each carries the key, value or word at fault.
 pub enum ManifestError
@@ -111,7 +122,8 @@ pub enum ManifestError
     WrongType(String)                   # a key whose value is the wrong kind
     BadName(String)                     # empty, or holds a '/'
     BadPath(String)                     # exec not absolute, or holds ".."
-    BadValue(StrView, String)           # restart or managed: the key, the value
+    BadValue(StrView, String)           # restart, managed or cpu: the key, the value
+    NotFromImage                        # cpu = "service" outside the image's own files
     UnknownKind(String)                 # a cap kind no service holds
     NeverGrantable(String)              # a cap kind no manifest may hold
     UnknownRight(StrView, String)       # the kind, the right it does not have
@@ -133,6 +145,8 @@ impl ManifestError
             BadPath(p) =>
                 format_into(@&out, "exec `{p.as_view()}` is not an absolute path without ..")
             BadValue(k, v) => format_into(@&out, "`{v.as_view()}` is not a value of `{k}`")
+            NotFromImage =>
+                format_into(@&out, "`cpu = \"service\"` is the image's to give, not an override's")
             UnknownKind(k) => format_into(@&out, "no capability kind `{k.as_view()}`")
             NeverGrantable(k) => format_into(@&out, "kind `{k.as_view()}` is never grantable")
             UnknownRight(k, r) =>
@@ -217,8 +231,8 @@ pub fn services_dir(args: Span<StrView>) -> StrView
         return args[1]
     DEFAULT_SERVICES_DIR
 
-# The manifest `text` holds, or why it is refused.
-pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
+# The manifest `text`, read from `layer`, holds, or why it is refused.
+pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, ManifestError>
     let doc: TomlDocument = match toml_parse(text)
         Ok(d) => d
         Err(e) => return Err(ManifestError.Syntax(e))
@@ -249,6 +263,7 @@ pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
         spawns: spawns,
         logins: logins,
         control: control,
+        cpu: cpu_of(@doc, layer)?,
     })
 
 # The seeds a flag that is set takes beside the [[cap]] tables.
@@ -258,7 +273,7 @@ fn seeds_beside(set: bool) -> i64
 fn is_manifest_key(key: StrView) -> bool
     key.eq("name") or key.eq("exec") or key.eq("args") or key.eq("restart") or
         key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("logins") or
-        key.eq("control")
+        key.eq("control") or key.eq("cpu")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -315,6 +330,20 @@ fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
     if word.eq("kernel")
         return Ok(Managed.Kernel)
     Err(ManifestError.BadValue("managed", string_from(word)))
+
+# The mark takes a CPU from every other process, so a file someone could
+# write on a running machine never gives it.
+fn cpu_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<CpuShare, ManifestError>
+    let word: StrView = match doc.get("cpu")
+        Some(v) => text_of(v, "cpu")?
+        None => return Ok(CpuShare.Any)
+    if word.eq("any")
+        return Ok(CpuShare.Any)
+    if not word.eq("service")
+        return Err(ManifestError.BadValue("cpu", string_from(word)))
+    match layer
+        Image => Ok(CpuShare.Service)
+        Temporary | Persistent | Unlayered => Err(ManifestError.NotFromImage)
 
 # The [[cap]] tables. They share the spawn's seeds with the `beside` seeds
 # svcd adds: the job a spawning service holds, the sources a service that

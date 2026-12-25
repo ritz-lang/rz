@@ -30,7 +30,7 @@ import fs.links { Follow }
 import ritzlib.strview { strview_from_ptr }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
-    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH,
+    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH, SPAWN_SERVICE,
     spawn_stdio_inherit,
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
@@ -62,12 +62,14 @@ import proc.table {
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_exit_current, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current,
-    proc_set_home, proc_set_batch, proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
+    proc_set_home, proc_set_class, SchedClass, proc_services_homed,
+    proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
     PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job,
     proc_set_job
 }
 import syscall.runtime.job {
-    jobs_boot, job_for_spawn, job_takes_process, job_process_exited, job_kills_process,
+    jobs_boot, job_for_spawn, job_may_mark_service,
+    job_takes_process, job_process_exited, job_kills_process,
 }
 import proc.place { CpuLoad, Placement, place_home, place_is_reserved }
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
@@ -331,9 +333,9 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
 # process's spawn (any `kind` but Kernel) also needs a NAMESPACE capability
 # with READ whose root holds the program: Errno.Perm without. Its job, SPAWN
 # on which the caller checked (job_for_spawn), is `job`; None is the running
-# process's, for a kernel spawn. It is homed on CPU `home`; a Batch
-# `placement` makes it batch work (proc/table.ritz), and any other leaves it
-# in its parent's class.
+# process's, for a kernel spawn. It is homed on CPU `home`; a Batch or
+# Service `placement` puts it in that class (proc/table.ritz), and
+# Interactive leaves it the one its parent's gives it.
 #
 # ISOLATION: each child gets its own page table (CR3); it cannot read or
 # write the parent's user memory.
@@ -425,7 +427,8 @@ fn spawn_process(
     # BSP's, until process_start_on.
     match placement
         Interactive => pass
-        Batch => proc_set_batch(slot)
+        Batch => proc_set_class(slot, SchedClass.Batch)
+        Service => proc_set_class(slot, SchedClass.Service)
     if start
         proc_set_home(slot, home)
         proc_start(slot)
@@ -433,8 +436,8 @@ fn spawn_process(
 
 # The home of a `kind` child the running process spawns (SMP_USER.md §5):
 # the started CPU with the fewest runnable processes homed there
-# (proc/place.ritz place_home), or an AP's for batch work and on a
-# `place-ap` boot. A caller that sleeps until the child exits
+# (proc/place.ritz place_home), an AP's for batch work and on a `place-ap`
+# boot, or a marked service's own. A caller that sleeps until the child exits
 # (`caller_waits`) leaves its CPU to it, so it is not counted. The counts
 # are a snapshot: other CPUs block and wake their processes meanwhile, and
 # a stale count only places one process less evenly.
@@ -451,11 +454,13 @@ fn spawn_home(caller_waits: bool, kind: Placement) -> i32
             runnable = proc_runnable_homed(i, skip)
         cpus[i] = CpuLoad {
             started: started, runnable: runnable,
-            reserved: place_is_reserved(i), isolated: cpu_map_isolated(i)
+            reserved: place_is_reserved(i), isolated: cpu_map_isolated(i),
+            services: proc_services_homed(i)
         }
     let all: Span<CpuLoad> = @cpus
     let loads: Span<CpuLoad> = all.slice(0, n as i64)
-    if cmdline_has_kernel_word(boot_cmdline(), PLACE_AP_WORD)
+    let place_ap: bool = cmdline_has_kernel_word(boot_cmdline(), PLACE_AP_WORD)
+    if place_ap and kind != Placement.Service
         return place_home(loads, Placement.Batch)
     place_home(loads, kind)
 
@@ -957,24 +962,31 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
 # The capabilities a spawn_io record's `flags` give the child: Exact for
 # SPAWN_EXACT_CAPS, else Inherit. None for a flag the kernel does not know.
 fn spawn_io_caps(flags: u32) -> Option<ChildCaps>
-    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH)) != 0
+    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH | SPAWN_SERVICE)) != 0
         return None
     if (flags & SPAWN_EXACT_CAPS) != 0
         return Some(ChildCaps.Exact)
     Some(ChildCaps.Inherit)
 
-# Where a spawn_io record's `flags` home the child: off the BSP for
-# SPAWN_BATCH.
-fn spawn_io_placement(flags: u32) -> Placement
-    if (flags & SPAWN_BATCH) != 0
-        return Placement.Batch
-    Placement.Interactive
+# How a spawn_io record's `flags` place and class a child of job `job`: batch
+# work for SPAWN_BATCH, a marked service for SPAWN_SERVICE. Err(Inval) for
+# both, Err(Perm) for the mark without SERVICE on the job.
+fn spawn_io_placement(flags: u32, job: u64) -> Result<Placement, Errno>
+    let batch: bool = (flags & SPAWN_BATCH) != 0
+    let service: bool = (flags & SPAWN_SERVICE) != 0
+    if batch and service
+        return Err(Errno.Inval)
+    if service and not job_may_mark_service(job)
+        return Err(Errno.Perm)
+    if service
+        return Ok(Placement.Service)
+    Ok(if batch then Placement.Batch else Placement.Interactive)
 
 # spawn_io(path, argv, argc, *SpawnIo): spawn_bg, with the child's fds 0-2
 # from the caller's fds the record's stdio names ({ 0, 1, 2 }: the caller's
 # own), the capabilities it seeds into the child's table (and with
-# SPAWN_EXACT_CAPS only those), its home (with SPAWN_BATCH an AP's; any
-# other flag is Errno.Inval), and the job
+# SPAWN_EXACT_CAPS only those), its home and class (SPAWN_BATCH and
+# SPAWN_SERVICE, spawn_io_placement; an unknown flag is Errno.Inval), and the job
 # it starts in (job_for_spawn: Errno.Perm without SPAWN on it). A pipe end or
 # a console fd; anything else (a file, an unopened fd) is Errno.BadF with
 # nothing started.
@@ -990,15 +1002,19 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let job: u64 = match job_for_spawn(rec.job)
         Ok(j) => j
         Err(e) => return e as i64
+    let placement: Placement = match spawn_io_placement(rec.flags, job)
+        Ok(p) => p
+        Err(e) => return e as i64
     return spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, spawn_io_placement(rec.flags), job, true,
+        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, placement, job, true,
         rec.envp as **u8, rec.envc)
 
 # spawn_traced(path, argv, argc, *SpawnIo): spawn_io, with the child held
 # while the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in
 # its page table, then started on the BSP. It stops before its first
 # instruction, and the debugger on COM2 takes it from there. Its pid;
-# Errno.Again while another program is traced.
+# Errno.Again while another program is traced, Errno.Inval for SPAWN_SERVICE,
+# whose process is never the BSP's.
 pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if rdb_tracing()
         return Errno.Again as i64
@@ -1007,6 +1023,8 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(r10 as *u8, sizeof(SpawnIo) as u64) != 0
         return Errno.Fault as i64
     let rec: SpawnIo = *(r10 as *SpawnIo)
+    if (rec.flags & SPAWN_SERVICE) != 0
+        return Errno.Inval as i64
     let kind: ChildCaps = match spawn_io_caps(rec.flags)
         Some(k) => k
         None => return Errno.Inval as i64

@@ -137,7 +137,8 @@ struct SpawnIo
     caps: SpawnCaps            # { count: u32, handles: [32]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
-    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP
+    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP;
+                               # SPAWN_SERVICE (4): a marked service
     envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
@@ -157,7 +158,13 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   (rz's compile, assemble and link steps) and is homed as on a `place-ap`
   boot: on an AP whenever one can take it (docs/SMP_USER.md §5). It and its
   children run when no interactive process on their CPU can, and in a
-  bounded turn when one never sleeps (§4). Any other flag bit is EINVAL.
+  bounded turn when one never sleeps (§4). With SPAWN_SERVICE the child is
+  a marked service: homed on an AP no other marked service holds while there
+  are enough, run before every unmarked process there, and given the CPU
+  when it wakes. It needs SERVICE (524288) on the child's job, else EPERM; a
+  job made by a process without SERVICE on its parent gives none. Its
+  children are not marked. SPAWN_SERVICE with SPAWN_BATCH, and any other
+  flag bit, is EINVAL.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
   the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
   job, on which the caller needs a handle with SPAWN too; no handle packs

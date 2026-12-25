@@ -5,7 +5,8 @@
 # word, and ping's wait for it ends the round trip. The two words are on
 # separate cache lines. The page also says how both sides wait (`Wait`):
 # ping stores it before a request, and pong reads it with each request it
-# finds, so a change takes one round trip to reach both. A word that is no
+# finds, so a change takes one round trip to reach both. In a call the two
+# differ: pong parks and ping polls a while first. A word that is no
 # way to wait sends pong away: it answers that request and leaves.
 #
 # Each side stores its home CPU, plus one, in the page once it has mapped
@@ -17,7 +18,7 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sched { sched_yield }
-import ritzlib.shm { Shm, shm_notify, shm_wait }
+import ritzlib.shm { Arrival, Shm, poll_before_park, poll_window_us, shm_notify, shm_wait }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
@@ -41,6 +42,8 @@ const COURT_BYTES: i64 = 264
 const PARK_WORD: u64 = 3
 # The wait word ping sends pong away with.
 const LEAVE_WORD: u64 = 4
+# The wait word for Wait.Call.
+const CALL_WORD: u64 = 5
 
 # The longest one ShmWait sleeps before it looks at the word again.
 const PARK_MS: u64 = 1000
@@ -81,6 +84,7 @@ pub enum Gap: u8
 pub enum Wait
     Poll(Gap)                   # reads the word in a loop
     Park                        # sleeps in ShmWait until the other's ShmNotify
+    Call                        # pong as Park; ping polls for poll_window_us, then as Park
 
 impl Wait
     # The probe's name for round trips that wait this way.
@@ -92,16 +96,20 @@ impl Wait
                     Nothing => "shm-pingpong-poll-nopause"
                     Yield => "shm-pingpong-yield"
             Park => "shm-pingpong-park"
+            Call => "shm-call"
 
     fn word(self: Wait) -> u64
         match self
             Poll(gap) => (gap as u8) as u64
             Park => PARK_WORD
+            Call => CALL_WORD
 
     # The way to wait a wait word names; None for any other word.
     fn of_word(word: u64) -> Option<Wait>
         if word == PARK_WORD
             return Some(Wait.Park)
+        if word == CALL_WORD
+            return Some(Wait.Call)
         if word > PARK_WORD
             return None
         match Gap.from(word as u8)
@@ -257,7 +265,22 @@ impl Court
     fn await_change(self: @Court, at: i64, seen: u64, how: Wait) -> Result<u64, CourtError>
         match how
             Poll(gap) => self.await_polling(at, seen, gap)
-            Park => self.await_parked(at, seen)
+            Park | Call => self.await_parked(at, seen)
+
+    # Pong's answer to the request after `seen`, waited for as ping does.
+    fn await_answer(self: @Court, seen: u64, how: Wait) -> Result<u64, CourtError>
+        match how
+            Poll(_) => pass
+            Park => pass
+            Call =>
+                let _ = poll_before_park(@Answer { court: self, seen: seen }, self.window_us())
+        self.await_change(RESPONSE_AT, seen, how)
+
+    # How long ping polls in a call: not at all until both sides are seated.
+    fn window_us(self: @Court) -> i64
+        match self.home_of(Side.Ping)
+            Some(mine) => poll_window_us(mine, self.home_of(Side.Pong).unwrap_or(mine))
+            None => 0
 
     # One round trip: store the next request and wait, as `how` says, for
     # pong to store it back.
@@ -266,10 +289,10 @@ impl Court
         self.sent = seen + 1
         self.store(REQUEST_AT, self.sent)
         match how
-            Park =>
+            Park | Call =>
                 self.notify()?
             Poll(_) => pass
-        self.await_change(RESPONSE_AT, seen, how)?
+        self.await_answer(seen, how)?
         Ok(())
 
     # Store `word` as the wait word and make the request that carries it to
@@ -281,7 +304,7 @@ impl Court
         self.sent = seen + 1
         self.store(REQUEST_AT, self.sent)
         self.notify()?
-        self.await_change(RESPONSE_AT, seen, how)?
+        self.await_answer(seen, how)?
         Ok(())
 
     # The round trips of `plan`: the nanoseconds each timed one took.
@@ -296,8 +319,7 @@ impl Court
         for _ in 0..plan.warm
             self.round_trip(how)?
         for i in 0..plan.rounds
-            if plan.think_ns > 0
-                spin_for(clock, plan.think_ns)
+            clock.spin(plan.think_ns)
             let began: u64 = read_tsc()
             self.round_trip(how)?
             took.set(i, clock.since(began))
@@ -323,12 +345,15 @@ impl Court
                     self.notify()?
                     return Ok(())
             match how
-                Park =>
+                Park | Call =>
                     self.notify()?
                 Poll(_) => pass
 
-# Spin for `ns`, staying on the CPU.
-fn spin_for(clock: @TscClock, ns: i64)
-    let began: u64 = read_tsc()
-    while clock.since(began) < ns
-        cpu_relax()
+# The answer ping polls for: pong's word is no longer `seen`.
+struct Answer
+    court: @Court
+    seen: u64
+
+impl Arrival for Answer
+    fn has_arrived(self: @Answer) -> bool
+        self.court.load(RESPONSE_AT) != self.seen
