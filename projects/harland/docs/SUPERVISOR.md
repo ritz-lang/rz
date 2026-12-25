@@ -11,7 +11,9 @@ records what main does today. Sections 2-12 give the design. Section 13
 lists the decisions, each decided on its card. Section 14 maps the work
 onto the S1-S4 cards. Sections 15-25 are the orchestration model (milestone
 O, #7105): service states, dependencies, start on demand, schedules, logs,
-the admin protocol, user services and root-critical ones.
+the admin protocol, user services and root-critical ones. Section 26 adds
+services made at runtime from a template, and limits on a service's job
+(milestone H, #7175, for the room host, `indium/docs/ROOM_HOST.md`).
 
 Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 `prism/docs/ELEVATION.md` (the trusted prompt, `sudo`, P1-P5),
@@ -822,6 +824,13 @@ home-key leases at once (`HOME_LEASES_MAX`), of which each logged-in account
 takes one more for its services job, and 64 distinct narrowed paths
 (`NS_ROOTS_MAX`).
 
+Instances (§26) are what fill these: a room host runs six to eight rooms of
+about ten processes and six pipes each before `PIPE_MAX` and `MAX_PROCS`
+bind (ROOM_HOST.md §5.3). H2 (#7178) raises `MAX_PROCS` to 512, `MAX_JOBS`
+and `PIPE_MAX` and `NS_ROOTS_MAX` to 256, and gives a job its own limits
+(§26.4), so one service can't take the tables from the rest. An instance
+serves no name and costs none of the 64.
+
 ## 16. Dependencies
 
 ### 16.1 The three kinds
@@ -1216,6 +1225,7 @@ the same service waits its turn. At most four clients follow logs at once.
 | `enable`, `disable` | `now`, `until_reboot` | `enable` | | recorded, and done if `now` |
 | `install` | `manifest` (its text), `binary` | none to propose, `install` to approve (§21.5) | the capabilities it asks for | installed |
 | `remove` | | `install` | | stopped, disabled and deleted |
+| `instance` | `template`, `op` (`create` or `remove`), `instance`, `params` | `instances` on the template (§26.3) | | created and recorded, or stopped, disabled and deleted |
 
 Any of these except `rehearse`, `swap`, `handover`, `rollback`, `install`
 and `remove` takes `user = true`, `svc --user` (§22.3).
@@ -1240,6 +1250,7 @@ keeps. A refusal names the right that is missing.
 | 1 | `view` | 5 | `sessions` |
 | 2 | `control` | 6 | `user` |
 | 3 | `enable` | 7 | `mint` |
+| | | 8 | `instances` (§26.3) |
 
 A manifest may name any of them for `service = "svcd.admin"`. The kernel
 takes the first capability a process holds for a name, so a service with two
@@ -1255,6 +1266,7 @@ lists the one it connects with first.
 | sshd | the same two |
 | prism-session | `mint` |
 | `updated` (§11) | `swap` |
+| `roomd` (ROOM_HOST.md §2.2) | `instances` on the template `room` |
 
 A session's `user` right reaches its own services and nothing of the
 system's, not even `view`. authd seeds it with INHERIT, so what the session
@@ -1520,6 +1532,13 @@ refusal. "Not user" means a user manifest may not have it (§22.1).
 | `[timer] after_boot` | duration | none | 19.2 |
 | `[timer] missed` | `"run"`, `"skip"` | `"run"` | 19.3 |
 | `[[cap]] kind = "hypervisor"`, `"gpu"`, `"audio"` | user only; `rights = ["use"]` | none | 22.3 |
+| `memory_mib` | integer, 16 to the RAM | none, no limit | 26.4 |
+| `cpu_weight` | integer, 1 to 1000 | 100 | 26.4 |
+| `procs_max` | integer, 1 to `MAX_PROCS` | none, no limit | 26.4 |
+| `[env]` | a table of strings; not `PATH` in a user manifest | `{}`; a user service gets a login's (§22.1) | 26.2 |
+| `[instance] root` | absolute path; a template only | none | 26.2 |
+| `[instance] params`, `path_params` | lists of names; a template only | `[]` | 26.2 |
+| `[[cap]] kind = "net"` | `rights = ["attach"]`; not user | none | 26.5 |
 
 A `health_ms` of 0 on a service is refused: it would never be ready in time.
 A duration is a whole number and one of `s`, `m`, `h`, `d`. A `.state` file
@@ -1562,9 +1581,133 @@ Still open, each written above as recommended:
 | O7 #7113 | one svcd, boot modes, the shipped manifests, shutdown | 15.4, 16.3, 17.3, 17.4 |
 | O8 #7114 | user services, elevation and installing | 21.4, 21.5, 22 |
 | #7116 | the storage service; it adds `root_critical` | 23 |
+| H1 #7177 | templates and instances, the `instance` verb and its right, the `net` kind | 26.1-26.3, 26.5 |
+| H2 #7178 | a job's memory, CPU and process limits, and the raised tables | 15.4, 26.4 |
+
+Open for milestone H, each in §26 as recommended: H-D1 (#7227) instances of
+a signed template, and H-D2 (#7228) the faulting process ends at a memory
+limit, not its job. H-D4 (#7230) is the `net` kind's.
 
 Two things several of these lean on are not built. `JobOpen` (§3.2): until it
 is, a restarted svcd can't adopt, so init ends `system` and every service
 starts afresh, and svcd must end the user services jobs it left too. State
 datasets (§9.1): until they are, `/var/lib/svcd` and `/var/log/svc` are
 directories of the pool, under the key the pool has.
+
+## 26. Services made at runtime, and limits
+
+Sections 15-25 run the services the image and the users' homes name. A room
+host (`indium/docs/ROOM_HOST.md`) needs one service per agent room, made and
+removed while the machine runs, by a daemon nobody is at the prompt for.
+None of this is built; H1 (#7177) and H2 (#7178) build it.
+
+### 26.1 A template and its instances
+
+**Recommended (H-D1, #7227).** A manifest whose `name` ends in `@` is a
+**template**: `/etc/services/room@.toml`. It never runs. An **instance**,
+`room@<name>`, is a service made from it at runtime by the `instance` verb
+(§26.3), and is then a service in every way sections 15-20 describe: its
+states, `svc status room@<name>`, its log, its crash budget, enabled or not.
+
+- **Its manifest is the template's**, with the instance's parameters put
+  in (§26.2). svcd reads the template again at each start of an instance,
+  as for any manifest (§17.2).
+- **It is recorded** in `/var/lib/svcd/instances/<template>@<name>.toml`:
+  the parameters, and who made it. Its `.state` file is beside it. At boot
+  an enabled instance starts with the boot set; a record whose template is
+  gone is logged and not started.
+- **Its job** is `system/<template>@<name>`.
+- **Only the image's templates.** An installed manifest (§21.5) or a user
+  manifest (§22) may not be a template in v1.
+- **The name.** `<name>` is 1 to 64 bytes of `[a-z0-9._-]`, not starting
+  with `.`. A second instance of a name is `Exist`.
+
+Why a template, against a whole manifest sent at runtime or a user service:
+ROOM_HOST.md §3. In short, the capability list is the template's, approved
+when the image was signed, so making an instance needs no trusted prompt
+(O-D4, #7123, is not on this path), and it needs no login.
+
+### 26.2 What an instance may vary
+
+```toml
+[instance]
+root = "/var/lib/roomd/rooms"     # ${dir} = root/<name>
+params = ["adele_url", "model"]   # in args and [env] only
+path_params = ["project"]         # also in a [[cap]] path
+```
+
+| Placeholder | Is | May appear in |
+|---|---|---|
+| `${instance}` | the instance's name | `args`, `[env]`, a `[[cap]]` path |
+| `${dir}` | `root/<name>`; it must exist, and the creator makes it | `args`, `[env]`, a `[[cap]]` path |
+| a `params` name | any UTF-8 string up to 256 bytes, no NUL or newline | `args`, `[env]` |
+| a `path_params` name | one path component, `[a-z0-9-]{1,32}` | `args`, `[env]`, a `[[cap]]` path |
+
+A placeholder anywhere else, a parameter the template does not declare, or
+one it declares and the request leaves out, is a refusal. A parameter
+never changes a `kind`, a right, a key or a path outside the template's
+literal text around it, so an instance holds what the template says, at a
+path the template fixed. The check is a pure function with a test for each
+row, and `/ritz-sec` runs on it.
+
+The request may also set the instance's `memory_mib`, `cpu_weight` and
+`procs_max`, each at most the template's.
+
+`[env]` sets the service's environment, in any manifest. A key named twice,
+or a value with a NUL, is a parse error.
+
+### 26.3 The verb and its right
+
+```toml
+action = "instance"
+template = "room"
+op = "create"                    # or "remove"
+instance = "ritz-task-7176"
+memory_mib = 2048
+
+[params]
+adele_url = "wss://adele.lab.amazingland.live"
+model = "opus"
+project = "ritz"
+```
+
+`create` checks the parameters (§26.2), writes the record and answers with
+the instance's name, `inactive` and disabled; `svc enable --now
+room@<name>` is the next request. `remove` stops it, disables it, ends its
+job and deletes the record. svcd never deletes `${dir}`: its creator does.
+
+**The `instances` right** (bit 8, §21.3), with the grant word's high half
+naming the template's service number, lets its holder `instance create`
+and `remove` on that template, and `view`, `control` and `enable` its
+instances, and nothing else. It is granted by a manifest's `connect`
+capability on `svcd.admin` with `template = "<name>"`; the image's
+`roomd.toml` is the one that does.
+
+### 26.4 Limits on a job
+
+**H2 (#7178).** Three manifest keys, on any service, kept by the kernel on
+the service's job and charged to every job above it:
+
+| Key | Charged | At the limit |
+|---|---|---|
+| `memory_mib` | pages the job's processes hold, at allocation; freed at unmap and exit | the process whose page would pass it is ended, exit 137, `[oom] job <id> at its limit` |
+| `cpu_weight` | none: a share | each CPU picks among the jobs with a runnable process in proportion to weight, round robin within a job |
+| `procs_max` | the job's live processes | `Spawn` returns `Again` |
+
+**Recommended (H-D2, #7228): the faulting process ends, not its job.** An
+agent's build that runs out of memory recovers by building with fewer
+jobs; ending the room would lose its session. When the process ended is the
+service's first, svcd counts a crash with reason `memory` (§5.3). Either
+way the job's limit keeps it from any other job's memory.
+
+`/sys/job/<id>/` gives `mem_bytes`, `mem_max`, `cpu_ns`, `procs` and
+`oom_kills`, and `svc status` prints them and the last limit hit.
+
+### 26.5 The `net` kind
+
+`NetAttach` checks no capability today: every process may reach every
+host. H1 makes it require a NETWORK capability with `attach`, which init
+seeds into svcd and the console session, and authd into every session, so
+nothing that works today stops. A manifest grants it with `kind = "net"`.
+A room holds it and reaches any host in v1 (H-D4, #7230); narrowing it to
+names is a later card.
