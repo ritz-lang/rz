@@ -50,10 +50,12 @@ shell_session.py does (its Console types a byte at a time). The session:
      library of the image's /src/rz it does not declare, and runs it. Then
      it copies /src/rz into the home and builds a program there (WORKSPACE_PROGRAM),
      through the object store the package's build filled.
- 11. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+ 11. BOOT 1: `cp -r` of two big directories of /src/rz into the home, and one
+     `rm -rf` removes them.
+ 12. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
- 12. With --homeless, the account NAME (password NAME), whose home its session
+ 13. With --homeless, the account NAME (password NAME), whose home its session
      cannot enter, logs in all the same: the session says why and that it
      starts in /, `pwd` prints `/`, and `exit` brings `login: ` back.
 
@@ -122,6 +124,9 @@ PACKAGE_PRINTS = "300286872"
 # dependency on /share/ritzlib, so its import search path is not the one
 # `rz new` gives PACKAGE, though both link ritzlib.
 WORKSPACE_PROGRAM = "rzsh"
+# Directories of /src/rz with hundreds of files each, more than one getdents64
+# call lists. The second is copied into the copy of the first.
+BIG_TREES = ("projects/ritz/ritz0/tests", "projects/z8/test/js")
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Processes of the machine, which the login did not start.
@@ -308,6 +313,16 @@ class Session:
         self.run_line(program, lambda p: p == [PACKAGE_PRINTS],
                       f"the program runs and prints {PACKAGE_PRINTS}")
 
+    def remove_big_tree(self) -> None:
+        """`rm -rf` removes files as it lists them; the first try empties
+        BIG_TREES' copy."""
+        for tree in BIG_TREES:
+            self.run_line(f"cp -r /src/rz/{tree} many", lambda p: p == [],
+                          "copies a big directory into the home")
+        self.run_line("rm -rf many", lambda p: p == [], "removes it at the first try")
+        self.run_line("echo $?", lambda p: p == ["0"], "rm exits 0")
+        self.run_line("ls many", lambda p: p == ["ls: cannot access 'many'"], "it is gone")
+
     def check_homeless(self, name: str) -> None:
         """An account whose home can't be entered still gets a prompt, in /."""
         if not self.check(self.answer(name, name) is not None,
@@ -453,6 +468,7 @@ class Session:
         if self.boot == 1:
             self.build_package()
             self.build_in_a_workspace_copy()
+            self.remove_big_tree()
         self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
                       "reads the file the home's first login wrote")
 

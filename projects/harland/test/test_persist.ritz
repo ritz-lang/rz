@@ -33,7 +33,7 @@ import goliath.inode { InodeKind }
 import goliath.namespace { NsStat }
 import goliath.ns_text { reads }
 import goliath.txg { HELD_STATES }
-import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle }
+import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle, EntriesPage }
 import fs.scrub_pace { SCRUB_STEP_BLOCKS }
 import fs.g2 { KernelVolume, KernelDisk, g2_format, g2_open, g2_open_read_only }
 import klog { klog_serial, ring_clear, ring_copy }
@@ -47,10 +47,12 @@ import fs.persist {
 }
 import fs.file_gens { FileGens, FileStamp }
 import fs.path_stats { PathStats, PathAnswer }
+import fs.pool_list { PoolDir, PoolFill, pool_dirent_fill }
 import fs.route {
     Tree, Mounts, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
     route_is_null, HOME_DIR, TMP_DIR, TMP_MODE, DEV_DIR, NULL_DEVICE
 }
+import test.support.dirents { Rec, rec_at }
 
 # ============================================================================
 # A RAM disk, and a gate whose park plays the holder
@@ -1704,6 +1706,111 @@ fn test_entries_page_lists_a_directory_a_page_at_a_time() -> i32
     assert seen == 5, "every name once"
     assert pages >= 3, "two at a time"
     assert errno_is(p.open_dir("/d/fa"), Errno.NotDir)
+    0
+
+# A directory of the pool as getdents64 lists it.
+struct Listed
+    p: *Persist
+    d: DirHandle
+
+impl PoolDir for Listed
+    fn page(self: @&Listed, from: u64, max: i64) -> Result<EntriesPage, Errno>
+        let p: @&Persist = @&*self.p
+        p.entries_page(@self.d, from, max)
+
+# More entries than getdents64 asks the pool for at a time.
+const MANY: i64 = 300
+
+# Fewer bytes than MANY records take.
+const LIST_BYTES: i64 = 1024
+
+fn entry_path(prefix: StrView, k: i64) -> String
+    var path: String = string_from("/d/")
+    path.push_str(prefix)
+    path.push_i64(k)
+    path
+
+# /d with the files n0 to n299, opened to list.
+[[test_helper]]
+fn many_in(p: @&Persist) -> Listed
+    assert p.mkdir("/d", 493).is_ok(), "the directory is made"
+    for k in 0..MANY
+        assert plain(p, entry_path("n", k).as_view(), "x").is_ok(), "an entry is made"
+    match p.open_dir("/d")
+        Ok(d) => Listed { p: p as *Persist, d: d }
+        Err(_) =>
+            assert false, "the directory opens"
+            unreachable("the assert stops the test")
+
+# One getdents64 call.
+[[test_helper]]
+fn listed_from(dir: @&Listed, position: u64, out: Span<u8>) -> PoolFill
+    match pool_dirent_fill(dir, position, out)
+        Ok(fill) => fill
+        Err(_) =>
+            assert false, "the directory lists"
+            PoolFill { bytes: 0, next: 0 }
+
+# `rm -rf` lists a buffer of entries and removes them before it asks for
+# more.
+[[test]]
+fn test_a_directory_emptied_as_it_is_listed_lists_every_entry_once() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var dir: Listed = many_in(@&p)
+    var buf: [LIST_BYTES]u8
+    let out: Span<u8> = @buf
+    var listed: i64 = 0
+    var position: u64 = 0
+    loop
+        let fill: PoolFill = listed_from(@&dir, position, out)
+        if fill.bytes == 0
+            break
+        var at: i64 = 0
+        while at < fill.bytes
+            let rec: Rec = rec_at(out, at)
+            var path: String = string_from("/d/")
+            path.push_str(rec.name)
+            assert p.remove(path.as_view(), RemoveKind.File).is_ok(), "an entry is listed once"
+            listed += 1
+            at += rec.reclen
+        position = fill.next
+    assert listed == MANY, "every entry is listed"
+    assert p.remove("/d", RemoveKind.Dir).is_ok(), "the directory is empty"
+    0
+
+# Files made between two calls land anywhere in the listing's order.
+[[test]]
+fn test_a_directory_filled_as_it_is_listed_lists_its_old_entries_once() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var dir: Listed = many_in(@&p)
+    var times: Vec<i64> = vec_zeroed<i64>(MANY)
+    var buf: [LIST_BYTES]u8
+    let out: Span<u8> = @buf
+    var made: i64 = 0
+    var position: u64 = 0
+    loop
+        let fill: PoolFill = listed_from(@&dir, position, out)
+        if fill.bytes == 0
+            break
+        var at: i64 = 0
+        while at < fill.bytes
+            let rec: Rec = rec_at(out, at)
+            if rec.name.starts_with("n")
+                match rec.name.skip(1).parse_i64()
+                    Some(k) => times.set(k, times.get(k) + 1)
+                    None =>
+                        assert false, "a name the test made"
+            at += rec.reclen
+        for _ in 0..8
+            assert plain(@&p, entry_path("late", made).as_view(), "x").is_ok()
+            made += 1
+        position = fill.next
+    for k in 0..MANY
+        assert times.get(k) == 1, "an old entry is listed once"
     0
 
 # The pool's size and free bytes: a big file takes space.

@@ -645,7 +645,6 @@ import ritzlib.span { Span }
 import ritzlib.result
 import syscall.errno { Errno }
 import goliath.namespace { NsStat }
-import fs.dirent { DirentFill }
 import fs.kfs { SyncMark }
 import fs.parked { ParkedPool }
 
@@ -656,7 +655,7 @@ pub struct PoolOpen
     wrote: bool
 
 pub struct PoolList
-    listed: i64
+    ino: u64
 
 pub struct PoolWrite
     at: u64
@@ -698,10 +697,6 @@ impl PoolOpen
     pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
         Err(Errno.Io)
 
-impl PoolList
-    pub fn fill(self: @&PoolList, out: Span<u8>) -> Result<DirentFill, Errno>
-        Err(Errno.Io)
-
 pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>
     Err(Errno.NoDev)
 
@@ -717,6 +712,20 @@ VOLUME_STUB = """\
 pub struct FileHandle
     dataset: u64
     ino: u64
+"""
+
+POOL_LIST_STUB = """\
+import ritzlib.span { Span }
+import ritzlib.result
+import syscall.errno { Errno }
+import fs.pool_fd { PoolList }
+
+pub struct PoolFill
+    bytes: i64
+    next: u64
+
+pub fn pool_dirent_fill(dir: @&PoolList, position: u64, out: Span<u8>) -> Result<PoolFill, Errno>
+    Err(Errno.Io)
 """
 
 STUBS = {
@@ -735,6 +744,7 @@ STUBS = {
     "fs/passage_tree.ritz": PASSAGE_TREE_STUB,
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
+    "fs/pool_list.ritz": POOL_LIST_STUB,
 }
 REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
@@ -779,7 +789,8 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz",
               "goliath/volume.ritz",
-              "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
+              "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "fs/pool_list.ritz",
+              "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends.

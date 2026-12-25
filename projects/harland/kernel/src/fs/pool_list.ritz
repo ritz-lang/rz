@@ -1,0 +1,76 @@
+# pool_list: getdents64 on a directory a pool serves
+#
+# The pool lists a directory in the order of its names' hashes, and the fd's
+# position is a place in that order, not a count of entries: an entry made or
+# removed between two calls moves no other, so the rest are listed once each.
+#
+# A position is a hash without its low POSITION_SHIFT bits, which keeps every
+# position, the end's too, one lseek can take. The names that share one are
+# listed in one call or left for the next: there is no position between them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import fs.dirent { DT_DIR, DT_LNK, DT_REG, dirent_put }
+import goliath.inode { InodeKind }
+import goliath.volume { EntriesPage, VolumeEntry }
+import syscall.errno { Errno }
+
+# A directory's entries in the order of their names' hashes.
+pub trait PoolDir
+    # The entries whose hash is `from` or above: at least `max` unless the
+    # directory ends first, every entry of a hash together, and the hash the
+    # rest start at.
+    fn page(self: @&Self, from: u64, max: i64) -> Result<EntriesPage, Errno>
+
+# What one call wrote: `bytes` of records, and the position of the first
+# entry it left.
+pub struct PoolFill
+    bytes: i64
+    next: u64
+
+const POSITION_SHIFT: u64 = 2
+
+# The position after the last hash's.
+pub const POSITION_END: u64 = 1 << (64 - POSITION_SHIFT)
+
+# Entries asked of the pool at a time.
+const LIST_PAGE: i64 = 64
+
+fn pool_dirent_type(kind: InodeKind) -> u8
+    match kind
+        Directory => DT_DIR
+        File => DT_REG
+        Symlink => DT_LNK
+
+# Fill `out` with the records of `dir`'s entries from `position` on (0 is the
+# start), as many as fit. A record's d_off is the position after its entry.
+# No bytes at the end; Inval when `out` can't hold what is at `position`.
+pub fn pool_dirent_fill<D: PoolDir>(
+    dir: @&D,
+    position: u64,
+    out: Span<u8>,
+) -> Result<PoolFill, Errno>
+    if position >= POSITION_END
+        return Ok(PoolFill { bytes: 0, next: position })
+    var bytes: i64 = 0
+    # What a call that stops here keeps: the records before position `next`.
+    var kept: PoolFill = PoolFill { bytes: 0, next: position }
+    var from: u64 = position << POSITION_SHIFT
+    loop
+        let page: EntriesPage = dir.page(from, LIST_PAGE)?
+        for i in 0..page.entries.len()
+            let e: @VolumeEntry = @page.entries[i]
+            let place: u64 = e.hash >> POSITION_SHIFT
+            if place != kept.next
+                kept = PoolFill { bytes: bytes, next: place }
+            let name: StrView = strview_from_bytes(span_from_vec<u8>(@e.name))
+            let kind: u8 = pool_dirent_type(e.stat.kind)
+            match dirent_put(out, bytes, e.stat.ino, place as i64 + 1, kind, name)
+                Some(n) =>
+                    bytes += n
+                None => return if kept.bytes == 0 then Err(Errno.Inval) else Ok(kept)
+        match page.next
+            Some(hash) => from = hash
+            None => return Ok(PoolFill { bytes: bytes, next: POSITION_END })

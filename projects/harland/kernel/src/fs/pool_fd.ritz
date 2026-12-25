@@ -26,14 +26,12 @@ import ritzlib.option
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY }
 import goliath.namespace { NsStat }
-import goliath.volume { FileHandle, DirHandle, EntriesPage, VolumeEntry, VolumeStat }
-import ritzlib.span { Span, span_from_vec }
-import ritzlib.strview { strview_from_bytes }
-import fs.dirent { DirentFill, dirent_put, DT_DIR, DT_REG, DT_LNK }
+import goliath.volume { FileHandle, DirHandle, EntriesPage }
 import fs.persist { Shadow, SyncMark, PublishAs }
 import fs.held_file { HeldFile }
 import fs.parked { ParkedPool }
 import fs.open_plan { open_plan }
+import fs.pool_list { PoolDir }
 import fs.route { Tree }
 import fs.kfs {
     kfs_pool_stat, kfs_pool_open, kfs_pool_close, kfs_pool_stat_handle, kfs_pool_read,
@@ -64,17 +62,11 @@ pub struct PoolWrite
     at: u64
     count: u64
 
-# A directory fd: where the next getdents starts.
+# A directory fd. Where its next getdents64 starts is the fd's position
+# (fs/pool_list.ritz).
 pub struct PoolList
     tree: Tree                  # the pool `d` is from
     d: DirHandle
-    cookie: u64                 # the page the next listing starts in
-    skip: i64                   # entries of that page already listed
-    done: bool                  # the last page was listed
-    listed: i32                 # entries given so far: the next one's index
-
-# Entries asked of the pool at a time by getdents.
-const LIST_PAGE: i64 = 64
 
 fn writes(flags: i32) -> bool
     (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0
@@ -129,7 +121,7 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
 fn open_list(path: StrView) -> Result<PoolFd, Errno>
     let d: DirHandle = kfs_pool_open_dir(path)?
     let tree: Tree = kfs_pool_tree(path)
-    Ok(PoolFd.Dir(PoolList { tree: tree, d: d, cookie: 0, skip: 0, done: false, listed: 0 }))
+    Ok(PoolFd.Dir(PoolList { tree: tree, d: d }))
 
 fn open_target(path: StrView, flags: i32) -> Result<PoolFd, Errno>
     let h: FileHandle = kfs_pool_open(path)?
@@ -275,42 +267,9 @@ impl PoolOpen
             let _ = kfs_save_later()
         r
 
-impl PoolList
-    # getdents64: the records of the entries from where the last call
-    # stopped, as many as fit `out` (fs/dirent.ritz), each record's d_off
-    # its successor's index. The fd's position is the caller's to move
-    # (lseek), so the count is the list's own. Ok({ 0, listed }) at the end;
-    # Inval when `out` can't hold the next.
-    pub fn fill(self: @&PoolList, out: Span<u8>) -> Result<DirentFill, Errno>
-        var at: i64 = 0
-        while not self.done
-            let page: EntriesPage = kfs_pool_entries(self.tree, @self.d, self.cookie, LIST_PAGE)?
-            var taken: i64 = self.skip
-            while taken < page.entries.len()
-                let e: @VolumeEntry = @page.entries[taken]
-                let name: StrView = strview_from_bytes(span_from_vec<u8>(@e.name))
-                let next: i64 = self.listed as i64 + 1
-                match dirent_put(out, at, e.stat.ino, next, pool_dirent_type(@e.stat), name)
-                    Some(n) => at = at + n
-                    None =>
-                        self.skip = taken
-                        if at == 0
-                            return Err(Errno.Inval)
-                        return Ok(DirentFill { bytes: at, next: self.listed })
-                self.listed += 1
-                taken += 1
-            self.skip = 0
-            match page.next
-                Some(c) => self.cookie = c
-                None => self.done = true
-        Ok(DirentFill { bytes: at, next: self.listed })
-
-# getdents64's d_type for a pool entry.
-fn pool_dirent_type(st: @VolumeStat) -> u8
-    match st.kind
-        Directory => DT_DIR
-        File => DT_REG
-        Symlink => DT_LNK
+impl PoolDir for PoolList
+    fn page(self: @&PoolList, from: u64, max: i64) -> Result<EntriesPage, Errno>
+        kfs_pool_entries(self.tree, @self.d, from, max)
 
 # Release what an AP's close parked: PoolOpen.close of a read-only fd, whose
 # failure no caller is left to hear.

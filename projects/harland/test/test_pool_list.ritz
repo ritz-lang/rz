@@ -1,0 +1,193 @@
+# Harland - getdents64 on a pool directory (kernel/src/fs/pool_list.ritz)
+#
+# The directory here is a list of names under hashes the test picks, so names
+# collide on purpose. test_persist.ritz lists a real pool's directory while it
+# changes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import fs.dirent { DT_DIR, DT_LNK, DT_REG }
+import fs.pool_list { POSITION_END, PoolDir, PoolFill, pool_dirent_fill }
+import goliath.inode { InodeKind }
+import goliath.volume { EntriesPage, VolumeEntry, VolumeStat }
+import syscall.errno { Errno }
+import test.support.dirents { Rec, rec_at }
+
+const HASH_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+
+# A record's bytes for a name of one letter.
+const RECORD: i64 = 24
+
+# One entry: a one-letter name, and the hash that places it.
+struct Named
+    letter: u8
+    hash: u64
+    kind: InodeKind
+
+# A directory whose entries are in hash order. A page starting at
+# `broken_from` or above can't be read.
+struct FakeDir
+    entries: Vec<Named>
+    broken_from: u64
+
+impl PoolDir for FakeDir
+    fn page(self: @&FakeDir, from: u64, max: i64) -> Result<EntriesPage, Errno>
+        if from >= self.broken_from
+            return Err(Errno.Io)
+        var page: EntriesPage = EntriesPage { entries: vec_new<VolumeEntry>(), next: None }
+        for i in 0..self.entries.len()
+            let e: Named = self.entries.get(i)
+            if e.hash < from
+                continue
+            let count: i64 = page.entries.len()
+            if count >= max and page.entries[count - 1].hash != e.hash
+                page.next = Some(e.hash)
+                break
+            var name: Vec<u8> = vec_new<u8>()
+            name.push(e.letter)
+            let stat: VolumeStat = VolumeStat {
+                ino: i as u64 + 1, kind: e.kind, size: 0, mode: 0, links: 1, mtime_ns: 0
+            }
+            page.entries.push(VolumeEntry { name: name, hash: e.hash, stat: stat })
+        Ok(page)
+
+# Files a, b, c... under `hashes`, which ascend.
+fn dir_of(hashes: [u64]) -> FakeDir
+    var entries: Vec<Named> = vec_new<Named>()
+    for i in 0..hashes.len
+        entries.push(Named { letter: 'a' + i as u8, hash: hashes[i], kind: InodeKind.File })
+    FakeDir { entries: entries, broken_from: HASH_MAX }
+
+# One getdents64 call.
+[[test_helper]]
+fn filled(dir: @&FakeDir, position: u64, out: Span<u8>) -> PoolFill
+    match pool_dirent_fill(dir, position, out)
+        Ok(fill) => fill
+        Err(_) =>
+            assert false, "the directory lists"
+            PoolFill { bytes: 0, next: 0 }
+
+# Whether the `bytes` of records at the start of `out` name `want`'s letters.
+fn names(out: Span<u8>, bytes: i64, want: StrView) -> bool
+    var found: String = string_new()
+    var at: i64 = 0
+    while at < bytes
+        let rec: Rec = rec_at(out, at)
+        found.push_str(rec.name)
+        at += rec.reclen
+    found.as_view().eq(want)
+
+fn refused(dir: @&FakeDir, position: u64, out: Span<u8>, want: Errno) -> bool
+    match pool_dirent_fill(dir, position, out)
+        Ok(_) => false
+        Err(e) => e == want
+
+[[test]]
+fn test_pool_dirent_fill_types_each_entry() -> i32
+    let hashes: [u64] = [4, 8, 12]
+    var dir: FakeDir = dir_of(hashes)
+    dir.entries.set(1, Named { letter: 'b', hash: 8, kind: InodeKind.Directory })
+    dir.entries.set(2, Named { letter: 'c', hash: 12, kind: InodeKind.Symlink })
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    assert filled(@&dir, 0, out).bytes == 3 * RECORD, "three records"
+    assert rec_at(out, 0).kind == DT_REG, "a file"
+    assert rec_at(out, RECORD).kind == DT_DIR, "a directory"
+    assert rec_at(out, 2 * RECORD).kind == DT_LNK, "a link"
+    assert rec_at(out, 2 * RECORD).ino == 3, "its inode number"
+    0
+
+# Each record's d_off, given to lseek, lists from the entry after it, and 0
+# lists from the start again.
+[[test]]
+fn test_pool_dirent_fill_starts_at_the_position_it_is_given() -> i32
+    let hashes: [u64] = [4, 8, 0x7000000000000000, HASH_MAX]
+    var dir: FakeDir = dir_of(hashes)
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    let whole: PoolFill = filled(@&dir, 0, out)
+    assert names(out, whole.bytes, "abcd"), "from the start"
+    let rests: [4]StrView = ["bcd", "cd", "d", ""]
+    var later: [128]u8
+    for i in 0..4
+        let after: i64 = rec_at(out, i * RECORD).off
+        assert after > 0, "a position lseek takes"
+        let rest: PoolFill = filled(@&dir, after as u64, @later)
+        assert names(@later, rest.bytes, rests[i]), "from the entry after"
+    let again: PoolFill = filled(@&dir, 0, @later)
+    assert names(@later, again.bytes, "abcd"), "from the start again"
+    0
+
+[[test]]
+fn test_pool_dirent_fill_gives_nothing_past_the_last_entry() -> i32
+    let hashes: [u64] = [4, HASH_MAX]
+    var dir: FakeDir = dir_of(hashes)
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    let whole: PoolFill = filled(@&dir, 0, out)
+    assert whole.bytes == 2 * RECORD, "both entries"
+    assert filled(@&dir, whole.next, out).bytes == 0, "then the end"
+    assert filled(@&dir, POSITION_END, out).bytes == 0, "the end's own position"
+    assert filled(@&dir, 0x7FFFFFFFFFFFFFFF, out).bytes == 0, "the largest a seek reaches"
+    var empty: FakeDir = FakeDir { entries: vec_new<Named>(), broken_from: HASH_MAX }
+    assert filled(@&empty, 0, out).bytes == 0, "an empty directory"
+    0
+
+# b and c have one hash; d's differs from theirs in its lowest bit alone.
+# The three share a position, so a buffer that ends among them leaves all
+# three, and removing what it did list loses none.
+[[test]]
+fn test_pool_dirent_fill_lists_names_that_share_a_position_together() -> i32
+    let hashes: [u64] = [4, 8, 8, 9, 12]
+    var dir: FakeDir = dir_of(hashes)
+    var buf: [3 * RECORD]u8
+    let out: Span<u8> = @buf
+    let first: PoolFill = filled(@&dir, 0, out)
+    assert names(out, first.bytes, "a"), "none of the three"
+    dir.entries.remove(0)
+    let second: PoolFill = filled(@&dir, first.next, out)
+    assert names(out, second.bytes, "bcd"), "all of them"
+    let third: PoolFill = filled(@&dir, second.next, out)
+    assert names(out, third.bytes, "e"), "and the next"
+    0
+
+# A page of the pool's entries ends between two names that share a position.
+[[test]]
+fn test_pool_dirent_fill_keeps_a_shared_position_across_pages() -> i32
+    var entries: Vec<Named> = vec_new<Named>()
+    for i in 0..63
+        entries.push(Named { letter: 'a', hash: i as u64 * 4, kind: InodeKind.File })
+    entries.push(Named { letter: 'x', hash: 400, kind: InodeKind.File })
+    entries.push(Named { letter: 'y', hash: 401, kind: InodeKind.File })
+    var dir: FakeDir = FakeDir { entries: entries, broken_from: HASH_MAX }
+    var buf: [64 * RECORD]u8
+    let out: Span<u8> = @buf
+    let first: PoolFill = filled(@&dir, 0, out)
+    assert first.bytes == 63 * RECORD, "x waits for y"
+    let second: PoolFill = filled(@&dir, first.next, out)
+    assert names(out, second.bytes, "xy"), "listed together"
+    0
+
+[[test]]
+fn test_pool_dirent_fill_refuses_a_buffer_too_small_for_the_next_entries() -> i32
+    let hashes: [u64] = [4, 8, 8]
+    var dir: FakeDir = dir_of(hashes)
+    var buf: [2 * RECORD]u8
+    let out: Span<u8> = @buf
+    assert refused(@&dir, 0, out.slice(0, RECORD - 1), Errno.Inval), "one record"
+    assert refused(@&dir, 2, out.slice(0, 2 * RECORD - 1), Errno.Inval), "two that share a position"
+    assert filled(@&dir, 2, out).bytes == 2 * RECORD, "room for both"
+    0
+
+[[test]]
+fn test_pool_dirent_fill_passes_on_the_pools_error() -> i32
+    let hashes: [u64] = [4]
+    var dir: FakeDir = dir_of(hashes)
+    dir.broken_from = 8
+    var buf: [128]u8
+    assert refused(@&dir, 2, @buf, Errno.Io), "the page does not read"
+    0
