@@ -4,7 +4,7 @@ ritz0 stores each module's interface as Ritz source -- the module with every
 stripped fn turned into a declaration-only `fn ... = extern` (#1900) and its
 body lines emptied -- under a key of the source bytes alone
 (module_interface.text_key). ritz1 looks it up and parses it instead of the
-import's source (ritz1/src/main.ritz load_and_parse).
+import's source (ritz1/src/module_text.ritz import_text).
 
 Contract tested here:
   - the text's shape: headers kept, bodies emptied, every line and column of

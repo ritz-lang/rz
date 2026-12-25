@@ -191,19 +191,20 @@ per cycle" and "30 s per cycle."
 ## Measuring the parse phase
 
 `RITZ1_PARSE_ONLY=1` (or `--parse-only` on the command line) lexes and parses
-the input and its imports -- including the type-alias second pass -- then
-stops before anything reads the AST. It prints the wall time to stderr and
-exits 0, writing no `.ll` and no sig:
+the input and its imports, each file once, then stops before anything reads
+the AST. It prints the wall time and the counts to stderr and exits 0, writing
+no `.ll` and no sig:
 
 ```sh
 RITZ1_PARSE_ONLY=1 ritz1/build/ritz1_bootstrap ritz1/src/main.ritz -o /tmp/parse-only.ll
-# ritz1 parse-only: path=ritz1/src/main.ritz lex_ns=1546251 parse_ns=353743151
+# ritz1 parse-only: path=ritz1/src/main.ritz lex_ns=781827 parse_ns=497874162 files=179 lexes=179 parses=179
 ```
 
 Both numbers come from `ritzlib.timer`'s `CLOCK_MONOTONIC` clock. `lex_ns` is
-`tokenize` on the input file; `parse_ns` is `parse_program` plus, when an alias
-or a pending array length forces it, the second parse. Imported sources are
-parsed inside that call, so the number covers the whole import closure.
+`tokenize` on the input file; `parse_ns` is `closure_scan`, which lexes the
+imports, plus `parse_program`, so it covers the whole import closure. `files`
+is the size of that closure, and `lexes` and `parses` how many files were lexed
+and parsed: the three are equal, since each file is read once.
 
 To reproduce a #4374-style before/after measurement:
 

@@ -51,9 +51,8 @@ TARGET_TEST = "tests/test_ritz1_parse_errors.py::test_trailing_garbage_is_not_si
 
 # --- The mutation ------------------------------------------------------------
 # The parser rejects trailing garbage by setting `p.error` (module_require_eof),
-# and main.ritz's `parse_tokens` turns that into a non-zero exit.  The mutant
-# ignores the error and keeps the partial module:
-# trailing garbage is swallowed and ritz1 exits 0.
+# which leaves no module, and main turns that into a non-zero exit.  The mutant
+# exits 0 instead.
 #
 # The site is in main.ritz because nothing imports main.  The
 # rebuild is then main.ll + main.o + a relink (~2 s).  The previous site,
@@ -61,15 +60,14 @@ TARGET_TEST = "tests/test_ritz1_parse_errors.py::test_trailing_garbage_is_not_si
 # `test_mutation_site_is_a_leaf_module` keeps it that way.
 MUTATION_FILE = Path("ritz1/src/main.ritz")
 MUTATION_FROM = (
-    "    let m: *Module = parse_module(p)\n"
-    "\n"
-    "    if p.error\n"
+    "    let m: *Module = parse_program(ctx, @&closure, args.input_path, source_dir, ritz_path)\n"
+    "    if m == null\n"
+    "        return 1\n"
 )
 MUTATION_TO = (
-    "    parse_module(p)\n"
-    "    let m: *Module = p.module  # AGAST #1322 mutant: keep the partial module\n"
-    "\n"
-    "    if p.error and not p.error\n"
+    "    let m: *Module = parse_program(ctx, @&closure, args.input_path, source_dir, ritz_path)\n"
+    "    if m == null\n"
+    "        return 0\n"
 )
 
 # --- The two fixture implementations, as literal source ----------------------

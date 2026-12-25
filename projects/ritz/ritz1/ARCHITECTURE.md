@@ -85,7 +85,7 @@ loads (`strip_to_interface`): bodies are kept only for generic fns and methods
 the importer may instantiate, and for async fns (their locals lay out the
 future the importer allocates), so a body-only edit to an import does not change
 the importer's IR. An import may be read from its cached interface text
-instead of its source (`load_and_parse`, `fn_cache`); on a miss ritz1 stores
+instead of its source (`module_text`, `fn_cache`); on a miss ritz1 stores
 that text itself (`iface_text`).
 
 ## Where state lives
@@ -187,7 +187,10 @@ an entry here, and every entry names a module that exists (`--check`).
 | Module | Responsibility |
 |---|---|
 | `main_abi` | The program entry ABI (§5.7, AGAST #200): which shape `main` is, its three refusals, and the text of the adapter and span runtime (byte-identical to ritz0/main_abi.py). main.lower_main parses that text into the file's module before its fns are marked local. |
-| `main` | CLI, the pipeline above, import resolution and merging, duplicate fn/const detection. |
+| `import_paths` | The path an import names: the candidates tried in order (`--dep`, the source roots, the importer's directory, `RITZ_PATH`), and the key a file is known by. |
+| `module_text` | One file's text and tokens (`ModuleText`): its source or its cached interface text, lexed once, and the parse of them. |
+| `closure_scan` | Reads the import closure once, before the parse: outlines each file from its tokens, then settles what one file's parse needs of another's (type aliases, the integer consts array lengths name, the twin renames) in dependency order. |
+| `main` | CLI, the pipeline above, import merging, duplicate fn/const detection. |
 | `keep_one` | After the merge, each fn name and each global name is cut down to the one the input sees: its own, else the `pub` one, else the first (§15.2). The fns are read once into places and name groups, so a name is decided without a walk of the list; names are decided in the order of their first private fn. |
 | `name_index` | `NameIndex<T>`: the values recorded under each name, in the order recorded, found from the name's hash. How the passes ask the merged program's lists "which of you has this name" without walking them. A zeroed one is empty, so `ParseCtx` holds them without set-up. |
 | `enum_names` | The program's enums by index, by name and by variant (`enum_find`, `enum_node_at`, `enum_of_variant_unique`, `generic_enum_of_variant`), from indexes kept in step with the `program_enums` chain: built again when its root changes, extended when it grows. Also the variant views a file's bare variants are judged by (§15.3). Split from `ast_helpers`. |
@@ -472,7 +475,7 @@ empty. A note that belongs to a move goes on that check's own entry.
   one struct, enum or alias name conflict only in a module that sees both
   (`import_vis`; a non-`pub` one is seen only in its own file, #4963), in
   ritz0's words; otherwise the one the input doesn't see is renamed
-  `Name__<hash>` by the second parse pass in the files that see it, its
+  `Name__<hash>` in the tokens of the files that see it, before they are parsed, its
   methods keep their `T_m` symbols, and a bare variant is judged over the
   enums its file sees.
 

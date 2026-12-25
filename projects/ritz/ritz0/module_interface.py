@@ -351,7 +351,7 @@ def strip_module(module: rast.Module) -> rast.Module:
 # ============================================================================
 #
 # The interface as Ritz source, which ritz1 reads (ritz1/src/main.ritz
-# load_and_parse) instead of parsing the import itself. It is the source with
+# import_text) instead of parsing the import itself. It is the source with
 # every fn `strip_module` strips turned into a declaration-only fn
 # (LANGUAGE_SPEC §5.3):
 #

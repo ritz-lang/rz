@@ -696,30 +696,21 @@ pub fn type_array(p: @&Parser, size_str: StrView, elem: *TypeRef) -> *TypeRef
         size = size * 10 + digit
     type_array_sized(p, size, elem)
 
-# `[N]T` / `[N * 2]T` — the length is a constant integer
-# expression, folded now against the consts parsed so far.
-#
-# Imports are merged only after parsing, so a const from an
-# import, or one declared later in this file, does not fold on the first
-# pass.  That pass records the length as pending (size 0, no diagnostic) and
-# main.ritz parses the program again, as it does for a type alias,
-# with array_len_seed() holding every const the first pass merged.  So every
-# reader of the length (layout, shapes, mangled names, sizeof) sees the
-# folded value: nothing downstream knows a length was ever pending.  What
-# still doesn't fold on the second pass is a located error, never a silently
-# wrong length.
-# State: ParseCtx.array_len_pending, .array_len_reparse, .array_len_seed
+# `[N]T` / `[N * 2]T`: the length is a constant integer expression, folded as
+# it is parsed, so every reader of it (layout, shapes, mangled names, sizeof)
+# sees the value.  Its names are looked up among the consts its file has
+# parsed so far, then among the closure's, which closure_scan parsed before
+# any file.
+# State: ParseCtx.array_len_seed, .array_len_settled
 
-# 1 when the first pass left a length to the second.
-pub fn array_len_pending(ctx: @&ParseCtx) -> i32
-    ctx.array_len_pending
-
-# Before the second pass: fold a length the file's own consts can't against
-# `consts` (the first pass's merged list), and report what still doesn't.
+# Fold lengths against `consts` too: a list closure_scan still appends to.
 pub fn array_len_seed(ctx: @&ParseCtx, consts: *ConstEntry)
     ctx.array_len_seed = consts
-    ctx.array_len_reparse = 1
-    ctx.array_len_pending = 0
+
+# Every const of the closure is in the seed: report a length that does not
+# fold.
+pub fn array_len_settled(ctx: @&ParseCtx)
+    ctx.array_len_settled = true
 
 # The inner pointee slot a local type records.
 pub fn var_inner_pointee_of(p: @&Parser, tr: *TypeRef) -> i32
@@ -760,23 +751,18 @@ pub fn type_ptr_nd(p: @&Parser, inner: *TypeRef) -> *TypeRef
 # emitter and monomorph never see an alias name.
 #
 # The table is process-wide, not per-Parser: aliases must be visible across
-# modules (goliath: `import goliath.error { ErrorCode }`).  Because an
-# importer is parsed before its imports, and items may be used before they
-# are declared, the driver re-parses everything once when the first pass
-# recorded any alias (main.ritz, reparse_with_aliases).  Re-recording in that
-# pass overwrites each entry by name, which is also how an alias of an alias
-# declared later in the file settles.
+# modules (goliath: `import goliath.error { ErrorCode }`).  An importer is
+# parsed before its imports, and items may be used before they are declared,
+# so closure_scan records every alias of the closure before any file is
+# parsed.  Parsing an alias's own file records it over again, unchanged.
 #
 # A Vec of heap entries, not of structs: an entry's address is stable while
 # the table grows, so a `*AliasEntry` a caller holds stays valid.
 
 # State: ParseCtx.alias_table
 
-pub fn type_alias_count(ctx: @&ParseCtx) -> i32
-    ctx.alias_table.len as i32
-
 # Every enum and type alias declared, in parse order, across
-# every file and both parse passes; never reset.  The tables above record no
+# every file; never reset.  The tables above record no
 # file, so import_vis marks the log before a file is parsed and reads what
 # the file added after (type_decl_log_count / type_decl_log_at).
 # State: ParseCtx.tdl_names (a Vec<StrView>)
@@ -794,7 +780,7 @@ pub fn type_decl_log_at(ctx: @&ParseCtx, i: i32) -> StrView
 # Each type alias written, in parse order: type_named replaces
 # it with its target, so sema never sees the name.  `name` points into the
 # file's tokens, so a use the parser backtracks over and parses again is
-# logged once.  Never reset; parse_program marks the input file's range.
+# logged once.  parse_program marks the input file's range.
 # State: ParseCtx.aul_names, .aul_spans (Vec<StrView>, Vec<SrcSpan>)
 
 pub fn alias_use_log(p: @&Parser, name_sv: StrView)
@@ -808,6 +794,12 @@ pub fn alias_use_log(p: @&Parser, name_sv: StrView)
     # The alias's IDENT is the token just taken.
     if not p.ctx.aul_spans.push(parse_span_at(p, p.pos - 1))
         out_of_memory_exit()
+
+# Forget the uses in the declarations closure_scan parsed: the parse of their
+# files logs them.
+pub fn alias_uses_reset(ctx: @&ParseCtx)
+    ctx.aul_names.clear()
+    ctx.aul_spans.clear()
 
 pub fn alias_use_count(ctx: @&ParseCtx) -> i32
     ctx.aul_names.len() as i32
@@ -918,9 +910,7 @@ pub fn type_alias_record(p: @&Parser, name_sv: StrView, tr: *TypeRef) -> *TypeRe
     # it keeps the flat snapshot, and type_alias_resolve rebuilds a *TypeRef
     # from it.  Nothing is latched on the Parser any more.
     let f: *TypeFacts = type_facts(p, tr)
-    # A use already replayed the old snapshot (an importer
-    # parsed before this file, whose length the last pass couldn't fold):
-    # what it built is stale, so the driver parses everything once more.
+    # A use already replayed another snapshot: what it built is stale.
     if existed and e.replayed and alias_snapshot_changed(e, f)
         p.ctx.alias_stale = true
     e.replayed = false
@@ -971,9 +961,6 @@ fn alias_snapshot_changed(e: *AliasEntry, f: *TypeFacts) -> bool
 # built from it is stale.
 pub fn alias_stale(ctx: @&ParseCtx) -> bool
     ctx.alias_stale
-
-pub fn alias_stale_clear(ctx: @&ParseCtx)
-    ctx.alias_stale = false
 
 # Grammar action around an alias's type.  The *TypeRef is already the
 # whole snapshot, so there is nothing left to latch.
@@ -1482,10 +1469,9 @@ pub fn tuple_elem_link(first: *TupleElem, rest: *TupleElem) -> *TupleElem
     first.next = rest
     return first
 
-# Forget every registered tuple.  The driver's alias re-parse
-# builds every module afresh; a registry kept from the first
-# pass would make type_tuple skip declaring a spelling in the new module, so
-# `type Mixed = (i32, i32)` named a struct no module declared.
+# Forget every registered tuple.  A registry kept from closure_scan's parse
+# of the aliases would make type_tuple skip declaring a spelling in their
+# files, so `type Mixed = (i32, i32)` named a struct no module declared.
 pub fn tuple_regs_reset(ctx: @&ParseCtx)
     ctx.tuple_regs = null
 
@@ -1544,9 +1530,32 @@ pub fn tuple_reg_over(ctx: @&ParseCtx, name_sv: StrView, params: *TypeParam) -> 
 
 pub fn tuple_reg_find(ctx: @&ParseCtx, name_sv: StrView) -> *StructDef
     let r: *TupleReg = tuple_reg_lookup(ctx, name_sv)
-    if r == null
-        return null
-    return r.def
+    if r != null
+        return r.def
+    var body: *TupleReg = ctx.tuple_body_regs
+    while body != null
+        if body.def.name.eq(name_sv)
+            return body.def
+        body = body.next
+    null
+
+# Was the type that ends just before p.pos written on a line the file's
+# interface text empties?
+fn in_emptied_line(p: @&Parser) -> bool
+    let line: i64 = parse_span_at(p, p.pos - 1).line as i64
+    0 < line <= p.ctx.emptied_lines.len() and p.ctx.emptied_lines.get(line - 1)
+
+# Register the tuple `name_sv` that a dropped fn body spells, for that file's
+# own literals: the importer's IR is the same whether the import was parsed
+# from its source or from its interface text.
+fn tuple_body_note(p: @&Parser, name_sv: StrView, elems: *TupleElem)
+    if tuple_reg_find(p.ctx, name_sv) != null
+        return
+    let r: *TupleReg = parser_new<TupleReg>(p)
+    r.def = tuple_struct_def(p, name_sv, elems)
+    r.elems = elems
+    r.next = p.ctx.tuple_body_regs
+    p.ctx.tuple_body_regs = r
 
 # Register a tuple monomorphization made (`tuple_i32_i32` from
 # `tuple_T_T`), not yet in any module (tuple_reg_place puts it in one).
@@ -1600,11 +1609,14 @@ pub fn type_tuple(p: @&Parser, elems: *TupleElem) -> *TypeRef
         parser_chain_push(name, generic_arg_spelling(cur.ga))
         cur = cur.next
     let name_sv: StrView = parser_chain_view(name)
+    if in_emptied_line(p)
+        tuple_body_note(p, name_sv, elems)
+        return tuple_type_ref(p, name_sv)
     let spelt: *TupleUse = parser_new<TupleUse>(p)
     spelt.name = name_sv
     spelt.next = p.ctx.tuple_pending
     p.ctx.tuple_pending = spelt
-    if tuple_reg_find(p.ctx, name_sv) == null
+    if tuple_reg_lookup(p.ctx, name_sv) == null
         let st: *StructDef = tuple_struct_def(p, name_sv, elems)
         module_add_struct(p.module, st)
         let r: *TupleReg = parser_new<TupleReg>(p)
@@ -1614,6 +1626,9 @@ pub fn type_tuple(p: @&Parser, elems: *TupleElem) -> *TypeRef
         r.placed = 1
         r.next = p.ctx.tuple_regs
         p.ctx.tuple_regs = r
+    tuple_type_ref(p, name_sv)
+
+fn tuple_type_ref(p: @&Parser, name_sv: StrView) -> *TypeRef
     let t: *TypeRef = typeref_new(p, TypeKind.Struct)
     t.name = name_sv
     t
