@@ -1,0 +1,269 @@
+# capture_check: the service harland's tools/test_netd_capture_boot.sh runs
+# beside netd under svcd, once with INSPECT on the network service and once,
+# as `--denied`, without it.
+#
+# With it: ROUNDS times, start a capture that keeps ICMP, send the gateway
+# one ping, stop, and find exactly one echo request and one echo reply for
+# that ping in the ring, in that order, and nothing dropped. The second
+# round shows a stopped capture leaves room for another. Without it: netd
+# refuses the capture. Each step prints a line the test reads; then it idles,
+# since svcd restarts a service that exits.
+#
+# `--once` is for a login (indium's tools/test_shell_lx_boot.sh): one such
+# capture through whichever netd runs, then exit 0; or 1 when netd refuses
+# it, as it does a session whose account is not granted capture.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_READ }
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.errno { Errno }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { shm_map_handle }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+import libnet.attach { wait_data }
+import libnet.capture_ring { CapturedFrame, CaptureNext, CaptureReader }
+import libnet.client { CaptureResult, CaptureStopResult, NetExchange, PingResult }
+import libnet.error { CaptureRefusal }
+import libnet.records { net_addr }
+import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
+import libnet.session { Session }
+import net_abi.capture {
+    CaptureFilter, CaptureGrant, CaptureStart, CAPTURE_SLOTS_DEFAULT, CAPTURE_SNAPLEN_DEFAULT,
+}
+import supervised_netd { wait_for_supervised_netd }
+
+const EXIT_FAIL: i32 = 1
+const DENIED_FLAG: StrView = "--denied"
+const ONCE_FLAG: StrView = "--once"
+
+# How long netd may take to come up with a lease and answer a first ping.
+const STEP_LIMIT_MS: i64 = 60000
+const POLL_MS: i64 = 100
+const IDLE_MS: i64 = 1000
+const ROUNDS: i64 = 2
+
+const IPPROTO_ICMP: u8 = 1
+
+# Offsets in an Ethernet frame whose IPv4 header has no options, as an echo
+# netd builds, and QEMU's reply, have.
+const ICMP_TYPE_OFF: i64 = 34
+const ICMP_ID_OFF: i64 = 38
+const ICMP_DATA_OFF: i64 = 42
+const ECHO_REQUEST: u8 = 8
+const ECHO_REPLY: u8 = 0
+
+# The ping's payload: a frame carrying it is this program's.
+const PAYLOAD: StrView = "capture_check"
+
+# The attachment: a global, since NetExchange is over 1 MiB.
+var g_exchange: NetExchange
+var g_frame: [128]u8
+
+# Why the check failed.
+enum CheckFail
+    NoNetd                      # svcd's netd did not come up within STEP_LIMIT_MS
+    NoReply                     # no echo reply from the gateway
+    Refused(CaptureRefusal)     # netd refused a start or a stop
+    Allowed                     # netd let a process without INSPECT capture
+    Rights(u32)                 # the ring's handle has these rights, not READ alone
+    Map(Errno)                  # the ring does not map
+    NotARing                    # what was mapped is not a capture ring
+    Frame(StrView)              # the ring does not hold the one ping: how
+
+impl CheckFail
+    # True when netd refused for want of INSPECT.
+    fn is_denied(self: @CheckFail) -> bool
+        match *self
+            Refused(why) => why == CaptureRefusal.NotEntitled
+            _ => false
+
+    # The FAIL line for this failure, on the console.
+    fn report(self: @CheckFail)
+        match *self
+            NoNetd => print("[capture_check] FAIL: no netd with a lease within {STEP_LIMIT_MS} ms\n")
+            NoReply => print("[capture_check] FAIL: no echo reply from 10.0.2.2\n")
+            Refused(why) => print("[capture_check] FAIL: netd refused: {why.message()}\n")
+            Allowed => print("[capture_check] FAIL: a capture started without INSPECT\n")
+            Rights(rights) => print("[capture_check] FAIL: the ring's handle has rights {rights}\n")
+            Map(e) => print("[capture_check] FAIL: the ring did not map: {e.name()}\n")
+            NotARing => print("[capture_check] FAIL: no capture ring in the mapping\n")
+            Frame(how) => print("[capture_check] FAIL: {how}\n")
+
+# An attachment to svcd's netd once it has a lease.
+fn attach_supervised() -> Result<Session, CheckFail>
+    if wait_for_supervised_netd(None, STEP_LIMIT_MS).is_none()
+        return Err(CheckFail.NoNetd)
+    attach_configured()
+
+# An attachment to the running netd once it has a lease.
+fn attach_configured() -> Result<Session, CheckFail>
+    let started: i64 = now_millis()
+    while now_millis() - started < STEP_LIMIT_MS
+        let configured: bool = match net_addr()
+            Ok(lease) => lease.configured != 0
+            Err(_) => false
+        if configured
+            match Session.attach()
+                Ok(session) =>
+                    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+                    return Ok(session)
+                Err(_) => pass
+        sleep_ms(POLL_MS)
+    Err(CheckFail.NoNetd)
+
+# One echo to QEMU's gateway: whether it was answered.
+fn ping(session: @Session) -> bool
+    var reply: AppBytes = [0; 2048]
+    let gateway: Ipv4Addr = Ipv4Addr.from_octets([10, 0, 2, 2])
+    let started: i64 = now_millis()
+    loop
+        let elapsed: u64 = (now_millis() - started) as u64
+        let r = g_exchange.net_ping(gateway.octets(), span_from_strview(PAYLOAD), elapsed, @&reply)
+        session.wake(g_exchange.take_published())
+        match r
+            PingResult.Reply(_) => return true
+            PingResult.Err(_) => return false
+            PingResult.Pending => wait_data(@&g_exchange, session, POLL_MS as u64)
+
+# Ping until one is answered: ARP is resolved then, and the link is up.
+fn warm_up(session: @Session) -> Result<(), CheckFail>
+    let started: i64 = now_millis()
+    while now_millis() - started < STEP_LIMIT_MS
+        if ping(session)
+            return Ok(())
+        sleep_ms(POLL_MS)
+    Err(CheckFail.NoReply)
+
+fn start(session: @Session) -> Result<CaptureGrant, CheckFail>
+    var filter: CaptureFilter = CaptureFilter.all()
+    filter.protocol = IPPROTO_ICMP
+    let ask = CaptureStart {
+        snaplen: CAPTURE_SNAPLEN_DEFAULT, slots: CAPTURE_SLOTS_DEFAULT, filter: filter,
+    }
+    loop
+        let r: CaptureResult = g_exchange.net_capture_start(@ask)
+        session.wake(g_exchange.take_published())
+        match r
+            CaptureResult.Started(grant) => return Ok(grant)
+            CaptureResult.Refused(why) => return Err(CheckFail.Refused(why))
+            CaptureResult.Pending => wait_data(@&g_exchange, session, POLL_MS as u64)
+
+fn stop(session: @Session) -> Result<(), CheckFail>
+    loop
+        let r: CaptureStopResult = g_exchange.net_capture_stop()
+        session.wake(g_exchange.take_published())
+        match r
+            CaptureStopResult.Stopped => return Ok(())
+            CaptureStopResult.Refused(why) => return Err(CheckFail.Refused(why))
+            CaptureStopResult.Pending => wait_data(@&g_exchange, session, POLL_MS as u64)
+
+# The ring behind `grant`, mapped; its handle must be READ alone.
+fn open_ring(grant: @CaptureGrant) -> Result<CaptureReader, CheckFail>
+    let rights: u32 = CapHandle.from_packed(grant.handle).rights().unwrap_or(0)
+    if rights != CAP_RIGHT_READ
+        return Err(CheckFail.Rights(rights))
+    match shm_map_handle(grant.handle)
+        Ok(region) =>
+            match CaptureReader.open(region, grant.bytes)
+                Some(reader) => Ok(reader)
+                None => Err(CheckFail.NotARing)
+        Err(e) => Err(CheckFail.Map(e))
+
+# The next frame, in g_frame, which must be this program's ICMP echo of
+# type `kind`: its identifier.
+fn echo(reader: @&CaptureReader, kind: u8, missing: StrView) -> Result<u16, CheckFail>
+    let bytes: [u8] = @g_frame
+    let frame: CapturedFrame = match reader.next(bytes)
+        CaptureNext.Frame(f) => f
+        CaptureNext.Empty => return Err(CheckFail.Frame("the ring did not end"))
+        CaptureNext.Ended => return Err(CheckFail.Frame(missing))
+    let end: i64 = ICMP_DATA_OFF + PAYLOAD.len
+    if (frame.incl_len as i64) < end or frame.orig_len < frame.incl_len
+        return Err(CheckFail.Frame("a frame too short to be the ping"))
+    if frame.ts_sec == 0
+        return Err(CheckFail.Frame("a frame with no time"))
+    if bytes[ICMP_TYPE_OFF] != kind or not strview_from_bytes(bytes[ICMP_DATA_OFF..end]).eq(PAYLOAD)
+        return Err(CheckFail.Frame(missing))
+    Ok(endian_read_u16_be(bytes, ICMP_ID_OFF))
+
+# The whole ring: one request, its reply, the end, and no drop.
+fn read_one_ping(reader: @&CaptureReader) -> Result<(), CheckFail>
+    let sent: u16 = echo(reader, ECHO_REQUEST, "no echo request first")?
+    let answered: u16 = echo(reader, ECHO_REPLY, "no echo reply after the request")?
+    if sent != answered
+        return Err(CheckFail.Frame("the reply is not to the request"))
+    match reader.next(@g_frame)
+        CaptureNext.Ended => pass
+        CaptureNext.Frame(_) => return Err(CheckFail.Frame("a third frame"))
+        CaptureNext.Empty => return Err(CheckFail.Frame("the ring did not end"))
+    if reader.dropped() != 0
+        return Err(CheckFail.Frame("a frame was dropped"))
+    Ok(())
+
+# One capture around one ping, read after it ended: the ring outlives it.
+fn capture_ping(session: @Session) -> Result<(), CheckFail>
+    let grant: CaptureGrant = start(session)?
+    var reader: CaptureReader = open_ring(@grant)?
+    let answered: bool = ping(session)
+    stop(session)?
+    if not answered
+        return Err(CheckFail.NoReply)
+    read_one_ping(@&reader)?
+    let _ = CapHandle.from_packed(grant.handle).close()
+    Ok(())
+
+fn run_allowed() -> Result<(), CheckFail>
+    let session: Session = attach_supervised()?
+    warm_up(@session)?
+    for i in 0..ROUNDS
+        capture_ping(@session)?
+        let round: i64 = i + 1
+        print("[capture_check] capture {round}: one echo request, one echo reply\n")
+    Ok(())
+
+fn run_denied() -> Result<(), CheckFail>
+    let session: Session = attach_supervised()?
+    let why: CheckFail = match start(@session)
+        Ok(_) => CheckFail.Allowed
+        Err(e) => e
+    if not why.is_denied()
+        return Err(why)
+    print("[capture_check] denied without INSPECT\n")
+    Ok(())
+
+# One capture of one ping, for a login: the exit status.
+fn run_once() -> i32
+    match capture_once()
+        Ok(_) =>
+            print("[capture_check] captured one ping\n")
+            0
+        Err(why) =>
+            if why.is_denied()
+                print("[capture_check] this login may not capture packets\n")
+            else
+                why.report()
+            EXIT_FAIL
+
+fn capture_once() -> Result<(), CheckFail>
+    let session: Session = attach_configured()?
+    warm_up(@session)?
+    capture_ping(@session)
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1 and args[1].eq(ONCE_FLAG)
+        return run_once()
+    let denied: bool = args.len > 1 and args[1].eq(DENIED_FLAG)
+    let ran: Result<(), CheckFail> = if denied then run_denied() else run_allowed()
+    match ran
+        Ok(_) =>
+            if not denied
+                print("[capture_check] done\n")
+        Err(why) =>
+            why.report()
+            return EXIT_FAIL
+    loop
+        sleep_ms(IDLE_MS)

@@ -3401,9 +3401,12 @@ The rights are the kernel's `u32` constants: a channel endpoint carries
 `CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64); the
 filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
 (4), `CAP_RIGHT_CREATE` (512), `CAP_RIGHT_DELETE` (1024) and `CAP_RIGHT_LIST`
-(2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`. The types a caller asks
+(2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`, and `CAP_RIGHT_INSPECT`
+(8192) on a service lets its holder observe it. The types a caller asks
 about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
-`CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12), `CAP_TYPE_RESOLVER` (14) and `CAP_TYPE_WIFI` (26).
+`CAP_TYPE_SERVICE` (10), `CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12),
+`CAP_TYPE_CLOCK` (13), `CAP_TYPE_RESOLVER` (14), `CAP_TYPE_HYPERVISOR` (19)
+and `CAP_TYPE_WIFI` (26).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -6390,7 +6393,7 @@ forked child (AGAST #4648).
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `poweroff` | `fn() -> Errno` | Commit pending changes and request ACPI S5. Returns only on failure, including `Perm` without POWER and `NoSys` on Linux. |
-| `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the console shell init passes it to, hold it); `NoSys` on Linux, whose programs do not restart their host |
+| `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the sessions of accounts granted `power`, hold it); `NoSys` on Linux, whose programs do not restart their host |
 
 ### os.uname
 

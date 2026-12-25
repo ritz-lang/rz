@@ -51,7 +51,7 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import broker.bundle { Bundle, DisplayAccess, bundle_for }
-import broker.registry { AppEntry, AudioPolicy, GpuPolicy, Registry, TERMINAL_PROGRAM }
+import broker.registry { AppEntry, AppGrants, AudioPolicy, GpuPolicy, Registry, TERMINAL_PROGRAM }
 import broker.request {
     ControlRequest, GpuFor, RequestError, parse_control_request,
 }
@@ -67,8 +67,10 @@ const SESSION_APPS: [3]StrView = ["prism-wm", "prismterm", "prism-launcher"]
 # prismd for a child's display connection. A host test supplies a mock; the
 # Harland process supplies `broker.io`.
 pub trait BrokerIo
-    # Start `program` with `args` (argv[1..]); Ok is its pid.
-    fn spawn(self: @&Self, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
+    # Start `program` with `args` (argv[1..]), holding those of `grants` the
+    # login's account has; Ok is its pid.
+    fn spawn(self: @&Self, program: StrView, args: Span<StrView>,
+             grants: AppGrants) -> Result<i32, Errno>
     # Ask prismd to give `pid` a connection and its buffers. Ok is the
     # connection id the broker revokes later. `app` is the registry id the
     # child was launched as, which its elevation endpoint speaks for.
@@ -247,6 +249,7 @@ struct Plan
     bundle: Bundle
     keeps_login: bool      # a user's app, not one of the session's own
     audio: AudioPolicy
+    grants: AppGrants
 
 # Where a request went: the pid that has it, and how.
 struct Dispatched
@@ -311,7 +314,7 @@ impl<I: BrokerIo> Session<I>
         text: StrView
     ) -> Result<LaunchReply, LaunchError>
         let request: ControlRequest = self.check(from_pid, text)?
-        self.launch(request)
+        self.launch(from_pid, request)
 
     # The request `text` is, when `from_pid` may send one.
     pub fn check(self: @&Session<I>, from_pid: i32,
@@ -322,11 +325,12 @@ impl<I: BrokerIo> Session<I>
             Ok(r) => Ok(r)
             Err(e) => Err(LaunchError.BadRequest(e))
 
-    # Start the program `request` names. A request that names none, Lock,
+    # Start the program `request` of the child `from_pid` names. A request that names none, Lock,
     # Gpu, TakeOpens, ForceQuit or LogOut, is Err(NotALaunch): the caller
     # answers those.
-    pub fn launch(self: @&Session<I>, request: ControlRequest) -> Result<LaunchReply, LaunchError>
-        let reply: Dispatched = self.dispatch(request)?
+    pub fn launch(self: @&Session<I>, from_pid: i32,
+                  request: ControlRequest) -> Result<LaunchReply, LaunchError>
+        let reply: Dispatched = self.dispatch(from_pid, request)?
         self.next_request += 1
         Ok(LaunchReply { request: self.next_request, pid: reply.pid, how: reply.how })
 
@@ -536,9 +540,10 @@ impl<I: BrokerIo> Session<I>
                     Errno.Child => None
                     _ => Some(SessionError.Reap(e))
 
-    # Start what `request` asks for. An opened file is the app's last
+    # Start what `request` of `from_pid` asks for. An opened file is the app's last
     # argument; the request owns its text until the spawn has copied it.
-    fn dispatch(self: @&Session<I>, request: ControlRequest) -> Result<Dispatched, LaunchError>
+    fn dispatch(self: @&Session<I>, from_pid: i32,
+                request: ControlRequest) -> Result<Dispatched, LaunchError>
         match request
             ControlRequest.Launch { app } =>
                 let plan: Plan = self.plan_for_id(app)?
@@ -551,12 +556,27 @@ impl<I: BrokerIo> Session<I>
                     Some(pid) => Ok(Dispatched { pid: pid, how: Delivery.Sent })
                     None => self.launch_plan(plan, Extra.File(path.as_view()))
             ControlRequest.Run { line } =>
-                let plan: Plan = self.plan_for_terminal()?
+                var plan: Plan = self.plan_for_terminal()?
+                plan.grants = self.line_grants(from_pid, plan.grants)
                 self.launch_plan(plan, Extra.Line(line.as_view()))
             ControlRequest.Lock | ControlRequest.TakeOpens | ControlRequest.LogOut =>
                 Err(LaunchError.NotALaunch)
             ControlRequest.Gpu { who } => Err(LaunchError.NotALaunch)
             ControlRequest.ForceQuit { pid } => Err(LaunchError.NotALaunch)
+
+    # Which of the terminal's `grants` a command line `from_pid` sent runs
+    # with. The session's own programs send what the user typed, so theirs
+    # has them all. An app chooses its line itself, so that has only those
+    # the app's own entry lists too.
+    fn line_grants(self: @&Session<I>, from_pid: i32, grants: AppGrants) -> AppGrants
+        let sender: @SessionChild = match self.child(from_pid)
+            Some(c) => c
+            None => return AppGrants.none()
+        if not sender.keeps_login
+            return grants
+        match self.registry.find(sender.app.as_view())
+            Some(entry) => grants.shared_with(entry.grants)
+            None => AppGrants.none()
 
     # The pid of the running child of `app` that takes opens, once `path`
     # was sent to it; None when there is none or the send failed, and the
@@ -615,7 +635,7 @@ impl<I: BrokerIo> Session<I>
             Extra.Line(line) => args.push("--hold") and args.push("-e") and args.push(line)
         if not pushed
             return Err(LaunchError.Spawn(Errno.NoMem))
-        let pid: i32 = match self.io.spawn(program, span_from_vec(@args))
+        let pid: i32 = match self.io.spawn(program, span_from_vec(@args), plan.grants)
             Ok(p) => p
             Err(e) => return Err(LaunchError.Spawn(e))
         # Before the connection: the child waits for its display on stdin,
@@ -684,4 +704,5 @@ fn plan_for(entry: @AppEntry) -> Plan
         bundle: bundle_for(entry),
         keeps_login: entry.role.is_user_app(),
         audio: entry.audio,
+        grants: entry.grants,
     }

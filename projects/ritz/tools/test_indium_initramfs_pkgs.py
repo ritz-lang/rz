@@ -72,7 +72,7 @@ BOOT_CONSUMERS = tuple(
         "test_deckard_monorepo_boot.sh",
         "test_resolvd_boot.sh", "test_resolve_boot.sh", "test_svcd_boot.sh",
         "test_wifi_boot.sh",
-        "test_netd_svcd_boot.sh", "test_nic_handover_boot.sh", "test_exchange_handover_boot.sh",
+        "test_netd_svcd_boot.sh", "test_netd_capture_boot.sh", "test_nic_handover_boot.sh", "test_exchange_handover_boot.sh",
         "test_netd_swap_live_boot.sh", "test_netd_crash_boot.sh",
         "test_login_boot.sh",
         "test_fbcon_boot.sh", "test_splash_boot.sh", "test_ps2_boot.sh", "test_usb_boot.sh",
@@ -338,6 +338,7 @@ def test_indium_declares_init_and_setup_and_each_moved_program_ships_from_its_ow
         "/bin/svcd": ("harland/svc", "svcd"),
         "/test/svc_probe": ("harland/svc", "svc_probe"),
         "/test/netd_check": ("harland/svc", "netd_check"),
+        "/test/capture_check": ("harland/svc", "capture_check"),
     }
     got = {p: (paths[p].package, paths[p].bin) for p in want if p in paths}
     assert got == want
