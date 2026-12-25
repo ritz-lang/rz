@@ -24,8 +24,8 @@ import lib.manifest_types { Profile, string_at }
 import lib.object_cache { ObjectCache }
 import src.guest_build {
     Archive, ModuleSteps, Plan, RunError, RunReport, SkippedBin, Step, Toolchain,
-    guest_object_cache, harland_toolchain, image_toolchain, plan_build, plan_one_bin, run_program,
-    run_program_in
+    guest_object_cache, harland_toolchain, image_toolchain, plan_build, plan_one_bin,
+    plan_test_binary, run_program, run_program_in
 }
 import src.guest_progress { Progress, Stamps }
 import src.new { Host, Kind, Layout, NewRequest }
@@ -713,6 +713,8 @@ fn test_plan_build_hands_the_compiler_each_dependency_and_compiles_its_modules()
     want_main.push_str(" --dep greet=")
     want_main.push_str(greet_src.as_view())
     want_main.push_str(" --dep app=")
+    want_main.push_str(app_src.as_view())
+    want_main.push_str(" --source-root ")
     want_main.push_str(app_src.as_view())
     let greet_ll: String = out(a, "greet.src.hello.ll")
     assert lines.len == 6, "main and greet.hello compiled and assembled, one link, the program"
@@ -1547,4 +1549,86 @@ fn test_plan_run_through_misses_after_the_compiler_changes() -> i32
 
     assert rebuilt.cached == 0, "no object of the old compiler"
     assert rebuilt.steps_run() == 11, "everything compiled again"
+    0
+
+# The deepest entry of the `:`-joined `include` that holds `source`, the root
+# ritz1 names `source`'s private symbols below; "" when none does.
+fn deepest_holding(include: StrView, source: StrView) -> StrView
+    var best: StrView = ""
+    var rest: StrView = include
+    while rest.len > 0
+        let colon: i64 = rest.find_byte(':')
+        let entry: StrView = rest.take(colon)
+        if entry.len > best.len and source.starts_with(entry)
+            if source.len > entry.len and source.get(entry.len) == ('/' as u8)
+                best = entry
+        if colon >= rest.len
+            break
+        rest = rest.skip(colon + 1)
+    best
+
+# For each compile of `source` in `plan`, `|`-joined: the -I entry ritz1 keys
+# its private symbols on, the whole -I, and whether it passes
+# `--source-root root`.
+fn compiles_of(plan: @Plan, source: StrView, root: StrView) -> String
+    var out: String = string_new()
+    for i in 0..plan.steps.len
+        let argv: @Vec<String> = @plan.steps[i].argv
+        if argv.len < 2 or not string_at(argv, 1).eq(source)
+            continue
+        var include: StrView = ""
+        var rooted: bool = false
+        for j in 0..argv.len - 1
+            if string_at(argv, j).eq("-I")
+                include = string_at(argv, j + 1)
+            if string_at(argv, j).eq("--source-root") and string_at(argv, j + 1).eq(root)
+                rooted = true
+        let key: StrView = deepest_holding(include, source)
+        format_into(@&out, "key={key} -I {include} rooted={rooted}|")
+    out
+
+# A module a test imports by its bare name through a source root is compiled
+# with the -I of the package build, whose object the test links: ritz1 names
+# a private symbol after the path below the -I root holding its file, so a
+# root only the test added would give the module other private names there.
+[[test]]
+fn test_plan_test_binary_compiles_a_module_with_the_package_builds_search() -> i32
+    let root: String = fresh_root("twin")
+    let r: StrView = root.as_view()
+    var toml: String = string_from("[package]\nname = \"twin\"\nsources = [\"lib\"]\n")
+    toml.push_str("[[bin]]\nname = \"twin\"\nentry = \"main::main\"\n")
+    toml.push_str("target_os = \"harland\"\n")
+    put(r, "twin/ritz.toml", toml.as_view())
+    put(r, "twin/lib/main.ritz", "import lib.helper\n")
+    put(r, "twin/lib/helper.ritz", "fn hidden() -> i32\n    4\n")
+    put(r, "twin/test/test_twin.ritz", "import helper\n")
+    let dir: String = path_join(r, "twin")
+    let lib: String = path_join(dir.as_view(), "lib")
+    let helper: String = path_join(lib.as_view(), "helper.ritz")
+    let test_file: String = path_join(dir.as_view(), "test/test_twin.ritz")
+    let tools: Toolchain = harland_toolchain()
+    var built: String = string_new()
+    var tested: String = string_new()
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            let debug: Profile = m.package().build_profile("")
+            match plan_build(@m, @tools, @debug)
+                Ok(plan) => built = compiles_of(@plan, helper.as_view(), lib.as_view())
+                Err(e) => eprint("{e.message().as_view()}\n")
+            match plan_test_binary(@m, @tools, test_file.as_view())
+                Ok(plan) => tested = compiles_of(@plan, helper.as_view(), lib.as_view())
+                Err(e) => eprint("{e.message().as_view()}\n")
+        Err(e) => eprint("{e.message()}\n")
+    remove_dir_all(r)
+
+    assert built.len() > 0, "the package build compiles lib/helper.ritz"
+    assert tested.len() > 0, "the test build compiles it too, found by its bare name"
+    assert built.contains(" rooted=true|"), "the package build names lib as a source root"
+    assert not tested.contains("rooted=false"), "and so does the test build"
+    var key: String = string_from("key=")
+    key.push_str(dir.as_view())
+    key.push_str(" -I ")
+    # Were lib an -I root, it would be the deepest one holding helper.
+    assert built.as_view().starts_with(key.as_view()), "the package build keys helper on twin/"
+    assert tested.as_view().starts_with(key.as_view()), "and so does the test build"
     0
