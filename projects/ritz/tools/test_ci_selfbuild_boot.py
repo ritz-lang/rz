@@ -178,7 +178,7 @@ def test_the_netd_restart_boot_checks_the_debug_netd_it_builds():
     assert_rows(in_order, [
         ("script", (script, "guest_reference_need\n", "guest_reference_start ", "\nqemu-system-x86_64 ",
                     "guest_reference_wait", 'guest_reference_verdict "harland/tools/test_netd_restart_boot.sh netd-sha256"')),
-        ("guest", (guest, 'run_ok("rz build"', "report_hash()?", 'run_program("svc"', 'run_ok("pkgsign"')),
+        ("guest", (guest, 'run_ok("rz build"', "report_hash()?", "start_svc(@restart)", 'run_ok("pkgsign"')),
         ("line", (guest, "fn report_hash", '"SELFBUILD_SHA256 {sha')),
     ])
     assert "netd)" not in (REPO / SCRIPT).read_text(), "test_selfbuild_boot.sh has no debug netd target"

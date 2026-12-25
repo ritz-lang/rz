@@ -1,0 +1,149 @@
+# name_check: the clients of tools/test_service_names_boot.sh, one role a
+# service, each with the capabilities its manifest lists.
+#
+#     client      may connect to the test service and administer svcd: it
+#                 hands the name over with `svc handover` while it holds a
+#                 channel, and has the last server exit
+#     guest       may connect to svcd.admin, without the swap right
+#     stranger    holds no SERVICE capability
+#
+# Each prints `[name_check] ROLE: done`, or the first check that failed.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect, service_connect_within, service_handover, service_serve }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_secs, sleep_ms }
+import name_echo { ECHO_NAME, EXIT_WORD }
+import run_svc { run_svc }
+import svc_admin { ADMIN_SERVICE }
+
+const PATIENCE_SECS: i64 = 30
+# svc's exit statuses (src/svc.ritz).
+const SVC_PASSED: i32 = 0
+const SVC_FAILED: i32 = 1
+# Both builds must be up before a handover has a standby to go to.
+const HANDOVER_TRIES: i64 = 60
+const HANDOVER_PAUSE_MS: i64 = 500
+# How long the kernel may take to free the name of a server that exits.
+const FREED_TRIES: i64 = 100
+const FREED_PAUSE_MS: i64 = 100
+
+pub fn main(args: Span<StrView>) -> i32
+    let role: StrView = if args.len > 1 then args[1] else ""
+    let done: Result<(), StrView> = match role
+        "client" => client()
+        "guest" => guest()
+        "stranger" => stranger()
+        _ => Err("no such role")
+    match done
+        Ok(_) =>
+            print("[name_check] {role}: done\n")
+            0
+        Err(why) =>
+            print("[name_check] {role}: FAILED: {why}\n")
+            1
+
+fn patience() -> Duration
+    duration_secs(PATIENCE_SECS)
+
+fn client() -> Result<(), StrView>
+    let old: CapHandle = connect()?
+    let first: String = ask(@old, "who")?
+    refused("serving with a connect capability", service_serve(ECHO_NAME))?
+    refused("a handover with a connect capability", service_handover(ECHO_NAME))?
+    hand_over()?
+    let new: CapHandle = connect()?
+    let second: String = ask(@new, "who")?
+    if second.as_view().eq(first.as_view())
+        return Err("a connect after the handover reached the old server")
+    still_from(@old, first.as_view())?
+    print("[name_check] handed over from {first.as_view()} to {second.as_view()}\n")
+    # The new server's exit frees the name; the old one no longer has it.
+    tell(@new, EXIT_WORD)?
+    freed()?
+    still_from(@old, first.as_view())
+
+# `server`'s channel must still reach `build`.
+fn still_from(server: @CapHandle, build: StrView) -> Result<(), StrView>
+    let answer: String = ask(server, "who")?
+    if not answer.as_view().eq(build)
+        return Err("the old channel no longer reaches the old server")
+    Ok(())
+
+fn guest() -> Result<(), StrView>
+    if svc_handover()? != SVC_FAILED
+        return Err("svcd heard a client without the swap right")
+    refused("connecting to a name it has no capability for", service_connect(ECHO_NAME))
+
+fn stranger() -> Result<(), StrView>
+    refused("serving", service_serve(ECHO_NAME))?
+    refused("connecting", service_connect(ECHO_NAME))?
+    refused("a handover", service_handover(ECHO_NAME))?
+    refused("connecting to svcd", service_connect(ADMIN_SERVICE))?
+    if svc_handover()? != SVC_FAILED
+        return Err("svc reached svcd without a capability")
+    Ok(())
+
+fn connect() -> Result<CapHandle, StrView>
+    match service_connect_within(ECHO_NAME, patience())
+        Ok(channel) => Ok(channel)
+        Err(e) =>
+            print("[name_check] connect: {e.name()}\n")
+            Err("no channel to the test service")
+
+fn tell(server: @CapHandle, word: StrView) -> Result<(), StrView>
+    var msg: Message = Message.new(0)
+    let _ = msg.set_text(word)
+    match send(server, @msg)
+        Ok(_) => Ok(())
+        Err(_) => Err("the server's channel is closed")
+
+# The build that answers `word` on `server`.
+fn ask(server: @CapHandle, word: StrView) -> Result<String, StrView>
+    tell(server, word)?
+    var msg: Message = Message.new(0)
+    match recv_within(server, @&msg, patience())
+        Ok(_) => Ok(string_from(msg.text().unwrap_or("")))
+        Err(_) => Err("the server did not answer")
+
+# `svc handover` of the test service's name: svc's exit status.
+fn svc_handover() -> Result<i32, StrView>
+    let argv: [3]StrView = ["svc", "handover", ECHO_NAME]
+    run_svc(@argv)
+
+# Have svcd hand the name over, once its standby is up.
+fn hand_over() -> Result<(), StrView>
+    for _ in 0..HANDOVER_TRIES
+        if svc_handover()? == SVC_PASSED
+            return Ok(())
+        sleep_ms(HANDOVER_PAUSE_MS)
+    Err("svcd made no handover")
+
+fn freed() -> Result<(), StrView>
+    for _ in 0..FREED_TRIES
+        match service_connect(ECHO_NAME)
+            Ok(channel) =>
+                let _ = channel.close()
+            Err(e) =>
+                return match e
+                    NoDev => Ok(())
+                    _ => Err("the name of an exited server is not free")
+        sleep_ms(FREED_PAUSE_MS)
+    Err("a server's exit left it the name")
+
+# `what` must fail with Perm.
+fn refused<T>(what: StrView, r: Result<T, Errno>) -> Result<(), StrView>
+    match r
+        Ok(_) =>
+            print("[name_check] LEAK: {what} was allowed\n")
+            Err("a capability it does not hold")
+        Err(e) =>
+            print("[name_check] {what}: {e.name()}\n")
+            match e
+                Perm => Ok(())
+                _ => Err("refused, but not for want of a capability")
