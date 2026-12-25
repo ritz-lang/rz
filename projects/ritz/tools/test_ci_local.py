@@ -40,8 +40,10 @@ import ci_local  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 # main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS,
-# else rz.toml's [build] max_jobs.
-BUILD_ALL = './rz build --all ${RZ_GATE_JOBS:+-j "$RZ_GATE_JOBS"}'
+# else rz.toml's [build] max_jobs; and the job's share of the host to follow
+# when ci_local --parallel writes one.
+BUILD_ALL = ('./rz build --all ${RZ_GATE_JOBS:+-j "$RZ_GATE_JOBS"} '
+             '${RZ_GATE_JOBS_FILE:+--jobs-file "$RZ_GATE_JOBS_FILE"}')
 
 
 # --------------------------------------------------------------------------
@@ -2074,9 +2076,36 @@ def test_the_gate_builds_every_package_under_ritz1():
     m = re.search(r"^build-all-ritz1:.*\n((?:\t.*\n)+)", makefile, re.M)
     assert m, "projects/ritz/Makefile has no build-all-ritz1 target"
     for compiler in ("ritz1_bootstrap", "ritz1"):
-        # --all and nothing after it but the gate's -j.
-        assert re.search(rf"\./rz build --all --compiler {compiler}( \$\(GATE_J\))?$",
+        # --all and nothing after it but the gate's -j and jobs file.
+        assert re.search(rf"\./rz build --all --compiler {compiler}( \$\(SWEEP_J\))?$",
                          m.group(1), re.M), (compiler, m.group(1))
+
+
+@pytest.mark.integration
+def test_the_build_sweeps_follow_their_jobs_share(tmp_path):
+    """Every `rz build --all` of the gate gets its job's -j, and the file its
+    share is rewritten in; with neither set, rz's own default."""
+    build = next(s for s in ci_local.load_steps()
+                 if s.job == "build-all" and s.name == "Build workspace")
+    rz = tmp_path / "rz"
+    rz.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > argv\n')
+    rz.chmod(0o755)
+    share = str(tmp_path / "share")
+    for knobs, flags in (
+            ({"RZ_GATE_JOBS": "3", ci_local.JOBS_FILE_ENV: share},
+             ["-j", "3", "--jobs-file", share]),
+            ({"RZ_GATE_JOBS": "3"}, ["-j", "3"]),
+            ({}, [])):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("RZ_GATE_JOBS", ci_local.JOBS_FILE_ENV, "MAKEFLAGS")} | knobs
+        subprocess.run(["bash", "-e", "-c", build.run], cwd=tmp_path, env=env, check=True)
+        assert (tmp_path / "argv").read_text().split("\n")[:-1] == ["build", "--all", *flags]
+        plan = subprocess.run(["make", "-n", "build-all-ritz1"], env=env, text=True, check=True,
+                              cwd=ci_local.REPO_ROOT / "projects/ritz", capture_output=True)
+        sweeps = [line.split("./rz ")[1].split() for line in plan.stdout.splitlines()
+                  if "./rz build --all" in line]
+        assert sweeps == [["build", "--all", "--compiler", c, *flags]
+                          for c in ("ritz1_bootstrap", "ritz1")]
 
 
 @pytest.mark.integration

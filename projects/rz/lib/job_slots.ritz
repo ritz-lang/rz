@@ -7,28 +7,71 @@
 # byte back when a compile ends. Whoever starts the builds
 # (projects/indium/tools/package_pool.py) makes the FIFO and fills it.
 #
-# A build that forks its own parts shares its slots among them the same way,
-# with no name: they inherit the pipe that holds the bytes (SpareSlots).
+# A build that forks its own parts, and a sweep that forks its packages'
+# builds, share slots among them the same way with no name: they inherit a
+# file with a byte for each slot, and a slot is taken by locking its byte
+# (SpareSlots). The kernel unlocks what a process held when it dies, once the
+# compiles it started have ended too.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, TryRead, fd_open, pipe, O_CLOEXEC, O_RDWR }
+import ritzlib.fd { Fd, TryRead, fd_open, memfd_create, O_CLOEXEC, O_RDWR }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.linux.range_lock { RangeLocks }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 # The variable that names the shared FIFO.
 pub const JOB_SLOTS_ENV: StrView = "RZ_JOB_SLOTS"
 
+const MFD_CLOEXEC: i32 = 1
+
+# The ceiling of a build that only its shared slots bound.
+const NO_CEILING: i64 = 1048576
+
+# The slots a build has locked in the file of a SpareSlots.
+struct LockedSlots
+    locks: RangeLocks
+    held: Vec<i64>          # the byte of each
+
+impl LockedSlots
+    # Lock a slot nobody holds; false when there is none.
+    fn take(self: @&LockedSlots) -> bool
+        let count: i64 = self.locks.len().unwrap_or(0)
+        for slot in 0..count
+            if self.holds(slot)
+                continue
+            if self.locks.try_lock(slot, 1).unwrap_or(false)
+                self.held.push(slot)
+                return true
+        false
+
+    # Locking a byte twice succeeds, so a slot already held is not a free one.
+    fn holds(self: @LockedSlots, slot: i64) -> bool
+        for i in 0..self.held.len()
+            if self.held.get(i) == slot
+                return true
+        false
+
+    # Unlock the slot taken last. Call only while one is held.
+    fn put(self: @&LockedSlots)
+        let slot: i64 = self.held.pop()
+        match self.locks.unlock(slot, 1)
+            Ok(_) => pass
+            Err(_) => pass
+
 # Where a build's unused slots are.
 enum Spare
-    Unshared            # nowhere: a build alone only counts to its ceiling
-    Named(Fd)           # in the FIFO a name led to, which this build closes
-    Inherited(Pipe)     # in the pipe of a SpareSlots, which closes it
+    Unshared                # nowhere: a build alone only counts to its ceiling
+    Named(Fd)               # in the FIFO a name led to, which this build closes
+    Inherited(LockedSlots)  # in the file of a SpareSlots
 
 # The compile slots of one build. Its drop puts back every slot it took.
 pub struct JobSlots
     ceiling: i64            # most compiles at once, >= 1
     spare: Spare
-    taken: i64              # bytes this build holds
+    taken: i64              # slots this build holds besides its first
 
 # Take one byte out of `fifo`; false when it holds none.
 fn take_slot(fifo: @Fd) -> bool
@@ -50,13 +93,12 @@ fn put_slot(fifo: @Fd)
 impl Drop for JobSlots
     fn drop(self: @&JobSlots)
         self.settle(0)
-        match self.spare
+        match @self.spare
             Named(fifo) =>
                 var open: Fd = fifo
-                match open.close()
-                    Ok(_) => pass
-                    Err(_) => pass
-            _ => pass
+                open.close_quiet()
+            Unshared => pass
+            Inherited(_) => pass
 
 impl JobSlots
     # The slots of a build that shares with no other. A `ceiling` below 1 is 1.
@@ -74,17 +116,20 @@ impl JobSlots
         fifo.set_nonblocking(true)?
         Ok(slots)
 
-    # Whether another compile may start beside the `running` ones. True for
-    # one past the first means its slot is taken: start it, or `settle`.
+    # Whether another compile may start beside the `running` ones, on a slot
+    # already held if one is unused. True for one past the first means its
+    # slot is taken: start it, or `settle`.
     pub fn admit(self: @&JobSlots, running: i64) -> bool
         if running < 1
             return true
         if running >= self.ceiling
             return false
-        let took: bool = match self.spare
+        if self.taken >= running
+            return true
+        let took: bool = match @&self.spare
             Unshared => return true
-            Named(fifo) => take_slot(@fifo)
-            Inherited(pipe) => take_slot(@pipe.read)
+            Named(fifo) => take_slot(fifo)
+            Inherited(slots) => slots.take()
         if took
             self.taken += 1
         took
@@ -97,44 +142,65 @@ impl JobSlots
         let needed: i64 = if running < 1 then 0 else running - 1
         while self.taken > needed
             self.taken -= 1
-            match self.spare
+            match @&self.spare
                 Unshared => pass
-                Named(fifo) => put_slot(@fifo)
-                Inherited(pipe) => put_slot(@pipe.write)
+                Named(fifo) => put_slot(fifo)
+                Inherited(slots) => slots.put()
         self.taken < before
 
 # The unused slots of a build that shares them among the processes it forks:
-# a pipe that holds a byte for each, which they inherit. The build closes it
-# once they have ended.
+# a file with a byte for each, which they inherit. The build closes it once
+# they have ended.
 pub struct SpareSlots
-    pipe: Pipe
+    file: Fd
 
 impl SpareSlots
-    # `count` unused slots. Err when there is no pipe that would hold them.
+    # `count` unused slots. Err when there is no file to hold them.
     pub fn holding(count: i64) -> Result<SpareSlots, Errno>
-        var spare: SpareSlots = SpareSlots { pipe: pipe()? }
-        match spare.fill(count)
+        var spare: SpareSlots = SpareSlots { file: memfd_create("rz-job-slots", MFD_CLOEXEC)? }
+        match spare.resize(count)
             Ok(_) => Ok(spare)
             Err(e) =>
                 spare.close()
                 Err(e)
 
-    # Neither end waits: an empty pipe is no slot, and one too small for
-    # `count` bytes is an error where a write that waited would never end.
-    fn fill(self: @SpareSlots, count: i64) -> Result<(), Errno>
-        self.pipe.read.set_nonblocking(true)?
-        self.pipe.write.set_nonblocking(true)?
-        for _ in 0..count
-            self.pipe.write.write_str("+")?
-        Ok(())
+    # Have `count` slots from here on. One past the count that a process
+    # holds is its until it puts it back, and then is gone. Err, with the
+    # count as it was, for a negative one.
+    pub fn resize(self: @SpareSlots, count: i64) -> Result<(), Errno>
+        self.file.truncate(count)
 
     # At most `ceiling` slots for one of the processes, or for the build that
-    # forks them: every one past its first out of these.
-    pub fn slots(self: @SpareSlots, ceiling: i64) -> JobSlots
+    # forks them: every one past its first out of these. Err when the file
+    # does not open again: each JobSlots needs an opening of its own to lock
+    # with.
+    pub fn slots(self: @SpareSlots, ceiling: i64) -> Result<JobSlots, Errno>
+        var path: String = string_new()
+        format_into(@&path, "/proc/self/fd/{self.file.raw()}")
+        let locks: RangeLocks = RangeLocks.open(path.as_view())?
         var slots: JobSlots = JobSlots.alone(ceiling)
-        slots.spare = Spare.Inherited(self.pipe)
-        slots
+        slots.spare = Spare.Inherited(LockedSlots { locks: locks, held: vec_new<i64>() })
+        Ok(slots)
 
-    # Close the pipe. Call once every process that took from it has ended.
+    # The slots of the processes themselves: one for each started past the
+    # first.
+    pub fn workers(self: @SpareSlots) -> Result<JobSlots, Errno>
+        self.slots(NO_CEILING)
+
+    # Close this process's hold on the file.
     pub fn close(self: @&SpareSlots)
-        self.pipe.close_quiet()
+        self.file.close_quiet()
+
+# What bounds the module compiles of one build.
+pub struct JobShare
+    ceiling: i64                # most at once, >= 1
+    spare: Option<SpareSlots>   # where each past the first gets its slot, when shared
+
+impl JobShare
+    # A build with `ceiling` compiles to itself.
+    pub fn alone(ceiling: i64) -> JobShare
+        JobShare { ceiling: ceiling, spare: None }
+
+    # One of the builds that share `spare`: as many as it finds slots for.
+    pub fn of(spare: SpareSlots) -> JobShare
+        JobShare { ceiling: NO_CEILING, spare: Some(spare) }

@@ -84,7 +84,7 @@ every knob a tool reads, and the host's boot pool is split between the jobs
 that boot, so concurrent jobs do not each size themselves for the whole host.
 The knobs are fixed when a job starts; its jobs file (JOBS_FILE_ENV) is
 rewritten with its share as the other jobs start and exit, for a tool that
-can widen as it runs (rz's package sweep). `--fail-fast`
+can widen as it runs (rz's package sweeps). `--fail-fast`
 works across groups: a failing step in one job's group SIGTERMs the others.
 Each job's output goes to its own log section (the `[<step>] END <iso> <secs>s`
 lines stay), and the run ends with the concurrent wall time. The caller is
@@ -767,8 +767,9 @@ def job_share(total: int, running: int) -> int:
 
 
 # The file holding a running job's share, rewritten as the other jobs start
-# and exit (`--parallel`).  main.yml's Test workspace hands it to `rz test
-# --all --jobs-file`, which widens its pool when it is left alone on the host.
+# and exit (`--parallel`).  main.yml's Build workspace and Test workspace, and
+# `make build-all-ritz1`, hand it to `rz build --all` and `rz test --all` as
+# --jobs-file: a sweep widens when it is left alone on the host.
 JOBS_FILE_ENV = "RZ_GATE_JOBS_FILE"
 
 

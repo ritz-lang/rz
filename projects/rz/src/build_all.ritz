@@ -1,5 +1,6 @@
 # build_all.ritz - `rz build --all`: schedule every workspace package
-# on at most -j workers, releasing each package's buffered output in project
+# on at most -j workers, which share the compile slots no other worker needs
+# (src.sweep_slots), releasing each package's buffered output in project
 # order, then print rz0's verdict and exit with its status.
 #
 # Each package runs in its own forked worker (a build_one call) whose stdout
@@ -21,12 +22,14 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
 import ritzlib.instant { Instant }
 import ritzlib.time { sleep_ms }
+import lib.job_slots { JobShare }
 import src.clock { stamp, start_clock }
 import src.build_one { BuildRequest, Compiler, build_one, compiler_from_text, compiler_text }
 import src.build_proc { capture_open, capture_read }
 import src.graph { WorkspaceGraph, build_graph }
-import src.jobs { default_jobs, resolve_jobs }
+import src.jobs { JobsFile, default_jobs, resolve_jobs }
 import src.schedule { Edge, Printer, Scheduler, printer_new, scheduler_new }
+import src.sweep_slots { SweepSlots }
 import src.workspace { discover_projects }
 
 # One package's captured output: where it starts and how long it is in the
@@ -82,10 +85,11 @@ pub struct SweepMode
     release: bool
     use_cache: bool
 
-# Fork a worker that builds `unit`. stdout and stderr are the capture fds; in
-# merged mode they are the same memfd, as rz0's parallel unit merges them.
+# Fork a worker that builds `unit`, its compiles bounded by `share`. stdout
+# and stderr are the capture fds; in merged mode they are the same memfd, as
+# rz0's parallel unit merges them.
 fn launch(unit: i64, project_dir: StrView, mode: SweepMode, compiler: Compiler,
-          merged: bool) -> Result<Slot, Errno>
+          merged: bool, share: JobShare) -> Result<Slot, Errno>
     var out: Fd = worker_capture()
     if not out.valid()
         return Err(Errno.NoMem)
@@ -105,12 +109,9 @@ fn launch(unit: i64, project_dir: StrView, mode: SweepMode, compiler: Compiler,
                         out.dup_to(2)
                     else
                         err.dup_to(2)
-                    # One module compiler at a time per worker: the sweep's
-                    # -j is the ceiling on concurrent compiler processes, so
-                    # a per-package pool would multiply it.
                     let code: i32 = build_one(BuildRequest {
                         project_dir: project_dir, release: mode.release, compiler: compiler,
-                        jobs: 1, use_cache: mode.use_cache, target_os: None,
+                        jobs: share, use_cache: mode.use_cache, target_os: None,
                         bin: None })
                     sys_exit(code)
                     return Err(Errno.Other(0))
@@ -163,17 +164,18 @@ fn emit_released(sched: @&Scheduler, printer: @&Printer, caps: @&Captures,
         let ready: i64 = released.get(k)
         emit_unit(ready, projects, compiler, merged, caps, sched.exit_at(ready))
 
-# Launch every unit the scheduler has ready and a worker slot for, recording
+# Launch every unit the scheduler has ready and `workers` a slot for, recording
 # each in `slots`. A worker that cannot start is a failed unit, released at
 # once so the in-order printer is not held behind it.
 fn start_ready(sched: @&Scheduler, printer: @&Printer, slots: @&Vec<Slot>,
                caps: @&Captures, projects: @Vec<String>, mode: SweepMode,
-               compiler: Compiler, merged: bool)
-    loop
+               compiler: Compiler, merged: bool, workers: @&SweepSlots)
+    while sched.can_start() and workers.admit(sched.running)
         match sched.start()
             Some(unit) =>
                 let dir: String = path_join("projects", projects[unit].as_view())
-                match launch(unit, dir.as_view(), mode, compiler, merged)
+                match launch(unit, dir.as_view(), mode, compiler, merged,
+                             workers.share())
                     Ok(slot) => slots.push(slot)
                     Err(_) =>
                         eprint("rz: could not start a build worker\n")
@@ -236,18 +238,21 @@ fn join_ids(projects: @Vec<String>, which: @Vec<i64>) -> String
     out
 
 # Print the parallel sweep's timing line (rz0 prints it only when -j > 1).
-fn print_built(n: i64, jobs: i64, started: Instant)
+fn print_built(n: i64, workers: @SweepSlots, started: Instant)
     let elapsed: i64 = started.elapsed().as_millis()
     let whole: i64 = elapsed / 1000
     let tenths: i64 = (elapsed % 1000) / 100
     let st: String = stamp()
-    print("{st.as_view()}rz: built {n} project(s) on {jobs} worker(s) in {whole}.{tenths}s\n")
+    let count: String = workers.count_text()
+    print("{st.as_view()}rz: built {n} project(s) on {count.as_view()} worker(s) ")
+    print("in {whole}.{tenths}s\n")
 
-# Discover, schedule and build every workspace package. Returns the sweep's
+# Discover, schedule and build every workspace package, on a worker count
+# `jobs_flag` (--jobs-file) may change as it runs. Returns the sweep's
 # exit status: 0 all passed, 1 a build failed, 3 every failure was a missing
-# tool, 2 a bad -j, and 1 for a discovery or dependency-cycle error.
-pub fn cmd_build_all(cli_jobs: Option<i64>, compiler_name: Option<StrView>,
-                     mode: SweepMode) -> i32
+# tool, 2 a bad -j or --jobs-file, and 1 for a discovery or dependency-cycle error.
+pub fn cmd_build_all(cli_jobs: Option<i64>, jobs_flag: Option<StrView>,
+                     compiler_name: Option<StrView>, mode: SweepMode) -> i32
     let compiler: Compiler = match compiler_name
         Some(name) =>
             match compiler_from_text(name)
@@ -272,26 +277,36 @@ pub fn cmd_build_all(cli_jobs: Option<i64>, compiler_name: Option<StrView>,
         Err(e) =>
             eprint("{e.message()}\n")
             return 2
+    let jobs_file: JobsFile = match JobsFile.from_flag(jobs_flag)
+        Ok(f) => f
+        Err(e) =>
+            eprint("{e.message()}\n")
+            return 2
     let graph: WorkspaceGraph = match build_graph("projects", @projects)
         Ok(g) => g
         Err(e) =>
             eprint("{e.message()}\n")
             return 1
-    run_sweep(@projects, @graph, jobs, mode, compiler)
+    let merged: bool = jobs > 1 or jobs_flag.is_some()
+    var workers: SweepSlots = match SweepSlots.open(jobs, jobs_file)
+        Ok(w) => w
+        Err(e) =>
+            eprint("rz: cannot share compile slots: {e.message()}\n")
+            return 1
+    run_sweep(@projects, @graph, merged, @&workers, mode, compiler)
 
 # Run the sweep: launch workers as the scheduler allows, reap them, release
 # each package's output in order, and print rz0's verdict. Returns its exit
 # status, or 1 for a dependency cycle.
-fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, jobs: i64,
-             mode: SweepMode, compiler: Compiler) -> i32
+fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, merged: bool,
+             workers: @&SweepSlots, mode: SweepMode, compiler: Compiler) -> i32
     # Before any worker is forked, so each child stamps against this origin.
     start_clock()
     let n: i64 = projects.len()
     var edges: Vec<Edge> = vec_new<Edge>()
     for k in 0..graph.edge_count()
         edges.push(graph.edge(k))
-    let merged: bool = jobs > 1
-    var sched: Scheduler = scheduler_new(n, edges, jobs)
+    var sched: Scheduler = scheduler_new(n, edges, workers.first)
     var printer: Printer = printer_new(n)
     var caps: Captures = captures_new(n)
     var slots: Vec<Slot> = vec_new<Slot>()
@@ -299,8 +314,12 @@ fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, jobs: i64,
     var cycle: bool = false
 
     loop
+        match workers.follow()
+            Some(now) => sched.set_jobs(now)
+            None => pass
         start_ready(@&sched, @&printer, @&slots, @&caps, projects, mode,
-                    compiler, merged)
+                    compiler, merged, workers)
+        workers.settle(sched.running)
         if sched.all_done()
             break
         if sched.stuck()
@@ -325,7 +344,7 @@ fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, jobs: i64,
         eprint("rz: circular dependency among workspace projects\n")
         return 1
     if merged
-        print_built(n, jobs, started)
+        print_built(n, workers, started)
     summarize(projects, @sched)
 
 # Reap one finished worker: read its captures, release its output in project

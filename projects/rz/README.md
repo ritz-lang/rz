@@ -339,13 +339,21 @@ lines. Each package's build is `src/build_one.ritz`
 (`build_one(BuildRequest) -> i32`), the native pipeline of #5105. #5109
 routed `./rz build` to it. One package's build compiles
 its modules on the same `-j` ceiling (`src/build_compile.ritz`), with each
-worker's output replayed in module order; under `--all` a package worker
-compiles one module at a time, so the sweep's `-j` stays the ceiling.
+worker's output replayed in module order.
+
+Under `build --all` and `test --all` the packages share the sweep's `-j`
+(`src/sweep_slots.ritz`): each is started on a slot and compiles one module on
+it, and takes a slot no other package needs for each further one. So `-j` stays
+the ceiling, and the last big package left compiles on all of it. A slot is a
+byte of a memfd the builds inherit, held by locking it: a build that is killed
+leaks none, for the kernel unlocks what it held. With `--jobs-file F` the
+count is re-read from F as the sweep runs, and packages already building
+widen or narrow with it.
 
 A package with two or more targets builds them side by side
 (`src/build_targets.ritz`), each `[[bin]]` and `[[lib]]` in a process of its
 own, and `-j` bounds the compilers of all of them together: the targets share
-a pipe of `-j` − 1 slots, as separate builds share `$RZ_JOB_SLOTS` below. Each
+`-j` − 1 such slots of its own, as separate builds share `$RZ_JOB_SLOTS` below. Each
 target's output is printed whole, in manifest order.
 
 Separate `rz build` runs side by side share one ceiling through
@@ -365,7 +373,7 @@ each unit gets 1, exported or not.
 | rz                                 | runs                                                 |
 |------------------------------------|------------------------------------------------------|
 | `build <p> [-j N] [--release]`     | the native pipeline (`src/build_one.ritz`)           |
-| `build --all [-j N]`               | the native scheduler; each package through `build_one` |
+| `build --all [-j N] [--jobs-file F]` | the native scheduler; each package through `build_one`; F as for `test --all` |
 | `test <p> [-j N]` / `test --all`   | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
 | `test --all [-j N] [--jobs-file F]` | the sweep on `-j N` workers; with `--jobs-file`, the worker count is re-read from F (a decimal, at most once a second), so the gate can widen it as its other jobs exit |
 | `run <p> [--release] [-- ARGS]`    | the native pipeline, then exec the program it built  |

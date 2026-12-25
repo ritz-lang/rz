@@ -29,6 +29,7 @@ import src.build_one { Compiler, compiler_from_text }
 import src.clock { SLOWEST_SHOWN, TargetTimes, push_seconds, timing_on }
 import src.graph { WorkspaceGraph, build_graph, test_need_graph }
 import src.jobs { JobsFile }
+import src.sweep_slots { SweepSlots }
 import src.known_failures { KnownEntry, summarize_gate }
 import src.schedule { Edge, Printer, printer_new }
 import src.test_cmd { RULE, SPEC_BUILD_ONLY, absolute, bench_command, build_command,
@@ -99,7 +100,7 @@ impl SweepOpts
 
     fn native_package(self: @SweepOpts, dir: StrView, compiler: Compiler) -> NativePackage
         NativePackage { dir: string_from(dir), compiler: compiler, release: self.release,
-                        use_cache: not self.no_cache, jobs: UNIT_BUILD_JOBS }
+                        use_cache: not self.no_cache }
 
 struct Plan
     specs: Vec<UnitSpec>
@@ -160,8 +161,8 @@ fn empty_plan(project: StrView, dir: StrView) -> PkgPlan
               test_only: false, failure: string_new(), files: vec_new<String>(), objects: None,
               first_file: -1, fuzz_count: 0, bench_count: 0, has_test_sh: false, last_unit: -1 }
 
-# The pool is the parallelism, so each unit compiles one module at a time:
-# more would multiply with the pool's worker count.
+# What a unit's build.py compiles at once: it takes no slot of the pool's
+# (src.sweep_slots), so more would multiply with the worker count.
 const UNIT_BUILD_JOBS: i64 = 1
 
 # Plan one package's units onto `plan`.
@@ -488,14 +489,16 @@ impl Report
 # worker count whenever it holds a new one (src.jobs.JobsFile).
 pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
                       ran: @Vec<String>, known: @Vec<KnownEntry>) -> i32
-    var jobs_file: JobsFile = JobsFile.none()
-    match args.jobs_file
-        Some(path) =>
-            if path.is_empty()
-                eprint("rz: --jobs-file needs a path\n")
-                return 2
-            jobs_file = JobsFile.at(path)
-        None => pass
+    let jobs_file: JobsFile = match JobsFile.from_flag(args.jobs_file)
+        Ok(f) => f
+        Err(e) =>
+            eprint("{e.message()}\n")
+            return 2
+    let workers: SweepSlots = match SweepSlots.open(jobs, jobs_file)
+        Ok(w) => w
+        Err(e) =>
+            eprint("rz: cannot share compile slots: {e.message()}\n")
+            return 1
     let repo: String = match repo_root()
         Some(r) => r
         None => return missing_build_system()
@@ -546,17 +549,10 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
                                   passed: passed, failed: vec_new<String>(),
                                   files_left: files_left, debug_keep: args.debug_keep,
                                   compiler: string_from(compiler) }
-    var pool: Pool = pool_with_costs(plan.specs, plan.edges, jobs, costs)
+    var pool: Pool = pool_with_costs(plan.specs, plan.edges, workers, costs)
     var printer: Printer = printer_new(n)
     let began: Instant = Instant.now()
-    var peak: i64 = jobs
     while not pool.all_done()
-        match jobs_file.poll()
-            Some(now) =>
-                pool.set_jobs(now)
-                if now > peak
-                    peak = now
-            None => pass
         let finished: Vec<i64> = match pool.pump()
             Ok(f) => f
             Err(_) =>
@@ -570,10 +566,8 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
     let elapsed: i64 = began.elapsed().as_millis()
     let secs: i64 = elapsed / 1000
     let tenths: i64 = (elapsed % 1000) / 100
-    if peak > jobs
-        print("rz: ran {n} test unit(s) on {jobs} to {peak} worker(s) in {secs}.{tenths}s\n")
-    else
-        print("rz: ran {n} test unit(s) on {jobs} worker(s) in {secs}.{tenths}s\n")
+    let count: String = pool.count_text()
+    print("rz: ran {n} test unit(s) on {count.as_view()} worker(s) in {secs}.{tenths}s\n")
     var millis: Vec<Option<i64>> = vec_new<Option<i64>>()
     for i in 0..n
         millis.push(pool.millis_at(i))

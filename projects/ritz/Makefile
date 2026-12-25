@@ -34,6 +34,9 @@ RITZ1_J := $(shell RITZ1_JOBS='$(RITZ1_JOBS)' sh scripts/ritz1-jobs.sh)
 # [build] max_jobs, ...).  The knobs with names of their own (RITZ1_JOBS,
 # PYTEST_J, RATCHETS_J, REGRESSION_JOBS) the gate sets directly.
 GATE_J := $(if $(RZ_GATE_JOBS),-j $(RZ_GATE_JOBS))
+# For an `rz ... --all` sweep, also ci_local --parallel's file of this job's
+# share of the host, which the sweep follows as the other jobs exit.
+SWEEP_J := $(GATE_J) $(if $(RZ_GATE_JOBS_FILE),--jobs-file $(RZ_GATE_JOBS_FILE))
 
 all: test
 
@@ -434,8 +437,8 @@ enum-layout-diff: ritz1-bootstrap
 # built under each on 0a839f97: ~56 s / ~58 s cold, ~9 s warm, on 8 workers.
 .PHONY: build-all-ritz1
 build-all-ritz1: ritz1-bootstrap
-	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(GATE_J)
-	cd ../.. && ./rz build --all --compiler ritz1 $(GATE_J)
+	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(SWEEP_J)
+	cd ../.. && ./rz build --all --compiler ritz1 $(SWEEP_J)
 
 # The builder-matrix packages a merge must not break, built and
 # tested exactly as main.yml's builder-matrix job does after the merge

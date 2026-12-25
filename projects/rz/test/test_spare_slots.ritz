@@ -4,12 +4,9 @@ import ritzlib.errno { Errno }
 import ritzlib.process { ForkResult, ProcessResult, fork, wait_pid }
 import ritzlib.result { Result }
 import ritzlib.sys { sys_exit }
-import lib.job_slots { JobSlots, SpareSlots }
+import lib.job_slots { JobShare, JobSlots, SpareSlots }
 
 const CEILING: i64 = 8
-
-# More bytes than a pipe holds.
-const TOO_MANY: i64 = 1048576
 
 [[test_helper]]
 fn spare_holding(count: i64) -> SpareSlots
@@ -19,11 +16,19 @@ fn spare_holding(count: i64) -> SpareSlots
             assert false, "the slots are made"
             unreachable("a failed assert ends the test")
 
+[[test_helper]]
+fn slots_of(spare: @SpareSlots, ceiling: i64) -> JobSlots
+    match spare.slots(ceiling)
+        Ok(slots) => slots
+        Err(_) =>
+            assert false, "the slots open"
+            unreachable("a failed assert ends the test")
+
 [[test]]
 fn test_the_parts_of_a_build_take_from_the_same_slots() -> i32
     var spare: SpareSlots = spare_holding(2)
-    var one: JobSlots = spare.slots(CEILING)
-    var other: JobSlots = spare.slots(CEILING)
+    var one: JobSlots = slots_of(@spare, CEILING)
+    var other: JobSlots = slots_of(@spare, CEILING)
     assert one.admit(0), "a part runs its first compile on the slot it was started on"
     assert other.admit(0), "and so does the other"
     assert one.admit(1), "one spare"
@@ -39,8 +44,8 @@ fn test_the_parts_of_a_build_take_from_the_same_slots() -> i32
 [[test]]
 fn test_a_part_keeps_its_own_ceiling() -> i32
     var spare: SpareSlots = spare_holding(3)
-    var narrow: JobSlots = spare.slots(2)
-    var wide: JobSlots = spare.slots(CEILING)
+    var narrow: JobSlots = slots_of(@spare, 2)
+    var wide: JobSlots = slots_of(@spare, CEILING)
     assert narrow.admit(1), "under the ceiling"
     assert not narrow.admit(2), "at the ceiling"
     assert wide.admit(1), "a refused compile takes no slot: one"
@@ -54,15 +59,15 @@ fn test_a_part_keeps_its_own_ceiling() -> i32
 # Take two of `spare`'s slots and end without settling them.
 [[test_helper]]
 fn take_two_and_leave(spare: @SpareSlots)
-    var slots: JobSlots = spare.slots(CEILING)
+    var slots: JobSlots = slots_of(spare, CEILING)
     assert slots.admit(1), "one spare"
     assert slots.admit(2), "the other"
 
 [[test]]
-fn test_a_part_that_ends_puts_its_slots_back_and_leaves_the_pipe_open() -> i32
+fn test_a_part_that_ends_puts_its_slots_back_and_leaves_the_file_open() -> i32
     var spare: SpareSlots = spare_holding(2)
     take_two_and_leave(@spare)
-    var next: JobSlots = spare.slots(CEILING)
+    var next: JobSlots = slots_of(@spare, CEILING)
     assert next.admit(1), "one is back"
     assert next.admit(2), "and the other"
     assert not next.admit(3), "there were two"
@@ -74,7 +79,7 @@ fn test_a_part_that_ends_puts_its_slots_back_and_leaves_the_pipe_open() -> i32
 # and put it back. Its exit status is 0 when all of that held.
 [[test_helper]]
 fn forked_part(spare: @SpareSlots) -> i32
-    var slots: JobSlots = spare.slots(CEILING)
+    var slots: JobSlots = slots_of(spare, CEILING)
     let took: bool = slots.admit(1)
     let more: bool = slots.admit(2)
     let back: bool = slots.settle(0)
@@ -83,7 +88,7 @@ fn forked_part(spare: @SpareSlots) -> i32
 [[test]]
 fn test_a_forked_process_shares_the_slots_it_inherits() -> i32
     var spare: SpareSlots = spare_holding(2)
-    var here: JobSlots = spare.slots(CEILING)
+    var here: JobSlots = slots_of(@spare, CEILING)
     assert here.admit(1), "this process holds one of the two"
     let side: ForkResult = match fork()
         Ok(forked) => forked
@@ -104,7 +109,94 @@ fn test_a_forked_process_shares_the_slots_it_inherits() -> i32
     spare.close()
     0
 
+# In a forked process: take both slots of `spare` and end holding them.
+[[test_helper]]
+fn part_that_dies(spare: @SpareSlots) -> i32
+    var slots: JobSlots = slots_of(spare, CEILING)
+    let took: bool = slots.admit(1) and slots.admit(2)
+    sys_exit(if took then 0 else 1)
+    0
+
 [[test]]
-fn test_more_slots_than_a_pipe_holds_is_an_error() -> i32
-    assert SpareSlots.holding(TOO_MANY).is_err(), "filling it would never end"
+fn test_a_process_that_dies_holding_slots_leaks_none() -> i32
+    var spare: SpareSlots = spare_holding(2)
+    let side: ForkResult = match fork()
+        Ok(forked) => forked
+        Err(_) =>
+            assert false, "fork"
+            unreachable("a failed assert ends the test")
+    match side
+        Child => sys_exit(part_that_dies(@spare))
+        Parent(pid) =>
+            match wait_pid(pid)
+                Ok(ended) =>
+                    assert ended.success(), "it held both as it ended"
+                Err(_) =>
+                    assert false, "the forked process is waited for"
+    var here: JobSlots = slots_of(@spare, CEILING)
+    assert here.admit(1), "one is free"
+    assert here.admit(2), "and the other"
+    here.settle(0)
+    spare.close()
+    0
+
+[[test]]
+fn test_a_held_slot_that_is_unused_serves_the_next_compile() -> i32
+    var spare: SpareSlots = spare_holding(2)
+    var one: JobSlots = slots_of(@spare, CEILING)
+    var other: JobSlots = slots_of(@spare, CEILING)
+    assert one.admit(1), "a slot for a second compile"
+    assert one.admit(1), "that did not start: the slot is still its"
+    assert other.admit(1), "so the other is still free"
+    one.settle(0)
+    other.settle(0)
+    spare.close()
+    0
+
+[[test]]
+fn test_resizing_adds_slots_and_retires_them_as_they_come_back() -> i32
+    var spare: SpareSlots = spare_holding(1)
+    var slots: JobSlots = slots_of(@spare, CEILING)
+    assert slots.admit(1), "the one there is"
+    assert not slots.admit(2), "and no other"
+    assert spare.resize(3).is_ok(), "three"
+    assert slots.admit(2), "a second"
+    assert slots.admit(3), "a third"
+    assert not slots.admit(4), "no fourth"
+    assert spare.resize(1).is_ok(), "one again"
+    assert slots.settle(2), "the third goes back"
+    assert not slots.admit(3), "and is gone"
+    slots.settle(0)
+    assert slots.admit(1), "the one that is left"
+    assert not slots.admit(2), "alone"
+    slots.settle(0)
+    spare.close()
+    0
+
+[[test]]
+fn test_a_build_that_shares_has_no_ceiling_but_its_slots() -> i32
+    var spare: SpareSlots = spare_holding(1)
+    let shared: JobShare = JobShare.of(spare)
+    assert shared.spare.is_some(), "it takes from the slots"
+    assert shared.ceiling > CEILING, "as many as it finds"
+    let alone: JobShare = JobShare.alone(3)
+    assert alone.spare.is_none(), "a build alone shares none"
+    assert alone.ceiling == 3, "and has its ceiling"
+    var workers: JobSlots = match spare.workers()
+        Ok(w) => w
+        Err(_) =>
+            assert false, "the slots open"
+            unreachable("a failed assert ends the test")
+    assert workers.admit(1), "a second worker takes the slot"
+    assert not workers.admit(2), "a third finds none"
+    workers.settle(0)
+    spare.close()
+    0
+
+[[test]]
+fn test_slots_that_cannot_be_made_are_an_error() -> i32
+    assert SpareSlots.holding(-1).is_err(), "fewer than none"
+    var closed: SpareSlots = spare_holding(1)
+    closed.close()
+    assert closed.slots(CEILING).is_err(), "no file to open"
     0

@@ -59,7 +59,7 @@ is hosted on Linux or native on Harland
 |---|---|---|
 | Portable API | `ritzlib.fs`, `io`, `process`, `time`, `net`, `random`, `path`, and the other modules with the same signatures on every target | applications |
 | Platform backend | `ritzlib.sys` and the `[[target_os]]` code behind the portable API. Linux numbers on Linux, the Harland ABI on Harland | ritzlib only |
-| Platform-only extras | `ritzlib.harland.*` (capabilities, channels, jobs, shared memory, VM) and `ritzlib.linux.*` (epoll, io_uring), each gated by `[[target_os]]` | programs that are deliberately not portable |
+| Platform-only extras | `ritzlib.harland.*` (capabilities, channels, jobs, shared memory, VM) and `ritzlib.linux.*` (byte-range locks), each gated by `[[target_os]]` | programs that are deliberately not portable |
 
 Application code does not call `syscall0`..`syscall6` or `__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant from `ritzlib/sys.ritz`. Nor does it write `asm`: `ritzlib.cpu` holds the instructions a program needs (the TSC, CPUID, `pause`, the optimisation barriers). The checks are `tools/test_raw_syscall.py`, collected by `make tools-unit`, and `tools/check_duplicates.py`'s raw-syscall kind. A new caller fails by path. The exceptions, each with its reason, are `tools/raw_allowlist.py`, which only shrinks.
 
@@ -917,6 +917,23 @@ from `mapping` so a program that maps only anonymous memory imports no
 | `m.bytes()` | `fn() -> Span<u8>` | The mapped bytes, a view that must not outlive `m` |
 | `m.len()` | `fn() -> i64` | How many bytes are mapped |
 | `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
+
+#### linux.range_lock
+
+**Module**: `ritzlib.linux.range_lock`
+
+`import ritzlib.linux.range_lock`: exclusive locks on byte ranges of a file
+(fcntl(2)'s open file description locks). Linux only. They belong to one
+opening of the file: two `RangeLocks` on one file exclude each other, in one
+process or in two, and a forked child shares its parent's. The kernel frees
+them when the last process with the opening closes it or dies.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `RangeLocks.open` | `fn(path: StrView) -> Result<RangeLocks, Errno>` | The file at `path`, opened anew (read-write, close-on-exec) and holding no lock. Dropping it closes the file and frees its locks |
+| `l.try_lock(start, len)` | `fn(start: i64, len: i64) -> Result<bool, Errno>` | Lock `len` bytes from `start` without waiting; `false`, with nothing locked, when another opening holds any of them. The bytes need not exist |
+| `l.unlock(start, len)` | `fn(start: i64, len: i64) -> Result<(), Errno>` | Free those bytes |
+| `l.len()` | `fn() -> Result<i64, Errno>` | The file's length now |
 
 ---
 

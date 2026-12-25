@@ -646,6 +646,119 @@ else
 fi
 }
 
+# --- part sweep-slots: a sweep's -j is shared: a package compiles on every slot no other needs
+part_sweep_slots() {
+# `big` has 12 modules, each `small` one, and `after` waits for `dies`. A
+# python3 shim logs each module compile as it starts and ends.
+local W=$TMP/slotsws REAL p i
+REAL=$(command -v python3)
+export RITZ_CACHE_DIR=$W/cas RZ_TEST_COST_HISTORY=$W/costs
+slots_package() {        # NAME MODULES [MANIFEST LINE...]
+    local name=$1 n=$2 dir=$W/$ws/projects/$1 i; shift 2
+    mkdir -p "$dir/src"
+    { printf '%s\n' '[package]' "name = \"$name\"" 'version = "0.1.0"' 'sources = ["src"]' \
+        '' '[[bin]]' "name = \"$name\"" 'entry = "main::main"' "$@"; } >"$dir/ritz.toml"
+    : >"$dir/src/main.ritz"
+    for ((i = 1; i < n; i++)); do
+        printf 'pub fn %s%d() -> i32\n    0\n' "$name" "$i" >"$dir/src/$name$i.ritz"
+        printf 'import src.%s%d { %s%d }\n' "$name" "$i" "$name" "$i" >>"$dir/src/main.ritz"
+    done
+    printf '\nfn main() -> i32\n    0' >>"$dir/src/main.ritz"
+    for ((i = 1; i < n; i++)); do printf ' + %s%d()' "$name" "$i" >>"$dir/src/main.ritz"; done
+    printf '\n' >>"$dir/src/main.ritz"
+}
+slots_workspace() {
+    ws=$1; mkdir -p "$W/$ws/tmp"
+    printf '%s\n' '[workspace]' "name = \"$ws\"" 'version = "0.1.0"' 'members = ["projects/*"]' \
+        >"$W/$ws/rz.toml"
+}
+local ws
+slots_workspace wide
+slots_package big 12
+for i in 1 2 3; do slots_package "small$i" 1; done
+slots_workspace killed
+slots_package dies 8
+slots_package after 8 '' '[dependencies]' 'dies = { path = "../dies" }'
+slots_workspace alone
+slots_package big 12
+mkdir -p "$W/shim"
+# A compile in `dies` kills the package build that started it, once four run:
+# the shim's parent is the module's worker, and that one's is the build.
+cat >"$W/shim/python3" <<EOF
+#!/bin/bash
+case "\$*" in *ritz0.py*/src/*.ritz*) ;; *) exec "$REAL" "\$@" ;; esac
+pkg=\$(grep -oE 'projects/[a-z0-9]+/src/' <<<"\$*" | head -1 | cut -d/ -f2)
+echo "START \$pkg \$(date +%s%N)" >>"\$SLOTS_LOG"
+sleep 0.4
+if [ "\$pkg" = dies ] && [ "\$(grep -c '^START dies' "\$SLOTS_LOG")" -ge 4 ] && mkdir "\$SLOTS_LOG.killed" 2>/dev/null; then
+    build=\$(ps -o ppid= -p "\$PPID" | tr -d ' ')
+    [ "\$(cat "/proc/\$build/comm")" = rz ] && kill -9 "\$build"
+fi
+"$REAL" "\$@"; rc=\$?
+echo "END \$pkg \$(date +%s%N)" >>"\$SLOTS_LOG"
+exit \$rc
+EOF
+chmod +x "$W/shim/python3"
+slots_run() {            # LABEL WORKSPACE RZ-ARGS...: rc, and the log in $W/LABEL.log
+    local label=$1 dir=$W/$2; shift 2
+    : >"$W/$label.log"
+    ( cd "$dir" && SLOTS_LOG=$W/$label.log PATH="$W/shim:$PATH" TMPDIR=$dir/tmp \
+        timeout 300 "$BIN" "$@" --compiler ritz0 --no-cache ) >"$W/$label.out" 2>&1
+}
+# most LOG [PACKAGE]: the most compiles at one instant, and with PACKAGE the
+# most since every other package's last one ended.
+most() {
+    python3 - "$@" <<'PY'
+import sys
+events = sorted((int(at), 1 if kind == "START" else -1, pkg)
+                for kind, pkg, at in (line.split() for line in open(sys.argv[1])))
+since = max((at for at, _, pkg in events if sys.argv[2:] and pkg != sys.argv[2]), default=0)
+now = peak = 0
+for at, step, _ in events:
+    now += step
+    if at > since:
+        peak = max(peak, now)
+print(peak)
+PY
+}
+slots_check() {          # NAME LABEL WANT-RC WANT-MOST PACKAGE WANT-MOST-ALONE
+    local got alone
+    got=$(most "$W/$2.log"); alone=$(most "$W/$2.log" "$5")
+    if [ "$rc" -ne "$3" ] || [ "$got" -ne "$4" ] || [ "$alone" -ne "$6" ]; then
+        echo "FAIL: $1: exit $rc, want $3; $got compiles at once, want $4; $alone once only $5 was left, want $6: $(tail -5 "$W/$2.out")"
+        fails=$((fails+1))
+    else
+        echo "ok: $1"
+    fi
+}
+local rc
+slots_run build wide build --all -j4; rc=$?
+slots_check sweep-slots-build build 0 4 big 4
+slots_run serial wide build --all -j1; rc=$?
+slots_check sweep-slots-build-j1 serial 0 1 small3 1
+slots_run test wide test --all -j4; rc=$?
+slots_check sweep-slots-test test 0 4 big 4
+slots_run killed killed build --all -j4; rc=$?
+slots_check sweep-slots-killed-build killed 1 4 after 4
+if ! grep -q '^PKG FAIL dies$' "$W/killed.out" || ! grep -q '^PKG PASS after$' "$W/killed.out"; then
+    echo "FAIL: sweep-slots-killed-verdicts: $(grep '^PKG' "$W/killed.out")"; fails=$((fails+1))
+fi
+# A jobs file raised while the only package left is building widens it.
+for i in build test; do
+    echo 1 >"$W/share"
+    ( until [ "$(grep -c '^START' "$W/widen-$i.log" 2>/dev/null)" -ge 2 ]; do sleep 0.05; done
+      echo 4 >"$W/share" ) &
+    slots_run "widen-$i" alone "$i" --all -j1 --jobs-file "$W/share"; rc=$?
+    slots_check "sweep-slots-$i-jobs-file" "widen-$i" 0 4 big 4
+    wait
+    if ! grep -q 'on 1 to 4 worker(s)' "$W/widen-$i.out"; then
+        echo "FAIL: sweep-slots-$i-workers: $(grep 'worker(s)' "$W/widen-$i.out")"; fails=$((fails+1))
+    fi
+done
+expect sweep-slots-no-path 2 '^rz: --jobs-file needs a path$' -- \
+    bash -c 'cd "$1" && exec "$2" build --all --jobs-file' _ "$W/alone" "$BIN"
+}
+
 # --- part clean: native clean on a fixture workspace
 part_clean() {
 # --- native clean -----------------------------------------------------------
@@ -1642,7 +1755,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse run dispatch clean cli)
+ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse sweep-slots run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2

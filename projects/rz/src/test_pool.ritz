@@ -9,7 +9,8 @@
 #
 # A unit may name a unit that gates it: when that one fails or is itself
 # skipped, the dependent is skipped rather than run, and finishes with
-# `skipped` set. The pool times each worker it runs, from fork to reap.
+# `skipped` set. The pool's workers share its compile slots with the builds
+# they run (src.sweep_slots). The pool times each worker it runs, from fork to reap.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_adopt }
@@ -23,9 +24,11 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
+import lib.job_slots { JobShare }
 import src.build_proc { capture_open, capture_read }
 import src.proc { run_inherited_env }
 import src.schedule { Edge, Scheduler, scheduler_new, scheduler_with_costs }
+import src.sweep_slots { SweepSlots }
 import src.test_native { NativeStep }
 
 const POLL_MS: i64 = 2
@@ -60,6 +63,7 @@ struct Slot
 pub struct Pool
     specs: Vec<UnitSpec>
     sched: Scheduler
+    workers: SweepSlots
     slots: Vec<Slot>
     outputs: Vec<String>
     skipped: Vec<bool>
@@ -70,20 +74,22 @@ pub enum PoolError
     Cycle
 
 # A pool over `specs`, with `edges` as (dependent, dependency) pairs, that
-# starts ready units in plan order.
-pub fn pool_new(specs: Vec<UnitSpec>, edges: Vec<Edge>, jobs: i64) -> Pool
+# starts ready units in plan order on `workers`.
+pub fn pool_new(specs: Vec<UnitSpec>, edges: Vec<Edge>, workers: SweepSlots) -> Pool
     let n: i64 = specs.len()
-    pool_over(specs, scheduler_new(n, edges, jobs))
+    let jobs: i64 = workers.first
+    pool_over(specs, scheduler_new(n, edges, jobs), workers)
 
 # `pool_new`, starting first the ready unit with the costliest path of units
 # behind it, `costs[i]` being unit i's expected milliseconds
 # (src.schedule.scheduler_with_costs).
-pub fn pool_with_costs(specs: Vec<UnitSpec>, edges: Vec<Edge>, jobs: i64,
+pub fn pool_with_costs(specs: Vec<UnitSpec>, edges: Vec<Edge>, workers: SweepSlots,
                        costs: Vec<i64>) -> Pool
     let n: i64 = specs.len()
-    pool_over(specs, scheduler_with_costs(n, edges, jobs, costs))
+    let jobs: i64 = workers.first
+    pool_over(specs, scheduler_with_costs(n, edges, jobs, costs), workers)
 
-fn pool_over(specs: Vec<UnitSpec>, sched: Scheduler) -> Pool
+fn pool_over(specs: Vec<UnitSpec>, sched: Scheduler, workers: SweepSlots) -> Pool
     let n: i64 = specs.len()
     var outputs: Vec<String> = vec_new<String>()
     var skipped: Vec<bool> = vec_new<bool>()
@@ -92,18 +98,18 @@ fn pool_over(specs: Vec<UnitSpec>, sched: Scheduler) -> Pool
         outputs.push(string_new())
         skipped.push(false)
         millis.push(None)
-    Pool { specs: specs, sched: sched, slots: vec_new<Slot>(), outputs: outputs,
+    Pool { specs: specs, sched: sched, workers: workers, slots: vec_new<Slot>(), outputs: outputs,
            skipped: skipped, millis: millis }
 
-# The worker for `spec`: its streams are `out`, and it returns the exit status
-# of the unit's work.
-fn run_worker(spec: @UnitSpec, out: @&Fd) -> i32
+# The worker for `spec`: its streams are `out`, `share` bounds the modules it
+# compiles, and it returns the exit status of the unit's work.
+fn run_worker(spec: @UnitSpec, out: @&Fd, share: JobShare) -> i32
     out.dup_to(1)
     out.dup_to(2)
     match @spec.work
         UnitWork.Nothing => 0
         UnitWork.Command(command) => command.run()
-        UnitWork.Native(step) => step.run()
+        UnitWork.Native(step) => step.run(share)
 
 impl UnitCommand
     # Run the command on this process's stdio; its exit status.
@@ -123,7 +129,7 @@ impl UnitWork
             Nothing => true
             Command | Native => false
 
-fn launch(spec: @UnitSpec, unit: i64) -> Result<Slot, Errno>
+fn launch(spec: @UnitSpec, unit: i64, share: JobShare) -> Result<Slot, Errno>
     var out: Fd = capture_open("rz-test-capture")?
     var pid: i32 = -1
     let began: Instant = Instant.now()
@@ -131,7 +137,7 @@ fn launch(spec: @UnitSpec, unit: i64) -> Result<Slot, Errno>
         Ok(side) =>
             match side
                 Child =>
-                    sys_exit(run_worker(spec, @&out))
+                    sys_exit(run_worker(spec, @&out, share))
                     return Err(Errno.Other(0))
                 Parent(child) => pid = child
         Err(e) =>
@@ -143,9 +149,9 @@ impl Pool
     pub fn len(self: @Pool) -> i64
         self.specs.len()
 
-    # Run at most `jobs` workers from the next start on (Scheduler.set_jobs).
-    pub fn set_jobs(self: @&Pool, jobs: i64)
-        self.sched.set_jobs(jobs)
+    # The pool's worker count, for its closing line (SweepSlots.count_text).
+    pub fn count_text(self: @Pool) -> String
+        self.workers.count_text()
 
     pub fn all_done(self: @Pool) -> bool
         self.sched.all_done()
@@ -169,7 +175,7 @@ impl Pool
     # worker (nothing to run, gated off, worker refused) are pushed on
     # `finished`.
     fn start_ready(self: @&Pool, finished: @&Vec<i64>)
-        loop
+        while self.sched.can_start() and self.workers.admit(self.sched.running)
             let unit: i64 = match self.sched.start()
                 Some(u) => u
                 None => break
@@ -182,7 +188,7 @@ impl Pool
                 self.sched.finish(unit, 0)
                 finished.push(unit)
             else
-                match launch(@self.specs[unit], unit)
+                match launch(@self.specs[unit], unit, self.workers.share())
                     Ok(slot) => self.slots.push(slot)
                     Err(_) =>
                         self.sched.finish(unit, EXIT_NO_WORKER)
@@ -213,11 +219,16 @@ impl Pool
 
     # Run until at least one unit has finished and return the units that did,
     # or an empty list when every unit already had. Err(Cycle) when work
-    # remains but nothing can run.
+    # remains but nothing can run. The worker count follows the jobs file
+    # throughout.
     pub fn pump(self: @&Pool) -> Result<Vec<i64>, PoolError>
         var finished: Vec<i64> = vec_new<i64>()
         loop
+            match self.workers.follow()
+                Some(jobs) => self.sched.set_jobs(jobs)
+                None => pass
             self.start_ready(@&finished)
+            self.workers.settle(self.sched.running)
             if finished.len() > 0 or self.sched.all_done()
                 return Ok(finished)
             if self.sched.stuck()
