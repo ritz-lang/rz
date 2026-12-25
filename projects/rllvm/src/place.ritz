@@ -1,0 +1,126 @@
+# place: which object a pointer points into, as far as the IR says, and so
+# whether two places can share a byte. A loaded aggregate moves straight to
+# where it is stored only when they cannot (lower.ritz fold_aggregate_loads):
+# a forward copy between overlapping places would read bytes it has written.
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_fold { gep_offset }
+import rllvm.opt_ir { def_index, operand }
+
+enum Origin
+    Frame       # an alloca or a by-value parameter: this call's own memory
+    Global
+    Parameter   # a pointer the caller passed: never into this call's Frame
+    Unknown     # loaded, returned by a call, chosen by a phi
+
+struct Place
+    origin: Origin
+    name: StrView       # the object's, or the value an unknown pointer comes from
+    at: Option<i64>     # the byte offset into it, when it is a constant
+
+pub struct Places
+    m: @Module
+    f: Function
+    defs: HashMap<StrView, i64>     # %name -> its instruction
+    shared: HashMap<StrView, bool>  # Frame objects an unknown pointer may point into
+
+impl Places
+    # Knows nothing until `scan`.
+    pub fn new(m: @Module, f: Function) -> Places
+        Places {
+            m: m,
+            f: f,
+            defs: hashmap_new<StrView, i64>(),
+            shared: hashmap_new<StrView, bool>()
+        }
+
+    # Read the function: `apart` answers for its pointers from here on.
+    pub fn scan(self: @&Places)
+        self.defs = def_index(self.m, @self.f)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                for j in 0..inst.count
+                    let vid: i64 = operand(self.m, @inst, j)
+                    if only_addresses(@inst, j, self.m.values.get(vid).attr)
+                        continue
+                    let p: Place = self.place_of(vid)
+                    if p.origin == Origin.Frame
+                        self.shared.insert(p.name, true)
+
+    # True when `size` bytes at `a` + `a_off` and `size` bytes at `b` share
+    # no byte, or are the very same bytes. Offsets wrap, as addresses do.
+    pub fn apart(self: @Places, a: i64, a_off: i64, b: i64, size: i64) -> bool
+        let p: Place = self.place_of(a)
+        let q: Place = self.place_of(b)
+        if p.origin != q.origin or not p.name.eq(q.name)
+            return self.are_distinct(@p, @q)
+        let from: i64 = match p.at
+            Some(n) => n +% a_off
+            None => return false
+        let to: i64 = match q.at
+            Some(n) => n
+            None => return false
+        let gap: i64 = to -% from
+        gap == 0 or gap >= size or gap <= 0 - size
+
+    # Whether two different origins are different objects.
+    fn are_distinct(self: @Places, p: @Place, q: @Place) -> bool
+        if p.origin == Origin.Frame
+            return q.origin != Origin.Unknown or not self.shared.contains(p.name)
+        if q.origin == Origin.Frame
+            return p.origin != Origin.Unknown or not self.shared.contains(q.name)
+        p.origin == Origin.Global and q.origin == Origin.Global
+
+    # Where pointer `vid` points, through every getelementptr it is made by.
+    fn place_of(self: @Places, vid: i64) -> Place
+        var at: Option<i64> = Some(0)
+        var cur: i64 = vid
+        while true
+            let v: IrValue = self.m.values.get(cur)
+            if v.kind == ValueKind.Global
+                return Place { origin: Origin.Global, name: sigil_name(v.text), at: at }
+            if v.kind == ValueKind.Gep
+                at = None
+                cur = self.m.value_lists.get(v.first)
+                continue
+            if v.kind != ValueKind.Local
+                break
+            let name: StrView = sigil_name(v.text)
+            let inst: Inst = match self.defs.get(name)
+                Some(d) => self.m.insts.get(d)
+                None => return Place { origin: self.parameter(name), name: name, at: at }
+            if inst.op != Opcode.Gep
+                let own: bool = inst.op == Opcode.Alloca
+                let origin: Origin = if own then Origin.Frame else Origin.Unknown
+                return Place { origin: origin, name: name, at: at }
+            at = plus(at, gep_offset(self.m, @inst))
+            cur = operand(self.m, @inst, 0)
+        Place { origin: Origin.Unknown, name: "", at: None }
+
+    fn parameter(self: @Places, name: StrView) -> Origin
+        for i in 0..self.f.nparams
+            let p: Param = self.m.params.get(self.f.first_param + i)
+            if sigil_name(p.name).eq(name)
+                return if p.attr == ParamAttr.Byval then Origin.Frame else Origin.Parameter
+        Origin.Unknown
+
+fn plus(a: Option<i64>, b: Option<i64>) -> Option<i64>
+    match a
+        Some(x) =>
+            match b
+                Some(y) => Some(x +% y)
+                None => None
+        None => None
+
+# Operand `j` of `inst` is only an address there: its value goes nowhere a
+# later pointer could come from. A by-value argument hands over a copy.
+fn only_addresses(inst: @Inst, j: i64, attr: ParamAttr) -> bool
+    match inst.op
+        Opcode.Load | Opcode.Gep => j == 0
+        Opcode.Store => j == 1
+        Opcode.Call => j > 0 and attr == ParamAttr.Byval
+        _ => false

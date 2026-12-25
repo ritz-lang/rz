@@ -60,6 +60,11 @@ pub const XMM1: i64 = 1
 pub const XMM2: i64 = 2
 pub const XMM3: i64 = 3
 
+# A copy or a fill of this many bytes or more is one `rep` string
+# instruction, 30 to 40 bytes of code whatever it moves; a shorter one is a
+# move per word, which runs faster (DESIGN.md "Block moves").
+pub const BLOCK_BYTES: i64 = 128
+
 pub fn fail_unsupported(line: i64, what: StrView) -> Fail
     var s = string_from(what)
     s.push_str(" (not lowered yet)")
@@ -84,6 +89,16 @@ pub fn size_of_bytes(bytes: i64) -> OpSize
     if bytes == 4
         return OpSize.Long
     OpSize.Quad
+
+# The widest register move that fits in `left` bytes (1 or more).
+fn widest_move(left: i64) -> i64
+    if left >= 8
+        return 8
+    if left >= 4
+        return 4
+    if left >= 2
+        return 2
+    1
 
 pub fn gpr(num: i64, size: OpSize) -> Reg
     let class: RegClass = match size
@@ -402,7 +417,9 @@ impl Gen
         i.push(c)
         self.put_insn(i, false)
 
-    # `rep` ahead of a string instruction: llvm.memset's `rep stosb`.
+    # `rep` ahead of a string instruction. It counts up only while the
+    # direction flag is clear, as every ABI has it at a call and as harland's
+    # kernel entries leave it; rllvm never sets it.
     pub fn op0_rep(self: @&Gen, name: StrView, size: OpSize) -> Result<(), Fail>
         self.put_insn(insn_new(Prefix.Rep, name, size), false)
 
@@ -537,33 +554,77 @@ impl Gen
         let i: Operand = self.imm(v)
         self.op2("mov", OpSize.Quad, i, r64(r))
 
-    # Copy `n` bytes from sdisp(%src) to ddisp(%dst) through %r11, widest
-    # moves first. Neither base may be %r11.
+    # Copy `n` bytes from sdisp(%src) to ddisp(%dst) through %r11, which
+    # neither base may be. Every other register and the flags keep their
+    # values. The two places are apart, or the same one.
     pub fn copy(self: @&Gen, dst: i64, ddisp: i64, src: i64, sdisp: i64, n: i64) -> Result<(), Fail>
+        if n < BLOCK_BYTES
+            return self.copy_words(dst, ddisp, src, sdisp, n)
+        let used: [3]i64 = [RDI, RSI, RCX]
+        self.push_regs(@used)?
+        # Through %r11: %rsi may be `dst`.
+        self.address_past(R11, src, sdisp, used.len)?
+        self.address_past(RDI, dst, ddisp, used.len)?
+        self.copy_reg(R11, RSI)?
+        self.constant(RCX, n / 8, 64)?
+        self.op0_rep("movs", OpSize.Quad)?
+        # The string instruction leaves both pointers at the tail.
+        self.copy_words(RDI, 0, RSI, 0, n % 8)?
+        self.pop_regs(@used)
+
+    # Zero `n` bytes at disp(%base), keeping every register and the flags.
+    pub fn fill_zero(self: @&Gen, base: i64, disp: i64, n: i64) -> Result<(), Fail>
+        if n < BLOCK_BYTES
+            return self.fill_words(base, disp, n)
+        let used: [3]i64 = [RDI, RAX, RCX]
+        self.push_regs(@used)?
+        self.address_past(RDI, base, disp, used.len)?
+        self.constant(RAX, 0, 64)?
+        self.constant(RCX, n / 8, 64)?
+        self.op0_rep("stos", OpSize.Quad)?
+        self.fill_words(RDI, 0, n % 8)?
+        self.pop_regs(@used)
+
+    # `copy`, one load and one store a word, widest first.
+    fn copy_words(self: @&Gen, dst: i64, ddisp: i64, src: i64, sdisp: i64,
+                  n: i64) -> Result<(), Fail>
         var off: i64 = 0
         while off < n
-            let left: i64 = n - off
-            var w: i64 = 8
-            while w > left
-                w = w / 2
+            let w: i64 = widest_move(n - off)
             self.load(R11, src, sdisp + off, w)?
             self.store(R11, dst, ddisp + off, w)?
             off += w
         Ok(())
 
-    # Zero `n` bytes at disp(%base).
-    pub fn fill_zero(self: @&Gen, base: i64, disp: i64, n: i64) -> Result<(), Fail>
+    # `fill_zero`, one store a word, widest first.
+    fn fill_words(self: @&Gen, base: i64, disp: i64, n: i64) -> Result<(), Fail>
         var off: i64 = 0
         while off < n
-            let left: i64 = n - off
-            var w: i64 = 8
-            while w > left
-                w = w / 2
+            let w: i64 = widest_move(n - off)
             let z: Operand = self.imm(0)
             let m: Operand = self.mem(base, disp + off)
             self.op2("mov", size_of_bytes(w), z, m)?
             off += w
         Ok(())
+
+    # %rsp is at the bottom of the frame or of the outgoing arguments
+    # wherever a value moves, so nothing live is below it.
+    fn push_regs(self: @&Gen, regs: [i64]) -> Result<(), Fail>
+        for r in regs
+            self.op1("push", OpSize.Quad, r64(r))?
+        Ok(())
+
+    fn pop_regs(self: @&Gen, regs: [i64]) -> Result<(), Fail>
+        for i in 0..regs.len
+            self.op1("pop", OpSize.Quad, r64(regs[regs.len - 1 - i]))?
+        Ok(())
+
+    # The address disp(%base) had before `pushed` registers were pushed,
+    # into `r`.
+    fn address_past(self: @&Gen, r: i64, base: i64, disp: i64, pushed: i64) -> Result<(), Fail>
+        let moved: i64 = if base == RSP then 8 * pushed else 0
+        let from: Operand = self.mem(base, disp + moved)
+        self.op2("lea", OpSize.Quad, from, r64(r))
 
     # A scalar float (`bytes` 4) or double (8) at disp(%base) into %xmm `x`.
     pub fn fload(self: @&Gen, x: i64, base: i64, disp: i64, bytes: i64) -> Result<(), Fail>

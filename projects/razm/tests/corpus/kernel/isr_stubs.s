@@ -40,6 +40,16 @@ gdt_flush:
     ret
 
 # ============================================================================
+# RFLAGS.DF at entry
+# ============================================================================
+# An interrupt or exception leaves DF as the interrupted code had it, and ring
+# 3 may set it. Compiled code copies and fills with `rep movsq` and `rep stos`,
+# which run downward over other memory while DF is set, so every entry here
+# runs `cld` before its first call: isr_common, irq_common, ISR_PARANOID and
+# isr_stub_2. SYSCALL clears DF through SFMASK (syscall_entry.s). The IRETQ
+# gives the interrupted code its own DF back.
+
+# ============================================================================
 # SWAPGS_IF_USER: enter the per-CPU GS state for a frame from ring 3
 # ============================================================================
 # GS_BASE is the user's when the CPU is in ring 3 (swapgs in syscall_entry
@@ -165,6 +175,7 @@ gdt_flush:
 .macro ISR_PARANOID num
 .global isr_stub_\num
 isr_stub_\num:
+    cld                          # see "RFLAGS.DF at entry"
     PARANOID_BODY \num
     iretq
 .endm
@@ -279,6 +290,7 @@ isr_stub_2:
 # RSP points to InterruptFrame
 .global isr_common
 isr_common:
+    cld                          # see "RFLAGS.DF at entry"
     # Save the interrupted process's SIMD state before any C handler can
     # use the vectors. A kernel-mode trap must not: neither does the kernel
     # keep a saved area for itself, nor may it overwrite the user's.
@@ -334,6 +346,7 @@ isr_common:
 
 .global irq_common
 irq_common:
+    cld                          # see "RFLAGS.DF at entry"
     # As isr_common: a user frame's SIMD state is saved before the handler
     # and restored on the way back; a kernel-mode IRQ does neither.
     testq $3, 144(%rsp)

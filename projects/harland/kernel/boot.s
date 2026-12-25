@@ -61,6 +61,8 @@ multiboot_header_end:
 _start:
     # Disable interrupts
     cli
+    # Multiboot2 leaves DF undefined, and `rep` counts down while it is set.
+    cld
 
     # Save Multiboot2 info pointer (EBX from GRUB)
     movl %ebx, multiboot_info_ptr
