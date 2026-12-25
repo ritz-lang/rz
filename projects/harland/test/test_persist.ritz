@@ -32,9 +32,11 @@ import goliath.error { ErrorCode }
 import goliath.inode { InodeKind }
 import goliath.namespace { NsStat }
 import goliath.ns_text { reads }
+import goliath.txg { HELD_STATES }
 import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle }
 import fs.scrub_pace { SCRUB_STEP_BLOCKS }
 import fs.g2 { KernelVolume, KernelDisk, g2_format, g2_open, g2_open_read_only }
+import klog { klog_serial, ring_clear, ring_copy }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC, O_NOFOLLOW }
 import fs.open_plan { WriteMode, OpenPlan, LinkRule, open_plan, link_rule }
@@ -3066,4 +3068,78 @@ fn test_an_mkdir_of_a_directory_that_is_there_forgets_nothing() -> i32
     var p: Persist = watched(rig_wire(@rig))
     assert p.mkdir("/d", 493).is_ok()
     assert still_right(@&p) == WATCHED.len, "nothing changed"
+    0
+
+# Bytes that stay in a file's inode: five such files fill a tree leaf.
+const INLINE_BYTES: i64 = 3000
+
+fn put_inline(p: @&Persist, path: StrView) -> Result<(), Errno>
+    let data: Vec<u8> = record_bytes(0)
+    let c: FileCommit = file_commit(path, data[0..INLINE_BYTES])
+    p.write_file(@c)
+
+# The most bytes of klog a boot here writes.
+const KLOG_ROOM: i64 = 4096
+
+# True when the kernel's log holds `text`.
+fn klogged(text: StrView) -> bool
+    var room: [KLOG_ROOM]u8 = [0; KLOG_ROOM]
+    let bytes: [u8] = @room
+    let n: i64 = ring_copy(bytes.as_ptr(), bytes.len)
+    bytes[0..n].as_strview().contains(text)
+
+# A pool that lost both copies of a leaf every held state reaches: one
+# apart from the top directory's, which each save writes again.
+[[test_helper]]
+fn leaf_lost(r: *Rig) -> Rig
+    var p: Persist = scrubbed(r)
+    for i in 0..24
+        if i == 12
+            assert put_inline(@&p, "/lost").is_ok()
+        var path: String = String.new()
+        format_into(@&path, "/f{i}")
+        assert put_inline(@&p, path.as_view()).is_ok()
+    for seed in 0..HELD_STATES as i64 + 1
+        assert put_record(@&p, "/kept", seed).is_ok()
+        assert p.save().is_ok()
+    flip_copy(r, "/lost", false, 0)
+    flip_copy(r, "/lost", false, 1)
+    rig_cut(r)
+
+# What a leaf held is EIO, its listing too; everything else reads, every
+# change is refused, and the kernel's log names what is gone.
+[[test_helper]]
+fn serves_all_but_the_leaf(c: *Rig)
+    assert klogged("[g2] read-only: group "), "the mount says why"
+    assert klogged("/lost"), "and names the file"
+    var q: Persist = scrubbed(c)
+    assert q.is_read_only()
+    assert record_reads(@&q, "/kept", HELD_STATES as i64)
+    assert errno_is(live_text(@&q, "/lost"), Errno.Io)
+    assert errno_is(q.entries("/"), Errno.Io), "no listing leaves the name out"
+    assert errno_is(plain(@&q, "/new", "x"), Errno.RoFs)
+    assert c.disk.writes == 0, "nothing is written"
+
+[[test]]
+fn test_a_pool_that_lost_a_leaf_boots_read_only_without_it() -> i32
+    var rig: Rig = dup_rig()
+    var cut: Rig = leaf_lost(rig_wire(@rig))
+    klog_serial(false)
+    ring_clear()
+    serves_all_but_the_leaf(rig_boot(@cut))
+    0
+
+[[test]]
+fn test_a_read_only_open_says_what_the_pool_lost() -> i32
+    var rig: Rig = dup_rig()
+    var cut: Rig = leaf_lost(rig_wire(@rig))
+    let c: *Rig = @cut
+    c.dev = ram_device(@c.disk)
+    klog_serial(false)
+    ring_clear()
+    match g2_open_read_only(@c.dev, 1)
+        Ok(v) => c.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool opens"
+    serves_all_but_the_leaf(c)
     0

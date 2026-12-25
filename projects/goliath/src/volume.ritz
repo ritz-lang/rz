@@ -63,7 +63,7 @@ import ritzlib.span { span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import goliath.directory {
-    DirError, DirEntry, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
+    DirError, DirEntry, DirPage, Child, ROOT_INO, lookup, path_of, readdir
 }
 import goliath.damage { Damage, DamageError, damage_list }
 import goliath.lost { InoRange }
@@ -600,6 +600,13 @@ impl DatasetState
         state.replay_due = logged
         state
 
+    # The system dataset of a read-only pool that lost its record. A dataset
+    # with a key must not be served without it, so nothing of this one is.
+    fn unread() -> DatasetState
+        var state: DatasetState = DatasetState.new(SYSTEM_DATASET, IntentLog.detached(), 0)
+        state.key = KeyState.Unread
+        state
+
 # The paths of one pool's datasets, over its open groups `g`.
 pub struct Volume<D, A>
     g: Groups<D, A>
@@ -684,6 +691,7 @@ enum KeyState
     Plain                       # no key: never locked
     Loaded(Box<DatasetKey>)     # apart, so nothing that moves a dataset's state copies it
     Locked
+    Unread                      # a read-only pool lost the record that says: every read is Io
 
 # The volume over `g`, the pool's open groups, its intent log replayed first:
 # the operations the log holds past the newest state are applied and
@@ -737,10 +745,17 @@ fn refusal_error(why: RecordRefusal) -> VolumeError
 impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     # The volume over `g`, the pool's open groups. An empty tree gets its
     # root directory, in the open group, stamped `now`; a keyed tree opens
-    # locked.
+    # locked. A read-only pool that lost some of its nodes opens too: what
+    # needs one of them is Io.
     pub fn open(g: Groups<D, A>, now: i64) -> Result<Volume<D, A>, VolumeError>
         var groups: Groups<D, A> = g
-        match stored_record(@&groups)?
+        let stored: Option<DatasetRecord> = match stored_record(@&groups)
+            Ok(found) => found
+            Err(why) =>
+                if not groups.is_read_only()
+                    return Err(why)
+                return Ok(Volume.blank(groups, DatasetState.unread(), false, [0; 16]))
+        match stored
             Some(_) =>
                 lock_dataset(@&groups)?
                 let locked: DatasetState = DatasetState.locked(SYSTEM_DATASET, false)
@@ -803,7 +818,10 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             Err(why) =>
                 match why
                     FileError.NotFound(_) => v.make_root(MODE_DIR, now)?
-                    _ => return Err(file_error(why))
+                    _ =>
+                        # A read-only pool's other datasets do without it
+                        if not v.g.is_read_only()
+                            return Err(file_error(why))
         v.scan()?
         v.settle()?
         Ok(v)
@@ -1033,6 +1051,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             KeyState.Locked => Err(VolumeError.Locked)
             KeyState.Plain => Ok(())
             KeyState.Loaded(_) => Ok(())
+            KeyState.Unread => Ok(())
 
     # The dataset named `name` beside the system dataset, held here and
     # selected: locked until `load_key` when this volume did not hold it
@@ -1550,8 +1569,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 continue
             let key: Option<DatasetKey> = match @set.key
                 KeyState.Loaded(k) => Some(k.clone())
-                KeyState.Plain => None
-                KeyState.Locked => None
+                Plain | Locked | Unread => None
             out.sets.push(CarriedSet { id: set.id, name: set.name.clone(), key: key })
         out
 
@@ -1615,8 +1633,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         for i in 1..self.sets.len()
             match @self.sets[i].key
                 KeyState.Loaded(_) => out.push(self.sets[i].name.clone())
-                KeyState.Plain => pass
-                KeyState.Locked => pass
+                Plain | Locked | Unread => pass
         out
 
     # Zero every dataset key where it lies, allocating and freeing nothing,
@@ -1626,8 +1643,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         for i in 0..self.sets.len()
             match @&self.sets[i].key
                 KeyState.Loaded(k) => k.wipe()
-                KeyState.Plain => pass
-                KeyState.Locked => pass
+                Plain | Locked | Unread => pass
 
     # Set the permission bits of the file `h` holds (fchmod(2)), stamping
     # its change time with `now`. NotOpen once no handle on it is open.
@@ -1670,11 +1686,13 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     pub fn is_locked(self: @Volume<D, A>) -> bool
         match self.sets[self.at].key
             KeyState.Locked => true
-            KeyState.Plain => false
-            KeyState.Loaded(_) => false
+            Plain | Loaded | Unread => false
 
     fn unlocked(self: @Volume<D, A>) -> Result<(), VolumeError>
-        if self.is_locked() then Err(VolumeError.Locked) else Ok(())
+        match self.sets[self.at].key
+            Plain | Loaded => Ok(())
+            KeyState.Locked => Err(VolumeError.Locked)
+            KeyState.Unread => Err(VolumeError.Io)
 
     # Give an unkeyed dataset the key `key`, loaded from here: its record is
     # committed at once, so the dataset opens locked from the next mount,
@@ -1690,6 +1708,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             KeyState.Plain => pass
             KeyState.Loaded(_) => return Err(VolumeError.Keyed)
             KeyState.Locked => return Err(VolumeError.Locked)
+            KeyState.Unread => return Err(VolumeError.Io)
         var record: DatasetRecord = DatasetRecord.new(@key)
         let keys: TreeKeys = self.add_load(@&record, @key, salt)?
         self.g.load_keys(Some(keys))
@@ -1715,6 +1734,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             KeyState.Locked => pass
             KeyState.Plain => return Err(VolumeError.NoKey)
             KeyState.Loaded(_) => return Err(VolumeError.KeyLoaded)
+            KeyState.Unread => return Err(VolumeError.Io)
         self.root_ready_beside()?
         via_txg<()>(self.g.open_public())?
         let keys: TreeKeys = match self.open_record(@key, salt)
@@ -1937,6 +1957,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             KeyState.Loaded(_) => pass
             KeyState.Plain => return Err(VolumeError.NoKey)
             KeyState.Locked => return Err(VolumeError.Locked)
+            KeyState.Unread => return Err(VolumeError.Io)
         self.close_views()
         match self.save_and_lock()
             Ok(_) =>
@@ -2159,12 +2180,11 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 return Err(txg_error(why))
         self.note_graft()
 
-    # True when the dataset has a key, loaded or not.
+    # True when the dataset has a key, loaded or not, or may have one.
     pub fn has_key(self: @Volume<D, A>) -> bool
         match self.sets[self.at].key
             KeyState.Plain => false
-            KeyState.Loaded(_) => true
-            KeyState.Locked => true
+            Loaded | Locked | Unread => true
 
     # The generation of the dataset's key, locked or not; None for an
     # unkeyed dataset. Read without the key, so not yet verified.
@@ -2183,8 +2203,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     pub fn holds_key(self: @Volume<D, A>, key: @DatasetKey) -> bool
         match @self.sets[self.at].key
             KeyState.Loaded(mine) => mine.opens(@key.check())
-            KeyState.Plain => false
-            KeyState.Locked => false
+            Plain | Locked | Unread => false
 
     # The share item (share.ritz) `key` names, if the dataset holds it. A
     # locked dataset's committed tree is read for it and wiped again.
@@ -2242,6 +2261,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                     KeyState.Plain => pass
                     KeyState.Loaded(_) => return Err(VolumeError.Keyed)
                     KeyState.Locked => return Err(VolumeError.Locked)
+                    KeyState.Unread => return Err(VolumeError.Io)
                 let record: DatasetRecord = DatasetRecord.new(@next)
                 Ok(Some(Rekeyed { record: record, key: next.clone(), salt: edit.salt }))
             KeyChange.Rotate(next) =>
@@ -2291,6 +2311,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             KeyState.Loaded(k) => Ok(k.clone())
             KeyState.Plain => Err(VolumeError.NoKey)
             KeyState.Locked => Err(VolumeError.Locked)
+            KeyState.Unread => Err(VolumeError.Io)
 
     # The dataset record as the open group holds it, verified under `key`.
     fn verified_record(self: @&Volume<D, A>, key: @DatasetKey) -> Result<DatasetRecord, VolumeError>
@@ -2318,11 +2339,14 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     fn stamp(self: @Volume<D, A>, now: i64) -> Stamp
         Stamp { time_ns: now, change: self.g.open_txg() }
 
+    # Learn the selected dataset's newest modification time and the inode
+    # number after its last. A read-only pool, which hands out no number,
+    # may have lost some of its nodes: it goes by the rest.
     fn scan(self: @&Volume<D, A>) -> Result<(), VolumeError>
-        var ino: u64 = 0
+        let first: [17]u8 = link_key(0, 0, 0)
+        var from: Vec<u8> = vec_from_span<u8>(@first)
         loop
-            let from: [17]u8 = link_key(ino, 0, 0)
-            let item: Item = match via_txg<Option<Item>>(self.g.seek(@from))?
+            let item: Item = match self.seek_readable(span_from_vec<u8>(@from))?
                 Some(it) => it
                 None => break
             let key: [u8] = item.key[0..item.key.len()]
@@ -2339,8 +2363,27 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 self.sets[self.at].next_ino = at + 1
             if at == 0xFFFFFFFFFFFFFFFF
                 break
-            ino = at + 1
+            let next_inode: [17]u8 = link_key(at + 1, 0, 0)
+            from = vec_from_span<u8>(@next_inode)
         Ok(())
+
+    # The first item at or after `from`: on a read-only pool, of the nodes
+    # that read.
+    fn seek_readable(self: @&Volume<D, A>, from: [u8]) -> Result<Option<Item>, VolumeError>
+        let lost: TxgError = match self.g.seek(from)
+            Ok(found) => return Ok(found)
+            Err(why) => why
+        if not self.g.is_read_only()
+            return Err(txg_error(lost))
+        var next: Option<Vec<u8>> = via_txg<Option<Vec<u8>>>(self.g.key_after(from))?
+        loop
+            let key: Vec<u8> = match next
+                Some(k) => k
+                None => return Ok(None)
+            match self.g.seek(span_from_vec<u8>(@key))
+                Ok(found) => return Ok(found)
+                Err(_) => pass
+            next = via_txg<Option<Vec<u8>>>(self.g.key_after(span_from_vec<u8>(@key)))?
 
     fn take_ino(self: @&Volume<D, A>) -> u64
         let ino: u64 = self.sets[self.at].next_ino
@@ -2445,27 +2488,10 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             out.push(DamagedPath { ino: d.ino, path: self.path_of(d.ino)?, offset: d.offset })
         Ok(out)
 
-    # The path of inode `ino` through the first link of it and of each
-    # directory above it; None when no name reaches it.
+    # The path of inode `ino` (goliath.directory path_of).
     pub fn path_of(self: @&Volume<D, A>, ino: u64) -> Result<Option<String>, VolumeError>
-        var path: String = string_new()
-        var at: u64 = ino
-        for _ in 0..DEPTH_MAX
-            if at == ROOT_INO
-                if path.len() == 0
-                    path.push(SLASH)
-                return Ok(Some(path))
-            let links: Vec<Link> = via_dir<Vec<Link>>(links_of(@&self.g, at))?
-            if links.len() == 0
-                return Ok(None)
-            let first: @Link = @links[0]
-            var longer: String = string_new()
-            longer.push(SLASH)
-            longer.push_bytes(span_from_vec<u8>(@first.name))
-            longer.push_bytes(span_from_strview(path.as_view()))
-            path = longer
-            at = first.dir
-        Err(VolumeError.Loop)
+        self.unlocked()?
+        via_dir<Option<String>>(path_of(@&self.g, ino))
 
     # The path of each file and directory of the selected dataset whose
     # inode `range` holds, found from the directories that still read, as

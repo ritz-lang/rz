@@ -27,7 +27,9 @@
 # again. When a held state's tree, or the newest state's chunk table or a
 # bitmap, does not verify, the newest held state whose tree does mounts
 # read-only, needing no bitmap and only one held state's table;
-# `pool_rollback` makes that state the newest again.
+# `pool_rollback` makes that state the newest again. When no held state's
+# tree does, the newest state mounts read-only without the nodes no copy
+# holds, and names what was under them (pool_missing.ritz).
 #
 # Each state, the chunk table and each bitmap are read from the first copy
 # that verifies, and a device whose own labels are older than the newest
@@ -96,8 +98,9 @@ import goliath.pool_check { held_in }
 import goliath.dataset_item { SYSTEM_DATASET, public_item_key }
 import goliath.pool_walk { Held, ChainBlock, NamedKey }
 import goliath.pool_copies {
-    PageCopy, Resilvered, StateRuns, finding_copy, runs_of, resilver
+    KnownRuns, PageCopy, Resilvered, StateRuns, finding_copy, known_runs, resilver, runs_of
 }
+import goliath.pool_missing { Missing, missing_of }
 import goliath.zil_chain { CopySource }
 import goliath.zil_block { log_block_open, log_head_cut, log_head_key }
 
@@ -156,6 +159,7 @@ pub struct Fallback
 pub enum MountMode
     ReadWrite
     ReadOnly(Fallback)          # the newest whole state, until a rollback
+    Partial(Missing)            # no state is whole: the newest, read-only, less what it lost
 
 impl MountMode
     # One line naming the mode, and for a read-only mount why.
@@ -168,6 +172,8 @@ impl MountMode
                 let text: String = why.fault.message()
                 let group: u64 = why.damaged
                 format_into(@&out, "read-only: group {group} is damaged ({text.as_view()})")
+            MountMode.Partial(missing) =>
+                format_into(@&out, "read-only: {missing.message().as_view()}")
         out
 
 # A pool mounted, and how.
@@ -770,8 +776,7 @@ impl Reach
         Reach { states: states, held: held }
 
 # The runs state `state` holds, read through `map`, the chunks of group
-# `mapped`'s table. A state newer than that table may hold a block in a chunk
-# the pool grew by since: Stray names one, whose place nothing says.
+# `mapped`'s table.
 fn placed_runs<D: LabelDevice + NodeStore>(
     set: [D],
     map: @ChunkMap,
@@ -780,13 +785,25 @@ fn placed_runs<D: LabelDevice + NodeStore>(
     keys: Option<@Sealer>,
 ) -> Result<StateRuns, Finding>
     let runs: StateRuns = runs_of<D>(set, map, state, keys)?
+    all_placed(map, mapped, state, @runs)?
+    Ok(runs)
+
+# Err naming the first of `runs`, those of `state`, that `map` places nowhere.
+# A state newer than `map`'s table, group `mapped`'s, may hold a block in a
+# chunk the pool grew by since.
+fn all_placed(
+    map: @ChunkMap,
+    mapped: u64,
+    state: @Uberblock,
+    runs: @StateRuns,
+) -> Result<(), Finding>
     if state.txg <= mapped
-        return Ok(runs)
+        return Ok(())
     for r in 0..runs.held.runs.len()
         let at: Laddr = Laddr { block: runs.held.runs[r].start as u64 }
         if not map.covers(at)
             return Err(Finding.Stray(runs.from, at.block))
-    Ok(runs)
+    Ok(())
 
 # What a read-write mount continues from: the newest state's space map and
 # the runs of every state held.
@@ -1025,8 +1042,12 @@ fn resilver_behind<D: LabelDevice>(
 # tree, or the newest state's chunk table or a bitmap, does not verify and no
 # copy repairs it, the pool mounts the newest held state whose tree does,
 # read-only, and says why in `mode`; the way back to read-write is
-# `pool_rollback`. Damaged when no held state is whole. A torn uberblock is
-# not that case: it fails its hash and the state before it is the newest.
+# `pool_rollback`. When none is whole it mounts the newest read-only without
+# the nodes no copy holds, `mode` naming them: a read that needs one fails,
+# and no rollback returns from it. Damaged when the newest state's root, or
+# every held state's chunk table, is lost, or no table left places all of it.
+# A torn uberblock is not damage: it fails its hash and the state before it is
+# the newest.
 # NeedsKey for a pool sealed under a machine key: `pool_mount_sealed` mounts
 # that.
 pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>, MountError>
@@ -1062,6 +1083,7 @@ fn read_write<D>(mounted: Mounted<D>) -> Result<Groups<PoolDevices<D>, PoolSpace
     match mounted.mode
         MountMode.ReadWrite => Ok(mounted.groups)
         MountMode.ReadOnly(why) => Err(MountError.Damaged(why.fault))
+        MountMode.Partial(missing) => Err(MountError.Damaged(missing.fault))
 
 # What the labels of a pool's devices say, before any state is walked.
 struct HeldStates
@@ -1157,7 +1179,8 @@ fn mount_writable<D: LabelDevice + NodeStore>(
 
 # The newest whole state of `found`, read-only for the damage `lost` names:
 # placed by whichever held state's chunk table opens, with no bitmap read
-# and nothing written. Damaged as `lost` says when no state is whole.
+# and nothing written. The newest state without what it lost when none is
+# whole.
 fn mount_read_only<D: LabelDevice + NodeStore>(
     devs: Vec<D>,
     found: HeldStates,
@@ -1169,9 +1192,34 @@ fn mount_read_only<D: LabelDevice + NodeStore>(
     let chunk_blocks: i64 = found.label.chunk_blocks as i64
     let source: HeldTable = source_table<D>(set, @found)?
     let map: ChunkMap = ChunkMap.of(span_from_vec<ChunkItem>(@source.table.items), chunk_blocks)
-    let reach: Reach = match newest_whole<D>(set, @found, @map, source.table.txg)
-        Some(r) => r
-        None => return Err(MountError.Damaged(lost.fault))
+    match newest_whole<D>(set, @found, @map, source.table.txg)
+        Some(reach) =>
+            let groups = open_frozen<D>(devs, found, source, reach, key, salt)?
+            return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(lost) })
+        None => pass
+    let newest: Uberblock = found.states[0]
+    let known: KnownRuns = match known_runs<D>(set, @map, @newest, node_sealer(@found.readers))
+        Ok(k) => k
+        Err(fault) => return Err(MountError.Damaged(fault))
+    match all_placed(@map, source.table.txg, @newest, @known.runs)
+        Ok(_) => pass
+        Err(fault) => return Err(MountError.Damaged(fault))
+    let reach: Reach = Reach.only(@newest, known.runs)
+    var groups = open_frozen<D>(devs, found, source, reach, key, salt)?
+    match missing_of<PoolDevices<D>, PoolSpace>(@&groups, lost.damaged, lost.fault, known.lost)
+        Ok(missing) => Ok(Mounted<D> { groups: groups, mode: MountMode.Partial(missing) })
+        Err(why) => Err(MountError.Txg(why))
+
+# The one state of `reach` as read-only groups, its blocks placed by `source`.
+fn open_frozen<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    found: HeldStates,
+    source: HeldTable,
+    reach: Reach,
+    key: Option<@MachineKey>,
+    salt: [16]u8,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    let chunk_blocks: i64 = found.label.chunk_blocks as i64
     let space: PoolSpace = space_step(
         frozen_space(chunk_blocks, source.table, @reach.held[0].held)
     )?
@@ -1188,8 +1236,7 @@ fn mount_read_only<D: LabelDevice + NodeStore>(
         markers: found.markers,
         resilvered: Resilvered { examined: 0, copied: 0 },
     }
-    let groups = open_with<D>(devs, space, found.ring, opening, reach, key, found.readers)?
-    Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(lost) })
+    open_with<D>(devs, space, found.ring, opening, reach, key, found.readers)
 
 # Grow `space` onto the devices' room past its chunks: each device's labels
 # written where its size puts them, then a Data chunk for each region the

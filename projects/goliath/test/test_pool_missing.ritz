@@ -1,0 +1,416 @@
+# A pool whose every held state reaches a node no copy holds mounts its newest
+# state read-only without it: what the node held is an I/O error, everything
+# else reads, and the mount names what is missing
+# (docs/GOLIATH2_FORMAT.md section 2, rule 6).
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.chunk_map { ChunkMap }
+import goliath.dataset_key { KIND_REKEY }
+import goliath.directory { ROOT_INO }
+import goliath.locate { volume_locate }
+import goliath.pool_mount { MountError, MountMode, Mounted, pool_mount, pool_open, pool_rollback }
+import goliath.pool_finding { Finding }
+import goliath.pool_missing { Missing }
+import goliath.record { link_key }
+import goliath.ref { Laddr }
+import goliath.tree_body { key_order }
+import goliath.txg { HELD_STATES }
+import goliath.volume { Volume, MODE_DIR }
+import goliath.zil_block { LOG_OBJECT }
+import test.support.file_volume { bytes_of }
+import test.support.homes {
+    Vol, IO, KEY_A, KEY_B, T1, T2, commit_now, copied, held, holds, key_of, logged, ok, powered_off,
+    put, refused, salt, tree_root, two_homes
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy, formatted_set, grown, opened, pool_sectors }
+
+# Bytes that stay in a file's inode, so a leaf holds a few such files.
+const INLINE_BYTES: i64 = 3000
+
+# Files enough to put a leaf between the ones a test names.
+const FILLERS: i64 = 12
+
+const READ_ONLY: StrView = "the pool is mounted read-only"
+
+[[test_helper]]
+fn fill(v: @&Vol, stem: StrView)
+    for i in 0..FILLERS
+        var path: String = string_new()
+        format_into(@&path, "{stem}{i}")
+        put(v, path.as_view(), INLINE_BYTES, i)
+
+# A pool of `devices` devices whose leaves hold, in order, the root's names,
+# /lost, the entries of /lostdir and /kept, with fillers between, and older
+# than every state the pool holds.
+[[test_helper]]
+fn spread_pool(devices: i64) -> Vol
+    var v: Vol = logged(opened(formatted_set(devices)))
+    fill(@&v, "/a")
+    put(@&v, "/lost", INLINE_BYTES, 77)
+    fill(@&v, "/b")
+    ok(v.make_dir("/lostdir", MODE_DIR, T1))
+    put(@&v, "/lostdir/child", 10, 5)
+    fill(@&v, "/c")
+    put(@&v, "/kept", 9000, 78)
+    commit_now(@&v)
+    for i in 0..HELD_STATES as i64
+        put(@&v, "/kept", 9000, 78 + i)
+        commit_now(@&v)
+    v
+
+# The bytes of /kept as `spread_pool` left it.
+const KEPT_SEED: i64 = 78 + HELD_STATES as i64 - 1
+
+# The devices of `v` with the copies of the node holding each of `paths`'
+# inodes rotted: every copy, or of the i-th path copy i alone.
+[[test_helper]]
+fn rotted(v: Vol, paths: [StrView], every: bool) -> Vec<SimLabels>
+    var vol: Vol = v
+    var byte_at: Vec<i64> = vec_new<i64>()
+    var device: Vec<i64> = vec_new<i64>()
+    for p in 0..paths.len
+        match volume_locate<SimLabels>(@&vol, paths[p])
+            Ok(found) =>
+                for f in found
+                    if f.record.is_none() and (every or f.copy == p)
+                        byte_at.push(f.byte + 40)
+                        device.push(f.device)
+            Err(_) =>
+                assert false, "the file is found"
+    var devs: Vec<SimLabels> = powered_off(vol)
+    for i in 0..byte_at.len()
+        var first: bool = true
+        for j in 0..i
+            first = first and (byte_at[j] != byte_at[i] or device[j] != device[i])
+        if first
+            devs[device[i]].sim.damage_byte(byte_at[i], 0x01)
+    devs
+
+# Rot every copy of the block at `at`.
+[[test_helper]]
+fn rot_every_copy(devs: @Vec<SimLabels>, map: @ChunkMap, at: Laddr)
+    for c in 0..map.copies(at)
+        damage_copy(span_from_vec<SimLabels>(devs), map, c, at, 40)
+
+[[test_helper]]
+fn without_nodes_of(v: Vol, paths: [StrView]) -> Vec<SimLabels>
+    rotted(v, paths, true)
+
+fn writes_of(devs: @Vec<SimLabels>) -> i64
+    var n: i64 = 0
+    for i in 0..devs.len()
+        n += devs[i].sim.write_count()
+    n
+
+[[test_helper]]
+fn mounted(devs: Vec<SimLabels>) -> Mounted<SimLabels>
+    match pool_mount<SimLabels>(devs)
+        Ok(m) => m
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the pool mounts"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn volume_of(m: Mounted<SimLabels>) -> Vol
+    match Volume.open(m.groups, T2)
+        Ok(v) => v
+        Err(why) =>
+            eprintln("volume: {why.phrase()}")
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_a_leaf_every_held_state_lost_costs_only_what_it_held() -> i32
+    for devices in 1..3
+        let lost: [StrView] = ["/lost"]
+        let devs: Vec<SimLabels> = without_nodes_of(spread_pool(devices), lost)
+        let before: i64 = writes_of(@devs)
+        var v: Vol = volume_of(mounted(devs))
+        holds(@&v, "/kept", 9000, KEPT_SEED)
+        holds(@&v, "/lostdir/child", 10, 5)
+        refused(v.read("/lost"), IO)
+        refused(v.stat("/lost"), IO)
+        refused(v.entries("/"), IO)
+        let data: Vec<u8> = bytes_of(10, 1)
+        refused(v.write("/new", data[0..10], None, false, T2), READ_ONLY)
+        refused(v.commit(), READ_ONLY)
+        let after: Vec<SimLabels> = powered_off(v)
+        assert writes_of(@after) == before, "nothing is written"
+    0
+
+# What the mount of `m` says it lost.
+[[test_helper]]
+fn missing_in(m: @Mounted<SimLabels>) -> @Missing
+    match @m.mode
+        MountMode.Partial(missing) => @missing
+        ReadWrite | ReadOnly =>
+            assert false, "mounted without its lost nodes"
+            unreachable("the assert stops the test")
+
+fn names(missing: @Missing, path: StrView) -> bool
+    for i in 0..missing.names.len()
+        if missing.names[i].eq(path)
+            return true
+    false
+
+[[test]]
+fn test_the_mount_names_the_lost_node_and_what_it_held() -> i32
+    for devices in 1..3
+        let lost: [StrView] = ["/lost"]
+        let m = mounted(without_nodes_of(spread_pool(devices), lost))
+        let missing: @Missing = missing_in(@m)
+        assert missing.nodes.len() == 1, "one node"
+        assert names(missing, "/lost"), "the lost file"
+        assert not names(missing, "/kept") and not names(missing, "/lostdir"), "no file that reads"
+        let text: String = m.mode.message()
+        let block: u64 = missing.nodes[0].at.block
+        var said: String = string_new()
+        format_into(@&said, "lost with node {block}: ")
+        assert text.as_view().starts_with("read-only: group "), "the mode"
+        assert text.as_view().contains(said.as_view()), "the node"
+        assert text.as_view().contains("/lost"), "the file"
+    0
+
+[[test]]
+fn test_a_lost_directory_does_not_list_as_if_complete() -> i32
+    for devices in 1..3
+        let lost: [StrView] = ["/lostdir"]
+        let m = mounted(without_nodes_of(spread_pool(devices), lost))
+        assert names(missing_in(@m), "/lostdir"), "the directory is named"
+        var v: Vol = volume_of(m)
+        refused(v.entries("/lostdir"), IO)
+        refused(v.stat("/lostdir/child"), IO)
+        refused(v.stat("/lostdir/never"), IO)
+        holds(@&v, "/kept", 9000, KEPT_SEED)
+        holds(@&v, "/lost", INLINE_BYTES, 77)
+    0
+
+# Each commit writes the top directory's leaf again, so only the newest state
+# loses that one; a leaf they share keeps the others from being whole.
+[[test]]
+fn test_a_lost_top_directory_hides_no_name() -> i32
+    let lost: [StrView] = ["/", "/lost"]
+    let m = mounted(without_nodes_of(spread_pool(1), lost))
+    assert names(missing_in(@m), "/"), "the top directory is named"
+    var v: Vol = volume_of(m)
+    refused(v.entries("/"), IO)
+    refused(v.stat("/kept"), IO)
+    refused(v.path_of(ROOT_INO), IO)
+    assert v.has_key(), "it may have one: the record that says is lost"
+    refused(v.load_key(key_of(KEY_A), salt(9)), IO)
+    0
+
+# Items enough of object 0 to put the top directory's inode in a later leaf
+# than the record that says whether the system dataset has a key.
+[[test]]
+fn test_a_lost_top_directory_past_the_first_leaf_hides_no_name() -> i32
+    var v: Vol = spread_pool(1)
+    let item: Vec<u8> = bytes_of(INLINE_BYTES, 3)
+    for i in 1..FILLERS
+        let key: [17]u8 = link_key(LOG_OBJECT, KIND_REKEY, i as u64)
+        assert v.groups().insert(@key, item[0..INLINE_BYTES]).is_ok(), "the item goes in"
+    commit_now(@&v)
+    let lost: [StrView] = ["/", "/lost"]
+    v = volume_of(mounted(without_nodes_of(v, lost)))
+    assert not v.has_key(), "its record reads: it has none"
+    refused(v.entries("/"), IO)
+    refused(v.stat("/kept"), IO)
+    0
+
+[[test]]
+fn test_a_long_list_of_losses_is_cut_and_counted() -> i32
+    var paths: Vec<StrView> = vec_new<StrView>()
+    for p in ["/b0", "/b1", "/b2", "/b3", "/b4", "/b5", "/b6", "/b7", "/b8", "/b9", "/b10", "/b11"]
+        paths.push(p)
+    let m = mounted(without_nodes_of(spread_pool(1), span_from_vec<StrView>(@paths)))
+    let missing: @Missing = missing_in(@m)
+    assert missing.nodes.len() > 1, "more than one node"
+    assert missing.names.len() == 8, "as many names as a line holds"
+    assert missing.unlisted >= FILLERS - 8, "the rest are counted"
+    var rest: String = string_new()
+    format_into(@&rest, " and {missing.unlisted} more")
+    assert m.mode.message().as_view().ends_with(rest.as_view()), "and said"
+    0
+
+# Each side of the pair lost a node the other holds.
+[[test]]
+fn test_copies_that_lost_different_nodes_lose_nothing_together() -> i32
+    for devices in 1..3
+        let paths: [StrView] = ["/lost", "/lostdir"]
+        let m = mounted(rotted(spread_pool(devices), paths, false))
+        let missing: @Missing = missing_in(@m)
+        assert missing.nodes.len() == 0 and missing.names.len() == 0, "nothing is missing"
+        var v: Vol = volume_of(m)
+        holds(@&v, "/lost", INLINE_BYTES, 77)
+        holds(@&v, "/lostdir/child", 10, 5)
+        assert v.entries("/").is_ok(), "the whole listing"
+        refused(v.commit(), READ_ONLY)
+    0
+
+[[test]]
+fn test_a_lost_node_of_a_dataset_names_the_dataset() -> i32
+    for devices in 1..3
+        var v: Vol = two_homes(devices)
+        for i in 0..HELD_STATES as i64
+            put(@&v, "/s", 5000, 10 + i)
+            commit_now(@&v)
+        let root: Laddr = tree_root(@&v, "a")
+        let map: ChunkMap = v.groups().device().chunk_map()
+        let devs: Vec<SimLabels> = powered_off(v)
+        rot_every_copy(@devs, @map, root)
+        let m = mounted(devs)
+        let missing: @Missing = missing_in(@m)
+        assert missing.names.len() == 1 and names(missing, "dataset a"), "that dataset alone"
+        var after: Vol = volume_of(m)
+        holds(@&after, "/s", 5000, 10 + HELD_STATES as i64 - 1)
+        held(@&after, "b")
+        ok(after.load_key(key_of(KEY_B), salt(9)))
+        holds(@&after, "/f", 9000, 3)
+        held(@&after, "a")
+        refused(after.load_key(key_of(KEY_A), salt(10)), IO)
+    0
+
+[[test]]
+fn test_a_lost_root_of_every_held_state_is_refused_by_name() -> i32
+    for devices in 1..3
+        var v: Vol = spread_pool(devices)
+        var roots: Vec<Laddr> = vec_new<Laddr>()
+        for i in 0..HELD_STATES as i64
+            put(@&v, "/kept", 9000, i)
+            commit_now(@&v)
+            match v.groups().last_committed()
+                Some(c) => roots.push(c.root.hint.at)
+                None =>
+                    assert false, "a committed state"
+        let map: ChunkMap = v.groups().device().chunk_map()
+        let devs: Vec<SimLabels> = powered_off(v)
+        for i in 0..roots.len()
+            rot_every_copy(@devs, @map, roots[i])
+        match pool_mount<SimLabels>(devs)
+            Ok(_) =>
+                assert false, "nothing is known without the root"
+            Err(why) =>
+                match why
+                    MountError.Damaged(fault) =>
+                        match fault
+                            Finding.Node(_, at, _) =>
+                                assert at.block == roots[roots.len() - 1].block, "the newest root"
+                            _ =>
+                                assert false, "a node finding"
+                    _ =>
+                        assert false, "damaged"
+    0
+
+[[test]]
+fn test_a_pool_without_a_node_is_not_written_on_from() -> i32
+    let lost: [StrView] = ["/lost"]
+    let devs: Vec<SimLabels> = without_nodes_of(spread_pool(1), lost)
+    match pool_open<SimLabels>(copied(@devs))
+        Err(why) =>
+            assert why.message().as_view().starts_with("damaged"), "refused as damaged"
+        Ok(_) =>
+            assert false, "no read-write mount"
+    let m = mounted(copied(@devs))
+    let newest: u64 = match m.groups.last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "a committed state"
+            0
+    for back in 0..HELD_STATES
+        match pool_rollback<SimLabels>(copied(@devs), newest - back as u64)
+            Err(why) =>
+                assert why.message().as_view().starts_with("damaged"), "refused as damaged"
+            Ok(_) =>
+                assert false, "no state to roll back to"
+    0
+
+# The newest state's blocks in a chunk the pool grew by, which only tables
+# that are lost place: no read could tell where they are.
+[[test]]
+fn test_a_state_no_table_places_is_refused() -> i32
+    var small: Vec<SimLabels> = powered_off(spread_pool(1))
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(grown(@&small[0], 4 * pool_sectors(1)))
+    var v: Vol = logged(opened(devs))
+    var tables: Vec<Laddr> = vec_new<Laddr>()
+    let before: u64 = v.groups().device().newest().txg
+    while v.groups().device().newest().txg < before + HELD_STATES as u64 - 1
+        put(@&v, "/big", 12 * 1024 * 1024, 1)
+        commit_now(@&v)
+        tables.push(Laddr { block: v.groups().device().newest().bootstrap[0].block })
+    let map: ChunkMap = v.groups().device().chunk_map()
+    let lost: [StrView] = ["/lost"]
+    let after: Vec<SimLabels> = without_nodes_of(v, lost)
+    for i in 0..tables.len()
+        rot_every_copy(@after, @map, tables[i])
+    match pool_mount<SimLabels>(after)
+        Ok(_) =>
+            assert false, "blocks that no table places"
+        Err(why) =>
+            match why
+                MountError.Damaged(fault) =>
+                    match fault
+                        Finding.Stray(_, _) => pass
+                        _ =>
+                            eprintln("{fault.message().as_view()}")
+                            assert false, "a block no table places"
+                _ =>
+                    assert false, "damaged"
+    0
+
+# The copy left of a mirror with a device away is all there is to lose.
+[[test]]
+fn test_a_mirror_with_a_device_away_loses_what_the_other_lost() -> i32
+    for away in 0..2
+        let lost: [StrView] = ["/lost"]
+        var devs: Vec<SimLabels> = without_nodes_of(spread_pool(2), lost)
+        devs[away].sim.set_offline(true)
+        let m = mounted(devs)
+        assert missing_in(@m).nodes.len() == 1 and names(missing_in(@m), "/lost"), "the lost file"
+        var v: Vol = volume_of(m)
+        holds(@&v, "/kept", 9000, KEPT_SEED)
+        refused(v.read("/lost"), IO)
+    0
+
+# The leaves of a tree by `key_after`, one lost or none: each key is past the
+# one before and the walk ends.
+[[test]]
+fn test_key_after_goes_past_a_leaf_that_does_not_read() -> i32
+    let whole = leaves_of(mounted(powered_off(spread_pool(1))))
+    let lost: [StrView] = ["/lost"]
+    let cut = leaves_of(mounted(without_nodes_of(spread_pool(1), lost)))
+    assert whole.unread == 0 and whole.leaves > 3, "every leaf reads"
+    assert cut.unread == 1, "one does not"
+    assert cut.leaves == whole.leaves, "and the walk meets the rest"
+    0
+
+struct LeafCount
+    leaves: i64
+    unread: i64
+
+[[test_helper]]
+fn leaves_of(m: Mounted<SimLabels>) -> LeafCount
+    var g = m.groups
+    var out: LeafCount = LeafCount { leaves: 0, unread: 0 }
+    var from: Vec<u8> = vec_new<u8>()
+    loop
+        out.leaves += 1
+        if g.leaf(from[0..from.len()]).is_err()
+            out.unread += 1
+        match g.key_after(from[0..from.len()])
+            Ok(next) =>
+                match next
+                    Some(key) =>
+                        let way: Ordering = key_order(key[0..key.len()], from[0..from.len()])
+                        assert way == Ordering.Greater, "forward"
+                        from = key
+                    None => return out
+            Err(_) =>
+                assert false, "the pool answers"

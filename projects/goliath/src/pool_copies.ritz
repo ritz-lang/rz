@@ -24,7 +24,7 @@ import goliath.tree { NodeStore }
 import goliath.pool { block_byte }
 import goliath.pool_key { Sealer }
 import goliath.pool_finding { Finding }
-import goliath.pool_walk { Held, allocation_walk }
+import goliath.pool_walk { Faulted, Held, WalkStep, allocation_walk }
 
 # A copy of a block: its index among its chunk's stripes, and the block.
 pub struct CopyAt
@@ -123,6 +123,77 @@ pub fn runs_of<D: LabelDevice + NodeStore>(
     match first
         Some(fault) => Err(fault)
         None => unreachable("every map keeps at least one copy")
+
+# A node of a state that no copy holds.
+pub struct LostNode
+    dataset: u64                # the dataset whose tree, or a snapshot's of it, names the node
+    at: Laddr
+
+# What a state holds as far as its nodes read, and the nodes that do not.
+pub struct KnownRuns
+    runs: StateRuns
+    lost: Vec<LostNode>
+
+# The runs `uber` holds that the nodes still held by some copy name, opened
+# with `keys`, and the nodes no copy holds. Err when the root is one of
+# those: nothing is known without it.
+pub fn known_runs<D: LabelDevice + NodeStore>(
+    devs: [D],
+    map: @ChunkMap,
+    uber: @Uberblock,
+    keys: Option<@Sealer>,
+) -> Result<KnownRuns, Finding>
+    # A walk goes below a node when any copy of it verifies, so the first
+    # copy's meets every node that reads.
+    var walk = allocation_walk<D>(devs, map, 0, uber, keys)
+    let step: WalkStep = walk.finish()
+    var lost: Vec<LostNode> = faulted_nodes(@step)
+    for c in 1..map.max_copies()
+        var other = allocation_walk<D>(devs, map, c, uber, keys)
+        let walked: WalkStep = other.finish()
+        let faulted: Vec<LostNode> = faulted_nodes(@walked)
+        lost = lost_in_both(@lost, @faulted, map, c)
+    let root: u64 = uber.root.hint.at.block
+    if names_block(@lost, root)
+        for i in 0..step.findings.len()
+            match finding_copy(@step.findings[i])
+                Some(seen) =>
+                    if seen.at.block == root
+                        return Err(step.findings[i])
+                None => pass
+        unreachable("a walk reports each node it faults")
+    let runs: StateRuns = StateRuns { held: walk.held, from: 0, suspect: vec_new<Laddr>() }
+    Ok(KnownRuns { runs: runs, lost: lost })
+
+# The nodes `step` could not read in its walk's copy.
+fn faulted_nodes(step: @WalkStep) -> Vec<LostNode>
+    var out: Vec<LostNode> = vec_new<LostNode>()
+    for i in 0..step.faults.len()
+        match step.faults[i].block
+            Faulted.Node(edge) =>
+                out.push(LostNode { dataset: step.faults[i].dataset, at: edge.hint.at })
+            Record | SealedRecord | Log => pass
+    out
+
+fn names_block(nodes: @Vec<LostNode>, block: u64) -> bool
+    for node in nodes
+        if node.at.block == block
+            return true
+    false
+
+# Those of `lost` that copy `c` does not hold either, `faulted` in it, or
+# that have no copy `c`.
+fn lost_in_both(
+    lost: @Vec<LostNode>,
+    faulted: @Vec<LostNode>,
+    map: @ChunkMap,
+    c: i64,
+) -> Vec<LostNode>
+    var out: Vec<LostNode> = vec_new<LostNode>()
+    for node in lost
+        if c >= map.copies(node.at) or names_block(faulted, node.at.block)
+            out.push(node)
+    out
 
 # True for each device whose own labels hold no state as new as `txg`: a
 # device that missed groups while it was away, or whose labels do not read.

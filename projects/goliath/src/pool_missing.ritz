@@ -1,0 +1,267 @@
+# pool_missing: what a pool mounted without some of its nodes has lost, by
+# name (docs/GOLIATH2_FORMAT.md section 2, rule 6)
+#
+# A node no copy holds covers a range of its tree's keys, which its parent
+# still tells. In the root tree a key starts with the inode it is of, so the
+# range says which inodes are cut, and the directory entries that still read
+# say what they are called. Another dataset's tree is sealed: only the
+# dataset is named.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.endian { endian_read_u64_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.bucket { bucket_entries, entry_name }
+import goliath.dataset_item { SYSTEM_DATASET, is_name_key, name_item_decode, tree_item_key }
+import goliath.directory { ROOT_INO, path_of }
+import goliath.inode { KIND_INODE }
+import goliath.pool_copies { LostNode }
+import goliath.pool_finding { Finding }
+import goliath.record { KIND_DIRENT, LINK_KEY_SIZE, link_key }
+import goliath.tree { Item, NodeStore }
+import goliath.tree_body { key_order }
+import goliath.txg { Groups, RootSink, Space, TxgError }
+
+# The most nodes and names a Missing's message lists.
+const LISTED_MAX: i64 = 8
+
+const KEY_KIND_OFF: i64 = 8
+
+# What a mount of a pool's newest state does without.
+pub struct Missing
+    damaged: u64                # the group of the state the first fault is in
+    fault: Finding              # the first fault found
+    nodes: Vec<LostNode>        # the nodes of the newest state no copy holds
+    # The first LISTED_MAX paths and datasets those nodes held a part of, as
+    # far as the nodes left name them.
+    names: Vec<String>
+    unlisted: i64               # how many more there are
+
+impl Missing
+    # One line naming the damage, the lost nodes and what was under them.
+    pub fn message(self: @Missing) -> String
+        var out: String = string_with_cap(160)
+        let fault: String = self.fault.message()
+        format_into(@&out, "group {self.damaged} is damaged ({fault.as_view()})")
+        if self.nodes.len() == 0
+            out.push_str("; every node still reads from some copy")
+            return out
+        out.push_str("; lost with node")
+        for i in 0..self.nodes.len()
+            if i == LISTED_MAX
+                format_into(@&out, " and {self.nodes.len() - i} more")
+                break
+            format_into(@&out, " {self.nodes[i].at.block}")
+        out.push_str(": ")
+        if self.names.len() == 0
+            out.push_str("nothing a name still reaches")
+        for i in 0..self.names.len()
+            if i > 0
+                out.push_str(", ")
+            out.push_str(self.names[i].as_view())
+        if self.unlisted > 0
+            format_into(@&out, " and {self.unlisted} more")
+        out
+
+    fn is_full(self: @Missing) -> bool
+        self.names.len() == LISTED_MAX
+
+    fn add(self: @&Missing, name: String)
+        if self.is_full()
+            self.unlisted += 1
+        else
+            self.names.push(name)
+
+# The keys of the root tree a lost node covers.
+struct LostRange
+    from: Vec<u8>
+    until: Option<Vec<u8>>      # the first key past them; None at the tree's end
+
+impl LostRange
+    fn starts_after(self: @LostRange, key: [u8]) -> bool
+        key_order(key, self.from[0..self.from.len()]) == Ordering.Less
+
+    fn ends_after(self: @LostRange, key: [u8]) -> bool
+        match @self.until
+            Some(end) => key_order(key, end[0..end.len()]) == Ordering.Less
+            None => true
+
+    # The lowest inode an item of which may lie in the range.
+    fn first_inode(self: @LostRange) -> u64
+        if self.from.len() < KEY_KIND_OFF
+            return 0
+        endian_read_u64_be(self.from[0..self.from.len()], 0)
+
+# The index of the first of `lost`, which are in key order, that ends after
+# `key`; None when all of them end before it.
+fn first_ending_after(lost: @Vec<LostRange>, key: [u8]) -> Option<i64>
+    var low: i64 = 0
+    var high: i64 = lost.len()
+    while low < high
+        let mid: i64 = low + (high - low) / 2
+        if lost[mid].ends_after(key)
+            high = mid
+        else
+            low = mid + 1
+    if low < lost.len() then Some(low) else None
+
+# True when an item of inode `ino` may lie in one of `lost`.
+fn any_cuts(lost: @Vec<LostRange>, ino: u64) -> bool
+    let lowest: [17]u8 = link_key(ino, KIND_INODE, 0)
+    match first_ending_after(lost, @lowest)
+        Some(i) => ino >= lost[i].first_inode()
+        None => false
+
+fn any_covers(lost: @Vec<LostRange>, key: [u8]) -> bool
+    match first_ending_after(lost, key)
+        Some(i) => not lost[i].starts_after(key)
+        None => false
+
+# The ranges of the root tree's keys `g` cannot read, in key order.
+fn lost_ranges<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+) -> Result<Vec<LostRange>, TxgError>
+    var out: Vec<LostRange> = vec_new<LostRange>()
+    var from: Vec<u8> = vec_new<u8>()
+    loop
+        let lost: bool = g.leaf(from[0..from.len()]).is_err()
+        match g.key_after(from[0..from.len()])?
+            Some(next) =>
+                if lost
+                    out.push(LostRange { from: from, until: Some(next.clone()) })
+                from = next
+            None =>
+                if lost
+                    out.push(LostRange { from: from, until: None })
+                return Ok(out)
+
+# A dataset beside the root tree's with a lost node in its tree, and whether
+# a name was found for it.
+struct LostDataset
+    id: u64
+    named: bool
+
+struct LostDatasets
+    all: Vec<LostDataset>
+
+impl LostDatasets
+    fn of(nodes: @Vec<LostNode>) -> LostDatasets
+        var out: LostDatasets = LostDatasets { all: vec_new<LostDataset>() }
+        for node in nodes
+            if node.dataset != SYSTEM_DATASET
+                out.add(node.dataset)
+        out
+
+    fn add(self: @&LostDatasets, id: u64)
+        for known in self.all
+            if known.id == id
+                return
+        self.all.push(LostDataset { id: id, named: false })
+
+    # Note that dataset `id` has a name. True when it is one of these.
+    fn found_name(self: @&LostDatasets, id: u64) -> bool
+        for i in 0..self.all.len()
+            if self.all[i].id == id
+                self.all[i].named = true
+                return true
+        false
+
+# What `nodes`, no copy of which `g` holds, were of: `g` serves the state of
+# a pool whose first fault, `fault`, is in group `damaged`, its root tree
+# selected.
+pub fn missing_of<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    damaged: u64,
+    fault: Finding,
+    nodes: Vec<LostNode>,
+) -> Result<Missing, TxgError>
+    var datasets: LostDatasets = LostDatasets.of(@nodes)
+    var out: Missing = Missing {
+        damaged: damaged,
+        fault: fault,
+        nodes: nodes,
+        names: vec_new<String>(),
+        unlisted: 0,
+    }
+    let lost: Vec<LostRange> = lost_ranges(g)?
+    if any_cuts(@lost, ROOT_INO)
+        out.add(string_from("/"))
+    var from: Vec<u8> = vec_new<u8>()
+    loop
+        match g.leaf(from[0..from.len()])
+            Ok(leaf) =>
+                for i in 0..leaf.items.len()
+                    name_files(g, @leaf.items[i], @lost, @&out)
+                    name_dataset(@leaf.items[i], @lost, @&datasets, @&out)
+            Err(_) => pass          # one of `lost`
+        match g.key_after(from[0..from.len()])?
+            Some(key) => from = key
+            None => break
+    for dataset in datasets.all
+        if not dataset.named
+            var text: String = string_with_cap(32)
+            format_into(@&text, "dataset number {dataset.id}")
+            out.add(text)
+    Ok(out)
+
+# Add the path of each inode `lost` cuts that `item` is a directory's entry
+# for.
+fn name_files<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    item: @Item,
+    lost: @Vec<LostRange>,
+    out: @&Missing,
+)
+    if item.key.len() != LINK_KEY_SIZE or item.key[KEY_KIND_OFF] != KIND_DIRENT
+        return
+    let bucket: [u8] = item.value[0..item.value.len()]
+    let entries = match bucket_entries(bucket)
+        Ok(found) => found
+        Err(_) => return            # nothing in it can be believed
+    let dir: u64 = endian_read_u64_be(item.key[0..item.key.len()], 0)
+    for entry in entries
+        if not any_cuts(lost, entry.ino)
+            continue
+        if out.is_full()
+            out.unlisted += 1       # a path nothing shows is not worked out
+        else
+            out.add(path_under(g, dir, strview_from_bytes(entry_name(bucket, @entry))))
+
+# The path of `name` in directory `dir`, `.../` in front of it when the
+# directory's own path is lost.
+fn path_under<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    dir: u64,
+    name: StrView,
+) -> String
+    var path: String = match path_of(g, dir)
+        Ok(found) => found.unwrap_or(string_from("..."))
+        Err(_) => string_from("...")
+    if not path.eq("/")
+        path.push('/')
+    path.push_str(name)
+    path
+
+# Add the dataset `item` names, when its tree lost a node or its record is
+# in `lost`.
+fn name_dataset(
+    item: @Item,
+    lost: @Vec<LostRange>,
+    datasets: @&LostDatasets,
+    out: @&Missing,
+)
+    if not is_name_key(item.key[0..item.key.len()])
+        return
+    let named = match name_item_decode(item.value[0..item.value.len()])
+        Ok(found) => found
+        Err(_) => return            # names no dataset
+    let record: [17]u8 = tree_item_key(named.id)
+    let tree_cut: bool = datasets.found_name(named.id)
+    if not tree_cut and not any_covers(lost, @record)
+        return
+    var text: String = string_with_cap(32)
+    format_into(@&text, "dataset {strview_from_bytes(named.name)}")
+    out.add(text)

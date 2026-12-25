@@ -235,6 +235,14 @@ resilvers it.
    at the highest txg seen plus one, renewing the lineage. A torn uberblock
    simply fails its hash and is ignored; that is the ordinary crash case and
    is not a rollback.
+6. If no held state's tree verifies but the newest state's root node does,
+   mount the newest state read-only without the nodes no copy holds, and
+   name them and the files and datasets that were under them. A read that
+   needs a lost node is an I/O error, and so is a listing that would have to
+   leave a name out; everything else reads. What the lost nodes reached is
+   unknown, so nothing is written and no rollback returns from it. A lost
+   root node is refused by name. Two copies that each lost a different node
+   lose nothing together: every read is served, still read-only.
 
 `ring_import` applies rules 1 and 3 over a device set and, given a bound
 (`RingScan.older_than`), finds the older states rule 5 falls back to.
@@ -1155,7 +1163,13 @@ intent log is not replayed, a truncate's pending drop stays pending, and
 nothing is written to the devices. That mount reads no bitmap: the blocks its
 state reaches are the ones in use. It places blocks through the newest held
 state's chunk table that opens, since a chunk's stripes never change; a
-state with a block in a chunk that table lacks is passed over.
+state with a block in a chunk that table lacks is passed over. When no held
+state's tree verifies, it mounts the newest without the nodes no copy holds
+(`MountMode.Partial`, section 2 rule 6), as read-only as above. Its reason
+names each lost node, the paths of the inodes whose items it held, as far as
+the directory entries left tell them, and the datasets whose trees it was
+of; `test/test_pool_missing.ritz` proves it. `pool_open` and `pool_rollback`
+refuse that pool as damaged.
 `pool_rollback(devs, to)` (`goliath2 rollback IMAGE`) returns it to
 read-write: it opens that state, which may be the newest when the pool mounts
 read-only at it, rebuilds the space map from the blocks it reaches, and
@@ -1208,9 +1222,13 @@ acknowledged, and 2 and 3 fail; 1 and 5 do not. What it then promises:
   never as other bytes.
 - A rollback to the state a read-only mount serves returns it to read-write.
   It drops the synced operations that state's intent log held past it.
-- A pool none of whose held states is whole, or none of whose chunk tables
-  opens, does not mount: the refusal names the newest state's damage, and
-  salvage reads what is left. So does a sealed pool that lost the key table
+- A pool none of whose held states is whole mounts read-only at the newest
+  without the nodes it lost, for good: what they held is an I/O error, never
+  other bytes and never a name silently left out. The way on is to copy off
+  what reads.
+- A pool whose newest root node is lost with no held state whole, or none of
+  whose chunk tables opens and places its blocks, does not mount: the refusal
+  names the damage, and salvage reads what is left. So does a sealed pool that lost the key table
   its newest state names (section 12.1).
 
 ### The intent log
@@ -1636,7 +1654,7 @@ document applies each. None is open.
 | 11 | Namespace contents | Files, directories, symbolic links and hard links only. | Section 6 |
 | 12 | Tunables | Accepted: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. | Sections 1, 2, 5, 7, 8 |
 | 13 | First hardware target | `Mirror(2)` on two devices. | Section 3 (`Mirror`, `mirror_n` 2) |
-| 14 | A damaged held state | Mount the newest whole one read-only and wait for an explicit rollback. | Section 2, rule 5 |
+| 14 | A damaged held state | Mount the newest whole one read-only and wait for an explicit rollback; when none is whole, the newest read-only without its lost nodes. | Section 2, rules 5 and 6 |
 
 ## 12. Encryption: the format deltas
 
