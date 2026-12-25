@@ -226,3 +226,78 @@ def test_flick_host_table_lists_each_late_placement_and_whose_it_was():
         "100000 40000 30000 10000 host",
         "300000 20000 0 20000 session",
     ]
+
+
+# The build scenario: the flicks made while the guest builds, judged together.
+
+def test_build_flicks_pass_at_the_allowed_share_of_late_placements():
+    ps = prism_session
+    late = [(20000, 0)] * 10
+    flicks = [((100, 100, 4000, 20000, 10, 16667), late)] * 5
+    assert ps.BUILD_LATE_PERCENT == 10
+    assert ps.build_flicks_verdict(flicks) is None
+    one_more = flicks[:4] + [((100, 100, 4000, 20000, 11, 16667), late + [(20000, 0)])]
+    why = ps.build_flicks_verdict(one_more)
+    assert why is not None and "51 of 500" in why, why
+
+
+def test_build_flicks_leave_out_the_placements_the_host_held():
+    held = [(20000, 5000)] * 40
+    flicks = [((100, 100, 4000, 20000, 40, 16667), held)] * 5
+    assert prism_session.build_flicks_verdict(flicks) is None
+
+
+def test_build_pace_is_judged_only_when_the_host_let_the_guest_run():
+    unjudged = prism_session.build_pace_unjudged
+    assert prism_session.BUILD_HOST_HELD_PERCENT == 40
+    assert unjudged(True, 0.0, 32.0) is None
+    assert unjudged(True, 4.0, 10.0) is None
+    why = unjudged(True, 4.2, 10.0)
+    assert why is not None and "42% of the flicks" in why, why
+    why = unjudged(False, 0.0, 32.0)
+    assert why is not None and "TCG" in why, why
+
+
+def test_build_needs_three_flicks_that_it_outlasted():
+    assert prism_session.BUILD_FLICKS_LEAST == 3
+    assert prism_session.build_flicks_short(3) is None
+    why = prism_session.build_flicks_short(2)
+    assert why is not None and "only 2 of the flicks" in why, why
+
+
+def test_build_flicks_go_on_until_five_or_the_build_ends():
+    more = prism_session.build_flicks_more
+    assert prism_session.BUILD_FLICKS == 5
+    assert more(4, None)
+    assert not more(5, None)
+    assert not more(1, 0)
+    assert not more(1, 1), "a failed build ends the flicks too"
+
+
+def test_build_flicks_fail_when_the_arrow_never_moved():
+    why = prism_session.build_flicks_verdict([((100, 0, 0, 0, 0, 16667), [])] * 5)
+    assert why is not None and "never moved" in why, why
+
+
+def test_flick_parts_reads_every_piece_a_stall_split_a_flick_into():
+    lines = [
+        "prism: pointer flick reads 0 50000",
+        "prism: pointer flick late 10+20000",
+        "prism: pointer flick 2 moves, 2 frames, mean 9000us, slowest 20000us, 1 over 16667us",
+        "prism: frame rims 6688px",
+        "prism: pointer flick reads 0",
+        "prism: pointer flick 1 moves, 1 frames, mean 900us, slowest 900us, 0 over 16667us",
+        "prism: pointer flick reads 0 50000",
+    ]
+    assert prism_session.flick_parts(lines) == [
+        ((2, 2, 9000, 20000, 1, 16667), prism_session.FlickDetail([0, 50000], [(10, 20000)])),
+        ((1, 1, 900, 900, 0, 16667), prism_session.FlickDetail([0], [])),
+    ]
+    assert prism_session.flick_parts(lines[:2]) == []
+
+
+def test_build_exit_is_the_status_the_shell_printed():
+    typed = "rzsh> " + prism_session.BUILD_COMMAND
+    assert prism_session.build_exit([typed, "  compile lib.cells"]) is None, "the typed line is no status"
+    assert prism_session.build_exit([typed, "BUILT=0", "rzsh>"]) == 0
+    assert prism_session.build_exit(["BUILT=1", "rzsh>"]) == 1

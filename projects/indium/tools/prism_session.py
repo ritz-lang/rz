@@ -125,6 +125,20 @@ passes only on `VKMEM PASS`: every host-visible memory type read back
 every word the device wrote. Prints `VKMEM TERMINAL`, the `VKMEM` lines
 and `PASS`.
 
+`--build` flicks the pointer while the guest builds: after the login the
+terminal starts BUILD_COMMAND, cold debug builds of two copies of steven with
+the image's toolchain and then a release one, about twice as long as the
+fewest flicks need, and a second terminal opens beside it. The
+pointer is flicked between the two up to BUILD_FLICKS times, while the build
+runs: a flick it ended under is not counted, and BUILD_FLICKS_LEAST must be.
+At most BUILD_LATE_PERCENT of all the arrow's placements may be over the
+session's budget by its own time. On
+TCG, which shares one host thread's pace with the build, and on a host that
+held QEMU off its CPUs for more than BUILD_HOST_HELD_PERCENT of the flicks,
+they are printed and not judged. The build must exit 0. Prints `BUILD FLICK`
+per flick, `BUILD FLICKS`, `BUILD PACE judged` or `BUILD PACE not judged:
+<why>`, `BUILD took` and `PASS`.
+
 `--panda SHM` runs the panda-window scenario instead, on a machine whose
 ivshmem window is the host file SHM: a fake renderer here answers each
 request /bin/panda publishes with a solid PANDA_RGB frame, acked the way
@@ -313,6 +327,28 @@ FLICK_LATE = re.compile(r"prism: pointer flick late((?: -?\d+\+\d+)+)$")
 # of its 100 over the budget by the session's own time
 # (prism/docs/POINTER.md).
 FLICK_OVER_ALLOWED = 10
+# The --build scenario: the most flicks made while the guest builds steven,
+# the fewest it must outlast, and the share of all their placements that may
+# be late by the session's own time. test_prism_boot.sh stages the package at
+# BUILD_SOURCE.
+BUILD_SOURCE = "/test/build-steven"
+BUILD_COMMAND = (f"cp -r {BUILD_SOURCE} /tmp/steven ; cp -r {BUILD_SOURCE} /tmp/again ; "
+                 "cd /tmp/again ; rz build --target-os harland -j 4 ; "
+                 "cd /tmp/steven ; rz build --target-os harland -j 4 ; "
+                 "rz build --release --target-os harland -j 4 ; echo BUILT=$?")
+BUILD_EXIT = re.compile(r"BUILT=(\d+)")
+BUILD_FLICKS = 5
+BUILD_FLICKS_LEAST = 3
+BUILD_LATE_PERCENT = 10
+# Past this share of the flicks' time with QEMU held off its CPUs, the
+# guest's CPUs stall one another in ways HostWait cannot take off a
+# placement, and the lateness is the host's load (prism/docs/POINTER.md).
+BUILD_HOST_HELD_PERCENT = 40
+# From a flick's last move to the end of its report on the console: past
+# pointer_lag.ritz's FLICK_QUIET_US.
+BUILD_REPORT_S = 1.5
+# From the typed command to the first flick: past the copy, into the steps.
+BUILD_SETTLE_S = 5.0
 # How often QEMU's threads' run-queue wait is sampled during the flick.
 HOST_SAMPLE_S = 0.001
 # QEMU's vCPU threads, by the name it gives them.
@@ -1626,6 +1662,24 @@ def flick_detail(lines: list[str]) -> FlickDetail | None:
     return None
 
 
+def flick_parts(lines: list[str]) -> list[tuple[tuple[int, int, int, int, int, int], FlickDetail]]:
+    """Every report the session made in `lines`, each with its lists. A
+    session that stalls longer than its flick's quiet reports one flick of
+    the pointer in several parts."""
+    parts = []
+    reads: list[int] = []
+    late: list[tuple[int, int]] = []
+    for line in lines:
+        if m := FLICK_READS.search(line):
+            reads += [int(v) for v in m.group(1).split()]
+        elif m := FLICK_LATE.search(line):
+            late += [tuple(int(v) for v in item.split("+")) for item in m.group(1).split()]
+        elif m := FLICK_REPORT.search(line):
+            parts.append((tuple(int(g) for g in m.groups()), FlickDetail(reads, late)))
+            reads, late = [], []
+    return parts
+
+
 def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
     """The host's monotonic second of the flick's first motion read, from
     when each move was sent and when the session read it: no read comes
@@ -1785,6 +1839,58 @@ def flick_verdict(report: tuple[int, int, int, int, int, int],
         return (f"{own} of {frames} arrow placements were over the {budget}us budget "
                 f"by the session's own time, more than {FLICK_OVER_ALLOWED} "
                 f"(slowest {slowest}us, mean {mean}us{also})")
+    return None
+
+
+def build_flicks_verdict(flicks: list[tuple[tuple[int, int, int, int, int, int],
+                                            list[tuple[int, int]]]]) -> str | None:
+    """Why the flicks made during a guest build fail, or None when at most
+    BUILD_LATE_PERCENT of all their placements were late by the session's own
+    time. Each part of a flick is its report and flick_host_held's list, as
+    flick_verdict takes them."""
+    placed = own = 0
+    for (_, frames, _, _, over, budget), late_held in flicks:
+        placed += frames
+        own += over - sum(1 for lag, held in late_held if lag - held <= budget)
+    if placed == 0:
+        return "the arrow never moved in the flicks made during the build"
+    if own * 100 > placed * BUILD_LATE_PERCENT:
+        return (f"{own} of {placed} arrow placements were late by the session's own time "
+                f"during the build, more than {BUILD_LATE_PERCENT}%")
+    return None
+
+
+def build_pace_unjudged(kvm: bool, held_s: float, span_s: float) -> str | None:
+    """Why build_flicks_verdict would judge the machine and not the guest,
+    or None when it judges the guest: `held_s` of the flicks' `span_s`
+    seconds the host held QEMU off its CPUs."""
+    if not kvm:
+        return "TCG shares the build's host thread"
+    if held_s * 100 > span_s * BUILD_HOST_HELD_PERCENT:
+        return (f"the host held QEMU off its CPUs for {held_s * 100 / span_s:.0f}% of the flicks, "
+                f"more than {BUILD_HOST_HELD_PERCENT}%")
+    return None
+
+
+def build_flicks_more(flicked: int, status: int | None) -> bool:
+    """Whether to flick again after `flicked` flicks: `status` is the
+    build's exit, None while it runs."""
+    return status is None and flicked < BUILD_FLICKS
+
+
+def build_flicks_short(flicked: int) -> str | None:
+    """Why `flicked` flicks are too few to judge a build by, or None."""
+    if flicked >= BUILD_FLICKS_LEAST:
+        return None
+    return (f"the build outlasted only {flicked} of the flicks, "
+            f"fewer than {BUILD_FLICKS_LEAST}: it is too short to judge the arrow by")
+
+
+def build_exit(lines: list[str]) -> int | None:
+    """The status BUILD_COMMAND's build exited with, or None before it has."""
+    for line in lines:
+        if m := BUILD_EXIT.fullmatch(line.strip()):
+            return int(m.group(1))
     return None
 
 
@@ -3840,6 +3946,14 @@ def watch(args: argparse.Namespace) -> int:
     # The flick's moves and the host's hold on the vCPUs while it ran.
     flick_sends: list[float] = []
     host_wait: QemuSampler | None = None
+    # The build scenario: when the build began, the serial lines before the
+    # flick under way, the flicks the build outlasted, and each one's reports
+    # and late placements.
+    build_at = 0.0
+    flick_from = 0
+    flicked = 0
+    build_flicks: list[tuple] = []
+    flicks_held = flicks_span = 0.0
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
@@ -4054,6 +4168,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.steven:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "steven-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.build:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "build-terminal"
                         time.sleep(0.1)
                         continue
                     if args.panda is not None:
@@ -5716,6 +5835,98 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.2)
                 continue
+            if phase == "build-terminal":
+                if terminal_ready(lines):
+                    save(shots, "build-terminal", shot, text)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(BUILD_COMMAND)))
+                    build_at = time.monotonic()
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = "build-second"
+                time.sleep(0.1)
+                continue
+            if phase == "build-second":
+                rects = tiled_rects("columns", 2, width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[1]), rects[1])
+                if tiles_problem(width, height, rgb, "columns", rects, 1) is None \
+                        and terminal_ready(new) and time.monotonic() - build_at >= BUILD_SETTLE_S:
+                    save(shots, "build-second", shot, text)
+                    phase = "build-flick"
+                time.sleep(0.1)
+                continue
+            if phase == "build-flick":
+                rects = tiled_rects("columns", 2, width, height)
+                flick_from = len(tail.lines())
+                host_wait = QemuSampler(qemu.pid)
+                flick_sends = flick(qmp, width, height, rects)
+                phase_at = time.monotonic()
+                phase = "build-flicked"
+                continue
+            if phase == "build-flicked":
+                since = time.monotonic() - phase_at
+                parts = flick_parts([line for _, line in tail.lines()[flick_from:]])
+                if parts and since >= BUILD_REPORT_S:
+                    host_wait.close()
+                    flicks_until = time.monotonic()
+                    # The arrow rests on the other pane, so the build's is clear.
+                    rect = tiled_rects("columns", 2, width, height)[0]
+                    ended = build_exit(decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rect), rect))
+                    if ended is None:
+                        flicked += 1
+                        flicks_span += flicks_until - flick_sends[0]
+                        flicks_held += host_wait.wait.held(flick_sends[0], flicks_until)
+                    else:
+                        print("BUILD FLICK not counted: the build ended before it did")
+                        parts = []
+                    first = 0
+                    for (moves, frames, mean, slowest, over, budget), detail in parts:
+                        late_held = flick_host_held(detail, flick_sends[first:], host_wait.wait)
+                        first += moves
+                        build_flicks.append(((moves, frames, mean, slowest, over, budget), late_held))
+                        print(f"BUILD FLICK {flicked}: {moves} moves, {frames} arrow frames, "
+                              f"mean {mean}us, slowest {slowest}us, {over} over {budget}us")
+                        print(flick_host_line(host_wait, flick_sends, late_held, budget))
+                    if build_flicks_more(flicked, ended):
+                        phase = "build-flick"
+                        continue
+                    save(shots, "build-flicks", shot, text)
+                    placed = sum(r[1] for r, _ in build_flicks)
+                    late = sum(r[4] for r, _ in build_flicks)
+                    print(f"BUILD FLICKS {late} late of {placed} placements")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "build-alone"
+                elif since > FLICK_TIMEOUT_S:
+                    host_wait.close()
+                    save(shots, "build-flicked", shot, text)
+                    why = "the session never reported a flick made during the build"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "build-alone":
+                if settled and not two_panes(width, height, rgb):
+                    phase = "build-end"
+                time.sleep(0.1)
+                continue
+            if phase == "build-end":
+                status = build_exit(lines)
+                if status is not None:
+                    save(shots, "build-end", shot, text)
+                    print(f"BUILD took {time.monotonic() - build_at:.0f}s, exit {status}")
+                    unjudged = build_pace_unjudged(uses_kvm(args.qemu), flicks_held, flicks_span)
+                    print("BUILD PACE judged" if unjudged is None else f"BUILD PACE not judged: {unjudged}")
+                    problem = build_flicks_short(flicked)
+                    if problem is None and unjudged is None:
+                        problem = build_flicks_verdict(build_flicks)
+                    if status != 0:
+                        why = f"the guest's rz build exited {status}"
+                    elif problem is not None:
+                        why = problem
+                    else:
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                    break
+                time.sleep(0.5)
+                continue
             if phase == "panda-terminal":
                 if terminal_ready(lines) and settled:
                     save(shots, "panda-terminal", shot, text)
@@ -6267,6 +6478,14 @@ def main(argv: list[str]) -> int:
              "first build of the app and the libraries it imports included",
     )
     w.add_argument(
+        "--build",
+        action="store_true",
+        help="the build scenario: flick the pointer between two terminals "
+             "while one of them builds steven with the guest's toolchain; "
+             "the arrow must keep up and the build must exit 0. Needs the "
+             "guest's COM1 on a file",
+    )
+    w.add_argument(
         "--panda",
         metavar="SHM",
         help="the panda-window scenario on a machine whose ivshmem window "
@@ -6339,6 +6558,8 @@ def main(argv: list[str]) -> int:
         args.qemu = args.qemu[1:]
     if not args.qemu:
         ap.error("watch needs -- QEMU ARGV")
+    if args.build and serial_file(args.qemu) is None:
+        ap.error("--build needs QEMU's -serial file:LOG")
     return watch(args)
 
 

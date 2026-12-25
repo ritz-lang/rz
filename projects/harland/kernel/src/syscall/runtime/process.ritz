@@ -62,8 +62,9 @@ import proc.table {
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_exit_current, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current,
-    proc_set_home, proc_slot_of, proc_state, proc_set_name, proc_set_cmdline, PROC_NEW,
-    PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job, proc_set_job
+    proc_set_home, proc_set_batch, proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
+    PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job,
+    proc_set_job
 }
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_takes_process, job_process_exited, job_kills_process,
@@ -330,11 +331,15 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
 # process's spawn (any `kind` but Kernel) also needs a NAMESPACE capability
 # with READ whose root holds the program: Errno.Perm without. Its job, SPAWN
 # on which the caller checked (job_for_spawn), is `job`; None is the running
-# process's, for a kernel spawn.
+# process's, for a kernel spawn. It is homed on CPU `home`; a Batch
+# `placement` makes it batch work (proc/table.ritz), and any other leaves it
+# in its parent's class.
 #
 # ISOLATION: each child gets its own page table (CR3); it cannot read or
 # write the parent's user memory.
-fn spawn_process(path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i32, start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
+fn spawn_process(
+    path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i32, placement: Placement,
+    start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
     let reads_fs: bool = cap_process_has(proc_current_pid() as u32, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
     if kind != ChildCaps.Kernel and not reads_fs
         return Errno.Perm as i64
@@ -418,6 +423,9 @@ fn spawn_process(path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i3
         slot, load_result.entry_point, laid.rsp, args.argv.count() as u64, laid.argv, laid.envp)
     # A held child (process_spawn_program_held) stays PROC_NEW, its rows the
     # BSP's, until process_start_on.
+    match placement
+        Interactive => pass
+        Batch => proc_set_batch(slot)
     if start
         proc_set_home(slot, home)
         proc_start(slot)
@@ -461,7 +469,9 @@ pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, true, None, spawn_caps_empty(), None))
+    errno_result(spawn_process(
+        path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, true, None,
+        spawn_caps_empty(), None))
 
 # process_spawn_program, homed on CPU `cpu` (SMP_USER.md §5): kernel-only
 # placement, the spawn on the BSP, which owns the process table. The child
@@ -472,7 +482,9 @@ pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(path, @args, ChildCaps.Kernel, cpu, true, None, spawn_caps_empty(), None))
+    errno_result(spawn_process(
+        path, @args, ChildCaps.Kernel, cpu, Placement.Interactive, true, None,
+        spawn_caps_empty(), None))
 
 # process_spawn_program, held: the child is made, loaded and
 # left PROC_NEW, so it runs nowhere until process_start_on. A kernel spawn
@@ -485,7 +497,9 @@ pub fn process_spawn_program_held(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, false, None, spawn_caps_empty(), None))
+    errno_result(spawn_process(
+        path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, false, None,
+        spawn_caps_empty(), None))
 
 # Drop held child `pid`, which never ran: everything its spawn made is given
 # back. Errno.Srch when `pid` is no held child.
@@ -632,8 +646,8 @@ fn spawn_and_block(path: StrView, args: @SpawnArgs) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     let pid: i64 = spawn_process(
-        path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true,
-        Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))
+        path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive),
+        Placement.Interactive, true, Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))
     if pid <= 0
         return pid
     var code: i64 = 0
@@ -938,7 +952,7 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
         Err(e) => return e as i64
     return spawn_process(
         strview_from_ptr(rdi as *u8, path_result), @args, kind,
-        spawn_home(false, placement), start, stdio, caps, Some(job))
+        spawn_home(false, placement), placement, start, stdio, caps, Some(job))
 
 # The capabilities a spawn_io record's `flags` give the child: Exact for
 # SPAWN_EXACT_CAPS, else Inherit. None for a flag the kernel does not know.

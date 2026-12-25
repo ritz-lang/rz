@@ -420,7 +420,7 @@ def test_read_zero_sleeps_on_the_console():
 
 
 def test_irq4_feeds_the_line_discipline_and_delivers_ctrl_c():
-    irq = _body(_code(EXCEPTIONS), "irq_handler")
+    irq = _body(_code(EXCEPTIONS), "irq_serve")
     assert "tty_console_irq(" in irq
     assert "serial_poll" not in irq
     pull = _body(_code(CONSOLE), "tty_console_pull")

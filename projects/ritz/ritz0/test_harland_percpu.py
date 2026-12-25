@@ -167,6 +167,21 @@ def test_stub_syscalls_and_the_handler_barriers():
     assert "smp_bsp_inside == 0" in handler and "Errno.NoSys" in handler
 
 
+def test_an_interrupt_that_woke_a_process_kicks_its_own_cpu_after_the_eoi():
+    """A device's handler shares its stack with every other device's, so it
+    cannot switch: once it has served and acknowledged the interrupt, it sends
+    this CPU the kick whose safe point does."""
+    exceptions = _code(SRC / "arch" / "x86_64" / "exceptions.ritz")
+    handler = _body(exceptions, "irq_handler")
+    order = [handler.index(s) for s in ("irq_serve(frame)", "(frame.cs & 3) != 0",
+                                        "sched_user_irq_end()")]
+    assert order == sorted(order), handler
+    assert "lapic_eoi()" in _body(exceptions, "irq_serve")
+    end = _body(_code(SCHED), "sched_user_irq_end")
+    assert end.index("if proc_repick_asked(cpu_index())") < end.index("mbox_kick_self()")
+    assert "sched_switch" not in end and "sched_yield" not in end
+
+
 def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     """#4220's AP-call IPI and CPU-local device interrupts need a live AP.
 
@@ -177,7 +192,7 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     smp = CPU_SMP.read_text()
     assert "halt_loop" not in smp, "an AP that halts cannot answer an AP call"
     # The idle loop is the handshake (sync/idle.ritz): announce with
-    # IF=0, re-check for a process and the mailbox, then run it, drain it
+    # IF=0, re-check the mailbox and for a process, then drain it, run it
     # or sleep in sti;hlt. An AP runs it on its idle context,
     # the scheduler's (proc/sched.ritz), with its homed processes.
     assert "sched_ap_enter()" in _body(smp, "smp_ap_idle")
@@ -191,9 +206,10 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     assert order == sorted(order), idle
     assert "idle_ready(cpu)" in _body(sched, "idle_take")
     ready = _body(sched, "idle_ready")
-    order = [ready.index(s) for s in ("proc_pick_next()", "cpu_idle_cancel()",
-                                      "sched_switch_to(next)", "mbox_has_work(cpu)",
-                                      "mbox_drain()")]
+    # The mailbox before the pick: a forwarded process is runnable before its
+    # message is taken, so a CPU that always finds one would fill its ring.
+    order = [ready.index(s) for s in ("mbox_has_work(cpu)", "cpu_idle_cancel()", "mbox_drain()",
+                                      "proc_pick_next()", "sched_switch_to(next)")]
     assert order == sorted(order), ready
     run = _body(smp, "smp_ap_run")
     assert "kstack_set_current(cpu_stack_top(cpu_idx, CPU_IST1))" in run

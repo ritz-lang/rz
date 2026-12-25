@@ -10,10 +10,12 @@
 # child here and fs_process_end when the child exits, and proc/sched.ritz
 # selects the running process's FsProc on every switch.
 #
-# This table only decides who runs: the state machine below and the
-# round-robin pick. The switch itself (page table, TSS.rsp0, kernel stack,
-# the saved kernel RSP `ksp`) is proc/sched.ritz. The table is pure Ritz
-# (only errno), so the host tests in
+# This table only decides who runs: the state machine below and the pick,
+# round robin within two classes. Batch work (a SPAWN_BATCH spawn and all it
+# starts) runs when no interactive process on its CPU can, and for one tick
+# after it has waited BATCH_PATIENCE_TICKS. The switch itself (page table,
+# TSS.rsp0, kernel stack, the saved kernel RSP `ksp`) is proc/sched.ritz. The
+# table is pure Ritz (only errno), so the host tests in
 # projects/ritz/ritz0/test_harland_process_model.py run it as it is.
 #
 # States:
@@ -47,7 +49,8 @@
 #   BLOCKED -> RUNNING any waker: CAS on the whole word ("notify.wake"); a
 #                      failed CAS means it was already running or the slot
 #                      was reused: nothing to do. Then the process's CPU is
-#                      kicked if it is idle ("notify.kick")
+#                      kicked if it is idle, or runs batch work and the
+#                      process is interactive ("notify.kick")
 # The other fields (block, wait_tag, flags) are written only by the CPU that
 # owns the slot's part they belong to; a waker reads `block` after it has
 # seen BLOCKED (TSO keeps the owner's earlier stores before its xchg).
@@ -188,6 +191,7 @@ pub struct Proc
     block: u8               # BLOCKED: why (BLOCK_*)
     detached: u8            # its parent exited: its exit frees it, no zombie
     flags: u8               # PROC_REAP
+    batch: bool             # its scheduling class (fixed once started): batch, or interactive
     reap_status: i32        # the exit status PROC_REAP uses
     pml4: u64               # page table (CR3)
     ksp: u64                # kernel RSP saved by sched_switch while it isn't running
@@ -215,10 +219,21 @@ var proc_cur_by_cpu: [64]i32
 # Where this CPU's round robin last switched to: the pick starts after it.
 var proc_last_by_cpu: [64]i32
 var proc_next_pid: u64 = 2
-# A process was started on this CPU from another one (u32: an atomic word).
-# Its next safe point takes it (proc_take_placed): a CPU busy in user mode
-# with no tick would otherwise never look.
-var proc_placed: [64]u32
+# A process this CPU should run before its current one was started or woken
+# (u32: an atomic word). Its next safe point picks again
+# (proc_take_repick): a CPU busy in user mode with no tick would otherwise
+# never look.
+var proc_repick: [64]u32
+# This CPU runs batch work an interactive wake may preempt (u32: an atomic
+# word, 0 or 1): proc_pick_next announces it, wakers read it.
+var proc_runs_batch: [64]u32
+# Ticks in a row that found batch work runnable on this CPU but not running.
+var proc_batch_waited: [64]i32
+
+# The ticks in a row batch work waits behind interactive processes on its
+# CPU before it has the CPU until the next tick: one tick in eleven when an
+# interactive process never sleeps.
+pub const BATCH_PATIENCE_TICKS: i32 = 10
 
 const STATE_MASK: u64 = 0xFFFFFFFF
 
@@ -251,15 +266,25 @@ fn cur() -> i32
     proc_cur_by_cpu[cpu_index()] - 1
 
 # BLOCKED -> RUNNING for slot `i` as last seen in `w`: one CAS
-# ("notify.wake"), then a kick if its CPU is idle ("notify.kick"). True if
-# this call woke it.
+# ("notify.wake"), then a kick if its CPU is idle or should run it now
+# ("notify.kick"). True if this call woke it.
 fn wake_word(i: i32, w: u64) -> bool
     if word_state(w) != PROC_BLOCKED
         return false
     if atomic_cmpxchg(@procs[i].word, w, word_make(word_gen(w), PROC_RUNNING)) != w
         return false
-    cpu_kick_if_idle(proc_on(i))
+    let cpu: i32 = proc_on(i)
+    cpu_kick_if_idle(cpu)
+    if not procs[i].batch and atomic_load(@proc_runs_batch[cpu]) != 0
+        ask_repick(cpu)
     true
+
+# CPU `cpu` picks again at its next safe point, which the kick brings on
+# at once when it runs user code. On this CPU the kick does nothing: the
+# safe point is the end of the syscall or interrupt under way.
+fn ask_repick(cpu: i32)
+    atomic_store(@proc_repick[cpu], 1)
+    cpu_kick(cpu)
 
 # Slot `i`'s state word as a waker reads it before its CAS.
 pub fn proc_word(i: i32) -> u64
@@ -292,6 +317,7 @@ fn proc_free(i: i32)
     procs[i].io = IoBytes { read: 0, written: 0 }
     atomic_store(@procs[i].syscalls, 0)
     procs[i].child_exits = ChildExits { posted: 0, seen: 0 }
+    procs[i].batch = false
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -304,6 +330,9 @@ pub fn proc_table_reset()
     while c < PROC_MAX_CPUS
         proc_cur_by_cpu[c] = 0
         proc_last_by_cpu[c] = 0
+        atomic_store(@proc_repick[c], 0)
+        atomic_store(@proc_runs_batch[c], 0)
+        proc_batch_waited[c] = 0
         c = c + 1
     proc_next_pid = 2
 
@@ -353,8 +382,8 @@ pub fn proc_runnable_homed(cpu: i32, skip: i32) -> i32
             n = n + 1
     n
 
-# Processes that can run now on CPU `cpu` (RUNNING and on it), its current
-# one included: what that CPU's tick and its waits compare against.
+# Processes that can run now on CPU `cpu` (RUNNING and on it), of either
+# class, its current one included: what its vCPUs (vm/svm.ritz) give way to.
 pub fn proc_runnable_on(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
@@ -483,6 +512,7 @@ pub fn proc_new_child() -> i32
     # Born into its parent's job; a spawn into another job sets it with
     # proc_set_job before the child starts.
     c.job = parent.job
+    c.batch = parent.batch
     (*c).cwd = (*parent).cwd
     slot
 
@@ -520,12 +550,26 @@ pub fn proc_start(slot: i32)
     # Another CPU is kicked even when busy: a lone process spinning there
     # runs with no tick, and only the kick's safe point starts one and
     # picks the newcomer (proc/sched.ritz sched_user_safe_point).
-    atomic_store(@proc_placed[home], 1)
-    cpu_kick(home)
+    ask_repick(home)
 
-# A process was started on CPU `cpu` from another since the last call.
-pub fn proc_take_placed(cpu: i32) -> bool
-    atomic_xchg(@proc_placed[cpu], 0) != 0
+# CPU `cpu` was asked to pick again (a process started there, or an
+# interactive one woken behind batch work) since the last call.
+pub fn proc_take_repick(cpu: i32) -> bool
+    atomic_xchg(@proc_repick[cpu], 0) != 0
+
+# CPU `cpu` has been asked to pick again and has not taken it.
+pub fn proc_repick_asked(cpu: i32) -> bool
+    atomic_load(@proc_repick[cpu]) != 0
+
+# Make NEW slot `slot` batch work, before proc_start. A started process
+# keeps its class: refused.
+pub fn proc_set_batch(slot: i32)
+    if proc_state(slot) == PROC_NEW
+        procs[slot].batch = true
+
+# Slot `slot`'s process is batch work; false for a slot outside the table.
+pub fn proc_is_batch(slot: i32) -> bool
+    0 <= slot < MAX_PROCS and procs[slot].batch
 
 # Undo proc_new_child for a child that never ran (a failed load): its slot is
 # freed, and nobody can wait for it.
@@ -811,19 +855,66 @@ pub fn proc_slot_of(pid: u64) -> Option<i32>
         i = i + 1
     None
 
-# Round robin on this CPU: the first runnable slot on it after the one it
-# last switched to, wrapping, that one last (so it keeps running when
-# nothing else can). -1 if no process is runnable here.
+# What this CPU runs next, or -1 if no process is runnable here: an
+# interactive process before batch work, unless batch work has its turn
+# (BATCH_PATIENCE_TICKS), and round robin within a class.
+#
+# Picking batch work is a handshake with a waker of an interactive process,
+# as the idle loop's is (sync/idle.ritz): "batch.announce" is a locked op,
+# so either "batch.recheck" sees the woken process or its waker sees the
+# announcement and kicks. In its turn batch work is not announced, so no
+# wake cuts the turn short.
 pub fn proc_pick_next() -> i32
     let cpu: i32 = cpu_index()
+    let person: i32 = next_in_class(cpu, false)
+    let work: i32 = next_in_class(cpu, true)
+    if work < 0 or person >= 0
+        atomic_store(@proc_runs_batch[cpu], 0)
+        return if work >= 0 and batch_has_turn(cpu) then work else person
+    atomic_xchg(@proc_runs_batch[cpu], 1)
+    let woken: i32 = next_in_class(cpu, false)
+    if woken < 0
+        return work
+    atomic_store(@proc_runs_batch[cpu], 0)
+    woken
+
+# The first runnable slot of one class on CPU `cpu`, this one, after the
+# slot it last switched to, wrapping, that one last (so it keeps running
+# when nothing else in its class can). -1 for none.
+fn next_in_class(cpu: i32, batch: bool) -> i32
     let start: i32 = proc_last_by_cpu[cpu]
-    var n: i32 = 0
-    while n < MAX_PROCS
+    for n in 0..MAX_PROCS
         let i: i32 = (start + n) % MAX_PROCS
-        if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+        if proc_state(i) == PROC_RUNNING and procs[i].batch == batch and proc_on(i) == cpu
             return i
-        n = n + 1
     -1
+
+fn batch_has_turn(cpu: i32) -> bool
+    proc_batch_waited[cpu] >= BATCH_PATIENCE_TICKS
+
+# This CPU's periodic tick, before its pick: batch work's wait grows by one,
+# or starts over when it runs, when none is runnable, or when the tick ends
+# its turn.
+pub fn proc_tick()
+    let cpu: i32 = cpu_index()
+    if batch_has_turn(cpu) or proc_is_batch(cur()) or next_in_class(cpu, true) < 0
+        proc_batch_waited[cpu] = 0
+    else
+        proc_batch_waited[cpu] += 1
+
+# This CPU's tick should give the CPU to another process: batch work has its
+# turn, or two or more processes of the class it runs are runnable.
+pub fn proc_contended() -> bool
+    let cpu: i32 = cpu_index()
+    var people: i32 = 0
+    var work: i32 = 0
+    for i in 0..MAX_PROCS
+        if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+            if procs[i].batch
+                work += 1
+            else
+                people += 1
+    if people == 0 then work >= 2 else people >= 2 or batch_has_turn(cpu)
 
 # Slot `slot` is now this CPU's running process (the scheduler has switched
 # to it), or -1: the CPU is on its idle context.

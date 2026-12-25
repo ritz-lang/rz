@@ -1049,7 +1049,7 @@ def test_drv_irq_wait_does_not_touch_the_shared_watchdog():
 
 def test_msix_dispatch_latches_the_vectors_object():
     """msix_dispatch counts the vector and then latches that vector's IRQ
-    object, before irq_handler's waitq_wake_irq and EOI."""
+    object, before irq_serve's waitq_wake_irq and EOI."""
     body = _fn_body(MSIX.read_text(), "msix_dispatch")
     assert "irq_object_fire_vector(vector)" in body, body
 

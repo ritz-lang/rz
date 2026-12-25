@@ -79,7 +79,7 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     assert "Home.Pinned => netd_poll_us(ring1_home as u32, ring1_spin)" in body
     assert "Home.Shared => 0" in body
     src = _code(PROCESS)
-    held = _fn_body(src, "process_spawn_program_held")
+    held = " ".join(_fn_body(src, "process_spawn_program_held").split())
     assert "spawn_stdio_inherit()" not in held
     assert re.search(
         r"spawn_process\(.*\bfalse, None(?:, spawn_caps_empty\(\), None)?\)", held), held

@@ -74,7 +74,19 @@ prism: pointer flick reads 0 49987 100012 150004
 prism: pointer flick late 101876+31022
 ```
 
-The `serial` stage of `indium/tools/test_prism_boot.sh` makes the flick.
+The `build` stage of `indium/tools/test_prism_boot.sh` makes up to five
+flicks between two terminals while one of them builds steven with the guest's
+`rz`. A flick the build ended under is not counted, and at least three must be
+(`BUILD_FLICKS_LEAST`). It allows 10% of all their placements over the budget
+by the session's own time (`BUILD_LATE_PERCENT`). The kernel runs the compilers as batch work, so
+they yield to the session (`harland/docs/SMP_USER.md` section 4).
+A host that held QEMU off its CPUs for more than 40% of the flicks
+(`BUILD_HOST_HELD_PERCENT`) is not judged by that limit, and the stage says
+so: with the guest's four CPUs busy, one held CPU stalls the others, and the
+lateness follows the host's load on any kernel. The mailbox check beside it
+is judged on every host.
+
+The `serial` stage makes the flick on an idle desktop.
 With desktop 1 showing three rows, `prism_session.py` throws the tablet
 between the centres of the top and bottom rows at 20 Hz for 5 s (100
 moves, each a focus change), ending on the bottom row. It then requires the

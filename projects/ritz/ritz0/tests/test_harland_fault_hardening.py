@@ -174,7 +174,7 @@ def test_every_process_predicate_is_any_nonzero_cpl():
     (RING1_DRIVER.md section 3, AGAST #4711): none tests for ring 3 alone."""
     code = "\n".join(line.split("#", 1)[0].rstrip() for line in EXCEPTIONS.read_text().splitlines())
     assert not re.search(r"cs & 3\) == 3", code), "a CPL test still means ring 3 only"
-    irq = _fn(EXCEPTIONS, "irq_handler")
+    irq = _fn(EXCEPTIONS, "irq_serve")
     assert "sched_tick(((*frame).cs & 3) != 0)" in irq, irq
     assert "tty_console_irq(((*frame).cs & 3) != 0)" in irq, irq
 

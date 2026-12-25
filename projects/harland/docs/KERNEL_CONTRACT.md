@@ -137,7 +137,7 @@ struct SpawnIo
     caps: SpawnCaps            # { count: u32, handles: [32]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
-    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): off the BSP
+    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP
     envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
@@ -155,8 +155,9 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   With `flags` SPAWN_EXACT_CAPS the child gets those seeds and nothing
   else: no ambient capability. With SPAWN_BATCH the child is batch work
   (rz's compile, assemble and link steps) and is homed as on a `place-ap`
-  boot: on an AP whenever one can take it (docs/SMP_USER.md §5). Any other
-  flag bit is EINVAL.
+  boot: on an AP whenever one can take it (docs/SMP_USER.md §5). It and its
+  children run when no interactive process on their CPU can, and in a
+  bounded turn when one never sleeps (§4). Any other flag bit is EINVAL.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
   the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
   job, on which the caller needs a handle with SPAWN too; no handle packs

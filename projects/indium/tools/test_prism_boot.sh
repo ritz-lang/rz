@@ -205,7 +205,9 @@
 #                        syscall budget), panda
 #                        (/bin/panda's window over ivshmem), steven (a
 #                        scripted steven session makes, builds and runs
-#                        the weather app with the guest's rz), split (`-- mode=
+#                        the weather app with the guest's rz), build (the
+#                        pointer flicked while the guest's rz builds
+#                        steven: the arrow keeps its pace), split (`-- mode=
 #                        prism-v2`), elevate (the split session: `sudo`
 #                        in the terminal through the trusted prompt,
 #                        granted, run, revoked), apps (the split session's
@@ -296,7 +298,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split elevate apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -382,7 +384,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -390,6 +392,9 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
+        if [ -e "$WORK/build-serial.log" ]; then
+            cp "$WORK/build-serial.log" "$KEEP_WORK/prism-build-serial.log"
         fi
         if [ -e "$WORK/vga-serial.log" ]; then
             cp "$WORK/vga-serial.log" "$KEEP_WORK/prism-vga-serial.log"
@@ -678,6 +683,13 @@ for word in "${ON_VOLUME[@]}"; do
     qemu_steven+=("$word")
 done
 
+# The build boot: the dev box's image with steven as a package of its own.
+BUILD_ESP="$WORK/build-esp"
+on_volume "$BUILD_ESP" "${qemu_machine[@]}"
+qemu_build=("${ON_VOLUME[@]}")
+# How long the guest's cold build of steven may take, the flicks included.
+BUILD_SESSION_S=0
+
 # The elevate boot: its image adds an app registry whose elevate-probe
 # may ask for power, which no shipped registry allows a program but the
 # terminal.
@@ -735,11 +747,17 @@ boot() {
         machine=("${qemu_steven[@]}")
         timeout=$((TIMEOUT + STEVEN_SESSION_S))
     fi
+    if [ "$scenario" = "build" ]; then
+        vk=(--build)
+        machine=("${qemu_build[@]}")
+        timeout=$((TIMEOUT + BUILD_SESSION_S))
+    fi
     local qemu=(qemu-system-x86_64 -audio none) esp="$WORK/esp"
     if [ "${machine[*]}" = "${qemu_venus[*]}" ]; then
         qemu=("$VENUS_QEMU" -audio none)
         esp="$VULKAN_ESP"
     fi
+    [ "$scenario" = "build" ] && esp="$BUILD_ESP"
     # The M1.5 and prismd stages rewrite the ESP's cmdline. With a serial log,
     # prism_session.py times the splash keys by the kernel's log-input lines.
     local words="$PRISM_CMDLINE"
@@ -1454,6 +1472,54 @@ stage_steven() {
     done
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a scripted steven session in the Prism terminal made, built (after a failed build and an edit) and ran the weather app with the guest's toolchain, and the app printed the weather"
+}
+
+# stage_package PROJECT DIR: PROJECT's tracked files in DIR, its manifest's
+# paths to the projects beside it leading to theirs in the image's /src/rz.
+stage_package() {
+    local project="$1" dir="$2" file
+    while IFS= read -r file; do
+        mkdir -p "$dir/$(dirname "$file")"
+        cp "$PROJECTS_DIR/$project/$file" "$dir/$file" || return 1
+    done < <(git -C "$PROJECTS_DIR/$project" ls-files -- ritz.toml lib src)
+    sed -i 's|"\.\./|"/src/rz/projects/|' "$dir/ritz.toml"
+}
+
+# The pointer while the guest builds: `rz build -j 4` of steven in one
+# terminal and up to five flicks to the other and back while it runs. Its compilers are batch
+# work, so the session's arrow keeps its pace, and no CPU's mailbox fills.
+stage_build() {
+    local rc=0 out log="$WORK/build-serial.log"
+    BUILD_SESSION_S=900
+    [ "$ACCEL" = kvm ] || BUILD_SESSION_S=3600
+    stage_package steven "$WORK/build-steven" \
+        || { echo "FAIL: steven's sources did not stage" >&2; return 1; }
+    python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/build-src" >/dev/null \
+        || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
+    image_volume "$BUILD_ESP" "$PRISM_CMDLINE" \
+            --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
+            --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
+            --dir "$WORK/build-steven:/test/build-steven" \
+            --layer "$WORK/build-src/src.tar" \
+        || return 1
+    out="$(boot build "file:$log" build)" || rc=1
+    printf '%s\n' "$out"
+    if ! printf '%s\n' "$out" | grep -qE '^BUILD FLICKS [0-9]+ late of [0-9]+ placements$'; then
+        echo "FAIL: the build boot did not report its flicks" >&2
+        rc=1
+    fi
+    if grep -aqF '[mbox] full' "$log"; then
+        echo "FAIL: a CPU's mailbox filled during the build:" >&2
+        grep -aF '[mbox] full' "$log" | head -20 | sed 's/^/  serial: /' >&2
+        rc=1
+    fi
+    bash "$SCRIPT_DIR/../../harland/tools/kernel_complaints.sh" "$log" || rc=1
+    [ "$rc" -eq 0 ] || return 1
+    if printf '%s\n' "$out" | grep -qx 'BUILD PACE judged'; then
+        echo "PASS: the arrow kept its pace while the guest built steven, and no mailbox filled"
+    else
+        echo "PASS: no mailbox filled while the guest built steven; the arrow's pace was not judged (BUILD PACE above says why)"
+    fi
 }
 
 # vulkan-samples from the terminal: the session's shell inherits the GPU

@@ -87,7 +87,7 @@ def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
     hand the child that process's fds 0-2. process_spawn_program passes no map; spawn_child_begin hands over stdio
     only for Some(map)."""
     for name in ("process_spawn_program", "process_spawn_program_on", "spawn_image"):
-        body = _fn_body(_code(PROCESS), name)
+        body = " ".join(_fn_body(_code(PROCESS), name).split())
         assert "spawn_stdio_inherit()" not in body, name
         assert re.search(
             r"spawn_(?:process|child_begin)\(.*\bNone(?:, spawn_caps_empty\(\))?\)", body), name

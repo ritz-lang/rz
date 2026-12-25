@@ -693,7 +693,7 @@ fn main() -> i32
     proc_start(a)
     # A start publishes RUNNING. Homed on the CPU that starts it, it needs
     # no kick and leaves no placement behind.
-    if proc_state(a) != PROC_RUNNING or g_kicks != 0 or proc_take_placed(PROC_BSP_CPU)
+    if proc_state(a) != PROC_RUNNING or g_kicks != 0 or proc_take_repick(PROC_BSP_CPU)
         return 1
     # Homed on another CPU, the start kicks it, busy or not, and its next
     # safe point takes the placement, once.
@@ -707,7 +707,7 @@ fn main() -> i32
         return 14
     if proc_runnable_homed(PROC_BSP_CPU, -1) != 2 or proc_runnable_homed(PROC_BSP_CPU, init) != 1
         return 14
-    if not proc_take_placed(1) or proc_take_placed(1)
+    if not proc_take_repick(1) or proc_take_repick(1)
         return 1
     # A kill of a process running on another CPU kicks that CPU: with no
     # tick there, only the kick's return to user reaps it.
@@ -1074,6 +1074,18 @@ def test_mark_exit_is_not_kill_current_and_wait_for_child_stops_for_it():
         p = KERNEL_SRC / rel
         if p.exists():
             assert "PROC_REAP" not in _code(p), rel
+
+
+@pytest.mark.unit
+def test_a_batch_spawn_makes_its_child_batch_work_before_it_starts():
+    """The class is fixed once the child runs, so spawn_process sets it
+    first; SPAWN_BATCH decides it, not the CPU that placement chose."""
+    src = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
+    spawn = src[src.index("fn spawn_process("):]
+    spawn = spawn[:spawn.index("\nfn ") if "\nfn " in spawn else len(spawn)]
+    assert spawn.index("Batch => proc_set_batch(slot)") < spawn.index("proc_start(slot)")
+    bg = src[src.index("fn spawn_bg_from_user("):]
+    assert "spawn_home(false, placement), placement, start," in bg[:bg.index("\nfn ")]
 
 
 def test_init_boot_suite_runs_three_level_nesting():

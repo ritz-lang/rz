@@ -210,7 +210,7 @@ def test_timer_stub_never_addresses_below_rsp():
 
 
 def test_tick_preempts_only_a_process_after_its_eoi():
-    irq = _body(_code(EXCEPTIONS), "irq_handler")
+    irq = _body(_code(EXCEPTIONS), "irq_serve")
     timer = irq[irq.index("if irq_num == 0"):irq.index("if irq_num == 4")]
     assert timer.index("lapic_eoi()") < timer.index("sched_tick(((*frame).cs & 3) != 0)")
     tick = _body(_code(SCHED), "sched_tick")

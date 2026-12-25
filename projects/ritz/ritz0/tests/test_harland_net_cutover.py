@@ -239,15 +239,15 @@ def test_the_device_object_is_bound_to_the_domain_and_recorded_for_quiesce():
 
 @pytest.mark.unit
 def test_a_kernel_spawned_program_inherits_no_capabilities():
-    body = _fn_body(_code(PROCESS), "process_spawn_program")
-    assert "errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, true, None, spawn_caps_empty(), None))" in body
-    held = _fn_body(_code(PROCESS), "process_spawn_program_held")
-    assert "errno_result(spawn_process(path, @args, ChildCaps.Kernel, PROC_BSP_CPU, false, None, spawn_caps_empty(), None))" in held
+    for fn, start in (("process_spawn_program", "true"), ("process_spawn_program_held", "false")):
+        body = " ".join(_fn_body(_code(PROCESS), fn).split())
+        assert ("errno_result(spawn_process( path, @args, ChildCaps.Kernel, PROC_BSP_CPU, "
+                f"Placement.Interactive, {start}, None, spawn_caps_empty(), None))") in body, fn
     assert "spawn_child_begin(parent_pid, kind, stdio, caps, job)" in _fn_body(_code(PROCESS), "spawn_process")
     # sys_spawn's children still inherit (with an empty seed list)
     blocking = " ".join(_fn_body(_code(PROCESS), "spawn_and_block").split())
-    assert ("spawn_process( path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true, "
-            "Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))") in blocking
+    assert ("spawn_process( path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), "
+            "Placement.Interactive, true, Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))") in blocking
 
 
 @pytest.mark.unit
