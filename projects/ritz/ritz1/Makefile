@@ -86,6 +86,7 @@ SOURCES = \
 	struct_variants \
 	monomorph \
 	source_name \
+	debug_shape \
 	param_pass \
 	mono_clone \
 	impl_placement \

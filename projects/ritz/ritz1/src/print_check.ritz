@@ -7,9 +7,8 @@
 #            verbatim (print / eprint, format_into)
 #   display  `{x}` of a value with no Display impl and no intrinsic form: a
 #            struct or enum of the program's, or a float
-#   debug    `{x:?}` of a value with no Debug impl, no auto-derived one and
-#            no intrinsic form: an enum of the program's, a StrView, or a
-#            float (a struct's Debug is auto-derived)
+#   debug    `{x:?}` of a value whose type has no Debug impl and none
+#            derivable, or a type inside it (debug_shape.ritz's debug_need)
 #   writer   a print that calls a Display impl, or a write / writeln, when the
 #            Writer the compiler builds has a sink that does not take a view
 #
@@ -34,6 +33,7 @@ import ast_helpers
 import ast_expr_syntax   # primitive_name_sv
 import ast_query     # trait_impl_method, writer_struct, user_enum_index
 import interp_text   # interp_cstr_has_placeholder, interp_split_literal
+import debug_shape   # debug_need
 import sema
 import sema_type     # sema_expr_ty
 
@@ -78,41 +78,49 @@ fn pc_display(sm: @&Sema, lit: *Expr, kind: TypeKind, name: StrView)
     if kind == TypeKind.F32 or kind == TypeKind.F64
         pc_need_impl(sm, lit, primitive_name_sv(kind), "Display", "show")
         return
-    if pc_user_type(sm, kind, name) == UserType.Neither
+    if not pc_is_user_type(sm, kind, name)
         return
     if pc_has_impl(sm, name, "Display", "show")
         pc_writer(sm, lit)
         return
     pc_missing(sm, lit, name, "Display")
 
-# A StrView's Debug is ritzlib.fmt's impl alone.
 fn pc_debug(sm: @&Sema, lit: *Expr, kind: TypeKind, name: StrView)
-    if kind == TypeKind.F32 or kind == TypeKind.F64
-        pc_need_impl(sm, lit, primitive_name_sv(kind), "Debug", "show_debug")
-    else if kind == TypeKind.Struct and name.eq("StrView")
-        pc_need_impl(sm, lit, name, "Debug", "show_debug")
-    else if pc_user_type(sm, kind, name) == UserType.Enum
-        pc_need_impl(sm, lit, name, "Debug", "show_debug")
+    let is_float: bool = kind == TypeKind.F32 or kind == TypeKind.F64
+    let ty: StrView = if is_float then primitive_name_sv(kind) else name
+    if not pc_debug_typed(sm, kind, ty)
+        return
+    let tables: TypeTables = TypeTables {
+        ctx: sm.pctx, m: sm.module, structs: @sm.struct_map, fns: @sm.fn_map,
+    }
+    match debug_need(@tables, ty)
+        Refused(why) =>
+            sema_error_at(sm, lit.span.line, lit.span.col)
+            eprint("{why.as_view()}\n")
+        AWriter => pc_writer(sm, lit)
+        Nothing => pass
 
-# What a by-value type the program declares is.
-enum UserType
-    Neither    # not one of the program's, or one with an intrinsic form
-    Struct
-    Enum
+# Whether Sema knows `name` for the type of a value of `kind`, or for what a
+# reference refers to.
+fn pc_debug_typed(sm: @&Sema, kind: TypeKind, name: StrView) -> bool
+    match kind
+        TypeKind.F32 | TypeKind.F64 => true
+        TypeKind.Struct | TypeKind.Ref | TypeKind.MutRef =>
+            let st: *StructDef = sema_find_struct(sm, name)
+            if st != null
+                return st.type_params == null
+            is_tagged_enum_type(name) or user_enum_index(sm.pctx, name).is_some()
+        _ => false
 
-# A view and a generic instance are Neither: the first prints
-# intrinsically, the second through impls Sema does not resolve.
-fn pc_user_type(sm: @&Sema, kind: TypeKind, name: StrView) -> UserType
+# Whether a value is of a struct or enum the program declares. Not a view, which
+# prints intrinsically, nor a generic instance, which prints through impls Sema
+# does not resolve.
+fn pc_is_user_type(sm: @&Sema, kind: TypeKind, name: StrView) -> bool
     if kind != TypeKind.Struct or name.ptr == null or name.is_empty() or name.eq("StrView")
-        return UserType.Neither
+        return false
     if name.find_byte('$') < name.len
-        return UserType.Neither
-    match user_enum_index(sm.pctx, name)
-        Some(_) => return UserType.Enum
-        None => pass
-    if sema_find_struct(sm, name) != null
-        return UserType.Struct
-    UserType.Neither
+        return false
+    user_enum_index(sm.pctx, name).is_some() or sema_find_struct(sm, name) != null
 
 # The emitter dispatches `name`'s `method` to a `tname` impl, or to a
 # specialised `<name>_<method>` fn.

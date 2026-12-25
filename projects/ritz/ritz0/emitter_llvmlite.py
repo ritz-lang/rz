@@ -55,7 +55,7 @@ import module_interface
 import main_abi
 from main_abi import fn_source_name
 from name_resolver import BUILTIN_GENERICS
-from emitter import calls, exprs, intrinsics, layout, patterns, stmts
+from emitter import calls, debug_derive, exprs, intrinsics, layout, patterns, stmts
 # EmitError and InternalError are defined with the split modules, and were
 # `emitter_llvmlite` names before it; keep re-exporting them.
 from emitter.common import (EmitError, InternalError, _is_float_lit_operand,
@@ -727,7 +727,8 @@ def debug_source_dir(path: str) -> str | None:
 
 
 class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
-                  layout.LayoutEmitter, patterns.PatternEmitter):
+                  layout.LayoutEmitter, patterns.PatternEmitter,
+                  debug_derive.DebugDeriver):
     """
     Emits LLVM IR from a Ritz AST using llvmlite.
 
@@ -8279,33 +8280,24 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _emit_display_value(self, expr: rast.Expr, sink, spec: str = ''):
         """Write one `{expr[:spec]}` to `sink` through the value's own impl.
 
-        `{x}` is Display::show. `{x:?}` is Debug::show_debug, and a struct
-        with no Debug impl of its own auto-derives one (`Name { f: v }`).
+        `{x}` is Display::show. `{x:?}` is Debug::show_debug, or the form
+        derived from the type's shape (emitter/debug_derive.py).
         The impl wins over the compiler's built-in form; only when there is
         no impl in scope does a primitive use the intrinsic form, and a type
         with neither is a located diagnostic naming the impl to add.
         """
-        debug = spec == '?'
-        trait, method = ('Debug', 'show_debug') if debug else ('Display', 'show')
+        if spec == '?':
+            return self._emit_debug_value(expr, sink)
         value = self._emit_expr(expr)
         type_name, spelling = self._display_type_name(expr, value)
-        mangled = (self._display_method(type_name, trait, method)
-                   if type_name else None)
-        if mangled is not None:
-            return self._emit_display_call(expr, value, type_name, spelling,
-                                           method, sink)
-        span = getattr(expr, "span", None)
-        if debug:
-            got = self._emit_auto_debug(value, type_name, spelling, sink, span)
-            if got is None:
-                got = self._emit_intrinsic_debug(value, expr, sink)
-        else:
-            got = self._emit_intrinsic_display(value, expr, sink)
+        if type_name and self._display_method(type_name, 'Display', 'show') is not None:
+            return self._emit_display_call(expr, value, type_name, 'show', sink)
+        got = self._emit_intrinsic_display(value, expr, sink)
         if got is not None:
             return got
         raise EmitError(
-            f"type `{spelling}` doesn't implement {trait}; "
-            f"add `impl {trait} for {spelling}`", span)
+            f"type `{spelling}` doesn't implement Display; "
+            f"add `impl Display for {spelling}`", getattr(expr, "span", None))
 
     def _display_type_name(self, expr: rast.Expr, value: ir.Value):
         """The method-dispatch name and source spelling of `expr`'s type.
@@ -8355,21 +8347,22 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return None
 
     def _emit_display_call(self, expr: rast.Expr, value: ir.Value,
-                           type_name: str, spelling: str, method: str, sink,
-                           rtype=None):
-        """Call `value`'s trait method with the sink's Writer.
-
-        `expr` may be None when the value is a struct field the auto-derived
-        Debug extracted; `rtype` then names its declared type.
-        """
-        span = getattr(expr, "span", None)
+                           type_name: str, method: str, sink):
+        """Call `value`'s trait method with the sink's Writer."""
         recv = self.builder._entry_alloca(value.type, "fmt.recv")
         self.builder.store(value, recv)
+        return self._emit_display_call_at(recv, self._infer_ritz_type(expr, value),
+                                          type_name, method, sink,
+                                          getattr(expr, "span", None))
+
+    def _emit_display_call_at(self, recv: ir.Value, rtype, type_name: str,
+                              method: str, sink, span):
+        """Call the trait method of the value at the address `recv`, of the
+        Ritz type `rtype` when it is known, with the sink's Writer."""
         recv_name = self._fmt_local_name("recv")
-        self.locals[recv_name] = (recv, value.type)
-        rty = rtype if rtype is not None else self._infer_ritz_type(expr, value)
-        if rty is not None:
-            self.ritz_types[recv_name] = rty
+        self.locals[recv_name] = (recv, recv.type.pointee)
+        if rtype is not None:
+            self.ritz_types[recv_name] = rtype
         arg = self._display_writer_arg(sink, span)
         call = rast.MethodCall(span, rast.Ident(span, recv_name), method, [arg])
         got = self._emit_method_call(call)
@@ -8401,81 +8394,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 f"ritzlib.fmt's __fmt_result in scope: import ritzlib.fmt", span)
         return True
 
-    # ------------------------------------------------------------------
-    # Debug's auto-derive: a struct with no `impl Debug` prints as
-    # `Name { field: value, ... }`, each field through its own Debug (a real
-    # impl, an auto-derived one, or a scalar's intrinsic). A field the
-    # compiler cannot print is the same located diagnostic the top level
-    # gives, naming the field's type.
-    # ------------------------------------------------------------------
-
-    def _emit_auto_debug(self, value: ir.Value, type_name, spelling: str,
-                         sink, span):
-        """Synthesize `Name { f: v, ... }` for a struct, or None.
-
-        Only a struct whose fields the compiler knows qualifies: a built-in
-        (`StrView`, `Span<u8>`) keeps its ritzlib impl as the only word on
-        how it prints, and a non-struct has nothing to derive from. A struct
-        with no fields prints as its bare name.
-        """
-        if type_name is None:
-            return None
-        base = type_name.split('$')[0]
-        if is_builtin_target(base) or is_builtin_target(type_name):
-            return None
-        fields = self.struct_fields.get(type_name)
-        struct_ty = self.struct_types.get(type_name)
-        if fields is None or struct_ty is None:
-            return None
-        # `{@p:?}` (and a field reached through a reference) names the
-        # struct but holds its address: load it before extracting fields.
-        if isinstance(value.type, ir.PointerType) and value.type.pointee == struct_ty:
-            value = self.builder.load(value)
-        if value.type != struct_ty:
-            return None
-        stack = getattr(self, '_auto_debug_stack', None)
-        if stack is None:
-            stack = self._auto_debug_stack = set()
-        if type_name in stack:
-            return None
-        stack.add(type_name)
-        try:
-            # Each write is checked as it is made; the last one's value says
-            # that something was printed.
-            got = self._sink_write_const(sink, spelling)
-            if fields:
-                self._sink_write_const(sink, " { ")
-                for i, (fname, ftype) in enumerate(fields):
-                    if i:
-                        self._sink_write_const(sink, ", ")
-                    self._sink_write_const(sink, f"{fname}: ")
-                    self._emit_debug_field(
-                        self.builder.extract_value(value, i), ftype, sink, span)
-                got = self._sink_write_const(sink, " }")
-            return got
-        finally:
-            stack.discard(type_name)
-
-    def _emit_debug_field(self, value: ir.Value, ftype, sink, span):
-        """Write one struct field's Debug form."""
-        ftype = resolve_alias_in(ftype, self.type_aliases)
-        if isinstance(ftype, rast.RefType):
-            ftype = resolve_alias_in(ftype.inner, self.type_aliases)
-        name, spelling = self._field_dispatch_name(ftype)
-        mangled = (self._display_method(name, 'Debug', 'show_debug')
-                   if name else None)
-        if mangled is not None:
-            return self._emit_display_call(None, value, name, spelling,
-                                           'show_debug', sink, rtype=ftype)
-        got = self._emit_auto_debug(value, name, spelling, sink, span)
-        if got is None:
-            got = self._emit_intrinsic_debug(value, None, sink, rtype=ftype)
-        if got is not None:
-            return got
-        raise EmitError(
-            f"type `{spelling}` doesn't implement Debug; "
-            f"add `impl Debug for {spelling}`", span)
-
     def _field_dispatch_name(self, ftype):
         """The dispatch name and source spelling of a declared field type."""
         if isinstance(ftype, rast.PtrType):
@@ -8489,28 +8407,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     if ftype.args else ftype.name)
             return name, self._show_type(ftype)
         return None, self._show_type(ftype)
-
-    def _emit_intrinsic_debug(self, value: ir.Value, expr, sink, rtype=None):
-        """The compiler's own Debug form of a scalar, or None.
-
-        An integer's and a boolean's Debug is their Display. Text is not:
-        ritzlib's Debug quotes and escapes a StrView, and the emitter does
-        not claim to be that second implementation of the format -- a
-        self-contained program without the impl gets the diagnostic.
-        """
-        ty = value.type
-        if ty == self.i1:
-            true_str = self._get_string_constant("true")
-            false_str = self._get_string_constant("false")
-            true_ptr = self.builder.gep(true_str, [ir.Constant(self.i64, 0), ir.Constant(self.i64, 0)])
-            false_ptr = self.builder.gep(false_str, [ir.Constant(self.i64, 0), ir.Constant(self.i64, 0)])
-            ptr = self.builder.select(value, true_ptr, false_ptr)
-            length = self.builder.select(value, ir.Constant(self.i64, 4), ir.Constant(self.i64, 5))
-            return self._sink_write_ptr(sink, ptr, length)
-        if isinstance(ty, ir.IntType):
-            ptr, length = self._format_int_digits(value, expr, rtype=rtype)
-            return self._sink_write_ptr(sink, ptr, length)
-        return None
 
     # ------------------------------------------------------------------
     # Sinks: a file descriptor (an implicit print) or the program's Writer.

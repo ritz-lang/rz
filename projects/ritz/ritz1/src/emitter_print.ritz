@@ -5,11 +5,12 @@
 # `_emit_interp_string_print` / `_emit_print_value`, and the output must be
 # byte-identical to ritz0's.
 #
-# `{x}` is `x.show(w)` when x's type has a Display impl in scope ); `{x:?}` is `show_debug`, and a struct with no Debug
-# impl auto-derives `Name { field: value, ... }`. `w` is the implicit stdout
-# Writer (print/println), stderr's (eprint/eprintln), or the program's own
-# (write/writeln). A type with neither an impl nor an intrinsic form is a
-# located diagnostic naming the impl to add.
+# `{x}` is `x.show(w)` when x's type has a Display impl in scope. `{x:?}` is
+# `x.show_debug(w)`, and a type with no Debug impl prints by its shape
+# (debug_shape.ritz, fmt_debug). `w` is the implicit stdout Writer
+# (print/println), stderr's (eprint/eprintln), or the program's own
+# (write/writeln). A type with no form is a located diagnostic naming the
+# impl to add.
 #
 # With no impl in scope (a self-contained program), values print by type:
 #
@@ -35,6 +36,7 @@
 import ritzlib.cstr    # strview_from_cstr: the source file's name
 import ritzlib.sys
 import ritzlib.io
+import ritzlib.gvec { Vec }
 import ritzlib.memory
 import ritzlib.strview
 import ritzlib.string  # String: messages and names built with format_into
@@ -45,6 +47,7 @@ import emitter_core
 import emitter_seam   # emit_expr / emit_stmt / ...: the emit table
 import emitter_expr_access   # emit_struct_copy
 import text_bridge     # no_name
+import emitter_decl { ctor_payload_spelling, match_scrutinee_type }
 import emitter_abi   # sret / byval moved out of emitter_core
 import emitter_types   # type inference moved out of emitter_core
 import emitter_ir
@@ -54,6 +57,10 @@ import interp_text   # placeholders' text rules and Sema's parse of them
 import bool_check
 import bool_kind
 import ast_helpers   # is_test_fn / is_test_helper_fn
+import ast_query     # lv_*, user_enum_index
+import compile_arena # compile_join2
+import debug_shape   # debug_need, debug_shape
+import monomorph     # mangled_array_spelling
 import emitter_call_lower   # below the emission modules
 
 # The `write` syscall as inline asm. The number follows it: Harland's
@@ -142,7 +149,11 @@ fn return_type_name(f: *FnDef) -> StrView
 fn is_element(e: *Expr) -> bool
     e != null and e.kind == ExprKind.Index and e.left != null and e.right != null and e.right.kind != ExprKind.Range
 
-# the struct the element `e` is BY VALUE (`a[i]`, `p[i]` or
+# Whether `name` is a declared struct's or an enum's.
+fn is_aggregate_name(s: @&EmitterState, name: StrView) -> bool
+    s.find_struct(name) != null or is_enum_type(s.sym.mono.pctx, name) or is_tagged_enum_type(name)
+
+# the struct or enum the element `e` is BY VALUE (`a[i]`, `p[i]` or
 # `args[i]`: a `[N]S` local, field, global or const, a `*S`, or a Vec / Span
 # of S); unnamed otherwise.  A placeholder's nodes are parsed after Sema, and
 # synth_slot_ty gives an element its storage slot (`args[i]` through a Span is
@@ -153,16 +164,19 @@ fn fmt_index_struct(s: @&EmitterState, e: *Expr) -> StrView
     if not is_element(e)
         return no_name()
     let n: StrView = element_type_name(s, e)
-    # An enum, which these name as well, is no struct to find_struct.
-    if not named(n) or s.find_struct(n) == null
+    if not named(n) or not is_aggregate_name(s, n)
         return no_name()
     n
 
 # The type an element `e` names, struct or not (fmt_index_struct's lookup).
 fn element_type_name(s: @&EmitterState, e: *Expr) -> StrView
     if index_through(s, e) != null
-        # A Vec / Span / pointer-to-array buffer: a struct or pointer held there.
-        return index_through_value_struct(s, e)
+        # A Vec / Span / pointer-to-array buffer: a struct, pointer or enum held there.
+        let held: StrView = index_through_value_struct(s, e)
+        if named(held)
+            return held
+        let user_enum: StrView = index_through_enum(s, e)
+        return if named(user_enum) then user_enum else index_through_tagged_enum(s, e)
     # `[N]*S` elements (a local, field, global or const) and `**S` fields name
     # S too, for `.field` through them.
     let elem: TypeKind = array_elem_record(s, e).elem
@@ -216,7 +230,20 @@ fn value_struct_name(s: @&EmitterState, e: *Expr) -> StrView
     let returned: StrView = call_result_struct_name(s, e)
     if named(returned)
         return returned
+    if e.kind == ExprKind.If or e.kind == ExprKind.Match
+        return branch_struct_name(s, e)
     fmt_index_struct(s, e)
+
+# The struct an `if` or a `match` is, by the first branch that names one.
+fn branch_struct_name(s: @&EmitterState, e: *Expr) -> StrView
+    var arm: *MatchArm = e.args as *MatchArm
+    while arm != null
+        if arm.body != null
+            let name: StrView = value_struct_name(s, arm.body)
+            if named(name)
+                return name
+        arm = arm.next
+    no_name()
 
 # How a value is one of the `{ ptr, i64 }` view types (StrView, Span$u8).
 enum ViewForm
@@ -263,15 +290,11 @@ fn member_view_of(s: @&EmitterState, e: *Expr) -> ViewOf
     not_a_view()
 
 # =============================================================================
-# Display / Debug dispatch (ported from ritz0)
+# Display / Debug dispatch
 #
-# `{x}` is `x.show(w)`, `{x:?}` is `x.show_debug(w)`, where `w` is the
-# implicit stdout Writer (print/println), stderr's (eprint/eprintln) or the
-# one the program named (write/writeln). The value's own impl is the only
-# word on how it prints; the compiler's primitive formatters remain the
-# fallback for a program with no impl in scope, and `?` additionally
-# auto-derives a struct's `Name { field: value, ... }`. A type with neither
-# is a located diagnostic naming the impl to add.
+# The value's own impl is the only word on how it prints; the compiler's
+# primitive formatters remain the fallback for a program with no impl in
+# scope, and `?` derives the rest from the type's shape.
 # =============================================================================
 
 # Where a print statement's bytes go.
@@ -376,15 +399,22 @@ fn fmt_note_slots(s: @&EmitterState, e: *Expr)
     fmt_note_slots(s, e.left)
     fmt_note_slots(s, e.right)
     fmt_note_slots(s, e.operand)
-    if e.kind == ExprKind.StructLit
-        var init: *FieldInit = e.args as *FieldInit     # a literal's fields, not args
-        while init != null
-            fmt_note_slots(s, init.value)
-            init = init.next
-    else
-        fmt_note_slots(s, e.args)
+    match e.kind
+        ExprKind.StructLit =>
+            var init: *FieldInit = e.args as *FieldInit     # a literal's fields, not args
+            while init != null
+                fmt_note_slots(s, init.value)
+                init = init.next
+        ExprKind.If | ExprKind.Match => fmt_note_arms(s, e.args as *MatchArm)
+        _ => fmt_note_slots(s, e.args)
     expr_note_sema_ty(e, synth_slot_ty(s, e))
     fmt_note_slots(s, e.next)
+
+fn fmt_note_arms(s: @&EmitterState, arms: *MatchArm)
+    var arm: *MatchArm = arms
+    while arm != null
+        fmt_note_slots(s, arm.body)
+        arm = arm.next
 
 # Sema's parse of the placeholder whose text `text` is (a slice of the raw
 # literal `lit.ident`), with the parsed nodes' slot types noted.  Sema parses
@@ -442,6 +472,12 @@ fn fmt_type_of(s: @&EmitterState, e: *Expr) -> FmtType
         if rec.elem == TypeKind.Ptr
             return ptr_fmt_type(TypeKind.Ptr, ptr_slot_flat(rec.pointee))
     var ft: FmtType = fmt_type(t)
+    if e.kind == ExprKind.Unary and e.op == OpKind.Deref
+        let held: StrView = deref_type_name(s, e)
+        if named(held) and is_aggregate_name(s, held)
+            ft.kind = TypeKind.Struct
+            ft.name = held
+            return ft
     match t
         TypeKind.Ref | TypeKind.MutRef =>
             ft.name = referent_name(s, e)
@@ -503,68 +539,6 @@ fn struct_slot_name(s: @&EmitterState, e: *Expr) -> StrView
                 return field_type_name(fld)
         _ => pass
     no_name()
-
-# The source spelling a diagnostic uses: `ptr_u8` is `*u8`, and a single
-# `$` generic marker reads as `<arg>` (`Span$u8` -> `Span<u8>`).
-fn fmt_spelling(s: @&EmitterState, name: StrView) -> StrView
-    if not named(name)
-        return "?"
-    if name.eq("ptr_u8")
-        return "*u8"
-    let at: i64 = match only_dollar(name)
-        Some(v) => v
-        None => return name
-    let base: StrView = StrView { ptr: name.ptr, len: at }
-    let arg: StrView = StrView { ptr: name.ptr + at + 1, len: name.len - at - 1 }
-    var spelled: String = string_new()
-    format_into(@&spelled, "{base}<{arg}>")
-    s.emit_keep(spelled.as_view())
-
-# Where the one `$` in `name` is; None when it has none, or more than one.
-fn only_dollar(name: StrView) -> Option<i64>
-    var at: i64 = -1
-    for i in 0..name.len
-        if name.get(i) == '$'
-            if at >= 0
-                return None
-            at = i
-    if at < 0
-        return None
-    Some(at)
-
-# `name` up to its first `$`: a generic instance's base (`Span$u8` -> `Span`).
-fn generic_base(name: StrView) -> StrView
-    var n: i64 = 0
-    while n < name.len and name.get(n) != '$'
-        n += 1
-    StrView { ptr: name.ptr, len: n }
-
-# `name` is `family` or an instance of it (`Span`, `Span$u8`).
-fn in_family(name: StrView, family: StrView) -> bool
-    generic_base(name).eq(family)
-
-# A built-in target keeps its ritzlib impl as the only word on how it prints;
-# no struct's Debug is auto-derived for it (ritz0's is_builtin_target).
-fn fmt_is_builtin_target(name: StrView) -> bool
-    if name.eq("StrView") or name.eq("ptr_u8")
-        return true
-    in_family(name, "Span") or in_family(name, "Option") or in_family(name, "Result")
-
-# The trait impl's method, or null. The impls table is the authority: an
-# inherent `show` is not Display, and Display's `show` never answers `?`.
-# A generic instance finds a concrete built-in impl under the base name
-# (`Span$u8` -> `impl Display for Span<u8>`), or its monomorphized instance
-# (`Foo$i32_show`) in the module's functions.
-fn fmt_impl_method(s: @&EmitterState, type_name: StrView, tname: StrView, method: StrView) -> *FnDef
-    let own: *FnDef = trait_impl_method(s.sym.module, type_name, tname, method, false)
-    if own != null
-        return own
-    let base: StrView = generic_base(type_name)
-    if base.len < type_name.len
-        let generic: *FnDef = trait_impl_method(s.sym.module, base, tname, method, true)
-        if generic != null
-            return generic
-    find_spec_impl_method(s, type_name, method)
 
 # A static alloca of `ty` at register `slot`, commented (entry_alloca_reg's line).
 fn alloca_at(s: @&EmitterState, slot: i32, ty: StrView, comment: StrView)
@@ -1063,9 +1037,9 @@ fn fmt_intrinsic_display(s: @&EmitterState, sink: *PrintSink, e: *Expr, ft: *Fmt
 # ---- Dispatch ------------------------------------------------------------
 
 fn fmt_missing_impl(s: @&EmitterState, span: SrcSpan, ft: *FmtType, tname: StrView)
-    let p: StrView = fmt_spelling(s, ft.name)
+    let ty: String = type_tables(s).spelled(ft.name)
     var m: String = string_new()
-    format_into(@&m, "type `{p}` doesn't implement {tname}; add `impl {tname} for {p}`")
+    format_into(@&m, "type `{ty.as_view()}` doesn't implement {tname}; add `impl {tname} for {ty.as_view()}`")
     fmt_error_at(s, span, m.as_view())
 
 # ritzlib.fmt's conversion of a show's Result<i64, FmtError> to the print's
@@ -1076,11 +1050,14 @@ const FMT_RESULT_FN: StrView = "__fmt_result"
 # local, its answer checked. A program whose own trait returns a bare count
 # (no ritzlib.fmt) has that count checked instead.
 fn fmt_call_impl(s: @&EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, span: SrcSpan, method: StrView) -> i32
-    let id: *Expr = fmt_materialize(s, e, ft, span)
+    fmt_call_show(s, fmt_materialize(s, e, ft, span), sink, span, method)
+
+# fmt_call_impl on `receiver`, a local that holds the value.
+fn fmt_call_show(s: @&EmitterState, receiver: *Expr, sink: *PrintSink, span: SrcSpan, method: StrView) -> i32
     let w: *Expr = fmt_writer_arg(s, sink, span)
     if w == null
         return 0
-    let got: i32 = emit_expr_method(s, fmt_method_expr(s, id, method, w, span))
+    let got: i32 = emit_expr_method(s, fmt_method_expr(s, receiver, method, w, span))
     let convert: *FnDef = s.find_fn(FMT_RESULT_FN)
     if convert == null
         fmt_check_count(s, sink, got)
@@ -1088,81 +1065,349 @@ fn fmt_call_impl(s: @&EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, sp
         fmt_check_shown(s, sink, got, convert.params.param_type_name)
     got
 
-# A value's Debug: its impl, a struct's auto-derived one, or a scalar's
-# intrinsic form; None when it has none.
-fn fmt_debug_of(s: @&EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, span: SrcSpan) -> Option<i32>
-    if not named(ft.name)
-        return fmt_intrinsic_scalar(s, sink, e, ft)
-    if fmt_impl_method(s, ft.name, "Debug", "show_debug") != null
-        return Some(fmt_call_impl(s, e, ft, sink, span, "show_debug"))
-    if ft.kind == TypeKind.Struct and not fmt_is_builtin_target(ft.name)
-        let st: *StructDef = s.find_struct(ft.name)
-        if st != null
-            return Some(fmt_auto_debug(s, e, ft, st, sink, span))
-    fmt_intrinsic_scalar(s, sink, e, ft)
+# ---- Derived Debug (LANGUAGE_SPEC §2.6) ----------------------------------
 
-# A struct's auto-derived Debug: `Name { field: value, ... }`, each field
-# through its own Debug (a real impl, an auto-derived one, or a scalar's
-# intrinsic).  Each write is checked as it is made, so this
-# returns only the last one's register.
-fn fmt_auto_debug(s: @&EmitterState, e: *Expr, ft: *FmtType, st: *StructDef, sink: *PrintSink, span: SrcSpan) -> i32
-    let spell: StrView = fmt_spelling(s, ft.name)
-    let id: *Expr = fmt_materialize(s, e, ft, span)
-    let named_only: i32 = fmt_sink_write_const(s, sink, spell)
-    if st.fields == null
-        return named_only
-    fmt_sink_write_const(s, sink, " { ")
-    var f: *StructField = st.fields
-    while f != null
-        if f != st.fields
-            fmt_sink_write_const(s, sink, ", ")
-        let fname: StrView = f.name
-        fmt_sink_write_const(s, sink, fname)
-        fmt_sink_write_const(s, sink, ": ")
-        let fe: *Expr = fmt_member_expr(s, id, fname, span)
-        var fft: FmtType = fmt_field_type(f)
-        match fmt_debug_of(s, fe, @fft, sink, span)
-            Some(_) => pass
-            None => fmt_missing_impl(s, span, @fft, "Debug")
-        f = f.next
-    fmt_sink_write_const(s, sink, " }")
+# The tables debug_shape.ritz looks a type's name up in.
+fn type_tables(s: @&EmitterState) -> TypeTables
+    TypeTables {
+        ctx: s.sym.mono.pctx, m: s.sym.module, structs: @s.sym.struct_map, fns: @s.sym.fn_map,
+    }
 
-# A struct field's declared type, as the dispatcher needs it.
-fn fmt_field_type(f: *StructField) -> FmtType
-    var ft: FmtType = fmt_type(f.field_type)
-    match f.field_type
-        TypeKind.Struct =>
-            if f.field_type_name.len > 0
-                ft.name = field_type_name(f)
-            return ft
-        TypeKind.Bool =>
-            return bool_fmt_type()
-        TypeKind.Ptr | TypeKind.PtrPtr =>
-            ft.pointee = f.array_elem_type
-            if f.array_elem_type == TypeKind.U8 or f.ptr_pointee == TypeKind.U8
-                ft.name = "ptr_u8"
-            return ft
-        TypeKind.Ref | TypeKind.MutRef =>
-            if f.field_type_name.len > 0
-                ft.name = field_type_name(f)
-            else
-                ft.name = fmt_pointee_name(f.ptr_pointee, f.inner_pointee_type)
-            return ft
-        _ => pass
-    ft.name = primitive_name_sv(f.field_type)
-    ft
+# The type of the array `e` is, or of the pointer or reference to one a local
+# `e` is; unnamed for any other.
+fn array_spelling_of(s: @&EmitterState, e: *Expr) -> StrView
+    match nd_index_shape(s, e)
+        Some(nd) =>
+            if nd.depth >= nd.shape.rank
+                return no_name()
+            let row: *ArrayShape = nd_shape_from(nd.shape, nd.depth)
+            return array_type_name(0, scalar_elem(TypeKind.Void, no_name()), row)
+        None => pass
+    if e.kind == ExprKind.Ident
+        let loc: *LocalVar = s.find_local_struct_name(ident_of(e))
+        if loc != null
+            return local_array_spelling(loc)
+    match arg_array_shape(s, e)
+        Some(src) => array_type_name(src.size, scalar_elem(src.elem, src.name), null)
+        None => no_name()
+
+fn scalar_elem(kind: TypeKind, name: StrView) -> SpelledElem
+    SpelledElem { kind: kind, pointee: TypeKind.Void, name: name }
+
+# array_spelling_of a local.
+fn local_array_spelling(loc: *LocalVar) -> StrView
+    if lv_var_type(loc) == TypeKind.Array
+        let elem: SpelledElem = SpelledElem {
+            kind: lv_array_elem_type(loc), pointee: lv_array_elem_pointee(loc), name: lv_name(loc),
+        }
+        return array_type_name(lv_array_size(loc), elem, lv_array_shape(loc))
+    if lv_pointee_type(loc) != TypeKind.Array or lv_pointee_array_size(loc) <= 0
+        return no_name()
+    let elem: SpelledElem = SpelledElem {
+        kind: lv_pointee_array_elem_type(loc),
+        pointee: lv_pointee_array_elem_pointee(loc),
+        name: array_ptr_elem_name(loc),
+    }
+    let prefix: StrView = if lv_var_type(loc) == TypeKind.Ptr then "ptr_" else "ref_"
+    compile_join2(prefix, array_type_name(lv_pointee_array_size(loc), elem, lv_pointee_array_shape(loc)))
+
+# The type of `e`, spelled as a type argument (`ref_Mode`, `arr3_u8`).
+fn debug_type_of(s: @&EmitterState, e: *Expr, ft: *FmtType) -> StrView
+    if ft.is_bool
+        return "bool"
+    if e.kind == ExprKind.Member
+        let f: *StructField = resolve_member_chain_field(s, e)
+        if f != null
+            return field_type_spelling(s.sym.mono.pctx, f)
+    if e.kind == ExprKind.Unary and e.op == OpKind.Deref
+        return deref_type_name(s, e)
+    if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
+        return compile_join2("ref_", operand_type_name(s, e))
+    let through: *LocalVar = if is_element(e) then index_through(s, e) else null
+    if through != null and not lv_is_array_view(through)
+        let elem: StrView = list_elem_type(lv_name(through))
+        if named(elem)
+            return elem
+    let array: StrView = array_spelling_of(s, e)
+    if named(array)
+        return array
+    match ft.kind
+        TypeKind.Ref | TypeKind.MutRef => compile_join2("ref_", ft.name)
+        TypeKind.Ptr => ctor_payload_spelling(s, e)
+        _ =>
+            let valued: StrView = match_scrutinee_type(s, e)
+            if named(valued) then valued else ft.name
+
+fn operand_type_name(s: @&EmitterState, e: *Expr) -> StrView
+    let ft: FmtType = fmt_type_of(s, e.operand)
+    debug_type_of(s, e.operand, @ft)
+
+# What `e`, a `*p`, reads.
+fn deref_type_name(s: @&EmitterState, e: *Expr) -> StrView
+    let pointer: StrView = operand_type_name(s, e)
+    pointer.skip(mangled_ref_prefix(pointer) as i64)
+
+# The address of the value `e` of the type `ty`: its own place for an array and
+# for what a pointer points at, else a slot the value is copied to.
+fn debug_place(s: @&EmitterState, e: *Expr, ty: StrView) -> i32
+    let is_deref: bool = e.kind == ExprKind.Unary and e.op == OpKind.Deref
+    if is_deref or mangled_array_spelling(ty).is_some()
+        match emit_lvalue_ptr(s, e)
+            Some(at) => return at
+            None => pass
+    var ft: FmtType = fmt_type(TypeKind.Struct)
+    ft.name = ty
+    let copy: *Expr = fmt_materialize(s, e, @ft, e.span)
+    s.find_local_struct_name(copy.ident).reg
+
+# `{e:?}`: its type's own impl, or the form derived from its shape. Every type
+# in it is checked before any of it is written.
+fn fmt_debug(s: @&EmitterState, sink: *PrintSink, e: *Expr, ft: *FmtType)
+    let tables: TypeTables = type_tables(s)
+    let ty: StrView = debug_type_of(s, e, ft)
+    if named(ft.name) and past_refs(ty).eq(ft.name)
+        if tables.has_impl(ft.name, "Debug", "show_debug")
+            fmt_call_impl(s, e, ft, sink, e.span, "show_debug")
+            return
+        if ty.eq(ft.name) and fmt_intrinsic_scalar(s, sink, e, ft).is_some()
+            return
+    match debug_need(@tables, ty)
+        Refused(why) =>
+            fmt_error_at(s, e.span, why.as_view())
+            return
+        AWriter =>
+            # Built here, the Writer an impl takes is there on every path the
+            # variants and elements branch to.
+            if fmt_writer_arg(s, sink, e.span) == null
+                return
+        Nothing => pass
+    let derive: Derive = Derive { tables: @tables, sink: sink, span: e.span }
+    if ty.starts_with("ref_") or ty.starts_with("refmut_")
+        let at: i32 = s.reg_as_ptr(emit_expr(s, e))
+        derive.value(s, at, ty.skip(mangled_ref_prefix(ty) as i64))
+    else
+        derive.value(s, debug_place(s, e, ty), ty)
+
+# One `{x:?}` being written, piece by piece, in place: only the scalars at the
+# leaves are loaded.
+struct Derive
+    tables: @TypeTables
+    sink: *PrintSink
+    span: SrcSpan
+
+impl Derive
+    fn text(self: @Derive, s: @&EmitterState, bytes: StrView)
+        fmt_sink_write_const(s, self.sink, bytes)
+
+    fn type_name(self: @Derive, s: @&EmitterState, ty: StrView)
+        let name: String = self.tables.spelled(ty)
+        self.text(s, s.emit_keep(name.as_view()))
+
+    # The value of the type `ty` at the address `at`, a type debug_need passed.
+    fn value(self: @Derive, s: @&EmitterState, at: i32, ty: StrView)
+        match debug_shape(self.tables, ty)
+            NoForm => unreachable("debug_need refuses a type with no form")
+            Impl => self.call_impl(s, at, ty)
+            Scalar(kind) => self.scalar(s, at, kind)
+            Unit => self.text(s, "()")
+            Refers(to) => self.value(s, s.emit_load_ptr(at), to)
+            Record(parts) =>
+                self.type_name(s, ty)
+                self.named_parts(s, @parts, DebugHome.Fields(at, ty))
+            Tuple(parts) =>
+                self.placed_parts(s, @parts, DebugHome.Fields(at, ty))
+            OneOf(variants) => self.variant(s, at, ty, @variants)
+            List(list) =>
+                let data: i32 = s.emit_load_ptr(self.list_field(s, at, ty, list.data_at))
+                let count: i32 = s.emit_load_new("i64", self.list_field(s, at, ty, list.len_at))
+                self.elements(s, data, count, list.elem)
+            Array(array) =>
+                let count: i32 = s.next_reg()
+                format_into(s, "  %.{count} = add i64 0, {array.count}\n")
+                self.elements(s, at, count, array.elem)
+
+    # A list's field. A span's type may have no declaration to index by.
+    fn list_field(self: @Derive, s: @&EmitterState, at: i32, ty: StrView, field: i32) -> i32
+        if self.tables.find_struct(ty) != null
+            return struct_field_ptr(s, at, ty, field)
+        let place: i32 = s.next_reg()
+        format_into(s, "  %.{place} = getelementptr {{ ptr, i64 }}, ptr %.{at}, i32 0, i32 {field}\n")
+        place
+
+    # The scalar's slot is where it is, but a bool local's is an i64.
+    fn scalar(self: @Derive, s: @&EmitterState, at: i32, kind: TypeKind)
+        if kind == TypeKind.Bool
+            fmt_write_bool(s, self.sink, load_bool(s, at))
+            return
+        let digits: ByteRegs = emit_fmt_int(s, self.local_at(s, at, kind, no_name()), kind)
+        fmt_sink_write_ptr(s, self.sink, digits.ptr, digits.len)
+
+    # A hidden local whose slot is the address `at`.
+    fn local_at(self: @Derive, s: @&EmitterState, at: i32, kind: TypeKind, ty: StrView) -> *Expr
+        let name: StrView = fmt_name(s, "part")
+        s.add_local_full(name, at, kind, ty, TypeKind.U8, 0, TypeKind.Void)
+        fmt_ident_expr(s, name, self.span)
+
+    fn call_impl(self: @Derive, s: @&EmitterState, at: i32, ty: StrView)
+        let kind: TypeKind = ty_from_name(ty)
+        let receiver: *Expr = if ty.eq("ptr_u8")
+            self.local_at(s, at, TypeKind.Ptr, ty)
+        else if kind == TypeKind.Bool
+            self.bool_local(s, at)
+        else if kind == TypeKind.Void
+            self.local_at(s, at, TypeKind.Struct, ty)
+        else
+            self.local_at(s, at, kind, no_name())
+        fmt_call_show(s, receiver, self.sink, self.span, "show_debug")
+
+    fn bool_local(self: @Derive, s: @&EmitterState, at: i32) -> *Expr
+        let slot: i32 = s.next_reg()
+        alloca_at(s, slot, "i64", "debug bool")
+        s.emit_store_typed("i64", load_bool(s, at), slot)
+        let local: *Expr = self.local_at(s, slot, TypeKind.I64, no_name())
+        s.find_local_struct_name(local.ident).is_bool = true
+        local
+
+    # ` { name: value, ... }`, or nothing for no parts.
+    fn named_parts(self: @Derive, s: @&EmitterState, parts: @Vec<DebugPart>, home: DebugHome)
+        for i in 0..parts.len()
+            let part: DebugPart = parts.get(i)
+            self.text(s, if i == 0 then " { " else ", ")
+            self.text(s, part.name)
+            self.text(s, ": ")
+            self.value(s, home.part(s, i as i32), part.ty)
+        if parts.len() > 0
+            self.text(s, " }")
+
+    # `(a, b)`; a tuple of one is `(a,)`.
+    fn placed_parts(self: @Derive, s: @&EmitterState, parts: @Vec<DebugPart>, home: DebugHome)
+        self.text(s, "(")
+        for i in 0..parts.len()
+            if i > 0
+                self.text(s, ", ")
+            self.value(s, home.part(s, i as i32), parts.get(i).ty)
+        self.text(s, if parts.len() == 1 and home.is_tuple() then ",)" else ")")
+
+    # `[a, b]`: the `count` elements of the type `elem` from the address `data`.
+    fn elements(self: @Derive, s: @&EmitterState, data: i32, count: i32, elem: StrView)
+        self.text(s, "[")
+        let slot: i32 = s.next_reg()
+        alloca_at(s, slot, "i64", "debug index")
+        format_into(s, "  store i64 0, ptr %.{slot}\n")
+        let next: i32 = s.next_label()
+        let item: i32 = s.next_label()
+        let comma: i32 = s.next_label()
+        let body: i32 = s.next_label()
+        let end: i32 = s.next_label()
+        format_into(s, "  br label %L{next}\n")
+        s.begin_block(next)
+        let index: i32 = s.emit_load_new("i64", slot)
+        let more: i32 = s.next_reg()
+        format_into(s, "  %.{more} = icmp slt i64 %.{index}, %.{count}\n")
+        format_into(s, "  br i1 %.{more}, label %L{item}, label %L{end}\n")
+        s.begin_block(item)
+        let later: i32 = s.next_reg()
+        format_into(s, "  %.{later} = icmp sgt i64 %.{index}, 0\n")
+        format_into(s, "  br i1 %.{later}, label %L{comma}, label %L{body}\n")
+        s.begin_block(comma)
+        self.text(s, ", ")
+        format_into(s, "  br label %L{body}\n")
+        s.begin_block(body)
+        let stride: i64 = s.mangled_type_layout(elem).size
+        let offset: i32 = s.next_reg()
+        format_into(s, "  %.{offset} = mul i64 %.{index}, {stride}\n")
+        let at: i32 = s.next_reg()
+        format_into(s, "  %.{at} = getelementptr i8, ptr %.{data}, i64 %.{offset}\n")
+        self.value(s, at, elem)
+        let after: i32 = s.next_reg()
+        format_into(s, "  %.{after} = add i64 %.{index}, 1\n")
+        format_into(s, "  store i64 %.{after}, ptr %.{slot}\n")
+        format_into(s, "  br label %L{next}\n")
+        s.begin_block(end)
+        self.text(s, "]")
+
+    # The variant the enum `ty` at `at` is; for a tag that names none,
+    # `Enum(tag)`.
+    fn variant(self: @Derive, s: @&EmitterState, at: i32, ty: StrView, variants: @Vec<DebugVariant>)
+        let ctx: *ParseCtx = s.sym.mono.pctx
+        let tag_ty: StrView = enum_tag_ty_named(ctx, ty)
+        let tag_at: i32 = struct_field_ptr(s, at, ty, 0)
+        let tag: i32 = s.emit_load_new(tag_ty, tag_at)
+        let arms: i32 = s.next_label()
+        for _ in 1..variants.len()
+            s.next_label()
+        let unknown: i32 = s.next_label()
+        let end: i32 = s.next_label()
+        format_into(s, "  switch {tag_ty} %.{tag}, label %L{unknown} [")
+        for vi in 0..variants.len() as i32
+            let value: i64 = enum_tag_value_named(ctx, ty, vi)
+            format_into(s, " {tag_ty} {value}, label %L{arms + vi}")
+        format_into(s, " ]\n")
+        var at_vi: i32 = 0
+        for v in variants
+            s.begin_block(arms + at_vi)
+            self.payload(s, @v, DebugHome.Payload(at, ty, at_vi))
+            format_into(s, "  br label %L{end}\n")
+            at_vi += 1
+        s.begin_block(unknown)
+        self.type_name(s, ty)
+        self.text(s, "(")
+        self.scalar(s, tag_at, enum_tag_kind(ctx, ty))
+        self.text(s, ")")
+        format_into(s, "  br label %L{end}\n")
+        s.begin_block(end)
+
+    fn payload(self: @Derive, s: @&EmitterState, v: @DebugVariant, home: DebugHome)
+        self.text(s, v.name)
+        match v.form
+            VariantShape.Unit => pass
+            VariantShape.Tuple => self.placed_parts(s, @v.parts, home)
+            VariantShape.Struct => self.named_parts(s, @v.parts, home)
+
+# Where the parts of a value are: at an address, in a type.
+enum DebugHome
+    Fields(i32, StrView)         # a struct's or a tuple's
+    Payload(i32, StrView, i32)   # an enum's variant's
+
+impl DebugHome
+    # The address of part `k`.
+    fn part(self: @DebugHome, s: @&EmitterState, k: i32) -> i32
+        match self
+            Fields(at, ty) => struct_field_ptr(s, at, ty, k)
+            Payload(at, ty, vi) => s.emit_payload_ptr(at, ty, variant_sel(vi, k))
+
+    fn is_tuple(self: @DebugHome) -> bool
+        match self
+            Fields(_, _) => true
+            Payload(_, _, _) => false
+
+fn struct_field_ptr(s: @&EmitterState, at: i32, ty: StrView, k: i32) -> i32
+    let place: i32 = s.next_reg()
+    s.gep_struct_open(place, ty)
+    format_into(s, ", ptr %.{at}, i32 0, i32 {k}\n")
+    place
+
+# The integer type of the enum `ty`'s tag.
+fn enum_tag_kind(ctx: @&ParseCtx, ty: StrView) -> TypeKind
+    match user_enum_index(ctx, ty)
+        Some(ei) => if enum_repr(ctx, ei) == TypeKind.Void then TypeKind.U8 else enum_repr(ctx, ei)
+        None => TypeKind.U8
+
+# The bool at `at`, as the i64 a bool value is.
+fn load_bool(s: @&EmitterState, at: i32) -> i32
+    let bit: i32 = s.emit_load_new("i1", at)
+    let wide: i32 = s.next_reg()
+    format_into(s, "  %.{wide} = zext i1 %.{bit} to i64\n")
+    wide
 
 # One `{expr}` or `{expr:?}`: the value's own impl, else the compiler's
 # intrinsic form, else a located diagnostic naming the impl to add.
 fn fmt_print_value(s: @&EmitterState, sink: *PrintSink, e: *Expr, debug: bool) -> i32
     var ftype: FmtType = fmt_type_of(s, e)
     if debug
-        match fmt_debug_of(s, e, @ftype, sink, e.span)
-            Some(got) => return got
-            None => pass
-        fmt_missing_impl(s, e.span, @ftype, "Debug")
+        fmt_debug(s, sink, e, @ftype)
         return 0
-    if named(ftype.name) and fmt_impl_method(s, ftype.name, "Display", "show") != null
+    if named(ftype.name) and type_tables(s).has_impl(ftype.name, "Display", "show")
         return fmt_call_impl(s, e, @ftype, sink, e.span, "show")
     match fmt_intrinsic_display(s, sink, e, @ftype)
         Some(got) => return got

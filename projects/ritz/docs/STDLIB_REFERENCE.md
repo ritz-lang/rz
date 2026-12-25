@@ -2733,7 +2733,9 @@ can write its own. `w.len` counts the bytes of every write that succeeded. A Wri
 **Display and Debug** (`ritzlib.fmt.display`). `{v}` is Display and `{v:?}`
 is Debug. A user type opts in with an impl; the methods need no `pub`
 (§15.2). The generics `fmt_show`, `fmt_show_debug` and `fmt_show_with` call
-them, and `fmt_show_with` pads any Display type to a spec's width.
+them, and `fmt_show_with` pads any Display type to a spec's width. A type with
+no `impl Debug` still prints as `{v:?}`, derived from its shape
+(LANGUAGE_SPEC §2.6), but `fmt_show_debug`'s bound needs the impl.
 
 ```ritz
 # ritzlib/fmt/display.ritz

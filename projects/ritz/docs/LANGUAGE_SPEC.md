@@ -603,15 +603,91 @@ let x: i32 = 42
 print("{x:d}\n")
 ```
 
-`?` prints (through `ritzlib.fmt`'s Debug, auto-derived for a struct with no
-impl; AGAST #202, #4381). Every other valid spec is still parsed but not
-printed, so a placeholder carrying one is refused rather than printed
-without it:
+`?` prints (below). Every other valid spec is still parsed but not printed,
+so a placeholder carrying one is refused rather than printed without it:
 
 ```ritz body expect-error="format spec `08x` is parsed but not printed until AGAST #202; drop `:08x` for now"
 let x: i32 = 42
 print("{x:08x}\n")
 ```
+
+#### Derived Debug: `{x:?}`
+
+An `impl Debug` is the only word on how its type prints, wherever in a value it
+sits. Every other type prints as the source would build it, each part through
+its own Debug, with no impl to write:
+
+| Type | Prints |
+|------|--------|
+| struct | `Name { field: value, .. }`, in declaration order; `Name` with no fields |
+| enum | the variant: `Off`, `Named(value, ..)` or `At { field: value, .. }` |
+| `Option<T>`, `Result<T, E>` | `Some(value)`, `None`, `Ok(value)`, `Err(value)` |
+| `Vec<T>`, `Span<T>` (`[T]`), `[N]T` | `[a, b]` |
+| tuple | `(a, b)`; `(a,)` for one element; `()` for unit |
+| `@T`, `@&T` | the value it refers to |
+| integers, `bool` | as Display |
+
+A variant carries no enum name, and a generic instance is named with its
+arguments (`Cell<i32>`). A tag that names no variant, which only a value from
+outside the program can hold, prints as `Enum(tag)`.
+
+```ritz
+import ritzlib.fmt
+import ritzlib.gvec
+import ritzlib.option
+
+enum Repeat
+    Off
+    Times(i64)
+
+struct Secret
+    key: i64
+
+impl Debug for Secret
+    fn show_debug(self: @Secret, w: @&Writer) -> Result<i64, FmtError>
+        fmt_show_strview("<secret>", w)
+
+struct Player
+    order: Vec<i64>
+    current: Option<i64>
+    repeat: Repeat
+    login: Secret
+
+fn main() -> i32
+    var p: Player = Player {
+        order: vec_new<i64>(), current: Some(1), repeat: Repeat.Times(3), login: Secret { key: 7 },
+    }
+    p.order.push(2)
+    # Player { order: [2], current: Some(1), repeat: Times(3), login: <secret> }
+    print("{p:?}\n")
+    0
+```
+
+A type with no form is a compile error that names it and the path to it from
+the printed type, where `[]` is an element and `Some.0` a variant's payload.
+These have none: a raw pointer or a fn, unless an impl covers it (`ritzlib.fmt`
+has one for `*u8`); text and `f64` without `ritzlib.fmt`'s impls; `f32`; and a
+type that contains itself, whose own impl may still print the `Vec` of its children
+with `{self.kids:?}`.
+
+```ritz expect-error="type `*i32` doesn't implement Debug, needed for `App.port.Open.0`; add `impl Debug for Port`"
+enum Port
+    Closed
+    Open(*i32)
+
+struct App
+    title: i64
+    port: Port
+
+fn show(app: @App)
+    print("{app:?}\n")
+
+fn main() -> i32
+    0
+```
+
+The code is written at the print that asks for it: a type that is never printed
+costs nothing.
 
 #### Formatting into a buffer: `format_into`
 

@@ -767,7 +767,7 @@ change means building and booting the Prism image.
 | 3 | Reload | **Rebuild, restart, replay the inputs.** Not a serialised State, not a message log, not a code swap. |
 | 4 | An agent's access | `iris-mcp`, a stdio MCP server over the same supervisor. Every tool answers for the sources as they are on disk. |
 | 5 | Running Prism | The same tools with `--prism`: pixels and raw input over QMP first, roles through §7.3's endpoint after. |
-| 6 | View syntax | **Nothing to add.** The one language gap is a derived `Debug` for enums, `Option` and `Vec`. |
+| 6 | View syntax | **Nothing to add.** A State prints as `{app:?}`, through the derived `Debug` (LANGUAGE_SPEC §2.6). |
 
 ### 14.2 Where the two seconds go
 
@@ -910,9 +910,10 @@ Two rules make it safe to use without thinking about timing:
   the lines of the tree that changed. A name that matches nothing is an error
   that lists the nearest names.
 
-`state` is `{app:?}`. The derived `Debug` covers a struct of plain fields
-today, but not an enum, an `Option` or a `Vec`, so no real app's State prints;
-until that lands (V4) a scene's `describe` gives the text.
+`state` is the text a scene's `describe` gives, or `{app:?}` for a scene with
+none. The derived `Debug` prints a whole State, its enums, `Option`s and `Vec`s
+included; a field it can't print (a raw pointer, a fn, an `f32`) is a compile error that
+names it, and an `impl Debug` for its type settles that.
 
 ### 14.6 What `check` reports
 

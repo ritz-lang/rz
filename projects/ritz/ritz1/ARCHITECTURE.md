@@ -273,6 +273,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   and noted on the AST (`Expr.value_ty_name`, `Stmt.var_ctor_enum`) for the
   emitter. One Sema can't type is refused, never taken for an i64.
 
+- `debug_shape` — how `{x:?}` prints a type with no `impl Debug` (§2.6): one
+  type's form (`debug_shape`), and a walk of a whole type for a part that has
+  none, the refusal and its path (`debug_need`).  Sema's `print_check` refuses
+  by it and the emitter's `fmt_debug` lowers by it.  ritz0's twin is
+  `emitter/debug_derive.py`.
+
 - `deref_field` — `.` through a struct's `Deref` / `DerefMut` (§7.7, R17).
   Sema also resolves such a `.` into step calls, each annotated
   (`Expr.deref_step`), before the other checks read the statement; the
@@ -386,7 +392,8 @@ empty. A note that belongs to a move goes on that check's own entry.
 
 - `print_check` — what a print literal can't print (§2.6), refused in
   ritz0's words before emission: a `c"..."` with a placeholder, `{x}` /
-  `{x:?}` of a value with no impl and no intrinsic form, and a Writer whose
+  `{x:?}` of a value with no impl and no intrinsic or derived form
+  (`debug_shape`), and a Writer whose
   sink takes no view.  Only what Sema types for sure; the emitter refuses
   the rest in the same words.
 
