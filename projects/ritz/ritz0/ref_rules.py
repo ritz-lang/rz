@@ -98,6 +98,15 @@ def view_outlives(view: str, root: str, how: str, scrutinee: str = "") -> str:
     return f"`{view}` borrows from `{root}`, which is {how}; {hint}"
 
 
+# The same, for a fn's value that isn't a binding: `return s.as_view()`.
+def returned_view_outlives(root: str, how: str, scrutinee: str = "") -> str:
+    if scrutinee:
+        hint = f"bind the scrutinee by reference (`match @{scrutinee}`) or keep `{root}` alive"
+    else:
+        hint = f"keep `{root}` alive while it is used"
+    return f"the value returned borrows from `{root}`, which is {how}; {hint}"
+
+
 # `@x` of a `let`'s own storage where an `@&T` or `:&` goes: the emitter's wording
 # for `@&x` of one, since both ask for the same thing.
 def let_into_mut(name: str) -> str:

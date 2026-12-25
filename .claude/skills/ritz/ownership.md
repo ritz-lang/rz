@@ -92,9 +92,13 @@ Disjoint fields don't overlap (`swap(@&c.x, @&c.y)` is fine); two indexes
 always do. `@x` held in a raw `*T` is not a borrow, so nothing protects it.
 
 A view in a local, in a field of a local, or in an `Option` or tuple is
-followed to every read. Not checked, so on you: a view stored through a
+followed to every read, and to a `return` or tail that would take it out of
+the function without its owner: return the owner, own the text
+(`BadPid(String)`, not a `StrView` of a local), or let the caller hold what
+is viewed. Not checked, so on you: a view stored through a
 reference or pointer or in a global, one a callee keeps (`names.push(s.as_view())`),
-and anything that went through `as`. When a struct holds a view or a reference,
+a returned view that a call with several arguments may have made, and anything
+that went through `as`. When a struct holds a view or a reference,
 the comment on the field says what must outlive it.
 
 ## Release: `Drop`, then `defer`, never by hand
