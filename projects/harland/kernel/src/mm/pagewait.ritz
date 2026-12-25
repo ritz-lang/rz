@@ -1,0 +1,158 @@
+# pagewait: the faults that wait for a pager (docs/STORAGE_SERVICE.md
+# sections 4.2 and 5.6).
+#
+# A process waits for one page at a time, so its process slot is its place
+# in the queue and a fault allocates nothing. The process writes its row and
+# publishes it with the row's status word, any CPU changes the status with a
+# compare-and-swap, and the process itself parks and takes the row back:
+#
+#   Idle -> Asked       the process, with the object's lock held, so a page
+#                       supplied after it looked finds the row
+#   Asked -> Delivered  the pager read it (page_wait_take)
+#   Delivered -> Asked  the pager died, or the page was leaving when the
+#                       pager supplied it
+#   either -> Answered  the page changed: the process looks again
+#   either -> Refused   the pager will not supply it
+#
+# The status word holds a turn count above the state: a CPU that read an
+# earlier wait's row fails its swap.
+
+import ritzlib.option
+import proc.table {
+    BLOCK_PAGE, MAX_PROCS, PROC_BLOCKED, proc_at, proc_state, proc_wake_seen, proc_word,
+}
+import syscall.errno { Errno }
+
+enum Status: u8
+    Idle = 0
+    Asked = 1
+    Delivered = 2
+    Answered = 3
+    Refused = 4
+
+const STATUS_MASK: u64 = 0xFF
+const ONE_TURN: u64 = 0x100
+
+# A page some process waits for.
+pub struct PageAsk
+    object: u64
+    page: u64
+    store: bool
+
+struct PageWait
+    ask: PageAsk
+    pager: u64          # the pager name the object belongs to
+    errno: i64          # Refused: why
+    status: u64         # turn << 8 | Status; atomic only
+
+var page_waits: [MAX_PROCS]PageWait
+
+# Where a process's wait has got to.
+pub enum WaitState
+    Pending
+    Ready               # look at the page again
+    Refused(Errno)
+
+fn status_of(word: u64) -> Status
+    match Status.from((word & STATUS_MASK) as u8)
+        Some(s) => s
+        None => Status.Idle
+
+fn with_status(word: u64, s: Status) -> u64
+    (word & ~STATUS_MASK) | (s as u8 as u64)
+
+fn is_open(s: Status) -> bool
+    s == Status.Asked or s == Status.Delivered
+
+# Move row `i` from the status in `word` to `to`; false when it moved first.
+fn swap_status(i: i32, word: u64, to: Status) -> bool
+    atomic_cmpxchg(@page_waits[i].status, word, with_status(word, to)) == word
+
+# The process in slot `slot` waits for `ask`, of an object of pager `pager`.
+# The caller holds the object's lock.
+pub fn page_wait_begin(slot: i32, pager: u64, ask: PageAsk)
+    page_waits[slot].ask = ask
+    page_waits[slot].pager = pager
+    page_waits[slot].errno = 0
+    let turn: u64 = (atomic_load(@page_waits[slot].status) & ~STATUS_MASK) +% ONE_TURN
+    atomic_store(@page_waits[slot].status, with_status(turn, Status.Asked))
+
+# The process in slot `slot` waits no more, whatever became of its fault.
+pub fn page_wait_end(slot: i32)
+    let word: u64 = atomic_load(@page_waits[slot].status)
+    atomic_store(@page_waits[slot].status, with_status(word, Status.Idle))
+
+pub fn page_wait_state(slot: i32) -> WaitState
+    match status_of(atomic_load(@page_waits[slot].status))
+        Asked | Delivered => WaitState.Pending
+        Answered | Idle => WaitState.Ready
+        Refused =>
+            match Errno.from(page_waits[slot].errno)
+                Some(e) => WaitState.Refused(e)
+                None => WaitState.Refused(Errno.Io)
+
+fn wake(slot: i32)
+    let word: u64 = proc_word(slot)
+    if proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == BLOCK_PAGE
+        proc_wake_seen(slot, word)
+
+fn is_in(ask: PageAsk, object: u64, first: u64, count: u64) -> bool
+    ask.object == object and ask.page >= first and ask.page - first < count
+
+# Every process waiting for one of the `count` pages from `first` of
+# `object` looks again.
+pub fn page_wait_answer(object: u64, first: u64, count: u64)
+    for i in 0..MAX_PROCS
+        let word: u64 = atomic_load(@page_waits[i].status)
+        if is_open(status_of(word)) and is_in(page_waits[i].ask, object, first, count)
+            if swap_status(i, word, Status.Answered)
+                wake(i)
+
+# Every process waiting for one of the `count` pages from `first` of
+# `object` fails with `why`. How many did.
+pub fn page_wait_refuse(object: u64, first: u64, count: u64, why: Errno) -> i64
+    var refused: i64 = 0
+    for i in 0..MAX_PROCS
+        let word: u64 = atomic_load(@page_waits[i].status)
+        if is_open(status_of(word)) and is_in(page_waits[i].ask, object, first, count)
+            # Before the swap that publishes it. A pager that answers at the
+            # same moment wins or loses the swap; the errno is read only
+            # when this one won.
+            page_waits[i].errno = why as i64
+            if swap_status(i, word, Status.Refused)
+                refused += 1
+                wake(i)
+    refused
+
+# The pager is asked again for whichever of the `count` pages from `first`
+# of `object` it was told of. True when there was one.
+pub fn page_wait_ask_again(object: u64, first: u64, count: u64) -> bool
+    var any: bool = false
+    for i in 0..MAX_PROCS
+        let word: u64 = atomic_load(@page_waits[i].status)
+        if status_of(word) == Status.Delivered and is_in(page_waits[i].ask, object, first, count)
+            if swap_status(i, word, Status.Asked)
+                any = true
+    any
+
+# Pager `pager` is gone: the next one is told of every fault still open.
+pub fn page_wait_requeue(pager: u64)
+    for i in 0..MAX_PROCS
+        let word: u64 = atomic_load(@page_waits[i].status)
+        if status_of(word) == Status.Delivered and page_waits[i].pager == pager
+            let _ = swap_status(i, word, Status.Asked)
+
+# The faults pager `pager` has not been told of, into `out`: how many.
+pub fn page_wait_take(pager: u64, out: [PageAsk]) -> i64
+    var taken: i64 = 0
+    for i in 0..MAX_PROCS
+        if taken == out.len
+            return taken
+        let word: u64 = atomic_load(@page_waits[i].status)
+        if status_of(word) == Status.Asked and page_waits[i].pager == pager
+            # Copied before the swap: a row reused meanwhile fails it.
+            let ask: PageAsk = page_waits[i].ask
+            if swap_status(i, word, Status.Delivered)
+                out[taken] = ask
+                taken += 1
+    taken

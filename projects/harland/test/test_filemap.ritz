@@ -1,0 +1,418 @@
+# mm/filemap.ritz and mm/pageround.ritz: two processes' mappings of the same
+# objects, their faults, and the rounds that take pages away from them, on a
+# small RAM and page tables of the test's own.
+#
+# Which orders of events are safe is test_page_proto.ritz's. Here: what
+# lands in the page tables, whose the frames are, and the arithmetic of
+# ranges.
+
+import ritzlib.result { Result }
+import mm.filemap {
+    FileTouch, How, MAPPINGS_MAX, SERVE_UNMAP, ServeAsk, filemap_forget, filemap_overlap,
+    filemap_serve,
+}
+import mm.object {
+    MAPPING_EXEC, MAPPING_HEADER, MAPPING_PRIVATE, MAPPING_WRITE, Mark, PageRun, Round,
+    object_facts, object_mark, object_reclaim_unmapped, object_round_begin, object_supply,
+}
+import mm.page_entry { LEAVES_MAX }
+import mm.pageround { object_reclaim_mapped, object_revoke, object_round }
+import mm.pagewait { PageAsk, page_wait_state, page_wait_take }
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_get_free_pages,
+}
+import mm.vmm { PTE_ADDR_MASK, PTE_OBJECT, phys_to_virt }
+import proc.table { MAX_PROCS }
+import syscall.errno { Errno }
+import test.support.file_pages {
+    A, B, BASE, NOBODY, PAGER, asked, at, fresh, is_mapped, is_not_mine, is_refused, is_wait,
+    is_writable, leaf, loads, made, map, mapped_among, resident, seen, space, stores, supply,
+    touch_as, unmap,
+}
+
+[[test]]
+fn test_a_load_maps_the_present_pages_around_it_read_only() -> i32
+    fresh()
+    let id: u64 = made(1000)
+    supply(id, 0, 14, true)
+    supply(id, 15, 40, true)
+    map(A, BASE, id, 0, 1000, MAPPING_WRITE)
+    assert loads(A, at(20) + 5), "page 20 is present"
+    assert mapped_among(A, at(0), 1000) == 16, "the sixteen aligned pages it is among"
+    assert leaf(A, at(16)) != 0 and leaf(A, at(31)) != 0, "from 16 to 31"
+    assert seen(A, at(16)) == 16 and seen(A, at(20)) == 20, "each its own page"
+    assert not is_writable(A, at(20)), "read-only, though the page is reserved"
+    assert loads(A, at(3)), "page 3 is present"
+    assert leaf(A, at(14)) == 0, "an absent neighbour is left out"
+    assert leaf(A, at(15)) != 0, "and the one after it is not"
+    0
+
+[[test]]
+fn test_neighbours_stop_at_the_mapping_and_the_object() -> i32
+    fresh()
+    let id: u64 = made(300)
+    supply(id, 250, 300, false)
+    map(A, at(3), id, 253, 4, 0)
+    assert loads(A, at(4)), "page 254"
+    assert seen(A, at(4)) == 254, "the page the offset names"
+    assert mapped_among(A, at(0), 16) == 3, "253 to 255: 256 is in the radix's next leaf"
+    assert loads(A, at(6)), "page 256"
+    assert mapped_among(A, at(0), 16) == 4, "and nothing past the mapping"
+    map(B, at(0), id, 250, 16, 0)
+    assert loads(B, at(8)), "page 258"
+    assert mapped_among(B, at(0), 6) == 0, "none before 256, in the leaf before"
+    assert mapped_among(B, at(6), 10) == 10, "256 to 265"
+    0
+
+[[test]]
+fn test_a_store_maps_no_page_but_its_own()
+    fresh()
+    let id: u64 = made(16)
+    supply(id, 0, 16, true)
+    map(A, BASE, id, 0, 16, MAPPING_WRITE)
+    assert stores(A, at(5)), "a reserved page"
+    assert mapped_among(A, at(0), 16) == 1, "the store reads none around it"
+
+# The page leaves while a process asks for it: the pager's answer comes too
+# early to be taken, so it has to be asked again.
+[[test]]
+fn test_a_fault_on_a_leaving_page_is_told_again_once_it_has_left()
+    fresh()
+    let id: u64 = made(4)
+    supply(id, 0, 1, false)
+    let page = PageRun { first: 0, count: 1 }
+    assert object_round_begin(id, page, Round.Evict).changed == 1, "it leaves"
+    map(A, BASE, id, 0, 4, 0)
+    assert is_wait(touch_as(A, at(0), How.Load, NOBODY)), "it is not there to map"
+    var told: [2]PageAsk
+    assert page_wait_take(PAGER, @told) == 1, "the pager hears of it"
+    assert object_supply(id, 0, pmm_alloc_page(), false).is_err(), "and cannot answer yet"
+    assert object_round(id, page, Round.Evict) == 0, "the round ends"
+    assert page_wait_take(PAGER, @told) == 1, "the pager hears of it again"
+
+[[test]]
+fn test_a_mapping_allows_what_it_was_made_for() -> i32
+    fresh()
+    let id: u64 = made(8)
+    supply(id, 0, 8, true)
+    map(A, BASE, id, 0, 4, 0)
+    map(A, at(4), id, 4, 4, MAPPING_EXEC)
+    assert is_not_mine(touch_as(A, at(0), How.Store, NOBODY)), "a store"
+    assert is_not_mine(touch_as(A, at(0), How.Fetch, NOBODY)), "an instruction fetch"
+    assert is_mapped(touch_as(A, at(4), How.Fetch, NOBODY)), "where it may execute"
+    assert is_not_mine(touch_as(A, at(8), How.Load, NOBODY)), "past the mapping"
+    assert is_not_mine(touch_as(B, at(0), How.Load, NOBODY)), "another process"
+    0
+
+[[test]]
+fn test_a_store_waits_for_a_reservation_and_then_goes_through() -> i32
+    fresh()
+    let id: u64 = made(8)
+    supply(id, 0, 8, false)
+    map(A, BASE, id, 0, 8, MAPPING_WRITE)
+    assert is_wait(touch_as(A, at(2), How.Store, NOBODY)), "no space is set aside"
+    match page_wait_state(A)
+        Pending => pass
+        Ready | Refused =>
+            assert false, "its row waits"
+    assert object_mark(id, PageRun { first: 2, count: 1 }, Mark.Reserve).is_ok(), "reserved"
+    assert stores(A, at(2)), "the store goes through"
+    assert is_writable(A, at(2)), "and the next one does not fault"
+    assert loads(A, at(3)) and stores(A, at(2)), "neighbours leave it be"
+    assert is_writable(A, at(2)), "still"
+    0
+
+[[test]]
+fn test_a_pager_never_waits_for_itself() -> i32
+    fresh()
+    let id: u64 = made(8)
+    supply(id, 0, 1, false)
+    map(A, BASE, id, 0, 8, MAPPING_WRITE)
+    assert is_not_mine(touch_as(A, at(1), How.Load, PAGER)), "an absent page"
+    assert is_not_mine(touch_as(A, at(0), How.Store, PAGER)), "a page with no space reserved"
+    assert is_mapped(touch_as(A, at(0), How.Load, PAGER)), "a present page is there for it"
+    0
+
+[[test]]
+fn test_clean_makes_every_mapping_read_only() -> i32
+    fresh()
+    let id: u64 = made(8)
+    supply(id, 0, 8, true)
+    map(A, BASE, id, 0, 8, MAPPING_WRITE)
+    map(B, at(100), id, 2, 4, MAPPING_WRITE)
+    assert stores(A, at(3)) and stores(B, at(101)), "both store to page 3"
+    assert stores(A, at(0)), "and one to page 0"
+    let page3 = PageRun { first: 3, count: 1 }
+    assert object_round(id, page3, Round.Clean) == 1, "one page to write"
+    assert leaf(A, at(3)) != 0 and not is_writable(A, at(3)), "read-only in one"
+    assert leaf(B, at(101)) != 0 and not is_writable(B, at(101)), "and in the other"
+    assert is_writable(A, at(0)), "page 0 is no part of it"
+    assert not object_round_begin(id, page3, Round.Clean).tell, "a second round has no one to ask"
+    assert is_wait(touch_as(B, at(101), How.Store, NOBODY)), "the round used the reservation up"
+    assert object_mark(id, page3, Mark.Reserve).is_ok(), "reserved again"
+    assert stores(B, at(101)), "a store while the page is written"
+    assert object_mark(id, page3, Mark.CleanDone).is_ok(), "the write is durable"
+    assert object_round(id, page3, Round.Evict) == 0, "and the page is dirty all the same"
+    0
+
+[[test]]
+fn test_evict_unmaps_everywhere_before_the_frames_go() -> i32
+    fresh()
+    let id: u64 = made(600)
+    supply(id, 0, 600, false)
+    map(A, BASE, id, 0, 600, 0)
+    map(B, BASE, id, 0, 600, 0)
+    for page in 0..600
+        assert loads(A, at(page)), "mapped"
+    assert loads(B, at(255)) and loads(B, at(256)), "mapped"
+    let before: u64 = pmm_get_free_pages()
+    assert object_round(id, PageRun { first: 250, count: 10 }, Round.Evict) == 10, "ten pages leave"
+    assert pmm_get_free_pages() == before + 10, "ten frames are free"
+    assert mapped_among(A, at(0), 600) == 590, "no leaf names one"
+    assert mapped_among(B, at(250), 10) == 0, "in either process"
+    assert resident(id) == 590, "ten are absent"
+    assert is_wait(touch_as(A, at(255), How.Load, NOBODY)), "the pager is asked again"
+    0
+
+[[test]]
+fn test_a_private_mapping_copies_at_the_first_store() -> i32
+    fresh()
+    let id: u64 = made(4)
+    supply(id, 0, 4, false)
+    map(A, BASE, id, 0, 4, MAPPING_WRITE | MAPPING_PRIVATE)
+    assert loads(A, at(1)) and stores(A, at(1)), "a load, then a store"
+    assert stores(A, at(2)), "a store first"
+    *(phys_to_virt(leaf(A, at(1)) & PTE_ADDR_MASK) as *u64) = 77
+    assert (leaf(A, at(1)) & PTE_OBJECT) == 0 and is_writable(A, at(1)), "a page of its own"
+    assert seen(A, at(2)) == 2, "with the object's bytes"
+    map(B, BASE, id, 0, 4, 0)
+    assert loads(B, at(1)) and seen(B, at(1)) == 1, "the object's page is as it was"
+    assert object_round(id, PageRun { first: 0, count: 4 }, Round.Evict) == 4, "every page is clean"
+    assert resident(id) == 0, "and leaves"
+    assert seen(A, at(1)) == 77, "the copy stays"
+    assert loads(A, at(1)) and stores(A, at(1)), "and is what the process has there"
+    0
+
+[[test]]
+fn test_a_private_copy_with_no_frame_left_changes_nothing() -> i32
+    fresh()
+    let id: u64 = made(4)
+    supply(id, 0, 4, false)
+    map(A, BASE, id, 0, 4, MAPPING_WRITE | MAPPING_PRIVATE)
+    assert loads(A, at(1)), "mapped"
+    pmm_fail_allocs_after(0)
+    let got: FileTouch = touch_as(A, at(1), How.Store, NOBODY)
+    pmm_fail_allocs_off()
+    match got
+        NoMemory => pass
+        Mapped | Wait | Refused | NotMine =>
+            assert false, "no frame for the copy"
+    assert seen(A, at(1)) == 1 and not is_writable(A, at(1)), "the object's page, as before"
+    0
+
+# Map ten pages at at(10), all of them present in the page tables, and unmap
+# `pages` from at(from): which of them are left, and that the rest still map.
+[[test_helper]]
+fn check_unmap(from: u64, pages: u64, first_gone: u64, end_gone: u64)
+    fresh()
+    let id: u64 = made(10)
+    supply(id, 0, 10, false)
+    map(A, at(10), id, 0, 10, 0)
+    assert loads(A, at(10)) and loads(A, at(16)), "all ten"
+    assert mapped_among(A, at(10), 10) == 10, "are mapped"
+    assert unmap(A, at(from), pages).is_ok(), "unmapped"
+    for page in 10..20
+        let gone: bool = first_gone <= page < end_gone
+        assert (leaf(A, at(page)) == 0) == gone, "its leaf"
+        assert is_not_mine(touch_as(A, at(page), How.Load, NOBODY)) == gone, "its mapping"
+        if not gone
+            assert seen(A, at(page)) == page - 10, "still its own page"
+    let left: u64 = 10 - (end_gone - first_gone)
+    assert object_round(id, PageRun { first: 0, count: 10 }, Round.Evict) == 10, "all leave"
+    assert mapped_among(A, at(10), 10) == 0 and resident(id) == 0, "and every count was right"
+    assert filemap_overlap(A, at(10), 10).is_some() == (left != 0), "what is left of the mapping"
+
+[[test]]
+fn test_unmap_takes_what_it_names_and_no_more() -> i32
+    check_unmap(10, 10, 10, 20)
+    check_unmap(5, 100, 10, 20)
+    check_unmap(10, 4, 10, 14)
+    check_unmap(5, 9, 10, 14)
+    check_unmap(16, 4, 16, 20)
+    check_unmap(16, 40, 16, 20)
+    check_unmap(13, 3, 13, 16)
+    check_unmap(20, 5, 20, 20)
+    check_unmap(5, 5, 10, 10)
+    0
+
+[[test]]
+fn test_an_unmap_that_cannot_be_recorded_changes_nothing() -> i32
+    fresh()
+    let id: u64 = made(10)
+    supply(id, 0, 10, false)
+    # As many as one frame of the table holds.
+    for i in 0..56
+        map(A, at(i * 10), id, 0, 10, 0)
+    assert loads(A, at(5)), "mapped"
+    pmm_fail_allocs_after(0)
+    let middle: Result<(), Errno> = unmap(A, at(3), 4)
+    let whole: Result<(), Errno> = unmap(A, at(10), 10)
+    pmm_fail_allocs_off()
+    match middle
+        Ok(_) =>
+            assert false, "two halves need two records"
+        Err(e) =>
+            assert e == Errno.NoMem, "NoMem"
+    assert mapped_among(A, at(0), 10) == 10, "every page stays"
+    assert whole.is_ok(), "a whole mapping needs none"
+    assert unmap(A, at(3), 4).is_ok(), "and leaves its record"
+    assert filemap_overlap(A, at(3), 4).is_none(), "the middle is gone"
+    assert filemap_overlap(A, at(0), 10).unwrap_or(0) == at(3), "the front is not"
+    0
+
+[[test]]
+fn test_overlap_finds_a_mapping_that_only_touches_the_range() -> i32
+    fresh()
+    let id: u64 = made(10)
+    map(A, at(10), id, 0, 10, 0)
+    assert filemap_overlap(A, at(0), 10).is_none(), "ends where it starts"
+    assert filemap_overlap(A, at(20), 1).is_none(), "starts where it ends"
+    match filemap_overlap(A, at(0), 11)
+        Some(end) =>
+            assert end == at(20), "one page in: where it ends"
+        None =>
+            assert false, "one page in"
+    assert filemap_overlap(A, at(19), 1).is_some(), "its last page"
+    assert filemap_overlap(B, at(10), 10).is_none(), "another process's"
+    0
+
+[[test]]
+fn test_the_header_page_is_no_page_of_the_file() -> i32
+    fresh()
+    let id: u64 = made(4)
+    supply(id, 0, 4, false)
+    map(A, at(0), id, 0, 1, MAPPING_HEADER | MAPPING_WRITE)
+    map(B, at(0), id, 0, 1, MAPPING_HEADER)
+    assert asked(B, at(9), id, 0, 2, MAPPING_HEADER).is_err(), "it is one page"
+    assert is_mapped(touch_as(A, at(0), How.Store, PAGER)), "the service writes it"
+    *(phys_to_virt(leaf(A, at(0)) & PTE_ADDR_MASK) as *u64) = 99
+    assert loads(B, at(0)) and seen(B, at(0)) == 99, "and others read it"
+    assert is_not_mine(touch_as(B, at(0), How.Store, NOBODY)), "only"
+    assert object_round(id, PageRun { first: 0, count: 4 }, Round.Evict) == 4, "the file's pages leave"
+    assert seen(B, at(0)) == 99, "it does not"
+    assert object_revoke(id, Errno.Io, false).is_ok(), "nor when the object is revoked"
+    assert loads(B, at(0)) and seen(B, at(0)) == 99, "while it is mapped"
+    0
+
+[[test]]
+fn test_a_request_served_late_takes_no_other_objects_page() -> i32
+    fresh()
+    let first: u64 = made(4)
+    let second: u64 = made(4)
+    supply(first, 0, 4, false)
+    supply(second, 0, 4, false)
+    map(A, BASE, first, 0, 4, 0)
+    assert loads(A, at(0)), "mapped"
+    # The request is on its way when the process maps something else there.
+    let ask = ServeAsk {
+        pml4: space(A), vaddr: BASE, object: first, run: PageRun { first: 0, count: 4 },
+        op: SERVE_UNMAP,
+    }
+    assert unmap(A, BASE, 4).is_ok(), "unmapped"
+    map(A, BASE, second, 0, 4, 0)
+    assert loads(A, at(0)), "mapped"
+    assert filemap_serve(ask) == 0, "nothing of the first object is there"
+    assert mapped_among(A, BASE, 4) == 4, "the second one's pages stay"
+    0
+
+[[test]]
+fn test_a_revoked_object_is_gone_from_its_mappers() -> i32
+    fresh()
+    let before: u64 = pmm_get_free_pages()
+    let id: u64 = made(4)
+    supply(id, 0, 3, true)
+    map(A, BASE, id, 0, 4, MAPPING_WRITE)
+    assert stores(A, at(0)) and loads(A, at(1)), "one page dirty, two clean"
+    assert is_not_mine(touch_as(B, at(3), How.Load, NOBODY)), "nobody else maps it"
+    assert is_wait(touch_as(A, at(3), How.Load, NOBODY)), "one fault waits"
+    match object_revoke(id, Errno.Io, true)
+        Ok(_) =>
+            assert false, "it is mapped"
+        Err(e) =>
+            assert e == Errno.Busy, "Busy"
+    assert object_revoke(id, Errno.Io, false).is_ok(), "revoked"
+    assert mapped_among(A, BASE, 4) == 0, "no page of it is mapped"
+    match page_wait_state(A)
+        Refused(e) =>
+            assert e == Errno.Io, "the waiting fault fails"
+        Pending | Ready =>
+            assert false, "the waiting fault fails"
+    assert is_refused(touch_as(A, at(0), How.Load, NOBODY), Errno.Io), "and so does the next"
+    assert object_revoke(id + 1, Errno.Io, false).is_err(), "no such object"
+    filemap_forget(A)
+    assert object_facts(id).is_none(), "its last mapping ends it"
+    # The page tables stay, as munmap's do: three levels for A.
+    assert pmm_get_free_pages() == before - 3, "every other frame is back"
+    0
+
+[[test]]
+fn test_a_process_that_goes_gives_its_mappings_back() -> i32
+    fresh()
+    let id: u64 = made(0x4000_0000)
+    supply(id, 0, 3, true)
+    supply(id, 0x3000_0000, 0x3000_0001, false)
+    map(A, BASE, id, 0, 0x4000_0000, MAPPING_WRITE)
+    assert stores(A, at(0)) and loads(A, at(1)) and loads(A, at(0x3000_0000)), "far apart"
+    filemap_forget(A)
+    assert filemap_overlap(A, BASE, 1).is_none(), "nothing is mapped"
+    match object_facts(id)
+        Some(f) =>
+            assert not f.mapped and f.resident == 4, "the pages stay the object's"
+        None =>
+            assert false, "the object stays"
+    assert object_round(id, PageRun { first: 0, count: 3 }, Round.Evict) == 2, "all but the dirty one"
+    assert resident(id) == 2, "which were counted by nobody"
+    0
+
+[[test]]
+fn test_reclaim_takes_mapped_clean_pages_when_asked() -> i32
+    fresh()
+    let id: u64 = made(300)
+    supply(id, 0, 300, true)
+    map(A, BASE, id, 0, 300, MAPPING_WRITE)
+    for page in 0..300
+        assert loads(A, at(page)), "mapped"
+    assert stores(A, at(7)), "one is dirty"
+    assert not object_reclaim_unmapped(), "nothing is unmapped"
+    let before: u64 = pmm_get_free_pages()
+    assert object_reclaim_mapped(1000) == 299, "every clean page"
+    assert pmm_get_free_pages() == before + 299, "its frame is free"
+    assert mapped_among(A, BASE, 300) == 1 and is_writable(A, at(7)), "the dirty one stays"
+    assert object_reclaim_mapped(1) == 0, "and there is no more"
+    0
+
+[[test]]
+fn test_a_process_cannot_use_up_a_pages_leaves()
+    fresh()
+    assert MAPPINGS_MAX as u64 * MAX_PROCS as u64 <= LEAVES_MAX, "all of them together"
+    let id: u64 = made(4)
+    for i in 0..MAPPINGS_MAX
+        map(A, BASE + i as u64 * PAGE_SIZE, id, 0, 1, 0)
+    match asked(A, BASE + MAPPINGS_MAX as u64 * PAGE_SIZE, id, 0, 1, 0)
+        Ok(_) =>
+            assert false, "one mapping too many"
+        Err(e) =>
+            assert e == Errno.NoMem, "NoMem"
+    map(B, BASE, id, 0, 1, 0)
+
+[[test]]
+fn test_mapped_pages_are_taken_wherever_the_last_look_ended()
+    fresh()
+    let id: u64 = made(1000)
+    map(A, BASE, id, 0, 1000, 0)
+    supply(id, 900, 901, false)
+    assert loads(A, at(900)), "a page far into the file"
+    assert object_reclaim_mapped(1) == 1 and leaf(A, at(900)) == 0, "is taken"
+    supply(id, 3, 4, false)
+    assert loads(A, at(3)), "then one before it"
+    assert object_reclaim_mapped(1) == 1 and leaf(A, at(3)) == 0, "is taken too"

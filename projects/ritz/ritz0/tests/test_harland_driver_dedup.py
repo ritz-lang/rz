@@ -94,5 +94,9 @@ def test_one_unmap_and_free_loop():
     loops = _callers(b, "vmm_release_page")
     assert len(loops) == 1, f"unmap-and-free is open-coded in {loops}"
     helper = loops[0]
-    for user in ("alloc_user_stack", "free_user_stack", "sys_mmap_impl", "sys_munmap_impl"):
+    # unmap_range is the helper with the file mappings cut out first.
+    assert re.search(rf"\b{helper}\s*\(", b["unmap_range"])
+    for user in ("sys_mmap_impl", "sys_munmap_impl"):
+        assert re.search(r"\bunmap_range\s*\(", b[user]), f"{user} does not call unmap_range"
+    for user in ("alloc_user_stack", "free_user_stack", "sys_mmap_impl"):
         assert re.search(rf"\b{helper}\s*\(", b[user]), f"{user} does not call {helper}"

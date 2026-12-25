@@ -664,6 +664,37 @@ the LAPIC EOI itself; a driver never acknowledges an interrupt.
 
 ---
 
+### Memory object syscalls
+
+A memory object holds the pages of one file. The process that holds
+`CAP_TYPE_PAGER` (ASSIGN) for a name fills the name's objects; any other
+maps what a grant page it was given names. The rules are
+[STORAGE_SERVICE.md](STORAGE_SERVICE.md) sections 4.2 and 5.4 to 5.8, the
+records are `ritzlib.harland.abi`'s, and programs use `ritzlib.filepager`. Each
+returns `-errno` on failure; every call but `PagerServe`, `ObjectMap` and `FaultRecover`
+is `Perm` from a process that does not serve the name.
+
+| Number | Name | Purpose |
+|--------|------|---------|
+| `0xD01` | `PagerServe(shm)` | Fill the name's objects, and be told of a fault by DATA on the latch of `shm`. Busy while another process serves it |
+| `0xD02` | `PagerFaults(*ObjectFault, count)` | The faults that wait, each told once: how many |
+| `0xD03` | `PagerGrants(shm)` | `shm` holds grants of the name's objects: object id and rights, a word each |
+| `0xD04` | `ObjectMake(*ObjectSpec, count, *ids)` | Make objects: how many |
+| `0xD05` | `ObjectNext(from, *ObjectRecord)` | Walk the name's objects, those an earlier pager made too |
+| `0xD06` | `ObjectSupply(id, first, count, vaddr)` | The caller's own pages from `vaddr` become the object's: how many it took. With `SUPPLY_RESERVED`, a store to them needs no pager |
+| `0xD07` | `ObjectReserve(id, first, count, on)` | Space for rewriting the pages' records is set aside, or no longer |
+| `0xD08` | `ObjectClean(*ObjectRun, count)` | A writeback starts: when it returns, no store reaches the dirty pages without making them dirty again. How many |
+| `0xD09` | `ObjectCleanDone(*ObjectRun, count)` | What was read since the Clean is durable |
+| `0xD0A` | `ObjectEvict(*ObjectRun, count)` | Drop the clean pages, everywhere: how many |
+| `0xD0B` | `ObjectRevoke(id, errno, only_unmapped)` | End the object: every fault on it fails with `errno` |
+| `0xD0C` | `ObjectRefuse(id, first, count, errno)` | The faults that wait for these pages fail: how many |
+| `0xD0D` | `ObjectDirty(id, after, *DirtyRecord, count)` | The pages newer than the pool, oldest first |
+| `0xD0E` | `ObjectMap(shm, entry and flags, offset, length)` | Map what the entry of a grant page names, with no more than it grants: the address. Perm for a caller with any handle that can write the grant page, but the pager. Inval for a flag there is not; NoMem past 4088 mappings |
+| `0xD0F` | `FaultRecover(from, to, landing)` | A page refused at an instruction in `from..to` resumes the caller at `landing`, the errno in RAX |
+
+A process that touches a refused page anywhere else ends with status 160 and
+a `[fault]` line that names the pool, the dataset, the inode and the page.
+
 ### Resolver Syscalls
 
 The exchange between a resolver client and resolvd (`docs/DNS.md`, "The

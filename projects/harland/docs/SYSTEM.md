@@ -102,6 +102,7 @@ are copies of the kernel half with the user bit clear
 |---|---|
 | Program image (PIE, `R_X86_64_RELATIVE` only) | from 4 GiB |
 | `mmap` (anonymous, private, demand-paged) | from `0x80_0000_0000` up ([`K/syscall/runtime/memory.ritz`](../kernel/src/syscall/runtime/memory.ritz)) |
+| Files' pages (`ObjectMap`) | in the `mmap` region: pages of a memory object, filled by its pager process, shared by every mapper ([`K/mm/object.ritz`](../kernel/src/mm/object.ritz), [`STORAGE_SERVICE.md`](STORAGE_SERVICE.md) 4.2) |
 | User stack | 2 MiB, top at `0x7FFF_FFFF_E000` |
 | Driver and shared-memory windows | PML4 slots 251-253 |
 | Kernel physmap, MMIO window | PML4 256, 257 |
@@ -165,6 +166,7 @@ by blocking.
 | Shm | `0xAxx` | `ShmMap` 0xA01, `ShmWait` 0xA02, `ShmCreate` 0xA04 |
 | System | `0xBxx` | `Mmap` 0xB01, `AcpiPoweroff` 0xB03, `GetRandom` 0xB05, `SysfsRegister` 0xB06, `PcmPlay` 0xB07 |
 | Vm | `0xCxx` | `VmCreate` 0xC01, `VcpuRun` 0xC05 |
+| Pager | `0xDxx` | `PagerServe` 0xD01, `ObjectSupply` 0xD06, `ObjectMap` 0xD0E |
 | Debug | `0xFxx` | `DebugPrint` 0xF01 |
 
 Programs do not issue syscalls by hand. They call ritzlib (section 6).
@@ -235,6 +237,7 @@ and a generation, so a stale handle is refused.
 | Devices | IRQ, IOPORT, MMIO, BLOCK |
 | The machine | POWER (power off, reboot), DISPLAY (map the framebuffer), INPUT (read keyboard and pointer) |
 | Virtualisation | VM, VCPU |
+| Storage | PAGER (fill the memory objects of one name) |
 
 **Rights:** READ, WRITE, EXECUTE, GRANT, DERIVE, SEND, RECV, SPAWN, KILL,
 CREATE, DELETE, LIST, PUBLISH and INSPECT.
@@ -242,7 +245,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 ### Who gets what
 
 - **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
-  INPUT (READ and GRANT) and the root JOB.
+  INPUT (READ and GRANT), PAGER and the root JOB. It seeds PAGER to svcd,
+  for the storage service, and to `run=/bin/storeprobe`.
 - **A spawned child** gets:
   - the handles its parent seeds: at most 32, each held with GRANT, none a
     device type;

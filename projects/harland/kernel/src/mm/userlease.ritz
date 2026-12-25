@@ -1,0 +1,260 @@
+# userlease: the pages of file mappings a system call works on
+# (docs/STORAGE_SERVICE.md section 4.2, rule 4).
+#
+# The kernel reaches a user buffer through the process's own page tables. A
+# buffer in a file mapping can lose its pages while the call is parked, or
+# find them read-only again: the boot CPU takes them at any safe point
+# (mm/pageround.ritz). So a call that checks such a buffer (mm/uptr.ritz)
+# takes a lease on its pages here, and whenever it runs again after a park
+# the leased pages are made as they were before it touches anything
+# (user_lease_restore, which the scheduler calls).
+#
+#   checked, present    leased: the call goes on
+#   checked, absent     the check fails, having queued the fault; the call,
+#                       which checks before it changes anything, fails too,
+#                       and is run again once the pager has answered
+#   copied             the call has the bytes it checked in kernel memory, or
+#                       has its answer still to write: it lets the pages go
+#                       (user_lease_release), and checks again before it
+#                       touches them again. A call does so before it takes
+#                       anything another process may need, for bringing a
+#                       page back waits for a pager
+#   lost after a park   the pager refuses the page. A scratch frame takes
+#                       its place, so a copy the call may be half way
+#                       through does no harm, and the call fails with the
+#                       pager's errno
+#
+# One CPU at a time uses a row: the one its process is on.
+
+import ritzlib.option { Option }
+import mm.filemap {
+    FileTouch, How, filemap_is_open, filemap_shadow, filemap_touch, filemap_unshadow,
+}
+import mm.pager { pager_serves }
+import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
+import mm.uptr { UPTR_OK }
+import mm.vmm { phys_to_virt, vmm_zero_frame }
+import proc.table { MAX_PROCS, proc_at, proc_current_slot }
+import syscall.errno { Errno }
+
+# `pages` pages from `base` the call reads, or writes.
+struct Range
+    base: u64
+    pages: u64
+    writes: bool
+
+const RANGES_MAX: i64 = 170     # what a frame holds
+
+struct Ranges
+    at: [RANGES_MAX]Range
+
+# How a call that checked file pages came out.
+pub enum Outcome
+    Whole               # nothing stood in its way
+    Wait(u64)           # a page is absent: run it again once the pager of that name answers
+    Lost(Errno)         # a page it was working on is gone: it fails
+
+struct Lease
+    running: bool       # a system call is running
+    restoring: bool     # its pages are being made ready again
+    shadowed: bool      # the scratch frame is in place of a lost page
+    count: i64          # ranges in use
+    ranges: u64         # the frame that holds them, 0 before the first
+    scratch: u64        # the frame a lost page is replaced by
+    outcome: Outcome
+
+var user_leases: [MAX_PROCS]Lease
+
+fn ranges_of(l: *Lease) -> *Ranges
+    phys_to_virt(l.ranges) as *Ranges
+
+# The running process starts a system call.
+pub fn user_lease_begin(slot: i32)
+    if slot < 0
+        return
+    let l: *Lease = @user_leases[slot]
+    l.count = 0
+    l.outcome = Outcome.Whole
+    l.running = true
+
+# Its handler has returned: the leases end. How the call came out; Whole for
+# one that never met a file mapping.
+pub fn user_lease_end(slot: i32) -> Outcome
+    if slot < 0
+        return Outcome.Whole
+    let l: *Lease = @user_leases[slot]
+    l.running = false
+    let outcome: Outcome = l.outcome
+    if l.count != 0
+        drop_ranges(slot, l)
+    outcome
+
+fn drop_ranges(slot: i32, l: *Lease)
+    if l.shadowed
+        for i in 0..l.count
+            let r: Range = ranges_of(l).at[i]
+            for p in 0..r.pages
+                filemap_unshadow(slot, r.base + p * PAGE_SIZE, l.scratch)
+    l.shadowed = false
+    l.count = 0
+
+# The process in slot `slot` is exiting: a park it still makes waits for no
+# page.
+pub fn user_lease_cancel(slot: i32)
+    let _ = user_lease_end(slot)
+
+# The process in slot `slot` is gone.
+pub fn user_lease_forget(slot: i32)
+    let l: *Lease = @user_leases[slot]
+    if l.ranges != 0
+        let _ = pmm_free_page(l.ranges)
+        let _ = pmm_free_page(l.scratch)
+    l.ranges = 0
+    l.scratch = 0
+    l.count = 0
+    l.running = false
+
+# Whether a page of the running call's buffer was lost after it parked, and
+# why. A call that takes bytes out of a queue, or puts some in, asks when it
+# wakes, before it takes any more, and answers for itself: what it returns
+# then stands. For every other call the loss is its result.
+pub fn user_lease_lost() -> Option<Errno>
+    let slot: i32 = proc_current_slot()
+    if slot < 0 or not user_leases[slot].shadowed
+        return None
+    match user_leases[slot].outcome
+        Lost(why) =>
+            user_leases[slot].outcome = Outcome.Whole
+            Some(why)
+        Whole => None
+        Wait(_) => None
+
+# Whether the running call holds pages of a file mapping.
+pub fn user_lease_held() -> bool
+    let slot: i32 = proc_current_slot()
+    slot >= 0 and user_leases[slot].count != 0
+
+# The running call lets go of every page it checked: it does not touch them
+# again without another check.
+pub fn user_lease_release()
+    let slot: i32 = proc_current_slot()
+    if slot >= 0 and user_leases[slot].count != 0
+        drop_ranges(slot, @user_leases[slot])
+
+# mm/uptr.ritz's hook: the page at `vaddr` is not one the page tables alone
+# let the process read, or write.
+pub fn user_lease_page(vaddr: u64, writes: bool) -> i32
+    let slot: i32 = proc_current_slot()
+    if slot < 0
+        return Errno.Fault as i32
+    let l: *Lease = @user_leases[slot]
+    let page: u64 = vaddr & ~(PAGE_SIZE - 1)
+    if filemap_is_open(slot, page, writes)
+        return add_page(l, page, writes)
+    match touch(slot, page, writes)
+        Mapped => add_page(l, page, writes)
+        Wait(pager) =>
+            l.outcome = Outcome.Wait(pager)
+            Errno.Fault as i32
+        Refused(why) =>
+            l.outcome = Outcome.Lost(why)
+            Errno.Fault as i32
+        NotMine => Errno.Fault as i32
+        NoMemory => Errno.NoMem as i32
+
+fn touch(slot: i32, page: u64, writes: bool) -> FileTouch
+    let how: How = if writes then How.Store else How.Load
+    filemap_touch(slot, page, how, pager_serves(proc_at(slot).pid))
+
+fn add_page(l: *Lease, page: u64, writes: bool) -> i32
+    if not l.running
+        return UPTR_OK
+    if l.ranges == 0 and not take_frames(l)
+        return Errno.NoMem as i32
+    let ranges: *Ranges = ranges_of(l)
+    if l.count > 0
+        let last: *Range = @ranges.at[l.count - 1]
+        if last.writes == writes and page == last.base + last.pages * PAGE_SIZE
+            last.pages = last.pages + 1
+            return UPTR_OK
+    if l.count == RANGES_MAX
+        return Errno.NoMem as i32
+    ranges.at[l.count] = Range { base: page, pages: 1, writes: writes }
+    l.count = l.count + 1
+    UPTR_OK
+
+# The frames of a lease. The scratch frame is taken with the first, so a
+# lost page always has something to be replaced by.
+fn take_frames(l: *Lease) -> bool
+    let ranges: u64 = pmm_alloc_page()
+    if ranges == 0
+        return false
+    let scratch: u64 = pmm_alloc_page()
+    if scratch == 0
+        let _ = pmm_free_page(ranges)
+        return false
+    vmm_zero_frame(scratch)
+    l.ranges = ranges
+    l.scratch = scratch
+    true
+
+# The running process goes on after a park, or after its CPU served its
+# mailbox: make every page it has leased as it was, waiting with
+# `wait(pager)` for those that have to come from their pager. `wait` is
+# false when the process is to exit instead.
+pub fn user_lease_restore(wait: fn(u64) -> Waited)
+    let slot: i32 = proc_current_slot()
+    if slot < 0
+        return
+    let l: *Lease = @user_leases[slot]
+    if l.count == 0 or l.restoring
+        return
+    l.restoring = true
+    # A wait lets any page go again, those looked at before it too.
+    while not all_open(slot, l, wait)
+        pass
+    l.restoring = false
+
+# One pass over the leased pages; false when it had to wait.
+fn all_open(slot: i32, l: *Lease, wait: fn(u64) -> Waited) -> bool
+    for i in 0..l.count
+        let r: Range = ranges_of(l).at[i]
+        for p in 0..r.pages
+            let page: u64 = r.base + p * PAGE_SIZE
+            if not opened(slot, l, page, r.writes, wait)
+                return false
+    true
+
+# Make one leased page as it was, or put the scratch frame in its place when
+# it can't be had. False when it had to wait and is not looked at again yet.
+fn opened(slot: i32, l: *Lease, page: u64, writes: bool, wait: fn(u64) -> Waited) -> bool
+    if filemap_is_open(slot, page, writes)
+        return true
+    let why: Errno = match touch(slot, page, writes)
+        Mapped => return true
+        Wait(pager) =>
+            match wait(pager)
+                Answered => return false
+                Refused(e) => e
+                Killed => Errno.Io
+        Refused(e) => e
+        NotMine => Errno.Fault
+        NoMemory => Errno.NoMem
+    lose(slot, l, page, why)
+    true
+
+# How a wait for a page ended.
+pub enum Waited
+    Answered            # look again
+    Refused(Errno)
+    Killed              # the process is to exit
+
+fn lose(slot: i32, l: *Lease, page: u64, why: Errno)
+    filemap_shadow(slot, page, l.scratch)
+    l.shadowed = true
+    match l.outcome
+        Lost(_) => pass
+        Whole =>
+            l.outcome = Outcome.Lost(why)
+        Wait(_) =>
+            l.outcome = Outcome.Lost(why)

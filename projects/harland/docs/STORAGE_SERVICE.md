@@ -466,6 +466,19 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    read from an empty pipe) walks again when it resumes and takes nothing
    from the pipe that it cannot deliver. Rule 3's changes land only at a
    safe point of that CPU, never inside the walk and the copy.
+
+   The kernel does this in one place, not in each call
+   (`K/mm/userlease.ritz`). The check of a buffer (`K/mm/uptr.ritz`) notes
+   the pages of file mappings the call holds, and each time the process
+   goes on after a park the pages it still holds are made ready again
+   before the call sees anything. A page the pager refuses by then is
+   replaced by a scratch frame, which the program never sees, and the call
+   fails with the pager's errno; a call that has moved bytes already asks,
+   stops, and returns how many. **A call holds no such page while it holds
+   something another process needs:** getting one back waits for a pager.
+   So a path is copied before it is looked up, and `read`, `write` and
+   `getdents64` of a pool file go through a kernel buffer when the caller's
+   is in a file mapping (`K/syscall/runtime/bounce.ritz`).
 5. **A virtual machine cannot be given a file mapping.** `vm_map_user`
    copies host frames into nested tables that rule 3 does not reach
    (`K/vm/svm.ritz:707-709`); it refuses a range backed by an object. A
@@ -482,6 +495,26 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
 8. **A fault waits as long as a pager may still come.** It fails only when
    a pager refuses it (5.6). A service that is restarting, or frozen, or
    being retried every 8 s, leaves its faults parked.
+9. **A frame is counted before it is mapped, and uncounted after the flush.**
+   A page's entry counts the page-table leaves that show it. The count goes
+   up under the lock, before the leaf is written; it goes down once the
+   leaf is cleared and that CPU's translation flushed. A frame is freed
+   only at zero. A page still counted when every mapper has answered is
+   kept, and logged: a leaked frame is better than one two owners write.
+   A process has at most 4088 mappings, so all of them together cannot use
+   up a page's count and have the next process refused.
+
+`projects/harland/test/test_page_proto.ritz` is the model: it runs every
+order of two processes' and a pager's steps against rules 1 to 4 and 9, and
+each rule's step has a mutation it finds. The kernel runs the same page
+entry (`K/mm/page_entry.ritz`) the model does.
+
+**Asking for a mapping.** The exchange of 5.2 does not exist yet (#7021).
+Until it does, a pager marks a shared memory object as a page of grants
+(`PagerGrants`), one for each client, and gives the client a handle that can
+only read it. `ObjectMap` names that handle and an entry in it; a handle
+that could write the page is refused, for its holder could grant itself
+anything. `Mmap` of an exchange's fd is the same call with the fd looked up.
 
 ## 5. The data path
 
@@ -629,17 +662,22 @@ knows the object was caught mid-change.
 What the kernel guarantees (4.2 is how):
 
 - **Nothing is visible before it is supplied.** The service writes verified
-  plaintext into a page through its own view and then supplies it; until then
-  no other mapping has it. A record that fails its hash or its tag is never
+  plaintext into pages of its own memory and then supplies them: the frames
+  move to the object, and the service has fresh, zeroed pages in their
+  place. Until then no other mapping has it. A record that fails its hash or its tag is never
   supplied.
 - **A mapping never exceeds its grant.** The grant page (5.2) gives the
   object the rights of the open: a file opened to read maps read-only,
   whatever the mapper asks.
+  A process with any handle that can write the page maps nothing by it, but
+  the service: it could grant itself more. The service answers for who else
+  can write the page (its supervisor, who keeps it for the next service, and
+  no client): a client that could would grant to a second process.
 - **The frames are the object's, not the service's.** They live while the
   object does, and the object lives while the name `storage` or any mapper
   holds it. That is what lets pages outlive a swap and a crash.
-- **A pager never waits for itself.** The service fills a page through a
-  view the kernel maps for it when it asks for frames. A fault of the
+- **A pager never waits for itself.** It fills a page before it is the
+  object's, so it needs no mapping of an absent one. A fault of the
   service's own on an absent page of its own object is a bug, and ends the
   service as any fault would (7) instead of parking it for ever.
 
@@ -700,8 +738,8 @@ leaf) and maps nothing yet.
 
 | Fault | Who resolves it | Cost |
 |---|---|---|
-| read, page present in the object | the kernel, on the faulting CPU; it maps the page and up to 15 present neighbours | one fault (1.3) |
-| store, page clean, **its record reserved** | the kernel, on the faulting CPU: marks it dirty, maps it writable | one fault |
+| read, page present in the object | the kernel, on the faulting CPU; it maps the page and up to 15 present neighbours | one fault (1.3); measured, 0.41 µs a page read in turn, 1.45 µs for a fault that maps all 16, 1.26 µs for one whose neighbours are absent, beside 1.14 µs for a demand-zero fault |
+| store, page clean, **its record reserved** | the kernel, on the faulting CPU: marks it dirty, maps it writable | one fault: 1.05 µs measured |
 | store, page clean, record not reserved | the service: it reserves the worst case of rewriting that record, as every Goliath operation reserves before it changes anything (GOLIATH2_PROPOSAL 6.11), marks the record reserved, or refuses with `NoSpace` | one fault and a round trip, once a record a writeback |
 | page absent | the kernel parks the process and queues (object, page, read or store) for the pager; the service reads, verifies, deciphers, supplies; the kernel maps and wakes | one fault, two wakes, and the read |
 
@@ -1810,7 +1848,11 @@ runs every row in about 20 s and prints one line a row. Note the host's
 load beside the figures; 1.3 says how much it matters. The figures of 1.2
 are #7100's, from `diskperf` under its `disk_layers.sh`.
 
+The `fault-object` rows (5.6) need a pager's capability, which init gives
+this program alone: boot with `run=/bin/storeprobe`. Those of 5.6 are the
+medians of four 4-CPU KVM boots of the kernel that introduced them, on a
+loaded host, the demand-zero row from the same boots.
+
 What `storeprobe` cannot say, because the thing does not exist yet, is on
-the cards as their gates (10.4): the proxy, the ring, a fault that maps a
-present page, a swap's blackout. Each gate is the same probe, or
+the cards as their gates (10.4): the proxy, the ring, a swap's blackout. Each gate is the same probe, or
 `diskperf`, run on both paths on one machine.

@@ -1,0 +1,527 @@
+# mm/object.ritz: a pager's objects, driven as its syscalls and the page
+# faults drive them, on a small RAM of the test's own.
+#
+# What the rules of one page allow in every order is test_page_proto.ritz's.
+# Here: the radix that holds the pages, the dirty list, the counts reclaim
+# trusts, the walk of the mappings and the life of an id.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.object {
+    Around, DirtyPage, MAPPING_WRITE, Mark, MappedRun, Mapping, OBJECT_PAGES_MAX, ObjectError,
+    ObjectTag, PageFault, PageRun, Round, RoundStart, SupplyError, Touch, object_begin_revoke,
+    object_dirty, object_drop_leaves, object_end_revoke, object_facts, object_fault,
+    object_fault_around,
+    object_irqsave, object_link, object_make, object_mark, object_next_run,
+    object_reclaim_unmapped, object_round_begin, object_round_end, object_split,
+    object_supply, object_table_init, object_unlink, object_walk_new, object_walk_next,
+}
+import mm.page_entry { Access }
+import mm.page_radix { NODE_PAGES }
+import mm.pagewait {
+    PageAsk, WaitState, page_wait_answer, page_wait_refuse, page_wait_requeue, page_wait_state,
+    page_wait_take,
+}
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_free_page,
+    pmm_get_free_pages, pmm_init, pmm_irqsave, pmm_mark_region_free,
+}
+import mm.vmm { phys_to_virt, vmm_set_physmap_offset }
+import syscall.errno { Errno }
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+const RAM_PAGES: u64 = 2048
+const RAM_BYTES: i64 = 8392704      # (RAM_PAGES + 1) * PAGE_SIZE: room to align
+var g_bitmap: [256]u8
+var g_ram: [RAM_BYTES]u8
+
+const PAGER: u64 = 7
+const SLOT: i32 = 3
+const FAR: u64 = 0x1_0000_0000 - 5
+
+[[test_helper]]
+fn fresh()
+    pmm_irqsave(false)
+    object_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bitmap[0], RAM_PAGES)
+    pmm_mark_region_free(PAGE_SIZE, (RAM_PAGES - 1) * PAGE_SIZE)
+    assert object_table_init(), "the table has its memory"
+
+const TAG: ObjectTag = ObjectTag { pool: 1, dataset: 2, inode: 3 }
+
+[[test_helper]]
+fn made(pages: u64) -> u64
+    match object_make(PAGER, TAG, pages, false)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "an object is made"
+            0
+
+[[test_helper]]
+fn supplied(id: u64, page: u64, reserved: bool) -> u64
+    let frame: u64 = pmm_alloc_page()
+    match object_supply(id, page, frame, reserved)
+        Ok(_) => frame
+        Err(_) =>
+            assert false, "an absent page takes a frame"
+            0
+
+fn touch(id: u64, page: u64, access: Access) -> PageFault
+    object_fault(id, Touch { page: page, access: access, is_new: true, slot: SLOT, serves: 0 })
+
+# The frame a touch maps, with a leaf counted, or 0.
+fn mapped(id: u64, page: u64, access: Access) -> u64
+    page_of_answer(touch(id, page, access))
+
+fn waits(id: u64, page: u64, access: Access) -> bool
+    match touch(id, page, access)
+        Wait(name) => name == PAGER
+        Map | Refused | OwnPager => false
+
+fn one(page: u64) -> PageRun
+    PageRun { first: page, count: 1 }
+
+[[test]]
+fn test_an_object_has_pages_and_an_id_that_ends_with_it() -> i32
+    fresh()
+    match object_make(PAGER, TAG, 0, false)
+        Ok(_) =>
+            assert false, "no pages"
+        Err(e) =>
+            assert e == ObjectError.TooLarge, "TooLarge for no pages"
+    match object_make(PAGER, TAG, OBJECT_PAGES_MAX + 1, false)
+        Ok(_) =>
+            assert false, "one page too many"
+        Err(e) =>
+            assert e == ObjectError.TooLarge, "TooLarge past the most"
+    let id: u64 = made(10)
+    assert object_begin_revoke(id, Errno.Io), "a live object is revoked"
+    object_end_revoke(id)
+    assert object_facts(id).is_none(), "its id finds nothing"
+    let second: u64 = made(10)
+    assert second != id, "the slot's next object has another id"
+    assert object_facts(id).is_none(), "and the old id still finds nothing"
+    0
+
+[[test]]
+fn test_a_supplied_page_maps_wherever_it_is() -> i32
+    fresh()
+    let id: u64 = made(OBJECT_PAGES_MAX)
+    let places: [6]u64 = [0, NODE_PAGES - 1, NODE_PAGES, 0x1_FFFF, 0x400_0000, FAR]
+    var frames: [6]u64 = [0; 6]
+    for i in 0..6
+        frames[i] = supplied(id, places[i], false)
+    for i in 0..6
+        assert mapped(id, places[i], Access.Load) == frames[i], "the frame that was supplied there"
+    assert waits(id, 5, Access.Load), "a page between them is absent"
+    match object_facts(id)
+        Some(f) =>
+            assert f.resident == 6, "six pages have frames"
+        None =>
+            assert false, "the object is there"
+    0
+
+[[test]]
+fn test_supply_refuses_a_page_it_cannot_take() -> i32
+    fresh()
+    let id: u64 = made(4)
+    let _ = supplied(id, 0, false)
+    let frame: u64 = pmm_alloc_page()
+    match object_supply(id, 0, frame, false)
+        Ok(_) =>
+            assert false, "the page has a frame"
+        Err(e) =>
+            assert e == SupplyError.NotAbsent, "NotAbsent"
+    match object_supply(id, 4, frame, false)
+        Ok(_) =>
+            assert false, "past the end"
+        Err(e) =>
+            assert e == SupplyError.PastEnd, "PastEnd"
+    match object_supply(id + 1, 0, frame, false)
+        Ok(_) =>
+            assert false, "no such object"
+        Err(e) =>
+            assert e == SupplyError.NoObject, "NoObject"
+    0
+
+[[test]]
+fn test_supply_without_memory_for_the_table_keeps_nothing() -> i32
+    fresh()
+    let id: u64 = made(4)
+    let frame: u64 = pmm_alloc_page()
+    let before: u64 = pmm_get_free_pages()
+    pmm_fail_allocs_after(2)
+    let got: Result<(), SupplyError> = object_supply(id, 0, frame, false)
+    pmm_fail_allocs_off()
+    match got
+        Ok(_) =>
+            assert false, "no frame for the radix"
+        Err(e) =>
+            assert e == SupplyError.NoMemory, "NoMemory"
+    assert pmm_get_free_pages() == before, "the frames it had taken are back"
+    0
+
+[[test]]
+fn test_a_store_asks_the_pager_until_its_record_is_reserved() -> i32
+    fresh()
+    let id: u64 = made(4)
+    let frame: u64 = supplied(id, 1, false)
+    assert waits(id, 1, Access.Store), "no space is set aside"
+    var asked: [4]PageAsk = [PageAsk { object: 0, page: 0, store: false }; 4]
+    assert page_wait_take(PAGER + 1, @asked) == 0, "another pager is told nothing"
+    assert page_wait_take(PAGER, @asked) == 1, "its pager is told once"
+    assert asked[0].object == id and asked[0].page == 1 and asked[0].store, "which page, and that it is a store"
+    assert page_wait_take(PAGER, @asked) == 0, "and not again"
+    match object_mark(id, one(1), Mark.Reserve)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the object is there"
+    assert mapped(id, 1, Access.Store) == frame, "the store goes through"
+    0
+
+[[test]]
+fn test_the_dirty_list_is_what_a_pager_has_to_write() -> i32
+    fresh()
+    let id: u64 = made(OBJECT_PAGES_MAX)
+    let pages: [3]u64 = [900, 3, 70000]
+    for page in pages
+        let _ = supplied(id, page, true)
+        assert mapped(id, page, Access.Store) != 0, "a store to a reserved page"
+    var got: [4]DirtyPage = [DirtyPage { page: 0, cleaning: false }; 4]
+    match object_dirty(id, None, @got)
+        Ok(n) =>
+            assert n == 3, "three pages are dirty"
+        Err(_) =>
+            assert false, "the object is there"
+    for i in 0..3
+        assert got[i].page == pages[i], "in the order they were stored to"
+    let start: RoundStart = object_round_begin(id, one(3), Round.Clean)
+    assert start.changed == 1 and start.tell, "one page to write, and a mapper to tell"
+    match object_dirty(id, Some(900), @got)
+        Ok(n) =>
+            assert n == 2 and got[0].page == 3 and got[0].cleaning, "listed until it is durable"
+        Err(_) =>
+            assert false, "the object is there"
+    match object_mark(id, one(3), Mark.CleanDone)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the object is there"
+    match object_dirty(id, None, @got)
+        Ok(n) =>
+            assert n == 2 and got[0].page == 900 and got[1].page == 70000, "off the middle of the list"
+        Err(_) =>
+            assert false, "the object is there"
+    0
+
+[[test]]
+fn test_reclaim_takes_clean_pages_nobody_maps_and_no_other() -> i32
+    fresh()
+    let id: u64 = made(1000)
+    let _ = supplied(id, 0, true)
+    let kept: u64 = supplied(id, 1, true)
+    let _ = supplied(id, 2, true)
+    assert mapped(id, 1, Access.Load) == kept, "page 1 is mapped"
+    assert mapped(id, 2, Access.Store) != 0, "page 2 is dirty"
+    let gone: [1]u64 = [1]
+    object_drop_leaves(id, one(2), @gone)
+    let before: u64 = pmm_get_free_pages()
+    assert object_reclaim_unmapped(), "page 0 is there to take"
+    assert pmm_get_free_pages() == before + 1, "one frame"
+    assert not object_reclaim_unmapped(), "and nothing more"
+    assert waits(id, 0, Access.Load), "page 0 is absent again"
+    object_drop_leaves(id, one(1), @gone)
+    assert object_reclaim_unmapped(), "page 1, once unmapped"
+    0
+
+[[test]]
+fn test_an_evicted_page_keeps_its_frame_while_a_leaf_maps_it() -> i32
+    fresh()
+    let id: u64 = made(4)
+    let frame: u64 = supplied(id, 0, false)
+    assert mapped(id, 0, Access.Load) == frame, "mapped once"
+    let start: RoundStart = object_round_begin(id, one(0), Round.Evict)
+    assert start.changed == 1 and start.tell, "a clean page leaves"
+    assert waits(id, 0, Access.Load), "nobody maps it from now on"
+    var frames: [1]u64 = [0]
+    assert object_round_end(id, one(0), @frames) == 1 and frames[0] == 0, "still mapped: no frame"
+    object_drop_leaves(id, one(0), @[1])
+    assert object_round_end(id, one(0), @frames) == 0 and frames[0] == frame, "then its frame"
+    0
+
+[[test]]
+fn test_a_walk_goes_to_every_mapping_of_the_pages_once() -> i32
+    fresh()
+    let id: u64 = made(100)
+    var maps: [3]Mapping = [Mapping {
+        base: 0x8000_0000, pages: 10, first: 0, object: id, pml4: 1, pid: 0, flags: MAPPING_WRITE,
+        next: null, prev: null, walk: 0,
+    }; 3]
+    maps[1].first = 5
+    maps[2].first = 50
+    maps[1].flags = 0
+    for i in 0..3
+        maps[i].pid = i as u32
+        match object_link(@maps[i])
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a mapping inside the object"
+    let run = PageRun { first: 8, count: 4 }
+    let walk: u64 = object_walk_new()
+    match object_walk_next(id, run, false, walk)
+        Some(m) =>
+            assert m.pid == 1 and m.run.first == 8 and m.run.count == 4, "the mapping from page 5"
+            assert m.vaddr == 0x8000_0000 + 3 * PAGE_SIZE, "and where it shows page 8"
+        None =>
+            assert false, "two mappings show the pages"
+    # It goes while the walk has the lock released: the other is still found.
+    object_unlink(@maps[1])
+    match object_walk_next(id, run, false, walk)
+        Some(m) =>
+            assert m.pid == 0 and m.run.count == 2, "the mapping from page 0"
+        None =>
+            assert false, "the second mapping"
+    assert object_walk_next(id, run, false, walk).is_none(), "and no other"
+    match object_link(@maps[1])
+        Ok(_) =>
+            assert false, "a freed record has no pages"
+        Err(_) => pass
+    0
+
+# Which processes a walk of the mappings that show `run` goes to, one bit
+# for each pid; a mapping it goes to twice fails the test.
+[[test_helper]]
+fn walked(id: u64, run: PageRun, walk: u64) -> u64
+    var pids: u64 = 0
+    while true
+        match object_walk_next(id, run, false, walk)
+            Some(m) =>
+                let bit: u64 = 1 << m.pid
+                assert (pids & bit) == 0, "each once"
+                pids = pids | bit
+            None => break
+    pids
+
+const WALKED_MAPS: i64 = 200
+
+[[test]]
+fn test_a_walk_is_whole_past_many_mappings_and_one_cut_in_two()
+    fresh()
+    let id: u64 = made(1000)
+    # All but the first and the last linked show other pages.
+    var maps: [WALKED_MAPS]Mapping = [Mapping {
+        base: 0x8000_0000, pages: 8, first: 500, object: id, pml4: 1, pid: 9, flags: 0,
+        next: null, prev: null, walk: 0,
+    }; WALKED_MAPS]
+    maps[0].first = 0
+    maps[0].pid = 1
+    maps[WALKED_MAPS - 1].first = 0
+    maps[WALKED_MAPS - 1].pid = 2
+    for i in 0..WALKED_MAPS
+        assert object_link(@maps[i]).is_ok(), "a mapping inside the object"
+    let run = PageRun { first: 0, count: 8 }
+    assert walked(id, run, object_walk_new()) == 0b110, "both, however far apart"
+    assert walked(id, run, object_walk_new()) == 0b110, "and the next walk too"
+
+    # The first one is cut in two while the walk has the lock released.
+    let walk: u64 = object_walk_new()
+    match object_walk_next(id, run, false, walk)
+        Some(m) =>
+            var rest: Mapping = maps[0]
+            object_split(if m.pid == 1 then @maps[0] else @maps[WALKED_MAPS - 1], 2, 6, @rest)
+            assert walked(id, run, walk) == (0b110 & ~(1 << m.pid)), "neither half again, the other still"
+            object_unlink(@rest)
+        None =>
+            assert false, "two mappings show the pages"
+
+[[test]]
+fn test_reclaim_finds_every_idle_page_wherever_it_left_off()
+    fresh()
+    let id: u64 = made(100000)
+    let _ = supplied(id, 5, false)
+    let _ = supplied(id, 99999, false)
+    assert object_reclaim_unmapped() and object_reclaim_unmapped(), "one leaf at a time"
+    assert not object_reclaim_unmapped(), "both went"
+    let _ = supplied(id, 5, false)
+    assert object_reclaim_unmapped(), "a page before the place it stopped at"
+    for page in 0..40
+        let _ = supplied(id, page as u64, false)
+    assert object_reclaim_unmapped() and object_reclaim_unmapped(), "more than one call takes"
+    assert not object_reclaim_unmapped(), "and none is left"
+    match object_facts(id)
+        Some(f) =>
+            assert f.resident == 0, "no page has a frame"
+        None =>
+            assert false, "the object lives"
+
+[[test]]
+fn test_a_mapping_past_the_objects_end_is_refused() -> i32
+    fresh()
+    let id: u64 = made(10)
+    var m = Mapping {
+        base: 0x8000_0000, pages: 4, first: 7, object: id, pml4: 1, pid: 1, flags: 0, next: null,
+        prev: null, walk: 0,
+    }
+    match object_link(@m)
+        Ok(_) =>
+            assert false, "page 10 is past the end"
+        Err(e) =>
+            assert e == Errno.Inval, "Inval"
+    m.first = 6
+    match object_link(@m)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the last four pages"
+    0
+
+[[test]]
+fn test_a_revoked_object_gives_everything_back_when_its_last_mapping_goes() -> i32
+    fresh()
+    let before: u64 = pmm_get_free_pages()
+    let id: u64 = made(100000)
+    var m = Mapping {
+        base: 0x8000_0000, pages: 4, first: 0, object: id, pml4: 1, pid: 1, flags: 0, next: null,
+        prev: null, walk: 0,
+    }
+    match object_link(@m)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mapped"
+    let _ = supplied(id, 0, false)
+    let _ = supplied(id, 99999, false)
+    assert object_begin_revoke(id, Errno.Io), "revoked"
+    match touch(id, 0, Access.Load)
+        Refused(e) =>
+            assert e == Errno.Io, "a fault gets the revoke's errno"
+        Map | Wait | OwnPager =>
+            assert false, "no fault maps it"
+    var from: u64 = 0
+    var frames: [256]u64 = [0; 256]
+    while true
+        match object_next_run(id, from)
+            Some(run) =>
+                object_round_begin(id, run, Round.Revoke)
+                object_round_end(id, run, @frames)
+                for f in frames
+                    let _ = pmm_free_page(f)
+                from = run.end()
+            None => break
+    object_end_revoke(id)
+    assert object_facts(id).is_some(), "still mapped, still there"
+    assert pmm_get_free_pages() == before - 1, "with no frame but its header"
+    object_unlink(@m)
+    assert object_facts(id).is_none(), "and gone with its mapping"
+    assert pmm_get_free_pages() == before, "header and all"
+    0
+
+[[test]]
+fn test_a_wait_ends_once_with_the_answer_that_came_first() -> i32
+    fresh()
+    let id: u64 = made(10)
+    assert waits(id, 4, Access.Load), "absent"
+    page_wait_answer(id, 5, 5)
+    match page_wait_state(SLOT)
+        Pending => pass
+        Ready | Refused =>
+            assert false, "another page's answer"
+    var asked: [1]PageAsk = [PageAsk { object: 0, page: 0, store: false }]
+    assert page_wait_take(PAGER, @asked) == 1, "told"
+    page_wait_requeue(PAGER)
+    assert page_wait_take(PAGER, @asked) == 1, "its next pager is told too"
+    assert page_wait_refuse(id, 0, 10, Errno.NoSpc) == 1, "refused"
+    page_wait_answer(id, 0, 10)
+    match page_wait_state(SLOT)
+        Refused(e) =>
+            assert e == Errno.NoSpc, "with the pager's errno"
+        Pending | Ready =>
+            assert false, "a later answer changes nothing"
+    0
+
+[[test]]
+fn test_a_load_takes_only_the_neighbours_it_wants_and_that_are_there()
+    fresh()
+    let id: u64 = made(8)
+    for page in 0..5
+        let _ = supplied(id, page as u64, false)
+    assert object_round_begin(id, one(1), Round.Evict).changed == 1, "page 1 leaves"
+    # Pages 1 to 6 around page 2, but 4.
+    let around = Around { run: PageRun { first: 1, count: 6 }, wanted: 0b11_0101 }
+    var frames: [6]u64 = [0; 6]
+    assert page_of_answer(object_fault_around(id, load_of(2), around, @frames)) != 0, "page 2 maps"
+    assert frames[2] != 0, "with the page after it"
+    assert frames[0] == 0, "not the one that leaves"
+    assert frames[1] == 0, "nor itself"
+    assert frames[3] == 0, "nor one it did not want"
+    assert frames[4] == 0 and frames[5] == 0, "nor an absent one"
+    let _ = object_begin_revoke(id, Errno.Io)
+    var after: [6]u64 = [0; 6]
+    assert page_of_answer(object_fault_around(id, load_of(2), around, @after)) == 0, "revoked"
+    assert after[2] == 0, "and none of its neighbours"
+
+[[test]]
+fn test_a_load_that_waits_maps_no_neighbour()
+    fresh()
+    let id: u64 = made(8)
+    let _ = supplied(id, 0, false)
+    let around = Around { run: PageRun { first: 0, count: 2 }, wanted: 0b01 }
+    var frames: [2]u64 = [0; 2]
+    assert page_of_answer(object_fault_around(id, load_of(1), around, @frames)) == 0, "absent"
+    assert frames[0] == 0, "no leaf is counted that nobody writes"
+
+fn load_of(page: u64) -> Touch
+    Touch { page: page, access: Access.Load, is_new: true, slot: SLOT, serves: 0 }
+
+# The frame an answer maps, 0 for none.
+fn page_of_answer(answer: PageFault) -> u64
+    match answer
+        Map(leaf) => leaf.frame
+        Wait | Refused | OwnPager => 0
+
+[[test]]
+fn test_a_revoked_object_takes_no_page()
+    fresh()
+    let id: u64 = made(8)
+    let _ = supplied(id, 0, false)
+    let _ = object_begin_revoke(id, Errno.Io)
+    match object_supply(id, 1, pmm_alloc_page(), false)
+        Ok(_) =>
+            assert false, "nobody would free it"
+        Err(e) =>
+            assert e == SupplyError.NoObject, "the object is ending"
+
+[[test]]
+fn test_a_page_that_cannot_leave_keeps_the_objects_table()
+    fresh()
+    let id: u64 = made(8)
+    let _ = supplied(id, 0, false)
+    let _ = mapped(id, 0, Access.Load)
+    let _ = object_begin_revoke(id, Errno.Io)
+    let _ = object_round_begin(id, one(0), Round.Revoke)
+    var frames: [1]u64 = [0]
+    assert object_round_end(id, one(0), @frames) == 1, "a leaf still maps it"
+    let before: u64 = pmm_get_free_pages()
+    object_end_revoke(id)
+    assert pmm_get_free_pages() == before, "nothing is freed"
+    assert object_facts(id).is_some(), "the object stays, and names the frame"
+
+[[test]]
+fn test_a_second_clean_tells_nobody_once_all_are_read_only()
+    fresh()
+    let id: u64 = made(8)
+    let _ = supplied(id, 0, true)
+    let _ = mapped(id, 0, Access.Store)
+    let first: RoundStart = object_round_begin(id, one(0), Round.Clean)
+    assert first.changed == 1 and first.tell, "a mapper may still store"
+    let _ = object_mark(id, one(0), Mark.Protected)
+    let second: RoundStart = object_round_begin(id, one(0), Round.Clean)
+    assert second.changed == 1 and not second.tell, "written again, with no one to ask"

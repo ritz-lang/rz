@@ -20,14 +20,21 @@ import klog { klog, klog_dec }
 import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled }
 import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pmm_set_reclaim }
-import mm.vmm { PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4, vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4 }
-import mm.uptr { uptr_validate_string, uptr_check_read }
+import mm.vmm {
+    PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4,
+    vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on,
+}
+import mm.filemap { filemap_abandon, filemap_forget }
+import mm.userlease { user_lease_cancel, user_lease_release }
+import syscall.runtime.filefault { file_fault_forget, filefault_init }
+import mm.object { object_reclaim_unmapped }
+import mm.pager { pager_gone }
+import mm.uptr { uptr_check_read }
 import fs.kfs { ExecImage, kfs_exec_image, kfs_flush_pending, kfs_save_later, kfs_shutdown }
 import fs.vfs { O_CREAT }
 import goliath.path { GOLIATH_PATH_MAX }
-import syscall.runtime.upath { UserPath, resolve_path, user_path_in }
+import syscall.runtime.upath { UserPath, resolve_path, user_cstr_raw, user_path_in }
 import fs.links { Follow }
-import ritzlib.strview { strview_from_ptr }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
     SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH,
@@ -109,6 +116,12 @@ var g_kernel_pml4: u64 = 0
 pub fn current_pid() -> u32
     return proc_current_pid() as u32
 
+# The PMM's last resort: programs nobody runs, then clean pages of memory
+# objects nobody maps. Any CPU, whatever the caller holds: no other CPU is
+# waited for.
+fn reclaim_frames() -> bool
+    program_reclaim() or object_reclaim_unmapped()
+
 # Make the running boot thread init (PID 1, no parent, cwd "/", the
 # kernel's page table) with its own fd table, without starting the
 # scheduler: pid 1 stays on the boot stack at CPL 0 and nothing preempts it
@@ -118,7 +131,8 @@ pub fn process_create_init()
     if proc_current() != 0 as *Proc
         return
     proc_table_reset()
-    pmm_set_reclaim(program_reclaim)
+    pmm_set_reclaim(reclaim_frames)
+    filefault_init()
     g_kernel_pml4 = vmm_get_current_pml4()
     if proc_enter_init(g_kernel_pml4) != 0
         klog("[init] No process table slot for init\n")
@@ -173,9 +187,15 @@ fn spawn_undo(slot: i32, parent_pid: u64)
         space_free(slot, c.pml4)
     proc_abort_child(slot)
 
-# Free slot `slot`'s page table, then its use of the shared program that
-# table mapped. A table some CPU still runs on is kept, and the use with it.
+# Free slot `slot`'s page table, with its file mappings first, then its use
+# of the shared program that table mapped. A table some CPU still runs on is
+# kept, and all of that with it.
 fn space_free(slot: i32, pml4: u64)
+    if vmm_pml4_loaded_on(pml4, -1) < 0
+        filemap_forget(slot)
+    else
+        filemap_abandon(slot)
+    file_fault_forget(slot)
     if not vmm_free_pml4(pml4)
         return
     match proc_take_program(slot)
@@ -208,7 +228,9 @@ fn captured(what: StrView, got: Result<UserStrings, CaptureError>) -> Result<Use
 # the current one.
 fn spawn_args_from_user(argv: **u8, argc: i32, envp: **u8, envc: i32) -> Result<SpawnArgs, Errno>
     let args: UserStrings = captured("argv", argv_capture(argv, argc, uptr_check_read))?
+    user_lease_release()
     let env: UserStrings = captured("env", env_capture(envp, envc, uptr_check_read))?
+    user_lease_release()
     Ok(SpawnArgs { argv: args, env: env })
 
 # Seed `caps` (a spawn's explicit handles) into child `child_pid`, in list
@@ -676,6 +698,9 @@ fn sys_exit_impl(code: i32) -> i64
     # A process exits on the BSP, which owns its slot and frees its space
     # and kernel stack (SMP_USER.md §2 "Exit and kills"). The Exit syscall
     # is forwarded already; a fault or a reap on an AP is carried here.
+    # First, the buffers of a call it was in are let go: nothing below waits
+    # for a page of them.
+    user_lease_cancel(proc_current_slot())
     sched_forward()
     let me: *Proc = proc_current()
     if me != 0 as *Proc
@@ -728,6 +753,8 @@ fn sys_exit_impl(code: i32) -> i64
         vm_process_end(me.pid)
         # Its capabilities die with it, so the slot can be reused.
         cap_table_free_pid(me.pid as u32)
+        # The faults it was asked to answer wait for whoever serves next.
+        pager_gone(me.pid)
         # Any /sys prefix it registered is free again, so a restarted
         # service can register the same prefix.
         sysfs_service_exited(me.pid as u32)
@@ -905,24 +932,22 @@ pub fn sys_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 
 # spawn(path)
 pub fn sys_spawn_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    # SECURITY: Validate path string
-    let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
-    if path_result < 0
-        return Errno.Fault as i64
-    return sys_spawn_impl(strview_from_ptr(rdi as *u8, path_result))
+    let path: UserPath = match user_cstr_raw(rdi)
+        Ok(p) => p
+        Err(e) => return e as i64
+    return sys_spawn_impl(path.view())
 
 # spawn_args(path, argv, argc)
 pub fn sys_spawn_args_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    # SECURITY: Validate path string
-    let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
-    if path_result < 0
-        return Errno.Fault as i64
+    let path: UserPath = match user_cstr_raw(rdi)
+        Ok(p) => p
+        Err(e) => return e as i64
     # SECURITY: capture argv exactly once, validating each page as it is
     # copied. The impl and the child use only the copy.
     let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, null, 0)
         Ok(copied) => copied
         Err(e) => return e as i64
-    sys_spawn_args_impl(strview_from_ptr(rdi as *u8, path_result), @args)
+    sys_spawn_args_impl(path.view(), @args)
 
 # spawn_bg(path, argv, argc): like spawn_args, but the caller doesn't wait:
 # the child's pid comes back at once, both run, and wait(pid)
@@ -944,14 +969,14 @@ pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # ENVIRON only. A child not `start`ed is held, PROC_NEW, for
 # process_start_on.
 fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps, placement: Placement, job: u64, start: bool, envp: **u8, envc: i32) -> i64
-    let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
-    if path_result < 0
-        return Errno.Fault as i64
+    let path: UserPath = match user_cstr_raw(rdi)
+        Ok(p) => p
+        Err(e) => return e as i64
     let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, envp, envc)
         Ok(copied) => copied
         Err(e) => return e as i64
     return spawn_process(
-        strview_from_ptr(rdi as *u8, path_result), @args, kind,
+        path.view(), @args, kind,
         spawn_home(false, placement), placement, start, stdio, caps, Some(job))
 
 # The capabilities a spawn_io record's `flags` give the child: Exact for

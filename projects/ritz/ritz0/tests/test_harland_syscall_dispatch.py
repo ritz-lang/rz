@@ -103,6 +103,9 @@ DISPATCHED = {
     "Reboot", "BootProgress", "TraceRead", "PanicTest", "JobCreate", "JobKill", "JobList", "ProcessAncestry", "HomeKeyLoad",
     "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",
     "VcpuRun", "VcpuRegs", "VcpuInject", "VmTimer", "VcpuStart", "VcpuWait", "VmIpi", "VmIdle",
+    "PagerServe", "PagerFaults", "PagerGrants", "ObjectMake", "ObjectNext", "ObjectSupply",
+    "ObjectReserve", "ObjectClean", "ObjectCleanDone", "ObjectEvict", "ObjectRevoke", "ObjectRefuse",
+    "ObjectDirty", "ObjectMap", "FaultRecover",
 }
 
 
@@ -178,14 +181,14 @@ def test_syscall_enum_discriminants_are_the_abi(compiler, tmp_path):
 
 
 # A native number is group << 8 | index, index from 1. These groups are the
-# ones the enum declares; 13 and 14 are empty on purpose.
-SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
+# ones the enum declares; 14 is empty on purpose.
+SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15}
 
 
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 146, len(abi)
+    assert len(abi) == 161, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8
@@ -422,6 +425,8 @@ SYS_LOCAL_ALLOWLIST = {
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
     "SmpUserLocal", "GetRandom", "NetPublishAsync", "VcpuRun", "VmTimer", "VcpuStart",
     "VcpuWait", "ClockGettime", "DeviceFreeze", "Poll",
+    "PagerFaults", "ObjectSupply", "ObjectReserve", "ObjectCleanDone", "ObjectRefuse",
+    "ObjectDirty", "FaultRecover",
 }
 
 

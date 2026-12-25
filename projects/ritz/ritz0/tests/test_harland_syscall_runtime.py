@@ -81,7 +81,7 @@ AREAS = {
         "sys_utimensat_handler", "sys_statfs_handler",
         "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
         # Unlinkat (0x11F), Symlinkat (0x120): ritzlib.confined's remove and link
-        "user_at_path", "sys_unlinkat_handler", "sys_symlinkat_handler",
+        "pool_readdir_to_user", "sys_unlinkat_handler", "sys_symlinkat_handler",
         "sys_fcntl_handler",  # Fcntl (0x121): an open file's status flags
     ],
     "ipc": [
@@ -179,6 +179,15 @@ AREAS = {
         "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
         "sys_process_ancestry_handler", "sys_home_key_load_handler",
     ],
+    # PagerServe to FaultRecover (0xD01 to 0xD0F): a pager's calls on its
+    # memory objects, ObjectMap, and a process's recovery point.
+    "object": [
+        "sys_pager_serve_handler", "sys_pager_faults_handler", "sys_pager_grants_handler",
+        "sys_object_make_handler", "sys_object_next_handler", "sys_object_supply_handler",
+        "sys_object_reserve_handler", "sys_object_clean_handler", "sys_object_clean_done_handler",
+        "sys_object_evict_handler", "sys_object_revoke_handler", "sys_object_refuse_handler",
+        "sys_object_dirty_handler", "sys_object_map_handler", "sys_fault_recover_handler",
+    ],
 }
 
 VARS = {
@@ -258,15 +267,20 @@ def _body(code, fn):
     return m.group(0)
 
 
-@pytest.mark.parametrize("area", sorted(AREAS))
-def test_area_module_defines_its_code(area):
+def _missing_from(area) -> list[str]:
+    """What {area}.ritz should define and doesn't; its path when there is none."""
     path = _area(area)
-    assert path.exists(), f"{path.relative_to(KERNEL_SRC)} does not exist"
+    if not path.exists():
+        return [f"{path.relative_to(KERNEL_SRC)} does not exist"]
     code = _code(path)
-    missing = sorted(set(AREAS[area]) - set(_fns(code)))
-    assert not missing, f"not defined in {area}.ritz: {missing}"
-    assert not set(VARS.get(area, [])) - _vars(code), sorted(set(VARS.get(area, [])) - _vars(code))
-    assert not set(CONSTS.get(area, [])) - _consts(code), sorted(set(CONSTS.get(area, [])) - _consts(code))
+    wanted = [(AREAS, _fns), (VARS, _vars), (CONSTS, _consts)]
+    return sorted(name for table, defined in wanted
+                  for name in set(table.get(area, [])) - set(defined(code)))
+
+
+def test_area_modules_define_their_code():
+    bad = {area: missing for area in sorted(AREAS) if (missing := _missing_from(area))}
+    assert not bad, f"not defined where the table says: {bad}"
 
 
 def test_process_logs_paths_through_klog():
@@ -383,8 +397,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # a write that never waits for room); 139 with ReadNow (0x123, a read
     # that never waits for input); 142 with BlockHeaderWrite,
     # BlockSetupFinish and SetupAnswers (0xB15-0xB17, first-boot setup);
-    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B).
-    assert len(regs) == 145, regs
+    # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B); 160 with
+    # the pager's and the memory objects' (0xD01 to 0xD0F).
+    assert len(regs) == 160, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
