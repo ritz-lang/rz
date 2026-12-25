@@ -299,8 +299,9 @@ enum Pump
 
 # One app's attachment: the two rings plus every bit of state the five
 # calls share. One outstanding reply-producing call at a time (net_abi:
-# "One attachment has one outstanding reply"); `outstanding_id` is 0 when
-# none is in flight. `pending_reply` is the event drain() found for it,
+# "One attachment has one outstanding reply"), and beside it one echo,
+# whose answer a peer may never send; `outstanding_id` is 0 when none is
+# in flight. `pending_reply` is the event drain() found for it,
 # held here until the call that is waiting on it consumes it, so a
 # net_recv_from that drains the ring in between does not lose it.
 pub struct NetExchange
@@ -308,6 +309,8 @@ pub struct NetExchange
     ev: AppConsumer
     next_id: u32
     outstanding_id: u32
+    echo_id: u32                     # net_ping's request in flight, or 0
+    echo_reply: Option<ReplyEvent>   # its answer, until net_ping takes it
     ping_deadline: u64
     peer_closed: bool
     published: u32                   # requests published since take_published
@@ -336,6 +339,8 @@ impl NetExchange
         self.ev = AppConsumer.new(ev_ring)
         self.next_id = 1
         self.outstanding_id = 0
+        self.echo_id = 0
+        self.echo_reply = None
         self.ping_deadline = 0
         self.peer_closed = false
         self.published = 0
@@ -702,13 +707,25 @@ impl NetExchange
                 return true
         false
 
+    # The answer to the echo in flight, kept for net_ping. False when `d` is
+    # not that.
+    fn route_echo(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32) -> bool
+        if self.echo_id == 0 or d.id != self.echo_id
+            return false
+        if self.echo_reply.is_none()
+            self.echo_reply = Some(ReplyEvent {
+                kind: d.kind, handle: d.handle, status: d.status,
+                addr: desc_addr(d), port: d.port, length: len, bytes: *bytes
+            })
+        true
+
     # One validated event: queue its payload or record its stream signal,
     # and cache it when it is the reply the one outstanding call waits for.
     fn route_event(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
         if d.kind == EV_DATAGRAM
             self.route_datagram(d, bytes, len)
             return
-        if self.route_accept(d)
+        if self.route_accept(d) or self.route_echo(d, bytes, len)
             return
         if self.outstanding_id != 0 and d.id == self.outstanding_id
             match self.pending_reply
@@ -851,7 +868,8 @@ impl NetExchange
         self.handles[hidx].count -= 1
         RecvResult.Datagram(Datagram { addr: m.addr, port: m.port, length: m.length })
 
-    # `net_ping(address, payload)`: the IPv4 form.
+    # `net_ping(address, payload)`: the IPv4 form. A Reply's `port` is the
+    # TTL it arrived with. An echo in flight holds up no other call.
     pub fn net_ping(self: @&NetExchange, addr: [4]u8, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
         self.ping_addr(app_addr_v4(addr), payload, now, dst)
 
@@ -871,7 +889,7 @@ impl NetExchange
     fn ping_addr(self: @&NetExchange, addr: AppAddr, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
         if self.peer_closed
             return PingResult.Err(ERRNO_IO)
-        if self.outstanding_id == 0
+        if self.echo_id == 0
             let id = self.alloc_id()
             match self.req.publish(APP_PING, id, 0, 0, 0, addr, payload)
                 AppPublish.Done =>
@@ -881,26 +899,26 @@ impl NetExchange
                 AppPublish.Close(_) =>
                     self.peer_closed = true
                     return PingResult.Err(ERRNO_IO)
-            self.outstanding_id = id
+            self.echo_id = id
             self.ping_deadline = now + PING_DEADLINE_MS
-        if self.drain()
-            let ev = match self.pending_reply
-                Some(e) => e
-                None => return PingResult.Pending
-            self.pending_reply = None
-            self.outstanding_id = 0
-            if ev.kind == EV_PING_REPLY
-                if ev.length > 0
-                    copy_n(@dst[0], @ev.bytes[0], ev.length as i64)
-                return PingResult.Reply(Datagram { addr: ev.addr, port: ev.port, length: ev.length })
-            else if ev.kind == EV_ERROR
-                return PingResult.Err(ev.status as i32)
-            else
+        self.drain()
+        let ev = match self.echo_reply
+            Some(e) => e
+            None =>
+                if now < self.ping_deadline
+                    return PingResult.Pending
+                self.echo_id = 0
                 return PingResult.Err(ERRNO_IO)
-        if now >= self.ping_deadline
-            self.outstanding_id = 0
-            return PingResult.Err(ERRNO_IO)
-        PingResult.Pending
+        self.echo_reply = None
+        self.echo_id = 0
+        if ev.kind == EV_PING_REPLY
+            if ev.length > 0
+                copy_n(@dst[0], @ev.bytes[0], ev.length as i64)
+            PingResult.Reply(Datagram { addr: ev.addr, port: ev.port, length: ev.length })
+        else if ev.kind == EV_ERROR
+            PingResult.Err(ev.status as i32)
+        else
+            PingResult.Err(ERRNO_IO)
 
     # `net_close(handle)`: publish APP_CLOSE once, then drain until
     # EV_CLOSED for it arrives. On EV_CLOSED the handle's queue and drop

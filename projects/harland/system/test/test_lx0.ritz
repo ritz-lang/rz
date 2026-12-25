@@ -18,7 +18,7 @@ import netstack.udp { udp_frame_write, udp_parse }
 import netstack.icmp { icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.tcp.segment { Segment, TCP_SYN, TCP_ACK, TCP_RST, parse, tcp_frame_write }
 import netstack.dhcp { DHCP_MAGIC }
-import netstack.nat { NAT_PORT_MIN, NAT_PORT_MAX, NatProto, PortInUse }
+import netstack.nat { NAT_ADDR_CAP, NAT_PORT_MIN, NAT_PORT_MAX, NatProto, PortInUse }
 import netstack.sntp { SNTP_CLIENT_PORT }
 import ritzlib.net_addr { Ipv6Addr }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
@@ -30,7 +30,7 @@ import net_abi.app {
     APP_REGION_SIZE, APP_REQ_ARENA_OFF, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
     APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_PORT, APP_PUBLISH,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
-    EV_ACCEPTED, EV_PORT,
+    EV_ACCEPTED, EV_PORT, PING_DEADLINE_MS,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, app_req_ring, app_ev_ring }
 
@@ -412,6 +412,17 @@ fn test_a_port_pings_another_port() -> i32
     assert desc_ip(g_evd) == ADDR_B, "B's address answered"
     0
 
+# lx0 delivers after the pass has served the exchanges, and netd may park
+# next: the reply is posted then, not by a later pass.
+[[test]]
+fn test_a_ping_of_the_gateway_is_answered_in_one_pass() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    send(PORT_A, APP_PING, 5, 0, 0, v4(GATEWAY), nothing())
+    at(svc, 2).service()
+    expect(PORT_A, EV_PING_REPLY, 5, 0)
+    0
+
 [[test]]
 fn test_the_host_reaches_a_port_from_netds_lx0_address() -> i32
     let svc = started()
@@ -487,6 +498,40 @@ fn test_a_ports_ping_leaves_from_the_lease_and_its_reply_returns() -> i32
     )
     at(svc, 3).service()
     expect(PORT_A, EV_PING_REPLY, 5, 0)
+    0
+
+# A port may ping without end and still open other flows: an echo's mapping
+# goes with the echo, answered or not, and never uses up NAT_ADDR_CAP.
+[[test]]
+fn test_a_ports_pings_leave_its_mappings_for_other_flows() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    let ha = bind(svc, PORT_A, 2, 5000)
+    let body: [u8] = "abcd"
+    let f: [u8] = @g_frame
+    var now: u64 = 2
+    for i in 0..NAT_ADDR_CAP + 1
+        let id: u32 = 10 + i as u32
+        send(PORT_A, APP_PING, id, 0, 0, v4(SERVER_IP), body)
+        at(svc, now).service()
+        let n: i64 = if i == 0 then wire_after_arp(svc, now) else drv_take()
+        assert n > 0, "the echo leaves"
+        if i % 2 == 0
+            let ident: u16 = endian_read_u16_be(got(), 38)
+            let seq: u16 = endian_read_u16_be(got(), 40)
+            inject(
+                icmp_echo_reply_frame_write(f, server_link(), GUEST_MAC, SERVER_IP, OUR_IP, ident, seq, body)
+            )
+            now += 1
+            at(svc, now).service()
+            expect(PORT_A, EV_PING_REPLY, id, 0)
+        else
+            now += PING_DEADLINE_MS
+            at(svc, now).service()
+            expect(PORT_A, EV_ERROR, id, STATUS_EIO)
+    send(PORT_A, APP_SEND_TO, 0, ha, 53, v4(SERVER_IP), body)
+    at(svc, now + 1).service()
+    assert drv_take() > 0, "a datagram still gets a mapping"
     0
 
 [[test]]

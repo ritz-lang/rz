@@ -14,6 +14,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import libnet.error { NetError }
+import netstack.icmpv6 { IPPROTO_ICMPV6 }
+import netstack.ipv4 { IPPROTO_ICMP }
 import libvm.hyring { OP_PERSONALITY }
 
 import lib.sockopt { SockOpts, SOL_SOCKET, SO_ERROR, SO_RCVBUF, SO_SNDBUF, SO_TYPE }
@@ -38,6 +40,7 @@ pub const AF_INET: u64 = 2
 pub const AF_INET6: u64 = 10
 pub const SOCK_STREAM: u64 = 1
 pub const SOCK_DGRAM: u64 = 2
+pub const SOCK_RAW: u64 = 3
 const SOCK_TYPE_MASK: u64 = 0xF
 
 # The socketpair lxk makes for these arguments, or None: AF_UNIX,
@@ -78,6 +81,7 @@ pub const LINUX_ACCEPT4: u64 = 288
 
 
 pub const EAGAIN: i64 = -11
+pub const EPERM: i64 = -1
 pub const EIO: i64 = -5
 pub const EBADF: i64 = -9
 pub const EINVAL: i64 = -22
@@ -126,15 +130,19 @@ pub const STAGE_BYTES: i64 = 8256              # STAGE_HEAD_BYTES + STAGE_DATA
 pub const STAGE_NONBLOCK: u64 = 1
 # StageHead.flags of a Bind: the socket has SO_REUSEADDR or SO_REUSEPORT.
 pub const STAGE_REUSE: u64 = 2
+# StageHead.flags of an ICMP socket's Send: `addr` is the guest's own.
+pub const STAGE_LOCAL: u64 = 4
 
 const DNS_PORT: u16 = 53
+# Where a ping socket that names no identifier gets one.
+const FIRST_PING_IDENT: u16 = 0x8000
 const LOOPBACK_NET: u8 = 127
 
 # Why a socket call fails before the host is asked.
 pub enum SockError
     BadAddr                 # not a sockaddr of the socket's family
     Family                  # a family the socket, or lxk, does not speak
-    Type                    # neither SOCK_STREAM nor SOCK_DGRAM
+    Type                    # a type, or a protocol, lxk has no sockets of
     Full                    # SOCK_CAP sockets are open or closing
     NoAddress               # an address the guest has not
     NoRoute                 # a network the guest does not reach
@@ -154,8 +162,17 @@ impl SockError
 pub enum SockKind: u8
     Stream = 1
     Dgram = 2
+    Ping = 3                # SOCK_DGRAM, IPPROTO_ICMP: reads the ICMP message
+    Raw = 4                 # SOCK_RAW, IPPROTO_ICMP: reads the IP header as well
 
 impl SockKind
+    # SO_TYPE's value.
+    pub fn sock_type(self: SockKind) -> u64
+        match self
+            Stream => SOCK_STREAM
+            Dgram | Ping => SOCK_DGRAM
+            Raw => SOCK_RAW
+
     # getsockopt's value on a socketpair end whose queue holds `queue`
     # bytes, or None for an option it has not (ENOPROTOOPT). Both buffers
     # are the queue: a writer waits once that much is unread.
@@ -163,7 +180,7 @@ impl SockKind
         if level != SOL_SOCKET
             return None
         if name == SO_TYPE
-            return Some(if self == SockKind.Dgram then SOCK_DGRAM as i64 else SOCK_STREAM as i64)
+            return Some(self.sock_type() as i64)
         if name == SO_SNDBUF or name == SO_RCVBUF
             return Some(queue)
         if name == SO_ERROR
@@ -173,8 +190,12 @@ impl SockKind
 # What a stage asks the host to do.
 pub enum NetVerb: u8
     Connect = 1             # a stream to `addr`; a datagram socket's one peer
-    Send = 2                # `data_len` payload bytes, to `addr` for a datagram socket
-    Recv = 3                # at most `arg` bytes into the payload; never waits; `addr` is the sender
+    # `data_len` payload bytes, to `addr` but on a stream; `arg` is a Ping's
+    # identifier.
+    Send = 2
+    # At most `arg` bytes into the payload; never waits. `addr` is the
+    # sender, an ICMP reply's TTL its port.
+    Recv = 3
     Wait = 4                # until one of the payload's `data_len` sockets has input, or `arg` ms pass
     Shutdown = 5            # no more sends on a stream
     Listen = 6              # listen on `addr`; the answer's `addr` has the port bound
@@ -268,18 +289,24 @@ pub fn inet4_parse(raw: [u8]) -> Result<Inet4, SockError>
     let ip: [4]u8 = [raw[SIN_ADDR], raw[SIN_ADDR + 1], raw[SIN_ADDR + 2], raw[SIN_ADDR + 3]]
     Ok(Inet4 { ip: ip, port: endian_read_u16_be(raw, SIN_PORT) })
 
-# The kind `socket(domain, type, ...)` opens. SOCK_NONBLOCK and
-# SOCK_CLOEXEC in `type` are the caller's to read.
-pub fn open_kind(domain: u64, kind: u64) -> Result<SockKind, SockError>
+# The kind `socket(domain, type, protocol)` opens. SOCK_NONBLOCK and
+# SOCK_CLOEXEC in `type` are the caller's to read, and so is whether the
+# task may open one. The guest has no IPv6 network, so no ICMP on AF_INET6.
+pub fn open_kind(domain: u64, kind: u64, protocol: u64) -> Result<SockKind, SockError>
     let base: u64 = kind & SOCK_TYPE_MASK
+    let icmp: bool = protocol == IPPROTO_ICMP as u64
     if domain == AF_UNIX and base == SOCK_STREAM
         return Ok(SockKind.Stream)
     if domain != AF_INET and domain != AF_INET6
         return Err(SockError.Family)
     if base == SOCK_STREAM
         return Ok(SockKind.Stream)
+    if domain == AF_INET6 and (icmp or protocol == IPPROTO_ICMPV6 as u64)
+        return Err(SockError.Type)
     if base == SOCK_DGRAM
-        return Ok(SockKind.Dgram)
+        return Ok(if icmp then SockKind.Ping else SockKind.Dgram)
+    if base == SOCK_RAW and icmp
+        return Ok(SockKind.Raw)
     Err(SockError.Type)
 
 # The negative Linux errno for a libnet failure.
@@ -638,9 +665,11 @@ impl SockTable
                 return Some(Inet4 { ip: [127, 0, 0, 1], port: port })
         None
 
-    # True when some socket is bound to `port`, of any address.
+    # True when a stream or datagram socket is bound to `port`, of any address.
     fn port_named(self: @SockTable, port: u16) -> bool
         for id in 0..SOCK_CAP
+            if self.is_icmp(id)
+                continue
             match self.local_of(id)
                 Some(a) =>
                     if a.port == port
@@ -681,13 +710,47 @@ impl SockTable
             Some(s) => s.kind == SockKind.Dgram
             None => false
 
+    # True when `id` is an open ping or raw socket.
+    pub fn is_icmp(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) =>
+                match s.kind
+                    Ping | Raw => true
+                    Stream | Dgram => false
+            None => false
+
+    # True when an open ping socket has identifier `ident`: the port of its
+    # local address, as getsockname shows it.
+    pub fn ping_at(self: @SockTable, ident: u16) -> bool
+        for id in 0..SOCK_CAP
+            match self.open_at(id)
+                Some(s) =>
+                    match s.local
+                        Some(at) =>
+                            if s.kind == SockKind.Ping and at.port == ident
+                                return true
+                        None => pass
+                None => pass
+        false
+
+    # An identifier no open ping socket has.
+    pub fn free_ping_ident(self: @SockTable) -> u16
+        var ident: u16 = FIRST_PING_IDENT
+        # At most SOCK_CAP are taken, so this ends long before the last.
+        while self.ping_at(ident)
+            ident += 1
+        ident
+
     fn bound_to(self: @SockTable, id: i64, addr: Inet4) -> bool
         match self.local_of(id)
             Some(at) => at.eq(addr)
             None => false
 
+    # True when a stream or datagram socket is bound to `addr`.
     pub fn bound(self: @SockTable, addr: Inet4) -> bool
         for id in 0..SOCK_CAP
+            if self.is_icmp(id)
+                continue
             match self.local_of(id)
                 Some(a) =>
                     if a.eq(addr)

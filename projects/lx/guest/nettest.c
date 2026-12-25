@@ -2,14 +2,17 @@
  * them, one check per line: /proc/net/dev, then SIOCGIFCONF and the
  * per-interface ifreq ioctls busybox ifconfig makes, on an AF_INET socket;
  * then AF_INET6 servers: the pair nginx's stock config listens with, and a
- * dual-stack one that serves an IPv4 client.
+ * dual-stack one that serves an IPv4 client; then the two ICMP sockets
+ * `ping` opens, each with an echo to the gateway, and an echo sent as
+ * `ping` does, by a SIGALRM handler over a blocked read.
  *
  * No libc: every call is a raw syscall, so the numbers and structs are
  * exactly what musl's ioctl() and open() send. Each check prints
  * "nettest: <name> ok" or "nettest: <name> FAIL <detail>"; the last line
  * is "nettest: done <passed>/<checks>" and the exit status is 0 only when
- * all pass. The guest is expected to have `lo` and an `eth0` with an
- * address off the loopback net.
+ * all pass. The guest is expected to run it as root, and to have `lo` and
+ * an `eth0` with an address off the loopback net, whose gateway is host 0.1
+ * of its /16.
  *
  * gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 \
  *     -fno-stack-protector -ffreestanding -Wall -Wextra -s -o nettest nettest.c
@@ -26,30 +29,59 @@ typedef unsigned char u8;
 #define SYS_open 2
 #define SYS_close 3
 #define SYS_poll 7
+#define SYS_rt_sigaction 13
 #define SYS_ioctl 16
+#define SYS_setitimer 38
 #define SYS_socket 41
 #define SYS_connect 42
-#define SYS_accept4 288
+#define SYS_sendto 44
+#define SYS_recvfrom 45
 #define SYS_bind 49
 #define SYS_listen 50
 #define SYS_getsockname 51
 #define SYS_setsockopt 54
 #define SYS_exit 60
+#define SYS_setresuid 117
+#define SYS_clock_gettime 228
+#define SYS_accept4 288
 
 #define AF_INET 2
 #define AF_INET6 10
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
+#define SOCK_RAW 3
 #define SOCK_NONBLOCK 0x800
 #define SOL_SOCKET 1
 #define SO_REUSEADDR 2
+#define IPPROTO_ICMP 1
 #define IPPROTO_IPV6 41
 #define IPV6_V6ONLY 26
 #define POLLIN 1
+#define EPERM 1
 #define EAGAIN 11
 #define ENODEV 19
 #define EADDRNOTAVAIL 99
 #define ENETUNREACH 101
+
+#define ICMP_ECHOREPLY 0
+#define ICMP_REDIRECT 5
+#define ICMP_ECHO 8
+#define ICMP_HEAD_BYTES 8
+#define IP_HEAD_BYTES 20
+#define ECHO_DATA "lx-echo"
+#define ECHO_BYTES (ICMP_HEAD_BYTES + 7)
+#define ECHO_IDENT 0x4321
+#define REPLY_MS 5000
+#define NOBODY 65534
+
+#define CLOCK_MONOTONIC 1
+#define SIGALRM 14
+#define SA_RESTORER 0x04000000
+#define SA_RESTART 0x10000000
+/* A blocked read's wait lasts up to a second, so a send held up by it ends
+ * well over SLOW_MS after an alarm this early. */
+#define ALARM_US 100000
+#define SLOW_MS 400
 
 #define SIOCGIFCONF 0x8912
 #define SIOCGIFFLAGS 0x8913
@@ -72,11 +104,13 @@ static i64 sys3(i64 n, i64 a, i64 b, i64 c) {
     return ret;
 }
 
-static i64 sys5(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e) {
+static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     i64 ret;
     register i64 r10 __asm__("r10") = d;
     register i64 r8 __asm__("r8") = e;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    register i64 r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
     return ret;
 }
 
@@ -308,7 +342,7 @@ static i64 serve_loopback(const char *name, i64 lfd, u16 port, int size, struct 
         r = r == 1 ? 0 : -1000 - r;
     }
     int n = sizeof *peer;
-    i64 a = r == 0 ? sys5(SYS_accept4, lfd, (i64)peer, (i64)&n, 0, 0) : r;
+    i64 a = r == 0 ? sys6(SYS_accept4, lfd, (i64)peer, (i64)&n, 0, 0, 0) : r;
     char got[4] = {0};
     if (a >= 0) {
         sys3(SYS_write, c, (i64)"six", 3);
@@ -327,7 +361,7 @@ static void inet6_servers(void) {
     struct in4 any4 = at4(8600, 0, 0);
     struct in6 six = any6(8600, 0);
     i64 l4 = sys3(SYS_socket, AF_INET, SOCK_STREAM, 0);
-    sys5(SYS_setsockopt, l4, SOL_SOCKET, SO_REUSEADDR, (i64)&on, 4);
+    sys6(SYS_setsockopt, l4, SOL_SOCKET, SO_REUSEADDR, (i64)&on, 4, 0);
     i64 r = sys3(SYS_bind, l4, (i64)&any4, sizeof any4);
     r = r == 0 ? sys3(SYS_listen, l4, 511, 0) : r;
     result("listen 0.0.0.0", r == 0, "ret", r);
@@ -336,20 +370,20 @@ static void inet6_servers(void) {
     if (l6 < 0) {
         return;
     }
-    sys5(SYS_setsockopt, l6, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&on, 4);
+    sys6(SYS_setsockopt, l6, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&on, 4, 0);
     r = sys3(SYS_bind, l6, (i64)&six, sizeof six);
     r = r == 0 ? sys3(SYS_listen, l6, 511, 0) : r;
     result("listen [::] beside it", r == 0, "ret", r);
     struct in6 peer;
     serve_loopback("0.0.0.0 serves 127.0.0.1", l4, 8600, sizeof(struct in4), &peer);
-    r = sys5(SYS_accept4, l6, 0, 0, 0, 0);
+    r = sys6(SYS_accept4, l6, 0, 0, 0, 0, 0);
     result("[::] V6ONLY hears no IPv4", r == -EAGAIN, "ret", r);
     sys3(SYS_close, l4, 0, 0);
     sys3(SYS_close, l6, 0, 0);
 
     six = any6(8601, 0);
     i64 dual = sys3(SYS_socket, AF_INET6, SOCK_STREAM, 0);
-    sys5(SYS_setsockopt, dual, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&off, 4);
+    sys6(SYS_setsockopt, dual, IPPROTO_IPV6, IPV6_V6ONLY, (i64)&off, 4, 0);
     r = sys3(SYS_bind, dual, (i64)&six, sizeof six);
     r = r == 0 ? sys3(SYS_listen, dual, 511, 0) : r;
     result("listen dual-stack [::]", r == 0, "ret", r);
@@ -374,7 +408,145 @@ static void inet6_servers(void) {
     sys3(SYS_close, d, 0, 0);
 }
 
-/* The kernel enters with the stack 8 bytes off what the ABI promises a function. */
+/* The gateway of eth0's /16 into sockaddr_in `to`. */
+static int gateway_into(u8 *to) {
+    u8 ifr[IFREQ_BYTES];
+    i64 sock = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    name_into(ifr, "eth0");
+    i64 r = sys3(SYS_ioctl, sock, SIOCGIFADDR, (i64)ifr);
+    sys3(SYS_close, sock, 0, 0);
+    for (int i = 0; i < 16; i++) {
+        to[i] = 0;
+    }
+    to[0] = AF_INET;
+    to[4] = ifr[IFNAMSIZ + 4];
+    to[5] = ifr[IFNAMSIZ + 5];
+    to[7] = 1;
+    return r == 0;
+}
+
+static i64 readable(i64 sock, i64 ms) {
+    struct pollfd p = {(int)sock, POLLIN, 0};
+    return sys3(SYS_poll, (i64)&p, 1, ms);
+}
+
+/* Send one ICMP message of `type` with sequence number `seq`. */
+static i64 send_icmp(i64 sock, u8 type, u8 seq, const u8 *to) {
+    u8 m[ECHO_BYTES] = {type, 0, 0, 0, ECHO_IDENT >> 8, ECHO_IDENT & 0xFF, 0, seq};
+    u32 sum = 0;
+    for (int i = ICMP_HEAD_BYTES; i < ECHO_BYTES; i++) {
+        m[i] = (u8)ECHO_DATA[i - ICMP_HEAD_BYTES];
+    }
+    for (int i = 0; i < ECHO_BYTES; i++) {
+        sum += (i & 1) ? m[i] : (u32)m[i] << 8;
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = ~((sum & 0xFFFF) + (sum >> 16));
+    m[2] = (u8)(sum >> 8);
+    m[3] = (u8)sum;
+    return sys6(SYS_sendto, sock, (i64)m, sizeof m, 0, (i64)to, 16);
+}
+
+/* Read a packet of `at` header bytes and then the echo reply `seq`. */
+static void reply(const char *name, i64 sock, int at, u8 seq, const u8 *to) {
+    static u8 buf[256];
+    u8 from[16];
+    int from_len = sizeof from;
+    i64 ready = readable(sock, REPLY_MS);
+    if (ready != 1) {
+        result(name, 0, "poll", ready);
+        return;
+    }
+    i64 n = sys6(SYS_recvfrom, sock, (i64)buf, sizeof buf, 0, (i64)from, (i64)&from_len);
+    const u8 *m = buf + at;
+    int ok = n == at + ECHO_BYTES && m[0] == ICMP_ECHOREPLY && m[7] == seq
+        && has((const char *)m + ICMP_HEAD_BYTES, ECHO_BYTES - ICMP_HEAD_BYTES, ECHO_DATA)
+        && le32(from + 4) == le32(to + 4);
+    if (at == IP_HEAD_BYTES) {
+        ok = ok && buf[0] == 0x45 && buf[9] == IPPROTO_ICMP && le32(buf + 12) == le32(to + 4)
+            && m[4] == ECHO_IDENT >> 8 && m[5] == (ECHO_IDENT & 0xFF);
+    }
+    result(name, ok, "read", n);
+}
+
+static i64 now_ms(void) {
+    i64 t[2] = {0, 0};
+    sys3(SYS_clock_gettime, CLOCK_MONOTONIC, (i64)t, 0);
+    return t[0] * 1000 + t[1] / 1000000;
+}
+
+static i64 alarm_sock;
+static u8 alarm_to[16];
+static i64 alarm_sent;
+static i64 alarm_took;
+
+static void on_alarm(int sig) {
+    (void)sig;
+    i64 start = now_ms();
+    alarm_sent = send_icmp(alarm_sock, ICMP_ECHO, 10, alarm_to);
+    alarm_took = now_ms() - start;
+}
+
+__attribute__((naked)) static void restorer(void) {
+    /* rt_sigreturn */
+    __asm__("mov $15, %eax\n\tsyscall");
+}
+
+/* A handler that sends on the socket a read of the same task waits on. */
+static void send_from_handler(i64 sock, const u8 *to) {
+    struct {
+        void (*handler)(int);
+        u64 flags;
+        void (*restorer)(void);
+        u64 mask;
+    } act = {on_alarm, SA_RESTART | SA_RESTORER, restorer, 0};
+    i64 timer[4] = {0, 0, 0, ALARM_US};
+    static u8 buf[256];
+    alarm_sock = sock;
+    for (int i = 0; i < 16; i++) {
+        alarm_to[i] = to[i];
+    }
+    sys6(SYS_rt_sigaction, SIGALRM, (i64)&act, 0, 8, 0, 0);
+    sys3(SYS_setitimer, 0, (i64)timer, 0);
+    i64 n = sys6(SYS_recvfrom, sock, (i64)buf, sizeof buf, 0, 0, 0);
+    result("read restarts after a handler", n == ECHO_BYTES && buf[7] == 10, "read", n);
+    result("a handler's send does not wait", alarm_sent == ECHO_BYTES && alarm_took < SLOW_MS, "ms", alarm_took);
+}
+
+static void echoes(void) {
+    u8 to[16];
+    int found = gateway_into(to);
+    result("gateway", found, "first octet", to[4]);
+
+    i64 ping = sys3(SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    result("ping socket", ping >= 0, "errno", ping);
+    i64 r = readable(ping, 0);
+    result("ping socket is idle", ping >= 0 && r == 0, "poll", r);
+    r = send_icmp(ping, ICMP_ECHO, 7, to);
+    result("ping send", r == ECHO_BYTES, "ret", r);
+    reply("ping reply", ping, 0, 7, to);
+    if (ping >= 0) {
+        send_from_handler(ping, to);
+    }
+
+    i64 raw = sys3(SYS_socket, AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    result("raw socket", raw >= 0, "errno", raw);
+    r = send_icmp(raw, ICMP_REDIRECT, 8, to);
+    result("raw redirect is EPERM", r == -EPERM, "ret", r);
+    r = send_icmp(raw, ICMP_ECHO, 9, to);
+    result("raw send", r == ECHO_BYTES, "ret", r);
+    reply("raw reply", raw, IP_HEAD_BYTES, 9, to);
+
+    r = sys3(SYS_setresuid, NOBODY, NOBODY, NOBODY);
+    result("setresuid", r == 0, "ret", r);
+    r = sys3(SYS_socket, AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    result("unprivileged raw socket is EPERM", r == -EPERM, "ret", r);
+    r = sys3(SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    result("unprivileged ping socket", r >= 0, "errno", r);
+}
+
+/* The kernel enters with no return address pushed, so the stack is off by
+ * 8 from what the ABI promises a function. */
 __attribute__((force_align_arg_pointer)) void _start(void) {
     proc_net_dev();
     i64 sock = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
@@ -384,6 +556,8 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
         sys3(SYS_close, sock, 0, 0);
     }
     inet6_servers();
+    /* Last: it gives up root. */
+    echoes();
     /* One write, so the verdict reaches a shared log whole. */
     static char line[64] = "nettest: done ";
     int at = (int)len(line);

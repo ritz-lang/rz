@@ -2293,7 +2293,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.apps[a].ping_len = n as u32
                 let peer = app_addr_v6(src.to_bytes(), 0)
                 self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, 0, 0, peer)
-                self.apps[a].ping = PingState.Replied
+                self.ping_replied(a)
                 return
         self.counters.rx_drops += 1
 
@@ -3810,7 +3810,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             Some(a) => a
             None => return
         if msg.kind == IcmpType.EchoReply
-            self.on_echo_reply(ip.src, msg, now)
+            self.on_echo_reply(ip.src, ip.ttl, msg, now)
             return
         if not icmp_should_reply(msg.kind, ip.dst, eth_dst)
             return
@@ -3830,7 +3830,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # An echo reply from `src`: the EV_PING_REPLY of the attachment whose
     # echo it answers, before that echo's deadline; else dropped (no echo
     # of ours, or a late or duplicate reply).
-    fn on_echo_reply(self: @&NetSvc<N, C, W>, src: u32, msg: IcmpRx, now: u64)
+    fn on_echo_reply(self: @&NetSvc<N, C, W>, src: u32, ttl: u8, msg: IcmpRx, now: u64)
         for a in 0..APP_ATTACH_CAP
             if self.ping_answers(a, src, msg, now)
                 var n = msg.body.len
@@ -3839,10 +3839,26 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 for i in 0..n
                     self.ping_bufs[a][i] = msg.body[i]
                 self.apps[a].ping_len = n as u32
-                self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, 0, 0, app_addr_v4(ip_bytes(src)))
-                self.apps[a].ping = PingState.Replied
+                self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, ttl as u16, 0, app_addr_v4(ip_bytes(src)))
+                self.ping_unmap(a)
+                self.ping_replied(a)
                 return
         self.counters.rx_drops += 1
+
+    # Attachment `a` is owed its EV_PING_REPLY: posted now, because a frame
+    # taken after apps_pass (lx0_drain, rearm) may be the last before netd
+    # parks.
+    fn ping_replied(self: @&NetSvc<N, C, W>, a: i64)
+        self.apps[a].ping = PingState.Replied
+        self.post_owed(a)
+
+    # Attachment `a`'s echo is over: a port's masquerade mapping goes with
+    # it. Each echo has an identifier of its own, so mappings left to idle
+    # out would fill the port's NAT_ADDR_CAP and stop its other flows.
+    fn ping_unmap(self: @&NetSvc<N, C, W>, a: i64)
+        match self.lx0.port_of(a)
+            Some(p) => self.nat.release(NatProto.Icmp, Endpoint { addr: p.addr, port: self.apps[a].ping_ident })
+            None => pass
 
     # Whether `msg` from `src` at `now` answers attachment `a`'s echo:
     # that peer (the IPv4 family), that identifier and sequence, before
@@ -4794,6 +4810,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     fn ping_fail(self: @&NetSvc<N, C, W>, a: i64)
         self.owe(a, EV_ERROR, self.apps[a].ping_id, 0, 0, APP_EIO)
         self.apps[a].ping = PingState.Idle
+        self.ping_unmap(a)
 
     # Every echo whose deadline has passed: EV_ERROR Io.
     fn ping_tick(self: @&NetSvc<N, C, W>, now: u64)

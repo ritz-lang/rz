@@ -171,6 +171,7 @@ import lib.epoll {
 import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
 import lib.netsvc { NetService, PostedWait, WAIT_SLICE_MS, look_wait, net_close, net_serve, wants_room }
 import lib.dgram { Inbox, Taken }
+import lib.icmp { raw_packet }
 import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.sockfile {
@@ -184,8 +185,8 @@ import lib.netcall {
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMSG, LINUX_SENDMSG, LINUX_SENDTO, LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
     LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CLOEXEC, SOCK_DGRAM,
-    SOCK_NONBLOCK, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
-    STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
+    STAGE_LOCAL, STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
     OP_NET_PARK, NET_PARK_ROOM, EIO,
 }
 import lib.sockopt { OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_TYPE }
@@ -4125,6 +4126,7 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     # its context is saved: it runs again after the handler, or ends with
     # EINTR. A socket call the host still holds runs again to take the
     # host's answer.
+    let _dropped: bool = forget_wait(slot)
     let call: u64 = g_tasks[slot].regs.rax
     let interrupted: bool = not stage_posted(slot) and not restarts(call, action.flags)
     if g_tasks[slot].retry and interrupted and still_blocks(slot)
@@ -4484,6 +4486,7 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
             match k
                 SockKind.Stream => false
                 SockKind.Dgram => true
+                SockKind.Ping | SockKind.Raw => unreachable("pair_kind makes neither")
         None => return EOPNOTSUPP
     let a: i64 = alloc_pipe()
     if a < 0
@@ -8268,7 +8271,7 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
         let wait_ms: i64 = if others > 0 then 0 else timeout_ms
         if not sock_poll_wait(@wants, nwant, wait_ms)
             return None
-    else if not forget_wait()
+    else if not forget_wait(g_cur)
         pass                    # the host ends it; the next staged call waits for that
     var ready: i64 = 0
     for k in 0..nfds
@@ -8720,15 +8723,15 @@ fn still_posted() -> bool
     g_yield = true
     true
 
-# Drop this task's unanswered Wait, so its call can go on without it. False
-# while the host holds the call, which over the ring ends a Wait within
-# WAIT_SLICE_MS.
-fn forget_wait() -> bool
-    if not task_ok(g_cur) or not stage_posted(g_cur)
+# Drop `task`'s unanswered Wait, so its call, or a signal handler's, can go
+# on without it. False while the host holds the call, which over the ring
+# ends a Wait within WAIT_SLICE_MS.
+fn forget_wait(task: i64) -> bool
+    if not task_ok(task) or not stage_posted(task)
         return true
     match g_net_path
         NetPath.Mapped =>
-            g_tasks[g_cur].stage = StageState.Idle
+            g_tasks[task].stage = StageState.Idle
             true
         NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => false
 
@@ -9207,9 +9210,9 @@ var g_accounts: Accounts
 # by socket id; None for any other. Its replies wait in g_loopback's inbox.
 var g_netlink: [SOCK_CAP]Option<u32>
 
-const SOCK_RAW: u64 = 3
 const SOCK_TYPE_BITS: u64 = 0xF
 const ESOCKTNOSUPPORT: i64 = -94
+const LOOPBACK_IP: [4]u8 = [127, 0, 0, 1]
 const NL_KERNEL_PORT: u32 = 0
 # Linux's first netlink socket in a process takes the process's id, and
 # another takes a port counting down from here (-4096).
@@ -9611,9 +9614,17 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
     post_closes()
     if domain == AF_NETLINK
         return netlink_socket(kind, protocol)
-    let sk: SockKind = match open_kind(domain, kind)
+    let sk: SockKind = match open_kind(domain, kind, protocol)
         Ok(k) => k
         Err(e) => return e.errno()
+    match sk
+        SockKind.Ping =>
+            if not g_tasks[g_cur].creds.may_ping()
+                return EACCES
+        SockKind.Raw =>
+            if not g_tasks[g_cur].creds.privileged()
+                return EPERM
+        SockKind.Stream | SockKind.Dgram => pass
     let id: i64 = match open_sock(sk, (kind & SOCK_NONBLOCK) != 0)
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
@@ -9676,6 +9687,9 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
             var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
             head.addr = addr
             stage_call(head)
+        SockKind.Ping | SockKind.Raw =>
+            g_socks.set_peer(id, addr)
+            0
         SockKind.Stream =>
             if addr.ip[0] == 127
                 return loop_dial(id, addr)
@@ -9791,7 +9805,7 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
         Ok(n) => n
         Err(e) => return e
     match kind
-        SockKind.Dgram =>
+        SockKind.Dgram | SockKind.Ping | SockKind.Raw =>
             if want > (STAGE_DATA as u64)
                 return EMSGSIZE
         SockKind.Stream =>
@@ -9846,7 +9860,7 @@ fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
                 None =>
                     match kind
                         SockKind.Stream => return SendStep.Done(ENOTCONN)
-                        SockKind.Dgram => return SendStep.Done(EDESTADDRREQ)
+                        SockKind.Dgram | SockKind.Ping | SockKind.Raw => return SendStep.Done(EDESTADDRREQ)
     SendStep.Post(SendTo { kind: kind, to: to })
 
 # Post the `n` bytes already in this task's stage data.
@@ -9854,7 +9868,42 @@ fn send_staged(id: i64, target: SendTo, n: i64) -> i64
     var head: StageHead = StageHead.ask(NetVerb.Send, id, target.kind)
     head.addr = target.to
     head.data_len = n
+    match target.kind
+        SockKind.Ping | SockKind.Raw =>
+            if target.to.ip[0] == 0
+                head.addr = Inet4 { ip: LOOPBACK_IP, port: 0 }
+            if is_own_address(head.addr.ip)
+                head.flags = STAGE_LOCAL
+            if target.kind == SockKind.Ping
+                head.arg = ping_ident(id) as u64
+        SockKind.Stream | SockKind.Dgram => pass
     stage_call(head)
+
+# True for an address the guest answers itself: loopback, or `eth0`'s.
+fn is_own_address(ip: [4]u8) -> bool
+    if ip[0] == LOOPBACK_IP[0]
+        return true
+    match g_nic
+        Some(nic) => Inet4 { ip: nic.ip, port: 0 }.eq(Inet4 { ip: ip, port: 0 })
+        None => false
+
+# Ping socket `id`'s identifier, given to it now when it has none: Linux
+# binds an unbound one on its first send.
+fn ping_ident(id: i64) -> u16
+    let local: Inet4 = g_socks.local_of(id).unwrap_or(Inet4.any())
+    if local.port != 0
+        return local.port
+    let ident: u16 = g_socks.free_ping_ident()
+    g_socks.set_local(id, Inet4 { ip: local.ip, port: ident })
+    ident
+
+# Turn a raw socket's answered Recv, `head` with its ICMP message in the
+# stage, into the packet it reads: its length, or EIO.
+fn raw_received(head: @StageHead) -> i64
+    let ours: [4]u8 = match g_nic
+        Some(nic) => if head.addr.ip[0] == LOOPBACK_IP[0] then LOOPBACK_IP else nic.ip
+        None => LOOPBACK_IP
+    raw_packet(stage_data(g_cur), head.result, head.addr, ours).unwrap_or(EIO)
 
 # sendfile(2) to a connected stream socket over netd: up to `want` bytes
 # of host file `host`, from its position, read straight into the stage.
@@ -9868,7 +9917,7 @@ fn sendfile_to_socket(id: i64, host: i64, want: u64) -> i64
         SendStep.Post(t) => t
     match target.kind
         SockKind.Stream => pass
-        SockKind.Dgram => return EINVAL
+        SockKind.Dgram | SockKind.Ping | SockKind.Raw => return EINVAL
     let stage: [u8] = stage_data(g_cur)
     let room: i64 = if want > (stage.len as u64) then stage.len else want as i64
     let got: i64 = hypercall(NATIVE_READ, host, @stage[0] as i64, room, 0)
@@ -9913,7 +9962,9 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
     let want: u64 = match user_len(dst)
         Ok(n) => n
         Err(e) => return e
-    let max: u64 = if want > (STAGE_DATA as u64) then STAGE_DATA as u64 else want
+    # A raw socket's message gets its IP header here, so it is read whole.
+    let whole: bool = kind == SockKind.Raw or want > (STAGE_DATA as u64)
+    let max: u64 = if whole then STAGE_DATA as u64 else want
     let blocking: bool = not g_socks.nonblock_of(id) and (msg_flags & MSG_DONTWAIT) == 0
     match answer_for(id)
         Some(head) =>
@@ -9922,18 +9973,29 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
                     taken()
                     if head.result == EAGAIN and blocking
                         return stage_wait(id, kind, false, recv_limit(id))
-                    if head.result > 0
-                        let copied: i64 = scatter(dst, stage_data(g_cur), head.result)
+                    if head.result < 0
+                        return head.result
+                    var got: i64 = head.result
+                    var sender: Inet4 = head.addr
+                    match kind
+                        SockKind.Raw =>
+                            got = raw_received(@head)
+                            if got < 0
+                                return got
+                            if (got as u64) > want
+                                got = want as i64
+                            sender.port = 0
+                        SockKind.Ping => sender.port = 0
+                        SockKind.Stream | SockKind.Dgram => pass
+                    if got > 0
+                        let copied: i64 = scatter(dst, stage_data(g_cur), got)
                         if copied < 0
                             return copied
-                    match kind
-                        SockKind.Dgram =>
-                            if head.result >= 0
-                                let named: i64 = write_sockaddr(id, from_va, from_len_va, head.addr)
-                                if named < 0
-                                    return named
-                        SockKind.Stream => pass
-                    return head.result
+                    if kind != SockKind.Stream
+                        let named: i64 = write_sockaddr(id, from_va, from_len_va, sender)
+                        if named < 0
+                            return named
+                    return got
                 NetVerb.Wait =>
                     taken()
                     if head.result == 0
@@ -10042,7 +10104,7 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
         Ok(k) => k
         Err(e) => return e
     match kind
-        SockKind.Dgram => 0
+        SockKind.Dgram | SockKind.Ping | SockKind.Raw => 0
         SockKind.Stream =>
             if how == SHUT_RD
                 return 0
@@ -10092,6 +10154,15 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                 if g_socks.bound(addr)
                     return EADDRINUSE
             g_socks.set_local(id, addr)
+            0
+        SockKind.Raw =>
+            g_socks.set_local(id, addr)
+            0
+        SockKind.Ping =>
+            if g_socks.ping_at(addr.port)
+                return EADDRINUSE
+            g_socks.set_local(id, addr)
+            let _ident: u16 = ping_ident(id)
             0
         SockKind.Dgram =>
             if addr.ip[0] == 127
@@ -10154,7 +10225,7 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
         Ok(k) => k
         Err(e) => return e
     match kind
-        SockKind.Dgram => EOPNOTSUPP
+        SockKind.Dgram | SockKind.Ping | SockKind.Raw => EOPNOTSUPP
         SockKind.Stream =>
             g_loopback[id].queue_cap = queue_cap(backlog)
             if g_socks.is_listening(id)
@@ -10256,7 +10327,7 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
             return head.result
         None => pass
     let waited: Option<StageHead> = take_answer(id, NetVerb.Wait)
-    if backlog_slot(id).is_some() and forget_wait()
+    if backlog_slot(id).is_some() and forget_wait(g_cur)
         return loop_accept(id, addr_va, len_va, flags)
     match waited
         Some(head) =>
@@ -10326,9 +10397,8 @@ fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
         None => pass
     let id: i64 = sock_id(fd)?
     if level == SOL_SOCKET and name == SO_TYPE
-        return match sock_kind(id)?
-            SockKind.Stream => Ok(OptValue.Int(SOCK_STREAM as i64))
-            SockKind.Dgram => Ok(OptValue.Int(SOCK_DGRAM as i64))
+        let kind: SockKind = sock_kind(id)?
+        return Ok(OptValue.Int(kind.sock_type() as i64))
     match g_socks.options_of(id)
         Some(opts) => Ok(opts.get(level, name))
         None => Err(EBADF)
@@ -10511,7 +10581,7 @@ fn sock_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, timeout_ms: i64) -> bool
         None => pass
     # With no time to wait, something else in the set is ready: a longer
     # Wait of this call's earlier run must not hold it back.
-    if (timeout_ms != 0 or not forget_wait()) and still_posted()
+    if (timeout_ms != 0 or not forget_wait(g_cur)) and still_posted()
         return false
     let limit: u64 = if timeout_ms < 0 then WAIT_NO_LIMIT else timeout_ms as u64
     post_poll_wait(wants, n, limit)
@@ -10698,8 +10768,8 @@ fn render(node: Node, slot: i64) -> i64
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
-                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => unreachable("a directory does not render")
+                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => unreachable("fixed text renders above")
+                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -10745,8 +10815,8 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => read_rendered(fd, node, va, count)
-        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => unreachable("a directory is EISDIR above")
+        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
+        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
@@ -10759,8 +10829,8 @@ fn write_synth(fd: i64, count: u64) -> i64
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => EBADF
-                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => EBADF
+                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
+                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -10798,8 +10868,8 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
                 return ENOENT
             host_open(kept, flags, mode)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => install_node(node, n)
-        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => install_node(node, n)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => install_node(node, n)
+        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
+        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
 

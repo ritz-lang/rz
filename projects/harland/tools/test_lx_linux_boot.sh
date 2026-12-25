@@ -25,9 +25,11 @@
 # serves no package.
 #
 # Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
-# /proc/net/dev, the interface ioctls and AF_INET6 servers, and `linux ip addr` and `linux
-# ifconfig` show eth0 on netd's lx0 bridge; then `linux apk add git curl`
-# (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
+# /proc/net/dev, the interface ioctls and AF_INET6 servers, and sends an
+# echo to the gateway from each kind of ICMP socket; `linux ip addr` and
+# `linux ifconfig` show eth0 on netd's lx0 bridge, and `linux ping -c 3`
+# reaches the gateway and QEMU's router past the NIC; then `linux apk add
+# git curl` (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
 # tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
 # certificate comes from a CA the guest does not have; then `curl` and `wget`
 # fetch a file over HTTPS from its server on 127.0.0.1:FIXTURE_PORT and
@@ -440,9 +442,12 @@ if stage == "install":
 elif stage == "net":
     marks = [
         b"linuxinit: start",
-        b"nettest: done 29/29",
+        b"nettest: done 43/43",
         b"/16 brd 10.88.255.255 scope global eth0",
         b"  Bcast:10.88.255.255  Mask:255.255.0.0",
+        b"64 bytes from 10.88.0.1: seq=2",
+        b"64 bytes from 10.0.2.2: seq=2",
+        b"3 packets transmitted, 3 packets received, 0% packet loss",
         b"linuxinit: interfaces ok",
         b"linuxinit: net tools ok",
         b"linuxinit: untrusted refused",

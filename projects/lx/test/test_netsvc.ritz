@@ -4,8 +4,8 @@ import ritzlib.strview { StrView }
 
 import lib.netcall {
     Inet4, NetVerb, SockKind, StageHead, stage_load, stage_store,
-    EADDRINUSE, EAGAIN, EINVAL, EISCONN, ENOTCONN, ETIMEDOUT, READY_HUP, READY_IN, READY_OUT, WAIT_ROOM, STAGE_BYTES, STAGE_HEAD_BYTES,
-    STAGE_REUSE, WAIT_NO_LIMIT,
+    EADDRINUSE, EAGAIN, EINVAL, EIO, EISCONN, EMSGSIZE, ENOTCONN, EPERM, ETIMEDOUT, READY_HUP, READY_IN, READY_OUT, WAIT_ROOM, STAGE_BYTES, STAGE_HEAD_BYTES,
+    STAGE_LOCAL, STAGE_REUSE, WAIT_NO_LIMIT,
 }
 import lib.netsvc {
     Got, Incoming, Listening, NetLink, NetService, PostedWait, ReadOnce, Step, WAIT_SLICE_MS, look_wait, wants_room, net_close,
@@ -39,6 +39,18 @@ struct FakeLink
     accepts: i64
     udp_port: u16                   # the port udp_bind was asked for
     udp_binds: i64
+    pinged: Inet4                   # the peer of the echo asked for last
+    pings: i64                      # echoes asked for, each counted once
+    ping_out: bool                  # one is in flight
+    ping_ends: PingEnd
+    ping_data: [64]u8
+    ping_len: i64
+
+# How the echo in flight ends the next time it is looked at.
+enum PingEnd
+    Quiet                           # no answer yet
+    Answered(u8)                    # a reply, with this TTL
+    Lost                            # netd gave up on it
 
 impl NetLink for FakeLink
     fn attach(self: @&FakeLink, wait_ms: i64) -> bool
@@ -131,6 +143,25 @@ impl NetLink for FakeLink
         self.dgram_len = 0
         ReadOnce.Got(Got { n: n, from: self.dgram_from })
 
+    fn ping(self: @&FakeLink, to: Inet4, data: [u8], out: [u8]) -> ReadOnce
+        if not self.ping_out
+            self.ping_out = true
+            self.pings += 1
+            self.pinged = to
+            self.ping_len = data.len
+            for i in 0..data.len
+                self.ping_data[i] = data[i]
+        match self.ping_ends
+            Quiet => ReadOnce.Nothing
+            Lost =>
+                self.ping_out = false
+                ReadOnce.Failed(EIO)
+            Answered(ttl) =>
+                self.ping_out = false
+                for i in 0..self.ping_len
+                    out[i] = self.ping_data[i]
+                ReadOnce.Got(Got { n: self.ping_len, from: Inet4 { ip: self.pinged.ip, port: ttl as u16 } })
+
     fn udp_close(self: @&FakeLink, handle: u32) -> Step
         self.released += 1
         Step.Done(0)
@@ -162,6 +193,12 @@ fn fake() -> FakeLink
         accepts: 0,
         udp_port: 0,
         udp_binds: 0,
+        pinged: Inet4.any(),
+        pings: 0,
+        ping_out: false,
+        ping_ends: PingEnd.Quiet,
+        ping_data: [0; 64],
+        ping_len: 0,
     }
 
 fn web() -> Inet4
@@ -691,4 +728,167 @@ fn test_a_wait_for_input_and_room_reports_both() -> i32
     assert ready_now(@&svc, @&link, @stage, @both) == 2, "room does not hide the input"
     assert stage[STAGE_HEAD_BYTES + 2] == READY_OUT as u8, "the first entry"
     assert stage[STAGE_HEAD_BYTES + 3] == READY_IN as u8, "the second"
+    0
+
+# ---------------------------------------------------------------------------
+# ICMP sockets
+# ---------------------------------------------------------------------------
+
+fn gateway() -> Inet4
+    Inet4 { ip: [10, 88, 0, 1], port: 0 }
+
+# Send an ICMP message of `kind`, `ident` and `seq` with the data "abcd" on
+# socket `id`. `port` is a ping socket's own identifier.
+[[test_helper]]
+fn send_icmp(
+    svc: @&NetService, link: @&FakeLink, stage: [u8], id: i64, sock: SockKind,
+    kind: u8, seq: u8, port: u16, flags: u64
+) -> i64
+    let message: []u8 = [kind, 0, 0, 0, 0x11, 0x22, 0, seq, 'a', 'b', 'c', 'd']
+    var head: StageHead = StageHead.ask(NetVerb.Send, id, sock)
+    head.addr = gateway()
+    head.arg = port as u64
+    head.flags = flags
+    head.data_len = message.len
+    assert stage_store(stage, head), "a stage holds a head"
+    for i in 0..message.len
+        stage[STAGE_HEAD_BYTES + i] = message[i]
+    net_serve(svc, link, stage)
+
+fn u16_at(stage: [u8], at: i64) -> i64
+    (stage[STAGE_HEAD_BYTES + at] as i64) * 256 + (stage[STAGE_HEAD_BYTES + at + 1] as i64)
+
+[[test]]
+fn test_a_raw_socket_reads_its_echo_back_with_its_own_identifier() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    assert send_icmp(@&svc, @&link, @stage, 2, SockKind.Raw, 8, 5, 0, 0) == 12, "sent whole"
+    assert link.pinged.eq(gateway()) and link.ping_len == 4, "netd gets the peer and the data alone"
+    assert link.kicks > 0, "netd is woken"
+    let none: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Raw, 100, Inet4.any())
+    assert none.result == EAGAIN, "no reply yet"
+    link.ping_ends = PingEnd.Answered(57)
+    let w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 2, SockKind.Raw, 1000, Inet4.any())
+    assert w.result == 1 and stage[STAGE_HEAD_BYTES + 1] == (READY_IN as u8), "readable"
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Raw, 100, Inet4.any())
+    assert r.result == 12, "the ICMP message"
+    assert stage[STAGE_HEAD_BYTES] == 0, "an echo reply"
+    assert u16_at(@stage, 4) == 0x1122 and u16_at(@stage, 6) == 5, "the identifier and sequence sent"
+    assert r.addr.eq(Inet4 { ip: gateway().ip, port: 57 }), "its sender and TTL"
+    0
+
+[[test]]
+fn test_a_ping_sockets_echo_comes_back_under_the_sockets_identifier() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    link.ping_ends = PingEnd.Answered(64)
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    assert send_icmp(@&svc, @&link, @stage, 1, SockKind.Ping, 8, 1, 0x7001, 0) == 12, "sent"
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Ping, 100, Inet4.any())
+    assert r.result == 12 and u16_at(@stage, 4) == 0x7001, "not the one its message named"
+    0
+
+[[test]]
+fn test_an_icmp_socket_sends_echo_requests_only() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let forged: []u8 = [0, 3, 5, 11, 13]
+    for kind in forged
+        assert send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, kind, 1, 0, 0) == EPERM, "raw"
+        assert send_icmp(@&svc, @&link, @stage, 2, SockKind.Ping, kind, 1, 9, 0) == EINVAL, "ping"
+    assert link.pings == 0, "nothing reached netd"
+    0
+
+[[test]]
+fn test_an_oversize_echo_is_emsgsize() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    var head: StageHead = StageHead.ask(NetVerb.Send, 1, SockKind.Raw)
+    head.addr = gateway()
+    head.data_len = 1481
+    stage[STAGE_HEAD_BYTES] = 8
+    let staged: [u8] = @stage
+    assert stage_store(staged, head), "fits"
+    assert net_serve(@&svc, @&link, staged) == EMSGSIZE, "past one packet"
+    0
+
+[[test]]
+fn test_an_echo_to_the_guest_itself_needs_no_netd() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    assert send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, 8, 2, 0, STAGE_LOCAL) == 12, "sent"
+    assert link.pings == 0 and not link.attached, "the guest answers itself"
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Raw, 100, Inet4.any())
+    assert r.result == 12 and u16_at(@stage, 6) == 2, "the reply"
+    0
+
+[[test]]
+fn test_echoes_go_to_netd_one_at_a_time_and_a_lost_one_lets_the_next_go() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, 8, 1, 0, 0)
+    send_icmp(@&svc, @&link, @stage, 2, SockKind.Raw, 8, 2, 0, 0)
+    assert link.pings == 1, "the second waits its turn"
+    link.ping_ends = PingEnd.Lost
+    let lost: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Raw, 100, Inet4.any())
+    assert lost.result == EAGAIN, "a lost echo reads as no reply"
+    assert link.pings == 2, "the second went"
+    0
+
+[[test]]
+fn test_a_reply_reaches_the_socket_that_sent_it() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, 8, 1, 0, 0)
+    send_icmp(@&svc, @&link, @stage, 2, SockKind.Raw, 8, 2, 0, 0)
+    link.ping_ends = PingEnd.Answered(64)
+    let b: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Raw, 100, Inet4.any())
+    assert b.result == 12 and u16_at(@stage, 6) == 2, "the second's own"
+    let a: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Raw, 100, Inet4.any())
+    assert a.result == 12 and u16_at(@stage, 6) == 1, "the first's, kept for it"
+    0
+
+[[test]]
+fn test_a_closed_sockets_reply_goes_to_no_later_socket() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, 8, 1, 0, 0)
+    net_close(@&svc, @&link, 1)
+    link.ping_ends = PingEnd.Answered(64)
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Raw, 100, Inet4.any())
+    assert r.result == EAGAIN, "the new socket 1 sent nothing"
+    0
+
+[[test]]
+fn test_a_socket_never_used_is_not_readable() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    # A Wait lists sockets by id alone, so its kind opens none of them.
+    let d: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 1, SockKind.Dgram, 0, Inet4.any())
+    assert d.result == 0 and stage[STAGE_HEAD_BYTES + 1] == 0, "a datagram socket"
+    let p: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 2, SockKind.Ping, 0, Inet4.any())
+    assert p.result == 0 and stage[STAGE_HEAD_BYTES + 1] == 0, "a ping socket"
+    0
+
+[[test]]
+fn test_a_wait_that_moved_another_sockets_reply_hands_the_turn_over() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let idle: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Raw, 100, Inet4.any())
+    assert idle.result == EAGAIN, "socket 2 has none"
+    send_icmp(@&svc, @&link, @stage, 1, SockKind.Raw, 8, 1, 0, 0)
+    link.ping_ends = PingEnd.Answered(64)
+    let before: i64 = link.clock
+    let w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 2, SockKind.Raw, 5000, Inet4.any())
+    assert w.result == 0, "socket 2 still has none"
+    assert link.clock - before < WAIT_SLICE_MS, "it does not sleep on the other's reply"
     0

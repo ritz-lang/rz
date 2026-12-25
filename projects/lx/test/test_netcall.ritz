@@ -3,13 +3,15 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import libnet.error { NetError }
+import netstack.icmpv6 { IPPROTO_ICMPV6 }
+import netstack.ipv4 { IPPROTO_ICMP }
 import lib.netcall {
     Answer, DnsRoute, Inet4, NetVerb, Release, SockError, SockFamily, SockKind, SockTable, StageHead,
     errno_of, inet4_parse, loopback_ifreq, open_kind, pair_kind, stage_answer, stage_load,
     stage_store, IFREQ_BYTES, AF_INET, AF_INET6, AF_UNIX, EAFNOSUPPORT, ECONNREFUSED, ECONNRESET,
     EADDRINUSE, EHOSTUNREACH, EIO,
     EINVAL, EMFILE, ENETDOWN, ENFILE, EPROTONOSUPPORT, ETIMEDOUT, SOCK_CAP, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, STAGE_HEAD_BYTES, STAGE_NONBLOCK,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, STAGE_HEAD_BYTES, STAGE_NONBLOCK,
 }
 import lib.sockopt {
     OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF,
@@ -75,28 +77,28 @@ fn test_inet4_write_round_trips() -> i32
 
 [[test]]
 fn test_open_kind_takes_stream_and_datagram_inet_sockets() -> i32
-    match open_kind(AF_INET, SOCK_STREAM | SOCK_CLOEXEC)
+    match open_kind(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)
         Ok(k) =>
             match k
                 SockKind.Stream => pass
-                SockKind.Dgram =>
+                SockKind.Dgram | SockKind.Ping | SockKind.Raw =>
                     assert false, "stream"
         Err(_) =>
             assert false, "AF_INET stream"
-    match open_kind(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK)
+    match open_kind(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)
         Ok(k) =>
             match k
                 SockKind.Dgram => pass
-                SockKind.Stream =>
+                SockKind.Stream | SockKind.Ping | SockKind.Raw =>
                     assert false, "datagram"
         Err(_) =>
             assert false, "AF_INET datagram"
-    match open_kind(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)
+    match open_kind(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0)
         Ok(k) =>
             assert k == SockKind.Stream, "an AF_INET6 stream"
         Err(_) =>
             assert false, "AF_INET6 stream"
-    match open_kind(AF_INET6, SOCK_DGRAM)
+    match open_kind(AF_INET6, SOCK_DGRAM, 0)
         Ok(k) =>
             assert k == SockKind.Dgram, "an AF_INET6 datagram socket"
         Err(_) =>
@@ -105,17 +107,17 @@ fn test_open_kind_takes_stream_and_datagram_inet_sockets() -> i32
 
 [[test]]
 fn test_open_kind_refuses_other_families_and_types() -> i32
-    match open_kind(AF_PACKET, SOCK_DGRAM)
+    match open_kind(AF_PACKET, SOCK_DGRAM, 0)
         Ok(_) =>
             assert false, "no raw frames"
         Err(e) =>
             assert e.errno() == EAFNOSUPPORT, "AF_PACKET"
-    match open_kind(AF_UNIX, SOCK_DGRAM)
+    match open_kind(AF_UNIX, SOCK_DGRAM, 0)
         Ok(_) =>
             assert false, "syslog falls back without /dev/log"
         Err(e) =>
             assert e.errno() == EAFNOSUPPORT, "unix datagrams"
-    match open_kind(AF_INET, 3)
+    match open_kind(AF_INET, 3, 0)
         Ok(_) =>
             assert false, "SOCK_RAW"
         Err(e) =>
@@ -471,7 +473,7 @@ fn test_a_pair_has_no_other_options() -> i32
 
 [[test]]
 fn test_a_unix_stream_is_told_from_an_inet_one() -> i32
-    match open_kind(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK)
+    match open_kind(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0)
         Ok(k) =>
             assert k == SockKind.Stream, "a unix stream"
         Err(_) =>
@@ -566,4 +568,67 @@ fn test_a_free_loopback_port_is_no_other_sockets() -> i32
     let free: Inet4 = table.loopback_address().unwrap()
     let _six: i64 = bound6(@&table, IPPROTO_IPV6, IPV6_V6ONLY, free.port)
     assert table.loopback_address().unwrap().port != free.port, "a port bound on every address"
+    0
+
+[[test_helper]]
+fn icmp_kind(kind: u64) -> SockKind
+    match open_kind(AF_INET, kind, IPPROTO_ICMP as u64)
+        Ok(k) => k
+        Err(_) =>
+            assert false, "an ICMP socket opens"
+            SockKind.Stream
+
+[[test]]
+fn test_open_kind_takes_icmp_ping_and_raw_sockets() -> i32
+    assert icmp_kind(SOCK_DGRAM | SOCK_NONBLOCK) == SockKind.Ping, "a ping socket"
+    assert icmp_kind(SOCK_RAW | SOCK_CLOEXEC) == SockKind.Raw, "a raw socket"
+    match open_kind(AF_INET, SOCK_RAW, 255)
+        Ok(_) =>
+            assert false, "IPPROTO_RAW writes its own IP header"
+        Err(e) =>
+            assert e.errno() == EPROTONOSUPPORT, "only ICMP"
+    0
+
+[[test_helper]]
+fn assert_no_inet6_icmp(kind: u64, protocol: u64)
+    match open_kind(AF_INET6, kind, protocol)
+        Ok(_) =>
+            assert false, "the guest has no IPv6 network to ping"
+        Err(e) =>
+            assert e.errno() == EPROTONOSUPPORT, "the protocol is refused"
+
+[[test]]
+fn test_open_kind_refuses_icmp_on_inet6() -> i32
+    assert_no_inet6_icmp(SOCK_DGRAM, IPPROTO_ICMP as u64)
+    assert_no_inet6_icmp(SOCK_RAW, IPPROTO_ICMP as u64)
+    assert_no_inet6_icmp(SOCK_DGRAM, IPPROTO_ICMPV6 as u64)
+    assert_no_inet6_icmp(SOCK_RAW, IPPROTO_ICMPV6 as u64)
+    0
+
+[[test]]
+fn test_a_ping_sockets_identifier_is_its_own() -> i32
+    var t: SockTable = SockTable.new()
+    let a: i64 = opened(@&t, SockKind.Ping, false)
+    let b: i64 = opened(@&t, SockKind.Ping, false)
+    let udp: i64 = opened(@&t, SockKind.Dgram, false)
+    t.set_local(a, Inet4 { ip: [0, 0, 0, 0], port: 700 })
+    assert t.ping_at(700) and not t.ping_at(701), "a's identifier"
+    t.set_local(udp, Inet4 { ip: [0, 0, 0, 0], port: 701 })
+    assert not t.ping_at(701), "a UDP port is no identifier"
+    let fresh: u16 = t.free_ping_ident()
+    t.set_local(b, Inet4 { ip: [0, 0, 0, 0], port: fresh })
+    assert t.free_ping_ident() != fresh, "one that is taken is not free"
+    assert fresh != 0, "0 names none"
+    0
+
+[[test]]
+fn test_a_ping_identifier_blocks_no_loopback_port() -> i32
+    var t: SockTable = SockTable.new()
+    let a: i64 = opened(@&t, SockKind.Ping, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    t.set_local(a, at)
+    assert not t.bound(at), "UDP and TCP ports are another space"
+    let free: Inet4 = t.loopback_address().unwrap()
+    t.set_local(a, free)
+    assert t.loopback_address().unwrap().port == free.port, "nor is it passed over"
     0

@@ -19,15 +19,22 @@
 # datagram read off it goes to the socket connected to its sender, else to
 # the unconnected socket bound last, as on Linux; one read on behalf of
 # another socket waits in that socket's inbox.
+#
+# An ICMP socket's echoes go to netd one at a time (lib.icmp EchoQueue),
+# moved on by whichever ICMP socket's call comes next. Each reply waits in
+# its socket's inbox; an echo that is lost reads as no reply.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import lib.dgram { Inbox }
+import lib.icmp {
+    ECHO_DATA_MAX, ECHO_HEAD_BYTES, Echo, EchoHead, EchoQueue, SendRefusal, parse_echo, write_reply,
+}
 import lib.netcall {
     Answer, DnsRoute, Inet4, NetVerb, SockKind, StageHead, stage_answer, stage_load, stage_store,
-    EADDRINUSE, EAGAIN, EINVAL, EIO, EISCONN, ENETDOWN, ENOTCONN, ETIMEDOUT,
-    READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CAP, STAGE_HEAD_BYTES, STAGE_REUSE,
+    EADDRINUSE, EAGAIN, EINVAL, EIO, EISCONN, EMSGSIZE, ENETDOWN, ENOTCONN, EPERM, ETIMEDOUT,
+    READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CAP, STAGE_HEAD_BYTES, STAGE_LOCAL, STAGE_REUSE,
     WAIT_NO_LIMIT, WAIT_ROOM,
 }
 
@@ -43,6 +50,10 @@ const SERVICE_MS: i64 = 15000
 # Input a Wait read ahead, per socket.
 pub const PEND_CAP: i64 = 8192
 const PEND_ALL: i64 = SOCK_CAP * PEND_CAP
+# An ICMP message with the most data an echo carries.
+const ECHO_BYTES: i64 = ECHO_HEAD_BYTES + ECHO_DATA_MAX
+# The TTL of an echo the guest answers itself, as Linux sets it.
+const LOCAL_TTL: u16 = 64
 
 # A request netd answers in its own time.
 pub enum Step
@@ -103,6 +114,10 @@ pub trait NetLink
     fn udp_send(self: @&Self, handle: u32, bytes: [u8], to: Inet4) -> Step
     fn udp_recv(self: @&Self, handle: u32, out: [u8]) -> ReadOnce
     fn udp_close(self: @&Self, handle: u32) -> Step
+    # One look at the one echo in flight, `data` to `to`, sent on the first
+    # look: its reply's data into `out`, the sender's port its TTL. The same
+    # echo is asked for until the answer is Got or Failed.
+    fn ping(self: @&Self, to: Inet4, data: [u8], out: [u8]) -> ReadOnce
     # Let netd's lease and exchange go.
     fn detach(self: @&Self)
 
@@ -112,11 +127,18 @@ enum HostState
     Tcp(u32)
     Udp(u32)
     Listener(u32)
+    Icmp                    # a ping or raw socket: no handle of its own
 
 # A connection a listener holds for the guest's accept.
 struct Conn
     handle: u32
     peer: Inet4
+
+# A listener's connection, if it holds one. Empty first, so a zeroed socket
+# has none: an Option's zero is Some.
+enum Backlog
+    Empty
+    Held(Conn)
 
 # Whether a stream can still deliver.
 enum Health
@@ -158,7 +180,7 @@ struct HostSock
     health: Health
     ahead: ReadAhead
     route: DnsRoute
-    backlog: Option<Conn>
+    backlog: Backlog
     hears: Hears
     port: UdpPort
 
@@ -169,12 +191,16 @@ impl HostSock
             HostState.Fresh => false
             HostState.Tcp(_) => false
             HostState.Listener(_) => false
+            HostState.Icmp => false
 
     # True while it holds read-ahead or a connection to accept.
     fn holds_input(self: @HostSock) -> bool
         match self.ahead
             ReadAhead.Held(_) => true
-            ReadAhead.Empty => self.backlog.is_some()
+            ReadAhead.Empty =>
+                match self.backlog
+                    Backlog.Held(_) => true
+                    Backlog.Empty => false
 
 # How a Wait ended: how many of its sockets have input, and the
 # milliseconds of its limit still to wait.
@@ -189,7 +215,10 @@ pub struct NetService
     pend: [PEND_ALL]u8
     inbox: [SOCK_CAP]Inbox  # datagrams another socket on the port read
     binds: i64              # datagram ports bound so far
-    handed: i64             # datagrams put in an inbox so far
+    handed: i64             # datagrams and replies put in an inbox so far
+    echoes: EchoQueue
+    echo_asked: bool        # netd has the oldest echo
+    echo_buf: [ECHO_BYTES]u8
     attached: bool
 
 fn fresh_sock() -> HostSock
@@ -198,7 +227,7 @@ fn fresh_sock() -> HostSock
         health: Health.Fine,
         ahead: ReadAhead.Empty,
         route: DnsRoute { asked: Inet4.any(), routed: Inet4.any() },
-        backlog: None,
+        backlog: Backlog.Empty,
         hears: Hears.Anyone,
         port: UdpPort { number: 0, use: PortUse.Alone, order: 0 },
     }
@@ -228,6 +257,7 @@ fn connect<L: NetLink>(svc: @&NetService, link: @&L, id: i64, addr: Inet4) -> i6
         HostState.Tcp(_) => return EISCONN
         HostState.Udp(_) => return EISCONN
         HostState.Listener(_) => return EISCONN
+        HostState.Icmp => return EINVAL
     if not attach_service(svc, link)
         return ENETDOWN
     let deadline: i64 = link.now_ms() + CONNECT_MS
@@ -246,7 +276,7 @@ fn connect<L: NetLink>(svc: @&NetService, link: @&L, id: i64, addr: Inet4) -> i6
 fn connect_dgram(svc: @&NetService, id: i64, addr: Inet4) -> i64
     match svc.socks[id].state
         HostState.Fresh | HostState.Udp => svc.socks[id].hears = Hears.Peer(addr)
-        HostState.Tcp | HostState.Listener => return EINVAL
+        HostState.Tcp | HostState.Listener | HostState.Icmp => return EINVAL
     0
 
 # Give socket `id`, which has no handle yet, handle `h`; it stays connected.
@@ -262,6 +292,7 @@ fn udp_handle<L: NetLink>(svc: @&NetService, link: @&L, id: i64, port: u16) -> S
         HostState.Udp(h) => return Step.Done(h as i64)
         HostState.Tcp(_) => return Step.Failed(EINVAL)
         HostState.Listener(_) => return Step.Failed(EINVAL)
+        HostState.Icmp => return Step.Failed(EINVAL)
         HostState.Fresh => pass
     if not attach_service(svc, link)
         return Step.Failed(ENETDOWN)
@@ -313,15 +344,86 @@ fn send_udp<L: NetLink>(svc: @&NetService, link: @&L, id: i64, bytes: [u8], dst:
         if not park(link, deadline, true)
             return ETIMEDOUT
 
-fn send<L: NetLink>(svc: @&NetService, link: @&L, id: i64, kind: SockKind, bytes: [u8], dst: Inet4) -> i64
-    match kind
-        SockKind.Dgram => send_udp(svc, link, id, bytes, dst)
+# Put the reply to socket `owner`'s echo `head`, with the first `len` bytes
+# past the header in echo_buf as its data, in the socket's inbox. A full
+# inbox drops it, as a full receive buffer does.
+fn hand_reply(svc: @&NetService, owner: i64, from: Inet4, head: EchoHead, len: i64)
+    let whole: [u8] = @svc.echo_buf
+    let end: i64 = ECHO_HEAD_BYTES + len
+    match write_reply(whole[0..end], head, whole[ECHO_HEAD_BYTES..end])
+        Some(n) =>
+            if svc.inbox[owner].put(from, whole[0..n])
+                svc.handed += 1
+        None => pass
+
+# Move the echo queue on: take the answer to the echo netd has, then give
+# it the next one.
+fn pump_echoes<L: NetLink>(svc: @&NetService, link: @&L)
+    loop
+        let echo: Echo = match svc.echoes.front()
+            Some(e) => e
+            None => return
+        if echo.owner.is_none() and not svc.echo_asked
+            svc.echoes.pop()
+            continue
+        let fresh: bool = not svc.echo_asked
+        svc.echo_asked = true
+        let whole: [u8] = @svc.echo_buf
+        match link.ping(echo.to, svc.echoes.front_data(), whole[ECHO_HEAD_BYTES..whole.len])
+            ReadOnce.Nothing =>
+                if fresh
+                    kick(link)
+                return
+            ReadOnce.Got(g) =>
+                match echo.owner
+                    Some(id) => hand_reply(svc, id, g.from, echo.head, g.n)
+                    None => pass
+            ReadOnce.Failed(_) => pass
+        svc.echo_asked = false
+        svc.echoes.pop()
+
+# The errno a refused message gives: a raw socket may write one that is no
+# echo request, but not send it.
+fn refusal_errno(e: SendRefusal, kind: SockKind) -> i64
+    match e
+        Short => EINVAL
+        TooBig => EMSGSIZE
+        NotEcho => if kind == SockKind.Raw then EPERM else EINVAL
+
+# Send the echo request `message` from ICMP socket `id`, as `head` staged
+# it. A full queue drops it, as a full transmit queue does on Linux.
+fn send_echo<L: NetLink>(
+    svc: @&NetService, link: @&L, id: i64, head: @StageHead, message: [u8]
+) -> i64
+    var echo: EchoHead = match parse_echo(message)
+        Ok(e) => e
+        Err(e) => return refusal_errno(e, head.kind)
+    if head.kind == SockKind.Ping
+        echo.ident = (head.arg & 0xFFFF) as u16
+    let data: [u8] = message[ECHO_HEAD_BYTES..message.len]
+    if (head.flags & STAGE_LOCAL) != 0
+        for i in 0..data.len
+            svc.echo_buf[ECHO_HEAD_BYTES + i] = data[i]
+        hand_reply(svc, id, Inet4 { ip: head.addr.ip, port: LOCAL_TTL }, echo, data.len)
+        return message.len
+    if not attach_service(svc, link)
+        return ENETDOWN
+    pump_echoes(svc, link)
+    if svc.echoes.push(id, head.addr, echo, data)
+        pump_echoes(svc, link)
+    message.len
+
+fn send<L: NetLink>(svc: @&NetService, link: @&L, id: i64, head: @StageHead, bytes: [u8]) -> i64
+    match head.kind
+        SockKind.Dgram => send_udp(svc, link, id, bytes, head.addr)
+        SockKind.Ping | SockKind.Raw => send_echo(svc, link, id, head, bytes)
         SockKind.Stream =>
             match svc.socks[id].state
                 HostState.Tcp(h) => send_tcp(link, h, bytes)
                 HostState.Fresh => ENOTCONN
                 HostState.Udp(_) => ENOTCONN
                 HostState.Listener(_) => ENOTCONN
+                HostState.Icmp => ENOTCONN
 
 fn pend_of(svc: @&NetService, id: i64) -> [u8]
     let all: [u8] = @svc.pend
@@ -343,6 +445,7 @@ fn take_ahead(svc: @&NetService, id: i64, ahead: Ahead, out: [u8]) -> Got
         HostState.Udp(_) => pass
         HostState.Fresh => pass
         HostState.Listener(_) => pass
+        HostState.Icmp => pass
     Got { n: n, from: ahead.from }
 
 # The socket a datagram from `from` on handle `h` is for: the one connected
@@ -355,7 +458,7 @@ fn owner_of(svc: @&NetService, h: u32, from: Inet4) -> Option<i64>
         let sock = @svc.socks[id]
         let here: bool = match sock.state
             HostState.Udp(at) => at == h
-            HostState.Fresh | HostState.Tcp | HostState.Listener => false
+            HostState.Fresh | HostState.Tcp | HostState.Listener | HostState.Icmp => false
         if not here
             continue
         match sock.hears
@@ -394,6 +497,11 @@ fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> Re
     match svc.socks[id].state
         HostState.Fresh => ReadOnce.Nothing
         HostState.Listener(_) => ReadOnce.Nothing
+        HostState.Icmp =>
+            pump_echoes(svc, link)
+            match svc.inbox[id].take(out)
+                Some(t) => ReadOnce.Got(Got { n: t.copied, from: t.from })
+                None => ReadOnce.Nothing
         HostState.Tcp(h) =>
             let got: ReadOnce = link.tcp_read(h, out)
             match got
@@ -426,6 +534,7 @@ fn recv<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnc
         HostState.Listener(_) => return ReadOnce.Failed(ENOTCONN)
         HostState.Tcp(_) => pass
         HostState.Udp(_) => pass
+        HostState.Icmp => pass
     if out.len == 0
         return ReadOnce.Got(Got { n: 0, from: Inet4.any() })
     read_once(svc, link, id, out)
@@ -446,9 +555,13 @@ fn read_ahead<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
         HostState.Listener(h) =>
             match link.tcp_accept(h)
                 Incoming.Conn(stream, peer) =>
-                    svc.socks[id].backlog = Some(Conn { handle: stream, peer: peer })
+                    svc.socks[id].backlog = Backlog.Held(Conn { handle: stream, peer: peer })
                 Incoming.Failed(e) => svc.socks[id].health = Health.Failed(e)
                 Incoming.Nothing => pass
+            return
+        # Its input is its inbox, which ready_bits reads.
+        HostState.Icmp =>
+            pump_echoes(svc, link)
             return
         HostState.Fresh => pass
         HostState.Tcp(_) => pass
@@ -482,7 +595,7 @@ pub fn wants_room(entries: [u8]) -> bool
 fn room_bits<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
     match svc.socks[id].state
         HostState.Tcp(h) => if link.tcp_writable(h) then READY_OUT else 0
-        HostState.Fresh | HostState.Udp | HostState.Listener => READY_OUT
+        HostState.Fresh | HostState.Udp | HostState.Listener | HostState.Icmp => READY_OUT
 
 # Each entry's READY_* bits into `bits`, in order: how many have any. An id
 # out of range reads READY_ERR.
@@ -507,6 +620,7 @@ fn any_open(svc: @&NetService, entries: [u8]) -> bool
                 HostState.Tcp(_) => return true
                 HostState.Udp(_) => return true
                 HostState.Listener(_) => return true
+                HostState.Icmp => return true
     false
 
 # Read ahead on the listed sockets until one is ready or WAIT_SLICE_MS,
@@ -581,6 +695,7 @@ fn shutdown<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
         HostState.Fresh => return ENOTCONN
         HostState.Udp(_) => return ENOTCONN
         HostState.Listener(_) => return ENOTCONN
+        HostState.Icmp => return ENOTCONN
     let deadline: i64 = link.now_ms() + CLOSE_MS
     loop
         match link.tcp_shutdown(h)
@@ -599,6 +714,7 @@ fn listen<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4) -> Re
         HostState.Tcp(_) => return Err(EINVAL)
         HostState.Udp(_) => return Err(EINVAL)
         HostState.Listener(_) => return Err(EINVAL)
+        HostState.Icmp => return Err(EINVAL)
     if not attach_service(svc, link)
         return Err(ENETDOWN)
     let deadline: i64 = link.now_ms() + CONNECT_MS
@@ -624,11 +740,13 @@ fn accept<L: NetLink>(svc: @&NetService, link: @&L, id: i64, into: i64) -> Resul
         HostState.Fresh => return Err(EINVAL)
         HostState.Tcp(_) => return Err(EINVAL)
         HostState.Udp(_) => return Err(EINVAL)
+        HostState.Icmp => return Err(EINVAL)
     match svc.socks[into].state
         HostState.Fresh => pass
         HostState.Tcp(_) => return Err(EINVAL)
         HostState.Udp(_) => return Err(EINVAL)
         HostState.Listener(_) => return Err(EINVAL)
+        HostState.Icmp => return Err(EINVAL)
     read_ahead(svc, link, id)
     match svc.socks[id].health
         Health.Failed(e) =>
@@ -636,9 +754,9 @@ fn accept<L: NetLink>(svc: @&NetService, link: @&L, id: i64, into: i64) -> Resul
             return Err(e)
         Health.Fine | Health.Ended => pass
     let conn: Conn = match svc.socks[id].backlog
-        Some(c) => c
-        None => return Err(EAGAIN)
-    svc.socks[id].backlog = None
+        Backlog.Held(c) => c
+        Backlog.Empty => return Err(EAGAIN)
+    svc.socks[id].backlog = Backlog.Empty
     svc.socks[into] = fresh_sock()
     svc.socks[into].state = HostState.Tcp(conn.handle)
     kick(link)
@@ -659,7 +777,7 @@ fn holder_of(svc: @&NetService, number: u16) -> Option<Holder>
             continue
         match svc.socks[id].state
             HostState.Udp(h) => return Some(Holder { handle: h, use: port.use })
-            HostState.Fresh | HostState.Tcp | HostState.Listener => pass
+            HostState.Fresh | HostState.Tcp | HostState.Listener | HostState.Icmp => pass
     None
 
 fn is_reused(use: PortUse) -> bool
@@ -675,6 +793,7 @@ fn bind<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4, use: Po
         HostState.Tcp(_) => return EINVAL
         HostState.Udp(_) => return EINVAL
         HostState.Listener(_) => return EINVAL
+        HostState.Icmp => return EINVAL
     match holder_of(svc, local.port)
         Some(held) =>
             if not is_reused(use) or not is_reused(held.use)
@@ -697,7 +816,7 @@ fn sharers(svc: @&NetService, h: u32) -> i64
             HostState.Udp(at) =>
                 if at == h
                     n += 1
-            HostState.Fresh | HostState.Tcp | HostState.Listener => pass
+            HostState.Fresh | HostState.Tcp | HostState.Listener | HostState.Icmp => pass
     n
 
 # Release socket `id`'s handle; the id has no host state after.
@@ -711,8 +830,8 @@ pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
             kick(link)
         HostState.Listener(h) =>
             match svc.socks[id].backlog
-                Some(c) => link.tcp_release(c.handle)
-                None => pass
+                Backlog.Held(c) => link.tcp_release(c.handle)
+                Backlog.Empty => pass
             link.tcp_release(h)
             kick(link)
         HostState.Udp(h) =>
@@ -724,6 +843,7 @@ pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
                     Step.Later => pass
                 if not park(link, deadline, false)
                     break
+        HostState.Icmp => svc.echoes.forget(id)
     svc.inbox[id] = Inbox.empty()
     svc.socks[id] = fresh_sock()
 
@@ -731,9 +851,21 @@ pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
 pub fn net_close_all<L: NetLink>(svc: @&NetService, link: @&L)
     for id in 0..SOCK_CAP
         net_close(svc, link, id)
+    svc.echoes.clear()
+    svc.echo_asked = false
     if svc.attached
         link.detach()
         svc.attached = false
+
+# Socket `id` is an ICMP socket when its call's `kind` says so: it needs no
+# handle, so it is open from its first call.
+fn open_icmp(svc: @&NetService, id: i64, kind: SockKind)
+    match kind
+        SockKind.Ping | SockKind.Raw =>
+            match svc.socks[id].state
+                HostState.Fresh => svc.socks[id].state = HostState.Icmp
+                HostState.Tcp | HostState.Udp | HostState.Listener | HostState.Icmp => pass
+        SockKind.Stream | SockKind.Dgram => pass
 
 # Answer the call staged in `stage`, in the stage. The value is the call's
 # result, which the guest's ring slot also carries.
@@ -744,6 +876,7 @@ pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
     let id: i64 = head.sock
     if id < 0 or id >= SOCK_CAP
         return EINVAL
+    open_icmp(svc, id, head.kind)
     let data: [u8] = stage[STAGE_HEAD_BYTES..stage.len]
     var answer: Answer = Answer { result: 0, from: head.addr, data_len: 0, left_ms: None }
     match head.verb
@@ -751,11 +884,12 @@ pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
             match head.kind
                 SockKind.Stream => answer.result = connect(svc, link, id, head.addr)
                 SockKind.Dgram => answer.result = connect_dgram(svc, id, head.addr)
+                SockKind.Ping | SockKind.Raw => answer.result = EINVAL
         NetVerb.Send =>
             if head.data_len < 0 or head.data_len > data.len
                 answer.result = EINVAL
             else
-                answer.result = send(svc, link, id, head.kind, data[0..head.data_len], head.addr)
+                answer.result = send(svc, link, id, @head, data[0..head.data_len])
         NetVerb.Recv =>
             let max: i64 = if head.arg > (data.len as u64) then data.len else head.arg as i64
             match recv(svc, link, id, data[0..max])
@@ -790,7 +924,7 @@ pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
                     let shared: bool = (head.flags & STAGE_REUSE) != 0
                     let use: PortUse = if shared then PortUse.Reused else PortUse.Alone
                     answer.result = bind(svc, link, id, head.addr, use)
-                SockKind.Stream => answer.result = EINVAL
+                SockKind.Stream | SockKind.Ping | SockKind.Raw => answer.result = EINVAL
     if not stage_answer(stage, answer)
         return EIO
     answer.result
