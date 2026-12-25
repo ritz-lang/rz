@@ -211,11 +211,12 @@ SOURCES = \
 # - path: fn_def_file_abs normalises a fn's defining file.
 # - path_norm: path.ritz resolves through it.
 # - sha256: the interface-text store key (iface_text.ritz).
+# - cpu: sha256 asks it for the SHA instructions.
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
 #   fd_open and fs terminate it for the kernel.
 # - ascii: the byte classes and digit values strview and fmt_digits use.
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env os_pid timer errno float bump fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
+RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env os_pid timer errno float bump fmt_display fmt_impls fmt_writer fmt_spec path path_norm cpu sha256
 
 # Build artifacts
 LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))
@@ -413,6 +414,9 @@ FORCE:
 # Compile .ritz to .ll (1:1, with imports as external declarations).
 # All modules use --no-runtime: main.ritz defines main(), and _start comes
 # from runtime/ritz_start*.o at link time.
+# A compiler whose own cache holds the module leaves the .ll as it is, its
+# time too, so each recipe touches it: older than its source, it would be
+# compiled again by every make.
 ifeq ($(SEED_MODE),seed)
 # A published compiler builds stage 1.  It is the self-hosted `ritz1` of the
 # seed, so it emits the `_sh`-style IR the old `ritz0` path emitted: no
@@ -421,11 +425,13 @@ $(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(SEED_COMPILER) $(SEED_STAMP) | $(BUILD_DI
 	@echo "Seeded compiling $< → $@ (seed $(SEED))"
 	@$(MKDEPS) $< $@ $(BUILD_DIR)/$*_sh.ll > $(BUILD_DIR)/$*.d.tmp && mv $(BUILD_DIR)/$*.d.tmp $(BUILD_DIR)/$*.d
 	$(SEED_COMPILER) $< -o $@
+	@touch $@
 else
 $(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
 	@echo "Compiling $< → $@"
 	@$(MKDEPS) $< $@ $(BUILD_DIR)/$*_sh.ll > $(BUILD_DIR)/$*.d.tmp && mv $(BUILD_DIR)/$*.d.tmp $(BUILD_DIR)/$*.d
 	$(RITZ0) $< --no-runtime -o $@
+	@touch $@
 endif
 
 # Compile .ll to .o (use clang directly for LLVM IR)
@@ -520,6 +526,7 @@ SELFHOSTED_OBJ = $(patsubst %,$(BUILD_DIR)/%_sh.o,$(SOURCES))
 $(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)
 	@echo "Self-compiling $< → $@"
 	$(RITZ1) $< -o $@
+	@touch $@
 
 $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 	@echo "Compiling $< → $@"

@@ -1,0 +1,112 @@
+# test_interface_digest.ritz - which edits to a module its importers can see,
+# asked of the workspace's own ritz1.
+
+import ritzlib.fs { list_dir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.cache { ArtifactStore }
+import lib.interface_digest { InterfaceDigester, interface_digest }
+
+const RITZ1: StrView = "../ritz/ritz1/build/ritz1"
+
+# A module of a const, a plain fn and a generic one, each part of which an
+# edit can change.
+struct Source
+    limit: StrView          # LIMIT's value
+    param: StrView          # the type of small's parameter
+    small: StrView          # small's body
+    first: StrView          # first's body
+
+impl Source
+    fn text(self: @Source) -> String
+        var out: String = string_new()
+        format_into(@&out, "const LIMIT: i64 = {self.limit}\n\n")
+        format_into(@&out, "pub fn small(n: {self.param}) -> bool\n    {self.small}\n\n")
+        format_into(@&out, "pub fn first<T>(a: T, b: T) -> T\n    {self.first}\n")
+        out
+
+const WRITTEN: Source = Source { limit: "4", param: "i64", small: "n < LIMIT", first: "a" }
+
+# A store in a fresh sandbox, removed by the caller.
+fn store_at(name: StrView) -> ArtifactStore
+    let root: String = sandbox_path("interface_digest", name)
+    let _removed: bool = remove_dir_all(root.as_view()).is_ok()
+    ArtifactStore.with_root(root.as_view())
+
+fn remove(store: @ArtifactStore)
+    let _removed: bool = remove_dir_all(store.root()).is_ok()
+
+# The names in `dir`, none when it cannot be listed.
+fn entries(dir: StrView) -> Vec<String>
+    match list_dir(dir)
+        Ok(names) => names
+        Err(_) => vec_new<String>()
+
+fn digest_by(compiler: StrView, store: @ArtifactStore, source: StrView) -> String
+    let digester: InterfaceDigester = InterfaceDigester.new(compiler, "fp")
+    digester.digest(store, source, sha256_hex(source).as_view())
+
+# True when an importer of WRITTEN can tell it from `edited`.
+fn seen(store: @ArtifactStore, edited: Source) -> bool
+    let before: String = digest_by(RITZ1, store, WRITTEN.text().as_view())
+    not before.eq(digest_by(RITZ1, store, edited.text().as_view()).as_view())
+
+[[test]]
+fn test_an_importer_does_not_see_a_fn_body() -> i32
+    let store: ArtifactStore = store_at("body")
+    defer remove(@store)
+    let body: Source = Source { limit: "4", param: "i64", small: "n <= LIMIT", first: "a" }
+    assert not seen(@store, body), "small's body"
+    0
+
+[[test]]
+fn test_an_importer_sees_everything_it_could_use() -> i32
+    let store: ArtifactStore = store_at("used")
+    defer remove(@store)
+    let limit: Source = Source { limit: "5", param: "i64", small: "n < LIMIT", first: "a" }
+    assert seen(@store, limit), "a const"
+    let signature: Source = Source { limit: "4", param: "i32", small: "n < LIMIT", first: "a" }
+    assert seen(@store, signature), "a signature"
+    let generic: Source = Source { limit: "4", param: "i64", small: "n < LIMIT", first: "b" }
+    assert seen(@store, generic), "a generic fn's body"
+    0
+
+# Both sources have the interface text "pub fn f() -> i32 = extern": only the
+# source says which of them is a declaration.
+[[test]]
+fn test_a_written_declaration_is_not_a_definition() -> i32
+    let text: StrView = "pub fn f() -> i32 = extern\n\n"
+    let defined: String = interface_digest(text, "pub fn f() -> i32\n    1\n")
+    let declared: String = interface_digest(text, "pub fn f() -> i32 = extern\n\n")
+    assert not defined.eq(declared.as_view()), "told apart"
+    0
+
+# A source ritz1 cannot lex, or no ritz1 at all, is digested whole.
+[[test]]
+fn test_a_module_without_an_interface_text_is_digested_by_source() -> i32
+    let store: ArtifactStore = store_at("source")
+    defer remove(@store)
+    let whole: String = sha256_hex(WRITTEN.text().as_view())
+    assert digest_by("/nowhere/ritz1", @store, WRITTEN.text().as_view()).eq(whole.as_view()), "no compiler"
+    let broken: StrView = "pub fn f() -> i32\n    \"unterminated\n"
+    assert digest_by(RITZ1, @store, broken).eq(sha256_hex(broken).as_view()), "no text"
+    0
+
+# The digest is made once: the next caller needs no compiler. Nothing else
+# is left beside the record.
+[[test]]
+fn test_a_digest_is_recorded_for_the_next_build() -> i32
+    let store: ArtifactStore = store_at("recorded")
+    defer remove(@store)
+    let made: String = digest_by(RITZ1, @store, WRITTEN.text().as_view())
+    assert digest_by("/nowhere/ritz1", @store, WRITTEN.text().as_view()).eq(made.as_view()), "read back"
+    let objects: String = path_join(store.root(), "objects")
+    let prefixes: Vec<String> = entries(objects.as_view())
+    var files: i64 = 0
+    for i in 0..prefixes.len
+        files += entries(path_join(objects.as_view(), prefixes[i].as_view()).as_view()).len
+    assert files == 1, "the record and nothing more"
+    0

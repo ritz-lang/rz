@@ -295,8 +295,9 @@ def test_bounds_have_safe_defaults_and_ignore_garbage(buildpy, monkeypatch):
 
 @pytest.mark.unit
 def test_no_silent_fallback_remains_in_build_py():
-    # Grep guard: the only -O2 object compile is the bounded helper's.
-    # build_pipeline.py holds build.py's compile code.
+    # Grep guard: no code but the bounded helper's caller spells an object
+    # compile's level. build_pipeline.py holds build.py's compile code.
     src = "".join((PKG_DIR / f).read_text() for f in (
         "build.py", "build_pipeline.py", "build_testrun.py", "build_cli.py", "manifest.py"))
-    assert src.count('"-O2"') == 1, "a second, unbounded clang -O2 call appeared"
+    assert '"-O2"' not in src, "an unbounded clang -O2 call appeared"
+    assert src.count('*level, "-fPIC"') == 1, "a second hosted object compile appeared"

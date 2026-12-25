@@ -1,8 +1,8 @@
 # Iris: the Ritz UI toolkit
 
 Status: **API signed off (2026-12-05).** The decisions in §1 and the API in
-§4 and §9 are accepted (§13). The live preview, reload and MCP server (§14)
-are designed and not built.
+§4 and §9 are accepted (§13). Of the live loop (§14), the preview to a PNG is
+built; reload, the browser page and the MCP server are designed and not built.
 
 Iris is how a Ritz program draws a user interface. You describe what the
 screen *is* as a tree of components built from your state, and Iris works out
@@ -755,11 +755,13 @@ can be imported together.
 
 ## 14. The live loop
 
-Status: **designed (2026-12-25), not built.** The build cards are in §14.9.
+Status: **V0 is built: a scene to a PNG, headless** (`projects/iris-preview`,
+`jamz-preview`, `calc-preview`). The rest is designed (2026-12-25), not built.
+The build cards are in §14.9.
 
 The loop is: a person or an agent edits a `.ritz` view, and sees the real app
-redrawn, where they left it, within two seconds. Until V0 lands, seeing a
-change means building and booting the Prism image.
+redrawn, where they left it, within two seconds. V0 gives the redrawn app, in
+one of its scenes; "where they left it" is V1's.
 
 ### 14.1 Decisions
 
@@ -774,40 +776,42 @@ change means building and booting the Prism image.
 
 ### 14.2 Where the two seconds go
 
-A throwaway preview of jamz (its real app and theme, `AngeloFace` over
-JetBrains Mono, 392 nodes at 400 by 480) was built with ritz1 on a 64-core
-host that other builds held at a load of about 30 to 40:
+`jamz-preview --scene playing` (jamz's real app and theme, `AngeloFace` over
+JetBrains Mono, 400 by 480), built by `./rz build jamz --target-os linux` with
+ritz1 on a 64-core host at a load of 5:
 
-| Change, from the save to the PNG on disk | Objects at `-O2` (today) | At `-O0` |
-|---|---|---|
-| One line of `jamz/lib/app.ritz` | 5.3 to 6.2 s | **2.3 s** |
-| One line of `iris/lib/ui/node.ritz` | 5.4 to 6.4 s | 2.4 s |
-| Nothing | 0.35 s | 0.4 s |
+| Change, from the save to the PNG on disk | Median |
+|---|---|
+| One line of `jamz/lib/app.ritz` | **1.78 s** (five runs, 1.77 to 1.84) |
+| One line of `iris/lib/ui/node.ritz` | 1.82 s |
+| Nothing | 0.34 s |
 
-The two builds draw the same pixels. For scale, a first build of jamz's five
-targets, with ritz1 built and part of the shared object cache warm, took 18 s.
+With 32 busy loops beside it the first line takes 2.47 s, so a loaded host
+misses the target. A throwaway preview with its objects at `-O2` took 5.3 to
+6.2 s at a load of 30 to 40, and drew the same pixels.
 
-A view edit compiles 2 of the preview's 135 modules: the app, and the preview's entry,
-which is where every generic (`JamzApp`, `Ui`, `Host`) becomes code. That
-entry is nearly the whole cost:
+A view edit compiles 2 of the preview's modules: the app, and the preview's
+entry, which is where every generic (`JamzApp`, `Ui`, `Host`) becomes code.
+That entry is nearly the whole cost:
 
 | Step | Seconds |
 |---|---|
-| ritz1 on the entry (440 functions, 2 MB of IR) | 0.8 |
-| clang `-O2` on it, today | 3.4 |
-| rllvm `-O0` on it instead | 0.5 |
-| link | 0.07 |
-| `rz` with every object cached, its own work | about 0.5 |
-| `./rz`'s check that the compiler is current | 0.2 to 0.3 |
-| lay out, paint and encode the PNG: at `-O2` / at `-O0` | 0.02 / 0.09 |
+| ritz1 on the entry | 0.75 |
+| rllvm `-O0` on it (clang `-O2` took 3.4) | 0.38 |
+| `rz`'s own work: closure, keys, provenance | 0.24 |
+| `./rz`'s check that the compiler is current | 0.16 |
+| lay out, paint and encode the PNG | 0.15 |
+| link | 0.02 |
 
-So what stands between today and the target is one flag and then about 0.3 s:
+Two things keep it there:
 
-1. `rz` compiles every hosted module at `-O2` whatever the manifest says. A
-   preview's `[bin.<name>.flags]` gets `opt-level = 0`, which sends its
-   objects to rllvm.
-2. The supervisor runs `rz` itself and checks the compiler once, at start: 2.2 s.
-3. The rest comes from the half second `rz` spends with nothing to compile.
+1. A preview's `[bin.<name>.flags]` has `opt-level = 0`, which sends its
+   objects to rllvm. `rz` compiles every other hosted module at `-O2`.
+2. `rz` keys an import by its interface, not its source, so an edit in the body
+   of a plain function recompiles its own module and nothing that imports it.
+
+A supervisor that runs `rz` itself saves the compiler check, 0.16 s. Beyond
+that, the time is ritz1's and rllvm's on the entry.
 
 The cost of `-O0` is a slower app: about 12 ms for each input, and five times
 as long for a first frame. That is enough to look at and click through, but
@@ -822,18 +826,27 @@ fake devices.
 ```ritz
 # jamz's preview: its window over ramps and a sink that plays nothing.
 pub fn main(args: Span<StrView>) -> i32
-    run_preview(args, "jamz", jamz_theme(), [
-        Scene.new("stopped", stopped),
-        Scene.new("playing", playing).ticks(tick),
-        Scene.new("choosing a file", choosing),
-        Scene.new("a track that would not open", failed),
-    ])
+    var scenes: Scenes<Shown> = Scenes.new()
+    scenes.add(Scene.new("stopped", stopped))
+    scenes.add(Scene.new("playing", playing))
+    scenes.add(Scene.new("choosing a file", choosing))
+    scenes.add(Scene.new("a track that would not open", failed))
+    run_preview(args, "jamz", jamz_theme(), @scenes)
 ```
 
-`stopped` is a `fn() -> A`. A scene can also give `ticks`, the message that
-says time has passed; `answers`, what the app's own window does with a
-request such as jamz's file chooser; and `describe`, its State as text.
-A request with no `answers` is shown and does nothing.
+`stopped` is a `fn() -> A`. The scenes are added one by one because an array
+of a generic struct, `[Scene<A>]`, can't be written yet. An app that owns its
+pictures calls `run_preview_pictures`, one that draws canvases
+`run_preview_canvases`.
+
+With V1 a scene can also give `ticks`, the message that says time has passed;
+`answers`, what the app's own window does with a request such as jamz's file
+chooser; and `describe`, its State as text. A request with no `answers` is
+shown and does nothing.
+
+`jamz-preview --scene playing --size 400x480 --scale 2 --png x.png` draws one
+scene; `--list` names them. A package's test draws every scene and compares it
+with a PNG in its `test/golden/` (`iris_preview.golden`).
 
 The scenes are the package's to write because an app can't be made without
 its devices: `JamzApp<S, O, K>` needs an opener and a sink, and only jamz
@@ -841,7 +854,7 @@ knows a good fake. A scene is also the cheapest way back to a deep state,
 better than a long replay.
 
 `run_preview` is prism's `Host` on a `PreviewDisplay`, a `DisplayPort` whose
-buffers are memory and whose events come from the supervisor. So the preview
+buffers are memory and whose events come from its owner. So the preview
 takes the code path the desktop takes: configure, key mapping, the compose
 key, damage, size hints, close. It lives in `projects/iris-preview`, since
 Iris can't depend on prism.
@@ -969,7 +982,7 @@ be met by §14.2's steps, this is the decision to reopen.
 
 | Id | Card | Needs |
 |---|---|---|
-| V0 | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
+| V0, built | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
 | V1 | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
 | V2 | #7126: `iris.ui.check` | |
 | V3 | #7127: `iris-mcp` | V1, V2 |

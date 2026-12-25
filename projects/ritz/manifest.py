@@ -321,6 +321,15 @@ PACKAGE_SCHEMA = Table(
                             "pic": Value(BOOL, "Position-independent code.",
                                          (f"{MANIFEST_PY}::plan_binaries",),
                                          default="false"),
+                            "opt-level": Value(
+                                INTEGER, "LLVM optimisation level, 0-3, of "
+                                "this binary's objects. A hosted binary's are "
+                                "`-O2` without it, whatever the profile says; "
+                                "at 0 they are rllvm's, built in a fraction of "
+                                "the time. A freestanding binary's level is "
+                                "this in place of the profile's (a Harland "
+                                "program's is still at least 2).",
+                                (f"{MANIFEST_PY}::plan_binaries",)),
                         }, read_by=(f"{MANIFEST_PY}::plan_binaries",)),
                     })),
             (f"{MANIFEST_PY}::plan_binaries",)),
@@ -913,6 +922,7 @@ class BinaryConfig:
     code_model: str = ""         # LLC code model (e.g., "kernel")
     no_red_zone: bool = False    # Disable red zone (for kernels)
     stack_protector: bool = False  # Compiler's --stack-protector
+    opt_level: int | None = None  # [bin.NAME.flags] opt-level, when declared
     bin_sources: list[str] | None = None  # Per-binary source directories
     pic: bool = False            # Generate position-independent code (for PIE executables)
     link_runtime: bool = False   # Link with Ritz runtime (_start that calls main and sys_exit)
@@ -1220,6 +1230,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
             no_red_zone = flags_config.get("no-red-zone", False)
             stack_protector = flags_config.get("stack-protector", False)
             pic = flags_config.get("pic", False)
+            opt_level = flags_config.get("opt-level")
 
             # Parse runtime linking options
             # link_runtime: bool - link with Ritz runtime (_start)
@@ -1244,6 +1255,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
                 code_model=code_model,
                 no_red_zone=no_red_zone,
                 stack_protector=stack_protector,
+                opt_level=opt_level,
                 bin_sources=bin_sources,
                 pic=pic,
                 link_runtime=link_runtime,

@@ -21,3 +21,13 @@ player in a window on Prism.
 
 Alt+Up and Alt+Down move the row too, where the window manager passes them
 on. Prism's does not: Alt+arrows select a tile there.
+
+## Looking at the window
+
+`jamz-preview` draws the window on the Linux host, with no display or sound
+card, over fake tracks ([iris-preview](../iris-preview/README.md)):
+
+```bash
+./rz build jamz --target-os linux
+projects/jamz/build/debug/jamz-preview --scene playing --png x.png    # --list names the scenes
+```

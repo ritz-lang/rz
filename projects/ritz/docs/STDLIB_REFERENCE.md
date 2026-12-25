@@ -530,7 +530,8 @@ message bytes, and `Sha256` is plain data a caller can wipe.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Sha256.new()` | `fn() -> Sha256` | A hasher with nothing fed |
+| `Sha256.new()` | `fn() -> Sha256` | A hasher with nothing fed; it uses the CPU's SHA instructions when it has them |
+| `Sha256.portable()` | `fn() -> Sha256` | The same, using no optional CPU instruction |
 | `h.update(...)` | `fn(self: @&Sha256, bytes: [u8])` | Feed the next bytes; any split gives the same digest |
 | `h.finish()` | `fn(self: @Sha256) -> [32]u8` | The digest so far; pads a copy, so `h` may be fed more |
 
@@ -7465,10 +7466,11 @@ in `ucd/16.0.0`. Code points are `u32`, as in `ritzlib.utf8`. Failures are
 | `full_upper` / `full_lower` / `full_title` | `fn(cp: u32) -> Mapping` | Full mappings (one to three code points) |
 | `case_fold` | `fn(cp: u32) -> Mapping` | Default full case folding (C + F) |
 | `decimal_digit` | `fn(cp: u32) -> Option<u8>` | The `Nd` decimal value, or `None` |
-| `in_ranges` | `fn(ranges: [Range], cp: u32) -> bool` | True when `cp` is inside one of the ascending runs |
 
 `GeneralCategory` and its `abbreviation()` are in `ritzlib.unicode_categories`
-and re-exported here. A `Mapping` has `len()` and `get(i)`; a simple mapping
+and re-exported here. `ritzlib.unicode.ranges` has the tables' `Range { start, end }` and
+`in_ranges(ranges: [Range], cp: u32) -> bool`, true when `cp` is inside one of the
+ascending runs. A `Mapping` has `len()` and `get(i)`; a simple mapping
 is a `Mapping` of length one. Locale- and context-sensitive mappings (Turkish
 `i`, Lithuanian, final sigma) are not applied.
 
@@ -7542,7 +7544,7 @@ unlisted) of one code point.
 
 ```ritz
 import ritzlib.unicode.grapheme { GraphemeIter, grapheme_class, graphemes }
-import ritzlib.unicode_tables { GraphemeClass }
+import ritzlib.unicode.grapheme_tables { GraphemeClass }
 import ritzlib.strview { StrView }
 
 [[test]]

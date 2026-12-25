@@ -13,6 +13,7 @@ manager.
 | `lib/view.ritz` | `Calculator`, the `App<Msg>`: a display over a 4 by 5 grid of buttons, keys through `key_msg`, fixed size (`Resize.Fixed`) |
 | `lib/report.ritz` | `Report`: the lines calc prints on stdout, each once, as they change: `calc: shows N` (the display) and `calc: window WxH, fixed WxH` (the size given beside the size asked for) |
 | `src/main.ritz`, `src/window.ritz` | `/bin/calc`: the app on the prismd surface this process was granted on stdin, through `prism.apphost` |
+| `lib/preview.ritz`, `src/preview_main.ritz` | `calc-preview`: the window on the Linux host, one scene to a PNG ([iris-preview](../iris-preview/README.md)) |
 
 The calculator works to 34 digits and shows 16 (`DISPLAY_DIGITS`), so
 1 / 3 x 3 shows 1 and 0.1 + 0.2 shows 0.3.

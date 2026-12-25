@@ -15,7 +15,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { sandbox_path }
+import ritzlib.testlib { expect_read, expect_write, sandbox_path }
 import src.build_ctx { BuildContext, BuildFailure, BuildSpec, Built, remove_scratch }
 import src.build_exec {
     PrecompileFailure, build_bin, link_convenience, precompile_closures, valid_lib_name
@@ -181,6 +181,45 @@ fn write_fake_ritz1(dir: StrView, before_main: StrView) -> Option<String>
         return None
     Some(path)
 
+# The context that builds the package at `dir` with the ritz1 at `compiler`.
+fn app_context(dir: StrView, compiler: String, use_cache: bool) -> Option<BuildContext>
+    let root: String = match path_absolute("../ritz")
+        Ok(p) => p
+        Err(_) => return None
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let made: Result<BuildContext, String> = BuildContext.from_spec(BuildSpec {
+        pkg_dir: string_from(dir),
+        root: root,
+        compiler_name: "ritz1",
+        compiler_binary: Some(compiler),
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: path_join(dir, "build/debug"),
+        jobs: 1,
+        use_cache: use_cache,
+    })
+    let ctx: BuildContext = match made
+        Ok(c) => c
+        Err(_) => return None
+    if mkdir_all(ctx.out_dir.as_view()).is_err()
+        return None
+    Some(ctx)
+
+# Build the one [[bin]] of `ctx`'s package, as its ritz.toml plans it now.
+# None when the manifest does not plan one.
+fn build_app_bin(ctx: @BuildContext) -> Option<Result<Built, BuildFailure>>
+    let manifest: Manifest = match manifest_load(ctx.pkg_dir.as_view())
+        Ok(m) => m
+        Err(_) => return None
+    let plan: BinaryPlan = plan_binaries(ctx.pkg_dir.as_view(), manifest.package())
+    let bins: Span<BinaryTarget> = plan.buildable()
+    if bins.len != 1
+        return None
+    var memo: ProvMemo = ProvMemo.new()
+    Some(build_bin(ctx, span_at<BinaryTarget>(@bins, 0), @&memo))
+
 # Build `app` from the package `write_app_package` lays out in a fresh
 # sandbox `name`, compiling with a ritz1 that runs `before_main` first. The
 # outcome, and whether the binary exists afterwards.
@@ -190,37 +229,8 @@ fn build_app(name: StrView, before_main: StrView) -> Option<(bool, bool)>
     if not write_app_package(dir.as_view())
         return None
     let compiler: String = write_fake_ritz1(dir.as_view(), before_main)?
-    let root: String = match path_absolute("../ritz")
-        Ok(p) => p
-        Err(_) => return None
-    var sources: Vec<String> = vec_new<String>()
-    sources.push(string_from("src"))
-    let made: Result<BuildContext, String> = BuildContext.from_spec(BuildSpec {
-        pkg_dir: string_from(dir.as_view()),
-        root: root,
-        compiler_name: "ritz1",
-        compiler_binary: Some(compiler),
-        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
-        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
-        sources: sources,
-        out_dir: path_join(dir.as_view(), "build/debug"),
-        jobs: 1,
-        use_cache: false,
-    })
-    let ctx: BuildContext = match made
-        Ok(c) => c
-        Err(_) => return None
-    if mkdir_all(ctx.out_dir.as_view()).is_err()
-        return None
-    let manifest: Manifest = match manifest_load(dir.as_view())
-        Ok(m) => m
-        Err(_) => return None
-    let plan: BinaryPlan = plan_binaries(dir.as_view(), manifest.package())
-    let bins: Span<BinaryTarget> = plan.buildable()
-    if bins.len != 1
-        return None
-    var memo: ProvMemo = ProvMemo.new()
-    let built: bool = build_bin(@ctx, span_at<BinaryTarget>(@bins, 0), @&memo).is_ok()
+    let ctx: BuildContext = app_context(dir.as_view(), compiler, false)?
+    let built: bool = build_app_bin(@ctx)?.is_ok()
     let binary: String = path_join(ctx.out_dir.as_view(), "app")
     let exists: bool = is_file(binary.as_view())
     let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
@@ -248,4 +258,53 @@ fn test_build_bin_refuses_to_link_sources_that_changed_while_it_compiled() -> i3
             assert not outcome.1, "no binary is left to be taken for current"
         None =>
             assert false, "the package and the fake ritz1 are laid out"
+    0
+
+# What building `app` did.
+enum AppBuild
+    Reused
+    Rebuilt
+    Failed
+
+# Rewrites `ctx`'s ritz.toml so `app` declares `flags`, then builds it.
+[[test_helper]]
+fn build_with_flags(ctx: @BuildContext, flags: StrView) -> AppBuild
+    let toml: String = path_join(ctx.pkg_dir.as_view(), "ritz.toml")
+    var text: String = string_from("[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+    text.push_str("sources = [\"src\"]\n\n[[bin]]\nname = \"app\"\nentry = \"main::main\"\n")
+    text.push_str("\n[bin.app.flags]\n")
+    text.push_str(flags)
+    expect_write(toml.as_view(), text.as_view())
+    match build_app_bin(ctx)
+        Some(outcome) =>
+            match outcome
+                Ok(built) => if built.reused then AppBuild.Reused else AppBuild.Rebuilt
+                Err(_) => AppBuild.Failed
+        None =>
+            assert false, "the manifest plans app"
+            AppBuild.Failed
+
+[[test]]
+fn test_a_changed_opt_level_rebuilds_a_hosted_bin_and_an_unchanged_one_reuses_it() -> i32
+    let dir: String = sandbox_path("build_exec", "level")
+    let _cleared: bool = remove_dir_all(dir.as_view()).is_ok()
+    defer remove_dir_all(dir.as_view())
+    assert write_app_package(dir.as_view()), "the package"
+    let compiler: String = match path_absolute("../ritz/ritz1/build/ritz1")
+        Ok(p) => p
+        Err(_) => string_from("")
+    let ctx: BuildContext = match app_context(dir.as_view(), compiler, true)
+        Some(c) => c
+        None =>
+            assert false, "a build context"
+            return 1
+    assert build_with_flags(@ctx, "") == AppBuild.Rebuilt, "a first build"
+    assert build_with_flags(@ctx, "opt-level = 2\n") == AppBuild.Reused, "2 is the default"
+    assert build_with_flags(@ctx, "opt-level = 0\n") == AppBuild.Rebuilt, "another level"
+    assert build_with_flags(@ctx, "opt-level = 0\n") == AppBuild.Reused, "the same level"
+    let manifest: String = path_join(ctx.out_dir.as_view(), "app.manifest.json")
+    let record: String = expect_read(manifest.as_view())
+    assert record.contains("\n \"opt_level\": 0,\n"), "the record names the level"
+    assert build_with_flags(@ctx, "") == AppBuild.Rebuilt, "back to the default"
+    assert build_with_flags(@ctx, "opt-level = 4\n") == AppBuild.Failed, "4 is no level"
     0

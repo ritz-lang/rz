@@ -1,11 +1,11 @@
 """-O2 on one large function or module stays near linear.
 
 Each module is shaped like ritz0's output for one big monomorphized
-function: many private aggregates, many blocks, many internal functions.
-A pass that rescans the function per instruction or per block, or the
-module per function, takes minutes on these; the build gives an object
-compile 300 seconds. Each case must compile inside BUDGET_S and print what
-the program computes.
+function: many private aggregates, many blocks, many internal functions, many
+named types. A pass that rescans the function per instruction or per block, or
+the module per function or per type, takes minutes on these; the build gives an
+object compile 300 seconds. Each case must compile inside BUDGET_S and print
+what the program computes.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import pytest
 from test_opt import HEAD, PRINTF, printed, run_linked
 
 BUDGET_S = 30
+TYPE_USERS = 40
 
 
 def main_printing(fn: str) -> str:
@@ -74,10 +75,27 @@ def many_functions(n: int) -> str:
     return "\n".join(parts) + "\n" + main_printing("many")
 
 
+def many_types(n: int) -> str:
+    """n named structs; TYPE_USERS functions each step through a field of the last 1000."""
+    lines = [f"%T{i} = type {{ i64, i64 }}" for i in range(n)]
+    for k in range(TYPE_USERS):
+        lines += [f"define void @use{k}(ptr %p) noinline {{", "entry:"]
+        for i in range(n - 1000, n):
+            lines += [f"  %f{i} = getelementptr %T{i}, ptr %p, i32 0, i32 1",
+                      f"  store i64 {k}, ptr %f{i}"]
+        lines += ["  ret void", "}"]
+    lines += ["define i64 @many(i64 %a) noinline {", "entry:", "  %s = alloca %T0",
+              f"  call void @use{TYPE_USERS - 1}(ptr %s)",
+              "  %f = getelementptr %T0, ptr %s, i32 0, i32 1", "  %v = load i64, ptr %f",
+              "  %r = add i64 %v, %a", "  ret i64 %r", "}"]
+    return "\n".join(lines) + "\n" + main_printing("many")
+
+
 CASES = [
     pytest.param(many_aggregates, 800, 3 + 800, id="aggregates"),
     pytest.param(many_blocks, 1000, 4 * 9, id="blocks"),
     pytest.param(many_functions, 6000, 3 + 5999, id="functions"),
+    pytest.param(many_types, 200000, 3 + TYPE_USERS - 1, id="types"),
 ]
 
 
