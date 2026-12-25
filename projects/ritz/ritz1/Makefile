@@ -99,6 +99,7 @@ SOURCES = \
 	emitter_const_link \
 	emitter_linkage \
 	emitter_demand \
+	instance_share \
 	emitter_stmt_parts \
 	emitter_abi \
 	emitter_dest \

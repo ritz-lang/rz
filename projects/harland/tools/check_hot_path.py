@@ -30,8 +30,9 @@ RITZ = ROOT / "projects" / "ritz"
 SYSTEM = HARLAND / "system"
 IR_DIR = SYSTEM / "build" / "debug" / "obj"
 
-# The passes netd runs per wake: every instance of each is a root.
-ROOTS = re.compile(r"^NetSvc\$.*_(service|poll|poll_phased)$")
+# The passes netd runs per wake: every instance of each is a root. ritz1's
+# symbol for an instance ends in 16 hex digits of a digest of its code.
+ROOTS = re.compile(r"^NetSvc\$.*_(service|poll|poll_phased)(__[0-9a-f]{16})?$")
 
 _NAME = r'(?:"[^"]*"|[-\w.$]+)'
 _DEFINE = re.compile(r"^define\b[^@]*@(" + _NAME + r")\(")

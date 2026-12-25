@@ -622,7 +622,7 @@ def test_receiver_program(request, tmp_path, compiler, name):
     if name == "span_param_ritzlib":
         # Its `is_empty` and `slice` mean what the built-ins do, so the exit
         # status can't tell them apart: the calls in the IR can.
-        ir = (tmp_path / "main.ll").read_text()
+        ir = test_ir.plain_instances((tmp_path / "main.ll").read_text())
         # `impl<T> Span<T>` holds these, so the specialised
         # methods are `Span$u8_is_empty` / `Span$u8_slice`.
         for fn in ("Span$u8_is_empty", "Span$u8_slice"):

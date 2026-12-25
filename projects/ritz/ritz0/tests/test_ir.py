@@ -37,6 +37,17 @@ def strip(name: str) -> str:
     return re.sub(r'__[0-9a-f]{8}(?:[0-9a-f]{8})?$', '', name)
 
 
+_INSTANCE_SYMBOL = re.compile(
+    r'(@"?(?:[\w.]*\$[\w.$]*?|\w+__from))__[0-9a-f]{16}\b')
+
+
+def plain_instances(ir: str) -> str:
+    """`ir` with each generic instance, and each generated `E__from`, under its
+    written name.  ritz1's symbol for one ends in 16 hex digits of a digest of
+    its code (`Vec$u8_push__<16 hex>`), which a test of the name reads past."""
+    return _INSTANCE_SYMBOL.sub(r"\1", ir)
+
+
 def define_text(ir: str, name: str) -> str:
     """`name`'s whole `define ... { ... }` in `ir`, closing `}` included."""
     m = re.search(r'^define\b[^\n]*' + symbol(name) + r'\(.*?^\}',

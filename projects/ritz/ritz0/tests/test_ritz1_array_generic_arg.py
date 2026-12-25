@@ -20,6 +20,7 @@ import re
 
 import pytest
 
+import test_ir
 import test_ritz1_for_header as for_header
 
 compile_with = for_header.compile_with
@@ -186,7 +187,7 @@ def test_mangled_names(compile_with, compiler):
     """
     comp, ll, _ = compile_with(compiler, "names", FIRST)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = test_ir.plain_instances(ll.read_text())
     defined = set(re.findall(r'define [^@]*@"?(first[^"(]*)', ir))
     assert defined == {"first$ptr_arr2_i8", "first$ptr_arr3_i64"}
     assert "IntLit" not in ir and "span=" not in ir

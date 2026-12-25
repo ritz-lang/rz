@@ -109,6 +109,7 @@ def _the_roots_are_every_instances_passes(hot, _tmp):
         "NetSvc$VirtioNic_NetdClock_ShmWake_service",
         "NetSvc$E1000eNic_MmioRegs_NetdClock_ShmWake_poll",
         "NetSvc$LoopNic_ManualClock_CountWake_poll_phased",
+        "NetSvc$LoopNic_ManualClock_CountWake_poll__0123456789abcdef",
     ]
     assert all(hot.ROOTS.match(n) for n in names)
     assert not hot.ROOTS.match("NetSvc$VirtioNic_NetdClock_ShmWake_deadline")

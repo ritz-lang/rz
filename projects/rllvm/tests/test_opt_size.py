@@ -110,3 +110,77 @@ def test_o2_twice_is_byte_identical(rllvm_bin, tmp_path):
         assert compiled.returncode == 0, compiled.stderr
         assert out.stat().st_size > 0
     assert first.read_bytes() == second.read_bytes()
+
+
+ONE_DEFINITION = """\
+$unused = comdat any
+define linkonce_odr i32 @unused() noinline comdat {
+entry:
+  ret i32 1
+}
+
+$once = comdat any
+define linkonce_odr i32 @once(i32 %x) comdat {
+entry:
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+
+$called = comdat any
+define linkonce_odr i32 @called(i32 %x) noinline comdat {
+entry:
+  %r = mul i32 %x, 3
+  ret i32 %r
+}
+
+$twin = comdat any
+define linkonce_odr i32 @twin(i32 %x) noinline comdat {
+entry:
+  %r = mul i32 %x, 3
+  ret i32 %r
+}
+
+$taken = comdat any
+define linkonce_odr i32 @taken(i32 %x) noinline comdat {
+entry:
+  %r = mul i32 %x, 3
+  ret i32 %r
+}
+
+$weak = comdat any
+define weak_odr i32 @weak() noinline comdat {
+entry:
+  ret i32 4
+}
+
+@slot = global ptr @taken
+
+define i32 @main() {
+entry:
+  %a = call i32 @once(i32 1)
+  %b = call i32 @called(i32 %a)
+  %c = call i32 @twin(i32 %b)
+  %f = load ptr, ptr @slot
+  %d = call i32 %f(i32 %c)
+  ret i32 %d
+}
+"""
+
+
+def test_a_one_definition_copy_nothing_names_is_dropped(rllvm_bin, tmp_path):
+    """Each object that uses a `linkonce_odr` function defines it, so a copy
+    this object no longer names (never called, inlined at every call, or folded
+    into its twin) is no other object's loss.  A `weak_odr` one is: another
+    object may only declare it."""
+    src = tmp_path / "odr.ll"
+    src.write_text(ONE_DEFINITION)
+    names = {}
+    for level in ("-O0", "-O2"):
+        obj = tmp_path / f"odr{level}.o"
+        compiled = run([rllvm_bin, "-c", level, str(src), "-o", str(obj)])
+        assert compiled.returncode == 0, compiled.stderr
+        names[level] = defined(obj)
+        status, _ = run_linked(obj, tmp_path / f"odr{level}")
+        assert status == 54
+    assert names["-O2"] == {"called", "taken", "weak", "slot", "main"}
+    assert names["-O0"] == names["-O2"] | {"unused", "once", "twin"}

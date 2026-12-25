@@ -6057,12 +6057,23 @@ fn main() -> i32
     c.wrap().v.v - 9
 ```
 
-An instance is each object's own copy, so ritz1 writes one into an object only
-when that object's code reaches it: the functions the file defines are lowered
-first, then the instances they call, then the ones those call. A trait impl's
+Every object that uses an instance defines it, so ritz1 writes one into an
+object only when that object's code reaches it: the functions the file defines
+are lowered first, then the instances they call, then the ones those call. A trait impl's
 method at an instance nothing in the object drops, indexes or calls is checked
 but not lowered, and its callees are not linked (AGAST #7089). ritz0 lowers
 every instance it specialises.
+
+A program links one copy of an instance, however many of its objects define it
+(AGAST #7092). In ritz1's IR the symbol is the mangled name and a digest of the
+instance's code, `first$i64_Vec_i64__<16 hex digits>`: the body, the layouts and
+constants it uses, and every function of its own object it reaches. Objects
+whose copies are the same code agree on the symbol and the linker keeps one;
+copies that differ, as those for two files' own types `Box` do (§15.3), are two
+symbols. An instance that reaches a variable only its object can name is that
+object's own. ritz0 gives every object its own copy. Which copy a program runs
+can't be observed, except that two objects may see one address for an instance
+or two.
 
 ### 11.5 Trait Bounds
 
@@ -8302,9 +8313,9 @@ only where two enums that the file sees both declare it, not because an enum
 some import uses privately declares one too. A method's symbol is `T_m`
 with a key of its type's declaration text, and of its file for a private type,
 so two types of one name in one program may each have a method of one name. A
-generic's instance is its own object's copy, and a generated
-`E.from` carries its enum's file in its symbol, so neither is shared between
-the two types.
+generic's instance for one of them and its instance for the other are shared
+only if they are the same code (§11.4), and so is a generated `E.from`, so
+neither type ever runs the other's.
 
 ### 15.4 Re-exports
 

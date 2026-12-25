@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+import test_ir
 
 from ritz0_inproc import run_ritz0
 
@@ -228,6 +229,7 @@ def test_ritz1_mangles_on_every_type_arg(ritz1_bin, tmp_path):
     """`second<i64, i32>` instantiates `second$i64_i32` — ritz0's and §11.4's
     spelling (ritz1 said `second$i64$i32` until AGAST #3446)."""
     ir = _compiled_ir("ritz1_bootstrap", tmp_path, "second_ir", GENERIC_CALLS["ticket_second"])
+    ir = test_ir.plain_instances(ir)
     assert re.search(r"define[^\n]*@second\$i64_i32\(", ir), ir[:3000]
     assert re.search(r"call[^\n]*@second\$i64_i32\(", ir), ir[:3000]
 
@@ -239,6 +241,7 @@ def test_ritz1_forwarding_instantiates_only_concrete(ritz1_bin, tmp_path):
     ir = _compiled_ir(
         "ritz1_bootstrap", tmp_path, "fwd_ir", GENERIC_CALLS["forwarded_params"]
     )
+    ir = test_ir.plain_instances(ir)
     assert re.search(r"define[^\n]*@second\$i64_i32\(", ir), ir[:3000]
     assert "second$i64_B" not in ir, ir[:3000]
 

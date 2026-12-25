@@ -45,6 +45,7 @@ kernel:
 	@mkdir -p $(BUILD_DIR)
 	@cp build/debug/harland.elf $(KERNEL)
 	@python3 -I tools/kernel_headroom.py build/debug/harland.elf
+	@python3 -I tools/instance_copies.py build/debug/harland.elf
 	@cp build/debug/BOOTX64.EFI $(BOOTLOADER)
 
 # Build bootable ISO with GRUB (for kernel testing)

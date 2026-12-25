@@ -28,6 +28,7 @@ import subprocess
 
 import pytest
 
+import test_ir
 from test_ritz1_builtin_struct_shadow import _run_pkg
 
 # The ticket's repro: field spelled with the alias, call spelled with the alias.
@@ -243,7 +244,7 @@ def test_ritz1_alias_call_suffix_is_target(ritz1_bin, tmp_path, form):
         timeout=300,
     )
     assert comp.returncode == 0 and ll.exists(), comp.stdout + comp.stderr
-    ir = ll.read_text()
+    ir = test_ir.plain_instances(ll.read_text())
     want, unwanted = SPELLING_SYMBOLS[form]
     assert f"@{want}(" in ir, f"no call to {want}"
     assert f"@{unwanted}(" not in ir, f"{unwanted} mangled by alias name"

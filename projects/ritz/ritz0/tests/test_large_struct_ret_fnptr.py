@@ -23,6 +23,7 @@ import re
 
 import pytest
 
+import test_ir
 from test_large_struct_param import BIG_T, MID, _ll
 from test_ritz1_large_struct_ret import _assert_no_libc_mem, _link_run, _o2_object
 
@@ -204,9 +205,7 @@ pub fn main() -> i32
 @pytest.mark.integration
 def test_indexed_callee_survives_generic_clone(ritz1_bin, tmp_path):
     ll = _ll("ritz1_bootstrap", tmp_path, "generic_indexed", GENERIC_INDEXED)
-    text = ll.read_text()
-    body = text.split("define internal i32 @apply_indexed$i64(", 1)[1]
-    body = body.split("\n}", 1)[0]
+    body = test_ir.define_text(ll.read_text(), "apply_indexed$i64")
     assert re.search(r"call i32 %[\w.]+\(i32 ", body), body
     exe = tmp_path / "generic_indexed_ritz1"
     assert _link_run([_o2_object(ll)], exe, with_start=True) == 42

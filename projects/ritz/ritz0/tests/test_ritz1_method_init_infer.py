@@ -27,6 +27,7 @@ import subprocess
 
 import pytest
 
+import test_ir
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT, _run_pkg
 
 PROGRAMS = {
@@ -317,6 +318,7 @@ def test_ritz1_method_init_local_wants_only_its_instance(ritz1_bin, tmp_path):
         env=dict(os.environ, RITZ_PATH=str(RITZ_ROOT)),
     )
     assert comp.returncode == 0, comp.stderr[-2000:]
-    defined = set(re.findall(r'^define [^@]*@"?([\w$]+)', ll.read_text(), re.M))
+    ir = test_ir.plain_instances(ll.read_text())
+    defined = set(re.findall(r'^define [^@]*@"?([\w$]+)', ir, re.M))
     assert "Vec$i32_pop" in defined
     assert "Vec$i64_pop" not in defined, "pop wanted on every Vec instance"

@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+import test_ir
 
 from ritz0_inproc import run_ritz0
 from test_ref_into_value import _assert_refused
@@ -279,7 +280,7 @@ def test_ritz1_generic_call_suffix_is_nested_type(ritz1_bin, tmp_path):
     ir = _compiled_ir(
         "ritz1_bootstrap", tmp_path, "gencall_ir", RUNNABLE["generic_call_type_arg"]
     )
-    assert "@make$Box_i64(" in ir, ir[:3000]
+    assert "@make$Box_i64(" in test_ir.plain_instances(ir), ir[:3000]
 
 
 # --- multi-parameter generic structs -------------------------
@@ -531,6 +532,7 @@ def test_multi_arg_names_join_args_with_underscore(ritz1_bin, tmp_path, compiler
     # ritz0 quotes names containing `$` and prefixes its struct types with
     # `struct.<module>.`; ritz1 does neither.
     bare = re.sub(r"%struct\.[A-Za-z0-9_]+\.", "%", ir.replace('"', ""))
+    bare = test_ir.plain_instances(bare)
     for name in SPEC_MANGLE_NAMES:
         assert name in bare, f"{compiler}: no {name}\n{ir[:3000]}"
     assert not re.search(r"[@%][A-Za-z_][A-Za-z0-9_]*\$[A-Za-z0-9_]*\$", bare), ir[:3000]

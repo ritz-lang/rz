@@ -504,7 +504,7 @@ class TestRitz1Compiler:
         lib = proj / "lib.ritz"
         lib.write_text(LIB.replace(*BODY_EDITS["generic_call"]))
         _ritz1(lib, tmp_path / "lib.ll")
-        ir = (tmp_path / "lib.ll").read_text()
+        ir = test_ir.plain_instances((tmp_path / "lib.ll").read_text())
         assert re.search(r"^define .*@plain\(", ir, re.M)
         assert re.search(r"^define .*@Pair_sum__[0-9a-f]{16}\(", ir, re.M)
         assert re.search(r"^define .*@ident\$i32\(", ir, re.M)
@@ -538,9 +538,9 @@ class TestRitz1Compiler:
     def test_generic_import_body_still_instantiated(self, proj, store, tmp_path, sym):
         """Kept bodies: generic fns and methods of generic impls."""
         _ritz1(proj / "main.ritz", tmp_path / "main.ll")
-        ir = (tmp_path / "main.ll").read_text()
-        # Each object's own copy.
-        m = re.search(r"^define internal i64 @%s\(.*?^}" % re.escape(sym),
+        ir = test_ir.plain_instances((tmp_path / "main.ll").read_text())
+        # Defined here too: the linker keeps one of the objects' copies.
+        m = re.search(r"^define linkonce_odr i64 @%s\(.*?^}" % re.escape(sym),
                       ir, re.M | re.S)
         assert m, sym
         # The real body: returns a loaded value, not a placeholder.

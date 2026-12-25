@@ -1,7 +1,7 @@
 """ritz1 lowers a generic's instance only in an object whose code reaches it.
 
-An instance is `internal`: each object that uses one has its own copy, and
-nothing outside the object can name it.  ritz1 still lowered every instance
+Each object that uses an instance has its own copy, so nothing outside the
+object needs it to define one.  ritz1 still lowered every instance
 monomorphisation made: a trait impl is specialised whole for every instance
 of its type, and a type named only in an imported signature is an instance
 too.  Across one OS image build 67% of the function definitions ritz1 wrote
@@ -12,7 +12,7 @@ instances their IR names, then the ones those name.  What nothing reaches is
 never lowered, so its callees are not linked either.
 
 The `E.from` generated for an enum with an integer type (§10.4) is the same
-kind of function, an `internal` copy in each object: ritz1 wrote one for
+kind of function, a copy in each object: ritz1 wrote one for
 every such enum of the closure, 6,401 of them and 11% of that build's IR, and
 it too is lowered only where the object's code calls it.
 
@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+import test_ir
 
 from ritz0_inproc import run_ritz0
 
@@ -177,7 +178,7 @@ def _run(compiler, tmp_path, names):
 
 def _instances(ll):
     """The generic instances `ll` defines: the functions with `$` in their name."""
-    return {name for name in DEFINED.findall(ll.read_text()) if "$" in name}
+    return {name for name in DEFINED.findall(test_ir.plain_instances(ll.read_text())) if "$" in name}
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -215,7 +216,7 @@ def test_the_owner_of_a_generic_defines_no_instance_it_does_not_use(compiler, tm
 
 def _conversions(ll):
     """The generated `E.from` functions `ll` defines."""
-    return {name for name in DEFINED.findall(ll.read_text()) if name.endswith("__from")}
+    return {name for name in DEFINED.findall(test_ir.plain_instances(ll.read_text())) if name.endswith("__from")}
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
