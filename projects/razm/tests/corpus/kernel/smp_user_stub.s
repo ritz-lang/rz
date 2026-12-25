@@ -45,6 +45,11 @@
 # MODE_POOL_WRITE: waits for the reader, appends 9 bytes to /home/smp-fs,
 # closes it, and is done (role 1). Exits 0 when the calls succeeded.
 #
+# MODE_DISPLAY: the display session's pointer path once each: FbEpoch,
+# InputPoll, InputRead into a buffer on the stack and FbPresent of one
+# pixel. The stub holds no DISPLAY or INPUT capability, so the last three
+# answer Perm: only where each ran is under test. Exits 0.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
@@ -56,6 +61,10 @@
 .equ SYS_FSTAT,           0x106
 .equ SYS_LSTAT,           0x11B
 .equ SYS_CLOCK_GETTIME,   0x502
+.equ SYS_FB_EPOCH,        0x703
+.equ SYS_FB_PRESENT,      0x707
+.equ SYS_INPUT_POLL,      0x806
+.equ SYS_INPUT_READ,      0x807
 .equ SYS_SHM_WAIT,        0xA02
 .equ SYS_SHM_NOTIFY,      0xA03
 .equ SYS_SMP_USER,        0xF03
@@ -83,6 +92,7 @@
 .equ MODE_FS,             7
 .equ MODE_POOL_READ,      8
 .equ MODE_POOL_WRITE,     9
+.equ MODE_DISPLAY,        10
 .equ FS_N,                4
 .equ POOL_PATH_LEN,       12
 .equ POOL_READ,           4
@@ -116,6 +126,8 @@ smp_user_stub_start:
     je .Lsmp_pool_read
     cmpq $MODE_POOL_WRITE, %r12
     je .Lsmp_pool_write
+    cmpq $MODE_DISPLAY, %r12
+    je .Lsmp_display
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -320,6 +332,27 @@ smp_user_stub_start:
 .Lsmp_clock_bad:
     addq $16, %rsp
     movl $1, %r14d
+    jmp .Lsmp_user_exit
+
+# FbEpoch, InputPoll, InputRead into the 16 bytes at rsp, and FbPresent of
+# the pixel at (0, 0). Their answers are not looked at.
+.Lsmp_display:
+    subq $16, %rsp
+    movl $SYS_FB_EPOCH, %eax
+    syscall
+    movl $SYS_INPUT_POLL, %eax
+    syscall
+    movl $SYS_INPUT_READ, %eax
+    movq %rsp, %rdi
+    syscall
+    movl $SYS_FB_PRESENT, %eax
+    xorl %edi, %edi
+    xorl %esi, %esi
+    movl $1, %edx
+    movl $1, %r10d
+    syscall
+    addq $16, %rsp
+    xorl %r14d, %r14d
     jmp .Lsmp_user_exit
 
 # One read of clock %edi into the timespec at %rbx, reported with

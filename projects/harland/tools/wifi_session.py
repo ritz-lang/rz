@@ -46,6 +46,7 @@ RADIO_OURS = b"[wifid] the radio is ours"
 # the services say about a new one.
 RESOLVD_SETTLED = b"[resolvd] lease servers:"
 RESTART_STATUS = "/tmp/restart-status"
+RESTART_OVER = "restart-over"
 SVCD_NETD = re.compile(rb"\[svcd\] (?:re)?started netd pid (\d+)")
 
 # What test_wifi_boot.sh's access point sends: name as `wifi` prints it,
@@ -145,7 +146,10 @@ class Session:
         self.con.type_line(f"svc restart netd ; echo $? > {RESTART_STATUS}")
         if not self.radio_under_svcd(starts + 1):
             return
-        self.con.type_line("")
+        # The restart's own prompt may come before or after the services have
+        # settled: the prompt that counts is the one after this echo's output.
+        self.con.type_line(f"echo {RESTART_OVER}")
+        self.con.expect(f"\n{RESTART_OVER}".encode(), self.timeout)
         self.con.expect(PROMPT, self.timeout)
         self.run(f"cat {RESTART_STATUS}", "svc restarted netd", lambda ls: ls == ["0", "status 0"])
         self.networks()
