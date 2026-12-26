@@ -13,7 +13,9 @@ import ritzlib.strview { StrView }
 import ritzlib.testlib { expect_fixture_file }
 
 import audio.decoder { AudioFormat, Decoder, DecodeError }
-import audio.vorbis { VorbisDecoder, VorbisSynth, playable_ident, vorbis_format, vorbis_header }
+import audio.vorbis {
+    HEADER_PACKETS, VorbisDecoder, VorbisSynth, playable_ident, vorbis_format, vorbis_header
+}
 import audio.vorbis_bits { VorbisBits }
 import audio.vorbis_codebook { VorbisError }
 import audio.vorbis_residue { ResidueChannels, ResidueScratch, decode_residue }
@@ -28,6 +30,14 @@ const LENGTH_LEN: i64 = 4
 const IDENT_CHANNELS_AT: i64 = 11
 const IDENT_RATE_AT: i64 = 12
 const TAU: f64 = 6.28318530717958647692
+# A long block's output, at most 3/4 of 8192 frames of two channels.
+const PACKET_SAMPLES: i64 = 12288
+# Two long blocks' output in two channels: past where a block skipped
+# could reach.
+const SEEK_SAMPLES: i64 = 4096
+const SEEK_STEP: i64 = 61
+const ALL_SAMPLES: i64 = 1 << 30
+const STEREO: i64 = 2
 # libvorbis decodes in single precision; this decoder in double.
 const TOLERANCE: i64 = 1
 
@@ -206,6 +216,48 @@ fn synth_of(file: @PacketFile) -> VorbisSynth
     var setup: VorbisSetup = parse_vorbis_setup(file.packets[2], @ident).unwrap()
     setup.modes.push(Mode { long_block: false, mapping: 0 })
     VorbisSynth.new(setup)
+
+
+# Up to `most` samples from frame `target` on of `file`'s audio, its
+# packets decoded from the first by `decode_skipping`, told how far `target`
+# still is, as a seek does. From frame 0, that decodes straight through.
+fn samples_from(file: @PacketFile, target: i64, most: i64) -> Vec<i16>
+    let ident: VorbisIdent = parse_vorbis_ident(file.packets[0]).unwrap()
+    let channels: i64 = ident.channels
+    var synth: VorbisSynth = VorbisSynth.new(parse_vorbis_setup(file.packets[2], @ident).unwrap())
+    var out: Vec<i16> = vec_new<i16>()
+    var buf: [PACKET_SAMPLES]i16 = [0; PACKET_SAMPLES]
+    var at: i64 = 0
+    for i in HEADER_PACKETS..file.packets.len
+        match synth.decode_skipping(file.packets[i], target - at)
+            Ok(_) => pass
+            Err(_) => return out
+        if at < target
+            at += synth.skip(target - at)
+        if at == target
+            let frames: i64 = synth.take(@buf, synth.left())
+            for s in 0..(frames * channels)
+                if out.len() == most
+                    return out
+                out.push(buf[s])
+    out
+
+
+# Every SEEK_STEP frames, so the targets fall at every offset into short and
+# long blocks and just past each block's reach.
+[[test]]
+fn test_vorbis_decode_skipping_gives_the_samples_decoding_through_does() -> i32
+    let raw: String = expect_fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    let all: Vec<i16> = samples_from(@file, 0, ALL_SAMPLES)
+    var target: i64 = 0
+    while (target * STEREO) + SEEK_SAMPLES <= all.len()
+        let got: Vec<i16> = samples_from(@file, target, SEEK_SAMPLES)
+        assert got.len() == SEEK_SAMPLES, "a whole window after the target"
+        for i in 0..SEEK_SAMPLES
+            assert got[i] == all[target * STEREO + i], "the samples decoding through gives"
+        target += SEEK_STEP
+    0
 
 
 [[test]]
@@ -397,14 +449,15 @@ fn test_vorbis_first_packet_gives_no_output() -> i32
     0
 
 
-[[test]]
-fn test_imdct_matches_its_definition() -> i32
-    let n: i64 = 64
+# The inverse MDCT of `n` samples against its definition, on coefficients
+# with every sign and size.
+[[test_helper]]
+fn imdct_matches_its_definition(n: i64)
     var t: Imdct = Imdct.new(n)
-    var coeffs: [32]f64 = [0.0; 32]
+    var coeffs: Vec<f64> = vec_zeroed<f64>(n / 2)
     for k in 0..(n / 2)
         coeffs[k] = ((k * 7 % 11) as f64) - 5.0
-    var out: [64]f64 = [0.0; 64]
+    var out: Vec<f64> = vec_zeroed<f64>(n)
     t.inverse(@coeffs, @out)
     for s in 0..n
         var want: f64 = 0.0
@@ -414,6 +467,13 @@ fn test_imdct_matches_its_definition() -> i32
             want += coeffs[k] * cos(phase)
         let d: f64 = out[s] - want
         assert d < 0.000001 and d > -0.000001, "y[t] = sum of X[k] cos(...)"
+
+
+[[test]]
+fn test_imdct_matches_its_definition() -> i32
+    imdct_matches_its_definition(4)
+    imdct_matches_its_definition(64)
+    imdct_matches_its_definition(256)
     0
 
 

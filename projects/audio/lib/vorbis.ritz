@@ -135,13 +135,29 @@ impl VorbisSynth
     # holds; 0 for the first packet. Err leaves the decoder as it was, so
     # the caller may drop the packet and go on.
     pub fn decode(self: @&VorbisSynth, packet: [u8]) -> Result<i64, VorbisError>
+        self.decode_skipping(packet, 0)
+
+    # `decode`, for a caller that will skip the next `skip` frames of output,
+    # as a seek does. A packet whose output, and whatever the next packet
+    # gives, lies within them is only parsed, not synthesized: its frames are
+    # counted for `skip` but `pcm` does not hold them. The output from frame
+    # `skip` on is the same as `decode` gives.
+    pub fn decode_skipping(self: @&VorbisSynth, packet: [u8], skip: i64) -> Result<i64, VorbisError>
         var r: VorbisBits = VorbisBits.new(packet)
         let shape: BlockShape = self.read_shape(@&r)?
         let mapping_at: i64 = self.setup.modes[shape.mode].mapping
         self.decode_spectrum(@&r, mapping_at, shape.n)?
+        let frames: i64 = overlap_frames(self.prev_n, shape.n)
+        # The next block to decode overlaps this one over at most a quarter
+        # of each.
+        let reach: i64 = frames + shape.n / 4 + self.setup.ident.blocksize_long / 4
+        if reach <= skip
+            self.pcm_frames = frames
+            self.taken = 0
+            self.prev_n = shape.n
+            return Ok(frames)
         self.uncouple(mapping_at, shape.n / 2)
         self.synthesize(@shape)
-        let frames: i64 = overlap_frames(self.prev_n, shape.n)
         self.overlap(shape.n)
         Ok(frames)
 
@@ -424,12 +440,13 @@ impl VorbisDecoder
         total
 
     # Decodes packets until one gives output, or none are left: false then.
-    # A packet that does not decode is dropped.
-    fn next_block(self: @&VorbisDecoder) -> bool
+    # A packet that does not decode is dropped. The caller then skips the
+    # next `skip` frames.
+    fn next_block(self: @&VorbisDecoder, skip: i64) -> bool
         while self.next_packet < self.packets.len
             let packet: [u8] = self.packets[self.next_packet]
             self.next_packet += 1
-            match self.synth.decode(packet)
+            match self.synth.decode_skipping(packet, skip)
                 Ok(frames) =>
                     if frames > 0
                         return true
@@ -448,7 +465,7 @@ impl Decoder for VorbisDecoder
         if out.len < channels
             return Err(DecodeError.BufferTooSmall(out.len))
         if self.synth.left() == 0
-            if not self.next_block()
+            if not self.next_block(0)
                 self.format.frames = self.pos
                 return Ok(0)
         let taken: i64 = self.synth.take(out, self.format.frames - self.pos)
@@ -463,7 +480,7 @@ impl Decoder for VorbisDecoder
         self.next_packet = HEADER_PACKETS
         self.pos = 0
         while self.pos < frame
-            if not self.next_block()
+            if not self.next_block(frame - self.pos)
                 return Err(DecodeError.SeekPastEnd(frame))
             self.pos += self.synth.skip(frame - self.pos)
         Ok(())
