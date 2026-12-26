@@ -67,7 +67,7 @@ import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
-import proc.tick { ap_tick_wanted, deadline_next }
+import proc.tick { ap_tick_wanted, shot_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox {
@@ -86,7 +86,7 @@ import proc.table {
     proc_current_slot, proc_pick_next, proc_set_current, proc_wake,
     proc_homed_count, proc_home, proc_set_on, proc_take_repick, proc_repick_asked,
     proc_tick, proc_contended,
-    proc_run_start, proc_run_stop
+    proc_run_start, proc_run_stop, proc_share_arm, proc_share_due, proc_share_fired
 }
 import arch.x86_64.simd { simd_reset_slot }
 import proc.idlepoll { IdlePoll, HOST_BUSY_US }
@@ -287,7 +287,7 @@ fn idle_ready(cpu: i32) -> bool
     if mail
         cpu_idle_cancel()
         mbox_drain()
-    let next: i32 = proc_pick_next()
+    let next: i32 = sched_pick(cpu)
     if next >= 0
         cpu_idle_cancel()
         sched_switch_to(next)
@@ -318,6 +318,18 @@ fn sched_finish_move(cpu: i32)
     msg.pid = p.pid
     sched_moves_out[cpu] = sched_moves_out[cpu] + 1
     mbox_post(to, msg)
+
+# A pick away from the tick, on CPU `cpu`, the process it gives back not yet
+# switched to: a process that arrived here and is owed the CPU after the job
+# it picked gets the share shot (proc/table.ritz proc_share_arm), and the
+# timer is aimed at it; with no new shot the timer is not touched (under a
+# hypervisor each access is an exit). IF=0.
+fn sched_pick(cpu: i32) -> i32
+    let now: u64 = rdtsc()
+    let next: i32 = proc_pick_next(now)
+    if proc_share_arm(now, next)
+        sched_deadline_arm(cpu)
+    next
 
 # Carry the running process to CPU `to`: it switches onto this CPU's idle
 # context, which publishes the move (sched_finish_move), and resumes here
@@ -419,7 +431,7 @@ pub fn sched_user_safe_point()
     if mbox_has_work(cpu)
         mbox_drain()
     sched_ap_tick_update(cpu)
-    let next: i32 = proc_pick_next()
+    let next: i32 = sched_pick(cpu)
     if next >= 0 and next != proc_current_slot()
         sched_switch_to(next)
     if was
@@ -517,7 +529,7 @@ pub fn sched_yield()
     # otherwise wait for a block or the idle loop that never comes.
     if mbox_has_work(cpu_index())
         mbox_drain()
-    let next: i32 = proc_pick_next()
+    let next: i32 = sched_pick(cpu_index())
     if next >= 0
         sched_switch_to(next)
     sched_tell_resumed()
@@ -536,7 +548,7 @@ pub fn sched_block()
     # The caller's own deadline, if it armed one, may fall before the tick.
     sched_deadline_arm(cpu)
     while proc_state(me) != PROC_RUNNING
-        let next: i32 = proc_pick_next()
+        let next: i32 = sched_pick(cpu)
         if next >= 0
             sched_switch_to(next)
         else if sched_idle_made[cpu]
@@ -561,7 +573,7 @@ pub fn sched_exit()
         sched_switch_to(-1)
     # No idle context (an exit before sched_start ever ran): as before.
     while true
-        let next: i32 = proc_pick_next()
+        let next: i32 = proc_pick_next(rdtsc())
         if next < 0
             sti_hlt()
             disable_interrupts()
@@ -593,27 +605,31 @@ pub fn sched_tick(from_user: bool)
         sched_tick_global(from_user)
     if not from_user or not sched_running[cpu]
         return
-    let next: i32 = proc_pick_next()
+    let next: i32 = proc_pick_next(rdtsc())
     if next >= 0 and next != proc_current_slot()
         sched_counts[cpu].preemptions = sched_counts[cpu].preemptions + 1
         sched_switch_to(next)
 
-# The timer fired early on this CPU for a wait-set deadline due between two
-# ticks (apic.ritz lapic_tick_fired): wake whoever is due, and aim the next
-# shot. Not a tick: nothing is preempted and nothing counted in ticks moves.
+# The timer fired early on this CPU for a wait-set deadline or the share
+# shot due between two ticks (apic.ritz lapic_tick_fired): wake whoever is
+# due, spend the share shot (the pick it asks for comes at the safe point the
+# interrupt returns through), and aim the next shot. Not a tick: nothing is
+# preempted here and nothing counted in ticks moves.
 pub fn sched_deadline_fired()
     let cpu: i32 = cpu_index()
     sched_counts[cpu].deadline_shots = sched_counts[cpu].deadline_shots + 1
-    waitset_tick(rdtsc())
+    let now: u64 = rdtsc()
+    waitset_tick(now)
+    proc_share_fired(now)
     sched_deadline_arm(cpu)
 
 # While this CPU's tick runs, its timer fires early for the next wait-set
 # deadline due before the tick (any process's: the wake reaches the
-# sleeper's CPU from here). IF=0.
+# sleeper's CPU from here), or for its share shot. IF=0.
 fn sched_deadline_arm(cpu: i32)
     if not sched_running[cpu]
         return
-    match deadline_next(waitset_deadlines(), rdtsc())
+    match shot_next(waitset_deadlines(), proc_share_due(cpu), rdtsc())
         Some(t) => lapic_deadline_arm(t)
         None => pass
 

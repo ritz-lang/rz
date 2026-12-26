@@ -140,4 +140,4 @@ def test_the_bsp_serves_and_returns_a_forwarded_netd_before_sched_start():
     # the idle loop would leave netd's forwarded syscalls unserved.
     sched = _code(KERNEL_SRC / "proc" / "sched.ritz")
     body = _fn_body(sched, "sched_yield")
-    _in_order(body, "disable_interrupts()", "mbox_has_work(cpu_index())", "mbox_drain()", "proc_pick_next()")
+    _in_order(body, "disable_interrupts()", "mbox_has_work(cpu_index())", "mbox_drain()", "sched_pick(cpu_index())")

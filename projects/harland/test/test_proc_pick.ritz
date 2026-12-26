@@ -13,8 +13,10 @@ import proc.table {
     proc_set_home, proc_start,
     proc_repick_asked, proc_table_reset, proc_take_repick, proc_tick, proc_wake_pid,
     proc_set_job, proc_set_on, proc_slots_end, proc_abort_child, MAX_PROCS, proc_run_start,
-    proc_run_stop, proc_share_charged
+    proc_run_stop, proc_share_charged, proc_share_arm, proc_share_due, proc_share_fired,
+    SHARE_MIN_RUN_CYCLES
 }
+import ritzlib.option { Option }
 import proc.runclock { RunStamp }
 import proc.job { JobLimits, ROOT_JOB, g_jobs }
 
@@ -87,9 +89,34 @@ fn switch_to(next: i32)
 
 # What this CPU's scheduler does at a switch: pick, and run what it picked.
 fn run_next() -> i32
-    let next: i32 = proc_pick_next()
+    let next: i32 = proc_pick_next(g_now)
     switch_to(next)
     next
+
+# What proc/sched.ritz sched_user_safe_point does after a move, a wake or a
+# share shot: pick, run what it picked, and aim the share shot.
+fn safe_point() -> i32
+    let next: i32 = proc_pick_next(g_now)
+    g_aimed = proc_share_arm(g_now, next)
+    switch_to(next)
+    next
+
+# Whether the last safe point aimed a share shot (its timer is programmed).
+var g_aimed: bool = false
+
+# The share shot this CPU aimed; 0 when none.
+fn share_shot() -> u64
+    match proc_share_due(g_cpu)
+        Some(at) => at
+        None => 0
+
+# The CPU's timer fires at its share shot, as sched_deadline_fired does: true
+# when that asked for a pick.
+fn fire_share_shot() -> bool
+    let _ = proc_take_repick(g_cpu)
+    g_now = share_shot()
+    proc_share_fired(g_now)
+    proc_take_repick(g_cpu)
 
 # One timer tick on this CPU, with no pick after it.
 fn tick_only()
@@ -118,7 +145,7 @@ fn test_proc_pick_takes_an_interactive_process_before_a_batch_one() -> i32
     let _ = batch(AP)
     let person: i32 = interactive(AP)
     g_cpu = AP
-    assert proc_pick_next() == person, "behind two compilers in slot order"
+    assert proc_pick_next(g_now) == person, "behind two compilers in slot order"
     0
 
 [[test]]
@@ -144,7 +171,7 @@ fn test_proc_pick_finds_nothing_on_a_cpu_with_no_process() -> i32
     boot()
     let _ = batch(AP)
     g_cpu = 2
-    assert proc_pick_next() == -1
+    assert proc_pick_next(g_now) == -1
     0
 
 [[test]]
@@ -158,7 +185,7 @@ fn test_proc_pick_gives_waiting_batch_work_one_tick_in_its_patience() -> i32
         for _ in 1..PATIENCE_TICKS
             assert tick() == spinner, "batch work waits"
         assert tick() == compiler, "then it has a turn"
-        assert proc_pick_next() == compiler, "that a safe point does not cut short"
+        assert proc_pick_next(g_now) == compiler, "that a safe point does not cut short"
         assert tick() == spinner, "and the next tick ends"
     0
 
@@ -310,7 +337,7 @@ fn test_proc_pick_takes_a_service_before_every_other_class() -> i32
     let _ = interactive(AP)
     let storage: i32 = service(AP)
     g_cpu = AP
-    assert proc_pick_next() == storage
+    assert proc_pick_next(g_now) == storage
     0
 
 [[test]]
@@ -380,7 +407,7 @@ fn test_proc_pick_gives_what_a_spinning_service_starves_one_tick_in_its_patience
             person_ticks += 1
         if lent == compiler
             compiler_ticks += 1
-        assert proc_pick_next() == lent, "a safe point does not cut the turn short"
+        assert proc_pick_next(g_now) == lent, "a safe point does not cut the turn short"
         assert tick() == storage, "and the next tick ends it"
     assert person_ticks == 11
     assert compiler_ticks == 1, "batch work waits behind the person too"
@@ -653,3 +680,125 @@ fn test_proc_pick_gives_a_new_job_no_head_start_over_one_that_ran_alone() -> i32
     let got: i32 = picks_of(new, 20, @&seen, [old, -1, -1, -1])
     assert 9 <= got <= 11, "half the CPU from now, not the 100 ticks it was away"
     0
+
+# A hog of job weight 100 on the AP that has run alone for five ticks, and a
+# caller homed on CPU 2 that has made one forwarded call of `call` cycles to
+# the AP and gone home: what each test below starts from. [hog, caller].
+[[test_helper]]
+fn hog_and_caller(call: u64) -> [2]i32
+    boot()
+    let hog: i32 = in_job(job_weighted(100), AP)
+    let caller: i32 = in_job(job_weighted(100), 2)
+    g_cpu = AP
+    assert run_next() == hog
+    for t in 0..5
+        tick_only()
+    proc_set_on(caller, AP)
+    assert safe_point() == caller, "a call from a job never charged here runs at once"
+    g_now += call
+    proc_set_on(caller, 2)
+    assert run_next() == hog, "the call went home; the hog runs on"
+    [hog, caller]
+
+[[test]]
+fn test_proc_pick_counts_the_running_stretch_against_a_call_that_arrives() -> i32
+    let two: [2]i32 = hog_and_caller(TICK_CYCLES / 10)
+    g_now += TICK_CYCLES / 2
+    proc_set_on(two[1], AP)
+    assert safe_point() == two[1], "the hog's half tick since its pick counts against it"
+    0
+
+[[test]]
+fn test_proc_pick_gives_a_call_that_arrives_just_after_a_pick_the_cpu_within_its_own_length() -> i32
+    let call: u64 = TICK_CYCLES / 2
+    let two: [2]i32 = hog_and_caller(call)
+    g_now += TICK_CYCLES / 100
+    let arrived: u64 = g_now
+    proc_set_on(two[1], AP)
+    assert safe_point() == two[0], "the hog was picked a hundredth ago: it is still owed the CPU"
+    let at: u64 = share_shot()
+    assert arrived < at <= arrived + call, "the shot comes once the hog has run what the call did"
+    assert fire_share_shot(), "the shot asks this CPU to pick again"
+    assert safe_point() == two[1], "and the call has the CPU"
+    0
+
+[[test]]
+fn test_proc_pick_aims_no_share_shot_sooner_than_the_minimum_run() -> i32
+    let two: [2]i32 = hog_and_caller(1)
+    proc_set_on(two[1], AP)
+    let picked: u64 = g_now
+    assert safe_point() == two[0], "a cycle behind, the hog keeps the CPU"
+    assert g_aimed, "the arrival aims a shot"
+    assert share_shot() == picked + SHARE_MIN_RUN_CYCLES, "but runs the minimum before the shot"
+    0
+
+[[test]]
+fn test_proc_share_fired_before_its_shot_asks_for_no_pick() -> i32
+    let two: [2]i32 = hog_and_caller(TICK_CYCLES / 10)
+    proc_set_on(two[1], AP)
+    assert safe_point() == two[0]
+    let at: u64 = share_shot()
+    let _ = proc_take_repick(AP)
+    proc_share_fired(at - 1)
+    assert not proc_take_repick(AP), "a fire before the shot is due asks nothing"
+    assert share_shot() == at, "and the shot stays aimed"
+    0
+
+[[test]]
+fn test_proc_pick_aims_no_share_shot_with_no_rival() -> i32
+    boot()
+    let alone: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert safe_point() == alone
+    assert not g_aimed, "nothing waits: the timer is left alone"
+    assert share_shot() == 0, "nothing waits: no shot"
+    0
+
+[[test]]
+fn test_proc_pick_keeps_two_busy_jobs_to_a_switch_a_tick() -> i32
+    boot()
+    let a: i32 = in_job(job_weighted(100), AP)
+    let b: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert safe_point() >= 0
+    var switches: i32 = 0
+    var last: i32 = proc_current_slot()
+    for t in 0..100
+        # Every shot this CPU aims fires before the tick it falls ahead of.
+        let tick_at: u64 = g_now + TICK_CYCLES - (g_now % TICK_CYCLES)
+        while share_shot() != 0 and share_shot() < tick_at
+            assert fire_share_shot(), "a due shot asks for a pick"
+            let now_on: i32 = safe_point()
+            if now_on != last
+                switches += 1
+                last = now_on
+        g_now = tick_at
+        proc_tick(g_now)
+        let next: i32 = run_next()
+        if next != last
+            switches += 1
+            last = next
+    assert switches <= 101, "no more switches than ticks"
+    assert switches >= 99, "and they still take turns at each"
+    assert proc_share_charged(AP, a) > 0, "the first ran"
+    assert safe_point() >= 0
+    assert not g_aimed, "a pick with nothing arrived leaves the timer alone"
+    assert proc_share_charged(AP, b) > 0, "the second ran"
+    0
+
+[[test]]
+fn test_proc_share_charges_the_runner_at_a_pick_each_cycle_once() -> i32
+    boot()
+    let alone: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert run_next() == alone
+    g_now += TICK_CYCLES / 4
+    assert run_next() == alone
+    let quarter: u64 = charge_of(TICK_CYCLES / 4)
+    assert proc_share_charged(AP, alone) == quarter, "the pick charges the stretch so far"
+    g_now += TICK_CYCLES / 4
+    switch_to(-1)
+    let half: u64 = charge_of(TICK_CYCLES / 2)
+    assert proc_share_charged(AP, alone) == half, "the switch-out only what came after"
+    0
+
