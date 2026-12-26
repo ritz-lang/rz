@@ -555,6 +555,7 @@ def test_tty_syscalls_numbered_and_registered():
 
 FG = KERNEL_SRC / "tty" / "fg.ritz"
 PROC_TABLE = KERNEL_SRC / "proc" / "table.ritz"
+PROC_JOB = KERNEL_SRC / "proc" / "job.ritz"
 RUNCLOCK = KERNEL_SRC / "proc" / "runclock.ritz"
 TSC_CALC = KERNEL_SRC / "arch" / "x86_64" / "tsc_calc.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
@@ -671,7 +672,8 @@ def test_foreground_group(tmp_path):
     tree = tmp_path / "tree"
     for src, rel in [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
                      (TSC_CALC, "arch/x86_64/tsc_calc.ritz"),
-                     (PROC_TABLE, "proc/table.ritz"), (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
+                     (PROC_JOB, "proc/job.ritz"), (PROC_TABLE, "proc/table.ritz"),
+                     (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
     (tmp_path / "t.ritz").write_text(FG_PROGRAM + CPU_HOOKS)
@@ -681,6 +683,7 @@ def test_foreground_group(tmp_path):
                              (tree / "syscall/errno.ritz", "errno", ("--no-runtime",)),
                              (tree / "proc/runclock.ritz", "runclock", ("--no-runtime",)),
                              (tree / "arch/x86_64/tsc_calc.ritz", "tsc_calc", ("--no-runtime",)),
+                             (tree / "proc/job.ritz", "job", ("--no-runtime",)),
                              (tree / "proc/table.ritz", "table", ("--no-runtime",)),
                              (tree / "tty/ldisc.ritz", "ldisc", ("--no-runtime",)),
                              (tree / "tty/fg.ritz", "fg", ("--no-runtime",))]:
@@ -918,8 +921,8 @@ RESTORE_CLAIMS = {1: "a write saves the value it replaced",
 def test_console_restored_when_its_setter_dies(tmp_path):
     files = [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
              (TSC_CALC, "arch/x86_64/tsc_calc.ritz"),
-             (PROC_TABLE, "proc/table.ritz"), (LDISC, "tty/ldisc.ritz"),
-             (FG, "tty/fg.ritz"), (RESTORE, "tty/restore.ritz")]
+             (PROC_JOB, "proc/job.ritz"), (PROC_TABLE, "proc/table.ritz"),
+             (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz"), (RESTORE, "tty/restore.ritz")]
     tree = tmp_path / "tree"
     for src, rel in files:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)

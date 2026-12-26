@@ -33,6 +33,12 @@
 # successor adopts it and its device, and svcd logs the blackout. Any other
 # is a stop-start restart on the copy.
 #
+# svcd puts the manifest's `memory_mib`, `cpu_weight` and `procs_max` on
+# each service's job before it starts the program (docs/SUPERVISOR.md
+# 26.4). A run whose first process the kernel ended at that memory limit is
+# a crash with reason `memory`; `svc status` (src/svc_status.ritz) says so,
+# and what the job holds.
+#
 # `svc restart` queues the same way. A restart ends the service's job and
 # starts it again at once, outside the crash budget. A restart's or a
 # swap's binary is started only if its signature chains to a trusted root
@@ -62,7 +68,9 @@ import ritzlib.instant { Instant }
 import ritzlib.ipc { Watch }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
-import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
+import ritzlib.job {
+    Job, JobUsage, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, job_usage,
+}
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -77,6 +85,7 @@ import svc_manifest {
 }
 import svc_ready { Readiness }
 import svc_restart { Restarts, Verdict, restarts_new }
+import svc_status { ExitReason, LastExit, StatusFacts, exit_reason, status_line }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, Queued, SchemaError, StateCopy, STATE_COPY_BYTES,
@@ -159,6 +168,7 @@ enum StartError
     Narrow(SeedKind, Errno)     # the kernel would not narrow svcd's handle
     Seed(Errno)                 # the spawn's seed list is full
     NewJob(Errno)               # no job for it under `system`
+    Limits(Errno)               # the kernel refused the manifest's limits on its job
     Spawn(Errno)                # the program did not start
     Control(Errno)              # no control page for it
 
@@ -170,6 +180,7 @@ impl StartError
             Narrow(_, _) => false
             Seed(_) => false
             NewJob(_) => false
+            Limits(_) => true
             Spawn(_) => false
             Control(_) => false
 
@@ -181,6 +192,7 @@ impl StartError
                 format_into(@&out, "could not narrow the {k.word()} capability: {e.name()}")
             Seed(e) => format_into(@&out, "could not seed a capability: {e.name()}")
             NewJob(e) => format_into(@&out, "no job for it: {e.name()}")
+            Limits(e) => format_into(@&out, "its job refused its limits: {e.name()}")
             Spawn(e) => format_into(@&out, "did not start: {e.name()}")
             Control(e) => format_into(@&out, "no control page: {e.name()}")
         out
@@ -204,6 +216,8 @@ struct Service
     restarts: Restarts
     binary: Option<String>      # svcd's copy of a verified binary, run instead of `exec`
     copies: i64                 # how many copies svcd has made, to name the next
+    last_exit: Option<LastExit> # how its last run ended
+    memory_hits: u64            # processes its ended jobs saw ended at the memory limit
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -309,8 +323,36 @@ impl Service
                 else
                     self.on_crash(now_ms)
 
+    # What `svc status` says of the service now.
+    fn status_facts(self: @Service) -> StatusFacts
+        let state: StrView = match self.state
+            Up(_) => "up"
+            Waiting(_) => "waiting"
+            Stopped => "stopped"
+            Failed => "failed"
+        var facts = StatusFacts {
+            state: state, pid: None, job: None, usage: None, last_exit: self.last_exit,
+            memory_hits: self.memory_hits,
+        }
+        match self.state
+            Up(running) =>
+                facts.pid = Some(running.child.pid())
+                facts.job = running.job.id().ok()
+                facts.usage = usage_of(@running.job)
+                facts.memory_hits += oom_kills_in(facts.usage)
+            Waiting(_) => pass
+            Stopped | Failed => pass
+        facts
+
     fn on_exit(self: @&Service, running: Running, code: i32, now_ms: i64)
+        # Read before the job ends: its counters go with it.
+        let kills: u64 = oom_kills_in(usage_of(@running.job))
+        let reason: ExitReason = exit_reason(code, kills)
+        self.memory_hits += kills
+        self.last_exit = Some(LastExit { code: code, reason: reason })
         retire(running, self.name())
+        if reason == ExitReason.Memory
+            print("[svcd] {self.name()} reached its memory limit\n")
         if not self.manifest.restart.restarts_after(code)
             print("[svcd] {self.name()} exited {code}; not restarted\n")
             self.state = State.Stopped
@@ -326,6 +368,18 @@ impl Service
             Failed =>
                 print("[svcd] {self.name()} failed: too many crashes in ten minutes\n")
                 self.state = State.Failed
+
+# What job `job` holds now; None when its counters can't be read.
+fn usage_of(job: @Job) -> Option<JobUsage>
+    match job.id()
+        Ok(id) => job_usage(id).ok()
+        Err(_) => None
+
+# The processes a job's `usage` counted ended at a memory limit; 0 unread.
+fn oom_kills_in(usage: Option<JobUsage>) -> u64
+    match usage
+        Some(u) => u.oom_kills
+        None => 0
 
 # End a service's job and drop its control page.
 fn retire(running: Running, name: StrView)
@@ -399,6 +453,11 @@ fn start_service(
     let job: Job = match holdings.system.create_child()
         Ok(j) => j
         Err(e) => return Err(StartError.NewJob(e))
+    match job.set_limits(manifest.limits)
+        Ok(_) => pass
+        Err(e) =>
+            end_job(@job, manifest.name.as_view())
+            return Err(StartError.Limits(e))
     var control: Option<ControlShm> = None
     if manifest.control
         match control_new()
@@ -573,6 +632,11 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
         Restart =>
             restart(@&services[at], holdings, path, req.binary_path(), now_ms)
             return
+        Status =>
+            let facts: StatusFacts = services[at].status_facts()
+            let line: String = status_line(services[at].name(), @facts)
+            finish_request(path, Outcome.Passed, line.as_view())
+            return
         _ => pass
     # parse_request refuses a rehearsal or a swap with no binary.
     let binary: StrView = match req.binary_path()
@@ -586,7 +650,7 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
             let limit: i64 = req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS)
             let how: SwapHow = if req.stop_start then SwapHow.StopStart else SwapHow.Live(limit)
             swap(desk, @&services[at], holdings, path, binary, skip, how, now_ms)
-        Restart => pass
+        Restart | Status => pass
 
 # Start a rehearsal of svcd's copy of `binary` as `service`, with a copy
 # of the live service's state when `state` is set.
@@ -1060,6 +1124,8 @@ fn service_new(manifest: Manifest) -> Service
         restarts: restarts_new(),
         binary: None,
         copies: 0,
+        last_exit: None,
+        memory_hits: 0,
     }
 
 pub fn main(args: Span<StrView>) -> i32

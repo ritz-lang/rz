@@ -2,15 +2,18 @@
 # "Three classes"): a service before an interactive process before batch
 # work, round robin within a class, a bounded turn for whoever a better class
 # keeps waiting, the kick a wake sends a CPU that runs a lesser class, and the
-# CPU a caller lends the service it woke.
+# CPU a caller lends the service it woke; and within a class, a share of the
+# CPU for each job in proportion to its weight, round robin within the job.
 
 import proc.table {
     BLOCK_WAIT, PATIENCE_TICKS, PROC_BSP_CPU, SchedClass, proc_at, proc_block, proc_class,
     proc_contended, proc_current_slot, proc_enter_init, proc_exit_current,
     proc_new_child, proc_pick_next, proc_services_homed, proc_set_class, proc_set_current,
     proc_set_home, proc_start,
-    proc_repick_asked, proc_table_reset, proc_take_repick, proc_tick, proc_wake_pid
+    proc_repick_asked, proc_table_reset, proc_take_repick, proc_tick, proc_wake_pid,
+    proc_set_job
 }
+import proc.job { JobLimits, ROOT_JOB, g_jobs }
 
 # proc/table.ritz's CPU hooks: the CPU a test says it is on, and the kicks
 # sent to any CPU. No CPU here ever announces idle, so cpu_kick_if_idle
@@ -33,6 +36,7 @@ const AP: i32 = 1
 
 # An empty table with init running on the BSP. init's slot.
 fn boot() -> i32
+    g_jobs.reset()
     proc_table_reset()
     g_cpu = PROC_BSP_CPU
     g_kicks = 0
@@ -460,4 +464,77 @@ fn test_proc_services_homed_counts_live_marked_processes() -> i32
     assert proc_services_homed(AP) == 1, "asleep, it still holds its CPU"
     let _ = proc_exit_current(0)
     assert proc_services_homed(AP) == 0, "exited, it does not"
+    0
+
+# A new job under the root with CPU weight `weight`.
+fn job_weighted(weight: u32) -> u64
+    let job: u64 = g_jobs.create(ROOT_JOB).unwrap()
+    let _ = g_jobs.set_limits(job, JobLimits.none().with_cpu_weight(weight))
+    job
+
+# A started interactive child of the running process in job `job`, homed on
+# `cpu`.
+fn in_job(job: u64, cpu: i32) -> i32
+    let slot: i32 = proc_new_child()
+    proc_set_home(slot, cpu)
+    let _ = proc_set_job(slot, job)
+    proc_start(slot)
+    slot
+
+# How many of `ticks` ticks on this CPU end with `slot` picked.
+fn picks_of(slot: i32, ticks: i32, others: @&[4]i32, other_slots: [4]i32) -> i32
+    var mine: i32 = 0
+    for t in 0..ticks
+        let next: i32 = tick()
+        if next == slot
+            mine += 1
+        for k in 0..4
+            if next == other_slots[k]
+                others[k] += 1
+    mine
+
+[[test]]
+fn test_proc_pick_shares_the_cpu_between_jobs_by_weight() -> i32
+    boot()
+    let heavy: i32 = in_job(job_weighted(300), AP)
+    let light: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    var seen: [4]i32 = [0; 4]
+    let got: i32 = picks_of(heavy, 400, @&seen, [light, -1, -1, -1])
+    assert 297 <= got <= 303, "weight 300 has three ticks in four"
+    assert 97 <= seen[0] <= 103, "weight 100 has the fourth"
+    0
+
+[[test]]
+fn test_proc_pick_shares_by_job_not_by_process_and_rotates_within_a_job() -> i32
+    boot()
+    let crowd: u64 = job_weighted(100)
+    let a: i32 = in_job(crowd, AP)
+    let b: i32 = in_job(crowd, AP)
+    let c: i32 = in_job(crowd, AP)
+    let alone: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    var seen: [4]i32 = [0; 4]
+    let got: i32 = picks_of(alone, 600, @&seen, [a, b, c, -1])
+    assert 297 <= got <= 303, "one process alone in its job has half the CPU"
+    for k in 0..3
+        assert 97 <= seen[k] <= 103, "three in one job share the other half"
+    0
+
+[[test]]
+fn test_proc_pick_gives_a_job_that_slept_its_share_and_no_more() -> i32
+    boot()
+    let a: i32 = in_job(job_weighted(100), AP)
+    let b: i32 = in_job(job_weighted(100), AP)
+    let sleeper: i32 = in_job(job_weighted(100), AP)
+    sleep_on(AP, sleeper)
+    g_cpu = AP
+    var seen: [4]i32 = [0; 4]
+    let _ = picks_of(a, 200, @&seen, [b, sleeper, -1, -1])
+    assert seen[1] == 0, "asleep, it ran nothing"
+    assert wake_from(AP, sleeper), "woken"
+    g_cpu = AP
+    var after: [4]i32 = [0; 4]
+    let woke: i32 = picks_of(sleeper, 90, @&after, [a, b, -1, -1])
+    assert 28 <= woke <= 32, "a third once awake, not the time it slept"
     0

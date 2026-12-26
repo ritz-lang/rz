@@ -290,8 +290,8 @@ def test_the_nvme_idle_probe_never_parks():
 
 
 @pytest.mark.unit
-def test_the_driver_is_one_of_one_hundred_and_twenty_eight_procs():
-    assert re.search(r"^pub const MAX_PROCS: i32 = 128$", TABLE.read_text(), re.M)
+def test_the_driver_is_one_of_five_hundred_and_twelve_procs():
+    assert re.search(r"^pub const MAX_PROCS: i32 = 512$", TABLE.read_text(), re.M)
 
 
 @pytest.mark.unit

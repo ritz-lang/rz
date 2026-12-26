@@ -3,7 +3,16 @@
 # never handed out twice.
 
 import ritzlib.result { Result }
-import proc.job { JobTable, JobError, ROOT_JOB, MAX_JOBS }
+import ritzlib.option { Option }
+import proc.job {
+    JobTable, JobError, JobAccount, JobLimits, JobUsage, ROOT_JOB, MAX_JOBS, DEFAULT_CPU_WEIGHT,
+    JOB_PAGE_BYTES,
+}
+
+# job_set_limits keeps them on the job and charges every job above it: its
+# memory, held pages counted at allocation, refuses a charge past the
+# nearest limit and names that job; its live processes past procs_max
+# likewise; its CPU weight is a share, not a charge.
 
 # A table holding only the root job.
 [[test_helper]]
@@ -144,4 +153,160 @@ fn test_job_table_full_is_refused_and_an_end_frees_a_slot() -> i32
     assert t.begin_end(last).is_ok(), "end one"
     t.finish_end(last)
     assert t.create(ROOT_JOB).is_ok(), "its slot is free again"
+    0
+
+# The account of live job `id`. Fails the calling test if there is none.
+[[test_helper]]
+fn account(t: @JobTable, id: u64) -> JobAccount
+    match t.account(id)
+        Some(a) => a
+        None =>
+            assert false, "a live job has an account"
+            JobAccount.none()
+
+[[test_helper]]
+fn usage(t: @JobTable, id: u64) -> JobUsage
+    match t.usage(id)
+        Some(u) => u
+        None =>
+            assert false, "a live job has usage"
+            JobUsage.zero()
+
+[[test_helper]]
+fn limited(t: @&JobTable, id: u64, limits: JobLimits)
+    assert t.set_limits(id, limits).is_ok(), "limits on a live job"
+
+fn pages_bytes(pages: u64) -> u64
+    pages * JOB_PAGE_BYTES
+
+[[test]]
+fn test_job_starts_with_no_limit_and_the_default_weight() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let u: JobUsage = usage(@t, a)
+    assert u.mem_bytes == 0 and u.procs == 0 and u.cpu_ns == 0 and u.oom_kills == 0, "nothing held"
+    assert u.mem_max.is_none(), "no memory limit"
+    assert u.procs_max.is_none(), "no process limit"
+    assert u.cpu_weight == DEFAULT_CPU_WEIGHT, "the default weight"
+    0
+
+[[test]]
+fn test_job_pages_are_charged_to_every_job_above() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    assert t.charge_pages(account(@t, b), 3).is_ok(), "no limit refuses nothing"
+    assert usage(@t, b).mem_bytes == pages_bytes(3), "b holds three pages"
+    assert usage(@t, a).mem_bytes == pages_bytes(3), "a holds what b holds"
+    assert usage(@t, ROOT_JOB).mem_bytes == pages_bytes(3), "so does the root"
+    t.uncharge_pages(account(@t, b), 2)
+    assert usage(@t, b).mem_bytes == pages_bytes(1), "freed pages leave b"
+    assert usage(@t, a).mem_bytes == pages_bytes(1), "and a"
+    0
+
+[[test]]
+fn test_job_charge_past_an_ancestor_limit_is_refused_naming_it() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    limited(@&t, a, JobLimits.none().with_mem_max(pages_bytes(4)))
+    assert t.charge_pages(account(@t, b), 4).is_ok(), "up to the limit"
+    match t.charge_pages(account(@t, b), 1)
+        Ok(_) =>
+            assert false, "past a's limit"
+        Err(hit) =>
+            assert hit.job == a, "the job at its limit is a"
+    assert usage(@t, b).mem_bytes == pages_bytes(4), "a refused charge leaves b as it was"
+    assert usage(@t, ROOT_JOB).mem_bytes == pages_bytes(4), "and every job above"
+    t.charge_pages_anyway(account(@t, b), 1)
+    assert usage(@t, a).mem_bytes == pages_bytes(5), "the kernel's own maps are never refused"
+    0
+
+[[test]]
+fn test_job_charge_to_a_sibling_is_not_refused_by_another_limit() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, ROOT_JOB)
+    limited(@&t, a, JobLimits.none().with_mem_max(pages_bytes(1)))
+    assert t.charge_pages(account(@t, a), 1).is_ok(), "a at its limit"
+    assert t.charge_pages(account(@t, b), 100).is_ok(), "b has no limit"
+    0
+
+[[test]]
+fn test_job_processes_past_procs_max_are_refused() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    limited(@&t, a, JobLimits.none().with_procs_max(2))
+    assert t.charge_process(account(@t, a)).is_ok(), "one"
+    assert t.charge_process(account(@t, b)).is_ok(), "two, in a child job"
+    match t.charge_process(account(@t, b))
+        Ok(_) =>
+            assert false, "a third is past a's procs_max"
+        Err(hit) =>
+            assert hit.job == a, "a is at its limit"
+    assert usage(@t, a).procs == 2, "a refused process is not counted"
+    t.uncharge_process(account(@t, a))
+    assert t.charge_process(account(@t, b)).is_ok(), "an exit makes room"
+    assert usage(@t, ROOT_JOB).procs == 2, "the root counts them too"
+    0
+
+[[test]]
+fn test_job_limits_out_of_range_are_refused() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    assert t.set_limits(a, JobLimits.none().with_cpu_weight(0)).is_err(), "weight 0"
+    assert t.set_limits(a, JobLimits.none().with_cpu_weight(1001)).is_err(), "weight past 1000"
+    assert t.set_limits(a, JobLimits.none().with_procs_max(0)).is_err(), "room for no process"
+    assert t.set_limits(a, JobLimits.none().with_mem_max(0)).is_err(), "room for no page"
+    assert t.set_limits(a + 1, JobLimits.none()).is_err(), "no such job"
+    limited(@&t, a, JobLimits.none().with_cpu_weight(1000))
+    assert usage(@t, a).cpu_weight == 1000, "the weight kept"
+    assert t.weight(account(@t, a)) == 1000, "the scheduler reads it"
+    0
+
+[[test]]
+fn test_job_oom_kills_count_from_the_process_job_up_to_the_limited_one() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    t.note_oom_kill(account(@t, b), a)
+    assert usage(@t, b).oom_kills == 1, "the process's own job"
+    assert usage(@t, a).oom_kills == 1, "the job at its limit"
+    assert usage(@t, ROOT_JOB).oom_kills == 0, "not above it"
+    0
+
+[[test]]
+fn test_job_cpu_time_of_an_exited_process_stays_with_its_jobs() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    t.add_cpu_ns(account(@t, b), 1500)
+    assert usage(@t, b).cpu_ns == 1500, "b"
+    assert usage(@t, a).cpu_ns == 1500, "a"
+    0
+
+[[test]]
+fn test_job_account_of_an_ended_job_charges_nothing() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let stale: JobAccount = account(@t, a)
+    assert t.begin_end(a).is_ok(), "end a"
+    t.finish_end(a)
+    let b: u64 = made(@&t, ROOT_JOB)
+    assert t.charge_pages(stale, 5).is_ok(), "nothing to refuse"
+    assert usage(@t, b).mem_bytes == 0, "the slot's new job is not charged"
+    assert usage(@t, ROOT_JOB).mem_bytes == 0, "nor the root"
+    assert t.account(a).is_none(), "an ended job has no account"
+    0
+
+[[test]]
+fn test_job_id_at_lists_every_job_once() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let b: u64 = made(@&t, a)
+    assert t.id_at(0).unwrap_or(0) == ROOT_JOB, "the root first"
+    assert t.id_at(1).unwrap_or(0) == a, "then a"
+    assert t.id_at(2).unwrap_or(0) == b, "then b"
+    assert t.id_at(3).is_none(), "three jobs"
     0

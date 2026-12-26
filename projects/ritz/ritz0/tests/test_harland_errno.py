@@ -69,6 +69,9 @@ PMM_STUB = """\
 pub fn cpu_index() -> i32
     0
 
+pub fn job_limit_end_current(at: u64)
+    pass
+
 """
 
 
@@ -144,7 +147,7 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
         ("uptr_validate_read(0 as *u8, 0)", "0"),
     ]
     _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport mm.uptr\n\n" + PMM_STUB, cases,
-           ["syscall.errno", "mm.uptr", "mm.vmm", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
+           ["syscall.errno", "mm.uptr", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
 
 
 @pytest.mark.integration
@@ -180,7 +183,7 @@ pub fn cpu_kick(cpu: i32)
 # and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_arena",
                    "mm.vrange", "mm.pmm", "sync.spin",
-                   "mm.vmm", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
+                   "mm.vmm", "proc.job", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
@@ -263,7 +266,7 @@ def test_unknown_syscall_is_errno_nosys(compiler, tmp_path):
     cases = [("syscall_dispatch(5, 0, 0, 0, 0)", "Errno.NoSys as i64"),
              ("syscall_dispatch(0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0)", "-38")]
     header = "import ritzlib.option\nimport syscall.errno\nimport syscall.numbers\nimport syscall.dispatch\n"
-    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock",
+    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job", "proc.runclock",
                                                 "arch.x86_64.tsc_calc"])
 
 
@@ -307,7 +310,7 @@ ELF_PRELUDE = """\
         return 106
 """
 
-ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL]
+ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL]
 
 
 # elf_exec calls into the kernel (extern fns: alloc_user_stack is in

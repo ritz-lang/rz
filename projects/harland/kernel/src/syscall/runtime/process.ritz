@@ -23,7 +23,10 @@ import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pm
 import mm.vmm {
     PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4,
     vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on,
+    vmm_resident_bind,
 }
+import proc.job { g_jobs }
+import proc.cpu_clock { proc_own_cpu_ns_now }
 import mm.filemap { filemap_abandon, filemap_forget }
 import mm.userlease { user_lease_cancel, user_lease_release }
 import syscall.runtime.filefault { file_fault_forget, filefault_init }
@@ -71,7 +74,7 @@ import proc.table {
     proc_set_home, proc_set_class, SchedClass, proc_services_homed,
     proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
     PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job,
-    proc_set_job
+    proc_set_job, proc_account, proc_count_in_job
 }
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_may_mark_service,
@@ -287,6 +290,11 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
     if not job_takes_process(proc_job(slot))
         proc_abort_child(slot)
         return Errno.Srch as i64
+    # A job at its procs_max takes no more: the caller may try again once
+    # one of its processes exits.
+    if proc_count_in_job(slot).is_err()
+        proc_abort_child(slot)
+        return Errno.Again as i64
 
     # The child's capability table. A sys_spawn child gets the handles the
     # spawn listed, then, unless the spawn asked for exactly those, the
@@ -343,6 +351,7 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
     if child_pml4 == 0
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
+    vmm_resident_bind(child_pml4, proc_account(slot))
     (*child).pml4 = child_pml4
     slot as i64
 
@@ -798,6 +807,9 @@ fn sys_exit_impl(code: i32) -> i64
         # must not load the freed one.
         (*me).pml4 = g_kernel_pml4
 
+        # Its CPU time stays with its job once its slot is gone.
+        let slot: i32 = proc_current_slot()
+        g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
         disable_interrupts()
         proc_exit_current(code as i64)
         # Whoever is ending its job counts again.

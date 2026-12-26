@@ -60,6 +60,7 @@ MODULES = {
     "syscall/errno.ritz": KERNEL_SRC / "syscall" / "errno.ritz",
     "proc/runclock.ritz": KERNEL_SRC / "proc" / "runclock.ritz",
     "arch/x86_64/tsc_calc.ritz": KERNEL_SRC / "arch" / "x86_64" / "tsc_calc.ritz",
+    "proc/job.ritz": KERNEL_SRC / "proc" / "job.ritz",
     "proc/table.ritz": KERNEL_SRC / "proc" / "table.ritz",
     "driver_abi/wait.ritz": HARLAND / "driver_abi" / "src" / "wait.ritz",
     "proc/waitset.ritz": KERNEL_SRC / "proc" / "waitset.ritz",

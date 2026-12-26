@@ -18,6 +18,12 @@
 #                                  # of its own where there is one, and run
 #                                  # ahead of what is not marked. Only the
 #                                  # image's own manifests may ask for it.
+#     memory_mib = 2048            # its job's memory limit, at least 16; none
+#                                  # by default. A page past it ends the
+#                                  # process that asked (docs/SUPERVISOR.md 26.4)
+#     cpu_weight = 100             # its job's CPU share, 1 to 1000
+#     procs_max = 24               # its job's live processes, 1 to 512; a
+#                                  # spawn past it fails with Again
 #
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | queue | vf |
@@ -47,7 +53,7 @@ import ritzlib.cap {
     CAP_RIGHT_DERIVE, SPAWN_SEEDS_MAX,
 }
 import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
-import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
+import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_MAX_CPU_WEIGHT, JobLimits }
 import ritzlib.config { ConfigLayer }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -125,6 +131,7 @@ pub struct Manifest
     logins: bool                # seeded the source of every account grant
     control: bool               # seeded a control page shared with svcd
     cpu: CpuShare
+    limits: JobLimits           # what svcd puts on its job
 
 # Why a manifest is refused. Each carries the key, value or word at fault.
 pub enum ManifestError
@@ -143,6 +150,7 @@ pub enum ManifestError
     NarrowNamespace(String)             # a namespace path other than "/"
     ClassAndAddress                     # a device cap that names both
     TooManyCaps(i64)                    # how many caps the manifest lists
+    OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
 
 impl ManifestError
     # One line saying what is wrong, for svcd's log.
@@ -172,6 +180,7 @@ impl ManifestError
                 format_into(@&out, "a device capability names a class or an address, not both")
             TooManyCaps(n) =>
                 format_into(@&out, "{n} caps; a spawn seeds at most {SPAWN_SEEDS_MAX}")
+            OutOfRange(k, v) => format_into(@&out, "`{k} = {v}` is out of range")
         out
 
 # A right's manifest word and its bit.
@@ -280,6 +289,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         logins: logins,
         control: control,
         cpu: cpu_of(@doc, layer)?,
+        limits: limits_of(@doc)?,
     })
 
 # The seeds a flag that is set takes beside the [[cap]] tables.
@@ -289,7 +299,8 @@ fn seeds_beside(set: bool) -> i64
 fn is_manifest_key(key: StrView) -> bool
     key.eq("name") or key.eq("exec") or key.eq("args") or key.eq("restart") or
         key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("logins") or
-        key.eq("control") or key.eq("cpu")
+        key.eq("control") or key.eq("cpu") or key.eq("memory_mib") or key.eq("cpu_weight") or
+        key.eq("procs_max")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -360,6 +371,40 @@ fn cpu_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<CpuShare, ManifestEr
     match layer
         Image => Ok(CpuShare.Service)
         Temporary | Persistent | Unlayered => Err(ManifestError.NotFromImage)
+
+# The least memory_mib: a service and its log collector start in less.
+const MEMORY_MIB_MIN: i64 = 16
+const MIB: u64 = 1024 * 1024
+# The kernel's process table (harland kernel proc/table.ritz MAX_PROCS).
+const PROCS_MAX_MAX: i64 = 512
+
+# memory_mib, cpu_weight and procs_max, each absent for no limit.
+fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
+    var limits: JobLimits = JobLimits.none()
+    match integer_in(doc, "memory_mib", MEMORY_MIB_MIN, 1 << 40)?
+        Some(mib) => limits = limits.with_mem_max(mib as u64 * MIB)
+        None => pass
+    match integer_in(doc, "cpu_weight", 1, JOB_MAX_CPU_WEIGHT as i64)?
+        Some(w) => limits = limits.with_cpu_weight(w as u32)
+        None => pass
+    match integer_in(doc, "procs_max", 1, PROCS_MAX_MAX)?
+        Some(n) => limits = limits.with_procs_max(n as u64)
+        None => pass
+    Ok(limits)
+
+# The integer at `key`, from `lo` to `hi`; None when absent.
+fn integer_in(
+    doc: @TomlDocument, key: StrView, lo: i64, hi: i64,
+) -> Result<Option<i64>, ManifestError>
+    let v: @TomlValue = match doc.get(key)
+        Some(found) => found
+        None => return Ok(None)
+    let n: i64 = match v.get_integer()
+        Some(i) => i
+        None => return Err(ManifestError.WrongType(string_from(key)))
+    if n < lo or n > hi
+        return Err(ManifestError.OutOfRange(key, n))
+    Ok(Some(n))
 
 # The [[cap]] tables. They share the spawn's seeds with the `beside` seeds
 # svcd adds: the job a spawning service holds, the sources a service that

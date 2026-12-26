@@ -16,6 +16,11 @@
 #             job.end()?                         # app and all it started exit
 #         Err(e) => ...                          # Perm: no CREATE right
 #
+# A holder of JOB_RIGHT_KILL also bounds the job (Job.set_limits): its
+# memory, its CPU weight and its live processes, each charged to every job
+# above it too (harland docs/SUPERVISOR.md 26.4). job_usage(id) reads what it
+# holds against them.
+#
 # job_of(pid) answers which job a process is in: the kernel's
 # /sys/proc/<pid>/job, which no process can forge. process_ancestry(pid,
 # chain) gives the processes it descends from, within the caller's session.
@@ -50,6 +55,38 @@ pub const HOME_KEY_BYTES: i64 = 32
 
 # The root job's id: init's job, which never ends.
 pub const ROOT_JOB_ID: u64 = 1
+
+# The CPU weight of a job nobody set one on, and the most one may have.
+pub const JOB_DEFAULT_CPU_WEIGHT: u32 = 100
+pub const JOB_MAX_CPU_WEIGHT: u32 = 1000
+
+# What Job.set_limits puts on a job.
+pub struct JobLimits
+    mem_max: Option<u64>        # bytes its pages may hold; None: no limit
+    cpu_weight: u32             # its CPU share, 1 to JOB_MAX_CPU_WEIGHT
+    procs_max: Option<u64>      # its live processes; None: no limit
+
+impl JobLimits
+    # No limit and the default weight: what a new job has.
+    pub fn none() -> JobLimits
+        JobLimits { mem_max: None, cpu_weight: JOB_DEFAULT_CPU_WEIGHT, procs_max: None }
+
+    pub fn with_mem_max(self, bytes: u64) -> JobLimits
+        JobLimits { mem_max: Some(bytes), cpu_weight: self.cpu_weight, procs_max: self.procs_max }
+
+    pub fn with_cpu_weight(self, weight: u32) -> JobLimits
+        JobLimits { mem_max: self.mem_max, cpu_weight: weight, procs_max: self.procs_max }
+
+    pub fn with_procs_max(self, procs: u64) -> JobLimits
+        JobLimits { mem_max: self.mem_max, cpu_weight: self.cpu_weight, procs_max: Some(procs) }
+
+# What a job and the jobs under it hold, from /sys/job/<id>/.
+pub struct JobUsage
+    mem_bytes: u64              # bytes of RAM its processes' own pages hold
+    mem_max: Option<u64>        # its memory limit; None: no limit
+    cpu_ns: u64                 # ns its processes have run, the exited ones' included
+    procs: u64                  # its live processes
+    oom_kills: u64              # processes ended at its memory limit or one above it
 
 # A JOB capability in the caller's table.
 pub struct Job
@@ -93,6 +130,28 @@ impl Job
     pub fn end(self: @Job) -> Result<(), Errno>
         job_sys_kill(@self.handle)
 
+    # Put `limits` on the job, replacing what it had: a page past
+    # `mem_max` ends the process that asked for it (exit 137), a spawn past
+    # `procs_max` is Err(Again), and `cpu_weight` is its share of a CPU
+    # among the jobs that want one. A limit below what the job holds
+    # refuses only what comes next. Err(Perm) without JOB_RIGHT_KILL,
+    # Err(Srch) once it has ended, Err(Inval) for a weight out of range, a
+    # memory limit under a page or room for no process.
+    pub fn set_limits(self: @Job, limits: JobLimits) -> Result<(), Errno>
+        let procs: u64 = match limits.procs_max
+            Some(n) =>
+                if n == 0
+                    return Err(job_unsupported_or(Errno.Inval))
+                n
+            None => 0
+        let mem: u64 = match limits.mem_max
+            Some(bytes) =>
+                if bytes == 0
+                    return Err(job_unsupported_or(Errno.Inval))
+                bytes
+            None => 0
+        job_sys_set_limits(@self.handle, mem, limits.cpu_weight, procs)
+
     # The pids of the processes in this job itself (not its child jobs),
     # the first out.len() of them written to `out`: how many there are.
     # Err(Perm) without JOB_RIGHT_INSPECT, Err(Srch) once it has ended.
@@ -111,6 +170,51 @@ impl Job
         if key.len != HOME_KEY_BYTES
             return Err(Errno.Inval)
         job_sys_home_key(@self.handle, home, key)
+
+# What job `id` and the jobs under it hold now, and its memory limit.
+# Err(NoEnt) for no such job; Err(NoSys) on Linux.
+pub fn job_usage(id: u64) -> Result<JobUsage, Errno>
+    job_sys_usage(id)
+
+[[target_os = "harland"]]
+fn job_sys_usage(id: u64) -> Result<JobUsage, Errno>
+    Ok(JobUsage {
+        mem_bytes: job_leaf_u64(id, "mem_bytes")?,
+        mem_max: job_leaf_limit(id, "mem_max")?,
+        cpu_ns: job_leaf_u64(id, "cpu_ns")?,
+        procs: job_leaf_u64(id, "procs")?,
+        oom_kills: job_leaf_u64(id, "oom_kills")?,
+    })
+
+[[target_os = "linux"]]
+fn job_sys_usage(id: u64) -> Result<JobUsage, Errno>
+    Err(Errno.NoSys)
+
+# /sys/job/<id>/<leaf>'s text, trimmed.
+[[target_os = "harland"]]
+fn job_leaf(id: u64, leaf: StrView) -> Result<String, Errno>
+    var path: String = string_from("/sys/job/")
+    if not path.push_i64(id as i64) or not path.push_str("/") or not path.push_str(leaf)
+        return Err(Errno.NoMem)
+    read_file(path.as_view())
+
+[[target_os = "harland"]]
+fn job_leaf_u64(id: u64, leaf: StrView) -> Result<u64, Errno>
+    let text: String = job_leaf(id, leaf)?
+    match text.as_view().trim().parse_i64()
+        Some(n) => if n < 0 then Err(Errno.Inval) else Ok(n as u64)
+        None => Err(Errno.Inval)
+
+# A limit file: its number, or None for "none".
+[[target_os = "harland"]]
+fn job_leaf_limit(id: u64, leaf: StrView) -> Result<Option<u64>, Errno>
+    let text: String = job_leaf(id, leaf)?
+    let value: StrView = text.as_view().trim()
+    if value.eq("none")
+        return Ok(None)
+    match value.parse_i64()
+        Some(n) => if n < 0 then Err(Errno.Inval) else Ok(Some(n as u64))
+        None => Err(Errno.Inval)
 
 # The id of the job process `pid` is in. Err(NoEnt) for no such process;
 # Err(NoSys) on Linux.
@@ -193,6 +297,23 @@ fn job_sys_home_key(job: @CapHandle, home: @CapHandle, key: [u8]) -> Result<(), 
 
 [[target_os = "linux"]]
 fn job_sys_home_key(job: @CapHandle, home: @CapHandle, key: [u8]) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn job_sys_set_limits(
+    job: @CapHandle, mem_max: u64, cpu_weight: u32, procs_max: u64,
+) -> Result<(), Errno>
+    let rc: i64 = syscall4(
+        SYS_JOB_SET_LIMITS, job.packed() as i64, mem_max as i64, cpu_weight as i64,
+        procs_max as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
+
+[[target_os = "linux"]]
+fn job_sys_set_limits(
+    job: @CapHandle, mem_max: u64, cpu_weight: u32, procs_max: u64,
+) -> Result<(), Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]

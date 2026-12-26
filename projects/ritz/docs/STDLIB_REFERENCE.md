@@ -3493,28 +3493,51 @@ events of a process in it or in a job under it (`ritzlib.trace`),
 narrower copy. `CAP_TYPE_JOB` is 6 and
 `ROOT_JOB_ID` is 1.
 
+A holder of `JOB_RIGHT_KILL` bounds the job (`set_limits`): its memory
+(a page past `mem_max` ends the process that asked, exit 137), its CPU
+weight (1 to `JOB_MAX_CPU_WEIGHT`, default `JOB_DEFAULT_CPU_WEIGHT` 100: a
+share among the jobs that want a CPU) and its live processes (a spawn past
+`procs_max` is `Err(Again)`), each charged to every job above it too
+(harland `docs/SUPERVISOR.md` §26.4). `job_usage` reads `/sys/job/<id>/`.
+
 **Targets**: Linux has no jobs: every call is `Err(NoSys)` there.
 
 ```ritz
 import ritzlib.cap { CapHandle }
+import ritzlib.option { Option }
 
 pub struct Job
     handle: CapHandle
+
+pub struct JobLimits
+    mem_max: Option<u64>        # bytes; None: no limit
+    cpu_weight: u32
+    procs_max: Option<u64>      # None: no limit
+
+pub struct JobUsage
+    mem_bytes: u64
+    mem_max: Option<u64>
+    cpu_ns: u64
+    procs: u64
+    oom_kills: u64
 ```
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `job_of` | `fn(i32) -> Result<u64, Errno>` | The id of the job process `pid` is in (`/sys/proc/<pid>/job`); `Err(NoEnt)` for no such process; `Err(NoSys)` on Linux |
+| `job_usage` | `fn(u64) -> Result<JobUsage, Errno>` | What job `id` and the jobs under it hold now, and its memory limit (`/sys/job/<id>/`); `Err(NoEnt)` for no such job; `Err(NoSys)` on Linux |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `Job.from_handle(h)` | `fn(CapHandle) -> Job` | The job a held handle names |
+| `JobLimits.none()` | `fn() -> JobLimits` | No limit and the default weight; `.with_mem_max(bytes)`, `.with_cpu_weight(w)` and `.with_procs_max(n)` each return a copy with one set |
 | `j.handle()` | `fn() -> CapHandle` | The handle, to seed or grant |
 | `j.id()` | `fn() -> Result<u64, Errno>` | The job's id; `Err(Perm)` when the caller does not hold the handle |
 | `j.create_child()` | `fn() -> Result<Job, Errno>` | A new job nested under this one, every right. `Err(Perm)` without CREATE, `Err(Srch)` once this job has ended, `Err(Again)` when the kernel's job table is full |
 | `j.narrow(rights)` | `fn(u32) -> Result<Job, Errno>` | A copy holding only `rights` of this handle's; `Err(BadF)` without DERIVE |
 | `j.end()` | `fn() -> Result<(), Errno>` | End the job and every job under it; returns once their processes have exited. `Err(Perm)` without KILL or for the root job, `Err(Srch)` once ended |
 | `j.pids(out)` | `fn(Span<u64>) -> Result<i64, Errno>` | How many processes are in this job itself, the first `out.len()` pids written. `Err(Perm)` without INSPECT |
+| `j.set_limits(limits)` | `fn(JobLimits) -> Result<(), Errno>` | Replace the job's limits. `Err(Perm)` without KILL, `Err(Srch)` once ended, `Err(Inval)` for a weight out of range, a memory limit under a page or room for no process |
 
 ```ritz
 import ritzlib.command

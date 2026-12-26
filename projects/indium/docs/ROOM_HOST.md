@@ -401,16 +401,15 @@ fields; `hooks_run` is always 0.
 
 ## 5. Limits
 
-### 5.1 What exists
+### 5.1 What there was
 
-None. A job has no ceiling on memory, CPU or processes (SYSTEM.md, jobs:
-"There are no resource limits"). A page fault that finds no frame ends the
-process that faulted, exit 137 (`kill_out_of_memory`). The scheduler is
-round robin at 100 Hz with no weights, a process homed on one CPU for its
-life. One room can take the machine's memory, its CPUs or its process
-table, and the next room's spawn then fails.
+Before H2 a job had no ceiling on memory, CPU or processes. A page fault
+that finds no frame ends the process that faulted, exit 137
+(`kill_out_of_memory`), and the scheduler was round robin at 100 Hz with no
+weights, a process homed on one CPU for its life. One room could take the
+machine's memory, its CPUs or its process table.
 
-### 5.2 What H2 adds
+### 5.2 What H2 added
 
 Three keys any manifest may have, each charged to the job and to every
 job above it, so roomd's own job and the `system` job bound the sum:
@@ -426,7 +425,7 @@ counted at allocation and freed at unmap or exit. `/sys/job/<id>/` gains
 `mem_bytes`, `mem_max`, `cpu_ns`, `procs` and `oom_kills`, which roomd
 reads and `svc status` prints.
 
-**Recommended (H-D2): end the process, not the room.** A build that runs
+**Decided (H-D2): end the process, not the room.** A build that runs
 out of memory is the agent's ordinary failure, not an attack: it sees
 `ritz1: out of memory` or exit 137 and runs the build again with fewer
 jobs. The room keeps its session. If the process ended is the service's
@@ -437,7 +436,7 @@ milestone's DONE WHEN.
 
 ### 5.3 How many rooms fit
 
-The kernel's tables are fixed at boot: `MAX_PROCS` 128, `MAX_JOBS` 64,
+The kernel's tables were fixed at boot at `MAX_PROCS` 128, `MAX_JOBS` 64,
 `PIPE_MAX` 64, `NS_ROOTS_MAX` 64. A room, at its busiest (a build at `-j 2`
 under a Bash tool call while steven streams a turn):
 
@@ -449,8 +448,8 @@ under a Bash tool call while steven streams a turn):
 | narrowed paths | 1 (`${dir}`; `/bin`, `/share`, `/etc` and its mirror are shared roots) | about 8 | 56 |
 | memory | two ritz1 steps at 406 MiB peak (`test_oom_build_boot.sh`), steven, adele, deckard: `room_memory_mib` 2048 | about 512 | (RAM - 512 MiB) / 2048: 7 in 16 GiB |
 
-So pipes bind first, then processes, then memory, at six to eight rooms.
-H2 raises the tables, which are arrays of small records: `MAX_PROCS` 512,
+So pipes bound first, then processes, then memory, at six to eight rooms.
+H2 raised the tables, which are arrays of small records: `MAX_PROCS` 512,
 `MAX_JOBS` 256, `PIPE_MAX` 256, `NS_ROOTS_MAX` 256. Then memory binds,
 which is the limit to have. These are estimates; H8 measures them and
 records the numbers in §11.

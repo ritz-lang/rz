@@ -1,0 +1,200 @@
+# limits_probe: the services of the job-limits boot test
+# (tools/test_job_limits_boot.sh, docs/SUPERVISOR.md 26.4). One program,
+# its first argument the part it plays:
+#
+#   hog     under a small memory_mib and procs_max: starts an `eat` child,
+#           which runs out of memory and is ended alone; then spawns
+#           `sleep` children until a spawn is refused, and holds them
+#           FULL_MS; then runs out of memory itself, which svcd counts a
+#           crash with reason memory
+#   spin    keeps the CPU busy with SPIN_PROCS processes in its one job,
+#           each a `spin-one`
+#   check   keeps the CPU busy too, and prints each second the CPU time it
+#           had against what spin's whole job had, as a percentage; once the
+#           hog was refused a spawn it starts a program, and at the end asks
+#           svcd for the hog's status. The lowest ratio it reports is of the
+#           windows after the hog has gone
+#   eat     touches page after page until the kernel ends it
+#   sleep   sleeps, holding a process slot
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.job { job_of, job_usage }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+import run_svc { run_svc }
+
+const SELF: StrView = "/test/limits_probe"
+# The hog's mark that a spawn of its was refused: the check starts its part.
+const REFUSED_MARK: StrView = "/tmp/limits_probe.refused"
+# Where spin leaves its job's id for the check.
+const SPIN_JOB_MARK: StrView = "/tmp/limits_probe.spin_job"
+const PAGE: i64 = 4096
+const CHUNK: i64 = 1024 * 1024
+const SLEEP_MS: i64 = 60000
+const SPIN_PROCS: i64 = 3
+# The check's measuring windows, and how many it takes.
+const WINDOW_MS: i64 = 1000
+const WINDOWS: i64 = 14
+# The windows the hog may still be at work in: the lowest share is of the
+# rest.
+const HOG_WINDOWS: i64 = 8
+# How long the hog holds its full job before it eats.
+const FULL_MS: i64 = 3000
+# How many status asks the check makes, a window apart.
+const STATUS_ASKS: i64 = 3
+# The most sleepers the hog tries for: past any procs_max its manifest sets.
+const SLEEPERS_MAX: i64 = 64
+const EXIT_USAGE: i32 = 2
+const EXIT_UNLIMITED: i32 = 4
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        print("[limits_probe] usage: limits_probe hog|spin|check|eat|sleep\n")
+        return EXIT_USAGE
+    let part: StrView = args[1]
+    if part.eq("hog")
+        return hog()
+    if part.eq("spin")
+        return spin()
+    if part.eq("spin-one")
+        return busy_forever()
+    if part.eq("check")
+        return check()
+    if part.eq("eat")
+        return eat()
+    if part.eq("sleep")
+        sleep_ms(SLEEP_MS)
+        return 0
+    print("[limits_probe] no part `{part}`\n")
+    EXIT_USAGE
+
+# This program again, as `part`, in this job.
+fn start(part: StrView) -> Result<Child, Errno>
+    let argv: [2]StrView = [SELF, part]
+    command(SELF, @argv).spawn()
+
+fn hog() -> i32
+    match start("eat")
+        Ok(c) =>
+            var child: Child = c
+            let code: i32 = child.wait().unwrap_or(-1)
+            print("[limits_probe] hog child ended {code}; hog pid {process_id()} goes on\n")
+        Err(e) => print("[limits_probe] hog could not start eat: {e.name()}\n")
+    var sleepers: Vec<Child> = vec_new<Child>()
+    for i in 0..SLEEPERS_MAX
+        match start("sleep")
+            Ok(c) => sleepers.push(c)
+            Err(e) =>
+                print("[limits_probe] hog spawned {sleepers.len()} then {e.name()}\n")
+                break
+    let _ = write_file(REFUSED_MARK, "1\n")
+    sleep_ms(FULL_MS)
+    eat()
+
+# Touch a page of every 4 KiB of chunk after chunk: only the kernel ends it.
+fn eat() -> i32
+    print("[limits_probe] eat pid {process_id()} starts\n")
+    var held: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var mib: i64 = 0
+    while mib < 1024 * 1024
+        var chunk: Vec<u8> = vec_zeroed<u8>(CHUNK)
+        var at: i64 = 0
+        while at < CHUNK
+            chunk.set(at, 1)
+            at += PAGE
+        held.push(chunk)
+        mib += 1
+    print("[limits_probe] LEAK: ate {mib} MiB unrefused\n")
+    EXIT_UNLIMITED
+
+fn spin() -> i32
+    for i in 1..SPIN_PROCS
+        match start("spin-one")
+            Ok(_) => pass
+            Err(e) => print("[limits_probe] spin could not start a spinner: {e.name()}\n")
+    var job: String = string_new()
+    format_into(@&job, "{job_of(process_id()).unwrap_or(0)}\n")
+    let _ = write_file(SPIN_JOB_MARK, job.as_view())
+    print("[limits_probe] spin with {SPIN_PROCS} processes\n")
+    busy_forever()
+
+fn busy_forever() -> i32
+    var n: u64 = 0
+    loop
+        n = n +% 1
+
+# Keep the CPU busy for `ms` of the clock.
+fn busy_for(ms: i64)
+    let until: i64 = now_millis() + ms
+    while now_millis() < until
+        pass
+
+# This process's CPU time in ns, from /sys/proc; 0 when unreadable.
+fn own_cpu_ns() -> i64
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{process_id()}/cpu_ns")
+    match read_file(path.as_view())
+        Ok(text) => text.as_view().trim().parse_i64().unwrap_or(0)
+        Err(_) => 0
+
+# The CPU time spin's job has had, its live and exited processes'; 0 until
+# spin has said which job it is.
+fn spin_cpu_ns() -> i64
+    let text: String = match read_file(SPIN_JOB_MARK)
+        Ok(t) => t
+        Err(_) => return 0
+    let id: i64 = text.as_view().trim().parse_i64().unwrap_or(0)
+    if id <= 0
+        return 0
+    match job_usage(id as u64)
+        Ok(u) => u.cpu_ns as i64
+        Err(_) => 0
+
+# `svc status hog`, which prints svcd's answer.
+fn ask_status()
+    let status: [3]StrView = ["/bin/svc", "status", "hog"]
+    match run_svc(@status)
+        Ok(_) => pass
+        Err(why) => print("[limits_probe] check: {why}\n")
+
+fn check() -> i32
+    var lowest: i64 = -1
+    var spawned: bool = false
+    for w in 0..WINDOWS
+        let mine0: i64 = own_cpu_ns()
+        let spin0: i64 = spin_cpu_ns()
+        busy_for(WINDOW_MS)
+        let mine: i64 = own_cpu_ns() - mine0
+        let spin: i64 = spin_cpu_ns() - spin0
+        let ratio: i64 = if spin > 0 then mine * 100 / spin else 0
+        print("[limits_probe] check had {mine / 1000000} ms to spin's {spin / 1000000} ms: {ratio}%\n")
+        if w >= HOG_WINDOWS and (lowest < 0 or ratio < lowest)
+            lowest = ratio
+        if not spawned and read_file(REFUSED_MARK).is_ok()
+            spawned = true
+            let argv: [1]StrView = ["/test/hello"]
+            match command("/test/hello", @argv).spawn()
+                Ok(c) =>
+                    var hello: Child = c
+                    let code: i32 = hello.wait().unwrap_or(-1)
+                    print("[limits_probe] check spawned elsewhere, exit {code}\n")
+                Err(e) => print("[limits_probe] check could not spawn: {e.name()}\n")
+            ask_status()
+    print("[limits_probe] check lowest ratio {lowest}%\n")
+    match read_file("/sys/proc/table")
+        Ok(table) => print("{table.as_view()}")
+        Err(_) => pass
+    for i in 0..STATUS_ASKS
+        ask_status()
+        sleep_ms(WINDOW_MS)
+    print("[limits_probe] check done\n")
+    loop
+        sleep_ms(SLEEP_MS)

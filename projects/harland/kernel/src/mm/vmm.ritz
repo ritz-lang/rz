@@ -12,6 +12,7 @@ import ritzlib.span { Span, span_from_ptr }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_free_page, pmm_mark_region_used, pmm_get_total_pages, pmm_range_has_free, pmm_set_physmap_offset }
 import ritzlib.cpu { CpuidRegs, cpuid }
 import io { rdmsr, wrmsr }
+import proc.job { AtLimit, JobAccount, g_jobs }
 
 # ============================================================================
 # Page Table Entry Flags (x86-64)
@@ -133,10 +134,10 @@ const INVPCID_ALL: u64 = 2            # every PCID, globals included
 const VMM_INVLPG_MAX: u64 = 32
 
 # Live address spaces: one per process slot (proc/table.ritz MAX_PROCS),
-# plus up to 32 of the boot tests' temporary tables, 160 at MAX_PROCS 128.
+# plus up to 32 of the boot tests' temporary tables, 544 at MAX_PROCS 512.
 # Linear-scan lookup: a switch is far heavier than this scan, and a roomy
 # table is never the reason a space loses its cache. Never below MAX_PROCS.
-pub const PCID_LIVE_MAX: i32 = 160
+pub const PCID_LIVE_MAX: i32 = 544
 
 var g_pcid_enabled: bool = false
 var pcid_gen: [4096]u32
@@ -342,12 +343,22 @@ pub fn vmm_pcid_synced(cpu: i32, pcid: u32)
 # compare-and-swap and never moves while tracked, so a count is added to
 # without a lock; an untracked space (the kernel's, a boot test's) counts
 # nothing.
+#
+# A space bound to a job (vmm_resident_bind, at spawn) charges every frame
+# it counts to that job and the jobs above it (proc/job.ritz). A demand
+# fault, the one allocation a process makes by touching memory, is refused
+# at a job's memory limit before it takes a frame (vmm_fault_in); the
+# kernel's own maps are charged but never refused. Untracking a space
+# takes back what it still had charged.
 
 # The PML4 entries of the lower, user half.
 const USER_PML4_ENTRIES: u64 = 256
 
 var resident_pml4: [PCID_LIVE_MAX]u64
 var resident_pages: [PCID_LIVE_MAX]i64
+# The job each slot's space charges: written by bind before the space's
+# process first runs, so every later charge, on any CPU, reads it set.
+var resident_job: [PCID_LIVE_MAX]JobAccount
 
 fn resident_slot(pml4: u64) -> Option<i32>
     if pml4 == 0
@@ -365,15 +376,32 @@ pub fn vmm_resident_track(pml4: u64) -> bool
         return false
     for i in 0..PCID_LIVE_MAX
         if atomic_cmpxchg(@resident_pml4[i], 0, pml4) == 0
+            resident_job[i] = JobAccount.none()
             atomic_store(@resident_pages[i], 0)
             return true
     false
 
-# Stop counting `pml4`'s frames and give its slot back (vmm_free_pml4).
+# Charge tracked space `pml4`'s frames, those it holds now and every one it
+# takes from here on, to `job` and the jobs above it. Before its process
+# first runs. Nothing for an untracked space.
+pub fn vmm_resident_bind(pml4: u64, job: JobAccount)
+    match resident_slot(pml4)
+        Some(i) =>
+            resident_job[i] = job
+            let held: i64 = atomic_load(@resident_pages[i])
+            if held > 0
+                g_jobs.charge_pages_anyway(job, held as u64)
+        None => pass
+
+# Stop counting `pml4`'s frames and give its slot back (vmm_free_pml4):
+# what it held is no longer its job's.
 pub fn vmm_resident_untrack(pml4: u64)
     match resident_slot(pml4)
         Some(i) =>
-            atomic_store(@resident_pages[i], 0)
+            let held: i64 = atomic_xchg(@resident_pages[i], 0)
+            if held > 0
+                g_jobs.uncharge_pages(resident_job[i], held as u64)
+            resident_job[i] = JobAccount.none()
             atomic_store(@resident_pml4[i], 0)
         None => pass
 
@@ -391,12 +419,40 @@ fn owned_leaf(vaddr: u64, leaf: u64) -> bool
     let user_half = vmm_pml4_index(vaddr) < USER_PML4_ENTRIES
     user_half and (leaf & PTE_PRESENT) != 0 and (leaf & PTE_NOT_OWNED) == 0
 
-# `pml4`'s count, moved by `delta` frames when `leaf` at `vaddr` is its own.
+# `pml4`'s count, and its job's charge, moved by `delta` frames when `leaf`
+# at `vaddr` is its own.
 fn resident_move(pml4: u64, vaddr: u64, leaf: u64, delta: i64)
     if not owned_leaf(vaddr, leaf)
         return
     match resident_slot(pml4)
-        Some(i) => atomic_fetch_add(@resident_pages[i], delta)
+        Some(i) =>
+            atomic_fetch_add(@resident_pages[i], delta)
+            if delta > 0
+                g_jobs.charge_pages_anyway(resident_job[i], delta as u64)
+            else
+                g_jobs.uncharge_pages(resident_job[i], (0 - delta) as u64)
+        None => pass
+
+# Charge one frame `pml4` is about to take to its job, checked against the
+# limits: the job at its limit, when one refuses. The slot, to count the
+# frame in once it is mapped (resident_count), or None for an untracked
+# space, which counts nothing.
+fn resident_charge_one(pml4: u64) -> Result<Option<i32>, AtLimit>
+    match resident_slot(pml4)
+        Some(i) =>
+            g_jobs.charge_pages(resident_job[i], 1)?
+            Ok(Some(i))
+        None => Ok(None)
+
+# A frame resident_charge_one charged for slot `slot` was mapped: counted;
+# or was not, and its charge goes back.
+fn resident_settle(slot: Option<i32>, mapped: bool)
+    match slot
+        Some(i) =>
+            if mapped
+                atomic_fetch_add(@resident_pages[i], 1)
+            else
+                g_jobs.uncharge_pages(resident_job[i], 1)
         None => pass
 
 # A CPU index that indexes the per-CPU arrays.
@@ -1085,6 +1141,7 @@ pub enum DemandError
     NoTable         # no frame for a page table on the way to the leaf
     NoFrame         # no frame for the page itself
     NotDemand       # vaddr holds no untouched demand page
+    AtLimit(u64)    # the frame would pass this job's memory limit
 
 const WORDS_PER_PAGE: i64 = 512
 const PTES_PER_TABLE: u64 = 512
@@ -1206,15 +1263,22 @@ pub fn vmm_fault_in(vaddr: u64) -> Result<u64, DemandError>
     let reserved: u64 = atomic_load(leaf)
     if (reserved & (PTE_PRESENT | PTE_DEMAND)) != PTE_DEMAND
         return Err(DemandError.NotDemand)
+    let mapped_flags: u64 = (reserved & ~PTE_DEMAND) | PTE_PRESENT
+    var counted: Option<i32> = None
+    if owned_leaf(vaddr, mapped_flags)
+        counted = match resident_charge_one(vmm_pml4_phys())
+            Ok(slot) => slot
+            Err(hit) => return Err(DemandError.AtLimit(hit.job))
     let frame: u64 = pmm_alloc_page()
     if frame == 0
+        resident_settle(counted, false)
         return Err(DemandError.NoFrame)
     vmm_zero_frame(frame)
     # A not-present leaf is in no TLB, so the new one needs no flush.
-    let mapped: u64 = frame | (reserved & ~PTE_DEMAND) | PTE_PRESENT
+    let mapped: u64 = frame | mapped_flags
     let seen: u64 = atomic_cmpxchg(leaf, reserved, mapped)
+    resident_settle(counted, seen == reserved)
     if seen == reserved
-        resident_move(vmm_pml4_phys(), vaddr, mapped, 1)
         return Ok(frame)
     pmm_free_page(frame)
     if (seen & PTE_PRESENT) != 0

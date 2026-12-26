@@ -177,12 +177,14 @@ AREAS = {
                  "sys_block_header_write_handler", "sys_block_setup_finish_handler",
                  "sys_setup_answers_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
-    # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
+    # JobCreate, JobKill and JobList (245-247) and JobSetLimits (0x211): the
+    # JOB capability's calls;
     # ProcessAncestry (0x20F): a pid's parents within the caller's session;
     # HomeKeyLoad (0xB14): a home dataset's key, held while a job lives.
     "job": [
         "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
         "sys_process_ancestry_handler", "sys_home_key_load_handler",
+        "sys_job_set_limits_handler",
     ],
     # PagerServe to FaultRecover (0xE01 to 0xE0F): a pager's calls on its
     # memory objects, ObjectMap, and a process's recovery point.
@@ -405,8 +407,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 145 with WifiServe, WifiAttach and RadioCheck (0x909-0x90B); 151 with
     # DatasetClone to DatasetReady (0xD01-0xD06, an update of the system);
     # 152 with DeviceNarrow (0x80D, a DEVICE capability on fewer devices);
-    # 167 with the pager's and the memory objects' (0xE01 to 0xE0F).
-    assert len(regs) == 167, regs
+    # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 168
+    # with JobSetLimits (0x211, a job's memory, CPU and process limits).
+    assert len(regs) == 168, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

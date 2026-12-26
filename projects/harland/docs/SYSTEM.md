@@ -83,14 +83,14 @@ Image end, debug `harland.elf`, headroom below physical 8 MiB:
 
 | | |
 |---|---|
-| Table | `MAX_PROCS = 128`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
+| Table | `MAX_PROCS = 512`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
 | States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job, vcpu, pool), ZOMBIE, FREE |
 | Kernel threads | one, `kpool`, the storage pool's (§3): a slot of the table with no pid, so nothing lists, waits for or kills it ([`K/fs/pool_thread.ritz`](../kernel/src/fs/pool_thread.ritz)) |
 | Threads | none; a process is one thread. Its vCPUs can run elsewhere: a started vCPU runs from a kernel runner on its own CPU (§1) |
 | Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
 | Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |
 | Killing | **no signals**: `Kill(child)` makes the child exit with status 137 at its next return to user |
-| Jobs | nested process groups, `MAX_JOBS = 64`. Init owns the root job. `JobCreate`, `JobKill` and `JobList` need the job capability's CREATE, KILL and INSPECT rights. There are no resource limits ([`K/proc/job.ritz`](../kernel/src/proc/job.ritz)) |
+| Jobs | nested process groups, `MAX_JOBS = 256`. Init owns the root job. `JobCreate`, `JobKill` and `JobList` need the job capability's CREATE, KILL and INSPECT rights. `JobSetLimits` (KILL) puts a memory limit, a CPU weight and a process limit on a job, each charged to every job above it: a page past the memory limit ends the process that asked, exit 137 and `[oom] job <id> at its limit`; a spawn past `procs_max` is `Again`. `/sys/job/<id>/` gives what it holds (SUPERVISOR.md §26.4, [`K/proc/job.ritz`](../kernel/src/proc/job.ritz)) |
 | Native check | a program must carry a `.note.harland` ELF note, or spawn fails with `NotNative` ([`K/loader/image.ritz`](../kernel/src/loader/image.ritz)) |
 
 ### Address spaces
@@ -125,8 +125,11 @@ Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 
 ### Scheduling and SMP
 
-The scheduler is preemptive round robin within three classes (service,
-interactive, batch; SMP_USER.md section 4), at `SCHED_HZ = 100`, a 10 ms
+The scheduler is preemptive within three classes (service, interactive,
+batch; SMP_USER.md section 4): in a class, each CPU gives the jobs with a
+runnable process a share in proportion to their CPU weight (default 100),
+and round robin within a job ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)),
+at `SCHED_HZ = 100`, a 10 ms
 LAPIC tick ([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). A sleep or
 wait-set deadline due between two ticks does not wait for the next one: a
 CPU whose tick runs takes an early one-shot to it, then one back to the

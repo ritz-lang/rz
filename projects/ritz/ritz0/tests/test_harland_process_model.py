@@ -63,7 +63,10 @@ HARLAND = PROJECTS / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 INIT = PROJECTS / "indium" / "src" / "init.ritz"
 
-MODULES = ["syscall/errno.ritz", "proc/runclock.ritz", "arch/x86_64/tsc_calc.ritz", "proc/table.ritz"]
+MODULES = [
+    "syscall/errno.ritz", "proc/runclock.ritz", "arch/x86_64/tsc_calc.ritz", "proc/job.ritz",
+    "proc/table.ritz",
+]
 
 
 def _compile(tmp_path, path, name, extra=()):
@@ -1095,11 +1098,11 @@ def test_init_boot_suite_runs_three_level_nesting():
     assert re.search(r"rzsh -c .*exitcode", src), "no init -> rzsh -> script -> command line"
 
 
-# Prism M0: a desktop runs a compositor, session, WM, launcher,
-# greeter, several terminals and their apps at once. The table holds 128, and
+# A room host runs a base system and several rooms of about ten processes
+# each (SUPERVISOR.md 15.4). The table holds 512, and
 # one constant per module sizes every per-slot array, so raising it cannot
 # leave one behind.
-PROC_SLOTS = 128
+PROC_SLOTS = 512
 
 PER_SLOT_ARRAYS = [
     ("proc/table.ritz", "procs", "MAX_PROCS", "Proc"),
@@ -1113,7 +1116,7 @@ PER_SLOT_ARRAYS = [
 
 
 @pytest.mark.unit
-def test_the_table_holds_one_hundred_and_twenty_eight_processes():
+def test_the_table_holds_five_hundred_and_twelve_processes():
     table = _code(KERNEL_SRC / "proc" / "table.ritz")
     assert re.search(rf"^pub const MAX_PROCS: i32 = {PROC_SLOTS}$", table, re.M)
     fs = _code(KERNEL_SRC / "fs" / "syscall.ritz")

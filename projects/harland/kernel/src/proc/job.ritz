@@ -10,6 +10,13 @@
 # (syscall/runtime/job.ritz). The table is pure Ritz, so test/test_job.ritz
 # runs it on the host.
 #
+# Each job also keeps its limits and what it holds against them (docs/
+# SUPERVISOR.md 26.4): pages and live processes, charged to it and to every
+# job above it, so a parent's limit bounds the sum of its children. The
+# counters are atomic words: a page fault on any CPU charges them. A job's
+# CPU weight is read by the scheduler (proc/table.ritz); it is a share, not
+# a charge.
+#
 # A job ends in two steps: begin_end marks it and every job under it Ending,
 # so nothing new is spawned or created in them while their processes exit,
 # then finish_end frees their slots. Ids count up and are never reused, so a
@@ -19,7 +26,14 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 # How many jobs exist at once, the root included.
-pub const MAX_JOBS: i64 = 64
+pub const MAX_JOBS: i64 = 256
+
+# The bytes a charged page holds.
+pub const JOB_PAGE_BYTES: u64 = 4096
+
+# The CPU weight of a job nobody set one on, and the range one may have.
+pub const DEFAULT_CPU_WEIGHT: u32 = 100
+pub const MAX_CPU_WEIGHT: u32 = 1000
 
 # The root job's id: init's job, which never ends.
 pub const ROOT_JOB: u64 = 1
@@ -29,6 +43,7 @@ pub enum JobError
     Full        # every slot holds a job
     NoJob       # no live job has that id
     Root        # the root job never ends
+    BadLimit    # a limit out of range: weight outside 1..1000, room for nothing
 
 enum JobState: u8
     Free = 0
@@ -38,11 +53,106 @@ enum JobState: u8
 struct JobSlot
     id: u64
     parent: u64             # the parent job's id; 0 for the root
+    up: Option<i64>         # the parent's slot; None for the root
     state: JobState
+    mem_pages: u64          # pages its processes and its child jobs' hold (atomic)
+    mem_max_pages: u64      # 0: no limit
+    procs: u64              # its and its child jobs' live processes (atomic)
+    procs_max: u64          # 0: no limit
+    cpu_weight: u32
+    cpu_ns: u64             # ns its exited processes ran (atomic)
+    oom_kills: u64          # processes ended at a memory limit (atomic)
+
+impl JobSlot
+    fn free() -> JobSlot
+        JobSlot.live(0, 0, None, JobState.Free)
+
+    fn live(id: u64, parent: u64, up: Option<i64>, state: JobState) -> JobSlot
+        JobSlot {
+            id: id, parent: parent, up: up, state: state, mem_pages: 0, mem_max_pages: 0,
+            procs: 0, procs_max: 0, cpu_weight: DEFAULT_CPU_WEIGHT, cpu_ns: 0, oom_kills: 0,
+        }
+
+# What job_set_limits puts on a job.
+pub struct JobLimits
+    mem_max: Option<u64>        # bytes; None: no limit
+    cpu_weight: u32             # 1..MAX_CPU_WEIGHT
+    procs_max: Option<u64>      # live processes; None: no limit
+
+impl JobLimits
+    # No limit and the default weight: what a new job has.
+    pub fn none() -> JobLimits
+        JobLimits { mem_max: None, cpu_weight: DEFAULT_CPU_WEIGHT, procs_max: None }
+
+    pub fn with_mem_max(self, bytes: u64) -> JobLimits
+        JobLimits { mem_max: Some(bytes), cpu_weight: self.cpu_weight, procs_max: self.procs_max }
+
+    pub fn with_cpu_weight(self, weight: u32) -> JobLimits
+        JobLimits { mem_max: self.mem_max, cpu_weight: weight, procs_max: self.procs_max }
+
+    pub fn with_procs_max(self, procs: u64) -> JobLimits
+        JobLimits { mem_max: self.mem_max, cpu_weight: self.cpu_weight, procs_max: Some(procs) }
+
+    fn is_valid(self: @JobLimits) -> bool
+        let pages_ok: bool = match self.mem_max
+            Some(bytes) => bytes >= JOB_PAGE_BYTES
+            None => true
+        let procs_ok: bool = match self.procs_max
+            Some(n) => n > 0
+            None => true
+        pages_ok and procs_ok and 1 <= self.cpu_weight <= MAX_CPU_WEIGHT
+
+# A job's limits and what it holds now: /sys/job/<id>/.
+pub struct JobUsage
+    mem_bytes: u64
+    mem_max: Option<u64>
+    procs: u64
+    procs_max: Option<u64>
+    cpu_weight: u32
+    cpu_ns: u64                 # its exited processes' only: the live ones' are theirs
+    oom_kills: u64
+
+impl JobUsage
+    pub fn zero() -> JobUsage
+        JobUsage {
+            mem_bytes: 0, mem_max: None, procs: 0, procs_max: None,
+            cpu_weight: DEFAULT_CPU_WEIGHT, cpu_ns: 0, oom_kills: 0,
+        }
+
+# Where a live job's counters are: taken once (JobTable.account) and kept
+# by whatever charges it, a process or an address space. One kept past its
+# job's end charges nothing: the slot's id no longer matches.
+pub struct JobAccount
+    slot: Option<i64>       # its job's slot; None for the account of no job
+    id: u64
+
+impl JobAccount
+    # An account of no job: charges nothing.
+    pub fn none() -> JobAccount
+        JobAccount { slot: None, id: 0 }
+
+    # Its job's slot, 0 to MAX_JOBS - 1, or None for no job: an index for
+    # per-job arrays kept elsewhere (the scheduler's).
+    pub fn index(self: @JobAccount) -> Option<i64>
+        self.slot
+
+    # Its job's id; 0 for none.
+    pub fn job(self: @JobAccount) -> u64
+        self.id
+
+# A charge refused: `job` is the nearest job, at or above the one charged,
+# whose limit it would pass.
+pub struct AtLimit
+    job: u64
+
+# What a charge is checked against.
+enum Limit
+    Pages
+    Procs
 
 # Every job that exists, live or ending.
 pub struct JobTable
-    slots: [64]JobSlot
+    slots: [MAX_JOBS]JobSlot
     next_id: u64
 
 impl JobTable
@@ -55,12 +165,12 @@ impl JobTable
     # Only the root job, live.
     pub fn reset(self: @&JobTable)
         self.clear()
-        self.slots[0] = JobSlot { id: ROOT_JOB, parent: 0, state: JobState.Live }
+        self.slots[0] = JobSlot.live(ROOT_JOB, 0, None, JobState.Live)
         self.next_id = ROOT_JOB + 1
 
     fn clear(self: @&JobTable)
         for i in 0..MAX_JOBS
-            self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }
+            self.slots[i] = JobSlot.free()
         self.next_id = ROOT_JOB
 
     fn slot_of(self: @JobTable, id: u64) -> Option<i64>
@@ -76,11 +186,14 @@ impl JobTable
     pub fn create(self: @&JobTable, parent: u64) -> Result<u64, JobError>
         if not self.is_live(parent)
             return Err(JobError.NoJob)
+        let up: Option<i64> = self.slot_of(parent)
+        if up.is_none()
+            return Err(JobError.NoJob)
         for i in 0..MAX_JOBS
             if self.slots[i].state == JobState.Free
                 let id: u64 = self.next_id
                 self.next_id = id + 1
-                self.slots[i] = JobSlot { id: id, parent: parent, state: JobState.Live }
+                self.slots[i] = JobSlot.live(id, parent, up, JobState.Live)
                 return Ok(id)
         Err(JobError.Full)
 
@@ -118,6 +231,18 @@ impl JobTable
                 n += 1
         n
 
+    # The id of the `index`th job that exists, in slot order; None past the
+    # last. A job made or ended between two calls may be missed or seen
+    # twice, as a directory listing allows.
+    pub fn id_at(self: @JobTable, index: i64) -> Option<u64>
+        var seen: i64 = 0
+        for i in 0..MAX_JOBS
+            if self.slots[i].state != JobState.Free
+                if seen == index
+                    return Some(self.slots[i].id)
+                seen += 1
+        None
+
     # Start ending job `id`: it and every job under it are Ending, so none
     # takes a new process or a new child job. Err(Root) for the root job,
     # Err(NoJob) for no live job. Ending one already ending is Ok: a second
@@ -139,9 +264,184 @@ impl JobTable
             return
         # Every slot is judged before any is freed: freeing a parent first
         # would cut its children off from `id`.
-        var doomed: [64]bool = [false; 64]
+        var doomed: [MAX_JOBS]bool = [false; MAX_JOBS]
         for i in 0..MAX_JOBS
             doomed[i] = self.slots[i].state != JobState.Free and self.within(self.slots[i].id, id)
         for i in 0..MAX_JOBS
             if doomed[i]
-                self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }
+                self.slots[i] = JobSlot.free()
+
+    # Put `limits` on live job `id`. Err(NoJob) for no live job,
+    # Err(BadLimit) for a limit out of range. A limit below what the job
+    # holds now refuses its next charge; nothing held is taken back.
+    pub fn set_limits(self: @&JobTable, id: u64, limits: JobLimits) -> Result<(), JobError>
+        if not limits.is_valid()
+            return Err(JobError.BadLimit)
+        if not self.is_live(id)
+            return Err(JobError.NoJob)
+        let i: i64 = match self.slot_of(id)
+            Some(s) => s
+            None => return Err(JobError.NoJob)
+        let pages: u64 = match limits.mem_max
+            Some(bytes) => bytes / JOB_PAGE_BYTES
+            None => 0
+        atomic_store(@self.slots[i].mem_max_pages, pages)
+        atomic_store(@self.slots[i].procs_max, limits.procs_max.unwrap_or(0))
+        atomic_store(@self.slots[i].cpu_weight, limits.cpu_weight)
+        Ok(())
+
+    # The account of job `id`, live or ending; None for no such job.
+    pub fn account(self: @JobTable, id: u64) -> Option<JobAccount>
+        match self.slot_of(id)
+            Some(i) => Some(JobAccount { slot: Some(i), id: id })
+            None => None
+
+    # The slot `acct` names, while its job still holds it.
+    fn slot_held(self: @JobTable, acct: JobAccount) -> Option<i64>
+        let i: i64 = match acct.slot
+            Some(at) => at
+            None => return None
+        if i < 0 or i >= MAX_JOBS
+            return None
+        let s: @JobSlot = @self.slots[i]
+        if s.state == JobState.Free or s.id != acct.id
+            return None
+        Some(i)
+
+    # The slot above `i`, or None at the root.
+    fn above(self: @JobTable, i: i64) -> Option<i64>
+        self.slots[i].up
+
+    # Add `n` to slot `i`'s `which`: what it holds now.
+    fn add(self: @&JobTable, i: i64, which: Limit, n: u64) -> u64
+        let before: u64 = match which
+            Limit.Pages => atomic_fetch_add(@self.slots[i].mem_pages, n)
+            Limit.Procs => atomic_fetch_add(@self.slots[i].procs, n)
+        before + n
+
+    fn take(self: @&JobTable, i: i64, which: Limit, n: u64)
+        match which
+            Limit.Pages => atomic_fetch_sub(@self.slots[i].mem_pages, n)
+            Limit.Procs => atomic_fetch_sub(@self.slots[i].procs, n)
+
+    fn ceiling(self: @JobTable, i: i64, which: Limit) -> u64
+        match which
+            Limit.Pages => atomic_load(@self.slots[i].mem_max_pages)
+            Limit.Procs => atomic_load(@self.slots[i].procs_max)
+
+    # Add `n` to `which` on `acct`'s job and every job above it. When
+    # `checked`, a job whose limit the sum would pass refuses it: what was
+    # added below it is taken back, and the refusal names it.
+    fn charge(
+        self: @&JobTable, acct: JobAccount, which: Limit, n: u64, checked: bool,
+    ) -> Result<(), AtLimit>
+        var at: Option<i64> = self.slot_held(acct)
+        for depth in 0..MAX_JOBS
+            let i: i64 = match at
+                Some(s) => s
+                None => return Ok(())
+            let held: u64 = self.add(i, which, n)
+            let max: u64 = self.ceiling(i, which)
+            if checked and max != 0 and held > max
+                self.discharge_until(acct, which, n, i)
+                return Err(AtLimit { job: self.slots[i].id })
+            at = self.above(i)
+        Ok(())
+
+    # Take `n` off `which` from `acct`'s job up to and including slot
+    # `last`, or every job above it for -1.
+    fn discharge_until(self: @&JobTable, acct: JobAccount, which: Limit, n: u64, last: i64)
+        var at: Option<i64> = self.slot_held(acct)
+        for depth in 0..MAX_JOBS
+            let i: i64 = match at
+                Some(s) => s
+                None => return
+            self.take(i, which, n)
+            if i == last
+                return
+            at = self.above(i)
+
+    # Charge `pages` held pages to `acct`'s job and every job above it.
+    # Err names the nearest job whose memory limit they would pass; then
+    # nothing is charged.
+    pub fn charge_pages(self: @&JobTable, acct: JobAccount, pages: u64) -> Result<(), AtLimit>
+        self.charge(acct, Limit.Pages, pages, true)
+
+    # Charge pages the kernel maps for a process (its program, its stack at
+    # spawn), which no limit refuses: the job's next fault past it does.
+    pub fn charge_pages_anyway(self: @&JobTable, acct: JobAccount, pages: u64)
+        match self.charge(acct, Limit.Pages, pages, false)
+            Ok(_) => pass
+            Err(_) => pass
+
+    # `pages` charged pages were freed.
+    pub fn uncharge_pages(self: @&JobTable, acct: JobAccount, pages: u64)
+        self.discharge_until(acct, Limit.Pages, pages, -1)
+
+    # Count one more live process in `acct`'s job and every job above it.
+    # Err names the nearest job already at its procs_max; then nothing is
+    # counted.
+    pub fn charge_process(self: @&JobTable, acct: JobAccount) -> Result<(), AtLimit>
+        self.charge(acct, Limit.Procs, 1, true)
+
+    # One of `acct`'s job's processes is no longer live.
+    pub fn uncharge_process(self: @&JobTable, acct: JobAccount)
+        self.discharge_until(acct, Limit.Procs, 1, -1)
+
+    # A process of `acct`'s job was ended at job `at`'s memory limit: counted
+    # in its own job and each above it up to `at`.
+    pub fn note_oom_kill(self: @&JobTable, acct: JobAccount, at: u64)
+        var cur: Option<i64> = self.slot_held(acct)
+        for depth in 0..MAX_JOBS
+            let i: i64 = match cur
+                Some(s) => s
+                None => return
+            atomic_fetch_add(@self.slots[i].oom_kills, 1)
+            if self.slots[i].id == at
+                return
+            cur = self.above(i)
+
+    # A process of `acct`'s job exited having run `ns`: kept by its job and
+    # each above it.
+    pub fn add_cpu_ns(self: @&JobTable, acct: JobAccount, ns: u64)
+        var cur: Option<i64> = self.slot_held(acct)
+        for depth in 0..MAX_JOBS
+            let i: i64 = match cur
+                Some(s) => s
+                None => return
+            atomic_fetch_add(@self.slots[i].cpu_ns, ns)
+            cur = self.above(i)
+
+    # The CPU weight of `acct`'s job; the default for an ended one.
+    pub fn weight(self: @JobTable, acct: JobAccount) -> u32
+        match self.slot_held(acct)
+            Some(i) => atomic_load(@self.slots[i].cpu_weight)
+            None => DEFAULT_CPU_WEIGHT
+
+    # Job `id`'s limits and what it holds; None for no such job.
+    pub fn usage(self: @JobTable, id: u64) -> Option<JobUsage>
+        let i: i64 = match self.slot_of(id)
+            Some(s) => s
+            None => return None
+        let s: @JobSlot = @self.slots[i]
+        let max_pages: u64 = atomic_load(@s.mem_max_pages)
+        let procs_max: u64 = atomic_load(@s.procs_max)
+        Some(JobUsage {
+            mem_bytes: pages_bytes(atomic_load(@s.mem_pages)),
+            mem_max: if max_pages == 0 then None else Some(pages_bytes(max_pages)),
+            procs: atomic_load(@s.procs),
+            procs_max: if procs_max == 0 then None else Some(procs_max),
+            cpu_weight: atomic_load(@s.cpu_weight),
+            cpu_ns: atomic_load(@s.cpu_ns),
+            oom_kills: atomic_load(@s.oom_kills),
+        })
+
+# `pages` in bytes, no more than a u64 holds: a count is read, never trusted
+# to stop the kernel.
+fn pages_bytes(pages: u64) -> u64
+    let most: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    if pages > most / JOB_PAGE_BYTES then most else pages * JOB_PAGE_BYTES
+
+# The kernel's one job table (syscall/runtime/job.ritz changes its nesting;
+# mm/vmm.ritz and proc/table.ritz charge it).
+pub var g_jobs: JobTable

@@ -30,10 +30,10 @@ import ritzlib.boot_progress { BOOT_PROGRESS_LINE_MAX }
 import ritzlib.string { String, string_new }
 import serial { StrView }
 import fs.sys {
-    SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, SyscallField,
+    SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, SyscallField, JobField,
     sys_parse,
     SYS_ROOT_CHILDREN_LEN, sys_root_child, sys_vm_child, sys_proc_child,
-    sys_storage_child, sys_syscall_child,
+    sys_storage_child, sys_syscall_child, sys_job_child, fmt_limit_line,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
     ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row
 }
@@ -61,8 +61,9 @@ import drivers.blk_stats { BlkStats }
 import drivers.virtio.blk { VirtioBlkDevice }
 import driver_abi.boot { NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_WIFI_SIM }
 import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_sid, pci_virtio_modern_id, PCI_VENDOR_REDHAT, PCI_VENDOR_AMAZON, PCI_VENDOR_INTEL, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_CONSOLE, VIRTIO_DEVICE_RNG, VIRTIO_DEVICE_GPU, VIRTIO_DEVICE_INPUT, E1000E_DEVICE_82574L, E1000E_DEVICE_I218V, IGB_DEVICE_82576 }
+import proc.job { JobUsage, g_jobs }
 import proc.table {
-    MAX_PROCS, proc_at, proc_state, proc_name, proc_cwd_of, proc_cmdline, proc_last_cpu, proc_job,
+    PROC_ZOMBIE, MAX_PROCS, proc_at, proc_state, proc_name, proc_cwd_of, proc_cmdline, proc_last_cpu, proc_job,
     proc_home, proc_io_bytes, proc_syscalls, proc_class, IoDir, PROC_FREE
 }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
@@ -275,6 +276,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.StorageField(field) => snapshot_storage(field)
         SysPath.VmBackend => snapshot_text(vm_backend().name())
         SysPath.SyscallField(nr, field) => snapshot_syscall(nr, field)
+        SysPath.JobField(id, field) => snapshot_job(id, field)
         SysPath.Unknown =>
             if sysfs_has_mount(path)
                 let f: MountFile = sysfs_open(reader, path)?
@@ -296,6 +298,8 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.VmRoot => Err(Errno.IsDir)
         SysPath.SyscallRoot => Err(Errno.IsDir)
         SysPath.Syscall(_) => Err(Errno.IsDir)
+        SysPath.JobRoot => Err(Errno.IsDir)
+        SysPath.Job(_) => Err(Errno.IsDir)
 
 # `s` and its newline in a heap snapshot sized to fit, for text longer than
 # snapshot_text's stack buffer.
@@ -495,6 +499,30 @@ fn snapshot_syscall(nr: u64, field: SyscallField) -> Result<SysSnapshot, Errno>
         SyscallField.Count => snapshot_u64(counts.calls)
         SyscallField.Forwarded => snapshot_u64(counts.forwarded)
 
+# NoEnt for no job `id`.
+fn snapshot_job(id: u64, field: JobField) -> Result<SysSnapshot, Errno>
+    let usage: JobUsage = match g_jobs.usage(id)
+        Some(u) => u
+        None => return Err(Errno.NoEnt)
+    match field
+        JobField.MemBytes => snapshot_u64(usage.mem_bytes)
+        JobField.MemMax =>
+            var buf: [32]u8
+            let out: Span<u8> = @buf
+            copy_snapshot(out, fmt_limit_line(usage.mem_max, out))
+        JobField.CpuNs => snapshot_u64(usage.cpu_ns + live_cpu_ns(id))
+        JobField.Procs => snapshot_u64(usage.procs)
+        JobField.OomKills => snapshot_u64(usage.oom_kills)
+
+# The ns the live processes of job `id` and the jobs under it have run.
+fn live_cpu_ns(id: u64) -> u64
+    var ns: u64 = 0
+    for slot in 0..MAX_PROCS
+        let st: u8 = proc_state(slot)
+        if st != PROC_FREE and st != PROC_ZOMBIE and g_jobs.within(proc_job(slot), id)
+            ns += proc_cpu_ns_now(slot)
+    ns
+
 fn snapshot_mem(field: MemField) -> Result<SysSnapshot, Errno>
     match field
         MemField.FreePages => snapshot_u64(pmm_get_free_pages())
@@ -593,6 +621,12 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
             if not syscall_has_handler(nr)
                 return Err(Errno.NoEnt)
             return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
+        SysPath.JobRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
+        SysPath.Job(id) =>
+            if g_jobs.usage(id).is_none()
+                return Err(Errno.NoEnt)
+            return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
+        SysPath.JobField(_, _) => pass
         SysPath.Klog => pass
         SysPath.CpuCount => pass
         SysPath.ProcTable => pass
@@ -651,6 +685,9 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.VmRoot => true
         SysPath.SyscallRoot => true
         SysPath.Syscall(nr) => syscall_has_handler(nr)
+        SysPath.JobRoot => true
+        SysPath.Job(id) => g_jobs.usage(id).is_some()
+        SysPath.JobField(_, _) => false
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
@@ -706,6 +743,9 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.SyscallRoot => true
         SysPath.Syscall(_) => false
         SysPath.SyscallField(_, _) => false
+        SysPath.JobRoot => true
+        SysPath.Job(_) => false
+        SysPath.JobField(_, _) => false
 
 # The child `index` of the directory `path`: its name written into `out`
 # (the caller keeps the buffer while the Child is used). None past the last
@@ -733,6 +773,12 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
         SysPath.Syscall(nr) =>
             if syscall_has_handler(nr)
                 fixed_child(sys_syscall_child(index), out)
+            else
+                0
+        SysPath.JobRoot => job_root_child(index, out)
+        SysPath.Job(id) =>
+            if g_jobs.usage(id).is_some()
+                fixed_child(sys_job_child(index), out)
             else
                 0
         _ => 0
@@ -809,6 +855,16 @@ fn syscall_root_child(index: i32, out: Span<u8>) -> i64
         None => return 0
     var buf: [32]u8
     let n: i64 = fmt_u64_line(nr, @buf)
+    if n <= 0
+        return 0
+    copy_bytes(out, @buf[0], n - 1)   # drop the newline: a name
+
+fn job_root_child(index: i32, out: Span<u8>) -> i64
+    let id: u64 = match g_jobs.id_at(index as i64)
+        Some(j) => j
+        None => return 0
+    var buf: [32]u8
+    let n: i64 = fmt_u64_line(id, @buf)
     if n <= 0
         return 0
     copy_bytes(out, @buf[0], n - 1)   # drop the newline: a name
