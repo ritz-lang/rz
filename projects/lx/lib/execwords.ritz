@@ -1,0 +1,141 @@
+# execwords: the strings an execve hands the new image, its arguments and
+# then its environment, packed end to end with a NUL after each, as they
+# go onto the initial stack. Linux bounds the total, not each string: a
+# plugin's environment carries certificates of a kilobyte or more.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# The bytes the strings take with their NULs, together.
+pub const WORDS_BYTES: i64 = 32768
+# The most strings, arguments and variables together.
+pub const WORDS_CAP: i64 = 256
+
+# The first `argc` strings are the arguments; the rest are the environment.
+# String i ends, its NUL included, at ends[i].
+pub struct ExecWords
+    store: [WORDS_BYTES]u8
+    ends: [WORDS_CAP]i64
+    nwords: i64
+    argc: i64
+    used: i64
+
+impl ExecWords
+    # Hold nothing.
+    pub fn clear(self: @&ExecWords)
+        self.nwords = 0
+        self.argc = 0
+        self.used = 0
+
+    # How many strings there are, arguments and variables.
+    pub fn count(self: @ExecWords) -> i64
+        self.nwords
+
+    # How many of them are arguments.
+    pub fn args(self: @ExecWords) -> i64
+        self.argc
+
+    # The strings with their NULs, end to end.
+    pub fn bytes(self: @ExecWords) -> [u8]
+        let all: [u8] = @self.store
+        all[0..self.used]
+
+    # Where string `i` starts in `bytes`. 0 for the first, and for any
+    # past the last.
+    pub fn start_of(self: @ExecWords, i: i64) -> i64
+        if i <= 0 or i > self.nwords
+            return 0
+        self.ends[i - 1]
+
+    # String `i`, without its NUL. None past the last.
+    pub fn word(self: @ExecWords, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.nwords
+            return None
+        let all: [u8] = @self.store
+        Some(strview_from_bytes(all[self.start_of(i)..(self.ends[i] - 1)]))
+
+    # Where the next string goes, one byte short of the room left so that
+    # its NUL fits. Fill it, then `commit` the length.
+    pub fn spare(self: @&ExecWords) -> [u8]
+        let all: [u8] = @self.store
+        if self.used >= WORDS_BYTES
+            return all[WORDS_BYTES..WORDS_BYTES]
+        all[self.used..(WORDS_BYTES - 1)]
+
+    # Keep the `n` bytes written at `spare` as the next string. False when
+    # they do not fit or the strings are WORDS_CAP already.
+    pub fn commit(self: @&ExecWords, n: i64) -> bool
+        if n < 0 or self.nwords >= WORDS_CAP or n >= WORDS_BYTES - self.used
+            return false
+        self.store[self.used + n] = 0
+        self.used += n + 1
+        self.ends[self.nwords] = self.used
+        self.nwords += 1
+        true
+
+    # Append `text` as the next string. False when it does not fit.
+    pub fn push(self: @&ExecWords, text: StrView) -> bool
+        let room: [u8] = self.spare()
+        if text.len > room.len
+            return false
+        for i in 0..text.len
+            room[i] = text.get(i)
+        self.commit(text.len)
+
+    # The strings so far are the arguments; those after are variables.
+    pub fn seal_args(self: @&ExecWords)
+        self.argc = self.nwords
+
+    # Replace the first `drop` arguments with `lead`, as a `#!` script
+    # runs: the interpreter, its argument, the script, then the caller's
+    # arguments after argv[0]. `lead` must not point into these strings.
+    # False, the strings unchanged, when the result does not fit.
+    pub fn splice_front(self: @&ExecWords, drop: i64, lead: [StrView]) -> bool
+        if drop < 0 or drop > self.argc
+            return false
+        let cut: i64 = self.start_of(drop)
+        var add: i64 = 0
+        for text in lead
+            if text.len >= WORDS_BYTES - add
+                return false
+            add += text.len + 1
+        let kept: i64 = self.used - cut
+        let kept_words: i64 = self.nwords - drop
+        if add > WORDS_BYTES - kept or lead.len > WORDS_CAP - kept_words
+            return false
+        self.shift_bytes(cut, add, kept)
+        self.shift_ends(drop, lead.len, kept_words, add - cut)
+        var at: i64 = 0
+        for n in 0..lead.len
+            let text: StrView = lead[n]
+            for i in 0..text.len
+                self.store[at + i] = text.get(i)
+            at += text.len + 1
+            self.store[at - 1] = 0
+            self.ends[n] = at
+        self.nwords = kept_words + lead.len
+        self.argc = self.argc - drop + lead.len
+        self.used = add + kept
+        true
+
+    # Move the `n` bytes at `from` to `to`; the two may overlap.
+    fn shift_bytes(self: @&ExecWords, from: i64, to: i64, n: i64)
+        if to > from
+            var k: i64 = n
+            while k > 0
+                k -= 1
+                self.store[to + k] = self.store[from + k]
+        else if to < from
+            for k in 0..n
+                self.store[to + k] = self.store[from + k]
+
+    # Move the `n` ends at `from` to `to`, each moved by `delta` bytes.
+    fn shift_ends(self: @&ExecWords, from: i64, to: i64, n: i64, delta: i64)
+        if to > from
+            var k: i64 = n
+            while k > 0
+                k -= 1
+                self.ends[to + k] = self.ends[from + k] + delta
+        else
+            for k in 0..n
+                self.ends[to + k] = self.ends[from + k] + delta

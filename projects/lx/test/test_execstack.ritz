@@ -1,0 +1,123 @@
+# An exec's initial stack: the plan below the top, and its vector.
+import ritzlib.endian { endian_read_u64_le }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.execwords { ExecWords, WORDS_BYTES }
+import lib.stack { EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_at_random, write_exec_vector }
+
+const TOP: u64 = 0x20800000
+const ROOM: u64 = 65536
+
+var g_words: ExecWords
+var g_long: [1000]u8
+
+[[test_helper]]
+fn planned(words: @ExecWords) -> StackPlan
+    match plan_exec_stack(TOP, ROOM, words)
+        Ok(plan) => plan
+        Err(_) =>
+            assert false, "the strings fit the room"
+            StackPlan { sp: 0, strings: 0, random: 0, vector_len: 0 }
+
+[[test_helper]]
+fn word_at(buf: [u8], at: i64) -> u64
+    endian_read_u64_le(buf, at)
+
+[[test]]
+fn test_the_strings_sit_under_the_random_bytes() -> i32
+    g_words.clear()
+    assert g_words.push("ls")
+    g_words.seal_args()
+    assert g_words.push("HOME=/")
+    let plan: StackPlan = planned(@g_words)
+    assert plan.random == TOP - 16
+    assert plan.strings == plan.random - 10, "ls and HOME=/ with their NULs"
+    assert plan.vector_len == 8 * 5 + 224
+    assert (plan.sp & 15) == 0, "aligned"
+    assert plan.sp + (plan.vector_len as u64) <= plan.strings, "the vector stops under the strings"
+    0
+
+[[test]]
+fn test_the_vector_points_at_each_string() -> i32
+    g_words.clear()
+    assert g_words.push("sh")
+    assert g_words.push("-c")
+    g_words.seal_args()
+    assert g_words.push("A=1")
+    assert g_words.push("B=22")
+    let plan: StackPlan = planned(@g_words)
+    var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
+    match write_exec_vector(@vector, @plan, 0x4105ab, 0x400040, 56, 4, 0x7f0000, @g_words)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the vector fits"
+    assert word_at(@vector, 0) == 2, "argc"
+    assert word_at(@vector, 8) == plan.strings, "sh"
+    assert word_at(@vector, 16) == plan.strings + 3, "-c"
+    assert word_at(@vector, 24) == 0, "argv ends"
+    assert word_at(@vector, 32) == plan.strings + 6, "A=1"
+    assert word_at(@vector, 40) == plan.strings + 10, "B=22"
+    assert word_at(@vector, 48) == 0, "envp ends"
+    assert word_at(@vector, 56) == 3, "AT_PHDR"
+    assert word_at(@vector, 64) == 0x400040
+    assert word_at(@vector, 120) == 7, "AT_BASE"
+    assert word_at(@vector, 128) == 0x7f0000
+    0
+
+[[test]]
+fn test_an_empty_environment_still_ends_envp() -> i32
+    g_words.clear()
+    assert g_words.push("true")
+    g_words.seal_args()
+    let plan: StackPlan = planned(@g_words)
+    var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
+    match write_exec_vector(@vector, @plan, 0, 0, 0, 0, 0, @g_words)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the vector fits"
+    assert word_at(@vector, 0) == 1
+    assert word_at(@vector, 16) == 0, "argv ends"
+    assert word_at(@vector, 24) == 0, "envp is empty"
+    assert word_at(@vector, 32) == 3, "the aux vector follows"
+    0
+
+[[test]]
+fn test_a_full_set_of_words_spans_many_pages() -> i32
+    g_words.clear()
+    assert g_words.push("terraform-provider-random")
+    g_words.seal_args()
+    for i in 0..1000
+        g_long[i] = 'c'
+    let all: [u8] = @g_long
+    let cert: StrView = strview_from_bytes(all[0..1000])
+    while g_words.push(cert)
+        pass
+    let plan: StackPlan = planned(@g_words)
+    assert plan.strings < TOP - 7 * 4096, "past seven pages"
+    assert plan.sp >= TOP - ROOM, "inside the room"
+    var small: [64]u8 = [0; 64]
+    assert write_exec_vector(@small, @plan, 0, 0, 0, 0, 0, @g_words).is_err(), "a short vector buffer"
+    0
+
+[[test]]
+fn test_a_plan_needs_an_argument_room_and_a_page_top() -> i32
+    g_words.clear()
+    g_words.seal_args()
+    assert g_words.push("E=1")
+    assert plan_exec_stack(TOP, ROOM, @g_words).is_err(), "no argument"
+    g_words.clear()
+    assert g_words.push("ls")
+    g_words.seal_args()
+    assert plan_exec_stack(TOP + 8, ROOM, @g_words).is_err(), "a misaligned top"
+    assert plan_exec_stack(TOP, 64, @g_words).is_err(), "a room too small"
+    0
+
+[[test]]
+fn test_the_random_bytes_count_up() -> i32
+    var random: [16]u8 = [0xff; 16]
+    assert write_at_random(@random).is_ok()
+    assert random[0] == 0 and random[15] == 15
+    var short: [8]u8 = [0; 8]
+    assert write_at_random(@short).is_err()
+    0
