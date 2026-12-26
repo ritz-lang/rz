@@ -256,6 +256,12 @@ var procs: [MAX_PROCS]Proc
 # most of them free. Set before the slot leaves PROC_FREE and cleared before
 # it returns, so a scan never passes over a process.
 var proc_slot_used: [MAX_PROCS]u32
+# One past the highest used slot (an atomic word): the scans every pick, tick
+# and wake makes stop here, so their cost follows the live processes, not
+# MAX_PROCS. Only the BSP takes and frees slots (SMP_USER.md §2), so it is
+# the one writer: it raises this before it marks a slot used and lowers it
+# after it clears one, so every used slot is below it.
+var proc_slots_top: u32
 # This CPU's current slot plus one, by CPU index: 0 is none (before init, or
 # on the CPU's idle context), so the zeroed BSS means "nothing running".
 var proc_cur_by_cpu: [64]i32
@@ -378,6 +384,7 @@ pub fn proc_wake_seen(i: i32, w: u64) -> bool
 
 fn proc_free(i: i32)
     atomic_store(@proc_slot_used[i], 0)
+    lower_slots_top()
     set_state(i, PROC_FREE)
     procs[i].home = PROC_BSP_CPU
     atomic_store(@procs[i].on, PROC_BSP_CPU as u32)
@@ -460,7 +467,7 @@ pub fn proc_is_init(p: *Proc) -> bool
 pub fn proc_live_count() -> i32
     var n: i32 = 0
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if proc_state(i) != PROC_FREE
             n = n + 1
         i = i + 1
@@ -470,7 +477,7 @@ pub fn proc_live_count() -> i32
 # the load spawn-time placement compares (proc/place.ritz).
 pub fn proc_runnable_homed(cpu: i32, skip: i32) -> i32
     var n: i32 = 0
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         if i != skip and proc_state(i) == PROC_RUNNING and procs[i].home == cpu
             n = n + 1
     n
@@ -480,7 +487,7 @@ pub fn proc_runnable_homed(cpu: i32, skip: i32) -> i32
 pub fn proc_runnable_on(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
             n = n + 1
         i = i + 1
@@ -491,7 +498,7 @@ pub fn proc_runnable_on(cpu: i32) -> i32
 pub fn proc_homed_count(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if is_slot_used(i) and procs[i].home == cpu and proc_state(i) != PROC_ZOMBIE
             n = n + 1
         i = i + 1
@@ -501,7 +508,7 @@ pub fn proc_homed_count(cpu: i32) -> i32
 # away from (proc/place.ritz).
 pub fn proc_services_homed(cpu: i32) -> i32
     var n: i32 = 0
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         let st: u8 = proc_state(i)
         let live: bool = st != PROC_FREE and st != PROC_ZOMBIE
         if live and procs[i].home == cpu and procs[i].class == SchedClass.Service
@@ -539,9 +546,23 @@ fn is_slot_used(i: i32) -> bool
 fn proc_take_slot() -> i32
     for i in 0..MAX_PROCS
         if proc_state(i) == PROC_FREE
+            if i >= proc_slots_end()
+                atomic_store(@proc_slots_top, (i + 1) as u32)
             atomic_store(@proc_slot_used[i], 1)
             return i
     -1
+
+# One past the highest slot that may hold a process: a scan for processes
+# reads slots 0 to this, and none above it is in use. MAX_PROCS at most.
+pub fn proc_slots_end() -> i32
+    atomic_load(@proc_slots_top) as i32
+
+# The top falls past every free slot below it.
+fn lower_slots_top()
+    var top: i32 = proc_slots_end()
+    while top > 0 and not is_slot_used(top - 1)
+        top -= 1
+    atomic_store(@proc_slots_top, top as u32)
 
 # The running process becomes init: pid 1, no parent, cwd "/", page table
 # `pml4`. 0, or Errno.Again if the table is full.
@@ -721,7 +742,7 @@ pub fn proc_unblock_current()
 # Every process blocked for `reason` becomes runnable (BLOCK_TTY: input came).
 pub fn proc_wake(reason: u8)
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         let w: u64 = word_of(i)
         if word_state(w) == PROC_BLOCKED and procs[i].block == reason
             wake_word(i, w)
@@ -729,7 +750,7 @@ pub fn proc_wake(reason: u8)
 
 # The slot of a process asleep in a console read (BLOCK_TTY), if there is one.
 pub fn proc_console_reader() -> Option<i32>
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         if proc_state(i) == PROC_BLOCKED and procs[i].block == BLOCK_TTY
             return Some(i)
     None
@@ -738,7 +759,7 @@ pub fn proc_console_reader() -> Option<i32>
 # second argument) becomes runnable: a pty's change wakes the reads and
 # writes parked on that pty (BLOCK_PTY), not those on another.
 pub fn proc_wake_tagged(reason: u8, tag: u64)
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         # The word first, then block and tag: a slot reused in between has
         # a new generation, and the CAS fails.
         let w: u64 = word_of(i)
@@ -752,7 +773,7 @@ pub fn proc_wake_pid(pid: u64, reason: u8) -> bool
     if pid == 0
         return false
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         # The word first, then pid and block: a slot reused in between has a
         # new generation, and the CAS fails.
         let w: u64 = word_of(i)
@@ -774,7 +795,7 @@ pub fn proc_mark_exit_as(pid: u64, status: i32) -> Result<(), MarkError>
     if pid == 0
         return Err(MarkError.NoProcess)
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         let p: *Proc = @procs[i]
         let w: u64 = word_of(i)
         let st: u8 = word_state(w)
@@ -803,7 +824,7 @@ pub fn proc_mark_exit_fg(root: u64, or_self: bool, status: i32) -> i32
     if root == 0
         return 0
     var killed: i32 = 0
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         let st: u8 = proc_state(i)
         if st != PROC_FREE and st != PROC_ZOMBIE and proc_descends_from_slot(i, root, or_self)
             match proc_mark_exit_as(procs[i].pid, status)
@@ -824,7 +845,7 @@ pub fn proc_reap_status_current() -> i32
 # process (or a zombie) of that pid.
 pub fn proc_detach(pid: u64) -> bool
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         let p: *Proc = @procs[i]
         let st: u8 = proc_state(i)
         if pid != 0 and p.pid == pid and st != PROC_FREE and st != PROC_ZOMBIE
@@ -859,7 +880,7 @@ pub fn proc_exit_current(code: i64) -> i32
     if proc_is_init(c)
         return -1
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         let st: u8 = proc_state(i)
         if st != PROC_FREE and procs[i].parent == me and i != me
             if st == PROC_ZOMBIE
@@ -924,7 +945,7 @@ pub fn proc_child_status(pid: u64, code: *i64) -> i32
     if me < 0 or pid == 0
         return Errno.Child as i32
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         let st: u8 = proc_state(i)
         if st != PROC_FREE and procs[i].pid == pid and procs[i].parent == me
             if st == PROC_ZOMBIE
@@ -941,7 +962,7 @@ pub fn proc_wait(pid: u64) -> i64
     if me < 0 or pid == 0
         return Errno.Child as i64
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if procs[i].pid == pid and procs[i].parent == me and proc_state(i) == PROC_ZOMBIE
             let code: i64 = procs[i].exit_code
             proc_free(i)
@@ -955,7 +976,7 @@ pub fn proc_wait(pid: u64) -> i64
 # for no live process of that pid.
 pub fn proc_on_cpu(pid: u64) -> i32
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if pid != 0 and procs[i].pid == pid and proc_state(i) != PROC_FREE
             return proc_on(i)
         i = i + 1
@@ -964,7 +985,7 @@ pub fn proc_on_cpu(pid: u64) -> i32
 # The slot of live process `pid` (any state but PROC_FREE), or None.
 pub fn proc_slot_of(pid: u64) -> Option<i32>
     var i: i32 = 0
-    while i < MAX_PROCS
+    while i < proc_slots_end()
         if pid != 0 and procs[i].pid == pid and proc_state(i) != PROC_FREE
             return Some(i)
         i = i + 1
@@ -982,9 +1003,11 @@ struct Runnable
 impl Runnable
     fn on(cpu: i32) -> Runnable
         var found = Runnable { service: -1, interactive: -1, batch: -1, cpu: cpu }
-        let start: i32 = proc_last_by_cpu[cpu]
-        for n in 0..MAX_PROCS
-            let i: i32 = (start + n) % MAX_PROCS
+        let end: i32 = proc_slots_end()
+        let after: i32 = proc_last_by_cpu[cpu]
+        let start: i32 = if after < end then after else 0
+        for n in 0..end
+            let i: i32 = (start + n) % end
             if is_slot_used(i) and proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
                 found.note(i)
         found
@@ -1185,7 +1208,7 @@ pub fn proc_contended() -> bool
 
 fn runnable_in_class(cpu: i32, class: SchedClass) -> i32
     var n: i32 = 0
-    for i in 0..MAX_PROCS
+    for i in 0..proc_slots_end()
         if not is_slot_used(i) or procs[i].class != class
             continue
         if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
