@@ -650,7 +650,7 @@ Proper malloc/free with size classes (no need to track sizes when freeing).
 - Class 5: 512 bytes usable
 - Class 6: 1024 bytes usable
 - Class 7: 2048 bytes usable
-- Class 8+: Direct mmap
+- Class 8+: Direct mmap, whole pages of its own. Under the platform's page source a freed block of up to 32 pages stays mapped (8 MiB in all) for the next request of as many pages
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -753,7 +753,7 @@ fn main() -> i32
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `src.set()` | `fn() -> PageSource` | Install `src`; returns the source it replaces |
+| `src.set()` | `fn() -> PageSource` | Install `src`; returns the source it replaces. First unmaps the large blocks `free` kept mapped, and keeps none while a source is installed |
 
 | Function | Signature | Description |
 |----------|-----------|-------------|

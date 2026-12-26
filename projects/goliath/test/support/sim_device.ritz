@@ -57,6 +57,7 @@ pub struct SimDevice
     media: Vec<u8>            # what survives a power loss
     cache: Vec<u8>            # what a read sees, flushed in whole sectors
     dirty: Vec<u8>            # 1 per sector: the cache differs from media
+    written: Vec<i64>         # the sectors dirty holds a 1 for, each once
     sectors: i64
     offline: bool
     write_budget: i64         # sectors that may still be written; -1 unlimited
@@ -79,6 +80,7 @@ pub fn sim_new(sectors: i64) -> SimDevice
         media: vec_zeroed<u8>(sectors * SIM_SECTOR_SIZE),
         cache: vec_zeroed<u8>(sectors * SIM_SECTOR_SIZE),
         dirty: vec_zeroed<u8>(sectors),
+        written: vec_new<i64>(),
         sectors: sectors,
         offline: false,
         write_budget: SIM_UNLIMITED,
@@ -105,6 +107,7 @@ impl SimDevice
         out.media = self.media.clone()
         out.cache = self.cache.clone()
         out.dirty = self.dirty.clone()
+        out.written = self.written.clone()
         out.lied = self.lied
         out
 
@@ -189,6 +192,7 @@ impl SimDevice
         self.media = img.media.clone()
         self.cache = img.media.clone()
         self.dirty = vec_zeroed<u8>(self.sectors)
+        self.written.clear()
         self.lied = false
         self.offline = false
 
@@ -239,14 +243,12 @@ impl SimDevice
             for i in 0..whole
                 cache_all[i] = media_all[i]
             self.lied = false
-        for lba in 0..self.sectors
-            if self.dirty.get(lba) != 0
-                let base: i64 = lba * SIM_SECTOR_SIZE
-                let src: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
-                let dst: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
-                for j in 0..SIM_SECTOR_SIZE
-                    dst[j] = src[j]
-                self.dirty.set(lba, 0)
+        for lba in self.written
+            let base: i64 = lba * SIM_SECTOR_SIZE
+            let src: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
+            let dst: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
+            dst.copy_from(src)
+        self.clean_all()
 
     # A power cut on a cache that writes back out of order: of the sectors
     # written since the last flush, those in `keep` reached the media and
@@ -277,13 +279,7 @@ impl SimDevice
     # A power cut after a cache that wrote back every sector written since
     # the last flush: all of them reached the media.
     pub fn power_loss_keeping_all(self: @&SimDevice)
-        for lba in 0..self.sectors
-            if self.dirty.get(lba) != 0
-                let base: i64 = lba * SIM_SECTOR_SIZE
-                let src: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
-                let dst: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
-                for j in 0..SIM_SECTOR_SIZE
-                    dst[j] = src[j]
+        self.write_back()
         self.power_loss()
 
     pub fn read(self: @&SimDevice, lba: i64, into: [u8]) -> Result<(), IoError>
@@ -330,11 +326,11 @@ impl SimDevice
                     let view: [u8] = self.cache[base..base + half]
                     for i in 0..half
                         view[i] = from[s * SIM_SECTOR_SIZE + i]
-                    self.dirty.set(lba + s, 1)
+                    self.mark_dirty(lba + s)
                 return Err(IoError.Failed)
             let view: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
             view.copy_from(from[s * SIM_SECTOR_SIZE..(s + 1) * SIM_SECTOR_SIZE])
-            self.dirty.set(lba + s, 1)
+            self.mark_dirty(lba + s)
             if self.write_budget > 0
                 self.write_budget = self.write_budget - 1
         Ok(())
@@ -349,7 +345,7 @@ impl SimDevice
         for i in 0..count
             self.cache.set(base + i, from[i])
         for s in 0..(count + SIM_SECTOR_SIZE - 1) / SIM_SECTOR_SIZE
-            self.dirty.set(lba + s, 1)
+            self.mark_dirty(lba + s)
 
     pub fn flush(self: @&SimDevice) -> Result<(), IoError>
         if self.offline
@@ -365,13 +361,27 @@ impl SimDevice
             # cache is not trusted. A later power loss loses them.
             self.lose_next_flush = false
             self.lied = true
-            for i in 0..self.sectors
-                self.dirty.set(i, 0)
+            self.clean_all()
             return Ok(())
-        for i in 0..self.sectors
-            if self.dirty.get(i) != 0
-                let base: i64 = i * SIM_SECTOR_SIZE
-                let dst: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
-                dst.copy_from(self.cache[base..base + SIM_SECTOR_SIZE])
-                self.dirty.set(i, 0)
+        self.write_back()
+        self.clean_all()
         Ok(())
+
+    # Sector `lba` now differs from the media.
+    fn mark_dirty(self: @&SimDevice, lba: i64)
+        if self.dirty.get(lba) == 0
+            self.dirty.set(lba, 1)
+            self.written.push(lba)
+
+    # Copy every dirty sector from the cache to the media, leaving it dirty.
+    fn write_back(self: @&SimDevice)
+        for lba in self.written
+            let base: i64 = lba * SIM_SECTOR_SIZE
+            let dst: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
+            dst.copy_from(self.cache[base..base + SIM_SECTOR_SIZE])
+
+    # No sector is dirty: a flush, a power loss or a lie has settled them.
+    fn clean_all(self: @&SimDevice)
+        for lba in self.written
+            self.dirty.set(lba, 0)
+        self.written.clear()
