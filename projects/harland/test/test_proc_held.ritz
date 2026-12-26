@@ -1,0 +1,130 @@
+# A child held for its parent (kernel/src/proc/table.ritz PROC_HELD): it is
+# NEW until the parent starts it, and whatever ends it first, a kill or its
+# parent's exit, runs it straight into its own exit. Run on the host: one
+# CPU, no scheduler.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import proc.table {
+    MarkError, PROC_FREE, PROC_NEW, PROC_RUNNING, proc_at, proc_current_slot, proc_enter_init,
+    proc_exit_current, proc_held_child, proc_hold, proc_mark_exit, proc_mark_exit_fg,
+    proc_new_child, proc_reap_pending, proc_set_current, proc_start, proc_state, proc_table_reset,
+}
+
+# proc/table.ritz's CPU hooks: one CPU, and nothing to kick.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+# A fresh table with a child of init running: its slot.
+[[test_helper]]
+fn parent_running() -> i32
+    proc_table_reset()
+    assert proc_enter_init(0) == 0, "init enters the table"
+    let parent: i32 = proc_new_child()
+    assert parent >= 0, "a free slot for the parent"
+    proc_start(parent)
+    proc_set_current(parent)
+    parent
+
+# A child of the running process, held for it: its slot.
+[[test_helper]]
+fn held_child() -> i32
+    let child: i32 = proc_new_child()
+    assert child >= 0, "a free slot for the child"
+    proc_hold(child)
+    assert proc_state(child) == PROC_NEW, "held: nothing runs it"
+    child
+
+[[test_helper]]
+fn mark_exit(slot: i32)
+    match proc_mark_exit(proc_at(slot).pid)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a held child can be told to exit"
+
+# It is on its way to exit: it runs, marked, so its first return to user
+# exits instead.
+[[test_helper]]
+fn assert_exiting(slot: i32)
+    assert proc_state(slot) == PROC_RUNNING, "the scheduler can pick it"
+    assert proc_reap_pending(proc_at(slot)), "and it exits before its first instruction"
+
+[[test]]
+fn test_held_child_is_its_parents_to_start_once() -> i32
+    parent_running()
+    let child: i32 = held_child()
+    let pid: u64 = proc_at(child).pid
+    assert proc_held_child(pid).unwrap_or(-1) == child, "the parent finds it"
+    proc_start(child)
+    assert proc_state(child) == PROC_RUNNING, "started"
+    assert not proc_reap_pending(proc_at(child)), "to run, not to exit"
+    assert proc_held_child(pid).is_none(), "a started child is held no more"
+    0
+
+[[test]]
+fn test_held_child_is_no_one_elses_to_start() -> i32
+    parent_running()
+    let child: i32 = held_child()
+    let other: i32 = proc_new_child()
+    assert other >= 0, "a free slot for a sibling"
+    proc_start(other)
+    proc_set_current(other)
+    assert proc_held_child(proc_at(child).pid).is_none(), "a sibling is not its parent"
+    0
+
+# The kernel holds a child of its own while it grants what the child needs
+# (netd): no process may start that one.
+[[test]]
+fn test_a_child_the_kernel_is_building_is_not_held_for_its_parent() -> i32
+    parent_running()
+    let child: i32 = proc_new_child()
+    assert child >= 0, "a free slot for the child"
+    assert proc_held_child(proc_at(child).pid).is_none(), "not the parent's to start"
+    mark_exit(child)
+    assert proc_state(child) == PROC_NEW, "nor is it run before the kernel starts it"
+    0
+
+[[test]]
+fn test_a_killed_held_child_runs_to_its_exit() -> i32
+    parent_running()
+    let child: i32 = held_child()
+    mark_exit(child)
+    assert_exiting(child)
+    assert proc_held_child(proc_at(child).pid).is_none(), "the parent cannot start it now"
+    0
+
+[[test]]
+fn test_ctrl_c_ends_a_held_child_with_its_parent() -> i32
+    let parent: i32 = parent_running()
+    let child: i32 = held_child()
+    assert proc_mark_exit_fg(proc_at(parent).pid, true, 130) == 2, "both are the foreground"
+    assert_exiting(child)
+    0
+
+# Ctrl-C can arrive while the spawn is still building the child.
+[[test]]
+fn test_a_child_killed_before_it_is_held_runs_to_its_exit() -> i32
+    parent_running()
+    let child: i32 = proc_new_child()
+    assert child >= 0, "a free slot for the child"
+    mark_exit(child)
+    proc_hold(child)
+    assert_exiting(child)
+    0
+
+[[test]]
+fn test_a_held_child_whose_parent_exits_leaves_no_process() -> i32
+    let parent: i32 = parent_running()
+    let child: i32 = held_child()
+    assert proc_exit_current(0) == 0, "the parent exits"
+    assert_exiting(child)
+    proc_set_current(child)
+    assert proc_exit_current(137) == 0, "and so does the child"
+    assert proc_state(child) == PROC_FREE, "with no parent, its slot is free at once"
+    0

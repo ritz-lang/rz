@@ -317,7 +317,8 @@ Process (group 2), 17 calls:
 | ProcessAncestry | — | 15 | 0x20F |
 | WaitAny | — | 16 | 0x210 |
 | JobSetLimits | — | 17 | 0x211 |
-| GroupKill | — | 17 | 0x212 |
+| GroupKill | — | 18 | 0x212 |
+| SpawnStart | — | 19 | 0x213 |
 
 Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
 `IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.

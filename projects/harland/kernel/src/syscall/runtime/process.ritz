@@ -40,8 +40,7 @@ import syscall.runtime.upath { UserPath, resolve_path, user_cstr_raw, user_path_
 import fs.links { Follow }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
-    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH, SPAWN_SERVICE,
-    SPAWN_GROUP,
+    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX,
     spawn_stdio_inherit,
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
@@ -74,7 +73,8 @@ import proc.table {
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_exit_current, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current,
-    proc_set_home, proc_set_class, SchedClass, proc_services_homed,
+    proc_set_home, proc_set_class, proc_class, SchedClass, proc_services_homed,
+    proc_hold, proc_held_child,
     proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
     PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job,
     proc_set_job, proc_account, proc_count_in_job
@@ -85,6 +85,9 @@ import syscall.runtime.job {
     job_authority, job_group_for_spawn, job_release_groups,
 }
 import proc.place { CpuLoad, Placement, place_home, place_is_reserved }
+import proc.spawn_flags {
+    SPAWN_BATCH, SPAWN_EXACT_CAPS, SPAWN_GROUP, SPAWN_SERVICE, SPAWN_STOPPED, spawn_flags_known,
+}
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import ritzlib.result { Result }
@@ -1019,7 +1022,7 @@ pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # `kind`, the ambient ones, homed as `placement` says, started where `job`
 # says. `envp`/`envc`
 # are the extra NAME=VALUE entries, copied once here; envc 0 leaves
-# ENVIRON only. A child not `start`ed is held, PROC_NEW, for
+# ENVIRON only. A child not `start`ed stays PROC_NEW until spawn_start or
 # process_start_on. A spawn that fails frees the group it made.
 fn spawn_bg_from_user(
     rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps,
@@ -1040,7 +1043,7 @@ fn spawn_bg_from_user(
 # The capabilities a spawn_io record's `flags` give the child: Exact for
 # SPAWN_EXACT_CAPS, else Inherit. None for a flag the kernel does not know.
 fn spawn_io_caps(flags: u32) -> Option<ChildCaps>
-    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH | SPAWN_SERVICE | SPAWN_GROUP)) != 0
+    if not spawn_flags_known(flags)
         return None
     if (flags & SPAWN_EXACT_CAPS) != 0
         return Some(ChildCaps.Exact)
@@ -1065,8 +1068,9 @@ fn spawn_io_placement(flags: u32, job: u64) -> Result<Placement, Errno>
 # own), the capabilities it seeds into the child's table (and with
 # SPAWN_EXACT_CAPS only those), its home and class (SPAWN_BATCH and
 # SPAWN_SERVICE, spawn_io_placement), a group of its own with SPAWN_GROUP
-# (Errno.Again when none is free; an unknown flag is Errno.Inval), and the job
-# it starts in (job_for_spawn: Errno.Perm without SPAWN on it). A pipe end or
+# (Errno.Again when none is free; an unknown flag is Errno.Inval), held for
+# spawn_start with SPAWN_STOPPED, and the job it starts in (job_for_spawn:
+# Errno.Perm without SPAWN on it). A pipe end or
 # a console fd; anything else (a file, an unopened fd) is Errno.BadF with
 # nothing started.
 pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -1084,9 +1088,45 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let placement: Placement = match spawn_io_placement(rec.flags, job)
         Ok(p) => p
         Err(e) => return e as i64
-    return spawn_bg_from_user(
+    let held: bool = (rec.flags & SPAWN_STOPPED) != 0
+    let pid: i64 = spawn_bg_from_user(
         rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, placement,
-        spawn_io_job(rec.flags, job), true, rec.envp as **u8, rec.envc)
+        spawn_io_job(rec.flags, job), not held, rec.envp as **u8, rec.envc)
+    if held and pid > 0
+        hold_for_parent(pid as u64)
+    pid
+
+# Child `pid`, just built and not started, waits for the caller's spawn_start.
+fn hold_for_parent(pid: u64)
+    disable_interrupts()
+    match proc_slot_of(pid)
+        Some(slot) => proc_hold(slot)
+        None => pass
+    enable_interrupts()
+
+# spawn_start(pid): the caller's child `pid`, spawned with SPAWN_STOPPED,
+# runs from its first instruction, homed as its class places it among what
+# runs now. 0, or Errno.Srch when `pid` is no child held for the caller: one
+# already started, told to exit, or another process's.
+pub fn sys_spawn_start_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    # A Ctrl-C from its handler may start the child, to exit, at any other time.
+    disable_interrupts()
+    let slot: i32 = match proc_held_child(rdi)
+        Some(i) => i
+        None =>
+            enable_interrupts()
+            return Errno.Srch as i64
+    proc_set_home(slot, spawn_home(false, placement_of(proc_class(slot))))
+    proc_start(slot)
+    enable_interrupts()
+    0
+
+# Where a process of `class` is placed.
+fn placement_of(class: SchedClass) -> Placement
+    match class
+        Service => Placement.Service
+        Interactive => Placement.Interactive
+        Batch => Placement.Batch
 
 # Where a spawn_io record starts the child in job `job`: in a group of its
 # own there for SPAWN_GROUP.
@@ -1100,7 +1140,8 @@ fn spawn_io_job(flags: u32, job: u64) -> ChildJob
 # its page table, then started on the BSP. It stops before its first
 # instruction, and the debugger on COM2 takes it from there. Its pid;
 # Errno.Again while another program is traced, Errno.Inval for SPAWN_SERVICE,
-# whose process is never the BSP's.
+# whose process is never the BSP's, and for SPAWN_STOPPED: the debugger
+# starts this one.
 pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if rdb_tracing()
         return Errno.Again as i64
@@ -1109,7 +1150,7 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(r10 as *u8, sizeof(SpawnIo) as u64) != 0
         return Errno.Fault as i64
     let rec: SpawnIo = *(r10 as *SpawnIo)
-    if (rec.flags & SPAWN_SERVICE) != 0
+    if (rec.flags & (SPAWN_SERVICE | SPAWN_STOPPED)) != 0
         return Errno.Inval as i64
     let kind: ChildCaps = match spawn_io_caps(rec.flags)
         Some(k) => k

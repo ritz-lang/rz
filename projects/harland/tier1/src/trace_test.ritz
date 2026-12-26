@@ -7,6 +7,7 @@
 #   trace_test calls          say it is up, wait for a byte on stdin, then
 #                             make GETPIDS Getpid and OPENS Open, and exit
 #   trace_test tracer PID     trace PID, say so, and read until killed
+#   trace_test holder         hold a child, say so, and wait for a byte
 #
 #   1     a job J to start the children in
 #   2     the caller itself is no target (Inval), nor is a pid nobody has
@@ -18,11 +19,16 @@
 #   5     a trace too small for them keeps the newest and counts the rest,
 #         and still reads after the child is collected
 #   6     a tracer killed in its read lets go: the next attach works
+#   7     a held child runs nothing until it is started, so its trace has
+#         every call it makes, numbered from 0
+#   8     a held child dropped unstarted is gone
+#   9     and so is one whose parent is killed holding it
+#   10    a job ends with a held child in it
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
 import ritzlib.cap { seeded_handle }
-import ritzlib.command { Child, Command, command }
+import ritzlib.command { Child, Command, HeldChild, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_RDONLY, Pipe, fd_open, fd_stdin, fd_stdout, pipe }
 import ritzlib.harland.abi { Syscall }
@@ -40,6 +46,7 @@ import ritzlib.trace { TraceDrain, Tracer }
 const SELF: StrView = "/test/trace_test"
 const MODE_CALLS: StrView = "calls"
 const MODE_TRACER: StrView = "tracer"
+const MODE_HOLDER: StrView = "holder"
 
 const GETPIDS: i64 = 5
 const OPENS: i64 = 3
@@ -50,6 +57,9 @@ const NO_FILE: StrView = "/test/no-such-file"
 const NO_PROCESS: u64 = 0x7FFFFFF0
 # How long a tracer that has just said it attached gets to reach its read.
 const REACH_READ_MS: i64 = 100
+# How long an orphan gets to exit, in looks EXIT_LOOK_MS apart.
+const EXIT_LOOKS: i64 = 200
+const EXIT_LOOK_MS: i64 = 10
 
 fn fail(step: StrView, e: Errno, code: i32) -> i32
     eprint("trace_test: {step}: {e.message()}\n")
@@ -65,19 +75,24 @@ struct Driven
     go: Fd              # its stdin
     up: Fd              # its stdout
 
-# Start `args` in `job`, homed on an AP when there is one, and wait until it
-# says it is up.
+# `args` in `job`, homed on an AP when there is one, on the pipe ends given.
+fn child_command(
+    job: @Job, args: Span<StrView>, input: @Fd, output: @Fd) -> Result<Command, Errno>
+    var cmd: Command = command(SELF, args)
+    cmd.in_job(job)
+    cmd.seed_cap(@job.handle())?
+    cmd.stdin_from(input)
+    cmd.stdout_to(output)
+    cmd.batch()
+    Ok(cmd)
+
+# Start `args` in `job` and wait until it says it is up.
 fn start(job: @Job, args: Span<StrView>) -> Result<Driven, Errno>
     var input: Pipe = pipe()?
     defer input.read.close()
     var output: Pipe = pipe()?
     defer output.write.close()
-    var cmd: Command = command(SELF, args)
-    cmd.in_job(job)
-    cmd.seed_cap(@job.handle())?
-    cmd.stdin_from(@input.read)
-    cmd.stdout_to(@output.write)
-    cmd.batch()
+    let cmd: Command = child_command(job, args, @input.read, @output.write)?
     let child: Child = cmd.spawn()?
     var up: [1]u8 = [0]
     output.read.read_exact(@up)?
@@ -208,6 +223,88 @@ fn check_killed_tracer(job: @Job) -> Result<i32, Errno>
         return Ok(wrong("the trace after a killed tracer's is not whole", 6))
     Ok(0)
 
+# A child of this program that makes the calls, held in `job` with the
+# caller's stdio.
+fn hold_calls(job: @Job) -> Result<HeldChild, Errno>
+    let args: [2]StrView = [SELF, MODE_CALLS]
+    var cmd: Command = command(SELF, @args)
+    cmd.in_job(job)
+    cmd.spawn_held()
+
+# Step 7: the child's word that it is up is in the trace, which no attach to
+# a running child can have.
+fn check_held_trace(job: @Job) -> Result<i32, Errno>
+    var input: Pipe = pipe()?
+    defer input.close()
+    var output: Pipe = pipe()?
+    defer output.close()
+    let args: [2]StrView = [SELF, MODE_CALLS]
+    let cmd: Command = child_command(job, @args, @input.read, @output.write)?
+    let held: HeldChild = cmd.spawn_held()?
+    var tracer: Tracer = Tracer.attach(held.pid() as u64)?
+    input.write.write_str("g")?
+    var child: Child = held.start()?
+    let record: Record = read_to_end(@&tracer)?
+    if child.wait()? != CHILD_STATUS
+        return Ok(wrong("the held child did not exit as it does unheld", 7))
+    let first: i64 = record.count - CHILD_CALLS
+    if first < 2 or record.events[0].seq != 0
+        return Ok(wrong("the trace does not begin with the child's first call", 7))
+    let says_up: @SyscallEvent = @record.events[first - 2]
+    if not is_call(says_up, Syscall.Write) or not is_call(@record.events[first - 1], Syscall.Read)
+        return Ok(wrong("the trace has not what the child did first", 7))
+    Ok(if check_calls(@record, first) == 0 then 0 else 7)
+
+# How many processes of `job` are live.
+fn live_in(job: @Job) -> Result<i64, Errno>
+    var pids: [1]u64 = [0]
+    job.pids(@pids)
+
+fn empties(job: @Job) -> Result<bool, Errno>
+    for _ in 0..EXIT_LOOKS
+        if live_in(job)? == 0
+            return Ok(true)
+        sleep_ms(EXIT_LOOK_MS)
+    Ok(false)
+
+# Hold a child and let it go unstarted: how many were live meanwhile.
+fn drop_held(job: @Job) -> Result<i64, Errno>
+    let _held: HeldChild = hold_calls(job)?
+    live_in(job)
+
+# Step 8.
+fn check_dropped_child(job: @Job) -> Result<i32, Errno>
+    if drop_held(job)? != 1
+        return Ok(wrong("a held child is not a process of its job", 8))
+    if live_in(job)? != 0
+        return Ok(wrong("a held child dropped unstarted still lives", 8))
+    Ok(0)
+
+fn start_holder(job: @Job) -> Result<Driven, Errno>
+    let args: [2]StrView = [SELF, MODE_HOLDER]
+    start(job, @args)
+
+# Step 9.
+fn check_orphaned_child(job: @Job) -> Result<i32, Errno>
+    var holder: Driven = start_holder(job)?
+    if live_in(job)? != 2
+        return Ok(wrong("the holder holds no child", 9))
+    holder.child.kill()?
+    holder.finish()?
+    if not empties(job)?
+        return Ok(wrong("a held child outlives its parent", 9))
+    Ok(0)
+
+# Step 10: the end waits for every process of the job, the held one too.
+fn check_job_end(job: @Job) -> Result<i32, Errno>
+    let inner: Job = job.create_child()?
+    var holder: Driven = start_holder(@inner)?
+    inner.end()?
+    holder.finish()?
+    if live_in(job)? != 0
+        return Ok(wrong("a held child outlives its job", 10))
+    Ok(0)
+
 # The outcome of step `code` as its number, 0 when it held.
 fn settled(outcome: Result<i32, Errno>, step: StrView, code: i32) -> i32
     match outcome
@@ -228,13 +325,21 @@ fn run_test() -> i32
         step = settled(check_small_trace(@job), "a small trace", 5)
     if step == 0
         step = settled(check_killed_tracer(@job), "a killed tracer", 6)
+    if step == 0
+        step = settled(check_held_trace(@job), "a held child's trace", 7)
+    if step == 0
+        step = settled(check_dropped_child(@job), "a dropped held child", 8)
+    if step == 0
+        step = settled(check_orphaned_child(@job), "an orphaned held child", 9)
+    if step == 0
+        step = settled(check_job_end(@job), "the end of a job with a held child", 10)
     match job.end()
         Ok(_) => pass
         Err(e) =>
             if step == 0
                 step = fail("end J", e, 1)
     if step == 0
-        print("[trace_test] PASS: a trace holds its process's calls, and one tracer at a time\n")
+        print("[trace_test] PASS: a trace holds its process's calls, a held child's from the first\n")
     step
 
 # `trace_test calls`: after the byte on stdin, nothing but the calls the
@@ -273,7 +378,25 @@ fn hold_trace(pid: StrView) -> i32
         Ok(_) => 0
         Err(_) => 1
 
+# `trace_test holder`: hold a child in the seeded job until killed.
+fn hold_child() -> i32
+    let job: Job = Job.from_handle(seeded_handle(0))
+    let out: Fd = fd_stdout()
+    let input: Fd = fd_stdin()
+    let _held: HeldChild = match hold_calls(@job)
+        Ok(h) => h
+        Err(_) => return 1
+    var go: [1]u8 = [0]
+    match out.write_str("u")
+        Ok(_) => pass
+        Err(_) => return 1
+    match input.read(@go)
+        Ok(_) => 0
+        Err(_) => 1
+
 pub fn main(args: Span<StrView>) -> i32
+    if args.len == 2 and args[1].eq(MODE_HOLDER)
+        return hold_child()
     if args.len == 2 and args[1].eq(MODE_CALLS)
         return make_calls()
     if args.len == 3 and args[1].eq(MODE_TRACER)

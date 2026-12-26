@@ -21,7 +21,8 @@
 # projects/ritz/ritz0/test_harland_process_model.py run it as it is.
 #
 # States:
-#   NEW      spawn is building it (page table, ELF, stacks); never picked
+#   NEW      spawn is building it (page table, ELF, stacks), or it is built
+#            and held for its parent to start (PROC_HELD); never picked
 #   RUNNING  runnable: the current process, or ready to be switched to
 #   BLOCKED  waiting: for a child to exit (BLOCK_CHILD, wait_tag), for
 #            console input (BLOCK_TTY), or on a pipe (BLOCK_PIPE); proc_exit_current / proc_wake make
@@ -43,7 +44,8 @@
 # (the slot's previous process) fails its CAS and touches nothing. The
 # transitions and who makes them:
 #   (new) -> RUNNING   spawn (the BSP, which owns the table's shared part):
-#                      fill the slot, then publish the word (atomic store)
+#                      fill the slot, then publish the word (atomic store).
+#                      A held child: its parent's start, or what ends it
 #   RUNNING -> BLOCKED the process itself: atomic xchg ("sleep.announce" in
 #                      test/test_smp_proto.ritz), then its caller re-checks
 #                      what it waits for and CASes back if it is already
@@ -128,6 +130,7 @@ pub const WAIT_SET_CHILDREN: u64 = 1
 
 # Proc.flags
 pub const PROC_REAP: u8 = 1         # exit at the next return to user (proc_mark_exit)
+pub const PROC_HELD: u8 = 2         # NEW until its parent starts it (proc_hold)
 
 # The exit status of a process reaped through PROC_REAP: 128 + 9, as if it
 # had been sent SIGKILL. A terminal's Ctrl-C marks its foreground with 130.
@@ -223,7 +226,7 @@ pub struct Proc
     parent: i32             # procs index of the spawning process; -1 for init or detached
     block: u8               # BLOCKED: why (BLOCK_*)
     detached: u8            # its parent exited: its exit frees it, no zombie
-    flags: u8               # PROC_REAP
+    flags: u8               # PROC_REAP, PROC_HELD
     class: SchedClass       # fixed once started
     trace: u8               # 1 + its trace (trace/log.ritz), 0 untraced; atomic
     reap_status: i32        # the exit status PROC_REAP uses
@@ -683,6 +686,7 @@ pub fn proc_new_kernel(name: StrView, pml4: u64) -> Option<i32>
 pub fn proc_start(slot: i32)
     if proc_state(slot) != PROC_NEW
         return
+    procs[slot].flags = procs[slot].flags & ~PROC_HELD
     # Every field is written: the store publishes them (TSO keeps them
     # before it). Its rows pass from the BSP to its home here (SMP_USER.md
     # §5).
@@ -694,6 +698,37 @@ pub fn proc_start(slot: i32)
     # runs with no tick, and only the kick's safe point starts one and
     # picks the newcomer (proc/sched.ritz sched_user_safe_point).
     ask_repick(home)
+
+# NEW slot `slot` is built, and waits for its parent to start it
+# (proc_held_child). Whatever ends it first starts it marked PROC_REAP, so
+# it exits before its first instruction; a kill may have come already, while
+# it was built. Interrupts are off: a Ctrl-C marks from its handler.
+pub fn proc_hold(slot: i32)
+    if proc_state(slot) != PROC_NEW
+        return
+    if proc_reap_pending(@procs[slot])
+        proc_start(slot)
+    else
+        procs[slot].flags = procs[slot].flags | PROC_HELD
+
+fn is_held(slot: i32) -> bool
+    proc_state(slot) == PROC_NEW and (procs[slot].flags & PROC_HELD) != 0
+
+# A held process never returns to user, where the mark is read: it starts.
+fn mark_reap(slot: i32, status: i32)
+    let held: bool = is_held(slot)
+    procs[slot].reap_status = status
+    procs[slot].flags = procs[slot].flags | PROC_REAP
+    if held
+        proc_start(slot)
+
+# The running process's child `pid`, while it is held for it to start. None
+# for any other pid.
+pub fn proc_held_child(pid: u64) -> Option<i32>
+    let slot: i32 = proc_slot_of(pid)?
+    if is_held(slot) and procs[slot].parent == cur()
+        return Some(slot)
+    None
 
 # CPU `cpu` was asked to pick again (a process started there, or an
 # one woken behind a lesser class) since the last call. Every return to
@@ -796,8 +831,9 @@ pub fn proc_wake_pid(pid: u64, reason: u8) -> bool
 
 # The kernel tells process `pid` to exit (RING1_DRIVER.md "Driver death"):
 # PROC_REAP is set, and a parked pid is woken so it reaches its return
-# to user, where the reap happens. The caller is not the process that exits,
-# and nothing is torn down here.
+# to user, where the reap happens. A child held for its parent starts, and
+# exits instead of running. The caller is not the process that exits, and
+# nothing is torn down here.
 pub fn proc_mark_exit(pid: u64) -> Result<(), MarkError>
     proc_mark_exit_as(pid, PROC_REAP_STATUS)
 
@@ -814,8 +850,7 @@ pub fn proc_mark_exit_as(pid: u64, status: i32) -> Result<(), MarkError>
         if p.pid == pid and st != PROC_FREE and st != PROC_ZOMBIE
             if proc_is_init(p)
                 return Err(MarkError.Init)
-            p.reap_status = status
-            (*p).flags = p.flags | PROC_REAP
+            mark_reap(i, status)
             # The flag before the wake: the woken process sees it on its way
             # back to user. One running on another CPU is kicked there: a
             # lone process on an AP has no tick to bring it into the kernel.
@@ -880,7 +915,8 @@ pub fn proc_reap_current() -> u64
     0
 
 # The running process exits with `code`. Its unreaped children go with it,
-# its live children are detached, and it becomes a zombie for its parent's
+# its live children are detached (one it still held is told to exit: nobody
+# is left to start it), and it becomes a zombie for its parent's
 # wait (a parent blocked on it runs again), or free if it was detached. It
 # stays current until the scheduler switches away. 0, or Errno.Srch with no
 # running process; init (no parent) leaves the table as it is: -1.
@@ -900,6 +936,8 @@ pub fn proc_exit_current(code: i64) -> i32
             else
                 procs[i].parent = -1
                 procs[i].detached = 1
+                if is_held(i)
+                    mark_reap(i, PROC_REAP_STATUS)
         i = i + 1
     (*c).exit_code = code
     (*c).block = BLOCK_NONE
