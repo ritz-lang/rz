@@ -5,6 +5,7 @@
 #     name = "authd"
 #     version = "0.4.0"
 #     sequence = 1742
+#     files = ["/bin/authd", "/etc/services/authd.toml"]
 #
 #     [[root]]
 #     key = "<the root key, 64 lowercase hex digits>"
@@ -15,9 +16,15 @@
 # package sequences refuse a downgrade; the cert sequences, one for each root
 # key, retire a release key once its successor has signed a package.
 #
+# A file belongs to the first package that installed it, for good: a release
+# that no longer lists it leaves it in the dataset, and no other package may
+# install it. A sequence says nothing about another package's, so an old
+# package could otherwise put back a file that a newer one had replaced.
+#
 # Pure: test/test_pkg_installed.ritz runs it on the host.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.hex { hex_encode }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -27,9 +34,11 @@ import ritzlib.toml {
     TomlDocument, TomlEntry, TomlError, TomlValue, TomlWriteError, toml_parse, toml_write,
 }
 import pkg_chain { ReleaseCert }
-import pkg_index { PackageIndex, digest_from, is_package_name, toml_entry }
+import pkg_index { PackageIndex, check_path, digest_from, is_package_name, toml_entry }
 
 pub const INSTALLED_PATH: StrView = "/etc/packages/installed.toml"
+# The longest record that is written or read: tens of thousands of files.
+pub const MAX_INSTALLED_BYTES: i64 = 4194304
 
 const MAX_SEQUENCE: u64 = 0x7fffffffffffffff
 
@@ -39,6 +48,8 @@ pub enum InstalledError
     Malformed(StrView)          # the key that is unknown, absent or wrong
     CertSequence(u64)           # a cert's sequence past what the record holds
     Unwritten(TomlWriteError)
+    TooLarge(i64)               # its size, past MAX_INSTALLED_BYTES
+    Taken(String, String)       # a file's path, and the other package it belongs to
 
 impl InstalledError
     # One line saying why.
@@ -49,6 +60,10 @@ impl InstalledError
             Malformed(key) => format_into(@&out, "its `{key}` is not one")
             CertSequence(n) => format_into(@&out, "cert sequence {n} is too large")
             Unwritten(e) => format_into(@&out, "{e.describe().as_view()}")
+            TooLarge(n) =>
+                format_into(@&out, "{n} bytes of record, past {MAX_INSTALLED_BYTES}")
+            Taken(path, name) =>
+                format_into(@&out, "{path.as_view()} belongs to the installed {name.as_view()}")
         out
 
 # A package that is installed.
@@ -56,6 +71,7 @@ struct InstalledPackage
     name: String
     version: String
     sequence: i64
+    files: Vec<String>          # the paths of every file it ever installed
 
 # The highest cert sequence a root key's packages were installed under.
 struct CertFloor
@@ -86,9 +102,9 @@ pub fn parse_installed(text: StrView) -> Result<Installed, InstalledError>
     Ok(out)
 
 fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
-    let tables: [TomlValue] = tables_of(value, "package")?
+    let tables: [TomlValue] = items_of(value, "package")?
     for i in 0..tables.len
-        if tables[i].table_len() != 3
+        if tables[i].table_len() != 4
             return Err(InstalledError.Malformed("package"))
         let name: StrView = text_field(@tables[i], "name")?
         if not is_package_name(name) or out.package(name).is_some()
@@ -97,11 +113,29 @@ fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledErr
             name: string_from(name),
             version: string_from(text_field(@tables[i], "version")?),
             sequence: sequence_field(@tables[i], "sequence")?,
+            files: files_field(@tables[i])?,
         })
+    if out.owners().len() != out.file_count()
+        return Err(InstalledError.Malformed("files"))
     Ok(())
 
+fn files_field(table: @TomlValue) -> Result<Vec<String>, InstalledError>
+    let value: @TomlValue = match table.get_field("files")
+        Some(v) => v
+        None => return Err(InstalledError.Malformed("files"))
+    let paths: [TomlValue] = items_of(value, "files")?
+    var files: Vec<String> = vec_new<String>()
+    for i in 0..paths.len
+        let path: StrView = match paths[i].get_string()
+            Some(text) => text
+            None => return Err(InstalledError.Malformed("files"))
+        if check_path(path).is_err()
+            return Err(InstalledError.Malformed("files"))
+        files.push(string_from(path))
+    Ok(files)
+
 fn read_floors(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
-    let tables: [TomlValue] = tables_of(value, "root")?
+    let tables: [TomlValue] = items_of(value, "root")?
     for i in 0..tables.len
         if tables[i].table_len() != 2
             return Err(InstalledError.Malformed("root"))
@@ -114,7 +148,7 @@ fn read_floors(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError
         out.floors.push(CertFloor { root_key: key, sequence: sequence })
     Ok(())
 
-fn tables_of(value: @TomlValue, key: StrView) -> Result<[TomlValue], InstalledError>
+fn items_of(value: @TomlValue, key: StrView) -> Result<[TomlValue], InstalledError>
     match *value
         Array(_) => Ok(value.items())
         _ => Err(InstalledError.Malformed(key))
@@ -135,10 +169,45 @@ fn sequence_field(table: @TomlValue, key: StrView) -> Result<i64, InstalledError
 impl Installed
     # The sequence of the installed package `name`, or None.
     pub fn package(self: @Installed, name: StrView) -> Option<i64>
+        match self.package_index(name)
+            Some(i) => Some(self.packages[i].sequence)
+            None => None
+
+    fn package_index(self: @Installed, name: StrView) -> Option<i64>
         for i in 0..self.packages.len()
             if self.packages[i].name.eq(name)
-                return Some(self.packages[i].sequence)
+                return Some(i)
         None
+
+    # Each recorded file, and which of `packages` it belongs to.
+    fn owners(self: @Installed) -> HashMap<StrView, i64>
+        var owners: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for i in 0..self.packages.len()
+            for j in 0..self.packages[i].files.len()
+                owners.insert(self.packages[i].files[j].as_view(), i)
+        owners
+
+    fn file_count(self: @Installed) -> i64
+        var count: i64 = 0
+        for i in 0..self.packages.len()
+            count += self.packages[i].files.len()
+        count
+
+    # The paths `index` installs that no package has a record of. Taken when
+    # one belongs to another package.
+    pub fn new_files(self: @Installed, index: @PackageIndex) -> Result<Vec<String>, InstalledError>
+        let owners: HashMap<StrView, i64> = self.owners()
+        var fresh: Vec<String> = vec_new<String>()
+        for i in 0..index.files.len()
+            let path: StrView = index.files[i].path.as_view()
+            let owner: StrView = match owners.get(path)
+                Some(at) => self.packages[at].name.as_view()
+                None =>
+                    fresh.push(string_from(path))
+                    continue
+            if not owner.eq(index.name.as_view())
+                return Err(InstalledError.Taken(string_from(path), string_from(owner)))
+        Ok(fresh)
 
     # The lowest cert sequence still accepted from `root_key`: the highest a
     # package was installed under, 0 before the first.
@@ -156,29 +225,34 @@ impl Installed
         None
 
     # Record that `index`, signed under `cert`, is installed. A root's cert
-    # sequence never falls, whatever is installed.
+    # sequence never falls, whatever is installed. On Err the record is as it
+    # was.
     pub fn record(
         self: @&Installed, index: @PackageIndex, cert: @ReleaseCert,
     ) -> Result<(), InstalledError>
         if cert.sequence > MAX_SEQUENCE
             return Err(InstalledError.CertSequence(cert.sequence))
+        let fresh: Vec<String> = self.new_files(index)?
         let sequence: i64 = cert.sequence as i64
         match self.floor_index(@cert.root_key)
             Some(i) =>
                 if sequence > self.floors[i].sequence
                     self.floors[i].sequence = sequence
             None => self.floors.push(CertFloor { root_key: cert.root_key, sequence: sequence })
-        for i in 0..self.packages.len()
-            if self.packages[i].name.eq(index.name.as_view())
+        match self.package_index(index.name.as_view())
+            Some(i) =>
                 self.packages[i].version = index.version.clone()
                 self.packages[i].sequence = index.sequence
-                return Ok(())
-        self.packages.push(InstalledPackage {
-            name: index.name.clone(), version: index.version.clone(), sequence: index.sequence,
-        })
+                for j in 0..fresh.len()
+                    self.packages[i].files.push(fresh[j].clone())
+            None => self.packages.push(InstalledPackage {
+                name: index.name.clone(), version: index.version.clone(),
+                sequence: index.sequence, files: fresh,
+            })
         Ok(())
 
-    # The text parse_installed reads back to this record.
+    # The text parse_installed reads back to this record. TooLarge for one
+    # that no later boot would read.
     pub fn text(self: @Installed) -> Result<String, InstalledError>
         var packages: Vec<TomlValue> = vec_new<TomlValue>()
         for i in 0..self.packages.len()
@@ -186,6 +260,10 @@ impl Installed
             fields.push(toml_entry("name", TomlValue.Text(self.packages[i].name.clone())))
             fields.push(toml_entry("version", TomlValue.Text(self.packages[i].version.clone())))
             fields.push(toml_entry("sequence", TomlValue.Integer(self.packages[i].sequence)))
+            var files: Vec<TomlValue> = vec_new<TomlValue>()
+            for j in 0..self.packages[i].files.len()
+                files.push(TomlValue.Text(self.packages[i].files[j].clone()))
+            fields.push(toml_entry("files", TomlValue.Array(files)))
             packages.push(TomlValue.Table(fields))
         var roots: Vec<TomlValue> = vec_new<TomlValue>()
         for i in 0..self.floors.len()
@@ -199,5 +277,8 @@ impl Installed
         let doc: TomlDocument = TomlDocument { entries: top }
         var out: String = string_new()
         match toml_write(@doc, @&out)
-            Ok(_) => Ok(out)
-            Err(e) => Err(InstalledError.Unwritten(e))
+            Ok(_) => pass
+            Err(e) => return Err(InstalledError.Unwritten(e))
+        if out.len() > MAX_INSTALLED_BYTES
+            return Err(InstalledError.TooLarge(out.len()))
+        Ok(out)

@@ -89,6 +89,7 @@ pub enum TomlErrorKind
     ExpectedComma         # a missing ',' between array items or table pairs
     DuplicateKey          # a key defined twice in one table
     InvalidTable          # a header that redefines or traverses the wrong kind
+    TooDeep               # tables and arrays nested past MAX_PARSE_DEPTH
     OutOfMemory
 
 pub struct TomlError
@@ -114,6 +115,7 @@ impl TomlError
             ExpectedComma => "expected ','"
             DuplicateKey => "duplicate key"
             InvalidTable => "invalid table definition"
+            TooDeep => "nested too deep"
             OutOfMemory => "out of memory"
 
 impl Display for TomlError
@@ -435,11 +437,17 @@ fn b_copy_value(b: @TomlBuilder, v: @BValue) -> Option<TomlValue>
 # Parser
 # =============================================================================
 
+# The tables and arrays a value may be inside. The parser, the copy out of its
+# arenas and the document's drop each recurse once a level (twice for an array
+# of tables), so without a limit the input's length would be the stack's.
+const MAX_PARSE_DEPTH: i64 = 256
+
 struct TomlParser
     src: StrView
     pos: i64
     stmt_pos: i64         # start of the statement being parsed (error anchor)
     cur: i64              # table the next key/value belongs to
+    cur_depth: i64        # how many keys lead to `cur`
     b: TomlBuilder
 
 fn toml_is_bare_key_char(c: i32) -> bool
@@ -1008,7 +1016,10 @@ impl TomlParser
                 pass
         Err(self.err_at(TomlErrorKind.InvalidNumber, start))
 
-    fn parse_value(self: @&TomlParser) -> Result<BValue, TomlError>
+    # The value here, which is inside `depth` tables and arrays.
+    fn parse_value(self: @&TomlParser, depth: i64) -> Result<BValue, TomlError>
+        if depth > MAX_PARSE_DEPTH
+            return Err(self.err(TomlErrorKind.TooDeep))
         let c: i32 = self.peek()
         if c == '"'
             let s: String = match self.parse_basic_string()
@@ -1021,14 +1032,14 @@ impl TomlParser
                 Err(e) => return Err(e)
             return Ok(BValue.Text(s))
         if c == '['
-            return self.parse_array()
+            return self.parse_array(depth)
         if c == '{'
-            return self.parse_inline_table()
+            return self.parse_inline_table(depth)
         if c < 0
             return Err(self.err(TomlErrorKind.UnexpectedEnd))
         self.parse_bare()
 
-    fn parse_array(self: @&TomlParser) -> Result<BValue, TomlError>
+    fn parse_array(self: @&TomlParser, depth: i64) -> Result<BValue, TomlError>
         let aid: i64 = match b_new_array(@&self.b, false)
             Ok(newaid) => newaid
             Err(ae) => return Err(self.err(ae))
@@ -1038,7 +1049,7 @@ impl TomlParser
             self.pos += 1
             return Ok(BValue.Array(aid))
         loop
-            let item: BValue = match self.parse_value()
+            let item: BValue = match self.parse_value(depth + 1)
                 Ok(v) => v
                 Err(e) => return Err(e)
             let arr: *Vec<BValue> = b_array(@&self.b, aid)
@@ -1057,7 +1068,7 @@ impl TomlParser
                 return Ok(BValue.Array(aid))
             return Err(self.err(TomlErrorKind.ExpectedBracket))
 
-    fn parse_inline_table(self: @&TomlParser) -> Result<BValue, TomlError>
+    fn parse_inline_table(self: @&TomlParser, depth: i64) -> Result<BValue, TomlError>
         let tid: i64 = match b_new_table(@&self.b)
             Ok(newtid) => newtid
             Err(te) => return Err(self.err(te))
@@ -1078,7 +1089,7 @@ impl TomlParser
                 return Err(self.err(TomlErrorKind.ExpectedEquals))
             self.pos += 1
             self.skip_spaces()
-            let value: BValue = match self.parse_value()
+            let value: BValue = match self.parse_value(depth + path.len)
                 Ok(v) => v
                 Err(e) =>
                     return Err(e)
@@ -1112,7 +1123,7 @@ impl TomlParser
             return Some(self.err(TomlErrorKind.ExpectedEquals))
         self.pos += 1
         self.skip_spaces()
-        let value: BValue = match self.parse_value()
+        let value: BValue = match self.parse_value(self.cur_depth + path.len)
             Ok(v) => v
             Err(e) =>
                 return Some(e)
@@ -1144,9 +1155,12 @@ impl TomlParser
             if self.peek() != ']'
                 return Some(self.err(TomlErrorKind.ExpectedBracket))
             self.pos += 1
+        if path.len > MAX_PARSE_DEPTH
+            return Some(self.err_at(TomlErrorKind.TooDeep, self.stmt_pos))
         match b_resolve_header(@&self.b, @path, is_array)
             Ok(id) =>
                 self.cur = id
+                self.cur_depth = path.len
             Err(k) =>
                 return Some(self.err_at(k, self.stmt_pos))
         None
@@ -1187,7 +1201,7 @@ pub fn toml_parse(input: StrView) -> Result<TomlDocument, TomlError>
     var b: TomlBuilder = TomlBuilder { tables: vec_new<BTable>(), arrays: vec_new<Vec<BValue>>(), aot: vec_new<bool>() }
     if not b.tables.push(BTable { entries: vec_new<BEntry>(), explicit: true, dotted: false })
         return Err(TomlError { kind: TomlErrorKind.OutOfMemory, line: 1, column: 1, pos: 0 })
-    var p: TomlParser = TomlParser { src: input, pos: 0, stmt_pos: 0, cur: 0, b: b }
+    var p: TomlParser = TomlParser { src: input, pos: 0, stmt_pos: 0, cur: 0, cur_depth: 0, b: b }
     match p.parse_document()
         Some(e) =>
             return Err(e)

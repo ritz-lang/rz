@@ -3,7 +3,7 @@
 #
 # A package is a directory: its signed index at INDEX_NAME, and each file the
 # index names under FILES_DIR at its path in the system. install_package
-# checks the index against the running system's keys and installed record,
+# checks the index against the running system's keys, installed record and files,
 # clones the system, writes each file into the clone once its hash holds, and
 # records the package there. What runs is never written. On any failure the
 # clone is discarded, so a package is installed whole or not at all. Booting
@@ -16,6 +16,7 @@ import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
 import ritzlib.fs { mode_is_dir, mode_is_file }
+import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
@@ -24,10 +25,9 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
 import pkg_chain { ChainError, Verified }
 import pkg_index { FileMode, IndexError, PackageFile, PackageIndex, parse_index }
-import pkg_installed { INSTALLED_PATH, Installed, InstalledError }
+import pkg_installed { INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES }
 import svc_trust {
-    MAX_BINARY_BYTES, MAX_INSTALLED_BYTES, MAX_SIGNATURE_BYTES, Roots, TrustError, installed_in,
-    verify_signed,
+    MAX_BINARY_BYTES, MAX_SIGNATURE_BYTES, Roots, TrustError, installed_in, verify_signed,
 }
 
 pub const INDEX_NAME: StrView = "index.signed"
@@ -41,7 +41,11 @@ pub enum InstallError
     Chain(ChainError)                   # the index's signature does not hold here
     Index(IndexError)                   # the signed index is not a package's
     NotNewer(i64, i64)                  # the package's sequence, and the installed one
-    NextRecord(InstalledError)          # what it installs can't be recorded
+    NextRecord(InstalledError)          # what it installs can't be recorded, or
+                                        # belongs to another package
+    Unrecorded(String)                  # the path of a file it would replace that no
+                                        # package is recorded for
+    Lookup(String, Errno)               # the path that could not be looked for
     Clone(Errno)                        # the system could not be cloned
     NoFile(String, ConfineError)        # the path of a file the package can't give
     HashMismatch(String)                # the path of a file that is not the one signed
@@ -59,13 +63,18 @@ impl InstallError
             NotNewer(sequence, installed) =>
                 format_into(@&out, "sequence {sequence} is not above the installed {installed}")
             NextRecord(e) => format_into(@&out, "{e.describe().as_view()}")
+            Unrecorded(p) =>
+                format_into(@&out, "{p.as_view()} is there and in no package's record")
+            Lookup(p, e) => format_into(@&out, "{p.as_view()} could not be looked for ({e.name()})")
             Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
             NoFile(p, e) => format_into(@&out, "{p.as_view()}: {e.describe().as_view()}")
             HashMismatch(p) => format_into(@&out, "{p.as_view()} is not the file signed")
             Write(p, e) => format_into(@&out, "{p.as_view()} was not written ({e.name()})")
         out
 
-# Whether a package at or below the installed sequence may be installed.
+# Whether a package may put back older software: be at or below the installed
+# sequence, or replace a file no package is recorded for, whose age nothing
+# says. Another package's file is refused either way.
 pub enum Downgrade
     Refused
     Approved                            # the user said so on the trusted prompt
@@ -77,6 +86,9 @@ pub trait SystemTree
     # The bytes of the running system's file at `path`, at most `max`; NoEnt
     # when there is none.
     fn read(self: @&Self, path: StrView, max: i64) -> Result<String, Errno>
+    # Whether anything is at `path` in the running system, a link that leads
+    # nowhere included. An Err is not knowing.
+    fn holds(self: @&Self, path: StrView) -> Result<bool, Errno>
     # Stage a clone of the running system as `name`.
     fn stage(self: @&Self, name: StrView) -> Result<(), Errno>
     # Make `path` in the clone a file of its own holding `data`, with its
@@ -85,6 +97,13 @@ pub trait SystemTree
     fn write(self: @&Self, path: StrView, data: [u8], mode: FileMode) -> Result<(), Errno>
     # Remove the clone.
     fn discard(self: @&Self) -> Result<(), Errno>
+
+# What a lookup that failed with `why` says of SystemTree.holds: nothing is
+# there, or it is not known.
+pub fn absent_or(why: Errno) -> Result<bool, Errno>
+    match why
+        NoEnt | NotDir => Ok(false)
+        _ => Err(why)
 
 # A package on disk. Nothing outside its directory is read, whatever a path
 # or a link in it says.
@@ -149,6 +168,7 @@ pub fn install_package<S: SystemTree>(
         Ok(i) => i
         Err(e) => return Err(InstallError.Index(e))
     check_newer(@index, @record, downgrade)?
+    check_recorded<S>(sys, @index, @record, downgrade)?
     match record.record(@index, @verified.cert)
         Ok(_) => pass
         Err(e) => return Err(InstallError.NextRecord(e))
@@ -181,6 +201,25 @@ fn check_newer(
                 return Err(InstallError.NotNewer(index.sequence, installed))
             Ok(())
         Approved => Ok(())
+
+# Ok when each file the package would replace is recorded as its own, or
+# `downgrade` lets it replace one with no record.
+fn check_recorded<S: SystemTree>(
+    sys: @&S, index: @PackageIndex, record: @Installed, downgrade: Downgrade,
+) -> Result<(), InstallError>
+    let fresh: Vec<String> = match record.new_files(index)
+        Ok(paths) => paths
+        Err(e) => return Err(InstallError.NextRecord(e))
+    match downgrade
+        Approved => return Ok(())
+        Refused => pass
+    for i in 0..fresh.len()
+        match sys.holds(fresh[i].as_view())
+            Ok(there) =>
+                if there
+                    return Err(InstallError.Unrecorded(fresh[i].clone()))
+            Err(e) => return Err(InstallError.Lookup(fresh[i].clone(), e))
+    Ok(())
 
 # Write each of the package's files into the staged clone, then the record.
 fn fill_clone<S: SystemTree>(
