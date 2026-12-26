@@ -94,7 +94,7 @@ DISPATCHED = {
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
-    "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
+    "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "SpawnStart", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "TtyAttach",
     "WaitNohang", "WaitAny", "GroupKill", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod", "Unlinkat", "Symlinkat", "Fcntl", "WriteNow", "ReadNow",

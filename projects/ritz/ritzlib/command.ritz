@@ -38,6 +38,10 @@
 # stops before its first instruction for a debugger on COM2. It is
 # Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
 # Err(Again) while another program is traced.
+# spawn_held() makes the child without running it: a HeldChild, which start()
+# turns into a running Child, so a tracer can attach before its first
+# instruction. One dropped, or whose parent exits, before that is ended.
+# Harland-only (Linux is Err(NoSys)).
 # own_group() makes the child lead a group, which stop_group() kills whole:
 # on Linux a process group, on Harland a group the spawn makes, which
 # holds everything the child starts, even after the child has exited and
@@ -150,12 +154,20 @@ const SPAWN_BATCH: u32 = 2
 const SPAWN_SERVICE: u32 = 4
 # SpawnIo.flags: the child starts in a group of its own (Command.own_group).
 const SPAWN_GROUP: u32 = 8
+# SpawnIo.flags: the child runs nothing until SpawnStart (Command.spawn_held).
+const SPAWN_STOPPED: u32 = 16
 
 # How soon the child runs, against the other processes on its CPU.
 enum SpawnClass
     Ordinary                    # in its turn
     Batch                       # behind the others
     Service                     # ahead of them
+
+# When the child runs its first instruction.
+enum FirstRun
+    AtOnce
+    ForDebugger                 # when the debugger on COM2 continues it
+    WhenStarted                 # at HeldChild.start
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -180,6 +192,12 @@ pub struct Child
     pid: i32
     waited: bool
     grouped: bool              # it leads a group of its own (Command.own_group)
+
+# A child made by Command.spawn_held: loaded, and not one instruction run.
+# start() runs it; dropping it unstarted ends it and collects it.
+pub struct HeldChild
+    child: Child
+    is_started: bool           # the Child start() returned is the caller's
 
 # A Command for `path` with argv `args` (args[0] is argv[0]) and the
 # caller's own stdin, stdout and stderr.
@@ -323,6 +341,19 @@ impl Command
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
+        self.launch(if self.traced then FirstRun.ForDebugger else FirstRun.AtOnce)
+
+    # Make the child and hold it: it is loaded, has its pid, stdio and
+    # capabilities, and runs nothing until HeldChild.start. Err(Inval) with
+    # trace(), whose child is the debugger's to start; otherwise as spawn.
+    # Harland only: Err(NoSys) on Linux.
+    pub fn spawn_held(self: @Command) -> Result<HeldChild, Errno>
+        if self.traced
+            return Err(Errno.Inval)
+        let child: Child = self.launch(FirstRun.WhenStarted)?
+        Ok(HeldChild { child: child, is_started: false })
+
+    fn launch(self: @Command, first_run: FirstRun) -> Result<Child, Errno>
         if self.stdio.stdin < 0 or self.stdio.stdout < 0 or self.stdio.stderr < 0
             return Err(Errno.BadF)
         if self.out_of_memory
@@ -345,7 +376,7 @@ impl Command
             return Err(Errno.NoMem)
         command_start(
             pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
-            self.memory_limit_bytes, self.env, self.traced, self.class, self.own_terminal,
+            self.memory_limit_bytes, self.env, first_run, self.class, self.own_terminal,
             self.own_group, dir)
 
     # The whole argv: the args given to command(), then arg()'s.
@@ -468,6 +499,24 @@ impl Child
                 Ok(_) => pass
                 Err(_) => pass
         self.stop()
+
+impl HeldChild
+    # The child's process id, already its own.
+    pub fn pid(self: @HeldChild) -> i32
+        self.child.pid()
+
+    # Run the child from its first instruction: the Child, to wait for as
+    # any other. Err(Srch) when something ended it while it was held.
+    pub fn start(self: HeldChild) -> Result<Child, Errno>
+        child_start(self.child.pid)?
+        var held: HeldChild = self
+        held.is_started = true
+        Ok(held.child)
+
+impl Drop for HeldChild
+    fn drop(self: @&HeldChild)
+        if not self.is_started
+            self.child.stop()
 
 # Child.wait_timeout's first and widest interval between looks.
 const WAIT_TIMEOUT_FIRST_MS: i64 = 1
@@ -627,14 +676,15 @@ fn command_start(
     exact_caps: bool,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
-    traced: bool,
+    first_run: FirstRun,
     class: SpawnClass,
     own_terminal: bool,
     own_group: bool,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
-    if traced
-        return Err(Errno.NoSys)        # no debug stub on Linux
+    match first_run
+        AtOnce => pass
+        ForDebugger | WhenStarted => return Err(Errno.NoSys)   # no debug stub, no held children
     if caps.count != 0
         return Err(Errno.NoSys)        # no capability seeding on Linux
     if job != 0 or exact_caps
@@ -771,6 +821,11 @@ fn try_wait_rounds(children: @&Vec<Child>) -> Result<Exited, Errno>
                 None => pass
         sleep_ms(TRY_WAIT_ROUND_MS)
 
+# Linux holds no child: spawn_held never made one.
+[[target_os = "linux"]]
+fn child_start(pid: i32) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
 # kill(2) with SIGKILL.
 [[target_os = "linux"]]
 fn child_kill(pid: i32) -> Result<(), Errno>
@@ -795,13 +850,13 @@ fn child_kill_group(pid: i32) -> Result<(), Errno>
     Ok(())
 
 # ============================================================================
-# Harland: spawn_io (90), spawn_traced (99)
+# Harland: spawn_io (90), spawn_traced (99), spawn_start (0x213)
 # ============================================================================
 
 # Harland's spawn_io(path, argv, argc, *SpawnIo): the child's pid, its
 # fds 0-2 from ours under `stdio`, and its capability table seeded from
-# `caps`. Traced, spawn_traced: the same arguments, the child held for the
-# debug stub.
+# `caps`. For the debugger, spawn_traced: the same arguments, the child held
+# for the debug stub.
 #
 # standard-exempt: raw-ptr-param: harland spawn_io(2) syscall ABI: the path is a NUL-terminated C string
 [[target_os = "harland"]]
@@ -815,7 +870,7 @@ fn command_start(
     exact_caps: bool,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
-    traced: bool,
+    first_run: FirstRun,
     class: SpawnClass,
     own_terminal: bool,
     own_group: bool,
@@ -846,16 +901,29 @@ fn command_start(
         Service => flags = flags | SPAWN_SERVICE
     if own_group
         flags = flags | SPAWN_GROUP
+    let call: i64 = match first_run
+        AtOnce => SYS_SPAWN_IO
+        ForDebugger => SYS_SPAWN_TRACED
+        WhenStarted =>
+            flags = flags | SPAWN_STOPPED
+            SYS_SPAWN_IO
     var rec: SpawnIo = SpawnIo {
         stdio: stdio, caps: caps, job: job, envc: envc, flags: flags, envp: envp
     }
-    let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
     let home: Option<String> = enter_dir(dir)?
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     leave_dir(home)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
     Ok(Child { pid: rc as i32, waited: false, grouped: own_group })
+
+# Harland's spawn_start(pid): held child `pid` runs.
+[[target_os = "harland"]]
+fn child_start(pid: i32) -> Result<(), Errno>
+    let rc: i64 = syscall1(SYS_SPAWN_START, pid as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
 
 # Change to `dir`, if there is one, for a spawn: Some(the directory to come
 # back to). A Harland child starts in its parent's directory.

@@ -52,7 +52,7 @@ AREAS = {
         "current_pid", "process_enter_init",
         "elf_status_errno", "sys_spawn_impl", "sys_spawn_args_impl", "sys_exit_impl", "sys_wait_impl",
         "sys_exit_handler", "sys_open_handler", "sys_spawn_handler", "sys_spawn_args_handler",
-        "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
+        "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "sys_spawn_start_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_wait_any_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
         "sys_reboot_handler", "sys_panic_test_handler",
@@ -414,8 +414,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
     # TraceAttach and TraceDetach (0xB18, 0xB19); 170 with JobSetLimits
     # (0x211, a job's memory, CPU and process limits); 171 with GroupKill
-    # (0x212, a spawn's group ended by its creator).
-    assert len(regs) == 171, regs
+    # (0x212, a spawn's group ended by its creator); 172 with SpawnStart
+    # (0x213, a held child started by its parent).
+    assert len(regs) == 172, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

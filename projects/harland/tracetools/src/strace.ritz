@@ -1,42 +1,44 @@
-# strace: print a running process's syscalls as it makes them
-# (docs/TRACING.md).
+# strace: print a process's syscalls as it makes them (docs/TRACING.md).
 #
 # Usage: strace -p PID
+#        strace -- CMD [ARGS...]
 #
-# Follows PID until it exits (status 0) or Ctrl-C ends strace, sleeping in
-# the kernel between events. PID runs on either way: its trace ends with
+# -p follows PID until it exits (status 0) or Ctrl-C ends strace, sleeping
+# in the kernel between events. PID runs on either way: its trace ends with
 # strace.
+#
+# -- runs CMD with strace's own stdio and environment and traces it from its
+# first instruction. The trace goes to stderr, CMD's output where it always
+# goes, and strace exits with CMD's status: 127 when there is no CMD, 126
+# when it could not be started.
 
+import ritzlib.command { Child, Command, HeldChild, command, find_command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.fd { Fd, fd_stderr, fd_stdout }
 import ritzlib.harland.trace_event { SyscallEvent, TRACE_READ_EVENTS }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.trace { TraceDrain, Tracer }
 import tracetools.attach { report_of }
+import tracetools.target { Target, target_of }
 
-# The arguments were not `strace -p PID`.
+# The arguments were neither form.
 const EXIT_USAGE: i32 = 2
 
 # The trace could not be started or read, or its lines not written. The
 # reason was printed on stderr.
 const EXIT_FAILED: i32 = 1
 
-# The pid in `strace -p PID`, or None when the arguments are not that.
-fn pid_arg(args: Span<StrView>) -> Option<u64>
-    if args.len != 3 or not args[1].eq("-p")
-        return None
-    match args[2].parse_i64()
-        Some(n) => if n > 0 then Some(n as u64) else None
-        None => None
+# As a shell reports them.
+const EXIT_NOT_STARTED: i32 = 126
+const EXIT_NOT_FOUND: i32 = 127
 
-# Print `pid`'s syscalls until it exits.
-fn follow(pid: u64) -> Result<(), Errno>
-    let out: Fd = fd_stdout()
-    var tracer: Tracer = Tracer.attach(pid)?
+# Print what `tracer` records to `out` until its process exits.
+fn follow(tracer: @&Tracer, out: @Fd) -> Result<(), Errno>
     var events: [TRACE_READ_EVENTS]SyscallEvent
     loop
         let drained: TraceDrain = tracer.read(@events)?
@@ -45,15 +47,76 @@ fn follow(pid: u64) -> Result<(), Errno>
         let text: String = report_of(@events, drained, tracer.tsc_hz)
         out.write_str(text.as_view())?
 
-pub fn main(args: Span<StrView>) -> i32
-    let pid: u64 = match pid_arg(args)
-        Some(n) => n
+fn complain(e: Errno)
+    let why: StrView = e.message()
+    eprint("strace: {why}\n")
+
+fn trace_process(pid: u64) -> Result<(), Errno>
+    let out: Fd = fd_stdout()
+    var tracer: Tracer = Tracer.attach(pid)?
+    follow(@&tracer, @out)
+
+# The program `argv` names, held before its first instruction, or the status
+# to exit with once the reason is printed.
+fn hold(argv: Span<StrView>) -> Result<HeldChild, i32>
+    let name: StrView = argv[0]
+    let path: String = match find_command(name)
+        Some(p) => p
         None =>
-            eprint("usage: strace -p PID\n")
-            return EXIT_USAGE
-    match follow(pid)
-        Ok(_) => 0
+            eprint("strace: {name}: command not found\n")
+            return Err(EXIT_NOT_FOUND)
+    var cmd: Command = command(path.as_view(), argv)
+    cmd.environment(env_iter())
+    match cmd.spawn_held()
+        Ok(held) => Ok(held)
         Err(e) =>
             let why: StrView = e.message()
-            eprint("strace: {why}\n")
+            eprint("strace: {name}: {why}\n")
+            Err(status_of(e))
+
+# The status for a program that did not start.
+fn status_of(e: Errno) -> i32
+    match e
+        NoEnt => EXIT_NOT_FOUND
+        _ => EXIT_NOT_STARTED
+
+# Run `argv` to its exit under a trace: its status. A program that cannot be
+# traced does not run; one whose trace fails later runs on untraced.
+fn trace_program(argv: Span<StrView>) -> i32
+    let held: HeldChild = match hold(argv)
+        Ok(h) => h
+        Err(status) => return status
+    var tracer: Tracer = match Tracer.attach(held.pid() as u64)
+        Ok(t) => t
+        Err(e) =>
+            complain(e)
+            return EXIT_FAILED
+    var child: Child = match held.start()
+        Ok(c) => c
+        Err(e) =>
+            complain(e)
+            return EXIT_NOT_STARTED
+    let out: Fd = fd_stderr()
+    match follow(@&tracer, @out)
+        Ok(_) => pass
+        Err(e) => complain(e)
+    match child.wait()
+        Ok(status) => status
+        Err(e) =>
+            complain(e)
             EXIT_FAILED
+
+pub fn main(args: Span<StrView>) -> i32
+    let target: Target = match target_of(args)
+        Some(t) => t
+        None =>
+            eprint("usage: strace -p PID\n       strace -- CMD [ARGS...]\n")
+            return EXIT_USAGE
+    match target
+        Process(pid) =>
+            match trace_process(pid)
+                Ok(_) => 0
+                Err(e) =>
+                    complain(e)
+                    EXIT_FAILED
+        Program(argv) => trace_program(argv)

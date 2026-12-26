@@ -13,7 +13,7 @@ Harland can count, but it cannot watch. #6521 gave `/sys/syscall/<nr>/{count,for
 
 The goal behind the tools is a loop that runs entirely inside Indium:
 
-1. measure (`trace -c`, `tcpdump`, dash);
+1. measure (`strace -c`, `tcpdump`, dash);
 2. edit the service's source;
 3. rebuild it on Harland (`rz build`);
 4. swap it in without a reboot (`svc restart netd --binary`, N2 #6210; live swap W5 #6206);
@@ -50,7 +50,7 @@ The default ring holds 512 records (64 KiB plus the header page). `TraceAttach` 
 - `TraceDetach(shm handle)` stops the trace. So does the tracer closing the handle or exiting: the kernel clears `traced` and frees the ring when the last mapping goes away.
 - **One tracer per process.** A second attach returns `Busy`.
 - **Who gets the right:** the session's root job carries `TRACE` for the user's own processes, and the admin session carries it for svcd's job, which holds netd and the other services. A process cannot trace a process outside every job it holds.
-- `trace -- cmd` spawns `cmd` in a new child job and attaches before the child's first instruction (spawn with a `START_STOPPED` flag, then attach, then resume), so no early calls are missed.
+- `strace -- cmd` spawns `cmd` held (`SPAWN_STOPPED`), attaches, then starts it (`SpawnStart`), so no early calls are missed. `cmd` is born in strace's own job, which strace needs `TRACE` on.
 
 ### 3. Arguments: registers in v1, paths on request, never buffers
 
@@ -58,18 +58,21 @@ The kernel records the four argument registers as raw numbers. It does not copy 
 
 The one exception is a path. With `TRACE_PATHS`, the calls that take a path (`Open`, `Stat`, `Lstat`, `Readlink`, `Mkdir`, `Unlink`, `Rename`'s first path, the program of `Spawn` and `SpawnArgs`) copy up to 56 bytes of it through the existing `uptr_check_read` check, keeping the **end** of the path, because the leaf names the probe. `PATH_TRUNCATED` marks a cut. That is the data #6526 needs: the list of paths ritz1 `Lstat`s.
 
-Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it, `ritzlib.harland.syscall_table` (name, argument kinds, which argument is a path), is shared by the kernel's `TRACE_PATHS` check and the `trace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
+Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it, `ritzlib.harland.syscall_table` (name, argument kinds, which argument is a path), is shared by the kernel's `TRACE_PATHS` check and the `strace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
 
-### 4. `trace`: strace's jobs, Harland's output
+### 4. `strace`: strace's jobs, Harland's output
 
 ```
-trace -p PID                 live, one line per call
-trace -- CMD ARGS...         run CMD under trace; exit with its status
-trace -c ...                 summary when done or on Ctrl-C: per syscall the count,
+strace -p PID                live, one line per call
+strace -- CMD ARGS...        run CMD under strace; exit with its status
+strace -c ...                summary when done or on Ctrl-C: per syscall the count,
                              total and p50/p99 time, forwarded count, errors
-trace --paths ...            TRACE_PATHS; with -c, the top paths per syscall
-trace --json ...             one JSON object per call, or one summary object with -c
+strace --paths ...           TRACE_PATHS; with -c, the top paths per syscall
+strace --json ...            one JSON object per call, or one summary object with -c
 ```
+
+`trace` is another tool: rzsh's builtin that starts a program under the
+debugger, rdb (`projects/rdb/DESIGN.md`).
 
 A live line reads like strace's, plus where the call ran:
 
@@ -82,7 +85,7 @@ A live line reads like strace's, plus where the call ran:
 ### 5. dash: a syscalls column, and a live view of one process
 
 - **The column.** The kernel keeps a per-process total next to #6521's per-process `forwards` (`/sys/proc/<pid>/syscalls`). dash shows calls per second and the forwarded share for each process, so a hot process stands out without a trace.
-- **The view.** Select a process and press `t`. dash attaches a trace ring, if its job handle carries `TRACE`, and shows `trace -c`'s table updating live, until you leave the view. With no `TRACE` right, the view says so and shows the counters only.
+- **The view.** Select a process and press `t`. dash attaches a trace ring, if its job handle carries `TRACE`, and shows `strace -c`'s table updating live, until you leave the view. With no `TRACE` right, the view says so and shows the counters only.
 
 There are no per-process, per-syscall counters in the kernel: `MAX_PROCS` × every syscall number is memory nobody reads most of the time. The ring gives that breakdown on demand.
 
@@ -118,8 +121,8 @@ Each stage is one card, lands with its boot test, and is green on its own.
 
 | Stage | What lands | Boot test |
 |---|---|---|
-| T1 | `CAP_RIGHT_TRACE`; `TraceAttach`/`TraceDetach`; the ring and the `traced` byte in `syscall_handler`; `START_STOPPED` spawn; the syscall table in `ritzlib.harland` | A child traced from its first instruction makes N `Getpid` and M `Open` calls, and the ring holds exactly those N+M records in order, with forwarded ones flagged. Attaching without `TRACE` returns `Perm`, a second attach returns `Busy`, and an untraced process's syscall count matches with tracing compiled in |
-| T2 | `trace` with `-p`, `--`, `-c`, `--paths`, `--json`; host unit tests for the decoder and the summary | `trace -c --paths -- ritz1 /share/ritzlib/toml.ritz …` shows `Lstat` at the top and lists the paths it probes |
+| T1 | `CAP_RIGHT_TRACE`; `TraceAttach`/`TraceDetach`; the ring and the `traced` byte in `syscall_handler`; `SPAWN_STOPPED` spawn; the syscall table in `ritzlib.harland` | A child traced from its first instruction makes N `Getpid` and M `Open` calls, and the ring holds exactly those N+M records in order, with forwarded ones flagged. Attaching without `TRACE` returns `Perm`, a second attach returns `Busy`, and an untraced process's syscall count matches with tracing compiled in |
+| T2 | `strace` with `-p`, `--`, `-c`, `--paths`, `--json`; host unit tests for the decoder and the summary | `strace -c --paths -- ritz1 /share/ritzlib/toml.ritz …` shows `Lstat` at the top and lists the paths it probes |
 | T3 | `/sys/proc/<pid>/syscalls`; dash's syscalls column and its `t` view | dash's console screen test shows the column, and the view opens on a traced process |
 | T4 | netd's capture hooks, ring, filter, and `CaptureStart`/`CaptureStop` | One `ping` gives exactly one echo request and one echo reply under an `icmp` filter. Capture off costs no measurable rperf throughput |
 | T5 | `tcpdump` with the one-line printer and `-w` | A capture written on the guest is copied to the host and read by a host-side pcap check (Python's `struct`; `tcpdump -r` where the runner has it) |
@@ -131,9 +134,9 @@ T1 comes first. T2 and T3 need T1. T4 and T5 need nothing from T1-T3 and can run
 
 The syscall trace is §1's ring, less two things: the ring is the kernel's
 and is read by copy through `TraceRead`, not mapped into the tracer, and it
-records no paths (`TRACE_PATHS`, §3). `START_STOPPED` (§2) has not landed
-either, so a trace starts on a running process. Its authority is §2's:
-`TRACE` on the job. dash's column (§5, T3) has landed. So has netd's
+records no paths (`TRACE_PATHS`, §3). Its authority is §2's: `TRACE` on the
+job. `strace` (§4, T2) has `-p` and `--`; `-c`, `--paths` and `--json` have
+not landed. dash's column (§5, T3) has landed. So has netd's
 capture ring (§6, T4); `tcpdump` (§7, T5) has not.
 
 The ring, a trace's life and strace's lines are in `trace_abi/`, the pcap
@@ -190,6 +193,13 @@ A call is recorded as it returns, so events are in the order calls end.
 `Exit` never returns: it is recorded on its way in, `NO_RETURN`, with no
 result. A call under way when the tracer attaches is not in the trace.
 
+**From the first instruction.** A child spawned with `SPAWN_STOPPED`
+(`Command.spawn_held`) is made and loaded and runs nothing until its parent
+calls `SpawnStart` (`HeldChild.start`): a trace attached in between has every
+call it makes. Only its parent may start it, and it is never left behind: a
+kill, the end of its job or its parent's exit ends it before it runs
+([`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md), "SYS_SPAWN_START").
+
 Who holds it:
 
 | Holder | On | So it may trace |
@@ -210,6 +220,12 @@ confined to its own capabilities is to be started without it.
 
 `/bin/strace -p PID` attaches and prints a line per call as they come, until
 PID exits (status 0) or Ctrl-C (130). It sleeps in `TraceRead` between them.
+
+`/bin/strace -- CMD ARGS...` runs CMD, found on `PATH` as the shell finds it,
+and prints every call from its first to its `Exit`. CMD has strace's own
+stdin, stdout, stderr and environment; the trace goes to stderr. The status
+is CMD's; 127 when there is no CMD, 126 when it could not be started, and 1,
+with CMD not run, when it may not be traced.
 
 ```text
 52.487611 cpu2>bsp Open(0x7fff0010, 11, 0x0, 0x0) = ENOENT 41.7us
