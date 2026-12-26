@@ -13,7 +13,14 @@
 # and nothing else is read or written until a panic or a log save.
 #
 # A log save (drivers/usb/kernel_log.ritz) writes kernel.log's sectors on
-# events, a WRITE (10) at a time: the stick is Saving until the last CSW.
+# events, a WRITE (10) at a time, as stick_write.ritz plans them: a refused
+# command is answered with REQUEST SENSE, a broken one (a STALL, a transfer
+# error, a bad CSW, or no CSW within SAVE_STEP_US) with Bulk-Only reset
+# recovery (BOT 5.3.4: the class reset on EP0, the bulk pair dropped and
+# added again at the rings' enqueue points, each one's halt cleared), and
+# the run is written again, smaller once it keeps failing. A save that
+# cannot go on says where it stopped in the log and leaves the stick Ready,
+# so the next save rewrites the whole file.
 #
 # The panic path (drivers/usb/crash_usb.ritz) then writes the crash ring
 # over crash.log's sectors with msc_crash_write. It cannot wait for an
@@ -41,22 +48,29 @@ import klog { klog, klog_dec, klog_udec, klog_hex_width, klog_soon, klog_line, K
 import io { cpu_pause }
 import mm.vmm { phys_to_virt }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import drivers.usb.stick_write {
+    StickWrite, WriteStep, WriteStop, WriteFault, Landed, WRITE_SECTORS_MAX
+}
 import drivers.usb.xhci {
     xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page, xhci_running,
     xhci_next_event, xhci_events_done
 }
 import usb_abi.regs { UsbSpeed }
-import usb_abi.trb { Completion, completion_ok, Event, TransferEvent, trb_configure_endpoint, trb_normal }
+import usb_abi.trb {
+    Completion, completion_ok, Event, TransferEvent, trb_configure_endpoint, trb_normal,
+    trb_setup_stage, trb_status_stage
+}
 import usb_abi.ring { TrbPage, TrbRing, RingError, RING_TRBS }
 import usb_abi.context {
     SlotPlace, InputContext, EpType, ADD_SLOT, input_control, slot_ctx, ep_ctx, add_flag, dci_of
 }
+import usb_abi.desc { SetupPacket }
 import usb_abi.msc {
-    MscIface, ScsiCmd, Csw, CswStatus, Capacity, find_msc_iface, cbw_encode, csw_parse,
-    parse_capacity, scsi_test_unit_ready, scsi_request_sense, scsi_read_capacity, scsi_read10,
-    scsi_write10, CBW_LEN, CSW_LEN
+    MscIface, ScsiCmd, Csw, CswStatus, Capacity, Sense, find_msc_iface, cbw_encode, csw_parse,
+    parse_capacity, parse_sense, scsi_test_unit_ready, scsi_request_sense, scsi_read_capacity,
+    scsi_read10, scsi_write10, setup_bot_reset, setup_clear_halt, CBW_LEN, CSW_LEN, SENSE_LEN
 }
-import fat_abi.locate { FatLocate, FatFile, FatError, FilePos, FileRun, FAT_SECTOR_BYTES }
+import fat_abi.locate { FatLocate, FatFile, FatError, FileRun, FAT_SECTOR_BYTES }
 
 # Sticks driven at once.
 const STICKS_MAX: u32 = 2
@@ -67,8 +81,10 @@ pub const STICK_FILE_MAX: i64 = 65536
 const READY_TRIES: u32 = 5
 # The command page: the CBW at its start, the CSW the device returns here.
 const CSW_OFFSET: u64 = 64
-# The data page: one page of sectors per WRITE (10).
-const SECTORS_PER_PAGE: i64 = 8
+# How long a log save's command, or a step of its reset recovery, may take
+# before the stick is taken to have dropped it.
+const SAVE_STEP_US: u64 = 5000000
+const DCI_EP0: u8 = 1
 # How long the panic path waits for each WRITE (10)'s CSW.
 const CRASH_WRITE_US: u64 = 2000000
 
@@ -99,6 +115,11 @@ enum StickState
     Locating                # a READ (10) the locator asked for
     Ready                   # a file found: waiting for a panic or a log save
     Saving                  # a WRITE (10) of a log save
+    SaveSensing             # REQUEST SENSE after a log save's refused WRITE (10)
+    Resetting               # reset recovery: the Bulk-Only Mass Storage Reset on EP0
+    Reconfiguring           # reset recovery: Configure Endpoint drops and adds the bulk pair
+    ClearingIn              # reset recovery: CLEAR_FEATURE(ENDPOINT_HALT), bulk IN
+    ClearingOut             # reset recovery: the same, bulk OUT
     Idle                    # neither file on it: not touched again
     Failed                  # stopped; waits for a disconnect
     Detached                # gone; pages wait for msc_free
@@ -127,6 +148,7 @@ pub struct MscAttach
     speed: UsbSpeed
     place: SlotPlace
     in_ctx: u64             # the device's input context page (phys)
+    ep0: *TrbRing           # its EP0 transfer ring, usb.ritz's
 
 struct Stick
     state: StickState
@@ -136,6 +158,7 @@ struct Stick
     speed: UsbSpeed
     place: SlotPlace
     in_ctx: u64
+    ep0: *TrbRing
     iface: MscIface
     dci_in: u8
     dci_out: u8
@@ -155,8 +178,11 @@ struct Stick
     seeking: StickFile      # the file `locate` is after
     crash_log: Option<FatFile>
     kernel_log: Option<FatFile>
-    save: [u8]              # Saving: the log, kernel_log.ritz's buffer
-    save_pos: FilePos       # Saving: past the run being written
+    save: [u8]              # a log save's text, kernel_log.ritz's buffer
+    write: StickWrite       # a log save's progress
+    run: FileRun            # its newest WRITE (10)
+    write_sectors: i64      # the transfer size the next write starts at
+    deadline: u64           # when a save's command or recovery step is late
 
 impl Stick
     fn has_file(self: @Stick) -> bool
@@ -263,6 +289,7 @@ fn submit(s: *Stick, c: ScsiCmd) -> Result<(), RingError>
     if s.out_ring.free() < 2 or s.in_ring.free() < 1
         return Err(RingError.Full)
     s.tag = s.tag +% 1
+    s.deadline = deadline_after_us(SAVE_STEP_US)
     let cbw: [31]u8 = cbw_encode(s.tag, c)
     let at: *u8 = phys_to_virt(s.cmd_page) as *u8
     for i in 0..CBW_LEN
@@ -301,7 +328,9 @@ fn advance(s: *Stick, x: TransferEvent) -> Bulk
         ring = @s.out_ring
     else if x.dci != s.dci_in
         return Bulk.Pending
-    let _ = ring.retire(x.trb)
+    # A TRB the ring no longer holds is from before a reset recovery.
+    if ring.retire(x.trb).is_err()
+        return Bulk.Pending
     if not completion_ok(x.code)
         return Bulk.Broken(MscError.Transfer)
     if x.trb == s.data_trb and s.data_trb != 0
@@ -334,19 +363,25 @@ fn data_bytes(s: *Stick, n: i64) -> [u8]
 # ============================================================================
 
 fn configure_endpoints(s: *Stick)
-    zero_page(s.in_ctx)
     zero_page(s.in_page)
     zero_page(s.out_page)
     s.in_ring = TrbRing.new(phys_to_virt(s.in_page) as *TrbPage, s.in_page, RING_TRBS)
     s.out_ring = TrbRing.new(phys_to_virt(s.out_page) as *TrbPage, s.out_page, RING_TRBS)
+    configure_bulk(s, 0, s.in_ring.dequeue_ptr(), s.out_ring.dequeue_ptr(), StickState.Configuring)
+
+# Configure Endpoint for the bulk pair, starting at `deq_in` and `deq_out`,
+# dropping first the endpoints `drop` flags.
+fn configure_bulk(s: *Stick, drop: u32, deq_in: u64, deq_out: u64, next: StickState)
+    zero_page(s.in_ctx)
     let last: u8 = if s.dci_in > s.dci_out then s.dci_in else s.dci_out
     let ic: InputContext = InputContext.over(phys_to_virt(s.in_ctx), xhci_ctx64(s.hc))
-    *ic.control() = input_control(0, ADD_SLOT | add_flag(s.dci_in) | add_flag(s.dci_out))
+    *ic.control() = input_control(drop, ADD_SLOT | add_flag(s.dci_in) | add_flag(s.dci_out))
     *ic.slot() = slot_ctx(s.speed, s.place, last)
-    *ic.ep(s.dci_in) = ep_ctx(EpType.BulkIn, s.iface.mps_in, 0, s.in_ring.dequeue_ptr())
-    *ic.ep(s.dci_out) = ep_ctx(EpType.BulkOut, s.iface.mps_out, 0, s.out_ring.dequeue_ptr())
+    *ic.ep(s.dci_in) = ep_ctx(EpType.BulkIn, s.iface.mps_in, 0, deq_in)
+    *ic.ep(s.dci_out) = ep_ctx(EpType.BulkOut, s.iface.mps_out, 0, deq_out)
+    s.deadline = deadline_after_us(SAVE_STEP_US)
     match xhci_command(s.hc, trb_configure_endpoint(s.in_ctx, s.slot), s.dev)
-        Ok(_) => s.state = StickState.Configuring
+        Ok(_) => s.state = next
         Err(_) => fail(s, "command ring full")
 
 # Take the locator's steps until it wants a sector or both files are settled.
@@ -473,6 +508,7 @@ fn on_csw(s: *Stick, c: Csw)
         Sizing => on_sized(s, c)
         Locating => on_located(s, c)
         Saving => on_saved(s, c)
+        SaveSensing => on_save_sensed(s, c)
         _ => pass
 
 # A stick there is no entry or DMA page for: logged and left to usb.ritz.
@@ -504,6 +540,8 @@ pub fn msc_attach(a: MscAttach, config: [u8]) -> bool
     s.speed = a.speed
     s.place = a.place
     s.in_ctx = a.in_ctx
+    s.ep0 = a.ep0
+    s.write_sectors = WRITE_SECTORS_MAX
     s.iface = f
     s.dci_in = dci_of(f.bulk_in)
     s.dci_out = dci_of(f.bulk_out)
@@ -529,26 +567,47 @@ pub fn msc_command(hc: u8, dev: u8, code: Completion)
     let s: *Stick = match stick_of_dev(hc, dev)
         Some(s) => s
         None => return
-    if s.state != StickState.Configuring
-        return
+    match s.state
+        Configuring | Reconfiguring => pass
+        _ => return
     if not completion_ok(code)
         fail(s, "Configure Endpoint failed")
         return
     s.eps_on = true
-    issue(s, scsi_test_unit_ready(), StickState.Testing)
+    if s.state == StickState.Reconfiguring
+        control(s, setup_clear_halt(s.iface.bulk_in), StickState.ClearingIn)
+    else
+        issue(s, scsi_test_unit_ready(), StickState.Testing)
 
 # A transfer completed on one of a stick's endpoints.
 pub fn msc_transfer(hc: u8, x: TransferEvent)
     let s: *Stick = match stick_of_slot(hc, x.slot)
         Some(s) => s
         None => return
+    if x.dci == DCI_EP0
+        on_ep0(s, x)
+        return
     match s.state
-        Testing | Sensing | Sizing | Locating | Saving => pass
+        Testing | Sensing | Sizing | Locating | Saving | SaveSensing => pass
         _ => return
     match advance(s, x)
         Pending => pass
         Done(c) => on_csw(s, c)
-        Broken(e) => fail(s, msc_error_name(e))
+        Broken(e) => on_broken(s, e)
+
+# The BSP's tick: a log save's command or recovery step that is late.
+pub fn msc_tick()
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        let late: bool = deadline_passed(s.deadline)
+        match s.state
+            Saving | SaveSensing =>
+                if late
+                    save_failed(s, Landed.Broken, "no CSW in time")
+            Resetting | Reconfiguring | ClearingIn | ClearingOut =>
+                if late
+                    fail(s, "reset recovery timed out")
+            _ => pass
 
 # The stick on device entry `dev` of controller `hc` went away, or its
 # controller failed: stop driving it. Its bulk endpoints' DCIs if they were
@@ -623,54 +682,180 @@ pub fn msc_log_bytes() -> Option<i64>
 pub fn msc_log_write(text: [u8])
     for i in 0..STICKS_MAX
         let s: *Stick = @sticks[i]
-        if log_file(s).is_some()
-            s.save = text
-            s.save_pos = FilePos.start()
-            save_next(s)
-            return
+        match log_file(s)
+            Some(f) =>
+                s.save = text
+                s.write = StickWrite.new(f, s.write_sectors)
+                save_step(s)
+                return
+            None => pass
 
-# Write the save's next run, or end the save.
-fn save_next(s: *Stick)
-    let run: Option<FileRun> = match @s.kernel_log
-        Some(f) => f.next_run(@&s.save_pos, SECTORS_PER_PAGE)
-        None => None
-    match run
-        Some(r) =>
+# Run the save's next step, or end the save.
+fn save_step(s: *Stick)
+    match s.write.next()
+        Write(r) =>
+            s.run = r
             match submit_run(s, r, s.save)
                 Ok(_) => s.state = StickState.Saving
                 Err(e) => fail(s, msc_error_name(e))
-        None =>
-            s.state = StickState.Ready
+        Sense => issue(s, scsi_request_sense(), StickState.SaveSensing)
+        Recover => control(s, setup_bot_reset(s.iface.number), StickState.Resetting)
+        Done =>
+            save_ended(s)
             log_saved(s)
+        Stopped(st) =>
+            save_ended(s)
+            log_save_stopped(s, st)
 
-# Not on the screen: a save can end while a shell's prompt waits there.
-fn log_saved(s: *Stick)
+fn save_ended(s: *Stick)
+    s.write_sectors = s.write.sectors()
+    s.state = StickState.Ready
+
+# The newest WRITE (10) ended as `l`, for the reason `why`: say so, and go on
+# as the write's plan says.
+fn save_failed(s: *Stick, l: Landed, why: StrView)
+    var line: KlogLine = save_line(s)
+    line.text("WRITE (10) of ")
+    line.dec(s.run.sectors)
+    line.text(" sector(s) at byte ")
+    line.dec(s.run.at)
+    line.text(": ")
+    line.text(why)
+    line.text("\n")
+    klog_soon(line.view())
+    s.write.landed(l)
+    save_step(s)
+
+# The start of a save's log lines. Not on the screen: a save can end while
+# a shell's prompt waits there.
+fn save_line(s: *Stick) -> KlogLine
     var line: KlogLine = klog_line()
     line.text("[usb] hc")
     line.dec(s.hc as i64)
     line.text(" slot ")
     line.dec(s.slot as i64)
-    line.text(": \\harland\\kernel.log written (")
+    line.text(": \\harland\\kernel.log ")
+    line
+
+fn log_saved(s: *Stick)
+    var line: KlogLine = save_line(s)
+    line.text("written (")
     line.dec(s.save.len)
-    line.text(" bytes)\n")
+    line.text(" bytes")
+    if s.write_sectors < WRITE_SECTORS_MAX
+        line.text(", WRITE (10)s of ")
+        line.dec(s.write_sectors)
+        line.text(" sector(s)")
+    line.text(")\n")
     klog_soon(line.view())
 
+fn log_save_stopped(s: *Stick, st: WriteStop)
+    let kept: i64 = if st.at < s.save.len then st.at else s.save.len
+    var line: KlogLine = save_line(s)
+    line.text("save stopped: ")
+    line.dec(kept)
+    line.text(" of ")
+    line.dec(s.save.len)
+    line.text(" bytes written (")
+    line.text(write_fault_name(st.fault))
+    line.text(")\n")
+    klog_soon(line.view())
+
+fn write_fault_name(f: WriteFault) -> StrView
+    match f
+        ShortWrite => "short writes"
+        Refused => "writes refused"
+        Broken => "the transport failed"
+
 fn on_saved(s: *Stick, c: Csw)
+    match c.status
+        Passed =>
+            if c.residue == 0
+                s.write.landed(Landed.Passed(0))
+                save_step(s)
+            else
+                save_failed(s, Landed.Passed(c.residue), "short write")
+        Failed => save_failed(s, Landed.Refused, "refused")
+        PhaseError => save_failed(s, Landed.Broken, "phase error")
+
+# REQUEST SENSE's answer to a refused WRITE (10): logged, then the save
+# goes on.
+fn on_save_sensed(s: *Stick, c: Csw)
+    match sense_of(s, c)
+        Some(k) =>
+            var line: KlogLine = save_line(s)
+            line.text("sense key ")
+            line.dec(k.key as i64)
+            line.text(", ASC 0x")
+            line.hex(k.asc as u64, 2)
+            line.text(", ASCQ 0x")
+            line.hex(k.ascq as u64, 2)
+            line.text("\n")
+            klog_soon(line.view())
+        None => pass
+    save_step(s)
+
+fn sense_of(s: *Stick, c: Csw) -> Option<Sense>
     if c.status != CswStatus.Passed
-        fail(s, "WRITE (10) failed")
+        return None
+    parse_sense(data_bytes(s, SENSE_LEN))
+
+# A bulk transfer of the newest command broke.
+fn on_broken(s: *Stick, e: MscError)
+    match s.state
+        Saving | SaveSensing => save_failed(s, Landed.Broken, msc_error_name(e))
+        _ => fail(s, msc_error_name(e))
+
+# ============================================================================
+# Reset recovery, on EP0 (BOT 5.3.4)
+# ============================================================================
+
+# A request with no data stage on EP0: Setup, then Status (IN, the one that
+# interrupts).
+fn control(s: *Stick, p: SetupPacket, next: StickState)
+    if s.ep0.free() < 2
+        fail(s, "EP0 ring full")
         return
-    save_next(s)
+    let _ = s.ep0.push(trb_setup_stage(p))
+    let _ = s.ep0.push(trb_status_stage(true))
+    s.deadline = deadline_after_us(SAVE_STEP_US)
+    s.state = next
+    xhci_doorbell(s.hc, s.slot, DCI_EP0)
+
+fn on_ep0(s: *Stick, x: TransferEvent)
+    match s.state
+        Resetting | ClearingIn | ClearingOut => pass
+        _ => return
+    if s.ep0.retire(x.trb).is_err()
+        return
+    if not completion_ok(x.code)
+        fail(s, "reset recovery refused on EP0")
+        return
+    match s.state
+        Resetting =>
+            let deq_in: u64 = s.in_ring.abandon()
+            let deq_out: u64 = s.out_ring.abandon()
+            let pair: u32 = add_flag(s.dci_in) | add_flag(s.dci_out)
+            configure_bulk(s, pair, deq_in, deq_out, StickState.Reconfiguring)
+        ClearingIn => control(s, setup_clear_halt(s.iface.bulk_out), StickState.ClearingOut)
+        ClearingOut => save_step(s)
+        _ => pass
 
 # ============================================================================
 # The panic path
 # ============================================================================
 
-# The stick whose crash file a panic writes. One in the middle of a log save
-# counts: the panic ends that save's command first (msc_crash_write).
+# A command of a log save is in flight on the bulk pair.
+fn saving(s: *Stick) -> bool
+    s.state == StickState.Saving or s.state == StickState.SaveSensing
+
+# The stick whose crash file a panic writes. One in the middle of a log
+# save's command counts: the panic ends that command first
+# (msc_crash_write). One in reset recovery does not.
 fn crash_stick() -> Option<*Stick>
     for i in 0..STICKS_MAX
         let s: *Stick = @sticks[i]
-        let settled: bool = s.state == StickState.Ready or s.state == StickState.Saving
+        let settled: bool = s.state == StickState.Ready or saving(s)
         if settled and s.crash_log.is_some() and xhci_running(s.hc)
             return Some(s)
     None
@@ -709,12 +894,25 @@ fn poll_csw(s: *Stick) -> Result<Csw, MscError>
                     return Err(MscError.Timeout)
                 cpu_pause()
 
-fn write_run(s: *Stick, r: FileRun, ring: [u8]) -> Result<(), MscError>
-    submit_run(s, r, ring)?
-    let c: Csw = poll_csw(s)?
-    if c.status != CswStatus.Passed
-        return Err(MscError.Refused)
-    Ok(())
+# How the newest command ended, polled.
+fn poll_landed(s: *Stick) -> Landed
+    match poll_csw(s)
+        Ok(c) =>
+            match c.status
+                Passed => Landed.Passed(c.residue)
+                Failed => Landed.Refused
+                PhaseError => Landed.Broken
+        Err(_) => Landed.Broken
+
+fn landed_whole(l: Landed) -> bool
+    match l
+        Passed(residue) => residue == 0
+        _ => false
+
+fn fault_error(f: WriteFault) -> MscError
+    match f
+        ShortWrite | Refused => MscError.Refused
+        Broken => MscError.Transfer
 
 # Overwrite the crash file on the stick with `ring` (at most its size;
 # the rest of the file is zeroed), polling the controller. The panic
@@ -728,14 +926,25 @@ pub fn msc_crash_write(ring: [u8]) -> Result<u32, MscError>
         Some(x) => x
         None => return Err(MscError.NoStick)
     # Bulk-Only runs one command at a time: a log save's must land first.
-    if s.state == StickState.Saving
+    if saving(s)
         let _ = poll_csw(s)?
         s.state = StickState.Ready
-    var pos = FilePos.start()
+    var w = StickWrite.new(f, s.write_sectors)
     var written: u32 = 0
     while true
-        match f.next_run(@&pos, SECTORS_PER_PAGE)
-            Some(r) =>
-                write_run(s, r, ring)?
-                written += r.sectors as u32
-            None => return Ok(written)
+        match w.next()
+            Write(r) =>
+                submit_run(s, r, ring)?
+                let l: Landed = poll_landed(s)
+                if landed_whole(l)
+                    written += r.sectors as u32
+                w.landed(l)
+            Sense =>
+                if submit(s, scsi_request_sense()).is_err()
+                    return Err(MscError.RingFull)
+                let _ = poll_csw(s)?
+            # Reset recovery needs EP0 and the command ring, which the panic
+            # does not poll.
+            Recover => return Err(MscError.Transfer)
+            Done => return Ok(written)
+            Stopped(st) => return Err(fault_error(st.fault))

@@ -11,7 +11,7 @@
 
 import ritzlib.endian { endian_read_u32_be, endian_read_u32_le }
 import usb_abi.regs { EpKind }
-import usb_abi.desc { DescWalk, InterfaceDesc }
+import usb_abi.desc { DescWalk, InterfaceDesc, SetupPacket }
 
 pub const MSC_CLASS: u8 = 8
 pub const MSC_SUBCLASS_SCSI: u8 = 6
@@ -49,6 +49,23 @@ const OP_WRITE10: u8 = 0x2A
 const CDB6_LEN: u8 = 6
 const CDB10_LEN: u8 = 10
 
+# Reset recovery's requests on EP0 (BOT 3.1 and 5.3.4; USB 2.0 9.4.1)
+const REQTYPE_CLASS_INTERFACE: u8 = 0x21  # host to device, class, interface
+const REQTYPE_STANDARD_ENDPOINT: u8 = 0x02 # host to device, standard, endpoint
+const REQ_BOT_RESET: u8 = 0xFF            # Bulk-Only Mass Storage Reset
+const REQ_CLEAR_FEATURE: u8 = 1
+const FEATURE_ENDPOINT_HALT: u16 = 0
+
+# Fixed-format sense data (SPC-4 4.5.3)
+const SENSE_KEY: i64 = 2
+const SENSE_KEY_MASK: u8 = 0x0F
+const SENSE_ASC: i64 = 12
+const SENSE_ASCQ: i64 = 13
+const SENSE_RESPONSE: i64 = 0
+const SENSE_RESPONSE_MASK: u8 = 0x7F
+const SENSE_FIXED_CURRENT: u8 = 0x70
+const SENSE_FIXED_DEFERRED: u8 = 0x71
+
 # The Bulk-Only interface of a configuration and its two bulk endpoints.
 pub struct MscIface
     number: u8
@@ -75,6 +92,12 @@ pub enum CswError
     BadSignature
     TagMismatch
     BadStatus
+
+# What REQUEST SENSE says about the command that failed.
+pub struct Sense
+    key: u8                 # NOT READY 2, MEDIUM ERROR 3, ILLEGAL REQUEST 5, UNIT ATTENTION 6, ...
+    asc: u8                 # the additional sense code
+    ascq: u8                # and its qualifier
 
 pub struct Csw
     residue: u32            # data-stage bytes the device did not move
@@ -165,6 +188,32 @@ pub fn parse_capacity(b: [u8]) -> Option<Capacity>
     if b.len < CAPACITY_LEN
         return None
     Some(Capacity { last_lba: endian_read_u32_be(b, 0), block_bytes: endian_read_u32_be(b, 4) })
+
+# REQUEST SENSE's fixed-format answer in `b`, or None for one too short or
+# in another format.
+pub fn parse_sense(b: [u8]) -> Option<Sense>
+    if b.len < SENSE_LEN
+        return None
+    let code: u8 = b[SENSE_RESPONSE] & SENSE_RESPONSE_MASK
+    if code != SENSE_FIXED_CURRENT and code != SENSE_FIXED_DEFERRED
+        return None
+    Some(Sense { key: b[SENSE_KEY] & SENSE_KEY_MASK, asc: b[SENSE_ASC], ascq: b[SENSE_ASCQ] })
+
+# Reset recovery's first request: the Bulk-Only Mass Storage Reset of
+# interface `iface`, which readies it for the next CBW.
+pub fn setup_bot_reset(iface: u8) -> SetupPacket
+    SetupPacket {
+        request_type: REQTYPE_CLASS_INTERFACE, request: REQ_BOT_RESET, value: 0, index: iface as u16,
+        length: 0
+    }
+
+# CLEAR_FEATURE(ENDPOINT_HALT) of the endpoint at `address`: its halt and
+# its data toggle cleared, as reset recovery does for each bulk endpoint.
+pub fn setup_clear_halt(address: u8) -> SetupPacket
+    SetupPacket {
+        request_type: REQTYPE_STANDARD_ENDPOINT, request: REQ_CLEAR_FEATURE,
+        value: FEATURE_ENDPOINT_HALT, index: address as u16, length: 0
+    }
 
 fn is_bot(i: InterfaceDesc) -> bool
     i.alternate == 0 and i.class == MSC_CLASS and i.subclass == MSC_SUBCLASS_SCSI and i.protocol == MSC_PROTOCOL_BOT

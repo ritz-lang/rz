@@ -14,6 +14,15 @@
 #   - QEMU is then killed, as a held power button would do, and the file still
 #     holds all of it, with no panic or exception and no keyboard found.
 #
+# STICK names the stick (docs/CRASH_EXPORT.md "A write the stick refuses"):
+#   sound  (default) takes every write.
+#   slow   takes writes at SLOW_BPS bytes a second (QEMU's write throttling),
+#          so a page's WRITE (10) outlasts the driver's deadline, as a stick
+#          that drops a command after the first 4 KiB would; the save must
+#          reset the stick (Bulk-Only reset recovery), go on in smaller
+#          writes and still hold the whole log, and the save after it must
+#          say so.
+#
 # It boots a copy of the image: the one to write to the stick stays as built.
 #
 # Usage: tools/test_laptop_klog_boot.sh
@@ -24,6 +33,8 @@
 #        KEEP_WORK=DIR  copy the log read back into DIR
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #        CPU=MODEL      QEMU CPU model (default EPYC-Rome)
+#        STICK=MODEL    sound or slow (above)
+#        SLOW_BPS=N     the slow stick's write rate (default 700)
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 3 = a required tool is
 #       missing: a SETUP ERROR.
@@ -33,6 +44,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 CPU="${CPU:-EPYC-Rome}"
+STICK="${STICK:-sound}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
@@ -78,6 +90,13 @@ finish() {
 trap finish EXIT
 cp "$IMAGE" "$WORK/stick.img" || setup_error "cannot copy $IMAGE"
 
+stick="if=none,id=stick,format=raw,file=$WORK/stick.img,cache=writethrough"
+case "$STICK" in
+    sound) ;;
+    slow) stick="$stick,throttling.bps-write=${SLOW_BPS:-700}" ;;
+    *) setup_error "STICK=$STICK: sound or slow" ;;
+esac
+
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -95,13 +114,13 @@ qemu-system-x86_64 -audio none \
     -qmp "unix:$WORK/qmp.sock,server=on,wait=off" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -device qemu-xhci,id=xhci0 \
-    -drive if=none,id=stick,format=raw,file="$WORK/stick.img",cache=writethrough \
+    -drive "$stick" \
     -device usb-storage,bus=xhci0.0,drive=stick,removable=on \
     -device qemu-xhci,id=xhci1 >"$WORK/qemu.txt" 2>&1 &
 QPID=$!
 disown "$QPID"                  # the test kills it: bash need not report that
 
-python3 - "$HARLAND_DIR/inventory" "$WORK" "$QPID" "$TIMEOUT" <<'PY'
+python3 - "$HARLAND_DIR/inventory" "$WORK" "$QPID" "$TIMEOUT" "$STICK" <<'PY'
 import json
 import os
 import signal
@@ -110,14 +129,19 @@ import sys
 import time
 from pathlib import Path
 
-inventory, work, qemu, timeout = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+inventory, work, qemu, timeout, stick = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
 sys.path.insert(0, inventory)
 import esp_image  # noqa: E402
 
 IMG = work / "stick.img"
 POLL_S = 2
 FIRST_SAVE = ("Harland kernel starting...", "[i8042] ", "[kernel-log] rzsh waits for console input")
-AFTER_PLUG = (": connected (USB ", "mouse ready")
+# What the first save logged about the stick, which the save after it holds.
+STICK_LINES = {
+    "sound": (),
+    "slow": ("kernel.log WRITE (10) of 8 sector(s) at byte ", ": no CSW in time", " sector(s))"),
+}[stick]
+AFTER_PLUG = (": connected (USB ", "mouse ready") + STICK_LINES
 NEVER = ("KERNEL PANIC", "!!! EXCEPTION !!!", "keyboard ready")
 
 
@@ -176,7 +200,7 @@ def qmp(*commands):
 first = wait_for(FIRST_SAVE, "the log of the boot up to rzsh")
 if any(line in first for line in AFTER_PLUG[1:]):
     fail("the first save already shows a mouse")
-print(f"PASS: the boot's log is on the stick ({len(first)} bytes, {len(first.splitlines())} lines)")
+print(f"PASS: the boot's log is on the {stick} stick ({len(first)} bytes, {len(first.splitlines())} lines)")
 
 qmp({"execute": "device_add", "arguments": {"driver": "usb-mouse", "id": "mouse", "bus": "xhci1.0"}})
 wait_for(AFTER_PLUG, "the log of the mouse plugged in after boot")
@@ -193,7 +217,7 @@ if seen:
     fail(f"the log shows {seen}")
 print("PASS: a hotplug saved it again, and it is there after the power cut:")
 for line in final.splitlines():
-    if any(want in line for want in FIRST_SAVE[1:] + AFTER_PLUG):
+    if any(want in line for want in FIRST_SAVE[1:] + AFTER_PLUG) or "kernel.log" in line:
         print("  " + line)
 PY
 rc=$?

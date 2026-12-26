@@ -90,9 +90,10 @@ the kernel keeps `virtio_net_init` for boots without an IOMMU.
 | `kernel/src/drivers/usb/usb.ritz` | Device enumeration per controller and root port: slots, Address Device, control transfers, descriptors, Set Configuration; a configured device a class driver takes is `Bound` and its events go there. Detach and re-attach, a failed controller's devices, and the entry points `usb_irq` (a vector) and `usb_tick` (the BSP tick). |
 | `kernel/src/drivers/usb/hid_boot.ritz` | The HID boot keyboard and mouse: Set Protocol (boot), Set Idle, Configure Endpoint for the interrupt-IN endpoint, a Normal TRB always queued. A keyboard's report to bytes into the console, the Caps Lock LED, typematic repeat on the BSP tick; a mouse's report to records on the pointer queue (see "Mouse"). |
 | `kernel/src/drivers/input/pointer.ritz` | The pointer queue: the USB mouse's evdev records, posted a report at a time, read by the input syscalls beside the virtio devices' ring. |
-| `projects/harland/usb_abi/src/msc.ritz` | The Bulk-Only Transport: the mass-storage interface finder, the SCSI CDBs (TEST UNIT READY, REQUEST SENSE, READ CAPACITY (10), READ (10), WRITE (10)), the CBW encoder and the CSW decoder. |
+| `projects/harland/usb_abi/src/msc.ritz` | The Bulk-Only Transport: the mass-storage interface finder, the SCSI CDBs (TEST UNIT READY, REQUEST SENSE, READ CAPACITY (10), READ (10), WRITE (10)), the CBW encoder, the CSW and fixed-format sense decoders, and reset recovery's EP0 requests. |
 | `projects/harland/fat_abi/` | A leaf package with host tests: the FAT32 locator, a pull-style state machine that asks for one sector at a time and finds a file's sectors on a superfloppy, MBR or GPT volume. |
-| `kernel/src/drivers/usb/msc.ritz` | The stick driver: the bulk pair, the medium, the crash file found by the locator on events, and the polled write the panic path uses. |
+| `kernel/src/drivers/usb/msc.ritz` | The stick driver: the bulk pair, the medium, the crash file found by the locator on events, a log save's writes and their reset recovery, and the polled write the panic path uses. |
+| `kernel/src/drivers/usb/stick_write.ritz` | Pure, host-tested: a file's WRITE (10)s planned from each command's result: sense after a refusal, recovery after a broken transport, the run again, and halving the transfer size when one keeps failing. |
 | `kernel/src/drivers/usb/crash_usb.ritz` | klog's boot-stick crash sink and the `crash-usb` boot test's trigger. |
 | `kernel/src/drivers/usb/hub.ritz` | The hub class driver (USB 2.0 hubs, and USB 3 hubs on their SuperSpeed side): bring-up, port power, debounce, reset and status changes on the hub's interrupt endpoint, and the controller's one default address (see "Hubs"). |
 
@@ -298,9 +299,13 @@ until it has looked for `\harland\crash.log` and `\harland\kernel.log`. A
 stick with either is Ready; one with neither is left alone. Each command is the CBW on the OUT ring (with a
 write's data), a read's data on the IN ring, and only once the data stage
 is done the CSW on the IN ring, whose event ends it: QEMU's usb-storage
-never answers a CSW read queued behind the data it is still producing. A failed bulk transfer stops the stick (no
-Reset Recovery: the sink is best-effort). Detach stops both bulk endpoints
-and frees its four pages as a keyboard's are.
+never answers a CSW read queued behind the data it is still producing. A
+failed bulk transfer stops the stick during bring-up. During a log save it is
+answered with Bulk-Only Reset Recovery (BOT 5.3.4): the class reset on EP0,
+Configure Endpoint dropping and adding the bulk pair at the rings' enqueue
+points (`TrbRing.abandon`), then CLEAR_FEATURE(ENDPOINT_HALT) on each. The
+write then goes on (docs/CRASH_EXPORT.md "A write the stick refuses"). Detach
+stops both bulk endpoints and frees its four pages as a keyboard's are.
 
 The panic path writes the crash ring over the file with `msc_crash_write`,
 polling the event ring; docs/CRASH_EXPORT.md "The boot stick" has the
@@ -355,7 +360,8 @@ How it is built (#4889):
 | Hub | the keyboard boot, after the hot-plug: the keyboard comes back on port 1 of QEMU's `usb-hub`, itself on hc1 | the hub is ready and the keyboard behind it addressed by route (`port 5.1`) and ready; `echo hub` types and Ctrl-C kills `spin`. QMP `device_del` of the hub detaches both (each slot disabled, keys released); `device_add` of both and `echo again` types |
 | Several controllers | the keyboard boot: two `qemu-xhci` devices, the keyboard on the second | the keyboard on any controller works, as on chungus |
 | MSI-only and polled | `tools/test_usb_boot.sh keyboard-msi` (`make test-usb-msi`) and `keyboard-poll` (`make test-usb-poll`): the keyboard boot with `\harland\usb-no-msix` (and `qemu-xhci,msi=on`: QEMU offers MSI only when asked) or `\harland\usb-poll` | hc1's keyboard-ready line on screen names its source (`MSI`, or `polled`; MSI-X boots say `MSI-X`) and no controller runs any other way; `echo hi` types and Ctrl-C kills `spin` (`$?` = 130) |
-| `usb_abi` mass storage | host, `usb_abi/test/test_msc.ritz` | the Bulk-Only interface (and UAS or a half pair refused), the CBW of READ (10) and WRITE (10), the CDBs, the CSW (passed, failed, phase error; short, foreign signature, other tag, bad status), READ CAPACITY |
+| `usb_abi` mass storage | host, `usb_abi/test/test_msc.ritz` | the Bulk-Only interface (and UAS or a half pair refused), the CBW of READ (10) and WRITE (10), the CDBs, the CSW (passed, failed, phase error; short, foreign signature, other tag, bad status), READ CAPACITY, sense data, the reset and clear-halt requests |
+| Writing a stick's file | host, `test/test_stick_write.ritz` | model sticks: sound, refusing or stalling above a transfer size, short-writing, dropping one command or one in three, dead after the first: the whole file written, or the write stopped where it stopped |
 | Crash file on the stick | `tools/test_crash_usb_boot.sh` (`make test-crash-usb`) | docs/CRASH_EXPORT.md "Tests": the stick found, a panic after the seat handoff, the ring read back from the image |
 | `usb_abi` mouse tests | host, `usb_abi/test/test_hid_mouse.ritz` | signed motion, an axis that did not move, button edges and the bits past the third, the wheel byte and a 3-byte report without it, record order, a short report, release at detach |
 | Pointer queue | host, `test/test_pointer_queue.ritz` | records back in order, a packet that does not fit dropped whole, wrap, discard |

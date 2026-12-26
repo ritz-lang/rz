@@ -1,0 +1,253 @@
+# Host checks for writing a log file to a Bulk-Only stick
+# (drivers/usb/stick_write.ritz) against model sticks: one that takes
+# everything, and ones that refuse, stall or short-write a WRITE (10) larger
+# than they take, drop a command, or stop answering after the first. Each
+# write must leave the whole text on the model's sectors, then zeros, or
+# stop and say where.
+
+import ritzlib.option { Option }
+import fat_abi.locate { FatFile, FileRun, Extent, FAT_SECTOR_BYTES }
+import drivers.usb.stick_write {
+    StickWrite, WriteStep, WriteStop, WriteFault, Landed, WRITE_SECTORS_MAX, TRIES_PER_SIZE
+}
+
+# The log file: 96 sectors (48 KiB) in two extents, as a fragmented FAT
+# chain leaves it.
+const FILE_SECTORS: i64 = 96
+const FILE_BYTES: i64 = 49152               # FILE_SECTORS * FAT_SECTOR_BYTES
+const EXTENT0_LBA: u64 = 2048
+const EXTENT0_SECTORS: u32 = 40
+const EXTENT1_LBA: u64 = 8192
+const EXTENT1_SECTORS: u32 = 56
+const TEXT_BYTES: i64 = 20000               # the log: more than one WRITE (10)
+const STEPS_MAX: i64 = 2000                 # a write that takes more steps is hung
+const FILLER: u8 = 0xAA                     # what the model's sectors hold before a write
+
+# What a model stick does to a WRITE (10).
+enum Quirk
+    Sound
+    RefusesAbove(i64)       # CSW Failed for more sectors than this
+    StallsAbove(i64)        # the data stage stalls for more sectors than this
+    ShortAbove(i64)         # takes this many sectors of a larger WRITE
+    DropsCommand(i64)       # the command with this index (from 0) gets no CSW
+    DropsEvery(i64)         # every this-many-th command gets no CSW
+    DeadAfter(i64)          # every command after this many breaks
+
+struct ModelStick
+    quirk: Quirk
+    sectors: [FILE_BYTES]u8 # the file's sectors, in file order
+    commands: i64
+    largest: i64            # the most sectors a WRITE that landed carried
+    smallest: i64           # the fewest
+    senses: i64
+    recoveries: i64
+
+fn model(q: Quirk) -> ModelStick
+    ModelStick {
+        quirk: q, sectors: [FILLER; FILE_BYTES], commands: 0, largest: 0, smallest: FILE_SECTORS,
+        senses: 0, recoveries: 0
+    }
+
+fn log_file() -> FatFile
+    let none = Extent { lba: 0, sectors: 0 }
+    var f = FatFile { extents: [none; 8], count: 2, size: FILE_BYTES as u32 }
+    f.extents[0] = Extent { lba: EXTENT0_LBA, sectors: EXTENT0_SECTORS }
+    f.extents[1] = Extent { lba: EXTENT1_LBA, sectors: EXTENT1_SECTORS }
+    f
+
+# The file offset of the sector at `lba`, from the extents alone.
+fn offset_of(lba: u64) -> i64
+    if EXTENT0_LBA <= lba < EXTENT0_LBA + EXTENT0_SECTORS as u64
+        return (lba - EXTENT0_LBA) as i64 * FAT_SECTOR_BYTES
+    if EXTENT1_LBA <= lba < EXTENT1_LBA + EXTENT1_SECTORS as u64
+        return (EXTENT0_SECTORS as i64 + (lba - EXTENT1_LBA) as i64) * FAT_SECTOR_BYTES
+    -1
+
+fn text_byte(i: i64) -> u8
+    (i % 250 + 1) as u8
+
+var g_text: [TEXT_BYTES]u8
+
+fn the_text() -> [u8]
+    for i in 0..TEXT_BYTES
+        g_text[i] = text_byte(i)
+    @g_text
+
+impl ModelStick
+    # Take the first `n` sectors of run `r`: the text's bytes, zeros past it.
+    fn take(self: @&ModelStick, r: FileRun, n: i64, text: [u8])
+        for s in 0..n
+            let base: i64 = offset_of(r.lba + s as u64)
+            for b in 0..FAT_SECTOR_BYTES
+                let off: i64 = r.at + s * FAT_SECTOR_BYTES + b
+                self.sectors[base + b] = if off < text.len then text[off] else 0
+
+    fn write(self: @&ModelStick, r: FileRun, text: [u8]) -> Landed
+        let index: i64 = self.commands
+        self.commands += 1
+        let landed: Landed = match self.quirk
+            Sound => self.whole(r, text)
+            RefusesAbove(n) => if r.sectors > n then Landed.Refused else self.whole(r, text)
+            StallsAbove(n) => if r.sectors > n then Landed.Broken else self.whole(r, text)
+            ShortAbove(n) =>
+                if r.sectors > n
+                    self.take(r, n, text)
+                    Landed.Passed(((r.sectors - n) * FAT_SECTOR_BYTES) as u32)
+                else
+                    self.whole(r, text)
+            DropsCommand(n) => if index == n then Landed.Broken else self.whole(r, text)
+            DeadAfter(n) => if index >= n then Landed.Broken else self.whole(r, text)
+            DropsEvery(n) => if index % n == n - 1 then Landed.Broken else self.whole(r, text)
+        landed
+
+    fn whole(self: @&ModelStick, r: FileRun, text: [u8]) -> Landed
+        self.take(r, r.sectors, text)
+        if r.sectors > self.largest
+            self.largest = r.sectors
+        if r.sectors < self.smallest
+            self.smallest = r.sectors
+        Landed.Passed(0)
+
+# Run a write of the text to `m` to its end: Done or Stopped, or None for a
+# write that has not ended in STEPS_MAX steps.
+fn run_write(m: @&ModelStick, text: [u8]) -> Option<WriteStep>
+    var w = StickWrite.new(log_file(), WRITE_SECTORS_MAX)
+    for i in 0..STEPS_MAX
+        match w.next()
+            Write(r) => w.landed(m.write(r, text))
+            Sense =>
+                m.senses += 1
+            Recover =>
+                m.recoveries += 1
+            Done => return Some(WriteStep.Done)
+            Stopped(s) => return Some(WriteStep.Stopped(s))
+    None
+
+# The first file offset where the model does not hold the text and then
+# zeros, or -1 when it holds them all.
+fn first_difference(m: @ModelStick) -> i64
+    for i in 0..FILE_BYTES
+        let want: u8 = if i < TEXT_BYTES then text_byte(i) else 0
+        if m.sectors[i] != want
+            return i
+    -1
+
+[[test_helper]]
+fn wrote_it_all(q: Quirk) -> ModelStick
+    var m = model(q)
+    match run_write(@&m, the_text())
+        Some(step) =>
+            match step
+                Done =>
+                    assert first_difference(@m) == -1, "the whole file"
+                _ =>
+                    assert false, "the write stopped"
+        None =>
+            assert false, "the write hung"
+    m
+
+[[test_helper]]
+fn stopped_at(q: Quirk) -> WriteStop
+    var m = model(q)
+    match run_write(@&m, the_text())
+        Some(step) =>
+            match step
+                Stopped(s) =>
+                    return s
+                _ =>
+                    assert false, "the write cannot have finished"
+        None =>
+            assert false, "the write hung"
+    WriteStop { at: -1, fault: WriteFault.Broken }
+
+[[test]]
+fn test_stick_write_fills_the_file_on_a_sound_stick() -> i32
+    let m = wrote_it_all(Quirk.Sound)
+    assert m.commands == FILE_SECTORS / WRITE_SECTORS_MAX, "one WRITE (10) per page"
+    assert m.largest == WRITE_SECTORS_MAX, "full pages"
+    assert m.senses == 0, "no sense"
+    assert m.recoveries == 0, "no recovery"
+    0
+
+[[test]]
+fn test_stick_write_shrinks_for_a_stick_that_refuses_large_writes() -> i32
+    let m = wrote_it_all(Quirk.RefusesAbove(2))
+    assert m.largest == 2, "two-sector writes"
+    assert m.senses == TRIES_PER_SIZE as i64 * 2, "each refusal sensed: at 8 and at 4 sectors"
+    assert m.recoveries == 0, "a refusal is not a broken transport"
+    0
+
+[[test]]
+fn test_stick_write_recovers_a_stick_that_stalls_after_one_sector() -> i32
+    let m = wrote_it_all(Quirk.StallsAbove(1))
+    assert m.largest == 1, "one-sector writes"
+    assert m.recoveries == TRIES_PER_SIZE as i64 * 3, "each stall recovered: at 8, 4 and 2 sectors"
+    0
+
+[[test]]
+fn test_stick_write_rewrites_a_short_write() -> i32
+    let m = wrote_it_all(Quirk.ShortAbove(4))
+    assert m.largest == 4, "four-sector writes once eight came up short"
+    assert m.senses == 0, "a short write is not refused"
+    0
+
+[[test]]
+fn test_stick_write_retries_a_dropped_command_at_full_size() -> i32
+    let m = wrote_it_all(Quirk.DropsCommand(1))
+    assert m.recoveries == 1, "the dropped command recovered"
+    assert m.largest == WRITE_SECTORS_MAX, "one failure keeps the size"
+    assert m.commands == FILE_SECTORS / WRITE_SECTORS_MAX + 1, "only the dropped one again"
+    0
+
+[[test]]
+fn test_stick_write_keeps_its_size_through_failures_far_apart() -> i32
+    let m = wrote_it_all(Quirk.DropsEvery(3))
+    assert m.smallest == WRITE_SECTORS_MAX, "a landed run clears the count: no run failed twice"
+    0
+
+[[test]]
+fn test_stick_write_stops_where_a_dead_stick_stopped_taking_writes() -> i32
+    let s = stopped_at(Quirk.DeadAfter(1))
+    assert s.at == WRITE_SECTORS_MAX * FAT_SECTOR_BYTES, "after the first page"
+    match s.fault
+        Broken => pass
+        _ =>
+            assert false, "a transport fault"
+    0
+
+[[test]]
+fn test_stick_write_stops_a_stick_that_refuses_every_write() -> i32
+    let s = stopped_at(Quirk.RefusesAbove(0))
+    assert s.at == 0, "nothing written"
+    match s.fault
+        Refused => pass
+        _ =>
+            assert false, "the refusal"
+    var m = model(Quirk.RefusesAbove(0))
+    let _ = run_write(@&m, the_text())
+    assert m.senses == TRIES_PER_SIZE as i64 * 4, "sensed at 8, 4, 2 and 1 sectors"
+    0
+
+[[test]]
+fn test_stick_write_starts_at_the_size_it_is_given() -> i32
+    var w = StickWrite.new(log_file(), 2)
+    match w.next()
+        Write(r) =>
+            assert r.sectors == 2, "the stick's size"
+        _ =>
+            assert false, "a write first"
+    var big = StickWrite.new(log_file(), 64)
+    assert big.sectors() == WRITE_SECTORS_MAX, "no larger than a page"
+    0
+
+[[test]]
+fn test_stick_write_reports_the_size_it_came_down_to() -> i32
+    var m = model(Quirk.RefusesAbove(4))
+    var w = StickWrite.new(log_file(), WRITE_SECTORS_MAX)
+    for i in 0..STEPS_MAX
+        match w.next()
+            Write(r) => w.landed(m.write(r, the_text()))
+            Done => break
+            _ => pass
+    assert w.sectors() == 4, "the next save starts at four"
+    0
