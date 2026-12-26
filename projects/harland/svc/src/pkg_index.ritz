@@ -1,0 +1,327 @@
+# pkg_index: the index of a signed package (docs/SUPERVISOR.md section 10,
+# "The index"): which release this is and, for each file it installs, the
+# path, the SHA-256 and the mode.
+#
+#     name = "authd"
+#     version = "0.4.0"
+#     sequence = 1742
+#     replaces = ["/bin/authd"]
+#
+#     [[file]]
+#     path = "/bin/authd"
+#     sha256 = "<64 lowercase hex digits>"
+#     mode = "exec"
+#
+# It is parsed only once its signature holds (pkg_chain.ritz), and refused
+# whole: a key it should not have, a path outside the system's own
+# directories or a file `replaces` does not name is no package.
+#
+# Pure: test/test_pkg_index.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.hex { hex_decode_into, hex_encode }
+import ritzlib.option { Option }
+import ritzlib.path { path_below }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.toml {
+    TomlDocument, TomlEntry, TomlError, TomlValue, TomlWriteError, toml_parse, toml_write,
+}
+
+pub const MAX_FILES: i64 = 4096
+const MAX_NAME_LEN: i64 = 64
+const MAX_VERSION_LEN: i64 = 64
+const MAX_PATH_LEN: i64 = 1024
+const MAX_COMPONENT_LEN: i64 = 255
+const DIGEST_HEX_LEN: i64 = 64
+
+const FIRST_VISIBLE: u8 = 0x21
+const LAST_VISIBLE: u8 = 0x7e
+
+# The directories a package installs into: the ones the system dataset
+# serves. Everything else is state, RAM or the boot payload.
+const SYSTEM_DIRS: [6]StrView = ["/bin", "/lib", "/share", "/src", "/test", "/etc"]
+
+# Where the trusted root keys and the record of what is installed are. A
+# release key signs packages; one that could write here could make itself a
+# root or undo the sequence checks.
+const PROTECTED_DIRS: [2]StrView = ["/etc/keys", "/etc/packages"]
+
+const TOP_KEYS: [5]StrView = ["name", "version", "sequence", "replaces", "file"]
+const FILE_KEYS: [3]StrView = ["path", "sha256", "mode"]
+
+# What a file is installed as.
+pub enum FileMode
+    Exec
+    Data
+
+impl FileMode
+    pub fn name(self: FileMode) -> StrView
+        match self
+            Exec => "exec"
+            Data => "data"
+
+    # Its permission bits.
+    pub fn bits(self: FileMode) -> i32
+        match self
+            Exec => 493     # 0755
+            Data => 420     # 0644
+
+fn mode_named(text: StrView) -> Option<FileMode>
+    match text
+        "exec" => Some(FileMode.Exec)
+        "data" => Some(FileMode.Data)
+        _ => None
+
+# Why a path is not one a package installs.
+pub enum PathError
+    Malformed           # not absolute and normal, too long, or not visible ASCII
+    OutsideSystem       # in none of the system's directories
+    Protected           # the root keys or the installed record
+
+impl PathError
+    pub fn phrase(self: PathError) -> StrView
+        match self
+            Malformed => "is not a plain absolute path"
+            OutsideSystem => "is outside the system dataset"
+            Protected => "is not a package's to write"
+
+# Why an index is refused.
+pub enum IndexError
+    Syntax(TomlError)           # it is not TOML
+    UnknownKey(String)
+    Missing(StrView)            # the key that is absent
+    WrongType(StrView)          # the key whose value has the wrong type
+    BadName(String)
+    BadVersion(String)
+    BadSequence(i64)            # not positive
+    BadHash(String)             # the path whose `sha256` is not one
+    BadMode(String)             # the path whose `mode` is not one
+    BadPath(String, PathError)
+    Repeated(String)            # a path that has two files
+    NotReplaced(String)         # a file `replaces` does not name
+    NoFile(String)              # a path `replaces` names and no file has
+    TooManyFiles(i64)
+    Empty                       # it installs nothing
+
+impl IndexError
+    # One line saying why.
+    pub fn describe(self: @IndexError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) => format_into(@&out, "index is not TOML: {e.message()} at line {e.line}")
+            UnknownKey(k) => format_into(@&out, "index has an unknown key `{k.as_view()}`")
+            Missing(k) => format_into(@&out, "index has no `{k}`")
+            WrongType(k) => format_into(@&out, "index's `{k}` has the wrong type")
+            BadName(n) => format_into(@&out, "`{n.as_view()}` is not a package name")
+            BadVersion(v) => format_into(@&out, "`{v.as_view()}` is not a version")
+            BadSequence(n) => format_into(@&out, "{n} is not a sequence")
+            BadHash(p) => format_into(@&out, "{p.as_view()} has no SHA-256")
+            BadMode(p) => format_into(@&out, "{p.as_view()} has no mode")
+            BadPath(p, why) => format_into(@&out, "`{p.as_view()}` {why.phrase()}")
+            Repeated(p) => format_into(@&out, "{p.as_view()} is listed twice")
+            NotReplaced(p) => format_into(@&out, "{p.as_view()} is not in `replaces`")
+            NoFile(p) => format_into(@&out, "`replaces` names {p.as_view()}, which has no file")
+            TooManyFiles(n) => format_into(@&out, "{n} files, past {MAX_FILES}")
+            Empty => format_into(@&out, "index has no files")
+        out
+
+# One file a package installs.
+pub struct PackageFile
+    path: String                # absolute, in the system dataset
+    digest: [32]u8              # its bytes' SHA-256
+    mode: FileMode
+
+# What a package is and installs.
+pub struct PackageIndex
+    name: String
+    version: String
+    sequence: i64               # rises with every release of `name`
+    files: Vec<PackageFile>
+
+impl PackageIndex
+    # The text parse_index reads back to this index, for a signer.
+    pub fn text(self: @PackageIndex) -> Result<String, TomlWriteError>
+        var replaces: Vec<TomlValue> = vec_new<TomlValue>()
+        var files: Vec<TomlValue> = vec_new<TomlValue>()
+        for i in 0..self.files.len()
+            let file: @PackageFile = @self.files[i]
+            replaces.push(TomlValue.Text(file.path.clone()))
+            var fields: Vec<TomlEntry> = vec_new<TomlEntry>()
+            fields.push(toml_entry("path", TomlValue.Text(file.path.clone())))
+            fields.push(toml_entry("sha256", TomlValue.Text(hex_encode(@file.digest))))
+            fields.push(toml_entry("mode", TomlValue.Text(string_from(file.mode.name()))))
+            files.push(TomlValue.Table(fields))
+        var top: Vec<TomlEntry> = vec_new<TomlEntry>()
+        top.push(toml_entry("name", TomlValue.Text(self.name.clone())))
+        top.push(toml_entry("version", TomlValue.Text(self.version.clone())))
+        top.push(toml_entry("sequence", TomlValue.Integer(self.sequence)))
+        top.push(toml_entry("replaces", TomlValue.Array(replaces)))
+        top.push(toml_entry("file", TomlValue.Array(files)))
+        let doc: TomlDocument = TomlDocument { entries: top }
+        var out: String = string_new()
+        toml_write(@doc, @&out)?
+        Ok(out)
+
+# The index in `bytes`, checked whole.
+pub fn parse_index(bytes: [u8]) -> Result<PackageIndex, IndexError>
+    let doc: TomlDocument = match toml_parse(strview_from_bytes(bytes))
+        Ok(d) => d
+        Err(e) => return Err(IndexError.Syntax(e))
+    check_keys(doc.entries(), @TOP_KEYS)?
+    let name: StrView = text_of(doc.get("name"), "name")?
+    if not is_package_name(name)
+        return Err(IndexError.BadName(string_from(name)))
+    let version: StrView = text_of(doc.get("version"), "version")?
+    if version.is_empty() or version.len > MAX_VERSION_LEN or not is_visible(version)
+        return Err(IndexError.BadVersion(string_from(version)))
+    let counted: @TomlValue = needed(doc.get("sequence"), "sequence")?
+    let number: Option<i64> = counted.get_integer()
+    let sequence: i64 = match number
+        Some(n) => n
+        None => return Err(IndexError.WrongType("sequence"))
+    if sequence < 1
+        return Err(IndexError.BadSequence(sequence))
+    let files: Vec<PackageFile> = parse_files(array_of(doc.get("file"), "file")?)?
+    check_replaces(array_of(doc.get("replaces"), "replaces")?, @files)?
+    Ok(PackageIndex {
+        name: string_from(name), version: string_from(version), sequence: sequence, files: files,
+    })
+
+fn parse_files(tables: [TomlValue]) -> Result<Vec<PackageFile>, IndexError>
+    if tables.len == 0
+        return Err(IndexError.Empty)
+    if tables.len > MAX_FILES
+        return Err(IndexError.TooManyFiles(tables.len))
+    var files: Vec<PackageFile> = vec_new<PackageFile>()
+    for i in 0..tables.len
+        files.push(parse_file(@tables[i])?)
+    Ok(files)
+
+fn parse_file(table: @TomlValue) -> Result<PackageFile, IndexError>
+    if not table.is_table()
+        return Err(IndexError.WrongType("file"))
+    check_keys(table.fields(), @FILE_KEYS)?
+    let path: StrView = text_of(table.get_field("path"), "path")?
+    match check_path(path)
+        Ok(_) => pass
+        Err(why) => return Err(IndexError.BadPath(string_from(path), why))
+    let digest: [32]u8 = match digest_from(text_of(table.get_field("sha256"), "sha256")?)
+        Some(d) => d
+        None => return Err(IndexError.BadHash(string_from(path)))
+    let mode: FileMode = match mode_named(text_of(table.get_field("mode"), "mode")?)
+        Some(m) => m
+        None => return Err(IndexError.BadMode(string_from(path)))
+    Ok(PackageFile { path: string_from(path), digest: digest, mode: mode })
+
+# Ok when `replaces` and `files` name the same paths, no two files one.
+fn check_replaces(replaces: [TomlValue], files: @Vec<PackageFile>) -> Result<(), IndexError>
+    if replaces.len > MAX_FILES
+        return Err(IndexError.TooManyFiles(replaces.len))
+    var listed: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..replaces.len
+        listed.insert(text_of(Some(@replaces[i]), "replaces")?, true)
+    var filed: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..files.len()
+        let path: StrView = files[i].path.as_view()
+        if filed.contains(path)
+            return Err(IndexError.Repeated(string_from(path)))
+        if not listed.contains(path)
+            return Err(IndexError.NotReplaced(string_from(path)))
+        filed.insert(path, true)
+    for i in 0..replaces.len
+        let path: StrView = text_of(Some(@replaces[i]), "replaces")?
+        if not filed.contains(path)
+            return Err(IndexError.NoFile(string_from(path)))
+    Ok(())
+
+# Ok for a path a package may install a file at: absolute, every component a
+# plain name, in one of SYSTEM_DIRS and in none of PROTECTED_DIRS.
+pub fn check_path(path: StrView) -> Result<(), PathError>
+    if not path.starts_with("/") or path.len > MAX_PATH_LEN or not is_visible(path)
+        return Err(PathError.Malformed)
+    var rest: StrView = path.skip(1)
+    loop
+        let end: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(end)
+        if part.is_empty() or part.len > MAX_COMPONENT_LEN or part.eq(".") or part.eq("..")
+            return Err(PathError.Malformed)
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    for dir in PROTECTED_DIRS
+        if path.eq(dir) or path_below(dir, path).is_some()
+            return Err(PathError.Protected)
+    for dir in SYSTEM_DIRS
+        if path_below(dir, path).is_some()
+            return Ok(())
+    Err(PathError.OutsideSystem)
+
+# Whether `name` is a package's: lowercase letters, digits, `-` and `_`, from
+# a letter.
+pub fn is_package_name(name: StrView) -> bool
+    if name.is_empty() or name.len > MAX_NAME_LEN
+        return false
+    if name.get(0) < 'a' or name.get(0) > 'z'
+        return false
+    for b in name
+        let letter: bool = b >= 'a' and b <= 'z'
+        let digit: bool = b >= '0' and b <= '9'
+        if not letter and not digit and b != '-' and b != '_'
+            return false
+    true
+
+fn is_visible(text: StrView) -> bool
+    for b in text
+        if b < FIRST_VISIBLE or b > LAST_VISIBLE
+            return false
+    true
+
+# The 32 bytes `text` spells as 64 lowercase hex digits, or None.
+pub fn digest_from(text: StrView) -> Option<[32]u8>
+    if text.len != DIGEST_HEX_LEN
+        return None
+    var digest: [32]u8 = [0; 32]
+    if hex_decode_into(@digest, text).is_err()
+        return None
+    # One spelling per digest: the decoder takes upper case too
+    if not hex_encode(@digest).eq(text)
+        return None
+    Some(digest)
+
+fn check_keys(entries: [TomlEntry], known: [StrView]) -> Result<(), IndexError>
+    for i in 0..entries.len
+        let key: StrView = entries[i].key.as_view()
+        if not is_among(known, key)
+            return Err(IndexError.UnknownKey(string_from(key)))
+    Ok(())
+
+fn is_among(keys: [StrView], want: StrView) -> bool
+    for key in keys
+        if key.eq(want)
+            return true
+    false
+
+fn needed(value: Option<@TomlValue>, key: StrView) -> Result<@TomlValue, IndexError>
+    match value
+        Some(v) => Ok(v)
+        None => Err(IndexError.Missing(key))
+
+fn text_of(value: Option<@TomlValue>, key: StrView) -> Result<StrView, IndexError>
+    let v: @TomlValue = needed(value, key)?
+    let found: Option<StrView> = v.get_string()
+    match found
+        Some(text) => Ok(text)
+        None => Err(IndexError.WrongType(key))
+
+fn array_of(value: Option<@TomlValue>, key: StrView) -> Result<[TomlValue], IndexError>
+    let v: @TomlValue = needed(value, key)?
+    match *v
+        Array(_) => Ok(v.items())
+        _ => Err(IndexError.WrongType(key))
+
+# `key = value`.
+pub fn toml_entry(key: StrView, value: TomlValue) -> TomlEntry
+    TomlEntry { key: string_from(key), value: value }

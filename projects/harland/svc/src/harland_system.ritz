@@ -1,0 +1,132 @@
+# harland_system: the running Harland as a system pkg_install can update.
+#
+# It reads the running system by the ordinary file calls and stages the clone
+# by ritzlib.dataset's, at STAGED_DIR (docs/ROOT_POOL.md section 3). It needs
+# a DATASET capability with CAP_RIGHT_WRITE: every change is Perm without it.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.dataset { STAGED_DIR, dataset_clone, dataset_discard, dataset_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { path_dirname, read_file_capped }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+import svc_trust { Roots, load_roots }
+
+const DIR_MODE: i32 = 493               # 0755
+
+# A directory a system tree is written under, STAGED_DIR for a staged clone.
+# No link in it is followed: an absolute one would lead into the running
+# system.
+pub struct TreeWriter
+    root: ConfinedRoot
+
+impl TreeWriter
+    pub fn open(dir: StrView) -> Result<TreeWriter, Errno>
+        Ok(TreeWriter { root: confined_root_open(dir)? })
+
+    # SystemTree.write under the directory. NotDir or Loop when a directory of
+    # `path` is a link.
+    pub fn write(
+        self: @TreeWriter, path: StrView, data: [u8], mode: FileMode,
+    ) -> Result<(), Errno>
+        match self.replace(path.skip(1), data, mode)
+            Ok(_) => Ok(())
+            Err(e) => Err(errno_of(e))
+
+    fn replace(
+        self: @TreeWriter, name: StrView, data: [u8], mode: FileMode,
+    ) -> Result<(), ConfineError>
+        self.root.mkdir_all(path_dirname(name), DIR_MODE)?
+        match self.root.remove(name)
+            Ok(_) => pass
+            Err(e) =>
+                match errno_of(e)
+                    NoEnt => pass
+                    _ => return Err(e)
+        var file: Fd = self.root.create_new(name, mode.bits())?
+        let written: Result<(), Errno> = file.write_all(data)
+        # Harland puts a file's bytes in place at its close
+        let closed: Result<(), Errno> = file.close()
+        match written
+            Ok(_) => pass
+            Err(e) => return Err(ConfineError.Io(e))
+        match closed
+            Ok(_) => Ok(())
+            Err(e) => Err(ConfineError.Io(e))
+
+fn errno_of(why: ConfineError) -> Errno
+    match why
+        Io(e) => e
+        Symlink => Errno.Loop
+        NoMem => Errno.NoMem
+        TooLong => Errno.NameTooLong
+        Absolute | Escape | Empty | Nul | Denied => Errno.Inval
+
+# A clone that is staged, and the way into it.
+struct Staged
+    access: CapHandle
+    tree: TreeWriter
+
+# The system this runs on, with the clone it staged.
+pub struct HarlandSystem
+    staged: Option<Staged>
+
+pub fn harland_system_new() -> HarlandSystem
+    HarlandSystem { staged: None }
+
+impl HarlandSystem
+    # Give up the way into the clone, which stays staged.
+    fn leave(self: @&HarlandSystem)
+        match self.staged
+            Some(clone) =>
+                let _ = clone.access.close()
+            None => pass
+        self.staged = None
+
+    fn enter(self: @&HarlandSystem) -> Result<(), Errno>
+        let access: CapHandle = dataset_open()?
+        match TreeWriter.open(STAGED_DIR)
+            Ok(tree) =>
+                self.staged = Some(Staged { access: access, tree: tree })
+                Ok(())
+            Err(e) =>
+                let _ = access.close()
+                Err(e)
+
+# A clone that was staged stays: it is the caller's to confirm or discard.
+impl Drop for HarlandSystem
+    fn drop(self: @&HarlandSystem)
+        self.leave()
+
+impl SystemTree for HarlandSystem
+    fn roots(self: @&HarlandSystem) -> Roots
+        load_roots()
+
+    fn read(self: @&HarlandSystem, path: StrView, max: i64) -> Result<String, Errno>
+        read_file_capped(path, max)
+
+    fn stage(self: @&HarlandSystem, name: StrView) -> Result<(), Errno>
+        dataset_clone(name)?
+        match self.enter()
+            Ok(_) => Ok(())
+            Err(e) =>
+                let _ = dataset_discard()
+                Err(e)
+
+    fn write(
+        self: @&HarlandSystem, path: StrView, data: [u8], mode: FileMode,
+    ) -> Result<(), Errno>
+        match @self.staged
+            Some(clone) => clone.tree.write(path, data, mode)
+            None => Err(Errno.NoEnt)
+
+    # The clone's directory is closed first: an open one keeps it Busy.
+    fn discard(self: @&HarlandSystem) -> Result<(), Errno>
+        self.leave()
+        dataset_discard()

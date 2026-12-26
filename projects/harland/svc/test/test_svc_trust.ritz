@@ -4,19 +4,23 @@
 # are test/fixtures/keys' throwaway TEST keys (test/test_pkg_chain.ritz
 # lists them).
 
+import ritzlib.errno { Errno }
 import ritzlib.fs { read_file, unlink, write_file_bytes }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import cryptosec.ed25519 { Ed25519SecretKey }
 import binary_sig { binary_index, sig_path }
 import pkg_chain { TrustedRoots, parse_key_file, sign_index }
+import pkg_installed { Installed, installed_new, parse_installed }
 import svc_trust {
-    Roots, TrustError, check_signed_binary, read_binary, roots_from, roots_new, verify_binary,
+    Roots, TrustError, check_signed_binary, installed_in, read_binary, roots_from, roots_new,
+    verify_binary,
 }
 
 const KEYS: StrView = "test/fixtures/keys"
@@ -69,7 +73,8 @@ fn dev_signed(service: StrView) -> Vec<u8>
 # fails the calling test if it is trusted.
 [[test_helper]]
 fn refusal(service: StrView, bytes: StrView, signed: [u8], roots: @Roots) -> String
-    match check_signed_binary(service, bytes.as_bytes(), signed, roots, NOW)
+    let none: Installed = installed_new()
+    match check_signed_binary(service, bytes.as_bytes(), signed, roots, @none, NOW)
         Ok(_) =>
             assert false, "the binary is refused"
             string_new()
@@ -87,7 +92,9 @@ fn dev_image() -> Roots
 fn test_a_dev_signed_binary_runs_on_a_development_image() -> i32
     let signed: Vec<u8> = dev_signed("netd")
     let roots: Roots = dev_image()
-    match check_signed_binary("netd", BINARY.as_bytes(), span_from_vec<u8>(@signed), @roots, NOW)
+    let none: Installed = installed_new()
+    let bytes: [u8] = BINARY.as_bytes()
+    match check_signed_binary("netd", bytes, span_from_vec<u8>(@signed), @roots, @none, NOW)
         Ok(_) => pass
         Err(_) =>
             assert false, "the dev-signed binary is trusted"
@@ -144,7 +151,8 @@ fn verify_written(
         Some(bytes) =>
             let _ = write_file_bytes(sig.as_view(), bytes)
         None => pass
-    let got: Result<String, TrustError> = verify_binary(service, path.as_view(), roots)
+    let none: Installed = installed_new()
+    let got: Result<String, TrustError> = verify_binary(service, path.as_view(), roots, @none)
     let _ = unlink(path.as_view())
     let _ = unlink(sig.as_view())
     match got
@@ -195,4 +203,52 @@ fn test_roots_from_reads_each_directory_into_its_own_set() -> i32
             assert false, "a DEV chain through the release roots is refused"
         Err(why) =>
             assert why.as_view().starts_with("signature refused: dev-chain: ")
+    0
+
+# The DEV fixture root key and its cert's sequence, 3.
+const DEV_ROOT_KEY_AT: i64 = 24
+
+# A record in which the DEV root's cert sequence `floor` was installed.
+[[test_helper]]
+fn installed_under(floor: i64) -> Installed
+    let root: String = fixture("root.pub")
+    let root_record: [u8] = root.as_view().as_bytes()
+    let key: String = hex_encode(root_record[DEV_ROOT_KEY_AT..DEV_ROOT_KEY_AT + 32])
+    var text: String = string_new()
+    format_into(@&text, "[[root]]\nkey = \"{key.as_view()}\"\ncert_sequence = {floor}\n")
+    match parse_installed(text.as_view())
+        Ok(record) => record
+        Err(_) =>
+            assert false, "the record reads"
+            installed_new()
+
+[[test]]
+fn test_a_cert_below_the_installed_sequence_is_retired() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let bytes: [u8] = span_from_vec<u8>(@signed)
+    let roots: Roots = dev_image()
+    let same: Installed = installed_under(3)
+    assert check_signed_binary("netd", BINARY.as_bytes(), bytes, @roots, @same, NOW).is_ok()
+    let newer: Installed = installed_under(4)
+    match check_signed_binary("netd", BINARY.as_bytes(), bytes, @roots, @newer, NOW)
+        Ok(_) =>
+            assert false, "the replaced key's signature is refused"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq("signature refused: cert-sequence: release cert 3 is below 4")
+    0
+
+[[test]]
+fn test_only_a_missing_record_is_an_empty_one() -> i32
+    match installed_in(Err(Errno.NoEnt))
+        Ok(record) =>
+            assert record.package("netd").is_none(), "nothing is installed"
+        Err(_) =>
+            assert false, "no record is no failure"
+    match installed_in(Err(Errno.Io))
+        Ok(_) =>
+            assert false, "an unreadable record is refused"
+        Err(e) =>
+            assert e.describe().as_view().eq("/etc/packages/installed.toml is unreadable (EIO)")
+    assert installed_in(Ok(string_from("root = 1\n"))).is_err(), "a damaged record is refused"
     0

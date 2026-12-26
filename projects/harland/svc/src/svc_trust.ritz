@@ -10,11 +10,11 @@
 #                    built for development; through them a DEV chain is
 #                    trusted, which is how such an image is told to allow it
 #
-# open #6012: no installed cert sequence is kept yet, so every cert's
-# sequence passes; the ratchet arrives with the package index (S2).
+# A cert below the highest sequence a package was installed under from the
+# same root is refused (src/pkg_installed.ritz): its release key was replaced.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { file_size, list_dir, path_join, read_file }
+import ritzlib.fs { file_size, list_dir, path_join, read_file, read_file_capped }
 import ritzlib.gvec { Vec }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
@@ -23,6 +23,9 @@ import ritzlib.strview { StrView }
 import ritzlib.time { now }
 import binary_sig { BinaryIndexError, check_binary, sig_path }
 import pkg_chain { ChainError, Policy, TrustedRoots, Verified, trusted_roots_new, verify }
+import pkg_installed {
+    INSTALLED_PATH, Installed, InstalledError, installed_new, parse_installed,
+}
 
 pub const ROOT_DIR: StrView = "/etc/keys/root"
 pub const DEV_ROOT_DIR: StrView = "/etc/keys/dev"
@@ -31,7 +34,9 @@ const ROOT_SUFFIX: StrView = ".pub"
 pub const MAX_BINARY_BYTES: i64 = 67108864
 # More than any signed index verify accepts (pkg_chain's MAX_INDEX_LEN and
 # its envelope).
-const MAX_SIGNATURE_BYTES: i64 = 2097152
+pub const MAX_SIGNATURE_BYTES: i64 = 2097152
+# Far past the record of every package a system has.
+pub const MAX_INSTALLED_BYTES: i64 = 1048576
 
 # Why svcd will not start a binary.
 pub enum TrustError
@@ -41,6 +46,8 @@ pub enum TrustError
     SignatureTooLarge(i64)              # its size, past any signed index's
     Chain(ChainError)                   # the signature's chain does not hold
     Binary(BinaryIndexError)            # the signed index does not vouch for it
+    NoRecord(Errno)                     # the installed record could not be read
+    Record(InstalledError)              # the installed record is not one
 
 impl TrustError
     pub fn describe(self: @TrustError) -> String
@@ -56,6 +63,10 @@ impl TrustError
             Binary(e) =>
                 let why: String = e.describe()
                 format_into(@&out, "signature refused: {why.as_view()}")
+            NoRecord(e) => format_into(@&out, "{INSTALLED_PATH} is unreadable ({e.name()})")
+            Record(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "{INSTALLED_PATH} is not a record: {why.as_view()}")
         out
 
 # The roots svcd trusts: the release ones, and the development ones an
@@ -68,13 +79,12 @@ pub struct Roots
 pub fn roots_new() -> Roots
     Roots { release: trusted_roots_new(), dev: trusted_roots_new() }
 
-# The binary `bytes` may run as `service`: `signed` is its signed index,
-# its chain holds at unix second `now_s` through the release roots (no DEV
-# chain) or the development ones (DEV allowed), and the index names
-# `service` and the SHA-256 of `bytes`.
-pub fn check_signed_binary(
-    service: StrView, bytes: [u8], signed: [u8], roots: @Roots, now_s: u64,
-) -> Result<(), TrustError>
+# `signed`, once its chain holds at unix second `now_s` through the release
+# roots (no DEV chain) or the development ones (DEV allowed), under a cert
+# `installed` has not retired. The index in the result views `signed`.
+pub fn verify_signed(
+    signed: [u8], roots: @Roots, installed: @Installed, now_s: u64,
+) -> Result<Verified, ChainError>
     let release: Policy = Policy { allow_dev: false, now: now_s, min_sequence: 0 }
     let verified: Verified = match verify(signed, @roots.release, release)
         Ok(v) => v
@@ -82,10 +92,21 @@ pub fn check_signed_binary(
             match e
                 UntrustedRoot =>
                     let dev: Policy = Policy { allow_dev: true, now: now_s, min_sequence: 0 }
-                    match verify(signed, @roots.dev, dev)
-                        Ok(v) => v
-                        Err(dev_e) => return Err(TrustError.Chain(dev_e))
-                _ => return Err(TrustError.Chain(e))
+                    verify(signed, @roots.dev, dev)?
+                _ => return Err(e)
+    let floor: u64 = installed.cert_floor(@verified.cert.root_key)
+    if verified.cert.sequence < floor
+        return Err(ChainError.CertSequence(verified.cert.sequence, floor))
+    Ok(verified)
+
+# The binary `bytes` may run as `service`: verify_signed takes `signed`, its
+# signed index, which names `service` and the SHA-256 of `bytes`.
+pub fn check_signed_binary(
+    service: StrView, bytes: [u8], signed: [u8], roots: @Roots, installed: @Installed, now_s: u64,
+) -> Result<(), TrustError>
+    let verified: Verified = match verify_signed(signed, roots, installed, now_s)
+        Ok(v) => v
+        Err(e) => return Err(TrustError.Chain(e))
     match check_binary(verified.index, service, bytes)
         Ok(_) => Ok(())
         Err(e) => Err(TrustError.Binary(e))
@@ -103,8 +124,11 @@ pub fn read_binary(path: StrView) -> Result<String, TrustError>
         Err(e) => Err(TrustError.Unreadable(e))
 
 # The bytes of the binary at `path`, read once and checked as `service`'s
-# against `roots` at the wall clock's now: the caller starts exactly these.
-pub fn verify_binary(service: StrView, path: StrView, roots: @Roots) -> Result<String, TrustError>
+# against `roots` and `installed` at the wall clock's now: the caller starts
+# exactly these.
+pub fn verify_binary(
+    service: StrView, path: StrView, roots: @Roots, installed: @Installed,
+) -> Result<String, TrustError>
     let binary: String = read_binary(path)?
     let sig: String = sig_path(path)
     match file_size(sig.as_view())
@@ -117,8 +141,27 @@ pub fn verify_binary(service: StrView, path: StrView, roots: @Roots) -> Result<S
         Err(e) => return Err(TrustError.NoSignature(e))
     let now_s: u64 = now().tv_sec as u64
     let binary_bytes: [u8] = span_from_strview(binary.as_view())
-    check_signed_binary(service, binary_bytes, span_from_strview(signed.as_view()), roots, now_s)?
+    let signed_bytes: [u8] = span_from_strview(signed.as_view())
+    check_signed_binary(service, binary_bytes, signed_bytes, roots, installed, now_s)?
     Ok(binary)
+
+# The running system's installed record; an empty one when it has none.
+pub fn load_installed() -> Result<Installed, TrustError>
+    installed_in(read_file_capped(INSTALLED_PATH, MAX_INSTALLED_BYTES))
+
+# The record in `read`, the outcome of reading INSTALLED_PATH: an empty one
+# when no such file is there. Any other failure is one, so an unreadable
+# record never passes for an empty one.
+pub fn installed_in(read: Result<String, Errno>) -> Result<Installed, TrustError>
+    let text: String = match read
+        Ok(t) => t
+        Err(e) =>
+            match e
+                NoEnt => return Ok(installed_new())
+                _ => return Err(TrustError.NoRecord(e))
+    match parse_installed(text.as_view())
+        Ok(record) => Ok(record)
+        Err(e) => Err(TrustError.Record(e))
 
 # The image's roots: ROOT_DIR's and DEV_ROOT_DIR's.
 pub fn load_roots() -> Roots

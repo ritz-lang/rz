@@ -1,0 +1,203 @@
+# pkg_installed: what signed packages have put in a system dataset, kept in
+# the dataset itself at INSTALLED_PATH (docs/SUPERVISOR.md section 10):
+#
+#     [[package]]
+#     name = "authd"
+#     version = "0.4.0"
+#     sequence = 1742
+#
+#     [[root]]
+#     key = "<the root key, 64 lowercase hex digits>"
+#     cert_sequence = 3
+#
+# An update writes the new record into the clone beside the files, so the
+# record is always that of the dataset it is in, after a rollback too. The
+# package sequences refuse a downgrade; the cert sequences, one for each root
+# key, retire a release key once its successor has signed a package.
+#
+# Pure: test/test_pkg_installed.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml {
+    TomlDocument, TomlEntry, TomlError, TomlValue, TomlWriteError, toml_parse, toml_write,
+}
+import pkg_chain { ReleaseCert }
+import pkg_index { PackageIndex, digest_from, is_package_name, toml_entry }
+
+pub const INSTALLED_PATH: StrView = "/etc/packages/installed.toml"
+
+const MAX_SEQUENCE: u64 = 0x7fffffffffffffff
+
+# Why a record does not read, or can't be made.
+pub enum InstalledError
+    Syntax(TomlError)
+    Malformed(StrView)          # the key that is unknown, absent or wrong
+    CertSequence(u64)           # a cert's sequence past what the record holds
+    Unwritten(TomlWriteError)
+
+impl InstalledError
+    # One line saying why.
+    pub fn describe(self: @InstalledError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) => format_into(@&out, "not TOML: {e.message()} at line {e.line}")
+            Malformed(key) => format_into(@&out, "its `{key}` is not one")
+            CertSequence(n) => format_into(@&out, "cert sequence {n} is too large")
+            Unwritten(e) => format_into(@&out, "{e.describe().as_view()}")
+        out
+
+# A package that is installed.
+struct InstalledPackage
+    name: String
+    version: String
+    sequence: i64
+
+# The highest cert sequence a root key's packages were installed under.
+struct CertFloor
+    root_key: [32]u8
+    sequence: i64
+
+pub struct Installed
+    packages: Vec<InstalledPackage>
+    floors: Vec<CertFloor>
+
+# The record of a system no package was installed in.
+pub fn installed_new() -> Installed
+    Installed { packages: vec_new<InstalledPackage>(), floors: vec_new<CertFloor>() }
+
+# The record in `text`. Anything it should not have refuses it whole: a
+# record read in part would let an old package or key back in.
+pub fn parse_installed(text: StrView) -> Result<Installed, InstalledError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(InstalledError.Syntax(e))
+    var out: Installed = installed_new()
+    let top: [TomlEntry] = doc.entries()
+    for i in 0..top.len
+        match top[i].key.as_view()
+            "package" => read_packages(@&out, @top[i].value)?
+            "root" => read_floors(@&out, @top[i].value)?
+            _ => return Err(InstalledError.Malformed("top level"))
+    Ok(out)
+
+fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
+    let tables: [TomlValue] = tables_of(value, "package")?
+    for i in 0..tables.len
+        if tables[i].table_len() != 3
+            return Err(InstalledError.Malformed("package"))
+        let name: StrView = text_field(@tables[i], "name")?
+        if not is_package_name(name) or out.package(name).is_some()
+            return Err(InstalledError.Malformed("name"))
+        out.packages.push(InstalledPackage {
+            name: string_from(name),
+            version: string_from(text_field(@tables[i], "version")?),
+            sequence: sequence_field(@tables[i], "sequence")?,
+        })
+    Ok(())
+
+fn read_floors(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
+    let tables: [TomlValue] = tables_of(value, "root")?
+    for i in 0..tables.len
+        if tables[i].table_len() != 2
+            return Err(InstalledError.Malformed("root"))
+        let key: [32]u8 = match digest_from(text_field(@tables[i], "key")?)
+            Some(k) => k
+            None => return Err(InstalledError.Malformed("key"))
+        if out.floor_index(@key).is_some()
+            return Err(InstalledError.Malformed("key"))
+        let sequence: i64 = sequence_field(@tables[i], "cert_sequence")?
+        out.floors.push(CertFloor { root_key: key, sequence: sequence })
+    Ok(())
+
+fn tables_of(value: @TomlValue, key: StrView) -> Result<[TomlValue], InstalledError>
+    match *value
+        Array(_) => Ok(value.items())
+        _ => Err(InstalledError.Malformed(key))
+
+fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, InstalledError>
+    match table.string_field(key)
+        Some(text) => Ok(text)
+        None => Err(InstalledError.Malformed(key))
+
+fn sequence_field(table: @TomlValue, key: StrView) -> Result<i64, InstalledError>
+    match table.get_field(key)
+        Some(v) =>
+            match v.get_integer()
+                Some(n) => if n >= 0 then Ok(n) else Err(InstalledError.Malformed(key))
+                None => Err(InstalledError.Malformed(key))
+        None => Err(InstalledError.Malformed(key))
+
+impl Installed
+    # The sequence of the installed package `name`, or None.
+    pub fn package(self: @Installed, name: StrView) -> Option<i64>
+        for i in 0..self.packages.len()
+            if self.packages[i].name.eq(name)
+                return Some(self.packages[i].sequence)
+        None
+
+    # The lowest cert sequence still accepted from `root_key`: the highest a
+    # package was installed under, 0 before the first.
+    pub fn cert_floor(self: @Installed, root_key: @[32]u8) -> u64
+        match self.floor_index(root_key)
+            Some(i) => self.floors[i].sequence as u64
+            None => 0
+
+    fn floor_index(self: @Installed, root_key: @[32]u8) -> Option<i64>
+        let want: [u8] = root_key
+        for i in 0..self.floors.len()
+            let have: [u8] = @self.floors[i].root_key
+            if have.eq(@want)
+                return Some(i)
+        None
+
+    # Record that `index`, signed under `cert`, is installed. A root's cert
+    # sequence never falls, whatever is installed.
+    pub fn record(
+        self: @&Installed, index: @PackageIndex, cert: @ReleaseCert,
+    ) -> Result<(), InstalledError>
+        if cert.sequence > MAX_SEQUENCE
+            return Err(InstalledError.CertSequence(cert.sequence))
+        let sequence: i64 = cert.sequence as i64
+        match self.floor_index(@cert.root_key)
+            Some(i) =>
+                if sequence > self.floors[i].sequence
+                    self.floors[i].sequence = sequence
+            None => self.floors.push(CertFloor { root_key: cert.root_key, sequence: sequence })
+        for i in 0..self.packages.len()
+            if self.packages[i].name.eq(index.name.as_view())
+                self.packages[i].version = index.version.clone()
+                self.packages[i].sequence = index.sequence
+                return Ok(())
+        self.packages.push(InstalledPackage {
+            name: index.name.clone(), version: index.version.clone(), sequence: index.sequence,
+        })
+        Ok(())
+
+    # The text parse_installed reads back to this record.
+    pub fn text(self: @Installed) -> Result<String, InstalledError>
+        var packages: Vec<TomlValue> = vec_new<TomlValue>()
+        for i in 0..self.packages.len()
+            var fields: Vec<TomlEntry> = vec_new<TomlEntry>()
+            fields.push(toml_entry("name", TomlValue.Text(self.packages[i].name.clone())))
+            fields.push(toml_entry("version", TomlValue.Text(self.packages[i].version.clone())))
+            fields.push(toml_entry("sequence", TomlValue.Integer(self.packages[i].sequence)))
+            packages.push(TomlValue.Table(fields))
+        var roots: Vec<TomlValue> = vec_new<TomlValue>()
+        for i in 0..self.floors.len()
+            var fields: Vec<TomlEntry> = vec_new<TomlEntry>()
+            fields.push(toml_entry("key", TomlValue.Text(hex_encode(@self.floors[i].root_key))))
+            fields.push(toml_entry("cert_sequence", TomlValue.Integer(self.floors[i].sequence)))
+            roots.push(TomlValue.Table(fields))
+        var top: Vec<TomlEntry> = vec_new<TomlEntry>()
+        top.push(toml_entry("package", TomlValue.Array(packages)))
+        top.push(toml_entry("root", TomlValue.Array(roots)))
+        let doc: TomlDocument = TomlDocument { entries: top }
+        var out: String = string_new()
+        match toml_write(@doc, @&out)
+            Ok(_) => Ok(out)
+            Err(e) => Err(InstalledError.Unwritten(e))

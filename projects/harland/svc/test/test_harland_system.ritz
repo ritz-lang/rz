@@ -1,0 +1,127 @@
+# Host tests for the running system's side of an install
+# (src/harland_system.ritz): files are written in a directory as they are in
+# a staged clone, never through a link there, and without the dataset calls,
+# which Linux lacks, nothing is staged.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, hard_link, is_symlink, mkdir_all, read_link, stat, symlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_read, expect_write, sandbox_path }
+import harland_system { HarlandSystem, TreeWriter, harland_system_new }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+
+const PERMISSIONS: i32 = 511
+
+# A directory standing in for a clone's root, removed when it goes.
+struct Tree
+    dir: String
+    writer: TreeWriter
+
+impl Drop for Tree
+    fn drop(self: @&Tree)
+        discard_tree(self.dir.as_view())
+
+[[test_helper]]
+fn tree(name: StrView) -> Tree
+    let dir: String = sandbox_path("tree", name)
+    discard_tree(dir.as_view())
+    assert mkdir_all(dir.as_view()).is_ok(), "the directory is made"
+    match TreeWriter.open(dir.as_view())
+        Ok(writer) => Tree { dir: dir, writer: writer }
+        Err(_) => unreachable("the directory opens")
+
+impl Tree
+    fn at(self: @Tree, path: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.dir.as_view()}{path}")
+        out
+
+    fn write(self: @Tree, path: StrView, text: StrView, mode: FileMode) -> Result<(), Errno>
+        self.writer.write(path, text.as_bytes(), mode)
+
+[[test_helper]]
+fn is_refused(r: Result<(), Errno>, want: Errno)
+    match r
+        Ok(_) =>
+            assert false, "the call is refused"
+        Err(e) =>
+            assert e.code() == want.code(), "with the errno expected"
+
+[[test]]
+fn test_tree_writer_makes_a_file_with_its_directories_and_mode() -> i32
+    let t: Tree = tree("make")
+    assert t.write("/etc/services/a.toml", "a = 1\n", FileMode.Data).is_ok()
+    assert t.write("/bin/a", "a", FileMode.Exec).is_ok()
+    let manifest: String = t.at("/etc/services/a.toml")
+    let tool: String = t.at("/bin/a")
+    assert expect_read(manifest.as_view()).eq("a = 1\n")
+    assert (stat(manifest.as_view()).unwrap().type_mode() & PERMISSIONS) == 420
+    assert (stat(tool.as_view()).unwrap().type_mode() & PERMISSIONS) == 493
+    0
+
+[[test]]
+fn test_tree_writer_replaces_a_file_and_its_mode() -> i32
+    let t: Tree = tree("replace")
+    assert t.write("/bin/a", "a longer one", FileMode.Data).is_ok()
+    assert t.write("/bin/a", "new", FileMode.Exec).is_ok()
+    let tool: String = t.at("/bin/a")
+    assert expect_read(tool.as_view()).eq("new")
+    assert (stat(tool.as_view()).unwrap().type_mode() & PERMISSIONS) == 493
+    0
+
+[[test]]
+fn test_tree_writer_replaces_a_link_and_leaves_its_target() -> i32
+    let t: Tree = tree("link")
+    assert t.write("/bin/real", "real", FileMode.Exec).is_ok()
+    let real: String = t.at("/bin/real")
+    let soft: String = t.at("/bin/soft")
+    let hard: String = t.at("/bin/hard")
+    assert symlink(real.as_view(), soft.as_view()).is_ok()
+    assert hard_link(real.as_view(), hard.as_view()).is_ok()
+    assert t.write("/bin/soft", "new", FileMode.Exec).is_ok()
+    assert t.write("/bin/hard", "new", FileMode.Exec).is_ok()
+    assert expect_read(real.as_view()).eq("real"), "neither wrote through"
+    assert not is_symlink(soft.as_view())
+    assert expect_read(soft.as_view()).eq("new")
+    assert expect_read(hard.as_view()).eq("new")
+    0
+
+[[test]]
+fn test_tree_writer_does_not_follow_a_linked_directory() -> i32
+    let t: Tree = tree("dir")
+    let outside: Tree = tree("outside")
+    let etc: String = t.at("/etc")
+    assert symlink(outside.dir.as_view(), etc.as_view()).is_ok()
+    is_refused(t.write("/etc/a", "a", FileMode.Data), Errno.NotDir)
+    assert stat(outside.at("/a").as_view()).is_err(), "nothing was written there"
+    is_refused(t.write("/../escaped", "a", FileMode.Data), Errno.Inval)
+    0
+
+[[test]]
+fn test_harland_system_stages_nothing_without_the_dataset_calls() -> i32
+    var sys: HarlandSystem = harland_system_new()
+    is_refused(sys.write("/bin/a", "a".as_bytes(), FileMode.Exec), Errno.NoEnt)
+    is_refused(sys.stage("a-1"), Errno.NoSys)
+    is_refused(sys.write("/bin/a", "a".as_bytes(), FileMode.Exec), Errno.NoEnt)
+    is_refused(sys.discard(), Errno.NoSys)
+    0
+
+[[test]]
+fn test_harland_system_reads_the_running_system() -> i32
+    var sys: HarlandSystem = harland_system_new()
+    let path: String = sandbox_path("system", ".txt")
+    expect_write(path.as_view(), "text")
+    let got: Result<String, Errno> = sys.read(path.as_view(), 4)
+    let long: Result<String, Errno> = sys.read(path.as_view(), 3)
+    discard_tree(path.as_view())
+    assert got.unwrap().eq("text")
+    match long
+        Ok(_) =>
+            assert false, "past the limit"
+        Err(e) =>
+            assert e.code() == Errno.FBig.code()
+    0

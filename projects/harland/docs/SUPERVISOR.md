@@ -515,7 +515,8 @@ boot running something else:
    marks S1 and the machine reboots into it, unattended with TPM unlock.
    A boot that does not reach `svcd` ready falls back to S0.
 
-Steps 1, 3 and 5 are built ([ROOT_POOL.md](ROOT_POOL.md) section 3): the
+Step 1's install is built (§10, "What is built"); `updated`, which runs it,
+is S4. Steps 3 and 5 are built ([ROOT_POOL.md](ROOT_POOL.md) section 3): the
 DATASET capability stages, confirms, rolls back and discards a clone of the
 system's dataset, and a confirmed one is on trial for one boot. "`svcd`
 ready" is every service svcd starts up at once for three seconds, or ended
@@ -533,26 +534,60 @@ A package is an **index** and the files it names:
 name = "authd"
 version = "0.4.0"
 sequence = 1742           # rises with every release, never reused
-replaces = ["/bin/authd", "/bin/session", "/etc/services/authd.toml"]
+replaces = ["/bin/authd", "/etc/services/authd.toml"]
 
 [[file]]
 path = "/bin/authd"
+sha256 = "…"              # 64 lowercase hex digits
+mode = "exec"             # 0755; "data" is 0644
+
+[[file]]
+path = "/etc/services/authd.toml"
 sha256 = "…"
-mode = "exec"
+mode = "data"
 ```
+
+On disk it is a directory: the signed index at `index.signed`, and each file
+under `files/` at its path in the system (`files/bin/authd`).
+
+`replaces` and the files name the same paths: a file it leaves out and a
+path with no file are both refused, so a package can't remove a file yet. A
+path is absolute and plain, and under `/bin`, `/lib`, `/share`, `/src`,
+`/test` or `/etc`, the directories the system dataset serves. Two places
+under them are no package's to write: `/etc/keys`, or a stolen release key
+could install a root of its own and outlive its replacement, and
+`/etc/packages`, the installed record.
 
 The index is signed with Ed25519 (`cryptosec`) by a release key. `updated`:
 
 1. checks the release key's chain to the root key (below) and the index's
    signature against that release key **before** it parses the
    index past its header;
-2. refuses a `sequence` at or below the installed one, unless a downgrade
+2. refuses a path outside `replaces`, a path that leaves the clone, and a
+   file in a state dataset;
+3. refuses a `sequence` at or below the installed one, unless a downgrade
    was approved on the prompt (§9.2);
-3. writes each file into the clone, hashing as it writes, and refuses the
-   package on the first mismatch (the clone is discarded, nothing half
-   applied);
-4. refuses a path outside `replaces`, a path that leaves the clone, and a
-   file in a state dataset.
+4. clones the system and writes each file into the clone once its hash
+   holds, and refuses the package on the first mismatch (the clone is
+   discarded, nothing half applied);
+5. writes the new installed record into the clone.
+
+**The installed record** is `/etc/packages/installed.toml`: each package's
+name, version and sequence, and for each root key the highest cert sequence
+a package was installed under. It is in the system dataset, so it is always
+the record of what that dataset holds, and a rollback takes it back with the
+files. A record that can't be read refuses every package.
+
+**What is built** (S2, `harland/svc/src`): the index (`pkg_index.ritz`), the
+record (`pkg_installed.ritz`), the install (`pkg_install.ritz`) and the
+running system's side of it (`harland_system.ritz`), which stages the clone
+with `ritzlib.dataset`. The clone is left staged: confirming it is the
+caller's. Its host tests run the kernel's own dataset code on a RAM disk.
+Nothing on Harland calls it until `updated` (S4).
+
+An install starts from the running system. One staged after another was
+confirmed and before the reboot into it would leave that one out, so
+`updated` must refuse a second until then.
 
 **Decided: a two-tier key chain from the start** (S-D6, #6029), rather
 than a single release key rotated by a package:
@@ -592,10 +627,10 @@ failure, all before it parses a byte of the index: the envelope's length
 is exactly 184 + n + 64; the cert's shape; the cert's root key is a
 trusted root record (whose self-signature holds); the root's signature on
 the cert; the cert's DEV flag equals its root's; a DEV chain only where
-DEV is allowed; `not_before <= now < not_after`; the cert's sequence is at
-least the highest the machine has installed; the release key's signature
-over the envelope. Ed25519 follows cryptosec's verifier: A and R canonical
-and not of small order, s < L.
+DEV is allowed; `not_before <= now < not_after`; the release key's signature
+over the envelope; the cert's sequence is at least the highest installed
+under the same root key. Ed25519 follows cryptosec's verifier: A and R
+canonical and not of small order, s < L.
 
 **Decided with this format** (#6034):
 
@@ -624,9 +659,8 @@ python3 $T rotate-release --root .../root.pub --root-signer file:.../root.key \
     --from .../release.cert --key new.key --out new.cert
 ```
 
-A package installs into a clone, so it needs Goliath's snapshots and
-clones (G3, #5622). Until G3, S2 can be built and tested against a
-directory standing in for the clone; the live swap (S3) waits for G3.
+A package installs into a clone, by Goliath's snapshots and clones
+(G3, #5622).
 
 ## 11. Who may update
 
@@ -730,7 +764,7 @@ The stages:
 | Stage | What | Card |
 |---|---|---|
 | S1 | svcd: manifests, start order, the control channel, health, restart on crash, adoption; init starts and restarts it; resolvd's own loop removed; the kernel service registry (§6) with `ServiceServe` and `ServiceConnect`; resolvd onto it | #6011 |
-| S2 | The package index, Ed25519 verification of the root-to-release chain, writing into a clone (a directory until G3), the DATASET capability | #6012 |
+| S2 | The package index, Ed25519 verification of the root-to-release chain, writing into a clone, the DATASET capability | #6012 |
 | S3 | The swap: standby, `ServiceHandover`, `Activate`/`Drain`, the watch window and rollback; `ServiceConn` in ritzlib; authd's persisted map and request ids. Gate: authd swapped while a session stays logged in, then rolled back | #6013 |
 | S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
 
@@ -761,7 +795,8 @@ svcd starts the service only if `<path>.sig` is a signed index (§10)
 whose chain holds and whose index (`binary_sig.ritz`) names the service
 and the binary's SHA-256; it starts its own copy, `/run/svcd/bin/<n>/<name>`,
 of the bytes it checked, and keeps starting the service from it after a
-crash. `svc swap` checks its binary the same way and starts the same kind
+crash. A cert below the installed record's sequence for its root (§10) is
+refused. `svc swap` checks its binary the same way and starts the same kind
 of copy, once that copy's bytes pass the rehearsal gate; a rehearsal runs a
 copy of the bytes it is recorded against. Roots are the records in
 `/etc/keys/root/` (a DEV chain refused)
@@ -769,8 +804,7 @@ and `/etc/keys/dev/`, which only a development image carries and through
 which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
 --service NAME <binary>` writes `<binary>.sig`. Until the registry (§6)
 and `svcd.admin` (S4), any process may ask: the signature, not the asker,
-decides what runs, and the cert sequence ratchet waits for S2's installed
-state.
+decides what runs.
 
 ## 15. Orchestration: the service states
 

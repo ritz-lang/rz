@@ -1,0 +1,273 @@
+# A machine whose system is a dataset of a root pool on a RAM disk, run by
+# the kernel's own code: fs/system_sets.ritz chooses what boots, and
+# fs/persist.ritz serves the files and stages the clone, as at /staged on
+# Harland.
+
+import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.block_store { BlockDevice }
+import goliath.dataset_item { BootItem }
+import goliath.txg { Committed }
+import goliath.volume { FileHandle, VolumeEntry, VolumeError, VolumeStat }
+import harland.fs.g2 { DiskAccess, KernelVolume, g2_format }
+import harland.fs.open_plan { WriteMode }
+import harland.fs.persist {
+    FileCommit, Persist, RemoveKind, SaveGate, SystemStep, persist_system,
+}
+import harland.fs.system_sets { SystemPool, open_system }
+import pkg_chain { TrustedRoots }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+import svc_trust { DEV_ROOT_DIR, ROOT_DIR, Roots, roots_new }
+
+const POOL_SECTORS: u64 = 40960
+const SECTOR_BYTES: u64 = 512
+const UNLIMITED: i64 = -1
+const DIR_MODE: u32 = 493               # 0755
+const FILE_MODE: u32 = 420              # 0644
+const POOL_BYTES: i64 = 20971520
+const STAGED: StrView = "/staged"
+
+struct RamDisk
+    data: Vec<u8>
+    allowed: i64                        # writes that still land; UNLIMITED for all
+
+fn ram_run(dev: *u8, lba: u64, count: u32) -> Option<[u8]>
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > POOL_SECTORS
+        return None
+    Some(d.data[(lba * SECTOR_BYTES) as i64..((lba + count as u64) * SECTOR_BYTES) as i64])
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                *(buf + i) = disk[i]
+            0
+        None => -5
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.allowed == 0
+        return -5
+    if d.allowed > 0
+        d.allowed -= 1
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                disk[i] = *(buf + i)
+            0
+        None => -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn no_park() -> bool
+    false
+
+fn no_wake()
+    pass
+
+fn clock() -> u64
+    7
+
+[[test_helper]]
+fn worked<T>(r: Result<T, VolumeError>) -> T
+    match r
+        Ok(v) => v
+        Err(why) =>
+            eprint("volume: {why.phrase()}\n")
+            unreachable("the volume call works")
+
+# One boot of the machine. The boxes hold what the kernel points into.
+pub struct KernelSystem
+    disk: Box<RamDisk>
+    dev: Box<BlockDevice>
+    vol: Box<KernelVolume>
+    p: Persist
+    running: String                     # the dataset this boot runs from
+
+# A file of the system a test starts with.
+pub struct SystemFile
+    path: StrView
+    text: StrView
+
+fn ram_device(disk: @Box<RamDisk>) -> Box<BlockDevice>
+    box_new<BlockDevice>(BlockDevice {
+        dev: disk.as_ptr() as *u8, sectors: POOL_SECTORS, read: ram_read, write: ram_write,
+        flush: ram_flush,
+    })
+
+# Every directory above `path`, the topmost first.
+fn parents_of(path: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 1..path.len
+        if path.get(i) == '/'
+            out.push(string_from(path.take(i)))
+    out
+
+# A machine booted from system dataset "base" holding `files`, as `goliath2
+# pack --dataset base` makes one.
+[[test_helper]]
+pub fn kernel_system(files: [SystemFile]) -> KernelSystem
+    let data: Vec<u8> = vec_zeroed<u8>((POOL_SECTORS * SECTOR_BYTES) as i64)
+    let disk: Box<RamDisk> = box_new<RamDisk>(RamDisk { data: data, allowed: UNLIMITED })
+    let dev: Box<BlockDevice> = ram_device(@disk)
+    var vol: KernelVolume = match g2_format(dev.as_ptr(), 1)
+        Ok(v) => v
+        Err(_) => unreachable("the pool formats")
+    let id: u64 = worked(vol.v.create_system_dataset("base", DIR_MODE, 1))
+    worked(vol.v.set_boot(@BootItem { current: id, fallback: None }))
+    worked(vol.v.select(id))
+    for file in files
+        let above: Vec<String> = parents_of(file.path)
+        for i in 0..above.len()
+            if vol.v.stat(above[i].as_view()).is_err()
+                worked(vol.v.make_dir(above[i].as_view(), DIR_MODE, 1))
+        worked(vol.v.write(file.path, file.text.as_bytes(), Some(FILE_MODE), true, 1))
+    worked(vol.v.commit())
+    booted(disk)
+
+# The machine on `disk`, booted.
+[[test_helper]]
+fn booted(disk: Box<RamDisk>) -> KernelSystem
+    let dev: Box<BlockDevice> = ram_device(@disk)
+    let up: SystemPool = match open_system(dev.as_ptr(), DiskAccess.ReadWrite, 1)
+        Ok(found) => found
+        Err(_) => unreachable("the root pool opens")
+    let from: u64 = up.boot.choice.dataset
+    let running: String = up.boot.running.clone()
+    let vol: Box<KernelVolume> = box_new<KernelVolume>(up.vol)
+    let gate: SaveGate = SaveGate { held: false, waits: 0, park: no_park, wake: no_wake }
+    let p: Persist = persist_system(vol.as_ptr(), dev.as_ptr(), from, gate, clock, clock)
+    KernelSystem { disk: disk, dev: dev, vol: vol, p: p, running: running }
+
+impl KernelSystem
+    # The machine after a power cut now, booted again.
+    pub fn rebooted(self: @KernelSystem) -> KernelSystem
+        let data: Vec<u8> = self.disk.data.clone()
+        booted(box_new<RamDisk>(RamDisk { data: data, allowed: UNLIMITED }))
+
+    # From here only the next `writes` disk writes land.
+    pub fn fail_after(self: @&KernelSystem, writes: i64)
+        self.disk.allowed = writes
+
+    # Boot the staged clone next.
+    pub fn confirm(self: @&KernelSystem) -> Result<(), Errno>
+        self.step(SystemStep.Confirm)
+
+    fn step(self: @&KernelSystem, step: SystemStep) -> Result<(), Errno>
+        match self.p.change_system(step)
+            Ok(_) => Ok(())
+            Err(e) => Err(errno_from_raw(e as i32))
+
+    pub fn has_staged(self: @KernelSystem) -> bool
+        self.p.has_staged()
+
+    # The text of the file at `path`, "" when none reads.
+    pub fn text_at(self: @&KernelSystem, path: StrView) -> String
+        self.read(path, POOL_BYTES).unwrap_or(string_new())
+
+    # The permission bits of the file at `path`, 0 when there is none.
+    pub fn mode_at(self: @&KernelSystem, path: StrView) -> u32
+        match self.p.stat(path)
+            Ok(st) => st.mode & 511
+            Err(_) => 0
+
+    # Every file below `dir`, a line each: its path, mode, size and time,
+    # then its bytes.
+    pub fn tree_text(self: @&KernelSystem, dir: StrView) -> String
+        var out: String = string_new()
+        self.add_tree(dir, @&out)
+        out
+
+    fn add_tree(self: @&KernelSystem, dir: StrView, out: @&String)
+        let all: Vec<VolumeEntry> = match self.p.entries(if dir.is_empty() then "/" else dir)
+            Ok(found) => found
+            Err(_) => return
+        for i in 0..all.len()
+            let name: StrView = strview_from_bytes(span_from_vec<u8>(@all[i].name))
+            var path: String = string_new()
+            format_into(@&path, "{dir}/{name}")
+            let st: VolumeStat = all[i].stat
+            format_into(out, "{path.as_view()} {st.mode} {st.size} {st.mtime_ns}\n")
+            out.push_str(self.text_at(path.as_view()).as_view())
+            self.add_tree(path.as_view(), out)
+
+    fn read_open(self: @&KernelSystem, h: @FileHandle, size: i64) -> Result<String, Errno>
+        var bytes: Vec<u8> = vec_zeroed<u8>(size)
+        match self.p.read_at(h, 0, bytes[0..size])
+            Ok(n) =>
+                var out: String = string_new()
+                out.push_span(bytes[0..n])
+                Ok(out)
+            Err(e) => Err(errno_from_raw(e as i32))
+
+    # Trust each root record of `dir` in `into`.
+    fn add_roots(self: @&KernelSystem, dir: StrView, into: @&TrustedRoots)
+        let all: Vec<VolumeEntry> = match self.p.entries(dir)
+            Ok(found) => found
+            Err(_) => return
+        for i in 0..all.len()
+            let name: StrView = strview_from_bytes(span_from_vec<u8>(@all[i].name))
+            var path: String = string_new()
+            format_into(@&path, "{dir}/{name}")
+            let record: String = self.text_at(path.as_view())
+            let _ = into.add(record.as_view().as_bytes())
+
+    # Make the directories above `path`, a path of the staged clone.
+    fn make_parents(self: @&KernelSystem, path: StrView) -> Result<(), Errno>
+        let above: Vec<String> = parents_of(path)
+        # The first is the clone's root itself
+        for i in 1..above.len()
+            match self.p.mkdir(above[i].as_view(), DIR_MODE)
+                Ok(_) => pass
+                Err(e) => return Err(errno_from_raw(e as i32))
+        Ok(())
+
+impl SystemTree for KernelSystem
+    fn roots(self: @&KernelSystem) -> Roots
+        var roots: Roots = roots_new()
+        self.add_roots(ROOT_DIR, @&roots.release)
+        self.add_roots(DEV_ROOT_DIR, @&roots.dev)
+        roots
+
+    fn read(self: @&KernelSystem, path: StrView, max: i64) -> Result<String, Errno>
+        let h: FileHandle = match self.p.open(path)
+            Ok(opened) => opened
+            Err(e) => return Err(errno_from_raw(e as i32))
+        let size: i64 = match self.p.stat_handle(@h)
+            Ok(st) => st.size as i64
+            Err(_) => max + 1
+        var got: Result<String, Errno> = Err(Errno.FBig)
+        if size <= max
+            got = self.read_open(@h, size)
+        let _ = self.p.close(h)
+        got
+
+    fn stage(self: @&KernelSystem, name: StrView) -> Result<(), Errno>
+        self.step(SystemStep.Clone(name))
+
+    fn write(
+        self: @&KernelSystem, path: StrView, data: [u8], mode: FileMode,
+    ) -> Result<(), Errno>
+        var at: String = string_new()
+        format_into(@&at, "{STAGED}{path}")
+        self.make_parents(at.as_view())?
+        let _ = self.p.remove(at.as_view(), RemoveKind.File)
+        let c: FileCommit = FileCommit {
+            path: at.as_view(), data: data, mode: WriteMode.Set(mode.bits() as u32), mtime: 9,
+            excl: true,
+        }
+        match self.p.write_file(@c)
+            Ok(_) => Ok(())
+            Err(e) => Err(errno_from_raw(e as i32))
+
+    fn discard(self: @&KernelSystem) -> Result<(), Errno>
+        self.step(SystemStep.Discard)

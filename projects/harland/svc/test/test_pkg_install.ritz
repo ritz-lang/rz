@@ -1,0 +1,337 @@
+# Host tests for installing a signed package (src/pkg_install.ritz) into a
+# machine whose system is a dataset on a RAM disk (test/support/
+# kernel_system.ritz): a good one lands in the clone and the running system
+# keeps every byte, and anything else is refused by name with no clone left.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir, symlink, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, expect_exec }
+import pkg_index { FileMode, PackageIndex }
+import pkg_install { Downgrade, InstallError, PackageDir, SystemTree, install_package }
+import pkg_installed { INSTALLED_PATH }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages { NOW, TestPackage, key_fixture, package_new, signed_by_dev }
+
+const TOOL: StrView = "/bin/authd"
+const MANIFEST: StrView = "/etc/services/authd.toml"
+const DEV_ROOT: StrView = "/etc/keys/dev/root.pub"
+const STAGED_TOOL: StrView = "/staged/bin/authd"
+const UNTRUSTED: StrView = "signature refused: untrusted-root: the cert's root is not trusted here"
+# Past every write of an install.
+const MANY_WRITES: i64 = 400
+
+# A machine that trusts the DEV root, with an old authd.
+[[test_helper]]
+fn dev_machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files1: [3]SystemFile = [
+        SystemFile { path: TOOL, text: "old authd" },
+        SystemFile { path: "/bin/ls", text: "ls" },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+    ]
+    kernel_system(@files1)
+
+# Release `sequence` of authd, signed: a new binary and a manifest.
+[[test_helper]]
+fn authd(sequence: i64) -> TestPackage
+    var p: TestPackage = package_new("authd", sequence)
+    p.add(TOOL, "new authd", FileMode.Exec)
+    p.add(MANIFEST, "name = \"authd\"\n", FileMode.Data)
+    p.sign()
+    p
+
+fn install(
+    m: @&KernelSystem, p: @TestPackage, downgrade: Downgrade,
+) -> Result<PackageIndex, InstallError>
+    let dir: PackageDir = p.opened()
+    install_package<KernelSystem>(m, @dir, downgrade, NOW)
+
+[[test_helper]]
+fn installs(m: @&KernelSystem, p: @TestPackage)
+    match install(m, p, Downgrade.Refused)
+        Ok(_) => pass
+        Err(why) =>
+            eprint("refused: {why.describe().as_view()}\n")
+            assert false, "the package installs"
+
+# `p` is refused as `want` says, no clone is left, and what runs is as it was.
+[[test_helper]]
+fn refuses(m: @&KernelSystem, p: @TestPackage, want: StrView)
+    let before: String = m.tree_text("")
+    match install(m, p, Downgrade.Refused)
+        Ok(_) =>
+            assert false, "the package is refused"
+        Err(why) =>
+            let said: String = why.describe()
+            if not said.as_view().eq(want)
+                eprint("refused: {said.as_view()}\n")
+            assert said.as_view().eq(want), "for the expected reason"
+    assert not m.has_staged(), "no clone is left"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+
+# `m` rebooted into its staged clone.
+[[test_helper]]
+fn updated(m: @&KernelSystem) -> KernelSystem
+    assert m.confirm().is_ok(), "the clone is confirmed"
+    m.rebooted()
+
+[[test]]
+fn test_install_puts_a_package_in_the_clone_and_leaves_what_runs() -> i32
+    var m: KernelSystem = dev_machine()
+    let before: String = m.tree_text("")
+    assert before.as_view().contains("old authd"), "the listing has the bytes"
+    let release1: TestPackage = authd(7)
+    match install(@&m, @release1, Downgrade.Refused)
+        Ok(index) =>
+            assert index.name.eq("authd") and index.sequence == 7
+        Err(_) =>
+            assert false, "the package installs"
+    assert m.has_staged(), "the clone waits to be confirmed"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+    assert m.text_at(STAGED_TOOL).eq("new authd")
+    assert m.mode_at(STAGED_TOOL) == 493
+    assert m.text_at("/staged/etc/services/authd.toml").eq("name = \"authd\"\n")
+    assert m.mode_at("/staged/etc/services/authd.toml") == 420
+    assert m.text_at("/staged/bin/ls").eq("ls"), "the rest is the running system's"
+    var next: KernelSystem = updated(@&m)
+    assert next.running.eq("authd-7"), "the next boot runs the clone"
+    assert next.text_at(TOOL).eq("new authd")
+    0
+
+[[test]]
+fn test_install_leaves_a_clone_nobody_confirms_to_the_next_boot() -> i32
+    var m: KernelSystem = dev_machine()
+    let release2: TestPackage = authd(7)
+    installs(@&m, @release2)
+    var next: KernelSystem = m.rebooted()
+    assert next.running.eq("base")
+    assert next.text_at(TOOL).eq("old authd")
+    assert next.text_at(INSTALLED_PATH).as_view().is_empty(), "nothing was installed"
+    let release3: TestPackage = authd(7)
+    installs(@&next, @release3)
+    0
+
+[[test]]
+fn test_install_refuses_a_bad_signature() -> i32
+    var m: KernelSystem = dev_machine()
+    let p: TestPackage = authd(7)
+    let text: String = p.index.text().unwrap()
+    var signed: Vec<u8> = signed_by_dev(text.as_view())
+    let last: i64 = signed.len() - 1
+    signed[last] = signed[last] ^ 1
+    p.put_index(span_from_vec<u8>(@signed))
+    refuses(@&m, @p, "signature refused: index-signature: the release key's signature")
+    signed[last] = signed[last] ^ 1
+    # A byte of the index itself, past the head and the cert
+    signed[200] = signed[200] ^ 1
+    p.put_index(span_from_vec<u8>(@signed))
+    refuses(@&m, @p, "signature refused: index-signature: the release key's signature")
+    signed[200] = signed[200] ^ 1
+    p.put_index(span_from_vec<u8>(@signed))
+    installs(@&m, @p)
+    0
+
+[[test]]
+fn test_install_trusts_only_the_running_systems_keys() -> i32
+    let root: String = key_fixture("root.pub")
+    let other: String = key_fixture("prod_root.pub")
+    let files2: [1]SystemFile = [SystemFile { path: TOOL, text: "old" }]
+    var bare: KernelSystem = kernel_system(@files2)
+    let release4: TestPackage = authd(7)
+    refuses(@&bare, @release4, UNTRUSTED)
+    let files3: [1]SystemFile = [
+        SystemFile { path: "/etc/keys/root/prod.pub", text: other.as_view() },
+    ]
+    var prod: KernelSystem = kernel_system(@files3)
+    let release5: TestPackage = authd(7)
+    refuses(@&prod, @release5, UNTRUSTED)
+    let files4: [1]SystemFile = [
+        SystemFile { path: "/etc/keys/root/root.pub", text: root.as_view() },
+    ]
+    var dev_as_release: KernelSystem = kernel_system(@files4)
+    let dev: StrView = "signature refused: dev-chain: signed by the insecure development root"
+    let release6: TestPackage = authd(7)
+    refuses(@&dev_as_release, @release6, dev)
+    0
+
+[[test]]
+fn test_install_refuses_a_tampered_file() -> i32
+    var m: KernelSystem = dev_machine()
+    var p: TestPackage = authd(7)
+    p.give(TOOL, "new authe")
+    refuses(@&m, @p, "/bin/authd is not the file signed")
+    p.give(TOOL, "new authd")
+    p.give(MANIFEST, "name = \"authd\"\ncaps = \"all\"\n")
+    refuses(@&m, @p, "/etc/services/authd.toml is not the file signed")
+    p.give(MANIFEST, "name = \"authd\"\n")
+    installs(@&m, @p)
+    0
+
+[[test]]
+fn test_install_reads_nothing_outside_the_package() -> i32
+    var m: KernelSystem = dev_machine()
+    let p: TestPackage = authd(7)
+    var tool: String = string_new()
+    format_into(@&tool, "{p.dir.as_view()}/files/bin/authd")
+    assert unlink(tool.as_view()).is_ok()
+    refuses(@&m, @p, "/bin/authd: No such file or directory")
+    assert symlink("/etc/hostname", tool.as_view()).is_ok()
+    match install(@&m, @p, Downgrade.Refused)
+        Ok(_) =>
+            assert false, "a link in the package is refused"
+        Err(why) =>
+            match why
+                NoFile(path, _) =>
+                    assert path.eq(TOOL)
+                _ =>
+                    assert false, "for the file it can't give"
+    assert not m.has_staged()
+    0
+
+# Opening a FIFO nobody writes to would wait for ever.
+[[test]]
+fn test_install_refuses_a_fifo_or_a_directory_for_a_file() -> i32
+    var m: KernelSystem = dev_machine()
+    let p: TestPackage = authd(7)
+    var tool: String = string_new()
+    format_into(@&tool, "{p.dir.as_view()}/files/bin/authd")
+    assert unlink(tool.as_view()).is_ok()
+    let args: [1]StrView = [tool.as_view()]
+    let made: Captured = expect_exec("/usr/bin/mkfifo", @args, span_empty<StrView>(), "")
+    assert made.status.success(), "mkfifo"
+    refuses(@&m, @p, "/bin/authd: Invalid argument")
+    assert unlink(tool.as_view()).is_ok()
+    assert mkdir(tool.as_view(), 493).is_ok()
+    refuses(@&m, @p, "/bin/authd: Is a directory")
+    0
+
+[[test]]
+fn test_install_refuses_a_package_with_no_index() -> i32
+    var m: KernelSystem = dev_machine()
+    var p: TestPackage = package_new("authd", 7)
+    p.add(TOOL, "new authd", FileMode.Exec)
+    refuses(@&m, @p, "index.signed: No such file or directory")
+    0
+
+[[test]]
+fn test_install_refuses_a_signed_index_that_reaches_for_the_keys() -> i32
+    var m: KernelSystem = dev_machine()
+    var p: TestPackage = package_new("authd", 7)
+    p.add("/etc/keys/root/mine.pub", "a root key", FileMode.Data)
+    p.sign()
+    refuses(@&m, @p, "`/etc/keys/root/mine.pub` is not a package's to write")
+    0
+
+[[test]]
+fn test_install_refuses_a_sequence_that_does_not_rise() -> i32
+    var m: KernelSystem = dev_machine()
+    let release7: TestPackage = authd(7)
+    installs(@&m, @release7)
+    var second: KernelSystem = updated(@&m)
+    let release8: TestPackage = authd(7)
+    refuses(@&second, @release8, "sequence 7 is not above the installed 7")
+    let release9: TestPackage = authd(6)
+    refuses(@&second, @release9, "sequence 6 is not above the installed 7")
+    var other: TestPackage = package_new("netd", 1)
+    other.add("/bin/netd", "netd", FileMode.Exec)
+    other.sign()
+    installs(@&second, @other)
+    let record: String = second.text_at("/staged/etc/packages/installed.toml")
+    assert record.as_view().contains("\"authd\"") and record.as_view().contains("\"netd\"")
+    0
+
+[[test]]
+fn test_install_takes_an_approved_downgrade() -> i32
+    var m: KernelSystem = dev_machine()
+    let release10: TestPackage = authd(7)
+    installs(@&m, @release10)
+    var second: KernelSystem = updated(@&m)
+    assert second.confirm().is_err(), "nothing is staged"
+    let release11: TestPackage = authd(6)
+    assert install(@&second, @release11, Downgrade.Approved).is_ok(), "the user said so"
+    assert second.text_at(STAGED_TOOL).eq("new authd")
+    0
+
+[[test]]
+fn test_install_refuses_a_retired_release_key_and_a_damaged_record() -> i32
+    let root: String = key_fixture("root.pub")
+    let root_record: [u8] = root.as_view().as_bytes()
+    let key: String = hex_encode(root_record[24..56])
+    var record: String = string_new()
+    format_into(@&record, "[[root]]\nkey = \"{key.as_view()}\"\ncert_sequence = 4\n")
+    let files5: [2]SystemFile = [
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+        SystemFile { path: INSTALLED_PATH, text: record.as_view() },
+    ]
+    var retired: KernelSystem = kernel_system(@files5)
+    let old: StrView = "signature refused: cert-sequence: release cert 3 is below 4"
+    let release12: TestPackage = authd(7)
+    refuses(@&retired, @release12, old)
+    let files6: [2]SystemFile = [
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+        SystemFile { path: INSTALLED_PATH, text: "root = 4\n" },
+    ]
+    var damaged: KernelSystem = kernel_system(@files6)
+    let bad: StrView = "/etc/packages/installed.toml is not a record: its `root` is not one"
+    let release13: TestPackage = authd(7)
+    refuses(@&damaged, @release13, bad)
+    0
+
+# A path below a file can't be written: the clone goes, with the file
+# written before it.
+[[test]]
+fn test_install_discards_the_clone_when_a_file_is_not_written() -> i32
+    var m: KernelSystem = dev_machine()
+    var p: TestPackage = package_new("authd", 7)
+    p.add(TOOL, "new authd", FileMode.Exec)
+    p.add("/bin/ls/more", "x", FileMode.Exec)
+    p.sign()
+    refuses(@&m, @p, "/bin/ls/more was not written (EEXIST)")
+    let release14: TestPackage = authd(7)
+    installs(@&m, @release14)
+    0
+
+[[test]]
+fn test_install_leaves_a_clone_it_did_not_stage() -> i32
+    var m: KernelSystem = dev_machine()
+    assert m.stage("mine").is_ok()
+    let release15: TestPackage = authd(7)
+    match install(@&m, @release15, Downgrade.Refused)
+        Ok(_) =>
+            assert false, "one clone at a time"
+        Err(why) =>
+            assert why.describe().as_view().eq("the system could not be cloned (EBUSY)")
+    assert m.has_staged(), "the other clone stays"
+    assert m.text_at(STAGED_TOOL).eq("old authd")
+    0
+
+# Whichever disk write is the last to land, the next boot runs the old
+# system or the whole new one.
+[[test]]
+fn test_install_is_whole_or_absent_at_every_failed_write() -> i32
+    let p: TestPackage = authd(7)
+    var installed: i64 = 0
+    for writes in 0..MANY_WRITES
+        var m: KernelSystem = dev_machine()
+        m.fail_after(writes)
+        if install(@&m, @p, Downgrade.Refused).is_ok()
+            let _ = m.confirm()
+        var next: KernelSystem = m.rebooted()
+        let recorded: bool = not next.text_at(INSTALLED_PATH).as_view().is_empty()
+        if next.running.eq("base")
+            assert next.text_at(TOOL).eq("old authd") and not recorded, "the old system"
+        else
+            assert next.text_at(TOOL).eq("new authd") and recorded, "the new one"
+            assert next.text_at(MANIFEST).eq("name = \"authd\"\n"), "all of it"
+            installed += 1
+            if installed == 3
+                return 0
+    assert false, "enough writes install it"
+    0

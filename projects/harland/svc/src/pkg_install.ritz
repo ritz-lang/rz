@@ -1,0 +1,211 @@
+# pkg_install: a signed package into a clone of the system
+# (docs/SUPERVISOR.md sections 9.3 and 10).
+#
+# A package is a directory: its signed index at INDEX_NAME, and each file the
+# index names under FILES_DIR at its path in the system. install_package
+# checks the index against the running system's keys and installed record,
+# clones the system, writes each file into the clone once its hash holds, and
+# records the package there. What runs is never written. On any failure the
+# clone is discarded, so a package is installed whole or not at all. Booting
+# the clone is a separate act, the caller's (ritzlib.dataset's confirm).
+#
+# The system is behind SystemTree: harland_system.ritz is the one this runs
+# on, and in test/ it is the kernel's own datasets on a RAM disk.
+
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { mode_is_dir, mode_is_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
+import pkg_chain { ChainError, Verified }
+import pkg_index { FileMode, IndexError, PackageFile, PackageIndex, parse_index }
+import pkg_installed { INSTALLED_PATH, Installed, InstalledError }
+import svc_trust {
+    MAX_BINARY_BYTES, MAX_INSTALLED_BYTES, MAX_SIGNATURE_BYTES, Roots, TrustError, installed_in,
+    verify_signed,
+}
+
+pub const INDEX_NAME: StrView = "index.signed"
+pub const FILES_DIR: StrView = "files"
+const READ_PIECE: i64 = 16384
+
+# Why a package was not installed.
+pub enum InstallError
+    NoIndex(ConfineError)               # INDEX_NAME could not be read
+    Record(TrustError)                  # the running system's installed record could not
+    Chain(ChainError)                   # the index's signature does not hold here
+    Index(IndexError)                   # the signed index is not a package's
+    NotNewer(i64, i64)                  # the package's sequence, and the installed one
+    NextRecord(InstalledError)          # what it installs can't be recorded
+    Clone(Errno)                        # the system could not be cloned
+    NoFile(String, ConfineError)        # the path of a file the package can't give
+    HashMismatch(String)                # the path of a file that is not the one signed
+    Write(String, Errno)                # the path that could not be written in the clone
+
+impl InstallError
+    # One line saying why.
+    pub fn describe(self: @InstallError) -> String
+        var out: String = string_new()
+        match *self
+            NoIndex(e) => format_into(@&out, "{INDEX_NAME}: {e.describe().as_view()}")
+            Record(e) => format_into(@&out, "{e.describe().as_view()}")
+            Chain(e) => format_into(@&out, "signature refused: {e.describe().as_view()}")
+            Index(e) => format_into(@&out, "{e.describe().as_view()}")
+            NotNewer(sequence, installed) =>
+                format_into(@&out, "sequence {sequence} is not above the installed {installed}")
+            NextRecord(e) => format_into(@&out, "{e.describe().as_view()}")
+            Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
+            NoFile(p, e) => format_into(@&out, "{p.as_view()}: {e.describe().as_view()}")
+            HashMismatch(p) => format_into(@&out, "{p.as_view()} is not the file signed")
+            Write(p, e) => format_into(@&out, "{p.as_view()} was not written ({e.name()})")
+        out
+
+# Whether a package at or below the installed sequence may be installed.
+pub enum Downgrade
+    Refused
+    Approved                            # the user said so on the trusted prompt
+
+# A system whose dataset can be cloned. Paths are the system's, "/bin/authd".
+pub trait SystemTree
+    # The keys the running system trusts.
+    fn roots(self: @&Self) -> Roots
+    # The bytes of the running system's file at `path`, at most `max`; NoEnt
+    # when there is none.
+    fn read(self: @&Self, path: StrView, max: i64) -> Result<String, Errno>
+    # Stage a clone of the running system as `name`.
+    fn stage(self: @&Self, name: StrView) -> Result<(), Errno>
+    # Make `path` in the clone a file of its own holding `data`, with its
+    # directories. What was there, a link included, is replaced and not
+    # written through.
+    fn write(self: @&Self, path: StrView, data: [u8], mode: FileMode) -> Result<(), Errno>
+    # Remove the clone.
+    fn discard(self: @&Self) -> Result<(), Errno>
+
+# A package on disk. Nothing outside its directory is read, whatever a path
+# or a link in it says.
+pub struct PackageDir
+    root: ConfinedRoot
+
+impl PackageDir
+    pub fn open(path: StrView) -> Result<PackageDir, Errno>
+        Ok(PackageDir { root: confined_root_open(path)? })
+
+    # The bytes of the regular file at `name` in the package, at most `max`:
+    # Io(FBig) past that, Io(IsDir) or Io(Inval) for what is no such file.
+    fn read(self: @PackageDir, name: StrView, max: i64) -> Result<String, ConfineError>
+        # O_NONBLOCK: opening a FIFO nobody writes to returns at once
+        var file: Fd = self.root.open_file(name, O_RDONLY | O_NONBLOCK)?
+        defer file.close_quiet()
+        match read_capped(@file, max)
+            Ok(bytes) => Ok(bytes)
+            Err(e) => Err(ConfineError.Io(e))
+
+fn read_capped(file: @Fd, max: i64) -> Result<String, Errno>
+    let st: Stat = file.stat()?
+    let mode: i32 = st.type_mode()
+    if mode_is_dir(mode)
+        return Err(Errno.IsDir)
+    if not mode_is_file(mode)
+        return Err(Errno.Inval)
+    if st.byte_size() > max
+        return Err(Errno.FBig)
+    var out: String = string_new()
+    var piece: [READ_PIECE]u8 = [0; READ_PIECE]
+    let buf: [u8] = @piece
+    loop
+        let n: i64 = file.read(buf)?
+        if n == 0
+            return Ok(out)
+        # It may have grown since the stat
+        if n > max - out.len()
+            return Err(Errno.FBig)
+        if not out.push_span(buf[0..n])
+            return Err(Errno.NoMem)
+
+# Install `package` into a new clone of `sys`, named `<name>-<sequence>`, at
+# unix second `now_s`: what it was. The clone is left staged, not confirmed.
+# On Err there is no clone, and nothing changed.
+pub fn install_package<S: SystemTree>(
+    sys: @&S, package: @PackageDir, downgrade: Downgrade, now_s: u64,
+) -> Result<PackageIndex, InstallError>
+    let signed: String = match package.read(INDEX_NAME, MAX_SIGNATURE_BYTES)
+        Ok(bytes) => bytes
+        Err(e) => return Err(InstallError.NoIndex(e))
+    var record: Installed = match installed_in(sys.read(INSTALLED_PATH, MAX_INSTALLED_BYTES))
+        Ok(found) => found
+        Err(e) => return Err(InstallError.Record(e))
+    let roots: Roots = sys.roots()
+    let verified: Verified = match verify_signed(
+        signed.as_view().as_bytes(), @roots, @record, now_s,
+    )
+        Ok(v) => v
+        Err(e) => return Err(InstallError.Chain(e))
+    let index: PackageIndex = match parse_index(verified.index)
+        Ok(i) => i
+        Err(e) => return Err(InstallError.Index(e))
+    check_newer(@index, @record, downgrade)?
+    match record.record(@index, @verified.cert)
+        Ok(_) => pass
+        Err(e) => return Err(InstallError.NextRecord(e))
+    let next: String = match record.text()
+        Ok(text) => text
+        Err(e) => return Err(InstallError.NextRecord(e))
+
+    var clone: String = string_new()
+    format_into(@&clone, "{index.name.as_view()}-{index.sequence}")
+    match sys.stage(clone.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(InstallError.Clone(e))
+    match fill_clone(sys, package, @index, next.as_view())
+        Ok(_) => Ok(index)
+        Err(why) =>
+            # A clone that stays is never booted: nobody confirms it, and the
+            # next boot removes it
+            let _ = sys.discard()
+            Err(why)
+
+fn check_newer(
+    index: @PackageIndex, record: @Installed, downgrade: Downgrade,
+) -> Result<(), InstallError>
+    let installed: i64 = match record.package(index.name.as_view())
+        Some(sequence) => sequence
+        None => return Ok(())
+    match downgrade
+        Refused =>
+            if index.sequence <= installed
+                return Err(InstallError.NotNewer(index.sequence, installed))
+            Ok(())
+        Approved => Ok(())
+
+# Write each of the package's files into the staged clone, then the record.
+fn fill_clone<S: SystemTree>(
+    sys: @&S, package: @PackageDir, index: @PackageIndex, record: StrView,
+) -> Result<(), InstallError>
+    for i in 0..index.files.len()
+        copy_file_in<S>(sys, package, @index.files[i])?
+    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
+        Ok(_) => Ok(())
+        Err(e) => Err(InstallError.Write(string_from(INSTALLED_PATH), e))
+
+fn copy_file_in<S: SystemTree>(
+    sys: @&S, package: @PackageDir, file: @PackageFile,
+) -> Result<(), InstallError>
+    var name: String = string_new()
+    format_into(@&name, "{FILES_DIR}{file.path.as_view()}")
+    let bytes: String = match package.read(name.as_view(), MAX_BINARY_BYTES)
+        Ok(b) => b
+        Err(e) => return Err(InstallError.NoFile(file.path.clone(), e))
+    let data: [u8] = bytes.as_view().as_bytes()
+    let digest: [32]u8 = sha256_digest(data)
+    let got: [u8] = @digest
+    let want: [u8] = @file.digest
+    if not got.eq(@want)
+        return Err(InstallError.HashMismatch(file.path.clone()))
+    match sys.write(file.path.as_view(), data, file.mode)
+        Ok(_) => Ok(())
+        Err(e) => Err(InstallError.Write(file.path.clone(), e))
