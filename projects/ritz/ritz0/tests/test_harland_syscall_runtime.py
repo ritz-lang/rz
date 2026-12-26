@@ -145,6 +145,8 @@ AREAS = {
             "net_addr_register", "net_addr_snapshot", "net_service_exited",
             # NetPublishAsync (236): NetPublish's fire-and-forget twin.
             "sys_net_publish_async_handler", "net_publish_for_async", "net_publish_serve"],
+    # FileStart (0x124): a file call that does not wait for the disk.
+    "filestart": ["sys_file_start_handler"],
     # Poll (7): the console's timed read.
     "poll": ["sys_poll_handler"],
     # SmpUser (253) and SmpUserLocal (252): the smp-user boot test.
@@ -414,8 +416,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
     # TraceAttach and TraceDetach (0xB18, 0xB19); 170 with JobSetLimits
     # (0x211, a job's memory, CPU and process limits); 171 with GroupKill
-    # (0x212, a spawn's group ended by its creator).
-    assert len(regs) == 171, regs
+    # (0x212, a spawn's group ended by its creator); 172 with FileStart
+    # (0x124, a file call that does not wait for the disk).
+    assert len(regs) == 172, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

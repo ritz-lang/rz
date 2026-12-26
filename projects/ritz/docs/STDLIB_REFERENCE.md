@@ -5060,6 +5060,8 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.sendfile(out, offset, count)` | `fn(out: @Fd, offset: i64, count: i64) -> Result<i64, Errno>` | sendfile(2): up to `count` bytes of `f` from `offset` to `out`, in the kernel; `Ok` = bytes sent, `Ok(0)` at EOF; `f`'s own offset doesn't move |
 | `f.set_nonblocking(on)` | `fn(on: bool) -> Result<(), Errno>` | Set or clear `O_NONBLOCK` (fcntl(2)), other flags kept; it belongs to the open file, so a dup changes too |
 | `f.is_nonblocking()` | `fn() -> Result<bool, Errno>` | Is `O_NONBLOCK` set? |
+| `f.can_read()` | `fn() -> Result<bool, Errno>` | Is it open for reading (`F_GETFL`)? False for a pipe's write end; `Err(BadF)` for no open file |
+| `f.can_write()` | `fn() -> Result<bool, Errno>` | Is it open for writing? False for a pipe's read end; `Err(BadF)` for no open file |
 | `f.try_read(buf)` | `fn(buf: Span<u8>) -> Result<TryRead, Errno>` | One read on a nonblocking Fd: `Ok(Data(n))`, `Ok(Eof)`, `Ok(WouldBlock)` (EAGAIN: poll for `POLLIN`), else `Err` (AGAST #4815) |
 | `f.try_write(data)` | `fn(data: Span<u8>) -> Result<TryWrite, Errno>` | One write on a nonblocking Fd: `Ok(Wrote(n))`, possibly short, `Ok(WouldBlock)` when full (poll for `POLLOUT`); `Err(Pipe)` once the reader is gone, with SIGPIPE blocked or ignored |
 | `f.raw()` | `fn() -> i32` | The number, for a kernel-ABI hand-off (poll, io_uring); ownership stays |

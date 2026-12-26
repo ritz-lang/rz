@@ -1,0 +1,122 @@
+# The operations handed to the pool's thread, and who still wants each
+#
+# An operation is queued, run once by the thread, and then done. Two may
+# want what it left: the open file it is on, whose position it moved, and
+# the fds that stand for it. The last to let go gets the operation back, to
+# free. One let go of early still runs, as a write under way does when its
+# process is killed: finish gives that one back.
+#
+# Pure, so test/test_op_table.ritz runs it. The BSP's alone.
+
+import ritzlib.option { Option }
+
+# Operations held at once, over every process.
+pub const OPS_MAX: i64 = 64
+# Of those, how many one process may have: the rest are for the others,
+# whatever it leaves uncollected.
+pub const OWNER_OPS_MAX: i64 = 32
+
+enum Stage
+    Free
+    Queued(u64)                 # its place in the order they were added
+    Running
+    Done
+
+struct OpRow<T>
+    stage: Stage
+    file: bool                  # its open file has yet to take what it left
+    fds: i32                    # the fds that stand for it
+    owner: u32                  # the pid that added it
+    op: T
+
+# `T` names an operation: a copyable handle its owner frees.
+pub struct OpTable<T>
+    rows: [OPS_MAX]OpRow<T>
+    added: u64                  # how many were ever added
+
+impl<T> OpTable<T>
+    # Queue process `owner`'s `op` for its open file and one fd: its id, or
+    # None when OPS_MAX are held, or OWNER_OPS_MAX of that process's.
+    pub fn add(self: @&OpTable<T>, op: T, owner: u32) -> Option<i32>
+        if self.held_by(owner) >= OWNER_OPS_MAX
+            return None
+        for i in 0..OPS_MAX
+            match self.rows[i].stage
+                Free =>
+                    self.added += 1
+                    self.rows[i].stage = Stage.Queued(self.added)
+                    self.rows[i].file = true
+                    self.rows[i].fds = 1
+                    self.rows[i].owner = owner
+                    self.rows[i].op = op
+                    return Some(i as i32)
+                _ => pass
+        None
+
+    # How many of process `owner`'s operations are held.
+    fn held_by(self: @OpTable<T>, owner: u32) -> i64
+        var held: i64 = 0
+        for i in 0..OPS_MAX
+            match self.rows[i].stage
+                Free => pass
+                _ =>
+                    if self.rows[i].owner == owner
+                        held += 1
+        held
+
+    # The operation added first of those queued, now running.
+    pub fn take_next(self: @&OpTable<T>) -> Option<i32>
+        var first: Option<i32> = None
+        var order: u64 = 0
+        for i in 0..OPS_MAX
+            match self.rows[i].stage
+                Queued(place) =>
+                    if first.is_none() or place < order
+                        first = Some(i as i32)
+                        order = place
+                _ => pass
+        let id: i32 = first?
+        self.rows[id].stage = Stage.Running
+        Some(id)
+
+    # Whether an operation waits to be run.
+    pub fn has_queued(self: @OpTable<T>) -> bool
+        for i in 0..OPS_MAX
+            match self.rows[i].stage
+                Queued(_) => return true
+                _ => pass
+        false
+
+    # Operation `id`, which someone holds.
+    pub fn get(self: @OpTable<T>, id: i32) -> T
+        self.rows[id].op
+
+    # Operation `id` has run. It comes back when nobody wants it any more.
+    pub fn finish(self: @&OpTable<T>, id: i32) -> Option<T>
+        self.rows[id].stage = Stage.Done
+        self.free_unwanted(id)
+
+    pub fn is_done(self: @OpTable<T>, id: i32) -> bool
+        match self.rows[id].stage
+            Done => true
+            _ => false
+
+    # One more fd stands for the operation.
+    pub fn hold(self: @&OpTable<T>, id: i32)
+        self.rows[id].fds += 1
+
+    # An fd that stood for it is closed.
+    pub fn let_go(self: @&OpTable<T>, id: i32) -> Option<T>
+        self.rows[id].fds -= 1
+        self.free_unwanted(id)
+
+    # Its open file has taken what it left.
+    pub fn file_took(self: @&OpTable<T>, id: i32) -> Option<T>
+        self.rows[id].file = false
+        self.free_unwanted(id)
+
+    fn free_unwanted(self: @&OpTable<T>, id: i32) -> Option<T>
+        if not self.is_done(id) or self.rows[id].file or self.rows[id].fds > 0
+            return None
+        self.rows[id].stage = Stage.Free
+        Some(self.rows[id].op)

@@ -27,6 +27,8 @@ SYSCALL_PROBES = {
         "checks the integer the kernel returns for each refused IPC call",
     "projects/harland/tier1/src/drv_refuse_test.ritz":
         "checks the integer the kernel returns for each refused driver call",
+    "projects/harland/tier1/src/file_start_test.ritz":
+        "checks the integer the kernel returns for each FileStart, refused or under way",
     "projects/harland/tier1/src/minimal_syscall.ritz":
         "the smallest ring-3 program: one exit syscall in asm, no ritzlib at all",
     "projects/harland/tier1/src/readdir64_child.ritz":

@@ -129,7 +129,8 @@ import lib.layout {
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
     NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
-    NATIVE_POLL, NATIVE_READ, NATIVE_READ_NOW, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS,
+    NATIVE_POLL, NATIVE_READ, NATIVE_READ_NOW, NATIVE_FILE_START, NATIVE_RENAME, NATIVE_RMDIR,
+    NATIVE_STAT, NATIVE_STATFS,
     NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, NATIVE_WRITE_NOW,
     O_CLOEXEC, STATFS_BYTES, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
@@ -282,7 +283,8 @@ struct Task
     vm: i64
     cwd: PathBuf
     stage: StageState
-    write_done: u64         # bytes a waiting write to a host stream has written so far
+    write_done: u64         # bytes a call that waits on a host file or stream has moved so far
+    file_wait: FileWait     # the host file's call it has under way
     net_since: i64          # when a Wait over the mapped exchange began, in ms
     net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
     creds: Creds
@@ -304,6 +306,34 @@ struct Task
     prots: ProtMap          # mmap's and mprotect's, kept there too
     held: HeldWait          # the wait a stop interrupted, for the continue
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
+
+# What a task's call on a host file waits for. Such a call is not
+# interrupted: a handler waits until it is over, as Linux's disk waits have it.
+enum FileWait
+    Nothing
+    Turn                    # another task's call on the file to end
+    Call(FileCall)          # its own
+
+# A read, write or sync the host has under way.
+struct FileCall
+    host: i64               # the file
+    fd: i64                 # the host fd that has input once it is done
+    kind: HostCall
+    len: u64
+    at: i64                 # where in the file, -1 for its position
+    end: CallEnd
+
+# How a host file's call says that it is done.
+enum CallEnd
+    OnRing                  # a ring slot waits for its fd, which stays open until that is over
+    Told                    # the slot is over: the call has its result
+    Asked                   # the ring had no slot: its fd is read again after HOST_RETRY_NS
+
+# The kinds of NATIVE_FILE_START, by their numbers.
+enum HostCall: i64
+    Read = 0
+    Write = 1
+    Sync = 2
 
 # What a task's sleep ending means for the call that slept.
 enum SleepEnd
@@ -380,6 +410,9 @@ var g_slice_ends: SliceEnds
 # Every change of a task's kind, vCPU or scheduling parameters is made by
 # one of these three, which file it again in g_runq.
 fn set_kind(slot: i64, kind: RunKind)
+    match kind
+        RunKind.Zombie | RunKind.Free => drop_file_call(slot)
+        RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
     g_run[slot].kind = kind
     refile(slot)
 
@@ -1039,32 +1072,273 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
         Xfer.End => 0
         Xfer.Bad | Xfer.TooLong => EBADF
 
-# The host accepts one contiguous guest physical range, and a user buffer
-# spans unrelated frames. Each host call moves up to RUN_BYTES through
-# the file run, copied to or from the user's pages, until EOF or a short
-# transfer: a call per page would make each page a VM exit. A fault after
-# partial progress returns the byte count.
-fn transfer_pages(host: i64, va: u64, count: u64, write: bool) -> i64
-    let op: i64 = if write then NATIVE_WRITE else NATIVE_READ
-    let buf: u64 = g_plan.run_gpa
+# Task `slot`'s call on a host file no longer waits: another task may have its
+# turn. The host finishes what it has begun, a write whole, into and out of
+# its own memory.
+fn drop_file_call(slot: i64)
+    match g_tasks[slot].file_wait
+        Call(call) =>
+            # A wait on the ring closes its fd itself (file_call_over).
+            if call.end != CallEnd.OnRing
+                close_native(call.fd)
+            g_tasks[slot].file_wait = FileWait.Nothing
+            give_turns()
+        Turn => g_tasks[slot].file_wait = FileWait.Nothing
+        Nothing => pass
+
+# Tasks that wait for their turn at a host file run their calls again.
+fn give_turns()
+    for i in 0..g_task_top
+        match g_tasks[i].file_wait
+            Turn => run_call_again(i)
+            Nothing => pass
+            Call(_) => pass
+
+# Task `slot`, if it waits to run its call again, runs it now.
+fn run_call_again(slot: i64)
+    if not g_tasks[slot].retry
+        return
+    match g_run[slot].kind
+        RunKind.Waiting => set_kind(slot, RunKind.Ready)
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+
+# The host file's call that `fd` stands for is over. Its task takes the
+# result; one that no longer waits has left the fd to be closed here.
+fn file_call_over(fd: i64)
+    for i in 0..g_task_top
+        match g_tasks[i].file_wait
+            Call(call) =>
+                if call.fd == fd
+                    var told: FileCall = call
+                    told.end = CallEnd.Told
+                    g_tasks[i].file_wait = FileWait.Call(told)
+                    run_call_again(i)
+                    return
+            Nothing | Turn => pass
+    close_native(fd)
+
+fn waits_for_file(slot: i64) -> bool
+    match g_tasks[slot].file_wait
+        Nothing => false
+        Turn => true
+        Call(_) => true
+
+# Whether another task has a call on host file `host` under way.
+fn file_at_work(host: i64) -> bool
+    for i in 0..g_task_top
+        match g_tasks[i].file_wait
+            Call(call) =>
+                if i != g_cur and call.host == host
+                    return true
+            Nothing | Turn => pass
+    false
+
+# The current task's own call under way.
+fn own_call() -> Option<FileCall>
+    match g_tasks[g_cur].file_wait
+        Call(call) => Some(call)
+        Nothing | Turn => None
+
+# Whether no other task has a call under way on host file `host`. When one
+# has, the task waits for its turn and its call then runs again.
+fn has_turn(host: i64) -> bool
+    if not file_at_work(host)
+        return true
+    g_tasks[g_cur].file_wait = FileWait.Turn
+    g_yield = true
+    false
+
+# Whether descriptor `slot` may be closed now, or another file put there. A
+# call another thread has under way through it runs again by its number, for
+# its result: until then the task waits, as in has_turn.
+fn may_close(slot: i64) -> bool
+    match g_fds.kind_of(slot)
+        Host => has_turn(g_fds.host_of(slot))
+        Empty | Stdio | Pipe | Socket | Synth | Epoll | Object => true
+
+# Make a call on host file `host` that does not wait for the disk: `n` bytes
+# at guest-physical `gpa`, at `at` in the file or, for -1, at its position.
+# Its result, or None when the task waits: its call then runs again and comes
+# back here, for the same bytes. One task at a time has a call on a file, so
+# one longer than a run is not cut into by another's.
+fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64>
+    var ask: FileCall = FileCall {
+        host: host, fd: -1, kind: kind, len: n, at: at, end: CallEnd.Asked
+    }
+    match g_tasks[g_cur].file_wait
+        Call(call) =>
+            if call.end == CallEnd.OnRing
+                g_yield = true
+                return None
+            let got: i64 = hypercall(NATIVE_READ_NOW, call.fd, gpa as i64, n as i64, 0)
+            if got == EAGAIN
+                sleep_then_rerun(HOST_RETRY_NS)
+                return None
+            drop_file_call(g_cur)
+            if got != EBUSY
+                return Some(got)
+            # The host file was at a call nobody waits for any more, a killed
+            # task's: this one has yet to start.
+            ask = call
+            ask.len = n
+        Nothing | Turn =>
+            g_tasks[g_cur].file_wait = FileWait.Nothing
+            if not has_turn(host)
+                return None
+    let packed: i64 = ask.host | ((ask.kind as i64) << 32)
+    let asked: i64 = hypercall(NATIVE_FILE_START, packed, gpa as i64, n as i64, ask.at)
+    if asked < FILE_STARTED
+        return Some(asked)
+    ask.fd = asked - FILE_STARTED
+    if post_host_slot(OP_INPUT, ask.fd, WAIT_FOREVER, FILE_RING_TASK)
+        ask.end = CallEnd.OnRing
+        g_yield = true
+    else
+        sleep_then_rerun(HOST_RETRY_NS)
+    g_tasks[g_cur].file_wait = FileWait.Call(ask)
+    None
+
+# NATIVE_FILE_START's result for a call under way, less its host fd.
+const FILE_STARTED: i64 = 0x1_0000_0000
+
+# file_call made in place, waiting for the disk.
+fn file_call_here(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> i64
+    let op: i64 = match kind
+        Read => NATIVE_READ
+        Write => NATIVE_WRITE
+        Sync => return hypercall(NATIVE_FSYNC, host, 0, 0, 0)
+    if at < 0
+        return hypercall(op, host, gpa as i64, n as i64, 0)
+    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+    if was < 0
+        return was
+    let placed: i64 = hypercall(NATIVE_LSEEK, host, at, SEEK_SET, 0)
+    if placed < 0
+        return placed
+    let moved: i64 = hypercall(op, host, gpa as i64, n as i64, 0)
+    let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
+    if back < 0 then back else moved
+
+# Where a walk through a user buffer is: what is left of one flat piece, and
+# the iovec after it.
+struct BufAt
+    buf: UserBuf
+    piece: IoVec
+    next: u64
+
+impl BufAt
+    # `skip` bytes into `buf`.
+    fn after(buf: UserBuf, skip: u64) -> Result<BufAt, i64>
+        let piece: IoVec = match buf
+            UserBuf.Flat(va, len) => IoVec { base: va, len: len }
+            UserBuf.Vec(_, _) => IoVec { base: 0, len: 0 }
+        var here: BufAt = BufAt { buf: buf, piece: piece, next: 0 }
+        var left: u64 = skip
+        while left > 0 and here.settle()?
+            let step: u64 = if left < here.piece.len then left else here.piece.len
+            here.advance(step)
+            left -= step
+        Ok(here)
+
+    # Go to a piece with bytes left. False at the buffer's end.
+    fn settle(self: @&BufAt) -> Result<bool, i64>
+        while self.piece.len == 0
+            match self.buf
+                UserBuf.Flat(_, _) => return Ok(false)
+                UserBuf.Vec(iov, count) =>
+                    if self.next >= count
+                        return Ok(false)
+                    self.piece = iov_entry(iov, self.next)?
+                    self.next += 1
+        Ok(true)
+
+    fn advance(self: @&BufAt, n: u64)
+        self.piece.base += n
+        self.piece.len -= n
+
+# What walk_run does with the user's bytes.
+enum RunWalk
+    Room                    # sees that they are there to be written
+    Gather                  # copies them into the run
+    Scatter                 # copies the run into them
+
+# Go over up to `want` bytes of `buf` from `skip` on, beside the file run:
+# how many are there.
+fn walk_run(how: RunWalk, buf: UserBuf, skip: u64, want: u64) -> u64
+    var here: BufAt = match BufAt.after(buf, skip)
+        Ok(at) => at
+        Err(_) => return 0
     var done: u64 = 0
+    while done < want and here.settle().unwrap_or(false)
+        let left: u64 = want - done
+        let ask: u64 = if here.piece.len < left then here.piece.len else left
+        let run: u64 = g_plan.run_gpa + done
+        let n: u64 = match how
+            Room => user_span(here.piece.base, ask, true)
+            Gather => user_span(here.piece.base, ask, false)
+            Scatter => ask
+        match how
+            Room => pass
+            Gather => copy_user_span(here.piece.base, n, run, false)
+            Scatter => copy_user_span(here.piece.base, n, run, true)
+        done += n
+        if n < ask
+            return done
+        here.advance(n)
+    done
+
+# How a transfer waits.
+enum DiskWait
+    Yield                   # the task waits, and its call runs again
+    Here                    # the vCPU does: the call cannot run again
+
+# Read or write `count` bytes of user memory `buf` at `at` in host file
+# `host`, or for None at its position, which moves. The host takes one
+# contiguous guest-physical range and user buffers span unrelated frames, so
+# each host call moves up to RUN_BYTES through the file run. It ends at the
+# file's end; a fault, or an error, after some bytes returns their count.
+# What the runs of a call that waits have moved is kept in write_done.
+fn transfer(
+    host: i64, buf: UserBuf, count: u64, at: Option<u64>, write: bool, wait: DiskWait
+) -> i64
+    var done: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    let kind: HostCall = if write then HostCall.Write else HostCall.Read
     while done < count
-        if done > U64_MAX - va
-            return done as i64
-        let at: u64 = va + done
         let left: u64 = count - done
-        let n: u64 = user_span(at, if left < RUN_BYTES then left else RUN_BYTES, not write)
+        let want: u64 = if left < RUN_BYTES then left else RUN_BYTES
+        let n: u64 = walk_run(if write then RunWalk.Gather else RunWalk.Room, buf, done, want)
         if n == 0
+            drop_file_call(g_cur)
             return if done == 0 then EFAULT else done as i64
-        if write
-            copy_user_span(at, n, buf, false)
-        let moved: i64 = hypercall(op, host, buf as i64, n as i64, 0)
+        let place: i64 = match at
+            Some(off) =>
+                if off > I64_MAX - done
+                    return if done == 0 then EINVAL else done as i64
+                (off + done) as i64
+            None => -1
+        let moved: i64 = match wait
+            Here => file_call_here(kind, host, g_plan.run_gpa, n, place)
+            Yield =>
+                match file_call(kind, host, g_plan.run_gpa, n, place)
+                    Some(result) => result
+                    None =>
+                        g_tasks[g_cur].write_done = done
+                        return 0
+        # A stream: a read has what there was, a write goes on until it is
+        # all written.
+        if moved == EAGAIN and (write or done == 0)
+            g_tasks[g_cur].write_done = done
+            await_host(if write then OP_ROOM else OP_INPUT, host)
+            return 0
         if moved <= 0
             return if done == 0 then moved else done as i64
+        # A buffer that shrank while the task waited takes what fits in it.
         if not write
-            copy_user_span(at, moved as u64, buf, true)
+            let fits: u64 = if (moved as u64) < n then moved as u64 else n
+            let _copied: u64 = walk_run(RunWalk.Scatter, buf, done, fits)
         done += moved as u64
-        if (moved as u64) < n
+        if not write and (moved as u64) < n
             break
     done as i64
 
@@ -1112,7 +1386,8 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
                 Ok(id) => sock_send(id, UserBuf.Flat(va, count), None, 0)
                 Err(e) => e
         FdKind.Epoll => EINVAL
-        FdKind.Stdio | FdKind.Host =>
+        FdKind.Host => host_io(slot, UserBuf.Flat(va, count), OFFSET_CURRENT, true, DiskWait.Yield)
+        FdKind.Stdio =>
             let host: i64 = g_fds.host_of(slot)
             if host < 0
                 return EBADF
@@ -1152,11 +1427,15 @@ fn post_host_wait(op: u64, host: i64) -> bool
     let input = ring_posted(ring, RING_COUNT, OP_INPUT, host as u64)
     let room = ring_posted(ring, RING_COUNT, OP_ROOM, host as u64)
     let posted: bool = if op == OP_ROOM then room.on_fd else input.on_fd
-    if posted
-        return true
-    if input.count + room.count >= HOST_WAITS_MAX
-        return false
-    post_on_ring(op, host as u64, 0, HOST_WAIT_MS, HOST_RING_TASK)
+    posted or post_host_slot(op, host, HOST_WAIT_MS, HOST_RING_TASK)
+
+# Post `task`'s wait `op` on `host` for `ms`, unless HOST_WAITS_MAX are
+# posted already or the ring is full.
+fn post_host_slot(op: u64, host: i64, ms: u64, task: u64) -> bool
+    let ring: Span<u8> = ring_mem()
+    let input = ring_posted(ring, RING_COUNT, OP_INPUT, host as u64)
+    let room = ring_posted(ring, RING_COUNT, OP_ROOM, host as u64)
+    input.count + room.count < HOST_WAITS_MAX and post_on_ring(op, host as u64, 0, ms, task)
 
 # The task's call waits for `op` on `host`, then runs again.
 fn await_host(op: u64, host: i64)
@@ -1200,6 +1479,7 @@ fn write_host(host: i64, va: u64, count: u64) -> i64
         done += moved as u64
     count as i64
 
+# A read of one of the streams the guest was started with.
 fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     let host: i64 = g_fds.host_of(fd)
     if host < 0
@@ -1207,10 +1487,6 @@ fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
     let n: u64 = cap_len(va, count)
-    if n < count and hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0) == 0
-        match g_stat.kind
-            FileKind.File => return transfer_pages(host, va, count, false)
-            _ => pass
     match output_page(va, n)
         None => EFAULT
         Some(gpa) =>
@@ -1232,7 +1508,7 @@ fn linux_read(fd: u64, va: u64, count: u64) -> i64
                 linux_read_tty(va, count)
             else
                 linux_read_host(slot, va, count)
-        FdKind.Host => linux_read_host(slot, va, count)
+        FdKind.Host => host_io(slot, UserBuf.Flat(va, count), OFFSET_CURRENT, false, DiskWait.Yield)
         FdKind.Socket =>
             match sock_id(fd)
                 Ok(id) => sock_recv(id, UserBuf.Flat(va, count), 0, 0, 0)
@@ -1911,6 +2187,8 @@ fn stat_at(dirfd: u64, va: u64, statbuf: StatTarget, flags: u64) -> i64
 
 fn linux_close(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
+    if not may_close(slot)
+        return 0
     let file: Option<u64> = file_key(slot)
     match g_fds.close(slot)
         Ok(plan) =>
@@ -2499,10 +2777,8 @@ fn ring_io(sqe: [u8]) -> i64
             return linux_read_pipe(slot, va, len)
         FdKind.Host =>
             if vector
-                return vectored(fd, va, len, off, writing)
-            if off != OFFSET_CURRENT
-                return at_offset(fd, off, va, len, writing)
-            return transfer_pages(g_fds.host_of(slot), va, len, writing)
+                return host_io(slot, UserBuf.Vec(va, len), off, writing, DiskWait.Here)
+            return host_io(slot, UserBuf.Flat(va, len), off, writing, DiskWait.Here)
         _ => EOPNOTSUPP
 
 const READ_LIMIT: i64 = 256
@@ -3321,6 +3597,8 @@ fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
             let host: i64 = g_fds.host_of(slot)
             if host < 0
                 return ENODEV
+            if not has_turn(host)
+                return 0
             hypercall(NATIVE_LSEEK, host, offset as i64, whence as i64, 0)
 
 fn cwd_fd() -> u64
@@ -3513,7 +3791,7 @@ fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
 # kernel's errno.
 fn linux_fsync(fd: u64) -> i64
     match g_fds.sync_plan(fd_slot(fd))
-        SyncPlan.Host(host) => hypercall(NATIVE_FSYNC, host, 0, 0, 0)
+        SyncPlan.Host(host) => file_call(HostCall.Sync, host, g_plan.run_gpa, 0, -1).unwrap_or(0)
         SyncPlan.Nothing => EINVAL
         SyncPlan.Bad => EBADF
 
@@ -4384,6 +4662,8 @@ fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
     match sock_id(fd)
         Ok(id) => return sock_send(id, UserBuf.Vec(iov, count), None, 0)
         Err(_) => pass
+    if g_fds.kind_of(fd_slot(fd)) == FdKind.Host
+        return vectored(fd, iov, count, OFFSET_CURRENT, true)
     var nvec: u64 = count
     if nvec > IOV_CAP
         nvec = IOV_CAP
@@ -4672,6 +4952,8 @@ fn linux_dup(fd: u64) -> i64
 fn linux_dup2(from: u64, to: u64) -> i64
     let src: i64 = fd_slot(from)
     let dest: i64 = fd_slot(to)
+    if src != dest and not may_close(dest)
+        return 0
     let replaced: Option<u64> = file_key(dest)
     match g_fds.dup2(src, dest)
         Err(fail) => fd_errno(fail)
@@ -4693,7 +4975,7 @@ fn linux_dup3(from: u64, to: u64, flags: u64) -> i64
     if (flags & O_CLOEXEC) != flags or from == to
         return EINVAL
     let placed: i64 = linux_dup2(from, to)
-    if placed >= 0
+    if placed >= 0 and not g_yield
         g_fds.set_cloexec(placed, (flags & O_CLOEXEC) != 0)
     placed
 
@@ -5427,7 +5709,8 @@ fn plant(slot: i64)
     let deferred: u64 = g_tasks[slot].caught & g_tasks[slot].mask
     g_tasks[slot].pending = g_tasks[slot].pending | deferred
     g_tasks[slot].caught = g_tasks[slot].caught ^ deferred
-    match signal_to_take(g_tasks[slot].caught, U64_MAX)
+    let taken: u64 = if waits_for_file(slot) then 0 else g_tasks[slot].caught
+    match signal_to_take(taken, U64_MAX)
         Some(sig) =>
             let bit: u64 = sig_bit(sig)
             g_tasks[slot].caught = g_tasks[slot].caught & (U64_MAX ^ bit)
@@ -5616,6 +5899,13 @@ fn unlock_kernel_idle()
     write_cr3(PT_GPA)
     release_kernel(0)
 
+# The current task runs on, or again after its wait. It is Running from
+# here: another vCPU frees a Ready thread of a dying process at once, and
+# this one would go on in ring 3 with its slot and its tables gone.
+fn keep_current()
+    set_kind(g_cur, RunKind.Running)
+    plant(g_cur)
+
 fn schedule()
     var yield_once: bool = g_slice_ends.take(g_cpu) or g_handed
     g_handed = false
@@ -5634,11 +5924,11 @@ fn schedule()
         yield_once = false
         match choice
             NextRun.Same =>
-                plant(g_cur)
+                keep_current()
                 return
             NextRun.Other(n) =>
                 if n == g_cur
-                    plant(g_cur)
+                    keep_current()
                     return
                 snapshot()
                 park_current()
@@ -5712,6 +6002,7 @@ fn finish(result: i64)
             else
                 g_tasks[g_cur].wait_deadline = None
                 g_tasks[g_cur].write_done = 0
+                drop_file_call(g_cur)
                 g_tasks[g_cur].sig_wait = 0
                 g_tasks[g_cur].regs.rax = result as u64
                 g_tasks[g_cur].retry = false
@@ -5801,6 +6092,7 @@ fn pump_tty()
 # timer's, which the idle loop posts, and a host stream's.
 const TTY_RING_TASK: u64 = 0xFFFF
 const HOST_RING_TASK: u64 = 0xFFFC
+const FILE_RING_TASK: u64 = 0xFFFB
 
 # Post what an idle vCPU waits for besides the tasks' own requests: the
 # terminal's input, which may be a signal for a task that runs elsewhere, and
@@ -6084,8 +6376,11 @@ fn cont_process(group: i64)
 # A caught signal `sig` ends waiting task `slot`'s wait: a sleep or a
 # futex wait returns EINTR (a timed message queue call may run again), and
 # any other wait finds out when it runs again. An untimed futex wait runs
-# again after a handler with SA_RESTART, as Linux restarts it.
+# again after a handler with SA_RESTART, as Linux restarts it. A call on a
+# host file goes on, and the handler runs once it is over.
 fn interrupt_wait(slot: i64, sig: i64)
+    if waits_for_file(slot)
+        return
     if g_run[slot].sleep_until > 0
         let call: u64 = g_tasks[slot].regs.rax
         if g_tasks[slot].sleep_rem != 0
@@ -7313,6 +7608,7 @@ fn boot_task()
     g_tasks[0].mq_receiver = None
     g_tasks[0].wait_deadline = None
     g_tasks[0].write_done = 0
+    g_tasks[0].file_wait = FileWait.Nothing
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
     g_tasks[0].ppid = 0
@@ -8660,6 +8956,8 @@ fn apply_ring()
                     OP_INPUT =>
                         if slot.task == TTY_RING_TASK
                             tty_wait_done()
+                        else if slot.task == FILE_RING_TASK
+                            file_call_over(slot.fd as i64)
                         else
                             rerun = true
                     OP_ROOM =>
@@ -10061,7 +10359,7 @@ fn raw_received(head: @StageHead) -> i64
 # of host file `host`, from its position, read straight into the stage.
 # Like send(2) it runs again for its answer; the caller restores the
 # file's position on every run and advances it only by what was accepted.
-fn sendfile_to_socket(id: i64, host: i64, want: u64) -> i64
+fn sendfile_to_socket(id: i64, host: i64, want: u64, start: i64) -> i64
     if netlink_port(id).is_some() or g_loopback[id].stream.is_some()
         return EINVAL
     let target: SendTo = match send_step(id, None, g_socks.nonblock_of(id))
@@ -10072,10 +10370,9 @@ fn sendfile_to_socket(id: i64, host: i64, want: u64) -> i64
         SockKind.Dgram | SockKind.Ping | SockKind.Raw => return EINVAL
     let stage: [u8] = stage_data(g_cur)
     let room: i64 = if want > (stage.len as u64) then stage.len else want as i64
-    let got: i64 = hypercall(NATIVE_READ, host, @stage[0] as i64, room, 0)
-    if got <= 0
-        return got
-    send_staged(id, target, got)
+    match file_call(HostCall.Read, host, @stage[0] as u64, room as u64, start)
+        Some(got) => if got <= 0 then got else send_staged(id, target, got)
+        None => 0
 
 fn stage_recv(id: i64, kind: SockKind, max: u64) -> i64
     var head: StageHead = StageHead.ask(NetVerb.Recv, id, kind)
@@ -11161,6 +11458,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].mq_receiver = None
     g_tasks[child].wait_deadline = None
     g_tasks[child].write_done = 0
+    g_tasks[child].file_wait = FileWait.Nothing
     g_tasks[child].pending = 0
     g_tasks[child].shared = SharedPending.empty()
     g_tasks[child].notices = SignalQueue.empty()
@@ -12771,20 +13069,16 @@ fn at_offset(fd: u64, off: u64, va: u64, count: u64, write: bool) -> i64
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Epoll => return ESPIPE
     if (off as i64) < 0
         return EINVAL
-    if count == 0
-        return 0
-    let host: i64 = g_fds.host_of(slot)
-    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
-    if was < 0
-        return was
-    let moved: i64 = hypercall(NATIVE_LSEEK, host, off as i64, SEEK_SET, 0)
-    if moved < 0
-        return moved
-    let done: i64 = transfer_pages(host, va, count, write)
-    let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
-    if back < 0 and done >= 0
-        return back
-    done
+    host_io(slot, UserBuf.Flat(va, count), off, write, DiskWait.Yield)
+
+# Read or write `buf` in slot `slot`'s host file, at `off` or, for
+# OFFSET_CURRENT, at its position.
+fn host_io(slot: i64, buf: UserBuf, off: u64, write: bool, wait: DiskWait) -> i64
+    let count: u64 = match user_len(buf)
+        Ok(n) => n
+        Err(e) => return e
+    let at: Option<u64> = if off == OFFSET_CURRENT then None else Some(off)
+    transfer(g_fds.host_of(slot), buf, count, at, write, wait)
 
 # One iovec array read into or written from: at `off` and on from it, or at
 # the descriptor's position when `off` is OFFSET_CURRENT. On a stream the
@@ -12802,7 +13096,10 @@ fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
                 return sock_recv(id, UserBuf.Vec(iov, count), 0, 0, 0)
             Err(_) => pass
     let stream: bool = match g_fds.kind_of(fd_slot(fd))
-        FdKind.Host => false
+        FdKind.Host =>
+            if off != OFFSET_CURRENT and (off as i64) < 0
+                return EINVAL
+            return host_io(fd_slot(fd), UserBuf.Vec(iov, count), off, write, DiskWait.Yield)
         FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => true
     var total: i64 = 0
     for i in 0..(count as i64)
@@ -12960,7 +13257,10 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
             write_pipe_bytes(id, bytes, 0)
         Host | Stdio =>
             let target: i64 = g_fds.host_of(slot)
-            let sent: i64 = write_host_now(target, @bytes[0] as u64, bytes.len)
+            let from: u64 = @bytes[0] as u64
+            let sent: i64 = match file_call(HostCall.Write, target, from, bytes.len as u64, -1)
+                Some(wrote) => wrote
+                None => return 0
             if sent == EAGAIN
                 await_host(OP_ROOM, target)
                 return 0
@@ -12968,15 +13268,27 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
         Synth => write_synth(slot, bytes.len as u64)
         Socket | Epoll | Object => EINVAL
 
-# Up to a page of host file `host`, from its position, written to `slot`.
-fn sendfile_chunk(slot: i64, host: i64, count: u64) -> i64
-    var raw: [4096]u8
-    let buf: [u8] = @raw
-    let want: i64 = if count > PAGE then buf.len else count as i64
-    let got: i64 = hypercall(NATIVE_READ, host, @raw[0] as i64, want, 0)
-    if got <= 0
-        return got
-    send_chunk(slot, buf.to(got))
+# Up to a page of host file `host`, from `start`, written to `slot`.
+fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64) -> i64
+    # The task's own, so that a write that runs again still has its bytes.
+    let buf: [u8] = stage_data(g_cur)
+    match own_call()
+        Some(call) =>
+            if call.kind == HostCall.Write
+                return send_chunk(slot, buf.to(call.len as i64))
+        None => pass
+    let want: u64 = if count > PAGE then PAGE else count
+    match file_call(HostCall.Read, host, @buf[0] as u64, want, start)
+        Some(got) => if got <= 0 then got else send_chunk(slot, buf.to(got))
+        None => 0
+
+# Where a sendfile reads: the descriptor's position, or the user's offset.
+fn sendfile_start(host: i64, offset: u64) -> i64
+    if offset == 0
+        return hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+    match load_user_u64(offset)
+        Ok(value) => if (value as i64) < 0 then EINVAL else value as i64
+        Err(e) => e
 
 # One bounded transfer. With an explicit offset the descriptor never
 # advances. A short write consumes only the bytes accepted at the target.
@@ -12988,37 +13300,37 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
         Host => pass
         Stdio | Pipe | Socket | Synth | Epoll | Object => return EINVAL
     let host: i64 = g_fds.host_of(input)
-    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
-    if was < 0
-        return was
     if count == 0
         return 0
-    var start: i64 = was
-    if offset != 0
-        start = match load_user_u64(offset)
-            Ok(value) => value as i64
-            Err(e) => return e
+    # While its own read is under way the host would wait for that before it
+    # told the position, and the read knows where it reads. Once its write is,
+    # it has had its turn at `host`.
+    let resumed: bool = own_call().is_some()
+    var start: i64 = 0
+    if not resumed
+        if not has_turn(host)
+            return 0
+        start = sendfile_start(host, offset)
         if start < 0
-            return EINVAL
-        let moved: i64 = hypercall(NATIVE_LSEEK, host, start, SEEK_SET, 0)
-        if moved < 0
-            return moved
+            return start
     let done: i64 = match g_fds.kind_of(output)
         Socket =>
             match sock_id(out_fd)
-                Ok(id) => sendfile_to_socket(id, host, count)
+                Ok(id) => sendfile_to_socket(id, host, count, start)
                 Err(e) => e
-        Empty | Stdio | Pipe | Synth | Host | Epoll | Object => sendfile_chunk(output, host, count)
-    let accepted: i64 = if done > 0 then done else 0
-    let pos: i64 = if offset == 0 then was + accepted else was
-    let back: i64 = hypercall(NATIVE_LSEEK, host, pos, SEEK_SET, 0)
-    if back < 0
-        return back
-    if offset != 0 and done > 0
-        let wrote: i64 = store_user_u64(offset, (start + done) as u64)
-        if wrote < 0
-            return wrote
-    done
+        Empty | Stdio | Pipe | Synth | Host | Epoll | Object =>
+            sendfile_chunk(output, host, count, start)
+    if done <= 0
+        return done
+    if resumed
+        start = sendfile_start(host, offset)
+        if start < 0
+            return start
+    let moved: i64 = if offset == 0
+        hypercall(NATIVE_LSEEK, host, start + done, SEEK_SET, 0)
+    else
+        store_user_u64(offset, (start + done) as u64)
+    if moved < 0 then moved else done
 
 fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i64>
     if nr == LINUX_SENDFILE
@@ -13206,7 +13518,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
             Some(id) => return truncate_memory(id, a2)
             None => pass
         return match g_fds.sync_plan(fd_slot(a1))
-            SyncPlan.Host(host) => hypercall(NATIVE_FTRUNCATE, host, a2 as i64, 0, 0)
+            SyncPlan.Host(host) =>
+                if has_turn(host) then hypercall(NATIVE_FTRUNCATE, host, a2 as i64, 0, 0) else 0
             SyncPlan.Nothing => EINVAL
             SyncPlan.Bad => EBADF
     if nr == LINUX_FSYNC or nr == LINUX_FDATASYNC

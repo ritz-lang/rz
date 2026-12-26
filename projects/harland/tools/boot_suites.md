@@ -13,7 +13,7 @@ this page does not name.
 | Suite | Machine (`suite_machine.sh`) | Tests (`projects/indium/suites/`) |
 |---|---|---|
 | `smoke`, `core`, `crash` | default: KVM, 2 CPUs | the runner's own, the core tools, a panic and the resume after it |
-| `lx` | TCG on a CPU with SVM, 6 CPUs, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, container calls, the caps, an island, four vCPUs at once |
+| `lx` | TCG on a CPU with SVM, 6 CPUs, a storage disk of 50 requests a second, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, file I/O on the slow disk beside other work, the native file calls under it, container calls, the caps, an island, four vCPUs at once |
 | `lx-alpine` | the same | Alpine's python, apk and tcc. In no gate: its packages are fetched |
 | `prismd` | q35, a 1600x900 display, virtio keyboard and tablet, HD Audio to a wav | jamz (an MP3, a WAV + FLAC playlist), jamz-window, imgview, richtext and vidz, each prismd's one client |
 

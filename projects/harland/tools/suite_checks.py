@@ -155,6 +155,8 @@ def _player(*paths: str) -> Check:
                         + in_order(log, [re.escape(f"jamz: played {p}") for p in paths]))
 
 
+_LX_DISK = _lx([r"l4: beside fsync late .*", r"l4: beside read late .*", r"l4: disk whole", r"l4: disk ok"])
+
 _WC = r" *1 +1 +6"
 
 CHECKS: dict[str, Check] = {
@@ -172,6 +174,11 @@ CHECKS: dict[str, Check] = {
         r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
+    "lx/disk1": _LX_DISK,
+    "lx/disk4": _LX_DISK,
+    # Two steps fill a process's share of the calls under way.
+    "lx/filecalls": lambda log: absent(log, [*_COMPLAINTS, "[file_start_test] FAIL"]) + in_order(
+        log, [r"\[file_start_test\] 32 calls under way at once"] * 2 + [r"\[file_start_test\] PASS"]),
     "lx/calls": _lx_calls,
     "lx/caps": _lx([
         r"cap: start", r"cap: fds 1024 then EMFILE", r"cap: tasks 1024 then EAGAIN",

@@ -1,0 +1,165 @@
+# Reads, writes and syncs of pool files that the pool's thread makes
+#
+# A caller that must not wait for the disk (FileStart) hands the call to
+# the thread that commits the pool (fs/pool_thread.ritz), with a kernel
+# buffer for its bytes: nothing of the caller's is touched while the disk
+# is, so the caller may go on, close the file or die. The operation runs on
+# a copy of the open file, which takes the copy back once it is done
+# (fs/syscall.ritz settle_file).
+
+import mm.heap { kalloc, kfree }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import syscall.errno { Errno }
+import fs.kfs { SyncMark, kfs_fsync }
+import fs.op_table { OpTable }
+import fs.pool_fd { PoolFd, PoolOpen, PoolWrite }
+
+# The most one operation moves: a longer read or write is short.
+pub const FILE_OP_BYTES: i64 = 262144
+
+# Values are FileStart's, in the high half of its first argument.
+pub enum FileOpKind: u32
+    Read = 0
+    Write = 1
+    Sync = 2
+
+# An operation, and the open file as it found it and then left it.
+pub struct FileOp
+    kind: FileOpKind
+    pool: PoolFd
+    flags: i32
+    path: StrView               # the fd's own copy, which outlives the operation
+    mark: SyncMark
+    position: u64
+    at: Option<u64>             # where it reads or writes; None: at `position`, moving it
+    bytes: *u8                  # `len` of them on the kernel heap; null for none
+    len: i64
+    result: Result<i64, Errno>  # the bytes moved, 0 for a sync
+    owner: u32                  # the pid that asked
+
+impl FileOp
+    fn buffer(self: @FileOp) -> [u8]
+        span_from_ptr<u8>(self.bytes, self.len)
+
+    # The bytes a done read moved.
+    fn moved(self: @FileOp) -> [u8]
+        match self.kind
+            Read => self.buffer().to(self.result.unwrap_or(0))
+            _ => self.buffer().to(0)
+
+    fn read(self: @&FileOp, open: @PoolOpen) -> Result<i64, Errno>
+        let n: i64 = open.read(self.at.unwrap_or(self.position), self.buffer())?
+        if self.at.is_none()
+            self.position += n as u64
+        Ok(n)
+
+    fn write(self: @&FileOp, open: @&PoolOpen) -> Result<i64, Errno>
+        let from: u64 = self.at.unwrap_or(self.position)
+        let done: PoolWrite = open.write(from, self.buffer(), self.flags, @&self.mark)?
+        if self.at.is_none()
+            self.position = done.at + done.count
+        Ok(done.count as i64)
+
+    fn run_on(self: @&FileOp, open: @&PoolOpen) -> Result<i64, Errno>
+        match self.kind
+            Read => self.read(open)
+            Write => self.write(open)
+            Sync =>
+                open.fsync(self.path, self.flags, @&self.mark)?
+                Ok(0)
+
+    # Make the call. It parks in the disk's driver and at the save gate.
+    fn run(self: @&FileOp)
+        match self.pool
+            File(found) =>
+                var open: PoolOpen = found
+                self.result = self.run_on(@&open)
+                self.pool = PoolFd.File(open)
+            Dir(list) =>
+                self.result = match kfs_fsync(list.tree, @&self.mark)
+                    Ok(_) => Ok(0)
+                    Err(e) => Err(e)
+            NotPool => unreachable("only a pool's fd starts an operation")
+
+var g_ops: OpTable<*FileOp>
+# The thread runs: before it does, every call is served in place.
+var g_served: bool = false
+
+fn release(op: Option<*FileOp>)
+    match op
+        Some(gone) =>
+            if gone.bytes != null
+                kfree(gone.bytes)
+            kfree(gone as *u8)
+        None => pass
+
+# Queue `op`, with a copy of `data`, at least `op.len` bytes, for a write, or
+# room for `op.len` bytes for a read: its id, or None when there is no
+# thread, no memory or no room in the table for one more of its owner's.
+pub fn file_op_add(op: FileOp, data: [u8]) -> Option<i32>
+    if not g_served
+        return None
+    let kept: *FileOp = kalloc(sizeof(FileOp) as u64) as *FileOp
+    if kept == null
+        return None
+    *kept = op
+    kept.bytes = null
+    if op.len > 0
+        kept.bytes = kalloc(op.len as u64)
+        if kept.bytes == null
+            release(Some(kept))
+            return None
+        if data.len > 0
+            kept.buffer().copy_from(data.to(op.len))
+    let id: Option<i32> = g_ops.add(kept, op.owner)
+    if id.is_none()
+        release(Some(kept))
+    id
+
+# Run the operation queued first. False when none is.
+pub fn file_op_run_next() -> bool
+    match g_ops.take_next()
+        Some(id) =>
+            let op: *FileOp = g_ops.get(id)
+            op.run()
+            release(g_ops.finish(id))
+            true
+        None => false
+
+# Whether an operation waits for the thread.
+pub fn file_op_queued() -> bool
+    g_ops.has_queued()
+
+# The thread is there to run what is queued from here on.
+pub fn file_ops_serve()
+    g_served = true
+
+pub fn file_op_is_done(id: i32) -> bool
+    g_ops.is_done(id)
+
+# Done operation `id`'s result, the bytes it read copied into `out`, as
+# many as fit.
+pub fn file_op_result(id: i32, out: [u8]) -> Result<i64, Errno>
+    let op: *FileOp = g_ops.get(id)
+    let from: [u8] = op.moved()
+    let n: i64 = if from.len < out.len then from.len else out.len
+    out.to(n).copy_from(from.to(n))
+    op.result
+
+# What done operation `id` left of the open file it was on, for the file to
+# take: it lets go.
+pub fn file_op_give_back(id: i32) -> FileOp
+    let left: FileOp = *g_ops.get(id)
+    release(g_ops.file_took(id))
+    left
+
+# One more fd stands for the operation.
+pub fn file_op_hold(id: i32)
+    g_ops.hold(id)
+
+# An fd that stood for the operation is closed.
+pub fn file_op_let_go(id: i32)
+    release(g_ops.let_go(id))

@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -372,6 +374,330 @@ static int stall(void) {
     return 0;
 }
 
+/* --- disk: `l4test disk FILE`, FILE on a slow disk. While one thread writes
+ * and syncs, or reads what no cache holds, another computes and then makes
+ * host calls: neither may wait for the disk. Then the threads share one
+ * descriptor, with signals arriving, and no byte may be lost, repeated or
+ * torn. */
+enum {
+    DISK_BLOCK = 4096, DISK_BLOCKS = 6144,          /* past the host's cache */
+    STRIDE = 32,                                    /* the file system reads 128 KiB at once */
+    RECORDS = 6, RECORD = 70000,                    /* longer than one host call moves */
+    EXITS = 30,
+    SENT = 40,                                      /* blocks */
+    SPIN_US = 2000000, LATE_MAX = 25, OPS_MIN = 40,               /* percent */
+    /* The disk makes 50 transfers a second and a sync or a read takes two or
+     * more, 40 ms. The CPU a read costs the host, checking 128 KiB under
+     * emulation, is a gap too, of about 10 ms: not one this counts. */
+    GAP_US = 20000,
+};
+static const char *disk_path;
+static int disk_stop, disk_failed;
+static long disk_ops;
+
+/* Block `n`: noise, which the host cannot compress and so cache whole. */
+static void disk_fill(char *block, long n) {
+    unsigned long x = n + 1;
+    for (int i = 0; i < DISK_BLOCK; i += sizeof x) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        memcpy(block + i, &x, sizeof x);
+    }
+}
+
+static void *disk_syncer(void *arg) {
+    static char block[DISK_BLOCK];
+    int fd = open(disk_path, O_RDWR);
+    (void)arg;
+    if (fd < 0) disk_failed = 1;
+    while (!disk_failed && !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) {
+        long at = disk_ops % 16;
+        disk_fill(block, at);
+        if (pwrite(fd, block, sizeof block, at * DISK_BLOCK) != sizeof block || fsync(fd)) disk_failed = 2;
+        disk_ops++;
+    }
+    close(fd);
+    return 0;
+}
+
+static void *disk_reader(void *arg) {
+    static char got[DISK_BLOCK], want[DISK_BLOCK];
+    int fd = open(disk_path, O_RDONLY);
+    (void)arg;
+    if (fd < 0) disk_failed = 3;
+    while (!disk_failed && !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) {
+        long n = disk_ops * STRIDE % DISK_BLOCKS;
+        disk_fill(want, n);
+        if (pread(fd, got, sizeof got, n * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) disk_failed = 4;
+        disk_ops++;
+    }
+    close(fd);
+    return 0;
+}
+
+/* The percent of SPIN_US that went in gaps longer than GAP_US between two
+ * turns of a loop that computes, or that makes host calls. */
+static long late_percent(int host_calls) {
+    struct timespec from;
+    struct stat root;
+    long last = 0, late = 0;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (last < SPIN_US) {
+        if (host_calls && stat("/", &root)) return 100;
+        long now = elapsed_us(&from);
+        if (now - last > GAP_US) late += now - last;
+        last = now;
+    }
+    return late * 100 / last;
+}
+
+static int runs_beside(const char *name, void *(*io)(void *)) {
+    pthread_t th;
+    disk_stop = 0;
+    disk_ops = 0;
+    struct timespec from;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    start(&th, io, 0);
+    long computing = late_percent(0), calling = late_percent(1);
+    __atomic_store_n(&disk_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(th, 0)) return 81;
+    long ms = elapsed_us(&from) / 1000;
+    printf("l4: beside %s late %ld%% computing %ld%% calling, %ld ops in %ld ms\n", name, computing, calling, disk_ops, ms);
+    if (disk_failed || !disk_ops) {
+        printf("l4: %s failed at step %d\n", name, disk_failed);
+        return 81;
+    }
+    /* The disk has time for 64 reads or 96 syncs. */
+    if (disk_ops < OPS_MIN) return 82;
+    return computing > LATE_MAX || calling > LATE_MAX ? 82 : 0;
+}
+
+static int shared_fd;
+static void *disk_writer(void *arg) {
+    static char records[2][RECORD];
+    char *record = records[*(char *)arg - 'a'];
+    memset(record, *(char *)arg, RECORD);
+    for (int i = 0; i < RECORDS; i++) {
+        if (write(shared_fd, record, RECORD) != RECORD) return 0;
+        if (i % 2 && fsync(shared_fd)) return 0;
+    }
+    return arg;
+}
+
+/* Two threads write whole records through one descriptor, O_APPEND or by its
+ * offset, while an interval timer keeps interrupting them. */
+static int shares_descriptor(void) {
+    static char all[2 * RECORDS * RECORD + 1];
+    struct sigaction act = { .sa_handler = on_alarm };
+    struct itimerval tick = { .it_interval = { .tv_usec = 7000 }, .it_value = { .tv_usec = 7000 } }, off = {0};
+    char names[2] = "ab";
+    int seen[2] = {0};
+    pthread_t th[2];
+    void *ok[2];
+    ssize_t n, len = 0;
+    if (ftruncate(shared_fd, 0) || lseek(shared_fd, 0, SEEK_SET)) return 83;
+    if (sigaction(SIGALRM, &act, 0) || setitimer(ITIMER_REAL, &tick, 0)) return 84;
+    for (int i = 0; i < 2; i++) start(&th[i], disk_writer, &names[i]);
+    for (int i = 0; i < 2; i++) if (pthread_join(th[i], &ok[i]) || !ok[i]) return 85;
+    if (lseek(shared_fd, 0, SEEK_CUR) != 2 * RECORDS * RECORD || lseek(shared_fd, 0, SEEK_SET)) return 86;
+    while ((n = read(shared_fd, all + len, sizeof all - len)) > 0) len += n;
+    if (setitimer(ITIMER_REAL, &off, 0)) return 84;
+    if (n || len != 2 * RECORDS * RECORD) return 87;
+    for (int r = 0; r < 2 * RECORDS; r++) {
+        char *record = all + r * RECORD;
+        for (int i = 1; i < RECORD; i++) if (record[i] != record[0]) return 88;
+        if (record[0] != 'a' && record[0] != 'b') return 88;
+        seen[record[0] - 'a']++;
+    }
+    return seen[0] == RECORDS && seen[1] == RECORDS ? 0 : 89;
+}
+
+/* A process killed in the middle of a sync leaves the file usable. */
+static int killed_syncing(void) {
+    struct timespec nap = { .tv_nsec = 300000000 };
+    int status;
+    disk_stop = 0;
+    pid_t child = fork();
+    if (child < 0) return 90;
+    if (!child) {
+        disk_syncer(0);
+        _exit(1);
+    }
+    if (nanosleep(&nap, 0) || kill(child, SIGKILL) || waitpid(child, &status, 0) != child) return 91;
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 92;
+    int fd = open(disk_path, O_RDWR);
+    return fd < 0 || pwrite(fd, "z", 1, 0) != 1 || fsync(fd) || close(fd) ? 93 : 0;
+}
+
+/* One call on `fd` that waits for the disk, and what it returned. */
+struct disk_call { int fd, reads; char *buf; long at, got; int err, entered; };
+
+static void *disk_caller(void *arg) {
+    struct disk_call *c = arg;
+    __atomic_store_n(&c->entered, 1, __ATOMIC_RELEASE);
+    c->got = c->reads ? pread(c->fd, c->buf, DISK_BLOCK, c->at * DISK_BLOCK) : fsync(c->fd);
+    c->err = errno;
+    return arg;
+}
+
+/* Start a call that is still waiting for the disk 5 ms later: a sync of a
+ * block just written, or a read of block `at`, which no cache holds. */
+static int call_going(pthread_t *th, struct disk_call *c) {
+    static char block[DISK_BLOCK];
+    struct timespec nap = { .tv_nsec = 5000000 };
+    disk_fill(block, c->at);
+    if (!c->reads && pwrite(c->fd, block, sizeof block, c->at * DISK_BLOCK) != sizeof block) return 0;
+    start(th, disk_caller, c);
+    while (!__atomic_load_n(&c->entered, __ATOMIC_ACQUIRE)) sched_yield();
+    nanosleep(&nap, 0);
+    return 1;
+}
+
+/* What another thread does to a call that waits for the disk: closes its
+ * descriptor or puts another file there, takes its buffer away, or cancels
+ * it. The call ends as if alone, and the next file there is untouched. */
+static int outlives_threads(void) {
+    char *page;
+    char want[DISK_BLOCK];
+    pthread_t th;
+    void *end;
+    for (int replace = 0; replace < 2; replace++) {
+        struct disk_call c = { .fd = open(disk_path, O_RDWR), .at = 7 + replace };
+        int null = open("/dev/null", O_RDWR);
+        if (c.fd < 0 || null < 0 || !call_going(&th, &c)) return 94;
+        if (replace ? dup2(null, c.fd) != c.fd : close(c.fd)) return 95;
+        if (pthread_join(th, 0) || c.got) return 96;
+        if (replace && close(c.fd)) return 95;
+        close(null);
+    }
+    int fd = open(disk_path, O_RDWR);
+    page = mmap(0, DISK_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fd < 0 || page == MAP_FAILED) return 97;
+    struct disk_call gone = { .fd = fd, .reads = 1, .buf = page, .at = 1000 };
+    if (!call_going(&th, &gone) || munmap(page, DISK_BLOCK) || pthread_join(th, 0)) return 97;
+    if (gone.got != DISK_BLOCK && (gone.got != -1 || gone.err != EFAULT)) return 98;
+    struct disk_call cut = { .fd = fd, .reads = 1, .buf = want, .at = 2000 };
+    if (!call_going(&th, &cut) || pthread_cancel(th) || pthread_join(th, &end)) return 99;
+    char got[DISK_BLOCK];
+    disk_fill(want, 3000);
+    if (pread(fd, got, sizeof got, 3000L * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) return 99;
+    struct timespec settled = { .tv_nsec = 80000000 };
+    for (int i = 0; i < EXITS; i++) {
+        pid_t child = fork();
+        int status;
+        if (child < 0) return 100;
+        if (!child) {
+            struct disk_call left = { .fd = fd, .at = 9 };
+            _exit(call_going(&th, &left) ? 0 : 1);
+        }
+        if (waitpid(child, &status, 0) != child || status) return 101;
+        /* What the call left behind ends now, and takes no later file with it. */
+        int next = open(disk_path, O_RDONLY);
+        nanosleep(&settled, 0);
+        if (next < 0 || pread(next, got, 1, 0) != 1 || close(next)) return 103;
+    }
+    disk_fill(want, 9);
+    if (pread(fd, got, sizeof got, 9L * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) return 102;
+    return close(fd) ? 102 : 0;
+}
+
+/* `fd` holds the DISK_BLOCKs `from` to `from + n` and nothing else. */
+static int holds_blocks(int fd, long from, long n) {
+    char got[DISK_BLOCK], want[DISK_BLOCK];
+    if (lseek(fd, 0, SEEK_END) != n * DISK_BLOCK) return 0;
+    for (long i = 0; i < n; i++) {
+        disk_fill(want, from + i);
+        if (pread(fd, got, sizeof got, i * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) return 0;
+    }
+    return 1;
+}
+
+static int sent_from;
+static void *source_reader(void *arg) {
+    char got[DISK_BLOCK];
+    for (long n = 0; !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE); n += STRIDE)
+        if (pread(sent_from, got, sizeof got, n % DISK_BLOCKS * DISK_BLOCK) != sizeof got) return 0;
+    return arg;
+}
+
+/* sendfile to a file writes each block once: while another thread reads the
+ * source, and to a file whose sync a killed process left behind. */
+static int sends_file(void) {
+    char other[256], block[DISK_BLOCK];
+    pthread_t th;
+    void *ok;
+    snprintf(other, sizeof other, "%s.sent", disk_path);
+    int to = open(other, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    sent_from = open(disk_path, O_RDONLY);
+    if (to < 0 || sent_from < 0 || lseek(sent_from, 100 * DISK_BLOCK, SEEK_SET) < 0) return 104;
+    disk_stop = 0;
+    start(&th, source_reader, other);
+    for (int i = 0; i < SENT; i++)
+        if (sendfile(to, sent_from, 0, DISK_BLOCK) != DISK_BLOCK) return 105;
+    __atomic_store_n(&disk_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(th, &ok) || !ok) return 106;
+    if (!holds_blocks(to, 100, SENT)) return 107;
+    snprintf(other, sizeof other, "%s.small", disk_path);
+    for (int i = 0; i < EXITS; i++) {
+        struct timespec nap = { .tv_nsec = 30000000 };
+        off_t start_at = 0;
+        int small = open(other, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        disk_fill(block, i);
+        if (small < 0 || write(small, block, sizeof block) != sizeof block || fsync(small) || close(small)) return 108;
+        /* The host keeps a copy of a small file open for reading: its read
+         * does not queue behind the sync, and the write finds that at work. */
+        small = open(other, O_RDONLY);
+        if (small < 0 || ftruncate(to, 0) || lseek(to, 0, SEEK_SET)) return 109;
+        pid_t child = fork();
+        if (child < 0) return 109;
+        if (!child) {
+            while (pwrite(to, block, 1, 0) == 1 && !fsync(to)) {}
+            _exit(1);
+        }
+        if (nanosleep(&nap, 0) || kill(child, SIGKILL) || waitpid(child, 0, 0) != child) return 110;
+        if (sendfile(to, small, &start_at, DISK_BLOCK) != DISK_BLOCK || start_at != DISK_BLOCK) return 111;
+        if (!holds_blocks(to, i, 1) || close(small)) return 112;
+    }
+    return close(to) || close(sent_from) ? 113 : 0;
+}
+
+static int disk_steps(const char *path) {
+    static char block[DISK_BLOCK];
+    int rc, slow = 0;
+    disk_path = path;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return 80;
+    for (long n = 0; n < DISK_BLOCKS; n++) {
+        disk_fill(block, n);
+        if (write(fd, block, sizeof block) != sizeof block) return 80;
+    }
+    if (fsync(fd) || close(fd)) return 80;
+    if ((rc = runs_beside("fsync", disk_syncer)) == 82) slow = rc;
+    else if (rc) return rc;
+    if ((rc = runs_beside("read", disk_reader)) == 82) slow = rc;
+    else if (rc) return rc;
+    if ((rc = killed_syncing())) return rc;
+    if ((rc = outlives_threads())) return rc;
+    if ((rc = sends_file())) return rc;
+    for (int append = 0; append < 2; append++) {
+        char other[256];
+        snprintf(other, sizeof other, "%s.shared", path);
+        shared_fd = open(other, O_RDWR | O_CREAT | O_TRUNC | (append ? O_APPEND : 0), 0644);
+        if (shared_fd < 0) return 83;
+        if ((rc = shares_descriptor())) return rc;
+        if (close(shared_fd)) return 83;
+    }
+    printf("l4: disk whole\n");
+    if (!slow) printf("l4: disk ok\n");
+    return slow;
+}
+
+static int disk(const char *path) {
+    int rc = disk_steps(path);
+    if (rc) printf("l4: disk FAIL %d\n", rc);
+    return rc;
+}
+
 static int queued_signals(void) {
     int sig = SIGRTMIN;
     sigset_t mask, saved, pending;
@@ -405,6 +731,7 @@ static int queued_signals(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "busy")) return busy_sibling();
     if (argc > 1 && !strcmp(argv[1], "stall")) return stall();
+    if (argc > 2 && !strcmp(argv[1], "disk")) return disk(argv[2]);
     int ends[2];
     char payload[4096] = { [4095] = 42 };
     if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;
