@@ -1341,8 +1341,8 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # (both image spawns share spawn_image; the pinned one names a home,
     # a home)
     assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, 0)" in _fn(PROCESS, "process_spawn_image")
-    image = _fn(PROCESS, "spawn_image")
-    assert "spawn_child_begin(parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), None)" in image
+    image = " ".join(_fn(PROCESS, "spawn_image").split())
+    assert "spawn_child_begin( parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), ChildJob.Inherited)" in image
     assert begin.index("if kind == ChildCaps.Inherit") < begin.index("cap_inherit_ambient(")
     assert begin.index("spawn_seed_caps(") < begin.index("cap_inherit_ambient("), "seeds precede inheritance"
     # every failure after the child exists gives its slot back, the

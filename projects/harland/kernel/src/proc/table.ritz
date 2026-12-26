@@ -242,7 +242,8 @@ pub struct Proc
     image_bias: u64         # added to its ELF's link-time addresses (elf_bias): 0 for a static image
     program: Option<i64>    # its use of a shared program (loader/shared.ritz program_open)
     job: u64                # its job (proc/job.ritz); 0 only before init's is set
-    account: JobAccount     # its job's counters, and its scheduler share's index
+    account: JobAccount     # its job's counters
+    share: JobAccount       # its scheduler share's index and weight: its authority job's
     counted: bool           # counted in its job's live processes (proc_count_in_job)
     run: RunClock           # its time on a CPU (proc/runclock.ritz)
     io: IoBytes
@@ -396,6 +397,7 @@ fn proc_free(i: i32)
     leave_job_count(i)
     procs[i].job = 0
     procs[i].account = JobAccount.none()
+    procs[i].share = JobAccount.none()
     procs[i].run = RunClock.new()
     procs[i].io = IoBytes { read: 0, written: 0 }
     atomic_store(@procs[i].syscalls, 0)
@@ -619,6 +621,7 @@ pub fn proc_new_child() -> i32
     # proc_set_job before the child starts.
     c.job = parent.job
     c.account = parent.account
+    c.share = parent.share
     c.counted = false
     c.class = parent.class.of_child()
     c.lender = 0
@@ -1036,18 +1039,18 @@ struct Share
 impl Share
     fn of(cpu: i32, i: i32) -> Share
         let at: i64 = share_at(cpu, share_job(i))
-        let mine: bool = share_owner[at] == procs[i].account.job()
+        let mine: bool = share_owner[at] == procs[i].share.job()
         let last: i32 = if mine then share_last[at] else i
         Share { charged: share_charge_of(at, i), wait: (i - last - 1 + MAX_PROCS) % MAX_PROCS }
 
 # The charge at `at` for slot `i`'s job: 0 when it is another job's.
 fn share_charge_of(at: i64, i: i32) -> u64
-    if share_owner[at] == procs[i].account.job() then share_charged[at] else 0
+    if share_owner[at] == procs[i].share.job() then share_charged[at] else 0
 
-# The share index of slot `i`'s job: its job table slot, the root's (0) for
-# a kernel thread.
+# The share index of slot `i`'s job: its authority job's table slot (a
+# group's job's), the root's (0) for a kernel thread.
 fn share_job(i: i32) -> i64
-    match procs[i].account.index()
+    match procs[i].share.index()
         Some(index) => if 0 <= index < MAX_JOBS then index else 0
         None => 0
 
@@ -1066,7 +1069,7 @@ fn share_floor_at(cpu: i32, class: SchedClass) -> i64
 fn share_picked(cpu: i32, i: i32)
     let at: i64 = share_at(cpu, share_job(i))
     let charged: u64 = share_charge_of(at, i)
-    share_owner[at] = procs[i].account.job()
+    share_owner[at] = procs[i].share.job()
     share_charged[at] = charged
     share_last[at] = i
     let floor_at: i64 = share_floor_at(cpu, procs[i].class)
@@ -1080,8 +1083,8 @@ fn share_charge_tick(cpu: i32, i: i32)
     let floor: u64 = share_floor[share_floor_at(cpu, procs[i].class)]
     let charged: u64 = share_charge_of(at, i)
     let from: u64 = if charged < floor then floor else charged
-    let weight: u64 = g_jobs.weight(procs[i].account) as u64
-    share_owner[at] = procs[i].account.job()
+    let weight: u64 = g_jobs.weight(procs[i].share) as u64
+    share_owner[at] = procs[i].share.job()
     share_charged[at] = from + SHARE_UNIT / weight
 
 impl Waits
@@ -1419,6 +1422,9 @@ pub fn proc_set_job(slot: i32, job: u64) -> bool
         return false
     p.job = job
     p.account = match g_jobs.account(job)
+        Some(acct) => acct
+        None => JobAccount.none()
+    p.share = match g_jobs.share_account(job)
         Some(acct) => acct
         None => JobAccount.none()
     true

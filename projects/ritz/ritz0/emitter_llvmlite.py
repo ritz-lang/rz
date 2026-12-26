@@ -7241,18 +7241,24 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         AGAST #1326).  Weak linkage: every module of a build that fills may
         emit one, and ritzlib.str's strong memset wins over all of them.
         """
-        # Check if memset already exists (e.g., from ritzlib.str import)
-        # If so, skip emitting our version - the user-provided one will work
+        # A memset this module DEFINES (it is ritzlib.str, or has its own)
+        # wins.  One it only DECLARES (an import reaching ritzlib.str) is
+        # not enough: str's object may be absent from the link, so the
+        # declaration gets the weak body, in its own
+        # signature (ritzlib's takes the fill byte as u8, not int).
+        memset_fn = None
         for gv in self.module.global_values:
             if gv.name == "memset":
-                return  # memset already defined, don't emit duplicate
-
-        # void* memset(void* dest, int c, size_t n)
-        memset_ty = ir.FunctionType(
-            self.i8.as_pointer(),
-            [self.i8.as_pointer(), self.i32, self.i64]
-        )
-        memset_fn = ir.Function(self.module, memset_ty, name="memset")
+                if not gv.is_declaration:
+                    return
+                memset_fn = gv
+        if memset_fn is None:
+            # void* memset(void* dest, int c, size_t n)
+            memset_ty = ir.FunctionType(
+                self.i8.as_pointer(),
+                [self.i8.as_pointer(), self.i32, self.i64]
+            )
+            memset_fn = ir.Function(self.module, memset_ty, name="memset")
         memset_fn.linkage = 'weak'
 
         entry = memset_fn.append_basic_block("entry")
@@ -7262,8 +7268,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         builder = ir.IRBuilder(entry)
         dest, c, n = memset_fn.args
 
-        # Truncate c (i32) to i8 for byte storage
-        c_byte = builder.trunc(c, self.i8)
+        # The fill byte: c's low 8 bits (it is already i8 in ritzlib's form)
+        c_byte = c if c.type == self.i8 else builder.trunc(c, self.i8)
 
         # Check if n == 0, skip loop
         is_zero = builder.icmp_unsigned("==", n, ir.Constant(self.i64, 0))

@@ -1,12 +1,14 @@
 # proc/job.ritz's job table (docs/USERS.md part 2, "Jobs"): jobs nest under
 # the root job, an ending job takes its child jobs with it, and a job id is
-# never handed out twice.
+# never handed out twice. A group nests like a job but lends no authority:
+# it is looked through to the job above, and freed once nothing is in it.
 
 import ritzlib.result { Result }
 import ritzlib.option { Option }
+import ritzlib.span { Span }
 import proc.job {
-    JobTable, JobError, JobAccount, JobLimits, JobUsage, ROOT_JOB, MAX_JOBS, DEFAULT_CPU_WEIGHT,
-    JOB_PAGE_BYTES,
+    JobTable, JobError, JobAccount, JobLimits, JobUsage, GroupOwner, ROOT_JOB, MAX_JOBS,
+    DEFAULT_CPU_WEIGHT, GROUP_RESERVE, JOB_PAGE_BYTES,
 }
 
 # job_set_limits keeps them on the job and charges every job above it: its
@@ -309,4 +311,176 @@ fn test_job_id_at_lists_every_job_once() -> i32
     assert t.id_at(1).unwrap_or(0) == a, "then a"
     assert t.id_at(2).unwrap_or(0) == b, "then b"
     assert t.id_at(3).is_none(), "three jobs"
+    0
+
+# The owner of the group `leader` leads, spawned by `creator`.
+fn owner(leader: u64, creator: u64) -> GroupOwner
+    GroupOwner { leader: leader, creator: creator }
+
+# A new group under `parent` led by `leader`, spawned by `creator`. Fails
+# the calling test if it is refused.
+[[test_helper]]
+fn grouped(t: @&JobTable, parent: u64, leader: u64, creator: u64) -> u64
+    match t.create_group(parent, owner(leader, creator))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a group under a live parent"
+            0
+
+[[test]]
+fn test_job_table_holds_256_jobs() -> i32
+    assert MAX_JOBS == 256, "MAX_JOBS"
+    let t: JobTable = fresh()
+    assert t.free_slots() == MAX_JOBS - 1, "every slot but the root's is free"
+    0
+
+[[test]]
+fn test_group_nests_but_its_authority_is_the_job_above() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = grouped(@&t, a, 10, 2)
+    let inner: u64 = grouped(@&t, g, 11, 10)
+    assert t.is_group(g) and t.is_group(inner), "both are groups"
+    assert not t.is_group(a), "a job is not a group"
+    assert t.within(inner, g) and t.within(inner, a), "groups nest under the job"
+    assert t.authority_of(inner) == a, "authority looks through both groups"
+    assert t.authority_of(g) == a, "and through one"
+    assert t.authority_of(a) == a, "a job is its own authority"
+    assert t.authority_of(99) == 99, "an unknown id is left as it is"
+    0
+
+[[test]]
+fn test_group_under_an_ending_or_unknown_job_is_refused() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    assert t.begin_end(a).is_ok(), "end a"
+    match t.create_group(a, owner(10, 2))
+        Ok(_) =>
+            assert false, "no group under an ending job"
+        Err(e) =>
+            match e
+                JobError.NoJob => pass
+                _ =>
+                    assert false, "NoJob"
+    assert t.create_group(77, owner(10, 2)).is_err(), "no group under no job"
+    0
+
+[[test]]
+fn test_group_is_found_by_its_owner_only() -> i32
+    var t: JobTable = fresh()
+    let g: u64 = grouped(@&t, ROOT_JOB, 10, 2)
+    let _ = made(@&t, ROOT_JOB)
+    let its_owner: GroupOwner = owner(10, 2)
+    let other_creator: GroupOwner = owner(10, 3)
+    let other_leader: GroupOwner = owner(11, 2)
+    match t.group_owned_by(@its_owner)
+        Some(id) =>
+            assert id == g, "the group pid 10 leads, made by pid 2"
+        None =>
+            assert false, "found"
+    assert t.group_owned_by(@other_creator).is_none(), "another process did not spawn it"
+    assert t.group_owned_by(@other_leader).is_none(), "pid 11 leads no group"
+    0
+
+[[test]]
+fn test_group_is_refused_at_the_reserve_while_a_job_is_not() -> i32
+    var t: JobTable = fresh()
+    while t.free_slots() > GROUP_RESERVE + 1
+        let _ = made(@&t, ROOT_JOB)
+    let last: u64 = grouped(@&t, ROOT_JOB, 10, 2)
+    assert t.free_slots() == GROUP_RESERVE, "the reserve is left"
+    match t.create_group(ROOT_JOB, owner(11, 2))
+        Ok(_) =>
+            assert false, "a group may not take the reserve"
+        Err(e) =>
+            match e
+                JobError.Full => pass
+                _ =>
+                    assert false, "Full"
+    assert t.create(ROOT_JOB).is_ok(), "a job may"
+    assert t.is_group(last), "the last group stays"
+    0
+
+[[test]]
+fn test_empty_groups_are_freed_innermost_first_and_jobs_stay() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let outer: u64 = grouped(@&t, a, 10, 2)
+    let inner: u64 = grouped(@&t, outer, 11, 10)
+    let before: i64 = t.count()
+    let in_inner: []u64 = [ROOT_JOB, inner]
+    assert t.release_empty_groups(@in_inner) == 0, "a process in the inner group holds both"
+    let in_outer: []u64 = [ROOT_JOB, outer]
+    assert t.release_empty_groups(@in_outer) == 1, "the empty inner group goes"
+    assert not t.is_group(inner) and t.is_group(outer), "the outer one is still held"
+    let none: []u64 = [ROOT_JOB]
+    assert t.release_empty_groups(@none) == 1, "then the outer one"
+    assert t.count() == before - 2, "both slots are free"
+    assert t.is_live(a), "an empty job is not a group: it stays"
+    0
+
+[[test]]
+fn test_empty_group_chain_is_freed_in_one_release() -> i32
+    var t: JobTable = fresh()
+    let outer: u64 = grouped(@&t, ROOT_JOB, 10, 2)
+    let _ = grouped(@&t, outer, 11, 10)
+    let none: []u64 = [ROOT_JOB]
+    assert t.release_empty_groups(@none) == 2, "the inner group, then its parent"
+    assert t.count() == 1, "only the root is left"
+    0
+
+[[test]]
+fn test_job_made_in_a_group_holds_it_and_ends_with_it() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = grouped(@&t, a, 10, 2)
+    let inside: u64 = made(@&t, g)
+    let none: []u64 = [ROOT_JOB]
+    assert t.release_empty_groups(@none) == 0, "a job nested in the group holds it"
+    assert t.within(inside, g), "the job is within the group"
+    assert t.authority_of(inside) == inside, "a job is its own authority, even in a group"
+    assert t.begin_end(g).is_ok(), "end the group"
+    t.finish_end(g)
+    assert not t.is_live(inside), "the job ended with the group"
+    assert t.is_live(a), "the job above stays"
+    0
+
+[[test]]
+fn test_group_charges_reach_the_job_above_and_its_limit() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = grouped(@&t, a, 10, 2)
+    limited(@&t, a, JobLimits.none().with_mem_max(pages_bytes(2)).with_procs_max(1))
+    assert t.charge_pages(account(@t, g), 2).is_ok(), "up to a's limit"
+    assert usage(@t, a).mem_bytes == pages_bytes(2), "a group's pages are its job's"
+    match t.charge_pages(account(@t, g), 1)
+        Ok(_) =>
+            assert false, "a group does not escape the memory limit above it"
+        Err(hit) =>
+            assert hit.job == a, "a is at its limit"
+    assert t.charge_process(account(@t, g)).is_ok(), "one process"
+    assert t.charge_process(account(@t, g)).is_err(), "nor its procs_max"
+    0
+
+[[test]]
+fn test_group_is_scheduled_on_its_authority_job_share() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = grouped(@&t, a, 10, 2)
+    let inner: u64 = grouped(@&t, g, 11, 10)
+    limited(@&t, a, JobLimits.none().with_cpu_weight(300))
+    let job_share: Option<JobAccount> = t.share_account(a)
+    let group_share: Option<JobAccount> = t.share_account(inner)
+    match group_share
+        Some(s) =>
+            assert s.job() == a, "a nested group shares a's CPU"
+            assert t.weight(s) == 300, "at a's weight"
+            match job_share
+                Some(js) =>
+                    assert s.index().unwrap_or(-1) == js.index().unwrap_or(-2), "in a's share slot"
+                None =>
+                    assert false, "a has a share"
+        None =>
+            assert false, "a group has a share"
+    assert t.share_account(99).is_none(), "no job, no share"
     0

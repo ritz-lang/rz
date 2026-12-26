@@ -858,7 +858,8 @@ Instances (§26) are what fill these. At the tables' first sizes (128
 processes, 64 jobs and pipes) a room host ran out at six to eight rooms of
 about ten processes and six pipes each (ROOM_HOST.md §5.3); at these, memory
 binds first, and a job has its own limits (§26.4), so one service can't take
-the tables from the rest. An instance
+the tables from the rest. The last 64 job slots are kept for jobs: a
+spawn's groups may not take them. An instance
 serves no name and costs none of the 64.
 
 ## 16. Dependencies

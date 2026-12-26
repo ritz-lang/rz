@@ -153,6 +153,17 @@ showing what it showed before panda ran, and panda's closing line must
 count the pointer lines it read. Prints `PANDA UP`, `PANDA QUIET <rows>`,
 `PANDA CLOSED` and `PASS`.
 
+`--pools` reads the kernel's system-wide pools at rest, on the desktop a
+person leaves up: after the login the first terminal cats POOLS_COMMAND
+(each /sys/pool file is `<in use> <cap>`), writes a stand-in account file
+and starts an interactive steven, idle at its prompt; Alt+Enter opens a
+second terminal with a second steven, and Alt+Enter a third, which waits
+POOLS_REST_S and cats the pools again. Both Stevens must still be up when
+the pools are read. Then `clear ; ps` lists the processes, if they fit
+the pane. Prints `POOL-BASE <pool> <in use> <cap>` per pool before the
+Stevens, `POOLS STEVEN` per steven, `POOL <pool> <in use> <cap>` per pool
+at rest, `POOLS PS` per process (or a `NOTE`) and `PASS`.
+
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal pipes a line into the shipped `/bin/ssh -i /keys/id_ed25519 ...
 'tr a-z A-Z; id'`, whose screen must show the line the remote `tr` read
@@ -610,6 +621,105 @@ def idle_syscalls(lines: list[str]) -> list[str]:
     """Each busiest syscall's `<name> <rate>`, from sysrate's SYSCALLS section."""
     _, calls = idle_sections(lines)
     return [" ".join(m.groups()) for line in calls for m in IDLE_SYSCALL.finditer(line)]
+
+
+# The pools scenario (`--pools`): the kernel's fixed-size pools, each
+# /sys/pool file one `<in use> <cap>` line, catted in POOL_NAMES' order.
+# A pool at its cap fails the next create of its kind: PIPE_MAX pipes in
+# use is "every spawn fails".
+POOL_NAMES: tuple[str, ...] = ("pipes", "procs", "jobs", "exchanges", "shm", "channels")
+POOLS_COMMAND = "cat " + " ".join(f"/sys/pool/{name}" for name in POOL_NAMES)
+POOL_LINE = re.compile(r"(\d+) (\d+)")
+# steven reads its bearer from $STEVEN_ACCOUNT before its session starts,
+# and exits without one. The image has no account, so the first terminal
+# writes a stand-in: no turn is taken, so nothing is ever sent with it.
+POOLS_ACCOUNT = "/tmp/pools-account.env"
+POOLS_STEVEN = f"export STEVEN_ACCOUNT={POOLS_ACCOUNT} ; steven"
+POOLS_FIRST_STEVEN = f"echo CLAUDE_CODE_OAUTH_TOKEN=pools > {POOLS_ACCOUNT} ; {POOLS_STEVEN}"
+# steven's status line at its idle prompt (steven lib/screen READY).
+STEVEN_READY = "steven: ready"
+# Its status line is index-0 ink (the terminal's own background) on green:
+# too little contrast for cell_glyph to read every letter, so it decodes
+# as `?te?e?? ?e???`. Each `?` there stands for the letter it could not read.
+STEVEN_READY_KNOWN_MIN = 3
+
+
+def shows_status(line: str, want: str) -> bool:
+    """Whether `line` holds `want`, each undecoded `?` standing for one of its
+    letters, with at least STEVEN_READY_KNOWN_MIN of them read as themselves."""
+    for at in range(len(line) - len(want) + 1):
+        window = line[at : at + len(want)]
+        if all(c == w or c == "?" for c, w in zip(window, want)) and \
+                sum(c == w and w != " " for c, w in zip(window, want)) >= STEVEN_READY_KNOWN_MIN:
+            return True
+    return False
+STEVEN_UP_WAIT_S = 90.0
+# How long a new tile, or a command's output, may take to show.
+POOLS_SHOW_WAIT_S = 30.0
+# How long the desktop rests, the third terminal up, before the read.
+POOLS_REST_S = 5.0
+POOLS_PS = "clear ; ps"
+# One ps row: PID, PPID, STATE and NAME, its tabs shown as spaces.
+PS_ROW = re.compile(r"(\d+)\s+(\d+)\s+([A-Z]+)\s+(\S.*)")
+
+
+def pool_readings(lines: list[str]) -> list[tuple[str, int, int]] | str | None:
+    """The pools POOLS_COMMAND printed, as (name, in use, cap) in
+    POOL_NAMES' order, once the prompt is back under its output; why, when
+    the output is not one `<in use> <cap>` line per pool; None while the
+    command has not run or not finished. A narrow pane wraps the command:
+    its tail's lines are pieces of POOLS_COMMAND, not output."""
+    at = max((i for i, line in enumerate(lines)
+              if (prompt_command(line) or "").startswith("cat /sys/pool/")), default=None)
+    if at is None:
+        return None
+    after = lines[at + 1:]
+    end = next((i for i, line in enumerate(after) if starts_with_prompt(line)), None)
+    if end is None:
+        return None
+    counts: list[tuple[int, int]] = []
+    other: list[str] = []
+    for line in after[:end]:
+        text = line.strip()
+        m = POOL_LINE.fullmatch(text)
+        if m is not None:
+            counts.append((int(m.group(1)), int(m.group(2))))
+        elif text and text not in POOLS_COMMAND:
+            other.append(text)
+    if len(counts) != len(POOL_NAMES) or other:
+        shown = " | ".join(other) if other else "nothing else"
+        return (f"{len(counts)} `<in use> <cap>` lines for the {len(POOL_NAMES)} pools "
+                f"({', '.join(POOL_NAMES)}); the pane also shows: {shown}")
+    return [(name, used, cap) for name, (used, cap) in zip(POOL_NAMES, counts)]
+
+
+def steven_problem(lines: list[str]) -> str | None:
+    """Why the steven POOLS_STEVEN started has gone, or None while it may
+    still be starting or up: the shell's empty prompt is back under the
+    line that started it, with steven's last words if it said any. A steven
+    that is up holds the pane's screen, so no prompt shows at all."""
+    if not job_prompt_back(lines, POOLS_STEVEN):
+        return None
+    said = [line.strip() for line in lines if line.startswith("steven:")]
+    shown = " | ".join(line for line in lines[-4:] if line.strip())
+    return f"steven exited: {said[-1]}" if said else f"steven exited; the pane ends {shown}"
+
+
+def ps_rows(lines: list[str]) -> list[str] | None:
+    """`PID PPID STATE NAME` for each row `ps` printed under its heading,
+    once the prompt is back under them; None while ps runs, or when its
+    heading is not on the pane (the list ran off it)."""
+    at = max((i for i, line in enumerate(lines) if line.split()[:2] == ["PID", "PPID"]), default=None)
+    if at is None:
+        return None
+    after = lines[at + 1:]
+    end = next((i for i, line in enumerate(after) if starts_with_prompt(line)), None)
+    if end is None:
+        return None
+    return [" ".join(m.groups()) for line in after[:end]
+            if (m := PS_ROW.fullmatch(line.strip())) is not None]
+
+
 DASH_NET_COMMAND = "rperf"
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
@@ -3965,6 +4075,9 @@ def watch(args: argparse.Namespace) -> int:
     phase_at = 0.0
     idle_table_seen = False
     idle_started = 0.0
+    # The pools scenario's third pane as last read: the Stevens beside it
+    # may repaint, so the pane, not the frame, must have settled.
+    pools_pane: list[str] = []
     open_at = 0.0
     doom_sigs: set[int] = set()
     walk_held_s = DOOM_WALK_S
@@ -4191,6 +4304,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.idle:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "idle-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.pools:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "pools-terminal"
                         time.sleep(0.1)
                         continue
                     if args.vkcube_gpu:
@@ -5271,6 +5389,140 @@ def watch(args: argparse.Namespace) -> int:
                 if time.monotonic() - phase_at >= IDLE_RESULT_WAIT_S:
                     save(shots, phase, shot, text)
                     why = f"sysrate's verdict was not in {IDLE_OUT} within {IDLE_RESULT_WAIT_S:.0f} s"
+                    break
+                time.sleep(0.1)
+                continue
+            # The pools at rest: two idle Stevens in two terminals and a
+            # third terminal that reads /sys/pool, the first terminal's
+            # reading before the Stevens the baseline.
+            if phase == "pools-terminal":
+                if terminal_ready(lines):
+                    save(shots, phase, shot, text)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(POOLS_COMMAND)))
+                    phase_at = time.monotonic()
+                    phase = "pools-base"
+                time.sleep(0.1)
+                continue
+            if phase == "pools-base":
+                readings = pool_readings(lines) if settled else None
+                if isinstance(readings, str):
+                    save(shots, phase, shot, text)
+                    why = f"the pools before the Stevens: {readings}"
+                    break
+                if readings is not None:
+                    save(shots, phase, shot, text)
+                    for name, used, cap in readings:
+                        print(f"POOL-BASE {name} {used} {cap}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(POOLS_FIRST_STEVEN)))
+                    phase_at = time.monotonic()
+                    phase = "pools-steven-one"
+                elif time.monotonic() - phase_at >= POOLS_SHOW_WAIT_S:
+                    save(shots, phase, shot, text)
+                    why = f"`{POOLS_COMMAND}` showed no pools within {POOLS_SHOW_WAIT_S:.0f} s"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase in ("pools-steven-one", "pools-steven-two"):
+                # The first steven fills the one tile; the second is the
+                # right of two columns.
+                if phase == "pools-steven-one":
+                    pane, terminal = lines, 1
+                else:
+                    rect = tiled_rects("columns", 2, width, height)[1]
+                    pane, terminal = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rect), rect), 2
+                problem = steven_problem(pane)
+                if problem is not None:
+                    save(shots, phase, shot, text)
+                    why = f"the steven in terminal {terminal}: {problem}"
+                    break
+                if any(shows_status(line, STEVEN_READY) for line in pane):
+                    save(shots, phase, shot, text)
+                    print(f"POOLS STEVEN {terminal} idle at its prompt")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase_at = time.monotonic()
+                    phase = "pools-two" if terminal == 1 else "pools-three"
+                elif time.monotonic() - phase_at >= STEVEN_UP_WAIT_S:
+                    save(shots, phase, shot, text)
+                    shown = " | ".join(line for line in pane[-4:] if line.strip())
+                    why = (f"the steven in terminal {terminal} showed no `{STEVEN_READY}` within "
+                           f"{STEVEN_UP_WAIT_S:.0f} s; the pane ends {shown}")
+                    break
+                time.sleep(0.2)
+                continue
+            if phase in ("pools-two", "pools-three"):
+                # Alt+Enter splits the one tile into two columns, then the
+                # selected right column again, as chord-two and chord-three.
+                if phase == "pools-two":
+                    rects, focused = tiled_rects("columns", 2, width, height), 1
+                else:
+                    rects, focused = split_right_rects(width, height), 2
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[focused]), rects[focused])
+                problem = tiles_problem(width, height, rgb, "columns", rects, focused)
+                if problem is None and terminal_ready(new):
+                    save(shots, phase, shot, text)
+                    if phase == "pools-two":
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(POOLS_STEVEN)))
+                        phase = "pools-steven-two"
+                    else:
+                        print(f"POOLS REST {POOLS_REST_S:.0f} s, three terminals {describe_rects(rects)}")
+                        phase = "pools-rest"
+                    phase_at = time.monotonic()
+                elif time.monotonic() - phase_at >= POOLS_SHOW_WAIT_S:
+                    save(shots, phase, shot, text)
+                    why = (f"Alt+Enter gave no terminal {focused + 1} at a prompt in "
+                           f"{describe_rects(rects)} within {POOLS_SHOW_WAIT_S:.0f} s: "
+                           f"{problem or 'its pane shows no prompt'}")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "pools-rest":
+                if time.monotonic() - phase_at >= POOLS_REST_S:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(POOLS_COMMAND)))
+                    phase_at = time.monotonic()
+                    phase = "pools-read"
+                time.sleep(0.1)
+                continue
+            if phase in ("pools-read", "pools-ps"):
+                rects = split_right_rects(width, height)
+                panes = [decode_pane_rect(width, height, rgb, pane_face(faces, large_at, r), r) for r in rects]
+                pane_settled = panes[2] == pools_pane
+                pools_pane = panes[2]
+                if phase == "pools-read":
+                    readings = pool_readings(panes[2]) if pane_settled else None
+                    if isinstance(readings, str):
+                        save(shots, phase, shot, "\n".join(panes[2]))
+                        why = f"the pools at rest: {readings}"
+                        break
+                    if readings is not None:
+                        save(shots, phase, shot, "\n".join(panes[2]))
+                        # A steven that left would make this a reading of
+                        # something other than two Stevens at rest.
+                        gone = [i + 1 for i in (0, 1) if terminal_ready(panes[i])]
+                        if gone:
+                            why = f"the steven in terminal {gone[0]} had exited when the pools were read"
+                            break
+                        for name, used, cap in readings:
+                            print(f"POOL {name} {used} {cap}")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(POOLS_PS)))
+                        phase_at = time.monotonic()
+                        phase = "pools-ps"
+                    elif time.monotonic() - phase_at >= POOLS_SHOW_WAIT_S:
+                        save(shots, phase, shot, "\n".join(panes[2]))
+                        why = f"`{POOLS_COMMAND}` in terminal 3 showed no pools within {POOLS_SHOW_WAIT_S:.0f} s"
+                        break
+                    time.sleep(0.1)
+                    continue
+                rows = ps_rows(panes[2]) if pane_settled else None
+                if rows is not None or time.monotonic() - phase_at >= POOLS_SHOW_WAIT_S:
+                    save(shots, phase, shot, "\n".join(panes[2]))
+                    if rows is None:
+                        print(f"NOTE: `{POOLS_PS}` in terminal 3 showed no list under its heading "
+                              f"within {POOLS_SHOW_WAIT_S:.0f} s (more rows than the pane?)")
+                    for row in rows or []:
+                        print(f"POOLS PS {row}")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
                     break
                 time.sleep(0.1)
                 continue
@@ -6470,6 +6722,13 @@ def main(argv: list[str]) -> int:
         help="the idle scenario: dash in one pane and /bin/sysrate in a "
              "second; every process stays under its syscall budget while "
              "nothing is typed",
+    )
+    w.add_argument(
+        "--pools",
+        action="store_true",
+        help="the pools scenario: two idle interactive Stevens in two "
+             "terminals, then /sys/pool read in a third at rest; prints "
+             "`POOL <pool> <in use> <cap>` per pool",
     )
     w.add_argument(
         "--dash-net",

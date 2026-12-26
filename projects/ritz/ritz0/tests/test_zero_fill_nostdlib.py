@@ -156,7 +156,15 @@ def test_zero_fill_links_nostdlib(request, tmp_path, prog, compiler, opt):
     ll = _ll(request, compiler, tmp_path, PROGRAMS[prog])
     obj = tmp_path / f"zf{opt}.o"
     cc = subprocess.run(
-        ["clang", "-c", opt, "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)],
+        [
+            "clang",
+            "-c",
+            opt,
+            "--target=x86_64-unknown-linux-gnu",
+            str(ll),
+            "-o",
+            str(obj),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -181,3 +189,47 @@ def test_zero_fill_links_nostdlib(request, tmp_path, prog, compiler, opt):
         f"{prog} {compiler} {opt}: link:\n{built.stderr[-2000:]}"
     )
     assert subprocess.run([str(exe)], check=False, timeout=60).returncode == 0
+
+
+# An import that only DECLARES `memset` (ritzlib.span reaches
+# ritzlib.str, whose `memset` lives in str's own object) made ritz0 skip its
+# weak helper, so a --no-runtime module linked without ritzlib.str failed
+# with `undefined reference to memset` (harland's proc/job.ritz in
+# test_harland_syscall_dispatch.py).  A declaration is not a definition.
+IMPORTS_DECL = """\
+import ritzlib.span { Span }
+
+fn count(s: Span<u64>) -> u64
+    s.len
+
+fn main() -> i32
+    var b: [256]bool = [false; 256]
+    b[3] as i32
+"""
+
+
+@pytest.mark.integration
+def test_ritz0_defines_memset_when_an_import_only_declares_it(tmp_path):
+    src = tmp_path / "decl.ritz"
+    src.write_text(IMPORTS_DECL)
+    ll = tmp_path / "decl.ll"
+    env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
+    proc = run_ritz0(
+        [str(src), "--no-runtime", "-o", str(ll)], cwd=tmp_path, env=env, timeout=300
+    )
+    assert proc.returncode == 0 and ll.exists(), proc.stderr[-2000:]
+    obj = tmp_path / "decl.o"
+    cc = subprocess.run(
+        ["clang", "-c", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cc.returncode == 0, cc.stderr[-2000:]
+    undef = subprocess.run(
+        ["nm", "-u", str(obj)], capture_output=True, text=True, check=True
+    )
+    assert "memset" not in undef.stdout.split(), (
+        f"the object needs an outside memset:\n{undef.stdout}"
+    )
