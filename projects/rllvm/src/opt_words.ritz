@@ -1,0 +1,140 @@
+# opt_words: four adjacent little-endian i8 stores of one value become one i32 store.
+# -O0 never calls this.
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.option { Option }
+import rllvm.ir
+import rllvm.opt_bytes { Addr, byte_addr }
+import rllvm.opt_ir
+
+const WORD_BYTES: i64 = 4
+
+# Bits `shift` and up of `value`, as wide as a word at least.
+struct Bits
+    value: i64
+    shift: i64
+
+# Each byte of a word stored on its own, lowest address first, with nothing
+# between the four that touches memory, is one i32 store where the last one
+# is. Only on a little-endian target: every triple rllvm accepts is x86-64,
+# and a module naming any other is left alone.
+pub fn fold_le_stores(m: @&Module) -> bool
+    if m.triple.len > 0 and not m.triple.starts_with("x86_64-")
+        return false
+    var changed: bool = false
+    for i in 0..m.funcs.len
+        let f: Function = m.funcs.get(i)
+        if not has_body(@f)
+            continue
+        for b in 0..f.nblocks
+            if words_block(m, @f, f.first_block + b)
+                changed = true
+    changed
+
+fn words_block(m: @&Module, f: @Function, bi: i64) -> bool
+    let blk: Block = m.blocks.get(bi)
+    var keep: Vec<i64> = vec_new<i64>()
+    # The byte stores in a row that end here, and where they are in `keep`.
+    var run: Vec<i64> = vec_new<i64>()
+    var kept_at: Vec<i64> = vec_new<i64>()
+    var changed: bool = false
+    for k in 0..blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if not is_byte_store(m, @inst)
+            if touches_memory(@inst)
+                run.clear()
+                kept_at.clear()
+            keep.push(at)
+            continue
+        run.push(at)
+        kept_at.push(keep.len)
+        keep.push(at)
+        if run.len < WORD_BYTES
+            continue
+        match word_of(m, f, @run)
+            None => pass
+            Some(value) =>
+                let first: i64 = run.len - WORD_BYTES
+                let ptr: i64 = operand(m, @m.insts.get(run.get(first)), 1)
+                for j in 0..WORD_BYTES
+                    keep.remove(kept_at.get(run.len - 1 - j))
+                emit_word(m, @inst, value, ptr, @&keep)
+                run.clear()
+                kept_at.clear()
+                changed = true
+    if changed
+        rebuild_block(m, bi, @keep)
+    changed
+
+fn is_byte_store(m: @Module, inst: @Inst) -> bool
+    if inst.op != Opcode.Store or inst.count < 2 or inst.is_volatile or inst.is_atomic
+        return false
+    int_bits_ty(m, m.values.get(operand(m, inst, 0)).ty) == 8
+
+# Can `inst` read or write memory, or leave the block?
+fn touches_memory(inst: @Inst) -> bool
+    not pure_op(inst.op) or inst.is_volatile or inst.is_atomic
+
+# The value whose low 32 bits the last four stores of `run` write, low byte
+# at the lowest address.
+fn word_of(m: @Module, f: @Function, run: @Vec<i64>) -> Option<i64>
+    let first: i64 = run.len - WORD_BYTES
+    let low: Inst = m.insts.get(run.get(first))
+    let to: Addr = byte_addr(m, f, operand(m, @low, 1))?
+    let word: Bits = bits_of(m, f, operand(m, @low, 0))?
+    if word.shift != 0
+        return None
+    for j in 1..WORD_BYTES
+        let store: Inst = m.insts.get(run.get(first + j))
+        let at: Addr = byte_addr(m, f, operand(m, @store, 1))?
+        if not same_val(m, at.base, to.base) or at.off -% to.off != j
+            return None
+        let part: Bits = bits_of(m, f, operand(m, @store, 0))?
+        if part.shift != j * 8 or not same_val(m, part.value, word.value)
+            return None
+    Some(word.value)
+
+# The byte `vid`, as the bits of a wider value it is cut from: through every
+# trunc, shift right, mask and zext that leaves its eight bits what they are.
+fn bits_of(m: @Module, f: @Function, vid: i64) -> Option<Bits>
+    var got = Bits { value: vid, shift: 0 }
+    while true
+        let def: i64 = def_at(m, f, got.value)
+        if def < 0
+            break
+        let inst: Inst = m.insts.get(def)
+        if inst.count < 1
+            break
+        let from: i64 = operand(m, @inst, 0)
+        let width: i64 = int_bits_ty(m, m.values.get(from).ty)
+        if width < got.shift + 8
+            break
+        match inst.op
+            Opcode.Trunc | Opcode.ZExt => got.value = from
+            Opcode.LShr =>
+                let by: i64 = int_of(m, operand(m, @inst, 1)).unwrap_or(-1)
+                if by < 0 or by + got.shift + 8 > width
+                    break
+                got = Bits { value: from, shift: got.shift + by }
+            Opcode.And =>
+                let mask: i64 = int_of(m, operand(m, @inst, 1)).unwrap_or(0)
+                if got.shift != 0 or (mask & 255) != 255
+                    break
+                got.value = from
+            _ => break
+    if int_bits_ty(m, m.values.get(got.value).ty) < WORD_BYTES * 8
+        return None
+    Some(got)
+
+# Store the low 32 bits of `value` at `ptr`, on the source line of `last`.
+fn emit_word(m: @&Module, last: @Inst, value: i64, ptr: i64, keep: @&Vec<i64>)
+    var word: i64 = value
+    if int_bits_ty(m, m.values.get(value).ty) > WORD_BYTES * 8
+        let name: StrView = fresh(m)
+        word = add_local(m, TY_I32, name)
+        let cut: [1]i64 = [value]
+        keep.push(emit(m, inst_blank(Opcode.Trunc, name, TY_I32), @vec_from_span<i64>(@cut)))
+    var store: Inst = *last
+    store.align = 1
+    let ops: [2]i64 = [word, ptr]
+    keep.push(emit(m, store, @vec_from_span<i64>(@ops)))

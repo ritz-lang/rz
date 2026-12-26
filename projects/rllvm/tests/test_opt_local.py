@@ -8,6 +8,8 @@ loop-carried aggregate, a byte gather split by a store) is asserted too.
 
 from __future__ import annotations
 
+import pytest
+
 from test_opt import PRINTF, objdump, optimize, printed
 from test_opt_more import fn_text, ir_text
 
@@ -1196,3 +1198,55 @@ entry:
     assert got["o2"]["stdout"] == printed(1)
     src = tmp_path / "vecre.ll"
     assert "alloca <4 x i64>" in text_of(rllvm_ir_bin, src, "-O2", "retyped")
+
+
+def scatter(name: str, order=(0, 1, 2, 3), shifts=(0, 8, 16, 24), masked=True, between="") -> str:
+    """Store byte `shifts[i]` of an i32 at offset `i`, the offsets in `order`."""
+    out = [f"define void @{name}(ptr %p, i32 %v) noinline {{", "entry:", "  %w = zext i32 %v to i64"]
+    for n, i in enumerate(order):
+        out += [f"  %p{i} = getelementptr i8, ptr %p, i64 {i}", f"  %s{i} = lshr i64 %w, {shifts[i]}"]
+        cut = f"%s{i}"
+        if masked:
+            out.append(f"  %m{i} = and i64 {cut}, 255")
+            cut = f"%m{i}"
+        out += [f"  %b{i} = trunc i64 {cut} to i8", f"  store i8 %b{i}, ptr %p{i}"]
+        if n == 1 and between:
+            out.append(between)
+    return "\n".join([*out, "  ret void", "}"]) + "\n"
+
+
+def scattered(rllvm_bin, rllvm_ir_bin, tmp_path, name: str, func: str) -> str:
+    """The -O2 IR of @f, once its -O2 code stores what clang's does."""
+    body = PRINTF + func + """
+define i32 @main() {
+entry:
+  %slot = alloca [2 x i32]
+  store [2 x i32] zeroinitializer, ptr %slot
+  %q = getelementptr i8, ptr %slot, i64 1
+  call void @f(ptr %q, i32 -2023406815)
+  %r = load i64, ptr %slot
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    optimize(rllvm_bin, tmp_path, name, body)
+    return text_of(rllvm_ir_bin, tmp_path / f"{name}.ll", "-O2", "f")
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_little_endian_byte_stores_become_one_store(rllvm_bin, rllvm_ir_bin, tmp_path, masked):
+    folded = scattered(rllvm_bin, rllvm_ir_bin, tmp_path, "lestore", scatter("f", masked=masked))
+    assert "store i32 %v" in folded
+    assert "store i8" not in folded
+
+
+@pytest.mark.parametrize("why, func", [
+    ("big_endian", scatter("f", shifts=(24, 16, 8, 0))),
+    ("same_byte_twice", scatter("f", shifts=(0, 8, 8, 24))),
+    ("read_between", scatter("f", between="  %r = load volatile i8, ptr %p0")),
+    ("written_between", scatter("f", between="  store i16 7, ptr %p1")),
+])
+def test_other_byte_stores_stay_separate(rllvm_bin, rllvm_ir_bin, tmp_path, why, func):
+    folded = scattered(rllvm_bin, rllvm_ir_bin, tmp_path, why, func)
+    assert folded.count("store i8") == 4
+    assert "store i32" not in folded

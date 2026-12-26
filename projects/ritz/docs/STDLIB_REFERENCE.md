@@ -8011,6 +8011,8 @@ platform's fatal hook, as a missing hashmap key does
 | `endian_read_u16_be` / `_le` | `fn(s: [u8], off: i64) -> u16` | Read a u16 in big / little endian |
 | `endian_read_u32_be` / `_le` | `fn(s: [u8], off: i64) -> u32` | Read a u32 in big / little endian |
 | `endian_read_u64_be` / `_le` | `fn(s: [u8], off: i64) -> u64` | Read a u64 in big / little endian |
+| `endian_read_u32s_le` | `fn(s: [u8], off: i64, words: [u32])` | Fill `words` with the little-endian u32s from `off` on, one after another |
+| `endian_write_u32s_le` | `fn(s: [u8], off: i64, words: [u32])` | Write `words` little endian from `off` on, one after another |
 | `endian_write_u16_be` / `_le` | `fn(s: [u8], off: i64, v: u16)` | Write a u16 in big / little endian |
 | `endian_write_u32_be` / `_le` | `fn(s: [u8], off: i64, v: u32)` | Write a u32 in big / little endian |
 | `endian_write_u64_be` / `_le` | `fn(s: [u8], off: i64, v: u64)` | Write a u64 in big / little endian |

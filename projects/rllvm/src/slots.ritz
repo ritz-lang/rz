@@ -1,7 +1,7 @@
 # slots: which SSA values may share a stack slot (DESIGN.md "Optimization
-# bar"). The lowerer keeps every value in memory, but a value
-# only needs its bytes from its definition to its last use: two values whose
-# live ranges never overlap can use the same slot. That is what keeps a
+# bar"). A value no register holds needs its bytes only from its definition
+# to its last use: two values whose live ranges never overlap can use the
+# same slot. That is what keeps a
 # kernel-model frame near clang -O0's under harland's 4 KiB stacks.
 #
 # A live range here is an interval of instruction positions, numbered in
@@ -27,7 +27,7 @@ pub struct Live
 
 impl Live
     # This range widened to take in `pos`.
-    fn with(self: @Live, pos: i64) -> Live
+    pub fn with(self: @Live, pos: i64) -> Live
         Live { start: if pos < self.start then pos else self.start, end: if pos > self.end then pos else self.end }
 
 # A value read in place (lower.ritz fold_aggregate_loads): its bytes are at
@@ -50,6 +50,15 @@ pub struct Shared
     size: i64
     busy: i64
 
+# Where every value of a function is live.
+pub struct Liveness
+    ranges: Vec<Live>       # value -> its hull
+    live_out: Rows          # block -> the values live at its end
+    home: Vec<i64>          # value -> the block that defines it, or -1
+    def_at: Vec<i64>        # value -> the position that defines it, or -1
+    first: Vec<i64>         # block -> its first position
+    last: Vec<i64>          # block -> its last position
+
 # One bit per value for each block.
 struct Rows
     words: i64
@@ -65,6 +74,9 @@ impl Rows
 
     fn put(self: @&Rows, row: i64, w: i64, bits: i64)
         self.bits.set(row * self.words + w, bits)
+
+    fn has(self: @Rows, row: i64, v: i64) -> bool
+        ((self.word(row, v / 64) >> (v % 64)) & 1) != 0
 
     fn add(self: @&Rows, row: i64, v: i64)
         let w: i64 = v / 64
@@ -106,7 +118,7 @@ fn target(m: @Module, blocks: @HashMap<StrView, i64>, vid: i64, line: i64) -> Re
 
 # The label operands of a terminator: br's one or two, switch's default and
 # each case's destination.
-fn successor_operands(inst: @Inst) -> Vec<i64>
+pub fn successor_operands(inst: @Inst) -> Vec<i64>
     var ks = vec_new<i64>()
     if inst.op == Opcode.Br
         if inst.count == 1
@@ -126,11 +138,19 @@ fn successor_operands(inst: @Inst) -> Vec<i64>
 # sigil, numbered 0..n). A value no instruction defines (a parameter) is
 # live from position -1, the prologue that writes it.
 # `folded` maps each value read in place to the pointer it is read through.
-pub fn live_ranges(m: @Module, f: @Function, index: @HashMap<StrView, i64>, folded: @HashMap<StrView, Fold>, n: i64) -> Result<Vec<Live>, Fail>
+pub fn live_ranges(
+    m: @Module,
+    f: @Function,
+    index: @HashMap<StrView, i64>,
+    folded: @HashMap<StrView, Fold>,
+    n: i64,
+) -> Result<Liveness, Fail>
     let nb: i64 = f.nblocks
     var live = vec_new<Live>()
     var home = vec_new<i64>()       # the block that defines each value
+    var def_at = vec_new<i64>()
     for v in 0..n
+        def_at.push(-1)
         live.push(Live { start: -1, end: -1 })
         home.push(-1)
     var blocks: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -148,6 +168,7 @@ pub fn live_ranges(m: @Module, f: @Function, index: @HashMap<StrView, i64>, fold
                     Some(v) =>
                         live.set(v, Live { start: pos, end: pos })
                         home.set(v, b)
+                        def_at.set(v, pos)
                     None => pass
             pos += 1
         last.push(if pos > first.get(b) then pos - 1 else pos)
@@ -233,7 +254,61 @@ pub fn live_ranges(m: @Module, f: @Function, index: @HashMap<StrView, i64>, fold
                     live.set(v, live.get(v).with(first.get(b)))
                 if ((out >> bit) & 1) != 0
                     live.set(v, live.get(v).with(last.get(b)))
-    Ok(live)
+    Ok(Liveness {
+        ranges: live, live_out: live_out, home: home, def_at: def_at, first: first, last: last
+    })
+
+# What a value's readers are found with: its function and the maps
+# live_ranges was given.
+pub struct Reads
+    m: @Module
+    f: @Function
+    index: @HashMap<StrView, i64>
+    folded: @HashMap<StrView, Fold>
+
+impl Reads
+    # Does instruction `inst` read value `v`? A phi reads on its edges.
+    fn has(self: @Reads, inst: @Inst, v: i64) -> bool
+        if inst.op == Opcode.Phi
+            return false
+        for j in 0..inst.count
+            let vid: i64 = slot_operand(self.m, inst, j)
+            let named: Option<i64> = local_index(self.m, self.index, self.folded, vid)
+            for read in [named, added_index(self.m, self.index, self.folded, vid)]
+                match read
+                    Some(i) =>
+                        if i == v
+                            return true
+                    None => pass
+        false
+
+impl Liveness
+    # Is one of `a` and `b`, which instructions define, live where the other
+    # is made? If not, one slot can hold both.
+    pub fn interferes(self: @Liveness, reads: @Reads, a: i64, b: i64) -> bool
+        self.is_live_past(reads, a, b) or self.is_live_past(reads, b, a)
+
+    # Is `v` live after the instruction that defines `other`? The phis of one
+    # block are all made at once.
+    fn is_live_past(self: @Liveness, reads: @Reads, v: i64, other: i64) -> bool
+        let b: i64 = self.home.get(other)
+        let pos: i64 = self.def_at.get(other)
+        let blk: Block = reads.m.blocks.get(reads.f.first_block + b)
+        let from: i64 = blk.first + pos - self.first.get(b)
+        if self.home.get(v) == b and self.def_at.get(v) > pos
+            return self.is_phi(reads, v) and reads.m.insts.get(from).op == Opcode.Phi
+        if self.live_out.has(b, v)
+            return true
+        for k in (from + 1)..(blk.first + blk.count)
+            let inst: Inst = reads.m.insts.get(k)
+            if reads.has(@inst, v)
+                return true
+        false
+
+    fn is_phi(self: @Liveness, reads: @Reads, v: i64) -> bool
+        let b: i64 = self.home.get(v)
+        let blk: Block = reads.m.blocks.get(reads.f.first_block + b)
+        reads.m.insts.get(blk.first + self.def_at.get(v) - self.first.get(b)).op == Opcode.Phi
 
 # Value indices in the order to place them: by where each range starts.
 pub fn by_start(live: @Vec<Live>) -> Vec<i64>
