@@ -3,7 +3,8 @@
 # work, round robin within a class, a bounded turn for whoever a better class
 # keeps waiting, the kick a wake sends a CPU that runs a lesser class, and the
 # CPU a caller lends the service it woke; and within a class, a share of the
-# CPU for each job in proportion to its weight, round robin within the job.
+# CPU for each job in proportion to its weight, round robin within the job,
+# charged by the time its processes ran.
 
 import proc.table {
     BLOCK_WAIT, PATIENCE_TICKS, PROC_BSP_CPU, SchedClass, proc_at, proc_block, proc_class,
@@ -11,8 +12,10 @@ import proc.table {
     proc_new_child, proc_pick_next, proc_services_homed, proc_set_class, proc_set_current,
     proc_set_home, proc_start,
     proc_repick_asked, proc_table_reset, proc_take_repick, proc_tick, proc_wake_pid,
-    proc_set_job, proc_slots_end, proc_abort_child, MAX_PROCS
+    proc_set_job, proc_set_on, proc_slots_end, proc_abort_child, MAX_PROCS, proc_run_start,
+    proc_run_stop, proc_share_charged
 }
+import proc.runclock { RunStamp }
 import proc.job { JobLimits, ROOT_JOB, g_jobs }
 
 # proc/table.ritz's CPU hooks: the CPU a test says it is on, and the kicks
@@ -67,15 +70,35 @@ fn service(cpu: i32) -> i32
 fn is_class(slot: i32, class: SchedClass) -> bool
     proc_class(slot) == class
 
+# The TSC every CPU here reads; a timer tick is TICK_CYCLES of it.
+var g_now: u64 = 0
+const TICK_CYCLES: u64 = 1000000
+
+# What proc/sched.ritz sched_switch_to does: the process leaving this CPU is
+# stopped at the clock and the one switched to started (-1: the idle context).
+fn switch_to(next: i32)
+    let prev: i32 = proc_current_slot()
+    if prev == next
+        return
+    let stamp = RunStamp { tsc: g_now, steal_ns: 0 }
+    proc_run_stop(prev, stamp)
+    proc_set_current(next)
+    proc_run_start(next, stamp)
+
 # What this CPU's scheduler does at a switch: pick, and run what it picked.
 fn run_next() -> i32
     let next: i32 = proc_pick_next()
-    proc_set_current(next)
+    switch_to(next)
     next
+
+# One timer tick on this CPU, with no pick after it.
+fn tick_only()
+    g_now += TICK_CYCLES
+    proc_tick(g_now)
 
 # One timer tick on this CPU, then its pick.
 fn tick() -> i32
-    proc_tick()
+    tick_only()
     run_next()
 
 # Block the process in `slot`, as itself, on CPU `cpu`.
@@ -167,7 +190,7 @@ fn test_proc_pick_counts_only_ticks_batch_work_waited_through() -> i32
         let _ = tick()
     sleep_on(AP, person)
     assert run_next() == compiler, "it runs while the person's process sleeps"
-    proc_tick()
+    tick_only()
     assert wake_from(PROC_BSP_CPU, person)
     g_cpu = AP
     assert run_next() == person
@@ -271,9 +294,9 @@ fn test_proc_contended_counts_the_ticks_that_owe_another_process_the_cpu() -> i3
     proc_set_current(spinner)
     assert not proc_contended(), "the compiler's turn has not come"
     for _ in 0..PATIENCE_TICKS
-        proc_tick()
+        tick_only()
     assert proc_contended(), "its turn"
-    proc_tick()
+    tick_only()
     g_cpu = PROC_BSP_CPU
     let _ = interactive(AP)
     g_cpu = AP
@@ -449,7 +472,7 @@ fn test_proc_contended_counts_a_lone_service_as_nobodys_debt() -> i32
     assert run_next() == storage
     assert not proc_contended(), "the person's turn has not come"
     for _ in 0..PATIENCE_TICKS
-        proc_tick()
+        tick_only()
     assert proc_contended(), "its turn"
     0
 
@@ -572,4 +595,61 @@ fn test_proc_pick_finds_a_process_in_the_last_slot_of_a_full_table() -> i32
     assert run_next() == last
     assert tick() == last, "alone on its CPU it runs on"
     assert not proc_contended()
+    0
+
+# The charge a job of weight 100 pays for `cycles` of a CPU.
+fn charge_of(cycles: u64) -> u64
+    cycles * 1000 / 100
+
+[[test]]
+fn test_proc_share_charges_a_tick_and_then_the_switch_out_each_cycle_once() -> i32
+    boot()
+    let alone: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert run_next() == alone
+    tick_only()
+    assert proc_share_charged(AP, alone) == charge_of(TICK_CYCLES), "the tick charges its time"
+    g_now += TICK_CYCLES / 2
+    switch_to(-1)
+    let ran: u64 = TICK_CYCLES + TICK_CYCLES / 2
+    assert proc_share_charged(AP, alone) == charge_of(ran), "the switch-out only what came after"
+    switch_to(-1)
+    assert proc_share_charged(AP, alone) == charge_of(ran), "and nothing twice"
+    0
+
+[[test]]
+fn test_proc_pick_charges_a_job_whose_calls_all_fall_between_ticks() -> i32
+    boot()
+    let pager: i32 = in_job(job_weighted(100), AP)
+    let caller: i32 = in_job(job_weighted(100), 2)
+    g_cpu = AP
+    assert run_next() == pager
+    for t in 0..5
+        tick_only()
+    # The caller is on this CPU at every pick: forwarded calls a tenth of a
+    # tick long, each ending in a move back to its home.
+    proc_set_on(caller, AP)
+    var pager_turns: i32 = 0
+    for n in 0..220
+        if run_next() == pager
+            pager_turns += 1
+            tick_only()
+        else
+            g_now += TICK_CYCLES / 10
+            switch_to(-1)
+    assert 15 <= pager_turns <= 25, "a tick for every ten calls of a tenth"
+    0
+
+[[test]]
+fn test_proc_pick_gives_a_new_job_no_head_start_over_one_that_ran_alone() -> i32
+    boot()
+    let old: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert run_next() == old
+    for t in 0..100
+        let _ = tick()
+    let new: i32 = in_job(job_weighted(100), AP)
+    var seen: [4]i32 = [0; 4]
+    let got: i32 = picks_of(new, 20, @&seen, [old, -1, -1, -1])
+    assert 9 <= got <= 11, "half the CPU from now, not the 100 ticks it was away"
     0
