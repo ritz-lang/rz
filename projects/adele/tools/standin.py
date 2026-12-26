@@ -56,6 +56,16 @@
 #   standin.py --cert F --key F [--port N] [--port-file F] [--log F]
 #              [--lifetime SECS] [--approve allow|deny|none]
 #              [--realistic] [--idle SECS]
+#              [--tool-command CMD]  the Bash command a turn runs ({n}: its
+#                                    number; `echo standin-tool-{n}`)
+#              [--tool-background]   the Bash call runs in the background
+#              [--tool-timeout-ms MS]  the Bash call's timeout, so steven
+#                                    kills a long command mid-turn
+#              [--stall-after-tool]  a request with a tool_result is never
+#                                    answered, so steven goes silent mid-turn
+#              [--silent-port-file F]  also a port that accepts and never
+#                                    answers (a server gone quiet), written
+#                                    to F; its accepts are in the stats
 #   standin.py --self-test         both modes, against itself (openssl)
 
 import argparse
@@ -82,6 +92,8 @@ MODEL = "claude-standin"
 BASH_TOOL = "Bash"
 TOOL_ID_PREFIX = "toolu_standin_"
 NO_TOOL = "NO_TOOL"
+TOOL_COMMAND = "echo standin-tool-{n}"   # what a turn's Bash call runs
+STALL_S = 900                            # how long --stall-after-tool holds a request
 MCP_PROTOCOL = "2025-06-18"
 MAX_BODY = 16 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
@@ -126,10 +138,14 @@ class Log:
 class State:
     """Everything the test reads back, behind one lock."""
 
-    def __init__(self, approve, realistic=False):
+    def __init__(self, approve, realistic=False, tool_command=TOOL_COMMAND):
         self.lock = threading.Lock()
         self.approve = approve
         self.realistic = realistic
+        self.tool_command = tool_command
+        self.tool_background = False    # --tool-background: Bash's run_in_background
+        self.tool_timeout_ms = 0        # --tool-timeout-ms: Bash's timeout, 0 for its default
+        self.stall_after_tool = False   # --stall-after-tool: a tool_result gets no reply
         self.turns = 0
         self.rooms = {}             # room -> [Peer]
         self.replies = {}           # room -> [final answer text]
@@ -141,6 +157,7 @@ class State:
             "approvals_answered": 0, "mcp_calls": 0, "agast_calls": 0,
             "history_calls": 0, "whoami_calls": 0, "login_calls": 0,
             "api_mcp_tool_use": 0, "mcp_tool_calls": 0, "api_mcp_tool_offered": 0,
+            "silent_accepts": 0, "api_stalled": 0,
         }
         self.tool_names = []        # the tools the last Messages request offered
 
@@ -236,9 +253,23 @@ def script(state, body):
         return [{"type": "text", "text": "pong %d" % n}], "end_turn"
     state.bump("api_tool_use")
     call = {"type": "tool_use", "id": "%s%d" % (TOOL_ID_PREFIX, n), "name": BASH_TOOL,
-            "input": {"command": "echo standin-tool-%d" % n,
+            "input": {"command": tool_command(state, n),
                       "description": "standin turn %d" % n}}
+    if state.tool_background:
+        call["input"]["run_in_background"] = True
+    if state.tool_timeout_ms:
+        call["input"]["timeout"] = state.tool_timeout_ms
     return [call], "tool_use"
+
+
+def answers_a_tool(body):
+    """Whether a Messages request's last message carries a tool_result."""
+    return any(b.get("type") == "tool_result" for b in blocks_of(last_message(body)))
+
+
+def tool_command(state, n):
+    """The Bash command turn n runs: --tool-command with {n} filled in."""
+    return state.tool_command.replace("{n}", str(n))
 
 
 def usage_of(body, blocks):
@@ -346,7 +377,7 @@ def final_answer(state, n):
 def bash_call(state, n):
     state.bump("api_tool_use")
     return [{"type": "tool_use", "id": "%s%d" % (TOOL_ID_PREFIX, n), "name": BASH_TOOL,
-             "input": {"command": "echo standin-tool-%d" % n,
+             "input": {"command": tool_command(state, n),
                        "description": "standin turn %d" % n}}], "tool_use"
 
 
@@ -753,6 +784,8 @@ class Handler(BaseHTTPRequestHandler):
             state.bump("api_errors")
             return self.reply(400, {"type": "error", "error": {
                 "type": "invalid_request_error", "message": "messages: expected a list"}})
+        if state.stall_after_tool and answers_a_tool(body):
+            return self.stall()
         names = [t.get("name", "") for t in body.get("tools") or [] if isinstance(t, dict)]
         with state.lock:
             state.tool_names = names
@@ -782,6 +815,22 @@ class Handler(BaseHTTPRequestHandler):
             text = event_stream(msg_id, model, blocks, stop, usage)
             return self.reply(200, text, "text/event-stream; charset=utf-8", extra)
         self.reply(200, message_json(msg_id, model, blocks, stop, usage), extra=extra)
+
+    def stall(self):
+        """Say nothing, until the client goes or STALL_S passes: a steven
+        waiting on it is silent, and adele's hung limit stops it."""
+        self.state.bump("api_stalled")
+        self.close_connection = True
+        self.connection.settimeout(1.0)
+        until = time.monotonic() + STALL_S
+        while time.monotonic() < until:
+            try:
+                if not self.connection.recv(1):
+                    return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
 
     def mcp(self, counter):
         self.state.bump(counter)
@@ -933,15 +982,36 @@ class TlsServer(ThreadingHTTPServer):
         Handler.log.line("%s connection error: %s" % (client_address[0], sys.exc_info()[1]))
 
 
-def make_server(cert, key, port, log, approve, realistic=False, idle=IDLE_S):
+def make_server(cert, key, port, log, approve, realistic=False, idle=IDLE_S,
+                tool_command=TOOL_COMMAND):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
-    Handler.state = State(approve, realistic)
+    Handler.state = State(approve, realistic, tool_command)
     Handler.log = log
     Handler.timeout = idle if realistic else 600
     server = TlsServer(("127.0.0.1", port), Handler)
     server.context = context
     return server
+
+
+def silent_listener(state):
+    """A port that accepts every connection and never says a word: a server
+    gone quiet. Its sockets are kept open, so the peer waits, not resets.
+    Returns the port; the accept loop runs on a daemon thread."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(64)
+    held = []
+
+    def accept_loop():
+        while True:
+            conn, _ = sock.accept()
+            held.append(conn)
+            state.bump("silent_accepts")
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+    return sock.getsockname()[1]
 
 
 def write_port(path, port):
@@ -1006,6 +1076,7 @@ def self_test():
         cert, key = make_test_cert(work)
         run_self_test(work, cert, key)
         run_realistic_test(work, cert, key)
+        run_failure_knobs_test()
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1026,7 +1097,7 @@ def sse_reply(data):
     event names."""
     blocks, partial, stop, kinds = {}, {}, None, []
     for event in data.decode().split("\n\n"):
-        line = [l for l in event.split("\n") if l.startswith("data: ")]
+        line = [text for text in event.split("\n") if text.startswith("data: ")]
         if not line:
             continue
         value = json.loads(line[0][6:])
@@ -1183,7 +1254,6 @@ def run_realistic_test(work, cert, key):
     history = [{"role": "user", "content": "hello"}]
     request = {"model": "opus", "stream": True, "tools": tools, "system": system}
 
-    started = time.time()
     resp, data = call("POST", "/v1/messages", dict(request, messages=history))
     assert resp.getheader("Transfer-Encoding") == "chunked", resp.getheaders()
     blocks, stop, kinds = sse_reply(data)
@@ -1247,6 +1317,38 @@ def run_realistic_test(work, cert, key):
     print("self-test: realistic PASS (port %d, final answer %.1f s)" % (port, took))
 
 
+def run_failure_knobs_test():
+    """--tool-command fills in the turn's number; the silent port accepts
+    and then says nothing."""
+    state = State("allow", tool_command="sleep 300 | cat # {n}")
+    blocks, stop = script(state, {"messages": [{"role": "user", "content": "go"}]})
+    assert stop == "tool_use", stop
+    assert blocks[0]["input"]["command"] == "sleep 300 | cat # 1", blocks
+    assert "timeout" not in blocks[0]["input"], blocks
+    state.tool_timeout_ms = 5000
+    blocks, _ = script(state, {"messages": [{"role": "user", "content": "go"}]})
+    assert blocks[0]["input"]["timeout"] == 5000, blocks
+    state.tool_timeout_ms = 0
+    port = silent_listener(state)
+    conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+    conn.settimeout(1.0)
+    try:
+        conn.recv(1)
+        raise AssertionError("the silent port spoke")
+    except socket.timeout:
+        pass
+    conn.close()
+    assert state.stats["silent_accepts"] == 1, state.stats
+    state.tool_background = True
+    blocks, _ = script(state, {"messages": [{"role": "user", "content": "go"}]})
+    assert blocks[0]["input"].get("run_in_background") is True, blocks
+    result = {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": blocks[0]["id"], "content": "started"}]}]}
+    assert answers_a_tool(result), result
+    assert not answers_a_tool({"messages": [{"role": "user", "content": "go"}]})
+    print("self-test: failure knobs PASS")
+
+
 def http_get(port, ctx, path):
     import http.client
     conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=10)
@@ -1269,6 +1371,16 @@ def main():
                         help="paced, chunked, kept-alive, long replies; an MCP tool in each turn")
     parser.add_argument("--idle", type=float, default=IDLE_S,
                         help="realistic: seconds an idle connection is kept (30)")
+    parser.add_argument("--tool-command", default=TOOL_COMMAND,
+                        help="the Bash command each turn runs; {n} is the turn's number")
+    parser.add_argument("--tool-background", action="store_true",
+                        help="each turn's Bash call runs in the background")
+    parser.add_argument("--tool-timeout-ms", type=int, default=0,
+                        help="each turn's Bash call gets this timeout (0: steven's default)")
+    parser.add_argument("--stall-after-tool", action="store_true",
+                        help="a request carrying a tool_result is never answered")
+    parser.add_argument("--silent-port-file",
+                        help="also listen on a port that accepts and never answers; write it here")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -1276,8 +1388,13 @@ def main():
     if not args.cert or not args.key:
         parser.error("--cert and --key are required")
     server = make_server(args.cert, args.key, args.port, Log(args.log), args.approve,
-                         args.realistic, args.idle)
+                         args.realistic, args.idle, args.tool_command)
+    Handler.state.tool_background = args.tool_background
+    Handler.state.stall_after_tool = args.stall_after_tool
+    Handler.state.tool_timeout_ms = args.tool_timeout_ms
     port = server.server_address[1]
+    if args.silent_port_file:
+        write_port(args.silent_port_file, silent_listener(Handler.state))
     if args.port_file:
         write_port(args.port_file, port)
     print(port, flush=True)

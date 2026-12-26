@@ -3,7 +3,8 @@
 # fs/sys.ritz is the pure half: the table of every file under /sys, the
 # path grammar, and the one-value formatters. This module is the kernel
 # half: it resolves a path to a live object (a process, a CPU, a PCI
-# device, an allocator counter, the log ring, the boot command line),
+# device, an allocator counter, a kernel pool's use, the log ring, the boot
+# command line),
 # snapshots a file's text at open, and lists the children of a directory.
 # fs/syscall.ritz serves the fds.
 #
@@ -20,7 +21,8 @@
 #
 # Imports are kept to modules below the fs layer. net/ring1.ritz imports
 # the process layer, which imports fs/syscall.ritz, so its three scalar
-# accessors are `extern` here (as fs/kfs.ritz does for the wait queue).
+# accessors are `extern` here (as fs/kfs.ritz does for the wait queue), and
+# so are the job and app-exchange counts of syscall/runtime.
 
 import klog { ring_copy, RING_BUFFER_SIZE }
 import boot_options { boot_cmdline }
@@ -30,12 +32,13 @@ import ritzlib.boot_progress { BOOT_PROGRESS_LINE_MAX }
 import ritzlib.string { String, string_new }
 import serial { StrView }
 import fs.sys {
-    SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, SyscallField,
+    SysPath, ProcField, CpuField, MemField, PoolField, PciField, IrqField, StorageField,
+    SyscallField,
     sys_parse,
     SYS_ROOT_CHILDREN_LEN, sys_root_child, sys_vm_child, sys_proc_child,
-    sys_storage_child, sys_syscall_child,
+    sys_storage_child, sys_syscall_child, sys_pool_child,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
-    ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row
+    ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row, fmt_pool_line
 }
 import fs.stat { FileKind, Stat, stat_record }
 import fs.persist { SaveStats }
@@ -45,9 +48,13 @@ import fs.kfs {
     kfs_storage_device
 }
 import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
+import fs.pipe { PIPE_MAX, pipe_count }
 import mm.heap { kalloc, kfree, heap_get_used }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages, pmm_free_low_water }
 import mm.vmm { vmm_resident_pages }
+import mm.shm { MAX_SHM_OBJECTS, shm_object_count }
+import ipc.channel { MAX_CHANNELS, channels_open }
+import proc.job { MAX_JOBS }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_apic_ids, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.steal { steal_ns }
 import arch.x86_64.tsc { tsc_hz }
@@ -60,9 +67,11 @@ import io { rdtsc }
 import drivers.blk_stats { BlkStats }
 import drivers.virtio.blk { VirtioBlkDevice }
 import driver_abi.boot { NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_WIFI_SIM }
+import driver_abi.wait { APP_EXCHANGE_CAP }
 import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_sid, pci_virtio_modern_id, PCI_VENDOR_REDHAT, PCI_VENDOR_AMAZON, PCI_VENDOR_INTEL, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_CONSOLE, VIRTIO_DEVICE_RNG, VIRTIO_DEVICE_GPU, VIRTIO_DEVICE_INPUT, E1000E_DEVICE_82574L, E1000E_DEVICE_I218V, IGB_DEVICE_82576 }
 import proc.table {
-    MAX_PROCS, proc_at, proc_state, proc_name, proc_cwd_of, proc_cmdline, proc_last_cpu, proc_job,
+    MAX_PROCS, proc_at, proc_live_count, proc_state, proc_name, proc_cwd_of, proc_cmdline,
+    proc_last_cpu, proc_job,
     proc_home, proc_io_bytes, proc_syscalls, IoDir, PROC_FREE
 }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
@@ -95,6 +104,14 @@ extern fn irq_vector_count(vector: u64) -> u64
 # vm/svm.ritz's cached backend probe (/sys/vm/backend); declared because
 # that module imports the process layer.
 extern fn vm_backend() -> Backend
+# syscall/runtime/job.ritz's and syscall/runtime/net.ritz's pool counts
+# (/sys/pool/jobs, /sys/pool/exchanges); declared because both modules sit
+# above the process layer.
+extern fn jobs_in_use() -> i64
+extern fn net_exchanges_live() -> i32
+# syscall/runtime/job.ritz's job_authority: the job a process reports, its
+# group looked through; declared for the same reason.
+extern fn job_authority(job: u64) -> u64
 
 # A file's text, owned by the caller (kfree(ptr)) once read.
 pub struct SysSnapshot
@@ -231,6 +248,14 @@ fn snapshot_text(s: StrView) -> Result<SysSnapshot, Errno>
     let out: Span<u8> = @buf
     copy_snapshot(out, fmt_text_line(s, out))
 
+# A /sys/pool file: `in_use cap` and its newline.
+fn snapshot_pool_line(in_use: u64, cap: u64) -> Result<SysSnapshot, Errno>
+    var buf: [64]u8
+    let out: Span<u8> = @buf
+    match fmt_pool_line(in_use, cap, out)
+        Some(n) => copy_snapshot(out, n)
+        None => Err(Errno.Range)
+
 fn snapshot_hex(v: u64) -> Result<SysSnapshot, Errno>
     var buf: [128]u8
     let out: Span<u8> = @buf
@@ -261,6 +286,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.ProcField(pid, field) => snapshot_proc(pid, field)
         SysPath.CpuField(index, field) => snapshot_cpu(index, field)
         SysPath.MemField(field) => snapshot_mem(field)
+        SysPath.PoolField(field) => snapshot_pool(field)
         SysPath.PciAddrField(name, field) => snapshot_pci(name, field)
         SysPath.IrqField(field) => snapshot_irq(field)
         SysPath.IrqVectorCount(n) => snapshot_u64(irq_vector_count(n as u64))
@@ -283,6 +309,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.CpuRoot => Err(Errno.IsDir)
         SysPath.Cpu(_) => Err(Errno.IsDir)
         SysPath.MemRoot => Err(Errno.IsDir)
+        SysPath.PoolRoot => Err(Errno.IsDir)
         SysPath.PciRoot => Err(Errno.IsDir)
         SysPath.PciAddr(_) => Err(Errno.IsDir)
         SysPath.IrqRoot => Err(Errno.IsDir)
@@ -370,7 +397,7 @@ fn proc_row(slot: i32) -> ProcRow
     ProcRow {
         pid: proc_at(slot).pid,
         ppid: proc_parent_pid(slot),
-        job: proc_job(slot),
+        job: job_authority(proc_job(slot)),
         state: state_name(proc_state(slot)),
         cpu_ns: proc_cpu_ns_now(slot),
         mem_bytes: mem,
@@ -437,7 +464,7 @@ fn snapshot_proc(pid: u64, field: ProcField) -> Result<SysSnapshot, Errno>
         ProcField.Cwd => snapshot_text(proc_cwd_of(slot))
         ProcField.Cpu => snapshot_u64(proc_last_apic(slot))
         ProcField.Cmdline => snapshot_text(proc_cmdline(slot))
-        ProcField.Job => snapshot_u64(proc_job(slot))
+        ProcField.Job => snapshot_u64(job_authority(proc_job(slot)))
         ProcField.CpuNs => snapshot_u64(proc_cpu_ns_now(slot))
         ProcField.MemBytes =>
             match vmm_resident_pages(proc_at(slot).pml4)
@@ -497,6 +524,17 @@ fn snapshot_mem(field: MemField) -> Result<SysSnapshot, Errno>
         MemField.FreeBytes => snapshot_u64(pmm_get_free_pages() * SECTOR_BYTES)
         MemField.HeapUsed => snapshot_u64(heap_get_used())
         MemField.LowWater => snapshot_u64(pmm_free_low_water())
+
+fn snapshot_pool(field: PoolField) -> Result<SysSnapshot, Errno>
+    match field
+        PoolField.Pipes => snapshot_pool_line(pipe_count() as u64, PIPE_MAX as u64)
+        PoolField.Procs => snapshot_pool_line(proc_live_count() as u64, MAX_PROCS as u64)
+        PoolField.Jobs => snapshot_pool_line(jobs_in_use() as u64, MAX_JOBS as u64)
+        PoolField.Exchanges =>
+            let live: u64 = net_exchanges_live() as u64
+            snapshot_pool_line(live, APP_EXCHANGE_CAP as u64)
+        PoolField.Shm => snapshot_pool_line(shm_object_count() as u64, MAX_SHM_OBJECTS as u64)
+        PoolField.Channels => snapshot_pool_line(channels_open() as u64, MAX_CHANNELS as u64)
 
 fn snapshot_storage(field: StorageField) -> Result<SysSnapshot, Errno>
     let stats: SaveStats = kfs_save_stats()
@@ -573,6 +611,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
                 return Err(Errno.NoEnt)
             return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.MemRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
+        SysPath.PoolRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.PciRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.PciAddr(name) =>
             if pci_index_of(name) < 0
@@ -595,6 +634,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.ProcField(_, _) => pass
         SysPath.CpuField(_, _) => pass
         SysPath.MemField(_) => pass
+        SysPath.PoolField(_) => pass
         SysPath.PciAddrField(_, _) => pass
         SysPath.IrqField(_) => pass
         SysPath.IrqVectorCount(_) => pass
@@ -637,6 +677,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.CpuRoot => true
         SysPath.Cpu(index) => index >= 0 and index as u32 < num_cpus
         SysPath.MemRoot => true
+        SysPath.PoolRoot => true
         SysPath.PciRoot => true
         SysPath.PciAddr(name) => pci_index_of(name) >= 0
         SysPath.IrqRoot => true
@@ -654,6 +695,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.CpuTable => false
         SysPath.CpuField(_, _) => false
         SysPath.MemField(_) => false
+        SysPath.PoolField(_) => false
         SysPath.PciAddrField(_, _) => false
         SysPath.IrqField(_) => false
         SysPath.IrqVectorCount(_) => false
@@ -683,6 +725,8 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.CpuField(_, _) => false
         SysPath.MemRoot => false
         SysPath.MemField(_) => false
+        SysPath.PoolRoot => false
+        SysPath.PoolField(_) => false
         SysPath.PciAddr(_) => false
         SysPath.PciAddrField(_, _) => false
         SysPath.IrqRoot => index >= 3               # the first three are files
@@ -713,6 +757,7 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
         SysPath.CpuRoot => cpu_root_child(index, out)
         SysPath.Cpu(cpu) => cpu_dir_child(cpu, index, out)
         SysPath.MemRoot => mem_root_child(index, out)
+        SysPath.PoolRoot => fixed_child(sys_pool_child(index), out)
         SysPath.PciRoot => pci_root_child(index, out)
         SysPath.PciAddr(name) =>
             if pci_index_of(name) < 0

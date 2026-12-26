@@ -19,6 +19,11 @@
 #   STANDIN_ARGS=--realistic  long streamed replies and an MCP call per turn
 #   SMP=N                     the guest's CPUs (default 4)
 #   STANDIN_HOST=NAME         a name for 10.0.2.2 the guest looks up (default the address)
+#   ADELE_SCENARIO=answer|dead-api|silent-api|kill-tool|kill-steven   what each turn meets
+#                             (adele_session.py's header); the failure ones
+#                             restart steven every turn, and check no kernel
+#                             pool (/sys/pool) grows and a fresh room answers
+#   ADELE_HUNG_LIMIT_S=S      how long adele lets a silent steven run (8)
 #
 # Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
 # missing (a SETUP ERROR).
@@ -46,6 +51,10 @@ done
 . "$HARLAND_DIR/tools/accel.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-900}")
+ADELE_SCENARIO="${ADELE_SCENARIO:-answer}"
+export ADELE_SCENARIO
+# A Bash call that outlasts the turn: a shell, two children and a pipe.
+HANGING_TOOL="sleep 600 | cat"
 # The name the guest dials the stand-in by: its address, or a name a DNS
 # server maps to it, so resolvd is on the path too.
 STANDIN_HOST="${STANDIN_HOST:-10.0.2.2}"
@@ -103,8 +112,14 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
+scenario_args=()
+case "$ADELE_SCENARIO" in
+    silent-api) scenario_args=(--silent-port-file "$WORK/silent-port") ;;
+    kill-tool) scenario_args=(--tool-command "$HANGING_TOOL" --tool-timeout-ms 5000) ;;
+    kill-steven) scenario_args=(--tool-command "$HANGING_TOOL" --tool-background --stall-after-tool) ;;
+esac
 python3 -I "$STANDIN" --cert "$WORK/leaf.pem" --key "$WORK/leaf.key" \
-    --port-file "$WORK/port" --log "$WORK/standin.log" ${STANDIN_ARGS:-} \
+    --port-file "$WORK/port" --log "$WORK/standin.log" ${STANDIN_ARGS:-} "${scenario_args[@]}" \
     --lifetime "$((TIMEOUT + 60))" >/dev/null 2>"$WORK/standin-err.log" &
 STANDIN_PID=$!
 for _ in $(seq 1 100); do
@@ -116,10 +131,14 @@ case "$PORT" in
     ''|*[!0-9]*) echo "FAIL: the stand-in did not write its port"
                  cat "$WORK/standin-err.log" 2>/dev/null; exit 1 ;;
 esac
+if [ "$ADELE_SCENARIO" = silent-api ]; then
+    STANDIN_SILENT_PORT="$(cat "$WORK/silent-port" 2>/dev/null)"
+    export STANDIN_SILENT_PORT
+fi
 
 SERIAL="$WORK/serial.log"
 : > "$SERIAL"
-echo "=== Boot: adele rooms and their stevens against the stand-in on 127.0.0.1:$PORT"
+echo "=== Boot: adele rooms and their stevens against the stand-in on 127.0.0.1:$PORT ($ADELE_SCENARIO)"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/adele_session.py" \
     "$SERIAL" "$TIMEOUT" "$PORT" "$WORK/ca.pem" -- \
     qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
@@ -144,5 +163,5 @@ if [ "$rc" -ne 0 ]; then
     cat "$WORK/standin-err.log" 2>/dev/null
     exit 1
 fi
-echo "PASS: adele's stevens answer every turn over TLS on Harland, rooms side by side, and leave the shell able to spawn"
+echo "PASS ($ADELE_SCENARIO): adele's stevens end every turn on Harland, rooms side by side, leave no kernel pool fuller and the shell able to spawn"
 exit 0

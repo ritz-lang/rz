@@ -89,7 +89,7 @@ Image end, debug `harland.elf`, headroom below physical 8 MiB:
 | Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
 | Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |
 | Killing | **no signals**: `Kill(child)` makes the child exit with status 137 at its next return to user |
-| Jobs | nested process groups, `MAX_JOBS = 64`. Init owns the root job. `JobCreate`, `JobKill` and `JobList` need the job capability's CREATE, KILL and INSPECT rights. There are no resource limits ([`K/proc/job.ritz`](../kernel/src/proc/job.ritz)) |
+| Jobs | nested process groups, `MAX_JOBS = 256`. Init owns the root job. `JobCreate`, `JobKill` and `JobList` need the job capability's CREATE, KILL and INSPECT rights. A spawn with `SPAWN_GROUP` puts its child in a *group*, a job no handle names, which bounds killing and never authority: its creator ends it with `GroupKill` (0x211) by the child's pid; it is freed once empty, and may not take the last 64 slots. There are no resource limits ([`K/proc/job.ritz`](../kernel/src/proc/job.ritz)) |
 | Native check | a program must carry a `.note.harland` ELF note, or spawn fails with `NotNative` ([`K/loader/image.ritz`](../kernel/src/loader/image.ritz)) |
 
 ### Address spaces

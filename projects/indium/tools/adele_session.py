@@ -14,13 +14,41 @@ and runs the Bash tool once, so a turn exercises steven's connect and its
 spawns. After each round the shell samples /sys/net/procs and /sys/proc,
 and runs a program and a pipeline, which need a process slot and a pipe.
 
+After each round the shell also reads /sys/pool: the kernel's system-wide
+pools (pipes, processes, jobs, net exchanges, shm objects, channels), each
+`<in use> <cap>`.
+
+ADELE_SCENARIO picks what a turn meets:
+  answer      (default) the stand-in answers; every turn must end `pong <n>`
+  dead-api    the API's address answers nothing (DEAD_HOST): steven's
+              connect never completes
+  silent-api  the API's port accepts and never speaks (STANDIN_SILENT_PORT,
+              the stand-in's --silent-port-file)
+  kill-tool   the Bash tool runs a pipeline that outlasts its 5 s timeout
+              (the stand-in's --tool-command and --tool-timeout-ms):
+              steven kills it, not adele, whose progress keeps it from
+              looking hung; the stand-in then answers, so the turn ends
+              `pong <n>`
+  kill-steven that pipeline in the background, then the API never answers
+              the tool's result: steven goes silent with the pipeline
+              running, and adele's hung limit stops steven with it
+In every scenario but answer, adele runs with ADELE_HUNG_LIMIT_S (default
+8) and ROUNDS defaults to 8. In dead-api, silent-api and kill-steven
+adele stops each silent steven and starts a fresh one on the next turn,
+so ROUNDS x ROOMS turns are that many steven restarts, and each turn must
+end in adele's error frame or steven's report, never a pong. After the
+last round one more room, pointed at the working API, must still answer
+a turn.
+
 Checks, each one PASS or FAIL line:
   every adele joins its room
-  every turn of every room is answered within TURN_S (a lost connect
-    answer costs steven its 120 s connect timeout, and the turn fails)
+  every turn of every room ends within TURN_S: in `pong <n>` (answer; a
+    lost connect answer costs steven its 120 s connect timeout, and the
+    turn fails; kill-tool), or in adele's error frame (the others)
   the shell can still start a program and a pipeline after each round
-  the process count after the last round is no higher than after the
-    first: nothing a turn starts outlives it
+  each pool, and the process count, after the last round is no higher
+    than after the first: nothing a turn starts outlives it
+  (failure scenarios) a fresh room still answers a turn afterwards
 
 Exit 0 when every check passed, 1 otherwise, 3 when QEMU could not start.
 """
@@ -44,8 +72,19 @@ from shell_session import (  # noqa: E402
     Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok,
 )
 
+SCENARIOS = ("answer", "dead-api", "silent-api", "kill-tool", "kill-steven")
+SCENARIO = os.environ.get("ADELE_SCENARIO", "answer")
+FAILING = SCENARIO != "answer"
+# The scenarios whose turns end in the stand-in's answer.
+ANSWERED = SCENARIO in ("answer", "kill-tool")
 ROOMS = int(os.environ.get("ADELE_ROOMS", "3"))
-ROUNDS = int(os.environ.get("ADELE_ROUNDS", "5"))
+ROUNDS = int(os.environ.get("ADELE_ROUNDS", "8" if FAILING else "5"))
+HUNG_S = int(os.environ.get("ADELE_HUNG_LIMIT_S", "8"))
+# On the guest's slirp network, but no host has it: nothing answers.
+DEAD_HOST = "10.0.2.99"
+POOLS = ("pipes", "procs", "jobs", "exchanges", "shm", "channels")
+RECOVERY_ROOM = "rok"
+NO_TOOL = "NO_TOOL"     # the stand-in answers such a chat at once, with no tool call
 # Longer than one turn takes, shorter than steven's 120 s connect timeout
 # plus a turn: a turn that waits out a connect fails.
 TURN_S = float(os.environ.get("ADELE_TURN_S", "100"))
@@ -78,6 +117,13 @@ class Standin:
     def replies(self, room: str) -> list[str]:
         return self.call("GET", f"/standin/replies?room={room}").get("replies", [])
 
+    def ended(self, room: str) -> int:
+        """Turns of `room` that ended: final answers and adele's error frames."""
+        got = self.call("GET", f"/standin/replies?room={room}")
+        errors = [f for f in got.get("frames", [])
+                  if f.get("type") == "claude_thinking" and f.get("status") == "error"]
+        return len(got.get("replies", [])) + len(errors)
+
     def chat(self, room: str, text: str) -> int:
         return int(self.call("POST", "/standin/chat", {"room": room, "text": text}).get("delivered", 0))
 
@@ -103,23 +149,68 @@ def proc_count(lines: list[str]) -> int | None:
     return len(pids) if pids else None
 
 
+def pool_counts(run) -> dict[str, int]:
+    """In-use counts of the /sys/pool files the kernel has."""
+    counts = {}
+    for name in POOLS:
+        for line in run(f"cat /sys/pool/{name}", None) or []:
+            words = line.split()
+            if len(words) == 2 and words[0].isdigit() and words[1].isdigit():
+                counts[name] = int(words[0])
+    return counts
+
+
+def api_url(standin: Standin) -> str:
+    """Where this scenario's stevens find the Messages API."""
+    if SCENARIO == "dead-api":
+        return f"https://{DEAD_HOST}:443"
+    if SCENARIO == "silent-api":
+        return f"https://{STANDIN_HOST}:{os.environ['STANDIN_SILENT_PORT']}"
+    return f"https://{STANDIN_HOST}:{standin.port}"
+
+
+def start_room(run, room: str):
+    # rzsh backgrounds only a simple command: the redirections go inside.
+    run(f"rzsh -c 'adele agent --room {room} --model haiku > /tmp/adele-{room}.log 2>&1' &", None)
+
+
+def recovered(run, standin: Standin) -> int:
+    """A room started after the failures, on the working API, answers."""
+    run(f"export ANTHROPIC_BASE_URL=https://{STANDIN_HOST}:{standin.port}", None)
+    start_room(run, RECOVERY_ROOM)
+    joined = wait_until(lambda: standin.stats().get("ws_open", 0) >= ROOMS + 1, JOIN_S)
+    rc = _ok(bool(joined), "a room started after the failures joins", b"")
+    if not joined:
+        return rc
+    standin.chat(RECOVERY_ROOM, f"after the failures: say pong {NO_TOOL}")
+    got = wait_until(lambda: standin.replies(RECOVERY_ROOM), TURN_S)
+    answer = got[-1] if got else ""
+    return rc | _ok(answer.startswith("pong "),
+                    f"after {ROUNDS * ROOMS} {SCENARIO} turns a fresh steven answers over TLS",
+                    answer.encode())
+
+
 def session(run, standin: Standin) -> int:
+    if SCENARIO not in SCENARIOS:
+        print(f"FAIL: ADELE_SCENARIO={SCENARIO}: not one of {', '.join(SCENARIOS)}")
+        return 1
+    print(f"INFO: scenario {SCENARIO}, {ROOMS} rooms, {ROUNDS} rounds")
     rc = 0
     setup = [
         "export SSL_CERT_FILE=/etc/standin/ca.pem",
-        f"export ANTHROPIC_BASE_URL=https://{STANDIN_HOST}:{standin.port}",
+        f"export ANTHROPIC_BASE_URL={api_url(standin)}",
         f"export ADELE_SERVER=wss://{STANDIN_HOST}:{standin.port}",
         "export ADELE_TOKEN_FILE=/etc/standin/adele-token",
         "export STEVEN_ACCOUNT=/etc/standin/account.env",
         "export STEVEN_CONFIG_DIR=/tmp/steven",
         "export HOME=/tmp",
     ]
+    if FAILING:
+        setup.append(f"export ADELE_HUNG_LIMIT_S={HUNG_S}")
     for line in setup:
         run(line, None)
     for i in range(ROOMS):
-        room = room_name(i)
-        # rzsh backgrounds only a simple command: the redirections go inside.
-        run(f"rzsh -c 'adele agent --room {room} --model haiku > /tmp/adele-{room}.log 2>&1' &", None)
+        start_room(run, room_name(i))
 
     joined = wait_until(lambda: standin.stats().get("ws_open", 0) >= ROOMS, JOIN_S)
     rc |= _ok(bool(joined), f"{ROOMS} adele agents join their rooms on the stand-in",
@@ -131,27 +222,40 @@ def session(run, standin: Standin) -> int:
 
     first_procs = None
     procs = None
+    first_pools: dict[str, int] = {}
+    pools: dict[str, int] = {}
     for rnd in range(1, ROUNDS + 1):
-        before = {room_name(i): len(standin.replies(room_name(i))) for i in range(ROOMS)}
+        before = {room_name(i): standin.ended(room_name(i)) for i in range(ROOMS)}
         started = time.monotonic()
         for i in range(ROOMS):
             standin.chat(room_name(i), f"round {rnd}: run the tool, then say pong")
         for i in range(ROOMS):
             room = room_name(i)
             left = TURN_S - (time.monotonic() - started)
-            got = wait_until(lambda: len(standin.replies(room)) > before[room], max(left, 1.0))
-            answer = standin.replies(room)[-1] if got else ""
-            rc |= _ok(answer.startswith("pong "),
-                      f"round {rnd}, room {room}: steven's turn is answered within {TURN_S:.0f}s",
-                      answer.encode())
+            got = wait_until(lambda: standin.ended(room) > before[room], max(left, 1.0))
+            if not ANSWERED:
+                # Ended: adele's error frame, or steven's own report of the
+                # failure; never a pong, which the API it cannot reach sends.
+                answered = [r for r in standin.replies(room) if r.startswith("pong ")]
+                rc |= _ok(bool(got) and not answered,
+                          f"round {rnd}, room {room}: the failed turn ends within {TURN_S:.0f}s",
+                          json.dumps(standin.call("GET", f"/standin/replies?room={room}"))[-400:].encode())
+            else:
+                answer = standin.replies(room)[-1] if got else ""
+                rc |= _ok(answer.startswith("pong "),
+                          f"round {rnd}, room {room}: steven's turn is answered within {TURN_S:.0f}s",
+                          answer.encode())
         took = time.monotonic() - started
         print(f"INFO: round {rnd} took {took:.1f}s")
         run("cat /sys/net/procs", None)
         lines = run("ls /sys/proc", None)
         procs = proc_count(lines or [])
+        pools = pool_counts(run)
         if rnd == 1:
             first_procs = procs
-        print(f"INFO: round {rnd}: {procs} processes")
+            first_pools = pools
+        shown = " ".join(f"{k}={v}" for k, v in pools.items())
+        print(f"INFO: round {rnd}: {procs} processes; pools {shown}")
         spawned = run("cat /sys/cpu/count", None) or []
         rc |= _ok(any(line.strip().isdigit() for line in spawned),
                   f"round {rnd}: the shell still starts a program",
@@ -164,7 +268,17 @@ def session(run, standin: Standin) -> int:
     rc |= _ok(first_procs is not None and procs is not None and procs <= first_procs,
               f"no process outlives its turn ({first_procs} after round 1, {procs} after round {ROUNDS})",
               b"")
+    rc |= _ok(set(first_pools) == set(POOLS), "the kernel reports every /sys/pool count",
+              json.dumps(first_pools).encode())
+    for name in POOLS:
+        if name in first_pools and name in pools:
+            rc |= _ok(pools[name] <= first_pools[name],
+                      f"no {name} outlive their turn ({first_pools[name]} after round 1, "
+                      f"{pools[name]} after round {ROUNDS})", b"")
+    if FAILING:
+        rc |= recovered(run, standin)
     if rc != 0:
+        run("cat /sys/proc/table", None)
         for i in range(ROOMS):
             run(f"cat /tmp/adele-{room_name(i)}.log", None)
     return rc

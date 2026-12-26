@@ -236,6 +236,19 @@ eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:docs/tools/stats" "a c
 change projects/docs/tools/metrics/metrics.py >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap" "a container's file outside any package plans no pkg:"
 git reset -q --hard "$mark"
+# A boot script added or renamed must be named in boot_suites.md, so it plans
+# test_harland_suite_drivers.py; an edit to one that exists does not.
+mark="$(git rev-parse HEAD)"
+change projects/indium/tools/test_new_boot.sh >/dev/null
+has "$(targets)" "ci:test_harland_suite_drivers.py" "an added boot script plans the boot-suites check"
+has "$(bash "$SP" plan)" "^ci:test_harland_suite_drivers.py	cd projects/ritz && python3 -m pytest .* tools/test_harland_suite_drivers.py$" "the boot-suites check runs its pytest file"
+change projects/indium/tools/test_new_boot.sh >/dev/null
+eq "$(targets | grep -c test_harland_suite_drivers)" "0" "an edited boot script does not"
+git mv -k projects/indium/tools/test_new_boot.sh projects/indium/tools/test_old_boot.sh; git commit -qm rename
+has "$(targets)" "ci:test_harland_suite_drivers.py" "a renamed boot script plans the boot-suites check"
+change projects/indium/tools/new_boot_helper.sh >/dev/null
+eq "$(targets | grep -c test_harland_suite_drivers)" "0" "a script not named test_*_boot.sh does not"
+git reset -q --hard "$mark"
 # A workspace member under projects/ritz/tools/ (ritzgen) is a
 # package like any other: its own build and test/ suites run, under its path
 # id (`./rz test ritzgen` finds no such project).  A tools/ file outside one
@@ -292,6 +305,7 @@ mark="$(git rev-parse HEAD)"
 mkdir -p projects/ritz/tools
 printf 'SCRIPT = "projects/harland/tools/test_msix_boot.sh"\nS = "projects/harland/tools/shell_session.py"\n' > projects/ritz/tools/test_ci_msix_boot.py
 printf 'S = REPO / "projects/harland/tools/shell_session.py"\n' > projects/ritz/tools/test_ci_shell_boot.py
+mkdir -p projects/harland/tools; echo x > projects/harland/tools/test_msix_boot.sh
 git add -A; git commit -qm pins
 change projects/harland/tools/test_msix_boot.sh >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ci:test_ci_msix_boot.py pkg:harland" "a CI boot script runs the test_ci_*.py that names it"

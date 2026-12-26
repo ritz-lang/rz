@@ -137,7 +137,7 @@ struct SpawnIo
     caps: SpawnCaps            # { count: u32, handles: [32]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
-    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP
+    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP; SPAWN_GROUP (4): a group of its own
     envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
@@ -157,11 +157,15 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   (rz's compile, assemble and link steps) and is homed as on a `place-ap`
   boot: on an AP whenever one can take it (docs/SMP_USER.md §5). It and its
   children run when no interactive process on their CPU can, and in a
-  bounded turn when one never sleeps (§4). Any other flag bit is EINVAL.
+  bounded turn when one never sleeps (§4). With SPAWN_GROUP the child
+  starts in a new group of its own (see Groups below), made with it, and
+  EAGAIN when only the reserve of job slots is left: the child is never
+  started without its group. Any other flag bit is EINVAL.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
   the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
   job, on which the caller needs a handle with SPAWN too; no handle packs
-  to 0, since generations start at 1. Every process spawn (SYS_SPAWN,
+  to 0, since generations start at 1. A caller in a group starts the
+  child in that group, for 0 and for a handle on its own job alike. Every process spawn (SYS_SPAWN,
   SYS_SPAWN_ARGS, SYS_SPAWN_BG, SYS_SPAWN_TRACED alike) needs SPAWN on the
   child's job and a NAMESPACE capability with READ.
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
@@ -494,7 +498,64 @@ A JOB handle's object is the job's id. Its rights:
 | INSPECT | 8192 | SYS_JOB_LIST: list the job's processes |
 
 `/sys/proc/<pid>/job` is a process's job id. Ids are never reused, so a
-handle on an ended job names nothing (ESRCH).
+handle on an ended job names nothing (ESRCH). The kernel holds at most 256
+jobs, groups included, the root among them (`/sys/pool/jobs`).
+
+#### Groups
+
+A group bounds killing, never authority. It is a job that a spawn with
+SPAWN_GROUP makes for its child, atomically with it, under the job the
+child would have started in. Nobody gets a JOB handle on it, and making
+one needs no CREATE, only the SPAWN the spawn already needs. The child
+and everything it starts stay in the group, after the child itself has
+exited and been collected too.
+
+- **Authority looks through groups.** Every check of what a process may
+  do uses the nearest job at or above its own that is not a group, its
+  *authority job*: SPAWN (a spawn with `job` 0, or a handle on the
+  authority job, starts the child in the caller's group), GRANT
+  (CapGrant's check of the target's job), TRACE, the job rights a child
+  inherits, SYS_JOB_LIST (a grouped process is listed under its authority
+  job), the session SYS_PROCESS_ANCESTRY answers in, and
+  `/sys/proc/<pid>/job`. So a grouped process can do exactly what it could
+  outside the group. A session still makes no jobs: SPAWN_GROUP gives it no
+  CREATE.
+- **Only killing and nesting see a group.** SYS_JOB_KILL on a job above
+  ends it with everything else, and KILL on a job above reaches its
+  processes through SYS_KILL. A group spawned inside a group nests in it,
+  and so does a job a grouped process makes with SYS_JOB_CREATE on its own
+  authority job: nothing a grouped process starts lands outside its group.
+  SYS_GROUP_KILL ends one by its leader's pid, with the jobs and groups
+  inside it.
+- **Slots.** A group is freed once no process, zombies included, and no
+  job or group is left in it; then its parent group is looked at the same
+  way. A job made inside a group holds it until the job is ended.
+  A job, by contrast, holds its slot until it is ended. The exit of the
+  group's creator neither ends nor frees it. A group may not take the last
+  64 of the 256 slots, so a burst of groups never stops a login or a
+  service from getting a job: SPAWN_GROUP is EAGAIN there, while
+  SYS_JOB_CREATE still succeeds.
+
+#### SYS_GROUP_KILL (0x211)
+
+```ritz
+fn sys_group_kill(leader: u64) -> i64                    # 0
+```
+
+- Ends the group process `leader` was spawned into, and every group
+  nested in it, as SYS_JOB_KILL ends a job: each process is marked to exit
+  (137), no spawn lands in them, and the call returns once none is left.
+  Zombies stay for their parents' wait.
+- Only the process that spawned `leader` may make it. A group is
+  named by the pair, leader and creator, which the kernel records when it
+  makes the group. Pids are never reused, so the pair names the group after
+  the leader has been collected, for as long as anything is left in it.
+- **Returns**: 0, or ESRCH when `leader` leads no group the caller spawned
+  (another process's group, a pid that leads none, or a group that has
+  ended or emptied and been freed), EAGAIN when the caller is told to exit
+  while it waits. `ritzlib.command`'s `Command.own_group`,
+  `Child.stop_group` and `end_group(pid)` are the portable API (Linux: a
+  process group and killpg).
 
 #### SYS_JOB_CREATE (245), SYS_JOB_KILL (246), SYS_JOB_LIST (247)
 
@@ -505,8 +566,9 @@ fn sys_job_list(job: u64, pids: *u64, max: i64) -> i64   # the count
 ```
 
 - SYS_JOB_CREATE makes a job under `parent` (CREATE) and returns a handle
-  on it with every right. EPERM without CREATE or for a handle that is not
-  a JOB, ESRCH for an ended parent, EAGAIN when the kernel's 64 jobs are
+  on it with every right. A caller in a group that names its own authority
+  job gets the job inside its group (see Groups). EPERM without CREATE or for a handle that is not
+  a JOB, ESRCH for an ended parent, EAGAIN when the kernel's 256 jobs are
   in use, ENOMEM when the caller's table is full.
 - SYS_JOB_KILL (KILL) marks the job and every job under it as ending, so no
   spawn or job lands in them, marks each of their processes to exit (137,

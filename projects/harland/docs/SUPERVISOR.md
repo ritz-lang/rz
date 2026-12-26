@@ -823,7 +823,7 @@ two rows. A service that can't be drained is ended at once on a stop.
 ### 15.4 Limits
 
 What the kernel has room for bounds how many services run at once
-(`MAX_JOBS` 64, `MAX_PROCS` 128, `PIPE_MAX` 64, 64 service names per boot).
+(`MAX_JOBS` 256, `MAX_PROCS` 128, `PIPE_MAX` 64, 64 service names per boot).
 Each running service costs a job, a pipe and two processes (its own and its
 log collector, §20.2). A start the kernel refuses for room is a crash like
 any other, and `svc status` names the resource. O7 checks the shipped set
@@ -834,8 +834,9 @@ takes one more for its services job, and 64 distinct narrowed paths
 
 Instances (§26) are what fill these: a room host runs six to eight rooms of
 about ten processes and six pipes each before `PIPE_MAX` and `MAX_PROCS`
-bind (ROOM_HOST.md §5.3). H2 (#7178) raises `MAX_PROCS` to 512, `MAX_JOBS`
-and `PIPE_MAX` and `NS_ROOTS_MAX` to 256, and gives a job its own limits
+bind (ROOM_HOST.md §5.3). H2 (#7178) raises `MAX_PROCS` to 512,
+`PIPE_MAX` and `NS_ROOTS_MAX` to 256 (`MAX_JOBS` is 256 already: the last 64
+slots are kept for jobs, which a spawn's groups may not take), and gives a job its own limits
 (§26.4), so one service can't take the tables from the rest. An instance
 serves no name and costs none of the 64.
 
