@@ -249,9 +249,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(RUNS))
-def test_a_loop_local_read_in_a_later_state_is_the_futures(name, tmp_path):
-    assert_runs("ritz0", tmp_path, {name: RUNS[name]})
+def test_a_loop_local_read_in_a_later_state_is_the_futures(tmp_path):
+    assert_runs("ritz0", tmp_path, RUNS)
 
 
 # A local the future holds needs a type the transform can tell before

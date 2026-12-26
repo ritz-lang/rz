@@ -184,9 +184,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(RUNS))
-def test_a_path_that_ends_drops_once_and_moves_nothing_past_itself(name, tmp_path):
-    assert_runs("ritz0", tmp_path, {name: RUNS[name]})
+def test_a_path_that_ends_drops_once_and_moves_nothing_past_itself(tmp_path):
+    assert_runs("ritz0", tmp_path, RUNS)
 
 
 # Each with its twin that awaits nothing: refused at the same use, in the
@@ -264,9 +263,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(MOVE_REFUSALS))
-def test_a_local_moved_before_a_jump_is_moved_where_the_jump_goes(name, tmp_path):
-    assert_refusals("ritz0", tmp_path, {name: MOVE_REFUSALS[name]})
+def test_a_local_moved_before_a_jump_is_moved_where_the_jump_goes(tmp_path):
+    assert_refusals("ritz0", tmp_path, MOVE_REFUSALS)
 
 
 # The result is the future's until an `await` takes it: a second `await` of

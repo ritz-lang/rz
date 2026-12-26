@@ -980,9 +980,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(LOCALS))
-def test_a_local_the_future_holds_is_dropped_whichever_way_control_went(name, tmp_path):
-    assert_runs("ritz0", tmp_path, {name: LOCALS[name]})
+def test_a_local_the_future_holds_is_dropped_whichever_way_control_went(tmp_path):
+    assert_runs("ritz0", tmp_path, LOCALS)
 
 
 # A `defer` runs before the drops of the blocks around its own.  A block that
@@ -1412,9 +1411,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(EVERY))
-def test_every_value_a_future_held_is_dropped_at_most_once(name, tmp_path):
-    assert_runs("ritz0", tmp_path, {name: EVERY[name]})
+def test_every_value_a_future_held_is_dropped_at_most_once(tmp_path):
+    assert_runs("ritz0", tmp_path, EVERY)
 
 
 # ritz0 keeps a flag in the future beside each local it owns.  A module that

@@ -476,7 +476,7 @@ _STRUCTDEF_BUILDERS = {
     ("mono_clone.ritz", "clone_and_specialize_struct"): 2,
     # The async lowering's per-coroutine and root `Future` structs.
     ("async_lower.ritz", "al_future_struct"): 1,
-    ("async_lower.ritz", "al_inject_future"): 1,
+    ("async_check.ritz", "al_inject_future"): 1,
 }
 
 _FN_RE = re.compile(r"^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)", re.M)
