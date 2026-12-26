@@ -183,11 +183,12 @@ AREAS = {
     # JobCreate, JobKill and JobList (245-247) and JobSetLimits (0x211): the
     # JOB capability's calls;
     # ProcessAncestry (0x20F): a pid's parents within the caller's session;
-    # HomeKeyLoad (0xB14): a home dataset's key, held while a job lives.
+    # HomeKeyLoad (0xB14): a home dataset's key, held while a job lives;
+    # GroupKill (0x212): a spawn's group ended by its creator.
     "job": [
         "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
         "sys_process_ancestry_handler", "sys_home_key_load_handler",
-        "sys_job_set_limits_handler",
+        "sys_job_set_limits_handler", "sys_group_kill_handler",
     ],
     # PagerServe to FaultRecover (0xE01 to 0xE0F): a pager's calls on its
     # memory objects, ObjectMap, and a process's recovery point.
@@ -412,8 +413,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 152 with DeviceNarrow (0x80D, a DEVICE capability on fewer devices);
     # 167 with the pager's and the memory objects' (0xE01 to 0xE0F); 169 with
     # TraceAttach and TraceDetach (0xB18, 0xB19); 170 with JobSetLimits
-    # (0x211, a job's memory, CPU and process limits).
-    assert len(regs) == 170, regs
+    # (0x211, a job's memory, CPU and process limits); 171 with GroupKill
+    # (0x212, a spawn's group ended by its creator).
+    assert len(regs) == 171, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

@@ -1,0 +1,482 @@
+# group_test: a group bounds killing, never authority.
+#
+# Command.own_group starts a child in a group: a job the spawn makes, which
+# no handle names and every authority check looks through to the job above
+# (harland docs/KERNEL_CONTRACT.md "Jobs"). Child.stop_group ends it with
+# GroupKill (0x212), by the leader's pid, which only the process that
+# spawned it may do. init seeds the root JOB handle into this test (index
+# 0). Every waiter's stdin is one pipe nobody writes, so only a kill ends it.
+#
+#   1      /sys/pool/jobs holds at most 256 jobs
+#   2-4    the creator ends a group: its leader and the leader's child are
+#          gone, and their pipe reaches EOF
+#   5-12   in job J, a grouped leader L and its child G: both report J as
+#          their job, J lists both, G could be started (SPAWN on J reaches
+#          into the group), a GRANT on J lands in L, a TRACE on J reads L,
+#          G's ancestry is the same from above and from inside the group
+#   13-16  the orphan: L exits and is collected, G runs on in the group,
+#          and stop_group still ends it
+#   17-19  nested: a group L started inside its own ends with it
+#   20-23  neither a process outside the group that did not spawn it, nor
+#          one inside it, nor its leader, can end it by pid
+#   24-25  the slots in use are the same after 100 grouped children have
+#          exited and after 100 more were stopped
+#   26-28  a group is refused with Again once GROUP_RESERVE (64) slots are
+#          left, while job_create still makes a job; the count comes back
+#   29-31  a grouped L holding CREATE on its own job J makes a job and starts
+#          M in it: the job is made inside L's group, so stop_group ends M
+#
+# A step whose /sys/pool/jobs read fails fails with that step's number.
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CapHandle, ChannelPair, channel_create, seeded_handle, CAP_RIGHT_SEND }
+import ritzlib.command { Child, Command, command, end_group }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.harland.trace_event { SyscallEvent }
+import ritzlib.job { Job, CAP_TYPE_JOB, ROOT_JOB_ID, job_of, process_ancestry }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.trace { Tracer }
+
+const CHILD: StrView = "/test/group_child"
+const MAX_JOBS: i64 = 256
+const GROUP_RESERVE: i64 = 64
+const INIT_PID: u64 = 1
+const ROUNDS: i64 = 100
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("group_test: {step}: {e.message()}\n")
+    code
+
+# Jobs in use and the most there can be, from /sys/pool/jobs ("used max").
+struct PoolJobs
+    used: i64
+    max: i64
+
+fn pool_jobs() -> Option<PoolJobs>
+    let text: String = match read_file("/sys/pool/jobs")
+        Ok(t) => t
+        Err(_) => return None
+    let line: StrView = text.as_view().trim()
+    let space: i64 = line.find_byte(' ')
+    if space >= line.len
+        return None
+    let used: i64 = line.take(space).parse_i64()?
+    let max: i64 = line.skip(space + 1).parse_i64()?
+    Some(PoolJobs { used: used, max: max })
+
+# Jobs in use now; None when /sys/pool/jobs cannot be read.
+fn jobs_used() -> Option<i64>
+    let p: PoolJobs = pool_jobs()?
+    Some(p.used)
+
+# Step `code` failed because /sys/pool/jobs could not be read.
+fn unreadable(code: i32) -> i32
+    eprint("group_test: /sys/pool/jobs does not read\n")
+    code
+
+# A grouped `group_child <mode>` with `stdin` as its stdin and `report`'s
+# write end as its stdout, in `job` (None: the test's own).
+fn start_grouped(mode: StrView, job: Option<Job>, stdin: @Fd, report: @Fd) -> Result<Child, Errno>
+    let args: []StrView = [CHILD, mode]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(stdin)
+    cmd.stdout_to(report)
+    cmd.own_group()
+    match job
+        Some(j) => cmd.in_job(@j)
+        None => pass
+    cmd.spawn()
+
+# Process `pid` is gone: /sys/proc has no entry for it.
+fn gone(pid: i64) -> bool
+    job_of(pid as i32).is_err()
+
+# Nothing writes `report` any more: its read end is at EOF.
+fn at_eof(report: @Fd) -> bool
+    var buf: [8]u8 = [0; 8]
+    match report.read(@buf)
+        Ok(n) => n == 0
+        Err(_) => false
+
+# Steps 2-4: the creator ends a leader and its child.
+fn check_creator_ends(hold: @Fd) -> i32
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 2)
+    var leader: Child = match start_grouped("nest", None, hold, @report.write)
+        Ok(c) => c
+        Err(e) => return fail("start L", e, 2)
+    let _ = report.write.close()
+    var got: [3]i64 = [0; 3]
+    match report.read.read_exact(span_of_bytes<[3]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => return fail("read L's report", e, 2)
+    leader.stop_group()
+    if not gone(leader.pid() as i64)
+        eprint("group_test: the leader outlived stop_group\n")
+        return 3
+    if not gone(got[0]) or not at_eof(@report.read)
+        eprint("group_test: the leader's child outlived stop_group\n")
+        return 4
+    0
+
+# Steps 5-12: authority looks through the group to J.
+fn check_authority(root: @Job, hold: @Fd) -> i32
+    let j: Job = match root.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create J", e, 5)
+    let j_id: u64 = match j.id()
+        Ok(id) => id
+        Err(e) => return fail("J's id", e, 5)
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 5)
+    var leader: Child = match start_grouped("nest", Some(j), hold, @report.write)
+        Ok(c) => c
+        Err(e) => return fail("start L in J", e, 5)
+    let _ = report.write.close()
+    var got: [3]i64 = [0; 3]
+    let step: i32 = match report.read.read_exact(span_of_bytes<[3]i64>(@&got))
+        Ok(_) => authority_holds(@j, j_id, @leader, @got)
+        Err(e) => fail("L could not start G in its group", e, 7)
+    leader.stop_group()
+    let _ = j.end()
+    step
+
+fn authority_holds(j: @Job, j_id: u64, leader: @Child, got: @[3]i64) -> i32
+    let l_pid: i32 = leader.pid()
+    let g_pid: i64 = got[0]
+    match job_of(l_pid)
+        Ok(id) =>
+            if id != j_id
+                eprint("group_test: L reports job {id}, not J ({j_id})\n")
+                return 5
+        Err(e) => return fail("L's job", e, 5)
+    match job_of(g_pid as i32)
+        Ok(id) =>
+            if id != j_id
+                eprint("group_test: G reports job {id}, not J ({j_id})\n")
+                return 6
+        Err(e) => return fail("G's job", e, 6)
+    var listed: [8]u64 = [0; 8]
+    match j.pids(@listed)
+        Ok(n) =>
+            if n != 2
+                eprint("group_test: J lists {n} processes, not L and G\n")
+                return 8
+        Err(e) => return fail("list J", e, 8)
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) => return fail("channel", e, 9)
+    match pair.endpoint_b.grant(l_pid as u32, CAP_RIGHT_SEND)
+        Ok(_) => pass
+        Err(e) => return fail("grant into grouped L through J", e, 9)
+    var tracer: Tracer = match Tracer.attach(l_pid as u64)
+        Ok(t) => t
+        Err(e) => return fail("attach to grouped L through J", e, 10)
+    var events: [4]SyscallEvent
+    match tracer.read(@events)
+        Ok(_) => pass
+        Err(e) => return fail("trace grouped L through J", e, 10)
+    var chain: [8]u64 = [0; 8]
+    match process_ancestry(g_pid as i32, @chain)
+        Ok(n) =>
+            let want: [u64] = [g_pid as u64, l_pid as u64, process_id() as u64, INIT_PID]
+            if n != want.len
+                eprint("group_test: G's ancestry is {n} long, not G, L, group_test, init\n")
+                return 11
+            for i in 0..want.len
+                if chain[i] != want[i]
+                    eprint("group_test: G's ancestry has {chain[i]} at {i}, not {want[i]}\n")
+                    return 11
+        Err(e) => return fail("G's ancestry", e, 11)
+    if got[1] != 2 or got[2] != l_pid as i64
+        eprint("group_test: from L, G's ancestry is {got[1]} long, up to {got[2]}: J is L's session\n")
+        return 12
+    0
+
+# Steps 13-16: the leader exits and is collected; its child runs on, and
+# stop_group still ends it.
+fn check_orphan(hold: @Fd) -> i32
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 13)
+    var leader: Child = match start_grouped("orphan", None, hold, @report.write)
+        Ok(c) => c
+        Err(e) => return fail("start L", e, 13)
+    let _ = report.write.close()
+    var got: [1]i64 = [0; 1]
+    match report.read.read_exact(span_of_bytes<[1]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => return fail("read L's report", e, 13)
+    match leader.wait()
+        Ok(code) =>
+            if code != 0
+                eprint("group_test: the orphaning leader exited {code}\n")
+                return 14
+        Err(e) => return fail("wait L", e, 14)
+    if gone(got[0])
+        eprint("group_test: the orphan did not outlive its leader\n")
+        return 15
+    leader.stop_group()
+    if not gone(got[0]) or not at_eof(@report.read)
+        eprint("group_test: the orphan outlived stop_group after its leader was collected\n")
+        return 16
+    0
+
+# Steps 17-19: ending a group ends the group started inside it.
+fn check_nested(hold: @Fd) -> i32
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 17)
+    var leader: Child = match start_grouped("nest_group", None, hold, @report.write)
+        Ok(c) => c
+        Err(e) => return fail("start L", e, 17)
+    let _ = report.write.close()
+    var got: [1]i64 = [0; 1]
+    match report.read.read_exact(span_of_bytes<[1]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => return fail("L could not start its inner group", e, 17)
+    if gone(got[0])
+        eprint("group_test: the inner group's leader is not running\n")
+        return 18
+    leader.stop_group()
+    if not gone(got[0])
+        eprint("group_test: the inner group outlived the outer one\n")
+        return 19
+    0
+
+# Steps 20-23: only the creator ends a group by pid.
+fn check_only_creator(hold: @Fd) -> i32
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 20)
+    var leader: Child = match start_grouped("inside", None, hold, @report.write)
+        Ok(c) => c
+        Err(e) => return fail("start L", e, 20)
+    let _ = report.write.close()
+    var got: [2]i64 = [0; 2]
+    match report.read.read_exact(span_of_bytes<[2]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => return fail("read L's report", e, 20)
+    let srch: i64 = Errno.Srch.code() as i64
+    var step: i32 = 0
+    if got[0] != srch
+        eprint("group_test: the leader ending its own group got {got[0]}, not Srch\n")
+        step = 20
+    else if got[1] != srch
+        eprint("group_test: a process inside the group ending it got {got[1]}, not Srch\n")
+        step = 21
+    else
+        step = outsider_refused(leader.pid())
+    if step == 0
+        match leader.try_wait()
+            Ok(status) =>
+                if status.is_some()
+                    eprint("group_test: the group ended though only refusals were sent\n")
+                    step = 23
+            Err(e) => step = fail("L's status", e, 23)
+    leader.stop_group()
+    step
+
+# Step 22: a process outside the group that did not spawn it is refused.
+fn outsider_refused(leader: i32) -> i32
+    var pid_text: String = string_new()
+    if not pid_text.push_i64(leader as i64)
+        return fail("format pid", Errno.NoMem, 22)
+    let args: []StrView = [CHILD, "end", pid_text.as_view()]
+    var outsider: Child = match command(CHILD, @args).spawn()
+        Ok(c) => c
+        Err(e) => return fail("start the outsider", e, 22)
+    match outsider.wait()
+        Ok(code) =>
+            if code != Errno.Srch.code()
+                eprint("group_test: an outsider ending the group got {code}, not Srch\n")
+                return 22
+            0
+        Err(e) => fail("wait the outsider", e, 22)
+
+# Steps 24-25: grouped children that exit, and ones that are stopped, give
+# their slots back.
+fn check_slots_flat(hold: @Fd) -> i32
+    let before: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(24)
+    let true_args: []StrView = ["true"]
+    for i in 0..ROUNDS
+        var cmd: Command = command("/bin/true", @true_args)
+        cmd.own_group()
+        var child: Child = match cmd.spawn()
+            Ok(c) => c
+            Err(e) => return fail("spawn a grouped /bin/true", e, 24)
+        let _ = child.wait()
+    let after_exits: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(24)
+    if after_exits != before
+        eprint("group_test: {before} jobs before {ROUNDS} grouped exits, {after_exits} after\n")
+        return 24
+    let wait_args: []StrView = [CHILD, "wait"]
+    for i in 0..ROUNDS
+        var cmd: Command = command(CHILD, @wait_args)
+        cmd.stdin_from(hold)
+        cmd.own_group()
+        var child: Child = match cmd.spawn()
+            Ok(c) => c
+            Err(e) => return fail("spawn a grouped waiter", e, 25)
+        child.stop_group()
+    let after_stops: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(25)
+    if after_stops != before
+        eprint("group_test: {before} jobs before {ROUNDS} stopped groups, {after_stops} after\n")
+        return 25
+    0
+
+# Steps 26-28: fill the table with jobs, nested one under the next so two
+# handles end them all, until GROUP_RESERVE slots are free.
+fn check_reserve(root: @Job, hold: @Fd) -> i32
+    let before: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(26)
+    let first: Job = match root.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create the first filler", e, 26)
+    var last: Job = first
+    loop
+        let used: i64 = match jobs_used()
+            Some(n) => n
+            None => return unreadable(26)
+        if MAX_JOBS - used <= GROUP_RESERVE
+            break
+        let next: Job = match last.create_child()
+            Ok(job) => job
+            Err(e) => return fail("create a filler", e, 26)
+        if last.handle().packed() != first.handle().packed()
+            let _ = last.handle().close()
+        last = next
+    let wait_args: []StrView = [CHILD, "wait"]
+    var cmd: Command = command(CHILD, @wait_args)
+    cmd.stdin_from(hold)
+    cmd.own_group()
+    var step: i32 = 0
+    match cmd.spawn()
+        Ok(c) =>
+            var child: Child = c
+            child.stop_group()
+            eprint("group_test: a group took one of the last {GROUP_RESERVE} slots\n")
+            step = 26
+        Err(e) =>
+            if e.code() != Errno.Again.code()
+                step = fail("a group at the reserve", e, 26)
+    if step == 0
+        match root.create_child()
+            Ok(job) =>
+                let _ = job.end()
+            Err(e) => step = fail("job_create at the reserve", e, 27)
+    let _ = first.end()
+    if step != 0
+        return step
+    match jobs_used()
+        Some(after) =>
+            if after != before
+                eprint("group_test: {before} jobs before the reserve, {after} after\n")
+                return 28
+            0
+        None => unreadable(28)
+
+# Steps 29-31: a job a grouped process makes on its own job is made in its
+# group, and ends with it.
+fn check_job_in_group(root: @Job, hold: @Fd) -> i32
+    let j: Job = match root.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create J", e, 29)
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 29)
+    let args: []StrView = [CHILD, "make_job"]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(hold)
+    cmd.stdout_to(@report.write)
+    cmd.own_group()
+    cmd.in_job(@j)
+    let j_handle: CapHandle = j.handle()
+    match cmd.seed_cap(@j_handle)
+        Ok(_) => pass
+        Err(e) => return fail("seed J into L", e, 29)
+    var leader: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail("start L in J", e, 29)
+    let _ = report.write.close()
+    var got: [1]i64 = [0; 1]
+    var step: i32 = 0
+    match report.read.read_exact(span_of_bytes<[1]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => step = fail("L could not make a job and start M in it", e, 29)
+    if step == 0 and gone(got[0])
+        eprint("group_test: M, in the job L made, is not running\n")
+        step = 30
+    leader.stop_group()
+    if step == 0 and not gone(got[0])
+        eprint("group_test: M, in a job L made on J, outlived L's group\n")
+        step = 31
+    let _ = j.end()
+    step
+
+# Step 24, first part: the groups the steps before made are all freed.
+fn same_as_base(base: i64) -> i32
+    match jobs_used()
+        Some(now) =>
+            if now != base
+                eprint("group_test: {base} jobs at the start, {now} after the groups ended\n")
+                return 24
+            0
+        None => unreadable(24)
+
+pub fn main() -> i32
+    let root: Job = Job.from_handle(seeded_handle(0))
+    if not root.handle().is_type(CAP_TYPE_JOB)
+        eprint("group_test: init seeded no JOB handle at index 0\n")
+        return 1
+    match pool_jobs()
+        Some(p) =>
+            if p.max != MAX_JOBS
+                eprint("group_test: /sys/pool/jobs holds {p.max} jobs, not {MAX_JOBS}\n")
+                return 1
+        None =>
+            eprint("group_test: /sys/pool/jobs does not read\n")
+            return 1
+    var hold: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 1)
+    let base: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(1)
+    var step: i32 = check_creator_ends(@hold.read)
+    if step == 0
+        step = check_authority(@root, @hold.read)
+    if step == 0
+        step = check_orphan(@hold.read)
+    if step == 0
+        step = check_nested(@hold.read)
+    if step == 0
+        step = check_only_creator(@hold.read)
+    if step == 0
+        step = check_job_in_group(@root, @hold.read)
+    if step == 0
+        step = same_as_base(base)
+    if step == 0
+        step = check_slots_flat(@hold.read)
+    if step == 0
+        step = check_reserve(@root, @hold.read)
+    if step != 0
+        return step
+    print("[group_test] PASS: groups end whole, by their creator only, and lend no authority\n")
+    0

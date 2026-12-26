@@ -77,6 +77,12 @@ pub enum SysFormat
     MemFreeBytes        # MemFreePages * 4 KiB
     MemHeapUsed         # kernel heap bytes mapped
     MemLowWater         # the fewest pages free at once since boot
+    PoolPipes           # `in_use cap`: pipes open, and PIPE_MAX
+    PoolProcs           # process slots taken (zombies too), and MAX_PROCS
+    PoolJobs            # jobs live or ending, and MAX_JOBS
+    PoolExchanges       # app exchanges live, and their cap
+    PoolShm             # shared objects in use, and their cap
+    PoolChannels        # IPC channels open, and MAX_CHANNELS
     PciVendor           # 0x + vendor ID
     PciDevice           # 0x + device ID
     PciClass            # 0x + class << 16 | subclass << 8 | prog_if
@@ -125,9 +131,9 @@ pub struct SysEntry
 
 # The row count (array lengths must be literals; the doc check keeps this
 # and the table's declared length in step).
-pub const SYS_TABLE_LEN: i64 = 83
+pub const SYS_TABLE_LEN: i64 = 90
 
-pub const SYS_TABLE: [83]SysEntry = [
+pub const SYS_TABLE: [90]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
     SysEntry { path: "/sys/klog", kind: SysKind.File, format: SysFormat.Klog, doc: "the whole kernel log ring, oldest first (dmesg)" },
     SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "table, then one directory per live process, named by pid" },
@@ -166,6 +172,13 @@ pub const SYS_TABLE: [83]SysEntry = [
     SysEntry { path: "/sys/mem/free_bytes", kind: SysKind.File, format: SysFormat.MemFreeBytes, doc: "free_pages times 4096" },
     SysEntry { path: "/sys/mem/heap_used", kind: SysKind.File, format: SysFormat.MemHeapUsed, doc: "kernel heap bytes mapped" },
     SysEntry { path: "/sys/mem/low_water", kind: SysKind.File, format: SysFormat.MemLowWater, doc: "the fewest pages free at once since boot" },
+    SysEntry { path: "/sys/pool", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel's fixed-size pools, one file each: `<in use> <cap>`" },
+    SysEntry { path: "/sys/pool/pipes", kind: SysKind.File, format: SysFormat.PoolPipes, doc: "pipes open, and the most there can be" },
+    SysEntry { path: "/sys/pool/procs", kind: SysKind.File, format: SysFormat.PoolProcs, doc: "process slots taken, zombies included, and the most there can be" },
+    SysEntry { path: "/sys/pool/jobs", kind: SysKind.File, format: SysFormat.PoolJobs, doc: "jobs live or ending, the root job included, and the most there can be" },
+    SysEntry { path: "/sys/pool/exchanges", kind: SysKind.File, format: SysFormat.PoolExchanges, doc: "app exchanges whose app still holds its handle, and the most there can be" },
+    SysEntry { path: "/sys/pool/shm", kind: SysKind.File, format: SysFormat.PoolShm, doc: "shared memory objects in use, and the most there can be" },
+    SysEntry { path: "/sys/pool/channels", kind: SysKind.File, format: SysFormat.PoolChannels, doc: "IPC channels open, and the most there can be" },
     SysEntry { path: "/sys/pci", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per device, named by PCI address" },
     SysEntry { path: "/sys/pci/<addr>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a device's files: vendor, device, class, driver, irq" },
     SysEntry { path: "/sys/pci/<addr>/vendor", kind: SysKind.File, format: SysFormat.PciVendor, doc: "the vendor ID, hexadecimal" },
@@ -215,10 +228,11 @@ pub const SYS_TABLE: [83]SysEntry = [
 
 # The kernel's own children of /sys, in listing order: klog, the one file,
 # first. A service's mounts are listed after them.
-pub const SYS_ROOT_CHILDREN_LEN: i32 = 11
+pub const SYS_ROOT_CHILDREN_LEN: i32 = 12
 
-const SYS_ROOT_CHILDREN: [11]StrView = [
-    "klog", "proc", "cpu", "mem", "pci", "irq", "boot", "storage", "vm", "syscall", "job",
+const SYS_ROOT_CHILDREN: [12]StrView = [
+    "klog", "proc", "cpu", "mem", "pool", "pci", "irq", "boot", "storage", "vm", "syscall",
+    "job",
 ]
 
 # The `index`th of the kernel's own children of /sys, or None past the last.
@@ -270,6 +284,17 @@ pub fn sys_storage_child(index: i32) -> Option<StrView>
         10 => Some("scrub_lost")
         11 => Some("damage")
         12 => Some("io")
+        _ => None
+
+# The `index`th file of /sys/pool, or None past the last.
+pub fn sys_pool_child(index: i32) -> Option<StrView>
+    match index
+        0 => Some("pipes")
+        1 => Some("procs")
+        2 => Some("jobs")
+        3 => Some("exchanges")
+        4 => Some("shm")
+        5 => Some("channels")
         _ => None
 
 # The `index`th file of /sys/syscall/<nr>, or None past the last.
@@ -340,6 +365,15 @@ pub enum MemField
     HeapUsed
     LowWater
 
+# The files under /sys/pool/: one per fixed-size kernel pool.
+pub enum PoolField
+    Pipes
+    Procs
+    Jobs
+    Exchanges
+    Shm
+    Channels
+
 # The files under /sys/storage/.
 pub enum StorageField
     Saves
@@ -400,6 +434,8 @@ pub enum SysPath
     CpuField(i32, CpuField)
     MemRoot
     MemField(MemField)
+    PoolRoot
+    PoolField(PoolField)
     PciRoot
     PciAddr(StrView)
     PciAddrField(StrView, PciField)
@@ -471,6 +507,15 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 MemField.FreeBytes => Some(SysFormat.MemFreeBytes)
                 MemField.HeapUsed => Some(SysFormat.MemHeapUsed)
                 MemField.LowWater => Some(SysFormat.MemLowWater)
+        PoolRoot => Some(SysFormat.Dir)
+        PoolField(f) =>
+            match f
+                PoolField.Pipes => Some(SysFormat.PoolPipes)
+                PoolField.Procs => Some(SysFormat.PoolProcs)
+                PoolField.Jobs => Some(SysFormat.PoolJobs)
+                PoolField.Exchanges => Some(SysFormat.PoolExchanges)
+                PoolField.Shm => Some(SysFormat.PoolShm)
+                PoolField.Channels => Some(SysFormat.PoolChannels)
         PciRoot => Some(SysFormat.Dir)
         PciAddr(_) => Some(SysFormat.Dir)
         PciAddrField(_, f) =>
@@ -612,6 +657,16 @@ pub fn mem_field_of(name: StrView) -> Option<MemField>
     if name.eq("low_water")
         return Some(MemField.LowWater)
     None
+
+pub fn pool_field_of(name: StrView) -> Option<PoolField>
+    match name
+        "pipes" => Some(PoolField.Pipes)
+        "procs" => Some(PoolField.Procs)
+        "jobs" => Some(PoolField.Jobs)
+        "exchanges" => Some(PoolField.Exchanges)
+        "shm" => Some(PoolField.Shm)
+        "channels" => Some(PoolField.Channels)
+        _ => None
 
 pub fn storage_field_of(name: StrView) -> Option<StorageField>
     if name.eq("saves")
@@ -795,6 +850,8 @@ pub fn sys_parse(path: StrView) -> SysPath
         return sys_parse_cpu(tail)
     if head.eq("mem")
         return sys_parse_mem(tail)
+    if head.eq("pool")
+        return sys_parse_pool(tail)
     if head.eq("pci")
         return sys_parse_pci(tail)
     if head.eq("irq")
@@ -853,6 +910,13 @@ fn sys_parse_mem(tail: StrView) -> SysPath
         return SysPath.MemRoot
     match mem_field_of(tail)
         Some(field) => SysPath.MemField(field)
+        None => SysPath.Unknown
+
+fn sys_parse_pool(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.PoolRoot
+    match pool_field_of(tail)
+        Some(field) => SysPath.PoolField(field)
         None => SysPath.Unknown
 
 fn sys_parse_storage(tail: StrView) -> SysPath
@@ -1117,6 +1181,13 @@ pub fn fmt_cpu_row(row: @CpuRow, out: Span<u8>) -> Option<i64>
     at = put_column(out, at, row.started)
     at = put_column(out, at, row.busy_ns)
     at = put_u64(out, at, row.idle_ns)
+    line_end(out, at)
+
+# One /sys/pool file: `in_use cap` and a newline, the shape of
+# /sys/boot/progress. The bytes written, or None if `out` is too small.
+pub fn fmt_pool_line(in_use: u64, cap: u64, out: Span<u8>) -> Option<i64>
+    var at: i64 = put_byte(out, put_u64(out, 0, in_use), SPACE)
+    at = put_u64(out, at, cap)
     line_end(out, at)
 
 # A table line's newline after the `at` bytes written, and the line's

@@ -124,6 +124,9 @@
 #                                        test_ci_msix_boot.py after a car
 #                                        changed test_msix_boot.sh, which
 #                                        planned pkg:harland alone)
+#   a projects/**/test_*_boot.sh added,  ci:test_harland_suite_drivers.py,
+#     removed or renamed                 as well as the above (boot_suites.md
+#                                        must name every boot script)
 #   rz                                   build-all, pkg:rz (the `./rz` entry
 #                                        point, and the tests that pin it)
 #   rz0                                  tools-unit, build-all (rz's Python
@@ -319,6 +322,13 @@ targets_of() {
     case "$p" in
         projects/*/ritz.toml) if is_added_or_deleted "$p"; then echo pkg:rz; else echo deps-env; fi ;;
         rz.toml|rz0|projects/ritz/resolve.py) echo deps-env ;;
+    esac
+    # A boot script added, removed or renamed: boot_suites.md must name it,
+    # which test_harland_suite_drivers.py checks (a car added
+    # test_adele_boot.sh, planned no tools test, and only the train saw it).
+    case "$p" in
+        projects/*/test_*_boot.sh)
+            if is_added_or_deleted "$p"; then echo ci:test_harland_suite_drivers.py; fi ;;
     esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
     # read SKILL.md, the hooks and settings (some assert the briefing's
