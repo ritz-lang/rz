@@ -335,14 +335,17 @@ A room's smoke plan follows the same rule
 `parity:<p>` under all three compilers for a language diff), and so does the
 gate: build-all builds one OS image, ritz1's, and every boot reads it; a
 compiler gate (below) also builds ritz0's and boots its Tier-1 suite, in the
-ritz0-os job (AGAST #6107).
+ritz0-os job (AGAST #6107), and runs the suites of the packages that image
+holds under ritz0 (goliath, AGAST #7246): a ritz0 wrong-code bug the boot
+never reaches.
 
 ### When the gate runs the compiler steps (AGAST #5903, #6104)
 
 The compiler steps (`ci_local.py`'s `COMPILER_STEPS`: the ritz0 and ritz1
 unit suites, `make matrix-full`, the enum-layout and three-way
-differentials, rz's parity with rz0 under ritz0, and the ritz0 OS image and
-its Tier-1 boot) prove the compilers. rz's parity runs in its own job,
+differentials, rz's parity with rz0 under ritz0, and the ritz0 OS image,
+its Tier-1 boot and its packages' suites, which run only when ritz0's own
+sources move) prove the compilers. rz's parity runs in its own job,
 `rz-parity`, beside test-all's sweep rather than after it. A train whose closure key (`tools/compiler_closure.py key`)
 equals its base's cannot change what they prove. With `--compiler-gate
 auto`, the default, the gate skips them and prints both keys; ritz1's

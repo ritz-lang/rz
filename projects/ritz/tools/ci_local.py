@@ -159,7 +159,8 @@ a train's BASE). No --diff-base, as on CI, runs everything.
 
 The compiler steps (AGAST #5903, #6104, COMPILER_STEPS: the ritz0 and ritz1
 unit suites, the enum-layout and three-way differentials, `make matrix-full`,
-rz's parity with rz0 under ritz0, and ritz0's OS image and its Tier-1 boot)
+rz's parity with rz0 under ritz0, and ritz0's OS image, its Tier-1 boot and
+its packages' suites under ritz0)
 prove the compilers, which a change that leaves ritz1's build closure
 byte-identical cannot move.
 `--compiler-gate auto`, the default, with a `--diff-base` asks
@@ -350,11 +351,13 @@ SPEC_MARKER = "github.event.inputs.tier != 'spec'"
 # ritzlib's tests, the gate's OS image and its boots run every time.  The
 # workflow's exact names: a test pins each to a gate step.
 RZ_PARITY_STEP = "rz parity with rz0 (ritz0)"
-# The ritz0 OS image and its boot: the gate's one image is
-# ritz1's, built in build-all; ritz0's is parity, built in ritz0-os.
+# The ritz0 OS image, its boot and the suites of the packages it holds,
+# under ritz0: the gate's one image is ritz1's, built in build-all; ritz0's
+# is parity, built in ritz0-os.  Keyed by ritz0's own sources.
 RITZ0_OS_STEPS = (
     "Build the OS image (ritz0)",
     "Boot harland built by ritz0 (native + GRUB-EFI, init Tier-1 suite)",
+    "OS package suites (ritz0)",
 )
 COMPILER_STEPS = (
     "ritz0 unit tests",
