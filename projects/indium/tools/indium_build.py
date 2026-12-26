@@ -472,9 +472,16 @@ class Stager:
         names = [p.name for p in packages]
         needs = build_needs(self.root, names)
         by_name = dict(zip(names, packages))
+        # rz writes only a package's own build/, so an order buys nothing but
+        # objects: a dependent takes from the store the modules a dependency
+        # compiled, if the two build for the same target with the same
+        # compiler. A package built whole (the kernel, a host tool) never does.
+        way = {p.name: (p in whole, self.compiler_for(p)[0]) for p in packages}
+        waits = {n: frozenset(d for d in needs[n] if not way[n][0] and way[d] == way[n])
+                 for n in names}
         tasks = [package_pool.Task(
             p.name, self.build_command(p, [] if p in whole else ["--target-os", TARGET_OS]),
-            needs[p.name], source_bytes(_package_dir(self.root, p.name))) for p in packages]
+            waits[p.name], source_bytes(_package_dir(self.root, p.name))) for p in packages]
         rcs: dict[str, int] = {}
 
         def ended(build: package_pool.Build) -> None:

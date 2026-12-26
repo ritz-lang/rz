@@ -779,6 +779,28 @@ def test_a_package_starts_after_everything_it_depends_on(pool, ws):
     assert events.index("end base") < events.index("start app"), events
 
 
+def test_a_package_builds_beside_a_dependency_built_another_way(pool, ws):
+    # Each pair can only finish together: neither may wait for the other.
+    # A dependency built whole, or by another compiler, compiles its modules
+    # for another target or into other objects than the dependent does.
+    write_pkg(ws, "pin", '[indium]\ncompiler = "ritz1"\n[dependencies]\na = { path = "../a" }\n'
+              + _harland_bin("pin"))
+
+    def check(packages, args):
+        r, _ = pool(2, packages, *args, COMPILER="ritz0")
+        assert r.returncode == 0, r.stdout + r.stderr
+
+    assert_rows(check, [
+        ("whole-waits-for-planned", ({"a": ([], "started kernel"), "kernel": (["a"], "")},
+                                     ("--with", "kernel"))),
+        ("planned-waits-for-whole", ({"a": (["kernel"], ""), "kernel": ([], "started a")},
+                                     ("--with", "kernel"))),
+        ("whole-waits-for-whole", ({"tool": ([], "started kernel"), "kernel": (["tool"], "")},
+                                   ("--with", "kernel", "--with", "tool"))),
+        ("other-compiler", ({"a": ([], "started pin")}, ())),
+    ])
+
+
 def test_a_dependency_cycle_builds_nothing(pool):
     r, events = pool(4, {"a": (["b"], ""), "b": (["a"], "")})
     assert r.returncode == 1, r.stdout + r.stderr
