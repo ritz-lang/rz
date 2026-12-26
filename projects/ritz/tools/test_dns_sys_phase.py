@@ -15,7 +15,6 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "projects/harland/tools"))
 
 import dns_sys_phase  # noqa: E402
-from shell_session import PROMPT  # noqa: E402
 
 PORT = 5353
 
@@ -36,7 +35,7 @@ class FakeConsole:
         answer = self.answers(self.pending)
         if answer is None:
             return None
-        return f"{self.pending}\r\n{answer}".encode() + prompt
+        return f"{self.pending}\r\n{answer}".encode() + b"/> "  # rzsh's prompt at /
 
 
 def resolvd(*, counts=None, upstream=f"10.0.2.2:{PORT}", nested=True):

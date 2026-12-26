@@ -7,7 +7,7 @@
 #   init / apply     terraform in iac/boot-run (LOCAL state): AMI, SG, one
 #                    t3.micro, and one peer t3.micro in the same subnet
 #                    that pings it
-#   poll             aws ec2 get-console-output --latest until "rzsh> ", a
+#   poll             aws ec2 get-console-output --latest until rzsh's prompt, a
 #                    KERNEL PANIC, or the timeout
 #   save-log         projects/indium/boot-logs/<date>-<sha>.txt
 #   terminate        aws ec2 terminate-instances (both instances), from the
@@ -45,7 +45,9 @@ PRICE_PER_HOUR=0.0104          # t3.micro on-demand, us-west-2, Linux
 CEILING=900                    # instance seconds per run (15 minutes)
 TERMINATE_RESERVE=60           # seconds kept back to request termination
 MAX_POLL=720
-PROMPT='rzsh> '
+# rzsh's prompt at a line's start: its working directory, then "> " (`/> `).
+PROMPT_RE=$'(^|\n)(~|/|\\?)[^[:space:]>]*> '
+DRY_PROMPT='/> '
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INDIUM=$(dirname "$HERE")
@@ -71,7 +73,7 @@ Options:
   --no-build           use the existing image instead of make ec2-disk
   --no-peer            do not launch the #1851 ping peer (one instance only)
   --image PATH         the disk image (default: build/ec2-boot.img)
-  --poll-timeout SECS  how long to wait for "$PROMPT" (1-$MAX_POLL, default 360)
+  --poll-timeout SECS  how long to wait for rzsh's prompt (1-$MAX_POLL, default 360)
   --log-dir DIR        where the log goes (default: projects/indium/boot-logs)
   -h, --help           this text
 EOF
@@ -123,7 +125,7 @@ aws_() {
                 [ "${DRY_FAIL:-}" = poll ] && return 1
                 printf 'Harland kernel starting...\n[init] Starting rzsh...\n'
                 case ${DRY_CONSOLE:-prompt} in
-                    prompt) printf '%s' "$PROMPT" ;;
+                    prompt) printf '%s' "$DRY_PROMPT" ;;
                     panic) printf '*** KERNEL PANIC: dry ***\nSystem halted.\n' ;;
                 esac
                 ;;
@@ -346,7 +348,7 @@ if [ $PEER_PING = 1 ]; then
     echo "peer $PEER_INSTANCE_ID ($PEER_IP)"
 fi
 
-step poll "up to ${POLL_TIMEOUT}s for '$PROMPT'"
+step poll "up to ${POLL_TIMEOUT}s for rzsh's prompt"
 deadline=$(( $(date +%s) + POLL_TIMEOUT ))
 hard=$(( APPLY_START + CEILING - TERMINATE_RESERVE ))
 [ $deadline -gt $hard ] && deadline=$hard
@@ -354,7 +356,7 @@ while :; do
     out=$(aws_ ec2 get-console-output --instance-id "$INSTANCE_ID" --latest --output text \
         --query Output)
     [ -n "$out" ] && [ "$out" != None ] && CONSOLE=$out
-    if [[ $CONSOLE == *"$PROMPT"* ]]; then
+    if [[ $CONSOLE =~ $PROMPT_RE ]]; then
         RESULT="reached rzsh"
         echo "reached rzsh after $(instance_seconds)s"
         break

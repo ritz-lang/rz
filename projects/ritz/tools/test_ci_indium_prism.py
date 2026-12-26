@@ -541,10 +541,10 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     failure = "ping: host.test: Temporary failure in name resolution"
     other = "64 bytes from 10.0.2.2: icmp_seq=1 time=0.100 ms"
     ping = [
-        (["rzsh> ping -c 1 host.test", reply], (True, reply)),
-        (["rzsh> ping -c 1 host.test", failure], (False, failure)),
+        (["~> ping -c 1 host.test", reply], (True, reply)),
+        (["/> ping -c 1 host.test", failure], (False, failure)),
         ([other], (False, other)),
-        (["rzsh> ping -c 1 host.test"], None),
+        (["~/src> ping -c 1 host.test"], None),
     ]
     for lines, want in ping:
         assert ps.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
@@ -552,9 +552,9 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     timed_out = "grab: timed out"
     unresolved = "grab: cannot resolve 'host.test': this process has no resolver capability"
     grab_cases = [
-        (["rzsh> grab --max-time 3 http://host.test/", timed_out], (True, timed_out)),
-        (["rzsh> grab --max-time 3 http://host.test/", unresolved], (False, unresolved)),
-        (["rzsh> grab --max-time 3 http://host.test/"], None),
+        (["~> grab --max-time 3 http://host.test/", timed_out], (True, timed_out)),
+        (["/> grab --max-time 3 http://host.test/", unresolved], (False, unresolved)),
+        (["~> grab --max-time 3 http://host.test/"], None),
     ]
     for lines, want in grab_cases:
         assert ps.grab_verdict(lines) == want, lines
@@ -567,7 +567,7 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     def report(ms: int, tics: int, walk_tics: int, dx: int, dy: int, dropped: int = 0) -> list[str]:
         line = (f"doom: played {ms} ms, {tics} tics, dropped {dropped}, "
                 f"walked {walk_tics} tics, moved {dx} {dy}")
-        return ["rzsh> doom", line, "rzsh>"]
+        return ["~> doom", line, "~>"]
 
     walks = [
         (report(6000, 210, 42, 350, 0), True, ""),
@@ -585,7 +585,7 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     for lines, ok, word in walks:
         got_ok, why = ps.doom_walk_verdict(lines, walk_s)
         assert got_ok == ok and word in why, (lines, why)
-    assert ps.doom_walk_verdict(["rzsh> doom", "rzsh>"], walk_s) is None
+    assert ps.doom_walk_verdict(["/> doom", "/>"], walk_s) is None
 
 
 @pytest.mark.unit
@@ -612,7 +612,7 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
     for lines, ok, word in cases:
         got = ps.dash_table_verdict(lines)
         assert got is not None and got[0] == ok and word in got[1], (lines, got)
-    assert ps.dash_table_verdict(["rzsh> dash"]) is None
+    assert ps.dash_table_verdict(["~> dash"]) is None
     assert ps.dash_table_verdict([head]) is None
 
 
@@ -714,23 +714,23 @@ def _dash_usage_row_finds_measured_use_by_command():
     assert ps.dash_usage_row(narrow, "spin", "CPU") == narrow[1]
     assert ps.dash_usage_row(narrow, "spin", "NET GB/s") is None
     # A malformed table shows nothing.
-    assert ps.dash_usage_row(["rzsh> dash"], "spin", "CPU") is None
+    assert ps.dash_usage_row(["/> dash"], "spin", "CPU") is None
 
 
 def _dash_background_jobs_are_read_wherever_the_shell_put_them():
     """A background job's output races the shell's next prompt: under load
-    spin's first line lands after `rzsh> `, and it has still started. dash
+    spin's first line lands after the prompt, and it has still started. dash
     is typed only once the prompt is back after the rperf job's line, so
     no key of it is typed while the shell is still starting the job."""
     ps = _prism_session()
-    assert ps.busy_started(["rzsh> /test/spin &", "[1] 7", "spin: running, Ctrl-C stops me"])
-    assert ps.busy_started(["rzsh> /test/spin &", "[1] 7", "rzsh> spin: running, Ctrl-C stops me"])
-    assert not ps.busy_started(["rzsh> /test/spin &", "[1] 7", "rzsh>"])
+    assert ps.busy_started(["~> /test/spin &", "[1] 7", "spin: running, Ctrl-C stops me"])
+    assert ps.busy_started(["~> /test/spin &", "[1] 7", "~> spin: running, Ctrl-C stops me"])
+    assert not ps.busy_started(["~> /test/spin &", "[1] 7", "~>"])
     sender = "rperf -c 10.0.2.2 -p 4000 -t 120 &"
-    assert not ps.job_prompt_back(["rzsh> spin: running", f"rzsh> {sender}"], sender)
-    assert not ps.job_prompt_back(["rzsh> spin: running", "rzsh>"], sender)
-    assert ps.job_prompt_back([f"rzsh> {sender}", "[2] 8", "rzsh>"], sender)
-    assert ps.job_prompt_back(["rzsh> spin: running", f"rzsh> {sender}", "[2] 8", "rzsh>", ""], sender)
+    assert not ps.job_prompt_back(["/> spin: running", f"/> {sender}"], sender)
+    assert not ps.job_prompt_back(["/> spin: running", "/>"], sender)
+    assert ps.job_prompt_back([f"~/src> {sender}", "[2] 8", "~/src>"], sender)
+    assert ps.job_prompt_back(["~> spin: running", f"~> {sender}", "[2] 8", "~>", ""], sender)
 
 
 def _a_dash_stall_names_the_machine_and_what_q_showed():
@@ -1195,9 +1195,9 @@ def test_prism_session_types_each_run_in_the_shell():
     commands = [command for command, _ in ps.SHELL_RUNS]
     assert commands == ["echo $HOME $USER $LOGNAME $SHELL", "ssh-keygen -l",
                         "/bin/deckard --help", "/bin/grab --help", "/bin/ssh-keygen -h"]
-    assert ps.output_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "rzsh>"], "usage: grab")
-    assert not ps.output_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
-    assert not ps.output_shown(["rzsh> /bin/grab --help", "rzsh>"], "usage: grab")
+    assert ps.output_shown(["~> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "~>"], "usage: grab")
+    assert not ps.output_shown(["/> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
+    assert not ps.output_shown(["~/src> /bin/grab --help", "~/src>"], "usage: grab")
 
 
 @pytest.mark.integration
@@ -1456,10 +1456,10 @@ def _waits_for_the_numbered_lines_then_reads_scrollback():
     """The last numbered line and the prompt end the output; an earlier line
     is read only once the screen has scrolled back."""
     ps = _prism_session()
-    live = [f"line {n}" for n in range(178, 201)] + ["rzsh>"]
+    live = [f"line {n}" for n in range(178, 201)] + ["~>"]
     assert ps.numbered_done(live)
     assert not ps.numbered_done(live[:-1]), "output still streaming: no prompt yet"
-    assert not ps.numbered_done(["line 1", "rzsh>"])
+    assert not ps.numbered_done(["line 1", "/>"])
     lowest = min(ps.numbered_lines(live))
     assert ps.scrolled_back(live, lowest) is None, "the live screen is not scrollback"
     page_up = [f"line {n}" for n in range(155, 179)]
@@ -1508,10 +1508,13 @@ def test_boot_driver_finds_the_caret_block_at_the_prompt():
     ps = _prism_session()
     w, h = 640, 400
     face = (10, 21, {})
-    rgb = _frame_with_block(w, h, face[:2], 2, len(ps.PROMPT))
-    assert ps.caret_cells(w, h, rgb, face) == [(2, len(ps.PROMPT))]
-    lines = ["", "", "rzsh>"]
-    assert ps.caret_problem(lines, [(2, len(ps.PROMPT))]) is None
+    # `~> `: the caret is one column past the space after `>`.
+    rgb = _frame_with_block(w, h, face[:2], 2, 3)
+    assert ps.caret_cells(w, h, rgb, face) == [(2, 3)]
+    lines = ["", "", "~>"]
+    assert ps.caret_problem(lines, [(2, 3)]) is None
+    assert ps.caret_problem(["", "", "~/src>"], [(2, 7)]) is None, "the caret follows the directory"
+    assert ps.caret_problem(["", "", "hi"], [(2, 3)]) is not None, "a caret off any prompt fails"
     blank = bytes((0x1E, 0x1F, 0x22)) * (w * h)
     assert ps.caret_cells(w, h, blank, face) == [], "a blank screen has no caret"
     assert ps.caret_problem(lines, []) is not None, "no caret fails"
@@ -1525,11 +1528,37 @@ def test_boot_driver_asserts_echo_before_enter_and_clear():
     `clear` leaves the screen blank but for a fresh prompt."""
     ps = _prism_session()
     assert f"{ps.ECHO_PREFIX} {ps.ECHO_REST}" == "e c h o spc h i ret"
-    assert ps.echo_started(["rzsh> echo"])
-    assert not ps.echo_started(["rzsh> "])
-    assert ps.echo_done(["hi", "rzsh>"])
-    assert ps.cleared(["rzsh>", "", ""])
-    assert not ps.cleared(["rzsh>", "hi"])
+    assert ps.echo_started(["~> echo"])
+    assert ps.echo_started(["/> echo"])
+    assert not ps.echo_started(["~> "])
+    assert ps.echo_done(["hi", "~/src>"])
+    assert ps.cleared(["/>", "", ""])
+    assert not ps.cleared(["~>", "hi"])
+
+
+@pytest.mark.unit
+def test_the_prompt_is_the_working_directory_then_a_chevron_at_line_start():
+    """rzsh's prompt is its working directory and `> `: `~`, `~/sub`, an
+    absolute path, or `?` when getcwd fails. The harness matches it at a
+    line's start, so `>` in command output or before a word is no prompt."""
+    ps = _prism_session()
+    for line, typed in [("~>", ""), ("~> ", ""), ("/>", ""), ("/etc>", ""), ("?>", ""),
+                        ("~/a/b>", ""), ("~> echo hi", "echo hi"), ("/> ls /", "ls /"),
+                        ("~/src> echo a > b", "echo a > b"), ("?> pwd", "pwd")]:
+        assert ps.prompt_command(line) == typed, line
+        assert ps.starts_with_prompt(line), line
+        assert ps.is_prompt(line) == (typed == ""), line
+    for line in ["> foo", "a> b", "rzsh: x: not found", "a > b", "rzsh> echo hi", "",
+                 "/etc>foo", "~foo> x", "hi ~> x", "?? > x"]:
+        assert ps.prompt_command(line) is None, line
+        assert not ps.starts_with_prompt(line) and not ps.is_prompt(line), line
+    assert ps.prompt_width("~>") == 3 and ps.prompt_width("~/src> ls") == 7
+    assert ps.prompt_width("/>") == 3 and ps.prompt_width("hi") is None
+    assert ps.bare_prompt_count(["~> ls", "a > b", "~>", "/>", "~/src>"]) == 3
+    assert ps.ends_at_bare_prompt(["~> cd src", "~/src>", ""])
+    assert not ps.ends_at_bare_prompt(["~> echo a > b", "a > b"])
+    assert ps.ends_at_command(["~> cd /", "/> sleep 100"], "sleep 100")
+    assert ps.doom_leftovers(["~/src> doom", "doom: played", "x", "~/src>"]) == ["x"]
 
 
 @pytest.mark.unit
@@ -1629,8 +1658,10 @@ def test_boot_driver_drives_tab_completion_in_an_interactive_rzsh():
     assert ps.TAB_PATH.endswith(" tab"), "the path completion ends in TAB"
     assert ps.TAB_COMMAND.startswith("e c "), "ec<TAB>"
     assert ps.TAB_PATH.startswith("c a t spc slash e t "), "cat /et<TAB>"
-    assert ps.TAB_COMMAND_TEXT == "rzsh> echo"
-    assert ps.TAB_PATH_TEXT == "rzsh> cat /etc/"
+    assert ps.TAB_COMMAND_TEXT == "echo"
+    assert ps.TAB_PATH_TEXT == "cat /etc/"
+    assert ps.ends_at_command(["~> echo"], ps.TAB_COMMAND_TEXT)
+    assert ps.ends_at_command(["/> cat /etc/"], ps.TAB_PATH_TEXT)
     source = (INDIUM / "tools" / "prism_session.py").read_text()
     assert 'phase = "tab-command"' in source
     assert 'phase = "tab-path"' in source
@@ -2154,7 +2185,7 @@ def test_the_vulkan_sweep_is_judged_on_every_line_it_showed():
     once."""
     ps = _prism_session()
     device = "device Virtio-GPU Venus (Intel(R) Graphics (RPL-S))"
-    running = ["rzsh> vulkan-samples sweep", device, "sample hello_triangle pass"]
+    running = ["~> vulkan-samples sweep", device, "sample hello_triangle pass"]
     assert ps.sweep_verdict(running) is None
     skipped = running + ["sample hpp_mesh_shading skip mesh shaders are not on this device"]
     assert ps.sweep_verdict(skipped) is None
@@ -2172,7 +2203,7 @@ def test_the_vulkan_sweep_is_judged_on_every_line_it_showed():
                     "sample sweep fail no virtio-gpu: boot with a Venus GPU (make prism GPU=venus)",
                     "sample sweep fail device rejected the sample: virtio submit: Operation not permitted (errno 1)"):
         assert ps.sweep_verdict(running[:1] + [refused, "1 samples failed, 0 passed, 0 skipped"]) == (False, refused)
-    ok, why = ps.sweep_verdict(["rzsh> vulkan-samples sweep", passed])
+    ok, why = ps.sweep_verdict(["/> vulkan-samples sweep", passed])
     assert not ok and "no `device Virtio-GPU Venus` line" in why, why
     ok, why = ps.sweep_verdict(running[:2] + ["sample hello_triangle skip ray tracing is not on this device", passed])
     assert not ok and "hello_triangle pass" in why, why

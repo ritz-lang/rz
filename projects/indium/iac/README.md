@@ -36,7 +36,7 @@ on Nitro and keep the evidence:
    (`tools/ebs_snapshot.py`): no builder instance;
 4. `terraform apply` in `boot-run/`: an AMI, a no-ingress security group and
    one t3.micro (the only type `variables.tf` accepts; standard credits);
-5. polls `aws ec2 get-console-output --latest` for `rzsh> ` (exit 0), and
+5. polls `aws ec2 get-console-output --latest` for rzsh's prompt, a line that starts with its directory and `> ` (exit 0), and
    stops at once on `KERNEL PANIC` (exit 4);
 6. saves the console to `projects/indium/boot-logs/<date>-<sha>.txt`
    (`--latest` returns the last 64 KiB of serial output);

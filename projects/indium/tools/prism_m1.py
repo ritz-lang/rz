@@ -381,6 +381,7 @@ from prism_session import (  # noqa: E402  (the DOOM scenario's keys and verdict
     DOOM_FPS, DOOM_MENU_SETTLE_S, DOOM_NEW_GAME, DOOM_REPORT, DOOM_WALK, DOOM_WALK_S,
     doom_walk_verdict, frame_is_solid, frame_signature, hold_key,
 )
+from prism_session import is_prompt, prompt_command, starts_with_prompt  # noqa: E402  (rzsh's prompt)
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
@@ -898,7 +899,6 @@ CLIP_WORD = "clipword"
 CLIP_LINE = f"clear; echo {CLIP_WORD}"
 COPY_KEYS = "ctrl-shift-c"
 PASTE_KEYS = "ctrl-shift-v"
-PROMPT = "rzsh>"
 CLIP_FILE = "/tmp/clip.txt"
 # `"+`, whose first key has the new window ask for the clipboard, then `p`
 # once a person would have typed it.
@@ -1005,7 +1005,7 @@ def mark_colour(frame: "Frame", tiles: Tiles) -> Rgb | None:
 def kept_in(lines: list[str]) -> bool:
     """Whether a terminal ran KEPT_COMMAND at a prompt no other key reached.
     The wallpaper behind the glass may read as characters after the text."""
-    typed = any(line.startswith(f"rzsh> {KEPT_COMMAND}") for line in lines)
+    typed = any((prompt_command(line) or "").startswith(KEPT_COMMAND) for line in lines)
     return typed and any(line.split()[:1] == [KEPT_TEXT] for line in lines)
 
 
@@ -1793,10 +1793,10 @@ class Screen:
 
     def cleared(self) -> bool:
         shown = [line for line in self.lines if line]
-        return len(shown) == 1 and shown[0].startswith("rzsh>")
+        return len(shown) == 1 and starts_with_prompt(shown[0])
 
     def prompt_ready(self) -> bool:
-        return any(line.startswith("rzsh>") for line in self.lines)
+        return any(starts_with_prompt(line) for line in self.lines)
 
     def blank_cells(self) -> list[tuple[int, int]]:
         """The centre pixel of every cell on a row with no text."""
@@ -2120,7 +2120,7 @@ def selftest() -> int:
     if unlock_log(right, 7, len(wrong)) != UnlockLog(("accepted",), 0, True, True):
         print("FAIL: selftest unlock log from an offset")
         return EXIT_FAIL
-    if not leaked(["rzsh> echo LEAKED", "LEAKED"]) or leaked(["rzsh> echo unlocked", "unlocked"]):
+    if not leaked(["~> echo LEAKED", "LEAKED"]) or leaked(["/> echo unlocked", "unlocked"]):
         print("FAIL: selftest leaked text")
         return EXIT_FAIL
 
@@ -2324,7 +2324,7 @@ def selftest() -> int:
     if missing or source_pad != pad:
         print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
         return EXIT_FAIL
-    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/  run/", "share/  sys/  tmp/  var/", "rzsh>"]
+    listed = ["~> ls /", "bin/  dev/  etc/  home/  run/", "share/  sys/  tmp/  var/", "~>"]
     more = [listed[0], "usr/", *listed[1:]]
     if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
         print("FAIL: selftest `ls /` of a session's view")
@@ -2473,11 +2473,14 @@ def selftest() -> int:
         print("FAIL: selftest Settle: two shots in a row that agree are settled")
         return EXIT_FAIL
     clip_cases = [
-        (copied_lines, ["clipword", "rzsh>", ""], True),
-        (copied_lines, ["rzsh> clear; echo clipword", "clipword", "rzsh>"], False),
-        (pasted_at_prompt, ["  Type 'help'", "", "rzsh> clipword rzsh>", ""], True),
-        (pasted_at_prompt, ["rzsh> clipword", "rzsh: clipword: not found", "rzsh> rzsh>"], False),
-        (pasted_at_prompt, ["rzsh>"], False),
+        (copied_lines, ["clipword", "~>", ""], True),
+        (copied_lines, ["clipword", "~> echo", ""], False),
+        (copied_lines, ["~> clear; echo clipword", "clipword", "~>"], False),
+        (pasted_at_prompt, ["  Type 'help'", "", "~> clipword ~>", ""], True),
+        (pasted_at_prompt, ["/> clipword ~/src>"], True),
+        (pasted_at_prompt, ["~> clipword", "rzsh: clipword: not found", "~> ~>"], False),
+        (pasted_at_prompt, ["~> clipword > b"], False),
+        (pasted_at_prompt, ["~>"], False),
         (pasted_at_prompt, [], False),
     ]
     for verdict, lines, want in clip_cases:
@@ -2688,7 +2691,7 @@ def _tile_selftest() -> bool:
     if Tiles((8, 8, 41, 80), down.upper, down.lower).moved_down(was) is not None:
         print("FAIL: selftest a resize that changed the left tile too")
         return False
-    if not kept_in(["rzsh> echo kept   ??", "kept  ?"]) or kept_in(["rzsh> jecho kept", "kept"]):
+    if not kept_in(["~> echo kept   ??", "kept  ?"]) or kept_in(["~/src> jecho kept", "kept"]):
         print("FAIL: selftest echo kept at a prompt a stray key reached")
         return False
     width, height = 124, 96
@@ -3297,7 +3300,7 @@ def mounts_listed(lines: list[str]) -> bool:
         return False
     names: set[str] = set()
     for line in lines[typed[-1] + 1:]:
-        if line.startswith("rzsh>"):
+        if starts_with_prompt(line):
             return names - MOUNTS_OPTIONAL == MOUNTS_NAMES
         names.update(line.split())
     return False
@@ -3350,7 +3353,7 @@ def _second_terminal(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         print(f"FAIL: SECOND pid {conn.pid} is not one prism-session connected for job {job}")
         return False
     if _window_shows(state, qmp, "the second terminal's prompt", rect, terminal_lines,
-                     lambda lines: any(line.startswith("rzsh>") for line in lines)) is None:
+                     lambda lines: any(starts_with_prompt(line) for line in lines)) is None:
         return False
     state.send(qmp, prism_session.EXIT)
     if state.wait(qmp, "the second terminal to give its connection back",
@@ -3383,7 +3386,8 @@ def watch(args: argparse.Namespace) -> int:
         state.send(qmp, prism_session.TAB_COMMAND)
         if state.wait_screen(
             qmp, "TAB to complete ec -> echo",
-            lambda s: any(ln.startswith(prism_session.TAB_COMMAND_TEXT) for ln in s.lines),
+            lambda s: any((prompt_command(ln) or "").startswith(prism_session.TAB_COMMAND_TEXT)
+                          for ln in s.lines),
         ) is None:
             return EXIT_FAIL
         print("TAB ec<TAB> completed to echo")
@@ -4713,7 +4717,7 @@ def copied_lines(lines: list[str]) -> bool:
     """Whether a terminal shows what the clipboard leg copies: the word
     alone on its line, and a prompt with nothing typed under it."""
     shown = [line.strip() for line in lines if line.strip()]
-    return shown == [CLIP_WORD, PROMPT]
+    return len(shown) == 2 and shown[0] == CLIP_WORD and is_prompt(shown[1])
 
 
 def pasted_at_prompt(lines: list[str]) -> bool:
@@ -4721,7 +4725,11 @@ def pasted_at_prompt(lines: list[str]) -> bool:
     line, and nothing under it. Run, they would leave the word's `not found`
     and another prompt."""
     shown = [line.strip() for line in lines if line.strip()]
-    return bool(shown) and shown[-1] == f"{PROMPT} {CLIP_WORD} {PROMPT}"
+    typed = prompt_command(shown[-1]) if shown else None
+    if typed is None:
+        return False
+    word, _, rest = typed.partition(" ")
+    return word == CLIP_WORD and is_prompt(rest)
 
 
 def terminal_lines(frame: Frame, rect: tuple[int, int, int, int]) -> list[str]:
@@ -4788,7 +4796,7 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         return False
     pasted, rect = second
     if _window_shows(state, qmp, "the second terminal's prompt", rect, terminal_lines,
-                     lambda lines: any(line.startswith(PROMPT) for line in lines)) is None:
+                     lambda lines: any(starts_with_prompt(line) for line in lines)) is None:
         return False
     state.send(qmp, PASTE_KEYS)
     if _window_shows(state, qmp, "the copied text at the second terminal's prompt", rect,
@@ -5466,7 +5474,7 @@ def _note_selftest() -> str | None:
         if word not in lines[line - 1]:
             return f"line {line} of the note has no {word!r}"
     digest = "ab" * 32
-    if _sum_shown(["rzsh> sha256sum x", f"{digest}  x"]) != digest or _sum_shown(["rzsh>"]) is not None:
+    if _sum_shown(["~> sha256sum x", f"{digest}  x"]) != digest or _sum_shown(["/>"]) is not None:
         return "_sum_shown reads the sum's line and no other"
     if type_keys(FKEY_MAP).split()[5:9] != ["spc", "shift-comma", "shift-f", "5"]:
         return f"the mapping's keys: {type_keys(FKEY_MAP)}"
@@ -5688,7 +5696,7 @@ def _printed_rows(lines: list[str]) -> list[str] | None:
     """What a command printed on the screen it cleared: the rows with text
     above the prompt that followed. None before that prompt."""
     rows = [row.strip() for row in lines if row.strip()]
-    if not rows or not rows[-1].startswith("rzsh>") or "clear;" in rows[-1]:
+    if not rows or not starts_with_prompt(rows[-1]) or "clear;" in rows[-1]:
         return None
     return rows[:-1]
 

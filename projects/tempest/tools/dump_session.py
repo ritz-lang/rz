@@ -31,7 +31,7 @@ HARLAND_TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "..", "harland", "tools")
 sys.path.insert(0, os.path.abspath(HARLAND_TOOLS))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
     _listing, _ok,
 )
 
@@ -56,7 +56,7 @@ PAGE_DUMP = (
 def _output(out: bytes) -> str:
     """Everything a command printed, the echoed command line and the prompt
     dropped, blank lines and indentation kept."""
-    text = out[: -len(PROMPT)].decode(errors="replace").replace("\r", "")
+    text = before_prompt(out).decode(errors="replace").replace("\r", "")
     return text.split("\n", 1)[1] if "\n" in text else ""
 
 
@@ -130,7 +130,7 @@ def main(argv: list[str]) -> int:
                 lambda out: _output(out).endswith(want))
 
             def failed(out: bytes, why: str) -> bool:
-                lines = _listing(_lines(out[: -len(PROMPT)]))
+                lines = _listing(_lines(before_prompt(out)))
                 return _has(lines, why) and bool(lines) and lines[-1] == EXIT_FAILED
 
             run(f"tempest-dump {base}/missing",

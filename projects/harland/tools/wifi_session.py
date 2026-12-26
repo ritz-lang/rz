@@ -34,7 +34,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, PROMPT, _in_order, _lines, _listing, _ok,
+    Console, EXIT_MARKERS, PROMPT, before_prompt, _in_order, _lines, _listing, _ok,
 )
 
 # The kernel's line as it takes the NIC. The firmware's IPv6 stack has sent
@@ -95,7 +95,7 @@ class Session:
             print(f"FAIL: `{command}`: no prompt afterwards within {self.timeout:.0f}s")
             self.rc = 1
             return
-        self.check(check(_listing(_lines(out[: -len(PROMPT)]))), what, out)
+        self.check(check(_listing(_lines(before_prompt(out)))), what, out)
 
     def wait_for_log(self, what: str, found) -> bool:
         """Wait until `found` is true of everything the guest has sent."""

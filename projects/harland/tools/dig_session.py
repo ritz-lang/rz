@@ -56,7 +56,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
     _listing, _ok,
 )
 
@@ -148,7 +148,7 @@ def _info(con: Console, timeout: float, command: str, what: str) -> None:
     if out is None:
         print(f"INFO: {what} check got no prompt; not required")
     else:
-        lines = _listing(_lines(out[: -len(PROMPT)]))
+        lines = _listing(_lines(before_prompt(out)))
         print(f"INFO: {what} -> {lines[-6:]!r}")
 
 
@@ -222,7 +222,7 @@ def main(argv: list[str]) -> int:
                     print(f"FAIL: `{command}`: no prompt afterwards within {timeout:.0f}s")
                     rc = 1
                     return
-                lines = _listing(_lines(out[: -len(PROMPT)]))
+                lines = _listing(_lines(before_prompt(out)))
                 rc |= _ok(check(lines), what, out)
 
             if dns_port is None:

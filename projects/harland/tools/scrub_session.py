@@ -46,7 +46,7 @@ import time
 from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines  # noqa: E402
+from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines, is_prompt_line  # noqa: E402
 
 SMALL_FILES = 200
 MANY_FILES = 2000
@@ -80,7 +80,7 @@ def _run(con: Console, cmd: str, timeout: float) -> list[str]:
     if out is None:
         raise Check(f"`{cmd}`: no prompt afterwards within {timeout:.0f}s; got {con.buf[-300:]!r}")
     lines = _listing(_lines(out))
-    return [ln for ln in lines if ln != PROMPT.decode().strip() and not KERNEL_LINE.match(ln)]
+    return [ln for ln in lines if not is_prompt_line(ln) and not KERNEL_LINE.match(ln)]
 
 
 def _want(what: str, ok: bool, got: object) -> None:

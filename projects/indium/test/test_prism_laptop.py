@@ -21,7 +21,9 @@ def test_watch_takes_the_laptop_scenario():
 
 
 def test_the_laptop_echo_is_done_only_once_hi_and_a_prompt_show():
-    typed = ["rzsh> echo hi"]
+    typed = ["~> echo hi"]
     assert not (prism_session.echo_done(typed) and prism_session.lines_end_at_prompt(typed))
-    done = ["rzsh> echo hi", "hi", "rzsh>"]
+    done = ["~> echo hi", "hi", "~>"]
     assert prism_session.echo_done(done) and prism_session.lines_end_at_prompt(done)
+    after_cd = ["~> cd /", "/> echo hi", "hi", "/>"]
+    assert prism_session.echo_done(after_cd) and prism_session.lines_end_at_prompt(after_cd)

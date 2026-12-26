@@ -114,7 +114,7 @@ path = [a for a in args if a.startswith("socket,id=con,")][0].split("path=")[1].
 port = int(re.search(r"hostfwd=udp:127\.0\.0\.1:([0-9]+)-:", " ".join(args)).group(1))
 con = socket.socket(socket.AF_UNIX)
 con.connect(path)
-PROMPT = b"rzsh> "
+PROMPT = b"/> "  # rzsh's prompt in the root directory
 EXIST = "udp-recv: net_bind: Errno.Exist (port in use) (-17)"
 job = None  # the background udp-recv's socket
 rx = [0]    # /sys/net's rx_packets: a ping's reply frames

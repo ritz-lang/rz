@@ -46,7 +46,8 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 
 # A guest on the serial socket: connects to the -chardev socket path, prints
 # $FAKE_BANNER, then answers each typed line from the JSON map $FAKE_REPLIES
-# (missing: no output) followed by $FAKE_PROMPT. `exit` sends $FAKE_EXIT and
+# (missing: no output) followed by its prompt: the working directory `cd`
+# last set, then "> ", as rzsh's, or $FAKE_PROMPT. `exit` sends $FAKE_EXIT and
 # exits with $FAKE_EXIT_RC (0 = a guest power-off); `reboot` sends
 # $FAKE_REBOOT and exits with $FAKE_REBOOT_RC (0 = a reset under
 # -no-reboot). Every argv goes to $STUB_LOG.
@@ -62,13 +63,20 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # dropped, Enter runs the command. $FAKE_WINDOW_KILLS=1 is the bug: that
 # Ctrl-C kills rzsh, and init's shell mode and the kernel shut down.
 QEMU_STUB = r"""#!/usr/bin/env python3
-import json, os, socket, sys, time
+import json, os, posixpath, socket, sys, time
 open(os.environ["STUB_LOG"], "a").write(" ".join(sys.argv[1:]) + "\n")
 args = sys.argv[1:]
 path = [a for a in args if a.startswith("socket,id=con,")][0].split("path=")[1].split(",")[0]
 s = socket.socket(socket.AF_UNIX)
 s.connect(path)
-prompt = os.environ.get("FAKE_PROMPT", "rzsh> ").encode()
+cwd = "/"
+
+
+def prompt():
+    # rzsh's: the working directory, then "> "; $FAKE_PROMPT replaces it.
+    return os.environ.get("FAKE_PROMPT", cwd + "> ").encode()
+
+
 replies = json.loads(os.environ.get("FAKE_REPLIES", "{}"))
 rubout = os.environ.get("FAKE_NO_RUBOUT") != "1"
 deaf = os.environ.get("FAKE_NO_INTR")
@@ -88,7 +96,7 @@ s.sendall(os.environ.get("FAKE_BANNER", "").encode())
 if os.environ.get("FAKE_NO_PROMPT") == "1":
     time.sleep(30)
     sys.exit(1)
-s.sendall(prompt)
+s.sendall(prompt())
 line = b""
 fg = None  # the running program that has not prompted: "cat" or "spin",
           # or ("window", cmd): rzsh held before spawning cmd
@@ -107,7 +115,7 @@ while True:
             sys.exit(0)
         continue
     if b == b"\x03" and (fg is None or fg != deaf):
-        s.sendall(b"^C\r\n" + prompt)
+        s.sendall(b"^C\r\n" + prompt())
         line, fg = b"", None
         continue
     if b == b"\x7f" and rubout:
@@ -121,7 +129,7 @@ while True:
         continue
     cmd, line = line.decode(), b""
     if isinstance(fg, tuple):  # the window's read ends; rzsh spawns
-        s.sendall(b"\r\n" + reply(fg[1]) + prompt)
+        s.sendall(b"\r\n" + reply(fg[1]) + prompt())
         fg = None
         continue
     if fg == "cat":  # cooked mode echoes CR as CR LF; cat writes the line
@@ -138,12 +146,12 @@ while True:
         s.sendall(os.environ.get("FAKE_REBOOT", "").encode())
         s.close()
         sys.exit(int(os.environ.get("FAKE_REBOOT_RC", "0")))
-    if cmd == "cat":
+    if cmd in ("cat", "cat 2> /tmp/ctrlc-err", "cat | cat"):  # each blocked in a read
         fg = "cat"
         continue
     if cmd in ("RZSH_DEBUG_TTY_WINDOW=1", "unset RZSH_DEBUG_TTY_WINDOW"):
         window = not cmd.startswith("unset")
-        s.sendall(prompt)
+        s.sendall(prompt())
         continue
     if window and cmd == "cat /etc/motd":
         fg = ("window", cmd)
@@ -174,9 +182,11 @@ while True:
         s.settimeout(None)
         kept = got[:16384]
         s.sendall(b"paste_check: %d bytes sum %d overrun %d\r\n"
-                  % (len(kept), sum(kept), len(got) - len(kept)) + prompt)
+                  % (len(kept), sum(kept), len(got) - len(kept)) + prompt())
         continue
-    s.sendall(reply(cmd) + prompt)
+    if cmd.startswith("cd "):
+        cwd = posixpath.normpath(posixpath.join(cwd, cmd[3:]))
+    s.sendall(reply(cmd) + prompt())
 """
 QEMU_IMG_STUB = """#!/usr/bin/env bash
 for a in "$@"; do last="$a"; done
@@ -476,7 +486,7 @@ def _run(tree, *, replies=None, tty_replies=None, qemu=True,
     # the paste steps landed, so it went red or green by
     # noise. 180 s holds every step timing out, with room for load.
     return subprocess.run(["/bin/bash", str(tree["script"])], env=env,
-                          capture_output=True, text=True, timeout=180)
+                          capture_output=True, text=True, timeout=180, errors="backslashreplace")
 
 
 @pytest.mark.integration
@@ -755,7 +765,7 @@ COMPLAINTS = REPO / "projects/harland/tools/kernel_complaints.sh"
 
 # (log text or None for no log, exit status, lines the scanner must print).
 COMPLAINT_SCANS = (
-    ("[init] Starting rzsh...\r\nrzsh> [syscall] known\r\n", 0, ()),
+    ("[init] Starting rzsh...\r\n/> [syscall] known\r\n", 0, ()),
     (None, 0, ()),
     ("[syscall] unknown: 2817\r\n" * 3 + "[spawn_args] No child process slot\r\n", 1,
      ("3 [syscall] unknown: 2817", "1 No child process slot")),

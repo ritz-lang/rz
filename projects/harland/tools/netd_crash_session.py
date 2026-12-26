@@ -299,7 +299,7 @@ def main(argv: list[str]) -> int:
                 return 1
             with open(log_path, "wb") as log:
                 guest = Guest(Console(conn, log))
-                up = guest.wait(re.compile(re.escape(PROMPT)), 0, timeout)
+                up = guest.wait(PROMPT, 0, timeout)
                 svcds = guest.wait(STARTED, 0, timeout) if up else None
                 if svcds is None or guest.wait(LEASE, svcds.end(), timeout) is None:
                     print(f"FAIL: no prompt and lease from svcd's netd within {timeout:.0f}s")

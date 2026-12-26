@@ -206,7 +206,7 @@ def test_dry_run_steps_in_order_and_log_saved(env):
     assert len(logs) == 1
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}\.txt", logs[0].name), logs[0].name
     text = logs[0].read_text()
-    assert "rzsh> " in text
+    assert re.search(r"(?m)^/> ", text), "the log ends at rzsh's prompt"
     assert "t3.micro" in text and "us-west-2" in text, "log header names the instance"
     assert "reached rzsh" in p.stdout
 

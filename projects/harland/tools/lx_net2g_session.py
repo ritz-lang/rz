@@ -45,7 +45,7 @@ import time
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 from shell_session import (  # noqa: E402
-    Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok,
+    Console, NETD_CONFIGURED, PROMPT, before_prompt, _lines, _listing, _ok,
 )
 
 SUMMARY = re.compile(r"rperf: (\d+) bytes (\d+\.\d{3}) s (\d+) bits/sec")
@@ -120,7 +120,7 @@ def one_tier(con: Console, tier: str, host_rperf: str, guest_rperf: str,
     except subprocess.TimeoutExpired:
         server.kill()
         host_out, _ = server.communicate()
-    clean = OSC.sub("", out[: -len(PROMPT)].decode(errors="replace")) if out is not None else ""
+    clean = OSC.sub("", before_prompt(out).decode(errors="replace")) if out is not None else ""
     ls = _listing(_lines(clean.encode()))
     text = "\n".join(ls)
     sent = summary(text)

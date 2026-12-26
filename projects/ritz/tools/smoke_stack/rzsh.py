@@ -19,7 +19,7 @@ def session(work: Path, script: str) -> tuple[subprocess.CompletedProcess, list[
 def expect_line(work: Path, script: str, want: str) -> None:
     res, lines = session(work, script)
     # Exact lines only: rzsh echoes each input after its prompt
-    # ("rzsh> echo X=$X"), so a suffix match would pass on the echo.
+    # ("/tmp/rzsh> echo X=$X"), so a suffix match would pass on the echo.
     if want not in lines:
         raise CheckFailed(f"{script!r} -> {short(res.stdout, 120)}")
 

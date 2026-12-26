@@ -33,7 +33,7 @@ HARLAND_TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "..", "harland", "tools")
 sys.path.insert(0, os.path.abspath(HARLAND_TOOLS))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
     _listing, _ok,
 )
 
@@ -102,7 +102,7 @@ def session(con: Console, mon: Monitor, rperf: str, timeout: float) -> int:
         out = con.expect(PROMPT, timeout)
         if out is None:
             return None
-        return _listing(_lines(out[: -len(PROMPT)]))
+        return _listing(_lines(before_prompt(out)))
 
     ls = run("rperf --help ; echo $?")
     rc |= _ok(ls is not None and any("rperf -s [-p PORT]" in x for x in ls)

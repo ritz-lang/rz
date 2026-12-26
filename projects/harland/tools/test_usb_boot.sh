@@ -126,6 +126,7 @@ done
 qemu-system-x86_64 -device help 2>/dev/null | grep -q '"qemu-xhci"' || setup_error "this QEMU has no qemu-xhci device"
 
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/rzsh_prompt.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
@@ -188,16 +189,16 @@ if [ "$KBD" = 1 ]; then
     # it is ready, Enter gives a prompt on a line of its own.
     common=(
         --send "\\[usb\\] hc1 slot 1: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)" 'ret'
-        --send '(?m)^rzsh>$' 'e c h o spc h i ret'
-        --expect '(?m)^rzsh> echo hi\nhi$'
-        --send '(?m)^hi\nrzsh>$' 'slash t e s t slash s p i n ret'
+        --send '(?m)^'"$RZSH_PROMPT"'$' 'e c h o spc h i ret'
+        --expect '(?m)^'"$RZSH_PROMPT"' echo hi\nhi$'
+        --send '(?m)^hi\n'"$RZSH_PROMPT"'$' 'slash t e s t slash s p i n ret'
         --send '(?m)^spin: running, Ctrl-C stops me$' 'ctrl-c'
-        --send '(?m)^\^C\nrzsh>$' 'e c h o spc shift-4 shift-slash ret'
-        --expect '(?m)^rzsh> echo \$\?\n130$'
+        --send '(?m)^\^C\n'"$RZSH_PROMPT"'$' 'e c h o spc shift-4 shift-slash ret'
+        --expect '(?m)^'"$RZSH_PROMPT"' echo \$\?\n130$'
     )
     # The USB log's lines for a hub on hc1's root port and the keyboard on
     # the hub's port 1, addressed by route string.
-    CLEARED='(?s)\Arzsh>\s*\Z'
+    CLEARED='(?s)\A'"$RZSH_PROMPT"'\s*\Z'
     KBD_GONE='(?s:.*)\[usb\] hc1 slot [0-9]+: keyboard gone, keys released(?s:.*)'
     GONE="$KBD_GONE"'\[usb\] hc1 port [0-9]+: detached \(slot [0-9]+ disabled\)'
     HUB_UP='\[usb\] hc1 slot [0-9]+: hub ready \(8 ports, endpoint 0x81, interval [0-9]+\)(?s:.*)'
@@ -208,11 +209,11 @@ if [ "$KBD" = 1 ]; then
     keyboard)
         steps=(
             "${common[@]}"
-            --send '(?m)^130\nrzsh>$' 'e c h o spc caps_lock a b caps_lock c ret'
-            --expect '(?m)^rzsh> echo ABc\nABc$'
-            --send '(?m)^ABc\nrzsh>$' 'e c h o spc x@1200 ret'
-            --expect '(?m)^rzsh> echo xxxx+\nxxxx+$'
-            --qmp-do '(?m)^xxxx+\nrzsh>$' 'device_del id=kbd'
+            --send '(?m)^130\n'"$RZSH_PROMPT"'$' 'e c h o spc caps_lock a b caps_lock c ret'
+            --expect '(?m)^'"$RZSH_PROMPT"' echo ABc\nABc$'
+            --send '(?m)^ABc\n'"$RZSH_PROMPT"'$' 'e c h o spc x@1200 ret'
+            --expect '(?m)^'"$RZSH_PROMPT"' echo xxxx+\nxxxx+$'
+            --qmp-do '(?m)^xxxx+\n'"$RZSH_PROMPT"'$' 'device_del id=kbd'
             --expect '\[usb\] hc1 slot [0-9]+: keyboard gone, keys released'
             --qmp-do '\[usb\] hc1 port [0-9]+: detached \(slot [0-9]+ disabled\)' 'device_add driver=usb-kbd id=kbd bus=xhci1.0'
             --send '(?s)hc1 port [0-9]+: detached \(slot [0-9]+ disabled\).*\[usb\] hc1 slot [0-9]+: keyboard ready[^\n]*\n' 'e c h o spc b a c k ret'
@@ -220,15 +221,15 @@ if [ "$KBD" = 1 ]; then
             # Unplugged once more, and back behind a hub: the hub on bus
             # port 1, the keyboard on the hub's port 1. Each round starts on
             # a cleared screen, so its patterns see only its own lines.
-            --send '(?m)^back\nrzsh>$' 'c l e a r ret'
+            --send '(?m)^back\n'"$RZSH_PROMPT"'$' 'c l e a r ret'
             --qmp-do "$CLEARED" 'device_del id=kbd'
             --qmp-do "$GONE" 'device_add driver=usb-hub id=hub bus=xhci1.0 port=1'
             --qmp-do "$HUB_UP" 'device_add driver=usb-kbd id=kbd bus=xhci1.0 port=1.1'
             --send "$HUB_UP$BEHIND_HUB$READY" 'e c h o spc h u b ret'
-            --send '(?m)^echo hub\nhub\nrzsh>$' 'slash t e s t slash s p i n ret'
-            --send '(?m)^hub\nrzsh> /test/spin\nspin: running, Ctrl-C stops me$' 'ctrl-c'
-            --send '(?m)^\^C\nrzsh>$' 'e c h o spc shift-4 shift-slash ret'
-            --send '(?m)^rzsh> echo \$\?\n130\nrzsh>$' 'c l e a r ret'
+            --send '(?m)^echo hub\nhub\n'"$RZSH_PROMPT"'$' 'slash t e s t slash s p i n ret'
+            --send '(?m)^hub\n'"$RZSH_PROMPT"' /test/spin\nspin: running, Ctrl-C stops me$' 'ctrl-c'
+            --send '(?m)^\^C\n'"$RZSH_PROMPT"'$' 'e c h o spc shift-4 shift-slash ret'
+            --send '(?m)^'"$RZSH_PROMPT"' echo \$\?\n130\n'"$RZSH_PROMPT"'$' 'c l e a r ret'
             # The hub goes with the keyboard on it, then both come back.
             --qmp-do "$CLEARED" 'device_del id=hub'
             --expect '\[usb\] hc1 slot [0-9]+: hub gone'

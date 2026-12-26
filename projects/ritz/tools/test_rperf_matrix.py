@@ -39,6 +39,8 @@ def _load():
 
 
 mx = _load()
+sys.path.insert(0, str(ROOT / "projects" / "harland" / "tools"))
+from shell_session import PROMPT  # noqa: E402
 
 RR_LINE = ("rperf: rr tcp size 64 count 6358 elapsed_ns 3000064998 p50_ns 283447 "
            "p99_ns 3373227 p99_9_ns 6075809 packets_per_sec 2119 packets_per_sec_64 2119")
@@ -124,22 +126,29 @@ class _Console:
         pass
 
     def expect(self, what, timeout):
-        head, found, tail = self.left.partition(what)
-        if not found:
+        """`what` is bytes or a pattern such as PROMPT; the output starts a line."""
+        if isinstance(what, bytes):
+            head, found, tail = self.left.partition(what)
+            if not found:
+                return None
+            self.left = tail
+            return head + found
+        found = what.search(b"\n" + self.left)
+        if found is None:
             return None
-        self.left = tail
-        return head + found
+        out, self.left = self.left[: found.end() - 1], self.left[found.end() - 1:]
+        return out
 
 
 def _background_server():
     def starts(output):
         shell = object.__new__(mx.ShellGuest)
-        shell.con, shell.prompt = _Console(output), b"rzsh> "
+        shell.con, shell.prompt = _Console(output), PROMPT
         return shell.start("rperf -s &", b"rperf: listening", 5)
 
-    assert starts(b"[1] 16\r\nrzsh> rperf: listening 5201\r\n"), "after the prompt"
-    assert starts(b"[1] 16\r\nrperf: listening 5201\r\nrzsh> "), "before the prompt"
-    assert not starts(b"[1] 16\r\nrzsh> rperf: Address in use\r\n"), "never"
+    assert starts(b"[1] 16\r\n/> rperf: listening 5201\r\n"), "after the prompt"
+    assert starts(b"[1] 16\r\nrperf: listening 5201\r\n/> "), "before the prompt"
+    assert not starts(b"[1] 16\r\n/> rperf: Address in use\r\n"), "never"
 
 
 def _lx_accelerator():
