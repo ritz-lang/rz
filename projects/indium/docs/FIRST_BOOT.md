@@ -120,6 +120,10 @@ again.
 The data volume is not encrypted by us: there is nobody to type a passphrase.
 Turn EBS encryption on in the AMI's block device mapping.
 
+Reaching an instance through AWS Session Manager, with no inbound port, is
+designed but not built: [SESSION_MANAGER.md](SESSION_MANAGER.md). Its section
+2 has a route that needs no code of ours.
+
 ## Secrets
 
 Passwords and passphrases live in buffers zeroed on drop. They are in no
