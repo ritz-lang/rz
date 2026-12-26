@@ -395,6 +395,23 @@ Not done, and refused or left out rather than half done:
 | hooks | `post-checkout` is not run after `worktree add` |
 | dates | the whole of git's date grammar for `--expire` (`lib/expiry.ritz` takes `now`, `never`, epoch seconds of nine digits or more, RFC 3339 and `<n>.<unit>.ago` up to weeks) |
 
+Where Deckard follows git 2.56 rather than the 2.53.0 oracle. CI's test
+job runs git 2.56.1, the builder and the train gate 2.53.0, and the two
+answer these cases differently; deckard gives 2.56's answer,
+the newer behaviour users get, so the same tests hold on every host. Each
+test states 2.56's text (`test/support/git_2_56.ritz`) and compares with
+the live git only where it is 2.56 or later (`test/support/git_version.ritz`).
+Everywhere else the oracle stays 2.53.0.
+
+| Case | git 2.53 | git 2.56, and Deckard |
+|---|---|---|
+| HEAD names a branch with no commit while other branches exist | warns, then names the HEAD file and what it holds | warns, then prints an empty line |
+| a new branch named for a branch several remotes have, none of them `checkout.defaultRemote` (`add <path> <name>`, or a path's name with `--guess-remote`) | `fatal: invalid reference: <name>` | a hint at `-b <name> <path> <remote>/<name>` (unless quiet or `advice.checkoutAmbiguousRemoteBranchName` is false), then `fatal: '<name>' matched multiple (<n>) remote tracking branches` |
+| `add -b <new> <path> <name>` where only a remote has `<name>` | makes the branch `<name>` from the remote's, ignoring `-b` | guesses no remote with a branch option: `fatal: invalid reference: <name>`, and nothing is made |
+| a `.git` file naming no git directory, in any command | `not a git repository: <the path it names>` | `gitfile does not point to a valid repository: <the .git file>` |
+| `branch -d`/`-D` of a branch a bisect in another worktree started from | `cannot delete branch '<b>' used by worktree at '<path>'` | the same, then ` for bisect`; a bisect is looked for before a checkout |
+| `worktree repair` and a `.git` file in the other style | reads the file as a real path, so every file looks absolute: `--relative-paths` relinks even relative ones, and a repair to absolute relinks none | compares the file's own text with the style asked for, both ways: only a file in the other style is relinked, and a plain `repair` makes a relative link absolute |
+
 Where Deckard knowingly differs from git 2.53:
 
 | Case | git | Deckard |
@@ -695,7 +712,8 @@ Real git is the oracle. The differential harness lives in
 binary and Deckard on the same inputs.
 
 - **Version.** The oracle is git **2.53.0**, the version on the developer hosts
-  and the builder at the time of writing. The harness records `git --version`
+  and the builder at the time of writing; six cases follow 2.56, which CI
+  runs ("Linked worktrees"). The harness records `git --version`
   and fails on drift until the corpus and the pin move together. Deckard reads
   and writes repositories and speaks a wire that git **2.34 and later**
   produces (protocol v2 on by default, SHA-256 interoperable); a repository we

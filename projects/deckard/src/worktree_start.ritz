@@ -5,13 +5,14 @@
 # from), on a new branch (`-b`, `-B`, one named for the path, or one named
 # for the only remote branch the commit-ish matches), or on what the
 # commit-ish names as it stands. This module chooses, by what
-# src/start_options.ritz says was asked; the branch itself is made by
-# src/branch_create.ritz, as `git branch` makes it.
+# src/start_options.ritz says was asked, as git 2.56 chooses: a branch
+# option takes the commit-ish as it stands, and a name several remotes have
+# is refused. The branch itself is made by src/branch_create.ritz, as `git
+# branch` makes it.
 #
 # What it refuses, and how git words each refusal, is src/start_error.ritz.
 
-import ritzlib.fs { path_join, real_path }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
@@ -41,7 +42,8 @@ import src.setting { Advice, advice, bool_setting }
 import src.start_options { StartOptions }
 import src.start_error {
     ADVICE_ADD_ORPHAN,
-    HeadFile,
+    ADVICE_AMBIGUOUS_REMOTE,
+    AmbiguousRemote,
     ORPHAN_BARE,
     ORPHAN_TRACK,
     StartError,
@@ -94,7 +96,7 @@ pub fn choose_start(
     if options.orphan
         return Ok(Start.Orphan(string_from(options.named().unwrap_or(site.name))))
     let start: Start = match options.commitish
-        Some(asked) => typed_start(options, repo, config, asked)?
+        Some(asked) => typed_start(options, repo, config, site, asked)?
         None => untyped_start(options, repo, config, site)?
     refuse_what_names_no_commit(options, repo, config, site, @start)?
     Ok(start)
@@ -126,23 +128,27 @@ fn refuse_in_use(entries: @Vec<WorktreeEntry>, full: StrView) -> Result<(), Star
             Err(StartError.InUse(holder))
         None => Ok(())
 
-# The start a typed commit-ish asks for.
+# The start a typed commit-ish asks for. With a branch option the
+# commit-ish is taken as it stands: git 2.56 guesses no remote branch for it
+# (2.53 made the remote's, whatever branch option was given).
 fn typed_start(
     options: @StartOptions,
     repo: @&Repo,
     config: @ConfigSet,
+    site: @Site,
     asked: StrView
 ) -> Result<Start, StartError>
     let from: StrView = dash_as_previous(asked)
-    # A name only one remote has means a new branch of that name there,
-    # whatever branch option was given with it.
-    if not options.detaches() and repo.resolve_rev(from).is_err()
-        match only_remote_branch(repo, config, from)?
-            Some(tracking) => return Ok(Start.NewBranch(string_from(from), tracking))
-            None => pass
     match options.named()
-        Some(name) => Ok(Start.NewBranch(string_from(name), string_from(from)))
-        None => Ok(Start.Commitish(string_from(from)))
+        Some(name) => return Ok(Start.NewBranch(string_from(name), string_from(from)))
+        None => pass
+    # A name only one remote has means a new branch of that name there.
+    if not options.detaches() and repo.resolve_rev(from).is_err()
+        match remote_branch(repo, config, from)?
+            One(tracking) => return Ok(Start.NewBranch(string_from(from), tracking))
+            Several(remotes) => return Err(ambiguous(options, config, site, from, remotes))
+            NoRemote => pass
+    Ok(Start.Commitish(string_from(from)))
 
 # The start when no commit-ish was typed.
 fn untyped_start(
@@ -162,9 +168,10 @@ fn untyped_start(
     if existing_branch(repo, site.name)?.is_some()
         return Ok(Start.Commitish(string_from(site.name)))
     if guesses_remote(options, config)?
-        match only_remote_branch(repo, config, site.name)?
-            Some(tracking) => return Ok(Start.NewBranch(string_from(site.name), tracking))
-            None => pass
+        match remote_branch(repo, config, site.name)?
+            One(tracking) => return Ok(Start.NewBranch(string_from(site.name), tracking))
+            Several(remotes) => return Err(ambiguous(options, config, site, site.name, remotes))
+            NoRemote => pass
     if infers_orphan(options, repo, config, Sources.LocalAndRemote)?
         return Ok(Start.Orphan(string_from(site.name)))
     Ok(Start.NewBranch(string_from(site.name), string_from(HEAD_NAME)))
@@ -273,10 +280,8 @@ fn unborn_head(
 ) -> Result<UnbornHead, StartError>
     let advised: Advice = advice(config, ADVICE_ADD_ORPHAN)
     if options.quiet
-        return Ok(UnbornHead { dangling: None, suggest: None, advised: advised })
-    var dangling: Option<HeadFile> = None
-    if has_ref_under(repo, HEADS_PREFIX)?
-        dangling = Some(head_file(repo)?)
+        return Ok(UnbornHead { dangling: false, suggest: None, advised: advised })
+    let dangling: bool = has_ref_under(repo, HEADS_PREFIX)?
     var suggest: Option<String> = None
     if options.commitish.is_none()
         var arguments: String = string_new()
@@ -287,36 +292,26 @@ fn unborn_head(
         suggest = Some(arguments)
     Ok(UnbornHead { dangling: dangling, suggest: suggest, advised: advised })
 
-# The HEAD file of the worktree the command runs in.
-fn head_file(repo: @&Repo) -> Result<HeadFile, StartError>
-    let git_dir: StrView = repo.layout().git_dir()
-    let real: String = match real_path(git_dir)
-        Ok(value) => value
-        Err(_) => string_from(git_dir)
-    var text: String = string_new()
-    match repo.refs().read_head()
-        Ok(head) =>
-            match head
-                Symbolic(name) => format_into(@&text, "ref: {name.as_view()}")
-                Detached(id) => text = id.to_hex()
-        Err(e) => return Err(StartError.Ref(e))
-    Ok(HeadFile { path: path_join(real.as_view(), HEAD_NAME), text: text })
+# What the remote-tracking branches say a branch `name` that does not exist
+# here would start from.
+enum RemoteBranch
+    NoRemote                    # no remote has the branch
+    One(String)                 # the tracking ref of the one remote, or of checkout.defaultRemote
+    Several(Vec<String>)        # the remotes that have it, none of them the default
 
-# The remote-tracking branch that follows a branch called `name`, as a full
-# ref: the only one there is, else the one of `checkout.defaultRemote`.
-# None when no remote has such a branch, or several do and none of them is
-# the default.
-fn only_remote_branch(
+# The remote-tracking branch a new branch `name` would start from, as git's
+# `unique_tracking_name` finds it: the one remote that has `name`, or of
+# several, the one `checkout.defaultRemote` names.
+fn remote_branch(
     repo: @&Repo,
     config: @ConfigSet,
     name: StrView
-) -> Result<Option<String>, StartError>
+) -> Result<RemoteBranch, StartError>
     var theirs: String = string_from(HEADS_PREFIX)
     theirs.push_str(name)
     let preferred: StrView = config.get_string("checkout.defaultRemote").unwrap_or("")
     var first: Option<String> = None
-    var of_preferred: Option<String> = None
-    var matches: i64 = 0
+    var having: Vec<String> = vec_new<String>()
     let remotes: Vec<String> = remote_names(config)
     for i in 0..remotes.len()
         let remote: Remote = match configured_remote(config, remotes[i].as_view())
@@ -327,12 +322,35 @@ fn only_remote_branch(
             None => continue
         if not has_ref(repo, tracking.as_view())?
             continue
-        matches += 1
         if remotes[i].as_view().eq(preferred)
-            of_preferred = Some(tracking.clone())
+            return Ok(RemoteBranch.One(tracking))
+        having.push(remotes[i].clone())
         if first.is_none()
             first = Some(tracking)
-    if matches == 1 then Ok(first) else Ok(of_preferred)
+    if having.len() > 1
+        return Ok(RemoteBranch.Several(having))
+    match first
+        Some(tracking) => Ok(RemoteBranch.One(tracking))
+        None => Ok(RemoteBranch.NoRemote)
+
+# git 2.56's refusal of a new branch `name` that the `remotes` all have,
+# with its hint at `-b` unless quiet or
+# `advice.checkoutAmbiguousRemoteBranchName` is off.
+fn ambiguous(
+    options: @StartOptions,
+    config: @ConfigSet,
+    site: @Site,
+    name: StrView,
+    remotes: Vec<String>
+) -> StartError
+    let advised: Advice = advice(config, ADVICE_AMBIGUOUS_REMOTE)
+    let ambiguity: AmbiguousRemote = AmbiguousRemote {
+        branch: string_from(name),
+        path: string_from(site.shown),
+        remotes: remotes,
+        hinted: not options.quiet and advised.gives_hint(),
+    }
+    StartError.Ambiguous(ambiguity)
 
 # True when the ref `full` exists. Err(Ref) when the refs cannot be read.
 fn has_ref(repo: @&Repo, full: StrView) -> Result<bool, StartError>
