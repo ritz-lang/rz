@@ -55,12 +55,13 @@ def absent(log: Sequence[str], words: Sequence[str]) -> list[str]:
 
 
 # What no lx test may print: each backend's report of a VM it ended (svm's
-# end_vm, vmx's vmx_end), and lx's of a guest that halted for good: the
-# cause lxk left (libvm error.ritz describe_stop) and libvm's own halt
-# paths (guest.ritz SPUN, NO_RESUME, NO_SUCH_VCPU).
+# end_vm; vmx's vmx_end and program_vcpu), and lx's of a guest that halted
+# for good: the cause lxk left (libvm error.ritz describe_stop) and libvm's
+# own halt paths (guest.ritz SPUN, NO_RESUME, NO_SUCH_VCPU).
 _LX_BAD = (
     "[vm] exit",
     "[vm] vmx exit ",
+    "[vm] vmx program failed: ",
     "lx: the guest kernel stopped: ",
     "lx: the guest kept parking with nothing to serve",
     "lx: the guest parked without a resume address",
