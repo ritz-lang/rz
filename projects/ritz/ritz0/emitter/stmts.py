@@ -139,8 +139,7 @@ class StmtEmitter:
             self._reject_pointer_into_float(val, ret_type, stmt.value)  #
             val = self._convert_type(val, ret_type, stmt.value)
             # Emit drops for all scopes before return (excluding moved variable)
-            self._emit_drop_for_all_scopes(exclude_var)
-            self.builder.ret(val)
+            self._drop_scopes_and_ret(val, exclude_var)
         else:
             # Emit drops for all scopes before return
             self._emit_drop_for_all_scopes()
@@ -176,8 +175,7 @@ class StmtEmitter:
             # Always allocate in entry block to prevent stack leaks in loops
             alloca = self._alloca_in_entry_block(ty, f"{stmt.name}.addr")
             # an sret call writes the new var in place.
-            if not self._retarget_sret_result(val, alloca):
-                self.builder.store(val, alloca)
+            self.builder.store_fresh(val, alloca)
             self._bind_var(stmt.name, alloca, ty)
             # Register for Drop if type was inferred and implements Drop
             if ritz_type:
@@ -221,7 +219,7 @@ class StmtEmitter:
                     target_enum = stmt.type.name
                 val = self._emit_enum_variant_with_type(stmt.value, target_enum)
                 val = self._convert_type(val, ty)
-                self.builder.store(val, alloca)
+                self.builder.store_fresh(val, alloca)
             else:
                 # Set SIMD expected type context for var statements too
                 if stmt.type and isinstance(stmt.type, rast.NamedType):
@@ -261,7 +259,7 @@ class StmtEmitter:
                     self._check_implicit_narrowing(stmt, val.type, ty, val)
                 # an sret call writes the new var in place
                 # (no first-class %T, which clang -O2 lowers per byte).
-                if not self._retarget_sret_result(val, alloca):
+                if not self._retarget_slot(val, alloca):
                     val = self._convert_type(val, ty, stmt.value)
                     self.builder.store(val, alloca)
         self._bind_var(stmt.name, alloca, ty)

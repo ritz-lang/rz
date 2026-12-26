@@ -196,9 +196,10 @@ def span_empty_needs_slot(method: str) -> str:
 #     `store v, ret.sret; ret void`.
 #
 # Neither of those removes a first-class %T on its own. What does is
-# LLVMEmitter._retarget_sret_result: when the %T goes straight into memory (a
-# `var` initialiser, or `return f()`), the call's slot is replaced by the
-# destination and the load is deleted. That is what tome_cli needed:
+# LLVMEmitter._retarget_slot: when the %T goes straight into memory (a `var`
+# initialiser, or `return f()`), the call's slot is replaced by the
+# destination and the load is deleted. So are the slots a constructor, a
+# struct literal and an if/match merge build in. That is what tome_cli needed:
 # `var client: TomeClient = client_new()` stored an 8 KB first-class value
 # into a debug-declared alloca, and clang -O2 took 6.5 GB to lower it.
 # What a StrView or String landing in a `*u8` slot says (LARB R3).
@@ -469,12 +470,60 @@ class _VolatileStore(ir.StoreInstr):
 
 # name -> (argument count, atomicrmw op or None). Every one takes a pointer
 # to an integer type first; all atomics are sequentially consistent.
+class _BuiltSlot:
+    """A private entry slot a large value is built in, until its consumer
+    takes the value over (_retarget_slot).
+
+    Nothing but the emitted code can name `slot`, and `users` is every
+    instruction that does, so moving the value elsewhere is rewriting them."""
+    __slots__ = ("slot", "users")
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.users = []
+
+
 class _SretAwareBuilder(ir.IRBuilder):
     """IRBuilder that lowers calls to and returns from sret functions."""
 
     def __init__(self, block, emitter: 'LLVMEmitter'):
         super().__init__(block)
         self._emitter = emitter
+
+    def _insert(self, instr):
+        super()._insert(instr)
+        em = self._emitter
+        if em._built_slots or em._built_values:
+            for op in instr.operands:
+                built = em._built_slots.get(id(op))
+                if built is not None:
+                    built.users.append(instr)
+                # Read as a first-class value: its load has to stay.
+                em._built_values.pop(id(op), None)
+
+    def built_slot(self, ty, name):
+        """An entry slot to build a %T in, which `built_value` reads."""
+        slot = self._entry_alloca(ty, name)
+        em = self._emitter
+        if em._sret_struct_type(ty) is not None:
+            em._built_slots[id(slot)] = _BuiltSlot(slot)
+        return slot
+
+    def built_value(self, slot, name=''):
+        """The value built in `slot`: a load, which _retarget_slot can take
+        away again while nothing has read it."""
+        load = self.load(slot, name=name)
+        em = self._emitter
+        built = em._built_slots.get(id(slot))
+        if built is not None:
+            em._built_values[id(load)] = built
+        return load
+
+    def store_fresh(self, value, dest):
+        """Put `value` in `dest`, building it there when it can be: `dest` is
+        storage as _retarget_slot wants it."""
+        if not self._emitter._retarget_slot(value, dest):
+            self.store(value, dest)
 
     def call(self, fn, args, name='', cconv=None, tail=False, fastmath=(),
              attrs=(), arg_attrs=None, byval=None, sret=None):
@@ -498,15 +547,13 @@ class _SretAwareBuilder(ir.IRBuilder):
                                 arg_attrs=arg_attrs)
             self._set_byval_align(call, byval, 1 if sret_ty is not None else 0)
             return call
-        slot = self._entry_alloca(sret_ty, "sret.slot")
+        slot = self.built_slot(sret_ty, "sret.slot")
         shifted = {k + 1: v for k, v in (arg_attrs or {}).items()}
         shifted[0] = ('sret',)
         call = super().call(fn, [slot, *args], cconv=cconv, fastmath=fastmath,
                             attrs=attrs, arg_attrs=shifted)
         self._set_byval_align(call, byval, 1)
-        result = self.load(slot, name=name)
-        em._sret_results[id(result)] = (result, call, slot)
-        return result
+        return self.built_value(slot, name=name)
 
     def _byval_args(self, byval, args, arg_attrs, lead):
         """AGAST #1739: pass each large by-value %T arg as a pointer.
@@ -541,8 +588,7 @@ class _SretAwareBuilder(ir.IRBuilder):
                 spills.append((j, v, ty))
         for j, v, ty in spills:
             tmp = self._entry_alloca(ty, "byval.tmp")
-            if not em._retarget_sret_result(v, tmp):
-                self.store(v, tmp)
+            self.store_fresh(v, tmp)
             args[j] = tmp
         return args, arg_attrs
 
@@ -622,22 +668,8 @@ class _SretAwareBuilder(ir.IRBuilder):
         sret_ty = self._emitter._sret_type_of(fn)
         if sret_ty is None:
             return super().ret(value)
-        dest = fn.args[0]
-        em = self._emitter
         # `return f()`: let f write the caller's sret slot directly.
-        if em._retarget_sret_result(value, dest):
-            return self.ret_void()
-        if self._is_large_load(value) and em._large_copy_source(value, dest, self.block) is None:
-            # Something that may write memory runs between the load and the
-            # `ret`: a moved parameter's drop-flag check and its drop sit
-            # between a returned literal's load and here, in other blocks.
-            # A first-class `store %T` of the load would send clang -O2's
-            # SROA/InstCombine superlinear, so copy the value as it was AT
-            # the load (a snapshot) into the sret slot instead.
-            snapshot = self._snapshot_large_load(value, "ret.tmp")
-            em._emit_large_copy(self, dest, snapshot, value.type)
-        else:
-            self.store(value, dest)
+        self.store_fresh(value, fn.args[0])
         return self.ret_void()
 
 
@@ -842,16 +874,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._const_eval: Optional[ConstEvaluator] = None
         self.globals: Dict[str, Tuple[ir.GlobalVariable, ir.Type]] = {}  # name -> (gvar, type)
         self.extern_fns: Dict[str, ir.Function] = {}
-        # IR function -> struct type it returns via sret, and
-        # live `load %T, slot` results of sret calls (keyed by id()) that may
-        # still be retargeted at their destination.  Keyed by the function
+        # IR function -> struct type it returns via sret. Keyed by the function
         # object, not its name: a private fn's symbol carries its file,
         # while `fn.name` here was the logical name.
         self._sret_fns: Dict[ir.Function, ir.Type] = {}
         # IR function -> {logical param index: %T} of its large
         # by-value struct params, passed `%T* byval(%T) align 8`.
         self._byval_fns: Dict[ir.Function, Dict[int, ir.Type]] = {}
-        self._sret_results: Dict[int, tuple] = {}
+        # The large values of this function still to be taken over by their
+        # consumers: by id() of the slot, and of the load once it is built.
+        self._built_slots: Dict[int, _BuiltSlot] = {}
+        self._built_values: Dict[int, _BuiltSlot] = {}
         self.struct_types: Dict[str, ir.BaseStructType] = {}  # name -> LLVM struct type
         self.struct_fields: Dict[str, List[Tuple[str, rast.Type]]] = {}  # name -> [(field_name, type)]
         # name -> defining file, for the types the compiler builds itself.
@@ -3734,7 +3767,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Allocate stack space for the enum
         # in the entry block, so a ctor in a loop body
         # reuses one slot instead of growing the stack every iteration.
-        enum_alloca = self.builder._entry_alloca(enum_type, f"{variant_name}.alloca")
+        enum_alloca = self.builder.built_slot(enum_type, f"{variant_name}.alloca")
 
         # Store the tag (index 0)
         tag_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
@@ -3742,8 +3775,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         self._store_variant_payloads(enum_alloca, enum_name, variant_name, variant, args)
 
-        # Load and return the enum value
-        return self.builder.load(enum_alloca)
+        return self.builder.built_value(enum_alloca)
 
     def _store_variant_payloads(self, enum_alloca: ir.Value, enum_name: str, variant_name: str,
                                 variant, args: List[rast.Expr]) -> None:
@@ -3760,8 +3792,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         data_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, data_index)])
         field_offsets, _, _ = self._enum_variant_field_layout(variant)
         for i, (field_type, arg) in enumerate(zip(variant.fields, args)):
-            arg_val = self._emit_variant_payload(field_type, arg)
             llvm_field_type = self._ritz_type_to_llvm(field_type)
+            # A large payload is built in its field, so the address comes
+            # first. The buffer holds bytes: no more than 8-aligned.
+            field_ptr = None
+            if (self._sret_struct_type(llvm_field_type) is not None
+                    and _abi_size_align(llvm_field_type)[1] <= BYVAL_ALIGN):
+                field_ptr = self._enum_field_ptr(enum_alloca, data_index, field_offsets[i],
+                                                 llvm_field_type)
+            arg_val = self._emit_variant_payload(field_type, arg)
+            if field_ptr is not None and arg_val.type == llvm_field_type:
+                self.builder.store_fresh(arg_val, field_ptr)
+                continue
             # A generic placeholder field (T / E of an unspecialized Result or
             # Option) lowers to i8: the argument's own type keeps the payload
             # (a Vec<u8>, say) whole.
@@ -4023,7 +4065,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Allocate stack space for the enum
         # in the entry block, so a ctor in a loop body
         # reuses one slot instead of growing the stack every iteration.
-        enum_alloca = self.builder._entry_alloca(enum_type, f"{variant_name}.alloca")
+        enum_alloca = self.builder.built_slot(enum_type, f"{variant_name}.alloca")
 
         # Store the tag (index 0)
         tag_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
@@ -4031,8 +4073,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         self._store_variant_payloads(enum_alloca, enum_name, variant_name, variant, args)
 
-        # Load and return the enum value
-        return self.builder.load(enum_alloca)
+        return self.builder.built_value(enum_alloca)
 
     def _process_type_alias(self, type_alias: rast.TypeAlias):
         """Record a type alias: it names its target (LANGUAGE_SPEC §3.8)."""
@@ -4244,8 +4285,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         if val.type == ty and self._sret_struct_type(ty) is not None:
             slot = self._alloca_in_entry_block(ty, f"{name}.addr")
-            if not self._retarget_sret_result(val, slot):
-                self.builder.store(val, slot)
+            self.builder.store_fresh(val, slot)
             self._bind_let_slot(name, slot, ty)
             return
         if val.type == ty and self._let_address_is_taken(name, ty):
@@ -5400,13 +5440,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         `value` must be `load %T, src` of a struct %T at the sret threshold,
         emitted earlier in `block`, with only instructions after it that
-        cannot write memory.  Returns `src`, or None to store normally.
+        cannot write memory, or `src` must be the slot it was built in, which
+        nothing else can write.  Returns `src`, or None to store normally.
         """
-        if not isinstance(value, ir.LoadInstr) or value.parent is not block:
+        if not isinstance(value, ir.LoadInstr):
             return None
         if self._sret_struct_type(value.type) is None:
             return None
         if ptr.type != value.operands[0].type:
+            return None
+        if id(value) in self._built_values:
+            return value.operands[0]
+        if value.parent is not block:
             return None
         insts = block.instructions
         try:
@@ -5468,7 +5513,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         `phi %T` of a struct at the sret threshold is a first-class value
         the #1732 copy rewrite cannot see (it is not a load), and it sends
         clang -O2's InstCombine superlinear.  Instead each arm writes one
-        entry slot (an sret call directly, a load by @__ritz_sret_copy) and
+        entry slot (built there, or copied by @__ritz_sret_copy) and
         the merge yields `load %T, slot`, which a consumer's store copies
         pointer-to-pointer.  Returns None, emitting nothing, for any other
         merge.
@@ -5479,19 +5524,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
         b = self.builder
         merge_block = b.block
-        slot = b._entry_alloca(ty, "merge.slot")
+        slot = b.built_slot(ty, "merge.slot")
         for val, block in incoming:
             b.position_before(block.terminator)
             self._copy_arm_into_slot(val, block, slot)
         b.position_at_end(merge_block)
-        return b.load(slot, name="merge.val")
+        return b.built_value(slot, name="merge.val")
 
     def _copy_arm_into_slot(self, val, block, slot) -> None:
         """Write one arm's large-struct `val` into `slot`, before `block`'s
         branch to the merge (the builder is there).  Never a first-class
         `store %T` of a load or an sret call result."""
         b = self.builder
-        if self._retarget_sret_result(val, slot, before_terminator=True):
+        if self._retarget_slot(val, slot):
             return
         if b._is_large_load(val):
             insts = block.instructions
@@ -5512,33 +5557,52 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return
         b.store(val, slot)   # e.g. a struct literal, still first-class
 
-    def _retarget_sret_result(self, value, dest, before_terminator=False) -> bool:
-        """Make the sret call that produced `value` write into `dest`.
+    def _retarget_slot(self, value, dest) -> bool:
+        """Make what built `value` in a slot of its own build it in `dest`.
 
-        `value` must be the `load %T, slot` an sret call just produced, and
-        still the last instruction of the current block, so that nothing can
-        have used it yet. Then the call is pointed at `dest`, and the load and
-        the now-unused slot are deleted. No first-class %T is left behind.
-        Returns False, changing nothing, otherwise.  `before_terminator`
-        also accepts the load followed only by its block's terminator (an
-        if/match arm that has already branched to the merge, #3696).
+        `value` must be a `built_value` nothing has read. Every instruction
+        that names its slot then names `dest`, and the load and the slot are
+        deleted. No first-class %T is left behind. Returns False, changing
+        nothing, otherwise.
 
-        The caller vouches that `dest` is fresh storage the call's arguments
-        cannot alias: a new `var`'s alloca, or this function's own sret slot.
+        The caller vouches that `dest` is fresh storage: a new `var`'s alloca,
+        this function's own sret slot, a field of either. The value is written
+        there piece by piece, from before its parts are evaluated, so nothing
+        they run may read or write `dest`. `dest` must also dominate all that,
+        as an entry alloca does: take a field's address before emitting its
+        value.
         """
-        entry = self._sret_results.pop(id(value), None)
-        if entry is None or entry[0] is not value:
+        built = self._built_values.get(id(value))
+        if built is None or dest.type != built.slot.type or _in_packed_struct(dest):
             return False
-        load, call, slot = entry
-        block = load.parent
-        insts = block.instructions
-        tail = insts[-2:] if before_terminator and block.is_terminated else insts[-1:]
-        if dest.type != slot.type or not tail or tail[0] is not load:
-            return False
-        block.instructions.remove(load)
-        call.replace_usage(slot, dest)
-        slot.parent.instructions.remove(slot)
+        del self._built_values[id(value)]
+        del self._built_slots[id(built.slot)]
+        value.parent.instructions.remove(value)
+        built.slot.parent.instructions.remove(built.slot)
+        outer = self._built_slots.get(id(dest))
+        for user in built.users:
+            if user is not value:
+                user.replace_usage(built.slot, dest)
+                if isinstance(user, ir.GEPInstr):
+                    user.pointer = dest   # what llvmlite prints for a GEP
+                if outer is not None:
+                    outer.users.append(user)
         return True
+
+    def _drop_scopes_and_ret(self, val: ir.Value, exclude_var: Optional[str] = None) -> None:
+        """`return val`: drop every scope, then `ret`.
+
+        A value returned through the caller's slot goes there first. No drop
+        can reach that slot, and the value is then the last thing emitted,
+        so it needs no copy to outlive them."""
+        returned = self._sret_type_of(self.current_fn)
+        if returned is None or returned != val.type:
+            self._emit_drop_for_all_scopes(exclude_var)
+            self.builder.ret(val)
+            return
+        self.builder.store_fresh(val, self.current_fn.args[0])
+        self._emit_drop_for_all_scopes(exclude_var)
+        self.builder.ret_void()
 
     def _alloca_in_entry_block(self, ty: ir.Type, name: str) -> ir.AllocaInstr:
         """Allocate space in the entry block.
@@ -6276,7 +6340,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder = _SretAwareBuilder(block, self)
 
         # Reset state
-        self._sret_results.clear()
+        self._built_slots.clear()
+        self._built_values.clear()
         self.locals.clear()
         self.params.clear()
         self._mut_borrow_args.clear()
@@ -6525,8 +6590,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self.builder.ret(ir.Constant(ret_type, 0))
                 else:
                     # Emit drops before returning (excluding moved variable)
-                    self._emit_drop_for_all_scopes(exclude_var)
-                    self.builder.ret(last_val)
+                    self._drop_scopes_and_ret(last_val, exclude_var)
             else:
                 # Emit drops before implicit return
                 self._emit_drop_for_all_scopes()
@@ -12432,8 +12496,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._check_return_narrowing(expr.value, ret_val, ret_type, ret_ritz)
             self._reject_pointer_into_float(ret_val, ret_type, expr.value)  #
             ret_val = self._convert_type(ret_val, ret_type)
-            self._emit_drop_for_all_scopes()
-            self.builder.ret(ret_val)
+            self._drop_scopes_and_ret(ret_val)
         else:
             self._emit_drop_for_all_scopes()
             if ret_type == self.void:
@@ -12981,9 +13044,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # store, a pointer-to-pointer copy or a byval pointer.  An
         # insertvalue chain of a 22 KB %T timed clang -O2 out.
         if self._sret_struct_type(struct_type) is not None:
-            slot = self._alloca_in_entry_block(struct_type, "lit.tmp")
+            slot = self.builder.built_slot(struct_type, "lit.tmp")
             self._emit_struct_lit_into(expr, slot)
-            return self.builder.load(slot)
+            return self.builder.built_value(slot)
 
         # Build an array of field values in the correct order
         field_values = [None] * len(field_defs)
@@ -13075,7 +13138,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         The caller vouches that `dest` is fresh storage no initialiser can
         observe (a new var's alloca, or this function's own sret slot), the
-        same contract as _retarget_sret_result.
+        same contract as _retarget_slot.
         """
         if dest is None or not isinstance(expr, rast.StructLit):
             return False
@@ -13117,9 +13180,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             else:
                 val = self._emit_struct_lit_field(field_expr, expected_type,
                                                   field_name, expr.name)
-                # An sret call writes the field directly (dest is private).
-                if not self._retarget_sret_result(val, field_ptr):
-                    self.builder.store(val, field_ptr)
+                self.builder.store_fresh(val, field_ptr)
         for idx, field_ty in enumerate(struct_type.elements):
             if idx in given:
                 continue
@@ -15547,7 +15608,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Store result to memory so we can extract tag and data
         result_alloca = self.builder._entry_alloca(enum_type, "try.result")
-        self.builder.store(result_val, result_alloca)
+        self.builder.store_fresh(result_val, result_alloca)
 
         # Load the tag
         tag_ptr = self.builder.gep(result_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
@@ -15592,7 +15653,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn_ret_enum_type, _ = self.enum_types[fn_ret_type_name]
 
         # Create a new Result with Err variant
-        ret_alloca = self.builder._entry_alloca(fn_ret_enum_type, "try.ret")
+        ret_alloca = self.builder.built_slot(fn_ret_enum_type, "try.ret")
 
         # Set tag to 1 (Err)
         ret_tag_ptr = self.builder.gep(ret_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
@@ -15605,11 +15666,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.store(err_val, ret_err_ptr)
 
         # Load the result and return
-        ret_val = self.builder.load(ret_alloca)
+        ret_val = self.builder.built_value(ret_alloca)
 
         # Emit drops before early return (no variable to exclude)
-        self._emit_drop_for_all_scopes(None)
-        self.builder.ret(ret_val)
+        self._drop_scopes_and_ret(ret_val)
 
         # Ok block: extract the Ok payload and continue
         self.builder.position_at_end(ok_block)
@@ -15740,7 +15800,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             opt_val = self.builder.load(opt_val)
 
         opt_alloca = self.builder._entry_alloca(enum_type, "try.opt")
-        self.builder.store(opt_val, opt_alloca)
+        self.builder.store_fresh(opt_val, opt_alloca)
 
         zero = ir.Constant(self.i32, 0)
         tag = self.builder.load(self.builder.gep(opt_alloca, [zero, zero]))
@@ -15759,13 +15819,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn_ret_enum = self._option_try_target(
             self.current_fn_def.ret_type if self.current_fn_def else None)
         ret_enum_type, _ = self.enum_types[fn_ret_enum]
-        ret_alloca = self.builder._entry_alloca(ret_enum_type, "try.ret")
+        ret_alloca = self.builder.built_slot(ret_enum_type, "try.ret")
         self.builder.store(
             ir.Constant(self.i8, self._get_enum_variant_tag(fn_ret_enum, 'None')),
             self.builder.gep(ret_alloca, [zero, zero]))
-        ret_val = self.builder.load(ret_alloca)
-        self._emit_drop_for_all_scopes(None)
-        self.builder.ret(ret_val)
+        ret_val = self.builder.built_value(ret_alloca)
+        self._drop_scopes_and_ret(ret_val)
 
         # Some: extract the payload.
         self.builder.position_at_end(some_block)
