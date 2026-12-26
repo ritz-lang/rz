@@ -270,15 +270,17 @@ does first.
 authd's `session_view` (`authd/lib/view.ritz`) makes the sixteen mounts a
 session is spawned with, exact-caps: `/bin`, `/etc` and `/share` read-only,
 with `/run/etc` and `/var/etc`, the overrides of `/etc`; `/dev` (a
-terminal's pty), the home and `/tmp` read-write; `/sys/boot` read-only, for
+terminal's pty) and the home read-write; `/sys/boot` read-only, for
 `uname`; `/sys/proc` read-only, so `ps` and `dash` list every process,
-whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links` and
-`/sys/net/procs` read-only, the CPU, memory and network counters `dash`
-draws; and `/lib` and `/src` read-only, which `rz build` reads with
-`/sys/cpu/count`. Of `/sys/net` a session gets those two files alone, not the
-machine's addresses, neighbours or sockets. Those sixteen and the eleven
-other capabilities a display session can hold are 27 of a spawn's 32 seeds. sshd
-gives a login's session the same view. The directories above the mounts
+whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links`, `/sys/net/procs`
+and `/sys/pool` read-only, the counters `dash` draws; and `/lib` and `/src`
+read-only, which `rz build` reads with `/sys/cpu/count`. Of `/sys/net` a
+session gets those two files alone, not the machine's addresses, neighbours
+or sockets. The machine's `/tmp` is not among them: a login's `TMPDIR` is
+`~/.cache/tmp/<job>`, under its user's key. sshd loads no key, so the home
+may be locked, and its sessions get `/tmp` read-write as well. The sixteen
+mounts and the eleven other capabilities a display session can hold are 27
+of a spawn's 32 seeds. The directories above the mounts
 (`/`, `/home`, `/sys`, `/sys/net`, `/run`, `/var`) are *passages*
 (`cap_ns_view`): a session can stat, list and enter one, and sees in it only
 the names that lead to its mounts and exist. The names come from its own
@@ -410,8 +412,8 @@ NAMESPACE can.
 - **The kernel holds every loaded key.** The filesystem runs in the
   kernel, so a compromised kernel reads every logged-in user's files.
 - **Copies outside the home dataset** leak data: `/tmp`, caches,
-  thumbnails, search indexes and swap. Each user's `/tmp` and caches live
-  in a dataset under the user's key. Swap, when it exists, uses a key
+  thumbnails, search indexes and swap. A login's `TMPDIR` and `~/.cache` are
+  in its home's dataset, under the user's key. Swap, when it exists, uses a key
   thrown away at shutdown.
 
 ### FDE
