@@ -1,6 +1,8 @@
 # The Linux initial stack: argc, the arguments, the environment, auxv.
 #
-# The sixteen random bytes are 0, 1, ... 15. The argument is the text hello.
+# write_at_random fills the sixteen AT_RANDOM bytes with 0, 1, ... 15, a
+# fixed pattern for tests; lxk overwrites them from the host's CSPRNG. The
+# argument is the text hello.
 
 import ritzlib.endian { endian_write_u64_le }
 import ritzlib.option { Option }
@@ -8,6 +10,7 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 import lib.args { ARGV_CAP, ENV_CAP }
+import lib.execwords { ExecWords, WORDS_CAP }
 
 const PAGE: i64 = 4096
 const VECTOR_BYTES: i64 = 256
@@ -177,3 +180,65 @@ pub fn write_linux_argv(page: [u8], stack_top: u64, entry: u64, phdr: u64, phent
     let random_addr: u64 = page_base + (random_at as u64)
     write_aux(page, w, entry, phdr, phent, phnum, random_addr, base)
     Ok(page_base + (vector_at as u64))
+
+# The most bytes an exec's vector takes: argc, a pointer per string, the
+# two NULLs and the aux vector.
+pub const EXEC_VECTOR_BYTES: i64 = 8 * (WORDS_CAP + 3) + AUX_BYTES
+
+# Where an exec's initial stack lies below its top: the sixteen AT_RANDOM
+# bytes at the top, under them the strings end to end, then the vector
+# (argc, argv, envp, auxv) at the stack pointer. It may span many pages.
+pub struct StackPlan
+    sp: u64
+    strings: u64
+    random: u64
+    vector_len: i64
+
+# The plan for `words` under `stack_top`, in the `room` bytes below it.
+# Err(Short) when there is no argument or the room cannot hold them.
+# Err(Align) when `stack_top` is not a page address.
+pub fn plan_exec_stack(stack_top: u64, room: u64, words: @ExecWords) -> Result<StackPlan, StackError>
+    if (stack_top & 4095) != 0
+        return Err(StackError.Align)
+    if words.args() < 1 or room > stack_top
+        return Err(StackError.Short)
+    let vector_len: i64 = 8 * (words.count() + 3) + AUX_BYTES
+    let need: u64 = (RANDOM_LEN + words.bytes().len + vector_len + 15) as u64
+    if need > room
+        return Err(StackError.Short)
+    let random: u64 = stack_top - (RANDOM_LEN as u64)
+    let strings: u64 = random - (words.bytes().len as u64)
+    let raw: u64 = strings - (vector_len as u64)
+    Ok(StackPlan { sp: raw - (raw % 16), strings: strings, random: random, vector_len: vector_len })
+
+# Write the vector `plan` places at its stack pointer into `vector`, its
+# first plan.vector_len bytes; `words` go at plan.strings. `base` is the
+# interpreter's load address, 0 when the image is static. Err(Short) when
+# `vector` is shorter than the plan's.
+pub fn write_exec_vector(vector: [u8], plan: @StackPlan, entry: u64, phdr: u64, phent: u64, phnum: u64, base: u64, words: @ExecWords) -> Result<(), StackError>
+    if vector.len < plan.vector_len
+        return Err(StackError.Short)
+    var w: i64 = 0
+    endian_write_u64_le(vector, w, words.args() as u64)
+    w += 8
+    for i in 0..words.count()
+        if i == words.args()
+            endian_write_u64_le(vector, w, 0)
+            w += 8
+        endian_write_u64_le(vector, w, plan.strings + (words.start_of(i) as u64))
+        w += 8
+    if words.args() == words.count()
+        endian_write_u64_le(vector, w, 0)
+        w += 8
+    endian_write_u64_le(vector, w, 0)
+    w += 8
+    write_aux(vector, w, entry, phdr, phent, phnum, plan.random, base)
+    Ok(())
+
+# The sixteen AT_RANDOM bytes: 0, 1, ... 15.
+pub fn write_at_random(dest: [u8]) -> Result<(), StackError>
+    if dest.len < RANDOM_LEN
+        return Err(StackError.Short)
+    for r in 0..RANDOM_LEN
+        dest[r] = r as u8
+    Ok(())

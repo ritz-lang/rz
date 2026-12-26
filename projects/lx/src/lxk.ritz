@@ -95,12 +95,13 @@ import lib.layout {
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
     ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD,
     F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE,
-    LINUX_DUP, LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK,
-    LINUX_FSYNC, LINUX_FDATASYNC, LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID,
-    LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
-    LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID, LINUX_GETTID,
-    LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP, LINUX_LINK, LINUX_TEE,
-    LINUX_CLOCK_NANOSLEEP, LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT,
+    LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
+    LINUX_FLOCK, LINUX_FSYNC, LINUX_FDATASYNC, LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK,
+    LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID,
+    LINUX_GETEUID, LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
+    LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP, LINUX_LINK,
+    LINUX_TEE, LINUX_CLOCK_NANOSLEEP, LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP,
+    LINUX_NEWFSTATAT,
     LINUX_OPEN, LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
     LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR, LINUX_CHOWN,
     LINUX_FCHOWN, LINUX_LCHOWN, LINUX_FCHOWNAT, LINUX_SYMLINK, LINUX_SYMLINKAT, ENOEXEC, LINUX_READ,
@@ -156,7 +157,11 @@ import lib.names { FileNames }
 import lib.shmnames { ShmNames }
 import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
-import lib.stack { write_linux_argv, write_linux_stack }
+import lib.readrun { FileRun, RunPiece, RUN_BYTES, run_span }
+import lib.execwords { ExecWords }
+import lib.stack {
+    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_exec_vector, write_linux_argv, write_linux_stack,
+}
 import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow {
     fault_plan, past_eof, pte_private, pte_protect, pte_share, user_leaf, FaultPlan, PTE_COW,
@@ -181,7 +186,8 @@ import lib.icmp { raw_packet }
 import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.sockfile {
-    KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file, unix_name,
+    GUEST_KEY, KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file,
+    served_in_guest, unix_name, write_sock_file,
 }
 import lib.netcall {
     AF_INET6, AF_UNIX, EADDRINUSE, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release,
@@ -324,8 +330,8 @@ var g_path: [GUEST_PATH_CAP]u8
 var g_dest: [GUEST_PATH_CAP]u8
 var g_root: PathBuf
 var g_binds: Binds
-var g_env_store: [2048]u8
-var g_env_lens: [ENV_CAP]i64
+# The strings the exec under way passes on.
+var g_words: ExecWords
 var g_space: [120]u8
 var g_times: [32]u8
 var g_tmp: i64
@@ -355,6 +361,10 @@ var g_maps: MapTable
 var g_names: FileNames
 var g_shm: *ShmNames
 var g_hdr: [8192]u8
+# One host read's worth of a file (lib.readrun): exec, a file mapping and a
+# long read() fill pages from it. Used under the kernel lock, and only for
+# the length of one call, so it never outlives what the file says.
+var g_run_buf: [65536]u8
 var g_cow_used: *u8
 var g_cow_hint: i64
 # g_task_cap slots of the plan's task table.
@@ -513,8 +523,6 @@ const SIGPIPE_NUM: i64 = 13
 const SIGINT_NUM: i64 = 2
 const SIGTTIN_NUM: i64 = 21
 const SIGCONT_NUM: i64 = 18
-const ARG_EACH: i64 = 128
-const EXEC_ARG_BYTES: i64 = ARGV_CAP * ARG_EACH
 const IOV_CAP: u64 = 16
 const SIGSET_BYTES: u64 = 8
 const OLD_ACTION: i64 = 32
@@ -1022,28 +1030,66 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
         Xfer.End => 0
         Xfer.Bad | Xfer.TooLong => EBADF
 
-# The host accepts one contiguous guest physical range. File buffers can
-# span unrelated frames, so continue over complete pages until EOF or a
-# short transfer. A fault after partial progress returns the byte count.
+# The host accepts one contiguous guest physical range, and a user buffer
+# spans unrelated frames. Each host call moves up to RUN_BYTES through
+# g_run_buf, copied to or from the user's pages, until EOF or a short
+# transfer: a call per page would make each page a VM exit. A fault after
+# partial progress returns the byte count.
 fn transfer_pages(host: i64, va: u64, count: u64, write: bool) -> i64
     let op: i64 = if write then NATIVE_WRITE else NATIVE_READ
+    let buf: u64 = @g_run_buf[0] as u64
     var done: u64 = 0
     while done < count
         if done > U64_MAX - va
             return done as i64
         let at: u64 = va + done
-        let n: u64 = cap_len(at, count - done)
-        let buffer: Option<u64> = if write then guest_translate(at, n) else output_page(at, n)
-        let page: u64 = match buffer
-            Some(gpa) => gpa
-            None => return if done == 0 then EFAULT else done as i64
-        let moved: i64 = hypercall(op, host, page as i64, n as i64, 0)
+        let left: u64 = count - done
+        let n: u64 = user_span(at, if left < RUN_BYTES then left else RUN_BYTES, not write)
+        if n == 0
+            return if done == 0 then EFAULT else done as i64
+        if write
+            copy_user_span(at, n, buf, false)
+        let moved: i64 = hypercall(op, host, buf as i64, n as i64, 0)
         if moved <= 0
             return if done == 0 then moved else done as i64
+        if not write
+            copy_user_span(at, moved as u64, buf, true)
         done += moved as u64
         if (moved as u64) < n
             break
     done as i64
+
+# How many of the `want` bytes of user memory at `va` are there to move:
+# mapped, and private and writable when `output`. Stops at the first page
+# that is not.
+fn user_span(va: u64, want: u64, output: bool) -> u64
+    var done: u64 = 0
+    while done < want
+        if done > U64_MAX - va
+            return done
+        let at: u64 = va + done
+        let n: u64 = cap_len(at, want - done)
+        let page: Option<u64> = if output then output_page(at, n) else guest_translate(at, n)
+        if page.is_none()
+            return done
+        done += n
+    done
+
+# Copy `n` bytes between user memory at `va`, which user_span vouched for,
+# and guest-physical `buf`: into the user's pages when `to_user`.
+fn copy_user_span(va: u64, n: u64, buf: u64, to_user: bool)
+    var done: u64 = 0
+    while done < n
+        let at: u64 = va + done
+        let chunk: u64 = cap_len(at, n - done)
+        match guest_translate(at, chunk)
+            Some(gpa) =>
+                if to_user
+                    copy_gpa(gpa, buf + done, chunk)
+                else
+                    copy_gpa(buf + done, gpa, chunk)
+            None => return
+        done += chunk
 
 fn linux_write(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
@@ -2094,8 +2140,8 @@ fn release_lines(space: u64, addr: u64, len: u64)
             LineSync.Keep => pass
 
 # Fill `[dest, dest + bytes)` from the file at `off`. A cached private page
-# is copied. A cached shared page is aliased. A miss reads the file and
-# zeros a short tail. A full cache keeps the bytes and skips the line.
+# is copied. A cached shared page is aliased. A miss reads the file, a run
+# at a time (lib.readrun), and zeros a short tail. A full cache keeps the bytes and skips the line.
 # Only shared pages enter the cache. A private mapping may be changed
 # without writing the file or changing what another mapping reads.
 fn refill_file(
@@ -2107,8 +2153,14 @@ fn refill_file(
     var va: u64 = dest
     var left: u64 = bytes
     let ino: u64 = g_names.inode(path_ino(@g_path, path_n))
+    if off > U64_MAX - bytes
+        return false
+    let file_end: u64 = off + bytes
+    # Every line the range held is dropped, and a dirty one written back,
+    # before the first read: a run read ahead then has the file as it is.
+    forget_lines(dest, round_up_page(bytes))
+    var run: FileRun = FileRun.empty()
     while left > 0
-        forget_lines(va, PAGE)
         let key: u64 = page_key(ino, page_off)
         match g_cache.find(key)
             Some(line) =>
@@ -2128,15 +2180,7 @@ fn refill_file(
                 let gpa: u64 = match user_page(va)
                     Some(g) => g
                     None => return false
-                let off_i: i64 = match fits_i64(page_off)
-                    Some(v) => v
-                    None => return false
-                if hypercall(NATIVE_LSEEK, host, off_i, SEEK_SET, 0) < 0
-                    return false
-                let dest_i: i64 = match fits_i64(gpa)
-                    Some(v) => v
-                    None => return false
-                let got: i64 = hypercall(NATIVE_READ, host, dest_i, PAGE as i64, 0)
+                let got: i64 = fill_from_run(@&run, host, page_off, file_end, gpa, PAGE)
                 if got < 0
                     return false
                 if (got as u64) < PAGE
@@ -3056,6 +3100,20 @@ fn linux_wall_time(va: u64, zone: u64) -> i64
     var raw: [16]u8
     put_timeval(@raw, 0, now_ns(CLOCK_REALTIME))
     copy_to_user_at(va, @raw, 0, raw.len)
+
+# A new program's AT_RANDOM bytes, which seed its stack canary and its
+# runtime's generator: Go names its temporary files from them.
+const AT_RANDOM_BYTES: i64 = 16
+
+# Fill `dest`, kernel memory, from the host CSPRNG: false when it gives none.
+fn host_random(dest: [u8]) -> bool
+    var done: i64 = 0
+    while done < dest.len
+        let n: i64 = hypercall(NATIVE_GETRANDOM, (@dest[0] as i64) + done, dest.len - done, 0, 0)
+        if n <= 0
+            return false
+        done += n
+    true
 
 # Linux GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE.
 const GRND_KNOWN: u64 = 7
@@ -4619,6 +4677,16 @@ fn linux_dup2(from: u64, to: u64) -> i64
                         return closed
                     hold_fd_pipes(g_fds, src)
                     dest
+
+# dup2 that refuses `from == to` and takes O_CLOEXEC for the new slot, as
+# Go's fork/exec uses it to place a child's descriptors.
+fn linux_dup3(from: u64, to: u64, flags: u64) -> i64
+    if (flags & O_CLOEXEC) != flags or from == to
+        return EINVAL
+    let placed: i64 = linux_dup2(from, to)
+    if placed >= 0
+        g_fds.set_cloexec(placed, (flags & O_CLOEXEC) != 0)
+    placed
 
 fn pte_load(table: u64, slot: i64) -> u64
     if slot < 0 or slot >= 512
@@ -6805,8 +6873,8 @@ fn private_page(cr3: u64, va: u64) -> u64
         return 0
     page
 
-# One load of the file open on host descriptor `fd`, read page by page
-# into private pages. The bytes past `filesz` stay zero.
+# One load of the file open on host descriptor `fd` into private pages,
+# read a run at a time (lib.readrun). The bytes past `filesz` stay zero.
 fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
     if memsz == 0
         return true
@@ -6815,12 +6883,7 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
     let file_end: u64 = vaddr + filesz
     let first: u64 = vaddr & PTE_ADDR
     let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
-    let at: i64 = match fits_i64(offset)
-        Some(v) => v
-        None => return false
-    if hypercall(NATIVE_LSEEK, fd, at, SEEK_SET, 0) < 0
-        return false
-    # The reads below follow one another in the file, so one seek serves.
+    var run: FileRun = FileRun.empty()
     var p: u64 = first
     loop
         let page: u64 = private_page(cr3, p)
@@ -6828,8 +6891,11 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
             return false
         let lo: u64 = if p < vaddr then vaddr else p
         let hi: u64 = if p + PAGE < file_end then p + PAGE else file_end
-        if lo < hi and not read_exact(fd, page + (lo - p), hi - lo)
-            return false
+        if lo < hi
+            let at: u64 = offset + (lo - vaddr)
+            let want: u64 = hi - lo
+            if fill_from_run(@&run, fd, at, offset + filesz, page + (lo - p), want) != (want as i64)
+                return false
         if p == last
             return true
         if p > U64_MAX - PAGE
@@ -6838,20 +6904,16 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
 
 # The top 64 KiB only. A private address space copies each page, and the
 # copy pool cannot hold the initial image's whole mebibyte stack.
-fn map_stack_top(cr3: u64) -> u64
+fn map_stack_top(cr3: u64) -> bool
     var p: u64 = EXEC_STACK_LO
-    let last: u64 = STACK_HI - PAGE
-    loop
+    while p < STACK_HI
         let page: u64 = alloc_cow()
         if page == 0
-            return 0
+            return false
         if not map_leaf(cr3, p, page, true)
-            return 0
-        if p == last
-            return page
-        if p > U64_MAX - PAGE
-            return 0
+            return false
         p += PAGE
+    true
 
 fn close_cloexec()
     for fd in 0..(FD_SLOTS as i64)
@@ -6891,41 +6953,27 @@ fn fail_exec() -> i64
         wake_parent(g_cur)
     0
 
-# The views of the first `count` strings read_exec_strings stored. False
-# when a length does not fit `store`.
-fn stored_views(store: [u8], lens: [i64], count: i64, views: [StrView]) -> bool
-    if count < 0 or count > views.len or count > lens.len
-        return false
-    for i in 0..count
-        let at: i64 = i * ARG_EACH
-        let kn: i64 = lens[i]
-        if at < 0 or kn < 0 or at > store.len or kn > store.len - at
-            return false
-        views[i] = strview_from_bytes(store.slice(at, at + kn))
-    true
-
-fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> u64
-    var views: [ARGV_CAP]StrView
-    var count: i64 = argc
-    if count <= 0
-        if path_n < 0 or path_n > g_path.len
-            return 0
-        let all: [u8] = @g_path
-        views[0] = strview_from_bytes(all[0..path_n])
-        count = 1
-    else if not stored_views(store, lens, count, @views)
+# The new image's initial stack, g_words on it, in the top pages
+# map_stack_top mapped. The stack pointer, or 0 when it does not fit.
+fn write_exec_stack(image: @Image, base: u64) -> u64
+    let plan: StackPlan = match plan_exec_stack(STACK_HI, STACK_HI - EXEC_STACK_LO, @g_words)
+        Ok(p) => p
+        Err(_) => return 0
+    var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
+    match write_exec_vector(@vector, @plan, image.entry, image.phdr, image.phent, image.phnum, base, @g_words)
+        Ok(_) => pass
+        Err(_) => return 0
+    var random: [AT_RANDOM_BYTES]u8 = [0; AT_RANDOM_BYTES]
+    if not host_random(@random)
         return 0
-    let all_views: [StrView] = @views
-    let args: Span<StrView> = all_views[0..count]
-    var env_views: [ENV_CAP]StrView
-    if not stored_views(@g_env_store, @g_env_lens, envc, @env_views)
+    let strings: [u8] = g_words.bytes()
+    if copy_to_user_at(plan.random, @random, 0, AT_RANDOM_BYTES) != 0
         return 0
-    let all_env: [StrView] = @env_views
-    let env: Span<StrView> = all_env[0..envc]
-    let page_bytes: Span<u8> = span_at(page, PAGE as i64)
-    match write_linux_argv(page_bytes, STACK_HI, image.entry, image.phdr, image.phent, image.phnum, base, args, env)
-        Ok(sp) => sp
-        Err(_) => 0
+    if copy_to_user_at(plan.strings, strings, 0, strings.len) != 0
+        return 0
+    if copy_to_user_at(plan.sp, @vector, 0, plan.vector_len) != 0
+        return 0
+    plan.sp
 
 # A program file open on the host, its first bytes in g_hdr.
 struct Program
@@ -6996,7 +7044,7 @@ fn load_program(cr3: u64, program: @Program, image: @Image, brk_floor: u64) -> O
     let interp: Program = open_interp(store[0..(image.interp_len as i64)])?
     place_interp(cr3, @interp, round_up_page(brk_floor))
 
-fn commit_image(program: @Program, image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> i64
+fn commit_image(program: @Program, image: Image) -> i64
     match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
         Err(_) => return EINVAL
@@ -7022,10 +7070,9 @@ fn commit_image(program: @Program, image: Image, store: [u8], lens: [i64], argc:
     let planted: Planted = match load_program(cr3, program, @image, brk_floor)
         Some(placed) => placed
         None => return fail_exec()
-    let page: u64 = map_stack_top(cr3)
-    if page == 0
+    if not map_stack_top(cr3)
         return fail_exec()
-    let sp: u64 = write_exec_stack(page, @image, planted.base, store, lens, argc, path_n, envc)
+    let sp: u64 = write_exec_stack(@image, planted.base)
     if sp == 0
         return fail_exec()
     close_cloexec()
@@ -7079,42 +7126,31 @@ fn place_interp(cr3: u64, interp: @Program, floor: u64) -> Option<Planted>
         s += 1
     Some(plan.planted())
 
-# The NULL-ended user string vector at `vec_va`, at most `cap` strings of
-# ARG_EACH bytes, into `store` (string i at i * ARG_EACH) and `lens`. The
-# value is the count, or a negative errno; E2BIG past `cap`.
-fn read_exec_strings(vec_va: u64, cap: i64, store: [u8], lens: [i64]) -> i64
-    let argv_va: u64 = vec_va
-    if argv_va == 0
+# Append the NULL-ended user string vector at `vec_va` to g_words. 0, or
+# a negative errno: E2BIG past WORDS_BYTES or WORDS_CAP, as Linux bounds
+# the total.
+fn read_exec_strings(vec_va: u64) -> i64
+    if vec_va == 0
         return 0
-    var n: i64 = 0
-    while n <= cap
-        if argv_va > U64_MAX - ((n as u64) * 8)
-            return EFAULT
+    var slot: u64 = vec_va
+    loop
         var ent: [8]u8 = [0; 8]
-        let got: i64 = copy_from_user(argv_va + ((n as u64) * 8), @ent, 8)
+        let got: i64 = copy_from_user(slot, @ent, 8)
         if got < 0
             return got
         let ptr: u64 = u64_at(@ent, 0)
         if ptr == 0
-            return n
-        if n == cap
+            return 0
+        let kn: i64 = copy_user_cstr(ptr, g_words.spare())
+        if kn == ENAMETOOLONG
             return E2BIG
-        var tmp: [128]u8 = [0; 128]
-        let kn: i64 = copy_user_cstr(ptr, @tmp)
         if kn < 0
             return kn
-        let at: i64 = n * ARG_EACH
-        if at < 0 or at > store.len or kn > store.len - at
-            return EINVAL
-        var j: i64 = 0
-        while j < kn
-            store[at + j] = tmp[j]
-            j += 1
-        if n >= lens.len
-            return EINVAL
-        lens[n] = kn
-        n += 1
-    E2BIG
+        if not g_words.commit(kn)
+            return E2BIG
+        if slot > U64_MAX - 8
+            return EFAULT
+        slot += 8
 
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let n: i64 = match guest_user_path(path_va)
@@ -7124,15 +7160,14 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
         return n
     if n == 0
         return ENOENT
-    var store: [EXEC_ARG_BYTES]u8 = [0; EXEC_ARG_BYTES]
-    var lens: [ARGV_CAP]i64 = [0; ARGV_CAP]
-    let argc: i64 = read_exec_strings(argv_va, ARGV_CAP, @store, @lens)
-    if argc < 0
-        return argc
-    let envc: i64 = read_exec_strings(envp_va, ENV_CAP, @g_env_store, @g_env_lens)
-    if envc < 0
-        return envc
-    var argn: i64 = argc
+    g_words.clear()
+    let args_read: i64 = read_exec_strings(argv_va)
+    if args_read < 0
+        return args_read
+    g_words.seal_args()
+    let env_read: i64 = read_exec_strings(envp_va)
+    if env_read < 0
+        return env_read
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
         for i in 0..g_exe_len
@@ -7149,16 +7184,21 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let head: [u8] = program.head()
     match parse_shebang(head[0..line])
         Some(sb) =>
-            argn = script_argv(@sb, exe_n, @store, @lens, argc)
-            if argn < 0
-                return argn
-            exe_n = lens[0]
+            let placed: i64 = script_argv(@sb, exe_n)
+            if placed < 0
+                return placed
+            exe_n = sb.interp.len
             for i in 0..exe_n
-                g_path[i] = store[i]
+                g_path[i] = sb.interp.get(i)
             program = match open_program(bytes_view(@g_path, exe_n))
                 Ok(p) => p
                 Err(e) => return e
         None => pass
+    if g_words.args() == 0
+        # No argv[0]: the program's path stands in for it.
+        let lead: [1]StrView = [bytes_view(@g_path, exe_n)]
+        if not g_words.splice_front(0, @lead)
+            return E2BIG
     remember_exe(exe_n)
     let bias: u64 = match load_bias(program.head(), program.file_len, USER_LO)
         Some(b) => b
@@ -7166,62 +7206,27 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let image: Image = match plan_with(program.head(), program.file_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    commit_image(@program, image, @store, @lens, argn, exe_n, envc)
+    commit_image(@program, image)
 
-# Put one argument word in slot `slot` of an exec's argument store.
-fn put_arg(store: [u8], lens: [i64], slot: i64, word: [u8]) -> bool
-    if word.len > ARG_EACH or slot < 0 or slot >= lens.len
-        return false
-    let at: i64 = slot * ARG_EACH
-    for i in 0..word.len
-        store[at + i] = word[i]
-    lens[slot] = word.len
-    true
-
-# The argument words a `#!` script runs with, as Linux builds them: the
-# interpreter, its argument if the line has one, the script's path
-# (g_path's first `script_n` bytes), then the words after the caller's
-# argv[0]. The new count, or an errno. A script must be an absolute
-# interpreter; one that is itself a script is not followed.
-fn script_argv(sb: @Shebang, script_n: i64, store: [u8], lens: [i64], argc: i64) -> i64
-    if sb.interp.len == 0 or sb.interp.get(0) != '/' or sb.interp.len > ARG_EACH
+# Put the argument words a `#!` script runs with in g_words, as Linux
+# builds them: the interpreter, its argument if the line has one, the
+# script's path (g_path's first `script_n` bytes), then the words after
+# the caller's argv[0]. 0, or an errno. A script must be an absolute
+# interpreter that fits a guest path; one that is itself a script is not
+# followed.
+fn script_argv(sb: @Shebang, script_n: i64) -> i64
+    if sb.interp.len == 0 or sb.interp.get(0) != '/' or sb.interp.len > GUEST_PATH_CAP
         return ENOEXEC
-    var interp: [128]u8 = [0; 128]
-    for i in 0..sb.interp.len
-        interp[i] = sb.interp.get(i)
-    var arg: [128]u8 = [0; 128]
-    var arg_len: i64 = -1
-    match sb.arg
+    let script: StrView = bytes_view(@g_path, script_n)
+    let drop: i64 = if g_words.args() > 0 then 1 else 0
+    let placed: bool = match sb.arg
         Some(a) =>
-            if a.len > ARG_EACH
-                return E2BIG
-            for j in 0..a.len
-                arg[j] = a.get(j)
-            arg_len = a.len
-        None => pass
-    let lead: i64 = if arg_len >= 0 then 3 else 2
-    let rest: i64 = if argc > 0 then argc - 1 else 0
-    if lead + rest > ARGV_CAP or lead + rest > lens.len
-        return E2BIG
-    var k: i64 = rest
-    while k > 0
-        let from: i64 = k
-        let to: i64 = k + lead - 1
-        for b in 0..lens[from]
-            store[to * ARG_EACH + b] = store[from * ARG_EACH + b]
-        lens[to] = lens[from]
-        k -= 1
-    let interp_view: [u8] = @interp
-    if not put_arg(store, lens, 0, interp_view[0..sb.interp.len])
-        return E2BIG
-    if arg_len >= 0
-        let arg_view: [u8] = @arg
-        if not put_arg(store, lens, 1, arg_view[0..arg_len])
-            return E2BIG
-    let path_view: [u8] = @g_path
-    if not put_arg(store, lens, lead - 1, path_view[0..script_n])
-        return E2BIG
-    lead + rest
+            let lead: [3]StrView = [sb.interp, a, script]
+            g_words.splice_front(drop, @lead)
+        None =>
+            let lead: [2]StrView = [sb.interp, script]
+            g_words.splice_front(drop, @lead)
+    if placed then 0 else E2BIG
 
 # The guest's /etc/passwd, as the host wrote it before the guest started.
 fn passwd_bytes() -> [u8]
@@ -8688,7 +8693,7 @@ fn arm_cpu()
         Ok(_) => pass
         Err(_) => unreachable("the task descriptor lies inside the GDT")
     asm x86_64:
-        movabs $0x103100, %rax
+        movabsq $0x103100, %rax
         lidt (%rax)
         movw $0x38, %ax
         ltr %ax
@@ -9622,6 +9627,8 @@ fn read_user_int(va: u64) -> Result<i64, i64>
 fn write_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
     if va == 0 or len_va == 0
         return 0
+    if g_socks.is_unix(id)
+        return write_unix_name(va, len_va, "")
     let room: i64 = match read_user_int(len_va)
         Ok(n) => n
         Err(e) => return e
@@ -9746,6 +9753,7 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
+    g_unix_ends[id] = UnixEnd.unnamed()
     if domain == AF_UNIX
         g_socks.set_family(id, SockFamily.Unix(false))
     if domain == AF_INET6
@@ -9843,6 +9851,12 @@ fn unix_connect(id: i64, va: u64, len: u64) -> i64
         Inet | Inet6 => pass
     match unix_server(va, len)
         Ok(file) =>
+            if served_in_guest(@file)
+                let dialed: i64 = loop_dial(id, file.addr)
+                if dialed == 0
+                    g_socks.set_family(id, SockFamily.Unix(true))
+                    g_unix_ends[id] = UnixEnd { path: dialed_path(va, len), served: false }
+                return dialed
             if g_socks.peer_of(id).is_some()
                 return send_key(id, @file)
             var head: StageHead = StageHead.ask(NetVerb.Connect, id, SockKind.Stream)
@@ -9860,20 +9874,34 @@ fn send_key(id: i64, file: @SockFile) -> i64
 # at its path, ECONNREFUSED when that is no socket file, EACCES when the
 # task may not write it.
 fn unix_server(va: u64, len: u64) -> Result<SockFile, i64>
-    if va == 0
-        return Err(EFAULT)
-    if len > (SOCKADDR_UN_MAX as u64)
-        return Err(EINVAL)
-    let n: i64 = len as i64
     var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
-    let got: i64 = copy_from_user(va, @raw, n)
-    if got < 0
-        return Err(got)
-    let bytes: [u8] = @raw
-    match unix_name(bytes[0..n])
+    match read_unix_addr(va, len, @raw)?
         Path(name) => read_sock_file(name)
         Unbound => Err(ECONNREFUSED)
         Malformed => Err(EINVAL)
+
+# The path the sockaddr_un at `va` names, empty when it names none.
+fn dialed_path(va: u64, len: u64) -> PathBuf
+    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
+    match read_unix_addr(va, len, @raw)
+        Ok(found) =>
+            match found
+                Path(p) => PathBuf.from(p).unwrap_or(PathBuf.empty())
+                Unbound | Malformed => PathBuf.empty()
+        Err(_) => PathBuf.empty()
+
+# The name in the guest's sockaddr_un at `va`, copied into `raw`, which is
+# SOCKADDR_UN_MAX long: the name is a view into it.
+fn read_unix_addr(va: u64, len: u64, raw: [u8]) -> Result<UnixName, i64>
+    if va == 0
+        return Err(EFAULT)
+    if len > (raw.len as u64)
+        return Err(EINVAL)
+    let n: i64 = len as i64
+    let got: i64 = copy_from_user(va, raw, n)
+    if got < 0
+        return Err(got)
+    Ok(unix_name(raw[0..n]))
 
 fn read_sock_file(name: StrView) -> Result<SockFile, i64>
     let path: PathBuf = absolute_from(cwd_view(), name)?
@@ -10238,9 +10266,8 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
     match netlink_port(id)
         Some(port) => return netlink_bind(id, port, va, len)
         None => pass
-    # A guest cannot serve a unix socket: no other process would find it.
     if g_socks.is_unix(id)
-        return EOPNOTSUPP
+        return unix_bind(id, va, len)
     match take_answer(id, NetVerb.Bind)
         Some(head) =>
             if head.result == 0
@@ -10295,6 +10322,76 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                         head.flags = STAGE_REUSE
                 None => pass
             stage_call(head)
+
+# bind(2) of a unix stream to a path: the guest serves it on a loopback
+# address, which the socket file left at the path names, so a connect in
+# the guest finds it. A taken path is EADDRINUSE, as on Linux.
+fn unix_bind(id: i64, va: u64, len: u64) -> i64
+    match sock_kind(id)
+        Ok(kind) =>
+            match kind
+                SockKind.Stream => pass
+                SockKind.Dgram | SockKind.Ping | SockKind.Raw => return EOPNOTSUPP
+        Err(e) => return e
+    if g_socks.local_of(id).is_some()
+        return EINVAL
+    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
+    let name: StrView = match read_unix_addr(va, len, @raw)
+        Ok(found) =>
+            match found
+                Path(p) => p
+                Unbound | Malformed => return EINVAL
+        Err(e) => return e
+    let kept: PathBuf = match PathBuf.from(name)
+        Ok(p) => p
+        Err(_) => return ENAMETOOLONG
+    let local: Inet4 = match g_socks.loopback_address()
+        Some(a) => a
+        None => return EADDRINUSE
+    let made: i64 = make_sock_file(name, local)
+    if made < 0
+        return made
+    g_socks.set_local(id, local)
+    g_unix_ends[id] = UnixEnd { path: kept, served: true }
+    0
+
+# Socket files are made 0777 less the umask, as Linux makes a socket's.
+const SOCK_FILE_PERM: u64 = 511
+
+# Exclusively create the socket file at guest path `name`, which sends a
+# connect to `addr` in the guest: 0, or the errno.
+fn make_sock_file(name: StrView, addr: Inet4) -> i64
+    var text: [SOCK_FILE_MAX]u8 = [0; SOCK_FILE_MAX]
+    let size: i64 = match write_sock_file(@text, addr, GUEST_KEY)
+        Some(k) => k
+        None => return EINVAL
+    let path: PathBuf = match absolute_from(cwd_view(), name)
+        Ok(p) => p
+        Err(e) => return e
+    let n: i64 = keep_path(@path)
+    if n < 0
+        return n
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let create: i64 = (O_WRONLY | O_CREAT | O_EXCL) as i64
+    let mode: i64 = creation_mode(SOCK_FILE_PERM, g_tasks[g_cur].umask) as i64
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, create, mode)
+    if fd == EEXIST
+        return EADDRINUSE
+    if fd < 0
+        return fd
+    let dir: DirInfo = match creatable(n)
+        Ok(d) => d
+        Err(e) => return unmake(@host, fd, e)
+    let wrote: i64 = hypercall(NATIVE_WRITE, fd, @text[0] as i64, size, 0)
+    if wrote != size
+        return unmake(@host, fd, if wrote < 0 then wrote else EIO)
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    if closed < 0
+        return closed
+    record_created(n, dir)
+    0
 
 # Bind V6ONLY socket `id` to `port` of every address, a free one when it is
 # 0. Nothing reaches it, so netd is not told, and an IPv4 socket may have
@@ -10402,6 +10499,7 @@ fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u
     if into == id or g_socks.kind_of(into).is_none() or g_socks.peer_of(into).is_some()
         return EIO
     g_socks.set_family(into, g_socks.family_of(id))
+    g_unix_ends[into] = g_unix_ends[id]
     g_socks.set_peer(into, peer)
     match g_socks.local_of(id)
         Some(local) => g_socks.set_local(into, local)
@@ -10468,15 +10566,31 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
     if g_socks.is_unix(id)
         if peer and g_socks.peer_of(id).is_none()
             return ENOTCONN
-        return write_unix_name(va, len_va)
+        let end: @UnixEnd = @g_unix_ends[id]
+        let named: bool = end.served != peer
+        return write_unix_name(va, len_va, if named then end.path.view() else "")
     if not peer
         return write_sockaddr(id, va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
         Some(p) => write_sockaddr(id, va, len_va, p)
         None => ENOTCONN
 
-# An unnamed AF_UNIX address, which is its family alone.
-fn write_unix_name(va: u64, len_va: u64) -> i64
+# The path at either end of a unix socket the guest serves: a server's and
+# each connection it accepts are named, and a client's peer is. Every
+# other end is unnamed, as an unbound one is on Linux.
+struct UnixEnd
+    path: PathBuf
+    served: bool                # the path is the socket's own, not its peer's
+
+impl UnixEnd
+    fn unnamed() -> UnixEnd
+        UnixEnd { path: PathBuf.empty(), served: false }
+
+var g_unix_ends: [SOCK_CAP]UnixEnd
+
+# The AF_UNIX address naming `name`: its family, the path and a NUL, or
+# the family alone when `name` is empty.
+fn write_unix_name(va: u64, len_va: u64, name: StrView) -> i64
     if va == 0 or len_va == 0
         return EFAULT
     let room: i64 = match read_user_int(len_va)
@@ -10484,12 +10598,21 @@ fn write_unix_name(va: u64, len_va: u64) -> i64
         Err(e) => return e
     if room < 0
         return EINVAL
-    var family: [2]u8 = [AF_UNIX as u8, 0]
-    let n: i64 = if room < family.len then room else family.len
-    let wrote: i64 = copy_to_user_at(va, @family, 0, n)
-    if wrote < 0
-        return wrote
-    store_user_i32(len_va, family.len)
+    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
+    raw[0] = AF_UNIX as u8
+    var size: i64 = 2
+    if name.len > 0
+        if name.len + 3 > raw.len
+            return ENAMETOOLONG
+        for i in 0..name.len
+            raw[2 + i] = name.get(i)
+        size = name.len + 3
+    let n: i64 = if room < size then room else size
+    if n > 0
+        let wrote: i64 = copy_to_user_at(va, @raw, 0, n)
+        if wrote < 0
+            return wrote
+    store_user_i32(len_va, size)
 
 # Every option reads as taken. SO_ERROR reads 0: a failed connect is its
 # call's error. SO_TYPE reads the kind; anything else reads 0.
@@ -13089,6 +13212,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_dup(a1)
     if nr == LINUX_DUP2
         return linux_dup2(a1, a2)
+    if nr == LINUX_DUP3
+        return linux_dup3(a1, a2, a3)
     if nr == LINUX_GETDENTS
         return linux_getdents(a1, a2, a3)
     if nr == LINUX_OPENAT
@@ -13462,6 +13587,58 @@ fn read_exact(fd: i64, dest: u64, n: u64) -> bool
         None => return false
     hypercall(NATIVE_READ, fd, dest_i, n_i, 0) == n_i
 
+# Copy `n` bytes from guest-physical `src` to `dst`, a word at a time.
+fn copy_gpa(dst: u64, src: u64, n: u64)
+    var i: u64 = 0
+    while n - i >= 8
+        store_u64(dst + i, load_u64(src + i))
+        i += 8
+    while i < n
+        put_byte(dst + i, load_byte(src + i))
+        i += 1
+
+# Host file `host` from `off` into g_run_buf, as much as one host read
+# moves and no further than `end`: the run it holds, or the host's errno.
+fn read_run(host: i64, off: u64, end: u64) -> Result<FileRun, i64>
+    let at: i64 = match fits_i64(off)
+        Some(v) => v
+        None => return Err(EINVAL)
+    let want: u64 = run_span(off, end)
+    let seek: i64 = hypercall(NATIVE_LSEEK, host, at, SEEK_SET, 0)
+    if seek < 0
+        return Err(seek)
+    let base: u64 = @g_run_buf[0] as u64
+    var got: u64 = 0
+    while got < want
+        let n: i64 = hypercall(NATIVE_READ, host, (base + got) as i64, (want - got) as i64, 0)
+        if n < 0
+            return Err(n)
+        if n == 0
+            break
+        got += n as u64
+    Ok(FileRun.read(host, off, want, got))
+
+# The `n` bytes at `off` of host file `host` (n at most RUN_BYTES) into
+# guest-physical `dest`, from `run`, which is read again at `off` when it
+# does not hold them; a caller that goes on through the file to `end` has
+# it read that far ahead. The bytes copied, fewer than `n` only where the
+# file ends, or the host's errno.
+fn fill_from_run(run: @&FileRun, host: i64, off: u64, end: u64, dest: u64, n: u64) -> i64
+    if n > RUN_BYTES or off > U64_MAX - n
+        return EINVAL
+    let stop: u64 = if end < off + n then off + n else end
+    let piece: RunPiece = match run.piece(host, off, n)
+        Some(p) => p
+        None =>
+            match read_run(host, off, stop)
+                Ok(fresh) => *run = fresh
+                Err(e) => return e
+            match run.piece(host, off, n)
+                Some(p) => p
+                None => return EIO
+    copy_gpa(dest, (@g_run_buf[0] as u64) + piece.at, piece.got)
+    piece.got as i64
+
 fn zero_span(start: u64, end: u64)
     if start >= end
         return
@@ -13725,6 +13902,9 @@ fn boot_guest() -> i64
     let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, planted.base)
         Some(sp) => sp
         None => return stop()
+    # Both first-process layouts keep AT_RANDOM's bytes at the top of the page.
+    if not host_random(page[PAGE as i64 - AT_RANDOM_BYTES..PAGE as i64])
+        return stop()
     g_tables = tables
     let kept: Option<u64> = user_gpa(planted.entry, 1)
     match kept
@@ -13795,9 +13975,9 @@ pub fn enter_user(rip: u64, user_stack: u64)
 [[naked]]
 pub fn lxk_entry()
     asm x86_64:
-        mov $0x18, %eax
-        mov %ax, %ss
-        movabs $0x3FFFF0, %rsp
+        movl $0x18, %eax
+        movw %ax, %ss
+        movabsq $0x3FFFF0, %rsp
         call lxk_main
         jmp lxk_entry
 
@@ -13997,24 +14177,24 @@ pub fn fault_to_user()
 [[naked]]
 pub fn lxk_vcpu_entry()
     asm x86_64:
-        mov $0x18, %eax
-        mov %ax, %ss
+        movl $0x18, %eax
+        movw %ax, %ss
         movl $0xC0000101, %ecx
         rdmsr
         orl %edx, %eax
         jnz 1f
-        movabs $0x103200, %r8
+        movabsq $0x103200, %r8
         movq (%r8), %rax
         movq $-1, (%r8)
         andq $3, %rax
         shlq $12, %rax
-        movabs $0x104000, %rdx
+        movabsq $0x104000, %rdx
         addq %rdx, %rax
         movq %rax, %rdx
         shrq $32, %rdx
         wrmsr
         1:
-        movabs $0x103100, %rax
+        movabsq $0x103100, %rax
         lidt (%rax)
         movq %gs:0xF8, %rsp
         call lxk_on_resume

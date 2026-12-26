@@ -18,7 +18,7 @@ import vm.vmx_ctl {
     VMX_WANT_EXIT, VMX_WANT_ENTRY, VMX_WANT_PROC, VMX_WANT_PROC2, VMX_F_GUEST_RIP,
     VMX_F_EXIT_REASON, VMX_F_INSTR_ERROR, VMX_F_EPTP, VMX_F_LINK, VMX_F_HOST_RIP,
     VMX_F_EXIT_LEN, VMX_EXIT_VMCALL, VMX_AR_CODE, VMX_AR_TSS, VMX_AR_UNUSABLE,
-    VMX_TR_LIMIT, vmx_guest_cpuid, VmcsRetire, vmcs_retire, VmcsPark, VMCS_PARK_CAP,
+    VMX_TR_LIMIT, vmx_guest_cpuid, VMX_PROC2_RDTSCP, VmcsRetire, vmcs_retire, VmcsPark, VMCS_PARK_CAP,
 }
 
 import vm.inject { Delivery, EventKind, vmx_irq }
@@ -29,6 +29,11 @@ const GUEST_GPA: u64 = 0x100000
 const CPUID_OSXSAVE: u32 = 0x800_0000
 const CR4_OSXSAVE: u64 = 0x4_0000
 const CR4_LX_STUB: u64 = 0x620              # PAE, OSFXSR, OSXMMEXCPT: lx's guest
+# CPUID.80000001h:EDX[27] RDTSCP, which raises #UD in a VMX guest unless
+# secondary control bit 3 enables it (SDM Vol. 3C, 25.3).
+const CPUID_RDTSCP: u32 = 0x800_0000
+const LEAF_EXT: u32 = 0x8000_0001
+const PROC2_EPT: u32 = 0x82                 # EPT and unrestricted guest, no RDTSCP
 
 fn host_leaf(ecx: u32) -> CpuidRegs
     CpuidRegs { eax: 0x806C1, ebx: 0x100800, ecx: ecx, edx: 0xBFEBFBFF }
@@ -37,20 +42,43 @@ fn host_leaf(ecx: u32) -> CpuidRegs
 # has: one that does uses XGETBV and takes #UD.
 [[test]]
 fn test_vmx_guest_cpuid_osxsave_follows_the_guest_cr4() -> i32
-    let off: CpuidRegs = vmx_guest_cpuid(1, host_leaf(0xFFFA_3203 | CPUID_OSXSAVE), CR4_LX_STUB)
+    let off: CpuidRegs = vmx_guest_cpuid(1, host_leaf(0xFFFA_3203 | CPUID_OSXSAVE), CR4_LX_STUB, VMX_WANT_PROC2)
     assert (off.ecx & CPUID_OSXSAVE) == 0, "guest CR4 has no OSXSAVE"
     assert off.ecx == (0xFFFA_3203 & (CPUID_OSXSAVE ^ 0xFFFF_FFFF)), "the other ECX bits stay"
     assert off.eax == 0x806C1 and off.ebx == 0x100800, "EAX and EBX stay"
     assert off.edx == 0xBFEBFBFF, "EDX stays"
-    let on: CpuidRegs = vmx_guest_cpuid(1, host_leaf(0x1203), CR4_LX_STUB | CR4_OSXSAVE)
+    let on: CpuidRegs = vmx_guest_cpuid(1, host_leaf(0x1203), CR4_LX_STUB | CR4_OSXSAVE, VMX_WANT_PROC2)
     assert on.ecx == (0x1203 | CPUID_OSXSAVE), "guest CR4 has OSXSAVE"
     0
 
 [[test]]
 fn test_vmx_guest_cpuid_other_leaves_pass_through() -> i32
-    let leaf7: CpuidRegs = vmx_guest_cpuid(7, host_leaf(CPUID_OSXSAVE), CR4_LX_STUB)
+    let leaf7: CpuidRegs = vmx_guest_cpuid(7, host_leaf(CPUID_OSXSAVE), CR4_LX_STUB, PROC2_EPT)
     assert leaf7.ecx == CPUID_OSXSAVE, "bit 27 means OSXSAVE only in leaf 1"
-    assert leaf7.edx == 0xBFEBFBFF
+    assert leaf7.edx == 0xBFEBFBFF, "EDX bit 27 means RDTSCP only in leaf 80000001h"
+    0
+
+# A Go program reads RDTSCP in CPUID and runs it in runtime.cputicks: the
+# bit is the host's only when the guest may execute the instruction.
+[[test]]
+fn test_vmx_guest_cpuid_rdtscp_follows_the_secondary_controls() -> i32
+    let host: CpuidRegs = CpuidRegs { eax: 0, ebx: 0, ecx: 0x121, edx: 0x2410_0800 | CPUID_RDTSCP }
+    let off: CpuidRegs = vmx_guest_cpuid(LEAF_EXT, host, CR4_LX_STUB, PROC2_EPT)
+    assert (off.edx & CPUID_RDTSCP) == 0, "RDTSCP not enabled: not reported"
+    assert off.edx == 0x2410_0800, "the other EDX bits stay"
+    assert off.ecx == 0x121, "ECX stays"
+    let on: CpuidRegs = vmx_guest_cpuid(LEAF_EXT, host, CR4_LX_STUB, PROC2_EPT | VMX_PROC2_RDTSCP)
+    assert on.edx == host.edx, "RDTSCP enabled: the host's bit"
+    let none: CpuidRegs = CpuidRegs { eax: 0, ebx: 0, ecx: 0, edx: 0x800 }
+    let absent: CpuidRegs = vmx_guest_cpuid(LEAF_EXT, none, CR4_LX_STUB, PROC2_EPT | VMX_PROC2_RDTSCP)
+    assert absent.edx == 0x800, "a host without RDTSCP reports none"
+    0
+
+[[test]]
+fn test_vmx_wants_rdtscp_enabled() -> i32
+    assert (VMX_WANT_PROC2 & VMX_PROC2_RDTSCP) == VMX_PROC2_RDTSCP, "bit 3 is asked for"
+    let allow_none: u64 = 0x0000_0082_0000_0000
+    assert (vmx_adjust(VMX_WANT_PROC2, allow_none) & VMX_PROC2_RDTSCP) == 0, "a CPU that forbids it drops it"
     0
 
 # SDM 25.11.1: a CPU in VMX operation may write an active VMCS back to its
@@ -123,7 +151,7 @@ fn test_vmx_adjust_keeps_must_bits_and_drops_the_rest() -> i32
     assert (VMX_WANT_EXIT & 0x200) == 0x200, "the host exit word asks for long mode"
     assert (VMX_WANT_ENTRY & 0x200) == 0, "the entry word does not"
     assert VMX_WANT_PROC == 0x90000080, "secondary controls, MSR bitmaps and HLT exiting"
-    assert VMX_WANT_PROC2 == 0x82, "EPT and unrestricted guest"
+    assert VMX_WANT_PROC2 == 0x8A, "EPT, RDTSCP and unrestricted guest"
     assert VMX_WANT_PIN == 0x9, "external interrupts and NMIs exit the guest"
     assert (VMX_WANT_EXIT & 0x8000) == 0, "an exit leaves the interrupt pending, unacknowledged"
     0

@@ -1,0 +1,139 @@
+# The strings an execve hands the new image, packed end to end.
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.execwords { ExecWords, WORDS_BYTES, WORDS_CAP }
+
+var g_words: ExecWords
+var g_long: [1000]u8
+
+[[test_helper]]
+fn word_is(words: @ExecWords, i: i64, text: StrView) -> bool
+    match words.word(i)
+        Some(w) => w.eq(text)
+        None => false
+
+[[test_helper]]
+fn long_word() -> StrView
+    for i in 0..1000
+        g_long[i] = 'x'
+    g_long[0] = 'K'
+    g_long[1] = '='
+    let all: [u8] = @g_long
+    strview_from_bytes(all[0..1000])
+
+[[test_helper]]
+fn script_words(words: @&ExecWords)
+    words.clear()
+    assert words.push("/bin/script")
+    assert words.push("a")
+    assert words.push("b")
+    words.seal_args()
+    assert words.push("E=1")
+
+[[test]]
+fn test_words_keep_arguments_then_variables() -> i32
+    g_words.clear()
+    assert g_words.push("ls")
+    assert g_words.push("/test")
+    g_words.seal_args()
+    assert g_words.push("HOME=/home/harland")
+    assert g_words.count() == 3
+    assert g_words.args() == 2
+    assert word_is(@g_words, 0, "ls")
+    assert word_is(@g_words, 1, "/test")
+    assert word_is(@g_words, 2, "HOME=/home/harland")
+    assert g_words.word(3).is_none(), "past the last"
+    let bytes: [u8] = g_words.bytes()
+    assert bytes.len == 3 + 6 + 19, "each string has its NUL"
+    assert bytes[2] == 0 and bytes[8] == 0 and bytes[27] == 0
+    assert g_words.start_of(1) == 3 and g_words.start_of(2) == 9
+    0
+
+[[test]]
+fn test_a_string_written_in_spare_is_committed() -> i32
+    g_words.clear()
+    let room: [u8] = g_words.spare()
+    assert room.len == WORDS_BYTES - 1, "the NUL has its byte"
+    room[0] = 'a'
+    room[1] = 'b'
+    room[2] = 'c'
+    assert g_words.commit(3)
+    assert word_is(@g_words, 0, "abc")
+    assert not g_words.commit(WORDS_BYTES), "longer than the room"
+    0
+
+[[test]]
+fn test_a_kilobyte_variable_fits_and_the_total_is_bounded() -> i32
+    g_words.clear()
+    assert g_words.push("terraform-provider-random")
+    g_words.seal_args()
+    let cert: StrView = long_word()
+    var n: i64 = 0
+    while g_words.push(cert)
+        n += 1
+    assert n == (WORDS_BYTES - 26) / 1001, "the total is the bound, not each string"
+    assert word_is(@g_words, 1, cert)
+    assert g_words.count() == n + 1, "a refused push stores nothing"
+    0
+
+[[test]]
+fn test_the_count_is_bounded() -> i32
+    g_words.clear()
+    for i in 0..WORDS_CAP
+        assert g_words.push("x")
+    assert not g_words.push("x"), "one past WORDS_CAP"
+    assert g_words.count() == WORDS_CAP
+    0
+
+[[test]]
+fn test_a_script_puts_its_interpreter_first() -> i32
+    script_words(@&g_words)
+    let lead: [3]StrView = ["/bin/sh", "-e", "/bin/script"]
+    assert g_words.splice_front(1, @lead)
+    assert g_words.args() == 5 and g_words.count() == 6
+    assert word_is(@g_words, 0, "/bin/sh")
+    assert word_is(@g_words, 1, "-e")
+    assert word_is(@g_words, 2, "/bin/script")
+    assert word_is(@g_words, 3, "a")
+    assert word_is(@g_words, 4, "b")
+    assert word_is(@g_words, 5, "E=1")
+    0
+
+[[test]]
+fn test_a_shorter_lead_moves_the_rest_down() -> i32
+    script_words(@&g_words)
+    let lead: [1]StrView = ["x"]
+    assert g_words.splice_front(3, @lead)
+    assert g_words.args() == 1 and g_words.count() == 2
+    assert word_is(@g_words, 0, "x")
+    assert word_is(@g_words, 1, "E=1")
+    assert g_words.bytes().len == 6
+    0
+
+[[test]]
+fn test_no_arguments_takes_the_path() -> i32
+    g_words.clear()
+    g_words.seal_args()
+    assert g_words.push("E=1")
+    let lead: [1]StrView = ["/bin/true"]
+    assert g_words.splice_front(0, @lead)
+    assert g_words.args() == 1
+    assert word_is(@g_words, 0, "/bin/true")
+    assert word_is(@g_words, 1, "E=1")
+    0
+
+[[test]]
+fn test_a_splice_that_does_not_fit_changes_nothing() -> i32
+    script_words(@&g_words)
+    let lead: [1]StrView = ["x"]
+    assert not g_words.splice_front(4, @lead), "more than the arguments"
+    let cert: StrView = long_word()
+    while g_words.push(cert)
+        pass
+    let used: i64 = g_words.bytes().len
+    let big: [2]StrView = [cert, cert]
+    assert not g_words.splice_front(1, @big), "past WORDS_BYTES"
+    assert g_words.bytes().len == used
+    assert word_is(@g_words, 0, "/bin/script")
+    0
