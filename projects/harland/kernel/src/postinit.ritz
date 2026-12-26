@@ -70,17 +70,17 @@ import drivers.virtio.blk {
 }
 import net.ring { RxWait, SeatOpen, ring_seat_open, ring_driver_gone, take_rx, ring_seat_object, ring_driver_registered, ring_rx_rejects, ring_tx_full_yields, ring_endpoint_fails }
 import driver_abi.spsc { FrameBytes }
-import net.stack { net_ring_select, net_send, net_is_ready, net_stack_init, net_poll, net_wait_rx, net_configure_dhcp, net_is_configured, net_device_type, net_on_ring }
-import net.stack { net_link_up }
-import net.ip { ip_get_gateway, ip_get_our_addr, ip_print_config }
+import net.stack {
+    Pinged, TxError, net_address_octets, net_echo_log, net_echo_reply_count,
+    net_echo_request_count, net_gateway, net_is_configured, net_is_ready,
+    net_lease_ask, net_link_up, net_on_ena, net_on_ring, net_ping,
+    net_ping_reply_count, net_poll, net_print_config, net_resolve, Resolved,
+    net_ring_select, net_send, net_stack_init, net_wait_rx,
+}
 import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_close }
-import net.icmp { icmp_ping, icmp_distinct_reply_count, icmp_echo_request_count, icmp_echo_reply_sent_count, icmp_set_echo_log }
-import net.dhcp { dhcp_awaiting_offer, dhcp_retransmit_discover }
 import net.dhcp_window { DHCP_LINK_POLL_US, DHCP_LINK_WAIT_US, DHCP_PING_AFTER_US }
 import net.dhcp_window { DHCP_PING_RETRY_US, DHCP_WINDOW_US, link_wait_over }
 import net.dhcp_window { retry_at_us, retry_due, window_over }
-import net.arp { arp_cache_lookup, arp_send_request }
-import drivers.netdev { NETDEV_TYPE_ENA }
 import loader.elf { test_elf_loader }
 import syscall.runtime.memory {
     munmap_self_test, mmap_failure_self_test, mmap_overlap_self_test, mmap_cursor_self_test,
@@ -2482,10 +2482,10 @@ fn shm_retire_self_test() -> bool
 #     is clear and the object is reclaimed.
 #   * Overfull: the stub's RX write_idx 257 closes the endpoint and marks
 #     the stub (PROC_REAP_STATUS); pid 1 is not the one that exits.
-#   * TX: net_send (net_via_ring) publishes RING_TX_FRAMES frames, more
+#   * TX: net_send (the NIC is the ring) publishes RING_TX_FRAMES frames, more
 #     than the ring holds, so a full ring yields to the stub, which checks
-#     each one. Once it has exited, net_send is Errno.NoDev, net_poll 0 and
-#     net_wait_rx NoDriver.
+#     each one. Once it has exited, net_send is TxError.NoDevice, net_poll
+#     false and net_wait_rx NoDriver.
 #   * Driver gone: ring_driver_gone (driver_quiesce's) makes take_rx
 #     answer NoDriver while the stub is still alive, and closes the seat.
 const DRIVER_STUB_RING_RX: u64 = 30
@@ -2620,16 +2620,20 @@ fn frame_ring_tx() -> bool
     var frame: [60]u8
     for i in 0..60
         frame[i] = 0
+    let wire: [u8] = @frame
     var sent: u64 = 0
     while sent < RING_TX_FRAMES
-        frame[0] = sent as u8
-        if net_send(@frame[0], RING_FRAME_LEN) != 0
+        wire[0] = sent as u8
+        if net_send(wire[0..RING_FRAME_LEN as i64]).is_err()
             break
         sent = sent + 1
     let full: bool = ring_tx_full_yields() > yields
     let status: i64 = drv_stub_status(pid)
-    let nodev: bool = net_send(@frame[0], RING_FRAME_LEN) == Errno.NoDev as i32
-    let quiet: bool = net_poll() == 0 and ring_no_driver(net_wait_rx(deadline_after_us(RING_QUIET_US)))
+    let nodev: bool = match net_send(wire[0..RING_FRAME_LEN as i64])
+        Ok(_) => false
+        Err(why) => why == TxError.NoDevice
+    let polled: bool = net_poll()
+    let quiet: bool = not polled and ring_no_driver(net_wait_rx(deadline_after_us(RING_QUIET_US)))
     let ready: bool = net_is_ready()
     net_ring_select(false)
     let reclaimed: bool = not shm_exists(obj)
@@ -3081,33 +3085,38 @@ const NET_TX_BURST_GROUP: u32 = 4
 # each poll is a short net_wait_rx, which parks pid 1 until a frame or
 # its deadline. The poll caps are the same.
 fn network_tx_burst()
+    let gateway: u32 = match net_gateway()
+        Some(g) => g
+        None =>
+            klog("[net] TX burst: the lease names no gateway\n")
+            return
     let ring: bool = net_on_ring()
     if ring
         enable_interrupts()
-    let gateway: *u8 = ip_get_gateway()
-    var mac: [6]u8
-    var tries: i32 = 0
-    while arp_cache_lookup(gateway, @mac[0]) < 0 and tries < 50
-        arp_send_request(gateway)
-        var p: i32 = 0
-        while p < 100
-            burst_poll(ring)
-            p = p + 1
-        tries = tries + 1
-    if arp_cache_lookup(gateway, @mac[0]) < 0
-        klog("[net] TX burst: gateway never answered ARP\n")
+    # The first net_resolve asks ARP; the polls repeat the request each
+    # second until the gateway answers or the wait runs out.
+    let resolve_by: u64 = deadline_after_us(NET_BURST_RESOLVE_US)
+    var way: Resolved = net_resolve(gateway)
+    while way == Resolved.Resolving and not deadline_passed(resolve_by)
+        burst_poll(ring)
+        way = net_resolve(gateway)
+    if way != Resolved.Known
+        if way == Resolved.Failed
+            klog("[net] TX burst: no way to the gateway\n")
+        else
+            klog("[net] TX burst: gateway never answered ARP\n")
         if ring
             disable_interrupts()
         return
 
-    let base: u32 = icmp_distinct_reply_count()
+    let base: u32 = net_ping_reply_count()
     var sent: u32 = 0
     var n: u32 = 0
     while n < NET_TX_BURST
         var g: u32 = 0
         var group_sent: u32 = 0
         while g < NET_TX_BURST_GROUP and n < NET_TX_BURST
-            if icmp_ping(gateway) == 0
+            if net_ping(gateway) == Pinged.Sent
                 group_sent = group_sent + 1
             g = g + 1
             n = n + 1
@@ -3116,7 +3125,7 @@ fn network_tx_burst()
             sched_yield()
         # Wait (bounded) for this group's replies
         var polls: i32 = 0
-        while icmp_distinct_reply_count() - base < sent and polls < 2000
+        while net_ping_reply_count() - base < sent and polls < 2000
             if ring
                 burst_poll(true)
             else
@@ -3136,8 +3145,12 @@ fn network_tx_burst()
     klog("/")
     klog_dec(NET_TX_BURST as i64)
     klog(" replies=")
-    klog_dec((icmp_distinct_reply_count() - base) as i64)
+    klog_dec((net_ping_reply_count() - base) as i64)
     klog("\n")
+
+# How long the burst waits for the gateway's MAC: ARP's three one-second
+# repeats and its give-up, with a second to spare.
+const NET_BURST_RESOLVE_US: u64 = 5000000
 
 # One poll of the burst: on the ring, wait up to NET_BURST_WAIT_US for a
 # frame (pid 1 parks; the driver runs), else net_poll.
@@ -3178,10 +3191,10 @@ fn wait_for_link()
         klog_dec(DHCP_LINK_WAIT_US as i64)
         klog(" us; trying DHCP anyway\n")
 
-# Poll for the DHCP window: retransmit DISCOVER with backoff while selecting
-# a server, then ping the gateway once the lease is bound. A boot whose link
-# was up at once ends it as soon as both are done, so the wider bound costs
-# a healthy boot nothing.
+# Poll for the DHCP window: ask for the lease again with backoff until it
+# is bound (the DISCOVER, then the REQUEST for its OFFER), then ping the
+# gateway. A boot whose link was up at once ends it as soon as both are
+# done, so the wider bound costs a healthy boot nothing.
 fn run_dhcp_window()
     let start_ns: u64 = time_ns()
     let window_end: u64 = deadline_after_us(DHCP_WINDOW_US)
@@ -3191,15 +3204,15 @@ fn run_dhcp_window()
     var retries: i64 = 0
     var retry_armed: bool = true
     while not window_over(us_since(start_ns), net_is_configured(), ping_sent == 1)
-        # Retransmit DISCOVER with backoff while still selecting a server:
-        # one sent before the link was up must not cost the boot its lease.
+        # Ask again with backoff until the lease is bound: a message sent
+        # before the link was up, or lost on it, must not cost the boot its
+        # lease.
         if retry_armed and retry_due(retries, us_since(start_ns))
-            dhcp_retransmit_discover()
+            net_lease_ask()
             retries = retries + 1
 
         net_poll()
-        # An OFFER started the REQUEST; no more DISCOVERs after it.
-        if not dhcp_awaiting_offer()
+        if net_is_configured()
             retry_armed = false
 
         # The sooner of the window's end, the deferred gateway ping and the
@@ -3229,22 +3242,31 @@ fn run_dhcp_window()
         if net_is_configured() and ping_sent == 0 and deadline_passed(ping_after)
             if arp_pending == 0
                 klog("\n  Got IP! Pinging gateway...\n")
-            let gateway: *u8 = ip_get_gateway()
-            let ping_result: i32 = icmp_ping(gateway)
-            if ping_result < 0
-                # ARP lookup needed, wait for ARP reply
-                arp_pending = 1
-            else
+            if ping_gateway()
                 ping_sent = 1
-                klog("  ICMP echo request sent!\n")
+            else
+                # The gateway's MAC is still being resolved: ping again.
+                arp_pending = 1
+
+# Ping the lease's gateway: true once the echo request has gone out, and
+# for a lease that names no gateway, so the window does not wait for one.
+fn ping_gateway() -> bool
+    let gateway: u32 = match net_gateway()
+        Some(g) => g
+        None =>
+            klog("  The lease names no gateway: nothing to ping\n")
+            return true
+    if net_ping(gateway) != Pinged.Sent
+        return false
+    klog("  ICMP echo request sent!\n")
+    true
 
 # Only called when the boot option asked for it: this probes
 # every NIC driver, so on hardware whose driver is broken it can panic.
 fn network_dhcp_ping(run_net_responder: bool, crash_export: bool)
     # Initialize network stack (includes VirtIO-net driver)
     klog("\n=== Initializing Network Stack ===\n")
-    let net_result: i32 = net_stack_init()
-    if net_result == 0
+    if net_stack_init()
         klog("  Network stack ready!\n")
 
         # Interrupts are on for the self-test window only (the kernel
@@ -3255,7 +3277,7 @@ fn network_dhcp_ping(run_net_responder: bool, crash_export: bool)
         enable_interrupts()
         wait_for_link()
         klog("  Starting DHCP...\n")
-        net_configure_dhcp()
+        net_lease_ask()
         run_dhcp_window()
         disable_interrupts()
 
@@ -3288,7 +3310,7 @@ fn network_dhcp_ping(run_net_responder: bool, crash_export: bool)
 
         if net_is_configured()
             klog("\n  Network configured!\n")
-            ip_print_config()
+            net_print_config()
             # The crash-export boot goes straight to its panic: the TX
             # burst below only exercises queues a successful export already
             # proved.
@@ -3296,7 +3318,7 @@ fn network_dhcp_ping(run_net_responder: bool, crash_export: bool)
                 # The acceptance peer pings this instance; answer it from the
                 # serial log's point of view before the TX burst starts moving
                 # the device's queues.
-                if run_net_responder and net_device_type() == NETDEV_TYPE_ENA
+                if run_net_responder and net_on_ena()
                     network_wait_for_peer_ping()
                 else if run_net_responder
                     network_latency_window()
@@ -3316,8 +3338,8 @@ fn network_dhcp_ping(run_net_responder: bool, crash_export: bool)
 # Keep polling for a peer instance's ping. The QEMU NIC gate has
 # no peer, so this runs only on ENA and only when the boot image carries the
 # \harland\net-responder marker. net_poll answers the peer's ARP request and
-# replies to its ICMP echo request; icmp.ritz logs both, and the counters
-# below are printed so the serial log carries the totals as evidence.
+# replies to its ICMP echo request; net/stack.ritz logs both, and the
+# counters below are printed so the serial log carries the totals as evidence.
 fn network_wait_for_peer_ping()
     klog("\n  Waiting up to 240s for a peer ping...\n")
     let deadline: u64 = deadline_after_us(NET_PEER_PING_WINDOW_US)
@@ -3328,7 +3350,7 @@ fn network_wait_for_peer_ping()
     var grace_deadline: u64 = 0
     while not deadline_passed(deadline)
         net_poll()
-        if icmp_echo_request_count() > 0 and icmp_echo_reply_sent_count() > 0
+        if net_echo_request_count() > 0 and net_echo_reply_count() > 0
             if answered == 0
                 answered = 1
                 grace_deadline = deadline_after_us(5000000)   # 5 seconds
@@ -3336,11 +3358,11 @@ fn network_wait_for_peer_ping()
                 break
         delay_us(1000)
 
-    if icmp_echo_request_count() > 0
+    if net_echo_request_count() > 0
         klog("[net] peer ping: requests=")
-        klog_dec(icmp_echo_request_count() as i64)
+        klog_dec(net_echo_request_count() as i64)
         klog(" replies=")
-        klog_dec(icmp_echo_reply_sent_count() as i64)
+        klog_dec(net_echo_reply_count() as i64)
         klog("\n")
     else
         klog("[net] peer ping: no echo request within 240s\n")
@@ -3354,12 +3376,11 @@ fn network_wait_for_peer_ping()
 # per-echo [icmp] lines are off for the window, as netd logs none.
 fn network_latency_window()
     let owner: StrView = if net_on_ring() then "kernel-ring" else "in-kernel"
-    let req0: u32 = icmp_echo_request_count()
-    let rep0: u32 = icmp_echo_reply_sent_count()
-    let ours: *u8 = ip_get_our_addr()
-    let mark: LatencyMark = latency_open(owner, [*ours, *(ours + 1), *(ours + 2), *(ours + 3)], NET_LATENCY_WINDOW_US)
+    let req0: u32 = net_echo_request_count()
+    let rep0: u32 = net_echo_reply_count()
+    let mark: LatencyMark = latency_open(owner, net_address_octets(), NET_LATENCY_WINDOW_US)
     let window_end: u64 = deadline_after_us(NET_LATENCY_WINDOW_US)
-    icmp_set_echo_log(false)
+    net_echo_log(false)
     enable_interrupts()
     while not deadline_passed(window_end)
         net_poll()
@@ -3367,14 +3388,14 @@ fn network_latency_window()
             RxWait.NoDriver => break
             _ => pass
     disable_interrupts()
-    icmp_set_echo_log(true)
+    net_echo_log(true)
     latency_close(owner, mark)
     klog("[net-latency] echoes owner=")
     klog(owner)
     klog(" requests=")
-    klog_dec((icmp_echo_request_count() - req0) as i64)
+    klog_dec((net_echo_request_count() -% req0) as i64)
     klog(" replies=")
-    klog_dec((icmp_echo_reply_sent_count() - rep0) as i64)
+    klog_dec((net_echo_reply_count() -% rep0) as i64)
     klog("\n")
 
 # Switch the NVMe controllers nvme_probe found at boot (polled: the APIC was

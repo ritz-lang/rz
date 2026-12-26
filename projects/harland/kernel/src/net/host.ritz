@@ -1,0 +1,448 @@
+# net/host.ritz - the kernel's own IPv4 host, on netstack's codecs
+#
+# The kernel speaks IPv4 itself in three places: the boot self-test (a DHCP
+# lease, a gateway ping and a TX burst), the panic-time crash export, and a
+# NIC no service owns yet (ENA), which answers a peer's ping. This is that
+# host: a lease, an ARP table and an echo responder. Every received frame
+# goes through netstack's parsers before anything in it is used.
+#
+# Nothing here touches a device, a clock or the log. A frame goes in with
+# the caller's time; what comes out names what the frame was and, where an
+# answer is owed, the answer is already written into the caller's buffer.
+# net/stack.ritz owns the NIC, the time and the log lines; the host tests
+# run this module alone.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import driver_abi.link { NetInfo }
+import netstack.arp {
+    ArpEvent, ArpLearn, ArpSend, ArpTable, ARP_BROADCAST_MAC, ARP_HOP_CAP,
+    arp_parse, arp_reply_write, arp_request_write, arp_should_reply,
+}
+import netstack.dhcp {
+    DhcpClient, DhcpRecord, DhcpSend, DhcpState, DhcpTx, DHCP_RETX_JITTER_MS,
+}
+import netstack.ethernet {
+    EthRx, EtherType, MacAddr, SendError, ETH_PAYLOAD_OFF, eth_demux,
+    mac_is_multicast,
+}
+import netstack.icmp {
+    IcmpType, icmp_echo_reply_frame_write, icmp_echo_request_frame_write,
+    icmp_parse, icmp_should_reply,
+}
+import netstack.ipv4 {
+    Ipv4Config, Ipv4Rx, IpProto, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+    IPV4_BROADCAST, IPV4_HEADER_MIN, ipv4_frame_write, ipv4_next_hop,
+    ipv4_parse, ipv4_unconfigured,
+}
+import netstack.udp { UDP_HEADER_LEN, udp_frame_write, udp_header_write, udp_parse }
+
+# Where a UDP datagram and its payload start in an Ethernet frame.
+const UDP_AT: i64 = ETH_PAYLOAD_OFF + IPV4_HEADER_MIN
+const UDP_PAYLOAD_AT: i64 = UDP_AT + UDP_HEADER_LEN
+
+# What a ping sends: this id, and a body counting up from 0.
+const PING_ID: u16 = 1
+const PING_BODY_LEN: i64 = 32
+
+# The DHCP client's own retransmit timer is not run here: the self-test
+# paces what it asks (net/dhcp_window.ritz). This is the `rand` that adds
+# no jitter to the deadline the client still records.
+const NO_JITTER: u32 = DHCP_RETX_JITTER_MS as u32
+
+# Echo sequence numbers below this are told apart (SeqSet).
+pub const SEQ_SET_CAP: i64 = 1024
+const SEQ_WORD_BITS: i64 = 64
+const SEQ_WORDS: i64 = SEQ_SET_CAP / SEQ_WORD_BITS
+
+# Which echo sequence numbers have been answered, one bit each below
+# SEQ_SET_CAP. A NIC that sends one frame twice (its TX buffer overwritten
+# before the device read it) brings the same number back twice, so `count`
+# is the requests that crossed the wire, not the replies that arrived.
+pub struct SeqSet
+    seen: [SEQ_WORDS]u64
+    count: u32
+
+impl SeqSet
+    # Forget every number.
+    pub fn clear(self: @&SeqSet)
+        for i in 0..SEQ_WORDS
+            self.seen[i] = 0
+        self.count = 0
+
+    # Record `seq`. True the first time a number below SEQ_SET_CAP is seen.
+    pub fn note(self: @&SeqSet, seq: u16) -> bool
+        let at: i64 = seq as i64
+        if at >= SEQ_SET_CAP
+            return false
+        let word: i64 = at / SEQ_WORD_BITS
+        let bit: u64 = (1 as u64) << ((at % SEQ_WORD_BITS) as u64)
+        if (self.seen[word] & bit) != 0
+            return false
+        self.seen[word] = self.seen[word] | bit
+        self.count += 1
+        true
+
+# What one received frame was. Where an answer is owed it is already in
+# the caller's buffer, out[0..n], to send; None is an answer `out` could
+# not hold.
+pub enum Heard
+    Ignored                          # not ours, malformed, or nothing this host takes
+    Arp                              # the sender's cached MAC was refreshed or learned
+    ArpAnswered(u32, Option<i64>)    # this sender asked for our address: the reply
+    ArpResolved(u32)                 # the reply a pending next hop was waiting for
+    EchoRequest(u32, Option<i64>)    # a ping from this address: the echo reply
+    EchoReply(u32, u16)              # this address answered our ping with this sequence number
+    DhcpOffer(u32, Option<i64>)      # this address was offered: the REQUEST for it
+    DhcpAck(u32)                     # the lease is bound to this address
+    DhcpNak                          # the server refused: the lease is gone
+
+# The lease message Host.ask_lease wrote: out[0..n], to broadcast.
+pub enum LeaseAsk
+    Discover(i64)                    # no server has answered yet
+    Request(i64)                     # the REQUEST for the offer taken, not yet acknowledged
+
+# Where a ping stands.
+pub enum Ping
+    Echo(i64)                        # the echo request is out[0..n]
+    Ask(i64)                         # the next hop is unresolved: its ARP request is out[0..n]
+    Waiting                          # that ARP request is still unanswered
+    Failed(SendError)                # no lease, no route, or `out` is too small
+
+# Where ARP stands for the way to an address.
+pub enum Resolve
+    Known                            # the next hop's MAC is cached
+    Ask(i64)                         # resolution starts: the ARP request is out[0..n]
+    Waiting                          # a request is still unanswered
+    Failed(SendError)                # no lease, no route, or `out` is too small
+
+# What the one DHCPRELEASE at the frame-seat handoff came to.
+pub enum Release
+    Frame(i64, u32)                  # it is out[0..n], giving up this address
+    NoLease                          # nothing is bound: nothing to release
+    TooSmall                         # `out` cannot hold the frame
+
+# The on-link address a packet goes to, and where ARP stands for it.
+struct Route
+    hop: u32
+    arp: ArpSend
+
+# The first address that is no single station's: the groups from
+# 224.0.0.0, the reserved block above them and the limited broadcast.
+const IPV4_FIRST_GROUP: u32 = 0xE0000000
+
+# Whether `src`, the source a received packet names, can be one other
+# station's address: an answer sent to it then reaches that station and
+# nobody else. Not the unspecified address, a group, a broadcast (the
+# limited one or our prefix's) or our own address.
+fn names_one_station(cfg: Ipv4Config, ours: u32, src: u32) -> bool
+    if src == 0 or src >= IPV4_FIRST_GROUP or src == ours
+        return false
+    match cfg.netmask
+        Some(mask) => mask == IPV4_BROADCAST or src != (ours | (mask ^ IPV4_BROADCAST))
+        None => true
+
+# The kernel's IPv4 host on one link: its lease, its neighbours and the
+# pings it has sent.
+pub struct Host
+    link: NetInfo                    # our MAC and MTU, as the NIC reports them
+    dhcp: DhcpClient
+    cfg: Ipv4Config                  # the address record the client's last step left
+    lease_from: Option<MacAddr>      # the station the lease's ACK came from
+    arp: ArpTable
+    ping_seq: u16                    # the last echo request's sequence number
+    replies: SeqSet                  # the echo replies heard
+
+impl Host
+    # Start over on `link`: no lease, an empty ARP table, no echoes heard.
+    # `xid` is the first DHCP transaction id. A Host is made by declaring
+    # one and calling this.
+    pub fn reset(self: @&Host, link: NetInfo, xid: u32)
+        self.link = link
+        self.dhcp = DhcpClient.new(link.mac, xid)
+        self.cfg = ipv4_unconfigured()
+        self.lease_from = None
+        self.arp.init()
+        self.ping_seq = 0
+        self.replies.clear()
+
+    # The address record: unconfigured until a lease is bound.
+    pub fn config(self: @Host) -> Ipv4Config
+        self.cfg
+
+    # Echo replies to our pings, counted once per sequence number.
+    pub fn distinct_replies(self: @Host) -> u32
+        self.replies.count
+
+    # --- receive ------------------------------------------------------------
+
+    # Take one received frame at `now_ms`. The result says what it was; an
+    # answer, where one is owed, is written to `out`, which must not
+    # overlap `frame`.
+    pub fn receive(self: @&Host, frame: [u8], out: [u8], now_ms: u64) -> Heard
+        let eth = match eth_demux(frame, self.link.mac)
+            Ok(rx) => rx
+            Err(_) => return Heard.Ignored
+        match eth.ethertype
+            EtherType.Arp => self.on_arp(eth.payload, out, now_ms)
+            EtherType.Ipv4 => self.on_ipv4(@eth, out, now_ms)
+            EtherType.Ipv6 => Heard.Ignored
+
+    fn on_arp(self: @&Host, packet: [u8], out: [u8], now_ms: u64) -> Heard
+        let rx = match arp_parse(packet)
+            Ok(r) => r
+            Err(_) => return Heard.Ignored
+        # Without an address no request is for us, and no resolution is
+        # pending: 0.0.0.0 names nobody.
+        let ours = match self.cfg.addr
+            Some(a) => a
+            None => return Heard.Ignored
+        let learned = self.arp.observe(rx, ours, now_ms)
+        if arp_should_reply(rx, ours, true)
+            let reply = arp_reply_write(out, self.link, ours, rx.sender_mac, rx.sender_ip)
+            return Heard.ArpAnswered(rx.sender_ip, reply.ok())
+        match learned
+            ArpLearn.Resolved(_) => Heard.ArpResolved(rx.sender_ip)
+            ArpLearn.Updated => Heard.Arp
+            ArpLearn.Added => Heard.Arp
+            ArpLearn.Ignored => Heard.Ignored
+
+    fn on_ipv4(self: @&Host, eth: @EthRx, out: [u8], now_ms: u64) -> Heard
+        let ip = match ipv4_parse(eth.payload, self.cfg)
+            Ok(p) => p
+            Err(_) => return Heard.Ignored
+        match ip.protocol
+            IpProto.Icmp => self.on_icmp(eth, @ip, out)
+            IpProto.Udp => self.on_udp(eth, @ip, out, now_ms)
+            IpProto.Tcp => Heard.Ignored
+
+    fn on_icmp(self: @&Host, eth: @EthRx, ip: @Ipv4Rx, out: [u8]) -> Heard
+        let msg = match icmp_parse(ip.body)
+            Ok(m) => m
+            Err(_) => return Heard.Ignored
+        match msg.kind
+            IcmpType.EchoReply =>
+                if msg.id != PING_ID
+                    return Heard.Ignored
+                self.replies.note(msg.seq)
+                Heard.EchoReply(ip.src, msg.seq)
+            IcmpType.EchoRequest =>
+                let ours = match self.cfg.addr
+                    Some(a) => a
+                    None => return Heard.Ignored
+                if not icmp_should_reply(msg.kind, ip.dst, eth.dst)
+                    return Heard.Ignored
+                if not names_one_station(self.cfg, ours, ip.src)
+                    return Heard.Ignored
+                # The reply goes to the station the request came from: the
+                # peer when it is on-link, else the router that relayed it.
+                # ARP cannot name that router: on EC2 the VPC relays a
+                # peer's ping and no entry for the peer ever exists. A
+                # request that names a group address as its station gets
+                # no reply: one is never broadcast.
+                if mac_is_multicast(eth.src)
+                    return Heard.Ignored
+                let reply = icmp_echo_reply_frame_write(
+                    out, self.link, eth.src, ours, ip.src, msg.id, msg.seq, msg.body
+                )
+                Heard.EchoRequest(ip.src, reply.ok())
+
+    # UDP is DHCP's server-to-client leg and nothing else.
+    fn on_udp(self: @&Host, eth: @EthRx, ip: @Ipv4Rx, out: [u8], now_ms: u64) -> Heard
+        let udp = match udp_parse(ip.body, ip.src, ip.dst)
+            Ok(u) => u
+            Err(_) => return Heard.Ignored
+        if udp.src_port != DHCP_SERVER_PORT or udp.dst_port != DHCP_CLIENT_PORT
+            return Heard.Ignored
+        let step = match self.dhcp.receive(udp.payload, now_ms, NO_JITTER)
+            Ok(s) => s
+            Err(_) => return Heard.Ignored
+        match step.record
+            DhcpRecord.Write =>
+                self.cfg = self.dhcp.config()
+                self.lease_from = Some(eth.src)
+                return Heard.DhcpAck(self.cfg.addr.unwrap_or(0))
+            DhcpRecord.Clear =>
+                self.cfg = ipv4_unconfigured()
+                self.lease_from = None
+                return Heard.DhcpNak
+            DhcpRecord.Keep => pass
+        # A kept record with something to send is an OFFER taken: the
+        # REQUEST for it.
+        match step.send
+            Some(send) => Heard.DhcpOffer(self.dhcp.offered, self.dhcp_frame(out, send).ok())
+            None => Heard.Ignored
+
+    # --- DHCP ---------------------------------------------------------------
+
+    # Ask for a lease, or ask again for one not yet bound. From Idle the
+    # client starts and its DISCOVER is written. After that the message
+    # still waiting for its answer is written again, with the transaction
+    # id it first went out with (RFC 2131 section 4.1) so a late answer
+    # still matches: the DISCOVER until an OFFER, then the REQUEST until
+    # its ACK. None once the lease is bound, or when `out` cannot hold the
+    # frame.
+    pub fn ask_lease(self: @&Host, out: [u8], now_ms: u64) -> Option<LeaseAsk>
+        if self.dhcp.state == DhcpState.Idle
+            self.dhcp.start(now_ms, NO_JITTER)
+        match self.dhcp.state
+            DhcpState.Selecting =>
+                match self.dhcp_frame(out, DhcpSend.Discover)
+                    Ok(n) => Some(LeaseAsk.Discover(n))
+                    Err(_) => None
+            DhcpState.Requesting =>
+                match self.dhcp_frame(out, DhcpSend.Request)
+                    Ok(n) => Some(LeaseAsk.Request(n))
+                    Err(_) => None
+            DhcpState.Idle => None
+            DhcpState.Bound => None
+            DhcpState.Renewing => None
+            DhcpState.Rebinding => None
+
+    # Give the lease up (RFC 2131 section 4.4.6). Best effort, for the
+    # frame-seat handoff: the frame goes to the station the lease's ACK
+    # came from (the server, or the relay that speaks for it), with no ARP
+    # request and no wait, and the caller sends it once. The lease is
+    # forgotten whatever this returns.
+    pub fn release(self: @&Host, out: [u8]) -> Release
+        self.cfg = ipv4_unconfigured()
+        let tx = match self.dhcp.release(udp_payload_room(out))
+            Ok(t) => t
+            Err(e) =>
+                self.lease_from = None
+                return match e
+                    SendError.Unroutable => Release.NoLease
+                    SendError.TooBig => Release.TooSmall
+        let sent = match self.lease_from
+            Some(mac) =>
+                match self.dhcp_wrap(out, mac, tx)
+                    Ok(n) => Release.Frame(n, tx.src)
+                    Err(_) => Release.TooSmall
+            None => Release.NoLease
+        self.lease_from = None
+        sent
+
+    # One of the client's broadcast messages (a DISCOVER or a REQUEST) as
+    # a whole frame: the payload is written where the frame carries it,
+    # then the headers go around it.
+    fn dhcp_frame(self: @Host, out: [u8], send: DhcpSend) -> Result<i64, SendError>
+        let tx = self.dhcp.payload_write(udp_payload_room(out), send)?
+        self.dhcp_wrap(out, ARP_BROADCAST_MAC, tx)
+
+    # Put UDP (the client port to the server port), IPv4 and Ethernet
+    # headers around the DHCP message `tx` describes, whose bytes are
+    # already at out[UDP_PAYLOAD_AT..]. Ok is the frame length.
+    fn dhcp_wrap(self: @Host, out: [u8], dst_mac: MacAddr, tx: DhcpTx) -> Result<i64, SendError>
+        if out.len < UDP_PAYLOAD_AT
+            return Err(SendError.TooBig)
+        let udp_len = udp_header_write(
+            out[UDP_AT..out.len], tx.src, tx.dst, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, tx.len
+        )?
+        ipv4_frame_write(out, self.link, dst_mac, IpProto.Udp, tx.src, tx.dst, udp_len)
+
+    # A UDP datagram to every station on the link (255.255.255.255), from
+    # our address, or from 0.0.0.0 without a lease. The frame is out[0..n].
+    pub fn broadcast(
+        self: @Host,
+        out: [u8],
+        src_port: u16,
+        dst_port: u16,
+        payload: [u8]
+    ) -> Result<i64, SendError>
+        let src: u32 = self.cfg.addr.unwrap_or(0)
+        udp_frame_write(
+            out, self.link, ARP_BROADCAST_MAC, src, IPV4_BROADCAST, src_port, dst_port, payload
+        )
+
+    # --- ARP and ping -------------------------------------------------------
+
+    # The next hop to `dst` and where ARP stands for it. A hop with no
+    # cached MAC and no request under way gets one started: the caller
+    # sends it.
+    fn route(self: @&Host, dst: u32, now_ms: u64) -> Result<Route, SendError>
+        let hop = ipv4_next_hop(self.cfg, dst)?
+        Ok(Route { hop: hop, arp: self.arp.send(hop, now_ms) })
+
+    # A broadcast ARP request for the on-link address `hop`. The frame is
+    # out[0..n].
+    pub fn arp_request(self: @Host, out: [u8], hop: u32) -> Result<i64, SendError>
+        let ours = match self.cfg.addr
+            Some(a) => a
+            None => return Err(SendError.Unroutable)
+        arp_request_write(out, self.link, ours, hop)
+
+    # Find the way to `dst` before anything is sent to it. A request is
+    # written once per resolution; arp_due repeats it.
+    pub fn resolve(self: @&Host, dst: u32, out: [u8], now_ms: u64) -> Resolve
+        let way = match self.route(dst, now_ms)
+            Ok(r) => r
+            Err(e) => return Resolve.Failed(e)
+        match way.arp
+            ArpSend.Resolved(_) => Resolve.Known
+            ArpSend.Request =>
+                match self.arp_request(out, way.hop)
+                    Ok(n) => Resolve.Ask(n)
+                    Err(e) => Resolve.Failed(e)
+            ArpSend.Queued => Resolve.Waiting
+            ArpSend.Refused => Resolve.Waiting
+
+    # An echo request to `dst`, with the next sequence number, or the ARP
+    # request its next hop still needs. The host holds no packet: after
+    # Ask or Waiting the caller pings again once the hop has answered.
+    pub fn ping(self: @&Host, dst: u32, out: [u8], now_ms: u64) -> Ping
+        let src = match self.cfg.addr
+            Some(a) => a
+            None => return Ping.Failed(SendError.Unroutable)
+        let way = match self.route(dst, now_ms)
+            Ok(r) => r
+            Err(e) => return Ping.Failed(e)
+        match way.arp
+            ArpSend.Resolved(mac) => self.echo(out, mac, src, dst)
+            ArpSend.Request =>
+                match self.arp_request(out, way.hop)
+                    Ok(n) => Ping.Ask(n)
+                    Err(e) => Ping.Failed(e)
+            ArpSend.Queued => Ping.Waiting
+            ArpSend.Refused => Ping.Waiting
+
+    fn echo(self: @&Host, out: [u8], dst_mac: MacAddr, src: u32, dst: u32) -> Ping
+        var body: [PING_BODY_LEN]u8
+        for i in 0..PING_BODY_LEN
+            body[i] = i as u8
+        self.ping_seq = self.ping_seq +% 1
+        let echo = icmp_echo_request_frame_write(
+            out, self.link, dst_mac, src, dst, PING_ID, self.ping_seq, @body
+        )
+        match echo
+            Ok(n) => Ping.Echo(n)
+            Err(e) => Ping.Failed(e)
+
+    # Run ARP's retry timer up to `now_ms`. Each next hop whose request is
+    # due again is written to `due`, for the caller to send arp_request
+    # to; a hop past its last retry is given up on, and the next send to
+    # it starts over. Returns how many hops `due` holds: give it room for
+    # ARP_HOP_CAP, since a hop that does not fit waits for its next retry.
+    pub fn arp_due(self: @&Host, now_ms: u64, due: [u32]) -> i64
+        var events: [ARP_HOP_CAP]ArpEvent
+        let fired = self.arp.poll(now_ms, @events)
+        var n: i64 = 0
+        for i in 0..fired
+            match events[i]
+                ArpEvent.Retry(hop) =>
+                    if n < due.len
+                        due[n] = hop
+                        n += 1
+                ArpEvent.GiveUp(_, _) => pass
+        n
+
+    # True while a request of ours is neither answered nor given up on:
+    # arp_due has work, now or later.
+    pub fn arp_waiting(self: @Host) -> bool
+        self.arp.next_deadline().is_some()
+
+# The part of frame buffer `out` a UDP payload is written to: empty when
+# `out` cannot hold even the headers in front of it.
+fn udp_payload_room(out: [u8]) -> [u8]
+    if out.len < UDP_PAYLOAD_AT
+        return out[0..0]
+    out[UDP_PAYLOAD_AT..out.len]

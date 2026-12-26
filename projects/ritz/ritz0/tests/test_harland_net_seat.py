@@ -7,7 +7,7 @@ self-test window the kernel spawns nothing: it grants netd an address page
 with its ServiceBoot record and enqueues it as ATTACH. netd's ready
 NetPublish commits the snapshot and then waits in the kernel while pid 1,
 still the seat, tries one DHCPRELEASE (no ARP wait, no second TX try),
-stops the stack (net_poll, ip_set_config, ip_set_dns), and closes the seat.
+stops the stack (net_poll, the host's lease and ARP table), and closes the seat.
 netd returns from NetPublish, drains what the kernel left on both rings
 through its own stack, revokes the frame object and starts DHCP from idle.
 The kernel does not copy its lease.
@@ -30,7 +30,7 @@ MAIN = KERNEL_SRC / "main.ritz"
 RING1 = KERNEL_SRC / "net" / "ring1.ritz"
 RING = KERNEL_SRC / "net" / "ring.ritz"
 STACK = KERNEL_SRC / "net" / "stack.ritz"
-DHCP = KERNEL_SRC / "net" / "dhcp.ritz"
+HOST = KERNEL_SRC / "net" / "host.ritz"
 NET_RT = KERNEL_SRC / "syscall" / "runtime" / "net.ritz"
 NETD = HARLAND / "system" / "src" / "netd.ritz"
 
@@ -42,6 +42,12 @@ def _code(path):
 def _fn_body(src, name):
     m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^[^\s)])", src + "\nEND", re.M | re.S)
     assert m, f"no fn {name}"
+    return m.group(0)
+
+
+def _method_body(src, name):
+    m = re.search(rf"^    (?:pub )?fn {name}\(.*?(?=^    (?:pub )?fn |^\S)", src + "\nEND", re.M | re.S)
+    assert m, f"no method {name}"
     return m.group(0)
 
 
@@ -93,15 +99,19 @@ def test_release_then_stack_stop_then_seat_switch_then_netd_resumes():
     between = body[body.index("seat_release()"):body.index("ring_seat_handoff(")]
     assert "return" not in between
     release = _fn_body(_code(RING1), "seat_release")
-    _in_order(release, "dhcp_release_frame(", "ring_send_once(")
+    _in_order(release, "net_release_frame(", "ring_send_once(")
     assert "ring_send(" not in release
 
 
 @pytest.mark.unit
 def test_the_release_waits_for_neither_arp_nor_a_second_tx_slot():
-    rel = _fn_body(_code(DHCP), "dhcp_release_frame")
-    assert "arp_cache_lookup(" in rel
-    assert "arp_send_request(" not in rel and "while" not in rel.split("arp_cache_lookup(")[1]
+    rel = _method_body(_code(HOST), "release")
+    # To the station the lease's ACK came from: ARP is not consulted, no
+    # request goes out and nothing waits.
+    assert "match self.lease_from" in rel
+    for asks in ("self.arp", "arp_request(", "self.route(", "while"):
+        assert asks not in rel, asks
+    assert "net_host.release(out)" in _fn_body(_code(STACK), "net_release_frame")
     once = _fn_body(_code(RING), "ring_send_once")
     assert "sched_yield" not in once and "while" not in once
     assert "Publish.Full => " in once
@@ -109,11 +119,16 @@ def test_the_release_waits_for_neither_arp_nor_a_second_tx_slot():
 
 @pytest.mark.unit
 def test_the_kernel_stops_its_stack_and_copies_no_lease():
-    body = _fn_body(_code(STACK), "net_stack_release")
-    for step in ("net_initialized = false", "net_via_ring = false", "ip_init()", "dhcp_reset()"):
+    assert "host_stop(Nic.Off)" in _fn_body(_code(STACK), "net_stack_release")
+    body = _fn_body(_code(STACK), "host_stop")
+    for step in ("net_nic = nic", "net_host.reset(no_link(), 0)", "net_arp_waiting = false"):
         assert step in body, step
+    # A reset host has no lease and an empty ARP table.
+    reset = _method_body(_code(HOST), "reset")
+    for forgets in ("self.cfg = ipv4_unconfigured()", "self.arp.init(", "DhcpClient.new("):
+        assert forgets in reset, forgets
     handoff = _fn_body(_code(RING1), "net_seat_handoff")
-    for copy in ("ip_get_our_addr", "addr_publish", "NetAddr"):
+    for copy in ("net_address_octets", "addr_publish", "NetAddr"):
         assert copy not in handoff, copy
 
 

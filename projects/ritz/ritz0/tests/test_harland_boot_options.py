@@ -212,8 +212,8 @@ def test_postinit_waits_for_a_peer_ping_only_when_asked():
     wait = _fn_body(code, "network_wait_for_peer_ping")
     assert "net_poll()" in wait
     assert "deadline_after_us" in wait and "deadline_passed" in wait
-    assert "icmp_echo_request_count()" in wait
-    assert "icmp_echo_reply_sent_count()" in wait
+    assert "net_echo_request_count()" in wait
+    assert "net_echo_reply_count()" in wait
     assert "[net] peer ping" in wait
 
 

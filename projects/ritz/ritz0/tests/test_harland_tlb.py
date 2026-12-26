@@ -33,7 +33,7 @@ import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_DEVICE, PTE_ADDR_MASK, vmm_map_pa
 import mm.tlb { TLB_CLEAR, TLB_QUARANTINE, tlb_unmap_on }
 
 var g_mem: [266240]u8
-var g_bm: [32768]u8
+var g_bm: [65536]u8
 
 const VA: u64 = 0x10000000000
 

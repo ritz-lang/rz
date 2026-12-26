@@ -62,7 +62,7 @@ import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_alloc_page, pmm_free_page, pmm_get_free_pages, pmm_get_total_pages }
 
 # A 4 GiB bitmap (the boot paths size theirs from the memory map, #4183).
-var bm: [131072]u8
+var bm: [262144]u8
 
 # mm/pmm.ritz declares the kernel's percpu.ritz cpu_index for its per-CPU
 # frame caches (AGAST #4879): one CPU here.

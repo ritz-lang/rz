@@ -89,9 +89,9 @@ def test_one_apic_bring_up():
 def test_one_unmap_and_free_loop():
     b = _bodies(MEMORY)
     # munmap and every rollback/teardown go through the one helper, which
-    # frees a frame only when the space owned it (vmm_release_page).
+    # frees a frame only when the space owned it (vmm_release_pages).
     assert not _callers(b, "vmm_unmap_page")
-    loops = _callers(b, "vmm_release_page")
+    loops = _callers(b, "vmm_release_pages")
     assert len(loops) == 1, f"unmap-and-free is open-coded in {loops}"
     helper = loops[0]
     # unmap_range is the helper with the file mappings cut out first.

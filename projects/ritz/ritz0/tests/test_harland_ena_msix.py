@@ -13,7 +13,7 @@ spun on its completion until the TSC deadline. Now:
   * ena_admin_wait_completion, with IF=1, sleeps on the management vector
     between checks of the admin CQ (drivers/irq_wait.ritz); with IF=0 (early
     boot) it polls and never hlts;
-  * ena_wait_rx (reached by netdev_wait_rx) unmasks the RX CQ's interrupt
+  * ena_wait_rx (reached by NetDevice.wait_rx) unmasks the RX CQ's interrupt
     and sleeps on its vector until a frame arrives.
 Neither wait parks the process: the driver's queues have no lock across a
 wait.
@@ -280,7 +280,9 @@ def test_ena_waits_sleep_on_their_vector_without_parking(fn):
 
 @pytest.mark.unit
 def test_netdev_wait_rx_reaches_ena():
-    body = _body(NETDEV.read_text(), "netdev_wait_rx")
-    assert re.search(r"NETDEV_TYPE_ENA[\s\S]*\bena_wait_rx\(\)", body), (
-        "netdev_wait_rx does not dispatch an ENA device to ena_wait_rx (AGAST #4581)"
+    text = NETDEV.read_text()
+    start = text.index("    pub fn wait_rx(self: @NetDevice) -> bool")
+    body = text[start : text.index("\n\n", start)]
+    assert re.search(r"NicDriver\.Ena => ena_wait_rx\(\)", body), (
+        "NetDevice.wait_rx does not dispatch an ENA device to ena_wait_rx (AGAST #4581)"
     )

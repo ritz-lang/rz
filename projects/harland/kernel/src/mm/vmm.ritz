@@ -419,11 +419,8 @@ fn owned_leaf(vaddr: u64, leaf: u64) -> bool
     let user_half = vmm_pml4_index(vaddr) < USER_PML4_ENTRIES
     user_half and (leaf & PTE_PRESENT) != 0 and (leaf & PTE_NOT_OWNED) == 0
 
-# `pml4`'s count, and its job's charge, moved by `delta` frames when `leaf`
-# at `vaddr` is its own.
-fn resident_move(pml4: u64, vaddr: u64, leaf: u64, delta: i64)
-    if not owned_leaf(vaddr, leaf)
-        return
+# `pml4`'s count, and its job's charge, moved by `delta` frames of its own.
+fn resident_add(pml4: u64, delta: i64)
     match resident_slot(pml4)
         Some(i) =>
             atomic_fetch_add(@resident_pages[i], delta)
@@ -454,6 +451,12 @@ fn resident_settle(slot: Option<i32>, mapped: bool)
             else
                 g_jobs.uncharge_pages(resident_job[i], 1)
         None => pass
+
+# `pml4`'s count, and its job's charge, moved by `delta` frames when `leaf`
+# at `vaddr` is its own.
+fn resident_move(pml4: u64, vaddr: u64, leaf: u64, delta: i64)
+    if owned_leaf(vaddr, leaf)
+        resident_add(pml4, delta)
 
 # A CPU index that indexes the per-CPU arrays.
 fn vmm_cpu_of(cpu: i32) -> i32
@@ -572,11 +575,8 @@ fn vmm_alloc_table() -> u64
         t = pmm_alloc_page()
     if t == 0
         return 0
-    var i: u64 = 0
-    while i < 512
-        vmm_set_entry(t, i, 0)
-        i = i + 1
-    return t
+    vmm_zero_frame(t)
+    t
 
 # Kernel virtual address of physical address paddr.
 pub fn phys_to_virt(paddr: u64) -> u64
@@ -756,11 +756,8 @@ fn vmm_alloc_low_table() -> u64
         pmm_free_page(t)
         klog("[vmm] physmap: no table page below 1 GiB\n")
         return 0
-    var i: u64 = 0
-    while i < 512
-        vmm_set_entry(t, i, 0)
-        i = i + 1
-    return t
+    vmm_zero_frame(t)
+    t
 
 # Flush one page of the space the walkers edit (vmm_pml4_phys). With PCID
 # that is an individual-address INVPCID for its PCID; the kernel's space, or
@@ -792,36 +789,70 @@ pub fn vmm_flush_tlb_all()
         movq %rax, (%rcx)
         movq %rax, %cr3
 
+# How this CPU drops one space's translations.
+enum SpaceFlush
+    Tagged(u32)     # by the space's PCID
+    Untagged        # PCIDs are on and it has none (the kernel's space, or one
+                    # loaded with a flushing CR3): a kernel half VA may be
+                    # tagged under any PCID, so every PCID goes
+    Loaded          # no PCIDs, and it is the space loaded here
+    Absent          # no PCIDs, and it is not loaded here: it has no entries
+
+impl SpaceFlush
+    fn of(pml4: u64) -> SpaceFlush
+        if g_pcid_enabled
+            let id: u32 = vmm_pcid_of(pml4)
+            if id == 0
+                return SpaceFlush.Untagged
+            return SpaceFlush.Tagged(id)
+        if pml4 == vmm_get_current_pml4()
+            return SpaceFlush.Loaded
+        SpaceFlush.Absent
+
+    # Drop the page at vaddr, in a run of pages that ends with settle. An
+    # untagged space's pages all go at the settle.
+    fn page(self: SpaceFlush, vaddr: u64)
+        match self
+            Tagged(id) => pcid_invpcid(INVPCID_INDIV, id, vaddr)
+            Untagged => pass
+            Loaded => vmm_flush_tlb(vaddr)
+            Absent => pass
+
+    # The run's pages are gone from this CPU; mark the space stale for every
+    # other.
+    fn settle(self: SpaceFlush)
+        match self
+            Tagged(id) =>
+                vmm_pcid_changed(id)
+                vmm_pcid_synced(vmm_cpu(), id)
+            Untagged => pcid_invpcid(INVPCID_ALL, 0, 0)
+            Loaded => pass
+            Absent => pass
+
 # Invalidate this CPU's translations for `pages` pages at `vaddr` in space
 # `pml4`, then mark the space stale for every other CPU. `pages` 0 (or past
 # VMM_INVLPG_MAX) flushes its whole PCID. Without PCID this is the old
 # owner-only flush: a space that is not loaded here has no entries here.
 pub fn vmm_flush_space(pml4: u64, vaddr: u64, pages: u64)
-    if not g_pcid_enabled
-        if pml4 == vmm_get_current_pml4()
-            if pages == 0 or pages > VMM_INVLPG_MAX
+    let whole: bool = pages == 0 or pages > VMM_INVLPG_MAX
+    let flush: SpaceFlush = SpaceFlush.of(pml4)
+    match flush
+        Tagged(id) =>
+            if whole
+                pcid_invpcid(INVPCID_SINGLE, id, 0)
+            else
+                for q in 0..pages
+                    pcid_invpcid(INVPCID_INDIV, id, vaddr + q * PAGE_SIZE)
+            vmm_pcid_changed(id)
+            vmm_pcid_synced(vmm_cpu(), id)
+        Untagged => pcid_invpcid(INVPCID_ALL, 0, 0)
+        Loaded =>
+            if whole
                 vmm_flush_tlb_all()
             else
-                var q: u64 = 0
-                while q < pages
+                for q in 0..pages
                     vmm_flush_tlb(vaddr + q * PAGE_SIZE)
-                    q = q + 1
-        return
-    let id: u32 = vmm_pcid_of(pml4)
-    if id == 0
-        # The kernel's space, or one loaded with a flushing CR3: a kernel
-        # half VA may be tagged under any PCID.
-        pcid_invpcid(INVPCID_ALL, 0, 0)
-        return
-    if pages == 0 or pages > VMM_INVLPG_MAX
-        pcid_invpcid(INVPCID_SINGLE, id, 0)
-    else
-        var q: u64 = 0
-        while q < pages
-            pcid_invpcid(INVPCID_INDIV, id, vaddr + q * PAGE_SIZE)
-            q = q + 1
-    vmm_pcid_changed(id)
-    vmm_pcid_synced(vmm_cpu(), id)
+        Absent => pass
 
 # ============================================================================
 # Page Table Entry Access
@@ -1027,24 +1058,65 @@ pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
 # Unmap a single 4KB page
 # Returns the physical address that was mapped, or 0 if not mapped. An
 # untouched demand page (PTE_DEMAND) is cleared too, and gives 0: it has no
-# frame. The frame may not be the caller's to free: vmm_release_page asks.
+# frame. The frame may not be the caller's to free: vmm_release_pages asks.
 pub fn vmm_unmap_page(vaddr: u64) -> u64
     let leaf: u64 = take_leaf(vmm_pml4_phys(), vaddr)
     if leaf != 0
         vmm_flush_tlb(vaddr)
     leaf & PTE_ADDR_MASK
 
-# Unmap the user page at vaddr and free its frame if the space owned it: a
-# program may have asked for its image where munmap reaches, and a shared
-# frame stays its program's (PTE_IMAGE).
-pub fn vmm_release_page(vaddr: u64)
+# The most pages release_leaves unmaps before it frees their frames.
+const RELEASE_BATCH: u64 = 32
+
+# Unmap the `pages` user pages from vaddr in the walk PML4, mapped or
+# reserved, and free each frame the space owned: a program may have asked
+# for its image where munmap reaches, and a shared frame stays its program's
+# (PTE_IMAGE). Page tables stay. One walk for each RELEASE_BATCH pages of a
+# page table, and none where no table was built: a file mapping may span
+# far more than was ever mapped.
+pub fn vmm_release_pages(vaddr: u64, pages: u64)
     let pml4: u64 = vmm_pml4_phys()
-    let leaf: u64 = take_leaf(pml4, vaddr)
-    if leaf == 0
+    let flush: SpaceFlush = SpaceFlush.of(pml4)
+    let end: u64 = vaddr + pages * PAGE_SIZE
+    var at: u64 = vaddr
+    while at < end
+        at = match vmm_next_table(pml4, at, end)
+            Some(covered) => covered
+            None => return
+        let left: u64 = leaves_left(at, (end - at) / PAGE_SIZE)
+        let count: u64 = if left < RELEASE_BATCH then left else RELEASE_BATCH
+        match vmm_leaf_table_in(pml4, at)
+            Some(table) => release_leaves(pml4, flush, table, at, count)
+            None => pass
+        at += count * PAGE_SIZE
+
+# Clear the `count` leaves from vaddr, which `table` of `pml4` holds, and
+# free the frames the space owned. A frame is freed after its page has left
+# this CPU's TLB, never before.
+fn release_leaves(pml4: u64, flush: SpaceFlush, table: u64, vaddr: u64, count: u64)
+    let first: u64 = vmm_pt_index(vaddr)
+    var frames: [RELEASE_BATCH]u64
+    var owned: i64 = 0
+    var mapped: bool = false
+    for i in 0..count
+        let leaf: u64 = vmm_get_entry(table, first + i)
+        if not leaf_taken(leaf)
+            continue
+        vmm_set_entry(table, first + i, 0)
+        if (leaf & PTE_PRESENT) == 0
+            continue
+        let at: u64 = vaddr + i * PAGE_SIZE
+        flush.page(at)
+        mapped = true
+        if owned_leaf(at, leaf)
+            frames[owned] = leaf & PTE_ADDR_MASK
+            owned += 1
+    if not mapped
         return
-    vmm_flush_space(pml4, vaddr, 1)
-    if owned_leaf(vaddr, leaf)
-        pmm_free_page(leaf & PTE_ADDR_MASK)
+    flush.settle()
+    resident_add(pml4, -owned)
+    for f in 0..owned
+        pmm_free_page(frames[f])
 
 # Clear vaddr's 4 KiB leaf in `pml4`, with no TLB flush: the present leaf
 # that was there, or 0. An untouched demand page is cleared and gives 0: it
@@ -1143,17 +1215,18 @@ pub enum DemandError
     NotDemand       # vaddr holds no untouched demand page
     AtLimit(u64)    # the frame would pass this job's memory limit
 
-const WORDS_PER_PAGE: i64 = 512
 const PTES_PER_TABLE: u64 = 512
+
+# Zero `frames` frames from `phys` through the physmap.
+pub fn vmm_zero_frames(phys: u64, frames: u64)
+    span_from_ptr<u8>(phys_to_virt(phys) as *u8, (frames * PAGE_SIZE) as i64).zero()
 
 # Zero a frame through the physmap before any process can see it: a frame
 # comes back from pmm holding whatever its last owner left, often another
 # process's code or data. Writing it also drops any stale QEMU TCG
 # translation of the frame (a recycled code page).
 pub fn vmm_zero_frame(phys: u64)
-    let words: *u64 = phys_to_virt(phys) as *u64
-    for w in 0..WORDS_PER_PAGE
-        *(words + w) = 0
+    vmm_zero_frames(phys, 1)
 
 # Reserve the 4 KiB page at vaddr in the walk PML4: a not-present leaf with
 # PTE_DEMAND and `flags` (less PTE_PRESENT), building the tables above it.
