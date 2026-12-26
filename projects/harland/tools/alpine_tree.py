@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -78,7 +79,11 @@ def fetch(url, dest):
     if os.path.exists(dest):
         return dest
     print("fetch", url, file=sys.stderr, flush=True)
-    part = dest + ".part"
+    # Two boots' makes can fetch one cache file at once: each writes its own
+    # partial file and renames it over dest, so neither writes into the
+    # other's or finds it renamed away.
+    part = "%s.%d.%d.part" % (dest, os.getpid(), threading.get_ident())
+    error = None                          # the last try's, for the next one
     for attempt in range(FETCH_TRIES):
         if attempt:
             time.sleep(FETCH_BACKOFF * attempt)

@@ -788,13 +788,14 @@ $(BOOT_TAR): initramfs-bin FORCE
 	$(ROOT_POOL) rescue --shell $(INITRAMFS_BIN)/rzsh.elf $@
 
 # The pinned minirootfs, checked against its sha256. Remade when the pin
-# moves; `make alpine-rootfs` names it.
+# moves; `make alpine-rootfs` names it. Two boots' makes can remake it at
+# once in one tree, so the copy is named for its shell's pid and renamed in
+# the same recipe line: neither renames the other's, nor finds it gone.
 alpine-rootfs: $(ALPINE_MINIROOTFS)
 
 $(ALPINE_MINIROOTFS): $(ALPINE_TREE)
 	@mkdir -p $(@D)
-	python3 $(ALPINE_TREE) minirootfs $@.new >/dev/null
-	@mv -f $@.new $@
+	python3 $(ALPINE_TREE) minirootfs $@.$$$$.new >/dev/null && mv -f $@.$$$$.new $@ || { rm -f $@.$$$$.new; exit 1; }
 
 # The minirootfs, fetched and checked, as mkinitramfs arguments.
 print-alpine-file: $(ALPINE_MINIROOTFS)

@@ -551,6 +551,16 @@ class Console:
         out, self.buf = self.buf, b""
         return out
 
+    def fresh_prompt(self, timeout: float) -> bool:
+        """Drop what the guest has said so far and wait for the prompt that
+        an empty line brings: what the next command reads is its own echo
+        and output, not a daemon's line that landed after the last prompt.
+        False on a timeout, a hang-up or a kernel panic/exception."""
+        self._recv()
+        self.buf = b""
+        self.type_line("")
+        return self.expect(PROMPT, timeout) is not None
+
     def type_line(self, line: str) -> None:
         self.type_bytes((line + "\r").encode())
 

@@ -149,6 +149,15 @@ def _text(capsys):
     return out.out + out.err
 
 
+def _pids(fake: "FakeClang") -> list[int]:
+    """The sleeping fake clang's pid and its child's, once it has written
+    both; none before."""
+    try:
+        return [int(p) for p in fake.pids.read_text().split()]
+    except (FileNotFoundError, ValueError):
+        return []
+
+
 def _gone(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat") as f:
@@ -241,9 +250,15 @@ def test_o2_timeout_fires_and_kills_the_process_group(buildpy, fake_clang, pkg,
         target=lambda: result.setdefault("rc", _build(buildpy, monkeypatch, pkg)),
         daemon=True)
     worker.start()
+    # The build reaches its -O2 step only after the stages before it, which
+    # a loaded host slows down: time the kill from the fake clang's start,
+    # its pid file, not from the build's.
+    started = time.monotonic() + 600
+    while worker.is_alive() and len(_pids(fake_clang)) < 2 and time.monotonic() < started:
+        time.sleep(0.1)
     worker.join(30)
     if worker.is_alive():
-        for pid in map(int, fake_clang.pids.read_text().split()):
+        for pid in _pids(fake_clang):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -256,7 +271,7 @@ def test_o2_timeout_fires_and_kills_the_process_group(buildpy, fake_clang, pkg,
     assert rc != 0
     assert buildpy.CLANG_OBJ_FAILURES == 1
     assert "timed out after 2s" in text
-    driver, grandchild = map(int, fake_clang.pids.read_text().split())
+    driver, grandchild = _pids(fake_clang)
     deadline = time.monotonic() + 5
     while not (_gone(driver) and _gone(grandchild)) and time.monotonic() < deadline:
         time.sleep(0.1)

@@ -153,6 +153,38 @@ def test_fetch(alpine, tmp_path):
     ]])
 
 
+def test_two_fetches_of_one_file_at_once(alpine, tmp_path, monkeypatch):
+    """Two boots' makes fetch the same cache file together: neither may
+    write into or rename the other's partial file. Each response is read
+    only once both fetches have opened theirs, so with one shared name the
+    second rename finds it gone and fetches again."""
+    both_open = threading.Barrier(2, timeout=10)
+    calls = []
+
+    class Response(io.BytesIO):
+        def read(self, *args):
+            both_open.wait()
+            return super().read(*args)
+
+    def urlopen(url, timeout=None):
+        calls.append(url)
+        return Response(b"apk bytes")
+
+    monkeypatch.setattr(alpine.urllib.request, "urlopen", urlopen)
+    dest = tmp_path / "pkg.apk"
+    outcome = []
+    workers = [threading.Thread(target=lambda: outcome.append(alpine.fetch("http://origin/pkg.apk", str(dest))),
+                                daemon=True) for _ in range(2)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(20)
+    assert outcome == [str(dest), str(dest)]
+    assert dest.read_bytes() == b"apk bytes"
+    assert len(calls) == 2, "a fetch lost its partial file to the other and fetched again"
+    assert list(tmp_path.glob("*.part")) == []
+
+
 def tgz(members: dict[str, bytes]) -> bytes:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tar:

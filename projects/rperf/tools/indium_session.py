@@ -4,7 +4,7 @@
     indium_session.py LOG TIMEOUT HOST_RPERF -- QEMU_ARGV...
 
 Starts QEMU with COM1 and the HMP monitor on unix sockets, waits for rzsh's
-prompt and netd's DHCP lease, then types:
+prompt, netd's DHCP lease and resolvd's lease servers, then types:
 
   rperf --help ; echo $?             the usage, exit 0
   rperf --help | wc                  the usage is on stdout: wc counts 3 lines
@@ -28,7 +28,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 HARLAND_TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "..", "harland", "tools")
@@ -39,6 +38,8 @@ from shell_session import (  # noqa: E402
 )
 
 N_BYTES = 1048576
+# resolvd's line once it follows the lease (dns/harland/src/resolvd.ritz).
+RESOLVD_LEASE = b"[resolvd] lease servers:"
 SUMMARY = re.compile(r"rperf: (\d+) bytes \d+\.\d{3} s \d+ bits/sec")
 HOST_WAIT = 60.0
 
@@ -208,7 +209,15 @@ def main(argv: list[str]) -> int:
             if NETD_CONFIGURED not in con.seen and con.expect(NETD_CONFIGURED, timeout) is None:
                 print(f"FAIL: netd logged no DHCP lease within {timeout:.0f}s")
                 return 1
-            time.sleep(1.0)          # let the lease line and its prompt redraw land
+            # resolvd logs the lease's servers once it sees them, after netd;
+            # a line of it after the prompt would read as the first
+            # command's output.
+            if RESOLVD_LEASE not in con.seen and con.expect(RESOLVD_LEASE, timeout) is None:
+                print(f"FAIL: resolvd logged no lease servers within {timeout:.0f}s")
+                return 1
+            if not con.fresh_prompt(timeout):
+                print(f"FAIL: no rzsh prompt after the lease within {timeout:.0f}s")
+                return 1
             rc = session(con, mon, rperf, timeout)
             con.type_line("exit")
             tail = con.drain(timeout)

@@ -21,7 +21,8 @@ the framebuffer, not by trusting a process's word.
 
   CONFINED `ls /home` lists the login's own home and nothing else.
   CAPTURE `capture_check --once`: the login captures its own ping.
-  TRACE   `strace -p` on the terminal's own shell prints its syscalls.
+  TRACE   `strace -p` on a job of the terminal's shell prints its calls
+          after the attach, to its Exit(0).
   ALPINE  `linux` makes the Alpine root in that home and shows ash's prompt.
   APK     `apk add NAME` from URL installs the package in that shell.
   RAN     the package runs there, and `exit` brings rzsh's prompt back.
@@ -885,6 +886,10 @@ NO_CAPTURE = "this login may not capture packets"
 NO_MACHINES = "this login may not make virtual machines"
 # What rzsh's `pid` prints.
 SHELL_PID = re.compile(r"PID: (\d+)")
+# A job of the terminal's shell for TRACE (shell_session.py's TRACED): it
+# sleeps long enough for `strace -p` to be typed and attach, then makes calls.
+TRACED_JOB = "rzsh -c 'sleep 10; cd /tmp' &"
+JOB_NOTICE = re.compile(r"\[\d+\] (\d+)")
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
 # The clipboard leg of the edit stage: a terminal's screen copied, pasted at
@@ -5723,18 +5728,21 @@ def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -
 
 
 def _traces(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """TRACE: the terminal's shell, by the pid `pid` prints."""
-    state.send(qmp, type_keys("clear; pid") + " ret")
-    shown = state.wait_screen(qmp, "the shell's pid",
-                              lambda s: any(SHELL_PID.fullmatch(row) for row in _printed_rows(s.lines) or []))
+    """TRACE: a job of the terminal's shell, traced from its prompt. Not the
+    shell itself: it sleeps in one wait for strace, a call under way at the
+    attach, which is not in the trace (docs/TRACING.md), so strace would
+    print nothing. The job sleeps past the attach, then moves."""
+    state.send(qmp, type_keys(f"clear; {TRACED_JOB}") + " ret")
+    shown = state.wait_screen(qmp, "the traced job's notice",
+                              lambda s: any(JOB_NOTICE.fullmatch(row) for row in _printed_rows(s.lines) or []))
     if shown is None:
         return False
-    pid = next(m[1] for row in _printed_rows(shown.lines) if (m := SHELL_PID.fullmatch(row)))
-    event = re.compile(rf"{pid} [A-Z][A-Za-z0-9]* (-?\d+|E[A-Z0-9]+)")
-    if not _type_screen(state, qmp, f"strace -p {pid}", "the shell's syscalls",
-                        lambda s: any(event.fullmatch(row.strip()) for row in s.lines)):
+    pid = next(m[1] for row in _printed_rows(shown.lines) if (m := JOB_NOTICE.fullmatch(row)))
+    if not _type_screen(state, qmp, f"strace -p {pid}", "the job's calls after the attach, to its exit",
+                        lambda s: any("Chdir(" in row for row in s.lines)
+                        and any("Exit(0)" in row for row in s.lines) and s.prompt_ready()):
         return False
-    print("TRACE   a terminal's shell can be traced from its own prompt")
+    print("TRACE   a terminal's job can be traced from its prompt, to its exit")
     return True
 
 
@@ -5870,6 +5878,7 @@ NOT_SHELL_APPS = {
     "open": "asks the session to open a file",
     "prism-open": "asks the session to open a file",
     "vulkan-samples": "asks the session for the GPU and draws in the terminal",
+    "steven": "asks the session for the GPU relay and draws in the terminal",
     "bf": "buddhafinger in the terminal itself",
 }
 # What is typed for an app whose name alone does not start it on something
@@ -6070,7 +6079,8 @@ def _apps_selftest() -> bool:
     app_close_button takes the last line for its own connection or pid."""
     client = ["/w/projects" + DISPLAY_CLIENT_SOURCE, "0"]
     other = ["/w/projects/coreutils/src/ls.ritz", "0"]
-    records = {STAYS_OPEN: [client], "zcalc": [other, client], "ls": [other], "prism-wm": [client]}
+    records = {STAYS_OPEN: [client], "zcalc": [other, client], "ls": [other], "prism-wm": [client],
+               "steven": [other, client]}
     with tempfile.TemporaryDirectory() as tmp:
         for name, sources in records.items():
             (Path(tmp) / f"{name}.elf.manifest.json").write_text(json.dumps({"sources": sources}))

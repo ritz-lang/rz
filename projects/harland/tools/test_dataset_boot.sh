@@ -172,7 +172,7 @@ boot() {
     echo "PASS: boot $n"
 }
 
-UP="[svcd] the system is up"
+UP="reported that the system came up"
 
 boot 1 "mode=services" "dataset: boot 1 PASS" "$UP"
 grep -aqF "[root] system dataset base" "$LOG" || fail "the system did not run from base"
