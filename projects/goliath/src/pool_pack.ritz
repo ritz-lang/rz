@@ -9,7 +9,7 @@
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_open, O_RDONLY, O_CLOEXEC }
 import ritzlib.file_mapping { MappedFile, map_read }
-import ritzlib.fs { Stat, lstat, mode_is_dir, mode_is_file, read_link, stat }
+import ritzlib.fs { Stat, lstat, read_link, stat }
 import ritzlib.fs.walk { Walk, WalkEntry, WalkError, FileType }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
@@ -18,6 +18,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new, string_from, string_with_cap }
 import ritzlib.strview { StrView }
+import ritzlib.sys { FileId }
 import squeeze.tar { TarEntry, TarError, TarKind, TarReader }
 import goliath.import_g1 { Imported }
 import goliath.inode { InodeKind }
@@ -65,9 +66,9 @@ pub fn pack_sources<D: NodeStore + RootSink + RecordStore, A: Space>(
         let st: Stat = match stat(source)
             Ok(s) => s
             Err(e) => return Err(PackError.Unreadable(string_from(source), e))
-        if mode_is_dir(st.st_mode)
+        if st.is_dir()
             pack_dir(v, source, @&done)?
-        else if mode_is_file(st.st_mode)
+        else if st.is_file()
             pack_tar(v, source, @&done)?
         else
             return Err(PackError.Kind(string_from(source)))
@@ -76,29 +77,29 @@ pub fn pack_sources<D: NodeStore + RootSink + RecordStore, A: Space>(
         Err(why) => Err(PackError.Commit(why))
 
 # The files a directory source has seen with more than one name: each
-# (device, inode) and the pool path it was first written to.
+# FileId and the pool path it was first written to.
 struct Seen
     index: HashMap<i64, i64>    # inode -> the entry in `firsts`
     firsts: Vec<SeenFile>
 
 struct SeenFile
-    dev: i64
+    id: FileId
     path: String
 
 impl Seen
     fn new() -> Seen
         Seen { index: hashmap_new<i64, i64>(), firsts: vec_new<SeenFile>() }
 
-    # The pool path the file (dev, ino) was first written to, if it was.
-    fn first(self: @Seen, dev: i64, ino: i64) -> Option<StrView>
-        let at: i64 = self.index.get(ino)?
-        if self.firsts[at].dev != dev
+    # The pool path the file `id` was first written to, if it was.
+    fn first(self: @Seen, id: @FileId) -> Option<StrView>
+        let at: i64 = self.index.get(id.inode)?
+        if not self.firsts[at].id.same(id)
             return None
         Some(self.firsts[at].path.as_view())
 
-    fn add(self: @&Seen, dev: i64, ino: i64, path: StrView)
-        self.index.insert(ino, self.firsts.len())
-        self.firsts.push(SeenFile { dev: dev, path: string_from(path) })
+    fn add(self: @&Seen, id: FileId, path: StrView)
+        self.index.insert(id.inode, self.firsts.len())
+        self.firsts.push(SeenFile { id: id, path: string_from(path) })
 
 fn pack_dir<D: NodeStore + RootSink + RecordStore, A: Space>(
     v: @&Volume<D, A>,
@@ -120,23 +121,26 @@ fn pack_dir<D: NodeStore + RootSink + RecordStore, A: Space>(
         let st: Stat = match lstat(host)
             Ok(s) => s
             Err(e) => return Err(PackError.Unreadable(string_from(host), e))
-        let mode: u32 = st.st_mode as u32 & MODE_MASK
+        let mode: u32 = st.permissions() & MODE_MASK
         match entry.kind
             FileType.Dir =>
                 put_dir(v, path.as_view(), mode)?
                 done.dirs += 1
             FileType.File =>
-                let linked: bool = st.st_nlink > 1
+                let linked: Option<FileId> = if st.link_count() > 1 then st.id() else None
                 var shared: Option<StrView> = None
-                if linked
-                    shared = seen.first(st.st_dev, st.st_ino)
+                match linked
+                    Some(id) => shared = seen.first(@id)
+                    None => pass
                 match shared
                     Some(first) => put_hard_link(v, first, path.as_view())?
                     None =>
-                        let size: u64 = put_host_file(v, host, path.as_view(), mode, st.st_size)?
+                        let bytes: i64 = st.byte_size()
+                        let size: u64 = put_host_file(v, host, path.as_view(), mode, bytes)?
                         done.bytes += size
-                        if linked
-                            seen.add(st.st_dev, st.st_ino, path.as_view())
+                        match linked
+                            Some(id) => seen.add(id, path.as_view())
+                            None => pass
                 done.files += 1
             FileType.Link =>
                 let target: String = match read_link(host)
@@ -185,7 +189,7 @@ fn pack_tar<D: NodeStore + RootSink + RecordStore, A: Space>(
         Err(e) => return Err(PackError.Unreadable(string_from(source), e))
     defer fd.close()
     let size: i64 = match fd.stat()
-        Ok(st) => st.st_size
+        Ok(st) => st.byte_size()
         Err(e) => return Err(PackError.Unreadable(string_from(source), e))
     let mapped: MappedFile = match map_read(@fd, size)
         Ok(m) => m
