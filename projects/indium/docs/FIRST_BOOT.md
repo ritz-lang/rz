@@ -120,6 +120,9 @@ again.
 The data volume is not encrypted by us: there is nobody to type a passphrase.
 Turn EBS encryption on in the AMI's block device mapping.
 
+What else the metadata service tells an instance, and the design for hearing
+that EC2 is about to take it away: [`EC2_METADATA.md`](EC2_METADATA.md).
+
 ## Secrets
 
 Passwords and passphrases live in buffers zeroed on drop. They are in no

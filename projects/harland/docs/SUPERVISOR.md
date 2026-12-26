@@ -13,7 +13,8 @@ onto the S1-S4 cards. Sections 15-25 are the orchestration model (milestone
 O, #7105): service states, dependencies, start on demand, schedules, logs,
 the admin protocol, user services and root-critical ones. Section 26 adds
 services made at runtime from a template, and limits on a service's job
-(milestone H, #7175, for the room host, `indium/docs/ROOM_HOST.md`).
+(milestone H, #7175, for the room host, `indium/docs/ROOM_HOST.md`). Section 27
+is events (#7318): how one service tells others that something happened.
 
 Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 `prism/docs/ELEVATION.md` (the trusted prompt, `sudo`, P1-P5),
@@ -1804,3 +1805,218 @@ seeds into svcd and the console session, and authd into every session, so
 nothing that works today stops. A manifest grants it with `kind = "net"`.
 A room holds it and reaches any host in v1 (H-D4, #7230); narrowing it to
 names is a later card.
+
+## 27. Events
+
+Some news is for more than one service: this machine is about to be taken
+away, a service has failed for good. An **event** is a named fact that one
+service posts to svcd and others hear from it. The first user is the EC2
+metadata watcher (`indium/docs/EC2_METADATA.md`), which learns that a Spot
+instance is being reclaimed two minutes before it is.
+
+None of this is built. E2 (#7323) and E3 (#7324) build it, in release 1.1.
+Three points are Aaron's to decide and are written here as recommended:
+
+| # | Question | Recommended | Card |
+|---|---|---|---|
+| E-D1 | Is an event kept, or only delivered to who is listening? | Kept: its newest value, until it is cleared | #7319 |
+| E-D2 | May an event start a service? | Only a one-shot whose own manifest says so | #7320 |
+| E-D3 | Milestone O and 1.0, or 1.1? | 1.1: nothing in 1.0 hears one | #7321 |
+
+### 27.1 What an event is
+
+| Part | What it is | Who sets it |
+|---|---|---|
+| name | `machine.reclaim`: `[a-z0-9-]` words joined by dots, at most 48 bytes | the manifests |
+| set or clear | whether it is true now | the poster |
+| payload | TOML `key = value` lines, at most 512 bytes; may be empty | the poster |
+| deadline | optional: when the thing happens. The poster says how many ms from now, and svcd keeps it on the boot clock, so no two wall clocks have to agree | the poster |
+| poster | the service's name | svcd, from the poster's capability (§27.2) |
+| when | the wall-clock time and the time since boot | svcd |
+| number | counts this event's changes since boot | svcd |
+
+**Recommended (E-D1, #7319): events are kept.** svcd holds the newest value
+of each until its poster clears it or the machine reboots. A service that
+starts, restarts or is swapped after the post is told what is set before it
+is told anything new, so "is a reclaim pending?" always has an answer.
+
+Kept means the newest value, not a history. A hearer that was busy through
+three changes is sent the third, and the number tells it that it missed two.
+Something that happened and is over ("a scrub finished") is the same thing
+with nobody to clear it: the last one stays readable.
+
+The store is `/run/svcd/events`, written before a change is delivered. A
+restarted svcd reads it back. A poster's exit clears nothing: a watcher that
+crashed has not saved the machine. A poster therefore posts the present
+state of each of its events when it starts, clears included.
+
+### 27.2 Who may post, and who may hear
+
+Two manifest keys, each a list of event names:
+
+```toml
+posts = ["machine.reclaim", "machine.at-risk"]    # in ec2d.toml
+hears = ["machine.reclaim"]                       # in roomd.toml
+```
+
+- **One poster to a name.** When two manifests post one name, neither
+  service starts and the log names both. An installed manifest (§21.5) that
+  posts a name the image already has is refused at the install.
+- **`machine.` names are posted by the image's manifests only.** svcd stops
+  the machine's services on one of them (§27.6), so posting it is authority
+  over the machine.
+- **`svcd.` names are svcd's own.** No manifest may post one.
+- **Hearing is granted too.** A payload is no place for a secret: every
+  hearer can read it.
+- **User manifests have neither key** in v1, and a template may have `hears`.
+- A name in `hears` that nothing posts is logged and ignored, as in `wants`.
+
+**Events ride the service registry (§6, #7021), not the control page.** svcd
+serves a second name, `svcd.events`. `posts`, `hears` and `start_on` seed the
+service one CONNECT capability on it, whose grant word is the service's
+number (§21.3). svcd reads the number the kernel stamped, finds that
+service's manifest, and answers only for the names in it. The request never
+says who is asking, so a service can't post another's event or claim to be
+another.
+
+| Instead | Why not |
+|---|---|
+| the control page (§5.1) | it is one request at a time, asked by svcd and answered by the service. A post goes the other way, and could not go at all while a `Ping` or a swap is unanswered. Its users would all need `control = true` |
+| `svcd.admin` (§21) | the kernel takes the first capability a process holds for a name, and `roomd` already holds one there for its rooms |
+| a registry name for each event | the kernel has 64 names a boot, and a poster would have to serve every hearer itself |
+
+### 27.3 The exchange
+
+Each message is one IPC message, TOML as on `svcd.admin`.
+
+| From | Message | Answer |
+|---|---|---|
+| poster | `post` with the name, the payload and `within_ms` | `passed`, or `refused` and why |
+| poster | `clear` with the name | the same |
+| hearer | `hear` | every event in its `hears` that is set, one at a time, then `current`, then each change as it comes |
+| hearer | `got` | the next one it is owed |
+
+svcd sends a hearer one event and nothing more until it says `got`. It keeps
+one bit for each event a hearer is owed, not a queue, so a hearer that stops
+reading costs svcd nothing and delays nobody else. `current` tells a hearer
+that it has the whole picture and can act on what is absent.
+
+A post equal to what is already kept changes nothing and is not delivered.
+Of several changes to one event within a second, the first goes out at once
+and the last at the end of that second.
+
+`ritzlib.events` has `post`, `clear` and a `Hearing` that waits in the
+caller's wait set beside its other channels. It reconnects as §7.2 says and
+sends `hear` again, which brings the present state with it.
+
+### 27.4 When the hearer isn't there
+
+| The hearer | What happens |
+|---|---|
+| is slow | it gets the newest value when it next says `got` |
+| is hung | the same. A missed `Ping` finds it (§5.3); an event never does |
+| is restarting or being swapped | it hears what is set when it connects |
+| is on demand and not running | nothing. It hears what is set if a connect starts it |
+| is stopped, disabled or `failed` | nothing. An event does not undo `svc stop` |
+| svcd itself restarted | each service reconnects, and svcd still has the store |
+
+svcd does not wait for a hearer, and no post fails because of one.
+
+**Recommended (E-D2, #7320): an event starts only a one-shot that asks for
+it** (§27.5). A connect starts an on-demand service because a client is
+waiting for an answer. Nobody waits on an event, and the events that matter
+most come when the machine is trying to stop services.
+
+### 27.5 What a manifest can have svcd do
+
+| Key | On | svcd |
+|---|---|---|
+| `start_on = [names]` | a one-shot (§19.1) without a `[timer]` | runs it when one of these is set. It does not run at boot, nor on a change to an event already set. A run still going is not doubled, as for a timer |
+| `stop_on = [names]` | a service that is not root-critical | stops it when one of these is set, after what requires it (§16.3), with its own `drain_ms`. It stays stopped while one is set, then starts again if it was running |
+
+svcd records which number of an event it last ran a job for, so a restarted
+svcd does not run it twice. The job may read the event that started it; that
+needs no `hears`.
+
+`stop_on` is for a service that needs longer to finish than a shutdown
+gives. Shutdown has 10 s for everything; a database with `drain_ms = 45000`
+and `stop_on = ["machine.reclaim"]` gets its 45.
+
+`svc start` on a service that `stop_on` holds is refused, naming the event.
+
+### 27.6 What svcd does by itself
+
+**It acts on one event, `machine.reclaim`:** something outside will take the
+machine at the deadline.
+
+1. At once: svcstore syncs the pool (§20.3). The notice may be late or the
+   deadline early, and this makes everything up to now safe.
+2. Hearers, `start_on` jobs and `stop_on` stops use the time until 30 s
+   before the deadline.
+3. 30 s before it, or now if less is left: the shutdown of §16.3, at most
+   10 s.
+4. init syncs once more, says so on the console, and **parks. It does not
+   power off.** To EC2 a power-off from inside is the user stopping the
+   instance, which changes what is billed and whether EC2 starts it again
+   (EC2_METADATA.md). Whoever announced the reclaim does the rest.
+5. If the machine is still there five minutes after the deadline, init
+   reboots, and it comes back in service.
+
+With no deadline, step 3 begins at once. A clear before step 3 calls it off.
+From step 3 on nothing does, because half the services are down.
+
+`machine.reclaim` is the only event with a meaning built into svcd. A
+service that wants the machine stopped for a reason of its own posts nothing:
+it needs POWER, or an operator's `poweroff`.
+
+**It posts two:**
+
+| Event | Set while | Payload |
+|---|---|---|
+| `svcd.failed` | any service is `failed` (§15.1) | their names, as many as fit, and how many there are |
+| `svcd.stopping` | shutdown has begun | why: `poweroff`, `reboot` or `reclaim` |
+
+A finished swap is not one. Whoever asked for it has the verdict, the log has
+the line, and nobody else has a use for it yet.
+
+`svc events` (the `view` right) prints each event that is set: name, payload,
+poster, age, time left, and the hearers that have not said `got`. A poster
+that is `failed` is marked, since what it posted may be out of date.
+
+### 27.7 What it is not
+
+- **Not a message queue.** Values are replaced, not queued. Two services with
+  something to say to each other use a channel, by name (§6).
+- **Not a log.** There is no history; each change is one `[svcd]` line.
+- **Not for apps.** Only services with a manifest in the system set have it.
+- **Not a way to give orders.** An event says what is so. What to do about it
+  is in the hearer's code or manifest.
+
+| Bound | Value | Past it |
+|---|---|---|
+| events declared by all manifests | 64 | the service that declares the 65th does not start |
+| names in each of `posts`, `hears`, `start_on`, `stop_on` | 8 | a parse error |
+| payload | 512 bytes | the post is refused |
+| kept in all | 64 × 512 bytes, 32 KiB | |
+| deliveries of one event to one hearer | 2 a second | changes merge (§27.3) |
+| hearers | one connection a service | the older one is closed |
+
+### 27.8 Threats
+
+| Threat | Defence | What is left |
+|---|---|---|
+| A service posts "the machine is being reclaimed" to stop everything | only the manifest that `posts` it can, and only an image manifest may | a bug in `ec2d`, which is why it holds nothing else |
+| A poster floods | changes merge; an equal post is dropped | svcd still reads each message: one a connection at each wake |
+| A hearer never reads | one unread message, then a bit for each event | it learns late |
+| A payload carries terminal controls | `svc` prints them as `?` (§20.4) | |
+| A secret in a payload | none is put there: EC2 credentials are never an event | review |
+
+### 27.9 Other posters
+
+Listed so the names have a home. None is designed here:
+
+- `machine.power-button`, `machine.lid`: ACPI. The kernel handles no ACPI
+  events today, only the power-off.
+- `machine.battery-low`: ACPI too.
+- `net.link`: up or down, from netd.
+- `storage.degraded`: a pool that lost a disk or found damage, from Goliath.
