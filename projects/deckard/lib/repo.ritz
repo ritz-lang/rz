@@ -27,6 +27,8 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import lib.ownership { Trust }
+import lib.quote { push_shell_quoted }
 import lib.refs.name { HEADS_PREFIX, branch_ref_name }
 
 const GIT_ENTRY: StrView = ".git"
@@ -91,6 +93,7 @@ pub enum RepoError
     GitFileTooLarge(String)     # this `.git` file is over git's size limit
     NotARepository(String)      # this git directory's `commondir` leads nowhere
     GitFileNotARepository(String)   # this `.git` file names no git directory
+    DubiousOwnership(String)    # another user's repository, named by its worktree
 
 impl RepoError
     # One sentence naming what was wrong, in git's words.
@@ -110,6 +113,13 @@ impl RepoError
             # git 2.56 names the file; 2.53 named the directory it leads to.
             GitFileNotARepository(path) =>
                 format_into(@&out, "gitfile does not point to a valid repository: {path.as_view()}")
+            DubiousOwnership(path) =>
+                var quoted: String = string_new()
+                push_shell_quoted(@&quoted, path.as_view())
+                let at: StrView = path.as_view()
+                format_into(@&out, "detected dubious ownership in repository at '{at}'\n")
+                format_into(@&out, "To add an exception for this directory, call:\n\n")
+                format_into(@&out, "\tgit config --global --add safe.directory {quoted.as_view()}")
         out
 
     # The number git prints for this failure to read a `.git` file.
@@ -126,6 +136,7 @@ impl RepoError
             GitFileTooLarge(_) => GITFILE_TOO_LARGE
             NotARepository(_) => GITFILE_NOT_A_REPO
             GitFileNotARepository(_) => GITFILE_NOT_A_REPO
+            DubiousOwnership(_) => GITFILE_NOT_A_REPO
 
 # Where the files of the repository one worktree belongs to are. In the main
 # worktree `git_dir` and `common_dir` are one directory; in a linked worktree
@@ -187,12 +198,18 @@ impl InitError
 # worktree's. Either may be a symbolic link to one, which git follows. A
 # directory with no `.git` that is a git directory itself is a bare
 # repository, as git finds one. Err(NotFound) with no repository up to the
-# root, and the `.git` file's own Err when one is found that leads to no
-# repository.
+# root, the `.git` file's own Err when one is found that leads to no
+# repository, and Err(DubiousOwnership) when the one found is another
+# user's (`Trust.allows`).
 pub fn discover_layout(start: StrView) -> Result<Layout, RepoError>
+    let trust: Trust = Trust.here()
+    discover_layout_trusting(start, @trust)
+
+# `discover_layout` for the user `trust` describes.
+pub fn discover_layout_trusting(start: StrView, trust: @Trust) -> Result<Layout, RepoError>
     var here: StrView = start
     loop
-        match repository_at(here)?
+        match repository_trusted(here, trust)?
             Some(layout) => return Ok(layout)
             None => pass
         let parent: StrView = path_dirname(here)
@@ -203,17 +220,45 @@ pub fn discover_layout(start: StrView) -> Result<Layout, RepoError>
 # The layout of the repository at `dir` itself, the one step of
 # `discover_layout` that looks at a single directory: its `.git`
 # directory or file, or `dir` as a bare repository. Ok(None) when `dir` is
-# neither, and the `.git` file's Err when it leads to no repository.
+# neither, the `.git` file's Err when it leads to no repository, and
+# Err(DubiousOwnership) when the repository is another user's.
 pub fn repository_at(dir: StrView) -> Result<Option<Layout>, RepoError>
+    let trust: Trust = Trust.here()
+    repository_trusted(dir, @trust)
+
+# `repository_at` for the user `trust` describes. The owner of the
+# worktree, its `.git`, the git directory and the shared one is checked
+# before anything a config holds is read.
+pub fn repository_trusted(dir: StrView, trust: @Trust) -> Result<Option<Layout>, RepoError>
     let entry: String = path_join(dir, GIT_ENTRY)
     if leads_to_dir(entry.as_view())
-        return Ok(Some(layout_of(dir, entry)?))
+        let layout: Layout = layout_of(dir, string_from(entry.as_view()))?
+        return Ok(Some(trusted(layout, entry.as_view(), trust)?))
     if leads_to_file(entry.as_view())
         let git_dir: String = read_git_file(entry.as_view())?
-        return Ok(Some(layout_of(dir, git_dir)?))
+        let layout: Layout = layout_of(dir, git_dir)?
+        return Ok(Some(trusted(layout, entry.as_view(), trust)?))
     if is_git_dir(dir)
-        return Ok(Some(bare_layout(dir)?))
+        let layout: Layout = bare_layout(dir)?
+        return Ok(Some(trusted(layout, dir, trust)?))
     Ok(None)
+
+# `layout`, whose `.git` (or, bare, whose own directory) is `entry`, when
+# `trust` allows it. The git and shared directories are checked where they
+# really are, so a link to another user's directory is theirs.
+fn trusted(layout: Layout, entry: StrView, trust: @Trust) -> Result<Layout, RepoError>
+    let git_dir: String = really(layout.git_dir())
+    let common_dir: String = really(layout.common_dir())
+    let paths: []StrView = [layout.worktree(), entry, git_dir.as_view(), common_dir.as_view()]
+    if not trust.allows(layout.worktree(), @paths)
+        return Err(RepoError.DubiousOwnership(string_from(layout.worktree())))
+    Ok(layout)
+
+# Where `path` really is, or `path` itself when it cannot be resolved.
+fn really(path: StrView) -> String
+    match real_path(path)
+        Ok(real) => real
+        Err(_) => string_from(path)
 
 # The layout of the repository containing the current directory.
 pub fn discover_layout_here() -> Result<Layout, RepoError>
@@ -393,7 +438,8 @@ fn refuse_inside_repository(path: StrView) -> Result<(), InitError>
                 # A `.git` file that leads nowhere still holds the place.
                 NotAFile | BadGitFile | NoGitFilePath | GitFileTooLarge =>
                     Err(InitError.AlreadyRepository)
-                NotARepository | GitFileNotARepository => Err(InitError.AlreadyRepository)
+                NotARepository | GitFileNotARepository | DubiousOwnership =>
+                    Err(InitError.AlreadyRepository)
 
 # Create a bare repository at `path`, with `HEAD` on `branch`: `path`
 # itself is the git directory, and appears whole or not at all. Err when

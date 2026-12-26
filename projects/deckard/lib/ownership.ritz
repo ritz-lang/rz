@@ -1,0 +1,161 @@
+# ownership: whether a command may open a repository another user owns.
+#
+# A repository's config can name a command to run (`core.editor`,
+# `core.sshCommand`, `credential.helper`), and discovery walks up to `/`, so
+# another user's `.git` above the current directory would run their command
+# as you. git's rule (CVE-2022-24765): a repository is opened only when the
+# current user owns its files, or when `safe.directory` in the system or
+# global config names it. The repository's own config is never asked, and
+# it is checked before any repository config is read.
+
+import ritzlib.fs { cwd, lstat, real_path }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.os.user { ROOT_USER_ID, user_id }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.config {
+    ConfigSet,
+    ConfigValue,
+    config_set_new,
+    expand_tilde,
+    load_global_config,
+    parse_config_bool,
+}
+
+const SAFE_DIRECTORY: StrView = "safe.directory"
+const EVERY_DIRECTORY: StrView = "*"
+const CURRENT_DIRECTORY: StrView = "."
+const BELOW_SUFFIX: StrView = "/*"
+
+# git's switch for testing the refusal without a second user: set true,
+# every file is another user's.
+const ASSUME_FOREIGN_VAR: StrView = "GIT_TEST_ASSUME_DIFFERENT_OWNER"
+
+# Under root, the user sudo ran the command for: root may open their files.
+const SUDO_USER_VAR: StrView = "SUDO_UID"
+
+const MAX_USER_ID: i64 = 4294967295
+
+# Whose files a repository must be to be opened without `safe.directory`.
+pub struct Trust
+    user: u32                   # the current user
+    sudo_user: Option<u32>      # under root, the user sudo ran for
+    assume_foreign: bool        # every file counts as another user's
+    listed: Option<Vec<String>> # safe.directory's values; None reads system and global config
+
+impl Trust
+    # This process: its user, SUDO_UID under root, and git's test switch,
+    # which counts as set for any value that is not a boolean.
+    pub fn here() -> Trust
+        let user: u32 = user_id()
+        let sudo_user: Option<u32> = if user == ROOT_USER_ID then sudo_user_id() else None
+        let assume_foreign: bool = match env_get(ASSUME_FOREIGN_VAR)
+            Some(text) => parse_config_bool(text).unwrap_or(true)
+            None => false
+        Trust { user: user, sudo_user: sudo_user, assume_foreign: assume_foreign, listed: None }
+
+    # Running as `user`, for whom root under sudo also stands when `user`
+    # is root, with `listed` as the `safe.directory` values in place of
+    # any config's.
+    pub fn as_user(user: u32, sudo_user: Option<u32>, listed: Vec<String>) -> Trust
+        Trust { user: user, sudo_user: sudo_user, assume_foreign: false, listed: Some(listed) }
+
+    # True when the file at `path`, not what a link there leads to, is the
+    # current user's: root's files to root, and SUDO_UID's to root under
+    # sudo. False when it cannot be examined. A file system with no owners
+    # (Harland) makes every file the current user's.
+    pub fn owns(self: @Trust, path: StrView) -> bool
+        if self.assume_foreign
+            return false
+        let owner: u32 = match lstat(path)
+            Ok(st) =>
+                match st.owner_id()
+                    Some(id) => id as u32
+                    None => return true
+            Err(_) => return false
+        if owner == self.user
+            return true
+        if self.user != ROOT_USER_ID
+            return false
+        match self.sudo_user
+            Some(sudo) => owner == sudo
+            None => false
+
+    # True when the current user owns every path in `paths`, or when the
+    # system or global `safe.directory` names `repo`, the path git names
+    # the repository by.
+    pub fn allows(self: @Trust, repo: StrView, paths: [StrView]) -> bool
+        for path in paths
+            if not self.owns(path)
+                return self.listed_safe(repo)
+        true
+
+    # True when `safe.directory` names `repo`. A config that does not
+    # parse names nothing: the refusal stands.
+    fn listed_safe(self: @Trust, repo: StrView) -> bool
+        let checked: String = match real_path(repo)
+            Ok(path) => path
+            Err(_) => string_from(repo)
+        let here: String = match cwd()
+            Ok(path) => path
+            Err(_) => return false
+        var config: ConfigSet = config_set_new()
+        var values: Vec<StrView> = vec_new<StrView>()
+        match self.listed
+            Some(listed) =>
+                for i in 0..listed.len()
+                    values.push(listed[i].as_view())
+            None =>
+                config = match load_global_config()
+                    Ok(set) => set
+                    Err(_) => return false
+                let found: Vec<ConfigValue> = config.get_all(SAFE_DIRECTORY)
+                for i in 0..found.len()
+                    values.push(found[i].as_view())
+        let home: Option<StrView> = env_get("HOME")
+        let named: [StrView] = span_from_vec<StrView>(@values)
+        safe_directory_allows(named, checked.as_view(), here.as_view(), home)
+
+# SUDO_UID as a user id, or None when it is unset or not one.
+fn sudo_user_id() -> Option<u32>
+    let text: StrView = env_get(SUDO_USER_VAR)?
+    let id: i64 = text.parse_i64()?
+    if 0 <= id <= MAX_USER_ID then Some(id as u32) else None
+
+# True when the `safe.directory` values, in the order config gives them,
+# leave the repository at the real path `repo` trusted, as git reads them:
+# `*` trusts every repository and an empty value withdraws what came
+# before; `.` names `here`, a leading `~` is `home`, and a path ending `/*`
+# names every repository below it. Any other path names the repository it
+# leads to; a path that is not absolute names none.
+pub fn safe_directory_allows(
+    values: [StrView],
+    repo: StrView,
+    here: StrView,
+    home: Option<StrView>
+) -> bool
+    var safe: bool = false
+    for value in values
+        if value.is_empty()
+            safe = false
+        else if value.eq(EVERY_DIRECTORY) or names_repository(value, repo, here, home)
+            safe = true
+    safe
+
+fn names_repository(value: StrView, repo: StrView, here: StrView, home: Option<StrView>) -> bool
+    let expanded: String = expand_tilde(value, home)
+    let written: StrView = expanded.as_view()
+    let allowed: StrView = if written.eq(CURRENT_DIRECTORY) then here else written
+    if not allowed.starts_with("/")
+        return false
+    if allowed.ends_with(BELOW_SUFFIX)
+        return repo.starts_with(allowed.take(allowed.len - 1))
+    if allowed.eq(repo)
+        return true
+    match real_path(allowed)
+        Ok(real) => real.as_view().eq(repo)
+        Err(_) => false

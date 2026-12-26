@@ -1,0 +1,458 @@
+# test/test_ownership.ritz - another user's repository is refused unless
+# `safe.directory` in the system or global config names it.
+#
+# Discovery takes the current user as a `Trust`, so a refusal is tested
+# here without a second account. The commands run under git's own switch,
+# GIT_TEST_ASSUME_DIFFERENT_OWNER, beside git 2.53 under the same switch,
+# which is the oracle for every message and exit status.
+
+import ritzlib.fs {
+    chmod, discard_tree, mkdir, path_exists, path_join, real_path, stat, symlink, write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.user { ROOT_USER_ID, user_id }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.ownership { Trust, safe_directory_allows }
+import lib.repo { Layout, RepoError, discover_layout_trusting, repository_trusted }
+
+const GIT: StrView = "/usr/bin/git"
+const DECKARD: StrView = "./deckard"
+const DIR_MODE: i32 = 493          # 0755
+const SCRIPT_MODE: i32 = 493       # 0755
+const EXIT_FATAL: i32 = 128
+
+# Writes the file its one argument names, so a test can see it ran.
+const TOUCHER: StrView = "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran\"\n"
+
+fn no_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# A user who owns none of the files a test makes.
+fn stranger() -> u32
+    user_id() +% 1
+
+# `values` as the safe.directory list a Trust holds.
+fn listing(values: [StrView]) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for value in values
+        out.push(string_from(value))
+    out
+
+# The real path of `path`, which must be there.
+[[test_helper]]
+fn real(path: StrView) -> String
+    match real_path(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the path is there"
+            string_new()
+
+[[test_helper]]
+fn put(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+[[test_helper]]
+fn make_dir(path: StrView)
+    match mkdir(path, DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is made"
+
+# A fresh, empty sandbox directory, as a real path.
+[[test_helper]]
+fn fresh_root(suffix: StrView) -> String
+    let root: String = sandbox_path("7290own", suffix)
+    discard_tree(root.as_view())
+    make_dir(root.as_view())
+    real(root.as_view())
+
+# `bin -C dir <args...>` under `env`, whatever the exit status.
+[[test_helper]]
+fn run_in(bin: StrView, dir: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(dir)
+    for i in 0..args.len
+        full.push(args.get(i))
+    match exec_capture(bin, span_from_vec<StrView>(@full), env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            no_capture()
+
+# `git -C dir <args...>` as its owner, requiring exit 0.
+[[test_helper]]
+fn git_ok(dir: StrView, args: Span<StrView>)
+    let env: [9]StrView = owner_env()
+    let c: Captured = run_in(GIT, dir, args, @env)
+    assert c.status.exit_code == 0, "git exits 0"
+
+# No config but the repository's, one identity and one date.
+fn owner_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+# `owner_env` with every file another user's and `global` the global config.
+fn stranger_env(global: @String) -> [10]StrView
+    let base: [9]StrView = owner_env()
+    [base[0], global.as_view(), base[2], base[3], base[4], base[5], base[6], base[7], base[8],
+     "GIT_TEST_ASSUME_DIFFERENT_OWNER=1"]
+
+# `GIT_CONFIG_GLOBAL=<path>`.
+fn global_var(path: StrView) -> String
+    var out: String = string_from("GIT_CONFIG_GLOBAL=")
+    out.push_str(path)
+    out
+
+# A repository with one commit at `root/name`, as a real path.
+[[test_helper]]
+fn committed_repo(root: StrView, name: StrView) -> String
+    let repo: String = path_join(root, name)
+    make_dir(repo.as_view())
+    let init: [4]StrView = ["init", "-q", "-b", "main"]
+    git_ok(repo.as_view(), @init)
+    let commit: [5]StrView = ["commit", "-q", "--allow-empty", "-m", "one"]
+    git_ok(repo.as_view(), @commit)
+    real(repo.as_view())
+
+# A worktree of `repo` linked at `root/name` on a new branch, as a real path.
+[[test_helper]]
+fn linked_worktree(repo: StrView, root: StrView, name: StrView) -> String
+    let path: String = path_join(root, name)
+    let add: [6]StrView = ["worktree", "add", "-q", "-b", name, path.as_view()]
+    git_ok(repo, @add)
+    real(path.as_view())
+
+# The path `found` refuses as another user's, failing the test when it is
+# anything else.
+[[test_helper]]
+fn refused_path(found: Result<Layout, RepoError>) -> String
+    match found
+        Ok(_) =>
+            assert false, "another user's repository is refused"
+            string_new()
+        Err(e) =>
+            match e
+                DubiousOwnership(path) => path
+                _ =>
+                    assert false, "the refusal is for its owner"
+                    string_new()
+
+[[test_helper]]
+fn expect_opened(found: Result<Layout, RepoError>)
+    match found
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the repository is opened"
+
+[[test]]
+fn test_open_rejects_foreign_owner() -> i32
+    let root: String = fresh_root("foreign")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let below: String = path_join(repo.as_view(), "sub")
+    make_dir(below.as_view())
+    let theirs: Trust = Trust.as_user(stranger(), None, vec_new<String>())
+    let refused: String = refused_path(discover_layout_trusting(below.as_view(), @theirs))
+    assert refused.eq(repo.as_view()), "the refusal names the worktree"
+    let mine: Trust = Trust.as_user(user_id(), None, vec_new<String>())
+    expect_opened(discover_layout_trusting(below.as_view(), @mine))
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_open_rejects_foreign_owner_through_a_gitfile() -> i32
+    let root: String = fresh_root("gitfile")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let linked: String = linked_worktree(repo.as_view(), root.as_view(), "side")
+    let theirs: Trust = Trust.as_user(stranger(), None, vec_new<String>())
+    let refused: String = refused_path(discover_layout_trusting(linked.as_view(), @theirs))
+    assert refused.eq(linked.as_view()), "the refusal names the linked worktree"
+    let mine: Trust = Trust.as_user(user_id(), None, vec_new<String>())
+    expect_opened(discover_layout_trusting(linked.as_view(), @mine))
+    discard_tree(root.as_view())
+    0
+
+# The current user owns the worktree and its `.git`; `commondir` sends the
+# shared files, config among them, to a directory root owns.
+[[test]]
+fn test_open_rejects_a_commondir_another_user_owns() -> i32
+    let root: String = fresh_root("commondir")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let mine: Trust = Trust.as_user(user_id(), None, vec_new<String>())
+    expect_opened(discover_layout_trusting(repo.as_view(), @mine))
+    let root_owner: Option<i32> = match stat("/")
+        Ok(st) => st.owner_id()
+        Err(_) => None
+    assert root_owner.unwrap_or(0) as u32 != user_id(), "the tests run as a user who does not own /"
+    let commondir: String = path_join(repo.as_view(), ".git/commondir")
+    put(commondir.as_view(), "/\n")
+    let refused: String = refused_path(discover_layout_trusting(repo.as_view(), @mine))
+    assert refused.eq(repo.as_view()), "the refusal names the worktree"
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_open_rejects_a_foreign_bare_repository() -> i32
+    let root: String = fresh_root("bare")
+    let bare: String = path_join(root.as_view(), "bare.git")
+    let init: [3]StrView = ["init", "-q", "--bare"]
+    make_dir(bare.as_view())
+    git_ok(bare.as_view(), @init)
+    let theirs: Trust = Trust.as_user(stranger(), None, vec_new<String>())
+    match repository_trusted(bare.as_view(), @theirs)
+        Ok(_) =>
+            assert false, "another user's bare repository is refused"
+        Err(e) =>
+            match e
+                DubiousOwnership(path) =>
+                    assert path.eq(bare.as_view()), "named by its own directory"
+                _ =>
+                    assert false, "the refusal is for its owner"
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_safe_directory_opens_another_users_repository() -> i32
+    let root: String = fresh_root("listed")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let itself: [1]StrView = [repo.as_view()]
+    let named: Trust = Trust.as_user(stranger(), None, listing(@itself))
+    expect_opened(discover_layout_trusting(repo.as_view(), @named))
+    let star: [1]StrView = ["*"]
+    let every: Trust = Trust.as_user(stranger(), None, listing(@star))
+    expect_opened(discover_layout_trusting(repo.as_view(), @every))
+    let star_then_none: [2]StrView = ["*", ""]
+    let withdrawn: Trust = Trust.as_user(stranger(), None, listing(@star_then_none))
+    refused_path(discover_layout_trusting(repo.as_view(), @withdrawn))
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_trust_owns_what_the_user_or_sudo_owns() -> i32
+    let root: String = fresh_root("owns")
+    let mine: Trust = Trust.as_user(user_id(), None, vec_new<String>())
+    assert mine.owns(root.as_view()), "the user's own directory"
+    let missing: String = path_join(root.as_view(), "missing")
+    assert not mine.owns(missing.as_view()), "a path that is not there is no one's"
+    let theirs: Trust = Trust.as_user(stranger(), None, vec_new<String>())
+    assert not theirs.owns(root.as_view()), "another user's directory"
+    let sudo: Trust = Trust.as_user(ROOT_USER_ID, Some(user_id()), vec_new<String>())
+    assert sudo.owns(root.as_view()), "root under sudo opens the sudo user's"
+    let not_root: Trust = Trust.as_user(stranger(), Some(user_id()), vec_new<String>())
+    assert not not_root.owns(root.as_view()), "SUDO_UID counts only for root"
+    discard_tree(root.as_view())
+    0
+
+# Each case is git 2.53's verdict on that `safe.directory` list for the
+# repository `<root>/repo`, run from `here`.
+[[test]]
+fn test_safe_directory_allows_reads_values_as_git() -> i32
+    let root: String = fresh_root("values")
+    let repo: String = path_join(root.as_view(), "repo")
+    make_dir(repo.as_view())
+    let at: StrView = repo.as_view()
+    let parent: StrView = root.as_view()
+    var slashed: String = string_from(at)
+    slashed.push('/')
+    var below: String = string_from(parent)
+    below.push_str("/*")
+    var self_below: String = string_from(at)
+    self_below.push_str("/*")
+    var prefix_star: String = string_from(at.take(at.len - 1))
+    prefix_star.push('*')
+    let link: String = path_join(parent, "link")
+    match symlink("repo", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is made"
+
+    assert safe_directory_allows([at], at, parent, None), "the repository itself"
+    assert safe_directory_allows([slashed.as_view()], at, parent, None), "with a trailing slash"
+    assert safe_directory_allows([link.as_view()], at, parent, None), "through a link"
+    assert safe_directory_allows([below.as_view()], at, parent, None), "everything below its parent"
+    assert not safe_directory_allows([self_below.as_view()], at, parent, None), "below it is not it"
+    let unslashed: StrView = prefix_star.as_view()
+    assert not safe_directory_allows([unslashed], at, parent, None), "a star only after a slash"
+    assert not safe_directory_allows(["repo"], at, parent, None), "a relative path names nothing"
+    assert safe_directory_allows(["."], at, at, None), "dot is the current directory"
+    assert not safe_directory_allows(["."], at, parent, None), "and only that"
+    assert safe_directory_allows(["~/repo"], at, parent, Some(parent)), "a tilde is home"
+    assert safe_directory_allows(["*"], at, parent, None), "star is every repository"
+    assert not safe_directory_allows(["*", ""], at, parent, None), "empty withdraws the rest"
+    assert safe_directory_allows(["", "*"], at, parent, None), "and nothing after"
+    assert not safe_directory_allows([], at, parent, None), "nothing listed"
+    discard_tree(root.as_view())
+    0
+
+# deckard's refusal of `<dir>`, byte for byte against git's.
+[[test_helper]]
+fn refuses_as_git(dir: StrView, global: StrView)
+    let var_text: String = global_var(global)
+    let env: [10]StrView = stranger_env(@var_text)
+    let status: [1]StrView = ["status"]
+    let theirs: Captured = run_in(GIT, dir, @status, @env)
+    let ours: Captured = run_in(DECKARD, dir, @status, @env)
+    assert theirs.status.exit_code == EXIT_FATAL, "git refuses"
+    assert ours.status.exit_code == EXIT_FATAL, "deckard refuses with git's status"
+    if not buf_eq(ours.output(), theirs.output())
+        print("deckard: {strview_from_bytes(ours.output())}\n")
+        print("git: {strview_from_bytes(theirs.output())}\n")
+        assert false, "deckard refuses in git's words"
+
+[[test]]
+fn test_commands_refuse_a_foreign_repository_as_git_does() -> i32
+    let root: String = fresh_root("cmd-refuse")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let linked: String = linked_worktree(repo.as_view(), root.as_view(), "side")
+    let spaced: String = committed_repo(root.as_view(), "it's here")
+    refuses_as_git(repo.as_view(), "/dev/null")
+    refuses_as_git(linked.as_view(), "/dev/null")
+    refuses_as_git(spaced.as_view(), "/dev/null")
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_global_safe_directory_opens_a_foreign_repository() -> i32
+    let root: String = fresh_root("cmd-global")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let global: String = path_join(root.as_view(), "global.cfg")
+    var text: String = string_from("[safe]\n\tdirectory = ")
+    text.push_str(repo.as_view())
+    text.push('\n')
+    put(global.as_view(), text.as_view())
+    let var_text: String = global_var(global.as_view())
+    let env: [10]StrView = stranger_env(@var_text)
+    let status: [2]StrView = ["status", "--porcelain"]
+    let ours: Captured = run_in(DECKARD, repo.as_view(), @status, @env)
+    assert ours.status.exit_code == 0, "the global config's safe.directory opens it"
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_a_repository_config_cannot_mark_itself_safe() -> i32
+    let root: String = fresh_root("cmd-local")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let add: [4]StrView = ["config", "--add", "safe.directory", "*"]
+    git_ok(repo.as_view(), @add)
+    refuses_as_git(repo.as_view(), "/dev/null")
+    discard_tree(root.as_view())
+    0
+
+# The command git's refusal advises, run where it was refused, opens the
+# repository.
+[[test]]
+fn test_the_advised_command_runs_inside_a_foreign_repository() -> i32
+    let root: String = fresh_root("cmd-advice")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let global: String = path_join(root.as_view(), "global.cfg")
+    put(global.as_view(), "")
+    refuses_as_git(repo.as_view(), global.as_view())
+    let var_text: String = global_var(global.as_view())
+    let env: [10]StrView = stranger_env(@var_text)
+    let add: [5]StrView = ["config", "--global", "--add", "safe.directory", repo.as_view()]
+    let added: Captured = run_in(DECKARD, repo.as_view(), @add, @env)
+    assert added.status.exit_code == 0, "config --global works in another user's repository"
+    let status: [2]StrView = ["status", "--porcelain"]
+    let ours: Captured = run_in(DECKARD, repo.as_view(), @status, @env)
+    assert ours.status.exit_code == 0, "and opens it after"
+    discard_tree(root.as_view())
+    0
+
+# `commit` with no message runs core.editor from the config of the
+# repository `dir` opens; refused, it must never run it.
+[[test_helper]]
+fn editor_never_runs(dir: StrView, config_dir: StrView, scratch: StrView)
+    let editor: String = path_join(scratch, "editor.sh")
+    put(editor.as_view(), TOUCHER)
+    match chmod(editor.as_view(), SCRIPT_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the editor is executable"
+    let set: [3]StrView = ["config", "core.editor", editor.as_view()]
+    git_ok(config_dir, @set)
+    let ran: String = path_join(scratch, "ran")
+    let var_text: String = global_var("/dev/null")
+    let env: [10]StrView = stranger_env(@var_text)
+    let commit: [2]StrView = ["commit", "--allow-empty"]
+    let refused: Captured = run_in(DECKARD, dir, @commit, @env)
+    assert refused.status.exit_code == EXIT_FATAL, "the commit is refused"
+    assert not path_exists(ran.as_view()), "the repository's editor never runs"
+    let owner: [9]StrView = owner_env()
+    run_in(DECKARD, dir, @commit, @owner)
+    assert path_exists(ran.as_view()), "its owner's commit does run it"
+
+[[test]]
+fn test_a_foreign_repository_config_never_runs_its_commands() -> i32
+    let root: String = fresh_root("cmd-editor")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let scratch: String = path_join(root.as_view(), "main-scratch")
+    make_dir(scratch.as_view())
+    editor_never_runs(repo.as_view(), repo.as_view(), scratch.as_view())
+    discard_tree(root.as_view())
+    0
+
+[[test]]
+fn test_a_gitfile_repository_config_never_runs_its_commands() -> i32
+    let root: String = fresh_root("cmd-editor-gitfile")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let linked: String = linked_worktree(repo.as_view(), root.as_view(), "side")
+    let scratch: String = path_join(root.as_view(), "linked-scratch")
+    make_dir(scratch.as_view())
+    editor_never_runs(linked.as_view(), repo.as_view(), scratch.as_view())
+    discard_tree(root.as_view())
+    0
+
+# A `.git` directory whose `commondir` names another repository's: the
+# config that would be read is that repository's.
+[[test]]
+fn test_a_commondir_repository_config_never_runs_its_commands() -> i32
+    let root: String = fresh_root("cmd-editor-commondir")
+    let shared: String = committed_repo(root.as_view(), "shared")
+    let pointer: String = committed_repo(root.as_view(), "pointer")
+    let commondir: String = path_join(pointer.as_view(), ".git/commondir")
+    let shared_git: String = path_join(shared.as_view(), ".git\n")
+    put(commondir.as_view(), shared_git.as_view())
+    let scratch: String = path_join(root.as_view(), "commondir-scratch")
+    make_dir(scratch.as_view())
+    editor_never_runs(pointer.as_view(), shared.as_view(), scratch.as_view())
+    discard_tree(root.as_view())
+    0
+
+# git 2.53 shares another user's objects; deckard refuses the source as
+# discovery refuses it, and makes no clone.
+[[test]]
+fn test_clone_shared_refuses_a_foreign_source() -> i32
+    let root: String = fresh_root("cmd-clone")
+    let repo: String = committed_repo(root.as_view(), "repo")
+    let var_text: String = global_var("/dev/null")
+    let env: [10]StrView = stranger_env(@var_text)
+    let clone: [5]StrView = ["clone", "--shared", "--no-checkout", repo.as_view(), "copy"]
+    let refused: Captured = run_in(DECKARD, root.as_view(), @clone, @env)
+    assert refused.status.exit_code == EXIT_FATAL, "the clone is refused"
+    var want: String = string_from("fatal: detected dubious ownership in repository at '")
+    want.push_str(repo.as_view())
+    want.push_str("'\n")
+    assert refused.says(want.as_view()), "for its source's owner"
+    let copy: String = path_join(root.as_view(), "copy")
+    assert not path_exists(copy.as_view()), "and nothing is made"
+    discard_tree(root.as_view())
+    0
