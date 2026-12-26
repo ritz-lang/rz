@@ -1,0 +1,265 @@
+# ritz1/src/async_bind.ritz - what an arm binds, of a match the machine splits
+#
+# An arm's binding owns the payload it names, when the match owns its
+# scrutinee.  Where the arm's statements run in more than one state the
+# binding is kept in a field `__bind$K`, a slot when its type is move-only:
+# moved in as the match is entered, moved out where the arm moves it, dropped
+# where the arm ends.  A move-only payload the pattern leaves unnamed (`_`)
+# lives as long as the match, so it is kept the same way, under the field's
+# own name, and dropped after the arm's bindings.  The whole value under a
+# `_` arm has no pattern to bind it: the match stores it in that arm's field
+# before it looks, and takes it out again for any other arm.
+#
+# A lending match owns nothing, and nothing is held or dropped.  Under
+# `match @&place` each binding is a reference into the place, kept in its
+# field as a reference local is.  Under `match @place` each is the payload
+# where it lies, read-only: its field keeps `@payload`, and a mention reads
+# through it.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import async_ast
+import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+import async_analysis # a fn's locals and awaits, what an arm binds
+import async_slot     # a move-only value the future holds: its slot, flag and drops
+
+# The record of `arm`; None for the arm of no match that owns its scrutinee.
+pub fn ao_arm(a: *AlFn, arm: *MatchArm) -> Option<*AlArm>
+    var rec: *AlArm = a.arms
+    while rec != null
+        if rec.arm == arm
+            return Some(rec)
+        rec = rec.next
+    None
+
+# What `arm`'s record keeps, the first of the list; null for an arm with no
+# record, as for one that keeps nothing.
+fn ao_binds(a: *AlFn, arm: *MatchArm) -> *AlBind
+    match ao_arm(a, arm)
+        Some(rec) => rec.binds
+        None => null
+
+# `rec`'s arm keeps a value of `t`'s type: bound to `name`, or with no name
+# (`at` its place in the pattern, -1 the whole value) under its field's.
+fn ao_add_bind(a: *AlFn, rec: *AlArm, name: StrView, at: i32, t: *AlLocal, span: SrcSpan)
+    let l: *AlLocal = compile_new<AlLocal>()
+    al_copy_type(l, t)
+    l.lent = t.lent
+    l.name = al_numbered("__bind$", a.nbinds)
+    a.nbinds += 1
+    l.span = span
+    l.slot = ao_slot_type(a.lower, l)
+    if l.slot
+        a.slots = true
+    let b: *AlBind = compile_new<AlBind>()
+    b.name = name
+    b.local = l
+    b.at = at
+    if name.len == 0
+        b.name = l.name
+        b.held = true
+    if rec.binds == null
+        rec.binds = b
+        return
+    var last: *AlBind = rec.binds
+    while last.next != null
+        last = last.next
+    last.next = b
+
+# Payload `at` of `rec`'s arm, which the pattern leaves unnamed, is held when
+# some drop must run for it.  One whose type a field can't hold is dropped as
+# the match is entered.
+fn ao_hold_payload(lower: *AsyncLower, a: *AlFn, rec: *AlArm, ty: StrView, at: i32, span: SrcSpan)
+    var t: AlLocal
+    al_set_scalar(@t, TypeKind.Void)
+    if al_payload_type(lower, @t, ty, rec.arm, at) and ao_slot_type(lower, @t)
+        ao_add_bind(a, rec, strview_empty(), at, @t, span)
+
+# Payload `at` of `rec`'s arm is bound to `name`: the payload itself, or with
+# `lend` a reference to it.
+fn ao_bind_payload(lower: *AsyncLower, a: *AlFn, rec: *AlArm, ty: StrView, name: StrView, at: i32, lend: TypeKind, span: SrcSpan)
+    var t: AlLocal
+    al_set_scalar(@t, TypeKind.Void)
+    if al_payload_type(lower, @t, ty, rec.arm, at) and (lend == TypeKind.Void or al_lend(@t, lend))
+        ao_add_bind(a, rec, name, at, @t, span)
+        return
+    # open #7256: a binding's field holds a struct, an enum, a scalar or a
+    # pointer to one; an array, a reference, a fn or a pointer to a pointer
+    # needs the shapes a local's field already has.
+    var m: String = string_new()
+    format_into(@&m, "ritz1 can't yet keep `{name}`, which this arm binds out of the value its `match` matches, across the arm's states: its type is one a future's field does not hold")
+    al_refuse(lower.ctx, a, @&m, span)
+
+# What `rec`'s arm binds of a scrutinee of `scrut`'s type, as al_arm_names
+# reads a pattern.  `lend`: the reference a lending match's bindings are,
+# TypeKind.Void for a match that owns its scrutinee.
+fn ao_bind_arm(lower: *AsyncLower, a: *AlFn, rec: *AlArm, scrut: *AlLocal, lend: TypeKind)
+    let arm: *MatchArm = rec.arm
+    let ty: StrView = scrut.type_name
+    let owns: bool = lend == TypeKind.Void
+    if arm.pattern_kind == PatKind.Wildcard
+        if owns
+            ao_add_bind(a, rec, strview_empty(), 0 - 1, scrut, arm.head_span)
+        return
+    if arm.pattern_kind == PatKind.Ident and arm.qualifier.ptr == null
+        if not al_names_variant(lower, ty, arm.pattern_name)
+            var whole: AlLocal
+            al_set_struct(@whole, ty)
+            if owns or al_lend(@whole, lend)
+                ao_add_bind(a, rec, arm.pattern_name, 0 - 1, @whole, arm.pattern_span)
+        return
+    if arm.pattern_kind != PatKind.Variant
+        return
+    if arm.pattern_binds == null
+        if arm.pattern_inner_kind == PatKind.Ident
+            ao_bind_payload(lower, a, rec, ty, arm.pattern_inner_name, 0, lend, arm.pattern_inner_span)
+        else if owns
+            ao_hold_payload(lower, a, rec, ty, 0, arm.head_span)
+        return
+    var at: i32 = 0
+    var t: *TupleName = arm.pattern_binds
+    while t != null
+        if not t.name.eq("_")
+            ao_bind_payload(lower, a, rec, ty, t.name, at, lend, t.span)
+        else if owns
+            ao_hold_payload(lower, a, rec, ty, at, t.span)
+        at += 1
+        t = t.next
+
+# The arms of a `match` on `scrut` get their records, when its arms may run
+# in more than one state and it owns a move-only scrutinee, or lends the
+# place it matches (`@place`, `@&place`).
+pub fn ao_bind_arms(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm)
+    if arms == null or ao_arms_run_whole(arms) or ao_arm(a, arms).is_some()
+        return
+    var st: AlScrut
+    if not al_scrut(lower, a, scrut, @st)
+        return
+    var t: AlLocal
+    al_set_struct(@t, st.ty)
+    if st.lend == TypeKind.Void and not ao_slot_type(lower, @t)
+        return
+    var arm: *MatchArm = arms
+    while arm != null
+        let rec: *AlArm = compile_new<AlArm>()
+        rec.arm = arm
+        rec.next = a.arms
+        a.arms = rec
+        ao_bind_arm(lower, a, rec, @t, st.lend)
+        arm = arm.next
+
+# The names `arm` binds come into scope, each read through the field that
+# keeps it.
+pub fn ao_enter_arm(a: *AlFn, arm: *MatchArm)
+    var b: *AlBind = ao_binds(a, arm)
+    while b != null
+        if not b.held
+            let r: *AlRename = compile_new<AlRename>()
+            r.name = b.name
+            r.field = b.local.name
+            r.local = b.local
+            r.next = a.renames
+            a.renames = r
+        b = b.next
+
+# The statements that move what `arm` keeps into its fields, then `after`:
+# the body of the arm where the match is entered.
+pub fn ao_arm_stores(a: *AlFn, arm: *MatchArm, after: *Stmt, span: SrcSpan) -> *Stmt
+    var head: *Stmt = after
+    var b: *AlBind = ao_binds(a, arm)
+    while b != null
+        if not ao_holds_whole(b)
+            var kept: *Expr = al_ident(b.name, span)
+            if b.local.lent
+                kept = al_addr_of(b.name, span)
+            let st: *Stmt = al_assign_self(b.local.name, kept, span)
+            var last: *Stmt = st
+            if b.local.slot
+                last = ao_set_live(b.local.name, span)
+                st.next = last
+            last.next = head
+            head = st
+        b = b.next
+    head
+
+# Whether `b` is the whole value a `_` arm holds.
+fn ao_holds_whole(b: *AlBind) -> bool
+    b.held and b.at < 0
+
+# The field of the whole value the `_` arm among `arms` holds; None when no
+# arm is one.
+pub fn ao_whole_hold(a: *AlFn, arms: *MatchArm) -> Option<*AlLocal>
+    var arm: *MatchArm = arms
+    while arm != null
+        if arm.pattern_kind == PatKind.Wildcard
+            let kept: *AlBind = ao_binds(a, arm)
+            if kept != null
+                return Some(kept.local)
+        arm = arm.next
+    None
+
+# `made`, the copy of `arm` in the match that only finds whether the `_` arm
+# is the one, binds nothing: the value stays where it is.
+pub fn ao_arm_unbound(a: *AlFn, arm: *MatchArm, made: *MatchArm)
+    if made.pattern_kind == PatKind.Ident
+        if ao_binds(a, arm) != null
+            made.pattern_kind = PatKind.Wildcard
+        return
+    if made.pattern_kind != PatKind.Variant
+        return
+    made.pattern_inner_kind = PatKind.Wildcard
+    if made.pattern_binds == null
+        return
+    made.pattern_binds = ao_copy_names(made.pattern_binds)
+    var t: *TupleName = made.pattern_binds
+    while t != null
+        t.name = "_"
+        t = t.next
+
+fn ao_copy_names(names: *TupleName) -> *TupleName
+    var head: *TupleName = null
+    var last: *TupleName = null
+    var t: *TupleName = names
+    while t != null
+        let c: *TupleName = compile_new<TupleName>()
+        c.name = t.name
+        c.span = t.span
+        if last == null
+            head = c
+        else
+            last.next = c
+        last = c
+        t = t.next
+    head
+
+# `made`, the copy of `arm` that enters the match, names what the arm holds
+# unnamed: the payload is bound there, and moved into its field.
+pub fn ao_arm_pattern(a: *AlFn, arm: *MatchArm, made: *MatchArm)
+    var copied: bool = false
+    var b: *AlBind = ao_binds(a, arm)
+    while b != null
+        if b.held and b.at >= 0
+            if made.pattern_binds == null
+                made.pattern_inner_kind = PatKind.Ident
+                made.pattern_inner_name = b.name
+            else
+                if not copied
+                    made.pattern_binds = ao_copy_names(made.pattern_binds)
+                    copied = true
+                var t: *TupleName = made.pattern_binds
+                var i: i32 = 0
+                while i < b.at
+                    t = t.next
+                    i += 1
+                t.name = b.name
+                if b.at == made.pattern_field_sel
+                    made.pattern_inner_kind = PatKind.Ident
+                    made.pattern_inner_name = b.name
+        b = b.next

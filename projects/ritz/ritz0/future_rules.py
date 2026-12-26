@@ -31,6 +31,40 @@ POLL_PARAM = rast.RefType(span=None, inner=rast.NamedType(span=None, name=FUTURE
 NO_SIZE = "`Future` has no size; take it by reference, `@&Future`"
 
 
+def receiver_path(expr: rast.Expr, in_poll: bool = False) -> Optional[str]:
+    """A method receiver as its source spells it when it is a name or a field
+    path (`c`, `self.inner`), else None.  `in_poll`: the receiver is read in
+    an async fn's poll, where a name of the fn is the field `(*self).name`."""
+    while isinstance(expr, rast.Grouped):
+        expr = expr.expr
+    if isinstance(expr, rast.Ident):
+        return expr.name
+    if isinstance(expr, rast.Field):
+        base = expr.expr
+        if (in_poll and isinstance(base, rast.UnaryOp) and base.op == '*'
+                and isinstance(base.operand, rast.Ident) and base.operand.name == 'self'):
+            return expr.field
+        path = receiver_path(base, in_poll)
+        return f"{path}.{expr.field}" if path is not None else None
+    return None
+
+
+def bare_async_fn(name: str) -> str:
+    """`name(..)` without `await`, for an async fn `name`, where nothing
+    holds the future it builds (LANGUAGE_SPEC §16.2)."""
+    return (f"calling async fn `{name}` without `await` builds its future and "
+            f"drops it; its body never runs: write `await {name}(...)`")
+
+
+def bare_async_method(method: str, receiver: Optional[str]) -> str:
+    """`recv.method(..)` alone as a statement, for an async `method`: the
+    words a bare call of an async fn gets (LANGUAGE_SPEC §16.2), naming the
+    method.  `receiver` is the receiver as written (receiver_path)."""
+    fix = f"`await {receiver}.{method}(...)`" if receiver else "`await` before the call"
+    return (f"calling async fn `{method}` without `await` builds its future and "
+            f"drops it; its body never runs: write {fix}")
+
+
 def is_future(ty: Optional[rast.Type]) -> bool:
     """`ty` is the built-in `Future`."""
     return isinstance(ty, rast.NamedType) and ty.name == FUTURE and not ty.args

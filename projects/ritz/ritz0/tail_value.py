@@ -71,6 +71,12 @@ def _expr_diverges(expr) -> bool:
     return False
 
 
+def never_completes(expr) -> bool:
+    """Whether control never gets past the expression `expr`: every path
+    through it returns, stops or loops for ever."""
+    return _expr_diverges(expr)
+
+
 def arm_diverges(node) -> bool:
     """Whether the if/match arm `node` leaves without ever yielding a value.
 

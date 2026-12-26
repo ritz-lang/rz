@@ -229,6 +229,8 @@ class MoveChecker(MoveWalk):
         """The typing pass's type for `expr` (typed.MOVE_CHECKER_READS), in
         the body being checked (typed.Typed); `unknown` where the pass
         didn't type it there (a body it skipped)."""
+        if isinstance(expr, rast.Await):
+            return self._awaited_type(expr)
         ty = (self.typed.type_of(expr, within=self._body)
               if self.typed is not None else None)
         return ty if ty is not None else rast.NamedType(expr.span, 'unknown', [])
@@ -238,6 +240,29 @@ class MoveChecker(MoveWalk):
     # Index is deliberately absent: `a[i]`
     # stays unknown.
     EXPR_TYPES = dict.fromkeys(typed.MOVE_CHECKER_READS, _type_from_table)
+
+    def _awaited_type(self, expr: rast.Await) -> rast.Type:
+        """What `await` gives (§16.2): an async fn's or method's declared
+        result, a poll source's `T`, or the result of the future a binding
+        keeps; `unknown` where the typing pass said none of them."""
+        ty = (self.typed.awaited(expr, within=self._body)
+              if self.typed is not None else None)
+        if ty is None:
+            kept = expr.expr
+            while isinstance(kept, rast.Grouped):
+                kept = kept.expr
+            info = self.scope.lookup(kept.name) if isinstance(kept, rast.Ident) else None
+            ty = info.future_gives if info is not None else None
+        if ty is None or (isinstance(ty, rast.NamedType) and ty.name == 'void'):
+            return rast.NamedType(expr.span, 'unknown', [])
+        return ty
+
+    def _keeps_future(self, info: VarInfo, value: Optional[rast.Expr]) -> None:
+        """`var p = f(args)` keeps `f`'s future: note what `await p` gives."""
+        while isinstance(value, rast.Grouped):
+            value = value.expr
+        if isinstance(value, (rast.Call, rast.MethodCall)) and self.typed is not None:
+            info.future_gives = self.typed.awaited(value, within=self._body)
 
     def _destructured_types(self, value: rast.Expr, n: int) -> List[rast.Type]:
         """The types `let (x1, ..., xn) = value` gives its n names: the
@@ -1211,6 +1236,10 @@ class MoveChecker(MoveWalk):
         ctor = self._ctor_type(self._lent_value(scrut))
         if ctor is not None:
             return ctor if self.types.is_move_only(ctor) else None
+        if isinstance(scrut, rast.Await):
+            # What an await gives is nobody's until the match takes it.
+            ty = self._awaited_type(scrut)
+            return ty if self.types.is_move_only(ty) else None
         if isinstance(scrut, rast.Ident):
             moved = getattr(scrut, 'moves_binding', False)
         elif isinstance(scrut, rast.Field):

@@ -4,6 +4,7 @@
 # stray reply before the answer, whose frame arrives in two pieces; a
 # hang-up; and silence.  A port nothing listens on gives a refusal.
 
+import ritzlib.async.runtime { Runtime, pause }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket, socket_tcp }
 import ritzlib.net_addr { SocketAddr }
@@ -11,6 +12,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
 import ritzlib.timer { now_millis }
 import dns.build { build_query }
 import dns.tcp { TcpTransport }
@@ -21,6 +23,10 @@ import test.support.fixture_server { FixtureServer, start_fixture }
 
 const QUERY_ID: u16 = 0x2345
 const DEADLINE_MS: u64 = 2000
+# How long the exchange with the silent server may take, and how often the
+# task beside it ticks while it waits.
+const SILENT_BUDGET_MS: u64 = 100
+const TICK_MS: i64 = 5
 
 # One exchange asking `name` A of 127.0.0.1:`port`, with `budget_ms` to finish.
 fn exchange_with(port: i32, name: StrView, budget_ms: u64) -> Result<Reply, DnsTransportError>
@@ -29,7 +35,30 @@ fn exchange_with(port: i32, name: StrView, budget_ms: u64) -> Result<Reply, DnsT
         Err(_) => vec_new<u8>()
     var transport: TcpTransport = TcpTransport.new()
     let deadline: u64 = (now_millis() as u64) + budget_ms
-    transport.exchange(span_from_vec<u8>(@query), SocketAddr.localhost_v4(port as u16), deadline)
+    let server: SocketAddr = SocketAddr.localhost_v4(port as u16)
+    await transport.exchange(span_from_vec<u8>(@query), server, deadline)
+
+# Counts while an exchange waits: proof that other tasks run meanwhile.
+struct Ticks
+    n: i32
+    done: bool
+
+async fn tick_until_done(ticks: @&Ticks)
+    while not ticks.done
+        await pause(duration_ms(TICK_MS))
+        ticks.n += 1
+
+# One exchange with the fixture's silent name, as a task: true when it
+# ended in Timeout.
+async fn silent_exchange_then_done(port: i32, ticks: @&Ticks) -> bool
+    let timed_out: bool = match exchange_with(port, "silent.example.test", SILENT_BUDGET_MS)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Timeout => true
+                _ => false
+    ticks.done = true
+    timed_out
 
 # A loopback TCP port nothing listens on: the kernel's pick for a listener
 # bound to port 0, closed again.
@@ -112,6 +141,28 @@ fn test_tcp_transport_times_out_when_the_server_is_silent() -> i32
                 _ =>
                     assert false, "Timeout"
     assert waited < 450, "the deadline, not the server, ended the wait"
+    0
+
+[[test]]
+fn test_tcp_exchange_lets_the_programs_other_tasks_run_while_it_waits() -> i32
+    var server: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the fixture server"
+            return 1
+    var ticks: Ticks = Ticks { n: 0, done: false }
+    var rt: Runtime = Runtime.new()
+    var exchange = silent_exchange_then_done(server.port(), @&ticks)
+    var ticking = tick_until_done(@&ticks)
+    rt.spawn(@&exchange)
+    rt.spawn(@&ticking)
+    let ran: bool = rt.run_spawned().is_ok()
+    let timed_out: bool = await exchange
+    server.stop()
+
+    assert ran, "both tasks run to their ends"
+    assert timed_out, "the silent server never answers"
+    assert ticks.n >= 5, "the other task ran while the exchange waited"
     0
 
 [[test]]

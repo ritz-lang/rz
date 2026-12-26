@@ -6,10 +6,12 @@
 # request the server makes of the client is refused. A server that does
 # not answer within the wait is stopped, and fails every request after.
 
+import ritzlib.async.runtime { deadline_in, readable_by, write_when_ready }
 import ritzlib.command { Child, Command, command, find_command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, PollFd, POLLIN, fd_open, pipe, poll }
+import ritzlib.fd { Fd, fd_open, pipe }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.json { Json }
 import ritzlib.os.env { env_iter }
 import ritzlib.result { Result }
@@ -17,14 +19,14 @@ import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { O_WRONLY }
-import ritzlib.timer { now_millis }
+import ritzlib.time { duration_ms }
 
 import lib.mcp_wire { Heard, McpError, hear, notify_text, request_text }
 import lib.process { contain_tool }
 
 pub struct StdioServer
     child: Child
-    to: Fd                      # its stdin
+    to: Fd                      # its stdin, non-blocking: a write waits for room
     from: Fd                    # its stdout
     pending: String             # bytes read past the last whole line
     next_id: i64
@@ -33,7 +35,7 @@ pub struct StdioServer
 impl StdioServer
     # Send `method` with `params` (JSON text) and wait up to `wait_ms` for
     # the reply with its id: the whole reply.
-    pub fn request(
+    pub async fn request(
         self: @&StdioServer, method: StrView, params: StrView, wait_ms: i64
     ) -> Result<Json, McpError>
         if not self.alive
@@ -41,26 +43,27 @@ impl StdioServer
         self.next_id += 1
         let id: i64 = self.next_id
         let line: String = request_text(id, method, params)
-        self.send_line(line.as_view())?
-        let deadline: i64 = now_millis() + wait_ms
+        (await self.send_line(line.as_view()))?
+        let deadline: Instant = deadline_in(duration_ms(wait_ms))
         loop
-            let text: String = self.read_line(deadline)?
+            let text: String = (await self.read_line(deadline))?
             match hear(text.as_view(), id)
                 Heard.Reply(message) => return Ok(message)
                 Heard.Failed(why) => return Err(why)
-                Heard.Asked(refusal) => self.send_line(refusal.as_view())?
+                Heard.Asked(refusal) => (await self.send_line(refusal.as_view()))?
                 Heard.Other => pass
 
     # Send a notification, which has no reply.
-    pub fn notify(self: @&StdioServer, method: StrView) -> Result<(), McpError>
+    pub async fn notify(self: @&StdioServer, method: StrView) -> Result<(), McpError>
         let line: String = notify_text(method)
-        self.send_line(line.as_view())
+        await self.send_line(line.as_view())
 
-    # Write `text` and a newline to the server's stdin.
-    pub fn send_line(self: @&StdioServer, text: StrView) -> Result<(), McpError>
+    # Write `text` and a newline to the server's stdin, waiting for room
+    # while the server has not read what it was sent.
+    pub async fn send_line(self: @&StdioServer, text: StrView) -> Result<(), McpError>
         var line: String = string_from(text)
         line.push('\n')
-        match self.to.write_all(line.as_view().as_bytes())
+        match await write_when_ready(@self.to, line.as_view().as_bytes(), None)
             Ok(_) => Ok(())
             Err(e) =>
                 self.stop()
@@ -68,8 +71,9 @@ impl StdioServer
                     Pipe => Err(McpError.Closed)
                     _ => Err(McpError.Io(e))
 
-    # The next whole line the server writes, without its newline.
-    pub fn read_line(self: @&StdioServer, deadline: i64) -> Result<String, McpError>
+    # The next whole line the server writes, without its newline. A server
+    # that has not written one by `deadline` is stopped.
+    pub async fn read_line(self: @&StdioServer, deadline: Instant) -> Result<String, McpError>
         loop
             let cut: i64 = self.pending.as_view().find_byte('\n')
             if cut < self.pending.len()
@@ -77,25 +81,15 @@ impl StdioServer
                 let rest: String = string_from(self.pending.as_view().skip(cut + 1))
                 self.pending = rest
                 return Ok(line)
-            let left: i64 = deadline - now_millis()
-            if left <= 0
+            let arrived: bool = await readable_by(@self.from, deadline)
+            if not arrived
                 self.stop()
                 return Err(McpError.TimedOut)
-            self.fill(left)?
+            self.fill()?
 
-    # Wait up to `wait_ms` for output, and add what one read gives.
-    fn fill(self: @&StdioServer, wait_ms: i64) -> Result<(), McpError>
-        var fds: [1]PollFd
-        fds[0] = PollFd { fd: self.from.raw(), events: POLLIN, revents: 0 }
-        let polled: [PollFd] = @fds
-        let ready: i32 = match poll(polled, wait_ms as i32)
-            Ok(n) => n
-            Err(e) =>
-                match e
-                    Intr => return Ok(())
-                    _ => return Err(McpError.Io(e))
-        if ready == 0
-            return Ok(())
+    # Add what one read of the server's output gives. Called once a read
+    # would not block.
+    fn fill(self: @&StdioServer) -> Result<(), McpError>
         var buf: [4096]u8
         let scratch: [u8] = @buf
         match self.from.read(scratch)
@@ -164,6 +158,15 @@ pub fn spawn_stdio(
             input.write.close_quiet()
             output.read.close_quiet()
             output.write.close_quiet()
+            return Err(McpError.Spawn(e))
+    match input.write.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) =>
+            input.read.close_quiet()
+            input.write.close_quiet()
+            output.read.close_quiet()
+            output.write.close_quiet()
+            sink.close_quiet()
             return Err(McpError.Spawn(e))
     var cmd: Command = command(program.as_view(), span_from_vec(@argv))
     cmd.stdin_from(@input.read)

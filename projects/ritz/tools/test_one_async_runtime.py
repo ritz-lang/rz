@@ -9,13 +9,18 @@ of them, and a fix to one never reached the others.
 What is left, all under ritzlib/async/:
 
     tasks.ritz        Task, TaskPool, run_tasks, TaskServer: N tasks, one ring
-    runtime.ritz      Runtime, block_on: one future, one ring
+    runtime.ritz      Runtime, spawn, run_spawned, block_on: async fns as
+                      tasks on one thread, asleep in poll(2) until an fd, a
+                      deadline or another task wakes one. It holds no ring
+    queue.ritz        TaskQueue: any task pushes, one task waits for the next
+                      item, on runtime.ritz's TaskWaiter
     blocking_fs.ritz  `async fn` file calls that block (it was async_fs.ritz,
                       a name that promised io_uring and delivered read(2))
 
 These tests are the ticket's acceptance grep, kept running so the runtimes
 cannot quietly grow back. Behaviour is tested by
-ritzlib/tests/test_async_server.ritz and the tier5_async examples.
+ritzlib/tests/test_async_server.ritz, test_async_runtime.ritz,
+test_async_queue.ritz and the tier5_async examples.
 """
 
 import re
@@ -124,6 +129,7 @@ def test_retired_import_pattern_matches(line):
         "import ritzlib.async_net",
         "import ritzlib.async.tasks",
         "import ritzlib.async.runtime",
+        "import ritzlib.async.queue",
         "import ritzlib.async.blocking_fs",
     ],
 )

@@ -17,7 +17,6 @@
 
 import ritzlib.sys
 import ritzlib.io
-import ritzlib.uring
 import ritzlib.async.runtime
 import ritzlib.fmt
 import ritzlib.span
@@ -182,27 +181,18 @@ fn test_await_in_sync() -> i32
 # Test 6: Using block_on with Runtime (I/O-ready pattern)
 # ============================================================================
 
-# Runtime.new failed: say why; one test failed.
-fn no_runtime(e: Errno) -> i32
-    print("FAIL: executor init ({e.name()})\n")
-    1
-
 async fn compute_with_executor(x: i32) -> i32
     x * 11
 
 fn test_block_on() -> i32
     print("test_block_on... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     var future = compute_with_executor(4)
     # Drive the future through its header, then read the result (LARB R79)
     rt.block_on(@&future)
     let result: i32 = await future
-
-    rt.destroy()
 
     # Expected: 4 * 11 = 44
     if result != 44
@@ -213,92 +203,63 @@ fn test_block_on() -> i32
     return 0
 
 # ============================================================================
-# Test 7: Async I/O with runtime_poll_read pattern
+# Test 7: Async I/O: wait until the fd is ready, then read it
 # ============================================================================
 #
 # This demonstrates the IDIOMATIC pattern for async I/O in Ritz:
-# 1. Create a state struct that holds runtime + I/O params
-# 2. Create a poll function that uses the state
-# 3. Wrap it in an async fn
-# 4. Use await to suspend until I/O completes
+# 1. `await readable(@fd)` (or `writable`) parks the task until the call
+#    would not block; other tasks run meanwhile
+# 2. the read or write after it is the ordinary Fd call, with its Result
 #
 # This pattern makes async I/O as clean as sync!
 
-# State struct for async read
-struct IoReadState
-    rt: *Runtime
-    fd: Fd          # borrowed: the Pipe owns and closes it
-    buf: Span<u8>
-    result: i32
-
-# Poll function for async read - returns `Option<i32>`, None while Pending.
-# rt.poll_read submits the read and returns None; once
-# block_on has seen the completion, the next call returns Some(result) (0 at
-# EOF included).
-fn poll_io_read(state: *IoReadState) -> Option<i32>
-    let rt: *Runtime = state.rt
-    let result: Option<i32> = rt.poll_read(@state.fd, state.buf, 0)
-    if result.is_some()
-        state.result = result.unwrap()
-    return result
-
-# Clean async read - wraps poll function in async
-# This is the pattern we want Valet and other apps to use!
-async fn do_async_read(state: *IoReadState) -> i32
-    let result: i32 = await poll_io_read(state)
-    result
+# Clean async read - this is the pattern we want Valet and other apps to use!
+async fn do_async_read(fd: @Fd, buf: Span<u8>) -> Result<i64, Errno>
+    await readable(fd)
+    fd.read(buf)
 
 fn test_async_io() -> i32
     print("test_async_io... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # Create pipe for testing
     var ends: Pipe = match pipe()
         Ok(made) => made
         Err(_) =>
             print("FAIL: pipe\n")
-            rt.destroy()
             return 1
 
     # Write test data synchronously (non-blocking for pipe)
-    var test_data: [8]u8
-    test_data[0] = 72   # 'H'
-    test_data[1] = 105  # 'i'
-    test_data[2] = 33   # '!'
-    ends.write.write(Span<u8> { ptr: @test_data[0], len: 3 })
+    ends.write.write_str("Hi!")
 
     # Create buffer for read
     var buf: [64]u8
     for i in 0..64
         buf[i] = 0
 
-    # Set up read state
-    var state: IoReadState
-    state.rt = @rt
-    state.fd = ends.read
-    state.buf = Span<u8> { ptr: @buf[0], len: 64 }
-    state.result = 0
-
     # Run async read - this demonstrates the clean pattern!
-    var future = do_async_read(@state)
+    var future = do_async_read(@ends.read, @buf)
     # Drive the future through its header, then read the result (LARB R79)
     rt.block_on(@&future)
-    let result: i32 = await future
+    let read: Result<i64, Errno> = await future
 
     # Cleanup
     ends.close()
-    rt.destroy()
 
     # Verify result
+    let result: i64 = match read
+        Ok(n) => n
+        Err(e) =>
+            print("FAIL: read error {e.name()}\n")
+            return 1
+
     if result != 3
-        print("FAIL: expected 3 bytes, got {result as i64}\n")
+        print("FAIL: expected 3 bytes, got {result}\n")
         return 1
 
     # Verify data was received correctly
-    if buf[0] != 72
+    if buf[0] != 'H'
         print("FAIL: wrong data\n")
         return 1
 

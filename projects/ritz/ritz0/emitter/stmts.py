@@ -85,11 +85,22 @@ class StmtEmitter:
                 raise RuntimeError("continue statement outside of loop")
             continue_block, _ = self.loop_stack[-1]
             self._drop_loop_scopes()
+            self._emit_after_scope_drops()
             self.builder.branch(continue_block)
             return True  # Terminates this block
 
+        elif isinstance(stmt, rast.Leave):
+            self._after_scope_drops = stmt.after
+            done = self._emit_stmt(stmt.jump)
+            assert not self._after_scope_drops, "a Leave's jump did not run its statements"
+            return done
+
         elif isinstance(stmt, rast.DeferStmt):
             self._register_defer(stmt)
+            return False
+
+        elif isinstance(stmt, rast.DropPlace):
+            self._emit_drop_glue(self._emit_lvalue_addr(stmt.place), stmt.type)
             return False
 
         elif isinstance(stmt, rast.AsmStmt):
@@ -124,6 +135,7 @@ class StmtEmitter:
                 # the literal was built in the sret slot.
                 self.expected_ritz_type = None
                 self._emit_drop_for_all_scopes(exclude_var)
+                self._emit_after_scope_drops()
                 self.builder.ret_void()
                 self.has_returned = True
                 return True
@@ -143,12 +155,25 @@ class StmtEmitter:
         else:
             # Emit drops for all scopes before return
             self._emit_drop_for_all_scopes()
+            self._emit_after_scope_drops()
             if ret_type == self.void:
                 self.builder.ret_void()
             else:
                 self.builder.ret(self._zero_constant(ret_type))
         self.has_returned = True
         return True
+
+    def _emit_after_scope_drops(self) -> None:
+        """What a `Leave` runs between its jump's scope drops and the jump,
+        in a scope of its own: a local one of them declares (a `defer`
+        body's) is dropped before the jump too."""
+        after, self._after_scope_drops = self._after_scope_drops, ()
+        if not after:
+            return
+        self._push_drop_scope()
+        for stmt in after:
+            self._emit_stmt(stmt)
+        self._leave_drop_scope()
 
     def _emit_var_stmt(self, stmt: rast.VarStmt) -> None:
         """Emit `var` binding, declared or inferred type (AGAST #1826)."""
@@ -187,7 +212,11 @@ class StmtEmitter:
 
         # Always allocate in entry block to prevent stack leaks in loops
         # and to ensure allocas dominate all uses (required for mem2reg).
-        alloca = self._alloca_in_entry_block(ty, f"{stmt.name}.addr")
+        # A fn's result built in a `var` (an async fn's future) is built in
+        # the caller's slot when the fn returns through one.
+        alloca = self._sret_dest(self.current_fn, ty) if getattr(stmt, 'is_result', False) else None
+        if alloca is None:
+            alloca = self._alloca_in_entry_block(ty, f"{stmt.name}.addr")
 
         if stmt.value:
             # LARB R49: a literal is not a `String`.
@@ -251,6 +280,7 @@ class StmtEmitter:
                 self.simd_expected_type = None  # Clear SIMD context
                 if stmt.type:
                     self._check_initialiser_has_value(stmt, val)
+                    self._reject_async_method_into(stmt)
                     self._reject_enum_as_int(val, ty, stmt.type,
                                              getattr(stmt, 'span', None))
                     self._reject_another_struct(stmt, val, ty)
@@ -324,6 +354,7 @@ class StmtEmitter:
             self._literal_ctx_nodes = saved_let_ctx
         if stmt.type:
             self._check_initialiser_has_value(stmt, val)
+            self._reject_async_method_into(stmt)
             # Use declared type and convert value if needed
             declared_ty = self._ritz_type_to_llvm(stmt.type)
             src_ty = val.type  # before _convert_type hides any narrowing
@@ -699,9 +730,18 @@ class StmtEmitter:
             struct_ptr = self._emit_lvalue_addr(stmt.target.expr)
         else:
             raise self._err(f"Invalid type for field assignment: {struct_val.type}")
+        pointee_type = struct_ptr.type.pointee
+        if getattr(stmt, 'builds_in_place', False) and isinstance(pointee_type, ir.BaseStructType):
+            # A child future's constructor writes the field: no copy of the
+            # future in this frame.
+            idx = self._get_struct_field_index(
+                self._get_struct_name_from_type(pointee_type), stmt.target.field)
+            field_ptr = self.builder.gep(struct_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
+            val = self._emit_assign_value(stmt, target_enum, target_slot)
+            self.builder.store_fresh(val, field_ptr)
+            return None
         # The place is addressed: now `v` (LARB R61).
         val = self._emit_assign_value(stmt, target_enum, target_slot)
-        pointee_type = struct_ptr.type.pointee
         if self._assign_tuple_element(stmt, struct_ptr, val):
             pass
         elif isinstance(pointee_type, ir.BaseStructType):
@@ -713,11 +753,32 @@ class StmtEmitter:
             field_llvm_type = self._ritz_type_to_llvm(field_type)
             field_ptr = self.builder.gep(struct_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
             val = self._convert_type(val, field_llvm_type, stmt.value)
-            self._drop_old_field(stmt.target, field_ptr, field_type)
-            self.builder.store(val, field_ptr)
+            live = getattr(stmt, 'live_flag', None)
+            if live is None:
+                self._drop_old_field(stmt.target, field_ptr, field_type)
+                self.builder.store(val, field_ptr)
+            else:
+                self._store_owned_local(live, field_ptr, field_type, val, stmt)
         else:
             raise self._err(f"Cannot assign field on non-struct pointer: {pointee_type}")
         return None
+
+    def _store_owned_local(self, live: rast.Expr, place: ir.Value, ty: rast.Type,
+                           val: ir.Value, stmt: rast.AssignStmt) -> None:
+        """`x = v` for an owned local an async fn's future holds (§16.5),
+        once `v` is evaluated: the future's field `live` says whether `x`
+        still owns a value, which is dropped first; then `x` owns `v`."""
+        owns = self._emit_expr(live)
+        drop_block = self.current_fn.append_basic_block("drop.old_local")
+        cont_block = self.current_fn.append_basic_block("drop.old_local.cont")
+        self.builder.cbranch(owns, drop_block, cont_block)
+        self.builder.position_at_end(drop_block)
+        self._emit_drop_glue(place, ty)
+        self.builder.branch(cont_block)
+        self.builder.position_at_end(cont_block)
+        self.builder.store(val, place)
+        self._emit_stmt(rast.AssignStmt(span=stmt.span, target=live,
+                                        value=rast.BoolLit(span=stmt.span, value=True)))
 
     def _emit_expr_stmt(self, stmt: rast.ExprStmt) -> Union[bool, ir.Value, None]:
         """Emit an expression statement whose value is discarded (#2137)."""

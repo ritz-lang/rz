@@ -1,0 +1,455 @@
+# async_await.ritz - a receiver's type, and what an `await` awaits
+#
+# A receiver is typed by the declarations in reach and nothing else: a param
+# or a typed local (a reference or a pointer to the struct too), a field path
+# from one, what a declared fn or method returns, what an await gives.  Where
+# they say nothing the answer is "untyped", and the caller refuses the await:
+# an untyped receiver is never taken for a poll source.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.cstr
+import ritzlib.strview
+
+import ast
+import ast_query     # tagged_enum_arg_in, is_tagged_enum_type
+import async_ast       # its node builders and names
+import async_try       # al_is_try_match, al_try_payload
+import async_typing   # the module's async fns, a fn's locals and states
+
+# The async fn whose `<name>$Future` a held local `e` is (R79): `var p =
+# slow()`, then `await p`.  None for anything else.
+pub fn al_held_async(lower: *AsyncLower, a: *AlFn, e: *Expr) -> Option<*AlAsync>
+    if e == null or e.kind != ExprKind.Ident
+        return None
+    match al_local_find(a, e.ident)
+        Some(l) =>
+            if l.ty != TypeKind.Struct or l.type_name.ptr == null or not al_ends_with(l.type_name, "$Future")
+                return None
+            al_find_async(lower, l.type_name.take(l.type_name.len - 7))   # drop the `$Future`
+        None => None
+
+# The struct a local `l` is, refers to or points at; empty otherwise.
+fn al_local_struct(l: *AlLocal) -> StrView
+    if l == null or l.type_name.ptr == null
+        return strview_empty()
+    match l.ty
+        TypeKind.Struct => l.type_name
+        TypeKind.Ptr => if l.pointee == TypeKind.Struct then l.type_name else strview_empty()
+        TypeKind.Ref | TypeKind.MutRef => if l.ref_inner == TypeKind.Struct then l.type_name else strview_empty()
+        _ => strview_empty()
+
+# Field `name` of struct `ty`, as the module declares it; null when `ty` is
+# no concrete struct here or has no such field.
+fn al_field_named(m: *Module, ty: StrView, name: StrView) -> *StructField
+    var st: *StructDef = m.structs
+    while st != null
+        if st.type_params == null and al_eq(st.name, ty)
+            var f: *StructField = st.fields
+            while f != null
+                if al_eq(f.name, name)
+                    return f
+                f = f.next
+            return null
+        st = st.next
+    null
+
+# The struct field `f` is, refers to or points at; empty otherwise.
+fn al_field_struct(f: *StructField) -> StrView
+    if f.field_type_name.len == 0
+        return strview_empty()
+    match f.field_type
+        TypeKind.Struct | TypeKind.Ref | TypeKind.MutRef => f.field_type_name
+        TypeKind.Ptr => if f.ptr_pointee == TypeKind.Struct then f.field_type_name else strview_empty()
+        _ => strview_empty()
+
+# The struct `f` returns, by value or behind one pointer or reference; empty
+# otherwise.  A `-> *T` / `@T` / `@&T` keeps T's name, a primitive's too.
+fn al_ret_struct(f: *FnDef) -> StrView
+    let n: StrView = f.return_type_name
+    if n.len == 0 or f.ret_array != null or f.ret_ptr_array != null or f.ret_fn_sig != null
+        return strview_empty()
+    match f.return_type
+        TypeKind.Struct => n
+        TypeKind.Ptr | TypeKind.Ref | TypeKind.MutRef => if al_prim_of(n) == TypeKind.Void then n else strview_empty()
+        _ => strview_empty()
+
+# The struct a value of `e`'s type is, refers to or points at, where the
+# declarations in reach say: a param or typed local, a field path from one,
+# what a declared fn or method returns, what an await gives.  Empty when they
+# don't (an index, a fn pointer's call, an arm's binding, a future).
+pub fn al_struct_of(lower: *AsyncLower, a: *AlFn, e: *Expr) -> StrView
+    var r: *Expr = e
+    while r != null and r.kind == ExprKind.Unary and (r.op == OpKind.Addr or r.op == OpKind.AddrMut or r.op == OpKind.Deref)
+        r = r.operand
+    if r == null
+        return strview_empty()
+    match r.kind
+        ExprKind.Ident =>
+            return match al_local_find(a, r.ident)
+                Some(l) => al_local_struct(l)
+                None => strview_empty()
+        ExprKind.Member =>
+            let base: StrView = al_struct_of(lower, a, r.left)
+            if base.len == 0
+                return strview_empty()
+            let f: *StructField = al_field_named(lower.module, base, r.ident)
+            if f == null
+                return strview_empty()
+            return al_field_struct(f)
+        ExprKind.Call | ExprKind.Method =>
+            let w: AlAwaited = al_awaited(lower, a, r)
+            if w.kind != AwaitKind.Source or w.source == null
+                return strview_empty()
+            return al_ret_struct(w.source)
+        ExprKind.Await =>
+            let w: AlAwaited = al_awaited(lower, a, r.operand)
+            match w.kind
+                AwaitKind.Future | AwaitKind.Held =>
+                    return al_ret_struct(w.callee.f)
+                AwaitKind.Source =>
+                    var t: AlLocal
+                    if w.source == null or not al_set_source_value(@t, w.source)
+                        return strview_empty()
+                    return al_local_struct(@t)
+                AwaitKind.Untyped => pass
+        _ => pass
+    strview_empty()
+
+# Whether an impl block of the module is on type `ty`.
+fn al_has_impl(m: *Module, ty: StrView) -> bool
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        if al_eq(ib.type_name, ty)
+            return true
+        ib = ib.next
+    false
+
+# The type whose method `e`, a method call, calls: its receiver's struct, or
+# for `Type.f(..)` the type it names.  Empty when the receiver is untyped.
+pub fn al_method_owner(lower: *AsyncLower, a: *AlFn, e: *Expr) -> StrView
+    let ty: StrView = al_struct_of(lower, a, e.left)
+    if ty.len > 0
+        return ty
+    let recv: *Expr = e.left
+    if recv == null or recv.kind != ExprKind.Ident or al_local_find(a, recv.ident).is_some()
+        return strview_empty()
+    if al_has_impl(lower.module, recv.ident)
+        return recv.ident
+    strview_empty()
+
+# The method `name` of an inherent or trait impl on struct `ty`, or of the
+# generic impl `ty` is an instance of, which is a fn of its own (`W$i32_m`);
+# None if none.
+pub fn al_find_method(lower: *AsyncLower, ty_sv: StrView, name_sv: StrView) -> Option<*FnDef>
+    var ib: *ImplBlock = lower.module.impls
+    while ib != null
+        if ib.type_params == null and al_eq(ib.type_name, ty_sv)
+            var m: *FnDef = ib.methods
+            while m != null
+                if al_eq(m.name, name_sv)
+                    return Some(m)
+                m = m.next
+        ib = ib.next
+    var f: *FnDef = lower.module.functions
+    while f != null
+        if f.type_params == null and al_eq(f.method_name, name_sv) and al_method_name_is(f.name, ty_sv, name_sv)
+            return Some(f)
+        f = f.next
+    None
+
+# What `await e` awaits.
+pub enum AwaitKind
+    Future      # a call of an async fn or method: it builds the future
+    Held        # a local that holds a future
+    Source      # anything else: a poll source, evaluated again at each poll
+    Untyped     # a method's call on a receiver no declaration types
+
+pub struct AlAwaited
+    kind: AwaitKind
+    callee: *AlAsync    # Future, Held: whose future it is
+    source: *FnDef      # Source: the fn or method called; null when no declaration says
+
+# Whether the named call `e` is a call of a local, a fn pointer's.  A local
+# declared with a fn type wins over a fn of its name (LANGUAGE_SPEC §4.3);
+# any other local of a fn's name is a value beside it (`let got = got()`),
+# and the call names the fn.
+pub fn al_calls_local(lower: *AsyncLower, a: *AlFn, e: *Expr) -> bool
+    match al_local_find(a, e.func_name)
+        Some(l) => l.fn_sig != null or al_find_fn(lower, e.func_name, e.call_type_suffix).is_none()
+        None => false
+
+# Whether `e`, a method's receiver, is a place: a name or a field path from
+# one, under any `@` or `*`.
+fn al_recv_is_place(e: *Expr) -> bool
+    var r: *Expr = e
+    while r != null
+        if r.kind == ExprKind.Unary and (r.op == OpKind.Addr or r.op == OpKind.AddrMut or r.op == OpKind.Deref)
+            r = r.operand
+        else if r.kind == ExprKind.Member
+            r = r.left
+        else
+            return r.kind == ExprKind.Ident
+    false
+
+# What the operand `e` of an `await` is.  A Source's fn is the sync fn or
+# method it calls: `src(..)` of a declared fn, or `r.m(..)` with `r` typed.
+# Null when no declaration says (a fn pointer's call); ritz0's poll_source_fn.
+pub fn al_awaited(lower: *AsyncLower, a: *AlFn, e: *Expr) -> AlAwaited
+    var w: AlAwaited
+    w.kind = AwaitKind.Source
+    w.callee = null
+    w.source = null
+    if e == null
+        return w
+    if e.kind == ExprKind.Method
+        let ty: StrView = al_method_owner(lower, a, e)
+        # An async fn's future outlives the statement: a receiver that is no
+        # place (a call's result, an awaited value) would be gone by its
+        # next poll.
+        if ty.len == 0 or (a.sync == 0 and not al_recv_is_place(e.left))
+            w.kind = AwaitKind.Untyped
+            return w
+        match al_method_async(lower, ty, e.ident)
+            Some(g) =>
+                w.callee = g
+                w.kind = AwaitKind.Future
+            None =>
+                match al_find_method(lower, ty, e.ident)
+                    Some(m) =>
+                        w.source = m
+                    None => pass
+        return w
+    if e.kind == ExprKind.Call and e.func_name.ptr != null
+        if al_calls_local(lower, a, e)
+            return w    # a fn pointer's call
+        match al_call_of_async(lower, e)
+            Some(g) =>
+                w.callee = g
+                w.kind = AwaitKind.Future
+                return w
+            None => pass
+        match al_find_fn(lower, e.func_name, e.call_type_suffix)
+            Some(f) =>
+                if f.type_params == null
+                    w.source = f
+            None => pass
+        return w
+    match al_held_async(lower, a, e)
+        Some(g) =>
+            w.callee = g
+            w.kind = AwaitKind.Held
+        None => pass
+    w
+
+# A method call's receiver as the source wrote it, for a message: a name, a
+# field path; `..` for anything longer.
+pub fn al_push_recv(m: @&String, e: *Expr)
+    if e != null and e.kind == ExprKind.Ident
+        m.push_str(e.ident)
+    else if e != null and e.kind == ExprKind.Member
+        al_push_recv(m, e.left)
+        m.push_str(".")
+        m.push_str(e.ident)
+    else
+        m.push_str("..")
+
+# `await r.m(..)` where nothing in reach types `r`: refused, never taken for
+# a poll source, which would call `m` again at every poll.
+pub fn al_untyped_receiver(ctx: @&ParseCtx, a: *AlFn, aw: *Expr)
+    let name: StrView = aw.operand.ident
+    var m: String = string_new()
+    format_into(@&m, "`await` of `.{name}(..)`: the receiver's type is not known here; bind the receiver to a typed local (`let r: T = ..`) and write `await r.{name}(..)`")
+    al_refuse(ctx, a, @&m, aw.span)
+
+# `l` holds poll source f's T, of its declared `-> Option<T>` (monomorphised
+# `Option$T`): 1; 0 when f returns no Option, or a T ritz1 can't hold in a
+# future.  ritz0's PollAbi.source_value_type.
+pub fn al_set_source_value(l: *AlLocal, f: *FnDef) -> bool
+    if f.return_type != TypeKind.Struct or f.return_type_name.ptr == null
+        return false
+    if f.return_type_name.len <= OPTION_PREFIX.len or not f.return_type_name.starts_with(OPTION_PREFIX)
+        return false
+    al_set_mangled(l, f.return_type_name.skip(OPTION_PREFIX.len as i64))
+
+# `l` holds a value of mangled type `t` (`i32`, `ptr_Node`, `Vec$u8`): true;
+# false for a type ritz1 can't hold in a future by name.
+pub fn al_set_mangled(l: *AlLocal, t: StrView) -> bool
+    if t.ptr == null or t.len <= 0
+        return false
+    let prim: TypeKind = al_prim_of(t)
+    if prim != TypeKind.Void
+        al_set_scalar(l, prim)
+        return true
+    if al_starts_with(t, "ptr_")
+        let inner: StrView = t.skip(4)
+        if al_starts_with(inner, "ptr_") or al_type_name_unheld(inner)
+            return false
+        al_set_scalar(l, TypeKind.Ptr)
+        let pt: TypeKind = al_prim_of(inner)
+        if pt != TypeKind.Void
+            l.pointee = pt
+        else
+            l.pointee = TypeKind.Struct
+            l.type_name = inner
+        return true
+    if al_type_name_unheld(t)
+        return false
+    al_set_struct(l, t)
+    true
+
+# 1 when a mangled type argument names a type a future can't hold as a struct
+# field by name: a reference (`ref_`, `refmut_`) or an array (`arr4_`).
+pub fn al_type_name_unheld(t: StrView) -> bool
+    if al_starts_with(t, "ref_") or al_starts_with(t, "refmut_")
+        return true
+    if t.len > 3 and al_starts_with(t, "arr") and *(t.ptr + 3) >= 48 and *(t.ptr + 3) <= 57
+        return true
+    false
+
+# `await e` in an async fn, e no async fn's call nor a held future: a poll
+# source, refused at the await when no declaration types it, or it returns no
+# `Option<T>`, in ritz0's words (check_poll_source).
+# Run as the analysis walks, so in source order and before the locals'.
+pub fn al_check_source(lower: *AsyncLower, a: *AlFn, aw: *Expr)
+    let inner: *Expr = aw.operand
+    let w: AlAwaited = al_awaited(lower, a, inner)
+    if w.kind == AwaitKind.Untyped
+        al_untyped_receiver(lower.ctx, a, aw)
+        return
+    if w.kind != AwaitKind.Source
+        if a.entry != null
+            al_note_await(a.entry, w.callee, aw.span)
+        return
+    let f: *FnDef = w.source
+    if f == null
+        var m: String = string_new()
+        m.push_str("`await`: the poll source's type is unknown; a poll source is a call of a fn or method declared to return `Option<T>`")
+        al_refuse(lower.ctx, a, @&m, aw.span)
+        return
+    var probe: AlLocal
+    if al_set_source_value(@probe, f)
+        return
+    var m: String = string_new()
+    m.push_str("`await ")
+    if inner.kind == ExprKind.Method
+        al_push_recv(@&m, inner.left)
+        m.push_str(".")
+    # A generic impl's method is a fn of its own here; its source name is the method's.
+    let shown: StrView = if f.method_name.len > 0 then f.method_name else f.name
+    m.push_str(shown)
+    m.push_str("(..)`: a poll source returns `Option<T>` (`None` while Pending, `Some(v)` when Ready); `")
+    m.push_str(shown)
+    m.push_str("` does not")
+    al_refuse(lower.ctx, a, @&m, aw.span)
+
+# A value's type into `l`, as ritz0's _infer_type answers it; false when it
+# can't tell.
+pub fn al_infer(lower: *AsyncLower, a: *AlFn, e: *Expr, l: *AlLocal) -> bool
+    if e == null
+        return false
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Await =>
+            let w: AlAwaited = al_awaited(lower, a, e.operand)
+            match w.kind
+                AwaitKind.Future | AwaitKind.Held =>
+                    return al_set_ret(l, w.callee.f)   # the awaited fn's result (R78)
+                AwaitKind.Source =>
+                    # A hand-written poll source's T, of its `Option<T>`.
+                    if w.source == null
+                        return false
+                    return al_set_source_value(l, w.source)
+                AwaitKind.Untyped =>
+                    return false
+        ExprKind.Match =>
+            # A lowered `e?`: e's Ok / Some argument, the type
+            # `?` gives.  Any other match is untold, as before.
+            if not al_is_try_match(e)
+                return false
+            var c: AlLocal
+            if not al_infer(lower, a, e.left, @c) or c.ty != TypeKind.Struct
+                return false
+            return al_set_mangled(l, al_try_payload(lower.ctx, lower.module, c.type_name))
+        ExprKind.IntLit =>
+            if e.lit_kind == LitKind.True or e.lit_kind == LitKind.False
+                al_set_scalar(l, TypeKind.Bool)
+            else
+                al_set_scalar(l, TypeKind.I64)
+            return true
+        ExprKind.FloatLit =>
+            al_set_scalar(l, TypeKind.F64)
+            return true
+        ExprKind.CharLit =>
+            al_set_scalar(l, TypeKind.U8)
+            return true
+        ExprKind.Ident =>
+            let src: *AlLocal = match al_local_find(a, e.ident)
+                Some(found) => found
+                None => return false
+            if src.ty == TypeKind.Void
+                return false
+            if src.lent
+                # A `name:& T` param's name is the T it was lent.
+                if src.ref_inner == TypeKind.Struct
+                    al_set_struct(l, src.type_name)
+                else
+                    al_set_scalar(l, src.ref_inner)
+                return true
+            al_copy_type(l, src)
+            return true
+        ExprKind.Cast =>
+            if e.type_kind == TypeKind.Struct or e.type_kind == TypeKind.Ptr or e.type_kind == TypeKind.PtrPtr or e.type_kind == TypeKind.Array or e.type_kind == TypeKind.Ref or e.type_kind == TypeKind.MutRef
+                return false
+            al_set_scalar(l, e.type_kind)
+            return true
+        ExprKind.Binary =>
+            if op_is_cmp_or_logic(e.op)
+                al_set_scalar(l, TypeKind.Bool)
+                return true
+            if e.op != OpKind.Shl and e.op != OpKind.Shr and e.left.kind == ExprKind.IntLit and e.right.kind != ExprKind.IntLit
+                return al_infer(lower, a, e.right, l)
+            return al_infer(lower, a, e.left, l)
+        ExprKind.Unary =>
+            match e.op
+                OpKind.Not =>
+                    al_set_scalar(l, TypeKind.Bool)
+                    return true
+                OpKind.Neg | OpKind.BitNot =>
+                    return al_infer(lower, a, e.operand, l)
+                _ => pass
+            return false
+        _ => pass
+    if k == ExprKind.Method
+        # A bare call of an async method is its future; a plain method's
+        # result is untold, as before.
+        let w: AlAwaited = al_awaited(lower, a, e)
+        if w.kind != AwaitKind.Future
+            return false
+        al_set_struct(l, al_future_struct_name(w.callee.name))
+        return true
+    if k == ExprKind.Call and e.func_name.ptr != null
+        if al_calls_local(lower, a, e)
+            return false
+        match al_call_of_async(lower, e)
+            Some(g) =>
+                # A bare call is the fn's future.
+                al_set_struct(l, al_future_struct_name(g.name))
+                return true
+            None => pass
+        let f: *FnDef = match al_find_fn(lower, e.func_name, e.call_type_suffix)
+            Some(found) => found
+            None => return false
+        if f.type_params != null
+            return false
+        if f.return_type == TypeKind.Struct
+            al_set_struct(l, f.return_type_name)
+            return true
+        if f.return_type == TypeKind.Void or f.return_type == TypeKind.Ptr or f.return_type == TypeKind.PtrPtr or al_type_unsupported(f.return_type, TypeKind.Void)
+            return false
+        al_set_scalar(l, f.return_type)
+        return true
+    false

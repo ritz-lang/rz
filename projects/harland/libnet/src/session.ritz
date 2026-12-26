@@ -5,10 +5,13 @@
 # caller then lays its NetExchange over the region with libnet.ring's
 # app_req_ring / app_ev_ring. libnet's calls never make a syscall, so the
 # app wakes the service after it publishes (Session.wake) and parks on the
-# exchange when a call answers Pending (Session.park). Harland only.
+# exchange when a call answers Pending (Session.park). A program with other
+# things to wait for parks on the exchange and its fds in one wait
+# (Session.park_among). Harland only.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
+import ritzlib.fd { POLLIN, POLLOUT, PollFd }
 import ritzlib.net_record { net_exchange }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -18,12 +21,16 @@ import ritzlib.strview { StrView }
 
 import driver_abi.wait {
     EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, EVENT_SPACE, EVENT_SYS,
-    WAIT_STDIN, WaitSource, WaitEvent, WaitRequest,
+    WAIT_SOURCE_CAP, WAIT_STDIN, WaitSource, WaitEvent, WaitRequest,
 }
 import net_abi.app { APP_REGION_SIZE }
 
 # ShmWait's answer when it copied records out (1 is the deadline, 0 an IRQ).
 const WAIT_COLLECTED: i64 = 2
+
+# The longest park_among sleeps when the wait could not watch every fd it
+# was given: how soon the caller looks at the rest itself.
+const UNWATCHED_LOOK_MS: u64 = 10
 
 # The inbox records a wait hands back to its caller rather than lose.
 const INBOX_EVENTS: u32 = EVENT_ATTACH | EVENT_SYS
@@ -49,6 +56,41 @@ pub fn park_notice(r: i64, out_count: u32, event: WaitEvent) -> ParkNotice
     if (event.bits & INBOX_EVENTS) != 0
         return ParkNotice.Inbox(event)
     ParkNotice.Woke
+
+# What one park among fds asks the kernel to watch.
+pub struct ParkPlan
+    sources: [WAIT_SOURCE_CAP]WaitSource     # the first `count` are set
+    count: u32
+    flags: u32                       # WAIT_STDIN when fd 0 is waited on for input
+    whole: bool                      # false when some fd did not fit
+
+impl ParkPlan
+    fn list(self: @&ParkPlan, source: WaitSource)
+        if self.count >= WAIT_SOURCE_CAP
+            self.whole = false
+            return
+        self.sources[self.count as i64] = source
+        self.count += 1
+
+# The wait for the posts in `mask` on exchange `handle`, or for one of
+# `fds` to be ready as its PollFd asks. The exchange leads, so its record
+# is the one a one-slot wait copies. Input on fd 0 is WAIT_STDIN: fd 0 may
+# be the console, which is no fd source.
+pub fn park_plan(handle: u64, mask: u32, fds: Span<PollFd>) -> ParkPlan
+    var plan: ParkPlan
+    plan.count = 0
+    plan.flags = 0
+    plan.whole = true
+    plan.list(WaitSource.of(handle, mask))
+    for waited in fds
+        if (waited.events & POLLIN) != 0
+            if waited.fd == 0
+                plan.flags = plan.flags | WAIT_STDIN
+            else
+                plan.list(WaitSource.fd(waited.fd))
+        if (waited.events & POLLOUT) != 0
+            plan.list(WaitSource.fd_room(waited.fd))
+    plan
 
 # True when `event` retires the exchange on `handle`: the service or the
 # driver behind it exited, so the exchange will not answer again.
@@ -158,6 +200,27 @@ impl Session
     pub fn park_or_stdin(self: @Session, deadline_ms: u64) -> ParkNotice
         self.park_on(EVENT_DATA, WAIT_STDIN, deadline_ms)
 
+    # park for the posts in `mask` that also ends once one of `fds` is ready
+    # as its PollFd asks: a program's network and its pipes, ptys and
+    # keyboard in one wait. Which of them is ready is the caller's to look
+    # at. The kernel watches pipe and pty ends (and fd 0, whatever it is);
+    # given another kind of fd, or more than one wait lists, the park lasts
+    # at most UNWATCHED_LOOK_MS so the caller soon looks at those itself. A
+    # retired exchange and inbox records come back as park's do.
+    pub fn park_among(self: @Session, mask: u32, fds: Span<PollFd>, deadline_ms: u64) -> ParkNotice
+        var plan: ParkPlan = park_plan(self.handle, mask, fds)
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var req = WaitRequest {
+            sources: @plan.sources[0], source_count: plan.count, out_cap: 1, out: @event,
+            deadline: if plan.whole then deadline_ms else short_look(deadline_ms),
+            out_count: 0, flags: plan.flags
+        }
+        # As park_on: the kernel reads the sources and writes `event` and
+        # out_count, all of which outlive the call.
+        match shm_wait(span_of_bytes<WaitRequest>(@&req))
+            Ok(n) => park_notice(n, req.out_count, event)
+            Err(_) => self.park_on(mask, plan.flags, short_look(deadline_ms))
+
     # One ShmWait on the exchange for the posts in `mask`, under the
     # WaitRequest `flags`.
     fn park_on(self: @Session, mask: u32, flags: u32, deadline_ms: u64) -> ParkNotice
@@ -172,6 +235,12 @@ impl Session
         match shm_wait(span_of_bytes<WaitRequest>(@&req))
             Ok(n) => park_notice(n, req.out_count, event)
             Err(_) => ParkNotice.Woke
+
+# `deadline_ms`, or UNWATCHED_LOOK_MS when that is sooner.
+fn short_look(deadline_ms: u64) -> u64
+    if deadline_ms < UNWATCHED_LOOK_MS
+        return deadline_ms
+    UNWATCHED_LOOK_MS
 
 # The inbox record a one-slot ShmWait copied out: `event` when the wait
 # answered `r` = WAIT_COLLECTED with `out_count` 1 and the record is an

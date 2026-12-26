@@ -76,7 +76,7 @@ import ritzlib.strview
 
 import ast
 import ast_helpers
-import impl_names { impl_has_drop }
+import impl_names { impl_has_drop, impl_has_made_drop }
 import emitter_core
 import emitter_seam   # emit_stmt
 import emitter_abi   # sret / byval moved out of emitter_core
@@ -178,7 +178,11 @@ fn own_has_drop_impl(s: @&EmitterState, name: StrView) -> bool
     own_has_drop_impl_in(s.sym.mono.pctx, s.sym.module, name)
 
 pub fn own_has_drop_impl_in(ctx: @&ParseCtx, m: *Module, name: StrView) -> bool
-    impl_has_drop(ctx, m, name.take(own_base_len(name) as i64))
+    let base_len: i64 = own_base_len(name) as i64
+    if impl_has_drop(ctx, m, name.take(base_len))
+        return true
+    # A future's drop is written for the type by its whole name.
+    base_len < name.len and impl_has_made_drop(ctx, m, name)
 
 fn own_move_only(s: @&EmitterState, name: StrView) -> bool
     own_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, name)
@@ -244,6 +248,9 @@ fn own_walk_name(w: @&MoveWalk, name: StrView) -> bool
     false
 
 fn own_walk_field(w: @&MoveWalk, f: *StructField) -> bool
+    # A future's slot: the future's own `drop` drops it, not the glue.
+    if f.unowned
+        return false
     if f.field_type == TypeKind.Struct
         return own_walk_name(w, own_field_type(f))
     # Not an array of structs: an empty name, which is no move-only type.
@@ -334,14 +341,17 @@ fn own_emit_own_drop(s: @&EmitterState, ptr: i32, name: StrView)
         return
     if own_base_len(name) < name.len as i32
         # A generic impl: monomorph specialised its methods as `Box$i32_drop`.
-        let fd: *FnDef = match find_spec_impl_method(s, name, "drop")
-            Some(found) => found
-            None => return
-        let callee: StrView = fd.name
-        let callee_ir: String = ir_name(callee)
-        format_into(s, "  call void @{callee_ir.as_view()}(ptr %.{ptr})\n")
-        s.add_extern(callee)
-        return
+        match find_spec_impl_method(s, name, "drop")
+            Some(fd) =>
+                let callee: StrView = fd.name
+                let callee_ir: String = ir_name(callee)
+                format_into(s, "  call void @{callee_ir.as_view()}(ptr %.{ptr})\n")
+                s.add_extern(callee)
+                return
+            None =>
+                # A future's drop is its impl block's method, as any type's.
+                if not impl_has_made_drop(s.sym.mono.pctx, s.sym.module, name)
+                    return
     let callee_sym: StrView = s.method_symbol(name, "drop")
     let callee_ir: String = ir_name(callee_sym)
     format_into(s, "  call void @{callee_ir.as_view()}(ptr %.{ptr})\n")

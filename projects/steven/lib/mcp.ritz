@@ -21,7 +21,9 @@ import lib.encode { push_json_string }
 import lib.mcp_http { HttpLink, HttpServer, http_server }
 import lib.mcp_sse { SseServer, sse_server }
 import lib.mcp_stdio { StdioServer, spawn_stdio }
-import lib.mcp_wire { Link, MCP_CALL_MS, MCP_START_MS, McpError, MCP_PROTOCOL_VERSION, ServerSpec,  }
+import lib.mcp_wire {
+    Field, Link, MCP_CALL_MS, MCP_START_MS, McpError, MCP_PROTOCOL_VERSION, ServerSpec,
+}
 import lib.tool_core { ToolError, ToolOutcome, need, tool_ok }
 
 # The most bytes of a tool result handed to the model.
@@ -35,15 +37,23 @@ enum Conn
     Events(SseServer)
 
 impl Conn
-    fn request(self: @&Conn, method: StrView, params: StrView, wait_ms: i64) -> Result<Json, McpError>
+    async fn request(
+        self: @&Conn, method: StrView, params: StrView, wait_ms: i64
+    ) -> Result<Json, McpError>
         match @&*self
-            Pipe(server) => server.request(method, params, wait_ms)
+            Pipe(server) =>
+                let reply: Result<Json, McpError> = await server.request(method, params, wait_ms)
+                reply
             Web(server) => server.request(method, params, wait_ms)
-            Events(server) => server.request(method, params, wait_ms)
+            Events(server) =>
+                let reply: Result<Json, McpError> = await server.request(method, params, wait_ms)
+                reply
 
-    fn notify(self: @&Conn, method: StrView, wait_ms: i64) -> Result<(), McpError>
+    async fn notify(self: @&Conn, method: StrView, wait_ms: i64) -> Result<(), McpError>
         match @&*self
-            Pipe(server) => server.notify(method)
+            Pipe(server) =>
+                let sent: Result<(), McpError> = await server.notify(method)
+                sent
             Web(server) => server.notify(method, wait_ms)
             Events(server) => server.notify(method, wait_ms)
 
@@ -149,24 +159,26 @@ impl Mcp
 
     # Start the server `spec` names (a program runs in `dir`), initialize
     # it and take its tools: how many it offers.
-    pub fn start(self: @&Mcp, spec: @ServerSpec, dir: StrView) -> Result<i64, McpError>
-        var conn: Conn = self.connect(spec, dir)?
+    pub async fn start(self: @&Mcp, spec: @ServerSpec, dir: StrView) -> Result<i64, McpError>
+        var conn: Conn = (await self.connect(spec, dir))?
         var hello: String = string_new()
         format_into(@&hello, "\{\"protocolVersion\":\"{MCP_PROTOCOL_VERSION}\",\"capabilities\":\{\},")
         hello.push_str("\"clientInfo\":{\"name\":\"steven\",\"version\":\"0.1.0\"}}")
-        let reply: Json = conn.request("initialize", hello.as_view(), self.start_ms)?
+        let reply: Json = (await conn.request("initialize", hello.as_view(), self.start_ms))?
         let resources: bool = offers(@reply, "resources")
-        conn.notify("notifications/initialized", self.start_ms)?
+        (await conn.notify("notifications/initialized", self.start_ms))?
         let index: i64 = self.servers.len()
         let before: i64 = self.tools.len()
-        match list_tools(@&conn, spec.name.as_view(), index, self.start_ms, @&self.tools)
+        match await list_tools(@&conn, spec.name.as_view(), index, self.start_ms, @&self.tools)
             Ok(_) => pass
             Err(e) =>
                 self.tools.truncate(before)
                 return Err(e)
         if offers(@reply, "prompts")
             let prompts_before: i64 = self.prompts.len()
-            match list_prompts(@&conn, spec.name.as_view(), index, self.start_ms, @&self.prompts)
+            match await list_prompts(
+                @&conn, spec.name.as_view(), index, self.start_ms, @&self.prompts
+            )
                 Ok(_) => pass
                 Err(e) =>
                     self.tools.truncate(before)
@@ -176,8 +188,9 @@ impl Mcp
         self.servers.push(Remote { name: string_from(spec.name.as_view()), conn: conn, resources: resources })
         Ok(count)
 
-    fn connect(self: @Mcp, spec: @ServerSpec, dir: StrView) -> Result<Conn, McpError>
-        match @spec.link
+    async fn connect(self: @Mcp, spec: @ServerSpec, dir: StrView) -> Result<Conn, McpError>
+        let how: @Link = @spec.link
+        match how
             Link.Stdio(command, args, env) =>
                 # The server can exit at any time: a write to it must be
                 # Err(Pipe), not a SIGPIPE that ends steven.
@@ -189,10 +202,18 @@ impl Mcp
                 match self.http
                     Some(link) => Ok(Conn.Web(http_server(url.as_view(), @headers, link)))
                     None => Err(McpError.NoHttp)
-            Link.Sse(url, headers) =>
-                match self.http
-                    Some(link) => Ok(Conn.Events(sse_server(url.as_view(), @headers, link, dir, self.start_ms)?))
-                    None => Err(McpError.NoHttp)
+            Link.Sse(url, headers) => await self.events_conn(url.as_view(), @headers, dir)
+
+    # The connection to an SSE server at `url`: its listener is started in
+    # `dir`. Err(NoHttp) when this build has no HTTP link.
+    async fn events_conn(
+        self: @Mcp, url: StrView, headers: @Vec<Field>, dir: StrView
+    ) -> Result<Conn, McpError>
+        let link: HttpLink = match self.http
+            Some(given) => given
+            None => return Err(McpError.NoHttp)
+        let server: SseServer = (await sse_server(url, headers, link, dir, self.start_ms))?
+        Ok(Conn.Events(server))
 
     # How many prompts the servers offer.
     pub fn prompt_count(self: @Mcp) -> i64
@@ -212,7 +233,7 @@ impl Mcp
     # The text of the prompt `full` names, as its server gives it with the
     # arguments taken from `args` in order, split at spaces: the last takes
     # the rest of the line.
-    pub fn get_prompt(self: @&Mcp, full: StrView, args: StrView) -> Result<String, McpError>
+    pub async fn get_prompt(self: @&Mcp, full: StrView, args: StrView) -> Result<String, McpError>
         var at: i64 = 0 - 1
         for i in 0..self.prompts.len()
             if self.prompts[i].full.as_view().eq(full)
@@ -226,11 +247,12 @@ impl Mcp
         push_arguments(@&params, @prompt.args, args)
         params.push_str("}}")
         let server: i64 = prompt.server
-        let reply: Json = self.servers[server].conn.request("prompts/get", params.as_view(), self.call_ms)?
+        let conn: @&Conn = @&self.servers[server].conn
+        let reply: Json = (await conn.request("prompts/get", params.as_view(), self.call_ms))?
         prompt_text(result_of(@reply)?)
 
     # Call the tool `name` with `input` as its arguments.
-    pub fn call(self: @&Mcp, name: StrView, input: @Json) -> ToolOutcome
+    pub async fn call(self: @&Mcp, name: StrView, input: @Json) -> ToolOutcome
         let at: i64 = match self.find(name)
             Some(i) => i
             None => return failure(string_from("no such MCP tool"))
@@ -240,24 +262,26 @@ impl Mcp
         let args: String = input.to_string()
         format_into(@&params, ",\"arguments\":{args.as_view()}\}")
         let server: i64 = tool.server
-        let reply: Json = match self.servers[server].conn.request("tools/call", params.as_view(), self.call_ms)
+        let conn: @&Conn = @&self.servers[server].conn
+        let reply: Json = match await conn.request("tools/call", params.as_view(), self.call_ms)
             Ok(r) => r
             Err(e) => return failure(e.describe())
         call_outcome(@reply)
 
     # ListMcpResourcesTool: every resource of the servers that offer them,
     # or of the one `input`'s server names, each with its server's name.
-    pub fn list_resources(self: @&Mcp, input: @Json) -> ToolOutcome
+    pub async fn list_resources(self: @&Mcp, input: @Json) -> ToolOutcome
         let only: StrView = input.string_field("server").unwrap_or("")
         if not only.is_empty() and self.server_named(only).is_none()
             return failure(self.unknown_server(only))
         var items: Vec<String> = vec_new<String>()
-        for i in 0..self.servers.len()
+        let count: i64 = self.servers.len()
+        for i in 0..count
             if not self.servers[i].resources
                 continue
             if not only.is_empty() and not self.servers[i].name.as_view().eq(only)
                 continue
-            match self.resources_of(i, @&items)
+            match await self.resources_of(i, @&items)
                 Ok(_) => pass
                 Err(e) => return failure(e.describe())
         if items.len() == 0
@@ -272,11 +296,12 @@ impl Mcp
 
     # Every page of server `i`'s resources/list onto `items`, each resource
     # as JSON text with the server's name added.
-    fn resources_of(self: @&Mcp, i: i64, items: @&Vec<String>) -> Result<(), McpError>
+    async fn resources_of(self: @&Mcp, i: i64, items: @&Vec<String>) -> Result<(), McpError>
         var cursor: String = string_new()
         loop
             let params: String = cursor_params(cursor.as_view())
-            let page: Json = self.servers[i].conn.request("resources/list", params.as_view(), self.call_ms)?
+            let conn: @&Conn = @&self.servers[i].conn
+            let page: Json = (await conn.request("resources/list", params.as_view(), self.call_ms))?
             let result: @Json = result_of(@page)?
             let list: @Json = match result.get_field("resources")
                 Some(l) => l
@@ -288,7 +313,7 @@ impl Mcp
                 return Ok(())
 
     # ReadMcpResourceTool: the resource `input`'s uri names, from its server.
-    pub fn read_resource(self: @&Mcp, input: @Json) -> ToolOutcome
+    pub async fn read_resource(self: @&Mcp, input: @Json) -> ToolOutcome
         let named: StrView = match need(input, "server")
             Ok(s) => s
             Err(e) => return e.outcome("")
@@ -305,7 +330,8 @@ impl Mcp
         var params: String = string_from("{\"uri\":")
         push_json_string(@&params, uri)
         params.push('}')
-        let reply: Json = match self.servers[at].conn.request("resources/read", params.as_view(), self.call_ms)
+        let conn: @&Conn = @&self.servers[at].conn
+        let reply: Json = match await conn.request("resources/read", params.as_view(), self.call_ms)
             Ok(r) => r
             Err(e) => return failure(e.describe())
         match result_of(@reply)
@@ -362,15 +388,16 @@ fn with_server(item: @Json, server: StrView) -> String
     out
 
 # Every page of the server's tools/list, onto `tools`.
-fn list_tools(
+async fn list_tools(
     conn: @&Conn, name: StrView, index: i64, wait_ms: i64, tools: @&Vec<McpTool>
 ) -> Result<(), McpError>
     var cursor: String = string_new()
     loop
         let params: String = cursor_params(cursor.as_view())
-        let page: Json = conn.request("tools/list", params.as_view(), wait_ms)?
+        let page: Json = (await conn.request("tools/list", params.as_view(), wait_ms))?
         let result: @Json = result_of(@page)?
-        match result.get_field("tools")
+        let listed: Option<@Json> = result.get_field("tools")
+        match listed
             Some(list) =>
                 for t in list.items()
                     tools.push(tool_of(name, @t, index)?)
@@ -380,15 +407,16 @@ fn list_tools(
             return Ok(())
 
 # Every page of the server's prompts/list, onto `prompts`.
-fn list_prompts(
+async fn list_prompts(
     conn: @&Conn, name: StrView, index: i64, wait_ms: i64, prompts: @&Vec<McpPrompt>
 ) -> Result<(), McpError>
     var cursor: String = string_new()
     loop
         let params: String = cursor_params(cursor.as_view())
-        let page: Json = conn.request("prompts/list", params.as_view(), wait_ms)?
+        let page: Json = (await conn.request("prompts/list", params.as_view(), wait_ms))?
         let result: @Json = result_of(@page)?
-        match result.get_field("prompts")
+        let listed: Option<@Json> = result.get_field("prompts")
+        match listed
             Some(list) =>
                 for p in list.items()
                     prompts.push(prompt_of(name, @p, index)?)

@@ -11,7 +11,6 @@
 
 import ritzlib.sys
 import ritzlib.io
-import ritzlib.uring
 import ritzlib.async.runtime
 import ritzlib.fmt
 import ritzlib.span
@@ -20,17 +19,14 @@ import ritzlib.result
 import ritzlib.errno { Errno }
 
 # ============================================================================
-# Async I/O primitives that return Poll values
+# Poll sources
 # ============================================================================
 
-# The low-level poll sources return `Option<i32>`:
-#   None    = I/O not ready, need to wait
+# A poll source is a plain fn that returns an Option:
+#   None    = not ready: the task has parked, and is polled again when woken
 #   Some(v) = Ready with result v
-
-# Runtime.new failed: say why; one test failed.
-fn no_runtime(e: Errno) -> i32
-    print("FAIL: executor init ({e.name()})\n")
-    1
+# The runtime's own sources (readable, writable, pause) wait for an fd or a
+# deadline; the I/O itself is an ordinary call made once the fd is ready.
 
 # ============================================================================
 # Test 1: Simple async fn that doesn't do I/O
@@ -42,16 +38,13 @@ async fn compute_value(x: i32) -> i32
 fn test_simple_async() -> i32
     print("test_simple_async... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # Create the future using the compiler-generated constructor, drive it to
     # completion, then read the result (LARB R79)
     var p = compute_value(10)
     rt.block_on(@&p)
     let result: i32 = await p
-    rt.destroy()
 
     # Expected: 10 * 2 + 1 = 21
     if result != 21
@@ -79,14 +72,11 @@ async fn double_then_add(x: i32) -> i32
 fn test_chained_async() -> i32
     print("test_chained_async... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     var p = double_then_add(7)
     rt.block_on(@&p)
     let result: i32 = await p
-    rt.destroy()
 
     # Expected: 7 * 2 + 5 = 19
     if result != 19
@@ -103,9 +93,7 @@ fn test_chained_async() -> i32
 fn test_block_on_async() -> i32
     print("test_block_on_async... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # Create future
     var p = compute_value(15)
@@ -113,8 +101,6 @@ fn test_block_on_async() -> i32
     # Drive the future through its header, then read the result (LARB R79)
     rt.block_on(@&p)
     let result: i32 = await p
-
-    rt.destroy()
 
     # Expected: 15 * 2 + 1 = 31
     if result != 31
@@ -128,77 +114,53 @@ fn test_block_on_async() -> i32
 # Test 4: Async pipe read using await
 # ============================================================================
 
-# This struct holds the async read state
-struct AsyncReadState
-    rt: *Runtime
-    fd: Fd          # borrowed: the Pipe owns and closes it
-    buf: Span<u8>
-
-# Poll source for an async read - returns the poll encoding
-fn async_read_source(state: *AsyncReadState) -> Option<i32>
-    # The first call submits the read and returns None; once block_on has
-    # seen the completion, the next call returns Some(result) (0 at EOF too)
-    return state.rt.poll_read(@state.fd, state.buf, 0)
-
-# Async function that reads from a file descriptor
-async fn async_read_fd(state: *AsyncReadState) -> i32
-    let result: i32 = await async_read_source(state)
-    result
+# Read from `fd` once it has data.  `await readable` parks the task until a
+# read would not block; the read after it is an ordinary call.
+async fn async_read_fd(fd: @Fd, buf: Span<u8>) -> Result<i64, Errno>
+    await readable(fd)
+    fd.read(buf)
 
 fn test_async_pipe_read() -> i32
     print("test_async_pipe_read... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # Create pipe
     var ends: Pipe = match pipe()
         Ok(made) => made
         Err(_) =>
             print("FAIL: pipe\n")
-            rt.destroy()
             return 1
 
     # Write data to pipe
-    var write_buf: [8]u8
-    write_buf[0] = 65  # 'A'
-    write_buf[1] = 66  # 'B'
-    write_buf[2] = 67  # 'C'
-    write_buf[3] = 0
-    ends.write.write(Span<u8> { ptr: @write_buf[0], len: 3 })
+    ends.write.write_str("ABC")
 
-    # Set up read state
     var read_buf: [16]u8
     for i in 0..16
         read_buf[i] = 0
 
-    var read_state: AsyncReadState
-    read_state.rt = @rt
-    read_state.fd = ends.read
-    read_state.buf = Span<u8> { ptr: @read_buf[0], len: 16 }
-
     # Create async future using async fn
-    var p = async_read_fd(@read_state)
+    var p = async_read_fd(@ends.read, @read_buf)
 
     # Drive the future through its header, then read the result (LARB R79)
     rt.block_on(@&p)
-    let result: i32 = await p
+    let read: Result<i64, Errno> = await p
 
     # Cleanup
     ends.close()
-    rt.destroy()
 
-    if result < 0
-        print("FAIL: read error {result as i64}\n")
-        return 1
+    let result: i64 = match read
+        Ok(n) => n
+        Err(e) =>
+            print("FAIL: read error {e.name()}\n")
+            return 1
 
     if result != 3
-        print("FAIL: expected 3 bytes, got {result as i64}\n")
+        print("FAIL: expected 3 bytes, got {result}\n")
         return 1
 
     # Verify data
-    if read_buf[0] != 65
+    if read_buf[0] != 'A'
         print("FAIL: wrong data\n")
         return 1
 

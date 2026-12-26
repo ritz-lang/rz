@@ -75,6 +75,9 @@ class VarInfo:
     # the declaration's span, which also stands as the "moved at" of each
     # part not written yet (uninit_rules.py), so `is` tells one from a move.
     uninit_span: Optional[rast.Span] = None
+    # A binding that keeps an async call's future (§16.2): what `await` of
+    # the binding gives.
+    future_gives: Optional[rast.Type] = None
 
     def unwritten(self, span: Optional[rast.Span]) -> bool:
         """Is `span`, a moved_fields or move_span entry, "not written yet"?"""

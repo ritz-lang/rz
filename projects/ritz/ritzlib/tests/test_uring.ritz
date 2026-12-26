@@ -10,6 +10,8 @@ import ritzlib.errno
 import ritzlib.net
 import ritzlib.gvec
 import ritzlib.fd
+import ritzlib.testlib
+import ritzlib.time { sleep_ms }
 
 [[test]]
 fn test_uring_constants()
@@ -269,8 +271,9 @@ struct TcpPair
     client: Socket
     server: Socket
 
-# A connection to `listener` on 127.0.0.1, or None.
-fn tcp_pair(listener: @&Socket) -> Option<TcpPair>
+# A client connected to `listener` on 127.0.0.1, which has yet to accept it;
+# None when a step fails.
+fn pending_client(listener: @&Socket) -> Option<Socket>
     if listener.bind("127.0.0.1", 0).is_err() or listener.listen(1).is_err()
         return None
     let port: i32 = match listener.local_port()
@@ -282,6 +285,13 @@ fn tcp_pair(listener: @&Socket) -> Option<TcpPair>
     if c.connect("127.0.0.1", port).is_err()
         c.close()
         return None
+    Some(c)
+
+# A connection to `listener` on 127.0.0.1, or None.
+fn tcp_pair(listener: @&Socket) -> Option<TcpPair>
+    var c: Socket = match pending_client(listener)
+        Some(s) => s
+        None => return None
     match listener.accept()
         Ok(s) => Some(TcpPair { client: c, server: s })
         Err(_) =>
@@ -359,3 +369,253 @@ fn test_send_zc_posts_its_result_then_a_notif()
 [[test_helper]]
 fn assert_never()
     assert false
+
+# ----------------------------------------------------------------------------
+# One operation at a time: read, write, accept and close each submit one
+# operation and return with its result.
+# ----------------------------------------------------------------------------
+
+const BAD_DESCRIPTOR: i32 = 9       # EBADF
+const QUEUE_FULL: i32 = 16          # EBUSY
+const NOT_A_SOCKET: i32 = 88        # ENOTSOCK
+
+# A ring for one test, or None where the kernel offers no io_uring.
+fn a_ring() -> Option<IoUring>
+    match IoUring.new(8)
+        Ok(r) => Some(r)
+        Err(_) => None
+
+# A pipe, or the calling test fails.
+[[test_helper]]
+fn a_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe(2) gives a pipe"
+            Pipe.closed()
+
+# The errno a read or a write failed with, 0 when it did not fail.
+fn errno_of(r: Result<i64, Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => e.code()
+
+# The errno a close failed with, 0 when it did not fail.
+fn close_errno(r: Result<(), Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => e.code()
+
+# Queue NOPs, none of them submitted, until the submission queue is full.
+fn fill_the_submission_queue(ring: @&IoUring)
+    var full: bool = false
+    while not full
+        match ring.get_sqe()
+            Some(sqe) =>
+                sqe.prep_nop(0)
+                ring.sqe_submit()
+            None => full = true
+
+[[test]]
+fn test_write_then_read_move_bytes_through_the_ring() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    var buf: [4]u8
+    let wrote: i64 = ring.write(@p.write, span_from_strview("hi"), 0).unwrap_or(-1)
+    let got: i64 = ring.read(@p.read, @buf, 0).unwrap_or(-1)
+    p.close_quiet()
+    ring.destroy()
+    assert wrote == 2, "both bytes are written"
+    assert got == 2, "and both are read"
+    assert buf[0] == 'h', "the first byte"
+    assert buf[1] == 'i', "the second byte"
+    0
+
+[[test]]
+fn test_read_is_zero_at_the_end_of_a_pipe() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    p.write.close_quiet()
+    var buf: [4]u8
+    let got: i64 = ring.read(@p.read, @buf, 0).unwrap_or(-1)
+    p.close_quiet()
+    ring.destroy()
+    assert got == 0, "a pipe whose writer is gone reads as its end"
+    0
+
+[[test]]
+fn test_a_failed_operation_is_err_with_its_errno() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    var buf: [4]u8
+    let read_the_write_end: i32 = errno_of(ring.read(@p.write, @buf, 0))
+    let wrote_the_read_end: i32 = errno_of(ring.write(@p.read, span_from_strview("x"), 0))
+    let accepted_on_a_pipe: i32 = match ring.accept(@p.read)
+        Ok(_) => 0
+        Err(e) => e.code()
+    let stale: i32 = p.read.raw()
+    p.close_quiet()
+    let closed_a_closed_number: i32 = close_errno(ring.close(fd_adopt(stale)))
+    ring.destroy()
+    assert read_the_write_end == BAD_DESCRIPTOR, "a write end can't be read"
+    assert wrote_the_read_end == BAD_DESCRIPTOR, "a read end can't be written"
+    assert accepted_on_a_pipe == NOT_A_SOCKET, "a pipe accepts no connections"
+    assert closed_a_closed_number == BAD_DESCRIPTOR, "a number naming no open file can't be closed"
+    0
+
+[[test]]
+fn test_accept_gives_the_connection_as_an_fd() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return assert_never_i32()
+    var client: Socket = match pending_client(@&listener)
+        Some(c) => c
+        None => return assert_never_i32()
+    let listening: Fd = fd_borrow(listener.raw())
+    var connection: Fd = match ring.accept(@listening)
+        Ok(c) => c
+        Err(_) => return assert_never_i32()
+    let sent: i64 = client.send(span_from_strview("hi")).unwrap_or(-1)
+    var buf: [4]u8
+    let got: i64 = connection.read(@buf).unwrap_or(-1)
+    connection.close_quiet()
+    client.close()
+    listener.close()
+    ring.destroy()
+    assert sent == 2, "the client sends two bytes"
+    assert got == 2, "which arrive on the accepted descriptor"
+    assert buf[0] == 'h', "the first byte"
+    assert buf[1] == 'i', "the second byte"
+    0
+
+[[test]]
+fn test_close_takes_the_fd_and_closes_it() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    let read_end: i32 = p.read.raw()
+    let closed: bool = ring.close(p.read).is_ok()
+    let gone: bool = fd_borrow(read_end).stat().is_err()
+    let again: bool = ring.close(fd_adopt(-1)).is_ok()
+    p.write.close_quiet()
+    ring.destroy()
+    assert closed, "the close succeeds"
+    assert gone, "and the number names no open file afterwards"
+    assert again, "an Fd that is already closed is Ok at once, as Fd.close"
+    0
+
+[[test]]
+fn test_read_with_a_full_submission_queue_is_err_busy() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    fill_the_submission_queue(@&ring)
+    var buf: [4]u8
+    let refused: i32 = errno_of(ring.read(@p.read, @buf, 0))
+    p.close_quiet()
+    ring.destroy()
+    assert refused == QUEUE_FULL, "there is no SQE left for the read"
+    0
+
+[[test]]
+fn test_close_with_a_full_submission_queue_still_closes_the_fd() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    fill_the_submission_queue(@&ring)
+    let read_end: i32 = p.read.raw()
+    let closed: bool = ring.close(p.read).is_ok()
+    let gone: bool = fd_borrow(read_end).stat().is_err()
+    p.write.close_quiet()
+    ring.destroy()
+    assert closed, "close(2) closes what the ring could not take"
+    assert gone, "so the number names no open file afterwards"
+    0
+
+# The kernel refuses a submission on a ring whose descriptor is closed. The
+# SQE it did not take must not be left for the next submit: it names a
+# buffer the caller is free to reuse once the call has returned Err.
+[[test]]
+fn test_a_refused_submission_leaves_nothing_queued() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var p: Pipe = a_pipe()
+    var ring_fd: Fd = fd_adopt(ring.ring_fd)
+    ring_fd.close_quiet()
+    var buf: [4]u8
+    let refused: i32 = errno_of(ring.read(@p.read, @buf, 0))
+    # Ok(0) with nothing pending, and then no syscall is made.
+    let queued: i32 = ring.submit().unwrap_or(-1)
+    ring.ring_fd = -1
+    ring.destroy()
+    p.close_quiet()
+    assert refused == BAD_DESCRIPTOR, "the ring's descriptor is closed"
+    assert queued == 0, "the read's SQE is taken back"
+    0
+
+const NO_RING: i32 = 2
+
+# The pipe of test_read_outlasts_a_stop_and_continue, where its reader child
+# (a spawn_fn body, which takes no arguments) finds it.
+var g_slow: Pipe
+
+# The child: one byte read through a ring. 0 when the read gave that byte, 1
+# when it gave anything else, NO_RING where there is no io_uring.
+fn read_one_byte_through_a_ring() -> i32
+    g_slow.write.close_quiet()
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return NO_RING
+    var buf: [1]u8
+    let got: i64 = ring.read(@g_slow.read, @buf, 0).unwrap_or(-1)
+    ring.destroy()
+    if got == 1 and buf[0] == 'x'
+        return 0
+    1
+
+# A stop signal ends the wait in io_uring_enter(2) with the read still in
+# flight and the caller's buffer still the kernel's to fill. The read must
+# go back to waiting, and return only with its completion.
+[[test]]
+fn test_read_outlasts_a_stop_and_continue() -> i32
+    g_slow = a_pipe()
+    var reader: Process = match spawn_fn(read_one_byte_through_a_ring)
+        Ok(c) => c
+        Err(_) => return assert_never_i32()
+    sleep_ms(30)
+    let stopped: bool = kill(reader.pid, SIGSTOP).is_ok()
+    sleep_ms(30)
+    let continued: bool = kill(reader.pid, SIGCONT).is_ok()
+    sleep_ms(30)
+    let wrote: bool = g_slow.write.write_str("x").is_ok()
+    let status: i32 = match reader.wait()
+        Ok(r) => r.exit_code
+        Err(_) => -1
+    reader.cleanup()
+    g_slow.close_quiet()
+    if status == NO_RING
+        return 0
+    assert stopped, "the reader is stopped while it waits"
+    assert continued, "and continued"
+    assert wrote, "the byte is written after both"
+    assert status == 0, "the read returns with that byte, not before it"
+    0
+
+# Reached only on a broken invariant: fails the test.
+[[test_helper]]
+fn assert_never_i32() -> i32
+    assert false, "the test's own setup works"
+    1

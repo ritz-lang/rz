@@ -135,18 +135,22 @@ impl Session
     # Run the SessionStart hooks; what they print goes to the model with
     # the first prompt. `source` is "startup", or "resume" for a session
     # taken up.
-    pub fn start_hooks(self: @&Session, source: StrView)
+    pub async fn start_hooks(self: @&Session, source: StrView)
         var event: String = string_from("\"source\":")
         push_json_string(@&event, source)
         let root: String = string_from(self.root())
-        let fired: Fired = self.hooks.fire(HookPoint.SessionStart, root.as_view(), "", event.as_view())
+        let fired: Fired = await self.hooks.fire(
+            HookPoint.SessionStart, root.as_view(), "", event.as_view()
+        )
         if not fired.context.is_empty()
             self.hold_for_next(fired.context.as_view())
 
     # Run the SessionEnd hooks.
-    pub fn end_hooks(self: @Session)
+    pub async fn end_hooks(self: @Session)
         let root: String = string_from(self.root())
-        let _: Fired = self.hooks.fire(HookPoint.SessionEnd, root.as_view(), "", "\"reason\":\"other\"")
+        let _: Fired = await self.hooks.fire(
+            HookPoint.SessionEnd, root.as_view(), "", "\"reason\":\"other\""
+        )
 
     # Send `text` to the model ahead of the next prompt: what a `!command`
     # printed.
@@ -342,24 +346,26 @@ impl Session
 # runs every tool_use block, including an unknown name or a tool that fails,
 # and sends one tool_result per id. The returned string is the final
 # assistant text.
-pub fn run_user_turn<T: Transport>(
+pub async fn run_user_turn<T: Transport>(
     session: @&Session, transport: @&T, user_text: StrView
 ) -> Result<String, LoopError>
     var quiet: Silent = Silent { seen: 0 }
-    run_user_turn_traced(session, transport, user_text, @&quiet)
+    await run_user_turn_traced(session, transport, user_text, @&quiet)
 
 # `run_user_turn`, and `trace` hears each tool. The returned string is the
 # final assistant text.
-pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
+pub async fn run_user_turn_traced<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, user_text: StrView, trace: @&R
 ) -> Result<String, LoopError>
     let system: String = system_text(session, user_text)
     if session.needs_compaction()
-        compact_with(session, transport, system.as_view(), "auto")?
+        (await compact_with(session, transport, system.as_view(), "auto"))?
     let root: String = string_from(session.root())
     var asked: String = string_from("\"prompt\":")
     push_json_string(@&asked, user_text)
-    let submitted: Fired = session.hooks.fire(HookPoint.UserPromptSubmit, root.as_view(), "", asked.as_view())
+    let submitted: Fired = await session.hooks.fire(
+        HookPoint.UserPromptSubmit, root.as_view(), "", asked.as_view()
+    )
     match submitted.refusal
         Some(why) => return Err(LoopError.Blocked(why))
         None => pass
@@ -383,20 +389,16 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
         if trace.interrupted()
             return interrupt(session)
         if session.needs_compaction()
-            compact_with(session, transport, system.as_view(), "auto")?
+            (await compact_with(session, transport, system.as_view(), "auto"))?
         let body: String = session.body_with(system.as_view())
-        let reply: Reply = match receive(transport, body.as_view(), trace, @&searches)
+        let reply: Reply = match await receive(transport, body.as_view(), trace, @&searches)
             Ok(r) => r
             Err(e) =>
-                match @e
-                    LoopError.Interrupted => return interrupt(session)
-                    LoopError.Transport(why) =>
-                        if overloaded(@why) and session.fall_back()
-                            iters -= 1
-                            continue
-                    LoopError.Reply(_) => pass
-                    LoopError.IterationBound => pass
-                    LoopError.Blocked(_) => pass
+                if stopped_by_user(@e)
+                    return interrupt(session)
+                if overloaded(@e) and session.fall_back()
+                    iters -= 1
+                    continue
                 return Err(e)
         let stop: StopKind = reply.stop
         session.context = reply.usage.context()
@@ -405,7 +407,9 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
         session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
         trace.on_turn(@session.turns[session.turns.len() - 1], session.parent_tool.as_view())
         let results: Vec<Block> = match stop
-            StopKind.ToolUse => execute_tools(session, transport, trace)
+            StopKind.ToolUse =>
+                let run: Vec<Block> = await execute_tools(session, transport, trace)
+                run
             _ => vec_new<Block>()
         let ran: bool = results.len() > 0
         match stop
@@ -416,7 +420,7 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
                     continue
             StopKind.PauseTurn => continue
             _ => pass
-        match held_by_stop(session, root.as_view(), stop_active)
+        match await held_by_stop(session, root.as_view(), stop_active)
             Some(next) =>
                 session.push_user(next.as_view())
                 stop_active = true
@@ -424,21 +428,21 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
 
 # The Stop hooks' reason to go on when one refuses the stop, or None.
 # `active` when the session goes on already because of one.
-fn held_by_stop(session: @Session, root: StrView, active: bool) -> Option<String>
+async fn held_by_stop(session: @Session, root: StrView, active: bool) -> Option<String>
     let event: StrView = if active then "\"stop_hook_active\":true" else "\"stop_hook_active\":false"
     let point: HookPoint = if session.subagent then HookPoint.SubagentStop else HookPoint.Stop
-    let fired: Fired = session.hooks.fire(point, root, "", event)
+    let fired: Fired = await session.hooks.fire(point, root, "", event)
     fired.refusal
 
 # Replace the conversation with a summary of it, so it fits the window
 # again. Nothing changes when the summary call fails. A free function, as
 # run_user_turn is: a method cannot be generic over the transport.
-pub fn compact<T: Transport>(session: @&Session, transport: @&T) -> Result<(), LoopError>
+pub async fn compact<T: Transport>(session: @&Session, transport: @&T) -> Result<(), LoopError>
     let system: String = string_from(session.system.as_view())
-    compact_with(session, transport, system.as_view(), "manual")
+    await compact_with(session, transport, system.as_view(), "manual")
 
 # `trigger` is how it came: "manual" (/compact) or "auto" (a full context).
-fn compact_with<T: Transport>(
+async fn compact_with<T: Transport>(
     session: @&Session, transport: @&T, system: StrView, trigger: StrView
 ) -> Result<(), LoopError>
     if session.turns.len() == 0
@@ -446,14 +450,16 @@ fn compact_with<T: Transport>(
     var event: String = string_from("\"trigger\":")
     push_json_string(@&event, trigger)
     let root: String = string_from(session.root())
-    let _: Fired = session.hooks.fire(HookPoint.PreCompact, root.as_view(), "", event.as_view())
+    let _: Fired = await session.hooks.fire(
+        HookPoint.PreCompact, root.as_view(), "", event.as_view()
+    )
     let kept: i64 = session.turns.len()
     let asked_on_own_turn: bool = match session.turns[kept - 1].role
         Role.User => false
         Role.Assistant => true
     session.push_user(COMPACT_REQUEST)
     let body: String = session.body_with(system)
-    let outcome: Result<String, LoopError> = summary_of(transport, body.as_view())
+    let outcome: Result<String, LoopError> = await summary_of(transport, body.as_view())
     unask(session, asked_on_own_turn)
     let summary: String = outcome?
     var text: String = string_new()
@@ -464,23 +470,23 @@ fn compact_with<T: Transport>(
     Ok(())
 
 # The summary text of one call.
-fn summary_of<T: Transport>(transport: @&T, body: StrView) -> Result<String, LoopError>
+async fn summary_of<T: Transport>(transport: @&T, body: StrView) -> Result<String, LoopError>
     var quiet: Silent = Silent { seen: 0 }
     var searches: Searches = searches_new()
-    let reply: Reply = receive(transport, body, @&quiet, @&searches)?
+    let reply: Reply = (await receive(transport, body, @&quiet, @&searches))?
     Ok(reply.text())
 
 # Send `body` and read the reply as it arrives, telling `trace` each piece
 # of text as it comes, and each web search of the turn as it finishes.
-fn receive<T: Transport, R: TurnTrace>(
+async fn receive<T: Transport, R: TurnTrace>(
     transport: @&T, body: StrView, trace: @&R, searches: @&Searches
 ) -> Result<Reply, LoopError>
-    match transport.send(body)
+    match await transport.send(body)
         Ok(_) => pass
         Err(e) => return Err(LoopError.Transport(e))
     var reader: ReplyReader = reply_reader()
     loop
-        let piece: String = match transport.next_chunk()
+        let piece: String = match await transport.next_chunk()
             Ok(next) =>
                 match next
                     Some(p) => p
@@ -513,9 +519,19 @@ fn tell_news<R: TurnTrace>(reader: @&ReplyReader, trace: @&R, searches: @&Search
                         trace.on_tool(name, search.detail.as_view(), search.failed)
                     None => pass
 
-fn overloaded(error: @ApiError) -> bool
+# True when the turn failed because the API is overloaded.
+fn overloaded(error: @LoopError) -> bool
     match error
-        ApiError.Overloaded(_) => true
+        LoopError.Transport(why) =>
+            match why
+                ApiError.Overloaded(_) => true
+                _ => false
+        _ => false
+
+# True when the turn ended because the user stopped it.
+fn stopped_by_user(error: @LoopError) -> bool
+    match error
+        LoopError.Interrupted => true
         _ => false
 
 # End a turn the user stopped. The conversation keeps their prompt and a

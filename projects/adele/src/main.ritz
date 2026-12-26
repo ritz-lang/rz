@@ -3,15 +3,18 @@
 # The token is read from the environment, or minted for 365 days. It is
 # placed on the websocket URL and nowhere else. A bearer found in Steven's
 # account file is kept only so a reply can be scrubbed of it.
+import ritzlib.async.runtime { deadline_in, read_when_ready, write_when_ready }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow }
 import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
 import ritzlib.net { Socket, socket_tcp }
 import ritzlib.net_addr { IpAddr }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
 
 import cryptosec.ca_store { CaStore }
 import cryptosec.tls13_stream {
@@ -32,9 +35,11 @@ const EXIT_OK: i32 = 0
 const EXIT_ERR: i32 = 1
 const EXIT_USAGE: i32 = 2
 
-# A connected TCP socket. The descriptor is closed when this drops.
+# A connected, non-blocking TCP socket. The descriptor is closed when this
+# drops.
 struct TcpConn
     sock: Socket
+    bound: Duration             # the longest one read or one write waits
 
 impl Drop for TcpConn
     fn drop(self: @&TcpConn)
@@ -43,20 +48,26 @@ impl Drop for TcpConn
             Err(_) => pass
 
 impl Read for TcpConn
-    fn read(self: @&TcpConn, buf: [u8]) -> Result<i64, Errno>
+    # Err(TimedOut) when nothing comes within the bound.
+    async fn read(self: @&TcpConn, buf: [u8]) -> Result<i64, Errno>
         let fd: Fd = fd_borrow(self.sock.raw())
-        fd.read(buf)
+        let until: Instant = deadline_in(self.bound)
+        await read_when_ready(@fd, buf, Some(until))
 
 impl Write for TcpConn
-    fn write_all(self: @&TcpConn, data: [u8]) -> Result<(), Errno>
+    # Err(TimedOut) when the peer does not take all of `data` within the
+    # bound.
+    async fn write_all(self: @&TcpConn, data: [u8]) -> Result<(), Errno>
         let fd: Fd = fd_borrow(self.sock.raw())
-        fd.write_all(data)
+        let until: Instant = deadline_in(self.bound)
+        await write_when_ready(@fd, data, Some(until))
 
 impl SockClock for TcpConn
     fn set_read_timeout(self: @&TcpConn, timeout_ms: i32) -> Result<(), Errno>
         if timeout_ms <= 0
             return Err(Errno.Inval)
-        self.sock.set_io_timeout(timeout_ms)
+        self.bound = duration_ms(timeout_ms as i64)
+        Ok(())
 
 # Every request dials this host. A host named inside a request is not used.
 struct LinuxDialer
@@ -93,7 +104,7 @@ fn run(args: Span<StrView>) -> Result<(), RunError>
 fn open_stream(post: @&LinuxDialer) -> Result<TlsStream<TcpConn>, RunError>
     let pipe: TcpConn = connect_pipe(post.ip.as_view(), post.port)?
     if post.insecure
-        return match tls_stream_connect_insecure(pipe, post.sni.as_view())
+        return match await tls_stream_connect_insecure(pipe, post.sni.as_view())
             Ok(stream) => Ok(stream)
             Err(err) => Err(tls_connect(err))
     let roots: CaStore = match CaStore.load_system()
@@ -101,7 +112,7 @@ fn open_stream(post: @&LinuxDialer) -> Result<TlsStream<TcpConn>, RunError>
         Err(err) =>
             let why: String = err.describe()
             return Err(connect_err(why.as_view()))
-    match tls_stream_connect(pipe, post.sni.as_view(), roots)
+    match await tls_stream_connect(pipe, post.sni.as_view(), roots)
         Ok(stream) => Ok(stream)
         Err(err) => Err(tls_connect(err))
 
@@ -116,14 +127,15 @@ fn connect_pipe(ip: StrView, port: u16) -> Result<TcpConn, RunError>
                 Ok(_) => pass
                 Err(_) => pass
             return Err(connect_err("the server did not accept a connection"))
-    match sock.set_io_timeout(HANDSHAKE_MS)
+    let fd: Fd = fd_borrow(sock.raw())
+    match fd.set_nonblocking(true)
         Ok(_) => pass
         Err(_) =>
             match sock.close()
                 Ok(_) => pass
                 Err(_) => pass
-            return Err(connect_err("the socket timeout could not be set"))
-    Ok(TcpConn { sock: sock })
+            return Err(connect_err("the socket could not be made non-blocking"))
+    Ok(TcpConn { sock: sock, bound: duration_ms(HANDSHAKE_MS as i64) })
 
 fn resolve_v4(name: StrView) -> Result<String, RunError>
     let addrs: Vec<IpAddr> = match lookup_host(name)

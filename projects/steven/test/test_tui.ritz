@@ -1,0 +1,201 @@
+# test_tui: the full-screen session on a terminal of its own (a pty), with
+# scripted model replies and the real tools. What is typed while a turn runs
+# is on screen as it is typed, a line entered then is taken when the turn
+# ends, and Esc stops the turn at its next check.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd }
+import ritzlib.fs { is_file, path_join, remove_dir_all }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.time { sleep_ms }
+import ritzlib.timedread { TimedRead, read_timeout }
+
+import test.support.binary { kv, steven_bin, write_scripted }
+import test.support.workspace { scratch }
+
+# A turn whose tool says it has started, then takes two seconds: time to
+# type in.
+const SLOW_TOOL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"Bash\",\"input\":{\"command\":\"touch tool-started; sleep 2\"}}],\"stop_reason\":\"tool_use\"}"
+const TOOL_STARTED: StrView = "tool-started"
+const FIRST_DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"FIRST_DONE\"}],\"stop_reason\":\"end_turn\"}"
+const SECOND_DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"SECOND_DONE\"}],\"stop_reason\":\"end_turn\"}"
+
+# What the screen must show at once: well inside the slow tool's two seconds.
+const SOON_MS: i64 = 400
+# What it must show once a turn has run.
+const TURN_MS: i64 = 8000
+const POLL_MS: i64 = 10
+
+const CTRL_D: StrView = "\x04"
+const CTRL_U: StrView = "\x15"
+const ESC: StrView = "\e"
+
+# A steven on a pty, and everything it has drawn there.
+struct Tui
+    pty: Pty
+    child: Child
+    drawn: String
+    workspace: String
+    config: String
+
+# Start the session with `replies` scripted. `name` keeps two runs apart.
+[[test_helper]]
+fn tui(name: StrView, replies: [StrView]) -> Tui
+    let workspace: String = scratch(name)
+    var config_name: String = string_new()
+    format_into(@&config_name, "{name}-cfg")
+    let config: String = scratch(config_name.as_view())
+    let script: String = path_join(config.as_view(), "replies.json")
+    write_scripted(script.as_view(), replies)
+    var pty: Pty = match pty_open()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "a pty opens"
+            unreachable("the failed assert ended the test")
+    var terminal: Fd = match pty.open_slave()
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "the pty's terminal end opens"
+            unreachable("the failed assert ended the test")
+    let config_kv: String = kv("STEVEN_CONFIG_DIR", config.as_view())
+    let workspace_kv: String = kv("STEVEN_WORKSPACE", workspace.as_view())
+    let share_kv: String = kv("STEVEN_SHARE_DIR", config.as_view())
+    let env: [5]StrView = [
+        config_kv.as_view(), workspace_kv.as_view(), share_kv.as_view(),
+        "STEVEN_ACCOUNT=/nonexistent/account.env", "PATH=/usr/bin:/bin",
+    ]
+    let args: [3]StrView = ["steven", "--scripted", script.as_view()]
+    var cmd: Command = command(steven_bin(), @args)
+    cmd.environment(@env)
+    cmd.stdin_from(@terminal)
+    cmd.stdout_to(@terminal)
+    cmd.stderr_to(@terminal)
+    cmd.controlling_terminal()
+    let child: Child = match cmd.spawn()
+        Ok(started) => started
+        Err(_) =>
+            assert false, "steven starts"
+            unreachable("the failed assert ended the test")
+    terminal.close_quiet()
+    Tui { pty: pty, child: child, drawn: string_new(), workspace: workspace, config: config }
+
+impl Tui
+    # Type `keys` at the terminal.
+    [[test_helper]]
+    fn types(self: @&Tui, keys: StrView)
+        assert self.pty.master_fd().write_str(keys).is_ok(), "the terminal takes the keys"
+
+    # True once the session has drawn `text`, waiting at most `limit_ms` for it.
+    fn draws(self: @&Tui, text: StrView, limit_ms: i64) -> bool
+        let began: Instant = Instant.now()
+        var buf: [4096]u8
+        let room: [u8] = @buf
+        loop
+            if self.drawn.as_view().contains(text)
+                return true
+            let left: i64 = limit_ms - began.elapsed().as_millis()
+            if left <= 0
+                return false
+            let got: TimedRead = match read_timeout(self.pty.master_fd(), room, left as i32)
+                Ok(read) => read
+                Err(_) => return false
+            match got
+                Read(n) =>
+                    if n <= 0
+                        return false
+                    self.drawn.push_span(room[0..n])
+                TimedOut => return false
+
+    # True once the slow tool is running, waiting at most `limit_ms` for it.
+    fn tool_starts(self: @Tui, limit_ms: i64) -> bool
+        let marker: String = path_join(self.workspace.as_view(), TOOL_STARTED)
+        let began: Instant = Instant.now()
+        while began.elapsed().as_millis() < limit_ms
+            if is_file(marker.as_view())
+                return true
+            sleep_ms(POLL_MS)
+        false
+
+    fn has_drawn(self: @Tui, text: StrView) -> bool
+        self.drawn.as_view().contains(text)
+
+    # The session's exit code once it has left, waiting at most `limit_ms`.
+    fn leaves(self: @&Tui, limit_ms: i64) -> Option<i32>
+        let began: Instant = Instant.now()
+        while began.elapsed().as_millis() < limit_ms
+            match self.child.try_wait()
+                Ok(state) =>
+                    match state
+                        Some(code) => return Some(code)
+                        None => pass
+                Err(_) => return None
+            sleep_ms(POLL_MS)
+        None
+
+    # Stop the session if it is still there, and remove its directories.
+    fn end(self: @&Tui)
+        self.child.stop()
+        let _ = self.pty.close()
+        let _ = remove_dir_all(self.workspace.as_view())
+        let _ = remove_dir_all(self.config.as_view())
+
+[[test]]
+fn test_typing_while_a_turn_runs_is_drawn_at_once_and_an_entered_line_is_taken_next() -> i32
+    let replies: [3]StrView = [SLOW_TOOL, FIRST_DONE, SECOND_DONE]
+    var session: Tui = tui("typing", @replies)
+    let ready: bool = session.draws("steven: ready", TURN_MS)
+    session.types("first\r")
+    let working: bool = session.draws("steven: working", TURN_MS)
+    let tool_running: bool = session.tool_starts(TURN_MS)
+
+    session.types("abc")
+    let typed_shown: bool = session.draws("abc", SOON_MS)
+    let turn_still_running: bool = not session.has_drawn("FIRST_DONE")
+    session.types(CTRL_U)
+    session.types("second\r")
+    let queue_shown: bool = session.draws("1 queued", SOON_MS)
+    let first_done: bool = session.draws("FIRST_DONE", TURN_MS)
+    let second_done: bool = session.draws("SECOND_DONE", TURN_MS)
+    session.types(CTRL_D)
+    let code: Option<i32> = session.leaves(TURN_MS)
+    session.end()
+
+    assert ready, "the session comes up ready"
+    assert working, "the first line starts a turn"
+    assert tool_running, "whose tool starts"
+    assert typed_shown, "what is typed while the tool runs is drawn within 400 ms"
+    assert turn_still_running, "that was during the turn, not after it"
+    assert queue_shown, "a line entered during the turn is shown as waiting"
+    assert first_done, "the turn that was running finishes"
+    assert second_done, "then the waiting line gets its turn, with nothing more typed"
+    assert code.unwrap_or(-1) == 0, "Ctrl-D leaves, with exit code 0"
+    0
+
+[[test]]
+fn test_escape_while_a_turn_runs_stops_it_before_the_next_model_call() -> i32
+    let replies: [2]StrView = [SLOW_TOOL, FIRST_DONE]
+    var session: Tui = tui("escape", @replies)
+    let ready: bool = session.draws("steven: ready", TURN_MS)
+    session.types("go\r")
+    let working: bool = session.draws("steven: working", TURN_MS)
+    let tool_running: bool = session.tool_starts(TURN_MS)
+    session.types(ESC)
+    let stopped: bool = session.draws("interrupted by the user", TURN_MS)
+    let no_reply: bool = not session.has_drawn("FIRST_DONE")
+    let ready_again: bool = session.draws("steven: ready", TURN_MS)
+    session.types(CTRL_D)
+    let code: Option<i32> = session.leaves(TURN_MS)
+    session.end()
+
+    assert ready, "the session comes up ready"
+    assert working, "the line starts a turn"
+    assert tool_running, "whose tool starts"
+    assert stopped, "Esc stops the turn"
+    assert no_reply, "before the model is called again"
+    assert ready_again, "and the session is ready for the next line"
+    assert code.unwrap_or(-1) == 0, "Ctrl-D leaves, with exit code 0"
+    0

@@ -29,13 +29,15 @@ import lib.session { LoopError, Session, run_user_turn_traced, session_new }
 
 # Run the tool calls of the conversation's last message, the model's
 # reply, in order: one result for each.
-pub fn execute_tools<T: Transport, R: TurnTrace>(
+pub async fn execute_tools<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, trace: @&R
 ) -> Vec<Block>
     let calls: Vec<Call> = calls_of(@session.turns[session.turns.len() - 1])
     var out: Vec<Block> = vec_new<Block>()
-    for i in 0..calls.len()
-        out.push(one_result(session, transport, @calls[i], trace))
+    let count: i64 = calls.len()
+    for i in 0..count
+        let result: Block = await one_result(session, transport, @calls[i], trace)
+        out.push(result)
     out
 
 # One tool call of a reply, copied out of it so the session can change
@@ -59,14 +61,16 @@ fn calls_of(turn: @Turn) -> Vec<Call>
             None => pass
     out
 
-fn one_result<T: Transport, R: TurnTrace>(
+async fn one_result<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, call: @Call, trace: @&R
 ) -> Block
     let name: StrView = call.name.as_view()
     let outcome: ToolOutcome = match @call.input
         Some(input) =>
             let detail: String = input_detail(name, @input)
-            let ran: ToolOutcome = run_tool(session, transport, call.id.as_view(), name, @input, trace)
+            let ran: ToolOutcome = await run_tool(
+                session, transport, call.id.as_view(), name, @input, trace
+            )
             trace.on_tool(name, detail.as_view(), ran.is_error)
             ran
         None =>
@@ -90,24 +94,28 @@ fn result_block(id: StrView, outcome: ToolOutcome) -> Block
 # Skill is answered from the session's book; every other name goes to
 # the registry. A write outside the workspace runs only once the trace's
 # user approves it.
-fn run_tool<T: Transport, R: TurnTrace>(
+async fn run_tool<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, name: StrView, input: @Json, trace: @&R
 ) -> ToolOutcome
     let root: String = string_from(session.root())
-    let answer: Option<bool> = prompt_tool_answer(session, name, input)
-    let allowed: bool = match gate_call(@session.rules, @session.hooks, root.as_view(), name, input, trace, answer)
+    let answer: Option<bool> = await prompt_tool_answer(session, name, input)
+    let allowed: bool = match await gate_call(
+        @session.rules, @session.hooks, root.as_view(), name, input, trace, answer
+    )
         Gate.Refused(outcome) => return outcome
         Gate.Go => false
         Gate.Allowed => true
     session.tools.progress.begin(id, name, now_millis())
-    var outcome: ToolOutcome = dispatch_tool(session, transport, id, name, input, trace, allowed)
-    after_call(@session.hooks, root.as_view(), name, input, @&outcome)
+    var outcome: ToolOutcome = await dispatch_tool(
+        session, transport, id, name, input, trace, allowed
+    )
+    await after_call(@session.hooks, root.as_view(), name, input, @&outcome)
     outcome
 
 # Run the call `id`: a tool the session answers itself, or the registry's.
 # `allowed` when the settings allow it, so a write outside the workspace
 # needs no approval.
-fn dispatch_tool<T: Transport, R: TurnTrace>(
+async fn dispatch_tool<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, name: StrView, input: @Json, trace: @&R, allowed: bool
 ) -> ToolOutcome
     if name.eq(ToolKind.Skill.name()) and session.tools.offers(ToolKind.Skill)
@@ -115,45 +123,55 @@ fn dispatch_tool<T: Transport, R: TurnTrace>(
             Ok(body) => ToolOutcome { text: body, is_error: false, attachment: None }
             Err(why) => ToolOutcome { text: why, is_error: true, attachment: None }
     if name.eq(ToolKind.AskUserQuestion.name()) and session.tools.offers(ToolKind.AskUserQuestion)
-        return ask_user(input, trace)
+        return await ask_user(input, trace)
     if name.eq(ToolKind.Task.name()) and session.tools.offers(ToolKind.Task)
         return run_task(session, transport, id, input, trace)
     if name.eq(ToolKind.ExitPlanMode.name()) and session.tools.offers(ToolKind.ExitPlanMode)
-        let exit: PlanExit = exit_plan(session.planning, input, trace)
+        let exit: PlanExit = await exit_plan(session.planning, input, trace)
         if exit.approved
             session.planning = false
         return exit.outcome
     if session.planning and held_in_plan(name)
         return plan_held()
     if allowed
-        return session.tools.run_allowed(name, input)
-    let target: String = match session.tools.approval_needed(name, input)
+        return await session.tools.run_allowed(name, input)
+    let needed: Option<String> = session.tools.approval_needed(name, input)
+    let target: String = match needed
         Some(path) => path
-        None => return session.tools.run(name, input)
+        None => return await session.tools.run(name, input)
     let root: String = string_from(session.root())
-    session.hooks.notify_permission(root.as_view(), name)
-    let said: Approval = match prompt_tool_says(session, name, input)
+    await session.hooks.notify_permission(root.as_view(), name)
+    let said: Approval = match await prompt_tool_says(session, name, input)
         Some(yes) => if yes then Approval.Once else Approval.Deny
-        None => trace.approve(name, target.as_view())
+        None =>
+            let asked: Approval = await trace.approve(name, target.as_view())
+            asked
     match said
-        Approval.Once => session.tools.run_approved(name, input, target.as_view())
+        Approval.Once =>
+            let ran: ToolOutcome = await session.tools.run_approved(name, input, target.as_view())
+            ran
         Approval.Always =>
             session.tools.grant(path_dirname(target.as_view()))
-            session.tools.run_approved(name, input, target.as_view())
+            let ran: ToolOutcome = await session.tools.run_approved(name, input, target.as_view())
+            ran
         Approval.Deny => ToolOutcome { text: string_from(REFUSED), is_error: true, attachment: None }
-        Approval.Unasked => session.tools.run(name, input)
+        Approval.Unasked =>
+            let ran: ToolOutcome = await session.tools.run(name, input)
+            ran
 
 # The --permission-prompt-tool's answer for a call a settings rule asks
 # about; None when no rule asks, or there is no such tool.
-fn prompt_tool_answer(session: @&Session, name: StrView, input: @Json) -> Option<bool>
+async fn prompt_tool_answer(session: @&Session, name: StrView, input: @Json) -> Option<bool>
     match session.rules.verdict(name, input, session.root())
-        Verdict.Ask => prompt_tool_says(session, name, input)
+        Verdict.Ask =>
+            let said: Option<bool> = await prompt_tool_says(session, name, input)
+            said
         _ => None
 
 # Ask the session's permission prompt tool about the call of `name` with
 # `input`. Its result is JSON whose `behavior` is allow or deny; None when
 # there is no tool, or it fails or says neither.
-fn prompt_tool_says(session: @&Session, name: StrView, input: @Json) -> Option<bool>
+async fn prompt_tool_says(session: @&Session, name: StrView, input: @Json) -> Option<bool>
     if session.prompt_tool.is_empty()
         return None
     var asked: String = string_from("{\"tool_name\":")
@@ -164,7 +182,7 @@ fn prompt_tool_says(session: @&Session, name: StrView, input: @Json) -> Option<b
         Ok(j) => j
         Err(_) => return None
     let tool: String = string_from(session.prompt_tool.as_view())
-    let outcome: ToolOutcome = session.tools.call_mcp(tool.as_view(), @request)
+    let outcome: ToolOutcome = await session.tools.call_mcp(tool.as_view(), @request)
     if outcome.is_error
         return None
     behavior_of(outcome.text.as_view())
@@ -184,7 +202,9 @@ pub fn behavior_of(text: StrView) -> Option<bool>
 # It works under the session's rules, sandbox and grants, and shares the
 # workspace, the web, the MCP servers, the checkpoints and the user
 # (approvals and questions go to the same trace), but not the transcript,
-# and cannot start a Task.
+# and cannot start a Task. An ordinary fn that awaits the subagent's turn
+# where it stands: a turn's future cannot hold the future of the turn its
+# own Task call runs.
 fn run_task<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, input: @Json, trace: @&R
 ) -> ToolOutcome
@@ -222,7 +242,9 @@ fn run_task<T: Transport, R: TurnTrace>(
     system.push_str(session.system.as_view())
     system.push_str(SUBAGENT_NOTE)
     child.set_system(system.as_view())
-    let ran: Result<String, LoopError> = run_user_turn_traced(@&child, transport, prompt, trace)
+    let ran: Result<String, LoopError> = await run_user_turn_traced(
+        @&child, transport, prompt, trace
+    )
     session.tools.take_back(@&child.tools)
     match ran
         Ok(text) =>
@@ -245,13 +267,14 @@ const SUBAGENT_NOTE: StrView = "\n\nYou are a subagent: the main session gave yo
 const NO_REPORT: StrView = "The subagent ended without a report."
 
 # Put each question to the trace's user; every one must be answered.
-fn ask_user<R: TurnTrace>(input: @Json, trace: @&R) -> ToolOutcome
+async fn ask_user<R: TurnTrace>(input: @Json, trace: @&R) -> ToolOutcome
     let questions: Vec<Question> = match questions_from(input)
         Ok(qs) => qs
         Err(e) => return e.outcome("questions")
     var answers: Vec<String> = vec_new<String>()
-    for i in 0..questions.len()
-        match trace.ask(@questions[i])
+    let count: i64 = questions.len()
+    for i in 0..count
+        match await trace.ask(@questions[i])
             Some(reply) => answers.push(reply)
             None => return ToolOutcome { text: string_from(UNANSWERED), is_error: true, attachment: None }
     tool_ok(answers_text(@questions, @answers))

@@ -5,6 +5,7 @@
 # tested without a network.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.result { Result }
@@ -15,7 +16,8 @@ import dns.build { build_query }
 import dns.resolve { Carrier, Delivery, QueryPlan, ResolveError, resolve }
 import dns.tcp_frame { FrameError }
 import dns.transport {
-    DnsTransport, Reply, DnsTransportError, millis_until, reply_matches,
+    DnsTransport, Reply, DnsTransportError, millis_until, readable_before, reply_matches,
+    writable_before,
 }
 import dns.types
 import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, simple_response }
@@ -38,7 +40,7 @@ struct FakeTransport
     calls: i64
 
 impl DnsTransport for FakeTransport
-    fn exchange(
+    async fn exchange(
         self: @&FakeTransport, query: [u8],
         server: SocketAddr, deadline: u64) -> Result<Reply, DnsTransportError>
         self.calls += 1
@@ -205,7 +207,7 @@ fn test_resolve_returns_the_parsed_answer_once() -> i32
     }
     var tcp: FakeTransport = silent(server)
     let budget: QueryPlan = plan(1000, 3, Carrier.UdpThenTcp)
-    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert transport.calls == 1, "one exchange when it answers"
             assert answer.rcvd_bytes() == expected, "the reply size"
@@ -248,7 +250,7 @@ fn test_resolve_retries_a_timeout_and_then_gives_up() -> i32
     }
     var tcp: FakeTransport = silent(server)
     let budget: QueryPlan = plan(10, 3, Carrier.UdpThenTcp)
-    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(_) =>
             assert false, "no reply is no answer"
         Err(e) =>
@@ -268,7 +270,7 @@ fn test_resolve_turns_a_bad_address_into_an_error_at_once() -> i32
     }
     var tcp: FakeTransport = silent(server)
     let budget: QueryPlan = plan(10, 3, Carrier.UdpThenTcp)
-    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(_) =>
             assert false, "a bad address is an error"
         Err(e) =>
@@ -283,7 +285,7 @@ fn test_resolve_keeps_a_truncated_answer_when_the_plan_says_so() -> i32
     var udp: FakeTransport = answering(truncated_response(), server)
     var tcp: FakeTransport = silent(server)
     let budget: QueryPlan = plan(1000, 3, Carrier.UdpOnly)
-    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert answer.message().header.truncated, "TC survives"
             assert delivery_name(answer.delivery()).eq("udp"), "over UDP"
@@ -301,7 +303,7 @@ fn test_resolve_asks_a_truncated_answer_again_over_tcp() -> i32
     let whole: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
     var tcp: FakeTransport = answering(whole, server)
     let budget: QueryPlan = plan(1000, 3, Carrier.UdpThenTcp)
-    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert not answer.message().header.truncated, "the TCP answer is whole"
             assert answer.message().answers.len == 1, "its answer"
@@ -320,7 +322,7 @@ fn test_resolve_starts_on_tcp_when_the_plan_says_so() -> i32
     let whole: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
     var tcp: FakeTransport = answering(whole, server)
     let budget: QueryPlan = plan(1000, 3, Carrier.TcpOnly)
-    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert delivery_name(answer.delivery()).eq("tcp"), "over TCP"
         Err(_) =>
@@ -336,7 +338,7 @@ fn test_resolve_fails_when_tcp_cannot_carry_a_truncated_answer() -> i32
     var udp: FakeTransport = answering(truncated_response(), server)
     var tcp: FakeTransport = silent(server)
     let budget: QueryPlan = plan(10, 2, Carrier.UdpThenTcp)
-    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+    match await resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(_) =>
             assert false, "a truncated answer is not a substitute for the whole one"
         Err(e) =>
@@ -377,4 +379,59 @@ fn test_millis_until_counts_down_to_the_deadline() -> i32
     assert left > 4000 and left <= 5000, "the time left"
     assert millis_until(now - 1) == 1, "a passed deadline is never zero"
     assert millis_until(now + 0x7FFF_FFFF_FFFF) == 2147483647, "capped at a socket timeout"
+    0
+
+# How long a wait that must run out is given, and the most it may then take.
+const SHORT_WAIT_MS: u64 = 60
+const LATE_MS: i64 = 400
+# More than a pipe holds, so a writer of it finds no room.
+const PIPE_FILL_BYTES: i64 = 1048576
+
+# A pipe, or the test fails.
+[[test_helper]]
+fn new_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe(2)"
+            Pipe.closed()
+
+[[test]]
+fn test_readable_before_is_true_at_once_when_bytes_wait() -> i32
+    var p: Pipe = new_pipe()
+    assert p.write.write_str("x").is_ok(), "a byte to read"
+    let started: i64 = now_millis()
+    let ready: bool = await readable_before(@p.read, (started as u64) + 5000)
+
+    assert ready, "the byte is there"
+    assert now_millis() - started < LATE_MS, "with no wait for the deadline"
+    0
+
+[[test]]
+fn test_readable_before_is_false_once_the_deadline_passes() -> i32
+    var p: Pipe = new_pipe()
+    let started: i64 = now_millis()
+    let ready: bool = await readable_before(@p.read, (started as u64) + SHORT_WAIT_MS)
+    let waited: i64 = now_millis() - started
+
+    assert not ready, "nothing was written"
+    assert SHORT_WAIT_MS as i64 <= waited < LATE_MS, "it waited to the deadline and no longer"
+    0
+
+[[test]]
+fn test_writable_before_is_true_with_room_and_false_at_the_deadline_without() -> i32
+    var p: Pipe = new_pipe()
+    let roomy: bool = await writable_before(@p.write, (now_millis() as u64) + 5000)
+    assert p.write.set_nonblocking(true).is_ok(), "fill without blocking"
+    var filler: Vec<u8> = vec_new<u8>()
+    for _ in 0..PIPE_FILL_BYTES
+        filler.push(0)
+    let _ = p.write.try_write(span_from_vec<u8>(@filler))
+    let started: i64 = now_millis()
+    let full: bool = await writable_before(@p.write, (started as u64) + SHORT_WAIT_MS)
+    let waited: i64 = now_millis() - started
+
+    assert roomy, "an empty pipe has room"
+    assert not full, "a full one has none"
+    assert SHORT_WAIT_MS as i64 <= waited < LATE_MS, "it waited to the deadline and no longer"
     0

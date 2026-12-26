@@ -6,6 +6,7 @@
 # AskUserQuestion is asked the same way, as Claude Code asks it, and its
 # answer comes back in the allow's updatedInput.answers.
 
+import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
@@ -15,22 +16,23 @@ import ritzlib.timedread { wait_readable }
 
 import lib.ask { Question }
 import lib.encode { push_json_string }
-import lib.screen { read_stdin_line }
-import ritzlib.fd { fd_stdin }
+import lib.linebuf { LineBuffer, next_line_of, read_more }
 
 # Where --input-format stream-json reads its lines.
 pub trait InputLines
-    # The next line, without its newline; None at the end of the input.
-    fn next_line(self: @&Self) -> Option<String>
+    # Add what the input has next to `onto`, whole lines or not; false at
+    # the end of the input.
+    async fn more(self: @&Self, onto: @&LineBuffer) -> bool
 
-# The process's stdin, a line at a time.
+# The process's stdin.
 pub struct StdinLines
-    lines: i64
+    reads: i64
 
 impl InputLines for StdinLines
-    fn next_line(self: @&StdinLines) -> Option<String>
-        self.lines += 1
-        read_stdin_line()
+    async fn more(self: @&StdinLines, onto: @&LineBuffer) -> bool
+        self.reads += 1
+        let stdin: Fd = fd_stdin()
+        await read_more(@stdin, onto)
 
 # A control request the caller sent.
 pub struct ControlRequest
@@ -215,38 +217,69 @@ pub struct Control
     live: bool                  # stdin carries stream-json input
     stdio_permissions: bool     # --permission-prompt-tool stdio
     pending: Vec<String>
+    held: LineBuffer            # what was read of stdin and is not yet a line taken
     asked: i64                  # can_use_tool requests sent
     stopped: bool               # an interrupt arrived during this turn
 
 # A control channel; `live` when stdin carries stream-json input.
 pub fn control_new(live: bool, stdio_permissions: bool) -> Control
-    Control { live: live, stdio_permissions: stdio_permissions, pending: vec_new<String>(), asked: 0, stopped: false }
+    Control {
+        live: live,
+        stdio_permissions: stdio_permissions,
+        pending: vec_new<String>(),
+        held: LineBuffer.new(),
+        asked: 0,
+        stopped: false,
+    }
 
 # The next input line: one read during a turn first, then `input`'s. A
 # free function because a method cannot be generic (LANGUAGE_SPEC §9.4).
-pub fn next_input<I: InputLines>(control: @&Control, input: @&I) -> Option<String>
-    if control.pending.len() > 0
-        return Some(control.pending.remove(0))
-    input.next_line()
+pub async fn next_input<I: InputLines>(control: @&Control, input: @&I) -> Option<String>
+    loop
+        if control.pending.len() > 0
+            return Some(control.pending.remove(0))
+        match control.held.next_line()
+            Some(line) => return Some(line)
+            None => pass
+        let more: bool = await input.more(@&control.held)
+        if not more
+            return control.held.last_line()
+
+# The most of stdin one look takes.
+const LOOK_BYTES: i64 = 4096
 
 impl Control
     # True when the caller interrupted the turn: an interrupt request is
     # answered, and any other line that is already there waits for the
-    # turn's end. Never blocks.
+    # turn's end. Never waits: it takes what stdin holds now, and a line
+    # that has not ended yet stays in `held` until the rest comes.
     pub fn interrupted(self: @&Control) -> bool
         if not self.live or self.stopped
             return self.stopped
+        var stdin: Fd = fd_stdin()
+        var buf: [LOOK_BYTES]u8
+        let scratch: [u8] = @buf
         loop
-            match wait_readable(@fd_stdin(), 0)
+            # First what an earlier read took past the line it was for.
+            self.sort_lines()
+            match wait_readable(@stdin, 0)
                 Ok(ready) =>
                     if not ready
-                        return false
-                Err(_) => return false
-            let line: String = match read_stdin_line()
-                Some(l) => l
-                None => return false
-            if self.took_interrupt(line)
-                return true
+                        return self.stopped
+                Err(_) => return self.stopped
+            let n: i64 = stdin.read(scratch).unwrap_or(0)
+            if n == 0
+                return self.stopped
+            self.held.push(scratch[0..n])
+
+    # Every whole line read so far, taken in order: an interrupt is
+    # answered, any other waits for the turn's end.
+    fn sort_lines(self: @&Control)
+        loop
+            let line: String = match self.held.next_line()
+                Some(whole) => whole
+                None => return
+            let _: bool = self.took_interrupt(line)
 
     # Start a turn: no interrupt yet.
     pub fn begin_turn(self: @&Control)
@@ -255,11 +288,11 @@ impl Control
     # Ask the caller whether the call of `name` with the JSON `input` may
     # run; None without --permission-prompt-tool stdio, or when the input
     # ends first. An interrupt while waiting is a refusal.
-    pub fn permit(self: @&Control, name: StrView, input: StrView) -> Option<bool>
+    pub async fn permit(self: @&Control, name: StrView, input: StrView) -> Option<bool>
         if not self.live or not self.stdio_permissions
             return None
         let id: String = self.request(name, input)
-        match self.await_reply(id.as_view())
+        match await self.reply_to(id.as_view())
             Awaited.Reply(reply) => permission_answer(@reply, id.as_view())
             Awaited.Interrupted => Some(false)
             Awaited.Ended => None
@@ -267,12 +300,12 @@ impl Control
     # Put `question` to the caller as an AskUserQuestion can_use_tool
     # request: Some(its answer), or None without --permission-prompt-tool
     # stdio, when it is refused or interrupted, or when the input ends.
-    pub fn ask(self: @&Control, question: @Question) -> Option<String>
+    pub async fn ask(self: @&Control, question: @Question) -> Option<String>
         if not self.live or not self.stdio_permissions
             return None
         let input: String = question_input(question)
         let id: String = self.request("AskUserQuestion", input.as_view())
-        match self.await_reply(id.as_view())
+        match await self.reply_to(id.as_view())
             Awaited.Reply(reply) => question_answer(@reply, id.as_view(), question.text.as_view())
             Awaited.Interrupted => None
             Awaited.Ended => None
@@ -289,12 +322,13 @@ impl Control
 
     # The response to request `id`: one read already, else the next on
     # stdin. Other lines wait for the turn's end; an interrupt ends the wait.
-    fn await_reply(self: @&Control, id: StrView) -> Awaited
+    async fn reply_to(self: @&Control, id: StrView) -> Awaited
         match self.reply_waiting(id)
             Some(reply) => return Awaited.Reply(reply)
             None => pass
+        let stdin: Fd = fd_stdin()
         loop
-            let line: String = match read_stdin_line()
+            let line: String = match await next_line_of(@stdin, @&self.held)
                 Some(l) => l
                 None => return Awaited.Ended
             match reply_in(line.as_view(), id)

@@ -1,0 +1,139 @@
+# test_async_net: ring_accept, ring_send and ring_recv run one socket
+# operation on the caller's io_uring and return its result, a failed one as
+# Err with its errno.
+
+import ritzlib.async_net
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span
+
+const BAD_DESCRIPTOR: i32 = 9       # EBADF
+const NOT_LISTENING: i32 = 22       # EINVAL
+const NOT_CONNECTED: i32 = 107      # ENOTCONN
+
+# A ring for one test, or None where the kernel offers no io_uring.
+fn a_ring() -> Option<IoUring>
+    match IoUring.new(8)
+        Ok(r) => Some(r)
+        Err(_) => None
+
+# A TCP socket, or the calling test fails.
+[[test_helper]]
+fn a_socket() -> Socket
+    match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "socket(2) gives a TCP socket"
+            var none: Socket
+            none
+
+# A client connected to `listener` on 127.0.0.1, which has yet to accept it.
+# Fails the calling test when a step does.
+[[test_helper]]
+fn a_pending_client(listener: @&Socket) -> Socket
+    var client: Socket = a_socket()
+    let bound: bool = listener.bind("127.0.0.1", 0).is_ok()
+    let listening: bool = listener.listen(1).is_ok()
+    let port: i32 = listener.local_port().unwrap_or(-1)
+    let connected: bool = client.connect("127.0.0.1", port).is_ok()
+    assert bound, "the listener binds a loopback port"
+    assert listening, "and listens on it"
+    assert connected, "and the client connects to it"
+    client
+
+# The errno a send or a receive failed with, 0 when it did not fail.
+fn errno_of(r: Result<i64, Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => e.code()
+
+# The accepted end of the one connection waiting on `listener`. Fails the
+# calling test when the accept does.
+[[test_helper]]
+fn accepted(ring: @&IoUring, listener: @Socket) -> Socket
+    match ring_accept(ring, listener)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "ring_accept gives the waiting connection"
+            var none: Socket
+            none
+
+[[test]]
+fn test_ring_accept_gives_the_connected_socket() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var listener: Socket = a_socket()
+    var client: Socket = a_pending_client(@&listener)
+    var server: Socket = accepted(@&ring, @listener)
+    let sent: i64 = client.send(span_from_strview("hi")).unwrap_or(-1)
+    var buf: [4]u8
+    let got: i64 = fd_borrow(server.raw()).read(@buf).unwrap_or(-1)
+    server.close()
+    client.close()
+    listener.close()
+    ring.destroy()
+    assert sent == 2, "the client sends two bytes"
+    assert got == 2, "which arrive on the accepted socket"
+    assert buf[0] == 'h', "the first byte"
+    assert buf[1] == 'i', "the second byte"
+    0
+
+[[test]]
+fn test_ring_send_then_recv_move_bytes_between_sockets() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var listener: Socket = a_socket()
+    var client: Socket = a_pending_client(@&listener)
+    var server: Socket = accepted(@&ring, @listener)
+    let sent: i64 = ring_send(@&ring, @client, span_from_strview("ping")).unwrap_or(-1)
+    var buf: [8]u8
+    let got: i64 = ring_recv(@&ring, @server, @buf).unwrap_or(-1)
+    server.close()
+    client.close()
+    listener.close()
+    ring.destroy()
+    assert sent == 4, "all four bytes are sent"
+    assert got == 4, "and all four are received"
+    assert buf[0] == 'p', "the first byte"
+    assert buf[3] == 'g', "the last byte"
+    0
+
+[[test]]
+fn test_ring_recv_is_zero_once_the_peer_has_closed() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var listener: Socket = a_socket()
+    var client: Socket = a_pending_client(@&listener)
+    var server: Socket = accepted(@&ring, @listener)
+    client.close()
+    var buf: [8]u8
+    let got: i64 = ring_recv(@&ring, @server, @buf).unwrap_or(-1)
+    server.close()
+    listener.close()
+    ring.destroy()
+    assert got == 0, "the end of the stream"
+    0
+
+[[test]]
+fn test_a_failed_socket_operation_is_err_with_its_errno() -> i32
+    var ring: IoUring = match a_ring()
+        Some(r) => r
+        None => return 0
+    var unconnected: Socket = a_socket()
+    var buf: [8]u8
+    let accepted_without_listening: i32 = match ring_accept(@&ring, @unconnected)
+        Ok(_) => 0
+        Err(e) => e.code()
+    let received_unconnected: i32 = errno_of(ring_recv(@&ring, @unconnected, @buf))
+    unconnected.close()
+    let one_byte: [u8] = span_from_strview("x")
+    let sent_on_a_closed_socket: i32 = errno_of(ring_send(@&ring, @unconnected, one_byte))
+    ring.destroy()
+    assert accepted_without_listening == NOT_LISTENING, "a socket not listening accepts nothing"
+    assert received_unconnected == NOT_CONNECTED, "a socket with no peer receives nothing"
+    assert sent_on_a_closed_socket == BAD_DESCRIPTOR, "a closed socket names no descriptor"
+    0

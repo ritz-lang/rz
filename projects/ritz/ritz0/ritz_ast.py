@@ -541,6 +541,10 @@ class Match(Expr):
     # against it as it would `?`'s against a plain fn's (§14.2); None for a
     # match written in the source.
     try_of: Optional[Type] = None
+    # The arm this match takes, untested: a later state of that arm of a
+    # lending match in an async fn (§16.2), which binds the arm's names again
+    # from a place the arm may have written since.  None for any other match.
+    takes_arm: Optional[int] = None
 
     @property
     def lends_payload(self) -> bool:
@@ -814,6 +818,29 @@ class BreakStmt(Stmt):
 class ContinueStmt(Stmt):
     """Continue statement."""
     pass
+
+
+@dataclass
+class Leave(Stmt):
+    """`jump`, a `return` or a `continue`, with `after` run once the scopes
+    the jump leaves have been dropped and before control goes.  No source
+    spells it: an async fn's poll drops what its future holds after the
+    locals of the poll that are still alive at the same exit, which were
+    declared later (LANGUAGE_SPEC §16.5).
+    """
+    after: List[Stmt]
+    jump: Stmt
+
+
+@dataclass
+class DropPlace(Stmt):
+    """Drop the value at `place`, of type `type`, here.  No source spells it:
+    an async fn's poll drops each owned local its future holds where the
+    local's block is left (LANGUAGE_SPEC §16.5), which the emitter's drop
+    scopes, one per fn activation, cannot see across the poll's states.
+    """
+    place: Expr
+    type: Type
 
 
 @dataclass
@@ -1252,6 +1279,7 @@ class TraitMethodSig(Node):
     name: str
     params: List[Param]  # First param is self: *Self or self: Self
     ret_type: Optional[Type]
+    is_async: bool = False  # `async fn`: every impl's method is async too (§16.4)
 
 
 @dataclass

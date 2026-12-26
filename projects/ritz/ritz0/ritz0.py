@@ -38,7 +38,7 @@ import main_abi
 from name_resolver import resolve_names, NameError as RitzNameError
 from binder_names import check_binders
 from builtin_types import check_builtin_impls, check_unknown_impl_targets
-from impl_methods import check_duplicate_methods
+from impl_methods import check_async_agreement, check_duplicate_methods
 from impl_placement import check_impl_placement
 from type_names import check_unknown_type_names
 from value_cycles import check_value_cycles
@@ -351,11 +351,13 @@ def _check_impl_targets(ctx: _Compile) -> bool:
     nothing declares or imports (AGAST #3264), or of a trait nothing
     declares or the compiler knows (#4197).  ...and one outside its
     type's (or trait's) file, or on one instantiation (LARB R65, #3493).
-    ...and a method its type already has (§12.2)."""
+    ...and a method its type already has (§12.2).  ...and a method that is
+    async where its trait's is not, or the reverse (§16.4)."""
     errors = check_builtin_impls(ctx.module)
     errors += check_unknown_impl_targets(ctx.module)
     errors += check_impl_placement(ctx.module, ctx.type_copies)
     errors += check_duplicate_methods(ctx.module)
+    errors += check_async_agreement(ctx.module)
     return _report(errors, "Error: ")
 
 
@@ -445,12 +447,15 @@ def _infer_struct_lit_args(ctx: _Compile) -> bool:
 def _type(ctx: _Compile) -> bool:
     """The typing pass (typed.py, AGAST #3448): type every expression into
     `module.typed`, which the passes after it read.  Always runs; its errors
-    are _check_types' and _check_ownership's to report."""
+    are _check_types' and _check_ownership's to report, but for those it
+    marks `before_emit`: a refusal whose words the emitter, meeting the same
+    expression later, would replace with a symptom's."""
     type_module(ctx.module, ctx.module_names)
     # _check_types reports these after _emit, by when ctx.module is the
     # monomorphised module, whose table holds its instances' errors.
     ctx.type_errors = list(ctx.module.typed.errors)
-    return True
+    return _report([err for err in ctx.type_errors if getattr(err, 'before_emit', False)],
+                   "Type error: ")
 
 
 def _check_ownership(ctx: _Compile) -> bool:

@@ -829,6 +829,22 @@ class TestAsync:
         assert fn.is_async is True
         assert fn.type_params == ["T"]
 
+    def test_async_trait_method(self):
+        """A trait declares `async fn`: the signature says so (§16.4)."""
+        mod = parse("trait Source\n  async fn next(self: @&Self) -> i32\n  fn len(self: @Self) -> i32\n")
+        trait = mod.items[0]
+        assert isinstance(trait, rast.TraitDef)
+        assert [(m.name, m.is_async) for m in trait.methods] == [("next", True), ("len", False)]
+
+    def test_async_impl_method(self):
+        """An impl's `async fn` and `pub async fn` are async methods."""
+        mod = parse("struct S\n  n: i32\n\nimpl S\n  async fn a(self: @S) -> i32\n    1\n"
+                    "  pub async fn b(self: @S) -> i32\n    2\n  fn c(self: @S) -> i32\n    3\n")
+        impl = mod.items[1]
+        assert isinstance(impl, rast.ImplBlock)
+        assert [(m.name, m.is_async, m.is_pub) for m in impl.methods] == [
+            ("a", True, False), ("b", True, True), ("c", False, False)]
+
     def test_async_function_with_attrs(self):
         """[[test]] async fn test_async()"""
         mod = parse("[[test]]\nasync fn test_async()\n  42")

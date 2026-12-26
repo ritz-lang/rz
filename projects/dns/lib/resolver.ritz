@@ -30,7 +30,7 @@ import dns.search { SearchList, search_list_new }
 import dns.text { message_name_text }
 import dns.transport { Clock, DnsTransport, Random, Reply, DnsTransportError }
 import dns.types {
-    CLASS_IN, Header, Message, Name, Opcode, Question, RCode, RData,
+    CLASS_IN, DnsError, Header, Message, Name, Opcode, Question, RCode, RData,
     Record, RecordType, TYPE_A, TYPE_AAAA,
 }
 import dns.wire { parse_dns_message }
@@ -321,7 +321,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     # Resolve `name` of `qtype` for the capability holding `profile`.  The
     # returned message is owned by the caller.  An answer comes from the hosts
     # file, the cache, or the servers `profile` allows, in that order.
-    pub fn resolve(
+    pub async fn resolve(
         self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
     ) -> Result<Message, ResolveError>
         let key: String = canonical_name(name)
@@ -338,19 +338,19 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                     NxDomain => return Err(ResolveError.NxDomain)
                     NoData => return Err(ResolveError.NoData)
             None => pass
-        self.resolve_chain(key, qtype, profile)
+        await self.resolve_chain(key, qtype, profile)
 
     # Resolve `name` through the search list: each candidate in order, the
     # first that is not NXDOMAIN wins.  NODATA from any candidate outranks
     # NXDOMAIN from the rest (RFC 2308); any other failure stops the search.
-    pub fn resolve_name(
+    pub async fn resolve_name(
         self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
     ) -> Result<SearchAnswer, ResolveError>
         var candidates: Vec<String> = self.search.candidates(name)
         var nodata: bool = false
         while candidates.len > 0
             let candidate: String = candidates.remove(0)
-            match self.resolve(candidate.as_view(), qtype, profile)
+            match await self.resolve(candidate.as_view(), qtype, profile)
                 Ok(message) =>
                     return Ok(SearchAnswer { message: message, candidate: candidate })
                 Err(error) =>
@@ -364,7 +364,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
 
     # Follow the CNAME chain for `key`, caching the outcome under the original
     # query.  `key` is canonical and owns the original name.
-    fn resolve_chain(
+    async fn resolve_chain(
         self: @&Resolver<T, S, C, R>, key: String, qtype: RecordType, profile: StrView
     ) -> Result<Message, ResolveError>
         var current: String = key.clone()
@@ -378,11 +378,17 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
             if contains_text(@visited, current.as_view())
                 return Err(ResolveError.Malformed)
             visited.push(current.clone())
-            let servers: Vec<SocketAddr> = match self.policy.servers_for(current.as_view(), profile)
+            let allowed: Option<Vec<SocketAddr>> = self.policy.servers_for(
+                current.as_view(), profile
+            )
+            let servers: Vec<SocketAddr> = match allowed
                 Some(selected) => selected
                 None => return Err(ResolveError.Refused)
-            let outcome: Attempted = exchange<T, S, C, R>(self, servers, current.as_view(), qtype)
-            match outcome.status
+            let outcome: Attempted = await exchange<T, S, C, R>(
+                self, servers, current.as_view(), qtype
+            )
+            let status: AttemptStatus = outcome.status
+            match status
                 Ok => pass
                 Truncated => return Err(ResolveError.Truncated)
                 Timeout => return Err(ResolveError.Timeout)
@@ -390,15 +396,18 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                 ServFail => return Err(ResolveError.ServFail)
                 Refused => return Err(ResolveError.Refused)
             let packet: Vec<u8> = outcome.packet
-            let msg: Message = match parse_dns_message(packet.as_view().as_bytes())
+            let read: Result<Message, DnsError> = parse_dns_message(packet.as_view().as_bytes())
+            let msg: Message = match read
                 Ok(parsed) => parsed
                 Err(_) => return Err(ResolveError.Malformed)
-            match answer_ttl(@msg)
+            let ttl: Option<u32> = answer_ttl(@msg)
+            match ttl
                 Some(seconds) =>
                     if seconds < chain_ttl
                         chain_ttl = seconds
                 None => pass
-            match chain_outcome(@msg, current.as_view(), qtype)
+            let next: ChainOutcome = chain_outcome(@msg, current.as_view(), qtype)
+            match next
                 Answered =>
                     self.store(profile, key.as_view(), qtype, chain_ttl, CachedKind.Answer, @msg)
                     return Ok(msg)
@@ -501,7 +510,7 @@ fn failed(status: AttemptStatus) -> Attempted
 
 # One exchange with the servers, in health order, applying retries and
 # failover.  Returns the validated reply packet; the caller parses it.
-fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+async fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>, name: StrView, qtype: RecordType
 ) -> Attempted
     let ordered: Vec<SocketAddr> = resolver.order_servers(servers)
@@ -510,7 +519,7 @@ fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     var status: AttemptStatus = AttemptStatus.Timeout
     var packet: Vec<u8> = vec_new<u8>()
     var done: bool = false
-    for si in 0..ordered.len
+    for si in 0..(ordered.len as i64)
         if done
             break
         let server: SocketAddr = ordered[si]
@@ -518,7 +527,7 @@ fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
         var next_server: bool = false
         while attempt_no < resolver.config.tries and not next_server and not done
             attempt_no += 1
-            let outcome: Attempted = attempt<T, S, C, R>(resolver, server, name, qtype)
+            let outcome: Attempted = await attempt<T, S, C, R>(resolver, server, name, qtype)
             match outcome.status
                 Ok =>
                     resolver.clear_penalty(server)
@@ -544,7 +553,7 @@ fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
 # transport, then validate and classify the reply.  A truncated reply is
 # asked again over the stream.  A failure the server caused counts against
 # its health.  The returned bytes are the reply the caller parses.
-fn attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+async fn attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, server: SocketAddr, name: StrView, qtype: RecordType
 ) -> Attempted
     let id: u16 = resolver.random.next_u16()
@@ -552,23 +561,28 @@ fn attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
         Ok(packet) => packet
         Err(_) => return failed(AttemptStatus.Malformed)
     let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
-    let sent = resolver.transport.exchange(query.as_view().as_bytes(), server, deadline)
+    let sent: Result<Reply, DnsTransportError> = await resolver.transport.exchange(
+        query.as_view().as_bytes(), server, deadline
+    )
     let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
-    match outcome.status
+    let status: AttemptStatus = outcome.status
+    match status
         Truncated =>
-            stream_attempt(resolver, query, server, id, name, qtype)
+            await stream_attempt(resolver, query, server, id, name, qtype)
         _ =>
             outcome
 
 # The truncated query asked again over the stream, with a deadline of its
 # own.  A stream that times out is a server failure, so the exchange moves
 # on to the next server instead of asking this one the same datagram again.
-fn stream_attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+async fn stream_attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, query: Vec<u8>, server: SocketAddr,
     id: u16, name: StrView, qtype: RecordType
 ) -> Attempted
     let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
-    let sent = resolver.stream.exchange(query.as_view().as_bytes(), server, deadline)
+    let sent: Result<Reply, DnsTransportError> = await resolver.stream.exchange(
+        query.as_view().as_bytes(), server, deadline
+    )
     let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
     match outcome.status
         Timeout => failed(AttemptStatus.ServFail)
