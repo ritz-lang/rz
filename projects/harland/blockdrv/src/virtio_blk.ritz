@@ -1,0 +1,494 @@
+# virtio_blk: a virtio disk driven by the service that owns it
+# (docs/STORAGE_SERVICE.md sections 5.10 and 9.2). blk_bringup starts one or
+# takes it over; this module does its requests.
+#
+# A request borrows a slot of the arena. The caller takes a slot, fills it
+# for a write, submits it, and gets it back from reap() with the request's
+# result; it reads what a read brought and releases the slot. As many
+# requests are in flight as there are slots, or a third of the queue's
+# entries, whichever is less.
+#
+# Slot i's request is always descriptors 3i to 3i + 2 (header, data,
+# status), so what a completion names is checked against the driver's own
+# table and never against memory the device can write.
+#
+# The device interrupts only between arm() and disarm(). A caller polls
+# reap() while requests are in flight and arms before it parks; park() and
+# wait() do that for one that has nothing else to wait for.
+
+import ritzlib.cpu { cpu_relax }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.arena { Arena, SLOTS_MAX }
+import blockdrv.blk_hw { BlkHw, Wake }
+import nic.nic { DmaRun }
+import virtio_abi.virtq {
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, Virtqueue, vq_get_desc, vq_get_used,
+    vq_get_used_len, vq_submit,
+}
+
+pub const SECTOR_BYTES: i64 = 512
+
+# Feature bits (virtio 1.1 section 5.2.3).
+pub const VIRTIO_BLK_F_SIZE_MAX: u64 = 0x2
+pub const VIRTIO_BLK_F_RO: u64 = 0x20
+pub const VIRTIO_BLK_F_FLUSH: u64 = 0x200
+
+pub const DESCS_PER_REQUEST: i64 = 3
+
+# The rings' flags: the driver asks for no interrupt, the device for no
+# doorbell (virtio 1.1 sections 2.6.7 and 2.6.10).
+const AVAIL_NO_INTERRUPT: u16 = 1
+const USED_NO_NOTIFY: u16 = 1
+
+# wait() polls this often before it parks, a millisecond or so: longer than
+# a request takes on a disk that is keeping up.
+const POLL_SPINS: i64 = 20_000
+const PARK_MS: u64 = 1000
+# A device that finishes nothing for this many parks has stopped. A host's
+# fsync can take most of it.
+const PARKS_MAX: i64 = 120
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+# The header the device reads (virtio 1.1 section 5.2.6).
+struct RequestHeader
+    kind: u32
+    reserved: u32
+    sector: u64
+
+const HEADER_BYTES: u32 = 16
+
+pub enum BlkOp
+    Read
+    Write
+    Flush
+
+impl BlkOp
+    fn wire(self: BlkOp) -> u32
+        match self
+            Read => 0
+            Write => 1
+            Flush => 4
+
+# The status byte: what the driver puts there, and what the device writes
+# over it.
+const STATUS_UNWRITTEN: u8 = 0xFF
+const STATUS_OK: u8 = 0
+const STATUS_IOERR: u8 = 1
+const STATUS_UNSUPP: u8 = 2
+
+# Why the device did not do a request.
+pub enum RequestError
+    Io
+    Unsupported
+    Torn                             # completed with its status or its data unwritten
+    Status(u8)                       # a status virtio-blk does not define
+
+impl RequestError
+    pub fn name(self: RequestError) -> StrView
+        match self
+            Io => "the device reported an I/O error"
+            Unsupported => "the device does not support the request"
+            Torn => "the device completed a request it had not finished"
+            Status(_) => "the device wrote an unknown status"
+
+# One slot of the arena, from take() until release().
+pub struct Slot
+    index: i64
+
+# What a request asked for.
+pub struct Request
+    op: BlkOp
+    sector: u64
+    bytes: i64
+
+# A request the device has finished with. Its slot is the caller's again.
+pub struct Completion
+    slot: Slot
+    request: Request
+    result: Result<(), RequestError>
+
+enum SlotState
+    Free
+    Held                             # the caller's: to fill, to read or to release
+    InFlight(Request)                # the device's
+
+# Why a request was not submitted. The slot is still the caller's.
+pub enum SubmitError
+    NotHeld                          # the slot is free or in flight
+    Length                           # no bytes, a part of a sector, or more than request_max()
+    Range                            # past the end of the disk
+    ReadOnly                         # the disk takes no writes, or none before activate()
+    WriteThrough                     # nothing to flush: every completed write is durable
+    Frozen
+    Fault(DeviceFault)
+
+impl SubmitError
+    pub fn name(self: SubmitError) -> StrView
+        match self
+            NotHeld => "the slot is not the caller's"
+            Length => "a bad request length"
+            Range => "past the end of the disk"
+            ReadOnly => "the disk is read-only"
+            WriteThrough => "the disk has nothing to flush"
+            Frozen => "the driver is frozen"
+            Fault(_) => "the device broke its queue"
+
+# The device broke the queue's rules. Nothing it still holds can be told
+# from what it finished, so the driver stops until it is brought up again.
+pub enum DeviceFault
+    UnknownRequest(u32)              # it completed a request that is not in flight
+    Stopped                          # a request never finished
+
+pub enum WaitError
+    Idle                             # nothing is in flight
+    Fault(DeviceFault)
+    Interrupt(Errno)                 # the interrupt wait was refused
+
+impl WaitError
+    pub fn name(self: WaitError) -> StrView
+        match self
+            Idle => "nothing is in flight"
+            Fault(_) => "the device broke its queue or stopped"
+            Interrupt(_) => "the interrupt wait was refused"
+
+# ============================================================================
+# The driver
+# ============================================================================
+
+# Where a driver left its idle queue: what a successor needs besides the
+# arena itself, which moves to it at the same addresses.
+pub struct BlkFrozen
+    features: u64                    # as negotiated
+    arena: Arena
+    entries: u16
+    next_index: u16                  # both rings' next index
+    writes: u64
+
+# Why a driver will not freeze.
+pub enum BlkFreezeRefusal
+    InFlight(i64)                    # this many requests are the device's
+    Fault(DeviceFault)
+
+enum DriverState
+    Running
+    Frozen
+    Broken(DeviceFault)
+
+pub enum Writes
+    Refused                          # until activate(): this driver changes nothing
+    Allowed
+
+pub struct VirtioBlk<H: BlkHw>
+    hw: H
+    queue: Virtqueue
+    arena: Arena
+    slots: [SLOTS_MAX]SlotState
+    free: [SLOTS_MAX]i64             # the free slots, the last released on top
+    free_count: i64
+    depth: i64
+    in_flight: i64
+    request_max: i64
+    sectors: u64
+    features: u64
+    writes: u64
+    allowed: Writes
+    state: DriverState
+    doorbell_due: bool
+
+# What the disk's configuration says of it.
+pub struct DiskLimits
+    sectors: u64
+    request_max: i64                 # the longest request in bytes, whole sectors
+
+# A driver over a queue that is laid out and idle, every slot free. It refuses
+# writes until activate(). blk_bringup makes the queue.
+pub fn laid_out<H: BlkHw>(
+    hw: H, q: Virtqueue, arena: Arena, features: u64, limits: DiskLimits,
+) -> VirtioBlk<H>
+    var depth: i64 = q.num as i64 / DESCS_PER_REQUEST
+    if depth > arena.slots()
+        depth = arena.slots()
+    var free: [SLOTS_MAX]i64 = [0; SLOTS_MAX]
+    for i in 0..depth
+        free[i] = depth - 1 - i
+    VirtioBlk<H> {
+        hw: hw, queue: q, arena: arena, slots: [SlotState.Free; SLOTS_MAX], free: free,
+        free_count: depth, depth: depth, in_flight: 0, request_max: limits.request_max,
+        sectors: limits.sectors, features: features, writes: 0, allowed: Writes.Refused,
+        state: DriverState.Running, doorbell_due: false,
+    }
+
+# ============================================================================
+# Driving
+# ============================================================================
+
+impl<H: BlkHw> VirtioBlk<H>
+    # The most requests in flight at once.
+    pub fn depth(self: @VirtioBlk<H>) -> i64
+        self.depth
+
+    pub fn in_flight(self: @VirtioBlk<H>) -> i64
+        self.in_flight
+
+    # The longest request, in bytes: at most SLOT_BYTES, whole sectors.
+    pub fn request_max(self: @VirtioBlk<H>) -> i64
+        self.request_max
+
+    # The disk's size in 512-byte sectors.
+    pub fn sectors(self: @VirtioBlk<H>) -> u64
+        self.sectors
+
+    # Write requests submitted since the disk was last reset, an earlier
+    # driver's included.
+    pub fn writes(self: @VirtioBlk<H>) -> u64
+        self.writes
+
+    # Whether a completed write needs a flush to be durable.
+    pub fn caches_writes(self: @VirtioBlk<H>) -> bool
+        (self.features & VIRTIO_BLK_F_FLUSH) != 0
+
+    # Take writes from here on.
+    pub fn activate(self: @&VirtioBlk<H>)
+        self.allowed = Writes.Allowed
+
+    # A free slot, the caller's until its request is submitted and again
+    # once it completes. None when every slot is out.
+    pub fn take(self: @&VirtioBlk<H>) -> Option<Slot>
+        if self.free_count == 0
+            return None
+        self.free_count -= 1
+        let i: i64 = self.free[self.free_count]
+        self.slots[i] = SlotState.Held
+        Some(Slot { index: i })
+
+    # Give a slot back. One that is not the caller's is left as it is.
+    pub fn release(self: @&VirtioBlk<H>, slot: Slot)
+        if not self.holds(slot)
+            return
+        self.slots[slot.index] = SlotState.Free
+        self.free[self.free_count] = slot.index
+        self.free_count += 1
+
+    fn holds(self: @VirtioBlk<H>, slot: Slot) -> bool
+        if slot.index < 0 or slot.index >= self.depth
+            return false
+        match self.slots[slot.index]
+            Held => true
+            Free | InFlight => false
+
+    # The slot's SLOT_BYTES of data: a request moves the first of them. None
+    # while the slot is not the caller's. The device can write them at any
+    # time, so what is checked is a copy.
+    pub fn data(self: @VirtioBlk<H>, slot: Slot) -> Option<[u8]>
+        if not self.holds(slot)
+            return None
+        Some(self.arena.data_bytes(slot.index))
+
+    # Read `bytes` at `sector` into the slot. The device hears of it at the
+    # next kick(), as of every request.
+    pub fn submit_read(
+        self: @&VirtioBlk<H>, slot: Slot, sector: u64, bytes: i64,
+    ) -> Result<(), SubmitError>
+        self.check_transfer(sector, bytes)?
+        self.submit(slot, Request { op: BlkOp.Read, sector: sector, bytes: bytes })
+
+    # Write the slot's first `bytes` at `sector`.
+    pub fn submit_write(
+        self: @&VirtioBlk<H>, slot: Slot, sector: u64, bytes: i64,
+    ) -> Result<(), SubmitError>
+        self.check_transfer(sector, bytes)?
+        if not self.may_write()
+            return Err(SubmitError.ReadOnly)
+        self.submit(slot, Request { op: BlkOp.Write, sector: sector, bytes: bytes })?
+        self.writes += 1
+        Ok(())
+
+    # Make every write that has completed durable. One still in flight is
+    # not covered.
+    pub fn submit_flush(self: @&VirtioBlk<H>, slot: Slot) -> Result<(), SubmitError>
+        if not self.caches_writes()
+            return Err(SubmitError.WriteThrough)
+        self.submit(slot, Request { op: BlkOp.Flush, sector: 0, bytes: 0 })
+
+    fn check_transfer(self: @VirtioBlk<H>, sector: u64, bytes: i64) -> Result<(), SubmitError>
+        if bytes <= 0 or bytes > self.request_max or bytes % SECTOR_BYTES != 0
+            return Err(SubmitError.Length)
+        if sector > self.sectors or (bytes / SECTOR_BYTES) as u64 > self.sectors - sector
+            return Err(SubmitError.Range)
+        Ok(())
+
+    fn may_write(self: @VirtioBlk<H>) -> bool
+        if (self.features & VIRTIO_BLK_F_RO) != 0
+            return false
+        match self.allowed
+            Allowed => true
+            Refused => false
+
+    fn submit(self: @&VirtioBlk<H>, slot: Slot, r: Request) -> Result<(), SubmitError>
+        match self.state
+            Running => pass
+            Frozen => return Err(SubmitError.Frozen)
+            Broken(fault) => return Err(SubmitError.Fault(fault))
+        if not self.holds(slot)
+            return Err(SubmitError.NotHeld)
+        let i: i64 = slot.index
+        let header: DmaRun = self.arena.header(i)
+        let words: *RequestHeader = header.virt as *RequestHeader
+        *words = RequestHeader { kind: r.op.wire(), reserved: 0, sector: r.sector }
+        let status: DmaRun = self.arena.status(i)
+        volatile_store(status.virt as *u8, STATUS_UNWRITTEN)
+        let head: u16 = (i * DESCS_PER_REQUEST) as u16
+        let last: u16 = head + 2
+        match r.op
+            Read => self.link(head, header.iova, i, r, VRING_DESC_F_WRITE)
+            Write => self.link(head, header.iova, i, r, 0)
+            Flush => self.describe(head, header.iova, HEADER_BYTES, VRING_DESC_F_NEXT, last)
+        self.describe(last, status.iova, 1, VRING_DESC_F_WRITE, 0)
+        self.slots[i] = SlotState.InFlight(r)
+        self.in_flight += 1
+        vq_submit(@self.queue, head)
+        self.doorbell_due = true
+        Ok(())
+
+    # The header and data descriptors of slot `i`'s transfer. `access` is
+    # VRING_DESC_F_WRITE when the device fills the data.
+    fn link(self: @&VirtioBlk<H>, head: u16, header: u64, i: i64, r: Request, access: u16)
+        self.describe(head, header, HEADER_BYTES, VRING_DESC_F_NEXT, head + 1)
+        let data: DmaRun = self.arena.data(i)
+        self.describe(head + 1, data.iova, r.bytes as u32, access | VRING_DESC_F_NEXT, head + 2)
+
+    fn describe(self: @&VirtioBlk<H>, d: u16, iova: u64, len: u32, flags: u16, next: u16)
+        let desc = vq_get_desc(@self.queue, d)
+        desc.addr = iova
+        desc.len = len
+        desc.flags = flags
+        desc.next = next
+
+    # Tell the device of every request submitted since the last kick, unless
+    # it is already looking.
+    pub fn kick(self: @&VirtioBlk<H>)
+        if not self.doorbell_due
+            return
+        self.doorbell_due = false
+        # The new avail index must be visible before the flag is read: the
+        # device clears it, then looks at the ring once more.
+        fence()
+        if (volatile_load(@self.queue.used.flags) & USED_NO_NOTIFY) == 0
+            self.hw.ring_doorbell()
+
+    # The next request the device has finished, in the order it finished
+    # them, or None for none yet. After an Err the driver does nothing more.
+    pub fn reap(self: @&VirtioBlk<H>) -> Result<Option<Completion>, DeviceFault>
+        match self.state
+            Broken(fault) => return Err(fault)
+            Running | Frozen => pass
+        if not self.finished()
+            return Ok(None)
+        # The index is seen before the entry, the data and the status.
+        fence()
+        let id: u32 = vq_get_used(@self.queue) as u32
+        let written: u32 = vq_get_used_len(@self.queue)
+        let i: i64 = id as i64 / DESCS_PER_REQUEST
+        if id as i64 % DESCS_PER_REQUEST != 0 or i >= self.depth
+            return Err(self.broke(DeviceFault.UnknownRequest(id)))
+        let r: Request = match self.slots[i]
+            InFlight(request) => request
+            Free | Held => return Err(self.broke(DeviceFault.UnknownRequest(id)))
+        self.slots[i] = SlotState.Held
+        self.in_flight -= 1
+        let status: u8 = volatile_load(self.arena.status(i).virt as *u8)
+        Ok(Some(Completion {
+            slot: Slot { index: i }, request: r, result: outcome(@r, status, written),
+        }))
+
+    fn finished(self: @VirtioBlk<H>) -> bool
+        volatile_load(@self.queue.used.idx) != self.queue.last_used_idx
+
+    fn broke(self: @&VirtioBlk<H>, fault: DeviceFault) -> DeviceFault
+        self.state = DriverState.Broken(fault)
+        fault
+
+    # Let the device interrupt when it finishes a request. True when one is
+    # finished already: reap it, and do not park.
+    pub fn arm(self: @&VirtioBlk<H>) -> bool
+        volatile_store(@self.queue.avail.flags, 0)
+        fence()
+        self.finished()
+
+    # Ask for no more interrupts.
+    pub fn disarm(self: @&VirtioBlk<H>)
+        volatile_store(@self.queue.avail.flags, AVAIL_NO_INTERRUPT)
+
+    # Sleep until the device finishes a request or `ms` pass, and say which.
+    pub fn park(self: @&VirtioBlk<H>, ms: u64) -> Result<Wake, Errno>
+        defer self.disarm()
+        if self.arm()
+            return Ok(Wake.Finished)
+        self.hw.park(ms)
+
+    # The next finished request, kicked and waited for: polled while the disk
+    # keeps up, then parked for. A device that finishes nothing for two
+    # minutes is Stopped, and the driver with it.
+    pub fn wait(self: @&VirtioBlk<H>) -> Result<Completion, WaitError>
+        self.kick()
+        if self.in_flight == 0
+            return Err(WaitError.Idle)
+        for _ in 0..POLL_SPINS
+            match self.reap()
+                Ok(done) =>
+                    match done
+                        Some(c) => return Ok(c)
+                        None => cpu_relax()
+                Err(fault) => return Err(WaitError.Fault(fault))
+        for _ in 0..PARKS_MAX
+            match self.park(PARK_MS)
+                Ok(_) => pass
+                Err(e) => return Err(WaitError.Interrupt(e))
+            match self.reap()
+                Ok(done) =>
+                    match done
+                        Some(c) => return Ok(c)
+                        None => pass
+                Err(fault) => return Err(WaitError.Fault(fault))
+        Err(WaitError.Fault(self.broke(DeviceFault.Stopped)))
+
+    # Stop, and say where the queue stands, for a successor's blk_adopt().
+    # Refused while the device holds a request. Slots the caller holds are
+    # forgotten by the successor.
+    pub fn freeze(self: @&VirtioBlk<H>) -> Result<BlkFrozen, BlkFreezeRefusal>
+        match self.state
+            Broken(fault) => return Err(BlkFreezeRefusal.Fault(fault))
+            Running | Frozen => pass
+        if self.in_flight > 0
+            return Err(BlkFreezeRefusal.InFlight(self.in_flight))
+        self.state = DriverState.Frozen
+        Ok(BlkFrozen {
+            features: self.features, arena: self.arena, entries: self.queue.num,
+            next_index: self.queue.last_used_idx, writes: self.writes,
+        })
+
+    # Carry on after a freeze() nobody adopted.
+    pub fn thaw(self: @&VirtioBlk<H>)
+        match self.state
+            Frozen => self.state = DriverState.Running
+            Running | Broken => pass
+
+# What a finished request came to: `status` is its status byte and
+# `written` the bytes the device says it wrote, the status byte included.
+fn outcome(r: @Request, status: u8, written: u32) -> Result<(), RequestError>
+    match status
+        STATUS_OK => pass
+        STATUS_IOERR => return Err(RequestError.Io)
+        STATUS_UNSUPP => return Err(RequestError.Unsupported)
+        STATUS_UNWRITTEN => return Err(RequestError.Torn)
+        _ => return Err(RequestError.Status(status))
+    let owed: i64 = match r.op
+        Read => r.bytes + 1
+        Write | Flush => 1
+    if (written as i64) < owed then Err(RequestError.Torn) else Ok(())

@@ -1,0 +1,295 @@
+# A disk handed from one driver to the next: frozen, written as a record,
+# read back and adopted with no reset, or reset when the record is refused.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import blockdrv.blk_snapshot { TAG_VIRTIO_BLK, blk_frozen_of, blk_frozen_write }
+import blockdrv.blk_bringup { AdoptError, Taken, blk_adopt, blk_take_over, blk_up }
+import blockdrv.virtio_blk { BlkFrozen, SECTOR_BYTES, Slot, VirtioBlk }
+import test.support.fake_disk { FakeDisk, FakeHw, fake_disk }
+
+const RUNS: i64 = 2
+
+# A driver that has done `reads` reads and one write.
+[[test_helper]]
+fn used(disk: @&FakeDisk, reads: i64) -> VirtioBlk<FakeHw>
+    var d = blk_up<FakeHw>(disk.plug(), RUNS).unwrap()
+    d.activate()
+    let w: Slot = d.take().unwrap()
+    assert d.submit_write(w, 9, SECTOR_BYTES).is_ok(), "a write"
+    disk.finish_all()
+    d.release(d.wait().unwrap().slot)
+    for _ in 0..reads
+        assert read_byte(disk, @&d, 0) == 0, "an empty sector"
+    d
+
+# The first byte of `sector`, read through `d`.
+[[test_helper]]
+fn read_byte(disk: @&FakeDisk, d: @&VirtioBlk<FakeHw>, sector: u64) -> u8
+    let s: Slot = d.take().unwrap()
+    assert d.submit_read(s, sector, SECTOR_BYTES).is_ok(), "the read is submitted"
+    disk.finish_all()
+    let done = d.wait().unwrap()
+    assert done.result.is_ok(), "the read succeeded"
+    let got: u8 = d.data(done.slot).unwrap()[0]
+    d.release(done.slot)
+    got
+
+[[test_helper]]
+fn frozen(d: @&VirtioBlk<FakeHw>) -> BlkFrozen
+    match d.freeze()
+        Ok(f) => f
+        Err(_) =>
+            assert false, "an idle queue freezes"
+            d.freeze().unwrap()
+
+fn refusal(disk: @&FakeDisk, f: @BlkFrozen) -> StrView
+    match blk_adopt<FakeHw>(disk.plug(), f)
+        Ok(_) => "adopted"
+        Err(why) => why.name()
+
+[[test]]
+fn test_an_adopted_queue_carries_on_with_no_reset() -> i32
+    var disk = fake_disk()
+    disk.put(40, 0, 'z')
+    var a = used(@&disk, 300)
+    let f = frozen(@&a)
+    let bells: i64 = disk.doorbells
+    var b = match blk_adopt<FakeHw>(disk.plug(), @f)
+        Ok(d) => d
+        Err(why) =>
+            assert why.name().eq(""), "adopted"
+            blk_adopt<FakeHw>(disk.plug(), @f).unwrap()
+    assert disk.resets == 1, "only the first driver's"
+    assert disk.runs.len == RUNS, "the same arena"
+    assert disk.doorbells == bells, "adopting asks the device for nothing"
+    assert b.depth() == 60, "every slot is free"
+    for _ in 0..300
+        assert read_byte(@&disk, @&b, 40) == 'z', "it reads on past the ring's end"
+    assert b.writes() == 1, "the write count carries on"
+    0
+
+[[test]]
+fn test_a_successor_writes_nothing_until_it_is_activated() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    let f = frozen(@&a)
+    var b = blk_adopt<FakeHw>(disk.plug(), @f).unwrap()
+    let s: Slot = b.take().unwrap()
+    assert b.submit_write(s, 0, SECTOR_BYTES).is_err(), "refused"
+    assert b.writes() == f.writes, "the count is the record's"
+    b.activate()
+    assert b.submit_write(s, 0, SECTOR_BYTES).is_ok(), "taken"
+    0
+
+[[test]]
+fn test_no_freeze_with_a_request_in_flight() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    let s: Slot = a.take().unwrap()
+    assert a.submit_read(s, 0, SECTOR_BYTES).is_ok(), "in flight"
+    match a.freeze()
+        Ok(_) =>
+            assert false, "the device holds a request"
+        Err(why) =>
+            match why
+                InFlight(n) =>
+                    assert n == 1, "how many"
+                Fault(_) =>
+                    assert false, "the queue is sound"
+    disk.finish_all()
+    assert a.wait().is_ok(), "it is finished"
+    assert a.freeze().is_ok(), "and now it freezes"
+    0
+
+[[test]]
+fn test_a_frozen_driver_submits_nothing_until_it_thaws() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    let s: Slot = a.take().unwrap()
+    frozen(@&a)
+    match a.submit_read(s, 0, SECTOR_BYTES)
+        Ok(_) =>
+            assert false, "frozen"
+        Err(why) =>
+            assert why.name().eq("the driver is frozen"), "why"
+    a.thaw()
+    assert a.submit_read(s, 0, SECTOR_BYTES).is_ok(), "thawed"
+    0
+
+[[test]]
+fn test_a_broken_driver_does_not_freeze() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    disk.report(7, 1)
+    assert a.reap().is_err(), "nobody asked for 7"
+    match a.freeze()
+        Ok(_) =>
+            assert false, "its queue can't be described"
+        Err(why) =>
+            match why
+                InFlight(_) =>
+                    assert false, "nothing is in flight"
+                Fault(_) => pass
+    a.thaw()
+    assert a.reap().is_err(), "a thaw does not mend it"
+    0
+
+[[test]]
+fn test_a_record_the_device_does_not_bear_out_is_refused() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 3)
+    let good = frozen(@&a)
+    var f = good
+    f.entries = 128
+    assert refusal(@&disk, @f).eq("the device runs another queue"), "another size"
+    f = good
+    f.arena.runs[0].iova += 4096
+    assert refusal(@&disk, @f).eq("the device runs another queue"), "another address"
+    f = good
+    f.next_index += 1
+    assert refusal(@&disk, @f).eq("the rings are not where the record says"), "another index"
+    f = good
+    f.features = good.features - 0x200
+    let other: StrView = "the record names features the device does not offer"
+    assert refusal(@&disk, @f).eq(other), "other features"
+    disk.unsteady = true
+    assert refusal(@&disk, @good).eq("the disk's size never held still"), "no size to be had"
+    disk.unsteady = false
+    let held: u8 = disk.status
+    disk.status = held | 64
+    assert refusal(@&disk, @good).eq("the device was reset"), "NEEDS_RESET"
+    disk.status = 0
+    assert refusal(@&disk, @good).eq("the device was reset"), "not DRIVER_OK"
+    disk.status = held
+    disk.report(0, 1)
+    let moved: StrView = "the rings are not where the record says"
+    assert refusal(@&disk, @good).eq(moved), "the device finished something since"
+    assert disk.resets == 1, "refusing resets nothing"
+    0
+
+[[test]]
+fn test_a_record_of_no_queue_is_refused_unread() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    let good = frozen(@&a)
+    let none: StrView = "the record describes no queue"
+    var f = good
+    f.entries = 2
+    assert refusal(@&disk, @f).eq(none), "no room for a request"
+    f.entries = 257
+    assert refusal(@&disk, @f).eq(none), "past the largest queue"
+    f = good
+    f.features = 0
+    assert refusal(@&disk, @f).eq(none), "no virtio 1 queue"
+    for count in [0, 4, -1]
+        f = good
+        f.arena.count = count
+        assert refusal(@&disk, @f).eq(none), "no such arena"
+    f = good
+    f.arena.runs[1].virt = 0
+    assert refusal(@&disk, @f).eq(none), "a run at 0"
+    f = good
+    f.arena.runs[0].virt += 8
+    assert refusal(@&disk, @f).eq(none), "a run off its page"
+    0
+
+[[test_helper]]
+fn take_over(disk: @&FakeDisk, f: @BlkFrozen) -> Taken<FakeHw>
+    match blk_take_over<FakeHw>(disk.plug(), f, RUNS)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the disk is taken over"
+            blk_take_over<FakeHw>(disk.plug(), f, RUNS).unwrap()
+
+[[test]]
+fn test_take_over_adopts_or_resets() -> i32
+    var disk = fake_disk()
+    disk.put(5, 0, 'q')
+    var a = used(@&disk, 0)
+    let good = frozen(@&a)
+    match take_over(@&disk, @good).how
+        Adopted => pass
+        Reset(_) =>
+            assert false, "a good record is adopted"
+    assert disk.resets == 1, "no reset"
+    var bad = good
+    bad.entries = 128
+    var second = take_over(@&disk, @bad)
+    match second.how
+        Adopted =>
+            assert false, "a bad record is not"
+        Reset(why) =>
+            assert why.name().eq("the device runs another queue"), "why"
+    assert disk.resets == 2, "one reset more"
+    assert read_byte(@&disk, @&second.disk, 5) == 'q', "and the disk works"
+    assert second.disk.writes() == 0, "counting from the reset"
+    0
+
+# ============================================================================
+# The record
+# ============================================================================
+
+[[test_helper]]
+fn written(buf: [u8], f: @BlkFrozen) -> [u8]
+    var w: SnapWriter = snap_writer(buf, 1).unwrap()
+    assert w.begin(0x10).is_ok(), "another record first"
+    assert w.end().is_ok(), "closed"
+    assert blk_frozen_write(@&w, f).is_ok(), "the disk's"
+    buf[0..w.finish().unwrap()]
+
+fn read_refusal(snap: [u8]) -> StrView
+    match blk_frozen_of(snap)
+        Ok(_) => "read"
+        Err(why) =>
+            match why
+                Snap(_) => "snapshot"
+                Absent => "absent"
+                Value(field) => field
+
+[[test]]
+fn test_a_record_reads_back_whole() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 5)
+    let f = frozen(@&a)
+    var buf: [512]u8 = [0; 512]
+    let back: BlkFrozen = blk_frozen_of(written(@buf, @f)).unwrap()
+    assert back.features == f.features, "features"
+    assert back.entries == f.entries, "entries"
+    assert back.next_index == 6, "six requests"
+    assert back.writes == 1, "writes"
+    assert back.arena.count == RUNS, "runs"
+    for i in 0..RUNS
+        assert back.arena.runs[i].virt == f.arena.runs[i].virt, "each run's address"
+        assert back.arena.runs[i].iova == f.arena.runs[i].iova, "and the device's"
+    assert blk_adopt<FakeHw>(disk.plug(), @back).is_ok(), "and it adopts"
+    0
+
+[[test]]
+fn test_a_bad_record_is_refused_by_its_field() -> i32
+    var disk = fake_disk()
+    var a = used(@&disk, 0)
+    let good = frozen(@&a)
+    var buf: [512]u8 = [0; 512]
+    let whole: [u8] = written(@buf, @good)
+    assert read_refusal(whole[0..whole.len - 1]).eq("snapshot"), "cut short"
+    assert read_refusal(whole[0..22]).eq("absent"), "only the other record"
+    var f = good
+    f.arena.count = 0
+    assert read_refusal(written(@buf, @f)).eq("runs"), "no runs"
+    f = good
+    f.arena.runs[1].iova = 1
+    assert read_refusal(written(@buf, @f)).eq("runs"), "a run off its page"
+    let bytes: [u8] = @buf
+    for tag in [2, 3]
+        var w: SnapWriter = snap_writer(@buf, 1).unwrap()
+        assert w.begin(TAG_VIRTIO_BLK).is_ok(), "a record"
+        for field in 1..5
+            let value: u64 = if field == tag then 0x1_0000 else 8
+            assert w.put_num(field as u16, value).is_ok(), "a field"
+        assert w.put_bytes(5, bytes[0..16]).is_ok(), "one run"
+        let n: i64 = w.finish().unwrap()
+        let name: StrView = if tag == 2 then "entries" else "next_index"
+        assert read_refusal(bytes[0..n]).eq(name), "wider than its field"
+    0

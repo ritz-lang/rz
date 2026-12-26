@@ -70,9 +70,8 @@ def _definitions(kind: str, name: str) -> list[str]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("relative", RETIRED_FILES)
-def test_retired_runtime_file_is_gone(relative):
-    assert not (RITZLIB / relative).exists()
+def test_retired_runtime_files_are_gone():
+    assert [f for f in RETIRED_FILES if (RITZLIB / f).exists()] == []
 
 
 @pytest.mark.unit
