@@ -88,10 +88,10 @@ def make(target: str, *args: str) -> str:
     return line.group(1) + "\n"
 
 
-@pytest.fixture
-def host(tmp_path):
+def make_host(tmp_path: Path):
     """A home, stand-in QEMU tools ahead of the real PATH, an OVMF file and a
     release disk holding the release's boot line."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     fake = tmp_path / "bin"
     fake.mkdir()
     for name, text in (("qemu-system-x86_64", FAKE_QEMU), ("qemu-img", FAKE_QEMU_IMG)):
@@ -134,7 +134,18 @@ def host(tmp_path):
     return h
 
 
-def test_indium_run_is_shellcheck_clean():
+@pytest.fixture
+def host(tmp_path):
+    return make_host(tmp_path)
+
+
+def rows_of(cases, arg=lambda name: ()):
+    """Each case as a table row named after it, called with arg(its name)."""
+    assert_rows(lambda name, case: case(*arg(name)),
+                [(case.__name__, (case.__name__, case)) for case in cases])
+
+
+def indium_run_is_shellcheck_clean():
     r = subprocess.run([shellcheck_tool.shellcheck(), "-s", "sh", str(RUN)],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -142,7 +153,7 @@ def test_indium_run_is_shellcheck_clean():
     assert os.access(RUN, os.X_OK)
 
 
-def test_dry_run_is_the_makefiles_release_machine(host):
+def dry_run_is_the_makefiles_release_machine(host):
     """Each mode's argv and boot line, from indium-run and from make, agree."""
     copy = f"{host.data}.boot.img"
 
@@ -176,7 +187,7 @@ def test_dry_run_is_the_makefiles_release_machine(host):
     ])
 
 
-def test_firmware_paths_and_esp_offset_are_the_sources():
+def firmware_paths_and_esp_offset_are_the_sources():
     """OVMF is searched where the Makefile looks first; the answer file and
     the boot line are written at the ESP esp_image.py lays out."""
     text = RUN.read_text()
@@ -190,7 +201,7 @@ def test_firmware_paths_and_esp_offset_are_the_sources():
     assert serial == make("print-release-cmdline", "RELEASE_SERIAL=1").strip() == SERIAL_LINE
 
 
-def test_the_data_disk_is_made_once_and_reset_on_request(host):
+def the_data_disk_is_made_once_and_reset_on_request(host):
     host.run(str(host.img))
     assert host.data.read_text() == "disk 16G\n"
     argv = (host.capture / "argv").read_text().splitlines()
@@ -211,6 +222,19 @@ def test_the_data_disk_is_made_once_and_reset_on_request(host):
     host.run(str(host.img), PULSE_SERVER="unix:/nowhere")
     argv = (host.capture / "argv").read_text().splitlines()
     assert argv[argv.index("-audiodev") + 1] == "pa,id=snd0"
+
+
+def test_indium_run_agrees_with_its_sources():
+    """shellcheck, the Makefile, esp_image.py and INSTALL.md."""
+    rows_of([indium_run_is_shellcheck_clean, firmware_paths_and_esp_offset_are_the_sources,
+             install_md_documents_every_option])
+
+
+def test_indium_run_on_a_host(tmp_path):
+    """Each row on a host of its own: no data disk another row made."""
+    rows_of([dry_run_is_the_makefiles_release_machine,
+             the_data_disk_is_made_once_and_reset_on_request, refusals_name_the_problem],
+            lambda name: (make_host(tmp_path / name),))
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd is not installed")
@@ -259,7 +283,7 @@ def test_an_edited_boot_volume_is_a_copy_gone_after_the_run(host):
     ])
 
 
-def test_refusals_name_the_problem(host):
+def refusals_name_the_problem(host):
     def check(args, want):
         r = host.run(*args, ok=False)
         assert r.returncode == 1 and want in r.stderr, r.stderr
@@ -279,7 +303,7 @@ def test_refusals_name_the_problem(host):
     assert r.returncode == 1 and "ACCEL=kvm or ACCEL=tcg" in r.stderr
 
 
-def test_install_md_documents_every_option():
+def install_md_documents_every_option():
     """INSTALL.md, shipped beside indium-run, names each of its options, and
     what the ticket asks it to cover."""
     usage = subprocess.run([str(RUN), "--help"], capture_output=True, text=True, check=True).stdout

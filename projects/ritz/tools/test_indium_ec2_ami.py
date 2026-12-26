@@ -92,9 +92,9 @@ def make_release(base: Path, version: str, published: bool = False) -> Path:
     return d
 
 
-@pytest.fixture
-def env(tmp_path):
+def make_env(tmp_path: Path) -> dict:
     """A PATH whose aws, terraform and ssh record the call and fail."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     poison = tmp_path / "poison"
     poison.mkdir()
     marker = tmp_path / "touched-aws"
@@ -105,6 +105,18 @@ def env(tmp_path):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("DRY_", "AWS_"))}
     e.update(PATH=f"{poison}:{e['PATH']}", POLL_INTERVAL="0", TMPDIR=str(tmp_path))
     return {"env": e, "marker": marker, "tmp": tmp_path, "logs": tmp_path / "logs"}
+
+
+@pytest.fixture
+def env(tmp_path):
+    return make_env(tmp_path)
+
+
+def each_in_its_own_env(tmp_path: Path, cases) -> None:
+    """Run each case(env) as a table row, each with an env of its own: a row
+    sees no ec2.json, release dir or log another row left."""
+    assert_rows(lambda name, case: case(make_env(tmp_path / name)),
+                [(case.__name__, (case.__name__, case)) for case in cases])
 
 
 def ami(env, *args, extra=None):
@@ -137,8 +149,7 @@ def arg(call: list[str], flag: str) -> str:
 
 # --- register ------------------------------------------------------------------------
 
-@pytest.mark.integration
-def test_register_pins_the_register_image_call(env):
+def register_pins_the_register_image_call(env):
     """The AMI: UEFI, ENA, x86_64, IMDSv2 only, the snapshot at /dev/xvda,
     a 16 GiB encrypted gp3 data volume at /dev/sdb (R-D3: EBS encryption,
     none of ours), a name EC2 accepts and tags naming what it was made from."""
@@ -181,8 +192,7 @@ def test_register_pins_the_register_image_call(env):
     assert record["disk_sha256"] == disk_sha
 
 
-@pytest.mark.integration
-def test_register_takes_a_published_dir_and_a_dev_version(env):
+def register_takes_a_published_dir_and_a_dev_version(env):
     """A downloaded release has only the .img.zst: both its hash and the
     decompressed disk's are checked. A dev version's `+` is not a character
     an AMI name may hold; its tag keeps it."""
@@ -197,12 +207,12 @@ def test_register_takes_a_published_dir_and_a_dev_version(env):
     assert "unsigned" in p.stderr, "a dir with no SHA256SUMS.sig says so"
 
 
-@pytest.mark.integration
-def test_the_ami_disk_is_the_release_disk_with_the_ec2_command_line(tmp_path):
+def the_ami_disk_is_the_release_disk_with_the_ec2_command_line(env):
     """The copy differs from the verified disk in harland/cmdline alone: the
     same loader, kernel and image bytes, the same ids and size."""
     import ec2_ami
 
+    tmp_path = env["tmp"]
     rel = make_release(tmp_path / "dist", TAGGED)
     src = rel / "indium-1.0.0-x86_64.img"
     release = ec2_ami.verify_release(rel, roots=[], work=tmp_path / "w")
@@ -216,8 +226,7 @@ def test_the_ami_disk_is_the_release_disk_with_the_ec2_command_line(tmp_path):
     assert sha256(src) == release.image_sha256, "the source disk itself is untouched"
 
 
-@pytest.mark.integration
-def test_a_release_that_does_not_match_its_sums_is_refused_before_any_upload(env):
+def a_release_that_does_not_match_its_sums_is_refused_before_any_upload(env):
     """A changed disk, a changed .zst of a published dir, a changed manifest,
     a disk SHA256SUMS does not list, and a VERSION that is not the
     manifest's: each refused, naming the file, before anything is uploaded."""
@@ -261,8 +270,7 @@ def test_a_release_that_does_not_match_its_sums_is_refused_before_any_upload(env
     assert_rows(check, [(n, (n, t, pub)) for n, (t, pub) in cases.items()])
 
 
-@pytest.mark.integration
-def test_the_signature_is_checked_when_the_release_has_one(env):
+def the_signature_is_checked_when_the_release_has_one(env):
     """SHA256SUMS.sig is added after the AMI (RELEASE.md step 5), so a dir
     without one is registered, saying so. With one, the chain must check out
     against --root and sign exactly this SHA256SUMS; the insecure
@@ -296,8 +304,7 @@ def test_the_signature_is_checked_when_the_release_has_one(env):
     ])
 
 
-@pytest.mark.integration
-def test_register_guards(env):
+def register_guards(env):
     """The wrong account, an AMI of that name already there, and a failed
     snapshot or register-image: each stops with nothing left behind; a
     snapshot already made is deleted."""
@@ -315,6 +322,18 @@ def test_register_guards(env):
                     "ami-00000000000000001", False)),
         ("snapshot", ("snapshot", {"DRY_AMI_FAIL": "snapshot"}, 1, "snapshot", True)),
         ("register", ("register", {"DRY_AMI_FAIL": "register"}, 1, "register-image", True)),
+    ])
+
+
+@pytest.mark.integration
+def test_register(tmp_path):
+    each_in_its_own_env(tmp_path, [
+        register_pins_the_register_image_call,
+        register_takes_a_published_dir_and_a_dev_version,
+        the_ami_disk_is_the_release_disk_with_the_ec2_command_line,
+        a_release_that_does_not_match_its_sums_is_refused_before_any_upload,
+        the_signature_is_checked_when_the_release_has_one,
+        register_guards,
     ])
 
 
@@ -371,8 +390,7 @@ def steps(out: str) -> list[str]:
     return re.findall(r"^==> ([\w-]+)", out, re.M)
 
 
-@pytest.mark.integration
-def test_run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
+def run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
     """--ami boots an existing AMI: no build, no snapshot, a throwaway key
     pair and an SSH rule for this host alone; it waits for the shell, then
     `ssh indium@<ip> uname -a` must name the AMI's version. Success or
@@ -411,8 +429,7 @@ def test_run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
     assert "# ssh: Harland" in log and "# result: answered ssh" in log
 
 
-@pytest.mark.integration
-def test_run_sh_ami_argument_errors(env):
+def run_sh_ami_argument_errors(env):
     def check(args):
         p = run_sh(env, *args)
         assert p.returncode == 2, p.stdout + p.stderr
@@ -420,6 +437,14 @@ def test_run_sh_ami_argument_errors(env):
 
     assert_rows(check, [(" ".join(a), (a,)) for a in (
         ["--ami"], ["--ami", "ami-xyz"], ["--ami", "snap-0123456789abcdef0"])])
+
+
+@pytest.mark.integration
+def test_run_sh_ami(tmp_path):
+    each_in_its_own_env(tmp_path, [
+        run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami,
+        run_sh_ami_argument_errors,
+    ])
 
 
 def test_boot_run_terraform_keeps_an_existing_ami_out_of_its_state():

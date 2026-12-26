@@ -67,16 +67,16 @@ class Run:
         self.timeout = timeout
         self.state = state
 
-    def expect(self, marker: bytes, what: str) -> bytes:
+    def expect(self, marker: bytes | re.Pattern[bytes], what: str) -> bytes:
         out = self.con.expect(marker, self.timeout)
         if out is None:
-            raise Failure(f"{what}: {marker.decode()!r} never reached the serial console")
+            raise Failure(f"{what}: {ss.marker_name(marker)} never reached the serial console")
         return out
 
     def prints(self, command: str, want: list[str]) -> None:
         self.con.type_line(command)
         out = self.expect(ss.PROMPT, f"after `{command}`")
-        got = [ss.ANSI.sub("", line) for line in ss._lines(out[: -len(ss.PROMPT)]) if line]
+        got = [ss.ANSI.sub("", line) for line in ss._lines(ss.before_prompt(out)) if line]
         if got != want:
             raise Failure(f"`{command}` printed {got!r}, not {want!r}")
         print(f"PASS: `{command}` prints {want!r}")
