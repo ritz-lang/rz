@@ -1,13 +1,13 @@
 # The serve loop of each host shape, driven through pipes as a supervisor
 # drives a preview's standard input and output.
-import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fd { Fd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { discard_file, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
 
 import imaging.image { Image }
 import iris.core.canvas { CanvasPixels }
@@ -25,6 +25,9 @@ import test.support.counter { Counter, Tap, counter_session }
 import test.support.requests { click_step }
 
 const SIDE: f32 = 16.0
+
+# rw-------: a scratch file only this test reads.
+const OWNER_RW: i32 = 0x180
 
 pub enum Msg
     Pressed
@@ -94,31 +97,47 @@ fn face() -> AngeloFace
 fn view() -> View
     View { size: Some(ViewSize { width: 120, height: 80 }), scale: 1 }
 
-# Two pipes holding `requests`, written and closed, and waiting for answers.
+# The loop's two ends as files under $TMPDIR, not pipes: a frame's answer
+# is more than a pipe holds on Harland, and nothing reads it until the loop
+# has ended.
 struct Wire
-    requests: Pipe
-    answers: Pipe
+    requests: Fd
+    answers: Fd
+    requests_path: String
+    answers_path: String
+
+impl Drop for Wire
+    fn drop(self: @&Wire)
+        self.requests.close_quiet()
+        self.answers.close_quiet()
+        discard_file(self.requests_path.as_view())
+        discard_file(self.answers_path.as_view())
+
+# A file holding `requests`, a line each, open for reading.
+[[test_helper]]
+fn requests_file(path: StrView, requests: [StrView]) -> Fd
+    var text: String = string_new()
+    for line in requests
+        format_into(@&text, "{line}\n")
+    assert write_file(path, text.as_view()).is_ok(), "the requests are written"
+    match fd_open(path, O_RDONLY, 0)
+        Ok(fd) => fd
+        Err(_) => unreachable("the file just written opens")
 
 [[test_helper]]
 fn wire(requests: [StrView]) -> Wire
-    var w: Wire = match pipe()
-        Ok(r) =>
-            match pipe()
-                Ok(a) => Wire { requests: r, answers: a }
-                Err(_) => unreachable("a pipe")
-        Err(_) => unreachable("a pipe")
-    for line in requests
-        let _line: Result<(), Errno> = w.requests.write.write_str(line)
-        let _nl: Result<(), Errno> = w.requests.write.write_str("\n")
-    let _closed: Result<(), Errno> = w.requests.write.close()
-    w
+    let requests_path: String = sandbox_path("iris-serve-requests", ".jsonl")
+    let answers_path: String = sandbox_path("iris-serve-answers", ".jsonl")
+    let input: Fd = requests_file(requests_path.as_view(), requests)
+    let output: Fd = match fd_open(answers_path.as_view(), O_WRONLY + O_CREAT + O_TRUNC, OWNER_RW)
+        Ok(fd) => fd
+        Err(_) => unreachable("a file under $TMPDIR opens")
+    Wire { requests: input, answers: output, requests_path: requests_path, answers_path: answers_path }
 
-# Everything the loop answered, once it has closed its end.
+# Everything the loop answered, once it has ended.
 fn answered(w: @&Wire) -> String
-    let _closed: Result<(), Errno> = w.answers.write.close()
-    var out: String = string_new()
-    let _read: Result<i64, Errno> = w.answers.read.read_to_end(@&out)
-    out
+    w.answers.close_quiet()
+    read_file(w.answers_path.as_view()).unwrap_or(string_new())
 
 [[test]]
 fn test_serve_answers_a_line_for_each_request_until_they_end() -> i32
@@ -126,7 +145,7 @@ fn test_serve_answers_a_line_for_each_request_until_they_end() -> i32
     let add: String = click_step("button", "Add", 0, 4, 4)
     let requests: [StrView] = [add.as_view(), "{\"do\": \"tree\"}"]
     var w: Wire = wire(requests)
-    assert session.serve(view(), @w.requests.read, @w.answers.write).is_ok(), "the requests ended"
+    assert session.serve(view(), @w.requests, @w.answers).is_ok(), "the requests ended"
     let out: String = answered(@&w)
     assert out.as_view().starts_with("{\"ok\": true, \"step\": {\"do\": \"click\""), "the click"
     assert out.as_view().contains("\n{\"ok\": true, \"tree\": "), "then the tree, a line each"
@@ -140,7 +159,7 @@ fn test_serve_pictures_draws_an_app_that_owns_its_pictures() -> i32
     let press: String = click_step("button", "Press", 0, 2, 2)
     let requests: [StrView] = [press.as_view(), "{\"do\": \"frame\"}"]
     var w: Wire = wire(requests)
-    assert serve_pictures(@&session, view(), @w.requests.read, @w.answers.write).is_ok(), "ended"
+    assert serve_pictures(@&session, view(), @w.requests, @w.answers).is_ok(), "ended"
     let out: String = answered(@&w)
     assert out.as_view().contains("\n{\"ok\": true, \"width\": 120, \"height\": 80"), "a frame"
     assert session.host().app().pressed == 1, "the press reached the app"
@@ -152,7 +171,7 @@ fn test_serve_canvases_lends_the_app_its_canvas_before_a_frame() -> i32
     let press: String = click_step("button", "Press", 0, 2, 2)
     let requests: [StrView] = [press.as_view(), "{\"do\": \"frame\"}"]
     var w: Wire = wire(requests)
-    assert serve_canvases(@&session, view(), @w.requests.read, @w.answers.write).is_ok(), "ended"
+    assert serve_canvases(@&session, view(), @w.requests, @w.answers).is_ok(), "ended"
     let out: String = answered(@&w)
     assert out.as_view().contains("\n{\"ok\": true, \"width\": 120"), "a frame"
     assert session.host().app().painted > 0, "the canvas was painted"
