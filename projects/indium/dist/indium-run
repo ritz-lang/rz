@@ -1,0 +1,329 @@
+#!/bin/sh
+# indium-run: boot an Indium release disk under QEMU, with a data disk that
+# keeps /home and /var from one run, and one release, to the next.
+#
+# Ships beside the release disk (docs/INSTALL.md, in the release). POSIX sh;
+# needs no checkout of the repository.
+#
+# The machine is projects/indium/Makefile's (`make print-release-qemu`):
+# tools/test_indium_run.py in projects/ritz pins every word of the two
+# against each other, so change them together.
+
+set -eu
+
+PROG=indium-run
+
+# The TCG CPU: the Makefile's QEMU_TCG_CPU, harland's SVM CPU plus what the
+# image's programs use (BMI1, RDRAND, AES-NI, PCLMULQDQ, x2APIC).
+TCG_CPU="qemu64,+svm,+npt,+cx16,+lahf-lm,+popcnt,+pni,+ssse3,+sse4.1,+sse4.2,+bmi1,+rdrand,+aes,+pclmulqdq,+x2apic"
+# Where distributions put OVMF's code, the Makefile's three first.
+OVMF_PATHS="/usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2-ovmf/x64/OVMF_CODE.fd /usr/share/qemu/ovmf-x86_64-code.bin"
+# The release disk's EFI System Partition starts at LBA 2048 (harland
+# inventory/esp_image.py PART_START).
+ESP_OFFSET=1048576
+# The boot lines: the release's own, and the serial console's. A serial
+# boot has no screen for the unlock prompt, so its data disk is not
+# encrypted: without `first-boot` the kernel formats a blank disk as a plain
+# pool, and `setup=account` has setup make the first account on it.
+SERIAL_LINE="-- mode=login sshd=on setup=account"
+
+DEFAULT_MEM=4G
+DEFAULT_CPUS=4
+DEFAULT_DATA_SIZE=16G
+DEFAULT_SSH_PORT=2222
+
+usage() {
+    cat <<EOF
+usage: $PROG [OPTION]... [IMAGE]
+
+Boot an Indium release disk under QEMU.
+
+  IMAGE             indium-<version>-x86_64.img, or its .img.zst (unpacked
+                    once, beside it); default: the newest beside $PROG, else
+                    in the current directory
+  --data PATH       the data disk, which keeps /home and /var (default:
+                    \$XDG_DATA_HOME/indium/data.qcow2); made on the first run
+  --data-size SIZE  the size a new data disk is made at (default $DEFAULT_DATA_SIZE; it
+                    takes only what the guest writes)
+  --mem SIZE        guest memory (default $DEFAULT_MEM)
+  --cpus N          guest CPUs (default $DEFAULT_CPUS)
+  --serial          no window: the console's login on this terminal (Ctrl-A x
+                    quits); the data disk is not encrypted
+  --ssh-port PORT   start sshd and forward 127.0.0.1:PORT to it (default
+                    with --serial: $DEFAULT_SSH_PORT; without, no ssh)
+  --answers FILE    first-boot answers (docs/INSTALL.md), read by the
+                    loader and wiped from its copy of the disk
+  --ovmf FILE       OVMF firmware (default: the usual distribution paths)
+  --reset           delete the data disk first: this boot is a first boot
+  --dry-run         print the QEMU command, a word a line, and exit; makes,
+                    unpacks and deletes nothing
+  -h, --help        this text
+
+Environment: ACCEL=kvm|tcg picks the accelerator; AUDIO=<driver>|none the
+sound output (default: pipewire, pa or alsa, whichever the host serves).
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+say() { echo "$PROG: $*" >&2; }
+need_value() { [ $# -ge 2 ] || die "$1 needs a value (--help)"; }
+
+image="" data="" data_size=$DEFAULT_DATA_SIZE mem=$DEFAULT_MEM cpus=$DEFAULT_CPUS
+serial=0 ssh_port="" answers="" ovmf="" reset=0 dry_run=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --data) need_value "$@"; data=$2; shift 2 ;;
+        --data-size) need_value "$@"; data_size=$2; shift 2 ;;
+        --mem) need_value "$@"; mem=$2; shift 2 ;;
+        --cpus) need_value "$@"; cpus=$2; shift 2 ;;
+        --serial) serial=1; shift ;;
+        --ssh-port) need_value "$@"; ssh_port=$2; shift 2 ;;
+        --answers) need_value "$@"; answers=$2; shift 2 ;;
+        --ovmf) need_value "$@"; ovmf=$2; shift 2 ;;
+        --reset) reset=1; shift ;;
+        --dry-run) dry_run=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option $1 (--help)" ;;
+        *) [ -z "$image" ] || die "one image only: $image and $1"; image=$1; shift ;;
+    esac
+done
+if [ $# -gt 0 ]; then
+    [ -z "$image" ] && [ $# -eq 1 ] || die "one image only (--help)"
+    image=$1
+fi
+
+case $cpus in ''|*[!0-9]*) die "--cpus takes a number, not '$cpus'" ;; esac
+case $mem in ''|*[!0-9KMGkmg]*) die "--mem takes a size like 4G, not '$mem'" ;; esac
+if [ "$serial" = 1 ] && [ -z "$ssh_port" ]; then
+    ssh_port=$DEFAULT_SSH_PORT
+fi
+if [ -n "$ssh_port" ]; then
+    case $ssh_port in ''|*[!0-9]*) die "--ssh-port takes a port number, not '$ssh_port'" ;; esac
+    [ "$ssh_port" -ge 1 ] && [ "$ssh_port" -le 65535 ] || die "--ssh-port $ssh_port is not a port"
+fi
+if [ -n "$answers" ]; then
+    [ -f "$answers" ] || die "no answer file: $answers"
+fi
+
+# A word QEMU splits on commas keeps a comma in a path by doubling it.
+qemu_path() { printf '%s' "$1" | sed 's/,/,,/g'; }
+
+# --- the release disk -----------------------------------------------------
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+newest_image() {
+    best=""
+    for dir in "$script_dir" "$PWD"; do
+        for f in "$dir"/indium-*-x86_64.img "$dir"/indium-*-x86_64.img.zst; do
+            [ -f "$f" ] || continue
+            if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best=$f; fi
+        done
+        [ -z "$best" ] || break
+    done
+    printf '%s' "$best"
+}
+if [ -z "$image" ]; then
+    image=$(newest_image)
+    [ -n "$image" ] || die "no indium-<version>-x86_64.img(.zst) beside $PROG or here: name the image"
+fi
+[ -f "$image" ] || die "no such image: $image"
+
+cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/indium
+case $image in
+    *.img.zst)
+        packed=$image
+        image=${packed%.zst}
+        if ! [ -w "$(dirname "$packed")" ]; then
+            image=$cache_dir/$(basename "$image")
+        fi
+        if [ -f "$image" ] && ! [ "$packed" -nt "$image" ]; then
+            :
+        elif [ "$dry_run" = 1 ]; then
+            say "would unpack $packed to $image"
+        else
+            command -v zstd >/dev/null || die "zstd not found: install zstd, or unpack $packed yourself"
+            mkdir -p "$(dirname "$image")"
+            say "unpacking $packed to $image (once)"
+            zstd -q -d -f -o "$image.part" "$packed" || { rm -f "$image.part"; die "could not unpack $packed"; }
+            mv -f "$image.part" "$image"
+        fi
+        ;;
+esac
+
+# --- the tools --------------------------------------------------------------
+
+QEMU_BIN=qemu-system-x86_64
+command -v "$QEMU_BIN" >/dev/null || die "$QEMU_BIN not found: install QEMU (Debian, Ubuntu: qemu-system-x86; Fedora: qemu-system-x86-core; Arch: qemu-full)"
+if [ -n "$ovmf" ]; then
+    [ -f "$ovmf" ] || die "no OVMF firmware at $ovmf"
+else
+    for p in $OVMF_PATHS; do
+        if [ -f "$p" ]; then ovmf=$p; break; fi
+    done
+    [ -n "$ovmf" ] || die "OVMF firmware not found: install it (Debian, Ubuntu: ovmf; Fedora: edk2-ovmf; Arch: edk2-ovmf), or name it with --ovmf"
+fi
+
+# KVM where QEMU really starts under it, else TCG. An openable /dev/kvm is
+# not proof: WSL2 can show the node with no module behind it, so QEMU itself
+# is asked (harland tools/accel.sh).
+kvm_works() {
+    [ -e /dev/kvm ] || { kvm_why="/dev/kvm is absent"; return 1; }
+    ( exec 3<>/dev/kvm ) 2>/dev/null || { kvm_why="/dev/kvm can't be opened read-write (are you in the kvm group?)"; return 1; }
+    if command -v timeout >/dev/null; then
+        probe=timeout\ 60
+    else
+        probe=""
+    fi
+    # shellcheck disable=SC2086 # $probe is the optional `timeout 60`
+    if printf 'quit\n' | $probe "$QEMU_BIN" -accel kvm -machine none -display none -nodefaults \
+            -monitor stdio >/dev/null 2>&1; then
+        return 0
+    fi
+    kvm_why="QEMU's KVM accelerator failed to start"
+    return 1
+}
+case ${ACCEL:-} in
+    kvm|tcg) accel=$ACCEL ;;
+    "") if kvm_works; then accel=kvm; else accel=tcg; fi ;;
+    *) die "ACCEL=$ACCEL: use ACCEL=kvm or ACCEL=tcg" ;;
+esac
+if [ "$accel" = tcg ]; then
+    say "warning: no KVM (${kvm_why:-ACCEL=tcg}): running under TCG, which is many times slower"
+fi
+
+# The sound output: tools/qemu_audio.sh's choice. A driver QEMU lists is not
+# enough, since QEMU refuses to start when its server is not running.
+pick_audio() {
+    if [ -n "${AUDIO:-}" ]; then
+        printf '%s' "$AUDIO"
+        return
+    fi
+    drivers=$("$QEMU_BIN" -audiodev help 2>/dev/null || true)
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    pw_socket=${PIPEWIRE_RUNTIME_DIR:-$runtime}/${PIPEWIRE_REMOTE:-pipewire-0}
+    has() { printf '%s\n' "$drivers" | grep -qx "$1"; }
+    if has pipewire && [ -S "$pw_socket" ]; then
+        printf pipewire
+    elif has pa && { [ -n "${PULSE_SERVER:-}" ] || [ -S "$runtime/pulse/native" ]; }; then
+        printf pa
+    elif has alsa && ls /dev/snd/pcmC*p >/dev/null 2>&1; then
+        printf alsa
+    else
+        printf none
+    fi
+}
+audio=$(pick_audio)
+
+# --- the data disk -----------------------------------------------------------
+
+[ -n "$data" ] || data=${XDG_DATA_HOME:-$HOME/.local/share}/indium/data.qcow2
+boot_copy=$data.boot.img
+if [ "$reset" = 1 ]; then
+    if [ "$dry_run" = 1 ]; then
+        say "would delete $data"
+    elif [ -e "$data" ]; then
+        say "deleting $data: the next boot is a first boot"
+        rm -f "$data" "$boot_copy"
+    fi
+fi
+if ! [ -e "$data" ] || [ "$reset" = 1 ]; then
+    if [ "$dry_run" = 1 ]; then
+        say "would make the data disk $data ($data_size)"
+    else
+        command -v qemu-img >/dev/null || die "qemu-img not found: install QEMU's tools (Debian, Ubuntu: qemu-utils)"
+        mkdir -p "$(dirname "$data")"
+        qemu-img create -q -f qcow2 "$data" "$data_size" || die "could not make the data disk $data"
+        say "made the data disk $data ($data_size): this boot is a first boot"
+    fi
+fi
+
+# --- the boot line, and the disk that carries it ------------------------------
+
+# The release disk boots as shipped, read-only: QEMU keeps its writes in a
+# snapshot it drops. A boot that changes the boot volume (the serial line,
+# sshd, an answer file) boots a copy of it instead, beside the data disk,
+# deleted when QEMU exits; the loader wipes the answer file from the copy
+# as it reads it.
+line=""
+if [ "$serial" = 1 ]; then
+    line=$SERIAL_LINE
+elif [ -n "$ssh_port" ]; then
+    line="+ sshd=on"
+fi
+boot_disk=$image
+boot_mode=",snapshot=on"
+if [ -n "$line" ] || [ -n "$answers" ]; then
+    boot_disk=$boot_copy
+    boot_mode=""
+fi
+
+cleanup() { rm -f "$boot_copy"; }
+if [ "$boot_disk" = "$boot_copy" ] && [ "$dry_run" = 0 ]; then
+    command -v mcopy >/dev/null || die "mtools not found: --serial, --ssh-port and --answers write the boot volume with it (Debian, Ubuntu, Fedora, Arch: mtools)"
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+    old_umask=$(umask)
+    umask 077
+    cp "$image" "$boot_copy" || die "could not copy $image to $boot_copy"
+    umask "$old_umask"
+    export MTOOLS_SKIP_CHECK=1
+    esp="$boot_copy@@$ESP_OFFSET"
+    if [ -n "$line" ]; then
+        if [ "$line" != "${line#+ }" ]; then
+            shipped=$(mtype -i "$esp" ::harland/cmdline) || die "$image has no harland/cmdline"
+            line="$shipped ${line#+ }"
+        fi
+        printf '%s\n' "$line" | mcopy -o -i "$esp" - ::harland/cmdline \
+            || die "could not write the boot line to $boot_copy"
+    fi
+    if [ -n "$answers" ]; then
+        mcopy -o -i "$esp" "$answers" ::harland/setup || die "could not put $answers on $boot_copy"
+    fi
+fi
+if [ -n "$line" ]; then
+    case $line in "+ "*) say "boot line: the release's, with ${line#+ }" ;; *) say "boot line: $line" ;; esac
+fi
+
+# --- the machine ---------------------------------------------------------------
+
+if [ "$accel" = kvm ]; then
+    cpu=host
+else
+    cpu=$TCG_CPU
+fi
+netdev=user,id=net0
+if [ -n "$ssh_port" ]; then
+    netdev=$netdev,hostfwd=tcp:127.0.0.1:$ssh_port-:22
+fi
+set -- "$QEMU_BIN" -audio none -accel "$accel" -cpu "$cpu" -smp "$cpus" -m "$mem" \
+    -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on \
+    -drive "if=pflash,format=raw,readonly=on,file=$(qemu_path "$ovmf")" \
+    -drive "file=$(qemu_path "$boot_disk"),format=raw,if=none,id=boot$boot_mode" \
+    -device virtio-blk-pci,drive=boot,bootindex=1 \
+    -drive "file=$(qemu_path "$data"),format=qcow2,if=none,id=storage" \
+    -device virtio-blk-pci,drive=storage \
+    -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
+    -netdev "$netdev" \
+    -device ich9-intel-hda,id=hda -device hda-output,audiodev=snd0,bus=hda.0,use-timer=off \
+    -audiodev "$audio,id=snd0"
+if [ "$serial" = 1 ]; then
+    set -- "$@" -display none \
+        -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readline -serial none \
+        -device isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600
+else
+    set -- "$@" -vga none -device virtio-gpu-pci,edid=on,xres=1600,yres=900,hostmem=256M \
+        -device virtio-keyboard-pci,romfile= -device virtio-tablet-pci -serial none
+fi
+
+if [ "$dry_run" = 1 ]; then
+    for word in "$@"; do printf '%s\n' "$word"; done
+    exit 0
+fi
+if [ -n "$ssh_port" ]; then
+    say "ssh: ssh -p $ssh_port <user>@127.0.0.1, once the guest is up"
+fi
+if [ "$serial" = 1 ]; then
+    say "the serial console follows; Ctrl-A x quits QEMU"
+fi
+"$@"

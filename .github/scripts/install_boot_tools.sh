@@ -15,6 +15,9 @@
 #   dnsmasq-base        dnsmasq, the home router's DHCP in the bridged
 #                       desktop boot (indium/tools/test_desktop_bridge_boot.sh);
 #                       -base installs no service
+#   mtools, zstd        mcopy, and zstd: indium/dist/indium-run unpacks a
+#                       release disk and writes its boot volume in the
+#                       install boot (indium/tools/test_indium_run_boot.sh)
 #
 # --no-install-recommends: Recommends pulled 86 packages /
 # 46.6 MB onto the ubuntu-26.04 runner (gstreamer, pipewire, sdl2, spice,
@@ -41,7 +44,7 @@
 # paths for the self-tests only.
 set -uo pipefail
 
-PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin qemu-system-modules-opengl dbus-daemon libglib2.0-bin dnsmasq-base)
+PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin qemu-system-modules-opengl dbus-daemon libglib2.0-bin dnsmasq-base mtools zstd)
 attempts=${BOOT_TOOLS_INSTALL_ATTEMPTS:-3}
 backoff=${BOOT_TOOLS_INSTALL_BACKOFF:-10}
 fetch_timeout=${BOOT_TOOLS_FETCH_TIMEOUT:-150}
@@ -50,11 +53,13 @@ cache=${cache/#\~/$HOME} # main.yml's env: value is the cache step's ~/ path, un
 grub_dir=${BOOT_TOOLS_GRUB_DIR:-/usr/lib/grub/x86_64-efi}
 ovmf_dir=${BOOT_TOOLS_OVMF_DIR:-/usr/share/OVMF}
 
-# Exactly the setup checks test_tier1_boot.sh makes.
+# The setup checks test_tier1_boot.sh makes, and the install boot's tools.
 have_tools() {
     command -v qemu-system-x86_64 >/dev/null &&
         command -v qemu-img >/dev/null &&
         command -v grub-mkstandalone >/dev/null &&
+        command -v mcopy >/dev/null &&
+        command -v zstd >/dev/null &&
         [ -d "$grub_dir" ] &&
         ls "$ovmf_dir"/OVMF_CODE*.fd >/dev/null 2>&1
 }

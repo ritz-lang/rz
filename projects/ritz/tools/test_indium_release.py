@@ -88,13 +88,16 @@ def _inputs(tmp: Path, root: Path, extra: dict[str, bytes] | None = None) -> ib.
     (stand / "kernel.elf").write_bytes(b"\x7fELF" + b"k" * 70000)
     (stand / "ritz1").write_bytes(b"\x7fELF ritz1")
     (stand / "plan.json").write_text(json.dumps({"packages": [], "units": [], "skipped": []}))
+    (stand / "indium-run").write_text("#!/bin/sh\necho launcher\n")
+    (stand / "INSTALL.md").write_text("# Installing Indium\n")
     entries = {"./bin/init": b"init", "./etc/os-release": iv.os_release(v).encode(),
                "./src/rz/README": b"src", "./lib/ritz_start.o": b"o"}
     entries.update(extra or {})
     _tar(stand / "initramfs.tar", entries)
     return ib.ReleaseInputs(stand / "BOOTX64.EFI", stand / "kernel.elf",
                             stand / "initramfs.tar", CMDLINE, stand / "plan.json",
-                            "ritz1", stand / "ritz1", "abc123", stand / "no-seeds")
+                            "ritz1", stand / "ritz1", "abc123", stand / "no-seeds",
+                            stand / "indium-run", stand / "INSTALL.md")
 
 
 DEV = {ib.RELEASE_DEV_ENV: "1"}
@@ -148,6 +151,10 @@ def test_release_dev_pack_twice_gives_the_same_sha256sums(repo, tmp_path):
     sums = dict(reversed(line.split("  ")) for line in (a / "SHA256SUMS").read_text().splitlines())
     assert list(sums) == list(ib.release_artifacts(version)[:-1])
     assert all(sums[n] == ib.sha256_file(a / n) for n in sums)
+    # The launcher and its instructions ship as they are, and the launcher runs.
+    for name, src in (("indium-run", inputs.launcher), ("INSTALL.md", inputs.install)):
+        assert (a / name).read_bytes() == src.read_bytes(), name
+    assert os.access(a / "indium-run", os.X_OK)
 
 
 @pytest.mark.integration
@@ -232,7 +239,7 @@ def test_release_manifest_schema(repo, tmp_path):
     assert m["compiler"] == {"name": "ritz1", "sha256": ib.sha256_file(inputs.compiler_bin)}
     assert (m["toolchain_key"], m["ritz1_release"]) == ("abc123", "ritz1-v1")
     assert m["cmdline"] == CMDLINE
-    assert [f["name"] for f in m["files"]] == list(ib.release_artifacts("1.0.0")[:5])
+    assert [f["name"] for f in m["files"]] == list(ib.release_artifacts("1.0.0")[:-2])
     for f in m["files"]:
         assert set(f) == {"name", "sha256", "size"}
         assert (f["sha256"], f["size"]) == (ib.sha256_file(out / f["name"]),
@@ -285,6 +292,7 @@ def test_release_make_wiring():
     assert release.index("$(RELEASE) check") < release.index("$(MAKE)")
     assert "COMPILER=ritz1" in release and "STEVEN_PACK_ACCOUNT=0" in release
     assert "$(RELEASE) pack" in release and "--cmdline '$(CMDLINE_release)'" in release
+    assert "--launcher dist/indium-run --install docs/INSTALL.md" in release
     assert "CMDLINE_release ?= quiet first-boot -- mode=prism-v2" in text
     pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
     assert "$(DEVBOX_INITRAMFS)" in pack and "--test-dir" not in pack

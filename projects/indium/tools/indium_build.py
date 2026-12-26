@@ -80,11 +80,11 @@ package that fails stops no other; the last line names every one that did.
                   print the release version
   indium_build.py release pack --dist DIR --efi F --kernel F --initramfs F
                   --cmdline TEXT --plan F --compiler NAME --compiler-bin F
-                  --toolchain-key KEY [--seeds F]
+                  --toolchain-key KEY --launcher F --install F [--seeds F]
                   check again, then write DIR/indium-<ver>/ (see
                   release_artifacts): the boot disk holding exactly the
-                  four boot files, its zstd, the loose files, manifest.json
-                  and SHA256SUMS. Refuses an initramfs with a /test entry,
+                  four boot files, its zstd, the loose files, the QEMU
+                  launcher and its INSTALL.md, manifest.json and SHA256SUMS. Refuses an initramfs with a /test entry,
                   and one whose /etc/os-release names another version
 
 Environment: COMPILER, the compiler for packages without an applied pin
@@ -682,11 +682,16 @@ class ReleaseError(Exception):
     """The tree, or what was built from it, is not a release."""
 
 
+# The QEMU launcher and its instructions, shipped beside the disk.
+LAUNCHER = "indium-run"
+INSTALL_DOC = "INSTALL.md"
+
+
 def release_artifacts(version: str) -> tuple[str, ...]:
     """Every file in dist/indium-<version>/, in SHA256SUMS order."""
     img = f"indium-{version}-{ARCH}.img"
     return (img, f"{img}.zst", "BOOTX64.EFI", "kernel.elf", "initramfs.tar",
-            "manifest.json", "SHA256SUMS")
+            LAUNCHER, INSTALL_DOC, "manifest.json", "SHA256SUMS")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -959,6 +964,8 @@ class ReleaseInputs:
     compiler_bin: Path
     toolchain_key: str
     seeds: Path
+    launcher: Path
+    install: Path
 
 
 def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Path:
@@ -979,8 +986,10 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
     try:
         layers = initramfs_layers(inputs.initramfs, v)
         for src, name in ((inputs.efi, "BOOTX64.EFI"), (inputs.kernel, "kernel.elf"),
-                          (inputs.initramfs, "initramfs.tar")):
+                          (inputs.initramfs, "initramfs.tar"), (inputs.launcher, LAUNCHER),
+                          (inputs.install, INSTALL_DOC)):
             shutil.copyfile(src, work / name)
+        (work / LAUNCHER).chmod(0o755)
         mkec2disk.build_release(work / img_name, work / "BOOTX64.EFI", work / "kernel.elf",
                                 work / "initramfs.tar", inputs.cmdline, v.version)
         compress(work / img_name, work / zst_name)
@@ -1015,7 +1024,8 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
 
 def _release_args(args: list[str]) -> dict[str, str] | None:
     want = {"--dist", "--efi", "--kernel", "--initramfs", "--cmdline", "--plan",
-            "--compiler", "--compiler-bin", "--toolchain-key", "--seeds"}
+            "--compiler", "--compiler-bin", "--toolchain-key", "--seeds", "--launcher",
+            "--install"}
     got: dict[str, str] = {}
     it = iter(args)
     for a in it:
@@ -1036,7 +1046,8 @@ def cmd_release(root: Path, args: list[str]) -> int:
             return usage()
         got = _release_args(args[1:])
         required = {"--dist", "--efi", "--kernel", "--initramfs", "--cmdline", "--plan",
-                    "--compiler", "--compiler-bin", "--toolchain-key"}
+                    "--compiler", "--compiler-bin", "--toolchain-key", "--launcher",
+                    "--install"}
         if got is None or not required <= got.keys():
             return usage()
         seeds = got.get("--seeds", str(root / "projects" / "ritz" / "release" / "seeds"))
@@ -1044,7 +1055,7 @@ def cmd_release(root: Path, args: list[str]) -> int:
                                Path(got["--initramfs"]), got["--cmdline"],
                                Path(got["--plan"]), got["--compiler"],
                                Path(got["--compiler-bin"]), got["--toolchain-key"],
-                               Path(seeds))
+                               Path(seeds), Path(got["--launcher"]), Path(got["--install"]))
         out = pack_release(root, Path(got["--dist"]), inputs, env)
     except (ReleaseError, OSError, subprocess.CalledProcessError, tarfile.TarError) as e:
         print(f"FAIL: release: {e}", file=sys.stderr)

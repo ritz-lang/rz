@@ -1194,6 +1194,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_setup_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_indium_run_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/rperf/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_resolvd_boot.sh",
@@ -3841,6 +3843,7 @@ BOOT_STAGE_BOOTS = [
     'Boot indium on an encrypted volume (right and wrong passphrase, plain disk)',
     'Boot harland off a root pool, and race spawns on it',
     'Boot indium for the first time and set it up (answer file, a person, EC2)',
+    'Boot Indium through indium-run (answer file, reboot, a second run)',
     'Boot indium and run /bin/rperf from rzsh against the host',
     'Boot harland and resolve through resolvd against a hermetic DNS fixture',
     'Boot harland and resolve one name under two resolver profiles',
