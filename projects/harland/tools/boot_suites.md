@@ -82,6 +82,7 @@ In the gate:
 | `test_dig_boot.sh`, `test_grab_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`, `test_dns_acceptance_boot.sh`, `rperf/tools/test_indium_boot.sh`, `tempest/tools/test_indium_boot.sh`, `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against a host network fixture of their own |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`, `test_selfbuild_boot.sh` | the compiler's image, with the sources on it |
+| `test_rz_test_boot.sh --set` | the dev box with the monorepo on its storage disk, a fresh copy for each package's `rz test` |
 
 In no gate, run by hand:
 
@@ -92,7 +93,7 @@ In no gate, run by hand:
 | `test_laptop_boot.sh`, `test_laptop_prism_boot.sh`, `test_release_boot.sh` | the disk image a user boots |
 | `test_dataset_boot.sh` | six boots of one root pool, updated, rolled back and fallen back from |
 | `test_intent_log_boot.sh`, `test_pool_scale_boot.sh`, `test_oom_build_boot.sh` | hard kills, a disk or a memory size of their own |
-| `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh`, `test_rz_test_boot.sh` | the test is `/bin/init` |
+| `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh` | the test is `/bin/init` |
 | `test_netd_rehearse_boot.sh` | services of its own |
 | `test_lx_net_boot.sh`, `test_lx_net2g_boot.sh`, `test_lx_oci_boot.sh`, `test_lx_docker_boot.sh`, `test_lx_l9_boot.sh` | lx with a NIC, a registry, or an image the caller names (`lx_posix.py`, `lx_hosted.py`) |
 | `test_deckard_monorepo_boot.sh`, `ssh/tools/test_ssh_boot.sh` | typed at rzsh against a host fixture |
