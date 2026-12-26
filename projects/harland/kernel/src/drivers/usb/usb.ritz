@@ -43,7 +43,7 @@
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span { span_from_ptr }
-import klog { klog, klog_dec, klog_hex, klog_hex_width }
+import klog { klog, klog_line, KlogLine }
 import io { interrupts_enabled, disable_interrupts, enable_interrupts }
 import arch.x86_64.apic { lapic_is_bsp }
 import mm.vmm { phys_to_virt }
@@ -164,29 +164,50 @@ fn free_entry(hc: u8) -> Option<*UsbDevice>
             return Some(d)
     None
 
-fn log_hc_port(hc: u8, port: u8)
-    klog("[usb] hc")
-    klog_dec(hc as i64)
-    klog(" port ")
-    klog_dec(port as i64)
+# A root port's line begun: "[usb] hc1 port 2".
+fn hc_port_line(hc: u8, port: u8) -> KlogLine
+    var line: KlogLine = klog_line()
+    line.text("[usb] hc")
+    line.dec(hc as i64)
+    line.text(" port ")
+    line.dec(port as i64)
+    line
 
-# "[usb] hc1 port 2", or behind hubs the root port then each hub's port
-# ("hc1 port 2.3.1"), as QEMU names a port.
-fn log_port(d: *UsbDevice)
-    log_hc_port(d.hc, d.place.root_port)
-    log_route(d.place)
+# A device's line begun with its port: "[usb] hc1 port 2", or behind hubs
+# the root port then each hub's port ("hc1 port 2.3.1"), as QEMU names a
+# port.
+fn port_line(d: @UsbDevice) -> KlogLine
+    var line: KlogLine = hc_port_line(d.hc, d.place.root_port)
+    add_route(@&line, d.place)
+    line
 
-# Each hub port on the way to the device, after its root port.
-fn log_route(p: SlotPlace)
+# Each hub port on the way to the device, after its root port. A route has
+# at most five tiers, so this adds at most 15 bytes.
+fn add_route(line: @&KlogLine, p: SlotPlace)
     for t in 0..p.depth
-        klog(".")
-        klog_dec(((p.route >> (4 * t as u32)) & 0xF) as i64)
+        line.text(".")
+        line.dec(((p.route >> (4 * t as u32)) & 0xF) as i64)
 
-fn log_slot(d: *UsbDevice)
-    klog("[usb] hc")
-    klog_dec(d.hc as i64)
-    klog(" slot ")
-    klog_dec(d.slot as i64)
+# A device's line begun with its slot: "[usb] hc1 slot 3".
+fn slot_line(d: @UsbDevice) -> KlogLine
+    var line: KlogLine = klog_line()
+    line.text("[usb] hc")
+    line.dec(d.hc as i64)
+    line.text(" slot ")
+    line.dec(d.slot as i64)
+    line
+
+# A device's line: its slot, then `rest`.
+fn log_slot(d: @UsbDevice, rest: StrView)
+    var line: KlogLine = slot_line(d)
+    line.text(rest)
+    klog(line.view())
+
+# A device's line: its port, then `rest`.
+fn log_port(d: @UsbDevice, rest: StrView)
+    var line: KlogLine = port_line(d)
+    line.text(rest)
+    klog(line.view())
 
 fn completion_name(c: Completion) -> StrView
     match c
@@ -218,26 +239,28 @@ fn completion_code(c: Completion) -> Option<u8>
         Success | DataBuffer | Babble | TransactionError | TrbError | Stall | Resource | Bandwidth | NoSlots | SlotNotEnabled | EpNotEnabled | ShortPacket | RingUnderrun | RingOverrun | ParameterError | ContextState | EventRingFull | Stopped | StoppedShort => None
 
 fn fail(d: *UsbDevice, what: StrView)
-    log_port(d)
-    klog(": ")
-    klog(what)
-    klog("; device left unconfigured\n")
+    var line: KlogLine = port_line(d)
+    line.text(": ")
+    line.text(what)
+    line.text("; device left unconfigured\n")
+    klog(line.view())
     d.state = DevState.Failed
     settled(d)
 
 fn fail_code(d: *UsbDevice, what: StrView, c: Completion)
-    log_port(d)
-    klog(": ")
-    klog(what)
-    klog(" failed: ")
-    klog(completion_name(c))
+    var line: KlogLine = port_line(d)
+    line.text(": ")
+    line.text(what)
+    line.text(" failed: ")
+    line.text(completion_name(c))
     match completion_code(c)
         Some(n) =>
-            klog(" (")
-            klog_dec(n as i64)
-            klog(")")
+            line.text(" (")
+            line.dec(n as i64)
+            line.text(")")
         None => pass
-    klog("; device left unconfigured\n")
+    line.text("; device left unconfigured\n")
+    klog(line.view())
     d.state = DevState.Failed
     settled(d)
 
@@ -356,10 +379,11 @@ fn enable_slot(d: *UsbDevice, portsc: u32)
         None =>
             fail(d, "unknown port speed")
             return
-    log_port(d)
-    klog(": enabled, ")
-    klog(speed_name(d.speed))
-    klog(" speed\n")
+    var line: KlogLine = port_line(d)
+    line.text(": enabled, ")
+    line.text(speed_name(d.speed))
+    line.text(" speed\n")
+    klog(line.view())
     command(d, trb_enable_slot(d.slot_type), DevState.EnablingSlot)
 
 # Hub `h`'s port `p.port` has a device, reset and enabled at `p.speed`:
@@ -368,19 +392,21 @@ fn attach_below(h: *UsbDevice, p: HubPort)
     let place: SlotPlace = match h.place.below(p.port, h.slot, h.speed, p.speed)
         Some(x) => x
         None =>
-            log_port(h)
-            klog(": hub port ")
-            klog_dec(p.port as i64)
-            klog(": past the route string's tiers; ignored\n")
+            var line: KlogLine = port_line(h)
+            line.text(": hub port ")
+            line.dec(p.port as i64)
+            line.text(": past the route string's tiers; ignored\n")
+            klog(line.view())
             hub_child_settled(h.hc, h.id, p.port)
             return
     match free_entry(h.hc)
         Some(d) => enumerate_below(h, d, place, p)
         None =>
-            log_port(h)
-            klog(": hub port ")
-            klog_dec(p.port as i64)
-            klog(": no free device entry; ignored\n")
+            var line: KlogLine = port_line(h)
+            line.text(": hub port ")
+            line.dec(p.port as i64)
+            line.text(": no free device entry; ignored\n")
+            klog(line.view())
             hub_child_settled(h.hc, h.id, p.port)
 
 # Entry `d` is the device on hub `h`'s port `p.port`, at `place`.
@@ -391,10 +417,11 @@ fn enumerate_below(h: *UsbDevice, d: *UsbDevice, place: SlotPlace, p: HubPort)
     d.speed = p.speed
     d.slot_type = h.slot_type
     d.slot = 0
-    log_port(d)
-    klog(": connected, ")
-    klog(speed_name(d.speed))
-    klog(" speed\n")
+    var line: KlogLine = port_line(d)
+    line.text(": connected, ")
+    line.text(speed_name(d.speed))
+    line.text(" speed\n")
+    klog(line.view())
     command(d, trb_enable_slot(d.slot_type), DevState.EnablingSlot)
 
 # Hub `h`'s port `port` lost its device.
@@ -410,10 +437,11 @@ fn port_changed(hc: u8, port: u8)
     if port == 0 or port > xhci_max_ports(hc)
         return
     if port > PORTS_MAX
-        log_hc_port(hc, port)
-        klog(": past the ")
-        klog_dec(PORTS_MAX as i64)
-        klog(" ports this driver tracks; ignored\n")
+        var line: KlogLine = hc_port_line(hc, port)
+        line.text(": past the ")
+        line.dec(PORTS_MAX as i64)
+        line.text(" ports this driver tracks; ignored\n")
+        klog(line.view())
         return
     let v: u32 = xhci_portsc(hc, port)
     if (v & PORTSC_CHANGE) != 0
@@ -430,10 +458,7 @@ fn port_changed(hc: u8, port: u8)
         None => false
     match d.state
         Empty =>
-            log_port(d)
-            klog(": connected (USB ")
-            klog_dec(if usb3 then 3 else 2)
-            klog(")\n")
+            log_port(d, if usb3 then ": connected (USB 3)\n" else ": connected (USB 2)\n")
             if (v & PORTSC_PED) != 0
                 enable_slot(d, v)
             else if not usb3
@@ -478,8 +503,7 @@ fn take_slot_down(d: *UsbDevice, eps: [2]u8) -> bool
 # taken down; a hub's devices go first, their slots before its own.
 # finish_detach frees it once every command for it is done.
 fn detach(d: *UsbDevice)
-    log_port(d)
-    klog(": disconnected\n")
+    log_port(d, ": disconnected\n")
     var eps: [2]u8 = [0, 0]
     if d.state == DevState.Bound
         eps[0] = hid_boot_detach(d.hc, d.id)
@@ -493,8 +517,7 @@ fn detach(d: *UsbDevice)
     d.disable_trb = 0
     d.slot_off = false
     if d.slot != 0 and not take_slot_down(d, eps)
-        log_slot(d)
-        klog(": command ring full: slot left enabled, its pages leaked\n")
+        log_slot(d, ": command ring full: slot left enabled, its pages leaked\n")
         hid_boot_free(d.hc, d.id)
         hub_free(d.hc, d.id)
         msc_free(d.hc, d.id)
@@ -515,14 +538,15 @@ fn detach_below(h: *UsbDevice)
 fn finish_detach(d: *UsbDevice)
     if xhci_dev_commands(d.hc, d.id) != 0
         return
-    log_port(d)
-    klog(": detached")
+    var line: KlogLine = port_line(d)
+    line.text(": detached")
     if d.slot != 0
         xhci_set_device_context(d.hc, d.slot, 0)
-        klog(" (slot ")
-        klog_dec(d.slot as i64)
-        klog(if d.slot_off then " disabled)" else ": Disable Slot failed)")
-    klog("\n")
+        line.text(" (slot ")
+        line.dec(d.slot as i64)
+        line.text(if d.slot_off then " disabled)" else ": Disable Slot failed)")
+    line.text("\n")
+    klog(line.view())
     release_pages(d)
     d.state = DevState.Empty
     d.slot = 0
@@ -546,8 +570,7 @@ fn detaching_command(d: *UsbDevice, c: CommandEvent)
     else if d.slot == 0 and completion_ok(c.code) and c.slot != 0
         d.slot = c.slot
         if not take_slot_down(d, [0, 0])
-            log_slot(d)
-            klog(": command ring full: slot left enabled\n")
+            log_slot(d, ": command ring full: slot left enabled\n")
             d.slot = 0
     finish_detach(d)
 
@@ -616,15 +639,16 @@ fn read_device_descriptor(d: *UsbDevice)
 fn addressed(d: *UsbDevice)
     settled(d)
     let dc: DeviceContext = DeviceContext.over(phys_to_virt(d.dev_ctx), xhci_ctx64(d.hc))
-    log_slot(d)
-    klog(" addressed: port ")
-    klog_dec(d.place.root_port as i64)
-    log_route(d.place)
-    klog(", address ")
-    klog_dec(slot_address(*dc.slot()) as i64)
-    klog(", EP0 ")
-    klog_dec(d.mps0 as i64)
-    klog(" bytes\n")
+    var line: KlogLine = slot_line(d)
+    line.text(" addressed: port ")
+    line.dec(d.place.root_port as i64)
+    add_route(@&line, d.place)
+    line.text(", address ")
+    line.dec(slot_address(*dc.slot()) as i64)
+    line.text(", EP0 ")
+    line.dec(d.mps0 as i64)
+    line.text(" bytes\n")
+    klog(line.view())
     match d.speed
         # LS/FS EP0 size is unknown until the first 8 bytes are read.
         Low | Full => control_in(d, setup_get_descriptor(DESC_DEVICE, 0, 8), DevState.ReadingMps)
@@ -641,10 +665,11 @@ fn got_mps(d: *UsbDevice, b: [u8])
     if m != 8 and m != 16 and m != 32 and m != 64
         fail(d, "bad EP0 max packet size")
         return
-    log_slot(d)
-    klog(": EP0 max packet ")
-    klog_dec(m as i64)
-    klog(" (from the device descriptor)\n")
+    var line: KlogLine = slot_line(d)
+    line.text(": EP0 max packet ")
+    line.dec(m as i64)
+    line.text(" (from the device descriptor)\n")
+    klog(line.view())
     if m as u16 == d.mps0
         read_device_descriptor(d)
         return
@@ -661,20 +686,21 @@ fn got_device(d: *UsbDevice, b: [u8])
         Err(_) =>
             fail(d, "device descriptor malformed")
             return
-    log_slot(d)
-    klog(": device ")
-    klog_hex_width(dd.vendor as u64, 4)
-    klog(":")
-    klog_hex_width(dd.product as u64, 4)
-    klog(", USB ")
-    klog_hex((dd.usb_version >> 8) as u64)
-    klog(".")
-    klog_hex(((dd.usb_version >> 4) & 0xF) as u64)
-    klog(", class ")
-    klog_dec(dd.class as i64)
-    klog(", ")
-    klog_dec(dd.num_configs as i64)
-    klog(" configuration(s)\n")
+    var line: KlogLine = slot_line(d)
+    line.text(": device ")
+    line.hex_upper_width(dd.vendor as u64, 4)
+    line.text(":")
+    line.hex_upper_width(dd.product as u64, 4)
+    line.text(", USB ")
+    line.hex_upper((dd.usb_version >> 8) as u64)
+    line.text(".")
+    line.hex_upper(((dd.usb_version >> 4) & 0xF) as u64)
+    line.text(", class ")
+    line.dec(dd.class as i64)
+    line.text(", ")
+    line.dec(dd.num_configs as i64)
+    line.text(" configuration(s)\n")
+    klog(line.view())
     if dd.num_configs == 0
         fail(d, "no configurations")
         return
@@ -690,11 +716,11 @@ fn got_config_head(d: *UsbDevice, b: [u8])
     d.config_len = if h.total_length > BUF_BYTES then BUF_BYTES else h.total_length
     control_in(d, setup_get_descriptor(DESC_CONFIG, 0, d.config_len), DevState.ReadingConfig)
 
-fn log_desc_error(e: DescError)
+fn desc_error_name(e: DescError) -> StrView
     match e
-        Truncated => klog("truncated")
-        BadLength => klog("bad length")
-        WrongType => klog("wrong type")
+        Truncated => "truncated"
+        BadLength => "bad length"
+        WrongType => "wrong type"
 
 # The whole configuration: log what it holds, then select it.
 fn got_config(d: *UsbDevice, b: [u8])
@@ -703,47 +729,51 @@ fn got_config(d: *UsbDevice, b: [u8])
         Err(_) =>
             fail(d, "configuration malformed")
             return
-    log_slot(d)
-    klog(": config ")
-    klog_dec(d.config_value as i64)
-    klog(", ")
-    klog_dec(b.len)
-    klog(" bytes\n")
+    var head: KlogLine = slot_line(d)
+    head.text(": config ")
+    head.dec(d.config_value as i64)
+    head.text(", ")
+    head.dec(b.len)
+    head.text(" bytes\n")
+    klog(head.view())
     var more: bool = true
     while more
         match w.next()
             Ok(item) =>
                 match item
                     Interface(i) =>
-                        log_slot(d)
-                        klog(":   interface ")
-                        klog_dec(i.number as i64)
-                        klog(" class ")
-                        klog_dec(i.class as i64)
-                        klog("/")
-                        klog_dec(i.subclass as i64)
-                        klog("/")
-                        klog_dec(i.protocol as i64)
-                        klog(", ")
-                        klog_dec(i.num_endpoints as i64)
-                        klog(" endpoint(s)\n")
+                        var line: KlogLine = slot_line(d)
+                        line.text(":   interface ")
+                        line.dec(i.number as i64)
+                        line.text(" class ")
+                        line.dec(i.class as i64)
+                        line.text("/")
+                        line.dec(i.subclass as i64)
+                        line.text("/")
+                        line.dec(i.protocol as i64)
+                        line.text(", ")
+                        line.dec(i.num_endpoints as i64)
+                        line.text(" endpoint(s)\n")
+                        klog(line.view())
                     Endpoint(e) =>
-                        log_slot(d)
-                        klog(":   endpoint 0x")
-                        klog_hex_width(e.address as u64, 2)
-                        klog(", ")
-                        klog_dec(e.max_packet() as i64)
-                        klog(" bytes, interval ")
-                        klog_dec(ep_interval(d.speed, e.kind(), e.interval) as i64)
-                        klog("\n")
+                        var line: KlogLine = slot_line(d)
+                        line.text(":   endpoint 0x")
+                        line.hex_upper_width(e.address as u64, 2)
+                        line.text(", ")
+                        line.dec(e.max_packet() as i64)
+                        line.text(" bytes, interval ")
+                        line.dec(ep_interval(d.speed, e.kind(), e.interval) as i64)
+                        line.text("\n")
+                        klog(line.view())
                     Other(_) => pass
                     End =>
                         more = false
             Err(e) =>
-                log_slot(d)
-                klog(": configuration ")
-                log_desc_error(e)
-                klog("; descriptors after it skipped\n")
+                var line: KlogLine = slot_line(d)
+                line.text(": configuration ")
+                line.text(desc_error_name(e))
+                line.text("; descriptors after it skipped\n")
+                klog(line.view())
                 more = false
     control_nodata(d, setup_set_configuration(d.config_value), DevState.SettingConfig)
 
@@ -752,10 +782,11 @@ fn got_config(d: *UsbDevice, b: [u8])
 # the device.
 fn configured(d: *UsbDevice)
     d.state = DevState.Configured
-    log_slot(d)
-    klog(": configured (configuration ")
-    klog_dec(d.config_value as i64)
-    klog(")\n")
+    var line: KlogLine = slot_line(d)
+    line.text(": configured (configuration ")
+    line.dec(d.config_value as i64)
+    line.text(")\n")
+    klog(line.view())
     let config: [u8] = span_from_ptr<u8>(phys_to_virt(d.buf) as *u8, d.config_len as i64)
     let a = HidAttach { hc: d.hc, slot: d.slot, dev: d.id, speed: d.speed, place: d.place, in_ctx: d.in_ctx, ep0: @d.ep0 }
     if hid_boot_attach(a, config)
@@ -859,11 +890,13 @@ fn on_event(hc: u8, ev: Event, from_user: bool) -> bool
             port_changed(hc, p)
         Transfer(x) => return on_transfer(hc, x, from_user)
         HostController(c) =>
-            klog("[xhci] hc")
-            klog_dec(hc as i64)
-            klog(": host controller event: ")
-            klog(completion_name(c))
-            klog("\n")
+            var line: KlogLine = klog_line()
+            line.text("[xhci] hc")
+            line.dec(hc as i64)
+            line.text(": host controller event: ")
+            line.text(completion_name(c))
+            line.text("\n")
+            klog(line.view())
         Other(_) => pass
     false
 

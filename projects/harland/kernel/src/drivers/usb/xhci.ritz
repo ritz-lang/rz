@@ -25,7 +25,7 @@
 
 import ritzlib.option
 import ritzlib.result
-import klog { klog, klog_dec, klog_hex, klog_hex_width }
+import klog { klog, klog_line, KlogLine }
 import io { cpu_pause }
 import drivers.pci { PciDevice, PCI_CLASS_SERIAL_BUS, pci_get_device_count, pci_get_device, pci_enable_bus_master, pci_enable_memory, pci_disable_intx }
 import drivers.msix { MsixInfo, msix_probe, msix_enable, msix_vector_alloc, msix_set_entry, msix_vector_count, msi_probe, msi_enable }
@@ -182,9 +182,18 @@ fn op_wait(h: *Xhci, reg: u64, mask: u32, want: u32, us: u64) -> bool
         cpu_pause()
     true
 
-fn log_hc(h: *Xhci)
-    klog("[xhci] hc")
-    klog_dec(h.index as i64)
+# A controller's line begun: "[xhci] hc1".
+fn hc_line(h: @Xhci) -> KlogLine
+    var line: KlogLine = klog_line()
+    line.text("[xhci] hc")
+    line.dec(h.index as i64)
+    line
+
+# A controller's line: "[xhci] hc1" then `rest`.
+fn log_hc(h: @Xhci, rest: StrView)
+    var line: KlogLine = hc_line(h)
+    line.text(rest)
+    klog(line.view())
 
 # ============================================================================
 # Memory
@@ -226,12 +235,13 @@ fn dcbaa_entry(h: *Xhci, i: u8) -> *u64
 fn is_xhci(d: *PciDevice) -> bool
     d.class_code == PCI_CLASS_SERIAL_BUS and d.subclass == PCI_SUBCLASS_USB and d.prog_if == PCI_PROGIF_XHCI
 
-fn log_bdf(d: *PciDevice)
-    klog_hex_width(d.bus as u64, 2)
-    klog(":")
-    klog_hex_width(d.device as u64, 2)
-    klog(".")
-    klog_dec(d.function as i64)
+# The device's bus:device.function, "00:04.0".
+fn add_bdf(line: @&KlogLine, d: @PciDevice)
+    line.hex_upper_width(d.bus as u64, 2)
+    line.text(":")
+    line.hex_upper_width(d.device as u64, 2)
+    line.text(".")
+    line.dec(d.function as i64)
 
 # USB Legacy Support at `cap` (BAR0-relative): take the controller from
 # the BIOS (docs/USB.md step 2). After HANDOFF_US the BIOS's claim is
@@ -248,12 +258,11 @@ fn bios_handoff(h: *Xhci, cap: u64)
             if held and deadline_passed(deadline)
                 break
             cpu_pause()
-        log_hc(h)
         if held
-            klog(": BIOS kept ownership past 1 s: taking it\n")
+            log_hc(h, ": BIOS kept ownership past 1 s: taking it\n")
             wr32(addr, (rd32(addr) & (0xFFFFFFFF ^ LEGSUP_BIOS_OWNED)) | LEGSUP_OS_OWNED)
         else
-            klog(": BIOS handoff done\n")
+            log_hc(h, ": BIOS handoff done\n")
     else
         wr32(addr, v | LEGSUP_OS_OWNED)
     let ctl: u64 = addr + LEGCTL_OFFSET
@@ -274,16 +283,17 @@ fn walk_xcaps(h: *Xhci)
                 Ok(p) =>
                     h.protocols[h.nprotocols] = p
                     h.nprotocols += 1
-                    log_hc(h)
-                    klog(" ports ")
-                    klog_dec(p.first_port as i64)
-                    klog("-")
-                    klog_dec((p.first_port as i64) + (p.count as i64) - 1)
-                    klog(": USB ")
-                    klog_dec(p.major as i64)
-                    klog(".")
-                    klog_hex(p.minor as u64)
-                    klog("\n")
+                    var line: KlogLine = hc_line(h)
+                    line.text(" ports ")
+                    line.dec(p.first_port as i64)
+                    line.text("-")
+                    line.dec((p.first_port as i64) + (p.count as i64) - 1)
+                    line.text(": USB ")
+                    line.dec(p.major as i64)
+                    line.text(".")
+                    line.hex_upper(p.minor as u64)
+                    line.text("\n")
+                    klog(line.view())
                 Err(_) => pass
         if cap.next == 0
             return
@@ -408,10 +418,11 @@ fn msi_vector(h: *Xhci) -> Result<u8, StrView>
 # otherwise raise with no handler, and leave the controller to the BSP's
 # tick.
 fn poll(h: *Xhci, why: StrView) -> IrqVia
-    log_hc(h)
-    klog(": no vector (")
-    klog(why)
-    klog("): the BSP tick polls it\n")
+    var line: KlogLine = hc_line(h)
+    line.text(": no vector (")
+    line.text(why)
+    line.text("): the BSP tick polls it\n")
+    klog(line.view())
     pci_disable_intx(h.pci)
     IrqVia.Poll
 
@@ -435,30 +446,31 @@ fn power_ports(h: *Xhci)
 
 fn log_found(h: *Xhci, dw0: u32)
     let d: *PciDevice = h.pci
-    log_hc(h)
-    klog(" ")
-    log_bdf(d)
-    klog(" ")
-    klog_hex_width(d.vendor_id as u64, 4)
-    klog(":")
-    klog_hex_width(d.device_id as u64, 4)
+    var line: KlogLine = hc_line(h)
+    line.text(" ")
+    add_bdf(@&line, d)
+    line.text(" ")
+    line.hex_upper_width(d.vendor_id as u64, 4)
+    line.text(":")
+    line.hex_upper_width(d.device_id as u64, 4)
     let ver: u16 = hci_version(dw0)
-    klog(" v")
-    klog_hex((ver >> 8) as u64)
-    klog(".")
-    klog_hex_width((ver & 0xFF) as u64, 2)
-    klog(": ")
-    klog_dec(h.params.max_slots as i64)
-    klog(" slots, ")
-    klog_dec(h.params.max_ports as i64)
-    klog(" ports, ")
-    klog_dec(if h.params.ctx64 then 64 else 32)
-    klog("-byte contexts, ")
-    klog_dec(h.params.scratchpads as i64)
-    klog(" scratchpads")
+    line.text(" v")
+    line.hex_upper((ver >> 8) as u64)
+    line.text(".")
+    line.hex_upper_width((ver & 0xFF) as u64, 2)
+    line.text(": ")
+    line.dec(h.params.max_slots as i64)
+    line.text(" slots, ")
+    line.dec(h.params.max_ports as i64)
+    line.text(" ports, ")
+    line.dec(if h.params.ctx64 then 64 else 32)
+    line.text("-byte contexts, ")
+    line.dec(h.params.scratchpads as i64)
+    line.text(" scratchpads")
     if h.params.ac64
-        klog(", 64-bit DMA")
-    klog("\n")
+        line.text(", 64-bit DMA")
+    line.text("\n")
+    klog(line.view())
 
 fn bring_up(h: *Xhci, mode: UsbIrqMode) -> Result<bool, XhciError>
     let d: *PciDevice = h.pci
@@ -493,15 +505,16 @@ fn bring_up(h: *Xhci, mode: UsbIrqMode) -> Result<bool, XhciError>
     h.deadline = deadline_after_us(HEALTH_US)
     power_ports(h)
 
-    log_hc(h)
-    klog(" running: ")
+    var line: KlogLine = hc_line(h)
+    line.text(" running: ")
     match h.via
-        Poll => klog("no vector, polled from the BSP tick\n")
+        Poll => line.text("no vector, polled from the BSP tick\n")
         MsiX | Msi =>
-            klog(via_name(h.via))
-            klog(" vector ")
-            klog_dec(h.vector as i64)
-            klog(" -> BSP\n")
+            line.text(via_name(h.via))
+            line.text(" vector ")
+            line.dec(h.vector as i64)
+            line.text(" -> BSP\n")
+    klog(line.view())
     Ok(true)
 
 # Bring up every xHCI controller, at most XHCS_MAX. Boot only, on the BSP,
@@ -519,11 +532,13 @@ pub fn xhci_init(mode: UsbIrqMode) -> Result<u8, XhciError>
         if not is_xhci(d)
             continue
         if nxhcs >= XHCS_MAX
-            klog("[xhci] ")
-            log_bdf(d)
-            klog(": more than ")
-            klog_dec(XHCS_MAX as i64)
-            klog(" controllers; not driven\n")
+            var line: KlogLine = klog_line()
+            line.text("[xhci] ")
+            add_bdf(@&line, d)
+            line.text(": more than ")
+            line.dec(XHCS_MAX as i64)
+            line.text(" controllers; not driven\n")
+            klog(line.view())
             continue
         let h: *Xhci = hc_of(nxhcs)
         h.pci = d
@@ -534,10 +549,11 @@ pub fn xhci_init(mode: UsbIrqMode) -> Result<u8, XhciError>
                 running += 1
             Err(e) =>
                 h.state = HcState.Off
-                log_hc(h)
-                klog(": ")
-                klog(xhci_error_name(e))
-                klog("; controller left off\n")
+                var line: KlogLine = hc_line(h)
+                line.text(": ")
+                line.text(xhci_error_name(e))
+                line.text("; controller left off\n")
+                klog(line.view())
                 if first_err.is_none()
                     first_err = Some(e)
     if running > 0
@@ -569,20 +585,22 @@ fn watch_vector(h: *Xhci)
         return
     if not h.watch.stalled(h.events.pending(), msix_vector_count(h.vector))
         return
-    log_hc(h)
-    klog(": ")
-    klog(via_name(h.via))
-    klog(" vector ")
-    klog_dec(h.vector as i64)
-    klog(" never fired: polled from the BSP tick\n")
+    var line: KlogLine = hc_line(h)
+    line.text(": ")
+    line.text(via_name(h.via))
+    line.text(" vector ")
+    line.dec(h.vector as i64)
+    line.text(" never fired: polled from the BSP tick\n")
+    klog(line.view())
     h.via = IrqVia.Poll
 
 fn give_up(h: *Xhci, why: StrView) -> HcStep
     h.state = HcState.Failed
-    log_hc(h)
-    klog(": recovery failed (")
-    klog(why)
-    klog("); controller left off\n")
+    var line: KlogLine = hc_line(h)
+    line.text(": recovery failed (")
+    line.text(why)
+    line.text("); controller left off\n")
+    klog(line.view())
     HcStep.GaveUp
 
 # One BSP tick for controller `hc`: a running controller's health is
@@ -598,10 +616,11 @@ pub fn xhci_tick(hc: u8) -> HcStep
             if not dead(h)
                 watch_vector(h)
                 return HcStep.Idle
-            log_hc(h)
-            klog(": controller error (USBSTS 0x")
-            klog_hex_width(op_rd(h, OP_USBSTS) as u64, 8)
-            klog("): resetting it alone\n")
+            var line: KlogLine = hc_line(h)
+            line.text(": controller error (USBSTS 0x")
+            line.hex_upper_width(op_rd(h, OP_USBSTS) as u64, 8)
+            line.text("): resetting it alone\n")
+            klog(line.view())
             stop(h)
             h.state = HcState.Halting
             h.deadline = deadline_after_us(HALT_US)
@@ -634,8 +653,7 @@ pub fn xhci_tick(hc: u8) -> HcStep
             h.state = HcState.Running
             h.deadline = deadline_after_us(HEALTH_US)
             power_ports(h)
-            log_hc(h)
-            klog(": reset done, ports re-enumerating\n")
+            log_hc(h, ": reset done, ports re-enumerating\n")
             HcStep.Restarted
         Off | Failed => HcStep.Idle
 
@@ -647,8 +665,7 @@ pub fn xhci_inject_fault(hc: u8)
     let h: *Xhci = hc_of(hc)
     if h.state != HcState.Running
         return
-    log_hc(h)
-    klog(": fault-usb: forcing a controller error\n")
+    log_hc(h, ": fault-usb: forcing a controller error\n")
     wr32(ir0(h) + IR_ERSTSZ, 2)
     wr64(ir0(h) + IR_ERSTBA, h.erst)
 
