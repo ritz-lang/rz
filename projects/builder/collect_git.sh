@@ -4,8 +4,9 @@
 #   bash projects/builder/collect_git.sh <dest>
 #
 # deckard's tests run real git beside deckard and compare the two: init,
-# commit, clone, fetch and push over a path and over HTTP, and
-# git-http-backend behind test/http_backend_server.py. The Dockerfile's
+# commit, clone, fetch and push over a path, over HTTP and over git://,
+# with git-http-backend behind test/http_backend_server.py and `git daemon`
+# behind test/support/daemon.ritz. The Dockerfile's
 # `git` stage builds git from source without perl, python or gettext; this
 # ships, from that install:
 #
@@ -13,18 +14,20 @@
 #     clone or push spawns (git-upload-pack, git-receive-pack) and
 #     git-core/git;
 #   - git-http-backend, and git-remote-http with its https symlink;
-#   - the shared libraries all three load (collect_toolchain.sh);
+#   - git-daemon, which runs `git upload-pack` and `git receive-pack` for
+#     each connection;
+#   - the shared libraries all four load (collect_toolchain.sh);
 #   - /usr/share/git-core/templates, which `git init` copies.
 #
-# The shell and perl commands git-core also holds, the daemon, scalar and
-# the other helpers do not ship. The runtime stage copies <dest> over /;
+# The shell and perl commands git-core also holds, scalar and the other
+# helpers do not ship. The runtime stage copies <dest> over /;
 # projects/builder/test.sh checks the result.
 set -euo pipefail
 
 dest="${1:?usage: collect_git.sh <dest>}"
 core=/usr/libexec/git-core
 here="$(dirname "${BASH_SOURCE[0]}")"
-bins=(/usr/bin/git "$core/git-http-backend" "$core/git-remote-http")
+bins=(/usr/bin/git "$core/git-http-backend" "$core/git-remote-http" "$core/git-daemon")
 
 bash "$here/collect_toolchain.sh" "$dest" "${bins[@]}"
 targets="$(printf '%s\n' "${bins[@]}")"

@@ -483,7 +483,7 @@ with `pip --target`, and the runtime copies them into
 | `ld`, `readelf`, `objcopy` (binutils) | `build_testrun` | `rz test`'s ritzunit runner: `ld -r`, symbol listing, `--keep-global-symbols` |
 | `bash` | `build_testrun` | a package's `test.sh` |
 | `nm`, `objdump` (binutils), pytest | rllvm's `test.sh` (pytest) | its oracle checks: symbol tables and disassembly (AGAST #4847) |
-| `git`, `git-http-backend`, `git-remote-http` | deckard's tests | real git beside deckard: init, commit, clone, fetch and push over a path and over HTTP, and `git http-backend` behind `test/http_backend_server.py` (AGAST #6361) |
+| `git`, `git-http-backend`, `git-remote-http`, `git-daemon` | deckard's tests | real git beside deckard: init, commit, clone, fetch and push over a path, over HTTP and over git://, with `git http-backend` behind `test/http_backend_server.py` (AGAST #6361) and `git daemon` behind `test/support/daemon.ritz` (AGAST #7275) |
 | `openssl`, `/etc/ssl/certs` (`ca-certificates`) | deckard's tests | the https test's throwaway CA and leaf, refused against the system trust store |
 
 git is not Debian's package. Its tests compare deckard's output with git's,
@@ -494,9 +494,9 @@ differently. The Dockerfile's `git` stage builds the release pinned by
 gettext, and `collect_git.sh` copies `/usr/bin/git` and its symlinks (the
 dashed builtins a local clone or push spawns, such as `git-upload-pack`),
 `git-http-backend`, `git-remote-http` (curl, over OpenSSL: the image's
-Python already loads libssl), their `ldd` closure and
-`/usr/share/git-core/templates`. The perl and shell commands, the daemon
-and `scalar` do not ship. Moving the pin means a new checksum, and
+Python already loads libssl), `git-daemon`, their `ldd` closure and
+`/usr/share/git-core/templates`. The perl and shell commands and `scalar`
+do not ship. Moving the pin means a new checksum, and
 deckard's suite run against it.
 
 `make` is not called by `rz build` or `rz test`; it only builds ritz1, in the
