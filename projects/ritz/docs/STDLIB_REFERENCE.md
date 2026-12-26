@@ -6142,12 +6142,14 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
+| `wait_timeout` | `fn(self: @&Child, limit: Duration) -> Result<Option<i32>, Errno>` | Sleep until it exits or `limit` (`ritzlib.time`) has passed: `Ok(Some(code))` as `wait` gives it, collected; `Ok(None)` at the limit, the child still running and uncollected for `wait`, `kill` or `stop_group`; `Err(Child)` once collected. It looks 1 ms in, then at doubling intervals up to 16 ms. `rz test` on Harland bounds a test binary with it |
 | `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
 | `stop` | `fn(self: @&Child)` | Kill it and collect it, whatever its state: for giving up on a child |
 | `stop_group` | `fn(self: @&Child)` | Kill its group, then `stop` it: with `own_group`, whatever it started dies too. Linux: SIGKILL to the process group, while the child is not collected (a reused pid is never signalled). Harland: `GroupKill` (0x212), also after the child is collected (pids are never reused), returning once all of it has exited. Without `own_group`, `stop` |
 
 A bounded run polls the pipes and `try_wait` until a deadline, then `kill`s
-and `wait`s: ritz-lsp's ritz1 check, on both targets.
+and `wait`s: ritz-lsp's ritz1 check, on both targets. One with no pipes to
+read is `wait_timeout`, then `stop_group` (or `kill`) on `None`.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|

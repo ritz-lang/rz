@@ -48,15 +48,16 @@
 import ritzlib.command { Child, Command, command, wait_any }
 import ritzlib.errno { Errno }
 import ritzlib.fmt
-import ritzlib.fs { chdir, is_dir, mkdir_all, path_basename, path_join, stat, unlink }
+import ritzlib.fs { is_dir, mkdir_all, path_basename, path_join, stat, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get_or }
-import ritzlib.path { current_dir, path_below }
+import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
 import lib.cache { ArtifactStore, file_sha256 }
 import lib.cache_key { SourceDigests }
 import lib.manifest { Manifest }
@@ -234,6 +235,7 @@ pub enum RunError
     Failed(StrView, i32)            # the program, and its nonzero exit code
     OutOfMemory(StrView, StrView)   # the program, and the step it was at
     Lost(StrView, Errno)            # the program whose exit code was lost
+    TimedOut(StrView, Duration)     # the program, stopped at this limit
     ArchiveFailed(StrView, ArchiveError)  # a [[lib]]'s path, and why it failed
 
 impl RunError
@@ -252,6 +254,9 @@ impl RunError
                 format_into(@&out, "{program} ran out of memory (exit {code}) at: {step}")
             Lost(program, error) =>
                 format_into(@&out, "lost {program}'s exit code: {error.message()}")
+            TimedOut(program, limit) =>
+                let secs: i64 = limit.as_secs()
+                format_into(@&out, "{program} still ran after {secs} s and was stopped")
             ArchiveFailed(path, error) =>
                 format_into(@&out, "cannot write {path}: {error.message().as_view()}")
         out
@@ -1043,23 +1048,30 @@ fn start_step(step: @Step) -> Result<Child, RunError>
     cmd.batch()
     start(@cmd)
 
-# run_program with `dir` as the program's working directory, as a test binary
-# expects (it opens fixtures below its package). A child starts in its
-# parent's directory on Linux and Harland alike, so rz moves there for the
-# run and back after it. Err(CannotStart) when `dir` cannot be entered.
-pub fn run_program_in(dir: StrView, program: StrView,
-                      args: Span<StrView>) -> Result<i32, RunError>
-    let home: String = match current_dir()
-        Ok(d) => d
-        Err(e) => return Err(RunError.CannotStart(program, e))
-    match chdir(dir)
-        Ok(_) => pass
-        Err(e) => return Err(RunError.CannotStart(program, e))
-    let ran: Result<i32, RunError> = run_program(program, args)
-    # rz's own paths are absolute; the directory it was started in is
-    # restored for whoever prints a relative one after it.
-    let _back: Result<(), Errno> = chdir(home.as_view())
-    ran
+# Run `program` with `args` after its own name and this process's stdio, in
+# `dir`, as a test binary expects (it opens fixtures below its package), and
+# for at most `limit`. Its exit code, or Err(CannotStart) when it or `dir`
+# cannot be started; past `limit` it is stopped with everything it started
+# (its group), and the run is Err(TimedOut).
+pub fn run_program_in(dir: StrView, program: StrView, args: Span<StrView>,
+                      limit: Duration) -> Result<i32, RunError>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(program)
+    argv.push_span(args)
+    var cmd: Command = command(program, span_from_vec<StrView>(@argv))
+    cmd.current_dir(dir)
+    cmd.own_group()
+    var child: Child = start(@cmd)?
+    match child.wait_timeout(limit)
+        Ok(exited) =>
+            match exited
+                Some(code) => Ok(code)
+                None =>
+                    child.stop_group()
+                    Err(RunError.TimedOut(program, limit))
+        Err(e) =>
+            child.stop_group()
+            Err(RunError.Lost(program, e))
 
 # Run `program` with `args` after its own name and this process's stdio, and
 # return its exit code.
