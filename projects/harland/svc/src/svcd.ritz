@@ -56,7 +56,7 @@ import ritzlib.command { Child, Command, command }
 import ritzlib.config { LayeredConfig, config_names, config_read_layered }
 import ritzlib.dataset { dataset_ready }
 import ritzlib.errno { Errno }
-import ritzlib.fs { path_join }
+import ritzlib.fs { path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Watch }
@@ -87,6 +87,7 @@ import svcd_binary {
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants { session_cap, source_rights }
+import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_wake { REQUEST_POLL_MS, earliest, park_ms }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -204,6 +205,7 @@ struct Service
     restarts: Restarts
     binary: Option<String>      # svcd's copy of a verified binary, run instead of `exec`
     copies: i64                 # how many copies svcd has made, to name the next
+    fastest: Fastest            # the fastest speed reference its live swaps' CPUs read
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -733,7 +735,8 @@ fn swap_live(
             service.take_copy(copy)
             var done: String = string_new()
             format_into(@&done, "live from {service.program()}, blackout {took.blackout_us} us ")
-            format_into(@&done, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us)")
+            format_into(@&done, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us), ")
+            format_into(@&done, "budget {took.budget.word()}")
             Ok(done)
         Err(e) =>
             drop_copy(copy.path.as_view())
@@ -782,13 +785,17 @@ const SUCCESSOR_EXIT_POLL_MS: i64 = 10
 # (system/src/netd.ritz).
 const EXIT_NOT_ADOPTED: i32 = 40
 const US_PER_MS: i64 = 1000
+# How long a service has to answer a speed reference.
+const REFERENCE_LIMIT_MS: i64 = 1000
 
 # What a live swap measured: the blackout from svcd's Freeze to the
-# successor's answer to Adopt, and what each side said it spent.
+# successor's answer to Adopt, what each side said it spent, and whether
+# its CPUs ran fast enough for the blackout to be held to the budget.
 struct SwapTook
     blackout_us: i64
     freeze_us: u64
     adopt_us: u64
+    budget: Budget
 
 # Why a live swap did not happen, and what svcd did about it.
 enum SwapError
@@ -863,6 +870,7 @@ fn live_swap(
     if not successor_ready(@next, @page_next)
         retire(next, name)
         return Err(SwapError.NotReady)
+    let reference_before: Option<u64> = reference_of(@page_live)
     var snap: Snapshot = match freeze_live(@page_live, old_pid, freeze_ms)
         Ok(f) => f
         Err(e) =>
@@ -894,20 +902,47 @@ fn live_swap(
             service.state = State.Waiting(0)
             return Err(SwapError.Lost(e))
     let blackout_us: i64 = frozen_at.elapsed().as_micros()
+    let steal_us: Option<u64> = stolen_us(snap.steal_at_ask, cpu0_steal_ns())
     let adopt_us: u64 = page_next.took_us()
     let adopt_laps: [LAPS_MAX]u64 = page_next.laps()
     retire(running, name)
+    let reference_after: Option<u64> = reference_of(@page_next)
+    let budget: Budget = service.fastest.budget(reference_before, reference_after)
     var line: String = string_new()
     format_into(@&line, "[svcd] swapped {name} pid {old_pid} for pid {new_pid}: ")
-    format_into(@&line, "blackout {blackout_us} us ")
-    format_into(@&line, "(freeze {freeze_us} us: ")
+    format_into(@&line, "blackout {blackout_us} us (")
+    match steal_us
+        Some(us) => format_into(@&line, "cpu 0 steal {us} us; ")
+        None => pass
+    format_into(@&line, "reference ")
+    ticks_into(@&line, reference_before)
+    format_into(@&line, " and ")
+    ticks_into(@&line, reference_after)
+    format_into(@&line, " ticks, fastest ")
+    ticks_into(@&line, service.fastest.ticks())
+    format_into(@&line, ": {budget.word()}; freeze {freeze_us} us: ")
     laps_into(@&line, @FREEZE_STEPS, @freeze_laps)
     format_into(@&line, "; adopt {adopt_us} us: ")
     laps_into(@&line, @ADOPT_STEPS, @adopt_laps)
     format_into(@&line, ")\n")
     print("{line.as_view()}")
     service.state = State.Up(next)
-    Ok(SwapTook { blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us })
+    Ok(SwapTook {
+        blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us, budget: budget,
+    })
+
+# The speed reference (ritzlib.speed) `page`'s service timed on its CPU, in
+# TSC ticks; None when it did not answer one.
+fn reference_of(page: @ControlShm) -> Option<u64>
+    match page.request(ControlOp.Reference, 0, 0, 0, REFERENCE_LIMIT_MS * US_PER_MS)
+        Ok(ticks) => Some(ticks)
+        Err(_) => None
+
+# A reading's ticks, or "none".
+fn ticks_into(out: @&String, ticks: Option<u64>)
+    match ticks
+        Some(t) => format_into(out, "{t}")
+        None => format_into(out, "none")
 
 # "name us, name us, ..." for each step `names` names.
 fn laps_into(out: @&String, names: [StrView], laps: @[LAPS_MAX]u64)
@@ -923,6 +958,7 @@ struct Snapshot
     bytes: i64
     len: u64
     asked_at: Instant
+    steal_at_ask: Option<u64>   # CPU 0's steal total, read just before
 
 # The live service `pid` frozen into a buffer of SNAPSHOT_FIRST_BYTES, or
 # of STATE_COPY_BYTES when its state did not fit that: it refuses a buffer
@@ -943,12 +979,16 @@ fn freeze_live(page: @ControlShm, pid: i32, freeze_ms: i64) -> Result<Snapshot, 
             Err(e) =>
                 let _ = buffer.revoke()
                 return Err(SwapError.Buffer(e))
+        let steal_at_ask: Option<u64> = cpu0_steal_ns()
         let asked_at: Instant = Instant.now()
         let deadline_ns: u64 = (now_nanos() + freeze_ms * NS_PER_MS) as u64
         let limit_us: i64 = FREEZE_ANSWER_LIMIT_MS * US_PER_MS
         match page.request_by(ControlOp.Freeze, ours, bytes as u64, 0, deadline_ns, limit_us)
             Ok(len) =>
-                return Ok(Snapshot { buffer: buffer, bytes: bytes, len: len, asked_at: asked_at })
+                return Ok(Snapshot {
+                    buffer: buffer, bytes: bytes, len: len, asked_at: asked_at,
+                    steal_at_ask: steal_at_ask,
+                })
             Err(e) =>
                 let _ = buffer.revoke()
                 let why: ControlRefusal = match e.refusal()
@@ -962,6 +1002,12 @@ fn freeze_live(page: @ControlShm, pid: i32, freeze_ms: i64) -> Result<Snapshot, 
                     sleep_ms(FREEZE_RETRY_MS)
                 else
                     return Err(SwapError.NotFrozen(e))
+
+# CPU 0's steal total now; None where the kernel shows none.
+fn cpu0_steal_ns() -> Option<u64>
+    match read_file(CPU0_STEAL_FILE)
+        Ok(text) => steal_total_ns(text.as_view())
+        Err(_) => None
 
 # The live service never answered the Freeze: it may have frozen since.
 fn unanswered(e: @SwapError) -> bool
@@ -1060,6 +1106,7 @@ fn service_new(manifest: Manifest) -> Service
         restarts: restarts_new(),
         binary: None,
         copies: 0,
+        fastest: Fastest.new(),
     }
 
 pub fn main(args: Span<StrView>) -> i32

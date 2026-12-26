@@ -1073,9 +1073,9 @@ virtio-blk, and **every row but the first two is an estimate**:
 | B replays the tail | under 1 ms [e] | it is what swap mode bounded |
 | B holds handles, derives keys, re-arms | 2 ms [e] | netd's adoption after the device moved is 2 ms [m] |
 
-**Budget: 20 ms at the median under KVM, the budget netd's swap has, judged
-the same way** (`tools/blackout_judge.py`: the median of three under it, one
-over it only when the host's steal time covers the excess). The rows sum to
+**Budget: 20 ms under KVM, the budget netd's swap has, judged the same
+way** (`tools/blackout_judge.py`: each swap whose CPUs ran at speed, its
+blackout less CPU 0's steal inside it, under it). The rows sum to
 8 to 14 ms [e]. ST5 measures each row; until it does this is a target with
 its terms named, not a result. On a real NVMe drive with a volatile write
 cache the flush is the drive's own, typically 1 to 10 ms [e]; `Prepared`

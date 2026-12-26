@@ -1603,6 +1603,17 @@ def write_results(where: str | None, rc: int, verdicts: dict[str, str]) -> None:
     tmp.replace(path)
 
 
+# The line harland's tools/blackout_judge.py prints when no live swap of a
+# boot ran on CPUs fast enough to hold its blackout to the budget: neither
+# met nor missed, so listed apart and never a failure.
+INCONCLUSIVE_LINE = re.compile(r"blackout INCONCLUSIVE: [^\n]*")
+
+
+def inconclusive_lines(output: str) -> list[str]:
+    """The blackout judge's INCONCLUSIVE lines in the steps' text, each once."""
+    return list(dict.fromkeys(INCONCLUSIVE_LINE.findall(output)))
+
+
 def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             skipped: list[str],
             skipped_by_request: list[str], skipped_by_scope: list[str],
@@ -1613,7 +1624,8 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             job_walls: dict[str, float] | None = None, output: str = "") -> int:
     """The run's tail: timing table, wall budget, CAS summary + trim, and the
     verdicts.  `job_walls` are the parallel runner's; `output` the steps'
-    text, whose `test budget:` line gives the CPU factor."""
+    text, whose `test budget:` line gives the CPU factor and whose
+    `blackout INCONCLUSIVE:` lines are listed."""
     print(f"\n{'=' * 70}")
     log = os.environ.get(qemu_log.LOG_ENV)
     print_timings(timings, qemu_log.read(Path(log)) if log else [])
@@ -1665,6 +1677,12 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
               f"(correctness passed):")
         for f in budgets:
             print(f"  - {f}")
+    inconclusive = inconclusive_lines(output)
+    if inconclusive:
+        print(f"⚠ INCONCLUSIVE: {len(inconclusive)} live-swap boot(s) whose blackout budget the "
+              f"host was too slow to judge (their other checks passed):")
+        for line in inconclusive:
+            print(f"  - {line}")
     if failures:
         print(f"✗ {len(failures)} step(s) failed:")
         for f in failures:
@@ -1674,7 +1692,9 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
         return EXIT_SETUP
     if budgets:
         return EXIT_BUDGET
-    print(f"✓ all steps passed for: {', '.join(selected)}")
+    unjudged = (f" ({len(inconclusive)} blackout budget INCONCLUSIVE, listed above)"
+                if inconclusive else "")
+    print(f"✓ all steps passed for: {', '.join(selected)}{unjudged}")
     return wall_rc
 
 
