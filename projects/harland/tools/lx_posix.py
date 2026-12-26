@@ -1,9 +1,15 @@
 """Inventory and stage LTP's Open POSIX Test Suite for lx boots."""
+import hashlib
+import io
 import re
 import shlex
 import shutil
+import tarfile
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
+import alpine_tree
 import lx_gate
 
 # The glibc the suite runs on: Debian trixie's, which targets the baseline
@@ -25,7 +31,6 @@ GLIBC_DEBS = (
 
 def unpack_deb(deb, dest):
     """Extract a .deb's data archive into `dest`, symlinks and all."""
-    import tarfile
     blob = deb.read_bytes()
     if not blob.startswith(b"!<arch>\n"):
         raise ValueError(f"{deb} is not a Debian package")
@@ -34,7 +39,6 @@ def unpack_deb(deb, dest):
         name = blob[at:at + 16].decode().strip().rstrip("/")
         size = int(blob[at + 48:at + 58].decode())
         if name.startswith("data.tar"):
-            import io
             with tarfile.open(fileobj=io.BytesIO(blob[at + 60:at + 60 + size])) as tar:
                 try:
                     tar.extractall(dest, filter="data")
@@ -68,25 +72,66 @@ GLIBC_FILES = {
 }
 
 
-def stage_glibc(tree):
-    """Copy the pinned glibc's GLIBC_FILES into the guest tree."""
-    import hashlib
-    import tempfile
-    import alpine_tree
+# GNU coreutils of the release the hosted tests' oracle is (Ubuntu 26.04's
+# gnu-coreutils), and the libraries its programs name.
+GNU_VERSION = "9.7"
+GNU_DEBS = (
+    ("coreutils", SNAPSHOT + "20261214T144816Z/pool/main/c/coreutils/coreutils_9.7-3_amd64.deb",
+     "1299ab6f9389a288eb2f5f3dd222c26cc777b9a2d5ecb6ee4cbd340cebcdada2"),
+    ("libacl1", SNAPSHOT + "20261214T144816Z/pool/main/a/acl/libacl1_2.3.2-2%2Bb1_amd64.deb",
+     "08074f01e384bc07c0c2d79a58cf4a6523f71cf75d1808101c79617656c9a39d"),
+    ("libattr1", SNAPSHOT + "20261214T144816Z/pool/main/a/attr/libattr1_2.5.2-3_amd64.deb",
+     "606b5ee12ea2786be607a17f40c1fb5e65c76ceaff66665bdf8f8c6c1b71d1fb"),
+    ("libcap2", SNAPSHOT + "20261214T144816Z/pool/main/libc/libcap2/libcap2_2.75-10%2Bdeb13u1%2Bb3_amd64.deb",
+     "89fc4d34fc7a28ad6f0fcd0c561ab253b9dedf6f77f5a000b47c276c8295bf67"),
+    ("libgmp10", SNAPSHOT + "20261214T144816Z/pool/main/g/gmp/libgmp10_6.3.0%2Bdfsg-3_amd64.deb",
+     "d0d0265eb01770f17afd0f7c8c0622f80479dcfbbe13653a0debeec61464e622"),
+    ("libselinux1", SNAPSHOT + "20261214T144816Z/pool/main/libs/libselinux/libselinux1_3.8.1-1_amd64.deb",
+     "68bb8d32bd8d6d7d2f5952a169db03d1484b46ae1e52abccdec42a19dccea5d5"),
+    ("libpcre2-8-0", SNAPSHOT + "20261214T144816Z/pool/main/p/pcre2/libpcre2-8-0_10.46-1~deb13u3_amd64.deb",
+     "e226f661d918f04daf38cdbc4806b7ed7d6ef95c7eb0ade692fc350e31970040"),
+    ("libssl3t64", SNAPSHOT + "20261214T144816Z/pool/main/o/openssl/libssl3t64_3.5.9-1~deb13u1_amd64.deb",
+     "ffefb9af363e0e4592251b2533eb06453c8e470f7772e40263c4b2129251a6d5"),
+    ("libzstd1", SNAPSHOT + "20261214T144816Z/pool/main/libz/libzstd/libzstd1_1.5.7%2Bdfsg-1_amd64.deb",
+     "2f6a2aeacfc925eba8b00ac9139bc4bfccf8cacb09eb93de067074b26948eef9"),
+    ("zlib1g", SNAPSHOT + "20261214T144816Z/pool/main/z/zlib/zlib1g_1.3.dfsg%2Breally1.3.1-1%2Bdeb13u1_amd64.deb",
+     "8c27c342230503b73dfde629642c3b352e87b554e06d60cf58772f236a305ceb"),
+)
+
+
+@contextmanager
+def unpacked(debs):
+    """A temporary directory holding the pinned `debs`, fetched once."""
     cache = Path(alpine_tree.cache_dir()).parent / "debian"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
-        unpacked = Path(temp)
-        for _, url, sha in GLIBC_DEBS:
+        for _, url, sha in debs:
             deb = Path(alpine_tree.fetch(url, str(cache / url.rpartition("/")[2])))
             if hashlib.sha256(deb.read_bytes()).hexdigest() != sha:
                 deb.unlink()
                 raise ValueError(f"{url} does not hash to its pin")
-            unpack_deb(deb, unpacked)
+            unpack_deb(deb, Path(temp))
+        yield Path(temp)
+
+
+def stage_glibc(tree):
+    """Copy the pinned glibc's GLIBC_FILES into the guest tree."""
+    with unpacked(GLIBC_DEBS) as debs:
         for guest, packaged in GLIBC_FILES.items():
             target = tree / guest
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(unpacked / packaged, target)
+            shutil.copy2(debs / packaged, target)
+
+
+def stage_gnu(tree):
+    """Put GNU_DEBS' programs in the guest tree's /usr/bin and the libraries
+    they load beside the pinned glibc's."""
+    stage_glibc(tree)
+    with unpacked(GNU_DEBS) as debs:
+        shutil.copytree(debs / "usr/bin", tree / "usr/bin", symlinks=True, dirs_exist_ok=True)
+        for library in sorted((debs / "usr/lib/x86_64-linux-gnu").glob("lib*.so.*")):
+            # A copy under each name: the soname is a link to the file.
+            shutil.copy2(library, tree / "lib/x86_64-linux-gnu" / library.name)
 
 
 def inventory(root):
