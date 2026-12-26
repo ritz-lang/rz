@@ -103,7 +103,9 @@ one login, each from a cleared terminal. `shell`:
           Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
   OVERLAY Alt+Space and Alt+\\ each put the new layout's name over the
-          tiles, and it goes, leaving the tiles under it whole.
+          tiles, and it goes, leaving the tiles under it whole. A pane
+          that has not drawn its first frame shows the wallpaper, so a
+          frame without the name passes only once the tiles are whole.
   DOOM    Alt+`, `doom` and Enter ask the session for `launch doom`; its
           menu and then a game over the status bar are on the screen, and
           the menu's QUIT, from Escape, ends it.
@@ -346,6 +348,7 @@ required tool could not be started (a SETUP ERROR, as the boot scripts).
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -504,12 +507,17 @@ def glass_over(wall: Rgb) -> Rgb:
 _GLASS_PAPERS: dict[tuple[int, int], bytes] = {}
 
 
+@functools.cache
+def _wallpaper() -> "prism_art.Picture":
+    return prism_art.load_picture(prism_art.WALLPAPER_PNG)
+
+
 def glass_paper(width: int, height: int) -> bytes:
     """What a blank prismterm cell shows at each pixel of a width-by-height
     screen, as RGB: the glass over the wallpaper covering the screen."""
     key = (width, height)
     if key not in _GLASS_PAPERS:
-        pic = prism_art.load_picture(prism_art.WALLPAPER_PNG)
+        pic = _wallpaper()
         cover = prism_art.Cover.new(pic.width, pic.height, width, height)
         out = bytearray(width * height * 3)
         seen: dict[Rgb, Rgb] = {}
@@ -524,6 +532,13 @@ def glass_paper(width: int, height: int) -> bytes:
                 at += 3
         _GLASS_PAPERS[key] = bytes(out)
     return _GLASS_PAPERS[key]
+
+
+def wallpaper_at(width: int, height: int, x: int, y: int) -> Rgb:
+    """The bare wallpaper at (x, y) of a width-by-height screen: what shows
+    where no surface is drawn."""
+    pic = _wallpaper()
+    return prism_art.Cover.new(pic.width, pic.height, width, height).sample(pic, x, y)
 
 
 def near(got: Rgb, want: Rgb, tolerance: int) -> bool:
@@ -4314,16 +4329,60 @@ def uncovered(frame: Frame, name: str) -> str | None:
     return None
 
 
+@dataclass
+class Partial:
+    """A frame shot after the name went, with the tiles under it not whole."""
+    frame: Frame
+    why: str
+    at_s: float                     # time.monotonic() when it was seen
+
+
+class NameGoes:
+    """Frames, shot by shot, until one shows the layout `name` gone and the
+    tiles under it whole. The name's surface comes down OSD_MS after the
+    chord, and a terminal the chords before it opened may not have
+    committed its first frame by then: prismd draws a surface only from its
+    last committed buffer, so until then its tile shows the wallpaper. A
+    frame without the name that is not whole is kept as evidence, not a
+    verdict."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.first_partial: Partial | None = None
+        self.last_why: str | None = None
+        self.partials = 0
+
+    def see(self, frame: Frame) -> bool:
+        """Whether `frame` is the one: the name gone, the tiles whole."""
+        if layout_named(frame) is not None:
+            return False
+        why = uncovered(frame, self.name)
+        if why is None:
+            return True
+        self.partials += 1
+        self.last_why = why
+        if self.first_partial is None:
+            self.first_partial = Partial(frame, why, time.monotonic())
+        return False
+
+
 def _name_goes(state: Watch, qmp: fbcon_screen.Qmp, step: ChordStep) -> bool:
     """Whether `step`'s layout name leaves the screen, the tiles under it whole."""
-    frame = state.wait_frame(qmp, f"the layout's name to go after {step.label}",
-                             lambda f: layout_named(f) is None)
+    goes = NameGoes(step.names)
+    frame = state.wait_frame(qmp, f"the layout's name to go after {step.label}, the tiles whole",
+                             goes.see)
+    first = goes.first_partial
+    if first is not None:
+        kept = state.shots / f"overlay-partial-{step.label.replace('+', '-').lower()}.ppm"
+        kept.write_bytes(_ppm(first.frame.width, first.frame.height, first.frame.rgb))
     if frame is None:
+        if goes.last_why is not None:
+            print(f"FAIL: OVERLAY {step.label}: the tiles under the name are not whole: {goes.last_why}")
         return False
-    why = uncovered(frame, step.names)
-    if why is not None:
-        print(f"FAIL: OVERLAY {step.label}: the tiles under the name are not whole: {why}")
-        return False
+    if first is not None:
+        late_ms = (time.monotonic() - first.at_s) * 1000
+        print(f"OVERLAY {step.label}: {goes.partials} shots after the name went were not whole yet, "
+              f"whole {late_ms:.0f} ms after the first: {first.why}")
     print(f"OVERLAY {step.label} named {step.names} over the tiles, then left them whole")
     return True
 
