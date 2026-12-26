@@ -21,19 +21,10 @@ fails here, not as a fallback notice in a build log.
 """
 
 import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 from ritz0_inproc import run_ritz0
 
-RITZ_ROOT = Path(__file__).resolve().parents[2]
-if str(RITZ_ROOT) not in sys.path:
-    sys.path.insert(0, str(RITZ_ROOT))
-
-import producers
-
-# Spawns rllvm (producers.tool builds it when missing).
 pytestmark = pytest.mark.integration
 
 PROGRAM = """\
@@ -82,7 +73,7 @@ DIALECT = [
 ]
 
 
-def test_rllvm_compiles_ritz0_freestanding_ir(tmp_path):
+def test_rllvm_compiles_ritz0_freestanding_ir(rllvm, tmp_path):
     src = tmp_path / "dialect.ritz"
     src.write_text(PROGRAM)
     ll = tmp_path / "dialect.ll"
@@ -94,7 +85,6 @@ def test_rllvm_compiles_ritz0_freestanding_ir(tmp_path):
     assert [c for c in DIALECT if c not in ir] == []
     # The flags a small-PIC freestanding module is compiled with. Exit 2
     # (outside the subset) is the fallback this pins against.
-    rllvm = producers.tool("rllvm")
     out = subprocess.run(
         [
             str(rllvm),

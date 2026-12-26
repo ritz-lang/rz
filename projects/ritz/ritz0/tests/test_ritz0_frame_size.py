@@ -26,10 +26,8 @@ from test_ritz1_frame_size import (
     _ll,
     _object,
     over_reference,
-    producers,
 )
 
-# Spawns rllvm (producers.tool builds it when missing).
 pytestmark = pytest.mark.integration
 
 BIG = """\
@@ -113,10 +111,10 @@ IN_RETURN_SLOT = ("tail_literal", "ok_literal", "ok_call", "return_ok", "return_
 BIG_BYTES = 261 * 8
 
 
-def test_ritz0_builds_large_values_in_no_more_stack_than_ritz1(ritz1_bin, tmp_path):
+def test_ritz0_builds_large_values_in_no_more_stack_than_ritz1(ritz1_bin, rllvm, tmp_path):
     src = tmp_path / "shapes.ritz"
     src.write_text(BIG + "\n\n".join(SHAPES.values()) + "\n\npub fn main() -> i32\n    0\n")
-    ritz0, ritz1 = (_frames(c, src, tmp_path) for c in COMPILERS)
+    ritz0, ritz1 = (_frames(c, src, tmp_path, rllvm) for c in COMPILERS)
     held = {n: ritz0[n] for n in IN_RETURN_SLOT if ritz0[n] >= BIG_BYTES}
     assert not held, f"frames holding a Big that belongs in the return slot: {held}"
     over = {n: (ritz0[n], ritz1[n]) for n in SHAPES if over_reference(ritz0[n], ritz1[n])}
@@ -251,10 +249,10 @@ pub fn main() -> i32
 
 @pytest.mark.parametrize("backend", ("rllvm", "clang"))
 @pytest.mark.parametrize("program", ("ALIASING", "DROPS"))
-def test_a_value_built_in_place_is_not_overwritten_or_dropped_early(tmp_path, program, backend):
+def test_a_value_built_in_place_is_not_overwritten_or_dropped_early(rllvm, tmp_path, program, backend):
     src = tmp_path / f"{program.lower()}.ritz"
     src.write_text(globals()[program])
-    tool, opt = (str(producers.tool("rllvm")), "-O1") if backend == "rllvm" else ("clang", "-O2")
+    tool, opt = (rllvm, "-O1") if backend == "rllvm" else ("clang", "-O2")
     obj = _object(_ll("ritz0", src, tmp_path), tool, [opt, "--target=x86_64-unknown-linux-gnu"])
     mem = tmp_path / "mem.c"
     mem.write_text(MEM_C)

@@ -164,6 +164,14 @@ AGAST #1392. Two things live here, and they are independent.
    not with make's output.  test_ritz1_exec_through_fixture.py fails a test
    module that names a ritz1 binary path and neither asks for a fixture nor
    carries such rows.
+
+16. `rllvm` — rllvm and rld are session builds, as ritz1 is (item 4).
+   producers.py builds a missing one for whichever test asks first, through
+   `build.py` or directly, and a cold rllvm costs more CPU than a file's
+   whole budget.  So the xdist controller brings both up to date before any
+   worker starts; a serial run builds each on first use.  A test that runs
+   rllvm asks for the `rllvm` fixture and never calls `producers.tool`
+   (test_ritz1_session_build.py checks).  No test needs razm.
 """
 
 import os
@@ -235,6 +243,10 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 # a successful build.
 _BUILD_KEY = "ritz1_session_build"
 _build_verdict = pytest.StashKey[str]()
+# Item 16: the same for each producer the session builds, keyed by its name.
+SESSION_PRODUCERS = ("rllvm", "rld")
+_PRODUCER_KEY = "ritz_producer_"
+_producer_verdicts = pytest.StashKey[dict]()
 
 _SESSION_CACHE = None
 
@@ -369,15 +381,15 @@ def build_ritz1_artifacts() -> str:
 
 
 _NO_BUILD = (
-    "ritz1 was not built: this session ran with --no-ritz1-build (conftest "
-    "item 14), so a test that needs ritz1 cannot run in it"
+    "nothing was built: this session ran with --no-ritz1-build (conftest "
+    "item 14), so a test that needs ritz1 or rllvm cannot run in it"
 )
 
 
 def pytest_addoption(parser):
     parser.addoption(
         "--no-ritz1-build", action="store_true", default=False,
-        help="build neither ritz1 nor the runtime start object; tests that "
+        help="build no ritz1, runtime start object, rllvm or rld; tests that "
              "ask for them fail (conftest item 14)",
     )
 
@@ -397,6 +409,36 @@ def _session_verdict(config) -> str:
     if _build_verdict not in config.stash:
         config.stash[_build_verdict] = build_ritz1_artifacts()
     return config.stash[_build_verdict]
+
+
+def _producers():
+    if str(RITZ_ROOT) not in sys.path:
+        sys.path.insert(0, str(RITZ_ROOT))
+    import producers
+    return producers
+
+
+def build_producer(name: str) -> str:
+    """Bring one producer up to date: "" on success, otherwise the reason."""
+    producers = _producers()
+    try:
+        producers.tool(name)
+    except producers.ProducerError as e:
+        return str(e)
+    return ""
+
+
+def _producer_verdict(config, name: str) -> str:
+    """Item 16: a producer's build verdict, building it now if nobody has yet."""
+    if config.getoption("--no-ritz1-build"):
+        return _NO_BUILD
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is not None:
+        return workerinput[_PRODUCER_KEY + name]
+    verdicts = config.stash.setdefault(_producer_verdicts, {})
+    if name not in verdicts:
+        verdicts[name] = build_producer(name)
+    return verdicts[name]
 
 
 def _warm_process_memos() -> None:
@@ -484,12 +526,14 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node):
-    """xdist controller hook: hand each worker the session's build verdict.
+    """xdist controller hook: hand each worker the session's build verdicts.
 
     Runs on the controller while it sets up each worker, before any worker
     executes a test; the first call builds, later ones reuse the verdict.
     """
     node.workerinput[_BUILD_KEY] = _session_verdict(node.config)
+    for name in SESSION_PRODUCERS:
+        node.workerinput[_PRODUCER_KEY + name] = _producer_verdict(node.config, name)
 
 
 def pytest_unconfigure(config):
@@ -537,6 +581,15 @@ def ritz1() -> Path:
             f"{RITZ1_SELFHOSTED} is missing; run `make -C ritz1 bootstrap` "
             f"(the gate's bootstrap step does)")
     return RITZ1_SELFHOSTED
+
+
+@pytest.fixture(scope="session")
+def rllvm(request) -> Path:
+    """Path to an up-to-date rllvm (item 16).  Fails, never skips, like `ritz1_bin`."""
+    verdict = _producer_verdict(request.config, "rllvm")
+    if verdict:
+        pytest.fail(verdict)
+    return _producers().tool("rllvm")
 
 
 @pytest.fixture(scope="session")

@@ -19,7 +19,6 @@ Frames are read from rllvm's kernel-model objects, the code the kernel runs:
 
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -31,12 +30,7 @@ from test_ownership_free_count import PRELUDE
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, RITZ_START
 
 PROJECTS = RITZ_ROOT.parent
-if str(RITZ_ROOT) not in sys.path:
-    sys.path.insert(0, str(RITZ_ROOT))
 
-import producers
-
-# Spawns rllvm (producers.tool builds it when missing).
 pytestmark = pytest.mark.integration
 
 COMPILERS = ("ritz0", "ritz1")
@@ -65,18 +59,18 @@ def _ll(compiler: str, src: Path, tmp_path: Path) -> Path:
     return ll
 
 
-def _object(ll: Path, tool: str, flags: list) -> Path:
+def _object(ll: Path, tool: Path | str, flags: list) -> Path:
     obj = ll.with_name(f"{ll.stem}_{Path(tool).name}.o")
-    r = subprocess.run([tool, "-c", *flags, str(ll), "-o", str(obj)],
+    r = subprocess.run([str(tool), "-c", *flags, str(ll), "-o", str(obj)],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, f"{tool} on {ll.name}: {r.stderr[-2000:]}"
     return obj
 
 
-def _frames(compiler: str, src: Path, tmp_path: Path) -> dict:
+def _frames(compiler: str, src: Path, tmp_path: Path, rllvm: Path) -> dict:
     """Each function's frame: its prologue's `sub $N,%rsp`, else 0."""
     ll = _ll(compiler, src, tmp_path)
-    obj = _object(ll, str(producers.tool("rllvm")), ["-O1", *KERNEL_FLAGS])
+    obj = _object(ll, rllvm, ["-O1", *KERNEL_FLAGS])
     dis = subprocess.run(["objdump", "-d", "--no-show-raw-insn", str(obj)],
                          capture_output=True, text=True, check=True).stdout
     frames = {}
@@ -160,10 +154,10 @@ BIG_BYTES = 41 * 8
 RITZ1_CEILING = {"scrutinee": 720}
 
 
-def test_ritz1_builds_large_values_in_no_more_stack_than_ritz0(ritz1_bin, tmp_path):
+def test_ritz1_builds_large_values_in_no_more_stack_than_ritz0(ritz1_bin, rllvm, tmp_path):
     src = tmp_path / "shapes.ritz"
     src.write_text(BIG + "\n\n".join(SHAPES.values()) + "\n\npub fn main() -> i32\n    0\n")
-    ritz0, ritz1 = (_frames(c, src, tmp_path) for c in COMPILERS)
+    ritz0, ritz1 = (_frames(c, src, tmp_path, rllvm) for c in COMPILERS)
     held = {n: ritz1[n] for n in IN_RETURN_SLOT if ritz1[n] >= BIG_BYTES}
     assert not held, f"frames holding a Big that belongs in the return slot: {held}"
     over = {n: (ritz0[n], ritz1[n]) for n in SHAPES
@@ -190,8 +184,8 @@ KERNEL = {
 
 
 @pytest.mark.parametrize("module", KERNEL)
-def test_kernel_function_frames_stay_under_their_ceilings(ritz1_bin, tmp_path, module):
-    got = [_frames(c, PROJECTS / module, tmp_path) for c in COMPILERS]
+def test_kernel_function_frames_stay_under_their_ceilings(ritz1_bin, rllvm, tmp_path, module):
+    got = [_frames(c, PROJECTS / module, tmp_path, rllvm) for c in COMPILERS]
     grown = {
         f"{compiler} {fn}": (ceiling[i], got[i][fn])
         for fn, ceiling in KERNEL[module].items()
@@ -201,9 +195,9 @@ def test_kernel_function_frames_stay_under_their_ceilings(ritz1_bin, tmp_path, m
     assert not grown, f"kernel frames grew, as (ceiling, frame): {grown}"
 
 
-def test_blake3_frame_is_within_ten_percent_of_ritz0(ritz1_bin, tmp_path):
+def test_blake3_frame_is_within_ten_percent_of_ritz0(ritz1_bin, rllvm, tmp_path):
     src = PROJECTS / "cryptosec/lib/blake3.ritz"
-    ritz0, ritz1 = (_frames(c, src, tmp_path)["blake3"] for c in COMPILERS)
+    ritz0, ritz1 = (_frames(c, src, tmp_path, rllvm)["blake3"] for c in COMPILERS)
     assert ritz1 <= ritz0 * SLACK, f"blake3's frame: ritz0 {ritz0}, ritz1 {ritz1}"
 
 
@@ -400,11 +394,11 @@ pub fn main() -> i32
 @pytest.mark.parametrize("backend", ("rllvm", "clang"))
 @pytest.mark.parametrize("program", ("ALIASING", "DROPS"))
 def test_a_value_built_in_place_is_not_overwritten_or_dropped_early(
-    ritz1_bin, tmp_path, program, backend
+    ritz1_bin, rllvm, tmp_path, program, backend
 ):
     src = tmp_path / f"{program.lower()}.ritz"
     src.write_text(globals()[program])
-    tool, opt = (str(producers.tool("rllvm")), "-O1") if backend == "rllvm" else ("clang", "-O2")
+    tool, opt = (rllvm, "-O1") if backend == "rllvm" else ("clang", "-O2")
     obj = _object(_ll("ritz1", src, tmp_path), tool, [opt, "--target=x86_64-unknown-linux-gnu"])
     exe = tmp_path / "run"
     link = fast_link.clang(["clang", "-nostdlib", "-o", str(exe), str(RITZ_START), str(obj)],
