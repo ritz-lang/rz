@@ -41,7 +41,7 @@
 # AP. Each boot has three CPUs, so under svm lx's vCPUs run from runners
 # off lx's home, the APs before the BSP (vm/runner.ritz runner_cpu), where
 # the kicks and, on netd's AP, the NIC's vectors land; the log has to show
-# a guest entering on an AP.
+# a guest entering on an AP (each boot's `log-vcpus` word logs the entries).
 #
 # /home persists on a fresh qcow2, the machine's second virtio-blk disk; the ESP is its first. The
 # NIC is a virtio-net behind the IOMMU, so the kernel hands it to /bin/netd,
@@ -344,10 +344,12 @@ boot() {
     local name="$1" stage="$2" cpus="${3:-3}"
     local log="$LOGDIR/lx_linux_$name.log"
     : > "$log"
-    # The net stage homes every user spawn on the AP, netd's CPU, so lx's
-    # guest runs where the NIC's vectors and the kicks land.
-    local place=""
-    if [ "$stage" = net ]; then place="place-ap "; fi
+    # `log-vcpus` logs where each vCPU first enters, which the net and
+    # storm checks read. The net stage homes every user spawn on the AP,
+    # netd's CPU, so lx's guest runs where the NIC's vectors and the kicks
+    # land.
+    local place="log-vcpus "
+    if [ "$stage" = net ]; then place="log-vcpus place-ap "; fi
     printf '%s-- stage=%s mirror=%s fixture=%s untrusted=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" "$UNTRUSTED_PORT" > "$ESP/harland/cmdline"
     esp_disk "$ESP" || return 1
     start_mirror "$name"
