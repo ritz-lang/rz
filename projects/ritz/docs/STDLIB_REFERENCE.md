@@ -7394,7 +7394,7 @@ enum TomlValue
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `toml_parse` | `fn(input: StrView) -> Result<TomlDocument, TomlError>` | Parse TOML 1.0 core text: tables, arrays of tables, dotted and quoted keys, inline tables, arrays, basic and literal strings (single- and multi-line, with escapes), decimal/hex/octal/binary integers, floats, booleans and datetimes |
+| `toml_parse` | `fn(input: StrView) -> Result<TomlDocument, TomlError>` | Parse TOML 1.0 core text: tables, arrays of tables, dotted and quoted keys, inline tables, arrays, basic and literal strings (single- and multi-line, with escapes), decimal/hex/octal/binary integers, floats, booleans and datetimes; `Err` with kind `TooDeep` for a value or header more than 256 tables and arrays deep |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

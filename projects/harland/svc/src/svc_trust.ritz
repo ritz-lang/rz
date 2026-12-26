@@ -24,7 +24,8 @@ import ritzlib.time { now }
 import binary_sig { BinaryIndexError, check_binary, sig_path }
 import pkg_chain { ChainError, Policy, TrustedRoots, Verified, trusted_roots_new, verify }
 import pkg_installed {
-    INSTALLED_PATH, Installed, InstalledError, installed_new, parse_installed,
+    INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES, installed_new,
+    parse_installed,
 }
 
 pub const ROOT_DIR: StrView = "/etc/keys/root"
@@ -35,8 +36,6 @@ pub const MAX_BINARY_BYTES: i64 = 67108864
 # More than any signed index verify accepts (pkg_chain's MAX_INDEX_LEN and
 # its envelope).
 pub const MAX_SIGNATURE_BYTES: i64 = 2097152
-# Far past the record of every package a system has.
-pub const MAX_INSTALLED_BYTES: i64 = 1048576
 
 # Why svcd will not start a binary.
 pub enum TrustError
@@ -111,17 +110,20 @@ pub fn check_signed_binary(
         Ok(_) => Ok(())
         Err(e) => Err(TrustError.Binary(e))
 
-# The bytes of the binary at `path`, unchecked: Unreadable or TooLarge, or
-# up to MAX_BINARY_BYTES of them.
+# The bytes of the regular file at `path`, unchecked: Unreadable or TooLarge,
+# or up to MAX_BINARY_BYTES of them.
 pub fn read_binary(path: StrView) -> Result<String, TrustError>
-    match file_size(path)
-        Ok(n) =>
-            if n > MAX_BINARY_BYTES
-                return Err(TrustError.TooLarge(n))
-        Err(e) => return Err(TrustError.Unreadable(e))
-    match read_file(path)
-        Ok(b) => Ok(b)
-        Err(e) => Err(TrustError.Unreadable(e))
+    match read_file_capped(path, MAX_BINARY_BYTES)
+        Ok(bytes) => Ok(bytes)
+        Err(e) =>
+            match e
+                FBig => Err(TrustError.TooLarge(size_past(path, MAX_BINARY_BYTES)))
+                _ => Err(TrustError.Unreadable(e))
+
+# The size of the file at `path`, which was past `max`: at least that much
+# when it can't be told any more.
+fn size_past(path: StrView, max: i64) -> i64
+    file_size(path).unwrap_or(max + 1)
 
 # The bytes of the binary at `path`, read once and checked as `service`'s
 # against `roots` and `installed` at the wall clock's now: the caller starts
@@ -131,14 +133,14 @@ pub fn verify_binary(
 ) -> Result<String, TrustError>
     let binary: String = read_binary(path)?
     let sig: String = sig_path(path)
-    match file_size(sig.as_view())
-        Ok(n) =>
-            if n > MAX_SIGNATURE_BYTES
-                return Err(TrustError.SignatureTooLarge(n))
-        Err(e) => return Err(TrustError.NoSignature(e))
-    let signed: String = match read_file(sig.as_view())
-        Ok(s) => s
-        Err(e) => return Err(TrustError.NoSignature(e))
+    let signed: String = match read_file_capped(sig.as_view(), MAX_SIGNATURE_BYTES)
+        Ok(bytes) => bytes
+        Err(e) =>
+            match e
+                FBig =>
+                    let size: i64 = size_past(sig.as_view(), MAX_SIGNATURE_BYTES)
+                    return Err(TrustError.SignatureTooLarge(size))
+                _ => return Err(TrustError.NoSignature(e))
     let now_s: u64 = now().tv_sec as u64
     let binary_bytes: [u8] = span_from_strview(binary.as_view())
     let signed_bytes: [u8] = span_from_strview(signed.as_view())

@@ -566,17 +566,34 @@ The index is signed with Ed25519 (`cryptosec`) by a release key. `updated`:
 2. refuses a path outside `replaces`, a path that leaves the clone, and a
    file in a state dataset;
 3. refuses a `sequence` at or below the installed one, unless a downgrade
-   was approved on the prompt (§9.2);
+   was approved on the prompt (§9.2), and a file that is not the package's
+   to replace (below);
 4. clones the system and writes each file into the clone once its hash
    holds, and refuses the package on the first mismatch (the clone is
    discarded, nothing half applied);
 5. writes the new installed record into the clone.
 
 **The installed record** is `/etc/packages/installed.toml`: each package's
-name, version and sequence, and for each root key the highest cert sequence
-a package was installed under. It is in the system dataset, so it is always
+name, version, sequence and files, and for each root key the highest cert
+sequence a package was installed under. It is in the system dataset, so it is always
 the record of what that dataset holds, and a rollback takes it back with the
 files. A record that can't be read refuses every package.
+
+**Whose file it is.** Sequences only order the releases of one package, so an
+old, genuinely signed package of another name could put back a file with a
+known hole. Therefore:
+
+- A file belongs to the first package that installed it, for good, a release
+  that stops listing it included. No other package may install it, and
+  approving a downgrade does not change that. There is no way to move a file
+  between packages yet; one that is added must carry its own approval.
+- A file that is there and in no package's record, as everything the image
+  put there is, has an unknown age. Replacing it needs the same approval as
+  a downgrade; from then on it is the package's.
+
+The image ships no record today, so the first update of each program it
+ships needs that approval. An image that records its own packages, with their
+sequences and files, removes the question (S4).
 
 **What is built** (S2, `harland/svc/src`): the index (`pkg_index.ritz`), the
 record (`pkg_installed.ritz`), the install (`pkg_install.ritz`) and the
@@ -706,7 +723,7 @@ was considered and not adopted.
 | Threat | Defence | Residual |
 |---|---|---|
 | A malicious package | Ed25519 over the index, checked first; per-file hashes; writes only into a clone and only to `replaces` paths | A stolen release key, until the root replaces it (no revocation list yet); a stolen root key |
-| A downgrade to a build with a known hole | Rising `sequence`; a downgrade needs its own prompt | A user who approves it |
+| A downgrade to a build with a known hole | Rising `sequence`; a file only its own package replaces (§10); a downgrade, or replacing a file with no record, needs its own prompt | A user who approves it |
 | An update that quietly gains authority | A manifest's added capabilities are shown on the prompt; a never-grantable kind is a parse error | A user who approves without reading |
 | A service that takes another's name | SERVE per name, from its manifest; HANDOVER only svcd's | — |
 | A service that keeps authority after its job ends | Ending a job frees every process's table in it | Grants it made to other jobs, until cascading revoke (ELEVATION.md P1) |

@@ -2,6 +2,7 @@
 # machine whose system is a dataset on a RAM disk (test/support/
 # kernel_system.ritz): a good one lands in the clone and the running system
 # keeps every byte, and anything else is refused by name with no clone left.
+# An old package can't put back a file another package or the image put there.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { mkdir, symlink, unlink }
@@ -27,16 +28,43 @@ const UNTRUSTED: StrView = "signature refused: untrusted-root: the cert's root i
 # Past every write of an install.
 const MANY_WRITES: i64 = 400
 
-# A machine that trusts the DEV root, with an old authd.
+# What dev_machine's system says is installed.
+fn old_record() -> String
+    var out: String = string_new()
+    out.push_str("[[package]]\nname = \"authd\"\nversion = \"0.1\"\n")
+    out.push_str("sequence = 1\nfiles = [\"/bin/authd\"]\n")
+    out
+
+# A machine that trusts the DEV root, with an old authd it has a record of.
 [[test_helper]]
 fn dev_machine() -> KernelSystem
     let root: String = key_fixture("root.pub")
-    let files1: [3]SystemFile = [
+    let record: String = old_record()
+    let files1: [4]SystemFile = [
         SystemFile { path: TOOL, text: "old authd" },
         SystemFile { path: "/bin/ls", text: "ls" },
         SystemFile { path: DEV_ROOT, text: root.as_view() },
+        SystemFile { path: INSTALLED_PATH, text: record.as_view() },
     ]
     kernel_system(@files1)
+
+# A machine whose image put authd there, with no record of it.
+[[test_helper]]
+fn unrecorded_machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files7: [2]SystemFile = [
+        SystemFile { path: TOOL, text: "the image's authd" },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+    ]
+    kernel_system(@files7)
+
+# Package `name` of release `sequence`, signed: `text` at `path`.
+[[test_helper]]
+fn one_file(name: StrView, sequence: i64, path: StrView, text: StrView) -> TestPackage
+    var p: TestPackage = package_new(name, sequence)
+    p.add(path, text, FileMode.Exec)
+    p.sign()
+    p
 
 # Release `sequence` of authd, signed: a new binary and a manifest.
 [[test_helper]]
@@ -76,11 +104,13 @@ fn refuses(m: @&KernelSystem, p: @TestPackage, want: StrView)
     assert not m.has_staged(), "no clone is left"
     assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
 
-# `m` rebooted into its staged clone.
+# `m` rebooted into its staged clone, for good.
 [[test_helper]]
 fn updated(m: @&KernelSystem) -> KernelSystem
     assert m.confirm().is_ok(), "the clone is confirmed"
-    m.rebooted()
+    var next: KernelSystem = m.rebooted()
+    assert next.settle().is_ok(), "its trial is over"
+    next
 
 [[test]]
 fn test_install_puts_a_package_in_the_clone_and_leaves_what_runs() -> i32
@@ -113,7 +143,7 @@ fn test_install_leaves_a_clone_nobody_confirms_to_the_next_boot() -> i32
     var next: KernelSystem = m.rebooted()
     assert next.running.eq("base")
     assert next.text_at(TOOL).eq("old authd")
-    assert next.text_at(INSTALLED_PATH).as_view().is_empty(), "nothing was installed"
+    assert next.text_at(INSTALLED_PATH).eq(old_record().as_view()), "nothing was installed"
     let release3: TestPackage = authd(7)
     installs(@&next, @release3)
     0
@@ -284,6 +314,68 @@ fn test_install_refuses_a_retired_release_key_and_a_damaged_record() -> i32
     refuses(@&damaged, @release13, bad)
     0
 
+# A replayed old package that carried authd's binary under another name.
+[[test]]
+fn test_install_refuses_a_file_another_package_installed() -> i32
+    var m: KernelSystem = dev_machine()
+    let current: TestPackage = authd(7)
+    installs(@&m, @current)
+    var second: KernelSystem = updated(@&m)
+    let replayed: TestPackage = one_file("base", 1, TOOL, "authd 1")
+    let taken: StrView = "/bin/authd belongs to the installed authd"
+    refuses(@&second, @replayed, taken)
+    match install(@&second, @replayed, Downgrade.Approved)
+        Ok(_) =>
+            assert false, "an approved downgrade does not move a file"
+        Err(why) =>
+            assert why.describe().as_view().eq(taken)
+    assert second.text_at(TOOL).eq("new authd")
+    0
+
+# authd 8 no longer lists the manifest authd 7 installed; it is still there.
+[[test]]
+fn test_install_keeps_a_file_its_package_no_longer_lists() -> i32
+    var m: KernelSystem = dev_machine()
+    let seven: TestPackage = authd(7)
+    installs(@&m, @seven)
+    var second: KernelSystem = updated(@&m)
+    let eight: TestPackage = one_file("authd", 8, TOOL, "authd 8")
+    installs(@&second, @eight)
+    var third: KernelSystem = updated(@&second)
+    let other: TestPackage = one_file("base", 1, MANIFEST, "name = \"old\"\n")
+    refuses(@&third, @other, "/etc/services/authd.toml belongs to the installed authd")
+    let nine: TestPackage = authd(9)
+    installs(@&third, @nine)
+    0
+
+[[test]]
+fn test_install_replaces_an_unrecorded_file_only_when_approved() -> i32
+    var m: KernelSystem = unrecorded_machine()
+    let old: TestPackage = one_file("authd", 1, TOOL, "authd 1")
+    refuses(@&m, @old, "/bin/authd is there and in no package's record")
+    assert install(@&m, @old, Downgrade.Approved).is_ok(), "the user said so"
+    var second: KernelSystem = updated(@&m)
+    assert second.text_at(TOOL).eq("authd 1")
+    let next: TestPackage = one_file("authd", 2, TOOL, "authd 2")
+    installs(@&second, @next)
+    0
+
+[[test]]
+fn test_install_adds_a_new_file_beside_unrecorded_ones() -> i32
+    var m: KernelSystem = unrecorded_machine()
+    let netd: TestPackage = one_file("netd", 1, "/bin/netd", "netd")
+    installs(@&m, @netd)
+    0
+
+# Not knowing whether a file is there is not its absence.
+[[test]]
+fn test_install_refuses_when_it_can_not_look_for_a_file() -> i32
+    var m: KernelSystem = unrecorded_machine()
+    let netd: TestPackage = one_file("netd", 1, "/bin/netd", "netd")
+    m.fail_lookups()
+    refuses(@&m, @netd, "/bin/netd could not be looked for (EIO)")
+    0
+
 # A path below a file can't be written: the clone goes, with the file
 # written before it.
 [[test]]
@@ -324,7 +416,7 @@ fn test_install_is_whole_or_absent_at_every_failed_write() -> i32
         if install(@&m, @p, Downgrade.Refused).is_ok()
             let _ = m.confirm()
         var next: KernelSystem = m.rebooted()
-        let recorded: bool = not next.text_at(INSTALLED_PATH).as_view().is_empty()
+        let recorded: bool = not next.text_at(INSTALLED_PATH).eq(old_record().as_view())
         if next.running.eq("base")
             assert next.text_at(TOOL).eq("old authd") and not recorded, "the old system"
         else

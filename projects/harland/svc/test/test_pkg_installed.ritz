@@ -8,7 +8,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import pkg_chain { ReleaseCert }
-import pkg_index { PackageFile, PackageIndex }
+import pkg_index { FileMode, MAX_FILES, PackageFile, PackageIndex }
 import pkg_installed { Installed, installed_new, parse_installed }
 
 const KEY: StrView = "3f74a58f969eabac98bd8906df1cbb7b689321a1912293e3b0cd64a58b063e68"
@@ -18,6 +18,15 @@ fn index_of(name: StrView, sequence: i64) -> PackageIndex
         name: string_from(name), version: string_from("1.0"), sequence: sequence,
         files: vec_new<PackageFile>(),
     }
+
+# Release 1 of `name`, which installs `first` and `second`.
+fn index_with(name: StrView, first: StrView, second: StrView) -> PackageIndex
+    var index: PackageIndex = index_of(name, 1)
+    for path in [first, second]
+        index.files.push(PackageFile {
+            path: string_from(path), digest: [0; 32], mode: FileMode.Data,
+        })
+    index
 
 # A release cert of the root whose key is all `root`.
 fn cert_of(root: u8, sequence: u64) -> ReleaseCert
@@ -91,6 +100,56 @@ fn test_installed_refuses_a_cert_sequence_it_can_not_hold() -> i32
             assert e.describe().as_view().eq("cert sequence 9223372036854775808 is too large")
     0
 
+[[test]]
+fn test_installed_a_file_stays_with_the_package_that_installed_it() -> i32
+    var record: Installed = installed_new()
+    let signed_by: ReleaseCert = cert_of(1, 1)
+    let authd: PackageIndex = index_with("authd", "/bin/authd", "/etc/authd.toml")
+    assert record.record(@authd, @signed_by).is_ok()
+    # A later release with neither file
+    recorded(@&record, "authd", 2, 1, 1)
+    let again: Installed = read_back(@record)
+    let thief: PackageIndex = index_with("base", "/bin/base", "/etc/authd.toml")
+    match again.new_files(@thief)
+        Ok(_) =>
+            assert false, "the file is authd's"
+        Err(e) =>
+            assert e.describe().as_view().eq("/etc/authd.toml belongs to the installed authd")
+    assert record.record(@thief, @signed_by).is_err(), "and is not recorded as base's"
+    assert record.package("base").is_none(), "nor is any of base"
+    let more: PackageIndex = index_with("authd", "/bin/authd", "/bin/authctl")
+    match again.new_files(@more)
+        Ok(found) =>
+            assert found.len() == 1, "authd's own file is not new"
+            assert found[0].eq("/bin/authctl")
+        Err(_) =>
+            assert false, "authd's files are its own"
+    0
+
+# One that read_file_capped would refuse on the next boot is never written.
+[[test]]
+fn test_installed_refuses_to_write_a_record_too_large_to_read() -> i32
+    var record: Installed = installed_new()
+    let signed_by: ReleaseCert = cert_of(1, 1)
+    var long: String = string_new()
+    for _ in 0..200
+        long.push_str("/abc")
+    for name in ["one", "two"]
+        var index: PackageIndex = index_of(name, 1)
+        for i in 0..MAX_FILES
+            var path: String = string_new()
+            format_into(@&path, "/share/{name}{long.as_view()}/{i}")
+            index.files.push(PackageFile { path: path, digest: [0; 32], mode: FileMode.Data })
+        assert record.record(@index, @signed_by).is_ok()
+        if name.eq("one")
+            assert record.text().is_ok(), "one package of the most files fits"
+    match record.text()
+        Ok(_) =>
+            assert false, "two do not"
+        Err(e) =>
+            assert e.describe().as_view().ends_with("bytes of record, past 4194304")
+    0
+
 [[test_helper]]
 fn malformed(text: StrView, want: StrView)
     match parse_installed(text)
@@ -102,6 +161,21 @@ fn malformed(text: StrView, want: StrView)
                 eprint("refused: {why.as_view()}\n")
             assert why.as_view().starts_with(want), "for the expected reason"
 
+# A package with no files and otherwise `fields` is no record.
+[[test_helper]]
+fn bad_field(fields: StrView, want: StrView)
+    var text: String = string_new()
+    format_into(@&text, "[[package]]\nfiles = []\n{fields}")
+    malformed(text.as_view(), want)
+
+# A package whose `files` is `files` is no record.
+[[test_helper]]
+fn bad_files(files: StrView)
+    var text: String = string_new()
+    text.push_str("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n")
+    format_into(@&text, "files = {files}\n")
+    malformed(text.as_view(), "its `files` is not one")
+
 [[test]]
 fn test_installed_refuses_a_damaged_record() -> i32
     malformed("[[package", "not TOML: ")
@@ -109,13 +183,18 @@ fn test_installed_refuses_a_damaged_record() -> i32
     malformed("package = 1\n", "its `package` is not one")
     malformed("package = [1]\n", "its `package` is not one")
     malformed("[[package]]\nname = \"a\"\nversion = \"1\"\n", "its `package` is not one")
-    malformed("[[package]]\nname = \"A\"\nversion = \"1\"\nsequence = 1\n", "its `name`")
-    malformed("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = -1\n", "its `sequence`")
-    malformed("[[package]]\nname = \"a\"\nversion = 1\nsequence = 1\n", "its `version`")
-    let twice: StrView = "[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n"
+    bad_field("name = \"A\"\nversion = \"1\"\nsequence = 1\n", "its `name`")
+    bad_field("name = \"a\"\nversion = \"1\"\nsequence = -1\n", "its `sequence`")
+    bad_field("name = \"a\"\nversion = 1\nsequence = 1\n", "its `version`")
+    let twice: StrView = "[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\nfiles = []\n"
     var text: String = string_from(twice)
     text.push_str(twice)
     malformed(text.as_view(), "its `name` is not one")
+    malformed("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n", "its `package`")
+    bad_files("1")
+    bad_files("[1]")
+    bad_files("[\"/etc/keys/root/a.pub\"]")
+    bad_files("[\"/bin/a\", \"/bin/a\"]")
     malformed("[[root]]\nkey = \"ab\"\ncert_sequence = 1\n", "its `key` is not one")
     malformed("[[root]]\ncert_sequence = 1\n", "its `root` is not one")
     var root: String = string_new()
