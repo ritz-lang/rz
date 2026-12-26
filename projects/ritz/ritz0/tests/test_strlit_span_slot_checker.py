@@ -21,6 +21,7 @@ def types(source: str) -> list:
 
 HOLDER = "struct Holder\n    s: Span<u8>\n\n"
 TAKE = "fn take(s: Span<u8>) -> i64\n    s.len\n\n"
+GENERIC_TAKE = "fn take<T>(s: Span<T>) -> i64\n    s.len\n\n"
 
 
 class TestLiteralFitsSpanU8:
@@ -36,6 +37,10 @@ class TestLiteralFitsSpanU8:
     ])
     def test_slot(self, body):
         assert types(HOLDER + TAKE + "fn main() -> i32\n" + body) == []
+
+    def test_generic_argument_at_written_type_args(self):
+        # `<u8>` makes the callee's `Span<T>` a `Span<u8>` slot.
+        assert types(GENERIC_TAKE + 'fn main() -> i32\n    take<u8>("abc") as i32\n') == []
 
     def test_return(self):
         assert types('fn f() -> Span<u8>\n    return "abcd"\n') == []
@@ -59,6 +64,15 @@ class TestStillRefused:
     def test_other_element_type(self):
         src = 'fn main() -> i32\n    let s: Span<i32> = "abc"\n    0\n'
         assert any("cannot initialize Span<i32> with StrView" in e for e in types(src))
+
+    def test_generic_argument_at_another_element_type(self):
+        src = GENERIC_TAKE + 'fn main() -> i32\n    take<i32>("abc") as i32\n'
+        assert any("expected Span<i32>, got StrView" in e for e in types(src))
+
+    def test_strview_value_into_generic_argument(self):
+        src = (GENERIC_TAKE + 'fn main() -> i32\n    let v: StrView = "abc"\n'
+               '    take<u8>(v) as i32\n')
+        assert any("expected Span<u8>, got StrView" in e for e in types(src))
 
     def test_mixed_tails_judge_the_non_literal(self):
         src = ('fn f(b: bool, v: StrView) -> Span<u8>\n    if b\n        "ab"\n'

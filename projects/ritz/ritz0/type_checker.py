@@ -1112,8 +1112,14 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._error(f"function '{fn_name}' expects {len(fn_sig.params)} arguments, "
                       f"got {len(expr.args)}", expr.span)
         else:
-            # Check argument types
+            # Written type args bind the params' types: `take<u8>(..)`'s
+            # `Span<T>` is a `Span<u8>` slot, which a `"..."` literal fits.
+            written = expr.type_args or ()
+            bound = (TypeSubstitution(dict(zip(fn_sig.type_params, written)))
+                     if written and len(written) == len(fn_sig.type_params) else None)
             for i, (arg, (param_name, param_type)) in enumerate(zip(expr.args, fn_sig.params)):
+                if bound is not None:
+                    param_type = bound.apply(param_type)
                 if i in fn_sig.lent:
                     arg_type = self._check_lent_arg(arg, param_type)
                     arg_types.append(arg_type)

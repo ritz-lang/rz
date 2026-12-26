@@ -15,14 +15,19 @@ parser fills with a name left over from an earlier type (`f: fn(i64) -> i64`
 after `-> @&T`) is not judged by that name.
 """
 
+import os
 import re
+import subprocess
+from pathlib import Path
 
 import pytest
 from test_ref_into_value import COMPILERS, _compile, _run
 from test_table_rows import assert_refusals
+from ritz0_inproc import run_ritz0
 
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
+RITZ_ROOT = Path(__file__).resolve().parents[2]
 MAIN = "\npub fn main() -> i32\n    3\n"
 
 # `^` marks where the error lands: on the name.
@@ -97,6 +102,70 @@ def test_an_unknown_type_name_is_refused(tmp_path, compiler):
     rows = {site: (marked + MAIN, f"unknown type `{re.search(r'\^(\w+)', marked).group(1)}`")
             for site, marked in REFUSED.items()}
     assert_refusals(compiler, tmp_path, rows)
+
+
+# A struct literal's name is a known type that is no struct.  ritz1 built
+# `Bytes {}` of an array alias as an uninitialised alloca.
+NOT_A_STRUCT = {
+    "array_alias": "type Bytes = [4]u8\n\nfn f() -> i32\n    let a = ^Bytes {}\n    0\n",
+    "array_alias_typed": "type Bytes = [4]u8\n\nfn f() -> i32\n    var a: Bytes = ^Bytes {}\n    0\n",
+    "int_alias": "type Id = i32\n\nfn f() -> i32\n    let a = ^Id {}\n    0\n",
+    "enum": "enum E\n    A\n    B\n\nfn f() -> i32\n    let e = ^E {}\n    0\n",
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_struct_literal_of_another_type_is_refused(tmp_path, compiler):
+    rows = {site: (marked + MAIN, f"`{re.search(r'\^(\w+)', marked).group(1)}` is not a struct: a struct literal names a struct")
+            for site, marked in NOT_A_STRUCT.items()}
+    assert_refusals(compiler, tmp_path, rows)
+
+
+# The same rule across an import: the alias is judged by what it names.
+LIB_ALIASES = """\
+pub struct LP
+    a: i32
+    b: i32
+
+pub type LPair = LP
+pub type LPt = LPair
+pub type LBytes = [4]u8
+"""
+
+IMPORTED = {
+    "alias_of_an_alias_of_a_struct": (
+        "import lib_aliases { LPt }\n\nconst R: LPt = LPt { a: 1, b: 6 }\n\n"
+        "pub fn main() -> i32\n    R.b - 6\n", None),
+    "alias_of_an_array": (
+        "import lib_aliases { LBytes }\n\npub fn main() -> i32\n    let a = LBytes {}\n    0\n",
+        ("main.ritz:4:13:", "`LBytes` is not a struct: a struct literal names a struct")),
+}
+
+
+def _compile_with_lib(compiler, work, main_src):
+    """Compile main.ritz beside lib_aliases.ritz; (exit code, stderr)."""
+    work.mkdir()
+    (work / "lib_aliases.ritz").write_text(LIB_ALIASES)
+    (work / "main.ritz").write_text(main_src)
+    env = dict(os.environ, RITZ_PATH=f"{work}:{RITZ_ROOT}", RITZ_CACHE_DIR=str(work / "cas"))
+    out = ["main.ritz", "-o", str(work / "main.ll")]
+    if compiler == "ritz0":
+        proc = run_ritz0(out, cwd=work, env=env, timeout=300)
+    else:
+        proc = subprocess.run([str(RITZ_ROOT / "ritz1" / "build" / compiler)] + out, cwd=work,
+                              env=env, capture_output=True, text=True, timeout=120, check=False)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("case", IMPORTED)
+def test_a_struct_literal_through_an_imported_alias(tmp_path, compiler, case):
+    main_src, refusal = IMPORTED[case]
+    code, out = _compile_with_lib(compiler, tmp_path / case, main_src)
+    if refusal is None:
+        assert code == 0, out
+    else:
+        assert code != 0 and all(part in out for part in refusal), out
 
 
 # One message, naming the type, and no IR: the ticket's clang failure was the
