@@ -126,7 +126,7 @@ A failure in DOOM to RUN also names its step: `FAIL: M6 <STEP>`.
 
 The part `edit`:
 
-  OPEN    `prism-open /tmp/native.txt` at the prompt asks the session to
+  OPEN    `prism-open /home/harland/native.txt` at the prompt asks the session to
           open the file; it launches buddhafinger, the file's app, which
           prismd connects beside the terminal.
   WINDOW  prismd makes (or the WM places) buddhafinger's toplevel, and the
@@ -889,7 +889,7 @@ CHORD_STEPS: tuple[ChordStep, ...] = (
 # editor's window, and the editor's message line on opening a file that is
 # not there yet (its status line is bold, which the decoder does not read).
 EDIT_APP = "buddhafinger"
-EDIT_FILE = "/tmp/native.txt"
+EDIT_FILE = "/home/harland/native.txt"
 # What `ls /home` shows the account the greeter logs in.
 LINUX_HOME = "harland/"
 # Where `linux` installs Alpine for the account the greeter logs in.
@@ -904,7 +904,7 @@ NO_MACHINES = "this login may not make virtual machines"
 SHELL_PID = re.compile(r"PID: (\d+)")
 # A job of the terminal's shell for TRACE (shell_session.py's TRACED): it
 # sleeps long enough for `strace -p` to be typed and attach, then makes calls.
-TRACED_JOB = "rzsh -c 'sleep 10; cd /tmp' &"
+TRACED_JOB = "rzsh -c 'sleep 10; cd /' &"
 JOB_NOTICE = re.compile(r"\[\d+\] (\d+)")
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
@@ -914,7 +914,7 @@ CLIP_WORD = "clipword"
 CLIP_LINE = f"clear; echo {CLIP_WORD}"
 COPY_KEYS = "ctrl-shift-c"
 PASTE_KEYS = "ctrl-shift-v"
-CLIP_FILE = "/tmp/clip.txt"
+CLIP_FILE = "/home/harland/clip.txt"
 # `"+`, whose first key has the new window ask for the clipboard, then `p`
 # once a person would have typed it.
 EDITOR_REGISTER = "shift-apostrophe shift-equal"
@@ -2339,7 +2339,7 @@ def selftest() -> int:
     if missing or source_pad != pad:
         print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
         return EXIT_FAIL
-    listed = ["~> ls /", "bin/  dev/  etc/  home/  run/", "share/  sys/  tmp/  var/", "~>"]
+    listed = ["~> ls /", "bin/  dev/  etc/  home/  run/", "share/  sys/  var/", "~>"]
     more = [listed[0], "usr/", *listed[1:]]
     if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
         print("FAIL: selftest `ls /` of a session's view")
@@ -3303,7 +3303,7 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 # and /src are listed only on an image that has them.
 MOUNTS_COMMAND = "ls /"
 LOGIN_HOME = "/home/harland"
-MOUNTS_NAMES = {"bin/", "etc/", "dev/", "home/", "tmp/", "sys/", "run/", "var/"}
+MOUNTS_NAMES = {"bin/", "etc/", "dev/", "home/", "sys/", "run/", "var/"}
 MOUNTS_OPTIONAL = {"share/", "lib/", "src/"}
 
 

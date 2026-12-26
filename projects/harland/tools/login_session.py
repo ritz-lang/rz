@@ -2,8 +2,9 @@
 """Drive the console login (init's mode=login) over a guest's serial console.
 
     login_session.py LOG TIMEOUT BOOT [--user NAME --password PASSWORD]
-                     [--home new|kept] [--node NAME] [--homeless NAME]
-                     -- QEMU_ARGV...
+                     [--home new|kept] [--node NAME] [--second NAME]
+                     [--homeless NAME] -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a byte at a time). The session:
@@ -52,12 +53,24 @@ shell_session.py does (its Console types a byte at a time). The session:
      through the object store the package's build filled.
  11. BOOT 1: `cp -r` of two big directories of /src/rz into the home, and one
      `rm -rf` removes them.
- 12. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+ 12. $TMPDIR is /home/USER/.cache/tmp/J: empty at login, it takes a file,
+     and the machine's /tmp is not in the session's view.
+ 13. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
- 13. With --homeless, the account NAME (password NAME), whose home its session
+ 14. With --second, the account NAME (password NAME) logs in on the same
+     disk: its own home key and dataset (made or kept as --home says), its
+     ~/diary, its TMPDIR and its logout, while USER's home reads as locked
+     (`Permission denied`). Then USER logs in again: ~/keepsake is there,
+     NAME's home reads as locked, and the logout locks USER's own.
+ 15. With --homeless, the account NAME (password NAME), whose home its session
      cannot enter, logs in all the same: the session says why and that it
      starts in /, `pwd` prints `/`, and `exit` brings `login: ` back.
+
+With --locked the boot is a `mode=shell` one: rzsh holds the whole tree and
+no one has logged in, so what stops it reading a home is the missing key
+alone. Each NAME's home is listed in /home, and its ~/keepsake or ~/diary
+reads as locked and the home does not list.
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
@@ -128,6 +141,15 @@ WORKSPACE_PROGRAM = "rzsh"
 # call lists. The second is copied into the copy of the first.
 BIG_TREES = ("projects/ritz/ritz0/tests", "projects/z8/test/js")
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
+# What --second writes in its home, and every login in its TMPDIR.
+DIARY_TEXT = "jimmys-own-words"
+SCRATCH_TEXT = "scratch-under-the-users-key"
+# A path in a home whose key is not held, and one outside the session's view.
+LOCKED = "Permission denied"
+NOT_IN_VIEW = "Operation not permitted"
+# What the kernel says as a home's key arrives: the home made, or opened.
+MADE = "its own dataset now"
+OPENED = "unlocked"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Processes of the machine, which the login did not start.
 OTHERS = {"init", "resolvd", "authd", "login"}
@@ -163,7 +185,7 @@ def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
     an earlier boot saved it."""
     return {
         "/": ["bin/", "dev/", "etc/", "home/", "lib/", "run/", "share/", "src/", "sys/",
-              "tmp/", "var/"],
+              "var/"],
         "/home": [f"{user}/"],
         "/sys": ["boot/", "cpu/", "mem/", "net/", "pool/", "proc/"],
         "/sys/net": ["links", "procs"],
@@ -228,7 +250,7 @@ def dash_missing(lines: list[str]) -> list[str]:
 
 class Session:
     def __init__(self, con: Console, timeout: float, boot: int, user: str, password: str,
-                 home: str, node: str | None, homeless: str | None):
+                 home: str, node: str | None, second: str | None, homeless: str | None):
         self.boot = boot
         self.keepsake = f"/home/{user}/keepsake"
         self.new_home = home == "new"
@@ -236,6 +258,7 @@ class Session:
         self.user = user
         self.password = password
         self.node = node
+        self.second = second
         self.homeless = homeless
         self.home_key = re.compile(
             rb"\[keys\] /home/%s: key held for job (\d+)" % re.escape(user.encode()))
@@ -474,9 +497,87 @@ class Session:
             self.remove_big_tree()
         self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
                       "reads the file the home's first login wrote")
-
-        self.con.type_line("exit")
         number = job.decode() if job else "?"
+        self.scratch(self.user, number)
+        back = self.log_out(number)
+        if back and self.second is not None:
+            back = self.second_user(self.second)
+        if back and self.homeless is not None:
+            self.check_homeless(self.homeless)
+        return 1 if self.failed else 0
+
+    def refused(self, path: str, why: str, what: str) -> None:
+        self.run_line(f"cat {path}", lambda p: any(why in ln for ln in p), what)
+
+    def scratch(self, user: str, job: str) -> None:
+        """The login's TMPDIR: its own, empty, writable; and no /tmp."""
+        tmp = f"/home/{user}/.cache/tmp/{job}"
+        self.run_line("echo $TMPDIR", lambda p: p == [tmp], "the login's own directory")
+        self.run_line(f"ls {tmp}", lambda p: p == [], "empty at login")
+        self.run_line(f"echo {SCRATCH_TEXT} > {tmp}/note", lambda p: p == [], "takes a file")
+        self.run_line(f"cat {tmp}/note", lambda p: p == [SCRATCH_TEXT], "reads it back")
+        self.refused("/tmp", NOT_IN_VIEW, "the shared /tmp is not in the session's view")
+
+    def log_in(self, user: str, state: str) -> str | None:
+        """Log `user` in at the waiting prompt (the password is the name):
+        the session's job, or None when no shell came."""
+        if not self.check(self.answer(user, user) is not None,
+                          f"login asks for {user}'s password", self.con.buf):
+            return None
+        out = self.expect(PROMPT)
+        started = STARTED.search(out or b"")
+        if not self.check(started is not None, f"{user} logs in to an rzsh prompt",
+                          out or self.con.buf):
+            return None
+        line = f"kfs: /home/{user}: {state}"
+        self.check(line.encode() in out, f"the key opens {user}'s dataset: `{line}`", out)
+        return started.group(1).decode()
+
+    def second_user(self, name: str) -> bool:
+        """`name` in and out, then USER again: each reads his own home and
+        neither reaches the other's. True when `login: ` is back."""
+        diary = f"/home/{name}/diary"
+        job = self.log_in(name, MADE if self.new_home else OPENED)
+        if job is None:
+            return False
+        if self.new_home:
+            self.run_line(f"echo {DIARY_TEXT} > {diary}", lambda p: p == [],
+                          "writes a file in his home")
+        self.run_line(f"cat {diary}", lambda p: p == [DIARY_TEXT], "reads his file")
+        self.refused(self.keepsake, LOCKED,
+                     f"{self.user}'s home reads as locked while he is logged out")
+        self.scratch(name, job)
+        if not self.log_out(job):
+            return False
+        job = self.log_in(self.user, OPENED)
+        if job is None:
+            return False
+        self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
+                      "reads his file after another user's login")
+        self.refused(diary, LOCKED, f"{name}'s home reads as locked after his logout")
+        return self.log_out(job)
+
+    def run_locked(self, users: list[str]) -> int:
+        """A mode=shell boot: the whole tree, and no key."""
+        out = self.expect(PROMPT)
+        if not self.check(out is not None, "mode=shell reaches an rzsh prompt", self.con.buf):
+            return 1
+        self.run_line("ls /home",
+                      lambda p: set(users) <= set(" ".join(p).replace("/", "").split()),
+                      "lists every home by name")
+        for user in users:
+            for name in ("keepsake", "diary"):
+                self.refused(f"/home/{user}/{name}", LOCKED,
+                             "reads as locked with no one logged in")
+            self.run_line(f"ls /home/{user}",
+                          lambda p, user=user: p == [f"ls: cannot open directory '/home/{user}'"],
+                          "does not list while locked")
+        return 1 if self.failed else 0
+
+    def log_out(self, number: str) -> bool:
+        """`exit`: the key is wiped, the home locks, and `login: ` is back
+        (True)."""
+        self.con.type_line("exit")
         wiped = f"[keys] job {number} ended: 1 home key(s) wiped of 1 held".encode()
         out = self.expect(wiped)
         self.check(out is not None, f"the logout wipes the home key: `{wiped.decode()}`",
@@ -487,10 +588,7 @@ class Session:
         out = self.expect(ended)
         self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
         out = self.expect(LOGIN_PROMPT)
-        back = self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
-        if back and self.homeless is not None:
-            self.check_homeless(self.homeless)
-        return 1 if self.failed else 0
+        return self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
 
 
 def main(argv: list[str]) -> int:
@@ -504,6 +602,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--home", choices=("new", "kept"), default="new",
                         help="whether an earlier login made the user's home dataset")
     parser.add_argument("--node", help="the machine name `uname -n` must print")
+    parser.add_argument("--second", metavar="NAME",
+                        help="an account (password NAME) that logs in after USER, on the same disk")
+    parser.add_argument("--locked", metavar="NAME", action="append",
+                        help="a mode=shell boot, in which NAME's home reads as locked")
     parser.add_argument("--homeless", metavar="NAME",
                         help="an account (password NAME) whose home its session cannot enter")
     opts = parser.parse_args(argv[:split])
@@ -533,8 +635,9 @@ def main(argv: list[str]) -> int:
             print(f"FAIL: QEMU never connected its serial port {err.strip()}")
             return 1
         with open(opts.log, "wb") as log:
-            return Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
-                           opts.password, opts.home, opts.node, opts.homeless).run()
+            session = Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
+                              opts.password, opts.home, opts.node, opts.second, opts.homeless)
+            return session.run_locked(opts.locked) if opts.locked else session.run()
     finally:
         if proc.poll() is None:
             proc.kill()
