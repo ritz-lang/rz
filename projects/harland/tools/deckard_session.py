@@ -56,8 +56,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
-    _listing, _ok,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, TYPE_BURST_MAX, before_prompt, _in_order,
+    _lines, _listing, _ok,
 )
 
 HOST = "git.corp.test"
@@ -142,11 +142,30 @@ def _ends(lines: list[str], want: list[str]) -> bool:
     return lines[-len(want):] == want
 
 
+def _batches(paths: list[str], guest_root: str) -> list[list[str]]:
+    """`paths` in order, at most FILES_PER_COMMAND to a batch, each batch's
+    `sha256sum` line short enough to type: with its "\\r", no longer than
+    the guest's TYPE_BURST_MAX-byte line. A path too long for any line goes
+    alone, and typing it fails loudly."""
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    length = len("sha256sum") + 1                    # the line's "\r"
+    for p in paths:
+        more = 1 + len(f"{guest_root}/{p}".encode())  # " " and the name
+        if batch and (len(batch) == FILES_PER_COMMAND or length + more > TYPE_BURST_MAX):
+            batches.append(batch)
+            batch = []
+            length = len("sha256sum") + 1
+        batch.append(p)
+        length += more
+    if batch:
+        batches.append(batch)
+    return batches
+
+
 def checkout_matches(run, want: dict[str, str], guest_root: str, what: str) -> None:
     """The guest's sha256sum of every file against git's checkout."""
-    paths = sorted(want)
-    for i in range(0, len(paths), FILES_PER_COMMAND):
-        batch = paths[i:i + FILES_PER_COMMAND]
+    for batch in _batches(sorted(want), guest_root):
         expect = [f"{want[p]}  {guest_root}/{p}" for p in batch]
         names = " ".join(f"{guest_root}/{p}" for p in batch)
         run(f"sha256sum {names}", f"{what}: {', '.join(batch)} match git's",

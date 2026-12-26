@@ -78,6 +78,19 @@ def _a_guest_that_hung_up_takes_nothing():
     con.type_line("exit")
 
 
+def _deckards_checkout_check_types_long_paths_in_lines_that_fit():
+    """deckard_session.checkout_matches batches paths by bytes: four long
+    names would not fit one line, and every file is still checked once."""
+    import deckard_session
+    want = {f"projects/deckard/lib/object/{'n' * 50}_{i}.ritz": "0" * 64 for i in range(9)}
+    typed: list[str] = []
+    deckard_session.checkout_matches(lambda line, what, check: typed.append(line),
+                                     want, "/tmp/scplike", "clone")
+    assert all(len(line) + 1 <= ss.TYPE_BURST_MAX for line in typed), typed
+    named = [w for line in typed for w in line.split()[1:]]
+    assert sorted(named) == sorted(f"/tmp/scplike/{p}" for p in want)
+
+
 @pytest.mark.unit
 def test_type_bytes_sends_a_burst_at_once_up_to_the_guest_line():
     """One row per case; a failure names each row that failed."""
@@ -87,4 +100,6 @@ def test_type_bytes_sends_a_burst_at_once_up_to_the_guest_line():
         ("a burst longer than the guest line is refused and nothing is sent",
          (_a_burst_longer_than_the_guest_line_is_refused_and_nothing_is_sent,)),
         ("a guest that hung up takes nothing", (_a_guest_that_hung_up_takes_nothing,)),
+        ("deckard's checkout check types long paths in lines that fit",
+         (_deckards_checkout_check_types_long_paths_in_lines_that_fit,)),
     ])

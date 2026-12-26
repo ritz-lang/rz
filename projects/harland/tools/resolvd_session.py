@@ -61,6 +61,7 @@ PROBE = "/test/resolvd_probe"
 # More clients than resolvd's eight wait slots and the kernel's sixteen
 # shared objects: only a freed client makes room for the next.
 MANY_CLIENTS = 10
+CLIENTS_PER_LINE = 5
 CTL = "/bin/resolvctl"
 CONFINE = "/bin/confine"
 
@@ -157,12 +158,17 @@ def main(argv: list[str]) -> int:
             run(f"{PROBE} truncated.test A ; echo $?",
                 "probe TC: status: the answer was truncated, exit 1",
                 lambda ls: (_has(ls, "status: the answer was truncated") and _last(ls, "1")))
-            many = " ; ".join([f"{PROBE} example.test A"] * MANY_CLIENTS)
-            run(f"{many} ; echo $?",
-                f"{MANY_CLIENTS} clients in a row: each answered (closed clients are freed)",
-                lambda ls: (sum(1 for l in ls if "93.184.216.34" in l) == MANY_CLIENTS
-                            and not _has(ls, "resolvd:")
-                            and _last(ls, "0")))
+            # Typed in lines of CLIENTS_PER_LINE, each under the console's
+            # TYPE_BURST_MAX; the clients still come one after another.
+            many = " ; ".join([f"{PROBE} example.test A"] * CLIENTS_PER_LINE)
+            for first in range(0, MANY_CLIENTS, CLIENTS_PER_LINE):
+                last = first + CLIENTS_PER_LINE
+                run(f"{many} ; echo $?",
+                    f"clients {first + 1}-{last} of {MANY_CLIENTS} in a row: each answered "
+                    "(closed clients are freed)",
+                    lambda ls: (sum(1 for line in ls if "93.184.216.34" in line) == CLIENTS_PER_LINE
+                                and not _has(ls, "resolvd:")
+                                and _last(ls, "0")))
             run(f"{PROBE} big.example.test A ; echo $?",
                 "probe big: 40 answers, the truncated UDP answer retried over TCP",
                 lambda ls: (sum(1 for l in ls if l.startswith("answer: big.example.test")) == 40
