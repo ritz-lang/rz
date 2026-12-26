@@ -83,6 +83,8 @@
 # child has exited and None while it runs; kill() stops it, after which
 # wait() is 137 (128 + SIGKILL's 9) on both targets. ritz-lsp's ritz1
 # check polls the child's pipes and try_wait until a deadline, then kills.
+# A child with nothing to read is bounded by wait_timeout(limit): Some(the
+# code) if it exits within `limit`, None, still running, if not.
 #
 # Several at once: wait_any(@&children) sleeps until whichever of them
 # exits first and collects it: Exited { index, code }. A build running -jN
@@ -106,7 +108,8 @@ import ritzlib.fs { access, chdir, cwd, mode_is_dir, stat }
 import ritzlib.term { make_controlling_tty, new_session }
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
-import ritzlib.time { sleep_ms }
+import ritzlib.instant { Instant }
+import ritzlib.time { Duration, sleep_ms }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -413,6 +416,27 @@ impl Child
             Err(_) => pass
         r
 
+    # Sleep until the child exits or `limit` has passed, whichever is
+    # first: Ok(Some(code)) as wait() gives it, the child collected;
+    # Ok(None) when it still runs at the limit, left running and
+    # uncollected for the caller to wait on, kill or stop_group.
+    # Err(Child) once it has been waited for. The looks at the child widen
+    # from 1 ms to 16 ms apart: a quick child is seen soon after it exits,
+    # a long limit costs few wakeups.
+    pub fn wait_timeout(self: @&Child, limit: Duration) -> Result<Option<i32>, Errno>
+        let start: Instant = Instant.now()
+        var slice_ms: i64 = WAIT_TIMEOUT_FIRST_MS
+        loop
+            match self.try_wait()?
+                Some(code) => return Ok(Some(code))
+                None => pass
+            let left_ms: i64 = limit.as_millis() - start.elapsed().as_millis()
+            if left_ms <= 0
+                return Ok(None)
+            sleep_ms(if slice_ms < left_ms then slice_ms else left_ms)
+            if slice_ms < WAIT_TIMEOUT_MAX_SLICE_MS
+                slice_ms = slice_ms * 2
+
     # Stop the child (SIGKILL on Linux; Harland's kill): Ok(()) once it is
     # told; wait() then collects 137. Err(Srch) if it is already collected
     # (on Linux, once its pid could be another process's: nothing is sent).
@@ -444,6 +468,10 @@ impl Child
                 Ok(_) => pass
                 Err(_) => pass
         self.stop()
+
+# Child.wait_timeout's first and widest interval between looks.
+const WAIT_TIMEOUT_FIRST_MS: i64 = 1
+const WAIT_TIMEOUT_MAX_SLICE_MS: i64 = 16
 
 # How long wait_any sleeps between try_wait rounds where Linux has no pidfds.
 const TRY_WAIT_ROUND_MS: i64 = 1

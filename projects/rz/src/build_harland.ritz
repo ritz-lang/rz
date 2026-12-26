@@ -13,7 +13,10 @@
 # this process's stdio, and exits with its code. `clean` removes each
 # package's build/ directory. `test` builds the package, then runs each test
 # file: compiled with --test-table, linked with ritzunit's main, and started
-# with --no-fork. Harland does not isolate a test in a child. A package with
+# with --no-fork. Harland does not isolate a test in a child, so the limit
+# is on the file: a test binary still running after RITZ_TEST_TIMEOUT
+# seconds (180 unset, as on Linux) is stopped with all it started, its file
+# counted failed, and the next file runs. A package with
 # no test files prints "No tests found". `test PROJECT PATTERN... -k EXPR`
 # runs only the files the patterns name and, in each, the tests EXPR selects
 # (src.test_filter), as on Linux. The run ends with each failed file named.
@@ -22,11 +25,13 @@ import ritzlib.fmt
 import ritzlib.fs { is_dir, path_join, remove_dir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_secs }
 import lib.cache { ArtifactStore }
 import lib.manifest { Manifest }
 import lib.manifest_types { Bin, span_at }
@@ -44,10 +49,46 @@ import src.guest_progress { Progress }
 import src.test_discovery { discover_test_files }
 import src.test_filter { TestSelection, check_selection }
 
+# The variable that bounds a test binary's run, in seconds, and its value
+# when unset: build_testrun.py's on Linux.
+const TEST_TIMEOUT_ENV: StrView = "RITZ_TEST_TIMEOUT"
+const TEST_TIMEOUT_DEFAULT_SECS: i64 = 180
+# A week: far past any test, and far inside what a Duration holds.
+const TEST_TIMEOUT_MAX_SECS: i64 = 604800
+
+# Why RITZ_TEST_TIMEOUT gives no limit.
+pub enum LimitError
+    NotSeconds(StrView)     # its text: not whole seconds from 1 to a week
+
+impl LimitError
+    # The refusal as one line.
+    pub fn message(self: @LimitError) -> String
+        var out: String = String.new()
+        match *self
+            NotSeconds(text) =>
+                let name: StrView = TEST_TIMEOUT_ENV
+                let most: i64 = TEST_TIMEOUT_MAX_SECS
+                format_into(@&out, "{name} is '{text}', not whole seconds from 1 to {most}")
+        out
+
+# How long one test binary may run: `setting`, RITZ_TEST_TIMEOUT's value,
+# in seconds, or TEST_TIMEOUT_DEFAULT_SECS when it is unset. Err(NotSeconds)
+# for text that is not 1 to TEST_TIMEOUT_MAX_SECS.
+pub fn test_time_limit(setting: Option<StrView>) -> Result<Duration, LimitError>
+    let text: StrView = match setting
+        Some(t) => t
+        None => return Ok(duration_secs(TEST_TIMEOUT_DEFAULT_SECS))
+    match text.trim().parse_i64()
+        Some(secs) =>
+            if 0 < secs <= TEST_TIMEOUT_MAX_SECS
+                return Ok(duration_secs(secs))
+            Err(LimitError.NotSeconds(text))
+        None => Err(LimitError.NotSeconds(text))
+
 # Build the package at `dir` when it has a Harland target, then run each
 # discovered test file. 0 when the build succeeds and every test passes, or
 # when there are no tests. A failed build returns 1 and does not run tests.
-fn test_package(dir: StrView, jobs: i64, selection: @TestSelection) -> i32
+fn test_package(dir: StrView, jobs: i64, limit: Duration, selection: @TestSelection) -> i32
     let manifest: Manifest = match load(dir)
         Some(m) => m
         None => return 1
@@ -62,7 +103,7 @@ fn test_package(dir: StrView, jobs: i64, selection: @TestSelection) -> i32
             eprint("Error: {e.message().as_view()}\n")
             return 1
     match selection.files(dir, discovered)
-        Ok(files) => run_test_files(@manifest, @tools, @files, jobs, selection.names)
+        Ok(files) => run_test_files(@manifest, @tools, @files, jobs, limit, selection.names)
         Err(e) =>
             eprint("Error: {e.message().as_view()}\n")
             1
@@ -75,10 +116,11 @@ fn has_harland_target(manifest: @Manifest) -> bool
             return true
     manifest.package().libs().len != 0
 
-# Run each test file, the tests `names` selects in each, then name every file
-# that failed. No files is success, with the same line the host prints.
+# Run each test file, the tests `names` selects in each, each binary for at
+# most `limit`, then name every file that failed. No files is success, with
+# the same line the host prints.
 fn run_test_files(manifest: @Manifest, tools: @Toolchain, files: @Vec<String>,
-                  jobs: i64, names: Option<StrView>) -> i32
+                  jobs: i64, limit: Duration, names: Option<StrView>) -> i32
     if files.len == 0
         print("No tests found\n")
         return 0
@@ -86,7 +128,7 @@ fn run_test_files(manifest: @Manifest, tools: @Toolchain, files: @Vec<String>,
     var failed: Vec<StrView> = vec_new<StrView>()
     for i in 0..files.len
         let source: StrView = files[i].as_view()
-        if run_test_file(manifest, tools, source, jobs, name, names) != 0
+        if run_test_file(manifest, tools, source, jobs, limit, name, names) != 0
             failed.push(source)
     let total: i64 = files.len
     if failed.len == 0
@@ -101,9 +143,9 @@ fn run_test_files(manifest: @Manifest, tools: @Toolchain, files: @Vec<String>,
     1
 
 # Plan, build and run one test file with --no-fork, and `-f EXPR` when
-# `names` is Some(EXPR). 0 when it exits 0.
+# `names` is Some(EXPR), for at most `limit`. 0 when it exits 0.
 fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: i64,
-                 name: StrView, names: Option<StrView>) -> i32
+                 limit: Duration, name: StrView, names: Option<StrView>) -> i32
     let plan: Plan = match plan_test_binary(manifest, tools, source)
         Ok(p) => p
         Err(e) =>
@@ -122,7 +164,7 @@ fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: 
             flags.push(expr)
         None => pass
     match run_program_in(manifest.package().dir(), plan.programs[0].as_view(),
-                         span_from_vec<StrView>(@flags))
+                         span_from_vec<StrView>(@flags), limit)
         Ok(code) =>
             if code == 0
                 0
@@ -214,10 +256,15 @@ pub fn cmd_test(args: Args) -> i32
     let dirs: Vec<String> = match chosen_packages(@args)
         Some(d) => d
         None => return 1
+    let limit: Duration = match test_time_limit(env_get(TEST_TIMEOUT_ENV))
+        Ok(l) => l
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return EXIT_USAGE
     let selection: TestSelection = TestSelection.of(@args)
     var status: i32 = 0
     for i in 0..dirs.len
-        let code: i32 = test_package(dirs[i].as_view(), jobs, @selection)
+        let code: i32 = test_package(dirs[i].as_view(), jobs, limit, @selection)
         if code != 0
             status = code
     status
