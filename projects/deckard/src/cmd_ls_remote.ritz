@@ -1,0 +1,130 @@
+# cmd_ls_remote: `deckard ls-remote [--heads] [--tags] [<remote> [<pattern>...]]`.
+#
+# The refs a remote lists, `<id>\t<name>` a line in the server's order, and
+# after each annotated tag the object it peels to as `<name>^{}`, as git
+# prints them. `<remote>` is a configured remote or a URL (the default
+# remote when absent, and only then must the current directory be a
+# repository). `--heads` and `--tags` ask only for branches or tags; a
+# pattern keeps the refs it names in full or whose name ends in
+# `/<pattern>`. A reachable remote is all the room host's probe asks.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.stream { Stream }
+
+import lib.config { ConfigSet }
+import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
+import lib.remote.remote { Remote }
+import lib.transport.dial { Connector }
+import lib.transport.error { TransportError }
+import lib.transport.options { RemoteOptions }
+import lib.transport.remote { GitRemote, open_remote }
+
+import src.cmd_fetch { default_remote, named_remote }
+import src.cmd_output { emit_output, fatal, usage_error }
+import src.cmd_repo { load_global_config, load_user_config, open_context }
+import src.remote_fetch { AGENT, remote_options }
+
+const LS_REMOTE_USAGE: StrView = "deckard ls-remote [--heads] [--tags] [<remote> [<pattern>...]]"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const PEELED_SUFFIX: StrView = "^{}"
+
+# `deckard ls-remote`.
+pub fn run_ls_remote_command<S: Stream>(
+    args: Span<StrView>,
+    start: i64,
+    connector: Connector<S>
+) -> i32
+    var prefixes: Vec<StrView> = vec_new<StrView>()
+    var positional: Vec<StrView> = vec_new<StrView>()
+    for at in start..args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("--heads") or arg.eq("-h")
+            prefixes.push(HEADS_PREFIX)
+        else if arg.eq("--tags") or arg.eq("-t")
+            prefixes.push(TAGS_PREFIX)
+        else if arg.starts_with("-")
+            return usage_error(LS_REMOTE_USAGE)
+        else
+            positional.push(arg)
+
+    let config: ConfigSet = match surrounding_config()
+        Ok(value) => value
+        Err(status) => return status
+    let name: String = if positional.len() > 0
+        string_from(positional[0])
+    else
+        default_remote(@config)
+    let remote: Remote = match named_remote(@config, name.as_view())
+        Some(found) => found
+        None => return 128
+    let options = match remote_options(@config, remote.url())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let req = LsRefsRequest {
+        peel: true,
+        symrefs: false,
+        unborn: false,
+        prefixes: span_from_vec<StrView>(@prefixes),
+    }
+    let refs: Vec<Ref> = match list_remote<S>(remote.url(), options, @req, connector)
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    var out: String = string_new()
+    for i in 0..refs.len()
+        let item: @Ref = @refs[i]
+        if not wanted(item.name.as_view(), @positional)
+            continue
+        let name_text: StrView = item.name.as_view()
+        match item.id
+            Some(id) => format_into(@&out, "{id.to_hex().as_view()}\t{name_text}\n")
+            None => continue
+        match item.peeled
+            Some(id) => format_into(@&out, "{id.to_hex().as_view()}\t{name_text}{PEELED_SUFFIX}\n")
+            None => pass
+    emit_output(out.as_view(), true)
+
+# The configuration a remote's name and options come from: the repository's
+# when there is one here, else the global files alone. Err is the status
+# once the failure is printed.
+fn surrounding_config() -> Result<ConfigSet, i32>
+    let loaded = match open_context()
+        Ok(ctx) => load_user_config(ctx.layout())
+        Err(_) => load_global_config()
+    match loaded
+        Ok(config) => Ok(config)
+        Err(e) => Err(fatal(e.describe().as_view()))
+
+# The refs `url` lists for `req`.
+fn list_remote<S: Stream>(
+    url: StrView,
+    options: RemoteOptions,
+    req: @LsRefsRequest,
+    connector: Connector<S>
+) -> Result<Vec<Ref>, TransportError>
+    var remote: GitRemote<S> = open_remote<S>(url, options, connector)?
+    let server: Capabilities = remote.advertise()?
+    let caps: RequestCaps = match RequestCaps.for_server(@server, AGENT)
+        Ok(value) => value
+        Err(e) => return Err(TransportError.Proto(e))
+    let refs: Vec<Ref> = remote.ls_refs(@server, @caps, req)?
+    remote.close()?
+    Ok(refs)
+
+# True when `name` is kept: there are no patterns, or one is the whole
+# name or the name's tail after a slash. `positional[0]` is the remote.
+fn wanted(name: StrView, positional: @Vec<StrView>) -> bool
+    if positional.len() <= 1
+        return true
+    for i in 1..positional.len()
+        let pattern: StrView = positional[i]
+        if name.eq(pattern)
+            return true
+        let tail_at: i64 = name.len - pattern.len
+        if tail_at > 0 and name.ends_with(pattern) and name.get(tail_at - 1) == '/'
+            return true
+    false

@@ -1,0 +1,244 @@
+# clone_head: the end of every clone, once its refs are in. HEAD names the
+# branch asked for or the one the remote's HEAD names, that branch is made
+# at its fetched commit and tracks its remote twin, refs/remotes/origin/HEAD
+# names it, each move is logged `clone: from <url>`, and the commit is
+# checked out when the clone asks; and the error any clone step gives.
+
+import ritzlib.errno { Errno }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError }
+import lib.object.id { ObjectId }
+import lib.odb.remembered { Remembered }
+import lib.refs { HEADS_PREFIX, HeadValue, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.repo { InitError, RepoError }
+
+import src.checkout_error { CheckoutCmdError }
+import src.checkout_files { move_to }
+import src.cmd_remote { RemoteCmdError, set_local_config }
+import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo }
+import src.fetch_error { FetchCmdError }
+import src.remote_fetch { FetchOutcome }
+
+const ORIGIN: StrView = "origin"
+pub const EMPTY_WARNING: StrView = "warning: You appear to have cloned an empty repository.\n"
+const NO_HEAD: StrView = "warning: remote HEAD refers to nonexistent ref, unable to checkout\n"
+
+# Why a clone failed.
+pub enum CloneError
+    Exists(String)                  # the destination holds files already
+    NoDirectory                     # no directory name can be made from the URL
+    Init(InitError)
+    Io(Errno)
+    Remote(RemoteCmdError)          # origin could not be configured
+    Ctx(CtxError)
+    Db(DbError)
+    Config(ConfigError)
+    Fetch(FetchCmdError)
+    Ref(RefError)
+    Ident(IdentError)
+    Checkout(CheckoutCmdError)
+    NoRemoteBranch(String)          # `-b` names a branch the remote does not have
+    NotLocal(String)                # `--shared` names no repository on this machine
+
+impl CloneError
+    # One sentence naming the failure, for `fatal:`.
+    pub fn describe(self: CloneError) -> String
+        var out: String = string_new()
+        match self
+            Exists(dir) =>
+                let path: StrView = dir.as_view()
+                format_into(@&out, "destination path '{path}' already exists and is not an empty ")
+                out.push_str("directory.")
+            NoDirectory => format_into(@&out, "cannot make a directory name from the URL; name one")
+            Init(e) => out = e.describe()
+            Io(e) => format_into(@&out, "{e.message()}")
+            Remote(e) => out = e.describe()
+            Ctx(e) => out = e.describe()
+            Db(e) => out = e.describe()
+            Config(e) => out = e.describe()
+            Fetch(e) => out = e.describe()
+            Ref(e) => out = e.describe()
+            Ident(e) => out = e.describe()
+            Checkout(e) => out = e.describe()
+            NoRemoteBranch(name) =>
+                format_into(@&out, "Remote branch {name.as_view()} not found in upstream {ORIGIN}")
+            NotLocal(path) =>
+                format_into(@&out, "repository '{path.as_view()}' does not exist")
+        out
+
+# The commit the fetch brought for remote ref `name`.
+pub fn fetched_id(outcome: @FetchOutcome, name: StrView) -> Option<ObjectId>
+    for i in 0..outcome.fetched.len()
+        if outcome.fetched[i].name.as_view().eq(name)
+            return Some(outcome.fetched[i].id)
+    None
+
+pub fn remote_step(done: Result<(), RemoteCmdError>) -> Result<(), CloneError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Remote(e))
+
+# Point HEAD at `branch`, or else where the remote's HEAD points: the
+# branch of that name, tracking its remote twin, checked out when
+# `checkout` asks; or, for a remote with no commits, HEAD on its unborn
+# branch.
+# refs/remotes/origin/HEAD names the remote HEAD's branch when the clone
+# fetched it. Each move is logged `clone: from <url>`.
+pub fn check_out_head(
+    ctx: @RepoContext,
+    outcome: @FetchOutcome,
+    branch: Option<StrView>,
+    action: StrView,
+    remembered: Remembered,
+    checkout: bool
+) -> Result<(), CloneError>
+    let id: ObjectId = match point_head(ctx, outcome, branch, action)?
+        Some(value) => value
+        None => return Ok(())
+    if not checkout
+        return Ok(())
+    var fresh: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Db(e))
+    fresh.adopt_remembered(remembered)
+    let reopened: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Ctx(e))
+    match move_to(@reopened, @&fresh, None, id)
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Checkout(e))
+
+# Write HEAD, the branch and their reflogs as check_out_head describes; the
+# commit to check out, or None when there is none. The repository it opens
+# is closed on return, so the checkout's is the only one mapping the pack.
+fn point_head(
+    ctx: @RepoContext,
+    outcome: @FetchOutcome,
+    branch: Option<StrView>,
+    action: StrView
+) -> Result<Option<ObjectId>, CloneError>
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Db(e))
+    let head_branch_ref: Option<StrView> = remote_head_branch(outcome)
+    let plan: CloneCheckout = clone_checkout(outcome, branch)?
+    let target: Option<StrView> = match @plan.target
+        Some(name) => Some(name.as_view())
+        None => None
+    let id: ObjectId = match plan.id
+        Some(found) => found
+        None =>
+            match target
+                Some(branch_ref) => write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
+                None => pass
+            eprints(if outcome.head_id.is_some() then NO_HEAD else EMPTY_WARNING)
+            return Ok(None)
+    let config = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Config(e))
+    let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Ident(e))
+    let ident: String = who.ident_line()
+    let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: action }
+    match head_branch_ref
+        Some(remote_head) =>
+            match fetched_id(outcome, remote_head)
+                Some(head_id) => name_remote_head(@&repo, remote_head, head_id, @entry)?
+                None => pass
+        None => pass
+    match target
+        Some(branch_ref) =>
+            ref_step(repo.refs.update(branch_ref, id, None, Some(entry)))?
+            write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
+            track_upstream(branch_ref)?
+        None =>
+            write_head(@&repo, HeadValue.Detached(id))?
+    ref_step(repo.refs.append_reflog("HEAD", None, id, @entry))?
+    Ok(Some(id))
+
+# What a clone checks out: the branch HEAD is to name, and its commit.
+pub struct CloneCheckout
+    target: Option<String>          # refs/heads/<name>; None leaves HEAD detached
+    id: Option<ObjectId>            # None when there is no commit to check out
+
+# The branch the remote's HEAD names, when it names one.
+pub fn remote_head_branch(outcome: @FetchOutcome) -> Option<StrView>
+    match @outcome.head_target
+        Some(name) =>
+            if name.as_view().starts_with(HEADS_PREFIX) then Some(name.as_view()) else None
+        None => None
+
+# What a clone of `outcome` checks out: `branch` when it is named, else the
+# remote HEAD's branch. The commit is always one a fetched ref holds, never
+# the ID the server wrote on its HEAD line: that line is not what the fetch
+# verified. Err(NoRemoteBranch) when `branch` was not fetched.
+pub fn clone_checkout(
+    outcome: @FetchOutcome,
+    branch: Option<StrView>
+) -> Result<CloneCheckout, CloneError>
+    match branch
+        Some(name) =>
+            var named: String = string_new()
+            format_into(@&named, "{HEADS_PREFIX}{name}")
+            match fetched_id(outcome, named.as_view())
+                Some(found) => Ok(CloneCheckout { target: Some(named), id: Some(found) })
+                None => Err(CloneError.NoRemoteBranch(string_from(name)))
+        None =>
+            match remote_head_branch(outcome)
+                Some(name) =>
+                    let id: Option<ObjectId> = fetched_id(outcome, name)
+                    Ok(CloneCheckout { target: Some(string_from(name)), id: id })
+                None => Ok(CloneCheckout { target: None, id: fetched_head(outcome) })
+
+# The remote's detached HEAD, when a ref the fetch took holds that commit.
+pub fn fetched_head(outcome: @FetchOutcome) -> Option<ObjectId>
+    let id: ObjectId = match outcome.head_id
+        Some(found) => found
+        None => return None
+    for i in 0..outcome.fetched.len()
+        if outcome.fetched[i].id.same(id)
+            return Some(id)
+    None
+
+# refs/remotes/origin/HEAD naming the remote's branch `branch_ref`, at
+# `id`, logged with `entry`.
+fn name_remote_head(
+    repo: @&Repo,
+    branch_ref: StrView,
+    id: ObjectId,
+    entry: @ReflogEntry
+) -> Result<(), CloneError>
+    let branch: StrView = branch_ref.skip(HEADS_PREFIX.len)
+    var tracking: String = string_new()
+    format_into(@&tracking, "refs/remotes/{ORIGIN}/{branch}")
+    var origin_head: String = string_new()
+    format_into(@&origin_head, "refs/remotes/{ORIGIN}/HEAD")
+    ref_step(repo.refs.write_symbolic(origin_head.as_view(), tracking.as_view()))?
+    ref_step(repo.refs.append_reflog(origin_head.as_view(), None, id, entry))
+
+# The local branch `branch_ref` tracking its remote twin.
+fn track_upstream(branch_ref: StrView) -> Result<(), CloneError>
+    let branch: StrView = branch_ref.skip(HEADS_PREFIX.len)
+    var remote_key: String = string_new()
+    format_into(@&remote_key, "branch.{branch}.remote")
+    remote_step(set_local_config(remote_key.as_view(), ORIGIN))?
+    var merge_key: String = string_new()
+    format_into(@&merge_key, "branch.{branch}.merge")
+    remote_step(set_local_config(merge_key.as_view(), branch_ref))
+
+pub fn write_head(repo: @&Repo, value: HeadValue) -> Result<(), CloneError>
+    ref_step(repo.refs.write_head(@value))
+
+pub fn ref_step(done: Result<(), RefError>) -> Result<(), CloneError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Ref(e))

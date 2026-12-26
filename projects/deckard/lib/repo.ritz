@@ -19,6 +19,7 @@ import ritzlib.fs {
     read_file_capped,
     real_path,
     rename,
+    rmdir,
     write_file,
 }
 import ritzlib.os.pid { process_id }
@@ -68,7 +69,11 @@ const HEAD_PREFIX: StrView = "ref: "
 # The three values a new repository's config holds. git's own `git init`
 # also writes `core.logallrefupdates`, whose default is already true for a
 # non-bare repository, so the value is not needed here.
-const CONFIG_TEXT: StrView = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+const CONFIG_HEAD: StrView = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n"
+const CONFIG_NOT_BARE: StrView = "\tbare = false\n"
+
+# A bare repository's last line, as `git init --bare` writes it.
+const CONFIG_BARE: StrView = "\tbare = true\n"
 
 const DESCRIPTION_TEXT: StrView = "Unnamed repository; edit this file 'description' to name the repository.\n"
 
@@ -129,6 +134,7 @@ pub struct Layout
     worktree: String            # the worktree root
     git_dir: String             # this worktree's own: HEAD, the index, a merge under way
     common_dir: String          # every worktree's: objects, refs, config
+    bare: bool                  # found as a git directory itself: no worktree
 
 impl Layout
     # The worktree root: the directory whose `.git` was found.
@@ -144,6 +150,12 @@ impl Layout
     # `packed-refs`, config, `info/` and `shallow`.
     pub fn common_dir(self: @Layout) -> StrView
         self.common_dir.as_view()
+
+    # True for a repository found as its own git directory rather than as
+    # a worktree's `.git`: it has no worktree, and `worktree()` is the git
+    # directory.
+    pub fn is_bare(self: @Layout) -> bool
+        self.bare
 
     # True in a linked worktree, whose own files are apart from the shared ones.
     pub fn is_linked(self: @Layout) -> bool
@@ -172,22 +184,36 @@ impl InitError
 # The layout of the repository containing the absolute directory `start`:
 # the nearest directory at or above it that holds a `.git`. A `.git`
 # directory is the main worktree's; a `.git` file is followed to a linked
-# worktree's. Either may be a symbolic link to one, which git follows.
-# Err(NotFound) with no `.git` up to the root, and the `.git` file's own
-# Err when one is found that leads to no repository.
+# worktree's. Either may be a symbolic link to one, which git follows. A
+# directory with no `.git` that is a git directory itself is a bare
+# repository, as git finds one. Err(NotFound) with no repository up to the
+# root, and the `.git` file's own Err when one is found that leads to no
+# repository.
 pub fn discover_layout(start: StrView) -> Result<Layout, RepoError>
     var here: StrView = start
     loop
-        let entry: String = path_join(here, GIT_ENTRY)
-        if leads_to_dir(entry.as_view())
-            return layout_of(here, entry)
-        if leads_to_file(entry.as_view())
-            let git_dir: String = read_git_file(entry.as_view())?
-            return layout_of(here, git_dir)
+        match repository_at(here)?
+            Some(layout) => return Ok(layout)
+            None => pass
         let parent: StrView = path_dirname(here)
         if parent.eq(here)
             return Err(RepoError.NotFound)
         here = parent
+
+# The layout of the repository at `dir` itself, the one step of
+# `discover_layout` that looks at a single directory: its `.git`
+# directory or file, or `dir` as a bare repository. Ok(None) when `dir` is
+# neither, and the `.git` file's Err when it leads to no repository.
+pub fn repository_at(dir: StrView) -> Result<Option<Layout>, RepoError>
+    let entry: String = path_join(dir, GIT_ENTRY)
+    if leads_to_dir(entry.as_view())
+        return Ok(Some(layout_of(dir, entry)?))
+    if leads_to_file(entry.as_view())
+        let git_dir: String = read_git_file(entry.as_view())?
+        return Ok(Some(layout_of(dir, git_dir)?))
+    if is_git_dir(dir)
+        return Ok(Some(bare_layout(dir)?))
+    Ok(None)
 
 # The layout of the repository containing the current directory.
 pub fn discover_layout_here() -> Result<Layout, RepoError>
@@ -221,7 +247,22 @@ pub fn common_dir_of(git_dir: StrView) -> Result<String, RepoError>
 
 fn layout_of(worktree: StrView, git_dir: String) -> Result<Layout, RepoError>
     let common_dir: String = common_dir_of(git_dir.as_view())?
-    Ok(Layout { worktree: string_from(worktree), git_dir: git_dir, common_dir: common_dir })
+    Ok(Layout {
+        worktree: string_from(worktree),
+        git_dir: git_dir,
+        common_dir: common_dir,
+        bare: false,
+    })
+
+# The layout of the bare repository whose git directory is `dir`.
+fn bare_layout(dir: StrView) -> Result<Layout, RepoError>
+    let common_dir: String = common_dir_of(dir)?
+    Ok(Layout {
+        worktree: string_from(dir),
+        git_dir: string_from(dir),
+        common_dir: common_dir,
+        bare: true,
+    })
 
 # The git directory the `.git` file at `path` names, as a real path. The
 # name is everything after `gitdir: ` less the line ending, taken from the
@@ -260,7 +301,7 @@ pub fn written_git_dir(path: StrView) -> Result<String, RepoError>
 # True when `dir` holds what git requires of a git directory: a `HEAD` of
 # its own, and `objects` and `refs`, or links to them, in the directory it
 # shares.
-fn is_git_dir(dir: StrView) -> bool
+pub fn is_git_dir(dir: StrView) -> bool
     let head: String = path_join(dir, HEAD_FILE)
     if not is_file(head.as_view())
         return false
@@ -319,16 +360,7 @@ fn write_into(dir: StrView, name: StrView, contents: StrView) -> Result<(), Init
 pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
     if not branch_name_ok(branch)
         return Err(InitError.InvalidBranch(branch))
-    match discover_layout(path)
-        Ok(_) => return Err(InitError.AlreadyRepository)
-        Err(reason) =>
-            match reason
-                NotFound => pass
-                Io(e) => return Err(InitError.Io(e))
-                # A `.git` file that leads nowhere still holds the place.
-                NotAFile | BadGitFile | NoGitFilePath | GitFileTooLarge =>
-                    return Err(InitError.AlreadyRepository)
-                NotARepository | GitFileNotARepository => return Err(InitError.AlreadyRepository)
+    refuse_inside_repository(path)?
 
     if path_exists(path)
         if not is_dir(path)
@@ -344,25 +376,70 @@ pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
         Ok(_) => pass
         Err(e) => return Err(InitError.Io(e))
     defer discard_tree(stage.as_view())
-
-    let objects: String = path_join(stage.as_view(), OBJECTS)
-    let refs: String = path_join(stage.as_view(), REFS)
-    let info: String = path_join(stage.as_view(), INFO)
-    make_dir(stage.as_view(), OBJECTS)?
-    make_dir(objects.as_view(), OBJECTS_INFO)?
-    make_dir(objects.as_view(), OBJECTS_PACK)?
-    make_dir(stage.as_view(), REFS)?
-    make_dir(refs.as_view(), REFS_HEADS)?
-    make_dir(refs.as_view(), REFS_TAGS)?
-    make_dir(stage.as_view(), INFO)?
-
-    var head: String = string_new()
-    format_into(@&head, "{HEAD_PREFIX}{HEADS_PREFIX}{branch}\n")
-    write_into(stage.as_view(), HEAD_FILE, head.as_view())?
-    write_into(stage.as_view(), CONFIG_FILE, CONFIG_TEXT)?
-    write_into(stage.as_view(), DESCRIPTION_FILE, DESCRIPTION_TEXT)?
-    write_into(info.as_view(), EXCLUDE_FILE, EXCLUDE_TEXT)?
-
+    populate(stage.as_view(), branch, CONFIG_NOT_BARE)?
     match rename(stage.as_view(), final_dir.as_view())
         Ok(_) => Ok(())
         Err(e) => Err(InitError.Io(e))
+
+# Err(AlreadyRepository) when `path` is inside a repository, or a `.git`
+# file there leads nowhere, which still holds the place.
+fn refuse_inside_repository(path: StrView) -> Result<(), InitError>
+    match discover_layout(path)
+        Ok(_) => Err(InitError.AlreadyRepository)
+        Err(reason) =>
+            match reason
+                NotFound => Ok(())
+                Io(e) => Err(InitError.Io(e))
+                # A `.git` file that leads nowhere still holds the place.
+                NotAFile | BadGitFile | NoGitFilePath | GitFileTooLarge =>
+                    Err(InitError.AlreadyRepository)
+                NotARepository | GitFileNotARepository => Err(InitError.AlreadyRepository)
+
+# Create a bare repository at `path`, with `HEAD` on `branch`: `path`
+# itself is the git directory, and appears whole or not at all. Err when
+# `path` holds anything but an empty directory, is inside a repository, when
+# `branch` is not a name git accepts under `refs/heads/`, or when a
+# directory or file cannot be written.
+pub fn init_bare_repository(path: StrView, branch: StrView) -> Result<(), InitError>
+    if not branch_name_ok(branch)
+        return Err(InitError.InvalidBranch(branch))
+    refuse_inside_repository(path)?
+    let pid: i32 = process_id()
+    var stage: String = string_from(path)
+    format_into(@&stage, ".deckard-init.{pid}")
+    match mkdir(stage.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(e) => return Err(InitError.Io(e))
+    defer discard_tree(stage.as_view())
+    populate(stage.as_view(), branch, CONFIG_BARE)?
+    if path_exists(path)
+        match rmdir(path)
+            Ok(_) => pass
+            Err(e) => return Err(InitError.Io(e))
+    match rename(stage.as_view(), path)
+        Ok(_) => Ok(())
+        Err(e) => Err(InitError.Io(e))
+
+# Fill the empty git directory `stage`: git's directories, `HEAD` on
+# `branch`, `config` holding `config_text`, the description and the
+# exclude template.
+fn populate(stage: StrView, branch: StrView, bare_line: StrView) -> Result<(), InitError>
+    let objects: String = path_join(stage, OBJECTS)
+    let refs: String = path_join(stage, REFS)
+    let info: String = path_join(stage, INFO)
+    make_dir(stage, OBJECTS)?
+    make_dir(objects.as_view(), OBJECTS_INFO)?
+    make_dir(objects.as_view(), OBJECTS_PACK)?
+    make_dir(stage, REFS)?
+    make_dir(refs.as_view(), REFS_HEADS)?
+    make_dir(refs.as_view(), REFS_TAGS)?
+    make_dir(stage, INFO)?
+
+    var head: String = string_new()
+    format_into(@&head, "{HEAD_PREFIX}{HEADS_PREFIX}{branch}\n")
+    write_into(stage, HEAD_FILE, head.as_view())?
+    var config: String = string_from(CONFIG_HEAD)
+    config.push_str(bare_line)
+    write_into(stage, CONFIG_FILE, config.as_view())?
+    write_into(stage, DESCRIPTION_FILE, DESCRIPTION_TEXT)?
+    write_into(info.as_view(), EXCLUDE_FILE, EXCLUDE_TEXT)

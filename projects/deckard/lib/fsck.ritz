@@ -17,7 +17,7 @@
 # prints nor ends the program. `exit_status` gives git's exit code, and the
 # dangling findings do not raise it, as `git fsck --no-dangling` does not.
 
-import ritzlib.fs { list_dir, path_join }
+import ritzlib.fs { is_dir, list_dir, path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
@@ -33,6 +33,7 @@ import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, ObjectError, ObjectKind, hash_object }
 import lib.object.tag { TagObject, parse_tag }
 import lib.object.tree { FileMode, Tree, parse_tree }
+import lib.odb.alternates { alternate_dirs }
 import lib.odb.loose { LooseStore }
 import lib.odb.packed { PackedStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
@@ -272,12 +273,11 @@ fn inspect_loose(store: @LooseStore, id: ObjectId, buf: @&ObjectBuf,
                     return
     check_object(store.hash_kind(), id, @obj, Origin.Loose, report, found)
 
-# Walk every loose object under `objects/xx/`, decoding and hashing it.
-fn scan_loose(store: @LooseStore, git_dir: StrView, report: @&FsckReport,
+# Walk every loose object under `<root>/xx/`, decoding and hashing it.
+fn scan_loose(store: @LooseStore, root: StrView, report: @&FsckReport,
               found: @&Inventory)
     let kind: HashKind = store.hash_kind()
-    let root: String = objects_dir(git_dir)
-    let dirs: Vec<String> = match list_dir(root.as_view())
+    let dirs: Vec<String> = match list_dir(root)
         Ok(value) => value
         Err(_) => return
 
@@ -286,7 +286,7 @@ fn scan_loose(store: @LooseStore, git_dir: StrView, report: @&FsckReport,
         let dir_name: StrView = dirs[i].as_view()
         if dir_name.len != HEX_FANOUT
             continue
-        let sub: String = path_join(root.as_view(), dir_name)
+        let sub: String = path_join(root, dir_name)
         let names: Vec<String> = match list_dir(sub.as_view())
             Ok(value) => value
             Err(_) => continue
@@ -408,24 +408,37 @@ fn read_shallow(git_dir: StrView, kind: HashKind) -> Result<IdSet, FsckError>
     Ok(ids)
 
 # Check a repository opened at `git_dir`: every pack against its index, every
-# object loose and packed, and reachability from `tips`. The caller supplies
-# the ref tips; this library does not read refs. A pack that fails to open is
-# a finding, and the packs that open are still checked.
+# object loose and packed, its own and those its alternates name, and
+# reachability from `tips`. The caller supplies the ref tips; this library
+# does not read refs. A pack that fails to open is a finding, and the packs
+# that open are still checked.
 pub fn fsck(git_dir: StrView, kind: HashKind, tips: Span<ObjectId>) -> Result<FsckReport, FsckError>
-    let loose: LooseStore = match LooseStore.open(git_dir, kind)
+    let own: String = objects_dir(git_dir)
+    if not is_dir(own.as_view())
+        return Err(FsckError.NotARepository)
+    let borrowed: Vec<String> = match alternate_dirs(own.as_view())
         Ok(value) => value
-        Err(_) => return Err(FsckError.NotARepository)
+        Err(e) => return Err(FsckError.PackDirectory(e))
+    var dirs: Vec<String> = vec_new<String>()
+    dirs.push(own)
+    for i in 0..borrowed.len()
+        dirs.push(borrowed[i].clone())
 
     var report: FsckReport = FsckReport.new()
     var found: Inventory = Inventory.with_shallow(read_shallow(git_dir, kind)?)
-    let named: Vec<ObjectId> = check_packs(git_dir, kind, @&report)
     var packed: IdSet = IdSet.new()
-    for i in 0..named.len
-        packed.add(named.get(i))
-    let packs: PackedStore = match PackedStore.open_skipping_broken(git_dir, kind)
-        Ok(value) => value
-        Err(e) => return Err(FsckError.PackDirectory(e))
-    scan_loose(@loose, git_dir, @&report, @&found)
-    scan_packed(@packs, kind, @&report, @&found)
+    for d in 0..dirs.len()
+        let root: StrView = dirs[d].as_view()
+        let loose: LooseStore = match LooseStore.at(root, kind)
+            Ok(value) => value
+            Err(_) => return Err(FsckError.NotARepository)
+        let named: Vec<ObjectId> = check_packs(root, kind, @&report)
+        for i in 0..named.len
+            packed.add(named.get(i))
+        let packs: PackedStore = match PackedStore.at_skipping_broken(root, kind)
+            Ok(value) => value
+            Err(e) => return Err(FsckError.PackDirectory(e))
+        scan_loose(@loose, root, @&report, @&found)
+        scan_packed(@packs, kind, @&report, @&found)
     walk(@found, @packed, tips, @&report)
     Ok(report)

@@ -1,0 +1,130 @@
+# clone_args: what `deckard clone`'s command line asks for, and the
+# directory a URL clones into by default.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.proto.fetch { Deepen }
+
+import src.deepen_args { DeepenArgs, DeepenCommand }
+
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const GIT_SUFFIX: StrView = ".git"
+const BRANCH_EQUALS: StrView = "--branch="
+const CLONE_USAGE: [3]StrView = [
+    "usage: deckard clone [--depth <n>] [--shallow-since <date>] [--[no-]single-branch]\n",
+    "                     [-b <branch>] [--bare] <url> [<directory>]\n",
+    "   or: deckard clone --shared [--no-checkout] <path> [<directory>]\n",
+]
+
+# What the clone's options ask for.
+pub struct CloneOptions
+    deepen: Option<Deepen>
+    single_branch: bool             # fetch one branch, and the tags that point into it
+    branch: Option<StrView>         # the branch to check out, not the remote HEAD's
+    bare: bool                      # the directory is the git directory; nothing checked out
+    shared: bool                    # borrow a local source's objects through alternates
+    checkout: bool                  # check HEAD's commit out
+
+# The options and the arguments after them, or the exit status once the
+# failure is printed.
+pub struct CloneArgs
+    options: CloneOptions
+    positional: Vec<StrView>
+
+pub fn parse_clone_args(args: Span<StrView>, start: i64) -> Result<CloneArgs, i32>
+    var shallow: DeepenArgs = DeepenArgs.new()
+    var single: Option<bool> = None
+    var branch: Option<StrView> = None
+    var bare: bool = false
+    var shared: bool = false
+    var checkout: bool = true
+    var positional: Vec<StrView> = vec_new<StrView>()
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if not arg.starts_with("-")
+            positional.push(arg)
+            at += 1
+        else if arg.eq("--single-branch")
+            single = Some(true)
+            at += 1
+        else if arg.eq("--bare")
+            bare = true
+            at += 1
+        else if arg.eq("--shared") or arg.eq("-s")
+            shared = true
+            at += 1
+        else if arg.eq("--no-checkout") or arg.eq("-n")
+            checkout = false
+            at += 1
+        else if arg.eq("--no-single-branch")
+            single = Some(false)
+            at += 1
+        else if arg.eq("--branch") or arg.eq("-b")
+            if at + 1 >= args.len
+                return Err(clone_usage())
+            branch = Some(args.get(at + 1))
+            at += 2
+        else if arg.starts_with(BRANCH_EQUALS)
+            branch = Some(arg.skip(BRANCH_EQUALS.len))
+            at += 1
+        else
+            at += take_deepen(@&shallow, args, at)?
+    let deepen: Option<Deepen> = match shallow.deepen()
+        Ok(value) => value
+        Err(text) =>
+            eprint("fatal: {text.as_view()}\n")
+            return Err(EXIT_FATAL)
+    if shared and (deepen.is_some() or bare)
+        return Err(clone_usage())
+    let options = CloneOptions {
+        deepen: deepen,
+        single_branch: single.unwrap_or(shallow.deepens()),
+        branch: branch,
+        bare: bare,
+        shared: shared,
+        checkout: checkout and not bare,
+    }
+    Ok(CloneArgs { options: options, positional: positional })
+
+# How many arguments the shallow option at `args[at]` spans, or the exit
+# status once usage or the bad value is printed.
+fn take_deepen(shallow: @&DeepenArgs, args: Span<StrView>, at: i64) -> Result<i64, i32>
+    match shallow.take(args, at, DeepenCommand.Clone)
+        Ok(step) =>
+            match step
+                Taken(n) => Ok(n)
+                Other => Err(clone_usage())
+        Err(text) =>
+            eprint("fatal: {text.as_view()}\n")
+            Err(EXIT_FATAL)
+
+pub fn clone_usage() -> i32
+    for line in CLONE_USAGE
+        eprints(line)
+    EXIT_USAGE
+
+# The directory git clones `url` into: the last path component, without a
+# `.git` suffix or trailing slashes, or the host when there is no path.
+pub fn clone_directory(url: StrView) -> Option<String>
+    var text: StrView = url
+    while text.ends_with("/")
+        text = text.take(text.len - 1)
+    if text.ends_with(GIT_SUFFIX)
+        text = text.take(text.len - GIT_SUFFIX.len)
+    while text.ends_with("/")
+        text = text.take(text.len - 1)
+    let slash: i64 = text.rfind("/")
+    let last: StrView = if slash < text.len then text.skip(slash + 1) else text
+    let colon: i64 = last.rfind(":")
+    let name: StrView = if colon < last.len then last.skip(colon + 1) else last
+    if name.is_empty() or name.eq(".") or name.eq("..")
+        return None
+    Some(string_from(name))

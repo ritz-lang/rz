@@ -185,14 +185,16 @@ def guest_commit(run, repo: str, name: str) -> tuple[str, list[str]]:
     return head, _diff_of(shown[:-1])
 
 
-def pushed_as_committed(verdict, bare: str, head: str, diff: list[str], name: str) -> None:
-    """Host git's view of what the guest pushed: a sound repository whose main
-    is the guest's commit, with the guest's diff and modes."""
+def pushed_as_committed(verdict, bare: str, head: str, diff: list[str], name: str,
+                        branch: str = "main") -> None:
+    """Host git's view of what the guest pushed: a sound repository whose
+    `branch` is the guest's commit, with the guest's diff and modes."""
     fsck = git_status("-C", bare, "fsck", "--strict")
     verdict(fsck.returncode == 0, f"{name} push: host git fsck --strict passes on the served repository",
             fsck.stdout + fsck.stderr)
-    ref = git_status("-C", bare, "rev-parse", "refs/heads/main").stdout.strip()
-    verdict(head != "" and ref == head, f"{name} push: the served main is the guest's HEAD", f"{ref} != {head}")
+    ref = git_status("-C", bare, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip()
+    verdict(head != "" and ref == head, f"{name} push: the served {branch} is the guest's HEAD",
+            f"{ref} != {head}")
     raw = git_status("-C", bare, "diff-tree", "-r", "--no-commit-id", ref).stdout
     changes = {}
     for line in raw.splitlines():
