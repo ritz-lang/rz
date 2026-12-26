@@ -2,16 +2,148 @@
 #
 # The listener binds port 0 and the test reads the port back from the
 # kernel: picking a free port and then binding it races another process onto
-# the same number.
+# the same number. The cases that run two tasks hold both ends of one
+# loopback connection: the stream under test in one task, its peer in the
+# other.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.async.runtime { Runtime, deadline_in, pause, readable_by }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.instant { Instant }
 import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
 
 import lib.stream { Stream, StreamError }
 import lib.tcp { TcpStream }
+
+# How long the peer's task holds back before it sends or drains, and how
+# often the task beside a bounded read ticks.
+const HEAD_START_MS: i64 = 20
+const TICK_MS: i64 = 5
+
+# The bound of the read no peer answers, and the most that read may take on
+# a busy host.
+const READ_BOUND_MS: i32 = 200
+const READ_BOUND_LIMIT_MS: i64 = 3000
+
+# More than a loopback connection buffers while its peer reads nothing, and
+# how long the draining peer waits for more before it calls the write dead.
+const BIG_WRITE: i64 = 16777216
+const DRAIN_CHUNK: i64 = 65536
+const DRAIN_STALL_MS: i64 = 5000
+
+# The bound of a connect no listener answers, how many connects are made at
+# a listener whose queue holds fewer, and the most they may take together on
+# a busy host. The kernel's own retries of a connect run for minutes.
+const CONNECT_BOUND_MS: i32 = 100
+const CONNECTS_AT_A_FULL_QUEUE: i32 = 8
+const CONNECT_BOUND_LIMIT_MS: i64 = 10000
+
+# The byte a large write carries at `offset`, so its peer can tell a lost or
+# reordered byte.
+const PATTERN_PERIOD: i64 = 251
+
+# A TcpStream and the accepted socket at the other end of its connection.
+struct Loopback
+    client: TcpStream
+    server: Socket
+
+# Both ends of a new connection to a loopback listener, or None when the
+# host refuses one.
+fn loopback() -> Option<Loopback>
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return None
+    defer listener.close()
+    if listener.bind("127.0.0.1", 0).is_err()
+        return None
+    let port: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(_) => return None
+    if listener.listen(1).is_err()
+        return None
+    let client: TcpStream = match await TcpStream.connect("127.0.0.1", port)
+        Ok(c) => c
+        Err(_) => return None
+    match listener.accept()
+        Ok(server) => Some(Loopback { client: client, server: server })
+        Err(_) => None
+
+# What the two tasks of a case tell each other and the test.
+struct Shared
+    done: bool          # the stream's task has finished its read or write
+    was_waiting: bool   # it had not when the peer's task made its move
+    ticks: i32          # how often the peer's task ran meanwhile
+
+fn shared_new() -> Shared
+    Shared { done: false, was_waiting: false, ticks: 0 }
+
+fn pattern_byte(offset: i64) -> u8
+    (offset % PATTERN_PERIOD) as u8
+
+fn is_again(e: StreamError) -> bool
+    match e
+        Failed(errno) =>
+            match errno
+                Again => true
+                _ => false
+        Closed => false
+
+async fn read_then_done(
+    stream: @&TcpStream, buf: [u8], shared: @&Shared
+) -> Result<i64, StreamError>
+    let got: Result<i64, StreamError> = await stream.read(buf)
+    shared.done = true
+    got
+
+async fn write_then_done(
+    stream: @&TcpStream, data: [u8], shared: @&Shared
+) -> Result<(), StreamError>
+    let wrote: Result<(), StreamError> = await stream.write_all(data)
+    shared.done = true
+    wrote
+
+# Send `text` from `peer` once `head_start` has passed: true when it went.
+async fn send_after(peer: @&Socket, text: StrView, head_start: Duration, shared: @&Shared) -> bool
+    await pause(head_start)
+    shared.was_waiting = not shared.done
+    peer.send_str(text).is_ok()
+
+async fn tick_until_done(shared: @&Shared)
+    while not shared.done
+        await pause(duration_ms(TICK_MS))
+        shared.ticks += 1
+
+# Read `want` patterned bytes from `peer`, starting once `head_start` has
+# passed: how many arrived, each the byte written at its offset, or None
+# when one was not, or the stream ended or went quiet before the last.
+async fn drain_after(
+    peer: @Fd, want: i64, head_start: Duration, shared: @&Shared
+) -> Option<i64>
+    await pause(head_start)
+    shared.was_waiting = not shared.done
+    var chunk: Vec<u8> = vec_zeroed<u8>(DRAIN_CHUNK)
+    var total: i64 = 0
+    while total < want
+        let stalled_at: Instant = deadline_in(duration_ms(DRAIN_STALL_MS))
+        let more: bool = await readable_by(peer, stalled_at)
+        if not more
+            return None
+        let n: i64 = match peer.read(span_from_vec<u8>(@chunk))
+            Ok(k) => k
+            Err(_) => return None
+        if n == 0
+            return None
+        for i in 0..n
+            if chunk[i] != pattern_byte(total + i)
+                return None
+        total += n
+    Some(total)
 
 [[test]]
 fn test_tcp_stream_carries_bytes_both_ways() -> i32
@@ -37,7 +169,7 @@ fn test_tcp_stream_carries_bytes_both_ways() -> i32
             assert false, "listen"
             return 4
 
-    var client: TcpStream = match TcpStream.connect("127.0.0.1", port)
+    var client: TcpStream = match await TcpStream.connect("127.0.0.1", port)
         Ok(c) => c
         Err(_) =>
             assert false, "connect to the listener"
@@ -50,7 +182,7 @@ fn test_tcp_stream_carries_bytes_both_ways() -> i32
             assert false, "accept"
             return 6
 
-    match client.write_all("ping")
+    match await client.write_all("ping")
         Ok(_) => pass
         Err(_) =>
             assert false, "client write"
@@ -72,7 +204,7 @@ fn test_tcp_stream_carries_bytes_both_ways() -> i32
             return 9
 
     var reply: [4]u8 = [0, 0, 0, 0]
-    let r: i64 = match client.read(@reply)
+    let r: i64 = match await client.read(@reply)
         Ok(k) => k
         Err(_) =>
             assert false, "client read"
@@ -105,7 +237,7 @@ fn test_connect_timeout_reaches_a_listener() -> i32
             assert false, "listen"
             return 4
 
-    match TcpStream.connect_timeout("127.0.0.1", port, 2000)
+    match await TcpStream.connect_timeout("127.0.0.1", port, 2000)
         Ok(_) =>
             pass
         Err(_) =>
@@ -115,6 +247,51 @@ fn test_connect_timeout_reaches_a_listener() -> i32
         Ok(_) => pass
         Err(_) =>
             return 6
+    0
+
+fn is_timed_out(e: StreamError) -> bool
+    match e
+        Failed(errno) =>
+            match errno
+                TimedOut => true
+                _ => false
+        Closed => false
+
+# A listener that accepts nothing completes a connection only while its
+# queue has room. The kernel drops every later SYN, so a connect after that
+# is neither answered nor refused: its bound is all that ends it.
+[[test]]
+fn test_connect_timeout_gives_up_on_a_listener_that_never_answers() -> i32
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "listener socket"
+            return 1
+    defer listener.close()
+    assert listener.bind("127.0.0.1", 0).is_ok(), "bind 127.0.0.1:0"
+    let port: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "read the bound port"
+            return 2
+    assert listener.listen(1).is_ok(), "listen"
+
+    var queued: Vec<TcpStream> = vec_new<TcpStream>()
+    var gave_up: i32 = 0
+    let started: Instant = Instant.now()
+    for attempt in 0..CONNECTS_AT_A_FULL_QUEUE
+        let before: Instant = Instant.now()
+        match await TcpStream.connect_timeout("127.0.0.1", port, CONNECT_BOUND_MS)
+            Ok(stream) => queued.push(stream)
+            Err(e) =>
+                assert is_timed_out(e), "an unanswered connect is Failed(TimedOut)"
+                let waited_ms: i64 = before.elapsed().as_millis()
+                assert waited_ms >= CONNECT_BOUND_MS as i64, "the connect waited its whole bound"
+                gave_up += 1
+    let took_ms: i64 = started.elapsed().as_millis()
+
+    assert gave_up > 0, "the full queue left a connect unanswered"
+    assert took_ms < CONNECT_BOUND_LIMIT_MS, "the bound, not the kernel's retries, ended each"
     0
 
 [[test]]
@@ -140,7 +317,7 @@ fn test_set_timeout_bounds_a_stalled_read() -> i32
             assert false, "listen"
             return 4
 
-    var client: TcpStream = match TcpStream.connect("127.0.0.1", port)
+    var client: TcpStream = match await TcpStream.connect("127.0.0.1", port)
         Ok(c) => c
         Err(_) =>
             assert false, "connect"
@@ -150,19 +327,172 @@ fn test_set_timeout_bounds_a_stalled_read() -> i32
         Err(_) =>
             assert false, "accept"
             return 6
-    match client.set_timeout(100)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "set the timeout"
-            return 7
+    client.set_timeout(100)
 
     # The server sends nothing and keeps the connection open, so a read
-    # without the timeout would block forever.
+    # without the timeout would wait forever.
     var buf: [4]u8 = [0, 0, 0, 0]
-    match client.read(@buf)
+    match await client.read(@buf)
         Ok(_) =>
             return 8
         Err(_) =>
             pass
     server.close()
+    0
+
+# ============================================================================
+# Waits that leave the thread to other tasks
+# ============================================================================
+
+[[test]]
+fn test_tcp_read_parks_while_another_task_runs() -> i32
+    var pair: Loopback = match loopback()
+        Some(p) => p
+        None =>
+            assert false, "a connected loopback pair"
+            return 1
+    var shared: Shared = shared_new()
+    var reply: [4]u8 = [0, 0, 0, 0]
+    var rt: Runtime = Runtime.new()
+    var reading = read_then_done(@&pair.client, @reply, @&shared)
+    var sending = send_after(@&pair.server, "pong", duration_ms(HEAD_START_MS), @&shared)
+    rt.spawn(@&reading)
+    rt.spawn(@&sending)
+    let ran: bool = rt.run_spawned().is_ok()
+    let got: Result<i64, StreamError> = await reading
+    let sent: bool = await sending
+    pair.server.close()
+
+    assert ran, "both tasks run to their ends"
+    assert shared.was_waiting, "the read was still waiting when the other task sent"
+    assert sent, "the other task sent while the read waited"
+    match got
+        Ok(n) =>
+            assert n == 4, "the read ends with the four bytes sent"
+        Err(_) =>
+            assert false, "the read ends with bytes, not an error"
+    assert reply[0] == 'p', "first byte"
+    assert reply[3] == 'g', "last byte"
+    0
+
+[[test]]
+fn test_tcp_read_bound_runs_out_while_another_task_runs() -> i32
+    var pair: Loopback = match loopback()
+        Some(p) => p
+        None =>
+            assert false, "a connected loopback pair"
+            return 1
+    pair.client.set_timeout(READ_BOUND_MS)
+    var shared: Shared = shared_new()
+    var buf: [4]u8 = [0, 0, 0, 0]
+    var rt: Runtime = Runtime.new()
+    var reading = read_then_done(@&pair.client, @buf, @&shared)
+    var ticking = tick_until_done(@&shared)
+    rt.spawn(@&reading)
+    rt.spawn(@&ticking)
+    let started: Instant = Instant.now()
+    let ran: bool = rt.run_spawned().is_ok()
+    let took_ms: i64 = started.elapsed().as_millis()
+    let got: Result<i64, StreamError> = await reading
+    pair.server.close()
+
+    assert ran, "both tasks run to their ends"
+    match got
+        Ok(_) =>
+            assert false, "the peer sent nothing"
+        Err(e) =>
+            assert is_again(e), "a bound that runs out is Failed(Again)"
+    assert took_ms >= READ_BOUND_MS as i64, "the read waited its whole bound"
+    assert took_ms < READ_BOUND_LIMIT_MS, "the bound, not the peer, ended the read"
+    assert shared.ticks >= 5, "the other task ran while the read waited"
+    0
+
+[[test]]
+fn test_tcp_write_larger_than_the_socket_buffers_ends_once_the_peer_drains_it() -> i32
+    var pair: Loopback = match loopback()
+        Some(p) => p
+        None =>
+            assert false, "a connected loopback pair"
+            return 1
+    var data: Vec<u8> = vec_zeroed<u8>(BIG_WRITE)
+    for i in 0..BIG_WRITE
+        data[i] = pattern_byte(i)
+    let peer: Fd = fd_borrow(pair.server.raw())
+    var shared: Shared = shared_new()
+    var rt: Runtime = Runtime.new()
+    var writing = write_then_done(@&pair.client, span_from_vec<u8>(@data), @&shared)
+    var draining = drain_after(@peer, BIG_WRITE, duration_ms(HEAD_START_MS), @&shared)
+    rt.spawn(@&writing)
+    rt.spawn(@&draining)
+    let ran: bool = rt.run_spawned().is_ok()
+    let wrote: Result<(), StreamError> = await writing
+    let drained: Option<i64> = await draining
+    pair.server.close()
+
+    assert ran, "both tasks run to their ends"
+    assert shared.was_waiting, "the write outgrew the buffers and waited for the peer"
+    assert wrote.is_ok(), "the write ends once the peer has drained it"
+    match drained
+        Some(total) =>
+            assert total == BIG_WRITE, "every byte arrived"
+        None =>
+            assert false, "the peer read every byte, each in its place"
+    0
+
+# ============================================================================
+# The edges of the API
+# ============================================================================
+
+[[test]]
+fn test_tcp_read_into_an_empty_buffer_does_not_wait() -> i32
+    var pair: Loopback = match loopback()
+        Some(p) => p
+        None =>
+            assert false, "a connected loopback pair"
+            return 1
+    # The peer sends nothing, so a read that waited for it would never end.
+    var none: [1]u8 = [0]
+    let all: [u8] = @none
+    let got: Result<i64, StreamError> = await pair.client.read(all[0..0])
+    pair.server.close()
+    match got
+        Ok(n) =>
+            assert n == 0, "no room, no bytes"
+        Err(_) =>
+            assert false, "an empty read is not an error"
+    0
+
+[[test]]
+fn test_from_socket_makes_the_socket_non_blocking() -> i32
+    let sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a socket"
+            return 1
+    let raw: Fd = fd_borrow(sock.raw())
+    assert not raw.is_nonblocking().unwrap_or(true), "socket_tcp gives a blocking socket"
+    let stream: TcpStream = match TcpStream.from_socket(sock)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an open socket becomes a stream"
+            return 2
+    assert raw.is_nonblocking().unwrap_or(false), "the stream's socket does not block"
+    0
+
+[[test]]
+fn test_from_socket_refuses_a_closed_socket() -> i32
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a socket"
+            return 1
+    assert sock.close().is_ok(), "close it"
+    match TcpStream.from_socket(sock)
+        Ok(_) =>
+            assert false, "a closed socket is no stream"
+        Err(e) =>
+            match e
+                Failed(_) => pass
+                Closed =>
+                    assert false, "the refusal names the errno"
     0

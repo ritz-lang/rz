@@ -146,3 +146,46 @@ def test_an_undeclared_future_type_is_an_unknown_name(compiler, tmp_path):
     assert proc.returncode != 0, f"{compiler} accepted `fetch_Future`: {proc.stderr[-2000:]}"
     out = proc.stdout + proc.stderr
     assert "fetch_Future" in out, out[-2000:]
+
+
+# An async method's generated names are the same two suffixes on the method's
+# flattened fn name, the symbol its constructor has (LANGUAGE_SPEC §16.4):
+# `Counter_bump__<key>$Future` and `Counter_bump__<key>$poll`.  A user's own
+# `Counter_bump_poll` beside it is another name.  ritz0's row: ritz1's half of
+# async methods has its own.
+_METHOD = """\
+struct Counter
+    base: i32
+
+impl Counter
+    pub async fn bump(self: @&Counter, by: i32) -> i32
+        self.base += by
+        self.base
+
+trait Source
+    async fn next(self: @&Self) -> i32
+
+impl Source for Counter
+    async fn next(self: @&Counter) -> i32
+        self.base
+
+fn Counter_bump_poll(x: i32) -> i32
+    x * 2
+
+pub fn main() -> i32
+    var c: Counter = Counter { base: 1 }
+    let a: i32 = await c.bump(4)
+    let b: i32 = await c.next()
+    a + b + Counter_bump_poll(3)
+"""
+
+
+def test_a_methods_generated_names_are_on_its_flattened_fn(tmp_path):
+    assert _run("ritz0", tmp_path, _METHOD) == 16
+    ir = (tmp_path / "t.ll").read_text()
+    for flat in (r"Counter_bump__[0-9a-f]{16}", r"Counter_next__[0-9a-f]{16}"):
+        ctor = re.search(rf'define [^@]*@"({flat})"\(', ir)
+        assert ctor, f"no constructor named {flat}"
+        name = re.escape(ctor.group(1))
+        assert re.search(rf'define [^@]*@"{name}\$poll"\(', ir), f"no {ctor.group(1)}$poll"
+        assert re.search(rf'{name}\$Future" = type', ir), f"no {ctor.group(1)}$Future"

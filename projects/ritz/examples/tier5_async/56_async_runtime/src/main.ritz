@@ -1,18 +1,19 @@
-# 56_async_runtime: Test io_uring-backed async runtime
+# 56_async_runtime: file I/O through an io_uring, one operation at a time
 #
-# This tests the async runtime module which provides io_uring integration
-# for performing actual async I/O operations.
+# IoUring's read, write and close each submit one operation on the ring and
+# return with its result (ritzlib.uring). A program that wants a ring without
+# a task scheduler uses these.
 #
 # Tests:
-# 1. Runtime initialization and cleanup
-# 2. File read via runtime
-# 3. File write via runtime
-# 4. Round-trip write/read test
-# 5. Global runtime convenience functions
+# 1. Ring setup and teardown
+# 2. File read through the ring
+# 3. File write through the ring
+# 4. Round-trip write/read on one ring
+# 5. Close through the ring
 
 import ritzlib.process { process_id }
 import ritzlib.io
-import ritzlib.async.runtime
+import ritzlib.uring
 import ritzlib.result
 import ritzlib.errno { Errno }
 import ritzlib.str
@@ -22,6 +23,8 @@ import ritzlib.span
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_new }
 import ritzlib.fd { Fd, fd_open, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC }
+
+const RING_ENTRIES: i32 = 256
 
 # "$TMPDIR/<stem>_<pid>.txt"; TMPDIR unset, empty or overlong means /tmp.
 # Concurrent runs of this binary -- two gates on one host, or two stages of
@@ -48,41 +51,41 @@ fn create_test_file(path: @String) -> Result<Fd, Errno>
 fn open_test_file(path: @String) -> Result<Fd, Errno>
     fd_open(path.as_view(), O_RDONLY, 0)
 
-# Runtime.new failed: say why; the test fails.
-fn no_runtime(e: Errno) -> bool
-    print("FAIL: Runtime.new: {e.name()}\n")
+# IoUring.new failed: say why; the test fails.
+fn no_ring(e: Errno) -> bool
+    print("FAIL: IoUring.new: {e.name()}\n")
     false
 
-# Runtime.new failed with the test file `f` open: close it, and fail.
-fn no_runtime_closing(f: @&Fd, e: Errno) -> bool
+# IoUring.new failed with the test file `f` open: close it, and fail.
+fn no_ring_closing(f: @&Fd, e: Errno) -> bool
     f.close()
-    no_runtime(e)
+    no_ring(e)
 
 # ============================================================================
-# Test 1: Runtime initialization
+# Test 1: Ring setup and teardown
 # ============================================================================
 
-fn test_runtime_init() -> bool
-    print("test_runtime_init... ")
+fn test_ring_init() -> bool
+    print("test_ring_init... ")
 
-    var rt: Runtime = match Runtime.new()
+    var ring: IoUring = match IoUring.new(RING_ENTRIES)
         Ok(r) => r
-        Err(e) => return no_runtime(e)
+        Err(e) => return no_ring(e)
 
-    rt.destroy()
+    ring.destroy()
     print("OK\n")
     return true
 
 # ============================================================================
-# Test 2: Read file via runtime
+# Test 2: Read a file through the ring
 # ============================================================================
 
-fn test_runtime_read() -> bool
-    print("test_runtime_read... ")
+fn test_ring_read() -> bool
+    print("test_ring_read... ")
 
     # Create test file
-    let test_file: String = scratch_path("ritz_runtime_read_test")
-    let test_data: StrView = "Hello from runtime!"
+    let test_file: String = scratch_path("ritz_ring_read_test")
+    let test_data: StrView = "Hello from the ring"
     let test_len: i32 = 19
 
     # Write directly first
@@ -99,24 +102,24 @@ fn test_runtime_read() -> bool
         print("FAIL: write failed\n")
         return false
 
-    # Now read via runtime
-    var rt: Runtime = match Runtime.new()
+    # Now read through the ring
+    var ring: IoUring = match IoUring.new(RING_ENTRIES)
         Ok(r) => r
-        Err(e) => return no_runtime(e)
+        Err(e) => return no_ring(e)
 
     var rf: Fd = match open_test_file(@test_file)
         Ok(opened) => opened
         Err(_) =>
             print("FAIL: could not open test file for reading\n")
-            rt.destroy()
+            ring.destroy()
             return false
 
     var buf: [64]u8
-    let bytes_read: i64 = match rt.read(@rf, Span<u8> { ptr: (@buf[0]), len: (64) as i64 }, 0)
+    let bytes_read: i64 = match ring.read(@rf, @buf, 0)
         Ok(n) => n
         Err(_) => -1
     rf.close()
-    rt.destroy()
+    ring.destroy()
 
     if bytes_read != test_len as i64
         print("FAIL: expected {test_len as i64} bytes, got {bytes_read}\n")
@@ -135,14 +138,14 @@ fn test_runtime_read() -> bool
     return true
 
 # ============================================================================
-# Test 3: Write file via runtime
+# Test 3: Write a file through the ring
 # ============================================================================
 
-fn test_runtime_write() -> bool
-    print("test_runtime_write... ")
+fn test_ring_write() -> bool
+    print("test_ring_write... ")
 
-    let test_file: String = scratch_path("ritz_runtime_write_test")
-    let test_data: StrView = "Runtime write test!"
+    let test_file: String = scratch_path("ritz_ring_write_test")
+    let test_data: StrView = "A ring's write test"
     let test_len: i32 = 19
 
     # Create/open file
@@ -152,16 +155,16 @@ fn test_runtime_write() -> bool
             print("FAIL: could not create test file\n")
             return false
 
-    var rt: Runtime = match Runtime.new()
+    var ring: IoUring = match IoUring.new(RING_ENTRIES)
         Ok(r) => r
-        Err(e) => return no_runtime_closing(@&f, e)
+        Err(e) => return no_ring_closing(@&f, e)
 
-    # Write via runtime
-    let bytes_written: i64 = match rt.write(@f, Span<u8> { ptr: (test_data.ptr), len: (test_len) as i64 }, 0)
+    # Write through the ring
+    let bytes_written: i64 = match ring.write(@f, test_data.as_bytes(), 0)
         Ok(n) => n
         Err(_) => -1
     f.close()
-    rt.destroy()
+    ring.destroy()
 
     if bytes_written != test_len as i64
         print("FAIL: expected to write {test_len as i64} bytes, wrote {bytes_written}\n")
@@ -199,49 +202,49 @@ fn test_runtime_write() -> bool
 # Test 4: Round-trip write/read test
 # ============================================================================
 
-fn test_runtime_roundtrip() -> bool
-    print("test_runtime_roundtrip... ")
+fn test_ring_roundtrip() -> bool
+    print("test_ring_roundtrip... ")
 
-    let test_file: String = scratch_path("ritz_runtime_roundtrip")
+    let test_file: String = scratch_path("ritz_ring_roundtrip")
     let test_data: StrView = "Round trip test data 12345!"
     let test_len: i32 = 27
 
-    var rt: Runtime = match Runtime.new()
+    var ring: IoUring = match IoUring.new(RING_ENTRIES)
         Ok(r) => r
-        Err(e) => return no_runtime(e)
+        Err(e) => return no_ring(e)
 
     # Write
     var wf: Fd = match create_test_file(@test_file)
         Ok(opened) => opened
         Err(_) =>
             print("FAIL: could not create test file\n")
-            rt.destroy()
+            ring.destroy()
             return false
 
-    let bytes_written: i64 = match rt.write(@wf, Span<u8> { ptr: (test_data.ptr), len: (test_len) as i64 }, 0)
+    let bytes_written: i64 = match ring.write(@wf, test_data.as_bytes(), 0)
         Ok(n) => n
         Err(_) => -1
     wf.close()
 
     if bytes_written != test_len as i64
         print("FAIL: write failed\n")
-        rt.destroy()
+        ring.destroy()
         return false
 
-    # Read back using same runtime
+    # Read back on the same ring
     var rf: Fd = match open_test_file(@test_file)
         Ok(opened) => opened
         Err(_) =>
             print("FAIL: could not open for read\n")
-            rt.destroy()
+            ring.destroy()
             return false
 
     var buf: [64]u8
-    let bytes_read: i64 = match rt.read(@rf, Span<u8> { ptr: (@buf[0]), len: (64) as i64 }, 0)
+    let bytes_read: i64 = match ring.read(@rf, @buf, 0)
         Ok(n) => n
         Err(_) => -1
     rf.close()
-    rt.destroy()
+    ring.destroy()
 
     if bytes_read != test_len as i64
         print("FAIL: read size mismatch\n")
@@ -259,13 +262,13 @@ fn test_runtime_roundtrip() -> bool
     return true
 
 # ============================================================================
-# Test 5: Close via runtime
+# Test 5: Close through the ring
 # ============================================================================
 
-fn test_runtime_close() -> bool
-    print("test_runtime_close... ")
+fn test_ring_close() -> bool
+    print("test_ring_close... ")
 
-    let test_file: String = scratch_path("ritz_runtime_close_test")
+    let test_file: String = scratch_path("ritz_ring_close_test")
 
     # Create a file
     var f: Fd = match create_test_file(@test_file)
@@ -274,16 +277,16 @@ fn test_runtime_close() -> bool
             print("FAIL: could not create test file\n")
             return false
 
-    var rt: Runtime = match Runtime.new()
+    var ring: IoUring = match IoUring.new(RING_ENTRIES)
         Ok(r) => r
-        Err(e) => return no_runtime_closing(@&f, e)
+        Err(e) => return no_ring_closing(@&f, e)
 
-    # Close via runtime: it takes the Fd, so `f` can't be used after this.
-    let closed: bool = rt.close(f).is_ok()
-    rt.destroy()
+    # The ring's close takes the Fd, so `f` can't be used after this.
+    let closed: bool = ring.close(f).is_ok()
+    ring.destroy()
 
     if not closed
-        print("FAIL: Runtime.close returned Err\n")
+        print("FAIL: IoUring.close returned Err\n")
         return false
 
     # Note: File cleanup skipped (unlink not implemented)
@@ -291,72 +294,36 @@ fn test_runtime_close() -> bool
     return true
 
 # ============================================================================
-# Test 6: Global runtime
-# ============================================================================
-
-fn test_global_runtime() -> bool
-    print("test_global_runtime... ")
-
-    let rt: @&Runtime = match get_runtime()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
-    rt.next_user_data = 4242
-
-    # Should be the same runtime again: the mark made through the first
-    # reference is seen through the second.
-    let rt2: @&Runtime = match get_runtime()
-        Ok(r) => r
-        Err(e) => return no_global_runtime(e)
-    let same: bool = rt2.next_user_data == 4242
-    cleanup_runtime()
-    if not same
-        print("FAIL: get_runtime returned a different runtime\n")
-        return false
-
-    print("OK\n")
-    return true
-
-# get_runtime failed after it had once succeeded: clean up, and fail.
-fn no_global_runtime(e: Errno) -> bool
-    cleanup_runtime()
-    no_runtime(e)
-
-# ============================================================================
 # Main
 # ============================================================================
 
 pub fn main() -> i32
-    print("=== async runtime (io_uring) tests ===\n")
+    print("=== io_uring one-operation tests ===\n")
 
     var passed: i32 = 0
     var failed: i32 = 0
 
-    if test_runtime_init()
+    if test_ring_init()
         passed += 1
     else
         failed += 1
 
-    if test_runtime_read()
+    if test_ring_read()
         passed += 1
     else
         failed += 1
 
-    if test_runtime_write()
+    if test_ring_write()
         passed += 1
     else
         failed += 1
 
-    if test_runtime_roundtrip()
+    if test_ring_roundtrip()
         passed += 1
     else
         failed += 1
 
-    if test_runtime_close()
-        passed += 1
-    else
-        failed += 1
-
-    if test_global_runtime()
+    if test_ring_close()
         passed += 1
     else
         failed += 1

@@ -20,9 +20,9 @@ import cryptosec.ca_store { CaStore }
 import cryptosec.tls13_stream {
     Read, TlsError, TlsStream, Write, tls_stream_connect,
 }
-import dns.system { lookup_host }
+import dns.system { host_lookup }
 import http.client { Client, client_new }
-import http.message { HttpError, Method, Request }
+import http.message { HttpError, Method, Request, Response }
 import http.stream { Stream, StreamError }
 import http.tcp { TcpStream }
 
@@ -59,8 +59,8 @@ struct Pipe
     tcp: TcpStream
 
 impl Read for Pipe
-    fn read(self: @&Pipe, buf: [u8]) -> Result<i64, Errno>
-        match self.tcp.read(buf)
+    async fn read(self: @&Pipe, buf: [u8]) -> Result<i64, Errno>
+        match await self.tcp.read(buf)
             Ok(n) => Ok(n)
             Err(why) =>
                 match why
@@ -68,8 +68,8 @@ impl Read for Pipe
                     StreamError.Failed(e) => Err(e)
 
 impl Write for Pipe
-    fn write_all(self: @&Pipe, data: [u8]) -> Result<(), Errno>
-        match self.tcp.write_all(data)
+    async fn write_all(self: @&Pipe, data: [u8]) -> Result<(), Errno>
+        match await self.tcp.write_all(data)
             Ok(_) => Ok(())
             Err(why) =>
                 match why
@@ -87,13 +87,13 @@ struct HttpsConn
     tls_error: String
 
 impl Stream for HttpsConn
-    fn read(self: @&HttpsConn, buf: [u8]) -> Result<i64, StreamError>
-        match self.inner.read(buf)
+    async fn read(self: @&HttpsConn, buf: [u8]) -> Result<i64, StreamError>
+        match await self.inner.read(buf)
             Ok(n) => Ok(n)
             Err(e) => Err(note_tls(self, e))
 
-    fn write_all(self: @&HttpsConn, data: [u8]) -> Result<(), StreamError>
-        match self.inner.write(data)
+    async fn write_all(self: @&HttpsConn, data: [u8]) -> Result<(), StreamError>
+        match await self.inner.write(data)
             Ok(_) => Ok(())
             Err(e) => Err(note_tls(self, e))
 
@@ -133,9 +133,9 @@ pub struct MessagesReply
 
 impl MessagesReply
     # The next piece of the body, None once it is whole.
-    pub fn next(self: @&MessagesReply) -> Result<Option<String>, NetError>
+    pub async fn next(self: @&MessagesReply) -> Result<Option<String>, NetError>
         var buf: Vec<u8> = vec_new<u8>()
-        let n: i64 = match self.client.read_body(@&buf)
+        let n: i64 = match await self.client.read_body(@&buf)
             Ok(got) => got
             Err(e) => return Err(http_failed(@self.client, e))
         if n == 0
@@ -143,9 +143,9 @@ impl MessagesReply
         Ok(Some(string_from_bytes(span_from_vec<u8>(@buf))))
 
     # The rest of the body, whole.
-    pub fn rest(self: @&MessagesReply) -> Result<String, NetError>
+    pub async fn rest(self: @&MessagesReply) -> Result<String, NetError>
         var buf: Vec<u8> = vec_new<u8>()
-        match self.client.read_body_all(@&buf)
+        match await self.client.read_body_all(@&buf)
             Ok(_) => Ok(string_from_bytes(span_from_vec<u8>(@buf)))
             Err(e) => Err(http_failed(@self.client, e))
 
@@ -153,12 +153,12 @@ impl MessagesReply
 # read the response's head: the body is read from the reply. Any status is Ok, a
 # 4xx the caller reports. A dropped connection is tried again; a refusal
 # from the server is not.
-pub fn post_messages(
+pub async fn post_messages(
     origin: @ApiOrigin, token: StrView, body: StrView
 ) -> Result<MessagesReply, NetError>
     var attempt: i64 = 0
     loop
-        match post_once(origin, token, body)
+        match await post_once(origin, token, body)
             Ok(reply) => return Ok(reply)
             Err(err) =>
                 let shown: String = err.describe()
@@ -167,9 +167,9 @@ pub fn post_messages(
                 if not retry or attempt >= POST_ATTEMPTS
                     return Err(rehome(shown))
 
-fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<MessagesReply, NetError>
-    let ip: String = resolve(origin)?
-    let tls: TlsStream<Pipe> = open_tls(origin, ip.as_view())?
+async fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<MessagesReply, NetError>
+    let ip: String = (await resolve(origin))?
+    let tls: TlsStream<Pipe> = (await open_tls(origin, ip.as_view()))?
     var client = client_new(HttpsConn { inner: tls, tls_error: string_new() })
     var req: Request = Request.new(Method.Post, PATH)
     let host: String = origin.host_header()
@@ -189,10 +189,10 @@ fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<Messag
     if not req.set_body(body.as_bytes())
         return Err(NetError.Http(string_from("out of memory")))
     let body_len: i64 = body.len
-    match client.send(@req)
+    match await client.send(@req)
         Ok(_) => pass
         Err(e) => return Err(http_failed_at(@client, e, "send", body_len))
-    let resp = match client.receive()
+    let resp: Response = match await client.receive()
         Ok(got) => got
         Err(e) => return Err(http_failed_at(@client, e, "recv", body_len))
     let status: i64 = resp.status() as i64
@@ -246,7 +246,7 @@ fn rehome(shown: String) -> NetError
 
 # The IPv4 address to dial, as text. An IP literal host is not looked up;
 # TcpStream dials IPv4 only, so an IPv6 one is refused.
-fn resolve(origin: @ApiOrigin) -> Result<String, NetError>
+async fn resolve(origin: @ApiOrigin) -> Result<String, NetError>
     match origin.address
         Some(ip) =>
             match ip
@@ -255,7 +255,7 @@ fn resolve(origin: @ApiOrigin) -> Result<String, NetError>
                     let why: String = string_from("an IPv6 address is not supported")
                     return Err(NetError.Connect(why))
         None => pass
-    match lookup_host(origin.host)
+    match await host_lookup(origin.host)
         Ok(addrs) =>
             var i: i64 = 0
             while i < addrs.len()
@@ -266,27 +266,26 @@ fn resolve(origin: @ApiOrigin) -> Result<String, NetError>
             Err(NetError.Lookup(string_from("no IPv4 address")))
         Err(e) => Err(NetError.Lookup(e.describe()))
 
-fn dial(ip: StrView, port: u16) -> Result<TcpStream, NetError>
-    match TcpStream.connect_timeout(ip, port as i32, TIMEOUT_MS)
+async fn dial(ip: StrView, port: u16) -> Result<TcpStream, NetError>
+    match await TcpStream.connect_timeout(ip, port as i32, TIMEOUT_MS)
         Ok(conn) =>
             var tcp: TcpStream = conn
-            match tcp.set_timeout(TIMEOUT_MS)
-                Ok(_) => Ok(tcp)
-                Err(e) => Err(NetError.Connect(e.describe()))
+            tcp.set_timeout(TIMEOUT_MS)
+            Ok(tcp)
         Err(e) => Err(NetError.Connect(e.describe()))
 
 # A verified TLS connection. A missing trust store, a bad chain, a hostname
 # mismatch, or an expired certificate stops the call. The bearer is not sent
 # on an unverified socket. `tls_stream_connect_insecure` is for tests of the
 # record layer, not for this client.
-fn open_tls(origin: @ApiOrigin, ip: StrView) -> Result<TlsStream<Pipe>, NetError>
-    let tcp: TcpStream = dial(ip, origin.port)?
+async fn open_tls(origin: @ApiOrigin, ip: StrView) -> Result<TlsStream<Pipe>, NetError>
+    let tcp: TcpStream = (await dial(ip, origin.port))?
     let roots: CaStore = match CaStore.load_system()
         Ok(store) => store
         Err(e) =>
             let why: String = e.describe()
             return Err(NetError.Tls(why))
-    match tls_stream_connect(Pipe { tcp: tcp }, origin.host, roots)
+    match await tls_stream_connect(Pipe { tcp: tcp }, origin.host, roots)
         Ok(stream) => Ok(stream)
         Err(e) => Err(tls_failed(e))
 

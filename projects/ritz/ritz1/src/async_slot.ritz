@@ -1,0 +1,590 @@
+# ritz1/src/async_slot.ritz - who owns a move-only value an async fn holds
+#
+# A local or by-value param of an async fn lives in a field of the fn's
+# future, which the poll reaches through a pointer: the emitter's drop flags
+# and Sema's move check follow a binding of the fn being compiled, and see
+# neither.  This module gives such a value an owner the two can follow.
+#
+# A slot is a field of the future that holds a move-only struct or enum by
+# value: a param, a local the machine keeps across states, an await's stored
+# result, the fn's result.  Beside it the future has `__live$<name>: bool`,
+# true while the slot holds a value.  The future does not own a slot through
+# its fields (StructField.unowned): its generated `Drop` drops the live ones.
+#
+#   - a store sets the flag; a store over a live named slot drops the old
+#     value first (`<T>$put`);
+#   - a mention that moves the value out is `<T>$take(@slot, @flag)`, a
+#     call: its result is a temporary, which the emitter moves or drops as it
+#     does any call's;
+#   - where the source's scope ends the lowering runs a deferred
+#     `if flag { <T>$take(..) }`, in the reverse order of declaration and
+#     on every exit, so a slot drops where an ordinary fn's local does.
+#
+# Which mentions move is async_moves' to say.  A move-only local the machine
+# does not keep is a local of the poll, and the emitter's own: one declared
+# in a statement that runs whole (no await, jump or return in it), where the
+# emitter's scope ends are the source's.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import async_ast
+import async_scan
+import ownership       # own_type_is_move_only_in
+import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+
+# ---------------------------------------------------------------------------
+# What is a slot
+# ---------------------------------------------------------------------------
+
+# The live flag of slot `name`.
+pub fn ao_live_name(name: StrView) -> StrView
+    compile_join2("__live$", name)
+
+pub fn ao_move_only(lower: *AsyncLower, ty: StrView) -> bool
+    own_type_is_move_only_in(lower.ctx, lower.module, null, ty)
+
+# Whether `l` holds what a slot holds: a struct or enum by value that some
+# drop must run for.  Not a future, which drops what it holds itself.
+pub fn ao_slot_type(lower: *AsyncLower, l: *AlLocal) -> bool
+    if l.ty != TypeKind.Struct or l.lent or l.type_name.len <= 0
+        return false
+    if al_ends_with(l.type_name, "$Future")
+        return false
+    ao_move_only(lower, l.type_name)
+
+# The slot named `name`: a param or local, or a field the machine added.
+# None when `name` is no slot.
+pub fn ao_slot(a: *AlFn, name: StrView) -> Option<*AlLocal>
+    match al_local_find(a, name)
+        Some(l) =>
+            return if l.slot then Some(l) else None
+        None => pass
+    var x: *AlLocal = a.extra
+    while x != null
+        if al_eq(x.name, name)
+            return if ao_slot_type(a.lower, x) then Some(x) else None
+        x = x.next
+    None
+
+# The fn's own local or param a mention of `name` reads; None for a name an
+# arm or a `for` binds, which is no local's.
+pub fn ao_local(a: *AlFn, name: StrView) -> Option<*AlLocal>
+    match al_rename_of(a, name)
+        Some(r) =>
+            if r.local == null
+                return None
+        None => pass
+    al_local_find(a, name)
+
+# The slot a mention of `name` in the body reads: a named one the poll
+# reaches through `self$`.
+pub fn ao_named(a: *AlFn, name: StrView) -> Option<*AlLocal>
+    match ao_local(a, name)
+        Some(l) =>
+            if l.slot and not l.loaded
+                return Some(l)
+        None => pass
+    None
+
+fn ao_runs_whole(s: *Stmt) -> bool
+    if s.kind == StmtKind.For and s.for_end == null
+        # A `for` over an iterable is never split: with no await it runs
+        # whole, whatever returns from inside it.
+        return al_await_in_stmt(s).is_none()
+    al_await_in_stmt(s).is_none() and al_jump_in_stmt(s).is_none() and not al_return_in_stmt(s, ReturnScan.Any)
+
+# Whether the lowering runs a `match`'s arms whole (al_arms_need): a return
+# outside a loop of the arm's own does not split them.
+pub fn ao_arms_run_whole(arm: *MatchArm) -> bool
+    al_await_in_arms(arm).is_none() and al_jump_in_arms(arm).is_none() and not al_return_in_arms(arm, ReturnScan.InLoop)
+
+fn ao_mark_decl(lower: *AsyncLower, a: *AlFn, s: *Stmt, whole: bool)
+    let l: *AlLocal = match al_local_find(a, s.var_name)
+        Some(found) => found
+        None => return
+    if l.is_param or not ao_slot_type(lower, l)
+        return
+    if not whole
+        l.poll_ok = 0
+    else if not l.declared
+        l.poll_ok = 1
+    l.declared = true
+
+fn ao_mark_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, whole: bool)
+    var cur: *MatchArm = arm
+    while cur != null
+        ao_mark_stmts(lower, a, cur.body_stmts, whole)
+        ao_mark_expr(lower, a, cur.body, whole)
+        cur = cur.next
+
+fn ao_mark_list(lower: *AsyncLower, a: *AlFn, e: *Expr, whole: bool)
+    var cur: *Expr = e
+    while cur != null
+        ao_mark_expr(lower, a, cur, whole)
+        cur = cur.next
+
+# The declarations in the arms of the `if` and `match` expressions of `e`.
+fn ao_mark_expr(lower: *AsyncLower, a: *AlFn, e: *Expr, whole: bool)
+    if e == null
+        return
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left
+                ao_mark_expr(lower, a, e.left, whole)
+            ao_mark_expr(lower, a, e.right, whole)
+        ExprKind.Unary | ExprKind.Await =>
+            ao_mark_expr(lower, a, e.operand, whole)
+        ExprKind.Call =>
+            ao_mark_list(lower, a, e.args, whole)
+        ExprKind.Method =>
+            ao_mark_expr(lower, a, e.left, whole)
+            ao_mark_list(lower, a, e.args, whole)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            ao_mark_expr(lower, a, e.left, whole)
+        ExprKind.If | ExprKind.Match =>
+            ao_mark_expr(lower, a, e.left, whole)
+            let arms: *MatchArm = e.args as *MatchArm
+            ao_mark_arms(lower, a, arms, whole or ao_arms_run_whole(arms))
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                ao_mark_expr(lower, a, fi.value, whole)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            ao_mark_list(lower, a, e.args, whole)
+        _ => pass
+
+# Each move-only local's poll_ok, from its declarations: 1 when every one is
+# in a statement that runs whole (`whole`), where the emitter's scope ends
+# drop it as the source's do; 0 when the machine must keep it, as a slot.
+fn ao_mark_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, whole: bool)
+    var cur: *Stmt = s
+    while cur != null
+        let k: StmtKind = cur.kind
+        let inner: bool = whole or ao_runs_whole(cur)
+        match k
+            StmtKind.VarDecl =>
+                ao_mark_decl(lower, a, cur, whole)
+                ao_mark_expr(lower, a, cur.var_init, inner)
+            StmtKind.If =>
+                ao_mark_expr(lower, a, cur.if_cond, inner)
+                ao_mark_stmts(lower, a, cur.if_then, inner)
+                ao_mark_stmts(lower, a, cur.if_else, inner)
+            StmtKind.While =>
+                ao_mark_expr(lower, a, cur.while_cond, inner)
+                ao_mark_stmts(lower, a, cur.while_body, inner)
+            StmtKind.For =>
+                ao_mark_stmts(lower, a, cur.for_body, inner)
+            StmtKind.Loop | StmtKind.Unsafe =>
+                ao_mark_stmts(lower, a, cur.while_body, inner)
+            StmtKind.Defer =>
+                # A `defer` body runs whole at each exit.
+                ao_mark_stmts(lower, a, cur.while_body, true)
+            StmtKind.Match =>
+                ao_mark_expr(lower, a, cur.if_cond, inner)
+                let arms: *MatchArm = cur.if_then as *MatchArm
+                ao_mark_arms(lower, a, arms, whole or ao_arms_run_whole(arms))
+            StmtKind.Expr =>
+                ao_mark_expr(lower, a, cur.expr, inner)
+            StmtKind.Return =>
+                ao_mark_expr(lower, a, cur.return_value, inner)
+            StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+                ao_mark_expr(lower, a, cur.assign_value, inner)
+            _ => pass
+        cur = cur.next
+
+# The struct `ty` names, as the module declares it; None for an enum, or a
+# generic's template.
+fn ao_struct(m: *Module, ty: StrView) -> Option<*StructDef>
+    var st: *StructDef = m.structs
+    while st != null
+        if st.type_params == null and al_eq(st.name, ty)
+            return Some(st)
+        st = st.next
+    None
+
+# The parts of slot `l`: each field of its struct that holds a move-only
+# value, which a move may take out and leave the rest (`fired.refusal`).  A
+# type that implements Drop has none: no field leaves it (§13).
+fn ao_note_parts(lower: *AsyncLower, l: *AlLocal)
+    l.parts = null
+    if not l.slot or l.loaded
+        return
+    let st: *StructDef = match ao_struct(lower.module, l.type_name)
+        Some(found) => found
+        None => return
+    if own_has_drop_impl_in(lower.ctx, lower.module, l.type_name)
+        return
+    var last: *AlLocal = null
+    var f: *StructField = st.fields
+    while f != null
+        if f.field_type == TypeKind.Struct and f.field_type_name.len > 0 and ao_move_only(lower, f.field_type_name)
+            let part: *AlLocal = compile_new<AlLocal>()
+            part.name = compile_join2(l.name, compile_join2(".", f.name))
+            part.ty = TypeKind.Struct
+            part.type_name = f.field_type_name
+            part.part_field = f.name
+            part.part_flag = compile_join2("__gone$", compile_join2(l.name, compile_join2("$", f.name)))
+            if last == null
+                l.parts = part
+            else
+                last.part_next = part
+            last = part
+        f = f.next
+
+# The part of slot `l` that its field `field` is; None for a field no move
+# takes out by itself.
+pub fn ao_part(l: *AlLocal, field: StrView) -> Option<*AlLocal>
+    var part: *AlLocal = l.parts
+    while part != null
+        if al_eq(part.part_field, field)
+            return Some(part)
+        part = part.part_next
+    None
+
+# Which of `a`'s params and locals are slots, once its awaits are counted
+# and its poll locals marked.
+pub fn ao_mark(lower: *AsyncLower, a: *AlFn)
+    if a.npoints > 0
+        ao_mark_stmts(lower, a, a.f.body, false)
+    var l: *AlLocal = a.locals
+    while l != null
+        l.declared = false
+        l.slot = false
+        l.loaded = false
+        l.once = false
+        if a.npoints > 0 and l.ty == TypeKind.Struct and al_ends_with(l.type_name, "$Future")
+            l.once = match al_find_async(lower, l.type_name.take(l.type_name.len - 7))
+                Some(g) => ao_result_type(lower, g.f).len > 0
+                None => false
+        if ao_slot_type(lower, l)
+            if l.is_param
+                l.slot = true
+                l.loaded = a.npoints == 0
+            else
+                l.slot = a.npoints > 0 and l.poll_ok != 1
+        if l.slot
+            a.slots = true
+        ao_note_parts(lower, l)
+        l = l.next
+    var res: AlLocal
+    a.result_slot = al_set_ret(@res, a.f) and ao_slot_type(lower, @res)
+    if a.result_slot
+        a.slots = true
+
+# ---------------------------------------------------------------------------
+# The fns that move a value out of and into a slot
+# ---------------------------------------------------------------------------
+
+fn ao_param(name: StrView, ty: TypeKind, pointee: TypeKind, type_name: StrView, span: SrcSpan) -> *Param
+    let p: *Param = compile_new<Param>()
+    p.name = name
+    p.param_type = ty
+    p.param_pointee_type = pointee
+    p.param_type_name = type_name
+    p.name_span = span
+    p
+
+# A fn of the compiler's own, private to the file being compiled, whose `*p`
+# of a move-only value is a slot's move.
+fn ao_fn(name: StrView, params: *Param, ret: TypeKind, ret_name: StrView, body: *Stmt, span: SrcSpan) -> *FnDef
+    var orig: FnDef
+    orig.line = span.line
+    orig.col = span.col
+    orig.is_local = true
+    orig.is_pub = false
+    orig.def_file = strview_empty()
+    orig.target_gated = false
+    let f: *FnDef = al_fn(@orig, name, params, ret, ret_name, body)
+    f.from_generated = true
+    f.takes_ref = true
+    f
+
+fn ao_deref(name: StrView, span: SrcSpan) -> *Expr
+    al_unary(OpKind.Deref, al_ident(name, span))
+
+# `*<name> = v`
+fn ao_store(name: StrView, v: *Expr, span: SrcSpan) -> *Stmt
+    let s: *Stmt = al_stmt(StmtKind.Assign, span)
+    s.if_cond = ao_deref(name, span)
+    s.assign_value = v
+    s
+
+fn ao_slot_params(ty: StrView, span: SrcSpan) -> *Param
+    let p: *Param = ao_param("p", TypeKind.Ptr, TypeKind.Struct, ty, span)
+    p.next = ao_param("live", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
+    p
+
+# `fn <T>$take(p: *T, live: *bool) -> T`: the slot's value, moved out, and
+# its flag cleared.
+fn ao_take_fn(ty: StrView, span: SrcSpan) -> *FnDef
+    let body: *Stmt = ao_store("live", al_false(span), span)
+    body.next = al_expr_stmt(ao_deref("p", span))
+    ao_fn(compile_join2(ty, "$take"), ao_slot_params(ty, span), TypeKind.Struct, ty, body, span)
+
+# `fn <T>$put(p: *T, live: *bool, v: T)`: `v` moved into the slot, whose
+# old value, if it holds one, is dropped first: the take's discarded result.
+fn ao_put_fn(ty: StrView, take: *FnDef, span: SrcSpan) -> *FnDef
+    let args: *Expr = al_ident("p", span)
+    args.next = al_ident("live", span)
+    let body: *Stmt = al_if(ao_deref("live", span), al_expr_stmt(al_call(take.name, args, span)), span)
+    let store: *Stmt = ao_store("p", al_ident("v", span), span)
+    body.next = store
+    store.next = ao_store("live", al_true(span), span)
+    let params: *Param = ao_slot_params(ty, span)
+    params.next.next = ao_param("v", TypeKind.Struct, TypeKind.Void, ty, span)
+    ao_fn(compile_join2(ty, "$put"), params, TypeKind.Void, strview_empty(), body, span)
+
+# `fn <T>$lift(p: *T, gone: *bool) -> T`: a field's value, moved out of the
+# slot that holds it, and the field's flag set.
+fn ao_lift_fn(ty: StrView, span: SrcSpan) -> *FnDef
+    let body: *Stmt = ao_store("gone", al_true(span), span)
+    body.next = al_expr_stmt(ao_deref("p", span))
+    let params: *Param = ao_param("p", TypeKind.Ptr, TypeKind.Struct, ty, span)
+    params.next = ao_param("gone", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
+    ao_fn(compile_join2(ty, "$lift"), params, TypeKind.Struct, ty, body, span)
+
+fn ao_fns(lower: *AsyncLower, ty: StrView, span: SrcSpan) -> *AlSlotFns
+    var cur: *AlSlotFns = lower.slot_fns
+    while cur != null
+        if al_eq(cur.ty, ty)
+            return cur
+        cur = cur.next
+    let made: *AlSlotFns = compile_new<AlSlotFns>()
+    made.ty = ty
+    made.take = ao_take_fn(ty, span)
+    made.put = ao_put_fn(ty, made.take, span)
+    made.lift = ao_lift_fn(ty, span)
+    module_append_fn(lower.module, made.take)
+    module_append_fn(lower.module, made.put)
+    module_append_fn(lower.module, made.lift)
+    made.next = lower.slot_fns
+    lower.slot_fns = made
+    made
+
+# `holder.<name>`
+pub fn ao_member(holder: *Expr, name: StrView, span: SrcSpan) -> *Expr
+    let e: *Expr = al_expr(ExprKind.Member, span)
+    e.left = holder
+    e.ident = name
+    e.bracket = span
+    e
+
+# ---------------------------------------------------------------------------
+# What the lowering writes for a slot
+# ---------------------------------------------------------------------------
+
+fn ao_slot_args(slot: *Expr, flag: *Expr) -> *Expr
+    let args: *Expr = al_unary(OpKind.Addr, slot)
+    args.next = al_unary(OpKind.Addr, flag)
+    args
+
+# `<ty>$take(@<slot>, @<flag>)`: the value of the slot `slot`, moved out.
+pub fn ao_take(lower: *AsyncLower, ty: StrView, slot: *Expr, flag: *Expr, span: SrcSpan) -> *Expr
+    al_call(ao_fns(lower, ty, span).take.name, ao_slot_args(slot, flag), span)
+
+# The value of `self$`'s slot `l`, moved out.
+pub fn ao_take_self(lower: *AsyncLower, l: *AlLocal, span: SrcSpan) -> *Expr
+    ao_take(lower, l.type_name, al_self_field(l.name, span), al_self_field(ao_live_name(l.name), span), span)
+
+# `if holder.__live$<name> { <ty>$take(..) }`: drop the slot's value, if it
+# holds one.  `holder` is asked for afresh for each of the three mentions.
+fn ao_drop_of(lower: *AsyncLower, holder: StrView, name: StrView, ty: StrView, span: SrcSpan) -> *Stmt
+    let live: StrView = ao_live_name(name)
+    let taken: *Expr = ao_take(lower, ty, ao_member(al_ident(holder, span), name, span), ao_member(al_ident(holder, span), live, span), span)
+    al_if(ao_member(al_ident(holder, span), live, span), al_expr_stmt(taken), span)
+
+# `holder.<name> = v`
+fn ao_assign(holder: StrView, name: StrView, v: *Expr, span: SrcSpan) -> *Stmt
+    let s: *Stmt = al_stmt(StmtKind.MemberAssign, span)
+    s.if_cond = al_ident(holder, span)
+    s.assign_target = name
+    s.bracket = span
+    s.assign_value = v
+    s
+
+# Whether some part of `holder`'s slot `l` is moved out, as its flags say;
+# null when no mention moves a part of `l`.
+fn ao_any_gone(holder: StrView, l: *AlLocal, span: SrcSpan) -> *Expr
+    var gone: *Expr = null
+    var part: *AlLocal = l.parts
+    while part != null
+        if part.part_used
+            let flag: *Expr = ao_member(al_ident(holder, span), part.part_flag, span)
+            gone = if gone == null then flag else al_binary(OpKind.Or, gone, flag)
+        part = part.part_next
+    gone
+
+# Drop what is left of `holder`'s slot `l` once a part of it is moved out:
+# each part that is still there, in the fields' order; a moved one's flag is
+# cleared for the slot's next value.
+fn ao_drop_rest(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan) -> *Stmt
+    let live: StrView = ao_live_name(l.name)
+    let head: *Stmt = ao_assign(holder, live, al_false(span), span)
+    var last: *Stmt = head
+    var part: *AlLocal = l.parts
+    while part != null
+        let place: *Expr = ao_member(ao_member(al_ident(holder, span), l.name, span), part.part_field, span)
+        # The take's second argument is a flag to clear: the slot's, which is.
+        var st: *Stmt = al_expr_stmt(ao_take(lower, part.type_name, place, ao_member(al_ident(holder, span), live, span), span))
+        if part.part_used
+            let there: *Stmt = st
+            st = al_if(ao_member(al_ident(holder, span), part.part_flag, span), ao_assign(holder, part.part_flag, al_false(span), span), span)
+            st.if_else = there
+        last.next = st
+        last = st
+        part = part.part_next
+    head
+
+# Drop `holder`'s slot `l`, if it holds a value: the whole of it, or what a
+# move of one of its parts left.
+#
+#     if holder.__live$l
+#         if holder.__gone$l$f or ..
+#             <what is left, ao_drop_rest>
+#         else
+#             <T>$take(@holder.l, @holder.__live$l)
+fn ao_drop_local(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan) -> *Stmt
+    let gone: *Expr = ao_any_gone(holder, l, span)
+    if gone == null
+        return ao_drop_of(lower, holder, l.name, l.type_name, span)
+    let live: StrView = ao_live_name(l.name)
+    let whole: *Expr = ao_take(lower, l.type_name, ao_member(al_ident(holder, span), l.name, span), ao_member(al_ident(holder, span), live, span), span)
+    let split: *Stmt = al_if(gone, ao_drop_rest(lower, holder, l, span), span)
+    split.if_else = al_expr_stmt(whole)
+    al_if(ao_member(al_ident(holder, span), live, span), split, span)
+
+# Drop `self$`'s slot `l`, if it holds a value: what runs where its scope
+# ends.
+pub fn ao_drop_self(lower: *AsyncLower, l: *AlLocal, span: SrcSpan) -> *Stmt
+    ao_drop_local(lower, AL_SELF, l, span)
+
+# Part `part` of `self$`'s slot `l`, moved out; the rest stays in the slot.
+#
+#     <F>$lift(@self.fired.refusal, @self.__gone$fired$refusal)
+pub fn ao_lift_self(lower: *AsyncLower, l: *AlLocal, part: *AlLocal, span: SrcSpan) -> *Expr
+    let args: *Expr = ao_slot_args(ao_member(al_self_field(l.name, span), part.part_field, span), al_self_field(part.part_flag, span))
+    al_call(ao_fns(lower, part.type_name, span).lift.name, args, span)
+
+# `self$.__live$<name> = true`
+pub fn ao_set_live(name: StrView, span: SrcSpan) -> *Stmt
+    al_assign_self(ao_live_name(name), al_true(span), span)
+
+# `<T>$put(@self$.<l>, @self$.__live$<l>, v)`: `l = v`, its old value
+# dropped once `v` is known.
+#
+# Where a part of `l` may be moved out, the old value is dropped here, by
+# its parts, once `v` is known:
+#
+#     let __put$K: T = v
+#     <drop what `l` holds, ao_drop_local>
+#     <T>$put(@self$.<l>, @self$.__live$<l>, __put$K)
+pub fn ao_put_self(lower: *AsyncLower, l: *AlLocal, v: *Expr, span: SrcSpan) -> *Stmt
+    let args: *Expr = ao_slot_args(al_self_field(l.name, span), al_self_field(ao_live_name(l.name), span))
+    v.next = null
+    let put: StrView = ao_fns(lower, l.type_name, span).put.name
+    if ao_any_gone(AL_SELF, l, span) == null
+        args.next.next = v
+        return al_expr_stmt(al_call(put, args, span))
+    let name: StrView = al_numbered("__put$", lower.nputs)
+    lower.nputs += 1
+    let known: *Stmt = al_decl(name, TypeKind.Struct, l.type_name, v, true, strview_empty(), span)
+    known.next = ao_drop_local(lower, AL_SELF, l, span)
+    args.next.next = al_ident(name, span)
+    known.next.next = al_expr_stmt(al_call(put, args, span))
+    known
+
+# The type of async fn `f`'s result when its future keeps it in a slot;
+# empty otherwise.
+pub fn ao_result_type(lower: *AsyncLower, f: *FnDef) -> StrView
+    var res: AlLocal
+    if al_set_ret(@res, f) and ao_slot_type(lower, @res)
+        return res.type_name
+    strview_empty()
+
+# The result of the future `holder` names, as an awaiting fn reads it: moved
+# out of its slot, when async fn `f` keeps it in one.  `holder` is used for
+# the first mention, and `again`, the same place, for the second.
+pub fn ao_result_of(lower: *AsyncLower, f: *FnDef, holder: *Expr, again: *Expr, span: SrcSpan) -> *Expr
+    let ty: StrView = ao_result_type(lower, f)
+    if ty.len == 0
+        return ao_member(holder, "__result", span)
+    ao_take(lower, ty, ao_member(holder, "__result", span), ao_member(again, ao_live_name("__result"), span), span)
+
+# The statements that store `v` as `a`'s result.
+pub fn ao_store_result(a: *AlFn, v: *Expr, span: SrcSpan) -> *Stmt
+    let st: *Stmt = al_assign_self("__result", v, span)
+    if a.result_slot
+        st.next = ao_set_live("__result", span)
+    st
+
+# Slot param `l` of a fn with no await, moved into a local of the poll:
+# `var <l>: T = <T>$take(..)`.
+pub fn ao_load(lower: *AsyncLower, a: *AlFn, l: *AlLocal, span: SrcSpan) -> *Stmt
+    al_decl(l.name, TypeKind.Struct, l.type_name, ao_take_self(lower, l, span), false, a.file, span)
+
+# ---------------------------------------------------------------------------
+# The future's fields and its drop
+# ---------------------------------------------------------------------------
+
+# Whether field `f` of `a`'s future is a slot; one is marked unowned.
+pub fn ao_own_field(a: *AlFn, f: *StructField) -> bool
+    if ao_slot(a, f.name).is_some() or (a.result_slot and al_eq(f.name, "__result"))
+        f.unowned = true
+        return true
+    false
+
+fn ao_drop_all(lower: *AsyncLower, list: *AlLocal, named: bool, after: *Stmt, span: SrcSpan) -> *Stmt
+    var body: *Stmt = after
+    var l: *AlLocal = list
+    while l != null
+        if (named and l.slot) or (not named and ao_slot_type(lower, l))
+            let st: *Stmt = ao_drop_local(lower, "self", l, span)
+            st.next = body
+            body = st
+        l = l.next
+    body
+
+# `impl Drop for <fut>`: each slot that still holds a value is dropped, the
+# last declared first, then the result.  None when the future has no slot.
+pub fn ao_drop_impl(lower: *AsyncLower, a: *AlFn, fut: StrView) -> Option<*ImplBlock>
+    if not a.slots
+        var any: bool = false
+        var x: *AlLocal = a.extra
+        while x != null
+            if ao_slot_type(lower, x)
+                any = true
+            x = x.next
+        if not any
+            return None
+    let span: SrcSpan = SrcSpan { line: a.f.line, col: a.f.col }
+    var body: *Stmt = null
+    if a.result_slot
+        body = ao_drop_of(lower, "self", "__result", ao_result_type(lower, a.f), span)
+    # Each list is in declaration order, and a statement goes before the
+    # ones made so far: the params first, so last.
+    body = ao_drop_all(lower, a.locals, true, body, span)
+    body = ao_drop_all(lower, a.extra, false, body, span)
+    let self_p: *Param = ao_param("self", TypeKind.MutRef, TypeKind.Struct, fut, span)
+    let ib: *ImplBlock = compile_new<ImplBlock>()
+    ib.trait_name = "Drop"
+    ib.type_name = fut
+    let drop: *FnDef = al_fn(a.f, "drop", self_p, TypeKind.Void, strview_empty(), body)
+    # Each object that lays the future out defines its own: the method of a
+    # `$` type is internal, as an instance's.
+    drop.is_local = true
+    drop.from_generated = true
+    ib.methods = drop
+    ib.def_file = a.f.def_file
+    ib.impl_span = span
+    ib.trait_span = span
+    ib.type_span = span
+    Some(ib)

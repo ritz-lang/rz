@@ -1,6 +1,6 @@
 # type_twins.ritz - types follow the fn rule
 #
-# LANGUAGE_SPEC §15.3: two structs, enums or type aliases of one name
+# LANGUAGE_SPEC §15.3: two structs, enums, type aliases or traits of one name
 # conflict only in the namespace of a file that sees both -- one that
 # declares one and imports the other, or imports both, directly or by `pub
 # import`.  A type reached only through another module's plain import is not
@@ -26,6 +26,12 @@
 #     (twin_fix_ir_symbols).
 #   - Bare-variant ambiguity is judged over the enums a file sees
 #     (twin_variant_views; ast_helpers enum_of_variant_unique).
+#
+# A trait's name and a type's are two names: the traits of a name are
+# settled among themselves and its types among themselves (tt_same_space),
+# so `trait Hash` and `struct Hash` are never twins.  The rename is by
+# name, though, so a file that sees a renamed twin of one kind beside a
+# definition of the other kind is refused (tt_report_mixed).
 #
 # The renames and views live on the ParseCtx (ast.ritz TwinRename,
 # VariantView).  A module is its import_vis VisMod: one per canonical path,
@@ -80,6 +86,7 @@ fn tt_kind_word(kind: TypeNote) -> StrView
         Struct => "struct"
         Enum => "enum"
         Alias => "type alias"
+        Trait => "trait"
 
 # True if the notes `a` and `b` of one name are one definition: the same
 # text in one namespace, one file's or, both `pub`, every importer's.  A
@@ -139,6 +146,25 @@ fn tt_report(kind: TypeNote, name_sv: StrView, a: StrView, b: StrView, seer: *Vi
         msg.push_str(" sees both")
     eprintln_string(@msg)
 
+fn tt_report_mixed(kind: TypeNote, name_sv: StrView, twin: StrView, seer: *VisMod)
+    var msg: String = string_from("Error: ritz1 can't yet build ")
+    msg.push_str(seer.key)
+    msg.push_str(": it sees the ")
+    msg.push_str(tt_kind_word(kind))
+    msg.push_str(" '")
+    msg.push_str(name_sv)
+    msg.push_str("' of ")
+    msg.push_str(twin)
+    msg.push_str(", which another ")
+    msg.push_str(tt_kind_word(kind))
+    msg.push_str(" of that name shares, beside a ")
+    msg.push_str(if kind == TypeNote.Trait then "type" else "trait")
+    msg.push_str(" named '")
+    msg.push_str(name_sv)
+    msg.push_str("': rename one of them")
+    eprintln_string(@msg)
+
+
 # `name` renamed for group `g`: `Name__<tag>`, its file's tag as a private
 # fn's symbol carries it (diag_symbol_file_key), so the name does not depend
 # on where the tree is, and is ritz0's (import_resolver.file_digest).
@@ -151,10 +177,33 @@ fn tt_new_name(ctx: @&ParseCtx, ts: *TwinSet, name_sv: StrView, g: i32) -> StrVi
     out.push_str(tag.as_view())
     tt_keep(@&out)
 
+# A trait's name and a type's are two names: `trait Hash` and `struct Hash`
+# are no twins, and each is settled among its own kind.
+fn tt_same_space(a: TypeNote, b: TypeNote) -> bool
+    (a == TypeNote.Trait) == (b == TypeNote.Trait)
+
+# Whether the module `vm` sees a definition of the name noted from `first`
+# that is of the other kind than `kind`: a type where `kind` is a trait's,
+# a trait where it is a type's.
+fn tt_sees_other_space(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, kind: TypeNote, vm: *VisMod) -> bool
+    var place: Option<i64> = Some(first)
+    loop
+        match place
+            Some(at) =>
+                let b: *StructVariant = type_note_at(ctx, notes.at(at))
+                if not tt_same_space(kind, b.kind)
+                    let owner: *VisMod = tt_mod(ctx, b.file)
+                    if (owner == vm or b.is_pub) and vis_sees_def(vm, tt_name(b), owner)
+                        return true
+                place = notes.following(at)
+            None => break
+    false
+
 # Settle the definitions of the name whose first note is at `first` of
-# `notes`.  true once reported.
-fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, main_path: StrView) -> bool
-    let a: *StructVariant = type_note_at(ctx, notes.at(first))
+# `notes`, among those of the kind the note `lead` is (tt_same_space).  true
+# once reported.
+fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, lead: i64, main_path: StrView) -> bool
+    let a: *StructVariant = type_note_at(ctx, lead)
     let name_sv: StrView = tt_name(a)
     var ts: TwinSet
     ts.grp = vec_new<i32>()
@@ -168,15 +217,16 @@ fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, main_path
             Some(at) =>
                 let j: i64 = notes.at(at)
                 let b: *StructVariant = type_note_at(ctx, j)
-                var g: i32 = 0
-                while g < ts.groups and not tt_one_def(ctx, type_note_at(ctx, ts.first.get(g as i64)), b)
-                    g = g + 1
-                if g == ts.groups
-                    ts.first.push(j)
-                    ts.groups = ts.groups + 1
-                ts.grp.push(g)
-                ts.mods.push(tt_mod(ctx, b.file))
-                ts.pubs.push(b.is_pub)
+                if tt_same_space(a.kind, b.kind)
+                    var g: i32 = 0
+                    while g < ts.groups and not tt_one_def(ctx, type_note_at(ctx, ts.first.get(g as i64)), b)
+                        g = g + 1
+                    if g == ts.groups
+                        ts.first.push(j)
+                        ts.groups = ts.groups + 1
+                    ts.grp.push(g)
+                    ts.mods.push(tt_mod(ctx, b.file))
+                    ts.pubs.push(b.is_pub)
                 place = notes.following(at)
             None => break
     if ts.groups < 2
@@ -220,9 +270,32 @@ fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, main_path
             var vm2: *VisMod = vis_mods_head(ctx)
             while vm2 != null
                 if tt_sees(@ts, vm2, name_sv, g3)
+                    if tt_sees_other_space(ctx, notes, first, a.kind, vm2)
+                        # open #7256: a twin is renamed in a file's tokens by
+                        # its name alone, so a file can't spell a renamed
+                        # trait beside a type of that name, or the reverse.
+                        tt_report_mixed(a.kind, name_sv, tt_group_file(ctx, @ts, g3), vm2)
+                        return true
                     ctx.twin_renames.push(TwinRename { name: name_sv, new_name: new_name, seer: vm2.key })
                 vm2 = vm2.next
         g3 = g3 + 1
+    false
+
+# Whether note `i` is the first of its kind (tt_same_space) among the notes
+# of its name, which start at `first`.
+fn tt_leads(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, i: i64) -> bool
+    let kind: TypeNote = type_note_at(ctx, i).kind
+    var place: Option<i64> = Some(first)
+    loop
+        match place
+            Some(at) =>
+                let j: i64 = notes.at(at)
+                if j == i
+                    return true
+                if tt_same_space(kind, type_note_at(ctx, j).kind)
+                    return false
+                place = notes.following(at)
+            None => break
     false
 
 # Judge the noted types of the closure of `main_path`, and decide which files
@@ -234,7 +307,7 @@ pub fn type_twins_settle(ctx: @&ParseCtx, main_path: StrView) -> bool
     for i in 0..type_note_count(ctx)
         match notes.first(tt_name(type_note_at(ctx, i)))
             Some(first) =>
-                if notes.at(first) == i and tt_settle_name(ctx, @notes, first, main_path)
+                if tt_leads(ctx, @notes, first, i) and tt_settle_name(ctx, @notes, first, i, main_path)
                     return true
             None => pass
     false

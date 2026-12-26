@@ -1,0 +1,467 @@
+# async_check.ritz - what is refused of an async fn's calls before anything is lowered
+#
+# main runs it once, after imports merge and before monomorphisation, so a
+# generic's body is judged as its template, whatever instances exist:
+#
+#   * LANGUAGE_SPEC §16.2: a bare call to an async fn or async method, as a
+#     statement, into a typed let or as a `match`'s scrutinee, only builds
+#     its future: refused, in ritz0's words.  A method's receiver is typed as async_typing types
+#     one; in a generic's body a receiver of a type parameter's type calls an
+#     async method when a trait bounding the parameter declares it async.
+#   * R79: a module that names `Future` or calls `future_poll` gets the
+#     built-in `Future` struct and `future_poll` fn, so the checks before the
+#     lowering see them declared.
+#
+# The lowering itself is async_lower's, after monomorphisation.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.cstr
+import ritzlib.strview
+
+import ast
+import ast_helpers     # trait_method_is_async
+import diag
+import async_ast       # its node builders and names
+import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+import async_await    # a receiver's type, what an await awaits
+import async_analysis # a fn's locals and awaits, what an arm binds
+
+# ---------------------------------------------------------------------------
+# LANGUAGE_SPEC §16.2: a bare call to an async fn
+# ---------------------------------------------------------------------------
+
+# A let's written type, as ritz0 formats it in the message.
+fn al_push_type(m: @&String, s: *Stmt)
+    let t: TypeKind = s.var_declared_type
+    match t
+        TypeKind.Struct =>
+            m.push_str(s.var_type_name)
+            return
+        TypeKind.Ptr =>
+            m.push_str("*")
+            if s.var_pointee_type == TypeKind.Struct
+                m.push_str(s.var_type_name)
+                return
+            m.push_str(al_prim_name(s.var_pointee_type))
+            return
+        _ => pass
+    m.push_str(al_prim_name(t))
+
+# The async fn or method a call names, as its source does.
+fn al_callee_name(call: *Expr) -> StrView
+    if call.kind == ExprKind.Method
+        return call.ident
+    call.func_name
+
+# `f` or `recv.m`: a call as the source wrote it, without its arguments.
+fn al_push_callee(m: @&String, call: *Expr)
+    if call.kind == ExprKind.Method
+        al_push_recv(m, call.left)
+        m.push_str(".")
+    m.push_str(al_callee_name(call))
+
+fn al_bare_call_error(ctx: @&ParseCtx, file: StrView, call: *Expr)
+    var m: String = string_new()
+    m.push_str("calling async fn `")
+    m.push_str(al_callee_name(call))
+    m.push_str("` without `await` builds its future and drops it; its body never runs: write `await ")
+    al_push_callee(@&m, call)
+    m.push_str("(...)`")
+    diag_error_buf(ctx, file, call.span, @m)
+
+fn al_typed_let_error(ctx: @&ParseCtx, file: StrView, s: *Stmt, call: *Expr)
+    var m: String = string_new()
+    m.push_str("`")
+    m.push_str(s.var_name)
+    m.push_str("` is declared `")
+    al_push_type(@&m, s)
+    m.push_str("` but `")
+    al_push_callee(@&m, call)
+    m.push_str("(...)` is an async fn call, which without `await` is its future: write `await ")
+    al_push_callee(@&m, call)
+    m.push_str("(...)`")
+    diag_error_buf(ctx, file, s.span, @m)
+
+# Whether `ty` is one of the type parameters `tp`, bound by a trait that
+# declares `name` an async fn.
+fn al_bound_is_async(ctx: @&ParseCtx, tp: *TypeParam, ty: StrView, name: StrView) -> bool
+    var p: *TypeParam = tp
+    while p != null
+        if al_eq(p.name, ty)
+            var b: *TraitBound = p.bounds
+            while b != null
+                match trait_method_is_async(ctx, b.name, name)
+                    Some(is_async) =>
+                        if is_async
+                            return true
+                    None => pass
+                b = b.next
+        p = p.next
+    false
+
+# What a bare call is.
+enum BareCall
+    Plain           # no async fn's
+    Async           # an async fn's or method's, whose future has a name
+    BoundAsync      # an async method's of a type parameter's bound: its future has none yet
+
+struct Bare
+    kind: BareCall
+    callee: *AlAsync    # Async: whose future the call builds
+
+# What the call `e` is, with `a` the fn it stands in (null: no method of the
+# module is async, so only a named call can be).
+fn al_bare_of(lower: *AsyncLower, a: *AlFn, e: *Expr) -> Bare
+    var b: Bare = Bare { kind: BareCall.Plain, callee: null }
+    if e == null
+        return b
+    if e.kind == ExprKind.Call
+        match al_call_of_async(lower, e)
+            Some(g) =>
+                b.callee = g
+            None => pass
+    else if e.kind == ExprKind.Method and a != null
+        let ty: StrView = al_method_owner(lower, a, e)
+        if ty.len == 0
+            return b
+        match al_method_async(lower, ty, e.ident)
+            Some(g) =>
+                b.callee = g
+            None => pass
+        if b.callee == null
+            if al_bound_is_async(lower.ctx, a.f.type_params, ty, e.ident) or al_bound_is_async(lower.ctx, a.impl_params, ty, e.ident)
+                b.kind = BareCall.BoundAsync
+            return b
+    if b.callee != null
+        b.kind = BareCall.Async
+    b
+
+# A typed let whose value is the bare async call `b` is refused unless the
+# type is the call's future: whether it was.
+fn al_typed_let_refused(lower: *AsyncLower, a: *AlFn, s: *Stmt, b: @Bare) -> bool
+    # R79: a by-value `Future` is Sema's refusal, at the name.
+    if s.var_declared_type == TypeKind.Struct and al_eq(s.var_type_name, "Future")
+        return false
+    if b.kind == BareCall.Async and not b.callee.generic
+        if s.var_declared_type == TypeKind.Struct and al_eq(s.var_type_name, al_future_struct_name(b.callee.name))
+            return false
+    al_typed_let_error(lower.ctx, a.file, s, s.var_init)
+    true
+
+# A `match` on a bare async call matches its future, which no pattern
+# takes: refused as the bare call it is.  True when it was.
+fn al_bare_scrutinee(lower: *AsyncLower, a: *AlFn, scrut: *Expr) -> bool
+    if al_bare_of(lower, a, scrut).kind == BareCall.Plain
+        return false
+    al_bare_call_error(lower.ctx, a.file, scrut)
+    true
+
+# The bare async calls of a statement list.  `value` is 1 when the list's
+# last statement is the value of its fn (a `-> T` fn's tail, or an arm of one).
+fn al_bare_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, value: i32) -> i32
+    var errs: i32 = 0
+    var cur: *Stmt = s
+    while cur != null
+        let tail: i32 = (value == 1 and cur.next == null) as i32
+        let k: StmtKind = cur.kind
+        match k
+            StmtKind.Expr =>
+                if tail == 0 and al_bare_of(lower, a, cur.expr).kind != BareCall.Plain
+                    al_bare_call_error(lower.ctx, a.file, cur.expr)
+                    errs += 1
+                else if cur.expr != null and (cur.expr.kind == ExprKind.If or cur.expr.kind == ExprKind.Match)
+                    if cur.expr.kind == ExprKind.Match and al_bare_scrutinee(lower, a, cur.expr.left)
+                        errs += 1
+                    errs += al_bare_arms(lower, a, cur.expr.args as *MatchArm, tail)
+            StmtKind.VarDecl =>
+                if cur.var_declared_type != TypeKind.Void
+                    let b: Bare = al_bare_of(lower, a, cur.var_init)
+                    if b.kind != BareCall.Plain
+                        if al_typed_let_refused(lower, a, cur, @b)
+                            errs += 1
+            StmtKind.If =>
+                errs += al_bare_stmts(lower, a, cur.if_then, tail)
+                errs += al_bare_stmts(lower, a, cur.if_else, tail)
+            StmtKind.Match =>
+                if al_bare_scrutinee(lower, a, cur.if_cond)
+                    errs += 1
+                errs += al_bare_arms(lower, a, cur.if_then as *MatchArm, tail)
+            StmtKind.While | StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+                errs += al_bare_stmts(lower, a, cur.while_body, 0)
+            StmtKind.For =>
+                errs += al_bare_stmts(lower, a, cur.for_body, 0)
+            _ => pass
+        cur = cur.next
+    errs
+
+fn al_bare_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, value: i32) -> i32
+    var errs: i32 = 0
+    var cur: *MatchArm = arm
+    while cur != null
+        errs += al_bare_stmts(lower, a, cur.body_stmts, (value == 1 and cur.body == null) as i32)
+        cur = cur.next
+    errs
+
+# The bare async calls of `f`, a fn or a method of `ib` (null: a fn).  Its
+# params and locals type a method's receiver, so they are gathered only when
+# some method is async.
+fn al_bare_fn(lower: *AsyncLower, f: *FnDef, ib: *ImplBlock) -> i32
+    if not f.is_local or f.body == null
+        return 0
+    var a: AlFn
+    al_fn_init(lower, @a, f, 1)
+    a.owner = al_instance_owner(f)
+    if ib != null
+        a.owner = ib.type_name
+        a.impl_params = ib.type_params
+    if lower.methods
+        al_fn_locals(lower, @a)
+    diag_enter_fn(lower.ctx, f)
+    let errs: i32 = al_bare_stmts(lower, @a, f.body, (f.return_type != TypeKind.Void) as i32)
+    diag_enter_fn(lower.ctx, null)
+    errs
+
+# The bare async calls of `f`, an instance monomorphisation made: what its
+# template could not show, the method of a type parameter no bound declares.
+pub fn async_check_instance(lower: *AsyncLower, f: *FnDef) -> i32
+    al_bare_fn(lower, f, null)
+
+# Refuse each bare call to an async fn or method of `m`, and declare the
+# built-in `Future` where `m` names it.  `path` is the input file.  Answers
+# the errors it reported; main stops on any.
+pub fn async_check_module(ctx: @&ParseCtx, m: *Module, path: StrView) -> i32
+    al_inject_future(m)
+    let lower: *AsyncLower = al_lower_new(ctx, m, path, true)
+    if lower.fns == null and not lower.methods
+        return 0
+    var errs: i32 = 0
+    var f: *FnDef = m.functions
+    while f != null
+        errs += al_bare_fn(lower, f, null)
+        f = f.next
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        var method: *FnDef = ib.methods
+        while method != null
+            errs += al_bare_fn(lower, method, ib)
+            method = method.next
+        ib = ib.next
+    errs
+
+# ---------------------------------------------------------------------------
+# R79: the built-in `Future`
+# ---------------------------------------------------------------------------
+
+# R79: the built-in `Future`, "some async fn's future", which only a
+# reference can hold.  It is the futures' one header field, the poll fn
+# pointer, so any `NAME$Future` fits an `@&Future` slot (Sema); and
+# `future_poll(f: @&Future)` calls that header fn on the future f names.
+#
+# Only a module that names `Future` or calls `future_poll` gets them: the
+# AST is otherwise exactly the source's, which the Sema probes compare.
+fn al_future_name(name: StrView) -> bool
+    al_eq(name, "Future")
+
+# 1 when `e` or anything under it calls `future_poll`.
+fn al_future_call(e: *Expr) -> bool
+    if e == null
+        return false
+    let k: ExprKind = e.kind
+    if k == ExprKind.Call
+        if e.func_name.ptr != null and e.func_name.len == 11
+            if al_eq(e.func_name, "future_poll")
+                return true
+    var r: bool = false
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            r = al_future_call(e.left)
+            if not r
+                r = al_future_call(e.right)
+        ExprKind.Unary =>
+            r = al_future_call(e.operand)
+        ExprKind.Call | ExprKind.Method =>
+            if k == ExprKind.Method or e.func_name.ptr == null
+                r = al_future_call(e.left)
+            var arg: *Expr = e.args
+            while arg != null and not r
+                r = al_future_call(arg)
+                arg = arg.next
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            r = al_future_call(e.left)
+        ExprKind.If | ExprKind.Match =>
+            r = al_future_call(e.left)
+            var arm: *MatchArm = e.args as *MatchArm
+            while arm != null and not r
+                r = al_future_call(arm.body)
+                arm = arm.next
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null and not r
+                r = al_future_call(fi.value)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            var el: *Expr = e.args
+            while el != null and not r
+                r = al_future_call(el)
+                el = el.next
+        _ => pass
+    r
+
+fn al_future_stmts(s: *Stmt) -> bool
+    var cur: *Stmt = s
+    while cur != null
+        if al_future_stmt(cur)
+            return true
+        cur = cur.next
+    false
+
+# A statement's written `Future` slots and `future_poll` calls, its own and
+# its children's.
+fn al_future_stmt(s: *Stmt) -> bool
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.VarDecl =>
+            if al_future_name(s.var_type_name)
+                return true
+            if s.var_array != null and al_future_name(s.var_array.name)
+                return true
+            return al_future_call(s.var_init)
+        StmtKind.Expr =>
+            return al_future_call(s.expr)
+        StmtKind.Return =>
+            return al_future_call(s.return_value)
+        StmtKind.If =>
+            if al_future_call(s.if_cond) or al_future_stmts(s.if_then)
+                return true
+            return al_future_stmts(s.if_else)
+        StmtKind.While =>
+            if al_future_call(s.while_cond)
+                return true
+            return al_future_stmts(s.while_body)
+        StmtKind.For =>
+            if al_future_call(s.for_start) or al_future_call(s.for_end)
+                return true
+            return al_future_stmts(s.for_body)
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            return al_future_stmts(s.while_body)
+        StmtKind.Match =>
+            if al_future_call(s.if_cond)
+                return true
+            var arm: *MatchArm = s.if_then as *MatchArm
+            while arm != null
+                if al_future_call(arm.body) or al_future_stmts(arm.body_stmts)
+                    return true
+                arm = arm.next
+            return false
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
+                if al_future_call(s.if_cond)
+                    return true
+            if k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
+                if al_future_call(s.while_cond)
+                    return true
+            return al_future_call(s.assign_value)
+        StmtKind.Assert =>
+            return al_future_call(s.if_cond)
+        _ => pass
+    false
+
+fn al_future_fn(f: *FnDef) -> bool
+    if al_future_name(f.return_type_name)
+        return true
+    if f.ret_array_param != null and al_future_name(f.ret_array_param.param_type_name)
+        return true
+    var p: *Param = f.params
+    while p != null
+        if al_future_name(p.param_type_name)
+            return true
+        p = p.next
+    al_future_stmts(f.body)
+
+fn al_future_used(m: *Module) -> bool
+    var st: *StructDef = m.structs
+    while st != null
+        var fld: *StructField = st.fields
+        while fld != null
+            if al_future_name(fld.field_type_name) or al_future_name(fld.array_elem_type_name)
+                return true
+            fld = fld.next
+        st = st.next
+    var g: *GlobalVarDef = m.globals
+    while g != null
+        if al_future_name(g.type_name) or al_future_name(g.array_elem_type_name)
+            return true
+        g = g.next
+    var f: *FnDef = m.functions
+    while f != null
+        if al_future_fn(f)
+            return true
+        f = f.next
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        var method: *FnDef = ib.methods
+        while method != null
+            if al_future_fn(method)
+                return true
+            method = method.next
+        ib = ib.next
+    false
+
+fn al_inject_future(m: *Module)
+    if not al_future_used(m)
+        return
+    var s: *StructDef = m.structs
+    while s != null
+        if al_eq(s.name, "Future")
+            return
+        s = s.next
+    let span: SrcSpan = SrcSpan { line: 1, col: 1 }
+    var orig: FnDef
+    orig.line = 1
+    orig.col = 1
+    orig.is_local = true
+    orig.is_pub = false
+    orig.def_file = strview_empty()
+    orig.target_gated = false
+    let st: *StructDef = compile_new<StructDef>()
+    st.name = "Future"
+    st.fields = compile_new<StructField>()
+    st.fields.name = "__poll"
+    st.fields.field_type = TypeKind.Ptr
+    st.fields.ptr_pointee = TypeKind.Void
+    st.fields.fn_sig = al_poll_sig(@orig)
+    if m.structs == null
+        m.structs = st
+    else
+        var last: *StructDef = m.structs
+        while last.next != null
+            last = last.next
+        last.next = st
+    # `fn future_poll(f: @&Future) -> bool`: `(f.__poll)(f)`; the header's fn
+    # takes `*u8`, so the future's pointer is what is passed.
+    let p: *Param = compile_new<Param>()
+    p.name = "f"
+    p.param_type = TypeKind.Ptr
+    p.param_pointee_type = TypeKind.Struct
+    p.param_type_name = "Future"
+    p.param_inner_ref = InnerRef.Mut
+    let mem: *Expr = al_expr(ExprKind.Member, span)
+    mem.left = al_ident("f", span)
+    mem.ident = "__poll"
+    mem.bracket = span
+    let call: *Expr = al_expr(ExprKind.Call, span)
+    call.left = mem
+    call.args = al_ident("f", span)
+    let f: *FnDef = al_fn(@orig, "future_poll", p, TypeKind.Bool, strview_empty(), al_return(call, span))
+    f.is_pub = true
+    # Every unit injects its own copy.  A generated pub fn is
+    # `weak_odr` with a comdat, so the linker keeps one,
+    # as for a generated `E.from` two files both declare.  Without it each
+    # object's copy is a duplicate definition of `future_poll`.
+    f.from_generated = true
+    module_append_fn(m, f)

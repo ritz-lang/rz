@@ -51,16 +51,20 @@ input.ritz
 [named]     named_variants: a struct variant's named pattern and literal
   │         become their positional forms (#4187)
   ▼
-[async]     async_lower: each `async fn` becomes ritz0's `<f>$Future` struct,
-  │         constructor and `<f>$poll` state machine; every `await` is lowered;
-  │         a bare call to an async fn is refused (§16.2)
-  ▼
-[pre-mono checks]  impls on unknown/built-in types (main), binder_check,
-  │                type_name_check, reachability — judged once per generic fn, used or not
+[pre-mono checks]  impls on unknown/built-in types (main), async_trait (an
+  │                impl's method is async exactly when its trait's is),
+  │                binder_check, async_check (a bare call to an async fn or
+  │                async method is refused, §16.2), type_name_check,
+  │                reachability — judged once per generic fn, used or not
   ▼
 [monomorph] generic_infer fills in type args from call arguments;
   │         monomorph specialises generic fns/structs and (with
-  │         struct_index) rewrites `m[k]` on a struct into its Index call;
+  │         struct_index) rewrites `m[k]` on a struct into its Index call
+  ▼
+[async]     async_lower: each concrete `async fn` (a free fn, an impl's
+  │         method, a generic's instance) becomes its `<f>$Future` struct,
+  │         constructor and `<f>$poll` state machine, and every `await` is
+  │         lowered; async_cycle refuses an async fn that awaits itself.
   │         value_cycle then refuses a type that contains itself by value
   ▼
 [sema]      sema_walk runs the checks registered on Sema (sema, sema_type,
@@ -82,8 +86,8 @@ file `is_local = 1` before imports are merged; imported fns stay
 so each `.ll` holds only its own file's bodies plus its own copy
 of each monomorph instance those bodies reach (`emitter_demand`). Each import is cut to its interface as it
 loads (`strip_to_interface`): bodies are kept only for generic fns and methods
-the importer may instantiate, and for async fns (their locals lay out the
-future the importer allocates), so a body-only edit to an import does not change
+the importer may instantiate, and for async fns and async methods (their
+locals lay out the future the importer allocates), so a body-only edit to an import does not change
 the importer's IR. An import may be read from its cached interface text
 instead of its source (`module_text`, `fn_cache`); on a miss ritz1 stores
 that text itself (`iface_text`).
@@ -174,9 +178,21 @@ an entry here, and every entry names a module that exists (`--check`).
 | `path_memo` | A compile's remembered filesystem answers, in maps its contexts own: `PathMemo` (canonical paths, resolved imports, and each source's text and interface text as first read, `ParseCtx.paths`) and `SymbolKeys` (each file's symbol key, each directory's real path and each real directory's walk up to its package or root, `ParseCtx.paths.keys` and `SymTab.file_keys`). Also the import resolver's inputs and record: the `--dep` and `--source-root` lists, the files merged, and what was read and missed (`DepRecord`). Answers hold for the compile and live on its Arena. |
 | `decl_notes` | What the parser notes of each type and gated-out fn it parses (`ParseCtx.decl_notes`), kept or not: data only, judged by `struct_variants` and `type_twins`. |
 | `diag` | Located diagnostics: one `<file>:<line>:<col>: error: <message>` line per error, placed by the state in `ParseCtx.diag` (the fn being checked, the input's path), with an instance's `instantiated here` notes. |
-| `async_lower` | `async fn` / `await` lowered, AST to AST, to ritz0's state machine (`<f>$Future`, `<f>`, `<f>$poll`; `async fn main` polled by a sync `main`), and a bare call to an async fn refused (§16.2). Run by main once, after imports merge. |
+| `async_lower` | `async fn` / `await` lowered, AST to AST, to a state machine (`<f>$Future`, `<f>`, `<f>$poll` on the fn's flattened name; `async fn main` polled by a sync `main`). Run by main once, after monomorphisation, so every fn it lowers is concrete: a free fn, an impl's method, an instance of a generic fn or of a generic impl's method. The async fn becomes its future's constructor in place; its poll is a free fn that names it (`FnDef.poll_of`), from which the emitter makes the poll's symbol and linkage. |
+| `async_typing` | What the async passes know before anything is rewritten, as records both read: the module's async fns and methods by flattened name (`AsyncLower`, `AlAsync`), an async fn's params and locals with the types a future's field needs (`AlFn`, `AlLocal`), and the states, renames and move marks the lowering fills in as it goes. |
+| `async_await` | A receiver's type and what an `await` awaits: the struct a receiver expression is, from the declarations in reach (a local, `self`, a field path, what a declared fn returns), and from that `al_awaited`: an async fn's or async method's future, a held future, a poll source, or a receiver it cannot type, which is a located error (in an async fn a receiver that is no place is one too). Also the type an untyped `let` takes from its value (`al_infer`). |
+| `async_analysis` | The walk over one fn that declares its locals, counts its await points and checks each poll source as it is met (`al_fn_locals`, `al_an_stmts`); and what a `match` arm binds, typed from the scrutinee's enum and brought into scope for the arm's body (`al_scrut`, `al_arm_scope`), so a binding is a typed receiver and never taken for a local of the same name. |
+| `async_scan` | Questions of a statement the lowering asks before it rewrites it: does it hold an `await`, a `break` / `continue`, a `return`, a mention of a name; does a local cross a state boundary. Pure reads of the AST. |
+| `async_interp` | Has `interp` parse the placeholders of every print literal in an async fn's body before the lowering reads it, so a `{name}` is an operand the lowering renames and scans with the rest. |
+| `async_names` | Gives each local of an async fn a name no other local or param of the fn has (`msg$1`), and its mentions with it, before the lowering reads the body: a future has one field of a name, so the passes after it keep a record per declaration by keeping one per name. |
+| `async_slot` | Who owns a move-only value an async fn holds. Such a value lives in a slot of the future beside a `__live$<name>` flag: a store sets the flag, a mention that moves the value out is a call of `<T>$take` (so its result is a temporary the emitter moves or drops), the block's exits drop a slot that still holds one, and the future's generated `Drop` drops what is live when the future itself is dropped. A move-only field of a slot's struct is a part of it: moved out by itself it is a call of `<F>$lift`, which sets the part's `__gone$<name>$<field>` flag, and the slot's drop then drops the parts still there. Decides which params and locals are slots, and builds the helpers, the future's fields and its `Drop`. |
+| `async_bind` | What an arm keeps of a `match` whose arms run in more than one state: each binding in a `__bind$K` field, moved in as the match is entered (a match that owns a move-only scrutinee, with what the pattern leaves unnamed held as long as the match), or a reference into the place (a lending match, `match @&place`), where nothing is moved or dropped. |
+| `async_moves` | Which mentions of a slot move its value out, read off the source before it is rewritten, at the positions own_check moves a binding and along the same paths (a fork joins what falls through it; `return`, `break` and `continue` end a path; a loop's next pass and what follows a `break` see what was moved). A slot's part is followed as the slot is, so the rest of a slot stays usable after one field leaves it. Refuses a use after a move, a second `await` of a held future whose result is move-only, and a move into a poll source's operand, none of which Sema can see behind the poll's pointer. |
+| `async_check` | The bare-call rule (§16.2) for async fns and async methods, before monomorphisation so a generic's body is judged once, used or not (a bound's method is async when its trait declares it so), and again per instance after it; and the built-in `Future` / `future_poll` declared where the module names them. |
+| `async_cycle` | An async fn whose future would contain itself: a cycle in the graph of which async fn awaits which (`AlAsync.awaits`, recorded as each fn is analysed), reported at an await on the cycle, per instance. |
+| `async_trait` | A trait's `async fn` and its impls agree: an impl's method is async exactly when the trait's is, refused at the impl's method. Run by main before monomorphisation. |
 | `async_try` | `?` in an async fn (AGAST #5022): before `async_lower` builds the state machine, each `e?` in an async fn's body becomes the §14.2 match (`Ok(v) => v`, `Err(e) => return Err(e)`; the `Some` / `None` form for an Option-returning fn), in place, so its `return` is the future's Ready through the active defers. Its first arm carries the declared result type, which `emitter_try_check` checks the scrutinee's carrier against. |
-| `async_ast` | `async_lower`'s node builders and names: the AST nodes the lowering writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names it makes (`<f>$Future`, `<f>$poll`, `__poll_<k>`). Leaf code, reading only `ast`. |
+| `async_ast` | `async_lower`'s node builders and names: the AST nodes the lowering writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names it makes (`<f>$Future`, `<f>$poll`, the poll's `self$`), a poll source's match (`Some(v) => v`, `None => return false`). Leaf code, reading only `ast`. |
 | `named_variants` | A struct variant's named forms (§10.3, #4187): `V { b, a } =>` gets its bindings in field order and the literal `V { a: 1, b: 2 }` becomes the call `V(1, 2)`, in place, from the forms the parser noted (`named_form_note`); a missing, unknown or repeated field is refused at the name. Run by main once, after imports merge. |
 | `interp` | Parses one `{expr}` placeholder of a print string: re-enters the lexer/parser for its text. Called by Sema (`interp_check`, which notes each parse on its literal as `Expr.interp`) and by monomorphisation through `MonoCtx.interp_parse` (set by `main`); no emitter module reaches it (AGAST #4697). |
 | `interp_text` | The placeholder text rules every pass shares: where a placeholder is (`interp_next_slot`, `interp_match_brace`), its spec, which call's literal is split (`interp_split_literal`), and Sema's parse noted on it (`interp_parsed_at`). Imports no parser, so the emitter reads placeholders through it (AGAST #4697). |
@@ -199,7 +215,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `seen_names` | Which of some names each module sees (§15.1): its own, its imports' and what those `pub import`, from one read of each module's names. `type_twins` asks it which of the enums that share a variant name each file sees. |
 | `fn_conflicts` | One definition of a fn name in any one file's namespace (§15.3): `check_fn_conflicts` checks an import's fns against the fns of their names already merged, `check_fn_dups_in_file` one file's against each other. Split from `main`. |
 | `const_owner` | Which objects hold a const's data: the object of the file that declares a const table or struct const, read or not (lowering it is what checks its value), and any other object whose code reads it. Each copy is the object's own `internal` data, under a symbol carrying the declaring file's hash (`EmitterState.const_symbol`), so no object links to another's. |
-| `private_fn` | keep_one's keep_one_fn moves a private fn that must stay beside another file's fn of its name to `__priv_<file tag>_<name>`, renaming its file's calls with the locals' scopes (a local shadows a fn), so an imported generic's instance reaches its own file's fn (§15.2, #1858). `FnDef.written` keeps the symbol. |
+| `private_fn` | keep_one's keep_one_fn moves a private fn that must stay beside another file's fn of its name to `__priv_<file tag>_<name>`, renaming its file's calls with the locals' scopes (a local shadows a fn), so an imported generic's instance, and an imported async fn's body lowered again for its future's layout, reach their own file's fn (§15.2, #1858). `FnDef.written` keeps the symbol. |
 | `fn_cache` | Sig file per source: a snapshot of emitted IR plus what it depends on; the no-op rebuild fast path. |
 | `iface_text` | The interface text an import is parsed from (`<t>.rzi.ritz`), built from the tokens on a miss, byte-identical to ritz0's (module_interface.interface_text), and stored atomically; fn_cache's sig records imports by it, so a body-only edit of an import keeps the fast path (AGAST #2113). Its store key is `ritzlib.sha256`'s digest, the same one ritz0 writes. |
 
@@ -252,6 +268,18 @@ empty. A note that belongs to a move goes on that check's own entry.
   but `len`: `q.b` is refused at `q`, naming its type as written; a base that
   is no name and that Sema types as a by-value scalar has no field at all
   (`1.e5`). Run from `deref_field`'s member walk.
+
+- `async_check` — a bare call to an async fn or async method builds a future
+  and drops it: refused where it stands (§16.2), as a statement, a value or
+  the value of a typed `let`. Run by main over the whole module before
+  monomorphisation, and by `async_lower` over each instance after it.
+
+- `async_cycle` — an async fn can't await itself, straight or through
+  others: its future would contain itself. Run by `async_lower` once every
+  async fn's awaits are known.
+
+- `async_trait` — an impl's method is an `async fn` exactly when its trait
+  declares it one. Run by main before monomorphisation.
 
 - `binder_check` — a local can't take a module value's name, nor a name
   already in scope in its fn. Run by main over the whole module before
@@ -489,7 +517,7 @@ empty. A note that belongs to a move goes on that check's own entry.
   hash of its tokens; after imports resolve, two differing definitions that
   always coexist (no gate, or one target), or a gated one beside an ungated
   one on its own target, are "Conflicting struct definition" as in ritz0.
-  Two files' are twins, `type_twins`'s; enums and aliases are noted for it.
+  Two files' are twins, `type_twins`'s; enums, aliases and traits are noted for it.
 
 - `tail_value` — a `-> T` fn must not reach its end without a value. Its
   divergence walk (`tail_stmts_diverge`) is also read by `reachability` and
@@ -506,12 +534,14 @@ empty. A note that belongs to a move goes on that check's own entry.
   monomorphisation; `type_named` records where each name was written.
 
 - `type_twins` — types follow the fn rule (§15.3, #4609): two definitions of
-  one struct, enum or alias name conflict only in a module that sees both
-  (`import_vis`; a non-`pub` one is seen only in its own file, #4963), in
+  one struct, enum, alias or trait name conflict only in a module that sees both
+  (`import_vis`; a non-`pub` one is seen only in its own file, #4963; a
+  selective import brings in only what it lists), in
   ritz0's words; otherwise the one the input doesn't see is renamed
   `Name__<hash>` in the tokens of the files that see it, before they are parsed, its
   methods keep their `T_m` symbols, and a bare variant is judged over the
-  enums its file sees.
+  enums its file sees. A trait and a type of one name are two names, settled
+  apart; a file that sees a renamed one beside the other kind is refused.
 
 - `value_cycle` — a struct or enum may not contain itself by value
   (§9.1, #6782): "`A` contains itself by value through `b`", at the field's
@@ -562,6 +592,7 @@ empty. A note that belongs to a move goes on that check's own entry.
 | `array_len` | The `N` of an `[N]T` an expression names (§3.3), from the declarations alone: the emitter folds `xs.len` to it and `bool_kind` types `xs.len` as an integer. Imports only `emitter_core` and the AST. |
 | `bool_kind` | The emitter's bool kind of an expression: bool_check's inference (`sema_bool_kind`), still read by codegen and the emitter-side checks. |
 | `frame_limit` | Text scan of a fn's allocas: refuses a stack frame over 8 MiB at its largest local or temporary (#3739). |
+| `future_sizes` | With `RITZ1_FUTURE_SIZES` set, lists each future type the object emits and its size in bytes on stderr (`future <fn>$Future <bytes>`). |
 
 ### Generated vs hand-written
 

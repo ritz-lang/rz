@@ -1,0 +1,81 @@
+# ritzlib/async/queue.ritz - A queue between tasks: any task pushes, one waits for the next item
+#
+# A TaskQueue hands items from the tasks that make them to the one task that
+# takes them, in order. `push` never waits; `received` is a poll source
+# (LANGUAGE_SPEC 16.3) that is Pending while the queue is open and empty:
+#
+#     async fn drain(lines: @&TaskQueue<String>)
+#         var open: bool = true
+#         while open
+#             match await lines.received()
+#                 Some(line) => handle(line)
+#                 None => open = false
+#
+# `close` says no more will come: the taker is handed what is queued, then
+# None. The queue owns its items and drops the ones never taken.
+
+import ritzlib.async.runtime { TaskWaiter }
+import ritzlib.deque { VecDeque }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# Why a push queued nothing. The item is dropped.
+pub enum TaskPushError
+    Closed          # the queue was closed
+    NoMemory        # the queue could not grow
+
+# Items in arrival order, and the task waiting for the next one.
+pub struct TaskQueue<T>
+    items: VecDeque<T>
+    closed: bool
+    taker: TaskWaiter
+
+impl<T> TaskQueue<T>
+    # An open, empty queue.
+    pub fn new() -> TaskQueue<T>
+        let items: VecDeque<T> = VecDeque.new()
+        TaskQueue { items: items, closed: false, taker: TaskWaiter.new() }
+
+    # Add `item` at the back and wake the task waiting in `received`.
+    # Err(Closed) after `close` and Err(NoMemory) when the queue cannot
+    # grow; the item is dropped either way.
+    pub fn push(self: @&TaskQueue<T>, item: T) -> Result<(), TaskPushError>
+        if self.closed
+            return Err(TaskPushError.Closed)
+        if not self.items.push_back(item)
+            return Err(TaskPushError.NoMemory)
+        self.taker.wake()
+        Ok(())
+
+    # No more items will come. What is queued is still handed over.
+    pub fn close(self: @&TaskQueue<T>)
+        self.closed = true
+        self.taker.wake()
+
+    # True once `close` was called, whatever is still queued.
+    pub fn is_closed(self: @TaskQueue<T>) -> bool
+        self.closed
+
+    # How many items wait to be taken.
+    pub fn len(self: @TaskQueue<T>) -> i64
+        self.items.len()
+
+    # True when nothing waits to be taken.
+    pub fn is_empty(self: @TaskQueue<T>) -> bool
+        self.items.is_empty()
+
+    # The front item, or None when nothing is queued now. Never waits.
+    pub fn take(self: @&TaskQueue<T>) -> Option<T>
+        self.items.pop_front()
+
+    # A poll source: Pending while the queue is open and empty. Ready with
+    # Some(the front item), or with None once the queue is closed and empty.
+    # One task waits at a time.
+    pub fn received(self: @&TaskQueue<T>) -> Option<Option<T>>
+        match self.items.pop_front()
+            Some(item) => return Some(Some(item))
+            None => pass
+        if self.closed
+            return Some(None)
+        self.taker.park()
+        None

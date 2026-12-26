@@ -1,0 +1,1135 @@
+# test_async_runtime: tasks park on an fd, a deadline or another task; an
+# await with no runtime behind it blocks in place instead of spinning, and
+# one in an ordinary fn under a task lets the other tasks run.
+
+import ritzlib.async.runtime {
+    Runtime, TaskRunError, TaskId, TaskWaiter, any_ready, deadline_in, park_outside, pause,
+    reached, read_when_ready, readable, readable_by, set_outside_wait, spawn_task, writable,
+    writable_by, write_when_ready, yielded,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, PollFd, POLLOUT, pipe, poll }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant, CpuInstant }
+import ritzlib.option { Option }
+import ritzlib.process { signal_ignore }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.sys { SIGPIPE }
+import ritzlib.testlib { capture }
+import ritzlib.time { Duration, duration_ms }
+
+const LOG_CAP: i32 = 8
+
+# What one write puts in a pipe when a test fills it.
+const PIPE_CHUNK: i32 = 4096
+
+# Who finished, in order.
+struct Log
+    order: [LOG_CAP]i32
+    n: i32
+
+fn log_new() -> Log
+    var log: Log
+    log.n = 0
+    log
+
+fn note(log: @&Log, who: i32)
+    if log.n < LOG_CAP
+        log.order[log.n] = who
+        log.n += 1
+
+# A pipe, or the calling test fails.
+[[test_helper]]
+fn a_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe(2) gives a pipe"
+            Pipe.closed()
+
+# One byte read from `fd`: 1, 0 at end of stream, -1 on an error.
+fn read_byte(fd: @Fd) -> i64
+    var b: [1]u8
+    fd.read(@b).unwrap_or(-1)
+
+async fn read_when_readable(fd: @Fd, who: i32, log: @&Log) -> i64
+    await readable(fd)
+    note(log, who)
+    read_byte(fd)
+
+async fn write_after(fd: @Fd, pause: Duration, who: i32, log: @&Log) -> bool
+    await pause(pause)
+    note(log, who)
+    fd.write_str("x").is_ok()
+
+async fn note_after(pause: Duration, who: i32, log: @&Log) -> i32
+    await pause(pause)
+    note(log, who)
+    who
+
+async fn ready_by(fd: @Fd, pause: Duration) -> bool
+    let until: Instant = deadline_in(pause)
+    let ready: bool = await readable_by(fd, until)
+    ready
+
+async fn room_by(fd: @Fd, limit: Duration) -> bool
+    let until: Instant = deadline_in(limit)
+    let room: bool = await writable_by(fd, until)
+    room
+
+# Write to `p` until one more write would block.
+fn fill(p: @Pipe)
+    var chunk: [PIPE_CHUNK]u8
+    for i in 0..PIPE_CHUNK
+        chunk[i] = 0
+    loop
+        var one: []PollFd = [PollFd { fd: p.write.raw(), events: POLLOUT, revents: 0 }]
+        if poll(@one, 0).unwrap_or(0) == 0
+            return
+        if p.write.write(@chunk).is_err()
+            return
+
+async fn write_when_writable(fd: @Fd) -> bool
+    await writable(fd)
+    fd.write_str("y").is_ok()
+
+# ============================================================================
+# An fd
+# ============================================================================
+
+[[test]]
+fn test_readable_wakes_each_task_when_its_own_fd_has_data() -> i32
+    var a: Pipe = a_pipe()
+    var b: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+
+    var read_a = read_when_readable(@a.read, 1, @&log)
+    var read_b = read_when_readable(@b.read, 2, @&log)
+    var write_b = write_after(@b.write, duration_ms(20), 3, @&log)
+    var write_a = write_after(@a.write, duration_ms(40), 4, @&log)
+    rt.spawn(@&read_a)
+    rt.spawn(@&read_b)
+    rt.spawn(@&write_b)
+    rt.spawn(@&write_a)
+    let ran: bool = rt.run_spawned().is_ok()
+    let got_a: i64 = await read_a
+    let got_b: i64 = await read_b
+    a.close_quiet()
+    b.close_quiet()
+
+    assert ran, "every task runs to its end"
+    assert got_a == 1, "a's reader reads a's byte"
+    assert got_b == 1, "b's reader reads b's byte"
+    assert log.n == 4, "four tasks finished"
+    assert log.order[0] == 3, "b is written first"
+    assert log.order[1] == 2, "then b's reader wakes"
+    assert log.order[2] == 4, "then a is written"
+    assert log.order[3] == 1, "then a's reader wakes"
+    assert rt.task_count() == 0, "no task is left"
+    0
+
+[[test]]
+fn test_readable_is_ready_at_end_of_stream() -> i32
+    var p: Pipe = a_pipe()
+    var log: Log = log_new()
+    p.write.close_quiet()
+    var rt: Runtime = Runtime.new()
+    var reader = read_when_readable(@p.read, 1, @&log)
+    rt.block_on(@&reader)
+    let got: i64 = await reader
+    p.close_quiet()
+    assert got == 0, "the read that follows sees the end of the stream"
+    0
+
+[[test]]
+fn test_writable_is_ready_while_the_pipe_has_room() -> i32
+    var p: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
+    var writer = write_when_writable(@p.write)
+    rt.block_on(@&writer)
+    let wrote: bool = await writer
+    let got: i64 = read_byte(@p.read)
+    p.close_quiet()
+    assert wrote, "the write after writable succeeds"
+    assert got == 1, "and its byte is in the pipe"
+    0
+
+[[test]]
+fn test_readable_by_gives_up_at_its_deadline() -> i32
+    var p: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
+    let start: Instant = Instant.now()
+    var waiting = ready_by(@p.read, duration_ms(30))
+    rt.block_on(@&waiting)
+    let ready: bool = await waiting
+    let took: i64 = start.elapsed().as_millis()
+    p.close_quiet()
+    assert not ready, "nothing was written"
+    assert took >= 30, "it waited the whole 30 ms"
+    0
+
+[[test]]
+fn test_readable_by_is_true_once_there_is_data() -> i32
+    var p: Pipe = a_pipe()
+    let wrote: bool = p.write.write_str("z").is_ok()
+    var rt: Runtime = Runtime.new()
+    var waiting = ready_by(@p.read, duration_ms(5000))
+    rt.block_on(@&waiting)
+    let ready: bool = await waiting
+    p.close_quiet()
+    assert wrote, "the byte is written"
+    assert ready, "the byte was there before the deadline"
+    0
+
+# ============================================================================
+# Several fds
+# ============================================================================
+
+# Two read ends, as poll(2) takes them.
+struct Watched
+    fds: [2]PollFd
+
+fn watch(a: @Fd, b: @Fd) -> Watched
+    var w: Watched
+    w.fds[0] = a.poll_readable()
+    w.fds[1] = b.poll_readable()
+    w
+
+# How many of `w`'s fds are ready: 0 when `deadline` came first, -1 for an
+# Err.
+async fn ready_count(w: @&Watched, deadline: Option<Instant>) -> i32
+    match await any_ready(@w.fds, deadline)
+        Ok(n) => n
+        Err(_) => -1
+
+
+[[test]]
+fn test_writable_by_is_false_at_the_deadline_for_a_full_pipe_and_true_once_there_is_room() -> i32
+    var p: Pipe = a_pipe()
+    fill(@p)
+    var rt: Runtime = Runtime.new()
+    let start: Instant = Instant.now()
+    var while_full = room_by(@p.write, duration_ms(30))
+    rt.block_on(@&while_full)
+    let room_while_full: bool = await while_full
+    let took: i64 = start.elapsed().as_millis()
+    var chunk: [PIPE_CHUNK]u8
+    let drained: bool = p.read.read(@chunk).is_ok() and p.read.read(@chunk).is_ok()
+    var after_a_read = room_by(@p.write, duration_ms(5000))
+    rt.block_on(@&after_a_read)
+    let room_after_a_read: bool = await after_a_read
+    let waited: i64 = start.elapsed().as_millis()
+    p.close_quiet()
+
+    assert not room_while_full, "a full pipe has no room"
+    assert took >= 30, "it waited the whole 30 ms to say so"
+    assert drained, "two chunks are read back out"
+    assert room_after_a_read, "then there is room"
+    assert waited < 2000, "found at once, not at the deadline"
+    0
+
+[[test]]
+fn test_any_ready_wakes_for_whichever_fd_has_data_first() -> i32
+    var a: Pipe = a_pipe()
+    var b: Pipe = a_pipe()
+    var c: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var w: Watched = watch(@a.read, @b.read)
+    var reader = read_when_readable(@c.read, 1, @&log)
+    var watcher = ready_count(@&w, None)
+    var write_b = write_after(@b.write, duration_ms(5), 2, @&log)
+    var write_c = write_after(@c.write, duration_ms(15), 3, @&log)
+    rt.spawn(@&reader)
+    rt.spawn(@&watcher)
+    rt.spawn(@&write_b)
+    rt.spawn(@&write_c)
+    let ran: bool = rt.run_spawned().is_ok()
+    let ready: i32 = await watcher
+    let got: i64 = await reader
+    a.close_quiet()
+    b.close_quiet()
+    c.close_quiet()
+
+    assert ran, "every task runs to its end"
+    assert ready == 1, "one of the two is ready"
+    assert w.fds[0].revents == 0, "a stayed quiet"
+    assert w.fds[1].revents != 0, "b has the byte"
+    assert got == 1, "a task parked on one fd beside it still gets its own byte"
+    assert log.order[0] == 2, "b's writer"
+    assert log.order[1] == 3, "then c's"
+    assert log.order[2] == 1, "and only then c's reader"
+    0
+
+[[test]]
+fn test_any_ready_answers_zero_at_its_deadline() -> i32
+    var a: Pipe = a_pipe()
+    var b: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
+    var w: Watched = watch(@a.read, @b.read)
+    let wall: Instant = Instant.now()
+    var watcher = ready_count(@&w, Some(deadline_in(duration_ms(20))))
+    rt.block_on(@&watcher)
+    let took: i64 = wall.elapsed().as_millis()
+    let ready: i32 = await watcher
+    a.close_quiet()
+    b.close_quiet()
+
+    assert ready == 0, "nothing was written"
+    assert took >= 20, "it waited the whole 20 ms"
+    0
+
+[[test]]
+fn test_any_ready_awaited_with_no_runtime_blocks_in_place() -> i32
+    var a: Pipe = a_pipe()
+    var b: Pipe = a_pipe()
+    var w: Watched = watch(@a.read, @b.read)
+    let wall: Instant = Instant.now()
+    let cpu: CpuInstant = CpuInstant.now()
+    let quiet: i32 = await ready_count(@&w, Some(deadline_in(duration_ms(30))))
+    let burned: i64 = cpu.elapsed().as_millis()
+    let took: i64 = wall.elapsed().as_millis()
+    let wrote: bool = a.write.write_str("x").is_ok()
+    let ready: i32 = await ready_count(@&w, None)
+    a.close_quiet()
+    b.close_quiet()
+
+    assert quiet == 0, "nothing was written before the deadline"
+    assert took >= 30, "it waited the whole 30 ms"
+    assert burned < 20, "asleep in poll(2), not spinning"
+    assert wrote, "the byte is written"
+    assert ready == 1, "and then a is ready at once"
+    assert w.fds[0].revents != 0, "a has the byte"
+    0
+
+[[test]]
+fn test_any_ready_refuses_more_fds_than_it_can_wait_on() -> i32
+    # One more than READY_SET_MAX.
+    var many: [9]PollFd
+    for i in 0..9
+        many[i] = PollFd { fd: -1, events: 0, revents: 0 }
+    match any_ready(@many, None)
+        Some(answer) =>
+            match answer
+                Ok(_) =>
+                    assert false, "nine fds are one too many"
+                Err(e) =>
+                    match e
+                        Inval => pass
+                        _ =>
+                            assert false, "the refusal is Inval"
+        None =>
+            assert false, "it refuses at once, without parking"
+    0
+
+# ============================================================================
+# A deadline
+# ============================================================================
+
+[[test]]
+fn test_sleepers_wake_in_deadline_order_and_wait_together() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    let start: Instant = Instant.now()
+    var long = note_after(duration_ms(60), 1, @&log)
+    var short = note_after(duration_ms(20), 2, @&log)
+    rt.spawn(@&long)
+    rt.spawn(@&short)
+    let ran: bool = rt.run_spawned().is_ok()
+    let took: i64 = start.elapsed().as_millis()
+
+    assert ran, "both run to their ends"
+    assert log.order[0] == 2, "the 20 ms sleeper wakes first"
+    assert log.order[1] == 1, "the 60 ms sleeper second"
+    assert took >= 60, "the longer sleep is slept in full"
+    assert took < 80, "and the two are slept at once, not one after the other"
+    0
+
+[[test]]
+fn test_block_on_runs_the_spawned_tasks_while_its_future_waits() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var side = note_after(duration_ms(10), 1, @&log)
+    var main_task = note_after(duration_ms(30), 2, @&log)
+    rt.spawn(@&side)
+    rt.block_on(@&main_task)
+    let who: i32 = await main_task
+    assert who == 2, "block_on's future ran to its end"
+    assert log.n == 2, "and so did the spawned task"
+    assert log.order[0] == 1, "which finished first"
+    0
+
+# ============================================================================
+# Another task
+# ============================================================================
+
+# Closed until a task opens it; one task may wait for that.
+struct Gate
+    open: bool
+    waiter: TaskWaiter
+
+# A poll source: Pending until the gate is open.
+fn gate_open(g: @&Gate) -> Option<bool>
+    if g.open
+        return Some(true)
+    g.waiter.park()
+    None
+
+async fn pass_gate(g: @&Gate, who: i32, log: @&Log) -> bool
+    let through: bool = await gate_open(g)
+    note(log, who)
+    through
+
+async fn open_after(g: @&Gate, pause: Duration, who: i32, log: @&Log) -> i32
+    await pause(pause)
+    note(log, who)
+    g.open = true
+    g.waiter.wake()
+    who
+
+[[test]]
+fn test_waiter_wake_makes_the_parked_task_due() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = pass_gate(@&gate, 1, @&log)
+    var opener = open_after(@&gate, duration_ms(10), 2, @&log)
+    rt.spawn(@&passer)
+    rt.spawn(@&opener)
+    let ran: bool = rt.run_spawned().is_ok()
+    let through: bool = await passer
+
+    assert ran, "both run to their ends"
+    assert through, "the passer saw the gate open"
+    assert log.order[0] == 2, "the opener opens it"
+    assert log.order[1] == 1, "and only then does the passer go through"
+    0
+
+async fn opens(g: @&Gate) -> i32
+    g.open = true
+    g.waiter.wake()
+    0
+
+# Open `g` from a task of a runtime of its own, run inside the caller's poll.
+fn open_in_a_second_runtime(g: @&Gate)
+    var inner: Runtime = Runtime.new()
+    var opening = opens(g)
+    inner.block_on(@&opening)
+
+async fn open_nested_after(g: @&Gate, gap: Duration) -> i32
+    await pause(gap)
+    open_in_a_second_runtime(g)
+    0
+
+[[test]]
+fn test_a_wake_from_a_nested_runtime_reaches_the_task_of_the_outer_one() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = pass_gate(@&gate, 1, @&log)
+    var opener = open_nested_after(@&gate, duration_ms(10))
+    rt.spawn(@&passer)
+    rt.spawn(@&opener)
+    let ran: bool = rt.run_spawned().is_ok()
+
+    assert ran, "the passer was woken in its own runtime, so the run ends"
+    assert log.n == 1, "and it went through the gate"
+    0
+
+[[test]]
+fn test_a_wake_given_between_two_runs_is_kept_for_the_next() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = pass_gate(@&gate, 1, @&log)
+    var first = note_after(duration_ms(1), 2, @&log)
+    rt.spawn(@&passer)
+    rt.block_on(@&first)
+    assert rt.task_count() == 1, "the passer is left parked at the gate"
+
+    gate.open = true
+    gate.waiter.wake()
+    let ran: bool = rt.run_spawned().is_ok()
+    assert ran, "the wake made it due for the next run"
+    assert log.n == 2, "and it went through"
+    0
+
+[[test]]
+fn test_run_spawned_is_stuck_when_no_task_is_left_to_wake_the_rest() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = pass_gate(@&gate, 1, @&log)
+    rt.spawn(@&passer)
+    match rt.run_spawned()
+        Ok(_) =>
+            assert false, "nobody opens the gate, so the run cannot finish"
+        Err(e) =>
+            match e
+                Stuck => pass
+                Wait(_) =>
+                    assert false, "the wait itself did not fail"
+    assert rt.task_count() == 1, "the parked task is still held"
+    0
+
+# Stopped by another task, or woken by a byte: whichever comes first.
+struct Stop
+    raised: bool
+    waiter: TaskWaiter
+
+# A poll source: true once `fd` has a byte, false once `stop` is raised.
+fn byte_or_stop(fd: @Fd, stop: @&Stop) -> Option<bool>
+    if stop.raised
+        return Some(false)
+    stop.waiter.listen()
+    match readable(fd)
+        Some(_) => Some(true)
+        None => None
+
+async fn wait_for_byte_or_stop(fd: @Fd, stop: @&Stop) -> bool
+    let byte: bool = await byte_or_stop(fd, stop)
+    byte
+
+async fn raise_after(stop: @&Stop, gap: Duration) -> i32
+    await pause(gap)
+    stop.raised = true
+    stop.waiter.wake()
+    0
+
+[[test]]
+fn test_waiter_listen_wakes_a_task_that_is_parked_on_an_fd() -> i32
+    var p: Pipe = a_pipe()
+    var stop: Stop = Stop { raised: false, waiter: TaskWaiter.new() }
+    var rt: Runtime = Runtime.new()
+    var waiting = wait_for_byte_or_stop(@p.read, @&stop)
+    var raiser = raise_after(@&stop, duration_ms(10))
+    rt.spawn(@&waiting)
+    rt.spawn(@&raiser)
+    let ran: bool = rt.run_spawned().is_ok()
+    let byte: bool = await waiting
+    p.close_quiet()
+    assert ran, "both run to their ends"
+    assert not byte, "the stop ended the wait: no byte was ever written"
+    0
+
+# ============================================================================
+# A task that starts a task
+# ============================================================================
+
+async fn starts_a_child_and_waits(log: @&Log) -> i32
+    var child = note_after(duration_ms(20), 1, log)
+    let task: TaskId = spawn_task(@&child)
+    note(log, 2)
+    await task.finished()
+    note(log, 3)
+    let who: i32 = await child
+    who
+
+[[test]]
+fn test_spawn_task_runs_beside_its_parent_and_finished_waits_for_it() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var parent = starts_a_child_and_waits(@&log)
+    rt.block_on(@&parent)
+    let who: i32 = await parent
+    assert who == 1, "the parent reads the child's result"
+    assert log.n == 3, "three notes"
+    assert log.order[0] == 2, "the parent goes on while the child sleeps"
+    assert log.order[1] == 1, "the child finishes"
+    assert log.order[2] == 3, "and only then does finished() let the parent on"
+    assert rt.task_count() == 0, "no task is left"
+    0
+
+async fn waits_for_a_child_that_is_done(log: @&Log) -> i32
+    var child = note_after(duration_ms(1), 1, log)
+    let task: TaskId = spawn_task(@&child)
+    await pause(duration_ms(20))
+    note(log, 2)
+    await task.finished()
+    note(log, 3)
+    0
+
+[[test]]
+fn test_finished_is_ready_at_once_for_a_task_that_already_ended() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var parent = waits_for_a_child_that_is_done(@&log)
+    rt.block_on(@&parent)
+    assert log.n == 3, "the parent got past finished()"
+    assert log.order[0] == 1, "the child ended first"
+    0
+
+async fn idle() -> i32
+    0
+
+async fn joins(task: TaskId) -> i32
+    await task.finished()
+    0
+
+fn wait_for_a_task_with_no_runtime() -> i32
+    var rt: Runtime = Runtime.new()
+    var task = idle()
+    let id: TaskId = rt.spawn(@&task)
+    await joins(id)
+
+[[test]]
+fn test_finished_with_no_runtime_running_stops_the_program() -> i32
+    match capture(wait_for_a_task_with_no_runtime)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "status 101: nothing runs the task it waits for"
+            assert c.err_output().as_strview().contains("no runtime"), "and stderr says why"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+fn spawn_a_task_with_no_runtime() -> i32
+    var task = idle()
+    let id: TaskId = spawn_task(@&task)
+    0
+
+[[test]]
+fn test_spawn_task_with_no_runtime_stops_the_program() -> i32
+    match capture(spawn_a_task_with_no_runtime)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "status 101"
+            assert c.err_output().as_strview().contains("no runtime"), "and stderr says why"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+# ============================================================================
+# No runtime: an await in an ordinary fn blocks in place
+# ============================================================================
+
+[[test]]
+fn test_pause_awaited_with_no_runtime_blocks_without_spinning() -> i32
+    let wall: Instant = Instant.now()
+    let cpu: CpuInstant = CpuInstant.now()
+    await pause(duration_ms(40))
+    let burned: i64 = cpu.elapsed().as_millis()
+    let took: i64 = wall.elapsed().as_millis()
+    assert took >= 40, "the whole 40 ms pass"
+    assert burned < 20, "and the thread sleeps through them rather than polling in a loop"
+    0
+
+[[test]]
+fn test_readable_by_awaited_with_no_runtime_blocks_until_the_deadline() -> i32
+    var p: Pipe = a_pipe()
+    let wall: Instant = Instant.now()
+    let cpu: CpuInstant = CpuInstant.now()
+    let ready: bool = await ready_by(@p.read, duration_ms(40))
+    let burned: i64 = cpu.elapsed().as_millis()
+    let took: i64 = wall.elapsed().as_millis()
+    p.close_quiet()
+    assert not ready, "nothing was written"
+    assert took >= 40, "it waited the whole 40 ms"
+    assert burned < 20, "asleep in poll(2), not spinning"
+    0
+
+# An ordinary fn that awaits: under a task it cannot hand Pending up, so the
+# wait happens here, and the runtime's other tasks run meanwhile.
+fn nap(pause: Duration) -> i32
+    await pause(pause)
+    7
+
+async fn naps_in_place_then_sleeps(log: @&Log) -> i32
+    let seven: i32 = nap(duration_ms(30))
+    note(log, seven)
+    await pause(duration_ms(5))
+    note(log, 8)
+    seven
+
+[[test]]
+fn test_an_ordinary_fn_awaiting_under_a_task_waits_there_then_the_task_goes_on() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    let wall: Instant = Instant.now()
+    let cpu: CpuInstant = CpuInstant.now()
+    var task = naps_in_place_then_sleeps(@&log)
+    rt.block_on(@&task)
+    let burned: i64 = cpu.elapsed().as_millis()
+    let took: i64 = wall.elapsed().as_millis()
+    let seven: i32 = await task
+
+    assert seven == 7, "the ordinary fn's await finished"
+    assert log.n == 2, "and the task parked properly afterwards"
+    assert took >= 35, "30 ms in place, then 5 ms parked"
+    assert burned < 20, "neither wait spun"
+    0
+
+# True when `fd`'s byte came within `limit`.
+fn byte_in_place(fd: @Fd, limit: Duration) -> bool
+    await ready_by(fd, limit)
+
+async fn waits_in_place_for_a_byte(fd: @Fd, limit: Duration, who: i32, log: @&Log) -> bool
+    let came: bool = byte_in_place(fd, limit)
+    note(log, who)
+    await pause(duration_ms(1))
+    came
+
+[[test]]
+fn test_other_tasks_run_while_an_ordinary_fn_awaits_under_a_task() -> i32
+    var p: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    let wall: Instant = Instant.now()
+    var waiting = waits_in_place_for_a_byte(@p.read, duration_ms(500), 1, @&log)
+    var writer = write_after(@p.write, duration_ms(5), 2, @&log)
+    rt.spawn(@&waiting)
+    rt.spawn(@&writer)
+    let ran: bool = rt.run_spawned().is_ok()
+    let took: i64 = wall.elapsed().as_millis()
+    let came: bool = await waiting
+    p.close_quiet()
+
+    assert ran, "both run to their ends"
+    assert came, "the writer ran while the ordinary fn waited"
+    assert took < 250, "so the wait ended at the byte, not at its limit"
+    assert log.order[0] == 2, "the writer first"
+    assert log.order[1] == 1, "then the task whose ordinary fn waited for it"
+    0
+
+fn pass_in_place(g: @&Gate, who: i32, log: @&Log) -> bool
+    await pass_gate(g, who, log)
+
+async fn passes_in_place(g: @&Gate, who: i32, log: @&Log) -> bool
+    let through: bool = pass_in_place(g, who, log)
+    await pause(duration_ms(1))
+    through
+
+[[test]]
+fn test_an_ordinary_fn_awaiting_under_a_task_is_woken_by_another_task() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = passes_in_place(@&gate, 1, @&log)
+    var opener = open_after(@&gate, duration_ms(5), 2, @&log)
+    rt.spawn(@&passer)
+    rt.spawn(@&opener)
+    let ran: bool = rt.run_spawned().is_ok()
+    let through: bool = await passer
+
+    assert ran, "both run to their ends"
+    assert through, "the ordinary fn's await saw the gate open"
+    assert log.order[0] == 2, "the opener ran during the wait"
+    0
+
+async fn writes_one_then_the_other(first: @Fd, second: @Fd, gap: Duration) -> bool
+    await pause(gap)
+    let one: bool = first.write_str("x").is_ok()
+    await pause(gap)
+    let other: bool = second.write_str("x").is_ok()
+    one and other
+
+[[test]]
+fn test_a_task_waiting_in_place_is_not_polled_again_from_inside_its_wait() -> i32
+    var a: Pipe = a_pipe()
+    var b: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var outer = waits_in_place_for_a_byte(@a.read, duration_ms(500), 1, @&log)
+    var inner = waits_in_place_for_a_byte(@b.read, duration_ms(500), 2, @&log)
+    var writer = writes_one_then_the_other(@a.write, @b.write, duration_ms(5))
+    rt.spawn(@&outer)
+    rt.spawn(@&inner)
+    rt.spawn(@&writer)
+    let ran: bool = rt.run_spawned().is_ok()
+    let came_outer: bool = await outer
+    let came_inner: bool = await inner
+    a.close_quiet()
+    b.close_quiet()
+
+    assert ran, "all three run to their ends"
+    assert came_outer, "the outer wait got its byte"
+    assert came_inner, "the wait started inside it got its own"
+    assert log.order[0] == 2, "the inner wait ends first: the outer one resumes when it returns"
+    assert log.order[1] == 1, "then the outer one, whose byte came first"
+    0
+
+# Ready from its second poll on, without the runtime hearing that the park
+# its first poll made no longer stands.
+struct Twice
+    polls: i32
+    waiter: TaskWaiter
+
+fn second_time(t: @&Twice) -> Option<i32>
+    t.polls += 1
+    if t.polls >= 2
+        return Some(t.polls)
+    t.waiter.park()
+    None
+
+async fn asks_twice(t: @&Twice) -> i32
+    let polls: i32 = await second_time(t)
+    polls
+
+fn asks_in_place(t: @&Twice) -> i32
+    await asks_twice(t)
+
+async fn asks_in_place_then_sleeps(t: @&Twice, log: @&Log) -> i32
+    let polls: i32 = asks_in_place(t)
+    await pause(duration_ms(2))
+    note(log, polls)
+    polls
+
+fn park_after_a_source_that_did_not_settle() -> i32
+    var twice: Twice = Twice { polls: 0, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var task = asks_in_place_then_sleeps(@&twice, @&log)
+    rt.block_on(@&task)
+    let polls: i32 = await task
+    if polls == 2 and log.n == 1 then 0 else 1
+
+[[test]]
+fn test_a_task_parks_properly_after_an_in_place_wait_whose_source_did_not_settle() -> i32
+    match capture(park_after_a_source_that_did_not_settle)
+        Ok(c) =>
+            assert c.status.exit_code == 0, "the task's own wait parked it and it ran to its end"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+# ============================================================================
+# An event poll(2) cannot report
+# ============================================================================
+
+# Stands in for an event source that is not an fd: it has happened once the
+# outside wait has been made `OUTSIDE_WAITS_NEEDED` times.
+const OUTSIDE_WAITS_NEEDED: i32 = 3
+const OUTSIDE_WAIT_MS: i32 = 5
+
+var g_outside_waits: i32 = 0
+
+# The outside wait of these tests: sleep on the fds, a few milliseconds at
+# most, and count the call.
+fn counted_wait(fds: Span<PollFd>, timeout_ms: i32)
+    g_outside_waits += 1
+    var ms: i32 = OUTSIDE_WAIT_MS
+    if timeout_ms >= 0 and timeout_ms < ms
+        ms = timeout_ms
+    match poll(fds, ms)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A poll source: Pending until the stand-in event has happened.
+fn outside_event() -> Option<i32>
+    if g_outside_waits >= OUTSIDE_WAITS_NEEDED
+        return Some(g_outside_waits)
+    park_outside(None)
+    None
+
+async fn after_outside_event(who: i32, log: @&Log) -> i32
+    let waits: i32 = await outside_event()
+    note(log, who)
+    waits
+
+[[test]]
+fn test_park_outside_sleeps_in_the_registered_wait_and_other_tasks_still_run() -> i32
+    g_outside_waits = 0
+    set_outside_wait(counted_wait)
+    var p: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var outside = after_outside_event(1, @&log)
+    var reader = read_when_readable(@p.read, 2, @&log)
+    var writer = write_after(@p.write, duration_ms(1), 3, @&log)
+    rt.spawn(@&outside)
+    rt.spawn(@&reader)
+    rt.spawn(@&writer)
+    let ran: bool = rt.run_spawned().is_ok()
+    let waits: i32 = await outside
+    let got: i64 = await reader
+    p.close_quiet()
+
+    assert ran, "all three run to their ends"
+    assert waits == OUTSIDE_WAITS_NEEDED, "the outside task woke once its event had happened"
+    assert got == 1, "a task parked on an fd is still woken for it"
+    assert log.order[0] == 3, "the writer's deadline is honoured through the outside wait"
+    assert log.order[1] == 2, "the reader wakes on its byte before the outside event"
+    assert log.order[2] == 1, "the outside task last"
+    0
+
+[[test]]
+fn test_park_outside_with_no_runtime_makes_the_wait_in_place() -> i32
+    g_outside_waits = 0
+    set_outside_wait(counted_wait)
+    var log: Log = log_new()
+    let waits: i32 = await after_outside_event(1, @&log)
+    assert waits == OUTSIDE_WAITS_NEEDED, "the await made the wait itself until the event happened"
+    0
+
+# ============================================================================
+# Broken contracts end the program, loudly
+# ============================================================================
+
+fn never() -> Option<i32>
+    None
+
+async fn pending_forever() -> i32
+    let v: i32 = await never()
+    v
+
+fn drive_a_task_that_never_parks() -> i32
+    var rt: Runtime = Runtime.new()
+    var task = pending_forever()
+    rt.block_on(@&task)
+    0
+
+[[test]]
+fn test_a_pending_task_that_did_not_park_stops_the_program() -> i32
+    match capture(drive_a_task_that_never_parks)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "status 101"
+            assert c.err_output().as_strview().contains("without parking"), "and stderr says why"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+fn wait_in_place_for_a_wake_nobody_gives() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var passer = passes_in_place(@&gate, 1, @&log)
+    rt.block_on(@&passer)
+    0
+
+[[test]]
+fn test_waiting_in_place_for_a_wake_no_task_is_left_to_give_stops_the_program() -> i32
+    match capture(wait_in_place_for_a_wake_nobody_gives)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "status 101"
+            assert c.err_output().as_strview().contains("no task is left"), "and stderr says why"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+fn wait_for_a_wake_with_no_runtime() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var log: Log = log_new()
+    let through: bool = await pass_gate(@&gate, 1, @&log)
+    0
+
+[[test]]
+fn test_waiting_for_a_wake_with_no_runtime_stops_the_program() -> i32
+    match capture(wait_for_a_wake_with_no_runtime)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "status 101"
+            assert c.err_output().as_strview().contains("no runtime"), "and stderr says why"
+        Err(_) =>
+            assert false, "the child runs"
+    0
+
+# ============================================================================
+# The other tasks' turn
+# ============================================================================
+
+# After `gap`, write a byte to `to` and let the others have their turn
+# before noting `who`.
+async fn write_then_yield(to: @Fd, gap: Duration, who: i32, log: @&Log) -> bool
+    await pause(gap)
+    let wrote: bool = to.write_str("x").is_ok()
+    await yielded()
+    note(log, who)
+    wrote
+
+[[test]]
+fn test_yielded_lets_a_task_whose_fd_is_ready_run_first() -> i32
+    var p: Pipe = a_pipe()
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    # The yielding task holds the earlier slot: polled in slot order alone,
+    # it would go on before the reader.
+    var writer = write_then_yield(@p.write, duration_ms(10), 1, @&log)
+    var reader = read_when_readable(@p.read, 2, @&log)
+    rt.spawn(@&writer)
+    rt.spawn(@&reader)
+    let ran: bool = rt.run_spawned().is_ok()
+    let wrote: bool = await writer
+    p.close_quiet()
+
+    assert ran, "both run to their ends"
+    assert wrote, "the byte was written"
+    assert log.n == 2, "both noted"
+    assert log.order[0] == 2, "the reader, parked on the fd, took its byte first"
+    assert log.order[1] == 1, "and then the task that yielded went on"
+    0
+
+async fn yields_then_notes(who: i32, log: @&Log) -> i32
+    await yielded()
+    note(log, who)
+    who
+
+[[test]]
+fn test_yielded_is_ready_when_no_other_task_can_run() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var alone = yields_then_notes(1, @&log)
+    rt.block_on(@&alone)
+    assert log.n == 1, "a task alone gets its turn back"
+
+    let who: i32 = await yields_then_notes(2, @&log)
+    assert who == 2, "and with no runtime there is no one to wait for"
+    0
+
+fn yields_in_place(log: @&Log) -> i32
+    await yields_then_notes(3, log)
+
+async fn calls_a_fn_that_yields(log: @&Log) -> i32
+    let who: i32 = yields_in_place(log)
+    who
+
+[[test]]
+fn test_yielded_in_an_ordinary_fn_under_a_task_lets_the_others_run() -> i32
+    var log: Log = log_new()
+    var rt: Runtime = Runtime.new()
+    var yielder = calls_a_fn_that_yields(@&log)
+    var other = note_after(duration_ms(0), 4, @&log)
+    rt.spawn(@&yielder)
+    rt.spawn(@&other)
+    let ran: bool = rt.run_spawned().is_ok()
+    assert ran, "both run to their ends"
+    assert log.n == 2, "both noted"
+    assert log.order[0] == 4, "the other task ran inside the wait"
+    assert log.order[1] == 3, "before the yielding fn went on"
+    0
+
+# ============================================================================
+# Reads and writes that wait
+# ============================================================================
+
+const BIG: i64 = 300000
+
+# Read `fd` to its end; how many bytes came.
+async fn count_to_end(fd: @Fd) -> i64
+    var total: i64 = 0
+    var buf: [PIPE_CHUNK]u8
+    let scratch: [u8] = @buf
+    loop
+        let n: i64 = (await read_when_ready(fd, scratch, None)).unwrap_or(-1)
+        if n <= 0
+            return total
+        total += n
+
+# Write BIG bytes to `fd` and close it; true when every byte was written.
+async fn write_big(fd: @&Fd) -> bool
+    var data: Vec<u8> = vec_new<u8>()
+    for i in 0..BIG
+        data.push('z')
+    let done: bool = (await write_when_ready(fd, span_from_vec<u8>(@data), None)).is_ok()
+    fd.close_quiet()
+    done
+
+[[test]]
+fn test_write_when_ready_writes_more_than_a_pipe_holds_as_the_reader_takes_it() -> i32
+    var p: Pipe = a_pipe()
+    assert p.write.set_nonblocking(true).is_ok(), "the write end is non-blocking"
+    var rt: Runtime = Runtime.new()
+    var writing = write_big(@&p.write)
+    var reading = count_to_end(@p.read)
+    rt.spawn(@&writing)
+    rt.spawn(@&reading)
+    let ran: bool = rt.run_spawned().is_ok()
+    let wrote: bool = await writing
+    let got: i64 = await reading
+    p.close_quiet()
+
+    assert ran, "both run to their ends"
+    assert wrote, "every byte was written"
+    assert got == BIG, "and the reader received them all, then the end of the stream"
+    0
+
+async fn write_by(fd: @Fd, limit: Duration) -> Result<(), Errno>
+    let until: Instant = deadline_in(limit)
+    await write_when_ready(fd, "y".as_bytes(), Some(until))
+
+[[test]]
+fn test_write_when_ready_times_out_on_a_pipe_nobody_reads() -> i32
+    var p: Pipe = a_pipe()
+    assert p.write.set_nonblocking(true).is_ok(), "the write end is non-blocking"
+    fill(@p)
+    let stalled: Result<(), Errno> = await write_by(@p.write, duration_ms(20))
+    p.close_quiet()
+    match stalled
+        Ok(_) =>
+            assert false, "a full pipe takes nothing"
+        Err(e) =>
+            match e
+                TimedOut => pass
+                _ =>
+                    assert false, "the deadline is what ended the write"
+    0
+
+[[test]]
+fn test_write_when_ready_reports_a_reader_that_is_gone() -> i32
+    var p: Pipe = a_pipe()
+    assert p.write.set_nonblocking(true).is_ok(), "the write end is non-blocking"
+    assert signal_ignore(SIGPIPE).is_ok(), "SIGPIPE is ignored"
+    p.read.close_quiet()
+    let gone: Result<(), Errno> = await write_when_ready(@p.write, "y".as_bytes(), None)
+    p.close_quiet()
+    match gone
+        Ok(_) =>
+            assert false, "nobody is left to read"
+        Err(e) =>
+            match e
+                Pipe => pass
+                _ =>
+                    assert false, "the write says the reader is gone"
+    0
+
+async fn read_by(fd: @Fd, buf: [u8], limit: Duration) -> Result<i64, Errno>
+    let until: Instant = deadline_in(limit)
+    await read_when_ready(fd, buf, Some(until))
+
+[[test]]
+fn test_read_when_ready_gives_the_bytes_then_zero_at_the_end() -> i32
+    var p: Pipe = a_pipe()
+    var log: Log = log_new()
+    var buf: [8]u8
+    var rt: Runtime = Runtime.new()
+    var writing = write_after(@p.write, duration_ms(10), 1, @&log)
+    var reading = read_by(@p.read, @buf, duration_ms(2000))
+    rt.spawn(@&writing)
+    rt.spawn(@&reading)
+    let ran: bool = rt.run_spawned().is_ok()
+    let got: i64 = (await reading).unwrap_or(-1)
+    assert ran, "both run to their ends"
+    assert got == 1, "the one byte, once it was written"
+    assert buf[0] == 'x', "as written"
+
+    p.write.close_quiet()
+    let ended: i64 = (await read_when_ready(@p.read, @buf, None)).unwrap_or(-1)
+    let empty: [u8] = @buf
+    let none: i64 = (await read_when_ready(@p.read, empty.to(0), None)).unwrap_or(-1)
+    p.close_quiet()
+    assert ended == 0, "the end of the stream is Ok(0)"
+    assert none == 0, "and so is a read into no room"
+    0
+
+[[test]]
+fn test_read_when_ready_times_out_and_reports_a_closed_fd() -> i32
+    var p: Pipe = a_pipe()
+    var buf: [8]u8
+    let quiet: Result<i64, Errno> = await read_by(@p.read, @buf, duration_ms(20))
+    match quiet
+        Ok(_) =>
+            assert false, "nothing was written"
+        Err(e) =>
+            match e
+                TimedOut => pass
+                _ =>
+                    assert false, "the deadline is what ended the read"
+    p.close_quiet()
+    let closed: Result<i64, Errno> = await read_when_ready(@p.read, @buf, None)
+    match closed
+        Ok(_) =>
+            assert false, "a closed fd reads nothing"
+        Err(e) =>
+            match e
+                BadF => pass
+                _ =>
+                    assert false, "the read's own errno comes back"
+    0

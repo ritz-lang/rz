@@ -150,10 +150,11 @@ itself.
    - [net_addr](#net_addr) - IPv4, IPv6, IP and socket address value types
    - [net](#net) - TCP/IP socket operations
    - [netif](#netif) - The IPv4 addresses on this host's network interfaces
-   - [async_net](#async_net) - Async TCP networking
+   - [async_net](#async_net) - TCP accept, send and receive through an io_uring
    - [url](#url) - RFC 3986 references: parse, resolve, normalise
 8. [Async Runtime](#async-runtime)
-   - [async.runtime](#asyncruntime) - Drive one future with `rt.block_on`
+   - [async.runtime](#asyncruntime) - Tasks on one thread, waiting on fds, deadlines and each other
+   - [async.queue](#asyncqueue) - A queue between tasks
    - [async.tasks](#asynctasks) - Multi-task executor
    - [async.blocking_fs](#asyncblocking_fs) - Blocking file calls behind `async fn`
    - [uring](#uring) - io_uring bindings
@@ -5497,16 +5498,17 @@ fn addrs_of(name: StrView) -> Result<String, IfaceError>
 
 **Module**: `ritzlib.async_net`
 
-Socket I/O through the io_uring runtime.  Sockets are [net](#net)'s `Socket`
-(`pub import`ed); `runtime_send` / `runtime_recv` borrow it (`@s`, AGAST
-#5021).  The i32-fd `tcp_*` / `set_*` / `ipv4` functions were deleted by AGAST
-#4645.
+TCP accept, send and receive through an io_uring the caller owns, one call
+at a time: each submits one operation and returns with its result, so the
+ring must have nothing else in flight. Sockets are [net](#net)'s `Socket`,
+and the ring is [uring](#uring)'s `IoUring` (both `pub import`ed). Every call
+borrows its socket.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `runtime_accept` | `fn(rt: @&Runtime, server: @Socket) -> Result<Socket, Errno>` | Async accept |
-| `runtime_send` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async send |
-| `runtime_recv` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async receive; `Ok(0)` at EOF |
+| `ring_accept` | `fn(ring: @&IoUring, server: @Socket) -> Result<Socket, Errno>` | Accept a connection on the listening `server`: the connected `Socket`, the caller's to close. `Err(Busy)` when the ring's submission queue is full, otherwise the errno of the submission or of the accept |
+| `ring_send` | `fn(ring: @&IoUring, sock: @Socket, data: Span<u8>) -> Result<i64, Errno>` | Send `data`: the bytes sent, possibly fewer than `data.len` |
+| `ring_recv` | `fn(ring: @&IoUring, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Receive into `buf`: the bytes received, `Ok(0)` once the peer has closed |
 
 ---
 
@@ -5575,73 +5577,220 @@ fn main() -> i32
 
 **Module**: `ritzlib.async.runtime`
 
-Drives one future, or one blocking operation at a time, on an io_uring of its
-own. For many concurrent tasks, use [async.tasks](#asynctasks).
+Runs async fns as tasks on one thread. A task is a future its caller holds and
+has handed to `spawn`. A task that cannot go on *parks*: it names what it
+waits for (an fd a read or a write would not block on, a deadline, a wake from
+another task) and its poll answers Pending. `run_spawned` and `block_on` poll
+every task that is due and, when none is, wait in one `poll(2)` for the first
+thing any task is parked on. The same module serves Linux and Harland.
 
-**Poll sources**: `rt.poll_read(@fd, buf, offset)` and `rt.poll_write(@fd, buf, offset)` (`fd` a borrowed `ritzlib.fd` `Fd`, AGAST #5016) return `Option<i32>`, the type `await` reads in an async fn (LANGUAGE_SPEC §16.1): `None` while the operation is in flight (the future is suspended on it), then `Some(result)`, whatever the result is: 0 at EOF, -1 for -EPERM, -12 if no SQE was free (AGAST #4558).
+Waiting is for readiness: the kernel is never handed a buffer to fill later.
+A task waits for one thing at a time; two waits at once are two tasks.
+For a server that owns its sockets on an io_uring, use [async.tasks](#asynctasks).
 
 ```ritz
-import ritzlib.uring
+import ritzlib.async.runtime
+import ritzlib.time
 
-struct SpawnTask
-    f: @&Future
-    user_data: i64
-    state: i32
-    io_result: i32
-    io_ready: i32
+# Count down from `from`, one step every `gap`.
+async fn count_down(from: i32, gap: Duration) -> i32
+    var left: i32 = from
+    while left > 0
+        await pause(gap)
+        left -= 1
+    from
 
-struct Runtime
-    ring: IoUring
-    initialized: bool
-    next_user_data: i64
-    waker_user_data: i64
-    waker_io_result: i32
-    waker_io_ready: i32
-    waker_active: i32
-    spawn_tasks: [64]SpawnTask
-    spawn_count: i32
-    current_task: i32
+fn main() -> i32
+    var rt: Runtime = Runtime.new()
+    var quick = count_down(2, duration_ms(1))
+    var slow = count_down(3, duration_ms(2))
+    rt.spawn(@&quick)
+    rt.spawn(@&slow)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return 1
+    let a: i32 = await quick
+    let b: i32 = await slow
+    a + b - 5
 ```
 
-`waker_io_ready`, not the value of `waker_io_result`, says whether a completion
-is waiting, so a read at EOF returns `Some(0)` rather than being resubmitted
-(AGAST #2328). A hand-written poll function returns `None` while Pending and
-`Some(v)` when Ready, so an -EPERM result it was handed is `Some(-1)`, never
-read as Pending (AGAST #4558).
-
-`rt.spawn`/`rt.run_spawned` queue several held futures on one runtime (LARB R79).
-Each queued task has its own waker slot (`SpawnTask`): while a task's poll
-runs, `current_task` names it, so `runtime_poll_*` records the operation's
-`user_data` and result in that task rather than the runtime's single waker.
-With `current_task` at -1 — `rt.block_on` and the legacy poll-fn drivers — the
-single waker behaves exactly as before. `rt.run_spawned` fails loudly (exit 101),
-as `rt.block_on` does, when a poll reports Pending without suspending on the ring
-(LARB R78).
+**Poll sources** (LANGUAGE_SPEC §16.3): await these in an async fn. Each checks
+what it waits for on every poll, so a task woken for any other reason checks
+again and parks again.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `get_runtime` | `fn() -> Result<@&Runtime, Errno>` | The global runtime, created on first use; `Err` if its ring can't be set up |
-| `cleanup_runtime` | `fn()` | Cleanup global runtime |
+| `readable(fd)` | `fn(fd: @Fd) -> Option<()>` | Pending until a read of `fd` would not block: there is data, the stream has ended, or the read will fail. `fd` need not be non-blocking |
+| `writable(fd)` | `fn(fd: @Fd) -> Option<()>` | Pending until a write to `fd` would not block |
+| `readable_by(fd, deadline)` | `fn(fd: @Fd, deadline: Instant) -> Option<bool>` | `readable` with a time limit: `true` once readable, `false` once `deadline` has passed first |
+| `writable_by(fd, deadline)` | `fn(fd: @Fd, deadline: Instant) -> Option<bool>` | `writable` with a time limit |
+| `reached(deadline)` | `fn(deadline: Instant) -> Option<()>` | Pending until the clock reaches `deadline` |
+| `any_ready(fds, deadline)` | `fn(fds: Span<PollFd>, deadline: Option<Instant>) -> Option<Result<i32, Errno>>` | `poll(2)` as a poll source: Pending until one of `fds` is ready for its `events` or `deadline` passes. `Ok(how many have a non-zero revents)`, `Ok(0)` at the deadline; `Err(Inval)` for more than `READY_SET_MAX` (8) fds. `fds` must outlive the wait: keep it in a struct the async fn borrows |
+| `yielded()` | `fn() -> Option<()>` | Pending until the runtime's other tasks have had a turn: each one that is due, or whose fd or deadline was ready when this was awaited, has been polled once. For a task about to change what another task's next step depends on. Ready at once with no runtime running a task |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `pause(d)` | `async fn(d: Duration)` | Let `d` pass; other tasks run meanwhile |
+| `read_when_ready(fd, buf, deadline)` | `async fn(fd: @Fd, buf: [u8], deadline: Option<Instant>) -> Result<i64, Errno>` | Up to `buf.len` bytes of `fd` once it has some, the other tasks running until then: `Ok(how many)`, `Ok(0)` at the end of the stream and for an empty `buf`. `Err(TimedOut)` when `deadline` passes with nothing to read, else the read's own errno. `fd` need not be non-blocking |
+| `write_when_ready(fd, data, deadline)` | `async fn(fd: @Fd, data: [u8], deadline: Option<Instant>) -> Result<(), Errno>` | Write all of `data` to the non-blocking `fd`, waiting for room with the other tasks running. `Err(TimedOut)` when `deadline` passes first, with any part of `data` written; else the write's own errno: `Err(Pipe)` once the reader is gone, if SIGPIPE is blocked or ignored |
+| `deadline_in(d)` | `fn(d: Duration) -> Instant` | The instant `d` from now, for `reached` and the `_by` sources |
+| `spawn_task(f)` | `fn(f: @&Future) -> TaskId` | From inside a task: make the held future `f` a task of the runtime running this one. The caller keeps `f` alive until `finished`. With no runtime running, the program ends (status 101) |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Runtime.new()` | `fn() -> Result<Runtime, Errno>` | A runtime on a new 256-entry ring; `Err` from `IoUring.new` |
-| `rt.destroy()` | `fn()` | Destroy runtime |
-| `rt.read(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Read, waiting for the result |
-| `rt.write(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Write, waiting for the result |
-| `rt.close(fd)` | `fn(fd:= Fd) -> Result<(), Errno>` | Close, waiting for the result; takes the `Fd`, so it can't be used again (`Ok(())` at once if already closed) |
-| `rt.block_on(f)` | `fn(f: @&Future)` | Poll a future to completion; read the result with `await p` (LARB R79) |
-| `rt.spawn(f)` | `fn(f: @&Future)` | Queue a held future for `rt.run_spawned()`; the caller keeps it alive until the drain returns |
-| `rt.run_spawned()` | `fn() -> Result<(), Errno>` | Poll every spawned future until finished, waiting on the ring; `Ok(())` once the queue is drained |
-| `rt.poll_read(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a read; `None` while it is in flight, then `Some(result)` |
-| `rt.poll_write(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a write; `None` while it is in flight, then `Some(result)` |
-| `rt.wait_for_io()` | `fn() -> Result<(), Errno>` | Wait for a completion and hand each one to its waker or spawn task |
-| `rt.waker_register(user_data)` | `fn(user_data: i64)` | Suspend on an operation submitted by hand |
-| `rt.waker_clear()` | `fn()` | Stop waiting for that operation |
+| `Runtime.new()` | `fn() -> Runtime` | A runtime with no tasks. It holds up to `SPAWN_MAX_TASKS` (64) and allocates nothing. Keep it where it is from its first `spawn` on: a `TaskId` points at it |
+| `rt.spawn(f)` | `fn(f: @&Future) -> TaskId` | Make the held future `f` a task, due its first poll in the next run. The caller keeps it alive until that run returns and reads its result with `await`. A 65th unfinished task ends the program (status 101) |
+| `rt.run_spawned()` | `fn() -> Result<(), TaskRunError>` | Run every task to its end. `Err(Stuck)` when every task that remains waits for a wake no task is left to give; `Err(Wait(errno))` when `poll(2)` fails. Unfinished tasks stay spawned |
+| `rt.block_on(f)` | `fn(f: @&Future)` | Run `f` to its end, and the spawned tasks with it meanwhile; read the result with `await` (LARB R79). A wait that cannot end ends the program (status 101) |
+| `rt.task_count()` | `fn() -> i32` | How many spawned tasks have not finished |
+| `task.finished()` | `fn() -> Option<()>` | A poll source: Pending until the task `spawn` or `spawn_task` named has finished. One task waits for a given task at a time. For an unfinished task with no runtime running, the program ends (status 101) |
 
-`rt.poll_read` / `rt.poll_write` use the waker's ready flag, not its result value, so a read at
-EOF (0) or a -EPERM completion (-1) is returned as a result rather than
-resubmitted (AGAST #2328, #4485).
+A poll that answers Pending without parking could never be polled again, so
+`run_spawned` and `block_on` end the program (status 101, a message on stderr)
+rather than hang (LARB R78).
+
+**`await` in an ordinary fn** drives its future in place (LANGUAGE_SPEC
+§16.2), so a wait it reaches cannot hand Pending up to anyone:
+
+- With no runtime behind it, the wait blocks where it stands in `poll(2)`: the
+  same async fn serves a caller that has no tasks, and does not spin. A wait
+  for another task's wake cannot be served that way and ends the program
+  (status 101).
+- Under a task, the runtime's other tasks run until the wait is over, the
+  waiting task's poll still on the stack beneath them. This is how a `Drop`, a
+  function reached through a `fn` pointer, or a call that would make an async
+  fn await itself waits without stopping the rest of the program. A task
+  polled from inside such a wait that makes one of its own holds the outer one
+  up until it returns, so neither may wait for the other; a wait no task is
+  left to end ends the program (status 101).
+
+**`TaskWaiter`** is where one task waits until another wakes it: the piece a new
+poll source is built from ([async.queue](#asyncqueue) is one). The source
+checks its own condition first and parks only to answer `None`; whoever makes
+the condition true calls `wake`.
+
+```ritz
+import ritzlib.async.runtime
+
+# Closed until a task opens it.
+struct Gate
+    open: bool
+    waiter: TaskWaiter
+
+# A poll source: Pending until the gate is open.
+fn gate_open(g: @&Gate) -> Option<bool>
+    if g.open
+        return Some(true)
+    g.waiter.park()
+    None
+
+async fn pass_gate(g: @&Gate) -> i32
+    let through: bool = await gate_open(g)
+    if through then 0 else 1
+
+async fn open_gate(g: @&Gate) -> i32
+    g.open = true
+    g.waiter.wake()
+    0
+
+fn main() -> i32
+    var gate: Gate = Gate { open: false, waiter: TaskWaiter.new() }
+    var rt: Runtime = Runtime.new()
+    var passer = pass_gate(@&gate)
+    var opener = open_gate(@&gate)
+    rt.spawn(@&passer)
+    rt.spawn(@&opener)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return 1
+    await passer
+```
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `TaskWaiter.new()` | `fn() -> TaskWaiter` | A waiter with no task parked |
+| `w.park()` | `fn()` | Park the running task here until `wake`; the caller's poll source answers `None` next |
+| `w.listen()` | `fn()` | Have `wake` make the running task due, without parking it: for a source that goes on to wait for an fd or a deadline as well |
+| `w.wake()` | `fn()` | Make the task parked here due again, in the runtime it was spawned on: between two runs, the next run polls it. Nothing happens when none is, or when it has finished |
+
+**Events `poll(2)` cannot report.** Some events are not an fd's: Harland's
+network exchange is one. A program that has such a source says once how to
+sleep for it, and the source parks with `park_outside` after checking its own
+condition.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `set_outside_wait(wait)` | `fn(wait: fn(Span<PollFd>, i32))` | `wait(fds, timeout_ms)` returns when such an event may have happened, when one of `fds` is ready, or after the timeout (negative: no limit); returning early is allowed. The runtime calls it in place of `poll(2)` while any task is parked outside |
+| `park_outside(deadline)` | `fn(deadline: Option<Instant>)` | Park the running task until the outside wait returns or `deadline` passes; with no task running, make that wait here. With no outside wait registered, the program ends (status 101) |
+
+| Type | Variants | Description |
+|------|----------|-------------|
+| `TaskRunError` | `Stuck`, `Wait(Errno)` | Why `run_spawned` returned with tasks unfinished |
+| `TaskId` | | A spawned task, for `finished` |
+
+---
+
+### async.queue
+
+**Module**: `ritzlib.async.queue`
+
+A queue between tasks: any task pushes, one task waits for the next item.
+`push` never waits. `close` says no more will come: the taker is handed what
+is queued, then `None`. The queue owns its items and drops the ones never
+taken.
+
+```ritz
+import ritzlib.async.queue
+import ritzlib.async.runtime
+
+# The sum of everything pushed before the queue was closed.
+async fn total(q: @&TaskQueue<i64>) -> i64
+    var sum: i64 = 0
+    var open: bool = true
+    while open
+        match await q.received()
+            Some(n) =>
+                sum += n
+            None =>
+                open = false
+    sum
+
+async fn feed(q: @&TaskQueue<i64>) -> i32
+    var taken: i32 = 0
+    for n in 1..4
+        if q.push(n).is_ok()
+            taken += 1
+    q.close()
+    taken
+
+fn main() -> i32
+    var q: TaskQueue<i64> = TaskQueue.new()
+    var rt: Runtime = Runtime.new()
+    var taker = total(@&q)
+    var feeder = feed(@&q)
+    rt.spawn(@&taker)
+    rt.spawn(@&feeder)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return 1
+    let sum: i64 = await taker
+    if sum == 6 then 0 else 1
+```
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `TaskQueue.new()` | `fn() -> TaskQueue<T>` | An open, empty queue |
+| `q.push(item)` | `fn(item: T) -> Result<(), TaskPushError>` | Add `item` at the back and wake the task waiting in `received`. `Err(Closed)` after `close`, `Err(NoMemory)` when the queue cannot grow; the item is dropped either way |
+| `q.received()` | `fn() -> Option<Option<T>>` | A poll source: Pending while the queue is open and empty; ready with `Some(the front item)`, or with `None` once it is closed and empty. One task waits at a time |
+| `q.take()` | `fn() -> Option<T>` | The front item, or `None` when nothing is queued now. Never waits |
+| `q.close()` | `fn()` | No more items will come; what is queued is still handed over |
+| `q.is_closed()` / `q.is_empty()` | `fn() -> bool` | Whether `close` was called / nothing is queued |
+| `q.len()` | `fn() -> i64` | How many items wait to be taken |
+
+| Type | Description |
+|------|-------------|
+| `TaskQueue<T>` | Items in arrival order, and the task waiting for the next one |
+| `TaskPushError` | Why a push queued nothing: `Closed`, `NoMemory` |
 
 ---
 
@@ -5855,6 +6004,20 @@ struct IoUring
 | `ring.cqe_seen(cqe)` | `fn(cqe: @IoUringCqe)` | Mark CQE consumed |
 | `ring.supports(op)` | `fn(op: u8) -> bool` | Whether the kernel implements opcode `op` (`IORING_REGISTER_PROBE`; false if the probe fails) |
 | `ring.cleanup()` | `fn()` | Alias for `ring.destroy()` |
+
+**One operation at a time**: each of these runs one operation on the ring and
+returns with its result, the thread asleep in io_uring_enter(2) until then.
+The ring must have nothing else queued or in flight; when the call returns,
+the kernel no longer holds the caller's buffer. `Err(Busy)` when the
+submission queue is full, otherwise the errno of the submission or of the
+operation.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `ring.read(fd, buf, offset)` | `fn(fd: @Fd, buf: Span<u8>, offset: i64) -> Result<i64, Errno>` | Read into `buf`: the bytes read, `Ok(0)` at the end. `offset` is where in a file; 0 for a pipe or a socket |
+| `ring.write(fd, data, offset)` | `fn(fd: @Fd, data: Span<u8>, offset: i64) -> Result<i64, Errno>` | Write `data`: the bytes written, possibly fewer than `data.len` |
+| `ring.accept(listener)` | `fn(listener: @Fd) -> Result<Fd, Errno>` | Accept a connection on a listening socket: an `Fd` the caller owns and closes |
+| `ring.close(fd)` | `fn(fd: Fd) -> Result<(), Errno>` | Close `fd`, taking it; `Ok(())` at once for one already closed. The descriptor is released on every path |
 
 **SQE Preparation**:
 
@@ -6145,6 +6308,9 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
 | `wait_timeout` | `fn(self: @&Child, limit: Duration) -> Result<Option<i32>, Errno>` | Sleep until it exits or `limit` (`ritzlib.time`) has passed: `Ok(Some(code))` as `wait` gives it, collected; `Ok(None)` at the limit, the child still running and uncollected for `wait`, `kill` or `stop_group`; `Err(Child)` once collected. It looks 1 ms in, then at doubling intervals up to 16 ms. `rz test` on Harland bounds a test binary with it |
+| `exited` | `fn(self: @&Child) -> Option<Result<i32, Errno>>` | `wait` as a poll source ([async.runtime](#asyncruntime)): `await child.exited()` is Pending while the child runs, then gives what `wait` gives. The exit itself wakes the awaiting task where it is an fd (`poll_exited`); elsewhere the task looks again every few milliseconds. The program's other tasks run meanwhile |
+| `poll_exited` | `fn(self: @&Child) -> Option<PollFd>` | What to give `poll` or `any_ready` to learn of the exit beside other fds: readable from the exit on, until the child is collected (`try_wait`). `None` where a child's exit is no fd (Harland, Linux before 5.3) and once it is collected |
+| `exited_by` | `fn(self: @&Child, deadline: Instant) -> Option<Result<Option<i32>, Errno>>` | `exited` with a time limit, as `try_wait` answers: `Ok(Some(code))` once it has exited, `Ok(None)` once `deadline` has passed first (the child still runs, nothing is collected) |
 | `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
 | `stop` | `fn(self: @&Child)` | Kill it and collect it, whatever its state: for giving up on a child |
 | `stop_group` | `fn(self: @&Child)` | Kill its group, then `stop` it: with `own_group`, whatever it started dies too. Linux: SIGKILL to the process group, while the child is not collected (a reused pid is never signalled). Harland: `GroupKill` (0x212), also after the child is collected (pids are never reused), returning once all of it has exited. Without `own_group`, `stop` |
@@ -6435,7 +6601,7 @@ program as `Key.Ctrl('c')`. `Errno` comes with the import.
 | `term_echo_off` | `fn(fd: @Fd) -> Result<EchoOff, Errno>` | Echo off, line editing and signal keys kept, until the guard is dropped: a passphrase prompt. `.fd()`. Err(ENOTTY) for a pipe or file |
 | `term_push_key_flags` | `fn(fd: @Fd, flags: u32) -> Result<KeyFlagsPushed, Errno>` | Ask the terminal for kitty keyboard reports with `flags` (`KEYS_*`) and query which it took (the answer reaches `KeyDecoder.key_flags`); the guard pops them when dropped |
 | `KeyFlagsPushed.settle` | `fn(self: @&KeyFlagsPushed, input: i32, wait_ms: i32) -> Result<KeysSettled, Errno>` | Pop the flags now, query them, and read `input` one byte at a time, discarding it, up to the terminal's answer: a report it sent under the flags (the release of the key that quit) is read here, while the input is still raw, not by the shell after the program. `KeysSettled.Answered`, `.TimedOut` (no answer within `wait_ms`) or `.Ended` (input closed); Err when the pop or a read fails. The guard pops nothing more when dropped. Only for a terminal that answered the push's query: one that never answers costs the whole wait |
-| `key_reader` | `fn(fd: @Fd) -> KeyReader` | `.read_key() -> Result<Key, InputEnd>`, one byte per read. `.poll_key(wait_ms: i32) -> Result<Option<Key>, InputEnd>`: the same, but `None` when no key starts within `wait_ms` (negative: wait as long as it takes), so a loop with other work (a player's pump) polls with 0. After an incomplete sequence it waits `escape_timeout_ms` (default `ESCAPE_TIMEOUT_MS`, 25) for the rest through `timedread.read_timeout`, so a lone ESC is `Key.Escape` without the next keystroke, on Linux and Harland. `.take_overruns() -> u32`: input bytes the terminal dropped since the last call (Harland's console with its 16 KiB queue full; 0 on Linux), for the program to report |
+| `key_reader` | `fn(fd: @Fd) -> KeyReader` | `.read_key() -> Result<Key, InputEnd>`, one byte per read. `.poll_key(wait_ms: i32) -> Result<Option<Key>, InputEnd>`: the same, but `None` when no key starts within `wait_ms` (negative: wait as long as it takes), so a loop with other work (a player's pump) polls with 0. After an incomplete sequence it waits `escape_timeout_ms` (default `ESCAPE_TIMEOUT_MS`, 25) for the rest through `timedread.read_timeout`, so a lone ESC is `Key.Escape` without the next keystroke, on Linux and Harland. `.pressed() -> Option<Result<Key, InputEnd>>`: the same keys as a poll source for `await` in an async fn ([async.runtime](#asyncruntime)), the awaiting task parked between keys so the program's other tasks run. `.take_overruns() -> u32`: input bytes the terminal dropped since the last call (Harland's console with its 16 KiB queue full; 0 on Linux), for the program to report |
 | `key_decoder` | `fn() -> KeyDecoder` | The byte-at-a-time decoder: `.feed(b) -> Option<Key>` (presses and repeats; a release is None), `.feed_event(b) -> Option<KeyReport>`, `.take_held()` / `.take_held_event()` (ESC then `x` is two keys), `.pending()`, `.flush()` (what a timeout does), `.reset()`, `.key_flags() -> Option<u32>` (the terminal's answer to `query_key_flags`, None until one arrives). Reads the kitty keyboard protocol's `ESC [ code ; mods : event u` reports and the same fields on the arrow, Home, End and `~` keys |
 | `Key` | enum | `Char(u32)` (UTF-8 decoded), `Ctrl(u8)` (the lower-case letter), `Enter`, `Tab`, `Backspace`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F(u8)`, `PasteStart` and `PasteEnd` (around a paste, after `TermOut.mark_pastes`), `Mod(Modifier)` (`Shift`, `Ctrl`, `Alt`, `Logo` on their own: CSI u only), `Unknown`; `.eq(other)` |
 | `KeyReport` | struct | `key: Key`, `mods: KeyMods` (`shift`, `alt`, `ctrl`, `logo`; `.any()`), `action: KeyTransition` (`Press`, `Repeat`, `Release`). A legacy sequence is a press with no modifiers (`KeyReport.press(key)`); a terminal sends repeats and releases only after the program writes `ESC [ > flags u` with flag 2, and pops them with `ESC [ < u` |
@@ -7015,6 +7181,7 @@ and Harland its clock syscall's (the TSC since boot).
 | `i.elapsed()` | `fn() -> Duration` | The time from `i` to now |
 | `i.duration_since(earlier)` | `fn(earlier: Instant) -> Option<Duration>` | The time from `earlier` to `i`; `None` when `earlier` is later |
 | `i.checked_add(d)` | `fn(d: Duration) -> Option<Instant>` | `i + d`; `None` when it leaves the clock's range |
+| `i.saturating_add(d)` | `fn(d: Duration) -> Instant` | `i + d`, stopping at the latest instant there is (the earliest, for a negative `d`) when the sum leaves the clock's range |
 | `i.checked_sub(d)` | `fn(d: Duration) -> Option<Instant>` | `i - d`; `None` when it leaves the clock's range |
 | `a.compare(@b)` | `fn(other: @Instant) -> Ordering` | The total order (`Ord`) |
 

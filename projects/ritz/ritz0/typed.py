@@ -40,6 +40,9 @@ MOVE_CHECKER_READS = (
     rast.UnaryOp, rast.BinOp, rast.TryOp, rast.ArrayLit, rast.ArrayFill,
     rast.TupleLit,
     rast.Ident, rast.Field, rast.Match, rast.MethodCall,
+    # Read from `Typed.awaited`, what the await gives: the table's own entry
+    # for an `await` of an async fn's call is `unknown`.
+    rast.Await,
 )
 
 # The kinds the emitter takes from the table (LLVMEmitter._typed_type).
@@ -89,6 +92,10 @@ class Typed:
         self._in_body: Dict[Tuple[int, int], Tuple[object, rast.Expr, rast.Type]] = {}
         # The body `record` files under (`enter`).
         self._body: Optional[rast.FnDef] = None
+        # (id(body), id(expr)) -> (body, expr, type): what `await` gives, for
+        # an `await` and for the async call whose future it would drive.  The
+        # table itself says `unknown` of both (EMITTER_READS on Call).
+        self._awaited: Dict[Tuple[int, int], Tuple[object, rast.Expr, rast.Type]] = {}
         # Every type error the walk found, in order; `.slot` marks the slot
         # errors (TypeChecker._slot_error).
         self.errors: List = []
@@ -105,6 +112,23 @@ class Typed:
         body = within if within is not None else self._body
         self._types[id(expr)] = (expr, ty)
         self._in_body[(id(body), id(expr))] = (body, expr, ty)
+
+    def note_awaited(self, expr: rast.Expr, ty: rast.Type) -> None:
+        """`await` gives a `ty`: of `expr`, an `await`, or of the future
+        `expr`, an async fn's or method's call, builds."""
+        self._awaited[(id(self._body), id(expr))] = (self._body, expr, ty)
+
+    def awaited(self, expr: rast.Expr,
+                within: Optional[rast.FnDef] = None) -> Optional[rast.Type]:
+        """What `note_awaited` said of `expr` in body `within`, or None."""
+        entry = self._awaited.get((id(within), id(expr)))
+        if entry is None or entry[0] is not within or entry[1] is not expr:
+            return None
+        return entry[2]
+
+    def awaited_here(self, expr: rast.Expr) -> Optional[rast.Type]:
+        """What `note_awaited` said of `expr` in the body entered, or None."""
+        return self.awaited(expr, self._body)
 
     def type_of(self, expr: rast.Expr,
                 within: Optional[rast.FnDef] = None) -> Optional[rast.Type]:

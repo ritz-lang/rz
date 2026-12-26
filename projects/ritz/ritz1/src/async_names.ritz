@@ -1,0 +1,242 @@
+# async_names.ritz - one name for each local of an async fn
+#
+# A future keeps a fn's locals as fields, and a struct has one field of a
+# name, where a fn may declare `msg` in two arms, of two types, with two
+# lifetimes.  So before the lowering reads a body, each declaration whose
+# name an earlier one of the fn already took (a param's or a local's) is
+# given a name of its own, `msg$1`, and so is every mention in its scope.
+# What follows then keeps a record, a field and a drop per declaration by
+# keeping them per name.  `$` is in no source name, so nothing collides.
+#
+# A name bound some other way (a `for`'s variable, a `match` arm's binding,
+# a tuple `let`) keeps its name and hides any renamed local of that name
+# for its scope.
+
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.sys
+
+import ast
+import async_ast       # al_eq
+import compile_arena
+
+# `name` means `to` from here to the end of the block: innermost first.
+struct NameScope
+    name: StrView
+    to: StrView
+    next: *NameScope
+
+struct NameSeen
+    name: StrView
+    next: *NameSeen
+
+struct Names
+    seen: *NameSeen     # every name the fn has declared so far, in any scope
+    scope: *NameScope
+    made: i32           # names given so far
+
+# Give each local of `f` a name no other local or param of `f` has.
+pub fn al_name_locals(f: *FnDef)
+    var names: Names = Names { seen: null, scope: null, made: 0 }
+    var p: *Param = f.params
+    while p != null
+        ns_see(@names, p.name)
+        p = p.next
+    ns_block(@names, f.body)
+
+fn ns_see(names: *Names, name: StrView)
+    let s: *NameSeen = compile_new<NameSeen>()
+    s.name = name
+    s.next = names.seen
+    names.seen = s
+
+fn ns_seen(names: *Names, name: StrView) -> bool
+    var s: *NameSeen = names.seen
+    while s != null
+        if al_eq(s.name, name)
+            return true
+        s = s.next
+    false
+
+fn ns_bind(names: *Names, name: StrView, to: StrView)
+    let b: *NameScope = compile_new<NameScope>()
+    b.name = name
+    b.to = to
+    b.next = names.scope
+    names.scope = b
+
+# What `name` means here.
+fn ns_now(names: *Names, name: StrView) -> StrView
+    var b: *NameScope = names.scope
+    while b != null
+        if al_eq(b.name, name)
+            return b.to
+        b = b.next
+    name
+
+# `name` is declared here: its own name, the one written unless an earlier
+# declaration of the fn has it.
+fn ns_declare(names: *Names, name: StrView) -> StrView
+    if not ns_seen(names, name)
+        ns_see(names, name)
+        # A first declaration may still sit under a binding of its name.
+        if not al_eq(ns_now(names, name), name)
+            ns_bind(names, name, name)
+        return name
+    names.made += 1
+    var own: String = string_from(name)
+    own.push_str("$")
+    own.push_i64(names.made as i64)
+    let kept: StrView = compile_keep(own.as_view())
+    ns_see(names, kept)
+    ns_bind(names, name, kept)
+    kept
+
+# A name bound without a declaration keeps its name through its scope.
+fn ns_keep(names: *Names, name: StrView)
+    if not ns_seen(names, name)
+        ns_see(names, name)
+    ns_bind(names, name, name)
+
+# A block: what it declares is out of scope after it.
+fn ns_block(names: *Names, s: *Stmt)
+    let outer: *NameScope = names.scope
+    var cur: *Stmt = s
+    while cur != null
+        ns_stmt(names, cur)
+        cur = cur.next
+    names.scope = outer
+
+fn ns_stmt(names: *Names, s: *Stmt)
+    match s.kind
+        StmtKind.VarDecl =>
+            # Its value is read before the name is its own.
+            ns_expr(names, s.var_init)
+            s.var_name = ns_declare(names, s.var_name)
+        StmtKind.TupleDecl =>
+            ns_expr(names, s.var_init)
+            ns_keep(names, s.var_name)
+            ns_keep(names, s.assign_target)
+        StmtKind.If =>
+            ns_expr(names, s.if_cond)
+            ns_block(names, s.if_then)
+            ns_block(names, s.if_else)
+        StmtKind.While =>
+            ns_expr(names, s.while_cond)
+            ns_block(names, s.while_body)
+        StmtKind.For =>
+            ns_expr(names, s.for_start)
+            ns_expr(names, s.for_end)
+            let outer: *NameScope = names.scope
+            ns_keep(names, s.for_var)
+            ns_block(names, s.for_body)
+            names.scope = outer
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            ns_block(names, s.while_body)
+        StmtKind.Match =>
+            ns_expr(names, s.if_cond)
+            ns_arms(names, s.if_then as *MatchArm)
+        StmtKind.Expr =>
+            ns_expr(names, s.expr)
+        StmtKind.Return =>
+            ns_expr(names, s.return_value)
+        StmtKind.Assert =>
+            ns_expr(names, s.if_cond)
+        StmtKind.Assign =>
+            if s.assign_target.ptr == null
+                ns_expr(names, s.if_cond)
+            else
+                s.assign_target = ns_now(names, s.assign_target)
+            ns_expr(names, s.assign_value)
+        StmtKind.IndexAssign =>
+            s.assign_target = ns_now(names, s.assign_target)
+            ns_expr(names, s.while_cond)
+            ns_expr(names, s.assign_value)
+        StmtKind.MemberAssign =>
+            ns_expr(names, s.if_cond)
+            ns_expr(names, s.assign_value)
+        StmtKind.MemberIndexAssign =>
+            ns_expr(names, s.if_cond)
+            ns_expr(names, s.while_cond)
+            ns_expr(names, s.assign_value)
+        StmtKind.LocalFieldAssign =>
+            s.var_name = ns_now(names, s.var_name)
+            ns_expr(names, s.assign_value)
+        StmtKind.LocalFieldIndexAssign =>
+            s.var_name = ns_now(names, s.var_name)
+            ns_expr(names, s.while_cond)
+            ns_expr(names, s.assign_value)
+        _ => pass
+
+# The arms of a `match`, or of an `if` expression (which binds nothing).
+fn ns_arms(names: *Names, arm: *MatchArm)
+    var cur: *MatchArm = arm
+    while cur != null
+        let outer: *NameScope = names.scope
+        if cur.pattern_kind == PatKind.Ident and cur.qualifier.ptr == null
+            ns_keep(names, cur.pattern_name)
+        else if cur.pattern_kind == PatKind.Variant
+            if cur.pattern_binds == null
+                if cur.pattern_inner_kind == PatKind.Ident
+                    ns_keep(names, cur.pattern_inner_name)
+            else
+                var t: *TupleName = cur.pattern_binds
+                while t != null
+                    ns_keep(names, t.name)
+                    t = t.next
+        # The arm's value is read in the scope of its statements.
+        var st: *Stmt = cur.body_stmts
+        while st != null
+            ns_stmt(names, st)
+            st = st.next
+        ns_expr(names, cur.body)
+        names.scope = outer
+        cur = cur.next
+
+fn ns_list(names: *Names, e: *Expr)
+    var cur: *Expr = e
+    while cur != null
+        ns_expr(names, cur)
+        cur = cur.next
+
+fn ns_expr(names: *Names, e: *Expr)
+    if e == null
+        return
+    match e.kind
+        ExprKind.Ident =>
+            e.ident = ns_now(names, e.ident)
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left
+                ns_expr(names, e.left)
+            ns_expr(names, e.right)
+        ExprKind.Unary | ExprKind.Await =>
+            ns_expr(names, e.operand)
+        ExprKind.Call =>
+            if e.func_name.ptr == null
+                ns_expr(names, e.left)
+            else
+                # A call through a local that holds a fn.
+                e.func_name = ns_now(names, e.func_name)
+            ns_list(names, e.args)
+        ExprKind.Method =>
+            ns_expr(names, e.left)
+            ns_list(names, e.args)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            ns_expr(names, e.left)
+        ExprKind.If | ExprKind.Match =>
+            ns_expr(names, e.left)
+            ns_arms(names, e.args as *MatchArm)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                ns_expr(names, fi.value)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            ns_list(names, e.args)
+        ExprKind.StringLit =>
+            # A print literal's placeholders, parsed by now (async_interp).
+            var ip: *InterpParse = e.interp
+            while ip != null
+                ns_expr(names, ip.expr)
+                ip = ip.next
+        _ => pass

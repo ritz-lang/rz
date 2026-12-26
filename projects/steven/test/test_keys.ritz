@@ -1,0 +1,463 @@
+# test_keys: the terminal's one reader takes every key as it arrives, whatever
+# the session is doing: the prompt is edited, an entered line waits for the
+# session, Esc stops the turn, and a question on screen gets its answer.
+
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_open, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_RDONLY }
+import ritzlib.termsession { Key }
+import ritzlib.time { Duration, duration_ms }
+
+import lib.ask { Choice, Question }
+import lib.keys { read_terminal, take_key }
+import lib.screen { Screen, screen_new }
+import lib.startup { Console }
+import lib.trace { Approval, TurnTrace }
+import lib.typed { Entry }
+
+# A screen that draws nothing: these tests are about what the keys do.
+fn quiet_screen() -> Screen
+    screen_new("", "model", "/tmp", "/cfg", false)
+
+# A pipe to stand for the terminal, or the calling test fails.
+[[test_helper]]
+fn a_terminal() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe(2) gives a pipe"
+            Pipe.closed()
+
+# The line `entry` carries; empty for a paste.
+fn line_of(entry: Entry) -> String
+    match entry
+        Line(text) => text
+        Paste => string_new()
+
+async fn type_after(out: @Fd, gap: Duration, text: StrView) -> bool
+    await pause(gap)
+    out.write_str(text).is_ok()
+
+async fn hang_up_after(out: @&Fd, gap: Duration) -> i32
+    await pause(gap)
+    out.close_quiet()
+    0
+
+# ============================================================================
+# One key at a time
+# ============================================================================
+
+[[test]]
+fn test_a_key_edits_the_prompt_while_a_turn_runs() -> i32
+    var screen: Screen = quiet_screen()
+    screen.typed.turn_begins()
+    take_key(@&screen, Key.Char('h'))
+    take_key(@&screen, Key.Char('e'))
+    take_key(@&screen, Key.Char('y'))
+    take_key(@&screen, Key.Backspace)
+    take_key(@&screen, Key.Home)
+    take_key(@&screen, Key.Char('t'))
+
+    assert screen.draft_view().eq("the"), "characters, Backspace and Home all edit it"
+    assert screen.typed.entries.is_empty(), "nothing was entered"
+    assert not screen.interrupted(), "and nothing asked the turn to stop"
+    0
+
+[[test]]
+fn test_enter_hands_the_line_to_the_session_and_empties_the_prompt() -> i32
+    var screen: Screen = quiet_screen()
+    screen.typed.turn_begins()
+    take_key(@&screen, Key.Char('g'))
+    take_key(@&screen, Key.Char('o'))
+    take_key(@&screen, Key.Enter)
+
+    assert screen.draft_view().is_empty(), "the prompt is empty for the next line"
+    assert screen.typed.entries.len() == 1, "one line waits for the session"
+    match screen.typed.entries.take()
+        Some(entry) =>
+            let entered: String = line_of(entry)
+            assert entered.as_view().eq("go"), "the line as typed"
+        None =>
+            assert false, "the line is there to take"
+    0
+
+[[test]]
+fn test_escape_asks_the_running_turn_to_stop() -> i32
+    var screen: Screen = quiet_screen()
+    take_key(@&screen, Key.Escape)
+    assert not screen.interrupted(), "with no turn running there is nothing to stop"
+
+    screen.typed.turn_begins()
+    assert not screen.interrupted(), "a turn starts unstopped"
+    take_key(@&screen, Key.Char('x'))
+    take_key(@&screen, Key.Escape)
+    assert screen.interrupted(), "Esc stops it"
+    assert screen.draft_view().eq("x"), "and leaves the prompt alone"
+
+    screen.typed.turn_ends()
+    screen.typed.turn_begins()
+    assert not screen.interrupted(), "the next turn starts unstopped"
+    take_key(@&screen, Key.Ctrl('c'))
+    assert screen.interrupted(), "Ctrl-C stops one too"
+    0
+
+[[test]]
+fn test_a_key_answers_the_question_on_screen_and_leaves_the_prompt_alone() -> i32
+    var screen: Screen = quiet_screen()
+    screen.typed.turn_begins()
+    take_key(@&screen, Key.Char('d'))
+    screen.typed.asking = true
+    take_key(@&screen, Key.Char('y'))
+    take_key(@&screen, Key.Escape)
+    screen.typed.asking = false
+
+    assert screen.draft_view().eq("d"), "the prompt kept what was typed before the question"
+    assert not screen.interrupted(), "Esc answered the question; it did not stop the turn"
+    assert screen.typed.answers.len() == 2, "both keys wait for whoever asked"
+    match screen.typed.answers.take()
+        Some(key) =>
+            assert key.eq(Key.Char('y')), "in the order typed"
+        None =>
+            assert false, "the first answer is there"
+    0
+
+[[test]]
+fn test_ctrl_d_leaves_dropping_what_was_queued_and_stopping_the_turn() -> i32
+    var screen: Screen = quiet_screen()
+    screen.typed.turn_begins()
+    take_key(@&screen, Key.Char('a'))
+    take_key(@&screen, Key.Enter)
+    take_key(@&screen, Key.Ctrl('d'))
+
+    assert screen.typed.entries.is_closed(), "no more lines will come"
+    assert screen.typed.entries.is_empty(), "and the one that waited is dropped"
+    assert screen.interrupted(), "the running turn is asked to stop"
+    0
+
+[[test]]
+fn test_ctrl_c_clears_a_prompt_and_leaves_from_an_empty_one() -> i32
+    var screen: Screen = quiet_screen()
+    take_key(@&screen, Key.Char('a'))
+    take_key(@&screen, Key.Ctrl('c'))
+    assert screen.draft_view().is_empty(), "the first Ctrl-C clears what was typed"
+    assert not screen.typed.entries.is_closed(), "and the session goes on"
+    take_key(@&screen, Key.Ctrl('c'))
+    assert screen.typed.entries.is_closed(), "the second, on an empty prompt, leaves"
+    0
+
+[[test]]
+fn test_ctrl_v_asks_the_session_for_the_clipboards_image() -> i32
+    var screen: Screen = quiet_screen()
+    take_key(@&screen, Key.Ctrl('v'))
+    match screen.typed.entries.take()
+        Some(entry) =>
+            match entry
+                Paste => pass
+                Line(_) =>
+                    assert false, "a paste, not a line"
+        None =>
+            assert false, "the paste waits for the session"
+    0
+
+# ============================================================================
+# The reader beside a session
+# ============================================================================
+
+# What a session saw: the lines it took, and the prompt and the queue as
+# they were at the end of its first turn.
+struct Seen
+    lines: Vec<String>
+    prompt_after_first: String
+    waiting_after_first: i64
+
+fn seen_nothing() -> Seen
+    Seen { lines: vec_new<String>(), prompt_after_first: string_new(), waiting_after_first: 0 }
+
+# A session that takes lines until its input ends, the first one's turn
+# lasting `turn`.
+async fn takes_lines(screen: @&Screen, turn: Duration, seen: @&Seen) -> i32
+    var open: bool = true
+    while open
+        match await screen.typed.entries.received()
+            Some(entry) =>
+                seen.lines.push(line_of(entry))
+                if seen.lines.len() == 1
+                    screen.typed.turn_begins()
+                    await pause(turn)
+                    seen.prompt_after_first.push_str(screen.draft_view())
+                    seen.waiting_after_first = screen.typed.entries.len()
+                    screen.typed.turn_ends()
+            None =>
+                open = false
+    0
+
+[[test]]
+fn test_a_line_entered_while_a_turn_runs_waits_and_is_taken_next() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = quiet_screen()
+    var seen: Seen = seen_nothing()
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var session = takes_lines(@&screen, duration_ms(40), @&seen)
+    var first = type_after(@term.write, duration_ms(1), "one\r")
+    var second = type_after(@term.write, duration_ms(15), "two\rthr")
+    var hangup = hang_up_after(@&term.write, duration_ms(80))
+    rt.spawn(@&reading)
+    rt.spawn(@&session)
+    rt.spawn(@&first)
+    rt.spawn(@&second)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    let read: Result<(), Errno> = await reading
+    term.read.close_quiet()
+
+    assert ran, "every task runs to its end"
+    assert seen.lines.len() == 2, "the session took two lines before the terminal hung up"
+    assert seen.lines[0].as_view().eq("one"), "the first line starts the first turn"
+    assert seen.waiting_after_first == 1, "the line entered during that turn waited"
+    assert seen.prompt_after_first.as_view().eq("thr"), "and what came after it is in the prompt"
+    assert seen.lines[1].as_view().eq("two"), "the session takes the waiting line next"
+    assert read.is_ok(), "the reader ends cleanly at the hang-up"
+    0
+
+async fn leaves_after(screen: @&Screen, gap: Duration) -> i32
+    await pause(gap)
+    screen.typed.leave()
+    0
+
+[[test]]
+fn test_the_reader_stops_when_the_session_leaves() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = quiet_screen()
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var leaving = leaves_after(@&screen, duration_ms(5))
+    rt.spawn(@&reading)
+    rt.spawn(@&leaving)
+    let ran: bool = rt.run_spawned().is_ok()
+    let read: Result<(), Errno> = await reading
+    term.close_quiet()
+
+    assert ran, "the reader ends with nothing typed and the terminal still open"
+    assert read.is_ok(), "cleanly"
+    0
+
+[[test]]
+fn test_a_failed_read_ends_the_reader_with_its_errno_and_the_user_has_left() -> i32
+    # A directory is always ready to read, and reading it fails.
+    var not_a_terminal: Fd = match fd_open("/", O_RDONLY, 0)
+        Ok(dir) => dir
+        Err(_) =>
+            assert false, "the root directory opens"
+            unreachable("the failed assert ended the test")
+    var screen: Screen = quiet_screen()
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @not_a_terminal)
+    rt.spawn(@&reading)
+    let ran: bool = rt.run_spawned().is_ok()
+    let read: Result<(), Errno> = await reading
+    not_a_terminal.close_quiet()
+
+    assert ran, "the reader ends by itself"
+    match read
+        Ok(_) =>
+            assert false, "a read that failed is not a clean end"
+        Err(e) =>
+            match e
+                IsDir => pass
+                _ =>
+                    assert false, "the errno of the read"
+    assert screen.typed.entries.is_closed(), "and the user has left"
+    0
+
+# ============================================================================
+# A question while a turn runs
+# ============================================================================
+
+# A screen in the full-screen session, where a question waits for its keys.
+fn full_screen() -> Screen
+    screen_new("", "model", "/tmp", "/cfg", true)
+
+# What a turn that asked got back.
+struct Answered
+    approval: Approval
+    reply: Option<String>
+    agreed: bool
+    still_asking: bool
+
+fn unanswered() -> Answered
+    Answered { approval: Approval.Unasked, reply: None, agreed: true, still_asking: true }
+
+async fn asks_to_approve(screen: @&Screen, got: @&Answered) -> i32
+    screen.typed.turn_begins()
+    got.approval = await screen.approve("Write", "/elsewhere/notes.txt")
+    got.still_asking = screen.typed.asking
+    screen.typed.turn_ends()
+    0
+
+async fn asks(screen: @&Screen, question: @Question, got: @&Answered) -> i32
+    screen.typed.turn_begins()
+    got.reply = await screen.ask(question)
+    got.still_asking = screen.typed.asking
+    screen.typed.turn_ends()
+    0
+
+async fn asks_to_agree(screen: @&Screen, got: @&Answered) -> i32
+    got.agreed = await screen.agree("Start the server?")
+    got.still_asking = screen.typed.asking
+    0
+
+# A turn that asks to approve when a key is already typed and not yet read.
+async fn asks_after_a_key(screen: @&Screen, out: @Fd, early: StrView, got: @&Answered) -> i32
+    screen.typed.turn_begins()
+    await pause(duration_ms(5))
+    got.agreed = out.write_str(early).is_ok()
+    got.approval = await screen.approve("Write", "/elsewhere/notes.txt")
+    got.still_asking = screen.typed.asking
+    screen.typed.turn_ends()
+    0
+
+fn colour_question() -> Question
+    var choices: Vec<Choice> = vec_new<Choice>()
+    choices.push(Choice { label: string_from("Red"), description: string_from("warm") })
+    choices.push(Choice { label: string_from("Blue"), description: string_from("cool") })
+    Question {
+        text: string_from("Which colour?"), header: string_from("Colour"), choices: choices,
+        multi: false,
+    }
+
+[[test]]
+fn test_an_approval_asked_during_a_turn_is_answered_by_the_next_key() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = full_screen()
+    var got: Answered = unanswered()
+    take_key(@&screen, Key.Char('d'))
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var asking = asks_to_approve(@&screen, @&got)
+    var typing = type_after(@term.write, duration_ms(10), "xa")
+    var hangup = hang_up_after(@&term.write, duration_ms(40))
+    rt.spawn(@&reading)
+    rt.spawn(@&asking)
+    rt.spawn(@&typing)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    term.read.close_quiet()
+
+    assert ran, "every task runs to its end"
+    match got.approval
+        Approval.Always => pass
+        _ =>
+            assert false, "x answers nothing, then a allows for the session"
+    assert not got.still_asking, "the question is over once it is answered"
+    assert screen.draft_view().eq("d"), "the prompt kept what was typed before the question"
+    0
+
+[[test]]
+fn test_a_key_typed_before_an_approval_is_asked_goes_to_the_prompt() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = full_screen()
+    var got: Answered = unanswered()
+    got.agreed = false
+    var rt: Runtime = Runtime.new()
+    # The asking task is spawned first: it runs before the reader does.
+    var asking = asks_after_a_key(@&screen, @term.write, "y", @&got)
+    var reading = read_terminal(@&screen, @term.read)
+    var typing = type_after(@term.write, duration_ms(30), "a")
+    var hangup = hang_up_after(@&term.write, duration_ms(60))
+    rt.spawn(@&asking)
+    rt.spawn(@&reading)
+    rt.spawn(@&typing)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    term.read.close_quiet()
+
+    assert ran, "every task runs to its end"
+    assert got.agreed, "the early key was written"
+    match got.approval
+        Approval.Always => pass
+        _ =>
+            assert false, "the key typed after the question answers it, not the one before"
+    assert screen.draft_view().eq("y"), "the key typed before the question went to the prompt"
+    0
+
+[[test]]
+fn test_a_question_is_answered_in_the_prompt_and_gives_it_back_as_it_was() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = full_screen()
+    var got: Answered = unanswered()
+    let question: Question = colour_question()
+    take_key(@&screen, Key.Char('d'))
+    take_key(@&screen, Key.Char('r'))
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var asking = asks(@&screen, @question, @&got)
+    var typing = type_after(@term.write, duration_ms(10), "3\x7f2\r")
+    var hangup = hang_up_after(@&term.write, duration_ms(40))
+    rt.spawn(@&reading)
+    rt.spawn(@&asking)
+    rt.spawn(@&typing)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    term.read.close_quiet()
+
+    assert ran, "every task runs to its end"
+    match @got.reply
+        Some(reply) =>
+            assert reply.as_view().eq("Blue"), "the line, edited with Backspace, picks choice 2"
+        None =>
+            assert false, "the question was answered"
+    assert not got.still_asking, "the question is over once it is answered"
+    assert screen.draft_view().eq("dr"), "what was in the prompt before the question is back"
+    assert screen.typed.entries.is_empty(), "and the reply was not entered as a line"
+    0
+
+[[test]]
+fn test_a_yes_or_no_question_is_answered_by_its_key() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = full_screen()
+    var got: Answered = unanswered()
+    got.agreed = false
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var asking = asks_to_agree(@&screen, @&got)
+    var typing = type_after(@term.write, duration_ms(10), "y")
+    var hangup = hang_up_after(@&term.write, duration_ms(40))
+    rt.spawn(@&reading)
+    rt.spawn(@&asking)
+    rt.spawn(@&typing)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    term.read.close_quiet()
+
+    assert ran, "every task runs to its end"
+    assert got.agreed, "y is a yes"
+    assert not got.still_asking, "the question is over once it is answered"
+    assert screen.draft_view().is_empty(), "and its key did not reach the prompt"
+    0
+
+[[test]]
+fn test_a_user_who_leaves_a_yes_or_no_question_has_said_no() -> i32
+    var term: Pipe = a_terminal()
+    var screen: Screen = full_screen()
+    var got: Answered = unanswered()
+    var rt: Runtime = Runtime.new()
+    var reading = read_terminal(@&screen, @term.read)
+    var asking = asks_to_agree(@&screen, @&got)
+    var hangup = hang_up_after(@&term.write, duration_ms(10))
+    rt.spawn(@&reading)
+    rt.spawn(@&asking)
+    rt.spawn(@&hangup)
+    let ran: bool = rt.run_spawned().is_ok()
+    term.read.close_quiet()
+
+    assert ran, "the hang-up ends the reader and the question"
+    assert not got.agreed, "a user who left has not agreed"
+    assert not got.still_asking, "and the question is over"
+    0

@@ -161,6 +161,7 @@ class MoveWalk:
                 array_rules.uninitialised_drop_array(stmt.name),
                 stmt.name_span or stmt.span))
         self.scope.define(stmt.name, self._binding_type(stmt), stmt.span)
+        self._keeps_future(self.scope.vars[stmt.name], stmt.value)
         if stmt.value is None:
             self._start_unwritten(self.scope.vars[stmt.name], stmt)
         self._hold_loans(self.scope.vars[stmt.name], stmt.value, stmt.type)
@@ -261,6 +262,7 @@ class MoveWalk:
         if stmt.value:
             self._check_expr(stmt.value, is_move_context=True)
         self.scope.define(stmt.name, self._binding_type(stmt), stmt.span)
+        self._keeps_future(self.scope.vars[stmt.name], stmt.value)
         self._hold_loans(self.scope.vars[stmt.name], stmt.value, stmt.type)
         return False
 
@@ -874,6 +876,32 @@ class MoveWalk:
         # The payload nobody takes is a temporary, as a call's value is.
         self._mark_temporary(expr, is_move_context)
 
+    def _expr_await(self, expr: rast.Await, is_move_context: bool) -> None:
+        """`await operand` (§16.2).  An async call's arguments move into its
+        future as into any call, and the future, or a poll source's answer,
+        is the await's to use up.  A future kept in a binding is read where
+        it is; a move-only result leaves it, so it is awaited once.  What
+        the await gives is a value nobody owns yet, as a call's is: a
+        temporary unless something takes it."""
+        operand = expr.expr
+        while isinstance(operand, rast.Grouped):
+            operand = operand.expr
+        if isinstance(operand, rast.Ident):
+            self._check_expr(operand, is_move_context=False)
+            kept = self.scope.lookup(operand.name)
+            if (kept is not None and kept.state == VarState.OWNED
+                    and kept.future_gives is not None
+                    and self.types.is_move_only(kept.future_gives)):
+                kept.state = VarState.MOVED
+                kept.move_span = operand.span
+        else:
+            self._check_expr(operand, is_move_context=True)
+        if is_move_context:
+            return
+        ty = self._awaited_type(expr)
+        if self.types.is_move_only(ty):
+            expr.drop_temp = ty
+
     def _expr_cast(self, expr: rast.Cast, is_move_context: bool) -> None:
         # `v as T` hands its operand's value on: it moves wherever the
         # cast does (`t as Res` with `t:& Res` copied out).
@@ -1019,4 +1047,5 @@ class MoveWalk:
         rast.If: _expr_if,
         rast.Block: _expr_block,
         rast.HeapExpr: _expr_heap,
+        rast.Await: _expr_await,
     }

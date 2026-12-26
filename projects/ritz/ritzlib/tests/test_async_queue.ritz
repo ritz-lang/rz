@@ -1,0 +1,151 @@
+# test_async_queue: one task fills a TaskQueue, another waits on it.
+
+import ritzlib.async.queue { TaskPushError, TaskQueue }
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.time { Duration, duration_ms }
+
+const SEEN_CAP: i32 = 8
+
+# What the consumer received, in order.
+struct Seen
+    items: [SEEN_CAP]i32
+    n: i32
+
+fn seen_new() -> Seen
+    var seen: Seen
+    seen.n = 0
+    seen
+
+fn saw(seen: @&Seen, item: i32)
+    if seen.n < SEEN_CAP
+        seen.items[seen.n] = item
+        seen.n += 1
+
+# Receive until the queue is closed and empty; the sum of what came.
+async fn consume(q: @&TaskQueue<i32>, seen: @&Seen) -> i32
+    var total: i32 = 0
+    var open: bool = true
+    while open
+        match await q.received()
+            Some(item) =>
+                saw(seen, item)
+                total += item
+            None =>
+                open = false
+    total
+
+# Push 1, then 2 and 3 together, then close, `gap` apart. How many pushes
+# the queue took.
+async fn produce(q: @&TaskQueue<i32>, gap: Duration) -> i32
+    var taken: i32 = 0
+    await pause(gap)
+    if q.push(1).is_ok()
+        taken += 1
+    await pause(gap)
+    if q.push(2).is_ok()
+        taken += 1
+    if q.push(3).is_ok()
+        taken += 1
+    await pause(gap)
+    q.close()
+    taken
+
+[[test]]
+fn test_received_hands_over_each_item_in_order_and_ends_at_close() -> i32
+    var q: TaskQueue<i32> = TaskQueue.new()
+    var seen: Seen = seen_new()
+    var rt: Runtime = Runtime.new()
+    var consumer = consume(@&q, @&seen)
+    var producer = produce(@&q, duration_ms(5))
+    rt.spawn(@&consumer)
+    rt.spawn(@&producer)
+    let ran: bool = rt.run_spawned().is_ok()
+    let total: i32 = await consumer
+    let taken: i32 = await producer
+
+    assert ran, "both tasks run to their ends"
+    assert taken == 3, "every push was taken"
+    assert total == 6, "the consumer received 1 + 2 + 3"
+    assert seen.n == 3, "three items"
+    assert seen.items[0] == 1, "first in"
+    assert seen.items[1] == 2, "second in"
+    assert seen.items[2] == 3, "third in"
+    0
+
+# The next item, or -1 once the queue has ended.
+async fn take_one(q: @&TaskQueue<i32>) -> i32
+    match await q.received()
+        Some(item) => item
+        None => -1
+
+async fn nothing_to_wait_for() -> i32
+    0
+
+[[test]]
+fn test_a_push_between_two_runs_wakes_the_task_that_waits() -> i32
+    var q: TaskQueue<i32> = TaskQueue.new()
+    var rt: Runtime = Runtime.new()
+    var taker = take_one(@&q)
+    var first = nothing_to_wait_for()
+    rt.spawn(@&taker)
+    rt.block_on(@&first)
+    assert rt.task_count() == 1, "the taker is left waiting for an item"
+
+    let pushed: bool = q.push(7).is_ok()
+    let ran: bool = rt.run_spawned().is_ok()
+    assert pushed, "the push is taken with no run in progress"
+    assert ran, "and the next run finds the taker due"
+    let item: i32 = await taker
+    assert item == 7, "which received the item"
+    0
+
+[[test]]
+fn test_received_takes_what_was_queued_before_it_waits() -> i32
+    var q: TaskQueue<i32> = TaskQueue.new()
+    var seen: Seen = seen_new()
+    let first: bool = q.push(10).is_ok()
+    let second: bool = q.push(20).is_ok()
+    q.close()
+    var rt: Runtime = Runtime.new()
+    var consumer = consume(@&q, @&seen)
+    rt.block_on(@&consumer)
+    let total: i32 = await consumer
+
+    assert first and second, "both pushes were taken"
+    assert total == 30, "a closed queue still hands over what it holds"
+    assert seen.n == 2, "two items, then the end"
+    0
+
+[[test]]
+fn test_push_is_refused_once_the_queue_is_closed() -> i32
+    var q: TaskQueue<i32> = TaskQueue.new()
+    assert q.is_empty(), "a new queue is empty"
+    assert q.push(1).is_ok(), "an open queue takes an item"
+    assert q.len() == 1, "which it then holds"
+    q.close()
+    assert q.is_closed(), "close closes it"
+    match q.push(2)
+        Ok(_) =>
+            assert false, "a closed queue takes nothing"
+        Err(why) =>
+            match why
+                Closed => pass
+                NoMemory =>
+                    assert false, "and says it is closed, not that memory ran out"
+    assert q.len() == 1, "and holds what it held"
+    0
+
+[[test]]
+fn test_take_gives_the_front_item_or_none() -> i32
+    var q: TaskQueue<i32> = TaskQueue.new()
+    assert q.take().is_none(), "nothing yet"
+    assert q.push(5).is_ok(), "the push is taken"
+    match q.take()
+        Some(item) =>
+            assert item == 5, "the item pushed"
+        None =>
+            assert false, "one item is queued"
+    assert q.take().is_none(), "and then none"
+    0

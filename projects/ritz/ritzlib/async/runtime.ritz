@@ -1,473 +1,829 @@
-# ritzlib/async/runtime.ritz - Drive one future on one io_uring
+# ritzlib/async/runtime.ritz - Tasks on one thread, each waiting for an fd, a deadline or another
 #
-# ritzlib.async.tasks runs many tasks on a ring; this module runs one future, or
-# one blocking operation at a time, on a ring of its own.
+# A task is a future its caller holds and has handed to `spawn`. A task that
+# cannot go on *parks*: it names what it waits for (an fd a read or a write
+# would not block on, a deadline, a wake from another task) and its poll
+# answers Pending. `run_spawned` and `block_on` poll every task that is due
+# and, when none is, wait in one poll(2) for the first thing any task is
+# parked on.
 #
-#   - Runtime: holds the io_uring instance and the waker for the current future
-#   - runtime_read / write / close: submit one operation and wait for it
-#   - runtime_poll_read / write: submit one operation and return Pending, for
-#     use inside a poll function
-#   - block_on: poll a future to completion, waiting on the ring when Pending
-#   - spawn: queue a held future; run_spawned: drive the queue concurrently
-#     (LARB R79)
+# Waiting is for readiness; the kernel is never handed a buffer to fill
+# later. poll(2) is Harland's too, so this module is the same on both
+# targets.
 #
-# Usage:
-#   fn main() -> i32
-#       var rt: Runtime = match Runtime.new()
-#           Ok(r) => r
-#           Err(_) => return 1
-#       var p = my_async_fn()
-#       rt.block_on(@&p)
-#       let result: i32 = await p
-#       rt.destroy()
-#       result
+# The operations are poll sources (LANGUAGE_SPEC 16.3). Each checks what it
+# waits for on every poll, so a task woken for any other reason checks again
+# and parks again:
+#
+#     async fn first_byte(fd: @Fd) -> Result<i64, Errno>
+#         await readable(fd)
+#         fd.read(one_byte)
+#
+# A task waits for one thing at a time; two waits at once are two tasks.
+#
+# An `await` in an ordinary fn drives its future in place, so its waits
+# cannot hand Pending up to anyone. With no runtime behind it, such a wait
+# blocks where it stands: the same async fn serves a caller that has no
+# tasks. (A wait for another task's wake cannot be served that way, and ends
+# the program.) Under a task, the runtime's other tasks run until the wait
+# is over, the waiting task's poll still on the stack beneath them. A task
+# polled from inside such a wait that makes one of its own holds the outer
+# one up until it returns, so neither may wait for the other.
 
-import ritzlib.sys
-import ritzlib.uring
-import ritzlib.result
-import ritzlib.errno
-import ritzlib.strview
-# Fd is part of this API (read, write, close and the poll operations take
-# one), so importers get it too.
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
+import ritzlib.strview { StrView }
+import ritzlib.sys { ritz_platform_fatal }
+import ritzlib.time { Duration }
+# Fd is part of this API, so importers get it too.
 pub import ritzlib.fd
 
-# ============================================================================
-# Constants
-# ============================================================================
-
-# A hand-written poll source returns `Option<i32>`: `None` while Pending and
-# `Some(result)` once Ready, whatever the result (0 at EOF, -1 for -EPERM).
-# The status is the Option's, so no i32 is reserved.
-
-# Maximum number of futures queued on one runtime with spawn().  The queue is a
-# fixed array, like TaskPool's: ritzlib allocates nothing.
+# The most tasks one runtime holds at once. They live in the Runtime: nothing
+# is allocated.
 pub const SPAWN_MAX_TASKS: i32 = 64
 
-# Spawn-task states
-const SPAWN_IDLE: i32 = 0      # Slot is unused
-const SPAWN_WAITING: i32 = 1   # Suspended on an operation (`user_data`)
-const SPAWN_READY: i32 = 2     # Due a poll (freshly spawned, or woken)
+# The most fds one `any_ready` waits on.
+pub const READY_SET_MAX: i64 = 8
+
+# Room for every task's fd and a full set each: SPAWN_MAX_TASKS * (1 + READY_SET_MAX).
+const WAIT_FDS_MAX: i32 = 576
+
+const NO_TASK: i32 = -1
+const WAIT_FOREVER_MS: i32 = -1
+const LONGEST_WAIT_MS: i64 = 2147483647
+const NANOS_PER_MS: i64 = 1000000
+
+# The exit status of a program stopped for breaking the runtime's contract.
+const BROKEN_CONTRACT_STATUS: i32 = 101
+
+const NO_RUNTIME: StrView = "await: only a task's wake ends this wait, and no runtime runs one\n"
+const UNPARKED: StrView = "async runtime: a task answered Pending without parking\n"
+const STUCK: StrView = "async runtime: a task waits for a wake no task is left to give\n"
+
+# Why `run_spawned` returned with tasks unfinished.
+pub enum TaskRunError
+    Stuck           # every unfinished task waits for a wake, and no task is left to give one
+    Wait(Errno)     # poll(2) refused the wait
+
+enum TaskState
+    Idle            # the slot holds no task
+    Due             # to be polled
+    Running         # being polled now
+    Parked          # waiting for what its Parking names, or for a wake
+
+# The event a parked task waits for.
+enum Awaited
+    Nothing                     # none: a wake from another task, or the deadline
+    Ready(PollFd)               # the fd, ready for its events
+    AnyReady(Span<PollFd>)      # one of any_ready's fds: the caller's, which outlive the park
+    Outside                     # one only the outside wait can sleep for
+    Turn                        # the other tasks' turn: see `yielded`
+
+# What a parked task waits for: the event or the deadline, whichever comes
+# first. A wake from another task ends any park.
+struct Parking
+    on: Awaited
+    deadline: Option<Instant>
+
+struct Spawned
+    f: @&Future
+    state: TaskState
+    parking: Parking
+    polling: bool               # its poll is on the stack: no one else may poll it
+    stood: bool                 # this poll made a wait in place
+    uses: i32                   # the tasks the slot has held: an earlier one's TaskId names nothing
+    joiner: Option<TaskId>      # the task waiting in `finished` for this one
+    passed_over: bool           # parked for its Turn, it has let one round of the others go by
+    turn_given: bool            # the turn it parked for has come: `yielded` is ready
+
+# A spawned task, for waiting until it has finished or waking it. It names
+# its runtime, so it means the same task whichever runtime is running, or
+# none.
+pub struct TaskId
+    rt: *Runtime                # the runtime it was spawned on, which outlives the id
+    slot: i32
+    use: i32
+
+# The tasks of one thread. The caller keeps every spawned future alive until
+# the run that finishes it returns, and keeps the Runtime where it is from
+# its first `spawn` on: a TaskId points at it.
+pub struct Runtime
+    tasks: [SPAWN_MAX_TASKS]Spawned
+    unfinished: i32
+    running: i32                # the slot being polled; NO_TASK outside a poll
+
+# The runtime that is polling a task now. A poll takes no argument, so this
+# is how a poll source finds the task it runs in; null when nothing drives.
+# `drive` alone sets it, to the runtime it was called on, and puts the old
+# value back before it returns: the pointer never outlives that borrow.
+var g_driving: *Runtime = null
+
+# How this program sleeps for an event poll(2) cannot report: see
+# `set_outside_wait`. Unset until that is called.
+struct OutsideWait
+    registered: bool
+    wait: fn(Span<PollFd>, i32)
+
+var g_outside: OutsideWait
 
 # ============================================================================
-# SpawnTask - one future queued with spawn()
+# Parking
 # ============================================================================
 
-# A future plus the per-task waker slot its poll routes I/O to.  The single
-# waker fields on Runtime cannot serve N concurrent futures: each registration
-# would overwrite the last, and completions for earlier tasks would be dropped.
-# So while a spawn task is being polled, `Runtime.current_task` names it and
-# runtime_poll_* records this task's own `user_data`, result and readiness.
-struct SpawnTask
-    f: @&Future                    # The future to poll (nominal, R79)
-    user_data: i64                 # user_data of the task's outstanding op
-    state: i32                     # SPAWN_IDLE, SPAWN_WAITING, SPAWN_READY
-    io_result: i32                 # Result of the completed operation
-    io_ready: i32                  # 1 when io_result is valid (0 is a result too)
+# Stop the program: the contract a message names was broken, and going on
+# would spin or hang without a word.
+fn broken_contract(msg: StrView)
+    ritz_platform_fatal(msg.ptr, msg.len, BROKEN_CONTRACT_STATUS)
 
-# ============================================================================
-# Runtime - the async I/O runtime
-# ============================================================================
+# Stop the program: a wait that has no error to return cannot go on.
+fn cannot_wait(why: TaskRunError)
+    match why
+        Stuck => broken_contract(STUCK)
+        Wait(_) => broken_contract("await: poll(2) failed\n")
 
-# Runtime holds the io_uring instance and coordinates async operations.
-# Only one runtime should be active at a time per thread.
-struct Runtime
-    # The io_uring instance
-    ring: IoUring
-    # Is the runtime initialized?
-    initialized: bool
-    # Global user_data counter for tracking operations
-    next_user_data: i64
-    # The operation the current future is suspended on
-    waker_user_data: i64
-    # Its result, valid only while waker_io_ready is set.  0 (EOF) and -1
-    # (-EPERM) are results like any other, so the flag says whether there is
-    # one, not the value (tasks.ritz's TASK_IO_FRESH is the same).
-    waker_io_result: i32
-    waker_io_ready: i32
-    waker_active: i32
-    # Futures queued with spawn(), and the number not yet finished.  While a
-    # spawned future's poll runs, current_task is its index (0 - 1 outside a
-    # poll), so runtime_poll_* can route the operation to that task's slot.
-    # Legacy users leave current_task at -1 and see the single waker unchanged.
-    spawn_tasks: [SPAWN_MAX_TASKS]SpawnTask
-    spawn_count: i32
-    current_task: i32
+fn no_parking() -> Parking
+    Parking { on: Awaited.Nothing, deadline: None }
 
-# ============================================================================
-# I/O Operations - submit to io_uring and get result
-# ============================================================================
+fn is_outside(parking: @Parking) -> bool
+    match parking.on
+        Outside => true
+        _ => false
 
-# ============================================================================
-# Waker - which operation the current future is suspended on
-# ============================================================================
+fn is_turn(parking: @Parking) -> bool
+    match parking.on
+        Turn => true
+        _ => false
 
-# Hand over the result of the completed operation, leaving none behind
-fn runtime_take_io_result(rt: *Runtime) -> i32
-    let result: i32 = rt.waker_io_result
-    rt.waker_io_result = 0
-    rt.waker_io_ready = 0
-    return result
+# True when only a wake from another task can end a wait for `parking`.
+fn wake_only(parking: @Parking) -> bool
+    match parking.on
+        Nothing => parking.deadline.is_none()
+        _ => false
 
-# The spawn-task counterpart of runtime_take_io_result: hand the task the
-# result of its completed operation and clear the slot.
-fn runtime_task_take_io_result(t: *SpawnTask) -> i32
-    let result: i32 = t.io_result
-    t.io_result = 0
-    t.io_ready = 0
-    return result
+# Sleep in the registered outside wait: for one of `fds`, the timeout, or
+# an event of its own.
+fn outside_wait(fds: Span<PollFd>, timeout_ms: i32)
+    if not g_outside.registered
+        broken_contract("park_outside: this program registered no outside wait\n")
+    let wait: fn(Span<PollFd>, i32) = g_outside.wait
+    wait(fds, timeout_ms)
 
-# Queue a prepared SQE and suspend the future on it: on the current spawn task
-# when one is being polled, on the single waker otherwise.  Return Pending.
-fn runtime_suspend_on(rt: *Runtime, user_data: i64) -> Option<i32>
-    rt.ring.sqe_submit()
-    if rt.current_task >= 0
-        let t = @&rt.spawn_tasks[rt.current_task]
-        t.user_data = user_data
-        t.state = SPAWN_WAITING
-    else
-        rt.waker_register(user_data)
-    return None
+# True once the clock has reached `deadline`; never for no deadline.
+fn passed(deadline: Option<Instant>) -> bool
+    match deadline
+        Some(at) => Instant.now().duration_since(at).is_some()
+        None => false
 
-# ============================================================================
-# Poll operations - submit I/O and suspend, for use inside a poll function
-# ============================================================================
-#
-# Call one from a poll function and return what it returns.  The first call
-# submits the operation and returns None (Pending); once block_on has seen the
-# completion, the next call returns Some(result), whatever its value: 0 at
-# EOF, or -1 for -EPERM.
+# The poll(2) timeout that ends at `deadline`: rounded up, so the wait never
+# ends before it.
+fn wait_ms(deadline: Option<Instant>) -> i32
+    let at: Instant = match deadline
+        Some(d) => d
+        None => return WAIT_FOREVER_MS
+    let left: i64 = match at.duration_since(Instant.now())
+        Some(d) => d.as_nanos()
+        None => return 0
+    var ms: i64 = left / NANOS_PER_MS
+    if left % NANOS_PER_MS != 0
+        ms += 1
+    if ms > LONGEST_WAIT_MS
+        return LONGEST_WAIT_MS as i32
+    ms as i32
 
-# ============================================================================
-# block_on - run a future to completion
-# ============================================================================
+fn interrupted(e: Errno) -> bool
+    match e
+        Intr => true
+        _ => false
 
-# Route one completion to whoever is waiting for it: the single waker (legacy
-# block_on and hand-written poll drivers) or the spawn task that submitted the
-# operation.  A completion nobody is waiting for is dropped, as before.
-fn runtime_dispatch_completion(rt: *Runtime, user_data: i64, io_result: i32)
-    if rt.waker_active != 0 and rt.waker_user_data == user_data
-        rt.waker_io_result = io_result
-        rt.waker_io_ready = 1
-        rt.waker_clear()
+# True when the call `events` asks about would not block on `fd` now: there
+# is data or room, the other end is gone, or the number names no open file
+# and the call will say so.
+fn ready_now(fd: i32, events: i16) -> bool
+    if fd < 0
+        return true
+    var one: []PollFd = [PollFd { fd: fd, events: events, revents: 0 }]
+    match poll(@one, 0)
+        Ok(n) => n > 0
+        Err(e) => not interrupted(e)
+
+# The task being polled, when a runtime is polling one.
+fn running_task() -> Option<@&Spawned>
+    if g_driving == null
+        return None
+    let rt: *Runtime = g_driving
+    if rt.running == NO_TASK
+        return None
+    Some(@&rt.tasks[rt.running])
+
+# The running task's id, when a runtime is polling one.
+fn running_id() -> Option<TaskId>
+    if g_driving == null
+        return None
+    let rt: *Runtime = g_driving
+    if rt.running == NO_TASK
+        return None
+    Some(TaskId { rt: rt, slot: rt.running, use: rt.tasks[rt.running].uses })
+
+# Make the parked task `id` due in its own runtime, whichever is running:
+# with none running, the next run polls it. Nothing happens when it is not
+# parked, or has finished.
+fn wake_task(id: TaskId)
+    let rt: *Runtime = id.rt
+    let task: @&Spawned = @&rt.tasks[id.slot]
+    if task.uses != id.use
         return
+    match task.state
+        Parked =>
+            task.parking = no_parking()
+            task.passed_over = false
+            task.state = TaskState.Due
+        Idle | Due | Running => pass
 
-    for i in 0..SPAWN_MAX_TASKS
-        let t = @&rt.spawn_tasks[i]
-        if t.state == SPAWN_WAITING and t.user_data == user_data
-            t.io_result = io_result
-            t.io_ready = 1
-            t.state = SPAWN_READY
-            return
+# Wait right here for `parking`, the thread asleep in poll(2). Whatever ends
+# the wait, a signal included, the source checks again.
+fn block_here(parking: Parking)
+    let timeout_ms: i32 = wait_ms(parking.deadline)
+    match parking.on
+        Nothing =>
+            if parking.deadline.is_none()
+                broken_contract(NO_RUNTIME)
+            sleep_in_poll(span_empty<PollFd>(), timeout_ms)
+        Ready(entry) =>
+            var one: []PollFd = [entry]
+            sleep_in_poll(@one, timeout_ms)
+        AnyReady(fds) => sleep_in_poll(fds, timeout_ms)
+        Outside => outside_wait(span_empty<PollFd>(), timeout_ms)
+        Turn => unreachable("only a task parks for a turn")
 
-# A Pending poll with nothing registered to wake it: the future can never run
-# again, so returning would hand the caller an unfinished future.
-fn block_on_contract_violation()
-    block_on_fatal("block_on: Pending future did not suspend on the ring")
+# One poll(2). Its answer is not read: whoever waited checks again.
+fn sleep_in_poll(fds: Span<PollFd>, timeout_ms: i32)
+    match poll(fds, timeout_ms)
+        Ok(_) => pass
+        Err(_) => pass
 
-# Loud failure for the loop's impossible states: message on stderr, exit 101.
-fn block_on_fatal(msg: StrView)
-    ritz_platform_fatal(msg.ptr, msg.len, 101)
+# Park the running task on `parking`: its poll must now answer Pending. With
+# no task running, block here instead.
+fn park(parking: Parking)
+    if g_driving == null
+        block_here(parking)
+        return
+    let rt: *Runtime = g_driving
+    let slot: i32 = rt.running
+    if slot == NO_TASK
+        block_here(parking)
+        return
+    match rt.tasks[slot].state
+        # Due: woken since a park this poll made and then went on from.
+        Running | Due =>
+            rt.tasks[slot].parking = parking
+            rt.tasks[slot].state = TaskState.Parked
+        Parked =>
+            # The poll went on after a park: an `await` in an ordinary fn is
+            # driving a future in place and cannot hand Pending up to the
+            # runtime, so the wait happens here.
+            rt.tasks[slot].parking = parking
+            rt.stand_by(slot)
+        Idle => unreachable("only the running task parks")
+
+# A source found what it waited for, so a park made earlier in this poll no
+# longer stands.
+fn settle()
+    match running_task()
+        Some(task) =>
+            match task.state
+                Parked =>
+                    task.state = TaskState.Running
+                Idle | Due | Running => pass
+        None => pass
+
+# Some(true) once `fd` is ready for `events`, Some(false) once `deadline` has
+# passed, None with the task parked on both.
+fn fd_or_deadline(fd: i32, events: i16, deadline: Option<Instant>) -> Option<bool>
+    if ready_now(fd, events)
+        settle()
+        return Some(true)
+    if passed(deadline)
+        settle()
+        return Some(false)
+    let entry: PollFd = PollFd { fd: fd, events: events, revents: 0 }
+    park(Parking { on: Awaited.Ready(entry), deadline: deadline })
+    None
 
 # ============================================================================
-# spawn - queue held futures, run them concurrently (LARB R79)
+# Poll sources: await these in an async fn
 # ============================================================================
+
+# Pending until a read of `fd` would not block: there is data, the stream
+# has ended, or the read will fail. Then read it; `fd` need not be
+# non-blocking.
+pub fn readable(fd: @Fd) -> Option<()>
+    match fd_or_deadline(fd.raw(), POLLIN, None)
+        Some(_) => Some(())
+        None => None
+
+# Pending until a write to `fd` would not block: there is room, or the write
+# will fail.
+pub fn writable(fd: @Fd) -> Option<()>
+    match fd_or_deadline(fd.raw(), POLLOUT, None)
+        Some(_) => Some(())
+        None => None
+
+# `readable` with a time limit: true once a read would not block, false once
+# `deadline` has passed first.
+pub fn readable_by(fd: @Fd, deadline: Instant) -> Option<bool>
+    fd_or_deadline(fd.raw(), POLLIN, Some(deadline))
+
+# `writable` with a time limit: true once a write would not block, false once
+# `deadline` has passed first.
+pub fn writable_by(fd: @Fd, deadline: Instant) -> Option<bool>
+    fd_or_deadline(fd.raw(), POLLOUT, Some(deadline))
+
+# Pending until the clock reaches `deadline`.
+pub fn reached(deadline: Instant) -> Option<()>
+    if passed(Some(deadline))
+        settle()
+        return Some(())
+    park(Parking { on: Awaited.Nothing, deadline: Some(deadline) })
+    None
+
+# poll(2) as a poll source: Pending until one of `fds` is ready for its
+# `events`, or `deadline` passes. Ok(how many have a non-zero revents), Ok(0)
+# at the deadline. A negative fd is skipped. Err(Inval) for more than
+# READY_SET_MAX fds, and poll(2)'s own Err otherwise. `fds` must outlive the
+# wait: keep it in a struct the async fn borrows.
+pub fn any_ready(fds: Span<PollFd>, deadline: Option<Instant>) -> Option<Result<i32, Errno>>
+    if fds.len() > READY_SET_MAX
+        return Some(Err(Errno.Inval))
+    match poll(fds, 0)
+        Ok(n) =>
+            if n > 0
+                settle()
+                return Some(Ok(n))
+        Err(e) =>
+            if not interrupted(e)
+                settle()
+                return Some(Err(e))
+    if passed(deadline)
+        settle()
+        return Some(Ok(0))
+    park(Parking { on: Awaited.AnyReady(fds), deadline: deadline })
+    None
+
+# Pending until the runtime's other tasks have had a turn: each one that
+# is due, or whose fd or deadline was ready when this was awaited, has
+# been polled once. For a task about to change what another task's next
+# step depends on, which lets that step happen first. Ready at once when
+# no runtime is running a task: there is no one to wait for.
+pub fn yielded() -> Option<()>
+    match running_task()
+        Some(task) =>
+            if task.turn_given
+                task.turn_given = false
+                settle()
+                return Some(())
+        None => return Some(())
+    park(Parking { on: Awaited.Turn, deadline: None })
+    None
+
+# The instant `d` from now, for `reached` and the `_by` sources. A span too
+# long to add is the latest instant there is.
+pub fn deadline_in(d: Duration) -> Instant
+    Instant.now().saturating_add(d)
+
+# Let `d` pass. Other tasks run meanwhile.
+pub async fn pause(d: Duration)
+    let until: Instant = deadline_in(d)
+    await reached(until)
+
+# ============================================================================
+# Reads and writes that wait
+# ============================================================================
+
+# Up to buf.len bytes of `fd`, once it has some: Ok(how many), Ok(0) at the
+# end of the stream and for an empty `buf`. The task waits for the bytes
+# with the others running. Err(TimedOut) when `deadline` passes with
+# nothing to read; otherwise the read's own Errno. `fd` need not be
+# non-blocking.
+pub async fn read_when_ready(
+    fd: @Fd, buf: [u8], deadline: Option<Instant>
+) -> Result<i64, Errno>
+    if buf.len == 0
+        return Ok(0)
+    loop
+        let ready: bool = await fd_or_deadline(fd.raw(), POLLIN, deadline)
+        if not ready
+            return Err(Errno.TimedOut)
+        match fd.try_read(buf)?
+            Data(n) => return Ok(n)
+            Eof => return Ok(0)
+            WouldBlock => pass
+
+# Write all of `data` to `fd`, which must be non-blocking (see
+# Fd.set_nonblocking): whenever it has no room the task waits for some
+# with the others running. Ok(()) once every byte is written.
+# Err(TimedOut) when `deadline` passes first, with any part of `data`
+# written; otherwise the write's own Errno: Err(Pipe) once the reader is
+# gone, if SIGPIPE is blocked or ignored.
+pub async fn write_when_ready(
+    fd: @Fd, data: [u8], deadline: Option<Instant>
+) -> Result<(), Errno>
+    var rest: [u8] = data
+    while rest.len > 0
+        let room: bool = await fd_or_deadline(fd.raw(), POLLOUT, deadline)
+        if not room
+            return Err(Errno.TimedOut)
+        match fd.try_write(rest)?
+            Wrote(n) =>
+                rest = rest.from(n)
+            WouldBlock => pass
+    Ok(())
+
+# ============================================================================
+# Events poll(2) cannot report
+# ============================================================================
+
+# Say how this program sleeps for an event that is not an fd's: Harland's
+# network exchange is one. `wait` returns when such an event may have
+# happened, when one of the fds it is given is ready for its `events`, or
+# after the timeout in milliseconds (negative: no limit), whichever is first;
+# returning early is always allowed. The runtime calls it in place of
+# poll(2) while any task is parked with `park_outside`.
+pub fn set_outside_wait(wait: fn(Span<PollFd>, i32))
+    g_outside.wait = wait
+    g_outside.registered = true
+
+# Park the running task until the outside wait returns or `deadline`
+# passes; with no task running, make that wait here. For a poll source whose
+# condition is such an event: it checks the condition, and calls this only
+# to answer None. A program that registered no outside wait ends (status
+# 101).
+pub fn park_outside(deadline: Option<Instant>)
+    park(Parking { on: Awaited.Outside, deadline: deadline })
+
+# ============================================================================
+# Tasks that start tasks
+# ============================================================================
+
+# Make the held future `f` a task of the runtime that is running this one,
+# due its first poll once this task parks. The caller keeps `f` alive until
+# the task has finished: await `finished` on the id before `f` goes out of
+# scope. With no runtime running there is nothing to run it, and that ends
+# the program (status 101).
+pub fn spawn_task(f: @&Future) -> TaskId
+    if g_driving == null
+        broken_contract("spawn_task: no runtime is running tasks\n")
+    let rt: *Runtime = g_driving
+    rt.spawn(f)
+
+impl TaskId
+    # A poll source: Pending until the task has finished. One task waits
+    # for a given task at a time. Awaited for an unfinished task with no
+    # runtime running one, nothing can end the wait, so that ends the
+    # program (status 101).
+    pub fn finished(self: @TaskId) -> Option<()>
+        let rt: *Runtime = self.rt
+        let task: @&Spawned = @&rt.tasks[self.slot]
+        if task.uses != self.use
+            settle()
+            return Some(())
+        task.joiner = running_id()
+        park(no_parking())
+        None
+
+# ============================================================================
+# TaskWaiter: one task waiting for another
+# ============================================================================
+
+# Where one task waits until another wakes it. A poll source built on it
+# checks its own condition first and parks only to answer None:
 #
-# R79 names spawn(rt, @&p): it queues a future the caller holds, and some drain
-# entry point drives the queue.  The queue is a fixed array on the Runtime, so
-# nothing is allocated.  Each task gets its own waker slot (SpawnTask), since
-# the Runtime's single waker would be overwritten by each registration and
-# completions for every earlier task would be dropped.
+#     fn gate_open(g: @&Gate) -> Option<bool>
+#         if g.open
+#             return Some(true)
+#         g.waiter.park()
+#         None
 #
-# The caller keeps the future alive until the drain returns:
-#
-#   var p = read_one(rt, fd)
-#   spawn(rt, @&p)
-#   run_spawned(rt)
-#   let n: i32 = await p
-#
-# The loud contract of block_on applies here too: a poll that reports Pending
-# without suspending on the ring can never be woken, so the drain fails loudly
-# rather than returning with an unfinished future or spinning.
+# and whoever makes the condition true calls `wake`.
+pub struct TaskWaiter
+    parked: Option<TaskId>
 
-# Loud failure for impossible spawn states and a full queue: stderr, exit 101.
-fn spawn_fatal(msg: StrView)
-    ritz_platform_fatal(msg.ptr, msg.len, 101)
+impl TaskWaiter
+    # A waiter no task is parked at.
+    pub fn new() -> TaskWaiter
+        TaskWaiter { parked: None }
+
+    # Park the running task here until `wake`. The caller's poll source
+    # answers None next. With no runtime running tasks nothing could ever
+    # wake it, so that ends the program (status 101).
+    pub fn park(self: @&TaskWaiter)
+        self.listen()
+        park(no_parking())
+
+    # Have `wake` make the running task due, without parking it here: for a
+    # source that goes on to wait for an fd or a deadline as well.
+    #
+    #     fn byte_or_stop(fd: @Fd, stop: @&Stop) -> Option<bool>
+    #         if stop.raised
+    #             return Some(false)
+    #         stop.waiter.listen()
+    #         match readable(fd)
+    #             Some(_) => Some(true)
+    #             None => None
+    pub fn listen(self: @&TaskWaiter)
+        self.parked = running_id()
+
+    # Make the task parked here due again, in the runtime it was spawned
+    # on: with no run of that runtime in progress, its next run polls the
+    # task. Nothing happens when none is parked, or when it has since
+    # finished.
+    pub fn wake(self: @&TaskWaiter)
+        let id: TaskId = match self.parked
+            Some(t) => t
+            None => return
+        self.parked = None
+        wake_task(id)
 
 # ============================================================================
-# Global Runtime (for convenience)
+# Runtime
 # ============================================================================
 
-# Global runtime instance - initialized lazily
-var g_runtime: Runtime
-var g_runtime_initialized: bool = false
+# True for a task the scheduler may poll now. One whose poll is on the
+# stack, waiting in place, goes on when that wait returns instead.
+fn is_due(task: @Spawned) -> bool
+    match task.state
+        Due => not task.polling
+        Idle | Running | Parked => false
 
-# The global runtime, created on first use: Ok(it), or Err(errno) if its
-# ring can't be set up (the next call tries again).
-pub fn get_runtime() -> Result<@&Runtime, Errno>
-    if not g_runtime_initialized
-        g_runtime = Runtime.new()?
-        g_runtime_initialized = true
-    Ok(@&g_runtime)
+fn is_woken(task: @Spawned) -> bool
+    match task.state
+        Due => true
+        Idle | Running | Parked => false
 
-# Clean up the global runtime (call at program exit)
-pub fn cleanup_runtime()
-    if g_runtime_initialized
-        g_runtime.destroy()
-        g_runtime_initialized = false
+fn is_idle(task: @Spawned) -> bool
+    match task.state
+        Idle => true
+        Due | Running | Parked => false
 
-# ============================================================================
-# Methods (S-IMPL-1): a Runtime is the subject of every operation on it.
-# ============================================================================
+fn is_parked(task: @Spawned) -> bool
+    match task.state
+        Parked => true
+        Idle | Due | Running => false
+
+# The earlier of two deadlines, None standing for never.
+fn sooner(a: Option<Instant>, b: Option<Instant>) -> Option<Instant>
+    let first: Instant = match a
+        Some(t) => t
+        None => return b
+    let second: Instant = match b
+        Some(t) => t
+        None => return a
+    if first.duration_since(second).is_some()
+        return Some(second)
+    Some(first)
+
+# What the parked tasks wait for, gathered for one sleep.
+struct Watched
+    fds: [WAIT_FDS_MAX]PollFd
+    ends: [SPAWN_MAX_TASKS]i32      # one past each slot's last entry in fds
+    count: i32                      # the entries of fds in use
+    soonest: Option<Instant>        # the first deadline among the parkings
+    wakeable: bool                  # some task waits for more than another task's wake
+    outside: bool                   # some task waits for the outside event
+    turns: bool                     # some task waits for the others' turn: no sleep
+
+impl Watched
+    fn nothing() -> Watched
+        var watched: Watched
+        watched.count = 0
+        watched.soonest = None
+        watched.wakeable = false
+        watched.outside = false
+        watched.turns = false
+        watched
+
+    fn list(self: @&Watched, entry: PollFd)
+        self.fds[self.count] = PollFd { fd: entry.fd, events: entry.events, revents: 0 }
+        self.count += 1
+
+    # Add what one parked task waits for.
+    fn add(self: @&Watched, parking: @Parking)
+        match parking.on
+            Nothing => pass
+            Ready(entry) => self.list(entry)
+            AnyReady(set) =>
+                for j in 0..set.len()
+                    self.list(set.get(j))
+            Outside => self.outside = true
+            Turn => self.turns = true
+        self.soonest = sooner(self.soonest, parking.deadline)
+        if not wake_only(parking)
+            self.wakeable = true
+
+    # Sleep until one of them may have happened. Err(Wait) when poll(2)
+    # refuses.
+    fn sleep(self: @&Watched) -> Result<(), TaskRunError>
+        let room: [PollFd] = @self.fds
+        let waited: [PollFd] = room.to(self.count as i64)
+        var timeout_ms: i32 = if self.turns then 0 else wait_ms(self.soonest)
+        if self.outside
+            outside_wait(waited, timeout_ms)
+            # The outside wait need not say which fd ended it.
+            timeout_ms = 0
+        match poll(waited, timeout_ms)
+            Ok(_) => Ok(())
+            Err(e) => if interrupted(e) then Ok(()) else Err(TaskRunError.Wait(e))
+
+    # True when the sleep found one of the fds of the task in `slot` ready.
+    fn reported(self: @Watched, slot: i32) -> bool
+        let first: i32 = if slot == 0 then 0 else self.ends[slot - 1]
+        for at in first..self.ends[slot]
+            if self.fds[at].revents != 0
+                return true
+        false
 
 impl Runtime
-    # A new runtime on a 256-entry io_uring: Ok(runtime), or Err(errno)
-    # from setting up the ring.
-    pub fn new() -> Result<Runtime, Errno>
+    # A runtime with no tasks.
+    pub fn new() -> Runtime
         var rt: Runtime
-        rt.ring = IoUring.new(256)?
-        rt.initialized = true
-        rt.next_user_data = 1
-        rt.waker_user_data = 0
-        rt.waker_io_result = 0
-        rt.waker_io_ready = 0
-        rt.waker_active = 0
-        rt.spawn_count = 0
-        rt.current_task = 0 - 1
-
-        # Initialize the spawn queue slots
+        rt.unfinished = 0
+        rt.running = NO_TASK
         for i in 0..SPAWN_MAX_TASKS
-            let t = @&rt.spawn_tasks[i]
-            t.user_data = 0
-            t.state = SPAWN_IDLE
-            t.io_result = 0
-            t.io_ready = 0
-        Ok(rt)
+            rt.tasks[i].state = TaskState.Idle
+            rt.tasks[i].parking = no_parking()
+            rt.tasks[i].uses = 0
+            rt.tasks[i].joiner = None
+            rt.tasks[i].polling = false
+            rt.tasks[i].stood = false
+            rt.tasks[i].passed_over = false
+            rt.tasks[i].turn_given = false
+        rt
 
-    # Destroy the runtime, cleaning up io_uring resources
-    pub fn destroy(self: @&Runtime)
-        if self.initialized
-            self.ring.destroy()
-            self.initialized = false
+    # How many spawned tasks have not finished.
+    pub fn task_count(self: @Runtime) -> i32
+        self.unfinished
 
-    # Submit a read of `fd` (borrowed) and wait for completion.
-    # Ok(bytes read, 0 at EOF) or Err(errno) from submission or the completion.
-    pub fn read(self: @&Runtime, fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>
-        let user_data: i64 = self.next_user_data
-        self.next_user_data = self.next_user_data + 1
+    # Make the held future `f` a task, due its first poll in the next run;
+    # the id is for `finished`. The caller keeps `f` alive until the run
+    # that finishes it returns, and reads its result with `await`. More than
+    # SPAWN_MAX_TASKS unfinished tasks is a program error and ends the
+    # program (status 101).
+    pub fn spawn(self: @&Runtime, f: @&Future) -> TaskId
+        let slot: i32 = self.add(f)
+        let rt: *Runtime = self
+        TaskId { rt: rt, slot: slot, use: self.tasks[slot].uses }
 
-        # Get an SQE
-        let sqe: @&IoUringSqe = match self.ring.get_sqe()
-            Some(p) => p
-            None => return Err(Errno.NoMem)
-
-        # Prepare the read
-        sqe.prep_read(fd, buf_sv, offset, user_data)
-        self.ring.sqe_submit()
-
-        # Submit and wait for completion
-        match self.ring.submit_and_wait(1)
-            Ok(_) => pass
-            Err(e) => return Err(e)
-
-        # Get the completion
-        let cqe: @IoUringCqe = match self.ring.peek_cqe()
-            Some(p) => p
-            None => return Err(Errno.Io)
-
-        let result: i64 = cqe.res as i64
-        self.ring.cqe_seen(@*cqe)
-        if result < 0
-            return Err(errno_from_raw(result as i32))
-
-        return Ok(result)
-
-    # Submit a write to `fd` (borrowed) and wait for completion.
-    # Ok(bytes written) or Err(errno) from submission or the completion.
-    pub fn write(self: @&Runtime, fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>
-        let user_data: i64 = self.next_user_data
-        self.next_user_data = self.next_user_data + 1
-
-        let sqe: @&IoUringSqe = match self.ring.get_sqe()
-            Some(p) => p
-            None => return Err(Errno.NoMem)
-
-        sqe.prep_write(fd, buf_sv, offset, user_data)
-        self.ring.sqe_submit()
-
-        match self.ring.submit_and_wait(1)
-            Ok(_) => pass
-            Err(e) => return Err(e)
-
-        let cqe: @IoUringCqe = match self.ring.peek_cqe()
-            Some(p) => p
-            None => return Err(Errno.Io)
-
-        let result: i64 = cqe.res as i64
-        self.ring.cqe_seen(@*cqe)
-        if result < 0
-            return Err(errno_from_raw(result as i32))
-
-        return Ok(result)
-
-    # Close `fd` on the ring and wait for completion.  The call takes the Fd,
-    # so a closed descriptor can't be used again.  Ok(()) (at once for an Fd
-    # that is already closed, as Fd.close) or Err(errno) from submission or
-    # the completion.
-    pub fn close(self: @&Runtime, fd:= Fd) -> Result<(), Errno>
-        if not fd.valid()
-            return Ok(())
-        let user_data: i64 = self.next_user_data
-        self.next_user_data = self.next_user_data + 1
-
-        let sqe: @&IoUringSqe = match self.ring.get_sqe()
-            Some(p) => p
-            None => return Err(Errno.NoMem)
-
-        sqe.prep_close(@fd, user_data)
-        self.ring.sqe_submit()
-
-        match self.ring.submit_and_wait(1)
-            Ok(_) => pass
-            Err(e) => return Err(e)
-
-        let cqe: @IoUringCqe = match self.ring.peek_cqe()
-            Some(p) => p
-            None => return Err(Errno.Io)
-
-        let result: i32 = cqe.res
-        self.ring.cqe_seen(@*cqe)
-        if result < 0
-            return Err(errno_from_raw(result))
-
-        return Ok(())
-
-    pub fn waker_register(self: @&Runtime, user_data: i64)
-        self.waker_user_data = user_data
-        self.waker_active = 1
-
-    pub fn waker_clear(self: @&Runtime)
-        self.waker_active = 0
-        self.waker_user_data = 0
-
-    # Read `fd` (borrowed) from a poll function: None (Pending) once the read
-    # is submitted, then Some(its result) after the completion.
-    pub fn poll_read(self: @&Runtime, fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>
-        if self.current_task >= 0
-            let t = @&self.spawn_tasks[self.current_task]
-            if t.io_ready != 0
-                return Some(runtime_task_take_io_result(t))
-        else if self.waker_io_ready != 0
-            return Some(runtime_take_io_result(self))
-
-        let sqe: @&IoUringSqe = match self.ring.get_sqe()
-            Some(p) => p
-            None => return Some(-12)  # ENOMEM
-
-        let user_data: i64 = self.next_user_data
-        self.next_user_data = self.next_user_data + 1
-        sqe.prep_read(fd, buf_sv, offset, user_data)
-        return runtime_suspend_on(self, user_data)
-
-    # poll_read's write: None (Pending), then Some(its result).
-    pub fn poll_write(self: @&Runtime, fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>
-        if self.current_task >= 0
-            let t = @&self.spawn_tasks[self.current_task]
-            if t.io_ready != 0
-                return Some(runtime_task_take_io_result(t))
-        else if self.waker_io_ready != 0
-            return Some(runtime_take_io_result(self))
-
-        let sqe: @&IoUringSqe = match self.ring.get_sqe()
-            Some(p) => p
-            None => return Some(-12)  # ENOMEM
-
-        let user_data: i64 = self.next_user_data
-        self.next_user_data = self.next_user_data + 1
-        sqe.prep_write(fd, buf_sv, offset, user_data)
-        return runtime_suspend_on(self, user_data)
-
-    # Wait for at least one completion and hand each one to its owner: Ok(()),
-    # or Err(errno) from submitting or waiting.
-    pub fn wait_for_io(self: @&Runtime) -> Result<(), Errno>
-        # Submit any pending SQEs and wait for at least one CQE
-        self.ring.submit_and_wait(1)?
-
-        # Process completions
-        var processed: i32 = 0
-        while processed < 100  # Safety limit
-            let cqe: @IoUringCqe = match self.ring.peek_cqe()
-                Some(p) => p
-                None => break  # No more completions
-
-            # Hand this completion to its owner
-            let user_data: i64 = cqe.user_data
-            let io_result: i32 = cqe.res
-            runtime_dispatch_completion(self, user_data, io_result)
-
-            self.ring.cqe_seen(@*cqe)
-            processed += 1
-
-        Ok(())
-
-    # Poll a future until it is Ready (LARB R79), waiting on io_uring whenever the
-    # future's poll reports Pending.  Returns nothing; the caller reads the result
-    # with `await p`.
+    # Run every task to its end: Ok(()) when none is left. Err(Stuck) when
+    # the tasks that remain all wait for a wake; Err(Wait(errno)) when
+    # poll(2) fails. The unfinished tasks stay spawned either way.
     #
-    # A poll that reports Pending must have suspended on an operation (LARB R78).
-    # One that did not can never be woken, so the future would stay unfinished: a
-    # silent return would let `await p` read an unset result slot, and a busy loop
-    # would hang.  Both are contract violations, so fail loudly instead.
+    # A poll that answers Pending without parking could never be polled
+    # again, so that ends the program (status 101) rather than hang.
+    pub fn run_spawned(self: @&Runtime) -> Result<(), TaskRunError>
+        self.drive(None)
+
+    # Run `f` to its end, and the spawned tasks with it for as long as that
+    # takes; the caller then reads the result with `await`. Tasks still
+    # unfinished stay spawned. A wait that cannot end, or that poll(2)
+    # refuses, ends the program (status 101): there is nothing to return.
     pub fn block_on(self: @&Runtime, f: @&Future)
-        while !future_poll(f)
-            if self.waker_active == 0
-                block_on_contract_violation()
-            match self.wait_for_io()
-                Ok(_) => pass
-                Err(_) => block_on_fatal("block_on: wait_for_io failed")
+        let task: TaskId = self.spawn(f)
+        match self.drive(Some(task))
+            Ok(_) => pass
+            Err(e) => cannot_wait(e)
 
-    # Queue a held future for run_spawned.  The caller's future must outlive the
-    # drain.  A full queue is a program error: there is no return value to report
-    # it (R79 gives spawn none), so it fails loudly rather than dropping the task.
-    pub fn spawn(self: @&Runtime, f: @&Future)
+    # The slot `f` now runs in.
+    fn add(self: @&Runtime, f: @&Future) -> i32
         for i in 0..SPAWN_MAX_TASKS
-            let t = @&self.spawn_tasks[i]
-            if t.state == SPAWN_IDLE
-                t.f = f
-                t.user_data = 0
-                t.io_result = 0
-                t.io_ready = 0
-                t.state = SPAWN_READY
-                self.spawn_count += 1
-                return
+            if is_idle(@self.tasks[i])
+                self.tasks[i].f = f
+                self.tasks[i].parking = no_parking()
+                self.tasks[i].joiner = None
+                self.tasks[i].polling = false
+                self.tasks[i].stood = false
+                self.tasks[i].passed_over = false
+                self.tasks[i].turn_given = false
+                self.tasks[i].state = TaskState.Due
+                self.unfinished += 1
+                return i
+        broken_contract("spawn: the runtime already holds SPAWN_MAX_TASKS tasks\n")
+        NO_TASK
 
-        spawn_fatal("spawn: future queue is full")
+    # Poll due tasks and wait for parked ones until the task `until` has
+    # finished, or with None until none is left. A run may start inside
+    # another's poll, so what was driving is put back.
+    fn drive(self: @&Runtime, until: Option<TaskId>) -> Result<(), TaskRunError>
+        let outer: *Runtime = g_driving
+        g_driving = self
+        let done: Result<(), TaskRunError> = self.run_until(until)
+        g_driving = outer
+        done
 
-    # Poll every spawned future until it is finished, waiting on the ring while
-    # all unfinished tasks are suspended: Ok(()) once the queue is drained, or
-    # Err(errno) from a failed wait.
-    pub fn run_spawned(self: @&Runtime) -> Result<(), Errno>
-        while self.spawn_count > 0
-            # Poll each task that is due, routing its I/O to its own waker slot
+    fn run_until(self: @&Runtime, until: Option<TaskId>) -> Result<(), TaskRunError>
+        while self.unfinished > 0
+            var polled: bool = false
             for i in 0..SPAWN_MAX_TASKS
-                let t = @&self.spawn_tasks[i]
-                if t.state == SPAWN_READY
-                    self.current_task = i
-                    let done: bool = future_poll(t.f)
-                    self.current_task = 0 - 1
-
-                    if done
-                        t.state = SPAWN_IDLE
-                        t.io_ready = 0
-                        t.user_data = 0
-                        self.spawn_count -= 1
-                    else if t.state != SPAWN_WAITING
-                        # Pending with nothing registered to wake it (R78)
-                        spawn_fatal("run_spawned: Pending future did not suspend on the ring")
-
-            if self.spawn_count == 0
-                break
-
-            # All unfinished tasks are suspended: wait for at least one completion
-            self.wait_for_io()?
-
+                if self.has_ended(until)
+                    return Ok(())
+                if is_due(@self.tasks[i])
+                    self.poll_task(i)
+                    polled = true
+            if not polled
+                self.wait()?
         Ok(())
+
+    # True once the task `until` names has finished; never for None.
+    fn has_ended(self: @Runtime, until: Option<TaskId>) -> bool
+        match until
+            Some(id) => self.tasks[id.slot].uses != id.use
+            None => false
+
+    fn poll_task(self: @&Runtime, slot: i32)
+        let outer: i32 = self.running
+        self.tasks[slot].state = TaskState.Running
+        self.tasks[slot].polling = true
+        self.tasks[slot].stood = false
+        self.running = slot
+        let finished: bool = future_poll(self.tasks[slot].f)
+        self.running = outer
+        self.tasks[slot].polling = false
+        if finished
+            self.tasks[slot].state = TaskState.Idle
+            # An id is compared for equality only, so the count may wrap.
+            self.tasks[slot].uses +%= 1
+            self.unfinished -= 1
+            match self.tasks[slot].joiner
+                Some(joiner) => wake_task(joiner)
+                None => pass
+            return
+        match self.tasks[slot].state
+            Parked | Due => pass
+            Running =>
+                # A wait made in place leaves no parking behind. The source
+                # that answered Pending after it is asked again.
+                if not self.tasks[slot].stood
+                    broken_contract(UNPARKED)
+                self.tasks[slot].state = TaskState.Due
+            Idle => unreachable("a task that was polled holds its slot")
+
+    # Poll every task that is due, once each. True when any was.
+    fn poll_due(self: @&Runtime) -> bool
+        var polled: bool = false
+        for i in 0..SPAWN_MAX_TASKS
+            if is_due(@self.tasks[i])
+                self.poll_task(i)
+                polled = true
+        polled
+
+    # The task in `slot` waits inside its own poll for its parking: run the
+    # other tasks until it is woken. A wait no task is left to end, or that
+    # poll(2) refuses, ends the program (status 101): a park has no error
+    # to return.
+    fn stand_by(self: @&Runtime, slot: i32)
+        self.tasks[slot].stood = true
+        while not is_woken(@self.tasks[slot])
+            if not self.poll_due()
+                match self.wait()
+                    Ok(_) => pass
+                    Err(e) => cannot_wait(e)
+        self.tasks[slot].state = TaskState.Running
+
+    # Sleep until something a parked task waits for happens, and make every
+    # task it happened for due.
+    fn wait(self: @&Runtime) -> Result<(), TaskRunError>
+        var watched: Watched = Watched.nothing()
+        for i in 0..SPAWN_MAX_TASKS
+            if is_parked(@self.tasks[i])
+                watched.add(@self.tasks[i].parking)
+            watched.ends[i] = watched.count
+        if not watched.wakeable
+            return Err(TaskRunError.Stuck)
+        watched.sleep()?
+        var others_due: bool = false
+        for i in 0..SPAWN_MAX_TASKS
+            if is_parked(@self.tasks[i]) and not is_turn(@self.tasks[i].parking)
+                let parking: Parking = self.tasks[i].parking
+                if watched.reported(i) or is_outside(@parking) or passed(parking.deadline)
+                    self.tasks[i].parking = no_parking()
+                    self.tasks[i].state = TaskState.Due
+                    others_due = true
+        if watched.turns
+            self.give_turns(others_due)
+        Ok(())
+
+    # The tasks parked for the others' turn: each waits while this sleep
+    # made another task due, once, and is due itself otherwise. Every task
+    # that was due before has been polled by now, since a sleep only
+    # happens when none is.
+    fn give_turns(self: @&Runtime, others_due: bool)
+        for i in 0..SPAWN_MAX_TASKS
+            if is_parked(@self.tasks[i]) and is_turn(@self.tasks[i].parking)
+                if others_due and not self.tasks[i].passed_over
+                    self.tasks[i].passed_over = true
+                else
+                    self.tasks[i].passed_over = false
+                    self.tasks[i].turn_given = true
+                    self.tasks[i].parking = no_parking()
+                    self.tasks[i].state = TaskState.Due

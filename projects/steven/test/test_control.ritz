@@ -11,6 +11,7 @@ import lib.control {
     permission_request, question_answer, question_input, stream_input,
 }
 import lib.headless { controlled }
+import lib.linebuf { LineBuffer }
 import lib.launch { Mode, mode_named }
 import lib.session { Session, session_new }
 import lib.ask { Choice, Question }
@@ -23,11 +24,13 @@ struct Lines
     at: i64
 
 impl InputLines for Lines
-    fn next_line(self: @&Lines) -> Option<String>
+    async fn more(self: @&Lines, onto: @&LineBuffer) -> bool
         if self.at >= self.lines.len()
-            return None
+            return false
         self.at += 1
-        Some(string_from(self.lines[self.at - 1]))
+        onto.push(self.lines[self.at - 1].as_bytes())
+        onto.push("\n".as_bytes())
+        true
 
 [[test_helper]]
 fn request_of(line: StrView) -> ControlRequest
@@ -73,15 +76,38 @@ fn test_permission_answer_reads_allow_deny_and_errors() -> i32
 [[test]]
 fn test_a_channel_without_stdin_input_asks_no_one_and_is_never_interrupted() -> i32
     var quiet: Control = control_new(false, true)
-    assert quiet.permit("Bash", "{}").is_none(), "no caller to ask"
+    assert (await quiet.permit("Bash", "{}")).is_none(), "no caller to ask"
     assert not quiet.interrupted(), "no interrupt"
     quiet.begin_turn()
     var lines: Lines = Lines { lines: vec_new<StrView>(), at: 0 }
     lines.lines.push("first")
     quiet.pending.push(string_from("held"))
-    assert next_input(@&quiet, @&lines).unwrap_or(string_from("")).as_view().eq("held"), "a held line first"
-    assert next_input(@&quiet, @&lines).unwrap_or(string_from("")).as_view().eq("first"), "then the input's"
-    assert next_input(@&quiet, @&lines).is_none(), "then the end"
+    assert (await next_input(
+        @&quiet, @&lines
+    )).unwrap_or(string_from("")).as_view().eq("held"), "a held line first"
+    assert (await next_input(
+        @&quiet, @&lines
+    )).unwrap_or(string_from("")).as_view().eq("first"), "then the input's"
+    assert (await next_input(@&quiet, @&lines)).is_none(), "then the end"
+    0
+
+[[test]]
+fn test_a_line_begun_during_a_turn_is_finished_by_the_next_read() -> i32
+    var control: Control = control_new(true, false)
+    control.held.push("{\"type\":\"us".as_bytes())
+    var lines: Lines = Lines { lines: vec_new<StrView>(), at: 0 }
+    lines.lines.push("er\"}")
+    lines.lines.push("next")
+    let whole: String = (await next_input(@&control, @&lines)).unwrap_or(string_from(""))
+    assert whole.as_view().eq("{\"type\":\"user\"}"), "the start read during the turn, then the rest"
+    assert control.held.is_empty(), "nothing of it is kept"
+    let after: String = (await next_input(@&control, @&lines)).unwrap_or(string_from(""))
+    assert after.as_view().eq("next"), "the next line is its own"
+
+    control.held.push("cut off".as_bytes())
+    let cut: String = (await next_input(@&control, @&lines)).unwrap_or(string_from(""))
+    assert cut.as_view().eq("cut off"), "an input that ends mid-line gives what there was"
+    assert (await next_input(@&control, @&lines)).is_none(), "then the end"
     0
 
 [[test]]
@@ -89,7 +115,7 @@ fn test_an_answer_read_already_answers_a_permission_request() -> i32
     var control: Control = control_new(true, true)
     control.pending.push(string_from("{\"type\":\"user\",\"message\":{\"content\":\"later\"}}"))
     control.pending.push(string_from("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"steven-permission-1\",\"response\":{\"behavior\":\"allow\"}}}"))
-    assert control.permit("Bash", "{}").unwrap_or(false), "the answer waiting is used"
+    assert (await control.permit("Bash", "{}")).unwrap_or(false), "the answer waiting is used"
     assert control.pending.len() == 1, "and taken out, the other line kept"
     0
 
@@ -171,8 +197,8 @@ fn test_a_question_is_asked_and_its_answer_waiting_is_taken() -> i32
     var control: Control = control_new(true, true)
     control.pending.push(string_from(ANSWERED))
     let question: Question = colour_question()
-    assert control.ask(@question).unwrap_or(string_from("")).eq("Blue"), "the room's answer"
+    assert (await control.ask(@question)).unwrap_or(string_from("")).eq("Blue"), "the room's answer"
     assert control.pending.len() == 0, "the answer is taken"
     var unasked: Control = control_new(true, false)
-    assert unasked.ask(@question).is_none(), "without --permission-prompt-tool stdio no one is asked"
+    assert (await unasked.ask(@question)).is_none(), "with no prompt tool no one is asked"
     0

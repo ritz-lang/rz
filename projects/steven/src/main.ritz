@@ -5,6 +5,7 @@
 # is one model call, without tools. With no prompt, steven is an interactive session: tools, skills from
 # the config directory, and a transcript. `--scripted FILE` feeds that
 # session from a JSON array of reply bodies and opens no connection.
+import ritzlib.async.runtime { Runtime, read_when_ready }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.tty { is_terminal }
@@ -36,7 +37,7 @@ import lib.launch { INTERACTIVE_ITERS, Launch, USAGE, UsageError, launch_from }
 import lib.repl { Dirs, open_transcript, run_interactive }
 import lib.control { StdinLines }
 import lib.headless { Answer, print_prompt, run_headless, run_streamed }
-import lib.scripted { scripted_from_file }
+import lib.scripted { Scripted, scripted_from_file }
 import lib.session { LoopError, Session, run_user_turn, session_new }
 import lib.transport { Transport }
 import lib.mcp_http { HttpLink, HttpPost, HttpReply, post_with }
@@ -50,8 +51,15 @@ const EXIT_FAIL: i32 = 1
 const SELF_EXE: StrView = "/proc/self/exe"
 
 pub fn main(args: Span<StrView>) -> i32
+    var rt: Runtime = Runtime.new()
+    var running = run(args)
+    rt.block_on(@&running)
+    await running
+
+# What `args` ask for, run to its exit code.
+async fn run(args: Span<StrView>) -> i32
     if args.len == 2 and args[1].eq(SSE_LISTEN_FLAG)
-        return listen_for_mcp()
+        return await listen_for_mcp()
     let launch: Launch = match launch_from(args)
         Ok(got) => got
         Err(why) => return usage(why)
@@ -62,16 +70,17 @@ pub fn main(args: Span<StrView>) -> i32
         var text: StrView = "hello"
         if not launch.prompt.is_empty()
             text = launch.prompt.as_view()
-        return finish(run_fixture(text))
+        let outcome: Result<String, LoopError> = await run_fixture(text)
+        return finish(outcome)
     if launch.print
-        return print_mode(@launch)
+        return await print_mode(@launch)
     if not launch.prompt.is_empty()
-        return one_shot(@launch)
-    interactive(@launch)
+        return await one_shot(@launch)
+    await interactive(@launch)
 
 # One live turn, no tools. The token budget stays at the one-shot default
 # unless `--max-tokens` named one.
-fn one_shot(launch: @Launch) -> i32
+async fn one_shot(launch: @Launch) -> i32
     let origin: ApiOrigin = match api_origin_from_env()
         Ok(found) => found
         Err(why) => return fail_origin(@why)
@@ -83,7 +92,9 @@ fn one_shot(launch: @Launch) -> i32
     var session = session_new(launch.model.as_view(), launch.max_tokens, 1)
     var live: Live = Live { origin: origin, token: token, reply: None }
     defer live.token.secure_clear()
-    let outcome: Result<String, LoopError> = run_user_turn(@&session, @&live, launch.prompt.as_view())
+    let outcome: Result<String, LoopError> = await run_user_turn(
+        @&session, @&live, launch.prompt.as_view()
+    )
     match outcome
         Ok(text) =>
             let shown: String = shown_text(text.as_view(), secret.as_view())
@@ -97,11 +108,11 @@ fn one_shot(launch: @Launch) -> i32
 
 # -p: one unattended turn with the tools, its answer on stdout. Piped
 # stdin is added to the prompt.
-fn print_mode(launch: @Launch) -> i32
+async fn print_mode(launch: @Launch) -> i32
     var piped: String = string_new()
     if not is_terminal(@fd_stdin()) and not launch.input_stream
         let input: Fd = fd_stdin()
-        match input.read_to_end(@&piped)
+        match await read_piped(@input, @&piped)
             Ok(_) => pass
             Err(e) =>
                 eprint("steven: stdin: {e.message()}\n")
@@ -123,16 +134,20 @@ fn print_mode(launch: @Launch) -> i32
             eprint("steven: {msg.as_view()}\n")
             return EXIT_FAIL
     if not launch.scripted.is_empty()
-        var script = match scripted_from_file(launch.scripted.as_view())
+        var script: Scripted = match scripted_from_file(launch.scripted.as_view())
             Ok(got) => got
             Err(why) =>
                 let msg: String = why.describe()
                 eprint("steven: {msg.as_view()}\n")
                 return EXIT_FAIL
         if launch.input_stream
-            var lines: StdinLines = StdinLines { lines: 0 }
-            return streamed(run_streamed(@&session, @&script, launch, @dirs, "", @&lines))
-        return printed(run_headless(@&session, @&script, launch, @dirs, prompt.as_view(), ""), "")
+            var lines: StdinLines = StdinLines { reads: 0 }
+            let failed: bool = await run_streamed(@&session, @&script, launch, @dirs, "", @&lines)
+            return streamed(failed)
+        let answer: Answer = await run_headless(
+            @&session, @&script, launch, @dirs, prompt.as_view(), ""
+        )
+        return printed(answer, "")
     let origin: ApiOrigin = match api_origin_from_env()
         Ok(found) => found
         Err(why) => return fail_origin(@why)
@@ -146,9 +161,25 @@ fn print_mode(launch: @Launch) -> i32
     session.set_web(Web { fetch: load_over_tcp })
     session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: SELF_EXE })
     if launch.input_stream
-        var lines: StdinLines = StdinLines { lines: 0 }
-        return streamed(run_streamed(@&session, @&live, launch, @dirs, secret.as_view(), @&lines))
-    printed(run_headless(@&session, @&live, launch, @dirs, prompt.as_view(), secret.as_view()), secret.as_view())
+        var lines: StdinLines = StdinLines { reads: 0 }
+        let failed: bool = await run_streamed(
+            @&session, @&live, launch, @dirs, secret.as_view(), @&lines
+        )
+        return streamed(failed)
+    let answer: Answer = await run_headless(
+        @&session, @&live, launch, @dirs, prompt.as_view(), secret.as_view()
+    )
+    printed(answer, secret.as_view())
+
+# Everything `input` gives until it ends, onto `text`.
+async fn read_piped(input: @Fd, text: @&String) -> Result<(), Errno>
+    var buf: [4096]u8
+    let scratch: [u8] = @buf
+    loop
+        let n: i64 = (await read_when_ready(input, scratch, None))?
+        if n == 0
+            return Ok(())
+        text.push_span(scratch[0..n])
 
 # The exit code of an --input-format stream-json session: a failure when
 # its last turn failed.
@@ -176,7 +207,7 @@ fn dirs_for(workspace: StrView) -> Dirs
         share: share_dir_of(env_get(SHARE_VAR)),
     }
 
-fn interactive(launch: @Launch) -> i32
+async fn interactive(launch: @Launch) -> i32
     let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
         Ok(dir) => dir
         Err(e) => return fail_workspace(e)
@@ -189,7 +220,7 @@ fn interactive(launch: @Launch) -> i32
             eprint("steven: {msg.as_view()}\n")
             return EXIT_FAIL
     if not launch.scripted.is_empty()
-        return scripted(@&session, launch, @dirs)
+        return await scripted(@&session, launch, @dirs)
     let origin: ApiOrigin = match api_origin_from_env()
         Ok(found) => found
         Err(why) => return fail_origin(@why)
@@ -202,14 +233,14 @@ fn interactive(launch: @Launch) -> i32
     defer live.token.secure_clear()
     session.set_web(Web { fetch: load_over_tcp })
     session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: SELF_EXE })
-    run_interactive(@&session, @&live, secret.as_view(), launch, @dirs)
+    await run_interactive(@&session, @&live, secret.as_view(), launch, @dirs)
 
 # The binary as an SSE MCP server's listener, for the MCP client of
 # another steven: it ends only when the stream does.
-fn listen_for_mcp() -> i32
+async fn listen_for_mcp() -> i32
     var input: Fd = fd_stdin()
     var output: Fd = fd_stdout()
-    let _: McpError = listen<TcpStream>(@&input, @&output, dial_tcp, lookup_host)
+    let _: McpError = await listen<TcpStream>(@&input, @&output, dial_tcp, lookup_host)
     EXIT_FAIL
 
 # A POST to an HTTP MCP server, for the MCP client.
@@ -218,14 +249,14 @@ fn post_mcp(request: @HttpPost) -> Result<HttpReply, McpError>
 
 # The interactive session fed from the replies file at `path`. It sends
 # nothing, so it reads no account and has no bearer to redact.
-fn scripted(session: @&Session, launch: @Launch, dirs: @Dirs) -> i32
-    var script = match scripted_from_file(launch.scripted.as_view())
+async fn scripted(session: @&Session, launch: @Launch, dirs: @Dirs) -> i32
+    var script: Scripted = match scripted_from_file(launch.scripted.as_view())
         Ok(got) => got
         Err(why) =>
             let msg: String = why.describe()
             eprint("steven: {msg.as_view()}\n")
             return EXIT_FAIL
-    run_interactive(session, @&script, "", launch, dirs)
+    await run_interactive(session, @&script, "", launch, dirs)
 
 fn fail_account(msg: String) -> i32
     eprint("steven: {msg.as_view()}\n")
@@ -245,15 +276,15 @@ struct Live
     reply: Option<MessagesReply>
 
 impl Transport for Live
-    fn send(self: @&Live, request: StrView) -> Result<(), ApiError>
+    async fn send(self: @&Live, request: StrView) -> Result<(), ApiError>
         self.reply = None
-        var reply: MessagesReply = match post_messages(@self.origin, self.token.as_view(), request)
+        var reply: MessagesReply = match await post_messages(@self.origin, self.token.as_view(), request)
             Ok(r) => r
             Err(e) => return Err(ApiError.Remote(e.describe()))
         if reply.status == 200
             self.reply = Some(reply)
             return Ok(())
-        let body: String = match reply.rest()
+        let body: String = match await reply.rest()
             Ok(b) => b
             Err(e) => e.describe()
         var msg: String = string_new()
@@ -261,10 +292,10 @@ impl Transport for Live
         format_into(@&msg, "http {status}: {body.as_view()}")
         Err(status_error(status, msg))
 
-    fn next_chunk(self: @&Live) -> Result<Option<String>, ApiError>
+    async fn next_chunk(self: @&Live) -> Result<Option<String>, ApiError>
         match @&self.reply
             Some(reply) =>
-                match reply.next()
+                match await reply.next()
                     Ok(piece) => Ok(piece)
                     Err(e) => Err(ApiError.Remote(e.describe()))
             None => Ok(None)

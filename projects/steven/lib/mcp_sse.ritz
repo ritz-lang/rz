@@ -12,8 +12,10 @@
 # the client the listener is a stdio server it reads lines from; its POSTs
 # go through the binary's HttpLink as Streamable HTTP's do.
 
+import ritzlib.async.runtime { deadline_in, read_when_ready, write_when_ready }
 import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.json { Json, json_parse }
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
@@ -21,7 +23,7 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.timer { now_millis }
+import ritzlib.time { duration_ms }
 import ritzlib.url { Url }
 
 import dns.lookup { LookupError }
@@ -58,7 +60,7 @@ pub struct SseServer
 
 # Start a listener on `url` (it runs in `dir`) and wait up to `wait_ms` for
 # the endpoint the server names.
-pub fn sse_server(
+pub async fn sse_server(
     url: StrView, headers: @Vec<Field>, link: HttpLink, dir: StrView, wait_ms: i64
 ) -> Result<SseServer, McpError>
     let base: Url = match Url.parse(url)
@@ -69,11 +71,11 @@ pub fn sse_server(
     let no_env: Vec<String> = vec_new<String>()
     var listener: StdioServer = spawn_stdio(link.listener, @flag, @no_env, dir)?
     let config: String = listen_config(url, headers)
-    listener.send_line(config.as_view())?
-    let deadline: i64 = now_millis() + wait_ms
+    (await listener.send_line(config.as_view()))?
+    let deadline: Instant = deadline_in(duration_ms(wait_ms))
     var endpoint: String = string_new()
     while endpoint.is_empty()
-        let line: String = listener.read_line(deadline)?
+        let line: String = (await listener.read_line(deadline))?
         match event_of(line.as_view(), ENDPOINT_EVENT)
             Some(target) =>
                 match base.join(target)
@@ -88,16 +90,16 @@ pub fn sse_server(
 impl SseServer
     # POST `method` with `params` (JSON text) and wait up to `wait_ms` for
     # its reply on the stream: the whole reply.
-    pub fn request(
+    pub async fn request(
         self: @&SseServer, method: StrView, params: StrView, wait_ms: i64
     ) -> Result<Json, McpError>
         self.next_id += 1
         let id: i64 = self.next_id
         let body: String = request_text(id, method, params)
         self.post(body.as_view(), wait_ms)?
-        let deadline: i64 = now_millis() + wait_ms
+        let deadline: Instant = deadline_in(duration_ms(wait_ms))
         loop
-            let line: String = self.listener.read_line(deadline)?
+            let line: String = (await self.listener.read_line(deadline))?
             let data: StrView = match event_of(line.as_view(), MESSAGE_EVENT)
                 Some(d) => d
                 None => continue
@@ -146,13 +148,13 @@ fn listen_config(url: StrView, headers: @Vec<Field>) -> String
 # Run as a listener: read the config line from `input`, open the event
 # stream, and write each event to `output` until the stream ends. It
 # returns only with why it ended.
-pub fn listen<S: Stream>(
+pub async fn listen<S: Stream>(
     input: @&Fd,
     output: @&Fd,
     dial: fn(@Endpoint) -> Result<S, StreamError>,
     lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
 ) -> McpError
-    let config: String = match read_config(input)
+    let config: String = match await read_config(input)
         Ok(c) => c
         Err(why) => return why
     let parsed: Json = match json_parse(config.as_view())
@@ -175,16 +177,20 @@ pub fn listen<S: Stream>(
         Ok(s) => s
         Err(why) => return McpError.Http(why.describe())
     if not target.tls
-        return listen_over<S>(client_new(stream), @url, @headers, output)
-    let conn: TlsConn<S> = match secure_conn(stream, target.host.as_view(), Trust.System)
+        return await listen_over<S>(client_new(stream), @url, @headers, output)
+    let conn: TlsConn<S> = match await secure_conn(stream, target.host.as_view(), Trust.System)
         Ok(c) => c
         Err(_) => return McpError.Http(string_from("tls: the handshake or the certificate failed"))
-    listen_over<TlsConn<S>>(client_new(conn), @url, @headers, output)
+    await listen_over<TlsConn<S>>(client_new(conn), @url, @headers, output)
 
-# GET the event stream over `client` and relay it to `output`.
-pub fn listen_over<C: Stream>(
+# GET the event stream over `client` and relay it to `output`, which is
+# made non-blocking: a reader that is behind is waited for, not blocked on.
+pub async fn listen_over<C: Stream>(
     client: Client<C>, url: @Url, headers: @Vec<Field>, output: @&Fd
 ) -> McpError
+    match output.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) => return McpError.Io(e)
     var conn: Client<C> = client
     let path: String = request_target(url)
     let host: String = host_header(url)
@@ -195,10 +201,10 @@ pub fn listen_over<C: Stream>(
     request.add_header("User-Agent", "steven")
     for i in 0..headers.len()
         request.add_header(headers[i].name.as_view(), headers[i].value.as_view())
-    match conn.send(@request)
+    match await conn.send(@request)
         Ok(_) => pass
         Err(why) => return McpError.Http(why.describe())
-    let head: Response = match conn.receive()
+    let head: Response = match await conn.receive()
         Ok(r) => r
         Err(why) => return McpError.Http(why.describe())
     if head.status() >= FIRST_ERROR_STATUS
@@ -206,37 +212,39 @@ pub fn listen_over<C: Stream>(
     var reader: EventReader = event_reader()
     loop
         var chunk: Vec<u8> = vec_new<u8>()
-        let n: i64 = match conn.read_body(@&chunk)
+        let n: i64 = match await conn.read_body(@&chunk)
             Ok(got) => got
             Err(why) => return McpError.Http(why.describe())
         if n == 0
             return McpError.Closed
         let text: String = string_from_bytes(span_from_vec<u8>(@chunk))
         let events: Vec<Event> = reader.feed(text.as_view())
-        for i in 0..events.len()
-            match relay(output, @events[i])
+        let count: i64 = events.len()
+        for i in 0..count
+            match await relay(output, @events[i])
                 Ok(_) => pass
                 Err(why) => return why
 
 # One event as one line: its name, a space, its data with every newline a
-# space (JSON reads the same either way).
-fn relay(output: @&Fd, event: @Event) -> Result<(), McpError>
+# space (JSON reads the same either way). `output` is non-blocking: what
+# fits is written each time it has room.
+async fn relay(output: @&Fd, event: @Event) -> Result<(), McpError>
     var line: String = string_from(event.name.as_view())
     line.push(' ')
     for b in event.data.as_view()
         line.push(if b == '\n' then ' ' else b)
     line.push('\n')
-    match output.write_all(line.as_view().as_bytes())
+    match await write_when_ready(output, line.as_view().as_bytes(), None)
         Ok(_) => Ok(())
         Err(e) => Err(McpError.Io(e))
 
 # The first line on `input`.
-fn read_config(input: @&Fd) -> Result<String, McpError>
+async fn read_config(input: @&Fd) -> Result<String, McpError>
     var got: String = string_new()
     loop
         var buf: [1]u8
         let one: [u8] = @buf
-        match input.read(one)
+        match await read_when_ready(input, one, None)
             Ok(n) =>
                 if n == 0 or buf[0] == '\n'
                     return Ok(got)

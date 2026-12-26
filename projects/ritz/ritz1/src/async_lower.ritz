@@ -1,62 +1,71 @@
-# async_lower.ritz - `async fn` / `await` lowered to ritz0's state machine
+# async_lower.ritz - `async fn` / `await` lowered to a state machine
 #
-# An AST-to-AST pass main runs once, after imports merge and before any check,
-# so everything downstream sees plain fns and structs.  It builds the items
-# ritz0 builds (ritz0/async_transform_v2.py generate_state_machine,
-# emitter_llvmlite.py _transform_async_functions / _emit_await), with the same
-# names and layout, so an executor written against one compiler's futures
-# polls the other's:
+# An AST-to-AST pass main runs once, after monomorphisation and before Sema,
+# so every fn it meets is concrete (a generic async fn is lowered once per
+# instance, each a future type of its own) and everything downstream sees
+# plain fns and structs.  What is refused of a bare call, before any of this,
+# is async_check's.
 #
 #     async fn f(x: i32) -> T               struct f$Future
-#         let a: i32 = await g(x)               __state: i32
-#         a + 1                                 __result: T     # none for a unit fn
+#         let a: i32 = await g(x)               __poll: fn(*u8) -> bool
+#         a + 1                                 __state: i32
+#                                               __result: T     # none for a unit fn
 #                                               x: i32          # params, in order
 #                                               a: i32          # locals, by name
 #                                           fn f(x: i32) -> f$Future
-#                                               f$Future { __state: 0, x: x }
-#                                           fn f$poll(self: *f$Future) -> bool
+#                                               f$Future { __poll: f$poll, __state: 0, x: x }
+#                                           fn f$poll(self$: *f$Future) -> bool
 #                                               while true
-#                                                   if self.__state == 0
-#                                                       self.__future_0 = g(self.x)
-#                                                       self.__state = 1
+#                                                   if self$.__state == 0
+#                                                       self$.__future_0 = g(self$.x)
+#                                                       self$.__state = 1
 #                                                       continue
-#                                                   if self.__state == 1
-#                                                       if !g$poll(@self.__future_0)
+#                                                   if self$.__state == 1
+#                                                       if !g$poll(@self$.__future_0)
 #                                                           return false  # Pending
-#                                                       self.a = self.__future_0.__result
-#                                                       self.__result = self.a + 1
+#                                                       self$.a = self$.__future_0.__result
+#                                                       self$.__result = self$.a + 1
 #                                                       return true       # Ready
 #
+#   * The async fn itself becomes its future's constructor, in place: a method
+#     stays a method of its impl, an instance stays the instance.  The names
+#     are made from its flattened name: `T.m`'s future is `T_m$Future` and its
+#     poll `T_m$poll`, an instance `f<i32>`'s `f$i32$Future` and `f$i32$poll`.
+#     The poll is a free fn; its one parameter is `self$`, so a method's
+#     receiver is the param `self`, a field of the future like any other.
 #   * With no await the whole body is the poll, its params read through
-#     `self`: Ready at once.  With one, every local lives in the future and
-#     the body is a graph of states: the poll is a dispatch loop
-#     over them, each await a resume point that returns Pending and is
-#     resumed there by the next poll, wherever it is (a loop, an arm).  The
-#     awaited future lives in the future, so it is polled again, not rebuilt.
-#     ritz0's _CfgBuilder step for step, so the fields come in its order:
-#     __state, params, locals by name, then each await's result / future.
+#     `self$`: Ready at once.  With one, every local lives in the future and
+#     the body is a graph of states: the poll is a dispatch loop over them,
+#     each await a resume point that returns Pending and is resumed there by
+#     the next poll, wherever it is (a loop, an arm).  The awaited future
+#     lives in the future, so it is polled again, not rebuilt.  The fields:
+#     __poll, __state, __result, params, locals by name, then each await's
+#     result / future.
 #   * The poll answers bool (LARB R78): true once the body has
 #     finished, its value stored in the future's `__result`, of the fn's
 #     declared type (a unit fn's future has none).  `await` polls until true,
-#     then reads the field.  An awaited expression that is not an async fn's
-#     call is a hand-written poll source: an `Option<T>`, `None` while
-#     Pending and `Some(v)` once Ready, so any T is a result.
-#     T is the declared return type's, of the fn or method it calls.
+#     then reads the field.
+#   * What an `await` awaits is async_typing's answer (al_awaited): the call
+#     of an async fn or async method builds a future; a local may hold one;
+#     anything else is a hand-written poll source, an `Option<T>` that is
+#     `None` while Pending and `Some(v)` once Ready, so any T is a result.  A
+#     poll source is matched where it is polled, so nothing of `Option<T>`'s
+#     own methods is asked for.
 #   * `async fn main` is `__main_future` + `main$poll`, and a sync `main`
 #     polls it to completion.
 #   * `await g(..)` anywhere else (a sync fn) polls g's future until Ready,
-#     through a private `__await_g` this file defines; a poll source can't be
-#     awaited there, since nothing can suspend.
-#   * A bare call to an async fn, as a statement or into a typed let, only
-#     builds its future: refused (LANGUAGE_SPEC §16.2), in ritz0's words.
+#     through a private `g$held` this file defines: the call stays as
+#     written and builds its future once, in the caller's frame, where it
+#     is polled; a poll source can't be awaited there, since nothing can
+#     suspend.
 #
-# As in ritz0, an impl's async method is a plain method.  Generated nodes are
-# zero-filled, so every optional AST field reads as "none"; type facts are
-# copied from the param or let they come from.
+# Generated nodes are zero-filled, so every optional AST field reads as
+# "none"; type facts are copied from the param or let they come from.
 
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
+import ritzlib.option
 import ritzlib.string
 import ritzlib.cstr
 import ritzlib.strview
@@ -65,668 +74,22 @@ import ast
 import diag
 import async_ast       # its node builders and names (al_expr, al_decl, al_fn)
 import async_try       # `?` in an async fn, as a match
+import async_scan      # what a statement holds: an await, a jump, a name
+import async_check     # a bare call in an instance
+import async_cycle     # an async fn that awaits itself
 import comparison_chain   # next_chain_link
 import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+import async_await    # a receiver's type, what an await awaits
+import async_analysis # a fn's locals and awaits, what an arm binds
+import async_slot     # a move-only value the future holds: its slot, flag and drops
+import async_bind     # what an arm of a split match keeps
+import async_moves    # which mentions move a slot's value out
+import async_interp   # a print literal's placeholders, parsed before the walks
+import async_names    # a name of its own for each local
 
 # ---------------------------------------------------------------------------
-# The module's async fns
-# ---------------------------------------------------------------------------
-
-struct AlAsync
-    name: StrView
-    params: *Param
-    f: *FnDef           # its declaration: the result type an await reads
-    helper: *FnDef      # its `__await_<name>`, once a sync fn awaits it
-    held: *FnDef        # its `__await_held_<name>`, once one awaits a held future
-    next: *AlAsync
-
-# The module being lowered.
-struct AsyncLower
-    fns: *AlAsync       # its async fns
-    module: *Module
-    ctx: *ParseCtx      # the compile's parse state (al_try_payload)
-    path: StrView       # the input's
-
-fn al_find_async(lower: *AsyncLower, name: StrView) -> *AlAsync
-    if name.ptr == null
-        return null
-    var a: *AlAsync = lower.fns
-    while a != null
-        if al_eq(a.name, name)
-            return a
-        a = a.next
-    null
-
-fn al_call_of_async(lower: *AsyncLower, e: *Expr) -> *AlAsync
-    if e == null or e.kind != ExprKind.Call or e.call_type_suffix.len != 0
-        return null
-    al_find_async(lower, e.func_name)
-
-# 1 when `s` starts with `prefix`.
-fn al_starts_with(s: StrView, prefix: StrView) -> bool
-    if s.len < prefix.len
-        return false
-    var i: i64 = 0
-    while i < prefix.len
-        if *(s.ptr + i) != *(prefix.ptr + i)
-            return false
-        i += 1
-    true
-
-# 1 when `s` ends with `suffix`.
-fn al_ends_with(s: StrView, suffix: StrView) -> bool
-    if suffix.len == 0 or s.len < suffix.len
-        return false
-    var i: i64 = 0
-    while i < suffix.len
-        if *(s.ptr + s.len - suffix.len + i) != *(suffix.ptr + i)
-            return false
-        i += 1
-    true
-
-fn al_find_fn(lower: *AsyncLower, name_sv: StrView) -> *FnDef
-    var f: *FnDef = lower.module.functions
-    while f != null
-        if al_eq(f.name, name_sv)
-            return f
-        f = f.next
-    null
-
-# The file a fn's diagnostics name.
-fn al_file(lower: *AsyncLower, f: *FnDef) -> StrView
-    if not f.is_local and f.def_file.len > 0
-        return f.def_file
-    lower.path
-
-# ---------------------------------------------------------------------------
-# Analysis: the await points and the locals of one async fn
-# ---------------------------------------------------------------------------
-
-# A field of the future: a param, or a local of the async fn.
-struct AlLocal
-    name: StrView
-    ty: TypeKind
-    type_name: StrView
-    pointee: TypeKind
-    inner_pointee: i32
-    inner_ref: InnerRef
-    is_param: bool
-    # -1 until a declaration is met, then 1 when every declaration of this
-    # name is in a re-entered block and dies before a state boundary, 0 when
-    # it must be a field; zalloc's 0 is the safe default.
-    poll_ok: i32
-    unsupported: bool   # a type the future can't hold yet (array, reference, fn)
-    span: SrcSpan
-    next: *AlLocal
-    # A reference param's referent, for an `@T` / `@&T` / `name:& T` param:
-    # TypeKind.Struct or a primitive; TypeKind.Void for any other local.
-    ref_inner: TypeKind
-    # 1 for a `name:& T` param: its field holds the caller's place, an `@&T`,
-    # so `name` reads and writes `*self.name`.
-    lent: bool
-
-# An await (or a short-circuit `&&` / `||`) a state drove, and the field its
-# value is stored in.
-struct AlPoint
-    await_expr: *Expr
-    result: StrView
-    next: *AlPoint
-
-struct AlBlock
-    idx: i32
-    head: *Stmt
-    closed: i32         # 1: ends in a jump or a return
-    next: *AlBlock
-
-# A name read through another field: an awaiting `for`'s var.  A
-# null field hides the name: a lowered `match` arm's binding.
-struct AlRename
-    name: StrView
-    field: StrView
-    next: *AlRename
-
-struct AlLoop
-    head: *AlBlock      # tests the condition: `continue` goes here
-    exit: *AlBlock      # after the loop: `break` goes here
-    defers: *AlDefer    # the defers active where the body begins
-
-# A `defer` registered in a block of the fn being lowered: its (rewritten)
-# body, and the next one outward, innermost first.  Every exit edge of the
-# block runs it, which the emitter's own defer scope can't see across states.
-struct AlDefer
-    body: *Stmt
-    next: *AlDefer
-
-# Where a value goes.
-enum DestKind
-    Discard     # discarded
-    Return      # the poll's Ready
-    Field       # self.<name>
-    Assign      # the assignment `stmt`, with this value
-    ResultField # self.__result, a Ready's value without finishing
-
-struct AlDest
-    kind: DestKind
-    name: StrView
-    stmt: *Stmt
-    span: SrcSpan
-
-struct AlFn
-    f: *FnDef
-    file: StrView
-    locals: *AlLocal
-    points: *AlPoint
-    npoints: i32        # the awaits in the body
-    untyped: *Stmt      # the first local whose type can't be inferred
-    sync: i32           # 1: lowering awaits of a sync fn, not an async body
-    # The state machine
-    blocks: *AlBlock
-    last_block: *AlBlock
-    nblocks: i32
-    cur: *AlBlock       # the open state; null after a jump
-    nawaits: i32        # awaits lowered so far
-    nshorts: i32        # `&&` / `||` with an awaiting right operand, so far
-    nchains: i32        # comparison chain operands kept in a field so far
-    nifs: i32           # awaiting `if` operands lowered so far
-    extra: *AlLocal     # the fields it adds, in order
-    renames: *AlRename  # innermost first
-    nfors: i32          # awaiting `for`s lowered so far
-    nmatches: i32       # `__match_K` scrutinee fields added so far
-    defers: *AlDefer    # the defers registered so far, innermost first
-    errs: i32
-
-fn al_fn_init(lower: *AsyncLower, a: *AlFn, f: *FnDef, sync: i32)
-    a.f = f
-    a.file = al_file(lower, f)
-    a.locals = null
-    a.points = null
-    a.npoints = 0
-    a.untyped = null
-    a.sync = sync
-    a.blocks = null
-    a.last_block = null
-    a.nblocks = 0
-    a.cur = null
-    a.nawaits = 0
-    a.nshorts = 0
-    a.nchains = 0
-    a.nifs = 0
-    a.extra = null
-    a.renames = null
-    a.nfors = 0
-    a.nmatches = 0
-    a.defers = null
-    a.errs = 0
-
-fn al_local_find(a: *AlFn, name_sv: StrView) -> *AlLocal
-    var len: i32 = name_sv.len as i32
-    var l: *AlLocal = a.locals
-    while l != null
-        if al_eq(l.name, name_sv)
-            return l
-        l = l.next
-    null
-
-# The local `name`, added at the end of a's list if new (ritz0's dict keeps
-# the first insertion and the last type).
-fn al_local(a: *AlFn, name_sv: StrView, span: SrcSpan) -> *AlLocal
-    var l: *AlLocal = al_local_find(a, name_sv)
-    if l != null
-        return l
-    l = compile_new<AlLocal>()
-    l.name = name_sv
-    l.span = span
-    l.poll_ok = 0 - 1
-    if a.locals == null
-        a.locals = l
-    else
-        var cur: *AlLocal = a.locals
-        while cur.next != null
-            cur = cur.next
-        cur.next = l
-    l
-
-fn al_set_scalar(l: *AlLocal, ty: TypeKind)
-    l.ty = ty
-    l.type_name = strview_empty()
-    l.pointee = TypeKind.I64
-    l.inner_pointee = (TypeKind.Void as i32)
-    l.inner_ref = InnerRef.Plain
-    l.unsupported = false
-    l.ref_inner = TypeKind.Void
-    l.lent = false
-
-fn al_set_struct(l: *AlLocal, name_sv: StrView)
-    al_set_scalar(l, TypeKind.Struct)
-    l.type_name = name_sv
-
-# A primitive type's kind from its name (`i64`), as a `-> *i64` return names
-# its pointee; 0 for any other name (a struct's).
-fn al_prim_of(name_sv: StrView) -> TypeKind
-    if name_sv.is_empty()
-        return TypeKind.Void
-    var t: TypeKind = TypeKind.I8
-    let kinds: [11]TypeKind = [TypeKind.I8, TypeKind.I16, TypeKind.I32, TypeKind.I64, TypeKind.U8, TypeKind.U16, TypeKind.U32, TypeKind.U64, TypeKind.Bool, TypeKind.F32, TypeKind.F64]
-    var i: i32 = 0
-    while i < 11
-        let n: StrView = al_prim_name(kinds[i])
-        if al_eq(n, name_sv)
-            return kinds[i]
-        i += 1
-    TypeKind.Void
-
-# `l` holds async fn f's result, of its declared type (LARB R78):
-# 1; 0 for a unit fn, or a type ritz1 can't hold in a future yet (an array, a
-# reference, a fn).
-fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
-    let t: TypeKind = f.return_type
-    if t == TypeKind.Void or f.ret_fn_sig != null or f.ret_ref != null or f.ret_array != null or f.ret_ptr_array != null
-        return false
-    match t
-        TypeKind.Struct =>
-            al_set_struct(l, f.return_type_name)
-            return true
-        TypeKind.Ptr =>
-            if f.return_type_name.ptr == null
-                return false
-            al_set_scalar(l, TypeKind.Ptr)
-            let pt: TypeKind = al_prim_of(f.return_type_name)
-            if pt != TypeKind.Void
-                l.pointee = pt
-            else
-                l.pointee = TypeKind.Struct
-                l.type_name = f.return_type_name
-            return true
-        _ => pass
-    if t == TypeKind.PtrPtr or al_type_unsupported(t, TypeKind.Void)
-        return false
-    al_set_scalar(l, t)
-    true
-
-fn al_type_unsupported(ty: TypeKind, pointee: TypeKind) -> bool
-    if ty == TypeKind.Array or ty == TypeKind.Ref or ty == TypeKind.MutRef
-        return true
-    if (ty == TypeKind.Ptr or ty == TypeKind.PtrPtr) and pointee == TypeKind.Array
-        return true
-    false
-
-fn al_local_of_param(a: *AlFn, p: *Param)
-    let l: *AlLocal = al_local(a, p.name, p.name_span)
-    l.is_param = true
-    l.ty = p.param_type
-    l.type_name = p.param_type_name
-    l.pointee = p.param_pointee_type
-    l.inner_pointee = p.param_inner_pointee_type
-    l.inner_ref = p.param_inner_ref
-    l.unsupported = al_type_unsupported(p.param_type, p.param_pointee_type)
-    l.ref_inner = TypeKind.Void
-    l.lent = false
-    if p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef
-        # A borrow the future holds: a reference field, as a
-        # struct's `r: @T` is, to the caller's struct or scalar.  The
-        # caller's value outlives the future (it is lent for the call).
-        l.ref_inner = al_param_referent(p)
-        l.lent = p.is_borrow
-        l.unsupported = l.ref_inner == TypeKind.Void
-    if p.fn_sig != null
-        l.unsupported = true
-
-# What reference param `p` refers to, if a future field can hold it: a struct
-# (named by p.param_type_name) or a primitive scalar.  TypeKind.Void for
-# anything else (an array, a pointer, a fn), which stays refused.
-fn al_param_referent(p: *Param) -> TypeKind
-    if p.param_ty == null
-        return TypeKind.Void
-    let rt: TypeKind = p.param_ty.ref_inner
-    if rt == TypeKind.Struct
-        if p.param_type_name.len == 0
-            return TypeKind.Void
-        return rt
-    if al_prim_name(rt).len == 0
-        return TypeKind.Void
-    rt
-
-# A scalar kind's literal-free type, as ritz0's _infer_type answers it; 0 if
-# it can't tell.  Fills `l` on success.
-# The async fn whose `<name>$Future` a held local `e` is (R79): `var p =
-# slow()`, then `await p`.  Null for anything else.
-fn al_held_async(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *AlAsync
-    if e == null or e.kind != ExprKind.Ident
-        return null
-    let l: *AlLocal = al_local_find(a, e.ident)
-    if l == null or l.ty != TypeKind.Struct or l.type_name.ptr == null
-        return null
-    if not al_ends_with(l.type_name, "$Future")
-        return null
-    al_find_async(lower, l.type_name.take(l.type_name.len - 7))   # drop the `$Future`
-
-# The struct a method receiver local `l` (`S`, `*S`) names; empty otherwise.
-fn al_recv_type(l: *AlLocal) -> StrView
-    if l == null or l.type_name.ptr == null
-        return strview_empty()
-    if l.ty == TypeKind.Struct or (l.ty == TypeKind.Ptr and l.pointee == TypeKind.Struct)
-        return l.type_name
-    strview_empty()
-
-# The method `name` of an inherent or trait impl on struct `ty`; null if none.
-fn al_find_method(lower: *AsyncLower, ty_sv: StrView, name_sv: StrView) -> *FnDef
-    var ib: *ImplBlock = lower.module.impls
-    while ib != null
-        if ib.type_params == null and al_eq(ib.type_name, ty_sv)
-            var m: *FnDef = ib.methods
-            while m != null
-                if al_eq(m.name, name_sv)
-                    return m
-                m = m.next
-        ib = ib.next
-    null
-
-# The sync fn or method a poll source `e` calls: `src(..)` of a
-# declared fn, or `r.m(..)` with r a local or param of a struct type with an
-# impl declaring m.  Null when no declaration says (a fn pointer's call, a
-# receiver of untold type); ritz0's poll_source_fn.
-fn al_source_fn(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *FnDef
-    if e == null
-        return null
-    if e.kind == ExprKind.Call and e.func_name.ptr != null
-        if e.call_type_suffix.len != 0 or al_local_find(a, e.func_name) != null
-            return null
-        let f: *FnDef = al_find_fn(lower, e.func_name)
-        if f == null or f.type_params != null
-            return null
-        return f
-    if e.kind == ExprKind.Method and e.left != null and e.left.kind == ExprKind.Ident
-        let r: *AlLocal = al_local_find(a, e.left.ident)
-        let ty: StrView = al_recv_type(r)
-        if ty.ptr == null
-            return null
-        let m: *FnDef = al_find_method(lower, ty, e.ident)
-        if m == null or m.type_params != null
-            return null
-        return m
-    null
-
-# `l` holds poll source f's T, of its declared `-> Option<T>` (monomorphised
-# `Option$T`): 1; 0 when f returns no Option, or a T ritz1 can't hold in a
-# future.  ritz0's PollAbi.source_value_type.
-fn al_set_source_value(l: *AlLocal, f: *FnDef) -> bool
-    if f.return_type != TypeKind.Struct or f.return_type_name.ptr == null or f.return_type_name.len <= 7
-        return false
-    if not al_starts_with(f.return_type_name, "Option$")
-        return false
-    al_set_mangled(l, f.return_type_name.skip(7))
-
-# `l` holds a value of mangled type `t` (`i32`, `ptr_Node`, `Vec$u8`): true;
-# false for a type ritz1 can't hold in a future by name.
-fn al_set_mangled(l: *AlLocal, t: StrView) -> bool
-    if t.ptr == null or t.len <= 0
-        return false
-    let prim: TypeKind = al_prim_of(t)
-    if prim != TypeKind.Void
-        al_set_scalar(l, prim)
-        return true
-    if al_starts_with(t, "ptr_")
-        let inner: StrView = t.skip(4)
-        if al_starts_with(inner, "ptr_") or al_type_name_unheld(inner)
-            return false
-        al_set_scalar(l, TypeKind.Ptr)
-        let pt: TypeKind = al_prim_of(inner)
-        if pt != TypeKind.Void
-            l.pointee = pt
-        else
-            l.pointee = TypeKind.Struct
-            l.type_name = inner
-        return true
-    if al_type_name_unheld(t)
-        return false
-    al_set_struct(l, t)
-    true
-
-# 1 when a mangled type argument names a type a future can't hold as a struct
-# field by name: a reference (`ref_`, `refmut_`) or an array (`arr4_`).
-fn al_type_name_unheld(t: StrView) -> bool
-    if al_starts_with(t, "ref_") or al_starts_with(t, "refmut_")
-        return true
-    if t.len > 3 and al_starts_with(t, "arr") and *(t.ptr + 3) >= 48 and *(t.ptr + 3) <= 57
-        return true
-    false
-
-# `await e` in an async fn, e no async fn's call nor a held future: a poll
-# source, refused at the await when no declaration types it, or it returns no
-# `Option<T>`, in ritz0's words (check_poll_source).
-# Run as the analysis walks, so in source order and before the locals'.
-fn al_check_source(lower: *AsyncLower, a: *AlFn, aw: *Expr)
-    let inner: *Expr = aw.operand
-    if al_call_of_async(lower, inner) != null or al_held_async(lower, a, inner) != null
-        return
-    let f: *FnDef = al_source_fn(lower, a, inner)
-    if f == null
-        var m: String = string_new()
-        m.push_str("`await`: the poll source's type is unknown; a poll source is a call of a fn or method declared to return `Option<T>`")
-        al_refuse(lower.ctx, a, @&m, aw.span)
-        return
-    var probe: AlLocal
-    if al_set_source_value(@probe, f)
-        return
-    var m: String = string_new()
-    m.push_str("`await ")
-    if inner.kind == ExprKind.Method
-        m.push_span(Span<u8> { ptr: inner.left.ident.ptr, len: (inner.left.ident.len) as i64 })
-        m.push_str(".")
-    m.push_span(Span<u8> { ptr: f.name.ptr, len: (f.name.len) as i64 })
-    m.push_str("(..)`: a poll source returns `Option<T>` (`None` while Pending, `Some(v)` when Ready); `")
-    m.push_span(Span<u8> { ptr: f.name.ptr, len: (f.name.len) as i64 })
-    m.push_str("` does not")
-    al_refuse(lower.ctx, a, @&m, aw.span)
-
-fn al_infer(lower: *AsyncLower, a: *AlFn, e: *Expr, l: *AlLocal) -> bool
-    if e == null
-        return false
-    let k: ExprKind = e.kind
-    match k
-        ExprKind.Await =>
-            let g: *AlAsync = al_call_of_async(lower, e.operand)
-            if g == null
-                let h: *AlAsync = al_held_async(lower, a, e.operand)
-                if h != null
-                    return al_set_ret(l, h.f)
-                # A hand-written poll source's T, of its `Option<T>`.
-                let src: *FnDef = al_source_fn(lower, a, e.operand)
-                if src == null
-                    return false
-                return al_set_source_value(l, src)
-            return al_set_ret(l, g.f)   # the awaited fn's result (R78)
-        ExprKind.Match =>
-            # A lowered `e?`: e's Ok / Some argument, the type
-            # `?` gives.  Any other match is untold, as before.
-            if not al_is_try_match(e)
-                return false
-            var c: AlLocal
-            if not al_infer(lower, a, e.left, @c) or c.ty != TypeKind.Struct
-                return false
-            return al_set_mangled(l, al_try_payload(lower.ctx, lower.module, c.type_name))
-        ExprKind.IntLit =>
-            if e.lit_kind == LitKind.True or e.lit_kind == LitKind.False
-                al_set_scalar(l, TypeKind.Bool)
-            else
-                al_set_scalar(l, TypeKind.I64)
-            return true
-        ExprKind.FloatLit =>
-            al_set_scalar(l, TypeKind.F64)
-            return true
-        ExprKind.CharLit =>
-            al_set_scalar(l, TypeKind.U8)
-            return true
-        ExprKind.Ident =>
-            let src: *AlLocal = al_local_find(a, e.ident)
-            if src == null or src.ty == TypeKind.Void
-                return false
-            l.ty = src.ty
-            l.type_name = src.type_name
-            l.pointee = src.pointee
-            l.inner_pointee = src.inner_pointee
-            l.inner_ref = src.inner_ref
-            l.unsupported = src.unsupported
-            return true
-        ExprKind.Cast =>
-            if e.type_kind == TypeKind.Struct or e.type_kind == TypeKind.Ptr or e.type_kind == TypeKind.PtrPtr or e.type_kind == TypeKind.Array or e.type_kind == TypeKind.Ref or e.type_kind == TypeKind.MutRef
-                return false
-            al_set_scalar(l, e.type_kind)
-            return true
-        ExprKind.Binary =>
-            if op_is_cmp_or_logic(e.op)
-                al_set_scalar(l, TypeKind.Bool)
-                return true
-            if e.op != OpKind.Shl and e.op != OpKind.Shr and e.left.kind == ExprKind.IntLit and e.right.kind != ExprKind.IntLit
-                return al_infer(lower, a, e.right, l)
-            return al_infer(lower, a, e.left, l)
-        ExprKind.Unary =>
-            match e.op
-                OpKind.Not =>
-                    al_set_scalar(l, TypeKind.Bool)
-                    return true
-                OpKind.Neg | OpKind.BitNot =>
-                    return al_infer(lower, a, e.operand, l)
-                _ => pass
-            return false
-        _ => pass
-    if k == ExprKind.Call and e.func_name.ptr != null and e.call_type_suffix.len == 0
-        if al_local_find(a, e.func_name) != null
-            return false
-        let f: *FnDef = al_find_fn(lower, e.func_name)
-        if f == null or f.type_params != null
-            return false
-        if f.is_async
-            # A bare call is the fn's future.
-            let fut: StrView = al_future_struct_name(f.name)
-            al_set_struct(l, fut)
-            return true
-        if f.return_type == TypeKind.Struct
-            al_set_struct(l, f.return_type_name)
-            return true
-        if f.return_type == TypeKind.Void or f.return_type == TypeKind.Ptr or f.return_type == TypeKind.PtrPtr or al_type_unsupported(f.return_type, TypeKind.Void)
-            return false
-        al_set_scalar(l, f.return_type)
-        return true
-    false
-
-fn al_an_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
-    var cur: *Stmt = s
-    while cur != null
-        al_an_stmt(lower, a, cur, top)
-        cur = cur.next
-
-fn al_an_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm)
-    var cur: *MatchArm = arm
-    while cur != null
-        al_an_stmts(lower, a, cur.body_stmts, 0)
-        al_an_expr(lower, a, cur.body)
-        cur = cur.next
-
-fn al_an_decl(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
-    # The local's type, before its value is walked (an await in it is not a
-    # local yet).  Untyped: its value's, as ritz0 infers it.
-    var t: AlLocal
-    t.unsupported = false
-    var typed: bool = false
-    if s.var_declared_type != TypeKind.Void
-        typed = true
-        t.ty = s.var_type
-        t.type_name = s.var_type_name
-        t.pointee = s.var_pointee_type
-        t.inner_pointee = s.var_inner_pointee_type
-        t.inner_ref = s.var_inner_ref
-        t.unsupported = al_type_unsupported(s.var_type, s.var_pointee_type)
-        if s.var_fn_sig != null
-            t.unsupported = true
-    else if al_infer(lower, a, s.var_init, @t)
-        typed = true
-    else if a.untyped == null
-        a.untyped = s
-    al_an_expr(lower, a, s.var_init)
-    let l: *AlLocal = al_local(a, s.var_name, s.span)
-    if typed
-        l.ty = t.ty
-        l.type_name = t.type_name
-        l.pointee = t.pointee
-        l.inner_pointee = t.inner_pointee
-        l.inner_ref = t.inner_ref
-        l.unsupported = t.unsupported
-
-fn al_an_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.VarDecl =>
-            al_an_decl(lower, a, s, top)
-        StmtKind.Expr =>
-            al_an_expr(lower, a, s.expr)
-        StmtKind.Return =>
-            al_an_expr(lower, a, s.return_value)
-        StmtKind.If =>
-            al_an_expr(lower, a, s.if_cond)
-            al_an_stmts(lower, a, s.if_then, 0)
-            al_an_stmts(lower, a, s.if_else, 0)
-        StmtKind.While =>
-            al_an_expr(lower, a, s.while_cond)
-            al_an_stmts(lower, a, s.while_body, 0)
-        StmtKind.For =>
-            al_an_expr(lower, a, s.for_start)
-            al_an_expr(lower, a, s.for_end)
-            al_an_stmts(lower, a, s.for_body, 0)
-        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            al_an_stmts(lower, a, s.while_body, 0)
-        StmtKind.Match =>
-            al_an_expr(lower, a, s.if_cond)
-            al_an_arms(lower, a, s.if_then as *MatchArm)
-        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
-            al_an_expr(lower, a, s.assign_value)
-        _ => pass
-
-fn al_an_list(lower: *AsyncLower, a: *AlFn, e: *Expr)
-    var cur: *Expr = e
-    while cur != null
-        al_an_expr(lower, a, cur)
-        cur = cur.next
-
-fn al_an_expr(lower: *AsyncLower, a: *AlFn, e: *Expr)
-    if e == null
-        return
-    let k: ExprKind = e.kind
-    match k
-        ExprKind.Await =>
-            al_an_expr(lower, a, e.operand)
-            if a.sync == 0
-                al_check_source(lower, a, e)
-            a.npoints += 1
-        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            if not e.shares_left
-                al_an_expr(lower, a, e.left)
-            al_an_expr(lower, a, e.right)
-        ExprKind.Unary =>
-            al_an_expr(lower, a, e.operand)
-        ExprKind.Call =>
-            if e.func_name.ptr == null
-                al_an_expr(lower, a, e.left)
-            al_an_list(lower, a, e.args)
-        ExprKind.Method =>
-            al_an_expr(lower, a, e.left)
-            al_an_list(lower, a, e.args)
-        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            al_an_expr(lower, a, e.left)
-        ExprKind.If | ExprKind.Match =>
-            al_an_expr(lower, a, e.left)
-            al_an_arms(lower, a, e.args as *MatchArm)
-        ExprKind.StructLit =>
-            var fi: *FieldInit = e.args as *FieldInit
-            while fi != null
-                al_an_expr(lower, a, fi.value)
-                fi = fi.next
-        ExprKind.ArrayLit =>
-            al_an_list(lower, a, e.args)
-        _ => pass
-
-# ---------------------------------------------------------------------------
-# Rewriting: a body's names read through `self`, and its awaits lowered
+# Rewriting: a body's names read through `self$`, and its awaits lowered
 # ---------------------------------------------------------------------------
 
 # Is `name` held in the future?  Params always; the other locals that outlive
@@ -735,22 +98,17 @@ fn al_an_expr(lower: *AsyncLower, a: *AlFn, e: *Expr)
 fn al_is_field(a: *AlFn, name_sv: StrView) -> bool
     if a.sync == 1 or name_sv.is_empty()
         return false
-    let l: *AlLocal = al_local_find(a, name_sv)
-    if l == null
+    # A name in scope that is read through another field is no field itself.
+    if al_rename_of(a, name_sv).is_some()
         return false
+    let l: *AlLocal = match al_local_find(a, name_sv)
+        Some(found) => found
+        None => return false
     if l.is_param
-        return true
+        return not l.loaded
     if a.npoints > 0 and l.poll_ok != 1
         return true
     false
-
-fn al_rename_of(a: *AlFn, name_sv: StrView) -> *AlRename
-    var r: *AlRename = a.renames
-    while r != null
-        if al_eq(r.name, name_sv)
-            return r
-        r = r.next
-    null
 
 fn al_point_of(a: *AlFn, e: *Expr) -> *AlPoint
     var p: *AlPoint = a.points
@@ -760,38 +118,10 @@ fn al_point_of(a: *AlFn, e: *Expr) -> *AlPoint
         p = p.next
     null
 
-# The `__await_<g>` that drives g's future to completion (ritz0's
-# _emit_await_poll_loop as a fn), built the first time a sync fn awaits g.
-fn al_await_helper(lower: *AsyncLower, g: *AlAsync, span: SrcSpan) -> *FnDef
-    if g.helper != null
-        return g.helper
-    # Its params: copies of g's own.
-    var params: *Param = null
-    var last: *Param = null
-    var args: *Expr = null
-    var last_arg: *Expr = null
-    var p: *Param = g.params
-    while p != null
-        let c: *Param = compile_new<Param>()
-        *c = *p
-        c.next = null
-        if last == null
-            params = c
-        else
-            last.next = c
-        last = c
-        let arg: *Expr = al_ident(p.name, span)
-        if last_arg == null
-            args = arg
-        else
-            last_arg.next = arg
-        last_arg = arg
-        p = p.next
-    let name: StrView = compile_join2("__await_", g.name)
-    let fut: StrView = al_future_struct_name(g.name)
-    let poll: StrView = al_poll_fn_name(g.name)
-    let tail: DriveTail = if g.f.return_type == TypeKind.Void then DriveTail.Nothing else DriveTail.FutureResult
-    let body: *Stmt = al_drive_body(g.name, args, fut, poll, tail, span)
+# A fn of the compiler's own, private to the file being compiled, that
+# answers what `like` is declared to.  It is generated: the types it names
+# are the compiler's choice, which the file need not import.
+fn al_private_fn(name: StrView, params: *Param, like: *FnDef, body: *Stmt, span: SrcSpan) -> *FnDef
     var orig: FnDef
     orig.line = span.line
     orig.col = span.col
@@ -799,9 +129,27 @@ fn al_await_helper(lower: *AsyncLower, g: *AlAsync, span: SrcSpan) -> *FnDef
     orig.is_pub = false
     orig.def_file = strview_empty()   # private to this file, which defines it
     orig.target_gated = false
-    let f: *FnDef = al_fn(@orig, name, params, g.f.return_type, g.f.return_type_name, body)
+    let f: *FnDef = al_fn(@orig, name, params, like.return_type, like.return_type_name, body)
+    f.from_generated = true
+    f
+
+# `fn <name>$drive(__given: <name>$Future) -> T`: a held future handed over
+# whole, polled until it answers true, then its result: a sync fn's `await p`
+# of a held future whose result is moved out of it.
+fn al_drive_helper(lower: *AsyncLower, g: *AlAsync, span: SrcSpan) -> *FnDef
+    if g.drive != null
+        return g.drive
+    let fut: StrView = al_future_struct_name(g.name)
+    let p: *Param = compile_new<Param>()
+    p.name = "__given"
+    p.param_type = TypeKind.Struct
+    p.param_type_name = fut
+    p.name_span = span
+    let tail: DriveTail = if g.f.return_type == TypeKind.Void then DriveTail.Nothing else DriveTail.FutureResult
+    let body: *Stmt = al_drive_body(lower, g.f, al_ident("__given", span), fut, al_poll_fn_name(g.name), tail, span)
+    let f: *FnDef = al_private_fn(compile_join2(g.name, "$drive"), p, g.f, body, span)
     module_append_fn(lower.module, f)
-    g.helper = f
+    g.drive = f
     f
 
 # What a drive's body ends with.
@@ -810,9 +158,13 @@ enum DriveTail
     FutureResult    # the future's `__result`
     ExitZero        # 0: a unit `async fn main`'s exit code
 
-# `fn __await_held_<name>(p: *<name>$Future) -> T`: poll the held future until
+# `fn <name>$held(p: *<name>$Future) -> T`: poll the held future until
 # it answers true (R79; one already finished answers at once, without running
-# its body again), then read its result.
+# its body again), then read its result.  A sync fn's `await f(..)` is
+# `<f>$held(@&f(..))` and its `await recv.m(..)` is `<T_m>$held(@&recv.m(..))`:
+# the call stays as written, so it lends, moves and names what any call does,
+# the awaiting file needs no type of the callee's signature, and the future
+# is built once and never copied.
 fn al_held_helper(lower: *AsyncLower, g: *AlAsync, span: SrcSpan) -> *FnDef
     if g.held != null
         return g.held
@@ -828,44 +180,26 @@ fn al_held_helper(lower: *AsyncLower, g: *AlAsync, span: SrcSpan) -> *FnDef
     w.while_body = al_stmt(StmtKind.Continue, span)
     var body: *Stmt = w
     if g.f.return_type != TypeKind.Void
-        body = al_append(body, al_expr_stmt(al_result_of(al_ident("p", span), span)))
-    let name: StrView = compile_join2("__await_held_", g.name)
-    var orig: FnDef
-    orig.line = span.line
-    orig.col = span.col
-    orig.is_local = true
-    orig.is_pub = false
-    orig.def_file = strview_empty()   # private to this file, which defines it
-    orig.target_gated = false
-    let f: *FnDef = al_fn(@orig, name, p, g.f.return_type, g.f.return_type_name, body)
+        body = al_append(body, al_expr_stmt(ao_result_of(lower, g.f, al_ident("p", span), al_ident("p", span), span)))
+    let f: *FnDef = al_private_fn(compile_join2(g.name, "$held"), p, g.f, body, span)
     module_append_fn(lower.module, f)
     g.held = f
     f
 
-#     var __future: <fut> = <ctor>(args)
+#     var __future: <fut> = <built>  # the constructor's call, or a future given
 #     while !<poll>(@__future)       # false while Pending (LARB R78)
 #         continue
-#     __future.__result              # as `tail` says
-fn al_drive_body(ctor_sv: StrView, args: *Expr, fut_sv: StrView, poll_sv: StrView, tail: DriveTail, span: SrcSpan) -> *Stmt
-    var body: *Stmt = al_decl("__future", TypeKind.Struct, fut_sv, al_call(ctor_sv, args, span), false, strview_empty(), span)
+#     __future.__result              # as `tail` says; `f` is the fn the future is of
+fn al_drive_body(lower: *AsyncLower, f: *FnDef, built: *Expr, fut_sv: StrView, poll_sv: StrView, tail: DriveTail, span: SrcSpan) -> *Stmt
+    var body: *Stmt = al_decl("__future", TypeKind.Struct, fut_sv, built, false, strview_empty(), span)
     let w: *Stmt = al_stmt(StmtKind.While, span)
     w.while_cond = al_poll_not_ready(al_call(poll_sv, al_addr_of("__future", span), span))
     w.while_body = al_stmt(StmtKind.Continue, span)
     body = al_append(body, w)
     match tail
         Nothing => body
-        FutureResult => al_append(body, al_expr_stmt(al_result_of(al_ident("__future", span), span)))
+        FutureResult => al_append(body, al_expr_stmt(ao_result_of(lower, f, al_ident("__future", span), al_ident("__future", span), span)))
         ExitZero => al_append(body, al_expr_stmt(al_int(0, span)))
-
-fn module_append_fn(m: *Module, f: *FnDef)
-    f.next = null
-    if m.functions == null
-        m.functions = f
-        return
-    var cur: *FnDef = m.functions
-    while cur.next != null
-        cur = cur.next
-    cur.next = f
 
 fn al_rw_list(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
     var head: *Expr = null
@@ -883,6 +217,7 @@ fn al_rw_list(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
         cur = nxt
     head
 
+# The arms of an `if`.
 fn al_rw_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm)
     var cur: *MatchArm = arm
     while cur != null
@@ -891,18 +226,77 @@ fn al_rw_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm)
             cur.body = al_rw_expr(lower, a, cur.body)
         cur = cur.next
 
+# The arms of a `match` that runs whole, `st` what it matches (null where
+# nothing tells).  What an arm binds is the arm's: no field of that name is
+# meant.
+fn al_rw_match_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, st: *AlScrut)
+    var cur: *MatchArm = arm
+    while cur != null
+        let outer: *AlRename = a.renames
+        let _: i32 = al_arm_scope(lower, a, cur, st)
+        cur.body_stmts = al_rw_stmts(lower, a, cur.body_stmts)
+        if cur.body != null
+            cur.body = al_rw_expr(lower, a, cur.body)
+        a.renames = outer
+        cur = cur.next
+
+# The reference a `match`'s scrutinee `scrut` is when it is a local the
+# future keeps that holds one to a struct or enum (`let how: @E = @place`);
+# TypeKind.Void for any other scrutinee.
+fn al_scrut_ref(a: *AlFn, scrut: *Expr) -> TypeKind
+    if scrut == null or scrut.kind != ExprKind.Ident or not al_is_field(a, scrut.ident)
+        return TypeKind.Void
+    match al_local_find(a, scrut.ident)
+        Some(l) =>
+            if (l.ty == TypeKind.Ref or l.ty == TypeKind.MutRef) and l.ref_inner == TypeKind.Struct and not l.lent
+                return l.ty
+        None => pass
+    TypeKind.Void
+
+# `sc`, the rewritten scrutinee, matched through the reference it holds
+# (`through`, al_scrut_ref): `@*self.how`, the place it refers to lent again.
+# The emitter judges a place's enum; a field that holds a reference it does not.
+fn al_reborrow(sc: *Expr, through: TypeKind) -> *Expr
+    if through == TypeKind.Void
+        return sc
+    sc.next = null
+    al_unary(if through == TypeKind.MutRef then OpKind.AddrMut else OpKind.Addr, al_unary(OpKind.Deref, sc))
+
+# A `match` that runs whole: its scrutinee rewritten, which the caller puts
+# back, then its arms.
+fn al_rw_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm) -> *Expr
+    var st: AlScrut
+    var told: *AlScrut = null
+    if al_scrut(lower, a, scrut, @st)
+        told = @st
+    let through: TypeKind = al_scrut_ref(a, scrut)
+    let sc: *Expr = al_reborrow(al_rw_expr(lower, a, scrut), through)
+    al_rw_match_arms(lower, a, arms, told)
+    sc
+
+# The same where only the scrutinee awaits: its awaits run first.
+fn al_hoist_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm) -> *Expr
+    var st: AlScrut
+    var told: *AlScrut = null
+    if al_scrut(lower, a, scrut, @st)
+        told = @st
+    let through: TypeKind = al_scrut_ref(a, scrut)
+    let sc: *Expr = al_reborrow(al_hoist(lower, a, scrut), through)
+    al_rw_match_arms(lower, a, arms, told)
+    sc
+
 # Where field `name` is read and written: `self.name`, or `*self.name` for a
 # `name:& T` param, whose field holds the caller's place.
 fn al_field_place(a: *AlFn, name_sv: StrView, span: SrcSpan) -> *Expr
     let m: *Expr = al_self_field(name_sv, span)
-    let l: *AlLocal = al_local_find(a, name_sv)
-    if l != null and l.lent
+    if al_is_lent(a, name_sv)
         return al_unary(OpKind.Deref, m)
     m
 
 fn al_is_lent(a: *AlFn, name_sv: StrView) -> bool
-    let l: *AlLocal = al_local_find(a, name_sv)
-    l != null and l.lent
+    match al_local_find(a, name_sv)
+        Some(l) => l.lent
+        None => false
 
 # `e` rewritten; a replacement takes over e's place in its list.
 fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
@@ -913,47 +307,45 @@ fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
         # A state already drove it (an await, a short-circuit whose right
         # operand awaits, an awaiting `if` operand, or an operand of a chain
         # over two states): its value is stored.
-        let m: *Expr = al_self_field(p.result, e.span)
+        var m: *Expr = al_self_field(p.result, e.span)
+        match ao_slot(a, p.result)
+            Some(held) =>
+                # Read once: the read is the move out of its slot.
+                m = ao_take_self(lower, held, e.span)
+            None => pass
         m.next = e.next
         return m
     let k: ExprKind = e.kind
     match k
         ExprKind.Ident =>
-            let r: *AlRename = al_rename_of(a, e.ident)
-            if r != null and r.field.ptr == null
-                return e
-            if r != null
-                let m: *Expr = al_self_field(r.field, e.span)
-                m.next = e.next
-                return m
+            match al_rename_of(a, e.ident)
+                Some(r) =>
+                    if r.field.ptr == null
+                        return e
+                    if r.local != null and ao_moves(a, e)
+                        let taken: *Expr = ao_take_self(lower, r.local, e.span)
+                        taken.next = e.next
+                        return taken
+                    var m: *Expr = al_self_field(r.field, e.span)
+                    if r.local != null and r.local.lent
+                        m = al_unary(OpKind.Deref, m)
+                    m.next = e.next
+                    return m
+                None => pass
             if al_is_field(a, e.ident)
+                if ao_moves(a, e)
+                    match al_local_find(a, e.ident)
+                        Some(l) =>
+                            let taken: *Expr = ao_take_self(lower, l, e.span)
+                            taken.next = e.next
+                            return taken
+                        None => pass
                 let m: *Expr = al_field_place(a, e.ident, e.span)
                 m.next = e.next
                 return m
             return e
         ExprKind.Await =>
-            var op: *Expr = al_rw_expr(lower, a, e.operand)
-            let g: *AlAsync = al_call_of_async(lower, op)
-            if g != null
-                let h: *FnDef = al_await_helper(lower, g, e.span)
-                op.func_name = h.name
-                op.next = e.next
-                return op
-            # `await p`, p a held future: drive it in place, then read its result.
-            let h: *AlAsync = al_held_async(lower, a, op)
-            if h != null
-                let hf: *FnDef = al_held_helper(lower, h, e.span)
-                let call: *Expr = al_call(hf.name, al_addr_of(op.ident, e.span), e.span)
-                call.func_name.len = hf.name.len
-                call.next = e.next
-                return call
-            # Anything else is a poll source, which only an async fn can await:
-            # it may be Pending, and nothing here can suspend.
-            var m: String = string_new()
-            m.push_str("`await` of a poll source outside an async fn: a poll source can only be awaited in an async fn, which can suspend while it is Pending")
-            al_refuse(lower.ctx, a, @&m, e.span)
-            op.next = e.next
-            return op
+            return al_rw_sync_await(lower, a, e)
         ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
             let link: Option<*Expr> = if e.op == OpKind.And then next_chain_link(e) else None
             if not e.shares_left
@@ -967,15 +359,25 @@ fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
         ExprKind.Call =>
             if e.func_name.ptr == null
                 e.left = al_rw_expr(lower, a, e.left)
+            else if al_is_field(a, e.func_name) and al_calls_local(lower, a, e)
+                # A fn pointer the future holds is called through its field.
+                e.left = al_field_place(a, e.func_name, e.span)
+                e.func_name = strview_empty()
             e.args = al_rw_list(lower, a, e.args)
         ExprKind.Method =>
             e.left = al_rw_expr(lower, a, e.left)
             e.args = al_rw_list(lower, a, e.args)
         ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            if k == ExprKind.Member
+                match ao_moves_part(a, e)
+                    Some(of) => return ao_lift_self(lower, of.slot, of.part, e.span)
+                    None => pass
             e.left = al_rw_expr(lower, a, e.left)
-        ExprKind.If | ExprKind.Match =>
+        ExprKind.If =>
             e.left = al_rw_expr(lower, a, e.left)
             al_rw_arms(lower, a, e.args as *MatchArm)
+        ExprKind.Match =>
+            e.left = al_rw_match(lower, a, e.left, e.args as *MatchArm)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
@@ -983,20 +385,77 @@ fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
                 fi = fi.next
         ExprKind.ArrayLit =>
             e.args = al_rw_list(lower, a, e.args)
+        ExprKind.StringLit =>
+            var ip: *InterpParse = e.interp
+            while ip != null
+                ip.expr = al_rw_expr(lower, a, ip.expr)
+                ip = ip.next
         _ => pass
     e
 
+# `await x` in a sync fn, which can't suspend: x's future is polled to
+# completion where it stands.  A replacement takes over the await's place.
+fn al_rw_sync_await(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
+    let w: AlAwaited = al_awaited(lower, a, e.operand)
+    var op: *Expr = al_rw_expr(lower, a, e.operand)
+    op.next = e.next
+    match w.kind
+        AwaitKind.Future =>
+            # The call builds its future as written, once, where the caller
+            # keeps it; it is driven there.
+            let hf: *FnDef = al_held_helper(lower, w.callee, e.span)
+            op.next = null
+            let call: *Expr = al_call(hf.name, al_unary(OpKind.AddrMut, op), e.span)
+            call.next = e.next
+            return call
+        AwaitKind.Held =>
+            if ao_result_type(lower, w.callee.f).len > 0
+                # Its result is moved out of it, so the future is moved too:
+                # the drive takes it whole, and it is awaited once.
+                let d: *FnDef = al_drive_helper(lower, w.callee, e.span)
+                op.next = null
+                let call: *Expr = al_call(d.name, op, e.span)
+                call.next = e.next
+                return call
+            # `await p`, p a held future: drive it in place, then read its result.
+            let hf: *FnDef = al_held_helper(lower, w.callee, e.span)
+            let call: *Expr = al_call(hf.name, al_addr_of(op.ident, e.span), e.span)
+            call.next = e.next
+            return call
+        AwaitKind.Untyped =>
+            al_untyped_receiver(lower.ctx, a, e)
+        AwaitKind.Source =>
+            # A poll source, which only an async fn can await: it may be
+            # Pending, and nothing here can suspend.
+            var m: String = string_new()
+            m.push_str("`await` of a poll source outside an async fn: a poll source can only be awaited in an async fn, which can suspend while it is Pending")
+            al_refuse(lower.ctx, a, @&m, e.span)
+    op
+
 # A scalar local's zero (0, false, null); null for an array or struct.
 fn al_zero_of(a: *AlFn, s: *Stmt) -> *Expr
-    let l: *AlLocal = al_local_find(a, s.var_name)
-    if l == null or l.ty == TypeKind.Struct or l.ty == TypeKind.Array
-        return null
-    if l.ty == TypeKind.Ptr or l.ty == TypeKind.PtrPtr
-        return al_expr(ExprKind.NilLit, s.span)
+    let l: *AlLocal = match al_local_find(a, s.var_name)
+        Some(found) => found
+        None => return null
+    match l.ty
+        TypeKind.Struct | TypeKind.Array => return null
+        TypeKind.Ptr | TypeKind.PtrPtr => return al_expr(ExprKind.NilLit, s.span)
+        _ => pass
     let z: *Expr = al_int(0, s.span)
     if l.ty == TypeKind.Bool
         z.lit_kind = LitKind.False
     z
+
+# The slot the assignment `s` gives a new value, when it is `x = v` of one:
+# its old value is dropped first.  Null for any other assignment.
+fn al_assigned_slot(a: *AlFn, s: *Stmt) -> *AlLocal
+    if a.sync == 1 or s.kind != StmtKind.Assign or s.assign_target.ptr == null
+        return null
+    if not al_is_field(a, s.assign_target)
+        return null
+    match ao_slot(a, s.assign_target)
+        Some(slot) => slot
+        None => null
 
 fn al_rw_part(lower: *AsyncLower, a: *AlFn, e: *Expr, hoist: i32) -> *Expr
     if hoist == 1
@@ -1018,7 +477,7 @@ fn al_rw_target(lower: *AsyncLower, a: *AlFn, s: *Stmt, hoist: i32)
                 s.assign_target = strview_empty()
             else if al_is_field(a, s.assign_target)
                 s.kind = StmtKind.MemberAssign
-                s.if_cond = al_ident("self", s.span)
+                s.if_cond = al_ident(AL_SELF, s.span)
                 s.bracket = s.span
         StmtKind.MemberAssign =>
             s.if_cond = al_rw_part(lower, a, s.if_cond, hoist)
@@ -1029,19 +488,39 @@ fn al_rw_target(lower: *AsyncLower, a: *AlFn, s: *Stmt, hoist: i32)
             s.while_cond = al_rw_part(lower, a, s.while_cond, hoist)
             if al_is_field(a, s.assign_target)
                 s.kind = StmtKind.MemberIndexAssign
-                s.if_cond = al_ident("self", s.span)
+                s.if_cond = al_ident(AL_SELF, s.span)
                 s.index_at = s.bracket   # its `[`
         StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
             if k == StmtKind.LocalFieldIndexAssign
                 s.while_cond = al_rw_part(lower, a, s.while_cond, hoist)
             if al_is_field(a, s.var_name)
-                # `name.f = v`: through the struct's field, or for a `name:& T`
-                # param through the `@&T` it holds, as an `@&T` param's is.
-                s.if_cond = al_self_field(s.var_name, s.span)
-                if k == StmtKind.LocalFieldAssign
-                    s.kind = StmtKind.MemberAssign
+                let by_ref: bool = match al_local_find(a, s.var_name)
+                    Some(held) => held.ty != TypeKind.Struct
+                    None => false
+                if by_ref
+                    # A `name:& T` param: through the `@&T` the future holds,
+                    # as an `@&T` param's is.
+                    s.if_cond = al_self_field(s.var_name, s.span)
+                    if k == StmtKind.LocalFieldAssign
+                        s.kind = StmtKind.MemberAssign
+                    else
+                        s.kind = StmtKind.MemberIndexAssign
                 else
-                    s.kind = StmtKind.MemberIndexAssign
+                    # A struct the future holds by value: the place
+                    # `self.name.f`, or `self.name.f[i]`, is assigned.
+                    var place: *Expr = al_expr(ExprKind.Member, s.span)
+                    place.left = al_self_field(s.var_name, s.span)
+                    place.ident = s.assign_target
+                    place.bracket = s.bracket
+                    if k == StmtKind.LocalFieldIndexAssign
+                        let at: *Expr = al_expr(ExprKind.Index, s.span)
+                        at.left = place
+                        at.right = s.while_cond
+                        at.bracket = s.bracket
+                        place = at
+                    s.kind = StmtKind.Assign
+                    s.if_cond = place
+                    s.assign_target = strview_empty()
         _ => pass
 
 # A statement may be rewritten to several (a `return`'s Ready, R78): each
@@ -1064,12 +543,56 @@ fn al_rw_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
         cur = nxt
     head
 
+# The rewrite enters the body of a loop the poll runs whole: the states its
+# returns leave for are counted from none.  The enclosing loop's, to restore.
+fn al_enter_loop(a: *AlFn) -> *AlLeave
+    let outer: *AlLeave = a.loop_leaves
+    a.loop_leaves = null
+    a.whole_loops += 1
+    outer
+
+# The rewrite is past the body of loop `s`.  A `return` in it stored the
+# result, set the state that finishes and broke out of `s` (al_ready_in_place):
+# after `s`, if one did, the enclosing whole loop is left the same way, and
+# outside every such loop the poll goes round to that state.
+#
+#     for x in xs { .. self.__state = L; break .. }
+#     if self.__state == L { continue }     # `break` inside another whole loop
+fn al_leave_loop(a: *AlFn, s: *Stmt, outer: *AlLeave)
+    a.whole_loops -= 1
+    let left: *AlLeave = a.loop_leaves
+    a.loop_leaves = outer
+    if left == null
+        return
+    var cond: *Expr = null
+    var cur: *AlLeave = left
+    var last: *AlLeave = left
+    while cur != null
+        let is_it: *Expr = al_binary(OpKind.Eq, al_self_field("__state", s.span), al_int(cur.state as i64, s.span))
+        cond = if cond == null then is_it else al_binary(OpKind.Or, cond, is_it)
+        last = cur
+        cur = cur.next
+    let kind: StmtKind = if a.whole_loops > 0 then StmtKind.Break else StmtKind.Continue
+    s.next = al_if(cond, al_stmt(kind, s.span), s.span)
+    # The enclosing loop is left for the same states.
+    last.next = outer
+    a.loop_leaves = left
+
 fn al_rw_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
     let k: StmtKind = s.kind
     match k
         StmtKind.VarDecl =>
             s.var_init = al_rw_expr(lower, a, s.var_init)
             if al_is_field(a, s.var_name)
+                if ao_slot(a, s.var_name).is_some()
+                    # A slot is dropped where the machine ends its scope, and
+                    # a statement run whole has none of the machine's: the
+                    # marking (ao_mark) must not make a slot of a local
+                    # declared in one.  Refused rather than never dropped.
+                    var m: String = string_new()
+                    let name: StrView = s.var_name
+                    format_into(@&m, "ritz1 internal error: `{name}` is kept in the future, and declared in a statement that runs whole")
+                    al_refuse(lower.ctx, a, @&m, s.span)
                 # The local lives in the future, where its uses read it.  One with
                 # no value is zeroed if a scalar; an array or struct is only its
                 # field (ritz0 alike).
@@ -1077,16 +600,18 @@ fn al_rw_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
                 if v == null
                     v = al_zero_of(a, s)
                     if v == null
-                        s.kind = StmtKind.Stripped
-                        return s
+                        return al_pass(s.span)
                 return al_assign_self(s.var_name, v, s.span)
         StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            let whole: *AlLocal = al_assigned_slot(a, s)
+            if whole != null
+                return ao_put_self(lower, whole, al_rw_expr(lower, a, s.assign_value), s.span)
             al_rw_target(lower, a, s, 0)
             s.assign_value = al_rw_expr(lower, a, s.assign_value)
         StmtKind.Return =>
             s.return_value = al_rw_expr(lower, a, s.return_value)
             if a.sync == 0
-                return al_poll_ready(a, s.return_value, s.span)
+                return al_ready_in_place(a, s.return_value, s.span)
         StmtKind.Expr =>
             s.expr = al_rw_expr(lower, a, s.expr)
         StmtKind.If =>
@@ -1095,16 +620,28 @@ fn al_rw_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
             s.if_else = al_rw_stmts(lower, a, s.if_else)
         StmtKind.While =>
             s.while_cond = al_rw_expr(lower, a, s.while_cond)
+            let outer_leaves: *AlLeave = al_enter_loop(a)
             s.while_body = al_rw_stmts(lower, a, s.while_body)
+            al_leave_loop(a, s, outer_leaves)
         StmtKind.For =>
             s.for_start = al_rw_expr(lower, a, s.for_start)
             s.for_end = al_rw_expr(lower, a, s.for_end)
+            # The loop runs whole, so its variable is the poll's own: no
+            # field of that name is meant.
+            let outer: *AlRename = a.renames
+            let _: *AlRename = al_hide(a, s.for_var)
+            let outer_leaves: *AlLeave = al_enter_loop(a)
             s.for_body = al_rw_stmts(lower, a, s.for_body)
-        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            al_leave_loop(a, s, outer_leaves)
+            a.renames = outer
+        StmtKind.Loop =>
+            let outer_leaves: *AlLeave = al_enter_loop(a)
+            s.while_body = al_rw_stmts(lower, a, s.while_body)
+            al_leave_loop(a, s, outer_leaves)
+        StmtKind.Defer | StmtKind.Unsafe =>
             s.while_body = al_rw_stmts(lower, a, s.while_body)
         StmtKind.Match =>
-            s.if_cond = al_rw_expr(lower, a, s.if_cond)
-            al_rw_arms(lower, a, s.if_then as *MatchArm)
+            s.if_cond = al_rw_match(lower, a, s.if_cond, s.if_then as *MatchArm)
         StmtKind.Assert =>
             s.if_cond = al_rw_expr(lower, a, s.if_cond)
         _ => pass
@@ -1118,33 +655,12 @@ fn al_rw_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
 # finished, having written its value into the future's `__result` (none for a
 # unit fn).  The state machine asks only these.  ritz0's PollAbi.
 
-fn al_false(span: SrcSpan) -> *Expr
-    let e: *Expr = al_int(0, span)
-    e.lit_kind = LitKind.False
-    e
-
-# `fut.__result`
-fn al_result_of(fut: *Expr, span: SrcSpan) -> *Expr
-    let e: *Expr = al_expr(ExprKind.Member, span)
-    e.left = fut
-    e.ident = "__result"
-    e.bracket = span
-    e
-
 # Whether an inner generated poll's answer, `polled`, is Pending: `!polled`.
 fn al_poll_not_ready(polled: *Expr) -> *Expr
     let e: *Expr = al_expr(ExprKind.Unary, polled.span)
     e.op = OpKind.Not
     e.operand = polled
     e
-
-# Whether an awaited poll source's `answer` is Pending: `answer.is_none()`.
-fn al_poll_source_is_pending(answer: *Expr) -> *Expr
-    al_method0(answer, "is_none", answer.span)
-
-# A Ready poll source's value: `answer.unwrap()`, read once it is not None.
-fn al_poll_source_value(answer: *Expr) -> *Expr
-    al_method0(answer, "unwrap", answer.span)
 
 # Whether a future's `__state` says its body has finished: `__state == -1`.
 fn al_state_is_done(state: *Expr) -> *Expr
@@ -1153,6 +669,41 @@ fn al_state_is_done(state: *Expr) -> *Expr
 # Return Pending from this poll.
 fn al_poll_pending_stmt(span: SrcSpan) -> *Stmt
     al_return(al_false(span), span)
+
+# `return v` in a statement that stays in its state (a `?` in an operand).
+# With no defer active it is the Ready.  With one, the value is stored and
+# the poll goes round to a state that runs the defers and finishes: what the
+# statement holds unfinished (an operand made before the `?`) is dropped as
+# the statement is left, before them, as an ordinary fn's return drops it.
+fn al_ready_in_place(a: *AlFn, v: *Expr, span: SrcSpan) -> *Stmt
+    if a.defers == null
+        return al_poll_ready(a, v, span)
+    let at: *AlBlock = a.cur
+    let leave: *AlBlock = al_new_block(a)
+    a.cur = leave
+    al_run_defers(a, null)
+    al_emit(a, al_assign_self("__state", al_pending(span), span))
+    al_emit(a, al_return(al_true(span), span))
+    al_close(a)
+    a.cur = at
+    let go: *Stmt = al_set_state(leave.idx, span)
+    if a.whole_loops > 0
+        # A `continue` here would be the loop's own: break out of it, and
+        # al_leave_loop goes on from there.
+        let l: *AlLeave = compile_new<AlLeave>()
+        l.state = leave.idx
+        l.next = a.loop_leaves
+        a.loop_leaves = l
+        go.next = al_stmt(StmtKind.Break, span)
+    else
+        go.next = al_stmt(StmtKind.Continue, span)
+    var value: *Expr = v
+    if a.f.return_type == TypeKind.Void or v == null
+        return go
+    value.next = null
+    let first: *Stmt = ao_store_result(a, value, span)
+    al_last(first).next = go
+    first
 
 # Return Ready from this poll: `self.__result = v` (a unit fn's `v` only
 # runs), `self.__state = -1` (R79: a later poll is true at once), then
@@ -1166,12 +717,12 @@ fn al_poll_ready(a: *AlFn, v: *Expr, span: SrcSpan) -> *Stmt
     v.next = null
     var first: *Stmt = null
     if a.f.return_type != TypeKind.Void
-        first = al_assign_self("__result", v, span)
+        first = ao_store_result(a, v, span)
     else if v.kind != ExprKind.IntLit and v.kind != ExprKind.Member and v.kind != ExprKind.Ident
         first = al_expr_stmt(v)
     else
         return finish
-    first.next = finish
+    al_last(first).next = finish
     first
 
 # A straight poll's statements (no await), its tail value made the Ready:
@@ -1180,9 +731,9 @@ fn al_poll_ready(a: *AlFn, v: *Expr, span: SrcSpan) -> *Stmt
 fn al_ready_tail(a: *AlFn, s: *Stmt, span: SrcSpan) -> *Stmt
     if a.f.return_type == TypeKind.Void
         return al_append(s, al_expr_stmt(al_true(span)))
-    al_value_tail(s)
+    al_value_tail(a, s)
 
-fn al_value_tail(s: *Stmt) -> *Stmt
+fn al_value_tail(a: *AlFn, s: *Stmt) -> *Stmt
     if s == null
         return null
     var prev: *Stmt = null
@@ -1191,24 +742,24 @@ fn al_value_tail(s: *Stmt) -> *Stmt
         prev = t
         t = t.next
     if t.kind == StmtKind.Expr
-        let st: *Stmt = al_assign_self("__result", t.expr, t.span)
-        st.next = al_expr_stmt(al_true(t.span))
+        let st: *Stmt = ao_store_result(a, t.expr, t.span)
+        al_last(st).next = al_expr_stmt(al_true(t.span))
         if prev == null
             return st
         prev.next = st
         return s
     if t.kind == StmtKind.If and t.if_else != null
-        t.if_then = al_value_tail(t.if_then)
-        t.if_else = al_value_tail(t.if_else)
+        t.if_then = al_value_tail(a, t.if_then)
+        t.if_else = al_value_tail(a, t.if_else)
     else if t.kind == StmtKind.Match
         var arm: *MatchArm = t.if_then as *MatchArm
         while arm != null
             if arm.body != null and not arm.is_pass
-                let st: *Stmt = al_assign_self("__result", arm.body, arm.body.span)
+                let st: *Stmt = ao_store_result(a, arm.body, arm.body.span)
                 arm.body_stmts = al_append(arm.body_stmts, st)
                 arm.body = al_true(st.span)
             else
-                arm.body_stmts = al_value_tail(arm.body_stmts)
+                arm.body_stmts = al_value_tail(a, arm.body_stmts)
             arm = arm.next
     s
 
@@ -1216,9 +767,9 @@ fn al_value_tail(s: *Stmt) -> *Stmt
 fn al_no_value(ctx: @&ParseCtx, a: *AlFn, g: *AlAsync, span: SrcSpan)
     var m: String = string_new()
     m.push_str("`await ")
-    m.push_str(g.name)
+    m.push_str(fn_display_name(g.f))
     m.push_str("(..)` has no value: `")
-    m.push_str(g.name)
+    m.push_str(fn_display_name(g.f))
     m.push_str("` is a unit async fn")
     al_refuse(ctx, a, @&m, span)
 
@@ -1244,11 +795,6 @@ fn al_dest(kind: DestKind, span: SrcSpan) -> AlDest
     d.stmt = null
     d.span = span
     d
-
-fn al_true(span: SrcSpan) -> *Expr
-    let e: *Expr = al_int(1, span)
-    e.lit_kind = LitKind.True
-    e
 
 fn al_copy_stmt(s: *Stmt) -> *Stmt
     let c: *Stmt = compile_new<Stmt>()
@@ -1295,165 +841,6 @@ fn al_add_point(a: *AlFn, e: *Expr, name_sv: StrView)
 
 # -- what a statement holds -------------------------------------------------
 
-fn al_await_in_list(e: *Expr) -> *Expr
-    var cur: *Expr = e
-    while cur != null
-        let r: *Expr = al_await_in(cur)
-        if r != null
-            return r
-        cur = cur.next
-    null
-
-fn al_await_in_arms(arm: *MatchArm) -> *Expr
-    var cur: *MatchArm = arm
-    while cur != null
-        var r: *Expr = al_await_in_stmts(cur.body_stmts)
-        if r == null
-            r = al_await_in(cur.body)
-        if r != null
-            return r
-        cur = cur.next
-    null
-
-# The first await in `e`, in evaluation order.
-fn al_await_in(e: *Expr) -> *Expr
-    if e == null
-        return null
-    let k: ExprKind = e.kind
-    if k == ExprKind.Await
-        return e
-    var r: *Expr = null
-    match k
-        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            if not e.shares_left
-                r = al_await_in(e.left)
-            if r == null
-                r = al_await_in(e.right)
-        ExprKind.Unary =>
-            r = al_await_in(e.operand)
-        ExprKind.Call =>
-            if e.func_name.ptr == null
-                r = al_await_in(e.left)
-            if r == null
-                r = al_await_in_list(e.args)
-        ExprKind.Method =>
-            r = al_await_in(e.left)
-            if r == null
-                r = al_await_in_list(e.args)
-        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            r = al_await_in(e.left)
-        ExprKind.If | ExprKind.Match =>
-            r = al_await_in(e.left)
-            if r == null
-                r = al_await_in_arms(e.args as *MatchArm)
-        ExprKind.StructLit =>
-            var fi: *FieldInit = e.args as *FieldInit
-            while fi != null and r == null
-                r = al_await_in(fi.value)
-                fi = fi.next
-        ExprKind.ArrayLit =>
-            r = al_await_in_list(e.args)
-        _ => pass
-    r
-
-fn al_await_in_stmts(s: *Stmt) -> *Expr
-    var cur: *Stmt = s
-    while cur != null
-        let r: *Expr = al_await_in_stmt(cur)
-        if r != null
-            return r
-        cur = cur.next
-    null
-
-fn al_await_in_stmt(s: *Stmt) -> *Expr
-    let k: StmtKind = s.kind
-    var r: *Expr = null
-    match k
-        StmtKind.VarDecl =>
-            r = al_await_in(s.var_init)
-        StmtKind.Expr =>
-            r = al_await_in(s.expr)
-        StmtKind.Return =>
-            r = al_await_in(s.return_value)
-        StmtKind.If =>
-            r = al_await_in(s.if_cond)
-            if r == null
-                r = al_await_in_stmts(s.if_then)
-            if r == null
-                r = al_await_in_stmts(s.if_else)
-        StmtKind.While =>
-            r = al_await_in(s.while_cond)
-            if r == null
-                r = al_await_in_stmts(s.while_body)
-        StmtKind.For =>
-            r = al_await_in(s.for_start)
-            if r == null
-                r = al_await_in(s.for_end)
-            if r == null
-                r = al_await_in_stmts(s.for_body)
-        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            r = al_await_in_stmts(s.while_body)
-        StmtKind.Match =>
-            r = al_await_in(s.if_cond)
-            if r == null
-                r = al_await_in_arms(s.if_then as *MatchArm)
-        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
-            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
-                r = al_await_in(s.if_cond)
-            if r == null and k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
-                r = al_await_in(s.while_cond)
-            if r == null
-                r = al_await_in(s.assign_value)
-        StmtKind.Assert =>
-            r = al_await_in(s.if_cond)
-        _ => pass
-    r
-
-# A `break` / `continue` in `s` that leaves it for an enclosing loop.
-fn al_jump_in_arms(arm: *MatchArm) -> *Stmt
-    var cur: *MatchArm = arm
-    while cur != null
-        let r: *Stmt = al_jump_in_stmts(cur.body_stmts)
-        if r != null
-            return r
-        cur = cur.next
-    null
-
-fn al_jump_in_expr(e: *Expr) -> *Stmt
-    if e != null and (e.kind == ExprKind.If or e.kind == ExprKind.Match)
-        return al_jump_in_arms(e.args as *MatchArm)
-    null
-
-fn al_jump_in_stmts(s: *Stmt) -> *Stmt
-    var cur: *Stmt = s
-    while cur != null
-        let r: *Stmt = al_jump_in_stmt(cur)
-        if r != null
-            return r
-        cur = cur.next
-    null
-
-fn al_jump_in_stmt(s: *Stmt) -> *Stmt
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.Break | StmtKind.Continue =>
-            return s
-        StmtKind.If =>
-            let r: *Stmt = al_jump_in_stmts(s.if_then)
-            if r != null
-                return r
-            return al_jump_in_stmts(s.if_else)
-        StmtKind.Defer | StmtKind.Unsafe =>
-            return al_jump_in_stmts(s.while_body)
-        StmtKind.Match =>
-            return al_jump_in_arms(s.if_then as *MatchArm)
-        StmtKind.Expr =>
-            return al_jump_in_expr(s.expr)
-        StmtKind.VarDecl =>
-            return al_jump_in_expr(s.var_init)
-        _ => pass
-    null   # a loop's own jumps are its own
-
 # -- which locals stay poll locals ---------------------------
 #
 # A local declared in a block the machine re-enters (a loop body, or a
@@ -1464,170 +851,6 @@ fn al_jump_in_stmt(s: *Stmt) -> *Stmt
 # frees it once per run.  A local anywhere else, or one live across a
 # boundary, stays a field as before.  ritz0's al_poll_locals is the same.
 
-# Whether `name` is read or written in `e`.
-fn al_mentions_expr(e: *Expr, name: StrView) -> bool
-    if e == null
-        return false
-    let k: ExprKind = e.kind
-    if k == ExprKind.Ident
-        return al_eq(e.ident, name)
-    var r: bool = false
-    match k
-        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            r = al_mentions_expr(e.left, name)
-            if not r
-                r = al_mentions_expr(e.right, name)
-        ExprKind.Unary =>
-            r = al_mentions_expr(e.operand, name)
-        ExprKind.Call =>
-            if e.func_name.ptr == null
-                r = al_mentions_expr(e.left, name)
-            if not r
-                r = al_mentions_list(e.args, name)
-        ExprKind.Method =>
-            r = al_mentions_expr(e.left, name)
-            if not r
-                r = al_mentions_list(e.args, name)
-        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            r = al_mentions_expr(e.left, name)
-        ExprKind.If | ExprKind.Match =>
-            r = al_mentions_expr(e.left, name)
-            if not r
-                r = al_mentions_arms(e.args as *MatchArm, name)
-        ExprKind.StructLit =>
-            var fi: *FieldInit = e.args as *FieldInit
-            while fi != null and not r
-                r = al_mentions_expr(fi.value, name)
-                fi = fi.next
-        ExprKind.ArrayLit =>
-            r = al_mentions_list(e.args, name)
-        _ => pass
-    r
-
-fn al_mentions_list(e: *Expr, name: StrView) -> bool
-    var cur: *Expr = e
-    while cur != null
-        if al_mentions_expr(cur, name)
-            return true
-        cur = cur.next
-    false
-
-fn al_mentions_arms(arm: *MatchArm, name: StrView) -> bool
-    var cur: *MatchArm = arm
-    while cur != null
-        if al_mentions_stmts(cur.body_stmts, name)
-            return true
-        if al_mentions_expr(cur.body, name)
-            return true
-        cur = cur.next
-    false
-
-fn al_mentions_stmts(s: *Stmt, name: StrView) -> bool
-    var cur: *Stmt = s
-    while cur != null
-        if al_mentions_stmt(cur, name)
-            return true
-        cur = cur.next
-    false
-
-fn al_mentions_stmt(s: *Stmt, name: StrView) -> bool
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.VarDecl =>
-            # Its own name is a declaration, not a use.  A `let x = x + 1`'s
-            # initializer still reads the outer `x`.
-            return al_mentions_expr(s.var_init, name)
-        StmtKind.Expr =>
-            return al_mentions_expr(s.expr, name)
-        StmtKind.Return =>
-            return al_mentions_expr(s.return_value, name)
-        StmtKind.If =>
-            if al_mentions_expr(s.if_cond, name)
-                return true
-            if al_mentions_stmts(s.if_then, name)
-                return true
-            return al_mentions_stmts(s.if_else, name)
-        StmtKind.While =>
-            if al_mentions_expr(s.while_cond, name)
-                return true
-            return al_mentions_stmts(s.while_body, name)
-        StmtKind.For =>
-            if al_mentions_expr(s.for_start, name)
-                return true
-            if al_mentions_expr(s.for_end, name)
-                return true
-            return al_mentions_stmts(s.for_body, name)
-        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            return al_mentions_stmts(s.while_body, name)
-        StmtKind.Match =>
-            if al_mentions_expr(s.if_cond, name)
-                return true
-            return al_mentions_arms(s.if_then as *MatchArm, name)
-        StmtKind.Assert =>
-            return al_mentions_expr(s.if_cond, name)
-        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
-            if al_eq(s.assign_target, name)
-                return true
-            # The base and index of the other forms, as al_await_in_stmt reads them.
-            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
-                if al_mentions_expr(s.if_cond, name)
-                    return true
-            if k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
-                if al_mentions_expr(s.while_cond, name)
-                    return true
-            return al_mentions_expr(s.assign_value, name)
-        _ => pass
-    false
-
-# Whether lowering `s` ends the state it starts in: it holds an `await`, or a
-# `break` / `continue` out of a loop that lowers it.
-fn al_splits_stmt(s: *Stmt) -> bool
-    if al_await_in_stmt(s) != null
-        return true
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.While =>
-            return al_jump_in_stmts(s.while_body) != null
-        StmtKind.For =>
-            return al_jump_in_stmts(s.for_body) != null
-        StmtKind.Loop =>
-            return al_jump_in_stmts(s.while_body) != null
-        _ => pass
-    al_jump_in_stmt(s) != null
-
-# Whether `s` uses `name` in a state other than the one before it.
-fn al_uses_across_stmt(s: *Stmt, name: StrView, split: i32) -> bool
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.Defer =>
-            # A defer body runs at exits, after any await on the way out.
-            return al_mentions_stmts(s.while_body, name)
-        StmtKind.While | StmtKind.For | StmtKind.Loop =>
-            if al_splits_stmt(s) or split == 1
-                return al_mentions_stmt(s, name)
-            return false
-        _ => pass
-    if al_splits_stmt(s)
-        return al_mentions_stmt(s, name)
-    if split == 1
-        return al_mentions_stmt(s, name)
-    false
-
-# Whether `name`, declared before `rest`, is used after a state boundary in
-# the same activation.
-fn al_crosses_after(name: StrView, rest: *Stmt) -> bool
-    var split: i32 = 0
-    var cur: *Stmt = rest
-    while cur != null
-        if cur.kind == StmtKind.VarDecl and al_eq(cur.var_name, name)
-            return false   # a redeclaration shadows it; its own decl is checked
-        if al_uses_across_stmt(cur, name, split)
-            return true
-        if al_splits_stmt(cur)
-            split = 1
-        cur = cur.next
-    false
-
 # Mark each local's poll_ok from its declarations, `reentered` 1 inside a
 # loop or defer body.
 fn al_mark_walk_stmts(a: *AlFn, s: *Stmt, reentered: i32)
@@ -1635,16 +858,18 @@ fn al_mark_walk_stmts(a: *AlFn, s: *Stmt, reentered: i32)
     while cur != null
         if cur.kind == StmtKind.VarDecl
             var crosses: bool = false
-            if al_await_in(cur.var_init) != null
+            # A value that awaits, or returns early, is delivered to a field.
+            if al_await_in(cur.var_init).is_some() or al_return_in_expr(cur.var_init, ReturnScan.Any)
                 crosses = true
             else
                 crosses = al_crosses_after(cur.var_name, cur.next)
-            let l: *AlLocal = al_local_find(a, cur.var_name)
-            if l != null
-                if reentered == 0 or crosses
-                    l.poll_ok = 0
-                else if l.poll_ok == 0 - 1
-                    l.poll_ok = 1
+            match al_local_find(a, cur.var_name)
+                Some(l) =>
+                    if reentered == 0 or crosses
+                        l.poll_ok = 0
+                    else if l.poll_ok == 0 - 1
+                        l.poll_ok = 1
+                None => pass
         al_mark_walk_stmt(a, cur, reentered)
         cur = cur.next
 
@@ -1734,65 +959,22 @@ fn al_mark_walk_arms(a: *AlFn, arm: *MatchArm, reentered: i32)
         cur = cur.next
 
 fn al_needs(a: *AlFn, s: *Stmt, lp: *AlLoop) -> bool
-    if al_await_in_stmt(s) != null
+    if al_await_in_stmt(s).is_some()
         return true
-    if lp != null and al_jump_in_stmt(s) != null
+    if lp != null and al_jump_in_stmt(s).is_some()
         return true
     # A return runs every active defer, which the emitter can't see across
     # states: lower the statement that holds it.
-    if a.defers != null and al_return_in_stmt(s)
+    if (a.defers != null or a.slots) and al_return_in_stmt(s, ReturnScan.Any)
         return true
-    false
-
-# Does `s` hold a `return`?  A return leaves every block, so with an active
-# defer it must be lowered even with no await.
-fn al_return_in_arms(arm: *MatchArm) -> bool
-    var cur: *MatchArm = arm
-    while cur != null
-        if al_return_in_stmts(cur.body_stmts)
-            return true
-        cur = cur.next
-    false
-
-fn al_return_in_stmts(s: *Stmt) -> bool
-    var cur: *Stmt = s
-    while cur != null
-        if al_return_in_stmt(cur)
-            return true
-        cur = cur.next
-    false
-
-fn al_return_in_stmt(s: *Stmt) -> bool
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.Return =>
-            return true
-        StmtKind.If =>
-            if al_return_in_stmts(s.if_then)
-                return true
-            return al_return_in_stmts(s.if_else)
-        # A return inside a nested loop still leaves the function.
-        StmtKind.While | StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            return al_return_in_stmts(s.while_body)
-        StmtKind.For =>
-            return al_return_in_stmts(s.for_body)
-        StmtKind.Match =>
-            return al_return_in_arms(s.if_then as *MatchArm)
-        _ => pass
     false
 
 fn al_needs_expr(e: *Expr, lp: *AlLoop) -> bool
-    if al_await_in(e) != null
+    if al_await_in(e).is_some()
         return true
-    lp != null and al_jump_in_expr(e) != null
+    lp != null and al_jump_in_expr(e).is_some()
 
 # -- refusals ---------------------------------------------------------------
-
-# The first error only, as ritz0 stops at its first.
-fn al_refuse(ctx: @&ParseCtx, a: *AlFn, m: @&String, span: SrcSpan)
-    if a.errs == 0
-        diag_error_buf(ctx, a.file, span, m)
-    a.errs += 1
 
 fn al_unplaced(ctx: @&ParseCtx, a: *AlFn, what: StrView, span: SrcSpan)
     var m: String = string_new()
@@ -1801,13 +983,12 @@ fn al_unplaced(ctx: @&ParseCtx, a: *AlFn, what: StrView, span: SrcSpan)
 
 # Where a refused statement is: its first await, else its jump, else itself.
 fn al_culprit(s: *Stmt) -> SrcSpan
-    let e: *Expr = al_await_in_stmt(s)
-    if e != null
-        return e.span
-    let j: *Stmt = al_jump_in_stmt(s)
-    if j != null
-        return j.span
-    s.span
+    match al_await_in_stmt(s)
+        Some(e) => return e.span
+        None => pass
+    match al_jump_in_stmt(s)
+        Some(j) => j.span
+        None => s.span
 
 # -- states -----------------------------------------------------------------
 
@@ -1903,7 +1084,7 @@ fn al_store_ready(a: *AlFn, v: *Expr, span: SrcSpan)
         return
     v.next = null
     if a.f.return_type != TypeKind.Void
-        al_emit(a, al_assign_self("__result", v, span))
+        al_emit_all(a, ao_store_result(a, v, span))
     else if v.kind != ExprKind.IntLit and v.kind != ExprKind.Member and v.kind != ExprKind.Ident
         al_emit(a, al_expr_stmt(v))
 
@@ -1927,9 +1108,9 @@ fn al_hoist_list(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
 fn al_hoist_arms(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, under: StrView)
     var cur: *MatchArm = arm
     while cur != null
-        let s: *Expr = al_await_in_stmts(cur.body_stmts)
-        if s != null
-            al_unplaced(lower.ctx, a, under, s.span)
+        match al_await_in_stmts(cur.body_stmts)
+            Some(s) => al_unplaced(lower.ctx, a, under, s.span)
+            None => pass
         al_hoist_walk(lower, a, cur.body, under)
         cur = cur.next
 
@@ -1946,36 +1127,23 @@ fn al_hoist_walk(lower: *AsyncLower, a: *AlFn, e: *Expr, under: StrView)
         let tmp: StrView = al_numbered("__await_result_", a.nawaits)
         # Of the awaited fn's result type (R78); a poll source's T.  A held
         # future's (`await p`, R79) is its async fn's.
-        let g: *AlAsync = al_call_of_async(lower, e.operand)
-        var held: *AlAsync = null
-        if g == null
-            held = al_held_async(lower, a, e.operand)
-        var callee: *FnDef = null
-        if g != null
-            callee = g.f
-        else if held != null
-            callee = held.f
-        if callee != null and callee.return_type == TypeKind.Void
-            if g != null
-                al_no_value(lower.ctx, a, g, e.span)
-            else
-                al_no_value(lower.ctx, a, held, e.span)
+        let w: AlAwaited = al_awaited(lower, a, e.operand)
+        if w.callee != null and w.callee.f.return_type == TypeKind.Void
+            al_no_value(lower.ctx, a, w.callee, e.span)
             return
         let res: *AlLocal = al_extra(a, tmp)
-        if callee != null
-            if not al_set_ret(res, callee)
+        if w.callee != null
+            if not al_set_ret(res, w.callee.f)
                 al_set_scalar(res, TypeKind.I32)
-        else
-            # A poll source's T, of its `Option<T>`; the
-            # analysis refused one with none.
-            let src: *FnDef = al_source_fn(lower, a, e.operand)
-            if src == null or not al_set_source_value(res, src)
-                al_set_scalar(res, TypeKind.I32)
+        else if w.source == null or not al_set_source_value(res, w.source)
+            # A poll source's T, of its `Option<T>`; the analysis refused
+            # one with none.
+            al_set_scalar(res, TypeKind.I32)
         var d: AlDest = al_dest(DestKind.Field, e.span)
         d.name = tmp
         al_lower_await(lower, a, e, @d)
         al_add_point(a, e, tmp)
-    else if k == ExprKind.If and under.len == 0 and (e.args as *MatchArm).next != null and al_await_in(e) != null
+    else if k == ExprKind.If and under.len == 0 and (e.args as *MatchArm).next != null and al_await_in(e).is_some()
         al_if_value(lower, a, e)
     else if k == ExprKind.If or k == ExprKind.Match
         al_hoist_walk(lower, a, e.left, under)
@@ -1986,7 +1154,7 @@ fn al_hoist_walk(lower: *AsyncLower, a: *AlFn, e: *Expr, under: StrView)
             else
                 u = "a `match` inside an expression"
         al_hoist_arms(lower, a, e.args as *MatchArm, u)
-    else if k == ExprKind.Binary and (e.op == OpKind.And or e.op == OpKind.Or) and under.len == 0 and al_await_in(e.right) != null
+    else if k == ExprKind.Binary and (e.op == OpKind.And or e.op == OpKind.Or) and under.len == 0 and al_await_in(e.right).is_some()
         al_short_circuit(lower, a, e)
     else if k == ExprKind.Method and e.ident.eq("unwrap_or")
         # Its default runs only on None / Err; an await there has no state.
@@ -2136,15 +1304,16 @@ fn al_if_type(lower: *AsyncLower, a: *AlFn, e: *Expr, l: *AlLocal) -> bool
 #   E: __if_K = else-value
 #   J: ... the expression reads __if_K
 fn al_if_value(lower: *AsyncLower, a: *AlFn, e: *Expr)
-    let jump: *Stmt = al_jump_in_expr(e)
-    if jump != null
-        # An arm's `break` would leave the dispatch loop, not the user's.
-        # ritz0's row (jump_in_awaiting_operand): ritz1's operand `if` is
-        # the inline form, whose arms hold no `break`, so it can't reach here.
-        var jm: String = string_new()
-        jm.push_str("`break` / `continue` inside an expression of an async fn's loop that awaits is not supported yet (AGAST #4013)")
-        al_refuse(lower.ctx, a, @&jm, jump.span)
-        return
+    match al_jump_in_expr(e)
+        Some(jump) =>
+            # An arm's `break` would leave the dispatch loop, not the user's.
+            # ritz0's row (jump_in_awaiting_operand): ritz1's operand `if` is
+            # the inline form, whose arms hold no `break`, so it can't reach here.
+            var jm: String = string_new()
+            jm.push_str("`break` / `continue` inside an expression of an async fn's loop that awaits is not supported yet (AGAST #4013)")
+            al_refuse(lower.ctx, a, @&jm, jump.span)
+            return
+        None => pass
     var t: AlLocal
     if not al_if_type(lower, a, e, @t)
         var m: String = string_new()
@@ -2177,6 +1346,27 @@ fn al_if_value(lower: *AsyncLower, a: *AlFn, e: *Expr)
     a.cur = join
     al_add_point(a, e, tmp)
 
+# The resume state of an await of a future held in `self.<fut>`: poll it,
+# Pending until it answers true, then deliver its result to `d`.
+fn al_resume_future(lower: *AsyncLower, a: *AlFn, g: *AlAsync, fut: StrView, d: *AlDest, span: SrcSpan)
+    let addr: *Expr = al_expr(ExprKind.Unary, span)
+    addr.op = OpKind.Addr
+    addr.operand = al_self_field(fut, span)
+    let resume: *AlBlock = al_new_block(a)
+    al_goto(a, resume, span)
+    a.cur = resume
+    al_emit(a, al_if(al_poll_not_ready(al_call(al_poll_fn_name(g.name), addr, span)), al_poll_pending_stmt(span), span))
+    if g.f.return_type == TypeKind.Void
+        # A unit fn's future has no result to deliver.
+        if d.kind == DestKind.Discard
+            return
+        if d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
+            al_ret(a, null, span)
+            return
+        al_no_value(lower.ctx, a, g, span)
+        return
+    al_deliver(a, ao_result_of(lower, g.f, al_self_field(fut, span), al_self_field(fut, span), span), d)
+
 # `await inner` into `d`: a resume point.  An async fn's call builds its
 # future into a field once, and the resume state polls it until it answers
 # true (R78), so a Pending one is polled again on the next poll, not rebuilt;
@@ -2189,89 +1379,106 @@ fn al_lower_await(lower: *AsyncLower, a: *AlFn, aw: *Expr, d: *AlDest)
     a.nawaits += 1
     let span: SrcSpan = aw.span
     let inner: *Expr = aw.operand
-    let g: *AlAsync = al_call_of_async(lower, inner)
-    if g != null
-        let fut: StrView = al_numbered("__future_", k)
-        let fut_ty: StrView = al_future_struct_name(g.name)
-        al_set_struct(al_extra(a, fut), fut_ty)
-        let args: *Expr = al_hoist_list(lower, a, inner.args)
-        # The user's call of g, at its own span: a private g of another file
-        # is refused here.  g$poll is the compiler's own call.
-        al_emit(a, al_assign_self(fut, al_call(g.name, args, inner.span), span))
-        let poll: StrView = al_poll_fn_name(g.name)
-        let addr: *Expr = al_expr(ExprKind.Unary, span)
-        addr.op = OpKind.Addr
-        addr.operand = al_self_field(fut, span)
-        let resume: *AlBlock = al_new_block(a)
-        al_goto(a, resume, span)
-        a.cur = resume
-        al_emit(a, al_if(al_poll_not_ready(al_call(poll, addr, span)), al_poll_pending_stmt(span), span))
-        if g.f.return_type == TypeKind.Void
-            # A unit fn's future has no result to deliver.
-            if d.kind == DestKind.Discard
-                return
-            if d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
-                al_ret(a, null, span)
-                return
-            al_no_value(lower.ctx, a, g, span)
-            return
-        al_deliver(a, al_result_of(al_self_field(fut, span), span), d)
-        return
-    # `await p`, p a held future (R79): its future already lives in a field of
-    # ours (`self.p`), so the resume state polls it in place; one already
-    # finished answers true at once and only its `__result` is read.
-    let held: *AlAsync = al_held_async(lower, a, inner)
-    if held != null
-        let hpoll: StrView = al_poll_fn_name(held.name)
-        let haddr: *Expr = al_expr(ExprKind.Unary, span)
-        haddr.op = OpKind.Addr
-        haddr.operand = al_self_field(inner.ident, span)
-        let hresume: *AlBlock = al_new_block(a)
-        al_goto(a, hresume, span)
-        a.cur = hresume
-        al_emit(a, al_if(al_poll_not_ready(al_call(hpoll, haddr, span)), al_poll_pending_stmt(span), span))
-        if held.f.return_type == TypeKind.Void
-            if d.kind == DestKind.Discard
-                return
-            if d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
-                al_ret(a, null, span)
-                return
-            al_no_value(lower.ctx, a, held, span)
-            return
-        al_deliver(a, al_result_of(al_self_field(inner.ident, span), span), d)
-        return
-    # The source's own `Option<T>`: the analysis refused one
-    # no declaration types.
-    let src: *FnDef = al_source_fn(lower, a, inner)
-    var src_ty: StrView = "Option$i32"
-    if src != null and src.return_type_name.ptr != null
-        src_ty = src.return_type_name
-    let answer: StrView = al_numbered("__poll_", k)
-    let polled: *Expr = al_hoist(lower, a, inner)
-    polled.next = null
-    let resume: *AlBlock = al_new_block(a)
-    al_goto(a, resume, span)
-    a.cur = resume
-    al_emit(a, al_decl(answer, TypeKind.Struct, src_ty, polled, true, a.file, span))
-    al_emit(a, al_if(al_poll_source_is_pending(al_ident(answer, span)), al_poll_pending_stmt(span), span))
-    al_deliver(a, al_poll_source_value(al_ident(answer, span)), d)
+    let w: AlAwaited = al_awaited(lower, a, inner)
+    match w.kind
+        AwaitKind.Future =>
+            let fut: StrView = al_numbered("__future_", k)
+            al_set_struct(al_extra(a, fut), al_future_struct_name(w.callee.name))
+            # The user's call, at its own span, builds the future: a private
+            # fn of another file is refused there, and a method's receiver is
+            # lent as the call lends it.  The poll's call is the compiler's own.
+            if inner.kind == ExprKind.Method
+                inner.left = al_hoist(lower, a, inner.left)
+            inner.args = al_hoist_list(lower, a, inner.args)
+            inner.next = null
+            # The field is this await's own: the call builds the future in it.
+            let built: *Stmt = al_assign_self(fut, inner, span)
+            built.fresh_place = true
+            al_emit(a, built)
+            al_resume_future(lower, a, w.callee, fut, d, span)
+        AwaitKind.Held =>
+            # `await p`, p a held future (R79): its future already lives in a
+            # field of ours (`self.p`), so the resume state polls it in place;
+            # one already finished answers true at once and only its
+            # `__result` is read.
+            al_resume_future(lower, a, w.callee, inner.ident, d, span)
+        AwaitKind.Untyped =>
+            al_untyped_receiver(lower.ctx, a, aw)
+        AwaitKind.Source =>
+            # The resume state asks the source again at each poll; its
+            # `Option<T>` is matched where it is asked.
+            let polled: *Expr = al_hoist(lower, a, inner)
+            polled.next = null
+            let resume: *AlBlock = al_new_block(a)
+            al_goto(a, resume, span)
+            a.cur = resume
+            let unit_return: bool = d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
+            if d.kind == DestKind.Discard or unit_return
+                al_emit(a, al_ready_stmt(polled, k, span))
+                if unit_return
+                    al_ret(a, null, span)
+            else
+                al_deliver(a, al_ready_value(polled, k, span), d)
+
+# `v` as a statement, for a value nobody reads: null when it has no effect.
+# An `if` or `match` becomes the statement of that shape, as the source has
+# one where a value is not wanted: its arms need not agree on a type, an `if`
+# needs no `else`, and an arm's own value is run for its effect the same way.
+fn al_for_effect(v: *Expr) -> *Stmt
+    match v.kind
+        ExprKind.IntLit | ExprKind.Member | ExprKind.Ident => return null
+        ExprKind.If =>
+            let then_arm: *MatchArm = v.args as *MatchArm
+            let s: *Stmt = al_stmt(StmtKind.If, v.span)
+            s.if_cond = v.left
+            s.if_then = al_arm_for_effect(then_arm)
+            if s.if_then == null
+                s.if_then = al_pass(v.span)
+            if then_arm.next != null
+                s.if_else = al_arm_for_effect(then_arm.next)
+            return s
+        ExprKind.Match =>
+            var arm: *MatchArm = v.args as *MatchArm
+            while arm != null
+                arm.body_stmts = al_arm_for_effect(arm)
+                arm.body = null
+                arm.is_pass = true
+                arm = arm.next
+            let s: *Stmt = al_stmt(StmtKind.Match, v.span)
+            s.if_cond = v.left
+            s.if_then = v.args as *Stmt
+            return s
+        _ => pass
+    al_expr_stmt(v)
+
+# An arm's statements, then its value for its effect.
+fn al_arm_for_effect(arm: *MatchArm) -> *Stmt
+    if arm.body == null or arm.is_pass
+        return arm.body_stmts
+    arm.body.next = null
+    al_append(arm.body_stmts, al_for_effect(arm.body))
 
 fn al_deliver(a: *AlFn, v: *Expr, d: *AlDest)
     v.next = null
     match d.kind
         Discard =>
-            # A value nobody reads: kept only for its effects.
-            if v.kind != ExprKind.IntLit and v.kind != ExprKind.Member and v.kind != ExprKind.Ident
-                al_emit(a, al_expr_stmt(v))
+            al_emit_all(a, al_for_effect(v))
         Return =>
             if a.f.return_type == TypeKind.Void
                 var discard: AlDest = al_dest(DestKind.Discard, v.span)
                 al_deliver(a, v, @discard)
             al_ret(a, v, v.span)
-        Field => al_emit(a, al_assign_self(d.name, v, d.span))
+        Field =>
+            al_emit(a, al_assign_self(d.name, v, d.span))
+            if ao_slot(a, d.name).is_some()
+                al_emit(a, ao_set_live(d.name, d.span))
+        Put =>
+            match ao_slot(a, d.name)
+                Some(slot) => al_emit_all(a, ao_put_self(a.lower, slot, v, d.span))
+                None => pass
         ResultField =>
             # A Ready's value store on its own; the defers and the finish follow.
-            al_emit(a, al_assign_self("__result", v, d.span))
+            al_emit_all(a, ao_store_result(a, v, d.span))
         Assign =>
             let s: *Stmt = al_copy_stmt(d.stmt)
             s.assign_value = v
@@ -2384,7 +1591,13 @@ fn al_for_type(lower: *AsyncLower, a: *AlFn, s: *Stmt, l: *AlLocal) -> bool
 fn al_lower_for(lower: *AsyncLower, a: *AlFn, s: *Stmt)
     let span: SrcSpan = s.span
     if s.for_end == null
-        al_unplaced(lower.ctx, a, "a `for` over an iterable", al_culprit(s))
+        if al_await_in_stmt(s).is_some()
+            al_unplaced(lower.ctx, a, "a `for` over an iterable", al_culprit(s))
+            return
+        # Its iterator is no field, so it is never split into states: it
+        # runs whole, and a `return` in it leaves by al_leave_loop.
+        s.next = null
+        al_emit_all(a, al_rw_stmt(lower, a, s))
         return
     var t: AlLocal
     if not al_for_type(lower, a, s, @t)
@@ -2440,47 +1653,19 @@ fn al_lower_for(lower: *AsyncLower, a: *AlFn, s: *Stmt)
     al_goto(a, head, span)
     a.cur = exit_b
 
-# Does an arm of a `match` await, jump out of the loop `lp`, or return while
-# a defer is active?
+# Does an arm of a `match` await, jump out of the loop `lp`, or return from
+# inside a loop of its own while a defer is active?
 fn al_arms_need(a: *AlFn, arm: *MatchArm, lp: *AlLoop) -> bool
-    if al_await_in_arms(arm) != null
+    if al_await_in_arms(arm).is_some()
         return true
-    if lp != null and al_jump_in_arms(arm) != null
+    if lp != null and al_jump_in_arms(arm).is_some()
         return true
-    if a.defers != null and al_return_in_arms(arm)
+    # A return where a defer is active goes round to the state that runs
+    # them (al_ready_in_place), which it reaches from anywhere but inside a
+    # loop the arm would run whole.
+    if (a.defers != null or a.slots) and al_return_in_arms(arm, ReturnScan.InLoop)
         return true
     false
-
-fn al_hide(a: *AlFn, name_sv: StrView)
-    let r: *AlRename = compile_new<AlRename>()
-    r.name = name_sv
-    r.next = a.renames
-    a.renames = r
-
-# The names `arm`'s pattern binds, hidden from the rewrite (they are the
-# arm's, not a field or a `for` var); how many.  A bare name may be a unit
-# variant (`None`), which ritz0's parser can't tell either: it counts.
-# ritz0's _pattern_names.
-fn al_arm_names(a: *AlFn, arm: *MatchArm) -> i32
-    if arm.pattern_kind == PatKind.Ident and arm.qualifier.ptr == null
-        al_hide(a, arm.pattern_name)
-        return 1
-    if arm.pattern_kind != PatKind.Variant
-        return 0
-    if arm.pattern_binds == null
-        if arm.pattern_inner_kind != PatKind.Ident
-            return 0
-        al_hide(a, arm.pattern_inner_name)
-        return 1
-    var n: i32 = 0
-    var t: *TupleName = arm.pattern_binds
-    while t != null
-        let c0: u8 = *(t.name.ptr)
-        if t.name.len != 1 or c0 != '_'   # `_`: a wildcard slot
-            al_hide(a, t.name)
-            n += 1
-        t = t.next
-    n
 
 fn al_copy_arm(arm: *MatchArm) -> *MatchArm
     let c: *MatchArm = compile_new<MatchArm>()
@@ -2519,6 +1704,36 @@ fn al_rematch(arms: *MatchArm, scrut: *Expr, sel: i32, body: *Stmt, entries: **A
     s.if_then = head as *Stmt
     s
 
+# An arm of a match that owns its scrutinee is entered: what it binds is a
+# field of the future from here, read through its rename, and a binding the
+# arm does not move away is dropped where the arm ends.
+fn al_enter_arm(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, span: SrcSpan)
+    let binds: *AlBind = match ao_arm(a, arm)
+        Some(rec) => rec.binds
+        None => null
+    # What the pattern leaves unnamed outlives what it names.
+    al_keep_binds(lower, a, binds, true, span)
+    al_keep_binds(lower, a, binds, false, span)
+    ao_enter_arm(a, arm)
+
+# The `held` ones of `binds`, or the named ones, become fields of the
+# future, each slot dropped where the arm ends.
+fn al_keep_binds(lower: *AsyncLower, a: *AlFn, binds: *AlBind, held: bool, span: SrcSpan)
+    var b: *AlBind = binds
+    while b != null
+        if b.held == held
+            let l: *AlLocal = b.local
+            if a.extra == null
+                a.extra = l
+            else
+                var last: *AlLocal = a.extra
+                while last.next != null
+                    last = last.next
+                last.next = l
+            if l.slot
+                al_add_defer(a, ao_drop_self(lower, l, span))
+        b = b.next
+
 # A `match` whose arms await, or jump out of the loop: each arm is a
 # state, entered by matching the scrutinee once.  ritz0's
 # _CfgBuilder._lower_match.
@@ -2532,6 +1747,15 @@ fn al_rematch(arms: *MatchArm, scrut: *Expr, sel: i32, body: *Stmt, entries: **A
 #     __match_K = scrutinee
 #     match __match_K { p0 => -> A0, p1 => -> A1 }
 #   A1: match __match_K { p0 => {}, p1 => { ...A1's statements } }
+#
+# A match that owns its scrutinee, a move-only value (async_slot), matches it
+# once, as an ordinary fn does: each arm moves what it binds into fields.
+#
+#     match scrutinee { p0(v) => { __bind$N = v; -> A0 }, p1 => -> A1 }
+#   A0: ...A0's statements, `v` read as __bind$N; __bind$N dropped, if live
+#
+# What a pattern leaves unnamed of such a scrutinee is bound and kept too,
+# so that it is dropped where the match ends, not where it is entered.
 fn al_lower_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, d: *AlDest,
                   lp: *AlLoop, span: SrcSpan)
     var binds: i32 = 0
@@ -2539,17 +1763,27 @@ fn al_lower_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, d
     let saved: *AlRename = a.renames
     var cur: *MatchArm = arms
     while cur != null
-        binds += al_arm_names(a, cur)
+        binds += al_arm_scope(lower, a, cur, null)
         narms += 1
         cur = cur.next
     a.renames = saved
+    # A match that owns its scrutinee moves what an arm binds into fields of
+    # its own as it is entered: no state matches it again.
+    let own: bool = ao_arm(a, arms).is_some()
+    if own
+        binds = 0
     # Its type is told before the hoist rewrites it.
+    var st: AlScrut
+    var told: *AlScrut = null
+    if al_scrut(lower, a, scrut, @st)
+        told = @st
     var t: AlLocal
     var typed: bool = false
     if binds > 0
         typed = al_infer(lower, a, scrut, @t)
     let at: SrcSpan = scrut.span
-    var sc: *Expr = al_hoist(lower, a, scrut)
+    let through: TypeKind = al_scrut_ref(a, scrut)
+    var sc: *Expr = al_reborrow(al_hoist(lower, a, scrut), through)
     sc.next = null
     var field: StrView = strview_empty()
     if binds > 0
@@ -2566,6 +1800,7 @@ fn al_lower_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, d
         x.ty = t.ty
         x.type_name = t.type_name
         x.pointee = t.pointee
+        x.ref_inner = t.ref_inner
         x.inner_pointee = t.inner_pointee
         x.inner_ref = t.inner_ref
         x.unsupported = t.unsupported
@@ -2577,7 +1812,45 @@ fn al_lower_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, d
         *(entries + j) = al_new_block(a)
         j += 1
     let join: *AlBlock = al_new_block(a)
-    al_emit(a, al_rematch(arms, sc, -1, null, entries, span))
+    let kept: Option<*AlLocal> = if own then ao_whole_hold(a, arms) else None
+    if kept.is_some()
+        let whole: *AlLocal = kept.unwrap()
+        # The `_` arm keeps the whole value where it is: it is stored first,
+        # and taken out again only when another arm's pattern is the one.
+        al_emit(a, al_assign_self(whole.name, sc, span))
+        al_emit(a, ao_set_live(whole.name, span))
+        let takes: *AlBlock = al_new_block(a)
+        let found: **AlBlock = compile_new_n<*AlBlock>(narms as i64)
+        j = 0
+        cur = arms
+        while cur != null
+            *(found + j) = takes
+            if cur.pattern_kind == PatKind.Wildcard
+                *(found + j) = *(entries + j)
+            j += 1
+            cur = cur.next
+        let probe: *Stmt = al_rematch(arms, al_self_field(whole.name, span), -1, null, found, span)
+        var looked: *MatchArm = probe.if_then as *MatchArm
+        cur = arms
+        while cur != null
+            ao_arm_unbound(a, cur, looked)
+            looked = looked.next
+            cur = cur.next
+        al_emit(a, probe)
+        al_emit(a, al_stmt(StmtKind.Continue, span))
+        al_close(a)
+        a.cur = takes
+        sc = ao_take_self(lower, whole, span)
+    let dispatch: *Stmt = al_rematch(arms, sc, -1, null, entries, span)
+    if own
+        var made: *MatchArm = dispatch.if_then as *MatchArm
+        cur = arms
+        while cur != null
+            made.body_stmts = ao_arm_stores(a, cur, made.body_stmts, span)
+            ao_arm_pattern(a, cur, made)
+            made = made.next
+            cur = cur.next
+    al_emit(a, dispatch)
     al_emit(a, al_stmt(StmtKind.Continue, span))
     al_close(a)
     j = 0
@@ -2585,8 +1858,16 @@ fn al_lower_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, d
     while cur != null
         let first: i32 = a.nblocks
         a.cur = *(entries + j)
-        let named: i32 = al_arm_names(a, cur)
+        let outer: *AlDefer = a.defers
+        var named: i32 = 0
+        if own
+            al_enter_arm(lower, a, cur, span)
+        else
+            named = al_arm_scope(lower, a, cur, told)
         al_lower_arm(lower, a, cur, d, lp)
+        if a.cur != null
+            al_run_defers(a, outer)
+        a.defers = outer
         a.renames = saved
         if a.cur != null
             al_goto(a, join, span)
@@ -2627,8 +1908,7 @@ fn al_lower_tail(lower: *AsyncLower, a: *AlFn, s: *Stmt, d: *AlDest, lp: *AlLoop
         return
     if s.kind == StmtKind.Match and not al_arms_need(a, s.if_then as *MatchArm, lp)
         # Its arms' values go to `d` in place (its scrutinee's awaits first).
-        s.if_cond = al_hoist(lower, a, s.if_cond)
-        al_rw_arms(lower, a, s.if_then as *MatchArm)
+        s.if_cond = al_hoist_match(lower, a, s.if_cond, s.if_then as *MatchArm)
         let open: i32 = al_deliver_arms(a, s.if_then as *MatchArm, d)
         al_emit(a, s)
         if d.kind == DestKind.Return and a.cur != null
@@ -2669,13 +1949,25 @@ fn al_lower_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, lp: *AlLoop)
     if k == StmtKind.Defer
         # Nothing runs at the `defer`: its body runs at each exit of this
         # block, which al_run_defers places on every edge.
-        let aw: *Expr = al_await_in_stmts(s.while_body)
-        if aw != null
-            var m: String = string_new()
-            m.push_str("`await` inside a `defer` in an async fn is not supported yet (AGAST #4013)")
-            al_refuse(lower.ctx, a, @&m, aw.span)
-            return
+        match al_await_in_stmts(s.while_body)
+            Some(aw) =>
+                var m: String = string_new()
+                m.push_str("`await` inside a `defer` in an async fn is not supported yet (AGAST #4013)")
+                al_refuse(lower.ctx, a, @&m, aw.span)
+                return
+            None => pass
         al_add_defer(a, al_rw_stmts(lower, a, s.while_body))
+        return
+    if k == StmtKind.VarDecl and al_is_field(a, s.var_name) and ao_slot(a, s.var_name).is_some()
+        # A slot: its value is stored and its flag set, and the block's exits
+        # drop it while it holds one.  With no value yet it holds none.
+        if s.var_init != null
+            var d: AlDest = al_dest(DestKind.Field, s.span)
+            d.name = s.var_name
+            al_lower_value(lower, a, s.var_init, @d, lp)
+        match ao_slot(a, s.var_name)
+            Some(slot) => al_add_defer(a, ao_drop_self(lower, slot, s.span))
+            None => pass
         return
     if not al_needs(a, s, lp)
         s.next = null
@@ -2689,6 +1981,11 @@ fn al_lower_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, lp: *AlLoop)
             d.name = s.var_name
             al_lower_value(lower, a, s.var_init, @d, lp)
         StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            if al_assigned_slot(a, s) != null
+                var put: AlDest = al_dest(DestKind.Put, s.span)
+                put.name = s.assign_target
+                al_lower_value(lower, a, s.assign_value, @put, lp)
+                return
             al_rw_target(lower, a, s, 1)
             var d: AlDest = al_dest(DestKind.Assign, s.span)
             d.stmt = s
@@ -2726,8 +2023,7 @@ fn al_lower_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, lp: *AlLoop)
                 match k
                     StmtKind.Match =>
                         # Only its scrutinee awaits: the match runs whole, after it.
-                        s.if_cond = al_hoist(lower, a, s.if_cond)
-                        al_rw_arms(lower, a, s.if_then as *MatchArm)
+                        s.if_cond = al_hoist_match(lower, a, s.if_cond, s.if_then as *MatchArm)
                         al_emit(a, s)
                     StmtKind.For =>
                         al_lower_for(lower, a, s)
@@ -2763,21 +2059,36 @@ fn al_field_of(l: *AlLocal) -> *StructField
     f.ptr_pointee = TypeKind.Void
     f.inner_pointee_type = l.inner_pointee
     f.field_inner_ref = l.inner_ref
-    if l.ty == TypeKind.Ref or l.ty == TypeKind.MutRef
-        # As field_new makes a struct's `r: @T` / `r: @&T`, which
-        # lower_ref_fields leaves a `*T`: a struct referent is named, a
-        # primitive one recorded in array_elem_type.  A `name:& T` param is
-        # an `@&T` here.
-        f.field_type = l.ty
-        f.field_mut_ref = l.ty == TypeKind.MutRef
-        f.field_shared_ref = l.ty == TypeKind.Ref
-        f.field_ref_ptr_pointee = TypeKind.Void
-        f.array_elem_type = TypeKind.Void
-        if l.ref_inner == TypeKind.Struct
-            f.field_type_name = l.type_name
-        else
-            f.array_elem_type = l.ref_inner
-        return f
+    match l.ty
+        TypeKind.Ref | TypeKind.MutRef =>
+            # As field_new makes a struct's `r: @T` / `r: @&T`, which
+            # lower_ref_fields leaves a `*T`: a struct referent is named, a
+            # primitive one recorded in array_elem_type.  A `name:& T` param is
+            # an `@&T` here.
+            f.field_type = l.ty
+            f.field_mut_ref = l.ty == TypeKind.MutRef
+            f.field_shared_ref = l.ty == TypeKind.Ref
+            f.field_ref_ptr_pointee = TypeKind.Void
+            f.array_elem_type = TypeKind.Void
+            f.ptr_array = l.ptr_array
+            if l.ptr_array != null
+                return f
+            if l.ref_inner == TypeKind.Struct
+                f.field_type_name = l.type_name
+            else
+                f.array_elem_type = l.ref_inner
+            return f
+        TypeKind.Array =>
+            # As field_new makes a struct's `xs: [N]T`.
+            f.array_size = l.array_size
+            f.array_elem_type = l.elem
+            f.array_elem_pointee = l.elem_pointee
+            f.array_elem_type_name = l.type_name
+            f.array_shape = l.shape
+            f.elem_fn_sig = l.fn_sig
+            return f
+        _ => pass
+    f.fn_sig = l.fn_sig   # a fn pointer's signature; null for any other type
     # As field_new: a struct, or a pointer to one, is named; a primitive
     # pointee is recorded in array_elem_type, which `p + i` strides by.
     match l.ty
@@ -2785,6 +2096,7 @@ fn al_field_of(l: *AlLocal) -> *StructField
             f.field_type_name = l.type_name
         TypeKind.Ptr =>
             f.ptr_pointee = l.pointee
+            f.ptr_array = l.ptr_array
             if l.pointee == TypeKind.Struct
                 f.field_type_name = l.type_name
             else
@@ -2794,19 +2106,10 @@ fn al_field_of(l: *AlLocal) -> *StructField
                 f.field_type_name = l.type_name
     f
 
-# The signature every generated future's header poll fn has: `fn(*u8) -> bool`.
-fn al_poll_sig(orig: *FnDef) -> *FnDef
-    let p: *Param = compile_new<Param>()
-    p.name = "f"
-    p.param_type = TypeKind.Ptr
-    p.param_pointee_type = TypeKind.U8
-    al_fn(orig, strview_empty(), p, TypeKind.Bool, strview_empty(), null)
-
 # `struct <f>$Future { __poll, __state, __result, params in order, the other
 # locals by name }` -- R79's header first, poll fn pointer, then R78's state
 # and result.
 fn al_future_struct(a: *AlFn, name_sv: StrView) -> *StructDef
-    var len: i32 = name_sv.len as i32
     let poll: *StructField = compile_new<StructField>()
     poll.name = "__poll"
     poll.field_type = TypeKind.Ptr
@@ -2856,16 +2159,43 @@ fn al_future_struct(a: *AlFn, name_sv: StrView) -> *StructDef
         last.next = al_field_of(x)
         last = last.next
         x = x.next
+    # Then each slot's live flag.
+    let fields_end: *StructField = last
+    var f: *StructField = head
+    while f != null
+        if ao_own_field(a, f)
+            var flag: AlLocal
+            flag.name = ao_live_name(f.name)
+            al_set_scalar(@flag, TypeKind.Bool)
+            last.next = al_field_of(@flag)
+            last = last.next
+        if f == fields_end
+            f = null
+        else
+            f = f.next
+    # Then the flag of each part of a slot that some mention moves out.
+    var owner: *AlLocal = a.locals
+    while owner != null
+        var part: *AlLocal = owner.parts
+        while part != null
+            if part.part_used
+                var gone: AlLocal
+                gone.name = part.part_flag
+                al_set_scalar(@gone, TypeKind.Bool)
+                last.next = al_field_of(@gone)
+                last = last.next
+            part = part.part_next
+        owner = owner.next
     let s: *StructDef = compile_new<StructDef>()
     s.name = name_sv
     s.fields = head
     s
 
-# `fn <ctor>(params) -> <f>$Future`: `<f>$Future { __poll: <poll>, __state:
-# 0, p: p, .. }`; a local's field is left out, so zero, as ritz0 sets it.
-fn al_constructor(a: *AlFn, name_sv: StrView, fut_sv: StrView, poll_sv: StrView) -> *FnDef
-    let f: *FnDef = a.f
-    let span: SrcSpan = SrcSpan { line: f.line, col: f.col }
+# The async fn `node` made its future's constructor, in place: `fn
+# <f>(params) -> <f>$Future`, whose body is `<f>$Future { __poll: <poll>,
+# __state: 0, p: p, .. }`; a local's field is left out, so zero.
+fn al_make_constructor(a: *AlFn, node: *FnDef, fut_sv: StrView, poll_sv: StrView)
+    let span: SrcSpan = SrcSpan { line: node.line, col: node.col }
     let head: *FieldInit = compile_new<FieldInit>()
     head.name = "__poll"
     head.value = al_ident(poll_sv, span)
@@ -2874,25 +2204,41 @@ fn al_constructor(a: *AlFn, name_sv: StrView, fut_sv: StrView, poll_sv: StrView)
     state.value = al_int(0, span)
     head.next = state
     var last: *FieldInit = state
-    var p: *Param = f.params
+    var p: *Param = node.params
     while p != null
         let fi: *FieldInit = compile_new<FieldInit>()
         fi.name = p.name
         fi.value = al_ident(p.name, span)
-        if p.is_borrow
+        if p.is_borrow or p.is_self_borrow
             # The caller's place, not a copy of its value.
             fi.value = al_unary(OpKind.AddrMut, fi.value)
         last.next = fi
         last = fi
+        if ao_slot(a, p.name).is_some()
+            # It holds the argument from the start.
+            let live: *FieldInit = compile_new<FieldInit>()
+            live.name = ao_live_name(p.name)
+            live.value = al_true(span)
+            last.next = live
+            last = live
         p = p.next
     let lit: *Expr = al_expr(ExprKind.StructLit, span)
     lit.ident = fut_sv
     lit.args = head as *Expr
-    al_fn(f, name_sv, f.params, TypeKind.Struct, fut_sv, al_expr_stmt(lit))
+    node.body = al_expr_stmt(lit)
+    node.return_type = TypeKind.Struct
+    node.return_type_name = fut_sv
+    node.is_async = false
 
 # The body with an await, as states; state 0 is its entry.
 fn al_lower_body(lower: *AsyncLower, a: *AlFn, span: SrcSpan)
     a.cur = al_new_block(a)
+    # A slot param's scope is the body: every exit drops it, after the locals.
+    var l: *AlLocal = a.locals
+    while l != null
+        if l.is_param and l.slot
+            al_add_defer(a, ao_drop_self(lower, l, span))
+        l = l.next
     var d: AlDest = al_dest(DestKind.Return, span)
     al_lower_list(lower, a, a.f.body, @d, null)
     if a.cur != null
@@ -2908,6 +2254,15 @@ fn al_poll(lower: *AsyncLower, a: *AlFn, name_sv: StrView, fut_sv: StrView) -> *
         # always finishes in this call, so mark it done before it runs (R79):
         # a later poll answers true at once, without running the body again.
         body = al_ready_tail(a, al_rw_stmts(lower, a, f.body), span)
+        # A slot param becomes a local of the poll, the emitter's to move and
+        # drop: the body runs whole, in this call.
+        var l: *AlLocal = a.locals
+        while l != null
+            if l.loaded
+                let load: *Stmt = ao_load(lower, a, l, span)
+                load.next = body
+                body = load
+            l = l.next
         let fin: *Stmt = al_assign_self("__state", al_pending(span), span)
         fin.next = body
         body = fin
@@ -2920,25 +2275,25 @@ fn al_poll(lower: *AsyncLower, a: *AlFn, name_sv: StrView, fut_sv: StrView) -> *
     guard.next = body
     body = guard
     let self_p: *Param = compile_new<Param>()
-    self_p.name = "self"
+    self_p.name = AL_SELF
     self_p.param_type = TypeKind.Ptr
     self_p.param_type_name = fut_sv
     self_p.param_pointee_type = TypeKind.Struct
     self_p.name_span = span
     let poll: *FnDef = al_fn(f, name_sv, self_p, TypeKind.Bool, strview_empty(), body)
-    # A private async fn is refused once, at the call of its constructor:
-    # cc_private skips a fn with no file.  (Not from_generated, which would
-    # make a pub poll weak_odr.)  A local poll's file is the input's anyway.
-    poll.def_file = strview_empty()
+    poll.inst_site = f.inst_site
     poll
 
 # Analyse async fn `f`; 0, or the errors it reported.
 fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     let f: *FnDef = a.f
     var res: AlLocal
+    # open #7256: `__result` is a field of the shapes al_set_ret knows.
     if f.return_type != TypeKind.Void and not al_set_ret(@res, f)
-        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", f.name, "`'s result type in a future: an array, reference or fn type")
+        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", fn_display_name(f), "`'s result type in a future: an array, reference or fn type")
         return 1
+    al_note_placeholders(lower.ctx, f.body)
+    al_name_locals(f)
     var p: *Param = f.params
     while p != null
         al_local_of_param(a, p)
@@ -2951,13 +2306,18 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     if a.npoints > 0
         # Which locals may stay poll locals rather than future fields.
         al_mark_walk_stmts(a, f.body, 0)
+    ao_mark(lower, a)
+    ao_plan(lower, a)
+    if a.errs > 0
+        return a.errs
     if a.npoints == 0
         # Only the params are fields.
         var errs: i32 = 0
         var l: *AlLocal = a.locals
         while l != null
+            # open #7256: no field shape yet for these two.
             if l.is_param and l.unsupported
-                diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: an array, reference or fn type")
+                diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: a reference to a pointer, or a local pointer to an array")
                 errs += 1
             l = l.next
         return errs
@@ -2969,7 +2329,7 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
         m.push_str("cannot infer the type of `")
         m.push_span(Span<u8> { ptr: s.var_name.ptr, len: (s.var_name.len) as i64 })
         m.push_str("`, which `")
-        m.push_span(Span<u8> { ptr: f.name.ptr, len: (f.name.len) as i64 })
+        m.push_str(fn_display_name(f))
         m.push_str("`'s future holds across an `await`: give `")
         m.push_span(Span<u8> { ptr: s.var_name.ptr, len: (s.var_name.len) as i64 })
         m.push_str("` a type (`let ")
@@ -2980,478 +2340,157 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     var errs: i32 = 0
     var l: *AlLocal = a.locals
     while l != null
+        # open #7256: no field shape yet for these two.
         if l.unsupported
-            diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: an array, reference or fn type")
+            diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: a reference to a pointer, or a local pointer to an array")
+            errs += 1
+        else if l.ty == TypeKind.Array and l.elem == TypeKind.Struct and al_is_field(a, l.name) and ao_move_only(lower, l.type_name)
+            # open #7256: a slot holds one struct or enum; an array of them
+            # would be dropped with the future, not where its block ends.
+            diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet keep `", l.name, "`, an array of move-only elements, across an `await`: its elements would be dropped with the future, not where its block ends")
             errs += 1
         l = l.next
     errs
 
-# Lower async fn `f`: its future struct joins m's structs, and its
-# constructor and poll (and for `main`, the sync wrapper) take its place in
-# the fn list, after `prev` (null: at the head).  0, or the errors reported.
-fn al_lower_fn(lower: *AsyncLower, m: *Module, prev: *FnDef, f: *FnDef) -> i32
-    var a: AlFn
-    al_fn_init(lower, @a, f, 0)
-    if f.type_params != null
-        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "async fn '", f.name, "' is generic, which ritz1 can't lower to a state machine")
-        return 1
-    # Each `?` the match it stands for, whose `return` the state machine
-    # makes the future's Ready: before the analysis, so its
-    # binders and any await in its operand are seen.
-    al_lower_tries(f)
-    let errs: i32 = al_analyse(lower, @a)
-    if errs > 0
-        return errs
-    let fut: StrView = al_future_struct_name(f.name)
-    let poll_name: StrView = al_poll_fn_name(f.name)
+# Async fn `g`, readied for the lowering: each `?` the match it stands for,
+# whose `return` the state machine makes the future's Ready (before the
+# analysis, so its binders and any await in its operand are seen), then its
+# locals and awaits.  0, or the errors it reported.
+fn al_prepare(lower: *AsyncLower, g: *AlAsync) -> i32
+    let a: *AlFn = compile_new<AlFn>()
+    al_fn_init(lower, a, g.f, 0)
+    a.owner = al_owner_of(g)
+    a.entry = g
+    g.a = a
+    diag_enter_fn(lower.ctx, g.f)
+    al_lower_tries(g.f)
+    al_analyse(lower, a)
+
+fn module_append_impl(m: *Module, ib: *ImplBlock)
+    if m.impls == null
+        m.impls = ib
+        return
+    var last: *ImplBlock = m.impls
+    while last.next != null
+        last = last.next
+    last.next = ib
+
+fn module_append_struct(m: *Module, st: *StructDef)
+    if m.structs == null
+        m.structs = st
+        return
+    var last: *StructDef = m.structs
+    while last.next != null
+        last = last.next
+    last.next = st
+
+# Lower async fn `g`: its future struct joins the module's structs, the fn
+# itself becomes the future's constructor where it stands (a method stays in
+# its impl), and its poll (and for `main`, the sync wrapper) joins the fns.
+# 0, or the errors reported.
+fn al_lower_fn(lower: *AsyncLower, g: *AlAsync) -> i32
+    let m: *Module = lower.module
+    let a: *AlFn = g.a
+    let node: *FnDef = g.f
+    diag_enter_fn(lower.ctx, node)
+    # The declaration as written: an await of this fn lowered after it reads
+    # its result type there, and the poll is made from it.
+    let decl: *FnDef = compile_new<FnDef>()
+    *decl = *node
+    g.f = decl
+    a.f = decl
+    let fut: StrView = al_future_struct_name(g.name)
+    let poll_name: StrView = al_poll_fn_name(g.name)
     # The poll first: its state machine adds fields to the future.
-    let poll: *FnDef = al_poll(lower, @a, poll_name, fut)
+    let poll: *FnDef = al_poll(lower, a, poll_name, fut)
     if a.errs > 0
         return a.errs
-    let st: *StructDef = al_future_struct(@a, fut)
-    var sl: *StructDef = m.structs
-    if sl == null
-        m.structs = st
-    else
-        while sl.next != null
-            sl = sl.next
-        sl.next = st
-    let is_main: bool = al_eq(f.name, "main")
-    var ctor: *FnDef = null
-    if is_main
-        ctor = al_constructor(@a, "__main_future", fut, poll_name)
-    else
-        ctor = al_constructor(@a, f.name, fut, poll_name)
-    ctor.next = poll
-    poll.next = f.next
-    if is_main
-        let span: SrcSpan = SrcSpan { line: f.line, col: f.col }
-        let tail: DriveTail = if f.return_type == TypeKind.Void then DriveTail.ExitZero else DriveTail.FutureResult
-        let body: *Stmt = al_drive_body("__main_future", null, fut, poll_name, tail, span)
-        let wrapper: *FnDef = al_fn(f, "main", null, TypeKind.I32, strview_empty(), body)
+    poll.poll_of = node
+    poll.poll_owner = g.owner
+    module_append_struct(m, al_future_struct(a, fut))
+    al_make_constructor(a, node, fut, poll_name)
+    match ao_drop_impl(lower, a, fut)
+        Some(drops) => module_append_impl(m, drops)
+        None => pass
+    module_append_fn(m, poll)
+    if g.owner.len == 0 and al_eq(decl.name, "main")
+        node.name = "__main_future"
+        let span: SrcSpan = SrcSpan { line: decl.line, col: decl.col }
+        let tail: DriveTail = if decl.return_type == TypeKind.Void then DriveTail.ExitZero else DriveTail.FutureResult
+        let body: *Stmt = al_drive_body(lower, decl, al_call("__main_future", null, span), fut, poll_name, tail, span)
+        let wrapper: *FnDef = al_fn(decl, "main", null, TypeKind.I32, strview_empty(), body)
         wrapper.is_pub = true
-        poll.next = wrapper
-        wrapper.next = f.next
-    if prev == null
-        m.functions = ctor
-    else
-        prev.next = ctor
+        module_append_fn(m, wrapper)
     0
 
 # ---------------------------------------------------------------------------
-# LANGUAGE_SPEC §16.2: a bare call to an async fn
+# An await outside an async fn
 # ---------------------------------------------------------------------------
-
-fn al_prim_name(t: TypeKind) -> StrView
-    match t
-        TypeKind.I8 =>
-            return "i8"
-        TypeKind.I16 =>
-            return "i16"
-        TypeKind.I32 =>
-            return "i32"
-        TypeKind.I64 =>
-            return "i64"
-        TypeKind.U8 =>
-            return "u8"
-        TypeKind.U16 =>
-            return "u16"
-        TypeKind.U32 =>
-            return "u32"
-        TypeKind.U64 =>
-            return "u64"
-        TypeKind.Bool =>
-            return "bool"
-        TypeKind.F32 =>
-            return "f32"
-        TypeKind.F64 =>
-            return "f64"
-        _ => pass
-    strview_empty()
-
-# A let's written type, as ritz0 formats it in the message.
-fn al_push_type(m: @&String, s: *Stmt)
-    let t: TypeKind = s.var_declared_type
-    match t
-        TypeKind.Struct =>
-            m.push_span(Span<u8> { ptr: s.var_type_name.ptr, len: (s.var_type_name.len) as i64 })
-            return
-        TypeKind.Ptr =>
-            m.push_str("*")
-            if s.var_pointee_type == TypeKind.Struct
-                m.push_span(Span<u8> { ptr: s.var_type_name.ptr, len: (s.var_type_name.len) as i64 })
-                return
-            let pn: StrView = al_prim_name(s.var_pointee_type)
-            if pn.ptr != null
-                m.push_span(Span<u8> { ptr: (pn.ptr), len: (pn.len) as i64 })
-            return
-        _ => pass
-    let n: StrView = al_prim_name(t)
-    if n.ptr != null
-        m.push_span(Span<u8> { ptr: (n.ptr), len: (n.len) as i64 })
-
-fn al_bare_call_error(ctx: @&ParseCtx, file: StrView, call: *Expr)
-    var m: String = string_new()
-    m.push_str("calling async fn `")
-    m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
-    m.push_str("` without `await` builds its future and drops it; its body never runs: write `await ")
-    m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
-    m.push_str("(...)`")
-    diag_error_buf(ctx, file, call.span, @m)
-
-fn al_typed_let_error(ctx: @&ParseCtx, file: StrView, s: *Stmt, call: *Expr)
-    var m: String = string_new()
-    m.push_str("`")
-    m.push_span(Span<u8> { ptr: s.var_name.ptr, len: (s.var_name.len) as i64 })
-    m.push_str("` is declared `")
-    al_push_type(@&m, s)
-    m.push_str("` but `")
-    m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
-    m.push_str("(...)` is an async fn call, which without `await` is its future: write `await ")
-    m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
-    m.push_str("(...)`")
-    diag_error_buf(ctx, file, s.span, @m)
-
-# The bare async calls of a statement list.  `value` is 1 when the list's
-# last statement is the value of its fn (a `-> T` fn's tail, or an arm of one).
-fn al_bare_stmts(lower: *AsyncLower, file: StrView, s: *Stmt, value: i32) -> i32
-    var errs: i32 = 0
-    var cur: *Stmt = s
-    while cur != null
-        let tail: i32 = (value == 1 and cur.next == null) as i32
-        let k: StmtKind = cur.kind
-        match k
-            StmtKind.Expr =>
-                if tail == 0 and al_call_of_async(lower, cur.expr) != null
-                    al_bare_call_error(lower.ctx, file, cur.expr)
-                    errs += 1
-                else if cur.expr != null and (cur.expr.kind == ExprKind.If or cur.expr.kind == ExprKind.Match)
-                    errs += al_bare_arms(lower, file, cur.expr.args as *MatchArm, tail)
-            StmtKind.VarDecl =>
-                let g: *AlAsync = al_call_of_async(lower, cur.var_init)
-                if g != null and cur.var_declared_type != TypeKind.Void
-                    let fut: StrView = al_future_struct_name(g.name)
-                    # R79: a by-value `Future` is Sema's refusal, at the name.
-                    let byval_future: i32 = (cur.var_declared_type == TypeKind.Struct and al_eq(cur.var_type_name, "Future")) as i32
-                    if byval_future == 0
-                        if cur.var_declared_type != TypeKind.Struct or not al_eq(cur.var_type_name, fut)
-                            al_typed_let_error(lower.ctx, file, cur, cur.var_init)
-                            errs += 1
-            StmtKind.If =>
-                errs += al_bare_stmts(lower, file, cur.if_then, tail)
-                errs += al_bare_stmts(lower, file, cur.if_else, tail)
-            StmtKind.Match =>
-                errs += al_bare_arms(lower, file, cur.if_then as *MatchArm, tail)
-            StmtKind.While | StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-                errs += al_bare_stmts(lower, file, cur.while_body, 0)
-            StmtKind.For =>
-                errs += al_bare_stmts(lower, file, cur.for_body, 0)
-            _ => pass
-        cur = cur.next
-    errs
-
-fn al_bare_arms(lower: *AsyncLower, file: StrView, arm: *MatchArm, value: i32) -> i32
-    var errs: i32 = 0
-    var cur: *MatchArm = arm
-    while cur != null
-        errs += al_bare_stmts(lower, file, cur.body_stmts, (value == 1 and cur.body == null) as i32)
-        cur = cur.next
-    errs
-
-fn al_bare_fn(lower: *AsyncLower, f: *FnDef) -> i32
-    if not f.is_local or f.body == null
-        return 0
-    al_bare_stmts(lower, lower.path, f.body, (f.return_type != TypeKind.Void) as i32)
 
 # Awaits in a sync fn: polled to completion in place.
 # Answers the errors it reported (a poll source awaited there).
-fn al_sync_fn(lower: *AsyncLower, f: *FnDef) -> i32
-    if f.body == null
+fn al_sync_fn(lower: *AsyncLower, f: *FnDef, owner: StrView) -> i32
+    if f.body == null or f.type_params != null or al_await_in_stmts(f.body).is_none()
         return 0
     var a: AlFn
     al_fn_init(lower, @a, f, 1)
-    # Its locals, so `await p` (p a held future, R79) knows p's future type.
-    al_an_stmts(lower, @a, f.body, 1)
+    a.owner = if owner.len > 0 then owner else al_instance_owner(f)
+    diag_enter_fn(lower.ctx, f)
+    # Its params and locals: what types a method's receiver, and tells
+    # `await p` (p a held future, R79) p's future type.
+    al_fn_locals(lower, @a)
     f.body = al_rw_stmts(lower, @a, f.body)
     a.errs
-
-# R79: the built-in `Future`, "some async fn's future", which only a
-# reference can hold.  It is the futures' one header field, the poll fn
-# pointer, so any `NAME$Future` fits an `@&Future` slot (Sema); and
-# `future_poll(f: @&Future)` calls that header fn on the future f names.
-#
-# Only a module that names `Future` or calls `future_poll` gets them: the
-# AST is otherwise exactly the source's, which the Sema probes compare.
-fn al_future_name(name: StrView) -> bool
-    al_eq(name, "Future")
-
-# 1 when `e` or anything under it calls `future_poll`.
-fn al_future_call(e: *Expr) -> bool
-    if e == null
-        return false
-    let k: ExprKind = e.kind
-    if k == ExprKind.Call
-        if e.func_name.ptr != null and e.func_name.len == 11
-            if al_eq(e.func_name, "future_poll")
-                return true
-    var r: bool = false
-    match k
-        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            r = al_future_call(e.left)
-            if not r
-                r = al_future_call(e.right)
-        ExprKind.Unary =>
-            r = al_future_call(e.operand)
-        ExprKind.Call | ExprKind.Method =>
-            if k == ExprKind.Method or e.func_name.ptr == null
-                r = al_future_call(e.left)
-            var arg: *Expr = e.args
-            while arg != null and not r
-                r = al_future_call(arg)
-                arg = arg.next
-        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            r = al_future_call(e.left)
-        ExprKind.If | ExprKind.Match =>
-            r = al_future_call(e.left)
-            var arm: *MatchArm = e.args as *MatchArm
-            while arm != null and not r
-                r = al_future_call(arm.body)
-                arm = arm.next
-        ExprKind.StructLit =>
-            var fi: *FieldInit = e.args as *FieldInit
-            while fi != null and not r
-                r = al_future_call(fi.value)
-                fi = fi.next
-        ExprKind.ArrayLit =>
-            var el: *Expr = e.args
-            while el != null and not r
-                r = al_future_call(el)
-                el = el.next
-        _ => pass
-    r
-
-fn al_future_stmts(s: *Stmt) -> bool
-    var cur: *Stmt = s
-    while cur != null
-        if al_future_stmt(cur)
-            return true
-        cur = cur.next
-    false
-
-# A statement's written `Future` slots and `future_poll` calls, its own and
-# its children's.
-fn al_future_stmt(s: *Stmt) -> bool
-    let k: StmtKind = s.kind
-    match k
-        StmtKind.VarDecl =>
-            if al_future_name(s.var_type_name)
-                return true
-            if s.var_array != null and al_future_name(s.var_array.name)
-                return true
-            return al_future_call(s.var_init)
-        StmtKind.Expr =>
-            return al_future_call(s.expr)
-        StmtKind.Return =>
-            return al_future_call(s.return_value)
-        StmtKind.If =>
-            if al_future_call(s.if_cond) or al_future_stmts(s.if_then)
-                return true
-            return al_future_stmts(s.if_else)
-        StmtKind.While =>
-            if al_future_call(s.while_cond)
-                return true
-            return al_future_stmts(s.while_body)
-        StmtKind.For =>
-            if al_future_call(s.for_start) or al_future_call(s.for_end)
-                return true
-            return al_future_stmts(s.for_body)
-        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            return al_future_stmts(s.while_body)
-        StmtKind.Match =>
-            if al_future_call(s.if_cond)
-                return true
-            var arm: *MatchArm = s.if_then as *MatchArm
-            while arm != null
-                if al_future_call(arm.body) or al_future_stmts(arm.body_stmts)
-                    return true
-                arm = arm.next
-            return false
-        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
-            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
-                if al_future_call(s.if_cond)
-                    return true
-            if k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
-                if al_future_call(s.while_cond)
-                    return true
-            return al_future_call(s.assign_value)
-        StmtKind.Assert =>
-            return al_future_call(s.if_cond)
-        _ => pass
-    false
-
-fn al_future_fn(f: *FnDef) -> bool
-    if al_future_name(f.return_type_name)
-        return true
-    if f.ret_array_param != null and al_future_name(f.ret_array_param.param_type_name)
-        return true
-    var p: *Param = f.params
-    while p != null
-        if al_future_name(p.param_type_name)
-            return true
-        p = p.next
-    al_future_stmts(f.body)
-
-fn al_future_used(m: *Module) -> bool
-    var st: *StructDef = m.structs
-    while st != null
-        var fld: *StructField = st.fields
-        while fld != null
-            if al_future_name(fld.field_type_name) or al_future_name(fld.array_elem_type_name)
-                return true
-            fld = fld.next
-        st = st.next
-    var g: *GlobalVarDef = m.globals
-    while g != null
-        if al_future_name(g.type_name) or al_future_name(g.array_elem_type_name)
-            return true
-        g = g.next
-    var f: *FnDef = m.functions
-    while f != null
-        if al_future_fn(f)
-            return true
-        f = f.next
-    var ib: *ImplBlock = m.impls
-    while ib != null
-        var method: *FnDef = ib.methods
-        while method != null
-            if al_future_fn(method)
-                return true
-            method = method.next
-        ib = ib.next
-    false
-
-fn al_inject_future(m: *Module)
-    if not al_future_used(m)
-        return
-    var s: *StructDef = m.structs
-    while s != null
-        if al_eq(s.name, "Future")
-            return
-        s = s.next
-    let span: SrcSpan = SrcSpan { line: 1, col: 1 }
-    var orig: FnDef
-    orig.line = 1
-    orig.col = 1
-    orig.is_local = true
-    orig.is_pub = false
-    orig.def_file = strview_empty()
-    orig.target_gated = false
-    let st: *StructDef = compile_new<StructDef>()
-    st.name = "Future"
-    st.fields = compile_new<StructField>()
-    st.fields.name = "__poll"
-    st.fields.field_type = TypeKind.Ptr
-    st.fields.ptr_pointee = TypeKind.Void
-    st.fields.fn_sig = al_poll_sig(@orig)
-    if m.structs == null
-        m.structs = st
-    else
-        var last: *StructDef = m.structs
-        while last.next != null
-            last = last.next
-        last.next = st
-    # `fn future_poll(f: @&Future) -> bool`: `(f.__poll)(f)`; the header's fn
-    # takes `*u8`, so the future's pointer is what is passed.
-    let p: *Param = compile_new<Param>()
-    p.name = "f"
-    p.param_type = TypeKind.Ptr
-    p.param_pointee_type = TypeKind.Struct
-    p.param_type_name = "Future"
-    p.param_inner_ref = InnerRef.Mut
-    let mem: *Expr = al_expr(ExprKind.Member, span)
-    mem.left = al_ident("f", span)
-    mem.ident = "__poll"
-    mem.bracket = span
-    let call: *Expr = al_expr(ExprKind.Call, span)
-    call.left = mem
-    call.args = al_ident("f", span)
-    let f: *FnDef = al_fn(@orig, "future_poll", p, TypeKind.Bool, strview_empty(), al_return(call, span))
-    f.is_pub = true
-    # Every unit injects its own copy.  A generated pub fn is
-    # `weak_odr` with a comdat, so the linker keeps one,
-    # as for a generated `E.from` two files both declare.  Without it each
-    # object's copy is a duplicate definition of `future_poll`.
-    f.from_generated = true
-    module_append_fn(m, f)
 
 # ---------------------------------------------------------------------------
 # The pass
 # ---------------------------------------------------------------------------
 
-# Lower every async fn of `m` and every await, after refusing each bare call
-# to an async fn.  `path` is the input file.  Returns the errors it reported;
-# main stops on any.
+# Lower every async fn of `m` and every await.  `path` is the input file.
+# Returns the errors it reported; main stops on any.
 pub fn async_lower_module(ctx: @&ParseCtx, m: *Module, path: StrView) -> i32
-    let lower: *AsyncLower = compile_new<AsyncLower>()
-    lower.ctx = ctx
-    lower.module = m
-    lower.path = path
-    al_inject_future(m)
-    var f: *FnDef = m.functions
-    while f != null
-        if f.is_async
-            let entry: *AlAsync = compile_new<AlAsync>()
-            entry.name = f.name
-            entry.params = f.params
-            entry.f = f
-            entry.next = lower.fns
-            lower.fns = entry
-        f = f.next
+    let lower: *AsyncLower = al_lower_new(ctx, m, path, false)
     var errs: i32 = 0
+    # A bare call an instance makes, which its template could not show:
+    # the method of a type parameter no bound declares.
     if lower.fns != null
-        f = m.functions
-        while f != null
-            errs += al_bare_fn(lower, f)
-            f = f.next
-        var ib: *ImplBlock = m.impls
-        while ib != null
-            var method: *FnDef = ib.methods
-            while method != null
-                errs += al_bare_fn(lower, method)
-                method = method.next
-            ib = ib.next
+        var inst: *FnDef = m.functions
+        while inst != null
+            if inst.inst_site != null and inst.type_params == null
+                errs += async_check_instance(lower, inst)
+            inst = inst.next
+    if errs > 0
+        return errs
+    var g: *AlAsync = lower.fns
+    while g != null
+        errs += al_prepare(lower, g)
+        g = g.next
+    if errs > 0
+        return errs
+    diag_enter_fn(ctx, null)
+    errs = async_refuse_cycles(lower)
     if errs > 0
         return errs
     # Each async fn becomes its future, constructor and poll.
-    var prev: *FnDef = null
-    f = m.functions
-    while f != null
-        let nxt: *FnDef = f.next
-        if f.is_async
-            errs += al_lower_fn(lower, m, prev, f)
-            # The last fn the lowering put in f's place.
-            if prev == null
-                prev = m.functions
-            else
-                prev = prev.next
-            while prev.next != nxt
-                prev = prev.next
-        else
-            prev = f
-        f = nxt
+    g = lower.fns
+    while g != null
+        errs += al_lower_fn(lower, g)
+        g = g.next
     if errs > 0
         return errs
     # Every other await: in a sync fn (or a method), polled to completion.
     # A helper this adds is appended, and has no await of its own.
-    f = m.functions
+    var f: *FnDef = m.functions
     while f != null
-        errs += al_sync_fn(lower, f)
+        errs += al_sync_fn(lower, f, strview_empty())
         f = f.next
     var ib: *ImplBlock = m.impls
     while ib != null
-        var method: *FnDef = ib.methods
-        while method != null
-            errs += al_sync_fn(lower, method)
-            method = method.next
+        if ib.type_params == null
+            var method: *FnDef = ib.methods
+            while method != null
+                errs += al_sync_fn(lower, method, ib.type_name)
+                method = method.next
         ib = ib.next
+    diag_enter_fn(ctx, null)
     errs

@@ -1,14 +1,14 @@
-# examples/63_executor - Test the async executor with io_uring
+# examples/63_executor - Test the async executor
 #
 # Exercises the R79 executor API: an async fn call produces a future, the
 # runtime's block_on(rt, @&p) drives it to completion, and await reads the
 # result.  There are no hand-written future types or poll wrappers: futures are
-# compiler-generated, and the only poll sources are plain fns that return
-# `Option<i32>` (`None` = Pending, `Some(v)` = Ready(v)).
+# compiler-generated, and a poll source is a plain fn that returns an Option
+# (`None` = Pending, `Some(v)` = Ready(v)).  The runtime's own sources wait for
+# an fd: `await readable(@fd)`, then read it.
 
 import ritzlib.sys
 import ritzlib.io
-import ritzlib.uring
 import ritzlib.async.runtime
 import ritzlib.fmt
 import ritzlib.span
@@ -60,7 +60,7 @@ fn test_fn_ptr() -> i32
     return 0
 
 # ============================================================================
-# Test 2: Simple block_on without io_uring I/O
+# Test 2: Simple block_on without I/O
 # ============================================================================
 
 # A poll source that is immediately Ready.
@@ -74,22 +74,14 @@ async fn simple_block_on(x: i32) -> i32
     print("simple_block_on returning\n")
     result
 
-# Runtime.new failed: say why; one test failed.
-fn no_runtime(e: Errno) -> i32
-    print("FAIL: init failed ({e.name()})\n")
-    1
-
 fn test_simple_block_on() -> i32
     print("test_simple_block_on... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     var p = simple_block_on(99)
     rt.block_on(@&p)
     let result: i32 = await p
-    rt.destroy()
 
     if result != 99
         print("FAIL: expected 99, got {result as i64}\n")
@@ -99,27 +91,7 @@ fn test_simple_block_on() -> i32
     return 0
 
 # ============================================================================
-# Test 3: Runtime init/destroy
-# ============================================================================
-
-fn test_executor_init() -> i32
-    print("test_executor_init... ")
-
-    print("calling Runtime.new... ")
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
-    print("ok\n")
-
-    print("calling destroy... ")
-    rt.destroy()
-    print("done\n")
-
-    print("OK\n")
-    return 0
-
-# ============================================================================
-# Test 4: block_on with Runtime
+# Test 3: block_on with Runtime
 # ============================================================================
 
 async fn my_block_on(x: i32) -> i32
@@ -136,9 +108,7 @@ async fn block_on_value(x: i32) -> i32
 fn test_executor_block_on() -> i32
     print("test_executor_block_on... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # First test a local async fn
     print("calling my_block_on... ")
@@ -154,8 +124,6 @@ fn test_executor_block_on() -> i32
     let result: i32 = await p2
     print("got {result as i64}\n")
 
-    rt.destroy()
-
     if result != 88
         print("FAIL: expected 88, got {result as i64}\n")
         return 1
@@ -164,79 +132,54 @@ fn test_executor_block_on() -> i32
     return 0
 
 # ============================================================================
-# Test 5: Pipe I/O with Runtime
+# Test 4: Pipe I/O with Runtime
 # ============================================================================
 
-struct PipeReadState
-    rt: *Runtime
-    fd: Fd          # borrowed: the Pipe owns and closes it
-    buf: [16]u8
-
-# Poll source for a pipe read: runtime_poll_read submits on the first call and
-# returns Some(result) once block_on has seen the completion.
-fn pipe_read_source(state: *PipeReadState) -> Option<i32>
-    let rt_ptr: *Runtime = state.rt
-    return rt_ptr.poll_read(@state.fd, Span<u8> { ptr: @state.buf[0], len: 16 }, 0)
-
-async fn async_pipe_read(state: *PipeReadState) -> i32
-    let result: i32 = await pipe_read_source(state)
-    result
+# Read `fd` once it has data.  The task is parked until a read would not
+# block, so the read itself never waits.
+async fn async_pipe_read(fd: @Fd, buf: Span<u8>) -> Result<i64, Errno>
+    await readable(fd)
+    fd.read(buf)
 
 fn test_pipe_io() -> i32
     print("test_pipe_io... ")
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(e) => return no_runtime(e)
+    var rt: Runtime = Runtime.new()
 
     # Create a pipe
     var ends: Pipe = match pipe()
         Ok(made) => made
         Err(_) =>
             print("FAIL: pipe creation failed\n")
-            rt.destroy()
             return 1
 
     # Write some data to the pipe first
-    var write_buf: [8]u8
-    write_buf[0] = 72   # 'H'
-    write_buf[1] = 101  # 'e'
-    write_buf[2] = 108  # 'l'
-    write_buf[3] = 108  # 'l'
-    write_buf[4] = 111  # 'o'
-    write_buf[5] = 0
-    ends.write.write(Span<u8> { ptr: @write_buf[0], len: 5 })
+    ends.write.write_str("Hello")
 
-    # Create the read state
-    var state: PipeReadState
-    state.rt = @rt
-    state.fd = ends.read
-
-    # Zero the buffer
-    var i: i32 = 0
-    while i < 16
-        state.buf[i] = 0
-        i += 1
+    var buf: [16]u8
+    for i in 0..16
+        buf[i] = 0
 
     # Run the future
-    var p = async_pipe_read(@state)
+    var p = async_pipe_read(@ends.read, @buf)
     rt.block_on(@&p)
-    let result: i32 = await p
+    let read: Result<i64, Errno> = await p
 
     # Clean up
     ends.close()
-    rt.destroy()
 
-    if result < 0
-        print("FAIL: read returned error {result as i64}\n")
-        return 1
+    let result: i64 = match read
+        Ok(n) => n
+        Err(e) =>
+            print("FAIL: read returned error {e.name()}\n")
+            return 1
 
     if result != 5
-        print("FAIL: expected 5 bytes, got {result as i64}\n")
+        print("FAIL: expected 5 bytes, got {result}\n")
         return 1
 
     # Verify data
-    if state.buf[0] != 72
+    if buf[0] != 'H'
         print("FAIL: wrong data read\n")
         return 1
 
@@ -250,7 +193,6 @@ pub fn main() -> i32
 
     failures += test_fn_ptr()
     failures += test_simple_block_on()
-    failures += test_executor_init()
     failures += test_executor_block_on()
     failures += test_pipe_io()
 

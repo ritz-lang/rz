@@ -1,0 +1,130 @@
+# keys: the one task that reads the terminal, and what each key does.
+#
+# Every key is taken as it arrives, whether the session is idle, in the
+# middle of a turn or asking a question: it answers the question on screen,
+# stops the running turn, or edits the prompt, whose entered lines wait for
+# the session (lib.typed). No other code reads the terminal.
+
+import ritzlib.async.queue { TaskPushError }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.termsession { InputEnd, Key, KeyReader, key_reader }
+
+import lib.cells { push_scalar }
+import lib.screen { Screen, stops_a_turn }
+import lib.typed { Entry, Typed }
+
+# What a key did to the prompt.
+enum Edit
+    Stay                        # edited it, or nothing
+    Submit                      # Enter: the line is ready
+    Paste                       # Ctrl-V: the clipboard's image
+    Quit                        # Ctrl-D, or Ctrl-C on an empty prompt
+
+# A key from the terminal. While a question is on screen it is the
+# answer's; Esc and Ctrl-C stop the turn that is running; anything else
+# edits the prompt, and Enter hands its line to the session, which takes
+# it when it is free.
+pub fn take_key(screen: @&Screen, key: Key)
+    if screen.typed.asking
+        match screen.typed.answers.push(key)
+            Ok(_) => pass
+            Err(why) => dropped(screen, why)
+        return
+    if screen.typed.working and stops_a_turn(key)
+        screen.typed.stop = true
+        return
+    match edit_key(screen, key)
+        Edit.Stay => pass
+        Edit.Submit => enter(screen, Entry.Line(screen.take_draft()))
+        Edit.Paste => enter(screen, Entry.Paste)
+        Edit.Quit => screen.typed.quit()
+    screen.paint()
+
+# Queue `entry` for the session.
+fn enter(screen: @&Screen, entry: Entry)
+    match screen.typed.entries.push(entry)
+        Ok(_) => pass
+        Err(why) => dropped(screen, why)
+
+# What was typed went nowhere. A closed queue means the user is leaving,
+# which needs no word; memory running out does.
+fn dropped(screen: @&Screen, why: TaskPushError)
+    match why
+        Closed => pass
+        NoMemory => screen.note("out of memory: what you typed was dropped")
+
+# Apply `key` to the prompt editor.
+fn edit_key(screen: @&Screen, key: Key) -> Edit
+    if screen.vim_key(key)
+        return Edit.Stay
+    match key
+        Key.Char(scalar) =>
+            var buf: String = string_new()
+            push_scalar(@&buf, scalar)
+            screen.type_text(buf.as_view())
+        Key.Enter =>
+            if not screen.draft_view().ends_with("\\")
+                return Edit.Submit
+            screen.backspace()
+            screen.type_text("\n")
+        Key.Backspace => screen.backspace()
+        Key.Delete => screen.delete_at()
+        Key.Left => screen.move_left()
+        Key.Right => screen.move_right()
+        Key.Home => screen.move_home()
+        Key.End => screen.move_end()
+        Key.Ctrl(letter) => return ctrl_key(screen, letter)
+        _ => pass
+    Edit.Stay
+
+fn ctrl_key(screen: @&Screen, letter: u8) -> Edit
+    if letter == 'c'
+        if screen.draft_view().is_empty()
+            return Edit.Quit
+        screen.clear_draft()
+        return Edit.Stay
+    if letter == 'd'
+        return Edit.Quit
+    if letter == 'u'
+        screen.clear_draft()
+        return Edit.Stay
+    if letter == 'v'
+        return Edit.Paste
+    Edit.Stay
+
+# What the reader waits for.
+enum Heard
+    Pressed(Key)
+    Ended(InputEnd)             # the terminal hung up, or a read failed
+    Left                        # the session is over
+
+# A poll source: the next key, the end of the input, or the session's leave.
+fn heard(keys: @&KeyReader, typed: @&Typed) -> Option<Heard>
+    if typed.left
+        return Some(Heard.Left)
+    typed.leave.listen()
+    match keys.pressed()
+        Some(read) =>
+            match read
+                Ok(key) => Some(Heard.Pressed(key))
+                Err(end) => Some(Heard.Ended(end))
+        None => None
+
+# Take every key typed at `input` (take_key) until the session leaves or
+# the input ends, which makes the user leave. Ok then; Err with the errno
+# of a read that failed, which makes the user leave too.
+pub async fn read_terminal(screen: @&Screen, input: @Fd) -> Result<(), Errno>
+    var keys: KeyReader = key_reader(input)
+    loop
+        match await heard(@&keys, @&screen.typed)
+            Pressed(key) => take_key(screen, key)
+            Ended(end) =>
+                screen.typed.quit()
+                match end
+                    Eof => return Ok(())
+                    Failed(e) => return Err(e)
+            Left => return Ok(())
