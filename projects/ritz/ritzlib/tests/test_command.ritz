@@ -790,7 +790,7 @@ async fn exit_code_then_done(child: Child, ticks: @&Ticks) -> i32
 
 [[test]]
 fn test_exited_parks_its_task_until_the_child_exits_and_gives_its_code() -> i32
-    let child: Child = shell("sleep 0.1; exit 7")
+    let child: Child = shell("sleep 1; exit 7")
     var ticks: Ticks = Ticks { n: 0, done: false }
     var rt: Runtime = Runtime.new()
     var waiting = exit_code_then_done(child, @&ticks)
@@ -831,7 +831,7 @@ fn kernel_has_pidfds() -> bool
 
 [[test]]
 fn test_exited_is_woken_by_the_exit_and_not_by_a_clock() -> i32
-    var watched: Polled = Polled { child: shell("sleep 0.2; exit 4"), polls: 0 }
+    var watched: Polled = Polled { child: shell("sleep 1; exit 4"), polls: 0 }
     var rt: Runtime = Runtime.new()
     var waiting = exit_code_counting(@&watched)
     rt.block_on(@&waiting)
@@ -874,9 +874,49 @@ fn test_poll_exited_is_quiet_while_the_child_runs() -> i32
     assert quiet == 0, "nothing to read while the child runs"
     0
 
+# What poll(2) says of `exit` right now: its revents, POLLNVAL for an fd that
+# is closed.
+fn revents_now(exit: PollFd) -> i16
+    var one: []PollFd = [exit]
+    match poll(@one, 0)
+        Ok(_) => one[0].revents
+        Err(_) => unreachable("poll(2) refused one entry and no wait")
+
+[[test]]
+fn test_wait_timeout_that_collects_closes_the_fd_that_watched_for_the_exit() -> i32
+    var child: Child = shell("sleep 1; exit 5")
+    let watched: Option<PollFd> = child.poll_exited()
+    let code: i32 = waited_for(@&child, duration_secs(30))
+
+    assert code == 5, "its exit code, the exit watched for or not"
+    match watched
+        Some(exit) =>
+            assert revents_now(exit) == POLLNVAL, "the child is collected, so its pidfd is closed"
+        None =>
+            assert not kernel_has_pidfds(), "a kernel with pidfds gives a child's exit one"
+    assert child.poll_exited().is_none(), "a collected child has no exit left to poll for"
+    0
+
+[[test]]
+fn test_wait_timeout_past_the_limit_keeps_watching_for_the_exit() -> i32
+    var child: Child = shell("sleep 30")
+    let watched: Option<PollFd> = child.poll_exited()
+    let early: i32 = waited_for(@&child, duration_ms(20))
+    let quiet: i16 = match watched
+        Some(exit) => revents_now(exit)
+        None => 0
+    let killed: bool = child.kill().is_ok()
+    let code: i32 = await exit_code(child)
+
+    assert early == -1, "None: it still runs"
+    assert quiet == 0, "the fd is still open, with no exit to tell of"
+    assert killed, "the child is still the caller's to kill"
+    assert code == 137, "and exited() learns of it after the timeout"
+    0
+
 [[test]]
 fn test_exited_awaited_with_no_runtime_sleeps_until_the_exit() -> i32
-    let child: Child = shell("sleep 0.1; exit 3")
+    let child: Child = shell("sleep 1; exit 3")
     let cpu: CpuInstant = CpuInstant.now()
     let code: i32 = await exit_code(child)
     let burned: i64 = cpu.elapsed().as_millis()
