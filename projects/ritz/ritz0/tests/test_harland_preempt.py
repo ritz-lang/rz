@@ -272,7 +272,9 @@ def test_spawn_bg_yield_and_wait_are_real():
     # spawn_bg and spawn_io share spawn_bg_from_user, which never waits
     assert "spawn_bg_from_user(" in _body(process, "sys_spawn_bg_handler")
     bg = _body(process, "spawn_bg_from_user")
-    assert "return spawn_process(" in bg and "wait_for_child" not in bg
+    assert "spawn_process(" in bg and "wait_for_child" not in bg
+    # a spawn that fails gives back any group slot it made
+    assert re.search(r"if pid < 0\n\s+job_release_groups\(\)\n\s+pid\b", bg), bg
     assert "spawn_process(" in _body(process, "spawn_and_block") and \
         "wait_for_child(" in _body(process, "spawn_and_block")
     assert "sched_yield()" in _body(process, "sys_yield_handler")

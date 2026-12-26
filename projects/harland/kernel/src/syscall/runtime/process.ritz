@@ -30,7 +30,7 @@ import fs.links { Follow }
 import ritzlib.strview { strview_from_ptr }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
-    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH,
+    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH, SPAWN_GROUP,
     spawn_stdio_inherit,
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
@@ -55,6 +55,7 @@ import syscall.runtime.argv {
     ArgsLayout, CMDLINE_BYTES, CaptureError, SpawnArgs, UserStrings, argv_capture, args_layout,
     cmdline_pack, env_capture
 }
+import proc.job { GroupOwner }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
@@ -68,6 +69,7 @@ import proc.table {
 }
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_takes_process, job_process_exited, job_kills_process,
+    job_authority, job_group_for_spawn, job_release_groups,
 }
 import proc.place { CpuLoad, Placement, place_home, place_is_reserved }
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
@@ -236,6 +238,12 @@ fn spawn_seed_caps(parent_pid: u64, child_pid: u64, caps: SpawnCaps) -> i64
             return Errno.NoMem as i64
     return 0
 
+# Where a new child starts.
+enum ChildJob
+    Inherited           # its parent's job, for a kernel spawn
+    In(u64)             # that job, on which the caller holds SPAWN (job_for_spawn)
+    GroupUnder(u64)     # a new group of its own under that job (SPAWN_GROUP)
+
 # What a new child's capability table starts with.
 enum ChildCaps
     Kernel      # nothing: what a kernel-spawned program holds, the kernel grants
@@ -248,10 +256,16 @@ enum ChildCaps
 # its own fd table with fds 0-2 from the parent's under `stdio` (None for a
 # kernel spawn: the console's, nothing from the running process), and an
 # isolated page table (kernel mappings, empty user space) in its Proc. The
-# child is in job `job`, or its parent's for None; Errno.Srch when that job
-# is ending. The parent's fd table is current again on return. The child's
-# slot, or a negative errno with nothing left behind.
-fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
+# child starts where `job` says; Errno.Srch when that job is ending. A
+# GroupUnder group is made here with the child, which holds it before
+# anything can see the group empty: Errno.Again while the job table has
+# only its reserve, never a child without one. The parent's fd table is
+# current again on return. The child's slot, or a negative errno with
+# nothing left behind but an empty group, which the caller frees
+# (job_release_groups).
+fn spawn_child_begin(
+    parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>, caps: SpawnCaps,
+    job: ChildJob) -> i64
     let slot: i32 = proc_new_child()
     if slot < 0
         klog("[spawn_args] No child process slot\n")
@@ -259,8 +273,15 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
     let child: *Proc = proc_at(slot)
     let child_pid: u64 = child.pid
     match job
-        Some(j) => proc_set_job(slot, j)
-        None => pass
+        Inherited => pass
+        In(j) => proc_set_job(slot, j)
+        GroupUnder(j) =>
+            let owner: GroupOwner = GroupOwner { leader: child_pid, creator: parent_pid }
+            match job_group_for_spawn(j, owner)
+                Ok(g) => proc_set_job(slot, g)
+                Err(e) =>
+                    proc_abort_child(slot)
+                    return e as i64
     if not job_takes_process(proc_job(slot))
         proc_abort_child(slot)
         return Errno.Srch as i64
@@ -281,7 +302,7 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
             proc_abort_child(slot)
             return seeded
     if kind == ChildCaps.Inherit
-        match cap_inherit_ambient(parent_pid as u32, child_pid as u32, proc_job(slot))
+        match cap_inherit_ambient(parent_pid as u32, child_pid as u32, job_authority(proc_job(slot)))
             Ok(_) => pass
             Err(_) =>
                 cap_table_free_pid(child_pid as u32)
@@ -329,9 +350,8 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
 # changed. The caller may sleep in here, while the program is read from a
 # pool. The child's capabilities are as `kind` says (spawn_child_begin). A
 # process's spawn (any `kind` but Kernel) also needs a NAMESPACE capability
-# with READ whose root holds the program: Errno.Perm without. Its job, SPAWN
-# on which the caller checked (job_for_spawn), is `job`; None is the running
-# process's, for a kernel spawn. It is homed on CPU `home`; a Batch
+# with READ whose root holds the program: Errno.Perm without. It starts
+# where `job` says (ChildJob). It is homed on CPU `home`; a Batch
 # `placement` makes it batch work (proc/table.ritz), and any other leaves it
 # in its parent's class.
 #
@@ -339,7 +359,7 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
 # write the parent's user memory.
 fn spawn_process(
     path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i32, placement: Placement,
-    start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: Option<u64>) -> i64
+    start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: ChildJob) -> i64
     let reads_fs: bool = cap_process_has(proc_current_pid() as u32, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
     if kind != ChildCaps.Kernel and not reads_fs
         return Errno.Perm as i64
@@ -471,7 +491,7 @@ pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
     let args: SpawnArgs = SpawnArgs.none()
     errno_result(spawn_process(
         path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, true, None,
-        spawn_caps_empty(), None))
+        spawn_caps_empty(), ChildJob.Inherited))
 
 # process_spawn_program, homed on CPU `cpu` (SMP_USER.md §5): kernel-only
 # placement, the spawn on the BSP, which owns the process table. The child
@@ -484,7 +504,7 @@ pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
     let args: SpawnArgs = SpawnArgs.none()
     errno_result(spawn_process(
         path, @args, ChildCaps.Kernel, cpu, Placement.Interactive, true, None,
-        spawn_caps_empty(), None))
+        spawn_caps_empty(), ChildJob.Inherited))
 
 # process_spawn_program, held: the child is made, loaded and
 # left PROC_NEW, so it runs nowhere until process_start_on. A kernel spawn
@@ -499,7 +519,7 @@ pub fn process_spawn_program_held(path: StrView) -> Result<u64, Errno>
     let args: SpawnArgs = SpawnArgs.none()
     errno_result(spawn_process(
         path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, false, None,
-        spawn_caps_empty(), None))
+        spawn_caps_empty(), ChildJob.Inherited))
 
 # Drop held child `pid`, which never ran: everything its spawn made is given
 # back. Errno.Srch when `pid` is no held child.
@@ -576,7 +596,8 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) 
     let parent_pml4: u64 = vmm_get_current_pml4()
     (*parent).pml4 = parent_pml4
 
-    let begun: i64 = spawn_child_begin(parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), None)
+    let begun: i64 = spawn_child_begin(
+        parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), ChildJob.Inherited)
     if begun < 0
         return begun
     let slot: i32 = begun as i32
@@ -647,15 +668,22 @@ fn spawn_and_block(path: StrView, args: @SpawnArgs) -> i64
         Err(e) => return e as i64
     let pid: i64 = spawn_process(
         path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive),
-        Placement.Interactive, true, Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))
+        Placement.Interactive, true, Some(spawn_stdio_inherit()), spawn_caps_empty(),
+        ChildJob.In(job))
     if pid <= 0
         return pid
     var code: i64 = 0
     wait_for_child(pid as u64, @code)
     if code < 0
-        proc_wait(pid as u64)
+        reap(pid as u64)
         return -1
     return pid
+
+# proc_wait(pid), then free any group the reaped zombie was the last in.
+fn reap(pid: u64) -> i64
+    let code: i64 = proc_wait(pid)
+    job_release_groups()
+    code
 
 # sys_spawn: run a binary from the filesystem and wait for it to exit.
 fn sys_spawn_impl(path: StrView) -> i64
@@ -769,8 +797,10 @@ fn sys_exit_impl(code: i32) -> i64
 
         disable_interrupts()
         proc_exit_current(code as i64)
-        # Whoever is ending its job counts again.
+        # Whoever is ending its job counts again. A group it, or a zombie
+        # child it freed, was the last in is freed.
         job_process_exited()
+        job_release_groups()
 
         # exit never returns through syscall_handler, so its stack check
         # runs here.
@@ -871,7 +901,7 @@ fn sys_wait_impl(pid: i32) -> i64
     var code: i64 = 0
     if wait_for_child(pid as u64, @code) != PROC_CHILD_EXITED
         return Errno.Child as i64
-    return proc_wait(pid as u64)
+    return reap(pid as u64)
 
 # ============================================================================
 # Process syscall handlers
@@ -933,31 +963,36 @@ pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Err(e) => return e as i64
     return spawn_bg_from_user(
         rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), ChildCaps.Inherit,
-        Placement.Interactive, job, true, 0 as **u8, 0)
+        Placement.Interactive, ChildJob.In(job), true, 0 as **u8, 0)
 
 # spawn_bg's, spawn_io's and spawn_traced's body: path `rdi`, argv `rsi`,
 # argc `rdx` from the caller, the child's fds 0-2 under `stdio` and its
 # seed capabilities under `caps` (already copied in) and, for Inherit
-# `kind`, the ambient ones, homed as `placement` says, in job `job`
-# (job_for_spawn's). `envp`/`envc`
+# `kind`, the ambient ones, homed as `placement` says, started where `job`
+# says. `envp`/`envc`
 # are the extra NAME=VALUE entries, copied once here; envc 0 leaves
 # ENVIRON only. A child not `start`ed is held, PROC_NEW, for
-# process_start_on.
-fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps, placement: Placement, job: u64, start: bool, envp: **u8, envc: i32) -> i64
+# process_start_on. A spawn that fails frees the group it made.
+fn spawn_bg_from_user(
+    rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps,
+    placement: Placement, job: ChildJob, start: bool, envp: **u8, envc: i32) -> i64
     let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
     if path_result < 0
         return Errno.Fault as i64
     let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, envp, envc)
         Ok(copied) => copied
         Err(e) => return e as i64
-    return spawn_process(
+    let pid: i64 = spawn_process(
         strview_from_ptr(rdi as *u8, path_result), @args, kind,
-        spawn_home(false, placement), placement, start, stdio, caps, Some(job))
+        spawn_home(false, placement), placement, start, stdio, caps, job)
+    if pid < 0
+        job_release_groups()
+    pid
 
 # The capabilities a spawn_io record's `flags` give the child: Exact for
 # SPAWN_EXACT_CAPS, else Inherit. None for a flag the kernel does not know.
 fn spawn_io_caps(flags: u32) -> Option<ChildCaps>
-    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH)) != 0
+    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH | SPAWN_GROUP)) != 0
         return None
     if (flags & SPAWN_EXACT_CAPS) != 0
         return Some(ChildCaps.Exact)
@@ -973,7 +1008,8 @@ fn spawn_io_placement(flags: u32) -> Placement
 # spawn_io(path, argv, argc, *SpawnIo): spawn_bg, with the child's fds 0-2
 # from the caller's fds the record's stdio names ({ 0, 1, 2 }: the caller's
 # own), the capabilities it seeds into the child's table (and with
-# SPAWN_EXACT_CAPS only those), its home (with SPAWN_BATCH an AP's; any
+# SPAWN_EXACT_CAPS only those), its home (with SPAWN_BATCH an AP's), a
+# group of its own with SPAWN_GROUP (Errno.Again when none is free; any
 # other flag is Errno.Inval), and the job
 # it starts in (job_for_spawn: Errno.Perm without SPAWN on it). A pipe end or
 # a console fd; anything else (a file, an unopened fd) is Errno.BadF with
@@ -991,8 +1027,15 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     return spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, spawn_io_placement(rec.flags), job, true,
-        rec.envp as **u8, rec.envc)
+        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, spawn_io_placement(rec.flags),
+        spawn_io_job(rec.flags, job), true, rec.envp as **u8, rec.envc)
+
+# Where a spawn_io record starts the child in job `job`: in a group of its
+# own there for SPAWN_GROUP.
+fn spawn_io_job(flags: u32, job: u64) -> ChildJob
+    if (flags & SPAWN_GROUP) != 0
+        return ChildJob.GroupUnder(job)
+    ChildJob.In(job)
 
 # spawn_traced(path, argv, argc, *SpawnIo): spawn_io, with the child held
 # while the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in
@@ -1014,8 +1057,8 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     let spawned: i64 = spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, Placement.Interactive, job, false,
-        rec.envp as **u8, rec.envc)
+        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, Placement.Interactive,
+        spawn_io_job(rec.flags, job), false, rec.envp as **u8, rec.envc)
     if spawned < 0
         return spawned
     let pid: u64 = spawned as u64
@@ -1030,6 +1073,7 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(_) => pass
         Err(_) =>
             spawn_undo(slot, proc_current().pid)
+            job_release_groups()
             return Errno.Again as i64
     match process_start_on(pid, PROC_BSP_CPU)
         Ok(_) => spawned
@@ -1057,7 +1101,7 @@ pub fn sys_wait_nohang_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Again as i64
     if st != PROC_CHILD_EXITED
         return Errno.Child as i64
-    return proc_wait(pid as u64)
+    return reap(pid as u64)
 
 # The most pids one wait_any names: rz's widest -j is far below it.
 const WAIT_ANY_MAX: i64 = 64

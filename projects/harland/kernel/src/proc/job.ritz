@@ -14,12 +14,28 @@
 # so nothing new is spawned or created in them while their processes exit,
 # then finish_end frees their slots. Ids count up and are never reused, so a
 # JOB handle that outlives its job names nothing.
+#
+# A group is a job a spawn makes for its child (SPAWN_GROUP): it bounds
+# killing, never authority. It nests and ends like any job, but no handle
+# names it, and every authority check looks through it to the nearest job
+# above that is not a group (authority_of). Its owner, the leader's pid and
+# the pid of the process that spawned it, names it for GroupKill
+# (group_owned_by). A
+# group is freed once no process and no job is left in it
+# (release_empty_groups); a job is freed only when it is ended. Groups may
+# not take the last GROUP_RESERVE slots, so a burst of them never stops a
+# login or a service from getting a job.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span }
 
 # How many jobs exist at once, the root included.
-pub const MAX_JOBS: i64 = 64
+pub const MAX_JOBS: i64 = 256
+
+# The slots only a job may take: a group is refused while this many or
+# fewer are free.
+pub const GROUP_RESERVE: i64 = 64
 
 # The root job's id: init's job, which never ends.
 pub const ROOT_JOB: u64 = 1
@@ -35,14 +51,31 @@ enum JobState: u8
     Live = 1
     Ending = 2
 
+# Who a group belongs to: the process it was made for and the process
+# that spawned it. Pids are never reused, so the pair names one group.
+pub struct GroupOwner
+    leader: u64             # the group's first process
+    creator: u64            # the process that spawned the leader
+
+impl GroupOwner
+    # The same leader, spawned by the same creator.
+    pub fn is(self: @GroupOwner, other: @GroupOwner) -> bool
+        self.leader == other.leader and self.creator == other.creator
+
+# What made a slot: job_create, or a spawn for its child.
+enum SlotKind
+    Job
+    Group(GroupOwner)
+
 struct JobSlot
     id: u64
     parent: u64             # the parent job's id; 0 for the root
     state: JobState
+    kind: SlotKind
 
 # Every job that exists, live or ending.
 pub struct JobTable
-    slots: [64]JobSlot
+    slots: [MAX_JOBS]JobSlot
     next_id: u64
 
 impl JobTable
@@ -55,13 +88,16 @@ impl JobTable
     # Only the root job, live.
     pub fn reset(self: @&JobTable)
         self.clear()
-        self.slots[0] = JobSlot { id: ROOT_JOB, parent: 0, state: JobState.Live }
+        self.slots[0] = job_slot(ROOT_JOB, 0)
         self.next_id = ROOT_JOB + 1
 
     fn clear(self: @&JobTable)
         for i in 0..MAX_JOBS
-            self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }
+            self.free_slot(i)
         self.next_id = ROOT_JOB
+
+    fn free_slot(self: @&JobTable, i: i64)
+        self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free, kind: SlotKind.Job }
 
     fn slot_of(self: @JobTable, id: u64) -> Option<i64>
         if id == 0
@@ -76,13 +112,97 @@ impl JobTable
     pub fn create(self: @&JobTable, parent: u64) -> Result<u64, JobError>
         if not self.is_live(parent)
             return Err(JobError.NoJob)
+        self.place(job_slot(0, parent))
+
+    # A new live group under live job or group `parent`, belonging to
+    # `owner`: its id. Err(NoJob) when `parent` is not live, Err(Full)
+    # while GROUP_RESERVE or fewer slots are free.
+    pub fn create_group(self: @&JobTable, parent: u64, owner: GroupOwner) -> Result<u64, JobError>
+        if not self.is_live(parent)
+            return Err(JobError.NoJob)
+        if self.free_slots() <= GROUP_RESERVE
+            return Err(JobError.Full)
+        let slot: JobSlot = JobSlot {
+            id: 0, parent: parent, state: JobState.Live, kind: SlotKind.Group(owner)
+        }
+        self.place(slot)
+
+    # Put `slot` in the first free slot under the next id: that id, or
+    # Err(Full).
+    fn place(self: @&JobTable, slot: JobSlot) -> Result<u64, JobError>
         for i in 0..MAX_JOBS
             if self.slots[i].state == JobState.Free
                 let id: u64 = self.next_id
                 self.next_id = id + 1
-                self.slots[i] = JobSlot { id: id, parent: parent, state: JobState.Live }
+                self.slots[i] = slot
+                self.slots[i].id = id
                 return Ok(id)
         Err(JobError.Full)
+
+    # Slots no job or group holds.
+    pub fn free_slots(self: @JobTable) -> i64
+        MAX_JOBS - self.count()
+
+    # Job `id` exists and is a group.
+    pub fn is_group(self: @JobTable, id: u64) -> bool
+        match self.slot_of(id)
+            Some(i) => self.slot_is_group(i)
+            None => false
+
+    fn slot_is_group(self: @JobTable, i: i64) -> bool
+        match self.slots[i].kind
+            Job => false
+            Group(_) => true
+
+    # The job that holds authority for job `id`: the nearest job at or
+    # above it that is not a group. `id` itself for a job, and for an id no
+    # slot holds (a zombie's group that has been freed).
+    pub fn authority_of(self: @JobTable, id: u64) -> u64
+        var cur: u64 = id
+        for hops in 0..MAX_JOBS
+            match self.slot_of(cur)
+                Some(i) =>
+                    if not self.slot_is_group(i)
+                        return cur
+                    cur = self.slots[i].parent
+                None => return cur
+        cur
+
+    # The group `owner` owns, live or ending: its id, or None. Pids are
+    # never reused, so an owner names one group for as long as its slot is
+    # held.
+    pub fn group_owned_by(self: @JobTable, owner: @GroupOwner) -> Option<u64>
+        for i in 0..MAX_JOBS
+            match self.slots[i].kind
+                Group(o) =>
+                    if o.is(owner)
+                        return Some(self.slots[i].id)
+                Job => pass
+        None
+
+    # Free every group no process is in (`members` holds the job of each
+    # process, zombies included) and no job is nested in, repeating until
+    # none is left, so a group emptied by its last child group goes in the
+    # same call. How many were freed.
+    pub fn release_empty_groups(self: @&JobTable, members: Span<u64>) -> i64
+        var freed: i64 = 0
+        var changed: bool = true
+        while changed
+            changed = false
+            for i in 0..MAX_JOBS
+                if self.slots[i].state != JobState.Free and self.slot_is_group(i)
+                    let id: u64 = self.slots[i].id
+                    if not holds(members, id) and not self.has_child(id)
+                        self.free_slot(i)
+                        freed += 1
+                        changed = true
+        freed
+
+    fn has_child(self: @JobTable, id: u64) -> bool
+        for i in 0..MAX_JOBS
+            if self.slots[i].state != JobState.Free and self.slots[i].parent == id
+                return true
+        false
 
     # Job `id` exists and is not ending: a process may be spawned into it.
     pub fn is_live(self: @JobTable, id: u64) -> bool
@@ -139,9 +259,19 @@ impl JobTable
             return
         # Every slot is judged before any is freed: freeing a parent first
         # would cut its children off from `id`.
-        var doomed: [64]bool = [false; 64]
+        var doomed: [MAX_JOBS]bool = [false; MAX_JOBS]
         for i in 0..MAX_JOBS
             doomed[i] = self.slots[i].state != JobState.Free and self.within(self.slots[i].id, id)
         for i in 0..MAX_JOBS
             if doomed[i]
-                self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }
+                self.free_slot(i)
+
+# A live job `id` under `parent`, not a group.
+fn job_slot(id: u64, parent: u64) -> JobSlot
+    JobSlot { id: id, parent: parent, state: JobState.Live, kind: SlotKind.Job }
+
+fn holds(ids: Span<u64>, id: u64) -> bool
+    for j in ids
+        if j == id
+            return true
+    false

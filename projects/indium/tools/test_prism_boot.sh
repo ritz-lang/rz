@@ -225,14 +225,27 @@
 #                        (`vkcube --gpu`: the host GPU's cube in the guest
 #                        tile, on the same machine) and vkcube-window (the
 #                        same command in the split session: the cube in a
-#                        prismd window of its own) and vkmem
+#                        prismd window of its own), pools (the kernel's
+#                        system-wide pools read at rest, below) and vkmem
 #                        (`vulkan-samples memprobe` from the terminal, on
 #                        the vulkan stage's machine: every host-visible
 #                        memory type reads back, through the guest's
 #                        mapping of its blob, every word a vkCmdFillBuffer
 #                        wrote; each type's `VKMEM` line, with the map_info
-#                        the host gave its blob, is echoed), which need a
-#                        host like bangerang (VENUS_RENDER_NODE).
+#                        the host gave its blob, is echoed); the Venus
+#                        stages need a host like bangerang
+#                        (VENUS_RENDER_NODE). `PRISM_STAGES=pools` alone
+#                        boots the desktop as a person leaves it: an
+#                        interactive steven idle at its prompt in each of
+#                        two terminals (a stand-in account file, no turn
+#                        taken), a third terminal opened, and after a few
+#                        seconds at rest every /sys/pool file catted and
+#                        read off its tile. It prints `POOL-BASE <pool>
+#                        <in use> <cap>` for the first terminal before the
+#                        Stevens, `POOL <pool> <in use> <cap>` at rest, and
+#                        the processes as `POOLS PS` rows: the count of
+#                        each pool a leak starts from (PIPE_MAX pipes in
+#                        use is "every spawn fails").
 #        VENUS_RENDER_NODE=F the Venus stages' host render node (default
 #                        /dev/dri/renderD128, bangerang's Intel ANV;
 #                        /dev/dri/renderD129 is its NVIDIA;
@@ -302,13 +315,15 @@ ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven bui
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
+# Stages that measure rather than gate, run only when PRISM_STAGES names them.
+NAMED_STAGES="pools"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 # The apps stage's parts, in the order its one login runs them.
 PRISM_APPS="${PRISM_APPS:-gpu edit music tile launch shell logout}"
 for stage in $stages; do
-    case " $ALL_STAGES $HOST_STAGES " in
+    case " $ALL_STAGES $HOST_STAGES $NAMED_STAGES " in
         *" $stage "*) ;;
-        *) echo "FAIL: PRISM_STAGES names an unknown stage '$stage' (stages: $ALL_STAGES $HOST_STAGES)" >&2
+        *) echo "FAIL: PRISM_STAGES names an unknown stage '$stage' (stages: $ALL_STAGES $HOST_STAGES $NAMED_STAGES)" >&2
            exit 1 ;;
     esac
 done
@@ -384,7 +399,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -714,6 +729,7 @@ boot() {
     [ "$scenario" = "vga" ] && machine=("${qemu_vga[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
     [ "$scenario" = "idle" ] && vk=(--idle)
+    [ "$scenario" = "pools" ] && vk=(--pools)
     [ "$scenario" = "dash" ] && vk=(--dash --kernel-elf "$KERNEL_ELF")
     [ "$scenario" = "dash" ] && [ "${PRISM_DASH_NET:-1}" = "1" ] \
         && vk+=(--dash-net "$PROJECTS_DIR/rperf/build/debug/rperf")
@@ -722,6 +738,8 @@ boot() {
         machine=("${qemu_panda[@]}")
     fi
     local timeout="$TIMEOUT"
+    # Two Stevens start and the desktop rests before the pools are read.
+    [ "$scenario" = "pools" ] && timeout=$((TIMEOUT + POOLS_SESSION_S))
     local display=(-display none)
     if [ "$scenario" = "vulkan" ]; then
         vk=(--vulkan-sweep)
@@ -1406,6 +1424,28 @@ stage_idle() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: the idle desktop, dash and netd each stay under their syscall budget"
+}
+
+# The pools at rest (prism_session.py --pools): an idle interactive steven
+# in each of two terminals, a third terminal, and /sys/pool read in it
+# after a few seconds of rest. Each pool's `POOL <pool> <in use> <cap>`
+# line must be there; the counts are measured, not judged.
+POOLS_SESSION_S=120
+stage_pools() {
+    local rc=0 out name
+    [ -f "$INITRAMFS_BIN/steven.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/steven.elf" >&2; return 1; }
+    out="$(boot pools none pools)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for name in pipes procs jobs exchanges shm channels; do
+            if ! printf '%s\n' "$out" | grep -qE "^POOL $name [0-9]+ [0-9]+\$"; then
+                echo "FAIL: the pools boot did not report the $name pool" >&2
+                rc=1
+            fi
+        done
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: the kernel's pools read at rest with two idle Stevens on the desktop"
 }
 
 # The panda boot: its image also carries the src layer, and its ivshmem

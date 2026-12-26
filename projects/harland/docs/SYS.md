@@ -56,6 +56,13 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/mem/free_bytes` | File | MemFreeBytes | free_pages times 4096 |
 | `/sys/mem/heap_used` | File | MemHeapUsed | kernel heap bytes mapped |
 | `/sys/mem/low_water` | File | MemLowWater | the fewest pages free at once since boot |
+| `/sys/pool` | Dir | Dir | the kernel's fixed-size pools, one file each: `<in use> <cap>` |
+| `/sys/pool/pipes` | File | PoolPipes | pipes open, and the most there can be |
+| `/sys/pool/procs` | File | PoolProcs | process slots taken, zombies included, and the most there can be |
+| `/sys/pool/jobs` | File | PoolJobs | jobs live or ending, the root job included, and the most there can be |
+| `/sys/pool/exchanges` | File | PoolExchanges | app exchanges whose app still holds its handle, and the most there can be |
+| `/sys/pool/shm` | File | PoolShm | shared memory objects in use, and the most there can be |
+| `/sys/pool/channels` | File | PoolChannels | IPC channels open, and the most there can be |
 | `/sys/pci` | Dir | Dir | one directory per device, named by PCI address |
 | `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver, irq |
 | `/sys/pci/<addr>/vendor` | File | PciVendor | the vendor ID, hexadecimal |
@@ -133,6 +140,16 @@ line from config space (`0xff` when firmware assigned none); a device using
 MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each
 delivery of IDT vector `n` at dispatch, so it moves on the timer vector
 (32) even with no driver involved.
+
+Each file under `/sys/pool` is one of the kernel's fixed-size tables, as
+`<in use> <cap>` and a newline, the shape of `/sys/boot/progress`: `pipes`
+(`fs/pipe.ritz`), `procs` (`proc/table.ritz`'s slots, a zombie's included
+until it is reaped), `jobs` (`proc/job.ritz`, ending jobs included),
+`exchanges` (`syscall/runtime/net.ritz`'s app exchanges whose app still
+holds its handle), `shm` (`mm/shm.ritz`'s objects, a retired one included
+until its last mapping goes) and `channels` (`ipc/channel.ritz`). When a
+pool's count reaches its cap the next create of that kind fails, so a count
+that only rises across repeated runs of the same work is a leak.
 
 `/sys/boot/cmdline` is the command line the loader handed the kernel
 (`boot_options.ritz`'s `boot_cmdline`), verbatim, so a value of just `\n`

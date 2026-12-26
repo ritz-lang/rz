@@ -296,7 +296,7 @@ pty with none is `-EAGAIN`, one with too little takes what fits, and any
 other fd is written as `Write` does. `ReadNow(fd, buf, len)` is `Read` that
 never waits for input: a pipe, a pty or the console with none is `-EAGAIN`.
 
-Process (group 2), 16 calls:
+Process (group 2), 17 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -316,6 +316,7 @@ Process (group 2), 16 calls:
 | JobList | 247 | 14 | 0x20E |
 | ProcessAncestry | — | 15 | 0x20F |
 | WaitAny | — | 16 | 0x210 |
+| GroupKill | — | 17 | 0x211 |
 
 Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
 `IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.

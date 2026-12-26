@@ -10,6 +10,9 @@
 #   job_list(job, pids, max) -> how many processes are in `job` itself, the
 #                         first `max` of their pids written to `pids`;
 #                         needs INSPECT
+#   group_kill(leader)  -> 0 once every process of the group `leader` leads
+#                         and the groups inside it has exited; only the
+#                         process that spawned `leader` may make it
 #   process_ancestry(pid, chain, max) -> the length of `pid`'s chain of
 #                         parents up to the root of the caller's session
 #                         (its own job and the jobs under it), the first
@@ -23,6 +26,17 @@
 # parent's, which needs a handle with SPAWN on that job too. Nothing moves a
 # process to another job afterwards. CapGrant into a process needs GRANT on
 # its job (job_grants_into).
+#
+# A group (SPAWN_GROUP) is a job a spawn makes for its child. It bounds
+# killing, never authority: every check of what a process may do looks
+# through its groups to the nearest job above that is not one
+# (job_authority): SPAWN, GRANT, TRACE, inheritance, job_list, the session
+# process_ancestry answers in, and /sys/proc/<pid>/job. Only killing
+# (job_kill's walk, kill's KILL over a job) and nesting see the group: a
+# job its process makes with job_create, and the group its spawn makes,
+# nest inside it. It is freed once no process, zombies included, and no
+# job or group is left in it
+# (job_release_groups), and by group_kill or the end of a job above it.
 #
 # Ending a job: begin_end marks it and its child jobs Ending, so no spawn or
 # job_create lands in them, then every live process inside is marked to
@@ -50,7 +64,7 @@ import fs.home_keys {
 import cap.namespace { ns_root_path }
 import syscall.errno { Errno }
 import proc.ancestry { AncestryError, Lineage, ancestry }
-import proc.job { JobTable, JobError, ROOT_JOB }
+import proc.job { JobTable, JobError, GroupOwner, ROOT_JOB }
 import proc.table {
     MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
     proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
@@ -69,6 +83,11 @@ import cap.types {
 }
 
 var g_jobs: JobTable
+
+# Jobs live or ending, the root job included (/sys/pool/jobs; fs/sysdata.ritz
+# declares it extern).
+pub fn jobs_in_use() -> i64
+    g_jobs.count()
 
 # Boot: only the root job, and init (the running process) in it. After
 # process_create_init made init.
@@ -90,17 +109,56 @@ fn held_job(packed: u64, right: u32) -> Result<u64, Errno>
         return Err(Errno.Srch)
     Ok(entry.object_id)
 
-# The job a process's spawn puts its child in: the caller's own for
-# SpawnIo.job 0, else the job of that JOB handle. Either way the caller
-# needs SPAWN on it, in a handle it holds: Err(Perm) without, Err(Srch)
-# for a named job that has ended.
+# The job that holds authority for job `job`: itself, or for a group the
+# nearest job above it that is not one (proc/job.ritz authority_of).
+pub fn job_authority(job: u64) -> u64
+    g_jobs.authority_of(job)
+
+# The job that holds authority for the process in `slot`.
+fn slot_authority(slot: i32) -> u64
+    job_authority(proc_job(slot))
+
+# The job a process's spawn puts its child in: where the caller is (its
+# group, if it is in one) for SpawnIo.job 0, else the job of that JOB
+# handle. Either way the caller needs SPAWN on it, in a handle it holds:
+# Err(Perm) without, Err(Srch) for a named job that has ended. A handle on
+# the caller's own job starts the child where the caller is too, so a
+# grouped process cannot start one outside its group with the handle it
+# inherited.
 pub fn job_for_spawn(packed: u64) -> Result<u64, Errno>
+    let me: i32 = proc_current_slot()
+    let own: u64 = slot_authority(me)
     if packed != 0
-        return held_job(packed, CAP_RIGHT_SPAWN)
-    let own: u64 = proc_job(proc_current_slot())
+        let named: u64 = held_job(packed, CAP_RIGHT_SPAWN)?
+        return Ok(if named == own then proc_job(me) else named)
     if not caller_holds(own, CAP_RIGHT_SPAWN)
         return Err(Errno.Perm)
-    Ok(own)
+    Ok(proc_job(me))
+
+# A new group under job `parent` (the job its leader would have started
+# in), belonging to `owner`, whose leader is being spawned: its id.
+# Errno.Again while only the reserve is left, Errno.Srch for a parent that
+# has ended. The caller puts the leader in it before anything can see the
+# group empty. Like every job call, it runs on the BSP, which alone
+# changes g_jobs, and no interrupt handler reads or writes it.
+pub fn job_group_for_spawn(parent: u64, owner: GroupOwner) -> Result<u64, Errno>
+    match g_jobs.create_group(parent, owner)
+        Ok(id) => Ok(id)
+        Err(e) => Err(job_errno(e))
+
+# Free every group no process (zombies included) and no job or group is
+# left in: after a process slot is freed (an exit, a reap, a spawn undone).
+# A slot becomes free only on the BSP, where this runs, so the snapshot of
+# who is in which job holds while the table is swept.
+pub fn job_release_groups()
+    var members: [MAX_PROCS]u64 = [0; MAX_PROCS]
+    var n: i64 = 0
+    for i in 0..MAX_PROCS
+        if proc_state(i) != PROC_FREE
+            members[n] = proc_job(i)
+            n += 1
+    let all: Span<u64> = @members
+    let _ = g_jobs.release_empty_groups(all.slice(0, n))
 
 # The rights of `asked` the caller may CapGrant into process `pid`
 # (rights_across_jobs), when it holds GRANT on that process's job. Err(Srch)
@@ -112,10 +170,10 @@ pub fn job_grants_into(pid: u64, asked: u32) -> Result<u32, Errno>
     let st: u8 = proc_state(slot)
     if st == PROC_FREE or st == PROC_ZOMBIE
         return Err(Errno.Srch)
-    let job: u64 = proc_job(slot)
+    let job: u64 = slot_authority(slot)
     if not caller_holds(job, CAP_RIGHT_GRANT)
         return Err(Errno.Perm)
-    Ok(rights_across_jobs(asked, proc_job(proc_current_slot()), job))
+    Ok(rights_across_jobs(asked, slot_authority(proc_current_slot()), job))
 
 # The running process holds a JOB handle on `job` with `right`.
 fn caller_holds(job: u64, right: u32) -> bool
@@ -215,11 +273,15 @@ fn job_errno(e: JobError) -> Errno
 # job_create(parent): a new job under the one `parent` names. Its packed
 # handle, every right; Errno.Perm without CREATE, Errno.Srch for an ended
 # parent, Errno.Again when the job table is full, Errno.NoMem when the
-# caller's capability table is.
+# caller's capability table is. A caller in a group that names its own
+# authority job gets the job inside its group, as its spawns land there,
+# so nothing it starts outlives the group's end.
 pub fn sys_job_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    let parent: u64 = match held_job(rdi, CAP_RIGHT_CREATE)
+    let named: u64 = match held_job(rdi, CAP_RIGHT_CREATE)
         Ok(id) => id
         Err(e) => return e as i64
+    let me: i32 = proc_current_slot()
+    let parent: u64 = if named == slot_authority(me) then proc_job(me) else named
     let job: u64 = match g_jobs.create(parent)
         Ok(id) => id
         Err(e) => return job_errno(e) as i64
@@ -247,14 +309,39 @@ pub fn sys_job_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Again as i64
     let inside: bool = g_jobs.within(proc_job(me), job)
     end_job(job)
+    # The job may have been the last thing in a group above it.
+    job_release_groups()
     if inside
         match proc_mark_exit(proc_current_pid())
             Ok(_) => pass
             Err(_) => pass
     0
 
+# group_kill(leader): end the group process `leader` leads, which the
+# caller spawned it into, and every group inside it, and wait until each of
+# their processes has exited, as job_kill does. The group is named by its
+# leader's pid, which Harland never reuses, so it works after the leader has
+# been collected. 0; Errno.Srch when `leader` leads no group the caller
+# spawned (also once the group has ended, or emptied and been freed),
+# Errno.Again when the caller is itself told to exit while it waits. The
+# caller is never inside the group: it was made under the caller's own job
+# or another it named.
+pub fn sys_group_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let owner: GroupOwner = GroupOwner { leader: rdi, creator: proc_current_pid() }
+    let group: u64 = match g_jobs.group_owned_by(@owner)
+        Some(id) => id
+        None => return Errno.Srch as i64
+    match g_jobs.begin_end(group)
+        Ok(_) => pass
+        Err(e) => return job_errno(e) as i64
+    if not wait_job_empty(group, proc_current_slot())
+        return Errno.Again as i64
+    end_job(group)
+    0
+
 # job_list(job, pids, max): the live processes whose job is `job` itself
-# (not its child jobs): their count, the first `max` pids written to
+# (not its child jobs; a process in a group counts as its authority job's):
+# their count, the first `max` pids written to
 # `pids` as u64s. Errno.Perm without INSPECT, Errno.Srch for an ended job,
 # Errno.Inval for a negative `max`, Errno.Fault for a buffer the caller
 # cannot write.
@@ -273,7 +360,7 @@ pub fn sys_job_list_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     var n: i64 = 0
     for i in 0..MAX_PROCS
         let st: u8 = proc_state(i)
-        if st != PROC_FREE and st != PROC_ZOMBIE and proc_job(i) == job
+        if st != PROC_FREE and st != PROC_ZOMBIE and slot_authority(i) == job
             if n < room
                 out[n] = proc_at(i).pid
             n += 1
@@ -301,7 +388,7 @@ pub fn job_kills_process(pid: u64) -> bool
 # until its parent collects it, so its last events can still be read.
 pub fn job_traces_process(pid: u64) -> bool
     match proc_slot_of(pid)
-        Some(slot) => caller_holds_over(proc_job(slot), CAP_RIGHT_TRACE)
+        Some(slot) => caller_holds_over(slot_authority(slot), CAP_RIGHT_TRACE)
         None => false
 
 # The running process holds `right` on `job` or on a job above it.
@@ -328,7 +415,7 @@ impl Lineage for SessionLineage
 
     fn in_session(self: @SessionLineage, pid: u64) -> bool
         match live_slot(pid)
-            Some(slot) => g_jobs.within(proc_job(slot), self.session)
+            Some(slot) => g_jobs.within(slot_authority(slot), self.session)
             None => false
 
 # process_ancestry(pid, chain, max): `pid`, its parent, and so on up to the
@@ -345,7 +432,7 @@ pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i
     if room > 0 and uptr_check_write(rsi as *u8, (room * 8) as u64) != 0
         return Errno.Fault as i64
     let out: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
-    let lineage: SessionLineage = SessionLineage { session: proc_job(proc_current_slot()) }
+    let lineage: SessionLineage = SessionLineage { session: slot_authority(proc_current_slot()) }
     match ancestry(@lineage, rdi, out)
         Ok(n) => n
         Err(e) =>

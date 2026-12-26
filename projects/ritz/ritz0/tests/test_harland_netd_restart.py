@@ -90,7 +90,7 @@ def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
         body = " ".join(_fn_body(_code(PROCESS), name).split())
         assert "spawn_stdio_inherit()" not in body, name
         assert re.search(
-            r"spawn_(?:process|child_begin)\(.*\bNone(?:, spawn_caps_empty\(\))?\)", body), name
+            r"spawn_(?:process|child_begin)\(.*\bNone, spawn_caps_empty\(\), ChildJob\.Inherited\)", body), name
     begin = _fn_body(_code(PROCESS), "spawn_child_begin")
     assert "stdio: Option<SpawnStdio>" in begin
     _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, map)")

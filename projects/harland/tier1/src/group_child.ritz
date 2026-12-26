@@ -1,0 +1,156 @@
+# group_child: the processes group_test starts in groups, and asks to end
+# them.
+#
+#   group_child wait        read stdin until it ends, then exit 0. Nobody
+#                           closes that pipe, so only a kill stops it: 137.
+#   group_child orphan      start `group_child wait` (stdin and stdout
+#                           shared), write its pid to stdout and exit 0,
+#                           leaving it to run on in the group.
+#   group_child nest        start `group_child wait`, then write its pid,
+#                           the length of its ancestry and the chain's
+#                           second pid, as this process sees them, and wait.
+#   group_child nest_group  start `group_child wait` in a group of its own,
+#                           inside this one, write its pid and wait.
+#   group_child inside      try to end this process's own group by its pid,
+#                           then have a `group_child end <pid>` in the
+#                           group try too; write both errno codes (0:
+#                           ended) and wait.
+#   group_child end <pid>   end the group process <pid> leads: exit 0 if it
+#                           ended, else the errno code.
+#   group_child make_job    make a job with the JOB handle seeded at index
+#                           0 (CREATE on this process's own job), start
+#                           `group_child wait` in it, write its pid and
+#                           wait.
+#
+# Each write is eight bytes. Exit 0 at stdin's end; 1-4 for a step that
+# failed.
+
+import ritzlib.cap { seeded_handle }
+import ritzlib.command { Child, Command, command, end_group }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.job { Job, process_ancestry }
+import ritzlib.os.pid { process_id }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const SELF: StrView = "/test/group_child"
+
+# Read stdin until it ends: 0, or 1 if a read fails.
+fn wait_for_eof() -> i32
+    var input: Fd = fd_stdin()
+    var buf: [16]u8 = [0; 16]
+    loop
+        match input.read(@buf)
+            Ok(n) =>
+                if n == 0
+                    return 0
+            Err(_) => return 1
+
+# Write `values` to stdout, eight bytes each: false if a write fails.
+fn send(values: [i64]) -> bool
+    var out: Fd = fd_stdout()
+    for value in values
+        var v: i64 = value
+        if out.write_all(span_of_bytes<i64>(@&v)).is_err()
+            return false
+    true
+
+# Start `group_child wait`, in a group of its own when `grouped`.
+fn start_waiter(grouped: bool) -> Option<Child>
+    let args: []StrView = [SELF, "wait"]
+    var cmd: Command = command(SELF, @args)
+    if grouped
+        cmd.own_group()
+    match cmd.spawn()
+        Ok(c) => Some(c)
+        Err(_) => None
+
+fn orphan() -> i32
+    let waiter: Child = match start_waiter(false)
+        Some(c) => c
+        None => return 2
+    let pid: []i64 = [waiter.pid() as i64]
+    if send(@pid) then 0 else 3
+
+fn nest() -> i32
+    let waiter: Child = match start_waiter(false)
+        Some(c) => c
+        None => return 2
+    var chain: [4]u64 = [0; 4]
+    let chain_len: i64 = match process_ancestry(waiter.pid(), @chain)
+        Ok(n) => n
+        Err(e) => -(e.code() as i64)
+    let report: []i64 = [waiter.pid() as i64, chain_len, chain[1] as i64]
+    if not send(@report)
+        return 3
+    wait_for_eof()
+
+fn nest_group() -> i32
+    let waiter: Child = match start_waiter(true)
+        Some(c) => c
+        None => return 2
+    let pid: []i64 = [waiter.pid() as i64]
+    if not send(@pid)
+        return 3
+    wait_for_eof()
+
+fn make_job() -> i32
+    let own: Job = Job.from_handle(seeded_handle(0))
+    let inner: Job = match own.create_child()
+        Ok(job) => job
+        Err(_) => return 2
+    let args: []StrView = [SELF, "wait"]
+    var cmd: Command = command(SELF, @args)
+    cmd.in_job(@inner)
+    let waiter: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return 2
+    let pid: []i64 = [waiter.pid() as i64]
+    if not send(@pid)
+        return 3
+    wait_for_eof()
+
+# The errno code of end_group(pid): 0 when it ended the group.
+fn end_code(pid: i32) -> i64
+    match end_group(pid)
+        Ok(_) => 0
+        Err(e) => e.code() as i64
+
+fn inside() -> i32
+    let me: i32 = process_id()
+    let own: i64 = end_code(me)
+    var pid_text: String = string_new()
+    if not pid_text.push_i64(me as i64)
+        return 4
+    let args: []StrView = [SELF, "end", pid_text.as_view()]
+    var helper: Child = match command(SELF, @args).spawn()
+        Ok(c) => c
+        Err(_) => return 2
+    let theirs: i64 = match helper.wait()
+        Ok(code) => code as i64
+        Err(e) => -(e.code() as i64)
+    let report: []i64 = [own, theirs]
+    if not send(@report)
+        return 3
+    wait_for_eof()
+
+# The errno code of ending the group `text` names as a pid; 4 for text
+# that is not one.
+fn end_named(text: StrView) -> i32
+    match text.parse_i64()
+        Some(pid) => end_code(pid as i32) as i32
+        None => 4
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len() < 2
+        return wait_for_eof()
+    match args[1]
+        "orphan" => orphan()
+        "nest" => nest()
+        "nest_group" => nest_group()
+        "inside" => inside()
+        "make_job" => make_job()
+        "end" => if args.len() == 3 then end_named(args[2]) else 4
+        _ => wait_for_eof()

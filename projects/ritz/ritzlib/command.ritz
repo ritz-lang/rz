@@ -38,8 +38,11 @@
 # stops before its first instruction for a debugger on COM2. It is
 # Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
 # Err(Again) while another program is traced.
-# own_group() makes the child lead a process group, which stop_group() kills
-# whole (Linux; Harland's group is a job: in_job, then Job.end).
+# own_group() makes the child lead a group, which stop_group() kills whole:
+# on Linux a process group, on Harland a group the spawn makes, which
+# holds everything the child starts, even after the child has exited and
+# been collected, and lends no authority (harland docs/KERNEL_CONTRACT.md
+# "Jobs"). end_group(pid) ends one by its leader's pid.
 # controlling_terminal() starts the child in a session of its own with its
 # stdin, a terminal, as its controlling terminal, as a terminal emulator or
 # a test driving a program on a pty needs; also Linux-only.
@@ -136,6 +139,8 @@ struct SpawnIo
 const SPAWN_EXACT_CAPS: u32 = 1
 # SpawnIo.flags: the child is homed off the BSP (Command.batch).
 const SPAWN_BATCH: u32 = 2
+# SpawnIo.flags: the child starts in a group of its own (Command.own_group).
+const SPAWN_GROUP: u32 = 4
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -153,12 +158,13 @@ pub struct Command
     traced: bool               # under the debug stub (Harland only)
     batch: bool                # homed off the BSP (Harland; nothing on Linux)
     own_terminal: bool         # stdin becomes the child's controlling terminal
-    own_group: bool            # it leads a process group of its own (Linux)
+    own_group: bool            # it leads a group of its own
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
     pid: i32
     waited: bool
+    grouped: bool              # it leads a group of its own (Command.own_group)
 
 # A Command for `path` with argv `args` (args[0] is argv[0]) and the
 # caller's own stdin, stdout and stderr.
@@ -281,9 +287,13 @@ impl Command
     pub fn controlling_terminal(self: @&Command)
         self.own_terminal = true
 
-    # Start the child as the leader of a new process group (set before it
-    # execs), so Child.stop_group kills what it starts along with it.
-    # Harland has no process groups: there this changes nothing.
+    # Start the child as the leader of a group of its own, so
+    # Child.stop_group kills what it starts along with it. On Linux a new
+    # process group, set before it execs. On Harland a group the kernel
+    # makes with the child: everything it starts stays in it, and it gives
+    # nothing a job would (the child's rights are its parent's job's). The
+    # spawn is Err(Again) when the kernel has no group to spare; the child
+    # is never started without one.
     pub fn own_group(self: @&Command)
         self.own_group = true
 
@@ -402,11 +412,14 @@ impl Child
             Ok(_) => pass
             Err(_) => pass
 
-    # Kill the child's process group, then stop() it: with own_group, what
-    # it started dies with it. A collected child's pid may be reused, so it
-    # is not signalled. On Harland, which has no process groups, stop().
+    # Kill the child's group, then stop() it: with own_group, what it
+    # started dies with it. On Linux the process group, while the child is
+    # not collected (after that its pid may be another's). On Harland the
+    # group, which outlives a collected leader, so what it left running
+    # still ends; this returns once all of it has exited. Without
+    # own_group, stop().
     pub fn stop_group(self: @&Child)
-        if not self.waited
+        if group_reachable(self)
             match child_kill_group(self.pid)
                 Ok(_) => pass
                 Err(_) => pass
@@ -446,6 +459,16 @@ pub fn end_process(pid: i32) -> Result<(), Errno>
     if pid < 1
         return Err(Errno.Inval)
     child_kill(pid)
+
+# End the group process `pid` leads, as Child.stop_group ends a child's:
+# every process in it is killed. Linux: SIGKILL to process group `pid`.
+# Harland: GroupKill, which returns once all of them have exited, and
+# which only the process that spawned the leader may make. Err(Inval) for
+# a pid under 1; Err(Srch) when `pid` leads no group the caller may end.
+pub fn end_group(pid: i32) -> Result<(), Errno>
+    if pid < 1
+        return Err(Errno.Inval)
+    child_kill_group(pid)
 
 # Collect child `index` of `children`, which has exited.
 fn collect_at(children: @&Vec<Child>, index: i64) -> Result<Exited, Errno>
@@ -609,7 +632,13 @@ fn command_start(
                 sys_exit(127)
         sys_execve(path, argv.ptrs.as_ptr(), envp.ptrs.as_ptr())
         sys_exit(127)
-    Ok(Child { pid: pid, waited: false })
+    # The parent sets the group too, so it exists before spawn returns and a
+    # stop_group or end_group straight after finds it. Its result is not
+    # checked: once the child has exec'd this fails with EACCES, and by then
+    # the child's own setpgid has run.
+    if own_group
+        syscall2(SYS_SETPGID, pid as i64, pid as i64)
+    Ok(Child { pid: pid, waited: false, grouped: own_group })
 
 # wait4(2) for `pid`: its exit code, or 128 + the signal that killed it.
 [[target_os = "linux"]]
@@ -699,6 +728,12 @@ fn child_kill(pid: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
+# Whether stop_group may signal the child's process group: only while the
+# child is not collected, since its pid may then be another process's.
+[[target_os = "linux"]]
+fn group_reachable(child: @Child) -> bool
+    not child.waited
+
 # kill(2) of the process group `pid` leads, with SIGKILL. Err(Srch) when
 # `pid` leads none.
 [[target_os = "linux"]]
@@ -756,6 +791,8 @@ fn command_start(
     var flags: u32 = if exact_caps then SPAWN_EXACT_CAPS else 0
     if batch
         flags = flags | SPAWN_BATCH
+    if own_group
+        flags = flags | SPAWN_GROUP
     var rec: SpawnIo = SpawnIo {
         stdio: stdio, caps: caps, job: job, envc: envc, flags: flags, envp: envp
     }
@@ -765,7 +802,7 @@ fn command_start(
     leave_dir(home)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
-    Ok(Child { pid: rc as i32, waited: false })
+    Ok(Child { pid: rc as i32, waited: false, grouped: own_group })
 
 # Change to `dir`, if there is one, for a spawn: Some(the directory to come
 # back to). A Harland child starts in its parent's directory.
@@ -824,10 +861,20 @@ fn children_wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
         return Err(Errno.Child)
     collect_at(children, rc)
 
-# Harland has no process groups: a group of its own is a job (in_job).
+# Whether stop_group may end the child's group: whenever it leads one.
+# Harland never reuses a pid, so a collected leader still names its group.
+[[target_os = "harland"]]
+fn group_reachable(child: @Child) -> bool
+    child.grouped
+
+# Harland's group_kill(pid) (0x211): every process in the group `pid` leads
+# exits, and this returns once they all have.
 [[target_os = "harland"]]
 fn child_kill_group(pid: i32) -> Result<(), Errno>
-    Err(Errno.NoSys)
+    let rc: i64 = syscall1(SYS_GROUP_KILL, pid as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
 
 # Harland's kill(pid) (92): the child exits with 137 at its next return to
 # user.

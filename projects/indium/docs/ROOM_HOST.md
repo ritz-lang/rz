@@ -437,21 +437,21 @@ milestone's DONE WHEN.
 
 ### 5.3 How many rooms fit
 
-The kernel's tables are fixed at boot: `MAX_PROCS` 128, `MAX_JOBS` 64,
+The kernel's tables are fixed at boot: `MAX_PROCS` 128, `MAX_JOBS` 256,
 `PIPE_MAX` 64, `NS_ROOTS_MAX` 64. A room, at its busiest (a build at `-j 2`
 under a Bash tool call while steven streams a turn):
 
 | Resource | One room | The base system | Rooms that fit |
 |---|---|---|---|
 | processes | adele, steven, a shell or two, `rz`, two `ritz1`, a linker, its log collector: about 10 | init, svcd, netd, resolvd, sshd, authd, roomd, svcstore and a collector each: about 20 | (128 - 20) / 10 = 10 |
-| jobs | 1 (its own) | about 12 | 50 |
+| jobs | 1 (its own), and a group per tool command steven stops as a whole | about 12 | 190 groups, past the 64 slots kept for jobs |
 | pipes | the collector's, each tool command's stdout and stderr, `rz`'s children: about 6 | about 12 | (64 - 12) / 6 = 8 |
 | narrowed paths | 1 (`${dir}`; `/bin`, `/share`, `/etc` and its mirror are shared roots) | about 8 | 56 |
 | memory | two ritz1 steps at 406 MiB peak (`test_oom_build_boot.sh`), steven, adele, deckard: `room_memory_mib` 2048 | about 512 | (RAM - 512 MiB) / 2048: 7 in 16 GiB |
 
 So pipes bind first, then processes, then memory, at six to eight rooms.
 H2 raises the tables, which are arrays of small records: `MAX_PROCS` 512,
-`MAX_JOBS` 256, `PIPE_MAX` 256, `NS_ROOTS_MAX` 256. Then memory binds,
+`PIPE_MAX` 256, `NS_ROOTS_MAX` 256 (`MAX_JOBS` is 256 already). Then memory binds,
 which is the limit to have. These are estimates; H8 measures them and
 records the numbers in §11.
 
