@@ -1,10 +1,10 @@
 # name_check.ritz - each name a file writes is one it may use
 #
-# LANGUAGE_SPEC §15.1, §15.4.  Two questions, asked of the input's own fns as
-# written, generic ones included, before anything rewrites or instantiates
-# them (body_names lists the uses):
+# LANGUAGE_SPEC §15.1, §15.4.  Two questions, asked of the input as written,
+# generic items included, before anything rewrites or instantiates them
+# (body_names lists a fn's uses, and the parser's notes every type name):
 #
-#   - does an import hide the name?  import_vis knows; any fn.
+#   - does an import hide the name?  import_vis knows; anywhere in the file.
 #   - does the name name anything?  Of a template only: Sema asks it of every
 #     other fn, with its types to hand, but sees a template as its instances,
 #     and a file need not make any.
@@ -12,13 +12,15 @@
 # A hidden name stops the compile before the second question, as in ritz0
 # (import_visibility.py, then name_resolver.py), whose words these are.
 
+import ritzlib.cmp
 import ritzlib.gvec
 import ritzlib.io
 import ritzlib.option
+import ritzlib.sort
 import ritzlib.strview
 
 import ast
-import ast_helpers      # the alias tables, fn_is_naked
+import ast_helpers      # the type-name notes, fn_is_naked
 import ast_query        # eprint_bytes
 import ast_type_syntax  # is_heap_new
 import body_names { NameRole, NameUse, body_name_uses }
@@ -30,11 +32,41 @@ import impl_names { impl_method_by_symbol }
 import import_vis
 import monomorph        # type_param_index
 import sema
+import type_name_check  # tn_is_type_param
 
-# Which question a pass asks.
-enum Question
-    Hidden
-    Unknown
+# A fn of the input's with a body, and the impl it is a method of, or null.
+struct InputFn
+    f: *FnDef
+    ib: *ImplBlock
+
+impl InputFn
+    fn is_template(self: @InputFn) -> bool
+        self.f.type_params != null or (self.ib != null and self.ib.type_params != null)
+
+    # Make this the fn `sm` judges names in.
+    fn enter(self: @InputFn, sm: @&Sema)
+        sm.cur_fn = self.f
+        sm.cur_impl = self.ib
+
+# True if `file` is the input `sm` checks; an item with no file is the input's.
+fn is_input_file(sm: @&Sema, file: StrView) -> bool
+    file.len == 0 or file.eq(sm.file)
+
+fn add_input_fns(sm: @&Sema, first: *FnDef, ib: *ImplBlock, fns: @&Vec<InputFn>)
+    var f: *FnDef = first
+    while f != null
+        if f.body != null and not fn_is_naked(sm.pctx, f) and is_input_file(sm, f.def_file)
+            fns.push(InputFn { f: f, ib: ib })
+        f = f.next
+
+fn input_fns(sm: @&Sema) -> Vec<InputFn>
+    var fns: Vec<InputFn> = vec_new<InputFn>()
+    add_input_fns(sm, sm.module.functions, null, @&fns)
+    var ib: *ImplBlock = sm.module.impls
+    while ib != null
+        add_input_fns(sm, ib.methods, ib, @&fns)
+        ib = ib.next
+    fns
 
 fn names_type_param_exactly(sm: @&Sema, name: StrView) -> bool
     if type_param_index(sm.cur_fn.type_params, name).is_some()
@@ -43,42 +75,93 @@ fn names_type_param_exactly(sm: @&Sema, name: StrView) -> bool
 
 # --- Hidden by an import -------------------------------------------
 
-# True if `name` is the target of an alias the input uses: the parser put it
-# in place of the alias the input wrote, and the alias is the use.
-fn is_alias_target(sm: @&Sema, name: StrView) -> bool
-    for i in vis_alias_uses_from(sm.pctx)..vis_alias_uses_to(sm.pctx)
-        var span: SrcSpan
-        match type_alias_find(sm.pctx, alias_use_at(sm.pctx, i, @span))
-            Some(alias) =>
-                if alias.type_name.eq(name)
-                    return true
-            None => pass
-    false
+struct HiddenUse
+    name: StrView
+    at: SrcSpan
 
-# The input's type-alias uses, wherever written.
-fn check_alias_uses(sm: @&Sema)
-    for i in vis_alias_uses_from(sm.pctx)..vis_alias_uses_to(sm.pctx)
-        var span: SrcSpan
-        let name: StrView = alias_use_at(sm.pctx, i, @span)
-        report_if_hidden(sm, span, name)
+impl Ord for HiddenUse
+    fn compare(self: @HiddenUse, other: @HiddenUse) -> Ordering
+        if self.at.line != other.at.line
+            return cmp_i64(self.at.line as i64, other.at.line as i64)
+        cmp_i64(self.at.col as i64, other.at.col as i64)
 
-fn check_type_use(sm: @&Sema, at: SrcSpan, name: StrView)
-    if not names_type_param_exactly(sm, name) and not is_alias_target(sm, name)
-        report_if_hidden(sm, at, name)
-
-# A generic's `$` suffix (`Vec$i32`) is no part of the name written.
-fn report_if_hidden(sm: @&Sema, at: SrcSpan, written: StrView)
+# Add the use at `at` of the name `written` to `found` if an import hides it.
+# A generic call's `$` suffix (`vec_new$i32`) is no part of the name.
+fn note_if_hidden(ctx: @&ParseCtx, found: @&Vec<HiddenUse>, at: SrcSpan, written: StrView)
     let name: StrView = written.take(written.find_byte('$'))
     # `heap e`'s call is the compiler's: ritz0 finds malloc in any module
     # loaded, imported plainly or not.
-    if is_heap_new(name)
-        return
-    let hidden: *VisEntry = match vis_hidden(sm.pctx, name)
+    if not is_heap_new(name) and vis_hidden(ctx, name).is_some()
+        found.push(HiddenUse { name: name, at: at })
+
+# The input's type-alias uses, wherever written: the parser put each one's
+# target in its place.
+fn find_hidden_aliases(ctx: @&ParseCtx, found: @&Vec<HiddenUse>)
+    for i in vis_alias_uses_from(ctx)..vis_alias_uses_to(ctx)
+        var span: SrcSpan
+        let name: StrView = alias_use_at(ctx, i, @span)
+        note_if_hidden(ctx, found, span, name)
+
+# The other type names the input writes, in its fns and out of them.
+fn find_hidden_types(sm: @&Sema, found: @&Vec<HiddenUse>)
+    var scope: *TnScope = tn_scopes(sm.pctx)
+    while scope != null
+        if is_input_file(sm, scope.file)
+            find_hidden_types_in(sm, scope, found)
+        scope = scope.next
+
+fn find_hidden_types_in(sm: @&Sema, scope: *TnScope, found: @&Vec<HiddenUse>)
+    var n: *TnNote = scope.notes
+    while n != null
+        match hidden_type_place(sm, scope, n.name)
+            Some(at) => note_if_hidden(sm.pctx, found, at, n.name)
+            None => pass
+        n = n.next
+
+# Where the input writes the type `name`, noted in `scope`, if an import hides
+# it; None for one that is not hidden, or not the input's use.
+fn hidden_type_place(sm: @&Sema, scope: *TnScope, name: StrView) -> Option<SrcSpan>
+    # An alias's name is find_hidden_aliases's.
+    if tn_is_type_param(scope, name) or type_alias_declared(sm.pctx, name)
+        return None
+    if vis_hidden(sm.pctx, name).is_none()
+        return None
+    let at: *TypeNameAt = type_name_claim(sm.pctx, name)?
+    # The target of another file's alias is that file's use.
+    if not is_input_file(sm, at.file)
+        return None
+    Some(diag_span(at.line, at.col))
+
+# The trait and the type of each of the input's impls, at its `impl`.
+fn find_hidden_impls(sm: @&Sema, found: @&Vec<HiddenUse>)
+    var ib: *ImplBlock = sm.module.impls
+    while ib != null
+        if is_input_file(sm, ib.def_file)
+            note_if_hidden(sm.pctx, found, ib.impl_span, ib.trait_name)
+            note_if_hidden(sm.pctx, found, ib.impl_span, ib.type_name)
+        ib = ib.next
+
+# The names `sm.cur_fn`'s body uses, but for the types find_hidden_types finds.
+fn find_hidden_names(sm: @&Sema, found: @&Vec<HiddenUse>)
+    let uses: Vec<NameUse> = body_name_uses(sm.cur_fn, Some(sm.pctx))
+    for use in uses
+        match use.role
+            # A struct's name is find_hidden_types's; an alias written as a
+            # literal's (`LPt { .. }`) no alias use logs, so it is judged here.
+            Struct =>
+                if type_alias_declared(sm.pctx, use.name)
+                    note_if_hidden(sm.pctx, found, use.at, use.name)
+            _ =>
+                if not names_type_param_exactly(sm, use.name)
+                    note_if_hidden(sm.pctx, found, use.at, use.name)
+
+fn report_hidden(sm: @&Sema, use: @HiddenUse)
+    let hidden: *VisEntry = match vis_hidden(sm.pctx, use.name)
         Some(entry) => entry
         None => return
-    sema_error_at(sm, at.line, at.col)
+    sema_error_at(sm, use.at.line, use.at.col)
     eprint_char('`')
-    eprint_bytes(name)
+    eprint_bytes(use.name)
     let origin: StrView = hidden.origin.unwrap_or("")
     match hidden.via
         Some(via) =>
@@ -94,22 +177,18 @@ fn report_if_hidden(sm: @&Sema, at: SrcSpan, written: StrView)
             eprints(origin)
             eprints(" { … }`\n")
 
-fn check_hidden(sm: @&Sema, f: *FnDef)
-    # The parser keeps no span for a signature's types: they are at the fn.
-    let at: SrcSpan = diag_span(f.line, f.col)
-    check_type_use(sm, at, f.return_type_name)
-    var p: *Param = f.params
-    while p != null
-        check_type_use(sm, at, p.param_type_name)
-        p = p.next
-    let uses: Vec<NameUse> = body_name_uses(f, Some(sm.pctx))
-    for use in uses
-        match use.role
-            TypeName =>
-                check_type_use(sm, use.at, use.name)
-            _ =>
-                if not names_type_param_exactly(sm, use.name)
-                    report_if_hidden(sm, use.at, use.name)
+# Refuse each use the input makes of a name an import hides, in source order.
+fn refuse_hidden(sm: @&Sema, fns: @Vec<InputFn>)
+    var found: Vec<HiddenUse> = vec_new<HiddenUse>()
+    find_hidden_aliases(sm.pctx, @&found)
+    find_hidden_types(sm, @&found)
+    find_hidden_impls(sm, @&found)
+    for i in 0..fns.len()
+        fns[i].enter(sm)
+        find_hidden_names(sm, @&found)
+    sort<HiddenUse>(@&found)
+    for i in 0..found.len()
+        report_hidden(sm, @found[i])
 
 # --- Naming nothing, in a template ---------------------------------
 
@@ -158,50 +237,21 @@ fn check_unknown_use(sm: @&Sema, use: @NameUse)
         # type_name_check judges a type's name, and sizeof's lowering its operand.
         SizeofOperand | Struct | TypeName => pass
 
-fn check_unknown(sm: @&Sema, f: *FnDef)
-    let uses: Vec<NameUse> = body_name_uses(f, Some(sm.pctx))
+fn check_unknown(sm: @&Sema)
+    let uses: Vec<NameUse> = body_name_uses(sm.cur_fn, Some(sm.pctx))
     for use in uses
         check_unknown_use(sm, @use)
 
-# --- The walk ------------------------------------------------------
-
-# Ask `question` of `f`, a method of `ib` or a free fn (null).
-fn check_fn(sm: @&Sema, question: Question, f: *FnDef, ib: *ImplBlock)
-    if f.body == null or fn_is_naked(sm.pctx, f)
-        return
-    if f.def_file.len > 0 and not f.def_file.eq(sm.file)
-        return
-    sm.cur_fn = f
-    sm.cur_impl = ib
-    match question
-        Hidden =>
-            check_hidden(sm, f)
-        Unknown =>
-            if f.type_params != null or (ib != null and ib.type_params != null)
-                check_unknown(sm, f)
-    sm.cur_fn = null
-    sm.cur_impl = null
-
-fn check_fns(sm: @&Sema, question: Question)
-    var f: *FnDef = sm.module.functions
-    while f != null
-        check_fn(sm, question, f, null)
-        f = f.next
-    var ib: *ImplBlock = sm.module.impls
-    while ib != null
-        var method: *FnDef = ib.methods
-        while method != null
-            check_fn(sm, question, method, ib)
-            method = method.next
-        ib = ib.next
-
-# Check the names in input `path`'s own fns, `m` being its merged module, not
-# yet monomorphised.  Returns how many errors it reported.
+# Check the names in input `path`, `m` being its merged module, not yet
+# monomorphised.  Returns how many errors it reported.
 pub fn name_check_module(ctx: @&ParseCtx, m: *Module, path: StrView) -> i32
-    let sm: *Sema = compile_new<Sema>()
+    let sm: @&Sema = compile_new<Sema>()
     sema_init(ctx, sm, m, path)
-    check_alias_uses(sm)
-    check_fns(sm, Question.Hidden)
+    let fns: Vec<InputFn> = input_fns(sm)
+    refuse_hidden(sm, @fns)
     if sm.error_count == 0
-        check_fns(sm, Question.Unknown)
+        for i in 0..fns.len()
+            if fns[i].is_template()
+                fns[i].enter(sm)
+                check_unknown(sm)
     sm.error_count

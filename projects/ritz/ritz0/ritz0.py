@@ -312,9 +312,10 @@ def _resolve(ctx: _Compile) -> bool:
         return False
     # A plain `import` is private: what reaches this file only through
     # another module's plain import is undefined here.
+    compiled = _filter_by_target_os(ctx.module, ctx.target_os, ctx.target_arch)
     if not _report(check_import_visibility(
-            ctx.module.items, resolver, ctx.source_abs_path, module),
-            "Error: "):
+            ctx.module.items, compiled.items, resolver, ctx.source_abs_path,
+            module), "Error: "):
         return False
 
     ctx.type_copies = resolver.type_copies()

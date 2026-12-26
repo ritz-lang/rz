@@ -325,7 +325,7 @@ empty. A note that belongs to a move goes on that check's own entry.
   that reaches the input only through another module's plain `import` is an
   error at its use, as is one a `pub import t { x }` on the way leaves out.
   main records each loaded module and import edge before merging;
-  `name_check` asks `vis_hidden` at each use in the input's own fns.
+  `name_check` asks `vis_hidden` at each use in the input.
   Over the same tables, `vis_selective_check` refuses a name in the input's
   `import m { … }` that `m` doesn't define, at the name (§15.1, R54, #3467),
   once imports are resolved and before any later pass.

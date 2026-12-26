@@ -220,9 +220,10 @@ SOURCES = \
 # - cpu: sha256 asks it for the SHA instructions.
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
 #   fd_open and fs terminate it for the kernel.
+# - sort: name_check and type_name_check report in source order.
 # - ascii: the byte classes and digit values strview and fmt_digits use.
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env os_pid timer errno float bump fmt_display fmt_impls fmt_writer fmt_spec path path_norm cpu sha256
+RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env os_pid timer errno float bump fmt_display fmt_impls fmt_writer fmt_spec path path_norm cpu sha256 sort
 
 # Build artifacts
 LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))

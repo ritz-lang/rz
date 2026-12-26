@@ -693,6 +693,7 @@ pub fn typeref_new(p: @&Parser, kind: TypeKind) -> *TypeRef
     t.fn_sig = null
     t.inner_ref = InnerRef.Plain
     t.ref_inner = TypeKind.Void
+    t.tuple = null
     return t
 
 pub fn tr_kind(tr: *TypeRef) -> TypeKind
@@ -984,34 +985,40 @@ pub fn note_type_name_written(p: @&Parser, name: StrView, line: i32, col: i32)
     at.next = p.ctx.type_name_at
     p.ctx.type_name_at = at
 
-# A type name written where the AST keeps no source spelling:
-# a generic argument (the slot holds the mangled `Option$Nope`), an enum
-# payload (enums have no AST node), an alias's target and a cast's type.
-# Each is noted as it parses, and the item it sits in claims the notes when
-# its action runs (items end after their contents), with the type parameters
-# in scope there: a fn's (and, for a method, its impl's, which
-# impl_block_new adds), a struct's or an enum's; an alias's or a global's
-# none.  type_name_check.ritz judges each note in its scope.
+# Each type name a file writes, noted for name_check.ritz (does an import hide
+# it?) and type_name_check.ritz (does it name anything?).  A declaration's
+# action notes its type (tn_note_type); a generic argument, a cast's type and a
+# struct literal's name are noted as they parse.  The item a note sits in
+# claims it when its action runs (items end after their contents), with the
+# type parameters in scope there: a fn's (and, for a method, its impl's, which
+# impl_block_new adds), a struct's, a trait's or an enum's; an alias's, a
+# const's or a global's none.
 #
-# A note is the IDENT a type ended with (`Nope` of `*Nope`); one type_named
-# did not record (a primitive, an alias's name) is never reported.
+# A rule that may yet fail, as `a < b` read as a call's `<b>` does, notes
+# nothing: the grammar can't take a note back.  Read a note's place with
+# type_name_claim: one type_named did not record (a primitive, an alias's
+# name) has none.
 # struct TnNote: ast.ritz, beside ParseCtx.
 
 # struct TnScope: ast.ritz, beside ParseCtx.
 
 # State: ParseCtx.tn_pending, .tn_scopes, .tn_enum_params
 
+# True inside an item gated to another target (a fn, or a whole impl): what it
+# names is never compiled, so it is not judged.
+pub fn in_gated_item(p: @&Parser) -> bool
+    p.skip_item or p.ctx.impl_gated_out
+
 pub fn tn_note(p: @&Parser, name: StrView)
     tn_note_kind(p, name, false)
 
 fn tn_note_kind(p: @&Parser, name: StrView, struct_lit: bool)
-    # Inside an item gated to another target (a fn, or a whole impl), the
-    # name is never compiled, so it is not judged.
-    if p.skip_item or p.ctx.impl_gated_out or name.ptr == null or name.len <= 0
+    if in_gated_item(p) or name.ptr == null or name.len <= 0
         return
     let n: *TnNote = parser_new<TnNote>(p)
     n.name = name
     n.struct_lit = struct_lit
+    n.sizeof_elem = false
     n.next = p.ctx.tn_pending
     p.ctx.tn_pending = n
 
@@ -1026,6 +1033,22 @@ pub fn tn_last_written(p: @&Parser, back: i32) -> Option<*Token>
         return None
     Some(t)
 
+# Note the names a type is written with, `S` of `**S`, `[2]S` or `(i32, S)`.
+# Its generic arguments, and a fn type's parts, are already noted.
+pub fn tn_note_type(p: @&Parser, tr: *TypeRef)
+    var t: *TypeRef = tr
+    while t != null
+        if t.kind == TypeKind.Struct
+            tn_note(p, t.name)
+        tn_note_elems(p, t)
+        t = if t.kind == TypeKind.Array then t.elem else t.pointee
+
+fn tn_note_elems(p: @&Parser, tuple: *TypeRef)
+    var part: *TupleElem = tuple.tuple
+    while part != null
+        tn_note_type(p, part.field.field_ty)
+        part = part.next
+
 # Note the type that ended `back` tokens before p.pos, if it ended with a name.
 pub fn tn_note_last(p: @&Parser, back: i32)
     match tn_last_written(p, back)
@@ -1036,18 +1059,17 @@ pub fn tn_note_last(p: @&Parser, back: i32)
 # `g<@Nope>(r)` is a bare token (type_name), never a type_spec, so type_named
 # neither saw nor located it: locate it here and note it.
 pub fn tn_note_tok(p: @&Parser, tok: Token)
-    if p.skip_item or p.ctx.impl_gated_out or tok.kind != TOK_IDENT
+    if in_gated_item(p) or tok.kind != TOK_IDENT
         return
     note_type_name_written(p, tok.text, tok.line, tok.col)
     tn_note(p, tok.text)
 
 # A generic call's full argument list `g<i32, *Nope>(3)`.  Each
-# argument is a type_spec (type_named located it), but only
-# type_generic_with_saved noted them.
+# argument is a type_spec (type_named located it).
 fn tn_note_args(p: @&Parser, ga: *GenericArg)
     var cur: *GenericArg = ga
     while cur != null
-        tn_note(p, cur.written)
+        tn_note_type(p, cur.ty_ref)
         cur = cur.next
 
 # cast_type_end_check: a cast's type ran on into a comparison (`a as Id < b,
@@ -1422,10 +1444,12 @@ fn tn_note_base(p: @&Parser, name_sv: StrView)
 
 pub fn type_generic_with_saved(p: @&Parser, base_name_sv: StrView, ga: *GenericArg) -> *TypeRef
     tn_note_base(p, base_name_sv)
-    var cur: *GenericArg = ga
-    while cur != null
-        tn_note(p, cur.written)
-        cur = cur.next
+    tn_note_args(p, ga)
+    generic_instance(p, base_name_sv, ga)
+
+# type_generic_with_saved for a type that may yet turn out to be none: its
+# names are its declaration's to note.
+pub fn generic_instance(p: @&Parser, base_name_sv: StrView, ga: *GenericArg) -> *TypeRef
     let mangled_sv: StrView = mangle_generic_args(p, base_name_sv, ga)
     if not p.skip_item
         generic_use_note_mangled(p.ctx, mangled_sv, ga, diag_span(0, 0), parse_file_copy_shared(p))
@@ -1814,6 +1838,11 @@ pub fn expr_type_operand(p: @&Parser, count: i64, t: TypeKind, name_sv: StrView,
 # other callee: `f([8]u8)` is not a program).  type_array_expr builds the
 # whole `[N]..T` TypeRef; type_facts reads its shape.
 pub fn sizeof_array_type_call(p: @&Parser, name_tok: Token, lbracket: Token, len_expr: *Expr, elem: *TypeRef) -> *Expr
+    let before: *TnNote = p.ctx.tn_pending
+    tn_note_last(p, 2)    # before the `)`
+    if p.ctx.tn_pending != before
+        p.ctx.tn_pending.sizeof_elem = true
+    tn_note_elems(p, elem)
     # Any constant length, folded as a declaration's is.
     let t: *TypeRef = type_array_expr(p, len_expr, lbracket.line, lbracket.col, elem)
     let facts: *TypeFacts = type_facts(p, t)
@@ -2105,7 +2134,7 @@ pub fn generic_tok_arg(p: @&Parser, tok: Token) -> *GenericArg
     ga.ty = TypeKind.Void
     ga.name = strview_empty()
     ga.next = null
-    ga.written = tok.text
+    ga.ty_ref = null
     ga.at = diag_span(tok.line, tok.col)
     ga
 

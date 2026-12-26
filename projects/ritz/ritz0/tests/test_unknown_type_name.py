@@ -89,6 +89,15 @@ REFUSED = {
     "generic_base_ret": "fn f() -> *^Zork<u8>\n    null\n",
     "generic_base_in_arg": "struct P\n    a: Option<*^Zork<u8>>\n",
     "vec_without_import": "fn f(a: @^Vec<u8>) -> i64\n    0\n",
+    # A type inside another: a fn type's parameters and return, a tuple's
+    # element; and the signatures no body follows.
+    "fn_type_param": "struct P\n    f: fn(*^Nope) -> i32\n",
+    "fn_type_ret": "struct P\n    f: fn(i32) -> *^Nope\n",
+    "tuple_element": "fn f(p: (i32, *^Nope)) -> i32\n    0\n",
+    "trait_param": "trait U\n    fn go(self: @Self, s: *^Nope) -> i32\n",
+    "trait_ret": "trait U\n    fn go(self: @Self) -> *^Nope\n",
+    "extern_param": "extern fn f(s: *^Nope) -> i32\n",
+    "const_type": "const K: *^Nope = null\n",
     # A return type however far its fn's name is: a signature over 4 KiB,
     # on one line and broken across lines inside its brackets.
     "ret_after_long_params": "fn f(" + ", ".join(f"param_{k:03d}: i64" for k in range(300)) + ") -> ^Nope\n    0\n",
@@ -278,6 +287,10 @@ KNOWN = (
     # A comparison after a cast: `b` and `c` are values, not `Id<b, c>`.
     "fn two(x: bool, y: bool) -> i32\n    0\n\n"
     "fn cmp(a: i32, b: i32, c: i32, d: i32) -> i32\n    two(a as Id < b, c > d)\n\n"
+    # Values the grammar first tries as types: a tuple's element, a slice's.
+    "fn cmp_casts(a: i32, b: i32) -> bool\n    (a as i64) < (b as i64)\n\n"
+    "const LEN: i64 = 4\n\n"
+    "fn sized() -> i32\n    var b: [LEN]u8\n    b[0] = 0\n    b[0] as i32\n\n"
     # A generic's own name, declared, built in or imported.
     "fn built(a: Span<u8>, o: Option<i32>, r: Result<i32, i32>, x: Opt<i32>) -> i64\n"
     "    a.len\n\n"

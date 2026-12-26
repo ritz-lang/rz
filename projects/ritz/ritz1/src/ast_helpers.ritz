@@ -1984,13 +1984,10 @@ pub fn decl_fn_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam, p
 # The file each trait was declared in, so a trait impl on a
 # primitive/built-in can be admitted only in the trait's file.
 # State: ParseCtx.trait_files (a Vec<StrView> beside trait_names)
-
-pub fn trait_declared_record(ctx: @&ParseCtx, name_sv: StrView)
-    trait_record(ctx, name_sv, 0)
-
-# `trait Conv<T>` (§12.3): its signatures see its parameters, and an impl or
-# a bound gives as many arguments as it declares.
-pub fn trait_generic_record(p: @&Parser, name_sv: StrView, params: *TypeParam)
+#
+# `trait Conv<T>` (§12.3): its signatures see its parameters, `params`, and an
+# impl or a bound gives as many arguments as it declares.
+pub fn trait_record_new(p: @&Parser, name_sv: StrView, params: *TypeParam)
     tn_claim(p, params, null)
     var n: i32 = 0
     var tp: *TypeParam = params
@@ -2092,6 +2089,7 @@ pub fn capture_global_fn_sig(p: @&Parser, tr: *TypeRef) -> *TypeRef
 # Grammar signature: global_var_new(p, name, len, tr, init_expr, line, col)
 pub fn global_var_new(p: @&Parser, name_sv: StrView, tr: *TypeRef, init_expr: *Expr, line: i32, col: i32) -> *GlobalVarDef
     let var_type: TypeKind = tr_kind(tr)
+    tn_note_type(p, tr)
     array_lit_length_decl(p, tr, init_expr)   # (LARB R42)
     # Bumped from 64 → 96 to fit the array_* fields below.
     # Without the extra slack, parser_alloc handed back 64 bytes and the
@@ -2320,6 +2318,7 @@ pub fn extern_fn_def_new(p: @&Parser, name_sv: StrView, params: *Param, ret: *Ty
 pub fn param_new(p: @&Parser, name_sv: StrView, ty: *TypeRef, line: i32, col: i32) -> *Param
     # A by-value `[N][M]T` keeps its shape (param_of_type).
     note_pass_binding(p.ctx, name_sv)
+    tn_note_type(p, ty)
     let param: *Param = param_of_type(p, name_sv, ty)
     param.name_span.line = line
     param.name_span.col = col
@@ -2512,6 +2511,8 @@ pub fn field_link(first: *StructField, rest: *StructField) -> *StructField
 pub fn const_new(p: @&Parser, name: StrView, tr: *TypeRef, val: *Expr, line: i32, col: i32) -> *ConstEntry
     let facts: *TypeFacts = type_facts(p, tr)
     let ty: TypeKind = facts.kind
+    tn_note_type(p, tr)
+    tn_claim(p, null, null)
     nd_array_reject(p, tr, line, col, "a const")
     array_lit_length_decl(p, tr, val)   # (LARB R42)
     # Bumped from 40 → 128 to fit the extra metadata fields appended to
@@ -2553,7 +2554,6 @@ pub fn const_new(p: @&Parser, name: StrView, tr: *TypeRef, val: *Expr, line: i32
     c.ptr_pointee = TypeKind.Void
     if ty == TypeKind.Ptr
         c.ptr_pointee = facts.pointee_type
-    c.named_type = facts.type_name
     # Capture array element info from the parser's latched state. When
     # ty != TypeKind.Array these are zero/null. parse_type_spec populates
     # the last_array_* side channel when it consumes `[N]T`.
@@ -2706,26 +2706,6 @@ fn note_type_name_at(p: @&Parser, name: StrView)
     if same_source(t.text, name)
         note_type_name_written(p, t.text, t.line, t.col)
 
-# A struct-style variant's fields (`A` / `    x: Nope`) have no
-# StructDef for type_name_check.ritz to walk; the enum claims these notes.
-# A slot counts only if its name is written on the field's own line, after
-# the field's name, as tn_struct judges a struct's: `f: fn(i64) -> i64`
-# after `-> @&T` keeps that `T` (test_unknown_type_name.py KNOWN's `CbE`),
-# which was judged where it was written.
-fn tn_note_slot(p: @&Parser, field: StrView, name_sv: StrView)
-    match src_between(p.ctx, field, name_sv)
-        Some(between) =>
-            if between.len > 0 and between.find_byte('\n') == between.len
-                tn_note(p, name_sv)
-        None => return
-
-fn tn_note_fields(p: @&Parser, fields: *StructField)
-    var f: *StructField = fields
-    while f != null
-        tn_note_slot(p, f.name, f.field_type_name)
-        tn_note_slot(p, f.name, f.array_elem_type_name)
-        f = f.next
-
 # impl_block_new: its methods see its type parameters.  A method's scope is
 # near the list's head: methods claim just before their impl's action runs.
 fn tn_claim_impl(ctx: @&ParseCtx, params: *TypeParam, methods: *FnDef)
@@ -2809,6 +2789,7 @@ fn fn_set_ret_records(f: *FnDef, p: @&Parser, ret: *TypeRef)
 # The return `*TypeRef` itself carries the shape and the fn
 # signature, so nothing is left to latch on the Parser.
 pub fn capture_fn_return_type(p: @&Parser, ret: *TypeRef) -> *TypeRef
+    tn_note_type(p, ret)
     ret
 
 # Capture the variable type name after parsing type_spec but before parsing initializer expr.
@@ -3143,9 +3124,6 @@ pub fn enum_variant_record_tuple(p: @&Parser, name_sv: StrView, tr: *TypeRef, li
 # (struct name, pointee, array shape) right after THIS type_spec, before the
 # next one overwrites it.  Named by enum_variant_record_tuple_n.
 pub fn variant_type_field(p: @&Parser, tr: *TypeRef) -> *StructField
-    # Noted here for `A(T)` too, which enum_variant tries as
-    # `A(T, ..)` first: this rule parses T before the missing comma fails it.
-    tn_note_last(p, 1)
     let f: *StructField = field_new(p, strview_empty(), tr, 0, 0)
     f.next = null
     return f
@@ -3177,7 +3155,6 @@ fn nd_payload_reject(ctx: @&ParseCtx, fields: *StructField, line: i32, col: i32)
 pub fn enum_variant_record_struct(p: @&Parser, name_sv: StrView, fields: *StructField, line: i32, col: i32) -> bool
     nd_payload_reject(p.ctx, fields, line, col)
     field_repeat_refuse(p.ctx, name_sv, fields)
-    tn_note_fields(p, fields)
     return enum_variant_record_impl(p, name_sv, VariantShape.Struct, fields, false, 0, false, line, col)
 
 # `Name = N` / `Name = -N` (LANGUAGE_SPEC §10.4): a unit variant with an

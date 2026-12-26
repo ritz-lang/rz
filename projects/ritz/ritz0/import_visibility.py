@@ -125,7 +125,7 @@ class _HiddenUses(NameResolver):
         super().__init__()
         self.hidden = hidden
         self.from_file = os.path.realpath(from_file)
-        self.found: List[str] = []
+        self.found: List[Tuple[int, int, str]] = []
 
     def _use(self, name: str, span: Optional[rast.Span]) -> None:
         hint = self.hidden.get(name)
@@ -144,7 +144,7 @@ class _HiddenUses(NameResolver):
         if decl is not None and decl.file and not decl.file.startswith('<'):
             message += (f"\n{decl_file}:{decl.line}:{decl.column}: note: "
                         f"`{name}` is declared here")
-        self.found.append(message)
+        self.found.append((span.line, span.column, message))
 
     def _check_expr(self, expr: rast.Expr, scope: Scope):
         if isinstance(expr, rast.Ident) and not scope.contains(expr.name):
@@ -186,22 +186,38 @@ class _HiddenUses(NameResolver):
         if name not in self.type_params:
             self._use(name, span)
 
+    def _check_item(self, item):
+        # name_resolver's walk leaves out a payload and an alias's target.
+        if isinstance(item, rast.EnumDef):
+            with self._generic(item.type_params):
+                for variant in item.variants:
+                    for payload in variant.fields:
+                        self._check_type(payload)
+        elif isinstance(item, rast.TypeAlias):
+            self._check_type(item.target)
+        else:
+            super()._check_item(item)
+
     def _check_impl(self, impl: rast.ImplBlock):
         if impl.trait_name:
             self._use(impl.trait_name, impl.span)
         super()._check_impl(impl)
 
 
-def check_import_visibility(own_items: List[rast.Item], resolver,
+def check_import_visibility(own_items: List[rast.Item],
+                            compiled_items: List[rast.Item], resolver,
                             from_file: str,
                             merged: rast.Module) -> List[str]:
-    """One error per use of a hidden name in `from_file`, in source order."""
+    """One error per use of a hidden name in `from_file`, in source order.
+    `compiled_items` are those of `own_items` this target compiles."""
     hidden = hidden_names(own_items, resolver, from_file, merged)
     if not hidden:
         return []
     walker = _HiddenUses(hidden, from_file)
     walker._collect_definitions(merged)
-    for item in own_items:
+    for item in compiled_items:
         if not isinstance(item, rast.Import):
             walker._check_item(item)
-    return walker.found
+    # The walk meets a fn's return type before its parameters'.
+    walker.found.sort(key=lambda use: use[:2])
+    return [message for _line, _column, message in walker.found]

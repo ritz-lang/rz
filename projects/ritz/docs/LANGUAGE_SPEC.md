@@ -8524,8 +8524,12 @@ that would reach a file only that way is an error at the use, for example
 import` it" (AGAST #3891; LARB R54 is the same rule for a selective import's
 list). A local of the same name is the local. The built-ins (`StrView`,
 `Option`, `Result`, `Span` and their variants) are everywhere, so they are
-never hidden. An enum's or a type alias's name is hidden as a struct's is,
-at an annotation, at `E.V` and as a pattern's qualifier. A static call `T.m()`
+never hidden. A type's name is a use of it wherever it is written: in a
+signature, an annotation, a cast or a generic argument, a field, a payload, a
+const's or a global's type, or an alias's target. An enum's or a type alias's
+name is hidden as a struct's is, at `E.V` and as a pattern's qualifier too, and
+a trait's at its `impl`. An item gated out for another target (§17.2) uses
+nothing. A static call `T.m()`
 uses `T`, and the method's mangled name `T_m` is hidden when `T` is. A method
 call on a value, `x.m()`, uses no name: method syntax reaches no free fn
 (§9.4), so it can't reach a hidden one (#3907).
