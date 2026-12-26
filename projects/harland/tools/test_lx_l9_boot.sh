@@ -18,6 +18,9 @@
 #        QEMU_MONITOR=P a unix socket for the QEMU monitor, to inspect a hung guest
 #        KEEP_WORK=DIR  qemu writes the serial log there as it runs
 #        ALPINE_ROOT=D  unpacked Alpine root with busybox and ld-musl
+#        ISLAND=1       the guest is root, confined to that root, with the
+#                       root's own accounts and /tmp on a disk; its links
+#                       must be relative
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
@@ -46,6 +49,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
@@ -77,6 +81,13 @@ else
     SRC="$(python3 "$SCRIPT_DIR/alpine_tree.py" packages "$WORK/alpine" busybox musl)" || { echo "FAIL: alpine fetch failed"; exit 1; }
 fi
 TREE="$SRC"
+# Where the tree goes: l9init confines the guest to /island if there is one.
+AT=""
+DISKS=(-drive "format=raw,file=fat:rw:$WORK/esp")
+if [ -n "${ISLAND:-}" ]; then
+    AT=/island
+    truncate -s 1G "$WORK/home.img"
+fi
 for f in bin/busybox lib/ld-musl-x86_64.so.1; do
     [ -f "$TREE/$f" ] || { echo "FAIL: no $f in the Alpine tree"; exit 1; }
 done
@@ -103,12 +114,18 @@ ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init l9init \
     --file "$LXK_ELF:/bin/lxk.elf" \
-    --file "$WORK/l9.sh:/l9.sh" \
-    --file "$FORKSTORM_ELF:/bin/forkstorm" \
-    --dir "$TREE:/" \
+    --file "$WORK/l9.sh:$AT/l9.sh" \
+    --file "$FORKSTORM_ELF:$AT/bin/forkstorm" \
+    --dir "$TREE:$AT/" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+if [ -n "${ISLAND:-}" ]; then
+    # The kernel keeps /home on the second virtio disk.
+    esp_disk "$ESP" || exit 1
+    DISKS=("${ESP_DISK[@]}" -drive "file=$WORK/home.img,format=raw,if=none,id=home"
+           -device "virtio-blk-pci,drive=home,disable-legacy=on")
+fi
 
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -125,7 +142,7 @@ echo "--- boot: dynamic ash runs dynamic programs (timeout ${TIMEOUT}s, ${ACCEL_
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
     -display none -no-reboot -monitor "$MONITOR" -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP"
+    "${DISKS[@]}"
 rc=$?
 
 if [ "$rc" -eq 124 ]; then

@@ -30,12 +30,13 @@ def hosted_cases():
 
 
 def checks():
-    """Every unit `key` can give a POSIX case of the checked-in table or a
-    hosted test, so a known-failures entry for a case that is gone can be
-    refused."""
+    """Every unit `key` can give a case of the checked-in POSIX and LTP
+    tables or a hosted test, so a known-failures entry for a case that is
+    gone can be refused."""
     tools = Path(__file__).resolve().parent
     rows = [line.split("\t") for line in (tools / "lx_posix_expected.tsv").read_text().splitlines()]
     units = {key("posix", row[0]) for row in rows}
+    units |= {key("ltp", line.split("\t")[0]) for line in (tools / "lx_ltp.tsv").read_text().splitlines()}
     return units | {key("hosted", case) for case in hosted_cases()}
 
 

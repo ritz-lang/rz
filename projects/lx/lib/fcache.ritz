@@ -9,7 +9,8 @@ import ritzlib.strview { StrView }
 
 import libvm.machine { U64_MAX }
 
-pub const LINE_CAP: i64 = 512
+# Pages it remembers: 16 MiB of file mappings at once.
+pub const LINE_CAP: i64 = 4096
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
 
@@ -37,9 +38,11 @@ pub struct Dropped
     off: u64
     sync: LineSync
 
-# `LINE_CAP` lines. A zero value is an empty cache.
+# `LINE_CAP` lines. A zero value is an empty cache. Lines are taken lowest
+# first, so a search ends at `top`, past the highest one ever used.
 pub struct FileCache
-    lines: [512]CacheLine
+    lines: [LINE_CAP]CacheLine
+    top: i64
 
 # The key of `path`'s page at file offset `off`.
 pub fn cache_key(path: StrView, off: u64) -> u64
@@ -59,14 +62,14 @@ pub fn page_key(ino: u64, off: u64) -> u64
 impl FileCache
     # The first line with `key`, or None.
     pub fn find(self: @FileCache, key: u64) -> Option<i64>
-        for i in 0..LINE_CAP
+        for i in 0..self.top
             if self.lines[i].used and self.lines[i].key == key
                 return Some(i)
         None
 
     # The line whose guest address is `va`, or None.
     pub fn find_va(self: @FileCache, space: u64, va: u64) -> Option<i64>
-        for i in 0..LINE_CAP
+        for i in 0..self.top
             if self.lines[i].used and self.lines[i].space == space and self.lines[i].va == va
                 return Some(i)
         None
@@ -74,7 +77,7 @@ impl FileCache
     # Whether a mapping other than the one at `va` in `space` holds the page
     # `key` names.
     pub fn held_elsewhere(self: @FileCache, key: u64, space: u64, va: u64) -> bool
-        for i in 0..LINE_CAP
+        for i in 0..self.top
             let line: CacheLine = self.lines[i]
             if line.used and line.key == key and (line.space != space or line.va != va)
                 return true
@@ -98,6 +101,14 @@ impl FileCache
             return LineSync.Keep
         self.lines[index].sync
 
+    # How many more pages it can remember.
+    pub fn room(self: @FileCache) -> u64
+        var free: u64 = (LINE_CAP - self.top) as u64
+        for i in 0..self.top
+            if not self.lines[i].used
+                free += 1
+        free
+
     # Remember a page. False when the table is full.
     pub fn insert(
         self: @&FileCache, space: u64, key: u64, gpa: u64, va: u64, off: u64, sync: LineSync
@@ -111,6 +122,8 @@ impl FileCache
                 self.lines[i].gpa = gpa
                 self.lines[i].va = va
                 self.lines[i].off = off
+                if i >= self.top
+                    self.top = i + 1
                 return true
         false
 
@@ -122,7 +135,7 @@ impl FileCache
         if len == 0 or len > U64_MAX - addr or from < 0
             return None
         let end: u64 = addr + len
-        for i in from..LINE_CAP
+        for i in from..self.top
             if self.lines[i].used and self.lines[i].space == space
                 let va: u64 = self.lines[i].va
                 if va >= addr and va < end

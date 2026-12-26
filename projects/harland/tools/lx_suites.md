@@ -4,20 +4,20 @@ Run these commands from the workspace root with the ritz1 compiler built. Use
 a scratch directory outside the checkout. The image manifest covers changes
 in the checkout, so a log written there can invalidate the next boot.
 
-## Hosted Ritz and LTP
-
-The LTP archive supplies both the Linux syscall cases and the Open POSIX
-suite. Use a Linux x86-64 host with GCC, glibc, make, the LTP build
-dependencies, Python 3.11 or newer, QEMU, OVMF and the Alpine package cache
-or network access. The shell comparison also needs unprivileged user
-namespaces for its Linux reference run.
+Set these for every command below:
 
 ```sh
 tools=projects/harland/tools
 work=$(mktemp -d)
-bash "$tools/build_lx_posix.sh" "$work/ltp"
-(cd "$work/ltp" && ./configure --prefix=/opt/ltp && make -C lib -j4)
-python3 "$tools/lx_hosted.py" "$work/hosted" "$work/ltp"
+```
+
+## Hosted Ritz
+
+Use a Linux x86-64 host with Python 3.11 or newer, QEMU, OVMF and the Alpine
+package cache or network access.
+
+```sh
+python3 "$tools/lx_hosted.py" "$work/hosted"
 ```
 
 The hosted runner compiles every ritzlib and coreutils test once, records
@@ -31,23 +31,46 @@ once, 2 GiB each: four take about 4 minutes.
 Boot suite `lx` runs `GATE`, a tenth of the files, the same way in the train
 gate (test `lx/hosted`). After a change to lxk, run them all by hand.
 
-The final group runs the syscall tests. Each
-LTP program must report the Linux pass count with no failures, broken tests,
-skips or warnings. Use `--reuse --batch 0` to rerun the first group with
-the existing Linux binaries. A diagnostic group only reports that group.
+Use `--reuse --batch 0` to rerun the first group with the existing Linux
+binaries. A diagnostic group only reports that group.
 
-## Open POSIX and Alpine utilities
+## LTP and Open POSIX: the build
 
-The guest runs the suite on a pinned Debian trixie glibc (`GLIBC_DEBS` in
+One LTP release has both the syscall programs and the Open POSIX suite. The
+guest runs them on a pinned Debian trixie glibc (`GLIBC_DEBS` in
 `lx_posix.py`), not the host's: a host ld.so may use instructions the guest
-CPU lacks. The runner refuses a suite that needs a newer glibc than the pin,
-so on a newer host build it in the same release:
+CPU lacks. So build them in that release:
 
 ```sh
 docker run --rm -v "$PWD/$tools:/tools:ro" -v "$work:/out" debian:trixie \
-    sh -c 'apt-get update && apt-get install -y gcc make curl xz-utils ca-certificates &&
-           bash /tools/build_lx_posix.sh /out/ltp'
+    sh -c 'apt-get update && apt-get install -y gcc make pkg-config libcap-dev curl xz-utils ca-certificates &&
+           bash /tools/build_lx_posix.sh /out/ltp && bash /tools/build_lx_ltp.sh /out/ltp'
 ```
+
+## LTP syscall programs
+
+```sh
+python3 "$tools/lx_ltp.py" "$work/ltp" "$work/ltp-logs" --jobs 6
+```
+
+`lx_ltp.tsv` is the subset: the programs for the calls of files, memory,
+processes, signals, threads and sockets that finish clean on Linux, one row
+each with the checks Linux passes. A guest must pass as many, with no
+failure, skip or warning. A `skip` row is a program with nothing to check in
+a guest, and why. Every other difference is a `known-failures/` entry, and
+one that starts to pass fails the run until its entry goes. `--only NAME...`
+runs a few. The guest is root in an island of its own, with /tmp on a disk.
+
+No boot of the gate runs LTP. A fix that makes a program pass adds its check
+to `projects/lx/guest/c6test.c`, which boot suite `lx` runs. After a new LTP
+release, `lx_ltp.py --linux LTP`, as root in the container above, says which
+rows are out of date.
+
+## Open POSIX and Alpine utilities
+
+The runner refuses a suite that needs a newer glibc than the pin. The shell
+comparison also needs unprivileged user namespaces for its Linux reference
+run.
 
 ```sh
 suite="$work/ltp/testcases/open_posix_testsuite"
@@ -63,7 +86,7 @@ The runner preserves complete records and schedules the remaining cases
 after the interruption for a fresh boot. Use a fresh output directory and
 `--batch N` for a zero-based diagnostic batch.
 
-Both Python runners use the workspace boot gate for named case failures.
+The Python runners use the workspace boot gate for named case failures.
 An entry must identify the case and the exact failure status. A changed
 failure or an unexpected pass fails the gate. Missing reports, incomplete
 boots and missing targets always fail. The shell runner compares the Alpine

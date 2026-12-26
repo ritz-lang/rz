@@ -32,13 +32,6 @@ class HostedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(self.data)
 
-    def test_zero_exit_with_broken_ltp_child(self):
-        from lx_hosted import ltp_passes
-        summary = "Summary:\npassed   0\nfailed   0\nbroken   0\nskipped  0\nwarnings 0\n"
-        with self.assertRaises(ValueError):
-            ltp_passes("TBROK: missing pid_max\n" + summary)
-        self.assertEqual(ltp_passes(summary.replace("passed   0", "passed   100")), 100)
-
     def test_failed_test_keeps_its_name_in_the_diff(self):
         self.data["tests"][0]["status"] = "fail"
         log = "begin sample\n" + json.dumps(self.data) + "\nend sample 1\n"

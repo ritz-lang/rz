@@ -90,7 +90,6 @@ typedef unsigned int u32;
 #define ARCH_GET_FS 0x1003
 
 #define EAGAIN 11
-#define EPERM 1
 #define ENOENT 2
 #define ENOSPC 28
 #define EEXIST 17
@@ -98,6 +97,7 @@ typedef unsigned int u32;
 #define EINTR 4
 #define ESPIPE 29
 #define ENOSYS 38
+#define EPERM 1
 #define EINVAL 22
 #define EACCES 13
 #define EFAULT 14
@@ -105,6 +105,18 @@ typedef unsigned int u32;
 #define ELOOP 40
 #define EOPNOTSUPP 95
 #define SYS_unlink 87
+#define SYS_msync 26
+#define SYS_pause 34
+#define SYS_clone 56
+#define SYS_truncate 76
+#define SYS_chmod 90
+#define SYS_getsid 124
+#define SYS_getpriority 140
+#define SYS_setpriority 141
+#define SYS_fadvise64 221
+#define SYS_waitid 247
+#define ECHILD 10
+#define ESPIPE 29
 
 #define PROT_RW 3
 #define MAP_SHARED 1
@@ -1294,6 +1306,147 @@ static int exec_check(void) {
     return 0;
 }
 
+/* Send descriptor `fd` over unix socket `to`. */
+static i64 send_fd(int to, int fd) {
+    char byte = 'x';
+    u64 iov[2] = {(u64)&byte, 1};
+    struct { u64 size; int level; int type; int fd; int pad; } rights = {20, 1, 1, fd, 0};
+    u64 msg[7] = {0, 0, (u64)iov, 1, (u64)&rights, sizeof rights, 0};
+    return sys3(SYS_sendmsg, to, msg, 0);
+}
+
+/* A socket that only its own message holds is freed: more rounds than the
+ * guest has pipes. Then two that hold each other. */
+static void test_sockets_sent_to_themselves(void) {
+    i64 r = 0;
+    int rounds = 0;
+    for (; rounds < 100; rounds++) {
+        int a[2] = {-1, -1};
+        r = sys4(SYS_socketpair, 1, 1, 0, a);
+        if (r != 0) {
+            break;
+        }
+        r = send_fd(a[0], a[1]);
+        sys1(SYS_close, a[0]);
+        sys1(SYS_close, a[1]);
+        if (r != 1) {
+            break;
+        }
+    }
+    check("100 sockets sent to themselves", rounds == 100, r);
+    for (rounds = 0; rounds < 100; rounds++) {
+        int a[2] = {-1, -1};
+        int b[2] = {-1, -1};
+        r = sys4(SYS_socketpair, 1, 1, 0, a);
+        if (r == 0) {
+            r = sys4(SYS_socketpair, 1, 1, 0, b);
+        }
+        if (r != 0 || send_fd(a[0], b[1]) != 1 || send_fd(b[0], a[1]) != 1) {
+            break;
+        }
+        sys1(SYS_close, a[0]);
+        sys1(SYS_close, a[1]);
+        sys1(SYS_close, b[0]);
+        sys1(SYS_close, b[1]);
+    }
+    check("100 pairs of sockets sent to each other", rounds == 100, r);
+}
+
+static void test_wait_and_priority(void) {
+    int info[32];
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, 7);
+    }
+    i64 r = sys4(SYS_waitid, 1, child, info, 4 | 0x1000000);
+    check("waitid WNOWAIT tells an exit", r == 0 && info[0] == 17 && info[2] == 1 && info[4] == child && info[6] == 7, r);
+    r = sys4(SYS_waitid, 0, 0, info, 4);
+    check("waitid reaps it", r == 0 && info[4] == child, r);
+    r = sys4(SYS_waitid, 0, 0, info, 4);
+    check("waitid with no child", r == -ECHILD, r);
+    r = sys4(SYS_waitid, 0, 0, info, 1);
+    check("waitid that waits for nothing", r == -EINVAL, r);
+
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys0(SYS_pause);
+        sys1(SYS_exit, 1);
+    }
+    r = sys4(SYS_waitid, 1, child, info, 4 | 1);
+    check("waitid WNOHANG while it runs", r == 0 && info[0] == 0 && info[4] == 0, r);
+    r = sys2(SYS_getpriority, 0, child);
+    check("getpriority of a child", r == 20, r);
+    r = sys3(SYS_setpriority, 0, child, 5);
+    i64 now = sys2(SYS_getpriority, 0, child);
+    check("setpriority to 5", r == 0 && now == 15, now);
+    r = sys1(SYS_getsid, child);
+    check("getsid of a child", r == sys1(SYS_getsid, 0) && r > 0, r);
+    r = sys2(SYS_kill, child, 9);
+    r = sys4(SYS_waitid, 1, child, info, 4);
+    check("waitid tells a kill in pause", r == 0 && info[2] == 2 && info[6] == 9, info[2]);
+
+    static u64 stack[512];
+    u64 flags = 17;
+    __asm__ __volatile__(
+        "syscall\n test %%rax, %%rax\n jnz 1f\n"
+        "mov %%rsp, %%rdi\n sub %%rbx, %%rdi\n mov $60, %%eax\n syscall\n 1:"
+        : "=a"(child)
+        : "a"((u64)SYS_clone), "D"(flags), "S"(&stack[510]), "d"(0), "b"(&stack[510])
+        : "rcx", "r11", "memory");
+    r = sys4(SYS_waitid, 1, child, info, 4);
+    check("clone gives the child its stack", child > 0 && r == 0 && info[6] == 0, info[6]);
+}
+
+static void test_file_calls(void) {
+    static const char path[] = "/tmp/c6calls";
+    i64 fd = sys3(SYS_open, path, 0102, 0644);
+    check("a file to change", fd >= 0, fd);
+    sys3(SYS_write, fd, "0123456789", 10);
+    i64 r = sys4(SYS_fadvise64, fd, 0, 0, 3);
+    check("fadvise on a file", r == 0, r);
+    r = sys4(SYS_fadvise64, fd, 0, 0, 9);
+    check("fadvise with no such advice", r == -EINVAL, r);
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    r = sys4(SYS_fadvise64, ends[0], 0, 0, 3);
+    check("fadvise on a pipe", r == -ESPIPE, r);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+
+    /* 4 MiB of one shared mapping, stored to, then read from the file. */
+    u64 bytes = 4 << 20;
+    r = sys2(SYS_ftruncate, fd, bytes);
+    volatile char *map = (volatile char *)sys6(SYS_mmap, 0, bytes, PROT_RW, MAP_SHARED, fd, 0);
+    if ((i64)map > 0) {
+        for (u64 at = 0; at < bytes; at += 4096) {
+            map[at] = 'm';
+        }
+        r = sys3(SYS_msync, map, bytes, 4);
+        u64 lost = 0;
+        for (u64 at = 0; at < bytes; at += 4096) {
+            char got = 0;
+            sys4(SYS_pread64, fd, &got, 1, at);
+            lost += got != 'm';
+        }
+        check("every page of a large shared mapping reaches the file", r == 0 && lost == 0, lost);
+        sys2(SYS_munmap, map, bytes);
+    } else {
+        check("a large shared mapping", 0, (i64)map);
+    }
+    sys1(SYS_close, fd);
+
+    u64 st[18];
+    r = sys2(SYS_truncate, path, 4);
+    sys2(SYS_stat, path, st);
+    check("truncate by path", r == 0 && st[6] == 4, st[6]);
+    r = sys2(SYS_truncate, "/tmp", 4);
+    check("truncate a directory", r == -21, r);
+    r = sys2(SYS_chmod, path, 06755);
+    sys2(SYS_stat, path, st);
+    check("chmod keeps the set-ID bits", r == 0 && (st[3] & 07777) == 06755, st[3] & 07777);
+    sys1(SYS_unlink, path);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -1314,6 +1467,9 @@ int main(void) {
     test_proc();
     test_paths();
     test_control_buffer();
+    test_sockets_sent_to_themselves();
+    test_wait_and_priority();
+    test_file_calls();
     test_limits();
     test_startup();
     test_handlers();
