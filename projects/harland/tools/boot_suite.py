@@ -229,17 +229,21 @@ def split(text: str) -> Boot:
 def read_log(log: BootLog, checks: Mapping[str, suite_checks.Check]) -> Boot:
     """The boot `log` shows, with the host's findings: a test its driver has
     a problem with, or one that passed but whose check in `checks` has. Its
-    log ends with them, and it is no longer a PASS."""
+    log ends with them, and it is no longer a PASS. What a check skipped is
+    printed and ends the log too, and fails nothing."""
     boot = split(log.text)
     for suite in boot.suites:
         for t in suite.tests:
             key = f"{suite.name}/{t.name}"
             problems = list(log.problems.get(key, []))
-            if key in checks and t.verdict == "PASS":
-                problems += checks[key](t.log)
+            found = checks[key](t.log) if key in checks and t.verdict == "PASS" else []
+            skips = [f for f in found if isinstance(f, suite_checks.Skip)]
+            problems += [f for f in found if not isinstance(f, suite_checks.Skip)]
             if problems and t.verdict == "PASS":
                 t.verdict = "FAIL"
-            t.log += [f"[host] {p}" for p in problems]
+            for s in skips:
+                print(f"{key}: {s}")
+            t.log += [f"[host] {p}" for p in [*problems, *skips]]
     return boot
 
 

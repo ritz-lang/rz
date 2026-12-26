@@ -195,6 +195,25 @@ def test_a_check_fails_a_test_that_exited_well_and_reruns_it_alone():
     assert run.boot.suites[0].tests[0].log == ["hi", "[host] no ho"]
 
 
+@pytest.mark.unit
+def test_a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys):
+    """A Skip is no problem: the test stays a PASS, not rerun, and the skip
+    and its reason are printed and end the test's log."""
+    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
+    skip = suite_checks.Skip("the speed-up", "one vCPU at a time")
+    words = []
+
+    def boot(w):
+        words.append(w)
+        return boot_suite.BootLog(log, "off")
+
+    run = boot_suite.run_suites(boot, ["s"], {}, checks={"s/a": lambda log: [skip]}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
+    assert len(words) == 1
+    assert run.boot.suites[0].tests[0].log == ["hi", "[host] skipped the speed-up: one vCPU at a time"]
+    assert "s/a: skipped the speed-up: one vCPU at a time" in capsys.readouterr().out
+
+
 # --- suite_checks.py -------------------------------------------------------
 
 # What writes to the serial line while init says how prismd's client ended.
@@ -213,14 +232,15 @@ def test_what_shares_the_console_with_prismds_client_prints_whole_lines(source):
 
 
 # `smptest idle` and `smptest slice` on two vCPUs, `smptest work` on one, then
-# all of smptest on four.
-SMP_IDLE = ["smp: idle 100", "smp: done", "lx: vm exits 3000 net 1g", "smpinit: lx exited 0"]
+# all of smptest on four, on the SVM gate: lx prints the exits, its net tier
+# and its drive at the end of the idle run and the four-vCPU one.
+SMP_IDLE = ["smp: idle 100", "smp: done", "lx: vm exits 3000 net 1g drive at-once", "smpinit: lx exited 0"]
 SMP_SLICE = ["smp: slice 100", "smp: done", "smpinit: lx exited 0"]
 SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
            "smpinit: lx exited 0"]
 SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
             "smp: workers 0:99 1:97 2:98 3:100", "smp: work 4 4 100000", "smp: done",
-            "smpinit: lx exited 0"]
+            "lx: vm exits 900 net 1g drive at-once", "smpinit: lx exited 0"]
 # Last, l4test's stall: host calls beside threads stuck on host pipes.
 STALL = ["l4: host call us 41", "l4: ran on", "l4: fed ok", "l4: unstuck ok", "smpinit: stall ok"]
 SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR + STALL
@@ -238,7 +258,7 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
 
     def problems(check, log, want):
         got = check(log)
-        assert (want in "; ".join(got)) if want else got == [], got
+        assert (want in "; ".join(map(str, got))) if want else got == [], got
 
     hello = ["enosys 999", "hello"]
     island = ['PRETTY_NAME="island rootfs"', "island: dotdot refused", "island: link refused",
@@ -283,13 +303,18 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                     _without(SMP_LOG, 2, "lx: vm exits 3001 net 1g"), "did not sleep")),
         ("no slice", (checks["lx/smp"], _without(SMP_LOG, 4), "slice")),
         ("no exit count", (checks["lx/smp"], _without(SMP_LOG, 2), "no VM exit count")),
+        ("no drive", (checks["lx/smp"], _without(SMP_LOG, 17, "lx: vm exits 900 net 1g"), "how lx drove")),
+        ("a drive it does not know", (checks["lx/smp"],
+                                      _without(SMP_LOG, 17, "lx: vm exits 900 net 1g drive sideways"),
+                                      "drive 'sideways'")),
+        ("no report after the four-vCPU run", (checks["lx/smp"], _without(SMP_LOG, 17), "how lx drove")),
         ("caps", (checks["lx/caps"], caps, "")),
         ("a cap that failed", (checks["lx/caps"], [*caps, "cap: FAIL ENOMEM after MiB 512"],
                                "found 'cap: FAIL ENOMEM after MiB 512'")),
         ("no ENOMEM", (checks["lx/caps"], _without(caps, 6), "refused ENOMEM")),
         ("no toucher killed", (checks["lx/caps"], _without(caps, 7), "toucher killed")),
         ("no stall run", (checks["lx/smp"], SMP_LOG[:-1], "stall ok")),
-        ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 18), "host call us")),
+        ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 19), "host call us")),
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
@@ -312,6 +337,25 @@ c        10    0     /test/c
 
 d        10    0     /test/d
 """
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("drive", ["here", "in-turn"])
+def test_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_one_at_a_time(drive):
+    """VMX: four vCPUs that took turns cannot beat one, so the four-worker
+    speed-up is skipped by name, from lx's drive, never from how slow the
+    run was. Every other smp check still applies."""
+    slow = _without(SMP_LOG, 15, "smp: work 4 4 372000")
+    in_turn = _without(slow, 17, f"lx: vm exits 900 net 1g drive {drive}")
+    assert suite_checks.CHECKS["lx/smp"](in_turn) == [suite_checks.Skip(
+        "the four-worker speed-up",
+        f"lx drove the four vCPUs one at a time (drive {drive}), so four take as long as one")]
+    assert suite_checks.CHECKS["lx/smp"](_without(in_turn, 13)) == [
+        "no line 'smp: shootdown ok'", suite_checks.Skip(
+            "the four-worker speed-up",
+            f"lx drove the four vCPUs one at a time (drive {drive}), so four take as long as one")]
+    # The SVM gate: the same times with the vCPUs at once fail.
+    assert "500 per mille" in "; ".join(map(str, suite_checks.CHECKS["lx/smp"](slow)))
 
 
 @pytest.mark.unit
