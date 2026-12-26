@@ -562,3 +562,48 @@ pub fn guest_write_busy_page(page: [u8], gpa: u64, op: u8, cycles: u32) -> bool
     let irq: i64 = put_hlt(page, GUEST_IRQ_AT + 10)
     put_tables(page, gpa)
     loop_at == BUSY_LOOP_AT and at == BUSY_END_AT and irq == GUEST_IRQ_AT + 11
+
+# The RDTSCP guest: ask CPUID leaf 80000001h whether RDTSCP is
+# there, run it only then, and halt with IF clear, eax saying which. A #UD
+# goes through its gate to a handler that halts with the faulted marker: a
+# backend whose CPUID reports RDTSCP must also let the guest run it.
+pub const GUEST_RDTSCP_ABSENT: u32 = 1
+pub const GUEST_RDTSCP_RAN: u32 = 2
+pub const GUEST_RDTSCP_FAULTED: u32 = 3
+const CPUID_LEAF_EXT: u32 = 0x8000_0001
+const CPUID_EDX_RDTSCP_BIT: u8 = 27
+const VECTOR_UD: i64 = 6
+const OP_CPUID: [2]u8 = [0x0F, 0xA2]
+const OP_BT_EDX_IMM8: [3]u8 = [0x0F, 0xBA, 0xE2]
+const OP_RDTSCP: [3]u8 = [0x0F, 0x01, 0xF9]
+# The leaf move (5), cpuid (2), bt (4), the absent move (5) and the jnc (2)
+# come before RDTSCP; RDTSCP (3) and the ran move (5) before the halt.
+const RDTSCP_AT: i64 = 18
+const RDTSCP_HALT_AT: i64 = 26
+
+# Fill `page` with the RDTSCP guest. False when `page` is short or `gpa`
+# cannot hold it.
+pub fn guest_write_rdtscp_page(page: [u8], gpa: u64) -> bool
+    if page.len < PAGE or not fits(gpa)
+        return false
+    page.zero()
+    var at: i64 = put_mov(page, 0, REG_EAX, CPUID_LEAF_EXT)
+    for b in 0..2
+        put(page, at + b, OP_CPUID[b])
+    at += 2
+    for b in 0..3
+        put(page, at + b, OP_BT_EDX_IMM8[b])
+    put(page, at + 3, CPUID_EDX_RDTSCP_BIT)
+    at = put_mov(page, at + 4, REG_EAX, GUEST_RDTSCP_ABSENT)
+    # jnc: OP_JAE8 is the same opcode, taken when the bit test left CF clear.
+    at = put_jump(page, at, OP_JAE8, RDTSCP_HALT_AT)
+    let before: bool = at == RDTSCP_AT
+    for b in 0..3
+        put(page, at + b, OP_RDTSCP[b])
+    at = put_mov(page, at + 3, REG_EAX, GUEST_RDTSCP_RAN)
+    let after: bool = at == RDTSCP_HALT_AT
+    at = put_hlt(page, at)
+    let irq: i64 = put_hlt(page, put_mov(page, GUEST_IRQ_AT, REG_EAX, GUEST_RDTSCP_FAULTED))
+    put_tables(page, gpa)
+    put_gate(page, GUEST_IDT_AT + VECTOR_UD * 8, (gpa + (GUEST_IRQ_AT as u64)) as u32)
+    before and after and at == RDTSCP_HALT_AT + 1 and irq == GUEST_IRQ_AT + 6

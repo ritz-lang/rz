@@ -241,7 +241,7 @@ CHECKS |= {
 }
 
 # The vm boot self-tests the SVM backend must pass.
-_VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
+_VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
              "vm-ap-timer", "vm-runner-stop", "vm-runner-wake", "vm-runner")
 
 

@@ -7,7 +7,9 @@
 # owner is still alive after that last run ends the VM. Before the guest,
 # a destroyed VM's capabilities are refused once its slot is reused; after
 # it, vm-grant sees a process without HYPERVISOR refused, and vm-exit sees
-# a process's exit free the VMs it held.
+# a process's exit free the VMs it held. Then vm-rdtscp runs a guest that
+# executes RDTSCP when its CPUID reports it: on a host CPU with RDTSCP it
+# must run it, not take #UD, as Go's runtime.cputicks does on a spin.
 #
 # KVM, since TCG does not implement VMX, and a host CPU with VMX (nested,
 # when this host is itself a VM); without them it prints SKIP and exits 0.
@@ -108,7 +110,8 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         && grep -aqF "vm-woke" "$LOG" \
         && grep -aqF "[vm] owner survived" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
-        && grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
+        && grep -aqF "[boot-test] PASS vm-exit" "$LOG" \
+        && grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG"; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
         qpid=
@@ -153,6 +156,15 @@ fi
 if ! grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
     fail "a process's exit did not free the VMs it held, or its quota did not hold"
 fi
+if ! grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG"; then
+    fail "the guest could not run the RDTSCP its CPUID reports: $(grep -aF -m1 '[vm-smp]' "$LOG")"
+fi
+# -cpu host gives the guest the host's RDTSCP, so a CPUID that hides it is a
+# regression too, not a pass.
+if grep -qw rdtscp /proc/cpuinfo \
+    && ! grep -aqF "[vm-rdtscp] the guest ran the RDTSCP its CPUID reports" "$LOG"; then
+    fail "the host CPU has RDTSCP but the VMX guest did not run it: $(grep -aF -m1 '[vm-rdtscp]' "$LOG")"
+fi
 if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
     fail "a vm boot test failed"
 fi
@@ -160,6 +172,6 @@ if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: the VMX guest printed, woke, the owner survived, and VM caps, grant and exit held"
+    echo "PASS: the VMX guest printed, woke, the owner survived, VM caps, grant and exit held, and RDTSCP ran"
 fi
 exit "$rc"
