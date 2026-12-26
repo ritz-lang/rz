@@ -56,7 +56,7 @@ import ritzlib.int_ops { checked_add, checked_sub }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
-import goliath.format { FormatError, BLOCK_SIZE, Hash256 }
+import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, Hash256 }
 import goliath.ref { Edge, Laddr, Place, Txg, EDGE_SIZE, edge_decode }
 import goliath.record {
     MAX_RECORD_SIZE, extent_key_of, is_extent_key, record_check, record_blocks, record_matches,
@@ -95,12 +95,16 @@ import goliath.snapshot_item {
 }
 import goliath.pool_read { node_verified, node_verified_shut }
 import goliath.pool_finding { Finding }
+import goliath.node_cache { NodeCache, node_cache_new }
 
 # No walk makes as many visits, and no two blocks are as far apart.
 const I64_MAX: i64 = 9223372036854775807
 const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
 # The longest block a tree names: a record of the largest size and its tag.
 const DEAD_BLOCKS_MAX: i64 = MAX_RECORD_SIZE / BLOCK_SIZE + 1
+# The bytes of root tree nodes a walk keeps for its lookups: 32 plain
+# nodes, or 16 sealed ones, each kept as its block and its opened form.
+const ROOT_NODES_KEPT: i64 = 32 * NODE_SIZE
 
 # A key index some block of a dataset names. Each dataset has a key table of
 # its own, so an index means nothing without its dataset.
@@ -558,6 +562,7 @@ pub struct PoolWalk<D>
     bad_damage: Vec<u64>        # nodes with a damage record reported as not decoding
     reported: i64               # runs of `held` already returned as Reached
     faults: Vec<Fault>          # met since the last step returned
+    root_nodes: NodeCache<Laddr, VerifiedNode>  # root tree nodes its lookups verified
 
 # A block a state's intent log reaches, and the hash it carries when it is
 # one the chain verified: None for the block the chain reserved next.
@@ -774,9 +779,39 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
     # block under it is still checked. The walk's copy's fault when none
     # verifies.
     fn node_any(self: @&PoolWalk<D>, edge: @Edge) -> Result<VerifiedNode, NodeFault>
-        let fault: NodeFault = match self.node_at(edge)
-            Ok(v) => return Ok(v)
-            Err(why) => why
+        match self.node_at(edge)
+            Ok(v) => Ok(v)
+            Err(fault) =>
+                match self.node_elsewhere(edge)
+                    Some(v) => Ok(v)
+                    None => Err(fault)
+
+    # `node_any` for a node of the root tree, verified once a walk and lent
+    # from the walk's keep: the lookups of each snapshot's, deadlist's and
+    # dataset's item descend the same few. None when no copy verifies.
+    fn root_node(self: @&PoolWalk<D>, edge: @Edge) -> Option<@VerifiedNode>
+        let at: Laddr = edge.hint.at
+        let kept: bool = match self.root_nodes.get(at)
+            Some(node) => node.names(@edge.want, at)
+            None => false
+        if not kept
+            let mine: u64 = self.dataset
+            self.dataset = SYSTEM_DATASET
+            let read: Result<VerifiedNode, NodeFault> = self.node_any(edge)
+            self.dataset = mine
+            match read
+                Ok(node) =>
+                    # A root tree node is far below the keep's bound and
+                    # none is pinned, so the keep takes it.
+                    match self.root_nodes.insert_verified(at, node)
+                        Ok(_) => pass
+                        Err(_) => unreachable("the keep takes a node")
+                Err(_) => return None
+        self.root_nodes.get(at)
+
+    # The node `edge` names from the first copy but the walk's that
+    # verifies; None when none does.
+    fn node_elsewhere(self: @&PoolWalk<D>, edge: @Edge) -> Option<VerifiedNode>
         let mine: i64 = self.store.copy
         for c in 0..self.store.map.copies(edge.hint.at)
             if c != mine
@@ -784,9 +819,9 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                 let other: Result<VerifiedNode, NodeFault> = self.node_at(edge)
                 self.store.copy = mine
                 match other
-                    Ok(v) => return Ok(v)
+                    Ok(v) => return Some(v)
                     Err(_) => pass
-        Err(fault)
+        None
 
     # Make the next move: a visit, if the budget has one, or a step of the
     # order that visits nothing. False when the budget or the walk is done.
@@ -986,17 +1021,18 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                 return true
             Hold.Lost => lost = true
         self.visited += 1
-        match self.node_at(edge)
-            Ok(_) => pass
+        let verified: Option<VerifiedNode> = match self.node_at(edge)
+            Ok(v) => Some(v)
             Err(fault) =>
                 if mine
                     if not lost
                         findings.push(node_finding(d, at, fault))
                     let named = Faulted.Node(*edge)
                     self.faults.push(self.fault_in(d, named))
-        let node: VerifiedNode = match self.node_any(edge)
-            Ok(v) => v
-            Err(_) =>
+                self.node_elsewhere(edge)
+        let node: VerifiedNode = match verified
+            Some(v) => v
+            None =>
                 self.unread = true
                 self.missed = true
                 self.next_in_tree()
@@ -1936,9 +1972,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         todo.push(Child { edge: root, level: None })
         while todo.len() > 0
             let next: Child = todo.pop()
-            let node: VerifiedNode = match self.node_any(@next.edge)
-                Ok(v) => v
-                Err(_) => return None
+            let node: @VerifiedNode = self.root_node(@next.edge)?
             let view: NodeView = match node.view(POOL_TREE)
                 Ok(v) => v
                 Err(_) => return None
@@ -2225,6 +2259,7 @@ fn walk_of<D: LabelDevice + NodeStore>(
         bad_damage: vec_new<u64>(),
         reported: 0,
         faults: vec_new<Fault>(),
+        root_nodes: node_cache_new<Laddr, VerifiedNode>(ROOT_NODES_KEPT),
     }
 
 # Add to `held` every run state `uber` holds, reading copy `d` of each
