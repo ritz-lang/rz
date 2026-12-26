@@ -10,8 +10,9 @@
 #     for second, which got it only after the kernel's reset read back
 #     ("[quiesce] pid <first> status 0", then "a new owner, its reset
 #     checked"), found device_status 0 and read the same line;
-#   - third took it frozen and whole, with no reset, and second's mappings of
-#     its registers were gone;
+#   - third took it frozen and whole, with no reset, adopted second's queue
+#     and read the line through it, and second's mappings of its registers
+#     were gone;
 #   - refused, whose capability covers NICs only, was refused it by class,
 #     by address, and with a handle that is no DEVICE capability;
 #   - no panic, exception or kernel complaint;
@@ -181,6 +182,7 @@ if [ -n "$first" ] && [ -n "$second" ] && [ -n "$third" ]; then
         "[blk_probe] second: read '$line'" \
         "$disk: owner pid $second frozen" \
         "$disk -> pid $third: handed over whole from frozen pid $second" \
+        "[blk_probe] third: read '$line'" \
         "[blk_probe] done"
     grep -aqE "\[quiesce\] pid $second( |$)" "$LOG" && fail "second's exit quiesced (reset) the disk it handed on"
 fi
@@ -220,7 +222,7 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: first (pid $first) read the disk the kernel left alone, and was killed while reading"
 echo "PASS: second (pid $second) got it after the kernel's reset read back, and read the same line"
-echo "PASS: third (pid $third) took it frozen, with no reset"
+echo "PASS: third (pid $third) took it frozen, with no reset, and read the line through its queue"
 echo "PASS: second, still running, could reach the disk's registers no more"
 echo "PASS: a disk whose DMA goes past the IOMMU is given to nobody"
 echo "PASS: a capability on NICs, and a handle that is none, were refused it"

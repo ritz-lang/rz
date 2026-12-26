@@ -1,0 +1,242 @@
+# A virtio disk that is plain memory: the registers, a small disk, and a
+# device side that finishes requests when, and in the order, a test says.
+#
+# Device addresses are the CPU's plus IOVA_SHIFT, so a driver that hands
+# the device a CPU address (or the reverse) reaches nothing.
+
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le,
+}
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import blockdrv.blk_hw {
+    BlkHw, QueueSetup, STATUS_DRIVER_OK, STATUS_FEATURES_OK, Wake,
+}
+import nic.nic { DmaRun }
+
+pub const FAKE_SECTORS: i64 = 2048
+const SECTOR: i64 = 512
+const IOVA_SHIFT: u64 = 0x5000_0000_0000
+const PAGE: i64 = 4096
+
+# VERSION_1, ACCESS_PLATFORM and FLUSH: QEMU's disk.
+pub const FAKE_FEATURES: u64 = 0x3_0000_0200
+
+const DESC_BYTES: u64 = 16
+const RING_AT: u64 = 4
+const DESC_NEXT: u16 = 1
+const DESC_WRITE: u16 = 2
+
+const OP_READ: u32 = 0
+const OP_WRITE: u32 = 1
+const OP_FLUSH: u32 = 4
+
+# What the test makes of the device. The defaults are a healthy one.
+pub struct FakeDisk
+    features: u64
+    accepted: u64
+    status: u8
+    queue_max: u16
+    segment_max: u32
+    stuck: bool                      # device_status never reads 0
+    unsteady: bool                   # its size never holds still
+    refuse_features: bool
+    refuse_vector: bool
+    refuse_dma: bool
+    refuse_park: bool
+    # The requests a park lets finish. Without it a parked driver waits
+    # for ever, as on a dead disk.
+    serve_on_park: bool
+    # The status byte written instead of 0, and whether it is written.
+    answer: u8
+    answers: bool
+    short: u32                       # bytes the used length falls short by
+    queue: Option<QueueSetup>
+    seen: u16                        # avail entries taken
+    pending: Vec<u16>                # heads taken and not finished, oldest first
+    runs: Vec<Vec<u8>>
+    disk: Vec<u8>
+    doorbells: i64
+    flushes: i64
+    parks: i64
+    resets: i64
+
+pub fn fake_disk() -> FakeDisk
+    FakeDisk {
+        features: FAKE_FEATURES, accepted: 0, status: 0, queue_max: 256, segment_max: 0,
+        stuck: false, unsteady: false, refuse_features: false, refuse_vector: false, refuse_dma: false,
+        refuse_park: false, serve_on_park: true, answer: 0, answers: true, short: 0,
+        queue: None, seen: 0, pending: vec_new<u16>(), runs: vec_new<Vec<u8>>(),
+        disk: vec_zeroed<u8>(FAKE_SECTORS * SECTOR), doorbells: 0, flushes: 0, parks: 0,
+        resets: 0,
+    }
+
+fn cpu(iova: u64, len: i64) -> [u8]
+    span_from_ptr<u8>((iova - IOVA_SHIFT) as *u8, len)
+
+struct Desc
+    addr: u64
+    len: u32
+    flags: u16
+    next: u16
+
+impl FakeDisk
+    # The driver's end of this disk, which must outlive it.
+    pub fn plug(self: @&FakeDisk) -> FakeHw
+        FakeHw { disk: self as *FakeDisk }
+
+    # The bytes of `count` sectors at `sector`.
+    pub fn at(self: @&FakeDisk, sector: i64, count: i64) -> [u8]
+        self.disk[sector * SECTOR..(sector + count) * SECTOR]
+
+    # Set byte `at` of `sector`.
+    pub fn put(self: @&FakeDisk, sector: i64, at: i64, byte: u8)
+        self.disk[sector * SECTOR + at] = byte
+
+    fn desc(self: @FakeDisk, q: QueueSetup, i: u16) -> Desc
+        let raw: [u8] = cpu(q.desc + i as u64 * DESC_BYTES, DESC_BYTES as i64)
+        Desc {
+            addr: endian_read_u64_le(raw, 0), len: endian_read_u32_le(raw, 8),
+            flags: endian_read_u16_le(raw, 12), next: endian_read_u16_le(raw, 14),
+        }
+
+    # Take what the driver has made available: how many requests wait.
+    pub fn look(self: @&FakeDisk) -> i64
+        let q: QueueSetup = match self.queue
+            Some(live) => live
+            None => return 0
+        while endian_read_u16_le(cpu(q.avail, 4), 2) != self.seen
+            let slot: u64 = (self.seen % q.entries) as u64
+            self.pending.push(endian_read_u16_le(cpu(q.avail + RING_AT + slot * 2, 2), 0))
+            self.seen = self.seen +% 1
+        self.pending.len
+
+    # Do the `n`th oldest waiting request and say so on the used ring.
+    pub fn finish(self: @&FakeDisk, n: i64)
+        self.look()
+        let head: u16 = self.pending.remove(n)
+        self.report(head as u32, self.serve(head))
+
+    pub fn finish_all(self: @&FakeDisk)
+        while self.look() > 0
+            self.finish(0)
+
+    # A used entry for `id`, whether or not it is anyone's.
+    pub fn report(self: @&FakeDisk, id: u32, written: u32)
+        let q: QueueSetup = match self.queue
+            Some(live) => live
+            None => return
+        let index: u16 = endian_read_u16_le(cpu(q.used, 4), 2)
+        let raw: [u8] = cpu(q.used + RING_AT + (index % q.entries) as u64 * 8, 8)
+        endian_write_u32_le(raw, 0, id)
+        endian_write_u32_le(raw, 4, written)
+        endian_write_u16_le(cpu(q.used, 4), 2, index +% 1)
+
+    # The device asks for no doorbells, or for them again.
+    pub fn quiet(self: @&FakeDisk, on: bool)
+        match self.queue
+            Some(q) => endian_write_u16_le(cpu(q.used, 4), 0, on as u16)
+            None => pass
+
+    # Whether the driver asks for interrupts.
+    pub fn interrupts(self: @FakeDisk) -> bool
+        match self.queue
+            Some(q) => (endian_read_u16_le(cpu(q.avail, 4), 0) & 1) == 0
+            None => false
+
+    # Do the request at `head`: the bytes written to the driver's memory.
+    fn serve(self: @&FakeDisk, head: u16) -> u32
+        let q: QueueSetup = match self.queue
+            Some(live) => live
+            None => return 0
+        let header: Desc = self.desc(q, head)
+        let raw: [u8] = cpu(header.addr, header.len as i64)
+        let op: u32 = endian_read_u32_le(raw, 0)
+        let at: i64 = endian_read_u64_le(raw, 8) as i64 * SECTOR
+        var status: Desc = self.desc(q, header.next)
+        var written: u32 = 1
+        if (status.flags & DESC_NEXT) != 0
+            let data: Desc = status
+            let len: i64 = data.len as i64
+            let there: [u8] = self.disk[at..at + len]
+            if op == OP_READ and (data.flags & DESC_WRITE) != 0
+                cpu(data.addr, len).copy_from(there)
+                written += data.len
+            if op == OP_WRITE and (data.flags & DESC_WRITE) == 0
+                there.copy_from(cpu(data.addr, len))
+            status = self.desc(q, data.next)
+        if op == OP_FLUSH
+            self.flushes += 1
+        if self.answers
+            let byte: [u8] = cpu(status.addr, 1)
+            byte[0] = self.answer
+        written - self.short
+
+# The FakeDisk a driver drives.
+pub struct FakeHw
+    disk: *FakeDisk
+
+impl BlkHw for FakeHw
+    fn status(self: @FakeHw) -> u8
+        self.disk.status
+
+    fn set_status(self: @&FakeHw, status: u8)
+        let d: *FakeDisk = self.disk
+        if status == 0
+            d.resets += 1
+            d.queue = None
+            d.seen = 0
+            d.pending.clear()
+            if d.stuck
+                return
+        if d.refuse_features and (status & STATUS_FEATURES_OK) != 0
+            d.status = status - STATUS_FEATURES_OK
+            return
+        d.status = status
+
+    fn offered(self: @&FakeHw) -> u64
+        self.disk.features
+
+    fn accept(self: @&FakeHw, features: u64)
+        self.disk.accepted = features
+
+    fn queue_max(self: @&FakeHw) -> u16
+        self.disk.queue_max
+
+    fn start_queue(self: @&FakeHw, q: QueueSetup) -> bool
+        self.disk.queue = Some(q)
+        not self.disk.refuse_vector
+
+    fn live_queue(self: @&FakeHw) -> Option<QueueSetup>
+        self.disk.queue
+
+    fn sectors(self: @FakeHw) -> Option<u64>
+        if self.disk.unsteady then None else Some(FAKE_SECTORS as u64)
+
+    fn segment_max(self: @FakeHw) -> u32
+        self.disk.segment_max
+
+    fn ring_doorbell(self: @&FakeHw)
+        self.disk.doorbells += 1
+
+    fn dma_run(self: @&FakeHw, bytes: u64) -> Result<DmaRun, Errno>
+        if self.disk.refuse_dma
+            return Err(Errno.NoMem)
+        let run: Vec<u8> = vec_zeroed<u8>(bytes as i64 + PAGE)
+        let base: u64 = run.as_ptr() as u64
+        self.disk.runs.push(run)
+        let virt: u64 = (base + PAGE as u64 - 1) / PAGE as u64 * PAGE as u64
+        Ok(DmaRun { virt: virt, iova: virt + IOVA_SHIFT })
+
+    fn park(self: @&FakeHw, ms: u64) -> Result<Wake, Errno>
+        self.disk.parks += 1
+        if self.disk.refuse_park
+            return Err(Errno.Perm)
+        if self.disk.serve_on_park and self.disk.interrupts()
+            self.disk.finish_all()
+            return Ok(Wake.Interrupt)
+        Ok(Wake.Timeout)

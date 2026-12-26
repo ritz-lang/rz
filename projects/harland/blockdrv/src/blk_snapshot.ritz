@@ -1,0 +1,115 @@
+# blk_snapshot: a frozen disk queue as a record of the handover snapshot
+# (docs/STORAGE_SERVICE.md section 6.3), beside the records of the service
+# that owns the disk. One TAG_VIRTIO_BLK record:
+#
+#   1  the negotiated features
+#   2  the queue's entries
+#   3  both rings' next index
+#   4  the writes submitted so far
+#   5  the arena's runs: (virt, iova) u64 pairs, little-endian
+#
+# All are required. A value past its field's width or a run list no arena
+# has is refused here; whether the device agrees is blk_adopt()'s check.
+
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot {
+    FieldKind, FieldSlot, FieldSpec, SnapError, SnapWriter, snap_fields, snap_reader,
+}
+import ritzlib.strview { StrView }
+import blockdrv.arena { ARENA_RUNS_MAX, Arena }
+import blockdrv.virtio_blk { BlkFrozen }
+import nic.nic { DmaRun }
+
+pub const TAG_VIRTIO_BLK: u16 = 0x81
+
+const FEATURES: i64 = 0
+const ENTRIES: i64 = 1
+const NEXT_INDEX: i64 = 2
+const WRITES: i64 = 3
+const RUNS: i64 = 4
+const FIELD_COUNT: i64 = 5
+
+const RUN_BYTES: i64 = 16
+const RUNS_BYTES_MAX: i64 = RUN_BYTES * ARENA_RUNS_MAX
+const U16_MAX: u64 = 0xFFFF
+
+# Why a snapshot gave no frozen queue.
+pub enum FrozenRefusal
+    Snap(SnapError)
+    Absent                           # it holds no TAG_VIRTIO_BLK record
+    Value(StrView)                   # the field whose value is out of range
+
+fn num(i: i64, name: StrView) -> FieldSpec
+    FieldSpec { tag: tag_of(i), name: name, required: true, kind: FieldKind.Num }
+
+fn tag_of(field: i64) -> u16
+    (field + 1) as u16
+
+# Write `f` as the next record of `w`.
+pub fn blk_frozen_write(w: @&SnapWriter, f: @BlkFrozen) -> Result<(), SnapError>
+    w.begin(TAG_VIRTIO_BLK)?
+    w.put_num(tag_of(FEATURES), f.features)?
+    w.put_num(tag_of(ENTRIES), f.entries as u64)?
+    w.put_num(tag_of(NEXT_INDEX), f.next_index as u64)?
+    w.put_num(tag_of(WRITES), f.writes)?
+    var raw: [RUNS_BYTES_MAX]u8 = [0; RUNS_BYTES_MAX]
+    let runs: [u8] = @raw
+    for i in 0..f.arena.count
+        endian_write_u64_le(runs, i * RUN_BYTES, f.arena.runs[i].virt)
+        endian_write_u64_le(runs, i * RUN_BYTES + 8, f.arena.runs[i].iova)
+    w.put_bytes(tag_of(RUNS), runs[0..f.arena.count * RUN_BYTES])?
+    w.end()
+
+# The first frozen disk queue in the snapshot `snap`.
+pub fn blk_frozen_of(snap: [u8]) -> Result<BlkFrozen, FrozenRefusal>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(FrozenRefusal.Snap(e))
+    loop
+        let next = match reader.next()
+            Ok(found) => found
+            Err(e) => return Err(FrozenRefusal.Snap(e))
+        match next
+            Some(rec) =>
+                if rec.type_tag == TAG_VIRTIO_BLK
+                    return frozen_from(rec.body)
+            None => return Err(FrozenRefusal.Absent)
+
+fn frozen_from(body: [u8]) -> Result<BlkFrozen, FrozenRefusal>
+    let spec: [FIELD_COUNT]FieldSpec = [
+        num(FEATURES, "features"), num(ENTRIES, "entries"), num(NEXT_INDEX, "next_index"),
+        num(WRITES, "writes"),
+        FieldSpec { tag: tag_of(RUNS), name: "runs", required: true, kind: FieldKind.Bytes },
+    ]
+    let absent = FieldSlot { present: false, num: 0, at: 0, len: 0 }
+    var got: [FIELD_COUNT]FieldSlot = [absent; FIELD_COUNT]
+    match snap_fields(body, @spec, @got)
+        Ok(_) => pass
+        Err(e) => return Err(FrozenRefusal.Snap(e))
+    if got[ENTRIES].num > U16_MAX
+        return Err(FrozenRefusal.Value("entries"))
+    if got[NEXT_INDEX].num > U16_MAX
+        return Err(FrozenRefusal.Value("next_index"))
+    let arena: Arena = match got[RUNS].bytes(body)
+        Some(raw) => arena_from(raw)?
+        None => return Err(FrozenRefusal.Value("runs"))
+    Ok(BlkFrozen {
+        features: got[FEATURES].num, arena: arena, entries: got[ENTRIES].num as u16,
+        next_index: got[NEXT_INDEX].num as u16, writes: got[WRITES].num,
+    })
+
+fn arena_from(raw: [u8]) -> Result<Arena, FrozenRefusal>
+    if raw.len == 0 or raw.len > RUNS_BYTES_MAX or raw.len % RUN_BYTES != 0
+        return Err(FrozenRefusal.Value("runs"))
+    let none = DmaRun { virt: 0, iova: 0 }
+    var arena = Arena { runs: [none; ARENA_RUNS_MAX], count: raw.len / RUN_BYTES }
+    for i in 0..arena.count
+        arena.runs[i] = DmaRun {
+            virt: endian_read_u64_le(raw, i * RUN_BYTES),
+            iova: endian_read_u64_le(raw, i * RUN_BYTES + 8),
+        }
+    if not arena.plausible()
+        return Err(FrozenRefusal.Value("runs"))
+    Ok(arena)

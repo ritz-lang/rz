@@ -1,0 +1,74 @@
+# arena: the only memory a disk can reach (docs/STORAGE_SERVICE.md section
+# 5.10). It is DMA runs of 4 MiB, each laid out alike:
+#
+#   0       the request queue's rings (used in the first run only)
+#   12 KiB  a header and a status byte for each slot of the run
+#   16 KiB  RUN_SLOTS slots of SLOT_BYTES, the data of one request each
+
+import ritzlib.span { span_from_ptr }
+import driver_abi.dma { DMA_ALLOC_MAX }
+import nic.nic { DmaRun }
+
+pub const ARENA_RUN_BYTES: u64 = DMA_ALLOC_MAX
+pub const ARENA_RUNS_DEFAULT: i64 = 2
+# Three runs hold more slots than the largest queue has requests.
+pub const ARENA_RUNS_MAX: i64 = 3
+
+# One request's data: a 128 KiB record with room for its seal, in 4 KiB
+# blocks. It is one segment to the device.
+pub const SLOT_BYTES: i64 = 136 * 1024
+pub const RUN_SLOTS: i64 = 30
+pub const SLOTS_MAX: i64 = RUN_SLOTS * ARENA_RUNS_MAX
+
+const HEADERS_AT: u64 = 12 * 1024
+const HEADER_STRIDE: u64 = 32
+const STATUS_AT: u64 = 16            # past the 16-byte request header
+const DATA_AT: u64 = 16 * 1024
+
+const PAGE_MASK: u64 = 4095
+
+# `count` runs, 1 to ARENA_RUNS_MAX.
+pub struct Arena
+    runs: [ARENA_RUNS_MAX]DmaRun
+    count: i64
+
+fn offset_by(run: DmaRun, bytes: u64) -> DmaRun
+    DmaRun { virt: run.virt + bytes, iova: run.iova + bytes }
+
+fn page_aligned(a: u64) -> bool
+    a != 0 and (a & PAGE_MASK) == 0
+
+impl Arena
+    pub fn slots(self: @Arena) -> i64
+        self.count * RUN_SLOTS
+
+    # False for a run count or an address no arena has: what a record from
+    # another process is held to before it is laid out.
+    pub fn plausible(self: @Arena) -> bool
+        if self.count < 1 or self.count > ARENA_RUNS_MAX
+            return false
+        for i in 0..self.count
+            if not page_aligned(self.runs[i].virt) or not page_aligned(self.runs[i].iova)
+                return false
+        true
+
+    # The request queue's ring memory.
+    pub fn ring(self: @Arena) -> DmaRun
+        self.runs[0]
+
+    # Slot `slot`'s request header. `slot` is below slots(), here and below.
+    pub fn header(self: @Arena, slot: i64) -> DmaRun
+        let at: u64 = HEADERS_AT + (slot % RUN_SLOTS) as u64 * HEADER_STRIDE
+        offset_by(self.runs[slot / RUN_SLOTS], at)
+
+    # Slot `slot`'s status byte.
+    pub fn status(self: @Arena, slot: i64) -> DmaRun
+        offset_by(self.header(slot), STATUS_AT)
+
+    # Slot `slot`'s SLOT_BYTES of data.
+    pub fn data(self: @Arena, slot: i64) -> DmaRun
+        let at: u64 = DATA_AT + (slot % RUN_SLOTS) as u64 * SLOT_BYTES as u64
+        offset_by(self.runs[slot / RUN_SLOTS], at)
+
+    pub fn data_bytes(self: @Arena, slot: i64) -> [u8]
+        span_from_ptr<u8>(self.data(slot).virt as *u8, SLOT_BYTES)
