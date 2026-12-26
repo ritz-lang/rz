@@ -11,9 +11,19 @@ apart:
   has fired (``irq_vector_counts``) with its change between the readings,
   and each CPU's ``info lapic``. A count that climbs on a CPU spinning with
   IF=0 is an interrupt storm.
-* scheduling: every live process slot (pid, state, block, home, on, name),
-  and per CPU ``proc_cur_by_cpu``, ``mbox_draining``, ``pc_kick_pending``
-  and ``sched_move_slot``. A runnable slot that nothing runs is a lost wake.
+* scheduling, read twice ``--gap`` seconds apart so a stuck state shows
+  apart from one caught mid-change: every live process slot (pid, state,
+  block, home, on, ``proc_slot_used``, name), and per CPU
+  ``proc_cur_by_cpu``, ``mbox_draining``, ``pc_kick_pending``,
+  ``sched_move_slot``, ``proc_next_by_cpu``, ``proc_rank_to_beat``,
+  ``proc_repick`` and ``pc_idle``. A runnable slot that nothing runs is a
+  lost wake; a running one with ``used 0`` is invisible to every pick.
+  ``proc_next_pid`` dates the reading: the next pid the kernel will give.
+  For each slot blocked on a page (and any pager_client), its
+  ``page_waits`` row: the turn moving between readings is a slow storer,
+  a fixed turn names where the wait stopped (Asked, Delivered, Answered).
+* stacks: for each CPU in kernel mode, its RIP and up to STACK_FRAMES
+  return addresses from the RBP chain, symbolised: the loop a busy CPU is in.
 
 The image has no type information, so PROC_LAYOUT pins where proc/table.ritz's
 Proc fields are; test/test_proc_layout.ritz fails when the struct moves.
@@ -51,7 +61,7 @@ PROC_NAME_MAX = 32
 # proc/table.ritz's PROC_* states and BLOCK_* reasons.
 STATES = {0: "free", 1: "running", 2: "blocked", 3: "zombie"}
 BLOCKS = {0: "none", 1: "child", 2: "tty", 3: "irq", 4: "wait", 5: "pipe", 6: "pty", 7: "job",
-          8: "vcpu", 9: "pool", 10: "trace"}
+          8: "vcpu", 9: "pool", 10: "page", 11: "trace"}
 
 # The kernel globals read, by their unmangled name.
 SYMBOLS = (
@@ -62,7 +72,30 @@ SYMBOLS = (
     "mbox_draining",
     "pc_kick_pending",
     "sched_move_slot",
+    "proc_slot_used",
+    "proc_next_by_cpu",
+    "proc_rank_to_beat",
+    "proc_repick",
+    "pc_idle",
+    "proc_next_pid",
+    "page_waits",
 )
+
+# mm/pagewait.ritz's PageWait: byte offsets and the stride between rows,
+# and its Status states (the low byte of `status`; the turn is above it).
+PAGE_WAIT_LAYOUT = {"object": 0, "page": 8, "store": 16, "pager": 24, "errno": 32,
+                    "status": 40, "stride": 48}
+WAIT_STATES = {0: "Idle", 1: "Asked", 2: "Delivered", 3: "Answered", 4: "Refused"}
+BLOCK_PAGE = 10
+# Always shown, blocked or not: pager_test's storer.
+WATCHED_NAMES = ("pager_client",)
+
+# Return addresses followed up a kernel RBP chain.
+STACK_FRAMES = 8
+# `info registers` fields a stack walk starts from.
+REG_FIELD = re.compile(r"\b(RIP|RBP|RSP)=([0-9a-f]{16})")
+CS_FIELD = re.compile(r"^CS =([0-9a-f]{4})", re.M)
+KERNEL_HALF = 0xFFFF800000000000
 
 PROMPT = b"(qemu) "
 MANGLE = re.compile(r"__[0-9a-f]{8}$")
@@ -120,10 +153,12 @@ class Slot:
     home: int
     on: int
     name: str
+    used: int | None = None     # proc_slot_used[index], when it was read
 
 
-def decode_procs(buf: bytes) -> list[Slot]:
-    """Every slot in `buf` (the procs array) whose state is not free."""
+def decode_procs(buf: bytes, used: list[int] | None = None) -> list[Slot]:
+    """Every slot in `buf` (the procs array) whose state is not free, with
+    its `used` word (proc_slot_used) when given."""
     lay = PROC_LAYOUT
     slots = []
     for i in range(len(buf) // lay["stride"]):
@@ -143,6 +178,7 @@ def decode_procs(buf: bytes) -> list[Slot]:
             home=int.from_bytes(p[lay["home"]:lay["home"] + 4], "little", signed=True),
             on=int.from_bytes(p[lay["on"]:lay["on"] + 4], "little"),
             name=name,
+            used=used[i] if used is not None and i < len(used) else None,
         ))
     return slots
 
@@ -151,21 +187,37 @@ def format_slots(slots: list[Slot]) -> list[str]:
     lines = []
     for s in slots:
         block = BLOCKS.get(s.block, str(s.block)) if s.state == 2 else "-"
+        used = "" if s.used is None else f"used {s.used} "
         lines.append(
             f"slot {s.index:3} pid {s.pid:4} {STATES.get(s.state, str(s.state)):8} "
-            f"block {block:5} home {s.home:2} on {s.on:2} gen {s.generation} {s.name}"
+            f"block {block:5} home {s.home:2} on {s.on:2} {used}gen {s.generation} {s.name}"
         )
     return lines
 
 
-def format_per_cpu(cpus: int, cur: list[int], draining: list[int], kick: list[int],
-                   move: list[int]) -> list[str]:
-    """One line per CPU. proc_cur_by_cpu and sched_move_slot hold slot + 1."""
+@dataclass(frozen=True)
+class PerCpu:
+    """Each CPU's scheduler words, indexed by CPU. proc_cur_by_cpu,
+    sched_move_slot and proc_next_by_cpu hold slot + 1."""
+    cur: list[int]
+    draining: list[int]
+    kick: list[int]
+    move: list[int]
+    next: list[int]
+    rank: list[int]
+    repick: list[int]
+    idle: list[int]
+
+
+def format_per_cpu(cpus: int, st: PerCpu) -> list[str]:
+    """One line per CPU, slots shown as slots, not slot + 1."""
     lines = []
     for c in range(cpus):
         lines.append(
-            f"cpu {c}: cur slot {cur[c] - 1:3} draining {draining[c]} kick_pending {kick[c]} "
-            f"move slot {move[c] - 1:3}"
+            f"cpu {c}: cur slot {st.cur[c] - 1:3} draining {st.draining[c]} "
+            f"kick_pending {st.kick[c]} move slot {st.move[c] - 1:3} "
+            f"next slot {st.next[c] - 1:3} rank_to_beat {st.rank[c]} repick {st.repick[c]} "
+            f"idle {st.idle[c]}"
         )
     return lines
 
@@ -255,7 +307,8 @@ def kernel_state(elf: str, mon: HmpRunner, cpus: int, gap: float) -> list[str]:
     """The dump's lines: interrupts and each CPU's LAPIC read twice, `gap`
     seconds apart, then every live process slot and each CPU's scheduler
     state. One line naming them when the ELF lacks a symbol the dump reads."""
-    syms = parse_symbols(nm_text(elf))
+    nm = nm_text(elf)
+    syms = parse_symbols(nm)
     missing = [s for s in SYMBOLS if s not in syms]
     if missing:
         return [f"stall dump: no symbol for {', '.join(missing)} in {elf}"]
@@ -268,17 +321,117 @@ def kernel_state(elf: str, mon: HmpRunner, cpus: int, gap: float) -> list[str]:
     out += ["  " + line for line in format_irqs(cpus, first, second, gap)]
     out += ["  info lapic, first reading:"] + ["    " + line for line in lapic_first]
     out += [f"  info lapic, {gap:g}s later:"] + ["    " + line for line in lapic_second]
-    out.append("scheduling (H3):")
-    out += ["  " + line for line in format_slots(decode_procs(read_symbol(mon, syms["procs"])))]
-    per_cpu = format_per_cpu(
-        cpus,
-        ints(read_symbol(mon, syms["proc_cur_by_cpu"]), 4, cpus, signed=True),
-        ints(read_symbol(mon, syms["mbox_draining"]), 1, cpus),
-        ints(read_symbol(mon, syms["pc_kick_pending"]), 4, cpus),
-        ints(read_symbol(mon, syms["sched_move_slot"]), 4, cpus, signed=True),
-    )
-    out += ["  " + line for line in per_cpu]
+    out.append("stacks, kernel mode:")
+    out += ["  " + line for line in stack_lines(mon, text_symbols(nm), cpus)]
+    out.append("scheduling (H3), first reading:")
+    out += ["  " + line for line in scheduling_lines(mon, syms, cpus)]
+    time.sleep(gap)
+    out.append(f"scheduling (H3), {gap:g}s later:")
+    out += ["  " + line for line in scheduling_lines(mon, syms, cpus)]
     return out
+
+
+def scheduling_lines(mon: HmpRunner, syms: dict[str, Symbol], cpus: int) -> list[str]:
+    """proc_next_pid, every live slot, then each CPU's scheduler words, as
+    read now."""
+    next_pid = ints(read_symbol(mon, syms["proc_next_pid"]), 8, 1)
+    head = [f"proc_next_pid {next_pid[0] if next_pid else '?'}"]
+    used = ints(read_symbol(mon, syms["proc_slot_used"]), 4, syms["proc_slot_used"].size // 4)
+    slots = decode_procs(read_symbol(mon, syms["procs"]), used)
+    lines = format_slots(slots)
+    lines += format_page_waits(slots, read_symbol(mon, syms["page_waits"]))
+    st = PerCpu(
+        cur=ints(read_symbol(mon, syms["proc_cur_by_cpu"]), 4, cpus, signed=True),
+        draining=ints(read_symbol(mon, syms["mbox_draining"]), 1, cpus),
+        kick=ints(read_symbol(mon, syms["pc_kick_pending"]), 4, cpus),
+        move=ints(read_symbol(mon, syms["sched_move_slot"]), 4, cpus, signed=True),
+        next=ints(read_symbol(mon, syms["proc_next_by_cpu"]), 4, cpus, signed=True),
+        rank=ints(read_symbol(mon, syms["proc_rank_to_beat"]), 4, cpus),
+        repick=ints(read_symbol(mon, syms["proc_repick"]), 4, cpus),
+        idle=ints(read_symbol(mon, syms["pc_idle"]), 4, cpus),
+    )
+    return head + lines + format_per_cpu(cpus, st)
+
+
+def format_page_waits(slots: list[Slot], rows: bytes) -> list[str]:
+    """The page_waits row of each slot blocked on a page, and of any
+    WATCHED_NAMES slot."""
+    lay = PAGE_WAIT_LAYOUT
+    lines = []
+    for s in slots:
+        on_page = s.state == 2 and s.block == BLOCK_PAGE
+        if not on_page and s.name not in WATCHED_NAMES:
+            continue
+        r = rows[s.index * lay["stride"]:(s.index + 1) * lay["stride"]]
+        if len(r) < lay["stride"]:
+            lines.append(f"page_wait slot {s.index:3} {s.name}: not read")
+            continue
+        word = lambda f: int.from_bytes(r[lay[f]:lay[f] + 8], "little")
+        status = word("status")
+        errno = int.from_bytes(r[lay["errno"]:lay["errno"] + 8], "little", signed=True)
+        lines.append(
+            f"page_wait slot {s.index:3} {s.name}: object {word('object'):#x} page {word('page')} "
+            f"store {r[lay['store']]} pager {word('pager'):#x} errno {errno} "
+            f"turn {status >> 8} state {WAIT_STATES.get(status & 0xFF, str(status & 0xFF))}"
+        )
+    return lines
+
+
+def text_symbols(nm: str) -> list[tuple[int, str]]:
+    """Every code symbol in `nm -S` output, by address, its Ritz hash cut."""
+    found = []
+    for line in nm.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[-2] in ("T", "t", "W", "w"):
+            found.append((int(parts[0], 16), MANGLE.sub("", parts[-1])))
+    return sorted(found)
+
+
+def symbolise(table: list[tuple[int, str]], addr: int) -> str:
+    """`name+0xoff` for addr, or its hex when no symbol is at or below it."""
+    lo, hi = 0, len(table)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if table[mid][0] <= addr:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return f"{addr:#x}"
+    base, name = table[lo - 1]
+    return f"{name}+{addr - base:#x}"
+
+
+def stack_lines(mon: HmpRunner, table: list[tuple[int, str]], cpus: int) -> list[str]:
+    """Each CPU in kernel mode: RIP, then the return addresses up its RBP
+    chain, symbolised. A CPU in user mode gets one line saying so."""
+    lines = []
+    for c in range(cpus):
+        mon.run(f"cpu {c}")
+        regs = mon.run("info registers")
+        fields = dict(REG_FIELD.findall(regs))
+        cs = CS_FIELD.search(regs)
+        if "RIP" not in fields or cs is None:
+            lines.append(f"cpu {c}: no registers")
+            continue
+        rip, rbp = int(fields["RIP"], 16), int(fields.get("RBP", "0"), 16)
+        if int(cs.group(1), 16) & 3:
+            lines.append(f"cpu {c}: user mode, RIP {rip:#x}")
+            continue
+        frames = [symbolise(table, rip)]
+        for _ in range(STACK_FRAMES):
+            if rbp < KERNEL_HALF or rbp % 8:
+                break
+            words = ints(parse_x(mon.run(f"x /2xg {rbp:#x}")), 8, 2)
+            if len(words) < 2 or words[1] == 0:
+                break
+            frames.append(symbolise(table, words[1]))
+            if words[0] <= rbp:
+                break
+            rbp = words[0]
+        lines.append(f"cpu {c}: " + " < ".join(frames))
+    mon.run("cpu 0")
+    return lines
 
 
 def dump(elf: str, sock: str, cpus: int, gap: float) -> int:
