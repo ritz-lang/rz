@@ -38,7 +38,7 @@
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span { span_from_ptr }
-import klog { klog, klog_dec, klog_hex_width }
+import klog { klog, klog_line, KlogLine }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { phys_to_virt }
 import drivers.usb.xhci { xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page }
@@ -156,23 +156,40 @@ var hc_lock: [4]DefaultAddress
 fn bit(port: u8) -> u32
     1 << (port as u32)
 
-fn log_hub(h: *Hub)
-    klog("[usb] hc")
-    klog_dec(h.hc as i64)
-    klog(" slot ")
-    klog_dec(h.slot as i64)
-    klog(": hub")
+# A device's line begun with its slot: "[usb] hc1 slot 3".
+fn slot_line(hc: u8, slot: u8) -> KlogLine
+    var line: KlogLine = klog_line()
+    line.text("[usb] hc")
+    line.dec(hc as i64)
+    line.text(" slot ")
+    line.dec(slot as i64)
+    line
 
-fn log_hub_port(h: *Hub, port: u8)
-    log_hub(h)
-    klog(" port ")
-    klog_dec(port as i64)
+# A hub's line begun: "[usb] hc1 slot 3: hub".
+fn hub_line(h: @Hub) -> KlogLine
+    var line: KlogLine = slot_line(h.hc, h.slot)
+    line.text(": hub")
+    line
+
+# A hub port's line begun: "[usb] hc1 slot 3: hub port 2".
+fn hub_port_line(h: @Hub, port: u8) -> KlogLine
+    var line: KlogLine = hub_line(h)
+    line.text(" port ")
+    line.dec(port as i64)
+    line
+
+# A hub port's line: its port, then `rest`.
+fn log_hub_port(h: @Hub, port: u8, rest: StrView)
+    var line: KlogLine = hub_port_line(h, port)
+    line.text(rest)
+    klog(line.view())
 
 fn fail(h: *Hub, what: StrView)
-    log_hub(h)
-    klog(" ")
-    klog(what)
-    klog("; hub stopped\n")
+    var line: KlogLine = hub_line(h)
+    line.text(" ")
+    line.text(what)
+    line.text("; hub stopped\n")
+    klog(line.view())
     release_lock(h)
     h.state = HubState.Failed
 
@@ -255,19 +272,20 @@ fn got_descriptor(h: *Hub)
     h.ports = if d.ports > HUB_PORTS_MAX then HUB_PORTS_MAX else d.ports
     h.think_time = d.think_time
     h.power_good_us = (d.power_good_ms as u64) * US_PER_MS
-    log_hub(h)
-    klog(": ")
-    klog_dec(d.ports as i64)
-    klog(" ports, USB ")
-    klog_dec(if h.usb3 then 3 else 2)
-    klog(", power good ")
-    klog_dec(d.power_good_ms as i64)
-    klog(" ms")
+    var line: KlogLine = hub_line(h)
+    line.text(": ")
+    line.dec(d.ports as i64)
+    line.text(" ports, USB ")
+    line.dec(if h.usb3 then 3 else 2)
+    line.text(", power good ")
+    line.dec(d.power_good_ms as i64)
+    line.text(" ms")
     if d.ports > HUB_PORTS_MAX
-        klog(" (ports past ")
-        klog_dec(HUB_PORTS_MAX as i64)
-        klog(" have no route string field: not driven)")
-    klog("\n")
+        line.text(" (ports past ")
+        line.dec(HUB_PORTS_MAX as i64)
+        line.text(" have no route string field: not driven)")
+    line.text("\n")
+    klog(line.view())
     if h.usb3
         h.state = HubState.SettingDepth
         request(h, setup_set_hub_depth(h.place.depth), 0)
@@ -306,14 +324,15 @@ fn start(h: *Hub)
     if queue_bitmap(h).is_err()
         fail(h, "status ring full")
         return
-    log_hub(h)
-    klog(" ready (")
-    klog_dec(h.ports as i64)
-    klog(" ports, endpoint 0x")
-    klog_hex_width(h.ep_addr as u64, 2)
-    klog(", interval ")
-    klog_dec(h.interval as i64)
-    klog(")\n")
+    var line: KlogLine = hub_line(h)
+    line.text(" ready (")
+    line.dec(h.ports as i64)
+    line.text(" ports, endpoint 0x")
+    line.hex_upper_width(h.ep_addr as u64, 2)
+    line.text(", interval ")
+    line.dec(h.interval as i64)
+    line.text(")\n")
+    klog(line.view())
     next_op(h)
 
 # One Normal TRB for the next status change bitmap.
@@ -368,8 +387,7 @@ fn try_reset(h: *Hub, port: u8)
     l.dev = h.dev
     l.port = port
     h.stage[port] = PortStage.Resetting
-    log_hub_port(h, port)
-    klog(": resetting\n")
+    log_hub_port(h, port, ": resetting\n")
     h.op = PortOp.SetReset
     request(h, setup_set_port_feature(port, PortFeature.Reset), 0)
 
@@ -388,8 +406,7 @@ fn decide(h: *Hub, port: u8, st: PortStatus, seen: bool) -> HubNews
                 h.pending = h.pending | bit(port)
                 return HubNews.Gone(port)
         Empty =>
-            log_hub_port(h, port)
-            klog(": connected\n")
+            log_hub_port(h, port, ": connected\n")
             debounce(h, port)
         Debouncing =>
             if seen
@@ -408,8 +425,7 @@ fn decide(h: *Hub, port: u8, st: PortStatus, seen: bool) -> HubNews
             if deadline_passed(h.port_due[port])
                 if st.enabled()
                     return attached(h, port, st)
-                log_hub_port(h, port)
-                klog(": not enabled after its reset\n")
+                log_hub_port(h, port, ": not enabled after its reset\n")
                 release_lock(h)
                 h.stage[port] = PortStage.Empty
     HubNews.Quiet
@@ -431,10 +447,11 @@ fn debounce(h: *Hub, port: u8)
 fn attached(h: *Hub, port: u8, st: PortStatus) -> HubNews
     h.stage[port] = PortStage.Child
     let s: UsbSpeed = st.speed(h.usb3)
-    log_hub_port(h, port)
-    klog(": enabled, ")
-    klog(speed_name(s))
-    klog(" speed\n")
+    var line: KlogLine = hub_port_line(h, port)
+    line.text(": enabled, ")
+    line.text(speed_name(s))
+    line.text(" speed\n")
+    klog(line.view())
     HubNews.Attached(HubPort { port: port, speed: s })
 
 # GET_STATUS of `op_port` done: clear its next change, or decide.
@@ -475,11 +492,9 @@ fn got_status(h: *Hub) -> HubNews
 # A hub there is no entry or DMA page for: logged and left to usb.ritz.
 # False, hub_attach's answer.
 fn not_driven(a: HubAttach) -> bool
-    klog("[usb] hc")
-    klog_dec(a.hc as i64)
-    klog(" slot ")
-    klog_dec(a.slot as i64)
-    klog(": hub not driven (no free hub or DMA page)\n")
+    var line: KlogLine = slot_line(a.hc, a.slot)
+    line.text(": hub not driven (no free hub or DMA page)\n")
+    klog(line.view())
     false
 
 # A configured device: take it if its configuration (`config`) has a hub
@@ -508,12 +523,13 @@ pub fn hub_attach(a: HubAttach, config: [u8]) -> bool
     h.ports = 0
     h.op = PortOp.Idle
     h.pending = 0
-    log_hub(h)
-    klog(" on interface ")
-    klog_dec(f.number as i64)
-    klog(", endpoint 0x")
-    klog_hex_width(f.ep_addr as u64, 2)
-    klog("\n")
+    var line: KlogLine = hub_line(h)
+    line.text(" on interface ")
+    line.dec(f.number as i64)
+    line.text(", endpoint 0x")
+    line.hex_upper_width(f.ep_addr as u64, 2)
+    line.text("\n")
+    klog(line.view())
     h.state = HubState.ReadingDescriptor
     request(h, setup_get_hub_descriptor(h.usb3), DESC_OFFSET)
     true
@@ -565,8 +581,7 @@ fn on_ep0(h: *Hub, x: TransferEvent) -> HubNews
             Running =>
                 # A port request the hub refused: that port is looked at
                 # again on its next change.
-                log_hub_port(h, h.op_port)
-                klog(": request failed\n")
+                log_hub_port(h, h.op_port, ": request failed\n")
                 h.op = PortOp.Idle
                 next_op(h)
             Detached | Failed | Free => pass
@@ -625,8 +640,9 @@ pub fn hub_detach(hc: u8, dev: u8) -> u8
         return 0
     release_lock(h)
     h.state = HubState.Detached
-    log_hub(h)
-    klog(" gone\n")
+    var line: KlogLine = hub_line(h)
+    line.text(" gone\n")
+    klog(line.view())
     if h.ep_on then h.dci else 0
 
 # The hub's slot is disabled or its controller reset: nothing can reach
