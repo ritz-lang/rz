@@ -1,0 +1,197 @@
+# /test/blkprobe: the disk `service-disk=` leaves for a service, driven by
+# blockdrv and timed: `blkprobe MIB` writes and reads the disk's first MIB
+# mebibytes, a power of two, in whole records and in 4 KiB blocks, at depth
+# 1 and at depth 8, and checks every sector it reads back. It overwrites
+# them.
+#
+# It needs a CAP_TYPE_DEVICE capability on the disk, which svcd gives it
+# (tools/test_blockdrv_boot.sh). Each pass prints one line; a failed check
+# prints "[blkprobe] FAIL: <why>" and exits 1.
+
+import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type }
+import ritzlib.driver { device_assign }
+import ritzlib.errno { Errno }
+import ritzlib.io { prints }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import blockdrv.arena { ARENA_RUNS_DEFAULT }
+import blockdrv.blk_hw { Wake }
+import blockdrv.blk_pci { PciDisk, PciDiskError, pci_block_device }
+import blockdrv.blk_workload { Access, Order, Pass, PassError, PassTime, run_pass }
+import blockdrv.blk_bringup { UpError, blk_up }
+import blockdrv.virtio_blk { SECTOR_BYTES, VirtioBlk }
+import driver_abi.boot { DriverBoot, driver_boot_at }
+import goliath.block_store { BlockDevice }
+
+const MIB: i64 = 1048576
+const MIB_MAX: i64 = 65536
+const RECORD_BYTES: i64 = 128 * 1024
+const BLOCK_BYTES: i64 = 4096
+const DEPTHS: [2]i64 = [1, 8]
+
+# Reads parked for, to see the disk's interrupt: a disk may finish a few
+# before the park.
+const PARKED_READS: i64 = 64
+const PARK_MS: u64 = 1000
+
+const EXIT_FAIL: i32 = 1
+
+enum ProbeError
+    Usage
+    NoDevice                         # no CAP_TYPE_DEVICE capability
+    Assign(Errno)
+    Map(PciDiskError)
+    Up(UpError)
+    TooSmall(u64)                    # the disk's sectors
+    Pass(StrView, PassError)         # the pass that failed
+    BlockDevice(StrView)             # the BlockDevice call that failed
+    Park(Errno)                      # the interrupt wait was refused
+    NoInterrupt                      # no parked read was woken by the disk
+
+fn report(e: ProbeError)
+    match e
+        Usage => print("[blkprobe] FAIL: usage: blkprobe MIB (a power of two)\n")
+        NoDevice => print("[blkprobe] FAIL: no device capability\n")
+        Assign(errno) => print("[blkprobe] FAIL: device_assign: {errno.name()}\n")
+        Map(why) => print("[blkprobe] FAIL: {why.name()}\n")
+        Up(why) => print("[blkprobe] FAIL: {why.name()}\n")
+        TooSmall(sectors) => print("[blkprobe] FAIL: the disk has {sectors} sectors\n")
+        Pass(name, why) => print("[blkprobe] FAIL: {name}: {why.name()}\n")
+        BlockDevice(call) => print("[blkprobe] FAIL: BlockDevice {call}\n")
+        Park(errno) => print("[blkprobe] FAIL: the interrupt wait: {errno.name()}\n")
+        NoInterrupt => print("[blkprobe] FAIL: the disk never interrupted\n")
+
+# The MIB argument in bytes.
+fn region_of(args: Span<StrView>) -> Result<i64, ProbeError>
+    if args.len != 2
+        return Err(ProbeError.Usage)
+    match args[1].parse_i64()
+        Some(n) =>
+            if n < 1 or n > MIB_MAX or (n & (n - 1)) != 0
+                return Err(ProbeError.Usage)
+            Ok(n * MIB)
+        None => Err(ProbeError.Usage)
+
+fn open_disk() -> Result<VirtioBlk<PciDisk>, ProbeError>
+    let device: CapHandle = match seed_of_type(CAP_TYPE_DEVICE)
+        Some(h) => h
+        None => return Err(ProbeError.NoDevice)
+    let at: u64 = match device_assign(@device, DeviceScope.Class(DeviceClass.Block))
+        Ok(va) => va
+        Err(e) => return Err(ProbeError.Assign(e))
+    let boot: DriverBoot = *driver_boot_at(at)
+    let hw: PciDisk = match PciDisk.map(@boot)
+        Ok(mapped) => mapped
+        Err(why) => return Err(ProbeError.Map(why))
+    match blk_up<PciDisk>(hw, ARENA_RUNS_DEFAULT)
+        Ok(d) => Ok(d)
+        Err(why) => Err(ProbeError.Up(why))
+
+fn order_name(order: Order) -> StrView
+    match order
+        Sequential => "sequential"
+        Random => "random"
+
+# Write every block of the region, then read it all back.
+fn write_and_read(
+    d: @&VirtioBlk<PciDisk>, region: i64, depth: i64, order: Order, block: i64, copy: [u8],
+) -> Result<(), ProbeError>
+    # A mark no earlier pass used, so a write that never landed is seen.
+    let mark: u64 = d.writes() + 1
+    let names: [2]StrView = ["write", "read"]
+    for i in 0..2
+        let access: Access = if i == 0 then Access.Write else Access.Read
+        let plan = Pass {
+            access: access, order: order, block_bytes: block, blocks: region / block,
+            depth: depth, mark: mark,
+        }
+        let t: PassTime = match run_pass<PciDisk>(d, @plan, copy)
+            Ok(done) => done
+            Err(why) => return Err(ProbeError.Pass(names[i], why))
+        # One write, so the kernel's log cannot split the line.
+        let name: StrView = names[i]
+        let kind: StrView = order_name(order)
+        var line: String = string_new()
+        format_into(@&line, "[blkprobe] depth {depth} {kind} {name}: ")
+        format_into(@&line, "{t.requests} of {block} bytes, {t.mb_per_sec()} MB/s, ")
+        format_into(@&line, "latency {t.mean_us()} us mean {t.worst_us()} us worst\n")
+        prints(line.as_view())
+    Ok(())
+
+# A megabyte through the BlockDevice a pool would use.
+fn through_block_device(d: @&VirtioBlk<PciDisk>) -> Result<(), ProbeError>
+    let dev: BlockDevice = pci_block_device(d)
+    let sectors: u32 = (MIB / SECTOR_BYTES) as u32
+    var out: Vec<u8> = vec_zeroed<u8>(MIB)
+    for i in 0..MIB
+        out[i] = (i / SECTOR_BYTES + i) as u8
+    var back: Vec<u8> = vec_zeroed<u8>(MIB)
+    let write = dev.write
+    if write(dev.dev, 0, sectors, out.as_ptr()) != 0
+        return Err(ProbeError.BlockDevice("write"))
+    let flush = dev.flush
+    if flush(dev.dev) != 0
+        return Err(ProbeError.BlockDevice("flush"))
+    let read = dev.read
+    if read(dev.dev, 0, sectors, back.as_ptr()) != 0
+        return Err(ProbeError.BlockDevice("read"))
+    for i in 0..MIB
+        if out[i] != back[i]
+            return Err(ProbeError.BlockDevice("read of other bytes"))
+    if read(dev.dev, dev.sectors, 1, back.as_ptr()) == 0
+        return Err(ProbeError.BlockDevice("read past the end"))
+    print("[blkprobe] block device: 1 MiB written, flushed and read back\n")
+    Ok(())
+
+# Reads the caller sleeps for: the disk's interrupt ends at least one.
+fn parked_reads(d: @&VirtioBlk<PciDisk>) -> Result<(), ProbeError>
+    var woken: i64 = 0
+    for i in 0..PARKED_READS
+        let slot = match d.take()
+            Some(s) => s
+            None => return Err(ProbeError.NoInterrupt)
+        match d.submit_read(slot, i as u64, SECTOR_BYTES)
+            Ok(_) => d.kick()
+            Err(why) => return Err(ProbeError.Pass("parked read", PassError.Submit(why)))
+        let wake: Wake = match d.park(PARK_MS)
+            Ok(w) => w
+            Err(e) => return Err(ProbeError.Park(e))
+        match wake
+            Interrupt =>
+                woken += 1
+            Finished | Timeout => pass
+        match d.wait()
+            Ok(done) => d.release(done.slot)
+            Err(why) => return Err(ProbeError.Pass("parked read", PassError.Wait(why)))
+    if woken == 0
+        return Err(ProbeError.NoInterrupt)
+    print("[blkprobe] {woken} of {PARKED_READS} parked reads woken by the disk\n")
+    Ok(())
+
+fn run(args: Span<StrView>) -> Result<(), ProbeError>
+    let region: i64 = region_of(args)?
+    var disk: VirtioBlk<PciDisk> = open_disk()?
+    if disk.sectors() < (region / SECTOR_BYTES) as u64
+        return Err(ProbeError.TooSmall(disk.sectors()))
+    print("[blkprobe] {disk.sectors()} sectors, depth {disk.depth()}\n")
+    disk.activate()
+    through_block_device(@&disk)?
+    parked_reads(@&disk)?
+    var copy: Vec<u8> = vec_zeroed<u8>(RECORD_BYTES)
+    for depth in DEPTHS
+        write_and_read(@&disk, region, depth, Order.Sequential, RECORD_BYTES, @copy)?
+        write_and_read(@&disk, region, depth, Order.Random, BLOCK_BYTES, @copy)?
+    print("[blkprobe] done\n")
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            EXIT_FAIL

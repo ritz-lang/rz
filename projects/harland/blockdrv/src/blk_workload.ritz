@@ -1,0 +1,170 @@
+# blk_workload: one timed pass over a disk's first blocks, reading or
+# writing each once, with a number of requests in flight. Every sector a
+# pass writes carries its own number and the pass's mark at both ends, and
+# a read checks them, so a request that went to the wrong place, was cut
+# short or never happened fails the plan.
+
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.arena { SLOTS_MAX }
+import blockdrv.blk_hw { BlkHw }
+import blockdrv.virtio_blk {
+    Completion, RequestError, SECTOR_BYTES, Slot, SubmitError, VirtioBlk, WaitError,
+}
+
+pub enum Access
+    Read
+    Write
+
+pub enum Order
+    Sequential
+    Random                           # every block once, in a fixed scattered order
+
+# What a pass does. `mark` is what it writes or expects.
+pub struct Pass
+    access: Access
+    order: Order
+    block_bytes: i64                 # whole sectors, one request
+    blocks: i64                      # a power of two
+    depth: i64                       # requests in flight, at most the disk's depth
+    mark: u64
+
+# Odd, so it visits every block of a power of two.
+const SCATTER: i64 = 40503
+
+const NANOS_PER_MICRO: i64 = 1000
+
+pub enum PassError
+    Submit(SubmitError)
+    Wait(WaitError)
+    Request(RequestError)
+    WrongData(i64)                   # this sector read back as something else
+
+impl PassError
+    pub fn name(self: PassError) -> StrView
+        match self
+            Submit(why) => why.name()
+            Wait(why) => why.name()
+            Request(why) => why.name()
+            WrongData(_) => "a sector read back as something else"
+
+# What a pass took. A request's latency runs from its submission until its
+# completion is reaped.
+pub struct PassTime
+    bytes: i64
+    requests: i64
+    elapsed_ns: i64
+    latency_ns: i64                  # the sum over the requests
+    worst_ns: i64
+
+impl PassTime
+    # Megabytes (10^6 bytes) a second.
+    pub fn mb_per_sec(self: @PassTime) -> i64
+        self.bytes * NANOS_PER_MICRO / at_least_one(self.elapsed_ns)
+
+    pub fn mean_us(self: @PassTime) -> i64
+        self.latency_ns / at_least_one(self.requests) / NANOS_PER_MICRO
+
+    pub fn worst_us(self: @PassTime) -> i64
+        self.worst_ns / NANOS_PER_MICRO
+
+fn at_least_one(n: i64) -> i64
+    if n < 1 then 1 else n
+
+impl Pass
+    # The block the `i`th request moves.
+    pub fn block(self: @Pass, i: i64) -> i64
+        match self.order
+            Sequential => i
+            Random => i * SCATTER % self.blocks
+
+fn stamp(data: [u8], first: i64, mark: u64)
+    for i in 0..data.len / SECTOR_BYTES
+        let at: i64 = i * SECTOR_BYTES
+        let sector: u64 = (first + i) as u64
+        endian_write_u64_le(data, at, sector)
+        endian_write_u64_le(data, at + 8, mark)
+        endian_write_u64_le(data, at + SECTOR_BYTES - 8, sector ^ mark)
+
+# The first sector of `data`, which starts at sector `first`, that is not as
+# stamp() leaves it.
+fn wrong_sector(data: [u8], first: i64, mark: u64) -> Option<i64>
+    for i in 0..data.len / SECTOR_BYTES
+        let at: i64 = i * SECTOR_BYTES
+        let sector: u64 = (first + i) as u64
+        let head: u64 = endian_read_u64_le(data, at)
+        let tail: u64 = endian_read_u64_le(data, at + SECTOR_BYTES - 8)
+        if head != sector or endian_read_u64_le(data, at + 8) != mark or tail != (sector ^ mark)
+            return Some(first + i)
+    None
+
+# Run `plan` on an idle disk that covers its blocks. `copy` holds a block:
+# what a read brought is copied there and checked there, as a service's
+# reads are.
+pub fn run_pass<H: BlkHw>(
+    d: @&VirtioBlk<H>, plan: @Pass, copy: [u8],
+) -> Result<PassTime, PassError>
+    let began = Instant.now()
+    var started: [SLOTS_MAX]Instant = [began; SLOTS_MAX]
+    var t = PassTime { bytes: 0, requests: 0, elapsed_ns: 0, latency_ns: 0, worst_ns: 0 }
+    var sent: i64 = 0
+    while t.requests < plan.blocks
+        while sent < plan.blocks and d.in_flight() < plan.depth
+            let slot = match d.take()
+                Some(s) => s
+                None => break
+            started[slot.index] = send<H>(d, plan, slot, plan.block(sent))?
+            sent += 1
+        let done: Completion = match d.wait()
+            Ok(c) => c
+            Err(why) => return Err(PassError.Wait(why))
+        let took: i64 = started[done.slot.index].elapsed().as_nanos()
+        t.latency_ns += took
+        if took > t.worst_ns
+            t.worst_ns = took
+        finish<H>(d, plan, @done, copy)?
+        t.requests += 1
+        t.bytes += done.request.bytes
+    t.elapsed_ns = began.elapsed().as_nanos()
+    Ok(t)
+
+# Submit block `block`'s request: when.
+fn send<H: BlkHw>(
+    d: @&VirtioBlk<H>, plan: @Pass, slot: Slot, block: i64,
+) -> Result<Instant, PassError>
+    let bytes: i64 = plan.block_bytes
+    let sector: i64 = block * (bytes / SECTOR_BYTES)
+    match plan.access
+        Read => pass
+        Write =>
+            match d.data(slot)
+                Some(data) => stamp(data[0..bytes], sector, plan.mark)
+                None => return Err(PassError.Submit(SubmitError.NotHeld))
+    let at = Instant.now()
+    let sent: Result<(), SubmitError> = match plan.access
+        Read => d.submit_read(slot, sector as u64, bytes)
+        Write => d.submit_write(slot, sector as u64, bytes)
+    match sent
+        Ok(_) => Ok(at)
+        Err(why) => Err(PassError.Submit(why))
+
+fn finish<H: BlkHw>(
+    d: @&VirtioBlk<H>, plan: @Pass, done: @Completion, copy: [u8],
+) -> Result<(), PassError>
+    match done.result
+        Ok(_) => pass
+        Err(why) => return Err(PassError.Request(why))
+    defer d.release(done.slot)
+    match plan.access
+        Read => pass
+        Write => return Ok(())
+    let mine: [u8] = copy[0..plan.block_bytes]
+    match d.data(done.slot)
+        Some(data) => mine.copy_from(data[0..plan.block_bytes])
+        None => return Err(PassError.Submit(SubmitError.NotHeld))
+    match wrong_sector(mine, done.request.sector as i64, plan.mark)
+        Some(sector) => Err(PassError.WrongData(sector))
+        None => Ok(())

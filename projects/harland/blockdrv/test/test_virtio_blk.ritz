@@ -1,0 +1,556 @@
+# The virtio-blk driver against a disk that is plain memory
+# (support/fake_disk.ritz): bring-up, requests in flight, what a completion
+# is trusted for, and waiting.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import blockdrv.arena { RUN_SLOTS, SLOT_BYTES }
+import blockdrv.blk_hw { STATUS_DRIVER_OK, Wake }
+import blockdrv.blk_bringup { UpError, blk_up }
+import blockdrv.virtio_blk {
+    Completion, DeviceFault, RequestError, SECTOR_BYTES, Slot, SubmitError, VIRTIO_BLK_F_FLUSH,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SIZE_MAX, VirtioBlk, WaitError,
+}
+import test.support.fake_disk { FAKE_FEATURES, FAKE_SECTORS, FakeDisk, FakeHw, fake_disk }
+
+const RUNS: i64 = 2
+
+[[test_helper]]
+fn up(disk: @&FakeDisk) -> VirtioBlk<FakeHw>
+    match blk_up<FakeHw>(disk.plug(), RUNS)
+        Ok(d) => d
+        Err(why) =>
+            let name = why.name()
+            assert name.eq(""), "the disk comes up"
+            blk_up<FakeHw>(disk.plug(), RUNS).unwrap()
+
+[[test_helper]]
+fn taken(d: @&VirtioBlk<FakeHw>) -> Slot
+    match d.take()
+        Some(s) => s
+        None =>
+            assert false, "a slot is free"
+            Slot { index: 0 }
+
+# A read of `bytes` at `sector` in flight, its slot.
+[[test_helper]]
+fn reading(d: @&VirtioBlk<FakeHw>, sector: u64, bytes: i64) -> Slot
+    let s: Slot = taken(d)
+    assert d.submit_read(s, sector, bytes).is_ok(), "the read is submitted"
+    s
+
+[[test_helper]]
+fn reaped(d: @&VirtioBlk<FakeHw>) -> Completion
+    match d.reap()
+        Ok(done) =>
+            match done
+                Some(c) => return c
+                None =>
+                    assert false, "a request is finished"
+        Err(_) =>
+            assert false, "the queue is sound"
+    d.wait().unwrap()
+
+[[test_helper]]
+fn assert_nothing_done(d: @&VirtioBlk<FakeHw>)
+    match d.reap()
+        Ok(done) =>
+            assert done.is_none(), "nothing is finished"
+        Err(_) =>
+            assert false, "the queue is sound"
+
+fn failed_up(disk: @&FakeDisk) -> Option<UpError>
+    match blk_up<FakeHw>(disk.plug(), RUNS)
+        Ok(_) => None
+        Err(why) => Some(why)
+
+[[test_helper]]
+fn assert_up_fails(disk: @&FakeDisk, name: StrView)
+    match failed_up(disk)
+        Some(why) =>
+            assert why.name().eq(name), "the reason"
+        None =>
+            assert false, "the disk does not come up"
+
+fn refusal(r: Result<(), SubmitError>) -> StrView
+    match r
+        Ok(_) => "submitted"
+        Err(why) => why.name()
+
+fn result_name(c: Completion) -> StrView
+    match c.result
+        Ok(_) => "done"
+        Err(why) => why.name()
+
+# ============================================================================
+# Bringing up
+# ============================================================================
+
+[[test]]
+fn test_up_resets_the_disk_and_starts_it() -> i32
+    var disk = fake_disk()
+    let d = up(@&disk)
+    assert disk.resets == 1, "one reset"
+    assert (disk.status & STATUS_DRIVER_OK) != 0, "DRIVER_OK"
+    assert disk.accepted == FAKE_FEATURES, "every feature it knows"
+    assert d.sectors() == FAKE_SECTORS as u64, "the size"
+    assert not disk.interrupts(), "polled until it is armed"
+    0
+
+[[test]]
+fn test_up_leaves_features_it_does_not_know() -> i32
+    var disk = fake_disk()
+    disk.features = FAKE_FEATURES | 0x4000
+    let _d = up(@&disk)
+    assert disk.accepted == FAKE_FEATURES, "bit 14 is not taken"
+    0
+
+[[test]]
+fn test_up_allocates_only_the_arena() -> i32
+    var disk = fake_disk()
+    let _d = up(@&disk)
+    assert disk.runs.len == RUNS, "two runs and nothing else"
+    0
+
+[[test]]
+fn test_depth_is_the_slots_or_a_third_of_the_queue() -> i32
+    var wide = fake_disk()
+    assert up(@&wide).depth() == RUNS * RUN_SLOTS, "60 slots, 85 requests' entries"
+    var short = fake_disk()
+    short.queue_max = 128
+    assert up(@&short).depth() == 42, "128 entries"
+    var huge = fake_disk()
+    huge.queue_max = 1024
+    assert up(@&huge).depth() == RUNS * RUN_SLOTS, "a queue past 256 entries is cut to 256"
+    0
+
+[[test]]
+fn test_request_max_follows_the_device_segment() -> i32
+    var plain = fake_disk()
+    assert up(@&plain).request_max() == SLOT_BYTES, "a whole slot"
+    var small = fake_disk()
+    small.features = FAKE_FEATURES | VIRTIO_BLK_F_SIZE_MAX
+    small.segment_max = 65535
+    assert up(@&small).request_max() == 65024, "whole sectors of its segment"
+    var large = fake_disk()
+    large.features = FAKE_FEATURES | VIRTIO_BLK_F_SIZE_MAX
+    large.segment_max = 0xFFFF_FFFF
+    assert up(@&large).request_max() == SLOT_BYTES, "never past the slot"
+    0
+
+[[test]]
+fn test_up_says_why_it_failed() -> i32
+    var stuck = fake_disk()
+    stuck.stuck = true
+    stuck.status = 15
+    assert_up_fails(@&stuck, "device_status never read 0")
+    var legacy = fake_disk()
+    legacy.features = VIRTIO_BLK_F_FLUSH
+    assert_up_fails(@&legacy, "the features were refused")
+    var unisolated = fake_disk()
+    unisolated.features = 0x1_0000_0000
+    assert_up_fails(@&unisolated, "the features were refused")
+    var picky = fake_disk()
+    picky.refuse_features = true
+    assert_up_fails(@&picky, "the features were refused")
+    var short = fake_disk()
+    short.queue_max = 2
+    assert_up_fails(@&short, "no request queue")
+    var deaf = fake_disk()
+    deaf.refuse_vector = true
+    assert_up_fails(@&deaf, "the interrupt vector was refused")
+    var tiny = fake_disk()
+    tiny.features = FAKE_FEATURES | VIRTIO_BLK_F_SIZE_MAX
+    tiny.segment_max = 511
+    assert_up_fails(@&tiny, "a segment holds no sector")
+    var unsteady = fake_disk()
+    unsteady.unsteady = true
+    assert_up_fails(@&unsteady, "the disk's size never held still")
+    var poor = fake_disk()
+    poor.refuse_dma = true
+    assert_up_fails(@&poor, "a DMA run was refused")
+    0
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+[[test]]
+fn test_read_brings_the_sectors_into_the_slot() -> i32
+    var disk = fake_disk()
+    disk.put(7, 0, 'x')
+    disk.put(8, 511, 'y')
+    var d = up(@&disk)
+    let s = reading(@&d, 7, 2 * SECTOR_BYTES)
+    assert d.data(s).is_none(), "in flight, the slot is the device's"
+    disk.finish_all()
+    let done = reaped(@&d)
+    assert result_name(done).eq("done"), "it succeeded"
+    assert done.request.sector == 7, "the request comes back with it"
+    match d.data(done.slot)
+        Some(data) =>
+            assert data[0] == 'x', "the first byte"
+            assert data[1023] == 'y', "the last byte"
+        None =>
+            assert false, "completed, the slot is the caller's"
+    0
+
+[[test]]
+fn test_write_puts_the_slot_on_the_disk() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    d.activate()
+    let s = taken(@&d)
+    match d.data(s)
+        Some(data) =>
+            data[0..512].fill('w')
+        None =>
+            assert false, "a taken slot is the caller's"
+    assert d.submit_write(s, 2047, SECTOR_BYTES).is_ok(), "the last sector"
+    disk.finish_all()
+    assert result_name(reaped(@&d)).eq("done"), "it succeeded"
+    assert disk.at(2047, 1)[511] == 'w', "on the disk"
+    assert disk.at(2046, 1)[511] == 0, "and nowhere else"
+    0
+
+[[test]]
+fn test_every_slot_is_in_flight_at_once() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    for i in 0..d.depth()
+        disk.put(i, 0, i as u8)
+        reading(@&d, i as u64, SECTOR_BYTES)
+    assert d.take().is_none(), "no slot is left"
+    assert disk.look() == 60, "the device sees all of them"
+    disk.finish_all()
+    for i in 0..60
+        let done = reaped(@&d)
+        assert done.request.sector == i as u64, "in the order they finished"
+        match d.data(done.slot)
+            Some(data) =>
+                assert data[0] == i as u8, "each its own data"
+            None =>
+                assert false, "the slot is the caller's"
+        d.release(done.slot)
+    assert d.in_flight() == 0, "none left"
+    0
+
+[[test]]
+fn test_completions_out_of_order_find_their_requests() -> i32
+    var disk = fake_disk()
+    for i in 0..3
+        disk.put(i * 10, 0, i as u8 + 1)
+    var d = up(@&disk)
+    for i in 0..3
+        reading(@&d, i as u64 * 10, SECTOR_BYTES)
+    disk.look()
+    disk.finish(2)
+    disk.finish(0)
+    disk.finish(0)
+    for want in [20, 0, 10]
+        let done = reaped(@&d)
+        assert done.request.sector == want as u64, "the order the device chose"
+        match d.data(done.slot)
+            Some(data) =>
+                assert data[0] as i64 == want / 10 + 1, "with that request's data"
+            None =>
+                assert false, "the slot is the caller's"
+    0
+
+[[test]]
+fn test_rings_wrap_past_their_16_bit_index() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    for i in 0..70_000
+        reading(@&d, (i % FAKE_SECTORS) as u64, SECTOR_BYTES)
+        disk.finish_all()
+        let done = reaped(@&d)
+        assert done.request.sector == (i % FAKE_SECTORS) as u64, "the request just made"
+        d.release(done.slot)
+    0
+
+[[test]]
+fn test_one_doorbell_tells_of_every_request() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    d.kick()
+    assert disk.doorbells == 0, "nothing to tell"
+    for i in 0..5
+        reading(@&d, i, SECTOR_BYTES)
+    assert disk.doorbells == 0, "not before the kick"
+    d.kick()
+    d.kick()
+    assert disk.doorbells == 1, "one for all five"
+    disk.quiet(true)
+    reading(@&d, 5, SECTOR_BYTES)
+    d.kick()
+    assert disk.doorbells == 1, "none while the device is looking"
+    0
+
+[[test]]
+fn test_bad_requests_are_refused_and_keep_their_slot() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    d.activate()
+    let s = taken(@&d)
+    for bytes in [0, -512, 100, SLOT_BYTES + SECTOR_BYTES]
+        assert refusal(d.submit_read(s, 0, bytes)).eq("a bad request length"), "length"
+    assert refusal(d.submit_read(s, 2048, 512)).eq("past the end of the disk"), "at the end"
+    assert refusal(d.submit_read(s, 2047, 1024)).eq("past the end of the disk"), "over the end"
+    let far: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    assert refusal(d.submit_write(s, far, 512)).eq("past the end of the disk"), "far past it"
+    assert disk.look() == 0, "the device saw none of them"
+    assert d.data(s).is_some(), "the slot is still the caller's"
+    0
+
+[[test]]
+fn test_a_slot_carries_one_request_at_a_time() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    let s = reading(@&d, 0, SECTOR_BYTES)
+    assert refusal(d.submit_read(s, 1, 512)).eq("the slot is not the caller's"), "in flight"
+    d.release(s)
+    assert d.in_flight() == 1, "a slot in flight is not released"
+    disk.finish_all()
+    let done = reaped(@&d)
+    d.release(done.slot)
+    d.release(done.slot)
+    assert refusal(d.submit_read(s, 1, 512)).eq("the slot is not the caller's"), "free"
+    let past: StrView = refusal(d.submit_read(Slot { index: 60 }, 1, 512))
+    assert past.eq("the slot is not the caller's"), "no such slot"
+    var free: i64 = 0
+    while d.take().is_some()
+        free += 1
+    assert free == d.depth(), "released twice, it is free once"
+    0
+
+# ============================================================================
+# Writes and flushes
+# ============================================================================
+
+[[test]]
+fn test_no_write_before_activate() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    let s = taken(@&d)
+    assert refusal(d.submit_write(s, 0, 512)).eq("the disk is read-only"), "refused"
+    assert d.writes() == 0, "none is counted"
+    assert disk.look() == 0, "the device saw nothing"
+    d.activate()
+    assert d.submit_write(s, 0, 512).is_ok(), "taken after activate"
+    assert d.writes() == 1, "and counted"
+    0
+
+[[test]]
+fn test_a_read_only_disk_takes_no_write() -> i32
+    var disk = fake_disk()
+    disk.features = FAKE_FEATURES | VIRTIO_BLK_F_RO
+    var d = up(@&disk)
+    d.activate()
+    let s = taken(@&d)
+    assert refusal(d.submit_write(s, 0, 512)).eq("the disk is read-only"), "refused"
+    0
+
+[[test]]
+fn test_flush_reaches_the_device() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    let s = taken(@&d)
+    assert d.submit_flush(s).is_ok(), "submitted"
+    disk.finish_all()
+    assert result_name(reaped(@&d)).eq("done"), "it succeeded"
+    assert disk.flushes == 1, "one flush"
+    assert d.writes() == 0, "a flush is no write"
+    0
+
+[[test]]
+fn test_a_write_through_disk_has_nothing_to_flush() -> i32
+    var disk = fake_disk()
+    disk.features = FAKE_FEATURES - VIRTIO_BLK_F_FLUSH
+    var d = up(@&disk)
+    assert not d.caches_writes(), "a completed write is durable"
+    let s = taken(@&d)
+    assert refusal(d.submit_flush(s)).eq("the disk has nothing to flush"), "refused"
+    0
+
+# ============================================================================
+# What a completion is trusted for
+# ============================================================================
+
+[[test]]
+fn test_the_status_byte_is_the_result() -> i32
+    let cases: [3]u8 = [1, 2, 9]
+    let names: [3]StrView = [
+        "the device reported an I/O error", "the device does not support the request",
+        "the device wrote an unknown status",
+    ]
+    for i in 0..3
+        var disk = fake_disk()
+        disk.answer = cases[i]
+        var d = up(@&disk)
+        reading(@&d, 0, SECTOR_BYTES)
+        disk.finish_all()
+        assert result_name(reaped(@&d)).eq(names[i]), "its name"
+    0
+
+const TORN: StrView = "the device completed a request it had not finished"
+
+[[test]]
+fn test_a_completion_without_its_status_is_torn() -> i32
+    var disk = fake_disk()
+    disk.answers = false
+    var d = up(@&disk)
+    reading(@&d, 0, SECTOR_BYTES)
+    disk.finish_all()
+    assert result_name(reaped(@&d)).eq(TORN), "no status was written"
+    0
+
+[[test]]
+fn test_a_status_left_by_the_last_request_is_not_believed() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    let s = reading(@&d, 0, SECTOR_BYTES)
+    disk.finish_all()
+    let first = reaped(@&d)
+    assert first.slot.index == s.index, "the same slot"
+    disk.answers = false
+    assert d.submit_read(first.slot, 1, SECTOR_BYTES).is_ok(), "used again at once"
+    disk.finish_all()
+    assert result_name(reaped(@&d)).eq(TORN), "the old 0 is gone"
+    0
+
+[[test]]
+fn test_a_read_with_too_few_bytes_is_torn() -> i32
+    var disk = fake_disk()
+    disk.short = 1
+    var d = up(@&disk)
+    reading(@&d, 0, SECTOR_BYTES)
+    disk.finish_all()
+    assert result_name(reaped(@&d)).eq(TORN), "a byte is missing"
+    0
+
+[[test_helper]]
+fn assert_unknown(d: @&VirtioBlk<FakeHw>, id: u32)
+    match d.reap()
+        Ok(_) =>
+            assert false, "the completion is refused"
+        Err(fault) =>
+            match fault
+                UnknownRequest(got) =>
+                    assert got == id, "the id it named"
+                Stopped =>
+                    assert false, "not a stopped device"
+
+[[test]]
+fn test_a_completion_nobody_asked_for_stops_the_driver() -> i32
+    let ids: [5]u32 = [3, 1, 180, 0xFFFF_FFFF, 0x8000_0000]
+    for id in ids
+        var disk = fake_disk()
+        var d = up(@&disk)
+        # Slot 0 is in flight: heads 3 and up are not, and 1 is inside it.
+        let s = reading(@&d, 0, SECTOR_BYTES)
+        assert s.index == 0, "the first slot"
+        disk.report(id, 513)
+        assert_unknown(@&d, id)
+        let spare = taken(@&d)
+        assert refusal(d.submit_read(spare, 0, 512)).eq("the device broke its queue"), "no more"
+        assert_unknown(@&d, id)
+    0
+
+[[test]]
+fn test_a_request_completed_twice_stops_the_driver() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    reading(@&d, 0, SECTOR_BYTES)
+    disk.finish_all()
+    disk.report(0, 513)
+    assert reaped(@&d).request.sector == 0, "the first is real"
+    assert_unknown(@&d, 0)
+    0
+
+# ============================================================================
+# Waiting
+# ============================================================================
+
+[[test]]
+fn test_wait_parks_with_interrupts_on_and_leaves_them_off() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    reading(@&d, 5, SECTOR_BYTES)
+    match d.wait()
+        Ok(done) =>
+            assert done.request.sector == 5, "the request"
+        Err(_) =>
+            assert false, "it finishes at the first park"
+    assert disk.doorbells == 1, "the device was told"
+    assert disk.parks == 1, "one park"
+    assert not disk.interrupts(), "no more are asked for"
+    0
+
+[[test]]
+fn test_wait_does_not_park_for_a_finished_request() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    reading(@&d, 5, SECTOR_BYTES)
+    disk.finish_all()
+    assert d.arm(), "one is finished: do not park"
+    d.disarm()
+    assert d.wait().is_ok(), "it is the caller's"
+    assert disk.parks == 0, "never parked"
+    assert not d.arm(), "nothing is finished now"
+    0
+
+fn wake(d: @&VirtioBlk<FakeHw>) -> StrView
+    match d.park(5)
+        Ok(why) =>
+            match why
+                Finished => "finished"
+                Interrupt => "interrupt"
+                Timeout => "timeout"
+        Err(_) => "refused"
+
+[[test]]
+fn test_park_says_what_ended_it() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    disk.serve_on_park = false
+    assert wake(@&d).eq("timeout"), "nothing happened"
+    disk.serve_on_park = true
+    reading(@&d, 0, SECTOR_BYTES)
+    assert wake(@&d).eq("interrupt"), "a request finished"
+    assert wake(@&d).eq("finished"), "and is still to be reaped"
+    assert disk.parks == 2, "so there was no third sleep"
+    assert not disk.interrupts(), "none are asked for afterwards"
+    0
+
+[[test]]
+fn test_wait_says_why_it_ended() -> i32
+    var disk = fake_disk()
+    var d = up(@&disk)
+    match d.wait()
+        Ok(_) =>
+            assert false, "nothing was asked"
+        Err(why) =>
+            assert why.name().eq("nothing is in flight"), "idle"
+    reading(@&d, 0, SECTOR_BYTES)
+    disk.refuse_park = true
+    match d.wait()
+        Ok(_) =>
+            assert false, "the park is refused"
+        Err(why) =>
+            assert why.name().eq("the interrupt wait was refused"), "interrupt"
+    disk.refuse_park = false
+    disk.serve_on_park = false
+    disk.parks = 0
+    match d.wait()
+        Ok(_) =>
+            assert false, "the device is dead"
+        Err(why) =>
+            assert why.name().eq("the device broke its queue or stopped"), "stopped"
+    assert disk.parks == 120, "two minutes of parks"
+    match d.reap()
+        Ok(_) =>
+            assert false, "the driver stopped with it"
+        Err(_) => pass
+    0

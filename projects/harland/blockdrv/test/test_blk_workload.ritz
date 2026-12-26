@@ -1,0 +1,94 @@
+# blkprobe's passes on a disk that is plain memory: what they write is what
+# they check, and a disk that lies fails them.
+
+import ritzlib.gvec { vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import blockdrv.blk_workload { Access, Order, Pass, PassTime, run_pass }
+import blockdrv.blk_bringup { blk_up }
+import blockdrv.virtio_blk { VirtioBlk }
+import test.support.fake_disk { FakeDisk, FakeHw, fake_disk }
+
+const BLOCK: i64 = 4096
+const BLOCKS: i64 = 256
+const SECTORS_A_BLOCK: i64 = 8
+
+fn plan(access: Access, order: Order, depth: i64, mark: u64) -> Pass
+    Pass {
+        access: access, order: order, block_bytes: BLOCK, blocks: BLOCKS, depth: depth,
+        mark: mark,
+    }
+
+[[test_helper]]
+fn active(disk: @&FakeDisk) -> VirtioBlk<FakeHw>
+    var d = blk_up<FakeHw>(disk.plug(), 1).unwrap()
+    d.activate()
+    d
+
+fn verdict(d: @&VirtioBlk<FakeHw>, p: Pass) -> StrView
+    var copy = vec_zeroed<u8>(BLOCK)
+    match run_pass<FakeHw>(d, @p, @copy)
+        Ok(_) => "passed"
+        Err(why) => why.name()
+
+[[test]]
+fn test_a_pass_reads_what_another_wrote() -> i32
+    var disk = fake_disk()
+    var d = active(@&disk)
+    for depth in [1, 8]
+        let mark: u64 = depth as u64
+        assert verdict(@&d, plan(Access.Write, Order.Random, depth, mark)).eq("passed"), "write"
+        let reads = plan(Access.Read, Order.Sequential, depth, mark)
+        assert verdict(@&d, reads).eq("passed"), "every block"
+        assert verdict(@&d, plan(Access.Read, Order.Random, depth, mark)).eq("passed"), "again"
+    assert d.writes() == 512, "one request a block"
+    0
+
+[[test]]
+fn test_a_random_pass_visits_every_block_once() -> i32
+    let p = plan(Access.Read, Order.Random, 1, 0)
+    var seen: [BLOCKS]bool = [false; BLOCKS]
+    for i in 0..BLOCKS
+        let b: i64 = p.block(i)
+        assert not seen[b], "once"
+        seen[b] = true
+    assert p.block(1) != p.block(0) + 1, "not in order"
+    0
+
+[[test]]
+fn test_a_pass_fails_on_data_it_did_not_write() -> i32
+    let lie: StrView = "a sector read back as something else"
+    var disk = fake_disk()
+    var d = active(@&disk)
+    let read = plan(Access.Read, Order.Sequential, 8, 7)
+    assert verdict(@&d, read).eq(lie), "an empty disk"
+    for at in [0, 8, 511]
+        assert verdict(@&d, plan(Access.Write, Order.Sequential, 8, 7)).eq("passed"), "write"
+        assert verdict(@&d, read).eq("passed"), "sound"
+        let sector: i64 = 5 * SECTORS_A_BLOCK + 3
+        let there: u8 = disk.at(sector, 1)[at]
+        disk.put(sector, at, there ^ 1)
+        assert verdict(@&d, read).eq(lie), "a flipped bit in its stamp"
+    0
+
+[[test]]
+fn test_a_pass_reports_a_failed_request() -> i32
+    var disk = fake_disk()
+    var d = active(@&disk)
+    disk.answer = 1
+    let read = plan(Access.Read, Order.Sequential, 1, 7)
+    assert verdict(@&d, read).eq("the device reported an I/O error"), "why"
+    0
+
+[[test]]
+fn test_pass_time_is_a_rate_and_a_latency() -> i32
+    let t = PassTime {
+        bytes: 128_000_000, requests: 1000, elapsed_ns: 100_000_000, latency_ns: 800_000_000,
+        worst_ns: 2_500_000,
+    }
+    assert t.mb_per_sec() == 1280, "128 MB in 100 ms"
+    assert t.mean_us() == 800, "800 ms over 1000"
+    assert t.worst_us() == 2500, "2.5 ms"
+    let none = PassTime { bytes: 0, requests: 0, elapsed_ns: 0, latency_ns: 0, worst_ns: 0 }
+    assert none.mb_per_sec() == 0 and none.mean_us() == 0, "nothing took no time"
+    0

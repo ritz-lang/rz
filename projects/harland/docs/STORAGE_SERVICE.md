@@ -877,7 +877,10 @@ runs where it can block (SMP_USER.md section 2). Verified execution
   reaps completions in the service's loop: it polls while requests are in
   flight and parks on the interrupt when none are. virtio-blk's queue, one
   NVMe queue pair (one thread wants no more) and AHCI's 32 NCQ slots replace
-  one request per device.
+  one request per device. virtio-blk is built (`projects/harland/blockdrv`):
+  a request is one arena slot of up to 136 KiB, and its depth is the smaller
+  of the arena's slots (60 by default) and a third of the queue's
+  descriptors. It polls for a bounded time before it parks.
 - **One DMA arena,** of `DrvDmaAlloc` runs (4 MiB each,
   `driver_abi/src/dma.ritz:7`), 8 MiB by default: 60 records in flight. It
   is the only memory in the device's domain (8.2).
@@ -901,6 +904,27 @@ runs where it can block (SMP_USER.md section 2). Verified execution
   scalar code is rllvm's wherever it runs (1.2): the hash gets faster when
   rllvm does (#7141) or when more CPUs hash (ST17), not by leaving the
   kernel.
+
+**The driver against the kernel's.** The lowest and highest of three runs
+each, virtio-blk, sequential, one QEMU guest under KVM with its disk image
+on the host's tmpfs [m]:
+
+| Driver | Pass | MB/s | µs a request |
+|---|---|---|---|
+| kernel, `/sys/storage/io` | read, 128 KiB | 439 to 605 | 217 to 298 |
+| kernel, `/sys/storage/io` | write, 216 KB on average | 521 to 599 | 360 to 414 |
+| `blkprobe`, depth 1 | read, 128 KiB | 1212 to 1625 | 54 to 73 |
+| `blkprobe`, depth 1 | write, 128 KiB | 1314 to 1427 | 74 to 80 |
+| `blkprobe`, depth 8 | read, 128 KiB | 2920 to 3440 | 278 to 325 |
+| `blkprobe`, depth 8 | write, 128 KiB | 4015 to 4479 | 216 to 240 |
+
+The two are not one boot: the kernel's lines are of a pool's disk under
+`diskperf`, `blkprobe`'s of a raw disk of the same kind behind the IOMMU,
+and the host was busy with other work. The kernel's write requests differ in
+size, so only the reads compare like with like. Again:
+`WORK_DIR=<tmpfs dir> BENCH="--size 256M --files 1 --sync-ops 1"
+projects/rperf/tools/disk_layers.sh pool`, and `WORK_DIR=<tmpfs dir>
+projects/harland/tools/test_blockdrv_boot.sh`.
 
 ## 6. The swap
 
@@ -1548,8 +1572,11 @@ queue base registers and AHCI's command-list base join that rule.
   queues are empty at Freeze, so a driver that cannot adopt loses nothing
   by a reset: the swap still works, and the blackout grows by the device's
   bring-up (tens of ms for virtio-blk, up to seconds for an NVMe controller
-  with a long `CAP.TO`) [e]. virtio-blk adopts in the first slice; NVMe and
-  AHCI adoption come with their drivers (ST12).
+  with a long `CAP.TO`) [e]. virtio-blk adopts today: `freeze` gives a
+  record of the queue, the arena and the write count, and `blk_take_over`
+  checks it against the device's own registers and rings, adopts, and resets
+  the device when they disagree. Either way the new driver writes nothing
+  until `activate`. NVMe and AHCI adoption come with their drivers (ST12).
 
 ### 9.3 DMA domains
 
@@ -1852,7 +1879,7 @@ than one CPU.
 | Card | Slice | What | Depends on |
 |---|---|---|---|
 | ST1 #7149 (built) | 1 | kernel: assignable devices by class; DEVICE names a device; a private DMA domain for each disk a service owns; `service-disk=`; the virtio-blk reset; manifest `class` and `address` (9.1 to 9.3, 9.6) | |
-| ST2 #7150 | 1 | `blockdrv`: the block driver library in user space, virtio-blk first, queue depth above one, freeze and adopt (5.10, 9.2) | ST1 |
+| ST2 #7150 (built) | 1 | `blockdrv`: the block driver library in user space, virtio-blk first, queue depth above one, freeze and adopt (5.10, 9.2) | ST1 |
 | ST3 #7151 | 1 | `goliathd` v0: Goliath 2 in a process; the exchange; the kernel's proxy; a pool on a disk of its own; then requests that overlap (5.1 to 5.3) | ST1, ST2, #7021 |
 | ST4 #7152 | 1 | Goliath: the adopting open that writes nothing, holds taken before any reap, one flush for a sync, the successor's salt and the key-table rules (6.2, 7, 8.5) | |
 | ST5 #7153 | 1 | the swap: the name's states and kept memory in the kernel, the handover record, Prepare to Activate, swap mode, rehearsal, the failure ladder (6) | ST3, ST4, #7021, #7106 |

@@ -1,0 +1,217 @@
+# blk_bringup: a virtio disk made ready to drive: reset and started, or
+# adopted as its last driver left it (docs/STORAGE_SERVICE.md section 9.2).
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.arena { ARENA_RUN_BYTES, ARENA_RUNS_MAX, Arena, SLOT_BYTES }
+import blockdrv.blk_hw {
+    BlkHw, QueueSetup, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
+    STATUS_FEATURES_OK, STATUS_NEEDS_RESET,
+}
+import blockdrv.virtio_blk {
+    BlkFrozen, DESCS_PER_REQUEST, DiskLimits, SECTOR_BYTES, VIRTIO_BLK_F_FLUSH,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SIZE_MAX, VirtioBlk, laid_out,
+}
+import nic.nic { DmaRun }
+import virtio_abi.features {
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, virtio_driver_features,
+}
+import virtio_abi.virtq {
+    VIRTQ_MAX_SIZE, Virtqueue, virtq_avail_phys, virtq_desc_phys, virtq_init, virtq_resume,
+    virtq_used_phys,
+}
+
+# A disk without both is not driven: VERSION_1 is the only layout this
+# driver knows, and without ACCESS_PLATFORM the disk's DMA goes past its
+# domain.
+const FEATURES_NEEDED: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM
+const FEATURES_WANTED: u64 = FEATURES_NEEDED | VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_RO |
+    VIRTIO_BLK_F_FLUSH
+
+const REQUEST_QUEUE: u16 = 0
+const RESET_POLLS: i64 = 10_000_000
+
+# Why a disk did not come up.
+pub enum UpError
+    Reset                            # device_status never read 0
+    Features                         # VERSION_1 or ACCESS_PLATFORM is missing or was refused
+    Queue                            # no request queue, or one too short for a request
+    Vector                           # the interrupt vector was refused
+    Segment                          # its longest segment is under a sector
+    Size                             # its size never held still to be read
+    Arena(Errno)                     # a DMA run was refused
+    NeedsReset                       # the device failed as it was started
+
+impl UpError
+    pub fn name(self: UpError) -> StrView
+        match self
+            Reset => "device_status never read 0"
+            Features => "the features were refused"
+            Queue => "no request queue"
+            Vector => "the interrupt vector was refused"
+            Segment => "a segment holds no sector"
+            Size => "the disk's size never held still"
+            Arena(_) => "a DMA run was refused"
+            NeedsReset => "the device failed as it started"
+
+# Why a successor will not carry on from a record.
+pub enum AdoptError
+    Record                           # it describes no queue this driver lays out
+    Reset                            # the device is no longer running
+    Moved                            # the device runs another queue
+    Features                         # it names features the device does not offer
+    Limits(UpError)                  # the device's configuration is no disk's
+    NotIdle                          # the rings are not where the record says
+
+impl AdoptError
+    pub fn name(self: AdoptError) -> StrView
+        match self
+            Record => "the record describes no queue"
+            Reset => "the device was reset"
+            Moved => "the device runs another queue"
+            Features => "the record names features the device does not offer"
+            Limits(why) => why.name()
+            NotIdle => "the rings are not where the record says"
+
+fn add_status<H: BlkHw>(hw: @&H, bits: u8)
+    hw.set_status(hw.status() | bits)
+
+fn reset<H: BlkHw>(hw: @&H) -> Result<(), UpError>
+    hw.set_status(0)
+    for _ in 0..RESET_POLLS
+        if hw.status() == 0
+            add_status<H>(hw, STATUS_ACKNOWLEDGE)
+            add_status<H>(hw, STATUS_DRIVER)
+            return Ok(())
+    Err(UpError.Reset)
+
+fn negotiate<H: BlkHw>(hw: @&H) -> Result<u64, UpError>
+    let taken: u64 = virtio_driver_features(hw.offered(), FEATURES_WANTED)
+    if (taken & FEATURES_NEEDED) != FEATURES_NEEDED
+        return Err(UpError.Features)
+    hw.accept(taken)
+    add_status<H>(hw, STATUS_FEATURES_OK)
+    if (hw.status() & STATUS_FEATURES_OK) == 0
+        return Err(UpError.Features)
+    Ok(taken)
+
+fn queue_setup(q: @Virtqueue) -> QueueSetup
+    QueueSetup {
+        entries: q.num, desc: virtq_desc_phys(q), avail: virtq_avail_phys(q),
+        used: virtq_used_phys(q),
+    }
+
+# The longest request in bytes, whole sectors: a slot, or less when the
+# device's segments are shorter. None when a segment holds no sector.
+fn longest_request<H: BlkHw>(hw: @H, features: u64) -> Option<i64>
+    if (features & VIRTIO_BLK_F_SIZE_MAX) == 0
+        return Some(SLOT_BYTES)
+    let segment: i64 = hw.segment_max() as i64
+    if segment < SECTOR_BYTES
+        return None
+    if segment > SLOT_BYTES
+        return Some(SLOT_BYTES)
+    Some(segment - segment % SECTOR_BYTES)
+
+fn limits_of<H: BlkHw>(hw: @H, features: u64) -> Result<DiskLimits, UpError>
+    let request_max: i64 = match longest_request<H>(hw, features)
+        Some(n) => n
+        None => return Err(UpError.Segment)
+    match hw.sectors()
+        Some(n) => Ok(DiskLimits { sectors: n, request_max: request_max })
+        None => Err(UpError.Size)
+
+# Reset the disk on `hw` and bring it up over an arena of `runs` runs (1 to
+# ARENA_RUNS_MAX; more is taken as the most). It refuses writes until
+# activate().
+pub fn blk_up<H: BlkHw>(hw: H, runs: i64) -> Result<VirtioBlk<H>, UpError>
+    var h: H = hw
+    reset<H>(@&h)?
+    let features: u64 = negotiate<H>(@&h)?
+    let limits: DiskLimits = limits_of<H>(@h, features)?
+    var entries: u16 = h.queue_max()
+    if entries > VIRTQ_MAX_SIZE
+        entries = VIRTQ_MAX_SIZE
+    if (entries as i64) < DESCS_PER_REQUEST
+        return Err(UpError.Queue)
+    let arena: Arena = arena_alloc<H>(@&h, runs)?
+    let ring: DmaRun = arena.ring()
+    var q: Virtqueue
+    virtq_init(@q, REQUEST_QUEUE, entries, ring.virt, ring.iova)
+    var d: VirtioBlk<H> = laid_out<H>(h, q, arena, features, limits)
+    d.disarm()
+    if not d.hw.start_queue(queue_setup(@d.queue))
+        return Err(UpError.Vector)
+    add_status<H>(@&d.hw, STATUS_DRIVER_OK)
+    if (d.hw.status() & (STATUS_NEEDS_RESET | STATUS_FAILED)) != 0
+        return Err(UpError.NeedsReset)
+    Ok(d)
+
+fn arena_alloc<H: BlkHw>(hw: @&H, runs: i64) -> Result<Arena, UpError>
+    var count: i64 = runs
+    if count < 1
+        count = 1
+    if count > ARENA_RUNS_MAX
+        count = ARENA_RUNS_MAX
+    let none = DmaRun { virt: 0, iova: 0 }
+    var arena = Arena { runs: [none; ARENA_RUNS_MAX], count: count }
+    for i in 0..count
+        match hw.dma_run(ARENA_RUN_BYTES)
+            Ok(run) => arena.runs[i] = run
+            Err(e) => return Err(UpError.Arena(e))
+    Ok(arena)
+
+# Carry on driving the disk on `hw` from where `f` says its last driver left
+# it, over the same arena: no reset, and nothing written to the device. It
+# refuses writes until activate(). On Err the device is untouched and
+# blk_up() can still take it.
+pub fn blk_adopt<H: BlkHw>(hw: H, f: @BlkFrozen) -> Result<VirtioBlk<H>, AdoptError>
+    var h: H = hw
+    let entries: i64 = f.entries as i64
+    if not f.arena.plausible() or entries < DESCS_PER_REQUEST or f.entries > VIRTQ_MAX_SIZE
+        return Err(AdoptError.Record)
+    if (f.features & FEATURES_NEEDED) != FEATURES_NEEDED
+        return Err(AdoptError.Record)
+    let status: u8 = h.status()
+    if (status & STATUS_DRIVER_OK) == 0 or (status & (STATUS_NEEDS_RESET | STATUS_FAILED)) != 0
+        return Err(AdoptError.Reset)
+    if virtio_driver_features(h.offered(), FEATURES_WANTED) != f.features
+        return Err(AdoptError.Features)
+    let limits: DiskLimits = match limits_of<H>(@h, f.features)
+        Ok(found) => found
+        Err(why) => return Err(AdoptError.Limits(why))
+    let ring: DmaRun = f.arena.ring()
+    var q: Virtqueue
+    # The free list is not used: a slot's descriptors are its own.
+    virtq_resume(@q, REQUEST_QUEUE, f.entries, ring.virt, ring.iova, 0, 0, f.next_index)
+    let live: QueueSetup = match h.live_queue()
+        Some(l) => l
+        None => return Err(AdoptError.Moved)
+    if not live.same(@queue_setup(@q))
+        return Err(AdoptError.Moved)
+    if q.avail.idx != f.next_index or volatile_load(@q.used.idx) != f.next_index
+        return Err(AdoptError.NotIdle)
+    var d: VirtioBlk<H> = laid_out<H>(h, q, f.arena, f.features, limits)
+    d.writes = f.writes
+    Ok(d)
+
+# How a disk was taken over.
+pub enum Takeover
+    Adopted
+    Reset(AdoptError)                # the record was refused, so the disk was reset
+
+pub struct Taken<H: BlkHw>
+    disk: VirtioBlk<H>
+    how: Takeover
+
+# The disk on `hw` as `f` describes it, or, when that is refused, reset and
+# brought up over a new arena of `runs` runs. The refused record's arena
+# stays allocated until the process exits.
+pub fn blk_take_over<H: BlkHw>(hw: H, f: @BlkFrozen, runs: i64) -> Result<Taken<H>, UpError>
+    match blk_adopt<H>(hw, f)
+        Ok(d) => Ok(Taken<H> { disk: d, how: Takeover.Adopted })
+        Err(why) =>
+            let d: VirtioBlk<H> = blk_up<H>(hw, runs)?
+            Ok(Taken<H> { disk: d, how: Takeover.Reset(why) })
