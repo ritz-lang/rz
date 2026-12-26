@@ -24,6 +24,7 @@
 # A byte copied into each lane of a u64.
 const BYTE_LANES: u64 = 0x0101010101010101
 const WORD: i64 = 8
+const HALF_WORD: i64 = 4
 
 # How many bytes from address `addr` to its next 8-byte boundary, at most `n`.
 fn bytes_to_word(addr: u64, n: i64) -> i64
@@ -37,9 +38,14 @@ fn bytes_to_word(addr: u64, n: i64) -> i64
 # make the test themselves: a short run pays no call.
 const BULK_MIN_BYTES: i64 = 256
 
+# The same for a copy between places that share no alignment, which the
+# string move takes several times as long over.
+const UNALIGNED_BULK_MIN_BYTES: i64 = 1024
+
 # The whole words of a fill of `n` bytes from `dest` with `word`, by
-# `rep stosq`: how many bytes it stored (a multiple of 8). Any alignment;
-# the direction flag is clear at every call (SysV).
+# `rep stosq`: how many bytes it stored (a multiple of 8). Any alignment, an
+# aligned `dest` several times faster; the direction flag is clear at every
+# call (SysV).
 [[target_arch = "x86_64"]]
 fn fill_bulk(dest: *u8, word: u64, n: i64) -> i64
     var to: u64 = dest as u64
@@ -53,25 +59,23 @@ fn fill_bulk(dest: *u8, word: u64, n: i64) -> i64
 fn fill_bulk(dest: *u8, word: u64, n: i64) -> i64
     0
 
-# A long run's whole words by fill_bulk; then bytes up to the first 8-byte
-# boundary, aligned words, and the tail.
+# Bytes up to the first 8-byte boundary, then a long run's whole words by
+# fill_bulk or a short one's by the loop, then the tail.
 # standard-exempt: raw-ptr-param: LLVM/libc ABI symbol: memset(3), the compiler emits calls
 pub fn memset(dest: *u8, c: u8, n: i64) -> *u8
-    let word: u64 = (c as u64) * BYTE_LANES
-    var bulk: i64 = 0
-    if n >= BULK_MIN_BYTES
-        bulk = fill_bulk(dest, word, n)
-    let rest: *u8 = dest + bulk
-    let left: i64 = n - bulk
-    let head: i64 = bytes_to_word(rest as u64, left)
+    let head: i64 = bytes_to_word(dest as u64, n)
     for i in 0..head
-        *(rest + i) = c
-    let words: i64 = (left - head) / WORD
-    let aligned: *u64 = (rest + head) as *u64
+        *(dest + i) = c
+    let word: u64 = (c as u64) * BYTE_LANES
+    var done: i64 = head
+    if n >= BULK_MIN_BYTES
+        done += fill_bulk(dest + head, word, n - head)
+    let words: i64 = (n - done) / WORD
+    let aligned: *u64 = (dest + done) as *u64
     for w in 0..words
         *(aligned + w) = word
-    for i in (head + words * WORD)..left
-        *(rest + i) = c
+    for i in (done + words * WORD)..n
+        *(dest + i) = c
     dest
 
 # How a copy of `n` bytes splits: `head` bytes up to `dest`'s first 8-byte
@@ -83,8 +87,11 @@ struct CopySplit
     words: i64
     tail: i64
 
+fn share_alignment(dest: *u8, src: *u8) -> bool
+    (((dest as u64) ^ (src as u64)) & 7) == 0
+
 fn copy_split(dest: *u8, src: *u8, n: i64) -> CopySplit
-    if (((dest as u64) ^ (src as u64)) & 7) != 0
+    if not share_alignment(dest, src)
         return CopySplit { head: n, words: 0, tail: n }
     let head: i64 = bytes_to_word(dest as u64, n)
     let words: i64 = (n - head) / WORD
@@ -101,6 +108,19 @@ fn copy_words_up(dest: *u8, src: *u8, words: i64)
     let from: *u64 = src as *u64
     for w in 0..words
         *(to + w) = *(from + w)
+
+# For places that share no alignment, `dest` at an 8-byte boundary: half
+# words, each gathered from four bytes of `src`, which every backend reads as
+# one load.
+fn copy_gathered_up(dest: *u8, src: *u8, n: i64)
+    let halves: i64 = n / HALF_WORD
+    let to: *u32 = dest as *u32
+    for h in 0..halves
+        let p: *u8 = src + h *% HALF_WORD
+        let low: u32 = (*p) as u32 | ((*(p + 1)) as u32 << 8)
+        *(to + h) = low | ((*(p + 2)) as u32 << 16) | ((*(p + 3)) as u32 << 24)
+    let tail: i64 = halves * HALF_WORD
+    copy_bytes_up(dest + tail, src + tail, n - tail)
 
 fn copy_bytes_down(dest: *u8, src: *u8, n: i64)
     for k in 0..n
@@ -130,22 +150,25 @@ fn copy_bulk_up(dest: *u8, src: *u8, n: i64) -> i64
 fn copy_bulk_up(dest: *u8, src: *u8, n: i64) -> i64
     0
 
-# Ascending: a long run's whole words by copy_bulk_up, then word by word
-# when `dest` and `src` share an alignment. Also right for an overlap with
-# `dest` below `src`: each word is read before the store that could clobber
-# it.
+# Ascending: bytes up to `dest`'s first 8-byte boundary, a long run's whole
+# words by copy_bulk_up, then what is left, by words when `dest` and `src`
+# share an alignment and by gathered half words when they don't. Also right
+# for an overlap with `dest` below `src`: each word is read before the store
+# that could clobber it.
 # standard-exempt: ptr-len-param, raw-ptr-param: LLVM/libc ABI symbol: memcpy(3), the compiler emits calls
 pub fn memcpy(dest: *u8, src: *u8, n: i64) -> *u8
-    var bulk: i64 = 0
-    if n >= BULK_MIN_BYTES
-        bulk = copy_bulk_up(dest, src, n)
-    let to: *u8 = dest + bulk
-    let from: *u8 = src + bulk
-    let left: i64 = n - bulk
-    let s: CopySplit = copy_split(to, from, left)
-    copy_bytes_up(to, from, s.head)
-    copy_words_up(to + s.head, from + s.head, s.words)
-    copy_bytes_up(to + s.tail, from + s.tail, left - s.tail)
+    let shared: bool = share_alignment(dest, src)
+    var done: i64 = bytes_to_word(dest as u64, n)
+    copy_bytes_up(dest, src, done)
+    if n >= (if shared then BULK_MIN_BYTES else UNALIGNED_BULK_MIN_BYTES)
+        done += copy_bulk_up(dest + done, src + done, n - done)
+    if not shared
+        copy_gathered_up(dest + done, src + done, n - done)
+        return dest
+    let words: i64 = (n - done) / WORD
+    copy_words_up(dest + done, src + done, words)
+    done += words * WORD
+    copy_bytes_up(dest + done, src + done, n - done)
     dest
 
 # C memcmp: three-way ordering (-1/0/1), not an error (S-RESULT-1).

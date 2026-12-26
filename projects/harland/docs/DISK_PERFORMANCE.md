@@ -59,18 +59,18 @@ one the guest's code opens.
 
 ## Where the time goes
 
-The block driver is the small part. Of a 1 GiB sequential write on the
-plain pool it takes 1.7 s of 9.5 s, and it moves 400-700 MB/s (virtio-blk)
-or 360-530 MB/s (NVMe). A request costs about 65 us (virtio) or 140 us
-(NVMe) however little it carries, so a 4 KiB request alone is about 15,000
-a second at a queue depth of one; the cost of a large one is the copy.
+On the plain pool a 1 GiB sequential write spends about 2.7 s in the block
+driver and 3.5 s in the layers above it. The driver moves 400-700 MB/s
+(virtio-blk) or 360-530 MB/s (NVMe). A request costs about 65 us (virtio)
+or 140 us (NVMe) however little it carries, so a 4 KiB request alone is
+about 15,000 a second at a queue depth of one; the cost of a large one is
+the copy.
 
-The rest is checksums and ciphers. The kernel is compiled by rllvm, which
-keeps every value in a stack slot, so its BLAKE3 runs at about 130 MB/s
-where the same source under clang does 600. On the plain pool about three
-quarters of a sequential read or write is `blake3_rounds`; on a sealed home
-`chacha20_mix` and `blake3_rounds` take a quarter each and
-`poly_process_block` an eighth.
+Most of the rest is checksums and ciphers. `blake3_rounds` is 40% of a
+sequential write on the plain pool and 48% of a read; `memcpy` is 14% and
+7%, `memset` 4% and 6%. rllvm keeps the state of both ciphers in registers
+where the sixteen words fit: its BLAKE3 rounds run at about 730 MB/s and its
+ChaCha20 at 660, where clang's scalar code does 820 and 740.
 
 ## Measured
 
@@ -102,13 +102,46 @@ What changed between the two columns, largest first:
 | Goliath copied record bytes one at a time | 17% of a sequential write | span copies |
 | Poly1305 copied each block to add its seventeenth byte | 13% of a sealed read | read in place |
 
+### Values in registers
+
+The same machine, a 1 GiB file, 500 small files, before → after rllvm kept
+loop values in registers. Medians of three runs a side, the two sides
+alternating. The device's seconds are the host's and vary from run to run,
+so the last column is the one that compares the code.
+
+| workload | target (MB/s) | MB/s | device alone (s) | all other layers (s) |
+|---|---|---|---|---|
+| pool seq-write | > 300, **missed** | 90.1 → 173.2 | 3.72 → 2.74 | 8.19 → 3.48 |
+| pool seq-read | > 300, **missed** | 106.7 → 188.3 | 3.06 → 2.94 | 6.95 → 2.76 |
+| fde seq-write | > 150, **missed** | 60.0 → 135.6 | 3.59 → 2.10 | 14.29 → 5.82 |
+| fde seq-read | > 150, **missed** | 61.1 → 149.6 | 4.27 → 2.07 | 13.29 → 5.24 |
+
+| workload (ops/s) | pool | fde |
+|---|---|---|
+| rand-read | 811 → 1458 | 465 → 1107 |
+| rand-write | 366 → 741 | 219 → 473 |
+| sync-write | 374 → 616 | 198 → 466 |
+| create | 1733 → 2886 | 1517 → 2577 |
+| read-files | 6882 → 8853 | 5563 → 9382 |
+| remove | 5938 → 15812 | 5546 → 14426 |
+
+| Cost | Change |
+|---|---|
+| rllvm stored every value to a stack slot and loaded it back | registers across loops, memory operands, addresses folded into the access |
+| BLAKE3 and ChaCha20 read and wrote their words a byte at a time | whole words, the state fed forward from registers |
+| `memcpy` and `memset` moved a byte or a word an iteration | words, and one `rep` for a run of 1 KiB or more |
+| The crypt layer wiped the stack once a 4 KiB unit | once a transfer |
+| A commit took its due frees one at a time out of a vector: quadratic in the frees waiting | one pass |
+
+300 MB/s leaves 3.6 s for a GiB. The device alone takes 1.3-4 s of that and
+scalar BLAKE3 about 1.4 s, so the pool does not get there on scalar code.
+
 ## What is left
 
-- **The compiler.** The checksum and cipher loops above are now bounded by
-  rllvm's code: about 75 instructions for one BLAKE3 G step where 14 would
-  do. A register allocator in rllvm, or a way for Goliath and the crypt
-  layer to use cryptosec's SIMD code inside the kernel, is worth 3-4x on
-  every row of the table.
+- **Scalar hashing.** Goliath's checksums hash one 64-byte block at a time.
+  BLAKE3's tree lets four 1 KiB chunks go side by side in SSE registers,
+  which nothing in cryptosec does yet; the kernel may touch those registers
+  only with interrupts off, and its build refuses AVX.
 - **A 4 KiB write rewrites its record.** A random write reads and checks
   128 KiB, changes 4 KiB, then hashes and writes 128 KiB: two hashes and
   262 KiB of device traffic for 4 KiB of change.

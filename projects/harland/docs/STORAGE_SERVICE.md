@@ -98,10 +98,11 @@ hash and the cipher, both scalar code.
 small files, images on a tmpfs) agrees with this one: 113 MB/s written and
 116 MB/s read on the plain pool, 67 and 68 on `fde`, 55 and 55 in a sealed
 home; 947 random reads and 417 random writes a second; 394 synced writes a
-second; the device itself moving 400 to 700 MB/s. It also names what bounds
-the hash: **the kernel is compiled by rllvm, which keeps every value in a
-stack slot, so its BLAKE3 runs at about 130 MB/s where the same source
-under clang does 600** (#7141). Every Harland program is compiled by the
+second; the device itself moving 400 to 700 MB/s. What bounded the
+hash then was the compiler: rllvm kept every value in a stack slot, and
+BLAKE3 ran at about 130 MB/s. It now keeps them in registers and BLAKE3 runs
+at about 730, against 820 under clang; DISK_PERFORMANCE.md has the disk's
+rows since. **What bounds the hash now is that it is scalar code.** Every Harland program is compiled by the
 same rllvm. So the hash is no faster in a process than in the kernel, and
 nothing in this design assumes it is.
 

@@ -40,6 +40,11 @@ CASES = {
                       b"endian: 4 bytes at offset 5 overrun a span of 8\n"),
     "write_negative": ("endian_write_u16_be(@b, -1, 0x1234)",
                        b"endian: 2 bytes at offset -1 overrun a span of 8\n"),
+    # A run of words is checked whole, before its first word is touched.
+    "read_words_past_end": ("var w: [2]u32\n    endian_read_u32s_le(@b, 1, @w)",
+                            b"endian: 8 bytes at offset 1 overrun a span of 8\n"),
+    "write_words_negative": ("var w: [1]u32 = [7]\n    endian_write_u32s_le(@b, -4, @w)",
+                             b"endian: 4 bytes at offset -4 overrun a span of 8\n"),
 }
 
 

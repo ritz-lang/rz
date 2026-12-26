@@ -5,9 +5,10 @@
 # call, one other than %rax, %rdx and %rcx across a divide, a variable shift
 # or a checked-arithmetic row, none across inline asm, where it stays in
 # its stack slot. Each edge into a block moves its phis' values straight
-# into their registers. A trap block's calls clobber nothing (trap_blocks). Values
-# whose live ranges never overlap share a slot (slots.ritz), so no value is
-# ever addressed below %rsp and a `noredzone` function and any other get the
+# into their registers. A trap block's calls clobber nothing (trap_blocks).
+# A value a register holds from start to end has no slot (NO_SLOT). Those that
+# need one share it when their live ranges never overlap (slots.ritz), a phi
+# with what flows into it included, so no value is ever addressed below %rsp and a `noredzone` function and any other get the
 # same frame. Values built by arithmetic on constants are folded and
 # rematerialised where they are used, and an insertvalue chain read only
 # field by field needs no bytes at all. An aggregate load read only for its
@@ -40,9 +41,13 @@ import rllvm.inline_asm
 import rllvm.intrinsics
 import rllvm.lower_fv
 import rllvm.moves { Move, Source, emit_moves }
+import rllvm.opt_ir { def_index, int_bits_ty }
 import rllvm.parse { Fail, FailKind }
 import rllvm.place { Places }
-import rllvm.slots { Fold, Index, Live, Shared, by_start, free_slot, live_ranges }
+import rllvm.slots {
+    Fold, Index, Live, Shared, Liveness, Reads, by_start, free_slot, live_ranges,
+    successor_operands
+}
 import rllvm.spill { RegStay, Resident }
 
 # xmm6-15: callee-saved under Win64, clobbered by a SysV callee.
@@ -56,6 +61,14 @@ const WIN64_SAVED_XMMS: i64 = 10
 # Scratch registers come from the caller-saved ones only.
 const ALLOC_COUNT: i64 = 12
 const CALLER_SAVED_COUNT: i64 = 7
+
+# The slot of a value that is in its register from definition to last use.
+# No displacement reaches it, so code that reads or writes it does not encode.
+const NO_SLOT: i64 = 1 << 40
+
+# A loop's guessed trips, and the most a block nested in several counts for.
+const LOOP_TRIPS: i64 = 8
+const MAX_WEIGHT: i64 = 4096
 
 # Whether register `r` may hold a value live across a fixed-register
 # instruction that writes %rax, %rdx and %rcx (`int_ops`) and across a call
@@ -146,6 +159,20 @@ fn is_intrinsic(v: @IrValue) -> bool
 fn op_writes_xmm0(op: Opcode) -> bool
     match op
         Opcode.FNeg | Opcode.FAdd | Opcode.FSub | Opcode.FMul | Opcode.FDiv | Opcode.FCmp | Opcode.FPTrunc | Opcode.FPExt | Opcode.SIToFP | Opcode.UIToFP | Opcode.FPToSI => true
+        _ => false
+
+# The mnemonic of an op x86 has as `op src, %dst`, the right operand first.
+fn alu_mnemonic(op: Opcode) -> Option<StrView>
+    if op == Opcode.Mul then Some("imul") else imm_alu_mnemonic(op)
+
+# Does x86 have `op` with its right operand in memory?
+fn takes_memory(op: Opcode) -> bool
+    alu_mnemonic(op).is_some()
+
+# Can `inst` change what a load after it reads?
+fn may_write(inst: @Inst) -> bool
+    match inst.op
+        Opcode.Store | Opcode.Call | Opcode.AtomicRmw | Opcode.Cmpxchg | Opcode.Fence => true
         _ => false
 
 # The mnemonic of an op x86 takes an imm32 right operand for.
@@ -343,7 +370,7 @@ struct ValueSlot
     ty: i64
     is_alloca: bool     # the value is the address -offset(%rbp) itself
     realign: i64        # an alloca aligned past 16: that alignment; else 0
-    phi_in: i64         # a phi's incoming copy at -phi_in(%rbp); else 0
+    phi_in: i64         # an edge into a phi's block writes it at -phi_in(%rbp)
 
 # A named result whose slot is shared (share_slots), before it has one.
 struct SharedValue
@@ -351,6 +378,7 @@ struct SharedValue
     ty: i64
     size: i64
     align: i64
+    on_stack: bool      # a parameter the caller passes on the stack
 
 # The scalar value a leaf is read from: the leaf itself, or, with `at`, the
 # pointer it is loaded through at that displacement.
@@ -387,6 +415,7 @@ pub struct FnLower
     block: i64          # the block being lowered
     win64: bool         # this function's own ABI is Win64
     coff: bool          # a COFF module: every call is Win64
+    kernel: bool        # kernel-model code, on a stack that may be 4 KiB
     alloc_count: i64    # how many of alloc_reg's registers values may take
     direct_min: i64     # the smallest aggregate a store reads in place
     xmm_saved: i64      # xmm6-15's slots in a Win64 function that calls SysV; 0: none
@@ -394,23 +423,26 @@ pub struct FnLower
     at: i64             # index of the instruction being lowered
     shared: Vec<SharedValue>    # every value that may share a slot, in index order
     index: HashMap<StrView, i64>    # %name -> index in shared/live/assigned
+    stretched: BitSet   # shared value indices read after the last operand that names them
     live: Vec<Live>     # each shared value's live range (instruction positions)
     assigned: Vec<i64>  # shared value index -> the GPR that holds it, or -1
-    uses: Vec<i64>      # shared value index -> how many operands read it
+    uses: Vec<i64>      # shared value index -> what its slot would cost (count_uses)
     events: Vec<i64>    # flattened (position, GPR, +v / -(v+1)) live-range events
     ev_at: i64          # the next event to apply as `pos` advances
     cur_v: Vec<i64>     # GPR -> the assigned value live in it now, or -1
     val_in: Vec<i64>    # GPR -> -2 while the current instruction uses it as scratch
+    kept: Vec<i64>      # GPR -> the value in a slot it holds a copy of, or -1
     pin: Vec<i64>       # GPR -> 1 while it holds an operand of the current one
     pos: i64            # the instruction position being lowered
     konst: Vec<i64>     # shared value index -> its constant value
     have_konst: Vec<i64>    # shared value index -> 1 when `konst` holds it
+    unread: HashMap<StrView, bool>     # an index's add or shift that every address took in
+    late_loads: HashMap<StrView, bool> # a folded load, made by the arithmetic that reads it
     agg_base: HashMap<StrView, i64>    # insertvalue node -> the aggregate it extends
     agg_idx: HashMap<StrView, i64>     # insertvalue node -> the field it sets
     agg_elem: HashMap<StrView, i64>    # insertvalue node -> the value it sets
     agg_alias: HashMap<StrView, i64>   # extractvalue of a folded chain -> its field's value
     branch_cond: HashMap<StrView, i64> # icmp used only by br -> its instruction position
-    phi_ins: HashMap<StrView, i64>     # phi -> the slot its incoming copy is written to
     stay: RegStay       # what the dry runs settled: values barred from registers, scratch registers saved
     evicted: BitSet     # shared value indices this lowering moved to their slots
     claimed: BitSet     # scratch registers this run used and the prologue has not saved yet
@@ -420,11 +452,10 @@ pub struct FnLower
     held: Vec<i64>      # cur_v as a cold block was entered, restored after it
 
 # A UEFI object's (Profile.Coff) default calling convention is Win64;
-# elsewhere `win64cc` selects it per function and per call. Kernel-model
-# code keeps to the caller-saved registers: saving a callee-saved one costs
-# a frame slot, and a kernel stack is 4 KiB (DESIGN.md "Optimization bar").
-# For its frames too, a stored aggregate under a block move keeps its slot
-# there: smaller values take turns in it, and a frame can grow without it.
+# elsewhere `win64cc` selects it per function and per call. In kernel-model
+# code a stored aggregate under a block move keeps its slot: smaller values
+# take turns in it, and a frame can grow without it (DESIGN.md "Optimization
+# bar").
 pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
     let coff: bool = profile == Profile.Coff
     FnLower {
@@ -432,7 +463,8 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         f: f,
         win64: coff or (f.attrs & FA_WIN64CC) != 0,
         coff: coff,
-        alloc_count: if profile == Profile.Kernel then CALLER_SAVED_COUNT else ALLOC_COUNT,
+        kernel: profile == Profile.Kernel,
+        alloc_count: ALLOC_COUNT,
         direct_min: if profile == Profile.Kernel then BLOCK_BYTES else 0,
         xmm_saved: 0,
         xmm0_has: None,
@@ -452,6 +484,7 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         block: 0,
         shared: vec_new<SharedValue>(),
         index: hashmap_new<StrView, i64>(),
+        stretched: BitSet.new(),
         live: vec_new<Live>(),
         assigned: vec_new<i64>(),
         uses: vec_new<i64>(),
@@ -459,16 +492,18 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         ev_at: 0,
         cur_v: vec_new<i64>(),
         val_in: vec_new<i64>(),
+        kept: vec_new<i64>(),
         pin: vec_new<i64>(),
         pos: 0,
         konst: vec_new<i64>(),
         have_konst: vec_new<i64>(),
+        unread: hashmap_new<StrView, bool>(),
+        late_loads: hashmap_new<StrView, bool>(),
         agg_base: hashmap_new<StrView, i64>(),
         agg_idx: hashmap_new<StrView, i64>(),
         agg_elem: hashmap_new<StrView, i64>(),
         agg_alias: hashmap_new<StrView, i64>(),
         branch_cond: hashmap_new<StrView, i64>(),
-        phi_ins: hashmap_new<StrView, i64>(),
         stay: RegStay.new(),
         evicted: BitSet.new(),
         claimed: BitSet.new(),
@@ -652,6 +687,12 @@ impl FnLower
             self.sret = self.reserve(8, 8)
         # A parameter is live from the prologue to its last use, so it shares
         # too; but every `ret` reads an sret pointer, so that keeps its own.
+        var on_stack = BitSet.new()
+        let plan: ArgPlan = self.param_plan()
+        for i in 0..plan.parts.len
+            let pt: Part = plan.parts.get(i)
+            if pt.at == Where.Stack
+                on_stack.insert(pt.arg)
         for i in 0..self.f.nparams
             let p: Param = self.m.params.get(self.f.first_param + i)
             let sa: SizeAlign = size_align(self.m, p.ty)
@@ -660,11 +701,15 @@ impl FnLower
                 self.add_slot(p.name, ValueSlot { offset: off, ty: p.ty, is_alloca: false, realign: 0, phi_in: 0 })
                 continue
             self.index.insert(sigil_name(p.name), self.shared.len)
-            self.shared.push(SharedValue { name: p.name, ty: p.ty, size: sa.size, align: sa.align })
+            self.shared.push(SharedValue {
+                name: p.name, ty: p.ty, size: sa.size, align: sa.align,
+                on_stack: on_stack.contains(i)
+            })
         var scratch: i64 = 0
         self.fold_aggregate_loads()
         self.fold_address_geps()
         self.fold_rotates()
+        self.fold_operand_loads()
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -701,13 +746,11 @@ impl FnLower
                     continue
                 let ty: i64 = self.result_type(@inst)?
                 let sa: SizeAlign = size_align(self.m, ty)
-                # A phi's incoming copy keeps its own slot: it is written on
-                # every edge into the block. The phi itself is a value like
-                # any other from the top of its block.
-                if inst.op == Opcode.Phi
-                    self.phi_ins.insert(sigil_name(inst.name), self.reserve(sa.size, sa.align))
                 self.index.insert(sigil_name(inst.name), self.shared.len)
-                let v = SharedValue { name: inst.name, ty: ty, size: sa.size, align: sa.align }
+                let v = SharedValue {
+                    name: inst.name, ty: ty, size: sa.size, align: sa.align,
+                    on_stack: false
+                }
                 self.shared.push(v)
         self.share_slots()?
         if scratch > 0
@@ -720,7 +763,9 @@ impl FnLower
     # frame holds the most values live at once, not every value. The same
     # ranges drive the register assignment (DESIGN.md "Optimization bar").
     fn share_slots(self: @&FnLower) -> Result<(), Fail>
-        self.live = live_ranges(self.m, @self.f, @self.index, @self.folded, self.shared.len)?
+        let liveness: Liveness = live_ranges(self.m, @self.f, @self.index, @self.folded, self.shared.len)?
+        for v in 0..self.shared.len
+            self.live.push(liveness.ranges.get(v))
         self.fold_insertvalues()?
         self.plan_branches()
         self.extend_branch_live()
@@ -737,28 +782,180 @@ impl FnLower
         for r in 0..16
             pin.push(0)
         self.pin = pin
-        let order: Vec<i64> = by_start(@self.live)
+        self.forget_all()
+        let homes: Vec<i64> = self.join_phis(@liveness)
+        let spans: Vec<Live> = self.slot_spans(@liveness, @homes)?
+        var offsets = vec_new<i64>()
+        for v in 0..self.shared.len
+            offsets.push(NO_SLOT)
         var pool = vec_new<Shared>()
-        for k in 0..order.len
-            let v: SharedValue = self.shared.get(order.get(k))
-            let range: Live = self.live.get(order.get(k))
-            if self.is_folded_agg(sigil_name(v.name))
+        for v in by_start(@spans)
+            let value: SharedValue = self.shared.get(v)
+            if homes.get(v) != v or self.is_folded_agg(sigil_name(value.name)) or self.stays_in_register(v)
                 continue
-            let size: i64 = if v.size < 1 then 1 else v.size
-            let off: i64 = match free_slot(@pool, size, v.align, range.start)
+            let size: i64 = int_max(value.size, 1)
+            let span: Live = spans.get(v)
+            let off: i64 = match free_slot(@pool, size, value.align, span.start)
                 Some(j) =>
                     let s: Shared = pool.get(j)
-                    pool.set(j, Shared { offset: s.offset, size: s.size, busy: range.end })
+                    pool.set(j, Shared { offset: s.offset, size: s.size, busy: span.end })
                     s.offset
                 None =>
-                    let at: i64 = self.reserve(size, v.align)
-                    pool.push(Shared { offset: at, size: size, busy: range.end })
+                    let at: i64 = self.reserve(size, value.align)
+                    pool.push(Shared { offset: at, size: size, busy: span.end })
                     at
-            let phi_in: i64 = self.phi_ins.get(sigil_name(v.name)).unwrap_or(0)
-            let at = ValueSlot { offset: off, ty: v.ty, is_alloca: false, realign: 0,
-                                 phi_in: phi_in }
-            self.add_slot(v.name, at)
+            offsets.set(v, off)
+        for v in 0..self.shared.len
+            let value: SharedValue = self.shared.get(v)
+            if self.is_folded_agg(sigil_name(value.name))
+                continue
+            let off: i64 = offsets.get(homes.get(v))
+            self.add_slot(value.name, ValueSlot {
+                offset: off, ty: value.ty, is_alloca: false, realign: 0, phi_in: off
+            })
+        self.place_phi_copies()
+
+    # Which value's slot each shared value takes: its own, or that of a phi
+    # it flows into. A phi and what a loop's end brings it are often never
+    # live together, and then the edge between them moves nothing.
+    fn join_phis(self: @FnLower, liveness: @Liveness) -> Vec<i64>
+        let reads = Reads { m: self.m, f: @self.f, index: @self.index, folded: @self.folded }
+        var homes = vec_new<i64>()
+        for v in 0..self.shared.len
+            homes.push(v)
+        var joined = BitSet.new()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.Phi
+                    break
+                let phi: i64 = match self.index.get(sigil_name(inst.name))
+                    Some(i) => i
+                    None => continue
+                if joined.contains(phi) or not self.may_join(phi)
+                    continue
+                var members: Vec<i64> = vec_new<i64>()
+                members.push(phi)
+                for p in 0..(inst.count / 2)
+                    match self.joining(self.operand(@inst, 2 * p), liveness)
+                        Some(v) =>
+                            if joined.contains(v) or self.interferes_any(liveness, @reads, @members, v)
+                                continue
+                            homes.set(v, phi)
+                            joined.insert(v)
+                            joined.insert(phi)
+                            members.push(v)
+                        None => pass
+        homes
+
+    # The shared value `vid` names, when it could take a phi's slot.
+    fn joining(self: @FnLower, vid: i64, liveness: @Liveness) -> Option<i64>
+        if self.konst_operand(vid).is_some()
+            return None
+        let v: i64 = self.gpr_index(vid)?
+        if self.may_join(v) and liveness.home.get(v) >= 0 then Some(v) else None
+
+    # An integer or pointer in a slot, read only by the operands that name it.
+    fn may_join(self: @FnLower, v: i64) -> bool
+        self.is_gpr(self.shared.get(v).ty) and self.assigned.get(v) < 0 and not self.stretched.contains(v)
+
+    fn interferes_any(self: @FnLower, liveness: @Liveness, reads: @Reads, members: @Vec<i64>, v: i64) -> bool
+        for i in 0..members.len
+            if members.get(i) == v or liveness.interferes(reads, members.get(i), v)
+                return true
+        false
+
+    # How long each slot is taken: every value it holds, and for a phi's the
+    # end of each block that branches to it, where the edge writes it.
+    fn slot_spans(self: @FnLower, liveness: @Liveness, homes: @Vec<i64>) -> Result<Vec<Live>, Fail>
+        var spans = vec_new<Live>()
+        for v in 0..self.live.len
+            spans.push(self.live.get(v))
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.Phi
+                    break
+                match self.index.get(sigil_name(inst.name))
+                    Some(v) =>
+                        for p in 0..(inst.count / 2)
+                            let from: i64 = self.block_index(self.value(self.operand(@inst, 2 * p + 1)).text, inst.line)?
+                            spans.set(v, spans.get(v).with(liveness.last.get(from)))
+                    None => pass
+        for v in 0..homes.len
+            let home: i64 = homes.get(v)
+            if home != v
+                spans.set(home, spans.get(home).with(spans.get(v).start).with(spans.get(v).end))
+        Ok(spans)
+
+    # A phi whose slot another phi of its block still reads on some edge gets
+    # a second one, for its value to wait in until the block begins.
+    fn place_phi_copies(self: @&FnLower) -> Result<(), Fail>
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.Phi
+                    break
+                let name: StrView = sigil_name(inst.name)
+                match self.slots.get(name)
+                    Some(at) =>
+                        var s: ValueSlot = self.slot_list.get(at)
+                        if s.offset == NO_SLOT or self.is_written_in_place(@blk, k, s.offset)
+                            continue
+                        let sa: SizeAlign = size_align(self.m, s.ty)
+                        s.phi_in = self.reserve(int_max(sa.size, 1), sa.align)
+                        self.slot_list.set(at, s)
+                    None => pass
         Ok(())
+
+    # Can every edge into `blk` write its `k`th phi at `offset`, before the
+    # block's other phis have read what they take? An aggregate's bytes may
+    # come from anywhere, so it waits.
+    fn is_written_in_place(self: @FnLower, blk: @Block, k: i64, offset: i64) -> bool
+        let phi: Inst = self.m.insts.get(blk.first + k)
+        if not self.is_gpr(phi.ty)
+            return false
+        for p in 0..(phi.count / 2)
+            if self.slot_read(self.operand(@phi, 2 * p)).unwrap_or(NO_SLOT) == offset
+                continue
+            let edge: StrView = self.local_name(self.operand(@phi, 2 * p + 1))
+            for j in 0..blk.count
+                let other: Inst = self.m.insts.get(blk.first + j)
+                if other.op != Opcode.Phi
+                    break
+                if j != k and self.reads_on_edge(@other, edge, offset)
+                    return false
+        true
+
+    # Does `phi` take a value from the slot at `offset` when `edge` is taken?
+    fn reads_on_edge(self: @FnLower, phi: @Inst, edge: StrView, offset: i64) -> bool
+        for p in 0..(phi.count / 2)
+            if not self.local_name(self.operand(phi, 2 * p + 1)).eq(edge)
+                continue
+            if self.slot_read(self.operand(phi, 2 * p)).unwrap_or(NO_SLOT) == offset
+                return true
+        false
+
+    # The offset of the slot reading `vid` loads from, if it does.
+    fn slot_read(self: @FnLower, vid: i64) -> Option<i64>
+        let v: IrValue = self.value(vid)
+        if v.kind != ValueKind.Local or self.konst_operand(vid).is_some()
+            return None
+        match self.agg_alias.get(sigil_name(v.text))
+            Some(field) => return if field < 0 then None else self.slot_read(field)
+            None => pass
+        if self.assigned_of(v.text).is_some()
+            return None
+        let s: ValueSlot = self.slot_of(v.text)?
+        if s.is_alloca then None else Some(s.offset)
+
+    # Is shared value `i` never in memory? A dry run may still evict it, and
+    # the prologue moves a stack parameter by way of its slot.
+    fn stays_in_register(self: @FnLower, i: i64) -> bool
+        self.assigned.get(i) >= 0 and not self.discover and not self.shared.get(i).on_stack
 
     # ------------------------------------------------------ constant folds
 
@@ -1167,6 +1364,7 @@ impl FnLower
             return false
         match self.index.get(sigil_name(self.value(vid).text))
             Some(i) =>
+                self.stretched.insert(i)
                 let r: Live = self.live.get(i)
                 if r.start <= span.start and span.end <= r.end
                     return false
@@ -1240,7 +1438,7 @@ impl FnLower
     # through %r10/%r11, which the assignment never hands out.
     fn clobbers_fixed(self: @FnLower, inst: @Inst) -> bool
         match inst.op
-            Opcode.Call => return not self.clobbers_int_ops(inst)
+            Opcode.Call => return not self.clobbers_int_ops(inst) and self.rotate_count(inst).is_none()
             Opcode.Cmpxchg | Opcode.AtomicRmw => return true
             # A return moves its parts into their registers all at once; only
             # a float or a vector goes through fixed scratch.
@@ -1258,10 +1456,10 @@ impl FnLower
             return true
         false
 
-    # A divide, a shift by a runtime count (lower_binary_fixed) or a
-    # checked add, subtract or multiply (intrinsics.ritz's row, through
-    # INT_OPS): each works in %rax, %rdx and %rcx and touches no other
-    # register. A value live across one keeps a register outside those three.
+    # A divide, a shift by a runtime count (lower_binary_fixed) or an
+    # intrinsic of integers (intrinsics.ritz stays_in_int_ops): each works in
+    # %rax, %rdx and %rcx and touches no other register. A value live across
+    # one keeps a register outside those three.
     fn clobbers_int_ops(self: @FnLower, inst: @Inst) -> bool
         if inst.count == 0
             return false
@@ -1275,7 +1473,31 @@ impl FnLower
             Opcode.Call => pass
             _ => return false
         let callee: IrValue = self.value(self.operand(inst, 0))
-        is_intrinsic(@callee) and sigil_name(callee.text).contains(".with.overflow.")
+        if not is_intrinsic(@callee) or not stays_in_int_ops(sigil_name(callee.text))
+            return false
+        self.rotate_count(inst).is_none()
+
+    # Shared value `v` as the holder of `r`.
+    fn resident(self: @FnLower, r: i64, v: i64) -> Resident
+        let range: Live = self.live.get(v)
+        Resident { reg: r, reads: self.uses.get(v), start: range.start, end: range.end }
+
+    # How far left `inst` rotates its first argument, when it is a funnel
+    # shift of one value by a constant: one instruction, on any register.
+    fn rotate_count(self: @FnLower, inst: @Inst) -> Option<i64>
+        if inst.op != Opcode.Call or inst.count != 4
+            return None
+        let callee: IrValue = self.value(self.operand(inst, 0))
+        let name: StrView = sigil_name(callee.text)
+        if not is_intrinsic(@callee) or not is_funnel(name)
+            return None
+        let x: i64 = self.operand(inst, 1)
+        if not self.same_value(x, self.operand(inst, 2))
+            return None
+        let n: i64 = self.konst_operand(self.operand(inst, 3))?
+        let bits: i64 = int_width(self.m, self.value(x).ty)
+        let by: i64 = n & (bits - 1)
+        Some(if name.starts_with("llvm.fshl.") then by else (bits - by) & (bits - 1))
 
     # An inline asm block: it may write any register it names, the
     # callee-saved ones included, so nothing stays in a register across it.
@@ -1341,9 +1563,14 @@ impl FnLower
                     facts.slot_only.set(i, true)
             None => pass
 
-    # The value `inst` reads first: its first operand, or the base of the
-    # address a load reads through.
+    # The value `inst` reads first: its first operand, what it rotates, or
+    # the base of the address a load reads through.
     fn first_read(self: @FnLower, inst: @Inst) -> i64
+        if self.rotate_count(inst).is_some()
+            return self.operand(inst, 1)
+        match self.late_operand(inst)
+            Some(j) => return self.operand(inst, 1 - j)
+            None => pass
         let vid: i64 = self.operand(inst, 0)
         if inst.op != Opcode.Load
             return vid
@@ -1410,21 +1637,66 @@ impl FnLower
                 return true
         false
 
-    # How many operands read each shared value. A loop-carried word is read
-    # again each trip; a round's temp is read once. The scan keeps the word.
+    # What each shared value would cost in its slot: a store where it is made
+    # and a load for each operand that reads it, each counted LOOP_TRIPS times
+    # over for every loop around it.
     fn count_uses(self: @FnLower) -> Vec<i64>
         var uses = vec_new<i64>()
         for v in 0..self.shared.len
             uses.push(0)
+        for i in 0..self.f.nparams
+            match self.index.get(sigil_name(self.m.params.get(self.f.first_param + i).name))
+                Some(v) => uses.set(v, 1)
+                None => pass
+        let weights: Vec<i64> = self.block_weights()
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            let here: i64 = weights.get(b)
             for k in 0..blk.count
                 let inst: Inst = self.m.insts.get(blk.first + k)
-                for j in 0..inst.count
-                    match self.gpr_index(self.operand(@inst, j))
-                        Some(i) => uses.set(i, uses.get(i) + 1)
+                if inst.name.len > 0
+                    match self.index.get(sigil_name(inst.name))
+                        Some(i) => uses.set(i, uses.get(i) + here)
                         None => pass
+                let name: StrView = sigil_name(inst.name)
+                if (inst.op == Opcode.Gep and self.folded.contains(name)) or self.late_loads.contains(name)
+                    continue
+                for j in 0..inst.count
+                    self.weigh_read(@&uses, self.operand(@inst, j), here)
         uses
+
+    # Add `weight` to each value that reading `vid` reads.
+    fn weigh_read(self: @FnLower, uses: @&Vec<i64>, vid: i64, weight: i64)
+        match self.folded.get(self.local_name(vid))
+            Some(at) =>
+                self.weigh_read(uses, at.ptr, weight)
+                match at.index
+                    Some(by) => self.weigh_read(uses, by.vid, weight)
+                    None => pass
+                return
+            None => pass
+        match self.gpr_index(vid)
+            Some(i) => uses.set(i, uses.get(i) + weight)
+            None => pass
+
+    # How often each block runs, guessed from the loops around it: the blocks
+    # from the target of a jump back to the jump are a loop.
+    fn block_weights(self: @FnLower) -> Vec<i64>
+        var weights = vec_new<i64>()
+        for b in 0..self.f.nblocks
+            weights.push(1)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            if blk.count == 0
+                continue
+            let term: Inst = self.m.insts.get(blk.first + blk.count - 1)
+            for k in successor_operands(@term)
+                match self.block_index(self.value(self.operand(@term, k)).text, term.line)
+                    Ok(head) =>
+                        for i in head..(b + 1)
+                            weights.set(i, int_min(weights.get(i) * LOOP_TRIPS, MAX_WEIGHT))
+                    Err(_) => pass
+        weights
 
     # A linear scan over the live ranges slots.ritz computed: each value that
     # can be held in a GPR for its whole range gets one, so a value survives
@@ -1438,6 +1710,10 @@ impl FnLower
     fn assign_registers(self: @&FnLower)
         self.uses = self.count_uses()
         let facts: ScanFacts = self.scan_facts()
+        # Saving a callee-saved register costs a frame slot. In the kernel only
+        # the last function of a call chain may, so a stack pays for it once.
+        if self.kernel and self.calls_out()
+            self.alloc_count = CALLER_SAVED_COUNT
         var assigned = vec_new<i64>()
         for v in 0..self.shared.len
             assigned.push(-1)
@@ -1493,14 +1769,13 @@ impl FnLower
                     pick = r
                     break
             if pick < 0
-                let wants = Resident { reg: -1, reads: self.uses.get(v), end: range.end }
+                let wants = Resident { reg: -1, reads: self.uses.get(v), start: range.start, end: range.end }
                 var out: Resident = wants
                 for i in 0..self.alloc_count
                     let r: i64 = alloc_reg(i)
                     if not takes(r, int_ops, call)
                         continue
-                    let reads: i64 = self.uses.get(act_v.get(r))
-                    let held = Resident { reg: r, reads: reads, end: act_end.get(r) }
+                    let held: Resident = self.resident(r, act_v.get(r))
                     if held.goes_before(@out)
                         out = held
                 if out.reg < 0
@@ -1592,6 +1867,18 @@ impl FnLower
             cold.push(self.is_trap(@blk))
         cold
 
+    # Does control reach a call and come back? A trap block's never does.
+    fn calls_out(self: @FnLower) -> bool
+        for b in 0..self.f.nblocks
+            if self.cold.get(b)
+                continue
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if self.is_abi_call(@inst)
+                    return true
+        false
+
     fn is_trap(self: @FnLower, blk: @Block) -> bool
         if blk.count == 0
             return false
@@ -1663,8 +1950,8 @@ impl FnLower
                             Some(n) => n
                             None => 0
                         uses.insert(name, n + 1)
-                        let is_stored: bool = inst.op == Opcode.Store and j == 0
-                        if is_stored and self.is_aggregate(v.ty)
+                        let is_moved: bool = (inst.op == Opcode.Store or inst.op == Opcode.Ret) and j == 0
+                        if is_moved and self.is_aggregate(v.ty)
                             moves_whole = true
         var places = Places.new(self.m, self.f)
         if moves_whole
@@ -1760,6 +2047,8 @@ impl FnLower
             for k in 0..blk.count
                 let inst: Inst = self.m.insts.get(blk.first + k)
                 self.note_uses(@inst, @&uses)
+        let defs: HashMap<StrView, i64> = def_index(self.m, @self.f)
+        var bypassed = vec_new<i64>()
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -1772,8 +2061,79 @@ impl FnLower
                 match self.gep_address(@gep)
                     Some(at) =>
                         if at.index.is_none() or uses.wide.get(gname).is_none()
-                            self.folded.insert(gname, at)
+                            self.folded.insert(gname, self.through_index(at, @defs, @&bypassed))
                     None => pass
+        self.drop_bypassed(@bypassed)
+
+    # `at` with what its index adds and shifts by constants taken into the
+    # displacement and the scale. The instructions it reads past go in
+    # `bypassed`.
+    fn through_index(self: @FnLower, at: Fold, defs: @HashMap<StrView, i64>, bypassed: @&Vec<i64>) -> Fold
+        var sum: Fold = at
+        loop
+            let by: Index = match sum.index
+                Some(i) => i
+                None => return sum
+            let d: i64 = match defs.get(self.local_name(by.vid))
+                Some(i) => i
+                None => return sum
+            let inst: Inst = self.m.insts.get(d)
+            if inst.op != Opcode.Add and inst.op != Opcode.Shl
+                return sum
+            let right: IrValue = self.value(self.operand(@inst, 1))
+            if right.kind != ValueKind.Int
+                return sum
+            let n: i64 = int_value(right.text)
+            let left: i64 = self.operand(@inst, 0)
+            if inst.op == Opcode.Add
+                if not is_imm32(n) or not is_imm32(sum.offset +% n * by.scale)
+                    return sum
+                let index = Index { vid: left, scale: by.scale }
+                sum = Fold { ptr: sum.ptr, offset: sum.offset + n * by.scale, index: Some(index) }
+            else
+                if not (0 <= n <= 3) or not is_index_scale(by.scale << n)
+                    return sum
+                let index = Index { vid: left, scale: by.scale << n }
+                sum = Fold { ptr: sum.ptr, offset: sum.offset, index: Some(index) }
+            bypassed.push(d)
+
+    # Of the `bypassed` instructions, the ones nothing reads any more are not
+    # emitted.
+    fn drop_bypassed(self: @&FnLower, bypassed: @Vec<i64>)
+        if bypassed.len == 0
+            return
+        var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op == Opcode.Gep and self.folded.get(sigil_name(inst.name)).is_some()
+                    continue
+                for j in 0..inst.count
+                    self.count_read(@&reads, self.operand(@inst, j))
+        var dropped: bool = true
+        while dropped
+            dropped = false
+            for i in 0..bypassed.len
+                let inst: Inst = self.m.insts.get(bypassed.get(i))
+                let name: StrView = sigil_name(inst.name)
+                if self.unread.contains(name) or reads.get(name).unwrap_or(0) > 0
+                    continue
+                self.unread.insert(name, true)
+                let left: StrView = self.local_name(self.operand(@inst, 0))
+                reads.insert(left, reads.get(left).unwrap_or(0) - 1)
+                dropped = true
+
+    # Count what reading `vid` reads: for a folded address, its parts.
+    fn count_read(self: @FnLower, reads: @&HashMap<StrView, i64>, vid: i64)
+        let name: StrView = self.local_name(vid)
+        match self.folded.get(name)
+            Some(at) =>
+                self.count_read(reads, at.ptr)
+                match at.index
+                    Some(by) => self.count_read(reads, by.vid)
+                    None => pass
+            None => reads.insert(name, reads.get(name).unwrap_or(0) + 1)
 
     # Fold `shl %x, n` and `lshr %x, width - n` into the `or` that is the one
     # reader of both: a rotate of %x (rotate_part).
@@ -1798,6 +2158,70 @@ impl FnLower
                 let inst: Inst = self.m.insts.get(blk.first + k)
                 if inst.op == Opcode.Or
                     self.fold_rotate(@inst, @shifts)
+
+    # Fold a load of an i32 or i64 into the arithmetic that alone reads it,
+    # later in its block with nothing between that can write memory: x86
+    # adds, subtracts, masks and multiplies straight from memory.
+    fn fold_operand_loads(self: @&FnLower)
+        var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                for j in 0..inst.count
+                    let name: StrView = self.local_name(self.operand(@inst, j))
+                    reads.insert(name, reads.get(name).unwrap_or(0) + 1)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            # The loads since the last write, by name, and what each reads.
+            var ready: HashMap<StrView, Fold> = hashmap_new<StrView, Fold>()
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if may_write(@inst)
+                    ready.clear()
+                else if self.is_word_load(@inst)
+                    let name: StrView = sigil_name(inst.name)
+                    if reads.get(name).unwrap_or(0) == 1
+                        ready.insert(name, self.read_through(self.operand(@inst, 0)))
+                else if takes_memory(inst.op)
+                    self.fold_operand_load(@inst, @ready)
+
+    fn fold_operand_load(self: @&FnLower, inst: @Inst, ready: @HashMap<StrView, Fold>)
+        if self.value(self.operand(inst, 1)).kind == ValueKind.Int
+            return
+        # The left operand is the one the result is made from.
+        for j in [1, 0]
+            if j == 0 and inst.op == Opcode.Sub
+                return
+            let name: StrView = self.local_name(self.operand(inst, j))
+            match ready.get(name)
+                Some(at) =>
+                    self.folded.insert(name, at)
+                    self.late_loads.insert(name, true)
+                    return
+                None => pass
+
+    # The address `ptr` stands for.
+    fn read_through(self: @FnLower, ptr: i64) -> Fold
+        match self.folded_addr(ptr)
+            Some(at) => at
+            None => Fold { ptr: ptr, offset: 0, index: None }
+
+    # A plain load of an i32 or an i64.
+    fn is_word_load(self: @FnLower, inst: @Inst) -> bool
+        if inst.op != Opcode.Load or inst.is_volatile or inst.is_atomic
+            return false
+        let bits: i64 = int_bits_ty(self.m, inst.ty)
+        bits == 32 or bits == 64
+
+    # Which operand of `inst` is a load it makes itself.
+    fn late_operand(self: @FnLower, inst: @Inst) -> Option<i64>
+        if not takes_memory(inst.op)
+            return None
+        for j in [1, 0]
+            if self.late_loads.contains(self.local_name(self.operand(inst, j)))
+                return Some(j)
+        None
 
     # A shift by a constant as its part of a rotate: the value it shifts and
     # how far left, which for a right shift is below zero.
@@ -1908,6 +2332,10 @@ impl FnLower
                         continue
                     # So does a return in registers.
                     if inst.op == Opcode.Ret and self.sret == 0 and ints
+                        continue
+                    # One in the caller's memory is copied there from a
+                    # local, which that memory cannot overlap.
+                    if inst.op == Opcode.Ret and self.sret != 0 and places.is_own(at.ptr)
                         continue
                     in_place = false
             if reads > 0
@@ -2260,11 +2688,35 @@ impl FnLower
                 # and its end event still arrives: match on the current owner.
                 if self.assigned.get(v) == r
                     self.cur_v.set(r, v)
+                    self.forget(r)
             else
                 let v: i64 = 0 - tag - 1
                 if self.cur_v.get(r) == v
                     self.cur_v.set(r, -1)
             self.ev_at += 3
+
+    # `r` is about to be written: it no longer copies a slot.
+    fn forget(self: @&FnLower, r: i64)
+        self.kept.set(r, -1)
+
+    fn forget_all(self: @&FnLower)
+        var kept = vec_new<i64>()
+        for r in 0..16
+            kept.push(-1)
+        self.kept = kept
+
+    # The register that holds a copy of shared value `i`, since it was last
+    # computed or loaded in this block.
+    fn copy_of(self: @FnLower, i: i64) -> Option<i64>
+        for k in 0..self.alloc_count
+            if self.kept.get(alloc_reg(k)) == i
+                return Some(alloc_reg(k))
+        None
+
+    # Does `r` copy a value this instruction or a later one may still read?
+    fn is_copy_live(self: @FnLower, r: i64) -> bool
+        let v: i64 = self.kept.get(r)
+        v >= 0 and self.live.get(v).end >= self.pos
 
     # Write the assigned value in `r` back to its slot and make it a
     # slot-only value from here on (a scratch register is needed now). The
@@ -2297,18 +2749,29 @@ impl FnLower
     # one for the next run's prologue), else the one whose value goes to its
     # slot first.
     fn alloc_temp(self: @&FnLower, g: @&Gen) -> Result<i64, Fail>
+        let t: i64 = self.pick_temp(g)?
+        self.val_in.set(t, -2)
+        self.forget(t)
+        Ok(t)
+
+    fn pick_temp(self: @&FnLower, g: @&Gen) -> Result<i64, Fail>
+        var copy: Option<i64> = None
         for i in 0..self.alloc_count
             let r: i64 = alloc_reg(i)
             if self.is_idle(r) and self.is_writable(r)
-                self.val_in.set(r, -2)
-                return Ok(r)
+                if not self.is_copy_live(r)
+                    return Ok(r)
+                if copy.is_none()
+                    copy = Some(r)
+        match copy
+            Some(r) => return Ok(r)
+            None => pass
         if self.discover
             for i in 0..self.alloc_count
                 let r: i64 = alloc_reg(i)
                 if self.is_idle(r)
                     self.claimed.insert(r)
                     self.stay.temps.insert(r)
-                    self.val_in.set(r, -2)
                     return Ok(r)
         var out: Option<Resident> = None
         for i in 0..self.alloc_count
@@ -2316,19 +2779,20 @@ impl FnLower
             let v: i64 = self.cur_v.get(r)
             if v < 0 or self.pin.get(r) != 0 or self.val_in.get(r) != -1
                 continue
-            let held = Resident { reg: r, reads: self.uses.get(v), end: self.live.get(v).end }
+            let held: Resident = self.resident(r, v)
             out = match out
                 Some(first) => if held.goes_before(@first) then Some(held) else out
                 None => Some(held)
         match out
             Some(first) =>
                 self.evict(g, first.reg)?
-                self.val_in.set(first.reg, -2)
                 Ok(first.reg)
             None => Err(fail_malformed(g.line, "no register to allocate"))
 
     # A register holding the GPR operand `vid`, pinned for this instruction:
-    # its whole-range register, or a fresh one it is loaded into.
+    # its whole-range register, one that still copies its slot, or a fresh one
+    # it is loaded into. Only the first is the value's to keep: code that
+    # changes one of the others in place forgets it.
     fn get_reg(self: @&FnLower, g: @&Gen, vid: i64) -> Result<i64, Fail>
         match self.gpr_index(vid)
             Some(i) =>
@@ -2336,15 +2800,41 @@ impl FnLower
                 if r >= 0
                     self.pin.set(r, 1)
                     return Ok(r)
+                match self.copy_of(i)
+                    Some(c) =>
+                        self.pin.set(c, 1)
+                        return Ok(c)
+                    None => pass
                 let t: i64 = self.alloc_temp(g)?
                 self.load_scalar(g, t, vid)?
                 self.pin.set(t, 1)
+                if not self.is_konst(i)
+                    self.kept.set(t, i)
                 Ok(t)
             None =>
                 let t: i64 = self.alloc_temp(g)?
                 self.load_scalar(g, t, vid)?
                 self.pin.set(t, 1)
                 Ok(t)
+
+    # Where an instruction that only reads `vid`, `bits` wide, finds it: in its
+    # slot, when that is where it lives, or in a register.
+    fn source(self: @&FnLower, g: @&Gen, vid: i64, bits: i64) -> Result<Source, Fail>
+        match self.slot_source(vid, bits)
+            Some(s) => Ok(s)
+            None =>
+                let r: i64 = self.get_reg(g, vid)?
+                Ok(Source { reg: r, at: None })
+
+    # The slot `vid` lives in, when one instruction can read all of it there.
+    fn slot_source(self: @FnLower, vid: i64, bits: i64) -> Option<Source>
+        if (bits != 32 and bits != 64) or self.konst_operand(vid).is_some()
+            return None
+        let i: i64 = self.gpr_index(vid)?
+        if self.assigned.get(i) >= 0 or self.copy_of(i).is_some()
+            return None
+        let s: ValueSlot = self.slot_of(self.value(vid).text)?
+        Some(Source { reg: RBP, at: Some(0 - s.offset) })
 
     # The register to compute `inst`'s result into, holding its first operand:
     # result_place's, with the operand copied there when it is elsewhere.
@@ -2366,8 +2856,9 @@ impl FnLower
                 if self.live.get(i).end > self.pos
                     return self.alloc_temp(g)
                 self.pin.set(first_reg, 0)
-                Ok(first_reg)
-            None => Ok(first_reg)
+            None => pass
+        self.forget(first_reg)
+        Ok(first_reg)
 
     # Put `r` where `inst`'s result belongs: its whole-range register (moved
     # if it was computed elsewhere), or its slot.
@@ -2379,7 +2870,12 @@ impl FnLower
                 if r != a
                     return g.op2("mov", OpSize.Quad, r64(r), r64(a))
                 Ok(())
-            None => self.store_result(g, inst, r)
+            None =>
+                self.store_result(g, inst, r)?
+                match self.index.get(sigil_name(inst.name))
+                    Some(i) => self.kept.set(r, i)
+                    None => pass
+                Ok(())
 
     # Sign-extend `r` (the operand `vid`, `bits` wide) when an icmp or a gep
     # needs it, copying first if `r` is a value's whole-range register: that
@@ -2390,6 +2886,7 @@ impl FnLower
         match self.gpr_index(vid)
             Some(i) =>
                 if self.assigned.get(i) < 0
+                    self.forget(r)
                     g.sign_extend(r, bits)?
                     return Ok(r)
                 let t: i64 = self.alloc_temp(g)?
@@ -2445,6 +2942,8 @@ impl FnLower
                             srcs.push(self.operand(@inst, p))
                         None =>
                             let incoming: i64 = self.operand(@inst, p)
+                            if self.slot_read(incoming).unwrap_or(NO_SLOT) == s.phi_in
+                                break
                             self.store_value(g, RBP, 0 - s.phi_in, incoming, inst.ty)?
                     break
                 p += 2
@@ -2578,6 +3077,7 @@ impl FnLower
             # %xmm0, so the hold does not cross a block.
             self.xmm0_has = None
             g.bind(self.first_label + b)?
+            self.forget_all()
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             let trap: bool = self.cold.get(b)
             let calls: i64 = g.calls
@@ -2593,6 +3093,8 @@ impl FnLower
                     let d: DbgFunc = g.dbg_funcs.get(g.dbg_func)
                     g.dbg_rows.push(DbgRow { at: g.here() - d.start, loc: inst.dbg })
                 self.lower_inst(g, @inst)?
+                if self.clobbers_fixed(@inst) or self.clobbers_int_ops(@inst)
+                    self.forget_all()
                 self.pos += 1
             if trap
                 self.leave_trap()
@@ -2753,6 +3255,8 @@ impl FnLower
         # already exists: no code, and every reader resolves through it.
         if inst.op == Opcode.ExtractValue and inst.name.len > 0 and self.agg_alias.get(sigil_name(inst.name)).is_some()
             return Ok(())
+        if self.unread.contains(sigil_name(inst.name)) or self.late_loads.contains(sigil_name(inst.name))
+            return Ok(())
         # A shift that is part of a rotate is emitted with the `or`.
         let shifts: bool = inst.op == Opcode.Shl or inst.op == Opcode.LShr
         if shifts and self.folded.get(sigil_name(inst.name)).is_some()
@@ -2779,7 +3283,10 @@ impl FnLower
                 # An assigned phi's every incoming edge wrote its register.
                 match self.result_assign(inst)
                     Some(_) => Ok(())
-                    None => g.copy(RBP, 0 - s.offset, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
+                    None =>
+                        if s.phi_in == s.offset
+                            return Ok(())
+                        g.copy(RBP, 0 - s.offset, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
             Opcode.Load => self.lower_load(g, inst)
             Opcode.Store => self.lower_store(g, inst)
             Opcode.Gep => self.lower_gep(g, inst)
@@ -2814,8 +3321,14 @@ impl FnLower
             let vid: i64 = self.operand(inst, 0)
             let ty: i64 = self.f.ret_ty
             if self.sret != 0
-                g.load(R10, RBP, 0 - self.sret, 8)?
-                self.store_value(g, R10, 0, vid, ty)?
+                match self.folded_value(vid)
+                    Some(at) =>
+                        let from: Address = self.sum_in(g, @at)?
+                        g.load(R10, RBP, 0 - self.sret, 8)?
+                        g.copy(R10, 0, from.base, from.disp, type_size(self.m, ty))?
+                    None =>
+                        g.load(R10, RBP, 0 - self.sret, 8)?
+                        self.store_value(g, R10, 0, vid, ty)?
                 g.op2("mov", OpSize.Quad, r64(R10), r64(RAX))?
             else
                 self.load_return(g, vid, ty)?
@@ -2986,13 +3499,52 @@ impl FnLower
     # The memory operand pointer `vid` stands for, its registers pinned.
     fn address_in(self: @&FnLower, g: @&Gen, vid: i64) -> Result<Address, Fail>
         match self.direct_alloca(vid)
-            Some(d) => return Ok(Address { base: RBP, disp: d, index: None })
+            Some(d) => return Ok(Address { base: RBP, sym: None, disp: d, index: None })
+            None => pass
+        match self.folded_addr(vid)
+            Some(at) =>
+                match self.symbol_in(g, @at)?
+                    Some(named) => Ok(named)
+                    None => self.sum_in(g, @at)
+            None =>
+                let at = Fold { ptr: vid, offset: 0, index: None }
+                match self.symbol_in(g, @at)?
+                    Some(named) => return Ok(named)
+                    None => pass
+                let p: i64 = self.get_reg(g, vid)?
+                Ok(Address { base: p, sym: None, disp: 0, index: None })
+
+    # The same with a base register, for code that addresses more than once.
+    fn registers_in(self: @&FnLower, g: @&Gen, vid: i64) -> Result<Address, Fail>
+        match self.direct_alloca(vid)
+            Some(d) => return Ok(Address { base: RBP, sym: None, disp: d, index: None })
             None => pass
         match self.folded_addr(vid)
             Some(at) => self.sum_in(g, @at)
             None =>
                 let p: i64 = self.get_reg(g, vid)?
-                Ok(Address { base: p, disp: 0, index: None })
+                Ok(Address { base: p, sym: None, disp: 0, index: None })
+
+    # `at` as an address that names the object it is into, which takes no
+    # register for the object's own address.
+    fn symbol_in(self: @&FnLower, g: @&Gen, at: @Fold) -> Result<Option<Address>, Fail>
+        let kind: ValueKind = self.value(at.ptr).kind
+        if kind != ValueKind.Global and kind != ValueKind.Gep
+            return Ok(None)
+        let object: ConstAddr = const_address(self.m, at.ptr, g.line)?
+        let sym: StrView = match object.sym
+            Some(s) => s
+            None => return Ok(None)
+        let disp: i64 = object.addend +% at.offset
+        if not g.can_address(sym, disp, at.index.is_some())
+            return Ok(None)
+        var index: Option<Scaled> = None
+        match at.index
+            Some(by) =>
+                let r: i64 = self.get_reg(g, by.vid)?
+                index = Some(Scaled { reg: r, scale: by.scale })
+            None => pass
+        Ok(Some(Address { base: -1, sym: Some(sym), disp: disp, index: index }))
 
     fn sum_in(self: @&FnLower, g: @&Gen, at: @Fold) -> Result<Address, Fail>
         var index: Option<Scaled> = None
@@ -3002,10 +3554,10 @@ impl FnLower
                 index = Some(Scaled { reg: r, scale: by.scale })
             None => pass
         match self.direct_alloca(at.ptr)
-            Some(d) => Ok(Address { base: RBP, disp: d + at.offset, index: index })
+            Some(d) => Ok(Address { base: RBP, sym: None, disp: d + at.offset, index: index })
             None =>
                 let base: i64 = self.get_reg(g, at.ptr)?
-                Ok(Address { base: base, disp: at.offset, index: index })
+                Ok(Address { base: base, sym: None, disp: at.offset, index: index })
 
     # The `size` bytes of an aggregate read in place at `at`, stored to `ptr`.
     fn store_from(self: @&FnLower, g: @&Gen, at: @Fold, ptr: i64, size: i64) -> Result<(), Fail>
@@ -3015,7 +3567,7 @@ impl FnLower
         if not in_place and not self.vid_assigned(ptr)
             self.load_scalar(g, R10, ptr)?
             return g.copy(R10, 0, from.base, from.disp, size)
-        let to: Address = self.address_in(g, ptr)?
+        let to: Address = self.registers_in(g, ptr)?
         g.copy(to.base, to.disp, from.base, from.disp, size)
 
     # A seq_cst store is a plain store and an `mfence`, the standard
@@ -3079,7 +3631,7 @@ impl FnLower
         let sum: Option<i64> = if rr == ra or self.is_checked() then None else added(inst.op, k)
         match sum
             Some(n) =>
-                let at = Address { base: ra, disp: n, index: None }
+                let at = Address { base: ra, sym: None, disp: n, index: None }
                 g.op2("lea", osz, g.mem_at(@at), reg_op(rr, osz))?
             None =>
                 g.copy_reg(ra, rr)?
@@ -3176,6 +3728,7 @@ impl FnLower
                 let t: i64 = self.alloc_temp(g)?
                 g.op2("mov", OpSize.Quad, r64(idx), r64(t))?
                 idx = t
+            self.forget(idx)
             g.sign_extend(idx, int_width(self.m, self.value(iv).ty))?
             if scale != 1
                 let n: Operand = g.imm(scale)
@@ -3195,6 +3748,9 @@ impl FnLower
         if self.ty_kind(ty) != TypeKind.Int
             return Err(fail_named(inst.line, "instruction on vectors", opcode_name(inst.op)))
         let bits: i64 = int_width(self.m, ty)
+        match self.late_operand(inst)
+            Some(j) => return self.lower_from_memory(g, inst, j, bits)
+            None => pass
         if inst.op == Opcode.Or
             match self.folded.get(self.local_name(self.operand(inst, 0)))
                 Some(part) => return self.lower_rotate(g, inst, @part)
@@ -3238,37 +3794,61 @@ impl FnLower
                     Some(name) => return self.lower_imm_alu(g, inst, name, bits, k)
                     None => pass
             None => pass
-        let a: i64 = self.operand(inst, 0)
-        let b: i64 = self.operand(inst, 1)
+        let name: StrView = match alu_mnemonic(inst.op)
+            Some(n) => n
+            None => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
+        # Of a register and a slot, the slot is the one to read in place.
+        let left: i64 = self.operand(inst, 0)
+        let right: i64 = self.operand(inst, 1)
+        let swaps: bool = inst.op != Opcode.Sub and self.vid_assigned(right) and self.slot_source(left, bits).is_some()
+        let a: i64 = if swaps then right else left
         let ra: i64 = self.get_reg(g, a)?
-        let rb: i64 = self.get_reg(g, b)?
+        let from: Source = self.source(g, if swaps then left else right, bits)?
         let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
         let rr: i64 = self.result_place(g, inst, a, ra)?
-        if inst.op == Opcode.Add and rr != ra and not self.is_checked()
-            let sum = Address { base: ra, disp: 0, index: Some(Scaled { reg: rb, scale: 1 }) }
+        if inst.op == Opcode.Add and rr != ra and from.at.is_none() and not self.is_checked()
+            let sum = Address { base: ra, sym: None, disp: 0, index: Some(Scaled { reg: from.reg, scale: 1 }) }
             g.op2("lea", osz, g.mem_at(@sum), reg_op(rr, osz))?
         else
             g.copy_reg(ra, rr)?
-            match inst.op
-                Opcode.Add => g.op2("add", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                Opcode.Sub => g.op2("sub", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                Opcode.Mul => g.op2("imul", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                Opcode.And => g.op2("and", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                Opcode.Or => g.op2("or", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                Opcode.Xor => g.op2("xor", osz, reg_op(rb, osz), reg_op(rr, osz))?
-                _ => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
+            g.op2(name, osz, from.operand(g, osz), reg_op(rr, osz))?
         if bits < 32
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
 
+    # `inst`, whose operand `j` is the word a folded load names, as the other
+    # operand's register and that word where it lies.
+    fn lower_from_memory(self: @&FnLower, g: @&Gen, inst: @Inst, j: i64, bits: i64) -> Result<(), Fail>
+        let name: StrView = match alu_mnemonic(inst.op)
+            Some(n) => n
+            None => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
+        let held: i64 = self.operand(inst, 1 - j)
+        let r: i64 = self.get_reg(g, held)?
+        let at: Fold = match self.folded.get(self.local_name(self.operand(inst, j)))
+            Some(f) => f
+            None => return Err(fail_malformed(inst.line, "a folded load without its address"))
+        let from: Address = match self.symbol_in(g, @at)?
+            Some(named) => named
+            None => self.sum_in(g, @at)?
+        let into: i64 = self.result_place(g, inst, held, r)?
+        g.copy_reg(r, into)?
+        let size: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
+        g.op2(name, size, g.mem_at(@from), reg_op(into, size))?
+        self.define_result(g, inst, into)
+
     # `inst`, an i32 or i64 `or`, as the rotate `part` is half of.
     fn lower_rotate(self: @&FnLower, g: @&Gen, inst: @Inst, part: @Fold) -> Result<(), Fail>
         let bits: i64 = int_width(self.m, self.value(part.ptr).ty)
-        let size: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
         let left: i64 = if part.offset > 0 then part.offset else part.offset + bits
-        let x: i64 = self.get_reg(g, part.ptr)?
-        let r: i64 = self.result_reg(g, inst, part.ptr, x)?
-        g.op2("rol", size, g.imm(left), reg_op(r, size))?
+        self.rotate_left(g, inst, part.ptr, left)
+
+    # `inst`'s result: `vid` rotated left by `left`, less than its width.
+    fn rotate_left(self: @&FnLower, g: @&Gen, inst: @Inst, vid: i64, left: i64) -> Result<(), Fail>
+        let size: OpSize = size_of_bytes(int_width(self.m, self.value(vid).ty) / 8)
+        let x: i64 = self.get_reg(g, vid)?
+        let r: i64 = self.result_reg(g, inst, vid, x)?
+        if left != 0
+            g.op2("rol", size, g.imm(left), reg_op(r, size))?
         self.define_result(g, inst, r)
 
     # The fixed-register binary forms (divide, a runtime shift count):
@@ -3312,6 +3892,15 @@ impl FnLower
         let extends: bool = bits < 32 and ci.pred.starts_with("s")
         let a: i64 = self.operand(ci, 0)
         let b: i64 = self.operand(ci, 1)
+        match self.slot_source(a, bits)
+            Some(at) =>
+                match self.cmp_immediate(b, bits, ci.pred)
+                    Some(k) => return g.op2("cmp", size, g.imm(k), at.operand(g, size))
+                    None => pass
+                if self.vid_assigned(b)
+                    let held: i64 = self.get_reg(g, b)?
+                    return g.op2("cmp", size, reg_op(held, size), at.operand(g, size))
+            None => pass
         var ra: i64 = self.get_reg(g, a)?
         if extends
             ra = self.sext_operand(g, a, ra, bits)?
@@ -3319,10 +3908,10 @@ impl FnLower
         match self.cmp_immediate(b, bits, ci.pred)
             Some(k) => return g.compare_imm(ra, k, size)
             None => pass
-        var rb: i64 = self.get_reg(g, b)?
+        var from: Source = self.source(g, b, bits)?
         if extends
-            rb = self.sext_operand(g, b, rb, bits)?
-        g.op2("cmp", size, reg_op(rb, size), reg_op(ra, size))
+            from.reg = self.sext_operand(g, b, from.reg, bits)?
+        g.op2("cmp", size, from.operand(g, size), reg_op(ra, size))
 
     fn lower_icmp(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         let ty: i64 = self.value(self.operand(inst, 0)).ty
@@ -4195,6 +4784,9 @@ impl FnLower
     # A call to an intrinsic (DESIGN.md "Intrinsics"): the operands loaded
     # where intrinsics.ritz expects them, its row emitted, the result stored.
     fn lower_intrinsic(self: @&FnLower, g: @&Gen, inst: @Inst, name: StrView) -> Result<(), Fail>
+        match self.rotate_count(inst)
+            Some(left) => return self.rotate_left(g, inst, self.operand(inst, 1), left)
+            None => pass
         var c = IntrinCall { name: name, bits: 0, same: false, imm: 0, imm_b: 0, has_imm_b: false, features: self.f.features }
         var ints: i64 = 0
         var xmms: i64 = 0
@@ -4235,6 +4827,9 @@ impl FnLower
             IntrinOut.Xmm => self.store_intrinsic_xmm(g, inst)
             IntrinOut.Nothing => Ok(())
             IntrinOut.Gpr =>
+                match self.result_assign(inst)
+                    Some(r) => return g.move_zext(RAX, r, int_width(self.m, self.call_return_type(inst)) / 8)
+                    None => pass
                 match self.result_slot(inst)
                     Some(s) => g.store(RAX, RBP, 0 - s.offset, type_size(self.m, s.ty))
                     None => Ok(())

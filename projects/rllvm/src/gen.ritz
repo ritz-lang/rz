@@ -65,6 +65,9 @@ pub const XMM3: i64 = 3
 # move per word, which runs faster (DESIGN.md "Block moves").
 pub const BLOCK_BYTES: i64 = 128
 
+# The furthest past a symbol an address names a byte by the symbol itself.
+const MAX_SYMBOL_DISP: i64 = 1 << 24
+
 pub fn fail_unsupported(line: i64, what: StrView) -> Fail
     var s = string_from(what)
     s.push_str(" (not lowered yet)")
@@ -170,9 +173,11 @@ pub struct DbgRow
     at: i64             # offset from the function's start
     loc: i64            # the DILocation metadata id
 
-# disp(%base,%index,scale), by register number.
+# disp(%base,%index,scale), by register number; or sym+disp(,%index,scale),
+# with no base.
 pub struct Address
-    base: i64
+    base: i64           # not read when `sym` is set
+    sym: Option<StrView>
     disp: i64
     index: Option<Scaled>
 
@@ -344,8 +349,11 @@ impl Gen
         let d: Expr = self.x.num(disp)
         Operand.Memory(Mem { seg: None, disp: Some(d), base: Some(gpr(base, OpSize.Quad)), index: None, scale: 1 })
 
-    # disp(%base), or disp(%base,%index,scale) when `at` has an index.
+    # The memory operand for `at`: its base and its index, if it has one.
     pub fn mem_at(self: @&Gen, at: @Address) -> Operand
+        match at.sym
+            Some(sym) => return self.mem_sym(sym, at)
+            None => pass
         let by: Scaled = match at.index
             Some(s) => s
             None => return self.mem(at.base, at.disp)
@@ -360,6 +368,28 @@ impl Gen
             index: Some(index),
             scale: scale,
         })
+
+    # Can one memory operand hold `sym` plus `disp`, and with it an index? An
+    # offset near the object it is into stays in the kernel's top 2 GiB.
+    pub fn can_address(self: @Gen, sym: StrView, disp: i64, indexed: bool) -> bool
+        if not self.is_local(sym) or not (0 <= disp < MAX_SYMBOL_DISP)
+            return false
+        match self.profile
+            Profile.Kernel => true
+            Profile.SmallPic | Profile.Coff => not indexed
+            Profile.Large => false
+
+    # sym+disp(,%index,scale): sign-extended in the kernel, else %rip-relative.
+    fn mem_sym(self: @&Gen, sym: StrView, at: @Address) -> Operand
+        if self.profile != Profile.Kernel
+            return self.rip(sym, at.disp)
+        let d: Expr = self.sym_expr(sym, at.disp)
+        match at.index
+            Some(by) =>
+                let index: Reg = gpr(by.reg, OpSize.Quad)
+                let scale: u8 = by.scale as u8
+                Operand.Memory(Mem { seg: None, disp: Some(d), base: None, index: Some(index), scale: scale })
+            None => Operand.Memory(Mem { seg: None, disp: Some(d), base: None, index: None, scale: 1 })
 
     # sym+addend(%rip)
     pub fn rip(self: @&Gen, sym: StrView, addend: i64) -> Operand
@@ -523,7 +553,7 @@ impl Gen
 
     # Zero-extending load of `bytes` (1, 2, 4 or 8) at disp(%base) into `r`.
     pub fn load(self: @&Gen, r: i64, base: i64, disp: i64, bytes: i64) -> Result<(), Fail>
-        let from = Address { base: base, disp: disp, index: None }
+        let from = Address { base: base, sym: None, disp: disp, index: None }
         self.load_at(r, @from, bytes)
 
     # `load`, from any address a memory operand can hold.
@@ -539,7 +569,7 @@ impl Gen
 
     # The low `bytes` of `r` to disp(%base).
     pub fn store(self: @&Gen, r: i64, base: i64, disp: i64, bytes: i64) -> Result<(), Fail>
-        let to = Address { base: base, disp: disp, index: None }
+        let to = Address { base: base, sym: None, disp: disp, index: None }
         self.store_at(r, @to, bytes)
 
     # `store`, to any address a memory operand can hold.

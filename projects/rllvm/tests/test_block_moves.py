@@ -384,3 +384,27 @@ entry:
         code = objdump(compile_obj(rllvm_bin, src, tmp_path / f"{model}.o", flags), "into_local")
         loads[model] = len(re.findall(r"mov\s+(?:0x\w+|-0x\w+)?\(%\w+\),%r11", code))
     assert loads == {"user": 4, "kernel": 8}
+
+
+def test_a_rep_string_instruction_runs_as_clang(rllvm_bin, tmp_path):
+    """`rep movsq` and `rep stosq` in inline asm: ritzlib.str's long runs."""
+    text = HEAD + PRINTF + """
+@src = global [4 x i64] [i64 11, i64 -22, i64 33, i64 -44]
+@dst = global [4 x i64] zeroinitializer
+define i32 @main() {
+entry:
+  %c = call { ptr, ptr, i64 } asm sideeffect "rep movsq", "={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr @dst, ptr @src, i64 3)
+  %at = extractvalue { ptr, ptr, i64 } %c, 0
+  %f = call { ptr, i64 } asm sideeffect "rep stosq", "={rdi},={rcx},0,1,{rax},~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %at, i64 1, i64 5)
+  %a = load i64, ptr @dst
+  %p1 = getelementptr i64, ptr @dst, i64 2
+  %b = load i64, ptr %p1
+  %p2 = getelementptr i64, ptr @dst, i64 3
+  %d = load i64, ptr %p2
+  %s = mul i64 %a, %b
+  %t = mul i64 %s, %d
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %t)
+  ret i32 0
+}
+"""
+    same_as_clang(rllvm_bin, tmp_path, "rep", text)

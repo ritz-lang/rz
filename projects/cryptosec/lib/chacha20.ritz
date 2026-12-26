@@ -14,6 +14,9 @@ import ritzlib.span
 # =============================================================================
 
 # "expand 32-byte k" in ASCII (little-endian u32 words)
+# RFC 8439's nonce.
+const NONCE_BYTES: i64 = 12
+
 const SIGMA0: u32 = 0x61707865  # "expa"
 const SIGMA1: u32 = 0x3320646e  # "nd 3"
 const SIGMA2: u32 = 0x79622d32  # "2-by"
@@ -176,6 +179,37 @@ fn chacha20_block_span(data: *u8, len: i64, at: i64) -> [u8]
     let left: i64 = len - at
     span_from_ptr<u8>(data + at, if left < 64 then left else 64)
 
+# XOR the keystream of `state`, from the block its word 12 counts, into
+# `output`, as long as `input` and perhaps the same bytes, then wipe `state`.
+# Mixing spills keystream into frames that no secure_zero reaches, this one
+# among them, so it is [[noinline]]: callers run mem_burn_stack once after it.
+[[noinline]]
+fn chacha20_xor_run(state: @&[16]u32, input: [u8], output: [u8])
+    var words: [16]u32
+    var text: [16]u32
+    var at: i64 = 0
+    while input.len - at >= 64
+        chacha20_mix(@state[0], @words[0])
+        endian_read_u32s_le(input, at, @text)
+        for i in 0..16
+            text[i] = text[i] ^ words[i]
+        endian_write_u32s_le(output, at, @text)
+        state[12] = state[12] +% 1
+        at += 64
+    if at < input.len
+        var block: [64]u8
+        let block_view: [u8] = @block
+        chacha20_mix(@state[0], @words[0])
+        chacha20_store(@words[0], @block[0])
+        chacha20_xor_block(@block, input.slice(at, input.len), output.slice(at, input.len))
+        block_view.secure_zero()
+    let text_view: [u32] = @text
+    text_view.secure_zero()
+    let words_view: [u32] = @words
+    words_view.secure_zero()
+    let state_view: [u32] = state
+    state_view.secure_zero()
+
 # One 64-byte keystream block in the RFC 8439 frame (32-bit counter,
 # 96-bit nonce). Its frame holds the key and keystream, and spill slots that
 # no secure_zero reaches, so it is [[noinline]]: callers run mem_burn_stack
@@ -292,22 +326,8 @@ fn chacha20_keystream_xor(key: *u8, nonce: *u8, counter: u64, input: *u8, len: i
     state[13] = endian_read_u32_le(n, 0)
     state[14] = endian_read_u32_le(n, 4)
     state[15] = endian_read_u32_le(n, 8)
-    var block: [64]u8
-    var ctr: u64 = counter
-    var i: i64 = 0
-
-    while i < len
-        chacha20_key_block(@state[0], ctr as u32, @block[0])
-        ctr += 1
-
-        let plain: [u8] = chacha20_block_span(input, len, i)
-        chacha20_xor_block(@block, plain, chacha20_block_span(output, len, i))
-        i = i + 64
-    let state_view: [u32] = @state
-    state_view.secure_zero()
-    let block_view3: [u8] = @block
-    block_view3.secure_zero()
-    # One burn for the loop: every key_block frame sat at the same depth.
+    state[12] = counter as u32
+    chacha20_xor_run(@&state, span_from_ptr<u8>(input, len), span_from_ptr<u8>(output, len))
     mem_burn_stack()
 
 # Encrypt pt_len bytes, advancing the context's counter.
@@ -401,19 +421,6 @@ pub fn chacha20_xor64(
 pub struct ChaCha20Key
     state: [16]u32
 
-# One 64-byte keystream block from a call's copy of the scheduled key, with
-# the nonce already in state[13..16]; `counter` goes in state[12]. The
-# caller's frame holds the key words, this frame the mixed state, so it is
-# [[noinline]] and its caller burns the stack once after a run of blocks.
-[[noinline]]
-fn chacha20_key_block(state: *u32, counter: u32, out: *u8)
-    var working: [16]u32
-    state[12] = counter
-    chacha20_mix(state, @working[0])
-    chacha20_store(@working[0], out)
-    let working_view: [u32] = @working
-    working_view.secure_zero()
-
 impl ChaCha20Key
     # Schedule a 32-byte key into this value. The key is copied, so the
     # caller may wipe its own copy.
@@ -443,33 +450,40 @@ impl ChaCha20Key
         len: i64,
         output: *u8
     ) -> Result<i64, CryptoError>
-        if not chacha20_counter_room(counter as u64, len)
-            return Err(CryptoError.CounterExhausted)
         if len <= 0
             return Ok(0)
-        let n: [u8] = span_from_ptr<u8>(nonce, 12)
+        defer mem_burn_stack()
+        let plain: [u8] = span_from_ptr<u8>(input, len)
+        let sealed: [u8] = span_from_ptr<u8>(output, len)
+        self.xor_no_stack_burn(span_from_ptr<u8>(nonce, NONCE_BYTES), counter, plain, sealed)?
+        Ok(len)
+
+    # `xor`, for a caller with many short units to do in a row, such as a
+    # transfer's sectors: it runs mem_burn_stack once, after the last. Each
+    # unit's frames lie where the one before had its own. This frame holds
+    # the key, so it is [[noinline]] for that burn to reach it.
+    # Err(InvalidLength), with nothing written, if `nonce` is not 12 bytes or
+    # `output` is not as long as `input`.
+    [[noinline]]
+    pub fn xor_no_stack_burn(
+        self: @ChaCha20Key,
+        nonce: [u8],
+        counter: u32,
+        input: [u8],
+        output: [u8]
+    ) -> Result<(), CryptoError>
+        if nonce.len != NONCE_BYTES or output.len != input.len
+            return Err(CryptoError.InvalidLength)
+        if not chacha20_counter_room(counter as u64, input.len)
+            return Err(CryptoError.CounterExhausted)
         # A private copy: the schedule stays read-only, so concurrent
         # transfers sharing it cannot race on the nonce words.
         var state: [16]u32
         for word in 0..16
             state[word] = self.state[word]
         state[12] = counter
-        state[13] = endian_read_u32_le(n, 0)
-        state[14] = endian_read_u32_le(n, 4)
-        state[15] = endian_read_u32_le(n, 8)
-        var block: [64]u8
-        var ctr: u64 = counter as u64
-        var i: i64 = 0
-        while i < len
-            chacha20_key_block(@state[0], ctr as u32, @block[0])
-            ctr += 1
-            let plain: [u8] = chacha20_block_span(input, len, i)
-            chacha20_xor_block(@block, plain, chacha20_block_span(output, len, i))
-            i = i + 64
-        let state_view: [u32] = @state
-        state_view.secure_zero()
-        let block_view: [u8] = @block
-        block_view.secure_zero()
-        # One burn for the loop: every key_block frame sat at the same depth.
-        mem_burn_stack()
-        Ok(len)
+        state[13] = endian_read_u32_le(nonce, 0)
+        state[14] = endian_read_u32_le(nonce, 4)
+        state[15] = endian_read_u32_le(nonce, 8)
+        chacha20_xor_run(@&state, input, output)
+        Ok(())
