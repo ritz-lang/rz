@@ -2549,8 +2549,12 @@ fn map_ring(id: i64, opened: IoRing, addr: u64, bytes: u64, flags: u64, off: u64
     g_objs.set(id, Obj.Uring(ring))
     result
 
-# Where an SQE keeps a send's msg_flags.
+const RING_OP_ACCEPT: u8 = 13
+
+# Where an SQE keeps a send's msg_flags or an accept's flags, and the
+# fixed-file slot an accept installs into.
 const SQE_MSG_FLAGS_AT: i64 = 28
+const SQE_FILE_INDEX_AT: i64 = 44
 
 # Only issue immediately serviceable transfers here. A blocking call
 # would park the submitting task with the wrong syscall to restart.
@@ -2578,6 +2582,8 @@ fn ring_io(sqe: [u8]) -> i64
             let msg_flags: u64 = if op == 26 then i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 else 0
             return loop_send(stream, UserBuf.Flat(va, len), true, msg_flags)
         return loop_recv(stream, UserBuf.Flat(va, len), true)
+    if op == RING_OP_ACCEPT
+        return ring_accept(sqe)
     if op == 19
         return linux_close(fd)
     if op == 30
@@ -2600,6 +2606,8 @@ fn ring_io(sqe: [u8]) -> i64
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Pipe =>
+            if g_fds.pipe_end(slot) == (if writing then PIPE_READ else PIPE_WRITE)
+                return EBADF
             let events: u8 = if writing then POLLOUT_BIT else POLLIN_BIT
             if len != 0 and pipe_revents(slot, events) == 0
                 return EAGAIN
@@ -9397,10 +9405,39 @@ fn loop_accept(id: i64, addr: u64, size: u64, flags: u64) -> i64
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
-    g_loopback[into].stream = Some(req.stream)
+    take_backlog(slot, req.stream, into)
+    accepted(id, into, req.peer, addr, size, flags)
+
+# Socket `into` takes over `stream`, the connection waiting in `slot`.
+fn take_backlog(slot: i64, stream: LoopStream, into: i64)
+    g_loopback[into].stream = Some(stream)
     g_loopback[slot].backlog = None
     wake_retry()
-    accepted(id, into, req.peer, addr, size, flags)
+
+# An ACCEPT entry: the next connection from the guest itself, EAGAIN when
+# none is there yet. It opens the socket directly: open_sock's wait for a free
+# id would run the whole io_uring_enter again.
+fn ring_accept(sqe: [u8]) -> i64
+    let id: i64 = match sock_id(i32_at(sqe, 4) as u64)
+        Ok(n) => n
+        Err(e) => return e
+    if not g_socks.is_listening(id)
+        return EINVAL
+    let one_shot: bool = sqe[2] == 0 and sqe[3] == 0
+    if not local_listener(id) or not one_shot or i32_at(sqe, SQE_FILE_INDEX_AT) != 0
+        return EOPNOTSUPP
+    let slot: i64 = match backlog_slot(id)
+        Some(n) => n
+        None => return EAGAIN
+    let req: Backlog = match g_loopback[slot].backlog
+        Some(item) => item
+        None => return EAGAIN
+    let flags: u64 = i32_at(sqe, SQE_MSG_FLAGS_AT) as u64
+    let into: i64 = match g_socks.open(SockKind.Stream, (flags & SOCK_NONBLOCK) != 0)
+        Ok(n) => n
+        Err(e) => return e.errno()
+    take_backlog(slot, req.stream, into)
+    accepted(id, into, req.peer, u64_at(sqe, 16), u64_at(sqe, 8), flags)
 
 # A send on a loopback stream. One whose writing end is shut down is
 # EPIPE, with SIGPIPE unless `flags` has MSG_NOSIGNAL.
