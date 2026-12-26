@@ -43,11 +43,15 @@ SCALE_LIMIT = 500
 # took under a third of its share, 3x for the host's core speeds, was timed by
 # a guest clock running at another rate.
 CLOCK_FACTOR = 3
-# How lx drove the vCPUs (libvm Drive.name), from its exit report. Only
-# at-once vCPUs, each on a host CPU of its own, can beat one vCPU; the others
-# take turns, as on VMX, where the speed-up is skipped.
+# How lx drove the vCPUs (libvm Drive.name), from its exit report. The lx
+# suite's machine (-smp 6) gives each of the four vCPUs a runner CPU of its
+# own, so on SVM the drive is at-once and the speed-up is held to its limit.
+# On VMX, VcpuStart is not there and the vCPUs take turns on lx's own thread
+# (here), so the speed-up is skipped. in-turn, runners with fewer CPUs than
+# vCPUs, means runner placement regressed on that machine: a problem.
 AT_ONCE = "at-once"
-IN_TURNS = ("in-turn", "here")
+HERE = "here"
+IN_TURN = "in-turn"
 # The four-vCPU run's report: its `smp: work 4 4`, smptest's last lines, then lx's.
 _FOUR_DRIVE = re.compile(r"^smp: work 4 4 \d+\n(?:smp: .*\n)*lx: vm exits \d+ net \w+ drive (\S+)$", re.M)
 # VM exits of `smptest idle`, all vCPUs together. A vCPU asleep makes none, so
@@ -135,7 +139,8 @@ def _smp_idle(text: str) -> list[str]:
 def _smp_times(text: str) -> list[str | Skip]:
     """What is wrong with the workers' times, on one vCPU and then on four:
     each run's `smp: workers` lines come before its `smp: work`, and the
-    four-vCPU run ends with lx's report of how it drove them."""
+    four-vCPU run ends with lx's report of how it drove them: at-once is
+    held to the speed-up limit, here (VMX) skips it, in-turn is a problem."""
     total: dict[int, int] = {}          # vCPUs: the four workers' time, us
     fastest: dict[int, int] = {}        # vCPUs: the least time one took, ms
     each: list[int] = []
@@ -154,9 +159,12 @@ def _smp_times(text: str) -> list[str | Skip]:
     drive = _FOUR_DRIVE.search(text)
     if drive is None:
         return ["no word of how lx drove the four vCPUs: no 'lx: vm exits ... drive' after their run"]
-    if drive[1] in IN_TURNS:
+    if drive[1] == HERE:
         return [Skip("the four-worker speed-up",
-                     f"lx drove the four vCPUs one at a time (drive {drive[1]}), so four take as long as one")]
+                     f"lx drove the four vCPUs one at a time (drive {HERE}), so four take as long as one")]
+    if drive[1] == IN_TURN:
+        return ["lx drove the four vCPUs in turn: the runners had fewer CPUs than the four vCPUs, "
+                "on a machine sized to give each its own"]
     if drive[1] != AT_ONCE:
         return [f"lx drove the four vCPUs by a drive the check does not know: drive {drive[1]!r}"]
     if total[4] * 1000 >= SCALE_LIMIT * total[1]:
