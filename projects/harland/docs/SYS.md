@@ -95,11 +95,19 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/syscall/<nr>` | Dir | Dir | a syscall's files: count, forwarded |
 | `/sys/syscall/<nr>/count` | File | SyscallCount | its dispatches since boot, on any CPU |
 | `/sys/syscall/<nr>/forwarded` | File | SyscallForwarded | those of them made on an AP and forwarded to the BSP |
+| `/sys/job` | Dir | Dir | one directory per job, named by id; 1 is init's root job |
+| `/sys/job/<id>` | Dir | Dir | a job's files: mem_bytes, mem_max, cpu_ns, procs, oom_kills; each counts the jobs under it too |
+| `/sys/job/<id>/mem_bytes` | File | JobMemBytes | bytes of RAM its processes' own pages hold now |
+| `/sys/job/<id>/mem_max` | File | JobMemMax | its memory limit in bytes, or none: a page past it ends the process that asked, exit 137 |
+| `/sys/job/<id>/cpu_ns` | File | JobCpuNs | ns its processes have run on a CPU, the exited ones' included |
+| `/sys/job/<id>/procs` | File | JobProcs | its live processes |
+| `/sys/job/<id>/oom_kills` | File | JobOomKills | its processes ended at its memory limit or one above it |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), `<addr>` a PCI address as sysfs spells it
-(`0000:00:03.0`), and `<nr>` a syscall's decimal native number
-(`group << 8 | index`, `ritzlib.harland.abi`).
+(`0000:00:03.0`), `<nr>` a syscall's decimal native number
+(`group << 8 | index`, `ritzlib.harland.abi`), and `<id>` a job's id.
+A job's limits are set with `job_set_limits` (SUPERVISOR.md §26.4).
 
 `/sys/proc/<pid>/cwd` is the working directory `getcwd` returns for that
 process. `/sys/proc/<pid>/cpu` is the Local APIC ID of the CPU its last

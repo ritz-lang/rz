@@ -78,6 +78,7 @@ import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 import arch.x86_64.tsc_calc { tsc_cycles_to_ns }
 import proc.runclock { RunClock, RunStamp }
+import proc.job { AtLimit, JobAccount, MAX_JOBS, g_jobs }
 
 # The kernel's are arch/x86_64/percpu.ritz cpu_index and sync/idle.ritz
 # cpu_kick and cpu_kick_if_idle.
@@ -87,9 +88,9 @@ extern fn cpu_kick_if_idle(cpu: i32)
 
 # Live and zombie processes at once; fs/syscall.ritz has FS_MAX_PROCS FsProcs
 # and syscall_entry.s one kernel stack per slot (KSTACK_SLOTS), both pinned
-# equal to it. 128: a Prism desktop runs a compositor, session, WM, launcher
-# and greeter, then a terminal per window and each app a terminal starts.
-pub const MAX_PROCS: i32 = 128
+# equal to it. 512: a room host runs a base system of about 20 and rooms of
+# about 10 each, under procs_max (docs/SUPERVISOR.md 15.4).
+pub const MAX_PROCS: i32 = 512
 
 # The BSP's CPU index: every process's home unless the kernel placed it
 # elsewhere, and the CPU a forwarded syscall runs on.
@@ -241,6 +242,8 @@ pub struct Proc
     image_bias: u64         # added to its ELF's link-time addresses (elf_bias): 0 for a static image
     program: Option<i64>    # its use of a shared program (loader/shared.ritz program_open)
     job: u64                # its job (proc/job.ritz); 0 only before init's is set
+    account: JobAccount     # its job's counters, and its scheduler share's index
+    counted: bool           # counted in its job's live processes (proc_count_in_job)
     run: RunClock           # its time on a CPU (proc/runclock.ritz)
     io: IoBytes
     syscalls: u64           # syscalls it has made (/sys/proc/<pid>/syscalls); atomic loads and stores
@@ -272,6 +275,23 @@ var proc_rank_to_beat: [64]u32
 var proc_next_by_cpu: [64]i32
 # Ticks in a row this CPU's processes have waited.
 var proc_waited: [64]Waits
+
+# The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
+# stride share. A tick charges the running process's job SHARE_UNIT / its
+# weight; a pick takes, in the best class, the runnable job charged least,
+# and in that job the process after the one it ran last. Two busy jobs
+# weighted 3 and 1 so run three ticks to one, whatever their process counts.
+# A job that slept is charged from the class's floor, the charge of the
+# last job picked, so it is owed nothing for the time it slept.
+const SHARE_UNIT: u64 = 100000
+const SHARE_CLASSES: i64 = 3
+const SHARE_SLOTS: i64 = 64 * MAX_JOBS
+var share_charged: [SHARE_SLOTS]u64
+# The job each charge is for: a job slot reused by a new job starts afresh.
+var share_owner: [SHARE_SLOTS]u64
+# The slot each job last ran on each CPU: its round robin starts after it.
+var share_last: [SHARE_SLOTS]i32
+var share_floor: [64 * SHARE_CLASSES]u64
 
 struct Waits
     behind_service: i32     # unmarked processes, while a service ran
@@ -373,7 +393,9 @@ fn proc_free(i: i32)
     procs[i].cmdline.len = 0
     procs[i].image_bias = 0
     procs[i].program = None
+    leave_job_count(i)
     procs[i].job = 0
+    procs[i].account = JobAccount.none()
     procs[i].run = RunClock.new()
     procs[i].io = IoBytes { read: 0, written: 0 }
     atomic_store(@procs[i].syscalls, 0)
@@ -397,6 +419,12 @@ pub fn proc_table_reset()
         proc_next_by_cpu[c] = 0
         proc_waited[c] = Waits { behind_service: 0, batch: 0 }
         c = c + 1
+    for k in 0..SHARE_SLOTS
+        share_charged[k] = 0
+        share_owner[k] = 0
+        share_last[k] = -1
+    for k in 0..64 * SHARE_CLASSES
+        share_floor[k] = 0
     proc_next_pid = 2
 
 # The running process, or null before init.
@@ -590,6 +618,8 @@ pub fn proc_new_child() -> i32
     # Born into its parent's job; a spawn into another job sets it with
     # proc_set_job before the child starts.
     c.job = parent.job
+    c.account = parent.account
+    c.counted = false
     c.class = parent.class.of_child()
     c.lender = 0
     (*c).cwd = (*parent).cwd
@@ -837,6 +867,7 @@ pub fn proc_exit_current(code: i64) -> i32
         i = i + 1
     (*c).exit_code = code
     (*c).block = BLOCK_NONE
+    leave_job_count(me)
     if (*c).detached != 0 or (*c).parent < 0
         # Nobody will wait: the slot is free once the scheduler leaves it.
         proc_free(me)
@@ -943,10 +974,11 @@ struct Runnable
     service: i32
     interactive: i32
     batch: i32
+    cpu: i32
 
 impl Runnable
     fn on(cpu: i32) -> Runnable
-        var found = Runnable { service: -1, interactive: -1, batch: -1 }
+        var found = Runnable { service: -1, interactive: -1, batch: -1, cpu: cpu }
         let start: i32 = proc_last_by_cpu[cpu]
         for n in 0..MAX_PROCS
             let i: i32 = (start + n) % MAX_PROCS
@@ -956,15 +988,20 @@ impl Runnable
 
     fn note(self: @&Runnable, i: i32)
         match procs[i].class
-            Service =>
-                if self.service < 0
-                    self.service = i
-            Interactive =>
-                if self.interactive < 0
-                    self.interactive = i
-            Batch =>
-                if self.batch < 0
-                    self.batch = i
+            Service => self.service = self.sooner(self.service, i)
+            Interactive => self.interactive = self.sooner(self.interactive, i)
+            Batch => self.batch = self.sooner(self.batch, i)
+
+    # Of `held` (-1 for none) and `i`, both runnable in one class, the one
+    # whose turn comes first: its job is owed more, or in one job, it comes
+    # sooner after the one its job ran last.
+    fn sooner(self: @Runnable, held: i32, i: i32) -> i32
+        if held < 0
+            return i
+        let mine: Share = Share.of(self.cpu, i)
+        let theirs: Share = Share.of(self.cpu, held)
+        let tie: bool = mine.charged == theirs.charged
+        if mine.charged < theirs.charged or (tie and mine.wait < theirs.wait) then i else held
 
     fn any(self: @Runnable) -> bool
         self.service >= 0 or self.any_unmarked()
@@ -990,6 +1027,62 @@ impl Runnable
         if self.interactive >= 0 and not owed
             return self.interactive
         self.batch
+
+# Where slot `i`'s process stands in its job's share of one CPU.
+struct Share
+    charged: u64        # its job's charge
+    wait: i32           # slots after the one its job ran last: 0 is next
+
+impl Share
+    fn of(cpu: i32, i: i32) -> Share
+        let at: i64 = share_at(cpu, share_job(i))
+        let mine: bool = share_owner[at] == procs[i].account.job()
+        let last: i32 = if mine then share_last[at] else i
+        Share { charged: share_charge_of(at, i), wait: (i - last - 1 + MAX_PROCS) % MAX_PROCS }
+
+# The charge at `at` for slot `i`'s job: 0 when it is another job's.
+fn share_charge_of(at: i64, i: i32) -> u64
+    if share_owner[at] == procs[i].account.job() then share_charged[at] else 0
+
+# The share index of slot `i`'s job: its job table slot, the root's (0) for
+# a kernel thread.
+fn share_job(i: i32) -> i64
+    match procs[i].account.index()
+        Some(index) => if 0 <= index < MAX_JOBS then index else 0
+        None => 0
+
+fn share_at(cpu: i32, job: i64) -> i64
+    (cpu as i64) * MAX_JOBS + job
+
+fn share_floor_at(cpu: i32, class: SchedClass) -> i64
+    let rank: i64 = match class
+        Service => 0
+        Interactive => 1
+        Batch => 2
+    (cpu as i64) * SHARE_CLASSES + rank
+
+# Slot `i` was picked to run on `cpu`: its job's turn there starts after it,
+# and its class's floor rises to its job's charge.
+fn share_picked(cpu: i32, i: i32)
+    let at: i64 = share_at(cpu, share_job(i))
+    let charged: u64 = share_charge_of(at, i)
+    share_owner[at] = procs[i].account.job()
+    share_charged[at] = charged
+    share_last[at] = i
+    let floor_at: i64 = share_floor_at(cpu, procs[i].class)
+    if charged > share_floor[floor_at]
+        share_floor[floor_at] = charged
+
+# Slot `i` ran a tick on `cpu`: its job is charged for it, from no lower
+# than its class's floor.
+fn share_charge_tick(cpu: i32, i: i32)
+    let at: i64 = share_at(cpu, share_job(i))
+    let floor: u64 = share_floor[share_floor_at(cpu, procs[i].class)]
+    let charged: u64 = share_charge_of(at, i)
+    let from: u64 = if charged < floor then floor else charged
+    let weight: u64 = g_jobs.weight(procs[i].account) as u64
+    share_owner[at] = procs[i].account.job()
+    share_charged[at] = from + SHARE_UNIT / weight
 
 impl Waits
     fn service_owes_turn(self: @Waits) -> bool
@@ -1058,6 +1151,8 @@ pub fn proc_tick()
     proc_next_by_cpu[cpu] = 0
     if me >= 0
         procs[me].lender = 0
+        if is_slot_used(me)
+            share_charge_tick(cpu, me)
     let ready: Runnable = Runnable.on(cpu)
     let running: SchedClass = proc_class(me)
     let waits: @&Waits = @&proc_waited[cpu]
@@ -1102,6 +1197,8 @@ pub fn proc_set_current(slot: i32)
     if slot >= 0
         proc_last_by_cpu[cpu] = (slot + 1) % MAX_PROCS
         atomic_store(@procs[slot].last_cpu, cpu as u32)
+        if is_slot_used(slot)
+            share_picked(cpu, slot)
 
 # The running process's cwd. A NUL follows it (ptr[len] == 0).
 pub fn proc_cwd() -> StrView
@@ -1318,8 +1415,36 @@ pub fn proc_set_job(slot: i32, job: u64) -> bool
     let p: *Proc = @procs[slot]
     if proc_state(slot) != PROC_NEW and not (proc_is_init(p) and p.job == 0)
         return false
+    if p.counted
+        return false
     p.job = job
+    p.account = match g_jobs.account(job)
+        Some(acct) => acct
+        None => JobAccount.none()
     true
+
+# The account of slot `slot`'s process's job: none for a slot out of range
+# or a kernel thread.
+pub fn proc_account(slot: i32) -> JobAccount
+    if slot < 0 or slot >= MAX_PROCS
+        return JobAccount.none()
+    procs[slot].account
+
+# Count NEW slot `slot`'s process among its job's live processes, and every
+# job's above, until it exits: after proc_set_job, before proc_start. Err
+# names the job at its procs_max, and nothing is counted.
+pub fn proc_count_in_job(slot: i32) -> Result<(), AtLimit>
+    if slot < 0 or slot >= MAX_PROCS or procs[slot].counted
+        return Ok(())
+    g_jobs.charge_process(procs[slot].account)?
+    procs[slot].counted = true
+    Ok(())
+
+# Slot `i`'s process is no longer live: out of its job's count.
+fn leave_job_count(i: i32)
+    if procs[i].counted
+        g_jobs.uncharge_process(procs[i].account)
+        procs[i].counted = false
 
 # Slot `slot`'s name as a StrView (empty before a name is set).
 pub fn proc_name(slot: i32) -> StrView

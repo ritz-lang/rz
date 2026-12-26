@@ -101,7 +101,7 @@ DISPATCHED = {
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "PcmOpen", "PcmWrite", "PcmStatus", "PcmClose", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow", "WifiServe", "WifiAttach", "RadioCheck",
     "BlockKeyInstall", "BlockKeyWipe", "BlockHeaderRead", "BlockHeaderWrite", "BlockSetupFinish", "SetupAnswers", "ProfStart", "ProfStop", "ProfDrain",
-    "Reboot", "BootProgress", "TraceRead", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "ProcessAncestry", "HomeKeyLoad",
+    "Reboot", "BootProgress", "TraceRead", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "JobSetLimits", "ProcessAncestry", "HomeKeyLoad",
     "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",
     "VcpuRun", "VcpuRegs", "VcpuInject", "VmTimer", "VcpuStart", "VcpuWait", "VmIpi", "VmIdle",
     "PagerServe", "PagerFaults", "PagerGrants", "ObjectMake", "ObjectNext", "ObjectSupply",
@@ -189,7 +189,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 170, len(abi)
+    assert len(abi) == 171, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8
@@ -264,7 +264,7 @@ fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_dispatch_table(compiler, tmp_path):
-    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table",
+    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job",
                                                   "proc.runclock", "arch.x86_64.tsc_calc"]) == 0
 
 

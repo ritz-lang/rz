@@ -28,7 +28,7 @@ VMM_SRC = KERNEL_SRC / "mm" / "vmm.ritz"
 
 # vmm imports klog and io; klog imports serial. Their `asm x86_64:`
 # blocks only ritz0 parses; klog imports ritzlib.fmt.digits and ritzlib.str.
-VMM_MODULES = ["mm.vmm", "ritzlib.cpu", "mm.pmm", "sync.spin", "klog", "build_version", "ritzlib.strview", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
+VMM_MODULES = ["mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", "klog", "build_version", "ritzlib.strview", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 GIB = 1 << 30
 SIX_GIB_PAGES = 6 * GIB // 4096

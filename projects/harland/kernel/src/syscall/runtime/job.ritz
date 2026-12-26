@@ -11,6 +11,8 @@
 #   job_list(job, pids, max) -> how many processes are in `job` itself, the
 #                         first `max` of their pids written to `pids`;
 #                         needs INSPECT
+#   job_set_limits(job, mem_max, cpu_weight, procs_max) -> 0 once `job`
+#                         holds them (proc/job.ritz); needs KILL
 #   process_ancestry(pid, chain, max) -> the length of `pid`'s chain of
 #                         parents up to the root of the caller's session
 #                         (its own job and the jobs under it), the first
@@ -52,7 +54,7 @@ import fs.home_keys {
 import cap.namespace { ns_root_path }
 import syscall.errno { Errno }
 import proc.ancestry { AncestryError, Lineage, ancestry }
-import proc.job { JobTable, JobError, ROOT_JOB }
+import proc.job { JobError, JobLimits, ROOT_JOB, g_jobs }
 import proc.table {
     MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
     proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
@@ -69,8 +71,6 @@ import cap.types {
     CAP_RIGHT_TRACE,
     cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
 }
-
-var g_jobs: JobTable
 
 # Boot: only the root job, and init (the running process) in it. After
 # process_create_init made init.
@@ -218,6 +218,7 @@ fn job_errno(e: JobError) -> Errno
         JobError.Full => Errno.Again
         JobError.NoJob => Errno.Srch
         JobError.Root => Errno.Perm
+        JobError.BadLimit => Errno.Inval
 
 # job_create(parent): a new job under the one `parent` names. Its packed
 # handle, every right; Errno.Perm without CREATE, Errno.Srch for an ended
@@ -260,6 +261,29 @@ pub fn sys_job_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             Ok(_) => pass
             Err(_) => pass
     0
+
+# job_set_limits(job, mem_max, cpu_weight, procs_max): put limits on the
+# job `job` names, each charged to it and every job under it: at most
+# `mem_max` bytes of held pages (0: none), a CPU share of `cpu_weight`
+# (1..1000), at most `procs_max` live processes (0: none). A limit below
+# what the job holds refuses its next charge. KILL is the right: whoever may
+# end a job may bound it, and a job's own processes hold none on it. 0;
+# Errno.Perm without KILL, Errno.Srch for an ended job, Errno.Inval for a
+# weight out of range or a memory limit under a page.
+pub fn sys_job_set_limits_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let job: u64 = match held_job(rdi, CAP_RIGHT_KILL)
+        Ok(id) => id
+        Err(e) => return e as i64
+    if rdx > 0xFFFF_FFFF
+        return Errno.Inval as i64
+    var limits: JobLimits = JobLimits.none().with_cpu_weight(rdx as u32)
+    if rsi != 0
+        limits = limits.with_mem_max(rsi)
+    if r10 != 0
+        limits = limits.with_procs_max(r10)
+    match g_jobs.set_limits(job, limits)
+        Ok(_) => 0
+        Err(e) => job_errno(e) as i64
 
 # job_list(job, pids, max): the live processes whose job is `job` itself
 # (not its child jobs): their count, the first `max` pids written to

@@ -845,20 +845,20 @@ two rows. A service that can't be drained is ended at once on a stop.
 ### 15.4 Limits
 
 What the kernel has room for bounds how many services run at once
-(`MAX_JOBS` 64, `MAX_PROCS` 128, `PIPE_MAX` 64, 64 service names per boot).
+(`MAX_JOBS` 256, `MAX_PROCS` 512, `PIPE_MAX` 256, 64 service names per boot).
 Each running service costs a job, a pipe and two processes (its own and its
 log collector, §20.2). A start the kernel refuses for room is a crash like
 any other, and `svc status` names the resource. O7 checks the shipped set
 against these and raises what it needs. Two more bind user services (§22): 16
 home-key leases at once (`HOME_LEASES_MAX`), of which each logged-in account
-takes one more for its services job, and 64 distinct narrowed paths
+takes one more for its services job, and 256 distinct narrowed paths
 (`NS_ROOTS_MAX`).
 
-Instances (§26) are what fill these: a room host runs six to eight rooms of
-about ten processes and six pipes each before `PIPE_MAX` and `MAX_PROCS`
-bind (ROOM_HOST.md §5.3). H2 (#7178) raises `MAX_PROCS` to 512, `MAX_JOBS`
-and `PIPE_MAX` and `NS_ROOTS_MAX` to 256, and gives a job its own limits
-(§26.4), so one service can't take the tables from the rest. An instance
+Instances (§26) are what fill these. At the tables' first sizes (128
+processes, 64 jobs and pipes) a room host ran out at six to eight rooms of
+about ten processes and six pipes each (ROOM_HOST.md §5.3); at these, memory
+binds first, and a job has its own limits (§26.4), so one service can't take
+the tables from the rest. An instance
 serves no name and costs none of the 64.
 
 ## 16. Dependencies
@@ -1716,8 +1716,9 @@ capability on `svcd.admin` with `template = "<name>"`; the image's
 
 ### 26.4 Limits on a job
 
-**H2 (#7178).** Three manifest keys, on any service, kept by the kernel on
-the service's job and charged to every job above it:
+Three manifest keys, on any service, which svcd puts on the service's job
+(`JobSetLimits`, which needs KILL on it) before the program starts, kept
+by the kernel and charged to every job above it:
 
 | Key | Charged | At the limit |
 |---|---|---|
@@ -1725,14 +1726,23 @@ the service's job and charged to every job above it:
 | `cpu_weight` | none: a share | each CPU picks among the jobs with a runnable process in proportion to weight, round robin within a job |
 | `procs_max` | the job's live processes | `Spawn` returns `Again` |
 
-**Recommended (H-D2, #7228): the faulting process ends, not its job.** An
+**Decided (H-D2): the faulting process ends, not its job.** An
 agent's build that runs out of memory recovers by building with fewer
 jobs; ending the room would lose its session. When the process ended is the
 service's first, svcd counts a crash with reason `memory` (§5.3). Either
 way the job's limit keeps it from any other job's memory.
 
+A page is charged when a demand fault gives it a frame, and that fault is
+the one a limit refuses; the kernel's own maps for a process (its program at
+spawn) are charged and never refused, so its next fault past the limit
+ends it. A syscall's touch of a user buffer past the limit fails the
+syscall `NoMem` and ends the process at its return to user.
+
 `/sys/job/<id>/` gives `mem_bytes`, `mem_max`, `cpu_ns`, `procs` and
-`oom_kills`, and `svc status` prints them and the last limit hit.
+`oom_kills`. `svc status SERVICE` prints them on one line with how the last
+run ended (`last_exit 137 memory` for a run ended at the limit: exit 137
+and a kill counted on its job) and the last limit hit
+(`tools/test_job_limits_boot.sh`).
 
 ### 26.5 The `net` kind
 
