@@ -1,0 +1,145 @@
+# test/test_bare_layout.ritz - a bare repository in the one layout every
+# command uses.
+#
+# `discover_layout` finds a bare repository as a git directory that is its
+# own root, as git finds one; `repository_at` looks at a single directory
+# for a shared clone's source, and one that leads nowhere is refused as git
+# refuses it; `RefLogging` says which fetched moves a repository logs, by
+# whether it is bare.
+
+import ritzlib.fs { mkdir, path_exists, path_join, real_path }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, expect_write }
+
+import lib.repo { Layout, discover_layout, init_bare_repository, repository_at }
+
+import src.fetch_store { FetchMode, RefLogging }
+
+import test.support.history { served_history }
+import test.support.twin { deckard_try, git_ok }
+
+const DIR_MODE: i32 = 493          # 0755
+const EXIT_FATAL: i32 = 128
+
+# The real path of `path`, which must be there.
+[[test_helper]]
+fn real(path: StrView) -> String
+    match real_path(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the path is there"
+            string_new()
+
+# A bare repository made by deckard under a fresh root, as a real path.
+[[test_helper]]
+fn made_bare(name: StrView) -> String
+    let root: String = served_history(name)
+    let bare: String = path_join(root.as_view(), "made.git")
+    match init_bare_repository(bare.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bare repository is made"
+    real(bare.as_view())
+
+[[test]]
+fn test_discover_layout_finds_a_bare_repository_as_its_own_git_directory() -> i32
+    let bare: String = made_bare("deckard-bare-layout")
+    let refs: String = path_join(bare.as_view(), "refs")
+    let ask: [3]StrView = ["rev-parse", "--absolute-git-dir", "--is-bare-repository"]
+    let said: Captured = git_ok(refs.as_view(), @ask)
+    var want: String = string_new()
+    format_into(@&want, "{bare.as_view()}\ntrue\n")
+    assert strview_from_bytes(said.output()).eq(want.as_view()), "git finds it from inside"
+    match discover_layout(refs.as_view())
+        Ok(layout) =>
+            assert layout.is_bare(), "it is bare"
+            assert not layout.is_linked(), "and not a linked worktree"
+            assert layout.git_dir().eq(bare.as_view()), "its git directory is itself"
+            assert layout.common_dir().eq(bare.as_view()), "and so is the shared one"
+            assert layout.worktree().eq(bare.as_view()), "the worktree stands for itself"
+        Err(_) =>
+            assert false, "deckard finds it from inside"
+    0
+
+[[test]]
+fn test_discover_layout_of_a_worktree_is_not_bare() -> i32
+    let root: String = served_history("deckard-bare-layout-worktree")
+    let src: String = path_join(root.as_view(), "src")
+    match discover_layout(src.as_view())
+        Ok(layout) =>
+            assert not layout.is_bare(), "a worktree's repository is not bare"
+        Err(_) =>
+            assert false, "the worktree is found"
+    0
+
+[[test]]
+fn test_repository_at_looks_at_one_directory_only() -> i32
+    let bare: String = made_bare("deckard-bare-repository-at")
+    let root: String = served_history("deckard-bare-repository-at-src")
+    let src: String = path_join(root.as_view(), "src")
+    let inside: String = path_join(src.as_view(), "nested-7179")
+    match mkdir(inside.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the nested directory is made"
+    let of_bare: Option<Layout> = repository_at(bare.as_view()).unwrap_or(None)
+    let of_src: Option<Layout> = repository_at(src.as_view()).unwrap_or(None)
+    let of_inside: Option<Layout> = repository_at(inside.as_view()).unwrap_or(None)
+    match of_bare
+        Some(layout) =>
+            assert layout.is_bare(), "a bare repository is one"
+        None =>
+            assert false, "a bare repository is one"
+    match of_src
+        Some(layout) =>
+            assert not layout.is_bare(), "a worktree is one, not bare"
+        None =>
+            assert false, "a worktree is one"
+    assert of_inside.is_none(), "a directory inside a worktree is none: nothing walks up"
+    0
+
+[[test]]
+fn test_ref_logging_follows_the_mode_and_the_repository() -> i32
+    let update: RefLogging = RefLogging.of(FetchMode.Update, false)
+    let update_bare: RefLogging = RefLogging.of(FetchMode.Update, true)
+    let clone: RefLogging = RefLogging.of(FetchMode.Clone, false)
+    let clone_bare: RefLogging = RefLogging.of(FetchMode.Clone, true)
+    let worktree_kind: bool = match update
+        Worktree => true
+        _ => false
+    let bare_kind: bool = match update_bare
+        Bare => true
+        _ => false
+    let clone_off: bool = match clone
+        Off => true
+        _ => false
+    let clone_bare_off: bool = match clone_bare
+        Off => true
+        _ => false
+    assert worktree_kind, "a fetch into a worktree's repository logs by kind of ref"
+    assert bare_kind, "a fetch into a bare one logs only refs with a log"
+    assert clone_off, "a clone writes its own logs"
+    assert clone_bare_off, "a bare clone too"
+    0
+
+[[test]]
+fn test_clone_shared_says_a_broken_source_does_not_exist() -> i32
+    let root: String = served_history("deckard-bare-shared-broken")
+    let source: String = path_join(root.as_view(), "broken")
+    match mkdir(source.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the source directory is made"
+    let git_file: String = path_join(source.as_view(), ".git")
+    expect_write(git_file.as_view(), "not a gitdir line\n")
+    let args: [4]StrView = ["clone", "--shared", "broken", "copy"]
+    let said: Captured = deckard_try(root.as_view(), @args)
+    # git 2.53 and 2.56 alike: the source as typed, before `Cloning into`.
+    let want: StrView = "fatal: repository 'broken' does not exist\n"
+    assert said.status.exit_code == EXIT_FATAL, "the clone fails"
+    assert strview_from_bytes(said.output()).eq(want), "as git says of a source it cannot open"
+    let copy: String = path_join(root.as_view(), "copy")
+    assert not path_exists(copy.as_view()), "nothing is made"
+    0

@@ -524,8 +524,9 @@ repository, `git fsck --strict` on each result.
 first milestones need `init`, `add`, `rm`, `status`, `commit`,
 `checkout`/`switch`, `branch`, `tag`, `log`, `diff`/`show`, `hash-object`,
 `cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
-`remote`, `clone`, `fetch`, `pull`, `push`, `worktree`. The network commands run through
-the function each platform's entry gives `run_cli`: `src/main.ritz` runs them
+`remote`, `clone`, `fetch`, `pull`, `push`, `ls-remote`, `worktree`. The
+network commands run through the function each platform's entry gives
+`run_cli`: `src/main.ritz` runs them
 over Linux's connections (`lib/transport/connect.ritz`), and
 `src/main_harland.ritz` over Harland's (`lib/transport/harland_connect.ritz`:
 libnet's TCP through netd, resolvd's DNS, TLS over the stream, and ssh
@@ -536,6 +537,34 @@ A fetch that deepens (`clone --depth`/`--shallow-since`, `fetch --depth`,
 `--unshallow`) wants every fetched tip, present or not, and writes the
 boundary the server answers before any ref moves; `--depth` implies
 `--single-branch`, whose refspec names only the branch it took, as git's.
+
+A room host checks the monorepo out once per host and once more per room
+(`projects/indium/docs/ROOM_HOST.md` §7). `clone --bare` makes the mirror:
+the directory is the git directory, every branch is fetched under its own
+name, and a fetch of `+refs/heads/*:refs/heads/*` refreshes it.
+`clone --shared --no-checkout` makes a room: no object is copied,
+`objects/info/alternates` names the mirror's objects directory, the refs are
+written as a clone's fetch maps them (`src/clone_head.ritz` points HEAD),
+and `switch -c` with no index yet writes every file, git's first checkout.
+`lib/odb/alternates.ritz` reads the alternates, relative or absolute, to
+git's nesting depth; `ObjectDb` searches them last for every read, prefix and
+count, `fsck` checks their objects too, and new objects are written only in
+the room's own store, so a room needs only read on the mirror. A shared
+clone's source may be a main or linked worktree or a bare repository
+(`repository_at`): the alternate names its shared directory's objects.
+
+A bare repository is found by the one discovery every command uses
+(`discover_layout`): a directory with no `.git` that is a git directory
+itself gives a `Layout` whose worktree, own directory and shared directory
+are that directory, marked bare. What bare support covers, and what it does
+not:
+
+| Covered | Not covered |
+|---|---|
+| `clone --bare`, and `fetch` into the bare repository, which logs a move only of a ref that already has a reflog (core.logAllRefUpdates' default for a bare repository) | `init --bare`; `clone --mirror` (all refs, `remote.origin.mirror`) |
+| the read commands (`log`, `show`, `cat-file`, `merge-base`, `rev-parse`-style names, `fsck`, `gc`) and `ls-remote`, `push` from it | a bare repository's linked worktrees (`worktree add` from one), listed under "Linked worktrees" |
+| `core.bare` read first, the discovery's answer when it is unset | `GIT_DIR` and `--git-dir`, which name a git directory without discovery |
+| `add`, `status`, `commit`, `checkout`, `switch`, `rm`, `merge`, `cherry-pick`, `rebase`, `pull` refuse with git's `this operation must be run in a work tree` | other commands that write the worktree are not checked one by one |
 
 ## 2. Ownership and memory
 
@@ -658,7 +687,7 @@ the command, `test/test_pathsafe.ritz` for the rule):
 | `.gitmodules`, in any of those spellings, as a symlink (CVE-2018-11235 hardening) | refused for a symlink entry: git reads the file from the worktree | `test_checkout_refuses_symlinked_gitmodules`, `test_pathsafe_refuses_symlinked_gitmodules` |
 | a symlink that points out of the worktree, then a write through it (CVE-2021-21300, CVE-2022-39253) | a name listed twice is refused; a non-directory where a parent goes is refused; every write walks with `O_NOFOLLOW` | `test_checkout_refuses_symlink_then_write_through`, `test_checkout_refuses_write_through_a_planted_symlink` |
 | two entries that collide only by case | reject when `core.ignorecase` is set | `test_checkout_rejects_case_collision` |
-| a repository whose `.git` belongs to another user (CVE-2022-24765) | refuse unless the path is in `safe.directory` | `test_open_rejects_foreign_owner` |
+| a repository whose `.git` belongs to another user (CVE-2022-24765) | **not yet checked** (open #7290): discovery, a `.git` file and `commondir` reach a repository whatever its owner, and its config can name a command (`core.editor`, `core.sshCommand`, `credential.helper`). The rule to come: refuse unless the path is in `safe.directory` | none yet |
 | a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error; a helper value holding a control byte is refused by its key | `test_url_rejects_control_bytes`, `test_http_credential_is_sent_and_never_described`, `test_credential_helpers_refuse_a_control_byte_and_never_name_it` |
 | an inflate or delta "bomb" | every declared size checked against its cap before allocating | `test_object_size_cap`, `test_pack_length_caps` |
 | an unknown repository format version or extension | refuse the repository rather than guess | `test_open_rejects_unknown_extension` |
@@ -782,20 +811,23 @@ With the network out of the way the clone is 5x git's time, past the 2x
 ceiling for a local clone; the memory is within it.
 
 Measured on the Harland guest, `projects/harland/tools/test_deckard_monorepo_boot.sh`
-(the monorepo at 8f152773a, 97 MiB of objects, 12,878 files, served by
-`git http-backend` over verified HTTPS; debug OS image under ritz1, `-m 2G`,
-KVM on skronk-3, `/home` a Goliath pool on a 4G disk, 2026-12-19, one run).
-Memory is the kernel's own count: `/sys/mem/total_pages` less
-`/sys/mem/low_water`, the fewest pages free at once since boot, read after each
-step; 389 MiB were in use before the clone.
+(the monorepo at 6a13f283f, 95 MiB of objects, served by `git http-backend`
+over verified HTTPS; debug OS image under ritz1, `-m 2G`, KVM on huburght,
+`/home` a Goliath pool on a 4G disk, 2026-12-26, one run). Memory is the
+kernel's own count: `/sys/mem/total_pages` less `/sys/mem/low_water`, the
+fewest pages free at once since boot, read after each step; 180 MiB were in
+use before the mirror clone.
 
 | Command | wall | in use at peak |
 |---|---|---|
-| `deckard clone https://.../rz.git /home/rz` | 455.7 s | 706 MiB (+317 MiB) |
-| `deckard -C /home/rz fsck` | 278.4 s | 860 MiB (+471 MiB) |
-| `deckard -C /home/rz status --short` | 15.8 s | |
+| `deckard clone --bare https://.../rz.git /home/mirror.git` | 78.5 s | 850 MiB (+670 MiB) |
+| `deckard clone --shared --no-checkout` + `switch -c room <base>` | 62.0 s | 850 MiB |
+| `deckard -C /home/room fsck` (the mirror's objects included) | 66.3 s | |
+| `deckard -C /home/room status --short` | 22.9 s | |
 
-The checkout matches git's clone of the same mirror path for path: bytes,
+On 2026-12-19 (skronk-3, a plain `deckard clone` into `/home/rz`) the clone
+took 455.7 s, its fsck 278.4 s. The room's checkout matches git's clone of
+the same commit path for path: bytes,
 type, mode and symlink target, against git under umask 0 (Harland has no
 umask, so a file gets exactly the mode git's tree gives it).
 

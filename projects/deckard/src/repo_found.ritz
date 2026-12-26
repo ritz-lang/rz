@@ -1,0 +1,110 @@
+# repo_found: the repository around the current directory, found without
+# opening any of its stores, and the error a read-side command gives.
+# src.objects re-exports both.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
+import lib.index { Index }
+import lib.object.id { HashKind }
+import lib.object.object { ObjectError, ObjectKind }
+import lib.odb.store { OdbError }
+import lib.refs.error { RefError }
+import lib.repo { Layout, RepoError, discover_layout_here }
+
+const OBJ_CONFIG_FILE: StrView = "config"
+
+# Why a read-side command could not open the repository or a name in it.
+pub enum DbError
+    Repo(RepoError)             # the current directory is in no repository
+    Io(Errno)                   # a file or directory could not be read
+    Config(ConfigError)         # the repository's config is malformed
+    BadIndex(String)            # the worktree's index is malformed
+    Odb(OdbError)               # the object store failed
+    Object(ObjectError)         # an object body did not parse
+    Ref(RefError)               # a ref read failed
+    UnknownFormat(String)       # `extensions.objectFormat` is not ours
+    BadRevision(String)         # a revision name is not one git writes
+    AmbiguousRevision(String)   # an abbreviated id names several objects
+    MissingRevision(String)     # nothing names this revision
+    NoSuchParent                # a `~N`/`^N` step leaves the commit's parents
+    NotACommit                  # a revision names a blob or a tree
+    UnexpectedKind(ObjectKind)  # the object is not the kind the caller needs
+    MissingPath(String, String) # `<rev>:<path>`: the path, the revision
+
+impl DbError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: DbError) -> String
+        var out: String = string_new()
+        match self
+            Repo(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) => format_into(@&out, "{e.message()}")
+            Config(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            BadIndex(why) => format_into(@&out, "{why.as_view()}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Object(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Ref(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            UnknownFormat(kind) =>
+                format_into(@&out, "unsupported object format `{kind.as_view()}`")
+            BadRevision(text) => format_into(@&out, "`{text.as_view()}` is not a revision")
+            AmbiguousRevision(text) => format_into(@&out, "`{text.as_view()}` is ambiguous")
+            MissingRevision(text) => format_into(@&out, "bad revision `{text.as_view()}`")
+            NoSuchParent => format_into(@&out, "the revision has no such parent")
+            NotACommit => format_into(@&out, "the revision is not a commit")
+            UnexpectedKind(kind) =>
+                let word: StrView = kind.name()
+                format_into(@&out, "the object is a {word}, not the kind needed")
+            MissingPath(path, rev) =>
+                format_into(@&out, "path '{path.as_view()}' does not exist in '{rev.as_view()}'")
+        out
+
+# The layout of the repository containing the current directory. Opens
+# nothing, so it finds a repository whose stores are damaged.
+pub fn discover_here() -> Result<Layout, DbError>
+    match discover_layout_here()
+        Ok(layout) => Ok(layout)
+        Err(e) => Err(DbError.Repo(e))
+
+# The object hash the repository at `layout` records: the one
+# `extensions.objectFormat` names in its shared config, SHA-1 when absent.
+pub fn hash_kind_of(layout: @Layout) -> Result<HashKind, DbError>
+    read_kind(layout.common_dir())
+
+fn read_kind(common: StrView) -> Result<HashKind, DbError>
+    var config: ConfigSet = config_set_new()
+    let path: String = path_join(common, OBJ_CONFIG_FILE)
+    match config.load_optional(ConfigLevel.Repo, path.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(DbError.Config(e))
+    match config.get_string("extensions.objectFormat")
+        Some(value) =>
+            if value.eq("sha256")
+                Ok(HashKind.Sha256)
+            else if value.eq("sha1")
+                Ok(HashKind.Sha1)
+            else
+                Err(DbError.UnknownFormat(string_from(value)))
+        None => Ok(HashKind.Sha1)
+
+# The index at `git_dir/index`; an absent file is an empty version 2 index.
+pub fn load_index(git_dir: StrView, kind: HashKind) -> Result<Index, DbError>
+    match Index.load(git_dir, kind)
+        Ok(index) => Ok(index)
+        Err(e) =>
+            match e
+                Io(errno) => Err(DbError.Io(errno))
+                Malformed(inner) => Err(DbError.BadIndex(inner.describe()))

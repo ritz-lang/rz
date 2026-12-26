@@ -3,15 +3,21 @@
 # Loose objects are read first, then the packs, the order git uses, so a
 # caller never chooses a store. A loose read that fails for any reason but
 # absence is returned as it is: a corrupt loose object is not hidden by a
-# good packed copy.
+# good packed copy. The directories `objects/info/alternates` names
+# (lib.odb.alternates) are read last, each loose then packed; new objects
+# are written only to the repository's own loose store.
 
-import ritzlib.gvec { Vec }
+import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, decode_object }
+import lib.odb.alternates { alternate_dirs }
 import lib.odb.loose { LooseStore }
 import lib.odb.packed { PackedStore }
 import lib.odb.remembered { Remembered }
@@ -19,27 +25,45 @@ import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.idx { PrefixError, combine_prefix_matches }
 import lib.shallow { ShallowSet }
 
-# The loose and packed stores under one `.git` directory, and the shallow
-# boundary its history walks stop at.
+const OBJECTS_DIR: StrView = "objects"
+
+# The loose and packed stores of an objects directory another repository's
+# alternates name.
+struct Borrowed
+    loose: LooseStore
+    packed: PackedStore
+
+# The loose and packed stores under one `.git` directory, those it borrows,
+# and the shallow boundary its history walks stop at.
 pub struct ObjectDb
     loose: LooseStore
     packed: PackedStore
+    borrowed: Vec<Borrowed>         # the alternates, in the order they are searched
     shallow: ShallowSet
     remembered: Remembered          # objects a checkout already resolved; empty until adopted
 
 impl ObjectDb
-    # Open the stores under `git_dir` and read its shallow boundary. Err when
-    # the loose objects directory is absent, a pack or index cannot be
+    # Open the stores under `git_dir` and those its alternates name, and
+    # read its shallow boundary. Err when the loose objects directory is
+    # absent, the alternates cannot be read, a pack or index cannot be
     # opened, or `shallow` cannot be read.
     pub fn open(git_dir: StrView, kind: HashKind) -> Result<ObjectDb, OdbError>
         let loose: LooseStore = LooseStore.open(git_dir, kind)?
         let packed: PackedStore = PackedStore.open(git_dir, kind)?
+        let objects: String = path_join(git_dir, OBJECTS_DIR)
+        let dirs: Vec<String> = alternate_dirs(objects.as_view())?
+        var borrowed: Vec<Borrowed> = vec_new<Borrowed>()
+        for i in 0..dirs.len()
+            let dir: StrView = dirs[i].as_view()
+            let loose_dir: LooseStore = LooseStore.at(dir, kind)?
+            borrowed.push(Borrowed { loose: loose_dir, packed: PackedStore.at(dir, kind)? })
         let shallow: ShallowSet = match ShallowSet.read(git_dir, kind)
             Ok(value) => value
             Err(e) => return Err(OdbError.Shallow(e))
         Ok(ObjectDb {
             loose: loose,
             packed: packed,
+            borrowed: borrowed,
             shallow: shallow,
             remembered: Remembered.new()
         })
@@ -57,14 +81,22 @@ impl ObjectDb
     pub fn loose(self: @ObjectDb) -> @LooseStore
         @self.loose
 
-    # Every id the open packs name.
+    # Every id the open packs name, the borrowed ones' included.
     pub fn packed_ids(self: @ObjectDb) -> Vec<ObjectId>
-        self.packed.object_ids()
+        var ids: Vec<ObjectId> = self.packed.object_ids()
+        for i in 0..self.borrowed.len()
+            let more: Vec<ObjectId> = self.borrowed[i].packed.object_ids()
+            ids.push_span(span_from_vec<ObjectId>(@more))
+        ids
 
     # How many objects the stores hold, counted as git counts them for its
-    # abbreviation length: each pack's objects and each loose file.
+    # abbreviation length: each pack's objects and each loose file, the
+    # borrowed ones' included.
     pub fn object_count(self: @ObjectDb) -> i64
-        self.packed.object_count() + self.loose.count()
+        var total: i64 = self.packed.object_count() + self.loose.count()
+        for i in 0..self.borrowed.len()
+            total += self.borrowed[i].packed.object_count() + self.borrowed[i].loose.count()
+        total
 
     # The one object whose id starts with `prefix`, loose or packed, or None
     # when no store holds one; an object in several stores is one match. Err
@@ -73,7 +105,28 @@ impl ObjectDb
     pub fn resolve_prefix(self: @ObjectDb, prefix: StrView) -> Result<Option<ObjectId>, PrefixError>
         let packed: Option<ObjectId> = self.packed.resolve_prefix(prefix)?
         let loose: Option<ObjectId> = self.loose.resolve_prefix(prefix)?
-        combine_prefix_matches(packed, loose)
+        var found: Option<ObjectId> = combine_prefix_matches(packed, loose)?
+        for i in 0..self.borrowed.len()
+            let other: @Borrowed = @self.borrowed[i]
+            found = combine_prefix_matches(found, other.packed.resolve_prefix(prefix)?)?
+            found = combine_prefix_matches(found, other.loose.resolve_prefix(prefix)?)?
+        Ok(found)
+
+    # Decode `id` from the borrowed stores, in their search order.
+    fn read_borrowed(self: @ObjectDb, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        for i in 0..self.borrowed.len()
+            let other: @Borrowed = @self.borrowed[i]
+            match other.loose.read(id, buf)
+                Ok(obj) => return Ok(obj)
+                Err(reason) =>
+                    if not missed(@reason)
+                        return Err(reason)
+            match other.packed.read(id, buf)
+                Ok(obj) => return Ok(obj)
+                Err(reason) =>
+                    if not missed(@reason)
+                        return Err(reason)
+        Err(OdbError.NotFound(id))
 
 # Copy `id` from `remembered` into `buf` when it was kept. True means `buf`
 # holds the framed object and the caller should decode it. A decode that
@@ -85,8 +138,8 @@ fn remembered_into(remembered: @Remembered, id: ObjectId, buf: @&ObjectBuf) -> b
             true
         None => false
 
-# True when a loose read found nothing, so the packs are worth trying.
-fn loose_missed(e: @OdbError) -> bool
+# True when a read found nothing, so the next store is worth trying.
+fn missed(e: @OdbError) -> bool
     match e
         NotFound(_) => true
         _ => false
@@ -94,15 +147,20 @@ fn loose_missed(e: @OdbError) -> bool
 impl ObjectStore for ObjectDb
     fn read(self: @ObjectDb, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
         match self.loose.read(id, buf)
-            Ok(obj) => Ok(obj)
+            Ok(obj) => return Ok(obj)
             Err(reason) =>
-                if not loose_missed(@reason)
+                if not missed(@reason)
                     return Err(reason)
-                if remembered_into(@self.remembered, id, buf)
-                    match decode_object(buf.view())
-                        Ok(obj) => return Ok(obj)
-                        Err(_) => pass
-                self.packed.read(id, buf)
+        if remembered_into(@self.remembered, id, buf)
+            match decode_object(buf.view())
+                Ok(obj) => return Ok(obj)
+                Err(_) => pass
+        match self.packed.read(id, buf)
+            Ok(obj) => return Ok(obj)
+            Err(reason) =>
+                if not missed(@reason)
+                    return Err(reason)
+        self.read_borrowed(id, buf)
 
     fn contains(self: @ObjectDb, id: ObjectId) -> Result<bool, OdbError>
         let present: bool = self.loose.contains(id)?
@@ -110,7 +168,18 @@ impl ObjectStore for ObjectDb
             return Ok(true)
         if self.remembered.find(id).is_some()
             return Ok(true)
-        self.packed.contains(id)
+        let packed: bool = self.packed.contains(id)?
+        if packed
+            return Ok(true)
+        for i in 0..self.borrowed.len()
+            let other: @Borrowed = @self.borrowed[i]
+            let loose: bool = other.loose.contains(id)?
+            if loose
+                return Ok(true)
+            let in_pack: bool = other.packed.contains(id)?
+            if in_pack
+                return Ok(true)
+        Ok(false)
 
     fn is_shallow(self: @ObjectDb, id: ObjectId) -> bool
         self.shallow.has(id)

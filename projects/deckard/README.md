@@ -50,7 +50,12 @@
 #     deckard -C <dir> ...              run as if started in <dir>
 #     deckard remote [-v|add|rm|get-url|set-url]  the configured remotes
 #     deckard clone [--depth <n>] [--shallow-since <date>] [--[no-]single-branch]
-#                   [-b <branch>] <url> [<dir>]  copy a remote over http(s) or ssh
+#                   [-b <branch>] [--bare] <url> [<dir>]  copy a remote over http(s) or ssh
+#     deckard clone --shared [--no-checkout] <path> [<dir>]  borrow a local
+#                                       repository's objects (alternates)
+#     deckard ls-remote [--heads] [--tags] [<remote> [<pattern>...]]
+#     deckard merge-base [--all | --is-ancestor] <commit> <commit>
+#     deckard show <rev>:<path>         a blob's bytes or a tree's names
 #     deckard fetch [-u] [--depth <n> | --shallow-since <date> | --unshallow]
 #                   [<remote>] [<refspec>...]   download refs and objects
 #     deckard pull [--rebase] [<remote> ...]      fetch, then merge or rebase

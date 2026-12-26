@@ -11,29 +11,25 @@
 # which a linked worktree shares (lib.repo's `Layout`). The `RefStore` takes
 # each ref from the right one of the two.
 
-import ritzlib.errno { Errno }
-import ritzlib.fs { path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
 import lib.index { Index }
 import lib.object.commit { CommitObject, parse_commit }
 import lib.object.id { HashKind, ObjectId }
-import lib.object.object { Object, ObjectError, ObjectKind }
+import lib.object.object { Object, ObjectKind }
 import lib.object.tag { TagObject, parse_tag }
 import lib.object.tree { FileMode, Tree, parse_tree }
 import lib.odb.db { ObjectDb }
 import lib.odb.remembered { Remembered }
-import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.odb.store { ObjectBuf, ObjectStore }
 import lib.refs { HEAD_NAME, NamedRef, RefStore, previous_checkout, previous_count, refs_named }
-import lib.refs.error { RefError }
-import lib.repo { Layout, RepoError, discover_layout_here }
+import lib.repo { Layout }
 
-const OBJ_CONFIG_FILE: StrView = "config"
+pub import src.repo_found { DbError, discover_here, hash_kind_of, load_index }
 
 # git's short spelling of HEAD.
 const OBJ_AT: StrView = "@"
@@ -46,57 +42,6 @@ const OBJ_MIN_PREFIX: i64 = 4
 
 # How many annotated tags a revision may hide behind before it is suspect.
 const OBJ_MAX_TAG_DEPTH: i64 = 8
-
-# Why a read-side command could not open the repository or a name in it.
-pub enum DbError
-    Repo(RepoError)             # the current directory is in no repository
-    Io(Errno)                   # a file or directory could not be read
-    Config(ConfigError)         # the repository's config is malformed
-    BadIndex(String)            # the worktree's index is malformed
-    Odb(OdbError)               # the object store failed
-    Object(ObjectError)         # an object body did not parse
-    Ref(RefError)               # a ref read failed
-    UnknownFormat(String)       # `extensions.objectFormat` is not ours
-    BadRevision(String)         # a revision name is not one git writes
-    AmbiguousRevision(String)   # an abbreviated id names several objects
-    MissingRevision(String)     # nothing names this revision
-    NoSuchParent                # a `~N`/`^N` step leaves the commit's parents
-    NotACommit                  # a revision names a blob or a tree
-    UnexpectedKind(ObjectKind)  # the object is not the kind the caller needs
-
-impl DbError
-    # One sentence naming the failure, for a command's fatal message.
-    pub fn describe(self: DbError) -> String
-        var out: String = string_new()
-        match self
-            Repo(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            Io(e) => format_into(@&out, "{e.message()}")
-            Config(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            BadIndex(why) => format_into(@&out, "{why.as_view()}")
-            Odb(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            Object(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            Ref(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            UnknownFormat(kind) =>
-                format_into(@&out, "unsupported object format `{kind.as_view()}`")
-            BadRevision(text) => format_into(@&out, "`{text.as_view()}` is not a revision")
-            AmbiguousRevision(text) => format_into(@&out, "`{text.as_view()}` is ambiguous")
-            MissingRevision(text) => format_into(@&out, "bad revision `{text.as_view()}`")
-            NoSuchParent => format_into(@&out, "the revision has no such parent")
-            NotACommit => format_into(@&out, "the revision is not a commit")
-            UnexpectedKind(kind) =>
-                let word: StrView = kind.name()
-                format_into(@&out, "the object is a {word}, not the kind needed")
-        out
 
 # A repository opened for reading, from one of its worktrees.
 pub struct Repo
@@ -224,13 +169,35 @@ impl Repo
 
     # The object a revision names. A bare name is not peeled, so an
     # annotated tag's name gives the tag object, as `git rev-parse` gives
-    # it; a name with `~N` or `^N` steps is `resolve_rev`'s commit.
+    # it; a name with `~N` or `^N` steps is `resolve_rev`'s commit; and
+    # `<rev>:<path>` is the entry `resolve_tree_path` finds.
     pub fn resolve_object(self: @&Repo, text: StrView) -> Result<ObjectId, DbError>
+        let colon: i64 = text.find_byte(':')
+        if colon < text.len
+            let entry: Flat = self.resolve_tree_path(text.take(colon), text.skip(colon + 1))?
+            return Ok(entry.id)
         if text.find_byte('~') < text.len or text.find_byte('^') < text.len
             return self.resolve_rev(text)
         if text.is_empty()
             return Err(DbError.BadRevision(string_from(text)))
         self.resolve_base(text)
+
+    # The entry at `path` in the tree of the commit `rev` names, tags peeled:
+    # `<rev>:<path>`. An empty path, or one of only slashes, is the tree
+    # itself. Err(MissingPath) when the tree holds nothing at `path`; an
+    # empty `rev` (git's index form) is Err(BadRevision).
+    pub fn resolve_tree_path(self: @&Repo, rev: StrView, path: StrView) -> Result<Flat, DbError>
+        if rev.is_empty()
+            return Err(DbError.BadRevision(string_from(rev)))
+        let commit_id: ObjectId = self.resolve_rev(rev)?
+        var buf: ObjectBuf = ObjectBuf.new()
+        let commit: CommitObject = self.commit(commit_id, @&buf)?
+        var trimmed: StrView = path
+        while trimmed.ends_with("/")
+            trimmed = trimmed.take(trimmed.len - 1)
+        match self.lookup_path(commit.tree(), trimmed)?
+            Some(entry) => Ok(entry)
+            None => Err(DbError.MissingPath(string_from(path), string_from(rev)))
 
     # The commit `id` names after following annotated tags.
     pub fn peel_commit(self: @&Repo, id: ObjectId) -> Result<ObjectId, DbError>
@@ -473,43 +440,6 @@ fn is_hex(text: StrView) -> bool
 
 fn is_full_id(text: StrView, kind: HashKind) -> bool
     text.len == kind.hex_len()
-
-# The layout of the repository containing the current directory. Opens
-# nothing, so it finds a repository whose stores are damaged.
-pub fn discover_here() -> Result<Layout, DbError>
-    match discover_layout_here()
-        Ok(layout) => Ok(layout)
-        Err(e) => Err(DbError.Repo(e))
-
-# The object hash the repository at `layout` records: the one
-# `extensions.objectFormat` names in its shared config, SHA-1 when absent.
-pub fn hash_kind_of(layout: @Layout) -> Result<HashKind, DbError>
-    read_kind(layout.common_dir())
-
-fn read_kind(common: StrView) -> Result<HashKind, DbError>
-    var config: ConfigSet = config_set_new()
-    let path: String = path_join(common, OBJ_CONFIG_FILE)
-    match config.load_optional(ConfigLevel.Repo, path.as_view())
-        Ok(_) => pass
-        Err(e) => return Err(DbError.Config(e))
-    match config.get_string("extensions.objectFormat")
-        Some(value) =>
-            if value.eq("sha256")
-                Ok(HashKind.Sha256)
-            else if value.eq("sha1")
-                Ok(HashKind.Sha1)
-            else
-                Err(DbError.UnknownFormat(string_from(value)))
-        None => Ok(HashKind.Sha1)
-
-# The index at `git_dir/index`; an absent file is an empty version 2 index.
-pub fn load_index(git_dir: StrView, kind: HashKind) -> Result<Index, DbError>
-    match Index.load(git_dir, kind)
-        Ok(index) => Ok(index)
-        Err(e) =>
-            match e
-                Io(errno) => Err(DbError.Io(errno))
-                Malformed(inner) => Err(DbError.BadIndex(inner.describe()))
 
 # git's default abbreviation: half the bits its object count suggests, and
 # never below the fallback.

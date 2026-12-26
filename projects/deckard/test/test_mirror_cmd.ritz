@@ -1,0 +1,468 @@
+# test/test_mirror_cmd.ritz - a bare mirror and the shared clones that
+# borrow its objects, twin tests against git.
+#
+# A room's checkout is a bare mirror (`clone --bare`, refreshed by a fetch
+# of `+refs/heads/*:refs/heads/*`) and a `clone --shared --no-checkout` of
+# it whose `objects/info/alternates` names the mirror's objects, then
+# `switch -c <room> <sha>`. Each step runs under deckard and under git on
+# the same history and must leave the same refs, config and files; git must
+# read what deckard wrote (`git fsck --strict`) and deckard what git wrote.
+# The plumbing a spawn asks of the mirror runs here too: `merge-base
+# --is-ancestor`, `show <rev>:<path>` and `ls-remote`.
+
+import ritzlib.fs { mkdir, path_exists, path_join, read_file, real_path, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.odb.alternates { alternate_dirs }
+import lib.odb.db { ObjectDb }
+import lib.odb.store { ObjectBuf, ObjectStore }
+import lib.repo { init_bare_repository, is_git_dir }
+
+import test.support.daemon { DaemonServed, serve_daemon }
+import test.support.history { advance_upstream, commit_file, served_history }
+import test.support.twin { Twin, deckard_ok, deckard_try, git_ok, git_try }
+import test.support.twin { same_git_answer, same_git_file, same_worktree_file }
+
+const EXIT_FATAL: i32 = 128
+const EXIT_NOT_ANCESTOR: i32 = 1
+const HEADS_MIRROR: StrView = "+refs/heads/*:refs/heads/*"
+const DIR_MODE: i32 = 493          # 0755
+
+# True when both printed the same bytes and exited the same.
+[[test_helper]]
+fn same_run(ours: @Captured, theirs: @Captured) -> bool
+    let same: bool = buf_eq(ours.output(), theirs.output())
+    if not same
+        eprint("deckard printed:\n{strview_from_bytes(ours.output())}")
+        eprint("git printed:\n{strview_from_bytes(theirs.output())}")
+    same and ours.status.exit_code == theirs.status.exit_code
+
+# `args` run by deckard in `twin.ours` and by git in `twin.theirs`.
+[[test_helper]]
+fn same_command(twin: @Twin, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    same_run(@ours, @theirs)
+
+[[test_helper]]
+fn same_refs(twin: @Twin) -> bool
+    let args: [2]StrView = ["for-each-ref", "--format=%(objectname) %(refname) %(symref)"]
+    same_git_answer(twin, @args)
+
+[[test_helper]]
+fn fsck_clean(dir: StrView) -> bool
+    let args: [2]StrView = ["fsck", "--strict"]
+    let said: Captured = git_try(dir, @args)
+    if said.status.exit_code != 0
+        eprint("git fsck said:\n{strview_from_bytes(said.output())}")
+    said.status.exit_code == 0
+
+# The bytes of `dir/rel`, or None when there is no such file.
+fn file_in(dir: StrView, rel: StrView) -> Option<String>
+    let path: String = path_join(dir, rel)
+    match read_file(path.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None
+
+# True when `rel` holds the same bytes under both directories.
+fn same_file_in(twin: @Twin, rel: StrView) -> bool
+    let ours: String = match file_in(twin.ours(), rel)
+        Some(text) => text
+        None => return false
+    let theirs: String = match file_in(twin.theirs(), rel)
+        Some(text) => text
+        None => return false
+    buf_eq(ours.as_view().as_bytes(), theirs.as_view().as_bytes())
+
+# `d.git` made by deckard and `g.git` by git, each `clone --bare` of `url`.
+[[test_helper]]
+fn bare_twins(served: @DaemonServed, url: StrView) -> Twin
+    let ours: [4]StrView = ["clone", "--bare", url, "d.git"]
+    let said: Captured = deckard_try(served.root(), @ours)
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard clone --bare exits 0"
+    let theirs: [5]StrView = ["clone", "-q", "--bare", url, "g.git"]
+    git_ok(served.root(), @theirs)
+    Twin { ours: path_join(served.root(), "d.git"), theirs: path_join(served.root(), "g.git") }
+
+# `d` and `g`, each `clone --shared --no-checkout` of the mirror `mirror` by
+# deckard and by git.
+[[test_helper]]
+fn shared_twins(root: StrView, mirror: StrView) -> Twin
+    let ours: [5]StrView = ["clone", "--shared", "--no-checkout", mirror, "d"]
+    let said: Captured = deckard_try(root, @ours)
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard clone --shared --no-checkout exits 0"
+    let theirs: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", mirror, "g"]
+    git_ok(root, @theirs)
+    Twin { ours: path_join(root, "d"), theirs: path_join(root, "g") }
+
+# The sandbox with a served history and its git-made mirror `mirror.git`.
+[[test_helper]]
+fn mirrored_history(prefix: StrView) -> String
+    let root: String = served_history(prefix)
+    let bare: [5]StrView = ["clone", "-q", "--bare", "repo.git", "mirror.git"]
+    git_ok(root.as_view(), @bare)
+    root
+
+# The full id `rev` names in the repository at `dir`, by git.
+[[test_helper]]
+fn rev_parse(dir: StrView, rev: StrView) -> String
+    let args: [2]StrView = ["rev-parse", rev]
+    let said: Captured = git_ok(dir, @args)
+    let text: StrView = strview_from_bytes(said.output()).trim()
+    string_from(text)
+
+# `dir` as both sides of a twin: deckard and git asked the same of one
+# repository.
+fn one_repo(dir: StrView) -> Twin
+    Twin { ours: string_from(dir), theirs: string_from(dir) }
+
+# The path of loose object `hex` under the objects directory `objects`.
+fn loose_path(objects: StrView, hex: StrView) -> String
+    let fanout: String = path_join(objects, hex.take(2))
+    path_join(fanout.as_view(), hex.skip(2))
+
+[[test]]
+fn test_clone_bare_matches_git_clone_bare() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-mirror-bare"))
+    let point: [5]StrView = ["-C", "repo.git", "symbolic-ref", "HEAD", "refs/heads/side"]
+    git_ok(served.root(), @point)
+    let url: String = served.url("repo.git")
+    let twin: Twin = bare_twins(@served, url.as_view())
+    assert same_refs(@twin), "every branch and tag under its own name"
+    assert same_file_in(@twin, "HEAD"), "HEAD names the remote HEAD's branch"
+    let head: String = match file_in(twin.ours(), "HEAD")
+        Some(text) => text
+        None => string_new()
+    assert head.as_view().eq("ref: refs/heads/side\n"), "the remote HEAD's branch is side"
+    let logs: String = path_join(twin.ours(), "logs")
+    assert not path_exists(logs.as_view()), "a bare clone keeps no reflog"
+    let config: [3]StrView = ["config", "--get-regexp", "^(core[.]bare|remote[.])"]
+    assert same_git_answer(@twin, @config), "core.bare and origin's URL, no fetch refspec"
+    let in_tree: String = path_join(twin.ours(), "a.txt")
+    assert not path_exists(in_tree.as_view()), "a bare clone checks nothing out"
+    let index: String = path_join(twin.ours(), "index")
+    assert not path_exists(index.as_view()), "a bare clone has no index"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the bare clone"
+    0
+
+[[test]]
+fn test_fetch_updates_a_bare_mirror_as_git_does() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-mirror-fetch"))
+    let url: String = served.url("repo.git")
+    let twin: Twin = bare_twins(@served, url.as_view())
+    advance_upstream(served.root())
+    let fetch: [3]StrView = ["fetch", "origin", HEADS_MIRROR]
+    let ours: Captured = deckard_try(twin.ours(), @fetch)
+    if ours.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(ours.output())}")
+    assert ours.status.exit_code == 0, "deckard fetches into the bare mirror"
+    git_ok(twin.theirs(), @fetch)
+    assert same_refs(@twin), "main and side moved, as git moved them"
+    let logs: String = path_join(twin.ours(), "logs/refs/heads/main")
+    assert not path_exists(logs.as_view()), "a bare repository logs no branch move"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the fetched mirror"
+    0
+
+[[test]]
+fn test_clone_shared_no_checkout_matches_git() -> i32
+    let root: String = mirrored_history("deckard-mirror-shared")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let twin: Twin = shared_twins(root.as_view(), mirror.as_view())
+    assert same_git_file(@twin, "objects/info/alternates"), "alternates names the mirror's objects"
+    assert same_refs(@twin), "main, origin's branches, origin/HEAD and the tags"
+    assert same_git_file(@twin, "HEAD"), "HEAD on main"
+    let config: [3]StrView = ["config", "--get-regexp", "^(remote|branch)[.]"]
+    assert same_git_answer(@twin, @config), "origin is the mirror and main tracks it"
+    let index: String = path_join(twin.ours(), ".git/index")
+    assert not path_exists(index.as_view()), "--no-checkout writes no index"
+    let in_tree: String = path_join(twin.ours(), "a.txt")
+    assert not path_exists(in_tree.as_view()), "--no-checkout writes no file"
+    let objects: String = path_join(twin.ours(), ".git/objects/pack")
+    let packs: [2]StrView = ["count-objects", "-v"]
+    let counted: Captured = git_ok(twin.ours(), @packs)
+    let text: StrView = strview_from_bytes(counted.output())
+    assert text.contains("count: 0\n") and text.contains("packs: 0\n"), "no object is copied"
+    assert path_exists(objects.as_view()), "the clone's own pack directory exists"
+    assert fsck_clean(twin.ours()), "git fsck --strict reads the clone through its alternates"
+    0
+
+[[test]]
+fn test_switch_create_checks_out_a_shared_clone() -> i32
+    let root: String = mirrored_history("deckard-mirror-switch")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let twin: Twin = shared_twins(root.as_view(), mirror.as_view())
+    let base: String = rev_parse(mirror.as_view(), "main~1")
+    let switch: [4]StrView = ["switch", "-c", "room", base.as_view()]
+    assert same_command(@twin, @switch), "the same message and exit"
+    assert same_git_file(@twin, "HEAD"), "HEAD on the room's branch"
+    let stages: [2]StrView = ["ls-files", "-s"]
+    assert same_git_answer(@twin, @stages), "the index holds the base commit's files"
+    assert same_worktree_file(@twin, "a.txt"), "a.txt is checked out"
+    let status: [3]StrView = ["status", "--porcelain", "--untracked-files=all"]
+    let clean: Captured = git_ok(twin.ours(), @status)
+    assert clean.output().len == 0, "git sees a clean checkout"
+    let moved: [2]StrView = ["rev-parse", "room"]
+    assert same_git_answer(@twin, @moved), "the branch is at the base commit"
+    0
+
+[[test]]
+fn test_commit_in_a_shared_clone_writes_only_its_own_objects() -> i32
+    let root: String = mirrored_history("deckard-mirror-commit")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let twin: Twin = shared_twins(root.as_view(), mirror.as_view())
+    let switch: [4]StrView = ["switch", "-c", "room", "main"]
+    deckard_ok(twin.ours(), @switch)
+    let path: String = path_join(twin.ours(), "c.txt")
+    assert write_file(path.as_view(), "c\n").is_ok(), "the file writes"
+    let add: [2]StrView = ["add", "c.txt"]
+    deckard_ok(twin.ours(), @add)
+    let commit: [3]StrView = ["commit", "-m", "three"]
+    deckard_ok(twin.ours(), @commit)
+    let head: String = rev_parse(twin.ours(), "HEAD")
+    let own: String = path_join(twin.ours(), ".git/objects")
+    let mine: String = loose_path(own.as_view(), head.as_view())
+    assert path_exists(mine.as_view()), "the commit is in the clone's own objects"
+    let theirs_objects: String = path_join(mirror.as_view(), "objects")
+    let borrowed: String = loose_path(theirs_objects.as_view(), head.as_view())
+    assert not path_exists(borrowed.as_view()), "the mirror is not written"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the commit"
+    0
+
+[[test]]
+fn test_push_from_a_shared_clone_sends_borrowed_objects() -> i32
+    let served: DaemonServed = serve_daemon(mirrored_history("deckard-mirror-push"))
+    let mirror: String = path_join(served.root(), "mirror.git")
+    let twin: Twin = shared_twins(served.root(), mirror.as_view())
+    let switch: [4]StrView = ["switch", "-c", "room", "main"]
+    deckard_ok(twin.ours(), @switch)
+    commit_file(twin.ours(), "c.txt", "c\n", "three")
+    let url: String = served.url("repo.git")
+    let set_url: [4]StrView = ["remote", "set-url", "origin", url.as_view()]
+    deckard_ok(twin.ours(), @set_url)
+    let push: [3]StrView = ["push", "origin", "room"]
+    let said: Captured = deckard_try(twin.ours(), @push)
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard pushes the room's branch"
+    let served_repo: String = path_join(served.root(), "repo.git")
+    let pushed: String = rev_parse(served_repo.as_view(), "room")
+    let local: String = rev_parse(twin.ours(), "room")
+    assert pushed.as_view().eq(local.as_view()), "the remote holds the room's commit"
+    assert fsck_clean(served_repo.as_view()), "git fsck --strict accepts the pushed objects"
+    0
+
+[[test]]
+fn test_deckard_reads_a_shared_clone_git_made() -> i32
+    let root: String = mirrored_history("deckard-mirror-reverse")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let theirs: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", mirror.as_view(), "g"]
+    git_ok(root.as_view(), @theirs)
+    let clone: String = path_join(root.as_view(), "g")
+    let twin: Twin = Twin { ours: string_from(clone.as_view()), theirs: clone }
+    let log: [2]StrView = ["log", "--oneline"]
+    assert same_command(@twin, @log), "deckard walks history through the alternates"
+    let blob: String = rev_parse(mirror.as_view(), "main:a.txt")
+    let cat: [3]StrView = ["cat-file", "-p", blob.as_view()]
+    assert same_command(@twin, @cat), "deckard reads a borrowed blob"
+    let show: [2]StrView = ["show", "main:b.txt"]
+    assert same_command(@twin, @show), "deckard shows a borrowed blob by path"
+    let fsck: [1]StrView = ["fsck"]
+    let checked: Captured = deckard_try(twin.ours(), @fsck)
+    if checked.status.exit_code != 0
+        eprint("deckard fsck said:\n{strview_from_bytes(checked.output())}")
+    assert checked.status.exit_code == 0, "deckard fsck finds every object through the alternates"
+    let switch: [3]StrView = ["switch", "-c", "room"]
+    deckard_ok(twin.ours(), @switch)
+    let status: [3]StrView = ["status", "--porcelain", "--untracked-files=all"]
+    let clean: Captured = git_ok(twin.ours(), @status)
+    assert clean.output().len == 0, "deckard's checkout of git's clone is clean"
+    0
+
+[[test]]
+fn test_merge_base_is_ancestor_answers_as_git_does() -> i32
+    let root: String = mirrored_history("deckard-mirror-ancestor")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let twin: Twin = one_repo(mirror.as_view())
+    let yes: [4]StrView = ["merge-base", "--is-ancestor", "side", "main"]
+    let ours_yes: Captured = deckard_try(twin.ours(), @yes)
+    assert ours_yes.status.exit_code == 0, "side is main's ancestor"
+    assert same_command(@twin, @yes), "and says so as git does"
+    let no: [4]StrView = ["merge-base", "--is-ancestor", "main", "side"]
+    let ours_no: Captured = deckard_try(twin.ours(), @no)
+    assert ours_no.status.exit_code == EXIT_NOT_ANCESTOR, "main is not side's ancestor"
+    assert same_command(@twin, @no), "and says nothing, as git does"
+    let same: [4]StrView = ["merge-base", "--is-ancestor", "main", "main"]
+    assert same_command(@twin, @same), "a commit is its own ancestor"
+    let base: String = rev_parse(mirror.as_view(), "main~1")
+    let by_id: [4]StrView = ["merge-base", "--is-ancestor", base.as_view(), "main"]
+    assert same_command(@twin, @by_id), "a full id names a commit"
+    let missing: [4]StrView = ["merge-base", "--is-ancestor", "nope", "main"]
+    let ours_missing: Captured = deckard_try(twin.ours(), @missing)
+    assert ours_missing.status.exit_code == EXIT_FATAL, "an unknown name is fatal"
+    assert same_command(@twin, @missing), "with git's message"
+    0
+
+[[test]]
+fn test_show_rev_path_prints_what_git_prints() -> i32
+    let root: String = served_history("deckard-mirror-show")
+    let src: String = path_join(root.as_view(), "src")
+    let dir: String = path_join(src.as_view(), "dir")
+    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "the directory is created"
+    commit_file(src.as_view(), "dir/x.txt", "x\n", "three")
+    let bare: [5]StrView = ["clone", "-q", "--bare", "src", "mirror.git"]
+    git_ok(root.as_view(), @bare)
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let twin: Twin = one_repo(mirror.as_view())
+    let blob: [2]StrView = ["show", "main:b.txt"]
+    assert same_command(@twin, @blob), "a blob's bytes"
+    let base: String = rev_parse(mirror.as_view(), "main~1")
+    var named: String = string_from(base.as_view())
+    named.push_str(":a.txt")
+    let by_id: [2]StrView = ["show", named.as_view()]
+    assert same_command(@twin, @by_id), "a blob at a full id"
+    let tree: [2]StrView = ["show", "main:"]
+    assert same_command(@twin, @tree), "a tree's listing, a directory with its slash"
+    let below: [2]StrView = ["show", "main:dir/x.txt"]
+    assert same_command(@twin, @below), "a blob below a directory"
+    let tagged: [2]StrView = ["show", "v1:a.txt"]
+    assert same_command(@twin, @tagged), "an annotated tag peels to its commit's tree"
+    let missing: [2]StrView = ["show", "main:nope.txt"]
+    let ours_missing: Captured = deckard_try(twin.ours(), @missing)
+    assert ours_missing.status.exit_code == EXIT_FATAL, "a missing path is fatal"
+    assert same_command(@twin, @missing), "with git's message"
+    0
+
+[[test]]
+fn test_ls_remote_lists_what_git_lists() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-mirror-ls-remote"))
+    let url: String = served.url("repo.git")
+    let twin: Twin = Twin { ours: string_from(served.root()), theirs: string_from(served.root()) }
+    let by_url: [2]StrView = ["ls-remote", url.as_view()]
+    assert same_command(@twin, @by_url), "HEAD, every ref and each peeled tag"
+    let heads: [3]StrView = ["ls-remote", "--heads", url.as_view()]
+    assert same_command(@twin, @heads), "the branches alone"
+    let bare: Twin = bare_twins(@served, url.as_view())
+    let by_name: [2]StrView = ["ls-remote", "origin"]
+    assert same_command(@bare, @by_name), "a remote by name"
+    let pattern: [3]StrView = ["ls-remote", "origin", "main"]
+    assert same_command(@bare, @pattern), "the refs a pattern's tail matches"
+    0
+
+# True when `prefix` resolves to `id` in the objects `git_dir` opens with
+# its alternates.
+[[test_helper]]
+fn borrowed_prefix_resolves(git_dir: StrView, prefix: StrView, id: ObjectId) -> bool
+    let db: ObjectDb = match ObjectDb.open(git_dir, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the chained clone's objects open"
+            return false
+    match db.resolve_prefix(prefix)
+        Ok(found) =>
+            match found
+                Some(hit) => hit.same(id)
+                None => false
+        Err(_) => false
+
+[[test]]
+fn test_object_db_reads_through_relative_and_chained_alternates() -> i32
+    let root: String = mirrored_history("deckard-mirror-alternates")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let first: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", mirror.as_view(), "one"]
+    git_ok(root.as_view(), @first)
+    let one: String = path_join(root.as_view(), "one")
+    let second: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", one.as_view(), "two"]
+    git_ok(root.as_view(), @second)
+    # one's alternates, rewritten relative to its own objects directory, with
+    # a comment and a blank line git skips.
+    let one_alternates: String = path_join(one.as_view(), ".git/objects/info/alternates")
+    let relative: StrView = "# the mirror\n\n../../../mirror.git/objects\n"
+    assert write_file(one_alternates.as_view(), relative).is_ok(), "the alternates file writes"
+    let blob: String = rev_parse(mirror.as_view(), "main:a.txt")
+    let id: ObjectId = match ObjectId.parse(blob.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob id parses"
+            return 1
+    let two_git: String = path_join(root.as_view(), "two/.git")
+    let prefix: StrView = blob.as_view().take(10)
+    assert borrowed_prefix_resolves(two_git.as_view(), prefix, id), "a loose borrowed object"
+    let repack: [4]StrView = ["repack", "-q", "-a", "-d"]
+    git_ok(mirror.as_view(), @repack)
+    assert borrowed_prefix_resolves(two_git.as_view(), prefix, id), "a packed borrowed object"
+    let db: ObjectDb = match ObjectDb.open(two_git.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the chained clone's objects open"
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    match db.read(id, @&buf)
+        Ok(obj) =>
+            assert buf_eq(obj.body(), "a\n".as_bytes()), "the blob two borrows from the mirror"
+        Err(_) =>
+            assert false, "the blob is read through two alternates"
+    0
+
+[[test]]
+fn test_alternate_dirs_follows_the_chain_and_skips_what_is_not_there() -> i32
+    let root: String = mirrored_history("deckard-mirror-alternate-dirs")
+    let mirror: String = path_join(root.as_view(), "mirror.git")
+    let first: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", mirror.as_view(), "one"]
+    git_ok(root.as_view(), @first)
+    let one: String = path_join(root.as_view(), "one")
+    let second: [6]StrView = ["clone", "-q", "--shared", "--no-checkout", one.as_view(), "two"]
+    git_ok(root.as_view(), @second)
+    let two_alternates: String = path_join(root.as_view(), "two/.git/objects/info/alternates")
+    let one_objects: String = path_join(one.as_view(), ".git/objects")
+    var listed: String = string_from("/no/such/objects\n")
+    format_into(@&listed, "{one_objects.as_view()}\n{one_objects.as_view()}\n")
+    let wrote: bool = write_file(two_alternates.as_view(), listed.as_view()).is_ok()
+    assert wrote, "the alternates file writes"
+    let two_objects: String = path_join(root.as_view(), "two/.git/objects")
+    let dirs: Vec<String> = match alternate_dirs(two_objects.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the alternates read"
+            return 1
+    assert dirs.len() == 2, "one's objects once, then the mirror's; the missing one skipped"
+    let want_one: String = real_path(one_objects.as_view()).unwrap()
+    let mirror_objects: String = path_join(mirror.as_view(), "objects")
+    let want_mirror: String = real_path(mirror_objects.as_view()).unwrap()
+    assert dirs[0].as_view().eq(want_one.as_view()), "the nearer alternate first"
+    assert dirs[1].as_view().eq(want_mirror.as_view()), "its own alternate after it"
+    let mirror_dirs: Vec<String> = match alternate_dirs(mirror_objects.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a repository with no alternates reads"
+            return 1
+    assert mirror_dirs.len() == 0, "the mirror borrows nothing"
+    0
+
+[[test]]
+fn test_init_bare_repository_makes_a_git_directory_git_calls_bare() -> i32
+    let root: String = served_history("deckard-mirror-init-bare")
+    let bare: String = path_join(root.as_view(), "made.git")
+    match init_bare_repository(bare.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bare repository is made"
+            return 1
+    assert is_git_dir(bare.as_view()), "deckard sees a git directory"
+    let ask: [2]StrView = ["rev-parse", "--is-bare-repository"]
+    let said: Captured = git_ok(bare.as_view(), @ask)
+    assert strview_from_bytes(said.output()).eq("true\n"), "git calls it bare"
+    let src: String = path_join(root.as_view(), "src")
+    assert not is_git_dir(src.as_view()), "a worktree is not itself a git directory"
+    let again: bool = init_bare_repository(bare.as_view(), "main").is_ok()
+    assert not again, "a second init over a repository is refused"
+    0
