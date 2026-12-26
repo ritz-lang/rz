@@ -104,7 +104,7 @@ are copies of the kernel half with the user bit clear
 | Program image (PIE, `R_X86_64_RELATIVE` only) | from 4 GiB |
 | `mmap` (anonymous, private, demand-paged) | from `0x80_0000_0000` up ([`K/syscall/runtime/memory.ritz`](../kernel/src/syscall/runtime/memory.ritz)) |
 | Files' pages (`ObjectMap`) | in the `mmap` region: pages of a memory object, filled by its pager process, shared by every mapper ([`K/mm/object.ritz`](../kernel/src/mm/object.ritz), [`STORAGE_SERVICE.md`](STORAGE_SERVICE.md) 4.2) |
-| User stack | 2 MiB, top at `0x7FFF_FFFF_E000` |
+| User stack | 8 MiB of demand pages below `0x7FFF_FFFF_F000`, a 1 MiB guard gap under it ([`USER_STACK.md`](USER_STACK.md)) |
 | Driver and shared-memory windows | PML4 slots 251-253 |
 | Kernel physmap, MMIO window | PML4 256, 257 |
 | Kernel heap | 512 GiB at `0xFFFF_8100_0000_0000` (PML4[258]): a small-block arena that merges freed neighbours, and blocks of 128 KiB and up on pages of their own that kfree gives back to the PMM ([`K/mm/heap.ritz`](../kernel/src/mm/heap.ritz)) |

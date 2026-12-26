@@ -631,9 +631,12 @@ once, base a390b8b35545: all 90 workspace packages, one boot each. 41 pass,
 firmware included (about 10 s of each). This was measured without limits;
 once H2 #7178 lands the boot runs each package inside a svcd service with
 `memory_mib`, and the set is measured again under a room's limits.
+`projects/angelo` was measured alone, the same way, once the user stack
+grew to 8 MiB (harland docs/USER_STACK.md).
 
 | Package | Verdict | Seconds |
 |---|---|---|
+| `projects/angelo` | pass | 54 |
 | `projects/audio` | pass | 29 |
 | `projects/calc` | pass | 30 |
 | `projects/dns/harland` | pass | 15 |
@@ -693,9 +696,6 @@ package's tests needed QEMU.
 | `projects/lx` | gap #7266 | rllvm refuses `vmmcall`; then an SVM guest |
 | `projects/wx` | gap #7266 | rllvm refuses `vmmcall` |
 | `projects/ritz/ritzlib/tests` | gap #7264 | test_arena's `mmap` panics the kernel (overflow at memory.ritz:272); then `fork` tests |
-| `projects/angelo` | gap #7265 | ritz1 overflows its 2 MiB stack compiling two test files |
-| `projects/sage` | gap #7265 | stack overflow; test_cli spawns `./sage` |
-| `projects/z8` | gap #7265 | stack overflow; test_cli forks |
 | `projects/goliath` | gap #7267 | its `src` reads Linux `Stat` fields: does not build |
 | `projects/mausoleum` | gap #7267 | its `lib` reads `st_size`; then sockets |
 | `projects/adele` | Linux | builds and runs steven and a fixture server; checks mode 0700 |
@@ -724,6 +724,7 @@ package's tests needed QEMU.
 | `projects/rllvm` | Linux | its tests are test.sh against clang; on the guest it finds none |
 | `projects/rz` | Python | `python3` key and resolver references; Linux `RangeLocks` |
 | `projects/rzsh` | Linux | `fork`, `pipe`, `wait4`; timed out at 480 s |
+| `projects/sage` | Linux | test_cli and test_corpus spawn `./sage`, its Linux binary |
 | `projects/spire` | Linux | sockets |
 | `projects/squeeze` | Python | compares with Python's zlib |
 | `projects/ssh` | Linux | sockets; runs `ssh-keygen` |
@@ -733,6 +734,7 @@ package's tests needed QEMU.
 | `projects/valet` | Linux | sockets |
 | `projects/vulkan-samples` | Linux | test_memprobe forks |
 | `projects/zeus` | Linux | `parent_process_id` and `map_shared`, Linux only in ritzlib |
+| `projects/z8` | Linux | test_cli and test_test262_runner fork |
 | `projects/zloc` | Linux | Unix mode bits (an unreadable directory); spawns its binary |
 | `projects/harland/proftools` | no tests | builds; nothing to run |
 | `projects/ritz/tools/crc32-gen` | no tests | builds; nothing to run |

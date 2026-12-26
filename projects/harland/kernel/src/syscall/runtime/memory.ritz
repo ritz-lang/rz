@@ -16,7 +16,7 @@ import mm.pmm {
 import mm.vmm {
     PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE,
     DemandError, vmm_map_page, vmm_release_page, vmm_virt_to_phys, vmm_nx_flag,
-    vmm_zero_frame, vmm_reserve_demand_pages, vmm_first_in_use, vmm_leaf_in_use,
+    vmm_reserve_demand_pages, vmm_first_in_use, vmm_leaf_in_use,
     vmm_next_table, vmm_pml4_phys,
     vmm_is_demand_page, vmm_fault_in
 }
@@ -57,28 +57,33 @@ const MAP_FIXED: u64 = 0x10       # Map at exact address (hint is required)
 # 4 KiB page can be mapped there), and a PT there would put one process's
 # pages in every process's address space.
 const USER_MMAP_START: u64 = 0x8000000000    # 512 GiB, PML4[1]
-const USER_MMAP_END: u64 = 0x7FFFFFDFF000    # USER_STACK_BASE: just below the stack
+const USER_MMAP_END: u64 = USER_STACK_GAP_BASE
 
-# User stack configuration
-# Stack grows DOWN from the top of the stack region.
-# We map 512 pages (2 MiB) from USER_STACK_BASE to USER_STACK_TOP.
-# The stack pointer starts at USER_STACK_TOP + PAGE_SIZE (one byte past the top page).
+# The user stack (docs/USER_STACK.md): USER_STACK_PAGES reserved below
+# USER_STACK_END as demand pages, so a process holds only the pages its
+# stack has reached. Under it, USER_STACK_GAP_PAGES that nothing may map: a
+# fault there is a stack overflow, even from a frame larger than a page.
 #
-# 2 MiB: ritz1 on Harland is a recursive-descent compiler, and built by
-# ritz1 (rllvm's unoptimised code) its parse_primary_expr alone has a 20 KiB
-# frame; a 9-line file overruns 64 KiB. Mapped and zeroed at spawn, so every
-# process pays 2 MiB of RAM.
-# USER_MMAP_END is USER_STACK_BASE: no mmap can reach the stack.
-#
-# Memory layout:
-#   USER_STACK_BASE   = 0x7FFFFFDFF000  (page 0, lowest address)
-#   ...
-#   USER_STACK_TOP    = 0x7FFFFFFFE000  (page 511, highest mapped page)
-#   Stack grows DOWN from USER_STACK_TOP + PAGE_SIZE - 16
-const USER_STACK_PAGES: u64 = 512
-const USER_STACK_SIZE: u64 = 2097152  # 512 * 4096 = 2 MiB
-pub const USER_STACK_TOP: u64 = 0x7FFFFFFFE000   # Highest mapped page of user stack
-const USER_STACK_BASE: u64 = 0x7FFFFFDFF000  # Lowest page of stack (TOP - 511*PAGE_SIZE)
+#   USER_STACK_GAP_BASE  0x7FFFFF6FF000  the guard gap, never mapped
+#   USER_STACK_BASE      0x7FFFFF7FF000  the stack's lowest page
+#   USER_STACK_END       0x7FFFFFFFF000  first address past the stack
+const USER_STACK_PAGES: u64 = 2048                # 8 MiB, Linux's RLIMIT_STACK
+const USER_STACK_GAP_PAGES: u64 = 256             # 1 MiB, Linux's stack_guard_gap
+pub const USER_STACK_END: u64 = 0x7FFFFFFFF000
+const USER_STACK_BASE: u64 = USER_STACK_END - USER_STACK_PAGES * PAGE_SIZE
+const USER_STACK_GAP_BASE: u64 = USER_STACK_BASE - USER_STACK_GAP_PAGES * PAGE_SIZE
+
+# Why the current address space got no stack.
+pub enum StackError
+    NoTable         # no frame for a page table over the stack
+    NoFrame         # no frame for a page the kernel writes at spawn
+    AtLimit         # that page would pass the job's memory limit
+    TooLarge        # the kernel's writes would not fit in the stack
+
+# True when a fault at addr, in a process's half, is in the stack's guard
+# gap: its stack has run out.
+pub fn user_stack_overflow(addr: u64) -> bool
+    USER_STACK_GAP_BASE <= addr < USER_STACK_BASE
 
 # Kernel-chosen mmaps bump a per-process cursor (FsProc.mmap_next, 0 = not
 # yet used = USER_MMAP_START), so every process's region starts at the same
@@ -117,59 +122,48 @@ fn taken_until(addr: u64, num_pages: u64) -> Option<u64>
     if slot < 0 then None else filemap_overlap(slot, addr, num_pages)
 
 # ============================================================================
-# User Stack Allocation Helper
+# User Stack
 # ============================================================================
-#
-# Allocates, zeroes and maps a multi-page user stack. The stack grows DOWN
-# from USER_STACK_TOP. We allocate USER_STACK_PAGES physical pages and map
-# them contiguously.
-#
-# The pages are zeroed: unzeroed, a child's stack leaks the previous owner's
-# bytes. Writing each frame through the physmap before mapping it also drops
-# any stale QEMU TCG translation of a recycled code frame, which would put
-# every store to the stack on the self-modifying-code slow path.
-#
-# Returns: Stack pointer (top of usable stack), or 0 on failure
+
+# Reserve the user stack in the current address space and fault in its top
+# `committed` bytes, which the kernel writes before the process runs (argv
+# and envp): a fault on them from the kernel could not be refused. The rest
+# is faulted in by the process's own touches. Returns USER_STACK_END, the
+# address the stack grows down from. On an error, whatever was reserved
+# stays for the address space's free.
+pub fn user_stack_reserve(committed: u64) -> Result<u64, StackError>
+    if committed > USER_STACK_PAGES * PAGE_SIZE
+        return Err(StackError.TooLarge)
+    let flags: u64 = PTE_WRITABLE | PTE_USER
+    if vmm_reserve_demand_pages(USER_STACK_BASE, USER_STACK_PAGES, flags) != USER_STACK_PAGES
+        return Err(StackError.NoTable)
+    for i in 0..pages_spanning(committed)
+        match vmm_fault_in(USER_STACK_END - (i + 1) * PAGE_SIZE)
+            Ok(_) => pass
+            Err(e) =>
+                return match e
+                    AtLimit(_) => Err(StackError.AtLimit)
+                    NoFrame => Err(StackError.NoFrame)
+                    NoTable => Err(StackError.NoTable)
+                    NotDemand => unreachable("a stack page reserved just now is a demand page")
+    Ok(USER_STACK_END)
+
+# The stack for a process the kernel starts with no arguments: its top page
+# committed, the stack pointer 16 bytes below USER_STACK_END. 0 when it
+# could not be had. Bound by `extern fn` from loader/elf.ritz.
 pub fn alloc_user_stack() -> u64
-    # Allocate and map USER_STACK_PAGES pages starting from USER_STACK_BASE
-    var i: u64 = 0
-    while i < USER_STACK_PAGES
-        let phys_page: u64 = pmm_alloc_page()
-        if phys_page == 0
-            # Allocation failed - unmap what we've done so far
-            unmap_user_pages(USER_STACK_BASE, i)
-            return 0
-        vmm_zero_frame(phys_page)
-
-        # Map page at USER_STACK_BASE + (i * PAGE_SIZE)
-        let vaddr: u64 = USER_STACK_BASE + (i * PAGE_SIZE)
-        let map_result: i32 = vmm_map_page(vaddr, phys_page, PTE_WRITABLE | PTE_USER)
-        if map_result != 0
-            # Map failed - free this page and unmap previous pages
-            pmm_free_page(phys_page)
-            unmap_user_pages(USER_STACK_BASE, i)
-            return 0
-
-        i = i + 1
-
-    # Stack pointer points to top of mapped region (stack grows DOWN)
-    # USER_STACK_TOP + PAGE_SIZE is the first unmapped address
-    # So stack_ptr = USER_STACK_TOP + PAGE_SIZE - 16 (aligned, with some headroom)
-    let stack_ptr: u64 = USER_STACK_TOP + PAGE_SIZE - 16
-    return stack_ptr
-
-# Free a user stack allocated by alloc_user_stack
-fn free_user_stack()
-    unmap_user_pages(USER_STACK_BASE, USER_STACK_PAGES)
+    match user_stack_reserve(PAGE_SIZE)
+        Ok(end) => end - 16
+        Err(_) => 0
 
 # True when num_pages pages at the page-aligned addr overlap the ring-1
-# driver windows [DRV_RING_BASE, USER_STACK_BASE): the kernel maps a
+# driver windows [DRV_RING_BASE, USER_MMAP_END): the kernel maps a
 # driver's ring, DMA and MMIO pages there, so neither sys_mmap_impl nor
 # sys_munmap_impl may reach them, whether the range starts in the windows or
 # below them and runs in. Divides rather than adding num_pages * PAGE_SIZE to
 # addr, which a huge length would wrap.
 fn drv_window_overlaps(addr: u64, num_pages: u64) -> bool
-    if addr >= USER_STACK_BASE
+    if addr >= USER_MMAP_END
         return false
     if addr >= DRV_RING_BASE
         return true
@@ -707,7 +701,7 @@ pub fn mmap_cursor_self_test() -> bool
 # Boot self-test: mmap and munmap refuse the driver windows
 # ============================================================================
 #
-# [DRV_RING_BASE, USER_STACK_BASE) holds the ring-1 driver windows
+# [DRV_RING_BASE, USER_MMAP_END) holds the ring-1 driver windows
 # (RING1_DRIVER.md, DMA domain): the shared ring, DMA and MMIO pages the
 # kernel maps for a driver. A user mmap there would land on them and a
 # munmap would free frames the process does not own, so both refuse any
@@ -762,7 +756,7 @@ pub fn mmap_driver_window_self_test() -> bool
     let fixed: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
     let hint: u64 = MAP_ANONYMOUS | MAP_PRIVATE
     let below: u64 = DRV_RING_BASE - MMAP_WINDOW_BELOW * PAGE_SIZE
-    let last: u64 = USER_STACK_BASE - PAGE_SIZE
+    let last: u64 = USER_MMAP_END - PAGE_SIZE
 
     # The kernel's own page in the ring window.
     let ring_phys: u64 = pmm_alloc_page()

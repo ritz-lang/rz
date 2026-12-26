@@ -287,6 +287,14 @@ PTY_POLL_OK = (r"[test] pty_poll_test ... [pty_poll_test] PASS: 400 writes on pt
                r" slept on its home\nPASS (exit=0)\n")
 PTY_POLL_ONE_CPU = (r"[test] pty_poll_test ... [pty_poll_test] PASS: one CPU, no AP to home a poller on"
                     r"\nPASS (exit=0)\n")
+# tier1's deep_stack_child ran through 6 MiB of a demand-paged stack, and
+# stack_overflow_child's fault in the guard gap was named a stack overflow
+# (harland docs/USER_STACK.md).
+DEEP_STACK_OK = (r"[test] deep_stack ... [deep_stack_child] PASS: 6144 frames, 6459392 bytes of stack,"
+                 r" sum 18877440\nPASS (exit=0)\n")
+STACK_OVERFLOW_OK = (r"[test] stack_overflow ... [fault] PID 61: stack overflow, Page Fault (vector 14)"
+                     r" at RIP 0x0000000000401A2C CR2 0x00007FFFFF6FFFF8, killing the process\nPASS (exit=142)\n")
+STACK_OK = DEEP_STACK_OK + STACK_OVERFLOW_OK
 # The native boot's virtio-blk is modern-only and offers 1024-entry queues;
 # the driver must take the MMIO transport and cap the queue.
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
@@ -381,7 +389,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -674,7 +682,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + STACK_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1479,6 +1487,7 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
 MISSING_PASS_LINES = (
     (SPREAD_OK, "spread_test"),         # loops reached every started CPU
     (PTY_POLL_OK, "pty_poll_test"),     # pty B's poller slept on its home
+    (DEEP_STACK_OK, "deep_stack_child"),  # 6 MiB of stack, faulted in as used
 )
 
 
@@ -1490,6 +1499,16 @@ def test_a_suite_test_without_its_pass_line_fails(tree):
         r = _run(tree, PASSED.replace(line, ""))
         assert r.returncode == 1, name + ": " + r.stdout + r.stderr
         assert f"{name} did not report PASS" in r.stdout, name
+
+
+@pytest.mark.integration
+def test_a_stack_overflow_not_named_as_one_fails(tree):
+    """stack_overflow_child was killed (exit 142), but the kernel's fault line
+    did not call it a stack overflow: the boot fails, saying which line."""
+    unnamed = STACK_OVERFLOW_OK.replace("stack overflow, ", "")
+    r = _run(tree, PASSED.replace(STACK_OVERFLOW_OK, unnamed))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no '[fault] PID n: stack overflow' line" in r.stdout
 
 
 # --------------------------------------------------------------------------
