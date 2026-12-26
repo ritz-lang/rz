@@ -340,22 +340,32 @@ d        10    0     /test/d
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("drive", ["here", "in-turn"])
-def test_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_one_at_a_time(drive):
-    """VMX: four vCPUs that took turns cannot beat one, so the four-worker
-    speed-up is skipped by name, from lx's drive, never from how slow the
-    run was. Every other smp check still applies."""
+def test_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
+    """VMX: four vCPUs that took turns on lx's own thread (drive here, as
+    VcpuStart is not there) cannot beat one, so the four-worker speed-up is
+    skipped by name, from lx's drive, never from how slow the run was.
+    Every other smp check still applies."""
     slow = _without(SMP_LOG, 15, "smp: work 4 4 372000")
-    in_turn = _without(slow, 17, f"lx: vm exits 900 net 1g drive {drive}")
-    assert suite_checks.CHECKS["lx/smp"](in_turn) == [suite_checks.Skip(
-        "the four-worker speed-up",
-        f"lx drove the four vCPUs one at a time (drive {drive}), so four take as long as one")]
-    assert suite_checks.CHECKS["lx/smp"](_without(in_turn, 13)) == [
-        "no line 'smp: shootdown ok'", suite_checks.Skip(
-            "the four-worker speed-up",
-            f"lx drove the four vCPUs one at a time (drive {drive}), so four take as long as one")]
+    here = _without(slow, 17, "lx: vm exits 900 net 1g drive here")
+    skip = suite_checks.Skip("the four-worker speed-up",
+                             "lx drove the four vCPUs one at a time (drive here), so four take as long as one")
+    assert suite_checks.CHECKS["lx/smp"](here) == [skip]
+    assert suite_checks.CHECKS["lx/smp"](_without(here, 13)) == ["no line 'smp: shootdown ok'", skip]
     # The SVM gate: the same times with the vCPUs at once fail.
     assert "500 per mille" in "; ".join(map(str, suite_checks.CHECKS["lx/smp"](slow)))
+
+
+@pytest.mark.unit
+def test_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
+    """The lx suite's machine gives each of the four vCPUs a runner CPU of
+    its own, so drive in-turn there means runner placement regressed: a
+    problem that names it, whatever the times, never a skip."""
+    in_turn = _without(SMP_LOG, 17, "lx: vm exits 900 net 1g drive in-turn")
+    assert suite_checks.CHECKS["lx/smp"](in_turn) == [
+        "lx drove the four vCPUs in turn: the runners had fewer CPUs than the four vCPUs, "
+        "on a machine sized to give each its own"]
+    slow = _without(in_turn, 15, "smp: work 4 4 372000")
+    assert not any(isinstance(p, suite_checks.Skip) for p in suite_checks.CHECKS["lx/smp"](slow))
 
 
 @pytest.mark.unit
