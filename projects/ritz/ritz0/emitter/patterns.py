@@ -99,6 +99,8 @@ class PatternEmitter:
         self.locals.pop(name, None)
         self.params[name] = (val, ty)
         self._arm_values[name] = val
+        # A name can be read again: its value stays where it is.
+        self._built_values.pop(id(val), None)
         if place is not None:
             self._arm_places[name] = (val, place, matched)
 
@@ -982,7 +984,7 @@ class PatternEmitter:
         if addresses:
             enum_val = self.builder.load(enum_val)
         slot = self.builder._entry_alloca(enum_type, "match.enum")
-        self.builder.store(enum_val, slot)
+        self.builder.store_fresh(enum_val, slot)
         return lend, held, slot
 
     def _enum_field_ptr(self, enum_ptr: ir.Value, data_index: int, offset: int,
