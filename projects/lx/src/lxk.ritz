@@ -216,7 +216,7 @@ import lib.rtnl {
 import lib.proc {
     next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
     status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
-    NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, STATUS_CONTINUED,
+    NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import driver_abi.wait { EVENT_DATA }
@@ -248,7 +248,8 @@ struct SignalReturn
 # running task's file table is also in g_fds, and a switch copies it back.
 struct Task
     pid: i64
-    ppid: i64
+    ppid: i64               # the parent process: its thread group's id
+    forker: i64             # the thread of the parent that forked this task
     pgid: i64
     sid: i64
     status: i64
@@ -4962,6 +4963,19 @@ fn thread_exit()
     set_kind(g_cur, RunKind.Zombie)
     g_tasks[g_cur].thread = true
     g_tasks[g_cur].retry = false
+    rehome_children(g_cur)
+
+# Thread `slot` has ended while its process lives on: the children it
+# forked go to a living thread of the process, as Linux hands them on, so
+# a __WNOTHREAD wait there finds them. Their parent is still the process.
+fn rehome_children(slot: i64)
+    let group: i64 = g_tasks[slot].tgid
+    let heir: i64 = match group_target(group)
+        Some(t) => g_tasks[t].pid
+        None => return
+    for i in 0..g_task_top
+        if i != slot and g_tasks[i].ppid == group and g_tasks[i].forker == g_tasks[slot].pid
+            g_tasks[i].forker = heir
 
 fn linux_exit(code: u64) -> i64
     if task_ok(g_cur) and (g_tasks[g_cur].thread or same_group_live())
@@ -6043,7 +6057,7 @@ fn end_vfork(slot: i64)
         Some(parent) =>
             g_tasks[slot].vfork_parent = None
             g_tasks[slot].cr3 = 0
-            if task_ok(parent) and g_tasks[parent].pid == g_tasks[slot].ppid
+            if task_ok(parent) and g_tasks[parent].tgid == g_tasks[slot].ppid
                 match g_run[parent].kind
                     RunKind.Waiting => set_kind(parent, RunKind.Ready)
                     RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
@@ -6086,17 +6100,28 @@ fn wake_parent(slot: i64)
     if not task_ok(slot)
         return
     end_vfork(slot)
-    let parent: i64 = find_pid(g_tasks[slot].ppid)
-    if not task_ok(parent)
-        return
+    let group: i64 = g_tasks[slot].ppid
+    let parent: i64 = match group_target(group)
+        Some(p) => p
+        None => return
     if not g_tasks[slot].thread
         send_sigchld(parent, slot, ChildState.Zombie)
         g_tasks[slot].unwaited = discards_children(parent)
-    match g_run[parent].kind
-        RunKind.Waiting =>
-            if g_tasks[parent].retry
-                set_kind(parent, RunKind.Ready)
-        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+    wake_waiters(group, parent)
+
+# Process `group` has news of a child: `target`, which took its SIGCHLD,
+# runs again if it was retrying a call, and so does every other thread of
+# it in wait4 or waitid, since any of them may be waiting for that child.
+fn wake_waiters(group: i64, target: i64)
+    for i in 0..g_task_top
+        if g_tasks[i].tgid != group or not g_tasks[i].retry
+            continue
+        let call: u64 = g_tasks[i].regs.rax
+        if i != target and call != LINUX_WAIT4 and call != LINUX_WAITID
+            continue
+        match g_run[i].kind
+            RunKind.Waiting => set_kind(i, RunKind.Ready)
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 # Halt this vCPU until the host runs it again at its resume entry. `why`
 # is PARK_IDLE or PARK_READY, kept in its own page too: with the vCPUs
@@ -6531,16 +6556,15 @@ const SA_NOCLDSTOP: u64 = 1
 # A stop or continue: the parent gets SIGCHLD unless its action says
 # SA_NOCLDSTOP, and a waiting parent runs to look.
 fn tell_parent_of_change(slot: i64)
-    let parent: i64 = find_pid(g_tasks[slot].ppid)
-    if not task_ok(parent) or g_tasks[slot].thread
+    if g_tasks[slot].thread
         return
+    let group: i64 = g_tasks[slot].ppid
+    let parent: i64 = match group_target(group)
+        Some(p) => p
+        None => return
     if (g_tasks[sighand_of(parent)].actions[SIGCHLD_NUM as i64].flags & SA_NOCLDSTOP) == 0
         send_sigchld(parent, slot, g_tasks[slot].unreported)
-    match g_run[parent].kind
-        RunKind.Waiting =>
-            if g_tasks[parent].retry
-                set_kind(parent, RunKind.Ready)
-        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+    wake_waiters(group, parent)
 
 # Every thread of process `group` ends, and its leader (or `slot`, when
 # it has none left) dies of `sig`.
@@ -7317,12 +7341,15 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     hold_socks(g_fds)
     hold_objects(g_fds)
     let brk: GuestBreak = *g_break
-    let parent: i64 = self_pid()
+    # The child is the process's, not the forking thread's: getppid gives
+    # the group, and any of its threads may wait for it.
+    let parent: i64 = self_tgid()
     let pgid: i64 = g_tasks[g_cur].pgid
     let sid: i64 = g_tasks[g_cur].sid
     let fs: u64 = g_tasks[g_cur].fs_base
     g_tasks[child].pid = pid
     g_tasks[child].ppid = parent
+    g_tasks[child].forker = self_pid()
     g_tasks[child].tgid = pid
     g_tasks[child].pgid = pgid
     g_tasks[child].sid = sid
@@ -7369,6 +7396,8 @@ const WEXITED: u64 = 4
 const WNOWAIT: u64 = 0x1000000
 # __WNOTHREAD, __WALL and __WCLONE, which name kinds of child lxk has one of.
 const WAIT_KINDS: u64 = 0xE0000000
+# __WNOTHREAD: only the children the calling thread forked, not its group's.
+const WNOTHREAD: u64 = 0x20000000
 const WUNTRACED: u64 = 2            # waitid's WSTOPPED
 const WCONTINUED: u64 = 8
 
@@ -7408,6 +7437,7 @@ fn release_task(idx: i64) -> i64
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
+    g_tasks[idx].forker = 0
     g_tasks[idx].tgid = 0
     g_tasks[idx].pgid = 0
     g_tasks[idx].status = 0
@@ -7431,7 +7461,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
     if not task_ok(g_cur)
         return ECHILD
     let target: WaitTarget = wait_target(which_u as i64, g_tasks[g_cur].pgid)
-    let pick: WaitPick = wait_pick(g_cur, target, wait4_wants(options), g_wait_rows)
+    let pick: WaitPick = wait_pick(g_cur, target, wait4_wants(options), options, g_wait_rows)
     match pick
         WaitPick.Ready(idx) =>
             if usage_va != 0
@@ -7487,7 +7517,7 @@ fn linux_waitid(kind: u64, id: i64, info_va: u64, options: u64, usage_va: u64) -
     reap_unwaited()
     if not task_ok(g_cur)
         return ECHILD
-    match wait_pick(g_cur, target, waitid_wants(options), g_wait_rows)
+    match wait_pick(g_cur, target, waitid_wants(options), options, g_wait_rows)
         WaitPick.Ready(idx) => waitid_news(idx, info_va, options, usage_va)
         WaitPick.NoChild => ECHILD
         WaitPick.Sleep =>
@@ -7527,17 +7557,25 @@ fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
         ChildState.Running => unreachable("pick_wait picks a child with news")
     0
 
-# What `target` and `wants` find among the children of task `slot`, each
-# task's row put in `rows`.
-fn wait_pick(slot: i64, target: WaitTarget, wants: WaitFor, rows: [WaitRow]) -> WaitPick
+# What `target` and `wants` find among the children of task `slot`'s
+# process (its own only, with __WNOTHREAD in `options`), each task's row
+# put in `rows`.
+fn wait_pick(
+    slot: i64, target: WaitTarget, wants: WaitFor, options: u64, rows: [WaitRow],
+) -> WaitPick
     for i in 0..g_task_top
         let state: ChildState = match g_run[i].kind
             RunKind.Zombie => ChildState.Zombie
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 g_tasks[i].unreported
         let task: @Task = @g_tasks[i]
-        rows[i] = WaitRow { pid: task.pid, ppid: task.ppid, pgid: task.pgid, state: state }
-    pick_wait(rows[0..g_task_top], g_tasks[slot].pid, target, wants)
+        rows[i] = WaitRow {
+            pid: task.pid, ppid: task.ppid, forker: task.forker, pgid: task.pgid, state: state
+        }
+    let waiter: WaitBy = WaitBy {
+        tid: g_tasks[slot].pid, tgid: g_tasks[slot].tgid, own_only: (options & WNOTHREAD) != 0
+    }
+    pick_wait(rows[0..g_task_top], waiter, target, wants)
 
 # Whether task `slot`'s blocked call would still block if it ran now. A
 # call that can finish takes its result rather than EINTR, as on Linux: a
@@ -7546,10 +7584,10 @@ fn still_blocks(slot: i64) -> bool
     let regs: TaskRegs = g_tasks[slot].regs
     let pick: WaitPick = if regs.rax == LINUX_WAIT4
         let target: WaitTarget = wait_target(regs.rdi as i64, g_tasks[slot].pgid)
-        wait_pick(slot, target, wait4_wants(regs.rdx), g_wait_rows)
+        wait_pick(slot, target, wait4_wants(regs.rdx), regs.rdx, g_wait_rows)
     else if regs.rax == LINUX_WAITID
         match waitid_target((regs.rdi as u32) as u64, int_arg(regs.rsi) as i64)
-            Some(target) => wait_pick(slot, target, waitid_wants(regs.r10), g_wait_rows)
+            Some(target) => wait_pick(slot, target, waitid_wants(regs.r10), regs.r10, g_wait_rows)
             None => return true
     else
         return true
@@ -8065,6 +8103,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
     g_tasks[0].ppid = 0
+    g_tasks[0].forker = 0
     g_tasks[0].pgid = 1
     g_tasks[0].sid = 1
     g_tasks[0].thread = false
@@ -8613,6 +8652,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             let clear: u64 = if ask.child_cleartid then ask.child_tid else 0
             g_tasks[child].pid = pid
             g_tasks[child].ppid = g_tasks[g_cur].ppid
+            g_tasks[child].forker = g_tasks[g_cur].forker
             g_tasks[child].tgid = g_tasks[g_cur].tgid
             g_tasks[child].pgid = g_tasks[g_cur].pgid
             g_tasks[child].sid = g_tasks[g_cur].sid
@@ -12229,18 +12269,20 @@ fn reaper_of(slot: i64) -> i64
         if not task_ok(at) or not task_live(at)
             return INIT_PID
         if g_tasks[at].persona.subreaper
-            return g_tasks[at].pid
+            return g_tasks[at].tgid
         at = find_pid(g_tasks[at].ppid)
     INIT_PID
 
-# Process `slot` is dying. A child that asked for a parent-death signal
-# gets it, and every child goes to the reaper, which is told at once of
-# one already dead: a zombie nobody waits for would hold its slot forever.
+# Process `slot` is dying, its last thread with it: a thread that ends
+# alone leaves its children to the process. A child that asked for a
+# parent-death signal gets it, and every child goes to the reaper, which is
+# told at once of one already dead: a zombie nobody waits for would hold
+# its slot forever.
 fn orphan_children(slot: i64)
-    let pid: i64 = g_tasks[slot].pid
+    let group: i64 = g_tasks[slot].tgid
     let reaper: i64 = reaper_of(slot)
     for i in 0..g_task_top
-        if g_tasks[i].ppid != pid or g_tasks[i].tgid == g_tasks[slot].tgid
+        if g_tasks[i].ppid != group or g_tasks[i].tgid == group
             continue
         match g_run[i].kind
             RunKind.Free => pass
@@ -12248,8 +12290,10 @@ fn orphan_children(slot: i64)
                 if g_tasks[i].persona.pdeathsig != 0
                     apply_sig(i, g_tasks[i].persona.pdeathsig)
                 g_tasks[i].ppid = reaper
+                g_tasks[i].forker = reaper
             RunKind.Zombie =>
                 g_tasks[i].ppid = reaper
+                g_tasks[i].forker = reaper
                 wake_parent(i)
 
 # A sparse anonymous file uses a two-level page index in the guest's

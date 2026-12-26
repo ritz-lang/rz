@@ -1447,6 +1447,73 @@ static void test_file_calls(void) {
     sys1(SYS_unlink, path);
 }
 
+/* A thread forks a child; the child outlives the thread. The child is the
+ * process's: its getppid() is the process. While the thread lives,
+ * __WNOTHREAD in main finds no child of main's own; once it has ended, the
+ * child is main's, as Linux hands an ended thread's children to another
+ * thread of the group. main's blocking wait4, which only the child's exit
+ * can end, reaps it. Go forks on one thread and waits on another. */
+#define CLONE_THREAD_FLAGS 0x50F00 /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
+#define WNOTHREAD 0x20000000
+static volatile i64 forked_child;
+static volatile int forker_state; /* 1 forked, 2 told to end, 3 ending */
+static i64 group_pid;
+static u64 forker_stack[1024] __attribute__((aligned(16)));
+
+static void forker(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(300);
+        sys1(SYS_exit, sys0(SYS_getppid) == group_pid ? 7 : 8);
+    }
+    forked_child = child;
+    forker_state = 1;
+    for (int i = 0; i < 400 && forker_state != 2; i++) {
+        sleep_ms(5);
+    }
+    forker_state = 3;
+    sys1(SYS_exit, 0); /* this thread only */
+}
+
+/* Up to 2 s for the forker to reach `state`. */
+static int forker_reached(int state) {
+    for (int i = 0; i < 400 && forker_state != state; i++) {
+        sleep_ms(5);
+    }
+    return forker_state == state;
+}
+
+static void test_a_threads_child(void) {
+    group_pid = sys0(SYS_getpid);
+    i64 tid;
+    __asm__ __volatile__("syscall\n test %%rax, %%rax\n jnz 1f\n call *%%rbx\n ud2\n 1:"
+                         : "=a"(tid)
+                         : "a"((u64)SYS_clone), "D"((u64)CLONE_THREAD_FLAGS), "S"(&forker_stack[1024]),
+                           "d"(0), "b"(forker)
+                         : "rcx", "r11", "memory");
+    check("a thread to fork from", tid > 0, tid);
+    int forked = forker_reached(1);
+    i64 child = forked_child;
+    check("the thread forked", forked && child > 0, child);
+    if (child <= 0) {
+        return;
+    }
+    int info[32];
+    i64 r = sys4(SYS_waitid, 1, child, info, 4 | 1 | WNOTHREAD);
+    check("__WNOTHREAD: a living thread's child is not main's own", r == -ECHILD, r);
+    forker_state = 2;
+    int ended = forker_reached(3);
+    sleep_ms(50);
+    r = sys4(SYS_waitid, 1, child, info, 4 | 1 | WNOTHREAD);
+    check("__WNOTHREAD: an ended thread's child is main's", ended && r == 0, r);
+    int status = -1;
+    r = sys4(SYS_wait4, child, &status, 0, 0);
+    check("main's wait4 reaps the child another thread forked", r == child, r);
+    check("the child's getppid is the process, not the thread", ((status >> 8) & 255) == 7, status);
+    r = sys4(SYS_waitid, 0, 0, info, 4 | 1);
+    check("no child is left after", r == -ECHILD, r);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -1474,6 +1541,7 @@ int main(void) {
     test_startup();
     test_handlers();
     test_sigchld();
+    test_a_threads_child();
     out("c6: done ");
     out_num(passed);
     out("/");
