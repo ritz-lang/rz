@@ -89,22 +89,27 @@ def _live_slots_decode_and_free_ones_are_skipped():
         + _slot(0, 0, 9, 0, 0, 0, b"")
         + _slot(7, 1, 1, 0, 3, 0, b"netd")
     )
-    slots = sd.decode_procs(buf)
+    slots = sd.decode_procs(buf, [1, 0, 0])
     assert slots == [
-        sd.Slot(index=0, pid=1, state=2, generation=5, block=3, home=0, on=0, name="init"),
-        sd.Slot(index=2, pid=7, state=1, generation=1, block=0, home=3, on=0, name="netd"),
+        sd.Slot(index=0, pid=1, state=2, generation=5, block=3, home=0, on=0, name="init", used=1),
+        sd.Slot(index=2, pid=7, state=1, generation=1, block=0, home=3, on=0, name="netd", used=0),
     ]
     lines = sd.format_slots(slots)
     assert "pid    1 blocked  block irq" in lines[0]
-    assert "pid    7 running  block -     home  3 on  0" in lines[1]
+    assert "pid    7 running  block -     home  3 on  0 used 0 gen 1 netd" in lines[1]
+    assert sd.format_slots(sd.decode_procs(buf))[1].endswith("on  0 gen 1 netd")
+    assert sd.BLOCKS[10] == "page"
 
 
 def _per_cpu_lines_show_slots_not_slot_plus_one():
     """Per cpu lines show slots not slot plus one."""
-    lines = sd.format_per_cpu(2, [1, 0], [0, 1], [1, 0], [0, 4])
-    assert lines == [
-        "cpu 0: cur slot   0 draining 0 kick_pending 1 move slot  -1",
-        "cpu 1: cur slot  -1 draining 1 kick_pending 0 move slot   3",
+    st = sd.PerCpu(cur=[1, 0], draining=[0, 1], kick=[1, 0], move=[0, 4], next=[3, 0],
+                   rank=[2, 0], repick=[0, 1], idle=[0, 1])
+    assert sd.format_per_cpu(2, st) == [
+        "cpu 0: cur slot   0 draining 0 kick_pending 1 move slot  -1 next slot   2 "
+        "rank_to_beat 2 repick 0 idle 0",
+        "cpu 1: cur slot  -1 draining 1 kick_pending 0 move slot   3 next slot  -1 "
+        "rank_to_beat 0 repick 1 idle 1",
     ]
 
 
@@ -172,10 +177,17 @@ class _FakeHmp:
     """A monitor whose guest memory is `memory` (address to bytes) and
     whose every other answer is `info lapic`'s timer line."""
 
-    def __init__(self, memory: dict[int, bytes]):
+    def __init__(self, memory: dict[int, bytes], regs: dict[int, str] | None = None):
         self.memory = memory
+        self.regs = regs or {}
+        self.cpu = 0
 
     def run(self, cmd: str) -> str:
+        if cmd.startswith("cpu "):
+            self.cpu = int(cmd.split()[1])
+            return ""
+        if cmd == "info registers":
+            return self.regs.get(self.cpu, "")
         m = re.match(r"x /(\d+)xg (0x[0-9a-f]+)", cmd)
         if m is None:
             return "LVTT\t 0x00020020 active-hi edge     periodic     Fixed  (vec 32)\r\n"
@@ -205,9 +217,73 @@ def _kernel_state_reads_guest_memory_through_any_runner():
         sd.nm_text = nm_text
     assert lines[0] == "interrupts (H1):"
     assert any("LVTT" in line for line in lines)
-    assert "scheduling (H3):" in lines
-    assert any("pid    9 blocked  block wait" in line and "dash" in line for line in lines)
+    assert "scheduling (H3), first reading:" in lines
+    assert "scheduling (H3), 0s later:" in lines
+    assert sum("pid    9 blocked  block wait" in line and "dash" in line for line in lines) == 2
+    assert "stacks, kernel mode:" in lines
+    assert sum(line.strip().startswith("proc_next_pid ") for line in lines) == 2
     assert missing[0].startswith("stall dump: no symbol for procs")
+
+
+def _regs(rip: int, rbp: int, cs: int) -> str:
+    return (f"RAX=0000000000000000 RBX=0000000000000000\r\n"
+            f"RSI=0000000000000000 RDI=0000000000000000 RBP={rbp:016x} RSP={rbp - 64:016x}\r\n"
+            f"RIP={rip:016x} RFL=00000246 [---Z-P-] CPL={cs & 3} II=0\r\n"
+            f"CS ={cs:04x} 0000000000000000 ffffffff 00af9b00 DPL=0 CS64 [-RA]\r\n")
+
+
+def _kernel_stacks_follow_the_rbp_chain_symbolised():
+    """Kernel stacks follow the RBP chain, symbolised; a user-mode CPU says so."""
+    nm = ("ffffffff80100000 0000000000000040 T cpu_pause__0badc0de\n"
+          "ffffffff80100100 0000000000000200 T idle_take__0badc0de\n"
+          "ffffffff80100400 0000000000000200 t sched_loop__0badc0de\n"
+          "ffffffff80900000 0000000000001000 B procs__0badc0de\n")
+    table = sd.text_symbols(nm)
+    assert [name for _, name in table] == ["cpu_pause", "idle_take", "sched_loop"]
+    assert sd.symbolise(table, 0xFFFFFFFF80100106) == "idle_take+0x6"
+    assert sd.symbolise(table, 0x1000) == "0x1000"
+    f1, f2 = 0xFFFF900000001000, 0xFFFF900000001100
+    word = lambda v: v.to_bytes(8, "little")
+    mon = _FakeHmp(
+        {f1: word(f2) + word(0xFFFFFFFF80100120), f2: word(0) + word(0xFFFFFFFF80100410)},
+        {0: _regs(0xFFFFFFFF80100006, f1, 0x8), 1: _regs(0x100001000, 0x7FFF0000, 0x33)},
+    )
+    assert sd.stack_lines(mon, table, 3) == [
+        "cpu 0: cpu_pause+0x6 < idle_take+0x20 < sched_loop+0x10",
+        "cpu 1: user mode, RIP 0x100001000",
+        "cpu 2: no registers",
+    ]
+
+
+def _page_waits_show_blocked_slots_and_the_storer():
+    """Page waits show each slot blocked on a page, and pager_client always."""
+    lay = sd.PAGE_WAIT_LAYOUT
+
+    def row(obj: int, page: int, store: int, pager: int, errno: int, status: int) -> bytes:
+        r = bytearray(lay["stride"])
+        r[lay["object"]:lay["object"] + 8] = obj.to_bytes(8, "little")
+        r[lay["page"]:lay["page"] + 8] = page.to_bytes(8, "little")
+        r[lay["store"]] = store
+        r[lay["pager"]:lay["pager"] + 8] = pager.to_bytes(8, "little")
+        r[lay["errno"]:lay["errno"] + 8] = errno.to_bytes(8, "little", signed=True)
+        r[lay["status"]:lay["status"] + 8] = status.to_bytes(8, "little")
+        return bytes(r)
+
+    rows = row(0, 0, 0, 0, 0, 0) + row(0x41, 7, 1, 0x99, 0, (12 << 8) | 2) \
+        + row(0x42, 3, 0, 0x99, -5, (4 << 8) | 0)
+    slots = [
+        sd.Slot(index=0, pid=1, state=2, generation=1, block=1, home=0, on=0, name="init"),
+        sd.Slot(index=1, pid=9, state=2, generation=1, block=10, home=3, on=3, name="other"),
+        sd.Slot(index=2, pid=71, state=1, generation=1, block=0, home=3, on=3, name="pager_client"),
+    ]
+    assert sd.format_page_waits(slots, rows) == [
+        "page_wait slot   1 other: object 0x41 page 7 store 1 pager 0x99 errno 0 turn 12 state Delivered",
+        "page_wait slot   2 pager_client: object 0x42 page 3 store 0 pager 0x99 errno -5 turn 4 state Idle",
+    ]
+    assert sd.format_page_waits(slots, rows[:48]) == [
+        "page_wait slot   1 other: not read",
+        "page_wait slot   2 pager_client: not read",
+    ]
 
 
 CHECKS = [
@@ -220,6 +296,8 @@ CHECKS = [
     ("proc layout is the one the ritz layout test checks", (_proc_layout_is_the_one_the_ritz_layout_test_checks,)),
     ("the tier1 watcher dumps kernel state on a stall", (_the_tier1_watcher_dumps_kernel_state_on_a_stall,)),
     ("kernel state reads guest memory through any runner", (_kernel_state_reads_guest_memory_through_any_runner,)),
+    ("kernel stacks follow the rbp chain symbolised", (_kernel_stacks_follow_the_rbp_chain_symbolised,)),
+    ("page waits show blocked slots and the storer", (_page_waits_show_blocked_slots_and_the_storer,)),
 ]
 
 
