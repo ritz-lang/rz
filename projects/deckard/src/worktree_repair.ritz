@@ -1,0 +1,265 @@
+# worktree_repair: `deckard worktree repair [--[no-]relative-paths] [<path>...]`.
+#
+# A linked worktree and its record name each other: the record's `gitdir`
+# file names the worktree's `.git` file, which names the record. Moving
+# either by hand breaks one of the two. `repair` mends them from whichever
+# side still leads somewhere, in git's order:
+#
+#   - from each `<path>` (the top of the worktree the command runs in when
+#     none is given), a worktree whose `.git` file still finds a record gets
+#     that record's `gitdir` file pointed back at it;
+#   - then from the repository, every record whose worktree is where the
+#     record says gets its `.git` file rewritten when that is broken or
+#     wrong, the records taken in the order they are stored.
+#
+# A link in the wrong style, absolute where relative ones were asked for or
+# the reverse, is rewritten too. Each repair is announced on stderr as git
+# announces it. What cannot be repaired is an `error:` line and an exit
+# status of 1.
+
+import ritzlib.fs {
+    leads_to_dir,
+    path_dirname,
+    path_exists,
+    path_join,
+    read_file_capped,
+    real_path,
+}
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+import lib.repo { MAX_GIT_FILE, read_git_file }
+import lib.worktree_record { DOT_GIT, GITDIR_FILE, LinkStyle, Record, record_at, record_in }
+import lib.worktrees { WorktreeEntry, linked_worktrees, main_root }
+
+import src.cmd_output { EXIT_FATAL, fatal }
+import src.cmd_repo { RepoContext, load_user_config, open_context }
+import src.worktree_target { link_style, write_links }
+
+const GIT_FILE_PREFIX: StrView = "gitdir:"
+
+const GIT_FILE_STYLE: StrView = ".git file absolute/relative path mismatch"
+
+const EXIT_UNREPAIRED: i32 = 1
+
+# What one repair came to.
+enum Outcome
+    Sound                       # nothing was wrong
+    Repaired                    # a link was rewritten
+    Failed                      # it could not be; an error was printed
+
+# A record and the worktree to link it with.
+struct Link
+    record: @Record
+    worktree: StrView
+
+# The repository `repair` runs in, and the style its links are to have.
+struct Repair
+    ctx: RepoContext
+    config: ConfigSet
+    style: LinkStyle
+
+# `deckard worktree repair <paths>`; `relative` is `--[no-]relative-paths`
+# when either was given.
+pub fn run_worktree_repair(paths: Span<StrView>, relative: Option<bool>) -> i32
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let config: ConfigSet = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let style: LinkStyle = match link_style(@config, relative)
+        Ok(value) => value
+        Err(bad) =>
+            bad.print()
+            return EXIT_FATAL
+    let repair: Repair = Repair { ctx: ctx, config: config, style: style }
+    var status: i32 = 0
+    if paths.len == 0
+        if failed(repair.record_of("."))
+            status = EXIT_UNREPAIRED
+    for i in 0..paths.len
+        # git mends each path in turn and dies at an empty one.
+        if paths.get(i).is_empty()
+            return fatal("The empty string is not a valid path")
+        if failed(repair.record_of(paths.get(i)))
+            status = EXIT_UNREPAIRED
+    # The records are read once the paths are mended, so a worktree found
+    # again by its path is not mended twice.
+    let common_dir: StrView = repair.ctx.common_dir()
+    let entries: Vec<WorktreeEntry> = match linked_worktrees(common_dir, repair.ctx.kind())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    for i in 0..entries.len()
+        if failed(repair.git_file_of(@entries[i]))
+            status = EXIT_UNREPAIRED
+    status
+
+fn failed(outcome: Outcome) -> bool
+    match outcome
+        Sound => false
+        Repaired => false
+        Failed => true
+
+# Print that `path` could not be repaired, and why.
+fn refuse(why: StrView, path: StrView) -> Outcome
+    eprint("error: {why}: {path}\n")
+    Outcome.Failed
+
+# Print that the `.git` at `path` leads to no repository, for the reason
+# `detail`.
+fn refuse_unlocated(detail: StrView, path: StrView) -> Outcome
+    eprint("error: unable to locate repository; {detail}: {path}\n")
+    Outcome.Failed
+
+# Refuse the path `typed`, which is `worktree` in full and has no `.git`:
+# a directory lacks only the file, and anything else is no path to repair.
+fn no_git_file(worktree: StrView, typed: StrView) -> Outcome
+    if not leads_to_dir(worktree)
+        return refuse("not a valid path", typed)
+    match real_path(worktree)
+        Ok(dir) =>
+            let missing: String = path_join(dir.as_view(), DOT_GIT)
+            refuse_unlocated(".git file broken", missing.as_view())
+        Err(_) => refuse("not a valid path", typed)
+
+impl Repair
+    # Announce the repair `what` of `path`, then point `record` and the
+    # worktree at `worktree` at each other.
+    fn relink(self: @Repair, what: StrView, path: StrView, link: Link) -> Outcome
+        eprint("repair: {what}: {path}\n")
+        match write_links(link.record, link.worktree, self.style, @self.config)
+            Ok(_) => Outcome.Repaired
+            Err(e) =>
+                let why: String = e.describe()
+                eprint("error: could not write the links ({why.as_view()}): {path}\n")
+                Outcome.Failed
+
+    # Mend the `.git` file of the worktree `entry` records, when the
+    # worktree is where the record says and the file does not lead back to
+    # the record.
+    fn git_file_of(self: @Repair, entry: @WorktreeEntry) -> Outcome
+        let path: StrView = entry.path()
+        # A worktree that is gone has no file to mend.
+        if not path_exists(path)
+            return Outcome.Sound
+        if not leads_to_dir(path)
+            return refuse("not a directory", path)
+        let record: Record = match entry.record()
+            Some(value) => value
+            None => return Outcome.Sound
+        let record_dir: String = match real_path(record.dir())
+            Ok(value) => value
+            Err(_) => return Outcome.Sound
+        let git_file: String = path_join(path, DOT_GIT)
+        match read_git_file(git_file.as_view())
+            Ok(named) =>
+                let link: Link = Link { record: @record, worktree: path }
+                if not named.eq_string(@record_dir)
+                    return self.relink(".git file incorrect", path, link)
+                # git reads the file as a real path, so a relative style
+                # finds every sound file absolute and writes it again.
+                match self.style
+                    Absolute => Outcome.Sound
+                    Relative => self.relink(GIT_FILE_STYLE, path, link)
+            Err(e) =>
+                match e
+                    NotAFile(_) => refuse(".git is not a file", path)
+                    NotFound | Io | BadGitFile | NoGitFilePath | GitFileTooLarge | NotARepository =>
+                        let link: Link = Link { record: @record, worktree: path }
+                        self.relink(".git file broken", path, link)
+
+    # Mend the record of the worktree at `typed`, a path taken from the top
+    # of the worktree the command runs in: its `gitdir` file is rewritten
+    # when it does not name this worktree. The main worktree has no record
+    # and is passed over.
+    fn record_of(self: @Repair, typed: StrView) -> Outcome
+        let worktree: String = match path_resolve(self.ctx.worktree(), typed)
+            Ok(value) => value
+            Err(_) => return refuse("not a valid path", typed)
+        let git_path: String = path_join(worktree.as_view(), DOT_GIT)
+        let git_file: String = match real_path(git_path.as_view())
+            Ok(value) => value
+            Err(_) => return no_git_file(worktree.as_view(), typed)
+        let root: StrView = path_dirname(git_file.as_view())
+        match real_path(main_root(self.ctx.common_dir()))
+            Ok(main) =>
+                if main.eq(root)
+                    return Outcome.Sound
+            Err(_) => pass
+        let named: Option<String> = match read_git_file(git_file.as_view())
+            Ok(value) => Some(value)
+            Err(e) =>
+                match e
+                    NotARepository(_) => None
+                    NotAFile(_) => return refuse_unlocated(".git is not a file", git_file.as_view())
+                    NotFound | Io | BadGitFile | NoGitFilePath | GitFileTooLarge =>
+                        return refuse_unlocated(".git file broken", git_file.as_view())
+        # A record of this repository with the id the file names wins over
+        # a record elsewhere: the worktree was copied or moved along with
+        # the repository, and the file still names the old place.
+        let found: Option<String> = match self.inferred_record(git_file.as_view())
+            Some(value) => Some(value)
+            None => named
+        let record: Record = match found
+            Some(dir) => record_in(dir.as_view())
+            None =>
+                let detail: StrView = ".git file does not reference a repository"
+                return refuse_unlocated(detail, git_file.as_view())
+        let reason: StrView = match gitdir_fault(@record, git_file.as_view(), self.style)
+            Some(value) => value
+            None => return Outcome.Sound
+        let gitdir_file: String = path_join(record.dir(), GITDIR_FILE)
+        self.relink(reason, gitdir_file.as_view(), Link { record: @record, worktree: root })
+
+    # The record of this repository that the `.git` file at `git_file`
+    # names by id, whatever directory it says the record is in; None when
+    # the file names no id or this repository has no such record.
+    fn inferred_record(self: @Repair, git_file: StrView) -> Option<String>
+        let text: String = match read_file_capped(git_file, MAX_GIT_FILE)
+            Ok(value) => value
+            Err(_) => return None
+        if not text.starts_with(GIT_FILE_PREFIX)
+            return None
+        let named: StrView = text.as_view().trim()
+        let slash: i64 = named.rfind("/")
+        if slash >= named.len
+            return None
+        let record: Record = record_at(self.ctx.common_dir(), named.skip(slash + 1))?
+        if not leads_to_dir(record.dir())
+            return None
+        match real_path(record.dir())
+            Ok(real) => Some(real)
+            Err(_) => None
+
+# What is wrong with the `gitdir` file of `record`, in git's words, when it
+# does not name the `.git` file at the real path `git_file` in `style`:
+# unreadable, written in the other style, or naming another place. None
+# when it is as it should be.
+fn gitdir_fault(record: @Record, git_file: StrView, style: LinkStyle) -> Option<StrView>
+    let file: String = path_join(record.dir(), GITDIR_FILE)
+    let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+        Ok(value) => value
+        Err(_) => return Some("gitdir unreadable")
+    let is_absolute: bool = text.starts_with("/")
+    let wants_absolute: bool = match style
+        Absolute => true
+        Relative => false
+    if is_absolute != wants_absolute
+        return Some("gitdir absolute/relative path mismatch")
+    let written: StrView = text.as_view().trim_end()
+    # An absolute path is compared as it is written, a relative one by
+    # where it leads.
+    let names_it: bool = if is_absolute
+        written.eq(git_file)
+    else
+        let joined: String = path_join(record.dir(), written)
+        match real_path(joined.as_view())
+            Ok(real) => real.eq(git_file)
+            Err(_) => false
+    if names_it then None else Some("gitdir incorrect")

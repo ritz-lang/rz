@@ -1,0 +1,424 @@
+# test/test_worktree_add.ritz - `deckard worktree add` against git's.
+#
+# Each case runs the same `worktree add` with deckard on one side of a yard
+# and git on the other, then compares what was printed, the exit status, the
+# record and link files written, and what git itself reads back from the
+# worktree deckard made.
+
+import ritzlib.strview { StrView }
+
+import test.support.twin { Twin, same_git_answer, same_worktree_file }
+import test.support.yard {
+    Yard,
+    agree,
+    agree_from,
+    delete_from_both,
+    git_in_both,
+    git_reads_alike,
+    gone_from_both,
+    refuse_alike,
+    same_yard_file,
+    write_in_both,
+    yard_with_history,
+    yard_without_commits,
+}
+
+const FATAL: i32 = 128
+const BRANCH_FAILED: i32 = 255
+
+# True when git reads the worktree `name` alike on both sides: its index,
+# its files and what `worktree list` says of the whole repository.
+[[test_helper]]
+fn git_accepts(yard: @Yard, name: StrView) -> bool
+    let worktree: Twin = yard.beside(name)
+    let stages: []StrView = ["ls-files", "-s"]
+    let status: []StrView = ["status", "--porcelain", "--untracked-files=all"]
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    let fsck: []StrView = ["fsck", "--strict"]
+    let index: bool = same_git_answer(@worktree, @stages)
+    let clean: bool = same_git_answer(@worktree, @status)
+    index and clean and git_reads_alike(yard, @list) and git_reads_alike(yard, @fsck)
+
+[[test]]
+fn test_worktree_add_makes_a_branch_named_for_the_path() -> i32
+    let yard: Yard = yard_with_history("7168add-new")
+    let add: []StrView = ["worktree", "add", "../w1"]
+    assert agree(@yard, @add, 0), "deckard prints what git prints"
+    assert same_yard_file(@yard, "w1/.git"), "the worktree names its record"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/gitdir"), "the record names the worktree"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/commondir"), "and the way back"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "its HEAD is on the new branch"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/ORIG_HEAD"), "ORIG_HEAD is the reset's"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/logs/HEAD"), "HEAD's reflog is git's"
+    assert same_yard_file(@yard, "main/.git/refs/heads/w1"), "the branch is at HEAD"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/w1"), "with git's reflog line"
+    assert gone_from_both(@yard, "main/.git/worktrees/w1/locked"), "the lock held while adding went"
+    let worktree: Twin = yard.beside("w1")
+    assert same_worktree_file(@worktree, "a.txt"), "the files are checked out"
+    assert git_accepts(@yard, "w1"), "git reads the worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_checks_out_an_existing_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-branch")
+    let named: []StrView = ["worktree", "add", "../w2", "side"]
+    assert agree(@yard, @named, 0), "a branch given as the commit-ish is checked out"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/HEAD"), "HEAD is on it"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/logs/HEAD"), "with git's reflog"
+    assert git_accepts(@yard, "w2"), "git reads the worktree as its own"
+
+    let branch: []StrView = ["branch", "w3", "v1"]
+    git_in_both(@yard, @branch)
+    let by_path: []StrView = ["worktree", "add", "../w3"]
+    assert agree(@yard, @by_path, 0), "a branch named for the path is checked out, not made"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/w3"), "its reflog gains nothing"
+    assert git_accepts(@yard, "w3"), "git reads that worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_detaches_at_a_commit() -> i32
+    let yard: Yard = yard_with_history("7168add-detach")
+    let detach: []StrView = ["worktree", "add", "--detach", "../w1"]
+    assert agree(@yard, @detach, 0), "--detach leaves HEAD at the commit"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD holds the id"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/logs/HEAD"), "its reflog has no reset line"
+    assert gone_from_both(@yard, "main/.git/refs/heads/w1"), "no branch is made"
+
+    let tag: []StrView = ["worktree", "add", "../w2", "v1"]
+    assert agree(@yard, @tag, 0), "a commit-ish that is no branch detaches too"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/HEAD"), "at the tagged commit"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/ORIG_HEAD"), "ORIG_HEAD is still written"
+    assert git_accepts(@yard, "w2"), "git reads the worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_b_starts_a_branch_and_capital_b_resets_one() -> i32
+    let yard: Yard = yard_with_history("7168add-b")
+    let create: []StrView = ["worktree", "add", "-b", "topic", "../w1", "v1"]
+    assert agree(@yard, @create, 0), "-b makes the branch at the commit-ish"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/topic"), "its reflog names the start"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/logs/HEAD"), "HEAD's reflog is git's"
+
+    let taken: []StrView = ["worktree", "add", "-b", "side", "../w2"]
+    assert agree(@yard, @taken, BRANCH_FAILED), "-b refuses a name that is taken"
+    assert gone_from_both(@yard, "w2"), "and makes nothing"
+
+    let reset: []StrView = ["worktree", "add", "-B", "side", "../w2"]
+    assert agree(@yard, @reset, 0), "-B moves the branch"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/side"), "with git's reset line"
+    assert git_accepts(@yard, "w2"), "git reads the worktree as its own"
+
+    let in_use: []StrView = ["worktree", "add", "-B", "topic", "../w3"]
+    assert agree(@yard, @in_use, FATAL), "-B refuses a branch a worktree has"
+    0
+
+[[test]]
+fn test_worktree_add_takes_a_branch_named_in_hex_digits() -> i32
+    let yard: Yard = yard_with_history("7168add-hex")
+    let short: []StrView = ["worktree", "add", "-b", "fa2", "../w1"]
+    assert agree(@yard, @short, 0), "three hex digits are a branch name, too few for an id"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD is on it"
+    let long: []StrView = ["worktree", "add", "-b", "beef", "../w2"]
+    assert agree(@yard, @long, 0), "a branch wins over an abbreviated id spelled the same"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/HEAD"), "HEAD is on that one too"
+    0
+
+[[test]]
+fn test_worktree_add_follows_the_one_remote_that_has_the_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-remote")
+    let origin: []StrView = ["remote", "add", "origin", "https://example.invalid/one.git"]
+    git_in_both(@yard, @origin)
+    let other: []StrView = ["remote", "add", "other", "https://example.invalid/two.git"]
+    git_in_both(@yard, @other)
+    let feature: []StrView = ["update-ref", "refs/remotes/origin/feature", "HEAD~1"]
+    git_in_both(@yard, @feature)
+    let both_one: []StrView = ["update-ref", "refs/remotes/origin/both", "HEAD~1"]
+    git_in_both(@yard, @both_one)
+    let both_two: []StrView = ["update-ref", "refs/remotes/other/both", "HEAD~1"]
+    git_in_both(@yard, @both_two)
+
+    let add: []StrView = ["worktree", "add", "../w1", "feature"]
+    assert agree(@yard, @add, 0), "a name only one remote has starts a branch that tracks it"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/feature"), "its reflog names the remote"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "the worktree is on the new branch"
+    let upstreams: []StrView = ["config", "--get-regexp", "^branch\\."]
+    assert git_reads_alike(@yard, @upstreams), "git reads the same upstream on both sides"
+
+    let ambiguous: []StrView = ["worktree", "add", "../w2", "both"]
+    assert agree(@yard, @ambiguous, FATAL), "a name two remotes have names nothing"
+    let named: []StrView = ["worktree", "add", "-b", "mine", "../w2", "origin/feature"]
+    assert agree(@yard, @named, 0), "-b at a remote-tracking branch tracks it too"
+    let quiet: []StrView = ["worktree", "add", "-q", "-b", "hush", "../w3", "origin/both"]
+    assert agree(@yard, @quiet, 0), "-q says nothing of it"
+    assert git_reads_alike(@yard, @upstreams), "and git reads every upstream alike"
+    let detached: []StrView = ["worktree", "add", "../w4", "origin/feature"]
+    assert agree(@yard, @detached, 0), "the remote-tracking branch itself is checked out detached"
+    assert git_accepts(@yard, "w4"), "git reads the worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_no_checkout_leaves_the_tree_empty() -> i32
+    let yard: Yard = yard_with_history("7168add-bare")
+    let add: []StrView = ["worktree", "add", "--no-checkout", "../w1"]
+    assert agree(@yard, @add, 0), "nothing says where HEAD is"
+    assert gone_from_both(@yard, "w1/a.txt"), "no file is written"
+    assert gone_from_both(@yard, "main/.git/worktrees/w1/index"), "nor an index"
+    assert gone_from_both(@yard, "main/.git/worktrees/w1/ORIG_HEAD"), "nor ORIG_HEAD"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/logs/HEAD"), "HEAD's reflog has one line"
+    0
+
+[[test]]
+fn test_worktree_add_lock_keeps_the_worktree_locked() -> i32
+    let yard: Yard = yard_with_history("7168add-lock")
+    let reasoned: []StrView = ["worktree", "add", "--lock", "--reason", "on a stick", "../w1"]
+    assert agree(@yard, @reasoned, 0), "--lock --reason adds as usual"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/locked"), "and leaves the reason"
+
+    let plain: []StrView = ["worktree", "add", "--lock", "../w2"]
+    assert agree(@yard, @plain, 0), "--lock alone adds too"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/locked"), "with git's stock reason"
+
+    let unlocked: []StrView = ["worktree", "add", "--reason", "why", "../w3"]
+    assert agree(@yard, @unlocked, FATAL), "--reason without --lock is refused"
+    0
+
+[[test]]
+fn test_worktree_add_orphan_starts_an_unborn_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-orphan")
+    let add: []StrView = ["worktree", "add", "--orphan", "../w1"]
+    assert agree(@yard, @add, 0), "deckard prints what git prints"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD is on the unborn branch"
+    assert gone_from_both(@yard, "main/.git/refs/heads/w1"), "which has no commit"
+    assert gone_from_both(@yard, "main/.git/worktrees/w1/logs/HEAD"), "and no reflog"
+    assert gone_from_both(@yard, "w1/a.txt"), "the tree is empty"
+    let worktree: Twin = yard.beside("w1")
+    let status: []StrView = ["status", "--porcelain", "--untracked-files=all"]
+    assert same_git_answer(@worktree, @status), "git reads the worktree as clean"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "and lists it on its unborn branch"
+    0
+
+[[test]]
+fn test_worktree_add_quiet_prints_nothing() -> i32
+    let yard: Yard = yard_with_history("7168add-quiet")
+    let add: []StrView = ["worktree", "add", "-q", "../w1"]
+    assert agree(@yard, @add, 0), "-q is silent, as git's is"
+    assert git_accepts(@yard, "w1"), "and the worktree is made"
+    0
+
+[[test]]
+fn test_worktree_add_refuses_a_branch_another_worktree_has() -> i32
+    let yard: Yard = yard_with_history("7168add-inuse")
+    let main: []StrView = ["worktree", "add", "../w1", "main"]
+    assert agree(@yard, @main, FATAL), "the main worktree's branch is in use"
+    assert gone_from_both(@yard, "w1"), "nothing is made"
+    assert gone_from_both(@yard, "main/.git/worktrees"), "and no record is left"
+
+    let first: []StrView = ["worktree", "add", "../w1", "side"]
+    assert agree(@yard, @first, 0), "a free branch is taken"
+    let second: []StrView = ["worktree", "add", "../w2", "side"]
+    assert agree(@yard, @second, FATAL), "a linked worktree's branch is in use"
+    let forced: []StrView = ["worktree", "add", "-f", "../w2", "side"]
+    assert agree(@yard, @forced, 0), "-f checks it out twice"
+    assert git_accepts(@yard, "w2"), "git reads the worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_refuses_a_path_that_is_taken() -> i32
+    let yard: Yard = yard_with_history("7168add-taken")
+    let full: []StrView = ["worktree", "add", "../main"]
+    assert agree(@yard, @full, FATAL), "a directory with files in it"
+
+    let add: []StrView = ["worktree", "add", "../w1", "side"]
+    assert agree(@yard, @add, 0), "a worktree is added"
+    delete_from_both(@yard, "w1")
+    let again: []StrView = ["worktree", "add", "../w1", "--detach"]
+    assert agree(@yard, @again, FATAL), "its record still holds the path"
+    let forced: []StrView = ["worktree", "add", "-f", "../w1", "--detach"]
+    assert agree(@yard, @forced, 0), "-f takes the path over"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "under the same id"
+    assert git_accepts(@yard, "w1"), "git reads the worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_add_refuses_what_names_no_commit_or_no_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-bad")
+    let missing: []StrView = ["worktree", "add", "../w1", "nosuch"]
+    assert agree(@yard, @missing, FATAL), "a commit-ish that names nothing"
+    let bad_name: []StrView = ["worktree", "add", "-b", "bad..name", "../w1"]
+    assert agree(@yard, @bad_name, BRANCH_FAILED), "a name no branch may have"
+    let both: []StrView = ["worktree", "add", "-b", "x", "-B", "y", "../w1"]
+    assert agree(@yard, @both, FATAL), "-b with -B"
+    let detached: []StrView = ["worktree", "add", "--detach", "-b", "x", "../w1"]
+    assert agree(@yard, @detached, FATAL), "-b with --detach"
+    assert gone_from_both(@yard, "w1"), "none of them makes the worktree"
+    assert gone_from_both(@yard, "main/.git/worktrees"), "or a record"
+    0
+
+[[test]]
+fn test_worktree_add_sanitises_the_record_name() -> i32
+    let yard: Yard = yard_with_history("7168add-id")
+    let odd: []StrView = ["worktree", "add", "--detach", "../odd ~name..x.lock", "HEAD"]
+    assert agree(@yard, @odd, 0), "a path no ref could be named for is still added"
+    assert same_yard_file(@yard, "main/.git/worktrees/odd--name.x/gitdir"), "under git's id for it"
+
+    let first: []StrView = ["worktree", "add", "--detach", "../w1"]
+    assert agree(@yard, @first, 0), "one worktree called w1"
+    let nested: []StrView = ["worktree", "add", "--detach", "../deep/w1"]
+    assert agree(@yard, @nested, 0), "and another with the same last name"
+    assert same_yard_file(@yard, "main/.git/worktrees/w11/gitdir"), "gets a numbered id"
+    0
+
+[[test]]
+fn test_worktree_add_runs_from_a_subdirectory_and_a_linked_worktree() -> i32
+    let yard: Yard = yard_with_history("7168add-from")
+    let first: []StrView = ["worktree", "add", "-q", "../w1"]
+    assert agree(@yard, @first, 0), "a first worktree"
+    let linked: Twin = yard.beside("w1")
+    let from_linked: []StrView = ["worktree", "add", "../w2"]
+    assert agree_from(@yard, @linked, @from_linked, 0), "a worktree added from a linked one"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/gitdir"), "is recorded in the shared one"
+    assert same_yard_file(@yard, "w2/.git"), "and names its record there"
+    assert git_accepts(@yard, "w2"), "git reads the worktree as its own"
+
+    let again: []StrView = ["worktree", "add", "../w2"]
+    assert agree_from(@yard, @linked, @again, FATAL), "the path is then taken, in git's words"
+    0
+
+[[test]]
+fn test_worktree_add_refuses_arguments_that_do_not_parse() -> i32
+    let yard: Yard = yard_with_history("7168add-usage")
+    let none: []StrView = ["worktree", "add"]
+    assert refuse_alike(@yard, @none), "no path is a usage error"
+    let unknown: []StrView = ["worktree", "add", "--bogus", "../w1"]
+    assert refuse_alike(@yard, @unknown), "so is an unknown option, named as git names it"
+    let surplus: []StrView = ["worktree", "add", "../w1", "HEAD", "extra"]
+    assert refuse_alike(@yard, @surplus), "and a third argument"
+    assert gone_from_both(@yard, "w1"), "none of them makes the worktree"
+    0
+
+[[test]]
+fn test_worktree_add_orphan_refuses_a_branch_that_is_taken() -> i32
+    let yard: Yard = yard_with_history("7168add-orphan-taken")
+    let in_use: []StrView = ["worktree", "add", "--orphan", "-b", "main", "../w1"]
+    assert agree(@yard, @in_use, FATAL), "a branch a worktree has is in use"
+    let exists: []StrView = ["worktree", "add", "--orphan", "-b", "side", "../w1"]
+    assert agree(@yard, @exists, FATAL), "a branch with commits is no orphan"
+    let forced: []StrView = ["worktree", "add", "-f", "--orphan", "-b", "main", "../w1"]
+    assert agree(@yard, @forced, FATAL), "-f lifts the in-use refusal only"
+    let bad_name: []StrView = ["worktree", "add", "--orphan", "-b", "a..b", "../w1"]
+    assert agree(@yard, @bad_name, FATAL), "a name no branch may have"
+    assert gone_from_both(@yard, "w1"), "none of them makes the worktree"
+    assert gone_from_both(@yard, "main/.git/worktrees/w1"), "or leaves a record"
+    assert same_yard_file(@yard, "main/.git/HEAD"), "and the main HEAD is where it was"
+    0
+
+[[test]]
+fn test_worktree_add_infers_an_orphan_in_a_repository_with_no_branch() -> i32
+    let yard: Yard = yard_without_commits("7168add-infer")
+    let add: []StrView = ["worktree", "add", "../e1"]
+    assert agree(@yard, @add, 0), "with nothing to start from, the branch is made unborn"
+    assert same_yard_file(@yard, "main/.git/worktrees/e1/HEAD"), "HEAD is on the path's name"
+    let named: []StrView = ["worktree", "add", "-b", "nb", "../e2"]
+    assert agree(@yard, @named, 0), "-b names the unborn branch"
+    assert same_yard_file(@yard, "main/.git/worktrees/e2/HEAD"), "HEAD is on it"
+    let quiet: []StrView = ["worktree", "add", "-q", "../e3"]
+    assert agree(@yard, @quiet, 0), "-q infers without saying so"
+    let commitish: []StrView = ["worktree", "add", "../e4", "main"]
+    assert agree(@yard, @commitish, FATAL), "a commit-ish is not inferred away"
+    let detached: []StrView = ["worktree", "add", "--detach", "../e5"]
+    assert agree(@yard, @detached, FATAL), "nor is --detach, which is told about --orphan"
+    assert gone_from_both(@yard, "e4"), "the refusals make nothing"
+    assert gone_from_both(@yard, "e5"), "either time"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "git lists the unborn worktrees alike"
+    0
+
+[[test]]
+fn test_worktree_add_from_an_unborn_head_points_at_orphan_when_branches_exist() -> i32
+    let yard: Yard = yard_with_history("7168add-unborn-head")
+    let orphan: []StrView = ["worktree", "add", "-q", "--orphan", "-b", "orph", "../o"]
+    git_in_both(@yard, @orphan)
+    let o: Twin = yard.beside("o")
+    let add: []StrView = ["worktree", "add", "../o-x"]
+    assert agree_from(@yard, @o, @add, FATAL), "HEAD names nothing, and git says what it holds"
+    let named: []StrView = ["worktree", "add", "-b", "ob", "../o-y"]
+    assert agree_from(@yard, @o, @named, FATAL), "the hint repeats -b"
+    assert gone_from_both(@yard, "o-x"), "nothing is made"
+    0
+
+[[test]]
+fn test_worktree_add_takes_a_path_whose_stale_record_is_below_a_missing_directory() -> i32
+    let yard: Yard = yard_with_history("7168add-deep-stale")
+    let deep: []StrView = ["worktree", "add", "-q", "--detach", "../deep/w"]
+    git_in_both(@yard, @deep)
+    delete_from_both(@yard, "deep")
+    let again: []StrView = ["worktree", "add", "--detach", "../deep/w"]
+    assert agree(@yard, @again, 0), "a record that leads through a missing directory holds no path"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/gitdir"), "the new record gets the next id"
+    0
+
+[[test]]
+fn test_worktree_add_b_at_a_name_only_a_remote_has_makes_that_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-remote-b")
+    let origin: []StrView = ["remote", "add", "origin", "https://example.invalid/one.git"]
+    git_in_both(@yard, @origin)
+    let topic: []StrView = ["update-ref", "refs/remotes/origin/topic", "HEAD~1"]
+    git_in_both(@yard, @topic)
+    let detached: []StrView = ["worktree", "add", "--detach", "../w2", "topic"]
+    assert agree(@yard, @detached, FATAL), "--detach guesses no remote"
+    let add: []StrView = ["worktree", "add", "-b", "new", "../w1", "topic"]
+    assert agree(@yard, @add, 0), "git makes the remote's name, not -b's"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD is on it"
+    assert gone_from_both(@yard, "main/.git/refs/heads/new"), "and -b's name is no branch"
+    0
+
+[[test]]
+fn test_worktree_add_at_a_dash_takes_the_branch_left_last() -> i32
+    let yard: Yard = yard_with_history("7168add-dash")
+    let away: []StrView = ["checkout", "-q", "side"]
+    git_in_both(@yard, @away)
+    let back: []StrView = ["checkout", "-q", "main"]
+    git_in_both(@yard, @back)
+    let new_branch: []StrView = ["worktree", "add", "-b", "nb", "../w1", "-"]
+    assert agree(@yard, @new_branch, 0), "a new branch starts where the last one is"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/nb"), "created from @{-1}"
+    let dash: []StrView = ["worktree", "add", "../w2", "-"]
+    assert agree(@yard, @dash, 0), "a dash alone checks the branch out"
+    assert same_yard_file(@yard, "main/.git/worktrees/w2/HEAD"), "HEAD is on side"
+    let again: []StrView = ["worktree", "add", "../w3", "@{-1}"]
+    assert agree(@yard, @again, FATAL), "which a second worktree may not have"
+    let current: []StrView = ["worktree", "add", "../w4", "@{-2}"]
+    assert agree(@yard, @current, FATAL), "nor may one have the branch before it, main"
+    let detached: []StrView = ["worktree", "add", "--detach", "../w5", "-"]
+    assert agree(@yard, @detached, 0), "detached, it is that branch's commit"
+    0
+
+[[test]]
+fn test_worktree_add_at_a_name_a_tag_and_a_branch_share_takes_the_tag() -> i32
+    let yard: Yard = yard_with_history("7168add-shadowed")
+    let branch: []StrView = ["branch", "v1", "HEAD"]
+    git_in_both(@yard, @branch)
+    let detached: []StrView = ["worktree", "add", "--detach", "../w1", "v1"]
+    assert agree(@yard, @detached, 0), "git warns of the name and starts at the tag"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD is at the tag's commit"
+    0
+
+[[test]]
+fn test_worktree_add_reads_heads_and_a_name_as_the_branch() -> i32
+    let yard: Yard = yard_with_history("7168add-heads-form")
+    let branch: []StrView = ["branch", "v1", "HEAD"]
+    git_in_both(@yard, @branch)
+    let named: []StrView = ["worktree", "add", "--detach", "../w1", "heads/v1"]
+    assert agree(@yard, @named, 0), "heads/<name> is the branch, whatever tag has the name"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/HEAD"), "HEAD is at the branch's commit"
+    0
+
+[[test]]
+fn test_worktree_add_under_a_file_names_the_link_it_had_no_directory_for() -> i32
+    let yard: Yard = yard_with_history("7168add-under-a-file")
+    write_in_both(@yard, "afile", "in the way\n")
+    let add: []StrView = ["worktree", "add", "../afile/x"]
+    assert agree(@yard, @add, FATAL), "git names the .git it could make no directory for"
+    assert gone_from_both(@yard, "main/.git/worktrees/x"), "the record does not outlive the failure"
+    0

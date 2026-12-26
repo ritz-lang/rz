@@ -1,21 +1,32 @@
-# repo: finding and creating the `.git` directory a command operates on.
+# repo: finding and creating the repository a command operates on.
+#
+# A worktree's `.git` is a directory, or in a linked worktree a file naming
+# the directory that holds that worktree's own files. `Layout` says where
+# both kinds of file are, so no command decides it a second time.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs {
     cwd,
     is_dir,
+    is_file,
+    leads_to_dir,
+    leads_to_file,
     mkdir,
     path_dirname,
     path_exists,
     path_join,
+    read_file_capped,
+    real_path,
     remove_dir_all,
     rename,
     write_file,
 }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+
+import lib.refs.name { HEADS_PREFIX, branch_ref_name }
 
 const GIT_ENTRY: StrView = ".git"
 const DIR_MODE: i32 = 511        # 0777, git's; the umask takes away the rest
@@ -32,12 +43,27 @@ const REFS: StrView = "refs"
 const REFS_HEADS: StrView = "heads"
 const REFS_TAGS: StrView = "tags"
 
+# A linked worktree's `.git` file is `gitdir: <path>`, and the directory it
+# names records the shared one in `commondir`.
+const GIT_FILE_PREFIX: StrView = "gitdir: "
+const COMMONDIR_FILE: StrView = "commondir"
+
+# git reads no `.git` file larger than this. No file that only names a
+# path is read past it.
+pub const MAX_GIT_FILE: i64 = 1048576
+
+# The number git gives each way a `.git` file fails to be read, which its
+# messages print.
+const GITFILE_STAT_FAILED: i64 = 1
+const GITFILE_NOT_A_FILE: i64 = 2
+const GITFILE_OPEN_FAILED: i64 = 3
+const GITFILE_INVALID_FORMAT: i64 = 5
+const GITFILE_NO_PATH: i64 = 6
+const GITFILE_NOT_A_REPO: i64 = 7
+const GITFILE_TOO_LARGE: i64 = 8
+
 # `HEAD` records the branch as `ref: refs/heads/<branch>`.
 const HEAD_PREFIX: StrView = "ref: "
-const REF_PREFIX: StrView = "refs/heads/"
-
-# DESIGN.md §4: the most bytes a ref name may occupy, prefix included.
-const MAX_REF_NAME: i64 = 1024
 
 # The three values a new repository's config holds. git's own `git init`
 # also writes `core.logallrefupdates`, whose default is already true for a
@@ -49,13 +75,19 @@ const DESCRIPTION_TEXT: StrView = "Unnamed repository; edit this file 'descripti
 # git's default `info/exclude` template, byte for byte.
 const EXCLUDE_TEXT: StrView = "# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' are comments.\n# For a project mostly in C, the following would be a good set of\n# exclude patterns (uncomment them if you want to use them):\n# *.[oa]\n# *~\n"
 
-# Why the current directory is not inside a repository.
+# Why a directory is not inside a repository. Each path is the one the
+# failure is about.
 pub enum RepoError
     NotFound                    # no `.git` from here to the root
-    Io(Errno)                   # the current directory could not be read
+    Io(Errno)                   # a directory or file could not be read
+    NotAFile(String)            # this `.git` is a directory, a FIFO or a device
+    BadGitFile(String)          # this `.git` file does not start `gitdir: `
+    NoGitFilePath(String)       # this `.git` file names no path
+    GitFileTooLarge(String)     # this `.git` file is over git's size limit
+    NotARepository(String)      # a `.git` file names this, which is no git directory
 
 impl RepoError
-    # One sentence naming what was wrong.
+    # One sentence naming what was wrong, in git's words.
     pub fn describe(self: RepoError) -> String
         var out: String = string_new()
         match self
@@ -63,7 +95,54 @@ impl RepoError
             Io(e) =>
                 let text: StrView = e.message()
                 format_into(@&out, "{text}")
+            NotAFile(path) => format_into(@&out, "not a regular file: {path.as_view()}")
+            BadGitFile(path) => format_into(@&out, "invalid gitfile format: {path.as_view()}")
+            NoGitFilePath(path) => format_into(@&out, "no path in gitfile: {path.as_view()}")
+            GitFileTooLarge(path) =>
+                format_into(@&out, "too large to be a .git file: '{path.as_view()}'")
+            NotARepository(path) => format_into(@&out, "not a git repository: {path.as_view()}")
         out
+
+    # The number git prints for this failure to read a `.git` file.
+    pub fn git_file_code(self: @RepoError) -> i64
+        match *self
+            NotFound => GITFILE_STAT_FAILED
+            Io(e) =>
+                match e
+                    Errno.NoEnt | Errno.NotDir => GITFILE_STAT_FAILED
+                    _ => GITFILE_OPEN_FAILED
+            NotAFile(_) => GITFILE_NOT_A_FILE
+            BadGitFile(_) => GITFILE_INVALID_FORMAT
+            NoGitFilePath(_) => GITFILE_NO_PATH
+            GitFileTooLarge(_) => GITFILE_TOO_LARGE
+            NotARepository(_) => GITFILE_NOT_A_REPO
+
+# Where the files of the repository one worktree belongs to are. In the main
+# worktree `git_dir` and `common_dir` are one directory; in a linked worktree
+# `git_dir` is `<common_dir>/worktrees/<id>`.
+pub struct Layout
+    worktree: String            # the worktree root
+    git_dir: String             # this worktree's own: HEAD, the index, a merge under way
+    common_dir: String          # every worktree's: objects, refs, config
+
+impl Layout
+    # The worktree root: the directory whose `.git` was found.
+    pub fn worktree(self: @Layout) -> StrView
+        self.worktree.as_view()
+
+    # The directory of this worktree's own files: `HEAD`, the index, the
+    # state of a merge, cherry-pick or rebase under way.
+    pub fn git_dir(self: @Layout) -> StrView
+        self.git_dir.as_view()
+
+    # The directory every worktree of the repository shares: objects, refs,
+    # `packed-refs`, config, `info/` and `shallow`.
+    pub fn common_dir(self: @Layout) -> StrView
+        self.common_dir.as_view()
+
+    # True in a linked worktree, whose own files are apart from the shared ones.
+    pub fn is_linked(self: @Layout) -> bool
+        not self.git_dir.eq_string(@self.common_dir)
 
 # Why a repository could not be created.
 pub enum InitError
@@ -85,56 +164,119 @@ impl InitError
                 format_into(@&out, "{text}")
         out
 
-# Walk up from `start` to the directory holding `.git`; return that path. The
-# path is owned by the caller; `start` must outlive the walk.
-pub fn discover_git_dir(start: StrView) -> Result<String, RepoError>
+# The layout of the repository containing the absolute directory `start`:
+# the nearest directory at or above it that holds a `.git`. A `.git`
+# directory is the main worktree's; a `.git` file is followed to a linked
+# worktree's. Either may be a symbolic link to one, which git follows.
+# Err(NotFound) with no `.git` up to the root, and the `.git` file's own
+# Err when one is found that leads to no repository.
+pub fn discover_layout(start: StrView) -> Result<Layout, RepoError>
     var here: StrView = start
     loop
-        let candidate: String = path_join(here, GIT_ENTRY)
-        if is_dir(candidate.as_view())
-            return Ok(candidate)
+        let entry: String = path_join(here, GIT_ENTRY)
+        if leads_to_dir(entry.as_view())
+            return layout_of(here, entry)
+        if leads_to_file(entry.as_view())
+            let git_dir: String = read_git_file(entry.as_view())?
+            return layout_of(here, git_dir)
         let parent: StrView = path_dirname(here)
         if parent.eq(here)
             return Err(RepoError.NotFound)
         here = parent
 
-# The `.git` directory of the repository containing the current directory.
-pub fn discover_git_dir_here() -> Result<String, RepoError>
+# The layout of the repository containing the current directory.
+pub fn discover_layout_here() -> Result<Layout, RepoError>
     let here: String = match cwd()
         Ok(path) => path
         Err(e) => return Err(RepoError.Io(e))
-    discover_git_dir(here.as_view())
+    discover_layout(here.as_view())
+
+# The directory `git_dir` shares with the repository's other worktrees: the
+# one its `commondir` file names, taken from `git_dir` unless absolute, or
+# `git_dir` itself when it has no such file. Err(NotARepository) when the
+# file names nothing, or a directory that is not there.
+pub fn common_dir_of(git_dir: StrView) -> Result<String, RepoError>
+    let file: String = path_join(git_dir, COMMONDIR_FILE)
+    let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+        Ok(value) => value
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(string_from(git_dir))
+                _ => return Err(RepoError.Io(e))
+    let written: StrView = without_line_ends(text.as_view())
+    if written.is_empty()
+        return Err(RepoError.NotARepository(string_from(git_dir)))
+    let named: String = from_directory(git_dir, written)
+    match real_path(named.as_view())
+        Ok(path) => Ok(path)
+        Err(e) =>
+            match e
+                Errno.NoEnt | Errno.NotDir => Err(RepoError.NotARepository(string_from(git_dir)))
+                _ => Err(RepoError.Io(e))
+
+fn layout_of(worktree: StrView, git_dir: String) -> Result<Layout, RepoError>
+    let common_dir: String = common_dir_of(git_dir.as_view())?
+    Ok(Layout { worktree: string_from(worktree), git_dir: git_dir, common_dir: common_dir })
+
+# The git directory the `.git` file at `path` names, as a real path. The
+# name is everything after `gitdir: ` less the line ending, taken from the
+# file's own directory unless absolute. The directory must hold a `HEAD`,
+# and its common directory `objects` and `refs`, as git requires of one.
+# Err names what is wrong with the file, or is the filesystem's when it
+# could not be read.
+pub fn read_git_file(path: StrView) -> Result<String, RepoError>
+    let text: String = match read_file_capped(path, MAX_GIT_FILE)
+        Ok(value) => value
+        Err(e) =>
+            match e
+                Errno.FBig => return Err(RepoError.GitFileTooLarge(string_from(path)))
+                Errno.IsDir | Errno.Inval => return Err(RepoError.NotAFile(string_from(path)))
+                _ => return Err(RepoError.Io(e))
+    if not text.starts_with(GIT_FILE_PREFIX)
+        return Err(RepoError.BadGitFile(string_from(path)))
+    let target: StrView = without_line_ends(text.as_view().skip(GIT_FILE_PREFIX.len))
+    if target.is_empty()
+        return Err(RepoError.NoGitFilePath(string_from(path)))
+    let named: String = from_directory(path_dirname(path), target)
+    if not is_git_dir(named.as_view())
+        return Err(RepoError.NotARepository(named))
+    match real_path(named.as_view())
+        Ok(git_dir) => Ok(git_dir)
+        Err(e) => Err(RepoError.Io(e))
+
+# True when `dir` holds what git requires of a git directory: a `HEAD` of
+# its own, and `objects` and `refs`, or links to them, in the directory it
+# shares.
+fn is_git_dir(dir: StrView) -> bool
+    let head: String = path_join(dir, HEAD_FILE)
+    if not is_file(head.as_view())
+        return false
+    let common_dir: String = match common_dir_of(dir)
+        Ok(value) => value
+        Err(_) => return false
+    let objects: String = path_join(common_dir.as_view(), OBJECTS)
+    let refs: String = path_join(common_dir.as_view(), REFS)
+    leads_to_dir(objects.as_view()) and leads_to_dir(refs.as_view())
+
+# `text` less the line endings after it: what git takes for the path a
+# one-line file holds. A line ending inside it stays, and names no path.
+pub fn without_line_ends(text: StrView) -> StrView
+    var kept: StrView = text
+    while kept.ends_with("\n") or kept.ends_with("\r")
+        kept = kept.take(kept.len - 1)
+    kept
+
+# `path` as written in a file of the directory `dir`: itself when absolute.
+fn from_directory(dir: StrView, path: StrView) -> String
+    if path.starts_with("/")
+        return string_from(path)
+    path_join(dir, path)
 
 # True when `name` is what `git check-ref-format --branch` accepts, so the
 # `HEAD` this module writes (`ref: refs/heads/<name>`) is a ref git reads
 # back.
 fn branch_name_ok(name: StrView) -> bool
-    if name.len == 0 or name.len + REF_PREFIX.len > MAX_REF_NAME
-        return false
-    if name.eq("HEAD") or name.get(0) == '-'
-        return false
-    if name.ends_with(".") or name.contains("..") or name.contains("@{")
-        return false
-    var start: i64 = 0
-    var i: i64 = 0
-    while i < name.len
-        let b: u8 = name.get(i)
-        if b <= 0x20 or b == 0x7f
-            return false
-        if b == 0x2a or b == 0x3a or b == 0x3f or b == 0x5b or b == 0x5c or b == 0x5e or b == 0x7e
-            return false  # * : ? [ backslash ^ ~
-        if b == 0x2f
-            if i == start
-                return false
-            let component: StrView = name.slice(start, i)
-            if component.starts_with(".") or component.ends_with(".lock")
-                return false
-            start = i + 1
-        i += 1
-    let last: StrView = name.slice(start, name.len)
-    if last.len == 0 or last.starts_with(".") or last.ends_with(".lock")
-        return false
-    true
+    branch_ref_name(name).is_some()
 
 # A staging directory beside the final `.git`, named for this process so two
 # concurrent initialisations do not share trees.
@@ -171,12 +313,15 @@ fn write_into(dir: StrView, name: StrView, contents: StrView) -> Result<(), Init
 pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
     if not branch_name_ok(branch)
         return Err(InitError.InvalidBranch(branch))
-    match discover_git_dir(path)
+    match discover_layout(path)
         Ok(_) => return Err(InitError.AlreadyRepository)
         Err(reason) =>
             match reason
                 NotFound => pass
                 Io(e) => return Err(InitError.Io(e))
+                # A `.git` file that leads nowhere still holds the place.
+                NotAFile | BadGitFile | NoGitFilePath | GitFileTooLarge | NotARepository =>
+                    return Err(InitError.AlreadyRepository)
 
     if path_exists(path)
         if not is_dir(path)
@@ -205,7 +350,7 @@ pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
     make_dir(stage.as_view(), INFO)?
 
     var head: String = string_new()
-    format_into(@&head, "{HEAD_PREFIX}{REF_PREFIX}{branch}\n")
+    format_into(@&head, "{HEAD_PREFIX}{HEADS_PREFIX}{branch}\n")
     write_into(stage.as_view(), HEAD_FILE, head.as_view())?
     write_into(stage.as_view(), CONFIG_FILE, CONFIG_TEXT)?
     write_into(stage.as_view(), DESCRIPTION_FILE, DESCRIPTION_TEXT)?

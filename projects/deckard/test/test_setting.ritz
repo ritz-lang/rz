@@ -1,0 +1,188 @@
+# test/test_setting.ritz - the config values git refuses to run with, in
+# git's words, and what an `advice.*` setting says of a hint
+# (src/setting.ritz).
+
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigLevel, ConfigSet, config_parse, config_set_new }
+import lib.repo { Layout }
+import src.setting {
+    Advice,
+    BadSetting,
+    advice,
+    bool_setting,
+    disable_hint,
+    first_bad_boolean,
+    malformed_setting,
+}
+
+const MAIN_CONFIG: StrView = "/w/.git/config"
+const USER_CONFIG: StrView = "/home/u/.gitconfig"
+
+const SETTINGS: []StrView = [
+    "[worktree]\n",
+    "\tguessRemote = maybe\n",
+    "\tuseRelativePaths = yes\n",
+    "[advice]\n",
+    "\trefSyntax = false\n",
+    "\tforceDeleteBranch = true\n",
+    "\tworktreeAddOrphan = sideways\n",
+    "[push]\n",
+    "\tdefault = bogus\n",
+]
+const PUSH_DEFAULT_LINE: i64 = 9
+
+const WORKTREE_BOOLEANS: []StrView = ["worktree.guessremote", "worktree.userelativepaths"]
+const FIRST_BAD: StrView = "bad boolean config value 'perhaps' for 'worktree.userelativepaths'"
+const NO_BOOLEAN: StrView = "bad boolean config value 'maybe' for 'worktree.guessremote'"
+const IN_MAIN: StrView = "bad config variable 'push.default' in file '.git/config' at line 9"
+const IN_FULL: StrView = "bad config variable 'push.default' in file '/w/.git/config' at line 9"
+const BY_USER: StrView = "bad config variable 'push.default' in file '/home/u/.gitconfig' at line 9"
+const TURN_OFF: StrView = "hint: Disable this message with \"git config set advice.x false\"\n"
+
+# SETTINGS, as a config set read from the file `path`.
+[[test_helper]]
+fn settings_in(path: StrView) -> ConfigSet
+    var text: String = string_new()
+    for part in SETTINGS
+        text.push_str(part)
+    config_of(path, text.as_view())
+
+# The config `text`, as a set read from the file `path`.
+[[test_helper]]
+fn config_of(path: StrView, text: StrView) -> ConfigSet
+    var set: ConfigSet = config_set_new()
+    match config_parse(ConfigLevel.Repo, path, text)
+        Ok(file) => set.add_file(file)
+        Err(_) =>
+            assert false, "the config parses"
+    set
+
+# git's sentence for the first of WORKTREE_BOOLEANS that `text` leaves
+# malformed; `none` when it leaves none.
+[[test_helper]]
+fn first_bad(text: StrView) -> String
+    let config: ConfigSet = config_of(MAIN_CONFIG, text)
+    match first_bad_boolean(@config, "worktree", @WORKTREE_BOOLEANS)
+        Some(bad) => bad.describe()
+        None => string_from("none")
+
+# The layout of a worktree at `/w` whose own directory is `git_dir`, in the
+# repository at `/w/.git`.
+fn layout_with(git_dir: StrView) -> Layout
+    Layout {
+        worktree: string_from("/w"),
+        git_dir: string_from(git_dir),
+        common_dir: string_from("/w/.git"),
+    }
+
+# git's sentence for `push.default` as `config` holds it, seen from the
+# worktree `layout`.
+[[test_helper]]
+fn malformed_in(config: @ConfigSet, layout: @Layout) -> String
+    match config.get("push.default")
+        Some(value) =>
+            let bad: BadSetting = malformed_setting(layout, "push.default", @value)
+            bad.describe()
+        None =>
+            assert false, "the setting is set"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_bool_setting_reads_a_boolean_and_names_a_value_that_is_none() -> i32
+    let config: ConfigSet = settings_in(MAIN_CONFIG)
+    match bool_setting(@config, "worktree.userelativepaths")
+        Ok(set) =>
+            assert set.unwrap_or(false), "yes is true"
+        Err(_) =>
+            assert false, "yes is a boolean"
+    match bool_setting(@config, "worktree.nosuch")
+        Ok(set) =>
+            assert set.is_none(), "a setting nobody set"
+        Err(_) =>
+            assert false, "an unset setting is no fault"
+    match bool_setting(@config, "worktree.guessremote")
+        Ok(_) =>
+            assert false, "maybe is no boolean"
+        Err(bad) =>
+            let said: String = bad.describe()
+            assert said.as_view().eq(NO_BOOLEAN), "git's sentence, the key in lower case"
+    0
+
+[[test]]
+fn test_malformed_setting_names_the_file_as_git_names_it() -> i32
+    let main: Layout = layout_with("/w/.git")
+    let linked: Layout = layout_with("/w/.git/worktrees/w2")
+    let own: ConfigSet = settings_in(MAIN_CONFIG)
+    let in_main: String = malformed_in(@own, @main)
+    assert in_main.as_view().eq(IN_MAIN), "the main worktree's own config is `.git/config`"
+    let in_linked: String = malformed_in(@own, @linked)
+    assert in_linked.as_view().eq(IN_FULL), "from a linked worktree it is named in full"
+    let users: ConfigSet = settings_in(USER_CONFIG)
+    let by_the_user: String = malformed_in(@users, @main)
+    assert by_the_user.as_view().eq(BY_USER), "and so is any other file"
+    0
+
+[[test]]
+fn test_malformed_setting_carries_the_line_that_holds_the_value() -> i32
+    let main: Layout = layout_with("/w/.git")
+    let config: ConfigSet = settings_in(MAIN_CONFIG)
+    match config.get("push.default")
+        Some(value) =>
+            match malformed_setting(@main, "push.default", @value)
+                Malformed(key, file, line) =>
+                    assert key.eq("push.default"), "the key as it was given"
+                    assert file.as_view().eq(".git/config"), "the file"
+                    assert line == PUSH_DEFAULT_LINE, "and the line"
+                Boolean(_, _) =>
+                    assert false, "a malformed value is not a bad boolean"
+        None =>
+            assert false, "the setting is set"
+    0
+
+[[test]]
+fn test_advice_is_unset_on_or_off() -> i32
+    let config: ConfigSet = settings_in(MAIN_CONFIG)
+    let unset: Advice = advice(@config, "advice.nosuch")
+    assert unset.gives_hint(), "a hint nobody set is given"
+    assert unset.says_how_to_disable(), "and says how to turn it off"
+    let on: Advice = advice(@config, "advice.forcedeletebranch")
+    assert on.gives_hint(), "a hint turned on is given"
+    assert not on.says_how_to_disable(), "without the line on turning it off"
+    let off: Advice = advice(@config, "advice.refsyntax")
+    assert not off.gives_hint(), "a hint turned off is not given"
+    assert not off.says_how_to_disable(), "nor is the line on turning it off"
+    let odd: Advice = advice(@config, "advice.worktreeaddorphan")
+    assert odd.gives_hint(), "a value that is no boolean leaves the hint"
+    assert odd.says_how_to_disable(), "as it is when unset"
+    0
+
+[[test]]
+fn test_disable_hint_is_gits_closing_line_for_the_setting() -> i32
+    let line: String = disable_hint("advice.x")
+    assert line.as_view().eq(TURN_OFF), "the setting spelled as it was given"
+    0
+
+[[test]]
+fn test_first_bad_boolean_is_the_first_the_config_holds_not_the_one_that_wins() -> i32
+    let second: String = first_bad("[worktree]\n\tuseRelativePaths = perhaps\n\tguessRemote = no\n")
+    assert second.as_view().eq(FIRST_BAD), "the one written first, whatever the order asked in"
+    let first: String = first_bad("[worktree]\n\tguessRemote = maybe\n\tuseRelativePaths = x\n")
+    assert first.as_view().eq(NO_BOOLEAN), "and the other when it is first"
+    let overridden: String = first_bad("[worktree]\n\tguessRemote = maybe\n\tguessRemote = true\n")
+    assert overridden.as_view().eq(NO_BOOLEAN), "a later value does not excuse it"
+    0
+
+[[test]]
+fn test_first_bad_boolean_passes_over_booleans_and_other_settings() -> i32
+    assert first_bad("").as_view().eq("none"), "an empty config"
+    let fine: String = first_bad("[worktree]\n\tguessRemote = yes\n\tuseRelativePaths\n")
+    assert fine.as_view().eq("none"), "a word git takes, and a key with no value"
+    let empty: String = first_bad("[worktree]\n\tguessRemote =\n")
+    assert empty.as_view().eq("none"), "an empty value is false"
+    let other: String = first_bad("[worktree]\n\tother = maybe\n[core]\n\tguessRemote = maybe\n")
+    assert other.as_view().eq("none"), "another key, and the key in another section"
+    let below: String = first_bad("[worktree \"x\"]\n\tguessRemote = maybe\n")
+    assert below.as_view().eq("none"), "a subsection's key is another setting"
+    0

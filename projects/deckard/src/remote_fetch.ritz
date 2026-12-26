@@ -10,38 +10,36 @@
 # git follows them. A fetch that deepens (`--depth`, `--shallow-since`,
 # `--unshallow`), or runs in a shallow repository, sends the shallow
 # boundary and writes the one the server answers to `.git/shallow` before
-# any ref moves. FETCH_HEAD, the reflogs and the report on stderr
-# (src.ref_report) are git's.
+# any ref moves. What is stored then, the refs, their reflogs and
+# FETCH_HEAD, is src/fetch_store.ritz's, and the report on stderr
+# src/ref_report.ritz's; all are git's.
 
-import ritzlib.errno { Errno }
-import ritzlib.fs { path_join, write_file }
+import ritzlib.fs { path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 import http.stream { Stream }
 
-import lib.config { ConfigError, ConfigSet }
-import lib.merge.base { MergeBaseError, merge_bases }
+import lib.config { ConfigSet }
 import lib.object.commit { CommitObject }
 import lib.object.id { ObjectId }
 import lib.odb.db { ObjectDb }
 import lib.odb.remembered { Remembered }
-import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import lib.pack.receive { MAX_RECEIVED_PACK_BYTES, PackReceiver, ReceiveError }
+import lib.odb.store { ObjectBuf, ObjectStore }
+import lib.pack.receive { MAX_RECEIVED_PACK_BYTES, PackReceiver }
 import lib.pack.receive { SPOOL_THRESHOLD_BYTES, VerifiedPack, receive_pack }
 import lib.proto.fetch { Deepen, FetchOptions, Negotiation, ShallowInfo }
 import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
-import lib.refs { RefRecord, ReflogEntry }
-import lib.refs.error { RefError }
+import lib.refs { HEADS_PREFIX, HEAD_NAME, RefRecord, TAGS_PREFIX }
 import lib.remote.refspec { Refspec, parse_refspec }
 import lib.remote.remote { Remote, branch_fetch_refspec, fetch_head_url }
-import lib.shallow { ShallowSet, ShallowWriteError }
+import lib.shallow { ShallowSet }
 import lib.transport.credential { http_auth }
 import lib.transport.dial { Connector, Verify }
 import lib.transport.error { TransportError }
@@ -50,70 +48,21 @@ import lib.transport.remote { GitRemote, open_remote, remote_fetch_pack }
 import lib.transport.daemon_url { is_daemon_url }
 import lib.transport.ssh_url { is_ssh_url }
 
-import src.cmd_merge { holds_id }
 import src.cmd_repo { RepoContext, load_user_config }
-import src.ident { IdentError, IdentRole, Identity }
-import src.objects { DbError, Repo, open_repo }
+import src.fetch_error { FetchCmdError }
+import src.fetch_store { FetchMode, refuse_branches_in_use, store_fetched, write_fetch_head }
+import src.held { HeldBranches }
+import src.ident { IdentRole, Identity }
+import src.objects { Repo, open_repo }
 import src.ref_map { Destinations, map_refs, mark_listed_for_merge, mark_upstream_for_merge }
 import src.ref_map { push_fetched }
-import src.ref_report { Change, Fetched, Refusal, fetch_head_text, fetch_report }
+import src.ref_report { Change, Fetched, fetch_report }
 
 pub const AGENT: StrView = "deckard/0.1"
-const FETCH_HEAD_FILE: StrView = "FETCH_HEAD"
 const PACK_DIR: StrView = "objects/pack"
-const HEADS_PREFIX: StrView = "refs/heads/"
-const TAGS_PREFIX: StrView = "refs/tags/"
-const REMOTES_PREFIX: StrView = "refs/remotes/"
-const NOTES_PREFIX: StrView = "refs/notes/"
-const HEAD_NAME: StrView = "HEAD"
 const MAX_HAVES: i64 = 4096
 const SSH_COMMAND_ENV: StrView = "GIT_SSH_COMMAND"
 const SSH_COMMAND_KEY: StrView = "core.sshCommand"
-
-# Why a fetch failed. Nothing names the credential.
-pub enum FetchCmdError
-    Db(DbError)                         # the repository could not be read
-    Config(ConfigError)                 # the config could not be read
-    Transport(TransportError)           # the exchange with the server failed
-    WrongHash                           # the server's object format is not this repository's
-    Receive(ReceiveError)               # the pack failed its checks or could not be installed
-    Odb(OdbError)                       # the object store could not be read
-    Incomplete(ObjectId)                # the pack lacks an object the fetch wanted
-    Missing(String)                     # a refspec's source names no remote ref
-    Ref(RefError)                       # a ref could not be read or moved
-    Base(MergeBaseError)                # the fast-forward check could not walk history
-    Ident(IdentError)                   # the reflog's identity is unknown
-    State(Errno)                        # FETCH_HEAD could not be written
-    NoShallow                           # the server cannot serve a shallow fetch
-    Shallow(ShallowWriteError)          # `.git/shallow` could not be written
-
-impl FetchCmdError
-    # One sentence naming the failure, for `fatal:`.
-    pub fn describe(self: FetchCmdError) -> String
-        var out: String = string_new()
-        match self
-            Db(e) => out = e.describe()
-            Config(e) => out = e.describe()
-            Transport(e) => out = e.describe()
-            WrongHash => format_into(@&out, "the remote's object format is not this repository's")
-            Receive(e) => out = e.describe()
-            Odb(e) => out = e.describe()
-            Incomplete(id) =>
-                let hex: String = id.to_hex()
-                format_into(@&out, "remote did not send all necessary objects ({hex.as_view()})")
-            Missing(src) => format_into(@&out, "couldn't find remote ref {src.as_view()}")
-            Ref(e) => out = e.describe()
-            Base(e) => out = e.describe()
-            Ident(e) => out = e.describe()
-            State(e) => format_into(@&out, "cannot write FETCH_HEAD: {e.message()}")
-            NoShallow => format_into(@&out, "Server does not support shallow requests")
-            Shallow(e) => out = e.describe()
-        out
-
-# Which command a fetch serves.
-pub enum FetchMode
-    Update      # fetch or pull: FETCH_HEAD is written and each move is logged
-    Clone       # the remote's HEAD is read too; the clone writes HEAD's logs itself
 
 # What a fetch is asked to do.
 pub struct FetchRequest
@@ -125,6 +74,7 @@ pub struct FetchRequest
     mode: FetchMode
     deepen: Option<Deepen>          # how far to deepen history from the fetched tips
     head_branch_only: bool          # take only the branch the remote's HEAD names
+    held: HeldBranches              # whether a branch a worktree has in use may be stored into
 
 # What a fetch did.
 pub struct FetchOutcome
@@ -154,7 +104,7 @@ pub fn fetch_into<S: Stream>(
     request: @FetchRequest,
     connector: Connector<S>
 ) -> Result<FetchOutcome, FetchCmdError>
-    let config: ConfigSet = match load_user_config(ctx.git_dir())
+    let config: ConfigSet = match load_user_config(ctx.layout())
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Config(e))
     var session: Session<S> = open_session<S>(ctx, @config, request.remote.url(), connector)?
@@ -167,14 +117,18 @@ pub fn fetch_into<S: Stream>(
         mark_listed_for_merge(@&fetched)
     else
         mark_upstream_for_merge(@&fetched, @config, @request.remote)
+    match request.held
+        Refuse => refuse_branches_in_use(ctx, @fetched)?
+        Take => pass
     var brought: Brought = bring_objects<S>(ctx, @&session, @refs, request, @&fetched)?
     transport<()>(session.remote.close())?
     let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Ident(e))
+    let action: StrView = request.action.as_view()
     var rejected: bool = false
     for i in 0..fetched.len()
-        let change: Change = update_ref(@&brought.repo, @fetched[i], request, @who)?
+        let change: Change = store_fetched(@&brought.repo, @fetched[i], action, request.mode, @who)?
         match change
             Rejected(_) => rejected = true
             _ => pass
@@ -424,7 +378,7 @@ fn receive<S: Stream>(
     let options = FetchOptions {
         thin_pack: true, no_progress: true, include_tag: true, ofs_delta: true
     }
-    let pack_dir: String = path_join(ctx.git_dir(), PACK_DIR)
+    let pack_dir: String = path_join(ctx.common_dir(), PACK_DIR)
     let sink: PackReceiver = PackReceiver.spooling(
         ctx.kind(), MAX_RECEIVED_PACK_BYTES, pack_dir.as_view(), SPOOL_THRESHOLD_BYTES
     )
@@ -435,7 +389,7 @@ fn receive<S: Stream>(
     var verified: VerifiedPack = match receive_pack(received, pack_path, @repo.objects, tip)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Receive(e))
-    update_boundary(ctx.git_dir(), boundary, negotiation.shallow_info())?
+    update_boundary(ctx.common_dir(), boundary, negotiation.shallow_info())?
     Ok(verified.take_remembered())
 
 # Write `boundary` moved by what the server's shallow-info said, under
@@ -549,82 +503,3 @@ fn fetched_names(fetched: @Vec<Fetched>) -> HashMap<StrView, bool>
     for i in 0..fetched.len()
         names.insert(fetched[i].name.as_view(), true)
     names
-
-# Move `item`'s destination to its id, or say why not. A new ref is created;
-# a tag that exists is never moved unless forced; anything else moves when
-# it fast-forwards, or when forced.
-fn update_ref(
-    repo: @&Repo,
-    item: @Fetched,
-    request: @FetchRequest,
-    who: @Identity
-) -> Result<Change, FetchCmdError>
-    let local: StrView = match @item.local
-        Some(dst) => dst.as_view()
-        None => return Ok(Change.FetchHeadOnly)
-    let current: Option<ObjectId> = match repo.refs.resolve(local)
-        Ok(found) => found
-        Err(e) => return Err(FetchCmdError.Ref(e))
-    let change: Change = match current
-        None => Change.Created
-        Some(old) => move_of(repo, item, local, old)?
-    var message: String = string_from(request.action.as_view())
-    match change
-        Created =>
-            let tag: bool = local.starts_with(TAGS_PREFIX)
-            message.push_str(if tag then ": storing tag" else ": storing head")
-        FastForward(_) => message.push_str(": fast-forward")
-        Forced(_) => message.push_str(": forced-update")
-        _ => return Ok(change)
-    let ident: String = who.ident_line()
-    let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: message.as_view() }
-    let logged: bool = match request.mode
-        Update => logs_ref(repo, local)
-        Clone => false
-    let log: Option<ReflogEntry> = if logged then Some(entry) else None
-    match repo.refs.update(local, item.id, current, log)
-        Ok(_) => Ok(change)
-        Err(e) => Err(FetchCmdError.Ref(e))
-
-# How `local`, at `old`, may move to `item`'s id.
-fn move_of(
-    repo: @&Repo,
-    item: @Fetched,
-    local: StrView,
-    old: ObjectId
-) -> Result<Change, FetchCmdError>
-    if old.same(item.id)
-        return Ok(Change.UpToDate)
-    if local.starts_with(TAGS_PREFIX) and not item.force
-        return Ok(Change.Rejected(Refusal.WouldClobberTag))
-    let bases: Vec<ObjectId> = match merge_bases(@repo.objects, old, item.id)
-        Ok(found) => found
-        Err(e) => return Err(FetchCmdError.Base(e))
-    if holds_id(@bases, old)
-        return Ok(Change.FastForward(old))
-    if item.force
-        return Ok(Change.Forced(old))
-    Ok(Change.Rejected(Refusal.NonFastForward))
-
-# Whether a move of `name` is logged: core.logAllRefUpdates' default for a
-# repository with a worktree logs branches, remote-tracking refs and notes,
-# and any ref that already has a log.
-fn logs_ref(repo: @&Repo, name: StrView) -> bool
-    if name.starts_with(HEADS_PREFIX) or name.starts_with(REMOTES_PREFIX)
-        return true
-    if name.starts_with(NOTES_PREFIX)
-        return true
-    match repo.refs.read_reflog(name)
-        Ok(found) => found.is_some()
-        Err(_) => false
-
-fn write_fetch_head(
-    ctx: @RepoContext,
-    fetched: @Vec<Fetched>,
-    url: StrView
-) -> Result<(), FetchCmdError>
-    let text: String = fetch_head_text(fetched, url)
-    let path: String = path_join(ctx.git_dir(), FETCH_HEAD_FILE)
-    match write_file(path.as_view(), text.as_view())
-        Ok(_) => Ok(())
-        Err(e) => Err(FetchCmdError.State(e))

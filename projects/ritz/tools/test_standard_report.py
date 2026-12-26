@@ -138,6 +138,10 @@ CASES = {
         ),
         [],
     ),
+    "status-return miss: umask's old mask, which is no status": (
+        "pub fn set_mask(mask: i32) -> i32\n    sys_umask(mask)\n",
+        [],
+    ),
     "status-return miss: a syscall inside a branch, not the tail": (
         "pub fn pick(h: i32) -> i32\n    if h > 3\n        sys_close(h)\n    h\n",
         [],

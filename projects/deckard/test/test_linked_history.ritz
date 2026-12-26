@@ -1,0 +1,216 @@
+# test/test_linked_history.ritz - merge, cherry-pick and rebase run inside a
+# linked worktree, against git's.
+#
+# What stops part way is the worktree's own: HEAD, its index, and the state
+# files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-merge/`) under its record.
+# What it makes is the repository's: commits, and the branch it is on. The
+# main worktree sees none of it but the branch moving.
+
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured }
+
+import test.support.linked { Linked, main_untouched }
+import test.support.twin {
+    Twin,
+    commit_both,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    linked_twin,
+    replaced,
+    same_git_file,
+    same_result,
+    same_streams,
+    twin_with_history,
+    write_both,
+}
+
+const STOPPED: i32 = 1
+const FATAL: i32 = 128
+
+# A worktree on `side` with a commit of its own beside a `main` with
+# another: the two change different files.
+[[test_helper]]
+fn linked_with_fork(prefix: StrView) -> Linked
+    let main: Twin = twin_with_history(prefix)
+    let side: Twin = linked_twin(@main, "side")
+    commit_both(@side, "s.txt", "s\n", "on side")
+    commit_both(@main, "m.txt", "m\n", "on main")
+    Linked { main: main, side: side }
+
+# A worktree on `side` beside a `main` that changed the same line of n.txt.
+[[test_helper]]
+fn linked_with_conflict(prefix: StrView) -> Linked
+    let main: Twin = twin_with_history(prefix)
+    commit_both(@main, "n.txt", "1\n2\n3\n", "numbers")
+    let side: Twin = linked_twin(@main, "side")
+    commit_both(@side, "n.txt", "1\nside\n3\n", "side changes two")
+    commit_both(@main, "n.txt", "1\nmain\n3\n", "main changes two")
+    Linked { main: main, side: side }
+
+# What `run` printed, the git directory of the worktree at `root`, which
+# differs by side, replaced by a word.
+[[test_helper]]
+fn git_dir_named(run: @Captured, root: StrView) -> String
+    let ask: []StrView = ["rev-parse", "--absolute-git-dir"]
+    let answer: Captured = git_ok(root, @ask)
+    replaced(run.output(), strview_from_bytes(answer.output()).trim(), "<git-dir>")
+
+# Run `args` in the linked worktree, deckard in ours and git in theirs;
+# both must exit 0.
+[[test_helper]]
+fn finish_each(linked: @Linked, args: [StrView])
+    deckard_ok(linked.side.ours(), args)
+    git_ok(linked.side.theirs(), args)
+
+# Run `args` in the linked worktree on both sides; both must stop on a
+# conflict.
+[[test_helper]]
+fn stop_each(linked: @Linked, args: [StrView])
+    let ours: Captured = deckard_try(linked.side.ours(), args)
+    let theirs: Captured = git_try(linked.side.theirs(), args)
+    assert theirs.status.exit_code == STOPPED, "git stops on the conflict"
+    assert ours.status.exit_code == STOPPED, "deckard stops on the conflict"
+
+# Settle the conflict in n.txt the same way on both sides, and stage it.
+[[test_helper]]
+fn resolve_each(linked: @Linked)
+    write_both(@linked.side, "n.txt", "1\nboth\n3\n")
+    let add: []StrView = ["add", "n.txt"]
+    git_both(@linked.side, @add)
+
+# Run `args` in the linked worktree on both sides, git with an editor that
+# keeps the message it is offered; both must exit 0.
+[[test_helper]]
+fn continue_each(linked: @Linked, args: [2]StrView)
+    deckard_ok(linked.side.ours(), @args)
+    let keep_message: []StrView = ["-c", "core.editor=true", args[0], args[1]]
+    git_ok(linked.side.theirs(), @keep_message)
+
+# True when the worktree's branch, its reflog, HEAD and the index read the
+# same on both sides.
+[[test_helper]]
+fn same_side(linked: @Linked) -> bool
+    let branch: bool = same_git_file(@linked.side, "refs/heads/side")
+    let log: bool = same_git_file(@linked.side, "logs/refs/heads/side")
+    branch and log and same_git_file(@linked.side, "HEAD") and same_result(@linked.side, "HEAD")
+
+[[test]]
+fn test_merge_in_a_linked_worktree_commits_on_its_branch() -> i32
+    let linked: Linked = linked_with_fork("7168hist-merge")
+    let merge: []StrView = ["merge", "main"]
+    finish_each(@linked, @merge)
+    assert same_side(@linked), "side holds git's merge commit"
+    assert main_untouched(@linked.main), "and the main worktree is where it was"
+    0
+
+[[test]]
+fn test_a_merge_stopped_in_a_linked_worktree_keeps_its_state_there() -> i32
+    let linked: Linked = linked_with_conflict("7168hist-merge-stop")
+    let merge: []StrView = ["merge", "main"]
+    let ours: Captured = deckard_try(linked.side.ours(), @merge)
+    let theirs: Captured = git_try(linked.side.theirs(), @merge)
+    assert theirs.status.exit_code == STOPPED, "git stops on the conflict"
+    assert ours.status.exit_code == STOPPED, "deckard stops on the conflict"
+    assert same_streams(@ours, @theirs), "the CONFLICT lines are git's"
+    assert same_git_file(@linked.side, "MERGE_HEAD"), "MERGE_HEAD is in the worktree's record"
+    assert same_git_file(@linked.side, "MERGE_MSG"), "with the message"
+    assert git_file_absent(linked.main.ours(), "MERGE_HEAD"), "the main worktree is in no merge"
+    assert same_result(@linked.side, "HEAD"), "the index holds git's stages"
+    assert main_untouched(@linked.main), "and the main worktree is where it was"
+
+    let abort: []StrView = ["merge", "--abort"]
+    finish_each(@linked, @abort)
+    assert git_file_absent(linked.side.ours(), "MERGE_HEAD"), "the abort ends the merge"
+    assert same_side(@linked), "and puts the worktree back"
+    0
+
+[[test]]
+fn test_cherry_pick_in_a_linked_worktree_commits_on_its_branch() -> i32
+    let linked: Linked = linked_with_fork("7168hist-pick")
+    let pick: []StrView = ["cherry-pick", "main"]
+    finish_each(@linked, @pick)
+    assert same_side(@linked), "side holds git's copy of main's commit"
+    assert main_untouched(@linked.main), "and the main worktree is where it was"
+    0
+
+[[test]]
+fn test_a_cherry_pick_stopped_in_a_linked_worktree_keeps_its_state_there() -> i32
+    let linked: Linked = linked_with_conflict("7168hist-pick-stop")
+    let pick: []StrView = ["cherry-pick", "main"]
+    stop_each(@linked, @pick)
+    assert same_git_file(@linked.side, "CHERRY_PICK_HEAD"), "the pick is the worktree's"
+    assert git_file_absent(linked.main.ours(), "CHERRY_PICK_HEAD"), "not the main worktree's"
+    assert same_result(@linked.side, "HEAD"), "the index holds git's stages"
+
+    let abort: []StrView = ["cherry-pick", "--abort"]
+    finish_each(@linked, @abort)
+    assert git_file_absent(linked.side.ours(), "CHERRY_PICK_HEAD"), "the abort ends the pick"
+    assert same_side(@linked), "and puts the worktree back"
+    assert main_untouched(@linked.main), "the main worktree is where it was"
+    0
+
+[[test]]
+fn test_rebase_in_a_linked_worktree_replays_its_branch() -> i32
+    let linked: Linked = linked_with_fork("7168hist-rebase")
+    let rebase: []StrView = ["rebase", "main"]
+    finish_each(@linked, @rebase)
+    assert same_side(@linked), "side holds git's replayed commit"
+    assert git_file_absent(linked.side.ours(), "rebase-merge/onto"), "no rebase is left"
+    assert main_untouched(@linked.main), "and the main worktree is where it was"
+    0
+
+[[test]]
+fn test_a_rebase_stopped_in_a_linked_worktree_keeps_its_state_there() -> i32
+    let linked: Linked = linked_with_conflict("7168hist-rebase-stop")
+    let rebase: []StrView = ["rebase", "main"]
+    stop_each(@linked, @rebase)
+    assert same_git_file(@linked.side, "rebase-merge/msgnum"), "the rebase is the worktree's"
+    assert same_git_file(@linked.side, "REBASE_HEAD"), "with the commit it stopped on"
+    assert git_file_absent(linked.main.ours(), "rebase-merge/msgnum"), "not the main worktree's"
+    assert same_result(@linked.side, "HEAD"), "the index holds git's stages"
+
+    let ours: Captured = deckard_try(linked.side.ours(), @rebase)
+    let theirs: Captured = git_try(linked.side.theirs(), @rebase)
+    assert theirs.status.exit_code == FATAL, "git refuses a second rebase"
+    assert ours.status.exit_code == FATAL, "and so does deckard"
+    let said: String = git_dir_named(@ours, linked.side.ours())
+    let expected: String = git_dir_named(@theirs, linked.side.theirs())
+    assert said.eq_string(@expected), "naming the state under the worktree's own record"
+
+    let abort: []StrView = ["rebase", "--abort"]
+    finish_each(@linked, @abort)
+    assert git_file_absent(linked.side.ours(), "rebase-merge/msgnum"), "the abort ends it"
+    assert same_side(@linked), "and puts the worktree back on side"
+    assert main_untouched(@linked.main), "the main worktree is where it was"
+    0
+
+[[test]]
+fn test_a_cherry_pick_continued_in_a_linked_worktree_commits_on_its_branch() -> i32
+    let linked: Linked = linked_with_conflict("7168hist-pick-continue")
+    let pick: []StrView = ["cherry-pick", "main"]
+    stop_each(@linked, @pick)
+    resolve_each(@linked)
+    let go_on: []StrView = ["cherry-pick", "--continue"]
+    continue_each(@linked, go_on)
+    assert same_side(@linked), "side holds the resolution, with the picked commit's message"
+    assert git_file_absent(linked.side.ours(), "CHERRY_PICK_HEAD"), "and the pick is over"
+    assert main_untouched(@linked.main), "the main worktree is where it was"
+    0
+
+[[test]]
+fn test_a_rebase_continued_in_a_linked_worktree_finishes_on_its_branch() -> i32
+    let linked: Linked = linked_with_conflict("7168hist-rebase-continue")
+    let rebase: []StrView = ["rebase", "main"]
+    stop_each(@linked, @rebase)
+    resolve_each(@linked)
+    let go_on: []StrView = ["rebase", "--continue"]
+    continue_each(@linked, go_on)
+    assert same_side(@linked), "side holds the resolution on top of main"
+    assert git_file_absent(linked.side.ours(), "rebase-merge/msgnum"), "and no rebase is left"
+    assert main_untouched(@linked.main), "the main worktree is where it was"
+    0

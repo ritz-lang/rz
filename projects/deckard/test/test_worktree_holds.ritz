@@ -1,0 +1,107 @@
+# test/test_worktree_holds.ritz - what keeps a branch from being deleted or
+# reset, and what a `-f` count asks for, as lib/worktrees reads them from
+# repositories git built.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.repo { Layout }
+import lib.worktree_path { Force }
+import lib.worktrees { WorktreeEntry, first_branch_user, last_branch_holder }
+
+import test.support.listed { is_user, layout_of, linked, worktrees_of, yard_with_worktrees }
+import test.support.yard { Yard, delete_from_both, mkdir_in_both, write_in_both }
+
+const UPDATE_REFS: StrView = "main/.git/worktrees/b/rebase-merge/update-refs"
+
+const WAS_AT: StrView = "0123456789abcdef0123456789abcdef01234567"
+const GOES_TO: StrView = "89abcdef0123456789abcdef0123456789abcdef"
+
+# Two refs as a rebase records them, each with the commit it was at and the
+# commit it goes to. The last line has no newline.
+fn two_refs() -> String
+    var text: String = string_new()
+    format_into(@&text, "refs/heads/mid\n{WAS_AT}\n{GOES_TO}\n")
+    format_into(@&text, "refs/heads/low\n{WAS_AT}\n{WAS_AT}")
+    text
+
+const LINE_MISSING: StrView = "refs/heads/mid\n0123456789abcdef0123456789abcdef01234567\n"
+const NOT_AN_ID: StrView = "refs/heads/mid\nnot an id\n0123456789abcdef0123456789abcdef01234567\n"
+
+# The yard's linked worktree `b` as the library lists it now.
+[[test_helper]]
+fn holds_in_b(yard: @Yard, ref_name: StrView) -> bool
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let at: i64 = linked(@entries, "b")
+    entries[at].holds(ref_name)
+
+[[test]]
+fn test_holds_counts_the_refs_a_rebase_moves_along() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-holds")
+    assert not holds_in_b(@yard, "refs/heads/mid"), "a detached HEAD holds nothing"
+    mkdir_in_both(@yard, "main/.git/worktrees/b/rebase-merge")
+    write_in_both(@yard, "main/.git/worktrees/b/rebase-merge/head-name", "refs/heads/moving\n")
+    let recorded: String = two_refs()
+    write_in_both(@yard, UPDATE_REFS, recorded.as_view())
+    assert holds_in_b(@yard, "refs/heads/moving"), "the branch being rebased"
+    assert holds_in_b(@yard, "refs/heads/mid"), "a ref the rebase moves along"
+    assert holds_in_b(@yard, "refs/heads/low"), "and the last, whose line has no newline"
+    assert not holds_in_b(@yard, "refs/heads/other"), "but no other"
+
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let at: i64 = linked(@entries, "b")
+    assert entries[at].use_of("refs/heads/mid").is_none(), "a second HEAD may still take it"
+    assert first_branch_user(@entries, "refs/heads/mid").is_none(), "so it has no user"
+    assert is_user(last_branch_holder(@entries, "refs/heads/mid"), "/b"), "and b for its holder"
+    assert is_user(last_branch_holder(@entries, "refs/heads/side"), "/a"), "as a HEAD on one is"
+    assert last_branch_holder(@entries, "refs/heads/nosuch").is_none(), "no one holds the rest"
+    0
+
+[[test]]
+fn test_holds_takes_nothing_from_an_update_refs_file_git_would_not() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-badrefs")
+    mkdir_in_both(@yard, "main/.git/worktrees/b/rebase-merge")
+    write_in_both(@yard, UPDATE_REFS, LINE_MISSING)
+    assert not holds_in_b(@yard, "refs/heads/mid"), "a ref with a line missing"
+    write_in_both(@yard, UPDATE_REFS, NOT_AN_ID)
+    assert not holds_in_b(@yard, "refs/heads/mid"), "a line that is no object ID"
+    write_in_both(@yard, UPDATE_REFS, "")
+    assert not holds_in_b(@yard, "refs/heads/mid"), "an empty file"
+    0
+
+[[test]]
+fn test_a_record_with_no_head_file_is_detached_at_no_commit() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-nohead")
+    delete_from_both(@yard, "main/.git/worktrees/a/HEAD")
+    write_in_both(@yard, "main/.git/worktrees/b/HEAD", "garbage\n")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let a: i64 = linked(@entries, "a")
+    assert entries[a].branch().is_none(), "it is on no branch"
+    match entries[a].tip()
+        Some(id) =>
+            assert id.is_zero(), "at the commit that is none"
+        None =>
+            assert false, "git reads no HEAD as a detached one"
+    let b: i64 = linked(@entries, "b")
+    assert entries[b].tip().is_none(), "a HEAD that does not parse names nothing"
+    0
+
+fn asks(force: Force) -> StrView
+    match force
+        No => "nothing"
+        Once => "a lost path"
+        Twice => "a locked one too"
+
+[[test]]
+fn test_force_of_reads_a_count_of_dash_f() -> i32
+    assert asks(Force.of(0)).eq("nothing"), "no -f"
+    assert asks(Force.of(1)).eq("a lost path"), "one"
+    assert asks(Force.of(2)).eq("a locked one too"), "two"
+    assert asks(Force.of(5)).eq("a locked one too"), "more ask no more"
+    assert not Force.of(0).given() and Force.of(1).given() and Force.of(2).given(), "given"
+    assert not Force.of(1).takes_locked() and Force.of(2).takes_locked(), "takes_locked"
+    0

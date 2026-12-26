@@ -1,0 +1,448 @@
+# worktree_add: `deckard worktree add`.
+#
+#     worktree add [-f] [--detach] [--[no-]checkout] [--lock [--reason <why>]]
+#                  [--orphan] [(-b | -B) <new-branch>] [--[no-]track]
+#                  [--[no-]guess-remote] [--[no-]relative-paths] [-q]
+#                  <path> [<commit-ish>]
+#
+# A new worktree is a directory with a `.git` file and a record under the
+# shared `worktrees/`. What it starts on is src/worktree_start.ritz's to
+# choose, and a branch for it src/branch_create.ritz's to make; this module
+# makes the record and the two link files, points the new HEAD and checks
+# the commit out. The record stays locked while that
+# happens, so a prune running beside it leaves it alone; a failure takes the
+# record and the directory away again.
+#
+# The lines printed, the reflog lines written and the exit statuses are
+# git's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    cwd,
+    mkdir,
+    mkdir_all_mode,
+    path_basename,
+    path_join,
+    real_path,
+    write_file_bytes_mode,
+}
+import ritzlib.gvec { Vec }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.index { Index, NEW_INDEX_VERSION, index_new }
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+import lib.refs { HEAD_NAME, HeadValue, RefError, RefStore, ReflogEntry, sanitize_ref_component }
+import lib.repo { Layout, RepoError, discover_layout, remove_tree }
+import lib.worktree_record {
+    GIT_DIR_MODE,
+    GIT_FILE_MODE,
+    DOT_GIT,
+    LinkStyle,
+    Record,
+    WORKTREES_DIR,
+    record_new,
+}
+import lib.worktree_path { PathTaken, claim_path }
+import lib.worktrees { WorktreeEntry, WorktreesError, list_worktrees }
+
+import src.branch_create { BranchAsk, NewBranch, plan_branch }
+import src.branch_track { Following, check_track_settings }
+import src.checkout_error { CheckoutCmdError }
+import src.checkout_files { move_to }
+import src.cmd_output { EXIT_FATAL, fatal }
+import src.cmd_repo {
+    CtxError,
+    RepoContext,
+    abbreviate,
+    head_is_now_at,
+    load_user_config,
+    open_context,
+    open_context_at,
+}
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo, open_repo_at }
+import src.setting { BadSetting }
+import src.start_error { ORPHAN_BARE, ORPHAN_TRACK, StartError }
+import src.start_options { StartOptions }
+import src.worktree_start { HeadTarget, Site, Start, choose_start, head_target, print_preparing }
+import src.worktree_target { LinkError, link_style, shown_in_common, write_links }
+
+const ORIG_HEAD_FILE: StrView = "ORIG_HEAD"
+const REFS_DIR: StrView = "refs"
+
+const LOCK_WHILE_ADDING: StrView = "initializing"
+const LOCK_DEFAULT_REASON: StrView = "added with --lock"
+
+const ORPHAN_DETACH: StrView = "options '--orphan' and '--detach' cannot be used together"
+const ORPHAN_COMMITISH: StrView = "option '--orphan' and commit-ish cannot be used together"
+const REASON_NEEDS_LOCK: StrView = "the option '--reason' requires '--lock'"
+
+# What `worktree add` was asked for. The views borrow argv.
+pub struct AddRequest
+    path: StrView
+    start: StartOptions                 # the options that decide what it starts on
+    lock: bool
+    reason: Option<StrView>
+    relative_paths: Option<bool>        # --[no-]relative-paths, when either was given
+
+impl AddRequest
+    # `deckard worktree add`, in the repository containing the current
+    # directory. Prints what git prints and returns git's exit status.
+    pub fn run(self: @AddRequest) -> i32
+        match add(self)
+            Ok(_) => 0
+            Err(e) => e.report()
+
+# Why a worktree was not added.
+enum AddError
+    Ctx(CtxError)                       # the repository could not be opened
+    Db(DbError)                         # an object could not be read
+    Ref(RefError)                       # the new HEAD could not be written
+    Config(ConfigError)                 # the config naming the committer is malformed
+    Setting(BadSetting)                 # a setting the add goes by holds no value of its own
+    Ident(IdentError)                   # the committer's date does not parse
+    Worktrees(WorktreesError)           # the worktree records could not be read
+    Repo(RepoError)                     # the new worktree did not open
+    Checkout(CheckoutCmdError)          # the commit could not be checked out
+    Link(LinkError)                     # the worktree and its record could not be linked
+    Io(StrView, String, Errno)          # what could not be done, to what, and why
+    Options(StrView)                    # options that do not go together, in git's words
+    Taken(PathTaken, String)            # what has the path, and the path as git shows it
+    Start(StartError)                   # nothing to start on, or its branch was refused
+
+impl AddError
+    # Print git's message for the failure and return git's exit status.
+    fn report(self: AddError) -> i32
+        match self
+            Ctx(e) => fatal(e.describe().as_view())
+            Db(e) => fatal(e.describe().as_view())
+            Ref(e) => fatal(e.describe().as_view())
+            Config(e) => fatal(e.describe().as_view())
+            Setting(bad) =>
+                bad.print()
+                EXIT_FATAL
+            Ident(e) => fatal(e.describe().as_view())
+            Worktrees(e) => fatal(e.describe().as_view())
+            Repo(e) => fatal(e.describe().as_view())
+            Checkout(e) => e.report()
+            Link(e) =>
+                let why: String = e.describe()
+                eprint("fatal: could not link the new worktree: {why.as_view()}\n")
+                EXIT_FATAL
+            Io(what, path, e) =>
+                let why: StrView = e.message()
+                eprint("fatal: could not {what} '{path.as_view()}': {why}\n")
+                EXIT_FATAL
+            Options(message) => fatal(message)
+            Taken(what, path) => fatal(what.describe(path.as_view(), "add").as_view())
+            Start(e) => e.report()
+
+fn add(request: @AddRequest) -> Result<(), AddError>
+    refuse_conflicts(request)?
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(AddError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(AddError.Db(e))
+    let entries: Vec<WorktreeEntry> = match list_worktrees(ctx.layout(), ctx.kind())
+        Ok(value) => value
+        Err(e) => return Err(AddError.Worktrees(e))
+    let here: String = match cwd()
+        Ok(value) => value
+        Err(e) => return Err(AddError.Io("read", string_from("."), e))
+    let path: String = match path_resolve(here.as_view(), request.path)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Io("resolve", string_from(request.path), e))
+    let config: ConfigSet = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(e) => return Err(AddError.Config(e))
+    let style: LinkStyle = settled_style(@ctx, @config, request.relative_paths)?
+    let shown: String = ctx.shown_path(here.as_view(), request.path)
+    let site: Site = Site { name: path_basename(path.as_view()), shown: shown.as_view() }
+
+    let options: @StartOptions = @request.start
+    let start: Start = started<Start>(choose_start(options, @&repo, @config, @entries, @site))?
+    if not options.quiet
+        print_preparing(options, @&repo, @start)
+    let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Ident(e))
+    # The branch is made before the path is looked at, as git's is.
+    match planned_branch(options, @&repo, @config, @start)?
+        Some(branch) =>
+            match branch.create(@&repo, @config, @who)
+                Ok(upstream) => announce(@upstream, options)
+                Err(fault) => return Err(AddError.Start(StartError.Branch(fault)))
+        None => pass
+    match claim_path(@entries, path.as_view(), options.force)
+        Ok(_) => pass
+        Err(taken) => return Err(AddError.Taken(taken, string_from(shown.as_view())))
+    let aimed = head_target(options, @&repo, @config, @entries, @start)
+    let target: HeadTarget = started<HeadTarget>(aimed)?
+    let linking: Linking = Linking { path: path.as_view(), shown: shown.as_view(), style: style }
+    make_worktree(request, @ctx, @who, linking, @target)
+
+# How the links are written, once the settings a new branch's upstream goes
+# by have been read: git reads them before it makes anything, and stops at
+# a value one of them does not take.
+fn settled_style(
+    ctx: @RepoContext,
+    config: @ConfigSet,
+    relative_paths: Option<bool>
+) -> Result<LinkStyle, AddError>
+    match check_track_settings(ctx.layout(), config)
+        Ok(_) => pass
+        Err(bad) => return Err(AddError.Setting(bad))
+    match link_style(config, relative_paths)
+        Ok(value) => Ok(value)
+        Err(bad) => Err(AddError.Setting(bad))
+
+# The branch `start` asks to have made, planned as `git branch` plans it;
+# Ok(None) when it asks for none.
+#
+# Err(TrackNeedsBranch) when no branch is made and a tracking option was
+# given; Err(Branch) for what `git branch` refuses.
+fn planned_branch(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    start: @Start
+) -> Result<Option<NewBranch>, AddError>
+    match start
+        Commitish(_) =>
+            if options.track.is_some()
+                return Err(AddError.Start(StartError.TrackNeedsBranch))
+            Ok(None)
+        Orphan(_) => Ok(None)
+        NewBranch(name, from) =>
+            let ask: BranchAsk = BranchAsk {
+                name: name.as_view(),
+                from: from.as_view(),
+                track: options.track,
+                taken: options.taken(),
+            }
+            match plan_branch(repo, config, ask)
+                Ok(planned) => Ok(Some(planned))
+                Err(fault) => Err(AddError.Start(StartError.Branch(fault)))
+
+# Say on stdout what the new branch follows, as git's `branch` step does
+# unless it is told to be quiet.
+fn announce(upstream: @Option<Following>, options: @StartOptions)
+    if options.quiet
+        return
+    match upstream
+        Some(set) => prints(set.announcement().as_view())
+        None => pass
+
+# A step of choosing the start, as a step of the add.
+fn started<T>(step: Result<T, StartError>) -> Result<T, AddError>
+    match step
+        Ok(value) => Ok(value)
+        Err(e) => Err(AddError.Start(e))
+
+# The option pairs git refuses before it looks at the repository.
+fn refuse_conflicts(request: @AddRequest) -> Result<(), AddError>
+    let options: @StartOptions = @request.start
+    if options.orphan
+        if options.detaches()
+            return Err(AddError.Options(ORPHAN_DETACH))
+        if options.track.is_some()
+            return Err(AddError.Options(ORPHAN_TRACK))
+        if not options.checkout
+            return Err(AddError.Options(ORPHAN_BARE))
+        if options.commitish.is_some()
+            return Err(AddError.Options(ORPHAN_COMMITISH))
+    if request.reason.is_some() and not request.lock
+        return Err(AddError.Options(REASON_NEEDS_LOCK))
+    Ok(())
+
+# Where a worktree is made, and how it and its record name each other.
+struct Linking
+    path: StrView
+    shown: StrView              # the path as git names it in a message
+    style: LinkStyle
+
+# Make the worktree with its HEAD on `target`: a new record, then
+# everything in it and in the directory. A failure part way takes both away
+# again.
+fn make_worktree(
+    request: @AddRequest,
+    ctx: @RepoContext,
+    who: @Identity,
+    linking: Linking,
+    target: @HeadTarget
+) -> Result<(), AddError>
+    let path: StrView = linking.path
+    let record: Record = match record_new(ctx.common_dir(), path_basename(path))
+        Ok(value) => value
+        Err(e) =>
+            let id: String = sanitize_ref_component(path_basename(path))
+            let rel: String = path_join(WORKTREES_DIR, id.as_view())
+            let shown: String = shown_in_common(ctx.layout(), rel.as_view())
+            return Err(AddError.Io("create directory of", shown, e))
+    let made: Made = Made { record: record, linking: linking }
+    let built: Result<(), AddError> = made.build(request, ctx, who, target)
+    if built.is_err()
+        # The failure reported is the one that stopped the add; what the
+        # clean-up cannot remove, `prune` and the user can.
+        match made.record.remove()
+            Ok(_) => pass
+            Err(_) => pass
+        remove_tree(path)
+    built
+
+# A worktree being made: its record, and its directory with how the two are
+# linked.
+struct Made
+    record: Record
+    linking: Linking
+
+impl Made
+    # Fill the record and the directory: the lock, the two links,
+    # `commondir`, HEAD, and the checkout of the target's commit.
+    fn build(
+        self: @Made,
+        request: @AddRequest,
+        ctx: @RepoContext,
+        who: @Identity,
+        target: @HeadTarget
+    ) -> Result<(), AddError>
+        let record: @Record = @self.record
+        let dir: StrView = record.dir()
+        let reason: StrView = if request.lock
+            request.reason.unwrap_or(LOCK_DEFAULT_REASON)
+        else
+            LOCK_WHILE_ADDING
+        io_step(record.lock(reason), "lock", dir)?
+        let path: StrView = self.linking.path
+        match mkdir_all_mode(path, GIT_DIR_MODE)
+            Ok(_) => pass
+            Err(e) =>
+                let link: String = path_join(self.linking.shown, DOT_GIT)
+                return Err(AddError.Io("create leading directories of", link, e))
+        match write_links(record, path, self.linking.style, ctx.config())
+            Ok(_) => pass
+            Err(e) => return Err(AddError.Link(e))
+        io_step(record.write_commondir(), "link", dir)?
+        let own_refs: String = path_join(dir, REFS_DIR)
+        match mkdir(own_refs.as_view(), GIT_DIR_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(AddError.Io("create", own_refs, e))
+
+        point_head(ctx, who, dir, target)?
+        if request.start.checkout
+            let real: String = match real_path(path)
+                Ok(value) => value
+                Err(e) => return Err(AddError.Io("resolve", string_from(path), e))
+            populate(real.as_view(), who, target, request.start.quiet)?
+        if not request.lock
+            io_step(record.unlock(), "unlock", dir)?
+        Ok(())
+
+fn io_step(step: Result<(), Errno>, what: StrView, path: StrView) -> Result<(), AddError>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(AddError.Io(what, string_from(path), e))
+
+# Write the new worktree's HEAD, on the target's branch or detached at its
+# commit, and the reflog line git writes for it: the commit, with no
+# message. An unborn branch gets no line.
+fn point_head(
+    ctx: @RepoContext,
+    who: @Identity,
+    record_dir: StrView,
+    target: @HeadTarget
+) -> Result<(), AddError>
+    let refs: RefStore = RefStore.open_shared(record_dir, ctx.common_dir(), ctx.kind())
+    let tip: ObjectId = match target
+        Branch(full, at) =>
+            ref_step(refs.write_symbolic(HEAD_NAME, full.as_view()))?
+            at
+        Unborn(full) => return ref_step(refs.write_symbolic(HEAD_NAME, full.as_view()))
+        Detached(at) =>
+            let detached: HeadValue = HeadValue.Detached(at)
+            ref_step(refs.write_head(@detached))?
+            at
+    let ident: String = who.ident_line()
+    let entry: ReflogEntry = ReflogEntry { ident: ident.as_view(), date: who.date, message: "" }
+    ref_step(refs.append_reflog(HEAD_NAME, None, tip, @entry))
+
+fn ref_step(step: Result<(), RefError>) -> Result<(), AddError>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(AddError.Ref(e))
+
+# Check the target's commit out into the new worktree at `path`, as git's
+# `reset --hard` there does: the files and the index, `ORIG_HEAD`, the
+# reset's reflog line when HEAD is on a branch (a detached HEAD gets none)
+# and, unless `quiet`, the line saying where HEAD is. An unborn branch gets
+# an empty index and nothing else.
+fn populate(
+    path: StrView,
+    who: @Identity,
+    target: @HeadTarget,
+    quiet: bool
+) -> Result<(), AddError>
+    let ctx: RepoContext = match open_context_at(layout_at(path)?)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Ctx(e))
+    var on_branch: bool = false
+    let tip: ObjectId = match target
+        Branch(_, at) =>
+            on_branch = true
+            at
+        Detached(at) => at
+        Unborn(_) => return save_empty_index(@ctx)
+    var repo: Repo = match open_repo_at(layout_at(path)?)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Db(e))
+    match move_to(@ctx, @&repo, None, tip)
+        Ok(_) => pass
+        Err(e) => return Err(AddError.Checkout(e))
+
+    var was_at: String = tip.to_hex()
+    was_at.push('\n')
+    let orig_head: String = path_join(ctx.git_dir(), ORIG_HEAD_FILE)
+    match write_file_bytes_mode(orig_head.as_view(), was_at.as_view().as_bytes(), GIT_FILE_MODE)
+        Ok(_) => pass
+        Err(e) => return Err(AddError.Io("write", orig_head, e))
+    if on_branch
+        let ident: String = who.ident_line()
+        let entry: ReflogEntry = ReflogEntry {
+            ident: ident.as_view(),
+            date: who.date,
+            message: "reset: moving to HEAD",
+        }
+        ref_step(repo.refs().append_reflog(HEAD_NAME, Some(tip), tip, @entry))?
+    if quiet
+        return Ok(())
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(tip, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Db(e))
+    let short: String = abbreviate(tip, repo.abbrev())
+    let now_at: String = head_is_now_at(short.as_view(), commit.message())
+    print("{now_at.as_view()}")
+    Ok(())
+
+# The empty index a worktree on an unborn branch starts with.
+fn save_empty_index(ctx: @RepoContext) -> Result<(), AddError>
+    let index: Index = index_new(NEW_INDEX_VERSION, ctx.kind())
+    match ctx.save_index(@index)
+        Ok(_) => Ok(())
+        Err(e) => Err(AddError.Ctx(e))
+
+fn layout_at(path: StrView) -> Result<Layout, AddError>
+    match discover_layout(path)
+        Ok(layout) => Ok(layout)
+        Err(e) => Err(AddError.Repo(e))

@@ -1,0 +1,317 @@
+# test/test_worktree_record.ritz - the record of a linked worktree as
+# lib/worktree_record reads and writes it: against records git made, and
+# against what git makes of a record written here.
+
+import ritzlib.fs { mkdir_all, path_exists, path_join }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, expect_read, expect_write }
+
+import lib.expiry { EXPIRE_EVERYTHING }
+import lib.worktree_record {
+    LinkStyle,
+    PruneReason,
+    Record,
+    StaleRecord,
+    drop_empty_records_dir,
+    record_at,
+    record_ids,
+    record_in,
+    record_new,
+    stale_records,
+}
+
+import test.support.twin { git_ok }
+import test.support.yard {
+    Yard,
+    delete_from_both,
+    git_in_both,
+    mkdir_in_both,
+    write_in_both,
+    yard_with_history,
+}
+
+# A yard with the worktrees `a` (on `side`), `b` (detached, locked for a
+# reason) and `nested/a` (detached), whose records are `a`, `b` and `a1`.
+[[test_helper]]
+fn yard_with_records(prefix: StrView) -> Yard
+    let yard: Yard = yard_with_history(prefix)
+    let a: []StrView = ["worktree", "add", "-q", "../a", "side"]
+    git_in_both(@yard, @a)
+    let b: []StrView = ["worktree", "add", "-q", "--detach", "--lock", "--reason", "kept", "../b"]
+    git_in_both(@yard, @b)
+    let nested: []StrView = ["worktree", "add", "-q", "--detach", "../nested/a"]
+    git_in_both(@yard, @nested)
+    yard
+
+# The shared directory of the yard's repository on our side.
+fn common_of(yard: @Yard) -> String
+    path_join(yard.main.ours(), ".git")
+
+[[test_helper]]
+fn record_of(yard: @Yard, id: StrView) -> Record
+    let common: String = common_of(yard)
+    match record_at(common.as_view(), id)
+        Some(value) => value
+        None =>
+            assert false, "the id is one path component"
+            unreachable("the assert stops the test")
+
+# What `prune` makes of the record `id` at the expiry `expire`: git's
+# reason to remove it, `locked`, or the `.git` file of a record that stays.
+[[test_helper]]
+fn state_of(yard: @Yard, id: StrView, expire: i64) -> String
+    let record: Record = record_of(yard, id)
+    match record.state(expire)
+        Stale(reason) => reason.describe()
+        Locked => string_from("locked")
+        Live(git_file) => git_file
+
+[[test]]
+fn test_record_at_names_a_record_by_one_path_component() -> i32
+    match record_at("/r/.git", "w1")
+        Some(record) =>
+            assert record.id().eq("w1"), "the id it was asked for"
+            assert record.dir().eq("/r/.git/worktrees/w1"), "under the shared directory"
+        None =>
+            assert false, "a plain name is a record's id"
+    assert record_at("/r/.git", "").is_none(), "no name is the worktrees directory itself"
+    assert record_at("/r/.git", ".").is_none(), "as is a dot"
+    assert record_at("/r/.git", "..").is_none(), "two are the shared directory"
+    assert record_at("/r/.git", "a/b").is_none(), "and a path is somewhere else"
+    let named: Record = record_in("/elsewhere/.git/worktrees/w2")
+    assert named.id().eq("w2"), "a record's directory gives its id"
+    assert named.dir().eq("/elsewhere/.git/worktrees/w2"), "and is kept as given"
+    0
+
+[[test]]
+fn test_record_reads_the_worktree_and_the_lock_git_wrote() -> i32
+    let yard: Yard = yard_with_records("7168rec-read")
+    let a: Record = record_of(@yard, "a")
+    match a.worktree()
+        Some(root) =>
+            assert root.eq(path_join(yard.ours_dir.as_view(), "a").as_view()), "less the /.git"
+        None =>
+            assert false, "a's record names its worktree"
+    assert a.lock_reason().is_none(), "a is not locked"
+    match record_of(@yard, "b").lock_reason()
+        Some(reason) =>
+            assert reason.eq("kept"), "b's reason, trimmed"
+        None =>
+            assert false, "b is locked"
+
+    write_in_both(@yard, "main/.git/worktrees/a/gitdir", "../../../../nested/a/.git\n")
+    match a.worktree()
+        Some(root) =>
+            assert root.ends_with("/nested/a"), "a relative gitdir is taken from the record"
+            assert root.starts_with("/"), "to a real path"
+        None =>
+            assert false, "a relative gitdir names a worktree"
+    write_in_both(@yard, "main/.git/worktrees/a/gitdir", "")
+    assert a.worktree().is_none(), "an empty gitdir names none"
+    delete_from_both(@yard, "main/.git/worktrees/a/gitdir")
+    assert a.worktree().is_none(), "nor does a missing one"
+    0
+
+[[test]]
+fn test_record_state_says_why_prune_would_remove_a_record() -> i32
+    let yard: Yard = yard_with_records("7168rec-state")
+    delete_from_both(@yard, "a")
+    delete_from_both(@yard, "b")
+    write_in_both(@yard, "main/.git/worktrees/stray", "a file\n")
+    let gone: StrView = "gitdir file points to non-existent location"
+    assert state_of(@yard, "a", EXPIRE_EVERYTHING).eq(gone), "a's worktree is gone"
+    assert state_of(@yard, "a", 0).ends_with("/a/.git"), "but its index is newer than the expiry"
+    delete_from_both(@yard, "main/.git/worktrees/a/index")
+    assert state_of(@yard, "a", 0).eq(gone), "which a record with no index never is"
+    assert state_of(@yard, "b", EXPIRE_EVERYTHING).eq("locked"), "a locked record is never stale"
+    assert state_of(@yard, "a1", EXPIRE_EVERYTHING).ends_with("/nested/a/.git"), "nested/a is there"
+    assert state_of(@yard, "stray", EXPIRE_EVERYTHING).eq("not a valid directory"), "a file"
+    assert state_of(@yard, "nosuch", EXPIRE_EVERYTHING).eq("not a valid directory"), "nothing"
+
+    write_in_both(@yard, "main/.git/worktrees/a1/gitdir", "../../../../nested/a/.git\n")
+    assert state_of(@yard, "a1", EXPIRE_EVERYTHING).ends_with("/nested/a/.git"), "a relative gitdir"
+    write_in_both(@yard, "main/.git/worktrees/a1/gitdir", "\n")
+    assert state_of(@yard, "a1", EXPIRE_EVERYTHING).eq("invalid gitdir file"), "one naming nothing"
+    delete_from_both(@yard, "main/.git/worktrees/a1/gitdir")
+    assert state_of(@yard, "a1", EXPIRE_EVERYTHING).eq("gitdir file does not exist"), "none"
+    mkdir_in_both(@yard, "main/.git/worktrees/a1/gitdir")
+    let unreadable: StrView = "unable to read gitdir file (Is a directory)"
+    assert state_of(@yard, "a1", EXPIRE_EVERYTHING).eq(unreadable), "one that does not read"
+    assert PruneReason.Duplicate.describe().eq("duplicate entry"), "a second record of a worktree"
+    0
+
+# The id of the stale record and git's reason for it, as `id: reason`.
+fn said(stale: @StaleRecord) -> String
+    var out: String = string_from(stale.record.id())
+    out.push_str(": ")
+    out.push_str(stale.reason.describe().as_view())
+    out
+
+[[test]]
+fn test_stale_records_lists_the_lost_then_the_duplicates() -> i32
+    let yard: Yard = yard_with_records("7168rec-stale")
+    let common: String = common_of(@yard)
+    match stale_records(common.as_view(), EXPIRE_EVERYTHING)
+        Ok(stale) =>
+            assert stale.len() == 0, "every record git made is live"
+        Err(_) =>
+            assert false, "the records read"
+
+    let add: []StrView = ["worktree", "add", "-q", "--detach", "../c"]
+    git_in_both(@yard, @add)
+    delete_from_both(@yard, "a")
+    delete_from_both(@yard, "b")
+    write_in_both(@yard, "main/.git/worktrees/a1/gitdir", "<yard>/c/.git\n")
+    match stale_records(common.as_view(), EXPIRE_EVERYTHING)
+        Ok(stale) =>
+            assert stale.len() == 2, "the lost one and the duplicate; the locked b stays"
+            let lost: StrView = "a: gitdir file points to non-existent location"
+            assert said(@stale[0]).eq(lost), "first what is stale on its own"
+            assert said(@stale[1]).eq("c: duplicate entry"), "then the later id of two for one path"
+        Err(_) =>
+            assert false, "the records read"
+    match stale_records(common.as_view(), 0)
+        Ok(stale) =>
+            assert stale.len() == 1, "an expiry spares the lost one, never a duplicate"
+        Err(_) =>
+            assert false, "the records read"
+
+    write_in_both(@yard, "main/.git/worktrees/c/gitdir", "<yard>/main/.git\n")
+    match stale_records(common.as_view(), EXPIRE_EVERYTHING)
+        Ok(stale) =>
+            assert stale.len() == 2, "a record that names the main worktree's .git"
+            assert said(@stale[1]).eq("c: duplicate entry"), "is the duplicate of the two"
+        Err(_) =>
+            assert false, "the records read"
+    0
+
+[[test]]
+fn test_record_ids_are_the_names_under_worktrees() -> i32
+    let yard: Yard = yard_with_history("7168rec-ids")
+    let common: String = common_of(@yard)
+    match record_ids(common.as_view())
+        Ok(ids) =>
+            assert ids.len() == 0, "a repository with no worktrees directory has none"
+        Err(_) =>
+            assert false, "a missing directory is no error"
+    match stale_records(common.as_view(), EXPIRE_EVERYTHING)
+        Ok(stale) =>
+            assert stale.len() == 0, "and nothing to prune"
+        Err(_) =>
+            assert false, "a missing directory is no error"
+    let add: []StrView = ["worktree", "add", "-q", "--detach", "../only"]
+    git_in_both(@yard, @add)
+    match record_ids(common.as_view())
+        Ok(ids) =>
+            assert ids.len() == 1, "one record"
+            assert ids[0].eq("only"), "by its directory's name"
+        Err(_) =>
+            assert false, "the directory reads"
+
+    delete_from_both(@yard, "main/.git/worktrees")
+    write_in_both(@yard, "main/.git/worktrees", "a file\n")
+    match record_ids(common.as_view())
+        Ok(ids) =>
+            assert ids.len() == 0, "a file where the directory would be holds no records"
+        Err(_) =>
+            assert false, "git reads it as a directory that will not open"
+    match stale_records(common.as_view(), EXPIRE_EVERYTHING)
+        Ok(stale) =>
+            assert stale.len() == 0, "and prune finds nothing in it"
+        Err(_) =>
+            assert false, "nor is it an error to prune"
+    0
+
+[[test_helper]]
+fn new_record(common: StrView, name: StrView) -> Record
+    match record_new(common, name)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the record is made"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_a_record_written_here_is_a_worktree_to_git() -> i32
+    let yard: Yard = yard_with_history("7168rec-write")
+    let common: String = common_of(@yard)
+    let record: Record = new_record(common.as_view(), "made here")
+    assert record.id().eq("made-here"), "under git's id for the name"
+    let second: Record = new_record(common.as_view(), "made here")
+    assert second.id().eq("made-here1"), "numbered when the id is taken, as git numbers it"
+    assert path_exists(second.dir()), "each with its directory"
+
+    let worktree: String = path_join(yard.ours_dir.as_view(), "made here")
+    let add: []StrView = ["worktree", "add", "-q", "--detach", "../template"]
+    git_ok(yard.main.ours(), @add)
+    let head: String = expect_read(path_join(common.as_view(), "worktrees/template/HEAD").as_view())
+    expect_write(path_join(record.dir(), "HEAD").as_view(), head.as_view())
+    assert mkdir_all(worktree.as_view()).is_ok(), "the worktree's directory is made"
+    assert record.write_commondir().is_ok(), "commondir is written"
+    assert record.link_to(worktree.as_view(), LinkStyle.Absolute).is_ok(), "the links are written"
+    assert record.lock("why not").is_ok(), "the lock is written"
+    match record.lock_reason()
+        Some(why) =>
+            assert why.eq("why not"), "the reason reads back"
+        None =>
+            assert false, "the record is locked"
+
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    let listed: Captured = git_ok(yard.main.ours(), @list)
+    assert listed.says("/made here\n"), "git lists the worktree"
+    assert listed.says("locked why not\n"), "locked for the reason"
+    let status: []StrView = ["rev-parse", "--is-inside-work-tree"]
+    let inside: Captured = git_ok(worktree.as_view(), @status)
+    assert strview_from_bytes(inside.output()).trim().eq("true"), "and works inside it"
+
+    assert record.unlock().is_ok(), "the lock comes off"
+    assert record.lock_reason().is_none(), "and is gone"
+    match record.unlock()
+        Ok(_) =>
+            assert false, "a second unlock finds no lock"
+        Err(e) =>
+            assert e.message().eq("No such file or directory"), "which is the system's answer"
+    assert record.lock("").is_ok(), "a lock needs no reason"
+    match record.lock_reason()
+        Some(why) =>
+            assert why.is_empty(), "and then reads back empty"
+        None =>
+            assert false, "the record is locked"
+
+    assert record.remove().is_ok(), "the record is removed"
+    assert not path_exists(record.dir()), "with its directory"
+    assert second.remove().is_ok(), "and the second"
+    assert path_exists(path_join(common.as_view(), "worktrees/template").as_view()), "git's stays"
+    drop_empty_records_dir(common.as_view())
+    assert path_exists(path_join(common.as_view(), "worktrees").as_view()), "so its directory does"
+    assert record_of(@yard, "template").remove().is_ok(), "until that goes too"
+    assert not path_exists(path_join(common.as_view(), "worktrees").as_view()), "and takes it along"
+    assert mkdir_all(path_join(common.as_view(), "worktrees").as_view()).is_ok(), "one left empty"
+    drop_empty_records_dir(common.as_view())
+    assert not path_exists(path_join(common.as_view(), "worktrees").as_view()), "is dropped"
+    0
+
+[[test]]
+fn test_link_to_writes_each_link_from_the_other_when_relative() -> i32
+    let yard: Yard = yard_with_history("7168rec-rel")
+    let common: String = common_of(@yard)
+    let record: Record = new_record(common.as_view(), "rel")
+    let worktree: String = path_join(yard.ours_dir.as_view(), "rel")
+    assert record.link_to(worktree.as_view(), LinkStyle.Relative).is_err(), "both ends must exist"
+    assert mkdir_all(worktree.as_view()).is_ok(), "the worktree's directory is made"
+    assert record.link_to(worktree.as_view(), LinkStyle.Relative).is_ok(), "the links are written"
+    let git_file: String = expect_read(path_join(worktree.as_view(), ".git").as_view())
+    assert git_file.eq("gitdir: ../main/.git/worktrees/rel\n"), "the .git file, from the worktree"
+    let gitdir: String = expect_read(path_join(record.dir(), "gitdir").as_view())
+    assert gitdir.eq("../../../../rel/.git\n"), "the gitdir file, from the record"
+    match record.worktree()
+        Some(root) =>
+            assert root.ends_with("/rel"), "which still leads to the worktree"
+        None =>
+            assert false, "the record names its worktree"
+
+    assert record.link_to(worktree.as_view(), LinkStyle.Absolute).is_ok(), "and rewritten"
+    let absolute: String = expect_read(path_join(record.dir(), "gitdir").as_view())
+    assert absolute.starts_with("/"), "by real path"
+    assert absolute.ends_with("/rel/.git\n"), "to the same file"
+    0

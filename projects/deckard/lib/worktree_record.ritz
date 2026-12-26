@@ -1,0 +1,349 @@
+# worktree_record: the record a repository keeps of one linked worktree.
+#
+# A linked worktree is a directory `worktrees/<id>` of the shared directory.
+# Beside the worktree's own `HEAD` and index it holds three files this
+# module reads and writes:
+#
+#     gitdir      the path of the worktree's `.git` file
+#     commondir   the way back to the shared directory
+#     locked      there while the worktree is locked; holds the reason
+#
+# The worktree's `.git` file names the record in turn. `prune` drops a
+# record whose worktree is gone; this module says which those are and why.
+
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir,
+    leads_to_dir,
+    list_dir,
+    mkdir,
+    mkdir_all_mode,
+    path_basename,
+    path_dirname,
+    path_exists,
+    path_join,
+    read_file_capped,
+    real_path,
+    remove_dir_all,
+    rmdir,
+    stat,
+    unlink,
+    write_file_bytes_mode,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_relative, path_resolve }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.refs { sanitize_ref_component }
+import lib.repo { MAX_GIT_FILE, without_line_ends }
+import lib.worktree_stat { file_mtime }
+
+# Where the records are kept, and the files of one this module answers for.
+pub const WORKTREES_DIR: StrView = "worktrees"
+pub const GITDIR_FILE: StrView = "gitdir"
+pub const LOCKED_FILE: StrView = "locked"
+const COMMONDIR_FILE: StrView = "commondir"
+const INDEX_FILE: StrView = "index"
+
+# What a worktree's root holds: a directory in the main one, a file that
+# names the record in a linked one.
+pub const DOT_GIT: StrView = ".git"
+pub const DOT_GIT_SUFFIX: StrView = "/.git"
+
+# From `worktrees/<id>` back to the shared directory.
+const COMMONDIR_TEXT: StrView = "../..\n"
+
+# git's modes for what it creates; the umask takes away the rest.
+pub const GIT_DIR_MODE: i32 = 511       # 0777
+pub const GIT_FILE_MODE: i32 = 438      # 0666
+
+# How a record and its worktree name each other.
+pub enum LinkStyle
+    Absolute                    # each by its real path
+    Relative                    # each from the other's directory
+
+# Why `prune` would remove a record.
+pub enum PruneReason
+    NotADirectory               # the record is not a directory
+    NoGitdirFile                # it has no `gitdir` file
+    UnreadableGitdir(Errno)     # the file cannot be read
+    InvalidGitdir               # the file names nothing
+    Gone                        # the worktree the file names is not there
+    Duplicate                   # another record names the same worktree
+
+impl PruneReason
+    # The reason, in git's words.
+    pub fn describe(self: PruneReason) -> String
+        var out: String = string_new()
+        match self
+            NotADirectory => format_into(@&out, "not a valid directory")
+            NoGitdirFile => format_into(@&out, "gitdir file does not exist")
+            UnreadableGitdir(e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "unable to read gitdir file ({why})")
+            InvalidGitdir => format_into(@&out, "invalid gitdir file")
+            Gone => format_into(@&out, "gitdir file points to non-existent location")
+            Duplicate => format_into(@&out, "duplicate entry")
+        out
+
+# What `prune` makes of one record on its own.
+pub enum RecordState
+    Stale(PruneReason)          # it would remove the record
+    Locked                      # kept, whatever it names
+    Live(String)                # kept: the worktree's `.git` file, as recorded
+
+# The record of one linked worktree.
+pub struct Record
+    dir: String                 # `<common_dir>/worktrees/<id>`
+    id: String                  # one path component
+
+# A record `prune` would remove, and why.
+pub struct StaleRecord
+    record: Record
+    reason: PruneReason
+
+# The record `id` of the repository whose shared directory is `common_dir`,
+# whether or not there is one. None unless `id` is one path component: a
+# record is never outside `worktrees/`, nor that directory itself.
+pub fn record_at(common_dir: StrView, id: StrView) -> Option<Record>
+    if id.is_empty() or id.eq(".") or id.eq("..") or id.contains("/")
+        return None
+    let all: String = path_join(common_dir, WORKTREES_DIR)
+    Some(Record { dir: path_join(all.as_view(), id), id: string_from(id) })
+
+# The record kept in the directory `dir`, whichever repository owns it:
+# what a worktree's `.git` file names.
+pub fn record_in(dir: StrView) -> Record
+    Record { dir: string_from(dir), id: string_from(path_basename(dir)) }
+
+# The ids of the repository's records in the order they are stored, which
+# is the order git visits them in. A repository with no `worktrees`
+# directory has none, and neither has one where `worktrees` is something
+# else: git reads it as a directory that will not open.
+pub fn record_ids(common_dir: StrView) -> Result<Vec<String>, Errno>
+    let all: String = path_join(common_dir, WORKTREES_DIR)
+    match list_dir(all.as_view())
+        Ok(names) => Ok(names)
+        Err(e) =>
+            match e
+                Errno.NoEnt | Errno.NotDir => Ok(vec_new<String>())
+                _ => Err(e)
+
+# A new, empty record for a worktree whose directory is called `name`: its
+# id is `name` made fit for a ref component, with a number after it when
+# that id is taken. The `worktrees` directory is made on the way.
+pub fn record_new(common_dir: StrView, name: StrView) -> Result<Record, Errno>
+    let all: String = path_join(common_dir, WORKTREES_DIR)
+    mkdir_all_mode(all.as_view(), GIT_DIR_MODE)?
+    let base: String = sanitize_ref_component(name)
+    var counter: i64 = 0
+    loop
+        var id: String = string_from(base.as_view())
+        if counter > 0
+            format_into(@&id, "{counter}")
+        let dir: String = path_join(all.as_view(), id.as_view())
+        match mkdir(dir.as_view(), GIT_DIR_MODE)
+            Ok(_) => return Ok(Record { dir: dir, id: id })
+            Err(e) =>
+                match e
+                    Errno.Exist => pass
+                    _ => return Err(e)
+        counter += 1
+
+# Remove the `worktrees` directory when no record is left in it. One that
+# will not go is left, as git leaves it.
+pub fn drop_empty_records_dir(common_dir: StrView)
+    let all: String = path_join(common_dir, WORKTREES_DIR)
+    match rmdir(all.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# A record `prune` keeps, with the path that must be its alone.
+struct Kept
+    git_file: String            # the worktree's `.git`; the shared directory for the main worktree
+    id: String                  # empty for the main worktree
+
+# By path; of two records with one path the main worktree sorts first, then
+# the lower id, so the one that sorts first is the one kept.
+impl Ord for Kept
+    fn compare(self: @Kept, other: @Kept) -> Ordering
+        match self.git_file.as_view().cmp(other.git_file.as_view())
+            Ordering.Less => Ordering.Less
+            Ordering.Greater => Ordering.Greater
+            Ordering.Equal => self.id.as_view().cmp(other.id.as_view())
+
+# The records `prune` would remove, in the order git reports them: each
+# that is stale on its own (`Record.state`), in stored order, then each
+# that names a worktree an earlier record, or the main worktree, already
+# has. `expire` is as `Record.state` takes it. Err when the `worktrees`
+# directory cannot be read.
+pub fn stale_records(common_dir: StrView, expire: i64) -> Result<Vec<StaleRecord>, Errno>
+    let ids: Vec<String> = record_ids(common_dir)?
+    var stale: Vec<StaleRecord> = vec_new<StaleRecord>()
+    var kept: Vec<Kept> = vec_new<Kept>()
+    for i in 0..ids.len()
+        let record: Record = match record_at(common_dir, ids[i].as_view())
+            Some(value) => value
+            None => continue
+        match record.state(expire)
+            Stale(reason) => stale.push(StaleRecord { record: record, reason: reason })
+            Locked => pass
+            Live(git_file) =>
+                kept.push(Kept { git_file: git_file, id: string_from(ids[i].as_view()) })
+    kept.push(Kept { git_file: string_from(common_dir), id: string_new() })
+    sort<Kept>(@&kept)
+    for i in 1..kept.len()
+        if not kept[i].git_file.eq_string(@kept[i - 1].git_file)
+            continue
+        match record_at(common_dir, kept[i].id.as_view())
+            Some(twin) => stale.push(StaleRecord { record: twin, reason: PruneReason.Duplicate })
+            None => pass
+    Ok(stale)
+
+impl Record
+    # The name of the record's directory under `worktrees/`.
+    pub fn id(self: @Record) -> StrView
+        self.id.as_view()
+
+    # The record's directory, which is the worktree's own git directory.
+    pub fn dir(self: @Record) -> StrView
+        self.dir.as_view()
+
+    # The root of the worktree the record names: its `gitdir` file less the
+    # `/.git`, taken from the record unless absolute. None for a record
+    # whose file is missing, unreadable or empty.
+    pub fn worktree(self: @Record) -> Option<String>
+        let file: String = path_join(self.dir.as_view(), GITDIR_FILE)
+        let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+            Ok(value) => value
+            Err(_) => return None
+        if text.is_empty()
+            return None
+        var named: StrView = text.as_view().trim_end()
+        if named.ends_with(DOT_GIT_SUFFIX)
+            named = named.take(named.len - DOT_GIT_SUFFIX.len)
+        if named.starts_with("/")
+            return Some(string_from(named))
+        Some(resolved(self.dir.as_view(), named))
+
+    # The reason the worktree is locked for, trimmed and possibly empty;
+    # None when it is not locked.
+    pub fn lock_reason(self: @Record) -> Option<String>
+        let file: String = path_join(self.dir.as_view(), LOCKED_FILE)
+        if not path_exists(file.as_view())
+            return None
+        match read_file_capped(file.as_view(), MAX_GIT_FILE)
+            Ok(text) => Some(string_from(text.as_view().trim()))
+            Err(_) => Some(string_new())
+
+    # Lock the worktree for `reason`, which may be empty.
+    pub fn lock(self: @Record, reason: StrView) -> Result<(), Errno>
+        var text: String = string_from(reason)
+        if not reason.is_empty() and not reason.ends_with("\n")
+            text.push('\n')
+        self.write(LOCKED_FILE, text.as_view())
+
+    # Unlock the worktree. Err(NoEnt) when it was not locked.
+    pub fn unlock(self: @Record) -> Result<(), Errno>
+        let file: String = path_join(self.dir.as_view(), LOCKED_FILE)
+        unlink(file.as_view())?
+        Ok(())
+
+    # Point the record and the worktree at `worktree` at each other: the
+    # record's `gitdir` file names the worktree's `.git` file, which names
+    # the record. Both must exist; each is written by its real path, or in
+    # the Relative style as the way there from the other. Err is the
+    # filesystem's.
+    pub fn link_to(self: @Record, worktree: StrView, style: LinkStyle) -> Result<(), Errno>
+        let record: String = real_path(self.dir.as_view())?
+        let root: String = real_path(worktree)?
+        let to_worktree: String = match style
+            Absolute => string_from(root.as_view())
+            Relative => path_relative(record.as_view(), root.as_view())?
+        let to_record: String = match style
+            Absolute => string_from(record.as_view())
+            Relative => path_relative(root.as_view(), record.as_view())?
+        var back: String = string_new()
+        format_into(@&back, "{to_worktree.as_view()}/{DOT_GIT}\n")
+        self.write(GITDIR_FILE, back.as_view())?
+        var forward: String = string_new()
+        format_into(@&forward, "gitdir: {to_record.as_view()}\n")
+        let git_file: String = path_join(root.as_view(), DOT_GIT)
+        write_file_bytes_mode(git_file.as_view(), forward.as_view().as_bytes(), GIT_FILE_MODE)?
+        Ok(())
+
+    # Write the record's `commondir` file, which leads from `worktrees/<id>`
+    # back to the shared directory.
+    pub fn write_commondir(self: @Record) -> Result<(), Errno>
+        self.write(COMMONDIR_FILE, COMMONDIR_TEXT)
+
+    # What `prune` makes of the record. A locked record is always kept; one
+    # whose worktree is gone is kept while its index was written after
+    # `expire`, in seconds since the epoch.
+    pub fn state(self: @Record, expire: i64) -> RecordState
+        let dir: StrView = self.dir.as_view()
+        if not leads_to_dir(dir)
+            return RecordState.Stale(PruneReason.NotADirectory)
+        let locked: String = path_join(dir, LOCKED_FILE)
+        if path_exists(locked.as_view())
+            return RecordState.Locked
+        let file: String = path_join(dir, GITDIR_FILE)
+        if stat(file.as_view()).is_err()
+            return RecordState.Stale(PruneReason.NoGitdirFile)
+        let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+            Ok(value) => value
+            Err(e) => return RecordState.Stale(PruneReason.UnreadableGitdir(e))
+        let named: StrView = without_line_ends(text.as_view())
+        if named.is_empty()
+            return RecordState.Stale(PruneReason.InvalidGitdir)
+        let git_file: String = if named.starts_with("/")
+            string_from(named)
+        else
+            resolved(dir, named)
+        if path_exists(git_file.as_view()) or not self.is_older_than(expire)
+            return RecordState.Live(git_file)
+        RecordState.Stale(PruneReason.Gone)
+
+    # Remove the record, and the `worktrees` directory with it when that
+    # was the last one. A record that is a symbolic link is removed as the
+    # link it is: what it leads to is not the repository's to empty.
+    pub fn remove(self: @Record) -> Result<(), Errno>
+        let dir: StrView = self.dir.as_view()
+        if is_dir(dir)
+            remove_dir_all(dir)?
+        else
+            unlink(dir)?
+        match rmdir(path_dirname(dir))
+            Ok(_) => pass
+            Err(_) => pass
+        Ok(())
+
+    # True when the record's index was last written at or before `expire`,
+    # or it has none.
+    fn is_older_than(self: @Record, expire: i64) -> bool
+        let index: String = path_join(self.dir.as_view(), INDEX_FILE)
+        match file_mtime(index.as_view())
+            Ok(mtime) => mtime.sec <= expire
+            Err(_) => true
+
+    # Write `text` as the record's file `name`.
+    fn write(self: @Record, name: StrView, text: StrView) -> Result<(), Errno>
+        let file: String = path_join(self.dir.as_view(), name)
+        write_file_bytes_mode(file.as_view(), text.as_bytes(), GIT_FILE_MODE)?
+        Ok(())
+
+# `named`, a path written relative to the directory `dir`, as a real path;
+# its normal form when part of it is not there.
+fn resolved(dir: StrView, named: StrView) -> String
+    let joined: String = path_join(dir, named)
+    match real_path(joined.as_view())
+        Ok(path) => path
+        Err(_) =>
+            match path_resolve(dir, named)
+                Ok(path) => path
+                Err(_) => joined

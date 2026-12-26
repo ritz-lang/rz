@@ -44,8 +44,8 @@ fns are never counted.
                    returns ``0`` (it should return ``()``) (#4929), or
                    ends on a syscall's raw result as its tail with no
                    ``return`` (``sys_close(fd)``, #5016). A syscall that
-                   cannot fail (``sys_getpid``, INFALLIBLE_SYSCALLS) is an
-                   id, not a status, either way.
+                   cannot fail (``sys_getpid``, INFALLIBLE_SYSCALLS) gives
+                   an id or an old value, not a status, either way.
   out-param        each non-self parameter that carries a result back
                    through itself: a ``:&`` / ``@&`` / ``*`` parameter
                    whose pointee is a scalar, ``StrView``, ``String`` or
@@ -208,9 +208,10 @@ SYSCALL_CALL = r"(?<![\w.])(?:sys_\w+|syscall\d)\s*\("
 PASSTHROUGH_RE = re.compile(r"^\s*return\s+" + SYSCALL_CALL)
 # The same passthrough as a fn's trailing expression: `sys_close(fd)`.
 TAIL_SYSCALL_RE = re.compile(r"^\s*" + SYSCALL_CALL)
-# Syscalls that cannot fail (getpid(2): "always successful"): their result is
-# an id, never a status, so passing it through is no status-return.
-INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid"}
+# Syscalls that cannot fail (getpid(2), umask(2): "always successful"): their
+# result is an id or the mask replaced, never a status, so passing it through
+# is no status-return.
+INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid", "sys_umask"}
 INFALLIBLE_RE = re.compile(r"^\s*(?:return\s+)?(" + "|".join(sorted(INFALLIBLE_SYSCALLS)) + r")\s*\(")
 SYSCALL_RE = re.compile(SYSCALL_CALL)
 # The assignment operator of a statement: `=` or a compound `op=`, never

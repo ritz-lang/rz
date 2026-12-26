@@ -1,0 +1,260 @@
+# worktree_list: what `worktree list` prints.
+#
+# The main worktree comes first, then the linked ones by path. Each is one
+# aligned line (its path, the commit it is at, what HEAD is on, and whether
+# it is locked or prunable) or, for a script, a record of labelled lines.
+# Both are git's, byte for byte.
+
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_count }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.object.id { ObjectId }
+import lib.quote { HighBytes, push_c_quoted }
+import lib.refs { HEADS_PREFIX, PackedRefs, RefError, RefStore }
+import lib.worktree_record { PruneReason, Record }
+import lib.worktrees { WorktreeEntry, WorktreesError, list_worktrees }
+
+import src.cmd_repo { CtxError, RepoContext, abbreviate, load_user_config, open_context }
+import src.objects { DbError, Repo, open_repo }
+
+# Where a ref would be found before the branch of the same short name: git
+# looks under `refs/` and among the tags first.
+# The line end `-z` asks of the porcelain records.
+pub const LINE_END_NUL: u8 = 0
+
+const SHADOWS: []StrView = ["refs/", "refs/tags/"]
+
+# Where `list` puts the reason a worktree is locked or prunable for.
+pub enum Notes
+    Inline                      # the bare word, on the worktree's line
+    OwnLine                     # the reason, on a line of its own
+
+# How `list` writes each worktree.
+pub enum ListStyle
+    Columns(Notes)              # one aligned line each
+    Porcelain(u8)               # labelled records; the byte ends each line
+
+# Why the worktrees could not be listed.
+pub enum ListError
+    Ctx(CtxError)               # the repository could not be opened
+    Db(DbError)                 # its objects could not be opened
+    Worktrees(WorktreesError)   # the worktree records could not be read
+    Ref(RefError)               # a ref a branch could be taken for could not be read
+    Config(ConfigError)         # a setting the listing reads is malformed
+
+impl ListError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: ListError) -> String
+        match self
+            Ctx(e) => e.describe()
+            Db(e) => e.describe()
+            Worktrees(e) => e.describe()
+            Ref(e) => e.describe()
+            Config(e) => e.describe()
+
+# One worktree as `list` shows it.
+struct Row
+    entry: WorktreeEntry
+    branch: String              # what its branch is shown as; empty when it is on none
+    path: String                # its path as a line can hold it
+
+# The main worktree sorts before every linked one, which sort by path.
+impl Ord for Row
+    fn compare(self: @Row, other: @Row) -> Ordering
+        let main: bool = self.entry.is_main()
+        if main != other.entry.is_main()
+            return if main then Ordering.Less else Ordering.Greater
+        self.entry.path().cmp(other.entry.path())
+
+# The repository's worktrees, as `list` orders them, and how it writes a
+# commit and a name.
+struct Listing
+    rows: Vec<Row>
+    abbrev: i64
+    zero: ObjectId
+    high: HighBytes             # `core.quotePath`
+
+fn open_listing() -> Result<Listing, ListError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(ListError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(ListError.Db(e))
+    let config: ConfigSet = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(e) => return Err(ListError.Config(e))
+    let high: HighBytes = match config.get_bool("core.quotePath")
+        Ok(value) => HighBytes.of(value)
+        Err(e) => return Err(ListError.Config(e))
+    var entries: Vec<WorktreeEntry> = match list_worktrees(ctx.layout(), ctx.kind())
+        Ok(value) => value
+        Err(e) => return Err(ListError.Worktrees(e))
+    let packed: PackedRefs = match repo.refs().packed()
+        Ok(value) => value
+        Err(e) => return Err(ListError.Ref(e))
+    var rows: Vec<Row> = vec_new<Row>()
+    while entries.len() > 0
+        let entry: WorktreeEntry = entries.pop()
+        let branch: String = shown_branch(repo.refs(), @packed, @entry)?
+        var path: String = string_new()
+        push_c_quoted(@&path, entry.path(), high)
+        rows.push(Row { entry: entry, branch: branch, path: path })
+    sort<Row>(@&rows)
+    Ok(Listing { rows: rows, abbrev: repo.abbrev(), zero: ObjectId.zero(ctx.kind()), high: high })
+
+# What `list` shows the branch `entry` is on by: its short name, or
+# `heads/<name>` where a tag or a ref directly under `refs/` has that name
+# too, which is how git tells them apart. A ref outside `refs/heads/` is
+# shown in full. Empty when the worktree is on no branch. `packed` is the
+# repository's packed refs.
+fn shown_branch(
+    refs: @RefStore,
+    packed: @PackedRefs,
+    entry: @WorktreeEntry
+) -> Result<String, ListError>
+    let full: StrView = match entry.branch()
+        Some(name) => name
+        None => return Ok(string_new())
+    if not full.starts_with(HEADS_PREFIX)
+        return Ok(string_from(full))
+    let name: StrView = full.skip(HEADS_PREFIX.len)
+    for prefix in SHADOWS
+        var other: String = string_from(prefix)
+        other.push_str(name)
+        let shadow: Option<ObjectId> = match refs.resolve_in(packed, other.as_view())
+            Ok(value) => value
+            Err(e) => return Err(ListError.Ref(e))
+        if shadow.is_some()
+            var qualified: String = string_from("heads/")
+            qualified.push_str(name)
+            return Ok(qualified)
+    Ok(string_from(name))
+
+# Everything `list` prints, in `style`. A lost worktree is called prunable
+# when its record has gone unused since `expire`, in seconds since the epoch.
+pub fn worktree_listing(style: ListStyle, expire: i64) -> Result<String, ListError>
+    let listing: Listing = open_listing()?
+    # git pads by what a terminal shows; a code point is counted as one
+    # column here, which is that for all but wide and combining characters.
+    var width: i64 = 0
+    for i in 0..listing.rows.len()
+        let shown: i64 = utf8_count(listing.rows[i].path.as_view().as_bytes())
+        if shown > width
+            width = shown
+    var out: String = string_new()
+    for i in 0..listing.rows.len()
+        let row: @Row = @listing.rows[i]
+        let prunable: Option<PruneReason> = prune_reason(@row.entry, expire)
+        match style
+            Columns(notes) =>
+                out.push_str(row.path.as_view())
+                for pad in utf8_count(row.path.as_view().as_bytes())..width + 1
+                    out.push(' ')
+                push_columns(@&out, @listing, row, prunable, notes)
+            Porcelain(end) => push_record(@&out, @listing, row, prunable, end)
+    Ok(out)
+
+# Why `prune` would remove a linked worktree's record; None for one it
+# would keep and for the main worktree.
+fn prune_reason(entry: @WorktreeEntry, expire: i64) -> Option<PruneReason>
+    let record: Record = entry.record()?
+    match record.state(expire)
+        Stale(reason) => Some(reason)
+        Locked => None
+        Live(_) => None
+
+# The rest of `row`'s line after its path: the commit, what HEAD is on,
+# then the lock and prune notes.
+fn push_columns(
+    out: @&String,
+    listing: @Listing,
+    row: @Row,
+    prunable: Option<PruneReason>,
+    notes: Notes
+)
+    let entry: @WorktreeEntry = @row.entry
+    if entry.is_bare()
+        out.push_str("(bare)")
+    else
+        let short: String = abbreviate(entry.tip().unwrap_or(listing.zero), listing.abbrev)
+        out.push_str(short.as_view())
+        out.push(' ')
+        match @entry.head
+            Branch(_, _) => format_into(out, "[{row.branch.as_view()}]")
+            Detached => out.push_str("(detached HEAD)")
+            Unreadable => out.push_str("(error)")
+    match entry.lock()
+        Some(reason) => push_note(out, "locked", reason, notes)
+        None => pass
+    match prunable
+        Some(reason) =>
+            let why: String = reason.describe()
+            push_note(out, "prunable", why.as_view(), notes)
+        None => pass
+    out.push('\n')
+
+# One note of a worktree's line: the bare `word`, or with a reason and room
+# for it, the reason on a line of its own.
+fn push_note(out: @&String, word: StrView, reason: StrView, notes: Notes)
+    match notes
+        Inline => format_into(out, " {word}")
+        OwnLine =>
+            if reason.is_empty()
+                format_into(out, " {word}")
+            else
+                format_into(out, "\n\t{word}: {reason}")
+
+# One porcelain record: a labelled line per fact, each ended by `end`, and
+# an empty line after the last.
+fn push_record(
+    out: @&String,
+    listing: @Listing,
+    row: @Row,
+    prunable: Option<PruneReason>,
+    end: u8
+)
+    let entry: @WorktreeEntry = @row.entry
+    format_into(out, "worktree {entry.path()}")
+    out.push(end)
+    if entry.is_bare()
+        out.push_str("bare")
+        out.push(end)
+    else
+        let tip: String = entry.tip().unwrap_or(listing.zero).to_hex()
+        format_into(out, "HEAD {tip.as_view()}")
+        out.push(end)
+        match @entry.head
+            Branch(name, _) =>
+                format_into(out, "branch {name.as_view()}")
+                out.push(end)
+            Detached =>
+                out.push_str("detached")
+                out.push(end)
+            Unreadable => pass
+    match entry.lock()
+        Some(reason) =>
+            out.push_str("locked")
+            if not reason.is_empty()
+                out.push(' ')
+                # A NUL-ended line needs no quoting; a newline-ended one does.
+                if end == LINE_END_NUL
+                    out.push_str(reason)
+                else
+                    push_c_quoted(out, reason, listing.high)
+            out.push(end)
+        None => pass
+    match prunable
+        Some(reason) =>
+            let why: String = reason.describe()
+            format_into(out, "prunable {why.as_view()}")
+            out.push(end)
+        None => pass
+    out.push(end)

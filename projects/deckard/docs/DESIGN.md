@@ -25,14 +25,15 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | pack | `lib/pack/idx.ritz`, `reader.ritz`, `base_cache.ritz`, `delta.ritz`, `writer.ritz`, `receive.ritz`, `spool.ritz`, `mapped.ritz`, `install.ritz` | idx v2 lookup, pack read, the bounded delta-base cache, delta codec, pack writing, a fetched pack's check and its spool file, mapping and installing | `lib/object`, `ritzlib.mapping` |
 | index | `lib/index.ritz` | `.git/index` v2/v3/v4 read and write, extensions preserved | `lib/object` |
 | merge | `lib/merge/base.ritz`, `tree.ritz` | merge bases (criss-cross included); the tree-level 3-way merge into index stages 1-3 | `lib/object`, `lib/odb`, `lib/index` |
-| refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
+| refs | `lib/refs.ritz`, `lib/refs/store.ritz`, `files.ritz`, `reflog.ritz`, `name.ritz`, `short.ritz`, `clash.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation; the refs a short name may mean and the branch `-` or `@{-N}` means; a name that cannot be a ref beside another (`a` and `a/b`); a linked worktree's own refs kept apart from the shared ones | `lib/object` |
 | config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
-| repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
+| repo | `lib/repo.ritz` | discover a repository from a main or a linked worktree (`Layout`: the worktree, its own directory, the shared one) and own its stores | every layer above |
+| worktrees | `lib/worktrees.ritz`, `lib/worktree_path.ritz`, `lib/worktree_record.ritz`, `lib/roots.ritz`, `lib/expiry.ritz`, `lib/quote.ritz` | a repository's worktrees: the list, which one has a branch in use, the one a path names; one linked worktree's record (its link files, its lock, whether `prune` would drop it); what every worktree keeps alive | `lib/repo`, `lib/refs`, `lib/config` |
 | remote | `lib/remote/refspec.ritz`, `remote.ritz` | refspecs (`+`, globs), `[remote]` and `[branch]` config, the URL forms git reports | `lib/config`, `lib/refs` |
 | transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `daemon.ritz`, `daemon_url.ritz`, `pipe.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `resolve.ritz`, `connect.ritz`, `harland_connect.ritz`, `ssh_exec.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, one ssh command per service, or one git daemon connection per service (upload-pack v2, receive-pack v0); the stream a service keeps open, and the answer readers all share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
-| commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/remote_fetch.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
+| commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/branch_*.ritz`, `src/checkout_*.ritz`, `src/worktree_*.ritz`, `src/start_*.ritz`, `src/held.ritz`, `src/setting.ritz`, `src/remote_fetch.ritz`, `src/fetch_*.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
 directories are the seams chosen up front.
@@ -313,6 +314,108 @@ matching idx and its trailer; a pack it writes must pass `git verify-pack` and
 | refs | Resolve loose refs and `packed-refs` (loose wins); `HEAD` symbolic or detached; append reflogs in git's line format; validate a name exactly as `git check-ref-format` does (no `..`, no control or `~^:?*[\\`, no leading/trailing `/`, no `//`, no `@{`, no trailing `.lock`). Writing a ref is write-temp-then-rename. |
 | config | Parse `[section]`, `[section "sub"]`, `key = value`, `#`/`;` comments, quotes, escapes, line continuations and `include.path`; expand includes for lookup with `MAX_CONFIG_INCLUDE_DEPTH` and rewrite one key without losing the rest of the file. Multi-valued keys stay ordered. |
 
+### Linked worktrees
+
+A repository has one main worktree and any number of linked ones, laid out
+as git lays them out so either tool reads what the other made. A linked
+worktree's `.git` is a file, `gitdir: <path>`, naming a record
+`worktrees/<id>` in the shared directory; the record's `commondir` leads
+back to the shared directory and its `gitdir` back to the `.git` file.
+`discover_layout` gives every command a `Layout`: the worktree, its own
+directory and the shared one, which are the same directory in a main
+worktree. A link is read whether it is absolute or relative to the file that
+holds it. It is written absolute unless relative links are asked for
+(`--relative-paths`, `worktree.useRelativePaths`); the first relative link
+marks the repository `extensions.relativeWorktrees`, as git marks it, so a
+git too old to read one refuses the repository instead of misreading it.
+
+| Kept | Where | What |
+|---|---|---|
+| per worktree | the worktree's own directory | `HEAD` and its reflog, the index, `ORIG_HEAD`, `FETCH_HEAD`, `MERGE_*`, `CHERRY_PICK_HEAD`, `rebase-merge/`, and the refs under `refs/bisect/`, `refs/worktree/` and `refs/rewritten/` |
+| shared | the shared directory | objects, config, `packed-refs`, `shallow`, `info/`, every other ref and its reflog |
+
+`RefStore.open_shared` sends each ref name to the directory that owns it.
+`gc` and `fsck` take their roots from every worktree (`lib/roots.ritz`):
+each one's `HEAD`, the entries of its reflogs, its own refs and what its
+index names, so an object only a linked worktree reaches is kept. Counting
+every worktree's own refs is more than git does: git's `fsck` counts
+`refs/bisect/` and `refs/worktree/` only for the worktree it runs in, and
+reports as unreachable what another worktree's hold. Deckard keeps the
+safe side for `gc` and uses the same roots for `fsck`.
+
+A worktree has a branch **in use** when its `HEAD` is on it, or its `HEAD`
+is detached while a rebase or a bisect there will return to it. One worktree
+holds a branch at a time:
+
+| Command | A branch in use elsewhere | Override |
+|---|---|---|
+| `checkout`, `switch` | refused, naming the worktree | `--ignore-other-worktrees` |
+| `worktree add` | refused | `--force` |
+| `branch -d`, `-D` | refused, in any worktree | none |
+| `branch -m` | the other worktree's `HEAD` follows the new name; refused while the branch is being rebased or bisected | none |
+| `fetch` | refused when a refspec would store into it, this worktree's included | `-u`, which `pull` passes |
+
+`deckard worktree add | list | lock | unlock | move | remove | prune |
+repair` write the files git writes and print what git prints, on the stream
+git prints it, with git's exit codes, for the options and cases the tests
+in `test/test_worktree_*.ritz` and `test/test_linked_*.ritz` run side by
+side against git. The usage text is Deckard's own, and what is not done or
+knowingly differs is listed below.
+`worktree add` is three steps, each a module: what the worktree starts
+from (`src/worktree_start.ritz`, by the options in
+`src/start_options.ritz`), the branch it may make on the way, and the
+record, links and files (`src/worktree_add.ritz`). The branch is made as
+`branch`, `checkout -b` and `switch -c` make one, by the same code:
+`src/branch_create.ritz` plans and creates it, `src/branch_track.ritz`
+gives it its upstream, and `src/branch_fault.ritz` words each refusal with
+git's hint. What a start refuses is `src/start_error.ritz`. `worktree list`
+is `src/worktree_list.ritz`, `move` and `remove`
+`src/worktree_move.ritz`, `repair` `src/worktree_repair.ritz`; what a
+`<worktree>` argument names and how the two links are written is
+`src/worktree_target.ritz`. The verbs are parsed in
+`src/cmd_worktree.ritz`. A boolean or an `advice.*` setting is read through
+`src/setting.ritz`: a malformed `worktree.guessRemote` or
+`worktree.useRelativePaths` stops every `worktree` subcommand, as it stops
+git's.
+
+| Step | What git's rules decide |
+|---|---|
+| start | a new branch named for the path, an existing branch, a new branch following the one remote that has the name (`--guess-remote`, `worktree.guessRemote`, `checkout.defaultRemote`), a detached commit, or an unborn branch (`--orphan`, and inferred in a repository with nothing to start from) |
+| branch | `-b` refuses a name that exists and `-B` resets it, unless a worktree has it; the upstream follows `--track` / `--no-track`, else `branch.autoSetupMerge` (`true`, `always`, `inherit`, `simple`) and `branch.autoSetupRebase` |
+| files | the record under git's id for the path's last component, numbered when taken; `HEAD`, the links, the index and the checkout; `--lock` keeps the lock the step holds while it works |
+
+Not done, and refused or left out rather than half done:
+
+| Area | What is missing |
+|---|---|
+| config | per-worktree config (`extensions.worktreeConfig`, `config.worktree`); `core.abbrev` (ids are always seven digits); `core.logAllRefUpdates` (reflogs are always written) |
+| repositories | a bare repository's own worktrees; `init` inside a linked worktree, which git lets reinitialize |
+| names | a commit-ish in the forms `<rev>^{<type>}`, `<ref>@{<n>}` and `:/<text>` (`@`, `-`, `@{-N}`, `~` and `^` are read); the ref names `main-worktree/<ref>` and `worktrees/<id>/<ref>` |
+| options | a unique prefix of a long option (`--det`), `--end-of-options`, and `-h` anywhere but first after the subcommand, which is refused as an unknown switch where git prints its usage on stdout |
+| hooks | `post-checkout` is not run after `worktree add` |
+| dates | the whole of git's date grammar for `--expire` (`lib/expiry.ritz` takes `now`, `never`, epoch seconds of nine digits or more, RFC 3339 and `<n>.<unit>.ago` up to weeks) |
+
+Where Deckard knowingly differs from git 2.53:
+
+| Case | git | Deckard |
+|---|---|---|
+| a name that is both a tag and a branch | warns `refname '<x>' is ambiguous.` once each time it resolves the name | warns as git does and takes what git takes in `checkout`, `switch`, `branch` and `worktree add -b` / `--detach`; `worktree add <path> <x>` warns once fewer, `worktree add ../<x>`, where only the path names it, does not warn, and a `-` or `@{-N}` that stands for such a name is warned of by the name, where git's warning repeats `@{-N}` |
+| `worktree add ../@` | fails with `could not find created worktree '@'` and leaves an empty record | adds the worktree under the id `@` |
+| a refused `worktree add --orphan` | leaves an empty `worktrees/` directory | leaves nothing |
+| `worktree add ../p/`, the path ending in a slash | names the branch `p/` and refuses it as no branch name | names the branch `p` |
+| `worktree add -b -dash`, or a path whose last part begins with `-` | prints `git branch`'s usage, the name having been passed to it as an option | refuses the name as no branch name |
+| `worktree add --detach ../q/..`, a path that resolves to a directory with files in it | makes the directory a worktree | refuses it as existing |
+| `worktree list` with `core.quotePath` false and a path with wide or combining characters | pads the path column by display width | pads it by code points |
+| `worktree remove` or `move` of a worktree whose `HEAD` holds neither an id nor a ref | refuses both: `validation failed, cannot remove working tree: '<path>/.git' is not a .git file, error code 7` | `remove` fails as well, saying that the status of the worktree could not be read; `move` moves it |
+| a malformed `branch.autoSetupMerge`, `branch.autoSetupRebase` or `advice.*` value | dies in every `worktree` subcommand | `worktree add` stops at the two `branch.*` keys and the other subcommands do not read them; a malformed `advice.*` value is read as unset, so the hint is printed |
+| `worktree add` into an existing empty directory that cannot be written | `could not open '<path>/.git' for writing: Permission denied`, and an empty `worktrees/` is left | `could not link the new worktree: Permission denied`, and nothing is left |
+| a record whose `locked` is a directory | dies, `failed to read '<record>/locked': Is a directory` | lists the worktree as locked |
+| a record whose `commondir` is empty | dies in `worktree list`, `failed to read <record>/commondir` | lists the worktree; a command run inside it fails with `not a git repository` |
+| a record whose `commondir` names nothing | lists the worktree at the null id | lists it at its branch's commit, read from the repository listing it |
+| a record whose `HEAD` is a symbolic link to a ref file | reads through the link | lists the worktree as `(error)` |
+| `fsck` and another worktree's `refs/bisect/`, `refs/worktree/` | not roots: what only they reach is reported unreachable | roots, as they are for `gc` |
+
+
 ### Protocol
 
 `lib/proto` is sans-IO. It is fed reply bytes and asked for request bytes; a
@@ -404,7 +507,7 @@ repository, `git fsck --strict` on each result.
 first milestones need `init`, `add`, `rm`, `status`, `commit`,
 `checkout`/`switch`, `branch`, `tag`, `log`, `diff`/`show`, `hash-object`,
 `cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
-`remote`, `clone`, `fetch`, `pull`, `push`. The network commands run through
+`remote`, `clone`, `fetch`, `pull`, `push`, `worktree`. The network commands run through
 the function each platform's entry gives `run_cli`: `src/main.ritz` runs them
 over Linux's connections (`lib/transport/connect.ritz`), and
 `src/main_harland.ritz` over Harland's (`lib/transport/harland_connect.ritz`:
@@ -503,6 +606,7 @@ Named caps:
 | `MAX_CONFIG_INCLUDE_DEPTH` | 10 | matches git's include limit |
 | `MAX_SYMREF_DEPTH` | 5 | symbolic-ref resolution |
 | `MAX_PATH_BYTES` | 4096 | a tree path before it reaches the filesystem |
+| `MAX_GIT_FILE` | 1 MiB | a `.git` file that names a linked worktree's directory; git's own limit |
 | `MAX_TREE_DEPTH` | 4096 | recursive tree walk depth |
 | `MAX_DEPTH` | 2147483647 | the deepest `--depth` a fetch may ask for: upload-pack's infinite depth, which `--unshallow` sends |
 | `MAX_SHALLOW_LINES` | 262144 | shallow and unshallow lines in one shallow-info section; each is a boundary commit the client must record |
@@ -615,6 +719,7 @@ binary and Deckard on the same inputs.
 | `git status` / `git diff --no-index` | index and diff round trips |
 | `git check-ignore`, `git check-ref-format` | ignore rules and ref names |
 | `git merge-base --all` | merge-base, including criss-cross |
+| `git worktree` and every command run inside a linked worktree | the records, link files, reflogs and output of each `worktree` subcommand, side by side on twin repositories |
 
 The corpus is this monorepo's own objects (about 57,700 objects, 45 MiB packed
 when this was written), a synthetic SHA-256 repository, generated histories

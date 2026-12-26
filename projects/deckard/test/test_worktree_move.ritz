@@ -1,0 +1,204 @@
+# test/test_worktree_move.ritz - `deckard worktree move` and `remove`
+# against git's.
+
+import ritzlib.strview { StrView }
+
+import test.support.twin { Twin, same_git_answer, write_both }
+import test.support.yard {
+    Yard,
+    agree,
+    agree_from,
+    chmod_in_both,
+    exit_alike,
+    git_in_both,
+    git_reads_alike,
+    gone_from_both,
+    link_in_both,
+    mkdir_in_both,
+    refuse_alike,
+    same_yard_file,
+    write_in_both,
+    yard_with_history,
+}
+
+const FATAL: i32 = 128
+const PARTIAL: i32 = 255            # git's status when part of the work would not be done
+
+const READ_ONLY_DIR: i32 = 365      # 0555
+const WRITABLE_DIR: i32 = 493       # 0755
+
+# Add the worktree `path` on the branch `side` to both sides.
+[[test_helper]]
+fn add_side(yard: @Yard, path: StrView)
+    let add: []StrView = ["worktree", "add", "-q", path, "side"]
+    git_in_both(yard, @add)
+
+# A yard with the linked worktrees `a` (on a new branch), `b` (locked for a
+# reason) and `c` (locked for none).
+[[test_helper]]
+fn yard_with_worktrees(prefix: StrView) -> Yard
+    let yard: Yard = yard_with_history(prefix)
+    let a: []StrView = ["worktree", "add", "-q", "../a"]
+    git_in_both(@yard, @a)
+    let b: []StrView = ["worktree", "add", "-q", "--lock", "--reason", "in use", "../b"]
+    git_in_both(@yard, @b)
+    let c: []StrView = ["worktree", "add", "-q", "--lock", "../c"]
+    git_in_both(@yard, @c)
+    yard
+
+# True when git lists the worktrees alike on both sides and reads the
+# worktree `name` as clean on both.
+[[test_helper]]
+fn git_accepts(yard: @Yard, name: StrView) -> bool
+    let worktree: Twin = yard.beside(name)
+    let status: []StrView = ["status", "--porcelain", "--untracked-files=all"]
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    same_git_answer(@worktree, @status) and git_reads_alike(yard, @list)
+
+[[test]]
+fn test_worktree_move_renames_the_directory_and_rewrites_both_links() -> i32
+    let yard: Yard = yard_with_worktrees("7168move")
+    let move: []StrView = ["worktree", "move", "../a", "../moved"]
+    assert agree(@yard, @move, 0), "move says nothing"
+    assert gone_from_both(@yard, "a"), "the old directory is gone"
+    assert same_yard_file(@yard, "moved/.git"), "the worktree still names its record"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "which names the new place"
+    assert git_accepts(@yard, "moved"), "git reads the moved worktree as its own"
+    0
+
+[[test]]
+fn test_worktree_move_onto_a_directory_moves_into_it() -> i32
+    let yard: Yard = yard_with_worktrees("7168move-into")
+    let mkdir: []StrView = ["worktree", "add", "-q", "../holder/first"]
+    git_in_both(@yard, @mkdir)
+    let move: []StrView = ["worktree", "move", "../a", "../holder"]
+    assert agree(@yard, @move, 0), "an existing directory is a place to move into"
+    assert same_yard_file(@yard, "holder/a/.git"), "under the worktree's own name"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and the record follows"
+
+    let clash: []StrView = ["worktree", "move", "../holder/a", "../holder/first"]
+    assert agree(@yard, @clash, 0), "a worktree's directory is one too"
+    let taken: []StrView = ["worktree", "move", "../holder/first/a", "../holder/first/a.txt"]
+    assert agree(@yard, @taken, FATAL), "a file in the way is refused, named as git names it"
+    0
+
+[[test]]
+fn test_worktree_move_refuses_as_git_does() -> i32
+    let yard: Yard = yard_with_worktrees("7168move-refuse")
+    let main: []StrView = ["worktree", "move", ".", "../elsewhere"]
+    assert agree(@yard, @main, FATAL), "the main worktree"
+    let missing: []StrView = ["worktree", "move", "../nowhere", "../elsewhere"]
+    assert agree(@yard, @missing, FATAL), "a path that is no worktree"
+    let reasoned: []StrView = ["worktree", "move", "../b", "../elsewhere"]
+    assert agree(@yard, @reasoned, FATAL), "a worktree locked for a reason"
+    let locked: []StrView = ["worktree", "move", "../c", "../elsewhere"]
+    assert agree(@yard, @locked, FATAL), "one locked for none"
+    let once: []StrView = ["worktree", "move", "-f", "../c", "../elsewhere"]
+    assert agree(@yard, @once, FATAL), "one -f is not enough for a lock"
+    assert gone_from_both(@yard, "elsewhere"), "nothing moved"
+    let twice: []StrView = ["worktree", "move", "-f", "-f", "../c", "../elsewhere"]
+    assert agree(@yard, @twice, 0), "two are"
+    assert same_yard_file(@yard, "main/.git/worktrees/c/gitdir"), "and the record follows"
+    let one_arg: []StrView = ["worktree", "move", "../a"]
+    assert refuse_alike(@yard, @one_arg), "move with no destination is a usage error"
+    0
+
+[[test]]
+fn test_worktree_remove_deletes_the_directory_and_the_record() -> i32
+    let yard: Yard = yard_with_worktrees("7168remove")
+    let remove: []StrView = ["worktree", "remove", "../a"]
+    assert agree(@yard, @remove, 0), "remove says nothing"
+    assert gone_from_both(@yard, "a"), "the directory is gone"
+    assert gone_from_both(@yard, "main/.git/worktrees/a"), "and the record"
+    assert same_yard_file(@yard, "main/.git/refs/heads/a"), "its branch stays"
+
+    let unlock: []StrView = ["worktree", "unlock", "../b"]
+    git_in_both(@yard, @unlock)
+    let other: []StrView = ["worktree", "remove", "../b"]
+    assert agree_from(@yard, @yard.main, @other, 0), "another goes the same way"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "git lists what is left alike"
+    0
+
+[[test]]
+fn test_worktree_remove_keeps_a_worktree_with_changes_unless_forced() -> i32
+    let yard: Yard = yard_with_worktrees("7168remove-dirty")
+    let a: Twin = yard.beside("a")
+    write_both(@a, "untracked.txt", "new\n")
+    let remove: []StrView = ["worktree", "remove", "../a"]
+    assert agree(@yard, @remove, FATAL), "an untracked file stops the removal"
+    assert same_yard_file(@yard, "a/untracked.txt"), "and nothing is deleted"
+    let forced: []StrView = ["worktree", "remove", "--force", "../a"]
+    assert agree(@yard, @forced, 0), "--force removes it anyway"
+    assert gone_from_both(@yard, "a"), "directory and all"
+    0
+
+[[test]]
+fn test_worktree_remove_refuses_as_git_does() -> i32
+    let yard: Yard = yard_with_worktrees("7168remove-refuse")
+    let main: []StrView = ["worktree", "remove", "."]
+    assert agree(@yard, @main, FATAL), "the main worktree"
+    let missing: []StrView = ["worktree", "remove", "../nowhere"]
+    assert agree(@yard, @missing, FATAL), "a path that is no worktree"
+    let reasoned: []StrView = ["worktree", "remove", "../b"]
+    assert agree(@yard, @reasoned, FATAL), "a worktree locked for a reason"
+    let once: []StrView = ["worktree", "remove", "-f", "../c"]
+    assert agree(@yard, @once, FATAL), "one -f is not enough for a lock"
+    assert same_yard_file(@yard, "c/.git"), "the locked worktree is still there"
+    let twice: []StrView = ["worktree", "remove", "-f", "-f", "../c"]
+    assert agree(@yard, @twice, 0), "two are"
+    assert gone_from_both(@yard, "main/.git/worktrees/c"), "and its record goes"
+    let none: []StrView = ["worktree", "remove"]
+    assert refuse_alike(@yard, @none), "remove with no worktree is a usage error"
+    0
+
+[[test]]
+fn test_worktree_move_onto_a_link_to_a_directory_moves_into_the_directory() -> i32
+    let yard: Yard = yard_with_history("7168move-link")
+    add_side(@yard, "../w1")
+    mkdir_in_both(@yard, "real")
+    link_in_both(@yard, "real", "link")
+    let into: []StrView = ["worktree", "move", "../w1", "../link"]
+    assert agree(@yard, @into, 0), "the link is followed, as a directory is entered"
+    assert same_yard_file(@yard, "real/w1/.git"), "the worktree is inside the real directory"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/gitdir"), "and the record names it there"
+    0
+
+[[test]]
+fn test_worktree_move_refuses_a_worktree_whose_index_does_not_load() -> i32
+    let yard: Yard = yard_with_history("7168move-badindex")
+    add_side(@yard, "../w1")
+    write_in_both(@yard, "main/.git/worktrees/w1/index", "not an index\n")
+    let moved: []StrView = ["worktree", "move", "../w1", "../w2"]
+    assert exit_alike(@yard.main, @moved, FATAL), "an unreadable index stops the move"
+    assert gone_from_both(@yard, "w2"), "nothing is moved"
+    assert same_yard_file(@yard, "w1/.git"), "the worktree is where it was"
+    0
+
+[[test]]
+fn test_worktree_remove_that_cannot_empty_the_directory_still_drops_the_record() -> i32
+    let yard: Yard = yard_with_history("7168remove-partial")
+    add_side(@yard, "../w1")
+    mkdir_in_both(@yard, "w1/stuck")
+    write_in_both(@yard, "w1/stuck/file", "held\n")
+    chmod_in_both(@yard, "w1/stuck", READ_ONLY_DIR)
+    let forced: []StrView = ["worktree", "remove", "-f", "../w1"]
+    let agreed: bool = agree(@yard, @forced, PARTIAL)
+    chmod_in_both(@yard, "w1/stuck", WRITABLE_DIR)
+    assert agreed, "what would not go is named, with git's status"
+    assert gone_from_both(@yard, "main/.git/worktrees"), "the record goes all the same"
+    0
+
+[[test]]
+fn test_worktree_unlock_that_cannot_remove_the_lock_warns_as_git_does() -> i32
+    let yard: Yard = yard_with_history("7168unlock-denied")
+    add_side(@yard, "../w1")
+    let lock: []StrView = ["worktree", "lock", "../w1"]
+    git_in_both(@yard, @lock)
+    chmod_in_both(@yard, "main/.git/worktrees/w1", READ_ONLY_DIR)
+    let unlock: []StrView = ["worktree", "unlock", "../w1"]
+    let agreed: bool = agree(@yard, @unlock, PARTIAL)
+    chmod_in_both(@yard, "main/.git/worktrees/w1", WRITABLE_DIR)
+    assert agreed, "the warning names the lock file as git names it"
+    assert same_yard_file(@yard, "main/.git/worktrees/w1/locked"), "and the lock is still there"
+    0

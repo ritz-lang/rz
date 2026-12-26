@@ -1,0 +1,208 @@
+# branch_create: make a branch from a start point, as `git branch` makes it.
+#
+# `branch <name> [<start>]`, `checkout -b`, `switch -c` and the branch step
+# of `worktree add` all make their branch here. Its name is checked; a name
+# that is taken is refused, or for a reset moved unless a worktree has the
+# branch; the start point is read as git reads it; the reflog says where the
+# branch came from; and the branch gets an upstream when its start point and
+# the tracking mode call for one. `--track`, `--no-track` and
+# `branch.autoSetupMerge` choose the mode; `branch.autoSetupRebase` decides
+# whether the branch pulls by rebasing.
+#
+# What the branch follows is src/branch_track.ritz; what git says when it
+# refuses, src/branch_fault.ritz.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+import lib.object.id { ObjectId }
+import lib.refs { NamedRef, ReflogEntry, branch_meant, branch_ref_name, refs_named }
+import lib.worktrees { WorktreeEntry, last_branch_holder, list_worktrees }
+
+import src.branch_fault { ADVICE_REF_SYNTAX, BranchFault }
+import src.branch_track { TrackSettings, Following, may_be_followed, track_settings }
+import src.held { Holder }
+import src.ident { Identity }
+import src.objects { DbError, Repo }
+import src.setting { Advice, advice }
+
+# ============================================================================
+# Planning the branch
+# ============================================================================
+
+# What becomes of a name that is a branch already.
+pub enum Taken
+    Refuse
+    Reset                       # the branch moves, unless a worktree has it
+
+# A branch to make, as it was asked for. The views borrow the caller's text.
+pub struct BranchAsk
+    name: StrView               # its short name
+    from: StrView               # the start point, as the reflog is to name it
+    track: Option<bool>         # `--track` or `--no-track`, when either was given
+    taken: Taken
+
+# A branch to make.
+pub struct NewBranch
+    name: String                # its short name
+    full: String                # its full ref
+    from: String                # the start point as it was typed
+    tip: ObjectId               # the commit the start point names
+    resets: bool                # the branch exists, and moves
+    settings: TrackSettings
+    follows: Option<String>     # the ref the start point is, when an upstream may come of it
+
+# The branch `ask` describes, checked as `git branch` checks it and in its
+# order: the settings that decide an upstream, the name, that the name is
+# free (or, for a reset, that no worktree has the branch), then the start
+# point. Nothing is written.
+#
+# Each Err is one of git's refusals. A start point that names more than one
+# ref is warned of on stderr before it is refused, as git warns.
+pub fn plan_branch(
+    repo: @&Repo,
+    config: @ConfigSet,
+    ask: BranchAsk
+) -> Result<NewBranch, BranchFault>
+    let settings: TrackSettings = match track_settings(repo.layout(), config, ask.track)
+        Ok(value) => value
+        Err(bad) => return Err(BranchFault.Setting(bad))
+    let full: String = free_branch_ref(repo, config, ask.name, ask.taken)?
+    let existing: Option<ObjectId> = branch_tip(repo, full.as_view())?
+    let tip: ObjectId = start_tip(repo, ask.from)?
+    let follows: Option<String> = followed_ref(repo, config, @settings, ask.from)?
+    Ok(NewBranch {
+        name: string_from(ask.name),
+        full: full,
+        from: string_from(ask.from),
+        tip: tip,
+        resets: existing.is_some(),
+        settings: settings,
+        follows: follows,
+    })
+
+# The full ref of the branch `name`, when it is a name a branch may have
+# and is free to use: no branch has it, or `taken` lets the branch be reset
+# and no worktree has it.
+#
+# Err(BadName), Err(Exists) or Err(Held) otherwise.
+pub fn free_branch_ref(
+    repo: @&Repo,
+    config: @ConfigSet,
+    name: StrView,
+    taken: Taken
+) -> Result<String, BranchFault>
+    let full: String = match branch_ref_name(name)
+        Some(value) => value
+        None =>
+            let hint: Advice = advice(config, ADVICE_REF_SYNTAX)
+            return Err(BranchFault.BadName(string_from(name), hint))
+    if branch_tip(repo, full.as_view())?.is_none()
+        return Ok(full)
+    match taken
+        Refuse => return Err(BranchFault.Exists(string_from(name)))
+        Reset => pass
+    let entries: Vec<WorktreeEntry> = match list_worktrees(repo.layout(), repo.kind())
+        Ok(value) => value
+        Err(e) => return Err(BranchFault.Worktrees(e))
+    match last_branch_holder(@entries, full.as_view())
+        Some(user) =>
+            let holder: Holder = Holder { branch: full, worktree: string_from(user.path()) }
+            Err(BranchFault.Held(holder))
+        None => Ok(full)
+
+# The commit the branch `full` is at; Ok(None) when there is no such branch.
+fn branch_tip(repo: @&Repo, full: StrView) -> Result<Option<ObjectId>, BranchFault>
+    match repo.refs().resolve(full)
+        Ok(found) => Ok(found)
+        Err(e) => Err(BranchFault.Ref(e))
+
+# The commit the start point `from` names, annotated tags peeled.
+# Err(BadStart) when it names no object, Err(NotBranchPoint) when the
+# object is no commit.
+fn start_tip(repo: @&Repo, from: StrView) -> Result<ObjectId, BranchFault>
+    match repo.resolve_rev(from)
+        Ok(id) => Ok(id)
+        Err(e) =>
+            match e
+                DbError.NotACommit => Err(BranchFault.NotBranchPoint(string_from(from)))
+                DbError.UnexpectedKind(_) => Err(BranchFault.NotBranchPoint(string_from(from)))
+                DbError.MissingRevision(_) => Err(BranchFault.BadStart(string_from(from)))
+                DbError.BadRevision(_) => Err(BranchFault.BadStart(string_from(from)))
+                DbError.AmbiguousRevision(_) => Err(BranchFault.BadStart(string_from(from)))
+                DbError.NoSuchParent => Err(BranchFault.BadStart(string_from(from)))
+                other => Err(BranchFault.Db(other))
+
+# The ref the start point `from` is, when a new branch may follow it: a
+# local branch, or a ref some remote fetches into. Ok(None) for a start
+# that is a commit, a tag or any other ref.
+#
+# Err(AmbiguousStart) when `from` names more than one ref; Err(NotABranch)
+# when `--track` asked for an upstream and there is no branch to be one.
+fn followed_ref(
+    repo: @&Repo,
+    config: @ConfigSet,
+    settings: @TrackSettings,
+    from: StrView
+) -> Result<Option<String>, BranchFault>
+    let meant: String = match branch_meant(repo.refs(), from)
+        Ok(value) => value
+        Err(e) => return Err(BranchFault.Ref(e))
+    let named: Vec<NamedRef> = match refs_named(repo.refs(), meant.as_view())
+        Ok(value) => value
+        Err(e) => return Err(BranchFault.Ref(e))
+    if named.len() > 1
+        return Err(BranchFault.AmbiguousStart(string_from(from)))
+    var follows: Option<String> = None
+    if named.len() == 1
+        let full: StrView = named[0].name.as_view()
+        if may_be_followed(config, full)
+            follows = Some(string_from(full))
+    if follows.is_none() and settings.demands_upstream()
+        return Err(BranchFault.NotABranch(string_from(from)))
+    Ok(follows)
+
+# ============================================================================
+# Making it
+# ============================================================================
+
+impl NewBranch
+    # Make the branch, with the reflog line git writes, then record the
+    # upstream its start point and the tracking mode call for. Ok is that
+    # upstream, for the caller to announce; None when the branch follows
+    # nothing.
+    #
+    # Err(AmbiguousUpstream) when several remotes fetch into the start
+    # point: the branch is made all the same, as git's is.
+    pub fn create(
+        self: @NewBranch,
+        repo: @&Repo,
+        config: @ConfigSet,
+        who: @Identity
+    ) -> Result<Option<Following>, BranchFault>
+        let verb: StrView = if self.resets then "Reset to" else "Created from"
+        let ident: String = who.ident_line()
+        var message: String = string_new()
+        format_into(@&message, "branch: {verb} {self.from.as_view()}")
+        let entry: ReflogEntry = ReflogEntry {
+            ident: ident.as_view(),
+            date: who.date,
+            message: message.as_view(),
+        }
+        # A branch that is new must still be absent when it is written.
+        var absent: Option<ObjectId> = None
+        if not self.resets
+            absent = Some(ObjectId.zero(repo.kind()))
+        match repo.refs().update(self.full.as_view(), self.tip, absent, Some(entry))
+            Ok(_) => pass
+            Err(e) => return Err(BranchFault.Ref(e))
+        let followed: StrView = match @self.follows
+            Some(full) => full.as_view()
+            None => return Ok(None)
+        match self.settings.tracking_of(config, followed, self.full.as_view())?
+            Some(tracking) => tracking.record(self.name.as_view(), @self.settings)
+            None => Ok(None)

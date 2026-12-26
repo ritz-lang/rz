@@ -1,0 +1,160 @@
+# branch_rename: `branch -m [<old>] <new>`.
+#
+# The ref and its reflog move, with git's line `Branch: renamed <old> to
+# <new>`. Every HEAD on the old name follows it: this worktree's logs the
+# move out to the zero ID and back in, another worktree's logs it in alone,
+# since the old name was gone when its HEAD was read. A branch with no commit
+# has no ref to move, only the HEADs that name it. A branch a worktree is
+# rebasing or bisecting is not renamed: it would have nowhere to return to.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+import lib.object.id { ObjectId }
+import lib.refs { HEADS_PREFIX, HEAD_NAME, RefError, RefStore, ReflogEntry, check_ref_name }
+import lib.repo { Layout }
+import lib.worktrees { BranchUse, WorktreeEntry }
+
+import src.branch_create { Taken, free_branch_ref }
+import src.branch_error {
+    BranchError,
+    branch_committer,
+    branch_config,
+    branch_heads_ref,
+    branch_tip,
+    branch_worktrees,
+    head_branch,
+}
+import src.held { Holder }
+import src.ident { Identity }
+import src.objects { Repo }
+
+# The two full ref names of a rename.
+struct Renamed
+    from: StrView
+    to: StrView
+
+# `branch -m [<old>] <new>`: with one name, the current branch is renamed.
+pub fn rename_branch(repo: @&Repo, operands: @Vec<StrView>) -> Result<(), BranchError>
+    if operands.len() == 0
+        return Err(BranchError.NameRequired)
+    if operands.len() > 2
+        return Err(BranchError.TooManyNames)
+    let old_full: String = if operands.len() == 2
+        branch_heads_ref(operands.get(0))
+    else
+        match head_branch(repo)?
+            Some(branch) => branch
+            None => return Err(BranchError.Detached)
+    let config: ConfigSet = branch_config(repo)?
+    let new_name: StrView = operands.get(operands.len() - 1)
+    let new_full: String = match free_branch_ref(repo, @config, new_name, Taken.Refuse)
+        Ok(value) => value
+        Err(fault) => return Err(BranchError.Refused(fault))
+    let renamed: Renamed = Renamed { from: old_full.as_view(), to: new_full.as_view() }
+    let old_short: StrView = renamed.from.skip(HEADS_PREFIX.len)
+    if check_ref_name(renamed.from).is_err()
+        return Err(BranchError.NoSuchBranch(string_from(old_short)))
+    let worktrees: Vec<WorktreeEntry> = branch_worktrees(repo)?
+    let tip: Option<ObjectId> = branch_tip(repo, renamed.from)?
+    if tip.is_none()
+        if follow_unborn(repo, @worktrees, @renamed)? == 0
+            return Err(BranchError.NoSuchBranch(string_from(old_short)))
+        return Ok(())
+    refuse_branch_in_progress(@worktrees, renamed.from)?
+
+    let who: Identity = branch_committer(@config)?
+    let ident: String = who.ident_line()
+    var message: String = string_new()
+    format_into(@&message, "Branch: renamed {renamed.from} to {renamed.to}")
+    let entry: ReflogEntry = ReflogEntry {
+        ident: ident.as_view(),
+        date: who.date,
+        message: message.as_view(),
+    }
+    let moved: ObjectId = match repo.refs().rename(renamed.from, renamed.to, @entry)
+        Ok(id) => id
+        Err(e) => return Err(BranchError.Ref(e))
+    follow_born(repo, @worktrees, @renamed, moved, @entry)
+
+# Err when a worktree is part way through a rebase or a bisect that will
+# return to the branch `full`: a rename would leave it nowhere to go.
+fn refuse_branch_in_progress(
+    worktrees: @Vec<WorktreeEntry>,
+    full: StrView
+) -> Result<(), BranchError>
+    for i in 0..worktrees.len()
+        let worktree: @WorktreeEntry = @worktrees[i]
+        let held: BranchUse = match worktree.use_of(full)
+            Some(how) => how
+            None => continue
+        let holder: Holder = Holder {
+            branch: string_from(full),
+            worktree: string_from(worktree.path()),
+        }
+        match held
+            Rebasing => return Err(BranchError.Rebased(holder))
+            Bisecting => return Err(BranchError.Bisected(holder))
+            CheckedOut => pass
+    Ok(())
+
+# A ref write's failure as `branch` reports it.
+fn stored(step: Result<(), RefError>) -> Result<(), BranchError>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(BranchError.Ref(e))
+
+# True when the worktree's HEAD is on the branch `full`.
+fn is_on(worktree: @WorktreeEntry, full: StrView) -> bool
+    match worktree.branch()
+        Some(name) => name.eq(full)
+        None => false
+
+# The refs of `worktree`, one of the repository `repo` is open in.
+fn refs_of(repo: @&Repo, worktree: @WorktreeEntry) -> RefStore
+    let layout: @Layout = repo.layout()
+    RefStore.open_shared(worktree.git_dir(), layout.common_dir(), repo.kind())
+
+# Point every HEAD that is on a branch with no commit at its new name, this
+# worktree's included, and return how many there were. Nothing is logged:
+# no commit moved.
+fn follow_unborn(
+    repo: @&Repo,
+    worktrees: @Vec<WorktreeEntry>,
+    renamed: @Renamed
+) -> Result<i64, BranchError>
+    var followed: i64 = 0
+    for i in 0..worktrees.len()
+        let worktree: @WorktreeEntry = @worktrees[i]
+        if not is_on(worktree, renamed.from)
+            continue
+        stored(refs_of(repo, worktree).write_symbolic(HEAD_NAME, renamed.to))?
+        followed += 1
+    Ok(followed)
+
+# Point every HEAD that was on the renamed branch, now at `tip`, at its new
+# name, and log the move there as git logs it: out to the zero ID and back
+# in for this worktree, in alone for any other.
+fn follow_born(
+    repo: @&Repo,
+    worktrees: @Vec<WorktreeEntry>,
+    renamed: @Renamed,
+    tip: ObjectId,
+    entry: @ReflogEntry
+) -> Result<(), BranchError>
+    let own: StrView = repo.layout().git_dir()
+    let zero: ObjectId = ObjectId.zero(repo.kind())
+    for i in 0..worktrees.len()
+        let worktree: @WorktreeEntry = @worktrees[i]
+        if not is_on(worktree, renamed.from)
+            continue
+        let refs: RefStore = refs_of(repo, worktree)
+        stored(refs.write_symbolic(HEAD_NAME, renamed.to))?
+        if worktree.is_at(own)
+            stored(refs.append_reflog(HEAD_NAME, Some(tip), zero, entry))?
+        stored(refs.append_reflog(HEAD_NAME, None, tip, entry))?
+    Ok(())

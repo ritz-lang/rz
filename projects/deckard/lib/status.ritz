@@ -1,7 +1,7 @@
 # status: what changed between HEAD, the index and the working tree.
 #
-# The scanner reads `.git/index` and the HEAD commit's tree, then walks the
-# working tree with ritzlib's sorted walker. It reports three kinds of entry:
+# The scanner reads the worktree's index and the HEAD commit's tree, then
+# walks the working tree with ritzlib's sorted walker. It reports three kinds of entry:
 # a tracked path's index change (HEAD vs index) and worktree change (index vs
 # worktree), an untracked path, and an ignored path. A status entry owns its
 # path; the report owns its entries. Nothing here formats output: the CLI
@@ -15,9 +15,9 @@
 # collapsed the way `git status` collapses them unless the caller asks for
 # every path.
 #
-# HEAD is resolved through loose refs. Packed refs and conflicted index
-# stages belong to the refs and merge layers; a stage 0 entry is the only
-# thing compared here, though every stage's path still counts as tracked.
+# HEAD is resolved by the refs layer. Conflicted index stages belong to the
+# merge layer; a stage 0 entry is the only thing compared here, though every
+# stage's path still counts as tracked.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.errno { Errno }
@@ -54,6 +54,8 @@ import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectError, ObjectKind, ha
 import lib.object.tree { FileMode, TreeEntry, parse_tree }
 import lib.odb.db { ObjectDb }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.refs { HeadValue, RefError, RefStore }
+import lib.repo { Layout }
 
 # A path before it reaches a tree, an index or the filesystem (DESIGN.md §4).
 pub const MAX_PATH_BYTES: i64 = 4096
@@ -61,9 +63,6 @@ pub const MAX_PATH_BYTES: i64 = 4096
 # The deepest tree the HEAD walk follows; git's own guard against a hostile
 # tree (DESIGN.md §4).
 pub const MAX_TREE_DEPTH: i64 = 4096
-
-# A symbolic ref chain longer than this is refused (DESIGN.md §4).
-const MAX_SYMREF_DEPTH: i64 = 5
 
 # Canonical git mode bits, as the index and a tree record them.
 const MODE_DIRECTORY: u32 = 0x4000
@@ -165,12 +164,12 @@ impl StatusOptions
 # Why a scan could not finish.
 pub enum StatusError
     Io(Errno)                       # the filesystem failed
-    Index(IndexError)               # `.git/index` is malformed
+    Index(IndexError)               # the worktree's index is malformed
     Object(ObjectError)             # HEAD names a malformed object
     Odb(OdbError)                   # an object HEAD needs is missing
-    Config(ConfigError)             # `.git/config` is malformed
+    Config(ConfigError)             # the repository's config is malformed
     Walk(WalkError)                 # the working tree could not be walked
-    BadHead(String)                 # `.git/HEAD` is neither a ref nor an ID
+    Ref(RefError)                   # HEAD or the branch it names could not be read
     NotCommit                       # HEAD does not name a commit object
     UnknownObjectFormat(String)     # `extensions.objectFormat` is not ours
     TooLarge(String)                # a file or path over its cap
@@ -205,9 +204,9 @@ impl StatusError
                 let text: String = e.describe()
                 out.push_string(@text)
                 pass
-            BadHead(text) =>
-                let view: StrView = text.as_view()
-                format_into(@&out, "bad HEAD: {view}")
+            Ref(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
                 pass
             NotCommit =>
                 format_into(@&out, "HEAD does not name a commit")
@@ -486,10 +485,10 @@ fn status_entry(
         old_path: string_from(old_path),
     }
 
-# The repository's config, or an empty set when there is no `.git/config`.
-fn load_repo_config(git_dir: StrView) -> Result<ConfigSet, StatusError>
+# The repository's config, or an empty set when it has no config file.
+fn load_repo_config(common_dir: StrView) -> Result<ConfigSet, StatusError>
     var set: ConfigSet = config_set_new()
-    let path: String = path_join(git_dir, "config")
+    let path: String = path_join(common_dir, "config")
     match set.load_optional(ConfigLevel.Repo, path.as_view())
         Ok(_) => Ok(set)
         Err(e) => Err(StatusError.Config(e))
@@ -528,34 +527,18 @@ fn load_index(
         Ok(entries) => Ok(entries)
         Err(e) => Err(StatusError.Index(e))
 
-# Resolve HEAD to a commit ID, or None for an unborn branch. Packed refs are
-# the refs layer's job; a missing loose ref reads as unborn here.
-fn read_head(git_dir: StrView, kind: HashKind) -> Result<Option<ObjectId>, StatusError>
-    let head_path: String = path_join(git_dir, "HEAD")
-    let text: String = match read_optional(head_path.as_view())?
-        Some(t) => t
-        None => return Ok(None)
-    var value: String = string_from(text.as_view().trim())
-    var depth: i64 = 0
-    while depth < MAX_SYMREF_DEPTH
-        if value.as_view().starts_with("ref: ")
-            let ref_name: String = string_from(value.as_view().skip(5).trim())
-            let ref_path: String = path_join(git_dir, ref_name.as_view())
-            let target: String = match read_optional(ref_path.as_view())?
-                Some(t) => t
-                None => return Ok(None)
-            value = string_from(target.as_view().trim())
-            depth += 1
-        else
-            let resolved: StrView = value.as_view()
-            return match ObjectId.parse(resolved)
-                Ok(id) =>
-                    if id.kind() == kind
-                        Ok(Some(id))
-                    else
-                        Err(StatusError.BadHead(string_from(resolved)))
-                Err(_) => Err(StatusError.BadHead(string_from(resolved)))
-    Err(StatusError.BadHead(value))
+# The commit HEAD names, or None on an unborn branch.
+fn read_head(layout: @Layout, kind: HashKind) -> Result<Option<ObjectId>, StatusError>
+    let refs: RefStore = RefStore.open_shared(layout.git_dir(), layout.common_dir(), kind)
+    let head: HeadValue = match refs.read_head()
+        Ok(value) => value
+        Err(e) => return Err(StatusError.Ref(e))
+    match head
+        Detached(id) => Ok(Some(id))
+        Symbolic(name) =>
+            match refs.resolve(name.as_view())
+                Ok(found) => Ok(found)
+                Err(e) => Err(StatusError.Ref(e))
 
 # The tree the commit `id` records.
 fn commit_tree(store: @ObjectDb, id: ObjectId, kind: HashKind) -> Result<ObjectId, StatusError>
@@ -1102,11 +1085,12 @@ impl Scanner
             self.scanner_close_dir()
         Ok(())
 
-    # Load the excludes files in git's precedence order: global, info. The root
-    # `.gitignore` is added after these, so it wins.
+    # Load the excludes files in git's precedence order: global, then the
+    # repository's `info/exclude`. The root `.gitignore` is added after
+    # these, so it wins.
     fn scanner_load_excludes(
         self: @&Scanner,
-        git_dir: StrView,
+        common_dir: StrView,
         config: @ConfigSet
     ) -> Result<(), StatusError>
         let global_path: String = match config.get_string("core.excludesFile")
@@ -1114,7 +1098,7 @@ impl Scanner
             None => default_global_ignore()
         if global_path.len() > 0
             self.scanner_load_file(global_path.as_view(), IgnoreOrigin.Global, "")?
-        let info: String = path_join(git_dir, "info/exclude")
+        let info: String = path_join(common_dir, "info/exclude")
         self.scanner_load_file(info.as_view(), IgnoreOrigin.Info, "")?
         Ok(())
 
@@ -1183,18 +1167,17 @@ fn merge_tracked_changes(
     unstaged.len = 0
     out
 
-# Scan the repository whose `.git` directory is `git_dir` and whose working
-# tree root is `worktree`. The report owns every path it names.
-pub fn scan(
-    git_dir: StrView,
-    worktree: StrView,
-    options: StatusOptions
-) -> Result<StatusReport, StatusError>
-    let config: ConfigSet = load_repo_config(git_dir)?
+# Scan the worktree of the repository at `layout`: its files against its own
+# index, and that index against its own HEAD. The report owns every path it
+# names.
+pub fn scan(layout: @Layout, options: StatusOptions) -> Result<StatusReport, StatusError>
+    let git_dir: StrView = layout.git_dir()
+    let worktree: StrView = layout.worktree()
+    let config: ConfigSet = load_repo_config(layout.common_dir())?
     let kind: HashKind = read_hash_kind(@config)?
-    let head_id: Option<ObjectId> = read_head(git_dir, kind)?
+    let head_id: Option<ObjectId> = read_head(layout, kind)?
 
-    let store: ObjectDb = match ObjectDb.open(git_dir, kind)
+    let store: ObjectDb = match ObjectDb.open(layout.common_dir(), kind)
         Ok(s) => s
         Err(e) => return Err(StatusError.Odb(e))
 
@@ -1257,7 +1240,7 @@ pub fn scan(
     defer drop_strings(@&scanner.sources.bases)
 
     scanner.scanner_push_dir("", 0, false)
-    scanner.scanner_load_excludes(git_dir, @config)?
+    scanner.scanner_load_excludes(layout.common_dir(), @config)?
     scanner.scanner_load_gitignore("")?
 
     var walk: Walk = Walk.new(worktree)

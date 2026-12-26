@@ -1,0 +1,111 @@
+# branch_fault: why a branch was not made, in git's words.
+#
+# The refusals are those of `git branch <name> <start>`, which `checkout -b`,
+# `switch -c` and `worktree add` meet too. The exit status is the caller's:
+# 128 from `branch`, and its own from a command that makes a branch on the
+# way.
+
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprints }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.refs { RefError }
+import lib.worktrees { WorktreesError }
+
+import src.cmd_remote { RemoteCmdError }
+import src.held { Holder }
+import src.objects { DbError }
+import src.setting { Advice, BadSetting, disable_hint }
+
+# The setting that turns the hint for a bad branch name off, as git spells it.
+pub const ADVICE_REF_SYNTAX: StrView = "advice.refSyntax"
+
+const AMBIGUOUS_UPSTREAM_HINT_TAIL: []StrView = [
+    "hint:\n",
+    "hint: This is typically a configuration error.\n",
+    "hint:\n",
+    "hint: To support setting up tracking branches, ensure that\n",
+    "hint: different remotes' fetch refspecs map into different\n",
+    "hint: tracking namespaces.\n",
+]
+
+# Why a branch was not made, or not given its upstream.
+pub enum BranchFault
+    Setting(BadSetting)         # a setting that decides the upstream is malformed
+    BadName(String, Advice)     # a name no branch may have, and whether git hints at why
+    Exists(String)              # the name is taken
+    Held(Holder)                # a reset of a branch a worktree has
+    BadStart(String)            # the start point names no object
+    NotBranchPoint(String)      # the start point names no commit
+    NotABranch(String)          # `--track` at a start point that is no branch
+    AmbiguousStart(String)      # the start point names more than one ref
+    AmbiguousUpstream(String, Vec<String>)  # a tracking ref, and the remotes that all fetch into it
+    Db(DbError)                 # a revision or object could not be read
+    Ref(RefError)               # a ref could not be read or written
+    Worktrees(WorktreesError)   # the worktrees could not be read
+    Config(RemoteCmdError)      # the upstream could not be written to the config
+
+impl BranchFault
+    # git's sentence for the fault, as it follows `fatal: `.
+    pub fn describe(self: BranchFault) -> String
+        var out: String = string_new()
+        match self
+            Setting(bad) => out = bad.describe()
+            BadName(name, _) => format_into(@&out, "'{name.as_view()}' is not a valid branch name")
+            Exists(name) => format_into(@&out, "a branch named '{name.as_view()}' already exists")
+            Held(holder) =>
+                let short: StrView = holder.short()
+                let at: StrView = holder.worktree.as_view()
+                format_into(@&out, "cannot force update the branch '{short}' ")
+                format_into(@&out, "used by worktree at '{at}'")
+            BadStart(start) => format_into(@&out, "not a valid object name: '{start.as_view()}'")
+            NotBranchPoint(start) =>
+                format_into(@&out, "not a valid branch point: '{start.as_view()}'")
+            NotABranch(start) =>
+                out.push_str("cannot set up tracking information; ")
+                format_into(@&out, "starting point '{start.as_view()}' is not a branch")
+            AmbiguousStart(start) =>
+                format_into(@&out, "ambiguous object name: '{start.as_view()}'")
+            AmbiguousUpstream(tracking, _) =>
+                let dst: StrView = tracking.as_view()
+                format_into(@&out, "not tracking: ambiguous information for ref '{dst}'")
+            Db(e) => out = e.describe()
+            Ref(e) => out = e.describe()
+            Worktrees(e) => out = e.describe()
+            Config(e) => out = e.describe()
+        out
+
+    # The hint git prints after the sentence of some faults: whole lines,
+    # and empty for a fault that has none.
+    fn hint(self: @BranchFault) -> String
+        var out: String = string_new()
+        match self
+            BadName(_, advised) =>
+                if advised.gives_hint()
+                    out.push_str("hint: See 'git help check-ref-format'\n")
+                if advised.says_how_to_disable()
+                    out.push_str(disable_hint(ADVICE_REF_SYNTAX).as_view())
+            AmbiguousUpstream(tracking, remotes) =>
+                let dst: StrView = tracking.as_view()
+                out.push_str("hint: There are multiple remotes whose fetch refspecs map ")
+                format_into(@&out, "to the remote\nhint: tracking ref '{dst}':\n")
+                for i in 0..remotes.len()
+                    format_into(@&out, "hint:   {remotes[i].as_view()}\n")
+                for line in AMBIGUOUS_UPSTREAM_HINT_TAIL
+                    out.push_str(line)
+            _ => pass
+        out
+
+    # Print what git prints for the fault, on stderr: its sentence, and the
+    # hint that follows some.
+    pub fn print(self: BranchFault)
+        match @self
+            Setting(bad) =>
+                bad.print()
+                return
+            _ => pass
+        let hint: String = self.hint()
+        let sentence: String = self.describe()
+        eprint("fatal: {sentence.as_view()}\n")
+        eprints(hint.as_view())

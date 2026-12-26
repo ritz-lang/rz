@@ -1,0 +1,248 @@
+# test/test_refs_short.ritz - what a short name means among the refs
+# (lib/refs/short.ritz): the places git tries and their order, a symbolic
+# ref followed to its real name, and the branch `@{-N}` stands for. git makes
+# the repository and says which commit each name holds.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs {
+    CheckoutMove,
+    NamedRef,
+    RefStore,
+    branch_meant,
+    checkout_moves,
+    dash_as_previous,
+    previous_checkout,
+    previous_count,
+    refs_named,
+}
+
+import lib.refs.packed { PackedRefs }
+
+import test.support.stores { store_at }
+import test.support.twin { git_ok }
+import test.support.yard { Yard, git_in_both, yard_with_history, yard_without_commits }
+
+const ONE: StrView = "1111111111111111111111111111111111111111"
+const TWO: StrView = "2222222222222222222222222222222222222222"
+const LOG: []StrView = [
+    "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 ",
+    "t <t@e> 1700000000 +0000\tcommit (initial): one\n",
+    "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 ",
+    "t <t@e> 1700000000 +0000\tcheckout: moving from main to side\n",
+    "not a reflog line\tcheckout: moving from a to b\n",
+    "2222222222222222222222222222222222222222 1111111111111111111111111111111111111111 ",
+    "t <t@e> 1700000000 +0000\tcheckout: moving from side to HEAD~1\n",
+    "1111111111111111111111111111111111111111 1111111111111111111111111111111111111111 ",
+    "t <t@e> 1700000000 +0000\tcheckout: moving nowhere\n",
+]
+
+# The refs `name` means in the main worktree of git's side of `yard`. Fails
+# the calling test when the refs cannot be read.
+[[test_helper]]
+fn named(yard: @Yard, name: StrView) -> Vec<NamedRef>
+    let refs: RefStore = store_at(yard.main.theirs())
+    match refs_named(@refs, name)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the refs are read"
+            unreachable("the assert stops the test")
+
+# True when `name` means one ref alone, `full`, holding what git says `full`
+# holds.
+[[test_helper]]
+fn means_only(yard: @Yard, name: StrView, full: StrView) -> bool
+    let found: Vec<NamedRef> = named(yard, name)
+    if found.len() != 1
+        return false
+    found[0].name.as_view().eq(full) and found[0].id.same(git_id(yard, full))
+
+# The commit git says `rev` names on its side of `yard`.
+[[test_helper]]
+fn git_id(yard: @Yard, rev: StrView) -> ObjectId
+    let args: []StrView = ["rev-parse", "--verify", rev]
+    let answer: Captured = git_ok(yard.main.theirs(), @args)
+    match ObjectId.parse(strview_from_bytes(answer.output()).trim())
+        Ok(id) => id
+        Err(_) =>
+            assert false, "git names a commit"
+            unreachable("the assert stops the test")
+
+# What `@{-n}` stands for on git's side of `yard`, as text: `nothing` when
+# HEAD has not moved that often.
+[[test_helper]]
+fn left(yard: @Yard, n: i64) -> String
+    let refs: RefStore = store_at(yard.main.theirs())
+    match previous_checkout(@refs, n)
+        Ok(found) => found.unwrap_or(string_from("nothing"))
+        Err(_) =>
+            assert false, "HEAD's reflog is read"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_refs_named_tries_each_of_gits_places() -> i32
+    let yard: Yard = yard_with_history("7168short-places")
+    let remote: []StrView = ["update-ref", "refs/remotes/origin/feature", "HEAD~1"]
+    git_in_both(@yard, @remote)
+    assert means_only(@yard, "side", "refs/heads/side"), "a branch"
+    assert means_only(@yard, "v1", "refs/tags/v1"), "a tag"
+    assert means_only(@yard, "origin/feature", "refs/remotes/origin/feature"), "a remote's branch"
+    assert means_only(@yard, "heads/side", "refs/heads/side"), "a name under refs/"
+    assert means_only(@yard, "refs/heads/side", "refs/heads/side"), "a full name as it stands"
+    assert means_only(@yard, "HEAD", "refs/heads/main"), "HEAD is the branch it is on"
+    assert named(@yard, "nosuch").len() == 0, "a name of nothing means nothing"
+    assert named(@yard, "origin").len() == 0, "nor does a remote with no HEAD"
+    assert named(@yard, "a..b").len() == 0, "nor a name no ref may have"
+    assert named(@yard, "").len() == 0, "nor the empty name"
+    0
+
+[[test]]
+fn test_refs_named_lists_every_place_a_name_is_in_tag_first() -> i32
+    let yard: Yard = yard_with_history("7168short-ambiguous")
+    let branch: []StrView = ["branch", "v1", "HEAD"]
+    git_in_both(@yard, @branch)
+    let found: Vec<NamedRef> = named(@yard, "v1")
+    assert found.len() == 2, "the tag and the branch"
+    assert found[0].name.as_view().eq("refs/tags/v1"), "the tag is tried first"
+    assert found[0].id.same(git_id(@yard, "refs/tags/v1")), "and holds the tag's commit"
+    assert found[1].name.as_view().eq("refs/heads/v1"), "the branch after it"
+    assert found[1].id.same(git_id(@yard, "refs/heads/v1")), "with its own commit"
+    0
+
+[[test]]
+fn test_refs_named_follows_a_symbolic_ref_to_its_real_name() -> i32
+    let yard: Yard = yard_with_history("7168short-symbolic")
+    let remote: []StrView = ["update-ref", "refs/remotes/origin/feature", "HEAD~1"]
+    git_in_both(@yard, @remote)
+    let head: []StrView = [
+        "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature",
+    ]
+    git_in_both(@yard, @head)
+    assert means_only(@yard, "origin", "refs/remotes/origin/feature"), "a remote is its HEAD"
+    assert means_only(@yard, "origin/HEAD", "refs/remotes/origin/feature"), "and so is the HEAD"
+    0
+
+[[test]]
+fn test_refs_named_reads_packed_refs_and_a_detached_or_unborn_head() -> i32
+    let yard: Yard = yard_with_history("7168short-packed")
+    let pack: []StrView = ["pack-refs", "--all"]
+    git_in_both(@yard, @pack)
+    assert means_only(@yard, "side", "refs/heads/side"), "a branch that is packed"
+    assert means_only(@yard, "v1", "refs/tags/v1"), "and a tag"
+    let detach: []StrView = ["checkout", "-q", "--detach", "HEAD~1"]
+    git_in_both(@yard, @detach)
+    assert means_only(@yard, "HEAD", "HEAD"), "a detached HEAD is itself"
+    let unborn: Yard = yard_without_commits("7168short-unborn")
+    assert named(@unborn, "HEAD").len() == 0, "HEAD on a branch with no commit means nothing"
+    0
+
+[[test]]
+fn test_previous_count_reads_only_a_count_of_at_least_one() -> i32
+    assert previous_count("@{-1}").unwrap_or(0) == 1, "the last"
+    assert previous_count("@{-12}").unwrap_or(0) == 12, "a longer count"
+    assert previous_count("@{-0}").is_none(), "zero counts nothing"
+    assert previous_count("@{-}").is_none(), "no count"
+    assert previous_count("@{-x}").is_none(), "no number"
+    assert previous_count("@{-+1}").is_none(), "a sign is no digit"
+    assert previous_count("@{-1").is_none(), "an open brace"
+    assert previous_count("@{1}").is_none(), "a reflog entry is another form"
+    assert previous_count("main").is_none(), "a name"
+    assert previous_count("").is_none(), "nothing"
+    0
+
+[[test]]
+fn test_previous_checkout_is_the_branch_or_commit_each_checkout_left() -> i32
+    let yard: Yard = yard_with_history("7168short-previous")
+    assert left(@yard, 1).as_view().eq("nothing"), "HEAD has not moved yet"
+    let away: []StrView = ["checkout", "-q", "side"]
+    git_in_both(@yard, @away)
+    let detach: []StrView = ["checkout", "-q", "--detach", "main"]
+    git_in_both(@yard, @detach)
+    let back: []StrView = ["checkout", "-q", "main"]
+    git_in_both(@yard, @back)
+    let tip: String = git_id(@yard, "main").to_hex()
+    assert left(@yard, 1).eq_string(@tip), "left while detached: the commit, in full"
+    assert left(@yard, 2).as_view().eq("side"), "the branch before that"
+    assert left(@yard, 3).as_view().eq("main"), "and the one it started on"
+    assert left(@yard, 4).as_view().eq("nothing"), "there was no checkout before"
+    assert left(@yard, 0).as_view().eq("nothing"), "and none is the zeroth"
+    0
+
+[[test]]
+fn test_branch_meant_reads_a_previous_branch_and_leaves_other_names() -> i32
+    let yard: Yard = yard_with_history("7168short-meant")
+    let away: []StrView = ["checkout", "-q", "side"]
+    git_in_both(@yard, @away)
+    let refs: RefStore = store_at(yard.main.theirs())
+    match branch_meant(@refs, "@{-1}")
+        Ok(name) =>
+            assert name.as_view().eq("main"), "the branch left last"
+        Err(_) =>
+            assert false, "HEAD's reflog is read"
+    match branch_meant(@refs, "topic")
+        Ok(name) =>
+            assert name.as_view().eq("topic"), "a plain name is itself"
+        Err(_) =>
+            assert false, "nothing is read for a plain name"
+    match branch_meant(@refs, "@{-7}")
+        Ok(name) =>
+            assert name.as_view().eq("@{-7}"), "a count past the first checkout is left as typed"
+        Err(_) =>
+            assert false, "HEAD's reflog is read"
+    0
+
+[[test]]
+fn test_checkout_moves_are_the_checkout_lines_of_a_reflog() -> i32
+    var text: String = string_new()
+    for part in LOG
+        text.push_str(part)
+    let moves: Vec<CheckoutMove> = checkout_moves(text.as_view(), HashKind.Sha1)
+    assert moves.len() == 2, "the commit, the broken line and the odd message are passed over"
+    assert moves[0].from.eq("main"), "the branch the first left"
+    assert moves[0].to.eq("side"), "what it asked for"
+    assert moves[0].moved_to.to_hex().as_view().eq(TWO), "and where HEAD went"
+    assert moves[1].from.eq("side"), "the second"
+    assert moves[1].to.eq("HEAD~1"), "asked for a revision"
+    assert moves[1].moved_to.to_hex().as_view().eq(ONE), "which is where HEAD went"
+    assert checkout_moves("", HashKind.Sha1).len() == 0, "an empty reflog records none"
+    0
+
+[[test]]
+fn test_dash_as_previous_reads_a_dash_as_the_branch_left_last() -> i32
+    assert dash_as_previous("-").eq("@{-1}"), "a dash is the previous branch"
+    assert dash_as_previous("side").eq("side"), "a name is itself"
+    assert dash_as_previous("--").eq("--"), "and so is anything longer than a dash"
+    assert dash_as_previous("").eq(""), "or shorter"
+    0
+
+[[test]]
+fn test_resolve_named_gives_a_ref_under_the_name_that_holds_it() -> i32
+    let yard: Yard = yard_with_history("7168short-real-name")
+    let alias: []StrView = ["symbolic-ref", "refs/heads/alias", "refs/heads/side"]
+    git_in_both(@yard, @alias)
+    let refs: RefStore = store_at(yard.main.theirs())
+    let packed: PackedRefs = match refs.packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "packed-refs is read"
+            unreachable("the assert stops the test")
+    match refs.resolve_named(@packed, "refs/heads/alias")
+        Ok(found) =>
+            match found
+                Some(real) =>
+                    assert real.name.as_view().eq("refs/heads/side"), "the ref it leads to"
+                    assert real.id.same(git_id(@yard, "refs/heads/side")), "and its commit"
+                None =>
+                    assert false, "a symbolic ref to a branch holds its commit"
+        Err(_) =>
+            assert false, "the ref is read"
+    match refs.resolve_named(@packed, "refs/heads/nosuch")
+        Ok(found) =>
+            assert found.is_none(), "a name of nothing holds nothing"
+        Err(_) =>
+            assert false, "an absent ref is no failure"
+    0

@@ -49,6 +49,9 @@ pub const ARGS_UNLIMITED: i64 = -1
 # being useful and starts matching unrelated flags.
 const SUGGESTION_MAX_DISTANCE: u32 = 2
 
+# What a negatable spec's `--no-<long>` forms begin with, after the dashes.
+const NEGATION_PREFIX: StrView = "no-"
+
 # ============================================================================
 # Arguments
 # ============================================================================
@@ -94,6 +97,7 @@ pub struct ArgSpec
     pos_min: i64
     pos_max: i64            # ARGS_UNLIMITED: no upper bound
     stop_at_positional: bool    # the first positional ends the options
+    negatable: bool             # each long option has a `--no-<long>` form
 
 pub fn argspec_new(program: StrView, about: StrView) -> ArgSpec
     let flags = vec_new<ArgFlag>()
@@ -107,7 +111,8 @@ pub fn argspec_new(program: StrView, about: StrView) -> ArgSpec
         pos_help: no_help,
         pos_min: 0,
         pos_max: 0,
-        stop_at_positional: false
+        stop_at_positional: false,
+        negatable: false
     }
     spec
 
@@ -142,6 +147,15 @@ impl ArgSpec
     # (`remote HOST ls -l`).  Without this call options and positionals mix.
     pub fn stop_at_positional(self: @&ArgSpec)
         self.stop_at_positional = true
+
+    # Give every long option a `--no-<long>` form that takes the option
+    # back: after it a switch reads false, a value option reads None (its
+    # default too), and `values` and `count` start over.  Whichever form
+    # comes last on the line wins, and `ParsedArgs.chosen` says which that
+    # was.  For a command whose options come in on/off pairs (`--color`,
+    # `--no-color`).
+    pub fn negatable(self: @&ArgSpec)
+        self.negatable = true
 
     # The compiler frees the Vec fields at scope end; this leaves
     # the spec empty, and is safe to call on any spec.  Not named `drop`:
@@ -193,6 +207,14 @@ fn flag_takes_value(spec: @ArgSpec, idx: i64) -> bool
     let f = spec.flags.get(idx)
     f.takes_value
 
+# The option the long name `name` takes back as its `--no-` form: None when
+# the spec is not negatable, and when what follows `no-` is no long option.
+fn negated_flag(spec: @ArgSpec, name: StrView) -> Option<i64>
+    if not spec.negatable or not name.starts_with(NEGATION_PREFIX)
+        return None
+    let idx = find_long(spec, name.skip(NEGATION_PREFIX.len))
+    if idx < 0 then None else Some(idx)
+
 # ============================================================================
 # Errors
 # ============================================================================
@@ -231,16 +253,31 @@ fn arg_error_opt(kind: ArgErrorKind, text: StrView, dashes: StrView) -> ArgError
 # Parsing
 # ============================================================================
 
+# Which form of an option came last on the command line.
+pub enum ArgGiven
+    Absent                  # neither form was given
+    Present                 # the option
+    TakenBack               # its `--no-` form
+
 # What was given for one option.  Parallel to ArgSpec.flags, by index.
 pub struct ArgSlot
-    present: bool
-    value: StrView          # empty for a switch
+    state: ArgGiven
+    value: StrView          # empty for a switch, and unless Present
+
+impl ArgSlot
+    # True when the option was given, and not taken back since.
+    fn present(self: @ArgSlot) -> bool
+        match self.state
+            Present => true
+            Absent => false
+            TakenBack => false
 
 # One option as given on the command line: the spec option it names, and
 # its value (empty for a switch).
 pub struct ArgOccurrence
     flag: i64               # index into ArgSpec.flags
     value: StrView
+    negated: bool           # this is its `--no-` form
 
 # One value given for one of several value options: see ParsedArgs.values_of.
 pub struct ArgValue
@@ -256,15 +293,14 @@ pub struct ParsedArgs
     given: Vec<ArgOccurrence>   # every occurrence, in command-line order
     positionals: Vec<StrView>
 
-fn argslot_new(present: bool, value: StrView) -> ArgSlot
-    let s = ArgSlot { present: present, value: value }
-    s
+fn argslot_new(state: ArgGiven, value: StrView) -> ArgSlot
+    ArgSlot { state: state, value: value }
 
 fn parsed_new(spec: @ArgSpec) -> ParsedArgs
     var slots = vec_new<ArgSlot>()
     var i: i64 = 0
     while i < spec.flags.len
-        slots.push(argslot_new(false, strview_empty()))
+        slots.push(argslot_new(ArgGiven.Absent, strview_empty()))
         i += 1
     let given = vec_new<ArgOccurrence>()
     let positionals = vec_new<StrView>()
@@ -272,8 +308,13 @@ fn parsed_new(spec: @ArgSpec) -> ParsedArgs
     p
 
 fn record(p: @&ParsedArgs, idx: i64, value: StrView)
-    p.slots.set(idx, argslot_new(true, value))
-    p.given.push(ArgOccurrence { flag: idx, value: value })
+    p.slots.set(idx, argslot_new(ArgGiven.Present, value))
+    p.given.push(ArgOccurrence { flag: idx, value: value, negated: false })
+
+# Note the `--no-` form of option `idx`: it is no longer present.
+fn record_negated(p: @&ParsedArgs, idx: i64)
+    p.slots.set(idx, argslot_new(ArgGiven.TakenBack, strview_empty()))
+    p.given.push(ArgOccurrence { flag: idx, value: strview_empty(), negated: true })
 
 # `--name` or `--name=value` at args[i]; `--name VALUE` also reads args[i+1]
 # (the caller skips it — see long_takes_next).  Some(error) on failure.
@@ -285,6 +326,9 @@ fn parse_long(spec: @ArgSpec, args: Span<StrView>, i: i64, p: @&ParsedArgs) -> O
         let name = body.take(eq)
         let idx = find_long(spec, name)
         if idx < 0
+            # A `--no-` form takes an option back; it has no value to take.
+            if negated_flag(spec, name).is_some()
+                return Some(arg_error_opt(ArgErrorKind.UnexpectedValue, name, "--"))
             return Some(arg_error_opt(ArgErrorKind.UnknownOption, name, "--"))
         if flag_takes_value(spec, idx) == false
             return Some(arg_error_opt(ArgErrorKind.UnexpectedValue, name, "--"))
@@ -292,7 +336,11 @@ fn parse_long(spec: @ArgSpec, args: Span<StrView>, i: i64, p: @&ParsedArgs) -> O
         return None
     let idx2 = find_long(spec, body)
     if idx2 < 0
-        return Some(arg_error_opt(ArgErrorKind.UnknownOption, body, "--"))
+        match negated_flag(spec, body)
+            Some(taken_back) =>
+                record_negated(p, taken_back)
+                return None
+            None => return Some(arg_error_opt(ArgErrorKind.UnknownOption, body, "--"))
     if flag_takes_value(spec, idx2) == false
         record(p, idx2, strview_empty())
         return None
@@ -485,11 +533,10 @@ fn value_at(p: @ParsedArgs, idx: i64) -> Option<StrView>
     if f.takes_value == false
         return None
     let s = slot_at(p, idx)
-    if s.present
-        return Some(s.value)
-    if f.has_default
-        return Some(f.default)
-    None
+    match s.state
+        Present => Some(s.value)
+        TakenBack => None
+        Absent => if f.has_default then Some(f.default) else None
 
 impl ParsedArgs
     # Was the option given at all (switch or value)?
@@ -498,7 +545,7 @@ impl ParsedArgs
         if idx < 0
             return false
         let s = slot_at(self, idx)
-        s.present
+        s.present()
 
     # Was the switch given?  False for unknown names and for value options.
     pub fn switch(self: @ParsedArgs, name: StrView) -> bool
@@ -508,7 +555,7 @@ impl ParsedArgs
         if flag_takes_value(@*self.spec, idx)
             return false
         let s = slot_at(self, idx)
-        s.present
+        s.present()
 
     # The option's value: what was given, else its default, else None.
     # None for unknown names and for switches.
@@ -550,7 +597,11 @@ impl ParsedArgs
             return out
         for i in 0..self.given.len
             let g = self.given.get(i)
-            if g.flag == idx
+            if g.flag != idx
+                continue
+            if g.negated
+                out.truncate(0)
+            else
                 out.push(g.value)
         out
 
@@ -570,13 +621,31 @@ impl ParsedArgs
         var out = vec_new<ArgValue>()
         for i in 0..self.given.len
             let g = self.given.get(i)
+            # A `--no-` form gives no value; `values` is how to read an
+            # option that one may take back.
+            if g.negated
+                continue
             match first_index_of(@flags, g.flag)
                 Some(which) => out.push(ArgValue { which: which, value: g.value })
                 None => pass
         out
 
+    # Which form of option `name` came last: Some(true) for the option
+    # itself, Some(false) for its `--no-` form (see ArgSpec.negatable),
+    # None when neither was given and for an unknown name.
+    pub fn chosen(self: @ParsedArgs, name: StrView) -> Option<bool>
+        let idx = find_index(@*self.spec, name)
+        if idx < 0
+            return None
+        let s = slot_at(self, idx)
+        match s.state
+            Present => Some(true)
+            TakenBack => Some(false)
+            Absent => None
+
     # How many times option `name` (a switch or a value option) was given:
-    # `-vvv` is 3, `-v --verbose` is 2.  0 for an unknown name.
+    # `-vvv` is 3, `-v --verbose` is 2.  Its `--no-` form starts the count
+    # over.  0 for an unknown name.
     pub fn count(self: @ParsedArgs, name: StrView) -> i64
         let idx = find_index(@*self.spec, name)
         if idx < 0
@@ -584,7 +653,11 @@ impl ParsedArgs
         var n: i64 = 0
         for i in 0..self.given.len
             let g = self.given.get(i)
-            if g.flag == idx
+            if g.flag != idx
+                continue
+            if g.negated
+                n = 0
+            else
                 n += 1
         n
 

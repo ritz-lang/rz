@@ -1,0 +1,281 @@
+# checkout_files: move a worktree's files, and the index with them.
+#
+# A move between commits reads and checks the new tree (lib.checkout), plans
+# git's two-way checkout against the old one (lib.checkout_plan), and only
+# then removes, clears and writes, in that order, through lib.checkout's
+# confined Worktree, so a refused move changes nothing. HEAD is the caller's
+# to move.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.checkout {
+    CheckoutEntry,
+    CheckoutError,
+    Worktree,
+    read_checkout_tree,
+    worktree_open,
+}
+import lib.checkout_plan { MovePlan, plan_move }
+import lib.index { Index, IndexEntry, index_new }
+import lib.index_refresh { IndexTimestamp, Refresh, index_timestamp, refresh_index }
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.object.object { Object }
+import lib.object.tree { FileMode }
+import lib.odb.store { ObjectBuf }
+import lib.pathsafe { PathPolicy }
+import lib.worktree_stat { join }
+
+import src.checkout_error { CheckoutCmdError }
+import src.cmd_repo { RepoContext, open_context }
+import src.objects { Flat, Repo, open_repo }
+
+const INDEX_FILE: StrView = "index"
+
+# Restore each index path `paths` names (a file, or a directory and all
+# below it) into the worktree. Every pathspec must match and no matched path
+# may be unmerged, or nothing is written.
+pub fn restore_paths(paths: [StrView]) -> Result<(), CheckoutCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let worktree: Worktree = open_worktree(@ctx)?
+    let chosen: Vec<CheckoutEntry> = restore_targets(repo.index(), @worktree, paths)?
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    for c in 0..chosen.len()
+        remove_path(@worktree, chosen[c].path.as_view())?
+        write_target(@&repo, @worktree, @chosen[c], @&buf)?
+    var written: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for c in 0..chosen.len()
+        written.insert(chosen[c].path.as_view(), true)
+    var index: Index = index_new(repo.index().version(), repo.kind())
+    var next: i64 = 0
+    for i in 0..repo.index().entry_count()
+        match repo.index().entry(i)
+            Some(entry) =>
+                if written.contains(entry.path.as_view())
+                    index.add(worktree.index_entry(@chosen[next]))
+                    next += 1
+                else
+                    index.add(entry.copy())
+            None => pass
+    save(@ctx, @index)
+
+# The index entries `paths` name, in index order, each checked: every
+# pathspec matches, no match is unmerged, and every mode and path is one a
+# tree could hold.
+fn restore_targets(
+    index: @Index,
+    worktree: @Worktree,
+    paths: [StrView]
+) -> Result<Vec<CheckoutEntry>, CheckoutCmdError>
+    var chosen: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    var matched: Vec<bool> = vec_new<bool>()
+    for p in 0..paths.len
+        matched.push(false)
+    for i in 0..index.entry_count()
+        let entry: @IndexEntry = match index.entry(i)
+            Some(value) => value
+            None => break
+        var hit: bool = false
+        for p in 0..paths.len
+            if in_pathspec(entry.path.as_view(), paths[p])
+                matched.set(p, true)
+                hit = true
+        if hit
+            if entry.stage != 0
+                return Err(CheckoutCmdError.Unmerged(string_from(entry.path.as_view())))
+            let target: CheckoutEntry = entry_target(entry)?
+            check_path(worktree, target.path.as_view())?
+            chosen.push(target)
+    for p in 0..paths.len
+        if not matched[p]
+            return Err(CheckoutCmdError.NoMatch(string_from(paths[p])))
+    Ok(chosen)
+
+# True when `path` is the pathspec `spec` or below it.
+fn in_pathspec(path: StrView, spec: StrView) -> bool
+    var dir: StrView = spec
+    while dir.ends_with("/")
+        dir = dir.take(dir.len - 1)
+    if path.eq(dir)
+        return true
+    path.len > dir.len and path.starts_with(dir) and path.get(dir.len) == '/'
+
+# The tree entry an index entry stands for.
+fn entry_target(entry: @IndexEntry) -> Result<CheckoutEntry, CheckoutCmdError>
+    let path: String = string_from(entry.path.as_view())
+    match FileMode.from(entry.stat.mode)
+        Some(mode) => Ok(CheckoutEntry { path: path, mode: mode, id: entry.id })
+        None => Err(CheckoutCmdError.BadMode(path, entry.stat.mode))
+
+# The files a commit records: its tree, flattened. None is the empty tree of
+# an unborn branch.
+fn commit_files(
+    repo: @&Repo,
+    commit: Option<ObjectId>
+) -> Result<Vec<CheckoutEntry>, CheckoutCmdError>
+    var out: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    let id: ObjectId = match commit
+        Some(value) => value
+        None => return Ok(out)
+    var buf: ObjectBuf = ObjectBuf.new()
+    let parsed: CommitObject = match repo.commit(id, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let files: Vec<Flat> = match repo.flatten(parsed.tree(), "")
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    for i in 0..files.len()
+        let file: @Flat = @files[i]
+        let path: String = string_from(file.path.as_view())
+        out.push(CheckoutEntry { path: path, mode: file.mode, id: file.id })
+    Ok(out)
+
+# Move the worktree and index from commit `from` to commit `to`, or refuse
+# with nothing written. HEAD is the caller's to move.
+pub fn move_to(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    from: Option<ObjectId>,
+    to: ObjectId
+) -> Result<(), CheckoutCmdError>
+    let policy: PathPolicy = PathPolicy.git_default()
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(to, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let new: Vec<CheckoutEntry> = match read_checkout_tree(
+            @repo.objects, repo.kind(), commit.tree(), @policy)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Checkout(e))
+    let index: Index = move_files(ctx, repo, from, @new)?
+    save(ctx, @index)
+
+# Move the worktree from commit `from` to the files `new` lists, in index
+# order, or refuse with nothing written. Ok is the index that matches the
+# worktree afterwards; saving it, and moving HEAD, are the caller's.
+pub fn move_files(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    from: Option<ObjectId>,
+    new: @Vec<CheckoutEntry>
+) -> Result<Index, CheckoutCmdError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let old: Vec<CheckoutEntry> = commit_files(repo, from)?
+    let refresh: Refresh = refresh_index(repo.index(), ctx.worktree(), stamp(ctx))
+    let worktree: Worktree = open_worktree(ctx)?
+    let plan: MovePlan = match plan_move(@worktree, @refresh, @old, new)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Plan(e))
+
+    for at in 0..plan.removals.len()
+        let r: i64 = plan.removals[at]
+        remove_path(@worktree, old[r].path.as_view())?
+    for at in 0..plan.clears.len()
+        let c: i64 = plan.clears[at]
+        match worktree.remove_empty_tree(new[c].path.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(CheckoutCmdError.Checkout(e))
+    for at in 0..plan.writes.len()
+        let w: i64 = plan.writes[at]
+        write_target(repo, @worktree, @new[w], @&buf)?
+    Ok(plan.next_index(@worktree, @refresh, @old, new))
+
+# Put the worktree and index back to commit `to` after a merge stopped on
+# conflicts, as `git reset --merge` does: every path the index holds
+# unmerged, or at an object other than `to`'s, is written from `to` or
+# removed, and every path `to` records is staged. Paths the merge left as
+# `to` has them keep their index entries.
+pub fn reset_merge(ctx: @RepoContext, repo: @&Repo, to: ObjectId) -> Result<(), CheckoutCmdError>
+    let target: Vec<CheckoutEntry> = commit_files(repo, Some(to))?
+    let worktree: Worktree = open_worktree(ctx)?
+    let current: @Index = repo.index()
+    var wanted: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for t in 0..target.len()
+        wanted.insert(target[t].path.as_view(), t)
+    var kept: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for i in 0..current.entry_count()
+        let entry: @IndexEntry = match current.entry(i)
+            Some(value) => value
+            None => break
+        let path: StrView = entry.path.as_view()
+        match wanted.get(path)
+            Some(t) =>
+                if entry.stage == 0 and entry.id.same(target[t].id)
+                    kept.insert(path, i)
+            None => remove_path(@worktree, path)?
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    var index: Index = index_new(current.version(), repo.kind())
+    for t in 0..target.len()
+        let path: StrView = target[t].path.as_view()
+        match kept.get(path)
+            Some(i) =>
+                match current.entry(i)
+                    Some(entry) =>
+                        index.add(entry.copy())
+                        continue
+                    None => pass
+            None => pass
+        remove_path(@worktree, path)?
+        write_target(repo, @worktree, @target[t], @&buf)?
+        index.add(worktree.index_entry(@target[t]))
+    save(ctx, @index)
+
+# Write `target` from its blob. A gitlink is an empty directory: its commit
+# lives in another repository.
+fn write_target(
+    repo: @&Repo,
+    worktree: @Worktree,
+    target: @CheckoutEntry,
+    buf: @&ObjectBuf
+) -> Result<(), CheckoutCmdError>
+    var written: Result<(), CheckoutError> = Ok(())
+    if target.mode == FileMode.Submodule
+        written = worktree.write(target, "".as_bytes())
+    else
+        let blob: Object = match repo.blob(target.id, buf)
+            Ok(value) => value
+            Err(e) => return Err(CheckoutCmdError.Db(e))
+        written = worktree.write(target, blob.body())
+    match written
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn remove_path(worktree: @Worktree, path: StrView) -> Result<(), CheckoutCmdError>
+    match worktree.remove(path)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn check_path(worktree: @Worktree, path: StrView) -> Result<(), CheckoutCmdError>
+    match worktree.check_path(path)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn open_worktree(ctx: @RepoContext) -> Result<Worktree, CheckoutCmdError>
+    match worktree_open(ctx.worktree(), PathPolicy.git_default())
+        Ok(value) => Ok(value)
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+# The index file's own time, for refresh's racy check; zero when there is no
+# index file yet.
+fn stamp(ctx: @RepoContext) -> IndexTimestamp
+    let path: String = join(ctx.git_dir(), INDEX_FILE)
+    match index_timestamp(path.as_view())
+        Ok(value) => value
+        Err(_) => IndexTimestamp.from_time(0)
+
+fn save(ctx: @RepoContext, index: @Index) -> Result<(), CheckoutCmdError>
+    match ctx.save_index(index)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Ctx(e))

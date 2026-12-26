@@ -1,0 +1,122 @@
+# checkout_args: what `checkout` and `switch` were asked for.
+#
+# Both name a target to move to; `checkout` also restores paths after a
+# `--`. `--ignore-other-worktrees` may stand anywhere before that `--`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import src.checkout_files { restore_paths }
+import src.cmd_checkout { Moved, SwitchTarget }
+import src.held { HeldBranches }
+
+# What `checkout` or `switch` was asked for. The views borrow argv.
+pub enum CheckoutRequest
+    Move(SwitchTarget, HeldBranches)    # go somewhere, and what to do about a branch in use
+    Restore(Vec<StrView>)               # `checkout -- <path>...`: the paths
+
+impl CheckoutRequest
+    # Do what was asked, print what git prints for it, and return git's
+    # exit status. The line for a move goes to stderr and the line for an
+    # upstream a new branch was given to stdout.
+    pub fn run(self: CheckoutRequest) -> i32
+        match self
+            Move(target, held) =>
+                let done: Moved = match target.run(held)
+                    Ok(value) => value
+                    Err(e) => return e.report()
+                eprints(done.notice.as_view())
+                match @done.upstream
+                    Some(upstream) => prints(upstream.announcement().as_view())
+                    None => pass
+                0
+            Restore(paths) =>
+                match restore_paths(span_from_vec<StrView>(@paths))
+                    Ok(_) => 0
+                    Err(e) => e.report()
+
+# What follows `checkout` or `switch`, with `--ignore-other-worktrees`
+# taken out and remembered. Arguments after a `--` are paths, and kept
+# whatever they say.
+struct SwitchArgs
+    rest: Vec<StrView>
+    held: HeldBranches
+
+fn switch_args(args: Span<StrView>, start: i64) -> SwitchArgs
+    var rest: Vec<StrView> = vec_new<StrView>()
+    var held: HeldBranches = HeldBranches.Refuse
+    var paths_only: bool = false
+    for i in start..args.len
+        let arg: StrView = args.get(i)
+        if not paths_only and arg.eq("--ignore-other-worktrees")
+            held = HeldBranches.Take
+            continue
+        if arg.eq("--")
+            paths_only = true
+        rest.push(arg)
+    SwitchArgs { rest: rest, held: held }
+
+# True for an argument that is an option. A `-` alone is the branch left
+# last.
+fn is_option(arg: StrView) -> bool
+    arg.starts_with("-") and arg.len > 1
+
+# `-b <new> [<start>]` or `-c <new> [<start>]`, the whole of `args`.
+fn new_branch_target(args: Span<StrView>) -> Option<SwitchTarget>
+    if args.len < 2 or args.len > 3
+        return None
+    var start: Option<StrView> = None
+    if args.len == 3
+        start = Some(args.get(2))
+    Some(SwitchTarget.NewBranch(args.get(1), start))
+
+# `--detach <commit>`, the whole of `args`.
+fn detach_target(args: Span<StrView>) -> Option<SwitchTarget>
+    if args.len != 2
+        return None
+    Some(SwitchTarget.Detach(args.get(1)))
+
+# What `checkout` is asked for by the arguments of `argv` from `from` on.
+# None for arguments it does not take.
+pub fn parse_checkout(argv: Span<StrView>, from: i64) -> Option<CheckoutRequest>
+    let given: SwitchArgs = switch_args(argv, from)
+    let args: Span<StrView> = span_from_vec<StrView>(@given.rest)
+    if args.len == 0
+        return None
+    let first: StrView = args.get(0)
+    if first.eq("--")
+        if args.len == 1
+            return None
+        var paths: Vec<StrView> = vec_new<StrView>()
+        for i in 1..args.len
+            paths.push(args.get(i))
+        return Some(CheckoutRequest.Restore(paths))
+    let target: Option<SwitchTarget> = if first.eq("-b")
+        new_branch_target(args)
+    else if first.eq("--detach")
+        detach_target(args)
+    else if is_option(first) or args.len != 1
+        None
+    else
+        Some(SwitchTarget.BranchOrCommit(first))
+    Some(CheckoutRequest.Move(target?, given.held))
+
+# What `switch` is asked for, likewise.
+pub fn parse_switch(argv: Span<StrView>, from: i64) -> Option<CheckoutRequest>
+    let given: SwitchArgs = switch_args(argv, from)
+    let args: Span<StrView> = span_from_vec<StrView>(@given.rest)
+    if args.len == 0
+        return None
+    let first: StrView = args.get(0)
+    let target: Option<SwitchTarget> = if first.eq("-c") or first.eq("--create")
+        new_branch_target(args)
+    else if first.eq("--detach")
+        detach_target(args)
+    else if is_option(first) or args.len != 1
+        None
+    else
+        Some(SwitchTarget.Branch(first))
+    Some(CheckoutRequest.Move(target?, given.held))

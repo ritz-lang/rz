@@ -1,0 +1,137 @@
+# worktree_path: the worktree at a path, and a path for a new one.
+#
+# Commands name a worktree by a path, or by the end of one, and `add` and
+# `move` need a path nothing has. This module finds the worktree an
+# argument means among those lib/worktrees.ritz lists, and frees a path as
+# git checks a candidate: a record whose worktree is gone gives way to `-f`,
+# a locked one to `-f -f`.
+
+import ritzlib.fs { list_dir, path_exists }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.worktree_record { Record }
+import lib.worktrees { WorktreeEntry, real_or_last_missing }
+
+# How hard a command was told to push for a path a record has: git counts
+# its `-f`.
+pub enum Force
+    No
+    Once                        # takes a path whose worktree is gone
+    Twice                       # and one whose record is locked as well
+
+impl Force
+    # What `count` uses of `-f` ask for.
+    pub fn of(count: i64) -> Force
+        if count <= 0
+            return Force.No
+        if count == 1 then Force.Once else Force.Twice
+
+    # True for any `-f` at all.
+    pub fn given(self: Force) -> bool
+        match self
+            No => false
+            Once | Twice => true
+
+    # True when a locked record gives way too.
+    pub fn takes_locked(self: Force) -> bool
+        match self
+            No | Once => false
+            Twice => true
+
+# The index in `entries` of the worktree `arg` names, as git reads a
+# `<worktree>` argument: the one worktree whose path ends in `arg` at a
+# directory boundary, else the one at the path `arg`, taken from `cwd`
+# unless absolute. None when there is no such worktree.
+pub fn find_worktree(entries: @Vec<WorktreeEntry>, cwd: StrView, arg: StrView) -> Option<i64>
+    var found: Option<i64> = None
+    var matches: i64 = 0
+    for i in 0..entries.len()
+        if ends_at_boundary(entries[i].path.as_view(), arg)
+            found = Some(i)
+            matches += 1
+    if matches == 1
+        return found
+    let full: String = match path_resolve(cwd, arg)
+        Ok(path) => path
+        Err(_) => return None
+    find_by_path(entries, full.as_view())
+
+# True when `path` is `suffix`, or ends in it after a `/`.
+fn ends_at_boundary(path: StrView, suffix: StrView) -> bool
+    if suffix.is_empty() or not path.ends_with(suffix)
+        return false
+    let start: i64 = path.len - suffix.len
+    start == 0 or path.get(start - 1) == '/'
+
+# The index in `entries` of the worktree at the absolute path `path`,
+# whichever way either is spelled: both are compared as real paths, of which
+# only the last component may be missing. None when no worktree is there,
+# and when `path` is below a directory that does not exist.
+pub fn find_by_path(entries: @Vec<WorktreeEntry>, path: StrView) -> Option<i64>
+    let wanted: String = real_or_last_missing(path)?
+    for i in 0..entries.len()
+        match real_or_last_missing(entries[i].path.as_view())
+            Some(theirs) =>
+                if theirs.eq_string(@wanted)
+                    return Some(i)
+            None => pass
+    None
+
+# What stands in the way of a worktree at a path.
+pub enum PathTaken
+    Exists                      # a file is there, or a directory that is not empty
+    Registered                  # a record has it, its worktree gone
+    RegisteredLocked            # the same, and the record is locked
+    Unusable                    # the record that has it could not be removed
+
+impl PathTaken
+    # git's refusal of the path `shown` for the subcommand `verb`, less the
+    # `fatal: ` before it.
+    pub fn describe(self: PathTaken, shown: StrView, verb: StrView) -> String
+        var out: String = string_new()
+        match self
+            Exists => format_into(@&out, "'{shown}' already exists")
+            Registered =>
+                format_into(@&out, "'{shown}' is a missing but already registered worktree;\n")
+                format_into(@&out, "use '{verb} -f' to override, or 'prune' or 'remove' to clear")
+            RegisteredLocked =>
+                format_into(@&out, "'{shown}' is a missing but locked worktree;\n")
+                format_into(@&out, "use '{verb} -f -f' to override, ")
+                format_into(@&out, "or 'unlock' and 'prune' or 'remove' to clear")
+            Unusable => format_into(@&out, "unusable worktree destination '{shown}'")
+        out
+
+# Make the absolute path `path` free for a worktree, as git checks a
+# candidate: nothing there or an empty directory, and no worktree recorded
+# at it. A record whose worktree is gone gives way to `Force.Once`, a
+# locked one to `Force.Twice`. Err says what still has the path.
+pub fn claim_path(
+    entries: @Vec<WorktreeEntry>,
+    path: StrView,
+    force: Force
+) -> Result<(), PathTaken>
+    if path_exists(path) and not is_empty_dir(path)
+        return Err(PathTaken.Exists)
+    let holder: @WorktreeEntry = match find_by_path(entries, path)
+        Some(at) => @entries[at]
+        None => return Ok(())
+    if holder.lock().is_some() and not force.takes_locked()
+        return Err(PathTaken.RegisteredLocked)
+    if not force.given()
+        return Err(PathTaken.Registered)
+    let record: Record = match holder.record()
+        Some(value) => value
+        None => return Err(PathTaken.Unusable)
+    match record.remove()
+        Ok(_) => Ok(())
+        Err(_) => Err(PathTaken.Unusable)
+
+fn is_empty_dir(path: StrView) -> bool
+    match list_dir(path)
+        Ok(names) => names.len() == 0
+        Err(_) => false
