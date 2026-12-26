@@ -2904,7 +2904,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.tcp_slots[slot].req = 0
                 self.tcp.note_established()
                 let peer: AppAddr = app_addr_of(@g_tcp.conn(slot).remote_ip)
-                self.publish_stream(a, EV_CONNECTED, id, e.handle, 0, peer, 0, @empty)
+                let _ = self.publish_stream(a, EV_CONNECTED, id, e.handle, 0, peer, 0, @empty)
             else
                 self.tcp.note_established()
                 self.tcp_established_passive(slot, now)
@@ -2912,7 +2912,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         if e.kind == EV_ERROR
             let id: u32 = self.tcp_slots[slot].req
             self.tcp_slots[slot].req = 0
-            self.publish_stream(a, EV_ERROR, id, e.handle, e.status, app_addr_none(), 0, @empty)
+            let none: AppAddr = app_addr_none()
+            let _ = self.publish_stream(a, EV_ERROR, id, e.handle, e.status, none, 0, @empty)
             return
         if e.kind == EV_EOF
             # Bytes already accepted may still sit in the hold. Posting EOF
@@ -2921,7 +2922,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.release_eof(slot, e.handle)
             return
         # EV_WRITABLE and EV_CLOSED carry no payload.
-        self.publish_stream(a, e.kind, 0, e.handle, 0, app_addr_none(), 0, @empty)
+        let _ = self.publish_stream(a, e.kind, 0, e.handle, 0, app_addr_none(), 0, @empty)
 
     # A passive connection finished its handshake: satisfy a waiting
     # APP_ACCEPT, or mark it ready for the next one.
@@ -2953,28 +2954,46 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # Post one stream event to `a`, counting the moves a poll pass sees.
     # Owed replies go first, as for a datagram: a stream's EV_ACCEPTED or
     # EV_CONNECTED is owed, and its first bytes must not reach the app
-    # before the handle they belong to.
+    # before the handle they belong to. An event the full ring cannot take
+    # joins them, while OWED_CAP has room: a lost EV_CONNECTED leaves the
+    # app waiting out its whole connect. True when it was posted or owed.
     fn publish_stream(
         self: @&NetSvc<N, C, W>,
         a: i64, kind: u16, id: u32, handle: u32,
         status: i16, addr: AppAddr, port: u16, body: [u8]
-    )
+    ) -> bool
         self.post_owed(a)
+        if self.apps[a].owed_count > 0
+            return self.owe_stream(a, kind, id, handle, status, addr, port)
         var ev = self.apps[a].ev
         let r = ev.publish(kind, id, handle, port, status, addr, body)
+        self.apps[a].ev = ev
         match r
             AppPublish.Done =>
                 self.apps[a].posted += 1
                 self.app_moves += 1
-            AppPublish.Full =>
-                self.apps[a].counters.ev_drops += 1
+                true
+            AppPublish.Full => self.owe_stream(a, kind, id, handle, status, addr, port)
             AppPublish.BadLength =>
                 self.apps[a].counters.ev_drops += 1
+                false
             AppPublish.Close(_) =>
-                self.apps[a].ev = ev
                 self.close_app(a)
-                return
-        self.apps[a].ev = ev
+                false
+
+    # Queue a bodiless stream event behind `a`'s owed replies. False, and
+    # counted as a drop, when they fill OWED_CAP (an echo in flight keeps
+    # its slot).
+    fn owe_stream(
+        self: @&NetSvc<N, C, W>,
+        a: i64, kind: u16, id: u32, handle: u32,
+        status: i16, addr: AppAddr, port: u16
+    ) -> bool
+        if self.owed_load(a) >= OWED_CAP
+            self.apps[a].counters.ev_drops += 1
+            return false
+        self.owe_at(a, kind, id, handle, port, status, addr)
+        true
 
     # Stage one stream event. The peer does not see it until commit_events:
     # a burst of pieces is one write_idx store, not one per slot.
@@ -3176,10 +3195,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 if used >= APP_DEPTH
                     return
             Err(_) => return
-        let index = self.apps[a].ev.write
         let empty: [0]u8 = []
-        self.publish_stream(a, EV_EOF, 0, handle, 0, app_addr_none(), 0, @empty)
-        if not self.apps[a].live or self.apps[a].ev.write > index
+        let none: AppAddr = app_addr_none()
+        let delivered: bool = self.publish_stream(a, EV_EOF, 0, handle, 0, none, 0, @empty)
+        if delivered or not self.apps[a].live
             self.tcp_slots[slot].eof_due = false
 
     # Every connection that is holding stream bytes the ring can now take,
