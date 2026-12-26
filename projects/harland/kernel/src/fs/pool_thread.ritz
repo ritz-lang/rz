@@ -9,21 +9,39 @@
 # has work due (proc/sched.ritz sched_tick_global), so an idle machine that
 # owes nothing never runs it. The tick asks again each time, so no wake can
 # be lost.
+#
+# It also makes the file calls whose callers must not wait for the disk
+# (fs/file_op.ritz), before any of that: a caller queues one and wakes it.
+# Nothing runs on the BSP between its look at the queue and its block, so
+# that wake is not lost either.
 
 import klog { klog }
 import io { enable_interrupts }
 import mm.vmm { vmm_kernel_pml4 }
+import fs.file_op { file_op_queued, file_op_run_next, file_ops_serve }
 import fs.kfs { kfs_work }
 import proc.sched { sched_block, sched_prepare_kernel }
 import proc.table { BLOCK_POOL, proc_block, proc_new_kernel, proc_start }
+import proc.waitq { waitq_wake_irq }
+import syscall.runtime.pipe { pipe_changed }
 
 const POOL_THREAD_NAME: StrView = "kpool"
+
+# Make every file call queued. Each one's end is told to whoever watches its
+# fd, as a pipe's change is, and to a caller parked until its file is free.
+fn serve_files()
+    while file_op_run_next()
+        waitq_wake_irq()
+        pipe_changed()
 
 fn pool_thread_main()
     # A thread is entered with IF=0; a commit waits for its device's interrupt.
     enable_interrupts()
     loop
+        serve_files()
         kfs_work()
+        if file_op_queued()
+            continue
         proc_block(BLOCK_POOL, 0)
         sched_block()
 
@@ -34,4 +52,5 @@ pub fn pool_thread_start()
         Some(slot) =>
             sched_prepare_kernel(slot, pool_thread_main)
             proc_start(slot)
+            file_ops_serve()
         None => klog("kfs: no process slot for the pool's thread; an idle machine will not commit\n")

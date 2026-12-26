@@ -1,0 +1,96 @@
+# The table of operations the pool's thread runs (kernel/src/fs/op_table.ritz).
+
+import ritzlib.option { Option }
+import fs.op_table { OPS_MAX, OWNER_OPS_MAX, OpTable }
+
+var g_ops: OpTable<i64>
+
+fn added(op: i64) -> i32
+    g_ops.add(op, 1).unwrap_or(-1)
+
+# Run the next one: its id, -1 for none.
+fn run_one() -> i32
+    let id: i32 = g_ops.take_next().unwrap_or(-1)
+    if id >= 0
+        let _freed = g_ops.finish(id)
+    id
+
+# Both of its holders let go: the operation the second gets to free.
+fn drop_both(id: i32) -> i64
+    if g_ops.file_took(id).is_some()
+        return -1
+    g_ops.let_go(id).unwrap_or(-2)
+
+[[test]]
+fn test_operations_run_in_the_order_they_were_added() -> i32
+    let a: i32 = added(1)
+    let b: i32 = added(2)
+    assert run_one() == a, "the first"
+    assert drop_both(a) == 1
+    # Takes a's row, before b's.
+    let c: i32 = added(3)
+    assert c == a, "the row is used again"
+    assert run_one() == b, "b was added before c"
+    assert run_one() == c, "then c"
+    assert run_one() == -1 and not g_ops.has_queued(), "none is run twice"
+    assert drop_both(b) == 2 and drop_both(c) == 3
+    0
+
+[[test]]
+fn test_an_operation_is_done_once_it_has_run() -> i32
+    let id: i32 = added(7)
+    assert g_ops.has_queued() and not g_ops.is_done(id), "queued"
+    assert g_ops.take_next().unwrap_or(-1) == id
+    assert not g_ops.has_queued() and not g_ops.is_done(id), "running"
+    assert g_ops.finish(id).is_none(), "both still want it"
+    assert g_ops.is_done(id) and g_ops.get(id) == 7, "done"
+    assert drop_both(id) == 7
+    0
+
+[[test]]
+fn test_the_last_to_let_go_frees_an_operation() -> i32
+    let id: i32 = added(1)
+    g_ops.hold(id)
+    assert run_one() == id
+    assert g_ops.let_go(id).is_none(), "another fd stands for it"
+    assert g_ops.file_took(id).is_none(), "that fd still does"
+    assert g_ops.let_go(id).unwrap_or(-1) == 1, "the last"
+    assert added(2) == id, "the row is free"
+    assert run_one() == id
+    assert g_ops.let_go(id).is_none(), "the file has yet to take it"
+    assert g_ops.file_took(id).unwrap_or(-1) == 2, "the last"
+    0
+
+[[test]]
+fn test_an_operation_let_go_of_early_still_runs() -> i32
+    let id: i32 = added(4)
+    assert g_ops.file_took(id).is_none() and g_ops.let_go(id).is_none(), "it has yet to run"
+    assert g_ops.take_next().unwrap_or(-1) == id, "it runs"
+    assert g_ops.finish(id).unwrap_or(-1) == 4, "its end frees it"
+    0
+
+[[test]]
+fn test_one_process_holds_only_its_share() -> i32
+    for i in 0..OWNER_OPS_MAX
+        assert added(i) >= 0
+    assert added(77) == -1, "its share is used up"
+    # Done or not, an operation somebody still wants counts.
+    let first: i32 = run_one()
+    assert added(77) == -1, "done, but not collected"
+    assert g_ops.add(78, 2).is_some(), "another process has its own"
+    assert drop_both(first) == 0
+    assert added(79) == first, "one collected makes room for one"
+    for _ in 0..OWNER_OPS_MAX + 1
+        assert drop_both(run_one()) >= 0
+    0
+
+[[test]]
+fn test_a_full_table_takes_no_more() -> i32
+    for i in 0..OPS_MAX
+        assert g_ops.add(i, i as u32).is_some()
+    assert added(77) == -1, "full"
+    for i in 0..OPS_MAX
+        assert drop_both(run_one()) == i
+    assert added(5) == 0, "all free again"
+    assert drop_both(run_one()) == 5
+    0

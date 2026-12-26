@@ -85,7 +85,7 @@ Image end, debug `harland.elf`, headroom below physical 8 MiB:
 |---|---|
 | Table | `MAX_PROCS = 512`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
 | States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job, vcpu, pool), ZOMBIE, FREE |
-| Kernel threads | one, `kpool`, the storage pool's (§3): a slot of the table with no pid, so nothing lists, waits for or kills it ([`K/fs/pool_thread.ritz`](../kernel/src/fs/pool_thread.ritz)) |
+| Kernel threads | one, `kpool`, the storage pool's (§3), which also makes the file calls `FileStart` hands it: a slot of the table with no pid, so nothing lists, waits for or kills it ([`K/fs/pool_thread.ritz`](../kernel/src/fs/pool_thread.ritz)) |
 | Threads | none; a process is one thread. Its vCPUs can run elsewhere: a started vCPU runs from a kernel runner on its own CPU (§1) |
 | Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
 | Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |

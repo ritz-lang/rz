@@ -730,6 +730,12 @@ pub fn pool_dirent_fill(dir: @&PoolList, position: u64, out: Span<u8>) -> Result
     Err(Errno.Io)
 """
 
+POOL_GLUE_STUB = """\
+# Nothing waits here: no fd is a pool fd, so no file call is ever started.
+pub fn kfs_gate_park() -> bool
+    false
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
     "cap/namespace.ritz": CAP_NAMESPACE_STUB,
@@ -747,8 +753,9 @@ STUBS = {
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
     "fs/pool_list.ritz": POOL_LIST_STUB,
+    "fs/pool_glue.ritz": POOL_GLUE_STUB,
 }
-REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -792,6 +799,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "fs/open_plan.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz",
               "goliath/volume.ritz",
               "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "fs/pool_list.ritz",
+              "fs/file_op.ritz", "fs/op_table.ritz", "fs/pool_glue.ritz",
               "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",

@@ -4,8 +4,9 @@
 # step has the same one:
 #
 #   default   KVM where it works, 2 CPUs, 2 GiB: any suite not named below
-#   lx        TCG on a CPU with SVM and rdrand, 6 CPUs, 2 GiB: lx's guests
-#             on harland's SVM backend. Suites lx and lx-alpine
+#   lx        TCG on a CPU with SVM and rdrand, 6 CPUs, 2 GiB, and a
+#             storage disk of 100 requests a second: lx's guests on
+#             harland's SVM backend. Suites lx and lx-alpine
 #   prismd    q35 with the desktop's devices (VGA, virtio keyboard and
 #             tablet, HD Audio), 4 CPUs, 2 GiB, and the QMP socket,
 #             sound file and trace suite_drivers.py works by. Suite prismd
@@ -58,8 +59,16 @@ suite_machine_setup() {
 
 suite_machine_args() {
     case "$MACHINE" in
-        # smptest wants four vCPUs on four CPUs, and lx's own two more.
-        lx) MACHINE_ARGS=(-smp 6 -m 2G) ;;
+        # smptest wants four vCPUs on four CPUs, and lx's own two more. The
+        # slow storage disk's slot puts it after the disk the kernel boots from.
+        lx)
+            qemu-img create -q -f qcow2 "$1/storage.qcow2" 2G \
+                || { echo "FAIL: the storage disk" >&2; exit 1; }
+            MACHINE_ARGS=(
+                -smp 6 -m 2G -device virtio-blk-pci,drive=storage,addr=0x10
+                -drive "file=$1/storage.qcow2,format=qcow2,if=none,id=storage,throttling.iops-total=50"
+            )
+            ;;
         prismd)
             local hda
             mapfile -t hda < <(bash "$HARLAND_DIR/tools/hda_qemu.sh" a)

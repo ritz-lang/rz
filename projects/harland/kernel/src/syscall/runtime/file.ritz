@@ -32,7 +32,8 @@ import fs.syscall {
     sys_fstat, sys_lseek, sys_mkdir,
     sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir,
     sys_unlink_at, sys_symlink_at,
-    sys_rename, is_fs_fd, is_null_fd, is_pipe_fd, is_pty_fd,
+    sys_rename, is_fs_fd, is_null_fd, is_op_fd, is_pipe_fd, is_pty_fd,
+    fs_op_result,
     fs_pty_end, fs_pty_get_flags, fs_pty_set_flags, fs_pty_set_fg, fs_pty_overruns,
     fs_pty_winsize, fs_pty_set_winsize, fs_sync, sys_fsync, sys_ftruncate, sys_link,
     sys_chmod, sys_fchmod, sys_set_modified, SetModified, fs_fd_flags, fs_set_fd_flags
@@ -154,7 +155,7 @@ pub fn sys_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             pty_changed(end.pty)
             return r
         None => pass
-    if is_null_fd(fd)
+    if is_null_fd(fd) or is_op_fd(fd)
         return sys_close(fd)
     # Check if it's a filesystem fd
     if is_fs_fd(fd)
@@ -651,6 +652,8 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 
     if is_null_fd(fd)
         return len
+    if is_op_fd(fd)
+        return Errno.BadF as i64
 
     # Check if it's a filesystem fd
     if is_fs_fd(fd)
@@ -664,7 +667,11 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         proc_count_io(proc_current_slot(), IoDir.Write, written)
         return written
 
-    # Otherwise the console (fd 1 = stdout, fd 2 = stderr): the screen, and
+    # Only the standard fds are the console's: any other is not open.
+    if fd < 0 or fd > 2
+        return Errno.BadF as i64
+
+    # The console (fd 1 = stdout, fd 2 = stderr): the screen, and
     # COM1 through its interrupt-driven TX ring, the write whole
     # (klog_serial_write_all). Pid 1 before
     # /bin/init is the kernel's boot thread (a boot self-test's guest
@@ -751,12 +758,15 @@ fn read_file(fd: i32, out: [u8]) -> i64
 
 # read_now(fd, buf, count): read without waiting for input. A pipe, a pty or
 # the console with none is Errno.Again; ShmWait's SOURCE_FD and WAIT_STDIN
-# say when to try again. Any other fd is read as sys_read_handler reads it.
+# say when to try again. A file call's fd (FileStart) gives the call's
+# result, Errno.Again while it has none. Any other fd is read as
+# sys_read_handler reads it.
 pub fn sys_read_now_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = rdi as i32
     let queued: bool = is_pipe_fd(fd) or is_pty_fd(fd)
     let console: bool = fd == 0 and not (queued or is_null_fd(fd) or is_fs_fd(fd))
-    if not queued and not console
+    let started: bool = is_op_fd(fd)
+    if not queued and not console and not started
         return sys_read_handler(rdi, rsi, rdx, r10)
     let len: i64 = rdx as i64
     # SECURITY: the buffer is the caller's, writable
@@ -765,6 +775,8 @@ pub fn sys_read_now_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if console
         return tty_console_read_now(rsi as *u8, len).unwrap_or(Errno.Again as i64)
     let dst: Span<u8> = span_from_ptr<u8>(rsi as *u8, len)
+    if started
+        return rax_of(if len < 0 then Err(Errno.Inval) else fs_op_result(fd, dst))
     rax_of(if is_pipe_fd(fd) then pipe_read_now(fd, dst) else pty_read_now(fd, dst))
 
 # A count-or-Errno as the handler's rax: the count, or -errno.

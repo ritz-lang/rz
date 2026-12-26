@@ -165,13 +165,29 @@ hardware.
 | `/proc`, `/sys`, `/dev` | Synthesized by lxk: as much as busybox, Python and git need. |
 
 **Blocking:** a hypercall that waited would stop its vCPU, and lx with it,
-which serves every vCPU's calls. So no hypercall of lxk's waits for a peer:
+which serves every vCPU's calls. So no hypercall of lxk's waits for a peer,
+and a file's `read`, `write` and `fsync` do not wait for the disk:
 
 - a read uses `ReadNow` and a write uses `WriteNow`. When the
   stream has nothing to read or no room, lxk posts a wait on the hypercall
   ring (`libvm.hyring`: input, room or a timer, on 16 slots), gives the vCPU
   to another task, and runs the call again once the wait is over. A blocking
   write keeps the count it has written across those runs.
+- a call on a host file uses `FileStart` (§5.1). One the disk holds up comes
+  back as an fd that has input once the call is done: lxk posts a wait for
+  it on the ring and runs the call again then, for its result. The ring slot
+  owns that fd and lxk closes it when the slot is over, also when the task
+  was killed meanwhile. The bytes travel in kernel memory, so nothing of the
+  guest's is touched while the disk is at work, and lxk copies a read's out
+  when its task runs again.
+- one task at a time has a call under way on an open host file. The others,
+  and a `close`, `dup2`, `lseek` or `ftruncate` of it, wait for their turn.
+  A call's runs of 64 KiB follow each other with nothing of the same open
+  file between them. Another open of the file, a second process's say, may
+  come between two runs.
+- a caught signal does not interrupt such a call: its handler runs once the
+  call is over, as after Linux's disk waits. A kill ends the task at once,
+  and the host finishes what it had begun, a run of a write whole.
 - lx sleeps in one `ShmWait` over everything it serves: the streams on the
   ring, netd's exchange, the terminal, and the VM itself, for a vCPU that
   halts or makes a call. When a wait ends it completes the slot and, if a
@@ -180,8 +196,13 @@ which serves every vCPU's calls. So no hypercall of lxk's waits for a peer:
   with nothing to run parks once after a post, and a busy one at the end of
   its slice.
 
-Calls on files (`read`, `write`, `fsync`) are served in place: the disk
-bounds them, no peer does.
+What still waits for the disk in place, and stops the vCPU for as long:
+page faults and `exec` that read a file, `msync` and the write-back of a
+shared mapping, `io_uring`'s file operations, calls on paths (`open`, `stat`,
+`rename`, `link`), the end of a process with a call under way on a file it
+has open, and a file call when the kernel has no room to start one more.
+A served hypercall can also wait while `kpool` computes: both run on the
+boot CPU, and checking a 128 KiB record is one stretch of it.
 
 **Interop:** a Linux process started from rzsh gets the shell's stdin,
 stdout and stderr as host handles, so `ls | lx grep foo` works across the
@@ -251,7 +272,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 35 calls:
+File (group 1), 36 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -290,11 +311,29 @@ File (group 1), 35 calls:
 | Fcntl | — | 33 | 0x121 |
 | WriteNow | — | 34 | 0x122 |
 | ReadNow | — | 35 | 0x123 |
+| FileStart | — | 36 | 0x124 |
 
 `WriteNow(fd, buf, len)` is `Write` that never waits for room: a pipe or a
 pty with none is `-EAGAIN`, one with too little takes what fits, and any
 other fd is written as `Write` does. `ReadNow(fd, buf, len)` is `Read` that
 never waits for input: a pipe, a pty or the console with none is `-EAGAIN`.
+
+`FileStart(fd | kind << 32, buf, len, at)` reads (kind 0), writes (1) or syncs
+(2) a file without waiting for the disk. `at` is where in the file, or -1 for
+its position, which the call then moves. A call that is done at once returns
+its count, as `Read` and `Write` do. Any other returns `1 << 32 | op`: `op` is
+a new fd, readable for `Poll` and `ShmWait` once the call is done. Then
+`ReadNow(op, buf, len)` gives the result and a read's bytes (`-EAGAIN` before),
+and `Close(op)` lets go of it.
+
+- One call moves at most 256 KiB: a longer one is short.
+- An open file is at one call at a time. A `FileStart` that finds it at
+  another returns an `op` that ends with that one, and whose result is
+  `-EBUSY`: start the call again. Every other call on the file waits.
+- The call goes on when the file, `op` or the process is closed or ends.
+- At most 64 calls are held at once, 32 of them one process's, each until its
+  result is let go of. Past that, or with no memory or fd for it, the call is
+  made in place and waits.
 
 Process (group 2), 17 calls:
 

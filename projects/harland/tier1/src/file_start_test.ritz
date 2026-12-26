@@ -1,0 +1,465 @@
+# file_start_test: FileStart, a file call that goes on while its caller does
+# something else (kernel/src/syscall/runtime/filestart.ritz).
+#
+# Run it with /home on a slow disk: most steps need a call that is still
+# under way when FileStart returns, and fail when none ever is. As its own
+# child it leaves such calls behind, by exiting and by being killed.
+# The exit code is the step that failed.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd {
+    Fd, fd_borrow, fd_open, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR,
+    SEEK_SET,
+}
+import ritzlib.fs { unlink }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.harland.abi { Syscall }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys { syscall3, syscall4 }
+import ritzlib.time { sleep_ms }
+import ritzlib.timedread { wait_readable }
+
+const SELF: StrView = "/test/file_start_test"
+const PATH: StrView = "/home/file_start"
+const MODE: i32 = 420
+const DONE_MS: i32 = 60000
+# FileStart's result for a call under way, less its fd.
+const STARTED: i64 = 0x1_0000_0000
+# The most one call moves, and one process may have under way
+# (kernel/src/fs/file_op.ritz, op_table.ritz).
+const CALL_BYTES: i64 = 262144
+const CALLS_MAX: i64 = 32
+const HERE: i64 = -1
+
+enum Kind: i64
+    Read = 0
+    Write = 1
+    Sync = 2
+
+# What FileStart made of a call.
+enum Start
+    Moved(i64)          # done, or refused: its result
+    Going(Fd)           # under way: the fd that stands for it
+
+fn start(file: @Fd, kind: Kind, buf: [u8], at: i64) -> Start
+    let packed: i64 = (file.raw() as i64) | ((kind as i64) << 32)
+    let got: i64 = syscall4(Syscall.FileStart as i64, packed, buf.as_ptr() as i64, buf.len, at)
+    if got < STARTED
+        return Start.Moved(got)
+    Start.Going(fd_borrow((got - STARTED) as i32))
+
+fn start_sync(file: @Fd) -> Start
+    var none: [1]u8
+    let all: [u8] = @none
+    start(file, Kind.Sync, all.to(0), HERE)
+
+# What the call `op` stands for says now.
+fn result_now(op: @Fd, buf: [u8]) -> i64
+    syscall3(Syscall.ReadNow as i64, op.raw() as i64, buf.as_ptr() as i64, buf.len)
+
+# Wait for a started call: its result, its bytes in `buf`.
+fn finish(started: Start, buf: [u8]) -> i64
+    var op: Fd = match started
+        Moved(n) => return n
+        Going(fd) => fd
+    let ready: bool = wait_readable(@op, DONE_MS).unwrap_or(false)
+    let got: i64 = if ready then result_now(@op, buf) else -1000
+    op.close()
+    got
+
+fn is_going(started: @Start) -> bool
+    match started
+        Going(_) => true
+        Moved(_) => false
+
+# Close the fd of a call under way, whose result nobody wants.
+fn abandon(started: Start)
+    match started
+        Going(fd) =>
+            var op: Fd = fd
+            op.close()
+        Moved(_) => pass
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[file_start_test] FAIL step {step}: {what}\n")
+    step
+
+fn open_new(path: StrView, more: i32) -> Option<Fd>
+    fd_open(path, O_RDWR | O_CREAT | O_TRUNC | more, MODE).ok()
+
+fn fill(bytes: [u8], seed: i64)
+    for i in 0..bytes.len
+        bytes[i] = ((i * 31 + seed) & 0xFF) as u8
+
+fn all(bytes: @Vec<u8>) -> [u8]
+    bytes[0..bytes.len()]
+
+fn same(a: Span<u8>, b: Span<u8>) -> bool
+    a.eq(@b)
+
+# Whether the file at `path` holds `want` and nothing more.
+fn holds(path: StrView, want: [u8]) -> bool
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return false
+    var got: Vec<u8> = vec_zeroed<u8>(want.len + 1)
+    let n: i64 = file.read_full(all(@got)).unwrap_or(-1)
+    file.close()
+    n == want.len and same(all(@got).to(want.len), want)
+
+# 1: the bytes of a write are the caller's again at once, a read's come with
+# its result, and each moves the position or leaves it, as asked.
+fn moves_bytes() -> i32
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(1, "open")
+    var bytes: Vec<u8> = vec_zeroed<u8>(8192)
+    var want: Vec<u8> = vec_zeroed<u8>(8192)
+    fill(all(@bytes), 1)
+    fill(all(@want), 1)
+    let wrote: Start = start(@file, Kind.Write, all(@bytes), HERE)
+    fill(all(@bytes), 2)
+    if finish(wrote, all(@bytes).to(0)) != 8192
+        return fail(1, "a write")
+    if file.seek(0, SEEK_CUR).unwrap_or(-1) != 8192
+        return fail(1, "a write at the position did not move it")
+    if finish(start(@file, Kind.Read, all(@bytes).to(100), 4096), all(@bytes)) != 100
+        return fail(1, "a read at a place")
+    if not same(all(@bytes).to(100), want[4096..4196])
+        return fail(1, "a read's bytes")
+    if file.seek(0, SEEK_CUR).unwrap_or(-1) != 8192
+        return fail(1, "a read at a place moved the position")
+    if start_code(@file, -2) != Errno.Inval.code() as i64
+        return fail(1, "a place before the file was not Inval")
+    file.close()
+    if holds(PATH, all(@want)) then 0 else fail(1, "the file has other bytes")
+
+# The errno of a read of `file` at `at` that is to be refused; 0 if it ran.
+fn start_code(file: @Fd, at: i64) -> i64
+    var byte: [1]u8
+    match start(file, Kind.Read, @byte, at)
+        Moved(n) => if n < 0 then -n else 0
+        Going(fd) =>
+            abandon(Start.Going(fd))
+            0
+
+# 2: a write longer than one call moves is short, and says so.
+fn writes_short() -> i32
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(2, "open")
+    var bytes: Vec<u8> = vec_zeroed<u8>(CALL_BYTES + 5000)
+    fill(all(@bytes), 3)
+    if finish(start(@file, Kind.Write, all(@bytes), HERE), all(@bytes).to(0)) != CALL_BYTES
+        return fail(2, "a long write did not say how much it wrote")
+    if file.seek(0, SEEK_CUR).unwrap_or(-1) != CALL_BYTES
+        return fail(2, "the position is not after what was written")
+    let rest: [u8] = all(@bytes).from(CALL_BYTES)
+    if finish(start(@file, Kind.Write, rest, HERE), rest.to(0)) != 5000
+        return fail(2, "the rest")
+    file.close()
+    if holds(PATH, all(@bytes)) then 0 else fail(2, "the file has other bytes")
+
+# Write `bytes` to `file` and start a sync of them, which the disk holds up.
+fn sync_going(file: @Fd, bytes: [u8]) -> Option<Fd>
+    if finish(start(file, Kind.Write, bytes, HERE), bytes.to(0)) != bytes.len
+        return None
+    match start_sync(file)
+        Going(op) => Some(op)
+        Moved(_) => None
+
+# 3: the file is closed under its call, which ends as if it were not, and a
+# call whose fd is closed goes on.
+fn closes_under_way() -> i32
+    var bytes: Vec<u8> = vec_zeroed<u8>(100000)
+    fill(all(@bytes), 4)
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(3, "open")
+    var op: Fd = match sync_going(@file, all(@bytes))
+        Some(f) => f
+        None => return fail(3, "no sync was under way: is the disk slow?")
+    var none: [1]u8
+    if result_now(@op, @none) != -(Errno.Again.code() as i64)
+        return fail(3, "a sync under way had a result")
+    if file.close().is_err()
+        return fail(3, "close of a file at a call")
+    if finish(Start.Going(op), all(@bytes).to(0)) != 0
+        return fail(3, "the sync did not end well")
+    if not holds(PATH, all(@bytes))
+        return fail(3, "the closed file has other bytes")
+    var again: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(3, "open again")
+    match sync_going(@again, all(@bytes))
+        Some(left) => abandon(Start.Going(left))
+        None => return fail(3, "no second sync was under way")
+    if again.write(all(@bytes).to(10)).unwrap_or(-1) != 10
+        return fail(3, "a write after a sync nobody waits for")
+    again.close()
+    0
+
+# 4: calls on one open file take turns. One started meanwhile says when the
+# file is free, and is then started again.
+fn takes_turns() -> i32
+    var bytes: Vec<u8> = vec_zeroed<u8>(5000)
+    fill(all(@bytes), 5)
+    var file: Fd = match open_new(PATH, O_APPEND)
+        Some(f) => f
+        None => return fail(4, "open")
+    let first: Fd = match sync_going(@file, all(@bytes))
+        Some(f) => f
+        None => return fail(4, "no sync was under way")
+    let second: Start = start(@file, Kind.Write, all(@bytes), HERE)
+    if not is_going(@second)
+        return fail(4, "a write did not wait for the sync before it")
+    if finish(second, all(@bytes).to(0)) != -(Errno.Busy.code() as i64)
+        return fail(4, "a write that found the file at a call was not Busy")
+    if finish(Start.Going(first), all(@bytes).to(0)) != 0
+        return fail(4, "the sync")
+    if finish(start(@file, Kind.Write, all(@bytes), HERE), all(@bytes).to(0)) != 5000
+        return fail(4, "the write started again")
+    if file.seek(0, SEEK_CUR).unwrap_or(-1) != 10000
+        return fail(4, "the position after two appends")
+    file.close()
+    0
+
+# 5: the same file is whole after a process with a sync under way exits, or
+# is killed.
+fn outlives_process(mode: StrView, killed: bool) -> i32
+    unlink(PATH)
+    let args: [2]StrView = [SELF, mode]
+    var cmd: Command = command(SELF, @args)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(5, "spawn")
+    if killed
+        sleep_ms(300)
+        if child.kill().is_err()
+            return fail(5, "kill")
+    let code: i32 = child.wait().unwrap_or(-1)
+    if code != (if killed then 137 else 0)
+        return fail(5, "the child's exit code")
+    if killed
+        # It was at any of its rounds: the file takes calls as before.
+        return moves_bytes()
+    var want: Vec<u8> = vec_zeroed<u8>(100000)
+    fill(all(@want), 6)
+    if holds(PATH, all(@want)) then 0 else fail(5, "the bytes the child left")
+
+# The child of step 5: exits with its sync under way, or goes on syncing.
+fn leave_calls(rounds: i64) -> i32
+    var bytes: Vec<u8> = vec_zeroed<u8>(100000)
+    fill(all(@bytes), 6)
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return 1
+    for i in 0..rounds
+        if file.seek(0, SEEK_SET).is_err()
+            return 1
+        match sync_going(@file, all(@bytes))
+            Some(op) =>
+                if i + 1 == rounds
+                    return 0
+                let _ = finish(Start.Going(op), all(@bytes).to(0))
+            None => return 2
+    0
+
+fn numbered(i: i64) -> String
+    var path: String = String.from(PATH)
+    path.push_str(".")
+    path.push_i64(i)
+    path
+
+# 6: a process with CALLS_MAX calls that it has not collected has no more
+# started for it: they are made in place, and right.
+fn stays_in_its_share() -> i32
+    var files: Vec<Fd> = vec_new<Fd>()
+    var ops: Vec<Fd> = vec_new<Fd>()
+    var bytes: [512]u8
+    for i in 0..CALLS_MAX + 8
+        let path: String = numbered(i)
+        let file: Fd = match open_new(path.as_view(), 0)
+            Some(f) => f
+            None => return fail(6, "open")
+        fill(@bytes, i)
+        if file.write(@bytes).unwrap_or(-1) != 512
+            return fail(6, "write")
+        match start_sync(@file)
+            Going(op) => ops.push(op)
+            Moved(rc) =>
+                if rc != 0
+                    return fail(6, "a sync past the share was refused")
+        files.push(file)
+    let had: i64 = ops.len()
+    for i in 0..ops.len()
+        if finish(Start.Going(ops[i]), @bytes) != 0
+            return fail(6, "one of many syncs")
+    var whole: bool = true
+    for i in 0..files.len()
+        let path: String = numbered(i)
+        files[i].close()
+        fill(@bytes, i)
+        whole = whole and holds(path.as_view(), @bytes)
+        unlink(path.as_view())
+    if not whole
+        return fail(6, "one of many files")
+    print("[file_start_test] {had} calls under way at once\n")
+    if had == CALLS_MAX then 0 else fail(6, "a process had more or fewer calls than its share")
+
+# 7: processes that exit with their share of calls uncollected leave the
+# table to the rest: twice the share is all of it.
+fn leaves_no_calls() -> i32
+    for _ in 0..2
+        let code: i32 = run_child("many")
+        if code != 0
+            return fail(7, "the child that leaves its calls")
+    stays_in_its_share()
+
+# The child of step 7.
+fn leave_many() -> i32
+    var bytes: [512]u8 = [7; 512]
+    for i in 0..CALLS_MAX
+        let path: String = numbered(i)
+        let file: Fd = match open_new(path.as_view(), 0)
+            Some(f) => f
+            None => return 1
+        if file.write(@bytes).unwrap_or(-1) != 512
+            return 1
+        if not is_going(@start_sync(@file))
+            return 2
+    0
+
+const KERNEL_HALF: i64 = -0x8000_0000_0000
+const FAR: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+# The errno file_start answers these arguments with; 0 when it does not
+# refuse them. A call it starts is waited for.
+fn refusal(fd: i64, kind: i64, buf: i64, len: i64, at: i64) -> i64
+    let got: i64 = syscall4(Syscall.FileStart as i64, fd | (kind << 32), buf, len, at)
+    if got < 0
+        return -got
+    if got < STARTED
+        return 0
+    var bytes: Vec<u8> = vec_zeroed<u8>(CALL_BYTES)
+    let end: i64 = finish(Start.Going(fd_borrow((got - STARTED) as i32)), all(@bytes))
+    if end < 0 then -end else 0
+
+# 8: arguments no caller should pass are refused, and an op's fd is good for
+# nothing but its result.
+fn refuses_arguments() -> i32
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(8, "open")
+    var bytes: Vec<u8> = vec_zeroed<u8>(100000)
+    fill(all(@bytes), 8)
+    let fd: i64 = file.raw() as i64
+    let buf: i64 = all(@bytes).as_ptr() as i64
+    let inval: i64 = Errno.Inval.code() as i64
+    let fault: i64 = Errno.Fault.code() as i64
+    let badf: i64 = Errno.BadF.code() as i64
+    if refusal(fd, 3, buf, 10, HERE) != inval or refusal(fd, 0x7FFF_FFFF, buf, 10, HERE) != inval
+        return fail(8, "a kind there is none of")
+    for kind in 0..2
+        if refusal(fd, kind, buf, -1, HERE) != inval
+            return fail(8, "a negative count")
+        if refusal(fd, kind, KERNEL_HALF, 4096, HERE) != fault
+            return fail(8, "a buffer of the kernel's")
+        if refusal(fd, kind, buf, FAR, HERE) != fault
+            return fail(8, "a count past user space")
+        if refusal(1000000, kind, buf, 10, HERE) != badf
+            return fail(8, "an fd that is not open")
+    # The program's own code cannot be read into.
+    if refusal(fd, Kind.Read as i64, refusal as i64, 16, 0) != fault
+        return fail(8, "a read-only buffer")
+    if refusal(fd, Kind.Write as i64, buf, 100, FAR) == 0
+        return fail(8, "a write at the end of time")
+    var some: [8]u8 = [9; 8]
+    if finish(start(@file, Kind.Read, @some, FAR), @some) > 0 or some[0] != 9
+        return fail(8, "a read past any file has bytes")
+    let step: i32 = refuses_other_use(@file, all(@bytes))
+    file.close()
+    step
+
+fn refuses_other_use(file: @Fd, bytes: [u8]) -> i32
+    var op: Fd = match sync_going(file, bytes)
+        Some(f) => f
+        None => return fail(8, "no sync was under way")
+    let raw: i64 = op.raw() as i64
+    let buf: i64 = bytes.as_ptr() as i64
+    let badf: i64 = -(Errno.BadF.code() as i64)
+    if op.write(bytes.to(1)).is_ok() or op.seek(0, SEEK_SET).is_ok() or op.dup().is_ok()
+        return fail(8, "an op's fd was used as a file")
+    for kind in 0..3
+        if refusal(raw, kind, buf, 1, HERE) == 0
+            return fail(8, "a call on an op's fd")
+    if syscall3(Syscall.ReadNow as i64, raw, KERNEL_HALF, 1) != -(Errno.Fault.code() as i64)
+        return fail(8, "a result into the kernel's memory")
+    if syscall3(Syscall.ReadNow as i64, raw, buf, -1) >= 0
+        return fail(8, "a result of negative length")
+    if finish(Start.Going(op), bytes.to(0)) != 0
+        return fail(8, "the sync after all that")
+    if syscall3(Syscall.ReadNow as i64, raw, buf, 1) != badf
+        return fail(8, "an op's fd after its close")
+    # What a short read leaves of its buffer is the caller's, not the heap's.
+    var tail: [64]u8 = [9; 64]
+    if finish(start(file, Kind.Read, @tail, bytes.len - 4), @tail) != 4
+        return fail(8, "a read across the file's end")
+    for i in 4..64
+        if tail[i] != 9
+            return fail(8, "a short read wrote past its bytes")
+    # The access a file was opened for.
+    for kind in 0..2
+        let mode: i32 = if kind == Kind.Read as i64 then O_WRONLY else O_RDONLY
+        var other: Fd = match fd_open(PATH, mode, 0)
+            Ok(f) => f
+            Err(_) => return fail(8, "open one way")
+        if refusal(other.raw() as i64, kind, buf, 10, 0) != Errno.BadF.code() as i64
+            return fail(8, "a call the open does not allow")
+        other.close()
+    0
+
+# This program run as `mode`: its exit code.
+fn run_child(mode: StrView) -> i32
+    let args: [2]StrView = [SELF, mode]
+    match command(SELF, @args).spawn()
+        Ok(child) =>
+            var run: Child = child
+            run.wait().unwrap_or(-1)
+        Err(_) => -1
+
+fn run_steps() -> i32
+    var step: i32 = moves_bytes()
+    if step == 0
+        step = writes_short()
+    if step == 0
+        step = closes_under_way()
+    if step == 0
+        step = takes_turns()
+    if step == 0
+        step = outlives_process("leave", false)
+    if step == 0
+        step = outlives_process("loop", true)
+    if step == 0
+        step = stays_in_its_share()
+    if step == 0
+        step = leaves_no_calls()
+    if step == 0
+        step = refuses_arguments()
+    step
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len() > 1 and args[1].eq("many")
+        return leave_many()
+    if args.len() > 1
+        return leave_calls(if args[1].eq("leave") then 1 else 100000)
+    let step: i32 = run_steps()
+    unlink(PATH)
+    if step == 0
+        print("[file_start_test] PASS\n")
+    step

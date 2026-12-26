@@ -260,3 +260,82 @@ fn test_the_handler_lists_its_sources_only_for_a_pending_request() -> i32
     let _woke: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
     assert handler.watched == 1, "asked once"
     0
+
+# A pipe's write end has no input to wait for: the kernel refuses any wait
+# that lists it.
+[[test]]
+fn test_a_refused_fd_costs_the_others_neither_their_wait_nor_their_sleep() -> i32
+    let memory: GuestMemory = guest_memory()
+    var host = RingHost.new()
+    var handler = fresh_handler()
+    var bad: Pipe = fresh_pipe()
+    defer bad.read.close()
+    defer bad.write.close()
+    var good: Pipe = fresh_pipe()
+    defer good.read.close()
+    defer good.write.close()
+    let refused: i64 = post(@memory, OP_INPUT, bad.write.raw(), 600)
+    let input: i64 = post(@memory, OP_INPUT, good.read.raw(), WAIT_FOREVER)
+    let timer: i64 = post(@memory, OP_TIMER, 0, 200)
+    let start: i64 = now_millis()
+    assert not look_at_ring(@&host, @memory, @&handler, false).served, "nothing is ready"
+    let _refused: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
+    look_at_ring(@&host, @memory, @&handler, false)
+    assert wait_for_ring(@&host, @memory, @&handler, None).timed_out(), "the next wait sleeps"
+    assert now_millis() - start >= 200, "until the first limit"
+    look_at_ring(@&host, @memory, @&handler, false)
+    assert is_done(@memory, timer) and not is_done(@memory, refused), "which is the timer's"
+    assert good.write.write_all("k").is_ok(), "a key"
+    let woke: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
+    assert woke.fd and not woke.posted, "the good fd ends the wait"
+    look_at_ring(@&host, @memory, @&handler, false)
+    assert is_done(@memory, input) and not is_done(@memory, refused), "and its own request"
+    while not is_done(@memory, refused) and now_millis() - start < 5000
+        sleep_ms(5)
+        look_at_ring(@&host, @memory, @&handler, false)
+    assert is_done(@memory, refused), "its limit ends the refused one"
+    assert now_millis() - start >= 600, "and not before"
+    0
+
+[[test]]
+fn test_a_slot_used_again_is_waited_for_after_a_refused_fd() -> i32
+    let memory: GuestMemory = guest_memory()
+    var host = RingHost.new()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let refused: i64 = post(@memory, OP_INPUT, p.write.raw(), 30)
+    look_at_ring(@&host, @memory, @&handler, false)
+    let _refused: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
+    sleep_ms(31)
+    assert look_at_ring(@&host, @memory, @&handler, false).served, "its limit passed"
+    assert ring_take_done(ring_of(@memory), RING_SLOTS).is_some(), "the guest takes it"
+    let input: i64 = post(@memory, OP_INPUT, p.read.raw(), 2000)
+    assert input == refused, "the same slot"
+    look_at_ring(@&host, @memory, @&handler, false)
+    assert p.write.write_all("k").is_ok(), "a key"
+    let woke: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
+    assert woke.fd and not woke.posted, "its fd ends the wait"
+    0
+
+# Off Harland no wait can list a VM, so the fds are not to blame.
+[[test]]
+fn test_a_refusal_no_fd_explains_pauses_and_drops_none() -> i32
+    let memory: GuestMemory = guest_memory()
+    var host = RingHost.new()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    post(@memory, OP_INPUT, p.read.raw(), WAIT_FOREVER)
+    look_at_ring(@&host, @memory, @&handler, false)
+    let start: i64 = now_millis()
+    for _ in 0..5
+        let told: WokenBy = wait_for_ring(@&host, @memory, @&handler, Some(1))
+        assert told.vm and told.fd and told.posted, "look at everything"
+    assert now_millis() - start >= 45, "10 ms each: a pause, not a spin"
+    assert p.write.write_all("k").is_ok(), "a key"
+    let woke: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
+    assert woke.fd and not woke.posted, "the fd is still listed"
+    0
