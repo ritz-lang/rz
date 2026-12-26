@@ -25,7 +25,12 @@ ADELE_SCENARIO picks what a turn meets:
   silent-api  the API's port accepts and never speaks (STANDIN_SILENT_PORT,
               the stand-in's --silent-port-file)
   kill-tool   the stand-in answers, but the Bash tool runs a pipeline that
-              outlasts the turn (the stand-in's --tool-command)
+              outlasts the turn (the stand-in's --tool-command); steven's
+              Bash timeout ends it, not adele: its progress keeps it from
+              looking hung
+  kill-steven that pipeline in the background, then the API never answers
+              the tool's result: steven goes silent with the pipeline
+              running, and adele's hung limit stops steven with it
 In the three failure scenarios adele runs with ADELE_HUNG_LIMIT_S (default
 8): it stops each silent steven and starts a fresh one on the next turn,
 so ROUNDS (default 8) x ROOMS turns are that many steven restarts. Each
@@ -64,7 +69,7 @@ from shell_session import (  # noqa: E402
     Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok,
 )
 
-SCENARIOS = ("answer", "dead-api", "silent-api", "kill-tool")
+SCENARIOS = ("answer", "dead-api", "silent-api", "kill-tool", "kill-steven")
 SCENARIO = os.environ.get("ADELE_SCENARIO", "answer")
 FAILING = SCENARIO != "answer"
 ROOMS = int(os.environ.get("ADELE_ROOMS", "3"))

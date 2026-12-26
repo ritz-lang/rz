@@ -19,7 +19,7 @@
 #   STANDIN_ARGS=--realistic  long streamed replies and an MCP call per turn
 #   SMP=N                     the guest's CPUs (default 4)
 #   STANDIN_HOST=NAME         a name for 10.0.2.2 the guest looks up (default the address)
-#   ADELE_SCENARIO=answer|dead-api|silent-api|kill-tool   what each turn meets
+#   ADELE_SCENARIO=answer|dead-api|silent-api|kill-tool|kill-steven   what each turn meets
 #                             (adele_session.py's header); the failure ones
 #                             restart steven every turn, and check no kernel
 #                             pool (/sys/pool) grows and a fresh room answers
@@ -116,6 +116,7 @@ scenario_args=()
 case "$ADELE_SCENARIO" in
     silent-api) scenario_args=(--silent-port-file "$WORK/silent-port") ;;
     kill-tool) scenario_args=(--tool-command "$HANGING_TOOL") ;;
+    kill-steven) scenario_args=(--tool-command "$HANGING_TOOL" --tool-background --stall-after-tool) ;;
 esac
 python3 -I "$STANDIN" --cert "$WORK/leaf.pem" --key "$WORK/leaf.key" \
     --port-file "$WORK/port" --log "$WORK/standin.log" ${STANDIN_ARGS:-} "${scenario_args[@]}" \

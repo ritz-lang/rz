@@ -58,6 +58,9 @@
 #              [--realistic] [--idle SECS]
 #              [--tool-command CMD]  the Bash command a turn runs ({n}: its
 #                                    number; `echo standin-tool-{n}`)
+#              [--tool-background]   the Bash call runs in the background
+#              [--stall-after-tool]  a request with a tool_result is never
+#                                    answered, so steven goes silent mid-turn
 #              [--silent-port-file F]  also a port that accepts and never
 #                                    answers (a server gone quiet), written
 #                                    to F; its accepts are in the stats
@@ -88,6 +91,7 @@ BASH_TOOL = "Bash"
 TOOL_ID_PREFIX = "toolu_standin_"
 NO_TOOL = "NO_TOOL"
 TOOL_COMMAND = "echo standin-tool-{n}"   # what a turn's Bash call runs
+STALL_S = 900                            # how long --stall-after-tool holds a request
 MCP_PROTOCOL = "2025-06-18"
 MAX_BODY = 16 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
@@ -137,6 +141,8 @@ class State:
         self.approve = approve
         self.realistic = realistic
         self.tool_command = tool_command
+        self.tool_background = False    # --tool-background: Bash's run_in_background
+        self.stall_after_tool = False   # --stall-after-tool: a tool_result gets no reply
         self.turns = 0
         self.rooms = {}             # room -> [Peer]
         self.replies = {}           # room -> [final answer text]
@@ -148,7 +154,7 @@ class State:
             "approvals_answered": 0, "mcp_calls": 0, "agast_calls": 0,
             "history_calls": 0, "whoami_calls": 0, "login_calls": 0,
             "api_mcp_tool_use": 0, "mcp_tool_calls": 0, "api_mcp_tool_offered": 0,
-            "silent_accepts": 0,
+            "silent_accepts": 0, "api_stalled": 0,
         }
         self.tool_names = []        # the tools the last Messages request offered
 
@@ -246,7 +252,14 @@ def script(state, body):
     call = {"type": "tool_use", "id": "%s%d" % (TOOL_ID_PREFIX, n), "name": BASH_TOOL,
             "input": {"command": tool_command(state, n),
                       "description": "standin turn %d" % n}}
+    if state.tool_background:
+        call["input"]["run_in_background"] = True
     return [call], "tool_use"
+
+
+def answers_a_tool(body):
+    """Whether a Messages request's last message carries a tool_result."""
+    return any(b.get("type") == "tool_result" for b in blocks_of(last_message(body)))
 
 
 def tool_command(state, n):
@@ -766,6 +779,8 @@ class Handler(BaseHTTPRequestHandler):
             state.bump("api_errors")
             return self.reply(400, {"type": "error", "error": {
                 "type": "invalid_request_error", "message": "messages: expected a list"}})
+        if state.stall_after_tool and answers_a_tool(body):
+            return self.stall()
         names = [t.get("name", "") for t in body.get("tools") or [] if isinstance(t, dict)]
         with state.lock:
             state.tool_names = names
@@ -795,6 +810,22 @@ class Handler(BaseHTTPRequestHandler):
             text = event_stream(msg_id, model, blocks, stop, usage)
             return self.reply(200, text, "text/event-stream; charset=utf-8", extra)
         self.reply(200, message_json(msg_id, model, blocks, stop, usage), extra=extra)
+
+    def stall(self):
+        """Say nothing, until the client goes or STALL_S passes: a steven
+        waiting on it is silent, and adele's hung limit stops it."""
+        self.state.bump("api_stalled")
+        self.close_connection = True
+        self.connection.settimeout(1.0)
+        until = time.monotonic() + STALL_S
+        while time.monotonic() < until:
+            try:
+                if not self.connection.recv(1):
+                    return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
 
     def mcp(self, counter):
         self.state.bump(counter)
@@ -1298,6 +1329,13 @@ def run_failure_knobs_test():
         pass
     conn.close()
     assert state.stats["silent_accepts"] == 1, state.stats
+    state.tool_background = True
+    blocks, _ = script(state, {"messages": [{"role": "user", "content": "go"}]})
+    assert blocks[0]["input"].get("run_in_background") is True, blocks
+    result = {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": blocks[0]["id"], "content": "started"}]}]}
+    assert answers_a_tool(result), result
+    assert not answers_a_tool({"messages": [{"role": "user", "content": "go"}]})
     print("self-test: failure knobs PASS")
 
 
@@ -1325,6 +1363,10 @@ def main():
                         help="realistic: seconds an idle connection is kept (30)")
     parser.add_argument("--tool-command", default=TOOL_COMMAND,
                         help="the Bash command each turn runs; {n} is the turn's number")
+    parser.add_argument("--tool-background", action="store_true",
+                        help="each turn's Bash call runs in the background")
+    parser.add_argument("--stall-after-tool", action="store_true",
+                        help="a request carrying a tool_result is never answered")
     parser.add_argument("--silent-port-file",
                         help="also listen on a port that accepts and never answers; write it here")
     parser.add_argument("--self-test", action="store_true")
@@ -1335,6 +1377,8 @@ def main():
         parser.error("--cert and --key are required")
     server = make_server(args.cert, args.key, args.port, Log(args.log), args.approve,
                          args.realistic, args.idle, args.tool_command)
+    Handler.state.tool_background = args.tool_background
+    Handler.state.stall_after_tool = args.stall_after_tool
     port = server.server_address[1]
     if args.silent_port_file:
         write_port(args.silent_port_file, silent_listener(Handler.state))
