@@ -1,44 +1,65 @@
-# refs/store: one `.git` directory's refs, read and written.
+# refs/store: the refs one worktree sees, read and written.
 #
-# A direct ref is written to `<ref>.lock` with `O_EXCL` through a confined
-# root and renamed over the ref, so two writers cannot interleave, a reader
-# never sees a partial value, and a symlink planted in the repository cannot
-# redirect the write. Loose refs win over `packed-refs`; a delete removes the
-# loose file and the reflog and rewrites the packed file without the entry.
+# A repository's worktrees share its branches, tags and `packed-refs`, and
+# each has its own `HEAD`, pseudo-refs and `refs/bisect/`, `refs/worktree/`
+# and `refs/rewritten/`. The store holds both directories and picks one by
+# the ref's name, so a caller names a ref and never a directory.
+#
+# Every read and write is confined to the store and every write goes
+# through a lock file (lib/refs/files.ritz). Loose refs win over
+# `packed-refs`; a delete removes the loose file and the reflog and rewrites
+# the packed file without the entry.
 
-import ritzlib.cmp { Ordering }
-import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
-import ritzlib.datetime { GitDate }
+import ritzlib.confined { ConfinedRoot }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, O_RDONLY }
+import ritzlib.fd { Fd }
 import ritzlib.fs {
-    discard_file, is_dir, is_file, is_symlink, list_dir, path_dirname, path_join, read_file,
-    rename, unlink,
+    discard_file,
+    is_dir,
+    is_file,
+    is_symlink,
+    list_dir,
+    path_dirname,
+    path_join,
+    read_file,
+    rename,
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sort { sort }
 import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.datefmt { DateFormat }
 import lib.object.id { HashKind, ObjectId }
-import lib.refs.error { RefError, require_ref_name }
-import lib.refs.name { is_valid_ref_name }
-import lib.refs.packed { RefRecord, filter_packed_refs, parse_packed_refs }
+import lib.refs.clash { loose_clash, packed_clash }
+import lib.refs.error { RefError, RefStorage, require_ref_name }
+import lib.refs.files {
+    REF_DIR_MODE,
+    REF_FILE_MODE,
+    LOCK_SUFFIX,
+    confine_under,
+    confined,
+    lock_error,
+    read_under,
+    unlink_if_present,
+    with_suffix,
+    write_locked,
+}
+import lib.refs.name { HEAD_NAME, REFS_PREFIX, is_valid_ref_name }
+import lib.refs.packed { PackedRefs, RefRecord, filter_packed_refs, parse_packed_refs }
+import lib.refs.reflog { LOGS_DIR, ReflogEntry, reflog_line, reflog_rel, reflog_text_ids }
 
 # DESIGN.md §4: how many symbolic refs a resolution may follow.
 pub const MAX_SYMREF_DEPTH: i64 = 5
 
-const HEAD_NAME: StrView = "HEAD"
 const HEAD_PREFIX: StrView = "ref: "
 const REFS_DIR: StrView = "refs"
-const LOGS_DIR: StrView = "logs"
-const PACKED_REFS: StrView = "packed-refs"
-const LOCK_SUFFIX: StrView = ".lock"
 
-const DIR_MODE: i32 = 493        # 0755
-const FILE_MODE: i32 = 420       # 0644
+# The namespaces under `refs/` that each worktree has its own of.
+const OWN_NAMESPACES: []StrView = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+const PACKED_REFS: StrView = "packed-refs"
 
 # What a ref file holds: a direct object ID, or the name of another ref.
 pub enum RefValue
@@ -50,43 +71,76 @@ pub enum HeadValue
     Detached(ObjectId)
     Symbolic(String)        # owned
 
-# One reflog line's identity and when it happened. The text views borrow the
-# caller's buffers and must outlive the append call.
-pub struct ReflogEntry
-    ident: StrView          # `Name <email>`, exactly as git writes it
-    date: GitDate           # the instant and offset; git's `<seconds> <+hhmm>`
-    message: StrView
+# A ref that holds an object, under its real name.
+pub struct NamedRef
+    name: String            # the ref itself: what a symbolic ref led to
+    id: ObjectId
 
-# One resolution step: the commit, no ref at all, or the ref to follow.
-enum Step
-    Done(ObjectId)
-    Missing
-    Follow(String)
+# Where a chain of loose refs ends.
+enum LooseEnd
+    At(String, ObjectId)    # at a loose ref, by name, that holds an ID
+    NotLoose(String)        # at a name with no loose file: a packed ref, or none
 
-# The refs of one `.git` directory.
+# The refs one worktree sees.
 pub struct RefStore
-    git_dir: String         # owned; the `.git` directory
+    git_dir: String         # owned; the worktree's own refs: `HEAD` and its kind
+    common_dir: String      # owned; the refs every worktree shares, and `packed-refs`
     kind: HashKind
 
+# True for a ref each worktree has its own of: `HEAD` and the other names
+# git writes in capitals outside `refs/` (`ORIG_HEAD`), and everything under
+# `refs/bisect/`, `refs/worktree/` and `refs/rewritten/`. Every other ref is
+# shared by all the worktrees of a repository.
+pub fn is_per_worktree_ref(name: StrView) -> bool
+    if not name.starts_with(REFS_PREFIX)
+        return is_root_ref_name(name)
+    for namespace in OWN_NAMESPACES
+        if name.starts_with(namespace)
+            return true
+    false
+
+# True for a name of capitals, `-` and `_` only, as git spells a ref outside
+# `refs/`.
+fn is_root_ref_name(name: StrView) -> bool
+    for b in name
+        if not ('A' <= b <= 'Z') and b != '-' and b != '_'
+            return false
+    not name.is_empty()
+
 impl RefStore
-    # Open the refs under `git_dir` (the `.git` directory).
+    # Open the refs of a repository whose only directory is `git_dir`: a
+    # main worktree's `.git`.
     pub fn open(git_dir: StrView, kind: HashKind) -> RefStore
-        RefStore { git_dir: string_from(git_dir), kind: kind }
+        RefStore.open_shared(git_dir, git_dir, kind)
+
+    # Open the refs a worktree sees: its own under `git_dir`, the ones it
+    # shares with the repository's other worktrees under `common_dir`.
+    pub fn open_shared(git_dir: StrView, common_dir: StrView, kind: HashKind) -> RefStore
+        RefStore {
+            git_dir: string_from(git_dir),
+            common_dir: string_from(common_dir),
+            kind: kind
+        }
 
     # The hash kind this store records object IDs with.
     pub fn hash_kind(self: @RefStore) -> HashKind
         self.kind
 
-    # The `.git` directory these refs live in.
-    pub fn git_dir(self: @RefStore) -> StrView
-        self.git_dir.as_view()
+    # The directory that holds `name` and its reflog: the worktree's own for
+    # a per-worktree ref, the shared one for every other.
+    fn home(self: @RefStore, name: StrView) -> StrView
+        if is_per_worktree_ref(name) then self.git_dir.as_view() else self.common_dir.as_view()
+
+    # True when the worktree's own refs are apart from the shared ones.
+    fn is_linked(self: @RefStore) -> bool
+        not self.git_dir.eq_string(@self.common_dir)
 
     # The value a loose ref file holds, or None when it does not exist.
     # Err(InvalidName) for a name git would not accept, Err(NotARef) for a
     # file that is neither an object ID nor a symbolic ref.
     pub fn read_loose(self: @RefStore, name: StrView) -> Result<Option<RefValue>, RefError>
         require_ref_name(name)?
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.home(name))?
         let text: String = match read_under(@root, name)?
             Some(value) => value
             None => return Ok(None)
@@ -95,23 +149,62 @@ impl RefStore
     # Every record in `packed-refs`, peeled lines included, in file order.
     # Err(CorruptPackedRefs) names the first line that does not parse.
     pub fn read_packed(self: @RefStore) -> Result<Vec<RefRecord>, RefError>
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.common_dir.as_view())?
         let text: String = match read_under(@root, PACKED_REFS)?
             Some(value) => value
             None => return Ok(vec_new<RefRecord>())
         parse_packed_refs(text.as_view(), self.kind)
 
+    # The packed refs as the file holds them now, for `resolve_in`. What
+    # the store writes afterwards is not in them.
+    pub fn packed(self: @RefStore) -> Result<PackedRefs, RefError>
+        Ok(PackedRefs.of(self.read_packed()?))
+
     # The commit `name` names, following symbolic refs; None for a ref that
     # does not exist (an unborn branch). Loose wins over packed.
     pub fn resolve(self: @RefStore, name: StrView) -> Result<Option<ObjectId>, RefError>
+        match self.follow_loose(name)?
+            At(_, id) => Ok(Some(id))
+            NotLoose(last) => self.packed_id(last.as_view())
+
+    # As `resolve`, with a ref that has no loose file looked up in `packed`
+    # and not in the file: for a caller that resolves many names.
+    pub fn resolve_in(
+        self: @RefStore,
+        packed: @PackedRefs,
+        name: StrView
+    ) -> Result<Option<ObjectId>, RefError>
+        match self.follow_loose(name)?
+            At(_, id) => Ok(Some(id))
+            NotLoose(last) => Ok(packed.id_of(last.as_view()))
+
+    # As `resolve_in`, and naming the ref that holds the commit: `name`
+    # itself, or the ref a symbolic one leads to.
+    pub fn resolve_named(
+        self: @RefStore,
+        packed: @PackedRefs,
+        name: StrView
+    ) -> Result<Option<NamedRef>, RefError>
+        match self.follow_loose(name)?
+            At(real, id) => Ok(Some(NamedRef { name: real, id: id }))
+            NotLoose(last) =>
+                match packed.id_of(last.as_view())
+                    Some(id) => Ok(Some(NamedRef { name: last, id: id }))
+                    None => Ok(None)
+
+    # Follow `name` through loose symbolic refs to the loose ref that holds
+    # an ID, or to the first name that has no loose file.
+    fn follow_loose(self: @RefStore, name: StrView) -> Result<LooseEnd, RefError>
         var current: String = string_from(name)
         var depth: i64 = 0
         loop
             require_ref_name(current.as_view())?
-            match self.step(current.as_view())?
-                Done(id) => return Ok(Some(id))
-                Missing => return Ok(None)
-                Follow(target) =>
+            let value: RefValue = match self.read_loose(current.as_view())?
+                Some(found) => found
+                None => return Ok(LooseEnd.NotLoose(current))
+            match value
+                Direct(id) => return Ok(LooseEnd.At(current, id))
+                Symbolic(target) =>
                     depth += 1
                     if depth > MAX_SYMREF_DEPTH
                         return Err(RefError.SymrefTooDeep)
@@ -120,7 +213,7 @@ impl RefStore
     # What `HEAD` holds: a detached object ID or the branch name it points
     # at. An unborn branch is Symbolic, not an error.
     pub fn read_head(self: @RefStore) -> Result<HeadValue, RefError>
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.git_dir.as_view())?
         let text: String = match read_under(@root, HEAD_NAME)?
             Some(value) => value
             None => return Err(RefError.Io(Errno.NoEnt))
@@ -143,17 +236,17 @@ impl RefStore
                 text.push('\n')
             HeadValue.Detached(id) =>
                 text = id_line(id)
-        let root: ConfinedRoot = self.confined()?
-        self.write_locked(@root, HEAD_NAME, text.as_view())
+        write_locked(self.git_dir.as_view(), HEAD_NAME, text.as_view())
 
     # Every ref as `for-each-ref` lists them: loose refs (resolved through
     # symbolic refs) and packed refs the loose tree does not shadow, sorted
-    # by name. A loose file git would not accept as a ref name is skipped.
+    # by name. A loose file git would not accept as a ref name is skipped,
+    # and so is another worktree's own ref.
     pub fn list(self: @RefStore) -> Result<Vec<RefRecord>, RefError>
         var records: Vec<RefRecord> = vec_new<RefRecord>()
-        let refs_dir: String = path_join(self.git_dir.as_view(), REFS_DIR)
-        if is_dir(refs_dir.as_view())
-            self.walk_loose(refs_dir.as_view(), REFS_DIR, @&records)?
+        self.list_loose(self.common_dir.as_view(), @&records)?
+        if self.is_linked()
+            self.list_loose(self.git_dir.as_view(), @&records)?
         let packed: Vec<RefRecord> = self.read_packed()?
         for i in 0..packed.len()
             let name: StrView = packed[i].name.as_view()
@@ -163,13 +256,28 @@ impl RefStore
                     id: packed[i].id,
                     peeled: packed[i].peeled
                 })
-        sort_records(@&records)
+        sort<RefRecord>(@&records)
         Ok(records)
 
-    # Every ID the reflogs under `logs/` name, old and new value of each
-    # entry, the zero ID left out: the roots `git fsck` takes from reflogs.
-    # No `logs` directory names none. A line too short to hold two IDs, or
-    # whose IDs do not parse, is skipped, as git skips it.
+    # The worktree's own refs under `refs/` (`refs/bisect/`, `refs/worktree/`
+    # and `refs/rewritten/`), sorted by name: the part of `list` that no
+    # other worktree's store reports.
+    pub fn list_own(self: @RefStore) -> Result<Vec<RefRecord>, RefError>
+        var records: Vec<RefRecord> = vec_new<RefRecord>()
+        for namespace in OWN_NAMESPACES
+            let prefix: StrView = namespace.take(namespace.len - 1)
+            let dir: String = path_join(self.git_dir.as_view(), prefix)
+            if is_dir(dir.as_view())
+                self.walk_loose(self.git_dir.as_view(), dir.as_view(), prefix, @&records)?
+        sort<RefRecord>(@&records)
+        Ok(records)
+
+    # Every ID the reflogs in the worktree's own directory name, old and new
+    # value of each entry, the zero ID left out: the roots `git fsck` takes
+    # from one worktree's reflogs. A main worktree's directory holds the
+    # shared refs' logs as well as `HEAD`'s; a linked one's holds its own
+    # only. No `logs` directory names none. A line too short to hold two IDs,
+    # or whose IDs do not parse, is skipped, as git skips it.
     pub fn reflog_ids(self: @RefStore) -> Result<Vec<ObjectId>, RefError>
         var out: Vec<ObjectId> = vec_new<ObjectId>()
         let logs: String = path_join(self.git_dir.as_view(), LOGS_DIR)
@@ -182,7 +290,7 @@ impl RefStore
     pub fn read_reflog(self: @RefStore, name: StrView) -> Result<Option<String>, RefError>
         if not name.eq(HEAD_NAME)
             require_ref_name(name)?
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.home(name))?
         let rel: String = reflog_rel(name)
         read_under(@root, rel.as_view())
 
@@ -209,6 +317,9 @@ impl RefStore
     # accepts any value, a zero ID requires the ref not to exist, any other
     # ID requires it to match. The write is `<ref>.lock`, fsync, rename.
     # `log`, when given, appends a reflog line after the ref moves.
+    #
+    # Err(NameTaken) for a new ref whose name runs into an existing ref's,
+    # as git refuses it.
     pub fn update(
         self: @RefStore,
         name: StrView,
@@ -217,11 +328,12 @@ impl RefStore
         log: Option<ReflogEntry>
     ) -> Result<(), RefError>
         require_ref_name(name)?
+        self.refuse_loose_clash(name)?
         let lock: String = self.lock_path(name)
         var file: Fd = self.acquire_lock(name)?
         defer file.close()
         defer discard_file(lock.as_view())
-        let current: Option<ObjectId> = self.current_direct(name)?
+        let current: Option<ObjectId> = self.current_or_free(name)?
         check_old_value(current, old)?
         let line: String = id_line(new)
         match file.write_all(line.as_view().as_bytes())
@@ -253,7 +365,7 @@ impl RefStore
         check_old_value(current, old)?
         let path: String = self.ref_path(name)
         unlink_if_present(path.as_view())?
-        let log: String = path_join(self.git_dir.as_view(), reflog_rel(name).as_view())
+        let log: String = path_join(self.home(name), reflog_rel(name).as_view())
         unlink_if_present(log.as_view())?
         self.remove_from_packed(name)
 
@@ -275,7 +387,7 @@ impl RefStore
             None => return Err(RefError.Missing)
         let path: String = self.ref_path(name)
         unlink_if_present(path.as_view())?
-        let log: String = path_join(self.git_dir.as_view(), reflog_rel(name).as_view())
+        let log: String = path_join(self.home(name), reflog_rel(name).as_view())
         unlink_if_present(log.as_view())
 
     # Rename the direct ref `old` to `new`. Its reflog moves with it and
@@ -296,17 +408,16 @@ impl RefStore
         let taken: Option<ObjectId> = self.current_direct(new)?
         if taken.is_some()
             return Err(RefError.Exists)
-        let root: ConfinedRoot = self.confined()?
-        let old_log: String = reflog_rel(old)
-        let history: Option<String> = read_under(@root, old_log.as_view())?
+        let history: Option<String> = self.read_reflog(old)?
         self.delete(old, Some(tip))?
         match history
             Some(text) =>
                 let new_log: String = reflog_rel(new)
-                match root.mkdir_all(path_dirname(new_log.as_view()), DIR_MODE)
+                let root: ConfinedRoot = confined(self.home(new))?
+                match root.mkdir_all(path_dirname(new_log.as_view()), REF_DIR_MODE)
                     Ok(_) => pass
                     Err(ce) => return Err(confine_under(ce))
-                self.write_locked(@root, new_log.as_view(), text.as_view())?
+                write_locked(self.home(new), new_log.as_view(), text.as_view())?
             None => pass
         self.update(new, tip, Some(ObjectId.zero(self.kind)), None)?
         self.append_reflog(new, Some(tip), tip, entry)?
@@ -319,11 +430,10 @@ impl RefStore
         if not name.eq(HEAD_NAME)
             require_ref_name(name)?
         require_ref_name(target)?
-        let root: ConfinedRoot = self.confined()?
         var text: String = string_from(HEAD_PREFIX)
         text.push_str(target)
         text.push('\n')
-        self.write_locked(@root, name, text.as_view())
+        write_locked(self.home(name), name, text.as_view())
 
     # Append one line to `logs/<name>`: `<old> <new> <ident> <time> <tz>\t<message>`.
     # `old` None writes the zero ID git uses for a new ref. `name` may be
@@ -343,9 +453,9 @@ impl RefStore
             Ok(text) => text
             Err(e) => return Err(RefError.BadDate(e))
         let rel: String = reflog_rel(name)
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.home(name))?
         let parent: StrView = path_dirname(rel.as_view())
-        match root.mkdir_all(parent, DIR_MODE)
+        match root.mkdir_all(parent, REF_DIR_MODE)
             Ok(_) => pass
             Err(ce) => return Err(confine_under(ce))
         var text: String = match read_under(@root, rel.as_view())?
@@ -353,27 +463,7 @@ impl RefStore
             None => string_new()
         let line: String = reflog_line(self.kind, old, new, entry, stamp.as_view())
         text.push_str(line.as_view())
-        self.write_locked(@root, rel.as_view(), text.as_view())
-
-    # Open the `.git` directory as a confined root. Every ref path is then
-    # walked relative to it with O_NOFOLLOW, so a symlink planted in the
-    # repository cannot redirect a read or a write outside `.git`.
-    fn confined(self: @RefStore) -> Result<ConfinedRoot, RefError>
-        match confined_root_open(self.git_dir.as_view())
-            Ok(root) => Ok(root)
-            Err(e) => Err(RefError.Io(e))
-
-    # One resolution step for `name`.
-    fn step(self: @RefStore, name: StrView) -> Result<Step, RefError>
-        match self.read_loose(name)?
-            Some(value) =>
-                match value
-                    Direct(id) => Ok(Step.Done(id))
-                    Symbolic(target) => Ok(Step.Follow(target))
-            None =>
-                match self.packed_id(name)?
-                    Some(id) => Ok(Step.Done(id))
-                    None => Ok(Step.Missing)
+        write_locked(self.home(name), rel.as_view(), text.as_view())
 
     # The value of a direct ref under `name`: the loose file, or the packed
     # entry when there is no loose file. A symbolic loose ref is
@@ -394,6 +484,37 @@ impl RefStore
                 return Ok(Some(records[i].id))
         Ok(None)
 
+    # Err(NameTaken) when `name` cannot be a ref beside the loose refs there
+    # are (lib/refs/clash.ritz). A ref that has a file of its own has no
+    # such neighbour, so nothing more is read for it.
+    fn refuse_loose_clash(self: @RefStore, name: StrView) -> Result<(), RefError>
+        if self.loose_exists(name)
+            return Ok(())
+        match loose_clash(self.home(name), name)?
+            Some(existing) =>
+                Err(RefError.NameTaken(existing, string_from(name), RefStorage.Loose))
+            None => Ok(())
+
+    # The ID the ref `name` holds, for a write to it; Ok(None) for a ref
+    # that is free to be made. Err(NameTaken) for one that does not exist
+    # and cannot be made beside a packed ref; `packed-refs` is read once
+    # for both answers.
+    fn current_or_free(self: @RefStore, name: StrView) -> Result<Option<ObjectId>, RefError>
+        match self.read_loose(name)?
+            Some(value) =>
+                match value
+                    Direct(id) => return Ok(Some(id))
+                    Symbolic(_) => return Err(RefError.SymbolicRef)
+            None => pass
+        let records: Vec<RefRecord> = self.read_packed()?
+        for i in 0..records.len()
+            if records[i].name.as_view().eq(name)
+                return Ok(Some(records[i].id))
+        match packed_clash(@records, name)
+            Some(existing) =>
+                Err(RefError.NameTaken(existing, string_from(name), RefStorage.Packed))
+            None => Ok(None)
+
     # True when a loose ref file exists at `name` (even a dangling symref).
     fn loose_exists(self: @RefStore, name: StrView) -> bool
         let path: String = self.ref_path(name)
@@ -401,66 +522,50 @@ impl RefStore
 
     # The full path of a loose ref.
     fn ref_path(self: @RefStore, name: StrView) -> String
-        path_join(self.git_dir.as_view(), name)
+        path_join(self.home(name), name)
 
     # The full path of a ref's lock file.
     fn lock_path(self: @RefStore, name: StrView) -> String
-        path_join(self.git_dir.as_view(), with_suffix(name, LOCK_SUFFIX).as_view())
+        path_join(self.home(name), with_suffix(name, LOCK_SUFFIX).as_view())
 
     # Create `<ref>.lock` exclusively under the confined root and return it
     # for writing. Err(Locked) when one already exists: another writer, or a
     # stale lock the caller must remove.
     fn acquire_lock(self: @RefStore, name: StrView) -> Result<Fd, RefError>
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.home(name))?
         let parent: StrView = path_dirname(name)
-        match root.mkdir_all(parent, DIR_MODE)
+        match root.mkdir_all(parent, REF_DIR_MODE)
             Ok(_) => pass
             Err(ce) => return Err(confine_under(ce))
         let rel: String = with_suffix(name, LOCK_SUFFIX)
-        match root.create_new(rel.as_view(), FILE_MODE)
+        match root.create_new(rel.as_view(), REF_FILE_MODE)
             Ok(file) => Ok(file)
             Err(ce) => Err(lock_error(ce))
-
-    # Write `text` to `rel` under `root` through `<rel>.lock`, fsync, rename.
-    fn write_locked(
-        self: @RefStore,
-        root: @ConfinedRoot,
-        rel: StrView,
-        text: StrView
-    ) -> Result<(), RefError>
-        let lock_rel: String = with_suffix(rel, LOCK_SUFFIX)
-        var file: Fd = match root.create_new(lock_rel.as_view(), FILE_MODE)
-            Ok(value) => value
-            Err(ce) => return Err(lock_error(ce))
-        let lock_path: String = path_join(self.git_dir.as_view(), lock_rel.as_view())
-        defer file.close()
-        defer discard_file(lock_path.as_view())
-        match file.write_all(text.as_bytes())
-            Ok(_) => pass
-            Err(e) => return Err(RefError.Io(e))
-        match file.fsync()
-            Ok(_) => pass
-            Err(e) => return Err(RefError.Io(e))
-        let path: String = path_join(self.git_dir.as_view(), rel)
-        match rename(lock_path.as_view(), path.as_view())
-            Ok(_) => Ok(())
-            Err(e) => Err(RefError.Io(e))
 
     # Remove `name`'s entry and its peeled line from `packed-refs`, rewriting
     # the file when it is there. A missing or unaffected file is left alone.
     fn remove_from_packed(self: @RefStore, name: StrView) -> Result<(), RefError>
-        let root: ConfinedRoot = self.confined()?
+        let root: ConfinedRoot = confined(self.common_dir.as_view())?
         let text: String = match read_under(@root, PACKED_REFS)?
             Some(value) => value
             None => return Ok(())
         let filtered: String = filter_packed_refs(text.as_view(), name)
         if filtered.len() == text.len()
             return Ok(())
-        self.write_locked(@root, PACKED_REFS, filtered.as_view())
+        write_locked(self.common_dir.as_view(), PACKED_REFS, filtered.as_view())
 
-    # Append the loose refs under `dir`, whose names are `prefix`/relative.
+    # Append the loose refs `home`/refs holds for this worktree.
+    fn list_loose(self: @RefStore, home: StrView, out: @&Vec<RefRecord>) -> Result<(), RefError>
+        let refs_dir: String = path_join(home, REFS_DIR)
+        if is_dir(refs_dir.as_view())
+            self.walk_loose(home, refs_dir.as_view(), REFS_DIR, out)?
+        Ok(())
+
+    # Append the loose refs under `dir`, a directory of `home` whose refs
+    # are named `prefix`/relative.
     fn walk_loose(
         self: @RefStore,
+        home: StrView,
         dir: StrView,
         prefix: StrView,
         out: @&Vec<RefRecord>
@@ -469,13 +574,16 @@ impl RefStore
             Ok(value) => value
             Err(e) => return Err(RefError.Io(e))
         for i in 0..names.len()
-            self.visit_entry(dir, prefix, names[i].as_view(), out)?
+            self.visit_entry(home, dir, prefix, names[i].as_view(), out)?
         Ok(())
 
     # Append the ref at `dir`/`name` when it is a plain file with a valid
-    # name; recurse into a real directory and skip a symlink.
+    # name that `home` is the home of; recurse into a real directory and
+    # skip a symlink. The shared directory's `refs/bisect/` is the main
+    # worktree's own, which a linked worktree does not see.
     fn visit_entry(
         self: @RefStore,
+        home: StrView,
         dir: StrView,
         prefix: StrView,
         name: StrView,
@@ -486,37 +594,18 @@ impl RefStore
             return Ok(())
         let full: String = path_join(prefix, name)
         if is_dir(child.as_view())
-            return self.walk_loose(child.as_view(), full.as_view(), out)
+            return self.walk_loose(home, child.as_view(), full.as_view(), out)
         if not is_file(child.as_view())
             return Ok(())
         if not is_valid_ref_name(full.as_view())
+            return Ok(())
+        if not self.home(full.as_view()).eq(home)
             return Ok(())
         match self.resolve(full.as_view())?
             Some(id) =>
                 out.push(RefRecord { name: string_from(full.as_view()), id: id, peeled: None })
             None => pass
         Ok(())
-
-# Add the old and new ID of each `<old> <new> ...` line in `text`.
-fn reflog_text_ids(text: StrView, kind: HashKind, out: @&Vec<ObjectId>)
-    let hex: i64 = kind.hex_len()
-    var rest: StrView = text
-    while not rest.is_empty()
-        let end: i64 = rest.find_byte('\n')
-        let line: StrView = rest.take(end)
-        rest = if end >= rest.len then "" else rest.skip(end + 1)
-        if line.len < 2 * hex + 1
-            continue
-        reflog_id(line.take(hex), out)
-        reflog_id(line.skip(hex + 1).take(hex), out)
-
-# Add the ID `text` names, unless it is not one or is the zero ID.
-fn reflog_id(text: StrView, out: @&Vec<ObjectId>)
-    match ObjectId.parse(text)
-        Ok(id) =>
-            if not id.is_zero()
-                out.push(id)
-        Err(_) => pass
 
 # Parse one loose ref file: `ref: <name>` or an object ID, trailing
 # whitespace ignored.
@@ -532,79 +621,6 @@ fn parse_ref_file(text: StrView, kind: HashKind) -> Result<RefValue, RefError>
     if id.kind() != kind
         return Err(RefError.NotARef)
     Ok(RefValue.Direct(id))
-
-# A ConfinedRoot refusal as a ref failure.
-fn confine_under(e: ConfineError) -> RefError
-    match e
-        Io(err) => RefError.Io(err)
-        NoMem => RefError.Io(Errno.NoMem)
-        Absolute | Escape | Empty | Nul | Denied | Symlink | TooLong => RefError.UnsafePath
-
-# A refusal while creating a lock file: an existing name is Locked.
-fn lock_error(e: ConfineError) -> RefError
-    match e
-        Io(err) =>
-            match err
-                Errno.Exist => RefError.Locked
-                _ => RefError.Io(err)
-        NoMem => RefError.Io(Errno.NoMem)
-        Absolute | Escape | Empty | Nul | Denied | Symlink | TooLong => RefError.UnsafePath
-
-# Open the file at `rel` under `root`, or None when it does not exist.
-fn open_under(root: @ConfinedRoot, rel: StrView) -> Result<Option<Fd>, RefError>
-    match root.open_file(rel, O_RDONLY)
-        Ok(file) => Ok(Some(file))
-        Err(ce) => open_refusal(ce)
-
-# The `open_file` refusal as a read: a missing file is None, an unsafe path
-# or an I/O failure is the Err.
-fn open_refusal(ce: ConfineError) -> Result<Option<Fd>, RefError>
-    match ce
-        Io(err) =>
-            match err
-                Errno.NoEnt => Ok(None)
-                Errno.NotDir => Ok(None)
-                _ => Err(RefError.Io(err))
-        NoMem => Err(RefError.Io(Errno.NoMem))
-        Absolute | Escape | Empty | Nul | Denied | Symlink | TooLong =>
-            Err(RefError.UnsafePath)
-
-# The whole text at `rel` under `root`, or None when it does not exist: a
-# missing name, a name below a file, or a directory.
-fn read_under(root: @ConfinedRoot, rel: StrView) -> Result<Option<String>, RefError>
-    var file: Fd = match open_under(root, rel)?
-        Some(value) => value
-        None => return Ok(None)
-    defer file.close()
-    var text: String = string_new()
-    match file.read_to_end(@&text)
-        Ok(_) => Ok(Some(text))
-        Err(e) =>
-            match e
-                Errno.IsDir => Ok(None)
-                _ => Err(RefError.Io(e))
-
-# `base` with `suffix` appended, in one owned String.
-fn with_suffix(base: StrView, suffix: StrView) -> String
-    var out: String = string_with_cap(base.len + suffix.len)
-    out.push_str(base)
-    out.push_str(suffix)
-    out
-
-# Order records by name with an in-place insertion sort. ritzlib's `sort_by`
-# copies its elements, which a record with an owned name cannot do; `swap`
-# moves them. Ref counts are small, so the quadratic cost is irrelevant.
-fn sort_records(records: @&Vec<RefRecord>)
-    let n: i64 = records.len()
-    for i in 1..n
-        var j: i64 = i
-        while j > 0 and cmp_ref_record(@records[j], @records[j - 1]) == Ordering.Less
-            records.swap(j, j - 1)
-            j -= 1
-
-# Compare two records by name.
-fn cmp_ref_record(a: @RefRecord, b: @RefRecord) -> Ordering
-    a.name.as_view().cmp(b.name.as_view())
 
 # Enforce `old` against the value a ref currently holds.
 fn check_old_value(current: Option<ObjectId>, old: Option<ObjectId>) -> Result<(), RefError>
@@ -629,46 +645,3 @@ fn id_line(id: ObjectId) -> String
     out.push_str(hex.as_view())
     out.push('\n')
     out
-
-# `logs/<name>`, or `logs/HEAD`.
-fn reflog_rel(name: StrView) -> String
-    var out: String = string_from(LOGS_DIR)
-    out.push('/')
-    out.push_str(name)
-    out
-
-# One reflog line: `<old> <new> <ident> <stamp>\t<message>`, where `stamp` is
-# git's `<seconds> <+hhmm>` form, already formatted by `DateFormat.Raw`.
-fn reflog_line(
-    kind: HashKind,
-    old: Option<ObjectId>,
-    new: ObjectId,
-    entry: @ReflogEntry,
-    stamp: StrView
-) -> String
-    let old_hex: String = match old
-        Some(id) => id.to_hex()
-        None => zero_hex(kind)
-    let new_hex: String = new.to_hex()
-    let old_view: StrView = old_hex.as_view()
-    let new_view: StrView = new_hex.as_view()
-    var out: String = string_new()
-    format_into(@&out, "{old_view} {new_view} {entry.ident} ")
-    format_into(@&out, "{stamp}\t{entry.message}\n")
-    out
-
-# `hex_len` zero digits: the old value of a ref being created.
-fn zero_hex(kind: HashKind) -> String
-    var out: String = string_with_cap(kind.hex_len())
-    for _ in 0..kind.hex_len()
-        out.push('0')
-    out
-
-# Delete the file at `path`; one that is already gone is not an error.
-fn unlink_if_present(path: StrView) -> Result<(), RefError>
-    match unlink(path)
-        Ok(_) => Ok(())
-        Err(e) =>
-            match e
-                Errno.NoEnt => Ok(())
-                _ => Err(RefError.Io(e))

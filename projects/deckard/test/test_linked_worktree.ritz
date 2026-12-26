@@ -1,0 +1,273 @@
+# test/test_linked_worktree.ritz - deckard run inside a linked worktree.
+#
+# git links a worktree to a deckard repository and to a git control with the
+# same history. Each case then runs one command in both worktrees, deckard in
+# ours and git in theirs, and compares what it printed and what git reads
+# back: the worktree's own files (`HEAD`, its index, its reflog) and the
+# files it shares with the main worktree (branches, tags, objects, config).
+
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_contains, buf_eq }
+
+import test.support.linked { Linked, linked_with_history, main_untouched }
+import test.support.twin {
+    Twin,
+    commit_both,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_answer,
+    same_git_file,
+    same_result,
+    same_streams,
+    same_worktree_file,
+    write_both,
+}
+import test.support.yard {
+    Yard,
+    agree_from,
+    git_in_both,
+    link_in_both,
+    move_in_both,
+    yard_with_history,
+}
+
+# Run `args` with deckard in ours and git in theirs; both must exit 0 and
+# print the same bytes.
+[[test_helper]]
+fn same_run(twin: @Twin, args: [StrView])
+    let ours: Captured = deckard_ok(twin.ours(), args)
+    let theirs: Captured = git_ok(twin.theirs(), args)
+    assert same_streams(@ours, @theirs), "deckard prints what git prints"
+
+[[test]]
+fn test_status_in_a_linked_worktree_reads_its_own_index_and_head() -> i32
+    let linked: Linked = linked_with_history("7168linked-status")
+    write_both(@linked.side, "a.txt", "changed\n")
+    write_both(@linked.side, "new.txt", "new\n")
+    write_both(@linked.side, "staged.txt", "staged\n")
+    let add: []StrView = ["add", "staged.txt"]
+    git_both(@linked.side, @add)
+    let long: []StrView = ["status"]
+    same_run(@linked.side, @long)
+    let short: []StrView = ["status", "--short"]
+    same_run(@linked.side, @short)
+    0
+
+[[test]]
+fn test_add_and_commit_in_a_linked_worktree_move_its_branch_only() -> i32
+    let linked: Linked = linked_with_history("7168linked-commit")
+    write_both(@linked.side, "c.txt", "c\n")
+    write_both(@linked.side, "a.txt", "a changed\n")
+    let add: []StrView = ["add", "c.txt", "a.txt"]
+    deckard_ok(linked.side.ours(), @add)
+    git_ok(linked.side.theirs(), @add)
+    let stages: []StrView = ["ls-files", "-s"]
+    assert same_git_answer(@linked.side, @stages), "the worktree's own index is staged"
+    assert same_git_answer(@linked.main, @stages), "the main worktree's index is not"
+
+    let commit: []StrView = ["commit", "-m", "three"]
+    deckard_ok(linked.side.ours(), @commit)
+    git_ok(linked.side.theirs(), @commit)
+    assert same_result(@linked.side, "HEAD"), "the worktree is at git's commit"
+    assert same_git_file(@linked.side, "refs/heads/side"), "its branch moved"
+    assert same_git_file(@linked.side, "logs/refs/heads/side"), "with git's reflog line"
+    assert same_git_file(@linked.main, "refs/heads/main"), "main did not"
+    assert main_untouched(@linked.main), "the main worktree is as it was"
+    0
+
+[[test]]
+fn test_checkout_and_switch_in_a_linked_worktree_move_its_own_head() -> i32
+    let linked: Linked = linked_with_history("7168linked-switch")
+    let create: []StrView = ["checkout", "-b", "topic"]
+    same_run(@linked.side, @create)
+    assert same_git_file(@linked.side, "HEAD"), "HEAD names the new branch"
+    assert same_git_file(@linked.side, "refs/heads/topic"), "which the repository shares"
+
+    let detach: []StrView = ["switch", "--detach", "HEAD~1"]
+    same_run(@linked.side, @detach)
+    assert same_result(@linked.side, "HEAD"), "the worktree is at the parent"
+    assert same_git_file(@linked.side, "HEAD"), "HEAD is detached there"
+
+    let back: []StrView = ["switch", "side"]
+    deckard_ok(linked.side.ours(), @back)
+    git_ok(linked.side.theirs(), @back)
+    assert same_result(@linked.side, "HEAD"), "the worktree is back on its branch"
+    assert main_untouched(@linked.main), "the main worktree is as it was"
+    0
+
+[[test]]
+fn test_checkout_paths_in_a_linked_worktree_restores_from_its_index() -> i32
+    let linked: Linked = linked_with_history("7168linked-restore")
+    write_both(@linked.side, "a.txt", "scribble\n")
+    let restore: []StrView = ["checkout", "--", "a.txt"]
+    same_run(@linked.side, @restore)
+    assert same_worktree_file(@linked.side, "a.txt"), "the file is the index's again"
+    assert same_result(@linked.side, "HEAD"), "and the worktree is clean"
+    0
+
+[[test]]
+fn test_rm_in_a_linked_worktree_unstages_from_its_index() -> i32
+    let linked: Linked = linked_with_history("7168linked-rm")
+    let rm: []StrView = ["rm", "b.txt"]
+    same_run(@linked.side, @rm)
+    assert same_result(@linked.side, "HEAD"), "the path left the worktree and its index"
+    assert main_untouched(@linked.main), "the main worktree keeps the file"
+    0
+
+[[test]]
+fn test_branch_in_a_linked_worktree_writes_the_shared_refs() -> i32
+    let linked: Linked = linked_with_history("7168linked-branch")
+    let create: []StrView = ["branch", "topic"]
+    same_run(@linked.side, @create)
+    assert same_git_file(@linked.main, "refs/heads/topic"), "the main worktree sees the branch"
+    assert same_git_file(@linked.main, "logs/refs/heads/topic"), "created from `side`"
+
+    let rename: []StrView = ["branch", "-m", "renamed"]
+    same_run(@linked.side, @rename)
+    assert same_git_file(@linked.side, "HEAD"), "the worktree's HEAD follows its branch"
+    assert same_git_file(@linked.side, "logs/HEAD"), "and its own reflog records the move"
+    assert same_git_file(@linked.main, "refs/heads/renamed"), "the ref moved"
+    assert git_file_absent(linked.main.ours(), "refs/heads/side"), "the old name is gone"
+
+    let delete: []StrView = ["branch", "-d", "topic"]
+    same_run(@linked.side, @delete)
+    assert git_file_absent(linked.main.ours(), "refs/heads/topic"), "the branch is deleted"
+    assert main_untouched(@linked.main), "the main worktree is as it was"
+    0
+
+[[test]]
+fn test_tag_in_a_linked_worktree_writes_the_shared_refs_and_objects() -> i32
+    let linked: Linked = linked_with_history("7168linked-tag")
+    let light: []StrView = ["tag", "v1"]
+    same_run(@linked.side, @light)
+    assert same_git_file(@linked.main, "refs/tags/v1"), "the main worktree sees the tag"
+    let annotated: []StrView = ["tag", "-a", "-m", "release", "v2"]
+    same_run(@linked.side, @annotated)
+    assert same_git_file(@linked.main, "refs/tags/v2"), "the tag object has git's ID"
+    let read_back: []StrView = ["cat-file", "-p", "v2"]
+    assert same_git_answer(@linked.main, @read_back), "and the main worktree reads it"
+    0
+
+[[test]]
+fn test_history_commands_in_a_linked_worktree_start_at_its_head() -> i32
+    let linked: Linked = linked_with_history("7168linked-history")
+    commit_both(@linked.side, "c.txt", "c\n", "three, on side only")
+    let log: []StrView = ["log", "--oneline"]
+    same_run(@linked.side, @log)
+    let show: []StrView = ["show", "--stat"]
+    same_run(@linked.side, @show)
+    write_both(@linked.side, "a.txt", "edited\n")
+    let diff: []StrView = ["diff"]
+    same_run(@linked.side, @diff)
+    let staged: []StrView = ["add", "a.txt"]
+    git_both(@linked.side, @staged)
+    let cached: []StrView = ["diff", "--cached"]
+    same_run(@linked.side, @cached)
+    0
+
+[[test]]
+fn test_plumbing_in_a_linked_worktree_uses_the_shared_objects() -> i32
+    let linked: Linked = linked_with_history("7168linked-plumbing")
+    let head: []StrView = ["rev-parse", "HEAD"]
+    let answer: Captured = git_ok(linked.side.theirs(), @head)
+    let tip: StrView = strview_from_bytes(answer.output()).trim()
+    let kind: []StrView = ["cat-file", "-t", tip]
+    same_run(@linked.side, @kind)
+    let pretty: []StrView = ["cat-file", "-p", tip]
+    same_run(@linked.side, @pretty)
+
+    write_both(@linked.side, "blob.txt", "a new blob\n")
+    let write: []StrView = ["hash-object", "-w", "blob.txt"]
+    let ours: Captured = deckard_ok(linked.side.ours(), @write)
+    let theirs: Captured = git_ok(linked.side.theirs(), @write)
+    assert buf_eq(ours.output(), theirs.output()), "the blob has git's ID"
+    let check: []StrView = ["cat-file", "--batch-check", "--batch-all-objects"]
+    assert same_git_answer(@linked.main, @check), "the main worktree holds the same objects"
+    0
+
+[[test]]
+fn test_cat_file_reads_a_revision_from_the_worktree_it_runs_in() -> i32
+    let linked: Linked = linked_with_history("7168linked-cat-names")
+    commit_both(@linked.side, "c.txt", "c\n", "three, on side only")
+    let tag: []StrView = ["tag", "-a", "-m", "annotated", "v1"]
+    git_both(@linked.main, @tag)
+    let pretty: []StrView = ["cat-file", "-p", "HEAD"]
+    same_run(@linked.side, @pretty)
+    same_run(@linked.main, @pretty)
+    let kind: []StrView = ["cat-file", "-t", "main"]
+    same_run(@linked.side, @kind)
+    let tagged: []StrView = ["cat-file", "-t", "v1"]
+    same_run(@linked.side, @tagged)
+    let parent: []StrView = ["cat-file", "-s", "HEAD~1"]
+    same_run(@linked.side, @parent)
+    let present: []StrView = ["cat-file", "-e", "refs/heads/side"]
+    same_run(@linked.main, @present)
+
+    let unknown: []StrView = ["cat-file", "-t", "no-such-name"]
+    let ours: Captured = deckard_try(linked.side.ours(), @unknown)
+    let theirs: Captured = git_try(linked.side.theirs(), @unknown)
+    assert theirs.status.exit_code == 128, "git refuses a name of nothing"
+    assert ours.status.exit_code == 128, "and so does deckard"
+    assert same_streams(@ours, @theirs), "in git's words"
+    0
+
+[[test]]
+fn test_a_git_file_reached_through_a_link_is_followed() -> i32
+    let yard: Yard = yard_with_history("7168linked-gitlink")
+    let add: []StrView = ["worktree", "add", "-q", "../a", "side"]
+    git_in_both(@yard, @add)
+    move_in_both(@yard, "a/.git", "a/realgit")
+    link_in_both(@yard, "a/realgit", "a/.git")
+    let a: Twin = yard.beside("a")
+    let status: []StrView = ["status", "--short"]
+    assert agree_from(@yard, @a, @status, 0), "the worktree is found, and the file is untracked"
+    let branch: []StrView = ["branch"]
+    assert agree_from(@yard, @a, @branch, 0), "on its own branch"
+    0
+
+[[test]]
+fn test_config_in_a_linked_worktree_is_the_shared_file() -> i32
+    let linked: Linked = linked_with_history("7168linked-config")
+    let set: []StrView = ["config", "--set", "demo.key", "value"]
+    deckard_ok(linked.side.ours(), @set)
+    let git_set: []StrView = ["config", "demo.key", "value"]
+    git_ok(linked.side.theirs(), @git_set)
+    assert same_git_file(@linked.main, "config"), "the shared config holds the key"
+    let get: []StrView = ["config", "--get", "demo.key"]
+    same_run(@linked.side, @get)
+    let list: []StrView = ["config", "--local", "--list"]
+    same_run(@linked.side, @list)
+    0
+
+# True when a `gc` run named an object nothing reaches.
+fn says_unreachable(run: @Captured) -> bool
+    buf_contains(run.output(), "unreachable".as_bytes())
+
+[[test]]
+fn test_gc_keeps_what_only_a_linked_worktree_reaches() -> i32
+    let linked: Linked = linked_with_history("7168linked-gc")
+    # A commit only the linked worktree's detached HEAD names, loose.
+    let detach: []StrView = ["checkout", "-q", "--detach"]
+    git_both(@linked.side, @detach)
+    let commit: []StrView = ["commit", "-q", "--allow-empty", "-m", "only here"]
+    git_both(@linked.side, @commit)
+
+    let gc: []StrView = ["gc"]
+    let from_main: Captured = deckard_ok(linked.main.ours(), @gc)
+    assert not says_unreachable(@from_main), "gc from the main worktree reaches the commit"
+    let present: []StrView = ["cat-file", "-e", "HEAD"]
+    git_ok(linked.side.ours(), @present)
+    let fsck: []StrView = ["fsck", "--strict"]
+    git_ok(linked.side.ours(), @fsck)
+
+    let from_side: Captured = deckard_ok(linked.side.ours(), @gc)
+    assert not says_unreachable(@from_side), "and so does gc from the linked one"
+    git_ok(linked.side.ours(), @present)
+    git_ok(linked.main.ours(), @fsck)
+    assert same_result(@linked.side, "HEAD"), "the linked worktree is as git left it"
+    assert main_untouched(@linked.main), "and so is the main one"
+    0

@@ -1,0 +1,220 @@
+# worktree_target: the linked worktree a `<worktree>` argument names, and
+# what the worktree subcommands share: how a path under the shared directory
+# is shown, and how a worktree and its record are linked.
+#
+# `lock`, `unlock`, `move` and `remove` each take a `<worktree>`. git finds
+# it by the end of its path or by the path itself, and refuses the main
+# worktree in words that depend on the subcommand.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd, path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.object.id { HashKind }
+import lib.repo { Layout }
+import lib.worktree_record { DOT_GIT, LinkStyle, Record, WORKTREES_DIR }
+import lib.worktree_path { find_worktree }
+import lib.worktrees { WorktreeEntry, WorktreesError, list_worktrees }
+
+import src.cmd_output { EXIT_FATAL, fatal }
+import src.cmd_remote { RemoteCmdError, set_local_config }
+import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.setting { BadSetting, bool_setting }
+
+# The repository format version that allows extensions.
+const RELATIVE_LINKS_FORMAT: i64 = 1
+
+const USE_RELATIVE_PATHS: StrView = "worktree.userelativepaths"
+
+# Why an argument is not a worktree the subcommand can act on.
+pub enum TargetError
+    Ctx(CtxError)               # the repository could not be opened
+    Worktrees(WorktreesError)   # the worktree records could not be read
+    Config(ConfigError)         # the user's settings do not parse
+    Cwd(Errno)                  # the current directory could not be read
+    NotAWorktree(String)        # the argument names no worktree
+    MainLock                    # lock or unlock of the main worktree
+    MainMove(String)            # move or remove of the main worktree, as typed
+
+impl TargetError
+    # Print git's message for the failure and return git's fatal status.
+    pub fn report(self: TargetError) -> i32
+        match self
+            Ctx(e) =>
+                let text: String = e.describe()
+                fatal(text.as_view())
+            Worktrees(e) =>
+                let text: String = e.describe()
+                fatal(text.as_view())
+            Config(e) => fatal(e.describe().as_view())
+            Cwd(e) => fatal(e.message())
+            NotAWorktree(shown) =>
+                eprint("fatal: '{shown.as_view()}' is not a working tree\n")
+                EXIT_FATAL
+            MainLock => fatal("The main working tree cannot be locked or unlocked")
+            MainMove(shown) =>
+                eprint("fatal: '{shown.as_view()}' is a main working tree\n")
+                EXIT_FATAL
+
+# The path `rel` of the shared directory as git names it in a message: from
+# `.git` when the command runs in the main worktree, at whose top git works,
+# and in full anywhere else.
+pub fn shown_in_common(layout: @Layout, rel: StrView) -> String
+    let own_git: String = path_join(layout.worktree(), DOT_GIT)
+    if not layout.is_linked() and own_git.eq(layout.common_dir())
+        return path_join(DOT_GIT, rel)
+    path_join(layout.common_dir(), rel)
+
+# ============================================================================
+# Links
+# ============================================================================
+
+# Why a worktree and its record were not linked.
+pub enum LinkError
+    Mark(RemoteCmdError)        # the repository could not be marked as holding relative links
+    Write(Errno)                # a link file could not be written
+
+impl LinkError
+    # One sentence naming the failure.
+    pub fn describe(self: LinkError) -> String
+        match self
+            Mark(e) => e.describe()
+            Write(e) => string_from(e.message())
+
+# How links are written: `--[no-]relative-paths` when either was given, else
+# `worktree.useRelativePaths`. The setting is read whatever was given, as
+# git reads it: Err when it is no boolean.
+pub fn link_style(config: @ConfigSet, asked: Option<bool>) -> Result<LinkStyle, BadSetting>
+    let configured: Option<bool> = bool_setting(config, USE_RELATIVE_PATHS)?
+    let relative: bool = match asked
+        Some(value) => value
+        None => configured.unwrap_or(false)
+    if relative then Ok(LinkStyle.Relative) else Ok(LinkStyle.Absolute)
+
+# Point `record` and the worktree at `path` at each other in `style`. The
+# first relative link marks the repository, as git does: format version 1
+# with `extensions.relativeWorktrees`, so a git too old to follow such a
+# link refuses the repository rather than misread it.
+pub fn write_links(
+    record: @Record,
+    path: StrView,
+    style: LinkStyle,
+    config: @ConfigSet
+) -> Result<(), LinkError>
+    match style
+        Absolute => pass
+        Relative => mark_relative_links(config)?
+    match record.link_to(path, style)
+        Ok(_) => Ok(())
+        Err(e) => Err(LinkError.Write(e))
+
+fn mark_relative_links(config: @ConfigSet) -> Result<(), LinkError>
+    let marked: bool = match config.get_bool("extensions.relativeWorktrees")
+        Ok(set) => set.unwrap_or(false)
+        Err(_) => false
+    if marked
+        return Ok(())
+    let version: i64 = match config.get_int("core.repositoryFormatVersion")
+        Ok(set) => set.unwrap_or(0)
+        Err(_) => 0
+    if version < RELATIVE_LINKS_FORMAT
+        mark_step(set_local_config("core.repositoryformatversion", "1"))?
+    mark_step(set_local_config("extensions.relativeWorktrees", "true"))
+
+fn mark_step(step: Result<(), RemoteCmdError>) -> Result<(), LinkError>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(LinkError.Mark(e))
+
+# ============================================================================
+# The named worktree
+# ============================================================================
+
+# A linked worktree an argument named, with the repository it belongs to.
+pub struct Target
+    entries: Vec<WorktreeEntry>     # every worktree of the repository
+    at: i64                         # which of them the argument names
+    record: Record                  # the named worktree's record
+    shown_record: String            # the record's directory, as a message names it
+    ctx: RepoContext                # the repository, from the worktree the command runs in
+    here: String                    # the current directory
+    config: ConfigSet               # the user's and the repository's settings
+
+impl Target
+    # The worktree the argument named.
+    pub fn entry(self: @Target) -> @WorktreeEntry
+        @self.entries[self.at]
+
+    # Every worktree of the repository, the named one included.
+    pub fn entries(self: @Target) -> @Vec<WorktreeEntry>
+        @self.entries
+
+    # The named worktree's record.
+    pub fn record(self: @Target) -> @Record
+        @self.record
+
+    # The record's directory, as a message names it.
+    pub fn shown_record(self: @Target) -> StrView
+        self.shown_record.as_view()
+
+    # The directory the command runs in.
+    pub fn here(self: @Target) -> StrView
+        self.here.as_view()
+
+    # `typed`, a path argument, as git names it in a message.
+    pub fn shown(self: @Target, typed: StrView) -> String
+        self.ctx.shown_path(self.here.as_view(), typed)
+
+    # The user's and the repository's settings.
+    pub fn config(self: @Target) -> @ConfigSet
+        @self.config
+
+    # The repository's hash.
+    pub fn kind(self: @Target) -> HashKind
+        self.ctx.kind()
+
+# The linked worktree `shown` names, for `lock` and `unlock`.
+pub fn find_lockable(shown: StrView) -> Result<Target, TargetError>
+    find(shown, TargetError.MainLock)
+
+# The linked worktree `shown` names, for `move` and `remove`.
+pub fn find_movable(shown: StrView) -> Result<Target, TargetError>
+    find(shown, TargetError.MainMove(string_from(shown)))
+
+# The linked worktree `shown` names; Err(`if_main`) when it names the main
+# one.
+fn find(shown: StrView, if_main: TargetError) -> Result<Target, TargetError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(TargetError.Ctx(e))
+    let entries: Vec<WorktreeEntry> = match list_worktrees(ctx.layout(), ctx.kind())
+        Ok(value) => value
+        Err(e) => return Err(TargetError.Worktrees(e))
+    let here: String = match cwd()
+        Ok(value) => value
+        Err(e) => return Err(TargetError.Cwd(e))
+    let config: ConfigSet = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(e) => return Err(TargetError.Config(e))
+    let at: i64 = match find_worktree(@entries, here.as_view(), shown)
+        Some(value) => value
+        None => return Err(TargetError.NotAWorktree(string_from(shown)))
+    let record: Record = match entries[at].record()
+        Some(value) => value
+        None => return Err(if_main)
+    let rel: String = path_join(WORKTREES_DIR, record.id())
+    let shown_record: String = shown_in_common(ctx.layout(), rel.as_view())
+    Ok(Target {
+        entries: entries,
+        at: at,
+        record: record,
+        shown_record: shown_record,
+        ctx: ctx,
+        here: here,
+        config: config,
+    })

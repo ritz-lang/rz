@@ -1,0 +1,456 @@
+# worktrees: the working trees of one repository.
+#
+# A repository has a main worktree and any number of linked ones, each
+# linked one with a record under the shared directory's `worktrees/`
+# (lib/worktree_record.ritz). This module lists them in git's order, says
+# which one has a branch in use, and checks that a linked worktree and its
+# record still lead to each other. Which one a path names is
+# lib/worktree_path.ritz; what a command prints about them is the command's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    path_basename,
+    path_dirname,
+    path_exists,
+    path_join,
+    read_file_capped,
+    real_path,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
+import lib.object.id { HashKind, ObjectId }
+import lib.refs { HEADS_PREFIX, HeadValue, PackedRefs, RefRecord, RefStore }
+import lib.repo { Layout, MAX_GIT_FILE, RepoError, read_git_file }
+import lib.worktree_record { DOT_GIT, DOT_GIT_SUFFIX, Record, record_at, record_ids, record_in }
+
+const CONFIG_FILE: StrView = "config"
+
+# What a rebase or a bisect leaves in a worktree's own directory while it
+# is under way.
+const REBASE_APPLY_DIR: StrView = "rebase-apply"
+const REBASE_APPLY_PATCHES: StrView = "rebase-apply/applying"
+const REBASE_APPLY_HEAD: StrView = "rebase-apply/head-name"
+const REBASE_MERGE_HEAD: StrView = "rebase-merge/head-name"
+const BISECT_LOG: StrView = "BISECT_LOG"
+const BISECT_START: StrView = "BISECT_START"
+const REBASE_UPDATE_REFS: StrView = "rebase-merge/update-refs"
+
+# `update-refs` holds three lines for each ref: its name, then the commit it
+# was at and the commit it goes to.
+const UPDATE_REF_LINES: i64 = 3
+const NAME_LINE: i64 = 0
+
+# Why the worktrees could not be listed.
+pub enum WorktreesError
+    Io(Errno)                   # the `worktrees` directory could not be read
+    Config(ConfigError)         # the repository's config is malformed
+
+impl WorktreesError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: WorktreesError) -> String
+        match self
+            Io(e) => string_from(e.message())
+            Config(e) => e.describe()
+
+# Where a worktree's HEAD is.
+pub enum WorktreeHead
+    Branch(String, Option<ObjectId>)    # on this ref, at this commit; None with no commit yet
+    Detached(ObjectId)
+    Unreadable                          # its `HEAD` file could not be read
+
+# Which of a repository's worktrees one is.
+pub enum WorktreeKind
+    Main(bool)                          # true in a bare repository, where it has no files
+    Linked(String, Option<String>)      # its record's id; the reason it is locked for, maybe empty
+
+# How a worktree has a branch in use.
+pub enum BranchUse
+    CheckedOut                  # its HEAD is on the branch
+    Rebasing                    # a rebase of the branch is under way in it
+    Bisecting                   # a bisect that started on the branch is
+
+# What is wrong between a linked worktree and its record.
+pub enum LinkFault
+    WorktreeGone                # the worktree's directory is not there
+    NoGitFile                   # the directory has no `.git`
+    NotAGitFile(RepoError)      # its `.git` does not read as a `.git` file
+    PointsElsewhere             # its `.git` file names another directory
+
+# One worktree of a repository, as it was when the repository was listed.
+pub struct WorktreeEntry
+    path: String                # the worktree's root
+    git_dir: String             # its own directory: `HEAD`, the index
+    kind: WorktreeKind
+    head: WorktreeHead
+    rebasing: Option<String>    # the branch a rebase under way will move, as a full ref
+    bisecting: Option<String>   # the branch a bisect under way started on, as a full ref
+    updating: Vec<String>       # the refs that rebase moves along the way (`--update-refs`)
+
+impl WorktreeEntry
+    # True for the main worktree, false for a linked one.
+    pub fn is_main(self: @WorktreeEntry) -> bool
+        match @self.kind
+            Main(_) => true
+            Linked(_, _) => false
+
+    # True for the main entry of a bare repository, which has no files.
+    pub fn is_bare(self: @WorktreeEntry) -> bool
+        match @self.kind
+            Main(bare) => bare
+            Linked(_, _) => false
+
+    # The worktree's root.
+    pub fn path(self: @WorktreeEntry) -> StrView
+        self.path.as_view()
+
+    # Its own directory: the shared one for the main worktree, the record's
+    # for a linked one.
+    pub fn git_dir(self: @WorktreeEntry) -> StrView
+        self.git_dir.as_view()
+
+    # A linked worktree's record; None for the main worktree.
+    pub fn record(self: @WorktreeEntry) -> Option<Record>
+        match @self.kind
+            Main(_) => None
+            Linked(_, _) => Some(record_in(self.git_dir.as_view()))
+
+    # The reason a linked worktree is locked for, which may be empty; None
+    # when it is not locked, and for the main worktree, which cannot be.
+    pub fn lock(self: @WorktreeEntry) -> Option<StrView>
+        match @self.kind
+            Main(_) => None
+            Linked(_, lock) => lock_view(@lock)
+
+    # The full name of the branch its HEAD is on, or None when detached or
+    # unreadable.
+    pub fn branch(self: @WorktreeEntry) -> Option<StrView>
+        match @self.head
+            Branch(name, _) => Some(name.as_view())
+            Detached | Unreadable => None
+
+    # The commit its HEAD names; None on a branch with no commit yet and
+    # with no readable HEAD.
+    pub fn tip(self: @WorktreeEntry) -> Option<ObjectId>
+        match @self.head
+            Branch(_, tip) => tip
+            Detached(id) => Some(id)
+            Unreadable => None
+
+    # True when this worktree's own directory is `git_dir`: it is the one
+    # a command opened at that directory runs in.
+    pub fn is_at(self: @WorktreeEntry, git_dir: StrView) -> bool
+        self.git_dir.as_view().eq(git_dir)
+
+    # How this worktree has the branch `ref_name` in use, as git checks it:
+    # HEAD is on it, or HEAD is detached while a rebase or a bisect that
+    # will return to it is under way. None when it is free here, and always
+    # for a bare entry.
+    pub fn use_of(self: @WorktreeEntry, ref_name: StrView) -> Option<BranchUse>
+        if self.is_bare()
+            return None
+        match @self.head
+            Branch(current, _) =>
+                if current.as_view().eq(ref_name) then Some(BranchUse.CheckedOut) else None
+            Detached(_) =>
+                if names(@self.rebasing, ref_name)
+                    return Some(BranchUse.Rebasing)
+                if names(@self.bisecting, ref_name)
+                    return Some(BranchUse.Bisecting)
+                None
+            Unreadable => None
+
+    # True when the branch `ref_name` may not be deleted or reset from
+    # outside, as git checks it: this worktree has it in use, or a rebase
+    # under way here is to move it along (`rebase --update-refs`). Such a
+    # branch can still be checked out elsewhere, which is why `use_of`
+    # does not count it.
+    pub fn holds(self: @WorktreeEntry, ref_name: StrView) -> bool
+        if self.is_bare()
+            return false
+        if self.use_of(ref_name).is_some()
+            return true
+        for i in 0..self.updating.len()
+            if self.updating[i].as_view().eq(ref_name)
+                return true
+        false
+
+    # What is wrong between this linked worktree and its record, as git
+    # validates one before it moves or removes it; None when the worktree's
+    # `.git` file leads back to the record.
+    pub fn link_fault(self: @WorktreeEntry) -> Option<LinkFault>
+        let path: StrView = self.path.as_view()
+        if not path_exists(path)
+            return Some(LinkFault.WorktreeGone)
+        let git_file: String = path_join(path, DOT_GIT)
+        if not path_exists(git_file.as_view())
+            return Some(LinkFault.NoGitFile)
+        let named: String = match read_git_file(git_file.as_view())
+            Ok(value) => value
+            Err(e) => return Some(LinkFault.NotAGitFile(e))
+        let leads_back: bool = match real_or_last_missing(self.git_dir.as_view())
+            Some(record) => named.eq_string(@record)
+            None => false
+        if leads_back then None else Some(LinkFault.PointsElsewhere)
+
+impl LinkFault
+    # The fault in the links of the worktree at `path`, in git's words;
+    # `record` is its record's directory as the message is to name it.
+    pub fn describe(self: @LinkFault, path: StrView, record: StrView) -> String
+        let git_file: String = path_join(path, DOT_GIT)
+        var out: String = string_new()
+        match *self
+            WorktreeGone | NoGitFile => format_into(@&out, "'{git_file.as_view()}' does not exist")
+            NotAGitFile(e) =>
+                let code: i64 = e.git_file_code()
+                format_into(@&out, "'{git_file.as_view()}' is not a .git file, error code {code}")
+            PointsElsewhere => format_into(@&out, "'{path}' does not point back to '{record}'")
+        out
+
+# `lock` as a view of the reason it holds.
+fn lock_view(lock: @Option<String>) -> Option<StrView>
+    match lock
+        Some(reason) => Some(reason.as_view())
+        None => None
+
+# True when `held` is the ref `ref_name`.
+fn names(held: @Option<String>, ref_name: StrView) -> bool
+    match held
+        Some(name) => name.as_view().eq(ref_name)
+        None => false
+
+# Every worktree of the repository at `layout`, in git's order: the main
+# one, then the linked ones as their records are stored. A record whose
+# `gitdir` file is missing or empty is left out, as git leaves it out.
+pub fn list_worktrees(
+    layout: @Layout,
+    kind: HashKind
+) -> Result<Vec<WorktreeEntry>, WorktreesError>
+    let shared: Shared = shared_at(layout.common_dir(), kind)
+    var entries: Vec<WorktreeEntry> = vec_new<WorktreeEntry>()
+    entries.push(main_entry(@shared)?)
+    push_linked(@&entries, @shared)?
+    Ok(entries)
+
+# The linked worktrees of the repository whose shared directory is
+# `common_dir`, as their records are stored. A record whose `gitdir` file is
+# missing or empty is left out.
+pub fn linked_worktrees(
+    common_dir: StrView,
+    kind: HashKind
+) -> Result<Vec<WorktreeEntry>, WorktreesError>
+    let shared: Shared = shared_at(common_dir, kind)
+    var entries: Vec<WorktreeEntry> = vec_new<WorktreeEntry>()
+    push_linked(@&entries, @shared)?
+    Ok(entries)
+
+# What every worktree of one repository is read against.
+struct Shared
+    common_dir: StrView         # a view of the caller's path
+    kind: HashKind
+    packed: PackedRefs          # read once: each worktree's branch is looked up in it
+
+# The shared state of the repository whose shared directory is `common_dir`.
+# A `packed-refs` that does not read counts as empty, so a branch with no
+# loose file has no tip, as a ref that does not read has none.
+fn shared_at(common_dir: StrView, kind: HashKind) -> Shared
+    let packed: PackedRefs = match RefStore.open(common_dir, kind).packed()
+        Ok(value) => value
+        Err(_) => PackedRefs.of(vec_new<RefRecord>())
+    Shared { common_dir: common_dir, kind: kind, packed: packed }
+
+fn push_linked(entries: @&Vec<WorktreeEntry>, shared: @Shared) -> Result<(), WorktreesError>
+    let ids: Vec<String> = match record_ids(shared.common_dir)
+        Ok(value) => value
+        Err(e) => return Err(WorktreesError.Io(e))
+    for i in 0..ids.len()
+        match linked_entry(shared, ids[i].as_view())
+            Some(entry) => entries.push(entry)
+            None => pass
+    Ok(())
+
+# The first worktree in `entries` that has the branch `ref_name` in use, or
+# None when the branch is free everywhere: the one git names when it
+# refuses to put a second HEAD on the branch.
+pub fn first_branch_user(entries: @Vec<WorktreeEntry>, ref_name: StrView) -> Option<@WorktreeEntry>
+    for i in 0..entries.len()
+        if entries[i].use_of(ref_name).is_some()
+            return Some(@entries[i])
+    None
+
+# The last worktree in `entries` that holds the branch `ref_name`
+# (`WorktreeEntry.holds`): the one git names when it refuses to reset or
+# delete the branch, or to fetch into it.
+pub fn last_branch_holder(
+    entries: @Vec<WorktreeEntry>,
+    ref_name: StrView
+) -> Option<@WorktreeEntry>
+    var found: Option<@WorktreeEntry> = None
+    for i in 0..entries.len()
+        if entries[i].holds(ref_name)
+            found = Some(@entries[i])
+    found
+
+# As `first_branch_user`, passing over the worktree whose own directory is
+# `git_dir`: who else has the branch, asked from that worktree.
+pub fn other_branch_user(
+    entries: @Vec<WorktreeEntry>,
+    ref_name: StrView,
+    git_dir: StrView
+) -> Option<@WorktreeEntry>
+    for i in 0..entries.len()
+        if entries[i].is_at(git_dir)
+            continue
+        if entries[i].use_of(ref_name).is_some()
+            return Some(@entries[i])
+    None
+
+# The real path of the absolute path `path`, or with its last component not
+# there, the real path of its directory and that name. None when more of it
+# is missing.
+pub fn real_or_last_missing(path: StrView) -> Option<String>
+    match real_path(path)
+        Ok(real) => return Some(real)
+        Err(_) => pass
+    match real_path(path_dirname(path))
+        Ok(parent) => Some(path_join(parent.as_view(), path_basename(path)))
+        Err(_) => None
+
+# The main worktree: the directory the shared `.git` sits in, or the shared
+# directory itself for a repository that is not under a `.git`.
+fn main_entry(shared: @Shared) -> Result<WorktreeEntry, WorktreesError>
+    let common_dir: StrView = shared.common_dir
+    let main: WorktreeKind = WorktreeKind.Main(is_bare(common_dir)?)
+    Ok(entry_at(string_from(main_root(common_dir)), common_dir, main, shared))
+
+# The root of the main worktree of the repository whose shared directory is
+# `common_dir`: the directory its `.git` sits in, or `common_dir` itself
+# when it is not a `.git`.
+pub fn main_root(common_dir: StrView) -> StrView
+    if common_dir.ends_with(DOT_GIT_SUFFIX)
+        return common_dir.take(common_dir.len - DOT_GIT_SUFFIX.len)
+    common_dir
+
+# What `core.bare` says in the repository's own config; false when unset.
+fn is_bare(common_dir: StrView) -> Result<bool, WorktreesError>
+    var config: ConfigSet = config_set_new()
+    let file: String = path_join(common_dir, CONFIG_FILE)
+    match config.load_optional(ConfigLevel.Repo, file.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(WorktreesError.Config(e))
+    match config.get_bool("core.bare")
+        Ok(value) => Ok(value.unwrap_or(false))
+        Err(e) => Err(WorktreesError.Config(e))
+
+# The linked worktree recorded as `id`, or None for a record with no
+# readable, non-empty `gitdir` file.
+fn linked_entry(shared: @Shared, id: StrView) -> Option<WorktreeEntry>
+    let record: Record = record_at(shared.common_dir, id)?
+    let path: String = record.worktree()?
+    let linked: WorktreeKind = WorktreeKind.Linked(string_from(id), record.lock_reason())
+    Some(entry_at(path, record.dir(), linked, shared))
+
+# An entry for the worktree at `path` whose own directory is `git_dir`, with
+# its HEAD and what is under way in it read.
+fn entry_at(path: String, git_dir: StrView, which: WorktreeKind, shared: @Shared) -> WorktreeEntry
+    let refs: RefStore = RefStore.open_shared(git_dir, shared.common_dir, shared.kind)
+    WorktreeEntry {
+        path: path,
+        git_dir: string_from(git_dir),
+        kind: which,
+        head: head_of(@refs, @shared.packed),
+        rebasing: rebased_branch(git_dir),
+        bisecting: bisected_branch(git_dir),
+        updating: updated_refs(git_dir),
+    }
+
+# Where the HEAD of `refs` is. A worktree with no `HEAD` file is detached at
+# no commit, as git lists it; one whose `HEAD` does not parse is Unreadable.
+fn head_of(refs: @RefStore, packed: @PackedRefs) -> WorktreeHead
+    let value: HeadValue = match refs.read_head()
+        Ok(read) => read
+        Err(e) =>
+            match e
+                Io(errno) =>
+                    match errno
+                        NoEnt => return WorktreeHead.Detached(ObjectId.zero(refs.hash_kind()))
+                        _ => return WorktreeHead.Unreadable
+                _ => return WorktreeHead.Unreadable
+    match value
+        Detached(at) => WorktreeHead.Detached(at)
+        Symbolic(name) =>
+            let tip: Option<ObjectId> = match refs.resolve_in(packed, name.as_view())
+                Ok(found) => found
+                Err(_) => None
+            WorktreeHead.Branch(name, tip)
+
+# The branch a rebase under way in `git_dir` moves when it ends, as a full
+# ref. None with no rebase, with patches being applied (`git am`), and for
+# a rebase of a detached HEAD.
+fn rebased_branch(git_dir: StrView) -> Option<String>
+    let apply: String = path_join(git_dir, REBASE_APPLY_DIR)
+    if not path_exists(apply.as_view())
+        return branch_in(git_dir, REBASE_MERGE_HEAD)
+    let patches: String = path_join(git_dir, REBASE_APPLY_PATCHES)
+    if path_exists(patches.as_view())
+        return None
+    branch_in(git_dir, REBASE_APPLY_HEAD)
+
+# The refs a rebase under way in `git_dir` is to move as it goes, by full
+# name: the first line of each three in its `update-refs` file. Empty with
+# no such file, and for one git would not take either: a ref with a line
+# missing, or a line that should be an object ID and is not.
+fn updated_refs(git_dir: StrView) -> Vec<String>
+    var refs: Vec<String> = vec_new<String>()
+    let file: String = path_join(git_dir, REBASE_UPDATE_REFS)
+    let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+        Ok(value) => value
+        Err(_) => return refs
+    var rest: StrView = text.as_view()
+    var line: i64 = 0
+    while not rest.is_empty()
+        let one: StrView = rest.take(rest.find_byte('\n'))
+        if line % UPDATE_REF_LINES == NAME_LINE
+            refs.push(string_from(one))
+        else if ObjectId.parse(one).is_err()
+            return vec_new<String>()
+        # The last line may lack its newline.
+        rest = if one.len < rest.len then rest.skip(one.len + 1) else rest.skip(one.len)
+        line += 1
+    if line % UPDATE_REF_LINES != 0
+        return vec_new<String>()
+    refs
+
+# The branch a bisect under way in `git_dir` started on, as a full ref:
+# `BISECT_START` holds its short name. None with no bisect, and for one that
+# started on a commit.
+fn bisected_branch(git_dir: StrView) -> Option<String>
+    let log: String = path_join(git_dir, BISECT_LOG)
+    if not path_exists(log.as_view())
+        return None
+    let text: String = state_line(git_dir, BISECT_START)?
+    if ObjectId.parse(text.as_view()).is_ok()
+        return None
+    var full: String = string_from(HEADS_PREFIX)
+    full.push_str(text.as_view())
+    Some(full)
+
+# The branch the state file `rel` of `git_dir` names by its full ref; None
+# when the file is missing or names something else.
+fn branch_in(git_dir: StrView, rel: StrView) -> Option<String>
+    let text: String = state_line(git_dir, rel)?
+    if text.starts_with(HEADS_PREFIX) then Some(text) else None
+
+# What the state file `rel` of `git_dir` holds, less its line ending; None
+# when it is missing, unreadable or empty.
+fn state_line(git_dir: StrView, rel: StrView) -> Option<String>
+    let file: String = path_join(git_dir, rel)
+    let text: String = match read_file_capped(file.as_view(), MAX_GIT_FILE)
+        Ok(value) => value
+        Err(_) => return None
+    let line: StrView = text.as_view().trim_end_byte('\n')
+    if line.is_empty() then None else Some(string_from(line))

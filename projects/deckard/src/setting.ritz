@@ -1,0 +1,123 @@
+# setting: the config values git refuses to run with, in git's words, and
+# the advice settings that turn its hints off.
+
+import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet, ConfigValue, SectionEntry }
+import lib.repo { Layout }
+
+const REPO_CONFIG: StrView = "config"
+const MAIN_CONFIG_SHOWN: StrView = ".git/config"
+
+# A setting whose value is not one it takes. The key is spelled as git
+# prints it, in lower case.
+pub enum BadSetting
+    Boolean(StrView, String)            # the key, and the value that is no boolean
+    Malformed(StrView, String, i64)     # the key, and the file and line that hold the value
+
+impl BadSetting
+    # git's sentence for the setting, as it follows `fatal: `.
+    pub fn describe(self: @BadSetting) -> String
+        var out: String = string_new()
+        match self
+            Boolean(key, value) =>
+                format_into(@&out, "bad boolean config value '{value.as_view()}' for '{key}'")
+            Malformed(key, file, line) =>
+                format_into(@&out, "bad config variable '{key}' in file '{file.as_view()}' ")
+                format_into(@&out, "at line {line}")
+        out
+
+    # Print what git prints for the setting, on stderr.
+    pub fn print(self: @BadSetting)
+        match self
+            Boolean(_, _) => pass
+            Malformed(key, _, _) => eprint("error: malformed value for {key}\n")
+        let sentence: String = self.describe()
+        eprint("fatal: {sentence.as_view()}\n")
+
+# The boolean setting `key`, spelled in lower case; Ok(None) when it is not
+# set. Err(Boolean) for a value that is no boolean.
+pub fn bool_setting(config: @ConfigSet, key: StrView) -> Result<Option<bool>, BadSetting>
+    match config.get_bool(key)
+        Ok(set) => Ok(set)
+        Err(_) => Err(BadSetting.Boolean(key, string_from(config.get_string(key).unwrap_or(""))))
+
+# The first value that is no boolean among those the boolean settings
+# `names` of `section` hold, in the order the config is read. git reads a
+# command's settings as it meets them and dies of the first one malformed,
+# whichever value would have won. `names` are spelled `section.key` in
+# lower case.
+pub fn first_bad_boolean(
+    config: @ConfigSet,
+    section: StrView,
+    names: [StrView]
+) -> Option<BadSetting>
+    let entries: Vec<SectionEntry> = config.section_entries(section)
+    for i in 0..entries.len()
+        let entry: @SectionEntry = @entries[i]
+        if entry.subsection.is_some() or entry.as_bool().is_some()
+            continue
+        for name in names
+            if names_key(name, section, entry.key)
+                return Some(BadSetting.Boolean(name, string_from(entry.value)))
+    None
+
+# True when `name` is the setting `key` of `section`, whatever the case
+# `key` was written in.
+fn names_key(name: StrView, section: StrView, key: StrView) -> bool
+    if name.len <= section.len + 1 or not name.starts_with(section)
+        return false
+    name.get(section.len) == '.' and name.skip(section.len + 1).eq_ignore_ascii_case(key)
+
+# The fault for `value`, which is no value of the setting `key`. The file
+# that holds it is named as git names it: `.git/config` for the config of
+# the main worktree the command runs in, any other file in full.
+pub fn malformed_setting(layout: @Layout, key: StrView, value: @ConfigValue) -> BadSetting
+    let own: String = path_join(layout.common_dir(), REPO_CONFIG)
+    let in_main: bool = not layout.is_linked() and value.path().eq(own.as_view())
+    let file: StrView = if in_main then MAIN_CONFIG_SHOWN else value.path()
+    BadSetting.Malformed(key, string_from(file), value.line())
+
+# What an `advice.*` setting says of a hint.
+pub enum Advice
+    Unset                       # give the hint, and say how to turn it off
+    On                          # give the hint alone
+    Off
+
+# What the config says of the hint `key`, an `advice.*` name. A value that
+# is no boolean leaves the hint as it is when unset.
+pub fn advice(config: @ConfigSet, key: StrView) -> Advice
+    let set: Option<bool> = match config.get_bool(key)
+        Ok(value) => value
+        Err(_) => None
+    match set
+        Some(on) => if on then Advice.On else Advice.Off
+        None => Advice.Unset
+
+impl Advice
+    # True unless the hint is turned off.
+    pub fn gives_hint(self: Advice) -> bool
+        match self
+            Unset => true
+            On => true
+            Off => false
+
+    # True when git ends the hint by saying how to turn it off, which it
+    # does only for a setting nobody has set.
+    pub fn says_how_to_disable(self: Advice) -> bool
+        match self
+            Unset => true
+            On => false
+            Off => false
+
+# git's closing line of a hint, for the advice setting `key` as git spells
+# it.
+pub fn disable_hint(key: StrView) -> String
+    var line: String = string_new()
+    format_into(@&line, "hint: Disable this message with \"git config set {key} false\"\n")
+    line

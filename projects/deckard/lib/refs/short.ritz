@@ -1,0 +1,127 @@
+# refs/short: what a name that is no full ref means among the refs.
+#
+# git reads a short name (`main`, `v1`, `origin`, `heads/x`) by trying it in
+# a fixed list of places; the first that holds a ref is the one meant, and a
+# name several places hold is ambiguous. `HEAD` and a full name under `refs/`
+# are read as they stand. `@{-N}` is the branch the Nth-last checkout left,
+# which HEAD's reflog records; some commands take `-` for `@{-1}`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.refs.error { RefError }
+import lib.refs.name { HEAD_NAME, REFS_PREFIX, REMOTES_PREFIX, check_ref_name }
+import lib.refs.packed { PackedRefs }
+import lib.refs.reflog { CheckoutMove, checkout_moves }
+import lib.refs.store { NamedRef, RefStore }
+
+# Where git looks for a short name, in its order: under `refs/` as it stands
+# (`heads/main`), then as a tag, a branch, a remote-tracking branch. A
+# remote's HEAD comes after these.
+const NAME_RULES: []StrView = ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+const REMOTE_HEAD_SUFFIX: StrView = "/HEAD"
+
+const PREVIOUS_OPEN: StrView = "@{-"
+const PREVIOUS_CLOSE: StrView = "}"
+
+# How a command that takes it spells the branch left last, and what that
+# stands for.
+const DASH: StrView = "-"
+const PREVIOUS_BRANCH: StrView = "@{-1}"
+
+# Every ref `name` means, in the order git tries its places: the name as it
+# stands (`HEAD`, or a full name under `refs/`), `refs/<name>`,
+# `refs/tags/<name>`, `refs/heads/<name>`, `refs/remotes/<name>` and
+# `refs/remotes/<name>/HEAD`. Each comes under its real name, a symbolic ref
+# followed to the ref it names, with the object that ref holds.
+#
+# A place that is no ref name, or holds no object, is passed over, so a name
+# that means nothing gives an empty list, as does `HEAD` on a branch with no
+# commit.
+pub fn refs_named(refs: @RefStore, name: StrView) -> Result<Vec<NamedRef>, RefError>
+    var found: Vec<NamedRef> = vec_new<NamedRef>()
+    if name.eq(HEAD_NAME)
+        match head_ref(refs)?
+            Some(head) => found.push(head)
+            None => pass
+        return Ok(found)
+    let packed: PackedRefs = refs.packed()?
+    if name.starts_with(REFS_PREFIX)
+        add_named(refs, @packed, name, @&found)?
+    for prefix in NAME_RULES
+        var place: String = string_from(prefix)
+        place.push_str(name)
+        add_named(refs, @packed, place.as_view(), @&found)?
+    var remote_head: String = string_from(REMOTES_PREFIX)
+    remote_head.push_str(name)
+    remote_head.push_str(REMOTE_HEAD_SUFFIX)
+    add_named(refs, @packed, remote_head.as_view(), @&found)?
+    Ok(found)
+
+# What HEAD holds, under the name of the branch it is on (`HEAD` itself when
+# detached); None on a branch with no commit.
+fn head_ref(refs: @RefStore) -> Result<Option<NamedRef>, RefError>
+    match refs.read_head()?
+        Detached(id) => Ok(Some(NamedRef { name: string_from(HEAD_NAME), id: id }))
+        Symbolic(branch) =>
+            match refs.resolve(branch.as_view())?
+                Some(id) => Ok(Some(NamedRef { name: branch, id: id }))
+                None => Ok(None)
+
+# Add the ref at `place` to `found` when `place` is a name a ref may have
+# and the ref holds an object.
+fn add_named(
+    refs: @RefStore,
+    packed: @PackedRefs,
+    place: StrView,
+    found: @&Vec<NamedRef>
+) -> Result<(), RefError>
+    if check_ref_name(place).is_err()
+        return Ok(())
+    match refs.resolve_named(packed, place)?
+        Some(named) => found.push(named)
+        None => pass
+    Ok(())
+
+# The `N` of `@{-N}`. None for any other text, and for an `N` that is not a
+# count of at least 1.
+pub fn previous_count(text: StrView) -> Option<i64>
+    if not text.starts_with(PREVIOUS_OPEN) or not text.ends_with(PREVIOUS_CLOSE)
+        return None
+    let digits: StrView = text.slice(PREVIOUS_OPEN.len, text.len - PREVIOUS_CLOSE.len)
+    for b in digits
+        if b < '0' as u8 or b > '9' as u8
+            return None
+    let count: i64 = digits.parse_i64()?
+    if count >= 1 then Some(count) else None
+
+# What `@{-n}` stands for: the branch the `n`th-last checkout left, by its
+# short name, or the commit's full ID when HEAD was detached then. None when
+# HEAD's reflog records fewer checkouts than that.
+pub fn previous_checkout(refs: @RefStore, n: i64) -> Result<Option<String>, RefError>
+    let log: String = match refs.read_reflog(HEAD_NAME)?
+        Some(text) => text
+        None => return Ok(None)
+    let moves: Vec<CheckoutMove> = checkout_moves(log.as_view(), refs.hash_kind())
+    if n < 1 or n > moves.len()
+        return Ok(None)
+    Ok(Some(string_from(moves[moves.len() - n].from)))
+
+# `name` as `checkout`, `switch` and `worktree add` read it: a `-` is
+# `@{-1}`, and any other name is itself.
+pub fn dash_as_previous(name: StrView) -> StrView
+    if name.eq(DASH) then PREVIOUS_BRANCH else name
+
+# The branch a name typed for one means: `@{-N}` is the branch the Nth-last
+# checkout left, and any other name, or an `@{-N}` that reaches past the
+# first checkout, is itself.
+pub fn branch_meant(refs: @RefStore, name: StrView) -> Result<String, RefError>
+    let count: i64 = match previous_count(name)
+        Some(value) => value
+        None => return Ok(string_from(name))
+    match previous_checkout(refs, count)?
+        Some(left) => Ok(left)
+        None => Ok(string_from(name))

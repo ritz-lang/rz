@@ -1,0 +1,123 @@
+# refs/clash: the refs a new ref cannot be made beside.
+#
+# A loose ref is a file named for the ref, so `refs/heads/a` and
+# `refs/heads/a/b` cannot both be: one name would be a file and a directory
+# at once. git refuses the second of two such names wherever the first is
+# kept, loose or packed, and names both.
+
+import ritzlib.fs { is_dir, is_file, is_symlink, list_dir, path_join, rmdir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.refs.error { RefError }
+import lib.refs.name { is_valid_ref_name }
+import lib.refs.packed { RefRecord }
+import lib.refs.reflog { reflog_rel }
+
+# How a directory is spelled where names are put in order, so that `a/`
+# sorts after `a-b`, as its refs do.
+const DIR_MARK: StrView = "/"
+
+# The loose ref under `home` that the ref `name` cannot be made beside: one
+# whose name is a leading part of `name`, else the first, in name order,
+# that `name` is a leading part of. Ok(None) when there is none.
+#
+# Directories in `name`'s place that hold no ref are removed, and those of
+# its reflog with them, as git removes them: they are what deleted refs
+# leave behind.
+#
+# Err(UnsafePath) when a symbolic link stands anywhere in `name`'s place or
+# its reflog's: nothing is looked at or removed through one.
+pub fn loose_clash(home: StrView, name: StrView) -> Result<Option<String>, RefError>
+    refuse_links(home, name)?
+    refuse_links(home, reflog_rel(name).as_view())?
+    for i in 0..name.len
+        if name.get(i) != '/'
+            continue
+        let leading: StrView = name.take(i)
+        let path: String = path_join(home, leading)
+        if is_file(path.as_view())
+            return Ok(Some(string_from(leading)))
+    let own: String = path_join(home, name)
+    if is_dir(own.as_view())
+        match first_ref_under(own.as_view(), name)?
+            Some(below) => return Ok(Some(below))
+            None => remove_empty_dirs(own.as_view())
+    let log: String = path_join(home, reflog_rel(name).as_view())
+    if is_dir(log.as_view())
+        remove_empty_dirs(log.as_view())
+    Ok(None)
+
+# Err(UnsafePath) when `rel`, or a directory leading to it, is a symbolic
+# link under `home`.
+fn refuse_links(home: StrView, rel: StrView) -> Result<(), RefError>
+    for i in 0..rel.len + 1
+        if i < rel.len and rel.get(i) != '/'
+            continue
+        let path: String = path_join(home, rel.take(i))
+        if is_symlink(path.as_view())
+            return Err(RefError.UnsafePath)
+    Ok(())
+
+# The first ref, in name order, kept in a file under the directory `dir`,
+# whose refs are named `prefix`/...; Ok(None) when it holds none.
+fn first_ref_under(dir: StrView, prefix: StrView) -> Result<Option<String>, RefError>
+    let listed: Vec<String> = match list_dir(dir)
+        Ok(value) => value
+        Err(e) => return Err(RefError.Io(e))
+    var entries: Vec<String> = vec_new<String>()
+    for i in 0..listed.len()
+        var marked: String = listed[i].clone()
+        let listed_path: String = path_join(dir, marked.as_view())
+        if is_dir(listed_path.as_view())
+            marked.push_str(DIR_MARK)
+        entries.push(marked)
+    sort<String>(@&entries)
+    for at in 0..entries.len()
+        let entry: StrView = entries[at].as_view()
+        if entry.ends_with(DIR_MARK)
+            let below: StrView = entry.take(entry.len - DIR_MARK.len)
+            let inner: String = path_join(dir, below)
+            let inner_prefix: String = path_join(prefix, below)
+            match first_ref_under(inner.as_view(), inner_prefix.as_view())?
+                Some(found) => return Ok(Some(found))
+                None => continue
+        let full: String = path_join(prefix, entry)
+        let path: String = path_join(dir, entry)
+        if is_file(path.as_view()) and is_valid_ref_name(full.as_view())
+            return Ok(Some(full))
+    Ok(None)
+
+# Remove the directory `dir` and those under it, as far as they are empty.
+# One that holds a file stays, and the write that follows fails on it.
+fn remove_empty_dirs(dir: StrView)
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len()
+                let child: String = path_join(dir, names[i].as_view())
+                if is_dir(child.as_view())
+                    remove_empty_dirs(child.as_view())
+        Err(_) => pass
+    match rmdir(dir)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The packed ref among `records` that the ref `name` cannot be made beside,
+# by the same rule; None when there is none.
+pub fn packed_clash(records: @Vec<RefRecord>, name: StrView) -> Option<String>
+    var under: Option<String> = None
+    for i in 0..records.len()
+        let theirs: StrView = records[i].name.as_view()
+        if leads_into(theirs, name)
+            return Some(string_from(theirs))
+        if under.is_none() and leads_into(name, theirs)
+            under = Some(string_from(theirs))
+    under
+
+# True when `short` with a `/` after it is the start of `long`.
+fn leads_into(short: StrView, long: StrView) -> bool
+    long.len > short.len and long.starts_with(short) and long.get(short.len) == '/'

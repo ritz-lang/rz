@@ -1,0 +1,395 @@
+# test/test_worktrees.ritz - the worktrees of a repository as lib/worktrees
+# lists them and lib/worktree_path finds them, against repositories git built.
+
+import ritzlib.fs { path_exists, path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq }
+
+import lib.expiry { EXPIRE_EVERYTHING }
+import lib.object.id { HashKind }
+import lib.repo { Layout }
+import lib.worktree_record { Record }
+import lib.worktree_path { Force, PathTaken, claim_path, find_by_path, find_worktree }
+import lib.worktrees {
+    BranchUse,
+    WorktreeEntry,
+    WorktreesError,
+    first_branch_user,
+    last_branch_holder,
+    linked_worktrees,
+    list_worktrees,
+    main_root,
+    other_branch_user,
+    real_or_last_missing,
+}
+
+import test.support.listed {
+    is_main_user,
+    is_user,
+    layout_of,
+    linked,
+    record_of,
+    worktrees_of,
+    yard_with_worktrees,
+}
+import test.support.twin { git_ok }
+import test.support.yard {
+    Yard,
+    delete_from_both,
+    git_in_both,
+    mkdir_in_both,
+    write_in_both,
+    yard_with_history,
+}
+
+# True when `found` is the index of the entry whose path ends in `tail`.
+fn is_entry(entries: @Vec<WorktreeEntry>, found: Option<i64>, tail: StrView) -> bool
+    match found
+        Some(at) => entries[at].path().ends_with(tail)
+        None => false
+
+[[test]]
+fn test_list_worktrees_puts_main_first_then_each_record() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-list")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    assert entries.len() == 4, "the main worktree and three linked ones"
+    assert entries[0].is_main(), "main first"
+    assert not entries[0].is_bare(), "with files"
+    assert entries[0].path().eq(yard.main.ours()), "at the directory its .git sits in"
+    assert entries[0].git_dir().eq(layout.common_dir()), "its own directory is the shared one"
+    assert entries[0].record().is_none(), "and it has no record"
+    assert entries[0].lock().is_none(), "nor a lock"
+    assert main_root(layout.common_dir()).eq(yard.main.ours()), "the shared directory less /.git"
+    assert main_root("/srv/bare.git").eq("/srv/bare.git"), "one that is no .git is its own root"
+
+    let a: i64 = linked(@entries, "a")
+    let b: i64 = linked(@entries, "b")
+    let nested: i64 = linked(@entries, "a1")
+    assert not entries[a].is_main(), "a is linked"
+    assert entries[a].path().ends_with("/a"), "its record names its root"
+    assert entries[nested].path().ends_with("/nested/a"), "git numbered the second `a`"
+    let record: Record = record_of(@entries[a])
+    assert record.dir().ends_with("/main/.git/worktrees/a"), "under the shared directory"
+    assert entries[a].git_dir().eq(record.dir()), "and is the worktree's own directory"
+    assert entries[a].is_at(record.dir()), "which is where a command in it runs"
+    assert not entries[a].is_at(layout.common_dir()), "and not the main worktree's"
+    match entries[a].branch()
+        Some(name) =>
+            assert name.eq("refs/heads/side"), "a is on side"
+        None =>
+            assert false, "a is on a branch"
+    assert entries[a].tip().is_some(), "at a commit"
+    assert entries[b].branch().is_none(), "b is detached"
+    assert entries[b].tip().is_some(), "at a commit"
+    match entries[b].lock()
+        Some(reason) =>
+            assert reason.eq("kept"), "b is locked for its reason"
+        None =>
+            assert false, "b is locked"
+    assert entries[a].lock().is_none(), "a is not"
+
+    let from_linked: Layout = layout_of(entries[a].path())
+    let again: Vec<WorktreeEntry> = worktrees_of(@from_linked)
+    assert again.len() == 4, "a linked worktree lists the same four"
+    assert again[0].is_main(), "main still first"
+    match linked_worktrees(layout.common_dir(), HashKind.Sha1)
+        Ok(others) =>
+            assert others.len() == 3, "the linked ones alone are three"
+        Err(_) =>
+            assert false, "the linked worktrees list"
+    0
+
+[[test]]
+fn test_list_worktrees_leaves_out_a_record_with_no_gitdir() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-skip")
+    delete_from_both(@yard, "main/.git/worktrees/a/gitdir")
+    write_in_both(@yard, "main/.git/worktrees/b/gitdir", "")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    assert entries.len() == 2, "a record with no gitdir file, or an empty one, is not a worktree"
+    0
+
+[[test]]
+fn test_list_worktrees_reads_each_head_as_it_is() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-head")
+    let orphan: []StrView = ["worktree", "add", "-q", "--orphan", "-b", "fresh", "../fresh"]
+    git_in_both(@yard, @orphan)
+    write_in_both(@yard, "main/.git/worktrees/b/HEAD", "not a head\n")
+    let bare: []StrView = ["config", "core.bare", "true"]
+    git_in_both(@yard, @bare)
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+
+    let fresh: i64 = linked(@entries, "fresh")
+    match entries[fresh].branch()
+        Some(name) =>
+            assert name.eq("refs/heads/fresh"), "a worktree with no commit is on its branch"
+        None =>
+            assert false, "fresh is on a branch"
+    assert entries[fresh].tip().is_none(), "which has no commit yet"
+    let b: i64 = linked(@entries, "b")
+    assert entries[b].branch().is_none(), "a HEAD that does not read is on no branch"
+    assert entries[b].tip().is_none(), "and at no commit"
+    assert entries[0].is_bare(), "core.bare makes the main entry a bare one"
+    assert entries[0].use_of("refs/heads/main").is_none(), "which has no branch in use"
+    assert not entries[fresh].is_bare(), "a linked worktree is never bare"
+    0
+
+[[test]]
+fn test_list_worktrees_reads_the_tip_of_a_branch_that_is_only_packed() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-packed")
+    let pack: []StrView = ["pack-refs", "--all"]
+    git_in_both(@yard, @pack)
+    let loose: String = path_join(yard.main.ours(), ".git/refs/heads/side")
+    assert not path_exists(loose.as_view()), "git left side no loose file"
+    let tip: []StrView = ["rev-parse", "side"]
+    let theirs: Captured = git_ok(yard.main.ours(), @tip)
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let at: i64 = linked(@entries, "a")
+    match entries[at].tip()
+        Some(id) =>
+            var ours: String = id.to_hex()
+            ours.push('\n')
+            assert buf_eq(ours.as_view().as_bytes(), theirs.output()), "the tip is the packed ID"
+        None =>
+            assert false, "a packed branch has a tip"
+    0
+
+# True when the listing failed at the `worktrees` directory.
+fn is_io(e: @WorktreesError) -> bool
+    match e
+        Io(_) => true
+        Config(_) => false
+
+[[test]]
+fn test_list_worktrees_says_why_it_cannot_list() -> i32
+    let yard: Yard = yard_with_history("7168lib-fail")
+    let layout: Layout = layout_of(yard.main.ours())
+    write_in_both(@yard, "main/.git/worktrees", "a file\n")
+    match list_worktrees(@layout, HashKind.Sha1)
+        Ok(entries) =>
+            assert entries.len() == 1, "a worktrees that is a file holds no records, as for git"
+        Err(_) =>
+            assert false, "a worktrees that is a file is no error"
+    write_in_both(@yard, "main/.git/config", "[core\n")
+    match list_worktrees(@layout, HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a config that does not parse cannot say whether the repository is bare"
+        Err(e) =>
+            assert not is_io(@e), "the config is the trouble"
+    0
+
+[[test]]
+fn test_find_worktree_takes_a_unique_path_ending_or_a_path() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-find")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let here: StrView = yard.main.ours()
+    assert is_entry(@entries, find_worktree(@entries, here, "b"), "/b"), "the end of one path"
+    assert is_entry(@entries, find_worktree(@entries, here, "nested/a"), "/nested/a"), "a longer"
+    assert is_entry(@entries, find_worktree(@entries, here, "../a"), "/a"), "else the path itself"
+    assert not is_entry(@entries, find_worktree(@entries, here, "../a"), "/nested/a"), "of one"
+    assert is_entry(@entries, find_worktree(@entries, here, "."), "/main"), "the current directory"
+    assert find_worktree(@entries, here, "ested/a").is_none(), "an ending that starts mid-name"
+    assert find_worktree(@entries, here, "../nowhere").is_none(), "a path with no worktree"
+    assert find_worktree(@entries, here, "").is_none(), "nothing at all"
+    let b: String = path_join(yard.ours_dir.as_view(), "b")
+    assert is_entry(@entries, find_by_path(@entries, b.as_view()), "/b"), "the path alone"
+    let dotted: String = path_join(yard.ours_dir.as_view(), "nested/../b")
+    assert is_entry(@entries, find_by_path(@entries, dotted.as_view()), "/b"), "however spelled"
+    let free: String = path_join(yard.ours_dir.as_view(), "free")
+    assert find_by_path(@entries, free.as_view()).is_none(), "a path no worktree is at"
+    let deep: String = path_join(yard.ours_dir.as_view(), "no/such/place")
+    assert find_by_path(@entries, deep.as_view()).is_none(), "nor one below what is not there"
+    0
+
+[[test]]
+fn test_branch_users_are_the_worktrees_that_hold_a_branch() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-user")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    assert is_user(first_branch_user(@entries, "refs/heads/side"), "/a"), "side is a's"
+    assert is_main_user(first_branch_user(@entries, "refs/heads/main")), "main is the main one's"
+    assert first_branch_user(@entries, "refs/heads/nosuch").is_none(), "no HEAD is on nosuch"
+    assert last_branch_holder(@entries, "refs/heads/nosuch").is_none(), "first or last"
+    let own: StrView = layout.git_dir()
+    assert other_branch_user(@entries, "refs/heads/main", own).is_none(), "not held against itself"
+    assert is_user(other_branch_user(@entries, "refs/heads/side", own), "/a"), "side is"
+
+    # The detached b rebases main: two worktrees hold it, the main one first.
+    mkdir_in_both(@yard, "main/.git/worktrees/b/rebase-merge")
+    write_in_both(@yard, "main/.git/worktrees/b/rebase-merge/head-name", "refs/heads/main\n")
+    let held: Vec<WorktreeEntry> = worktrees_of(@layout)
+    assert is_main_user(first_branch_user(@held, "refs/heads/main")), "the first holder is main"
+    assert is_user(last_branch_holder(@held, "refs/heads/main"), "/b"), "the last is b"
+    assert is_user(other_branch_user(@held, "refs/heads/main", own), "/b"), "as is the other"
+    0
+
+# How the entry `id` of the yard's repository has `ref_name` in use, as a
+# word: `free` when it does not.
+[[test_helper]]
+fn use_in(yard: @Yard, id: StrView, ref_name: StrView) -> StrView
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let at: i64 = linked(@entries, id)
+    match entries[at].use_of(ref_name)
+        Some(how) =>
+            match how
+                BranchUse.CheckedOut => "checked out"
+                BranchUse.Rebasing => "rebasing"
+                BranchUse.Bisecting => "bisecting"
+        None => "free"
+
+[[test]]
+fn test_use_of_counts_a_rebase_or_a_bisect_of_a_detached_head() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-use")
+    assert use_in(@yard, "a", "refs/heads/side").eq("checked out"), "a's HEAD is on side"
+    assert use_in(@yard, "a", "refs/heads/main").eq("free"), "and on nothing else"
+    assert use_in(@yard, "b", "refs/heads/side").eq("free"), "a detached HEAD holds nothing"
+
+    mkdir_in_both(@yard, "main/.git/worktrees/b/rebase-merge")
+    mkdir_in_both(@yard, "main/.git/worktrees/a/rebase-merge")
+    write_in_both(@yard, "main/.git/worktrees/b/rebase-merge/head-name", "refs/heads/moving\n")
+    write_in_both(@yard, "main/.git/worktrees/a/rebase-merge/head-name", "refs/heads/elsewhere\n")
+    assert use_in(@yard, "b", "refs/heads/moving").eq("rebasing"), "b will move the branch"
+    assert use_in(@yard, "a", "refs/heads/elsewhere").eq("free"), "a, on a branch, holds that"
+    write_in_both(@yard, "main/.git/worktrees/b/rebase-merge/head-name", "detached HEAD\n")
+    assert use_in(@yard, "b", "refs/heads/moving").eq("free"), "a rebase of no branch holds none"
+
+    mkdir_in_both(@yard, "main/.git/worktrees/a1/rebase-apply")
+    write_in_both(@yard, "main/.git/worktrees/a1/rebase-apply/head-name", "refs/heads/applied\n")
+    assert use_in(@yard, "a1", "refs/heads/applied").eq("rebasing"), "the apply backend's too"
+    write_in_both(@yard, "main/.git/worktrees/a1/rebase-apply/applying", "")
+    assert use_in(@yard, "a1", "refs/heads/applied").eq("free"), "but not while it applies patches"
+
+    delete_from_both(@yard, "main/.git/worktrees/b/rebase-merge")
+    write_in_both(@yard, "main/.git/worktrees/b/BISECT_START", "moving\n")
+    assert use_in(@yard, "b", "refs/heads/moving").eq("free"), "no bisect without its log"
+    write_in_both(@yard, "main/.git/worktrees/b/BISECT_LOG", "git bisect start\n")
+    assert use_in(@yard, "b", "refs/heads/moving").eq("bisecting"), "a bisect returns to it"
+    let commit: StrView = "0123456789abcdef0123456789abcdef01234567\n"
+    write_in_both(@yard, "main/.git/worktrees/b/BISECT_START", commit)
+    assert use_in(@yard, "b", "refs/heads/moving").eq("free"), "one from a commit holds none"
+    0
+
+# git's words for what is wrong between the entry `id` and its record, shown
+# as `REC`; `sound` when nothing is.
+[[test_helper]]
+fn fault_of(entries: @Vec<WorktreeEntry>, id: StrView) -> String
+    let at: i64 = linked(entries, id)
+    match entries[at].link_fault()
+        Some(fault) => fault.describe("WT", "REC")
+        None => string_from("sound")
+
+[[test]]
+fn test_link_fault_speaks_gits_refusals() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-fault")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    assert fault_of(@entries, "a1").eq("sound"), "a worktree git made leads back to its record"
+
+    write_in_both(@yard, "nested/a/.git", "gitdir: <yard>/main/.git/worktrees/b\n")
+    assert fault_of(@entries, "a1").eq("'WT' does not point back to 'REC'"), "another record's"
+    write_in_both(@yard, "nested/a/.git", "not a git file\n")
+    let invalid: StrView = "'WT/.git' is not a .git file, error code 5"
+    assert fault_of(@entries, "a1").eq(invalid), "text that is no gitdir line"
+    write_in_both(@yard, "nested/a/.git", "gitdir: \n")
+    assert fault_of(@entries, "a1").eq("'WT/.git' is not a .git file, error code 6"), "no path"
+    delete_from_both(@yard, "nested/a/.git")
+    mkdir_in_both(@yard, "nested/a/.git")
+    assert fault_of(@entries, "a1").eq("'WT/.git' is not a .git file, error code 2"), "a directory"
+    delete_from_both(@yard, "nested/a/.git")
+    assert fault_of(@entries, "a1").eq("'WT/.git' does not exist"), "a .git file that is gone"
+    delete_from_both(@yard, "nested/a")
+    assert fault_of(@entries, "a1").eq("'WT/.git' does not exist"), "a worktree that is gone"
+    let at: i64 = linked(@entries, "a1")
+    match entries[at].link_fault()
+        Some(fault) =>
+            match @fault
+                WorktreeGone => pass
+                NoGitFile | NotAGitFile | PointsElsewhere =>
+                    assert false, "a missing worktree is told from a missing .git"
+        None =>
+            assert false, "the worktree is gone"
+    0
+
+[[test]]
+fn test_claim_path_frees_a_path_as_git_checks_one() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-claim")
+    let layout: Layout = layout_of(yard.main.ours())
+    let entries: Vec<WorktreeEntry> = worktrees_of(@layout)
+    let free: String = path_join(yard.ours_dir.as_view(), "free")
+    assert claim_path(@entries, free.as_view(), Force.No).is_ok(), "a path with nothing at it"
+    mkdir_in_both(@yard, "empty")
+    let empty: String = path_join(yard.ours_dir.as_view(), "empty")
+    assert claim_path(@entries, empty.as_view(), Force.No).is_ok(), "an empty directory"
+    match claim_path(@entries, yard.main.ours(), Force.Twice)
+        Ok(_) =>
+            assert false, "a directory with files in it is taken, whatever the force"
+        Err(taken) =>
+            assert taken.describe("../main", "add").eq("'../main' already exists"), "in git's words"
+
+    delete_from_both(@yard, "a")
+    delete_from_both(@yard, "b")
+    let a: String = path_join(yard.ours_dir.as_view(), "a")
+    let b: String = path_join(yard.ours_dir.as_view(), "b")
+    let a_at: i64 = linked(@entries, "a")
+    let b_at: i64 = linked(@entries, "b")
+    let a_record: Record = record_of(@entries[a_at])
+    let b_record: Record = record_of(@entries[b_at])
+    match claim_path(@entries, a.as_view(), Force.No)
+        Ok(_) =>
+            assert false, "a record still has the path"
+        Err(taken) =>
+            let said: String = taken.describe("../a", "move")
+            let registered: StrView = "'../a' is a missing but already registered worktree;\n"
+            assert said.starts_with(registered), "git's first line"
+            let clear: StrView = "use 'move -f' to override, or 'prune' or 'remove' to clear"
+            assert said.ends_with(clear), "and its second"
+    match claim_path(@entries, b.as_view(), Force.Once)
+        Ok(_) =>
+            assert false, "a locked record needs two forces"
+        Err(taken) =>
+            let said: String = taken.describe("../b", "add")
+            assert said.starts_with("'../b' is a missing but locked worktree;\n"), "git's line"
+            let force: StrView = "use 'add -f -f' to override, "
+            assert said.as_view().contains(force), "its second"
+            assert said.ends_with("or 'unlock' and 'prune' or 'remove' to clear"), "to its end"
+    assert path_exists(a_record.dir()), "a refusal leaves the record"
+    assert claim_path(@entries, a.as_view(), Force.Once).is_ok(), "one force takes a lost path"
+    assert not path_exists(a_record.dir()), "by removing the record"
+    assert claim_path(@entries, b.as_view(), Force.Twice).is_ok(), "two take a locked one's"
+    assert not path_exists(b_record.dir()), "the same way"
+    match b_record.state(EXPIRE_EVERYTHING)
+        Stale(_) => pass
+        Locked | Live =>
+            assert false, "a record that was removed is no record"
+    let unusable: String = PathTaken.Unusable.describe("x", "add")
+    assert unusable.eq("unusable worktree destination 'x'"), "a record that will not go"
+    0
+
+[[test]]
+fn test_real_or_last_missing_lets_only_the_last_component_be_absent() -> i32
+    let yard: Yard = yard_with_worktrees("7168lib-real-path")
+    let through: String = path_join(yard.ours_dir.as_view(), "nested/../a")
+    let there: String = path_join(yard.ours_dir.as_view(), "a")
+    match real_or_last_missing(through.as_view())
+        Some(real) =>
+            assert real.as_view().eq(there.as_view()), "a path that is there, as its real path"
+        None =>
+            assert false, "a path that is there has a real path"
+    let absent: String = path_join(yard.ours_dir.as_view(), "nested/../new")
+    let would_be: String = path_join(yard.ours_dir.as_view(), "new")
+    match real_or_last_missing(absent.as_view())
+        Some(real) =>
+            assert real.as_view().eq(would_be.as_view()), "the real directory and the missing name"
+        None =>
+            assert false, "only the last component is missing"
+    let deeper: String = path_join(yard.ours_dir.as_view(), "new/newer")
+    assert real_or_last_missing(deeper.as_view()).is_none(), "more than the last is missing"
+    0

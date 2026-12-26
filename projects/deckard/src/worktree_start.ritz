@@ -1,0 +1,451 @@
+# worktree_start: what a new worktree starts on.
+#
+# `worktree add` puts the new worktree's HEAD where git would: on an unborn
+# branch (`--orphan`, or inferred in a repository with nothing to start
+# from), on a new branch (`-b`, `-B`, one named for the path, or one named
+# for the only remote branch the commit-ish matches), or on what the
+# commit-ish names as it stands. This module chooses, by what
+# src/start_options.ritz says was asked; the branch itself is made by
+# src/branch_create.ritz, as `git branch` makes it.
+#
+# What it refuses, and how git words each refusal, is src/start_error.ritz.
+
+import ritzlib.fs { path_join, real_path }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+import lib.object.id { ObjectId }
+import lib.refs {
+    HEADS_PREFIX,
+    HEAD_NAME,
+    HeadValue,
+    REMOTES_PREFIX,
+    RefRecord,
+    branch_meant,
+    branch_ref_name,
+    dash_as_previous,
+}
+import lib.remote.remote { Remote, remote_names }
+import lib.worktrees { WorktreeEntry, first_branch_user }
+
+import src.branch_fault { ADVICE_REF_SYNTAX, BranchFault }
+import src.branch_track { configured_remote }
+import src.cmd_repo { abbreviate }
+import src.held { Holder }
+import src.objects { Repo }
+import src.setting { Advice, advice, bool_setting }
+import src.start_options { StartOptions }
+import src.start_error {
+    ADVICE_ADD_ORPHAN,
+    HeadFile,
+    ORPHAN_BARE,
+    ORPHAN_TRACK,
+    StartError,
+    UnbornHead,
+}
+
+const DEFAULT_REMOTE: StrView = "origin"
+const GUESS_REMOTE: StrView = "worktree.guessremote"
+
+# Where the new worktree goes, as the choice of a start reads it. The views
+# borrow the caller's path.
+pub struct Site
+    name: StrView               # its last component: the branch a bare `add <path>` means
+    shown: StrView              # the path as git names it in a message
+
+# What a new worktree starts from.
+pub enum Start
+    Commitish(String)           # what the commit-ish names, as it stands
+    NewBranch(String, String)   # a branch to make, by its short name, and where it starts
+    Orphan(String)              # a branch to start with no commit, by its short name
+
+# What the new worktree's HEAD is put on.
+pub enum HeadTarget
+    Branch(String, ObjectId)    # a branch, by its full ref, and the commit it is at
+    Unborn(String)              # a branch with no commit yet, by its full ref
+    Detached(ObjectId)
+
+# ============================================================================
+# Choosing the start
+# ============================================================================
+
+# What to start the new worktree from, as git chooses it. `--orphan` starts
+# a branch with no commit. With a branch option the branch is new and starts
+# at the commit-ish, HEAD by default. A bare `add <path>` means the branch
+# named for the path: the existing one, else a new one at HEAD. A commit-ish
+# that names nothing but the branch of one remote starts a new branch of
+# that name there. Where nothing can be started from, an unborn branch is
+# inferred, and stderr says so.
+#
+# Err(InUse) for a `-B` of a branch a worktree has, unless forced;
+# Err(InvalidReference) or Err(Unborn) when what is chosen names no commit.
+pub fn choose_start(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    entries: @Vec<WorktreeEntry>,
+    site: @Site
+) -> Result<Start, StartError>
+    refuse_reset_of_a_branch_in_use(options, repo, entries)?
+    if options.orphan
+        return Ok(Start.Orphan(string_from(options.named().unwrap_or(site.name))))
+    let start: Start = match options.commitish
+        Some(asked) => typed_start(options, repo, config, asked)?
+        None => untyped_start(options, repo, config, site)?
+    refuse_what_names_no_commit(options, repo, config, site, @start)?
+    Ok(start)
+
+# `-B <name>` of a branch a worktree has is refused before anything else is
+# looked at, unless forced.
+fn refuse_reset_of_a_branch_in_use(
+    options: @StartOptions,
+    repo: @&Repo,
+    entries: @Vec<WorktreeEntry>
+) -> Result<(), StartError>
+    let name: StrView = match options.reset()
+        Some(value) => value
+        None => return Ok(())
+    if options.force.given()
+        return Ok(())
+    match existing_branch(repo, name)?
+        Some(full) => refuse_in_use(entries, full.as_view())
+        None => Ok(())
+
+# Err(InUse) when a worktree has the branch `full`.
+fn refuse_in_use(entries: @Vec<WorktreeEntry>, full: StrView) -> Result<(), StartError>
+    match first_branch_user(entries, full)
+        Some(user) =>
+            let holder: Holder = Holder {
+                branch: string_from(full),
+                worktree: string_from(user.path()),
+            }
+            Err(StartError.InUse(holder))
+        None => Ok(())
+
+# The start a typed commit-ish asks for.
+fn typed_start(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    asked: StrView
+) -> Result<Start, StartError>
+    let from: StrView = dash_as_previous(asked)
+    # A name only one remote has means a new branch of that name there,
+    # whatever branch option was given with it.
+    if not options.detaches() and repo.resolve_rev(from).is_err()
+        match only_remote_branch(repo, config, from)?
+            Some(tracking) => return Ok(Start.NewBranch(string_from(from), tracking))
+            None => pass
+    match options.named()
+        Some(name) => Ok(Start.NewBranch(string_from(name), string_from(from)))
+        None => Ok(Start.Commitish(string_from(from)))
+
+# The start when no commit-ish was typed.
+fn untyped_start(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    site: @Site
+) -> Result<Start, StartError>
+    match options.named()
+        Some(name) =>
+            if infers_orphan(options, repo, config, Sources.Local)?
+                return Ok(Start.Orphan(string_from(name)))
+            return Ok(Start.NewBranch(string_from(name), string_from(HEAD_NAME)))
+        None => pass
+    if options.detaches()
+        return Ok(Start.Commitish(string_from(HEAD_NAME)))
+    if existing_branch(repo, site.name)?.is_some()
+        return Ok(Start.Commitish(string_from(site.name)))
+    if guesses_remote(options, config)?
+        match only_remote_branch(repo, config, site.name)?
+            Some(tracking) => return Ok(Start.NewBranch(string_from(site.name), tracking))
+            None => pass
+    if infers_orphan(options, repo, config, Sources.LocalAndRemote)?
+        return Ok(Start.Orphan(string_from(site.name)))
+    Ok(Start.NewBranch(string_from(site.name), string_from(HEAD_NAME)))
+
+# Where a branch to start from may be looked for before an unborn one is
+# inferred.
+enum Sources
+    Local
+    LocalAndRemote              # remote-tracking branches too, when they are guessed from
+
+# True when there is nothing to start a branch from, so the new worktree
+# gets an unborn one; stderr says so unless quiet. Err(Options) when the
+# options given do not go with an unborn branch; Err(RemoteNotFetched) when
+# a remote that could have had one was never fetched, unless forced.
+fn infers_orphan(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    sources: Sources
+) -> Result<bool, StartError>
+    if head_commit(repo)?.is_some() or has_ref_under(repo, HEADS_PREFIX)?
+        return Ok(false)
+    let guessing: bool = match sources
+        Local => false
+        LocalAndRemote => guesses_remote(options, config)?
+    if guessing
+        if has_ref_under(repo, REMOTES_PREFIX)?
+            return Ok(false)
+        if not options.force.given() and has_default_remote(config)
+            return Err(StartError.RemoteNotFetched)
+    if not options.quiet
+        eprint("No possible source branch, inferring '--orphan'\n")
+    if options.track.is_some()
+        return Err(StartError.Options(ORPHAN_TRACK))
+    if not options.checkout
+        return Err(StartError.Options(ORPHAN_BARE))
+    Ok(true)
+
+# Whether a bare `add <path>` looks for the path's name among the remotes:
+# `--[no-]guess-remote`, else `worktree.guessRemote`.
+fn guesses_remote(options: @StartOptions, config: @ConfigSet) -> Result<bool, StartError>
+    match options.guess_remote
+        Some(asked) => return Ok(asked)
+        None => pass
+    match bool_setting(config, GUESS_REMOTE)
+        Ok(set) => Ok(set.unwrap_or(false))
+        Err(bad) => Err(StartError.Setting(bad))
+
+# True when a fetch with no remote named would have one to go to: the only
+# remote there is, else `origin`.
+fn has_default_remote(config: @ConfigSet) -> bool
+    let names: Vec<String> = remote_names(config)
+    if names.len() == 1
+        return configured_remote(config, names[0].as_view()).is_some()
+    configured_remote(config, DEFAULT_REMOTE).is_some()
+
+# The commit HEAD is at; None on an unborn branch.
+fn head_commit(repo: @&Repo) -> Result<Option<ObjectId>, StartError>
+    let head: HeadValue = match repo.refs().read_head()
+        Ok(value) => value
+        Err(e) => return Err(StartError.Ref(e))
+    match head
+        Detached(id) => Ok(Some(id))
+        Symbolic(name) =>
+            match repo.refs().resolve(name.as_view())
+                Ok(found) => Ok(found)
+                Err(e) => Err(StartError.Ref(e))
+
+# True when the repository has a ref whose name starts with `prefix`.
+fn has_ref_under(repo: @&Repo, prefix: StrView) -> Result<bool, StartError>
+    let refs: Vec<RefRecord> = match repo.refs().list()
+        Ok(value) => value
+        Err(e) => return Err(StartError.Ref(e))
+    for i in 0..refs.len()
+        if refs[i].name.starts_with(prefix)
+            return Ok(true)
+    Ok(false)
+
+# Err unless what `start` starts from names a commit.
+fn refuse_what_names_no_commit(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    site: @Site,
+    start: @Start
+) -> Result<(), StartError>
+    let from: StrView = match start
+        Commitish(rev) => rev.as_view()
+        NewBranch(_, rev) => rev.as_view()
+        Orphan(_) => return Ok(())
+    if repo.resolve_rev(from).is_ok()
+        return Ok(())
+    if not from.eq(HEAD_NAME)
+        return Err(StartError.InvalidReference(string_from(from)))
+    Err(StartError.Unborn(unborn_head(options, repo, config, site)?))
+
+# What git says about a HEAD with no commit: a warning when other branches
+# exist, and the `--orphan` command to use instead when no commit-ish was
+# typed, as far as `advice.worktreeAddOrphan` lets it show. Neither when
+# quiet.
+fn unborn_head(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    site: @Site
+) -> Result<UnbornHead, StartError>
+    let advised: Advice = advice(config, ADVICE_ADD_ORPHAN)
+    if options.quiet
+        return Ok(UnbornHead { dangling: None, suggest: None, advised: advised })
+    var dangling: Option<HeadFile> = None
+    if has_ref_under(repo, HEADS_PREFIX)?
+        dangling = Some(head_file(repo)?)
+    var suggest: Option<String> = None
+    if options.commitish.is_none()
+        var arguments: String = string_new()
+        match options.named()
+            Some(name) => format_into(@&arguments, "-b {name} ")
+            None => pass
+        arguments.push_str(site.shown)
+        suggest = Some(arguments)
+    Ok(UnbornHead { dangling: dangling, suggest: suggest, advised: advised })
+
+# The HEAD file of the worktree the command runs in.
+fn head_file(repo: @&Repo) -> Result<HeadFile, StartError>
+    let git_dir: StrView = repo.layout().git_dir()
+    let real: String = match real_path(git_dir)
+        Ok(value) => value
+        Err(_) => string_from(git_dir)
+    var text: String = string_new()
+    match repo.refs().read_head()
+        Ok(head) =>
+            match head
+                Symbolic(name) => format_into(@&text, "ref: {name.as_view()}")
+                Detached(id) => text = id.to_hex()
+        Err(e) => return Err(StartError.Ref(e))
+    Ok(HeadFile { path: path_join(real.as_view(), HEAD_NAME), text: text })
+
+# The remote-tracking branch that follows a branch called `name`, as a full
+# ref: the only one there is, else the one of `checkout.defaultRemote`.
+# None when no remote has such a branch, or several do and none of them is
+# the default.
+fn only_remote_branch(
+    repo: @&Repo,
+    config: @ConfigSet,
+    name: StrView
+) -> Result<Option<String>, StartError>
+    var theirs: String = string_from(HEADS_PREFIX)
+    theirs.push_str(name)
+    let preferred: StrView = config.get_string("checkout.defaultRemote").unwrap_or("")
+    var first: Option<String> = None
+    var of_preferred: Option<String> = None
+    var matches: i64 = 0
+    let remotes: Vec<String> = remote_names(config)
+    for i in 0..remotes.len()
+        let remote: Remote = match configured_remote(config, remotes[i].as_view())
+            Some(value) => value
+            None => continue
+        let tracking: String = match remote.tracking_ref(theirs.as_view())
+            Some(value) => value
+            None => continue
+        if not has_ref(repo, tracking.as_view())?
+            continue
+        matches += 1
+        if remotes[i].as_view().eq(preferred)
+            of_preferred = Some(tracking.clone())
+        if first.is_none()
+            first = Some(tracking)
+    if matches == 1 then Ok(first) else Ok(of_preferred)
+
+# True when the ref `full` exists. Err(Ref) when the refs cannot be read.
+fn has_ref(repo: @&Repo, full: StrView) -> Result<bool, StartError>
+    match repo.refs().resolve(full)
+        Ok(found) => Ok(found.is_some())
+        Err(e) => Err(StartError.Ref(e))
+
+# The full ref name of the branch `name` means, an `@{-N}` being the branch
+# that checkout left, when it is a name a branch may have and the branch
+# exists.
+fn existing_branch(repo: @&Repo, name: StrView) -> Result<Option<String>, StartError>
+    let meant: String = match branch_meant(repo.refs(), name)
+        Ok(value) => value
+        Err(e) => return Err(StartError.Ref(e))
+    let full: String = match branch_ref_name(meant.as_view())
+        Some(value) => value
+        None => return Ok(None)
+    if has_ref(repo, full.as_view())? then Ok(Some(full)) else Ok(None)
+
+# The commit `rev` names. Err(InvalidReference) when it names none.
+fn start_commit(repo: @&Repo, rev: StrView) -> Result<ObjectId, StartError>
+    match repo.resolve_rev(rev)
+        Ok(id) => Ok(id)
+        Err(_) => Err(StartError.InvalidReference(string_from(rev)))
+
+# git's line for what is about to be made, on stderr.
+pub fn print_preparing(options: @StartOptions, repo: @&Repo, start: @Start)
+    match start
+        Orphan(name) => print_new_branch(options, repo, name.as_view())
+        NewBranch(name, _) => print_new_branch(options, repo, name.as_view())
+        Commitish(rev) =>
+            let from: StrView = rev.as_view()
+            let on_branch: bool = match existing_branch(repo, from)
+                Ok(found) => found.is_some() and not options.detaches()
+                Err(_) => false
+            if on_branch
+                eprint("Preparing worktree (checking out '{from}')\n")
+                return
+            match repo.resolve_rev(from)
+                Ok(id) =>
+                    let short: String = abbreviate(id, repo.abbrev())
+                    eprint("Preparing worktree (detached HEAD {short.as_view()})\n")
+                Err(_) => pass
+
+# The line for a branch that is made: reset, when `-B` names something that
+# is already a commit.
+fn print_new_branch(options: @StartOptions, repo: @&Repo, name: StrView)
+    if options.reset().is_some()
+        match repo.resolve_rev(name)
+            Ok(was) =>
+                let short: String = abbreviate(was, repo.abbrev())
+                eprint("Preparing worktree (resetting branch '{name}'; ")
+                eprint("was at {short.as_view()})\n")
+                return
+            Err(_) => pass
+    eprint("Preparing worktree (new branch '{name}')\n")
+
+# ============================================================================
+# Where HEAD goes
+# ============================================================================
+
+# What the new worktree's HEAD goes on: the branch `start` made or names,
+# unless a detached HEAD was asked for; an unborn branch for an orphan;
+# else the commit, detached.
+#
+# Err(InUse) for a branch a worktree has, unless forced; Err(Orphan) for an
+# unborn branch whose name is taken or is no branch name.
+pub fn head_target(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    entries: @Vec<WorktreeEntry>,
+    start: @Start
+) -> Result<HeadTarget, StartError>
+    match start
+        Orphan(name) => unborn_target(options, repo, config, entries, name.as_view())
+        NewBranch(name, _) => checked_out(options, repo, entries, name.as_view())
+        Commitish(rev) => checked_out(options, repo, entries, rev.as_view())
+
+fn checked_out(
+    options: @StartOptions,
+    repo: @&Repo,
+    entries: @Vec<WorktreeEntry>,
+    on: StrView
+) -> Result<HeadTarget, StartError>
+    if options.detaches()
+        return Ok(HeadTarget.Detached(start_commit(repo, on)?))
+    let full: String = match existing_branch(repo, on)?
+        Some(value) => value
+        None => return Ok(HeadTarget.Detached(start_commit(repo, on)?))
+    if not options.force.given()
+        refuse_in_use(entries, full.as_view())?
+    match repo.refs().resolve(full.as_view())
+        Ok(found) =>
+            match found
+                Some(tip) => Ok(HeadTarget.Branch(full, tip))
+                None => Err(StartError.InvalidReference(string_from(on)))
+        Err(e) => Err(StartError.Ref(e))
+
+fn unborn_target(
+    options: @StartOptions,
+    repo: @&Repo,
+    config: @ConfigSet,
+    entries: @Vec<WorktreeEntry>,
+    name: StrView
+) -> Result<HeadTarget, StartError>
+    let full: String = match branch_ref_name(name)
+        Some(value) => value
+        None =>
+            let hint: Advice = advice(config, ADVICE_REF_SYNTAX)
+            return Err(StartError.Orphan(BranchFault.BadName(string_from(name), hint)))
+    if not has_ref(repo, full.as_view())?
+        return Ok(HeadTarget.Unborn(full))
+    if not options.force.given()
+        refuse_in_use(entries, full.as_view())?
+    Err(StartError.Orphan(BranchFault.Exists(string_from(name))))

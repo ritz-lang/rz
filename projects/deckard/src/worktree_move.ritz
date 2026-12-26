@@ -1,0 +1,236 @@
+# worktree_move: `deckard worktree move` and `deckard worktree remove`.
+#
+#     worktree move [-f] [--[no-]relative-paths] <worktree> <new-path>
+#     worktree remove [-f] <worktree>
+#
+# Both act on a linked worktree whose links are sound, and both stop at a
+# lock unless forced twice. `move` renames the directory and rewrites the
+# two link files; `remove` deletes the directory, unless it holds changes
+# and no force was given, and then the record.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { leads_to_dir, path_basename, path_exists, path_join, remove_dir_all, rename }
+import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.index { Index, IndexEntry, IndexLoadError }
+import lib.repo { Layout, discover_layout }
+import lib.status { StatusOptions, StatusReport, scan }
+import lib.worktree_record { DOT_GIT, LinkStyle }
+import lib.worktree_path { Force, PathTaken, claim_path }
+import lib.worktrees { LinkFault, WorktreeEntry }
+
+import src.cmd_output { EXIT_FATAL }
+import src.setting { BadSetting }
+import src.worktree_target { LinkError, Target, TargetError, find_movable, link_style, write_links }
+
+const MODULES_DIR: StrView = "modules"
+const INDEX_FILE: StrView = "index"
+
+# git's status when part of what `remove` deletes would not go.
+const EXIT_PARTIAL: i32 = 255
+
+# Which of the two subcommands is running, for the messages they share.
+enum Verb
+    Move
+    Remove
+
+impl Verb
+    fn word(self: Verb) -> StrView
+        match self
+            Move => "move"
+            Remove => "remove"
+
+# Why a worktree was not moved or removed.
+enum MoveError
+    Target(TargetError)             # the argument names no linked worktree
+    Locked(Verb, String)            # the worktree is locked, for this reason
+    Broken(Verb, String)            # its links are not sound, in git's words
+    Submodules                      # it holds a checked-out submodule
+    BadIndex(String, IndexLoadError)    # its index, as git names the file, does not load
+    Taken(PathTaken, String)        # what has the destination, as git shows it
+    Rename(String, String, Errno)   # from, to, and the filesystem's reason
+    Setting(BadSetting)             # `worktree.useRelativePaths` is no boolean
+    Relink(String, LinkError)       # the moved worktree could not be linked again
+    Status(String, String)          # the worktree, and why its changes could not be read
+    Dirty(String)                   # the worktree, as typed, holds changes
+
+impl MoveError
+    # Print git's message for the failure and return git's fatal status.
+    fn report(self: MoveError) -> i32
+        match self
+            Target(e) => return e.report()
+            Locked(verb, reason) =>
+                let word: StrView = verb.word()
+                if reason.is_empty()
+                    eprint("fatal: cannot {word} a locked working tree;\n")
+                else
+                    let why: StrView = reason.as_view()
+                    eprint("fatal: cannot {word} a locked working tree, lock reason: {why}\n")
+                eprint("use '{word} -f -f' to override or unlock first\n")
+            Broken(verb, why) =>
+                let word: StrView = verb.word()
+                eprint("fatal: validation failed, cannot {word} working tree: {why.as_view()}\n")
+            Submodules =>
+                eprint("fatal: working trees containing submodules cannot be moved or removed\n")
+            BadIndex(file, e) =>
+                let why: String = e.describe()
+                eprint("fatal: {file.as_view()}: {why.as_view()}\n")
+            Taken(what, shown) =>
+                let text: String = what.describe(shown.as_view(), "move")
+                eprint("fatal: {text.as_view()}\n")
+            Rename(from, to, e) =>
+                let why: StrView = e.message()
+                eprint("fatal: failed to move '{from.as_view()}' to '{to.as_view()}': {why}\n")
+            Setting(bad) => bad.print()
+            Relink(path, e) =>
+                let why: String = e.describe()
+                eprint("fatal: could not link '{path.as_view()}': {why.as_view()}\n")
+            Status(shown, why) =>
+                let at: StrView = shown.as_view()
+                eprint("fatal: failed to run 'git status' on '{at}': {why.as_view()}\n")
+            Dirty(shown) =>
+                eprint("fatal: '{shown.as_view()}' contains modified or untracked files, ")
+                eprint("use --force to delete it\n")
+        EXIT_FATAL
+
+# `deckard worktree move <from> <to>`; `force` is what its `-f`s ask, and
+# `relative` is `--[no-]relative-paths` when either was given.
+pub fn run_worktree_move(from: StrView, to: StrView, force: Force, relative: Option<bool>) -> i32
+    match move_worktree(from, to, force, relative)
+        Ok(_) => 0
+        Err(e) => e.report()
+
+fn move_worktree(
+    from: StrView,
+    to: StrView,
+    force: Force,
+    relative: Option<bool>
+) -> Result<(), MoveError>
+    let target: Target = match find_movable(from)
+        Ok(value) => value
+        Err(e) => return Err(MoveError.Target(e))
+    let entry: @WorktreeEntry = target.entry()
+    var destination: String = match path_resolve(target.here(), to)
+        Ok(value) => value
+        Err(e) => return Err(MoveError.Rename(string_from(entry.path()), string_from(to), e))
+    var shown: String = target.shown(to)
+    # Onto a directory means into it, under the worktree's own name.
+    if leads_to_dir(destination.as_view())
+        let name: StrView = path_basename(entry.path())
+        destination = path_join(destination.as_view(), name)
+        shown = path_join(shown.as_view().trim_end_byte('/'), name)
+    match claim_path(target.entries(), destination.as_view(), force)
+        Ok(_) => pass
+        Err(taken) => return Err(MoveError.Taken(taken, shown))
+    refuse_submodules(@target)?
+    refuse_locked(entry, Verb.Move, force)?
+    match entry.link_fault()
+        Some(fault) => return Err(broken(@target, Verb.Move, @fault))
+        None => pass
+    let style: LinkStyle = match link_style(target.config(), relative)
+        Ok(value) => value
+        Err(bad) => return Err(MoveError.Setting(bad))
+    match rename(entry.path(), destination.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(MoveError.Rename(string_from(entry.path()), shown, e))
+    match write_links(target.record(), destination.as_view(), style, target.config())
+        Ok(_) => Ok(())
+        Err(e) => Err(MoveError.Relink(destination, e))
+
+# The fault in the target's links, as the refusal git words for it.
+fn broken(target: @Target, verb: Verb, fault: @LinkFault) -> MoveError
+    MoveError.Broken(verb, fault.describe(target.entry().path(), target.shown_record()))
+
+# Err(Locked) for a locked worktree unless `force` takes a locked one.
+fn refuse_locked(entry: @WorktreeEntry, verb: Verb, force: Force) -> Result<(), MoveError>
+    if force.takes_locked()
+        return Ok(())
+    match entry.lock()
+        Some(reason) => Err(MoveError.Locked(verb, string_from(reason)))
+        None => Ok(())
+
+# Err(Submodules) when the worktree holds a submodule that is checked out,
+# or its record a `modules` directory: git moves and removes neither.
+# Err(BadIndex) when its index does not load, so there is no telling.
+fn refuse_submodules(target: @Target) -> Result<(), MoveError>
+    let record_dir: StrView = target.record().dir()
+    let modules: String = path_join(record_dir, MODULES_DIR)
+    if leads_to_dir(modules.as_view())
+        return Err(MoveError.Submodules)
+    let index: Index = match Index.load(record_dir, target.kind())
+        Ok(value) => value
+        Err(e) =>
+            let file: String = path_join(target.shown_record(), INDEX_FILE)
+            return Err(MoveError.BadIndex(file, e))
+    let root: StrView = target.entry().path()
+    for i in 0..index.entry_count()
+        let entry: @IndexEntry = match index.entry(i)
+            Some(value) => value
+            None => continue
+        if not entry.is_gitlink()
+            continue
+        let submodule: String = path_join(root, entry.path.as_view())
+        let its_git: String = path_join(submodule.as_view(), DOT_GIT)
+        if path_exists(its_git.as_view())
+            return Err(MoveError.Submodules)
+    Ok(())
+
+# `deckard worktree remove <worktree>`; `force` is what its `-f`s ask.
+pub fn run_worktree_remove(shown: StrView, force: Force) -> i32
+    match remove_worktree(shown, force)
+        Ok(status) => status
+        Err(e) => e.report()
+
+# Ok is the exit status: EXIT_PARTIAL when part of the directory or the
+# record would not go, which git reports and does not stop for.
+fn remove_worktree(shown: StrView, force: Force) -> Result<i32, MoveError>
+    let target: Target = match find_movable(shown)
+        Ok(value) => value
+        Err(e) => return Err(MoveError.Target(e))
+    let entry: @WorktreeEntry = target.entry()
+    refuse_locked(entry, Verb.Remove, force)?
+    # A worktree that is already gone leaves only its record to remove.
+    match entry.link_fault()
+        Some(fault) =>
+            match @fault
+                WorktreeGone => pass
+                NoGitFile | NotAGitFile | PointsElsewhere =>
+                    return Err(broken(@target, Verb.Remove, @fault))
+        None => pass
+    var status: i32 = 0
+    if path_exists(entry.path())
+        if not force.given()
+            refuse_submodules(@target)?
+            refuse_changes(entry, shown)?
+        match remove_dir_all(entry.path())
+            Ok(_) => pass
+            Err(e) =>
+                let why: StrView = e.message()
+                eprint("error: failed to delete '{entry.path()}': {why}\n")
+                status = EXIT_PARTIAL
+    # Past the directory there is no going back: the record goes whatever
+    # was left behind.
+    match target.record().remove()
+        Ok(_) => pass
+        Err(e) =>
+            let why: StrView = e.message()
+            eprint("error: failed to delete '{target.shown_record()}': {why}\n")
+            status = EXIT_PARTIAL
+    Ok(status)
+
+# Err(Dirty) when `git status --porcelain` in the worktree would print a
+# line: a change, staged or not, or an untracked file.
+fn refuse_changes(entry: @WorktreeEntry, shown: StrView) -> Result<(), MoveError>
+    let layout: Layout = match discover_layout(entry.path())
+        Ok(value) => value
+        Err(e) => return Err(MoveError.Status(string_from(shown), e.describe()))
+    let report: StatusReport = match scan(@layout, StatusOptions.new())
+        Ok(value) => value
+        Err(e) => return Err(MoveError.Status(string_from(shown), e.describe()))
+    if report.len() > 0
+        return Err(MoveError.Dirty(string_from(shown)))
+    Ok(())

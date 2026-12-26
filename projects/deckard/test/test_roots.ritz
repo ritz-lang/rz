@@ -1,0 +1,181 @@
+# test/test_roots.ritz - the objects a repository keeps alive.
+#
+# `collect_roots` must name what git's own reachability starts from: every
+# ref, loose or packed, and each worktree's HEAD, reflog entries and index
+# objects. It names each linked worktree's own refs as well, which git
+# leaves out. git builds the repositories and names the objects expected.
+
+import ritzlib.fs { path_basename, path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, expect_write }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.repo { Layout, discover_layout }
+
+import lib.roots { RootsError, collect_roots }
+import test.support.twin { Twin, git_ok, linked_twin, twin_with_history }
+
+# The object ID `git <args>` prints in the worktree at `root`.
+[[test_helper]]
+fn git_id(root: StrView, args: Span<StrView>) -> ObjectId
+    let answer: Captured = git_ok(root, args)
+    match ObjectId.parse(strview_from_bytes(answer.output()).trim())
+        Ok(id) => id
+        Err(_) =>
+            assert false, "git prints an object ID"
+            unreachable("the assert stops the test")
+
+# The roots of the repository the worktree at `root` belongs to.
+[[test_helper]]
+fn roots_at(root: StrView) -> Vec<ObjectId>
+    let layout: Layout = match discover_layout(root)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the worktree is in a repository"
+            unreachable("the assert stops the test")
+    match collect_roots(@layout, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the roots collect"
+            unreachable("the assert stops the test")
+
+# True when `ids` holds `id`.
+fn has_id(ids: @Vec<ObjectId>, id: ObjectId) -> bool
+    for i in 0..ids.len()
+        if ids.get(i).same(id)
+            return true
+    false
+
+[[test]]
+fn test_collect_roots_reads_head_loose_and_packed_refs() -> i32
+    let twin: Twin = twin_with_history("roots-refs")
+    let repo: StrView = twin.theirs()
+    let tag: []StrView = ["tag", "v1", "HEAD~1"]
+    git_ok(repo, @tag)
+    let branch: []StrView = ["branch", "packed", "HEAD~1"]
+    git_ok(repo, @branch)
+    let pack: []StrView = ["pack-refs", "--all"]
+    git_ok(repo, @pack)
+    let commit: []StrView = ["commit", "-q", "--allow-empty", "-m", "three"]
+    git_ok(repo, @commit)
+
+    let head: []StrView = ["rev-parse", "HEAD"]
+    let older: []StrView = ["rev-parse", "refs/heads/packed"]
+    let tip: ObjectId = git_id(repo, @head)
+    let packed: ObjectId = git_id(repo, @older)
+    let roots: Vec<ObjectId> = roots_at(repo)
+    assert has_id(@roots, tip), "HEAD through the loose refs/heads/main"
+    assert has_id(@roots, packed), "a ref only packed-refs holds"
+    twin.remove()
+    0
+
+[[test]]
+fn test_collect_roots_takes_each_linked_worktrees_head_reflog_and_index() -> i32
+    let twin: Twin = twin_with_history("roots-linked")
+    let side: Twin = linked_twin(@twin, "side")
+    let wt: StrView = side.theirs()
+    let head: []StrView = ["rev-parse", "HEAD"]
+
+    # A commit only the linked worktree's reflog names.
+    let detach: []StrView = ["checkout", "-q", "--detach"]
+    git_ok(wt, @detach)
+    let lose: []StrView = ["commit", "-q", "--allow-empty", "-m", "lost"]
+    git_ok(wt, @lose)
+    let lost: ObjectId = git_id(wt, @head)
+    let back: []StrView = ["checkout", "-q", "--detach", "HEAD~1"]
+    git_ok(wt, @back)
+
+    # A commit only its detached HEAD names.
+    let keep: []StrView = ["commit", "-q", "--allow-empty", "-m", "kept"]
+    git_ok(wt, @keep)
+    let kept: ObjectId = git_id(wt, @head)
+
+    # A blob only its index names.
+    let path: String = path_join(wt, "staged.txt")
+    expect_write(path.as_view(), "staged in the linked worktree\n")
+    let add: []StrView = ["add", "staged.txt"]
+    git_ok(wt, @add)
+    let blob: []StrView = ["rev-parse", ":staged.txt"]
+    let staged: ObjectId = git_id(wt, @blob)
+
+    let from_main: Vec<ObjectId> = roots_at(twin.theirs())
+    assert has_id(@from_main, kept), "the linked worktree's HEAD, from the main worktree"
+    assert has_id(@from_main, lost), "its reflog, from the main worktree"
+    assert has_id(@from_main, staged), "its index, from the main worktree"
+
+    let from_linked: Vec<ObjectId> = roots_at(wt)
+    assert has_id(@from_linked, kept), "the linked worktree's HEAD, from itself"
+    assert has_id(@from_linked, lost), "its reflog, from itself"
+    assert has_id(@from_linked, staged), "its index, from itself"
+
+    let main_head: ObjectId = git_id(twin.theirs(), @head)
+    assert has_id(@from_linked, main_head), "the main worktree's HEAD, from the linked one"
+    side.remove()
+    twin.remove()
+    0
+
+[[test]]
+fn test_collect_roots_takes_a_linked_worktrees_own_refs() -> i32
+    let twin: Twin = twin_with_history("roots-own-refs")
+    let side: Twin = linked_twin(@twin, "side")
+    let wt: StrView = side.theirs()
+    let head: []StrView = ["rev-parse", "HEAD"]
+
+    # A commit only `refs/worktree/keep`, a ref of the linked worktree
+    # alone, names: its HEAD moves off it and every reflog is emptied.
+    let detach: []StrView = ["checkout", "-q", "--detach"]
+    git_ok(wt, @detach)
+    let commit: []StrView = ["commit", "-q", "--allow-empty", "-m", "own"]
+    git_ok(wt, @commit)
+    let own: ObjectId = git_id(wt, @head)
+    let keep: []StrView = ["update-ref", "refs/worktree/keep", "HEAD"]
+    git_ok(wt, @keep)
+    let back: []StrView = ["checkout", "-q", "--detach", "HEAD~1"]
+    git_ok(wt, @back)
+    let expire: []StrView = ["reflog", "expire", "--expire=now", "--all"]
+    git_ok(wt, @expire)
+
+    let from_main: Vec<ObjectId> = roots_at(twin.theirs())
+    assert has_id(@from_main, own), "a linked worktree's own ref, from the main worktree"
+    let from_linked: Vec<ObjectId> = roots_at(wt)
+    assert has_id(@from_linked, own), "and from the linked worktree itself"
+    side.remove()
+    twin.remove()
+    0
+
+# Why the roots of the repository the worktree at `root` belongs to do not
+# collect, in a word: `collected` when they do.
+[[test_helper]]
+fn roots_fail(root: StrView) -> StrView
+    let layout: Layout = match discover_layout(root)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the worktree is in a repository"
+            unreachable("the assert stops the test")
+    match collect_roots(@layout, HashKind.Sha1)
+        Ok(_) => "collected"
+        Err(e) =>
+            let cause: StrView = match @e
+                Records(_) => "records"
+                Index(_) => "index"
+                CacheTree(_) => "cache tree"
+                Refs(_) => "refs"
+            assert not e.describe().is_empty(), "the failure has a sentence"
+            cause
+
+[[test]]
+fn test_collect_roots_refuses_rather_than_collect_fewer() -> i32
+    let twin: Twin = twin_with_history("roots-refuse")
+    let side: Twin = linked_twin(@twin, "side")
+    let records: String = path_join(twin.theirs(), ".git/worktrees")
+    let record: String = path_join(records.as_view(), path_basename(side.theirs()))
+    let index: String = path_join(record.as_view(), "index")
+    expect_write(index.as_view(), "not an index\n")
+    assert roots_fail(twin.theirs()).eq("index"), "a linked index, from main"
+    assert roots_fail(side.theirs()).eq("index"), "and from the linked one"
+    side.remove()
+    twin.remove()
+    0

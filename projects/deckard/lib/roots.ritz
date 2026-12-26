@@ -1,0 +1,148 @@
+# roots: the objects a repository keeps alive.
+#
+# Reachability starts from git's roots: every ref, and for the main worktree
+# and each linked one its HEAD, every entry of its reflogs and every object
+# its index names. One kind of root is more than git's: the refs a worktree
+# keeps to itself (`refs/bisect/`, `refs/worktree/`) count for every
+# worktree, where git counts them only for the one it runs in, so a `gc` in
+# one worktree cannot drop what a bisect in another still names.
+#
+# `fsck` reports what the roots do not reach and `gc` packs what they do, so
+# both take them from here, whichever worktree they run in.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, leads_to_dir, path_exists, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.index { Index, IndexLoadError }
+import lib.index_ext { CacheTree }
+import lib.index_io { IndexError }
+import lib.object.id { HashKind, ObjectId }
+import lib.refs { HeadValue, PackedRefs, RefStore }
+import lib.refs.error { RefError }
+import lib.refs.packed { RefRecord }
+import lib.repo { Layout }
+import lib.worktree_record { Record, record_at, record_ids }
+
+const HEAD_FILE: StrView = "HEAD"
+
+# Why the roots could not be collected.
+pub enum RootsError
+    Records(Errno)              # the worktree records could not be listed
+    Index(IndexLoadError)       # a worktree's index could not be loaded
+    CacheTree(IndexError)       # an index's cache of trees is malformed
+    Refs(RefError)              # a ref could not be read
+
+impl RootsError
+    # One sentence naming what went wrong, for a command's fatal message.
+    pub fn describe(self: RootsError) -> String
+        match self
+            Records(e) => string_from(e.message())
+            Index(e) => e.describe()
+            CacheTree(e) => e.describe()
+            Refs(e) => e.describe()
+
+# Every root of the repository at `layout`: each ref's object, a worktree's
+# own refs included, and each worktree's HEAD, reflog entries and index
+# objects, the main worktree's first. An ID may be listed more than once. A
+# directory under `worktrees` with no HEAD is a leftover and is passed
+# over; a HEAD that cannot be read is an error.
+pub fn collect_roots(layout: @Layout, kind: HashKind) -> Result<Vec<ObjectId>, RootsError>
+    let common_dir: StrView = layout.common_dir()
+    var roots: Vec<ObjectId> = vec_new<ObjectId>()
+    let main: RefStore = RefStore.open(common_dir, kind)
+    let packed: PackedRefs = match main.packed()
+        Ok(value) => value
+        Err(e) => return Err(RootsError.Refs(e))
+    worktree_roots(common_dir, @main, @packed, @&roots)?
+    let records: Vec<RefRecord> = match main.list()
+        Ok(value) => value
+        Err(e) => return Err(RootsError.Refs(e))
+    push_tips(@records, @&roots)
+
+    let ids: Vec<String> = match record_ids(common_dir)
+        Ok(value) => value
+        Err(e) => return Err(RootsError.Records(e))
+    for i in 0..ids.len()
+        let record: Record = match record_at(common_dir, ids[i].as_view())
+            Some(value) => value
+            None => continue
+        let head: String = path_join(record.dir(), HEAD_FILE)
+        if not leads_to_dir(record.dir()) or not path_exists(head.as_view())
+            continue
+        let own: RefStore = RefStore.open_shared(record.dir(), common_dir, kind)
+        worktree_roots(record.dir(), @own, @packed, @&roots)?
+        let own_refs: Vec<RefRecord> = match own.list_own()
+            Ok(value) => value
+            Err(e) => return Err(RootsError.Refs(e))
+        push_tips(@own_refs, @&roots)
+    Ok(roots)
+
+fn push_tips(records: @Vec<RefRecord>, roots: @&Vec<ObjectId>)
+    for i in 0..records.len()
+        roots.push(records[i].id)
+
+# The roots one worktree's directory holds: its HEAD, its reflogs and its
+# index. `refs` is that worktree's view of the refs, and `packed` the
+# repository's packed ones.
+fn worktree_roots(
+    git_dir: StrView,
+    refs: @RefStore,
+    packed: @PackedRefs,
+    roots: @&Vec<ObjectId>
+) -> Result<(), RootsError>
+    match head_tip(refs, packed)?
+        Some(id) => roots.push(id)
+        None => pass
+    let logged: Vec<ObjectId> = match refs.reflog_ids()
+        Ok(value) => value
+        Err(e) => return Err(RootsError.Refs(e))
+    for i in 0..logged.len()
+        roots.push(logged.get(i))
+    index_roots(git_dir, refs.hash_kind(), roots)
+
+# The commit a worktree's HEAD names; None for an unborn branch.
+fn head_tip(refs: @RefStore, packed: @PackedRefs) -> Result<Option<ObjectId>, RootsError>
+    let value: HeadValue = match refs.read_head()
+        Ok(v) => v
+        Err(e) => return Err(RootsError.Refs(e))
+    match value
+        Detached(id) => Ok(Some(id))
+        Symbolic(name) =>
+            match refs.resolve_in(packed, name.as_view())
+                Ok(found) => Ok(found)
+                Err(e) => Err(RootsError.Refs(e))
+
+# Every object the index at `git_dir` names: each entry's blob, a gitlink's
+# commit excepted, and each tree its cache-tree extension holds.
+fn index_roots(git_dir: StrView, kind: HashKind, roots: @&Vec<ObjectId>) -> Result<(), RootsError>
+    let index: Index = match Index.load(git_dir, kind)
+        Ok(value) => value
+        Err(e) => return Err(RootsError.Index(e))
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) =>
+                if not entry.is_gitlink()
+                    roots.push(entry.id)
+            None => pass
+    match index.cache_tree()
+        Ok(cached) =>
+            match cached
+                Some(tree) => cache_tree_roots(@tree, roots)
+                None => pass
+        Err(e) => return Err(RootsError.CacheTree(e))
+    Ok(())
+
+# The tree each valid cache-tree node names; an invalidated node names none.
+fn cache_tree_roots(tree: @CacheTree, roots: @&Vec<ObjectId>)
+    for i in 0..tree.count()
+        match tree.node(i)
+            Some(node) =>
+                match node.id
+                    Some(id) => roots.push(id)
+                    None => pass
+            None => pass

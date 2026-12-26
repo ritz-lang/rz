@@ -1,0 +1,164 @@
+# test/test_refs_clash.ritz - the refs a new ref cannot be made beside
+# (lib/refs/clash.ritz), and how `RefStore.update` refuses one: a name that
+# leads into an existing ref's, or that an existing ref's leads into,
+# wherever that ref is kept. git makes the repository.
+
+import ritzlib.fs { is_dir, mkdir_all, path_join, symlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs { RefError, RefRecord, RefStorage, RefStore }
+import lib.refs.clash { loose_clash, packed_clash }
+
+import test.support.stores { store_at }
+import test.support.yard { Yard, git_in_both, yard_with_history }
+
+const AT_THE_LOCK: StrView = "cannot lock ref 'refs/heads/a': "
+const BELOW_TAKEN: StrView = "'refs/heads/a/b/c' exists; cannot create 'refs/heads/a'"
+const ABOVE_TAKEN: StrView = "'refs/heads/a/b/c' exists; cannot create 'refs/heads/a/b/c/d'"
+
+# What stands in the way of the ref `name` among the loose refs of git's
+# side of `yard`, as text: `nothing` when the name is free.
+[[test_helper]]
+fn loose_in_the_way(yard: @Yard, name: StrView) -> String
+    let git_dir: String = path_join(yard.main.theirs(), ".git")
+    match loose_clash(git_dir.as_view(), name)
+        Ok(found) => found.unwrap_or(string_from("nothing"))
+        Err(_) =>
+            assert false, "the loose refs are read"
+            unreachable("the assert stops the test")
+
+# A packed ref called `name`.
+fn packed(name: StrView) -> RefRecord
+    RefRecord { name: string_from(name), id: ObjectId.zero(HashKind.Sha1), peeled: None }
+
+# What `update` says of making the ref `name` at the commit of `main` on
+# git's side of `yard`: `made`, or the refusal's sentence.
+[[test_helper]]
+fn made(yard: @Yard, name: StrView) -> String
+    let refs: RefStore = store_at(yard.main.theirs())
+    let tip: ObjectId = match refs.resolve("refs/heads/main")
+        Ok(found) =>
+            match found
+                Some(id) => id
+                None =>
+                    assert false, "main has a commit"
+                    unreachable("the assert stops the test")
+        Err(_) =>
+            assert false, "main is read"
+            unreachable("the assert stops the test")
+    match refs.update(name, tip, None, None)
+        Ok(_) => string_from("made")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_loose_clash_names_the_ref_a_name_runs_into() -> i32
+    let yard: Yard = yard_with_history("7168clash-loose")
+    let deep: []StrView = ["branch", "a/b/c"]
+    git_in_both(@yard, @deep)
+    let other: []StrView = ["branch", "a/b/d"]
+    git_in_both(@yard, @other)
+    let below: String = loose_in_the_way(@yard, "refs/heads/a")
+    assert below.as_view().eq("refs/heads/a/b/c"), "the first ref below the name"
+    let nearer: String = loose_in_the_way(@yard, "refs/heads/a/b")
+    assert nearer.as_view().eq("refs/heads/a/b/c"), "one level down"
+    let above: String = loose_in_the_way(@yard, "refs/heads/a/b/c/d")
+    assert above.as_view().eq("refs/heads/a/b/c"), "a ref that is a leading part of the name"
+    let sibling: String = loose_in_the_way(@yard, "refs/heads/a/b/e")
+    assert sibling.as_view().eq("nothing"), "a sibling is free"
+    let existing: String = loose_in_the_way(@yard, "refs/heads/side")
+    assert existing.as_view().eq("nothing"), "so is a ref that exists"
+    let alike: String = loose_in_the_way(@yard, "refs/heads/ab")
+    assert alike.as_view().eq("nothing"), "and a name that only starts alike"
+    0
+
+[[test]]
+fn test_loose_clash_clears_the_directories_deleted_refs_leave() -> i32
+    let yard: Yard = yard_with_history("7168clash-empty")
+    let git_dir: String = path_join(yard.main.theirs(), ".git")
+    let left: String = path_join(git_dir.as_view(), "refs/heads/gone/deeper")
+    let logs: String = path_join(git_dir.as_view(), "logs/refs/heads/gone/deeper")
+    match mkdir_all(left.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the empty directories are made"
+    match mkdir_all(logs.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "and those of the reflog"
+    let free: String = loose_in_the_way(@yard, "refs/heads/gone")
+    assert free.as_view().eq("nothing"), "no ref is in the way"
+    let was: String = path_join(git_dir.as_view(), "refs/heads/gone")
+    assert not is_dir(was.as_view()), "and the directories are gone"
+    let was_log: String = path_join(git_dir.as_view(), "logs/refs/heads/gone")
+    assert not is_dir(was_log.as_view()), "with those of the reflog"
+    assert made(@yard, "refs/heads/gone").as_view().eq("made"), "so the ref can be made"
+    0
+
+[[test]]
+fn test_packed_clash_names_the_packed_ref_a_name_runs_into() -> i32
+    var records: Vec<RefRecord> = vec_new<RefRecord>()
+    records.push(packed("refs/heads/a/b/c"))
+    records.push(packed("refs/heads/a/b/d"))
+    records.push(packed("refs/heads/main"))
+    let below: Option<String> = packed_clash(@records, "refs/heads/a")
+    assert below.unwrap_or(string_from("")).as_view().eq("refs/heads/a/b/c"), "the first below it"
+    let above: Option<String> = packed_clash(@records, "refs/heads/main/x")
+    assert above.unwrap_or(string_from("")).as_view().eq("refs/heads/main"), "a leading part"
+    assert packed_clash(@records, "refs/heads/a/b/e").is_none(), "a sibling is free"
+    assert packed_clash(@records, "refs/heads/mainline").is_none(), "a name that only starts alike"
+    assert packed_clash(@records, "refs/heads/main").is_none(), "a ref that exists"
+    0
+
+[[test]]
+fn test_update_refuses_a_name_that_runs_into_a_ref_in_gits_words() -> i32
+    let yard: Yard = yard_with_history("7168clash-update")
+    let deep: []StrView = ["branch", "a/b/c"]
+    git_in_both(@yard, @deep)
+    let loose: String = made(@yard, "refs/heads/a")
+    assert loose.as_view().starts_with(AT_THE_LOCK), "a loose ref in the way is met at the lock"
+    assert loose.as_view().ends_with(BELOW_TAKEN), "and named with the ref that was wanted"
+    let pack: []StrView = ["pack-refs", "--all"]
+    git_in_both(@yard, @pack)
+    let packed_below: String = made(@yard, "refs/heads/a")
+    assert packed_below.as_view().eq(BELOW_TAKEN), "a packed ref in the way is named alone"
+    let packed_above: String = made(@yard, "refs/heads/a/b/c/d")
+    assert packed_above.as_view().eq(ABOVE_TAKEN), "and so is one that is a leading part"
+    assert made(@yard, "refs/heads/a/b/c").as_view().eq("made"), "the ref itself still moves"
+    0
+
+[[test]]
+fn test_a_name_clash_says_where_the_ref_in_the_way_is_kept() -> i32
+    let loose: RefError = RefError.NameTaken(string_from("a/b"), string_from("a"), RefStorage.Loose)
+    let locked: String = loose.describe()
+    assert locked.as_view().eq("cannot lock ref 'a': 'a/b' exists; cannot create 'a'"), "loose"
+    let kept: RefError = RefError.NameTaken(string_from("a/b"), string_from("a"), RefStorage.Packed)
+    let plain: String = kept.describe()
+    assert plain.as_view().eq("'a/b' exists; cannot create 'a'"), "packed"
+    0
+
+[[test]]
+fn test_loose_clash_removes_nothing_through_a_symbolic_link() -> i32
+    let yard: Yard = yard_with_history("7168clash-link")
+    let git_dir: String = path_join(yard.main.theirs(), ".git")
+    let outside: String = path_join(yard.theirs_dir.as_view(), "outside/empty")
+    match mkdir_all(outside.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a directory outside the repository is made"
+    let target: String = path_join(yard.theirs_dir.as_view(), "outside")
+    let link: String = path_join(git_dir.as_view(), "refs/heads/planted")
+    match symlink(target.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is planted"
+    match loose_clash(git_dir.as_view(), "refs/heads/planted/empty")
+        Ok(_) =>
+            assert false, "a name that runs through a link is refused"
+        Err(e) =>
+            assert e.describe().as_view().eq("the ref path leaves the .git directory"), "as unsafe"
+    assert is_dir(outside.as_view()), "and what the link leads to is left alone"
+    0

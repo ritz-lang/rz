@@ -1,0 +1,121 @@
+# refs/reflog: the lines of a reflog.
+#
+# `logs/<ref>` holds one line per move of the ref:
+# `<old> <new> <ident> <seconds> <+hhmm>\t<message>`, the zero ID standing
+# for "no value" and the tab left out before an empty message.
+
+import ritzlib.datetime { GitDate }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+
+pub const LOGS_DIR: StrView = "logs"
+
+# How HEAD's reflog words a checkout: `checkout: moving from <a> to <b>`.
+const CHECKOUT_PREFIX: StrView = "checkout: moving from "
+const CHECKOUT_TARGET: StrView = " to "
+
+# One reflog line's identity and when it happened. The text views borrow the
+# caller's buffers and must outlive the append call.
+pub struct ReflogEntry
+    ident: StrView          # `Name <email>`, exactly as git writes it
+    date: GitDate           # the instant and offset; git's `<seconds> <+hhmm>`
+    message: StrView
+
+# `logs/<name>`, or `logs/HEAD`.
+pub fn reflog_rel(name: StrView) -> String
+    var out: String = string_from(LOGS_DIR)
+    out.push('/')
+    out.push_str(name)
+    out
+
+# One reflog line: `<old> <new> <ident> <stamp>\t<message>`, where `stamp` is
+# git's `<seconds> <+hhmm>` form, already formatted by `DateFormat.Raw`.
+pub fn reflog_line(
+    kind: HashKind,
+    old: Option<ObjectId>,
+    new: ObjectId,
+    entry: @ReflogEntry,
+    stamp: StrView
+) -> String
+    let old_hex: String = match old
+        Some(id) => id.to_hex()
+        None => zero_hex(kind)
+    let new_hex: String = new.to_hex()
+    let old_view: StrView = old_hex.as_view()
+    let new_view: StrView = new_hex.as_view()
+    var out: String = string_new()
+    format_into(@&out, "{old_view} {new_view} {entry.ident} {stamp}")
+    # git writes no tab before a message that is empty.
+    if not entry.message.is_empty()
+        format_into(@&out, "\t{entry.message}")
+    out.push('\n')
+    out
+
+# `hex_len` zero digits: the old value of a ref being created.
+fn zero_hex(kind: HashKind) -> String
+    var out: String = string_with_cap(kind.hex_len())
+    for _ in 0..kind.hex_len()
+        out.push('0')
+    out
+
+# Add the old and new ID of each `<old> <new> ...` line in `text`.
+pub fn reflog_text_ids(text: StrView, kind: HashKind, out: @&Vec<ObjectId>)
+    let hex: i64 = kind.hex_len()
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        rest = if end >= rest.len then "" else rest.skip(end + 1)
+        if line.len < 2 * hex + 1
+            continue
+        reflog_id(line.take(hex), out)
+        reflog_id(line.skip(hex + 1).take(hex), out)
+
+# Add the ID `text` names, unless it is not one or is the zero ID.
+fn reflog_id(text: StrView, out: @&Vec<ObjectId>)
+    match ObjectId.parse(text)
+        Ok(id) =>
+            if not id.is_zero()
+                out.push(id)
+        Err(_) => pass
+
+# One `checkout: moving from <from> to <to>` line of HEAD's reflog. The
+# views borrow the reflog's text.
+pub struct CheckoutMove
+    moved_to: ObjectId      # where HEAD went
+    from: StrView           # the branch left, or the commit when HEAD was detached
+    to: StrView             # what was asked for
+
+# The checkouts the reflog `text` records, oldest first. A line that is no
+# checkout, or does not parse, is passed over.
+pub fn checkout_moves(text: StrView, kind: HashKind) -> Vec<CheckoutMove>
+    let hex: i64 = kind.hex_len()
+    var moves: Vec<CheckoutMove> = vec_new<CheckoutMove>()
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        rest = if end >= rest.len then "" else rest.skip(end + 1)
+        let tab: i64 = line.find_byte('\t')
+        if tab >= line.len or line.len < 2 * hex + 1
+            continue
+        let message: StrView = line.skip(tab + 1)
+        if not message.starts_with(CHECKOUT_PREFIX)
+            continue
+        let named: StrView = message.skip(CHECKOUT_PREFIX.len)
+        let to: i64 = named.find(CHECKOUT_TARGET)
+        if to >= named.len
+            continue
+        let moved_to: ObjectId = match ObjectId.parse(line.skip(hex + 1).take(hex))
+            Ok(id) => id
+            Err(_) => continue
+        moves.push(CheckoutMove {
+            moved_to: moved_to,
+            from: named.take(to),
+            to: named.skip(to + CHECKOUT_TARGET.len),
+        })
+    moves

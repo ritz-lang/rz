@@ -17,11 +17,11 @@ import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 
 import lib.object.id { HashKind, ObjectId }
-import lib.object.object { Object, ObjectKind }
+import lib.object.object { Object }
 import lib.object.tree { Tree, parse_tree }
 import lib.odb.db { ObjectDb }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import src.objects { DbError, Found, discover_here }
+import src.objects { DbError, Repo, discover_here, open_repo }
 import src.stream { LineReader, StreamError }
 
 const LF: u8 = 10
@@ -44,7 +44,7 @@ pub enum BatchMode
 
 # Why `cat-file` could not answer.
 pub enum CatFileError
-    InvalidName(StrView)        # the argument is not an object ID
+    InvalidName(StrView)        # the argument names no object
     NotFound(StrView)           # no object with that name
     Repo(DbError)               # no repository, or an unreadable one
     Odb(OdbError)               # the store failed
@@ -77,7 +77,7 @@ impl CatFileError
 # when the current directory is in a linked worktree.
 fn objects_home_here() -> Result<String, CatFileError>
     match discover_here()
-        Ok(found) => Ok(string_from(found.common()))
+        Ok(layout) => Ok(string_from(layout.common_dir()))
         Err(e) => Err(CatFileError.Repo(e))
 
 # The loose and packed stores under `git_dir`.
@@ -149,35 +149,73 @@ pub fn format_tree_body(body: [u8], kind: HashKind) -> Result<Vec<u8>, CatFileEr
         Ok(tree) => Ok(format_tree(@tree))
         Err(_) => Err(CatFileError.Odb(OdbError.Corrupt("parsing the tree")))
 
-# The bytes `cat-file <mode> <name>` prints. A blob's pretty form is its raw
-# bytes; a commit's and a tag's is their raw body; a tree's is formatted.
-# Exists prints nothing and succeeds iff the object is present.
-pub fn run_cat_file(mode: CatMode, name: StrView) -> Result<Vec<u8>, CatFileError>
-    let id: ObjectId = match ObjectId.parse(name)
-        Ok(value) => value
-        Err(_) => return Err(CatFileError.InvalidName(name))
+# The object the revision `name` names in `repo`: `HEAD`, a ref, an
+# abbreviated ID, `~N` and `^N` steps. Err(InvalidName) when it names
+# nothing.
+fn named_object(repo: @&Repo, name: StrView) -> Result<ObjectId, CatFileError>
+    match repo.resolve_object(name)
+        Ok(id) => Ok(id)
+        Err(e) =>
+            if names_nothing(@e)
+                return Err(CatFileError.InvalidName(name))
+            Err(CatFileError.Repo(e))
 
-    let git_dir: String = objects_home_here()?
-    let store: ObjectDb = open_store(git_dir.as_view())?
+# True when `e` says a revision names no object, and not that the
+# repository could not be read.
+fn names_nothing(e: @DbError) -> bool
+    match e
+        BadRevision(_) => true
+        AmbiguousRevision(_) => true
+        MissingRevision(_) => true
+        NoSuchParent => true
+        NotACommit => true
+        _ => false
+
+# The bytes `cat-file <mode> <name>` prints. A full ID is looked up in the
+# object store alone; any other name is read as a revision from the current
+# worktree, which opens the repository once.
+pub fn run_cat_file(mode: CatMode, name: StrView) -> Result<Vec<u8>, CatFileError>
+    match ObjectId.parse(name)
+        Ok(id) =>
+            let git_dir: String = objects_home_here()?
+            let store: ObjectDb = open_store(git_dir.as_view())?
+            return shown_object(@store, mode, id, name)
+        Err(_) => pass
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CatFileError.Repo(e))
+    let id: ObjectId = named_object(@&repo, name)?
+    shown_object(repo.objects(), mode, id, name)
+
+# What `mode` prints of the object `id`, which was asked for as `name`. A
+# blob's pretty form is its raw bytes; a commit's and a tag's is their raw
+# body; a tree's is formatted. Exists prints nothing and succeeds iff the
+# object is present.
+fn shown_object(
+    store: @ObjectDb,
+    mode: CatMode,
+    id: ObjectId,
+    name: StrView
+) -> Result<Vec<u8>, CatFileError>
     var buf: ObjectBuf = ObjectBuf.new()
     match mode
         CatMode.Exists =>
-            object_exists(@store, id, name)
+            object_exists(store, id, name)
         CatMode.Type =>
-            let obj: Object = read_object(@store, id, name, @&buf)?
+            let obj: Object = read_object(store, id, name, @&buf)?
             var out: Vec<u8> = vec_new<u8>()
             out.push_view(obj.kind().name())
             out.push(LF)
             Ok(out)
         CatMode.Size =>
-            let obj: Object = read_object(@store, id, name, @&buf)?
+            let obj: Object = read_object(store, id, name, @&buf)?
             let digits: String = string_from_i64(obj.size())
             var out: Vec<u8> = vec_new<u8>()
             out.push_view(digits.as_view())
             out.push(LF)
             Ok(out)
         CatMode.Pretty =>
-            let obj: Object = read_object(@store, id, name, @&buf)?
+            let obj: Object = read_object(store, id, name, @&buf)?
             match obj.kind()
                 Blob => Ok(vec_from_span<u8>(obj.body()))
                 Tree => format_tree_body(obj.body(), id.kind())

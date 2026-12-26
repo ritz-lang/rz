@@ -1,0 +1,173 @@
+# fetch_store: what a fetch writes once its objects are in.
+#
+# Each ref moves as git moves it: a new ref is created, an existing one
+# fast-forwards or is forced, a tag that exists stays unless forced. The
+# move is logged in git's words, under HEAD too when it is the branch this
+# worktree is on. A branch a worktree has in use is refused before anything
+# is fetched. FETCH_HEAD is this worktree's own.
+
+import ritzlib.fs { path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.merge.base { merge_bases }
+import lib.object.id { ObjectId }
+import lib.refs { HEADS_PREFIX, HEAD_NAME, REMOTES_PREFIX, ReflogEntry, TAGS_PREFIX }
+
+import src.cmd_merge { holds_id }
+import src.cmd_repo { RepoContext }
+import src.fetch_error { FetchCmdError }
+import src.held { Holder, first_held }
+import src.ident { Identity }
+import src.objects { Repo }
+import src.ref_report { Change, Fetched, Refusal, fetch_head_text }
+
+const FETCH_HEAD_FILE: StrView = "FETCH_HEAD"
+const NOTES_PREFIX: StrView = "refs/notes/"
+
+# Which command a fetch serves.
+pub enum FetchMode
+    Update      # fetch or pull: FETCH_HEAD is written and each move is logged
+    Clone       # the remote's HEAD is read too; the clone writes HEAD's logs itself
+
+# Move `item`'s destination to its id, or say why not. A new ref is created;
+# a tag that exists is never moved unless forced; anything else moves when
+# it fast-forwards, or when forced. `action` opens the reflog message
+# (`fetch origin`) and `who` signs it.
+pub fn store_fetched(
+    repo: @&Repo,
+    item: @Fetched,
+    action: StrView,
+    mode: FetchMode,
+    who: @Identity
+) -> Result<Change, FetchCmdError>
+    let local: StrView = match @item.local
+        Some(dst) => dst.as_view()
+        None => return Ok(Change.FetchHeadOnly)
+    let current: Option<ObjectId> = match repo.refs.resolve(local)
+        Ok(found) => found
+        Err(e) => return Err(FetchCmdError.Ref(e))
+    let change: Change = match current
+        None => Change.Created
+        Some(old) => move_of(repo, item, local, old)?
+    var message: String = string_from(action)
+    match change
+        Created =>
+            let tag: bool = local.starts_with(TAGS_PREFIX)
+            message.push_str(if tag then ": storing tag" else ": storing head")
+        FastForward(_) => message.push_str(": fast-forward")
+        Forced(_) => message.push_str(": forced-update")
+        UpToDate => return Ok(change)
+        Rejected(_) => return Ok(change)
+        FetchHeadOnly => return Ok(change)
+    let ident: String = who.ident_line()
+    let logged: bool = match mode
+        Update => logs_ref(repo, local)
+        Clone => false
+    var log: Option<ReflogEntry> = None
+    if logged
+        log = Some(log_entry(ident.as_view(), who, message.as_view()))
+    match repo.refs.update(local, item.id, current, log)
+        Ok(_) => pass
+        Err(e) => return Err(FetchCmdError.Ref(e))
+    if not logged
+        return Ok(change)
+    if is_head_branch(repo, local)?
+        let entry: ReflogEntry = log_entry(ident.as_view(), who, message.as_view())
+        match repo.refs.append_reflog(HEAD_NAME, current, item.id, @entry)
+            Ok(_) => pass
+            Err(e) => return Err(FetchCmdError.Ref(e))
+    Ok(change)
+
+# The reflog line of a move `who` made, saying `message`. Borrows `ident`
+# and `message`.
+fn log_entry(ident: StrView, who: @Identity, message: StrView) -> ReflogEntry
+    ReflogEntry { ident: ident, date: who.date, message: message }
+
+# How `local`, at `old`, may move to `item`'s id.
+fn move_of(
+    repo: @&Repo,
+    item: @Fetched,
+    local: StrView,
+    old: ObjectId
+) -> Result<Change, FetchCmdError>
+    if old.same(item.id)
+        return Ok(Change.UpToDate)
+    if local.starts_with(TAGS_PREFIX) and not item.force
+        return Ok(Change.Rejected(Refusal.WouldClobberTag))
+    let bases: Vec<ObjectId> = match merge_bases(@repo.objects, old, item.id)
+        Ok(found) => found
+        Err(e) => return Err(FetchCmdError.Base(e))
+    if holds_id(@bases, old)
+        return Ok(Change.FastForward(old))
+    if item.force
+        return Ok(Change.Forced(old))
+    Ok(Change.Rejected(Refusal.NonFastForward))
+
+# Whether a move of `name` is logged: core.logAllRefUpdates' default for a
+# repository with a worktree logs branches, remote-tracking refs and notes,
+# and any ref that already has a log.
+fn logs_ref(repo: @&Repo, name: StrView) -> bool
+    if name.starts_with(HEADS_PREFIX) or name.starts_with(REMOTES_PREFIX)
+        return true
+    if name.starts_with(NOTES_PREFIX)
+        return true
+    match repo.refs.read_reflog(name)
+        Ok(found) => found.is_some()
+        Err(_) => false
+
+# True when the worktree the fetch runs in is on the branch `name`: git
+# logs a move of that branch under this worktree's HEAD too, and under no
+# other worktree's.
+fn is_head_branch(repo: @&Repo, name: StrView) -> Result<bool, FetchCmdError>
+    if not name.starts_with(HEADS_PREFIX)
+        return Ok(false)
+    match repo.refs.read_head()
+        Ok(head) =>
+            match head
+                Symbolic(branch) => Ok(branch.as_view().eq(name))
+                Detached(_) => Ok(false)
+        Err(e) => Err(FetchCmdError.Ref(e))
+
+# Err(CheckedOut) when the fetch would store into a branch some worktree
+# has in use, this one included: the branch would move under files that
+# stay as they are.
+pub fn refuse_branches_in_use(
+    ctx: @RepoContext,
+    fetched: @Vec<Fetched>
+) -> Result<(), FetchCmdError>
+    var stored: Vec<StrView> = vec_new<StrView>()
+    for i in 0..fetched.len()
+        match @fetched[i].local
+            Some(name) => stored.push(name.as_view())
+            None => pass
+    let held: Option<Holder> = match first_held(ctx, @stored)
+        Ok(value) => value
+        Err(e) => return Err(FetchCmdError.Worktrees(e))
+    match held
+        Some(holder) => Err(FetchCmdError.CheckedOut(holder))
+        None => Ok(())
+
+# Write FETCH_HEAD for `fetched`, brought from `url`, in git's lines.
+pub fn write_fetch_head(
+    ctx: @RepoContext,
+    fetched: @Vec<Fetched>,
+    url: StrView
+) -> Result<(), FetchCmdError>
+    let text: String = fetch_head_text(fetched, url)
+    write_fetch_head_text(ctx, text.as_view())
+
+# Empty FETCH_HEAD, as git does once a fetch's arguments are sound and
+# before it looks for the remote: a fetch that then fails leaves no earlier
+# fetch's lines behind.
+pub fn empty_fetch_head(ctx: @RepoContext) -> Result<(), FetchCmdError>
+    write_fetch_head_text(ctx, "")
+
+fn write_fetch_head_text(ctx: @RepoContext, text: StrView) -> Result<(), FetchCmdError>
+    let path: String = path_join(ctx.git_dir(), FETCH_HEAD_FILE)
+    match write_file(path.as_view(), text)
+        Ok(_) => Ok(())
+        Err(e) => Err(FetchCmdError.State(e))

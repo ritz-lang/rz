@@ -1,0 +1,254 @@
+# test/test_worktree_branches.ritz - a branch one worktree has, seen from
+# another.
+#
+# git lets one branch be checked out in one worktree only, and `branch`
+# will not delete it, marks it in its listing, and carries a rename over to
+# the worktree that has it. Each case runs the command with deckard on one
+# side of a yard and git on the other.
+
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured }
+
+import test.support.twin { Twin, commit_both, git_both, git_try }
+import test.support.yard {
+    Yard,
+    agree,
+    agree_from,
+    git_in_both,
+    git_reads_alike,
+    gone_from_both,
+    same_yard_file,
+    yard_with_history,
+}
+
+const FATAL: i32 = 128
+const ERROR: i32 = 1
+
+# A yard with the worktree `a` on a new branch `held`, the worktree `b` on
+# `side`, and a branch `free` that no worktree has.
+[[test_helper]]
+fn yard_with_held_branches(prefix: StrView) -> Yard
+    let yard: Yard = yard_with_history(prefix)
+    let a: []StrView = ["worktree", "add", "-q", "-b", "held", "../a"]
+    git_in_both(@yard, @a)
+    let b: []StrView = ["worktree", "add", "-q", "../b", "side"]
+    git_in_both(@yard, @b)
+    let free: []StrView = ["branch", "free"]
+    git_in_both(@yard, @free)
+    yard
+
+# Stop a rebase of a new branch `rebased` part way, in the worktree `a` of
+# both sides: its HEAD is detached while the rebase holds the branch.
+[[test_helper]]
+fn stop_a_rebase_in(yard: @Yard)
+    let a: Twin = yard.beside("a")
+    let branch: []StrView = ["checkout", "-q", "-b", "rebased", "HEAD~1"]
+    git_both(@a, @branch)
+    commit_both(@a, "b.txt", "theirs\n", "clash")
+    let rebase: []StrView = ["rebase", "main"]
+    let ours: Captured = git_try(a.ours(), @rebase)
+    let theirs: Captured = git_try(a.theirs(), @rebase)
+    assert ours.status.exit_code == 1, "the rebase stops on our side"
+    assert theirs.status.exit_code == 1, "and on theirs"
+
+[[test]]
+fn test_checkout_refuses_a_branch_another_worktree_has() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-checkout")
+    let checkout: []StrView = ["checkout", "held"]
+    assert agree(@yard, @checkout, FATAL), "checkout names the worktree that has it"
+    let switch: []StrView = ["switch", "side"]
+    assert agree(@yard, @switch, FATAL), "so does switch"
+    assert same_yard_file(@yard, "main/.git/HEAD"), "HEAD has not moved"
+
+    let a: Twin = yard.beside("a")
+    let main: []StrView = ["checkout", "main"]
+    assert agree_from(@yard, @a, @main, FATAL), "the main worktree's branch is held too"
+    let own: []StrView = ["switch", "held"]
+    assert agree_from(@yard, @a, @own, 0), "a worktree's own branch is not held against it"
+    let free: []StrView = ["checkout", "free"]
+    assert agree(@yard, @free, 0), "a branch no worktree has is free"
+    0
+
+[[test]]
+fn test_checkout_ignore_other_worktrees_takes_a_held_branch() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-ignore")
+    let checkout: []StrView = ["checkout", "--ignore-other-worktrees", "held"]
+    assert agree(@yard, @checkout, 0), "checkout takes the branch when told to"
+    assert same_yard_file(@yard, "main/.git/HEAD"), "and HEAD is on it"
+    let switch: []StrView = ["switch", "--ignore-other-worktrees", "side"]
+    assert agree(@yard, @switch, 0), "switch does too"
+    assert same_yard_file(@yard, "main/.git/logs/HEAD"), "with git's reflog"
+    0
+
+[[test]]
+fn test_branch_delete_refuses_a_branch_any_worktree_has() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-delete")
+    let merged: []StrView = ["branch", "-d", "held"]
+    assert agree(@yard, @merged, ERROR), "-d names the worktree that has it"
+    let forced: []StrView = ["branch", "-D", "side"]
+    assert agree(@yard, @forced, ERROR), "so does -D"
+    assert same_yard_file(@yard, "main/.git/refs/heads/held"), "the branch is still there"
+
+    let a: Twin = yard.beside("a")
+    let main: []StrView = ["branch", "-D", "main"]
+    assert agree_from(@yard, @a, @main, ERROR), "from a linked worktree the main one's is held"
+    let own: []StrView = ["branch", "-D", "held"]
+    assert agree_from(@yard, @a, @own, ERROR), "and its own, at its own path"
+    let free: []StrView = ["branch", "-D", "free"]
+    assert agree_from(@yard, @a, @free, 0), "a branch no worktree has is deleted"
+    0
+
+[[test]]
+fn test_branch_list_marks_what_other_worktrees_have() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-list")
+    let list: []StrView = ["branch"]
+    assert agree(@yard, @list, 0), "`+` marks a branch another worktree is on"
+    let a: Twin = yard.beside("a")
+    assert agree_from(@yard, @a, @list, 0), "and from there the marks move"
+    0
+
+[[test]]
+fn test_branch_rename_carries_over_to_the_worktree_that_has_it() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-rename")
+    let rename: []StrView = ["branch", "-m", "held", "renamed"]
+    assert agree(@yard, @rename, 0), "rename says nothing"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/HEAD"), "the other worktree's HEAD follows"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/logs/HEAD"), "and its reflog says why"
+    assert same_yard_file(@yard, "main/.git/logs/refs/heads/renamed"), "the branch's reflog moved"
+    assert same_yard_file(@yard, "main/.git/logs/HEAD"), "the main worktree's HEAD log is untouched"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "git lists the worktree on the new name"
+    0
+
+[[test]]
+fn test_a_rebase_in_another_worktree_holds_its_branch() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-rebase")
+    stop_a_rebase_in(@yard)
+    let checkout: []StrView = ["checkout", "rebased"]
+    assert agree(@yard, @checkout, FATAL), "checkout is refused"
+    let delete: []StrView = ["branch", "-D", "rebased"]
+    assert agree(@yard, @delete, ERROR), "so is deletion"
+    let rename: []StrView = ["branch", "-m", "rebased", "other"]
+    assert agree(@yard, @rename, FATAL), "and a rename, which says it is being rebased"
+    let add: []StrView = ["worktree", "add", "../z", "rebased"]
+    assert agree(@yard, @add, FATAL), "nor can another worktree take it"
+    let list: []StrView = ["branch"]
+    assert agree(@yard, @list, 0), "the listing does not mark it: no HEAD is on it"
+    let was_held: []StrView = ["checkout", "held"]
+    assert agree(@yard, @was_held, 0), "the branch the worktree left is free again"
+    0
+
+# Stop a rebase of a new branch `top` part way, in the worktree `a` of both
+# sides: one that is to move the branch `mid`, two commits down, along
+# with it (`--update-refs`).
+[[test_helper]]
+fn stop_a_rebase_that_moves_mid_in(yard: @Yard)
+    let a: Twin = yard.beside("a")
+    let top: []StrView = ["checkout", "-q", "-b", "top", "HEAD~1"]
+    git_both(@a, @top)
+    commit_both(@a, "m.txt", "mid\n", "mid")
+    let mid: []StrView = ["branch", "mid"]
+    git_both(@a, @mid)
+    commit_both(@a, "t.txt", "top\n", "top")
+    let rebase: []StrView = [
+        "-c", "sequence.editor=true", "rebase", "-q", "-i", "--update-refs", "--exec", "false",
+        "main",
+    ]
+    let ours: Captured = git_try(a.ours(), @rebase)
+    let theirs: Captured = git_try(a.theirs(), @rebase)
+    assert ours.status.exit_code == 1, "the rebase stops on our side"
+    assert theirs.status.exit_code == 1, "and on theirs"
+
+[[test]]
+fn test_a_rebase_that_moves_a_branch_along_keeps_it_from_deletion() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-update")
+    stop_a_rebase_that_moves_mid_in(@yard)
+    let delete: []StrView = ["branch", "-D", "mid"]
+    assert agree(@yard, @delete, ERROR), "the branch cannot be deleted from the main worktree"
+    let a: Twin = yard.beside("a")
+    assert agree_from(@yard, @a, @delete, ERROR), "nor from the one that rebases"
+    let reset: []StrView = ["worktree", "add", "-B", "mid", "../y"]
+    assert agree(@yard, @reset, 255), "nor reset for a new worktree"
+    assert gone_from_both(@yard, "y"), "which is not made"
+    let add: []StrView = ["worktree", "add", "../z", "mid"]
+    assert agree(@yard, @add, 0), "but another worktree may check it out"
+    assert same_yard_file(@yard, "main/.git/worktrees/z/HEAD"), "on the branch"
+    assert agree(@yard, @delete, ERROR), "and the refusal names the worktree git names"
+    0
+
+# Add the worktree `o` on an unborn branch `orph` to both sides.
+[[test_helper]]
+fn add_unborn(yard: @Yard)
+    let orphan: []StrView = ["worktree", "add", "-q", "--orphan", "-b", "orph", "../o"]
+    git_in_both(yard, @orphan)
+
+[[test]]
+fn test_checkout_from_an_unborn_head_still_refuses_a_held_branch() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-unborn")
+    add_unborn(@yard)
+    let o: Twin = yard.beside("o")
+    let switch: []StrView = ["switch", "main"]
+    assert agree_from(@yard, @o, @switch, FATAL), "switch names the worktree that has it"
+    let checkout: []StrView = ["checkout", "held"]
+    assert agree_from(@yard, @o, @checkout, FATAL), "so does checkout"
+    assert same_yard_file(@yard, "main/.git/worktrees/o/HEAD"), "the unborn HEAD has not moved"
+    let free: []StrView = ["switch", "free"]
+    assert agree_from(@yard, @o, @free, 0), "a branch no worktree has is taken"
+    0
+
+[[test]]
+fn test_branch_rename_reaches_a_worktree_whose_branch_is_unborn() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-rename-unborn")
+    add_unborn(@yard)
+    let rename: []StrView = ["branch", "-m", "orph", "renamed"]
+    assert agree(@yard, @rename, 0), "a branch with no commit is renamed where a HEAD is on it"
+    assert same_yard_file(@yard, "main/.git/worktrees/o/HEAD"), "that HEAD is on the new name"
+    assert gone_from_both(@yard, "main/.git/worktrees/o/logs/HEAD"), "with no reflog line"
+    let nowhere: []StrView = ["branch", "-m", "nosuch", "other"]
+    assert agree(@yard, @nowhere, FATAL), "a name no HEAD is on is still no branch"
+    0
+
+[[test]]
+fn test_branch_rename_from_a_linked_worktree_moves_the_main_head() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-rename-main")
+    let a: Twin = yard.beside("a")
+    let rename: []StrView = ["branch", "-m", "main", "trunk"]
+    assert agree_from(@yard, @a, @rename, 0), "rename says nothing"
+    assert same_yard_file(@yard, "main/.git/HEAD"), "the main worktree's HEAD follows"
+    assert same_yard_file(@yard, "main/.git/logs/HEAD"), "and its reflog says why"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/logs/HEAD"), "the renamer logs nothing"
+    0
+
+[[test]]
+fn test_a_bisect_in_another_worktree_holds_its_branch() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-bisect")
+    let a: Twin = yard.beside("a")
+    commit_both(@a, "c.txt", "c\n", "three")
+    let bisect: []StrView = ["bisect", "start", "HEAD", "HEAD~2"]
+    git_both(@a, @bisect)
+    let checkout: []StrView = ["checkout", "held"]
+    assert agree(@yard, @checkout, FATAL), "checkout is refused"
+    let delete: []StrView = ["branch", "-D", "held"]
+    assert agree(@yard, @delete, ERROR), "so is deletion"
+    let rename: []StrView = ["branch", "-m", "held", "other"]
+    assert agree(@yard, @rename, FATAL), "and a rename, which says it is being bisected"
+    0
+
+[[test]]
+fn test_a_refusal_names_the_holder_git_names_when_two_have_the_branch() -> i32
+    let yard: Yard = yard_with_held_branches("7168held-twice")
+    let again: []StrView = ["worktree", "add", "-q", "-f", "../c", "held"]
+    git_in_both(@yard, @again)
+    let third: []StrView = ["worktree", "add", "-q", "-f", "../d", "held"]
+    git_in_both(@yard, @third)
+    let checkout: []StrView = ["checkout", "held"]
+    assert agree(@yard, @checkout, FATAL), "checkout names the first holder in git's order"
+    let delete: []StrView = ["branch", "-D", "held"]
+    assert agree(@yard, @delete, ERROR), "deletion names the last"
+    let add: []StrView = ["worktree", "add", "../z", "held"]
+    assert agree(@yard, @add, FATAL), "worktree add names the first"
+    let c: Twin = yard.beside("c")
+    assert agree_from(@yard, @c, @checkout, 0), "a holder may check its own branch out"
+    let side: []StrView = ["checkout", "side"]
+    assert agree_from(@yard, @c, @side, FATAL), "and is told who has another"
+    0

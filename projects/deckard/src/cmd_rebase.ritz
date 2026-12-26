@@ -24,10 +24,10 @@ import lib.merge.base { merge_bases }
 import lib.object.commit { CommitObject }
 import lib.object.id { ObjectId }
 import lib.odb.store { ObjectBuf }
-import lib.refs { HeadValue, ReflogEntry }
+import lib.refs { HEAD_NAME, HeadValue, ReflogEntry }
 import lib.worktree_stat { join }
 
-import src.cmd_checkout { move_to, reset_merge }
+import src.checkout_files { move_to, reset_merge }
 import src.cmd_merge {
     MergeCmdError,
     Tip,
@@ -61,7 +61,6 @@ import src.cmd_repo { RepoContext }
 import src.ident { IdentRole, Identity }
 import src.objects { Repo }
 
-const HEAD_NAME: StrView = "HEAD"
 # What a rebase's reflog messages open with when `rebase` runs it.
 const REBASE_ACTION: StrView = "rebase"
 const STATE_DIR: StrView = "rebase-merge"
@@ -90,17 +89,22 @@ const RESOLVE_LINES: [2]StrView = [
     "You must edit all merge conflicts and then\n",
     "mark them as resolved using git add\n",
 ]
-const REBASE_RUNNING: [9]StrView = [
+# git's refusal to start a rebase over one under way: the lines before the
+# one that names the state directory, and those after it.
+const REBASE_RUNNING: []StrView = [
     "fatal: It seems that there is already a rebase-merge directory, and\n",
     "I wonder if you are in the middle of another rebase.  If that is the\n",
     "case, please try\n",
     "\tgit rebase (--continue | --abort | --skip)\n",
     "If that is not the case, please\n",
-    "\trm -fr \".git/rebase-merge\"\n",
+]
+const REBASE_RUNNING_END: []StrView = [
     "and run me again.  I am stopping in case you still have something\n",
     "valuable there.\n",
     "\n",
 ]
+# The main worktree's git directory, as git names it from inside it.
+const MAIN_GIT_DIR: StrView = ".git"
 const REBASE_HINTS: [5]StrView = [
     "hint: Resolve all conflicts manually, mark them as resolved with\n",
     "hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\n",
@@ -198,7 +202,7 @@ fn log_head(ctx: @RepoContext, repo: @&Repo, from: ObjectId, to: ObjectId,
         Err(e) => Err(PickError.Ref(e))
 
 fn write_head(repo: @&Repo, value: HeadValue) -> Result<(), PickError>
-    match repo.head.write_head(@value)
+    match repo.refs.write_head(@value)
         Ok(_) => Ok(())
         Err(e) => Err(PickError.Ref(e))
 
@@ -316,6 +320,14 @@ fn write_start_state(ctx: @RepoContext, tip: @Tip, onto: ObjectId, todo: StrView
     merged(write_state(ctx, END_FILE, end.as_view()))?
     merged(write_state_id(ctx, ORIG_HEAD_FILE, tip.commit))
 
+# The directory of a rebase's state as git names it to the user: under
+# `.git` in the main worktree, and in full in a linked one, whose git
+# directory is its record in the repository.
+fn shown_state_dir(ctx: @RepoContext) -> String
+    if ctx.layout().is_linked()
+        return join(ctx.git_dir(), STATE_DIR)
+    join(MAIN_GIT_DIR, STATE_DIR)
+
 # Rebase HEAD onto `upstream`. Prints git's lines: that the branch is up to
 # date, each `Rebasing (n/m)` step and the closing line, or a stopped
 # pick's report and instructions. `action` opens the reflog messages of
@@ -324,7 +336,7 @@ pub fn run_rebase(upstream: StrView, action: StrView) -> Result<Ending, PickErro
     let ctx: RepoContext = open_pick_context()?
     var repo: Repo = open_pick_repo()?
     if rebase_running(@ctx)
-        return Err(PickError.RebaseInProgress)
+        return Err(PickError.RebaseInProgress(shown_state_dir(@ctx)))
     let tip: Tip = merged(head_tip(@&repo))?
     let onto: ObjectId = match repo.resolve_rev(upstream)
         Ok(id) =>
@@ -433,8 +445,10 @@ fn rebase_failed(e: PickError) -> i32
             for i in 0..RESOLVE_LINES.len
                 prints(RESOLVE_LINES[i])
             EXIT_STOPPED
-        PickError.RebaseInProgress =>
+        PickError.RebaseInProgress(dir) =>
             print_all(@REBASE_RUNNING)
+            eprint("\trm -fr \"{dir.as_view()}\"\n")
+            print_all(@REBASE_RUNNING_END)
             EXIT_FATAL
         other =>
             let text: String = other.describe()

@@ -1,0 +1,310 @@
+# branch_track: the upstream a new branch gets, as `git branch` sets it up.
+#
+# `--track`, `--no-track` and `branch.autoSetupMerge` choose whether a new
+# branch follows its start point: never, only a start that a remote fetches
+# into, a local branch too, or whatever the start point itself follows.
+# `branch.autoSetupRebase` decides whether the branch then pulls by
+# rebasing. What is recorded is `branch.<name>.remote`, `.merge` and
+# `.rebase` in the repository's config.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet, ConfigValue }
+import lib.refs { HEADS_PREFIX }
+import lib.remote.remote { Remote, read_remote, remote_names }
+import lib.repo { Layout }
+
+import src.branch_fault { BranchFault }
+import src.cmd_remote { RemoteCmdError, add_local_config, set_local_config }
+import src.setting { BadSetting, bool_setting, malformed_setting }
+
+const AUTO_SETUP_MERGE: StrView = "branch.autosetupmerge"
+const AUTO_SETUP_REBASE: StrView = "branch.autosetuprebase"
+
+# The remote a branch that follows a branch of its own repository names.
+const LOCAL_REMOTE: StrView = "."
+
+# ============================================================================
+# The settings
+# ============================================================================
+
+# How a new branch gets its upstream: `branch.autoSetupMerge`, which
+# `--track` and `--no-track` override.
+enum TrackMode
+    Never
+    Remote                      # from a remote-tracking start point only
+    Always                      # from a local branch too
+    Explicit                    # `--track`: as Always, and a start that is no branch is refused
+    Simple                      # from a remote branch of the new branch's own name only
+    Inherit                     # the start point's own upstream
+
+# Which new branches pull by rebasing: `branch.autoSetupRebase`.
+enum AutoRebase
+    Never
+    Local                       # those that follow a branch of this repository
+    Remote                      # those that follow a remote's branch
+    Always
+
+# What decides a new branch's upstream.
+pub struct TrackSettings
+    mode: TrackMode
+    rebase: AutoRebase
+
+# Err when `branch.autoSetupMerge` or `branch.autoSetupRebase` holds a value
+# it does not take. git reads both before it runs any command, so a command
+# that makes a branch on the way refuses them first.
+pub fn check_track_settings(layout: @Layout, config: @ConfigSet) -> Result<(), BadSetting>
+    match track_settings(layout, config, None)
+        Ok(_) => Ok(())
+        Err(bad) => Err(bad)
+
+# The tracking mode and the rebase rule for a new branch: `asked` when a
+# tracking option was given, else the configured mode. Err for a setting
+# that holds a value it does not take.
+pub fn track_settings(
+    layout: @Layout,
+    config: @ConfigSet,
+    asked: Option<bool>
+) -> Result<TrackSettings, BadSetting>
+    let configured: TrackMode = configured_mode(config)?
+    let rebase: AutoRebase = configured_rebase(layout, config)?
+    let mode: TrackMode = match asked
+        Some(track) => if track then TrackMode.Explicit else TrackMode.Never
+        None => configured
+    Ok(TrackSettings { mode: mode, rebase: rebase })
+
+fn configured_mode(config: @ConfigSet) -> Result<TrackMode, BadSetting>
+    match config.get_string(AUTO_SETUP_MERGE).unwrap_or("true")
+        "always" => return Ok(TrackMode.Always)
+        "inherit" => return Ok(TrackMode.Inherit)
+        "simple" => return Ok(TrackMode.Simple)
+        _ => pass
+    let on: Option<bool> = bool_setting(config, AUTO_SETUP_MERGE)?
+    if on.unwrap_or(true) then Ok(TrackMode.Remote) else Ok(TrackMode.Never)
+
+fn configured_rebase(layout: @Layout, config: @ConfigSet) -> Result<AutoRebase, BadSetting>
+    let value: ConfigValue = match config.get(AUTO_SETUP_REBASE)
+        Some(found) => found
+        None => return Ok(AutoRebase.Never)
+    match value.as_view()
+        "never" => Ok(AutoRebase.Never)
+        "local" => Ok(AutoRebase.Local)
+        "remote" => Ok(AutoRebase.Remote)
+        "always" => Ok(AutoRebase.Always)
+        _ => Err(malformed_setting(layout, AUTO_SETUP_REBASE, @value))
+
+impl TrackSettings
+    # True when `--track` asked for an upstream, so that a start point with
+    # no branch to follow is refused.
+    pub fn demands_upstream(self: @TrackSettings) -> bool
+        match self.mode
+            Explicit => true
+            _ => false
+
+    # What the branch `own`, a full ref, is to follow when it starts at the
+    # ref `followed`; Ok(None) when it follows nothing. A start point with
+    # no upstream to inherit is warned of on stderr.
+    #
+    # Err(AmbiguousUpstream) when several remotes fetch into `followed`.
+    pub fn tracking_of(
+        self: @TrackSettings,
+        config: @ConfigSet,
+        followed: StrView,
+        own: StrView
+    ) -> Result<Option<Tracking>, BranchFault>
+        match self.mode
+            Never => Ok(None)
+            Inherit => Ok(inherited_tracking(config, followed))
+            Remote => fetched_tracking(config, followed, None)
+            Simple => fetched_tracking(config, followed, Some(own))
+            Always => local_or_fetched(config, followed)
+            Explicit => local_or_fetched(config, followed)
+
+    # Whether a branch with the upstream `tracking` pulls by rebasing.
+    fn rebases(self: @TrackSettings, tracking: @Tracking) -> bool
+        match self.rebase
+            Never => false
+            Local => tracking.remote.is_none()
+            Remote => tracking.remote.is_some()
+            Always => true
+
+# ============================================================================
+# What a start point offers
+# ============================================================================
+
+# True when a new branch may follow the ref `full`: it is a local branch,
+# or a ref some remote fetches into.
+pub fn may_be_followed(config: @ConfigSet, full: StrView) -> bool
+    full.starts_with(HEADS_PREFIX) or is_fetched_into(config, full)
+
+# The remote `name` as the config describes it; None for one it does not,
+# or describes wrongly.
+pub fn configured_remote(config: @ConfigSet, name: StrView) -> Option<Remote>
+    match read_remote(config, name)
+        Ok(found) => found
+        Err(_) => None
+
+# True when some remote's fetch stores a branch in the ref `full`.
+fn is_fetched_into(config: @ConfigSet, full: StrView) -> bool
+    let remotes: Vec<String> = remote_names(config)
+    for i in 0..remotes.len()
+        match configured_remote(config, remotes[i].as_view())
+            Some(remote) =>
+                if remote.source_of(full).is_some()
+                    return true
+            None => pass
+    false
+
+# ============================================================================
+# The upstream
+# ============================================================================
+
+# What a branch follows.
+pub struct Tracking
+    remote: Option<String>      # the remote; None for a branch of this repository
+    merges: Vec<String>         # the refs there, in full; never empty
+
+# What a remote gives the ref `followed` as its upstream, else `followed`
+# itself, a branch of this repository.
+fn local_or_fetched(
+    config: @ConfigSet,
+    followed: StrView
+) -> Result<Option<Tracking>, BranchFault>
+    match fetched_tracking(config, followed, None)?
+        Some(found) => Ok(Some(found))
+        None =>
+            var merges: Vec<String> = vec_new<String>()
+            merges.push(string_from(followed))
+            Ok(Some(Tracking { remote: None, merges: merges }))
+
+# The branch of the remote that fetches into `tracking`; Ok(None) when no
+# remote does, or when `only` is given and it is not the ref fetched.
+# Err(AmbiguousUpstream) when more than one remote does.
+fn fetched_tracking(
+    config: @ConfigSet,
+    tracking: StrView,
+    only: Option<StrView>
+) -> Result<Option<Tracking>, BranchFault>
+    var fetching: Vec<String> = vec_new<String>()
+    var merges: Vec<String> = vec_new<String>()
+    let remotes: Vec<String> = remote_names(config)
+    for i in 0..remotes.len()
+        let remote: Remote = match configured_remote(config, remotes[i].as_view())
+            Some(value) => value
+            None => continue
+        match remote.source_of(tracking)
+            Some(theirs) =>
+                fetching.push(remotes[i].clone())
+                merges.push(theirs)
+            None => pass
+    if fetching.len() == 0
+        return Ok(None)
+    if fetching.len() > 1
+        return Err(BranchFault.AmbiguousUpstream(string_from(tracking), fetching))
+    match only
+        Some(wanted) =>
+            if not merges[0].as_view().eq(wanted)
+                return Ok(None)
+        None => pass
+    Ok(Some(Tracking { remote: Some(fetching[0].clone()), merges: merges }))
+
+# The upstream the branch `followed` has, for a new branch to take over.
+# None, with git's warning on stderr, when it has none.
+fn inherited_tracking(config: @ConfigSet, followed: StrView) -> Option<Tracking>
+    let from_branch: bool = followed.starts_with(HEADS_PREFIX)
+    let short: StrView = if from_branch then followed.skip(HEADS_PREFIX.len) else followed
+    var remote_key: String = string_new()
+    format_into(@&remote_key, "branch.{short}.remote")
+    var merge_key: String = string_new()
+    format_into(@&merge_key, "branch.{short}.merge")
+    let remote: StrView = match config.get_string(remote_key.as_view())
+        Some(value) => value
+        None =>
+            eprint("warning: asked to inherit tracking from '{short}', but no remote is set\n")
+            return None
+    var merges: Vec<String> = vec_new<String>()
+    let set: Vec<ConfigValue> = config.get_all(merge_key.as_view())
+    for i in 0..set.len()
+        merges.push(string_from(set[i].as_view()))
+    if merges.len() == 0 or merges[0].is_empty()
+        eprint("warning: asked to inherit tracking from '{short}', ")
+        eprint("but no merge configuration is set\n")
+        return None
+    Some(Tracking { remote: Some(string_from(remote)), merges: merges })
+
+impl Tracking
+    # Write `branch.<name>.remote` and `.merge`, and `.rebase` when
+    # `settings` make the branch one that pulls by rebasing. Ok is the
+    # upstream as recorded. A branch is never made its own upstream: git
+    # warns on stderr and writes nothing, which is Ok(None).
+    pub fn record(
+        self: Tracking,
+        name: StrView,
+        settings: @TrackSettings
+    ) -> Result<Option<Following>, BranchFault>
+        var own: String = string_from(HEADS_PREFIX)
+        own.push_str(name)
+        if self.remote.is_none() and self.merges[0].eq_string(@own)
+            eprint("warning: not setting branch '{name}' as its own upstream\n")
+            return Ok(None)
+        let remote: StrView = match @self.remote
+            Some(value) => value.as_view()
+            None => LOCAL_REMOTE
+        var key: String = string_new()
+        format_into(@&key, "branch.{name}.remote")
+        config_step(set_local_config(key.as_view(), remote))?
+        key.clear()
+        format_into(@&key, "branch.{name}.merge")
+        config_step(set_local_config(key.as_view(), self.merges[0].as_view()))?
+        for i in 1..self.merges.len()
+            config_step(add_local_config(key.as_view(), self.merges[i].as_view()))?
+        let rebasing: bool = settings.rebases(@self)
+        if rebasing
+            key.clear()
+            format_into(@&key, "branch.{name}.rebase")
+            config_step(set_local_config(key.as_view(), "true"))?
+        Ok(Some(Following { branch: string_from(name), tracking: self, rebasing: rebasing }))
+
+    # The ref `merge` as git names it to a reader: its short name, after
+    # the remote's when there is one.
+    fn friendly(self: @Tracking, merge: StrView) -> String
+        let is_branch: bool = merge.starts_with(HEADS_PREFIX)
+        let short: StrView = if is_branch then merge.skip(HEADS_PREFIX.len) else merge
+        var out: String = string_new()
+        match @self.remote
+            Some(remote) => format_into(@&out, "{remote.as_view()}/{short}")
+            None => out.push_str(short)
+        out
+
+fn config_step(step: Result<(), RemoteCmdError>) -> Result<(), BranchFault>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(BranchFault.Config(e))
+
+# The upstream a new branch was given.
+pub struct Following
+    branch: String              # the new branch, by its short name
+    tracking: Tracking
+    rebasing: bool              # it pulls by rebasing
+
+impl Following
+    # git's words for the upstream, for stdout: one line, or a line for
+    # each ref when the branch follows several.
+    pub fn announcement(self: @Following) -> String
+        let name: StrView = self.branch.as_view()
+        let merges: @Vec<String> = @self.tracking.merges
+        var out: String = string_new()
+        if merges.len() > 1
+            format_into(@&out, "branch '{name}' set up to track:\n")
+            for i in 0..merges.len()
+                let each: String = self.tracking.friendly(merges[i].as_view())
+                format_into(@&out, "  {each.as_view()}\n")
+            return out
+        let followed: String = self.tracking.friendly(merges[0].as_view())
+        let how: StrView = if self.rebasing then " by rebasing" else ""
+        format_into(@&out, "branch '{name}' set up to track '{followed.as_view()}'{how}.\n")
+        out

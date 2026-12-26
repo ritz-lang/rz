@@ -1,0 +1,166 @@
+# ritz1/src/expr_enum.ritz - the enum an expression yields, and what `x?`
+# unwraps from one
+#
+# Questions of type the match emitter, the `?` emitter and the expression
+# emitters all ask before they emit: which enum a scrutinee is
+# (resolve_scrutinee_enum), which carrier an `x?` unwraps (try_carrier_name),
+# and what its Ok/Some payload is (try_payload_name, try_payload_struct,
+# try_payload_ptr_struct).  They read the AST and the emitter's tables and
+# emit nothing.  Below emitter_match and emitter_try, which both import it.
+
+import ritzlib.option
+import ritzlib.strview
+
+import ast
+import types
+import ast_helpers       # is_enum_type
+import ast_query         # is_tagged_enum_type, user_variant_ctor_enum, lv_*
+import ast_type_syntax   # mangled_ref_prefix
+import emitter_core
+import emitter_types     # find_call_fn, resolve_member_chain_field, unit_enum_expr_name
+import emitter_decl      # try_operand_carrier, try_method_carrier
+import text_bridge       # no_name / unnamed
+
+# true when the local holds a pointer (`*T`, `**T`), not a value.
+fn resolve_local_is_ptr(loc: *LocalVar) -> bool
+    lv_var_type(loc) == TypeKind.Ptr or lv_var_type(loc) == TypeKind.PtrPtr
+
+# Resolve the scrutinee's enum struct type name by peeking at the AST:
+#   * ExprKind.Ident   -> local's recorded struct type
+#   * ExprKind.Call    -> callee's return struct type (by name)
+#   * ExprKind.Unary*  -> unwrap deref (match *res) and recurse
+# None when `scr` names no enum.
+pub fn resolve_scrutinee_enum(s: @&EmitterState, scr: *Expr) -> Option<StrView>
+    match scr.kind
+        ExprKind.Ident =>
+            # a pointer local is no enum value, whatever its
+            # type_name says.  A `*u8` param's type_name is the parser's
+            # last-seen type name (an enum field's type, say), so trusting it
+            # lowered `d as *H` as enum -> int.  `*p` of a `*E` is the deref arm.
+            match s.find_local_struct_name(scr.ident)
+                Some(loc) =>
+                    if not resolve_local_is_ptr(loc) and not lv_name(loc).is_empty()
+                        let lt: StrView = lv_name(loc)
+                        # Also recognize user-declared enums (Shade, etc.) via the
+                        # parser's per-enum tracker.  The tag is field 0 and the
+                        # payload field 2, as for Result/Option.
+                        if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt)
+                            return Some(lt)
+                None => pass
+        ExprKind.Method =>
+            # `match Opt.Holds(40)`, a qualified variant ctor.
+            let qm: StrView = s.qualified_variant_enum(scr)
+            if not unnamed(qm)
+                return Some(qm)
+        ExprKind.Call =>
+            # `match Holds(40)`, an unqualified user-enum ctor.
+            let un: StrView = user_variant_ctor_enum(s.sym.mono.pctx, scr)
+            if un.ptr != null
+                return Some(un)
+            match find_call_fn(s, scr)
+                Some(fd) =>
+                    if fd.return_type == TypeKind.Struct and fd.return_type_name.len > 0
+                        let rt: StrView = fd.return_type_name
+                        if is_tagged_enum_type(rt) or is_enum_type(s.sym.mono.pctx, rt)
+                            return Some(rt)
+                None => pass
+        ExprKind.Unary =>
+            if scr.op == OpKind.Deref
+                let opnd: *Expr = scr.operand
+                if opnd != null and opnd.kind == ExprKind.Ident
+                    # `*p` of a `p: *E` local: E, from the pointee's name.  Only
+                    # a `*T` names its pointee: a `**T`'s deref is a pointer.
+                    match s.find_local_struct_name(opnd.ident)
+                        Some(ploc) =>
+                            if lv_var_type(ploc) == TypeKind.Ptr and lv_pointee_type(ploc) == TypeKind.Struct
+                                if not lv_name(ploc).is_empty()
+                                    let lt: StrView = lv_name(ploc)
+                                    if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt)
+                                        return Some(lt)
+                                return None
+                        None => pass
+                let inner: Option<StrView> = resolve_scrutinee_enum(s, scr.operand)
+                if inner.is_some()
+                    return inner
+        ExprKind.Member =>
+            # `match Opt.Vacant`, a qualified unit variant.
+            let qv: StrView = s.qualified_variant_enum(scr)
+            if not unnamed(qv)
+                return Some(qv)
+            # an enum-typed struct field, `match h.d`.  It loads
+            # the `%Enum` aggregate; matched as a scalar, every arm compared
+            # the aggregate register as an i64 and fell through.
+            match resolve_member_chain_field(s, scr)
+                Some(fld) =>
+                    if fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
+                        let ft: StrView = fld.field_type_name
+                        if is_tagged_enum_type(ft) or is_enum_type(s.sym.mono.pctx, ft)
+                            return Some(ft)
+                None => pass
+        # `match f()?`, whose Ok payload is an enum (an
+        # `Option<T>` out of a `Result<Option<T>, E>`).  Matched as a scalar,
+        # the arms compared the `%Option$T` aggregate as an i64 (invalid IR).
+        ExprKind.Try =>
+            let carrier: StrView = try_operand_carrier(s, scr.left)
+            if carrier.len > 0
+                let pay: StrView = s.tagged_enum_payload_named(carrier, true)
+                if pay.ptr != null and pay.len > 0
+                    if is_tagged_enum_type(pay) or is_enum_type(s.sym.mono.pctx, pay)
+                        return Some(pay)
+        ExprKind.Index =>
+            let held: StrView = index_through_tagged_enum(s, scr)
+            if not unnamed(held)
+                return Some(held)
+        _ => pass
+    # any other read of a unit enum from memory -- a global, an
+    # `[N]E` element, `p[i]` / `*(p + i)` through a `*E` -- loads the `%E`
+    # exactly as a local does, so `g as i32` and `match a[i]` read its tag.
+    let mem: StrView = unit_enum_expr_name(s, scr)
+    if mem.len > 0
+        return Some(mem)
+    None
+
+# The carrier `expr?` unwraps: the inner expression's declared type, else the
+# enclosing fn's return type when the inner is opaque (same type by
+# definition of `?`).
+pub fn try_carrier_name(s: @&EmitterState, inner: *Expr) -> StrView
+    match resolve_scrutinee_enum(s, inner)
+        Some(inner_sv) =>
+            return inner_sv
+        None => pass
+    # a method's Result is its FnDef's, not the fn's: `r.rd()?`
+    # in a `-> Result<P, E>` fn spilled a `%Result$u32$E` as `%Result$P$E`.
+    let carrier: StrView = try_method_carrier(s, inner)
+    if carrier.len > 0
+        return carrier
+    s.fcx.ret_type_name
+
+# The type `e`, an `x?`, has when its Ok/Some payload is held by value as an
+# aggregate: a struct, a user enum, an Option or a Result (`tuple_i64_i64`
+# for a `Result<(i64, i64), E>`).  It is the type emit_expr_try loads the
+# payload as.  Unnamed for a scalar payload, and when `e` is no `x?`.
+# Emits nothing.
+pub fn try_payload_name(s: @&EmitterState, e: *Expr) -> StrView
+    if e == null or e.kind != ExprKind.Try or e.left == null
+        return no_name()
+    s.tagged_enum_payload_named(try_carrier_name(s, e.left), true)
+
+# The struct `e` (`x?`) unwraps to, or None when its Ok/Some payload is no
+# struct. Emits nothing.
+pub fn try_payload_struct(s: @&EmitterState, e: *Expr) -> Option<*StructDef>
+    let pay_sv: StrView = try_payload_name(s, e)
+    if unnamed(pay_sv)
+        return None
+    s.find_struct(pay_sv)
+
+# The struct `e` (`x?`) unwraps a pointer to: `S` of a `Result<@S, E>` or an
+# `Option<*S>`.  None when its Ok/Some payload is no one-level pointer to a
+# struct.  Emits nothing.
+pub fn try_payload_ptr_struct(s: @&EmitterState, e: *Expr) -> Option<*StructDef>
+    if e == null or e.kind != ExprKind.Try or e.left == null
+        return None
+    let decl: StrView = s.tagged_enum_arg(try_carrier_name(s, e.left), 0)
+    let k: i32 = mangled_ref_prefix(decl)
+    if k == 0
+        return None
+    s.find_struct(decl.skip(k as i64))

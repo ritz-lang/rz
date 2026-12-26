@@ -1,0 +1,494 @@
+# cmd_worktree: `deckard worktree`, the working trees of one repository.
+#
+#     worktree add [<options>] <path> [<commit-ish>]
+#     worktree list [-v | --porcelain [-z]] [--expire <when>]
+#     worktree lock [--reason <why>] <worktree>
+#     worktree unlock <worktree>
+#     worktree move [-f] [--[no-]relative-paths] <worktree> <new-path>
+#     worktree remove [-f] <worktree>
+#     worktree prune [-n] [-v] [--expire <when>]
+#     worktree repair [--[no-]relative-paths] [<path>...]
+#
+# This module reads each subcommand's arguments and runs `list`, `lock`,
+# `unlock` and `prune`; `add` is src/worktree_add.ritz, `move` and `remove`
+# src/worktree_move.ritz, `repair` src/worktree_repair.ritz. What is printed,
+# on which stream, and each exit status are git's: 129 for arguments that do
+# not parse, 128 for a refusal, 255 where git reports what it could not undo.
+#
+# git reads `worktree.guessRemote` and `worktree.useRelativePaths` before it
+# looks at what it was asked, so a value of either that is no boolean stops
+# every subcommand, `-h` included.
+
+import ritzlib.argspec { ArgError, ArgErrorKind, ArgSpec, ParsedArgs, argspec_new, ARGS_UNLIMITED }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
+
+import lib.config { ConfigSet }
+import lib.expiry { EXPIRE_EVERYTHING, EXPIRE_NOTHING, parse_expiry }
+import lib.worktree_record {
+    LOCKED_FILE,
+    StaleRecord,
+    WORKTREES_DIR,
+    drop_empty_records_dir,
+    stale_records,
+}
+import lib.worktree_path { Force }
+
+import src.cmd_output { EXIT_FATAL, EXIT_USAGE, fatal }
+import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.setting { BadSetting, first_bad_boolean }
+import src.worktree_add { AddRequest }
+import src.worktree_list { LINE_END_NUL, ListStyle, Notes, worktree_listing }
+import src.worktree_move { run_worktree_move, run_worktree_remove }
+import src.worktree_repair { run_worktree_repair }
+import src.start_options { HeadChoice, StartOptions }
+import src.worktree_target { Target, TargetError, find_lockable, shown_in_common }
+
+const WORKTREE_USAGE: []StrView = [
+    "usage: deckard worktree <subcommand> [<options>]\n",
+    "       (add | list | lock | move | prune | remove | repair | unlock)\n",
+]
+const ADD_USAGE: []StrView = [
+    "usage: deckard worktree add [-f] [--detach] [--[no-]checkout] [--orphan]\n",
+    "                            [--lock [--reason <string>]] [(-b | -B) <new-branch>]\n",
+    "                            [--[no-]track] [--[no-]guess-remote] [-q]\n",
+    "                            [--[no-]relative-paths] <path> [<commit-ish>]\n",
+]
+const LIST_USAGE: []StrView = [
+    "usage: deckard worktree list [-v | --porcelain [-z]] [--expire <expire>]\n",
+]
+const LOCK_USAGE: []StrView = ["usage: deckard worktree lock [--reason <string>] <worktree>\n"]
+const UNLOCK_USAGE: []StrView = ["usage: deckard worktree unlock <worktree>\n"]
+const MOVE_USAGE: []StrView = [
+    "usage: deckard worktree move [-f] [--[no-]relative-paths] <worktree> <new-path>\n",
+]
+const REMOVE_USAGE: []StrView = ["usage: deckard worktree remove [-f] <worktree>\n"]
+const PRUNE_USAGE: []StrView = ["usage: deckard worktree prune [-n] [-v] [--expire <expire>]\n"]
+const REPAIR_USAGE: []StrView = [
+    "usage: deckard worktree repair [--[no-]relative-paths] [<path>...]\n",
+]
+
+# git's words for more than one of the options that say where HEAD goes.
+const BRANCH_OR_DETACH: StrView = "options '-b', '-B', and '--detach' cannot be used together"
+
+const NO_SHORT: u8 = 0
+const MS_PER_SECOND: i64 = 1000
+
+# git's status when it has warned of something it could not undo.
+const EXIT_WARNED: i32 = 255
+
+const WORKTREE_SECTION: StrView = "worktree"
+const WORKTREE_BOOLEANS: []StrView = ["worktree.guessremote", "worktree.userelativepaths"]
+
+# `deckard worktree <subcommand> ...`: `args` is the whole argv and `start`
+# the index after `worktree`.
+pub fn run_worktree_command(args: Span<StrView>, start: i64) -> i32
+    match bad_worktree_setting()
+        Some(bad) =>
+            bad.print()
+            return EXIT_FATAL
+        None => pass
+    if start >= args.len
+        eprint("error: need a subcommand\n")
+        return usage(@WORKTREE_USAGE)
+    let verb: StrView = args.get(start)
+    let rest: Span<StrView> = args.from(start + 1)
+    match verb
+        "-h" => usage_asked(@WORKTREE_USAGE)
+        "add" => add_command(rest)
+        "list" => list_command(rest)
+        "lock" => lock_command(rest)
+        "unlock" => unlock_command(rest)
+        "move" => move_command(rest)
+        "remove" => remove_command(rest)
+        "prune" => prune_command(rest)
+        "repair" => repair_command(rest)
+        _ => refuse_verb(verb)
+
+# The first malformed value of the settings every `git worktree` command
+# reads. None too where no repository or config can be read: the subcommand
+# says so for itself.
+fn bad_worktree_setting() -> Option<BadSetting>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(_) => return None
+    let config: ConfigSet = match load_user_config(ctx.layout())
+        Ok(value) => value
+        Err(_) => return None
+    first_bad_boolean(@config, WORKTREE_SECTION, @WORKTREE_BOOLEANS)
+
+# git's line for a first argument that is no subcommand, then the usage.
+# Of a run of short switches git names the first.
+fn refuse_verb(verb: StrView) -> i32
+    if verb.eq("--")
+        eprint("error: need a subcommand\n")
+    else if verb.starts_with("--")
+        eprint("error: unknown option `{verb.skip(2)}'\n")
+    else if verb.starts_with("-") and verb.len > 1
+        eprint("error: unknown switch `{verb.slice(1, 2)}'\n")
+    else
+        eprint("error: unknown subcommand: `{verb}'\n")
+    usage(@WORKTREE_USAGE)
+
+# Print the usage `lines` and return git's status for arguments that do
+# not parse.
+fn usage(lines: [StrView]) -> i32
+    for line in lines
+        eprints(line)
+    EXIT_USAGE
+
+# The usage `lines` for a command asked for them with `-h`: on stdout, with
+# the status git gives them.
+fn usage_asked(lines: [StrView]) -> i32
+    for line in lines
+        prints(line)
+    EXIT_USAGE
+
+# True when the first of `args` asks for the usage.
+fn asks_usage(args: Span<StrView>) -> bool
+    args.len > 0 and args.get(0).eq("-h")
+
+# git's line for arguments that do not parse, then the subcommand's usage
+# `lines`. A wrong number of arguments gets the usage alone.
+fn refuse_args(e: @ArgError, lines: [StrView]) -> i32
+    let text: StrView = e.text
+    let long: bool = e.dashes.eq("--")
+    match e.kind
+        ArgErrorKind.UnknownOption =>
+            if long
+                eprint("error: unknown option `{text}'\n")
+            else
+                eprint("error: unknown switch `{text}'\n")
+        ArgErrorKind.MissingValue =>
+            if long
+                eprint("error: option `{text}' requires a value\n")
+            else
+                eprint("error: switch `{text}' requires a value\n")
+        ArgErrorKind.UnexpectedValue => eprint("error: option `{text}' takes no value\n")
+        ArgErrorKind.MissingPositional => pass
+        ArgErrorKind.TooManyPositionals => pass
+        ArgErrorKind.NotANumber => pass
+        ArgErrorKind.NotSet => pass
+    usage(lines)
+
+# ============================================================================
+# add
+# ============================================================================
+
+fn add_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@ADD_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree add", "Add a linked worktree")
+    spec.negatable()
+    spec.switch('f', "force", "check out a branch another worktree has; reuse a stale path")
+    spec.option('b', "", "new-branch", "create a new branch", None)
+    spec.option('B', "", "new-branch", "create or reset a branch", None)
+    spec.switch(NO_SHORT, "orphan", "start on an unborn branch")
+    spec.switch('d', "detach", "detach HEAD at the commit")
+    spec.switch(NO_SHORT, "checkout", "populate the new worktree")
+    spec.switch(NO_SHORT, "lock", "keep the new worktree locked")
+    spec.option(NO_SHORT, "reason", "string", "why it is locked", None)
+    spec.switch('q', "quiet", "print nothing on success")
+    spec.switch(NO_SHORT, "track", "make the start point the new branch's upstream")
+    spec.switch(NO_SHORT, "guess-remote", "match the new branch to a remote-tracking one")
+    spec.switch(NO_SHORT, "relative-paths", "link with relative paths")
+    spec.positionals("path", "where the worktree goes, then what to check out", 1, 2)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @ADD_USAGE)
+    let head: HeadChoice = match head_choice(@parsed)
+        Some(value) => value
+        None => return fatal(BRANCH_OR_DETACH)
+    let start: StartOptions = StartOptions {
+        commitish: parsed.positional(1),
+        head: head,
+        orphan: parsed.switch("orphan"),
+        checkout: parsed.chosen("checkout").unwrap_or(true),
+        quiet: parsed.switch("quiet"),
+        force: Force.of(parsed.count("force")),
+        track: parsed.chosen("track"),
+        guess_remote: parsed.chosen("guess-remote"),
+    }
+    let request: AddRequest = AddRequest {
+        path: parsed.positional(0).unwrap_or(""),
+        start: start,
+        lock: parsed.switch("lock"),
+        reason: parsed.value("reason"),
+        relative_paths: parsed.chosen("relative-paths"),
+    }
+    request.run()
+
+# What `-b`, `-B` and `--detach` ask of the new worktree's HEAD; None when
+# more than one of them was given, which git refuses.
+fn head_choice(parsed: @ParsedArgs) -> Option<HeadChoice>
+    let detach: bool = parsed.switch("detach")
+    let reset: Option<StrView> = parsed.value("B")
+    match parsed.value("b")
+        Some(name) =>
+            if detach or reset.is_some()
+                return None
+            return Some(HeadChoice.NewBranch(name))
+        None => pass
+    match reset
+        Some(name) => if detach then None else Some(HeadChoice.ResetBranch(name))
+        None => if detach then Some(HeadChoice.Detach) else Some(HeadChoice.Inferred)
+
+# ============================================================================
+# list
+# ============================================================================
+
+fn list_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@LIST_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree list", "List the worktrees")
+    spec.negatable()
+    spec.switch('v', "verbose", "show the reason a worktree is locked or prunable")
+    spec.switch(NO_SHORT, "porcelain", "write records a script can read")
+    spec.switch('z', "", "end each porcelain line with a NUL")
+    spec.option(NO_SHORT, "expire", "expire", "call a lost worktree prunable past this age", None)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @LIST_USAGE)
+    let verbose: bool = parsed.switch("verbose")
+    let porcelain: bool = parsed.switch("porcelain")
+    if verbose and porcelain
+        return fatal("options '--verbose' and '--porcelain' cannot be used together")
+    if parsed.switch("z") and not porcelain
+        return fatal("the option '-z' requires '--porcelain'")
+    let style: ListStyle = if porcelain
+        ListStyle.Porcelain(if parsed.switch("z") then LINE_END_NUL else '\n')
+    else if verbose
+        ListStyle.Columns(Notes.OwnLine)
+    else
+        ListStyle.Columns(Notes.Inline)
+    let expire: i64 = match expiry_of(@parsed)
+        Ok(at) => at
+        Err(e) => return e.report()
+    match worktree_listing(style, expire)
+        Ok(text) =>
+            prints(text.as_view())
+            0
+        Err(e) => fatal_text(e.describe())
+
+# The `--expire` value as seconds since the epoch: every time has expired
+# when it was not given, and none has after `--no-expire`. Err(BadExpiry)
+# for a date that does not parse.
+fn expiry_of(parsed: @ParsedArgs) -> Result<i64, WorktreeCmdError>
+    let text: StrView = match parsed.value("expire")
+        Some(value) => value
+        None =>
+            match parsed.chosen("expire")
+                Some(_) => return Ok(EXPIRE_NOTHING)
+                None => return Ok(EXPIRE_EVERYTHING)
+    match parse_expiry(text, now_unix_ms() / MS_PER_SECOND)
+        Some(at) => Ok(at)
+        None => Err(WorktreeCmdError.BadExpiry(string_from(text)))
+
+# Why a `lock`, an `unlock` or a `prune` failed, or an `--expire` was refused.
+enum WorktreeCmdError
+    Ctx(CtxError)               # the repository could not be opened
+    Target(TargetError)         # the argument names no worktree that can be locked
+    BadExpiry(String)           # the `--expire` value, which is no date
+    LockWrite(String, Errno)    # the lock file, as git names it, could not be written
+    AlreadyLocked(String, String)   # the argument, and the reason on record
+    NotLocked(String)           # the argument
+
+impl WorktreeCmdError
+    # Print git's message for the failure and return git's fatal status.
+    fn report(self: WorktreeCmdError) -> i32
+        match self
+            Ctx(e) => return fatal_text(e.describe())
+            Target(e) => return e.report()
+            BadExpiry(text) => eprint("fatal: malformed expiration date '{text.as_view()}'\n")
+            LockWrite(file, e) =>
+                let why: StrView = e.message()
+                eprint("fatal: could not open '{file.as_view()}' for writing: {why}\n")
+            AlreadyLocked(shown, reason) =>
+                if reason.is_empty()
+                    eprint("fatal: '{shown.as_view()}' is already locked\n")
+                else
+                    let why: StrView = reason.as_view()
+                    eprint("fatal: '{shown.as_view()}' is already locked, reason: {why}\n")
+            NotLocked(shown) => eprint("fatal: '{shown.as_view()}' is not locked\n")
+        EXIT_FATAL
+
+fn fatal_text(message: String) -> i32
+    fatal(message.as_view())
+
+# ============================================================================
+# lock, unlock
+# ============================================================================
+
+fn lock_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@LOCK_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree lock", "Keep a worktree from being pruned")
+    spec.negatable()
+    spec.option(NO_SHORT, "reason", "string", "why it is locked", None)
+    spec.positionals("worktree", "the worktree to lock", 1, 1)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @LOCK_USAGE)
+    let shown: StrView = parsed.positional(0).unwrap_or("")
+    match lock(shown, parsed.value("reason").unwrap_or(""))
+        Ok(_) => 0
+        Err(e) => e.report()
+
+fn lock(shown: StrView, reason: StrView) -> Result<(), WorktreeCmdError>
+    let target: Target = match find_lockable(shown)
+        Ok(value) => value
+        Err(e) => return Err(WorktreeCmdError.Target(e))
+    match target.record().lock_reason()
+        Some(why) => return Err(WorktreeCmdError.AlreadyLocked(string_from(shown), why))
+        None => pass
+    match target.record().lock(reason)
+        Ok(_) => Ok(())
+        Err(e) => Err(WorktreeCmdError.LockWrite(lock_file_shown(@target), e))
+
+# The lock file of the target's record, as git names it in a message.
+fn lock_file_shown(target: @Target) -> String
+    var file: String = string_from(target.shown_record())
+    format_into(@&file, "/{LOCKED_FILE}")
+    file
+
+fn unlock_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@UNLOCK_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree unlock", "Unlock a worktree")
+    spec.positionals("worktree", "the worktree to unlock", 1, 1)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @UNLOCK_USAGE)
+    match unlock(parsed.positional(0).unwrap_or(""))
+        Ok(status) => status
+        Err(e) => e.report()
+
+# Ok is the exit status: git's warning status when the lock file would not
+# go, which is no refusal.
+fn unlock(shown: StrView) -> Result<i32, WorktreeCmdError>
+    let target: Target = match find_lockable(shown)
+        Ok(value) => value
+        Err(e) => return Err(WorktreeCmdError.Target(e))
+    if target.record().lock_reason().is_none()
+        return Err(WorktreeCmdError.NotLocked(string_from(shown)))
+    match target.record().unlock()
+        Ok(_) => Ok(0)
+        Err(e) =>
+            let file: String = lock_file_shown(@target)
+            let why: StrView = e.message()
+            eprint("warning: unable to unlink '{file.as_view()}': {why}\n")
+            Ok(EXIT_WARNED)
+
+# ============================================================================
+# move, remove, repair
+# ============================================================================
+
+fn move_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@MOVE_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree move", "Move a worktree")
+    spec.negatable()
+    spec.switch('f', "force", "move a locked worktree; reuse a stale path")
+    spec.switch(NO_SHORT, "relative-paths", "link with relative paths")
+    spec.positionals("worktree", "the worktree, then where it goes", 2, 2)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @MOVE_USAGE)
+    let from: StrView = parsed.positional(0).unwrap_or("")
+    let to: StrView = parsed.positional(1).unwrap_or("")
+    let relative: Option<bool> = parsed.chosen("relative-paths")
+    run_worktree_move(from, to, Force.of(parsed.count("force")), relative)
+
+fn remove_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@REMOVE_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree remove", "Remove a worktree")
+    spec.negatable()
+    spec.switch('f', "force", "remove a worktree with changes, or a locked one")
+    spec.positionals("worktree", "the worktree to remove", 1, 1)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @REMOVE_USAGE)
+    run_worktree_remove(parsed.positional(0).unwrap_or(""), Force.of(parsed.count("force")))
+
+fn repair_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@REPAIR_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree repair", "Mend the links of worktrees")
+    spec.negatable()
+    spec.switch(NO_SHORT, "relative-paths", "link with relative paths")
+    spec.positionals("path", "worktrees that were moved by hand", 0, ARGS_UNLIMITED)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @REPAIR_USAGE)
+    run_worktree_repair(parsed.positionals(), parsed.chosen("relative-paths"))
+
+# ============================================================================
+# prune
+# ============================================================================
+
+# What `prune` says and does.
+struct PruneOptions
+    dry_run: bool               # say what would go; remove nothing
+    verbose: bool               # say what goes
+    expire: i64                 # spare a record whose index is newer than this
+
+fn prune_command(args: Span<StrView>) -> i32
+    if asks_usage(args)
+        return usage_asked(@PRUNE_USAGE)
+    var spec: ArgSpec = argspec_new("deckard worktree prune", "Drop the records of lost worktrees")
+    spec.negatable()
+    spec.switch('n', "dry-run", "say what would be removed")
+    spec.switch('v', "verbose", "say what is removed")
+    spec.option(NO_SHORT, "expire", "expire", "keep a record newer than this", None)
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(value) => value
+        Err(e) => return refuse_args(@e, @PRUNE_USAGE)
+    match prune(@parsed)
+        Ok(_) => 0
+        Err(e) => e.report()
+
+fn prune(parsed: @ParsedArgs) -> Result<(), WorktreeCmdError>
+    let options: PruneOptions = PruneOptions {
+        dry_run: parsed.switch("dry-run"),
+        verbose: parsed.switch("verbose"),
+        expire: expiry_of(parsed)?,
+    }
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(WorktreeCmdError.Ctx(e))
+    # As git, a `worktrees` directory that cannot be read has nothing to
+    # prune.
+    let stale: Vec<StaleRecord> = match stale_records(ctx.common_dir(), options.expire)
+        Ok(value) => value
+        Err(_) => return Ok(())
+    for i in 0..stale.len()
+        prune_one(@options, @ctx, @stale[i])
+    if not options.dry_run
+        drop_empty_records_dir(ctx.common_dir())
+    Ok(())
+
+# Say that a stale record goes, when asked to, and remove it unless this is
+# a dry run. A record that will not go is reported and left.
+fn prune_one(options: @PruneOptions, ctx: @RepoContext, stale: @StaleRecord)
+    let id: StrView = stale.record.id()
+    if options.dry_run or options.verbose
+        let why: String = stale.reason.describe()
+        eprint("Removing {WORKTREES_DIR}/{id}: {why.as_view()}\n")
+    if options.dry_run
+        return
+    match stale.record.remove()
+        Ok(_) => pass
+        Err(e) =>
+            var rel: String = string_new()
+            format_into(@&rel, "{WORKTREES_DIR}/{id}")
+            let shown: String = shown_in_common(ctx.layout(), rel.as_view())
+            let why: StrView = e.message()
+            eprint("error: failed to delete '{shown.as_view()}': {why}\n")

@@ -1,0 +1,197 @@
+# test/test_packed_refs.ritz - `PackedRefs`, a repository's packed refs read
+# once, and `RefStore.resolve_in`, which resolves a name against them as
+# `resolve` does against the file.
+
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_write, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs { PackedRefs, RefRecord, RefStore, parse_packed_refs }
+
+const A: StrView = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const B: StrView = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const C: StrView = "cccccccccccccccccccccccccccccccccccccccc"
+const D: StrView = "dddddddddddddddddddddddddddddddddddddddd"
+const E: StrView = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+# As git writes the file: a header, each ref in name order, a tag's peeled
+# commit under it.
+const SORTED: []StrView = [
+    "# pack-refs with: peeled fully-peeled sorted \n",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/side\n",
+    "cccccccccccccccccccccccccccccccccccccccc refs/remotes/origin/main\n",
+    "dddddddddddddddddddddddddddddddddddddddd refs/tags/v1\n",
+    "^eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+]
+
+# The same refs in an order no git writes, which a file may still hold.
+const SHUFFLED: []StrView = [
+    "dddddddddddddddddddddddddddddddddddddddd refs/tags/v1\n",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/side\n",
+    "cccccccccccccccccccccccccccccccccccccccc refs/remotes/origin/main\n",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+]
+
+# One name listed twice, at B and then at C, between two others.
+const DOUBLED: []StrView = [
+    "dddddddddddddddddddddddddddddddddddddddd refs/tags/v1\n",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/twice\n",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+    "cccccccccccccccccccccccccccccccccccccccc refs/heads/twice\n",
+]
+
+fn joined(lines: [StrView]) -> String
+    var text: String = String.new()
+    for line in lines
+        text.push_str(line)
+    text
+
+[[test_helper]]
+fn packed_from(lines: [StrView]) -> PackedRefs
+    let text: String = joined(lines)
+    match parse_packed_refs(text.as_view(), HashKind.Sha1)
+        Ok(records) => PackedRefs.of(records)
+        Err(_) =>
+            assert false, "the packed refs parse"
+            PackedRefs.of(vec_new<RefRecord>())
+
+# True when `found` is the ID whose hex is `hex`.
+fn is_id(found: Option<ObjectId>, hex: StrView) -> bool
+    match found
+        Some(id) => id.to_hex().as_view().eq(hex)
+        None => false
+
+# Fail unless `packed` holds each of the four refs at its ID and none of
+# the names around them.
+[[test_helper]]
+fn holds_the_four(packed: @PackedRefs)
+    assert is_id(packed.id_of("refs/heads/main"), A), "the first name"
+    assert is_id(packed.id_of("refs/heads/side"), B), "a name in the middle"
+    assert is_id(packed.id_of("refs/remotes/origin/main"), C), "another"
+    assert is_id(packed.id_of("refs/tags/v1"), D), "the last, at the tag and not what it peels to"
+    assert packed.id_of("refs/heads/a").is_none(), "a name before the first"
+    assert packed.id_of("refs/heads/mainline").is_none(), "a name one starts"
+    assert packed.id_of("refs/heads").is_none(), "a name that starts one"
+    assert packed.id_of("refs/heads/none").is_none(), "a name between two"
+    assert packed.id_of("refs/tags/v2").is_none(), "a name after the last"
+
+[[test]]
+fn test_packed_refs_id_of_finds_each_ref_and_no_other() -> i32
+    let packed: PackedRefs = packed_from(@SORTED)
+    holds_the_four(@packed)
+    0
+
+[[test]]
+fn test_packed_refs_id_of_reads_a_file_that_is_not_in_name_order() -> i32
+    let packed: PackedRefs = packed_from(@SHUFFLED)
+    holds_the_four(@packed)
+    0
+
+[[test]]
+fn test_packed_refs_id_of_takes_the_first_of_a_name_listed_twice() -> i32
+    let packed: PackedRefs = packed_from(@DOUBLED)
+    assert is_id(packed.id_of("refs/heads/twice"), B), "the one the file lists first"
+    assert is_id(packed.id_of("refs/heads/main"), A), "the name before it"
+    assert is_id(packed.id_of("refs/tags/v1"), D), "and the one after"
+    0
+
+[[test]]
+fn test_packed_refs_of_no_records_holds_nothing() -> i32
+    let packed: PackedRefs = PackedRefs.of(vec_new<RefRecord>())
+    assert packed.id_of("refs/heads/main").is_none(), "no ref is packed"
+    0
+
+# A git directory at a fresh path holding SORTED as its packed refs, a
+# loose `refs/heads/side` at E over the packed one, and the symbolic
+# `refs/heads/alias` naming the packed `refs/heads/main`.
+[[test_helper]]
+fn git_dir_with_refs(suffix: StrView) -> String
+    let dir: String = sandbox_path("7168packed", suffix)
+    remove_dir_all(dir.as_view())
+    let heads: String = path_join(dir.as_view(), "refs/heads")
+    match mkdir_all(heads.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the refs directory is made"
+    let packed_file: String = path_join(dir.as_view(), "packed-refs")
+    let packed_text: String = joined(@SORTED)
+    expect_write(packed_file.as_view(), packed_text.as_view())
+    let side_file: String = path_join(heads.as_view(), "side")
+    let side_lines: []StrView = [E, "\n"]
+    let side: String = joined(@side_lines)
+    expect_write(side_file.as_view(), side.as_view())
+    let alias_file: String = path_join(heads.as_view(), "alias")
+    expect_write(alias_file.as_view(), "ref: refs/heads/main\n")
+    dir
+
+# What `name` resolves to through `packed`; fails the test on an error.
+[[test_helper]]
+fn resolved_in(store: @RefStore, packed: @PackedRefs, name: StrView) -> Option<ObjectId>
+    match store.resolve_in(packed, name)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the name resolves"
+            None
+
+# What `name` resolves to against the file; fails the test on an error.
+[[test_helper]]
+fn resolved(store: @RefStore, name: StrView) -> Option<ObjectId>
+    match store.resolve(name)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the name resolves"
+            None
+
+[[test_helper]]
+fn packed_of(store: @RefStore) -> PackedRefs
+    match store.packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the packed refs read"
+            PackedRefs.of(vec_new<RefRecord>())
+
+[[test]]
+fn test_resolve_in_resolves_each_kind_of_ref_as_resolve_does() -> i32
+    let dir: String = git_dir_with_refs("resolve-in")
+    let store: RefStore = RefStore.open(dir.as_view(), HashKind.Sha1)
+    let packed: PackedRefs = packed_of(@store)
+    assert is_id(resolved_in(@store, @packed, "refs/heads/main"), A), "a packed ref"
+    assert is_id(resolved(@store, "refs/heads/main"), A), "as resolve reads it"
+    assert is_id(resolved_in(@store, @packed, "refs/heads/side"), E), "a loose ref over a packed"
+    assert is_id(resolved(@store, "refs/heads/side"), E), "as resolve reads it"
+    assert is_id(resolved_in(@store, @packed, "refs/heads/alias"), A), "a symbolic ref to a packed"
+    assert is_id(resolved(@store, "refs/heads/alias"), A), "as resolve reads it"
+    assert resolved_in(@store, @packed, "refs/heads/none").is_none(), "a ref that is nowhere"
+    assert resolved(@store, "refs/heads/none").is_none(), "as resolve reads it"
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_resolve_in_refuses_a_name_that_is_no_ref_name() -> i32
+    let dir: String = git_dir_with_refs("resolve-in-name")
+    let store: RefStore = RefStore.open(dir.as_view(), HashKind.Sha1)
+    let packed: PackedRefs = packed_of(@store)
+    match store.resolve_in(@packed, "refs/heads/../../escape")
+        Ok(_) =>
+            assert false, "a name with `..` is refused"
+        Err(_) => pass
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_packed_is_the_file_as_it_was_when_read() -> i32
+    let dir: String = git_dir_with_refs("snapshot")
+    let store: RefStore = RefStore.open(dir.as_view(), HashKind.Sha1)
+    let packed: PackedRefs = packed_of(@store)
+    let packed_file: String = path_join(dir.as_view(), "packed-refs")
+    expect_write(packed_file.as_view(), "")
+    assert resolved(@store, "refs/heads/main").is_none(), "resolve reads the file again"
+    assert is_id(resolved_in(@store, @packed, "refs/heads/main"), A), "what was read stays"
+    remove_dir_all(dir.as_view())
+    0

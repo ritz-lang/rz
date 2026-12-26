@@ -135,6 +135,7 @@ SOURCES = \
 	emitter_print \
 	emitter_expr \
 	emitter_try_check \
+	expr_enum \
 	emitter_match \
 	emitter_try \
 	enum_as_int \

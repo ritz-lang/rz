@@ -1,26 +1,26 @@
 # objects: read-only repository access for `log`, `show` and `diff`.
 #
 # These commands read history, so they need what the write-side commands do
-# not: the common object directory of a linked worktree, the pack files beside
-# the loose store, and revision names. One `Repo` owns all of it once. Objects
-# are read through `ObjectDb`, the one loose-then-packed read every command
-# shares, and every read decodes into a caller-owned `ObjectBuf` so a walk
-# reuses one buffer rather than allocating per object.
+# not: the pack files beside the loose store, and revision names. One `Repo`
+# owns all of it once. Objects are read through `ObjectDb`, the one
+# loose-then-packed read every command shares, and every read decodes into a
+# caller-owned `ObjectBuf` so a walk reuses one buffer rather than allocating
+# per object.
 #
-# `HEAD` is per-worktree, while `refs/` and `packed-refs` live in the common
-# directory; the two `RefStore`s say which is which.
+# The index is the worktree's own; objects and config are the repository's,
+# which a linked worktree shares (lib.repo's `Layout`). The `RefStore` takes
+# each ref from the right one of the two.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { cwd, is_dir, is_file, path_dirname, path_join, read_file }
+import ritzlib.fs { path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
-import lib.index { Index, index_new }
+import lib.index { Index }
 import lib.object.commit { CommitObject, parse_commit }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, ObjectError, ObjectKind }
@@ -29,40 +29,37 @@ import lib.object.tree { FileMode, Tree, parse_tree }
 import lib.odb.db { ObjectDb }
 import lib.odb.remembered { Remembered }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import lib.refs { HeadValue, RefStore }
+import lib.refs { HEAD_NAME, NamedRef, RefStore, previous_checkout, previous_count, refs_named }
 import lib.refs.error { RefError }
+import lib.repo { Layout, RepoError, discover_layout_here }
 
-const OBJ_GIT_ENTRY: StrView = ".git"
-const OBJ_GITDIR_PREFIX: StrView = "gitdir: "
-const OBJ_COMMONDIR_FILE: StrView = "commondir"
 const OBJ_CONFIG_FILE: StrView = "config"
-const OBJ_INDEX_FILE: StrView = "index"
-const OBJ_REFS_PREFIX: StrView = "refs/"
-const OBJ_REFS_HEADS: StrView = "refs/heads/"
-const OBJ_REFS_TAGS: StrView = "refs/tags/"
-const OBJ_REFS_REMOTES: StrView = "refs/remotes/"
-const OBJ_REMOTE_HEAD: StrView = "/HEAD"
-const OBJ_HEAD_TEXT: StrView = "HEAD"
+
+# git's short spelling of HEAD.
+const OBJ_AT: StrView = "@"
 
 # git's fallback abbreviation when the object count asks for none longer.
 const OBJ_MIN_ABBREV: i64 = 7
+
+# The shortest run of hex digits git reads as an abbreviated id.
+const OBJ_MIN_PREFIX: i64 = 4
 
 # How many annotated tags a revision may hide behind before it is suspect.
 const OBJ_MAX_TAG_DEPTH: i64 = 8
 
 # Why a read-side command could not open the repository or a name in it.
 pub enum DbError
-    RepoNotFound                # no `.git` from here to the root
+    Repo(RepoError)             # the current directory is in no repository
     Io(Errno)                   # a file or directory could not be read
-    Config(ConfigError)         # `.git/config` is malformed
-    BadIndex(String)            # `.git/index` is malformed
+    Config(ConfigError)         # the repository's config is malformed
+    BadIndex(String)            # the worktree's index is malformed
     Odb(OdbError)               # the object store failed
     Object(ObjectError)         # an object body did not parse
     Ref(RefError)               # a ref read failed
     UnknownFormat(String)       # `extensions.objectFormat` is not ours
-    BadRevision(StrView)        # a revision name is not one git writes
-    AmbiguousRevision(StrView)  # an abbreviated id names several objects
-    MissingRevision(StrView)    # nothing names this revision
+    BadRevision(String)         # a revision name is not one git writes
+    AmbiguousRevision(String)   # an abbreviated id names several objects
+    MissingRevision(String)     # nothing names this revision
     NoSuchParent                # a `~N`/`^N` step leaves the commit's parents
     NotACommit                  # a revision names a blob or a tree
     UnexpectedKind(ObjectKind)  # the object is not the kind the caller needs
@@ -72,7 +69,9 @@ impl DbError
     pub fn describe(self: DbError) -> String
         var out: String = string_new()
         match self
-            RepoNotFound => format_into(@&out, "not a git repository")
+            Repo(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
             Io(e) => format_into(@&out, "{e.message()}")
             Config(e) =>
                 let inner: String = e.describe()
@@ -89,9 +88,9 @@ impl DbError
                 format_into(@&out, "{inner.as_view()}")
             UnknownFormat(kind) =>
                 format_into(@&out, "unsupported object format `{kind.as_view()}`")
-            BadRevision(text) => format_into(@&out, "`{text}` is not a revision")
-            AmbiguousRevision(text) => format_into(@&out, "`{text}` is ambiguous")
-            MissingRevision(text) => format_into(@&out, "bad revision `{text}`")
+            BadRevision(text) => format_into(@&out, "`{text.as_view()}` is not a revision")
+            AmbiguousRevision(text) => format_into(@&out, "`{text.as_view()}` is ambiguous")
+            MissingRevision(text) => format_into(@&out, "bad revision `{text.as_view()}`")
             NoSuchParent => format_into(@&out, "the revision has no such parent")
             NotACommit => format_into(@&out, "the revision is not a commit")
             UnexpectedKind(kind) =>
@@ -99,33 +98,10 @@ impl DbError
                 format_into(@&out, "the object is a {word}, not the kind needed")
         out
 
-# Where a repository's files are. `root` is the worktree; `git_dir` holds the
-# worktree's own HEAD and index; `common` holds objects, refs and config.
-pub struct Found
-    root: String
-    git_dir: String
-    common: String
-
-impl Found
-    # The worktree's own `.git` directory: HEAD and the index.
-    pub fn git_dir(self: @Found) -> StrView
-        self.git_dir.as_view()
-
-    # The directory every worktree shares: objects, refs and config.
-    pub fn common(self: @Found) -> StrView
-        self.common.as_view()
-
-    # The object hash `extensions.objectFormat` names in the shared config.
-    pub fn hash_kind(self: @Found) -> Result<HashKind, DbError>
-        read_kind(self.common.as_view())
-
-# A repository opened for reading, with its HEAD and refs stores.
+# A repository opened for reading, from one of its worktrees.
 pub struct Repo
-    root: String
-    git_dir: String
-    common: String
+    layout: Layout
     kind: HashKind
-    head: RefStore
     refs: RefStore
     objects: ObjectDb
     index: Index
@@ -142,7 +118,11 @@ pub struct Flat
 impl Repo
     # The worktree root.
     pub fn root(self: @&Repo) -> StrView
-        self.root.as_view()
+        self.layout.worktree()
+
+    # Where the worktree's own files and the repository's shared ones are.
+    pub fn layout(self: @&Repo) -> @Layout
+        @self.layout
 
     # The object hash kind the repository records.
     pub fn kind(self: @&Repo) -> HashKind
@@ -152,19 +132,16 @@ impl Repo
     pub fn abbrev(self: @&Repo) -> i64
         self.abbrev
 
-    # The index `.git/index` holds.
+    # The worktree's index.
     pub fn index(self: @&Repo) -> @Index
         @self.index
 
     # The directory every worktree shares: objects, refs and config.
     pub fn common_dir(self: @&Repo) -> StrView
-        self.common.as_view()
+        self.layout.common_dir()
 
-    # The worktree's own refs: `HEAD` and its reflog.
-    pub fn head_refs(self: @&Repo) -> @RefStore
-        @self.head
-
-    # The refs every worktree shares: branches, tags and `packed-refs`.
+    # The refs this worktree sees: its own `HEAD`, and the branches, tags
+    # and `packed-refs` every worktree shares.
     pub fn refs(self: @&Repo) -> @RefStore
         @self.refs
 
@@ -213,7 +190,7 @@ impl Repo
     # followed by `~N` and `^N` parent steps.
     pub fn resolve_rev(self: @&Repo, text: StrView) -> Result<ObjectId, DbError>
         if text.is_empty()
-            return Err(DbError.BadRevision(text))
+            return Err(DbError.BadRevision(string_from(text)))
         var base: StrView = text
         var suffix: StrView = ""
         var cut: i64 = -1
@@ -252,7 +229,7 @@ impl Repo
         if text.find_byte('~') < text.len or text.find_byte('^') < text.len
             return self.resolve_rev(text)
         if text.is_empty()
-            return Err(DbError.BadRevision(text))
+            return Err(DbError.BadRevision(string_from(text)))
         self.resolve_base(text)
 
     # The commit `id` names after following annotated tags.
@@ -352,64 +329,55 @@ impl Repo
             return Err(DbError.NoSuchParent)
         Ok(parents.get(n - 1))
 
-    # The object `base` names, a tag not peeled: `HEAD`, a full ref name, a
-    # full or abbreviated hex id, or a branch, then a tag, of that name.
+    # The object `base` names, a tag not peeled: `HEAD` or `@`, the branch
+    # an earlier checkout left (`@{-N}`), a full hex id, a ref by its full
+    # or its short name, or an abbreviated id. A short name more than one
+    # ref has is the first of them, and stderr is warned of it, as git
+    # warns.
     fn resolve_base(self: @&Repo, base: StrView) -> Result<ObjectId, DbError>
-        if base.eq(OBJ_HEAD_TEXT)
-            let head: HeadValue = match self.head.read_head()
-                Ok(value) => value
-                Err(e) => return Err(DbError.Ref(e))
-            match head
-                HeadValue.Detached(id) => return Ok(id)
-                HeadValue.Symbolic(name) =>
-                    let resolved: Option<ObjectId> = match self.refs.resolve(name.as_view())
-                        Ok(value) => value
-                        Err(e) => return Err(DbError.Ref(e))
-                    return match resolved
-                        Some(id) => Ok(id)
-                        None => Err(DbError.MissingRevision(base))
-        if base.starts_with(OBJ_REFS_PREFIX)
-            let resolved: Option<ObjectId> = match self.refs.resolve(base)
-                Ok(value) => value
-                Err(e) => return Err(DbError.Ref(e))
-            return match resolved
-                Some(id) => Ok(id)
-                None => Err(DbError.MissingRevision(base))
-        if is_hex(base)
-            if is_full_id(base, self.kind)
-                return match ObjectId.parse(base)
-                    Ok(id) => Ok(id)
-                    Err(_) => Err(DbError.BadRevision(base))
+        if base.eq(OBJ_AT)
+            return self.resolve_base(HEAD_NAME)
+        match previous_count(base)
+            Some(count) => return self.resolve_previous(base, count)
+            None => pass
+        let hex: bool = is_hex(base)
+        if hex and is_full_id(base, self.kind)
+            return match ObjectId.parse(base)
+                Ok(id) => Ok(id)
+                Err(_) => Err(DbError.BadRevision(string_from(base)))
+        let named: Vec<NamedRef> = self.refs_meant(base)?
+        if named.len() > 0
+            return Ok(named[0].id)
+        # A ref wins over an abbreviated id spelled the same (`fa2`, `beef`),
+        # and git reads no abbreviation shorter than four digits.
+        if hex and base.len >= OBJ_MIN_PREFIX
             return self.resolve_prefix(base)
-        let head_ref: String = join_prefix(OBJ_REFS_HEADS, base)
-        let branch: Option<ObjectId> = match self.refs.resolve(head_ref.as_view())
+        Err(DbError.MissingRevision(string_from(base)))
+
+    # Every ref `name` means, first the one git takes for it
+    # (lib/refs/short.ritz). More than one is warned of on stderr, as git
+    # warns.
+    pub fn refs_meant(self: @&Repo, name: StrView) -> Result<Vec<NamedRef>, DbError>
+        let named: Vec<NamedRef> = match refs_named(@self.refs, name)
             Ok(value) => value
             Err(e) => return Err(DbError.Ref(e))
-        match branch
-            Some(id) => return Ok(id)
-            None => pass
-        let tag_ref: String = join_prefix(OBJ_REFS_TAGS, base)
-        let tag: Option<ObjectId> = match self.refs.resolve(tag_ref.as_view())
+        if named.len() > 1
+            eprint("warning: refname '{name}' is ambiguous.\n")
+        Ok(named)
+
+    # The object `typed`, an `@{-count}`, names: what the branch that
+    # checkout left names now, or the commit HEAD was detached at.
+    # Err(MissingRevision) when HEAD has not moved that often.
+    fn resolve_previous(self: @&Repo, typed: StrView, count: i64) -> Result<ObjectId, DbError>
+        let left: Option<String> = match previous_checkout(@self.refs, count)
             Ok(value) => value
             Err(e) => return Err(DbError.Ref(e))
-        match tag
-            Some(id) => return Ok(id)
-            None => pass
-        let remote_ref: String = join_prefix(OBJ_REFS_REMOTES, base)
-        let remote: Option<ObjectId> = match self.refs.resolve(remote_ref.as_view())
-            Ok(value) => value
-            Err(e) => return Err(DbError.Ref(e))
-        match remote
-            Some(id) => return Ok(id)
-            None => pass
-        let remote_head: String = join_prefix(remote_ref.as_view(), OBJ_REMOTE_HEAD)
-        let tip: Option<ObjectId> = match self.refs.resolve(remote_head.as_view())
-            Ok(value) => value
-            Err(e) => return Err(DbError.Ref(e))
-        match tip
-            Some(id) => return Ok(id)
-            None => pass
-        Err(DbError.MissingRevision(base))
+        let name: String = match left
+            Some(value) => value
+            None => return Err(DbError.MissingRevision(string_from(typed)))
+        match self.resolve_base(name.as_view())
+            Ok(id) => Ok(id)
+            Err(_) => Err(DbError.MissingRevision(string_from(typed)))
 
     # The object an abbreviated hex prefix names across packs and loose
     # objects; several matches are an error, as git's are.
@@ -418,45 +386,44 @@ impl Repo
             Ok(value) => value
             Err(e) =>
                 match e
-                    Ambiguous(_, _) => return Err(DbError.AmbiguousRevision(prefix))
+                    Ambiguous(_, _) => return Err(DbError.AmbiguousRevision(string_from(prefix)))
                     Io(err) => return Err(DbError.Io(err))
-                    Empty => return Err(DbError.BadRevision(prefix))
-                    TooLong(_, _) => return Err(DbError.BadRevision(prefix))
-                    BadDigit(_) => return Err(DbError.BadRevision(prefix))
+                    Empty => return Err(DbError.BadRevision(string_from(prefix)))
+                    TooLong(_, _) => return Err(DbError.BadRevision(string_from(prefix)))
+                    BadDigit(_) => return Err(DbError.BadRevision(string_from(prefix)))
         match found
             Some(id) => Ok(id)
-            None => Err(DbError.MissingRevision(prefix))
+            None => Err(DbError.MissingRevision(string_from(prefix)))
 
 # Open the repository containing the current directory.
 pub fn open_repo() -> Result<Repo, DbError>
-    let found: Found = discover_here()?
-    let kind: HashKind = read_kind(found.common.as_view())?
-    let head: RefStore = RefStore.open(found.git_dir.as_view(), kind)
-    let refs: RefStore = RefStore.open(found.common.as_view(), kind)
-    let objects: ObjectDb = match ObjectDb.open(found.common.as_view(), kind)
+    open_repo_at(discover_here()?)
+
+# Open the repository at `layout` for reading, from the worktree it names.
+pub fn open_repo_at(layout: Layout) -> Result<Repo, DbError>
+    let kind: HashKind = hash_kind_of(@layout)?
+    let refs: RefStore = RefStore.open_shared(layout.git_dir(), layout.common_dir(), kind)
+    let objects: ObjectDb = match ObjectDb.open(layout.common_dir(), kind)
         Ok(value) => value
         Err(e) => return Err(DbError.Odb(e))
-    let index: Index = load_index(found.git_dir.as_view(), kind)?
+    let index: Index = load_index(layout.git_dir(), kind)?
     let abbrev: i64 = abbrev_len(objects.object_count())
     Ok(Repo {
-        root: found.root,
-        git_dir: found.git_dir,
-        common: found.common,
+        layout: layout,
         kind: kind,
-        head: head,
         refs: refs,
         objects: objects,
         index: index,
         abbrev: abbrev
     })
 
-# The ref store HEAD lives in, for the repository containing the current
-# directory, without opening its objects or index: mapping every pack costs
-# a large repository far more than reading one file.
-pub fn open_head_store() -> Result<RefStore, DbError>
-    let found: Found = discover_here()?
-    let kind: HashKind = read_kind(found.common.as_view())?
-    Ok(RefStore.open(found.git_dir.as_view(), kind))
+# The refs the current directory's worktree sees, without opening the
+# repository's objects or index: mapping every pack costs a large repository
+# far more than reading one file.
+pub fn open_ref_store() -> Result<RefStore, DbError>
+    let layout: Layout = discover_here()?
+    let kind: HashKind = hash_kind_of(@layout)?
+    Ok(RefStore.open_shared(layout.git_dir(), layout.common_dir(), kind))
 
 # True when `path` is `filter` or below it; "" matches everything.
 pub fn matches_filter(path: StrView, filter: StrView) -> bool
@@ -494,11 +461,6 @@ fn join_path(prefix: StrView, name: StrView) -> String
     out
 
 # `prefix` followed by `name`.
-fn join_prefix(prefix: StrView, name: StrView) -> String
-    var out: String = string_from(prefix)
-    out.push_str(name)
-    out
-
 # True when every byte of `text` is a lower-case hex digit.
 fn is_hex(text: StrView) -> bool
     if text.len == 0
@@ -512,57 +474,18 @@ fn is_hex(text: StrView) -> bool
 fn is_full_id(text: StrView, kind: HashKind) -> bool
     text.len == kind.hex_len()
 
-# The `.git` directory nearest the current directory, following a linked
-# worktree's `.git` file to its gitdir and common directory. Opens nothing, so
-# it finds a repository whose stores are damaged.
-pub fn discover_here() -> Result<Found, DbError>
-    let here: String = match cwd()
-        Ok(value) => value
-        Err(e) => return Err(DbError.Io(e))
-    var at: StrView = here.as_view()
-    loop
-        let candidate: String = path_join(at, OBJ_GIT_ENTRY)
-        if is_dir(candidate.as_view())
-            let root_copy: String = string_from(at)
-            let common_copy: String = string_from(candidate.as_view())
-            return Ok(Found {
-                root: root_copy,
-                git_dir: candidate,
-                common: common_copy
-            })
-        if is_file(candidate.as_view())
-            let text: String = match read_file(candidate.as_view())
-                Ok(value) => value
-                Err(e) => return Err(DbError.Io(e))
-            let line: StrView = text.as_view().trim()
-            if line.starts_with(OBJ_GITDIR_PREFIX)
-                let target: StrView = line.skip(OBJ_GITDIR_PREFIX.len)
-                let git_dir: String = if target.starts_with("/")
-                    string_from(target)
-                else
-                    path_join(at, target)
-                let common: String = common_dir(git_dir.as_view())
-                let root_copy: String = string_from(at)
-                return Ok(Found { root: root_copy, git_dir: git_dir, common: common })
-        let parent: StrView = path_dirname(at)
-        if parent.eq(at)
-            return Err(DbError.RepoNotFound)
-        at = parent
+# The layout of the repository containing the current directory. Opens
+# nothing, so it finds a repository whose stores are damaged.
+pub fn discover_here() -> Result<Layout, DbError>
+    match discover_layout_here()
+        Ok(layout) => Ok(layout)
+        Err(e) => Err(DbError.Repo(e))
 
-# A linked worktree records its common directory in `commondir`; a normal
-# repository has none.
-fn common_dir(git_dir: StrView) -> String
-    let path: String = path_join(git_dir, OBJ_COMMONDIR_FILE)
-    match read_file(path.as_view())
-        Ok(text) =>
-            let line: StrView = text.as_view().trim()
-            if line.starts_with("/")
-                string_from(line)
-            else
-                path_join(git_dir, line)
-        Err(_) => string_from(git_dir)
+# The object hash the repository at `layout` records: the one
+# `extensions.objectFormat` names in its shared config, SHA-1 when absent.
+pub fn hash_kind_of(layout: @Layout) -> Result<HashKind, DbError>
+    read_kind(layout.common_dir())
 
-# The hash kind `extensions.objectFormat` names; SHA-1 when absent.
 fn read_kind(common: StrView) -> Result<HashKind, DbError>
     var config: ConfigSet = config_set_new()
     let path: String = path_join(common, OBJ_CONFIG_FILE)
@@ -581,19 +504,12 @@ fn read_kind(common: StrView) -> Result<HashKind, DbError>
 
 # The index at `git_dir/index`; an absent file is an empty version 2 index.
 pub fn load_index(git_dir: StrView, kind: HashKind) -> Result<Index, DbError>
-    let path: String = path_join(git_dir, OBJ_INDEX_FILE)
-    var text: String = string_new()
-    match read_file(path.as_view())
-        Ok(value) => text = value
-        Err(e) =>
-            match e
-                Errno.NoEnt => return Ok(index_new(2, kind))
-                _ => return Err(DbError.Io(e))
-    match Index.parse(span_from_strview(text.as_view()), kind)
+    match Index.load(git_dir, kind)
         Ok(index) => Ok(index)
         Err(e) =>
-            let why: String = e.describe()
-            Err(DbError.BadIndex(why))
+            match e
+                Io(errno) => Err(DbError.Io(errno))
+                Malformed(inner) => Err(DbError.BadIndex(inner.describe()))
 
 # git's default abbreviation: half the bits its object count suggests, and
 # never below the fallback.

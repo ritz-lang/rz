@@ -1,0 +1,244 @@
+# test/support/yard: a twin with room for worktrees beside it.
+#
+# Each repository of the twin sits at `main` in a directory of its own, so a
+# worktree a test adds at `../w1` has the same name, the same id and the
+# same branch on both sides, and only that directory differs between what
+# deckard and git print and write. A comparison here reads both sides with
+# the directory replaced by one placeholder.
+
+import ritzlib.fs {
+    chmod,
+    discard_file,
+    discard_tree,
+    is_dir,
+    mkdir,
+    mkdir_all,
+    path_exists,
+    path_join,
+    read_file,
+    rename,
+    symlink,
+    unlink,
+}
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, expect_write, sandbox_path }
+
+import test.support.twin { Twin, commit_both, deckard_try, git_both, git_ok, git_try, replaced }
+
+const DIR_MODE: i32 = 493          # 0755
+const PLACEHOLDER: StrView = "<yard>"
+const MAIN: StrView = "main"
+const USAGE_STATUS: i32 = 129
+
+# A twin and the two directories its repositories sit in. Both directories
+# go, with everything a test put in them, when the yard does.
+pub struct Yard
+    main: Twin                  # `<dir>/main` on each side
+    ours_dir: String
+    theirs_dir: String
+
+impl Yard
+    # `name` beside the repository on each side: a worktree's root, whether
+    # or not it is there yet.
+    pub fn beside(self: @Yard, name: StrView) -> Twin
+        Twin {
+            ours: path_join(self.ours_dir.as_view(), name),
+            theirs: path_join(self.theirs_dir.as_view(), name),
+        }
+
+impl Drop for Yard
+    fn drop(self: @&Yard)
+        drop_tree(self.ours_dir.as_view())
+        drop_tree(self.theirs_dir.as_view())
+
+# Delete the file or the whole directory at `path`; one that is not there
+# is not an error.
+fn drop_tree(path: StrView)
+    if is_dir(path)
+        discard_tree(path)
+    else
+        discard_file(path)
+
+[[test_helper]]
+fn fresh_dir(prefix: StrView, suffix: StrView) -> String
+    let dir: String = sandbox_path(prefix, suffix)
+    drop_tree(dir.as_view())
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the yard's directory is created"
+    let init: []StrView = ["init", "-q", "-b", "main", MAIN]
+    git_ok(dir.as_view(), @init)
+    dir
+
+# A yard whose repositories have no commit: HEAD is on an unborn `main`.
+[[test_helper]]
+pub fn yard_without_commits(prefix: StrView) -> Yard
+    let ours_dir: String = fresh_dir(prefix, "d")
+    let theirs_dir: String = fresh_dir(prefix, "g")
+    let main: Twin = Twin {
+        ours: path_join(ours_dir.as_view(), MAIN),
+        theirs: path_join(theirs_dir.as_view(), MAIN),
+    }
+    Yard { main: main, ours_dir: ours_dir, theirs_dir: theirs_dir }
+
+# A yard whose repositories are on `main` with the commits `one` and `two`,
+# a branch `side` and a tag `v1` at `one`.
+[[test_helper]]
+pub fn yard_with_history(prefix: StrView) -> Yard
+    let ours_dir: String = fresh_dir(prefix, "d")
+    let theirs_dir: String = fresh_dir(prefix, "g")
+    let main: Twin = Twin {
+        ours: path_join(ours_dir.as_view(), MAIN),
+        theirs: path_join(theirs_dir.as_view(), MAIN),
+    }
+    commit_both(@main, "a.txt", "a\n", "one")
+    commit_both(@main, "b.txt", "b\n", "two")
+    let branch: []StrView = ["branch", "side", "HEAD~1"]
+    git_both(@main, @branch)
+    let tag: []StrView = ["tag", "v1", "HEAD~1"]
+    git_both(@main, @tag)
+    Yard { main: main, ours_dir: ours_dir, theirs_dir: theirs_dir }
+
+# Run `args` with deckard in ours and git in theirs, from the worktree
+# `from` on each side. True when both exit with `status` and print the same
+# bytes, each side's own directory aside.
+[[test_helper]]
+pub fn agree_from(yard: @Yard, from: @Twin, args: Span<StrView>, status: i32) -> bool
+    let ours: Captured = deckard_try(from.ours(), args)
+    let theirs: Captured = git_try(from.theirs(), args)
+    assert theirs.status.exit_code == status, "git exits as the test expects"
+    assert ours.status.exit_code == status, "deckard exits as git does"
+    let a: String = replaced(ours.output(), yard.ours_dir.as_view(), PLACEHOLDER)
+    let b: String = replaced(theirs.output(), yard.theirs_dir.as_view(), PLACEHOLDER)
+    a.eq_string(@b)
+
+# `agree_from` the main worktree.
+[[test_helper]]
+pub fn agree(yard: @Yard, args: Span<StrView>, status: i32) -> bool
+    agree_from(yard, @yard.main, args, status)
+
+# Run `args` under git from the main worktree of both sides: a setup step.
+[[test_helper]]
+pub fn git_in_both(yard: @Yard, args: Span<StrView>)
+    git_both(@yard.main, args)
+
+# True when the file `rel` of the yard exists on both sides and holds the
+# same bytes, each side's own directory aside: `main/.git/worktrees/w1/gitdir`,
+# `w1/.git`.
+pub fn same_yard_file(yard: @Yard, rel: StrView) -> bool
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    let a: String = match read_file(ours.as_view())
+        Ok(text) => text
+        Err(_) => return false
+    let b: String = match read_file(theirs.as_view())
+        Ok(text) => text
+        Err(_) => return false
+    let left: String = replaced(a.as_view().as_bytes(), yard.ours_dir.as_view(), PLACEHOLDER)
+    let right: String = replaced(b.as_view().as_bytes(), yard.theirs_dir.as_view(), PLACEHOLDER)
+    left.eq_string(@right)
+
+# True when `rel` is in the yard on neither side.
+pub fn gone_from_both(yard: @Yard, rel: StrView) -> bool
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    not path_exists(ours.as_view()) and not path_exists(theirs.as_view())
+
+# True when git, asked `args` in the main worktree of each side, answers
+# the same, each side's own directory aside: what git makes of the state
+# deckard left.
+[[test_helper]]
+pub fn git_reads_alike(yard: @Yard, args: Span<StrView>) -> bool
+    let ours: Captured = git_try(yard.main.ours(), args)
+    let theirs: Captured = git_try(yard.main.theirs(), args)
+    assert ours.status.exit_code == theirs.status.exit_code, "git exits alike on both sides"
+    let a: String = replaced(ours.output(), yard.ours_dir.as_view(), PLACEHOLDER)
+    let b: String = replaced(theirs.output(), yard.theirs_dir.as_view(), PLACEHOLDER)
+    a.eq_string(@b)
+
+# Delete `rel` from the yard on both sides, behind the repository's back.
+pub fn delete_from_both(yard: @Yard, rel: StrView)
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    drop_tree(ours.as_view())
+    drop_tree(theirs.as_view())
+
+# Write `text` to the file `rel` of the yard on both sides, with each
+# `<yard>` in it replaced by that side's directory.
+[[test_helper]]
+pub fn write_in_both(yard: @Yard, rel: StrView, text: StrView)
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    let for_ours: String = replaced(text.as_bytes(), PLACEHOLDER, yard.ours_dir.as_view())
+    let for_theirs: String = replaced(text.as_bytes(), PLACEHOLDER, yard.theirs_dir.as_view())
+    expect_write(ours.as_view(), for_ours.as_view())
+    expect_write(theirs.as_view(), for_theirs.as_view())
+
+# Move `from` to `to`, both in the yard, on both sides, behind the
+# repository's back.
+[[test_helper]]
+pub fn move_in_both(yard: @Yard, from: StrView, to: StrView)
+    let ours_from: String = path_join(yard.ours_dir.as_view(), from)
+    let ours_to: String = path_join(yard.ours_dir.as_view(), to)
+    let theirs_from: String = path_join(yard.theirs_dir.as_view(), from)
+    let theirs_to: String = path_join(yard.theirs_dir.as_view(), to)
+    assert rename(ours_from.as_view(), ours_to.as_view()).is_ok(), "our side moves"
+    assert rename(theirs_from.as_view(), theirs_to.as_view()).is_ok(), "their side moves"
+
+# Run `args`, which git refuses with its usage, on both sides. True when
+# both exit with git's usage status and deckard's first line is git's
+# whenever git's is an `error:` line; the usage text itself is each
+# program's own.
+[[test_helper]]
+pub fn refuse_alike(yard: @Yard, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(yard.main.ours(), args)
+    let theirs: Captured = git_try(yard.main.theirs(), args)
+    assert theirs.status.exit_code == USAGE_STATUS, "git calls it a usage error"
+    assert ours.status.exit_code == USAGE_STATUS, "deckard does too"
+    let git_line: StrView = first_line(strview_from_bytes(theirs.output()))
+    if not git_line.starts_with("error:")
+        return true
+    first_line(strview_from_bytes(ours.output())).eq(git_line)
+
+fn first_line(text: StrView) -> StrView
+    text.take(text.find_byte('\n'))
+
+# Make the directory `rel` of the yard, and any above it, on both sides.
+[[test_helper]]
+pub fn mkdir_in_both(yard: @Yard, rel: StrView)
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    assert mkdir_all(ours.as_view()).is_ok(), "our directory is made"
+    assert mkdir_all(theirs.as_view()).is_ok(), "their directory is made"
+
+# Make `link`, in the yard, a symlink to `target`, also in the yard, on
+# both sides.
+[[test_helper]]
+pub fn link_in_both(yard: @Yard, target: StrView, link: StrView)
+    let ours_target: String = path_join(yard.ours_dir.as_view(), target)
+    let ours_link: String = path_join(yard.ours_dir.as_view(), link)
+    let theirs_target: String = path_join(yard.theirs_dir.as_view(), target)
+    let theirs_link: String = path_join(yard.theirs_dir.as_view(), link)
+    assert symlink(ours_target.as_view(), ours_link.as_view()).is_ok(), "our link is made"
+    assert symlink(theirs_target.as_view(), theirs_link.as_view()).is_ok(), "their link is made"
+
+# Give `rel`, in the yard, the permission bits `mode` on both sides.
+[[test_helper]]
+pub fn chmod_in_both(yard: @Yard, rel: StrView, mode: i32)
+    let ours: String = path_join(yard.ours_dir.as_view(), rel)
+    let theirs: String = path_join(yard.theirs_dir.as_view(), rel)
+    assert chmod(ours.as_view(), mode).is_ok(), "our mode is set"
+    assert chmod(theirs.as_view(), mode).is_ok(), "their mode is set"
+
+# Run `args` from the worktree `from` on both sides. True when both exit
+# with `status`, whatever each prints: for a refusal whose wording is each
+# program's own.
+[[test_helper]]
+pub fn exit_alike(from: @Twin, args: Span<StrView>, status: i32) -> bool
+    let ours: Captured = deckard_try(from.ours(), args)
+    let theirs: Captured = git_try(from.theirs(), args)
+    assert theirs.status.exit_code == status, "git exits as the test expects"
+    ours.status.exit_code == status

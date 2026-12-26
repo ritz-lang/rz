@@ -1,10 +1,10 @@
 # cmd_repo: the repository facts a command opens once and shares.
 #
-# `add`, `rm`, `status` and `commit` all need the same four things: the `.git`
-# directory, the worktree root above it, the object hash kind and the
+# `add`, `rm`, `status` and `commit` all need the same things: where the
+# repository's files are (lib.repo's `Layout`), the object hash kind and the
 # repository config. They also need the one read and the one atomic write of
-# `.git/index`. This module owns those seams so no command grows a private
-# copy of them.
+# the worktree's index. This module owns those seams so no command grows a
+# private copy of them.
 #
 # Config is read the way git reads it for an identity: system unless
 # `GIT_CONFIG_NOSYSTEM` is set, the files `GIT_CONFIG_GLOBAL` names (or the
@@ -13,10 +13,11 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
-import ritzlib.fs { cwd, discard_file, path_dirname, path_join, read_file, rename }
+import ritzlib.fs { cwd, discard_file, path_join, read_file, rename }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
+import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_from, string_new }
@@ -34,20 +35,21 @@ import lib.index { Index, index_new }
 import lib.index_io { IndexError }
 import lib.index_path { validate_path }
 import lib.object.id { HashKind, ObjectId }
-import lib.repo { RepoError, discover_git_dir_here }
+import lib.refs { RefStore }
+import lib.repo { Layout, RepoError, discover_layout_here }
+import lib.worktree_record { GIT_FILE_MODE }
 
 const CONFIG_FILE: StrView = "config"
 const INDEX_FILE: StrView = "index"
 const LOCK_SUFFIX: StrView = ".lock"
-const FILE_MODE: i32 = 420        # 0644
 const SLASH: u8 = 47
 
 # Why a repository could not be opened for a command.
 pub enum CtxError
-    Repo(RepoError)                 # no `.git` from here to the root
+    Repo(RepoError)                 # the current directory is in no repository
     Io(Errno)                       # a file or directory could not be read
-    Config(ConfigError)             # `.git/config` is malformed
-    BadIndex(IndexError)            # `.git/index` is malformed
+    Config(ConfigError)             # the repository's config is malformed
+    BadIndex(IndexError)            # the worktree's index is malformed
     UnknownObjectFormat(String)     # `extensions.objectFormat` is not ours
 
 impl CtxError
@@ -73,19 +75,28 @@ impl CtxError
 # The repository and config a command works on once. The config owns its
 # text, so every `StrView` it hands out lives while the context does.
 pub struct RepoContext
-    git_dir: String
-    worktree: String
+    layout: Layout
     kind: HashKind
     config: ConfigSet
 
 impl RepoContext
-    # The `.git` directory.
+    # Where the worktree's own files and the repository's shared ones are.
+    pub fn layout(self: @RepoContext) -> @Layout
+        @self.layout
+
+    # The directory of this worktree's own files: `HEAD`, the index, the
+    # state of a merge, cherry-pick or rebase under way.
     pub fn git_dir(self: @RepoContext) -> StrView
-        self.git_dir.as_view()
+        self.layout.git_dir()
+
+    # The directory every worktree of the repository shares: objects, refs,
+    # config, `info/` and `shallow`.
+    pub fn common_dir(self: @RepoContext) -> StrView
+        self.layout.common_dir()
 
     # The worktree root: the directory `.git` sits under.
     pub fn worktree(self: @RepoContext) -> StrView
-        self.worktree.as_view()
+        self.layout.worktree()
 
     # The object hash kind the repository records.
     pub fn kind(self: @RepoContext) -> HashKind
@@ -95,8 +106,25 @@ impl RepoContext
     pub fn config(self: @RepoContext) -> @ConfigSet
         @self.config
 
-    # The index `.git/index` holds, or an empty version 2 index when the file
-    # is absent (a repository before its first `add`).
+    # `typed`, a path argument given in the directory `here`, as git names
+    # it in a message: after the directories from the worktree's root down
+    # to `here`. An absolute path, and one given outside the worktree, is
+    # itself.
+    pub fn shown_path(self: @RepoContext, here: StrView, typed: StrView) -> String
+        if typed.starts_with("/")
+            return string_from(typed)
+        match path_below(self.worktree(), here)
+            Some(prefix) =>
+                if prefix.is_empty() then string_from(typed) else path_join(prefix, typed)
+            None => string_from(typed)
+
+    # The refs this worktree sees: its own `HEAD`, and the branches and tags
+    # every worktree shares.
+    pub fn refs(self: @RepoContext) -> RefStore
+        RefStore.open_shared(self.git_dir(), self.common_dir(), self.kind)
+
+    # The worktree's index, or an empty version 2 index when the file is
+    # absent (a repository before its first `add`).
     pub fn load_index(self: @RepoContext) -> Result<Index, CtxError>
         let path: String = path_join(self.git_dir(), INDEX_FILE)
         var text: String = string_new()
@@ -134,20 +162,20 @@ impl RepoContext
 # Open the repository containing the current directory. The hash kind comes
 # from the repository's own config; the object format is not a user setting.
 pub fn open_context() -> Result<RepoContext, CtxError>
-    var git_dir: String = string_new()
-    match discover_git_dir_here()
-        Ok(value) => git_dir = value
-        Err(e) => return Err(CtxError.Repo(e))
-    let worktree: String = string_from(path_dirname(git_dir.as_view()))
+    match discover_layout_here()
+        Ok(layout) => open_context_at(layout)
+        Err(e) => Err(CtxError.Repo(e))
+
+# Open the repository at `layout`, from the worktree it names.
+pub fn open_context_at(layout: Layout) -> Result<RepoContext, CtxError>
     var config: ConfigSet = config_set_new()
-    let path: String = path_join(git_dir.as_view(), CONFIG_FILE)
+    let path: String = path_join(layout.common_dir(), CONFIG_FILE)
     match config.load_optional(ConfigLevel.Repo, path.as_view())
         Ok(_) => pass
         Err(e) => return Err(CtxError.Config(e))
     let kind: HashKind = read_hash_kind(@config)?
     Ok(RepoContext {
-        git_dir: git_dir,
-        worktree: worktree,
+        layout: layout,
         kind: kind,
         config: config,
     })
@@ -185,11 +213,11 @@ pub fn load_global_config() -> Result<ConfigSet, ConfigError>
                 set.load_optional(ConfigLevel.Global, globals[i].as_view())?
     Ok(set)
 
-# The config an identity lookup sees: the global config, then the
-# repository's.
-pub fn load_user_config(git_dir: StrView) -> Result<ConfigSet, ConfigError>
+# The config an identity lookup sees from the repository at `layout`: the
+# global config, then the repository's.
+pub fn load_user_config(layout: @Layout) -> Result<ConfigSet, ConfigError>
     var set: ConfigSet = load_global_config()?
-    let repo: String = path_join(git_dir, CONFIG_FILE)
+    let repo: String = path_join(layout.common_dir(), CONFIG_FILE)
     set.load_optional(ConfigLevel.Repo, repo.as_view())?
     Ok(set)
 
@@ -248,7 +276,7 @@ pub fn cwd_relative(worktree: StrView) -> Option<String>
     Some(string_from(here.as_view().skip(worktree.len + 1)))
 
 fn write_synced(path: StrView, bytes: [u8]) -> Result<(), Errno>
-    var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?
+    var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, GIT_FILE_MODE)?
     defer file.close()
     file.write_all(bytes)?
     file.fsync()
@@ -257,6 +285,18 @@ fn write_synced(path: StrView, bytes: [u8]) -> Result<(), Errno>
 pub fn abbreviate(id: ObjectId, n: i64) -> String
     let hex: String = id.to_hex()
     string_from(hex.as_view().take(n))
+
+# git's `HEAD is now at <id> <subject>` line for a commit whose abbreviated
+# ID is `short` and whose message is `message`. A commit with no subject
+# has no space after the ID.
+pub fn head_is_now_at(short: StrView, message: StrView) -> String
+    let subject: StrView = message.take(message.find_byte('\n'))
+    var line: String = string_new()
+    if subject.is_empty()
+        format_into(@&line, "HEAD is now at {short}\n")
+    else
+        format_into(@&line, "HEAD is now at {short} {subject}\n")
+    line
 
 # The branch name a symbolic ref names, with `refs/heads/` removed.
 pub fn short_ref_name(name: StrView) -> StrView

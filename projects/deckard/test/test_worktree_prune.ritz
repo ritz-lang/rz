@@ -1,0 +1,240 @@
+# test/test_worktree_prune.ritz - `deckard worktree prune` and `repair`
+# against git's.
+
+import ritzlib.fs { path_exists, path_join }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import test.support.twin { Twin }
+import test.support.yard {
+    Yard,
+    agree,
+    agree_from,
+    delete_from_both,
+    git_in_both,
+    git_reads_alike,
+    gone_from_both,
+    link_in_both,
+    mkdir_in_both,
+    move_in_both,
+    same_yard_file,
+    write_in_both,
+    yard_with_history,
+}
+
+const FATAL: i32 = 128
+const UNREPAIRED: i32 = 1
+
+[[test_helper]]
+fn add_detached(yard: @Yard, path: StrView)
+    let add: []StrView = ["worktree", "add", "-q", "--detach", path]
+    git_in_both(yard, @add)
+
+# A yard whose records are stale each in its own way: `gone` has lost its
+# directory, `nofile` its `gitdir` file, `empty` what the file said, and
+# `kept` its directory too but is locked. `live` is sound.
+[[test_helper]]
+fn stale_yard(prefix: StrView) -> Yard
+    let yard: Yard = yard_with_history(prefix)
+    add_detached(@yard, "../gone")
+    add_detached(@yard, "../nofile")
+    add_detached(@yard, "../empty")
+    add_detached(@yard, "../kept")
+    add_detached(@yard, "../live")
+    let lock: []StrView = ["worktree", "lock", "../kept"]
+    git_in_both(@yard, @lock)
+    delete_from_both(@yard, "gone")
+    delete_from_both(@yard, "kept")
+    delete_from_both(@yard, "main/.git/worktrees/nofile/gitdir")
+    write_in_both(@yard, "main/.git/worktrees/empty/gitdir", "\n")
+    write_in_both(@yard, "main/.git/worktrees/stray", "not a directory\n")
+    yard
+
+[[test]]
+fn test_worktree_prune_dry_run_names_each_stale_record_and_keeps_it() -> i32
+    let yard: Yard = stale_yard("7168prune-dry")
+    let dry: []StrView = ["worktree", "prune", "-n"]
+    assert agree(@yard, @dry, 0), "each record is named with git's reason"
+    assert same_yard_file(@yard, "main/.git/worktrees/gone/HEAD"), "and nothing is removed"
+    0
+
+[[test]]
+fn test_worktree_prune_removes_stale_records_and_keeps_locked_and_live_ones() -> i32
+    let yard: Yard = stale_yard("7168prune")
+    let prune: []StrView = ["worktree", "prune", "-v"]
+    assert agree(@yard, @prune, 0), "-v names what goes"
+    assert gone_from_both(@yard, "main/.git/worktrees/gone"), "a record whose worktree is gone"
+    assert gone_from_both(@yard, "main/.git/worktrees/nofile"), "one with no gitdir file"
+    assert gone_from_both(@yard, "main/.git/worktrees/empty"), "one whose file names nothing"
+    assert gone_from_both(@yard, "main/.git/worktrees/stray"), "and what is no directory"
+    assert same_yard_file(@yard, "main/.git/worktrees/kept/HEAD"), "a locked record stays"
+    assert same_yard_file(@yard, "main/.git/worktrees/live/HEAD"), "and a live one"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "git lists what is left alike"
+
+    let quiet: []StrView = ["worktree", "prune"]
+    assert agree(@yard, @quiet, 0), "with nothing stale, and without -v, prune is silent"
+    0
+
+[[test]]
+fn test_worktree_prune_expire_spares_a_young_record() -> i32
+    let yard: Yard = stale_yard("7168prune-expire")
+    let never: []StrView = ["worktree", "prune", "-v", "--expire", "never"]
+    assert agree(@yard, @never, 0), "nothing has expired"
+    assert same_yard_file(@yard, "main/.git/worktrees/gone/HEAD"), "so the lost one's record stays"
+    let old: []StrView = ["worktree", "prune", "-v", "--expire", "2.weeks.ago"]
+    assert agree(@yard, @old, 0), "nor is today's record two weeks old"
+    let junk: []StrView = ["worktree", "prune", "--expire", "not-a-date"]
+    assert agree(@yard, @junk, FATAL), "a date that does not parse is refused in git's words"
+    let now: []StrView = ["worktree", "prune", "-v", "--expire", "now"]
+    assert agree(@yard, @now, 0), "everything has expired by now"
+    assert gone_from_both(@yard, "main/.git/worktrees/gone"), "so it goes"
+    0
+
+[[test]]
+fn test_worktree_prune_drops_the_worktrees_directory_with_its_last_record() -> i32
+    let yard: Yard = yard_with_history("7168prune-last")
+    add_detached(@yard, "../only")
+    delete_from_both(@yard, "only")
+    let prune: []StrView = ["worktree", "prune"]
+    assert agree(@yard, @prune, 0), "prune is silent"
+    assert gone_from_both(@yard, "main/.git/worktrees"), "and leaves no empty directory"
+    0
+
+[[test]]
+fn test_worktree_prune_removes_a_second_record_of_one_worktree() -> i32
+    let yard: Yard = yard_with_history("7168prune-dup")
+    add_detached(@yard, "../one")
+    add_detached(@yard, "../two")
+    write_in_both(@yard, "main/.git/worktrees/two/gitdir", "<yard>/one/.git\n")
+    let prune: []StrView = ["worktree", "prune", "-v"]
+    assert agree(@yard, @prune, 0), "the later id is called a duplicate entry"
+    assert gone_from_both(@yard, "main/.git/worktrees/two"), "and goes"
+    assert same_yard_file(@yard, "main/.git/worktrees/one/gitdir"), "the first stays"
+    0
+
+[[test]]
+fn test_worktree_prune_removes_a_record_that_is_a_link_and_not_what_it_leads_to() -> i32
+    let yard: Yard = yard_with_history("7168prune-link")
+    add_detached(@yard, "../live")
+    mkdir_in_both(@yard, "elsewhere")
+    write_in_both(@yard, "elsewhere/kept.txt", "not the repository's\n")
+    link_in_both(@yard, "elsewhere", "main/.git/worktrees/planted")
+    let prune: []StrView = ["worktree", "prune", "-v"]
+    assert agree(@yard, @prune, 0), "the record is reported and pruned as git's is"
+    assert gone_from_both(@yard, "main/.git/worktrees/planted"), "the link is gone"
+    let kept: String = path_join(yard.ours_dir.as_view(), "elsewhere/kept.txt")
+    assert path_exists(kept.as_view()), "and what it led to is left alone"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "the live worktree is still listed"
+    0
+
+[[test]]
+fn test_worktree_repair_mends_a_broken_git_file() -> i32
+    let yard: Yard = yard_with_history("7168repair-file")
+    add_detached(@yard, "../a")
+    add_detached(@yard, "../b")
+    add_detached(@yard, "../c")
+    let sound: []StrView = ["worktree", "repair"]
+    assert agree(@yard, @sound, 0), "with nothing broken, repair is silent"
+
+    write_in_both(@yard, "a/.git", "garbage\n")
+    delete_from_both(@yard, "b/.git")
+    write_in_both(@yard, "c/.git", "gitdir: <yard>/nowhere\n")
+    assert agree(@yard, @sound, 0), "each broken file is announced as git announces it"
+    assert same_yard_file(@yard, "a/.git"), "a file that was garbage names its record again"
+    assert same_yard_file(@yard, "b/.git"), "so does one that was deleted"
+    assert same_yard_file(@yard, "c/.git"), "and one that named no repository"
+    0
+
+[[test]]
+fn test_worktree_repair_points_a_record_at_a_worktree_that_moved() -> i32
+    let yard: Yard = yard_with_history("7168repair-moved")
+    add_detached(@yard, "../a")
+    move_in_both(@yard, "a", "a2")
+    let blind: []StrView = ["worktree", "repair"]
+    assert agree(@yard, @blind, 0), "from the repository a moved worktree cannot be found"
+    let told: []StrView = ["worktree", "repair", "../a2"]
+    assert agree(@yard, @told, 0), "told where it is, repair announces the record's new target"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and the record names it"
+    let list: []StrView = ["worktree", "list", "--porcelain"]
+    assert git_reads_alike(@yard, @list), "git lists the worktree where it now is"
+    0
+
+[[test]]
+fn test_worktree_repair_finds_the_record_by_id_when_the_git_file_names_an_old_place() -> i32
+    let yard: Yard = yard_with_history("7168repair-id")
+    add_detached(@yard, "../a")
+    move_in_both(@yard, "a", "a2")
+    write_in_both(@yard, "a2/.git", "gitdir: /an/old/place/.git/worktrees/a\n")
+    let told: []StrView = ["worktree", "repair", "../a2"]
+    assert agree(@yard, @told, 0), "the id at the end of the old path is enough"
+    assert same_yard_file(@yard, "a2/.git"), "the file names this repository's record"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and the record names it"
+    0
+
+[[test]]
+fn test_worktree_repair_reports_what_it_cannot_mend() -> i32
+    let yard: Yard = yard_with_history("7168repair-fail")
+    add_detached(@yard, "../a")
+    let nowhere: []StrView = ["worktree", "repair", "../nowhere"]
+    assert agree(@yard, @nowhere, UNREPAIRED), "a path that is not there"
+    move_in_both(@yard, "a", "a2")
+    write_in_both(@yard, "a2/.git", "gitdir: /an/old/place/.git/worktrees/unknown\n")
+    let lost: []StrView = ["worktree", "repair", "../a2"]
+    assert agree(@yard, @lost, UNREPAIRED), "a worktree whose id this repository does not have"
+    write_in_both(@yard, "a2/.git", "junk\n")
+    assert agree(@yard, @lost, UNREPAIRED), "and one whose .git file is no gitfile"
+    let main: []StrView = ["worktree", "repair", "."]
+    assert agree(@yard, @main, 0), "the main worktree needs no repair"
+    0
+
+[[test]]
+fn test_worktree_repair_takes_its_paths_from_the_top_of_the_worktree() -> i32
+    let yard: Yard = yard_with_history("7168repair-top")
+    add_detached(@yard, "../a")
+    mkdir_in_both(@yard, "main/sub/deeper")
+    let below: Twin = yard.beside("main/sub/deeper")
+    let plain: []StrView = ["worktree", "repair"]
+    assert agree_from(@yard, @below, @plain, 0), "from a subdirectory `.` is still the worktree"
+    move_in_both(@yard, "a", "a2")
+    let from_top: []StrView = ["worktree", "repair", "../a2"]
+    assert agree_from(@yard, @below, @from_top, 0), "a path is read from the top"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and the record is mended"
+    let from_here: []StrView = ["worktree", "repair", "../../../a2"]
+    assert agree_from(@yard, @below, @from_here, UNREPAIRED), "not from the current directory"
+    0
+
+[[test]]
+fn test_worktree_repair_says_what_was_wrong_with_the_record() -> i32
+    let yard: Yard = yard_with_history("7168repair-reasons")
+    add_detached(@yard, "../a")
+    add_detached(@yard, "../b")
+    add_detached(@yard, "../c")
+    let a: Twin = yard.beside("a")
+    let b: Twin = yard.beside("b")
+    let c: Twin = yard.beside("c")
+    let repair: []StrView = ["worktree", "repair"]
+    delete_from_both(@yard, "main/.git/worktrees/a/gitdir")
+    assert agree_from(@yard, @a, @repair, 0), "a record with no gitdir file is unreadable"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and is written again"
+    write_in_both(@yard, "main/.git/worktrees/b/gitdir", "../../../../b/.git\n")
+    assert agree_from(@yard, @b, @repair, 0), "a relative path that leads there is a mismatch"
+    assert same_yard_file(@yard, "main/.git/worktrees/b/gitdir"), "and is written absolute"
+    write_in_both(@yard, "main/.git/worktrees/c/gitdir", "<yard>/elsewhere/.git\n")
+    assert agree_from(@yard, @c, @repair, 0), "a path that leads elsewhere is incorrect"
+    assert same_yard_file(@yard, "main/.git/worktrees/c/gitdir"), "and names the worktree again"
+    0
+
+[[test]]
+fn test_worktree_repair_finds_a_worktree_through_a_symlink() -> i32
+    let yard: Yard = yard_with_history("7168repair-symlink")
+    add_detached(@yard, "../a")
+    move_in_both(@yard, "a", "real")
+    link_in_both(@yard, "real", "a")
+    let repair: []StrView = ["worktree", "repair"]
+    assert agree(@yard, @repair, 0), "a record that reaches its worktree through a link is sound"
+    assert same_yard_file(@yard, "main/.git/worktrees/a/gitdir"), "and is left as it was"
+    let list: []StrView = ["worktree", "list"]
+    assert agree(@yard, @list, 0), "the listing shows the path the record holds"
+    0

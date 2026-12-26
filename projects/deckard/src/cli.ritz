@@ -18,7 +18,7 @@ import lib.object.id { ObjectId }
 import src.cmd_add { StageMode, run_add }
 import src.cmd_branch { run_branch_command }
 import src.cmd_cat_file { BatchMode, CatFileError, CatMode, run_cat_file }
-import src.cmd_checkout { SwitchTarget, restore_paths }
+import src.checkout_args { CheckoutRequest, parse_checkout, parse_switch }
 import src.cmd_commit { CommitCmdError, CommitRequest }
 import src.cmd_config { ConfigRun, run_config }
 import src.cmd_diff { run_diff_command }
@@ -27,19 +27,19 @@ import src.cmd_gc { run_gc }
 import src.cmd_hash_object { HashObjectError, run_hash_object }
 import src.cmd_hash_object { run_hash_object_stdin, run_hash_object_stdin_paths }
 import src.cmd_log { run_log_command }
-import src.cmd_merge { MergeCmdError, MergeReport, abort_merge, run_merge }
+import src.cmd_merge { MergeCmdError, abort_merge, run_merge }
+import src.cmd_output { EXIT_FATAL, EXIT_USAGE }
 import src.cmd_pick { run_cherry_pick_command }
 import src.cmd_rebase { run_rebase_command }
 import src.cmd_remote { run_remote_command }
 import src.cmd_show { run_show_command }
 import src.cmd_status { run_status }
 import src.cmd_tag { run_tag_command }
+import src.cmd_worktree { run_worktree_command }
 import src.cmd_init { InitRequest }
 import src.cmd_rm { RmError, RmRequest }
 
 const EXIT_ABSENT: i32 = 1
-const EXIT_FATAL: i32 = 128
-const EXIT_USAGE: i32 = 129
 
 const USAGE_HEAD: StrView = "usage: deckard [-C <dir>] <command> [<args>]\n"
 const USAGE_COMMANDS: StrView = "\ncommands:\n"
@@ -59,14 +59,16 @@ const USAGE_BRANCH: StrView = "  branch [<name> [<start>] | -d|-D <name>... | -m
 const USAGE_TAG: StrView = "  tag [[-a] [-m <msg>] <name> [<object>] | -d <name>... | -l]\n"
 const USAGE_CHECKOUT: StrView = "  checkout (<branch>|<commit>|-b <new> [<start>]|-- <path>...)\n"
 const USAGE_SWITCH: StrView = "  switch (<branch>|-c <new> [<start>]|--detach <commit>)\n"
+const USAGE_HELD: StrView = "    [--ignore-other-worktrees]     take a branch a worktree has\n"
 const USAGE_INIT: StrView = "  init [-q] [-b <branch>] [<dir>]  create an empty repository\n"
 const USAGE_MERGE: StrView = "  merge (<rev>|--abort)            merge a commit into HEAD\n"
 const USAGE_PICK: StrView = "  cherry-pick (<rev>|--continue|--skip|--abort)\n"
 const USAGE_REBASE: StrView = "  rebase (<upstream>|--continue|--skip|--abort)\n"
 const USAGE_RM: StrView = "  rm [-r] [--cached] [-f] [-q] <path>...  remove from the index\n"
 const USAGE_REMOTE: StrView = "  remote [-v | add | rm | get-url | set-url]  list or edit remotes\n"
+const USAGE_WORKTREE: StrView = "  worktree (add|list|lock|unlock|move|remove|prune|repair) ...\n"
 const USAGE_CLONE: StrView = "  clone <url> [<dir>]               copy a remote repository\n"
-const USAGE_FETCH: StrView = "  fetch [<remote>] [<refspec>...]   download refs and objects\n"
+const USAGE_FETCH: StrView = "  fetch [-u] [<remote>] [<refspec>...]  download refs and objects\n"
 const USAGE_PULL: StrView = "  pull [--rebase] [<remote> [<refspec>...]]  fetch, then integrate\n"
 const USAGE_PUSH: StrView = "  push [-f] [-u] [<remote> [<refspec>...]]   update a remote's refs\n"
 
@@ -89,12 +91,14 @@ fn usage() -> i32
     eprints(USAGE_TAG)
     eprints(USAGE_CHECKOUT)
     eprints(USAGE_SWITCH)
+    eprints(USAGE_HELD)
     eprints(USAGE_MERGE)
     eprints(USAGE_PICK)
     eprints(USAGE_REBASE)
     eprints(USAGE_INIT)
     eprints(USAGE_RM)
     eprints(USAGE_REMOTE)
+    eprints(USAGE_WORKTREE)
     eprints(USAGE_CLONE)
     eprints(USAGE_FETCH)
     eprints(USAGE_PULL)
@@ -120,17 +124,26 @@ fn help() -> i32
     prints(USAGE_TAG)
     prints(USAGE_CHECKOUT)
     prints(USAGE_SWITCH)
+    prints(USAGE_HELD)
     prints(USAGE_MERGE)
     prints(USAGE_PICK)
     prints(USAGE_REBASE)
     prints(USAGE_INIT)
     prints(USAGE_RM)
     prints(USAGE_REMOTE)
+    prints(USAGE_WORKTREE)
     prints(USAGE_CLONE)
     prints(USAGE_FETCH)
     prints(USAGE_PULL)
     prints(USAGE_PUSH)
     0
+
+# Do what `checkout` or `switch` was asked for; the usage text when it was
+# asked for nothing it takes.
+fn moved_or_usage(request: Option<CheckoutRequest>) -> i32
+    match request
+        Some(asked) => asked.run()
+        None => usage()
 
 fn fatal_text(message: String) -> i32
     let view: StrView = message.as_view()
@@ -266,7 +279,7 @@ fn parse_cat_request(args: Span<StrView>, start: i64) -> Option<CatRequest>
             all_objects = true
         else if arg.eq("--")
             options_done = true
-        else if arg.starts_with("-")
+        else if arg.starts_with("-") and arg.len > 1
             return None
         else
             match name
@@ -479,73 +492,6 @@ fn run_rm_command(args: Span<StrView>, start: i64) -> i32
                     EXIT_ABSENT
                 other => fatal_text(other.describe())
 
-# Move to `target`, printing git's line for the move on stderr.
-fn run_switch_target(target: SwitchTarget) -> i32
-    match target.run()
-        Ok(line) =>
-            eprints(line.as_view())
-            0
-        Err(e) => fatal_text(e.describe())
-
-# `checkout -b <new> [<start>]` / `switch -c <new> [<start>]`, from `at`.
-fn new_branch_target(args: Span<StrView>, at: i64) -> Option<SwitchTarget>
-    if at + 1 >= args.len or at + 3 < args.len
-        return None
-    var start: Option<StrView> = None
-    if at + 2 < args.len
-        start = Some(args.get(at + 2))
-    Some(SwitchTarget.NewBranch(args.get(at + 1), start))
-
-# `--detach <commit>`, from `at`.
-fn detach_target(args: Span<StrView>, at: i64) -> Option<SwitchTarget>
-    if at + 2 != args.len
-        return None
-    Some(SwitchTarget.Detach(args.get(at + 1)))
-
-fn run_checkout_command(args: Span<StrView>, start: i64) -> i32
-    if start >= args.len
-        return usage()
-    let first: StrView = args.get(start)
-    if first.eq("--")
-        if start + 1 >= args.len
-            return usage()
-        var paths: Vec<StrView> = vec_new<StrView>()
-        for i in (start + 1)..args.len
-            paths.push(args.get(i))
-        return match restore_paths(span_from_vec<StrView>(@paths))
-            Ok(count) =>
-                let noun: StrView = if count == 1 then "path" else "paths"
-                eprint("Updated {count} {noun} from the index\n")
-                0
-            Err(e) => fatal_text(e.describe())
-    let target: Option<SwitchTarget> = if first.eq("-b")
-        new_branch_target(args, start)
-    else if first.eq("--detach")
-        detach_target(args, start)
-    else if first.starts_with("-") or start + 1 != args.len
-        None
-    else
-        Some(SwitchTarget.BranchOrCommit(first))
-    match target
-        Some(value) => run_switch_target(value)
-        None => usage()
-
-fn run_switch_command(args: Span<StrView>, start: i64) -> i32
-    if start >= args.len
-        return usage()
-    let first: StrView = args.get(start)
-    let target: Option<SwitchTarget> = if first.eq("-c") or first.eq("--create")
-        new_branch_target(args, start)
-    else if first.eq("--detach")
-        detach_target(args, start)
-    else if first.starts_with("-") or start + 1 != args.len
-        None
-    else
-        Some(SwitchTarget.Branch(first))
-    match target
-        Some(value) => run_switch_target(value)
-        None => usage()
-
 # `merge [--no-edit] <rev>` or `merge --abort`. A merge that stops on
 # conflicts prints git's report and exits 1, as does a revision that names
 # no commit; anything else that fails is fatal.
@@ -646,9 +592,9 @@ pub fn run_cli(args: Span<StrView>, remotes: fn(NetCommand, Span<StrView>, i64) 
     if command.eq("tag")
         return run_tag_command(args, at + 1)
     if command.eq("checkout")
-        return run_checkout_command(args, at + 1)
+        return moved_or_usage(parse_checkout(args, at + 1))
     if command.eq("switch")
-        return run_switch_command(args, at + 1)
+        return moved_or_usage(parse_switch(args, at + 1))
     if command.eq("init")
         return run_init_command(args, at + 1)
     if command.eq("rm")
@@ -661,6 +607,8 @@ pub fn run_cli(args: Span<StrView>, remotes: fn(NetCommand, Span<StrView>, i64) 
         return run_rebase_command(args, at + 1)
     if command.eq("remote")
         return run_remote_command(args, at + 1)
+    if command.eq("worktree")
+        return run_worktree_command(args, at + 1)
     if command.eq("clone")
         return remotes(NetCommand.Clone, args, at + 1)
     if command.eq("fetch")

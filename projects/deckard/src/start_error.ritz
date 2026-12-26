@@ -1,0 +1,114 @@
+# start_error: why `worktree add` chose no start, or made no branch for it,
+# in git's words.
+#
+# The messages, the hints after them and the exit statuses are git's: 128
+# for a refusal of its own, 255 where its `branch` step refuses.
+
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.refs { HEAD_NAME, RefError }
+
+import src.branch_fault { BranchFault }
+import src.cmd_output { EXIT_FATAL, fatal }
+import src.held { Holder }
+import src.objects { DbError }
+import src.setting { Advice, BadSetting, disable_hint }
+
+# git's status when its `branch` step fails.
+const EXIT_BRANCH_FAILED: i32 = 255
+
+# The setting that turns the `--orphan` hint off, as git spells it.
+pub const ADVICE_ADD_ORPHAN: StrView = "advice.worktreeAddOrphan"
+
+# git's words for the options an unborn branch does not go with.
+pub const ORPHAN_TRACK: StrView = "options '--orphan' and '--track' cannot be used together"
+pub const ORPHAN_BARE: StrView = "options '--orphan' and '--no-checkout' cannot be used together"
+
+const ORPHAN_HINT: []StrView = [
+    "hint: If you meant to create a worktree containing a new unborn branch\n",
+    "hint: (branch with no commits) for this repository, you can do so\n",
+    "hint: using the --orphan flag:\n",
+    "hint:\n",
+]
+const REMOTE_NOT_FETCHED: []StrView = [
+    "fatal: No local or remote refs exist despite at least one remote\n",
+    "present, stopping; use 'add -f' to override or fetch a remote first\n",
+]
+
+# A worktree's HEAD file and what it holds.
+pub struct HeadFile
+    path: String
+    text: String
+
+# What git says before it refuses to start from a HEAD with no commit.
+pub struct UnbornHead
+    dangling: Option<HeadFile>  # set when other branches exist, so HEAD's is the odd one
+    suggest: Option<String>     # the arguments of the `--orphan` command to suggest
+    advised: Advice             # what `advice.worktreeAddOrphan` says of that suggestion
+
+impl UnbornHead
+    # Print git's warning and hint, then its refusal.
+    fn print(self: @UnbornHead)
+        match @self.dangling
+            Some(head) =>
+                eprint("warning: HEAD points to an invalid (or orphaned) reference.\n")
+                eprint("HEAD path: '{head.path.as_view()}'\n")
+                eprint("HEAD contents: '{head.text.as_view()}'\n")
+            None => pass
+        match @self.suggest
+            Some(arguments) => self.print_hint(arguments.as_view())
+            None => pass
+        eprint("fatal: invalid reference: {HEAD_NAME}\n")
+
+    # The hint at `--orphan` with `arguments`, as far as the advice setting
+    # lets it show.
+    fn print_hint(self: @UnbornHead, arguments: StrView)
+        if not self.advised.gives_hint()
+            return
+        for line in ORPHAN_HINT
+            eprints(line)
+        eprint("hint:     git worktree add --orphan {arguments}\n")
+        if self.advised.says_how_to_disable()
+            eprints("hint:\n")
+            eprints(disable_hint(ADVICE_ADD_ORPHAN).as_view())
+
+# Why no start was chosen, or the branch for it not made.
+pub enum StartError
+    Db(DbError)                 # a revision or object could not be read
+    Ref(RefError)               # a ref could not be read or written
+    Setting(BadSetting)         # a setting that decides the start holds no value of its own
+    Options(StrView)            # options that do not go together, in git's words
+    InvalidReference(String)    # the commit-ish names no commit
+    Unborn(UnbornHead)          # HEAD is what to start from, and has no commit
+    RemoteNotFetched            # a remote is configured, and nothing was fetched from it
+    InUse(Holder)               # a worktree has the branch
+    TrackNeedsBranch            # `--track` or `--no-track` with no branch to make
+    Branch(BranchFault)         # git's `branch` step refused
+    Orphan(BranchFault)         # the unborn branch was refused
+
+impl StartError
+    # Print git's message for the failure and return git's exit status.
+    pub fn report(self: StartError) -> i32
+        match self
+            Db(e) => return fatal(e.describe().as_view())
+            Ref(e) => return fatal(e.describe().as_view())
+            Setting(bad) => bad.print()
+            Options(message) => return fatal(message)
+            InvalidReference(name) => eprint("fatal: invalid reference: {name.as_view()}\n")
+            Unborn(head) => head.print()
+            RemoteNotFetched =>
+                for line in REMOTE_NOT_FETCHED
+                    eprints(line)
+            InUse(held) =>
+                let at: StrView = held.worktree.as_view()
+                eprint("fatal: '{held.short()}' is already used by worktree at '{at}'\n")
+            TrackNeedsBranch =>
+                eprint("fatal: --[no-]track can only be used if a new branch is created\n")
+            Branch(fault) =>
+                fault.print()
+                return EXIT_BRANCH_FAILED
+            Orphan(fault) => fault.print()
+        EXIT_FATAL

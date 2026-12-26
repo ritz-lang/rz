@@ -1,0 +1,129 @@
+# test/test_refs_worktree.ritz - which refs a linked worktree keeps to
+# itself, and where a store opened in one reads and writes the rest.
+#
+# git links the worktree and says where each ref lives; a store opened on
+# the worktree's two directories must agree, and git must read back what
+# the store wrote.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs { RefRecord, RefStore, is_per_worktree_ref }
+import lib.repo { Layout, discover_layout }
+
+import test.support.twin { Twin, git_ok, git_try, linked_twin, twin_with_history }
+
+const NAMES: []StrView = [
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "refs/bisect/bad",
+    "refs/worktree/mine",
+    "refs/rewritten/onto",
+    "refs/heads/main",
+    "refs/tags/v1",
+    "refs/remotes/origin/main",
+    "refs/stash",
+    "refs/notes/commits",
+    "refs/worktrees",
+]
+
+[[test_helper]]
+fn store_at(root: StrView) -> RefStore
+    match discover_layout(root)
+        Ok(layout) => RefStore.open_shared(layout.git_dir(), layout.common_dir(), HashKind.Sha1)
+        Err(_) =>
+            assert false, "the worktree is in a repository"
+            unreachable("the assert stops the test")
+
+# True when `records` holds a ref called `name`.
+fn has_ref(records: @Vec<RefRecord>, name: StrView) -> bool
+    for i in 0..records.len()
+        if records[i].name.eq(name)
+            return true
+    false
+
+# The commit `git rev-parse <rev>` names in the worktree at `root`, or None
+# when git knows no such revision there.
+[[test_helper]]
+fn git_sees(root: StrView, rev: StrView) -> Option<ObjectId>
+    let args: []StrView = ["rev-parse", "--verify", "-q", rev]
+    let answer: Captured = git_try(root, @args)
+    if answer.status.exit_code != 0
+        return None
+    match ObjectId.parse(strview_from_bytes(answer.output()).trim())
+        Ok(id) => Some(id)
+        Err(_) => None
+
+[[test]]
+fn test_is_per_worktree_ref_agrees_with_where_git_keeps_each_ref() -> i32
+    let twin: Twin = twin_with_history("7168refs-where")
+    let side: Twin = linked_twin(@twin, "side")
+    for i in 0..NAMES.len
+        let args: []StrView = ["rev-parse", "--git-path", NAMES[i]]
+        let answer: Captured = git_ok(side.theirs(), @args)
+        let own: bool = answer.says("/worktrees/")
+        assert is_per_worktree_ref(NAMES[i]) == own, "each name is kept where git keeps it"
+    side.remove()
+    twin.remove()
+    0
+
+[[test]]
+fn test_a_linked_store_shares_branches_and_keeps_worktree_refs() -> i32
+    let twin: Twin = twin_with_history("7168refs-route")
+    let side: Twin = linked_twin(@twin, "side")
+    let linked: RefStore = store_at(side.ours())
+    let tip: ObjectId = match linked.resolve("refs/heads/main")
+        Ok(found) =>
+            match found
+                Some(id) => id
+                None =>
+                    assert false, "a linked store reads the shared main"
+                    unreachable("the assert stops the test")
+        Err(_) =>
+            assert false, "the shared ref reads"
+            unreachable("the assert stops the test")
+    assert linked.update("refs/heads/made", tip, None, None).is_ok(), "a branch is written"
+    assert linked.update("refs/worktree/own", tip, None, None).is_ok(), "and one of its own"
+
+    assert git_sees(twin.ours(), "refs/heads/made").is_some(), "git reads the branch from main"
+    assert git_sees(side.ours(), "refs/worktree/own").is_some(), "and the worktree's ref from there"
+    assert git_sees(twin.ours(), "refs/worktree/own").is_none(), "which the main one does not have"
+
+    let own: Vec<RefRecord> = match linked.list_own()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the worktree's own refs list"
+            unreachable("the assert stops the test")
+    assert has_ref(@own, "refs/worktree/own"), "list_own names the worktree's ref"
+    assert not has_ref(@own, "refs/heads/made"), "and no shared one"
+    let all: Vec<RefRecord> = match linked.list()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the linked store lists"
+            unreachable("the assert stops the test")
+    assert has_ref(@all, "refs/heads/made"), "list names the shared refs"
+    assert has_ref(@all, "refs/worktree/own"), "and the worktree's own"
+    let main: RefStore = store_at(twin.ours())
+    let shared: Vec<RefRecord> = match main.list()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the main store lists"
+            unreachable("the assert stops the test")
+    assert has_ref(@shared, "refs/heads/made"), "the main store sees the branch"
+    assert not has_ref(@shared, "refs/worktree/own"), "and not another worktree's ref"
+    let none: Vec<RefRecord> = match main.list_own()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the main store's own refs list"
+            unreachable("the assert stops the test")
+    assert none.len() == 0, "the main worktree has no refs of its own here"
+    side.remove()
+    twin.remove()
+    0

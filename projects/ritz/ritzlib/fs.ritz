@@ -6,11 +6,12 @@
 # a String passes string_as_view(@s); a C string passes strview_from_cstr(p).
 #
 #   predicates   path_exists / is_dir / is_file / is_symlink    -> bool
+#                (the name itself); leads_to_dir follows a symlink
 #   queries      stat / lstat -> Result<Stat, Errno>, file_size -> Result<i64, Errno>
-#   whole files  read_file -> Result<String, Errno>,
+#   whole files  read_file / read_file_capped -> Result<String, Errno>,
 #                write_file / write_file_bytes -> Result<i64, Errno>
 #   mutation     mkdir / unlink / rmdir -> Result<i32, Errno> (Ok(0)), copy_file;
-#                mkdir_all -> Result<(), Errno> (mkdir -p)
+#                mkdir_all / mkdir_all_mode -> Result<(), Errno> (mkdir -p)
 #   storage      sync -> Result<(), Errno>; fs_space -> Result<FsSpace, Errno>
 #   birth        birth_time -> Result<Option<i64>, Errno> (statx btime)
 #   scratch      temp_dir / temp_dir_from -> Result<StrView, Errno>
@@ -44,6 +45,7 @@
 # Note: Stat struct and STAT_SIZE are defined in ritzlib/sys.ritz
 
 import ritzlib.cstr
+import ritzlib.fd { Fd, fd_adopt }
 import ritzlib.sys
 import ritzlib.str
 import ritzlib.string
@@ -358,6 +360,41 @@ pub fn read_file(path: StrView) -> Result<String, Errno>
     sys_close(fd)
     Ok(out)
 
+# The whole contents of the regular file at `path`, when it holds at most
+# `max` bytes: for a file whose size the program does not control. Nothing
+# past `max` is read, and a FIFO, a device or a socket is refused without
+# waiting on it. A symlink is followed. Err(FBig) for a longer file,
+# Err(IsDir) for a directory, Err(Inval) for anything else that is not a
+# regular file; otherwise the open's or the read's error.
+pub fn read_file_capped(path: StrView, max: i64) -> Result<String, Errno>
+    # O_NONBLOCK: opening a FIFO nobody writes to returns at once.
+    let raw: i32 = fs_open(path, O_RDONLY | O_NONBLOCK, 0)
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    var file: Fd = fd_adopt(raw)
+    defer file.close_quiet()
+    let st: Stat = file.stat()?
+    let mode: i32 = st.type_mode()
+    if mode_is_dir(mode)
+        return Err(Errno.IsDir)
+    if not mode_is_file(mode)
+        return Err(Errno.Inval)
+    if st.byte_size() > max
+        return Err(Errno.FBig)
+    # The size is a moment's answer: a file that grows under the read is
+    # still held to `max`.
+    var out: String = string_new()
+    var chunk: [4096]u8
+    loop
+        let n: i64 = file.read(@chunk)?
+        if n == 0
+            break
+        if out.len() + n > max
+            return Err(Errno.FBig)
+        if not out.push_span(Span<u8> { ptr: @chunk[0], len: n })
+            return Err(Errno.NoMem)
+    Ok(out)
+
 # The first error of a write (a positive errno, 0 for none) and the close
 # that follows it (0 or -errno), as Ok(len) or the Err that came first.
 fn fs_write_result(werr: i32, cerr: i32, len: i64) -> Result<i64, Errno>
@@ -518,10 +555,20 @@ pub fn rmdir(path: StrView) -> Result<i32, Errno>
 
 const TEMP_DIR_DEFAULT: StrView = "/tmp"
 
-# Whether `path` is a directory, following a symlink (a $TMPDIR may be one).
-fn fs_is_dir_at(path: StrView) -> bool
+# Whether `path` is a directory or a symlink that leads to one: `is_dir`
+# asks about the name itself, this about where it leads. False for a
+# dangling link and for a path that cannot be read.
+pub fn leads_to_dir(path: StrView) -> bool
     match stat(path)
         Ok(st) => mode_is_dir(st.type_mode())
+        Err(_) => false
+
+# Whether `path` is a regular file or a symlink that leads to one: `is_file`
+# asks about the name itself, this about where it leads. False for a
+# dangling link and for a path that cannot be read.
+pub fn leads_to_file(path: StrView) -> bool
+    match stat(path)
+        Ok(st) => mode_is_file(st.type_mode())
         Err(_) => false
 
 # The scratch directory: temp_dir_from this process's $TMPDIR.
@@ -533,10 +580,10 @@ pub fn temp_dir() -> Result<StrView, Errno>
 pub fn temp_dir_from(tmpdir: Option<StrView>) -> Result<StrView, Errno>
     match tmpdir
         Some(dir) =>
-            if dir.starts_with("/") and fs_is_dir_at(dir)
+            if dir.starts_with("/") and leads_to_dir(dir)
                 return Ok(dir)
         None => pass
-    if fs_is_dir_at(TEMP_DIR_DEFAULT)
+    if leads_to_dir(TEMP_DIR_DEFAULT)
         return Ok(TEMP_DIR_DEFAULT)
     Err(Errno.NoEnt)
 
@@ -699,6 +746,18 @@ pub fn creation_mask() -> i32
 # Harland has no permission bits to mask.
 [[target_os = "harland"]]
 pub fn creation_mask() -> i32
+    NO_MASK
+
+# Make `mask` the process's file mode creation mask (umask(2)) and return
+# the mask it replaces, for the caller to put back.
+[[target_os = "linux"]]
+pub fn set_creation_mask(mask: i32) -> i32
+    sys_umask(mask)
+
+# Harland has no permission bits to mask: nothing changes, and the mask it
+# replaces is the empty one.
+[[target_os = "harland"]]
+pub fn set_creation_mask(mask: i32) -> i32
     NO_MASK
 
 # The current working directory, an absolute path, on Linux and Harland.
@@ -1120,17 +1179,23 @@ const MKDIR_ALL_MODE: i32 = 493     # 0755
 # when `path` or a parent exists and is not one; any other mkdir error is
 # returned as is.
 pub fn mkdir_all(path: StrView) -> Result<(), Errno>
-    if fs_is_dir_at(path)
+    mkdir_all_mode(path, MKDIR_ALL_MODE)
+
+# `mkdir_all`, each directory it makes given permission bits `mode`, less
+# the creation mask on Linux: 0777 leaves the choice to the user's umask, as
+# `mkdir -p` does. A directory already there keeps its bits.
+pub fn mkdir_all_mode(path: StrView, mode: i32) -> Result<(), Errno>
+    if leads_to_dir(path)
         return Ok(())
     let parent: StrView = path_dirname(path)
     if parent.len > 0 and not parent.eq(path)
-        mkdir_all(parent)?
-    match mkdir(path, MKDIR_ALL_MODE)
+        mkdir_all_mode(parent, mode)?
+    match mkdir(path, mode)
         Ok(_) => Ok(())
         Err(e) =>
             # Asking mkdir first and the filesystem second leaves no gap in
             # which another process's directory looks like a file.
-            if fs_is_dir_at(path)
+            if leads_to_dir(path)
                 return Ok(())
             match e
                 Exist => Err(Errno.NotDir)

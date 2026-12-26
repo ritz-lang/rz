@@ -1,0 +1,155 @@
+# branch_error: why a `branch` operation failed, in git's words, and the
+# reads of the repository every operation starts from, each naming its
+# failure that way.
+
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.merge.base { MergeBaseError }
+import lib.object.id { ObjectId }
+import lib.refs { HEADS_PREFIX, HeadValue, RefError }
+import lib.worktrees { WorktreeEntry, WorktreesError, list_worktrees }
+
+import src.branch_fault { BranchFault }
+import src.cmd_output { EXIT_FATAL }
+import src.cmd_repo { load_user_config }
+import src.held { Holder }
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo }
+import src.setting { Advice, disable_hint }
+
+const EXIT_ERROR: i32 = 1
+
+# The advice setting behind the hint at `-D`.
+pub const ADVICE_FORCE_DELETE: StrView = "advice.forceDeleteBranch"
+
+# Why one `branch` operation failed. The names are owned: some are built
+# from a ref, not taken from argv.
+pub enum BranchError
+    Db(DbError)                 # the repository or a revision could not be read
+    Ref(RefError)               # a ref could not be read or written
+    Config(ConfigError)         # the config could not be read
+    Ident(IdentError)           # the committer could not be resolved
+    Merge(MergeBaseError)       # the merged check could not walk history
+    Refused(BranchFault)        # a new branch, or the new name of one, was refused
+    NoSuchBranch(String)        # the branch to rename does not exist
+    NotFound(String)            # the branch to delete does not exist
+    NotMerged(String, Advice)   # -d of a branch HEAD does not contain; whether to hint at -D
+    CheckedOut(Holder)          # -d of a branch a worktree has
+    Worktrees(WorktreesError)   # the worktrees could not be read
+    Rebased(Holder)             # -m of a branch a worktree is rebasing
+    Bisected(Holder)            # -m of a branch a worktree is bisecting from
+    Detached                    # -m with one name on a detached HEAD
+    NameRequired                # -d or -m with no name
+    TooManyNames                # -m with more than two names
+
+impl BranchError
+    # Print git's message for this failure and return its exit code.
+    pub fn report(self: BranchError) -> i32
+        match self
+            Db(e) => fatal_line(e.describe())
+            Ref(e) => fatal_line(e.describe())
+            Config(e) => fatal_line(e.describe())
+            Ident(e) => fatal_line(e.describe())
+            Merge(e) => fatal_line(e.describe())
+            Worktrees(e) => fatal_line(e.describe())
+            Refused(fault) =>
+                fault.print()
+                EXIT_FATAL
+            Rebased(held) =>
+                let at: StrView = held.worktree.as_view()
+                eprint("fatal: branch {held.branch.as_view()} is being rebased at {at}\n")
+                EXIT_FATAL
+            Bisected(held) =>
+                let at: StrView = held.worktree.as_view()
+                eprint("fatal: branch {held.branch.as_view()} is being bisected at {at}\n")
+                EXIT_FATAL
+            NoSuchBranch(name) =>
+                eprint("fatal: no branch named '{name.as_view()}'\n")
+                EXIT_FATAL
+            NotFound(name) =>
+                eprint("error: branch '{name.as_view()}' not found\n")
+                EXIT_ERROR
+            NotMerged(name, advised) =>
+                let short: StrView = name.as_view()
+                eprint("error: the branch '{short}' is not fully merged\n")
+                if advised.gives_hint()
+                    eprint("hint: If you are sure you want to delete it, ")
+                    eprint("run 'git branch -D {short}'\n")
+                if advised.says_how_to_disable()
+                    eprints(disable_hint(ADVICE_FORCE_DELETE).as_view())
+                EXIT_ERROR
+            CheckedOut(held) =>
+                let at: StrView = held.worktree.as_view()
+                eprint("error: cannot delete branch '{held.short()}' used by worktree at '{at}'\n")
+                EXIT_ERROR
+            Detached =>
+                eprint("fatal: cannot rename the current branch while not on any\n")
+                EXIT_FATAL
+            NameRequired =>
+                eprint("fatal: branch name required\n")
+                EXIT_FATAL
+            TooManyNames =>
+                eprint("fatal: too many arguments for a rename operation\n")
+                EXIT_FATAL
+
+fn fatal_line(message: String) -> i32
+    eprint("fatal: {message.as_view()}\n")
+    EXIT_FATAL
+
+# `refs/heads/<name>`, whatever the name.
+pub fn branch_heads_ref(name: StrView) -> String
+    var full: String = string_from(HEADS_PREFIX)
+    full.push_str(name)
+    full
+
+# What HEAD holds.
+pub fn branch_head(repo: @&Repo) -> Result<HeadValue, BranchError>
+    match repo.refs().read_head()
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Ref(e))
+
+# The full ref name of the branch HEAD is on, born or not; None when HEAD is
+# detached.
+pub fn head_branch(repo: @&Repo) -> Result<Option<String>, BranchError>
+    match branch_head(repo)?
+        HeadValue.Symbolic(target) =>
+            if target.as_view().starts_with(HEADS_PREFIX)
+                return Ok(Some(target))
+            Ok(None)
+        HeadValue.Detached(_) => Ok(None)
+
+# True when `current` is the branch `full` names.
+pub fn names_branch(current: @Option<String>, full: StrView) -> bool
+    match *current
+        Some(name) => name.as_view().eq(full)
+        None => false
+
+# The commit a ref names, or None when there is no such ref.
+pub fn branch_tip(repo: @&Repo, full: StrView) -> Result<Option<ObjectId>, BranchError>
+    match repo.refs().resolve(full)
+        Ok(found) => Ok(found)
+        Err(e) => Err(BranchError.Ref(e))
+
+# The repository's config with the user's.
+pub fn branch_config(repo: @&Repo) -> Result<ConfigSet, BranchError>
+    match load_user_config(repo.layout())
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Config(e))
+
+# The committer, from the environment or `config`.
+pub fn branch_committer(config: @ConfigSet) -> Result<Identity, BranchError>
+    match Identity.resolve(config, IdentRole.Committer)
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Ident(e))
+
+# Every worktree of the repository.
+pub fn branch_worktrees(repo: @&Repo) -> Result<Vec<WorktreeEntry>, BranchError>
+    match list_worktrees(repo.layout(), repo.kind())
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Worktrees(e))

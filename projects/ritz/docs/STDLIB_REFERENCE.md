@@ -2402,6 +2402,7 @@ Slicing (no allocation):
 | `s.trim_end()` | `fn() -> StrView` | Drop trailing whitespace |
 | `s.trim()` | `fn() -> StrView` | Both ends |
 | `s.trim_start_byte(c)` | `fn(c: u8) -> StrView` | Drop the leading run of byte `c` (none: the whole view) |
+| `s.trim_end_byte(c)` | `fn(c: u8) -> StrView` | Drop the trailing run of byte `c` (none: the whole view) |
 | `s.split_digits()` | `fn() -> SplitPair` | `before`: the leading ASCII decimal digits (maybe empty); `after`: the rest. Read the number with `p.before.parse_i64()` |
 | `s.split_once(delim)` | `fn(delim: u8) -> Option<SplitPair>` | Split at the first `delim`: `Some` of `{before, after}`, the delimiter in neither (either may be empty), or `None` when `delim` is absent |
 | `s.split(sep)` | `fn(sep: u8) -> SplitIter` | Every piece between `sep`s, in order, as views into `s`: `it.next()` is `Some(piece)` until the last, then `None`. Empty pieces count, so `""` gives one empty piece and `"a,,b"` gives `a`, `""`, `b`. No allocation |
@@ -2622,6 +2623,7 @@ directory. Every failure is an `Errno`.
 | `path_absolute` | `fn(path: StrView) -> Result<String, Errno>` | `path` against the working directory |
 | `current_dir` | `fn() -> Result<String, Errno>` | the working directory, absolute, without a NUL |
 | `path_below` | `fn(dir: StrView, path: StrView) -> Option<StrView>` | the part of `path` under `dir`, a view; None when it is not below |
+| `path_relative` | `fn(dir: StrView, path: StrView) -> Result<String, Errno>` | `path` as written from the directory `dir` (`../../c/d`, `.` for `dir` itself); both absolute, normalised first; no syscall |
 
 ```ritz
 import ritzlib.errno
@@ -4465,6 +4467,8 @@ link to a directory is `false`):
 | `is_dir` | `fn(path: StrView) -> bool` | Is directory? |
 | `is_file` | `fn(path: StrView) -> bool` | Is regular file? |
 | `is_symlink` | `fn(path: StrView) -> bool` | Is symlink? |
+| `leads_to_dir` | `fn(path: StrView) -> bool` | Is a directory, or a symlink that leads to one (stat); `false` for a dangling link |
+| `leads_to_file` | `fn(path: StrView) -> bool` | Is a regular file, or a symlink that leads to one (stat); `false` for a dangling link |
 | `file_size` | `fn(path: StrView) -> Result<i64, Errno>` | Size in bytes (a symlink's own size) |
 
 **Mode Helpers**:
@@ -4587,12 +4591,14 @@ extension.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `read_file` | `fn(path: StrView) -> Result<String, Errno>` | Whole contents of a file |
+| `read_file_capped` | `fn(path: StrView, max: i64) -> Result<String, Errno>` | Whole contents of a regular file of at most `max` bytes, for a file the program does not control: `Err(FBig)` past `max`, `Err(IsDir)` for a directory, `Err(Inval)` for a FIFO, device or socket, none of which is waited on; follows a symlink |
 | `write_file` | `fn(path: StrView, content: StrView) -> Result<i64, Errno>` | Create/truncate (0644) and write; `Ok` = bytes written |
 | `write_file_bytes` | `fn(path: StrView, content: [u8]) -> Result<i64, Errno>` | `write_file` for binary content, NULs included; `Ok` = bytes written |
 | `write_file_bytes_mode` | `fn(path: StrView, content: [u8], mode: i32) -> Result<i64, Errno>` | `write_file_bytes`, a new file made with permission bits `mode` (umask applies on Linux; Harland records bits only at creation) |
 | `copy_file` | `fn(src: StrView, dest: StrView, mode: i32) -> Result<i64, Errno>` | Copy; `Ok` = bytes copied |
 | `mkdir` | `fn(path: StrView, mode: i32) -> Result<i32, Errno>` | Create directory (`Ok(0)`; `Err(Exist)` if it exists) |
 | `mkdir_all` | `fn(path: StrView) -> Result<(), Errno>` | `mkdir -p`: create `path` and every missing parent (0755); `Ok` if it is already a directory or a symlink to one, `Err(NotDir)` if it or a parent is something else |
+| `mkdir_all_mode` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | `mkdir_all`, each directory it makes given permission bits `mode` less the creation mask (0777 leaves it to the umask) |
 | `unlink` | `fn(path: StrView) -> Result<i32, Errno>` | Remove a non-directory (`Ok(0)`) |
 | `rmdir` | `fn(path: StrView) -> Result<i32, Errno>` | Remove an empty directory (`Ok(0)`) |
 | `list_dir` | `fn(path: StrView) -> Result<Vec<String>, Errno>` | A directory's names, without `.` and `..`; `Err(NotDir)` for a file |
@@ -4634,6 +4640,7 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 | `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
 | `hard_link` | `fn(existing: StrView, new_path: StrView) -> Result<(), Errno>` | Give the file at `existing` a second name, `new_path` (link(2)); `Err(Exist)` if `new_path` is taken. Harland has no link(2): `Err(NoSys)` |
 | `creation_mask` | `fn() -> i32` | The process's umask: the permission bits a new file is made without. Harland has no permission bits: `0` |
+| `set_creation_mask` | `fn(mask: i32) -> i32` | Make `mask` the process's umask and return the one it replaces, for the caller to put back. Harland has no permission bits: nothing changes, `0` |
 | `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink |
 | `real_path` | `fn(path: StrView) -> Result<String, Errno>` | The absolute path with every link, `.` and `..` resolved, as realpath(3) gives it (a link is followed before a `..` after it); a relative `path` starts from the working directory. `Err(NoEnt)` for a missing name or an empty `path`, `Err(NotDir)` for a non-directory with more after it (a trailing `/` included), `Err(Loop)` after 40 links. Harland has no links: it checks each name exists |
 | `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks). Harland has no utimensat(2): `Err(NoSys)` |
@@ -6475,6 +6482,7 @@ went with that shape of `main` (AGAST #204).
 | `spec.option` | `fn(short: u8, long: StrView, value_name: StrView, help: StrView, default: Option<StrView>)` | Option taking a value |
 | `spec.positionals` | `fn(name: StrView, help: StrView, min: i64, max: i64)` | Accept min..max positionals (`ARGS_UNLIMITED` = no max); none without this call |
 | `spec.stop_at_positional` | `fn()` | The first positional ends the options: it and everything after it (`-x`, `--` too) are positionals, for a command that runs another command (getopt's leading `+`) |
+| `spec.negatable` | `fn()` | Every long option gains a `--no-<long>` form that takes it back: the switch reads false, the value `None`, `values` and `count` start over; the last form on the line wins |
 | `spec.find` | `fn(name: StrView) -> Option<i64>` | Index of an option |
 | `spec.parse` | `fn(args: Span<StrView>) -> Result<ParsedArgs, ArgError>` | Parse |
 | `spec.print_help` | `fn()` | Usage, options and arguments on stdout |
@@ -6489,6 +6497,7 @@ went with that shape of `main` (AGAST #204).
 | `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value (the last, when repeated), else default, else None |
 | `p.values` | `fn(name: StrView) -> Vec<StrView>` | Every value given for a repeatable option, in order; no default, empty for a switch or unknown name |
 | `p.values_of` | `fn(names: [StrView]) -> Vec<ArgValue>` | Every value of any of `names`, interleaved in command-line order; each `ArgValue { which, value }` names its option by index into `names` |
+| `p.chosen` | `fn(name: StrView) -> Option<bool>` | Which form came last: `Some(true)` the option, `Some(false)` its `--no-` form (a `negatable` spec), `None` when neither was given |
 | `p.count` | `fn(name: StrView) -> i64` | How many times the option was given (`-vvv` is 3); 0 for an unknown name |
 | `p.int` | `fn(name: StrView) -> Result<i64, ArgError>` | `p.value(name)` as an i64 |
 | `p.positional` | `fn(i: i64) -> Option<StrView>` | i-th positional |
