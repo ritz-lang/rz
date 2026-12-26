@@ -93,11 +93,13 @@ done
 qemu-img convert -f raw -O qcow2 "$WORK/initramfs.tar" "$WORK/initramfs.qcow2" \
     || { echo "FAIL: qemu-img convert failed"; exit 1; }
 
-# True when resolvd announced it was serving after svcd's last netd start
-# in serial log $1: it reattached to the netd running now. A service's line
-# may follow the shell's prompt on its line, so neither is anchored.
+# True when resolvd, in serial log $1, served again after it last lost netd:
+# it reattached to the netd running now. resolvd's own lines say so in order;
+# svcd's `started netd` can land after the new netd is already served, so it
+# is not read. A service's line may follow the shell's prompt on its line, so
+# neither is anchored.
 serving_on_last_netd() {
-    awk '/\[svcd\] started netd pid/ { serving = 0 } /\[resolvd\] serving/ { serving = 1 }
+    awk '/\[resolvd\] netd.s exchange was retired/ { serving = 0 } /\[resolvd\] serving/ { serving = 1 }
          END { exit !serving }' "$1"
 }
 
