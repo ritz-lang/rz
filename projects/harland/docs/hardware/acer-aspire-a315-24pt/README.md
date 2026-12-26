@@ -105,16 +105,42 @@ The stick and a dry run of the same image are the agent half (#5294); this
 is Aaron's hands-on step. Build and rehearse it before touching chungus:
 
 ```bash
-make -C projects/harland laptop-img     # build/laptop.img (sized to fit: about 370 MiB)
+make -C projects/harland laptop-img     # build/laptop.img (sized to fit: about 300 MiB)
 make -C projects/harland test-laptop    # boots that exact image as below
 ```
 
 `test-laptop` boots the file `laptop-img` writes, not a QEMU directory:
 q35 + OVMF, 8 vCPUs, `amd-iommu` (interrupt remapping, x2APIC GA mode), an
 EPYC-Rome CPU (Zen 2: the Mendocino core), a `qemu-xhci` + `usb-kbd` with the
-i8042 off, the stick on a second `qemu-xhci` as USB mass storage, and
-`-serial none`. It types `ls /` and `echo hi` into rzsh and checks the
-framebuffer. It must pass before the real boot.
+i8042 off, the stick on a second `qemu-xhci` as USB mass storage,
+`-serial none`, no NIC and no storage disk. It types `ls /src/rz`,
+`cat /run/svcd.log` and `echo hi` into rzsh and checks the framebuffer. It
+must pass before the real boot.
+
+The stick boots the system tree `make -C projects/indium shell` boots, the
+image's tar (`INDIUM_TAR`): every program in `/bin`, the monorepo at
+`/src/rz`, the toolchain's link inputs in `/lib` and the desktop's art in
+`/share`. It is the initramfs, read into memory by the loader, not a root
+pool on a second disk (`docs/ROOT_POOL.md`, D3): the stick is the only disk
+Harland reads. The command line is `make shell`'s, `-- mode=shell`, which
+starts rzsh straight from init, with no login, so it sees all of them.
+
+**The desktop instead.** Mount the stick on any machine and change
+`harland/cmdline` to `make prism`'s line:
+
+```
+quiet -- mode=prism
+```
+
+or build the Prism stick below, which also shows the loader's splash.
+
+**What chungus lacks.** Harland has no driver for its Wi-Fi, so there is no
+network: `/run/svcd.log` says `[netd] no NIC on this machine: nothing to
+drive`, and svcd leaves netd stopped (`[svcd] netd exited 0; not
+restarted`). With no NIC the kernel starts no netd of its own, so init does
+not wait for a lease: the prompt comes up as fast as with one. Nothing is saved either: the NVMe holds
+Ubuntu, which Harland leaves alone, so `/home`, `/var` and `/tmp` are memory
+and go at power-off.
 
 The stick also records the kernel's log in `\harland\kernel.log`, with nothing
 typed (`docs/CRASH_EXPORT.md`, "The log of a boot that did not panic").
@@ -122,11 +148,10 @@ typed (`docs/CRASH_EXPORT.md`, "The log of a boot that did not panic").
 
 ### The Prism desktop stick
 
-`laptop-prism-img` writes the same stick booting `-- mode=prism-session`,
-the v1 Prism desktop (splash, login, wallpaper, tiled terminals), instead of
-rzsh on the console: the initramfs also carries the session's splash and
-wallpaper at `/share/indium`, and the ESP the loader's boot splash at
-`\harland\splash-*.xrgb`.
+`laptop-prism-img` writes the same stick booting `make prism`'s line,
+`quiet -- mode=prism`, the v1 Prism desktop (splash, login, wallpaper, tiled terminals), instead of
+rzsh on the console. The image is the same; the ESP adds the loader's boot
+splash at `\harland\splash-*.xrgb`.
 
 ```bash
 make -C projects/harland laptop-prism-img    # build/laptop-prism.img (sized to fit)
@@ -176,13 +201,13 @@ needs no storage driver.
 - The kernel log scrolls on the framebuffer (the machine has no serial port).
 - `No COM1 (serial probe)` and `Console: framebuffer text console on`.
 - rzsh's prompt (`/>`, the working directory then `>`) appears.
-- `ls /` lists `bin`, `etc`, `test`, `tmp`.
+- `ls /src/rz` lists the monorepo (`projects`, `rz.toml`, ...).
 - `echo hi` prints `hi`.
 - No `KERNEL PANIC` and no `!!! EXCEPTION !!!`.
 
 ### 4. Photograph and record
 
-Photograph the screen at the prompt with `ls /` and `echo hi` visible, and
+Photograph the screen at the prompt with `ls /src/rz` and `echo hi` visible, and
 any panic screen. Record these lines from the log:
 
 | Line | Want | If not |

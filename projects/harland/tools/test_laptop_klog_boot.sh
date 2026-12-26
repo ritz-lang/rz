@@ -4,8 +4,8 @@
 # (docs/CRASH_EXPORT.md "The log of a boot that did not panic").
 #
 # The machine is tools/test_laptop_boot.sh's Acer (q35, 8 vCPUs, amd-iommu,
-# an EPYC-Rome CPU, no serial port, the stick as USB mass storage) with no
-# keyboard: no usb-kbd, and the i8042 off. The boot passes when:
+# an EPYC-Rome CPU, no serial port, no NIC, the stick as USB mass storage) with
+# no keyboard: no usb-kbd, and the i8042 off. The boot passes when:
 #   - \harland\kernel.log, read from the image while the machine runs, comes to
 #     hold the log from the kernel's banner through the [i8042] probe line to
 #     rzsh waiting for input;
@@ -89,7 +89,7 @@ done
 
 # writethrough: what the kernel wrote is in the image file when QEMU dies.
 qemu-system-x86_64 -audio none \
-    -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
+    -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G -nic none \
     "${iommu[@]}" \
     -display none -vga std -serial none -no-reboot -monitor none \
     -qmp "unix:$WORK/qmp.sock,server=on,wait=off" \

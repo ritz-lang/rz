@@ -360,6 +360,14 @@ OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OV
 # own build/debug, which lacked prism's hello_gfx.
 INITRAMFS_BIN = $(BUILD_DIR)/initramfs-bin
 INITRAMFS_TEST = $(BUILD_DIR)/initramfs-test
+# OS_LAYER=DIR packs INDIUM_TAR from the binaries tools/build_os.sh staged in
+# DIR (out/<compiler>/<profile>) and builds none, so harland's laptop stick
+# holds what every boot test boots. Give it a BUILD_DIR of its own.
+OS_LAYER ?=
+ifneq ($(OS_LAYER),)
+INITRAMFS_BIN = $(OS_LAYER)/initramfs
+INITRAMFS_TEST = $(OS_LAYER)/initramfs-test
+endif
 
 # Headless runs: make run-uefi QEMU_DISPLAY="-display none"
 QEMU_DISPLAY ?=
@@ -529,8 +537,13 @@ ec2-boot:
 # INITRAMFS_BIN and INITRAMFS_TEST, with COMPILER, or a package's
 # `[indium] compiler` pin under ritz0 (Buddhafinger, deckard: ritz1). A package that builds no ELF is an error, not a
 # silently thinner initramfs.
+ifeq ($(OS_LAYER),)
 initramfs-bin: compiler
 	COMPILER=$(COMPILER) python3 ./tools/indium_build.py stage $(INITRAMFS_BIN) $(INITRAMFS_TEST)
+else
+initramfs-bin:
+	@test -d $(INITRAMFS_BIN) -a -d $(INITRAMFS_TEST) || { echo "error: no OS layer in $(OS_LAYER): run tools/build_os.sh" >&2; exit 1; }
+endif
 
 # Create initramfs TAR from the staged packages
 $(BUILD_DIR)/initramfs.tar: initramfs-bin

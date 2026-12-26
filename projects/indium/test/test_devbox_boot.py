@@ -52,11 +52,11 @@ HELLO = INDIUM / "test" / "fixtures" / "hello.ritz"
 DEVBOX_PKG = INDIUM / "test" / "fixtures" / "devbox-pkg"
 
 
-def _make_n(*args: str) -> str:
+def _make_n(target: str, *args: str) -> str:
     env = {k: v for k, v in os.environ.items()
            if k not in ("COMPILER", "MAKEFLAGS", "MAKELEVEL")}
     return subprocess.run(
-        ["make", "-n", "-C", str(INDIUM), "shell-image",
+        ["make", "-n", "-C", str(INDIUM), target,
          "RITZ1_MAKE=echo MAKE-RITZ1", *args],
         capture_output=True, text=True, check=True, env=env,
     ).stdout
@@ -66,7 +66,7 @@ def _make_n(*args: str) -> str:
 def test_shell_image_packs_the_dev_box_inputs():
     """The Indium image carries the link inputs and the src layer;
     the toolchain ELFs come from the Indium plan."""
-    out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
+    out = _make_n("shell-image", "RITZ1_BIN=/nonexistent/ritz1")
     for want in (
         "ritz_start.harland.x86_64.o:/lib/ritz_start.o",
         "linker_pie.ld:/lib/linker_pie.ld",
@@ -86,8 +86,20 @@ def test_shell_image_packs_the_dev_box_inputs():
     # /home is the storage disk's. Steven's account is a starter file of a
     # home, in the image only when the developer asks.
     assert ":/home" not in out and "/etc/skel" not in out, out
-    asked = _make_n("RITZ1_BIN=/nonexistent/ritz1", "STEVEN_PACK_ACCOUNT=1", "STEVEN_ACCOUNT_SRC=/x/a.env")
+    asked = _make_n("shell-image", "RITZ1_BIN=/nonexistent/ritz1", "STEVEN_PACK_ACCOUNT=1", "STEVEN_ACCOUNT_SRC=/x/a.env")
     assert "--dir build/steven-home:/etc/skel/harland/.steven" in asked, asked
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_image_of_a_staged_os_layer_builds_no_os_code():
+    """OS_LAYER=DIR packs build_os.sh's binaries, the whole image's tar, into
+    the caller's BUILD_DIR (harland's laptop stick boots that tar)."""
+    out = _make_n("/mine/indium-initramfs.tar", "OS_LAYER=/layer", "BUILD_DIR=/mine")
+    for want in ("--bin-dir /layer/initramfs ", "--test-dir /layer/initramfs-test ",
+                 "--layer /mine/src/src.tar", "--output /mine/indium-initramfs.tar.new"):
+        assert want in out, f"missing {want}:\n{out}"
+    for never in ("indium_build.py stage", "MAKE-RITZ1", "harland kernel", "root_pool.py", "build goliath"):
+        assert never not in out, f"{never} runs:\n{out}"
 
 
 def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():

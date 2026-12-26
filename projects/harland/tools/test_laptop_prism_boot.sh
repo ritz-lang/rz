@@ -6,7 +6,7 @@
 #
 # The machine is test_laptop_boot.sh's (q35 with no PS/2, 8 vCPUs, AMD-Vi,
 # an EPYC-Rome CPU, the stick as USB mass storage on one qemu-xhci and a
-# usb-kbd, the only keyboard, on another, no serial port), shown on the std
+# usb-kbd, the only keyboard, on another, no serial port, no NIC), shown on the std
 # VGA at the Acer panel's 1920x1080: Harland has no driver for its Radeon, so
 # the session draws on the frame the firmware's GOP set up.
 #
@@ -84,7 +84,7 @@ fi
 python3 "$INDIUM_DIR/tools/prism_session.py" watch --laptop \
     --qmp "$WORK/qmp.sock" --shots "$WORK/shots" --timeout "$TIMEOUT" -- \
     qemu-system-x86_64 -audio none \
-        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
+        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G -nic none \
         "${iommu[@]}" \
         -display none -device VGA,edid=on,xres=1920,yres=1080 \
         -serial none -no-reboot -monitor none \
