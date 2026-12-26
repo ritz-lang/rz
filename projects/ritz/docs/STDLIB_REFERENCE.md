@@ -4980,7 +4980,7 @@ never followed.
 | `ConfinedRoot.mkdir_all` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>` | Create the directory and its missing parents |
 | `ConfinedRoot.remove` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a file or symlink (never its target); `Io(NoEnt)`, `Io(IsDir)` |
 | `ConfinedRoot.remove_dir` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove an empty directory; `Io(NotEmpty)`, `Io(NotDir)` |
-| `ConfinedRoot.remove_dir_all` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a directory and everything in it, links themselves and never their targets; `Io(NoEnt)`, `Symlink` or `Io(NotDir)` for a link or file at `rel`, `TooLong` past 128 levels |
+| `ConfinedRoot.remove_dir_all` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a directory and everything in it, links themselves and never their targets; `Io(NoEnt)`, `Io(NotDir)` for a link or file at `rel`, `TooLong` past 128 levels |
 | `ConfinedRoot.symlink` | `fn(self: @ConfinedRoot, rel: StrView, target: StrView) -> Result<(), ConfineError>` | Create a link holding `target`, which is only text; `Nul`, `Empty`, `TooLong`, `Io(Exist)` |
 | `ConfinedRoot.close` | `fn(self: @&ConfinedRoot) -> Result<(), Errno>` | Close early; a second close is a no-op |
 | `ConfineError.name` | `fn(self: @ConfineError) -> StrView` | The variant's name: `"Escape"`, `"Io"`, ... |
@@ -8266,6 +8266,7 @@ so there is no `Result` to match. It re-exports `gvec`, `string`, `strview`,
 | `expect_bytes` | `fn(got: [u8], want: [u8])` | `got` is `want`, byte for byte; reports the lengths, or the first pair of bytes, that differ |
 | `expect_read` | `fn(path: StrView) -> String` | The file's bytes, owned by the caller |
 | `expect_write` | `fn(path: StrView, text: StrView)` | Make `path` hold exactly `text` |
+| `expect_fifo` | `fn(path: StrView)` | Make a named pipe at `path`, 0600; an entry already there fails the test. Linux only: Harland's pipes have no names |
 | `expect_fixture` | `fn(name: StrView) -> String` | The bytes of `test/fixtures/<name>`, from the package the test runs in |
 | `expect_fixture_file` | `fn(stem: StrView, ext: StrView) -> String` | The bytes of `test/fixtures/<stem><ext>`, for a case with several files |
 | `sandbox_path` | `fn(prefix: StrView, suffix: StrView) -> String` | A scratch path of this process's own under `$TMPDIR`; the test removes what it makes there |
