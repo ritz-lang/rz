@@ -572,6 +572,11 @@ pub fn vmm_ensure_mapped(paddr: u64, size: u64) -> i32
 
 pub fn phys_to_virt(paddr: u64) -> u64
     return paddr
+
+pub fn vmm_zero_frame(phys: u64)
+    let words: *u64 = phys as *u64
+    for w in 0..512
+        *(words + w) = 0
 """
 
 DMA_ACPI_STUB = """\

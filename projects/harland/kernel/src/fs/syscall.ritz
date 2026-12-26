@@ -145,6 +145,15 @@ struct FsProc
 pub const FS_MAX_PROCS: i32 = 512
 
 var fs_procs: [FS_MAX_PROCS]*FsProc
+# The pid of the process in each fs_procs slot, 0 for a free one. A context
+# switch looks its process up here (fs_process_select), in 1 KiB of pids
+# rather than through every live FsProc.
+var fs_pids: [FS_MAX_PROCS]u64
+# Where fs_process_select last found a pid, by the pid's low bits: the slot
+# plus one, 0 for nowhere yet. Only a guess, checked against fs_pids, so an
+# entry that is stale or shared by two pids costs one search. Any CPU's
+# context switch reads and writes it (u32: an atomic word).
+var fs_slot_guess: [FS_MAX_PROCS]u32
 # Each CPU's current FsProc's index plus one, by CPU index (docs/SMP_USER.md
 # §2: the current slot is per CPU, like proc/table.ritz's).
 # 0 is none, so the zeroed BSS means nothing is current. The kernel's
@@ -289,12 +298,12 @@ pub fn fs_process_ptys() -> u64
 # 0, Errno.Again (FS_MAX_PROCS live already) or Errno.NoMem.
 pub fn fs_process_start(pid: u64) -> i32
     var slot: i32 = 0
-    while slot < FS_MAX_PROCS and fs_procs[slot] != 0 as *FsProc
-        slot = slot + 1
+    while slot < FS_MAX_PROCS and fs_procs[slot] != null
+        slot += 1
     if slot == FS_MAX_PROCS
         return Errno.Again as i32
     let p: *FsProc = kalloc(sizeof(FsProc) as u64) as *FsProc
-    if p == 0 as *FsProc
+    if p == null
         return Errno.NoMem as i32
     p.fds = match fd_table_new<FsFd, KernelHeap>(KernelHeap {})
         Ok(t) => t
@@ -306,6 +315,7 @@ pub fn fs_process_start(pid: u64) -> i32
     p.mmap_next = 0
     p.parked = ParkedHolds.new()
     fs_procs[slot] = p
+    fs_pids[slot] = pid
     fs_set_current(slot)
     0
 
@@ -333,7 +343,8 @@ pub fn fs_process_end() -> i32
         else if fs_file(p, fd) != 0 as *FsFile
             fs_close_file(p, fd, CloseBy.Exit)
             closed = closed + 1
-    fs_procs[fs_current()] = 0 as *FsProc
+    fs_pids[fs_current()] = 0
+    fs_procs[fs_current()] = null
     fs_set_current(p.parent)
     p.fds.release()
     kfree(p as *u8)
@@ -343,15 +354,27 @@ pub fn fs_process_end() -> i32
 # (proc/sched.ritz). 0, or Errno.Srch if it has none (nothing is
 # current then).
 pub fn fs_process_select(pid: u64) -> i32
-    var slot: i32 = 0
-    while slot < FS_MAX_PROCS
-        let p: *FsProc = fs_procs[slot]
-        if p != 0 as *FsProc and p.pid == pid
+    match fs_slot_of(pid)
+        Some(slot) =>
             fs_set_current(slot)
-            return 0
-        slot = slot + 1
-    fs_set_current(-1)
-    Errno.Srch as i32
+            0
+        None =>
+            fs_set_current(-1)
+            Errno.Srch as i32
+
+# The fs_procs slot of process `pid`, or None if it has no fd table.
+fn fs_slot_of(pid: u64) -> Option<i32>
+    if pid == 0
+        return None
+    let key: i32 = (pid % FS_MAX_PROCS as u64) as i32
+    let guess: i32 = atomic_load(@fs_slot_guess[key]) as i32 - 1
+    if guess >= 0 and fs_pids[guess] == pid
+        return Some(guess)
+    for slot in 0..FS_MAX_PROCS
+        if fs_pids[slot] == pid
+            atomic_store(@fs_slot_guess[key], (slot + 1) as u32)
+            return Some(slot)
+    None
 
 # The pid fs_process_start gave the current process, or 0 if none.
 pub fn fs_process_pid() -> u64
@@ -380,11 +403,9 @@ pub fn fs_process_set_mmap_next(addr: u64) -> i32
 # Processes with an fd table.
 pub fn fs_process_count() -> i32
     var n: i32 = 0
-    var i: i32 = 0
-    while i < FS_MAX_PROCS
-        if fs_procs[i] != 0 as *FsProc
-            n = n + 1
-        i = i + 1
+    for slot in 0..FS_MAX_PROCS
+        if fs_procs[slot] != null
+            n += 1
     n
 
 # An fd on directory `path`, whose entries `source` makes at each
@@ -1197,7 +1218,7 @@ fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
     let dest: Span<u8> = span_from_ptr<u8>(fresh, run.size as i64)
     let kept: u64 = read_window(old, f.wbuf_pos, pending, run.start, dest)
     if kept < run.at
-        dest.slice(kept as i64, run.at as i64).fill(0)
+        dest.slice(kept as i64, run.at as i64).zero()
     if f.wbuf != null
         kfree(f.wbuf)
     f.wbuf = fresh

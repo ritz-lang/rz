@@ -39,7 +39,7 @@ import mm.vmm { PTE_PRESENT, PTE_ADDR_MASK, MMIO_WINDOW_BASE, vmm_set_walk_pml4,
 
 var g_mem: [266240]u8
 # Tracks the low 1 GiB, where g_mem is (#4183: the caller supplies the bitmap).
-var g_bm: [32768]u8
+var g_bm: [65536]u8
 
 fn zero_page(p: u64) -> i32
     var i: u64 = 0

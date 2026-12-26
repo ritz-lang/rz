@@ -9,11 +9,13 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import mm.pmm {
-    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page, pmm_fail_allocs_off
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page, pmm_free_page,
+    pmm_get_free_pages, pmm_fail_allocs_off
 }
 import mm.vmm {
     PTE_WRITABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM,
-    vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page, vmm_fault_in,
+    vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page,
+    vmm_reserve_demand_pages, vmm_fault_in, vmm_first_in_use, vmm_release_pages,
     vmm_map_page, vmm_clear_leaf_in, vmm_resident_track, vmm_resident_untrack,
     vmm_resident_pages
 }
@@ -24,7 +26,7 @@ pub fn cpu_index() -> i32
 
 # 64 frames of RAM; frame 0 is never handed out.
 const PAGES: u64 = 64
-var g_bm: [8]u8
+var g_bm: [16]u8
 const RAM_BYTES: i64 = 266240   # (PAGES + 1) * PAGE_SIZE: room to align
 var g_ram: [266240]u8
 const VA: u64 = 0x80_0000_0000           # USER_MMAP_START
@@ -113,4 +115,38 @@ fn test_resident_untracked_space_is_zero() -> i32
     assert vmm_resident_track(pml4), "the slot is free again"
     assert resident(pml4) == 0, "a fresh count"
     vmm_resident_untrack(pml4)
+    0
+
+fn touch(va: u64) -> bool
+    match vmm_fault_in(va)
+        Ok(_) => true
+        Err(_) => false
+
+# A run over two page-table boundaries: 3 pages, a whole table, 2 pages.
+const PTES: u64 = 512
+const RUN_VA: u64 = VA + (PTES - 3) * PAGE_SIZE
+const RUN_PAGES: u64 = 3 + PTES + 2
+# More pages than vmm_release_pages unmaps before it frees their frames.
+const TOUCHED: u64 = 40
+
+[[test]]
+fn test_releasing_a_run_frees_each_owned_frame_once_and_counts_it_out() -> i32
+    let pml4: u64 = fresh(true)
+    assert vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS) == RUN_PAGES, "reserve"
+    # Frames for the first TOUCHED pages, three of them in the first table,
+    # and for the last page; the rest stay untouched.
+    for i in 0..TOUCHED
+        assert touch(RUN_VA + i * PAGE_SIZE), "touch"
+    assert touch(RUN_VA + (RUN_PAGES - 1) * PAGE_SIZE), "touch the last"
+    let shared: u64 = pmm_alloc_page()
+    assert vmm_map_page(RUN_VA + (TOUCHED + 5) * PAGE_SIZE, shared, FLAGS | PTE_SHM) == 0, "map"
+    assert resident(pml4) == TOUCHED + 1, "its own frames"
+    let free: u64 = pmm_get_free_pages()
+    vmm_release_pages(RUN_VA, RUN_PAGES)
+    assert pmm_get_free_pages() == free + TOUCHED + 1, "each of its own frames"
+    assert resident(pml4) == 0, "counted out"
+    assert vmm_first_in_use(RUN_VA, RUN_PAGES).is_none(), "no leaf left"
+    vmm_release_pages(RUN_VA, RUN_PAGES)
+    assert pmm_get_free_pages() == free + TOUCHED + 1, "a second release frees nothing"
+    assert pmm_free_page(shared) == 0, "the shared frame was not freed"
     0

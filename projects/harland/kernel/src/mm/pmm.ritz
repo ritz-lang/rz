@@ -1,7 +1,10 @@
 # Harland Physical Memory Manager (Bitmap Allocator)
 #
-# Manages physical memory using a bitmap where each bit represents a 4KB page.
-# 1 = free, 0 = used
+# Manages physical memory using a bitmap of two planes, a bit a 4 KiB page
+# in each. The pool plane says the frame is free in the global pool. The
+# held plane says it is free in some CPU's cache. A frame with neither bit
+# is in use, so a free checks two bits, whichever CPU frees it and whichever
+# cache holds it.
 #
 # This is the foundation of memory management - VMM and heap depend on it.
 #
@@ -16,14 +19,19 @@
 # look once more. A frame in a stack is free: pmm_get_free_pages,
 # pmm_range_has_free and the double-free check count it.
 #
-# pmm_lock (SMP_USER.md §2 "The leaf locks") covers the bitmap, its count
-# and its hints. It is held for one batch, one contig or high allocation or
+# pmm_lock (SMP_USER.md §2 "The leaf locks") covers the pool plane, its
+# count and its hints. The held plane takes atomic bit operations instead:
+# every CPU marks the frames of its own stack, and two CPUs' frames share a
+# byte. A frame moving between the pool and a stack gets its new plane's
+# bit before it loses the old one, so at no instant does a free frame read
+# as in use. It is held for one batch, one contig or high allocation or
 # one region mark, and calls nothing else. Lock order: pmm_lock, then
 # klog_lock. A hosted test turns its IF save off with pmm_irqsave(false)
 # (cli faults in ring 3); the stacks' IF save follows the same switch.
 
 import klog { klog, klog_dec, klog_hex, klog_hex_prefix }
 import ritzlib.option
+import ritzlib.span { span_from_ptr }
 import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock, spin_set_irqsave, spin_irq_off, spin_irq_restore }
 
 # Declared, not imported, as proc/waitset.ritz declares lapic_is_bsp: the
@@ -39,8 +47,8 @@ pub const PAGE_SIZE: u64 = 4096
 pub const PAGE_SHIFT: u64 = 12
 
 # The bitmap is sized at boot from the memory map's highest usable address.
-# Its ceiling is what the physmap can reach: PML4[256], 512 GiB, a 16 MiB
-# bitmap.
+# Its ceiling is what the physmap can reach: PML4[256], 512 GiB, a 32 MiB
+# bitmap (two planes of 16 MiB).
 pub const PMM_MAX_PAGES: u64 = 134217728
 
 # Until the physmap is up the bitmap is reached through the boot identity
@@ -205,9 +213,13 @@ pub const BOOT_PROTOCOL_HARLAND: u32 = 2
 # PMM State
 # ============================================================================
 
-# Bitmap: 1 bit per page, 1 = free, 0 = used. Lives at physical
-# pmm_bitmap_addr and tracks pmm_bitmap_pages pages.
+# The pool plane: 1 bit per page, 1 = free in the pool. Lives at physical
+# pmm_bitmap_addr and tracks pmm_bitmap_pages pages. The held plane (1 = in
+# a CPU's cache) follows it, pmm_plane_bytes further on.
 var pmm_bitmap_addr: u64 = 0
+
+# The held plane's physical address.
+var pmm_held_addr: u64 = 0
 
 # vmm owns the physmap and imports pmm, so pmm cannot import it back (no
 # import cycles). vmm tells us the direct map's offset once PML4[256] is up;
@@ -272,6 +284,29 @@ var pmm_site: u64 = 0
 fn pmm_byte(page: u64) -> *u8
     return (pmm_bitmap_addr + pmm_physmap_offset + page / 8) as *u8
 
+# Bytes one plane takes to track `pages` pages.
+fn pmm_plane_bytes(pages: u64) -> u64
+    (pages + 7) / 8
+
+fn pmm_held_byte(page: u64) -> *u8
+    (pmm_held_addr + pmm_physmap_offset + page / 8) as *u8
+
+fn pmm_bit(page: u64) -> u8
+    1 << (page % 8) as u8
+
+# `page` enters a CPU's cache. False when a cache already holds it.
+fn pmm_hold(page: u64) -> bool
+    let bit: u8 = pmm_bit(page)
+    (atomic_fetch_or(pmm_held_byte(page), bit) & bit) == 0
+
+# `page` leaves the cache that held it.
+fn pmm_unhold(page: u64)
+    atomic_fetch_and(pmm_held_byte(page), ~pmm_bit(page))
+
+# Whether some CPU's cache holds `page`.
+fn pmm_is_held(page: u64) -> bool
+    (atomic_load(pmm_held_byte(page)) & pmm_bit(page)) != 0
+
 # Set a bit (mark page as free)
 fn pmm_set_bit(page: u64)
     let b: *u8 = pmm_byte(page)
@@ -299,28 +334,30 @@ pub fn pages_spanning(length: u64) -> u64
 # PMM Initialization
 # ============================================================================
 
+# Bytes the bitmap takes to track `pages` pages: its two planes.
+pub fn pmm_bitmap_bytes(pages: u64) -> u64
+    2 * pmm_plane_bytes(pages)
+
 # Bytes of bitmap (whole pages) for RAM ending at top.
 fn pmm_bitmap_bytes_for(top: u64) -> u64
     var pages: u64 = top / PAGE_SIZE
     if pages > PMM_MAX_PAGES
         pages = PMM_MAX_PAGES
-    return pmm_page_up((pages + 7) / 8)
+    return pmm_page_up(pmm_bitmap_bytes(pages))
 
 # Start tracking max_pages pages with the bitmap at `bitmap`, every page
-# used. The boot paths call it with a bitmap they carved out of RAM; tests
+# used and no cache holding any. `bitmap` is pmm_bitmap_bytes(max_pages)
+# bytes. The boot paths call it with a bitmap they carved out of RAM; tests
 # pass their own.
 pub fn pmm_init(bitmap: *u8, max_pages: u64)
     var pages: u64 = max_pages
     if pages > PMM_MAX_PAGES
         pages = PMM_MAX_PAGES
     pmm_bitmap_addr = bitmap as u64
+    pmm_held_addr = pmm_bitmap_addr + pmm_plane_bytes(pages)
     pmm_bitmap_pages = pages
-    let bytes: u64 = (pages + 7) / 8
-    var i: u64 = 0
-    while i < bytes
-        let b: *u8 = (pmm_bitmap_addr + pmm_physmap_offset + i) as *u8
-        *b = 0
-        i = i + 1
+    let first: *u8 = (pmm_bitmap_addr + pmm_physmap_offset) as *u8
+    span_from_ptr<u8>(first, pmm_bitmap_bytes(pages) as i64).zero()
     pmm_total_pages = 0
     pmm_free_pages = 0
     pmm_low_water = 0xFFFF_FFFF_FFFF_FFFF
@@ -336,9 +373,9 @@ pub fn pmm_init(bitmap: *u8, max_pages: u64)
 pub fn pmm_bitmap_phys() -> u64
     return pmm_bitmap_addr
 
-# Bytes the bitmap spans.
+# Bytes the bitmap spans, both planes.
 pub fn pmm_bitmap_size() -> u64
-    return (pmm_bitmap_pages + 7) / 8
+    pmm_bitmap_bytes(pmm_bitmap_pages)
 
 # Mark a range of physical memory as available
 pub fn pmm_mark_region_free(base: u64, length: u64) -> i32
@@ -524,6 +561,7 @@ fn pmm_cache_refill(cpu: i32)
             page = page + 8
             continue
         if pmm_test_bit(page)
+            pmm_hold(page)
             pmm_clear_bit(page)
             pmm_cache[pmm_slot(cpu, PMM_CACHE_BATCH - 1 - got)] = page * PAGE_SIZE
             got = got + 1
@@ -549,7 +587,9 @@ fn pmm_cache_return(cpu: i32, k: u64)
     let g: SpinGuard = spin_lock(@pmm_lock)
     var i: u64 = 0
     while i < k
-        pmm_pool_put(pmm_cache[pmm_slot(cpu, i)] / PAGE_SIZE)
+        let page: u64 = pmm_cache[pmm_slot(cpu, i)] / PAGE_SIZE
+        pmm_pool_put(page)
+        pmm_unhold(page)
         i = i + 1
     spin_unlock(@pmm_lock, g)
     while i < n
@@ -567,23 +607,10 @@ fn pmm_cache_drop_range(cpu: i32, lo: u64, hi: u64)
         if f < lo or f >= hi
             pmm_cache[pmm_slot(cpu, kept)] = f
             kept = kept + 1
+        else
+            pmm_unhold(f / PAGE_SIZE)
         i = i + 1
     pmm_cache_n[cpu] = kept
-
-# Some cache holds a frame in [lo, hi). Reads other CPUs' caches unlocked:
-# racy, as pmm_get_free_pages is.
-fn pmm_cache_holds(lo: u64, hi: u64) -> bool
-    var c: i32 = 0
-    while c < PMM_MAX_CPUS
-        let n: u64 = pmm_cache_n[c]
-        var i: u64 = 0
-        while i < n
-            let f: u64 = pmm_cache[pmm_slot(c, i)]
-            if f >= lo and f < hi
-                return true
-            i = i + 1
-        c = c + 1
-    return false
 
 # Give this CPU's whole cache back to the pool (a contig or high allocation
 # found nothing that fits without it).
@@ -623,6 +650,7 @@ fn pmm_cache_take() -> u64
     if n > 0
         addr = pmm_cache[pmm_slot(cpu, n - 1)]
         pmm_cache_n[cpu] = n - 1
+        pmm_unhold(addr / PAGE_SIZE)
     spin_irq_restore(irq)
     return addr
 
@@ -695,8 +723,9 @@ pub fn pmm_free_page(addr: u64) -> i32
 
     let frame: u64 = page * PAGE_SIZE
     let irq: SpinGuard = spin_irq_off(@pmm_lock)
-    # Already free: in the pool, or in a cache.
-    if pmm_test_bit(page) or pmm_cache_holds(frame, frame + PAGE_SIZE)
+    # Already free: in the pool, or in a cache (this free's hold of it finds
+    # another's).
+    if pmm_test_bit(page) or not pmm_hold(page)
         spin_irq_restore(irq)
         return -1
     let cpu: i32 = cpu_index()
@@ -753,18 +782,18 @@ pub fn pmm_range_has_free(base: u64, length: u64) -> bool
         return false
     var page: u64 = base / PAGE_SIZE
     var end: u64 = (base + length + PAGE_SIZE - 1) / PAGE_SIZE
-    if pmm_cache_holds(page * PAGE_SIZE, end * PAGE_SIZE)
-        return true
     if end > pmm_total_pages
         end = pmm_total_pages
+    # Free in the pool or in a cache: an unlocked, racy read of both planes,
+    # as pmm_get_free_pages is.
     while page < end
-        if (page % 8) == 0 and page + 8 <= end and *pmm_byte(page) == 0
-            page = page + 8
+        if (page % 8) == 0 and page + 8 <= end and (*pmm_byte(page) | atomic_load(pmm_held_byte(page))) == 0
+            page += 8
             continue
-        if pmm_test_bit(page)
+        if pmm_test_bit(page) or pmm_is_held(page)
             return true
-        page = page + 1
-    return false
+        page += 1
+    false
 
 # ============================================================================
 # Boot Protocol Initialization

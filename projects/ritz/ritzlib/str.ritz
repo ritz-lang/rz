@@ -31,23 +31,48 @@ fn bytes_to_word(addr: u64, n: i64) -> i64
     let head: i64 = if misalign == 0 then 0 else WORD - misalign
     if head < n then head else n
 
-# Bytes up to the first 8-byte boundary, then aligned words, then the tail.
+# A run of at least this many bytes goes through the CPU's string store or
+# move. That costs tens of cycles to start and then moves a cache line in a
+# cycle or two, so a shorter run is quicker in the loops. memset and memcpy
+# make the test themselves: a short run pays no call.
+const BULK_MIN_BYTES: i64 = 256
+
+# The whole words of a fill of `n` bytes from `dest` with `word`, by
+# `rep stosq`: how many bytes it stored (a multiple of 8). Any alignment;
+# the direction flag is clear at every call (SysV).
+[[target_arch = "x86_64"]]
+fn fill_bulk(dest: *u8, word: u64, n: i64) -> i64
+    var to: u64 = dest as u64
+    var left: u64 = (n / WORD) as u64
+    asm x86_64 (inout to: rdi, inout left: rcx, in word: rax):
+        rep stosq
+    n - n % WORD
+
+# No string store here: every fill is the caller's loops.
+[[target_arch = "aarch64"]]
+fn fill_bulk(dest: *u8, word: u64, n: i64) -> i64
+    0
+
+# A long run's whole words by fill_bulk; then bytes up to the first 8-byte
+# boundary, aligned words, and the tail.
 # standard-exempt: raw-ptr-param: LLVM/libc ABI symbol: memset(3), the compiler emits calls
 pub fn memset(dest: *u8, c: u8, n: i64) -> *u8
-    var i: i64 = 0
-    let head: i64 = bytes_to_word(dest as u64, n)
-    while i < head
-        *(dest + i) = c
-        i += 1
     let word: u64 = (c as u64) * BYTE_LANES
-    while i + WORD <= n
-        let w: *u64 = (dest + i) as *u64
-        *w = word
-        i += WORD
-    while i < n
-        *(dest + i) = c
-        i += 1
-    return dest
+    var bulk: i64 = 0
+    if n >= BULK_MIN_BYTES
+        bulk = fill_bulk(dest, word, n)
+    let rest: *u8 = dest + bulk
+    let left: i64 = n - bulk
+    let head: i64 = bytes_to_word(rest as u64, left)
+    for i in 0..head
+        *(rest + i) = c
+    let words: i64 = (left - head) / WORD
+    let aligned: *u64 = (rest + head) as *u64
+    for w in 0..words
+        *(aligned + w) = word
+    for i in (head + words * WORD)..left
+        *(rest + i) = c
+    dest
 
 # How a copy of `n` bytes splits: `head` bytes up to `dest`'s first 8-byte
 # boundary, `words` aligned words, then the bytes from `tail` to `n`. When
@@ -89,15 +114,38 @@ fn copy_words_down(dest: *u8, src: *u8, words: i64)
         let w: i64 = words - 1 - k
         *(to + w) = *(from + w)
 
-# Ascending, word by word when `dest` and `src` share an alignment. Also
-# right for an overlap with `dest` below `src`: each word is read before the
-# store that could clobber it.
+# The whole words of an ascending copy of `n` bytes, by `rep movsq`: how
+# many bytes it copied (a multiple of 8). Any pair of alignments.
+[[target_arch = "x86_64"]]
+fn copy_bulk_up(dest: *u8, src: *u8, n: i64) -> i64
+    var to: u64 = dest as u64
+    var from: u64 = src as u64
+    var left: u64 = (n / WORD) as u64
+    asm x86_64 (inout to: rdi, inout from: rsi, inout left: rcx):
+        rep movsq
+    n - n % WORD
+
+# No string move here: every copy is the caller's loops.
+[[target_arch = "aarch64"]]
+fn copy_bulk_up(dest: *u8, src: *u8, n: i64) -> i64
+    0
+
+# Ascending: a long run's whole words by copy_bulk_up, then word by word
+# when `dest` and `src` share an alignment. Also right for an overlap with
+# `dest` below `src`: each word is read before the store that could clobber
+# it.
 # standard-exempt: ptr-len-param, raw-ptr-param: LLVM/libc ABI symbol: memcpy(3), the compiler emits calls
 pub fn memcpy(dest: *u8, src: *u8, n: i64) -> *u8
-    let s: CopySplit = copy_split(dest, src, n)
-    copy_bytes_up(dest, src, s.head)
-    copy_words_up(dest + s.head, src + s.head, s.words)
-    copy_bytes_up(dest + s.tail, src + s.tail, n - s.tail)
+    var bulk: i64 = 0
+    if n >= BULK_MIN_BYTES
+        bulk = copy_bulk_up(dest, src, n)
+    let to: *u8 = dest + bulk
+    let from: *u8 = src + bulk
+    let left: i64 = n - bulk
+    let s: CopySplit = copy_split(to, from, left)
+    copy_bytes_up(to, from, s.head)
+    copy_words_up(to + s.head, from + s.head, s.words)
+    copy_bytes_up(to + s.tail, from + s.tail, left - s.tail)
     dest
 
 # C memcmp: three-way ordering (-1/0/1), not an error (S-RESULT-1).

@@ -1,5 +1,11 @@
 # Harland Network Subsystem Design
 
+> The kernel modules this document plans (`net/types.ritz`, `eth.ritz`,
+> `arp.ritz`, `ip.ritz`, `icmp.ritz`, `udp.ritz`) were built and have since
+> been replaced: the kernel's IPv4 host is `kernel/src/net/host.ritz` behind
+> `net/stack.ritz`, on the `netstack` codecs. [`RING2_NET.md`](RING2_NET.md)
+> "What the kernel does today" is the current description.
+
 ## Philosophy
 
 **No concessions.** We build the network stack properly from the start.
