@@ -16,7 +16,8 @@ import sha512
 import p256
 import p384
 import ed25519
-import ritzlib.ascii { ascii_to_lower }
+import ritzlib.ascii { ascii_is_digit, ascii_to_lower }
+import ritzlib.option { Option }
 import ritzlib.span { span_from_ptr }
 
 # ============================================================================
@@ -158,6 +159,14 @@ fn x509_verify_rsa(cert: *X509Certificate, issuer_key: *X509PublicKey, bits: i32
 # Maximum chain depth
 const X509_MAX_CHAIN_DEPTH: i32 = 10
 
+# Most name-against-subtree comparisons one CA's nameConstraints may cost over
+# the certificates below it. They run before those certificates' signatures
+# are checked, so the sender chooses both counts.
+const X509_MAX_NAME_CHECKS: i64 = 65536
+
+# The purpose argument of the chain walk when the caller names none.
+const EKU_PURPOSE_ANY: u8 = 0
+
 # May `ca` vouch for chain[0 .. below), the certificates beneath it (it
 # issued chain[below - 1])? RFC 5280 6.1.4:
 #   - it is a CA (basicConstraints cA), and its keyUsage, if present,
@@ -165,21 +174,36 @@ const X509_MAX_CHAIN_DEPTH: i32 = 10
 #   - pathLenConstraint: at most path_len CA certificates below it, i.e.
 #     everything below except the leaf. Self-issued certificates are counted
 #     too (stricter than 6.1.4 (l), which exempts them);
-#   - nameConstraints hold for every certificate below it.
+#   - nameConstraints hold for every certificate below it, at a cost of at
+#     most X509_MAX_NAME_CHECKS comparisons;
+#   - its extendedKeyUsage, if present, allows `purpose` (an EKU_* bit, or
+#     EKU_PURPOSE_ANY). RFC 5280 does not ask this; browsers do, so a CA
+#     restricted to other purposes cannot issue a TLS server certificate.
 # Trust anchors are held to the same rules.
-fn x509_ca_may_issue(ca: *X509Certificate, chain: **X509Certificate, below: i32) -> i32
+fn x509_ca_may_issue(ca: *X509Certificate, chain: **X509Certificate, below: i32, purpose: u8) -> i32
     if ca.is_ca != 1
         return 0
     if ca.has_key_usage == 1 && (ca.key_usage & KU_KEY_CERT_SIGN) == 0
         return 0
     if ca.has_path_len == 1 && below - 1 > ca.path_len
         return 0
+    let allowed: u8 = purpose | EKU_ANY
+    if purpose != EKU_PURPOSE_ANY and ca.has_ext_key_usage == 1 and (ca.ext_key_usage & allowed) == 0
+        return 0
     if ca.has_name_constraints == 1
+        let subtrees: i64 = match x509_nc_subtree_count(ca)
+            Some(n) => n
+            None => return 0
+        var checks: i64 = 0
         var k: i32 = 0
         while k < below
-            var is_leaf: i32 = 0
-            if k == 0
-                is_leaf = 1
+            let is_leaf: i32 = if k == 0 then 1 else 0
+            let names: i64 = match x509_nc_name_count(chain[k], is_leaf)
+                Some(n) => n
+                None => return 0
+            checks += names * subtrees
+            if checks > X509_MAX_NAME_CHECKS
+                return 0
             if x509_nc_permits(ca, chain[k], is_leaf) != 1
                 return 0
             k += 1
@@ -189,13 +213,15 @@ fn x509_ca_may_issue(ca: *X509Certificate, chain: **X509Certificate, below: i32)
 # must be a CA that may issue them, be named as the issuer of chain[below-1],
 # and its key must verify that certificate's signature. The name alone
 # proves nothing: anyone can mint a CA with a trusted CA's name.
-fn x509_anchor_issued(chain: **X509Certificate, below: i32, anchor: *X509Certificate, check_time: i32, now: i64) -> i32
+fn x509_anchor_issued(
+        chain: **X509Certificate, below: i32, anchor: *X509Certificate,
+        check_time: i32, now: i64, purpose: u8) -> i32
     if anchor == null
         return 0
     let cert: *X509Certificate = chain[below - 1]
-    if x509_ca_may_issue(anchor, chain, below) != 1
-        return 0
     if x509_is_issued_by(cert, anchor) != 1
+        return 0
+    if x509_ca_may_issue(anchor, chain, below, purpose) != 1
         return 0
     if check_time == 1
         if x509_is_valid_time(anchor, now) != 1
@@ -210,8 +236,11 @@ fn x509_anchor_issued(chain: **X509Certificate, below: i32, anchor: *X509Certifi
 # Every issuer (anchor included) must pass x509_ca_may_issue. Every chain
 # certificate with a critical extension we do not process is refused (RFC
 # 5280 4.2); an anchor is trusted configuration and is not checked for that.
-# Leaf usage for TLS (keyUsage, extendedKeyUsage) is x509_verify_server_cert's.
-fn x509_chain_walk(chain: **X509Certificate, chain_len: i32, anchors: **X509Certificate, anchors_len: i32, check_time: i32, now: i64) -> i32
+# Leaf usage for TLS (keyUsage, extendedKeyUsage) is x509_verify_server_cert's;
+# every issuer's extendedKeyUsage must allow `purpose`.
+fn x509_chain_walk(
+        chain: **X509Certificate, chain_len: i32, anchors: **X509Certificate, anchors_len: i32,
+        check_time: i32, now: i64, purpose: u8) -> i32
     if chain == null || chain_len <= 0 || chain_len > X509_MAX_CHAIN_DEPTH
         return 0
     if anchors == null || anchors_len <= 0
@@ -230,7 +259,7 @@ fn x509_chain_walk(chain: **X509Certificate, chain_len: i32, anchors: **X509Cert
 
         var j: i32 = 0
         while j < anchors_len
-            if x509_anchor_issued(chain, i + 1, anchors[j], check_time, now) == 1
+            if x509_anchor_issued(chain, i + 1, anchors[j], check_time, now, purpose) == 1
                 return 1
             j += 1
 
@@ -239,7 +268,7 @@ fn x509_chain_walk(chain: **X509Certificate, chain_len: i32, anchors: **X509Cert
         let issuer: *X509Certificate = chain[i + 1]
         if issuer == null
             return 0
-        if x509_ca_may_issue(issuer, chain, i + 1) != 1
+        if x509_ca_may_issue(issuer, chain, i + 1, purpose) != 1
             return 0
         if x509_is_issued_by(cert, issuer) != 1
             return 0
@@ -254,12 +283,13 @@ fn x509_chain_walk(chain: **X509Certificate, chain_len: i32, anchors: **X509Cert
 # trusted_roots: trust anchors; null or empty trusts nothing
 # Returns: 1 if the chain reaches a trust anchor, 0 otherwise
 pub fn x509_verify_chain(chain: **X509Certificate, chain_len: i32, trusted_roots: **X509Certificate, roots_len: i32) -> i32
-    return x509_chain_walk(chain, chain_len, trusted_roots, roots_len, 0, 0)
+    return x509_chain_walk(chain, chain_len, trusted_roots, roots_len, 0, 0, EKU_PURPOSE_ANY)
 
 # As x509_verify_chain, and every certificate on the path (the anchor
 # included) must be valid at current_time (Unix seconds).
 pub fn x509_verify_chain_at_time(chain: **X509Certificate, chain_len: i32, trusted_roots: **X509Certificate, roots_len: i32, current_time: i64) -> i32
-    return x509_chain_walk(chain, chain_len, trusted_roots, roots_len, 1, current_time)
+    return x509_chain_walk(
+        chain, chain_len, trusted_roots, roots_len, 1, current_time, EKU_PURPOSE_ANY)
 
 # ============================================================================
 # Hostname Verification
@@ -287,8 +317,22 @@ fn find_char(s: *u8, len: i32, c: u8) -> i32
         i += 1
     return -1
 
+# Is `host` an IP address rather than a DNS name? An IPv6 literal has a
+# colon; an IPv4 one ends in a numeric label, which no DNS name does.
+fn host_is_address(host: [u8]) -> bool
+    for b in host
+        if b == ':'
+            return true
+    var i: i64 = host.len - 1
+    while i >= 0 and host[i] != '.'
+        if not ascii_is_digit(host[i])
+            return false
+        i -= 1
+    i < host.len - 1
+
 # Match hostname against certificate name pattern
-# Supports wildcard matching (*.example.com)
+# Supports wildcard matching (*.example.com); a wildcard never matches an
+# IP address (RFC 6125 6.4.3, 6.2.1).
 # Returns: 1 if matches, 0 if not
 pub fn x509_hostname_match(pattern: *u8, pattern_len: i32, hostname: *u8, hostname_len: i32) -> i32
     if pattern_len == 0 || hostname_len == 0
@@ -296,6 +340,8 @@ pub fn x509_hostname_match(pattern: *u8, pattern_len: i32, hostname: *u8, hostna
 
     # Check for wildcard pattern
     if pattern_len >= 2 && pattern[0] == 0x2a && pattern[1] == 0x2e
+        if host_is_address(span_from_ptr<u8>(hostname, hostname_len as i64))
+            return 0
         # Wildcard: *.domain.com
         # Must have at least one character before the dot in hostname
         let hostname_dot: i32 = find_char(hostname, hostname_len, 0x2e)
@@ -352,10 +398,19 @@ fn x509_san_match_dns(cert: *X509Certificate, hostname: *u8, hostname_len: i32) 
 # Name Constraints (RFC 5280 4.2.1.10), dNSName only
 # ============================================================================
 
+# The length of DNS name `s` without its final root dot: "a.test." and
+# "a.test" name the same host.
+fn dns_relative_len(name: [u8]) -> i32
+    let relative: i64 = if name.len > 0 and name[name.len - 1] == '.' then name.len - 1 else name.len
+    relative as i32
+
 # Is dNSName `name` within the subtree `base`? "example.com" covers itself
 # and every subdomain; ".example.com" covers subdomains only; an empty base
-# covers everything. Case-insensitive. Returns 1 or 0.
-pub fn x509_dns_in_subtree(name: *u8, name_len: i32, base: *u8, base_len: i32) -> i32
+# covers everything. Case-insensitive, and a final root dot on either is
+# ignored. Returns 1 or 0.
+pub fn x509_dns_in_subtree(name: *u8, full_name_len: i32, base: *u8, full_base_len: i32) -> i32
+    let name_len: i32 = dns_relative_len(span_from_ptr<u8>(name, full_name_len as i64))
+    let base_len: i32 = dns_relative_len(span_from_ptr<u8>(base, full_base_len as i64))
     if base_len == 0
         return 1
     if base_len > name_len
@@ -452,6 +507,50 @@ fn x509_nc_allows(ca: *X509Certificate, name: *u8, name_len: i32) -> i32
                 return 0
     return 1
 
+# How many subtrees ca's NameConstraints lists, both kinds; None for
+# malformed DER.
+fn x509_nc_subtree_count(ca: *X509Certificate) -> Option<i64>
+    var outer: DerParser
+    der_parser_init(@outer, ca.nc_data, ca.nc_len)
+    var seq: DerElement
+    if der_parse_element(@outer, @seq) != 0
+        return None
+    var p: DerParser
+    if der_enter_sequence(@seq, @p) != 0
+        return None
+    var count: i64 = 0
+    while der_parser_eof(@p) != 1
+        var trees: DerElement
+        if der_parse_element(@p, @trees) != 0
+            return None
+        var tp: DerParser
+        if der_enter_constructed(@trees, @tp) != 0
+            return None
+        while der_parser_eof(@tp) != 1
+            var st: DerElement
+            if der_parse_element(@tp, @st) != 0
+                return None
+            count += 1
+    Some(count)
+
+# How many names x509_nc_permits checks in `cert`: its SAN dNSNames, or a
+# leaf's CN when it has no SAN. None for malformed DER.
+fn x509_nc_name_count(cert: *X509Certificate, is_leaf: i32) -> Option<i64>
+    if cert.has_san != 1
+        return Some(if is_leaf == 1 and cert.subject.common_name_len > 0 then 1 else 0)
+    var names: DerParser
+    if x509_san_open(cert, @names) != 0
+        return None
+    var gn: DerElement
+    var count: i64 = 0
+    var r: i32 = x509_san_next_dns(@names, @gn)
+    while r == 1
+        count += 1
+        r = x509_san_next_dns(@names, @gn)
+    if r < 0
+        return None
+    Some(count)
+
 # Do ca's name constraints allow `cert`? Every SAN dNSName must; a leaf
 # without a SAN is named by its CN (x509_verify_hostname), so that must.
 # Returns 1 or 0.
@@ -523,8 +622,10 @@ pub fn x509_verify_server_cert(chain: **X509Certificate, chain_len: i32, hostnam
     if chain_len == 0
         return 0
 
-    # Verify the chain cryptographically
-    if x509_verify_chain_at_time(chain, chain_len, trusted_roots, roots_len, current_time) != 1
+    # Verify the chain cryptographically, every issuer allowing TLS servers
+    let walked: i32 = x509_chain_walk(
+        chain, chain_len, trusted_roots, roots_len, 1, current_time, EKU_SERVER_AUTH)
+    if walked != 1
         return 0
 
     # Verify hostname matches the leaf certificate

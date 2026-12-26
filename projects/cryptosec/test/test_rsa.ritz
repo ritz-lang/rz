@@ -588,9 +588,9 @@ fn test_rsa_parse_spki_pubkey_over_4096_rejected() -> i32
 #
 # rsa_verify_pkcs1 builds the expected EM with rsa_pkcs1_v15_encode and
 # compares all k bytes with an OR-accumulator instead of scanning PS, the
-# DigestInfo prefix and the hash with early exits (REVIEW.md M-8). With
-# e = 1, s^e mod n = s, so the "signature" is the EM itself and every byte
-# of it can be corrupted on purpose.
+# DigestInfo prefix and the hash with early exits (REVIEW.md M-8). The key's
+# modulus is a prime, so its private exponent is known and a test can sign
+# any EM it builds, every byte of it corrupted on purpose.
 
 fn fill_test_hash(hash: *u8, len: i32)
     var i: i32 = 0
@@ -646,53 +646,117 @@ fn test_rsa_pkcs1_encode_min_length() -> i32
         return 3
     return 0
 
-# 1024-bit key with n = ff..ff and e = 1: any EM (leading 0x00) is < n and
-# verifies as itself.
-fn identity_key(key: *RsaPublicKey)
+# The prime 2^1024 - 105 as a modulus with e = 65537. With a prime modulus
+# the private exponent is e^-1 mod (n - 1), which sign_em uses.
+fn prime_key(key: *RsaPublicKey)
     rsa_pubkey_init(key)
     key.n_len = 128
-    key.e = 1
-    var i: i32 = 0
-    while i < 128
+    key.e = 65537
+    for i in 0..127
         key.n[i] = 0xff
-        i += 1
+    key.n[127] = 0x97
 
-# Verify EM `em` (128 bytes) with byte `pos` XORed with `flip` (pos < 0: no
-# change) as a SHA-256 signature over `hash`.
+# The 128-byte signature of `em` under prime_key: em^d mod n.
+fn sign_em(em: *u8, sig: *u8)
+    var key: RsaPublicKey
+    prime_key(@key)
+    let period: [4]u8 = [0x5a, 0x35, 0xa5, 0xca]
+    var d_bytes: [128]u8
+    for i in 0..128
+        d_bytes[i] = period[i % 4]
+    d_bytes[127] = 0xa5
+    var m: BigInt
+    var n: BigInt
+    var d: BigInt
+    var s: BigInt
+    bigint_from_bytes(@m, em, 128)
+    bigint_from_bytes(@n, @key.n[0], 128)
+    bigint_from_bytes(@d, @d_bytes[0], 128)
+    bigint_mod_exp(@s, @m, @d, @n)
+    bigint_to_bytes_fixed(@s, sig, 128)
+
+# Sign EM `em` (128 bytes) with byte `pos` XORed with `flip` (pos < 0: no
+# change) and verify it as a SHA-256 signature over `hash`.
 fn verify_em_sha256(em: *u8, pos: i32, flip: u8, hash: *u8) -> i32
     var key: RsaPublicKey
-    identity_key(@key)
-    var sig: [128]u8
-    mem_copy(@sig[0], em, 128)
+    prime_key(@key)
+    var changed: [128]u8
+    mem_copy(@changed[0], em, 128)
     if pos >= 0
-        sig[pos] = sig[pos] ^ flip
+        changed[pos] = changed[pos] ^ flip
+    var sig: [128]u8
+    sign_em(@changed[0], @sig[0])
     return rsa_verify_pkcs1_sha256_hash(@key, hash, @sig[0], 128)
 
 [[test]]
-fn test_rsa_pkcs1_verify_identity_em_accepted() -> i32
+fn test_rsa_pkcs1_verify_signed_em_accepted() -> i32
     var hash: [64]u8
     fill_test_hash(@hash[0], 64)
     var key: RsaPublicKey
-    identity_key(@key)
+    prime_key(@key)
     var prefix: [19]u8
     var em: [128]u8
+    var sig: [128]u8
     # SHA-256, SHA-384 and SHA-512 DigestInfo layouts all verify.
     get_sha256_digest_info_prefix(@prefix[0])
     rsa_pkcs1_v15_encode(@hash[0], 32, @prefix[0], 19, @em[0], 128)
-    if rsa_verify_pkcs1_sha256_hash(@key, @hash[0], @em[0], 128) != 1
+    sign_em(@em[0], @sig[0])
+    if rsa_verify_pkcs1_sha256_hash(@key, @hash[0], @sig[0], 128) != 1
         return 1
     get_sha384_digest_info_prefix(@prefix[0])
     rsa_pkcs1_v15_encode(@hash[0], 48, @prefix[0], 19, @em[0], 128)
-    if rsa_verify_pkcs1_sha384_hash(@key, @hash[0], @em[0], 128) != 1
+    sign_em(@em[0], @sig[0])
+    if rsa_verify_pkcs1_sha384_hash(@key, @hash[0], @sig[0], 128) != 1
         return 2
+    # A SHA-384 EM is not a SHA-256 signature.
+    if rsa_verify_pkcs1_sha256_hash(@key, @hash[0], @sig[0], 128) != 0
+        return 4
     get_sha512_digest_info_prefix(@prefix[0])
     rsa_pkcs1_v15_encode(@hash[0], 64, @prefix[0], 19, @em[0], 128)
-    if rsa_verify_pkcs1_sha512_hash(@key, @hash[0], @em[0], 128) != 1
+    sign_em(@em[0], @sig[0])
+    if rsa_verify_pkcs1_sha512_hash(@key, @hash[0], @sig[0], 128) != 1
         return 3
-    # A SHA-384 EM is not a SHA-256 signature.
-    if rsa_verify_pkcs1_sha256_hash(@key, @hash[0], @em[0], 128) != 0
-        return 4
     return 0
+
+# With e = 1 a valid EM is its own signature, so a key built in memory with
+# it is refused as one parsed from DER would be.
+[[test]]
+fn test_rsa_pkcs1_verify_refuses_an_exponent_of_one() -> i32
+    var hash: [32]u8
+    fill_test_hash(@hash[0], 32)
+    var key: RsaPublicKey
+    prime_key(@key)
+    key.e = 1
+    var prefix: [19]u8
+    get_sha256_digest_info_prefix(@prefix[0])
+    var em: [128]u8
+    rsa_pkcs1_v15_encode(@hash[0], 32, @prefix[0], 19, @em[0], 128)
+    assert rsa_verify_pkcs1_sha256_hash(@key, @hash[0], @em[0], 128) == 0, "e = 1 verifies nothing"
+    0
+
+[[test]]
+fn test_rsa_exponent_ok_takes_odd_exponents_from_three() -> i32
+    assert rsa_exponent_ok(3), "the smallest RSA exponent"
+    assert rsa_exponent_ok(65537), "the usual one"
+    assert not rsa_exponent_ok(0), "zero"
+    assert not rsa_exponent_ok(1), "one is the identity"
+    assert not rsa_exponent_ok(2), "two is even"
+    assert not rsa_exponent_ok(65536), "an even exponent"
+    0
+
+# SubjectPublicKeyInfo around RSAPublicKey { n = 0xd5, e = 4 }: an even
+# exponent has no inverse mod phi(n).
+[[test]]
+fn test_rsa_parse_refuses_an_even_exponent() -> i32
+    var der: [16]u8 = [
+        0x30, 0x0e, 0x30, 0x00, 0x03, 0x0a, 0x00,
+        0x30, 0x07, 0x02, 0x02, 0x00, 0xd5, 0x02, 0x01, 0x04,
+    ]
+    var key: RsaPublicKey
+    assert rsa_parse_public_key(@der[0], 16, @key) != 0, "e = 4 is no RSA key"
+    der[15] = 0x03
+    assert rsa_parse_public_key(@der[0], 16, @key) == 0, "e = 3 is"
+    0
 
 [[test]]
 fn test_rsa_pkcs1_verify_rejects_each_em_region() -> i32
