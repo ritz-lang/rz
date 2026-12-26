@@ -1,0 +1,119 @@
+# cli: the supervisor's command line and what it sets up, so that its main
+# and an MCP server over the same loop start a preview the same way.
+#
+#   iris-preview PACKAGE [--scene NAME] [--size WxH] [--scale N] [--port N]
+#
+# It runs from the workspace root, as `./rz run iris-preview -- jamz` does,
+# and builds `projects/PACKAGE` with the rz that `./rz` runs.
+import ritzlib.argspec { ArgError, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.fs { is_file, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import iris_preview.args { MAX_SCALE, MAX_SIDE }
+import iris_preview.child { Recipe }
+
+const MAX_PORT: i64 = 65535
+
+# The rz program `./rz` builds and runs, and the script itself, from the root.
+const NATIVE_RZ: StrView = "projects/rz/build/debug/rz"
+const RZ_SCRIPT: StrView = "rz"
+
+# What the supervisor was asked to do.
+pub struct Supervise
+    package: StrView            # the project's directory under projects/
+    scene: Option<StrView>
+    size: Option<StrView>       # `WxH`, checked by the preview
+    scale: i64
+    port: i64                   # 0: one the system picks
+
+# What the command line came to.
+pub enum Asked
+    Help
+    Run(Supervise)
+
+# Why a command line was refused.
+pub enum CliError
+    Args(ArgError)
+    NoPackage
+    BadScale
+    BadPort
+
+impl CliError
+    # One line saying why, or None for an argument error `ArgSpec` reports.
+    pub fn describe(self: @CliError) -> Option<StrView>
+        match self
+            Args(_) => None
+            NoPackage => Some("name the package to preview: iris-preview jamz")
+            BadScale => Some("--scale is 1 to 4")
+            BadPort => Some("--port is 0 to 65535")
+
+# The supervisor's command line.
+pub fn supervise_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("iris-preview", "Keeps a package's preview live in a tab")
+    spec.option('s', "scene", "NAME", "The scene to start from; the first when not given", None)
+    spec.option(0, "size", "WxH", "Logical size; the app's own when not given", None)
+    spec.option(0, "scale", "N", "Physical pixels to a logical one, 1 to 4", Some("1"))
+    spec.option('p', "port", "N", "The port on 127.0.0.1; one the system picks when 0", Some("0"))
+    spec.switch('h', "help", "Show this")
+    spec.positionals("PACKAGE", "The project under projects/ whose <package>-preview to run", 0, 1)
+    spec
+
+# What `args`, without the program's name, ask. Views in it view `args`.
+pub fn parse_supervise(spec: @ArgSpec, args: [StrView]) -> Result<Asked, CliError>
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(p) => p
+        Err(e) => return Err(CliError.Args(e))
+    if parsed.switch("help")
+        return Ok(Asked.Help)
+    let package: StrView = match parsed.positional(0)
+        Some(p) => p
+        None => return Err(CliError.NoPackage)
+    let scale: i64 = match parsed.int("scale")
+        Ok(n) => n
+        Err(e) => return Err(CliError.Args(e))
+    if not (1 <= scale <= MAX_SCALE)
+        return Err(CliError.BadScale)
+    let port: i64 = match parsed.int("port")
+        Ok(n) => n
+        Err(e) => return Err(CliError.Args(e))
+    if not (0 <= port <= MAX_PORT)
+        return Err(CliError.BadPort)
+    Ok(Asked.Run(Supervise {
+        package: package, scene: parsed.value("scene"), size: parsed.value("size"),
+        scale: scale, port: port
+    }))
+
+impl Supervise
+    # The package's directory under `root`.
+    pub fn package_dir(self: @Supervise, root: StrView) -> String
+        let projects: String = path_join(root, "projects")
+        path_join(projects.as_view(), self.package)
+
+    # How to build and run the preview from the workspace at `root`.
+    pub fn recipe(self: @Supervise, root: StrView) -> Recipe
+        let native: String = path_join(root, NATIVE_RZ)
+        let rz: String = if is_file(native.as_view()) then native else path_join(root, RZ_SCRIPT)
+        let dir: String = self.package_dir(root)
+        var program: String = string_new()
+        format_into(@&program, "{dir.as_view()}/build/debug/{self.package}-preview")
+        var serve: Vec<String> = vec_new<String>()
+        serve.push(string_from("--serve"))
+        match self.scene
+            Some(name) =>
+                serve.push(string_from("--scene"))
+                serve.push(string_from(name))
+            None => pass
+        match self.size
+            Some(size) =>
+                serve.push(string_from("--size"))
+                serve.push(string_from(size))
+            None => pass
+        serve.push(string_from("--scale"))
+        var scale: String = string_new()
+        format_into(@&scale, "{self.scale}")
+        serve.push(scale)
+        Recipe { rz: rz, package: string_from(self.package), program: program, serve: serve }

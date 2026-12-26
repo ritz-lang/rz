@@ -1,6 +1,10 @@
 # preview: an app's scenes as a Linux program that draws one to a PNG
 # (projects/iris/docs/DESIGN.md §14.3).
 #
+# With `--serve` it draws nothing: it takes requests on standard input and
+# answers on standard output, a JSON line each (`iris_preview.session`), for
+# the supervisor that keeps it live (`iris_preview.live`).
+#
 # A package's preview is a `[[bin]]` whose `main` is one call of
 # `run_preview`, or of `run_preview_pictures` or `run_preview_canvases` for
 # an app that owns its pictures or draws canvases. The app runs under the
@@ -8,6 +12,8 @@
 # path from size hint to committed frame. The clock is the preview's own and
 # stands at 0.
 import ritzlib.argspec { ArgSpec }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.fs { write_file_bytes }
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
@@ -21,32 +27,33 @@ import iris.core.text { AngeloFace }
 import iris.core.theme { Theme }
 import iris.ui.app { App, AppCanvas, AppImages }
 import iris_preview.args {
-    Command, CommandError, MAX_SCALE, MAX_SIDE, Shot, View, ViewSize, parse_command, preview_spec
+    Command, CommandError, MAX_SCALE, MAX_SIDE, Served, Shot, View, parse_command, preview_spec
 }
 import iris_preview.display { PreviewDisplay }
 import iris_preview.face { checkout_face }
 import iris_preview.scene { Scene, Scenes }
+import iris_preview.session { Session, serve_canvases, serve_pictures, window_size }
 import prism.apphost.run {
     Host, HostStep, start_canvases, start_pictures, step_canvases, step_pictures
 }
-import prism.types.rect { Size }
 
 const EXIT_FAILED: i32 = 1
-
-# The window of an app that asks for no size, in logical pixels.
-const PLAIN_WIDTH: i64 = 640
-const PLAIN_HEIGHT: i64 = 480
 
 # The time every event of a preview happens at.
 const NOW_MS: i64 = 0
 
-# A scene opened to be drawn, and where its frame goes.
+# What to do with a scene once it is open.
+enum Goal
+    Png(StrView)                # draw a frame to this file
+    Serve                       # take requests until they end
+
+# A scene opened to be drawn or served.
 struct Sitting<A>
     app: A
     face: AngeloFace
     view: View
     program: String             # what messages name the preview by
-    png: StrView
+    goal: Goal
 
 # What a command line came to.
 enum Asked<A>
@@ -61,8 +68,13 @@ pub fn run_preview<A: App<M>, M>(
 ) -> i32
     match asked(args, name, scenes)
         Opened(s) =>
-            let frame: Option<Image> = draw_plain<A, M>(s.app, theme, s.face, s.view)
-            save(s.program.as_view(), frame, s.png)
+            match s.goal
+                Png(path) =>
+                    let frame: Option<Image> = draw_plain<A, M>(s.app, theme, s.face, s.view)
+                    save(s.program.as_view(), frame, path)
+                Serve =>
+                    var session: Session<A, M> = Session.new(s.app, theme, s.face)
+                    served(s.program.as_view(), session.serve(s.view, @fd_stdin(), @fd_stdout()))
         Done(status) => status
 
 # `run_preview` for an app that owns the pictures it shows.
@@ -71,8 +83,16 @@ pub fn run_preview_pictures<A: App<M> + AppImages, M>(
 ) -> i32
     match asked(args, name, scenes)
         Opened(s) =>
-            let frame: Option<Image> = draw_pictures<A, M>(s.app, theme, s.face, s.view)
-            save(s.program.as_view(), frame, s.png)
+            match s.goal
+                Png(path) =>
+                    let frame: Option<Image> = draw_pictures<A, M>(s.app, theme, s.face, s.view)
+                    save(s.program.as_view(), frame, path)
+                Serve =>
+                    var held: Session<A, M> = Session.new(s.app, theme, s.face)
+                    let requests: Fd = fd_stdin()
+                    let answers: Fd = fd_stdout()
+                    let end: Result<(), Errno> = serve_pictures(@&held, s.view, @requests, @answers)
+                    served(s.program.as_view(), end)
         Done(status) => status
 
 # `run_preview` for an app that draws canvases.
@@ -81,8 +101,16 @@ pub fn run_preview_canvases<A: App<M> + AppCanvas, M>(
 ) -> i32
     match asked(args, name, scenes)
         Opened(s) =>
-            let frame: Option<Image> = draw_canvases<A, M>(s.app, theme, s.face, s.view)
-            save(s.program.as_view(), frame, s.png)
+            match s.goal
+                Png(path) =>
+                    let frame: Option<Image> = draw_canvases<A, M>(s.app, theme, s.face, s.view)
+                    save(s.program.as_view(), frame, path)
+                Serve =>
+                    var held: Session<A, M> = Session.new(s.app, theme, s.face)
+                    let requests: Fd = fd_stdin()
+                    let answers: Fd = fd_stdout()
+                    let end: Result<(), Errno> = serve_canvases(@&held, s.view, @requests, @answers)
+                    served(s.program.as_view(), end)
         Done(status) => status
 
 # The first frame of `app` in the window `view` describes. None when the app
@@ -121,26 +149,8 @@ pub fn draw_canvases<A: App<M> + AppCanvas, M>(
 
 # Gives the surface the size `view` names, or the one the app's hint asks for.
 fn place(display: @&PreviewDisplay, view: View)
-    let size: ViewSize = view.size.unwrap_or(preferred(display))
-    let width: i64 = size.width * view.scale
-    let height: i64 = size.height * view.scale
-    display.configure(Size.new(width as u32, height as u32), view.scale as u32)
-
-# The size the app's hint prefers, each side held to MAX_SIDE.
-fn preferred(display: @PreviewDisplay) -> ViewSize
-    match display.size_hint()
-        Some(hint) =>
-            let size: Size = hint.preferred()
-            ViewSize {
-                width: side(size.width as i64, PLAIN_WIDTH),
-                height: side(size.height as i64, PLAIN_HEIGHT)
-            }
-        None => ViewSize { width: PLAIN_WIDTH, height: PLAIN_HEIGHT }
-
-fn side(asked: i64, otherwise: i64) -> i64
-    if asked == 0
-        return otherwise
-    if asked > MAX_SIDE then MAX_SIDE else asked
+    let size = window_size(display, view)
+    display.configure(size, view.scale as u32)
 
 # Reads the command line `args`: answers it when it asks for no frame or
 # cannot be met, else opens the scene it names.
@@ -151,15 +161,16 @@ fn asked<A>(args: [StrView], name: StrView, scenes: @Scenes<A>) -> Asked<A>
     let command: Command = match parse_command(@spec, args[1..args.len])
         Ok(c) => c
         Err(e) => return Done(refuse(@spec, program.as_view(), e))
-    let shot: Shot = match command
+    let wanted: Option<StrView> = match @command
         Help =>
             spec.print_help()
             return Done(0)
         List =>
             print_names(scenes)
             return Done(0)
-        Draw(s) => s
-    let scene: @Scene<A> = match scenes.find(shot.scene)
+        Draw(shot) => shot.scene
+        Serve(served) => served.scene
+    let scene: @Scene<A> = match scenes.find(wanted)
         Some(s) => s
         None =>
             eprint("{program.as_view()}: no such scene; --list names them\n")
@@ -169,9 +180,16 @@ fn asked<A>(args: [StrView], name: StrView, scenes: @Scenes<A>) -> Asked<A>
         Err(e) =>
             eprint("{program.as_view()}: {e.describe()}\n")
             return Done(EXIT_FAILED)
-    Opened(Sitting {
-        app: scene.open(), face: face, view: shot.view, program: program, png: shot.png
-    })
+    let sitting: Sitting<A> = match command
+        Draw(shot) => Sitting {
+            app: scene.open(), face: face, view: shot.view, program: program,
+            goal: Goal.Png(shot.png)
+        }
+        Serve(served) => Sitting {
+            app: scene.open(), face: face, view: served.view, program: program, goal: Goal.Serve
+        }
+        Help | List => unreachable("help and the list return above")
+    Opened(sitting)
 
 fn print_names<A>(scenes: @Scenes<A>)
     for i in 0..scenes.len()
@@ -195,6 +213,14 @@ fn save(program: StrView, frame: Option<Image>, path: StrView) -> i32
         Ok(_) => 0
         Err(e) =>
             eprint("{program}: {path}: {e.message()}\n")
+            EXIT_FAILED
+
+# The exit status of a serve that ended as `ended` says.
+fn served(program: StrView, ended: Result<(), Errno>) -> i32
+    match ended
+        Ok(_) => 0
+        Err(e) =>
+            eprint("{program}: standard output: {e.message()}\n")
             EXIT_FAILED
 
 # Says why the command line was refused and gives the exit status.

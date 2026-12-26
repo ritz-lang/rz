@@ -1,0 +1,243 @@
+# The live loop's core against a preview run in this process: a rebuild
+# keeps the State by replaying the log, a renamed node stops the replay at
+# its step, and a broken build or a dead program keeps the last frame.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import iris_preview.args { View, ViewSize }
+import iris_preview.live { ActError, Frame, Live, Preview, PreviewError, Problem }
+import iris_preview.session { Session, Turn }
+import iris_preview.step { Step }
+import prism.apphost.run { HostStep }
+import test.support.requests { click_step }
+import test.support.counter { Counter, Tap, counter_session }
+
+# A click on the counter's button.
+fn click_add() -> String
+    click_step("button", "Add", 0, 4, 4)
+
+# A preview whose "build" is the counter with its button named `label`, and
+# which fails to build or start on request.
+struct Bench
+    label: StrView              # what the next build names the button
+    built: StrView              # what the last good build named it
+    breaks: bool                # the next build fails
+    dies: bool                  # the running program dies at its next request
+    builds: i64
+    session: Option<Session<Counter, Tap>>
+
+fn bench() -> Bench
+    Bench { label: "Add", built: "Add", breaks: false, dies: false, builds: 0, session: None }
+
+impl Preview for Bench
+    fn build(self: @&Bench) -> Result<(), PreviewError>
+        self.builds += 1
+        if self.breaks
+            return Err(PreviewError.BuildFailed(string_from("app.ritz:3:5: error: unexpected ')'")))
+        self.built = self.label
+        Ok(())
+
+    fn start(self: @&Bench) -> Result<(), PreviewError>
+        var session: Session<Counter, Tap> = counter_session(self.built)
+        let _started: HostStep = session.host_mut().start()
+        let _placed: HostStep = session.place(View { size: Some(ViewSize { width: 200, height: 160 }), scale: 1 })
+        let _laid: HostStep = session.host_mut().step(0)
+        self.session = Some(session)
+        self.dies = false
+        Ok(())
+
+    fn ask(self: @&Bench, line: StrView) -> Result<String, PreviewError>
+        if self.dies
+            self.session = None
+            return Err(PreviewError.Died(string_from("Segmentation fault")))
+        match @&self.session
+            Some(session) =>
+                let turn: Turn = session.begin(line)
+                let _settled: HostStep = session.settle()
+                if turn.draws()
+                    let _drawn: HostStep = session.host_mut().present()
+                Ok(session.answer(turn))
+            None => Err(PreviewError.Stalled)
+
+type Kept = Live<Bench>
+
+# A live counter, built and started.
+fn live() -> Kept
+    var kept: Kept = Live.new(bench())
+    kept.reload()
+    kept
+
+# The count the running counter shows. Fails the calling test when none runs.
+[[test_helper]]
+fn count(kept: @Kept) -> i64
+    match @kept.preview().session
+        Some(session) => session.host().app().count
+        None =>
+            assert false, "a program is running"
+            -1
+
+# What is wrong, as the page says it, or "" when nothing is.
+fn problem_text(kept: @Kept) -> String
+    match kept.problem()
+        Some(p) => p.describe()
+        None => string_from("")
+
+[[test_helper]]
+fn acted(kept: @&Kept, request: StrView)
+    match kept.act(request)
+        Ok(_) => pass
+        Err(e) =>
+            assert false, "the input is taken"
+
+[[test]]
+fn test_live_shows_a_frame_once_built() -> i32
+    let kept: Kept = live()
+    assert kept.frame().is_some(), "a frame"
+    assert kept.problem().is_none(), "nothing wrong"
+    0
+
+[[test]]
+fn test_live_a_state_change_survives_a_rebuild() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_add().as_view())
+    acted(@&kept, click_add().as_view())
+    assert count(@kept) == 2, "two clicks"
+    kept.reload()
+    assert kept.preview().builds == 2, "rebuilt"
+    assert count(@kept) == 2, "the new program was brought back to the same State"
+    assert kept.problem().is_none(), "the whole log replayed"
+    assert kept.log().len == 2, "the log is as it was"
+    0
+
+[[test]]
+fn test_live_a_renamed_button_stops_the_replay_at_its_step() -> i32
+    var kept: Kept = live()
+    acted(@&kept, "{\"do\": \"type\", \"text\": \"hi\"}")
+    acted(@&kept, click_add().as_view())
+    acted(@&kept, "{\"do\": \"wait\", \"ms\": 100}")
+    kept.preview_mut().label = "Plus"
+    kept.reload()
+    assert problem_text(@kept).eq("stopped at step 2 of 3: no button \"Add\""), "the step and why"
+    assert count(@kept) == 0, "the replay stopped before the click"
+    assert kept.log().len == 3, "the steps after it are kept for an edit that brings it back"
+    kept.preview_mut().label = "Add"
+    kept.reload()
+    assert kept.problem().is_none(), "the name is back: the whole log replays"
+    assert count(@kept) == 1, "and the click lands"
+    0
+
+[[test]]
+fn test_live_acting_after_a_stopped_replay_drops_the_steps_it_never_had() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_add().as_view())
+    acted(@&kept, click_add().as_view())
+    kept.preview_mut().label = "Plus"
+    kept.reload()
+    assert kept.problem().is_some(), "stopped"
+    acted(@&kept, click_step("button", "Plus", 0, 4, 4).as_view())
+    assert kept.problem().is_none(), "acting clears the stop"
+    assert kept.log().len == 1, "only the step since"
+    let steps: [Step] = kept.log()
+    assert steps[0].describe().eq("click button \"Plus\" at 4,4"), "the new click"
+    0
+
+[[test]]
+fn test_live_a_broken_build_keeps_the_old_frame_and_program() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_add().as_view())
+    let before: i64 = match kept.frame()
+        Some(f) => f.png.len()
+        None => 0
+    kept.preview_mut().breaks = true
+    kept.reload()
+    assert problem_text(@kept).eq("the build failed:\napp.ritz:3:5: error: unexpected ')'"), "the compiler's words"
+    match kept.frame()
+        Some(f) =>
+            assert f.png.len() == before, "the last good frame stays up"
+        None =>
+            assert false, "a frame stays up"
+    acted(@&kept, click_add().as_view())
+    assert count(@kept) == 2, "the old program still takes input"
+    kept.preview_mut().breaks = false
+    kept.reload()
+    assert kept.problem().is_none(), "fixed"
+    assert count(@kept) == 2, "every input, the one taken while broken too, replayed"
+    0
+
+[[test]]
+fn test_live_a_program_that_dies_keeps_the_old_frame() -> i32
+    var kept: Kept = live()
+    kept.preview_mut().dies = true
+    match kept.act(click_add().as_view())
+        Ok(_) =>
+            assert false, "a dead program takes nothing"
+        Err(e) =>
+            assert e.describe().eq("the preview died:\nSegmentation fault"), "how it died"
+    assert kept.frame().is_some(), "the frame stays up"
+    match kept.act(click_add().as_view())
+        Ok(_) =>
+            assert false, "nothing runs"
+        Err(e) =>
+            assert e.describe().eq("the preview is not running"), "until a reload"
+    kept.reload()
+    assert kept.problem().is_none(), "a reload starts it again"
+    0
+
+[[test]]
+fn test_live_reset_empties_the_log_and_starts_again() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_add().as_view())
+    kept.reset()
+    assert kept.log().len == 0, "no steps"
+    assert count(@kept) == 0, "the scene as it starts"
+    0
+
+[[test]]
+fn test_live_logs_the_time_between_two_clicks() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_add().as_view())
+    acted(@&kept, "{\"do\": \"click_at\", \"x\": 30, \"y\": 50, \"after_ms\": 700}")
+    assert kept.log().len == 3, "the click, the wait, the click"
+    let steps: [Step] = kept.log()
+    assert steps[1].describe().eq("wait 700"), "the time between"
+    acted(@&kept, "{\"do\": \"press\", \"key\": \"Tab\", \"after_ms\": 700}")
+    assert kept.log().len == 4, "a key needs no time before it"
+    0
+
+[[test]]
+fn test_live_refuses_what_is_not_an_input() -> i32
+    var kept: Kept = live()
+    match kept.act("{\"do\": \"frame\"}")
+        Ok(_) =>
+            assert false, "a frame is not an input"
+        Err(e) =>
+            assert e.describe().eq("not an input"), "refused before the program sees it"
+    match kept.act(click_step("button", "Gone", 0, 0, 0).as_view())
+        Ok(_) =>
+            assert false, "no such button"
+        Err(e) =>
+            assert e.describe().eq("no button \"Gone\""), "the program's reason"
+    assert kept.log().len == 0, "a refused input is not logged"
+    0
+
+[[test]]
+fn test_live_notes_what_the_app_asked_of_its_window() -> i32
+    var kept: Kept = live()
+    acted(@&kept, click_step("button", "Open", 0, 4, 4).as_view())
+    assert kept.asked().unwrap_or("").eq("open song.flac"), "the request"
+    0
+
+[[test]]
+fn test_live_a_wait_before_a_refused_input_joins_the_next_wait() -> i32
+    var kept: Kept = live()
+    match kept.act("{\"do\": \"click_at\", \"x\": 199, \"y\": 159, \"after_ms\": 300}")
+        Ok(_) =>
+            assert false, "nothing takes the pointer there"
+        Err(_) => pass
+    acted(@&kept, "{\"do\": \"click\", \"role\": \"button\", \"name\": \"Add\", \"nth\": 0, \"x\": 4, \"y\": 4, \"after_ms\": 200}")
+    let steps: [Step] = kept.log()
+    assert steps.len == 2, "one wait, then the click"
+    assert steps[0].describe().eq("wait 500"), "the program's clock moved by both"
+    0

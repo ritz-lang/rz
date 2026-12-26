@@ -1,0 +1,277 @@
+# child: a package's preview as a program the supervisor builds with rz and
+# runs with `--serve`, speaking JSON lines on its standard input and output.
+#
+# Building runs `rz build <package> --target-os linux` and keeps what it
+# printed. The program's standard error is gathered as it comes, so a
+# program that dies can say why; one that answers nothing in time is killed.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, TryRead, poll }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.process { Process, ProcessResult, spawn }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { POLLIN, POLLOUT, PollFd }
+import ritzlib.timer { now_millis }
+
+import iris_preview.lines { Lines }
+import iris_preview.live { Preview, PreviewError }
+
+# The longest answer line kept: a frame 2048 by 2048 at scale 4, as a PNG
+# in base64, is well under it.
+const MAX_ANSWER: i64 = 268435456
+
+# How much of what a build or a program printed is kept, from its end.
+const MAX_SAID: i64 = 16384
+
+const READ_CHUNK: i64 = 65536
+
+# How long a program may take over one answer.
+pub const ANSWER_MS: i64 = 10000
+
+# How to build a preview and how to run it.
+pub struct Recipe
+    rz: String                  # the rz program
+    package: String             # the project, as `rz build` names it
+    program: String             # the preview it builds
+    serve: Vec<String>          # the program's arguments, `--serve` first
+
+# A preview program, built and run as a recipe says.
+pub struct ProcessPreview
+    recipe: Recipe
+    running: Option<Process>
+    answers: Lines
+    said: Vec<u8>               # the end of what the program wrote to standard error
+    answer_ms: i64
+
+impl ProcessPreview
+    # A preview of `recipe`, not yet built or started, that waits `answer_ms`
+    # for each answer.
+    pub fn new(recipe: Recipe, answer_ms: i64) -> ProcessPreview
+        ProcessPreview {
+            recipe: recipe, running: None, answers: Lines.new(MAX_ANSWER),
+            said: vec_new<u8>(), answer_ms: answer_ms
+        }
+
+    # Stops the running program, if one runs.
+    pub fn stop(self: @&ProcessPreview)
+        match @&self.running
+            Some(p) =>
+                p.kill()
+                p.cleanup()
+            None => pass
+        self.running = None
+
+    # Ends the program and says how, with what it wrote to standard error.
+    fn died(self: @&ProcessPreview) -> PreviewError
+        var out: String = string_new()
+        match @&self.running
+            Some(p) =>
+                p.close_stdin()
+                let _rest: bool = drain_into(p.stderr(), @&self.said)
+                match p.wait()
+                    Ok(status) => format_into(@&out, "{ended(@status).as_view()}\n")
+                    Err(_) => pass
+                p.cleanup()
+            None => pass
+        self.running = None
+        let _said: bool = out.push_str(string_from_bytes(span_from_vec(@self.said)).as_view())
+        PreviewError.Died(out)
+
+impl Preview for ProcessPreview
+    fn build(self: @&ProcessPreview) -> Result<(), PreviewError>
+        let args: [StrView] = [
+            "build", self.recipe.package.as_view(), "--target-os", "linux"
+        ]
+        var build: Process = match spawn(self.recipe.rz.as_view(), args)
+            Ok(p) => p
+            Err(e) => return Err(PreviewError.BuildFailed(cannot_run(self.recipe.rz.as_view(), e)))
+        build.close_stdin()
+        var printed: Vec<u8> = vec_new<u8>()
+        gather(@&build, @&printed)
+        let status: Result<ProcessResult, Errno> = build.wait()
+        build.cleanup()
+        match status
+            Ok(s) =>
+                if s.success()
+                    return Ok(())
+            Err(_) => pass
+        Err(PreviewError.BuildFailed(string_from_bytes(span_from_vec(@printed))))
+
+    fn start(self: @&ProcessPreview) -> Result<(), PreviewError>
+        self.stop()
+        self.answers = Lines.new(MAX_ANSWER)
+        self.said = vec_new<u8>()
+        var args: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.recipe.serve.len()
+            args.push(self.recipe.serve[i].as_view())
+        let program: StrView = self.recipe.program.as_view()
+        let started: Process = match spawn(program, span_from_vec(@args))
+            Ok(p) => p
+            Err(e) => return Err(PreviewError.NotStarted(cannot_run(program, e)))
+        match started.set_nonblocking()
+            Ok(_) => pass
+            Err(e) => return Err(PreviewError.NotStarted(cannot_run(program, e)))
+        self.running = Some(started)
+        Ok(())
+
+    fn ask(self: @&ProcessPreview, line: StrView) -> Result<String, PreviewError>
+        let pipes: Pipes = match @self.running
+            Some(p) => Pipes { input: p.stdin(), output: p.stdout(), errors: p.stderr() }
+            None => return Err(PreviewError.Stalled)
+        let input: Fd = pipes.input
+        let output: Fd = pipes.output
+        let errors: Fd = pipes.errors
+        if not send_line(@input, line)
+            return Err(self.died())
+        let deadline: i64 = now_millis() + self.answer_ms
+        loop
+            match self.answers.next()
+                Ok(found) =>
+                    match found
+                        Some(answer) => return Ok(answer)
+                        None => pass
+                Err(_) =>
+                    self.stop()
+                    return Err(PreviewError.Garbled(string_from("an answer longer than any frame")))
+            let left: i64 = deadline - now_millis()
+            if left <= 0
+                self.stop()
+                return Err(PreviewError.Stalled)
+            var fds: [2]PollFd = [output.poll_readable(), errors.poll_readable()]
+            match poll(@fds, left as i32)
+                Ok(_) => pass
+                Err(e) =>
+                    match e
+                        Intr => continue
+                        _ => return Err(self.died())
+            let _said: bool = drain_into(errors, @&self.said)
+            if not self.take_answers(@output)
+                return Err(self.died())
+
+impl ProcessPreview
+    # Takes in what the program has written to standard output. False once
+    # it closed it.
+    fn take_answers(self: @&ProcessPreview, output: @Fd) -> bool
+        var chunk: Vec<u8> = vec_new<u8>()
+        let open: bool = read_all_ready(output, @&chunk)
+        self.answers.feed(span_from_vec(@chunk))
+        open
+
+# A running program's ends of its three pipes, borrowed from its Process.
+struct Pipes
+    input: Fd
+    output: Fd
+    errors: Fd
+
+# Writes `line` and its newline to `input`. False when the program has
+# stopped reading.
+fn send_line(input: @Fd, line: StrView) -> bool
+    var framed: String = string_from(line)
+    let _nl: bool = framed.push_str("\n")
+    let bytes: [u8] = framed.as_view().as_bytes()
+    var sent: i64 = 0
+    while sent < bytes.len
+        let wrote: Result<i64, Errno> = input.write(bytes[sent..bytes.len])
+        match wrote
+            Ok(n) =>
+                sent += n
+            Err(e) =>
+                if not wait_writable(input, e)
+                    return false
+    true
+
+# Waits for `input` to take more after a write failed with `e`. False when
+# `e` says it never will.
+fn wait_writable(input: @Fd, e: Errno) -> bool
+    match e
+        Again =>
+            var fds: [1]PollFd = [PollFd { fd: input.raw(), events: POLLOUT, revents: 0 }]
+            let _waited: Result<i32, Errno> = poll(@fds, ANSWER_MS as i32)
+            true
+        Intr => true
+        _ => false
+
+# Reads what `fd` has ready into `out`. False once it is at its end.
+fn read_all_ready(fd: @Fd, out: @&Vec<u8>) -> bool
+    let buf: Vec<u8> = vec_zeroed<u8>(READ_CHUNK)
+    loop
+        let read: TryRead = match fd.try_read(span_from_vec(@buf))
+            Ok(r) => r
+            Err(_) => return false
+        match read
+            Data(n) =>
+                let got: [u8] = buf[0..n]
+                let _kept: bool = out.push_span(got)
+            Eof => return false
+            WouldBlock => return true
+
+# Reads what `fd` has ready onto `said`, keeping only its last MAX_SAID
+# bytes. False once it is at its end.
+fn drain_into(fd: Fd, said: @&Vec<u8>) -> bool
+    let open: bool = read_all_ready(@fd, said)
+    keep_end(said)
+    open
+
+# Drops all but the last MAX_SAID bytes of `said`.
+fn keep_end(said: @&Vec<u8>)
+    let n: i64 = said.len()
+    if n <= MAX_SAID
+        return
+    let tail: [u8] = said[(n - MAX_SAID)..n]
+    var kept: Vec<u8> = vec_new<u8>()
+    let _kept: bool = kept.push_span(tail)
+    *said = kept
+
+# Gathers everything `p` prints on its standard output and error into
+# `printed`, the end of it kept, until it closes both.
+fn gather(p: @&Process, printed: @&Vec<u8>)
+    let out: Fd = p.stdout()
+    let err: Fd = p.stderr()
+    var out_open: bool = true
+    var err_open: bool = true
+    while out_open or err_open
+        var fds: [2]PollFd = [
+            PollFd { fd: if out_open then out.raw() else -1, events: POLLIN, revents: 0 },
+            PollFd { fd: if err_open then err.raw() else -1, events: POLLIN, revents: 0 },
+        ]
+        match poll(@fds, -1)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Intr => continue
+                    _ => return
+        if out_open and fds[0].revents != 0
+            out_open = drain_blocking(@out, printed)
+        if err_open and fds[1].revents != 0
+            err_open = drain_blocking(@err, printed)
+
+# One read of what `fd` has ready onto `printed`, its end kept. False at
+# the end of `fd`.
+fn drain_blocking(fd: @Fd, printed: @&Vec<u8>) -> bool
+    let buf: Vec<u8> = vec_zeroed<u8>(READ_CHUNK)
+    let n: i64 = match fd.read(span_from_vec(@buf))
+        Ok(n) => n
+        Err(_) => 0
+    if n == 0
+        return false
+    let read: [u8] = buf[0..n]
+    let _kept: bool = printed.push_span(read)
+    keep_end(printed)
+    true
+
+# `exited with status 1` or `killed by signal 11`.
+fn ended(status: @ProcessResult) -> String
+    var out: String = string_new()
+    if status.signaled != 0
+        format_into(@&out, "killed by signal {status.signal}")
+    else
+        format_into(@&out, "exited with status {status.exit_code}")
+    out
+
+fn cannot_run(program: StrView, e: Errno) -> String
+    var out: String = string_new()
+    format_into(@&out, "{program}: {e.message()}")
+    out

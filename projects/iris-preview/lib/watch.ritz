@@ -1,0 +1,136 @@
+# watch: the sources a package's preview is built from, and a stamp that
+# changes when any of them does.
+#
+# The sources are the package's own and every dependency's, direct or not,
+# as rz resolves them, and each package's manifest. A stamp hashes every
+# `.ritz` file's path, size and modification time, so a save, a new file
+# and a removed one each change it. Nothing in Linux tells a process of a
+# change without inotify, so the supervisor polls.
+import ritzlib.errno { Errno }
+import ritzlib.fs { Stat, is_file, path_extension, path_join, read_file, stat }
+import ritzlib.fs.walk { FileType, Walk, WalkEntry, WalkError }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hash { fnv1a_byte, fnv1a_i64, fnv1a_init }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, toml_parse }
+
+import rz.deps { DepsError, Dependencies, Dependency, package_sources, transitive_dependencies }
+
+const MANIFEST: StrView = "ritz.toml"
+
+# A source entry that excludes files rather than naming a root.
+const EXCLUDE: StrView = "!"
+
+# Why a package's sources are not known.
+pub enum WatchError
+    NoManifest(String)          # the package directory has no ritz.toml: which
+    Unreadable(String, Errno)   # a manifest that did not read
+    BadManifest(String)         # one that did not parse: which
+    Deps(DepsError)
+
+impl WatchError
+    # One line saying why.
+    pub fn describe(self: @WatchError) -> String
+        var out: String = string_new()
+        match self
+            NoManifest(dir) => format_into(@&out, "{dir.as_view()} has no {MANIFEST}")
+            Unreadable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            BadManifest(path) => format_into(@&out, "{path.as_view()} does not parse")
+            Deps(e) => return e.message()
+        out
+
+# The files and directories a build of one package reads.
+pub struct Sources
+    manifests: Vec<String>      # each package's ritz.toml
+    roots: Vec<String>          # each package's source directories
+
+impl Sources
+    # The source directories, for a caller that names them.
+    pub fn roots(self: @Sources) -> [String]
+        self.roots[0..self.roots.len()]
+
+    # A hash of every source file's path, size and modification time and of
+    # each manifest's. Two stamps differ when a file changed, came or went.
+    pub fn stamp(self: @Sources) -> u64
+        var h: u64 = fnv1a_init()
+        for i in 0..self.manifests.len()
+            h = stamp_file(h, self.manifests[i].as_view())
+        for i in 0..self.roots.len()
+            h = stamp_root(h, self.roots[i].as_view())
+        h
+
+# `h` with every source file under `root` hashed in, in name order. A
+# directory that can't be read is left out: its files can't be built either.
+fn stamp_root(h: u64, root: StrView) -> u64
+    var out: u64 = h
+    var walk: Walk = Walk.new(root).sorted(true)
+    loop
+        let found: Result<WalkEntry, WalkError> = match walk.next()
+            Some(f) => f
+            None => return out
+        match found
+            Ok(entry) =>
+                if is_source(@entry)
+                    out = stamp_file(out, entry.path.as_view())
+            Err(_) => pass
+
+# The sources of the package in `pkg_dir` and of everything it depends on.
+# Its paths are absolute.
+pub fn package_sources_of(dir: StrView) -> Result<Sources, WatchError>
+    let absolute: String = match path_absolute(dir)
+        Ok(p) => p
+        Err(e) => return Err(WatchError.Unreadable(string_from(dir), e))
+    let pkg_dir: StrView = absolute.as_view()
+    var sources: Sources = Sources { manifests: vec_new<String>(), roots: vec_new<String>() }
+    let doc: TomlDocument = manifest(pkg_dir)?
+    let own: Vec<String> = package_sources(@doc)
+    add_package(@&sources, pkg_dir, @own)
+    let deps: Dependencies = match transitive_dependencies(pkg_dir)
+        Ok(d) => d
+        Err(e) => return Err(WatchError.Deps(e))
+    for i in 0..deps.deps.len()
+        let dep: @Dependency = @deps.deps[i]
+        add_package(@&sources, dep.path.as_view(), @dep.sources)
+    Ok(sources)
+
+fn add_package(sources: @&Sources, dir: StrView, roots: @Vec<String>)
+    sources.manifests.push(path_join(dir, MANIFEST))
+    for i in 0..roots.len()
+        let root: StrView = roots[i].as_view()
+        if root.starts_with(EXCLUDE)
+            continue
+        sources.roots.push(path_join(dir, root))
+
+fn manifest(pkg_dir: StrView) -> Result<TomlDocument, WatchError>
+    let path: String = path_join(pkg_dir, MANIFEST)
+    if not is_file(path.as_view())
+        return Err(WatchError.NoManifest(string_from(pkg_dir)))
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) => return Err(WatchError.Unreadable(path, e))
+    match toml_parse(text.as_view())
+        Ok(doc) => Ok(doc)
+        Err(_) => Err(WatchError.BadManifest(path))
+
+fn is_source(entry: @WalkEntry) -> bool
+    match entry.kind
+        File => path_extension(entry.path.as_view()).eq("ritz")
+        Dir | Link | Other => false
+
+# `h` with `path`'s name, size and modification time hashed in; a file that
+# is not there hashes its name alone.
+fn stamp_file(h: u64, path: StrView) -> u64
+    var out: u64 = h
+    for b in path
+        out = fnv1a_byte(out, b)
+    match stat(path)
+        Ok(st) =>
+            out = fnv1a_i64(out, st.byte_size())
+            out = fnv1a_i64(out, st.mtime_sec())
+            out = fnv1a_i64(out, st.mtime_nsec())
+        Err(_) => pass
+    out

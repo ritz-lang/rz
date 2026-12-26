@@ -1,0 +1,184 @@
+# Who may use the live page, and what each address of it gives.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import http.message { Request }
+import http.server_request { Received, take_request }
+import iris_preview.live { Live, Preview, PreviewError }
+import iris_preview.page {
+    Gate, Refusal, Route, answer, error_answer, frame_answer, ok_answer, page_answer, route,
+    state_answer
+}
+
+const TOKEN: StrView = "0123456789abcdef0123456789abcdef"
+const PORT: i64 = 40123
+
+fn gate() -> Gate
+    Gate { token: string_from(TOKEN), port: PORT }
+
+# `request_line` with `host` as its Host field, parsed.
+[[test_helper]]
+fn request(request_line: StrView, host: StrView) -> Request
+    var text: String = string_new()
+    format_into(@&text, "{request_line}\r\n")
+    if not host.is_empty()
+        format_into(@&text, "Host: {host}\r\n")
+    format_into(@&text, "Content-Length: 0\r\n\r\n")
+    match take_request(text.as_view().as_bytes(), 1024)
+        Ok(r) =>
+            match r
+                Whole(req, _) => return req
+                Partial => unreachable("the request is whole")
+        Err(_) => unreachable("the request is well formed")
+
+# Why `line` with `host` is refused. Fails the calling test when it is let in.
+[[test_helper]]
+fn refusal(line: StrView, host: StrView) -> Refusal
+    let req: Request = request(line, host)
+    match route(@req, @gate())
+        Ok(_) =>
+            assert false, "the request is refused"
+            Refusal.NotFound
+        Err(r) => r
+
+# What `line` from this address asks. Fails the calling test when refused.
+[[test_helper]]
+fn routed(line: StrView) -> Route
+    let req: Request = request(line, "127.0.0.1:40123")
+    match route(@req, @gate())
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the request is let in"
+            Route.Page
+
+# The variant `r` is, by name.
+fn kind(r: Route) -> StrView
+    match r
+        Page => "page"
+        State(_) => "state"
+        Frame => "frame"
+        Input => "input"
+        Reset => "reset"
+
+[[test]]
+fn test_page_refuses_a_request_with_no_token() -> i32
+    assert refusal("GET / HTTP/1.1", "127.0.0.1:40123") == Refusal.NoToken, "no query"
+    assert refusal("GET /frame.png?n=3 HTTP/1.1", "127.0.0.1:40123") == Refusal.NoToken, "no t"
+    assert refusal("POST /input?t= HTTP/1.1", "127.0.0.1:40123") == Refusal.WrongToken, "an empty token"
+    assert refusal("GET /?t=0123456789abcdef0123456789abcdee HTTP/1.1", "127.0.0.1:40123") == Refusal.WrongToken, "one digit off"
+    assert refusal("GET /?t=0123456789abcdef HTTP/1.1", "127.0.0.1:40123") == Refusal.WrongToken, "a prefix"
+    0
+
+[[test]]
+fn test_page_refuses_a_foreign_host() -> i32
+    let line: StrView = "GET /?t=0123456789abcdef0123456789abcdef HTTP/1.1"
+    assert refusal(line, "evil.example:40123") == Refusal.ForeignHost, "another name"
+    assert refusal(line, "127.0.0.1:40124") == Refusal.ForeignHost, "another port"
+    assert refusal(line, "127.0.0.1") == Refusal.ForeignHost, "no port"
+    assert refusal(line, "127.0.0.1.evil.example:40123") == Refusal.ForeignHost, "a name that starts like ours"
+    assert refusal(line, "") == Refusal.ForeignHost, "no Host at all"
+    assert Refusal.ForeignHost.status() == 403, "forbidden"
+    0
+
+[[test]]
+fn test_page_lets_in_the_token_at_either_name_of_this_address() -> i32
+    let req: Request = request("GET /?t=0123456789abcdef0123456789abcdef HTTP/1.1", "localhost:40123")
+    assert route(@req, @gate()).is_ok(), "localhost"
+    assert kind(routed("GET /?t=0123456789abcdef0123456789abcdef HTTP/1.1")).eq("page"), "the tab"
+    0
+
+[[test]]
+fn test_page_routes_each_address() -> i32
+    match routed("GET /state?t=0123456789abcdef0123456789abcdef&after=7 HTTP/1.1")
+        State(seen) =>
+            assert seen.unwrap_or(-1) == 7, "the shown it has"
+        _ =>
+            assert false, "the state"
+    match routed("GET /state?after=x&t=0123456789abcdef0123456789abcdef HTTP/1.1")
+        State(seen) =>
+            assert seen.is_none(), "a bad after asks for what there is now"
+        _ =>
+            assert false, "the state, the token anywhere in the query"
+    assert kind(routed("GET /frame.png?t=0123456789abcdef0123456789abcdef&n=2 HTTP/1.1")).eq("frame"), "the frame"
+    assert kind(routed("POST /input?t=0123456789abcdef0123456789abcdef HTTP/1.1")).eq("input"), "an input"
+    assert kind(routed("POST /reset?t=0123456789abcdef0123456789abcdef HTTP/1.1")).eq("reset"), "a reset"
+    0
+
+[[test]]
+fn test_page_refuses_the_wrong_method_and_no_such_page() -> i32
+    assert refusal("GET /input?t=0123456789abcdef0123456789abcdef HTTP/1.1", "127.0.0.1:40123") == Refusal.WrongMethod, "an input is posted"
+    assert refusal("POST /frame.png?t=0123456789abcdef0123456789abcdef HTTP/1.1", "127.0.0.1:40123") == Refusal.WrongMethod, "a frame is got"
+    assert refusal("GET /etc/passwd?t=0123456789abcdef0123456789abcdef HTTP/1.1", "127.0.0.1:40123") == Refusal.NotFound, "no such page"
+    0
+
+[[test]]
+fn test_page_answer_has_its_length_and_no_cache() -> i32
+    let bytes: Vec<u8> = answer(404, "text/plain", "gone")
+    let text: String = string_from_bytes(bytes[0..bytes.len()])
+    assert text.as_view().starts_with("HTTP/1.1 404 Not Found\r\n"), "the status line"
+    assert text.as_view().contains("Content-Length: 4\r\n"), "the length"
+    assert text.as_view().contains("Cache-Control: no-store\r\n"), "never cached"
+    assert text.as_view().ends_with("\r\n\r\ngone"), "the body after the head"
+    let tab: Vec<u8> = page_answer()
+    let html: String = string_from_bytes(tab[0..tab.len()])
+    assert html.as_view().contains("<img id=frame"), "the tab shows the frame"
+    0
+
+[[test]]
+fn test_page_gate_mints_a_fresh_token() -> i32
+    match Gate.new(PORT)
+        Ok(first) =>
+            assert first.token.len() == 32, "16 bytes in hex"
+            match Gate.new(PORT)
+                Ok(second) =>
+                    assert not first.token.eq_string(@second.token), "a new one each time"
+                Err(_) =>
+                    assert false, "randomness"
+            assert first.url().as_view().starts_with("http://127.0.0.1:40123/?t="), "the address to open"
+        Err(_) =>
+            assert false, "randomness"
+    0
+
+# A preview whose program died before its first frame.
+struct Gone
+    tries: i64
+
+impl Preview for Gone
+    fn build(self: @&Gone) -> Result<(), PreviewError>
+        Ok(())
+
+    fn start(self: @&Gone) -> Result<(), PreviewError>
+        self.tries += 1
+        Err(PreviewError.NotStarted(string_from("no such file")))
+
+    fn ask(self: @&Gone, line: StrView) -> Result<String, PreviewError>
+        Err(PreviewError.Stalled)
+
+fn text_of(bytes: Vec<u8>) -> String
+    string_from_bytes(bytes[0..bytes.len()])
+
+[[test]]
+fn test_page_states_what_is_wrong_and_has_no_frame_yet() -> i32
+    var live: Live<Gone> = Live.new(Gone { tries: 0 })
+    live.reload()
+    let state: String = text_of(state_answer(@live))
+    assert state.as_view().starts_with("HTTP/1.1 200 OK\r\n"), "the state is given"
+    assert state.as_view().contains("\"problem\": \"the preview did not start: no such file\""), "with the problem"
+    assert state.as_view().contains("\"log\": []"), "and the empty log"
+    let frame: String = text_of(frame_answer(@live))
+    assert frame.as_view().starts_with("HTTP/1.1 404 Not Found\r\n"), "no frame yet"
+    0
+
+[[test]]
+fn test_page_answers_ok_and_errors_as_json() -> i32
+    let ok: String = text_of(ok_answer())
+    assert ok.as_view().ends_with("\r\n\r\n{\"ok\": true}"), "ok"
+    let bad: String = text_of(error_answer(400, "no button \"Gone\""))
+    assert bad.as_view().starts_with("HTTP/1.1 400 Bad Request\r\n"), "the status"
+    assert bad.as_view().ends_with("{\"ok\": false, \"error\": \"no button \\\"Gone\\\"\"}"), "the reason, escaped"
+    let refused: String = text_of(Refusal.WrongToken.answer())
+    assert refused.as_view().starts_with("HTTP/1.1 403 Forbidden\r\n"), "a refusal is forbidden"
+    0
