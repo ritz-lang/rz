@@ -3255,9 +3255,9 @@ an `[[inline]]` `asm` fn (LANGUAGE_SPEC §18.6); no compiler knows the names.
 #### Stat Structure
 
 On Linux, `Stat` is the 144-byte record below. On Harland the fields are
-[`harland.stat`](#harlandstat), and shared code reads them through methods
-(`type_mode`, `byte_size`, `mtime_sec`, `mtime_nsec`, and the same for
-atime and ctime).
+[`harland.stat`](#harlandstat), and shared code reads them through the
+methods listed under `stat` / `lstat` in [fs](#fs) (`kind`, `byte_size`,
+`permissions`, `id`, `owner_id`, ...).
 On Harland, `type_mode` is `kind_perm_mode(kind, perm)`: the kind's Linux
 type bits (`kind_type_mode`) with the entry's 07777 permission bits, the
 shape of Linux's `st_mode`.
@@ -4490,33 +4490,45 @@ link to a directory is `false`):
 | `stat` | `fn(path: StrView) -> Result<Stat, Errno>` | Status of `path`, following symlinks |
 | `lstat` | `fn(path: StrView) -> Result<Stat, Errno>` | Status of `path`; a symlink is reported as itself |
 
-`Stat` is Linux's x86-64 `struct stat` on both targets (`ritzlib.sys`), so a
-"has the file changed" check compares `st_size`, `st_mtime` and
-`st_mtime_ns` the same way on each. Harland (#4832) fills `st_mode` (type and
-permission bits: the `O_CREAT` mode a file was created with, 0644 otherwise,
-0755 for a directory), `st_size`, `st_nlink`, `st_blksize`, `st_blocks`, and
-`st_mtime` / `st_mtime_ns` from its file clock: the wall clock (nanoseconds
-since the epoch) once the RTC has set it, moved forward when needed so each
-commit (a written fd's close) gets a later time than the last. `st_atime` and `st_ctime` repeat
-`st_mtime`; the rest is 0.
+`Stat` is one type with a different record on each target (`ritzlib.sys`):
+Linux's x86-64 `struct stat`, and Harland's [`harland.stat`](#harlandstat).
+Code that builds for both reads it only through these methods; an `st_*`
+field does not exist on Harland.
 
-`Stat` is the kernel's x86_64 `struct stat`, defined once in `ritzlib.sys`
-(`st_dev`, `st_ino`, `st_nlink`, `st_mode`, `st_uid`, `st_gid`, `st_size`,
-`st_blksize`, `st_blocks`, timestamps). The path is a `StrView` and needn't be
-NUL-terminated, because it's copied into a terminated buffer first. A missing
-file is `Err(NoEnt)`; a path of 4096 bytes or more gives `Err(NameTooLong)`
-without making a syscall.
+| Method | Returns | Linux | Harland |
+|--------|---------|-------|---------|
+| `kind()` | `StatKind` (`File`, `Dir`, `Symlink`, `CharDevice`, `BlockDevice`, `Fifo`, `Socket`, `Unknown`) | from the type bits | from the `FileKind` |
+| `is_file()`, `is_dir()`, `is_symlink()` | `bool` | | |
+| `byte_size()` | `i64` | `st_size` | 0 for a directory, console, pipe or pty |
+| `permissions()` | `u32`, the 07777 bits | `st_mode & 07777` | the bits the file was made with (recorded, not enforced) |
+| `type_mode()` | `i32`, Linux `st_mode` shape | `st_mode` | `kind_perm_mode(kind, perm)` |
+| `link_count()` | `i64` | `st_nlink` | how many names the file has |
+| `id()` | `Option<FileId>` (`device`, `inode`; `a.same(@b)`) | always `Some` | `None` until the namespace numbers its files |
+| `same_file(@other)` | `bool`: one file under two names | | false when either has no id |
+| `device()`, `inode()` | `i64` | `st_dev`, `st_ino` | the dataset; the inode or 0 |
+| `owner_id()`, `group_id()` | `Option<i32>` | `Some(st_uid)`, `Some(st_gid)` | `None`: no owners |
+| `mtime_sec()`, `mtime_nsec()` | `i64` | `st_mtime`, `st_mtime_ns` | the file clock |
+| `atime_*()`, `ctime_*()` | `i64` | access, status change | the file clock again (one clock) |
+| `rdevice()`, `block_count()`, `io_block()` | `i64` | `st_rdev`, `st_blocks`, `st_blksize` | 0; `size` in 512-byte blocks; 4096 |
+
+`stat_kind_of_mode(mode)` and `stat_kind_of(kind)` are the two mappings
+behind `kind()`, and `file_id(device, inode)` makes a `FileId` (`None` for
+inode 0).
+
+The path is a `StrView` and needn't be NUL-terminated, because it's copied
+into a terminated buffer first. A missing file is `Err(NoEnt)`; a path of
+4096 bytes or more gives `Err(NameTooLong)` without making a syscall.
 
 ```ritz
-import ritzlib.fs
-import ritzlib.sys     # Stat
-import ritzlib.result
+import ritzlib.errno { Errno }
+import ritzlib.fs { lstat }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Stat }
 
-fn size_or_minus_one(path: StrView) -> i64
-    var r: Result<Stat, Errno> = lstat(path)
-    match r
-        Ok(st) => st.st_size
-        Err(_) => -1
+fn regular_bytes(path: StrView) -> Result<i64, Errno>
+    let st: Stat = lstat(path)?
+    Ok(if st.is_file() then st.byte_size() else 0)
 ```
 
 **Directory entries**:

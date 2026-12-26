@@ -19,6 +19,7 @@
 # abstractions in other ritzlib modules when available.
 
 import ritzlib.harland.abi { FileKind, Timespec }
+import ritzlib.option { Option }
 
 # ============================================================================
 # Raw syscall interface
@@ -1293,6 +1294,58 @@ const PERM_BITS: u32 = 4095  # 07777
 pub fn kind_perm_mode(kind: FileKind, perm: u32) -> i32
     kind_type_mode(kind) | (perm & PERM_BITS) as i32
 
+# What a file is. Stat.kind reports it on both targets: Linux names it by
+# its type bits, Harland by its FileKind.
+pub enum StatKind
+    File
+    Dir
+    Symlink
+    CharDevice      # a terminal, a console, the null device
+    BlockDevice
+    Fifo            # a pipe
+    Socket
+    Unknown         # type bits no kind above names
+
+# The kind Linux's type bits in `mode` name.
+pub fn stat_kind_of_mode(mode: i32) -> StatKind
+    match mode & S_IFMT
+        S_IFREG => StatKind.File
+        S_IFDIR => StatKind.Dir
+        S_IFLNK => StatKind.Symlink
+        S_IFCHR => StatKind.CharDevice
+        S_IFBLK => StatKind.BlockDevice
+        S_IFIFO => StatKind.Fifo
+        S_IFSOCK => StatKind.Socket
+        _ => StatKind.Unknown
+
+# The kind a Harland FileKind is.
+pub fn stat_kind_of(kind: FileKind) -> StatKind
+    match kind
+        File => StatKind.File
+        Dir => StatKind.Dir
+        Symlink => StatKind.Symlink
+        Console | Pty | Null => StatKind.CharDevice
+        Pipe => StatKind.Fifo
+        None => StatKind.Unknown
+
+# Which file a name leads to: two names with equal ids are one file, so a
+# copy or an archive that meets the second keeps it a hard link.
+pub struct FileId
+    device: i64         # the file system: Linux's st_dev, Harland's dataset
+    inode: i64          # the file within it
+
+impl FileId
+    # True when both name one file.
+    pub fn same(self: @FileId, other: @FileId) -> bool
+        self.device == other.device and self.inode == other.inode
+
+# A FileId, or None for an inode of 0: a namespace that has not numbered
+# its files gives every file that id, so it identifies none of them.
+pub fn file_id(device: i64, inode: i64) -> Option<FileId>
+    if inode == 0
+        return None
+    Some(FileId { device: device, inode: inode })
+
 const BLOCK_BYTES: u64 = 512
 
 # 512-byte blocks that hold `size`, rounded up.
@@ -1415,13 +1468,17 @@ impl Stat
     pub fn io_block(self: @Stat) -> i64
         self.st_blksize
 
+    # What the file is, from its type bits.
+    pub fn kind(self: @Stat) -> StatKind
+        stat_kind_of_mode(self.st_mode)
+
     # Owner user id.
-    pub fn owner_id(self: @Stat) -> i32
-        self.st_uid
+    pub fn owner_id(self: @Stat) -> Option<i32>
+        Some(self.st_uid)
 
     # Owner group id.
-    pub fn group_id(self: @Stat) -> i32
-        self.st_gid
+    pub fn group_id(self: @Stat) -> Option<i32>
+        Some(self.st_gid)
 
 # Harland's file record: the same fields, in the same order, as
 # ritzlib.harland.stat Stat. A console, a pipe, a pty and a directory
@@ -1498,13 +1555,57 @@ impl Stat
     pub fn io_block(self: @Stat) -> i64
         HARLAND_IO_BLOCK
 
-    # Harland has no user id.
-    pub fn owner_id(self: @Stat) -> i32
-        0 as i32
+    # What the file is, from its FileKind.
+    pub fn kind(self: @Stat) -> StatKind
+        stat_kind_of(self.kind)
 
-    # Harland has no group id.
-    pub fn group_id(self: @Stat) -> i32
-        0 as i32
+    # None: a Harland file has no owner.
+    pub fn owner_id(self: @Stat) -> Option<i32>
+        None
+
+    # None: a Harland file has no group.
+    pub fn group_id(self: @Stat) -> Option<i32>
+        None
+
+# The reads that are the same on both targets, through the methods above.
+impl Stat
+    # True for a directory.
+    pub fn is_dir(self: @Stat) -> bool
+        match self.kind()
+            Dir => true
+            _ => false
+
+    # True for a regular file.
+    pub fn is_file(self: @Stat) -> bool
+        match self.kind()
+            File => true
+            _ => false
+
+    # True for a symbolic link (only lstat reports one).
+    pub fn is_symlink(self: @Stat) -> bool
+        match self.kind()
+            Symlink => true
+            _ => false
+
+    # The 07777 bits: set-id, sticky and rwx for owner, group and other.
+    # Harland records them as the file was made and enforces none.
+    pub fn permissions(self: @Stat) -> u32
+        (self.type_mode() as u32) & PERM_BITS
+
+    # Which file this is, for hard-link detection. None when the file
+    # system has not numbered its files (a Harland inode of 0).
+    pub fn id(self: @Stat) -> Option<FileId>
+        file_id(self.device(), self.inode())
+
+    # True when `self` and `other` are one file under two names. False when
+    # either has no id: a file nobody numbered matches nothing.
+    pub fn same_file(self: @Stat, other: @Stat) -> bool
+        match self.id()
+            Some(mine) =>
+                match other.id()
+                    Some(theirs) => mine.same(@theirs)
+                    None => false
+            None => false
 
 # standard-exempt: raw-ptr-param: stat(2) syscall ABI
 # Stat wrapper functions that take typed Stat pointer
