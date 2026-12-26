@@ -283,7 +283,7 @@ PTRS_ROWS = {
     "store": ("    w[0][1] = 7\n    return *(v.data + 1)\n", 7),
     "plus_equals": ("    w[0][1] += 2\n    return *(v.data + 1)\n", 22),
     "address": ("    let q = @w[0][1]\n    return *q\n", 20),
-    "array_store": ("    var a: [2]VP\n    a[1] = @v\n    a[1][1] = 7\n    return *(v.data + 1) + a[1][0]\n", 17),
+    "array_store": ("    var a: [2]VP = [@v; 2]\n    a[1] = @v\n    a[1][1] = 7\n    return *(v.data + 1) + a[1][0]\n", 17),
 }
 
 

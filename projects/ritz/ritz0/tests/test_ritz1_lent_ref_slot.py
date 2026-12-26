@@ -695,7 +695,7 @@ fn bounds(region: @Region) -> Rect
     b
 
 pub fn main() -> i32
-    var r: Region
+    var r: Region = Region {}
     r.rects[0] = Rect { x: 1, w: 1 }
     r.rects[1] = Rect { x: 3, w: 2 }
     let b: Rect = bounds(@r)

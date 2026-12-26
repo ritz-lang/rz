@@ -38,6 +38,7 @@ import test_ritz1_for_header as for_header
 import test_table_rows as table_rows
 from test_table_rows import ALL, Refused, Row, Run, Whole
 from test_ritz1_struct_array_ptr_copy import not_a_struct
+from zero_init import zero
 
 pytestmark = pytest.mark.integration
 
@@ -77,7 +78,7 @@ def _program(kind: str, position: str) -> str:
     around, arg, _ = KINDS[kind]
     elem, body, ret = POSITIONS[position]
     if elem == "S":
-        fill = "    var a: [3]S\n    a[0].y = 10\n    a[1].y = 20\n    a[2].y = 30\n"
+        fill = "    var a: [3]S = [S {}; 3]\n    a[0].y = 10\n    a[1].y = 20\n    a[2].y = 30\n"
     else:
         fill = "    var a: [3]i32 = [10, 20, 30]\n"
     if arg.endswith("q"):
@@ -188,7 +189,7 @@ def _array_field(where: str, elem: str) -> Refused:
     else:
         # A `**[3]*W` local names W off its type_name, as `@*` does.
         around = "**" if where == "ptr_ptr_local" else "@*"
-        program = (W + f"pub fn main() -> i32\n    var a: [3]{elem}\n    var q: *[3]{elem} = @a\n"
+        program = (W + f"pub fn main() -> i32\n    var a: [3]{elem} = {zero(f'[3]{elem}')}\n    var q: *[3]{elem} = @a\n"
                    + f"    let r: {around}[3]{elem} = @q\n    return (*r).v as i32\n")
     array = f"[3]{elem}" if where == "borrow" else f"*[3]{elem}"
     return Refused(program, Whole(not_a_struct("this", array, "v")))

@@ -29,6 +29,10 @@ import let_rules
 import ref_rules
 from emitter.common import EmitError
 
+# A `[v; N]` longer than this is filled where it lands, never built as a
+# value: loading and storing a huge array crashes LLVM's SelectionDAG.
+LARGE_ARRAY_FILL = 64
+
 
 class StmtEmitter:
     """Statement emission for `LLVMEmitter`; mixed in ahead of its other bases."""
@@ -226,7 +230,7 @@ class StmtEmitter:
                 self._refuse_string_literal(stmt.value)
             # Special case: large array fill - initialize alloca directly with memset
             # This avoids loading/storing huge arrays which crashes LLVM SelectionDAG
-            elif isinstance(stmt.value, rast.ArrayFill) and stmt.value.count > 64:
+            elif isinstance(stmt.value, rast.ArrayFill) and stmt.value.count > LARGE_ARRAY_FILL:
                 self._emit_array_fill_to_alloca(stmt.value, alloca, ty, stmt.type)
             # a large struct literal is built in the new var.
             elif self._emit_large_lit_into(stmt.value, alloca):
@@ -740,6 +744,8 @@ class StmtEmitter:
             val = self._emit_assign_value(stmt, target_enum, target_slot)
             self.builder.store_fresh(val, field_ptr)
             return None
+        if self._fill_field_in_place(stmt, struct_ptr):
+            return None
         # The place is addressed: now `v` (LARB R61).
         val = self._emit_assign_value(stmt, target_enum, target_slot)
         if self._assign_tuple_element(stmt, struct_ptr, val):
@@ -762,6 +768,32 @@ class StmtEmitter:
         else:
             raise self._err(f"Cannot assign field on non-struct pointer: {pointee_type}")
         return None
+
+    def _fill_field_in_place(self, stmt: rast.AssignStmt, struct_ptr: ir.Value) -> bool:
+        """`x.f = [v; N]`, N large, filled where the field is, as a `var` is:
+        no array-sized temporary on the stack. An async fn's locals are
+        fields of its future, so its `var buf: [N]T = [0; N]` lands here.
+        Only for elements that are copied, so no old value needs a drop;
+        False (emitting nothing) otherwise."""
+        value = stmt.value
+        pointee = struct_ptr.type.pointee
+        if (not isinstance(value, rast.ArrayFill) or value.count <= LARGE_ARRAY_FILL
+                or not isinstance(pointee, ir.BaseStructType)
+                or getattr(stmt, 'live_flag', None) is not None):
+            return False
+        struct_name = self._get_struct_name_from_type(pointee)
+        if not struct_name:
+            return False
+        idx = self._get_struct_field_index(struct_name, stmt.target.field)
+        _, field_type = self.struct_fields[struct_name][idx]
+        field_llvm_type = self._ritz_type_to_llvm(field_type)
+        if (not isinstance(field_llvm_type, ir.ArrayType)
+                or field_llvm_type.count != value.count
+                or self.move_types.is_move_only(field_type)):
+            return False
+        field_ptr = self.builder.gep(struct_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
+        self._emit_array_fill_to_alloca(value, field_ptr, field_llvm_type, field_type)
+        return True
 
     def _store_owned_local(self, live: rast.Expr, place: ir.Value, ty: rast.Type,
                            val: ir.Value, stmt: Union[rast.AssignStmt, rast.AssignExpr]) -> None:

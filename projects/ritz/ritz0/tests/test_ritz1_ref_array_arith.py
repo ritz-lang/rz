@@ -21,6 +21,7 @@ a wrong stride or a wrong base reads something else.  ritz0 is the oracle.
 import pytest
 
 from test_ritz1_array_ptr_element import COMPILERS, run_with  # noqa: F401  (fixture)
+from zero_init import zero
 
 _S = "struct S\n    a: i32\n    b: i32\n\n"
 
@@ -62,10 +63,10 @@ HOLDERS = {
 def _fill(elem: str, flat: bool) -> str:
     t, store, _ = ELEMS[elem]
     if flat:
-        out = f"    var x: [3]{t}\n"
+        out = f"    var x: [3]{t} = {zero(f'[3]{t}')}\n"
         cells = [(f"[{j}]", VALUES[0] if j == 1 else 1) for j in range(3)]
     else:
-        out = f"    var x: [2][3]{t}\n"
+        out = f"    var x: [2][3]{t} = {zero(f'[2][3]{t}')}\n"
         cells = [(f"[{i}][{j}]", VALUES[i] if j == 1 else 1)
                  for i in range(2) for j in range(3)]
     for at, v in cells:

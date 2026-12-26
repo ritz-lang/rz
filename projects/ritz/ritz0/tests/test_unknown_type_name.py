@@ -290,7 +290,7 @@ KNOWN = (
     # Values the grammar first tries as types: a tuple's element, a slice's.
     "fn cmp_casts(a: i32, b: i32) -> bool\n    (a as i64) < (b as i64)\n\n"
     "const LEN: i64 = 4\n\n"
-    "fn sized() -> i32\n    var b: [LEN]u8\n    b[0] = 0\n    b[0] as i32\n\n"
+    "fn sized() -> i32\n    var b: [LEN]u8 = [0; LEN]\n    b[0] = 1\n    b[0] as i32\n\n"
     # A generic's own name, declared, built in or imported.
     "fn built(a: Span<u8>, o: Option<i32>, r: Result<i32, i32>, x: Opt<i32>) -> i64\n"
     "    a.len\n\n"

@@ -519,6 +519,9 @@ struct Outer
     x: u8
     p: P
 
+struct Pairs
+    arr: [2]P
+
 var g: P
 
 fn via_ptr(q: *P) -> u64
@@ -528,16 +531,16 @@ fn via_ptr(q: *P) -> u64
 fn main() -> i32
     var p: P
     var o: Outer
-    var arr: [2]P
+    var s: Pairs = Pairs {}
     p.b = 5
     p.c = 6
     p.b += 1
     o.p.b = 7
     o.p.inner.y = 8
     p.inner.x = 9
-    arr[1].b = 10
+    s.arr[1].b = 10
     g.b = 11
-    let r: u64 = p.b + p.c as u64 + o.p.b + o.p.inner.y + p.inner.x as u64 + arr[1].b + g.b + via_ptr(@p)
+    let r: u64 = p.b + p.c as u64 + o.p.b + o.p.inner.y + p.inner.x as u64 + s.arr[1].b + g.b + via_ptr(@p)
     if r != 6 + 6 + 7 + 8 + 9 + 10 + 11 + 7
         return 1
     42
@@ -639,7 +642,7 @@ struct Pair<T>
 
 # The array stride and sizeof (which parses since AGAST #3268) agree.
 fn main() -> i32
-    var arr: [2]Pair<u64>
+    var arr: [2]Pair<u64> = [Pair<u64> {}; 2]
     arr[1].tag = 1
     arr[1].val = 41
     if @arr[1] as i64 - @arr[0] as i64 != 9

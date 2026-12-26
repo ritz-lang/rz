@@ -50,6 +50,7 @@ from array_rules import ref_arith
 from ref_rules import REF_TO_OTHER_TYPE
 from ritz0_inproc import run_ritz0
 from test_table_rows import ALL, Row, Run
+from zero_init import zero
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
@@ -102,7 +103,7 @@ def _table() -> dict:
             head + f"struct H\n    a: i64\n    f: {t}\n    b: i64\n\n"
             + main + f"    var h: H\n    h.f = {init}\n    w(h.f{extra})\n    return {rd('h.f')}\n")
         programs[f"{name}_element"] = (
-            head + main + f"    var a: [3]{t}\n    {start}\n    w(a[1]{extra})\n"
+            head + main + f"    var a: [3]{t} = {zero(f'[3]{t}')}\n    {start}\n    w(a[1]{extra})\n"
             f"    return {rd('a[1]')}\n")
         programs[f"{name}_deref_pointer"] = (
             head + main + f"    var v: {t} = {init}\n    let p: *{t} = @v\n    w(*p{extra})\n"
@@ -231,12 +232,12 @@ ROUTES = {
                             "pub fn main() -> i32\n    var a: [3]i32 = [1, 1, 1]\n    w(a[next()])\n"
                             "    return a[1] + calls - 1\n",
     "nested_array": "fn w(a:& [2][3]i32)\n    a[1][2] = 3\n\n"
-                    "pub fn main() -> i32\n    var a: [2][3]i32\n    a[1][2] = 1\n    w(a)\n"
+                    "pub fn main() -> i32\n    var a: [2][3]i32 = [ [0; 3]; 2]\n    a[1][2] = 1\n    w(a)\n"
                     "    return a[1][2]\n",
     "element_of_a_field": INT_WRITER + "struct H\n    a: i64\n    f: [3]i32\n\n"
                           "pub fn main() -> i32\n    var h: H\n    h.f[1] = 1\n    w(h.f[1])\n"
                           "    return h.f[1]\n",
-    "field_of_an_element": INT_WRITER + C + "pub fn main() -> i32\n    var a: [2]C\n"
+    "field_of_an_element": INT_WRITER + C + "pub fn main() -> i32\n    var a: [2]C = [C {}; 2]\n"
                            "    a[1].x = 1\n    w(a[1].x)\n    return a[1].x\n",
     "element_through_pointer": INT_WRITER + "pub fn main() -> i32\n"
                                "    var a: [3]i32 = [1, 1, 1]\n    let p: *i32 = @a[0]\n"
@@ -341,7 +342,7 @@ POINTER_FAMILY = {
                      "pub fn main() -> i32\n    var n: i32 = 1\n    var h: H\n    h.p = @n\n"
                      "    w(h.p)\n    return n\n",
     "pointer_element": INT_WRITER + "pub fn main() -> i32\n    var n: i32 = 1\n"
-                       "    var a: [2]*i32\n    a[1] = @n\n    w(a[1])\n    return n\n",
+                       "    var a: [2]*i32 = [null; 2]\n    a[1] = @n\n    w(a[1])\n    return n\n",
     "pointer_call": INT_WRITER + "fn id(p: *i32) -> *i32\n    return p\n\n"
                     "pub fn main() -> i32\n    var n: i32 = 1\n    w(id(@n))\n    return n\n",
     "reference_call": INT_WRITER + "fn id(p: @&i32) -> @&i32\n    return p\n\n"
@@ -434,7 +435,7 @@ SHARED_PLACES = {
     "inferred_deref_of_a_copied_param": (INT_WRITER, "fn go(r: @i32)\n    let q = r\n    w(*q)\n\n"),
     "inferred_struct_deref": ("fn w(r:& C)\n    r.x = 3\n\n" + C,
                               "fn go()\n    var c: C = C { x: 1, y: 0 }\n    let p = @c\n    w(*p)\n\n"),
-    "inferred_element": (INT_WRITER + C, "fn go()\n    var a: [2]C\n    let p = @a[1]\n    w(p.x)\n\n"),
+    "inferred_element": (INT_WRITER + C, "fn go()\n    var a: [2]C = [C {}; 2]\n    let p = @a[1]\n    w(p.x)\n\n"),
 }
 # An un-annotated `@&` local is an `@&T`, a scalar one too. All legal under R1.
 INFERRED_MUT = {
@@ -627,21 +628,21 @@ INFERRED_REFS = {
     "shared_read": (CM + "    let p = @c\n    return p.x + p.get() + rd(p)\n", 3),
     "shared_write": (CM + "    let p = @c\n    p.x = 3\n    return c.x\n", WRITE_SHARED),
     "shared_copy_write": (CM + "    let p = @c\n    let q = p\n    q.x = 3\n    return c.x\n", WRITE_SHARED),
-    "shared_element_write": (CM + "    var a: [2]C\n    let p = @a[1]\n    p.x = 3\n    return 0\n", WRITE_SHARED),
+    "shared_element_write": (CM + "    var a: [2]C = [C {}; 2]\n    let p = @a[1]\n    p.x = 3\n    return 0\n", WRITE_SHARED),
     "shared_method": (CM + "    let p = @c\n    p.set()\n    return c.x\n", NOT_MUT),
     "shared_into_mut_ref": (CM + "    let p = @c\n    rm(p)\n    return c.x\n", NOT_MUT),
     "shared_into_raw": (CM + "    let p = @c\n    rp(p)\n    return c.x\n", 3),
-    "shared_arith": (CM + "    var a: [2]C\n    a[1].x = 3\n    let p = @a[0]\n    let q = p + 1\n    return q.x\n",
+    "shared_arith": (CM + "    var a: [2]C = [C {}; 2]\n    a[1].x = 3\n    let p = @a[0]\n    let q = p + 1\n    return q.x\n",
                      ref_arith("+", "C")),
-    "shared_cast_arith": (CM + "    var a: [2]C\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 1\n"
+    "shared_cast_arith": (CM + "    var a: [2]C = [C {}; 2]\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 1\n"
                           "    return q.x\n", 3),
     # `+ 2 - 1` reads its pointee down the chain to the cast.
-    "shared_cast_arith_chain": (CM + "    var a: [2]C\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 2 - 1\n"
+    "shared_cast_arith_chain": (CM + "    var a: [2]C = [C {}; 2]\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 2 - 1\n"
                                 "    return q.x\n", 3),
     "mut_write": (CM + "    let p = @&c\n    p.x = 3\n    return c.x\n", 3),
     "mut_method": (CM + "    let p = @&c\n    let q = p\n    q.set()\n    return c.x\n", 3),
     "mut_into_mut_ref": (CM + "    let p = @&c\n    rm(p)\n    return c.x\n", 3),
-    "mut_arith": (CM + "    var a: [2]C\n    a[0].x = 3\n    let p = @&a[1]\n    let q = p\n    let r = q - 1\n    return r.x\n",
+    "mut_arith": (CM + "    var a: [2]C = [C {}; 2]\n    a[0].x = 3\n    let p = @&a[1]\n    let q = p\n    let r = q - 1\n    return r.x\n",
                   ref_arith("-", "C")),
     "scalar_arith": ("pub fn main() -> i32\n    var n: i32 = 1\n    let p = @n\n    let q = p + 1\n    return 3\n",
                      ref_arith("+", "i32")),

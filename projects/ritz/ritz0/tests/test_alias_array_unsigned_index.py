@@ -2,7 +2,7 @@
 
     type A = [4]u8
 
-    var b: A
+    var b: A = [0; 4]
     b[3] = 200
     if b[3] != 200      # ritz0: sext i8 -> -56, so this was true
         return 1
@@ -34,17 +34,17 @@ TYPES = {
 # `{t}` is the element type.  `f` fills elements 0..2 of `{e}` with 1, {v}, 2.
 SOURCES = {
     # The ticket's program: a local of the alias type.
-    "local": ("type A = [3]{t}\n\n", "fn f() -> i32\n    var b: A\n{FILL}", "b"),
+    "local": ("type A = [3]{t}\n\n", "fn f() -> i32\n    var b: A = [0; 3]\n{FILL}", "b"),
     # A parameter of the alias type.
     "param": ("type A = [3]{t}\n\nfn g(b: A) -> i32\n{CHECKS}\n",
-              "fn f() -> i32\n    var c: A\n{FILL_C}    return g(c)\n", None),
+              "fn f() -> i32\n    var c: A = [0; 3]\n{FILL_C}    return g(c)\n", None),
     # A global of the alias type.
     "global": ("type A = [3]{t}\n\nvar G: A\n\n", "fn f() -> i32\n{FILL_G}", "G"),
     # A struct field of the alias type: `h.b[1]`.
     "field": ("type A = [3]{t}\n\nstruct H\n    n: i64\n    b: A\n\n",
-              "fn f() -> i32\n    var h: H\n{FILL_H}", "h.b"),
+              "fn f() -> i32\n    var h: H = H {}\n{FILL_H}", "h.b"),
     # An alias of the alias: resolution has to follow the chain.
-    "alias_of_alias": ("type A0 = [3]{t}\ntype A = A0\n\n", "fn f() -> i32\n    var b: A\n{FILL}", "b"),
+    "alias_of_alias": ("type A0 = [3]{t}\ntype A = A0\n\n", "fn f() -> i32\n    var b: A = [0; 3]\n{FILL}", "b"),
 }
 
 _CHECKS = """\
@@ -92,7 +92,7 @@ def test_an_aliased_unsigned_array_reads_unsigned(tmp_path, compiler, source, ty
 def test_an_aliased_signed_array_still_reads_signed(tmp_path, compiler):
     """i8 through the same alias still sign-extends: -55 stays -55."""
     program = (
-        "type A = [3]i8\n\npub fn main() -> i32\n    var b: A\n    b[1] = -55\n"
+        "type A = [3]i8\n\npub fn main() -> i32\n    var b: A = [0; 3]\n    b[1] = -55\n"
         "    if b[1] != -55\n        return 1\n"
         "    if b[1] >= 0\n        return 2\n"
         "    if (b[1] as i64) != -55\n        return 3\n"

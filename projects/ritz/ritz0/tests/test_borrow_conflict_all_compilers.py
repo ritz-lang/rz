@@ -200,7 +200,7 @@ struct H
 
 pub fn main() -> i32
     var vs: Vec<H> = vec_new<H>()
-    var h: H
+    var h: H = H {}
     h.a[2] = 4
     vs.push(h)
 """

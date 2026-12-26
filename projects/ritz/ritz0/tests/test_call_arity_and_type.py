@@ -265,13 +265,13 @@ LEGAL = {
     "vec_into_span": ("    var v: Vec<i32> = vec_new<i32>()\n" + "    v.push(1)\n" * 7
                       + "    return span_len(@v) as i32"),
     "array_into_span": "    var a: [7]i32\n    return span_len(@a) as i32",
-    "array_into_strview": "    var b: [7]u8\n    return sv(b) as i32",
-    "array_addr_into_strview": "    var b: [7]u8\n    return sv(@b) as i32",
+    "array_into_strview": "    var b: [7]u8 = [0; 7]\n    return sv(b) as i32",
+    "array_addr_into_strview": "    var b: [7]u8 = [0; 7]\n    return sv(@b) as i32",
     # ritz0 makes a StrView of a `*[N]u8` local, param or field:
     # ritz1 passed the pointer's i64 where the %StrView goes, and clang refused.
-    "array_pointer_into_strview": "    var b: [7]u8\n    let pb: *[7]u8 = @b\n    return sv(pb) as i32",
-    "array_pointer_param_into_strview": "    var b: [7]u8\n    return sv_of(@b) as i32",
-    "array_pointer_field_into_strview": "    var b: [7]u8\n    let h = B { pb: @b }\n    return sv(h.pb) as i32",
+    "array_pointer_into_strview": "    var b: [7]u8 = [0; 7]\n    let pb: *[7]u8 = @b\n    return sv(pb) as i32",
+    "array_pointer_param_into_strview": "    var b: [7]u8 = [0; 7]\n    return sv_of(@b) as i32",
+    "array_pointer_field_into_strview": "    var b: [7]u8 = [0; 7]\n    let h = B { pb: @b }\n    return sv(h.pb) as i32",
 }
 
 

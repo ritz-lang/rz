@@ -155,7 +155,7 @@ fn main() -> i32
 
 IF_BOOL_INDEX = """\
 fn main() -> i32
-    var a: [2]bool
+    var a: [2]bool = [false; 2]
     a[0] = true
     if a[0]
         return 7

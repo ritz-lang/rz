@@ -66,7 +66,7 @@ pub fn main() -> i32
     buf[1] = false
     buf[2] = false
     buf[3] = false
-    var a: A
+    var a: A = A {}
     a.b.data = @buf[0]
     a.b.data[2] = true
     if buf[2] and not buf[1] and not buf[3] and not buf[0] and a.b.data[2]
@@ -175,7 +175,7 @@ pub fn main() -> i32
     # A local array loop write / read / flip keeps every element.
     "local_array_rw": """\
 pub fn main() -> i32
-    var a: [5]bool
+    var a: [5]bool = [false; 5]
     var i: i64 = 0
     while i < 5
         a[i] = i % 2 == 1

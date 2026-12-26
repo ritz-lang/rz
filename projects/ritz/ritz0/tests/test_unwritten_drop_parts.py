@@ -19,10 +19,13 @@ Each run row dirties the stack first (0xAA, as nexus test/test_page_cache.ritz
 does), so a drop of an unwritten part counts in BAD and the row fails
 deterministically on a compiler without the rule.  A run row exits with the
 number of drops, or 200 + BAD.
+
+The same tables run test_read_before_write_rows.py's rows: the reads of parts
+with no drop glue.
 """
 
 import pytest
-
+import test_read_before_write_rows
 from test_ref_into_value import COMPILERS
 from test_table_rows import assert_refusals, assert_runs
 
@@ -215,10 +218,12 @@ REFUSALS = {
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_written_part_drops_once(compiler, tmp_path):
-    assert_runs(compiler, tmp_path, {k: (_run(b), n) for k, (b, n) in RUNS.items()})
+def test_a_part_written_on_every_path_reads_and_drops_once(compiler, tmp_path):
+    assert_runs(compiler, tmp_path,
+                {k: (_run(b), n) for k, (b, n) in RUNS.items()} | test_read_before_write_rows.legal_rows())
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_unwritten_part_is_refused(compiler, tmp_path):
-    assert_refusals(compiler, tmp_path, REFUSALS)
+    assert_refusals(compiler, tmp_path, REFUSALS | test_read_before_write_rows.refused_rows(),
+                    gaps=test_read_before_write_rows.refused_gaps(compiler))

@@ -167,7 +167,7 @@ RITZ1_EXTRA_REJECTED.update({
     "unannotated_local_of_literal": ("var a = 5\n    let n: i32 = a", None),
     "unannotated_local_if_literal_arm": (
         "let a = if x > 0\n        x\n    else\n        0\n    let n: i32 = a", None),
-    "index_of_i64_array":  ("var a: [4]i64\n    let n: i32 = a[0]", None),
+    "index_of_i64_array":  ("var a: [4]i64 = [0; 4]\n    let n: i32 = a[0]", None),
     "index_through_i64_pointer": ("let n: i32 = p[0]", _P + ", p: *i64"),
     "deref_of_i64_pointer": ("let n: i32 = *p", _P + ", p: *i64"),
     "method_returning_i64": ("let n: i32 = s.wide()", _P + ", s: *S", _DECLS),
@@ -188,7 +188,7 @@ RITZ1_EXTRA_ACCEPTED = {
     "unannotated_local_match_literal_arm": (
         "let a = match o\n        Gray => x\n        RGB => 0\n        BGR => 1\n"
         "    let n: i32 = a", None),
-    "index_of_i32_array":  ("var a: [4]i32\n    let n: i32 = a[0]", None),
+    "index_of_i32_array":  ("var a: [4]i32 = [0; 4]\n    let n: i32 = a[0]", None),
     "index_through_u8_pointer": ("let n: u8 = p[0]", _P + ", p: *u8"),
     "deref_of_i32_pointer": ("let n: i32 = *p", _P + ", p: *i32"),
     "method_returning_i32": ("let n: i32 = s.narrow()", _P + ", s: *S", _DECLS),

@@ -102,18 +102,18 @@ impl DerefMut for W
 
 fn rs() -> S
     seq = seq * 10 + 2
-    var t: S
+    var t: S = S {}
     t.x = 5
     return t
 
 pub fn main() -> i32
     var s: S
     var x: i32 = 0
-    var a: [3]i32
+    var a: [3]i32 = [0; 3]
     var ps: [2]*S = [@s, @s]
-    var g: Grid
-    var w: W
-    var kd: Keyed
+    var g: Grid = Grid {}
+    var w: W = W {}
+    var kd: Keyed = Keyed {}
     let o: Option<i32> = Some(1)
 """
 

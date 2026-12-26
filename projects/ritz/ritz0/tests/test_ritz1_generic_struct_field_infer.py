@@ -37,7 +37,7 @@ fn size<T>(x: T) -> i64
 PROGRAMS = {
     # The briefing's program: a struct T through a generic-struct local.
     "struct_field": (
-        "    var b: Bag<Nope>\n"
+        "    var b: Bag<Nope> = Bag<Nope> {}\n"
         "    b.v.a = 1\n"
         "    if total(@b.v) != 16\n"
         "        return 1\n"
@@ -45,7 +45,7 @@ PROGRAMS = {
     ),
     # A primitive T, by value and by reference.
     "prim_field": (
-        "    var b: Bag<i32>\n"
+        "    var b: Bag<i32> = Bag<i32> {}\n"
         "    b.v = 7\n"
         "    if size(b.v) != 4 or total(@b.v) != 4\n"
         "        return 1\n"
@@ -53,7 +53,7 @@ PROGRAMS = {
     ),
     # A two-param generic: each field takes its own param's arg.
     "two_param": (
-        "    var p: Pair<u8, Nope>\n"
+        "    var p: Pair<u8, Nope> = Pair<u8, Nope> {}\n"
         "    p.k = 1\n"
         "    if total(@p.v) != 16 or size(p.k) != 1\n"
         "        return 1\n"

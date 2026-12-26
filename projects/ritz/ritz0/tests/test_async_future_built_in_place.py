@@ -43,20 +43,20 @@ fn tick() -> Option<i32>
     Some(1)
 
 async fn leaf(seed: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[0] = seed as u8
     buf[65535] = 2
     let t: i32 = await tick()
     t + (buf[0] as i32) + (buf[65535] as i32)
 
 async fn middle(seed: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[7] = 1
     let a: i32 = await leaf(seed)
     a + (buf[7] as i32)
 
 async fn root(seed: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[9] = 1
     let a: i32 = await middle(seed)
     a + (buf[9] as i32)

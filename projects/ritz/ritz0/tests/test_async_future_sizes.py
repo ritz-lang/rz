@@ -33,7 +33,7 @@ fn tick() -> Option<i32>
     Some(1)
 
 async fn leaf() -> i32
-    var buf: [256]u8
+    var buf: [256]u8 = [0; 256]
     buf[0] = 1
     let t: i32 = await tick()
     t + (buf[0] as i32)

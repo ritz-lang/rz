@@ -89,7 +89,7 @@ struct Parking
     deadline: Option<Instant>
 
 struct Spawned
-    f: @&Future
+    f: Option<@&Future>         # None while the slot holds no task
     state: TaskState
     parking: Parking
     polling: bool               # its poll is on the stack: no one else may poll it
@@ -146,6 +146,13 @@ fn cannot_wait(why: TaskRunError)
 
 fn no_parking() -> Parking
     Parking { on: Awaited.Nothing, deadline: None }
+
+# A slot that holds no task.
+fn idle_slot() -> Spawned
+    Spawned {
+        f: None, state: TaskState.Idle, parking: no_parking(), polling: false, stood: false,
+        uses: 0, joiner: None, passed_over: false, turn_given: false
+    }
 
 fn is_outside(parking: @Parking) -> bool
     match parking.on
@@ -596,13 +603,11 @@ struct Watched
 
 impl Watched
     fn nothing() -> Watched
-        var watched: Watched
-        watched.count = 0
-        watched.soonest = None
-        watched.wakeable = false
-        watched.outside = false
-        watched.turns = false
-        watched
+        Watched {
+            fds: [PollFd { fd: 0, events: 0, revents: 0 }; WAIT_FDS_MAX],
+            ends: [0; SPAWN_MAX_TASKS],
+            count: 0, soonest: None, wakeable: false, outside: false, turns: false
+        }
 
     fn list(self: @&Watched, entry: PollFd)
         self.fds[self.count] = PollFd { fd: entry.fd, events: entry.events, revents: 0 }
@@ -647,19 +652,7 @@ impl Watched
 impl Runtime
     # A runtime with no tasks.
     pub fn new() -> Runtime
-        var rt: Runtime
-        rt.unfinished = 0
-        rt.running = NO_TASK
-        for i in 0..SPAWN_MAX_TASKS
-            rt.tasks[i].state = TaskState.Idle
-            rt.tasks[i].parking = no_parking()
-            rt.tasks[i].uses = 0
-            rt.tasks[i].joiner = None
-            rt.tasks[i].polling = false
-            rt.tasks[i].stood = false
-            rt.tasks[i].passed_over = false
-            rt.tasks[i].turn_given = false
-        rt
+        Runtime { tasks: [idle_slot(); SPAWN_MAX_TASKS], unfinished: 0, running: NO_TASK }
 
     # How many spawned tasks have not finished.
     pub fn task_count(self: @Runtime) -> i32
@@ -698,7 +691,7 @@ impl Runtime
     fn add(self: @&Runtime, f: @&Future) -> i32
         for i in 0..SPAWN_MAX_TASKS
             if is_idle(@self.tasks[i])
-                self.tasks[i].f = f
+                self.tasks[i].f = Some(f)
                 self.tasks[i].parking = no_parking()
                 self.tasks[i].joiner = None
                 self.tasks[i].polling = false
@@ -746,7 +739,9 @@ impl Runtime
         self.tasks[slot].polling = true
         self.tasks[slot].stood = false
         self.running = slot
-        let finished: bool = future_poll(self.tasks[slot].f)
+        let finished: bool = match self.tasks[slot].f
+            Some(f) => future_poll(f)
+            None => unreachable("a due task holds its future")
         self.running = outer
         self.tasks[slot].polling = false
         if finished
