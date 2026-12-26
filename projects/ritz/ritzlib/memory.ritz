@@ -178,7 +178,8 @@ pub fn secure_zero(dst: *u8, n: i64)
 # A proper malloc/free implementation with size classes.
 # - No need to track sizes when freeing
 # - Size class bins for common sizes (16-2048 bytes)
-# - Direct mmap for large allocations (>2048 bytes)
+# - Direct mmap for large allocations (>2048 bytes); a freed one of up to
+#   KEPT_PAGES_MAX pages stays mapped for the next of as many pages
 # - Free lists per size class for fast reuse
 
 const NUM_SIZE_CLASSES: i32 = 9
@@ -238,6 +239,20 @@ pub struct Heap
 
 # Global allocator instance
 var g_alloc: Heap
+
+# Freed large blocks of the global heap, still mapped: a program that frees
+# and takes blocks of a few pages in turn (a 16 KiB buffer a call) would
+# otherwise map, fault in and unmap each one. Kept only while the platform's
+# own page source is in place, so a kernel's or a test's source sees every
+# block mapped and unmapped, and PageSource.set gives every one back first.
+const KEPT_PAGES_MAX: i64 = 32
+const KEPT_BYTES_MAX: i64 = 8388608
+
+struct KeptLarge
+    by_pages: [KEPT_PAGES_MAX]*FreeNode   # [n - 1]: the blocks of n pages, chained
+    bytes: i64                # their total length
+
+var g_kept_large: KeptLarge
 
 # Blocks malloc has handed out; read by malloc_count.
 var g_malloc_count: u64 = 0
@@ -475,38 +490,14 @@ fn heap_use()
 pub fn malloc(size: i64) -> *u8
     if size <= 0
         return null
+    let class: i64 = get_size_class(size) as i64
+    if class < 0
+        return malloc_pages(size, false)
     heap_use()
 
     # The check is inline: alloc_init is a call, and malloc is the hot path.
     if g_alloc.initialized == 0
         alloc_init()
-
-    let class: i64 = get_size_class(size) as i64
-
-    if class < 0
-        # Large allocation - use mmap directly.
-        # The header holds 0 - mmap_size, where mmap_size is size + HEADER_SIZE
-        # rounded up to whole pages: malloc(8192) -> 8208 -> 3 pages -> -12288.
-        # A size near i64 max wraps mmap_size to <= 0 (ritz arithmetic wraps),
-        # which mmap rejects, so it fails as null below.  Every step wraps, by
-        # request (LARB R63).
-        let total_size: i64 = size +% HEADER_SIZE
-        # Round up to page size
-        let pages: i64 = (total_size +% MEM_PAGE_SIZE -% 1) / MEM_PAGE_SIZE
-        let mmap_size: i64 = pages *% MEM_PAGE_SIZE
-
-        let block: *u8 = page_map(mmap_size)
-        if mmap_failed(block)
-            out_of_memory(size)
-            return null
-
-        # Store negative size to indicate large block
-        let header: *BlockHeader = block as *BlockHeader
-        header.size_class = 0 - mmap_size
-        header.owner = null
-        g_malloc_count += 1
-
-        return block + HEADER_SIZE
 
     # Small allocation - use bins
     let small: *u8 = bin_alloc(@g_alloc.bins[class], class)
@@ -515,6 +506,67 @@ pub fn malloc(size: i64) -> *u8
         return null
     g_malloc_count += 1
     small
+
+# A block of `size` (> LARGE_THRESHOLD) bytes in whole pages of its own: a
+# kept one of as many pages, else a new mapping. The header holds
+# 0 - mmap_size, where mmap_size is size + HEADER_SIZE rounded up to whole
+# pages: malloc(8192) -> 8208 -> 3 pages -> -12288. A size near i64 max wraps
+# mmap_size to <= 0 (every step wraps, by request, LARB R63), which no list
+# keeps and mmap rejects, so it fails as null. `zeroed` zeroes a kept block;
+# the page source's are zero already.
+fn malloc_pages(size: i64, zeroed: bool) -> *u8
+    heap_use()
+    let total_size: i64 = size +% HEADER_SIZE
+    let pages: i64 = (total_size +% MEM_PAGE_SIZE -% 1) / MEM_PAGE_SIZE
+    let mmap_size: i64 = pages *% MEM_PAGE_SIZE
+    var block: *u8 = take_kept(pages)
+    if block != null
+        if zeroed
+            memzero(block, mmap_size)
+    else
+        block = page_map(mmap_size)
+        if mmap_failed(block)
+            out_of_memory(size)
+            return null
+    let header: *BlockHeader = block as *BlockHeader
+    header.size_class = 0 - mmap_size
+    header.owner = null
+    g_malloc_count += 1
+    return block + HEADER_SIZE
+
+# A kept block of `pages` pages, out of its list, or null when there is none.
+fn take_kept(pages: i64) -> *u8
+    if pages < 1 or pages > KEPT_PAGES_MAX
+        return null
+    let node: *FreeNode = g_kept_large.by_pages[pages - 1]
+    if node == null
+        return null
+    g_kept_large.by_pages[pages - 1] = node.next
+    g_kept_large.bytes -= pages * MEM_PAGE_SIZE
+    return node as *u8
+
+# Keep the freed large block of `len` bytes at `block` for reuse; false when
+# it must be unmapped: too large, the lists full, or a page source installed.
+fn keep_large(block: *u8, len: i64) -> bool
+    let pages: i64 = len / MEM_PAGE_SIZE
+    if g_page_source_installed or pages > KEPT_PAGES_MAX or g_kept_large.bytes + len > KEPT_BYTES_MAX
+        return false
+    let node: *FreeNode = block as *FreeNode
+    node.next = g_kept_large.by_pages[pages - 1]
+    g_kept_large.by_pages[pages - 1] = node
+    g_kept_large.bytes += len
+    return true
+
+# Unmap every kept block, to the platform's source that mapped it.
+fn release_kept()
+    for i in 0..KEPT_PAGES_MAX
+        var node: *FreeNode = g_kept_large.by_pages[i]
+        while node != null
+            let next: *FreeNode = node.next
+            ritz_platform_page_unmap(node as *u8, (i + 1) * MEM_PAGE_SIZE)
+            node = next
+        g_kept_large.by_pages[i] = null
+    g_kept_large.bytes = 0
 
 # How many blocks malloc has handed out in this process, calloc's and the
 # ones a moving realloc takes included. A refused request and free leave it
@@ -557,10 +609,10 @@ pub fn free(ptr: *u8)
     heap_use()
 
     if size_class < 0
-        # Large allocation - munmap
         let block: *u8 = (ptr as i64 - HEADER_SIZE) as *u8
         let mmap_size: i64 = 0 - size_class
-        page_unmap(block, mmap_size)
+        if not keep_large(block, mmap_size)
+            page_unmap(block, mmap_size)
         g_free_count += 1
         return
 
@@ -600,7 +652,7 @@ pub fn realloc(ptr: *u8, new_size: i64) -> *u8
     # Only a small block staying in its own bin is returned as-is. A large
     # (mmap) block always moves, whether it grows or shrinks: there is no
     # in-place mremap growth, so realloc(malloc(8192), 16384) is a new block
-    # and the old mapping is unmapped.
+    # and the old one is freed.
     let new_class: i32 = get_size_class(new_size)
     if new_class >= 0 and new_class == old_class as i32
         return ptr  # Fits in same class, no change needed
@@ -624,9 +676,10 @@ pub fn realloc(ptr: *u8, new_size: i64) -> *u8
 
 # Allocate and zero-initialize
 # Null when count * size does not fit an i64 (it would wrap),
-# or either is negative. A large block comes straight from the page source,
-# which hands out zeroed pages, so only a block from the bins is zeroed here:
-# a frame-sized buffer costs no pass over its memory.
+# or either is negative. A new large block comes straight from the page
+# source, which hands out zeroed pages, so only a block from the bins or a
+# kept large one is zeroed here: a frame-sized buffer costs no pass over its
+# memory.
 # standard-exempt: null-return: calloc(3) ABI: null is out-of-memory or an overflowing size, the allocator boundary itself
 pub fn calloc(count: i64, size: i64) -> *u8
     if count < 0 or size < 0
@@ -634,8 +687,10 @@ pub fn calloc(count: i64, size: i64) -> *u8
     if size != 0 and count > 9223372036854775807 / size
         return null
     let total: i64 = count * size
+    if total > LARGE_THRESHOLD
+        return malloc_pages(total, true)
     let ptr: *u8 = malloc(total)
-    if ptr != null and get_size_class(total) >= 0
+    if ptr != null
         memzero(ptr, total)
     return ptr
 
@@ -768,6 +823,7 @@ impl PageSource
     # Install `src` as the page source; returns the one it replaces.
     pub fn set(self: PageSource) -> PageSource
         let prev: PageSource = page_source_get()
+        release_kept()
         g_page_source = self
         g_page_source_installed = true
         return prev
