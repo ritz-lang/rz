@@ -20,6 +20,8 @@
 
 import ritzlib.harland.abi { FileKind, Timespec }
 import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.str { memset }
 
 # ============================================================================
 # Raw syscall interface
@@ -1964,17 +1966,147 @@ pub fn exit_process(status: i32)
 # import this module; it declares these `extern fn` and a hosted program gets
 # them here.  A freestanding program (a kernel) defines its own.
 
-# ritzlib.memory's default page source: zeroed read-write anonymous memory.
+# Freed page mappings the Linux hooks keep for their next mapping of as many
+# pages, so a program that frees and allocates blocks of a few pages in turn
+# does not fault in fresh pages for each. What is kept is the run of whole
+# pages the caller released, whatever mapping it was cut from: unmapping part
+# of a mapping and keeping that part both give up exactly that range, and only
+# it is handed out again. One thread: like ritzlib.memory's global heap, which
+# calls the hooks unlocked, it takes no lock. Harland has none of it: a
+# Harland process's pages come from the kernel's heap.
+
+[[target_os = "linux"]]
+const FREED_MAPPING_PAGE_BYTES: i64 = 4096
+
+# The largest mapping kept, in pages; a larger one is unmapped at once.
+pub const FREED_MAPPING_PAGES_MAX: i64 = 32
+
+# The most bytes kept, all mappings together.
+pub const FREED_MAPPINGS_BYTES_MAX: i64 = 8388608
+
+# A kept mapping's first word: the next kept mapping of as many pages.
+[[target_os = "linux"]]
+struct FreedMapping
+    next: *FreedMapping
+
+# Freed mappings by page count, each still mapped read-write.
+[[target_os = "linux"]]
+pub struct FreedMappings
+    by_pages: [FREED_MAPPING_PAGES_MAX]*FreedMapping   # [n - 1]: the mappings of n pages
+    bytes: i64                                          # their total length
+
+# An empty cache.
+[[target_os = "linux"]]
+pub fn freed_mappings_new() -> FreedMappings
+    FreedMappings { by_pages: [null; FREED_MAPPING_PAGES_MAX], bytes: 0 }
+
+# The whole pages `len` bytes span, when that is a size the cache keeps:
+# 1 to FREED_MAPPING_PAGES_MAX. None for an empty or larger length.
+[[target_os = "linux"]]
+fn freed_mapping_pages(len: i64) -> Option<i64>
+    if len <= 0 or len > FREED_MAPPING_PAGES_MAX * FREED_MAPPING_PAGE_BYTES
+        return None
+    Some((len + FREED_MAPPING_PAGE_BYTES - 1) / FREED_MAPPING_PAGE_BYTES)
+
+[[target_os = "linux"]]
+impl FreedMappings
+    # A kept mapping of as many pages as `len` bytes span, as the run of
+    # those whole pages, zeroed as a fresh one is, and out of the cache: the
+    # caller owns it. None when there is none of that size, or `len` is not a
+    # size the cache keeps.
+    pub fn take(self: @&FreedMappings, len: i64) -> Option<Span<u8>>
+        let pages: i64 = match freed_mapping_pages(len)
+            Some(n) => n
+            None => return None
+        let kept: *FreedMapping = self.by_pages[pages - 1]
+        if kept == null
+            return None
+        self.by_pages[pages - 1] = kept.next
+        let bytes: i64 = pages * FREED_MAPPING_PAGE_BYTES
+        self.bytes -= bytes
+        memset(kept as *u8, 0, bytes)
+        Some(span_from_ptr<u8>(kept as *u8, bytes))
+
+    # Keep the mapped run of pages `run` for a later take; the cache owns it
+    # then. False when it is not kept and the caller must unmap it: `run`
+    # does not start on a page boundary, is empty or over
+    # FREED_MAPPING_PAGES_MAX pages, or the cache would pass
+    # FREED_MAPPINGS_BYTES_MAX.
+    pub fn keep(self: @&FreedMappings, run: Span<u8>) -> bool
+        let start: *u8 = run.as_ptr()
+        if start == null or (start as i64) % FREED_MAPPING_PAGE_BYTES != 0
+            return false
+        let pages: i64 = match freed_mapping_pages(run.len())
+            Some(n) => n
+            None => return false
+        let bytes: i64 = pages * FREED_MAPPING_PAGE_BYTES
+        if self.bytes + bytes > FREED_MAPPINGS_BYTES_MAX
+            return false
+        let kept: *FreedMapping = start as *FreedMapping
+        kept.next = self.by_pages[pages - 1]
+        self.by_pages[pages - 1] = kept
+        self.bytes += bytes
+        true
+
+    # The bytes of all the mappings kept.
+    pub fn kept_bytes(self: @FreedMappings) -> i64
+        self.bytes
+
+# The freed mappings the page hooks keep for reuse; zeroed, none. Harland's
+# hold nothing: a Harland process's pages come from the kernel's heap, so its
+# hooks hand each one back.
+[[target_os = "linux"]]
+struct HostedFreedMappings
+    cache: FreedMappings
+
+[[target_os = "harland"]]
+struct HostedFreedMappings
+
+var g_freed_mappings: HostedFreedMappings
+
+# The bytes of freed pages the page hooks hold mapped for reuse: at most
+# FREED_MAPPINGS_BYTES_MAX. Linux only: Harland's hooks keep none.
+[[target_os = "linux"]]
+pub fn freed_mappings_bytes() -> i64
+    g_freed_mappings.cache.kept_bytes()
+
+# A kept mapping of as many pages as `len` bytes span, zeroed; None when
+# there is none, and always on Harland.
+[[target_os = "linux"]]
+fn reused_pages(len: i64) -> Option<Span<u8>>
+    g_freed_mappings.cache.take(len)
+
+[[target_os = "harland"]]
+fn reused_pages(len: i64) -> Option<Span<u8>>
+    None
+
+# Whether `run`, a freed mapping, is kept for reuse rather than unmapped:
+# never on Harland.
+[[target_os = "linux"]]
+fn kept_for_reuse(run: Span<u8>) -> bool
+    g_freed_mappings.cache.keep(run)
+
+[[target_os = "harland"]]
+fn kept_for_reuse(run: Span<u8>) -> bool
+    false
+
+# ritzlib.memory's default page source: zeroed read-write anonymous memory,
+# a freed mapping of as many pages (zeroed again) when one is kept.
 # standard-exempt: null-return: platform page-map ABI: an extern entry point freestanding programs define too; ritzlib.memory reads its raw mmap(2) result
 # standard-exempt: ptr-return: platform page-map ABI: an extern entry point that returns the raw mmap(2) result
 pub fn ritz_platform_page_map(len: i64) -> *u8
-    return sys_mmap_anon(len)
+    match reused_pages(len)
+        Some(run) => run.as_ptr()
+        None => sys_mmap_anon(len)
 
+# Give the mapping back, or keep it for the next map of as many pages.
 # standard-exempt: raw-ptr-param: platform page-unmap ABI: munmap(2) range
 # standard-exempt: raw-alloc: this IS the munmap syscall wrapper; the page source boundary owns it
 # standard-exempt: ptr-len-param: platform ABI: the page-unmap entry point takes a raw range
 # standard-exempt: status-return: platform page-unmap ABI: an extern entry point freestanding programs define too; ritzlib.memory reads its raw munmap(2) result
 pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
+    if kept_for_reuse(span_from_ptr<u8>(p, len))
+        return 0
     return sys_munmap(p, len)
 
 # standard-exempt: raw-ptr-param: platform fatal ABI: raw message bytes then exit
