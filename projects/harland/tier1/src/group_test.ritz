@@ -5,15 +5,17 @@
 # (harland docs/KERNEL_CONTRACT.md "Jobs"). Child.stop_group ends it with
 # GroupKill (0x212), by the leader's pid, which only the process that
 # spawned it may do. init seeds the root JOB handle into this test (index
-# 0). Every waiter's stdin is one pipe nobody writes, so only a kill ends it.
+# 0). Every waiter's stdin is one pipe nobody writes, so only a kill ends it;
+# steps 5-12 give L and G a pipe of their own, which the test closes.
 #
 #   1      /sys/pool/jobs holds at most 256 jobs
 #   2-4    the creator ends a group: its leader and the leader's child are
 #          gone, and their pipe reaches EOF
 #   5-12   in job J, a grouped leader L and its child G: both report J as
 #          their job, J lists both, G could be started (SPAWN on J reaches
-#          into the group), a GRANT on J lands in L, a TRACE on J reads L,
-#          G's ancestry is the same from above and from inside the group
+#          into the group), a GRANT on J lands in L, G's ancestry is the
+#          same from above and from inside the group (11-12), and, last, a
+#          TRACE on J reads L to its exit (10)
 #   13-16  the orphan: L exits and is collected, G runs on in the group,
 #          and stop_group still ends it
 #   17-19  nested: a group L started inside its own ends with it
@@ -34,6 +36,7 @@ import ritzlib.command { Child, Command, command, end_group }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { read_file }
+import ritzlib.harland.abi { Syscall }
 import ritzlib.harland.trace_event { SyscallEvent }
 import ritzlib.job { Job, CAP_TYPE_JOB, ROOT_JOB_ID, job_of, process_ancestry }
 import ritzlib.option { Option }
@@ -42,7 +45,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.trace { Tracer }
+import ritzlib.trace { TraceDrain, Tracer }
 
 const CHILD: StrView = "/test/group_child"
 const MAX_JOBS: i64 = 256
@@ -127,8 +130,9 @@ fn check_creator_ends(hold: @Fd) -> i32
         return 4
     0
 
-# Steps 5-12: authority looks through the group to J.
-fn check_authority(root: @Job, hold: @Fd) -> i32
+# Steps 5-12: authority looks through the group to J. L and G read
+# `input`, which only this test writes, so the trace step can end them.
+fn check_authority(root: @Job) -> i32
     let j: Job = match root.create_child()
         Ok(job) => job
         Err(e) => return fail("create J", e, 5)
@@ -138,14 +142,19 @@ fn check_authority(root: @Job, hold: @Fd) -> i32
     var report: Pipe = match pipe()
         Ok(p) => p
         Err(e) => return fail("pipe", e, 5)
-    var leader: Child = match start_grouped("nest", Some(j), hold, @report.write)
+    var input: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 5)
+    var leader: Child = match start_grouped("nest", Some(j), @input.read, @report.write)
         Ok(c) => c
         Err(e) => return fail("start L in J", e, 5)
     let _ = report.write.close()
     var got: [3]i64 = [0; 3]
-    let step: i32 = match report.read.read_exact(span_of_bytes<[3]i64>(@&got))
+    var step: i32 = match report.read.read_exact(span_of_bytes<[3]i64>(@&got))
         Ok(_) => authority_holds(@j, j_id, @leader, @got)
         Err(e) => fail("L could not start G in its group", e, 7)
+    if step == 0
+        step = trace_reads_leader(@&leader, @&input.write)
     leader.stop_group()
     let _ = j.end()
     step
@@ -178,13 +187,6 @@ fn authority_holds(j: @Job, j_id: u64, leader: @Child, got: @[3]i64) -> i32
     match pair.endpoint_b.grant(l_pid as u32, CAP_RIGHT_SEND)
         Ok(_) => pass
         Err(e) => return fail("grant into grouped L through J", e, 9)
-    var tracer: Tracer = match Tracer.attach(l_pid as u64)
-        Ok(t) => t
-        Err(e) => return fail("attach to grouped L through J", e, 10)
-    var events: [4]SyscallEvent
-    match tracer.read(@events)
-        Ok(_) => pass
-        Err(e) => return fail("trace grouped L through J", e, 10)
     var chain: [8]u64 = [0; 8]
     match process_ancestry(g_pid as i32, @chain)
         Ok(n) =>
@@ -201,6 +203,44 @@ fn authority_holds(j: @Job, j_id: u64, leader: @Child, got: @[3]i64) -> i32
         eprint("group_test: from L, G's ancestry is {got[1]} long, up to {got[2]}: J is L's session\n")
         return 12
     0
+
+# Step 10: a TRACE on J reads grouped L. A trace records from L's next
+# syscall on, and L may already sit in its read of `input`, a call that
+# began before the attach and so is never recorded. Closing `input` after
+# the attach ends that read at EOF, and L's exit is the call the trace must
+# show: it is recorded on its way in. L exits 0 at EOF.
+fn trace_reads_leader(leader: @&Child, input: @&Fd) -> i32
+    var tracer: Tracer = match Tracer.attach(leader.pid() as u64)
+        Ok(t) => t
+        Err(e) => return fail("attach to grouped L through J", e, 10)
+    input.close_quiet()
+    var events: [8]SyscallEvent
+    var seen: i64 = 0
+    var exited: bool = false
+    loop
+        let drain: TraceDrain = match tracer.read(@events)
+            Ok(d) => d
+            Err(e) => return fail("trace grouped L through J", e, 10)
+        if drain.count == 0
+            break
+        seen = seen + drain.count
+        for i in 0..drain.count
+            if is_exit(@events[i])
+                exited = true
+    if not exited
+        eprint("group_test: the trace of L shows {seen} calls and not its exit\n")
+        return 10
+    match leader.wait()
+        Ok(code) =>
+            if code != 0
+                eprint("group_test: L exited {code} at its stdin's end, not 0\n")
+                return 10
+            0
+        Err(e) => fail("wait L", e, 10)
+
+# `ev` is an Exit, recorded on its way in.
+fn is_exit(ev: @SyscallEvent) -> bool
+    ev.nr as u64 == Syscall.Exit as u64 and not ev.returned()
 
 # Steps 13-16: the leader exits and is collected; its child runs on, and
 # stop_group still ends it.
@@ -461,7 +501,7 @@ pub fn main() -> i32
         None => return unreadable(1)
     var step: i32 = check_creator_ends(@hold.read)
     if step == 0
-        step = check_authority(@root, @hold.read)
+        step = check_authority(@root)
     if step == 0
         step = check_orphan(@hold.read)
     if step == 0
