@@ -172,17 +172,20 @@ boot() {
     echo "PASS: boot $n"
 }
 
+# The kernel logs a report only when it ends a trial (boot 2): a report
+# from a boot that is no trial changes nothing and prints nothing.
 UP="reported that the system came up"
 
-boot 1 "mode=services" "dataset: boot 1 PASS" "$UP"
+boot 1 "mode=services" "dataset: boot 1 PASS"
 grep -aqF "[root] system dataset base" "$LOG" || fail "the system did not run from base"
 [ "$(grep -ac "dataset: outsider PASS" "$LOG")" -ge 3 ] || fail "the outsider was not checked each time"
 
 boot 2 "mode=services" "dataset: boot 2 PASS" "$UP" \
     "[root] system dataset next, on trial: the next boot falls back unless this one reports success"
 
-boot 3 "mode=services" "dataset: boot 3 PASS" "$UP" "[root] system dataset next"
+boot 3 "mode=services" "dataset: boot 3 PASS" "[root] system dataset next"
 has "on trial" && fail "the reported boot is still on trial"
+has "$UP" && fail "a boot that is no trial logged a report"
 
 boot 4 "mode=services" "dataset: boot 4 PASS" "[root] system dataset base" \
     "[root] removed 2 clone(s) no boot runs from"
