@@ -15,9 +15,11 @@
 # command finds its stdin at its end: one that reads its input to the end
 # runs until the deadline.
 
+import ritzlib.async.runtime { deadline_in, write_when_ready }
 import ritzlib.command { Child }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_iter }
 import ritzlib.process { signal_ignore }
@@ -26,7 +28,7 @@ import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { SIGPIPE }
-import ritzlib.timer { now_millis }
+import ritzlib.time { duration_ms }
 import ritzlib.tty { is_terminal }
 
 import prism.api.gpu_access { GpuRequestError, StdioPane, terminal_token }
@@ -59,7 +61,10 @@ impl OwnTerminal
 
 impl Asker for OwnTerminal
     # The terminal is read for the answer only while one is awaited; keys
-    # typed meanwhile are dropped (request_gpu_in_pane).
+    # typed meanwhile are dropped (request_gpu_in_pane). The read is the
+    # terminal's own, not the runtime's: no other task of steven's runs
+    # until the answer is had, so the task that reads the keys cannot take
+    # it.
     fn ask(self: @&OwnTerminal, pid: i32) -> Result<String, GpuRequestError>
         var pane: StdioPane = match StdioPane.open()
             Ok(opened) => opened
@@ -95,7 +100,7 @@ impl Relay
 # One ask a call, however many requests `out` holds: an ask can take as
 # long as the session takes to answer, and the caller has a deadline to
 # look at between asks.
-pub fn carry_request<A: Asker>(relay: @&Relay, out: @&String, notes: @&String, asker: @&A)
+pub async fn carry_request<A: Asker>(relay: @&Relay, out: @&String, notes: @&String, asker: @&A)
     let pid: i32 = match relay.scan.next_gpu_pid(out, relay.token.as_view())
         Some(named) => named
         None => return
@@ -104,7 +109,7 @@ pub fn carry_request<A: Asker>(relay: @&Relay, out: @&String, notes: @&String, a
         Err(e) =>
             format_into(notes, "steven: no GPU answer for pid {pid}: {e.describe()}\n")
             return
-    match relay.input.write_str(answer.as_view())
+    match await write_when_ready(@relay.input, answer.as_view().as_bytes(), None)
         Ok(_) => pass
         Err(e) =>
             format_into(notes, "steven: the GPU answer for pid {pid} did not reach the command: ")
@@ -150,7 +155,16 @@ pub fn start_relayed(
         Ok(_) => pass
         Err(e) => return Err(ToolError.Spawn(e))
     let env: RelayEnv = relay_env(token)
-    let begun: Fed = start_fed(dir, program, args, env.entries())?
+    var begun: Fed = start_fed(dir, program, args, env.entries())?
+    # An answer waits for room in the command's stdin with steven's other
+    # tasks running (write_when_ready).
+    match begun.input.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) =>
+            begun.child.stop_group()
+            begun.streams.close()
+            begun.input.close_quiet()
+            return Err(ToolError.Spawn(e))
     let relay: Relay = Relay.new(begun.input, token)
     Ok(Relayed { child: begun.child, streams: begun.streams, relay: relay })
 
@@ -158,19 +172,19 @@ pub fn start_relayed(
 # `run`: each request it prints is put to `asker` (carry_request), and
 # what went unanswered is said at the end of its stderr. `limit_ms` counts
 # from here. An ask under way at the deadline is not cut short.
-pub fn relay_to_end<A: Asker>(
+pub async fn relay_to_end<A: Asker>(
     run: Relayed, limit_ms: i64, progress: @&Progress, asker: @&A
 ) -> Result<Finished, ToolError>
     var child: Child = run.child
     var streams: Streams = run.streams
     var relay: Relay = run.relay
     var notes: String = string_new()
-    let deadline: i64 = now_millis() + limit_ms
+    let deadline: Instant = deadline_in(duration_ms(limit_ms))
     var collected: Option<i32> = None
     var watching: bool = true
     while watching
-        match streams.look(@&child, deadline, progress)
-            Look.More => carry_request(@&relay, @&streams.out_text, @&notes, asker)
+        match await streams.look(@&child, deadline, progress)
+            Look.More => await carry_request(@&relay, @&streams.out_text, @&notes, asker)
             Look.Over(code) =>
                 collected = code
                 watching = false
@@ -179,7 +193,7 @@ pub fn relay_to_end<A: Asker>(
     # at the deadline, it would let a command that reads its input to the
     # end exit by itself before it is killed, and pass for one that
     # finished in time.
-    let ended: Result<Finished, ToolError> = finish(
+    let ended: Result<Finished, ToolError> = await finish(
         @&child, streams, collected, deadline, progress
     )
     relay.input.close_quiet()

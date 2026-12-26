@@ -67,9 +67,10 @@ pub fn main() -> i32
 | `argspec.ritz` | `ritzlib.argspec` | Command-line parsing, the idiomatic way |
 | `ascii.ritz` | `ritzlib.ascii` | ASCII byte classification, case mapping and digit values |
 | `async/blocking_fs.ritz` | `ritzlib.async.blocking_fs` | File calls with an `async fn` signature |
-| `async/runtime.ritz` | `ritzlib.async.runtime` | Drive one future on one io_uring |
+| `async/queue.ritz` | `ritzlib.async.queue` | A queue between tasks: any task pushes, one waits for the next item |
+| `async/runtime.ritz` | `ritzlib.async.runtime` | Tasks on one thread, each waiting for an fd, a deadline or another |
 | `async/tasks.ritz` | `ritzlib.async.tasks` | Multi-task async executor with io_uring |
-| `async_net.ritz` | `ritzlib.async_net` | Async TCP networking |
+| `async_net.ritz` | `ritzlib.async_net` | TCP accept, send and receive through an io_uring, one call at a time |
 | `base64.ritz` | `ritzlib.base64` | RFC 4648 base64: standard and URL-safe alphabets |
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `bitset.ritz` | `ritzlib.bitset` | Word-packed growable bit set with rank and set iteration |

@@ -1,0 +1,730 @@
+# async_typing.ritz - what the async passes know of a module and of one fn
+#
+# async_check (before monomorphisation) and async_lower (after it) ask the same
+# questions: which fns and methods are async, and what a fn's locals are.
+# The answers are here, with the records the lowering fills in as it goes (a
+# fn's locals, its states), so both passes read one account.  What an
+# `await` awaits is async_await's to say; the walk that fills the records in
+# is async_analysis.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.cstr
+import ritzlib.strview
+
+import ast
+import async_ast       # its node builders and names
+import compile_arena
+import diag
+
+# ---------------------------------------------------------------------------
+# The module's async fns and methods
+# ---------------------------------------------------------------------------
+
+# One async fn the passes know: a free fn, an instance of a generic one, or a
+# method.  `name` is what its future and poll are named from: a method `m` of
+# `T` is `T_m`, as an instance of a generic impl's method already is.
+# Where async_cycle's walk is with an async fn.
+pub enum Visit
+    Unseen
+    OnPath
+    Done
+
+pub struct AlAsync
+    name: StrView
+    f: *FnDef           # its declaration: the result type an await reads
+    owner: StrView      # the type whose impl block declares it; empty for a free fn
+    generic: bool       # it or its impl takes type parameters: only before monomorphisation
+    held: *FnDef        # its `<name>$held`, once one awaits a held future
+    drive: *FnDef       # its `<name>$drive`, once a sync fn awaits a call of it
+    a: *AlFn            # its analysis, once async_lower has made it
+    awaits: *AlAwaitEdge    # the async fns its body awaits, in source order
+    last_await: *AlAwaitEdge
+    visit: Visit        # async_cycle's mark
+    via: *AlAwaitEdge   # async_cycle: the await it is being followed through
+    next: *AlAsync
+
+# An async fn awaits `to`, at `at`.
+pub struct AlAwaitEdge
+    to: *AlAsync
+    at: SrcSpan
+    next: *AlAwaitEdge
+
+# The fns that move a value of type `ty` out of and into a slot (async_slot).
+pub struct AlSlotFns
+    ty: StrView
+    take: *FnDef
+    put: *FnDef
+    lift: *FnDef
+    next: *AlSlotFns
+
+# A part of a slot, with the slot (async_moves' ao_moves_part).
+pub struct AlPartOf
+    slot: *AlLocal
+    part: *AlLocal
+
+# A mention of a slot that moves its value out (async_slot).
+pub struct AlTake
+    at: *Expr
+    next: *AlTake
+
+# The module the passes read, and its async fns in declaration order: the
+# free fns, then each impl block's methods.
+pub struct AsyncLower
+    slot_fns: *AlSlotFns
+    nputs: i32          # `__put$K` locals named so far
+    fns: *AlAsync
+    last: *AlAsync
+    module: *Module
+    ctx: *ParseCtx      # the compile's parse state (al_try_payload)
+    path: StrView       # the input's
+    pre: bool           # before monomorphisation: a generic is its template, and has no instance yet
+    methods: bool       # some method is async, or some trait declares one
+
+fn al_add_async(lower: *AsyncLower, f: *FnDef, owner: StrView, generic: bool)
+    let entry: *AlAsync = compile_new<AlAsync>()
+    entry.name = f.name
+    if owner.len > 0
+        entry.name = compile_join3(owner, "_", f.name)
+    if owner.len > 0 or f.method_name.len > 0
+        lower.methods = true
+    entry.f = f
+    entry.owner = owner
+    entry.generic = generic
+    if lower.last == null
+        lower.fns = entry
+    else
+        lower.last.next = entry
+    lower.last = entry
+
+fn al_trait_declares_async(ctx: @&ParseCtx) -> bool
+    for i in 0..ctx.trait_methods.len()
+        if ctx.trait_methods.get(i).is_async
+            return true
+    false
+
+# The passes' view of `m`.  Before monomorphisation (`pre`) a generic async fn
+# or method is known by its template, whatever its arguments; after it only
+# what is concrete is known, each instance a fn of its own.
+pub fn al_lower_new(ctx: @&ParseCtx, m: *Module, path: StrView, pre: bool) -> *AsyncLower
+    let lower: *AsyncLower = compile_new<AsyncLower>()
+    lower.ctx = ctx
+    lower.module = m
+    lower.path = path
+    lower.pre = pre
+    var f: *FnDef = m.functions
+    while f != null
+        if f.is_async and (pre or f.type_params == null)
+            al_add_async(lower, f, strview_empty(), f.type_params != null)
+        f = f.next
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        var method: *FnDef = ib.methods
+        while method != null
+            let generic: bool = ib.type_params != null or method.type_params != null
+            if method.is_async and (pre or not generic)
+                al_add_async(lower, method, ib.type_name, generic)
+            method = method.next
+        ib = ib.next
+    if pre and not lower.methods
+        lower.methods = al_trait_declares_async(ctx)
+    lower
+
+# Whether `full` is `head` then `tail`.
+fn al_name_is(full: StrView, head: StrView, tail: StrView) -> bool
+    if full.len != head.len + tail.len or not al_starts_with(full, head)
+        return false
+    tail.len == 0 or al_ends_with(full, tail)
+
+# Whether `full` is `ty`, `_`, `name`: a method's flattened name.
+pub fn al_method_name_is(full: StrView, ty: StrView, name: StrView) -> bool
+    if full.len != ty.len + 1 + name.len or not al_starts_with(full, ty)
+        return false
+    full.get(ty.len as i64) == '_' and al_ends_with(full, name)
+
+# The async fn or method whose flattened name is `name`: what a held future's
+# `<name>$Future` names.
+pub fn al_find_async(lower: *AsyncLower, name: StrView) -> Option<*AlAsync>
+    if name.ptr == null
+        return None
+    var a: *AlAsync = lower.fns
+    while a != null
+        if al_eq(a.name, name)
+            return Some(a)
+        a = a.next
+    None
+
+# The async fn `e` calls by name: `f(..)`, or an instance `f<T>(..)`, which
+# before monomorphisation is its template whatever the arguments.
+pub fn al_call_of_async(lower: *AsyncLower, e: *Expr) -> Option<*AlAsync>
+    if e == null or e.kind != ExprKind.Call or e.func_name.ptr == null
+        return None
+    var a: *AlAsync = lower.fns
+    while a != null
+        if a.owner.len == 0
+            if a.generic
+                if al_eq(a.name, e.func_name)
+                    return Some(a)
+            else if al_name_is(a.name, e.func_name, e.call_type_suffix)
+                return Some(a)
+        a = a.next
+    None
+
+# Whether `a`, a method, is `ty`'s: an impl on `ty` declares it, or (before
+# monomorphisation) a generic impl on the type `ty` is an instance of.
+fn al_owned_by(a: *AlAsync, ty: StrView) -> bool
+    if al_eq(a.owner, ty)
+        return true
+    if not a.generic or ty.len <= a.owner.len or not al_starts_with(ty, a.owner)
+        return false
+    ty.get(a.owner.len as i64) == '$'
+
+# The async method `name` of type `ty` (`S`, or an instance `W$i32`); None
+# when `ty` has none.
+pub fn al_method_async(lower: *AsyncLower, ty: StrView, name: StrView) -> Option<*AlAsync>
+    var a: *AlAsync = lower.fns
+    while a != null
+        if a.owner.len > 0
+            if al_eq(a.f.name, name) and al_owned_by(a, ty)
+                return Some(a)
+        else if al_eq(a.f.method_name, name) and al_method_name_is(a.name, ty, name)
+            # An instance of a generic impl's method is a fn of its own, `W$i32_m`.
+            return Some(a)
+        a = a.next
+    None
+
+# The type an instance of a generic impl's method (`W$i32_m`, a fn of its
+# own) is a method of: `W$i32`.  Empty for any other fn.
+pub fn al_instance_owner(f: *FnDef) -> StrView
+    let m: StrView = f.method_name
+    if m.len == 0 or f.name.len <= m.len + 1
+        return strview_empty()
+    f.name.take(f.name.len - m.len - 1)
+
+# The type whose method async fn `g` is; empty for a free fn.
+pub fn al_owner_of(g: *AlAsync) -> StrView
+    if g.owner.len > 0
+        return g.owner
+    al_instance_owner(g.f)
+
+# `from` awaits `to`, at `at`.
+pub fn al_note_await(from: *AlAsync, to: *AlAsync, at: SrcSpan)
+    let e: *AlAwaitEdge = compile_new<AlAwaitEdge>()
+    e.to = to
+    e.at = at
+    if from.last_await == null
+        from.awaits = e
+    else
+        from.last_await.next = e
+    from.last_await = e
+
+# 1 when `s` starts with `prefix`.
+pub fn al_starts_with(s: StrView, prefix: StrView) -> bool
+    if s.len < prefix.len
+        return false
+    var i: i64 = 0
+    while i < prefix.len
+        if *(s.ptr + i) != *(prefix.ptr + i)
+            return false
+        i += 1
+    true
+
+# 1 when `s` ends with `suffix`.
+pub fn al_ends_with(s: StrView, suffix: StrView) -> bool
+    if suffix.len == 0 or s.len < suffix.len
+        return false
+    var i: i64 = 0
+    while i < suffix.len
+        if *(s.ptr + s.len - suffix.len + i) != *(suffix.ptr + i)
+            return false
+        i += 1
+    true
+
+# The fn a call names with `name` and its type arguments `suffix`: a plain
+# fn, or an instance monomorphisation made.
+pub fn al_find_fn(lower: *AsyncLower, name: StrView, suffix: StrView) -> Option<*FnDef>
+    var f: *FnDef = lower.module.functions
+    while f != null
+        if al_name_is(f.name, name, suffix)
+            return Some(f)
+        f = f.next
+    None
+
+# The file a fn's diagnostics name: the input, or for an import or an
+# instance (whose template may be one) the file that wrote it.
+pub fn al_file(lower: *AsyncLower, f: *FnDef) -> StrView
+    if f.def_file.len > 0 and (not f.is_local or f.inst_site != null)
+        return f.def_file
+    lower.path
+
+# ---------------------------------------------------------------------------
+# One fn: its locals, and the state machine the lowering builds of it
+# ---------------------------------------------------------------------------
+
+# A field of the future: a param, or a local of the async fn.
+pub struct AlLocal
+    name: StrView
+    ty: TypeKind
+    type_name: StrView
+    pointee: TypeKind
+    inner_pointee: i32
+    inner_ref: InnerRef
+    is_param: bool
+    # -1 until a declaration is met, then 1 when every declaration of this
+    # name is in a re-entered block and dies before a state boundary, 0 when
+    # it must be a field; zalloc's 0 is the safe default.
+    poll_ok: i32
+    # A slot (async_slot): a field of the future that owns a move-only value
+    # while its live flag is set.  `loaded`: a slot param of a fn with no
+    # await, which the poll moves into a local of its own before the body.
+    slot: bool
+    loaded: bool
+    taken: *Expr        # async_moves' walk: where the slot's value was moved out; null while it holds one
+    deferred: bool      # async_moves' walk: a `defer` in scope names it
+    declared: bool      # async_slot's marking: a declaration of it was met
+    decl_seq: i32       # async_moves' walk: when it was last declared
+    broke: *Expr        # async_moves' walk: where it was moved on a path that left the loop by `break`
+    # A slot's fields that a move may take out by themselves (async_slot's
+    # ao_note_parts), in declaration order; each is a record of this type.
+    parts: *AlLocal
+    part_next: *AlLocal
+    part_field: StrView # a part's: the field it is
+    part_flag: StrView  # a part's: the future's flag that is set while the field is moved out
+    part_used: bool     # a part's: some mention moves it out
+    # A held future whose result is a slot: an `await` of it moves the result
+    # out, so it is awaited once.
+    once: bool
+    unsupported: bool   # a type no field of a future holds yet: a reference to a pointer, a local pointer to an array
+    span: SrcSpan
+    next: *AlLocal
+    # A reference param's referent, for an `@T` / `@&T` / `name:& T` param:
+    # TypeKind.Struct or a primitive; TypeKind.Void for any other local.
+    ref_inner: TypeKind
+    # 1 for a `name:& T` param: its field holds the caller's place, an `@&T`,
+    # so `name` reads and writes `*self.name`.
+    lent: bool
+    # An array's N, element and shape, as its declaration says them (the
+    # element's struct is `type_name`); and the signature of a fn pointer, or
+    # of an array's fn-pointer elements.
+    array_size: i32
+    elem: TypeKind
+    elem_pointee: TypeKind
+    shape: *ArrayShape
+    fn_sig: *FnDef
+    # A `*[N]T`, `@[N]T` or `@&[N]T`'s type, as the param or reference that
+    # declares it holds it; null for any other type.
+    ptr_array: *Param
+
+# An await (or a short-circuit `&&` / `||`) a state drove, and the field its
+# value is stored in.
+pub struct AlPoint
+    await_expr: *Expr
+    result: StrView
+    next: *AlPoint
+
+pub struct AlBlock
+    idx: i32
+    head: *Stmt
+    closed: i32         # 1: ends in a jump or a return
+    next: *AlBlock
+
+# A name read through another field: an awaiting `for`'s var.  A
+# null field hides the name: a lowered `match` arm's binding.  `local`: the
+# binding of an arm whose match owns its scrutinee (async_bind), which the
+# future keeps in `field`; null for any other.
+pub struct AlRename
+    name: StrView
+    field: StrView
+    local: *AlLocal
+    next: *AlRename
+
+# What an arm of a match that owns its scrutinee keeps of it in a field
+# `local` of the future: a payload its pattern names, or one it leaves
+# unnamed that some drop must run for (`held`), which lives as long as the
+# match does.  `at`: a held payload's place in the pattern, -1 for the whole
+# value under a `_`.
+pub struct AlBind
+    name: StrView
+    local: *AlLocal
+    held: bool
+    at: i32
+    next: *AlBind
+
+# The arm's record, its bindings in the pattern's order.
+pub struct AlArm
+    arm: *MatchArm
+    binds: *AlBind
+    next: *AlArm
+
+pub struct AlLoop
+    head: *AlBlock      # tests the condition: `continue` goes here
+    exit: *AlBlock      # after the loop: `break` goes here
+    defers: *AlDefer    # the defers active where the body begins
+
+# A `defer` registered in a block of the fn being lowered: its (rewritten)
+# body, and the next one outward, innermost first.  Every exit edge of the
+# block runs it, which the emitter's own defer scope can't see across states.
+pub struct AlDefer
+    body: *Stmt
+    next: *AlDefer
+
+# Where a value goes.
+pub enum DestKind
+    Discard     # discarded
+    Return      # the poll's Ready
+    Field       # self.<name>
+    Assign      # the assignment `stmt`, with this value
+    Put         # the slot <name>, whose old value is dropped first (async_slot)
+    ResultField # self.__result, a Ready's value without finishing
+
+pub struct AlDest
+    kind: DestKind
+    name: StrView
+    stmt: *Stmt
+    span: SrcSpan
+
+# One slot's move state, saved where control forks (async_moves' walk).
+pub struct AlMoveState
+    l: *AlLocal
+    taken: *Expr
+    deferred: bool
+    broke: *Expr
+    next: *AlMoveState
+
+# A state a `return` inside a loop the poll runs whole goes to (al_ready_in_place).
+pub struct AlLeave
+    state: i32
+    next: *AlLeave
+
+pub struct AlFn
+    f: *FnDef
+    file: StrView
+    locals: *AlLocal
+    points: *AlPoint
+    npoints: i32        # the awaits in the body
+    untyped: *Stmt      # the first local whose type can't be inferred
+    sync: i32           # 1: lowering awaits of a sync fn, not an async body
+    # The state machine
+    blocks: *AlBlock
+    last_block: *AlBlock
+    nblocks: i32
+    cur: *AlBlock       # the open state; null after a jump
+    nawaits: i32        # awaits lowered so far
+    nshorts: i32        # `&&` / `||` with an awaiting right operand, so far
+    nchains: i32        # comparison chain operands kept in a field so far
+    nifs: i32           # awaiting `if` operands lowered so far
+    extra: *AlLocal     # the fields it adds, in order
+    renames: *AlRename  # innermost first
+    nfors: i32          # awaiting `for`s lowered so far
+    nmatches: i32       # `__match_K` scrutinee fields added so far
+    defers: *AlDefer    # the defers registered so far, innermost first
+    errs: i32
+    owner: StrView      # the type whose method `f` is; empty for a free fn
+    lower: *AsyncLower  # the pass it is lowered in
+    slots: bool         # some param or local is a slot (async_slot), or the result is
+    result_slot: bool   # the fn's result is a slot of its future
+    takes: *AlTake      # the mentions that move a slot's value out
+    arms: *AlArm        # the arms of the matches that own their scrutinee
+    nbinds: i32         # `__bind$K` fields named so far
+    walk_seq: i32       # async_moves' walk: declarations met so far
+    walk_ended: bool    # async_moves' walk: the path walked left by a `return`, `break` or `continue`
+    walk_loop: *AlMoveState     # async_moves' walk: the slots as the innermost loop was entered
+    walk_loop_seq: i32          # async_moves' walk: walk_seq where it was entered
+    impl_params: *TypeParam     # its impl block's type parameters (before monomorphisation)
+    entry: *AlAsync     # `f` among the module's async fns; null for a sync fn
+    whole_loops: i32    # the loops the poll runs whole that the rewrite is inside
+    loop_leaves: *AlLeave       # the states the returns in the innermost of them go to
+
+pub fn al_fn_init(lower: *AsyncLower, a: *AlFn, f: *FnDef, sync: i32)
+    a.f = f
+    a.lower = lower
+    a.slots = false
+    a.result_slot = false
+    a.takes = null
+    a.arms = null
+    a.nbinds = 0
+    a.walk_seq = 0
+    a.walk_ended = false
+    a.walk_loop = null
+    a.walk_loop_seq = 0
+    a.whole_loops = 0
+    a.loop_leaves = null
+    a.file = al_file(lower, f)
+    a.locals = null
+    a.points = null
+    a.npoints = 0
+    a.untyped = null
+    a.sync = sync
+    a.blocks = null
+    a.last_block = null
+    a.nblocks = 0
+    a.cur = null
+    a.nawaits = 0
+    a.nshorts = 0
+    a.nchains = 0
+    a.nifs = 0
+    a.extra = null
+    a.renames = null
+    a.nfors = 0
+    a.nmatches = 0
+    a.defers = null
+    a.errs = 0
+    a.owner = strview_empty()
+    a.impl_params = null
+    a.entry = null
+
+pub fn al_rename_of(a: *AlFn, name_sv: StrView) -> Option<*AlRename>
+    var r: *AlRename = a.renames
+    while r != null
+        if al_eq(r.name, name_sv)
+            return Some(r)
+        r = r.next
+    None
+
+# The local a mention of `name` reads: what an arm in scope binds to it (None
+# where nothing tells its type), else the fn's local or param of that name.
+pub fn al_local_find(a: *AlFn, name_sv: StrView) -> Option<*AlLocal>
+    match al_rename_of(a, name_sv)
+        Some(r) =>
+            if r.local != null
+                return Some(r.local)
+            if r.field.ptr == null
+                return None
+        None => pass
+    var l: *AlLocal = a.locals
+    while l != null
+        if al_eq(l.name, name_sv)
+            return Some(l)
+        l = l.next
+    None
+
+# The local `name`, added at the end of a's list if new (ritz0's dict keeps
+# the first insertion and the last type).
+pub fn al_local(a: *AlFn, name_sv: StrView, span: SrcSpan) -> *AlLocal
+    match al_local_find(a, name_sv)
+        Some(known) => return known
+        None => pass
+    let l: *AlLocal = compile_new<AlLocal>()
+    l.name = name_sv
+    l.span = span
+    l.poll_ok = 0 - 1
+    if a.locals == null
+        a.locals = l
+    else
+        var cur: *AlLocal = a.locals
+        while cur.next != null
+            cur = cur.next
+        cur.next = l
+    l
+
+pub fn al_set_scalar(l: *AlLocal, ty: TypeKind)
+    l.ty = ty
+    l.type_name = strview_empty()
+    l.pointee = TypeKind.I64
+    l.inner_pointee = (TypeKind.Void as i32)
+    l.inner_ref = InnerRef.Plain
+    l.unsupported = false
+    l.ref_inner = TypeKind.Void
+    l.lent = false
+    l.array_size = 0
+    l.elem = TypeKind.Void
+    l.elem_pointee = TypeKind.Void
+    l.shape = null
+    l.fn_sig = null
+
+pub fn al_set_struct(l: *AlLocal, name_sv: StrView)
+    al_set_scalar(l, TypeKind.Struct)
+    l.type_name = name_sv
+
+# `dst` is of `src`'s type.
+pub fn al_copy_type(dst: *AlLocal, src: *AlLocal)
+    dst.ty = src.ty
+    dst.type_name = src.type_name
+    dst.pointee = src.pointee
+    dst.inner_pointee = src.inner_pointee
+    dst.inner_ref = src.inner_ref
+    dst.unsupported = src.unsupported
+    dst.ref_inner = src.ref_inner
+    dst.array_size = src.array_size
+    dst.elem = src.elem
+    dst.elem_pointee = src.elem_pointee
+    dst.shape = src.shape
+    dst.fn_sig = src.fn_sig
+
+# A primitive type's kind from its name (`i64`), as a `-> *i64` return names
+# its pointee; 0 for any other name (a struct's).
+pub fn al_prim_of(name_sv: StrView) -> TypeKind
+    if name_sv.is_empty()
+        return TypeKind.Void
+    var t: TypeKind = TypeKind.I8
+    let kinds: [11]TypeKind = [TypeKind.I8, TypeKind.I16, TypeKind.I32, TypeKind.I64, TypeKind.U8, TypeKind.U16, TypeKind.U32, TypeKind.U64, TypeKind.Bool, TypeKind.F32, TypeKind.F64]
+    var i: i32 = 0
+    while i < 11
+        let n: StrView = al_prim_name(kinds[i])
+        if al_eq(n, name_sv)
+            return kinds[i]
+        i += 1
+    TypeKind.Void
+
+# `l` holds async fn f's result, of its declared type (LARB R78): true; false
+# for a unit fn, or a result ritz1 can't hold in a future yet (an array, a
+# reference, a fn).
+pub fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
+    let t: TypeKind = f.return_type
+    if t == TypeKind.Void or f.ret_fn_sig != null or f.ret_ref != null or f.ret_array != null or f.ret_ptr_array != null
+        return false
+    match t
+        TypeKind.Struct =>
+            al_set_struct(l, f.return_type_name)
+            return true
+        TypeKind.Ptr =>
+            if f.return_type_name.ptr == null
+                return false
+            al_set_scalar(l, TypeKind.Ptr)
+            let pt: TypeKind = al_prim_of(f.return_type_name)
+            if pt != TypeKind.Void
+                l.pointee = pt
+            else
+                l.pointee = TypeKind.Struct
+                l.type_name = f.return_type_name
+            return true
+        _ => pass
+    if t == TypeKind.PtrPtr or al_type_unsupported(t, TypeKind.Void)
+        return false
+    al_set_scalar(l, t)
+    true
+
+pub fn al_type_unsupported(ty: TypeKind, pointee: TypeKind) -> bool
+    if ty == TypeKind.Array or ty == TypeKind.Ref or ty == TypeKind.MutRef
+        return true
+    if (ty == TypeKind.Ptr or ty == TypeKind.PtrPtr) and pointee == TypeKind.Array
+        return true
+    false
+
+# Whether `p` is a `*[N]T`, `@[N]T` or `@&[N]T`: a field holds one as `p`
+# records it (StructField.ptr_array).
+fn al_points_at_array(p: *Param) -> bool
+    if p.param_pointee_array_size <= 0
+        return false
+    p.param_type == TypeKind.Ptr or p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef
+
+fn al_ptr_to_array(ty: TypeKind, pointee: TypeKind) -> bool
+    (ty == TypeKind.Ptr or ty == TypeKind.PtrPtr) and pointee == TypeKind.Array
+
+pub fn al_local_of_param(a: *AlFn, p: *Param)
+    let l: *AlLocal = al_local(a, p.name, p.name_span)
+    al_set_scalar(l, p.param_type)
+    l.is_param = true
+    l.type_name = p.param_type_name
+    l.pointee = p.param_pointee_type
+    l.inner_pointee = p.param_inner_pointee_type
+    l.inner_ref = p.param_inner_ref
+    l.unsupported = al_ptr_to_array(p.param_type, p.param_pointee_type)
+    if al_points_at_array(p)
+        l.ptr_array = p
+        l.unsupported = false
+    if p.is_self_borrow and p.param_type == TypeKind.Struct
+        # A bare `self:&` names no type: it is the impl's, lent.
+        l.ty = TypeKind.MutRef
+        l.type_name = a.owner
+        l.pointee = TypeKind.Struct
+        l.ref_inner = TypeKind.Struct
+        l.lent = true
+        return
+    match p.param_type
+        TypeKind.Ref | TypeKind.MutRef =>
+            # A borrow the future holds: a reference field, as a
+            # struct's `r: @T` is, to the caller's struct or scalar.  The
+            # caller's value outlives the future (it is lent for the call).
+            l.ref_inner = al_referent(p)
+            l.lent = p.is_borrow or p.is_self_borrow
+            l.unsupported = l.ref_inner == TypeKind.Void and l.ptr_array == null
+        TypeKind.Array =>
+            l.array_size = p.param_array_size
+            l.elem = p.param_array_elem_type
+            l.elem_pointee = p.param_array_elem_pointee
+            l.shape = p.param_array_shape
+            l.fn_sig = p.elem_fn_sig
+        TypeKind.Ptr =>
+            l.fn_sig = p.fn_sig
+        _ => pass
+
+# What the reference `p` records (a param, or a `let r: @T`'s var_ref) refers
+# to, if a struct field can hold the reference: a struct (named by
+# p.param_type_name) or a primitive scalar.  TypeKind.Void for anything else
+# (an array, a pointer, a fn), which stays refused.  The flat facts answer,
+# not the parsed chain: a specialisation substitutes only those.
+pub fn al_referent(p: *Param) -> TypeKind
+    let rt: TypeKind = p.param_pointee_type
+    if rt == TypeKind.Struct
+        if p.param_type_name.len == 0
+            return TypeKind.Void
+        return rt
+    if al_prim_name(rt).len == 0
+        return TypeKind.Void
+    rt
+
+# `l`'s type as `s`, a typed declaration, writes it.
+pub fn al_type_of_decl(l: *AlLocal, s: *Stmt)
+    al_set_scalar(l, s.var_type)
+    l.type_name = s.var_type_name
+    l.pointee = s.var_pointee_type
+    l.inner_pointee = s.var_inner_pointee_type
+    l.inner_ref = s.var_inner_ref
+    l.unsupported = al_ptr_to_array(s.var_type, s.var_pointee_type)
+    match s.var_type
+        TypeKind.Ref | TypeKind.MutRef =>
+            l.unsupported = true
+            if s.var_ref != null
+                l.ref_inner = al_referent(s.var_ref)
+                if al_points_at_array(s.var_ref)
+                    l.ptr_array = s.var_ref
+                l.unsupported = l.ref_inner == TypeKind.Void and l.ptr_array == null
+        TypeKind.Array =>
+            l.array_size = s.var_array_size
+            l.elem = s.var_array_elem_type
+            l.elem_pointee = s.var_array_elem_pointee
+            l.shape = s.var_array_shape
+            l.fn_sig = s.var_fn_sig
+            # `[N]*[M]T`: no field keeps what its elements point at.
+            let rec: *ArrayElem = s.var_array
+            l.unsupported = rec != null and (rec.ptr_array != null or rec.ptr_plane != null)
+        TypeKind.Ptr =>
+            l.fn_sig = s.var_fn_sig
+        _ => pass
+
+# The first error only, as ritz0 stops at its first.
+pub fn al_refuse(ctx: @&ParseCtx, a: *AlFn, m: @&String, span: SrcSpan)
+    if a.errs == 0
+        diag_error_buf(ctx, a.file, span, m)
+    a.errs += 1
+
+pub fn al_prim_name(t: TypeKind) -> StrView
+    match t
+        TypeKind.I8 =>
+            return "i8"
+        TypeKind.I16 =>
+            return "i16"
+        TypeKind.I32 =>
+            return "i32"
+        TypeKind.I64 =>
+            return "i64"
+        TypeKind.U8 =>
+            return "u8"
+        TypeKind.U16 =>
+            return "u16"
+        TypeKind.U32 =>
+            return "u32"
+        TypeKind.U64 =>
+            return "u64"
+        TypeKind.Bool =>
+            return "bool"
+        TypeKind.F32 =>
+            return "f32"
+        TypeKind.F64 =>
+            return "f64"
+        _ => pass
+    strview_empty()

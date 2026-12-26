@@ -5,8 +5,9 @@
 # DNS, as nsswitch's `files dns` does, and DNS asks for A then AAAA records
 # through the resolv.conf servers and search list; IPv4 addresses come first
 # in the result. Each step takes its inputs, so the decisions are tested over
-# a scripted transport; lookup_host wires them to the real files, UDP, the
-# monotonic clock and the CSPRNG.
+# a scripted transport; host_lookup wires them to the real files, UDP, the
+# monotonic clock and the CSPRNG, and lookup_host is the same for a caller
+# that is no task.
 
 import ritzlib.config { config_read }
 import ritzlib.errno { Errno }
@@ -70,15 +71,15 @@ pub fn system_resolver<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
 # The A then AAAA addresses DNS gives `name`, IPv4 first. Err(NotFound) when
 # neither family has a record; Err(Resolve) when a server failed and no
 # address came back.
-pub fn resolve_addresses<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+pub async fn resolve_addresses<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, name: StrView
 ) -> Result<Vec<IpAddr>, LookupError>
     var out: Vec<IpAddr> = vec_new<IpAddr>()
     var failure: Option<ResolveError> = None
-    match addresses_of<T, S, C, R>(resolver, name, RecordType.A)
+    match await addresses_of<T, S, C, R>(resolver, name, RecordType.A)
         Ok(found) => out = found
         Err(e) => failure = server_failure(e)
-    match addresses_of<T, S, C, R>(resolver, name, RecordType.Aaaa)
+    match await addresses_of<T, S, C, R>(resolver, name, RecordType.Aaaa)
         Ok(found) =>
             for i in 0..found.len
                 out.push(found[i])
@@ -93,10 +94,10 @@ pub fn resolve_addresses<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
         None => Err(LookupError.NotFound)
 
 # The `qtype` addresses DNS gives `name`, or why the lookup failed.
-fn addresses_of<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+async fn addresses_of<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType
 ) -> Result<Vec<IpAddr>, ResolveError>
-    let found: SearchAnswer = resolver.resolve_name(name, qtype, DEFAULT_PROFILE)?
+    let found: SearchAnswer = (await resolver.resolve_name(name, qtype, DEFAULT_PROFILE))?
     Ok(answer_addresses(@found.message))
 
 # `e` when it means the servers did not answer; None when it is an answer
@@ -168,9 +169,16 @@ impl Random for SystemRandom
         let hi: u16 = (self.next_byte() as u16) << 8
         hi | (self.next_byte() as u16)
 
-# The addresses of `name`, IPv4 first: the literal itself, else /etc/hosts,
-# else DNS through /etc/resolv.conf. The Err names why there is none.
+# host_lookup for a caller that is no task, or that takes the lookup as
+# a function: the wait for DNS is made where it stands.
 pub fn lookup_host(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    await host_lookup(name)
+
+# The addresses of `name`, IPv4 first: the literal itself, else /etc/hosts,
+# else DNS through /etc/resolv.conf. The Err names why there is none. A
+# task that awaits it leaves the program's other tasks running while DNS
+# answers.
+pub async fn host_lookup(name: StrView) -> Result<Vec<IpAddr>, LookupError>
     match IpAddr.parse(name)
         Ok(ip) =>
             var one: Vec<IpAddr> = vec_new<IpAddr>()
@@ -188,10 +196,10 @@ pub fn lookup_host(name: StrView) -> Result<Vec<IpAddr>, LookupError>
         Ok(r) => r
         Err(e) => return Err(LookupError.Random(e))
     let conf: ResolvConf = parse_resolv_conf(text.as_view())
-    var resolver = system_resolver(
+    var resolver: Resolver<UdpTransport, TcpTransport, SystemClock, SystemRandom> = system_resolver(
         UdpTransport.new(), TcpTransport.new(), SystemClock {}, random, conf
     )?
-    resolve_addresses<UdpTransport, TcpTransport, SystemClock, SystemRandom>(@&resolver, name)
+    await resolve_addresses<UdpTransport, TcpTransport, SystemClock, SystemRandom>(@&resolver, name)
 
 # /etc/hosts, or no entries when it cannot be read, as the C library reads
 # a missing hosts file.

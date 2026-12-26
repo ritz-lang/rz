@@ -4,14 +4,15 @@
 # and wait while the answer is produced.  The globals are copied by fork;
 # the child reaches them through the fixture's methods.
 
+import ritzlib.async.runtime { Runtime, pause }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.process { Process, spawn_fn }
 import ritzlib.span { span_from_vec }
 import ritzlib.timer { now_millis }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 import dns.build { build_query }
-import dns.transport { DnsTransportError }
+import dns.transport { DnsTransportError, Reply }
 import dns.types
 import dns.wire { parse_dns_message }
 import dns.udp { UdpTransport, random_query_id }
@@ -21,6 +22,10 @@ import test.support.fixture {
 
 const QUERY_ID: u16 = 0x1234
 const DEADLINE_MS: i64 = 2000
+# How long the late fixture holds its answer back, and how often the task
+# beside the exchange ticks while it waits.
+const LATE_MS: i32 = 100
+const TICK_MS: i64 = 5
 
 var g_server: Server
 var g_attacker: Server
@@ -52,6 +57,41 @@ fn serve_forged_then_real_child() -> i32
         return 4
     0
 
+# Child body: answer one query, LATE_MS after it arrives.
+fn serve_late_child() -> i32
+    var buf: Vec<u8> = vec_new<u8>()
+    let from: SocketAddr = match g_server.receive(@&buf)
+        Some(a) => a
+        None => return 1
+    let reply: Vec<u8> = echo_response(span_from_vec<u8>(@buf), ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
+    if reply.len == 0
+        return 2
+    sleep_ms(LATE_MS)
+    if not g_server.send_to(span_from_vec<u8>(@reply), @from)
+        return 3
+    0
+
+# Counts while an exchange waits: proof that other tasks run meanwhile.
+struct Ticks
+    n: i32
+    done: bool
+
+async fn tick_until_done(ticks: @&Ticks)
+    while not ticks.done
+        await pause(duration_ms(TICK_MS))
+        ticks.n += 1
+
+# One exchange of `query` with `server`, as a task: true when it was answered.
+async fn exchange_then_done(query: @Vec<u8>, server: SocketAddr, ticks: @&Ticks) -> bool
+    var transport: UdpTransport = UdpTransport.new()
+    let deadline: u64 = (now_millis() as u64) + DEADLINE_MS as u64
+    let reply: Result<Reply, DnsTransportError> = await transport.exchange(
+        span_from_vec<u8>(query), server, deadline
+    )
+    let answered: bool = reply.is_ok()
+    ticks.done = true
+    answered
+
 # Whether `p` exited 0.
 fn child_ok(p: @&Process) -> bool
     match p.wait()
@@ -74,7 +114,7 @@ fn test_udp_transport_returns_the_matching_reply() -> i32
     var transport: UdpTransport = UdpTransport.new()
     let query: Vec<u8> = test_query()
     let deadline: u64 = (now_millis() as u64) + DEADLINE_MS as u64
-    match transport.exchange(span_from_vec<u8>(@query), server, deadline)
+    match await transport.exchange(span_from_vec<u8>(@query), server, deadline)
         Ok(reply) =>
             match parse_dns_message(reply.view())
                 Ok(msg) =>
@@ -111,7 +151,7 @@ fn test_udp_transport_drops_a_reply_from_another_port() -> i32
     var transport: UdpTransport = UdpTransport.new()
     let query: Vec<u8> = test_query()
     let deadline: u64 = (now_millis() as u64) + DEADLINE_MS as u64
-    match transport.exchange(span_from_vec<u8>(@query), server, deadline)
+    match await transport.exchange(span_from_vec<u8>(@query), server, deadline)
         Ok(reply) =>
             assert reply.from().port() == server.port(), "the forged reply was dropped"
             assert reply.from().port() != g_attacker.address().port(), "not the attacker"
@@ -119,6 +159,36 @@ fn test_udp_transport_drops_a_reply_from_another_port() -> i32
             assert false, "the real reply is accepted after the forged one"
     assert child_ok(@&child), "the fixture served"
     g_attacker.close()
+    g_server.close()
+    0
+
+[[test]]
+fn test_udp_exchange_lets_the_programs_other_tasks_run_while_it_waits() -> i32
+    match bind_loopback()
+        Some(s) => g_server = s
+        None =>
+            assert false, "bind a fixture server"
+            return 1
+    let server: SocketAddr = g_server.address()
+    var child: Process = match spawn_fn(serve_late_child)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "fork the fixture"
+            return 2
+    let query: Vec<u8> = test_query()
+    var ticks: Ticks = Ticks { n: 0, done: false }
+    var rt: Runtime = Runtime.new()
+    var exchange = exchange_then_done(@query, server, @&ticks)
+    var ticking = tick_until_done(@&ticks)
+    rt.spawn(@&exchange)
+    rt.spawn(@&ticking)
+    let ran: bool = rt.run_spawned().is_ok()
+    let answered: bool = await exchange
+
+    assert ran, "both tasks run to their ends"
+    assert answered, "the late answer arrives"
+    assert ticks.n >= 5, "the other task ran while the exchange waited"
+    assert child_ok(@&child), "the fixture served"
     g_server.close()
     0
 
@@ -132,8 +202,9 @@ fn test_udp_transport_times_out_when_nothing_answers() -> i32
     let server: SocketAddr = g_server.address()
     var transport: UdpTransport = UdpTransport.new()
     let query: Vec<u8> = test_query()
-    let deadline: u64 = (now_millis() as u64) + 100
-    match transport.exchange(span_from_vec<u8>(@query), server, deadline)
+    let started: i64 = now_millis()
+    let deadline: u64 = (started as u64) + 100
+    match await transport.exchange(span_from_vec<u8>(@query), server, deadline)
         Ok(_) =>
             assert false, "nothing answers"
         Err(e) =>
@@ -141,7 +212,9 @@ fn test_udp_transport_times_out_when_nothing_answers() -> i32
                 DnsTransportError.Timeout => true
                 _ => false
             assert timed_out, "Timeout"
+    let waited: i64 = now_millis() - started
     g_server.close()
+    assert 100 <= waited < 450, "the wait ends at its deadline"
     0
 
 [[test]]

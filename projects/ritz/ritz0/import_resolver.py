@@ -40,6 +40,7 @@ if _RITZ_DIR not in sys.path:
     sys.path.append(_RITZ_DIR)
 from resolve import package_sources  # noqa: E402
 from parser import enum_from_name  # noqa: E402
+from trait_bounds import COMPILER_TRAITS  # noqa: E402
 
 
 _CACHED_SPAN = rast.Span("<cached>", 0, 0, 0)
@@ -97,6 +98,51 @@ def _rename_uses(node, name: str, new: str, seen: Set[int]) -> None:
         if child is None or isinstance(child, (str, int, float, bool)):
             continue
         _rename_uses(child, name, new, seen)
+
+
+def _shape(node):
+    """`node` without its spans and source file: what two declarations that
+    say the same have in common."""
+    if isinstance(node, (list, tuple)):
+        return tuple(_shape(child) for child in node)
+    if isinstance(node, dict):
+        return tuple(sorted((str(k), _shape(v)) for k, v in node.items()))
+    if not hasattr(node, '__dataclass_fields__'):
+        return node if isinstance(node, (str, int, float, bool, type(None))) else repr(node)
+    return (type(node).__name__,) + tuple(
+        (attr, _shape(getattr(node, attr, None))) for attr in node.__dataclass_fields__
+        if attr not in ('span', 'type_span', 'is_pub', 'doc', 'attrs'))
+
+
+def _rename_trait_uses(node, name: str, new: str, seen: Set[int]) -> None:
+    """Every use of the trait `name` under `node` names `new`: an impl's
+    trait, and a bound (`T: name`) of a fn, a method, a type or an impl."""
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, (list, tuple)):
+        for child in node:
+            _rename_trait_uses(child, name, new, seen)
+        return
+    if not hasattr(node, '__dataclass_fields__'):
+        return
+    if isinstance(node, rast.ImplBlock) and node.trait_name == name:
+        node.trait_name = new
+    for attr in ('type_param_bounds',):
+        bounds = getattr(node, attr, None)
+        if isinstance(bounds, dict):
+            for param, traits in bounds.items():
+                bounds[param] = [rast.BoundName(new, getattr(t, 'span', None), getattr(t, 'args', None))
+                                 if str(t) == name else t for t in traits]
+    if isinstance(node, rast.TypeParam):
+        node.bounds = [new if b == name else b for b in node.bounds]
+    for attr in node.__dataclass_fields__:
+        if attr == 'span':
+            continue
+        child = getattr(node, attr, None)
+        if child is None or isinstance(child, (str, int, float, bool, dict)):
+            continue
+        _rename_trait_uses(child, name, new, seen)
 
 
 def _rename_const_uses(node, renamed: Dict[str, str], seen: Set[int]) -> None:
@@ -460,6 +506,9 @@ class ImportResolver:
         # that sees one of those sees the definition kept.
         self._type_twins: Dict[str, List[rast.Item]] = {}
         self._type_copies: Dict[str, Set[str]] = {}
+        # The same for a trait (§15.3): one of a name already registered,
+        # differing, from another file; _settle_trait_twins decides.
+        self._trait_twins: Dict[str, List[rast.TraitDef]] = {}
         # Impl blocks indexed by (trait_name or None, type_name)
         self.impls: List[rast.ImplBlock] = []
         # Static assertions (not exported, but kept for const eval)
@@ -832,6 +881,7 @@ class ImportResolver:
         for item in non_imports:
             self._register_item(item, source_path)
         self._settle_type_twins(source_path, rename=not closure_only)
+        self._settle_trait_twins(source_path, rename=not closure_only)
         if not closure_only:
             self._qualify_seen_variants()
             self._keep_one_fn(source_path)
@@ -1538,18 +1588,23 @@ class ImportResolver:
                 yield method
 
     def _generic_uses(self, path: str, name: str) -> bool:
-        """Does a generic fn or generic impl method of the module at `path`
-        name its file's fn `name`, to call it or as a value?"""
+        """Does a body of the module at `path` that this compile reads name
+        its file's fn `name`, to call it or as a value: a generic fn or
+        generic impl method, whose instance is emitted here, or an async fn
+        or method, whose future is laid out here from what it awaits
+        (§16.1)?"""
         if path == self._main_source:
             return False  # its own instances are emitted with its own fns
         module = self.loaded_modules.get(path)
         if module is None:
             return False  # registered from metadata: no generics (see above)
         for item in module.items:
-            if isinstance(item, rast.FnDef) and item.type_params:
+            if isinstance(item, rast.FnDef) and (item.type_params or item.is_async):
                 templates = [item]
             elif isinstance(item, rast.ImplBlock) and item.type_params:
                 templates = item.methods
+            elif isinstance(item, rast.ImplBlock):
+                templates = [m for m in item.methods if m.is_async]
             else:
                 continue
             if any(uses_fn(fn, name) for fn in templates):
@@ -1692,6 +1747,83 @@ class ImportResolver:
                 for item in items:
                     self._file_type(item)
 
+    def _trait_sees(self, path: str, name: str, files: Set[str]) -> bool:
+        """Is the trait `name` that `files` declare in the namespace of the
+        module at `path`: declared there, or `pub` in a module it imports,
+        directly or by `pub import`, whole or with `name` in the import's
+        list (§15.1)?"""
+        from selective_import import _Definitions, _is_pub
+        if path in files:
+            return True
+        if self._definitions is None:
+            self._definitions = _Definitions(self)
+        for imp in self._imports_of(path):
+            target = self._resolve_import_path(imp.path, path)
+            if target is None or (imp.items and name not in imp.items):
+                continue
+            entry = self._definitions.defined(target).get(name)
+            if entry is not None and entry[1] in files and _is_pub(entry[0]):
+                return True
+        return False
+
+    def _settle_trait_twins(self, source_path: str, rename: bool = True) -> None:
+        """Traits follow the fn rule too (LANGUAGE_SPEC §15.3): two traits of
+        one name in different modules conflict only in a file that sees both,
+        declared or imported.  Where none does, each `impl Trait for T` and
+        each bound means the trait its own file sees: the one this file sees
+        keeps its name, and every other is renamed `Name__<file hash>` in
+        the items of the files that see it, so the merged module holds both
+        and every later pass, which finds a trait by its name, finds the
+        right one.  Without `rename` (a closure query) conflicts are still
+        refused, and nothing is renamed."""
+        for name, held in list(self._trait_twins.items()):
+            by_file: Dict[str, rast.TraitDef] = {self.traits[name].source_file: self.traits[name]}
+            for twin in held:
+                by_file.setdefault(twin.source_file, twin)
+            # Declarations that say the same are one trait, as a type's
+            # identical repeats are.
+            groups: List[Set[str]] = []
+            for f, trait in by_file.items():
+                same = next((g for g in groups
+                             if _shape(by_file[next(iter(g))]) == _shape(trait)), None)
+                if same is None:
+                    groups.append({f})
+                else:
+                    same.add(f)
+            for path in sorted(self.processed_files):
+                seen = [g for g in groups if self._trait_sees(path, name, g)]
+                if len(seen) >= 2:
+                    first, second = sorted(min(g) for g in seen)[:2]
+                    where = '' if any(path in g for g in seen) else f"; {path} sees both"
+                    raise ImportError(
+                        f"Conflicting trait definition for '{name}': "
+                        f"defined in both {first} and {second}{where}")
+            del self._trait_twins[name]
+            if not rename:
+                continue
+            own = next((g for g in groups if self._trait_sees(source_path, name, g)), groups[0])
+            self.traits[name] = by_file[min(own)]
+            for group in groups:
+                if group is own:
+                    continue
+                new = f"{name}__{file_digest(min(group))}"
+                seers = {p for p in self.processed_files if self._trait_sees(p, name, group)}
+                trait = by_file[min(group)]
+                trait.written_name = name
+                self.traits[new] = trait
+                self._rename_trait(name, new, seers)
+
+    def _rename_trait(self, name: str, new: str, files: Set[str]) -> None:
+        """The trait `name` is `new` in every item declared by one of
+        `files`: the declaration, an impl's trait and a bound."""
+        seen: Set[int] = set()
+        for item in self._all_items():
+            if getattr(item, 'source_file', None) not in files:
+                continue
+            if isinstance(item, rast.TraitDef) and item.name == name:
+                item.name = new
+            _rename_trait_uses(item, name, new, seen)
+
     def _all_items(self) -> List[rast.Item]:
         """Every item registered so far, twins held aside included."""
         items: List[rast.Item] = []
@@ -1706,6 +1838,8 @@ class ImportResolver:
         items.extend(self.extern_fns.values())
         items.extend(self.impls)
         items.extend(self.static_asserts)
+        for twins in self._trait_twins.values():
+            items.extend(twins)
         for held in self._type_twins.values():
             items.extend(held)
             items.extend(h.from_fn for h in held if getattr(h, 'from_fn', None) is not None)
@@ -1941,11 +2075,17 @@ class ImportResolver:
                 self.type_aliases[item.name] = item
 
         elif isinstance(item, rast.TraitDef):
-            if item.name in self.traits:
-                existing = self.traits[item.name]
-                # For now, last one wins (like functions)
-                pass
-            self.traits[item.name] = item
+            existing = self.traits.get(item.name)
+            if (existing is not None and existing.source_file != source_file
+                    and item.name not in COMPILER_TRAITS
+                    and _shape(existing) != _shape(item)):
+                # Another module's trait of this name: both stand unless
+                # some file sees the two (_settle_trait_twins).
+                self._trait_twins.setdefault(item.name, []).append(item)
+            else:
+                # A repeat of one declaration, or the compiler's own trait
+                # spelled again: the last stands for all.
+                self.traits[item.name] = item
 
         elif isinstance(item, rast.ImplBlock):
             # Impl blocks are collected into a list

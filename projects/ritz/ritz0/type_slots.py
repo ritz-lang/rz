@@ -170,7 +170,7 @@ class SlotInferMixin:
     def _check_if(self, expr: rast.If) -> rast.Type:
         """Type check if expression."""
         slot, discarded = self._take_tail_slot(), self._take_discarding()
-        cond_type = self._infer_type(expr.cond)
+        cond_type = self._used_type(expr.cond)
         if not self._is_bool_or_opaque(cond_type):
             self._error(f"if condition must be bool, got {self._type_str(cond_type)}",
                       expr.cond.span)

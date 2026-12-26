@@ -1,0 +1,267 @@
+# net_wait_test: a program parked on the network still hears its pipes and
+# its terminal (libnet.session's park_among, and libnet.blocking's wait
+# under ritzlib.async.runtime).
+#
+#   /test/net_wait_test PORT
+#
+# tools/test_grab_boot.sh runs it from the shell, beside netd and the HTTP
+# fixture on 10.0.2.2:PORT, and types a line each time it asks for one.
+#
+#   idle pipe    an empty pipe leaves a park to its deadline
+#   ready pipe   a pipe that holds a byte ends a park at once
+#   typed        a typed line ends a park long before its deadline
+#   tasks        one task reads the fixture's /slow over libnet.blocking, the
+#                reply five seconds away, while another reads a typed line:
+#                the line is read first, and the reply still comes
+#
+# Prints "[net_wait_test] <check> PASS: ..." per check, then "[net_wait_test]
+# ALL PASSED" and exits 0; or "[net_wait_test] FAIL: <why>" and exits 1.
+
+import ritzlib.async.runtime { Runtime, readable }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, PollFd, fd_stdin, pipe, poll }
+import ritzlib.instant { Instant }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import driver_abi.wait { EVENT_DATA }
+import libnet.blocking { BlockingTcp, net_attach, wait_for_service }
+import libnet.error { NetError }
+import libnet.session { ParkNotice, Session, SessionError }
+
+const HOST: [4]u8 = [10, 0, 2, 2]
+const MAX_PORT: i64 = 65535
+const REQUEST: StrView = "GET /slow HTTP/1.0\r\n\r\n"
+
+const IDLE_PARK_MS: i64 = 300
+# A park that ends sooner than this with nothing to hear did not sleep.
+const IDLE_LEAST_MS: i64 = 250
+# The deadline of a park that something is to end, and the latest it may end.
+const HEARD_PARK_MS: i64 = 20000
+const HEARD_LIMIT_MS: i64 = 10000
+const CONNECT_TIMEOUT_MS: i64 = 10000
+const REPLY_TIMEOUT_MS: i64 = 30000
+const LINE_MAX: i64 = 64
+const REPLY_MAX: i64 = 256
+
+# Why a check failed.
+enum WaitFail
+    Usage
+    NoNetd                          # netd published no lease
+    Attach(SessionError)
+    NetdGone                        # netd exited during a park
+    NoPipe(Errno)
+    PipeWrite(Errno)
+    IdleEarly(i64)                  # ms a park lasted with an empty pipe listed
+    ReadyLate(i64)                  # ms a park lasted with a readable pipe listed
+    TypedLate(i64)                  # ms a park lasted with the terminal listed
+    NoLine                          # the terminal held no line to read
+    Reattach(NetError)
+    Connect(NetError)
+    Request(NetError)
+    Stuck                           # the runtime could not finish the two tasks
+    NoReply                         # the host closed without a byte
+    Reply(NetError)
+    LineAfterReply(i64, i64)        # ms into the run: the line, the reply
+
+impl WaitFail
+    fn report(self: @WaitFail)
+        match *self
+            Usage => print("usage: net_wait_test PORT\n")
+            NoNetd => print("[net_wait_test] FAIL: netd published no lease\n")
+            Attach(e) => print("[net_wait_test] FAIL: attach: {e.message()}\n")
+            NetdGone => print("[net_wait_test] FAIL: netd exited during a park\n")
+            NoPipe(e) => print("[net_wait_test] FAIL: pipe: {e.name()}\n")
+            PipeWrite(e) => print("[net_wait_test] FAIL: writing the pipe: {e.name()}\n")
+            IdleEarly(ms) =>
+                print("[net_wait_test] FAIL: a park beside an empty pipe ended in {ms} ms\n")
+            ReadyLate(ms) =>
+                print("[net_wait_test] FAIL: a park beside a readable pipe took {ms} ms\n")
+            TypedLate(ms) =>
+                print("[net_wait_test] FAIL: a typed line did not end a park: {ms} ms\n")
+            NoLine => print("[net_wait_test] FAIL: the terminal held no line\n")
+            Reattach(e) => print("[net_wait_test] FAIL: attach again: {e.message()}\n")
+            Connect(e) => print("[net_wait_test] FAIL: connect: {e.message()}\n")
+            Request(e) => print("[net_wait_test] FAIL: request: {e.message()}\n")
+            Stuck => print("[net_wait_test] FAIL: the two tasks did not finish\n")
+            NoReply => print("[net_wait_test] FAIL: the host closed without a reply\n")
+            Reply(e) => print("[net_wait_test] FAIL: reply: {e.message()}\n")
+            LineAfterReply(line, reply) =>
+                print("[net_wait_test] FAIL: the line was read at {line} ms, ")
+                print("after the reply at {reply} ms\n")
+
+# Ask the test for a line: it types one a second later.
+fn ask()
+    print("[net_wait_test] type a line\n")
+
+# One park on the exchange beside `fds`: how long it lasted, in ms.
+fn park_ms(session: @Session, fds: Span<PollFd>, deadline_ms: i64) -> Result<i64, WaitFail>
+    let began: Instant = Instant.now()
+    match session.park_among(EVENT_DATA, fds, deadline_ms as u64)
+        ParkNotice.ServiceGone => return Err(WaitFail.NetdGone)
+        ParkNotice.Inbox(_) => pass
+        ParkNotice.Woke => pass
+    Ok(began.elapsed().as_millis())
+
+fn pipe_checks(session: @Session) -> Result<(), WaitFail>
+    var ends: Pipe = match pipe()
+        Ok(made) => made
+        Err(e) => return Err(WaitFail.NoPipe(e))
+    defer ends.close_quiet()
+    var fds: []PollFd = [ends.read.poll_readable()]
+    let idle: i64 = park_ms(session, @fds, IDLE_PARK_MS)?
+    if idle < IDLE_LEAST_MS
+        return Err(WaitFail.IdleEarly(idle))
+    print("[net_wait_test] idle pipe PASS: parked {idle} ms\n")
+    match ends.write.write_str("x")
+        Ok(_) => pass
+        Err(e) => return Err(WaitFail.PipeWrite(e))
+    let ready: i64 = park_ms(session, @fds, HEARD_PARK_MS)?
+    if ready > HEARD_LIMIT_MS
+        return Err(WaitFail.ReadyLate(ready))
+    print("[net_wait_test] ready pipe PASS: woke after {ready} ms\n")
+    Ok(())
+
+# True when `typed` holds a line's end, as a cooked or a raw terminal gives it.
+fn ends_line(typed: [u8]) -> bool
+    for b in typed
+        if b == '\n' or b == '\r'
+            return true
+    false
+
+# Read the line the terminal holds, to its end. Err(NoLine) when it holds
+# nothing.
+fn take_line(stdin: @Fd) -> Result<(), WaitFail>
+    var fds: []PollFd = [stdin.poll_readable()]
+    if poll(@fds, 0).unwrap_or(0) == 0
+        return Err(WaitFail.NoLine)
+    var line: [LINE_MAX]u8
+    let room: [u8] = @line
+    loop
+        let n: i64 = stdin.read(room).unwrap_or(0)
+        if n <= 0
+            return Err(WaitFail.NoLine)
+        if ends_line(room.to(n))
+            return Ok(())
+
+fn typed_check(session: @Session) -> Result<(), WaitFail>
+    let stdin: Fd = fd_stdin()
+    var fds: []PollFd = [stdin.poll_readable()]
+    ask()
+    let took: i64 = park_ms(session, @fds, HEARD_PARK_MS)?
+    if took > HEARD_LIMIT_MS
+        return Err(WaitFail.TypedLate(took))
+    take_line(@stdin)?
+    print("[net_wait_test] typed PASS: the line ended the park after {took} ms\n")
+    Ok(())
+
+# The slow read's end.
+enum Reply
+    Waiting
+    Came(i64)                       # ms into the run
+    Empty                           # the host closed without a byte
+    Failed(NetError)
+
+# What the two tasks saw, and when.
+struct Run
+    began: Instant
+    typed: [LINE_MAX]u8             # where read_typed reads
+    line_ms: Option<i64>            # when the typed line's end was read
+    reply: Reply
+
+async fn read_typed(run: @&Run)
+    let stdin: Fd = fd_stdin()
+    let room: [u8] = @run.typed
+    loop
+        await readable(@stdin)
+        let n: i64 = stdin.read(room).unwrap_or(0)
+        if n <= 0
+            return
+        if ends_line(room.to(n))
+            run.line_ms = Some(run.began.elapsed().as_millis())
+            return
+
+# The read waits in place, in libnet.blocking: the runtime runs read_typed
+# meanwhile.
+async fn read_reply(run: @&Run, stream: @&BlockingTcp)
+    var buf: [REPLY_MAX]u8
+    run.reply = match stream.read(@buf)
+        Ok(n) => if n > 0 then Reply.Came(run.began.elapsed().as_millis()) else Reply.Empty
+        Err(e) => Reply.Failed(e)
+
+fn slow_stream(port: u16) -> Result<BlockingTcp, WaitFail>
+    match net_attach()
+        Ok(_) => pass
+        Err(e) => return Err(WaitFail.Reattach(e))
+    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(HOST)), port)
+    var stream: BlockingTcp = match BlockingTcp.connect(addr, Some(CONNECT_TIMEOUT_MS))
+        Ok(open) => open
+        Err(e) => return Err(WaitFail.Connect(e))
+    match stream.write_all(span_from_strview(REQUEST))
+        Ok(_) => pass
+        Err(e) => return Err(WaitFail.Request(e))
+    stream.set_timeout(Some(REPLY_TIMEOUT_MS))
+    Ok(stream)
+
+fn tasks_check(port: u16) -> Result<(), WaitFail>
+    var stream: BlockingTcp = slow_stream(port)?
+    var run: Run
+    run.began = Instant.now()
+    run.line_ms = None
+    run.reply = Reply.Waiting
+    ask()
+    var rt: Runtime = Runtime.new()
+    var typing = read_typed(@&run)
+    var replying = read_reply(@&run, @&stream)
+    rt.spawn(@&typing)
+    rt.spawn(@&replying)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return Err(WaitFail.Stuck)
+    let line: i64 = match run.line_ms
+        Some(ms) => ms
+        None => return Err(WaitFail.NoLine)
+    let reply: i64 = match run.reply
+        Came(ms) => ms
+        Empty => return Err(WaitFail.NoReply)
+        Failed(e) => return Err(WaitFail.Reply(e))
+        Waiting => return Err(WaitFail.Stuck)
+    if line >= reply
+        return Err(WaitFail.LineAfterReply(line, reply))
+    print("[net_wait_test] tasks PASS: the line was read at {line} ms, the reply at {reply} ms\n")
+    Ok(())
+
+fn port_of(args: Span<StrView>) -> Result<u16, WaitFail>
+    if args.len() != 2
+        return Err(WaitFail.Usage)
+    match args[1].parse_i64()
+        Some(n) => if 1 <= n <= MAX_PORT then Ok(n as u16) else Err(WaitFail.Usage)
+        None => Err(WaitFail.Usage)
+
+# The park checks hold their own attachment, and give it back before
+# libnet.blocking takes the process's one.
+fn park_checks() -> Result<(), WaitFail>
+    if not wait_for_service()
+        return Err(WaitFail.NoNetd)
+    let session: Session = match Session.attach()
+        Ok(held) => held
+        Err(e) => return Err(WaitFail.Attach(e))
+    defer session.release()
+    pipe_checks(@session)?
+    typed_check(@session)
+
+fn run_checks(args: Span<StrView>) -> Result<(), WaitFail>
+    let port: u16 = port_of(args)?
+    park_checks()?
+    tasks_check(port)
+
+pub fn main(args: Span<StrView>) -> i32
+    match run_checks(args)
+        Ok(_) =>
+            print("[net_wait_test] ALL PASSED\n")
+            0
+        Err(why) =>
+            why.report()
+            1

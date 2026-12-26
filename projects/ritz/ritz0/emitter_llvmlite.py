@@ -10,10 +10,11 @@ doesn't include the x86 asm parser.
 """
 
 import contextlib
+import copy
 import hashlib
 import os
-import re
 import sys
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Dict, Optional, Tuple, List, Union, Sequence, Set, Iterator
@@ -44,7 +45,8 @@ import type_order
 import match_coverage
 from match_place import Matched, place_of, write_reaches
 from metadata import type_to_string
-from async_transform_v2 import (generate_state_machine, AsyncStateMachine, UntypedAsyncLocal, AsyncLoweringError,
+from async_transform_v2 import (analyze_for_lowering, generate_from, self_await, impl_owners,
+                                AsyncStateMachine, UntypedAsyncLocal, AsyncLoweringError,
                                 poll_source_outside_async, DeclSigs,
                                 PollAbi, future_type_name, poll_fn_name, async_fn_of_future_type)
 from const_eval import ConstEvaluator, ConstEvalError, fold_literal_i64
@@ -280,6 +282,10 @@ EDGE_TABLE_MASK = EDGE_TABLE_SIZE - 1
 # stack slot up to 8 regardless, so A changes no stack layout.  ritz1's
 # emit_byval_array_attr writes the same A.
 
+
+# Set (to anything) to have each async fn's future size printed on stderr
+# as its object is emitted (LLVMEmitter._report_future_sizes).
+FUTURE_SIZES_ENV = "RITZ_FUTURE_SIZES"
 
 # the largest stack frame a fn may have, the default
 # `ulimit -s`.  lexis's `main` held its stylesheet and selector map by value
@@ -525,6 +531,13 @@ class _SretAwareBuilder(ir.IRBuilder):
         if not self._emitter._retarget_slot(value, dest):
             self.store(value, dest)
 
+    def store_result(self, value, dest):
+        """`store_fresh` of a fn's result into its sret slot, `dest`, where a
+        `var` marked `is_result` has built it already."""
+        if isinstance(value, ir.LoadInstr) and value.operands[0] is dest:
+            return
+        self.store_fresh(value, dest)
+
     def call(self, fn, args, name='', cconv=None, tail=False, fastmath=(),
              attrs=(), arg_attrs=None, byval=None, sret=None):
         # `byval` overrides the {logical index: %T} map, and `sret` the
@@ -669,7 +682,7 @@ class _SretAwareBuilder(ir.IRBuilder):
         if sret_ty is None:
             return super().ret(value)
         # `return f()`: let f write the caller's sret slot directly.
-        self.store_fresh(value, fn.args[0])
+        self.store_result(value, fn.args[0])
         return self.ret_void()
 
 
@@ -992,6 +1005,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._held_operands: List[Tuple[int, ir.Value]] = []
         # Per open loop: len(_temp_frames) at the loop (see _loop_drop_depth).
         self._loop_temp_depth: List[int] = []
+        # A `Leave`'s statements, until its jump has dropped its scopes.
+        self._after_scope_drops: Sequence[rast.Stmt] = ()
 
         # Type aliases: name -> Ritz type
         self.type_aliases: Dict[str, rast.Type] = {}
@@ -1055,6 +1070,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Async function registry: tracks which functions are async
         # Used during await transformation to know when to call foo$poll vs foo
         self.async_functions: Set[str] = set()
+        # The async methods among them, by their flattened fn names (§16.4).
+        self.async_methods: Set[str] = set()
 
         # Context for current async function being emitted (if any)
         self.in_async_fn: bool = False
@@ -1499,6 +1516,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 expr, lambda n: n in self.locals or n in self.params)
             if variant_ty is not None:
                 return variant_ty
+        if isinstance(expr, rast.MethodCall) and getattr(self, "async_methods", None):
+            # A call of an async method is the method's future (§16.4).
+            symbol = self._async_method_symbol(expr)
+            if symbol is not None:
+                return rast.NamedType(expr.span, future_type_name(symbol))
         if isinstance(expr, EMITTER_READS):
             return self._typed_type(expr)
         if isinstance(expr, rast.Ident):
@@ -3013,6 +3035,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(item, rast.TypeAlias):
                 self._process_type_alias(item)
 
+        if os.environ.get(FUTURE_SIZES_ENV):
+            self._report_future_sizes(module, source_file)
+
         # Third pass: collect constants, module-level vars, and extern declarations
         const_exprs = []
         strview_aliases = []
@@ -3356,6 +3381,45 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         return ir_str
 
+    def _report_future_sizes(self, module: rast.Module, source_file: Optional[str]) -> None:
+        """With `RITZ_FUTURE_SIZES` set: on stderr, one line for the future
+        of each async fn this object lays out as its own (the file's async
+        fns, and each instance of a generic one it uses), largest first:
+
+            future-size: <bytes> <fn> (<field> <bytes>, ..)
+
+        with its three largest fields.  A future holds every awaited child's
+        future and every local kept across an await by value, so a caller's
+        size includes its callees'."""
+        lines = []
+        for item in module.items:
+            symbol, instance = getattr(item, 'future_of', (None, False))
+            if symbol is None:
+                continue
+            if not instance and source_file is not None and getattr(
+                    item, 'source_file', None) not in (None, source_file):
+                continue
+            llvm = self.struct_types.get(item.name)
+            if llvm is None or not _is_laid_out(llvm):
+                continue
+            fields = sorted(((_abi_size_align(ty)[0], name)
+                             for (name, _), ty in zip(item.fields, llvm.elements)), reverse=True)
+            biggest = ", ".join(f"{name} {size}" for size, name in fields[:3])
+            lines.append((_abi_size_align(llvm)[0], symbol, biggest))
+        for size, symbol, biggest in sorted(lines, reverse=True):
+            print(f"future-size: {size} {symbol} ({biggest})", file=sys.stderr)
+
+    def _retype_rewritten(self, fn: rast.FnDef, old: rast.Expr, new: rast.Expr) -> None:
+        """`new` is `old` as an async fn's poll reads it (a local now a field
+        of the future): the typing pass typed `old`, in `fn`'s body, and
+        `new` is of that type.  Untyped, a call returning a reference passed
+        to an `@T` parameter was spilled and lent as a temporary."""
+        ty = self.typed.type_of(old, within=fn)
+        if ty is None:
+            ty = self.typed.type_of(old)
+        if ty is not None:
+            self.typed.record(new, ty)
+
     def _transform_async_functions(self, module: rast.Module) -> rast.Module:
         """Transform async functions into state machine equivalents.
 
@@ -3364,75 +3428,140 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         - A constructor function (replaces the original fn)
         - A poll function to advance the state machine
 
-        Also populates self.async_functions registry for await transformation.
+        An async method (LANGUAGE_SPEC §16.4) is an async fn whose first
+        parameter is its receiver: its constructor replaces it in its impl,
+        under the method's own name, so `recv.m(..)` dispatches as any method
+        call and builds the future; the future and the poll are named after
+        the method's flattened fn name (`_method_symbol`).
 
-        Currently (MVP): The poll function runs synchronously.
-        Future: True state machine with suspend/resume.
+        Also populates self.async_functions registry for await transformation.
         """
         new_items = []
-        has_async_main = False
 
-        # First pass: collect all async function names
+        # A method's symbol carries its type's declaration key, which the
+        # declaration passes record after this one.
         for item in module.items:
-            if isinstance(item, rast.FnDef) and getattr(item, 'is_async', False):
-                self.async_functions.add(item.name)
-                if item.name == 'main':
-                    has_async_main = True
+            if isinstance(item, (rast.StructDef, rast.EnumDef, rast.TypeAlias)):
+                self.type_decl_keys[item.name] = item.decl_key
 
         # Declared fns, for the type of an untyped `let y = f(x)`.
         # Methods and enums too: a poll source's `Option<T>`.
         fn_sigs = DeclSigs.of_module(module)
+        fn_sigs.move_only = self.move_types.is_move_only
+        fn_sigs.retype = self._retype_rewritten
 
-        # Second pass: transform async functions
+        # First pass: every async fn and async method, by symbol, before any
+        # is lowered: an await may name one declared further down.
+        found: List[Tuple[rast.Item, rast.FnDef, str]] = []
         for item in module.items:
             if isinstance(item, rast.FnDef) and getattr(item, 'is_async', False):
-                # Transform this async function
-                try:
-                    # Pass async_functions so await can recognize calls to async fns
-                    sm = generate_state_machine(item, self.async_functions, fn_sigs)
+                self.async_functions.add(item.name)
+                found.append((item, item, item.name))
+            elif isinstance(item, rast.ImplBlock) and not item.type_params:
+                for method in item.methods:
+                    if not method.is_async or method.type_params:
+                        continue
+                    symbol = self._impl_method_symbol(item, method)
+                    self.async_functions.add(symbol)
+                    self.async_methods.add(symbol)
+                    fn_sigs.by_symbol[symbol] = method
+                    for owner in impl_owners(item):
+                        fn_sigs.async_methods[(owner, method.name)] = symbol
+                    found.append((item, method, symbol))
 
-                    # the generated items belong to the async
-                    # fn's own file.  Without its `source_file` an imported
-                    # async fn's constructor and poll fn read as this file's
-                    # and were defined in every importer (duplicate symbols
-                    # at link); with it they are declared, as any imported fn.
-                    for gen in (sm.future_struct, sm.constructor_fn, sm.poll_fn):
-                        if hasattr(item, 'source_file'):
-                            gen.source_file = item.source_file
-                        gen.is_pub = getattr(item, 'is_pub', False)
+        # Second pass: analyse each, then refuse a future that would hold
+        # itself before any layout is asked for.
+        analyses: Dict[int, object] = {}
+        for _, fn, _ in found:
+            try:
+                analyses[id(fn)] = analyze_for_lowering(fn, self.async_functions, fn_sigs)
+            except (UntypedAsyncLocal, AsyncLoweringError) as e:
+                # A source error, located at the `let` or
+                # the await it can't place.
+                raise EmitError(str(e), e.span) from None
+            except Exception as e:
+                raise self._unlowered(fn, e) from e
+        cycle = self_await([(symbol, fn.name.split('$', 1)[0], analyses[id(fn)].contains)
+                            for _, fn, symbol in found if id(fn) in analyses])
+        if cycle is not None:
+            raise EmitError(cycle[0], cycle[1])
 
-                    # Add the generated items
-                    new_items.append(sm.future_struct)     # The Future struct
+        def lowered(owner: rast.Item, fn: rast.FnDef, symbol: str) -> AsyncStateMachine:
+            """`fn`'s state machine, its items placed as `fn` is: in its
+            file, with its visibility, and a generic's instance in each
+            object that uses it."""
+            try:
+                sm = generate_from(analyses[id(fn)], self.async_functions, fn_sigs, symbol)
+            except (UntypedAsyncLocal, AsyncLoweringError) as e:
+                raise EmitError(str(e), e.span) from None
+            except Exception as e:
+                raise self._unlowered(fn, e) from e
+            # the generated items belong to the async
+            # fn's own file.  Without its `source_file` an imported
+            # async fn's constructor and poll fn read as this file's
+            # and were defined in every importer (duplicate symbols
+            # at link); with it they are declared, as any imported fn.
+            source = getattr(fn, 'source_file', None)
+            if source is None and owner is not fn:
+                source = getattr(owner, 'source_file', None)
+            sm.future_struct.future_of = (symbol, bool(getattr(fn, 'is_monomorphized', False)))
+            for gen in (sm.future_struct, sm.constructor_fn, sm.poll_fn):
+                if source is not None:
+                    gen.source_file = source
+                gen.is_pub = getattr(fn, 'is_pub', False)
+            for gen in (sm.constructor_fn, sm.poll_fn):
+                if getattr(fn, 'is_monomorphized', False):
+                    gen.is_monomorphized = True
+            return sm
 
-                    # Special handling for async main: rename constructor, add wrapper
-                    if item.name == 'main':
-                        # Rename constructor: main -> __main_future
-                        sm.constructor_fn.name = '__main_future'
-                        new_items.append(sm.constructor_fn)
-                        new_items.append(sm.poll_fn)
+        symbols = {id(fn): symbol for _, fn, symbol in found}
+        for item in module.items:
+            if isinstance(item, rast.FnDef) and getattr(item, 'is_async', False):
+                sm = lowered(item, item, item.name)
+                new_items.append(sm.future_struct)     # The Future struct
+                # Special handling for async main: rename constructor, add wrapper
+                if item.name == 'main':
+                    # Rename constructor: main -> __main_future
+                    sm.constructor_fn.name = '__main_future'
+                    new_items.append(sm.constructor_fn)
+                    new_items.append(sm.poll_fn)
 
-                        # Generate sync main wrapper
-                        main_wrapper = self._generate_async_main_wrapper(item.ret_type is not None)
-                        new_items.append(main_wrapper)
-                    else:
-                        new_items.append(sm.constructor_fn)
-                        new_items.append(sm.poll_fn)
-
-                except (UntypedAsyncLocal, AsyncLoweringError) as e:
-                    # A source error, located at the `let` or
-                    # the await it can't place.
-                    raise EmitError(str(e), e.span) from None
-                except Exception as e:
-                    # Fall back to keeping original function if transformation fails
-                    # This allows MVP to work while we develop the full transformation
-                    import sys
-                    print(f"WARNING: Async transform failed for {item.name}: {e}", file=sys.stderr)
-                    new_items.append(item)
+                    # Generate sync main wrapper
+                    main_wrapper = self._generate_async_main_wrapper(item.ret_type is not None)
+                    new_items.append(main_wrapper)
+                else:
+                    new_items.append(sm.constructor_fn)
+                    new_items.append(sm.poll_fn)
+            elif isinstance(item, rast.ImplBlock) and any(id(m) in symbols for m in item.methods):
+                # The impl with each async method's constructor in its place.
+                impl = copy.copy(item)
+                impl.methods = []
+                for method in item.methods:
+                    if id(method) not in symbols:
+                        impl.methods.append(method)
+                        continue
+                    sm = lowered(item, method, symbols[id(method)])
+                    ctor = sm.constructor_fn
+                    ctor.attrs = method.attrs
+                    for attr in ('symbol_type', 'original_fn_name'):
+                        if hasattr(method, attr):
+                            setattr(ctor, attr, getattr(method, attr))
+                    impl.methods.append(ctor)
+                    new_items.append(sm.future_struct)
+                    new_items.append(sm.poll_fn)
+                new_items.append(impl)
             else:
                 new_items.append(item)
 
         # Return modified module
         return rast.Module(items=new_items, span=module.span)
+
+    @staticmethod
+    def _unlowered(fn: rast.FnDef, error: Exception) -> InternalError:
+        """The lowering of the async fn `fn` broke, which is a compiler bug:
+        `fn` kept as written would be a plain fn its callers take for a
+        future."""
+        return InternalError(f"async fn `{fn.name}` could not be lowered: {error}")
 
     def _generate_async_main_wrapper(self, has_result: bool) -> rast.FnDef:
         """Generate a synchronous main wrapper for async main.
@@ -4106,23 +4235,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.impls[key].extend(impl_block.methods)
 
         for method in impl_block.methods:
-            # Mangle name: Type_method, with the type declaration's key so two
-            # unrelated types of one name keep distinct symbols.
-            mangled_name = self._method_symbol(impl_block.type_name, method)
-            # R36's revisit: `impl Display for Span<u8>` names one
-            # instantiation.  A receiver of that type is spelled `Span$u8`
-            # by inference, so register the method under both keys.  Its
-            # symbol is the instance's, `Span$u8_eq`, as ritz1 spells it:
-            # the matrix links ritz0's ritzlib objects into
-            # ritz1's programs, and `Span_eq` would also clash with a second
-            # instantiation's impl in the same trait file.
-            impl_type = impl_block.impl_type
-            if (not impl_block.type_params
-                    and isinstance(impl_type, rast.NamedType) and impl_type.args):
-                instance = mangle_generic_name(impl_type.name, impl_type.args)
-                mangled_name = self._method_symbol(instance, method)
-                self.method_lookup[(instance, method.name)] = mangled_name
-            self.method_lookup[(impl_block.type_name, method.name)] = mangled_name
+            mangled_name = self._impl_method_symbol(impl_block, method)
+            # A receiver of one instantiation's type is spelled `Span$u8` by
+            # inference, so the method is registered under both keys.
+            for owner in impl_owners(impl_block):
+                self.method_lookup[(owner, method.name)] = mangled_name
             self.impl_method_symbols[id(method)] = mangled_name
 
             # Create a copy of the method with the mangled name
@@ -4149,11 +4266,29 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # `Type_method(receiver, ..)`.  That written name is the method's
             # source symbol; the IR symbol also carries its defining file, so
             # resolve the written name to the same function.
-            if '$' not in mangled_name:
+            # An async method has no such spelling: the written name would
+            # be its constructor's, which no `await` or refusal knows.
+            if '$' not in mangled_name and mangled_name not in self.async_methods:
                 base = getattr(method, 'symbol_type', None) or impl_block.type_name
                 free_name = f"{base}_{method.name}"
                 if free_name != mangled_name:
                     self.functions.setdefault(free_name, self.functions[mangled_name])
+
+    def _impl_method_symbol(self, impl_block: rast.ImplBlock, method: rast.FnDef) -> str:
+        """The symbol of `method` of `impl_block`: Type_method, with the type
+        declaration's key so two unrelated types of one name keep distinct
+        symbols.
+
+        R36's revisit: `impl Display for Span<u8>` names one instantiation.
+        Its symbol is the instance's, `Span$u8_eq`, as ritz1 spells it: the
+        matrix links ritz0's ritzlib objects into ritz1's programs, and
+        `Span_eq` would also clash with a second instantiation's impl in the
+        same trait file."""
+        impl_type = impl_block.impl_type
+        if (not impl_block.type_params
+                and isinstance(impl_type, rast.NamedType) and impl_type.args):
+            return self._method_symbol(mangle_generic_name(impl_type.name, impl_type.args), method)
+        return self._method_symbol(impl_block.type_name, method)
 
     def _emit_impl_methods(self):
         """Emit all method bodies from impl blocks.
@@ -5598,10 +5733,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         returned = self._sret_type_of(self.current_fn)
         if returned is None or returned != val.type:
             self._emit_drop_for_all_scopes(exclude_var)
+            self._emit_after_scope_drops()
             self.builder.ret(val)
             return
-        self.builder.store_fresh(val, self.current_fn.args[0])
+        self.builder.store_result(val, self.current_fn.args[0])
         self._emit_drop_for_all_scopes(exclude_var)
+        self._emit_after_scope_drops()
         self.builder.ret_void()
 
     def _alloca_in_entry_block(self, ty: ir.Type, name: str) -> ir.AllocaInstr:
@@ -7556,21 +7693,47 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # builds its future.  Dropped, nothing runs -- not even when the body
         # has no await, which is the case that read as "callable synchronously".
         if name in self.async_functions:
-            raise EmitError(
-                f"calling async fn `{name}` without `await` builds its future and "
-                f"drops it; its body never runs: write `await {name}(...)`", expr.span)
+            raise EmitError(future_rules.bare_async_fn(name), expr.span)
         fn_def = self._fn_defs_by_name.get(name)
         if fn_def is not None and fn_def.has_attr('must_use'):
             raise EmitError(
                 f"result of [[must_use]] fn '{name}' is discarded", expr.span)
 
+    def _async_method_symbol(self, call: rast.MethodCall) -> Optional[str]:
+        """The flattened fn name of the async method whose future `call`
+        builds (`recv.m(..)`, or `Type.f(..)` for one with no receiver);
+        None when `call` is any other method call."""
+        recv = call.expr
+        while isinstance(recv, rast.Grouped):
+            recv = recv.expr
+        if (isinstance(recv, rast.Ident) and recv.name not in self.locals
+                and recv.name not in self.params and recv.name not in self.globals):
+            owner = recv.name
+        else:
+            ty = resolve_alias_in(self._infer_ritz_type(recv), self.type_aliases)
+            if isinstance(ty, (rast.PtrType, rast.RefType)):
+                ty = resolve_alias_in(ty.inner, self.type_aliases)
+            if not isinstance(ty, rast.NamedType):
+                return None
+            owner = mangle_generic_name(ty.name, ty.args) if ty.args else ty.name
+        symbol = self.method_lookup.get((owner, call.method))
+        return symbol if symbol in self.async_methods else None
+
     def _reject_discarded_method(self, expr: rast.MethodCall,
                                  fn_def: rast.FnDef) -> None:
         """Reject `expr`, a method call resolved to `fn_def`, if its value
         is discarded and the method is `[[must_use]]` (LANGUAGE_SPEC §17.8).
-        ritz1 prints the same words (ritz1/src/must_use.ritz)."""
+        ritz1 prints the same words (ritz1/src/must_use.ritz).
+
+        ...or if the method is async (§16.2): the call only builds its
+        future, and dropped, none of the method's body runs."""
         if id(expr) not in self._discarded_method_calls:
             return
+        if fn_def.name in self.async_methods:
+            in_poll = getattr(self.current_fn_def, 'is_async_poll', False)
+            raise EmitError(
+                future_rules.bare_async_method(
+                    expr.method, future_rules.receiver_path(expr.expr, in_poll)), expr.span)
         declared = getattr(fn_def, 'declared_method', None) or fn_def
         if declared.has_attr('must_use'):
             raise EmitError(
@@ -12298,6 +12461,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # Async function call outside async context - generate poll loop
                 return self._emit_await_poll_loop(fn_name, inner_expr)
 
+        # An async method's call (§16.4): the call builds the method's
+        # future, with the receiver lent as any method call lends it, and
+        # the future is driven here to its end.
+        if isinstance(inner_expr, rast.MethodCall):
+            symbol = self._async_method_symbol(inner_expr)
+            if symbol is not None:
+                future = self._emit_expr(inner_expr)
+                slot = self.builder._entry_alloca(
+                    self.struct_types[future_type_name(symbol)], "future")
+                # The constructor writes the slot: one copy of the future.
+                self.builder.store_fresh(future, slot)
+                return self._emit_poll_until_ready(symbol, slot)
+
         # A held future (`var p = f(args)`, LARB R79): poll it in place until
         # it answers true (at once, if it has finished), then read its result.
         held = self._held_future_fn(inner_expr)
@@ -12344,7 +12520,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Create the future: var future = fn_name(args)
         future_alloca = self.builder._entry_alloca(future_llvm_type, "future")  #
         future_val = self.builder.call(constructor_fn, emit_args, name="future_init")
-        self.builder.store(future_val, future_alloca)
+        # The constructor writes the slot: one copy of the future.
+        self.builder.store_fresh(future_val, future_alloca)
+        # The future has its arguments now, as a call's callee does.
+        self._release_operands(call)
         return self._emit_poll_until_ready(fn_name, future_alloca)
 
     def _held_future_fn(self, expr: rast.Expr) -> Optional[str]:
@@ -13234,11 +13413,24 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         Covers a struct-typed local (its alloca), a local holding a `*T`
         (a pointer param is spilled to one), a struct-typed global not
         shadowed by a local or param, a `@T` / `@&T` reference param (its
-        pointer), an array's struct-typed element (`ps[i]`, AGAST #5032), and
-        a field chain on any of those whose every step is a declared struct
-        field. Anything else (a by-value param, Box implicit deref, a call's
-        temporary, a range slice) is None: the caller takes its general path.
+        pointer), `*p` of a local or param declared a raw pointer to a struct
+        (a poll names its future's fields `(*self).name`, and a future may
+        hold a large local), an array's struct-typed element (`ps[i]`,
+        AGAST #5032), and a field chain on any of those whose every step is a
+        declared struct field. Anything else (a by-value param, Box implicit
+        deref, a call's temporary, a range slice) is None: the caller takes
+        its general path.
         """
+        if isinstance(expr, rast.Grouped):
+            return self._struct_place_addr(expr.expr)
+        if isinstance(expr, rast.UnaryOp) and expr.op == '*':
+            pointer = expr.operand
+            while isinstance(pointer, rast.Grouped):
+                pointer = pointer.expr
+            if (isinstance(pointer, rast.Ident)
+                    and isinstance(self._infer_ritz_type(pointer), rast.PtrType)):
+                return self._struct_place_addr(pointer)
+            return None
         if isinstance(expr, rast.Ident):
             name = expr.name
             if name in self.locals:
@@ -15313,6 +15505,23 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             let_rules.initialiser_type(stmt.name, self._format_ritz_type(stmt.type), found),
             getattr(stmt, "span", None),
         )
+
+    def _reject_async_method_into(self, stmt) -> None:
+        """Refuse `let v: T = recv.m(..)` for an async `m`: the call is the
+        method's future, so the binding is missing an `await` (§16.2)."""
+        call = stmt.value
+        while isinstance(call, rast.Grouped):
+            call = call.expr
+        if (stmt.type is None or not isinstance(call, rast.MethodCall)
+                or self._async_method_symbol(call) is None):
+            return
+        in_poll = getattr(self.current_fn_def, 'is_async_poll', False)
+        path = future_rules.receiver_path(call.expr, in_poll)
+        called = f"{path}.{call.method}" if path is not None else call.method
+        raise EmitError(
+            let_rules.async_call_without_await(
+                stmt.name, self._format_ritz_type(stmt.type), called),
+            getattr(stmt, "span", None))
 
     def _reject_another_struct(self, stmt, val: ir.Value, declared_ty: ir.Type) -> None:
         """Refuse `let d: D = c` / `var d: D = c` where `c` is a struct of another type.

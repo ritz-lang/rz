@@ -10,29 +10,31 @@
 # (lib.commands). `!command`, `#note` and `@path` are lib.shortcuts'. The bearer is redacted by the screen and is never
 # printed here.
 
+import ritzlib.async.runtime { TaskId, spawn_task }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.fs { path_join, read_file, write_file }
 import ritzlib.path { path_resolve }
 import ritzlib.gvec { Vec }
-import ritzlib.json { json_parse }
+import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { now_unix_ms }
-import ritzlib.termsession { InputEnd, Key, KeyReader, key_reader, term_enter_raw }
+import ritzlib.termsession { term_enter_raw }
 import ritzlib.tty { is_terminal }
 
 import lib.builtins { HELP, INIT_PROMPT, PR_COMMENTS_PROMPT, REVIEW_PROMPT, with_arguments, Status, agents_report, conversation_text, mcp_report, memory_report, usage_report }
 import lib.commands { expand_command }
 import lib.model { model_id }
 import lib.context { Instruction, env_section, find_instructions, instructions_section }
-import lib.cells { push_scalar }
 import lib.launch { Launch, Resume, existing_dir }
 import lib.permissions { Permissions }
 import lib.shortcuts { Mentioned, mentioned_files, remember, shell_context, with_mentions }
 import lib.encode { push_json_string }
 import lib.tool_core { ToolOutcome }
-import lib.screen { Screen, read_stdin_line, screen_new }
+import lib.screen { Screen, screen_new }
 import lib.startup { load_settings, replay, start_servers }
 import lib.transcript { TranscriptError, Transcripts, new_session_id, transcripts_for }
 import lib.session { Session, compact, run_user_turn_traced }
@@ -43,7 +45,8 @@ import lib.api { Attachment }
 import lib.plugins { load_plugins, plugin_command }
 import lib.slash { keep_status_line, paste_image, refresh_status, slash_command, statusline_prompt }
 import lib.transport { Transport }
-import ritzlib.fd { fd_stdin, fd_stdout }
+import lib.keys { read_terminal }
+import lib.typed { Entry }
 
 # Start the session's transcript in this workspace's folder: a new one, or
 # the earlier session `launch` asks for, taken up whole and saved on under
@@ -77,6 +80,8 @@ const SHARE_SKILLS: StrView = "skills"
 const EXPORT_FILE: StrView = "conversation.txt"
 const CLAUDE_AGENTS: StrView = ".claude/agents"
 const CONFIG_AGENTS: StrView = "agents"
+# The exit code of a session whose terminal could not be read.
+const READ_FAILED: i32 = 1
 
 # Register the tools, point them at the workspace and the config directory,
 # load the skills (the workspace's .steven/skills and .claude/skills, then
@@ -117,7 +122,10 @@ pub fn arm_session(session: @&Session, dirs: @Dirs) -> i64
 
 # Run the interactive session until the user leaves or the input ends.
 # `secret` redacts what is printed; it is not sent anywhere by this function.
-pub fn run_interactive<T: Transport>(
+# On a terminal a second task reads the keys from the moment the screen is
+# open (lib.keys), so this needs a runtime running it. 1 when a read of the
+# terminal failed.
+pub async fn run_interactive<T: Transport>(
     session: @&Session,
     transport: @&T,
     secret: StrView,
@@ -133,31 +141,43 @@ pub fn run_interactive<T: Transport>(
                 var raw = r
                 var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, true)
                 screen.open()
+                let terminal: Fd = fd_stdin()
+                var reading = read_terminal(@&screen, @terminal)
+                let reader: TaskId = spawn_task(@&reading)
                 announce(@&screen, loaded)
                 replay(@&screen, session)
-                load_settings(@&screen, session, dirs.config, dirs.workspace, given, @launch.settings)
-                start_servers(@&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs)
-                load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
-                refresh_status(@&screen, session)
-                session.start_hooks(start_source(session))
-                let code: i32 = tui_loop(@&screen, session, transport)
-                session.end_hooks()
+                await load_settings(
+                    @&screen, session, dirs.config, dirs.workspace, given, @launch.settings
+                )
+                await start_servers(
+                    @&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs
+                )
+                await load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
+                await refresh_status(@&screen, session)
+                await session.start_hooks(start_source(session))
+                let code: i32 = await take_entries(@&screen, session, transport)
+                screen.typed.leave()
+                await reader.finished()
+                let read: Result<(), Errno> = await reading
+                await session.end_hooks()
                 screen.close()
                 match raw.restore()
                     Ok(_) => pass
                     Err(_) => pass
+                if read.is_err()
+                    return READ_FAILED
                 return code
             Err(_) => pass
     var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, false)
     screen.open()
     announce(@&screen, loaded)
     replay(@&screen, session)
-    load_settings(@&screen, session, dirs.config, dirs.workspace, given, @launch.settings)
-    start_servers(@&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs)
-    load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
-    session.start_hooks(start_source(session))
-    let code: i32 = pipe_loop(@&screen, session, transport)
-    session.end_hooks()
+    await load_settings(@&screen, session, dirs.config, dirs.workspace, given, @launch.settings)
+    await start_servers(@&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs)
+    await load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
+    await session.start_hooks(start_source(session))
+    let code: i32 = await pipe_loop(@&screen, session, transport)
+    await session.end_hooks()
     code
 
 # How a session starts, for the SessionStart hooks: "resume" when it takes
@@ -199,48 +219,63 @@ fn interactive_system(dirs: @Dirs, base: StrView, listing: StrView) -> String
     out.push_str(listing)
     out
 
-fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
+async fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
     loop
         screen.ready()
-        var line: String = match read_stdin_line()
+        var line: String = match await screen.stdin_line()
             Some(read) => read
             None => return 0
         while line.as_view().ends_with("\\")
             let _: u8 = line.pop()
             line.push('\n')
-            match read_stdin_line()
+            match await screen.stdin_line()
                 Some(more) => line.push_str(more.as_view())
                 None => break
-        match on_line(screen, session, transport, line.as_view())
+        match await on_line(screen, session, transport, line.as_view())
             Next.Leave => return 0
             Next.Carry => pass
 
-fn tui_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
-    var keys: KeyReader = key_reader(@fd_stdin())
+# The session's side of the full screen: each thing the user entered, in
+# the order they entered it, until they leave. What is entered while one
+# runs waits its turn; the terminal's reader (lib.keys) takes the keys.
+async fn take_entries<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
     loop
-        let key: Key = match keys.read_key()
-            Ok(read) => read
-            Err(end) =>
-                match end
-                    Eof => return 0
-                    Failed(_) => return 1
-        match apply_key(screen, key)
-            Stay => screen.paint()
-            Paste => paste_image(screen, session)
-            Submit =>
-                let typed: String = screen.take_draft()
-                match on_line(screen, session, transport, typed.as_view())
-                    Next.Leave => return 0
-                    Next.Carry => screen.paint()
-            Quit => return 0
+        let entry: Entry = match await screen.typed.entries.received()
+            Some(entered) => entered
+            None => return 0
+        screen.typed.turn_begins()
+        let next: Next = await on_entry(screen, session, transport, entry)
+        screen.typed.turn_ends()
+        match next
+            Next.Leave => return 0
+            Next.Carry => screen.paint()
+
+# What the user asked for next: a line, or the clipboard's image.
+async fn on_entry<T: Transport>(
+    screen: @&Screen, session: @&Session, transport: @&T, entry: Entry
+) -> Next
+    match entry
+        Line(text) =>
+            let next: Next = await on_line(screen, session, transport, text.as_view())
+            next
+        Paste =>
+            await paste_image(screen, session)
+            Next.Carry
 
 # Whether the session goes on after a line.
 enum Next
     Carry
     Leave
 
-# One line the user entered: nothing, a way out, /skills, or a turn.
-fn on_line<T: Transport>(
+# What a line the user entered asks of the session.
+enum Asked
+    Done                        # answered already, without a turn
+    Compact
+    Turn(String)                # a turn with this prompt
+    StatusLine(String)          # that turn, then the status line it wrote is kept
+
+# One line the user entered: nothing, a way out, a command, or a turn.
+async fn on_line<T: Transport>(
     screen: @&Screen, session: @&Session, transport: @&T, line: StrView
 ) -> Next
     let text: StrView = line.trim()
@@ -248,44 +283,74 @@ fn on_line<T: Transport>(
         return Next.Carry
     if is_exit(text)
         return Next.Leave
+    let asked: Asked = await asked_by(screen, session, text)
+    var status_line: bool = false
+    let prompt: String = match asked
+        Asked.Done => return Next.Carry
+        Asked.Compact =>
+            await compact_session(screen, session, transport)
+            return Next.Carry
+        Asked.Turn(p) => p
+        Asked.StatusLine(p) =>
+            status_line = true
+            p
+    await one_turn(screen, session, transport, text, prompt.as_view())
+    if status_line
+        keep_status_line(screen, session)
+        await refresh_status(screen, session)
+    Next.Carry
+
+# What `text` asks: a command that needs no turn is carried out here.
+async fn asked_by(screen: @&Screen, session: @&Session, text: StrView) -> Asked
+    let begun: Option<Asked> = await prefixed(screen, session, text)
+    match begun
+        Some(asked) => return asked
+        None => pass
+    if slash_command(screen, session, text)
+        return Asked.Done
+    let administered: bool = await admin_command(screen, session, text, screen.secret)
+    if administered
+        return Asked.Done
+    named_command(screen, session, text)
+
+# What `text` asks when it is one of the commands known by how they begin;
+# None for any other line.
+async fn prefixed(screen: @&Screen, session: @&Session, text: StrView) -> Option<Asked>
     if text.starts_with("!")
-        run_shell(screen, session, text.skip(1).trim())
-        return Next.Carry
+        await run_shell(screen, session, text.skip(1).trim())
+        return Some(Asked.Done)
     if text.starts_with("#")
         remember_note(screen, session, text.skip(1).trim())
-        return Next.Carry
+        return Some(Asked.Done)
     if text.starts_with("/add-dir ")
         add_dir(screen, session, text.skip(9).trim())
-        return Next.Carry
+        return Some(Asked.Done)
     if text.eq("/export") or text.starts_with("/export ")
         export(screen, session, text.skip(7).trim())
-        return Next.Carry
+        return Some(Asked.Done)
     if text.eq("/review") or text.starts_with("/review ")
-        let review: String = with_arguments(REVIEW_PROMPT, text.skip(7).trim())
-        one_turn(screen, session, transport, text, review.as_view())
-        return Next.Carry
+        return Some(Asked.Turn(with_arguments(REVIEW_PROMPT, text.skip(7).trim())))
     if text.eq("/pr-comments") or text.starts_with("/pr-comments ")
-        let comments: String = with_arguments(PR_COMMENTS_PROMPT, text.skip(12).trim())
-        one_turn(screen, session, transport, text, comments.as_view())
-        return Next.Carry
+        return Some(Asked.Turn(with_arguments(PR_COMMENTS_PROMPT, text.skip(12).trim())))
     if text.starts_with("/mcp__")
-        mcp_prompt(screen, session, transport, text)
-        return Next.Carry
+        let served: Option<String> = await mcp_prompt(screen, session, text)
+        match served
+            Some(given) => return Some(Asked.Turn(given))
+            None => return Some(Asked.Done)
     if text.eq("/model") or text.starts_with("/model ")
         switch_model(screen, session, text.skip(6).trim())
-        return Next.Carry
+        return Some(Asked.Done)
     if text.eq("/statusline") or text.starts_with("/statusline ")
-        let asked: String = statusline_prompt(text.skip(11).trim())
-        one_turn(screen, session, transport, text, asked.as_view())
-        keep_status_line(screen, session)
-        refresh_status(screen, session)
-        return Next.Carry
-    if slash_command(screen, session, text) or admin_command(screen, session, text, screen.secret)
-        return Next.Carry
+        return Some(Asked.StatusLine(statusline_prompt(text.skip(11).trim())))
+    None
+
+# What `text` asks as a command known by its whole name, or as a prompt
+# for a turn when it is none.
+fn named_command(screen: @&Screen, session: @&Session, text: StrView) -> Asked
     match text
         "/skills" => list_skills(screen, session)
         "/clear" => clear_session(screen, session)
-        "/compact" => compact_session(screen, session, transport)
+        "/compact" => return Asked.Compact
         "/plan" => toggle_plan(screen, session)
         "/help" => report(screen, text, string_from(HELP))
         "/cost" => report(screen, text, usage_report(session.spent()))
@@ -305,72 +370,15 @@ fn on_line<T: Transport>(
         "/permissions" => report(screen, text, session.rules.listing())
         "/hooks" => report(screen, text, session.hooks.listing())
         "/agents" => report(screen, text, agents_report(@session.tools.agents))
-        "/init" => one_turn(screen, session, transport, text, INIT_PROMPT)
+        "/init" => return Asked.Turn(string_from(INIT_PROMPT))
         _ =>
             let prompt: String = match expand_command(session.root(), text)
                 Some(p) => p
                 None => plugin_command(@session.plugins, text).unwrap_or(string_from(text))
             let attached: String = with_mentions(session.root(), prompt.as_view())
             attach_mentioned(screen, session, prompt.as_view())
-            one_turn(screen, session, transport, text, attached.as_view())
-    Next.Carry
-
-enum Action
-    Stay
-    Submit
-    Paste                       # Ctrl-V: the clipboard's image
-    Quit
-
-fn apply_key(screen: @&Screen, key: Key) -> Action
-    if screen.vim_key(key)
-        return Action.Stay
-    match key
-        Char(scalar) =>
-            var buf: String = string_new()
-            push_scalar(@&buf, scalar)
-            screen.type_text(buf.as_view())
-            Stay
-        Enter =>
-            if not screen.draft_view().ends_with("\\")
-                return Submit
-            screen.backspace()
-            screen.type_text("\n")
-            Stay
-        Backspace =>
-            screen.backspace()
-            Stay
-        Delete =>
-            screen.delete_at()
-            Stay
-        Left =>
-            screen.move_left()
-            Stay
-        Right =>
-            screen.move_right()
-            Stay
-        Home =>
-            screen.move_home()
-            Stay
-        End =>
-            screen.move_end()
-            Stay
-        Ctrl(letter) => ctrl_action(screen, letter)
-        _ => Stay
-
-fn ctrl_action(screen: @&Screen, letter: u8) -> Action
-    if letter == 'c'
-        if screen.draft_view().is_empty()
-            return Quit
-        screen.clear_draft()
-        return Stay
-    if letter == 'd'
-        return Quit
-    if letter == 'u'
-        screen.clear_draft()
-        return Stay
-    if letter == 'v'
-        return Paste
-    Stay
+            return Asked.Turn(attached)
+    Asked.Done
 
 fn is_exit(text: StrView) -> bool
     text.eq("exit") or text.eq("/exit")
@@ -387,16 +395,17 @@ fn list_skills(screen: @&Screen, session: @Session)
 
 # `!command`: run it in the workspace through the Bash tool, show what it
 # printed, and hold both for the model's next prompt.
-fn run_shell(screen: @&Screen, session: @&Session, command: StrView)
+async fn run_shell(screen: @&Screen, session: @&Session, command: StrView)
     var shown: String = string_from("!")
     shown.push_str(command)
     screen.you(shown.as_view())
     var input_text: String = string_from("{\"command\":")
     push_json_string(@&input_text, command)
     input_text.push('}')
-    let outcome: ToolOutcome = match json_parse(input_text.as_view())
-        Ok(input) => session.tools.run("Bash", @input)
+    let input: Json = match json_parse(input_text.as_view())
+        Ok(parsed) => parsed
         Err(_) => return
+    let outcome: ToolOutcome = await session.tools.run("Bash", @input)
     screen.note(outcome.text.as_view())
     let context: String = shell_context(command, outcome.text.as_view())
     session.hold_for_next(context.as_view())
@@ -437,18 +446,20 @@ fn report(screen: @&Screen, typed: StrView, text: String)
     screen.note(text.as_view())
     screen.ready()
 
-# `/mcp__server__prompt ARGS`: the server's prompt, as this turn's.
-fn mcp_prompt<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T, typed: StrView)
+# `/mcp__server__prompt ARGS`: the server's prompt, for this turn; None,
+# and why on the screen, when the server gives none.
+async fn mcp_prompt(screen: @&Screen, session: @&Session, typed: StrView) -> Option<String>
     let space: i64 = typed.find_byte(' ')
     let name: StrView = typed.slice(1, space)
     let args: StrView = typed.skip(space)
-    match session.tools.mcp.get_prompt(name, args)
-        Ok(prompt) => one_turn(screen, session, transport, typed, prompt.as_view())
+    match await session.tools.mcp.get_prompt(name, args)
+        Ok(prompt) => Some(prompt)
         Err(e) =>
             screen.you(typed)
             let why: String = e.describe()
             screen.note(why.as_view())
             screen.ready()
+            None
 
 # `/add-dir DIR`: work in DIR too, a relative DIR under the workspace.
 fn add_dir(screen: @&Screen, session: @&Session, dir: StrView)
@@ -535,10 +546,10 @@ fn toggle_plan(screen: @&Screen, session: @&Session)
     screen.ready()
 
 # Replace the conversation with a summary of it.
-fn compact_session<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T)
+async fn compact_session<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T)
     screen.you("/compact")
     screen.working()
-    match compact(session, transport)
+    match await compact(session, transport)
         Ok(_) => screen.note("conversation compacted")
         Err(e) =>
             let msg: String = e.describe()
@@ -547,18 +558,18 @@ fn compact_session<T: Transport>(screen: @&Screen, session: @&Session, transport
 
 # One turn: `text` as the user typed it, `prompt` what the model is sent
 # (a custom command's prompt, or the text).
-fn one_turn<T: Transport>(
+async fn one_turn<T: Transport>(
     screen: @&Screen, session: @&Session, transport: @&T, text: StrView, prompt: StrView
 )
     screen.you(text)
     screen.working()
-    match run_user_turn_traced(session, transport, prompt, screen)
+    match await run_user_turn_traced(session, transport, prompt, screen)
         Ok(answer) => screen.finish_reply(answer.as_view())
         Err(e) =>
             let msg: String = e.describe()
             screen.note(msg.as_view())
     save_transcript(screen, session)
-    refresh_status(screen, session)
+    await refresh_status(screen, session)
     screen.ready()
 
 # Save the conversation; a failure is shown, and the session goes on.

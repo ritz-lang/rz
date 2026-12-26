@@ -18,6 +18,8 @@ import ritzlib.result
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.string { String, string_new }
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.instant { Instant }
 
 # ============================================================================
 # Helpers
@@ -428,6 +430,98 @@ fn test_reader_sequence_within_the_timeout() -> i32
     assert is_key(reader.read_key(), Key.Up)
     wait_pid(child)
     p.read.close()
+    0
+
+# ============================================================================
+# KeyReader: keys as a poll source
+# ============================================================================
+
+# How the keys of one reader ended, and how long the last one took.
+struct Typed
+    keys: Vec<Key>
+    ended: bool                 # the input closed, rather than a read failing
+    last_ms: i64                # from asking for the last key to having it
+
+fn typed_new() -> Typed
+    Typed { keys: vec_new<Key>(), ended: false, last_ms: 0 }
+
+# Every key `reader` gives until its input ends, onto `typed`.
+async fn collect_keys(reader: @&KeyReader, typed: @&Typed) -> i32
+    var open: bool = true
+    while open
+        let asked: Instant = Instant.now()
+        match await reader.pressed()
+            Ok(k) =>
+                typed.keys.push(k)
+                typed.last_ms = asked.elapsed().as_millis()
+            Err(end) =>
+                open = false
+                match end
+                    Eof => typed.ended = true
+                    Failed(_) => pass
+    0
+
+# Types `a`, an Up arrow, then a lone ESC, with `gap` before each, and closes
+# `out` once the ESC has had time to count as a key of its own.
+async fn type_then_close(out: @&Fd, gap: Duration) -> bool
+    await pause(gap)
+    let a: bool = out.write_str("a").is_ok()
+    await pause(gap)
+    let up: bool = out.write_str("\e[A").is_ok()
+    await pause(gap)
+    let esc: bool = out.write_str("\e").is_ok()
+    await pause(duration_ms(4 * ESCAPE_TIMEOUT_MS as i64))
+    out.close_quiet()
+    a and up and esc
+
+# A task awaiting `pressed` is parked between keys, so the task that types
+# runs; a sequence is one key, and a lone ESC is Escape once the timeout
+# for the rest of a sequence has passed.
+[[test]]
+fn test_reader_pressed_gives_each_key_while_another_task_types() -> i32
+    var p: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var reader: KeyReader = key_reader(@p.read)
+    var typed: Typed = typed_new()
+    var rt: Runtime = Runtime.new()
+    var collecting = collect_keys(@&reader, @&typed)
+    var typing = type_then_close(@&p.write, duration_ms(5))
+    rt.spawn(@&collecting)
+    rt.spawn(@&typing)
+    let ran: bool = rt.run_spawned().is_ok()
+    let wrote: bool = await typing
+    p.read.close_quiet()
+
+    assert ran, "both tasks run to their ends"
+    assert wrote, "every write went through"
+    assert typed.keys.len() == 3, "three keys"
+    assert typed.keys.get(0).eq(Key.Char('a')), "a"
+    assert typed.keys.get(1).eq(Key.Up), "the arrow is one key"
+    assert typed.keys.get(2).eq(Key.Escape), "the lone ESC is Escape"
+    assert typed.last_ms >= ESCAPE_TIMEOUT_MS as i64, "after waiting for the rest of a sequence"
+    assert typed.last_ms < 3 * ESCAPE_TIMEOUT_MS as i64, "and no longer than that"
+    assert typed.ended, "then the input closed"
+    0
+
+# With no runtime behind it the same source blocks in place, as read_key.
+[[test]]
+fn test_reader_pressed_awaited_with_no_runtime_reads_what_is_there() -> i32
+    var p: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var reader: KeyReader = key_reader(@p.read)
+    var typed: Typed = typed_new()
+    assert p.write.write_str("q\e[B").is_ok()
+    p.write.close_quiet()
+    let done: i32 = await collect_keys(@&reader, @&typed)
+    p.read.close_quiet()
+
+    assert done == 0, "the collector ran to its end"
+    assert typed.keys.len() == 2, "two keys"
+    assert typed.keys.get(0).eq(Key.Char('q')), "q"
+    assert typed.keys.get(1).eq(Key.Down), "the arrow"
+    assert typed.ended, "then the input closed"
     0
 
 # The key poll_key found, or None.

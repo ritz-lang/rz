@@ -1,10 +1,12 @@
 # Idiomatic Async Patterns in Ritz
 
-This document describes the idiomatic patterns for async/await in Ritz. These patterns should be used in Valet and other async applications.
+This document describes the idiomatic patterns for async/await in Ritz: the
+language's part first (patterns 1 to 3), then waiting and tasks on ritzlib's
+runtime (patterns 4 to 8).
 
 ## Reference Example
 
-See `examples/75_async_reference/src/main.ritz` for the gold standard implementation with 7 passing tests.
+See `examples/tier5_async/75_async_reference/src/main.ritz` for a complete program.
 
 ## Core Concepts
 
@@ -78,253 +80,207 @@ async fn pipeline(x: i32) -> i32
 
 Each `await` is a potential suspension point. The state machine tracks which await we're at.
 
-## Pattern 4: Async I/O with io_uring (CRITICAL FOR VALET)
+## Pattern 4: Wait, Then Act
 
-This is the pattern Valet should use for socket operations:
-
-### Step 1: State Struct
-```ritz
-struct IoReadState
-    rt: *Runtime
-    fd: Fd          # borrowed: its owner closes it
-    buf: Span<u8>
-```
-
-### Step 2: Poll Function
-`rt.poll_read` submits the read and returns `None` (Pending); once `block_on`
-has seen the completion, the next call returns `Some(result)`, whatever the
-value (0 at EOF, -1 for -EPERM). Do not read `rt.waker_io_result` yourself:
-before AGAST #2328 the examples did, and a result of 0 looked like "none yet".
+An `async fn` never blocks. It waits for the thing it needs on a poll source
+of `ritzlib.async.runtime`, and then makes the call that can no longer block.
+While it waits, the runtime runs the program's other tasks.
 
 ```ritz
-fn io_read_source(state: *IoReadState) -> Option<i32>
-    return state.rt.poll_read(@state.fd, state.buf, 0)
+import ritzlib.async.runtime { readable }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.result { Result }
+
+# One read of `fd`, once it has something: the count, 0 at the end.
+async fn read_some(fd: @Fd, buf: [u8]) -> Result<i64, Errno>
+    await readable(fd)
+    fd.read(buf)
 ```
 
-### Step 3: Async Wrapper
+| Poll source | Ready when |
+|-------------|------------|
+| `readable(@fd)` / `writable(@fd)` | a read / write of `fd` would not block |
+| `readable_by(@fd, deadline)` / `writable_by(@fd, deadline)` | the same (`true`), or `deadline` passed first (`false`) |
+| `reached(deadline)` | the clock reached `deadline` |
+| `any_ready(fds, deadline)` | one of several fds is ready: poll(2) as a source |
+| `task.finished()` | a spawned task has finished |
+| `queue.received()` (`ritzlib.async.queue`) | an item was pushed, or the queue closed |
+| `child.exited()` (`ritzlib.command`) | a child process has exited |
+
+`pause(d)` is an async fn that lets `d` pass, and `deadline_in(d)` makes the
+`Instant` the `_by` sources take. `fd` is a `ritzlib.fd` `Fd`, never a raw
+descriptor number.
+
+## Pattern 5: A Time Limit
+
+**A poll source's call is evaluated again at every poll, arguments included.**
+Compute the deadline once, before the `await`:
+
 ```ritz
-async fn do_async_read(state: *IoReadState) -> i32
-    let result: i32 = await io_read_source(state)
-    result
+# The read, or Err(TimedOut) when nothing arrives within `limit`.
+async fn read_within(fd: @Fd, buf: [u8], limit: Duration) -> Result<i64, Errno>
+    let end: Instant = deadline_in(limit)       # bound once
+    let arrived: bool = await readable_by(fd, end)
+    if not arrived
+        return Err(Errno.TimedOut)
+    fd.read(buf)
 ```
 
-### Step 4: Usage with Runtime (LARB R79)
+`await readable_by(fd, deadline_in(limit))` compiles and never times out: its
+deadline moves forward at every poll. A test of a time limit bounds the time
+taken, not only the answer.
 
-The future is compiler-generated, so it is passed to `block_on` through the
-nominal `@&Future`; no hand-written poll wrapper can be substituted. Read the
-result with `await p`.
+## Pattern 6: Tasks
+
+A task is a future the runtime runs beside the others, on one thread. The
+caller keeps each future in a local until the run that polls it returns.
 
 ```ritz
 fn main() -> i32
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return 1
-    var ends: Pipe = match pipe()
-        Ok(p) => p
-        Err(_) => return 1
-    ends.write.write_str("hi")
-
-    var buffer: [64]u8
-    var state: IoReadState
-    state.rt = @rt
-    state.fd = ends.read
-    state.buf = Span<u8> { ptr: @buffer[0], len: 64 }
-
-    var p = do_async_read(@state)
-    rt.block_on(@&p)
-    let result: i32 = await p
-
-    ends.close()
-    rt.destroy()
-    result
+    var rt: Runtime = Runtime.new()
+    var reading = read_loop(@&state)
+    var ticking = tick(@&state)
+    rt.spawn(@&reading)
+    rt.spawn(@&ticking)
+    match rt.run_spawned()              # both, to their ends
+        Ok(_) => 0
+        Err(_) => 1
 ```
 
-## Available Async I/O Primitives
+From inside a task, `spawn_task(@&f)` starts another and `await
+task.finished()` waits for it; that pair is a join. `rt.block_on(@&main_task)`
+runs one future to its end with whatever it spawns.
 
-From `ritzlib/async/runtime.ritz`:
+Tasks hand each other values through a `TaskQueue<T>`: any task pushes, one
+waits. `received()` gives `None` once the queue is closed and empty, which is
+how the pushing side says it is done.
 
-| Function | Purpose |
-|----------|---------|
-| `rt.poll_read(@fd, buf, offset) -> Option<i32>` | Async file/pipe read (poll source) |
-| `rt.poll_write(@fd, buf, offset) -> Option<i32>` | Async file/pipe write (poll source) |
-| `rt.read(@fd, buf, offset) -> Result<i64, Errno>` | Submit a read and wait |
-| `rt.write(@fd, buf, offset) -> Result<i64, Errno>` | Submit a write and wait |
-| `rt.close(fd) -> Result<(), Errno>` | Close on the ring; takes the `Fd` |
-
-`fd` is a `ritzlib.fd` `Fd`, never a raw descriptor number (AGAST #5016).
-
-For sockets, use the `task_*` operations in `ritzlib/async/tasks.ritz`.
-
-## Valet Refactoring Guide
-
-### Current (Manual State Machine - BAD)
 ```ritz
-fn connection_handler(task: *Task) -> i32
-    match task.handler_state
-        0 =>
-            task_recv(task)
-            task.handler_state = 1
-            return -1
-        1 =>
-            # Process and send
-            task_send(task, response)
-            task.handler_state = 2
-            return -1
-        2 =>
-            return 0
-    return 0
+async fn consume(lines: @&TaskQueue<String>, out: @&Vec<String>)
+    loop
+        match await lines.received()
+            Some(line) => out.push(line)
+            None => return
 ```
 
-### Target (Idiomatic Async - GOOD)
+There is no cancellation and no `select` syntax. A task ends when its fn
+returns, so the way to stop one is to tell it: a flag it reads between waits,
+a closed queue, a `TaskWaiter` it listens on. Waiting for the first of
+several things is one poll source that looks at each (a queue and a deadline,
+several fds with `any_ready`), not a race between futures.
+
+## Pattern 7: A Poll Source of Your Own
+
+A poll source is an ordinary fn or method that returns `Option<T>`. On the
+path that answers `None` it must have parked the task: it calls one of the
+runtime's sources, or `TaskWaiter.park`. A task that answers pending without
+parking would never be polled again, so the runtime ends the program (status
+101) rather than spin.
+
 ```ritz
-async fn connection_handler(state: *ConnectionState) -> i32
-    let bytes_read: i32 = await do_async_recv(state)
-    if bytes_read <= 0
-        return bytes_read
+struct Gate
+    open: bool
+    waiter: TaskWaiter
 
-    process_request(state)
+impl Gate
+    # A poll source: Pending until `release`.
+    fn passed(self: @&Gate) -> Option<()>
+        if self.open
+            return Some(())
+        self.waiter.park()
+        None
 
-    let bytes_sent: i32 = await do_async_send(state)
-    bytes_sent
+    fn release(self: @&Gate)
+        self.open = true
+        self.waiter.wake()
 ```
+
+## Pattern 8: Waiting in an Ordinary Function
+
+An `await` outside an `async fn` drives its future where it stands. With no
+runtime running, a wait it reaches blocks in poll(2): a test or a
+command-line tool needs no runtime. Under a task, the runtime runs the other
+tasks until that wait is over, so the program stays live.
+
+Use it where a future cannot pass through:
+
+- a `Drop` that must wait (close a connection politely);
+- a function reached through a `fn` pointer, which cannot be async;
+- a cycle of async fns. An async fn cannot await itself, so one fn of the
+  cycle is an ordinary fn that awaits the next in place:
+
+```ritz
+async fn run_turn(session: @&Session) -> Outcome
+    ...
+    let result: ToolResult = run_tool(session, call)   # an ordinary call
+    ...
+
+# Ordinary, to break the cycle run_turn -> run_tool -> run_turn: a tool that
+# starts a nested turn awaits it here.
+fn run_tool(session: @&Session, call: @ToolCall) -> ToolResult
+    ...
+    let nested: Outcome = await run_turn(@&child)
+    ...
+```
+
+Everywhere else, a function that waits is an `async fn`: the in-place wait
+keeps its caller's poll on the stack for as long as it lasts.
+
+## Async Methods and Async Trait Methods
+
+An `async fn` in an impl is an async fn whose first parameter is its receiver
+(LANGUAGE_SPEC §16.4): `await conn.read(buf)` suspends in an async fn and
+drives the method's future in place outside one, and `var p = conn.read(buf)`
+keeps the future for an executor. A trait may declare `async fn`, and then
+every impl's method is async too; a generic `async fn serve<C: Conn>(c: @&C)`
+awaits `c.read(..)` with static dispatch, one future per `C`. The generated
+names are the same two suffixes on the method's flattened fn name.
+
+Three rules to design around:
+
+- The receiver of an awaited method must have a type the compiler can read
+  where it stands: a local, a parameter, `self`, or a field path
+  (`self.conn.read(..)`). Bind a call's result to a typed local first.
+- An async fn cannot await itself, directly or through other async fns: its
+  future would contain itself. Write the recursion as a loop, or break the
+  cycle as Pattern 8 does.
+- A local the future holds is dropped where its block is left, as in any fn
+  (§16.5). A future abandoned before it finishes drops nothing, so drive
+  every future you build to its end.
+- Ownership goes through an `await` as through a call: a by-value argument of
+  an awaited call is the callee's, and the value the `await` gives is owned
+  by whatever takes it, once.
 
 ## Key Differences from Rust
 
 1. **No Future trait** - Ritz uses generated `NAME$Future` structs and `NAME$poll` functions, which no source can name (AGAST #3606)
-2. **No Pin** - Futures are regular stack values
-3. **No async runtime** - Use `block_on` with `Runtime` directly
+2. **No Pin** - Futures are regular stack values, kept in a local by whoever drives them
+3. **One runtime, in the library** - `ritzlib.async.runtime` runs tasks on one
+   thread over poll(2); there is no executor trait to implement
 4. **Poll encoding** - A generated future's poll returns `bool`; a hand-written
    poll source returns `Option<T>`, `None` while waiting and `Some(v)` with
    its result, any T (AGAST #4558, #4604)
+5. **`await` outside an async fn** - it drives the future in place (Pattern 8)
+6. **No cancellation, no `select!`, no `join!`** - see Pattern 6
 
 ## Testing
 
-Run the reference example:
-```bash
-cd examples/75_async_reference
-../../ritz build
-./async_reference
-```
+A `[[test]] fn` is an ordinary fn, so it awaits in place and needs no
+runtime for a single future. A test of tasks makes a `Runtime`, spawns them
+and reads their results with `await` after `run_spawned`:
+`ritzlib/tests/test_async_runtime.ritz` has the shapes (a task that parks
+while another runs, a deadline, a queue between two tasks).
 
-Expected output:
-```
-=== Async Reference Tests ===
-Demonstrating idiomatic async Ritz patterns
-
-test_simple_async... OK
-test_async_with_await... OK
-test_async_chain... OK
-test_sequential_awaits... OK
-test_await_in_sync... OK
-test_block_on... OK
-test_async_io... OK
-
-All async reference tests PASSED!
-
-This is the GOLD STANDARD for async Ritz code.
-Valet and other async apps should follow these patterns.
-```
-
-## Roadmap: spawn / join / select
-
-These primitives are planned to complete the async story:
-
-### `spawn()` - Planned (Priority 1)
-
-Fire-and-forget concurrent task creation:
-
-```ritz
-# Target API:
-fn spawn(pool: *TaskPool, future_ptr: *u8, poll_fn: fn(*u8) -> i32)
-
-# Usage:
-spawn(&pool, &my_future as *u8, my_poll_fn)
-```
-
-**Implementation**: Wire `async fn` futures to existing `TaskPool.spawn_task()`.
-Infrastructure exists in `async/tasks.ritz`, needs adapter layer.
-
-**Effort**: 1-2 days
-
-### `join()` - Planned (Priority 2)
-
-Wait for multiple futures, return when ALL complete:
-
-```ritz
-# Target API:
-async fn join2(a: *Future, b: *Future) -> (i32, i32)
-
-# Usage:
-let (res_a, res_b) = await join2(&future_a, &future_b)
-```
-
-**Implementation**: Pure library code. `JoinFuture` struct polls all children,
-returns Ready only when all children are Ready.
-
-**Effort**: 1 day
-
-### `select()` - Planned (Priority 3)
-
-Wait for multiple futures, return when ANY completes:
-
-```ritz
-# Target API:
-async fn select2(a: *Future, b: *Future) -> SelectResult
-
-# Usage - timeout pattern:
-match await select2(&recv_future, &timeout_future)
-    0 => # recv completed first
-    1 => # timeout fired
-
-# Usage - graceful shutdown:
-match await select2(&work_future, &shutdown_signal)
-    0 => # work done
-    1 => # shutdown requested
-```
-
-**Implementation**: More complex due to cancellation semantics.
-When one future wins, others must be cancelled. io_uring has `IORING_OP_CANCEL`
-for in-flight I/O operations.
-
-**Effort**: 3-5 days
-
-### Target: Idiomatic Valet
-
-With these primitives, Valet's connection handler becomes:
-
-```ritz
-async fn handle_connection(ctx: &mut ConnContext) -> i32
-    loop
-        # select: either recv data OR timeout after 30s
-        match await select(do_recv(ctx), timeout(30))
-            0 =>
-                let req = parse_request(ctx)
-                let resp = process(req)
-                await do_send(ctx, resp)
-            1 =>
-                return 0  # Idle timeout
-
-fn main() -> i32
-    let server = listen(8080)
-    loop
-        let client_fd = await async_accept(server)
-        var ctx = new_context(client_fd)
-        spawn handle_connection(&mut ctx)
-```
-
-**Note**: Using `&mut ConnContext` instead of `*ConnContext` because:
-- Borrow checker ensures no aliasing or use-after-free
-- References are always valid (no null checks)
-- Clear intent that the function mutates the context
-- More idiomatic Ritz
-
-Compare to the current 100+ line manual state machine. This is the goal.
+The reference example is `examples/tier5_async/75_async_reference`.
 
 ## Current Limitations
 
-1. **No manual wrappers** - `block_on(@rt, @&p)` drives a compiler-generated
-   future and `await p` reads its result; a hand-written future cannot be
-   passed as `@&Future` (LARB R79, AGAST #4009). See
-   `examples/tier5_async/64_async_io`.
-2. **No tuple returns** - `join()` will need struct returns until tuples are implemented
-3. **No async closures** - Must use explicit state structs for now
+1. **No manual wrappers** - a hand-written future cannot be passed as
+   `@&Future` (LARB R79, AGAST #4009); write a poll source and an `async fn`
+   that awaits it.
+2. **No async fn pointers and no dynamic dispatch** - a seam that must be
+   swapped at run time is a trait with a type parameter, or an ordinary fn
+   behind the pointer that awaits in place (Pattern 8).
+3. **No async closures** - captured state goes in a struct the task borrows.
+4. **A fixed task table** - a `Runtime` holds 64 tasks and allocates nothing.

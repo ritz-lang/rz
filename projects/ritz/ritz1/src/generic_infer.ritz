@@ -557,11 +557,18 @@ fn gi_type_of(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiTy
                         return r
             return l
         ExprKind.Call =>
+            if gi_calls_async(m, e)
+                return Some(gi_future_of(compile_join2(e.func_name, e.call_type_suffix)))
             return gi_call_type(mono, m, e)
         ExprKind.Method =>
             match gi_variant_type(gi, m, e)
                 Some(t) => return Some(t)
+                None => pass
+            match gi_async_method_owner(gi, mono, m, e)
+                Some(owner) => return Some(gi_future_of(compile_join3(owner, "_", e.ident)))
                 None => return gi_method_type(gi, mono, m, e)
+        ExprKind.Await =>
+            return gi_await_type(gi, mono, m, e.operand)
         ExprKind.Member =>
             match gi_variant_type(gi, m, e)
                 Some(t) => return Some(t)
@@ -574,6 +581,52 @@ fn gi_type_of(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiTy
             return gi_match_type(gi, mono, m, e)
         _ => pass
     None
+
+# Whether the call `e` names an async fn: its call is the fn's future, and
+# only an await of it gives what the fn is declared to return.
+fn gi_calls_async(m: *Module, e: *Expr) -> bool
+    match find_fn_in_module(m, e.func_name)
+        Some(f) => f.is_async
+        None => false
+
+# The struct whose async method `e` calls; None when `e`'s method is not one.
+fn gi_async_method_owner(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<StrView>
+    let recv: StrView = gi_receiver_of(gi, mono, m, e.left)
+    if recv.ptr == null or recv.len <= 0
+        return None
+    let md: GiMethod = gi_find_method(m, recv, e.ident)?
+    if not md.f.is_async
+        return None
+    Some(recv)
+
+# The future of the async fn whose flattened name is `name` (async_lower
+# makes the struct, after monomorphisation).
+fn gi_future_of(name: StrView) -> GiType
+    gi_new(TypeKind.Struct, compile_join2(name, "$Future"), TypeKind.Void)
+
+# What `await e` gives: what the async fn or async method `e` calls is
+# declared to return, or for a poll source (a plain fn or method returning
+# `Option<T>`) its T.  None for a local that holds a future, and for anything
+# this pass can't type.
+fn gi_await_type(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    if e == null
+        return None
+    var is_async: bool = false
+    var got: Option<GiType> = None
+    match e.kind
+        ExprKind.Call =>
+            is_async = gi_calls_async(m, e)
+            got = gi_call_type(mono, m, e)
+        ExprKind.Method =>
+            is_async = gi_async_method_owner(gi, mono, m, e).is_some()
+            got = gi_method_type(gi, mono, m, e)
+        _ => pass
+    if is_async
+        return got
+    let answer: GiType = got?
+    if answer.kind != TypeKind.Struct or answer.name.len <= OPTION_PREFIX.len or not answer.name.starts_with(OPTION_PREFIX)
+        return None
+    gi_type_from_suffix(answer.name.skip((OPTION_PREFIX.len - 1) as i64))
 
 # `E.V` or `E.V(..)`, a variant of the concrete enum `E`, is an `E`
 # (§10.2), as ritz0's typing pass types it.  None for anything else: a
@@ -1849,7 +1902,7 @@ fn gi_walk_expr(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
             gi_walk_expr(gi, mono, m, e.left)
             gi_walk_expr(gi, mono, m, e.right)
-        ExprKind.Unary =>
+        ExprKind.Unary | ExprKind.Await =>
             gi_walk_expr(gi, mono, m, e.operand)
         ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
             gi_walk_expr(gi, mono, m, e.left)

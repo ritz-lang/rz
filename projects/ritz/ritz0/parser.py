@@ -3181,11 +3181,17 @@ class Parser:
 
         Example: fn print(self: *Self) -> i32
 
+        `async fn next(self: @&Self) -> Option<i32>` declares an async method
+        (§16.4).
+
         Supports bare self syntax:
             fn method(self)       -> const borrow of Self
             fn method(self:&)     -> mutable borrow of Self
         """
         span = self._current().span
+        is_async = self._at(TokenType.ASYNC)
+        if is_async:
+            self._advance()
         self._expect(TokenType.FN)
         name_tok = self._expect(TokenType.IDENT)
         self._expect(TokenType.LPAREN)
@@ -3213,7 +3219,7 @@ class Parser:
                 f"trait method '{name_tok.value}' {DECL_REFUSED}: a trait method "
                 f"is a signature already; drop '= extern'", span)
 
-        return rast.TraitMethodSig(span, name_tok.value, params, ret_type)
+        return rast.TraitMethodSig(span, name_tok.value, params, ret_type, is_async=is_async)
 
     def parse_trait(self, is_pub: bool = False) -> rast.TraitDef:
         """Parse a trait definition.

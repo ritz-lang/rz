@@ -9,17 +9,28 @@
 # same exchange (g_exchange) with wake_netd and park_exchange. Harland only:
 # parking is a Harland system call.
 #
+# The waiting goes through ritzlib.async.runtime. With no runtime running a
+# call sleeps on the exchange until it is done, as it reads. Under a task
+# the runtime runs the program's other tasks meanwhile, and sleeps on the
+# exchange and on what those tasks wait for in one park (sleep_on_exchange).
+#
 # netd can crash, and svcd then starts another. The kernel posts that once
 # on the exchange, and unmaps the dead netd's rings a second later. So the
 # park that hears it retires the exchange: every later call on its streams
 # is Err(ServiceGone) and reads no ring. The client drops those streams and
 # calls reconnect.
 
+import ritzlib.async.runtime { deadline_in, park_outside, pause, set_outside_wait }
+import ritzlib.fd { PollFd }
+import ritzlib.instant { Instant }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.time { sleep_ms }
+import ritzlib.span { Span }
+import ritzlib.time { duration_ms }
 import ritzlib.timer { now_millis }
+
+import driver_abi.wait { EVENT_DATA, EVENT_SPACE }
 
 import libnet.client { NetExchange }
 import libnet.error { NetError }
@@ -34,6 +45,9 @@ var g_exchange: NetExchange
 var g_net_session: Session
 # True after net_init, until detach releases the handle.
 var g_held: bool
+# True while a call parked on the exchange waits for room in the request
+# ring: the sleep that serves it asks for SPACE too.
+var g_room_wanted: bool
 
 # One park lasts at most this long; every service event ends it sooner.
 const PARK_MS: i64 = 1000
@@ -48,6 +62,7 @@ fn net_init(session: @Session)
     g_net_session = *session
     g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
     g_held = true
+    set_outside_wait(sleep_on_exchange)
 
 # Drop the retired exchange and attach again once netd has a configured
 # lease. The old handle has to go first: a process that still holds one
@@ -87,7 +102,7 @@ pub fn wait_for_service() -> bool
                 if rec.configured != 0
                     return true
             Err(_) => pass
-        sleep_ms(SERVICE_POLL_MS)
+        await pause(duration_ms(SERVICE_POLL_MS as i64))
     false
 
 # The millisecond clock reading `timeout_ms` from now; None waits forever.
@@ -160,9 +175,60 @@ fn wait_for_writer(deadline: Option<i64>) -> Result<(), NetError>
     park_until(deadline, ParkFor.RingSpace)
 
 fn park_until(deadline: Option<i64>, what: ParkFor) -> Result<(), NetError>
-    match park_slice(deadline)
-        Some(ms) => park_exchange(ms, what)
-        None => Err(NetError.TimedOut)
+    let ms: u64 = match park_slice(deadline)
+        Some(left) => left
+        None => return Err(NetError.TimedOut)
+    await exchange_wait(ms, what)
+
+# One wait on the exchange.
+struct ExchangeWait
+    until: Instant                   # when it gives up, and the caller looks again
+    parked: bool
+
+# Sleep until netd posts (or frees ring space, for RingSpace) or `ms` pass,
+# the program's other tasks running meanwhile. Ok and Err as park_exchange.
+async fn exchange_wait(ms: u64, what: ParkFor) -> Result<(), NetError>
+    var wait: ExchangeWait = ExchangeWait {
+        until: deadline_in(duration_ms(ms as i64)), parked: false,
+    }
+    match what
+        RingSpace =>
+            g_room_wanted = true
+        Events => pass
+        EventsOrStdin => pass
+    await slept(@&wait)
+
+# A poll source: Pending until the program has slept on the exchange once
+# more, or `wait.until` has passed. Err(ServiceGone) when that sleep heard
+# netd exit, and for a client with no attachment, which does not park.
+fn slept(wait: @&ExchangeWait) -> Option<Result<(), NetError>>
+    if not g_held
+        return Some(Err(NetError.ServiceGone))
+    if wait.parked
+        return Some(Ok(()))
+    wait.parked = true
+    park_outside(Some(wait.until))
+    None
+
+# The program's sleep while a call is parked on the exchange, as
+# ritzlib.async.runtime's outside wait: until netd posts, one of `fds` (what
+# the program's other tasks wait for) is ready, or `timeout_ms` pass. No
+# sleep outlasts PARK_MS. netd's exit retires the exchange here, and each
+# parked call then answers Err(ServiceGone).
+fn sleep_on_exchange(fds: Span<PollFd>, timeout_ms: i32)
+    if not g_held
+        return
+    var ms: u64 = PARK_MS as u64
+    if 0 <= timeout_ms as i64 < PARK_MS
+        ms = timeout_ms as u64
+    var mask: u32 = EVENT_DATA
+    if g_room_wanted
+        mask = mask | EVENT_SPACE
+    g_room_wanted = false
+    match g_net_session.park_among(mask, fds, ms)
+        ParkNotice.ServiceGone => detach()
+        ParkNotice.Inbox(_) => pass
+        ParkNotice.Woke => pass
 
 # A TCP stream on the process's exchange whose read and write wait for netd.
 pub struct BlockingTcp

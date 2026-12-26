@@ -1,0 +1,599 @@
+# ritz1/src/async_moves.ritz - which mentions of a slot move its value out
+#
+# Read off the source before it is rewritten, at the positions own_check
+# moves a binding (its `mv`): Sema sees the rewritten body, where a slot is a
+# place behind `self$`.  A mention this walk does not know as a move stays
+# that place, and own_check refuses it if it moves.  The walk also refuses a
+# use after a move, which Sema cannot see there.
+#
+# The walk follows the slots along each path of the source, as own_check
+# follows an ordinary fn's bindings: a fork joins the paths that fall through
+# it, a `return`, `break` or `continue` ends its path, a loop's body must
+# leave a slot declared outside it as a next pass needs it, and what a
+# `break` leaves moved is moved after the loop.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_helpers     # param_self_is_value
+import ast_query       # tagged_enum_arg_in
+import async_ast
+import async_scan
+import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+import async_await    # a receiver's type, what an await awaits
+import async_analysis # a fn's locals and awaits, what an arm binds
+import async_slot     # a move-only value the future holds: its slot, flag and drops
+import async_bind     # what an arm of a split match keeps
+
+# Whether the walk follows `l`: a slot the poll reaches through `self$`, or
+# a held future awaited once.
+fn ao_tracks(l: *AlLocal) -> bool
+    (l.slot and not l.loaded) or l.once
+
+fn ao_saved(l: *AlLocal, rest: *AlMoveState) -> *AlMoveState
+    let st: *AlMoveState = compile_new<AlMoveState>()
+    st.l = l
+    st.taken = l.taken
+    st.deferred = l.deferred
+    st.broke = l.broke
+    st.next = rest
+    st
+
+# The state of each slot in scope: the fn's, and what the arms entered bind.
+fn ao_save(a: *AlFn) -> *AlMoveState
+    var head: *AlMoveState = null
+    var l: *AlLocal = a.locals
+    while l != null
+        if ao_tracks(l)
+            head = ao_saved(l, head)
+            var part: *AlLocal = l.parts
+            while part != null
+                head = ao_saved(part, head)
+                part = part.part_next
+        l = l.next
+    var r: *AlRename = a.renames
+    while r != null
+        if r.local != null and r.local.slot
+            head = ao_saved(r.local, head)
+        r = r.next
+    head
+
+fn ao_restore(saved: *AlMoveState)
+    var st: *AlMoveState = saved
+    while st != null
+        st.l.taken = st.taken
+        st = st.next
+
+# The slots in scope with nothing moved: where the paths of a fork join.
+fn ao_paths(a: *AlFn) -> *AlMoveState
+    let joined: *AlMoveState = ao_save(a)
+    var st: *AlMoveState = joined
+    while st != null
+        st.taken = null
+        st = st.next
+    joined
+
+# The path walked ends here.  One that falls through joins `joined`: a slot
+# is moved after the fork when it is on any such path.  True when it joined.
+fn ao_join(a: *AlFn, joined: *AlMoveState) -> bool
+    if a.walk_ended
+        return false
+    var st: *AlMoveState = joined
+    while st != null
+        if st.taken == null
+            st.taken = st.l.taken
+        st = st.next
+    true
+
+# After a fork: the joined state when a path reached its end, else the state
+# before it (nothing that follows is reached).
+fn ao_after(a: *AlFn, before: *AlMoveState, joined: *AlMoveState, reached: bool)
+    if reached
+        ao_restore(joined)
+    else
+        ao_restore(before)
+    a.walk_ended = not reached
+
+fn ao_is_take(a: *AlFn, e: *Expr) -> bool
+    var t: *AlTake = a.takes
+    while t != null
+        if t.at == e
+            return true
+        t = t.next
+    false
+
+# Whether the mention `e` of a named slot moves its value out, so reads
+# `<T>$take(..)` where any other mention reads the place.
+pub fn ao_moves(a: *AlFn, e: *Expr) -> bool
+    a.takes != null and ao_named(a, e.ident).is_some() and ao_is_take(a, e)
+
+# The part of a slot that the field mention `e` moves out, so reads
+# `<F>$lift(..)`; None where `e` reads the place.
+pub fn ao_moves_part(a: *AlFn, e: *Expr) -> Option<AlPartOf>
+    if a.takes == null or e.left == null or e.left.kind != ExprKind.Ident or not ao_is_take(a, e)
+        return None
+    let l: *AlLocal = match ao_named(a, e.left.ident)
+        Some(found) => found
+        None => return None
+    match ao_part(l, e.ident)
+        Some(part) => Some(AlPartOf { slot: l, part: part })
+        None => None
+
+# Slot `l` as the source names it: an arm's binding is kept in a field of
+# another name.
+fn ao_shown(a: *AlFn, l: *AlLocal) -> StrView
+    var r: *AlRename = a.renames
+    while r != null
+        if r.local == l
+            return r.name
+        r = r.next
+    l.name
+
+# A mention of `l` where it holds no value: moved out before, or declared
+# with none (its `taken` is then the declaration's nil).
+fn ao_refuse_use(lower: *AsyncLower, a: *AlFn, l: *AlLocal, at: SrcSpan)
+    var m: String = string_new()
+    let name: StrView = ao_shown(a, l)
+    if l.taken.kind == ExprKind.NilLit
+        format_into(@&m, "`{name}` is used before it is given a value: an async fn keeps it from where the whole of it is assigned (`{name} = ..`)")
+    else
+        let line: i64 = l.taken.span.line as i64
+        let col: i64 = l.taken.span.col as i64
+        let file: StrView = a.file
+        format_into(@&m, "use of moved value: `{name}` (moved at {file}:{line}:{col})")
+    al_refuse(lower.ctx, a, @&m, at)
+
+# Slot `l` holds a value again, declared at `seq`: so does each part of it.
+fn ao_fresh(l: *AlLocal, seq: i32)
+    l.taken = null
+    l.decl_seq = seq
+    var part: *AlLocal = l.parts
+    while part != null
+        part.taken = null
+        part.decl_seq = seq
+        part = part.part_next
+
+# Whether a mention of the whole of slot `l` at `at` finds the whole of it:
+# false, and refused, when it or a part of it is moved out.
+fn ao_whole(lower: *AsyncLower, a: *AlFn, l: *AlLocal, at: SrcSpan) -> bool
+    if l.taken != null
+        ao_refuse_use(lower, a, l, at)
+        return false
+    var part: *AlLocal = l.parts
+    while part != null
+        if part.taken != null
+            ao_refuse_use(lower, a, part, at)
+            return false
+        part = part.part_next
+    true
+
+# A mention of slot `l` that leaves its value where it is.
+fn ao_use(lower: *AsyncLower, a: *AlFn, l: *AlLocal, at: SrcSpan)
+    let _: bool = ao_whole(lower, a, l, at)
+
+# The mention `e` moves the value of slot `l`, or of the part `l` of slot
+# `owner`, out.
+fn ao_take_at(lower: *AsyncLower, a: *AlFn, owner: *AlLocal, l: *AlLocal, e: *Expr)
+    if owner.deferred
+        var m: String = string_new()
+        let name: StrView = ao_shown(a, owner)
+        format_into(@&m, "`{name}` may be moved before the deferred statement runs")
+        al_refuse(lower.ctx, a, @&m, e.span)
+        return
+    l.taken = e
+    let t: *AlTake = compile_new<AlTake>()
+    t.at = e
+    t.next = a.takes
+    a.takes = t
+
+# The mention `e` of slot `l` moves its value out.
+fn ao_note_take(lower: *AsyncLower, a: *AlFn, l: *AlLocal, e: *Expr)
+    if ao_whole(lower, a, l, e.span)
+        ao_take_at(lower, a, l, l, e)
+
+# True when an argument bound to `p` is passed by value, as own_check's
+# oc_param_moves: an unknown callee takes it so.
+fn ao_param_moves(p: *Param) -> bool
+    if p == null
+        return true
+    if p.is_self_borrow
+        return false
+    let t: TypeKind = p.param_type
+    t != TypeKind.Ref and t != TypeKind.MutRef and t != TypeKind.Ptr and t != TypeKind.PtrPtr
+
+fn ao_args(lower: *AsyncLower, a: *AlFn, a0: *Expr, p0: *Param)
+    var arg: *Expr = a0
+    var p: *Param = p0
+    while arg != null
+        ao_expr(lower, a, arg, ao_param_moves(p))
+        if p != null
+            p = p.next
+        arg = arg.next
+
+# Whether the method call `e` on a receiver ritz1 finds no method for takes
+# it whole: `.unwrap()` of a carrier whose payload is move-only, and
+# `.unwrap_or(d)` of a move-only carrier (own_check's oc_note_unwrap).
+fn ao_unwrap_takes(lower: *AsyncLower, a: *AlFn, e: *Expr) -> bool
+    if e.left == null or e.left.kind != ExprKind.Ident
+        return false
+    let l: *AlLocal = match ao_named(a, e.left.ident)
+        Some(found) => found
+        None => return false
+    if not is_tagged_enum_type(l.type_name)
+        return false
+    if e.args == null and e.ident.eq("unwrap")
+        return ao_move_only(lower, tagged_enum_arg_in(lower.ctx, null, lower.module, l.type_name, 0))
+    e.args != null and e.args.next == null and e.ident.eq("unwrap_or")
+
+# What `arm` binds comes into scope: read through its field where the future
+# keeps it, else hidden, so that no local of the same name is taken for it.
+fn ao_bind_scope(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, st: *AlScrut)
+    if ao_arm(a, arm).is_none()
+        let _: i32 = al_arm_scope(lower, a, arm, st)
+        return
+    let outer: *AlRename = a.renames
+    ao_enter_arm(a, arm)
+    var r: *AlRename = a.renames
+    while r != outer
+        r.local.taken = null
+        r.local.deferred = false
+        a.walk_seq += 1
+        r.local.decl_seq = a.walk_seq
+        r = r.next
+
+# The arms of an `if` (`scrut` null), or of the `match` on `scrut`: each runs
+# from the state the slots are in before them, with what it binds in scope.
+fn ao_arms(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, value: bool, tail: bool)
+    let bound: bool = scrut != null
+    var st: AlScrut
+    var told: *AlScrut = null
+    if al_scrut(lower, a, scrut, @st)
+        told = @st
+    let before: *AlMoveState = ao_save(a)
+    let joined: *AlMoveState = ao_paths(a)
+    var reached: bool = false
+    var arm: *MatchArm = arms
+    while arm != null
+        ao_restore(before)
+        a.walk_ended = false
+        let outer: *AlRename = a.renames
+        if bound
+            ao_bind_scope(lower, a, arm, told)
+        ao_stmts(lower, a, arm.body_stmts, tail and arm.body == null)
+        ao_expr(lower, a, arm.body, value)
+        a.renames = outer
+        if ao_join(a, joined)
+            reached = true
+        arm = arm.next
+    # An `if` with no else arm falls through as it was entered.
+    if not bound and arms != null and arms.next == null
+        ao_restore(before)
+        a.walk_ended = false
+        if ao_join(a, joined)
+            reached = true
+    ao_after(a, before, joined, reached)
+
+# A `match` owns the value it matches, as an ordinary fn's does: a slot it
+# names is moved into it.
+fn ao_match(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arms: *MatchArm, value: bool, tail: bool)
+    ao_bind_arms(lower, a, scrut, arms)
+    ao_expr(lower, a, scrut, true)
+    ao_arms(lower, a, scrut, arms, value, tail)
+
+# An `await`.  A held future whose result is a slot gives it up to its first
+# await.  A poll source's operand runs again at each poll, so nothing is
+# moved into it.
+fn ao_await(lower: *AsyncLower, a: *AlFn, e: *Expr)
+    let op: *Expr = e.operand
+    if op != null and op.kind == ExprKind.Ident
+        match al_local_find(a, op.ident)
+            Some(l) =>
+                if l.once
+                    if l.taken != null
+                        ao_refuse_use(lower, a, l, op.span)
+                    else
+                        l.taken = op
+                    return
+            None => pass
+    let moved: *AlTake = a.takes
+    ao_expr(lower, a, op, false)
+    if a.takes != moved and al_awaited(lower, a, op).kind == AwaitKind.Source
+        var m: String = string_new()
+        let name: StrView = a.takes.at.ident
+        format_into(@&m, "`{name}` is moved into a poll source, which is called again at each poll: lend it, or await an async fn that takes it")
+        al_refuse(lower.ctx, a, @&m, a.takes.at.span)
+
+# `e`, a field of a slot named outright (`fired.refusal`): a read of the
+# slot, which a part moved out of it does not stop, or with `moved` and a
+# field that is a part, that part's move.  False for any other field path,
+# which the walk reads as before: its move is refused as a move out of a
+# place.
+fn ao_field(lower: *AsyncLower, a: *AlFn, e: *Expr, moved: bool) -> bool
+    let root: *Expr = e.left
+    if root == null or root.kind != ExprKind.Ident
+        return false
+    let l: *AlLocal = match ao_named(a, root.ident)
+        Some(found) => found
+        None => return false
+    if l.taken != null
+        ao_refuse_use(lower, a, l, root.span)
+        return true
+    let part: *AlLocal = match ao_part(l, e.ident)
+        Some(found) => found
+        None => return true
+    if part.taken != null
+        ao_refuse_use(lower, a, part, e.span)
+    else if moved
+        part.part_used = true
+        ao_take_at(lower, a, l, part, e)
+    true
+
+# Walk `e`, evaluated where `moved` says whether its value is taken by value.
+fn ao_expr(lower: *AsyncLower, a: *AlFn, e: *Expr, moved: bool)
+    if e == null
+        return
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Ident =>
+            match ao_named(a, e.ident)
+                Some(l) =>
+                    if moved
+                        ao_note_take(lower, a, l, e)
+                    else
+                        ao_use(lower, a, l, e.span)
+                None => pass
+        ExprKind.Await =>
+            ao_await(lower, a, e)
+        ExprKind.Unary =>
+            ao_expr(lower, a, e.operand, false)
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left
+                ao_expr(lower, a, e.left, false)
+            ao_expr(lower, a, e.right, false)
+        ExprKind.Member =>
+            if not ao_field(lower, a, e, moved)
+                ao_expr(lower, a, e.left, false)
+        ExprKind.Cast =>
+            ao_expr(lower, a, e.left, moved)
+        ExprKind.ArrayFill | ExprKind.Try =>
+            ao_expr(lower, a, e.left, true)
+        ExprKind.Call =>
+            var params: *Param = null
+            if e.func_name.ptr == null
+                ao_expr(lower, a, e.left, false)
+            else
+                match al_find_fn(lower, e.func_name, e.call_type_suffix)
+                    Some(f) =>
+                        params = f.params
+                    None => pass
+            ao_args(lower, a, e.args, params)
+        ExprKind.Method =>
+            let owner: StrView = al_method_owner(lower, a, e)
+            let m: Option<*FnDef> = if owner.len > 0 then al_find_method(lower, owner, e.ident) else None
+            var recv: bool = false
+            var params: *Param = null
+            if m.is_some()
+                let found: *FnDef = m.unwrap()
+                recv = param_self_is_value(found.params)
+                if found.params != null
+                    params = found.params.next
+            else
+                recv = ao_unwrap_takes(lower, a, e)
+            ao_expr(lower, a, e.left, recv)
+            ao_args(lower, a, e.args, params)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                ao_expr(lower, a, fi.value, true)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            var el: *Expr = e.args
+            while el != null
+                ao_expr(lower, a, el, true)
+                el = el.next
+        ExprKind.If =>
+            ao_expr(lower, a, e.left, false)
+            ao_arms(lower, a, null, e.args as *MatchArm, true, false)
+        ExprKind.Match =>
+            ao_match(lower, a, e.left, e.args as *MatchArm, true, false)
+        _ => pass
+
+# The body of the loop being walked goes round again from here: what a pass
+# moved of a slot declared outside the loop is gone when the next one runs.
+fn ao_carried(lower: *AsyncLower, a: *AlFn)
+    var st: *AlMoveState = a.walk_loop
+    while st != null
+        let l: *AlLocal = st.l
+        if st.taken == null and l.taken != null and l.decl_seq <= a.walk_loop_seq
+            # The next pass's move is the use, as own_check places it.
+            ao_refuse_use(lower, a, l, l.taken.span)
+        st = st.next
+
+fn ao_loop(lower: *AsyncLower, a: *AlFn, cond: *Expr, body: *Stmt)
+    let before: *AlMoveState = ao_save(a)
+    let outer: *AlMoveState = a.walk_loop
+    let outer_seq: i32 = a.walk_loop_seq
+    var st: *AlMoveState = before
+    while st != null
+        st.l.broke = null
+        st = st.next
+    a.walk_loop = before
+    a.walk_loop_seq = a.walk_seq
+    ao_expr(lower, a, cond, false)
+    ao_stmts(lower, a, body, false)
+    if not a.walk_ended
+        ao_carried(lower, a)
+    a.walk_loop = outer
+    a.walk_loop_seq = outer_seq
+    # After it a slot is as a `break` left it, or as the loop was entered
+    # (every pass ends as it began): moved if either moved it, as an ordinary
+    # fn's is.
+    st = before
+    while st != null
+        let l: *AlLocal = st.l
+        l.taken = l.broke
+        if l.taken == null
+            l.taken = st.taken
+        l.broke = st.broke
+        st = st.next
+    a.walk_ended = false
+
+# The slot, or held future awaited once, that a declaration or a whole
+# assignment of `name` gives a value.
+fn ao_tracked(a: *AlFn, name: StrView) -> *AlLocal
+    match ao_local(a, name)
+        Some(l) =>
+            if ao_tracks(l)
+                return l
+        None => pass
+    null
+
+# The target of an assignment to the local `name`: the store gives it a
+# value again when `whole`, and is a use of it otherwise.
+fn ao_target(lower: *AsyncLower, a: *AlFn, name: StrView, whole: bool, at: SrcSpan)
+    if name.len <= 0
+        return
+    let l: *AlLocal = ao_tracked(a, name)
+    if l == null
+        return
+    if whole
+        ao_fresh(l, l.decl_seq)
+    else
+        ao_use(lower, a, l, at)
+
+fn ao_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, tail: bool)
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.VarDecl =>
+            ao_expr(lower, a, s.var_init, true)
+            let l: *AlLocal = ao_tracked(a, s.var_name)
+            if l != null
+                a.walk_seq += 1
+                ao_fresh(l, a.walk_seq)
+                if s.var_init == null
+                    # It holds nothing until the whole of it is assigned.
+                    l.taken = al_expr(ExprKind.NilLit, s.span)
+        StmtKind.Assign =>
+            ao_expr(lower, a, s.assign_value, true)
+            if s.assign_target.ptr == null
+                ao_expr(lower, a, s.if_cond, false)
+            else
+                ao_target(lower, a, s.assign_target, true, s.span)
+        StmtKind.MemberAssign =>
+            ao_expr(lower, a, s.assign_value, true)
+            ao_expr(lower, a, s.if_cond, false)
+        StmtKind.MemberIndexAssign =>
+            ao_expr(lower, a, s.assign_value, true)
+            ao_expr(lower, a, s.if_cond, false)
+            ao_expr(lower, a, s.while_cond, false)
+        StmtKind.IndexAssign =>
+            ao_expr(lower, a, s.assign_value, true)
+            ao_expr(lower, a, s.while_cond, false)
+            ao_target(lower, a, s.assign_target, false, s.span)
+        StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            ao_expr(lower, a, s.assign_value, true)
+            if k == StmtKind.LocalFieldIndexAssign
+                ao_expr(lower, a, s.while_cond, false)
+            ao_target(lower, a, s.var_name, false, s.span)
+        StmtKind.Return =>
+            # Nothing runs after it: what it moves is moved nowhere else.
+            let before: *AlMoveState = ao_save(a)
+            ao_expr(lower, a, s.return_value, true)
+            ao_restore(before)
+            a.walk_ended = true
+        StmtKind.Break =>
+            # What is moved here is moved after the loop.
+            var st: *AlMoveState = a.walk_loop
+            while st != null
+                if st.l.taken != null and st.l.broke == null
+                    st.l.broke = st.l.taken
+                st = st.next
+            a.walk_ended = true
+        StmtKind.Continue =>
+            ao_carried(lower, a)
+            a.walk_ended = true
+        StmtKind.Expr =>
+            ao_expr(lower, a, s.expr, tail)
+        StmtKind.If =>
+            ao_expr(lower, a, s.if_cond, false)
+            let before: *AlMoveState = ao_save(a)
+            let joined: *AlMoveState = ao_paths(a)
+            a.walk_ended = false
+            ao_stmts(lower, a, s.if_then, tail and s.if_else != null)
+            var reached: bool = ao_join(a, joined)
+            ao_restore(before)
+            a.walk_ended = false
+            ao_stmts(lower, a, s.if_else, tail)
+            if ao_join(a, joined)
+                reached = true
+            ao_after(a, before, joined, reached)
+        StmtKind.While =>
+            ao_loop(lower, a, s.while_cond, s.while_body)
+        StmtKind.For =>
+            ao_expr(lower, a, s.for_start, false)
+            ao_expr(lower, a, s.for_end, false)
+            # Its variable is the loop's: no local of that name is meant.
+            let outer: *AlRename = a.renames
+            let _: *AlRename = al_hide(a, s.for_var)
+            ao_loop(lower, a, null, s.for_body)
+            a.renames = outer
+        StmtKind.Loop =>
+            ao_loop(lower, a, null, s.while_body)
+        StmtKind.Unsafe =>
+            ao_stmts(lower, a, s.while_body, tail)
+        StmtKind.Defer =>
+            # Its body runs at the block's exits: a slot it names is not
+            # moved before then (own_check's rule), and stays a place in it.
+            var st: *AlMoveState = ao_save(a)
+            while st != null
+                if al_mentions_stmts(s.while_body, ao_shown(a, st.l))
+                    ao_use(lower, a, st.l, s.span)
+                    st.l.deferred = true
+                st = st.next
+        StmtKind.Match =>
+            ao_match(lower, a, s.if_cond, s.if_then as *MatchArm, tail, tail)
+        StmtKind.Assert =>
+            ao_expr(lower, a, s.if_cond, false)
+        _ => pass
+
+# A block.  `tail`: its last statement's value is the fn's.
+fn ao_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, tail: bool)
+    let entry: *AlMoveState = ao_save(a)
+    var cur: *Stmt = s
+    while cur != null
+        ao_stmt(lower, a, cur, tail and cur.next == null)
+        cur = cur.next
+    # A `defer` of this block has run by its end.
+    var st: *AlMoveState = entry
+    while st != null
+        st.l.deferred = st.deferred
+        st = st.next
+
+# Find the mentions of `a`'s named slots that move their value out, and what
+# the arms of its matches bind that the future must keep; refuse a use after
+# a move.
+pub fn ao_plan(lower: *AsyncLower, a: *AlFn)
+    if a.npoints == 0
+        return
+    var l: *AlLocal = a.locals
+    while l != null
+        ao_fresh(l, 0)
+        l.deferred = false
+        l.broke = null
+        var part: *AlLocal = l.parts
+        while part != null
+            part.deferred = false
+            part.broke = null
+            part.part_used = false
+            part = part.part_next
+        l = l.next
+    a.walk_ended = false
+    a.walk_loop = null
+    a.walk_loop_seq = 0
+    ao_stmts(lower, a, a.f.body, a.f.return_type != TypeKind.Void)

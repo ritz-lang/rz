@@ -1,0 +1,446 @@
+# async_scan.ritz - what a statement of an async fn holds
+#
+# Questions the async lowering asks of the source before it writes anything:
+# whether a statement or expression holds an `await`, a `break` / `continue`
+# or a `return`, whether it mentions a name, and so whether lowering it ends
+# the state it starts in and which locals are used across that boundary.
+# Read-only walks of the AST: nothing here knows a fn's types or its states.
+
+import ritzlib.option
+import ritzlib.strview
+import ritzlib.sys
+
+import ast
+import async_ast       # al_eq
+
+pub fn al_await_in_list(e: *Expr) -> Option<*Expr>
+    var cur: *Expr = e
+    while cur != null
+        let r: Option<*Expr> = al_await_in(cur)
+        if r.is_some()
+            return r
+        cur = cur.next
+    None
+
+pub fn al_await_in_arms(arm: *MatchArm) -> Option<*Expr>
+    var cur: *MatchArm = arm
+    while cur != null
+        var r: Option<*Expr> = al_await_in_stmts(cur.body_stmts)
+        if r.is_none()
+            r = al_await_in(cur.body)
+        if r.is_some()
+            return r
+        cur = cur.next
+    None
+
+# The first await in `e`, in evaluation order.
+pub fn al_await_in(e: *Expr) -> Option<*Expr>
+    if e == null
+        return None
+    let k: ExprKind = e.kind
+    if k == ExprKind.Await
+        return Some(e)
+    var r: Option<*Expr> = None
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left
+                r = al_await_in(e.left)
+            if r.is_none()
+                r = al_await_in(e.right)
+        ExprKind.Unary =>
+            r = al_await_in(e.operand)
+        ExprKind.Call =>
+            if e.func_name.ptr == null
+                r = al_await_in(e.left)
+            if r.is_none()
+                r = al_await_in_list(e.args)
+        ExprKind.Method =>
+            r = al_await_in(e.left)
+            if r.is_none()
+                r = al_await_in_list(e.args)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            r = al_await_in(e.left)
+        ExprKind.If | ExprKind.Match =>
+            r = al_await_in(e.left)
+            if r.is_none()
+                r = al_await_in_arms(e.args as *MatchArm)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null and r.is_none()
+                r = al_await_in(fi.value)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            r = al_await_in_list(e.args)
+        _ => pass
+    r
+
+pub fn al_await_in_stmts(s: *Stmt) -> Option<*Expr>
+    var cur: *Stmt = s
+    while cur != null
+        let r: Option<*Expr> = al_await_in_stmt(cur)
+        if r.is_some()
+            return r
+        cur = cur.next
+    None
+
+pub fn al_await_in_stmt(s: *Stmt) -> Option<*Expr>
+    let k: StmtKind = s.kind
+    var r: Option<*Expr> = None
+    match k
+        StmtKind.VarDecl =>
+            r = al_await_in(s.var_init)
+        StmtKind.Expr =>
+            r = al_await_in(s.expr)
+        StmtKind.Return =>
+            r = al_await_in(s.return_value)
+        StmtKind.If =>
+            r = al_await_in(s.if_cond)
+            if r.is_none()
+                r = al_await_in_stmts(s.if_then)
+            if r.is_none()
+                r = al_await_in_stmts(s.if_else)
+        StmtKind.While =>
+            r = al_await_in(s.while_cond)
+            if r.is_none()
+                r = al_await_in_stmts(s.while_body)
+        StmtKind.For =>
+            r = al_await_in(s.for_start)
+            if r.is_none()
+                r = al_await_in(s.for_end)
+            if r.is_none()
+                r = al_await_in_stmts(s.for_body)
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            r = al_await_in_stmts(s.while_body)
+        StmtKind.Match =>
+            r = al_await_in(s.if_cond)
+            if r.is_none()
+                r = al_await_in_arms(s.if_then as *MatchArm)
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
+                r = al_await_in(s.if_cond)
+            if r.is_none() and k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
+                r = al_await_in(s.while_cond)
+            if r.is_none()
+                r = al_await_in(s.assign_value)
+        StmtKind.Assert =>
+            r = al_await_in(s.if_cond)
+        _ => pass
+    r
+
+# A `break` / `continue` in `s` that leaves it for an enclosing loop.
+pub fn al_jump_in_arms(arm: *MatchArm) -> Option<*Stmt>
+    var cur: *MatchArm = arm
+    while cur != null
+        var r: Option<*Stmt> = al_jump_in_stmts(cur.body_stmts)
+        if r.is_none()
+            # The arm's value may be an `if` or `match` whose arm jumps.
+            r = al_jump_in_expr(cur.body)
+        if r.is_some()
+            return r
+        cur = cur.next
+    None
+
+pub fn al_jump_in_expr(e: *Expr) -> Option<*Stmt>
+    if e != null and (e.kind == ExprKind.If or e.kind == ExprKind.Match)
+        return al_jump_in_arms(e.args as *MatchArm)
+    None
+
+pub fn al_jump_in_stmts(s: *Stmt) -> Option<*Stmt>
+    var cur: *Stmt = s
+    while cur != null
+        let r: Option<*Stmt> = al_jump_in_stmt(cur)
+        if r.is_some()
+            return r
+        cur = cur.next
+    None
+
+pub fn al_jump_in_stmt(s: *Stmt) -> Option<*Stmt>
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.Break | StmtKind.Continue =>
+            return Some(s)
+        StmtKind.If =>
+            let r: Option<*Stmt> = al_jump_in_stmts(s.if_then)
+            if r.is_some()
+                return r
+            return al_jump_in_stmts(s.if_else)
+        StmtKind.Defer | StmtKind.Unsafe =>
+            return al_jump_in_stmts(s.while_body)
+        StmtKind.Match =>
+            return al_jump_in_arms(s.if_then as *MatchArm)
+        StmtKind.Expr =>
+            return al_jump_in_expr(s.expr)
+        StmtKind.VarDecl =>
+            return al_jump_in_expr(s.var_init)
+        _ => pass
+    None   # a loop's own jumps are its own
+
+# Whether `name` is read or written in `e`.
+pub fn al_mentions_expr(e: *Expr, name: StrView) -> bool
+    if e == null
+        return false
+    let k: ExprKind = e.kind
+    if k == ExprKind.Ident
+        return al_eq(e.ident, name)
+    var r: bool = false
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            r = al_mentions_expr(e.left, name)
+            if not r
+                r = al_mentions_expr(e.right, name)
+        ExprKind.Unary | ExprKind.Await =>
+            r = al_mentions_expr(e.operand, name)
+        ExprKind.Call =>
+            if e.func_name.ptr == null
+                r = al_mentions_expr(e.left, name)
+            if not r
+                r = al_mentions_list(e.args, name)
+        ExprKind.Method =>
+            r = al_mentions_expr(e.left, name)
+            if not r
+                r = al_mentions_list(e.args, name)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            r = al_mentions_expr(e.left, name)
+        ExprKind.If | ExprKind.Match =>
+            r = al_mentions_expr(e.left, name)
+            if not r
+                r = al_mentions_arms(e.args as *MatchArm, name)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null and not r
+                r = al_mentions_expr(fi.value, name)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            r = al_mentions_list(e.args, name)
+        ExprKind.StringLit =>
+            # A print literal's placeholders, once the lowering had them parsed.
+            var ip: *InterpParse = e.interp
+            while ip != null and not r
+                r = al_mentions_expr(ip.expr, name)
+                ip = ip.next
+        _ => pass
+    r
+
+pub fn al_mentions_list(e: *Expr, name: StrView) -> bool
+    var cur: *Expr = e
+    while cur != null
+        if al_mentions_expr(cur, name)
+            return true
+        cur = cur.next
+    false
+
+pub fn al_mentions_arms(arm: *MatchArm, name: StrView) -> bool
+    var cur: *MatchArm = arm
+    while cur != null
+        if al_mentions_stmts(cur.body_stmts, name)
+            return true
+        if al_mentions_expr(cur.body, name)
+            return true
+        cur = cur.next
+    false
+
+pub fn al_mentions_stmts(s: *Stmt, name: StrView) -> bool
+    var cur: *Stmt = s
+    while cur != null
+        if al_mentions_stmt(cur, name)
+            return true
+        cur = cur.next
+    false
+
+pub fn al_mentions_stmt(s: *Stmt, name: StrView) -> bool
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.VarDecl =>
+            # Its own name is a declaration, not a use.  A `let x = x + 1`'s
+            # initializer still reads the outer `x`.
+            return al_mentions_expr(s.var_init, name)
+        StmtKind.Expr =>
+            return al_mentions_expr(s.expr, name)
+        StmtKind.Return =>
+            return al_mentions_expr(s.return_value, name)
+        StmtKind.If =>
+            if al_mentions_expr(s.if_cond, name)
+                return true
+            if al_mentions_stmts(s.if_then, name)
+                return true
+            return al_mentions_stmts(s.if_else, name)
+        StmtKind.While =>
+            if al_mentions_expr(s.while_cond, name)
+                return true
+            return al_mentions_stmts(s.while_body, name)
+        StmtKind.For =>
+            if al_mentions_expr(s.for_start, name)
+                return true
+            if al_mentions_expr(s.for_end, name)
+                return true
+            return al_mentions_stmts(s.for_body, name)
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            return al_mentions_stmts(s.while_body, name)
+        StmtKind.Match =>
+            if al_mentions_expr(s.if_cond, name)
+                return true
+            return al_mentions_arms(s.if_then as *MatchArm, name)
+        StmtKind.Assert =>
+            return al_mentions_expr(s.if_cond, name)
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            if al_eq(s.assign_target, name)
+                return true
+            # The base and index of the other forms, as al_await_in_stmt reads them.
+            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
+                if al_mentions_expr(s.if_cond, name)
+                    return true
+            if k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
+                if al_mentions_expr(s.while_cond, name)
+                    return true
+            return al_mentions_expr(s.assign_value, name)
+        _ => pass
+    false
+
+# Whether lowering `s` may end the state it starts in: it holds an `await`,
+# a `break` / `continue` out of a loop that lowers it, or a `return`, which
+# is lowered wherever a defer or a slot's drop must run first.
+pub fn al_splits_stmt(s: *Stmt) -> bool
+    if al_await_in_stmt(s).is_some() or al_return_in_stmt(s, ReturnScan.Any)
+        return true
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.While =>
+            return al_jump_in_stmts(s.while_body).is_some()
+        StmtKind.For =>
+            return al_jump_in_stmts(s.for_body).is_some()
+        StmtKind.Loop =>
+            return al_jump_in_stmts(s.while_body).is_some()
+        _ => pass
+    al_jump_in_stmt(s).is_some()
+
+# Whether `s` uses `name` in a state other than the one before it.
+pub fn al_uses_across_stmt(s: *Stmt, name: StrView, split: i32) -> bool
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.Defer =>
+            # A defer body runs at exits, after any await on the way out.
+            return al_mentions_stmts(s.while_body, name)
+        StmtKind.While | StmtKind.For | StmtKind.Loop =>
+            if al_splits_stmt(s) or split == 1
+                return al_mentions_stmt(s, name)
+            return false
+        _ => pass
+    if al_splits_stmt(s)
+        return al_mentions_stmt(s, name)
+    if split == 1
+        return al_mentions_stmt(s, name)
+    false
+
+# Whether `name`, declared before `rest`, is used after a state boundary in
+# the same activation.
+pub fn al_crosses_after(name: StrView, rest: *Stmt) -> bool
+    var split: i32 = 0
+    var cur: *Stmt = rest
+    while cur != null
+        if cur.kind == StmtKind.VarDecl and al_eq(cur.var_name, name)
+            return false   # a redeclaration shadows it; its own decl is checked
+        if al_uses_across_stmt(cur, name, split)
+            return true
+        if al_splits_stmt(cur)
+            split = 1
+        cur = cur.next
+    false
+
+# Which `return`s a scan looks for: any, or only one inside a loop of the
+# code scanned.
+pub enum ReturnScan
+    Any
+    InLoop
+
+# Does `s` hold a `return`?  A return leaves every block, so with an active
+# defer it must be lowered even with no await.
+pub fn al_return_in_arms(arm: *MatchArm, which: ReturnScan) -> bool
+    var cur: *MatchArm = arm
+    while cur != null
+        if al_return_in_stmts(cur.body_stmts, which) or al_return_in_expr(cur.body, which)
+            return true
+        cur = cur.next
+    false
+
+pub fn al_return_in_stmts(s: *Stmt, which: ReturnScan) -> bool
+    var cur: *Stmt = s
+    while cur != null
+        if al_return_in_stmt(cur, which)
+            return true
+        cur = cur.next
+    false
+
+fn al_return_in_list(e: *Expr, which: ReturnScan) -> bool
+    var cur: *Expr = e
+    while cur != null
+        if al_return_in_expr(cur, which)
+            return true
+        cur = cur.next
+    false
+
+# Whether a `return` is in `e`: in an arm of an `if` or a `match` in it,
+# where a `?` puts one.
+pub fn al_return_in_expr(e: *Expr, which: ReturnScan) -> bool
+    if e == null
+        return false
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left and al_return_in_expr(e.left, which)
+                return true
+            return al_return_in_expr(e.right, which)
+        ExprKind.Unary | ExprKind.Await =>
+            return al_return_in_expr(e.operand, which)
+        ExprKind.Call =>
+            if e.func_name.ptr == null and al_return_in_expr(e.left, which)
+                return true
+            return al_return_in_list(e.args, which)
+        ExprKind.Method =>
+            if al_return_in_expr(e.left, which)
+                return true
+            return al_return_in_list(e.args, which)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            return al_return_in_expr(e.left, which)
+        ExprKind.If | ExprKind.Match =>
+            if al_return_in_expr(e.left, which)
+                return true
+            return al_return_in_arms(e.args as *MatchArm, which)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                if al_return_in_expr(fi.value, which)
+                    return true
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            return al_return_in_list(e.args, which)
+        _ => pass
+    false
+
+pub fn al_return_in_stmt(s: *Stmt, which: ReturnScan) -> bool
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.Return =>
+            return which == ReturnScan.Any
+        StmtKind.VarDecl =>
+            return al_return_in_expr(s.var_init, which)
+        StmtKind.Expr =>
+            return al_return_in_expr(s.expr, which)
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            return al_return_in_expr(s.assign_value, which)
+        StmtKind.If =>
+            if al_return_in_expr(s.if_cond, which) or al_return_in_stmts(s.if_then, which)
+                return true
+            return al_return_in_stmts(s.if_else, which)
+        # A return inside a nested loop still leaves the function.
+        StmtKind.While =>
+            return al_return_in_expr(s.while_cond, which) or al_return_in_stmts(s.while_body, ReturnScan.Any)
+        StmtKind.Loop =>
+            return al_return_in_stmts(s.while_body, ReturnScan.Any)
+        StmtKind.Defer | StmtKind.Unsafe =>
+            return al_return_in_stmts(s.while_body, which)
+        StmtKind.For =>
+            return al_return_in_stmts(s.for_body, ReturnScan.Any)
+        StmtKind.Match =>
+            return al_return_in_expr(s.if_cond, which) or al_return_in_arms(s.if_then as *MatchArm, which)
+        _ => pass
+    false
