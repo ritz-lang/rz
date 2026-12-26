@@ -165,7 +165,7 @@ def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
         "/": ["bin/", "dev/", "etc/", "home/", "lib/", "run/", "share/", "src/", "sys/",
               "tmp/", "var/"],
         "/home": [f"{user}/"],
-        "/sys": ["boot/", "cpu/", "mem/", "net/", "proc/"],
+        "/sys": ["boot/", "cpu/", "mem/", "net/", "pool/", "proc/"],
         "/sys/net": ["links", "procs"],
         "/run": [],
         "/var": ["etc/"] if saved_config else [],
