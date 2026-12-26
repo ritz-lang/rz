@@ -127,20 +127,14 @@ struct Route
     hop: u32
     arp: ArpSend
 
-# The first address that is no single station's: the groups from
-# 224.0.0.0, the reserved block above them and the limited broadcast.
-const IPV4_FIRST_GROUP: u32 = 0xE0000000
+# The reserved block 240.0.0.0/4, up to the limited broadcast.
+const IPV4_FIRST_RESERVED: u32 = 0xF0000000
 
-# Whether `src`, the source a received packet names, can be one other
-# station's address: an answer sent to it then reaches that station and
-# nobody else. Not the unspecified address, a group, a broadcast (the
-# limited one or our prefix's) or our own address.
-fn names_one_station(cfg: Ipv4Config, ours: u32, src: u32) -> bool
-    if src == 0 or src >= IPV4_FIRST_GROUP or src == ours
-        return false
-    match cfg.netmask
-        Some(mask) => mask == IPV4_BROADCAST or src != (ours | (mask ^ IPV4_BROADCAST))
-        None => true
+# Whether `src`, the source of a packet ipv4_parse took, can be another
+# station to answer. The parser has dropped groups and broadcasts; this
+# leaves out the unspecified address, the reserved block and our own.
+fn names_a_peer(ours: u32, src: u32) -> bool
+    src != 0 and src != ours and src < IPV4_FIRST_RESERVED
 
 # The kernel's IPv4 host on one link: its lease, its neighbours and the
 # pings it has sent.
@@ -151,6 +145,7 @@ pub struct Host
     lease_from: Option<MacAddr>      # the station the lease's ACK came from
     arp: ArpTable
     ping_seq: u16                    # the last echo request's sequence number
+    pinged: Option<u32>              # the address it went to
     replies: SeqSet                  # the echo replies heard
 
 impl Host
@@ -164,6 +159,7 @@ impl Host
         self.lease_from = None
         self.arp.init()
         self.ping_seq = 0
+        self.pinged = None
         self.replies.clear()
 
     # The address record: unconfigured until a lease is bound.
@@ -222,7 +218,7 @@ impl Host
             Err(_) => return Heard.Ignored
         match msg.kind
             IcmpType.EchoReply =>
-                if msg.id != PING_ID
+                if msg.id != PING_ID or not self.awaits_echo(ip.src, msg.seq)
                     return Heard.Ignored
                 self.replies.note(msg.seq)
                 Heard.EchoReply(ip.src, msg.seq)
@@ -230,9 +226,9 @@ impl Host
                 let ours = match self.cfg.addr
                     Some(a) => a
                     None => return Heard.Ignored
-                if not icmp_should_reply(msg.kind, ip.dst, eth.dst)
+                if not icmp_should_reply(msg.kind, self.cfg, ip.dst, eth.dst)
                     return Heard.Ignored
-                if not names_one_station(self.cfg, ours, ip.src)
+                if not names_a_peer(ours, ip.src)
                     return Heard.Ignored
                 # The reply goes to the station the request came from: the
                 # peer when it is on-link, else the router that relayed it.
@@ -246,6 +242,14 @@ impl Host
                     out, self.link, eth.src, ours, ip.src, msg.id, msg.seq, msg.body
                 )
                 Heard.EchoRequest(ip.src, reply.ok())
+
+    # Whether an echo reply from `src` can answer a ping of ours: it went to
+    # that address, and `seq` is one already sent. The numbers count up from
+    # 1, so past a wrap of the 16 bits only the newest are told apart.
+    fn awaits_echo(self: @Host, src: u32, seq: u16) -> bool
+        match self.pinged
+            Some(dst) => src == dst and 0 < seq <= self.ping_seq
+            None => false
 
     # UDP is DHCP's server-to-client leg and nothing else.
     fn on_udp(self: @&Host, eth: @EthRx, ip: @Ipv4Rx, out: [u8], now_ms: u64) -> Heard
@@ -414,7 +418,9 @@ impl Host
             out, self.link, dst_mac, src, dst, PING_ID, self.ping_seq, @body
         )
         match echo
-            Ok(n) => Ping.Echo(n)
+            Ok(n) =>
+                self.pinged = Some(dst)
+                Ping.Echo(n)
             Err(e) => Ping.Failed(e)
 
     # Run ARP's retry timer up to `now_ms`. Each next hop whose request is
