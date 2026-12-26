@@ -220,6 +220,8 @@ class NameResolver:
         """Check an item for unresolved references."""
         if isinstance(item, rast.FnDef):
             self._check_function(item)
+        elif isinstance(item, rast.ExternFn):
+            self._check_signature(item)
         elif isinstance(item, rast.StructDef):
             with self._generic(item.type_params):
                 self._check_struct(item)
@@ -288,11 +290,15 @@ class NameResolver:
         """Check trait definition: its own parameters are types in it."""
         with self._generic(trait.type_params):
             for method in trait.methods:
-                if method.ret_type:
-                    self._check_type(method.ret_type)
-                for param in method.params:
-                    if param.type:
-                        self._check_type(param.type)
+                self._check_signature(method)
+
+    def _check_signature(self, fn):
+        """Check the types of a fn with no body: a trait's or an extern's."""
+        if fn.ret_type:
+            self._check_type(fn.ret_type)
+        for param in fn.params:
+            if param.type:
+                self._check_type(param.type)
 
     def _check_impl(self, impl: rast.ImplBlock):
         """Check impl block."""

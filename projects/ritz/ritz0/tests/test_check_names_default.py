@@ -144,7 +144,8 @@ class TestResolverCorpusBugs:
         walker = _HiddenUses({"c_val": ("c", "b", mod.items[0], "c.ritz")}, "main.ritz")
         walker._collect_definitions(mod)
         walker._check_item(mod.items[0])
-        assert len(walker.found) == 1 and "`c_val` is undefined" in walker.found[0], walker.found
+        assert [(line, col) for line, col, _ in walker.found] == [(2, 13)], walker.found
+        assert "`c_val` is undefined" in walker.found[0][2], walker.found
 
     def test_await_operand_still_walked(self):
         src = "fn main() -> i32\n    let v: i32 = await nope()\n    v\n"

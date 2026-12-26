@@ -114,6 +114,11 @@ pub fn ref_field_ptr_ptr_slot(p: @&Parser, tr: *TypeRef) -> i32
     ptr_slot_deepen(slot, 1)
 
 pub fn field_new(p: @&Parser, name: StrView, tr: *TypeRef, line: i32, col: i32) -> *StructField
+    tn_note_type(p, tr)
+    field_of_type(p, name, tr, line, col)
+
+# field_new for a type that may yet turn out to be none, a tuple's element.
+fn field_of_type(p: @&Parser, name: StrView, tr: *TypeRef, line: i32, col: i32) -> *StructField
     let facts: *TypeFacts = type_facts(p, tr)
     let ty: TypeKind = facts.kind
     let f: *StructField = parser_new<StructField>(p)
@@ -238,6 +243,7 @@ pub fn tn_claim(p: @&Parser, inner: *TypeParam, f: *FnDef)
     s.notes = p.ctx.tn_pending
     s.tuples = p.ctx.tuple_pending
     s.fn_def = f
+    s.file = parse_file_copy_shared(p)
     s.next = p.ctx.tn_scopes
     p.ctx.tn_scopes = s
     p.ctx.tn_pending = null
@@ -318,6 +324,7 @@ fn pop_var_latch(p: @&Parser, line: i32, col: i32)
 # Its line / col are the type's `fn` token: a call through it
 # that can't be lowered is refused there.
 pub fn type_fn(p: @&Parser, params: *Param, ret: *TypeRef, line: i32, col: i32) -> *TypeRef
+    tn_note_type(p, ret)
     let f: *FnDef = parser_new<FnDef>(p)
     # The return side as capture_fn_return_type records it for a
     # named fn, from the same state (the return type_spec is the last thing
@@ -784,6 +791,8 @@ pub fn type_decl_log_at(ctx: @&ParseCtx, i: i32) -> StrView
 # State: ParseCtx.aul_names, .aul_spans (Vec<StrView>, Vec<SrcSpan>)
 
 pub fn alias_use_log(p: @&Parser, name_sv: StrView)
+    if in_gated_item(p)
+        return
     var i: i32 = p.ctx.aul_names.len() as i32 - 1
     while i >= 0 and i >= p.ctx.aul_names.len() as i32 - 64
         if p.ctx.aul_names.get(i as i64).ptr == name_sv.ptr
@@ -891,9 +900,8 @@ pub fn type_alias_record(p: @&Parser, name_sv: StrView, tr: *TypeRef) -> *TypeRe
     if p.skip_item
         gated_decl_log(p.ctx, name_sv)
         return tr
-    # The target, before NEWLINE, judged even if the alias is
-    # never used (a use replays it, and is judged as the target).
-    tn_note_last(p, 2)
+    # Judged here, where it is written, whether or not the alias is used.
+    tn_note_type(p, tr)
     tn_claim(p, null, null)
     var existed: bool = true
     let e: *AliasEntry = match type_alias_find(p.ctx, name_sv)
@@ -1270,11 +1278,8 @@ pub fn capture_first_generic_arg(p: @&Parser, tr: *TypeRef) -> *GenericArg
             # its source spelling, `V$usize`, a second type `V<u64>` refused.
             ga.name = strview_empty()
     ga.next = null
-    ga.written = strview_empty()
+    ga.ty_ref = tr
     ga.at = diag_span(0, 0)
-    match tn_last_written(p, 1)
-        Some(t) => ga.written = t.text
-        None => pass
     return ga
 
 # The grammar's type_arg_start: where the next type argument starts, as a
@@ -1456,7 +1461,7 @@ pub fn type_slice(p: @&Parser, elem: *GenericArg) -> *TypeRef
 # *TypeRef (the type is the chain, not parser side state).
 pub fn tuple_elem_new(p: @&Parser, tr: *TypeRef) -> *TupleElem
     let te: *TupleElem = parser_new<TupleElem>(p)
-    te.field = field_new(p, strview_empty(), tr, parse_pos_line(p), parse_pos_col(p))
+    te.field = field_of_type(p, strview_empty(), tr, parse_pos_line(p), parse_pos_col(p))
     te.ga = capture_first_generic_arg(p, tr)
     te.next = null
     return te
@@ -1610,7 +1615,7 @@ pub fn type_tuple(p: @&Parser, elems: *TupleElem) -> *TypeRef
     let name_sv: StrView = parser_chain_view(name)
     if in_emptied_line(p)
         tuple_body_note(p, name_sv, elems)
-        return tuple_type_ref(p, name_sv)
+        return tuple_type_ref(p, name_sv, elems)
     let spelt: *TupleUse = parser_new<TupleUse>(p)
     spelt.name = name_sv
     spelt.next = p.ctx.tuple_pending
@@ -1625,11 +1630,12 @@ pub fn type_tuple(p: @&Parser, elems: *TupleElem) -> *TypeRef
         r.placed = 1
         r.next = p.ctx.tuple_regs
         p.ctx.tuple_regs = r
-    tuple_type_ref(p, name_sv)
+    tuple_type_ref(p, name_sv, elems)
 
-fn tuple_type_ref(p: @&Parser, name_sv: StrView) -> *TypeRef
+fn tuple_type_ref(p: @&Parser, name_sv: StrView, elems: *TupleElem) -> *TypeRef
     let t: *TypeRef = typeref_new(p, TypeKind.Struct)
     t.name = name_sv
+    t.tuple = elems
     t
 
 # The tuple expression `(first, rest...)`: a struct literal whose fields are
@@ -1970,7 +1976,8 @@ pub fn type_inferred_len_refused(p: @&Parser, line: i32, col: i32, elem: *TypeRe
 # `[T]` / `Span<T>`, a binding's type, with T kept for span_literal_decl.
 pub fn span_literal_type_of(p: @&Parser, elem: *TypeRef, start: i32) -> *TypeRef
     p.ctx.span_literal_elem = elem
-    type_slice(p, capture_generic_arg_at(p, elem, start))
+    # `[N]` of `var b: [N]u8` reads as one first.
+    generic_instance(p, "Span", capture_generic_arg_at(p, elem, start))
 
 # span_name_is: the IDENT just taken is `Span`.
 pub fn span_name_check(p: @&Parser) -> bool
@@ -1984,6 +1991,7 @@ pub fn stmt_let_decl(p: @&Parser, name_sv: StrView, tr: *TypeRef, init: *Expr, l
     return s
 
 pub fn stmt_var_decl(p: @&Parser, name_sv: StrView, tr: *TypeRef, init: *Expr, line: i32, col: i32) -> *Stmt
+    tn_note_type(p, tr)
     let ty: TypeKind = tr_kind(tr)
     let facts: *TypeFacts = type_facts(p, tr)
     note_pass_binding(p.ctx, name_sv)

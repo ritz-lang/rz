@@ -30,6 +30,7 @@ struct Holder
 FAIL = {
     "unknown_name": ("    return sizeof(Nope) as i32\n", "Nope"),
     "unknown_array_elem": ("    return sizeof([4]Nope) as i32\n", "sizeof"),
+    "unknown_tuple_elem": ("    return sizeof([4](i32, Nope)) as i32\n", "sizeof"),
     "unknown_pointee_name": ("    return sizeof(*Nope) as i32\n", "sizeof"),
     "unknown_field": ("    return sizeof(h.nope) as i32\n", "sizeof"),
     "two_args": ("    return sizeof(i32, i64) as i32\n", "sizeof"),
@@ -38,8 +39,9 @@ FAIL = {
 
 # Where ritz1's words differ.  `h.nope` is R17 rule 5's located error, said by
 # Sema: the compile stops there, before the emitter's sizeof
-# error that followed it.
+# error that followed it.  A tuple's part is the type-name pass's to refuse.
 RITZ1_NEEDLE = {
+    "unknown_tuple_elem": "unknown type `Nope`",
     "unknown_field": "`Holder` has no field `nope`",
 }
 
