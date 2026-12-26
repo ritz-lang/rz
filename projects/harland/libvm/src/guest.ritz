@@ -17,10 +17,11 @@ import libvm.boot { place_stub }
 import libvm.error { HOST_RUN, VmError, vcpu_refused, vm_refused }
 import libvm.machine {
     CONCURRENT_GPA, CPU_GPA, CPU_TAKEN, EXIT_GPA, EXIT_MAGIC, IPI_VECTOR, PARK_GPA, PARK_READY,
-    PC_IDLE, PC_PARK, PERCPU_BYTES, PERCPU_GPA, RESUME_GPA, STUB_GPA, VCPU_COUNT_GPA, VCPU_MAX,
-    VCPU_STUB_GPA,
+    PC_IDLE, PC_PARK, PERCPU_BYTES, PERCPU_GPA, RESUME_GPA, STOP_GPA, STUB_GPA, VCPU_COUNT_GPA,
+    VCPU_MAX, VCPU_STUB_GPA,
 }
 import libvm.serve { ExitHandler, RingHost, RingPass, look_at_ring, wait_for_ring }
+import libvm.stop { guest_stop }
 import libvm.window { GuestMemory, Window }
 
 # Parks in a row with nothing served and no slice run out before the guest
@@ -32,7 +33,9 @@ const PC_WORD_BYTES: i64 = 4           # PC_PARK and PC_IDLE are u32s
 # millisecond apart.
 const TAKE_POLLS: i64 = 30000
 
-const HALTED: StrView = "guest halted"
+const SPUN: StrView = "the guest kept parking with nothing to serve"
+const NO_RESUME: StrView = "the guest parked without a resume address"
+const NO_SUCH_VCPU: StrView = "the host named a vCPU the guest does not have"
 
 # How the guest's vCPUs run.
 pub enum Drive
@@ -155,7 +158,7 @@ impl Guest
     fn resume_at(self: @Guest) -> Result<u64, VmError>
         let resume: u64 = self.memory.window.word(RESUME_GPA)
         if resume == 0
-            return Err(VmError.Guest(HALTED))
+            return Err(VmError.Guest(NO_RESUME))
         Ok(resume)
 
     # vCPU `k` runs from `rip` next.
@@ -246,6 +249,11 @@ impl Guest
                 polls += 1
         Ok(())
 
+# A guest that halted with neither a park nor an exit word: what its kernel
+# left at STOP_GPA.
+pub fn stopped(window: @Window) -> VmError
+    VmError.Stopped(guest_stop(window.word(STOP_GPA), window.word(STOP_GPA + 8)))
+
 # Clear the u32 at `offset` in vCPU `k`'s page: what it held.
 fn take_word(window: @Window, k: i64, offset: u64) -> u64
     let page: u64 = PERCPU_GPA + (k as u64) * PERCPU_BYTES
@@ -282,7 +290,7 @@ pub fn run_to_exit<H: ExitHandler>(
         Fail =>
             match guest.exit_code()
                 Some(code) => Ok(code)
-                None => Err(VmError.Guest(HALTED))
+                None => Err(stopped(@guest.memory.window))
         Resume =>
             match guest.drive
                 AtOnce => resumed_at_once(guest, handler)
@@ -301,10 +309,10 @@ fn resumed_at_once<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
             Some(code) => return Ok(code)
             None => pass
         if k < 0 or k >= guest.count
-            return Err(VmError.Guest(HALTED))
+            return Err(VmError.Guest(NO_SUCH_VCPU))
         let why: u64 = guest.take_park(k)
         if why == 0
-            return Err(VmError.Guest(HALTED))
+            return Err(stopped(@guest.memory.window))
         let resume: u64 = guest.resume_at()?
         if not siblings_started
             guest.start_siblings(resume)?
@@ -317,7 +325,7 @@ fn resumed_at_once<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
         else if not done.waiting
             spins += 1
             if spins > SPIN_CAP
-                return Err(VmError.Guest(HALTED))
+                return Err(VmError.Guest(SPUN))
         guest.enter_at(k, resume)?
         guest.start(k)?
         k = next_halt(guest, @&ring, handler)?
@@ -352,12 +360,12 @@ fn resumed_in_turn<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
             None => pass
         let parked: u64 = window.word(PARK_GPA)
         if parked == 0
-            return Err(VmError.Guest(HALTED))
+            return Err(stopped(window))
         window.set_word(PARK_GPA, 0)
         var progressed: bool = parked == PARK_READY
         spins += 1
         if spins > SPIN_CAP
-            return Err(VmError.Guest(HALTED))
+            return Err(VmError.Guest(SPUN))
         let resume: u64 = guest.resume_at()?
         for cpu in 1..guest.count
             window.set_word(CPU_GPA, cpu as u64)
@@ -371,7 +379,12 @@ fn resumed_in_turn<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
             match guest.exit_code()
                 Some(code) => return Ok(code)
                 None => pass
-            if window.word(PARK_GPA) == PARK_READY
+            # A sibling's run ends only at a park: a halt without one is
+            # its kernel stopping.
+            let sibling_parked: u64 = window.word(PARK_GPA)
+            if sibling_parked == 0
+                return Err(stopped(window))
+            if sibling_parked == PARK_READY
                 progressed = true
             window.set_word(PARK_GPA, 0)
         # Every completed request is progress, and so is a task that can go

@@ -28,10 +28,11 @@ import libvm.load { plan_with, load_bias, Image }
 import libvm.machine {
     CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, IPI_VECTOR, LARGE_PAGE, MAIL_GPA,
     MAIL_LEN, PAGE, PARK_GPA, PARK_IDLE, PARK_READY, PC_IDLE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES,
-    RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, U64_MAX,
-    VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
+    RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, STOP_GPA, TSS_BYTES, TSS_IOMAP, TSS_RSP0,
+    TSS_SEL, U64_MAX, VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
 }
 import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at }
+import libvm.stop { BootStep, StopCause }
 import libvm.stub { mail_read, write_tss_desc }
 
 import lib.args {
@@ -536,6 +537,16 @@ fn stop() -> i64
         asm x86_64:
             hlt
 
+# Leave `cause` and its `detail` at STOP_GPA for the host, then halt for good.
+fn stop_with(cause: StopCause, detail: u64) -> i64
+    store_u64(STOP_GPA + 8, detail)
+    store_u64(STOP_GPA, (cause as u8) as u64)
+    stop()
+
+# Halt for good: boot step `step` failed.
+fn stop_at(step: BootStep) -> i64
+    stop_with(StopCause.Boot, (step as u8) as u64)
+
 # No heap. A core path that asks for a page gets nothing back.
 pub fn ritz_platform_page_map(len: i64) -> *u8
     if len < 0
@@ -551,7 +562,7 @@ pub fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
     let _msg: *u8 = msg
     let _len: i64 = len
     log_dec('f', 't', status as u64)
-    let _code: i64 = stop()
+    let _code: i64 = stop_with(StopCause.Fatal, status as u64)
 
 pub fn ritz_platform_random_key(dest: *u8, len: i64) -> i64
     if dest == 0 as *u8 or len < 0
@@ -7340,7 +7351,7 @@ pub fn pf_handle() -> i64
     if not from_user
         log_dec('p', 'f', cr2)
         log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
-        let _halted: i64 = stop()
+        let _halted: i64 = stop_with(StopCause.KernelFault, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     lock_kernel()
     let sig: i64 = user_page_fault(err, cr2, write)
@@ -7377,7 +7388,7 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
         return SIGSEGV_NUM
     log_dec('p', 'f', cr2)
     log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
-    let _dead: i64 = stop()
+    let _dead: i64 = stop_with(StopCause.KernelFault, load_u64(cpu_page() + PC_PF_RIP))
     0
 
 # A general protection fault: the signal a user task takes for it, or 0
@@ -7385,12 +7396,12 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
 pub fn gp_handle(cs: u64) -> i64
     if (cs & 3) != 3
         log_dec('g', 'p', load_u64(cpu_page() + PC_PF_RIP))
-        let _dead: i64 = stop()
+        let _dead: i64 = stop_with(StopCause.KernelGp, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     lock_kernel()
     if not task_ok(g_cur)
         log_dec('g', 'p', load_u64(cpu_page() + PC_PF_RIP))
-        let _dead: i64 = stop()
+        let _dead: i64 = stop_with(StopCause.KernelGp, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     g_fault = Fault { addr: 0, code: SI_KERNEL }
     SIGSEGV_NUM
@@ -7403,12 +7414,12 @@ pub fn user_segv()
 pub fn ud_handle(cs: u64) -> i64
     if (cs & 3) != 3
         log_dec('u', 'd', load_u64(cpu_page() + PC_PF_RIP))
-        let _dead: i64 = stop()
+        let _dead: i64 = stop_with(StopCause.KernelUd, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     lock_kernel()
     if not task_ok(g_cur)
         log_dec('u', 'd', load_u64(cpu_page() + PC_PF_RIP))
-        let _dead: i64 = stop()
+        let _dead: i64 = stop_with(StopCause.KernelUd, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     g_fault = Fault { addr: load_u64(cpu_page() + PC_PF_RIP), code: ILL_ILLOPN }
     SIGILL_NUM
@@ -8681,7 +8692,7 @@ fn arm_cpu()
     let page: u64 = match percpu_page(g_cpu)
         Some(p) => p
         None =>
-            stop()
+            stop_at(BootStep.CpuPage)
             return
     wrmsr(MSR_GS_BASE, page)
     wrmsr(MSR_KERNEL_GS_BASE, 0)
@@ -13835,41 +13846,41 @@ fn release_staging() -> bool
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
         Ok(m) => m
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Mail)
     if not adopt_plan(mail.guest_bytes)
-        return stop()
+        return stop_at(BootStep.Plan)
     var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
     let setup_page: Span<u8> = span_at(ARG_GPA, ARG_BYTES)
     let root: StrView = match read_root(setup_page)
         Ok(text) => text
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Root)
     match g_root.set(root)
         Ok(_) => pass
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Root)
     if not adopt_binds(setup_page)
-        return stop()
+        return stop_at(BootStep.Binds)
     let staged: u64 = if mail.elf_len < ELF_FILE_MAX then mail.elf_len else ELF_FILE_MAX
     let file: Span<u8> = span_at(mail.elf_gpa, staged as i64)
     let bias: u64 = match load_bias(file, mail.elf_len, USER_LO)
         Some(b) => b
-        None => return stop()
+        None => return stop_at(BootStep.Bias)
     let image: Image = match plan_with(file, mail.elf_len, bias)
         Ok(parsed) => parsed
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Image)
     if image.phdr == 0
-        return stop()
+        return stop_at(BootStep.Headers)
     let brk_floor: u64 = match image.program_break()
         Some(b) => b
-        None => return stop()
+        None => return stop_at(BootStep.Break)
     match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
         Ok(_) => pass
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Stack)
     g_break = @g_tasks[0].brk
     g_anon = @g_tasks[0].anon
     g_fds = @g_tasks[0].fds
     match g_fds.reset_stdio()
         Ok(_) => pass
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Stdio)
     for read_index in 0..READ_LIMIT
         g_reads[read_index] = None
     for sock_index in 0..SOCK_CAP
@@ -13877,69 +13888,69 @@ fn boot_guest() -> i64
         g_netlink[sock_index] = None
     g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
         Ok(n) => n
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Args)
     match read_launch_path(span_at(ARG_GPA, ARG_BYTES))
         Ok(text) =>
             if text.len > g_exe.len
-                return stop()
+                return stop_at(BootStep.Launch)
             var pi: i64 = 0
             while pi < text.len
                 g_exe[pi] = text.get(pi)
                 pi += 1
             g_exe_len = text.len
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Launch)
     let planted: Planted = match boot_image(@&tables, file, mail.elf_len, @image, brk_floor)
         Some(placed) => placed
-        None => return stop()
+        None => return stop_at(BootStep.Load)
     start_memory(planted.brk)
     if not release_staging()
-        return stop()
+        return stop_at(BootStep.Staging)
     let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
     let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, planted.base)
         Some(sp) => sp
-        None => return stop()
+        None => return stop_at(BootStep.Frame)
     # Both first-process layouts keep AT_RANDOM's bytes at the top of the page.
     if not host_random(page[PAGE as i64 - AT_RANDOM_BYTES..PAGE as i64])
-        return stop()
+        return stop_at(BootStep.Random)
     g_tables = tables
     let kept: Option<u64> = user_gpa(planted.entry, 1)
     match kept
         Some(_) => pass
-        None => return stop()
+        None => return stop_at(BootStep.Entry)
     boot_task()
     match read_user(setup_page)
         Ok(user) =>
             match user
                 GuestUser.Root => g_tasks[0].creds = Creds.of(0, 0)
                 GuestUser.Session => pass
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.User)
     g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
     load_owners()
     match read_nic(setup_page)
         Ok(nic) => g_nic = nic
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Nic)
     match read_account_source(setup_page)
         Ok(whose) => g_accounts = whose
-        Err(_) => return stop()
+        Err(_) => return stop_at(BootStep.Accounts)
     match read_cwd(setup_page)
         Ok(cwd) =>
             if cwd.len > 0
                 match g_tasks[0].cwd.set(cwd)
                     Ok(_) => pass
-                    Err(_) => return stop()
-        Err(_) => return stop()
+                    Err(_) => return stop_at(BootStep.Cwd)
+        Err(_) => return stop_at(BootStep.Cwd)
     unlock_kernel()
     enter_user(planted.entry, rsp)
-    stop()
+    stop_at(BootStep.Returned)
 
 pub fn lxk_main() -> i64
     clear_bss()
     g_handler = lxk_on_syscall as u64
     if g_handler == 0
-        return stop()
+        return stop_at(BootStep.Handler)
     g_cpu_count = load_u64(VCPU_COUNT_GPA) as i64
     if g_cpu_count < 1 or g_cpu_count > VCPU_MAX
-        return stop()
+        return stop_at(BootStep.CpuCount)
     init_percpu()
     install_idt()
     arm_cpu()
