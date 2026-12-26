@@ -20,9 +20,14 @@ if str(PKG_DIR) not in sys.path:
 import cas  # noqa: E402
 import producers  # noqa: E402
 
+# What a store key reads for the host and its clang. Fixed, so a key spawns no
+# `clang --version` on a host that has not remembered one: these are unit tests.
+TARGET = "linux/x86_64/clang version 0 (test)"
+
 
 @pytest.fixture
 def buildpy(tmp_path, monkeypatch):
+    monkeypatch.setattr(cas, "target_id", lambda: TARGET)
     monkeypatch.setenv(cas.CAS_DIR_ENV, str(tmp_path / "cas"))
     monkeypatch.delenv("RITZ_OBJ_PRODUCER", raising=False)
     spec = importlib.util.spec_from_file_location("ritz_buildpy_hosted_opt", PKG_DIR / "build.py")
