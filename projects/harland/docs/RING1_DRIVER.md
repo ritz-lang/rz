@@ -149,7 +149,7 @@ The driver and netd run on `GDT_USER_CODE` and `GDT_USER_DATA`, like every other
 
 Who loads `rsp0`: `sched_use_kstack` calls `gdt_set_kernel_stack_cpu(cpu_index(), kstack_top(slot))` on `sched_start` and on every switch. That is the CPL-0 stack for an IST-0 privilege change, and it is `PC_KSTACK_TOP`, which `irq_stub_timer` copies a CPL-3 tick onto. Nothing in this design writes `rsp1` or `rsp2`.
 
-The driver's stack is the ordinary user stack from `alloc_user_stack` (`USER_STACK_TOP` = `0x7FFFFFFFE000`, 16 pages, `PTE_USER | PTE_WRITABLE`). SS in its iret frame is `0x1B`.
+The driver's stack is the ordinary user stack from `alloc_user_stack` (8 MiB of demand pages below `USER_STACK_END` = `0x7FFFFFFFF000`, `PTE_USER | PTE_WRITABLE`; [USER_STACK.md](USER_STACK.md)). SS in its iret frame is `0x1B`.
 
 ### 2. Process entry
 

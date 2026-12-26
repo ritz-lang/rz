@@ -98,5 +98,9 @@ def test_one_unmap_and_free_loop():
     assert re.search(rf"\b{helper}\s*\(", b["unmap_range"])
     for user in ("sys_mmap_impl", "sys_munmap_impl"):
         assert re.search(r"\bunmap_range\s*\(", b[user]), f"{user} does not call unmap_range"
-    for user in ("alloc_user_stack", "free_user_stack", "sys_mmap_impl"):
-        assert re.search(rf"\b{helper}\s*\(", b[user]), f"{user} does not call {helper}"
+    assert re.search(rf"\b{helper}\s*\(", b["sys_mmap_impl"]), f"sys_mmap_impl does not call {helper}"
+    # The user stack is demand pages of its process's space: its frames go
+    # with the space (space_free), so no stack code unmaps or frees one.
+    for stack_fn in ("user_stack_reserve", "alloc_user_stack"):
+        assert not re.search(rf"\b{helper}\s*\(", b[stack_fn]), f"{stack_fn} unmaps by hand"
+    assert "free_user_stack" not in b, "the stack is freed with its space, not on its own"

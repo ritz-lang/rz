@@ -879,6 +879,25 @@ all_passed() {
     fi
 }
 
+# stack_ok NAME: tier1's deep_stack_child used 6 MiB of stack and was charged
+# for it, and stack_overflow_child's fault was named a stack overflow
+# (docs/USER_STACK.md). Their exit codes already fail the suite; this checks
+# the kernel's line.
+stack_ok() {
+    local log="$WORK/$1.log"
+    if ! grep -aq "\[deep_stack_child\] PASS" "$log"; then
+        grep -a "\[deep_stack_child\]" "$log" | head -3
+        echo "FAIL ($1): deep_stack_child did not report PASS"
+        return 1
+    fi
+    if ! grep -aqE "\[fault\] PID [0-9]+: stack overflow" "$log"; then
+        grep -a "\[fault\]" "$log" | head -5
+        echo "FAIL ($1): no '[fault] PID n: stack overflow' line"
+        return 1
+    fi
+    echo "PASS ($1): 6 MiB of stack, and an overflow reported as one"
+}
+
 # write_empty NAME: pass only if indium's write_empty_test checked /var as
 # well as /tmp. Its exit code already fails the suite; this
 # stops a boot whose storage disk came up from passing on the /tmp leg alone.
@@ -1360,6 +1379,7 @@ if [ "$MODE" = kvm ]; then
     sysret_ring0 kvm || rc=1
     no_exception kvm || rc=1
     all_passed kvm || rc=1
+    stack_ok kvm || rc=1
     persisted kvm 1 || rc=1
     tmp_ok kvm || rc=1
     persist_home_ok kvm || rc=1
@@ -1390,6 +1410,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
         -drive "file=$WORK/native-storage.qcow2,format=qcow2,throttling.iops-total=10,if=none,id=persist" \
         -device "virtio-blk-pci,drive=persist,disable-legacy=on" || rc=1
     all_passed native || rc=1
+    stack_ok native || rc=1
     net_nodev native || rc=1
     write_empty native || rc=1
     stat_ok native || rc=1
@@ -1451,6 +1472,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
         rc=1
     fi
     all_passed grub || rc=1
+    stack_ok grub || rc=1
     net_nodev grub || rc=1
     write_empty grub || rc=1
     stat_ok grub || rc=1

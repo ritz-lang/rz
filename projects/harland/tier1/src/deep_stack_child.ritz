@@ -1,0 +1,60 @@
+# deep_stack_child: a program may use 6 MiB of stack, as it may on Linux,
+# and holds only the stack pages it touches.
+#
+# Starts holding less than STARTUP_MAX_BYTES (/sys/proc/<pid>/mem_bytes),
+# recurses through DEPTH frames of FRAME_BYTES each, and then holds at least
+# DEEP_MIN_BYTES more. Exit 0 = PASS; each failure has its own code.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const FRAME_BYTES: i64 = 4096
+const DEPTH: i64 = 1536
+const MIB: i64 = 1048576
+# A fresh program's image, heap and first stack pages: well under the stack
+# it may grow.
+const STARTUP_MAX_BYTES: i64 = 2 * MIB
+const DEEP_MIN_BYTES: i64 = 6 * MIB
+const BYTE_CYCLE: i64 = 251
+
+# One FRAME_BYTES buffer per level, read again after the call returns, so the
+# compiler can neither drop the buffer nor turn the recursion into a loop.
+fn dig(depth: i64) -> i64
+    var buf: [4096]u8
+    for i in 0..FRAME_BYTES
+        buf[i] = ((depth + i) % BYTE_CYCLE) as u8
+    if depth == 0
+        return buf[0] as i64
+    dig(depth - 1) + buf[depth % FRAME_BYTES] as i64
+
+# What this process holds, from /sys/proc/<pid>/mem_bytes.
+fn held_bytes() -> Option<i64>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{process_id()}/mem_bytes")
+    match read_file(path.as_view())
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(_) => None
+
+fn fail(code: i32, what: StrView, bytes: i64) -> i32
+    print("[deep_stack_child] FAIL: {what} ({bytes} bytes)\n")
+    code
+
+pub fn main() -> i32
+    let before: i64 = match held_bytes()
+        Some(n) => n
+        None => return fail(1, "no mem_bytes before", 0)
+    if before >= STARTUP_MAX_BYTES
+        return fail(2, "the stack was committed before it was touched", before)
+    let sum: i64 = dig(DEPTH)
+    let after: i64 = match held_bytes()
+        Some(n) => n
+        None => return fail(3, "no mem_bytes after", 0)
+    if after - before < DEEP_MIN_BYTES
+        return fail(4, "the touched stack was not counted", after - before)
+    print("[deep_stack_child] PASS: {DEPTH} frames, {after - before} bytes of stack, sum {sum}\n")
+    0

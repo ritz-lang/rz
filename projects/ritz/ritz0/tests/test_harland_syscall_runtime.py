@@ -96,7 +96,7 @@ AREAS = {
     # SysfsRegister (233): a service registers a /sys prefix.
     "sysfs": ["sys_sysfs_register_handler"],
     "memory": [
-        "alloc_user_stack", "free_user_stack", "sys_mmap_impl", "sys_munmap_impl",
+        "alloc_user_stack", "user_stack_reserve", "user_stack_overflow", "sys_mmap_impl", "sys_munmap_impl",
         "sys_mmap_handler", "sys_munmap_handler",
     ],
     "cwd": ["sys_getcwd_impl", "sys_chdir_impl", "sys_getcwd_handler", "sys_chdir_handler"],
@@ -214,8 +214,8 @@ VARS = {
 CONSTS = {
     "entry": ["MSR_EFER", "MSR_STAR", "MSR_LSTAR", "MSR_SFMASK", "EFER_SCE"],
     "memory": ["PROT_READ", "PROT_WRITE", "PROT_EXEC", "MAP_PRIVATE", "MAP_ANONYMOUS", "MAP_FIXED",
-               "USER_MMAP_START", "USER_MMAP_END", "USER_STACK_PAGES", "USER_STACK_SIZE",
-               "USER_STACK_TOP", "USER_STACK_BASE"],
+               "USER_MMAP_START", "USER_MMAP_END", "USER_STACK_PAGES", "USER_STACK_GAP_PAGES",
+               "USER_STACK_END", "USER_STACK_BASE", "USER_STACK_GAP_BASE"],
     "framebuffer": ["FBINFO_SIZE"],
 }
 
