@@ -3,7 +3,12 @@
 layout's name to leave the screen with the tiles under it whole. A frame shot
 before a just-opened terminal has committed its first frame shows the name
 gone and the wallpaper across that terminal's tile; the check waits for a
-frame that is both, and fails with the pixel only when none comes."""
+frame that is both, and fails with the pixel only when none comes.
+
+The unit tests read frames with a fixed face, so nothing they reach runs
+`rz build angelo` (on a clean checkout that builds ritz1 first, well past the
+indium unit suite's limit). Only the integration test uses the face prism
+paints."""
 
 import sys
 from pathlib import Path
@@ -18,6 +23,25 @@ from prism_m1 import Frame, NameGoes
 
 WIDTH, HEIGHT = 1600, 900
 NAME = "columns"
+# A face with a made-up cell and no glyphs: enough to place the overlay's
+# panel, and no frame here decodes as a name.
+FIXED_FACE = (10, 18, {})
+
+
+@pytest.fixture(autouse=True)
+def fixed_face(request, monkeypatch):
+    """Unit tests see FIXED_FACE at both sizes, and fail at once if anything
+    still reaches for angelo's real face."""
+    if request.node.get_closest_marker("integration") is not None:
+        return
+
+    def no_build(px: int) -> str:
+        raise AssertionError(f"a unit test asked angelo for the {px} px face")
+
+    monkeypatch.setattr(prism_session, "mono_face_dump", no_build)
+    monkeypatch.setattr(
+        prism_m1, "_faces", lambda: (0, {"SMALL": FIXED_FACE, "LARGE": FIXED_FACE})
+    )
 
 
 def whole() -> Frame:
@@ -28,7 +52,7 @@ def whole() -> Frame:
 def with_pixel(frame: Frame, at: tuple[int, int], rgb: tuple[int, int, int]) -> Frame:
     out = bytearray(frame.rgb)
     i = 3 * (at[1] * WIDTH + at[0])
-    out[i:i + 3] = bytes(rgb)
+    out[i : i + 3] = bytes(rgb)
     return Frame(WIDTH, HEIGHT, bytes(out))
 
 
@@ -84,8 +108,13 @@ def test_a_frame_still_naming_the_layout_is_neither_gone_nor_partial(monkeypatch
 
 
 @pytest.mark.unit
-def test_the_gate_frame_was_the_bare_wallpaper_under_the_panel_corner():
+def test_the_gate_pixel_was_the_bare_wallpaper():
     # train-2-1c36272c6652's red pixel: (744, 421) read (27, 34, 56), the
     # wallpaper there with no glass on it.
     assert prism_m1.wallpaper_at(WIDTH, HEIGHT, 744, 421) == (27, 34, 56)
+
+
+@pytest.mark.integration
+def test_the_gate_pixel_is_the_panel_corner_in_the_face_prism_paints():
+    # Builds angelo for its face: the panel's place depends on the real cell.
     assert name_rect()[:2] == (744, 421)
