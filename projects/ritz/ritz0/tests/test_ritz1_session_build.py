@@ -8,6 +8,8 @@ fixture in conftest.py.  These tests pin that:
 
   * static: no test module builds ritz1 or the runtime start object itself, or
     defines its own `ritz1_bin` fixture that would shadow the session one;
+  * the same for rllvm and rld: the xdist controller builds them, and a test
+    module takes rllvm from the `rllvm` fixture (conftest item 16);
   * dynamic: a real xdist session (2 workers, two ritz1 modules) and a real
     serial session each run make on ritz1 exactly once, counted through
     conftest's RITZ_TEST_MAKE_LOG hook.
@@ -20,8 +22,11 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+import conftest
 
 # xdist_group("tree"): the nested sessions run make on the real
 # ritz1/ and runtime/ (a no-op when current, but still make in the shared
@@ -97,6 +102,53 @@ def test_no_test_module_builds_ritz1_itself():
         "xdist a per-module make races other workers on ritz1/build/.  Request "
         "the `ritz1_bin` session fixture instead:\n  " + "\n  ".join(offenders)
     )
+
+
+def _calls_producers_tool(source: str) -> list[int]:
+    """Lines that call `producers.tool(...)`, or import `tool` from it."""
+    return sorted(
+        node.lineno for node in ast.walk(ast.parse(source))
+        if (isinstance(node, ast.Call) and ast.unparse(node.func) == "producers.tool")
+        or (isinstance(node, ast.ImportFrom) and node.module == "producers"
+            and any(a.name == "tool" for a in node.names)))
+
+
+@pytest.mark.unit
+def test_no_test_module_builds_a_producer_itself():
+    """A cold rllvm is ~150 CPU-s, over a file's whole budget, and is charged
+    to whichever test asks first."""
+    assert _calls_producers_tool(
+        'x = str(producers.tool("rllvm"))\nfrom producers import tool\n') == [1, 2]
+    offenders = [f"{path.name}:{line}" for path in _test_modules()
+                 for line in _calls_producers_tool(path.read_text())]
+    assert not offenders, (
+        "ask for the `rllvm` session fixture instead (conftest item 16):\n  "
+        + "\n  ".join(offenders))
+
+
+def _controller_node(no_build: bool) -> SimpleNamespace:
+    config = SimpleNamespace(stash=pytest.Stash(), getoption=lambda name: no_build)
+    return SimpleNamespace(config=config, workerinput={})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("no_build", [False, True], ids=["build", "no_build"])
+def test_the_controller_builds_the_producers_once_before_any_test(monkeypatch, no_build):
+    built = []
+    monkeypatch.setattr(conftest, "build_ritz1_artifacts", lambda: "")
+    monkeypatch.setattr(conftest, "build_producer",
+                        lambda name: built.append(name) or f"no {name}")
+    first = _controller_node(no_build)
+    second = SimpleNamespace(config=first.config, workerinput={})
+    for node in (first, second):
+        conftest.pytest_configure_node(node)
+    assert built == ([] if no_build else ["rllvm", "rld"])
+    # A worker reads the controller's verdict and builds nothing.
+    worker = SimpleNamespace(workerinput=second.workerinput, stash=pytest.Stash(),
+                             getoption=lambda name: no_build)
+    verdict = conftest._producer_verdict(worker, "rllvm")
+    assert verdict == (conftest._NO_BUILD if no_build else "no rllvm")
+    assert len(built) == (0 if no_build else 2)
 
 
 def _nested_pytest(tmp_path: Path, *extra: str, env: dict | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:

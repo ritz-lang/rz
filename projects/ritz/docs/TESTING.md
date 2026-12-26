@@ -422,6 +422,7 @@ own load multiplies them 2-4x):
 | link with `clang` | ~50 ms | almost all of it clang starting up |
 | link with `fast_link.clang` | ~6 ms | drop-in for `subprocess.run(clang_cmd, ...)` on a link expected to succeed |
 | `build.py build` of a package | ~1 s | with `--no-cache` it recompiles all of ritzlib: 3-6 s |
+| cold rllvm / rld | ~150 / ~33 CPU-s | the session builds both before any test (conftest item 16); a test takes rllvm from the `rllvm` fixture, never `producers.tool` |
 
 Rules:
 
