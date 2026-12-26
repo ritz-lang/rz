@@ -33,7 +33,7 @@ pub fn main() -> i32
     # 4-byte elements: the distance is in elements, not bytes
     "i32": """\
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     let s: *i32 = @a[0]
     let p: *i32 = s + 5
     let d: i64 = p - s
@@ -58,7 +58,7 @@ pub fn main() -> i32
     # the earlier pointer on the left: a negative distance
     "negative": """\
 pub fn main() -> i32
-    var a: [8]i64
+    var a: [8]i64 = [0; 8]
     let s: *i64 = @a[1]
     let p: *i64 = s + 6
     if s - p != -6
@@ -68,7 +68,7 @@ pub fn main() -> i32
     # an inferred `let` holds a count, so `+ 1` is one, not sizeof(i32)
     "inferred": """\
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     let s: *i32 = @a[0]
     let p: *i32 = s + 5
     let d = p - s
@@ -83,7 +83,7 @@ fn dist(q: @i32, p: @i32) -> i64
     (q as *i32) - (p as *i32)
 
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     if dist(@a[6], @a[2]) != 4
         return 1
     0
@@ -95,7 +95,7 @@ fn back(q: @&i32) -> i64
     p - (p - 3)
 
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     if back(@&a[5]) != 3
         return 1
     0
@@ -114,7 +114,7 @@ pub fn main() -> i32
     # the distance used in place: `+ 1` adds one, and it indexes as a count
     "in_place": """\
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     a[3] = 7
     let s: *i32 = @a[0]
     let p: *i32 = s + 2
@@ -157,7 +157,7 @@ def test_pointer_difference_counts_elements(tmp_path, compiler, name):
 MIXED = {
     "ptr": ("""\
 pub fn main() -> i32
-    var a: [8]i32
+    var a: [8]i32 = [0; 8]
     let s: *u8 = c"abcd"
     let p: *i32 = @a[0]
     let d: i64 = ^p - s

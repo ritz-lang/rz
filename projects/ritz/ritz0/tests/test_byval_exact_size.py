@@ -193,7 +193,7 @@ def _structs() -> str:
 
 
 def _maker(n: str, fill: str, vis: str = "pub ") -> str:
-    return f"{vis}fn mk_{n}(k: i32) -> {n}\n    var v: {n}\n{fill}    v\n\n"
+    return f"{vis}fn mk_{n}(k: i32) -> {n}\n    var v: {n} = {n} {{}}\n{fill}    v\n\n"
 
 
 def _checker(n: str, cond: str, prefix: str) -> str:

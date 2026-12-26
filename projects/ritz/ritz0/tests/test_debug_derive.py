@@ -96,7 +96,7 @@ struct Board
     grid: [2][2]u8
 
 """, """\
-    var b: Board
+    var b: Board = Board {}
     b.cells = [Bit.Hi, Bit.Lo, Bit.Hi]
     for i in 0..4
         b.grid[i / 2][i % 2] = (252 + i) as u8

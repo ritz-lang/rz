@@ -33,6 +33,7 @@ import test_table_rows as table_rows
 import test_ritz1_for_header as for_header
 from test_table_rows import Refused, Run, case
 from test_ritz1_for_header import _new
+from zero_init import zero
 
 # A `String`'s `string_new`/`String_drop` are linked from ritzlib/string, whose
 # byte Vec (and its Drop) come from gvec, as test_slice_value_local's
@@ -248,7 +249,7 @@ fn put(p: {spelled}Span<{ty}>, i: i64, x: {ty})
     p[i] = x
 
 pub fn main() -> i32
-    var a: [3]{ty}
+    var a: [3]{ty} = {zero(f'[3]{ty}')}
     a[0] = {fill}
     a[1] = {fill}
     a[2] = {fill}
@@ -282,7 +283,7 @@ def a_float_element_in_an_expression(ty, kind):
     return (p[1] + p[0]) as i32
 
 pub fn main() -> i32
-    var a: [2]{ty}
+    var a: [2]{ty} = [0.0; 2]
     a[0] = 1.5
     a[1] = 2.5
     var v: Span<{ty}> = span_from_ptr<{ty}>(@a[0], 2)
@@ -601,7 +602,7 @@ impl A
 POINTERS = ("    var s0: S = S {{ x: 1, y: 2 }}\n    var s1: S = S {{ x: 3, y: 20 }}\n"
             "    var v: Vec<*S> = vec_new<*S>()\n    v.push(@s0)\n    v.push(@s1)\n"
             "{tail}")
-ARRAYS = ("    var v: Vec<A> = vec_new<A>()\n    var e: A\n    e.a[1] = 20\n"
+ARRAYS = ("    var v: Vec<A> = vec_new<A>()\n    var e: A = A {{}}\n    e.a[1] = 20\n"
           "    v.push(e)\n    v.push(e)\n{tail}")
 INSIDE = {
     "pointer_element_field": ("Vec<*S>", POINTERS, "    return p[1].y\n", "    return f({a}v)\n", 20),

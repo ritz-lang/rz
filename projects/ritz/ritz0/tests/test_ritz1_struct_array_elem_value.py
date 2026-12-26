@@ -1,7 +1,7 @@
 """AGAST #2592: a struct element of a `[N]P` read by value is a `%P`.
 
     struct P / x: i16 / y: f32
-    var ps: [2]P
+    var ps: [2]P = [P {}; 2]
     ps[1] = P { x: -3, y: 2.5 }
     let p: P = ps[1]        # ritz1: load i64 ... store %P %i64 (clang refuses)
     let r = ps[1]           # ritz1: `r.x` is "unhandled EXPR_MEMBER", unlocated
@@ -36,8 +36,8 @@ TYPES = {
 
 # Where the array lives: its spelling and the declarations it needs.
 HOLDERS = {
-    "local": ("ps", "", "    var ps: [3]P\n"),
-    "field": ("h.ps", "struct H\n    n: i64\n    ps: [3]P\n\n", "    var h: H\n"),
+    "local": ("ps", "", "    var ps: [3]P = [P {}; 3]\n"),
+    "field": ("h.ps", "struct H\n    n: i64\n    ps: [3]P\n\n", "    var h: H = H {}\n"),
     "global": ("gp", "var gp: [3]P\n\n", ""),
 }
 
@@ -139,7 +139,7 @@ struct Q
 var gq: [2]Q
 
 pub fn main() -> i32
-    var qs: [2]Q
+    var qs: [2]Q = [Q {}; 2]
     qs[1] = Q { a: -7, b: 2.5, c: -300 }
     gq[1] = Q { a: 9, b: -1.5, c: 1234 }
     let l: Q = qs[1]
@@ -168,7 +168,7 @@ struct P
     y: f32
 
 pub fn main() -> i32
-    var ps: [2]P
+    var ps: [2]P = [P {{}}; 2]
     ps[1] = P {{ x: -3, y: 2.5 }}
     {decl} = ps[1]
     return {name}.x as i32
@@ -196,7 +196,7 @@ struct Q
     c: i16
 
 pub fn main() -> i32
-    var g: [4]Q
+    var g: [4]Q = [Q {}; 4]
     g[0] = Q { a: -7, b: 2.5, c: -300 }
     g[1] = Q { a: 9, b: -1.5, c: 1234 }
     g[2] = Q { a: 100, b: 0.25, c: -2 }

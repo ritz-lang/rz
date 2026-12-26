@@ -77,7 +77,7 @@ def _field(ty, tail):
 # `[2]fn() -> ty` field: the element's signature is the field's elem_fn_sig.
 def _elem(ty, tail):
     return (EXTERN + f"pub struct H\n    fs: [2]fn() -> {ty}\n"
-            "pub fn get(k: i32) -> i32\n    var h: H\n    h.fs[0] = addr(k)\n"
+            "pub fn get(k: i32) -> i32\n    var h: H = H {}\n    h.fs[0] = addr(k)\n"
             "    let r = (h.fs[0])()\n" + tail)
 
 

@@ -49,7 +49,7 @@ impl P
     fn eat(self: *P, q: Q) -> i64
         self.n + q.m
     fn big(self: *P, k: i64) -> Big
-        var b: Big
+        var b: Big = Big {}
         b.a[0] = k
         b
     fn sz(self: *P, k: u64) -> i64

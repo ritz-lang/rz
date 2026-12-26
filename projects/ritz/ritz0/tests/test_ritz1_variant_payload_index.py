@@ -42,7 +42,7 @@ fn cell_at(t: @Table, i: i64) -> Option<Cell>
     Some(t.cells[i])
 
 pub fn main() -> i32
-    var t: Table
+    var t: Table = Table {}
     t.cells[0].n = 40
     t.cells[0].bytes[0] = 9
     match cell_at(@t, 0)
@@ -53,7 +53,7 @@ pub fn main() -> i32
     "some_local_array": CELL
     + """\
 fn pick(i: i64) -> Option<Cell>
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7
@@ -86,7 +86,7 @@ fn cell_at(p: *Cell, i: i64) -> Option<Cell>
     Some(p[i])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7
@@ -101,7 +101,7 @@ fn cell_at(a: @[2]Cell, i: i64) -> Option<Cell>
     Some(a[i])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7
@@ -116,11 +116,11 @@ fn cell_at(a: @[2]*Cell, i: i64, j: i64) -> Option<Cell>
     Some(a[i][j])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 7
     a[1].n = 40
     a[1].bytes[0] = 9
-    var ps: [2]*Cell
+    var ps: [2]*Cell = [null; 2]
     ps[0] = @a[0]
     ps[1] = @a[1]
     match cell_at(@ps, 1, 0)
@@ -136,7 +136,7 @@ fn cell_at(i: i64) -> Option<Cell>
     Some(pointed_at[i])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7
@@ -152,7 +152,7 @@ fn cell_at(a: @[2]Cell, i: i64) -> Result<Cell, i32>
     Ok(a[i])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7
@@ -167,7 +167,7 @@ fn cell_at(a: @[2]Cell, i: i64) -> Result<i32, Cell>
     Err(a[i])
 
 pub fn main() -> i32
-    var a: [2]Cell
+    var a: [2]Cell = [Cell {}; 2]
     a[0].n = 40
     a[0].bytes[0] = 9
     a[1].n = 7

@@ -1,0 +1,149 @@
+# ritz1/src/init_parts.ritz - the parts of a `var` with no initialiser (§13.6)
+#
+# LANGUAGE_SPEC §13.6: `var x: T` is written by its parts, T's fields followed
+# down through every struct and tuple to the first part of another kind, and a
+# part must be written on every path before it is read.  An array is one part:
+# storing an element does not write it.  A part with drop glue is the move
+# check's (own_check.ritz) and is not kept here.
+#
+# InitParts holds a fn's part trees, which init_note.ritz builds from the
+# declared types; PartSet is the parts a path has not written yet.
+# view_life.ritz walks a fn's body with them.  ritz0's twin is init_parts.py.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+pub enum PartKind
+    Split       # a struct or tuple: the nodes below it are its parts
+    Array
+    Whole       # any other part
+
+# A node of a part tree, followed by the nodes below it, up to `end`.  Its
+# parts are numbered `start` .. `start + count`.
+pub struct InitPart
+    name: StrView       # the field, or element number, it is of the node above
+    kind: PartKind
+    end: i32
+    start: i32
+    count: i32
+
+pub struct InitParts
+    nodes: Vec<InitPart>
+    count: i32          # parts in all the trees
+
+impl InitParts
+    pub fn new() -> InitParts
+        InitParts { nodes: vec_new<InitPart>(), count: 0 }
+
+    pub fn clear(self: @&InitParts)
+        self.nodes.clear()
+        self.count = 0
+
+    pub fn at(self: @InitParts, node: i32) -> InitPart
+        self.nodes.get(node as i64)
+
+    # A part that is not split.
+    pub fn leaf(self: @&InitParts, name: StrView, kind: PartKind)
+        let at: i32 = self.nodes.len() as i32
+        self.nodes.push(InitPart {
+            name: name, kind: kind, end: at + 1, start: self.count, count: 1
+        })
+        self.count += 1
+
+    # A split part, whose own parts follow until `close` of the node returned.
+    pub fn open(self: @&InitParts, name: StrView) -> i32
+        let at: i32 = self.nodes.len() as i32
+        self.nodes.push(InitPart {
+            name: name, kind: PartKind.Split, end: at + 1, start: self.count, count: 0
+        })
+        at
+
+    pub fn close(self: @&InitParts, node: i32)
+        var part: InitPart = self.at(node)
+        part.end = self.nodes.len() as i32
+        part.count = self.count - part.start
+        self.nodes.set(node as i64, part)
+
+    # The node `name` of a split one; None when nothing is kept of it.
+    pub fn below(self: @InitParts, node: i32, name: StrView) -> Option<i32>
+        let end: i32 = self.at(node).end
+        var k: i32 = node + 1
+        while k < end
+            if self.at(k).name.eq(name)
+                return Some(k)
+            k = self.at(k).end
+        None
+
+    # The error for reading part `bit` of binding `name`, whose tree is
+    # `root`, before it is written, as ritz0's init_parts.read_before_write.
+    pub fn put_unwritten(self: @InitParts, out: @&String, name: StrView, root: i32, bit: i32)
+        out.push('`')
+        out.push_str(name)
+        var node: i32 = root
+        while self.at(node).kind == PartKind.Split
+            var k: i32 = node + 1
+            while self.at(k).start + self.at(k).count <= bit
+                k = self.at(k).end
+            node = k
+            out.push('.')
+            out.push_str(self.at(node).name)
+        out.push_str("` may be unwritten: `")
+        out.push_str(name)
+        out.push_str("` has no initialiser (§13.6)")
+        if self.at(node).kind == PartKind.Array
+            out.push_str("; an element store doesn't write the array: give it one, as `[0; N]`")
+        out.push('\n')
+
+const PARTS_PER_WORD: i32 = 64
+
+# A part's bit in its word.
+fn part_bit(part: i32) -> u64
+    (1 as u64) << ((part % PARTS_PER_WORD) as u64)
+
+# A set of part numbers.
+pub struct PartSet
+    words: Vec<u64>
+
+impl PartSet
+    pub fn new() -> PartSet
+        PartSet { words: vec_new<u64>() }
+
+    pub fn copy(self: @PartSet) -> PartSet
+        PartSet { words: self.words.clone() }
+
+    pub fn clear(self: @&PartSet)
+        self.words.clear()
+
+    fn word(self: @PartSet, at: i64) -> u64
+        if at < self.words.len() then self.words.get(at) else 0
+
+    pub fn has(self: @PartSet, part: i32) -> bool
+        (self.word((part / PARTS_PER_WORD) as i64) & part_bit(part)) != 0
+
+    pub fn add(self: @&PartSet, part: i32)
+        let at: i64 = (part / PARTS_PER_WORD) as i64
+        while self.words.len() <= at
+            self.words.push(0)
+        self.words.set(at, self.word(at) | part_bit(part))
+
+    pub fn remove(self: @&PartSet, part: i32)
+        let at: i64 = (part / PARTS_PER_WORD) as i64
+        if self.has(part)
+            self.words.set(at, self.word(at) ^ part_bit(part))
+
+    # The parts of `other` too.
+    pub fn join(self: @&PartSet, other: @PartSet)
+        for at in 0..other.words.len()
+            if at < self.words.len()
+                self.words.set(at, self.word(at) | other.word(at))
+            else
+                self.words.push(other.word(at))
+
+    pub fn same(self: @PartSet, other: @PartSet) -> bool
+        let n: i64 = if self.words.len() > other.words.len() then self.words.len() else other.words.len()
+        for at in 0..n
+            if self.word(at) != other.word(at)
+                return false
+        true

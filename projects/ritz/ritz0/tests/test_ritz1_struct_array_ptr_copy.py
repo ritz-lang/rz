@@ -244,7 +244,7 @@ _METHOD = _S + "struct H\n    n: i32\n\nimpl H\n    fn g(self: @H, q: *[3]S) -> 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_struct_array_pointer_method_param_is_not_its_element(run_with, compiler):
     program = _METHOD.format(body="        return q.b\n") + (
-        "\npub fn main() -> i32\n    var x: [3]S\n    var h: H\n    return h.g(@x)\n")
+        "\npub fn main() -> i32\n    var x: [3]S\n    var h: H = H {}\n    return h.g(@x)\n")
     with pytest.raises(AssertionError, match=refused_with("method_field", not_a_struct("`q`", "*[3]S"))):
         run_with(compiler, "method_field", program)
 
@@ -254,7 +254,7 @@ def test_struct_array_pointer_method_param_is_not_its_element(run_with, compiler
 def test_struct_array_pointer_method_param_elements(run_with, compiler):
     body = "        let p = q\n        p[1].b += 2\n        q[2].a = 40\n        return q[1].b + p[2].a\n"
     program = _METHOD.format(body=body) + (
-        "\npub fn main() -> i32\n" + _FILL + "    var h: H\n    return h.g(@x)\n")
+        "\npub fn main() -> i32\n" + _FILL + "    var h: H = H {}\n    return h.g(@x)\n")
     assert run_with(compiler, "method_elements", program) == 47
 
 
@@ -287,7 +287,7 @@ WHOLE_OPS = {
     # get_ptr_elem_size: `P + k` walks rows of `[3]S`.
     "row_arith": "    let r = P + 0\n    return r[1].b\n",
     # emit_assign's `*p = a` whole-array store.
-    "store_whole": "    var y: [3]S\n    y[1] = S {{ a: 2, b: 6 }}\n    P[1].b = 1\n    *P = y\n    return P[1].b\n",
+    "store_whole": "    var y: [3]S = [S {{}}; 3]\n    y[1] = S {{ a: 2, b: 6 }}\n    P[1].b = 1\n    *P = y\n    return P[1].b\n",
     # ref_behind / array_place_shape: `*p` read as a `[3]S`.
     "load_whole_let": "    var z: [3]S = *P\n    return z[1].b\n",
     "load_whole_assign": "    var z: [3]S\n    z = *P\n    return z[1].b\n",
@@ -458,7 +458,7 @@ pub fn main() -> i32
     p[0].c = 7
     if p[0].c + p[1].b as u8 != 62
         return 3
-    var v: [2]P
+    var v: [2]P = [P {}; 2]
     v[1].b = 9
     *p = v
     if p[1].b != 9

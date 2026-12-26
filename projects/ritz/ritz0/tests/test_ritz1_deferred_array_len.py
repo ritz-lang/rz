@@ -39,7 +39,7 @@ PROGRAMS = {
     # A local: its alloca, indexing and sizeof.
     "later_local": """\
 pub fn main() -> i32
-    var a: [N]i32
+    var a: [N]i32 = [0; N]
     a[N - 1] = 3
     if sizeof(a) != 20
         return 10
@@ -54,7 +54,7 @@ struct S
     tail: i64
 
 pub fn main() -> i32
-    var s: S
+    var s: S = S {}
     s.cells[N - 1] = 1
     s.tail = 2
     if sizeof(S) != 16
@@ -82,11 +82,11 @@ struct Grid
 var g_m: [R][C]u8
 
 pub fn main() -> i32
-    var m: [R][C]i32
+    var m: [R][C]i32 = [ [0; C]; R]
     m[R - 1][C - 1] = 1
     if sizeof(m) != 24
         return 10
-    var g: Grid
+    var g: Grid = Grid {}
     g.m[1][2] = 1
     if sizeof(Grid) != 24
         return 11
@@ -124,11 +124,11 @@ struct Buf
 var g_line: [BUF_SIZE * 2]u8
 
 pub fn main() -> i32
-    var b: Buf
+    var b: Buf = Buf {}
     b.data[BUF_SIZE - 1] = 1
     if sizeof(Buf) != 12
         return 10
-    var m: [ROWS][BUF_SIZE]i32
+    var m: [ROWS][BUF_SIZE]i32 = [ [0; BUF_SIZE]; ROWS]
     m[ROWS - 1][BUF_SIZE - 1] = 1
     if sizeof(m) != 48
         return 11
@@ -164,7 +164,7 @@ STILL_UNFOLDABLE = {
     "later_non_const": (
         """\
 pub fn main() -> i32
-    var a: [M]i32
+    var a: [M]i32 = [0; M]
     return 0
 
 fn five() -> i32
@@ -272,7 +272,7 @@ pub fn main() -> i32
     h.tail = 1
     if sizeof(Holder) != 17
         return 13
-    var l: Buf
+    var l: Buf = [0; 16]
     l[15] = 2
     return (g[15] as i32) - (l[15] as i32) - (h.tail as i32) - 1
 """,

@@ -155,7 +155,7 @@ pub fn main() -> i32
 const N: i32 = 2 + 1
 
 pub fn main() -> i32
-    var a: [N]i32
+    var a: [N]i32 = [0; N]
     a[N - 1] = 3
     return a[2]
 """,
@@ -163,7 +163,7 @@ pub fn main() -> i32
 const N: i32 = 3
 
 pub fn main() -> i32
-    var a: [N]i32
+    var a: [N]i32 = [0; N]
     a[N - 1] = 3
     return a[2]
 """,
@@ -172,7 +172,7 @@ pub fn main() -> i32
 const N: i32 = 2
 
 pub fn main() -> i32
-    var a: [N * 2 - 1]i32
+    var a: [N * 2 - 1]i32 = [0; N * 2 - 1]
     a[2] = 3
     if sizeof(a) != 12
         return 1
@@ -186,9 +186,9 @@ struct Grid
     cells: [C]i32
 
 pub fn main() -> i32
-    var m: [R][C]i32
+    var m: [R][C]i32 = [ [0; C]; R]
     m[R - 1][C - 1] = 2
-    var g: Grid
+    var g: Grid = Grid {}
     g.cells[C - 1] = 1
     return m[1][2] + g.cells[2]
 """,
@@ -241,7 +241,7 @@ pub fn main() -> i32
 const N: u64 = 18446744073709551615 +% 2
 
 pub fn main() -> i32
-    var a: [N]i32
+    var a: [N]i32 = [0; N]
     a[0] = 3
     if sizeof(a) != 4
         return 1
@@ -685,7 +685,7 @@ RITZ1_UNFOLDABLE_ARRAY_SIZE = {
     "unknown_ident": (
         """\
 pub fn main() -> i32
-    var a: [NOPE]i32
+    var a: [NOPE]i32 = [0; NOPE]
     return 0
 """,
         2, 12,
@@ -696,7 +696,7 @@ fn five() -> i32
     return 5
 
 pub fn main() -> i32
-    var a: [five()]i32
+    var a: [five()]i32 = [0; five()]
     return 0
 """,
         5, 12,
@@ -706,7 +706,7 @@ pub fn main() -> i32
 const N: i32 = 0 - 2
 
 pub fn main() -> i32
-    var a: [N]i32
+    var a: [N]i32 = [0; N]
     return 0
 """,
         4, 12,

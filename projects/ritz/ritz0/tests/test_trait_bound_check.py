@@ -43,7 +43,7 @@ ROWS = {
     # Explicit: at the type argument `Nope`.
     "explicit_fn_arg": (
         "fn main() -> i32\n"
-        "    var b: Bag<Nope>\n"
+        "    var b: Bag<Nope> = Bag<Nope> {}\n"
         "    total<^Nope>(@b.v) as i32\n",
         "`Nope` doesn't implement `Area`, which `T` of `total` requires"),
     # Inferred: at the call.
@@ -57,7 +57,7 @@ ROWS = {
         "fn pair<U, T: Area>(u: U, x: @T) -> i64\n"
         "    0\n"
         "fn main() -> i32\n"
-        "    var b: Bag<Nope>\n"
+        "    var b: Bag<Nope> = Bag<Nope> {}\n"
         "    pair<i64, ^Nope>(1, @b.v) as i32\n",
         "`Nope` doesn't implement `Area`, which `T` of `pair` requires"),
     # The second trait of `A + B`.
@@ -70,7 +70,7 @@ ROWS = {
         "fn both<T: Area + Peri>(x: @T) -> i64\n"
         "    0\n"
         "fn main() -> i32\n"
-        "    var b: Bag<Nope>\n"
+        "    var b: Bag<Nope> = Bag<Nope> {}\n"
         "    both<^Nope>(@b.v) as i32\n",
         "`Nope` doesn't implement `Peri`, which `T` of `both` requires"),
     # Transitive: `total<Nope>` is only ever `total<U>` in `outer`'s body,
@@ -108,7 +108,7 @@ ROWS = {
         "    fn area(self: @Bag<T>) -> i64\n"
         "        0\n"
         "fn main() -> i32\n"
-        "    var b: Bag<^Bag<Nope>>\n"
+        "    var b: Bag<^Bag<Nope>> = Bag<Bag<Nope>> {}\n"
         "    total<Bag<Nope>>(@b.v) as i32\n",
         "`Bag<Nope>` doesn't implement `Area`, which `T` of `impl Bag` requires"),
     # An unknown trait is an error at the bound, used or not.

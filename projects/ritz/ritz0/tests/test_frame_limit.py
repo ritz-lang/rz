@@ -84,7 +84,7 @@ fn touch(p: *u8) -> i32
 
 fn main() -> i32
     var a: [4194304]u8
-    var b: [5242880]u8
+    var b: [5242880]u8 = [0; 5242880]
     touch(@&a[0])
     touch(@&b[0])
     0
@@ -106,7 +106,7 @@ fn main() -> i32
     n as i32
 
 fn make() -> Big
-    var b: Big
+    var b: Big = Big {}
     b.a[0] = 7
     b
 """, line=8, col=20, size=9000000, fn="main")

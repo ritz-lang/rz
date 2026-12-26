@@ -32,7 +32,7 @@ fn qr(state: *u32, a: i64, d: i64) -> void
     state[d] = (state[d] ^ state[a])
 
 pub fn main() -> i32
-    var st: [4]u32
+    var st: [4]u32 = [0; 4]
     st[0] = 0x00010000
     st[3] = 0x00000001
     qr(@st[0], 0, 3)
@@ -47,7 +47,7 @@ fn put(p: *u32, i: i64, v: u32) -> void
     p[i] = v
 
 pub fn main() -> i32
-    var st: [4]u32
+    var st: [4]u32 = [0; 4]
     st[0] = 0x11111111
     st[1] = 0x22222222
     st[2] = 0x80000001
@@ -80,7 +80,7 @@ fn put(p: *i32, i: i64, v: i32) -> void
     p[i] = v
 
 pub fn main() -> i32
-    var a: [3]i32
+    var a: [3]i32 = [0; 3]
     a[0] = 0 - 5
     a[1] = 100
     a[2] = 0 - 1
@@ -105,7 +105,7 @@ fn put(p: *u16, i: i64, v: u16) -> void
     p[i] = v
 
 pub fn main() -> i32
-    var h: [4]u16
+    var h: [4]u16 = [0; 4]
     h[0] = 0x1111
     h[1] = 0x8001
     h[2] = 0x3333
@@ -124,7 +124,7 @@ pub fn main() -> i32
         return 5
     if h[3] != 0x4444
         return 6
-    var s: [2]i16
+    var s: [2]i16 = [0; 2]
     s[0] = 0 - 3
     s[1] = 12
     if s[0] != 0 - 3
@@ -143,7 +143,7 @@ fn put(p: *u8, i: i64, v: u8) -> void
     p[i] = v
 
 pub fn main() -> i32
-    var b: [4]u8
+    var b: [4]u8 = [0; 4]
     b[0] = 0x11
     b[1] = 0x81
     b[2] = 0x33
@@ -158,7 +158,7 @@ pub fn main() -> i32
         return 3
     if b[3] != 0x44
         return 4
-    var c: [2]i8
+    var c: [2]i8 = [0; 2]
     c[0] = 0 - 2
     c[1] = 5
     let cw: i64 = c[0] as i64
@@ -183,7 +183,7 @@ fn qr(x: *u32, a: i64, b: i64, c: i64, d: i64) -> void
     x[b] = (x[b] ^ x[c]).rotl(7)
 
 pub fn main() -> i32
-    var state: [16]u32
+    var state: [16]u32 = [0; 16]
     var working: [16]u32
     var i: i64 = 0
     while i < 16
@@ -248,7 +248,7 @@ def test_local_array_ir_uses_alloca_element_type(ritz1_bin, tmp_path, elem, llvm
         "    p[0] = 1\n"
         "\n"
         "pub fn main() -> i32\n"
-        f"    var a: [4]{elem}\n"
+        f"    var a: [4]{elem} = [0; 4]\n"
         "    a[3] = 2\n"
         "    take(@a[1])\n"
         "    return a[3] as i32\n"

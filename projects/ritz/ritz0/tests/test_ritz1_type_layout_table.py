@@ -204,7 +204,7 @@ fn via_param(q: *S) -> i32
     return 0
 
 pub fn main() -> i32
-    var s: S
+    var s: S = S {{}}
     s.b = 7
     s.c = 99
     s.a[0] = {v0}
@@ -263,7 +263,7 @@ fn via_param(q: *S) -> i32
     return 0
 
 pub fn main() -> i32
-    var s: S
+    var s: S = S {}
     s.b = 7
     s.c = 99
     s.a[0] = true
@@ -353,7 +353,7 @@ F32_INDEX = {
 def test_f32_member_array_index_runs(ritz1_bin, tmp_path, compiler, op):
     prog = (
         "struct S\n    a: [3]f32\n    c: i64\n\npub fn main() -> i32\n"
-        "    var s: S\n" + F32_INDEX[op]
+        "    var s: S = S {}\n" + F32_INDEX[op]
     )
     assert _run(compiler, tmp_path, f"f32_{op}", prog) == 42
 

@@ -64,8 +64,9 @@ fn main() -> i32
 
 ## What a function returns
 
-A value, a borrow of something the caller lent, or a view. Not a raw `*T`,
-and never a reference to its own local.
+A value, a borrow of something the caller lent, or a view of it. Not a raw
+`*T`, and never a reference to, or a view of, its own local or by-value
+parameter.
 
 - You computed it: return the value (a struct, a `String`, a `Vec`).
 - It lives in something the caller lent you: `Option<@T>`, `Option<@&T>`, a
@@ -85,6 +86,8 @@ owner. The compiler checks the first on *places*: `x`, `x.f`, `x[i]`.
 | `cannot move out of a reference` | `*r` or `r.field` by value, of a move-only type; or a `for` binding over move-only elements, pushed or passed on | borrow it (`@r.field`), or have the owner hand it over (`v.pop()`, `v.remove(i)`) |
 | `cannot move out of an array element` | `consume(a[i])` | `@a[i]`, or keep the items in a `Vec` and `pop`/`replace` |
 | ``cannot return a reference to local `c` `` | `return @c` | return `c` |
+| ``cannot return a view of parameter `t` `` (or ``of local `s` ``) | the value returned is, or holds, a view of the fn's own copy: `t.name.as_view()`, or a struct with `@args` in it | take `t: @T`, or return the owner (`String`, `Vec`). If the text came from elsewhere (a literal, a table), the callee lent `@s` should take a `StrView` |
+| `` `x` may be unwritten: `x` has no initialiser `` | a path reaches this read without writing `x`; storing elements never writes an array | give the `var` a value (`[0; N]`, `T {}`), or write it on every path |
 | ``` `args` borrows from `text`, which is dropped at F:L:C (end of match arm) ``` | a view (`s.as_view()`, `v[a..b]`, `@x`) is read after what it views ended with its block, arm or loop body, moved or was reassigned | `match @x` so the payload borrows in place, declare the owner in the outer block, or copy the text out (`string_from(v)`) |
 | ``a store into a call's temporary is lost`` | `make().n = 2` | bind the call to a `var` first |
 

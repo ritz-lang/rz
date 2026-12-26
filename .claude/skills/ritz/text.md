@@ -154,8 +154,9 @@ so `s.ptr` handed to a C callee reads past the end. Copy first, as above.
 
 ## A view does not keep its text alive
 
-Nothing checks that the `String` (or file buffer) a `StrView` points into
-outlives the view. Two rules keep it true:
+The compiler follows a view within one function, and refuses to return one of
+that function's own `String` (`ownership.md`). It doesn't see a view a callee or
+a struct behind a pointer keeps. Two rules keep those true:
 
 - Return a `StrView` only when it views something the **caller** gave you or
   a literal. If you built the text, return the `String`.

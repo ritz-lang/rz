@@ -1,6 +1,6 @@
 """AGAST #2375: `for x in iterable` that ritz1 can't lower must not skip the body.
 
-    var g: [2]i32
+    var g: [2]i32 = [0; 2]
     for v in g          # ritz0 ran the body, ritz1 emitted a zero-trip loop
     for v in h.a        # the same, with no diagnostic from ritz1 or clang
 
@@ -26,6 +26,7 @@ import pytest
 import fast_link
 import ritz0_inproc
 from test_borrow_param_ref_field import _compile, _run
+from zero_init import zero
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -102,7 +103,7 @@ def _global(ty, vs):
 
 
 def _field(ty, vs):
-    return _struct(ty) + MAIN + "    var h: H\n" + _fill("h.a", vs) + _walk("h.a", ty, vs)
+    return _struct(ty) + MAIN + "    var h: H = H {}\n" + _fill("h.a", vs) + _walk("h.a", ty, vs)
 
 
 @pytest.mark.integration
@@ -121,7 +122,7 @@ def test_an_array_field_runs(run_with, compiler, ty):
 
 V = ("7", "8", "9")
 _H = _struct("i32")
-_FILL = "    var h: H\n" + _fill("h.a", V)
+_FILL = "    var h: H = H {}\n" + _fill("h.a", V)
 _INNER = "struct O\n    k: i32\n    h: H\n\n"
 
 
@@ -138,7 +139,7 @@ _CALLS = ("var hs: [2]H\nvar calls: i32 = 0\n\nfn mkp() -> *H\n    calls = calls
 
 
 def _through_a_call(it: str, op: str = "") -> str:
-    return (_H + _CALLS + "fn f() -> i32\n    var k: K\n" + _walk(op + it, "i32", V) + "\n" + MAIN
+    return (_H + _CALLS + "fn f() -> i32\n    var k: K = K {}\n" + _walk(op + it, "i32", V) + "\n" + MAIN
             + _fill("hs[1].a", V) + "    let r: i32 = f()\n    if r != 0\n        return r\n"
             "    if calls != 1\n        return 5\n    return 0\n")
 
@@ -151,14 +152,14 @@ HOLDERS = {
     "mut_param": _callee("h:& H", "h.a", "f(@&h)"),
     "self": (_H + "impl H\n    fn f(self:&) -> i32\n" + _walk("self.a", "i32", V, " " * 8)
              + "\n" + MAIN + _FILL + "    return h.f()\n"),
-    "nested": (_H + _INNER + MAIN + "    var o: O\n" + _fill("o.h.a", V)
+    "nested": (_H + _INNER + MAIN + "    var o: O = O {}\n" + _fill("o.h.a", V)
                + _walk("o.h.a", "i32", V)),
     "global_struct": _H + "var gh: H\n\n" + MAIN + _fill("gh.a", V) + _walk("gh.a", "i32", V),
     "global_pointer": (_H + "var gp: *H = null\n\n" + MAIN + _FILL + "    gp = @h\n"
                        + _walk("gp.a", "i32", V)),
     "call_result": (_H + "fn mk() -> H\n" + _FILL + "    return h\n\n" + MAIN
                     + _walk("mk().a", "i32", V)),
-    "array_element": (_H + MAIN + "    var hs: [2]H\n" + _fill("hs[1].a", V)
+    "array_element": (_H + MAIN + "    var hs: [2]H = [H {}; 2]\n" + _fill("hs[1].a", V)
                       + _walk("hs[1].a", "i32", V)),
     "element_of_a_pointer_call": _through_a_call("mkp()[1].a"),
     "element_of_a_pointer_method": _through_a_call("k.p()[1].a"),
@@ -188,11 +189,11 @@ _IF_V = ("    var t: i32 = 0\n    for v in {it}\n        if v\n            t = t
 @pytest.mark.parametrize("name,program", [
     ("local", MAIN + "    var a: [3]bool = [true, false, true]\n" + _IF_V.format(it="a")),
     ("global", "var g: [3]bool\n\n" + MAIN + _fill("g", _BOOLS) + _IF_V.format(it="g")),
-    ("field", _struct("bool") + MAIN + "    var h: H\n" + _fill("h.a", _BOOLS)
+    ("field", _struct("bool") + MAIN + "    var h: H = H {}\n" + _fill("h.a", _BOOLS)
      + _IF_V.format(it="h.a")),
     ("pointer", "fn f(a: *[3]bool) -> i32\n" + _IF_V.format(it="a") + "\n" + MAIN
      + "    var a: [3]bool = [true, false, true]\n    return f(@a)\n"),
-    ("row", MAIN + "    var m: [2][3]bool\n" + _fill("m[1]", _BOOLS) + _IF_V.format(it="m[1]")),
+    ("row", MAIN + "    var m: [2][3]bool = [ [false; 3]; 2]\n" + _fill("m[1]", _BOOLS) + _IF_V.format(it="m[1]")),
     ("literal", MAIN + _IF_V.format(it="[true, false, true]")),
 ], ids=["local", "global", "field", "pointer", "row", "literal"])
 def test_a_bool_binding_is_a_condition(run_with, compiler, name, program):
@@ -212,15 +213,15 @@ def _set(place: str) -> str:
 
 # A struct element is a whole `%S`, at the struct's stride, with its field names.
 STRUCT_ELEMENTS = {
-    "local": _S + MAIN + "    var a: [2]S\n" + _set("a") + _SUM.format(it="a"),
+    "local": _S + MAIN + "    var a: [2]S = [S {}; 2]\n" + _set("a") + _SUM.format(it="a"),
     "global": _S + "var a: [2]S\n\n" + MAIN + _set("a") + _SUM.format(it="a"),
-    "field": (_S + "struct W\n    a: [2]S\n\n" + MAIN + "    var w: W\n" + _set("w.a")
+    "field": (_S + "struct W\n    a: [2]S\n\n" + MAIN + "    var w: W = W {}\n" + _set("w.a")
               + _SUM.format(it="w.a")),
     "const": (_S + "const C: [2]S = [S { p: 1, q: 2, r: 3 }, S { p: 10, q: 20, r: 30 }]\n\n"
               + MAIN + _SUM.format(it="C")),
     "pointer": (_S + "fn f(a: *[2]S) -> i32\n" + _SUM.format(it="a") + "\n" + MAIN
-                + "    var a: [2]S\n" + _set("a") + "    return f(@a)\n"),
-    "row": _S + MAIN + "    var m: [2][2]S\n" + _set("m[1]") + _SUM.format(it="m[1]"),
+                + "    var a: [2]S = [S {}; 2]\n" + _set("a") + "    return f(@a)\n"),
+    "row": _S + MAIN + "    var m: [2][2]S = [ [S {}; 2]; 2]\n" + _set("m[1]") + _SUM.format(it="m[1]"),
     "literal": (_S + MAIN + _SUM.format(
         it="[S { p: 1, q: 2, r: 3 }, S { p: 10, q: 20, r: 30 }]")),
 }
@@ -291,7 +292,7 @@ def test_a_store_to_an_element_binding_is_refused(compile_with, compiler, kind):
 _BINDING_WRITES = {
     "range": "    var t: i32 = 0\n    for x in 0..3\n        x = 2\n        t = t + 1\n    return t - 1\n",
     # Through `p`: ritz1 can't store `@&n` into an element yet.
-    "pointee": ("    var n: i32 = 1\n    var p: *i32 = @&n\n    var a: [2]*i32\n    a[0] = p\n    a[1] = p\n"
+    "pointee": ("    var n: i32 = 1\n    var p: *i32 = @&n\n    var a: [2]*i32 = [null; 2]\n    a[0] = p\n    a[1] = p\n"
                 "    for x in a\n        *x = *x + 1\n    return n - 3\n"),
 }
 
@@ -337,7 +338,7 @@ _WRITES = ("    var t: i32 = 0\n    for v in {it}\n        {place}[2] = 50\n    
            "    return t\n")
 _H3 = "struct H\n    k: i64\n    a: [3]i32\n    z: i64\n\n"
 _SEED = (1, 2, 4)
-_FILL3 = "    var h: H\n" + _fill("h.a", _SEED)
+_FILL3 = "    var h: H = H {}\n" + _fill("h.a", _SEED)
 _GH = _H3 + "var gh: H\n\n"
 _FILL_GH = _fill("gh.a", _SEED)
 
@@ -373,32 +374,32 @@ LIVE = {
                    + "".join("    " + line + "\n"
                              for line in _WRITES.format(it="self.a", place="self.a").splitlines())
                    + "\n" + MAIN + _FILL3 + "    return h.f()\n"),
-    "nested_field": (_H3 + "struct O\n    n: i32\n    h: H\n\n" + MAIN + "    var o: O\n"
+    "nested_field": (_H3 + "struct O\n    n: i32\n    h: H\n\n" + MAIN + "    var o: O = O {}\n"
                      + _fill("o.h.a", _SEED) + _WRITES.format(it="o.h.a", place="o.h.a")),
     "global_struct": _GH + MAIN + _FILL_GH + _WRITES.format(it="gh.a", place="gh.a"),
     "global_pointer": (_H3 + "var gp: *H = null\n\n" + MAIN + _FILL3 + "    gp = @h\n"
                        + _WRITES.format(it="gp.a", place="gp.a")),
     "pointer_field": (_H3 + "struct Q\n    n: i32\n    p: *H\n\n" + MAIN + _FILL3
                       + "    var q: Q\n    q.p = @h\n" + _WRITES.format(it="q.p.a", place="q.p.a")),
-    "array_element": (_H3 + MAIN + "    var hs: [2]H\n" + _fill("hs[1].a", _SEED)
+    "array_element": (_H3 + MAIN + "    var hs: [2]H = [H {}; 2]\n" + _fill("hs[1].a", _SEED)
                       + _WRITES.format(it="hs[1].a", place="hs[1].a")),
     "pointer_element": (_H3 + "fn f(p: *H) -> i32\n" + _WRITES.format(it="p[1].a", place="p[1].a")
-                        + "\n" + MAIN + "    var hs: [2]H\n" + _fill("hs[1].a", _SEED)
+                        + "\n" + MAIN + "    var hs: [2]H = [H {}; 2]\n" + _fill("hs[1].a", _SEED)
                         + "    return f(@hs[0])\n"),
     "deref_field": (_H3 + MAIN + _FILL3 + "    var p: *H = @h\n"
                     + _WRITES.format(it="(*p).a", place="h.a")),
-    "alias": ("type T3 = [3]i32\nstruct H\n    a: T3\n\n" + MAIN + "    var h: H\n"
+    "alias": ("type T3 = [3]i32\nstruct H\n    a: T3\n\n" + MAIN + "    var h: H = H {}\n"
               + _fill("h.a", _SEED) + _WRITES.format(it="h.a", place="h.a")),
     "through_a_pointer_to_it": (_H3 + MAIN + _FILL3 + "    var p: *H = @h\n"
                                 + _WRITES.format(it="h.a", place="p.a")),
     # What a `*[N]T`, a `*p` or a row names is walked in place.
     "deref": (MAIN + "    var a: [3]i32 = [1, 2, 4]\n    var p: *[3]i32 = @a\n"
               + _WRITES.format(it="*p", place="a")),
-    "row": (MAIN + "    var m: [2][3]i32\n" + _fill("m[1]", _SEED)
+    "row": (MAIN + "    var m: [2][3]i32 = [ [0; 3]; 2]\n" + _fill("m[1]", _SEED)
             + _WRITES.format(it="m[1]", place="m[1]")),
     "global_row": ("var m: [2][3]i32\n\n" + MAIN + _fill("m[1]", _SEED)
                    + _WRITES.format(it="m[1]", place="m[1]")),
-    "field_row": ("struct R\n    m: [2][3]i32\n\n" + MAIN + "    var r: R\n" + _fill("r.m[1]", _SEED)
+    "field_row": ("struct R\n    m: [2][3]i32\n\n" + MAIN + "    var r: R = R {}\n" + _fill("r.m[1]", _SEED)
                   + _WRITES.format(it="r.m[1]", place="r.m[1]")),
     # What's given is the pointer.
     "pointer_to_an_array": ("fn f(a: *[3]i32, e: *i32) -> i32\n    var t: i32 = 0\n    for v in a\n"
@@ -411,7 +412,7 @@ LIVE = {
                                 + _WRITES.format(it="mkp().a", place="gh.a")),
     "field_of_a_pointer_method": (_GH + "struct K\n    n: i32\n\nimpl K\n"
                                   "    fn p(self: @K) -> *H\n        return @gh\n\n" + MAIN
-                                  + "    var k: K\n" + _FILL_GH
+                                  + "    var k: K = K {}\n" + _FILL_GH
                                   + _WRITES.format(it="k.p().a", place="gh.a")),
     "field_of_a_generic_pointer_call": (_GH + "fn mkp<T>(a: T) -> *H\n    return @gh\n\n" + MAIN
                                         + _FILL_GH
@@ -451,11 +452,11 @@ ONCE = {
                               + _fill("gr.m[1]", V) + _ONCE_SUM.format(it="mkp().m[1]")),
     "row_of_a_pointer_method": (_ONCE + "struct R\n    m: [2][3]i32\n\nvar gr: R\n\nstruct K\n    n: i32\n\n"
                                 "impl K\n    fn p(self: @K) -> *R\n        calls = calls + 1\n"
-                                "        return @gr\n\n" + MAIN + "    var k: K\n" + _fill("gr.m[1]", V)
+                                "        return @gr\n\n" + MAIN + "    var k: K = K {}\n" + _fill("gr.m[1]", V)
                                 + _ONCE_SUM.format(it="k.p().m[1]")),
     "row_index": (_ONCE + "struct R\n    m: [2][3]i32\n\nfn mkp(r: *R) -> *R\n    return r\n\n"
                   "fn one() -> i64\n    calls = calls + 1\n    return 1\n\n" + MAIN
-                  + "    var r: R\n" + _fill("r.m[1]", V) + _ONCE_SUM.format(it="mkp(@r).m[one()]")),
+                  + "    var r: R = R {}\n" + _fill("r.m[1]", V) + _ONCE_SUM.format(it="mkp(@r).m[one()]")),
 }
 
 
@@ -476,7 +477,7 @@ ARRAY_FAMILY = {
     "local_pointer": MAIN + _A + "    var p: *[2]i32 = @a\n" + _SUM_V.format(it="p"),
     "deref": MAIN + _A + "    var p: *[2]i32 = @a\n" + _SUM_V.format(it="*p"),
     "literal": MAIN + _SUM_V.format(it="[1 as i32, 3 as i32]"),
-    "row": MAIN + "    var m: [2][2]i32\n" + _fill("m[1]", (1, 3)) + _SUM_V.format(it="m[1]"),
+    "row": MAIN + "    var m: [2][2]i32 = [ [0; 2]; 2]\n" + _fill("m[1]", (1, 3)) + _SUM_V.format(it="m[1]"),
 }
 
 
@@ -491,8 +492,8 @@ def test_the_array_family_runs(run_with, compiler, name):
 TYPED = ("i8", "u16", "u32", "i64", "f32", "f64", "bool")
 FAMILY_WALKS = {
     "pointer": lambda ty, vs: (f"fn f(a: *[3]{ty}) -> i32\n" + _walk("a", ty, vs) + "\n" + MAIN
-                               + f"    var a: [3]{ty}\n" + _fill("a", vs) + "    return f(@a)\n"),
-    "row": lambda ty, vs: (MAIN + f"    var m: [2][3]{ty}\n" + _fill("m[1]", vs)
+                               + f"    var a: [3]{ty} = {zero(f'[3]{ty}')}\n" + _fill("a", vs) + "    return f(@a)\n"),
+    "row": lambda ty, vs: (MAIN + f"    var m: [2][3]{ty} = {zero(f'[2][3]{ty}')}\n" + _fill("m[1]", vs)
                            + _walk("m[1]", ty, vs)),
 }
 
@@ -528,7 +529,7 @@ def test_a_write_through_two_levels_is_seen(run_with, compiler):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_field_two_levels_down_is_live(run_with, compiler):
     program = (_H3 + "struct Q\n    n: i32\n    pp: **H\n\n" + MAIN + _FILL3
-               + "    var q: *H = @h\n    var w: Q\n    w.pp = @q\n"
+               + "    var q: *H = @h\n    var w: Q = Q {}\n    w.pp = @q\n"
                + _WRITES.format(it="w.pp.a", place="h.a"))
     assert run_with(compiler, "levels_field", program) == 53
 
@@ -610,7 +611,7 @@ def test_ritz0_a_boxs_own_field_comes_first(run_with):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_boxs_own_field_is_not_the_inner_one(compile_with, compiler):
-    program = (_BOX + "struct H\n    k: i64\n    ptr: [3]i32\n\n" + MAIN + "    var h: H\n"
+    program = (_BOX + "struct H\n    k: i64\n    ptr: [3]i32\n\n" + MAIN + "    var h: H = H {}\n"
                "    var b: Box<H>\n    b.ptr = @h\n    var t: i32 = 0\n    for x in b.ptr\n"
                "        t = t + x\n    return t\n")
     comp, ll, _ = compile_with(compiler, "box_own_first", program)
@@ -672,7 +673,7 @@ RVALUES = {
              + _WRITES.format(it="mk()", place="g")),
     "method_call": ("var g: [3]i32\n\nstruct K\n    x: i64\n\nimpl K\n"
                     "    fn mk(self: @K) -> [3]i32\n        return g\n\n" + MAIN
-                    + _fill("g", _SEED) + "    var k: K\n    k.x = 0\n"
+                    + _fill("g", _SEED) + "    var k: K = K {}\n    k.x = 0\n"
                     + _WRITES.format(it="k.mk()", place="g")),
 }
 
@@ -738,7 +739,7 @@ ARRAY_CALLS_ONCE = {
              + _fill("g", _SEED) + _ARR_ONCE.format(it="mk()")),
     "method_call": (_ARR_CALLS + "struct K\n    x: i64\n\nimpl K\n    fn mk(self: @K) -> [3]i32\n"
                     "        calls = calls + 1\n        return g\n\n" + MAIN + _fill("g", _SEED)
-                    + "    var k: K\n    k.x = 0\n" + _ARR_ONCE.format(it="k.mk()")),
+                    + "    var k: K = K {}\n    k.x = 0\n" + _ARR_ONCE.format(it="k.mk()")),
 }
 
 
@@ -753,7 +754,7 @@ def test_an_array_call_runs_once(run_with, compiler, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_the_base_is_evaluated_once(run_with, compiler):
-    program = (_H3 + "var calls: i32 = 0\n\nfn mk() -> H\n    calls = calls + 1\n    var h: H\n"
+    program = (_H3 + "var calls: i32 = 0\n\nfn mk() -> H\n    calls = calls + 1\n    var h: H = H {}\n"
                + _fill("h.a", _SEED) + "    return h\n\n" + MAIN
                + "    var t: i32 = 0\n    for v in mk().a\n        t = t + v\n"
                "    if t != 7\n        return 1\n    if calls != 1\n        return 2\n    return 0\n")
@@ -768,14 +769,14 @@ _ONCE = ("    var t: i32 = 0\n    for v in {it}\n        t = t + v\n    if t != 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_index_on_the_way_is_evaluated_once(run_with, compiler):
-    program = (_H3 + _NEXT + MAIN + "    var hs: [2]H\n" + _fill("hs[1].a", _SEED)
+    program = (_H3 + _NEXT + MAIN + "    var hs: [2]H = [H {}; 2]\n" + _fill("hs[1].a", _SEED)
                + _ONCE.format(it="hs[nxt()].a"))
     assert run_with(compiler, "index_once", program) == 0
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name,program", [
-    ("row", _NEXT + MAIN + "    var m: [2][3]i32\n" + _fill("m[1]", _SEED)
+    ("row", _NEXT + MAIN + "    var m: [2][3]i32 = [ [0; 3]; 2]\n" + _fill("m[1]", _SEED)
      + _ONCE.format(it="m[nxt()]")),
     ("pointer_call", _GH + "var calls: i32 = 0\n\nfn mkp() -> *H\n    calls = calls + 1\n"
      "    return @gh\n\n" + MAIN + _FILL_GH + _ONCE.format(it="mkp().a")),
@@ -788,8 +789,8 @@ def test_ritz0_is_evaluated_once(run_with, name, program):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_the_binding_doesnt_follow_a_repointed_base(run_with, compiler):
-    program = (_H3 + MAIN + "    var h: H\n" + _fill("h.a", _SEED)
-               + "    var k: H\n    var p: *H = @h\n    var t: i32 = 0\n    for v in p.a\n"
+    program = (_H3 + MAIN + "    var h: H = H {}\n" + _fill("h.a", _SEED)
+               + "    var k: H = H {}\n    var p: *H = @h\n    var t: i32 = 0\n    for v in p.a\n"
                "        p = @k\n        t = t + v\n    if t != 7\n        return 1\n    return 0\n")
     assert run_with(compiler, "repoint", program) == 0
 
@@ -862,7 +863,7 @@ _CONTROL = ("    var t: i32 = 0\n    for v in {it}\n        if v == 2\n         
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name,program", [
     ("global", "var g: [4]i32\n\n" + MAIN + _fill("g", (1, 2, 4, 8)) + _CONTROL.format(it="g")),
-    ("field", "struct H\n    a: [4]i32\n\n" + MAIN + "    var h: H\n"
+    ("field", "struct H\n    a: [4]i32\n\n" + MAIN + "    var h: H = H {}\n"
      + _fill("h.a", (1, 2, 4, 8)) + _CONTROL.format(it="h.a")),
 ], ids=["global", "field"])
 def test_break_and_continue(run_with, compiler, name, program):
@@ -872,7 +873,7 @@ def test_break_and_continue(run_with, compiler, name, program):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_loop_nested_in_a_loop(run_with, compiler):
-    program = ("var g: [2]i32\n\n" + _H3 + MAIN + "    var h: H\n" + _fill("h.a", _SEED)
+    program = ("var g: [2]i32\n\n" + _H3 + MAIN + "    var h: H = H {}\n" + _fill("h.a", _SEED)
                + _fill("g", (1, 10)) + "    var t: i32 = 0\n    for x in g\n        for y in h.a\n"
                "            t = t + x * y\n    if t != 77\n        return 1\n    return 0\n")
     assert run_with(compiler, "nested", program) == 0
@@ -884,7 +885,7 @@ def test_a_loop_nested_in_a_loop(run_with, compiler):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_loop_over_a_field_does_not_grow_the_stack(run_with, compiler):
     program = ("struct H\n    a: [1024]i32\n\n" + MAIN
-               + "    var h: H\n    for k in 0..1024\n        h.a[k] = 0\n"
+               + "    var h: H = H {}\n    for k in 0..1024\n        h.a[k] = 0\n"
                "    h.a[1023] = 1\n    var t: i32 = 0\n    var i: i32 = 0\n"
                "    while i < 20000\n        for v in h.a\n            t = t + v\n"
                "        i = i + 1\n    if t != 20000\n        return 1\n    return 0\n")
@@ -951,21 +952,21 @@ def test_a_literals_slot_does_not_grow_the_stack(run_with, compiler):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_large_field_is_not_copied(compile_with, compiler):
     program = ("struct H\n    a: [100000]u8\n\n" + MAIN
-               + "    var h: H\n    var t: i32 = 0\n    for v in h.a\n        t = t + 1\n"
+               + "    var h: H = H {}\n    var t: i32 = 0\n    for v in h.a\n        t = t + 1\n"
                "    if t != 100000\n        return 1\n    return 0\n")
     comp, ll, _ = compile_with(compiler, "big", program)
     assert comp.returncode == 0, comp.stderr
     text = ll.read_text()
     assert "= load [" not in text
     assert "alloca [100000 x i8]" not in text
-    assert "__ritz_sret_copy(" not in text
+    assert "call void @__ritz_sret_copy(" not in text
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_large_field_is_walked_to_its_end(run_with, compiler):
     program = ("struct H\n    a: [5000]u8\n\n" + MAIN
-               + "    var h: H\n    for k in 0..5000\n        h.a[k] = 0\n"
+               + "    var h: H = H {}\n    for k in 0..5000\n        h.a[k] = 0\n"
                "    h.a[0] = 1\n    h.a[4999] = 2\n    var t: i32 = 0\n"
                "    for v in h.a\n        t = t + (v as i32)\n"
                "    if t != 3\n        return 1\n    return 0\n")
@@ -985,12 +986,12 @@ def _rows(place: str) -> str:
 
 
 ROWS = {
-    "local": MAIN + "    var m: [2][3]i32\n" + _rows("m"),
+    "local": MAIN + "    var m: [2][3]i32 = [ [0; 3]; 2]\n" + _rows("m"),
     "global": "var m: [2][3]i32\n\n" + MAIN + _rows("m"),
-    "field": "struct N\n    m: [2][3]i32\n\n" + MAIN + "    var n: N\n" + _rows("n.m"),
-    "alias_field": ("type G = [2][3]i32\nstruct N\n    m: G\n\n" + MAIN + "    var n: N\n"
+    "field": "struct N\n    m: [2][3]i32\n\n" + MAIN + "    var n: N = N {}\n" + _rows("n.m"),
+    "alias_field": ("type G = [2][3]i32\nstruct N\n    m: G\n\n" + MAIN + "    var n: N = N {}\n"
                     + _rows("n.m")),
-    "slice_of_3d": MAIN + "    var m: [2][2][3]i32\n" + _rows("m[1]"),
+    "slice_of_3d": MAIN + "    var m: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n" + _rows("m[1]"),
 }
 
 
@@ -1017,7 +1018,7 @@ _PLANES = ("".join(f"    g[{p}][{r}][{c}] = {12 * p + 4 * r + c + 1}\n"
            "    return 42\n")
 
 RANK3 = {
-    "rank3_local": (MAIN + "    var g: [2][3][4]i32\n" + _PLANES, 42),
+    "rank3_local": (MAIN + "    var g: [2][3][4]i32 = [ [ [0; 4]; 3]; 2]\n" + _PLANES, 42),
     "rank3_global": ("var g: [2][3][4]i32\n\n" + MAIN + _PLANES, 42),
 }
 
@@ -1034,7 +1035,7 @@ def test_a_plane_binding_walks_a_rank3_array(tmp_path, compiler):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_row_binding_keeps_its_row(run_with, compiler):
-    program = (MAIN + "    var m: [2][2]i64\n" + _fill("m[0]", (1, 2)) + _fill("m[1]", (4, 8))
+    program = (MAIN + "    var m: [2][2]i64 = [ [0; 2]; 2]\n" + _fill("m[0]", (1, 2)) + _fill("m[1]", (4, 8))
                + "    var t: i64 = 0\n    for r in m\n        m[0][1] = 100\n"
                "        t = t + r[1]\n    return t as i32\n")
     assert run_with(compiler, "row_copy", program) == 10
@@ -1044,7 +1045,7 @@ def test_a_row_binding_keeps_its_row(run_with, compiler):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_bool_row_is_a_bool_array(run_with, compiler):
-    program = (MAIN + "    var m: [2][3]bool\n" + _fill("m[0]", ("false", "false", "true"))
+    program = (MAIN + "    var m: [2][3]bool = [ [false; 3]; 2]\n" + _fill("m[0]", ("false", "false", "true"))
                + _fill("m[1]", ("true", "true", "false")) + "    var t: i32 = 0\n    for r in m\n"
                "        if r[2]\n            t = t + 1\n        if r[0]\n            t = t + 10\n"
                "    return t\n")
@@ -1056,7 +1057,7 @@ def test_a_bool_row_is_a_bool_array(run_with, compiler):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
 def test_a_bool_rows_slot_is_the_row(compile_with, compiler):
-    program = (MAIN + "    var m: [2][16]bool\n    var t: i32 = 0\n    for r in m\n"
+    program = (MAIN + "    var m: [2][16]bool = [ [false; 16]; 2]\n    var t: i32 = 0\n    for r in m\n"
                "        if r[15]\n            t = t + 1\n    return t\n")
     comp, ll, _ = compile_with(compiler, "bool_row_slot", program)
     assert comp.returncode == 0, comp.stderr
@@ -1067,7 +1068,7 @@ def test_a_bool_rows_slot_is_the_row(compile_with, compiler):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_row_binding_is_a_let(compile_with, compiler):
-    program = MAIN + "    var m: [2][2]i32\n    for r in m\n        r[0] = 5\n    return 0\n"
+    program = MAIN + "    var m: [2][2]i32 = [ [0; 2]; 2]\n    for r in m\n        r[0] = 5\n    return 0\n"
     comp, ll, _ = compile_with(compiler, "row_let", program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, out
@@ -1113,18 +1114,18 @@ def _rank3(place: str, ty: str = "i32") -> str:
 
 
 PLANES = {
-    "rank4": (MAIN + "    var g: [2][2][2][3]i32\n" + _cells("g", (2, 2, 2, 3)) + _RANK4, 42),
-    "rank4_subplane": (MAIN + "    var g: [2][2][2][3]i32\n" + _cells("g", (2, 2, 2, 3))
+    "rank4": (MAIN + "    var g: [2][2][2][3]i32 = [ [ [ [0; 3]; 2]; 2]; 2]\n" + _cells("g", (2, 2, 2, 3)) + _RANK4, 42),
+    "rank4_subplane": (MAIN + "    var g: [2][2][2][3]i32 = [ [ [ [0; 3]; 2]; 2]; 2]\n" + _cells("g", (2, 2, 2, 3))
                        + _SUBPLANE, 42),
     "rank3_field": ("struct W\n    lo: i64\n    m: [2][3][4]i32\n    hi: i64\n\n" + MAIN
-                    + "    var w: W\n    w.lo = 7\n    w.hi = 9\n" + _rank3("w.m")
+                    + "    var w: W = W {}\n    w.lo = 7\n    w.hi = 9\n" + _rank3("w.m")
                     .replace("    return 42\n", "    if w.lo != 7 or w.hi != 9\n        return 4\n"
                              "    return 42\n"), 42),
     "rank3_global_u8": ("var g: [2][3][4]u8\n\n" + MAIN + _rank3("g", "u8"), 42),
     # Cell (i, j, l) of `[2][2][2]P` has a = 4i + 2j + l and b = 1: t is
     # 0..7 + 8 = 36, k is plane[1][1].a, 3 then 7.
     "rank3_struct_leaf": ("struct P\n    a: i32\n    b: u8\n\n" + MAIN
-                          + "    var g: [2][2][2]P\n    for i in 0..2\n        for j in 0..2\n"
+                          + "    var g: [2][2][2]P = [ [ [P {}; 2]; 2]; 2]\n    for i in 0..2\n        for j in 0..2\n"
                           "            for l in 0..2\n"
                           "                g[i][j][l].a = (4 * i + 2 * j + l) as i32\n"
                           "                g[i][j][l].b = 1\n" + _TNK
@@ -1134,7 +1135,7 @@ PLANES = {
                           + _SUMS.format(n=8, t=36, k=10), 42),
     # A bool plane is `i1`s, as a `[M][N]bool` local is, not the `i64` a bool
     # element binds: 3 of 8 cells true, plane[1][1] true in the second plane.
-    "rank3_bool": (MAIN + "    var g: [2][2][2]bool\n    g[0][0][1] = true\n"
+    "rank3_bool": (MAIN + "    var g: [2][2][2]bool = [ [ [false; 2]; 2]; 2]\n    g[0][0][1] = true\n"
                    "    g[1][0][0] = true\n    g[1][1][1] = true\n" + _TNK
                    + "    for plane in g\n        if plane[1][1]\n            k = k + 1\n"
                    "        for row in plane\n            for b in row\n"
@@ -1142,7 +1143,7 @@ PLANES = {
                    + _SUMS.format(n=8, t=3, k=1), 42),
     # A plane is a copy of its plane, taken before the body runs: the body's
     # write to the current plane is not seen (4 + 1), the one to the next is (8 + 20).
-    "rank3_copy": (MAIN + "    var g: [2][2][2]i32\n" + _cells("g", (2, 2, 2))
+    "rank3_copy": (MAIN + "    var g: [2][2][2]i32 = [ [ [0; 2]; 2]; 2]\n" + _cells("g", (2, 2, 2))
                    + "    var t: i32 = 0\n    for plane in g\n        g[0][1][1] = 100\n"
                    "        g[1][0][0] = 20\n        t = t + plane[1][1] + plane[0][0]\n"
                    "    if t != 4 + 1 + 8 + 20\n        return 1\n    return 42\n", 42),
@@ -1188,7 +1189,7 @@ _H2 = "struct H\n    n: i32\n    a: [2]i32\n\n"
 BOTH_REFUSE = {
     "local_scalar": (MAIN + "    var n: i32 = 3\n" + _SUM_V.format(it="n")),
     "global_scalar": ("var n: i32\n\n" + MAIN + _SUM_V.format(it="n")),
-    "scalar_field": (_H2 + MAIN + "    var h: H\n" + _SUM_V.format(it="h.n")),
+    "scalar_field": (_H2 + MAIN + "    var h: H = H {}\n" + _SUM_V.format(it="h.n")),
     "unknown_name": (MAIN + _SUM_V.format(it="nope")),
 }
 # A name nothing declares is refused as one, at the same place.

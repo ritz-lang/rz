@@ -170,7 +170,7 @@ fn t(s: Span<i32>) -> i64
     return s.tag
 
 pub fn main() -> i32
-    var s: Span<i32>
+    var s: Span<i32> = Span<i32> {}
     s.tag = 7
     return (t(s) - 7) as i32
 """,

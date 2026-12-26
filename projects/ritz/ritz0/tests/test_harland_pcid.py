@@ -118,7 +118,7 @@ fn main() -> i32
 
     # FIFO reuse: one live space at a time, 4095 allocations see every ID
     # once; the 4096th gets the first one back, with a bumped generation.
-    var seen: [4096]bool
+    var seen: [4096]bool = [false; 4096]
     var first: u32 = 0
     var n: u64 = 0
     while n < 4096

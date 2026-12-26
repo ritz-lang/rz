@@ -44,7 +44,7 @@ CASES = {
     # The ticket's repro, then a write to the field the copy must not see.
     "untyped_let": (H + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     let g = h.m
     h.m[1][2] = 1
@@ -53,7 +53,7 @@ pub fn main() -> i32
     # The annotated form the untyped one should match.
     "annotated_let": (H + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     let g: [2][3]i32 = h.m
     h.m[0][1] = 1
@@ -62,7 +62,7 @@ pub fn main() -> i32
     # A `var` copy: writing it leaves the field alone, and the other way round.
     "var_copy_both_ways": (H + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     var g = h.m
     g[1][2] = 5
@@ -77,7 +77,7 @@ fn get(p: *H) -> i32
     return g[1][2] * 10 + g[0][1]
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     return get(@h)
 """, 73),
@@ -87,7 +87,7 @@ struct T
     m: [2][3][4]i32
 
 pub fn main() -> i32
-    var t: T
+    var t: T = T {}
     t.m[1][2][3] = 6
     t.m[0][1][2] = 4
     let g = t.m
@@ -100,7 +100,7 @@ pub fn main() -> i32
     # `var b = a` of an N-d local.
     "local_var_copy": ("""\
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 7
     a[0][1] = 3
     var b = a
@@ -110,7 +110,7 @@ pub fn main() -> i32
     # An annotated N-D local from a local.
     "annotated_local_copy": ("""\
 pub fn main() -> i32
-    var m: [2][4]i32
+    var m: [2][4]i32 = [ [0; 4]; 2]
     m[1][3] = 3
     var n: [2][4]i32 = m
     m[1][3] = 1
@@ -123,7 +123,7 @@ fn f(a:& [2][3]i32) -> i32
     return b[1][2] - 2
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[1][2] = 5
     return f(@&a)
 """, 3),
@@ -144,7 +144,7 @@ struct Big
     m: [16][16]i32
 
 pub fn main() -> i32
-    var h: Big
+    var h: Big = Big {}
     h.m[15][14] = 7
     h.m[3][1] = 3
     let g = h.m
@@ -174,7 +174,7 @@ def test_nd_array_shape_mismatch_rejected(ritz1_bin, tmp_path, compiler):
     """A `[2][3]i32` field never initialises a `[3][2]i32` slot."""
     program = H + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     let g: [3][2]i32 = h.m
     return g[1][1]
 """

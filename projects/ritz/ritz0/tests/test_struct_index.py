@@ -154,7 +154,7 @@ def _program(prelude, body):
 RUNS = {
     # A read by value copies through `index`.
     "read": (TALLY, """\
-    var t: Tally
+    var t: Tally = Tally {}
     t.n[2] = 7
     let v: i64 = t[2]
     if v != 7
@@ -165,7 +165,7 @@ RUNS = {
 """),
     # `m[k] = v` uses `index_set` when there is one.
     "assign_set": (TALLY, """\
-    var t: Tally
+    var t: Tally = Tally {}
     t[1] = 9
     if t.n[1] != 9
         return 1
@@ -175,7 +175,7 @@ RUNS = {
 """),
     # Without `IndexSet`, `m[k] = v` stores through `index_mut`.
     "assign_mut": (GRID, """\
-    var g: Grid
+    var g: Grid = Grid {}
     g[1] = Cell { v: 3, w: 4 }
     if g.cells[1].v != 3 or g.cells[1].w != 4
         return 1
@@ -186,7 +186,7 @@ RUNS = {
     # `m[k] op= x` calls `index_mut` once, evaluates the key once, and never
     # `index` or `index_set`.
     "compound": (TALLY, """\
-    var t: Tally
+    var t: Tally = Tally {}
     t.n[3] = 10
     t[key(3)] += 5
     if t.n[3] != 15
@@ -202,7 +202,7 @@ RUNS = {
 """),
     # A user-written `m[k] = m[k] + 1` is a read and a store.
     "spelled_out": (TALLY, """\
-    var t: Tally
+    var t: Tally = Tally {}
     t.n[0] = 1
     t[0] = t[0] + 1
     if t.n[0] != 2
@@ -213,7 +213,7 @@ RUNS = {
 """),
     # `.f` on a read goes through `index`; a field store through `index_mut`.
     "field": (GRID, """\
-    var g: Grid
+    var g: Grid = Grid {}
     g[2].v = 6
     if WRITES != 1
         return 1
@@ -227,7 +227,7 @@ RUNS = {
     "field_store_through_pointer": (NEST, """\
     var x: Inner
     x.v = 0
-    var n: Nest
+    var n: Nest = Nest {}
     n.cells[0].p = @x
     n.cells[1].c.v = 0   # read below; `var` leaves it uninitialised
     let p: @Outer = @n[1]
@@ -238,7 +238,7 @@ RUNS = {
 """),
     # A struct element read by value is a copy through `index`.
     "read_struct": (GRID, """\
-    var g: Grid
+    var g: Grid = Grid {}
     g.cells[1].v = 5
     g.cells[1].w = 6
     let c: Cell = g[1]
@@ -255,7 +255,7 @@ struct Holder
     t: Tally
 
 """, """\
-    var h: Holder
+    var h: Holder = Holder {}
     h.t[2] = 3
     h.t[2] += 4
     if h.t[2] != 7 or h.t.n[2] != 7
@@ -268,13 +268,13 @@ struct Holder
     # `[k]` is an index step, so the two would overlap (R11a).
     "address": (TALLY + """\
 fn shared() -> i64
-    var t: Tally
+    var t: Tally = Tally {}
     t.n[1] = 4
     let p: @i64 = @t[1]
     *p
 
 fn mutable() -> i64
-    var t: Tally
+    var t: Tally = Tally {}
     let q: @&i64 = @&t[2]
     *q = 8
     t.n[2]
@@ -298,7 +298,7 @@ fn bump(t: *Tally)
     t[1] += 1
 
 """, """\
-    var t: Tally
+    var t: Tally = Tally {}
     put(@&t)
     bump(@t)
     if get(@t) != 6
@@ -309,7 +309,7 @@ fn bump(t: *Tally)
 """),
     # R11a: a read of `t[k]` beside a shared loan of `t[_]` borrows nothing.
     "loan_then_read": (TALLY, """\
-    var t: Tally
+    var t: Tally = Tally {}
     t.n[1] = 4
     t.n[2] = 3
     let p: @i64 = @t[1]
@@ -325,7 +325,7 @@ fn bump(p: @&Pair<i32>)
     p[0] += 2
 
 """, """\
-    var p: Pair<i64>
+    var p: Pair<i64> = Pair<i64> {}
     p[1] = 7
     p[1] += 3
     let v: i64 = p[1]
@@ -375,7 +375,7 @@ fn work(p: *Tally) -> i64
     (*p)[1]
 
 """, """\
-    var t: Tally
+    var t: Tally = Tally {}
     if work(@t) != 7 or t.n[1] != 7
         return 1
     if SETS != 1 or WRITES != 1 or READS != 1
@@ -459,20 +459,20 @@ impl IndexSet for Lookup
 
 REFUSALS = {
     # No trait at all: every use names `Index`.
-    "read_no_impl": (POINT, "    var p: Point\n    let v: i32 = p^[0]\n    0\n",
+    "read_no_impl": (POINT, "    var p: Point = Point {}\n    let v: i32 = p^[0]\n    0\n",
                      needs_index("Point")),
-    "assign_no_impl": (POINT, "    var p: Point\n    p^[0] = 1\n    0\n",
+    "assign_no_impl": (POINT, "    var p: Point = Point {}\n    p^[0] = 1\n    0\n",
                        needs_index("Point")),
     # A method named `index` is not an `impl Index` (R15: a trait, not a name).
     "method_named_index": (
         "struct Named\n    n: [2]i64\n\n"
         "impl Named\n    fn index(self: @Named, key: i64) -> @i64\n        @self.n[key]\n\n",
-        "    var p: Named\n    let v: i64 = p^[0]\n    0\n", needs_index("Named")),
-    "assign_index_only": (LOOKUP, "    var m: Lookup\n    m^[0] = 1\n    0\n",
+        "    var p: Named = Named {}\n    let v: i64 = p^[0]\n    0\n", needs_index("Named")),
+    "assign_index_only": (LOOKUP, "    var m: Lookup = Lookup {}\n    m^[0] = 1\n    0\n",
                           needs_writer("Lookup", ["Index"])),
-    "mut_addr_index_set": (LOOKUP_SET, "    var m: Lookup\n    let r: @&i64 = @&m^[0]\n    0\n",
+    "mut_addr_index_set": (LOOKUP_SET, "    var m: Lookup = Lookup {}\n    let r: @&i64 = @&m^[0]\n    0\n",
                            needs_index_mut("@&m[k]", "Lookup", ["Index", "IndexSet"])),
-    "compound_index_set": (LOOKUP_SET, "    var m: Lookup\n    m^[0] += 1\n    0\n",
+    "compound_index_set": (LOOKUP_SET, "    var m: Lookup = Lookup {}\n    m^[0] += 1\n    0\n",
                            needs_index_mut("m[k] op= x", "Lookup", ["Index", "IndexSet"])),
     # Writes follow §3.2: an `@M` refuses them, whichever trait would write.
     "write_through_shared": (LOOKUP_SET + "fn put(p: @Lookup)\n    ^p[0] = 1\n\n",
@@ -483,18 +483,18 @@ REFUSALS = {
         "    var b: Box1\n    b^[0].v = 1\n    0\n",
         needs_index_mut("m[k].f = x", "Box1", ["Index"])),
     # At the `[` itself, whatever comes between it and the base.
-    "spaced_read": (POINT, "    var p: Point\n    let v: i32 = p ^[0]\n    0\n",
+    "spaced_read": (POINT, "    var p: Point = Point {}\n    let v: i32 = p ^[0]\n    0\n",
                     needs_index("Point")),
-    "spaced_assign": (LOOKUP, "    var m: Lookup\n    m ^[0] = 1\n    0\n",
+    "spaced_assign": (LOOKUP, "    var m: Lookup = Lookup {}\n    m ^[0] = 1\n    0\n",
                       needs_writer("Lookup", ["Index"])),
     "spaced_field_assign": (LOOKUP + "struct Holder\n    m: Lookup\n\n",
-                            "    var h: Holder\n    h.m ^[0] = 1\n    0\n",
+                            "    var h: Holder = Holder {}\n    h.m ^[0] = 1\n    0\n",
                             needs_writer("Lookup", ["Index"])),
     # Any base expression, as on ritz0.
     "call_base": (POINT + "fn mk() -> Point\n    Point { x: 1 }\n\n",
                   "    let v: i32 = mk()^[0]\n    0\n", needs_index("Point")),
     # A by-value call's result is a temporary, which `index` would lend
-    "call_base_temporary": (TALLY + "fn mk() -> Tally\n    var t: Tally\n    t\n\n",
+    "call_base_temporary": (TALLY + "fn mk() -> Tally\n    var t: Tally = Tally {}\n    t\n\n",
                             "    let v: i64 = ^mk()[2]\n    0\n", lent_temp_escapes("@mk()")),
     "global_base": (LOOKUP + "var G: Lookup\n\n", "    G^[0] = 1\n    0\n",
                     needs_writer("Lookup", ["Index"])),
@@ -504,35 +504,35 @@ REFUSALS = {
     "generic_index_only": (
         "struct Only<T>\n    a: [2]T\n\n"
         "impl<T> Index for Only<T>\n    fn index(self: @Only<T>, key: i64) -> @T\n        @self.a[key]\n\n",
-        "    var m: Only<i64>\n    let v: i64 = m[0]\n    m^[0] = v\n    0\n",
+        "    var m: Only<i64> = Only<i64> {}\n    let v: i64 = m[0]\n    m^[0] = v\n    0\n",
         needs_writer("Only<i64>", ["Index"])),
     # Two type arguments are spelled `, `-separated.
     "generic_two_params_index_only": (
         "struct Two<A, B>\n    a: [2]A\n    b: B\n\n"
         "impl<A, B> Index for Two<A, B>\n    fn index(self: @Two<A, B>, key: i64) -> @A\n        @self.a[key]\n\n",
-        "    var m: Two<i64, i32>\n    let v: i64 = m[0]\n    m^[0] = v\n    0\n",
+        "    var m: Two<i64, i32> = Two<i64, i32> {}\n    let v: i64 = m[0]\n    m^[0] = v\n    0\n",
         needs_writer("Two<i64, i32>", ["Index"])),
     # R11a: `@t[1]` is a loan of `t[_]` once it's an `index` call, so a store
     # into another element of `t` overlaps it.
-    "loan_then_store": (TALLY, "    var t: Tally\n    let p: @i64 = @t[1]\n    ^t[2] = 5\n"
+    "loan_then_store": (TALLY, "    var t: Tally = Tally {}\n    let p: @i64 = @t[1]\n    ^t[2] = 5\n"
                         "    return *p as i32\n",
                         "cannot assign to `t[_]` - `t[_]` is already borrowed as immutable"),
-    "loan_then_borrow_mut": (TALLY, "    var t: Tally\n    let p: @i64 = @t[1]\n"
+    "loan_then_borrow_mut": (TALLY, "    var t: Tally = Tally {}\n    let p: @i64 = @t[1]\n"
                              "    let q: @&i64 = ^@&t[2]\n    return (*p + *q) as i32\n",
                              "cannot borrow `t[_]` as mutable - `t[_]` is already borrowed as immutable"),
-    "mut_loan_then_compound": (TALLY, "    var t: Tally\n    let q: @&i64 = @&t[1]\n    ^t[2] += 1\n"
+    "mut_loan_then_compound": (TALLY, "    var t: Tally = Tally {}\n    let q: @&i64 = @&t[1]\n    ^t[2] += 1\n"
                                "    return *q as i32\n",
                                "cannot assign to `t[_]` - `t[_]` is already borrowed as mutable"),
     # `g[2].v = 5` stores through `index_mut`, so it is a write of
     # `g[_].v`, as `a[2].v = 5` is of an array's; ritz0 and ritz1 saw none.
-    "loan_then_field_store": (GRID, "    var g: Grid\n    let p: @Cell = @g[1]\n    ^g[2].v = 5\n"
+    "loan_then_field_store": (GRID, "    var g: Grid = Grid {}\n    let p: @Cell = @g[1]\n    ^g[2].v = 5\n"
                               "    return p.v\n",
                               "cannot assign to `g[_].v` - `g[_]` is already borrowed as immutable"),
-    "mut_loan_then_field_compound": (GRID, "    var g: Grid\n    let q: @&Cell = @&g[1]\n"
+    "mut_loan_then_field_compound": (GRID, "    var g: Grid = Grid {}\n    let q: @&Cell = @&g[1]\n"
                                      "    ^g[2].v += 1\n    return q.v\n",
                                      "cannot assign to `g[_].v` - `g[_]` is already borrowed as mutable"),
     "loan_then_nested_field_store": (
-        NEST, "    var n: Nest\n    let p: @Outer = @n[1]\n    ^n[0].c.v = 5\n    return p.c.v\n",
+        NEST, "    var n: Nest = Nest {}\n    let p: @Outer = @n[1]\n    ^n[0].c.v = 5\n    return p.c.v\n",
         "cannot assign to `n[_].c.v` - `n[_]` is already borrowed as immutable"),
 }
 

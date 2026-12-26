@@ -80,7 +80,7 @@ impl Big
         self.xs[0] + self.xs[39]
 
 fn mk(a: i64, b: i64) -> Big
-    var g: Big
+    var g: Big = Big {}
     var i: i64 = 0
     while i < 40
         g.xs[i] = 0
