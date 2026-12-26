@@ -7,6 +7,7 @@ An Indium image ships no account and no key. The first boot makes them, once:
 |---|---|---|
 | a PC or QEMU, with a blank data disk | encrypts the disk, names the machine, makes the first account | a person, or an answer file |
 | the same, with a plain data disk and no account | names the machine, makes the first account | the same |
+| a serial console (`setup=account`, `indium-run --serial`) | formats a blank disk plain, names the machine, makes the first account | the same, on the serial console |
 | EC2 (`setup=ec2`) | names the machine, makes `indium` with the launch key | the instance's metadata |
 
 A machine with an account is never asked again, and a machine with no data
@@ -17,7 +18,12 @@ is the exception, since its metadata is there at every start.
 
 The release's command line has the kernel word `first-boot`. With it the
 kernel does not format a blank data disk; it holds it, and
-`/sys/storage/state` reads `setup`. init runs the setup in the modes someone
+`/sys/storage/state` reads `setup`. On a plain data disk with no account,
+`first-boot` or the init word `setup=account` asks for the account alone.
+`setup=account` is for a machine with no screen, which can't show the unlock
+prompt: `indium-run --serial` boots `-- mode=login sshd=on setup=account`, so
+the kernel formats a blank disk as a plain pool and setup makes the account on
+it. init runs the setup in the modes someone
 logs in to (`shell`, `login`, `prism`, `prism-v2`, `services`, `unlock`),
 never in a test run. `src/setup_plan.ritz` has the whole decision.
 

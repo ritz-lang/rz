@@ -49,6 +49,8 @@ so a dev build lands in `indium-1.0.1-dev+3ceb9cc744e1/`.
 | `BOOTX64.EFI` | the UEFI loader, as on the disk |
 | `kernel.elf` | the Harland kernel, version-stamped, as on the disk |
 | `initramfs.tar` | the image: `/bin`, `/etc`, `/share` and the dev-box layer, no `/test` |
+| `indium-run` | the QEMU launcher (R5, AGAST #6489), `dist/indium-run`: POSIX sh, run with no checkout |
+| `INSTALL.md` | how to verify, run, reset and upgrade it, [`INSTALL.md`](INSTALL.md) |
 | `manifest.json` | version, commit, toolchain key, compiler, the `ritz1-v<n>` release if the commit is one, the image plan, and each file's and layer's sha256 and size |
 | `SHA256SUMS` | the sha256 of every file above, `manifest.json` included |
 
@@ -56,7 +58,6 @@ so a dev build lands in `indium-1.0.1-dev+3ceb9cc744e1/`.
 
 | File | Who adds it |
 |---|---|
-| `indium-run` | CI's `indium-release` job: the QEMU launcher (R5, AGAST #6489) and its `INSTALL.md` |
 | `release-notes.md` | CI's `indium-release` job, from `projects/indium/release-notes/v<ver>.md` |
 | `SHA256SUMS.sig` | the release manager, by hand on omegalisk: the only key that can sign never leaves it |
 | the AMI id | the release manager, in the release body, after `release-ami` |
@@ -209,8 +210,8 @@ CI job published anything from it; otherwise it is a bad release.
 ## What v1 supports
 
 - **QEMU** with UEFI firmware (OVMF), x86-64, through `indium-run`:
-  q35 with the Intel IOMMU, VirtIO block and net, the VGA display, HD
-  Audio.
+  q35 with the Intel IOMMU, VirtIO block, net and GPU, HD Audio
+  ([`INSTALL.md`](INSTALL.md)).
 - **AWS EC2** Nitro instances, t3 tested (UEFI boot, NVMe EBS, ENA), in
   `us-west-2`; copy the AMI to another region yourself.
 - **Real hardware is not supported** in v1. Laptops and desktops (SATA,

@@ -421,7 +421,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
 
 all: iso
 
@@ -726,8 +726,8 @@ $(RELEASE_TAR): $(IMAGE_INPUTS)
 # The release: from a clean tree on an indium-v* tag (RELEASE_DEV=1 allows
 # an untagged commit), RELEASE_TAR and the kernel built with ritz1 and no
 # Steven account, packed by tools/indium_build.py into DIST_DIR/indium-<ver>/:
-# the boot disk and its zstd, the loose boot files, manifest.json and
-# SHA256SUMS. The tree is checked before the build, which is long, and again
+# the boot disk and its zstd, the loose boot files, the QEMU launcher
+# (dist/indium-run) and docs/INSTALL.md, manifest.json and SHA256SUMS. The tree is checked before the build, which is long, and again
 # by `pack`.
 DIST_DIR ?= $(CURDIR)/dist
 RELEASE = python3 ./tools/indium_build.py release
@@ -740,7 +740,8 @@ release:
 	python3 ./tools/indium_build.py plan --json > $(RELEASE_PLAN)
 	$(RELEASE) pack --dist $(DIST_DIR) --efi $(BOOTLOADER) --kernel $(KERNEL_ELF) \
 		--initramfs $(RELEASE_TAR) --cmdline '$(CMDLINE_release)' --plan $(RELEASE_PLAN) \
-		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))"
+		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))" \
+		--launcher dist/indium-run --install docs/INSTALL.md
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
 # or off restages harland's starter files.
@@ -1004,6 +1005,38 @@ FDE_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-netdev $(NETDEV) \
 	$(HDA_DEVICES)
 
+# The machine dist/indium-run boots a release disk on (docs/INSTALL.md),
+# from this file's shared words: tools/test_indium_run.py in projects/ritz
+# pins `indium-run --dry-run` to `make print-release-qemu`, word for word.
+# RELEASE_DISK is the release disk, booted under a snapshot unless
+# RELEASE_SNAPSHOT=0 (indium-run's edited copy of it); RELEASE_DATA the data
+# disk. RELEASE_SERIAL=1 puts the console on the terminal instead of a
+# window. RELEASE_SSH_PORT forwards 127.0.0.1:<port> to the guest's sshd.
+RELEASE_DISK ?=
+RELEASE_DATA ?=
+RELEASE_RAM ?= 4G
+RELEASE_CPUS ?= 4
+RELEASE_SERIAL ?= 0
+RELEASE_SNAPSHOT ?= 1
+RELEASE_SSH_PORT ?=
+# A serial console has no screen for the unlock prompt, so its boot keeps
+# a plain data disk: no `first-boot`, and `setup=account` makes the first
+# account on it (docs/FIRST_BOOT.md).
+CMDLINE_release_serial ?= -- mode=login sshd=on setup=account
+RELEASE_LINE = $(if $(filter 1,$(RELEASE_SERIAL)),$(CMDLINE_release_serial),$(CMDLINE_release)$(if $(RELEASE_SSH_PORT), sshd=on))
+RELEASE_NETDEV = user,id=net0$(if $(RELEASE_SSH_PORT),$(comma)hostfwd=tcp:127.0.0.1:$(RELEASE_SSH_PORT)-:22)
+comma := ,
+RELEASE_QEMU = $(QEMU) $(QEMU_ACCEL) -smp $(RELEASE_CPUS) -m $(RELEASE_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
+	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	-drive file=$(RELEASE_DISK),format=raw,if=none,id=boot$(if $(filter 1,$(RELEASE_SNAPSHOT)),$(comma)snapshot=on) \
+	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	-drive file=$(RELEASE_DATA),format=qcow2,if=none,id=storage \
+	-device virtio-blk-pci,drive=storage \
+	-device $(NET_DEV) \
+	-netdev $(RELEASE_NETDEV) \
+	$(HDA_DEVICES) $(call audiodev,$(AUDIO_BACKEND)) \
+	$(if $(filter 1,$(RELEASE_SERIAL)),-display none $(SERIAL_MON),$(PRISM_VIDEO_virtio) -device $(PRISM_KEYBOARD) -device $(PRISM_TABLET) -serial none)
+
 # `make fde-shell FDE_VOLUME=build/fde/storage-test.raw`: boot the encrypted
 # volume, COM1 on this terminal and a window to type the passphrase in
 # (QEMU_DISPLAY overrides it). FDE_VOLUME's own recipe builds a missing
@@ -1038,6 +1071,14 @@ print-shell-qemu:
 
 print-net-dev:
 	@echo $(NET_DEV)
+
+# The release machine's argv, one word per line (indium-run --dry-run's).
+print-release-qemu:
+	@for a in $(RELEASE_QEMU); do echo "$$a"; done
+
+# The boot line indium-run gives the release disk.
+print-release-cmdline:
+	@echo '$(RELEASE_LINE)'
 
 # The command line `make prism` boots: tools/test_prism_boot.sh boots the
 # desktop and its chords on this line, so the gate proves the mode a person

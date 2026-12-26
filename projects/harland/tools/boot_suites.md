@@ -64,6 +64,7 @@ In the gate:
 | `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
 | `test_root_pool_boot.sh` | the root pool's own disk, and a boot without it |
 | `test_setup_boot.sh` | a blank disk's first boot, killed and restarted, then booted again |
+| `indium/tools/test_indium_run_boot.sh` | the release disk a user boots, through the launcher a user runs (`dist/indium-run`, its own machine and boot line), on a blank data disk, rebooted and run again |
 | `test_g2_powercut_boot.sh` | QEMU is killed at random instants, and its disk checked between boots |
 | `test_scrub_boot.sh` | the host damages its disk between boots and under the running guest, and one boot has 256 MiB of memory |
 | `test_desktop_bridge_boot.sh` | a bridged LAN and its DHCP server |
