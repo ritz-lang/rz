@@ -29,11 +29,9 @@ import libnet.error { NetError }
 import libnet.resolve_client { resolve }
 
 import lib.api { ApiError, status_error }
+import lib.api_origin { ApiOrigin }
 import lib.transport { Transport }
 import lib.wire_reply { WireReply, wire_exchange }
-
-const HOST: StrView = "api.anthropic.com"
-const PORT: u16 = 443
 
 # Bound on each connect, read and write. A handshake on a software-emulated
 # CPU needs more than a few seconds.
@@ -91,16 +89,18 @@ fn http_failed(conn: @TlsConn, error: HttpError) -> ApiError
             let why: String = error.describe()
             remote_join("http: ", why.as_view())
 
-# A verified Messages connection. `status` is the HTTP status of the last
-# response, None until one arrives; `reply` is the response being read.
+# A verified Messages connection to `origin`. `status` is the HTTP status
+# of the last response, None until one arrives; `reply` is the response
+# being read.
 pub struct Messages
+    origin: ApiOrigin
     status: Option<i64>
     reply: Option<WireReply<TlsConn>>
 
 impl Messages
     # No connection yet.
-    pub fn new() -> Messages
-        Messages { status: None, reply: None }
+    pub fn new(origin: ApiOrigin) -> Messages
+        Messages { origin: origin, status: None, reply: None }
 
     # The HTTP status of the last response, None when there was none.
     pub fn http_status(self: @Messages) -> Option<i64>
@@ -111,7 +111,7 @@ impl Messages
 impl Transport for Messages
     fn send(self: @&Messages, request: StrView) -> Result<(), ApiError>
         self.reply = None
-        let tls: TlsStream<Pipe> = open_tls()?
+        let tls: TlsStream<Pipe> = open_tls(@self.origin)?
         let conn: TlsConn = TlsConn { tls: tls, failure: None }
         var reply: WireReply<TlsConn> = match wire_exchange(conn, request)
             Ok(r) => r
@@ -202,15 +202,23 @@ fn pick_ip(addrs: @Vec<IpAddr>) -> Option<IpAddr>
         i += 1
     fallback
 
-fn open_tls() -> Result<TlsStream<Pipe>, ApiError>
-    attach()?
-    let addrs: Vec<IpAddr> = match resolve(HOST)
+# The address to dial. An IP literal host is not looked up.
+fn address_of(origin: @ApiOrigin) -> Result<IpAddr, ApiError>
+    match origin.address
+        Some(ip) => return Ok(ip)
+        None => pass
+    let addrs: Vec<IpAddr> = match resolve(origin.host)
         Ok(found) => found
         Err(error) => return Err(lookup_failed(error))
-    let ip: IpAddr = match pick_ip(@addrs)
-        Some(found) => found
-        None => return Err(remote("lookup: no address"))
-    let tcp: BlockingTcp = match BlockingTcp.connect(SocketAddr.new(ip, PORT), Some(TIMEOUT_MS))
+    match pick_ip(@addrs)
+        Some(found) => Ok(found)
+        None => Err(remote("lookup: no address"))
+
+fn open_tls(origin: @ApiOrigin) -> Result<TlsStream<Pipe>, ApiError>
+    attach()?
+    let ip: IpAddr = address_of(origin)?
+    let peer: SocketAddr = SocketAddr.new(ip, origin.port)
+    let tcp: BlockingTcp = match BlockingTcp.connect(peer, Some(TIMEOUT_MS))
         Ok(stream) => stream
         Err(error) => return Err(remote_join("connect: ", net_text(error)))
     let roots: CaStore = match CaStore.load_system()
@@ -218,6 +226,6 @@ fn open_tls() -> Result<TlsStream<Pipe>, ApiError>
         Err(error) =>
             let why: String = error.describe()
             return Err(remote_join("tls certificate store: ", why.as_view()))
-    match tls_stream_connect(Pipe { tcp: tcp }, HOST, roots)
+    match tls_stream_connect(Pipe { tcp: tcp }, origin.host, roots)
         Ok(stream) => Ok(stream)
         Err(error) => Err(tls_failed(error))
