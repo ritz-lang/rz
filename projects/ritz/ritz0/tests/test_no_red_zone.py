@@ -58,7 +58,7 @@ impl Ctr
         self.n
 
 fn leaf(a: i64, i: i64) -> i64
-    var buf: [4]i64
+    var buf: [4]i64 = [0; 4]
     buf[0] = a
     buf[1] = a * 3
     buf[2] = a + 7
@@ -74,7 +74,7 @@ struct Big
     data: [40]i64
 
 fn make_big(x: i64) -> Big
-    var b: Big
+    var b: Big = Big {}
     b.data[39] = x
     b
 

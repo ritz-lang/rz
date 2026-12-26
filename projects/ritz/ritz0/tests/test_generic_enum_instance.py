@@ -91,7 +91,7 @@ RUNS = {
     # An instance only a generic struct's instance names.
     "generic_struct_field": (SLOT + "struct W<T>\n    s: Slot<T>\n    n: i32\n"
                              "fn h<T>(w: W<T>) -> i32\n    w.n\nfn main() -> i32\n"
-                             "    var w: W<i32>\n    w.n = 3\n    h<i32>(w)\n", 3),
+                             "    var w: W<i32> = W<i32> {}\n    w.n = 3\n    h<i32>(w)\n", 3),
     # An instance whose payload is another.
     "nested": (SLOT + "fn f(o: Slot<Slot<i32>>) -> i32\n    match o\n        Full(i) =>\n"
                "            match i\n                Full(v) => v\n                Empty => 3\n"

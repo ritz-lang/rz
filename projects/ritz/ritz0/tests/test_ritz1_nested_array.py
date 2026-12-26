@@ -39,7 +39,7 @@ RUNNABLE = {
     # The ticket's repro, returning 42 instead of 9.
     "repro_local": """\
 pub fn main() -> i32
-    var g: [4][8]u8
+    var g: [4][8]u8 = [ [0; 8]; 4]
     g[1][0] = 42
     let p: *u8 = @g[1][0]
     return *p as i32
@@ -48,7 +48,7 @@ pub fn main() -> i32
     # The value model narrows/widens at the leaf width (u8 here).
     "local_store_load": """\
 pub fn main() -> i32
-    var g: [4][8]u8
+    var g: [4][8]u8 = [ [0; 8]; 4]
     for r in 0..4
         for c in 0..8
             g[r][c] = (r * 10 + c) as u8
@@ -83,7 +83,7 @@ pub fn main() -> i32
     # Non-constant indices, writing through the pointer, read back by index.
     "nonconst_index_write_through": """\
 pub fn main() -> i32
-    var g: [3][5]i32
+    var g: [3][5]i32 = [ [0; 5]; 3]
     for r in 0..3
         for c in 0..5
             g[r][c] = 0
@@ -100,7 +100,7 @@ pub fn main() -> i32
     # Element width: an i64 leaf strides 8 bytes, rows stride 8 * M.
     "i64_stride": """\
 pub fn main() -> i32
-    var g: [2][3]i64
+    var g: [2][3]i64 = [ [0; 3]; 2]
     g[0][2] = 1
     g[1][0] = 41
     let p: *i64 = @g[0][0]
@@ -113,7 +113,7 @@ pub fn main() -> i32
 var gg: [2][3][4]u16
 
 pub fn main() -> i32
-    var g: [2][3][4]i32
+    var g: [2][3][4]i32 = [ [ [0; 4]; 3]; 2]
     var a: i32 = 1
     var b: i32 = 2
     var c: i32 = 3
@@ -133,7 +133,7 @@ pub fn main() -> i32
     # Compound assignment desugars to a load + store on the same element.
     "compound_assign": """\
 pub fn main() -> i32
-    var g: [2][2]i32
+    var g: [2][2]i32 = [ [0; 2]; 2]
     g[0][1] = 0
     g[1][0] = 0
     g[1][1] = 40
@@ -149,7 +149,7 @@ pub fn main() -> i32
 var gg: [4][8]u16
 
 pub fn main() -> i32
-    var g: [4][8]u8
+    var g: [4][8]u8 = [ [0; 8]; 4]
     for r in 0..4
         for c in 0..8
             g[r][c] = (r * 8 + c + 1) as u8
@@ -177,7 +177,7 @@ fn fill(p: *i32, n: i32, v: i32)
         *(p + k) = v
 
 pub fn main() -> i32
-    var g: [3][4]i32
+    var g: [3][4]i32 = [ [0; 4]; 3]
     for r in 0..3
         for c in 0..4
             g[r][c] = 0
@@ -199,7 +199,7 @@ struct P
 var gp: [2][3]P
 
 pub fn main() -> i32
-    var g: [2][3]P
+    var g: [2][3]P = [ [P {}; 3]; 2]
     var i: i32 = 1
     var j: i32 = 2
     g[i][j].x = 30
@@ -219,7 +219,7 @@ struct S
     arr: [4]i32
 
 pub fn main() -> i32
-    var s: S
+    var s: S = S {}
     s.tag = 1
     var i: i32 = 2
     s.arr[2] = 41
@@ -253,7 +253,7 @@ struct M
     tail: i64
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.tag = 1
     s.tail = 20
     for r in 0..2
@@ -285,7 +285,7 @@ struct B
     post: u8
 
 pub fn main() -> i32
-    var b: B
+    var b: B = B {}
     b.pre = 7
     b.post = 9
     for r in 0..4
@@ -322,7 +322,7 @@ fn get(p: *M, i: i32, j: i32) -> i64
     return p.m[i][j]
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.tag = 5
     for r in 0..3
         for c in 0..2
@@ -352,7 +352,7 @@ struct Out
 var go: Out
 
 pub fn main() -> i32
-    var a: Out
+    var a: Out = Out {}
     a.h = 1
     a.b.x = 2
     for i in 0..2
@@ -384,7 +384,7 @@ fn f(x: M) -> i32
     return x.m[1][2] + x.t
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.t = 2
     s.m[1][2] = 40
     var c: M = s
@@ -400,7 +400,7 @@ struct Box<T>
     m: [2][3]u8
 
 pub fn main() -> i32
-    var b: Box<i64>
+    var b: Box<i64> = Box<i64> {}
     b.v = 30
     for i in 0..2
         for j in 0..3
@@ -421,7 +421,7 @@ struct P
     y: i64
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     h.k = 2
     for i in 0..2
         for j in 0..2
@@ -444,7 +444,7 @@ struct M
 var ga: [3]M
 
 pub fn main() -> i32
-    var arr: [2]M
+    var arr: [2]M = [M {}; 2]
     for i in 0..2
         for j in 0..3
             arr[0].m[i][j] = (100 + i * 3 + j) as i32
@@ -481,15 +481,15 @@ fn get(p: *M, i: i32) -> i32
     return p[i].m[1][2]
 
 pub fn main() -> i32
-    var arr: [2]M
+    var arr: [2]M = [M {}; 2]
     put(@arr[0], 1, 30)
     put(@arr[0], 0, 7)
     if arr[0].m[1][2] != 7 or arr[1].m[0][0] != 1
         return 1
-    var g: [2][2]M
+    var g: [2][2]M = [ [M {}; 2]; 2]
     g[1][0].m[1][1] = 4
     g[0][1].m[1][1] = 9
-    var o: O
+    var o: O = O {}
     o.items[1].m[0][2] = 3
     o.items[0].m[0][2] = 8
     if g[0][1].m[1][1] != 9 or o.items[0].m[0][2] != 8
@@ -516,17 +516,17 @@ fn rd(p: *M) -> i32
     return (*p).m[1][2]
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     let p: *M = @s
     (*p).m[1][2] = 20
     (*p).m[1][1] = 3
     (*p).m[1][2] += 10
-    var w: W
+    var w: W = W {}
     w.p = @s
     (*w.p).m[0][2] = 2
     if s.m[1][2] != 30 or s.m[1][1] != 3 or s.m[0][2] != 2
         return 1
-    var na: [2]N
+    var na: [2]N = [N {}; 2]
     na[1].b.m[1][0] = 5
     na[0].b.m[1][0] = 9
     if na[0].b.m[1][0] != 9
@@ -545,15 +545,15 @@ struct H
     pp: **M
 
 pub fn main() -> i32
-    var a: M
-    var b: M
+    var a: M = M {}
+    var b: M = M {}
     a.m[1][2] = 20
-    var ap: [2]*M
+    var ap: [2]*M = [null; 2]
     ap[0] = @a
     ap[1] = @b
     ap[1].m[0][1] = 12
     ap[0].m[0][1] = 1
-    var h: H
+    var h: H = H {}
     h.pp = @ap[0]
     h.pp[1].m[1][0] = 3
     if a.m[1][2] != 20 or b.m[0][1] != 12 or a.m[0][1] != 1 or b.m[1][0] != 3
@@ -574,7 +574,7 @@ struct M
 var gp: *M
 
 pub fn main() -> i32
-    var a: M
+    var a: M = M {}
     a.u = 7
     gp = @a
     (*gp).t = 40
@@ -595,8 +595,8 @@ fn shadow(q: *M) -> i32
     return (*q).t
 
 pub fn main() -> i32
-    var a: M
-    var b: M
+    var a: M = M {}
+    var b: M = M {}
     a.nx = @b
     b.t = 1
     gp = @a
@@ -619,8 +619,8 @@ struct M
     m: [2][3]i32
 
 pub fn main() -> i32
-    var s: M
-    var arr: [2]M
+    var s: M = M {}
+    var arr: [2]M = [M {}; 2]
     let p: *M = @s
     if sizeof(arr[1].m) != 24 or sizeof((*p).m) != 24
         return 1
@@ -637,8 +637,8 @@ struct P
     c: i16
 
 pub fn main() -> i32
-    var g: [2][2]P
-    var h: [2][2][2]P
+    var g: [2][2]P = [ [P {}; 2]; 2]
+    var h: [2][2][2]P = [ [ [P {}; 2]; 2]; 2]
     for i in 0..2
         for j in 0..2
             g[i][j].a = 1
@@ -695,7 +695,7 @@ fn put(p: *M, q: P)
     (*p).m[0][2] = q
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.t = 1
     s.u = 2
     for i in 0..2
@@ -722,7 +722,7 @@ struct W<T>
     a: [2][3]P<T>
 
 pub fn main() -> i32
-    var w: W<i64>
+    var w: W<i64> = W<i64> {}
     w.a[1][1].v = 5
     var q: P<i64>
     q.v = 1099511627776
@@ -784,8 +784,8 @@ struct P
     c: i16
 
 pub fn main() -> i32
-    var g: [3][2]P
-    var h: [2][2][2]P
+    var g: [3][2]P = [ [P {}; 2]; 3]
+    var h: [2][2][2]P = [ [ [P {}; 2]; 2]; 2]
     for i in 0..3
         for j in 0..2
             g[i][j].a = (i * 2 + j) as u8
@@ -837,7 +837,7 @@ fn get(p: *M) -> P
     return (*p).m[1][2]
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.t = 1
     s.u = 2
     s.m[1][2].a = 11
@@ -870,13 +870,13 @@ fn take(p: P, k: i32) -> i32
     return p.a * k + (p.b as i32)
 
 pub fn main() -> i32
-    var g: [2][2]P
+    var g: [2][2]P = [ [P {}; 2]; 2]
     g[1][0].a = 10
     g[1][0].b = 2
     g[0][1].a = 1
     g[0][1].b = 3
     g[0][1].bump(1)
-    var s: M
+    var s: M = M {}
     s.m[1][2].a = 1
     s.m[1][2].b = 0
     let pm: *M = @s
@@ -893,7 +893,7 @@ struct W<T>
     a: [2][3]P<T>
 
 pub fn main() -> i32
-    var w: W<i64>
+    var w: W<i64> = W<i64> {}
     w.a[1][1].v = 1099511627776
     w.a[1][1].k = 40
     w.a[0][2] = w.a[1][1]
@@ -939,7 +939,7 @@ pub fn main() -> i32
     # r[0] 6i + 2j (0 + 2 + 4 + 6 + 8 + 10): 46 over 6 inner trips.
     "for_in": """\
 pub fn main() -> i32
-    var g: [2][3][2]u8
+    var g: [2][3][2]u8 = [ [ [0; 2]; 3]; 2]
     for i in 0..2
         for j in 0..3
             for k in 0..2
@@ -968,7 +968,7 @@ fn get(p: *[2][3]i32, i: i32, j: i32) -> i32
     return (*p)[i][j]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
@@ -1002,7 +1002,7 @@ fn get(s: *S, i: i32, j: i32) -> i32
     return s.p[i][j]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = (i * 3 + j) as i32
@@ -1053,7 +1053,7 @@ fn whole() -> *[2][3]i32
     return @GA
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
@@ -1077,7 +1077,7 @@ fn set(pp: **[2][3]i32, v: i32)
     (*pp)[1][1] = v
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
@@ -1109,7 +1109,7 @@ fn mk() -> *[2][3]i32
     return @GA
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = (i * 3 + j) as i32
@@ -1148,7 +1148,7 @@ fn write(p: *[2][3]i32)
     (*m)[0][1] = 7
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
@@ -1162,13 +1162,13 @@ pub fn main() -> i32
     # ... an array of them, `a[k][i][j]` element (i, j) of the k-th plane ...
     "pointee_array_elem": """\
 pub fn main() -> i32
-    var g: [2][3]i32
-    var h: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
+    var h: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
             h[i][j] = 0
-    var a: [2]*[2][3]i32
+    var a: [2]*[2][3]i32 = [null; 2]
     a[0] = @g
     a[1] = @h
     a[0][1][2] = 30
@@ -1189,7 +1189,7 @@ fn retarget(p:& *[2][3]i32)
     p[0][1] = 7
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = 0
@@ -1203,7 +1203,7 @@ pub fn main() -> i32
     # ... a cast to one, inferred and typed ...
     "pointee_cast": """\
 pub fn main() -> i32
-    var g: [6]i32
+    var g: [6]i32 = [0; 6]
     for i in 0..6
         g[i] = i as i32
     let p = @g as *[2][3]i32
@@ -1244,7 +1244,7 @@ pub fn main() -> i32
 """,
     "pointee_deref_copy_step": """\
 pub fn main() -> i32
-    var g: [2][2][3]i32
+    var g: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     for i in 0..2
         for j in 0..2
             for k in 0..3
@@ -1259,11 +1259,11 @@ pub fn main() -> i32
 var GH: [2][3]i32
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = (i * 3 + j) as i32
-    var h: [2][3]i32
+    var h: [2][3]i32 = [ [0; 3]; 2]
     let p: *[2][3]i32 = @g
     h = *p
     GH = *p
@@ -1285,7 +1285,7 @@ fn setp(q: *[2][2]P, i: i32, v: i32)
     (*q)[i][0].b = 7
 
 pub fn main() -> i32
-    var g: [2][3][4]u8
+    var g: [2][3][4]u8 = [ [ [0; 4]; 3]; 2]
     for i in 0..2
         for j in 0..3
             for k in 0..4
@@ -1294,7 +1294,7 @@ pub fn main() -> i32
     var t: i32 = (p[1][2][3] as i32) + ((*p)[0][1][2] as i32)
     if t != 29
         return 1
-    var ps: [2][2]P
+    var ps: [2][2]P = [ [P {}; 2]; 2]
     setp(@ps, 1, 30)
     setp(@ps, 0, 1)
     if ps[0][1].a != 1 or ps[1][0].b != 7 or ps[0][0].b != 7
@@ -1311,11 +1311,11 @@ pub fn main() -> i32
 type PA = *[4]i32
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     g[1][2] = 30
     var a4: [4]i32 = [0, 0, 0, 0]
     let p: *[2][3]i32 = @g
-    var b: PA
+    var b: PA = null
     b = @a4
     b[1] = 7
     b[3] = 5
@@ -1325,7 +1325,7 @@ pub fn main() -> i32
 """,
     "pointee_step": """\
 pub fn main() -> i32
-    var g: [2][2][3]i32
+    var g: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     g[1][1][2] = 40
     g[1][0][0] = 2
     let p: *[2][3]i32 = @g[0]
@@ -1348,7 +1348,7 @@ fn twice(a: [2][3]i32) -> i32
     return sum(a) + a[1][2]
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = (i * 3 + j) as i32
@@ -1370,12 +1370,12 @@ fn pb(ps: [2][2]P) -> i32
     return ps[1][0].a + (ps[0][1].b as i32)
 
 pub fn main() -> i32
-    var g: [2][3][4]u8
+    var g: [2][3][4]u8 = [ [ [0; 4]; 3]; 2]
     for i in 0..2
         for j in 0..3
             for k in 0..4
                 g[i][j][k] = (i * 12 + j * 4 + k) as u8
-    var ps: [2][2]P
+    var ps: [2][2]P = [ [P {}; 2]; 2]
     ps[1][0].a = 3
     ps[0][1].b = 9
     if cell(g, 1, 2, 3) != 23 or cell(g, 0, 1, 2) != 6
@@ -1386,7 +1386,7 @@ pub fn main() -> i32
     # local back, and an annotated `var`, an inferred `let` and a param take it.
     "return_by_value": """\
 fn mk(k: i32) -> [2][3]i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     for i in 0..2
         for j in 0..3
             g[i][j] = (k * (i * 3 + j)) as i32
@@ -1407,7 +1407,7 @@ pub fn main() -> i32
     # `ptr sret` out, as a 1-D one is; both still copies.
     "by_value_large": """\
 fn mk(k: i32) -> [16][32]i32
-    var g: [16][32]i32
+    var g: [16][32]i32 = [ [0; 32]; 16]
     for i in 0..16
         for j in 0..32
             g[i][j] = (k * (i * 32 + j)) as i32
@@ -1464,7 +1464,7 @@ struct Box<T>
     k: i32
 
 pub fn main() -> i32
-    var b: Box<[2][3]u8>
+    var b: Box<[2][3]u8> = Box<[2][3]u8> {}
     for i in 0..2
         for j in 0..3
             b.v[i][j] = (i * 3 + j) as u8
@@ -1498,11 +1498,11 @@ fn corner<T>(a: [2][3]T) -> T
     return a[1][2]
 
 pub fn main() -> i32
-    var b: Box<[2][3]u8>
+    var b: Box<[2][3]u8> = Box<[2][3]u8> {}
     b.v[1][2] = 7
-    var c: Box<[2][2]P>
+    var c: Box<[2][2]P> = Box<[2][2]P> {}
     c.v[1][0].a = 5
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     g[1][2] = 10
     g[0][1] = 3
     let h = id<[2][3]i32>(g)
@@ -1581,7 +1581,7 @@ FAIL_CLOSED = {
     # as ritz0 refuses it.
     "pointee_shape_mismatch": ("""\
 pub fn main() -> i32
-    var g: [2][4]i32
+    var g: [2][4]i32 = [ [0; 4]; 2]
     let p: *[2][3]i32 = @g
     return 0
 """, ":3:", "a reference to one type doesn't fit a reference to another"),
@@ -1590,7 +1590,7 @@ fn f(p: *[2][3]i32) -> i32
     return p[1][2]
 
 pub fn main() -> i32
-    var g: [6]i32
+    var g: [6]i32 = [0; 6]
     return f(@g)
 """, ":6:", "a reference to one type doesn't fit a reference to another"),
     # `let c = *p` copies, but not move-only elements out from
@@ -1647,7 +1647,7 @@ fn take(p: i64) -> i32
     return 0
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     return take(s.m[1] as i64)
 """, ":9:", "a whole array is not a value here"),
     "field_row_assign": ("""\
@@ -1655,7 +1655,7 @@ struct M
     m: [2][3]u8
 
 pub fn main() -> i32
-    var s: M
+    var s: M = M {}
     s.m[1] = 0
     return 0
 """, ":6:", "cannot store i64 to [3]u8"),
@@ -1714,12 +1714,12 @@ fn take(p: i64) -> i32
     return 0
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     return take(g[1] as i64)
 """, ":6:", "a whole array is not a value here"),
     "name_assign_local": ("""\
 pub fn main() -> i32
-    var g: [2][3]u8
+    var g: [2][3]u8 = [ [0; 3]; 2]
     g = 0
     return 0
 """, ":3:", "cannot assign to `g`: cannot store i64 to [2][3]u8"),
@@ -1733,7 +1733,7 @@ pub fn main() -> i32
     # A row store is lowered (test_ritz1_parity_emit_gaps.py); a scalar is no row.
     "row_assign": ("""\
 pub fn main() -> i32
-    var g: [2][3]u8
+    var g: [2][3]u8 = [ [0; 3]; 2]
     g[1] = 0
     return 0
 """, ":3:", "cannot store i64 to [3]u8"),
@@ -1743,7 +1743,7 @@ struct P
     a: i32
 
 pub fn main() -> i32
-    var g: [2][2]P
+    var g: [2][2]P = [ [P {}; 2]; 2]
     g[1][1].a = 3
     return g[1][1]
 """, ":7:", "the fn returns `i32`, but this is struct `P`"),
@@ -1769,7 +1769,7 @@ fn f(a: [2][3]i32) -> i32
     return a[1][2]
 
 pub fn main() -> i32
-    var g: [3][2]i32
+    var g: [3][2]i32 = [ [0; 2]; 3]
     return f(g)
 """, ":6:", "an array only fits a slot of the same element type"),
     "param_leaf_mismatch": ("""\
@@ -1777,7 +1777,7 @@ fn f(a: [2][3]u8) -> i32
     return 0
 
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     return f(g)
 """, ":6:", "an array only fits a slot of the same element type"),
     "param_not_an_array": ("""\
@@ -1789,7 +1789,7 @@ pub fn main() -> i32
 """, ":5:", "parameter `a` is declared `[2][3]i32` but its argument is a `i64`"),
     "return_shape_mismatch": ("""\
 fn mk() -> [2][3]i32
-    var g: [3][2]i32
+    var g: [3][2]i32 = [ [0; 2]; 3]
     return g
 
 pub fn main() -> i32
@@ -1797,8 +1797,8 @@ pub fn main() -> i32
 """, ":3:", "an array only fits a slot of the same element type"),
     "whole_assign_shape_mismatch": ("""\
 pub fn main() -> i32
-    var g: [2][3]i32
-    var h: [3][2]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
+    var h: [3][2]i32 = [ [0; 2]; 3]
     g = h
     return 0
 """, ":4:", "an array only fits a slot of the same element type"),
@@ -1822,7 +1822,7 @@ fn take(a: i64) -> i32
     return 0
 
 pub fn main() -> i32
-    var g: [2][3]u8
+    var g: [2][3]u8 = [ [0; 3]; 2]
     g[0][0] = 1
     return take(g)
 """, ":7:", "parameter `a` is declared `i64` but its argument is a `[2][3]u8`"),
@@ -1895,7 +1895,7 @@ def test_ritz1_nested_array_field_layout(ritz1_bin, tmp_path):
     program = (
         "type Grid = [4][4]u8\n\n"
         "struct M\n    tag: i32\n    m: [2][3]i32\n    g: Grid\n\n"
-        "pub fn main() -> i32\n    var s: M\n    s.tag = 0\n    return s.tag\n"
+        "pub fn main() -> i32\n    var s: M = M {}\n    s.tag = 0\n    return s.tag\n"
     )
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "field_layout", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
@@ -1910,7 +1910,7 @@ def test_ritz1_nested_array_field_struct_leaf_order(ritz1_bin, tmp_path):
     program = (
         "struct H\n    k: i32\n    m: [2][2]P\n\n"
         "struct P\n    x: i32\n    y: i64\n\n"
-        "pub fn main() -> i32\n    var h: H\n    h.k = 0\n    return h.k\n"
+        "pub fn main() -> i32\n    var h: H = H {}\n    h.k = 0\n    return h.k\n"
     )
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "leaf_order", program)
     assert comp.returncode == 0, comp.stderr[-2000:]

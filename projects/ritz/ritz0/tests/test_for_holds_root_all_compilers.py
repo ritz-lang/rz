@@ -48,7 +48,7 @@ fn lend_vs(v:& Vec<H>)
 
 pub fn main() -> i32
     var vs: Vec<H> = vec_new<H>()
-    var h: H
+    var h: H = H {}
     h.a[0] = 1
     h.a[1] = 2
     h.a[2] = 3
@@ -85,7 +85,7 @@ CONFLICTS = {
                   "    for v in s.vs[0].a\n        s.vs.push(h)\n    return n\n",
                   f"{L + 2}:9", _msg("s.vs", "s.vs")),
     # An index into a pointer holds the pointer.
-    "pointer": (PRELUDE + "    var hs: [2]H\n    var p: *H = @hs[0]\n"
+    "pointer": (PRELUDE + "    var hs: [2]H = [H {}; 2]\n    var p: *H = @hs[0]\n"
                 "    for v in p[0].a\n        p = @hs[1]\n    return n\n",
                 f"{L + 2}:9", _msg("p", "p", "assign")),
 }
@@ -104,7 +104,7 @@ LEGAL = {
     # Array-rooted paths hold nothing.
     "array_field": (_loop("h.a", "        h.a[2] = 50\n        n = n + v\n"), 53),
     # An index into an array: the storage can't move, so even the root is free.
-    "array_index": (PRELUDE + "    var hs: [2]H\n    hs[0] = h\n    var gs: [2]H\n    gs[0] = h\n"
+    "array_index": (PRELUDE + "    var hs: [2]H = [H {}; 2]\n    hs[0] = h\n    var gs: [2]H = [H {}; 2]\n    gs[0] = h\n"
                     "    gs[0].a[1] = 9\n    for v in hs[0].a\n        hs = gs\n        n = n + v\n"
                     "    return n\n", 13),
     # The loan ends with the loop.

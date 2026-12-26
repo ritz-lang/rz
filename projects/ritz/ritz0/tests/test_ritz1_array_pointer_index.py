@@ -38,6 +38,7 @@ import test_table_rows as table_rows
 from test_borrow_param_ref_field import _compile, _run
 from test_ref_into_value import _batch_build, _batch_compile
 from test_table_rows import Refused, Row, Run
+from zero_init import zero
 
 pytestmark = pytest.mark.integration
 
@@ -104,7 +105,7 @@ fn read_var{n}(p: {kind}[{n}]{ty}, i: i32) -> {ty}
     return p[i]
 """
     main = f"""\
-    var a{n}: [{n}]{ty}
+    var a{n}: [{n}]{ty} = {zero(f"[{n}]{ty}")}
     var k{n}: i32 = 0
     while k{n} < {n}
         a{n}[k{n}] = {fill}
@@ -142,11 +143,11 @@ READS = {
     "infer_from_by_value": "fn f(a: [3]i32) -> i32\n    let p = @a\n    return p[1]\n\n" + _a("    return f(a)\n"),
     "infer_from_global": "var g: [3]i32\n\npub fn main() -> i32\n    g[1] = 20\n    let p = @g\n    return p[1]\n",
     "infer_mut_from_global": "var g: [3]i32\n\npub fn main() -> i32\n    g[1] = 20\n    let p = @&g\n    return p[1]\n",
-    "infer_from_field": "struct H\n    a: [3]i32\n\npub fn main() -> i32\n    var h: H\n    h.a[1] = 20\n    let p = @h.a\n    return p[1]\n",
+    "infer_from_field": "struct H\n    a: [3]i32\n\npub fn main() -> i32\n    var h: H = H {}\n    h.a[1] = 20\n    let p = @h.a\n    return p[1]\n",
     "infer_in_a_loop": "pub fn main() -> i32\n    var a: [3]i32 = [5, 7, 8]\n    var i: i32 = 0\n    var t: i32 = 0\n    while i < 3\n        let p = @a\n        t = t + p[i]\n        i = i + 1\n    return t\n",
     "reassigned": _a("    var b: [3]i32 = [1, 20, 3]\n    var p: *[3]i32 = @a\n    p = @b\n    return p[1]\n"),
     "method": "struct S\n    x: i32\n\nimpl S\n    fn get(self, p: *[3]i32) -> i32\n        return p[1]\n\n"
-              + _a("    var s: S\n    return s.get(@a)\n"),
+              + _a("    var s: S = S {}\n    return s.get(@a)\n"),
     "generic_pointer": "fn f<T>(p: *[3]T) -> T\n    return p[1]\n\n" + _a("    return f<i32>(@a)\n"),
     "generic_reference": "fn f<T>(p: @[3]T) -> T\n    return p[1]\n\n" + _a("    return f<i32>(@a)\n"),
     "generic_mut_reference": "fn f<T>(p: @&[3]T) -> T\n    return p[1]\n\n" + _a("    return f<i32>(@&a)\n"),
@@ -167,9 +168,9 @@ READS = {
     "float_let": "fn f(p: @[3]f32) -> i32\n    let x: f32 = p[1]\n    return x as i32\n\n"
                  "pub fn main() -> i32\n    var a: [3]f32 = [1.0, 20.5, 0.5]\n    return f(@a)\n",
     "bool_condition": "fn f(p: *[3]bool) -> i32\n    if p[1]\n        return 20\n    return 1\n\n"
-                      "pub fn main() -> i32\n    var a: [3]bool\n    a[1] = true\n    return f(@a)\n",
+                      "pub fn main() -> i32\n    var a: [3]bool = [false; 3]\n    a[1] = true\n    return f(@a)\n",
     "struct_element_field": "struct S\n    x: i32\n    y: i64\n\nfn f(p: *[3]S) -> i32\n    return p[1].x\n\n"
-                            "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 20\n    a[2].x = 9\n    return f(@a)\n",
+                            "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 20\n    a[2].x = 9\n    return f(@a)\n",
     "deref_copies_the_whole_array": "fn f(p: *[3]i32) -> i32\n    var b: [3]i32 = *p\n    return b[1]\n\n" + _a("    return f(@a)\n"),
     "deref_store_is_the_way_to_store": "fn f(p: *[3]i32)\n    var b: [3]i32 = [1, 20, 3]\n    *p = b\n\n" + _a("    f(@a)\n    return a[1]\n"),
 }
@@ -206,7 +207,7 @@ INFERRED_STAYS_A_POINTER = {
 MUT_INTO_SHARED = {
     "param": "fn g(p: @[3]i32) -> i32\n    return p[1]\n\n" + _a("    let p = @&a\n    return g(p)\n"),
     "copy": "fn g(p: @[3]i32) -> i32\n    return p[1]\n\n" + _a("    let p = @&a\n    let q = p\n    return g(q)\n"),
-    "method": "struct W\n    v: i32\n\nimpl W\n    fn m(self:& W, q: @[3]i32) -> i32\n        return q[1]\n\n" + _a("    let p = @&a\n    var w: W\n    w.v = 0\n    return w.m(p)\n"),
+    "method": "struct W\n    v: i32\n\nimpl W\n    fn m(self:& W, q: @[3]i32) -> i32\n        return q[1]\n\n" + _a("    let p = @&a\n    var w: W = W {}\n    w.v = 0\n    return w.m(p)\n"),
     "annotated": "fn g(p: @[3]i32) -> i32\n    return p[1]\n\n" + _a("    let p: @&[3]i32 = @&a\n    return g(p)\n"),
     "from_param": "fn g(p: @[3]i32) -> i32\n    return p[1]\n\nfn f(p: @&[3]i32) -> i32\n    return g(p)\n\n"
                   + _a("    return f(@&a)\n"),
@@ -229,7 +230,7 @@ fn at{n}(p: {kind}[{n}]{ty}, i: i32) -> {ty}
     return *q
 """
     main = f"""\
-    var r{n}: R{n}
+    var r{n}: R{n} = R{n} {{}}
     var k{n}: i32 = 0
     while k{n} < {n}
         r{n}.a[k{n}] = {fill}
@@ -277,7 +278,7 @@ fn f(p: {kind}[3]{ty}, i: i32, v: {ty})
     {stmt}
 
 pub fn main() -> i32
-    var a: [3]{ty}
+    var a: [3]{ty} = {zero(f'[3]{ty}')}
     a[0] = 1 as {ty}
     a[1] = 1 as {ty}
     a[2] = 1 as {ty}
@@ -306,7 +307,7 @@ STORES = {
            "pub fn main() -> i32\n    var a: [3]i32 = [0, 0, 0]\n    var b: [3]i64 = [0, 0, 0]\n    f(@a, @b)\n"
            "    return a[1] + a[2] + b[1] as i32\n",
     "method": "struct W\n    v: i32\n\nimpl W\n    fn put(self, p: *[3]i32)\n        p[1] = 7\n\n"
-              + _a("    var w: W\n    w.v = 0\n    w.put(@a)\n    return a[1] + 13\n"),
+              + _a("    var w: W = W {}\n    w.v = 0\n    w.put(@a)\n    return a[1] + 13\n"),
 }
 for _kind in WRITABLE:
     _spelled, _addr = KINDS[_kind]
@@ -353,7 +354,7 @@ fn f(p: *[3]i32) -> i32
     return *q
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[0][1] = 2
     a[1][0] = 4
     return f(@a[0])
@@ -364,7 +365,7 @@ fn f(p: *[3]i32)
     p[1] = b
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[0][1] = 7
     a[1][0] = 9
     f(@a[0])
@@ -406,7 +407,7 @@ fn f(p: {spelled}[3]{t}) -> i32
 {body}    return {ret}
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {{}}
     var k: i32 = 0
     while k < 3
         h.a[k].x = k + 4
@@ -427,14 +428,14 @@ STRUCT_READS = {
     "field_address": ("    let q: *i32 = @p[2].x\n", "*q", 6),
     "by_value": ("    let s = g(p[0])\n", "s", 4),
     "copy": ("    let s: {t} = p[1]\n", "s.x * 10 + s.y as i32", 56),
-    "assigned": ("    var s: {t}\n    s = p[2]\n", "s.x", 6),
+    "assigned": ("    var s: {t} = {t} {}\n    s = p[2]\n", "s.x", 6),
     "element_address": ("    let q: *{t} = @p[1]\n", "q.x", 5),
 }
 STRUCT_WRITES = {
     "field_store": ("    p[1].x = 7\n", "p[1].x + p[0].x + p[2].x", 17),
     "field_compound": ("    p[1].y += 3\n", "p[1].y as i32", 9),
     "field_mut_address": ("    let q: @&i32 = @&p[2].x\n    *q = 1\n", "p[2].x + p[1].x", 6),
-    "element_store": ("    var s: {t}\n    s.x = 9\n    s.y = 2\n    p[1] = s\n", "p[1].x + p[1].y as i32 + p[2].x", 17),
+    "element_store": ("    var s: {t} = {t} {}\n    s.x = 9\n    s.y = 2\n    p[1] = s\n", "p[1].x + p[1].y as i32 + p[2].x", 17),
     "element_from_element": ("    p[0] = p[2]\n", "p[0].x * 10 + p[0].y as i32", 67),
 }
 
@@ -452,7 +453,7 @@ ROWS = {
 # `as *i32` can't make a pointer: Sema says so before the emitter's limit, in
 # ritz0's words at ritz0's place.
 ROW_AS_POINTER = ("fn f(p: @[2][3]i32) -> i32\n    let r: *i32 = p[1] as *i32\n    return r[2]\n\n"
-                  "pub fn main() -> i32\n    var a: [2][3]i32\n    a[1][2] = 6\n    return f(@a)\n")
+                  "pub fn main() -> i32\n    var a: [2][3]i32 = [ [0; 3]; 2]\n    a[1][2] = 6\n    return f(@a)\n")
 
 
 # `p[i]` over a pointer to an array of pointers is element i, a pointer (LARB R9,
@@ -464,13 +465,13 @@ ROW_AS_POINTER = ("fn f(p: @[2][3]i32) -> i32\n    let r: *i32 = p[1] as *i32\n 
 # answers 72 and a read of x[0], x[1] answers 13 when the elements are swapped.
 _PTRS = """
 pub fn main() -> i32
-    var x: [2]{t}
-    var y: [2]{t}
+    var x: [2]{t} = [0; 2]
+    var y: [2]{t} = [0; 2]
     x[0] = 1
     x[1] = 2
     y[0] = 4
     y[1] = 4
-    var a: [2]*{t}
+    var a: [2]*{t} = [null; 2]
     a[0] = @x[1]
     a[1] = @x[0]
     return f({addr}a) + (x[0] * 10 + x[1]) as i32 + (y[0] + y[1]) as i32 - 8
@@ -506,14 +507,14 @@ _SP = """struct S
 fn f(p: {k}[2]*S) -> i32
 {body}
 pub fn main() -> i32
-    var s: [2]S
-    var t: [2]S
+    var s: [2]S = [S {{}}; 2]
+    var t: [2]S = [S {{}}; 2]
     s[0].x = 1
     s[0].y = 2
     s[1].x = 3
     s[1].y = 4
     t[0].x = 5
-    var a: [2]*S
+    var a: [2]*S = [null; 2]
     a[0] = @s[1]
     a[1] = @s[0]
     return f({addr}a) + s[0].x * 10 + s[0].y + t[0].x - 5
@@ -532,7 +533,7 @@ for _kind in ("pointer", "reference", "mut_reference"):
 _PMAIN = _PTRS.replace("    return f({addr}a)", "{setup}    return f({arg})")
 for _t in ("i16", "i32"):
     for _base, _decl, _setup, _arg, _b in (
-            ("field", "struct H\n    r: *[2]*{t}\n\nfn f(h: *H) -> i32\n", "    var h: H\n    h.r = @a\n", "@h", "h.r"),
+            ("field", "struct H\n    r: *[2]*{t}\n\nfn f(h: *H) -> i32\n", "    var h: H = H {}\n    h.r = @a\n", "@h", "h.r"),
             ("global", "var g: *[2]*{t}\n\nfn f(z: i32) -> i32\n", "    g = @a\n", "0", "g"),
             ("call", "fn h(p: *[2]*{t}) -> *[2]*{t}\n    return p\n\nfn f(p: *[2]*{t}) -> i32\n", "", "@a", "h(p)")):
         for _form, _body, _want in (("deref_store", "    *B[1] = 7\n    return 0\n", 72),
@@ -547,7 +548,7 @@ for _t in ("i16", "i32"):
 # The rest put a struct where a number goes.  ritz0 refuses them or fails at clang;
 # ritz1 keeps the located refusal, since `*(p# + i)` there failed at clang.
 _S = "struct S\n    x: i32\n    y: i64\n\n"
-_SMAIN = "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    a[1].y = 6\n    return f(@a) as i32\n"
+_SMAIN = "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    a[1].y = 6\n    return f(@a) as i32\n"
 _SMUT = _SMAIN.replace("f(@a)", "f(@&a)")
 STRUCT_COPIES = {
     "by_value": _S + "fn f(p: *[3]S) -> i32\n    let s: S = p[1]\n    return s.x\n\n" + _SMAIN,
@@ -564,18 +565,18 @@ STRUCT_COPIES = {
     + _SMAIN.replace("f(@a)", "f(@a[1])"),
     # `return a[1]` from a `-> S` fn, on a `[3]S` itself, is a copy
     # too, beside the integer uses WHOLE_STRUCT_ELEMENT refuses.
-    "returned_local": _S + "fn f() -> S\n    var a: [3]S\n    a[1].x = 5\n    return a[1]\n\n"
+    "returned_local": _S + "fn f() -> S\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    return a[1]\n\n"
     + "pub fn main() -> i32\n    let s = f()\n    return s.x\n",
     "returned_global": _S + "var G: [3]S\n\nfn f() -> S\n    return G[1]\n\n"
     + "pub fn main() -> i32\n    G[1].x = 5\n    let s = f()\n    return s.x\n",
-    "returned_field": _S + "struct H\n    cs: [3]S\n\nfn f() -> S\n    var h: H\n    h.cs[1].x = 5\n    return h.cs[1]\n\n"
+    "returned_field": _S + "struct H\n    cs: [3]S\n\nfn f() -> S\n    var h: H = H {}\n    h.cs[1].x = 5\n    return h.cs[1]\n\n"
     + "pub fn main() -> i32\n    let s = f()\n    return s.x\n",
     # A `-> S` tail is a copy into the return slot, as `return` is.
     # ritz1 refused `p[1]` there, fn or method, as a struct in an integer slot.
     "tail_pointer_element": _S + "fn f(q: *S) -> S\n    q[1]\n\n"
-    + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    let s = f(@a[0])\n    return s.x\n",
+    + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    let s = f(@a[0])\n    return s.x\n",
     "tail_pointer_element_method": _S + "struct H\n    k: i32\n\nimpl H\n    fn f(self: @H, q: *S) -> S\n        q[1]\n\n"
-    + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    var h: H\n    let s = h.f(@a[0])\n    return s.x\n",
+    + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    var h: H = H {}\n    let s = h.f(@a[0])\n    return s.x\n",
 }
 
 
@@ -586,33 +587,33 @@ WHOLE_STRUCT_ELEMENT = {
     "compared": _S + "fn f(p: @[3]S) -> i64\n    if p[1] == 5\n        return 1\n    return 0\n\n" + _SMAIN,
     "added": _S + "fn f(p: *[3]S) -> i64\n    return p[1] + 1\n\n" + _SMAIN,
     "mut_reference": _S + "fn f(p: @&[3]S) -> i64\n    return p[1] as i64\n\n" + _SMUT,
-    "variable_index": _S + "fn f(p: *[3]S, i: i32) -> i64\n    return p[i] as i64\n\npub fn main() -> i32\n    var a: [3]S\n    return f(@a, 1) as i32\n",
+    "variable_index": _S + "fn f(p: *[3]S, i: i32) -> i64\n    return p[i] as i64\n\npub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    return f(@a, 1) as i32\n",
     "inferred_copy": _S + "fn f(p: *[3]S) -> i64\n    let q = p\n    return q[1] as i64\n\n" + _SMAIN,
     "inferred_copy_of_reference": _S + "fn f(p: @[3]S) -> i64\n    let q = p\n    return q[1] as i64\n\n" + _SMAIN,
     "inferred_copy_of_mut_reference": _S + "fn f(p: @&[3]S) -> i64\n    let q = p\n    return q[1] as i64\n\n" + _SMUT,
     "inferred_var_copy": _S + "fn f(p: @[3]S) -> i64\n    var q = p\n    return q[1] as i64\n\n" + _SMAIN,
-    "inferred_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    let p = @a\n    return p[1] as i32\n",
-    "inferred_mut_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    let p = @&a\n    return p[1] as i32\n",
+    "inferred_local": _S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    let p = @a\n    return p[1] as i32\n",
+    "inferred_mut_local": _S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    let p = @&a\n    return p[1] as i32\n",
     # `@&a` into the `:&`: `@a` is refused first, on Sema.
     "inferred_borrow": _S + "fn f(a:& [3]S) -> i64\n    let p = @a\n    return p[1] as i64\n\n" + _SMUT,
     "inferred_global": _S + "var G: [3]S\n\npub fn main() -> i32\n    let p = @G\n    return p[1] as i32\n",
-    "inferred_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H\n    let p = @h.cs\n    return p[1] as i32\n",
+    "inferred_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H = H {}\n    let p = @h.cs\n    return p[1] as i32\n",
     # `let n: i64 = a[1]` on a `[3]S` itself (local, global, field) is
     # declared i64; the `let r = a[1]` copy must not retype it as %S.
-    "let_integer_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    let n: i64 = a[1]\n    return n as i32\n",
+    "let_integer_local": _S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    let n: i64 = a[1]\n    return n as i32\n",
     "let_integer_global": _S + "var G: [3]S\n\npub fn main() -> i32\n    let n: i64 = G[1]\n    return n as i32\n",
-    "let_integer_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H\n    let n: i64 = h.cs[1]\n    return n as i32\n",
+    "let_integer_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H = H {}\n    let n: i64 = h.cs[1]\n    return n as i32\n",
     # `(*r)[1]` through a `**S` loads the `%S`, a copy only.
     "returned_deref_pointer": _S + "fn f(r: **S) -> i64\n    return (*r)[1]\n\n"
-    + "pub fn main() -> i32\n    var a: [3]S\n    var p: *S = @a[0]\n    return f(@p) as i32\n",
+    + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    var p: *S = @a[0]\n    return f(@p) as i32\n",
 }
 # Every other integer use of `a[1]` on a `[3]S` itself.  ritz1 loaded
 # a `%S` and clang refused the IR, unlocated.  ritz0 refuses `+`, `=`,
 # `as` and `return` too (test_ritz0_refuses_a_struct_as_an_integer).
 _DIRECT_BASES = {
-    "local": ("", "    var a: [3]S\n", "a"),
+    "local": ("", "    var a: [3]S = [S {}; 3]\n", "a"),
     "global": ("var G: [3]S\n\n", "", "G"),
-    "field": ("struct H\n    cs: [3]S\n\n", "    var h: H\n", "h.cs"),
+    "field": ("struct H\n    cs: [3]S\n\n", "    var h: H = H {}\n", "h.cs"),
 }
 _DIRECT_USES = {
     "cast": "    return B[1] as i32\n",
@@ -643,14 +644,14 @@ def _whole_struct_words(name, program):
 
 # Not only an element: a struct local, param or call result, cast or returned,
 # and the `return` in a match arm and the tail that stand for one.
-_SMK = "fn mk() -> S\n    var s: S\n    s.x = 5\n    return s\n\n"
+_SMK = "fn mk() -> S\n    var s: S = S {}\n    s.x = 5\n    return s\n\n"
 STRUCT_AS_INTEGER = {
-    "cast_struct_local": _S + "pub fn main() -> i32\n    var s: S\n    return s as i32\n",
+    "cast_struct_local": _S + "pub fn main() -> i32\n    var s: S = S {}\n    return s as i32\n",
     "cast_struct_param": _S + _SMK + "fn f(s: S) -> i32\n    return s as i32\n\npub fn main() -> i32\n    return f(mk())\n",
     "cast_struct_call": _S + _SMK + "pub fn main() -> i32\n    return mk() as i32\n",
-    "cast_struct_to_alias": "type Word = i64\n\n" + _S + "pub fn main() -> i32\n    var s: S\n    let w = s as Word\n"
+    "cast_struct_to_alias": "type Word = i64\n\n" + _S + "pub fn main() -> i32\n    var s: S = S {}\n    let w = s as Word\n"
     + "    return w as i32\n",
-    "returned_struct_local": _S + "fn f() -> i64\n    var s: S\n    return s\n\n"
+    "returned_struct_local": _S + "fn f() -> i64\n    var s: S = S {}\n    return s\n\n"
     + "pub fn main() -> i32\n    return f() as i32\n",
     "returned_struct_param": _S + _SMK + "fn f(s: S) -> i64\n    return s\n\n"
     + "pub fn main() -> i32\n    return f(mk()) as i32\n",
@@ -665,17 +666,17 @@ STRUCT_AS_INTEGER = {
 # field cast, and (STRUCT_COPIES' returned_*) `return a[1]` from an `-> S` fn.
 # And the same of a struct local, param or call result.
 STRUCT_NEIGHBOURS = {
-    "cast_local_address": _S + "pub fn main() -> i32\n    var s: S\n    s.x = 5\n    let p = @s as *i32\n    return *p\n",
-    "cast_local_field": _S + "fn f(s: S) -> i64\n    return s.x as i64\n\npub fn main() -> i32\n    var s: S\n    s.x = 5\n"
+    "cast_local_address": _S + "pub fn main() -> i32\n    var s: S = S {}\n    s.x = 5\n    let p = @s as *i32\n    return *p\n",
+    "cast_local_field": _S + "fn f(s: S) -> i64\n    return s.x as i64\n\npub fn main() -> i32\n    var s: S = S {}\n    s.x = 5\n"
     + "    return f(s) as i32\n",
     "cast_call_field": _S + _SMK + "pub fn main() -> i32\n    return mk().x as i32\n",
     "returned_struct_as_struct": _S + _SMK + "fn f() -> S\n    let s = mk()\n    return s\n\n"
     + "pub fn main() -> i32\n    let s = f()\n    return s.x\n",
     "tail_struct_as_struct": _S + _SMK + "fn f() -> S\n    mk()\n\npub fn main() -> i32\n    return f().x\n",
-    "cast_address": _S + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    let p = @a[1] as *i32\n"
+    "cast_address": _S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    let p = @a[1] as *i32\n"
     + "    return *p\n",
-    "cast_field": _S + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    return a[1].x as i32\n",
-    "cast_field_widened": _S + "fn f() -> i64\n    var a: [3]S\n    a[1].x = 5\n    return a[1].x as i64\n\n"
+    "cast_field": _S + "pub fn main() -> i32\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    return a[1].x as i32\n",
+    "cast_field_widened": _S + "fn f() -> i64\n    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    return a[1].x as i64\n\n"
     + "pub fn main() -> i32\n    return f() as i32\n",
 }
 
@@ -683,7 +684,7 @@ STRUCT_NEIGHBOURS = {
 # LARB R9: every base follows the table, not just locals and
 # params.  A field, a global, a call result and `let q = h(p)` record no pointee N
 # and T on ritz1, which read 0 and stored `g[1] = 7` 8 bytes wide at stride 8.
-_H = "struct H\n    r: {ty}\n\nfn f(h: *H) -> i32\n    return h.r[1]\n\npub fn main() -> i32\n    var a: [3]i32 = [10, 20, 30]\n    var h: H\n    h.r = @a\n    return f(@h)\n"
+_H = "struct H\n    r: {ty}\n\nfn f(h: *H) -> i32\n    return h.r[1]\n\npub fn main() -> i32\n    var a: [3]i32 = [10, 20, 30]\n    var h: H = H {{}}\n    h.r = @a\n    return f(@h)\n"
 _G = "var g: *[3]i32 = null\n\n" + _a("    g = @a\n    return g[1]\n")
 _R = "fn h(p: *[3]i32) -> {ty}\n    return p\n\nfn f(p: *[3]i32) -> i32\n    return h(p)[1]\n\n" + _a("    return f(@a)\n")
 OPEN_BASES = {
@@ -707,7 +708,7 @@ def _base(base: str, kind: str, body: str, check: str) -> str:
     decls, params, args, setup, prefix, b = "", "", "", "", "", ""
     if base == "field":
         decls = f"struct H\n    r: {ty}\n\n"
-        params, args, setup, b = "h: *H", "@h", f"    var h: H\n    h.r = {addr}a\n", "h.r"
+        params, args, setup, b = "h: *H", "@h", f"    var h: H = H {{}}\n    h.r = {addr}a\n", "h.r"
     elif base == "global":
         decls = f"var g: {ty} = null\n\n"
         setup, b = f"    g = {addr}a\n", "g"
@@ -751,12 +752,12 @@ def _base_cases():
 
 # A struct element through each base: `.f` reads and writes element i's field.
 _SB = "struct S\n    x: i32\n    y: i64\n\n"
-_SA = "    var a: [3]S\n    a[1].x = 5\n    a[1].y = 6\n"
+_SA = "    var a: [3]S = [S {}; 3]\n    a[1].x = 5\n    a[1].y = 6\n"
 STRUCT_BASES = {
     "field_read": _SB + "struct H\n    r: *[3]S\n\nfn f(h: *H) -> i32\n    return h.r[1].y as i32 + h.r[1].x\n\n"
-                  "pub fn main() -> i32\n" + _SA + "    var h: H\n    h.r = @a\n    return f(@h)\n",
+                  "pub fn main() -> i32\n" + _SA + "    var h: H = H {}\n    h.r = @a\n    return f(@h)\n",
     "field_write": _SB + "struct H\n    r: @&[3]S\n\nfn f(h: *H)\n    h.r[1].y = 9\n\n"
-                   "pub fn main() -> i32\n" + _SA + "    a[0].x = 0\n    a[2].x = 0\n    var h: H\n    h.r = @&a\n    f(@h)\n    return a[1].y as i32 + a[0].x + a[2].x + 2\n",
+                   "pub fn main() -> i32\n" + _SA + "    a[0].x = 0\n    a[2].x = 0\n    var h: H = H {}\n    h.r = @&a\n    f(@h)\n    return a[1].y as i32 + a[0].x + a[2].x + 2\n",
     "global_write": _SB + "var g: *[3]S = null\n\npub fn main() -> i32\n" + _SA
                     + "    a[0].x = 0\n    a[2].x = 0\n    g = @a\n    g[1].x = 7\n    return a[1].x + a[0].x + a[2].x + 4\n",
     "call_read": _SB + "fn h(p: *[3]S) -> *[3]S\n    return p\n\npub fn main() -> i32\n" + _SA
@@ -789,7 +790,7 @@ pub fn main() -> i32
 _F = "    var a: [3]f64 = [1.5, 10.0, 2.5]\n"
 FLOAT_BASES = {
     "field": "struct H\n    r: *[3]f64\n\npub fn main() -> i32\n" + _F
-             + "    var h: H\n    h.r = @a\n    let v = h.r[1]\n    return (v * 2.0) as i32\n",
+             + "    var h: H = H {}\n    h.r = @a\n    let v = h.r[1]\n    return (v * 2.0) as i32\n",
     "global": "var g: @[3]f64 = null\n\npub fn main() -> i32\n" + _F
               + "    g = @a\n    let v = g[1]\n    return (v * 2.0) as i32\n",
     "call": "fn h(p: @&[3]f64) -> @&[3]f64\n    return p\n\npub fn main() -> i32\n" + _F
@@ -800,7 +801,7 @@ FLOAT_BASES = {
 # A generic struct's field and a generic fn's return keep N and T when T is a scalar.
 GENERIC_BASES = {
     "struct_field": "struct Box<T>\n    r: *[3]i32\n    t: T\n\npub fn main() -> i32\n"
-                    "    var a: [3]i32 = [10, 20, 30]\n    var b: Box<i64>\n    b.r = @a\n    b.t = 0\n"
+                    "    var a: [3]i32 = [10, 20, 30]\n    var b: Box<i64> = Box<i64> {}\n    b.r = @a\n    b.t = 0\n"
                     "    b.r[2] = 7\n    return b.r[1] + a[2] - 7\n",
     "fn_return": "fn h<T>(p: *[3]i32, t: T) -> *[3]i32\n    return p\n\npub fn main() -> i32\n"
                  "    var a: [3]i32 = [10, 20, 30]\n    h<i64>(@a, 0)[2] = 7\n    return h<i64>(@a, 0)[1] + a[2] - 7\n",
@@ -818,7 +819,7 @@ struct A
 
 pub fn main() -> i32
     var buf: [4]u8 = [9, 9, 9, 9]
-    var a: A
+    var a: A = A {}
     a.b.data = @buf
     a.b.data[2] = 1
     return buf[0] + buf[1] + buf[2] * 10 + buf[3]
@@ -856,7 +857,7 @@ fn f(p: {spelled}[3]i32) -> i32
     return p[1]
 
 pub fn main() -> i32
-    var a: [2][3]i32
+    var a: [2][3]i32 = [ [0; 3]; 2]
     a[0][1] = 2
     a[1][1] = 5
     a[1][0] = 4
@@ -880,7 +881,7 @@ def _slot(name: str, kind: str) -> Refused:
     ty, stmt, message = SLOTS[name]
     spelled, addr = KINDS[kind]
     program = (f"fn f(p: {spelled}[3]{ty}, i: i32)\n    {stmt}\n\n"
-               f"pub fn main() -> i32\n    var a: [3]{ty}\n    f({addr}a, 1)\n    return 0\n")
+               f"pub fn main() -> i32\n    var a: [3]{ty} = {zero(f'[3]{ty}')}\n    f({addr}a, 1)\n    return 0\n")
     line = 2 + stmt.count("\n")
     col = ("    " + stmt).splitlines()[-1].index("=") + 3
     return Refused(program, message, at=(line, col))
@@ -913,7 +914,7 @@ def _row_walk(name: str, kind: str) -> Run:
     spelled, addr = KINDS[kind]
     body = ROW_WALK[name].replace("*[3]i32", f"{spelled}[3]i32") if name == "annotated" else ROW_WALK[name]
     return Run(f"fn f(p: {spelled}[3]i32) -> i32\n{body}\n"
-               "pub fn main() -> i32\n    var a: [2][3]i32\n    a[0][0] = 1\n    a[0][2] = 3\n"
+               "pub fn main() -> i32\n    var a: [2][3]i32 = [ [0; 3]; 2]\n    a[0][0] = 1\n    a[0][2] = 3\n"
                f"    a[1][0] = 4\n    a[1][2] = 6\n    return f({addr}a[0])\n", 46)
 
 
@@ -970,7 +971,7 @@ def _method(kind: str) -> Run:
     call = "p[1].get()" if kind == "reference" else "p[1].bump() + p[1].get() - 1"
     return Run(f"struct C\n    x: i32\n\nimpl C\n    fn bump(self: @&C) -> i32\n        self.x = self.x + 1\n        0\n\n"
                f"    fn get(self: @C) -> i32\n        self.x\n\nfn f(p: {spelled}[2]C) -> i32\n    return {call}\n\n"
-               f"pub fn main() -> i32\n    var a: [2]C\n    a[0].x = 1\n    a[1].x = 6\n    return f({addr}a) * 10 + a[0].x\n",
+               f"pub fn main() -> i32\n    var a: [2]C = [C {{}}; 2]\n    a[0].x = 1\n    a[1].x = 6\n    return f({addr}a) * 10 + a[0].x\n",
                61)
 
 
@@ -1065,7 +1066,7 @@ TABLE = [
     # Ritz1_bootstrap and ritz1 lower a row of an `@[N][M]T`
     # plane now, so these run on every compiler instead of being refused.
     *(Row(f"an_at_plane_is_indexed[{name}]", ALL,
-          Run(ROWS[name] + "pub fn main() -> i32\n    var a: [2][3]i32\n    a[1][2] = 6\n    return f(@a)\n", 6))
+          Run(ROWS[name] + "pub fn main() -> i32\n    var a: [2][3]i32 = [ [0; 3]; 2]\n    a[1][2] = 6\n    return f(@a)\n", 6))
       for name in sorted(ROWS)),
     Row("a_row_is_no_pointer", ALL, Refused(ROW_AS_POINTER, ref_rules.VALUE_INTO_SHARED_REF, at=(2, 19))),
     *(Row(f"a_pointer_element[{name}]", ALL, Run(*POINTER_ELEMENT[name])) for name in sorted(POINTER_ELEMENT)),

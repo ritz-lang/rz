@@ -105,7 +105,7 @@ fn opt(n: i64) -> Option<Big>
     Some(mk(n))
 
 fn row(n: i64) -> [40]i64
-    var r: [40]i64
+    var r: [40]i64 = [0; 40]
     for i in 0..40
         r[i] = n + i
     r

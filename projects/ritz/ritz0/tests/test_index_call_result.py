@@ -183,7 +183,7 @@ RUNS["pointer_call_scalar"] = _prog(
 # The same rule holds for a row of any N-D array: a local, a global's field,
 # and the last row of a rank-3 field.
 RUNS.update({f"{name}_whole_row": _prog(body) for name, body in {
-    "local": "var g: [2][3]i32\ng[1][0] = 4\ng[1][2] = 6\nlet row: [3]i32 = g[1]\nif row[0] != 4\n    return 1\nif row[2] != 6\n    return 2\ncalls = 1",
+    "local": "var g: [2][3]i32 = [ [0; 3]; 2]\ng[1][0] = 4\ng[1][2] = 6\nlet row: [3]i32 = g[1]\nif row[0] != 4\n    return 1\nif row[2] != 6\n    return 2\ncalls = 1",
     "global_field": "let row: [3]i32 = gr.m[1]\nif row[0] != 4\n    return 1\nif row[2] != 6\n    return 2\ncalls = 1",
     "rank3_call": "let row: [2]i32 = mk().c[1][1]\nif row[0] != 50\n    return 1\nif row[1] != 51\n    return 2",
 }.items()})

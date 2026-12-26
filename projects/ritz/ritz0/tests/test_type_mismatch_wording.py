@@ -140,8 +140,9 @@ fn cells() -> **i32
 
 def _arrays(body, decls=""):
     """`body` in a main that has an array of each kind."""
-    return (ARRAYS + decls + "fn main() -> i32\n    var a: [3]i32\n    var b: [2]i32\n    var m: [2][3]i32\n"
-            "    var u: [3]u32\n    var ss: [2]S\n    var s: S\n    var h: H\n    let n: i32 = 1\n" + body + "    0\n")
+    return (ARRAYS + decls + "fn main() -> i32\n    var a: [3]i32 = [0; 3]\n    var b: [2]i32 = [0; 2]\n"
+            "    var m: [2][3]i32 = [ [0; 3]; 2]\n    var u: [3]u32 = [0; 3]\n    var ss: [2]S = [S {}; 2]\n"
+            "    var s = S {}\n    var h = H {}\n    let n: i32 = 1\n" + body + "    0\n")
 
 
 def _misfit(fn, param, declared, actual):
@@ -443,7 +444,7 @@ ROWS = {
         _borrow("    var p: i32 = 1\n    wa(^p)\n"),
         _misfit("wa", "`a`", "@&[2]i32", "a `i32`")),
     "place_of_another_array": (
-        _borrow("    var b: [5]i32\n    wa(^b)\n"),
+        _borrow("    var b: [5]i32 = [0; 5]\n    wa(^b)\n"),
         _misfit("wa", "`a`", "@&[2]i32", "a `[5]i32`")),
     # A whole array is no number or struct.
     "var_array_into_int": (
@@ -452,9 +453,9 @@ ROWS = {
         "const K: [4]i32 = [0, 0, 0, 3]\n\nfn main() -> i32\n    var x: i64 = ^K\n    0\n",
         WHOLE_ARRAY),
     "assign_array_to_int": (
-        _borrow("    var b: [2]i32\n    var x: i64 = 0\n    x = ^b\n"), WHOLE_ARRAY),
+        _borrow("    var b: [2]i32 = [0; 2]\n    var x: i64 = 0\n    x = ^b\n"), WHOLE_ARRAY),
     "assign_array_to_struct_field": (
-        _borrow("    var b: [2]D\n    var h: Holds\n    h.d = ^b\n"), WHOLE_ARRAY),
+        _borrow("    var b: [2]D = [D {}; 2]\n    var h: Holds\n    h.d = ^b\n"), WHOLE_ARRAY),
     "lent_array_into_struct": (
         BORROWS + "fn mk(c:& [2]D) -> i32\n    let d: D = ^c\n    d.x\n\nfn main() -> i32\n    0\n",
         WHOLE_ARRAY),

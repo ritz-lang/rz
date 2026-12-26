@@ -61,7 +61,7 @@ fn main() -> i32
     let t = T { id: 1 }
     eat(t)
     eat(t)
-    var q: Own
+    var q = Own { d: null, n: 0 }
     for x in q
         pass
     0

@@ -1,0 +1,177 @@
+# ritz1/src/view_state.ritz - what a fn's bindings borrow at one point of it (§13.5)
+#
+# view_life.ritz walks a fn's body with a VlState: each binding's borrows, and
+# the parts of its uninitialised `var`s (§13.6) some path has not written.
+# Bindings, and the ways they went, are view_life's own, by index.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import ast { SrcSpan }
+import check_state { VlTy }
+import init_parts { PartSet }
+
+# VlRoot.gone of a root that still lives.
+pub const VL_LIVE: i32 = -1
+
+# A value borrows `root` (a VlBind index), which went at `gone` (a VlGone
+# index), or VL_LIVE.  `at` is where it was first lent, `place_ty` the type of
+# the place lent there if that is or holds a view, and `sure` is whether the
+# value can only be that borrow: a call's result may be something else its fn
+# could reach.  Two borrows that differ only in those are one.
+pub struct VlRoot
+    root: i32
+    gone: i32
+    at: SrcSpan
+    sure: bool
+    place_ty: Option<VlTy>
+
+# The binding `bind` borrows `of`.
+pub struct VlEntry
+    bind: i32
+    of: VlRoot
+
+# What every binding borrows at a point of the walk, and the parts some path to
+# it has not written.  Not live on a path that has left (`return`, `break`,
+# `continue`): it joins nothing.
+pub struct VlState
+    live: bool
+    entries: Vec<VlEntry>
+    unwritten: PartSet
+
+pub fn vl_none() -> Vec<VlRoot>
+    vec_new<VlRoot>()
+
+pub fn vl_dead() -> VlState
+    VlState { live: false, entries: vec_new<VlEntry>(), unwritten: PartSet.new() }
+
+impl VlRoot
+    pub fn same(self: @VlRoot, other: @VlRoot) -> bool
+        self.root == other.root and self.gone == other.gone
+
+    pub fn unsure(self: @VlRoot) -> VlRoot
+        VlRoot { root: self.root, gone: self.gone, at: self.at, sure: false, place_ty: self.place_ty }
+
+fn vl_find_entry(v: @Vec<VlEntry>, e: @VlEntry) -> Option<i64>
+    for i in 0..v.len()
+        let x: VlEntry = v.get(i)
+        if x.bind == e.bind and x.of.same(@e.of)
+            return Some(i)
+    None
+
+pub fn vl_has_index(v: @Vec<i32>, n: i32) -> bool
+    for i in 0..v.len()
+        if v.get(i) == n
+            return true
+    false
+
+# `into` and `r`: the borrow it holds already, if that is as sure.
+pub fn vl_add_root(into: @&Vec<VlRoot>, r: VlRoot)
+    for i in 0..into.len()
+        let x: *VlRoot = into.get_ptr(i)
+        if x.same(@r)
+            if r.sure and not x.sure
+                into.set(i, r)
+            return
+    into.push(r)
+
+# `into` and what `from` adds to it.
+pub fn vl_union(into: @&Vec<VlRoot>, from: @Vec<VlRoot>)
+    for i in 0..from.len()
+        vl_add_root(into, from.get(i))
+
+# `root` went at `gone`: so did every borrow of it in `roots`.
+pub fn vl_kill_roots(roots: @&Vec<VlRoot>, root: i32, gone: i32)
+    var killed: Vec<VlRoot> = vl_none()
+    for i in 0..roots.len()
+        var r: VlRoot = roots.get(i)
+        if r.root == root and r.gone == VL_LIVE
+            r.gone = gone
+        vl_add_root(@&killed, r)
+    roots.clear()
+    vl_union(roots, @killed)
+
+impl VlState
+    pub fn copy(self: @VlState) -> VlState
+        VlState { live: self.live, entries: self.entries.clone(), unwritten: self.unwritten.copy() }
+
+    pub fn add(self: @&VlState, e: VlEntry)
+        match vl_find_entry(@self.entries, @e)
+            Some(i) =>
+                if e.of.sure and not self.entries.get_ptr(i).of.sure
+                    self.entries.set(i, e)
+            None => self.entries.push(e)
+
+    # This state and what `other`'s path adds: where the two paths meet.
+    pub fn join(self: @&VlState, other: @VlState)
+        if not other.live
+            return
+        if not self.live
+            self.live = true
+            self.entries.clear()
+            self.unwritten.clear()
+        for i in 0..other.entries.len()
+            self.add(other.entries.get(i))
+        self.unwritten.join(@other.unwritten)
+
+    pub fn same(self: @VlState, other: @VlState) -> bool
+        if self.live != other.live or self.entries.len() != other.entries.len()
+            return false
+        if not self.unwritten.same(@other.unwritten)
+            return false
+        for i in 0..other.entries.len()
+            if vl_find_entry(@self.entries, @other.entries[i]).is_none()
+                return false
+        true
+
+    pub fn roots_of(self: @VlState, bind: i32) -> Vec<VlRoot>
+        var out: Vec<VlRoot> = vl_none()
+        for i in 0..self.entries.len()
+            let x: VlEntry = self.entries.get(i)
+            if x.bind == bind
+                out.push(x.of)
+        out
+
+    pub fn add_roots(self: @&VlState, bind: i32, roots: @Vec<VlRoot>)
+        if not self.live
+            return
+        for i in 0..roots.len()
+            self.add(VlEntry { bind: bind, of: roots.get(i) })
+
+    # `bind` may view something else than what it borrows: a `Result`'s error,
+    # whose views vl_result_viewed counts for nothing, or a reference lent to
+    # be pointed elsewhere.
+    pub fn doubt(self: @&VlState, bind: i32)
+        for i in 0..self.entries.len()
+            let x: *VlEntry = self.entries.get_ptr(i)
+            if x.bind == bind
+                x.of.sure = false
+
+    # `bind` is gone, or is about to borrow something else.
+    pub fn forget(self: @&VlState, bind: i32)
+        var kept: Vec<VlEntry> = vec_new<VlEntry>()
+        for i in 0..self.entries.len()
+            let x: VlEntry = self.entries.get(i)
+            if x.bind != bind
+                kept.push(x)
+        self.entries = kept
+
+    # Each borrow of `root` that still lives went at `gone`.
+    pub fn kill(self: @&VlState, root: i32, gone: i32)
+        let was: Vec<VlEntry> = self.entries.clone()
+        self.entries.clear()
+        for i in 0..was.len()
+            var x: VlEntry = was.get(i)
+            if x.of.root == root and x.of.gone == VL_LIVE
+                x.of.gone = gone
+            self.add(x)
+
+    # The roots `moved` live on in `owner` now: so does every borrow of them.
+    pub fn reroot(self: @&VlState, moved: @Vec<i32>, owner: i32)
+        let was: Vec<VlEntry> = self.entries.clone()
+        self.entries.clear()
+        for i in 0..was.len()
+            var x: VlEntry = was.get(i)
+            if x.of.gone == VL_LIVE and vl_has_index(moved, x.of.root)
+                x.of.root = owner
+            self.add(x)

@@ -44,7 +44,7 @@ fn param(m: *M, idx: i32) -> Option<StrView>
 
 LOCAL = """\
 fn pick(i: i32) -> Option<StrView>
-    var a: [2]StrView
+    var a: [2]StrView = [""; 2]
     a[0] = "ab"
     a[1] = "xyz"
     return Some(a[i])
@@ -86,7 +86,7 @@ fn tok_len(t: Tok) -> i32
         _ => 0
 """
 
-ARR3 = '    var a: [3]StrView\n    a[0] = "a"\n    a[1] = "bcd"\n    a[2] = "ef"\n'
+ARR3 = '    var a: [3]StrView = [\"\"; 3]\n    a[0] = "a"\n    a[1] = "bcd"\n    a[2] = "ef"\n'
 
 # name: (program, exit code).
 PAYLOAD_ROWS = {

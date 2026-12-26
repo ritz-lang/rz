@@ -157,7 +157,11 @@ SOURCES = \
 	field_slot \
 	ref_loan \
 	ref_value \
+	own_type \
 	view_type \
+	init_parts \
+	init_note \
+	view_state \
 	view_life \
 	own_check \
 	sema_walk \

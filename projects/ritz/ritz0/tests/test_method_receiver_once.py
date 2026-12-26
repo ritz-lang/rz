@@ -391,7 +391,7 @@ pub fn main() -> i32
     "index_of_array_ptr_elem_local": ("""\
 pub fn main() -> i32
     var arr: [2]P = [P { x: 1 }, P { x: 2 }]
-    var a: [2]*P
+    var a: [2]*P = [null; 2]
     a[0] = null
     a[1] = @arr[0]
     let r = a[1][1].val() + a[1][1].get()

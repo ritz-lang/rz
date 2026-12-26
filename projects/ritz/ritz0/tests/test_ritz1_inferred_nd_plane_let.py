@@ -1,6 +1,6 @@
 """AGAST #2558 / #2570: an inferred `let q = @x[i]` that names an N-D sub-array.
 
-    var x: [2][2][3]i32
+    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     x[1][0][1] = 9
     let q = @x[0]               # an `@[2][3]i32`, a plane
     let r = q + 1
@@ -35,6 +35,7 @@ import pytest
 
 from test_ritz1_array_ptr_element import (  # noqa: F401  (fixtures)
     COMPILERS, RITZ1S, compile_with, run_with)
+from zero_init import zero_locals
 
 # Where the array lives: its spelling, and what comes before main and at the
 # top of main (`{ty}` is the full array type).
@@ -79,7 +80,7 @@ def _program(dims, depth, base, binder, use):
     spell, pre, top = BASES[base]
     ty = "".join(f"[{d}]" for d in dims) + "i32"
     pre = pre.format(ty=ty)
-    top = top.format(ty=ty)
+    top = zero_locals(top.format(ty=ty))
     if use in STEPPED:  # one sub-array on from q, then element 1 of it
         cell = [0] * (depth - 1) + [1] + [0] * (len(dims) - depth - 1) + [1]
     else:               # element 1 of q's own sub-array
@@ -137,9 +138,9 @@ def test_plane_use_computes(run_with, plane, binder, use, compiler):
     assert run_with(compiler, f"u_{plane}_{binder}_{use}", program) == 9
 
 
-_GRID = "pub fn main() -> i32\n    var x: [2][2][3]i32\n    x[1][1][2] = 9\n"
+_GRID = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[1][1][2] = 9\n"
 _SGRID = ("struct P\n    a: i32\n    b: i32\n\n"
-          "pub fn main() -> i32\n    var x: [2][2][3]P\n")
+          "pub fn main() -> i32\n    var x: [2][2][3]P = [ [ [P {}; 3]; 2]; 2]\n")
 OTHER_PLANES = {
     # A struct leaf: q + 1 strides planes of P, which q has to name.
     "struct_walk": _SGRID + "    x[1][1][2].b = 9\n    let q = @x[0]\n"
@@ -162,7 +163,7 @@ def test_other_plane_forms_compute(run_with, name, compiler):
 
 # What ritz1 still can't carry: refused, located at the expression (or the
 # `let`), never a guess.
-_PLANE = "pub fn main() -> i32\n    var x: [2][2][3]i32\n    x[0][1][2] = 9\n    let q = @&x[0]\n"
+_PLANE = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[0][1][2] = 9\n    let q = @&x[0]\n"
 REFUSED = {
     # A row as a value: ritz1 has no `[N]T` value for it.
     "row_value": (_PLANE + "    return q[1]\n", 5,
@@ -202,7 +203,7 @@ def test_inferred_row_still_walks(run_with, row, base, binder, compiler):
     assert run_with(compiler, f"row_{row}_{base}_{binder}", program) == 9
 
 
-_HEAD = "pub fn main() -> i32\n    var x: [2][2][3]i32\n    x[1][0][1] = 9\n"
+_HEAD = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[1][0][1] = 9\n"
 OTHER_CONTROLS = {
     # 7 = the flat index of [1][0][1] in a [2][2][3]
     "annotated_elem_ptr": _HEAD + "    let q: *i32 = @x[0][0][0]\n    return q[7]\n",

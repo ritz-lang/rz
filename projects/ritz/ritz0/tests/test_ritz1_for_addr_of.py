@@ -32,6 +32,7 @@ import ref_rules
 import test_ritz1_for_iterable as _for_iterable
 from test_ritz1_for_header import RITZ_START, _emit, _objects
 from test_ritz1_for_iterable import COMPILERS, MAIN, SCALARS, _fill, _walk, not_iterable
+from zero_init import zero
 
 # The fixtures, by name, as pytest finds them.
 compile_with = _for_iterable.compile_with
@@ -39,13 +40,13 @@ run_with = _for_iterable.run_with
 
 
 def _local(ty, vs, op="@"):
-    return MAIN + f"    var a: [3]{ty}\n" + _fill("a", vs) + _walk(f"{op}a", ty, vs)
+    return MAIN + f"    var a: [3]{ty} = {zero(f'[3]{ty}')}\n" + _fill("a", vs) + _walk(f"{op}a", ty, vs)
 
 
 def _param(sig, arg, op="@"):
     def go(ty, vs):
         return (f"fn f({sig.format(ty=ty)}) -> i32\n" + _walk(f"{op}a", ty, vs) + "\n" + MAIN
-                + f"    var a: [3]{ty}\n" + _fill("a", vs) + f"    return f({arg})\n")
+                + f"    var a: [3]{ty} = {zero(f'[3]{ty}')}\n" + _fill("a", vs) + f"    return f({arg})\n")
     return go
 
 
@@ -60,7 +61,7 @@ def _vec(op):
     def go(ty, vs):
         # `_walk` binds `v`, so the Vec is `q`.
         return (VEC + f"fn f(q:& Vec<{ty}>) -> i32\n" + _walk(f"{op}q", ty, vs) + "\n" + MAIN
-                + f"    var d: [3]{ty}\n" + _fill("d", vs)
+                + f"    var d: [3]{ty} = {zero(f'[3]{ty}')}\n" + _fill("d", vs)
                 + f"    var v: Vec<{ty}>\n    v.data = @d[0]\n    v.len = 3\n    return f(@&v)\n")
     return go
 
@@ -96,7 +97,7 @@ def test_address_of_an_iterable_walks_it(tmp_path, compiler):
 _S = "struct S\n    lo: i64\n    x: i32\n    hi: i8\n\n"
 STRUCTS = {
     "borrow_param": (_S + "fn f(a:& [3]S) -> i32\n    var t: i32 = 0\n    for e in @a\n"
-                     "        t = t + e.x\n    return t\n\n" + MAIN + "    var a: [3]S\n"
+                     "        t = t + e.x\n    return t\n\n" + MAIN + "    var a: [3]S = [S {}; 3]\n"
                      "    a[0].x = 1\n    a[1].x = 2\n    a[2].x = 4\n    return f(@&a)\n"),
     "borrowed_vec": (VEC + _S + "fn f(v:& Vec<S>) -> i32\n    var t: i32 = 0\n    for e in @v\n"
                      "        t = t + e.x\n    return t\n\n" + MAIN + "    var d: [3]S\n"
@@ -175,7 +176,7 @@ def _h(ty):
     return f"struct H\n    lo: i64\n    a: [3]{ty}\n    hi: i64\n\n"
 
 
-def _in_main(it, op="@", ty="i32", pre="", fill="h.a", decl="    var h: H\n", setup=""):
+def _in_main(it, op="@", ty="i32", pre="", fill="h.a", decl="    var h: H = H {}\n", setup=""):
     vs = SCALARS[ty]
     return (_h(ty) + pre + MAIN + decl + _fill(fill, vs) + setup
             + _walk(f"{op}{it}", ty, vs))
@@ -184,7 +185,7 @@ def _in_main(it, op="@", ty="i32", pre="", fill="h.a", decl="    var h: H\n", se
 def _field_param(sig, it, call):
     vs = SCALARS["i32"]
     return (_h("i32") + f"fn f({sig}) -> i32\n" + _walk(f"@{it}", "i32", vs) + "\n" + MAIN
-            + "    var h: H\n" + _fill("h.a", vs) + f"    return {call}\n")
+            + "    var h: H = H {}\n" + _fill("h.a", vs) + f"    return {call}\n")
 
 
 FIELDS = {
@@ -192,7 +193,7 @@ FIELDS = {
     "local_i64": _in_main("h.a", ty="i64"),
     "local_mut": _in_main("h.a", op="@&"),
     "nested": _in_main("o.h.a", pre="struct O\n    k: i8\n    h: H\n\n", fill="o.h.a",
-                       decl="    var o: O\n"),
+                       decl="    var o: O = O {}\n"),
     "global": _in_main("g.a", pre="var g: H\n\n", fill="g.a", decl=""),
     "array_element": _in_main("hs[1].a", fill="hs[1].a", decl="    var hs: [2]H\n"),
     # An element of a `*H` call's result is a place; the call runs once.
@@ -202,7 +203,7 @@ FIELDS = {
     "borrow_param": _field_param("h:& H", "h.a", "f(@&h)"),
     "self": (_h("i32") + "impl H\n    fn f(self:&) -> i32\n"
              + _walk("@self.a", "i32", SCALARS["i32"], " " * 8) + "\n" + MAIN
-             + "    var h: H\n" + _fill("h.a", SCALARS["i32"]) + "    return h.f()\n"),
+             + "    var h: H = H {}\n" + _fill("h.a", SCALARS["i32"]) + "    return h.f()\n"),
 }
 
 
@@ -218,7 +219,7 @@ def test_address_of_an_array_field_walks_it(run_with, compiler, name):
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("op", ["@", "@&"])
 def test_a_write_to_the_field_in_the_body_is_seen(run_with, compiler, op):
-    program = (_h("i32") + MAIN + "    var h: H\n" + _fill("h.a", (1, 2, 4))
+    program = (_h("i32") + MAIN + "    var h: H = H {}\n" + _fill("h.a", (1, 2, 4))
                + _LIVE.format(it=f"{op}h.a", place="h.a"))
     assert run_with(compiler, f"live_field{op == '@&'}", program) == 53
 
@@ -226,16 +227,16 @@ def test_a_write_to_the_field_in_the_body_is_seen(run_with, compiler, op):
 # A call's field has no address: `@` of it would outlive the call,
 # and ritz0 says so.  ritz1 refuses it before reaching the member, so the call
 # isn't run for nothing.
-_MK = "fn mk() -> O\n    var o: O\n    return o\n\n"
+_MK = "fn mk() -> O\n    var o: O = O {}\n    return o\n\n"
 _O = _h("i32") + "struct O\n    h: H\n\n"
 NOT_A_PLACE = {
     "field_of_a_call": _O + _MK + MAIN + _SUM.format(n="mk().h.a"),
     "field_of_a_call_mut": _O + _MK + MAIN + _SUM.format(n="mk().h.a").replace("@", "@&"),
-    "direct_field_of_a_call":(_h("i32") + "fn mk() -> H\n    var h: H\n    return h\n\n" + MAIN
+    "direct_field_of_a_call":(_h("i32") + "fn mk() -> H\n    var h: H = H {}\n    return h\n\n" + MAIN
                                + _SUM.format(n="mk().a")),
     "method_field": (_O + "impl O\n    fn mk(self:&) -> O\n        return *self\n\n" + MAIN
-                     + "    var o: O\n" + _SUM.format(n="o.mk().h.a")),
-    "scalar_field": _h("i32") + MAIN + "    var h: H\n" + _SUM.format(n="h.lo"),
+                     + "    var o: O = O {}\n" + _SUM.format(n="o.mk().h.a")),
+    "scalar_field": _h("i32") + MAIN + "    var h: H = H {}\n" + _SUM.format(n="h.lo"),
 }
 
 
@@ -257,7 +258,7 @@ def test_address_of_a_field_that_isnt_a_place_is_refused(compile_with, compiler,
 # so a second call shows as 107 rather than 7.  `@mk().h.a` stays refused above:
 # `h` is by value, so `h.a` is in the temporary.
 _P = "struct P\n    k: i8\n    p: *H\n\n" + _h("i32")
-_MK_P = "var n: i32 = 0\n\nfn mk() -> P\n    n = n + 1\n    var o: P\n    o.p = @g\n    return o\n\n"
+_MK_P = "var n: i32 = 0\n\nfn mk() -> P\n    n = n + 1\n    var o: P = P {}\n    o.p = @g\n    return o\n\n"
 
 
 def _pointer_field(it, extra="", after=""):
@@ -272,7 +273,7 @@ POINTER_FIELDS = {
     # By value inside the call's struct, then through a pointer: still not the
     # temporary's.
     "nested_pointer_field_of_a_call": _pointer_field(
-        "@mkq().q.p.a", "struct Q\n    q: P\n\nfn mkq() -> Q\n    var o: Q\n    o.q = mk()\n"
+        "@mkq().q.p.a", "struct Q\n    q: P\n\nfn mkq() -> Q\n    var o: Q = Q {}\n    o.q = mk()\n"
         "    return o\n\n"),
     # A `*H` call's field is where the call points, not in a temporary.
     "field_of_a_pointer_call": _pointer_field("@mkp().a", after="fn mkp() -> *H\n    n = n + 1\n"

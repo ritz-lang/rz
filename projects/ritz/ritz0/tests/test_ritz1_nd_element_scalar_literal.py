@@ -1,6 +1,6 @@
 """AGAST #2767: an N-D scalar element compared with (or fed) a literal.
 
-    var x: [2][3]f32
+    var x: [2][3]f32 = [ [0.0; 3]; 2]
     x[1][1] = 1.5
     if x[1][1] != 1.5           # ritz1: `fcmp one double` on a `float` load
         return 4
@@ -29,13 +29,14 @@ import pytest
 
 from test_ritz1_array_ptr_element import COMPILERS, SCALARS
 from test_table_rows import assert_runs
+from zero_init import zero_locals
 
 # Where the array lives: its spelling, what comes before main, and the top of
 # main (`{ty}` is the full array type).
 BASES = {
     "local": ("x", "", "    var x: {ty}\n"),
     "global": ("g", "var g: {ty}\n\n", ""),
-    "field": ("h.m", "struct H\n    n: i64\n    m: {ty}\n\n", "    var h: H\n"),
+    "field": ("h.m", "struct H\n    n: i64\n    m: {ty}\n\n", "    var h: H = H {{}}\n"),
 }
 
 # Each rank's dims; the last is 3 so element [..][1] has a neighbour [..][2].
@@ -90,7 +91,7 @@ def _program(rank, base, ty):
         body += _NUMERIC
     one = "1.0" if ty.startswith("f") else "1"
     body = body.format(a=a, n=n, v0=v0, v1=v1, v3=v3, one=one)
-    return (f"{pre.format(ty=arr)}pub fn main() -> i32\n{top.format(ty=arr)}"
+    return (f"{pre.format(ty=arr)}pub fn main() -> i32\n{zero_locals(top.format(ty=arr))}"
             f"    {a} = {v0}\n    {n} = {v1}\n{body}    return 42\n")
 
 
@@ -115,13 +116,13 @@ def _rows():
 
 # The ticket's own repro, verbatim, plus its 3-D twin.
 TICKET = {
-    "2d": ("pub fn main() -> i32\n    var x: [2][3]f32\n    x[1][1] = 1.5\n"
+    "2d": ("pub fn main() -> i32\n    var x: [2][3]f32 = [ [0.0; 3]; 2]\n    x[1][1] = 1.5\n"
            "    if x[1][1] != 1.5\n        return 4\n    return 9\n"),
-    "3d": ("pub fn main() -> i32\n    var x: [2][2][3]f32\n    x[1][0][1] = 1.5\n"
+    "3d": ("pub fn main() -> i32\n    var x: [2][2][3]f32 = [ [ [0.0; 3]; 2]; 2]\n    x[1][0][1] = 1.5\n"
            "    if x[1][0][1] != 1.5\n        return 4\n    return 9\n"),
     # The repro, verbatim, plus a read back.
-    "bool_2d": "pub fn main() -> i32\n    var x: [2][3]bool\n    x[1][1] = true\n    return 9\n",
-    "bool_3d": ("pub fn main() -> i32\n    var x: [2][2][3]bool\n    x[1][0][1] = true\n"
+    "bool_2d": "pub fn main() -> i32\n    var x: [2][3]bool = [ [false; 3]; 2]\n    x[1][1] = true\n    return 9\n",
+    "bool_3d": ("pub fn main() -> i32\n    var x: [2][2][3]bool = [ [ [false; 3]; 2]; 2]\n    x[1][0][1] = true\n"
                 "    if !x[1][0][1]\n        return 4\n    return 9\n"),
 }
 

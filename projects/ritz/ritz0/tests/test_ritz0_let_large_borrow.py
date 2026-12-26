@@ -95,7 +95,7 @@ struct Big
     n: i64
 
 fn big_new() -> Big
-    var b: Big
+    var b: Big = Big {}
     b.n = 7
     return b
 
@@ -118,7 +118,7 @@ struct Big
     n: i64
 
 fn big_new(n: i64) -> Big
-    var b: Big
+    var b: Big = Big {}
     b.n = n
     b.data[99999] = 5
     return b

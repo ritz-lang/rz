@@ -72,7 +72,7 @@ SOURCE = textwrap.dedent(
         g.inner.x
 
     fn local_nested() -> i64
-        var l: Big
+        var l: Big = Big {}
         let p: *Inner = @l.inner
         p.x = 9
         l.inner.x
@@ -87,7 +87,7 @@ SOURCE = textwrap.dedent(
         gp.items[i].count
 
     fn local_count() -> i32
-        var l: Pool
+        var l: Pool = Pool {}
         l.items[2].count = 9
         l.items[2].count
 
@@ -181,7 +181,7 @@ def test_field_reads_through_gep_read_the_right_values(tmp_path, monkeypatch):
 
         [[test]]
         fn test_ref_param_fields() -> i32
-            var s: Server
+            var s: Server = Server {}
             s.pool.active = 21
             s.pool.items[1].count = 22
             assert ref_active(@s) == 21
@@ -199,7 +199,7 @@ ASSIGN_SOURCE = SOURCE + textwrap.dedent("""\
         g.inner.x = 2
 
     fn local_assign() -> i64
-        var l: Big
+        var l: Big = Big {}
         l.inner.x = 3
         l.count = 4
         0

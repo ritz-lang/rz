@@ -87,7 +87,7 @@ PROGRAMS = {
                                 + _MAIN + "    var l: X\n    l.pad = 1\n    l.v = 1099511627776\n"
                                 "    if l.v != 1099511627776\n        return 1\n"
                                 "    if rd(@l) != 1099511627776\n        return 2\n"
-                                "    var w: W\n    w.x.v = 1099511627776\n"
+                                "    var w: W = W {}\n    w.x.v = 1099511627776\n"
                                 "    if w.x.v != 1099511627776\n        return 3\n    return 0\n"),
     # An array of the alias, global.
     "alias_global_array": (_P + "type X = P<i64>\n\nvar ga: [2]X\n\n" + _MAIN
@@ -115,7 +115,7 @@ PROGRAMS = {
                  "    if gb[1][2].v != 1099511627776\n        return 1\n"
                  "    if gb[0][1].v != 5\n        return 2\n    return 0\n"),
     "local_array_2d": (_P + _MAIN
-                       + "    var lb: [2][3]P<i64>\n"
+                       + "    var lb: [2][3]P<i64> = [ [P<i64> {}; 3]; 2]\n"
                        "    lb[1][2].v = 1099511627776\n    lb[0][1].v = 5\n"
                        "    if lb[1][2].v != 1099511627776\n        return 1\n"
                        "    if lb[0][1].v != 5\n        return 2\n    return 0\n"),
@@ -123,13 +123,13 @@ PROGRAMS = {
     # field walk read only `array_elem_type_name`, so P$i64 was never
     # instantiated and `w.a[1][2].v` was "unhandled EXPR_MEMBER".
     "field_array_2d": (_P + "struct W\n    a: [2][3]P<i64>\n\n" + _MAIN
-                       + "    var w: W\n"
+                       + "    var w: W = W {}\n"
                        "    w.a[1][2].v = 1099511627776\n    w.a[0][1].v = 5\n"
                        "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                        "    if w.a[0][1].v != 5\n        return 2\n    return 0\n"),
     # ... and a generic struct's `[2][3]P<T>` field, specialised as W$i64.
     "generic_field_array_2d": (_P + "struct W<T>\n    a: [2][3]P<T>\n\n" + _MAIN
-                               + "    var w: W<i64>\n"
+                               + "    var w: W<i64> = W<i64> {}\n"
                                "    w.a[1][2].v = 1099511627776\n    w.a[0][1].v = 5\n"
                                "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                                "    if w.a[0][1].v != 5\n        return 2\n    return 0\n"),
@@ -137,14 +137,14 @@ PROGRAMS = {
     # shape as it stood, leaf `P$T` (or `P$U`): "unhandled EXPR_MEMBER".
     # Over the first parameter, beside a field of the second ...
     "generic2_field_array_2d_t": (_P + "struct W<T, U>\n    a: [2][3]P<T>\n    u: U\n\n" + _MAIN
-                                  + "    var w: W<i64, i32>\n    w.u = 9\n"
+                                  + "    var w: W<i64, i32> = W<i64, i32> {}\n    w.u = 9\n"
                                   "    w.a[1][2].v = 1099511627776\n    w.a[0][1].v = 5\n"
                                   "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                                   "    if w.a[0][1].v != 5\n        return 2\n"
                                   "    if w.u != 9\n        return 3\n    return 0\n"),
     # ... and over the second, so the leaf takes U's argument, not T's.
     "generic2_field_array_2d_u": (_P + "struct W<T, U>\n    t: T\n    a: [2][3]P<U>\n\n" + _MAIN
-                                  + "    var w: W<i8, i64>\n    w.t = 9\n"
+                                  + "    var w: W<i8, i64> = W<i8, i64> {}\n    w.t = 9\n"
                                   "    w.a[1][2].v = 1099511627776\n    w.a[0][1].v = 5\n"
                                   "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                                   "    if w.a[0][1].v != 5\n        return 2\n"
@@ -153,21 +153,21 @@ PROGRAMS = {
     # kept the shape's leaf as a struct named `T`, so ritz1 refused
     # `w.a[1][2] = x` ("assigning a row or a whole struct element").
     "generic_field_bare_2d": ("struct W<T>\n    a: [2][3]T\n\n" + _MAIN
-                              + "    var w: W<i64>\n"
+                              + "    var w: W<i64> = W<i64> {}\n"
                               "    w.a[1][2] = 1099511627776\n    w.a[0][1] = 5\n"
                               "    if w.a[1][2] != 1099511627776\n        return 1\n"
                               "    if w.a[0][1] != 5\n        return 2\n    return 0\n"),
     # ... at a narrower T, beside a following field: an i64-wide leaf would
     # overrun `a` into `k`, or read a neighbour into the element.
     "generic_field_bare_2d_i8": ("struct W<T>\n    a: [2][3]T\n    k: i8\n\n" + _MAIN
-                                 + "    var w: W<i8>\n    w.k = 9\n"
+                                 + "    var w: W<i8> = W<i8> {}\n    w.k = 9\n"
                                  "    w.a[1][1] = 4\n    w.a[1][2] = 7\n"
                                  "    if w.a[1][2] != 7\n        return 1\n"
                                  "    if w.a[1][1] != 4\n        return 2\n"
                                  "    if w.k != 9\n        return 3\n    return 0\n"),
     # ... and through the multi-parameter clone, each leaf its own argument.
     "generic2_field_bare_2d": ("struct W<T, U>\n    a: [2][3]T\n    b: [2][3]U\n\n" + _MAIN
-                               + "    var w: W<i64, i8>\n"
+                               + "    var w: W<i64, i8> = W<i64, i8> {}\n"
                                "    w.a[1][2] = 1099511627776\n    w.b[1][1] = 4\n    w.b[1][2] = 7\n"
                                "    if w.a[1][2] != 1099511627776\n        return 1\n"
                                "    if w.b[1][2] != 7\n        return 2\n"
@@ -176,14 +176,14 @@ PROGRAMS = {
     # substituted var_type_name but kept the shape's leaf `P$T`, so P$i64 was
     # never instantiated and `lb[1][2].v` was "unhandled EXPR_MEMBER".
     "generic_fn_local_array_2d": (_P + "fn pick<T>(x: T, y: T) -> i32\n"
-                                  "    var lb: [2][3]P<T>\n"
+                                  "    var lb: [2][3]P<T> = [ [P<T> {}; 3]; 2]\n"
                                   "    lb[1][2].v = x\n    lb[0][1].v = y\n"
                                   "    if lb[1][2].v != x\n        return 1\n"
                                   "    if lb[0][1].v != y\n        return 2\n    return 0\n\n"
                                   + _MAIN + "    pick(1099511627776, 5)\n"),
     # ... and a bare `[2][3]T` local: the leaf `T` is the argument type itself.
     "generic_fn_local_bare_array_2d": ("fn pick<T>(x: T, y: T) -> i32\n"
-                                       "    var lb: [2][3]T\n"
+                                       "    var lb: [2][3]T = [ [y; 3]; 2]\n"
                                        "    lb[1][2] = x\n    lb[0][1] = y\n"
                                        "    if lb[1][2] != x\n        return 1\n"
                                        "    if lb[0][1] != y\n        return 2\n    return 0\n\n"

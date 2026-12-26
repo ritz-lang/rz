@@ -259,7 +259,7 @@ pub fn main() -> i32
 """, 4),
     "nd_array": ("""\
 pub fn main() -> i32
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     g[1][2] = 6
     g[0][1] = 2
     return g[1][2] + g[0][1]

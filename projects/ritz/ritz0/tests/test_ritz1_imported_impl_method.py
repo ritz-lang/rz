@@ -93,7 +93,7 @@ impl Pt
         return Big { a: self.x, b: self.y, c: 1, d: 2, e: 3 }
 
     pub fn huge(self: *Pt) -> Huge
-        var h: Huge
+        var h: Huge = Huge {}
         h.pad[39] = self.y
         h.tag = 4
         return h

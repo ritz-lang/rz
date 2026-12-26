@@ -308,7 +308,7 @@ struct F
 
 pub fn main() -> i32
     var f: F = F { ok: true, n: 1 }
-    var arr: [2]bool
+    var arr: [2]bool = [false; 2]
     arr[0] = false
     arr[1] = true
     print("field={f.ok} elem={arr[0]},{arr[1]}\\n")

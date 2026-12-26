@@ -102,11 +102,11 @@ OPS = {
 def _program(kind: str, op: str, holder: str) -> str:
     body, _ = OPS[op]
     arr = {"ptr": "store", "pvec": "vs"}.get(kind, "h.f")
-    setup = ("    var store: [4]E\n    var h: H\n" + FILL[kind] + SET.format(arr=arr))
+    setup = ("    var store: [4]E\n    var h: H = H {}\n" + FILL[kind] + SET.format(arr=arr))
     out = DECLS.replace("FIELD", FIELDS[kind])
     if holder == "nested":
         # `o.h.f[i]`: the field one member deeper, as lexis's `rule.selectors.selectors[k]`.
-        setup = setup.replace("var h: H", "var o: O").replace("h.f", "o.h.f")
+        setup = setup.replace("var h: H = H", "var o: O = O").replace("h.f", "o.h.f")
         out += "pub fn main() -> i32\n" + setup + "    var i: u32 = 2\n" + body.replace("h.f", "o.h.f")
     elif holder == "borrow":
         # The element is reached through a `:&` param, as lexis's and angelo's are.

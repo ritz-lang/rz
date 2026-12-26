@@ -1,6 +1,6 @@
 """AGAST #3322: a row of an N-D array is a value, a copy (`let r = g[1]`).
 
-    var g: [2][3]i32
+    var g: [2][3]i32 = [ [0; 3]; 2]
     ...
     let r = g[1]                # an `[3]i32`, as `let r: [3]i32 = g[1]`
     r[0] = 99                   # g[1][0] is unchanged
@@ -27,6 +27,7 @@ import pytest
 
 from array_rules import MOVE_OUT_OF_ELEMENT
 from test_ritz1_array_ptr_element import COMPILERS, compile_with, run_with  # noqa: F401  (fixtures)
+from zero_init import zero_locals
 
 _S = "struct S\n    a: i32\n    b: i32\n\n"
 
@@ -37,7 +38,7 @@ BASES = {
     "global": ("var g: [2][3]{t}\n\n", "", "g[{i}]"),
     "field": (
         "struct H\n    n: i32\n    m: [2][3]{t}\n\n",
-        "    var h: H\n    h.n = 5\n",
+        "    var h: H = H {{}}\n    h.n = 5\n",
         "h.m[{i}]",
     ),
     # The inner row of a rank-3 array: `x[1][0]` of `[2][2][3]T` is a `[3]T`.
@@ -70,7 +71,7 @@ def _program(elem: str, base: str, form: str) -> str:
     out += f"fn take(c: [3]{t}) -> i32\n"
     out += f"    if c[0]{f} != 12 or c[2]{f} != 14\n        return 1\n"
     out += f"    c[0]{f} = 99\n    return c[0]{f} + c[1]{f} - 70\n\n"
-    out += "pub fn main() -> i32\n" + top.format(t=t)
+    out += "pub fn main() -> i32\n" + zero_locals(top.format(t=t))
     for i in range(2):
         for j in range(3):
             cell = spell.format(i=i) + f"[{j}]"
@@ -121,7 +122,7 @@ _PTR_ROW = """\
 pub fn main() -> i32
     var a: i32 = 7
     var b: i32 = 9
-    var g: [2][3]*i32
+    var g: [2][3]*i32 = [ [null; 3]; 2]
     g[1][1] = @a
     g[1][2] = @b
     var c = g[1]
@@ -185,7 +186,7 @@ PLANE_BASES = {
     "global": ("var g: [2][2][3]{t}\n\n", "", "g[{i}]"),
     "field": (
         "struct H\n    n: i32\n    m: [2][2][3]{t}\n\n",
-        "    var h: H\n    h.n = 5\n",
+        "    var h: H = H {{}}\n    h.n = 5\n",
         "h.m[{i}]",
     ),
     # The inner plane of a rank-4 array: `x[1][0]` of `[2][2][2][3]T`.
@@ -212,7 +213,7 @@ def _plane_program(elem: str, base: str, form: str) -> str:
     f = ".b" if elem == "struct" else ""
     src = spell.format(i=1)
     out = (_S if elem == "struct" else "") + pre.format(t=t)
-    out += "pub fn main() -> i32\n" + top.format(t=t)
+    out += "pub fn main() -> i32\n" + zero_locals(top.format(t=t))
     for p in range(2):
         for i in range(2):
             for j in range(3):
@@ -259,7 +260,7 @@ def test_plane_copy_bases(run_with, elem, base, compiler):
 # A plane whose shape doesn't match the annotation is refused by both.
 _PLANE_MISMATCH = """\
 pub fn main() -> i32
-    var g: [2][2][3]i32
+    var g: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]
     let c: [3][2]i32 = g[1]
     return c[0][0]
 """

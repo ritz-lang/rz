@@ -51,7 +51,7 @@ impl P
         k / 2
 
     pub fn huge(t: i64) -> Huge
-        var h: Huge
+        var h: Huge = Huge {}
         h.pad[39] = t
         h.tag = t
         h

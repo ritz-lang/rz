@@ -1,7 +1,7 @@
 """AGAST #2332: an element of a `[N]*T` array is a `*T`, and ritz1 forgot the T.
 
-    var x: [2]i16
-    var a: [2]*i16
+    var x: [2]i16 = [0; 2]
+    var a: [2]*i16 = [null; 2]
     a[1] = @x[0]
     *a[1] = 7           # ritz0 stores 2 bytes, ritz1 stored 8: x[1] gone
 
@@ -42,6 +42,7 @@ import test_table_rows as table_rows
 from test_borrow_param_ref_field import _compile, _run
 from test_ref_into_value import _batch_build, _batch_compile
 from test_table_rows import Refused, Row, Run
+from zero_init import zero_locals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -133,25 +134,25 @@ def _in_fn(params: str, call: str, pre: str = "") -> str:
     """The checks in `f(<params>, x: *T)`, called with the local array `a`."""
     return (pre + f"fn f({params}, x: *{{t}}) -> i32\n" + _CHECKS + "\n"
             + "pub fn main() -> i32\n" + _FILL
-            + "    var a: [2]*{t}\n    a[1] = @x[0]\n"
+            + "    var a: [2]*{t} = [null; 2]\n    a[1] = @x[0]\n"
             + f"    return f({call}, @x[0])\n")
 
 
 _H = "struct H\n    n: i64\n    a: [2]*{t}\n\n"
 HOLDERS = {
-    "local": ("a", _in_main("", "    var a: [2]*{t}\n    a[1] = @x[0]\n")),
+    "local": ("a", _in_main("", "    var a: [2]*{t} = [null; 2]\n    a[1] = @x[0]\n")),
     "mut_param": ("a", _in_fn("a:& [2]*{t}", "a")),
     "value_param": ("a", _in_fn("a: [2]*{t}", "a")),
-    "field": ("h.a", _in_main(_H, "    var h: H\n    h.a[1] = @x[0]\n")),
+    "field": ("h.a", _in_main(_H, "    var h: H = H {{}}\n    h.a[1] = @x[0]\n")),
     "nested_field": ("o.h.a", _in_main(
-        _H + "struct O\n    m: i64\n    h: H\n\n", "    var o: O\n    o.h.a[1] = @x[0]\n")),
-    "field_of_element": ("o[1].a", _in_main(_H, "    var o: [2]H\n    o[1].a[1] = @x[0]\n")),
+        _H + "struct O\n    m: i64\n    h: H\n\n", "    var o: O = O {{}}\n    o.h.a[1] = @x[0]\n")),
+    "field_of_element": ("o[1].a", _in_main(_H, "    var o: [2]H = [H {{}}; 2]\n    o[1].a[1] = @x[0]\n")),
     "field_by_pointer": ("h.a", (
         _H + "fn f(h: *H, x: *{t}) -> i32\n" + _CHECKS + "\n"
         + "pub fn main() -> i32\n" + _FILL
-        + "    var h: H\n    h.a[1] = @x[0]\n    return f(@h, @x[0])\n")),
+        + "    var h: H = H {{}}\n    h.a[1] = @x[0]\n    return f(@h, @x[0])\n")),
     "global": ("g", _in_main("var g: [2]*{t}\n\n", "    g[1] = @x[0]\n")),
-    "two_dimensional": ("b[1]", _in_main("", "    var b: [2][2]*{t}\n    b[1][1] = @x[0]\n")),
+    "two_dimensional": ("b[1]", _in_main("", "    var b: [2][2]*{t} = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n")),
 }
 
 
@@ -159,7 +160,7 @@ def _grid_program(holder: str, ty: str) -> str:
     spelling, template = HOLDERS[holder]
     v0, v1, v2, v3 = SCALARS[ty]
     # _CHECKS carries `{a}`, so the holder's text is formatted once, whole.
-    return template.format(a=spelling, t=ty, v0=v0, v1=v1, v2=v2, v3=v3)
+    return zero_locals(template.format(a=spelling, t=ty, v0=v0, v1=v1, v2=v2, v3=v3))
 
 
 @pytest.fixture
@@ -196,11 +197,11 @@ def _is(expr: str, want: str = "1") -> str:
 
 
 _X = """\
-    var x: [3]i16
+    var x: [3]i16 = [0; 3]
     x[0] = 1
     x[1] = 2
     x[2] = 3
-    var a: [2]*i16
+    var a: [2]*i16 = [null; 2]
     a[0] = @x[1]
     a[1] = @x[0]
 """
@@ -226,7 +227,7 @@ _S_INIT = """\
     s.f = 1.5
     s.d = 2.5
     s.b = true
-    var a: [2]*S
+    var a: [2]*S = [null; 2]
     a[1] = @s
 """
 
@@ -238,7 +239,7 @@ def _s(body: str, pre: str = "") -> str:
 _W = "struct W\n    n: i64\n    a: [2]*S\n\n"
 _G = "var g: [2]*S\n\n"
 _PAIR = "struct S\n    p: i16\n    q: i16\n    r: i32\n\n"
-_PAIR_MAIN = "pub fn main() -> i32\n    var s: [2]S\n    s[1].q = 2\n    var a: [2]*S\n    a[1] = @s[0]\n"
+_PAIR_MAIN = "pub fn main() -> i32\n    var s: [2]S\n    s[1].q = 2\n    var a: [2]*S = [null; 2]\n    a[1] = @s[0]\n"
 
 # Everything here returns 0, on all three compilers.
 SHAPES = {
@@ -262,13 +263,13 @@ SHAPES = {
         "fn f(a:& [2]*i16) -> i32\n    a[0] = a[1]\n    var t: i32 = 0\n    for p in a\n"
         "        if *p == 1\n            t = t + 1\n" + _is("t", "2") + "\n"),
     "two_dimensional_inferred": _x(
-        "    var b: [2][2]*i16\n    b[1][1] = @x[0]\n    let q = b[1][1]\n" + _is("*q")),
+        "    var b: [2][2]*i16 = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n    let q = b[1][1]\n" + _is("*q")),
     "float_literal_store": (
-        "pub fn main() -> i32\n    var x: [2]f32\n    x[0] = 1.5\n    x[1] = 2.5\n"
-        "    var a: [2]*f32\n    a[1] = @x[0]\n    *a[1] = 3.5\n" + _is("x[1]", "2.5")),
+        "pub fn main() -> i32\n    var x: [2]f32 = [0.0; 2]\n    x[0] = 1.5\n    x[1] = 2.5\n"
+        "    var a: [2]*f32 = [null; 2]\n    a[1] = @x[0]\n    *a[1] = 3.5\n" + _is("x[1]", "2.5")),
     "bool_condition": (
-        "pub fn main() -> i32\n    var x: [2]bool\n    x[0] = true\n    x[1] = false\n"
-        "    var a: [2]*bool\n    a[1] = @x[0]\n    if *a[1]\n        return 0\n    return 1\n"),
+        "pub fn main() -> i32\n    var x: [2]bool = [false; 2]\n    x[0] = true\n    x[1] = false\n"
+        "    var a: [2]*bool = [null; 2]\n    a[1] = @x[0]\n    if *a[1]\n        return 0\n    return 1\n"),
     # A generic clone keeps the pointee: monomorph copied the element type only.
     "generic_mut_param": _x(
         "    return f<i32>(a, 0)\n",
@@ -281,13 +282,13 @@ SHAPES = {
         "pub fn main() -> i32\n    return f<i32>(0)\n"),
     "generic_field": (
         "struct B<T>\n    t: T\n    a: [2]*i16\n\n"
-        "pub fn main() -> i32\n" + _X + "    var b: B<i32>\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
+        "pub fn main() -> i32\n" + _X + "    var b: B<i32> = B<i32> {}\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
     "generic_element_local": (
-        "fn f<T>(t: T, p: *T) -> i32\n    var a: [2]*T\n    a[1] = p\n" + _is("*a[1]") + "\n"
+        "fn f<T>(t: T, p: *T) -> i32\n    var a: [2]*T = [null; 2]\n    a[1] = p\n" + _is("*a[1]") + "\n"
         "pub fn main() -> i32\n" + _X + "    return f<i16>(0 as i16, @x[0])\n"),
     "generic_element_field": (
         "struct B<T>\n    a: [2]*T\n\n"
-        "pub fn main() -> i32\n" + _X + "    var b: B<i16>\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
+        "pub fn main() -> i32\n" + _X + "    var b: B<i16> = B<i16> {}\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
     # Struct pointees.  `h.a[i].f` read `[N x %S]` at the array's own address.
     "struct_field_of_element": _s(_is("a[1].q", "2")),
     "struct_f32_field": _s(_is("a[1].f", "1.5")),
@@ -295,7 +296,7 @@ SHAPES = {
     "struct_bool_field": _s("    if a[1].b\n        return 0\n    return 1\n"),
     "struct_deref_then_field": _s(_is("(*a[1]).q", "2")),
     "struct_copy": _s("    let c: S = *a[1]\n" + _is("c.q", "2")),
-    "struct_store": _s("    var t: S\n    t.q = 8\n    *a[1] = t\n" + _is("s.q", "8")),
+    "struct_store": _s("    var t: S = S {}\n    t.q = 8\n    *a[1] = t\n" + _is("s.q", "8")),
     "struct_inferred": _s("    let q = a[1]\n" + _is("q.q", "2")),
     "struct_inferred_store": _s("    let q = a[1]\n    q.q = 7\n" + _is("s.q", "7")),
     "struct_for": _s(
@@ -304,22 +305,22 @@ SHAPES = {
     "struct_global": _s("    g[1] = @s\n" + _is("g[1].q", "2"), _G),
     "struct_global_store": _s("    g[1] = @s\n    g[1].q = 7\n" + _is("s.q", "7"), _G),
     "struct_global_inferred": _s("    g[1] = @s\n    let q = g[1]\n" + _is("q.q", "2"), _G),
-    "struct_in_field": _s("    var h: W\n    h.a[1] = @s\n" + _is("h.a[1].q", "2"), _W),
-    "struct_in_field_store": _s("    var h: W\n    h.a[1] = @s\n    h.a[1].q = 7\n" + _is("s.q", "7"), _W),
-    "struct_in_field_inferred": _s("    var h: W\n    h.a[1] = @s\n    let q = h.a[1]\n" + _is("q.q", "2"), _W),
+    "struct_in_field": _s("    var h: W = W {}\n    h.a[1] = @s\n" + _is("h.a[1].q", "2"), _W),
+    "struct_in_field_store": _s("    var h: W = W {}\n    h.a[1] = @s\n    h.a[1].q = 7\n" + _is("s.q", "7"), _W),
+    "struct_in_field_inferred": _s("    var h: W = W {}\n    h.a[1] = @s\n    let q = h.a[1]\n" + _is("q.q", "2"), _W),
     "struct_in_field_by_pointer": _s(
-        "    var h: W\n    h.a[1] = @s\n    return f(@h)\n",
+        "    var h: W = W {}\n    h.a[1] = @s\n    return f(@h)\n",
         _W + "fn f(h: *W) -> i32\n" + _is("h.a[1].q", "2") + "\n"),
     "struct_mut_param_inferred": _s(
         "    return f(a)\n", "fn f(a:& [2]*S) -> i32\n    let q = a[1]\n" + _is("q.q", "2") + "\n"),
-    "struct_two_dimensional": _s("    var b: [2][2]*S\n    b[1][0] = @s\n" + _is("b[1][0].q", "2")),
+    "struct_two_dimensional": _s("    var b: [2][2]*S = [ [null; 2]; 2]\n    b[1][0] = @s\n" + _is("b[1][0].q", "2")),
     "struct_sum_inferred": _PAIR + _PAIR_MAIN + "    let q = a[1] + 1\n" + _is("q.q", "2"),
     "struct_sum_deref": _PAIR + _PAIR_MAIN + _is("(*(a[1] + 1)).q", "2"),
     "struct_index": _PAIR + _PAIR_MAIN + _is("a[1][1].q", "2"),
     "struct_index_copy": _PAIR + _PAIR_MAIN + "    let c: S = a[1][1]\n" + _is("c.q", "2"),
     "struct_index_store": (
-        _PAIR + "pub fn main() -> i32\n    var s: [2]S\n    var t: S\n    t.q = 2\n"
-        "    var a: [2]*S\n    a[1] = @s[0]\n    a[1][1] = t\n" + _is("s[1].q", "2")),
+        _PAIR + "pub fn main() -> i32\n    var s: [2]S\n    var t: S = S {}\n    t.q = 2\n"
+        "    var a: [2]*S = [null; 2]\n    a[1] = @s[0]\n    a[1][1] = t\n" + _is("s[1].q", "2")),
     "struct_method": _s(
         "    return a[1].m()\n",
         "impl S\n    fn m(self: *S) -> i32\n        if self.q == 2\n            return 0\n        return 1\n\n"),
@@ -327,7 +328,7 @@ SHAPES = {
         "    let q = a[1]\n    return q.m()\n",
         "impl S\n    fn m(self: *S) -> i32\n        if self.q == 2\n            return 0\n        return 1\n\n"),
     "struct_index_f32_field": (
-        _MIXED + "pub fn main() -> i32\n    var s: [2]S\n    s[1].f = 1.5\n    var a: [2]*S\n"
+        _MIXED + "pub fn main() -> i32\n    var s: [2]S\n    s[1].f = 1.5\n    var a: [2]*S = [null; 2]\n"
         "    a[1] = @s[0]\n" + _is("a[1][1].f", "1.5")),
     # The chain goes on through the pointee: an array inside what `a[i]` points at.
     "element_of_global_element": (
@@ -339,17 +340,17 @@ SHAPES = {
         "fn f<T>(a: [2]*T, t: T) -> i32\n" + _is("*a[1]") + "\n"
         "pub fn main() -> i32\n" + _X + "    return f<i16>(a, 0 as i16)\n"),
     "generic_element_for": (
-        "fn f<T>(p: *T) -> i32\n    var a: [2]*T\n    a[0] = p\n    a[1] = p\n    var t: i32 = 0\n"
+        "fn f<T>(p: *T) -> i32\n    var a: [2]*T = [null; 2]\n    a[0] = p\n    a[1] = p\n    var t: i32 = 0\n"
         "    for e in a\n        if *e == 1\n            t = t + 1\n" + _is("t", "2") + "\n"
         "pub fn main() -> i32\n" + _X + "    return f<i16>(@x[0])\n"),
     "generic_two_params": (
         "struct B<T, U>\n    t: T\n    a: [2]*U\n\n"
-        "pub fn main() -> i32\n" + _X + "    var b: B<i32, i16>\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
+        "pub fn main() -> i32\n" + _X + "    var b: B<i32, i16> = B<i32, i16> {}\n    b.a[1] = @x[0]\n" + _is("*b.a[1]")),
     "generic_struct_element": _s(
-        "    var b: B<S>\n    b.a[1] = @s\n" + _is("b.a[1].q", "2"), "struct B<T>\n    a: [2]*T\n\n"),
+        "    var b: B<S> = B<S> {}\n    b.a[1] = @s\n" + _is("b.a[1].q", "2"), "struct B<T>\n    a: [2]*T\n\n"),
     # An enum isn't a StructDef, and it loads as itself.
     "enum_copy": (
-        "enum E\n    A\n    B\n\npub fn main() -> i32\n    var e: E = E.B\n    var a: [2]*E\n"
+        "enum E\n    A\n    B\n\npub fn main() -> i32\n    var e: E = E.B\n    var a: [2]*E = [null; 2]\n"
         "    a[1] = @e\n    let c: E = *a[1]\n    if c == E.B\n        return 0\n    return 1\n"),
 }
 
@@ -360,7 +361,7 @@ _runs("element_shape", SHAPES)
 # An element of a `[N]**T` is a `**T`, and `**b[i]` is a T: two
 # bytes here, where ritz1 took 8 and the store overwrote x[1].  `@a[i]` with
 # `a: [N]*T` is the same `**T`.
-_B = "    var q: *i16 = @x[0]\n    var b: [2]**i16\n    b[1] = @q\n"
+_B = "    var q: *i16 = @x[0]\n    var b: [2]**i16 = [null; 2]\n    b[1] = @q\n"
 _BG = "var g: [2]**i16\n\n"
 _BH = "struct H\n    n: i64\n    b: [2]**i16\n\n"
 POINTER_TO_POINTER = {
@@ -377,21 +378,21 @@ POINTER_TO_POINTER = {
     "address_of_element_store": _x("    let r = @a[1]\n    **r = 7\n" + _is("x[1]", "2")),
     "global": _x("    var q: *i16 = @x[0]\n    g[1] = @q\n    **g[1] = 7\n" + _is("x[1]", "2"), _BG),
     "global_load": _x("    var q: *i16 = @x[0]\n    g[1] = @q\n" + _is("**g[1]"), _BG),
-    "field": _x("    var q: *i16 = @x[0]\n    var h: H\n    h.b[1] = @q\n    **h.b[1] = 7\n"
+    "field": _x("    var q: *i16 = @x[0]\n    var h: H = H {}\n    h.b[1] = @q\n    **h.b[1] = 7\n"
                 + _is("x[1]", "2"), _BH),
-    "field_load": _x("    var q: *i16 = @x[0]\n    var h: H\n    h.b[1] = @q\n" + _is("**h.b[1]"), _BH),
-    "param": _x("    var q: *i16 = @x[0]\n    var b: [2]**i16\n    b[1] = @q\n    return f(b)\n",
+    "field_load": _x("    var q: *i16 = @x[0]\n    var h: H = H {}\n    h.b[1] = @q\n" + _is("**h.b[1]"), _BH),
+    "param": _x("    var q: *i16 = @x[0]\n    var b: [2]**i16 = [null; 2]\n    b[1] = @q\n    return f(b)\n",
                 "fn f(b: [2]**i16) -> i32\n    **b[1] = 7\n    if **b[1] == 7\n        return 0\n"
                 "    return 1\n\n"),
-    "two_dimensional": _x("    var q: *i16 = @x[0]\n    var b: [2][2]**i16\n    b[1][1] = @q\n"
+    "two_dimensional": _x("    var q: *i16 = @x[0]\n    var b: [2][2]**i16 = [ [null; 2]; 2]\n    b[1][1] = @q\n"
                           "    **b[1][1] = 7\n" + _is("x[1]", "2")),
-    "mut_param": _x("    var q: *i16 = @x[0]\n    var b: [2]**i16\n    b[1] = @q\n    return f(b)\n",
+    "mut_param": _x("    var q: *i16 = @x[0]\n    var b: [2]**i16 = [null; 2]\n    b[1] = @q\n    return f(b)\n",
                     "fn f(b:& [2]**i16) -> i32\n    let r = b[1]\n    **r = 7\n" + _is("**b[1]", "7") + "\n"),
     # A struct pointee: `(**b[i]).f` and `(**r).f` reach S.
-    "struct_load": _s("    var p: *S = @s\n    var b: [2]**S\n    b[1] = @p\n" + _is("(**b[1]).q", "2")),
-    "struct_store": _s("    var p: *S = @s\n    var b: [2]**S\n    b[1] = @p\n    (**b[1]).q = 7\n"
+    "struct_load": _s("    var p: *S = @s\n    var b: [2]**S = [null; 2]\n    b[1] = @p\n" + _is("(**b[1]).q", "2")),
+    "struct_store": _s("    var p: *S = @s\n    var b: [2]**S = [null; 2]\n    b[1] = @p\n    (**b[1]).q = 7\n"
                        + _is("s.q", "7")),
-    "struct_inferred": _s("    var p: *S = @s\n    var b: [2]**S\n    b[1] = @p\n    let r = b[1]\n"
+    "struct_inferred": _s("    var p: *S = @s\n    var b: [2]**S = [null; 2]\n    b[1] = @p\n    let r = b[1]\n"
                           + _is("(**r).q", "2")),
     "struct_address_of_element": _s("    let r = @a[1]\n" + _is("(**r).q", "2")),
 }
@@ -419,7 +420,7 @@ ROWS.append(Row("minus_a_count_strides_back", tuple(COMPILERS),
 
 # Elements that aren't pointers keep their arithmetic: nothing here has a pointee.
 ROWS.append(Row("an_integer_element_has_no_stride", tuple(COMPILERS),
-                Run("pub fn main() -> i32\n    var a: [2]i32\n    a[1] = 5\n    return a[1] + 1\n", 6)))
+                Run("pub fn main() -> i32\n    var a: [2]i32 = [0; 2]\n    a[1] = 5\n    return a[1] + 1\n", 6)))
 
 # A store through an element is a store to a T, so a literal has to fit a T.
 # Each of these truncated without a word, or (`a[1][1]`) wrote through the value.
@@ -431,7 +432,7 @@ ROWS.extend(Row(_id("literal_has_to_fit_the_pointee", target), tuple(COMPILERS),
 # The chain through `c[i][j]`, `*(c[i] + j)`, where an element is a `*N` for a raw buffer.
 _INDEXED_SETUP = (
     "struct N\n    m: i64\n    b: [2]*i16\n\npub fn main() -> i32\n" + _X
-    + "    var n: [2]N\n    n[1].b[1] = @x[0]\n    var c: [2]*N\n    c[1] = @n[0]\n")
+    + "    var n: [2]N = [N {}; 2]\n    n[1].b[1] = @x[0]\n    var c: [2]*N = [null; 2]\n    c[1] = @n[0]\n")
 _INDEXED_ELEMENT = {
     "deref": _is("*c[1][1].b[1]"),
     "let": "    let e: *i16 = c[1][1].b[1]\n" + _is("*e"),
@@ -453,13 +454,13 @@ ELEMENT_ADDRESSES = {
     "inferred_store": _x("    let r = @&a[1][1]\n    *r = 7\n" + _is("x[1] * 10 + x[2]", "73")),
     "inferred_stride": _x("    let r = @a[1][1]\n" + _is("*((r as *i16) + 1)", "3")),  # R20: `r + 1` is refused
     "deref": _x(_is("*@a[1][1]", "2")),
-    "field": _x("    var h: H\n    h.a[1] = @x[0]\n    let r = @&h.a[1][1]\n    *r = 7\n"
+    "field": _x("    var h: H = H {}\n    h.a[1] = @x[0]\n    let r = @&h.a[1][1]\n    *r = 7\n"
                 + _is("x[1]", "7"), _ADDR_H),
     "struct": _PAIR + _PAIR_MAIN + "    let r = @&a[1][1]\n    r.q = 5\n" + _is("s[1].q", "5"),
     "two_dimensional_pointers": _x(
-        "    var b: [2][2]*i16\n    b[1][1] = @x[0]\n    let r = @b[1][1]\n" + _is("**r")),
+        "    var b: [2][2]*i16 = [ [null; 2]; 2]\n    b[1][1] = @x[0]\n    let r = @b[1][1]\n" + _is("**r")),
     "two_dimensional_values": (
-        "pub fn main() -> i32\n    var b: [2][2]i16\n    let r = @&b[1][1]\n    *r = 7\n"
+        "pub fn main() -> i32\n    var b: [2][2]i16 = [ [0; 2]; 2]\n    let r = @&b[1][1]\n    *r = 7\n"
         + _is("b[1][1]", "7")),
 }
 
@@ -492,10 +493,10 @@ _ADDR_H = "struct H\n    a: [2]*i16\n    p: *i16\n    k: i32\n\n"
 ADDR_OF_SLICE = {
     "array_local": ("", "    let r = @x[0..2]\n", "an array can't be sliced"),
     "pointer_local": ("", "    var p: *i16 = @x[0]\n    let r = @p[0..2]\n", "a pointer can't be sliced"),
-    "array_field": (_ADDR_H, "    var h: H\n    let r = @h.a[0..2]\n", "an array can't be sliced"),
-    "pointer_field": (_ADDR_H, "    var h: H\n    h.p = @x[0]\n    let r = @h.p[0..2]\n",
+    "array_field": (_ADDR_H, "    var h: H = H {}\n    let r = @h.a[0..2]\n", "an array can't be sliced"),
+    "pointer_field": (_ADDR_H, "    var h: H = H {}\n    h.p = @x[0]\n    let r = @h.p[0..2]\n",
                       "a pointer can't be sliced"),
-    "int_field": (_ADDR_H, "    var h: H\n    h.k = 1\n    let r = @h.k[0..2]\n", "this can't be sliced"),
+    "int_field": (_ADDR_H, "    var h: H = H {}\n    h.k = 1\n    let r = @h.k[0..2]\n", "this can't be sliced"),
     # A String slices, but its slice is a new value, with no place to point at.
     "string": ("import ritzlib.string\n\n",
                '    var s: String = string_from("abcd")\n    let r = @s[0..2]\n',
@@ -526,7 +527,7 @@ FOR_OVER = {
         "    g[0] = @x[0]\n    g[1] = @x[0]\n    var t: i32 = 0\n    for p in g\n"
         "        if *p == 1\n            t = t + 1\n" + _is("t", "2"), _FOR_G),
     "field": _x(
-        "    var h: H\n    h.a[0] = @x[0]\n    h.a[1] = @x[0]\n    var t: i32 = 0\n    for p in h.a\n"
+        "    var h: H = H {}\n    h.a[0] = @x[0]\n    h.a[1] = @x[0]\n    var t: i32 = 0\n    for p in h.a\n"
         "        if *p == 1\n            t = t + 1\n" + _is("t", "2"), _FOR_H),
 }
 
@@ -542,7 +543,7 @@ ROWS.append(Row("inferred_copy_of_a_struct_element_deref", tuple(COMPILERS),
 # as `let c: S = ...`.  `a[1][1]` stayed i64: "unhandled EXPR_MEMBER".  `p[0]`
 # too (once ritz1 loaded it as an S).
 # s[1] is the one with q == 2; a[0] and p point at it, a[1] at s[0].
-_COPY_MAIN = (_PAIR + "pub fn main() -> i32\n    var s: [2]S\n    s[1].q = 2\n    var a: [2]*S\n"
+_COPY_MAIN = (_PAIR + "pub fn main() -> i32\n    var s: [2]S\n    s[1].q = 2\n    var a: [2]*S = [null; 2]\n"
               "    a[0] = @s[1]\n    a[1] = @s[0]\n    let p: *S = @s[1]\n")
 INFERRED_COPIES = {
     "deref": "*p",
@@ -565,8 +566,8 @@ ROWS.append(Row("untyped_let_of_an_element_index_is_a_copy", tuple(COMPILERS),
 # `c[1].q` was "unhandled EXPR_MEMBER".  p0 points at s0[0], so c[1] is s0[1];
 # b[0] points at ps, so `b[0][1]` is ps[1], one pointer on, also at s0[1].
 _PP_MAIN = (_PAIR + "pub fn main() -> i32\n    var s0: [2]S\n    s0[0].q = 1\n    s0[1].q = 2\n"
-            "    var p0: *S = @s0[0]\n    var ps: [2]*S\n    ps[0] = @s0[0]\n    ps[1] = @s0[1]\n"
-            "    var b: [2]**S\n    b[0] = @ps[0]\n    b[1] = @p0\n    let c = b[1][0]\n")
+            "    var p0: *S = @s0[0]\n    var ps: [2]*S = [null; 2]\n    ps[0] = @s0[0]\n    ps[1] = @s0[1]\n"
+            "    var b: [2]**S = [null; 2]\n    b[0] = @ps[0]\n    b[1] = @p0\n    let c = b[1][0]\n")
 PTR_PTR_ELEMENT_INDEX = {
     "index_field": _is("c[1].q", "2"),
     "deref_field": _is("(*c).q", "1"),
@@ -587,7 +588,7 @@ _runs("ptr_ptr_element_index_is_a_pointer", {n: _PP_MAIN + b for n, b in PTR_PTR
 # ritz0 does `let c = *p`.  ritz1 copied `*a[0]` silently.
 _DROP_MAIN = (
     "var DROPS: i32 = 0\n\nstruct T\n    id: i32\n\nimpl Drop for T\n    fn drop(self: @&T)\n"
-    "        DROPS = DROPS + 1\n\npub fn main() -> i32\n    var s: [2]T\n    var a: [2]*T\n"
+    "        DROPS = DROPS + 1\n\npub fn main() -> i32\n    var s: [2]T\n    var a: [2]*T = [null; 2]\n"
     "    a[0] = @s[1]\n    a[1] = @s[0]\n    let p: *T = @s[1]\n")
 _DROP_LINE = _DROP_MAIN.count("\n") + 1
 DROP_READS = INFERRED_COPIES
@@ -611,7 +612,7 @@ GENERIC_PTR_ELEMENT = {
     "scalar_write": _GENERIC_PTR_FN + "pub fn main() -> i32\n" + _X
     + "    f<i16>(a, 9 as i16)\n" + _is("x[1]", "9"),
     "struct_write": _GENERIC_PTR_FN + "pub fn main() -> i32\n    var s: [2]P\n    s[1].q = 4\n"
-    + "    var a: [2]*P\n    a[0] = @s[1]\n    a[1] = @s[0]\n    var t: P\n    t.m = 0\n    t.q = 6\n"
+    + "    var a: [2]*P = [null; 2]\n    a[0] = @s[1]\n    a[1] = @s[0]\n    var t: P = P {}\n    t.m = 0\n    t.q = 6\n"
     + "    f<P>(a, t)\n" + _is("s[1].q", "6"),
 }
 
@@ -621,8 +622,8 @@ _runs("generic_pointer_element_mut_param", GENERIC_PTR_ELEMENT)
 
 # What it still refuses: another length, or an element that isn't a `*T`.
 GENERIC_PTR_WRONG = {
-    "wrong_len": "    var b: [3]*i16\n    b[0] = @x[0]\n    return f<i16>(b, 0 as i16)\n",
-    "value_element": "    var y: [2]i16\n    return f<i16>(y, 0 as i16)\n",
+    "wrong_len": "    var b: [3]*i16 = [null; 3]\n    b[0] = @x[0]\n    return f<i16>(b, 0 as i16)\n",
+    "value_element": "    var y: [2]i16 = [0; 2]\n    return f<i16>(y, 0 as i16)\n",
 }
 
 
@@ -637,11 +638,11 @@ for _name in sorted(GENERIC_PTR_WRONG):
 # `p[i]` with `p: *S` is the S at `p + i`, a copy, as `*(p + i)`.  ritz1 loaded an i64 from it: `let c: S = p[0]` was a clang error.
 # T is 12 bytes, so an 8-byte stride or load lands on the wrong field.
 _T_MAIN = ("struct T\n    a: i32\n    b: i32\n    c: i32\n\npub fn main() -> i32\n"
-           "    var t: [3]T\n    t[1].b = 5\n    t[2].b = 6\n    t[2].c = 7\n    let p: *T = @t[0]\n")
+           "    var t: [3]T = [T {}; 3]\n    t[1].b = 5\n    t[2].b = 6\n    t[2].c = 7\n    let p: *T = @t[0]\n")
 POINTER_INDEX_READS = {
     "typed": "    let c: T = p[1]\n" + _is("c.b", "5"),
     "inferred": "    let c = p[2]\n" + _is("c.b + c.c", "13"),
-    "assign": "    var c: T\n    c = p[2]\n" + _is("c.c", "7"),
+    "assign": "    var c: T = T {}\n    c = p[2]\n" + _is("c.c", "7"),
     "copy": "    var c = p[1]\n    c.b = 9\n" + _is("t[1].b + c.b", "14"),
 }
 

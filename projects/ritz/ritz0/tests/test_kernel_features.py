@@ -424,7 +424,7 @@ fn go(p: u64) -> i64
 """,
     "array_element": """\
 fn go(p: u64) -> i64
-    var a: [2]WinFn5
+    var a: [2]WinFn5 = [p as WinFn5; 2]
     a[1] = p as WinFn5
     a[1](1, 2, 3, 4, 5)
 """,

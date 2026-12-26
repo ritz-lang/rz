@@ -174,7 +174,7 @@ CASES.update({
     # The ticket's repro: a scalar element, read back by index.
     "array_field": (ARRAYS + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     let arr = h.a
     return arr[0] + arr[1] * 10 + arr[2] * 50
@@ -182,7 +182,7 @@ pub fn main() -> i32
     # A struct element: `ps[1].x` indexes the copy as `[2]In`.
     "struct_array_field": (ARRAYS + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     let ps = h.ps
     return ps[1].x
@@ -194,7 +194,7 @@ fn get(p: *H) -> i32
     return a[2]
 
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     return get(@h)
 """, 4),
@@ -208,7 +208,7 @@ pub fn main() -> i32
     var i = In { x: 7 }
     var b: [2]u8
     b[1] = 30
-    var h: Q
+    var h: Q = Q {}
     h.ps[1] = @i
     h.ns[1] = @b[1]
     let q = h.ps
@@ -218,7 +218,7 @@ pub fn main() -> i32
     # A copy: writing it leaves the field alone.
     "array_field_copy_not_alias": (ARRAYS + """\
 pub fn main() -> i32
-    var h: H
+    var h: H = H {}
     fill(@h)
     var a = h.a
     a[0] = 40

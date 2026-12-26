@@ -8,7 +8,7 @@ import it.  move_checker re-exports every name here.
 """
 
 from typing import Dict, Set, List, Optional, Tuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 import ritz_ast as rast
 
@@ -408,4 +408,6 @@ def _subst(ty: rast.Type, subst: Dict[str, rast.Type]) -> rast.Type:
         return rast.ArrayType(ty.span, ty.size, _subst(ty.inner, subst))
     if isinstance(ty, rast.TupleType):
         return rast.TupleType(ty.span, [_subst(t, subst) for t in ty.elements])
+    if isinstance(ty, (rast.PtrType, rast.RefType)):
+        return replace(ty, inner=_subst(ty.inner, subst))
     return ty

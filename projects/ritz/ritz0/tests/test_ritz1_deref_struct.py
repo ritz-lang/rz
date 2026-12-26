@@ -67,14 +67,14 @@ fn get(p: *D, i: i64) -> i64
     return d.a
 
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 7
     return get(@arr[0], 1) as i32
 """
 
 LET_LOCAL = STRUCT_D + """\
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 3
     arr[1].b = 4
     let q: *D = @arr[1]
@@ -86,7 +86,7 @@ pub fn main() -> i32
 # mid-element 0 and reading a = 0, b = 0.
 LET_LOCAL_PTR_ADD = STRUCT_D + """\
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 3
     arr[1].b = 4
     let q: *D = @arr[0]
@@ -102,7 +102,7 @@ fn get(p: *D, i: i64) -> i64
     return d.a + d.b
 
 pub fn main() -> i32
-    var arr: [3]D
+    var arr: [3]D = [D {}; 3]
     arr[1].a = 3
     arr[1].b = 4
     return get(@arr[0], 2) as i32
@@ -121,7 +121,7 @@ fn get(h: *H, i: i64) -> i64
     return d.a + d.b + e.a
 
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[0].a = 1
     arr[1].a = 2
     arr[1].b = 4
@@ -145,7 +145,7 @@ fn get(w: *W, i: i64) -> i64
     return d.a + d.b
 
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 3
     arr[1].b = 4
     var w: W
@@ -195,7 +195,7 @@ fn get(p: *D, i: i64) -> i64
     return (d.a as i64) + (d.b as i64)
 
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 3
     arr[1].b = 4
     return get(@arr[0], 1) as i32
@@ -220,7 +220,7 @@ fn shift(l: *L, j: i64)
     *(l.items + j + 1) = *other
 
 pub fn main() -> i32
-    var arr: [3]E
+    var arr: [3]E = [E {}; 3]
     arr[0].a = 1
     arr[0].b = 2
     arr[0].c = 4
@@ -249,7 +249,7 @@ pub fn main() -> i32
     d.a = 3
     d.b = 4
     let v: *D = @d
-    var arr: [4]D
+    var arr: [4]D = [D {}; 4]
     arr[2] = *v
     return (arr[2].a + arr[2].b) as i32
 """
@@ -379,7 +379,7 @@ GLOBAL_PTR_ADD = STRUCT_D + """\
 var g_p: *D = null
 
 pub fn main() -> i32
-    var arr: [2]D
+    var arr: [2]D = [D {}; 2]
     arr[1].a = 3
     arr[1].b = 4
     g_p = @arr[0]

@@ -229,7 +229,7 @@ fn main() -> i32
         return 35
     # A desktop holds PTY_MAX pairs: a terminal per window plus tools that
     # make their own. Fill every slot, refuse one more, then free them all.
-    var ids: [PTY_MAX]i32
+    var ids: [PTY_MAX]i32 = [0; PTY_MAX]
     for n in 0..PTY_MAX
         let p: i32 = pair()
         if p < 0

@@ -89,7 +89,7 @@ def _program(storage, form):
     """The body runs in `main`, except `assert`, which is refused there: it
     runs in a [[test_helper]] that `main` returns."""
     glob = "var ts: [4]T\n" if storage == "global" else ""
-    local = "    var ts: [4]T\n" if storage == "local" else ""
+    local = "    var ts: [4]T = [T {}; 4]\n" if storage == "local" else ""
     fn = "pub fn main() -> i32"
     tail = ""
     if form == "assert":
@@ -127,7 +127,7 @@ BOOL_ARRAY_BODY = """\
 
 def _bool_array_program(storage):
     glob = "var bs: [4]bool\n" if storage == "global" else ""
-    local = "    var bs: [4]bool\n" if storage == "local" else ""
+    local = "    var bs: [4]bool = [false; 4]\n" if storage == "local" else ""
     return f"""\
 {glob}
 pub fn main() -> i32
