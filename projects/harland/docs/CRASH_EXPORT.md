@@ -99,8 +99,12 @@ found, the seat handoff included, and needs no network.
   (and at most 64 KiB), and `msc_crash_write` sends WRITE (10)s of up to
   eight sectors: the CBW and the data on the bulk OUT ring, then, once the
   data is sent, the CSW read on the bulk IN ring, reading the controller's
-  event ring until each stage lands, under a 2 s TSC deadline per command. The file holds the ring's newest bytes, oldest first, and zeros
-  after them. Like the network sink it logs nothing.
+  event ring until each stage lands, under a 2 s TSC deadline per command.
+  The file holds the ring's newest bytes, oldest first, and zeros after
+  them. A refused or short write is sensed and written again, smaller if it
+  keeps failing, as a log save's is (below); a broken transport ends the
+  write, since reset recovery needs events the panic does not poll. Like the
+  network sink it logs nothing.
 - **Only on the BSP.** The USB driver is BSP-owned (docs/USB.md
   "Concurrency"): a panic on an AP could have interrupted nothing, but the
   BSP may be inside `xhci_irq` at that moment, so the sink writes only when
@@ -130,12 +134,36 @@ word `kernel-log`) makes the kernel save its log to the stick by itself.
   the command in flight finish, then writes the crash file.
 - **Reading it.** Give the machine 40 s at the prompt, or 5 s after a hotplug,
   power it off, and mount the stick elsewhere. The save says so only in the
-  log (`\harland\kernel.log written (N bytes)`), not on the screen, where the
-  line would land on the prompt. The line follows its own save, so the file
-  shows it only for the save before.
+  log (`\harland\kernel.log written (N bytes)`, with the transfer size when
+  it is under eight sectors), not on the screen, where the line would land
+  on the prompt. The line follows its own save, so the file shows it only
+  for the save before.
 
-A failed write stops the stick until it is plugged in again, which is itself
-a hotplug and saves the log.
+### A write the stick refuses
+
+A real stick need not take what QEMU's does: it can refuse a WRITE (10),
+stall it, take part of it, or drop it and never send the CSW. A save that
+stopped there would leave the file at the pages before it, and one left
+waiting for a CSW would hold off every later save.
+`drivers/usb/stick_write.ritz` (pure;
+`test/test_stick_write.ritz` drives it against model sticks) plans each
+command from the last one's end:
+
+- **Refused** (the CSW says Failed): REQUEST SENSE, whose key and codes go to
+  the log (`... kernel.log sense key K, ASC 0xAA, ASCQ 0xQQ`), then the run
+  again.
+- **Broken** (a STALL or other transfer error, a phase error, a bad CSW, or
+  no CSW within 5 s, which `msc_tick` checks on the BSP's tick): Bulk-Only
+  reset recovery (docs/USB.md "Mass storage"), then the run again.
+- **Short** (Passed with a residue): the run again.
+
+Each failure is logged as `... kernel.log WRITE (10) of N sector(s) at byte
+B: <why>`. A run that fails twice at one size is written in halves, down to
+one sector, and later runs and saves keep the size that landed. A run that
+fails twice at one sector ends the save with `... kernel.log save stopped:
+B of N bytes written (<why>)`. A stopped save leaves the stick Ready: the
+next save rewrites the whole file. Only a failed recovery stops the stick,
+until it is plugged in again, which is itself a hotplug and saves the log.
 
 ## Boot option
 
@@ -183,12 +211,17 @@ byte.
 laptop stick on the Acer's machine with no keyboard and no serial port. It
 polls `\harland\kernel.log` in the image until it holds the `[i8042]` probe
 line and rzsh waiting for input, plugs a USB mouse in and waits for the
-mouse's lines, then kills QEMU and checks the file again.
+mouse's lines, then kills QEMU and checks the file again. `STICK=slow`
+throttles the stick's writes until a page's WRITE (10) outlasts the
+deadline: the save must still hold the whole log, through reset recovery
+and smaller writes, and the save after it must hold the timeouts and the
+transfer size it came down to.
 
 The framing's chunk count, chunk length and header bytes are host tests:
 `test/test_crash_export_frame.ritz`. The klog hooks (both sinks run, in
 order; a full table refuses) are `test/test_klog.ritz`. The BOT and SCSI
-encoding is `usb_abi/test/test_msc.ritz`; the FAT32 locator is
+encoding is `usb_abi/test/test_msc.ritz`; a write's retries, recovery and
+smaller sizes are `test/test_stick_write.ritz`; the FAT32 locator is
 `fat_abi/test/test_locate.ritz`.
 
 ## References

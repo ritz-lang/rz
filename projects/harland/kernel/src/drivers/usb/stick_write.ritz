@@ -1,0 +1,140 @@
+# drivers/usb/stick_write.ritz: one file on a Bulk-Only stick overwritten a
+# WRITE (10) at a time, as far as the commands' results allow
+# (docs/CRASH_EXPORT.md "A write the stick refuses").
+#
+# Pure: the driver (msc.ritz) runs each step this asks for and says how it
+# ended, so test/test_stick_write.ritz drives it against model sticks on the
+# host.
+#
+# A run that fails is written again from its first sector, after the step
+# its failure needs: REQUEST SENSE for a refusal, Bulk-Only reset recovery
+# for a broken transport, nothing for a short write. After TRIES_PER_SIZE
+# failures at one transfer size the size halves, down to one sector, so a
+# stick that refuses, stalls, short-writes or drops the larger commands
+# still takes the file. A run that fails at one sector ends the write. A run
+# that lands clears the count and keeps its size for the rest of the file.
+
+import ritzlib.option { Option }
+import fat_abi.locate { FatFile, FilePos, FileRun, FAT_SECTOR_BYTES }
+
+# The largest WRITE (10) the driver sends: one data page of sectors.
+pub const WRITE_SECTORS_MAX: i64 = 8
+# Failures of one run at one transfer size before the size halves.
+pub const TRIES_PER_SIZE: u32 = 2
+
+# How a command ended.
+pub enum Landed
+    Passed(u32)             # the CSW said Passed; the residue, bytes the stick did not take
+    Refused                 # the CSW said Failed
+    Broken                  # a STALL, a transfer error, a bad CSW, or no CSW in time
+
+# Why a write ended before the file did.
+pub enum WriteFault
+    ShortWrite              # the stick took part of a one-sector run
+    Refused
+    Broken
+
+pub struct WriteStop
+    at: i64                 # the failed run's file offset: the bytes before it are written
+    fault: WriteFault
+
+# What the driver does next.
+pub enum WriteStep
+    Write(FileRun)          # one WRITE (10); then landed()
+    Sense                   # REQUEST SENSE; then next()
+    Recover                 # Bulk-Only reset recovery; then next()
+    Done                    # every sector of the file is written
+    Stopped(WriteStop)
+
+enum Ahead
+    Plan                    # the run after `pos`
+    Again                   # the run at `from` again
+    Sense
+    Recover
+    Stop(WriteStop)
+    Finished
+
+pub struct StickWrite
+    file: FatFile
+    from: FilePos           # where the run in flight starts
+    pos: FilePos            # past it
+    sectors: i64            # the transfer size allowed
+    fails: u32              # this run's failures at this size
+    ahead: Ahead
+    stop: Option<WriteStop> # set once the write cannot go on: Ahead.Stop follows the repair
+
+impl StickWrite
+    # A write of `file` from its first sector, with WRITE (10)s of at most
+    # `sectors` sectors (clamped to 1..WRITE_SECTORS_MAX).
+    pub fn new(file: FatFile, sectors: i64) -> StickWrite
+        var size: i64 = if sectors < 1 then 1 else sectors
+        if size > WRITE_SECTORS_MAX
+            size = WRITE_SECTORS_MAX
+        let start: FilePos = FilePos.start()
+        StickWrite {
+            file: file, from: start, pos: start, sectors: size, fails: 0, ahead: Ahead.Plan, stop: None
+        }
+
+    # The transfer size the write has come down to: where the stick's next
+    # write starts.
+    pub fn sectors(self: @StickWrite) -> i64
+        self.sectors
+
+    # The step to run next.
+    pub fn next(self: @&StickWrite) -> WriteStep
+        match self.ahead
+            Plan => self.plan()
+            Again =>
+                self.pos = self.from
+                self.plan()
+            Sense =>
+                self.after_repair()
+                WriteStep.Sense
+            Recover =>
+                self.after_repair()
+                WriteStep.Recover
+            Stop(s) => WriteStep.Stopped(s)
+            Finished => WriteStep.Done
+
+    # How the newest Write's command ended, or that a Sense's broke. A
+    # Recover that fails is the driver's to report: the stick cannot take
+    # another command.
+    pub fn landed(self: @&StickWrite, l: Landed)
+        match l
+            Passed(residue) =>
+                if residue == 0
+                    self.fails = 0
+                    self.ahead = Ahead.Plan
+                else
+                    self.failed(WriteFault.ShortWrite)
+            Refused => self.failed(WriteFault.Refused)
+            Broken => self.failed(WriteFault.Broken)
+
+    fn plan(self: @&StickWrite) -> WriteStep
+        self.from = self.pos
+        self.ahead = Ahead.Plan
+        match self.file.next_run(@&self.pos, self.sectors)
+            Some(r) => WriteStep.Write(r)
+            None =>
+                self.ahead = Ahead.Finished
+                WriteStep.Done
+
+    # Once the repair a failure needs is done: the run again, or the stop.
+    fn after_repair(self: @&StickWrite)
+        self.ahead = match self.stop
+            Some(s) => Ahead.Stop(s)
+            None => Ahead.Again
+
+    fn failed(self: @&StickWrite, fault: WriteFault)
+        self.fails += 1
+        if self.fails >= TRIES_PER_SIZE
+            if self.sectors == 1
+                let at: i64 = self.from.walked * FAT_SECTOR_BYTES
+                self.stop = Some(WriteStop { at: at, fault: fault })
+            else
+                self.sectors = self.sectors / 2
+                self.fails = 0
+        match fault
+            ShortWrite => self.after_repair()
+            Refused => self.ahead = Ahead.Sense
+            Broken => self.ahead = Ahead.Recover
