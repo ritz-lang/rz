@@ -4,8 +4,13 @@ output "instance_id" {
 }
 
 output "ami_id" {
-  description = "The AMI registered from the snapshot"
-  value       = aws_ami.harland.id
+  description = "The AMI the instance booted: registered from the snapshot, or --ami's"
+  value       = local.ami_id
+}
+
+output "public_ip" {
+  description = "Harland's public IP for the --ami SSH check, or empty"
+  value       = aws_instance.harland.public_ip
 }
 
 # AGAST #1851: the acceptance peer, empty when peer_ping is false. Splat

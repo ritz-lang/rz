@@ -118,7 +118,11 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
    `SHA256SUMS` before uploading, so the AMI is provably the bytes CI
    built. It registers a UEFI + ENA AMI, boots it on a t3 with a data
    volume, checks it over SSH, makes it public in `us-west-2`, and cleans
-   up everything but the AMI. Note the AMI id it prints.
+   up everything but the AMI. Note the AMI id it prints; it is also in the
+   directory's `ec2.json`, with its snapshot and the disk's sha256s. The
+   AMI's disk differs from the release's in its `harland/cmdline` alone,
+   the EC2 line (`iac/README.md`, "A release's AMI"). Commit the boot log it
+   saves under `projects/indium/boot-logs/`.
 
 5. **Sign `SHA256SUMS`** on omegalisk with the release key issued from the
    production root (`tools/pkgkeys.py`, AGAST #6034; root custody #6035):

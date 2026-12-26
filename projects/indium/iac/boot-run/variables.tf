@@ -30,3 +30,21 @@ variable "peer_ping" {
   type        = bool
   default     = true
 }
+
+variable "ami_id" {
+  description = "An AMI to boot instead of registering one from snapshot_id (run.sh --ami); never in this state"
+  type        = string
+  default     = ""
+}
+
+variable "ssh_cidr" {
+  description = "The one CIDR allowed to SSH in, with a public IP (run.sh --ami); empty: no SSH"
+  type        = string
+  default     = ""
+}
+
+variable "ssh_public_key" {
+  description = "The run's throwaway OpenSSH public key, as the instance's key pair; empty: none"
+  type        = string
+  default     = ""
+}

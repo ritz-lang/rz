@@ -421,7 +421,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
+.PHONY: all clean release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
 
 all: iso
 
@@ -742,6 +742,23 @@ release:
 		--initramfs $(RELEASE_TAR) --cmdline '$(CMDLINE_release)' --plan $(RELEASE_PLAN) \
 		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))" \
 		--launcher dist/indium-run --install docs/INSTALL.md
+
+# The release's EC2 AMI, by hand on the release manager's host, never from
+# CI (decision R-D2): tools/ec2_ami.py checks the disk of
+# DIST_DIR/indium-$(VERSION)-published/ (downloaded from the GitHub release)
+# or else DIST_DIR/indium-$(VERSION)/ against SHA256SUMS, uploads a copy
+# whose command line is CMDLINE_ec2, registers it (UEFI, ENA, an encrypted
+# gp3 data volume), boots it once through iac/run.sh --ami, logs in over ssh,
+# and makes a tagged version public in us-west-2. The AMI id goes to stdout
+# and the release dir's ec2.json. EC2_AMI_ARGS adds options: --root
+# root.pub once SHA256SUMS.sig is there, --visibility, --dry-run (no AWS).
+RELEASE_AMI_DIR = $(firstword $(wildcard $(DIST_DIR)/indium-$(VERSION)-published) $(DIST_DIR)/indium-$(VERSION))
+EC2_AMI_ARGS ?=
+
+release-ami:
+	$(if $(VERSION),,$(error release-ami: VERSION=<ver> names the release, DIST_DIR/indium-<ver>[-published]/))
+	python3 ./tools/ec2_ami.py release $(RELEASE_AMI_DIR) --version '$(VERSION)' \
+		--cmdline '$(CMDLINE_ec2)' $(EC2_AMI_ARGS)
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
 # or off restages harland's starter files.
@@ -1185,6 +1202,7 @@ help:
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  release     - Release build into dist/indium-<ver>/ (tagged, clean tree; RELEASE_DEV=1)"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
+	@echo "  release-ami - The release's AMI from its disk: VERSION=<ver> (by hand, never CI)"
 	@echo ""
 	@echo "Run Targets:"
 	@echo "  run         - Boot in QEMU (UEFI, translating IOMMU; ring-3 networking)"
