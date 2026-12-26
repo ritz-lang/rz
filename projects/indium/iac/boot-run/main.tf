@@ -7,6 +7,10 @@
 # whose user-data pings harland's private IP until it gets a reply. Harland's
 # serial log then shows the inbound echo request and the reply it sent.
 # Nothing else is reachable.
+#
+# run.sh --ami boots a release AMI instead (ami_id): no AMI is registered
+# here, and the instance gets a public address, the run's key pair and SSH
+# from ssh_cidr alone, for the launch check's `ssh indium@<ip> uname -a`.
 
 data "aws_vpc" "default" {
   default = true
@@ -23,9 +27,13 @@ data "aws_subnets" "default" {
 
 locals {
   subnet_id = sort(data.aws_subnets.default.ids)[0]
+  # run.sh --ami boots an AMI made before the run (tools/ec2_ami.py); this
+  # state never holds it, so the run's destroy cannot remove it.
+  ami_id = var.ami_id == "" ? aws_ami.harland[0].id : var.ami_id
 }
 
 resource "aws_ami" "harland" {
+  count               = var.ami_id == "" ? 1 : 0
   name                = "harland-boot-run-${var.run_id}"
   description         = "Harland (indium) boot run ${var.run_id}, AGAST #1849"
   virtualization_type = "hvm"
@@ -44,7 +52,7 @@ resource "aws_ami" "harland" {
 
 resource "aws_security_group" "harland" {
   name        = "harland-boot-run-${var.run_id}"
-  description = "Harland boot run: peer ICMP only; egress for DHCP and pings"
+  description = "Harland boot run: peer ICMP; SSH from one address on --ami runs; egress"
   vpc_id      = data.aws_vpc.default.id
 
   # The acceptance peer pings harland; self = true covers both directions
@@ -57,6 +65,19 @@ resource "aws_security_group" "harland" {
     self        = true
   }
 
+  # The --ami SSH check only, from one address: an inline rule, since a
+  # group's inline rules and separate rule resources must not be mixed.
+  dynamic "ingress" {
+    for_each = var.ssh_cidr == "" ? [] : [var.ssh_cidr]
+    content {
+      description = "SSH from the host running the launch check"
+      from_port   = 22
+      to_port     = 22
+      protocol    = "tcp"
+      cidr_blocks = [ingress.value]
+    }
+  }
+
   # DHCP and the gateway ping are outbound; without this nothing is sent.
   egress {
     description = "DHCP, gateway and peer pings"
@@ -67,12 +88,23 @@ resource "aws_security_group" "harland" {
   }
 }
 
+# The --ami launch check logs in over SSH from the host running run.sh:
+# port 22 from that one address (the security group's dynamic ingress), a
+# public address for the instance, and a key pair made for the run, which
+# setup installs from instance metadata as the `indium` account's key.
+resource "aws_key_pair" "launch" {
+  count      = var.ssh_public_key == "" ? 0 : 1
+  key_name   = "harland-boot-run-${var.run_id}"
+  public_key = var.ssh_public_key
+}
+
 resource "aws_instance" "harland" {
-  ami                         = aws_ami.harland.id
+  ami                         = local.ami_id
   instance_type               = var.instance_type
   subnet_id                   = local.subnet_id
   vpc_security_group_ids      = [aws_security_group.harland.id]
-  associate_public_ip_address = false
+  associate_public_ip_address = var.ssh_cidr != ""
+  key_name                    = var.ssh_public_key == "" ? null : aws_key_pair.launch[0].key_name
 
   # A guest that powers off ends the bill: terminate, not stop.
   instance_initiated_shutdown_behavior = "terminate"

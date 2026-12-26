@@ -18,6 +18,15 @@
 #   verify-state     terraform state list must be empty, else LEAK
 #   delete-snapshot  every snapshot tagged with this run's RunId
 #
+# --ami ID boots an AMI made before the run (tools/ec2_ami.py, `make
+# release-ami`) instead: no build and no snapshot; describe-images gives its
+# Version tag, a throwaway ed25519 key pair and a port-22 rule for this
+# host's address alone let `ssh indium@<public ip> uname -a` in once the
+# serial console shows the shell, and that line must name the version. The
+# AMI is passed to terraform as a variable, never put in its state, and no
+# snapshot is deleted: the AMI and its snapshot outlive the run, whatever
+# happens. There is no ping peer.
+#
 # Cost guard (Aaron, 2026-11-08): t3.micro only (boot-run/variables.tf
 # rejects anything else), auto-destroy, and at most 15 minutes of instance
 # time per run: polling stops at most CEILING - TERMINATE_RESERVE seconds
@@ -27,14 +36,17 @@
 # Never run from CI: the DEFAULT profile on Aaron's host is the only
 # credential this is meant for.
 #
-# Exit codes: 0 reached rzsh; 1 a step failed; 2 usage; 3 wrong account;
-# 4 no rzsh prompt (timeout or kernel panic); 5 resources left behind (LEAK);
-# 130 interrupted.
+# Exit codes: 0 reached rzsh (with --ami: and answered ssh); 1 a step
+# failed; 2 usage; 3 wrong account; 4 no rzsh prompt (timeout or kernel
+# panic); 5 resources left behind (LEAK); 6 no ssh answer naming the AMI's
+# version; 130 interrupted.
 #
 # --dry-run touches no AWS: every aws/terraform call is printed as
 # "DRY <command>" and answered from canned output. DRY_ACCOUNT, DRY_FAIL
 # (snapshot|apply|poll), DRY_CONSOLE (prompt|none|panic) and DRY_STATE_LEFT steer
-# it; projects/ritz/ritz0/test_indium_ec2_run.py drives them.
+# it; projects/ritz/ritz0/test_indium_ec2_run.py drives them. With --ami,
+# DRY_AMI_VERSION (the AMI's Version tag), DRY_SSH=fail and DRY_UNAME_VERSION
+# (the release `uname -a` reports) too: projects/ritz/tools/test_indium_ec2_ami.py.
 
 set -euo pipefail
 
@@ -58,6 +70,9 @@ POLL_TIMEOUT=360
 IMAGE=$INDIUM/build/ec2-boot.img
 LOG_DIR=$INDIUM/boot-logs
 POLL_INTERVAL=${POLL_INTERVAL:-15}
+AMI_ID=
+SSH_USER=indium
+SSH_TIMEOUT=300
 
 usage() {
     cat <<EOF
@@ -73,6 +88,10 @@ Options:
   --image PATH         the disk image (default: build/ec2-boot.img)
   --poll-timeout SECS  how long to wait for "$PROMPT" (1-$MAX_POLL, default 360)
   --log-dir DIR        where the log goes (default: projects/indium/boot-logs)
+  --ami ID             boot this existing AMI and log in over ssh; no build,
+                       no snapshot, no peer, and the AMI is never removed
+  --ssh-timeout SECS   with --ami: how long ssh is retried after the prompt
+                       (1-$MAX_POLL, default 300)
   -h, --help           this text
 EOF
 }
@@ -95,13 +114,25 @@ while [ $# -gt 0 ]; do
         --log-dir)
             [ $# -ge 2 ] || die_usage "--log-dir needs a directory"
             LOG_DIR=$2; shift ;;
+        --ami)
+            [ $# -ge 2 ] || die_usage "--ami needs an AMI id"
+            [[ $2 =~ ^ami-[0-9a-f]{8,17}$ ]] || die_usage "--ami takes an AMI id (ami-<hex>), not '$2'"
+            AMI_ID=$2; shift ;;
+        --ssh-timeout)
+            [ $# -ge 2 ] || die_usage "--ssh-timeout needs seconds"
+            [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le $MAX_POLL ] \
+                || die_usage "--ssh-timeout must be 1-$MAX_POLL seconds, not '$2'"
+            SSH_TIMEOUT=$2; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die_usage "unknown argument '$1'" ;;
     esac
     shift
 done
 
-if [ $BUILD = 0 ] && [ ! -f "$IMAGE" ]; then
+if [ -n "$AMI_ID" ]; then
+    BUILD=0
+    PEER_PING=0
+elif [ $BUILD = 0 ] && [ ! -f "$IMAGE" ]; then
     echo "run.sh: no image at $IMAGE (drop --no-build to build it)" >&2
     exit 2
 fi
@@ -128,6 +159,7 @@ aws_() {
                 esac
                 ;;
             "ec2 describe-snapshots"*) echo "snap-dry" ;;
+            "ec2 describe-images"*) printf 'available\t%s\n' "${DRY_AMI_VERSION:-1.0.0}" ;;
         esac
         return 0
     fi
@@ -144,6 +176,7 @@ tf() {
                 case "${3:-}" in
                     peer_instance_id) echo "i-peer-dry" ;;
                     peer_ip) echo "172.31.32.10" ;;
+                    public_ip) echo "198.51.100.20" ;;
                     *) echo "i-dry" ;;
                 esac
                 ;;
@@ -154,6 +187,29 @@ tf() {
     # Ten minutes per call: a hung apply or destroy must not outlive the
     # instance-time ceiling unnoticed.
     timeout 600 terraform -chdir="$TF_DIR" "$@"
+}
+
+# This host's public address, the one the SSH rule admits.
+my_address() {
+    if [ $DRY = 1 ]; then
+        echo "DRY curl https://checkip.amazonaws.com" >&2
+        echo "203.0.113.7"
+        return 0
+    fi
+    curl -fsS --max-time 10 https://checkip.amazonaws.com
+}
+
+# One `ssh indium@PUBLIC_IP CMD`, with the run's key and its own known_hosts.
+ssh_() {
+    if [ $DRY = 1 ]; then
+        echo "DRY ssh $SSH_USER@$PUBLIC_IP $*" >&2
+        [ "${DRY_SSH:-}" = fail ] && return 255
+        echo "Harland ip-172-31-0-5 ${DRY_UNAME_VERSION:-$AMI_VERSION} 3ceb9cc744e1 x86_64"
+        return 0
+    fi
+    timeout 30 ssh -i "$KEY_DIR/id" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$KEY_DIR/known_hosts" "$SSH_USER@$PUBLIC_IP" "$@"
 }
 
 snapshot_upload() {
@@ -180,6 +236,10 @@ INSTANCE_ID=
 PEER_INSTANCE_ID=      # the one ping peer, empty with --no-peer
 PEER_IP=
 CONSOLE=
+AMI_VERSION=
+KEY_DIR=
+PUBLIC_IP=
+SSH_OUT=
 RESULT="did not boot"
 RC=0
 TF_VARS=()
@@ -198,11 +258,19 @@ save_log() {
     LOG_FILE=$LOG_DIR/$(date -u +%Y-%m-%d)-$SHA.txt
     {
         echo "# harland boot on EC2 Nitro (AGAST #1849)"
-        echo "# commit: $(git -C "$INDIUM" rev-parse HEAD 2>/dev/null || echo nogit) (ritz0 build)"
-        if [ -f "$IMAGE" ]; then
+        if [ -n "$AMI_ID" ]; then
+            echo "# commit: $(git -C "$INDIUM" rev-parse HEAD 2>/dev/null || echo nogit) (run.sh; the AMI's is its Commit tag)"
+        else
+            echo "# commit: $(git -C "$INDIUM" rev-parse HEAD 2>/dev/null || echo nogit) (ritz0 build)"
+        fi
+        if [ -z "$AMI_ID" ] && [ -f "$IMAGE" ]; then
             echo "# image: sha256:$(sha256sum "$IMAGE" | cut -d' ' -f1) $IMAGE"
         fi
         echo "# instance: ${INSTANCE_ID:-none} $INSTANCE_TYPE $REGION, run $RUN_ID"
+        if [ -n "$AMI_ID" ]; then
+            echo "# ami: $AMI_ID version $AMI_VERSION"
+            echo "# ssh: ${SSH_OUT:-(no answer)}"
+        fi
         if [ -n "$PEER_INSTANCE_ID" ]; then
             echo "# peer: $PEER_INSTANCE_ID $PEER_IP"
         else
@@ -266,7 +334,8 @@ cleanup() {
             echo "state empty"
         fi
     fi
-    if [ -n "$SNAPSHOT_ID" ] || [ $TF_TOUCHED = 1 ]; then
+    # --ami: the AMI's snapshot is not this run's, and none was made.
+    if [ -z "$AMI_ID" ] && { [ -n "$SNAPSHOT_ID" ] || [ $TF_TOUCHED = 1 ]; }; then
         step delete-snapshot
         # By tag as well as by id: an upload that died after start-snapshot
         # never printed its id.
@@ -287,6 +356,7 @@ cleanup() {
             fi
         done
     fi
+    [ -n "$KEY_DIR" ] && rm -rf "$KEY_DIR"
     step summary
     local secs; secs=$(instance_seconds)
     local instances=1
@@ -312,28 +382,61 @@ if [ "$ACCOUNT" != "$EXPECTED_ACCOUNT" ]; then
 fi
 echo "account $ACCOUNT"
 
-step build
-if [ $BUILD = 1 ]; then
-    if [ $DRY = 1 ]; then
-        echo "DRY make -C $INDIUM ec2-disk EC2_NET_RESPONDER=$PEER_PING"
-    else
-        make -C "$INDIUM" ec2-disk EC2_NET_RESPONDER=$PEER_PING
+if [ -n "$AMI_ID" ]; then
+    step ami "$AMI_ID"
+    read -r AMI_STATE AMI_VERSION < <(aws_ ec2 describe-images --image-ids "$AMI_ID" \
+        --query "Images[0].[State,Tags[?Key=='Version']|[0].Value]" --output text) || true
+    if [ "${AMI_STATE:-}" != available ] || [ -z "$AMI_VERSION" ] || [ "$AMI_VERSION" = None ]; then
+        echo "run.sh: $AMI_ID is not an available AMI with a Version tag (state '${AMI_STATE:-none}')" >&2
+        RESULT="no such AMI"
+        exit 1
     fi
-else
-    echo "skipped (--no-build): $IMAGE"
+    echo "ami $AMI_ID version $AMI_VERSION"
+    step key
+    KEY_DIR=$(mktemp -d)
+    ssh-keygen -q -t ed25519 -N '' -C "harland-boot-run-$RUN_ID" -f "$KEY_DIR/id"
+    SSH_CIDR=$(my_address)/32
+    [[ $SSH_CIDR =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/32$ ]] || {
+        echo "run.sh: this host's public address is not an IPv4 address: '$SSH_CIDR'" >&2
+        exit 1
+    }
+    echo "ssh from $SSH_CIDR"
+fi
+
+if [ -z "$AMI_ID" ]; then
+    step build
+    if [ $BUILD = 1 ]; then
+        if [ $DRY = 1 ]; then
+            echo "DRY make -C $INDIUM ec2-disk EC2_NET_RESPONDER=$PEER_PING"
+        else
+            make -C "$INDIUM" ec2-disk EC2_NET_RESPONDER=$PEER_PING
+        fi
+    else
+        echo "skipped (--no-build): $IMAGE"
+    fi
 fi
 
 # From here on the trap owes a destroy and an empty-state check. init comes
 # first so that destroy can run whichever later step fails.
 TF_TOUCHED=1
-TF_VARS=(-var "run_id=$RUN_ID" -var "snapshot_id=none" -var "instance_type=$INSTANCE_TYPE" -var "peer_ping=$PEER_TF")
+tf_vars() {
+    TF_VARS=(-var "run_id=$RUN_ID" -var "snapshot_id=$1" -var "instance_type=$INSTANCE_TYPE"
+        -var "peer_ping=$PEER_TF")
+    if [ -n "$AMI_ID" ]; then
+        TF_VARS+=(-var "ami_id=$AMI_ID" -var "ssh_cidr=$SSH_CIDR"
+            -var "ssh_public_key=$(cat "$KEY_DIR/id.pub")")
+    fi
+}
+tf_vars none
 step init
 tf init -input=false
 
-step snapshot
-snapshot_upload
-echo "snapshot $SNAPSHOT_ID"
-TF_VARS=(-var "run_id=$RUN_ID" -var "snapshot_id=$SNAPSHOT_ID" -var "instance_type=$INSTANCE_TYPE" -var "peer_ping=$PEER_TF")
+if [ -z "$AMI_ID" ]; then
+    step snapshot
+    snapshot_upload
+    echo "snapshot $SNAPSHOT_ID"
+    tf_vars "$SNAPSHOT_ID"
+fi
 
 step apply
 APPLY_START=$(date +%s)
@@ -373,4 +476,32 @@ while :; do
     fi
     sleep "$POLL_INTERVAL"
 done
+
+if [ -n "$AMI_ID" ]; then
+    step ssh "up to ${SSH_TIMEOUT}s for $SSH_USER@ uname -a"
+    PUBLIC_IP=$(tf output -raw public_ip)
+    ssh_deadline=$(( $(date +%s) + SSH_TIMEOUT ))
+    [ $ssh_deadline -gt $hard ] && ssh_deadline=$hard
+    while :; do
+        if SSH_OUT=$(ssh_ uname -a); then break; fi
+        SSH_OUT=
+        if [ "$(date +%s)" -ge $ssh_deadline ]; then
+            RESULT="reached rzsh, no ssh answer from $SSH_USER@$PUBLIC_IP"
+            echo "run.sh: no ssh answer from $SSH_USER@$PUBLIC_IP after $(instance_seconds)s" >&2
+            save_log
+            exit 6
+        fi
+        sleep "$POLL_INTERVAL"
+    done
+    echo "ssh: $SSH_OUT"
+    if [[ " $SSH_OUT " != *" $AMI_VERSION "* ]]; then
+        RESULT="answered ssh, but not version $AMI_VERSION: $SSH_OUT"
+        echo "run.sh: uname -a is not version $AMI_VERSION: $SSH_OUT" >&2
+        save_log
+        exit 6
+    fi
+    RESULT="answered ssh"
+    save_log
+    exit 0
+fi
 save_log peer

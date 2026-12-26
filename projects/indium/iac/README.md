@@ -53,6 +53,41 @@ termination is requested before `terraform destroy`: a halted guest took
 `run.sh --dry-run` touches no AWS and is what the tests drive
 (`projects/ritz/ritz0/test_indium_ec2_run.py`).
 
+## A release's AMI: `make release-ami` and `run.sh --ami`
+
+`make -C projects/indium release-ami VERSION=<ver>` runs
+`tools/ec2_ami.py release` on `dist/indium-<ver>-published/` (or else
+`dist/indium-<ver>/`), by hand only, never from CI (decision R-D2):
+
+1. checks the disk against `SHA256SUMS`: the `.img`, or for a downloaded
+   release the `.img.zst` and the disk it decompresses to; and
+   `SHA256SUMS.sig` against `--root` when the directory has one;
+2. writes `CMDLINE_ec2` (`-- mode=shell sshd=on setup=ec2`) into a copy of
+   the disk as `harland/cmdline`. The release's own line asks for
+   `first-boot`, which would hold the blank data volume for a passphrase
+   nobody can type on EC2;
+3. checks the account, refuses a name already taken, uploads the copy
+   (`tools/ebs_snapshot.py`) and runs `aws ec2 register-image`: UEFI, ENA,
+   x86_64, IMDSv2 only, `/dev/xvda` from the snapshot, `/dev/sdb` a 16 GiB
+   gp3 data volume with EBS encryption on (decision R-D3), named
+   `indium-<ver>-x86_64` (a `+` becomes `-`), tagged with the version,
+   commit, the release disk's sha256, the AMI disk's and the command line.
+   A failed register deletes the snapshot. The AMI goes into the release
+   directory's `ec2.json`;
+4. `run.sh --ami <id>`: no build, no snapshot, no peer. It makes a throwaway
+   ed25519 key pair and an SSH rule for this host's address alone, waits for
+   `rzsh> ` on the serial console, then retries `ssh indium@<public ip> uname
+   -a` (`--ssh-timeout`, default 300 s) until it answers. The answer must name
+   the AMI's `Version` tag, else exit 6. Everything but the AMI and its
+   snapshot is destroyed, and the 15-minute ceiling holds;
+5. when that passes, makes the AMI public in us-west-2: by default for a
+   tagged version only (`EC2_AMI_ARGS=--visibility public|private` overrides).
+   A failed launch check leaves the AMI private and prints `ec2_ami.py
+   deregister <dir> --ami <id>`, which removes it and its snapshot.
+
+`EC2_AMI_ARGS=--dry-run` makes no AWS call; `projects/ritz/tools/test_indium_ec2_ami.py`
+drives it.
+
 `boot-run/` keeps **local** state on purpose. The S3 state below
 (`harland-ec2/terraform.tfstate`) still tracks a February 2026 deployment: a
 running `harland-dev` t3.micro, a stopped builder, their volumes, an AMI and
