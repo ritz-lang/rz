@@ -164,6 +164,8 @@ class PatternEmitter:
                 self._check_lowered_try(expr, enum_name)
                 return self._emit_enum_match(expr, match_val, enum_name, in_place, place)
         self._check_lowered_try(expr, None)
+        if expr.takes_arm is not None:
+            raise EmitError(self.LENDS_NO_ENUM, expr.expr.span)
 
         # Check if matching on an integer type
         if isinstance(match_val.type, ir.IntType):
@@ -1000,6 +1002,45 @@ class PatternEmitter:
             self.builder.gep(data_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, offset)]),
             ir.PointerType(field_type))
 
+    def _emit_enum_switch(self, expr: rast.Match, tag: ir.Value, enum_name: str,
+                          arm_blocks: list, unreachable_block) -> bool:
+        """The switch on `tag` to each arm's block.  True when no arm is a
+        catch-all, so a tag naming no variant goes to `unreachable_block`."""
+        switch = self.builder.switch(tag, unreachable_block)
+
+        # Add cases for each VariantPattern arm; an or-pattern's alternatives
+        # are each a case of its arm's block.
+        for arm, arm_block in zip(expr.arms, arm_blocks):
+            for pattern in match_coverage.alternatives(arm.pattern):
+                if isinstance(pattern, rast.VariantPattern):
+                    # Find the tag for this variant. A pattern naming a variant the
+                    # scrutinee's enum does not declare is a source error that no
+                    # earlier pass rejects, so report it here against the pattern's
+                    # own span instead of letting a bare ValueError escape.
+                    self._require_enum_variant(enum_name, pattern.name, pattern.span)
+                    self._refuse_payload_pattern(pattern)
+                    switch.add_case(self._enum_tag_const(enum_name, pattern.name),
+                                    arm_block)
+                elif isinstance(pattern, rast.IdentPattern):
+                    # IdentPattern with a variant name (e.g., just `None` without parens)
+                    # `variant_to_enum` is global across every enum in scope, so a
+                    # bare name belonging to a *different* enum would pass this
+                    # test and then crash in the tag lookup. An unqualified name is
+                    # only a variant case when it belongs to *this* enum; otherwise
+                    # it is an ordinary catch-all binding.
+                    if self._has_enum_variant(enum_name, pattern.name):
+                        switch.add_case(self._enum_tag_const(enum_name, pattern.name),
+                                        arm_block)
+                    else:
+                        # This is a catch-all binding - becomes default
+                        switch.default = arm_block
+                elif isinstance(pattern, rast.WildcardPattern):
+                    # Wildcard matches any remaining - becomes default
+                    switch.default = arm_block
+                else:
+                    raise NotImplementedError(f"Pattern type {type(pattern)} not supported in enum match")
+        return switch.default is unreachable_block
+
     def _emit_enum_match(self, expr: rast.Match, enum_val: ir.Value, enum_name: str,
                          in_place: bool = False,
                          place: Optional[ir.Value] = None) -> ir.Value:
@@ -1070,46 +1111,19 @@ class PatternEmitter:
         # untyped enum's index tag can't name no variant short of memory
         # corruption, so its default stays `unreachable`.
         unreachable_block = self.current_fn.append_basic_block("match.unreachable")
-        default_block = unreachable_block
-
-        # Build switch instruction
-        switch = self.builder.switch(tag, default_block)
-
-        # Add cases for each VariantPattern arm; an or-pattern's alternatives
-        # are each a case of its arm's block.
-        for i, (arm, arm_block) in enumerate(zip(expr.arms, arm_blocks)):
-            for pattern in match_coverage.alternatives(arm.pattern):
-                if isinstance(pattern, rast.VariantPattern):
-                    # Find the tag for this variant. A pattern naming a variant the
-                    # scrutinee's enum does not declare is a source error that no
-                    # earlier pass rejects, so report it here against the pattern's
-                    # own span instead of letting a bare ValueError escape.
-                    self._require_enum_variant(enum_name, pattern.name, pattern.span)
-                    self._refuse_payload_pattern(pattern)
-                    switch.add_case(self._enum_tag_const(enum_name, pattern.name),
-                                    arm_block)
-                elif isinstance(pattern, rast.IdentPattern):
-                    # IdentPattern with a variant name (e.g., just `None` without parens)
-                    # `variant_to_enum` is global across every enum in scope, so a
-                    # bare name belonging to a *different* enum would pass this
-                    # test and then crash in the tag lookup. An unqualified name is
-                    # only a variant case when it belongs to *this* enum; otherwise
-                    # it is an ordinary catch-all binding.
-                    if self._has_enum_variant(enum_name, pattern.name):
-                        switch.add_case(self._enum_tag_const(enum_name, pattern.name),
-                                        arm_block)
-                    else:
-                        # This is a catch-all binding - becomes default
-                        switch.default = arm_block
-                elif isinstance(pattern, rast.WildcardPattern):
-                    # Wildcard matches any remaining - becomes default
-                    switch.default = arm_block
-                else:
-                    raise NotImplementedError(f"Pattern type {type(pattern)} not supported in enum match")
+        if expr.takes_arm is None:
+            no_arm_reachable = self._emit_enum_switch(expr, tag, enum_name, arm_blocks,
+                                                      unreachable_block)
+        else:
+            # The arm was taken when the match began; the place may hold
+            # another variant by now, and the arm's names are bound from
+            # where they were.
+            self.builder.branch(arm_blocks[expr.takes_arm])
+            no_arm_reachable = False
 
         # Emit the no-arm block; a catch-all arm took the default instead.
         self.builder.position_at_end(unreachable_block)
-        if switch.default is unreachable_block and enum_name in self.enum_reprs:
+        if no_arm_reachable and enum_name in self.enum_reprs:
             self._emit_match_no_variant_trap(expr, tag, enum_name)
         else:
             self.builder.unreachable()
@@ -1537,6 +1551,10 @@ class PatternEmitter:
                                             binds, self._infer_ritz_type(expr.expr))
 
     STRING_PATTERN_NEEDS_STRVIEW = "a string pattern needs a StrView scrutinee"
+    # An arm's names are bound again in each of its states, untested, which
+    # only an enum's arm can be.
+    LENDS_NO_ENUM = ("a `match @&place` whose arms `await` lends the payloads of an enum: "
+                     "this place holds none")
 
     def _refuse_string_arms(self, expr: rast.Match) -> None:
         """A `"..."` arm compares a StrView, so on anything else it is an error

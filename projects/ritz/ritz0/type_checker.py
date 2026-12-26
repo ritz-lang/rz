@@ -168,6 +168,9 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # What each call in the current fn reached: its signature, and how many
         # of its params the arguments skip.
         self._callees: Dict[int, Tuple[FnSig, int]] = {}
+        # A call of an async fn or method, by id: what awaiting it gives.
+        # The call itself is the future (§16.1, §16.4).
+        self._async_rets: Dict[int, rast.Type] = {}
 
         # Imported modules, which qualify names: `token.Kind`
         self.module_names: Set[str] = set(module_names or ())
@@ -333,6 +336,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             params=[(p.name, p.type) for p in method.params],
             ret_type=method.ret_type,
             type_params=method.type_params or [],
+            is_async=getattr(method, 'is_async', False),
             lent=self._lent_params(method),
             owner_params=list(impl.type_params or []),
         )
@@ -512,7 +516,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                              f"to {self._type_str(target_type)}", stmt.span)
 
         elif isinstance(stmt, rast.WhileStmt):
-            cond_type = self._infer_type(stmt.cond)
+            cond_type = self._used_type(stmt.cond)
             if not self._is_bool_or_opaque(cond_type):
                 self._error(f"while condition must be bool, got {self._type_str(cond_type)}",
                           stmt.cond.span)
@@ -712,7 +716,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             return self._check_try_op(expr)
 
         elif isinstance(expr, rast.MethodCall):
-            return self._check_method_call(expr)
+            return self._method_call_type(expr)
 
         elif isinstance(expr, rast.SliceExpr):
             base_type = self._infer_type(expr.expr)
@@ -738,11 +742,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             return rast.NamedType(expr.span, 'Range', [])
 
         elif isinstance(expr, rast.Await):
-            # Await unwraps a Future<T> to T
-            inner_type = self._infer_type(expr.expr)
-            # The awaited expression should be a Future or async fn call
-            # For now, just return unknown since we don't track future types
-            return rast.NamedType(expr.span, 'unknown', [])
+            return self._await_type(expr)
 
         else:
             self._error(f"cannot infer type of {type(expr).__name__}", getattr(expr, 'span', None))
@@ -750,8 +750,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
     def _check_binop(self, expr: rast.BinOp) -> rast.Type:
         """Type check binary operation and return result type."""
-        left_type = self._infer_type(expr.left)
-        right_type = self._infer_type(expr.right)
+        left_type = self._used_type(expr.left)
+        right_type = self._used_type(expr.right)
 
         # An integer literal (`2`, `-1`, `1 * 2`) opposite a float operand is
         # that float (§7.5): `x != 2` compares two f64s, `1 + y`
@@ -1078,19 +1078,21 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             finally:
                 self.current_type_params = caller_params
 
-            if fn_sig.is_async:
-                # The call makes a `<fn>$Future`; only `.await` gives ret_type.
-                return rast.NamedType(expr.span, 'unknown', [])
             if fn_sig.ret_type is None:
-                return rast.NamedType(expr.span, 'void', [])
-            # A generic fn's return type at the call's type args:
-            # `vec_new<u64>()` is a Vec<u64>, and `id(3)` an i64.
-            mapping = self._call_type_args(expr, fn_sig, arg_types)
-            for tp in captured:
-                mapping.setdefault(tp, rast.NamedType(expr.span, 'unknown', []))
-            if mapping:
-                return TypeSubstitution(mapping).apply(fn_sig.ret_type)
-            return fn_sig.ret_type
+                ret = rast.NamedType(expr.span, 'void', [])
+            else:
+                # A generic fn's return type at the call's type args:
+                # `vec_new<u64>()` is a Vec<u64>, and `id(3)` an i64.
+                mapping = self._call_type_args(expr, fn_sig, arg_types)
+                for tp in captured:
+                    mapping.setdefault(tp, rast.NamedType(expr.span, 'unknown', []))
+                ret = TypeSubstitution(mapping).apply(fn_sig.ret_type) if mapping else fn_sig.ret_type
+            if fn_sig.is_async:
+                # The call makes a `<fn>$Future`; only `await` gives `ret`.
+                self._async_rets[id(expr)] = ret
+                self.typed.note_awaited(expr, ret)
+                return rast.NamedType(expr.span, 'unknown', [])
+            return ret
 
         else:
             # Indirect call: type the callee for the table, since the emitter
@@ -1179,7 +1181,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if type_receiver is not None:
             receiver_type = rast.NamedType(expr.expr.span, type_receiver, [])
         else:
-            receiver_type = self._infer_type(expr.expr)
+            receiver_type = self._used_type(expr.expr)
 
         # `Color.Green(1)`: a variant constructed through its enum, unless a
         # local shadows the enum (`var Opt: S`)
@@ -1200,6 +1202,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         bound_ret = self._bound_method_ret(receiver, expr.method)
         if bound_ret is not None:
             self._infer_args(expr)
+            if self._bound_method_is_async(receiver, expr.method):
+                self._async_rets[id(expr)] = bound_ret
             return bound_ret
         if self._is_opaque(receiver) or (isinstance(receiver, rast.NamedType) and (
                 receiver.name in self.NUMERIC_TYPES
@@ -1316,6 +1320,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 self._check_lent_referent(arg, self._quiet_type(arg), fn_sig.params[at][1])
         if not own_method:
             self._check_value_args(expr, receiver)
+        if own_method and fn_sig.is_async:
+            self._async_rets[id(expr)] = rast.NamedType(expr.span, 'void', [])
 
         if fn_sig.ret_type is None:
             return rast.NamedType(expr.span, 'void', [])
@@ -1518,7 +1524,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if any(v.name == expr.field for v in enum.variants):
                 return rast.NamedType(expr.span, enum.name, [])
 
-        base_type = self._infer_type(expr.expr)
+        base_type = self._used_type(expr.expr)
 
         # Unwrap pointers/refs for field access
         inner_type = self._strip_indirection(base_type)
@@ -1823,7 +1829,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
     def _check_match(self, expr: rast.Match) -> rast.Type:
         """Type check match expression."""
         slot, discarded = self._take_tail_slot(), self._take_discarding()
-        match_type = self._infer_type(expr.expr)
+        match_type = self._used_type(expr.expr)
         held = self._hold_carrier_ambiguity([arm.body for arm in expr.arms], slot, discarded)
         try:
             return self._check_match_arms(expr, match_type, slot, discarded)
@@ -1835,9 +1841,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         """A match's type: its arms', joined."""
         result_type, result_leaves = None, False
         in_place = None if expr.lends_payload else self._in_place_origin(expr.expr)
+        carrier = self._awaited_carrier(expr.expr) if self._is_unknown(match_type) else None
         for arm in expr.arms:
             self._push_scope()
-            self._check_pattern(arm.pattern, match_type, expr.lends_payload)
+            names_variant = carrier is not None and isinstance(arm.pattern, rast.VariantPattern)
+            self._check_pattern(arm.pattern, carrier if names_variant else match_type,
+                                expr.lends_payload)
             if in_place is not None:
                 self._note_in_place(arm.pattern, in_place[0], Matched(arm, expr.expr))
             if arm.guard:
@@ -1894,7 +1903,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 # last one registered with a variant of the name, a unit
                 # `SlugVerdict.Ok` beside a Result's `Ok(v)`.
                 enum_name = self._strip_indirection(expected_type).name
-            elif self._builtin_variant_payload(pattern, expected_type) is not None:
+            elif self._names_builtin_variant(pattern, expected_type):
                 enum_name = None
             elif pattern.name in self.variant_to_enum:
                 # Unqualified pattern: look up which enum this variant belongs to

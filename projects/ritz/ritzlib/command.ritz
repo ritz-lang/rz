@@ -106,7 +106,9 @@ import ritzlib.fs { access, chdir, cwd, mode_is_dir, stat }
 import ritzlib.term { make_controlling_tty, new_session }
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.instant { Instant }
+import ritzlib.async.runtime { deadline_in, reached, readable, readable_by }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -172,11 +174,20 @@ pub struct Command
     own_terminal: bool         # stdin becomes the child's controlling terminal
     own_group: bool            # it leads a group of its own
 
-# A started program: wait() collects its exit code, once.
+# How a Child's `exited` learns that the child has exited.
+pub enum ExitWatch
+    Unasked                     # nothing has waited for the exit that way yet
+    Pidfd(Fd)                   # an fd that is readable once the child has exited
+    Looks                       # no such fd here: try_wait, a few milliseconds apart
+
+# A started program: wait() collects its exit code, once. A copy made
+# after the exit was first awaited shares its pidfd: collect the child
+# through one of them.
 pub struct Child
     pid: i32
     waited: bool
     grouped: bool              # it leads a group of its own (Command.own_group)
+    watch: ExitWatch            # Unasked until `exited`, `exited_by` or `poll_exited`
 
 # A Command for `path` with argv `args` (args[0] is argv[0]) and the
 # caller's own stdin, stdout and stderr.
@@ -397,7 +408,7 @@ impl Child
             return Err(Errno.Child)
         let r: Result<i32, Errno> = child_wait(self.pid)
         match r
-            Ok(_) => self.waited = true
+            Ok(_) => self.collected()
             Err(_) => pass
         r
 
@@ -409,9 +420,107 @@ impl Child
             return Err(Errno.Child)
         let r: Result<Option<i32>, Errno> = child_try_wait(self.pid)
         match r
-            Ok(o) => self.waited = o.is_some()
+            Ok(o) =>
+                if o.is_some()
+                    self.collected()
             Err(_) => pass
         r
+
+    # The child's exit code has been taken: nothing watches for its exit
+    # any more.
+    fn collected(self: @&Child)
+        self.waited = true
+        match self.watch
+            Pidfd(fd) =>
+                var pidfd: Fd = fd
+                pidfd.close_quiet()
+            Unasked | Looks => pass
+        self.watch = ExitWatch.Unasked
+
+    # The fd that is readable once the child has exited, opened the first
+    # time it is asked for; None where a child's exit is no fd.
+    fn exit_fd(self: @&Child) -> Option<Fd>
+        match self.watch
+            Pidfd(fd) => return Some(fd)
+            Looks => return None
+            Unasked => pass
+        match child_exit_fd(self.pid)
+            Ok(fd) =>
+                self.watch = ExitWatch.Pidfd(fd)
+                Some(fd)
+            Err(_) =>
+                self.watch = ExitWatch.Looks
+                None
+
+    # What to give poll(2) or `any_ready` to learn of the child's exit
+    # beside other fds: readable from the exit on, until the child is
+    # collected (try_wait does that without sleeping). None where a child's
+    # exit is no fd (Harland, Linux before 5.3) and once the child has been
+    # collected: look with try_wait from time to time instead.
+    pub fn poll_exited(self: @&Child) -> Option<PollFd>
+        if self.waited
+            return None
+        match self.exit_fd()
+            Some(fd) => Some(fd.poll_readable())
+            None => None
+
+    # The child's exit as a poll source (ritzlib.async.runtime): Pending
+    # while it runs, then what wait() gives: Ok(its exit code), Err(Child)
+    # once it has been waited for. The task is woken by the exit itself
+    # where that is an fd (see poll_exited); elsewhere it looks at the child
+    # again every few milliseconds. The program's other tasks run meanwhile.
+    pub fn exited(self: @&Child) -> Option<Result<i32, Errno>>
+        match self.exit_or_deadline(None)
+            Some(ended) =>
+                match ended
+                    Ok(state) =>
+                        match state
+                            Some(code) => Some(Ok(code))
+                            None => unreachable("only a deadline ends the wait with no exit code")
+                    Err(e) => Some(Err(e))
+            None => None
+
+    # `exited` with a time limit, as try_wait answers: Ok(Some(code)) once
+    # the child has exited, Ok(None) once `deadline` has passed first (the
+    # child still runs and nothing is collected), Err(Child) once it has
+    # been waited for.
+    pub fn exited_by(self: @&Child, deadline: Instant) -> Option<Result<Option<i32>, Errno>>
+        self.exit_or_deadline(Some(deadline))
+
+    # The poll source behind `exited` and `exited_by`: `deadline` None
+    # never gives Ok(None).
+    fn exit_or_deadline(
+        self: @&Child, deadline: Option<Instant>
+    ) -> Option<Result<Option<i32>, Errno>>
+        loop
+            match self.try_wait()
+                Ok(state) =>
+                    if state.is_some()
+                        return Some(Ok(state))
+                Err(e) => return Some(Err(e))
+            if is_past(deadline)
+                return Some(Ok(None))
+            # Pending only once parked: a wait that is over already looks again.
+            if not self.look_again(deadline)
+                return None
+
+    # True when the child is worth another try_wait now: it has exited, or
+    # `deadline` or the time between two looks has passed. False with the
+    # running task parked until one of those.
+    fn look_again(self: @&Child, deadline: Option<Instant>) -> bool
+        match self.exit_fd()
+            Some(pidfd) =>
+                match deadline
+                    Some(at) => readable_by(@pidfd, at).is_some()
+                    None => readable(@pidfd).is_some()
+            None =>
+                var look: Instant = deadline_in(duration_ms(EXIT_LOOK_MS))
+                match deadline
+                    Some(at) =>
+                        if look.duration_since(at).is_some()
+                            look = at
+                    None => pass
+                reached(look).is_some()
 
     # Stop the child (SIGKILL on Linux; Harland's kill): Ok(()) once it is
     # told; wait() then collects 137. Err(Srch) if it is already collected
@@ -444,6 +553,16 @@ impl Child
                 Ok(_) => pass
                 Err(_) => pass
         self.stop()
+
+# How long `exited` and `exited_by` leave between their looks at a child
+# that still runs, where its exit is no fd to wait on.
+const EXIT_LOOK_MS: i64 = 5
+
+# True once the clock has reached `deadline`; never for None.
+fn is_past(deadline: Option<Instant>) -> bool
+    match deadline
+        Some(at) => Instant.now().duration_since(at).is_some()
+        None => false
 
 # How long wait_any sleeps between try_wait rounds where Linux has no pidfds.
 const TRY_WAIT_ROUND_MS: i64 = 1
@@ -661,7 +780,7 @@ fn command_start(
     # the child's own setpgid has run.
     if own_group
         syscall2(SYS_SETPGID, pid as i64, pid as i64)
-    Ok(Child { pid: pid, waited: false, grouped: own_group })
+    Ok(Child { pid: pid, waited: false, grouped: own_group, watch: ExitWatch.Unasked })
 
 # wait4(2) for `pid`: its exit code, or 128 + the signal that killed it.
 [[target_os = "linux"]]
@@ -687,6 +806,15 @@ fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
     if (status & 127) == 0
         return Ok(Some((status >> 8) & 255))
     Ok(Some(128 + (status & 127)))
+
+# A pidfd for the child `pid`, readable once it has exited and closed at
+# exec. Err(NoSys) where the kernel has none.
+[[target_os = "linux"]]
+fn child_exit_fd(pid: i32) -> Result<Fd, Errno>
+    let fd: i64 = syscall2(SYS_PIDFD_OPEN, pid as i64, 0)
+    if fd < 0
+        return Err(errno_from_raw(fd as i32))
+    Ok(fd_adopt(fd as i32))
 
 # Collect the first child to exit: found by poll(2) on a pidfd per child,
 # or by try_wait rounds where there are no pidfds.
@@ -827,7 +955,7 @@ fn command_start(
     leave_dir(home)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
-    Ok(Child { pid: rc as i32, waited: false, grouped: own_group })
+    Ok(Child { pid: rc as i32, waited: false, grouped: own_group, watch: ExitWatch.Unasked })
 
 # Change to `dir`, if there is one, for a spawn: Some(the directory to come
 # back to). A Harland child starts in its parent's directory.
@@ -862,6 +990,11 @@ fn child_wait(pid: i32) -> Result<i32, Errno>
 
 # Harland's wait_nohang(pid) (91): Some(the exit code) once it has exited,
 # None (Err(Again) from the kernel) while it runs.
+# Harland has no fd for a child's exit.
+[[target_os = "harland"]]
+fn child_exit_fd(pid: i32) -> Result<Fd, Errno>
+    Err(Errno.NoSys)
+
 [[target_os = "harland"]]
 fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
     let rc: i64 = syscall1(SYS_WAIT_NOHANG, pid as i64)

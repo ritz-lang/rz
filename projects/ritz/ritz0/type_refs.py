@@ -8,6 +8,7 @@ from typing import List, Optional
 
 import array_rules
 import enum_rules
+import future_rules
 import let_rules
 import ref_rules
 import ritz_ast as rast
@@ -224,6 +225,12 @@ class RefChecksMixin:
         place = expr
         while isinstance(place, rast.Grouped):
             place = place.expr
+        if isinstance(place, rast.MethodCall) and id(place) in self._async_rets:
+            # §16.2, for a method: known of a bounded receiver's too, so a
+            # generic body is refused before any instance of it exists.
+            self._error(future_rules.bare_async_method(
+                            place.method, future_rules.receiver_path(place.expr)), place.span)
+            return
         if not (isinstance(place, (rast.Ident, rast.Field))
                 or (isinstance(place, rast.UnaryOp) and place.op == '*')):
             return

@@ -49,3 +49,31 @@ def check_duplicate_methods(module: rast.Module) -> list[str]:
             errors.append(f"{method.span}: `{impl.type_name}.{method.name}` "
                           f"is already defined at {at}")
     return errors
+
+
+def check_async_agreement(module: rast.Module) -> list[str]:
+    """One located error per method of an `impl Trait for T` that is async
+    where the trait's is not, or the other way round (§16.4): what a call
+    through a bound `S: Trait` gives, a future or a value, is the trait's to
+    say, so every impl must agree with it."""
+    traits = {item.name: item for item in module.items if isinstance(item, rast.TraitDef)}
+    errors = []
+    for impl in module.items:
+        if not isinstance(impl, rast.ImplBlock) or impl.trait_name not in traits:
+            continue
+        trait = traits[impl.trait_name]
+        # One of two traits of a name is renamed apart (import_resolver's
+        # _settle_trait_twins): shown as its file wrote it.
+        written = getattr(trait, 'written_name', impl.trait_name)
+        declared = {sig.name: sig for sig in trait.methods}
+        for method in impl.methods:
+            sig = declared.get(method.name)
+            if sig is None or sig.is_async == method.is_async:
+                continue
+            if sig.is_async:
+                errors.append(f"{method.span}: `{method.name}` is an `async fn` in trait "
+                              f"`{written}`, so `{impl.type_name}`'s must be too")
+            else:
+                errors.append(f"{method.span}: `{method.name}` is not an `async fn` in trait "
+                              f"`{written}`, so `{impl.type_name}`'s can't be")
+    return errors

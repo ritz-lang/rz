@@ -6,6 +6,8 @@
 #   cmd.spawn() -> Result<Child, Errno>
 #   child.wait() -> Result<i32, Errno>    exit code; 128 + n for signal n
 #   child.try_wait() -> Result<Option<i32>, Errno>   None while it runs
+#   await child.exited() -> Result<i32, Errno>       wait() as a poll source
+#   await child.exited_by(deadline) -> Result<Option<i32>, Errno>   None at the deadline
 # child.kill -> Result<, Errno> then wait is 137
 #   cmd.memory_limit(bytes)               the child's RLIMIT_AS (Linux)
 #   cmd.environment(entries)              exactly these on Linux; after TMPDIR=/tmp on Harland
@@ -34,6 +36,7 @@ import ritzlib.strview
 import ritzlib.span
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option
+import ritzlib.os.pid { process_id }
 import ritzlib.result
 import ritzlib.command
 import ritzlib.errno { Errno }
@@ -41,8 +44,10 @@ import ritzlib.term
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
 import ritzlib.fs { cwd, is_dir, symlink, unlink }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 import ritzlib.testlib { sandbox_path }
+import ritzlib.async.runtime { Runtime, deadline_in, pause }
+import ritzlib.instant { CpuInstant, Instant }
 
 # A pipe, or one whose ends are closed if pipe() failed (every use then fails).
 fn new_pipe() -> Pipe
@@ -68,7 +73,7 @@ fn exit_of(child: @&Child) -> i32
 fn started(r: Result<Child, Errno>) -> Child
     match r
         Ok(c) => c
-        Err(_) => Child { pid: -1, waited: true, grouped: false }
+        Err(_) => Child { pid: -1, waited: true, grouped: false, watch: ExitWatch.Unasked }
 
 fn spawn_errno(r: Result<Child, Errno>) -> i32
     match r
@@ -700,4 +705,194 @@ fn test_current_dir_that_is_missing_or_a_file_does_not_start() -> i32
     var file: Command = Command.new("/bin/true")
     file.current_dir("/bin/sh")
     assert spawn_errno(file.spawn()) == 20, "ENOTDIR: a file is not a directory"
+    0
+
+# ============================================================================
+# Child.exited and exited_by: a child's exit as a poll source
+# ============================================================================
+
+# `sh -c script`, started.
+fn shell(script: StrView) -> Child
+    let args: []StrView = ["sh", "-c", script]
+    var cmd: Command = command("/bin/sh", @args)
+    started(cmd.spawn())
+
+# The exit code `child` ends with, or -1000 - errno.
+async fn exit_code(child: Child) -> i32
+    var mine: Child = child
+    match await mine.exited()
+        Ok(code) => code
+        Err(e) => -1000 - e.code()
+
+# How a wait with a time limit ended.
+enum Ended
+    Exited(i32)
+    StillRuns
+    Failed(i32)                 # the errno
+
+async fn ended_within(child: Child, limit_ms: i64) -> Ended
+    var mine: Child = child
+    let deadline: Instant = deadline_in(duration_ms(limit_ms))
+    match await mine.exited_by(deadline)
+        Ok(state) =>
+            match state
+                Some(code) => Ended.Exited(code)
+                None => Ended.StillRuns
+        Err(e) => Ended.Failed(e.code())
+
+# Counts while a child is waited for: proof that other tasks run meanwhile.
+struct Ticks
+    n: i32
+    done: bool
+
+async fn tick_until_done(ticks: @&Ticks)
+    while not ticks.done
+        await pause(duration_ms(5))
+        ticks.n += 1
+
+async fn exit_code_then_done(child: Child, ticks: @&Ticks) -> i32
+    let code: i32 = await exit_code(child)
+    ticks.done = true
+    code
+
+[[test]]
+fn test_exited_parks_its_task_until_the_child_exits_and_gives_its_code() -> i32
+    let child: Child = shell("sleep 0.1; exit 7")
+    var ticks: Ticks = Ticks { n: 0, done: false }
+    var rt: Runtime = Runtime.new()
+    var waiting = exit_code_then_done(child, @&ticks)
+    var ticking = tick_until_done(@&ticks)
+    rt.spawn(@&waiting)
+    rt.spawn(@&ticking)
+    let ran: bool = rt.run_spawned().is_ok()
+    let code: i32 = await waiting
+
+    assert ran, "both tasks run to their ends"
+    assert code == 7, "the child's own exit code"
+    assert ticks.n >= 5, "the other task ran while the child did"
+    0
+
+# A child, and how often its exit was polled.
+struct Polled
+    child: Child
+    polls: i32
+
+fn exit_counted(watched: @&Polled) -> Option<Result<i32, Errno>>
+    watched.polls += 1
+    watched.child.exited()
+
+async fn exit_code_counting(watched: @&Polled) -> i32
+    match await exit_counted(watched)
+        Ok(code) => code
+        Err(e) => -1000 - e.code()
+
+# True when this kernel gives a process an fd for its exit: asked of the
+# kernel itself, for the test's own process.
+fn kernel_has_pidfds() -> bool
+    let fd: i64 = syscall2(SYS_PIDFD_OPEN, process_id() as i64, 0)
+    if fd < 0
+        return false
+    var pidfd: Fd = fd_adopt(fd as i32)
+    pidfd.close_quiet()
+    true
+
+[[test]]
+fn test_exited_is_woken_by_the_exit_and_not_by_a_clock() -> i32
+    var watched: Polled = Polled { child: shell("sleep 0.2; exit 4"), polls: 0 }
+    var rt: Runtime = Runtime.new()
+    var waiting = exit_code_counting(@&watched)
+    rt.block_on(@&waiting)
+    let code: i32 = await waiting
+
+    assert code == 4, "the child's own exit code"
+    if kernel_has_pidfds()
+        assert watched.polls <= 3, "polled when it parked and when the child exited, not between"
+    0
+
+[[test]]
+fn test_poll_exited_is_readable_once_the_child_has_exited() -> i32
+    var child: Child = shell("exit 6")
+    var ready: i32 = 1
+    match child.poll_exited()
+        Some(entry) =>
+            assert kernel_has_pidfds(), "an fd for the exit only where the kernel has one"
+            var one: []PollFd = [entry]
+            ready = poll(@one, 5000).unwrap_or(-1)
+        None =>
+            assert not kernel_has_pidfds(), "a kernel with pidfds gives a child's exit one"
+    let code: i32 = exit_of(@&child)
+
+    assert ready == 1, "the fd is readable once the child has exited"
+    assert code == 6, "and the child is then collected without a wait"
+    assert child.poll_exited().is_none(), "a collected child has no exit left to poll for"
+    0
+
+[[test]]
+fn test_poll_exited_is_quiet_while_the_child_runs() -> i32
+    var child: Child = shell("sleep 5")
+    var quiet: i32 = 0
+    match child.poll_exited()
+        Some(entry) =>
+            var one: []PollFd = [entry]
+            quiet = poll(@one, 30).unwrap_or(-1)
+        None =>
+            assert not kernel_has_pidfds(), "a kernel with pidfds gives a child's exit one"
+    child.stop()
+    assert quiet == 0, "nothing to read while the child runs"
+    0
+
+[[test]]
+fn test_exited_awaited_with_no_runtime_sleeps_until_the_exit() -> i32
+    let child: Child = shell("sleep 0.1; exit 3")
+    let cpu: CpuInstant = CpuInstant.now()
+    let code: i32 = await exit_code(child)
+    let burned: i64 = cpu.elapsed().as_millis()
+
+    assert code == 3, "the child's own exit code"
+    assert burned < 50, "asleep between its looks at the child, not spinning"
+    0
+
+[[test]]
+fn test_exited_is_err_child_once_the_child_was_collected() -> i32
+    var child: Child = shell("exit 0")
+    let first: i32 = exit_of(@&child)
+    let again: i32 = await exit_code(child)
+
+    assert first == 0, "wait() collects it"
+    assert again == -1000 - Errno.Child.code(), "and there is nothing left for exited() to give"
+    0
+
+[[test]]
+fn test_exited_by_gives_none_at_the_deadline_and_leaves_the_child_running() -> i32
+    var child: Child = shell("sleep 5")
+    let wall: Instant = Instant.now()
+    let ended: Ended = await ended_within(child, 40)
+    let took: i64 = wall.elapsed().as_millis()
+    let still_running: bool = match child.try_wait()
+        Ok(state) => state.is_none()
+        Err(_) => false
+    child.stop()
+
+    match ended
+        StillRuns => pass
+        Exited(_) =>
+            assert false, "a child asleep for five seconds has not exited in 40 ms"
+        Failed(_) =>
+            assert false, "the wait itself works"
+    assert 40 <= took < 2000, "it waited to the deadline and no longer"
+    assert still_running, "and collected nothing: the child is still the caller's to wait for"
+    0
+
+[[test]]
+fn test_exited_by_gives_the_code_of_a_child_that_exits_in_time() -> i32
+    let child: Child = shell("exit 9")
+    let ended: Ended = await ended_within(child, 5000)
+
+    match ended
+        Exited(code) =>
+            assert code == 9, "the child's own exit code"
+        StillRuns =>
+            assert false, "it exited long before the deadline"
+        Failed(_) =>
+            assert false, "the wait itself works"
     0

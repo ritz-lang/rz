@@ -9,20 +9,23 @@ onto Socket and deletes the i32 forms, with no wrappers:
 
 1. async_net exports no `pub fn` returning a bare i32 (or i64) status or
    fd, and none of the deleted names is defined or called anywhere live.
-2. runtime_accept hands back a Socket, not an i32 fd.
+2. ring_accept hands back a Socket, not an i32 fd.
 3. net.Socket gains what the callers needed: shutdown (Result), raw (the
-   descriptor, for the io_uring runtime), local_port (was
-   tcp_getsockname), and socket_from_raw (adopts a descriptor the io_uring
-   runtime accepted).
+   descriptor, for an io_uring operation), local_port (was
+   tcp_getsockname), and socket_from_raw (adopts a descriptor an io_uring
+   accept returned).
 4. net's raw syscall shims that only net uses are module-private.
 5. async/blocking_fs's path calls take a StrView and return Result; a file
    is an owned Fd, borrowed by read/write and taken by close (AGAST #5016).
 6. Nothing in async_net or async/tasks holds or takes a descriptor as a bare
-   i32 (AGAST #5021): runtime_send/recv take the @Socket, a Task owns an Fd,
-   a TaskServer borrows its listener's Fd, splice takes @Fd.
+   i32 (AGAST #5021): ring_send/ring_recv take the @Socket, a Task owns an
+   Fd, a TaskServer borrows its listener's Fd, splice takes @Fd.
+7. The three socket calls run on a ring the caller owns (`ring: @&IoUring`),
+   not on the task scheduler in async/runtime.ritz, which holds no ring.
 
 Text checks on the source, so they cost no compile.  Behaviour is covered by
-ritzlib/tests/test_net_api.ritz and examples 54/59/60.
+ritzlib/tests/test_net_api.ritz, ritzlib/tests/test_async_net.ritz and
+examples 54/59/60.
 """
 
 import re
@@ -77,7 +80,7 @@ def _top_fns(path):
 def test_scan_sees_async_net_fns():
     """The guards below are only as good as this scan."""
     names = {name for _, name, _, _ in _top_fns(ASYNC_NET)}
-    assert {"runtime_accept", "runtime_send", "runtime_recv"} <= names
+    assert {"ring_accept", "ring_send", "ring_recv"} <= names
 
 
 def test_async_net_exports_no_integer_status_or_fd():
@@ -94,10 +97,10 @@ def test_i32_forms_are_deleted():
     assert present == []
 
 
-def test_runtime_accept_returns_a_socket():
+def test_ring_accept_returns_a_socket():
     sig = [f"{name}({params}) -> {ret}" for _, name, params, ret in _top_fns(ASYNC_NET)
-           if name == "runtime_accept"]
-    assert sig == ["runtime_accept(rt: @&Runtime, server: @Socket) -> Result<Socket, Errno>"]
+           if name == "ring_accept"]
+    assert sig == ["ring_accept(ring: @&IoUring, server: @Socket) -> Result<Socket, Errno>"]
 
 
 NET_SIGNATURES = [
@@ -156,13 +159,13 @@ def test_no_raw_i32_descriptor(path):
 
 
 SOCKET_IO_SIGNATURES = [
-    "runtime_send(rt: @&Runtime, sock: @Socket, buf_sv: Span<u8>) -> Result<i64, Errno>",
-    "runtime_recv(rt: @&Runtime, sock: @Socket, buf_sv: Span<u8>) -> Result<i64, Errno>",
+    "ring_send(ring: @&IoUring, sock: @Socket, data: Span<u8>) -> Result<i64, Errno>",
+    "ring_recv(ring: @&IoUring, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>",
 ]
 
 
 @pytest.mark.parametrize("sig", SOCKET_IO_SIGNATURES, ids=lambda s: s.split("(")[0])
-def test_runtime_socket_io_takes_the_socket(sig):
+def test_ring_socket_io_takes_the_socket(sig):
     name = sig.split("(")[0]
     got = [f"{n}({params}) -> {ret}" for _, n, params, ret in _top_fns(ASYNC_NET) if n == name]
     assert got == [sig]

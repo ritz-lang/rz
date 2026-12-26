@@ -12,7 +12,10 @@
 # --fail, a refused connect, --max-time, --retry, -o, --range and -C resume
 # under /tmp, then HTTPS verified against the fetched bundle (which needs the
 # guest's wall clock), an http -> https redirect, and an untrusted CA
-# refused with 60.
+# refused with 60. Last it runs /test/net_wait_test, which waits on netd the
+# way a program with tasks does, and types the lines it asks for: a pipe or a
+# typed line ends such a wait, and a task reads the terminal while another
+# waits for the fixture's slow reply.
 #
 #   bash projects/harland/tools/test_grab_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -59,7 +62,8 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 os_out_build
 FIXTURE="$PROJECTS_DIR/grab/test/tls_fixture_server.py"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/grab.elf" "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
+         "$INITRAMFS_BIN/grab.elf" "$INITRAMFS_BIN/rzsh.elf" \
+         "$INITRAMFS_TEST/net_wait_test.elf" "$FIXTURE"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -146,5 +150,5 @@ if [ "$rc" -ne 0 ]; then
     cat "$WORK/fixture.log" 2>/dev/null
     exit 1
 fi
-echo "PASS: /bin/grab fetches plain HTTP and verified HTTPS on Harland, with redirects, gzip, retries, resume and its exit codes"
+echo "PASS: /bin/grab fetches plain HTTP and verified HTTPS on Harland, with redirects, gzip, retries, resume and its exit codes; a wait on netd hears a pipe and the terminal"
 exit 0

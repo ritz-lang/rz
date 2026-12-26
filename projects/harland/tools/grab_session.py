@@ -24,8 +24,18 @@ printed:
 
 The https checks verify the fixture's leaf (issued to 10.0.2.2 by a
 throwaway CA) against the guest's wall clock, so they also prove the clock
-is set. Every check prints one PASS or FAIL line. Exit 0 when every check
-passed, 1 otherwise, 3 when QEMU could not be started.
+is set.
+
+Then /test/net_wait_test (harland tier1), which waits on netd's exchange the
+way a program with tasks does. It asks for a line twice, and each is typed
+a second later:
+
+  a park beside an empty pipe lasts its deadline; one beside a readable
+    pipe, or the terminal once a line is typed, ends there
+  a task reads the typed line while another waits for the fixture's /slow
+
+Every check prints one PASS or FAIL line. Exit 0 when every check passed, 1
+otherwise, 3 when QEMU could not be started.
 """
 
 from __future__ import annotations
@@ -123,6 +133,45 @@ def grab_checks(run, http_port: int, tls_port: int) -> None:
         print("INFO: the fixture has no [::1] listener; grab over IPv6 not asked")
 
 
+# What /test/net_wait_test prints when it wants a line, how many times it
+# asks, and how long after each the line is typed: a wait that hears the
+# terminal ends then, far from its 20 s deadline and the 5 s reply.
+WAIT_ASK = b"[net_wait_test] type a line"
+WAIT_ASKS = 2
+WAIT_TYPE_AFTER_S = 1.0
+WAIT_CHECKS = ("idle pipe", "ready pipe", "typed", "tasks")
+
+
+def wait_check(con: Console, timeout: float, http_port: int) -> int:
+    """Run /test/net_wait_test against the fixture's /slow, typing each line
+    it asks for. Returns 0 when each of its checks passed and it exited 0."""
+    con.type_line(f"/test/net_wait_test {http_port} ; echo $?")
+    out = b""
+    ended = False
+    for _ in range(WAIT_ASKS + 1):
+        got = con.expect_first((WAIT_ASK, PROMPT), timeout)
+        if got is None:
+            print(f"FAIL: net_wait_test: no prompt afterwards within {timeout:.0f}s")
+            return 1
+        which, chunk = got
+        out += chunk
+        if which == 1:
+            ended = True
+            break
+        time.sleep(WAIT_TYPE_AFTER_S)
+        con.type_line("typed")
+    if not ended:
+        return _ok(False, f"net_wait_test asks for {WAIT_ASKS} lines", out)
+    lines = _listing(_lines(out[: -len(PROMPT)]))
+    rc = 0
+    for check in WAIT_CHECKS:
+        rc |= _ok(any(line.startswith(f"[net_wait_test] {check} PASS") for line in lines),
+                  f"net_wait_test: {check}", out)
+    rc |= _ok(_ends(lines, ["[net_wait_test] ALL PASSED", "0"]),
+              "net_wait_test: every check passed, exit 0", out)
+    return rc
+
+
 def _serves_v6(port: int) -> bool:
     """Whether the fixture's plain HTTP answers on the host's [::1]."""
     try:
@@ -192,6 +241,7 @@ def main(argv: list[str]) -> int:
                 rc |= _ok(check(lines), what, out)
 
             grab_checks(run, http_port, tls_port)
+            rc |= wait_check(con, timeout, http_port)
 
             con.type_line("exit")
             tail = con.drain(timeout)

@@ -1,12 +1,16 @@
 # session: which ShmWait answers carry an inbox record (ATTACH or SYS)
-# back to the caller.
+# back to the caller, and what a park among fds asks the kernel to watch.
 
+import ritzlib.fd { POLLIN, POLLOUT, PollFd }
 import ritzlib.span { Span }
 
-import libnet.session { ParkNotice, Session, exchange_retired, inbox_record, park_notice }
+import libnet.session {
+    ParkNotice, ParkPlan, Session, exchange_retired, inbox_record, park_notice, park_plan,
+}
 import driver_abi.wait {
-    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_LINK, EVENT_PEER_CLOSE, EVENT_SYS,
-    WaitEvent, WaitSource,
+    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_LINK, EVENT_PEER_CLOSE, EVENT_SPACE,
+    EVENT_SYS, SOURCE_CAP, SOURCE_FD, SOURCE_FD_ROOM, WAIT_SOURCE_CAP, WAIT_STDIN, WaitEvent,
+    WaitSource,
 }
 import net_abi.app { APP_REGION_SIZE }
 
@@ -132,4 +136,76 @@ fn test_only_the_data_source_asks_to_be_told_of_data() -> i32
     assert data.handle == 7 and data.mask == EVENT_DATA, "the exchange, for DATA"
     let gone: WaitSource = session.gone_source()
     assert gone.handle == 7 and gone.mask == 0, "the exchange, for its close alone"
+    0
+
+# ============================================================================
+# park_plan: the exchange and the fds one park watches
+# ============================================================================
+
+const EXCHANGE: u64 = 0x4_0007
+const STDIN: i32 = 0
+
+fn to_read(fd: i32) -> PollFd
+    PollFd { fd: fd, events: POLLIN, revents: 0 }
+
+fn to_write(fd: i32) -> PollFd
+    PollFd { fd: fd, events: POLLOUT, revents: 0 }
+
+[[test]]
+fn test_a_park_plan_lists_the_exchange_first_then_each_fd_as_it_is_waited_for() -> i32
+    let fds: []PollFd = [to_read(5), to_write(6)]
+    let plan: ParkPlan = park_plan(EXCHANGE, EVENT_DATA | EVENT_SPACE, @fds)
+
+    assert plan.count == 3, "the exchange and both fds"
+    assert plan.sources[0].handle == EXCHANGE, "the exchange leads, so its record is copied first"
+    assert plan.sources[0].mask == (EVENT_DATA | EVENT_SPACE), "for the posts asked for"
+    assert plan.sources[0].kind == SOURCE_CAP, "as a capability"
+    assert plan.sources[1].handle == 5, "then the fd to read"
+    assert plan.sources[1].kind == SOURCE_FD, "as a readable fd"
+    assert plan.sources[2].handle == 6, "then the fd to write"
+    assert plan.sources[2].kind == SOURCE_FD_ROOM, "as an fd with room"
+    assert plan.flags == 0, "fd 0 is not among them"
+    assert plan.whole, "every fd is listed"
+    0
+
+[[test]]
+fn test_a_park_plan_waits_for_input_on_fd_0_with_the_stdin_flag() -> i32
+    let fds: []PollFd = [to_read(STDIN)]
+    let plan: ParkPlan = park_plan(EXCHANGE, EVENT_DATA, @fds)
+
+    assert plan.flags == WAIT_STDIN, "fd 0 may be the console, which is no fd source"
+    assert plan.count == 1, "so only the exchange is listed"
+    assert plan.whole, "and nothing is left out"
+    0
+
+[[test]]
+fn test_a_park_plan_lists_an_fd_waited_for_both_ways_twice() -> i32
+    let fds: []PollFd = [PollFd { fd: 9, events: POLLIN | POLLOUT, revents: 0 }]
+    let plan: ParkPlan = park_plan(EXCHANGE, EVENT_DATA, @fds)
+
+    assert plan.count == 3, "the exchange, the fd to read and the fd to write"
+    assert plan.sources[1].kind == SOURCE_FD, "to read"
+    assert plan.sources[2].kind == SOURCE_FD_ROOM, "and to write"
+    0
+
+[[test]]
+fn test_a_park_plan_with_no_fds_is_the_exchange_alone() -> i32
+    let none: []PollFd = []
+    let plan: ParkPlan = park_plan(EXCHANGE, EVENT_DATA, @none)
+
+    assert plan.count == 1, "the exchange"
+    assert plan.flags == 0, "and no flag"
+    assert plan.whole, "nothing was left out"
+    0
+
+[[test]]
+fn test_a_park_plan_that_cannot_list_every_fd_says_so() -> i32
+    var fds: [80]PollFd
+    for i in 0..80
+        fds[i] = to_read(10 + i as i32)
+    let plan: ParkPlan = park_plan(EXCHANGE, EVENT_DATA, @fds)
+
+    assert plan.count == WAIT_SOURCE_CAP, "one wait lists no more"
+    assert plan.sources[WAIT_SOURCE_CAP as i64 - 1].handle == 80, "the first that fit, in order"
+    assert not plan.whole, "so the park must be short enough to look at the rest"
     0

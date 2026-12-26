@@ -1,14 +1,13 @@
-# async_lower's node builders and names: the AST nodes the async lowering
-# writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names
-# it makes (`<f>$Future`, `<f>$poll`, `__poll_<k>`).  Leaf code: it reads
-# only the AST, so async_lower imports it and it imports nothing of
-# async_lower's (split out of async_lower.ritz to keep that
-# file under the 3000-SLOC limit).
+# The async passes' node builders and names: the AST nodes the async lowering
+# writes (`self$.<field>`, `let`, `if`, a call, a generated fn) and the names
+# it makes (`<f>$Future`, `<f>$poll`, `__future_<k>`).  Leaf code: it reads
+# only the AST, so the async modules import it and it imports none of them.
 
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
 import ritzlib.string
+import ritzlib.strview
 
 import ast
 import diag
@@ -47,6 +46,14 @@ pub fn al_future_struct_name(name: StrView) -> StrView
 pub fn al_poll_fn_name(name: StrView) -> StrView
     compile_join2(name, "$poll")
 
+# The async fn a poll `f` polls, by the name its source gave it.
+pub fn al_polled_name(f: *FnDef) -> StrView
+    let of: *FnDef = f.poll_of
+    if f.poll_owner.len > 0 or of.method_name.len > 0 or of.written.len > 0
+        return fn_display_name(of)
+    # `main`'s constructor is `__main_future`; its poll keeps the name.
+    f.name.take(f.name.find_byte('$'))
+
 # `<prefix><n>`: `__future_3`.
 pub fn al_numbered(prefix: StrView, n: i32) -> StrView
     var name: String = string_from(prefix)
@@ -71,10 +78,15 @@ pub fn al_ident(name_sv: StrView, span: SrcSpan) -> *Expr
     e.ident = name_sv
     e
 
-# `self.<name>`
+# The poll's one parameter, the future it polls.  No source can write the
+# name, so a method's own `self` is a field of the future like any other
+# param (`self$.self`).
+pub const AL_SELF: StrView = "self$"
+
+# `self$.<name>`
 pub fn al_self_field(name_sv: StrView, span: SrcSpan) -> *Expr
     let e: *Expr = al_expr(ExprKind.Member, span)
-    e.left = al_ident("self", span)
+    e.left = al_ident(AL_SELF, span)
     e.ident = name_sv
     e.bracket = span
     e
@@ -91,13 +103,6 @@ pub fn al_binary(op: OpKind, left: *Expr, right: *Expr) -> *Expr
 # `Option<i32>`'s `None`.
 pub fn al_pending(span: SrcSpan) -> *Expr
     al_binary(OpKind.Sub, al_int(0, span), al_int(1, span))
-
-# `recv.name()`: a method call with no args.
-pub fn al_method0(recv: *Expr, name_sv: StrView, span: SrcSpan) -> *Expr
-    let e: *Expr = al_expr(ExprKind.Method, span)
-    e.left = recv
-    e.ident = name_sv
-    e
 
 pub fn al_call(name_sv: StrView, args: *Expr, span: SrcSpan) -> *Expr
     let e: *Expr = al_expr(ExprKind.Call, span)
@@ -140,10 +145,10 @@ pub fn al_if(cond: *Expr, then_body: *Stmt, span: SrcSpan) -> *Stmt
     s.if_then = then_body
     s
 
-# `self.<name> = v`
+# `self$.<name> = v`
 pub fn al_assign_self(name_sv: StrView, v: *Expr, span: SrcSpan) -> *Stmt
     let s: *Stmt = al_stmt(StmtKind.MemberAssign, span)
-    s.if_cond = al_ident("self", span)
+    s.if_cond = al_ident(AL_SELF, span)
     s.assign_target = name_sv
     s.bracket = span
     s.assign_value = v
@@ -206,3 +211,81 @@ pub fn al_fn(orig: *FnDef, name_sv: StrView, params: *Param, ret: TypeKind, ret_
     f.def_file = orig.def_file
     f.target_gated = orig.target_gated
     f
+
+pub fn module_append_fn(m: *Module, f: *FnDef)
+    f.next = null
+    if m.functions == null
+        m.functions = f
+        return
+    var cur: *FnDef = m.functions
+    while cur.next != null
+        cur = cur.next
+    cur.next = f
+
+# The signature every generated future's header poll fn has: `fn(*u8) -> bool`.
+pub fn al_poll_sig(orig: *FnDef) -> *FnDef
+    let p: *Param = compile_new<Param>()
+    p.name = "f"
+    p.param_type = TypeKind.Ptr
+    p.param_pointee_type = TypeKind.U8
+    al_fn(orig, strview_empty(), p, TypeKind.Bool, strview_empty(), null)
+
+# `pass`, the statement that does nothing.
+pub fn al_pass(span: SrcSpan) -> *Stmt
+    let e: *Expr = al_int(0, span)
+    e.lit_kind = LitKind.Pass
+    al_expr_stmt(e)
+
+pub fn al_true(span: SrcSpan) -> *Expr
+    let e: *Expr = al_int(1, span)
+    e.lit_kind = LitKind.True
+    e
+
+pub fn al_false(span: SrcSpan) -> *Expr
+    let e: *Expr = al_int(0, span)
+    e.lit_kind = LitKind.False
+    e
+
+# The two arms a poll source's answer is matched by: `Some(<name>)`, with no
+# body yet, then `None => return false`, the poll's Pending.
+fn al_ready_arms(name: StrView, span: SrcSpan) -> *MatchArm
+    let ready: *MatchArm = compile_new<MatchArm>()
+    ready.pattern_kind = PatKind.Variant
+    ready.pattern_name = "Some"
+    ready.pattern_inner_kind = PatKind.Ident
+    ready.pattern_inner_name = name
+    ready.pattern_inner_span = span
+    ready.pattern_bind_count = 1
+    ready.head_span = span
+    let pending: *MatchArm = compile_new<MatchArm>()
+    pending.pattern_kind = PatKind.Ident
+    pending.pattern_name = "None"
+    pending.pattern_span = span
+    pending.head_span = span
+    pending.is_block = true
+    pending.is_pass = true
+    pending.body_stmts = al_return(al_false(span), span)
+    ready.next = pending
+    ready
+
+# `match polled { Some(__ready$K) => __ready$K, None => return false }`: a
+# poll source's value once it is Ready.  The poll answers Pending from inside
+# it, and its next call evaluates `polled` again.
+pub fn al_ready_value(polled: *Expr, k: i32, span: SrcSpan) -> *Expr
+    let name: StrView = al_numbered("__ready$", k)
+    let arms: *MatchArm = al_ready_arms(name, span)
+    arms.body = al_ident(name, span)
+    let m: *Expr = al_expr(ExprKind.Match, span)
+    m.left = polled
+    m.args = arms as *Expr
+    m
+
+# The same match as a statement, for a value nobody reads: its `Some` arm
+# binds the value, which is dropped there.
+pub fn al_ready_stmt(polled: *Expr, k: i32, span: SrcSpan) -> *Stmt
+    let arms: *MatchArm = al_ready_arms(al_numbered("__ready$", k), span)
+    arms.is_pass = true
+    let s: *Stmt = al_stmt(StmtKind.Match, span)
+    s.if_cond = polled
+    s.if_then = arms as *Stmt
+    s

@@ -22,6 +22,8 @@
 #       16 KiB into a busy reader; always 0 on Linux). Say so to the user.
 #       reader.poll_key(ms) -> Result<Option<Key>, InputEnd>: the same,
 #       but None when no key starts within `ms`, for a loop with other work.
+#       reader.pressed() -> Option<Result<Key, InputEnd>>: the same keys as
+#       a poll source, for `await` in a task (ritzlib.async.runtime).
 #   key_decoder() -> KeyDecoder         decoder.feed(b) -> Option<Key>
 #       the byte-at-a-time state machine, for callers with their own reads.
 #       decoder.feed_event(b) -> Option<KeyReport> adds the modifiers and
@@ -55,6 +57,8 @@ import ritzlib.option
 import ritzlib.span { Span }
 import ritzlib.timedread { TimedRead, read_timeout }
 import ritzlib.instant { Instant }
+import ritzlib.async.runtime { deadline_in, readable, readable_by }
+import ritzlib.time { duration_ms }
 import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.fd { Fd, fd_borrow }
@@ -570,6 +574,7 @@ pub struct KeyReader
     escape_timeout_ms: i32     # set it to change the wait for a sequence's rest
     decoder: KeyDecoder
     overruns_seen: u32         # the terminal's overrun count at the last look
+    rest_by: Option<Instant>   # when `pressed` stops waiting for a sequence's next byte
 
 pub fn key_reader(fd: @Fd) -> KeyReader
     KeyReader {
@@ -577,6 +582,7 @@ pub fn key_reader(fd: @Fd) -> KeyReader
         escape_timeout_ms: ESCAPE_TIMEOUT_MS,
         decoder: key_decoder(),
         overruns_seen: tty_overruns(fd),
+        rest_by: None,
     }
 
 impl KeyReader
@@ -614,6 +620,60 @@ impl KeyReader
                         Some(k) => return Ok(Some(k))
                         None => pass
                 TimedRead.TimedOut => return Ok(self.decoder.flush())
+
+    # The next key, as a poll source (LANGUAGE_SPEC 16.3): Pending until
+    # one is complete, the input has ended or a read has failed. The same
+    # keys as read_key, a lone ESC after escape_timeout_ms included, but the
+    # task awaiting it is parked meanwhile and the program's other tasks
+    # run:
+    #
+    #     match await keys.pressed()
+    #         Ok(key) => line.apply(key)
+    #         Err(end) => return end
+    pub fn pressed(self: @&KeyReader) -> Option<Result<Key, InputEnd>>
+        loop
+            match self.decoder.take_held()
+                Some(k) => return Some(Ok(k))
+                None => pass
+            let came: bool = match self.byte_due()
+                Some(c) => c
+                None => return None
+            # Each byte, and each key, starts the wait for the next afresh.
+            self.rest_by = None
+            let found: Option<Key> = match self.take_due(came)
+                Ok(k) => k
+                Err(end) => return Some(Err(end))
+            match found
+                Some(k) => return Some(Ok(k))
+                None => pass
+
+    # The key the wait's end completes, if any: the byte that `came` is
+    # read and fed to the decoder, and with none in time the sequence ends
+    # where it stands. A read a signal interrupted completes nothing.
+    fn take_due(self: @&KeyReader, came: bool) -> Result<Option<Key>, InputEnd>
+        if not came
+            return Ok(self.decoder.flush())
+        var byte: [1]u8
+        match self.fd.read(@byte)
+            Ok(n) => self.take_byte(n, byte[0])
+            Err(e) =>
+                match e
+                    Intr => Ok(None)
+                    _ => Err(InputEnd.Failed(e))
+
+    # Some(true) once a byte can be read; Some(false) once the rest of the
+    # sequence in progress is overdue; None with the running task parked
+    # until one of the two.
+    fn byte_due(self: @&KeyReader) -> Option<bool>
+        if not self.decoder.pending()
+            return match readable(@self.fd)
+                Some(_) => Some(true)
+                None => None
+        let until: Instant = match self.rest_by
+            Some(at) => at
+            None => deadline_in(duration_ms(self.escape_timeout_ms as i64))
+        self.rest_by = Some(until)
+        readable_by(@self.fd, until)
 
     # Feed the decoder what one read of `n` bytes brought: `b`, or the end
     # of the input when `n` is 0. The key it completes, if any.

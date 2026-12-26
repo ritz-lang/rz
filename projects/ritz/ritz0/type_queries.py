@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 
 import array_rules
 import float_rules
+import future_rules
 import ritz_ast as rast
 from monomorph import TypeSubstitution, mangle_generic_name
 from monomorph_core import source_type_name
@@ -242,6 +243,15 @@ class TypeQueriesMixin:
         info = self.enums.get(base.name)
         return info is not None and any(v.name == name for v in info.variants)
 
+    def _names_builtin_variant(self, pattern: rast.VariantPattern,
+                               expected_type: rast.Type) -> bool:
+        """Is `pattern` a variant of the built-in Option / Result the
+        scrutinee is, whatever is known of its type args?  Then no user enum
+        declaring an `Ok` of its own has a say in it."""
+        scrut = self._strip_indirection(expected_type)
+        return (isinstance(scrut, rast.NamedType)
+                and (scrut.name, pattern.name) in self.BUILTIN_VARIANT_PAYLOADS)
+
     def _strip_indirection(self, ty: rast.Type) -> rast.Type:
         """The type under any pointers, references and aliases."""
         ty = self._resolve_alias(ty)
@@ -290,6 +300,95 @@ class TypeQueriesMixin:
                 return rast.NamedType(receiver.span, 'void', [])
             return TypeSubstitution({'Self': receiver}).apply(sig.ret_type)
         return None
+
+    def _method_call_type(self, expr: rast.MethodCall) -> rast.Type:
+        """A method call's type.  An async method's call makes the method's
+        future, typed `unknown` as an async fn's call is; what `await` of it
+        gives is kept beside (§16.4)."""
+        self._async_rets.pop(id(expr), None)
+        ty = self._check_method_call(expr)
+        if id(expr) not in self._async_rets:
+            return ty
+        self._async_rets[id(expr)] = ty
+        self.typed.note_awaited(expr, ty)
+        return rast.NamedType(expr.span, 'unknown', [])
+
+    def _await_type(self, expr: rast.Await) -> rast.Type:
+        """`await e`'s type.  An async method's call gives what the method
+        declares, on a receiver bounded by a trait too: a generic body is
+        typed before any instance of it exists.  Any other await stays
+        `unknown` here; what it gives, an async fn's declared result or a
+        poll source's `T`, is noted for who owns it (typed.Typed.awaited)."""
+        inner_type = self._infer_type(expr.expr)
+        inner = expr.expr
+        while isinstance(inner, rast.Grouped):
+            inner = inner.expr
+        given = (self._async_rets.get(id(inner))
+                 if isinstance(inner, (rast.Call, rast.MethodCall)) else None)
+        if given is None:
+            given = self._option_payload(inner_type)
+        if given is not None:
+            self.typed.note_awaited(expr, given)
+        if isinstance(inner, rast.MethodCall) and id(inner) in self._async_rets:
+            return self._async_rets[id(inner)]
+        return rast.NamedType(expr.span, 'unknown', [])
+
+    def _used_type(self, expr: rast.Expr) -> rast.Type:
+        """`expr`'s type, where its value is used at once: a `match`'s
+        scrutinee, a condition, an operand, a receiver, `?`'s operand.  An
+        async fn or method called there without `await` gives no value: the
+        call builds a future (§16.2), and is refused in the bare call's own
+        words, as a statement's is."""
+        ty = self._infer_type(expr)
+        call = expr
+        while isinstance(call, rast.Grouped):
+            call = call.expr
+        if isinstance(call, (rast.Call, rast.MethodCall)) and id(call) in self._async_rets:
+            if isinstance(call, rast.MethodCall):
+                said = future_rules.bare_async_method(
+                    call.method, future_rules.receiver_path(call.expr))
+            else:
+                said = future_rules.bare_async_fn(call.func.name)
+            # Before the emitter, which would refuse the future for what it
+            # is not: "a variant pattern needs an enum scrutinee".
+            self._error(said, call.span)
+            self.errors[-1].before_emit = True
+        return ty
+
+    def _awaited_carrier(self, scrutinee: rast.Expr) -> Optional[rast.Type]:
+        """The enum `match await e` matches, at the awaited call's type
+        args: whose variants its patterns name, and what their payloads
+        bind.  The await itself stays `unknown` (_await_type)."""
+        while isinstance(scrutinee, rast.Grouped):
+            scrutinee = scrutinee.expr
+        if not isinstance(scrutinee, rast.Await):
+            return None
+        given = self.typed.awaited_here(scrutinee)
+        given = self._resolve_alias(given) if given is not None else None
+        if not isinstance(given, rast.NamedType):
+            return None
+        return given
+
+    def _option_payload(self, ty: rast.Type) -> Optional[rast.Type]:
+        """The `T` of an `Option<T>`, written so or monomorphised; else None."""
+        ty = self._resolve_alias(ty)
+        if not isinstance(ty, rast.NamedType):
+            return None
+        if ty.name == 'Option' and len(ty.args) == 1:
+            return ty.args[0]
+        if ty.name.startswith('Option$'):
+            return self._instance_unwrap_ret(ty, 'unwrap')
+        return None
+
+    def _bound_method_is_async(self, receiver: rast.Type, method: str) -> bool:
+        """Is `f.m()` on a bounded type parameter (_bound_method_ret) a call
+        of an `async fn` of the trait?  Every impl's `m` is then async too
+        (§16.4), so the call is a future whatever `F` turns out to be."""
+        for trait in self.current_bounds.get(receiver.name, ()):
+            sig = self.trait_methods.get(trait, {}).get(method)
+            if sig is not None:
+                return sig.is_async
+        return False
 
     def _is_opaque(self, ty: rast.Type) -> bool:
         """A type that can't be judged: `unknown` was either reported where it
@@ -730,7 +829,7 @@ class TypeQueriesMixin:
 
     def _check_try_op(self, expr: rast.TryOp) -> rast.Type:
         """Type check try operator (?)."""
-        inner_type = self._infer_type(expr.expr)
+        inner_type = self._used_type(expr.expr)
 
         # Result<T, E> or Option<T>: the Ok / Some payload T.  The
         # emitter's drop of `var t = try_make(1)?` needs it.

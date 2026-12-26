@@ -18,6 +18,8 @@
 #   - Submission queue entry (SQE) preparation helpers
 #   - Completion queue entry (CQE) handling
 #   - Common I/O operations (read, write, accept, connect, etc.)
+#   - One operation at a time, submitted and waited for: ring.read, write,
+#     accept and close
 
 import ritzlib.sys
 import ritzlib.option
@@ -355,6 +357,10 @@ pub const SPLICE_F_NONBLOCK: i32 = 2   # Don't block on pipe I/O
 pub const SPLICE_F_MORE: i32 = 4       # More data coming
 pub const SPLICE_F_GIFT: i32 = 8       # Gift pages to destination (internal)
 
+# The user_data of an operation that read, write, accept or close runs to
+# its end. Nothing else is in flight then, so no completion is matched by it.
+const SOLE_OP: i64 = 0
+
 # ============================================================================
 # Methods (S-IMPL-1): each type is the subject of every operation on it.
 # ============================================================================
@@ -542,6 +548,109 @@ impl IoUring
     pub fn cleanup(self: @&IoUring)
         self.destroy()
 
+    # ------------------------------------------------------------------
+    # One operation at a time
+    # ------------------------------------------------------------------
+    #
+    # read, write, accept and close each run one operation on this ring and
+    # return with its result, the thread asleep in io_uring_enter(2) until
+    # then. They take the next completion as their own, so the ring must have
+    # nothing else queued or in flight when one is called. When one returns,
+    # nothing of its own is: the kernel no longer holds the caller's buffer.
+
+    # Read from `fd` into `buf`: Ok(bytes read, 0 at the end of the file).
+    # `offset` is where in a file to read; for a pipe or a socket pass 0.
+    # Err(Busy) when the submission queue is full, otherwise the errno of the
+    # submission or of the read.
+    pub fn read(self: @&IoUring, fd: @Fd, buf: Span<u8>, offset: i64) -> Result<i64, Errno>
+        let sqe: @&IoUringSqe = self.free_sqe()?
+        sqe.prep_read(fd, buf, offset, SOLE_OP)
+        let n: i32 = self.run_queued()?
+        Ok(n as i64)
+
+    # Write `data` to `fd`: Ok(bytes written, possibly fewer than data.len).
+    # `offset` is where in a file to write; for a pipe or a socket pass 0.
+    # Err as `read`, with the errno of the write.
+    pub fn write(self: @&IoUring, fd: @Fd, data: Span<u8>, offset: i64) -> Result<i64, Errno>
+        let sqe: @&IoUringSqe = self.free_sqe()?
+        sqe.prep_write(fd, data, offset, SOLE_OP)
+        let n: i32 = self.run_queued()?
+        Ok(n as i64)
+
+    # Accept a connection on the listening socket `listener`: Ok(the
+    # connection, an Fd the caller owns and closes). Err as `read`, with the
+    # errno of the accept.
+    pub fn accept(self: @&IoUring, listener: @Fd) -> Result<Fd, Errno>
+        let sqe: @&IoUringSqe = self.free_sqe()?
+        sqe.prep_accept(listener, 0, SOLE_OP)
+        let connection: i32 = self.run_queued()?
+        Ok(fd_adopt(connection))
+
+    # Close `fd`. The call takes the Fd, so the closed descriptor can't be
+    # used again; Ok(()) at once for an Fd that is already closed, as
+    # Fd.close. Err(errno) from the close. The descriptor is released on
+    # every path: by close(2) when the ring does not take the operation.
+    pub fn close(self: @&IoUring, fd: Fd) -> Result<(), Errno>
+        var closing: Fd = fd
+        if not closing.valid()
+            return Ok(())
+        let sqe: @&IoUringSqe = match self.get_sqe()
+            Some(s) => s
+            None => return closing.close()
+        sqe.prep_close(@closing, SOLE_OP)
+        if self.submit_queued().is_err()
+            return closing.close()
+        let res: i32 = self.take_completion()?
+        errno_check(res as i64)
+
+    # The next free SQE, or Err(Busy) when the submission queue is full.
+    fn free_sqe(self: @&IoUring) -> Result<@&IoUringSqe, Errno>
+        match self.get_sqe()
+            Some(sqe) => Ok(sqe)
+            None => Err(Errno.Busy)
+
+    # Submit the one SQE just prepared and wait for its completion: Ok(the
+    # operation's result), Err(errno) when the kernel did not take it, when
+    # the wait failed or when the operation did.
+    fn run_queued(self: @&IoUring) -> Result<i32, Errno>
+        self.submit_queued()?
+        let res: i32 = self.take_completion()?
+        if res < 0
+            return Err(errno_from_raw(res))
+        Ok(res)
+
+    # Hand the kernel the one SQE just prepared, waiting for its completion
+    # in the same io_uring_enter(2). Err(errno) when the kernel takes
+    # nothing: the SQE is then taken back, so that no later submit hands over
+    # a buffer its caller has since reused.
+    fn submit_queued(self: @&IoUring) -> Result<(), Errno>
+        let tail: i32 = *self.sq_tail
+        self.sqe_submit()
+        match self.submit_and_wait(1)
+            Ok(_) => Ok(())
+            Err(e) =>
+                *self.sq_tail = tail
+                Err(e)
+
+    # The result of the one operation in flight, a count or a negative errno,
+    # its completion consumed. A signal ends the kernel's wait with the
+    # operation still in flight, so the wait is taken up again until the
+    # completion is there. Err(errno) when the wait itself fails.
+    fn take_completion(self: @&IoUring) -> Result<i32, Errno>
+        loop
+            match self.peek_cqe()
+                Some(cqe) =>
+                    let res: i32 = cqe.res
+                    self.cqe_seen(cqe)
+                    return Ok(res)
+                None => pass
+            match sys_io_uring_enter(self.ring_fd, 0, 1, IORING_ENTER_GETEVENTS)
+                Ok(_) => pass
+                Err(e) =>
+                    match e
+                        Intr => pass
+                        _ => return Err(e)
+
 impl IoUringSqe
     # Prepare a read SQE
     pub fn prep_read(self: @&IoUringSqe, fd: @Fd, buf: Span<u8>, offset: i64, user_data: i64)
@@ -608,7 +717,7 @@ impl IoUringSqe
 
     # Prepare a close SQE. The ring closes `fd`'s descriptor when the SQE
     # runs; `fd` still holds the old number, so the caller must not use or
-    # close it again (Runtime.close takes the Fd for that reason).
+    # close it again (IoUring.close takes the Fd for that reason).
     pub fn prep_close(self: @&IoUringSqe, fd: @Fd, user_data: i64)
         self.opcode = IORING_OP_CLOSE
         self.flags = 0

@@ -1,0 +1,83 @@
+# linebuf: the lines of an input that is read a chunk at a time.
+#
+# A read takes what the input has, which ends where it ends: mid-line, or
+# several lines on. What was read waits here and comes out one whole line
+# at a time, so the one reader of an fd takes a line without a read per
+# byte, and whoever reads that fd next finds the rest here.
+
+import ritzlib.async.runtime { read_when_ready }
+import ritzlib.fd { Fd }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# The most one read adds.
+const CHUNK_BYTES: i64 = 4096
+
+# What was read of an input and not yet taken as a line.
+pub struct LineBuffer
+    text: String
+    taken: i64                  # the bytes at the front of `text` already handed out
+
+impl LineBuffer
+    # Nothing read yet.
+    pub fn new() -> LineBuffer
+        LineBuffer { text: string_new(), taken: 0 }
+
+    # Add `bytes`, the next the input gave.
+    pub fn push(self: @&LineBuffer, bytes: [u8])
+        self.text.push_span(bytes)
+
+    # True when nothing read waits to be taken, a whole line or less.
+    pub fn is_empty(self: @LineBuffer) -> bool
+        self.taken >= self.text.len()
+
+    # The next whole line, without its newline and the carriage return
+    # before one; None while the input has not ended the line it is on.
+    pub fn next_line(self: @&LineBuffer) -> Option<String>
+        let rest: StrView = self.text.as_view().skip(self.taken)
+        let cut: i64 = rest.find_byte('\n')
+        if cut >= rest.len
+            # Once per run of lines, so taking a line never copies the rest.
+            self.text.remove_range(0, self.taken)
+            self.taken = 0
+            return None
+        self.taken += cut + 1
+        let line: StrView = rest.take(cut)
+        if line.ends_with("\r")
+            return Some(string_from(line.take(line.len - 1)))
+        Some(string_from(line))
+
+    # What an input that has ended left after its last newline; None when
+    # that is nothing.
+    pub fn last_line(self: @&LineBuffer) -> Option<String>
+        if self.is_empty()
+            return None
+        let line: String = string_from(self.text.as_view().skip(self.taken))
+        self.text.clear()
+        self.taken = 0
+        Some(line)
+
+# Add what one read of `fd` gives to `lines`, the program's other tasks
+# running while there is nothing to read. False at the end of the input,
+# and when the read fails.
+pub async fn read_more(fd: @Fd, lines: @&LineBuffer) -> bool
+    var buf: [CHUNK_BYTES]u8
+    let scratch: [u8] = @buf
+    let n: i64 = (await read_when_ready(fd, scratch, None)).unwrap_or(0)
+    if n == 0
+        return false
+    lines.push(scratch[0..n])
+    true
+
+# The next line of `fd`, of which `lines` holds what was read already:
+# without its end, and None at the end of the input. An input that ends
+# mid-line gives what there was.
+pub async fn next_line_of(fd: @Fd, lines: @&LineBuffer) -> Option<String>
+    loop
+        match lines.next_line()
+            Some(line) => return Some(line)
+            None => pass
+        let more: bool = await read_more(fd, lines)
+        if not more
+            return lines.last_line()

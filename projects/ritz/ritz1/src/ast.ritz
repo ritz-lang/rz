@@ -695,6 +695,10 @@ struct Expr
   # For an ExprKind.Method `.slice(lo, hi)` the compiler built from `v[lo..hi]`
   # or `v[:]`: its errors name the slicing, not a method the source never wrote.
   range_slice: bool
+  # For an ExprKind.Call an `await` awaits, of a declared fn whose name a
+  # local shares: the call is of the fn, where any other call of that name is
+  # of the local.
+  calls_fn: bool
   # For ExprKind.Unary
   operand: *Expr
   # For ExprKind.Call
@@ -851,6 +855,10 @@ struct Stmt
   # For StmtKind.Assign
   assign_target: StrView
   assign_value: *Expr
+  # For a StmtKind.MemberAssign the async lowering wrote: nothing the value
+  # is built from reads the field it is stored to (a child future's field,
+  # before its first poll), so a call may build its result there.
+  fresh_place: bool
   # For StmtKind.Return
   return_value: *Expr
   # For StmtKind.If
@@ -1122,6 +1130,17 @@ struct FnDef
   # For an instance of a generic impl's method (`Box$i32_m`), the method's own
   # name (`m`); empty for any other fn.
   method_name: StrView
+  # For an async fn's poll fn, the async fn it polls (now its future's
+  # constructor), and for an impl's async method the impl's type; null and
+  # empty for any other fn.  The poll's symbol is that fn's with `$poll`
+  # (fn_symbol), so two files' private `run`, or two types' `T.run`, keep two
+  # polls.
+  poll_of: *FnDef
+  poll_owner: StrView
+  # True for a fn the async lowering makes to move a value out of or into a
+  # future's slot (async_slot): its `*p` of a move-only value is that move,
+  # which the slot's live flag accounts for.
+  takes_ref: bool
 
 # The expression that first named a generic instance, as
 # monomorph recorded it: `line:col` in the body of the requesting fn, which
@@ -1284,6 +1303,11 @@ struct StructField
   # The type as written: a payload field's becomes the param of its
   # variant's constructor fn when the variant is a fn value (§10.2).
   field_ty: *TypeRef
+  # True for a slot of a future (async_slot): the struct does not own the
+  # value through this field, which holds one only while the future's
+  # `__live$<name>` says so.  No drop glue reaches it; the future's `drop`
+  # does.
+  unowned: bool
   # Where the field's name is written; 0 for a field the compiler built.
   line: i32
   col: i32
@@ -1707,6 +1731,20 @@ struct Parser
 # (parse_ctx_new); it is declared here so Parser.ctx resolves, as are the
 # list nodes it holds, each documented where ast_helpers fills it.
 
+# A method signature of a trait as the parser hands it to the trait's own
+# action: the one thing a trait's declaration tells the compiler about a
+# method is whether it is an `async fn`.
+pub struct TraitSig
+    name: StrView
+    is_async: bool
+    next: *TraitSig
+
+# A method signature of a recorded trait.
+pub struct TraitMethod
+    name: StrView
+    is_async: bool
+    owner: i64      # its trait's place in trait_names
+
 # A `type` alias: its target, as the parser resolved it (ast_type_syntax).
 pub struct AliasEntry
     name: StrView
@@ -1758,6 +1796,7 @@ struct ParseCtx
     trait_names: Vec<StrView>
     trait_files: Vec<StrView>
     trait_arities: Vec<i32>   # how many type parameters each trait declares
+    trait_methods: Vec<TraitMethod>
     shared_file_copy: StrView
     drop_last_err: *FnDef
     type_name_at: *TypeNameAt
@@ -1884,7 +1923,7 @@ struct DiagState
 struct VisName
     name: StrView
     fd: *FnDef        # the fn this name declares, else null (R54's private fn)
-    owner: *VisMod    # the module that declares it; null for a trait
+    owner: *VisMod    # the module that declares it; null for an item gated out
     next: *VisName
 
 struct VisEdge

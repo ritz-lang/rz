@@ -77,6 +77,18 @@ SOURCES = \
 	unreachable_call \
 	async_ast \
 	async_try \
+	async_trait \
+	async_scan \
+	async_interp \
+	async_names \
+	async_typing \
+	async_await \
+	async_analysis \
+	async_slot \
+	async_bind \
+	async_moves \
+	async_check \
+	async_cycle \
 	async_lower \
 	import_vis \
 	parser_gen \
@@ -107,6 +119,7 @@ SOURCES = \
 	emitter_dest \
 	emitter_ir \
 	frame_limit \
+	future_sizes \
 	binder_check \
 	private_fn \
 	keep_one \

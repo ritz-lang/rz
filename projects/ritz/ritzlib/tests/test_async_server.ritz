@@ -1,7 +1,8 @@
-# test_async_server.ritz - Test ritzlib's async runtime
+# test_async_server.ritz - Test ritzlib's async runtimes
 #
-# ritzlib.async.tasks runs N tasks on one ring; ritzlib.async.runtime drives one
-# future.  These tests schedule real work through both.
+# ritzlib.async.tasks runs N tasks on one ring; ritzlib.async.runtime runs
+# async fns as tasks that wait until an fd is ready.  These tests schedule
+# real work through both.
 
 import ritzlib.io
 import ritzlib.uring
@@ -9,17 +10,12 @@ import ritzlib.iovec
 import ritzlib.span
 import ritzlib.async.tasks
 import ritzlib.async.runtime
-import ritzlib.async_net
 import ritzlib.fd
 import ritzlib.net
 import ritzlib.option
 import ritzlib.result
 import ritzlib.testlib
-
-# A test whose Runtime could not be created fails with this.
-fn no_runtime() -> i32
-    prints("FAIL: Runtime.new failed\n")
-    1
+import ritzlib.time { Duration, duration_ms }
 
 
 # A fresh 64-entry ring, or None where io_uring is unavailable.
@@ -259,30 +255,6 @@ fn loopback_pair(listener: @&Socket) -> Option<SockPair>
             c.close()
             None
 
-# runtime_send / runtime_recv move bytes through the ring on a Socket.
-[[test]]
-fn test_runtime_send_then_recv_on_sockets()
-    var listener: Socket = match socket_tcp()
-        Ok(s) => s
-        Err(_) => return
-    var pair: SockPair = match loopback_pair(@&listener)
-        Some(p) => p
-        None => return close_listener(@&listener)
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return close_listener(@&listener)
-    let sent: i64 = runtime_send(@&rt, @pair.client, span_from_strview("ping")).unwrap_or(-1)
-    var buf: [8]u8
-    let got: i64 = runtime_recv(@&rt, @pair.server, @buf).unwrap_or(-1)
-    rt.destroy()
-    pair.client.close()
-    pair.server.close()
-    listener.close()
-    assert sent == 4
-    assert got == 4
-    let all: [u8] = @buf
-    assert buf_eq(all[0..4], span_from_strview("ping"))
-
 # Task.splice moves bytes from a borrowed source Fd into the task's own Fd
 # through the ring.
 var g_splice_src: Fd
@@ -487,296 +459,125 @@ fn test_task_send_zc_end_to_end()
 
 
 # ============================================================================
-# Test 5: block_on suspends a future on real I/O
+# Test 5: block_on parks a future until its fd is ready
 # ============================================================================
 
-struct PipeOp
-    rt: *Runtime
-    fd: Fd
-    buf: Span<u8>
-    polls: i32
-
-# Poll sources over the runtime's poll operations.  A plain fn returning
-# `Option<i32>` (None = Pending) is awaited directly by the
-# compiler-generated future; there is no hand-written adapter to cast to
-# *Future (LARB R79).
-fn pipe_read_source(op: *PipeOp) -> Option<i32>
-    op.polls = op.polls + 1
-    return op.rt.poll_read(@op.fd, op.buf, 0)
-
-fn pipe_write_source(op: *PipeOp) -> Option<i32>
-    op.polls = op.polls + 1
-    return op.rt.poll_write(@op.fd, op.buf, 0)
-
-# A pipe for the test, or None (the test fails: "pipe failed").
-fn new_pipe() -> Option<Pipe>
+# A pipe, or the calling test fails.
+[[test_helper]]
+fn a_pipe() -> Pipe
     match pipe()
-        Ok(p) => Some(p)
+        Ok(p) => p
         Err(_) =>
-            prints("FAIL: pipe failed\n")
-            None
+            assert false, "pipe(2) gives a pipe"
+            Pipe.closed()
 
-async fn pipe_read(op: *PipeOp) -> i32
-    let result: i32 = await pipe_read_source(op)
-    result
+# `readable`, counting the polls that ask it.
+fn readable_counted(fd: @Fd, polls: @&i32) -> Option<()>
+    *polls += 1
+    readable(fd)
 
-async fn pipe_write(op: *PipeOp) -> i32
-    let result: i32 = await pipe_write_source(op)
-    result
+# `writable`, counting the polls that ask it.
+fn writable_counted(fd: @Fd, polls: @&i32) -> Option<()>
+    *polls += 1
+    writable(fd)
+
+# The bytes read from `fd` once it is readable, -1 for a failed read.
+async fn pipe_read(fd: @Fd, buf: Span<u8>, polls: @&i32) -> i64
+    await readable_counted(fd, polls)
+    fd.read(buf).unwrap_or(-1)
+
+# The bytes written to `fd` once it is writable, -1 for a failed write.
+async fn pipe_write(fd: @Fd, data: Span<u8>, polls: @&i32) -> i64
+    await writable_counted(fd, polls)
+    fd.write(data).unwrap_or(-1)
+
+# Write `text` to `fd` once `after` has passed.
+async fn write_later(fd: @Fd, text: StrView, after: Duration) -> bool
+    await pause(after)
+    fd.write_str(text).is_ok()
 
 [[test]]
-fn test_block_on_read_suspends_then_returns_the_io_result() -> i32
-    var p: Pipe = match new_pipe()
-        Some(np) => np
-        None => return 1
-    p.write.write_str("hello")
-
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
+fn test_block_on_read_parks_then_returns_the_bytes_read() -> i32
+    var p: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
     var buf: [8]u8
-    var op: PipeOp
-    op.rt = @rt
-    op.fd = p.read
-    let all: [u8] = @buf
-    op.buf = all[0..5]
-    op.polls = 0
+    var polls: i32 = 0
+    var writer = write_later(@p.write, "hello", duration_ms(20))
+    var reader = pipe_read(@p.read, @buf, @&polls)
+    rt.spawn(@&writer)
+    rt.block_on(@&reader)
+    let got: i64 = await reader
+    let wrote: bool = await writer
+    p.close_quiet()
 
-    var f = pipe_read(@op)
-    rt.block_on(@&f)
-    let result: i32 = await f
-    let leftover: i32 = rt.waker_io_ready
-    let armed: i32 = rt.waker_active
-    rt.destroy()
-    p.close()
-
-    if result != 5
-        prints("FAIL: block_on should return the bytes read\n")
-        return 1
-    if op.polls != 2
-        prints("FAIL: the future should be polled once per side of the I/O\n")
-        return 1
-    if buf[0] != 104
-        prints("FAIL: the read did not land in the buffer\n")
-        return 1
-    if leftover != 0
-        prints("FAIL: taking the result should clear it\n")
-        return 1
-    if armed != 0
-        prints("FAIL: the completion should disarm the waker\n")
-        return 1
-    return 0
+    assert wrote, "the writer task wrote its bytes"
+    assert got == 5, "block_on's future returns the bytes read"
+    assert polls == 2, "polled once to park on the empty pipe, once when it had data"
+    assert buf[0] == 'h', "the read landed in the buffer"
+    0
 
 [[test]]
 fn test_block_on_write_reaches_the_fd() -> i32
-    var p: Pipe = match new_pipe()
-        Some(np) => np
-        None => return 1
-
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
-    var op: PipeOp
-    op.rt = @rt
-    op.fd = p.write
-    op.buf = span_from_strview("hi")
-    op.polls = 0
-
-    var f = pipe_write(@op)
-    rt.block_on(@&f)
-    let result: i32 = await f
-    rt.destroy()
-
+    var p: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
+    var polls: i32 = 0
+    var writer = pipe_write(@p.write, span_from_strview("hi"), @&polls)
+    rt.block_on(@&writer)
+    let wrote: i64 = await writer
     var buf: [4]u8
-    let n: i64 = p.read.read(@buf).unwrap_or(-1)
-    p.close()
+    let got: i64 = p.read.read(@buf).unwrap_or(-1)
+    p.close_quiet()
 
-    if result != 2
-        prints("FAIL: block_on should return the bytes written\n")
-        return 1
-    if n != 2
-        prints("FAIL: the bytes should be in the pipe\n")
-        return 1
-    if buf[1] != 105
-        prints("FAIL: the wrong bytes reached the pipe\n")
-        return 1
-    return 0
+    assert wrote == 2, "block_on's future returns the bytes written"
+    assert got == 2, "and they are in the pipe"
+    assert buf[1] == 'i', "as written"
+    0
 
 
 # ============================================================================
-# Test 5a: Runtime.read / write borrow an Fd; close takes it
-# ============================================================================
-
-[[test]]
-fn test_runtime_write_then_read_through_fds()
-    var p: Pipe = match pipe()
-        Ok(np) => np
-        Err(_) => return assert_never()
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) =>
-            p.close()
-            return
-    let wrote: i64 = rt.write(@p.write, span_from_strview("hi"), 0).unwrap_or(-1)
-    var buf: [4]u8
-    let got: i64 = rt.read(@p.read, @buf, 0).unwrap_or(-1)
-    rt.destroy()
-    p.close()
-    assert wrote == 2
-    assert got == 2
-    let all: [u8] = @buf
-    assert buf_eq(all[0..2], span_from_strview("hi"))
-
-[[test]]
-fn test_runtime_close_takes_the_fd_and_closes_it()
-    var p: Pipe = match pipe()
-        Ok(np) => np
-        Err(_) => return assert_never()
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) =>
-            p.close()
-            return
-    let read_end: i32 = p.read.raw()
-    let closed: bool = rt.close(p.read).is_ok()
-    # The number names no open file now (EBADF).
-    let gone: bool = fd_borrow(read_end).stat().is_err()
-    # An Fd that is already closed is Ok(()) at once, as Fd.close.
-    let again: bool = rt.close(fd_adopt(-1)).is_ok()
-    rt.destroy()
-    p.write.close()
-    assert closed
-    assert gone
-    assert again
-
-
-# ============================================================================
-# Test 5b: a result of 0 or -1 is a result, not "none yet"
+# Test 5b: a result of 0 is a result, and the end of a stream is ready
 # ============================================================================
 #
-# 0 is a read at EOF or a zero-length write; -1 is -EPERM. The runtime must not take a stored result of 0 to
-# mean "nothing has completed": an EOF read would be resubmitted for ever.
+# A read at the end of a stream and a zero-length write both give 0.  A task
+# must be handed that 0, not parked on an fd that will never have data.
 
 [[test]]
 fn test_block_on_read_at_eof_returns_zero() -> i32
-    var p: Pipe = match new_pipe()
-        Some(np) => np
-        None => return 1
-    p.write.close()   # closed and empty: the read completes with 0
-
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
+    var p: Pipe = a_pipe()
+    p.write.close_quiet()
+    var rt: Runtime = Runtime.new()
     var buf: [8]u8
-    var op: PipeOp
-    op.rt = @rt
-    op.fd = p.read
-    op.buf = @buf
-    op.polls = 0
+    var polls: i32 = 0
+    var reader = pipe_read(@p.read, @buf, @&polls)
+    rt.block_on(@&reader)
+    let got: i64 = await reader
+    p.close_quiet()
 
-    var f = pipe_read(@op)
-    rt.block_on(@&f)
-    let result: i32 = await f
-    let leftover: i32 = rt.waker_io_ready
-    rt.destroy()
-    p.close()
-
-    if result != 0
-        prints("FAIL: a read at EOF should return 0\n")
-        return 1
-    if op.polls != 2
-        prints("FAIL: the EOF read was resubmitted instead of returned\n")
-        return 1
-    if leftover != 0
-        prints("FAIL: taking the result should clear it\n")
-        return 1
-    return 0
+    assert got == 0, "a read at the end of the stream returns 0"
+    assert polls == 1, "and the end of the stream is ready at once, not parked on"
+    0
 
 [[test]]
 fn test_block_on_zero_length_write_returns_zero() -> i32
-    var p: Pipe = match new_pipe()
-        Some(np) => np
-        None => return 1
+    var p: Pipe = a_pipe()
+    var rt: Runtime = Runtime.new()
+    var polls: i32 = 0
+    var writer = pipe_write(@p.write, span_empty<u8>(), @&polls)
+    rt.block_on(@&writer)
+    let wrote: i64 = await writer
+    p.close_quiet()
 
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
-    var op: PipeOp
-    op.rt = @rt
-    op.fd = p.write
-    op.buf = span_empty<u8>()
-    op.polls = 0
-
-    var f = pipe_write(@op)
-    rt.block_on(@&f)
-    let result: i32 = await f
-    rt.destroy()
-    p.close()
-
-    if result != 0
-        prints("FAIL: a zero-length write should return 0\n")
-        return 1
-    if op.polls != 2
-        prints("FAIL: the zero-length write was resubmitted instead of returned\n")
-        return 1
-    return 0
-
-# io_uring will not easily fail a pipe read with -EPERM, so stand in for
-# runtime_wait_for_io: record -1 as the completed operation's result.  The
-# source takes it as Some(-1) and clears the flag: the Option, not the value,
-# says Ready.
-[[test]]
-fn test_poll_source_eperm_result_is_not_pending() -> i32
-    var p: Pipe = match new_pipe()
-        Some(np) => np
-        None => return 1
-
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
-    var buf: [4]u8
-    var op: PipeOp
-    op.rt = @rt
-    op.fd = p.read
-    let all: [u8] = @buf
-    op.buf = all[0..1]
-    op.polls = 0
-
-    rt.waker_io_result = -1
-    rt.waker_io_ready = 1
-
-    let polled: Option<i32> = pipe_read_source(@op)
-    let cleared: i32 = rt.waker_io_ready
-    rt.destroy()
-    p.close()
-
-    if polled.is_none()
-        prints("FAIL: an -EPERM completion should be Ready, not Pending\n")
-        return 1
-    if polled.unwrap() != -1
-        prints("FAIL: an -EPERM completion should be returned as -1, not read as Pending\n")
-        return 1
-    if op.polls != 1
-        prints("FAIL: the recorded result should be taken on the first poll\n")
-        return 1
-    if cleared != 0
-        prints("FAIL: taking the result should clear it\n")
-        return 1
-    return 0
+    assert wrote == 0, "a zero-length write returns 0"
+    assert polls == 1, "a pipe with room is writable at once"
+    0
 
 
 # ============================================================================
 # Test 6: block_on refuses to spin on a future that can never wake
 # ============================================================================
 #
-# The public block_on takes @&Future and fails loudly on this contract
-# violation: a Pending poll that registered no waker would stay unfinished for
-# ever (see test_block_on_future.ritz).  The failure exits the process, so it
+# A poll that answers Pending without parking its task could never be polled
+# again (see test_block_on_future.ritz).  block_on ends the program, so it
 # runs in a child under testlib.capture.
 
 fn always_pending(x: i32) -> Option<i32>
@@ -786,65 +587,26 @@ async fn never_ready() -> i32
     let v: i32 = await always_pending(0)
     v
 
-# The child: block_on must not return; the contract violation exits 101.
-# Exiting 0 means the failure was not loud.
+# The child: block_on must not return.  Exiting 0 means the failure was not
+# loud.
 fn block_on_never_ready() -> i32
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return 2
+    var rt: Runtime = Runtime.new()
     var f = never_ready()
     rt.block_on(@&f)
     0
 
 [[test]]
-fn test_block_on_pending_without_a_waker_fails_loudly()
+fn test_block_on_pending_without_parking_fails_loudly()
     match capture(block_on_never_ready)
         Ok(c) =>
-            assert c.status.exit_code == 101, "a Pending poll with no waker should exit 101"
-            assert c.err.len > 0, "expected a failure message on stderr"
+            assert c.status.exit_code == 101, "a Pending poll that parked on nothing exits 101"
+            assert c.err_output().as_strview().contains("without parking"), "and stderr says why"
         Err(_) =>
             assert false, "fork"
 
 
 # ============================================================================
-# Test 7: only the registered operation's completion disarms the waker
-# ============================================================================
-
-fn submit_nop(rt: *Runtime, user_data: i64)
-    let sqe: @&IoUringSqe = match rt.ring.get_sqe()
-        Some(p) => p
-        None => return
-    sqe.prep_nop(user_data)
-    rt.ring.sqe_submit()
-
-[[test]]
-fn test_waker_ignores_another_operations_completion() -> i32
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return no_runtime()
-
-    rt.waker_register(500)
-
-    submit_nop(@rt, 600)
-    assert rt.wait_for_io().is_ok()
-    let after_stray: i32 = rt.waker_active
-
-    submit_nop(@rt, 500)
-    assert rt.wait_for_io().is_ok()
-    let after_match: i32 = rt.waker_active
-    rt.destroy()
-
-    if after_stray != 1
-        prints("FAIL: a stray completion disarmed the waker\n")
-        return 1
-    if after_match != 0
-        prints("FAIL: the matching completion should disarm the waker\n")
-        return 1
-    return 0
-
-
-# ============================================================================
-# Test 8: Uring vectored I/O prep functions exist
+# Test 7: Uring vectored I/O prep functions exist
 # ============================================================================
 
 [[test]]

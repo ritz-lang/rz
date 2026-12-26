@@ -6229,6 +6229,8 @@ trait Drop
     fn drop(self: @&Self)
 ```
 
+A method may be declared `async fn`; every impl's is then async too (§16.4).
+
 A trait with no methods is a *marker*: it names a capability rather than
 methods. `Send` and `Sync` are compiler-known markers: `Send` says a value may
 move across a thread boundary, `Sync` says it may be shared across one. A type
@@ -8483,6 +8485,14 @@ generic's instance for one of them and its instance for the other are shared
 only if they are the same code (§11.4), and so is a generated `E.from`, so
 neither type ever runs the other's.
 
+Traits follow the fn rule too. Two `pub` traits of one name in different
+modules coexist when no file has both in its namespace, declared or imported,
+directly or by `pub import`: each `impl Trait for T`, each bound `T: Trait`
+and each check of an impl against its trait (§12.1, §16.4) means the trait in
+the namespace of the file it is written in. A selective import brings in only
+the names it lists. A file that has both is a compile error naming both
+files. Declarations that say the same are one trait.
+
 ### 15.4 Re-exports
 
 ```ritz
@@ -8562,18 +8572,19 @@ fn main() -> i32
 ```
 
 A compiled future's poll answers `bool`, so no result is ever confused with
-Pending.  An `await` whose operand is not an `async fn`'s call and not a held
-future is a **hand-written poll source**: a call returning `Option<T>`,
-evaluated again at each poll.  `None` is Pending and `Some(v)` is Ready, and
+Pending.  An `await` whose operand is not an `async fn`'s call, not an async
+method's (§16.4) and not a held future is a **hand-written poll source**: a
+call returning `Option<T>`, evaluated again at each poll.  `None` is Pending and `Some(v)` is Ready, and
 the `await` is `v`, a `T`.  The status is the `Option`'s, so every `T` is a
 genuine result: an `i32`'s `-1` (`-EPERM`) and `-4096` among them (AGAST
 #4558; the reserved `-4096` of AGAST #4485 is gone).
 
 `T` is read from the declaration of what the source calls (AGAST #4604): a
-fn's `-> Option<T>` for `src(..)`, and the method's for `r.m(..)`, `r` a local
-or parameter of a struct type (`S`, `*S`) whose impl declares `m`.  So an
-`i64`, pointer or struct source needs no cast, and an untyped `let v = await
-src()` is a `T`.  A source no declaration types, a fn pointer's call say, is
+fn's `-> Option<T>` for `src(..)`, and the method's for `r.m(..)`, `r` a
+receiver whose type is told where it stands (§16.4: a local, a parameter,
+`self` or a field path from one) and whose impl declares a plain method `m`.
+So an `i64`, pointer or struct source needs no cast, and an untyped `let v =
+await src()` is a `T`.  A source no declaration types, a fn pointer's call say, is
 refused at the `await`: "`await`: the poll source's type is unknown; a poll
 source is a call of a fn or method declared to return `Option<T>`".  Both
 frontends lower it alike:
@@ -8672,7 +8683,10 @@ fn main() -> i32
 
 Two uses of a bare call are refused at the call:
 
-- As a statement, whose future would be built and dropped:
+- As a statement, whose future would be built and dropped.  A bare call used
+  at once as a value is refused in the same words: a `match`'s scrutinee, an
+  `if` or `while` condition, an operand, a method's receiver, a field's base,
+  the operand of `?`.
 
 ```ritz expect-error="calling async fn `nothing` without `await` builds its future and drops it; its body never runs"
 async fn nothing()
@@ -8683,8 +8697,8 @@ fn main() -> i32
     0
 ```
 
-- Where the fn's result type is expected: `let`, an argument, `return`, an
-  operand.
+- Where the fn's result type is declared: a typed `let`, an argument,
+  `return`.
 
 ```ritz expect-error="is an async fn call, which without `await` is its future"
 async fn ready() -> i32
@@ -8764,6 +8778,32 @@ fn main() -> i32
     r - 1
 ```
 
+`let _ = v` is no such local: `_` binds nothing (§4.3), so the future keeps
+nothing for it and it needs no type, before an `await` or after one:
+
+```ritz
+struct Sink
+    n: i32
+
+impl Sink
+    fn put(self: @&Sink, v: i32) -> bool
+        self.n += v
+        true
+
+async fn dbl(x: i32) -> i32
+    x * 2
+
+async fn feed(s: @&Sink) -> i32
+    let v: i32 = await dbl(2)
+    let _ = s.put(v)             # a method call's type is not asked for
+    s.n
+
+fn main() -> i32
+    var s: Sink = Sink { n: 0 }
+    let r: i32 = await feed(@&s)
+    r - 4
+```
+
 An `async fn` that awaits runs as written: its body is lowered to a state
 machine over its control flow (AGAST #3727), and each `await` is a point the
 fn suspends at (its poll answers `false`) and resumes at on the next poll,
@@ -8840,6 +8880,42 @@ fn main() -> i32
     r - 9
 ```
 
+A lending match (`match @&place`, §8.2) lends across its arms' awaits too:
+the future keeps the borrow of the place, and each binding stays a reference
+into it, so a write after an `await` reaches the place.  It is the place
+whose type is told, as a method receiver's is (§16.4): a local or a
+parameter, a dereference of one, or a field path from one.  Any other place,
+such as an element, is refused at the `match`; bind the reference to a typed
+local (`let p: @&T = ..`) and write `match @&*p`:
+
+```ritz
+struct Counter
+    n: i32
+
+enum Conn
+    Open(Counter)
+    Closed
+
+async fn dbl(x: i32) -> i32
+    x * 2
+
+impl Counter
+    async fn add(self: @&Counter, by: i32) -> i32
+        self.n += await dbl(by)
+        self.n
+
+async fn bump(c: @&Conn) -> i32
+    match @&*c
+        Open(k) => await k.add(k.n)
+        Closed => 0
+
+fn main() -> i32
+    var c: Conn = Conn.Open(Counter { n: 3 })
+    let first: i32 = await bump(@&c)     # 3 + 6, written in the place
+    let second: i32 = await bump(@&c)    # 9 + 18
+    second - first - 18
+```
+
 A value `if` with an `else` may await as an operand, too (AGAST #4190): only
 the taken arm's awaits run, and its value is kept in the future, of the type
 of the first arm whose value isn't a bare literal and tells a type.  An `if`
@@ -8912,9 +8988,12 @@ fn main() -> i32
     await ready()
 ```
 
-ritzlib's runtime (`ritzlib/async/runtime.ritz`) drives futures on one
-io_uring, waiting on the ring whenever a poll answers Pending.  `rt.block_on`
-drives one future:
+ritzlib's runtime (`ritzlib/async/runtime.ritz`) runs futures as tasks on one
+thread.  A task that cannot go on parks: its poll source names what it waits
+for (an fd a read or a write would not block on, a deadline, a wake from
+another task) and answers `None`.  The runtime polls every task that is due
+and, when none is, sleeps in one poll(2) for the first thing any task is
+parked on.  `rt.block_on` drives one future:
 
 ```ritz
 import ritzlib.async.runtime
@@ -8923,31 +9002,356 @@ async fn ready() -> i32
     42
 
 fn main() -> i32
-    var rt: Runtime = match Runtime.new()
-        Ok(r) => r
-        Err(_) => return 1
+    var rt: Runtime = Runtime.new()
     var p = ready()
     rt.block_on(@&p)
     let v: i32 = await p
-    rt.destroy()
     v - 42
 ```
 
-`rt.block_on(f: @&Future)` returns nothing: it polls `f` until it is ready,
-then the caller reads the result with `await p` (above).  `rt.spawn(f)` queues
-a held future instead, and `rt.run_spawned()` polls every queued future until
-all have finished; the caller keeps each future alive until then.  A poll that
-answers `false` must have suspended on an operation it will be woken by;
-otherwise the future can never finish, so `block_on` and `run_spawned` fail
-loudly rather than spin.  `Runtime.new()` is a `Result<Runtime, Errno>`:
-`Err` carries the errno of a failed io_uring setup.
+`rt.block_on(f: @&Future)` returns nothing: it runs `f` to its end, and the
+spawned tasks with it meanwhile, then the caller reads the result with
+`await p` (above).  `rt.spawn(f)` makes a held future a task instead, and
+`rt.run_spawned()` runs every task until all have finished; the caller keeps
+each future alive until then.  A poll that answers `false` must have parked
+on something that will wake it; otherwise the future can never finish, so
+`block_on` and `run_spawned` end the program (status 101) rather than spin.
+
+**`await` in an ordinary fn, under a runtime.**  An `await` outside an async
+fn drives its future where it stands (§16.2), so a wait it reaches cannot hand
+Pending up to anyone.  With no runtime running, that wait blocks in poll(2).
+Under a task, the runtime runs its other tasks until the wait is over, the
+waiting task's poll still on the stack beneath them.  This is how code a
+future cannot pass through waits without stopping the program's other tasks:
+a `Drop`, a function reached through a `fn` pointer, and an ordinary fn that
+breaks a cycle of async fns that would otherwise await themselves.
 
 **Not covered.**  A future stored by value in a struct field or an array needs
 a nameable type, which `Future` isn't; keep the future in a local and store an
 `@&Future` field to it, or drive it directly.  (LARB R79.)
 
-The runtime uses io_uring for asynchronous I/O on Linux; see
-`ritzlib/uring.ritz`, `ritzlib/async/runtime.ritz` and `ritzlib/async/tasks.ritz`.
+The runtime waits for readiness with poll(2), on Linux and on Harland: see
+`ritzlib/async/runtime.ritz`, and `ritzlib/async/queue.ritz` for a queue
+between tasks.  `ritzlib/uring.ritz` is the io_uring binding.
+
+### 16.4 Async Methods
+
+An `async fn` in an impl, whether inherent, of a trait or generic, is an async
+fn whose first parameter is its receiver, and §16.1 to §16.3 hold for it as
+they do for any async fn.  Nothing of its body runs until its future is
+awaited or driven.  `await recv.m(args)` suspends in an async fn and drives
+the future in place outside one.  `var p = recv.m(args)` keeps the future:
+`@&p` fits an `@&Future` slot and `await p` reads the result.
+
+```ritz
+var g_n: i32 = 0
+
+# A poll source: Pending twice, then Ready with the call count.
+fn tick() -> Option<i32>
+    g_n = g_n + 1
+    if g_n % 3 != 0
+        return None
+    Some(g_n)
+
+struct Counter
+    base: i32
+
+impl Counter
+    pub async fn bump(self: @&Counter, by: i32) -> i32
+        let t: i32 = await tick()
+        self.base += by
+        self.base + t
+
+    pub async fn twice(self: @&Counter, by: i32) -> i32
+        let a: i32 = await self.bump(by)     # one async method awaits another
+        let b: i32 = await self.bump(by)
+        a + b
+
+async fn run() -> i32
+    var c: Counter = Counter { base: 1 }
+    await c.twice(2)                         # suspends while tick() is Pending
+
+fn main() -> i32
+    var c: Counter = Counter { base: 1 }
+    let v: i32 = await c.bump(4)             # outside an async fn: driven in place
+    var p = c.bump(1)                        # the method's future, kept
+    var pending: i32 = 0
+    while not future_poll(@&p)
+        pending += 1
+    let w: i32 = await p
+    let r: i32 = await run()
+    v + w + r + pending - 51
+```
+
+A bare `recv.m(args)` statement is refused as a bare call of any async fn is
+(§16.2), naming the method, and so is a typed binding of the call; any other
+use of the call's value is a use of its future.
+
+```ritz expect-error="calling async fn `bump` without `await` builds its future and drops it; its body never runs: write `await c.bump(...)`"
+struct Counter
+    base: i32
+
+impl Counter
+    pub async fn bump(self: @&Counter, by: i32) -> i32
+        self.base += by
+        self.base
+
+fn main() -> i32
+    var c: Counter = Counter { base: 1 }
+    c.bump(4)                    # error: builds the future and drops it
+    0
+```
+
+**The receiver** is lent as for any method call (§9.4).  A `self: @T` or
+`self: @&T` receiver stays borrowed for as long as the future lives, as a
+borrowed parameter does (§16.1); a by-value `self: T` moves, or copies, into
+the future.  An `async fn` of an impl that takes no receiver is awaited as
+`await Type.f(..)`.
+
+**Which `await recv.m(..)` is which** is the receiver's static type to say.
+When `m` resolves to an async method the `await` is of its future, whatever
+the method returns, `Option<T>` included; when `m` is a plain method returning
+`Option<T>` the call is a poll source (§16.1).  The receiver may be anything
+whose type is told where it stands: a local or a parameter, a value or a
+reference, `self`, or a field path from one of them (`self.inner`, `a.b.c`).
+A match arm's payload binding is one too, typed by its variant's field when
+the scrutinee's type is told the same way (`Plain(a) => await a.read(n)`).
+In an async fn, a receiver of any other shape (a call's result, an element)
+is refused at the `await`, never taken for a poll source:
+
+```ritz expect-error="`await` of `.bump(..)`: the receiver's type is not known here; bind the receiver to a typed local (`let r: T = ..`) and write `await r.bump(..)`"
+struct Counter
+    base: i32
+
+impl Counter
+    pub async fn bump(self: @&Counter, by: i32) -> i32
+        self.base += by
+        self.base
+
+fn fresh() -> Counter
+    Counter { base: 1 }
+
+async fn run() -> i32
+    await fresh().bump(4)        # error: bind `fresh()` to a typed local first
+
+fn main() -> i32
+    await run()
+```
+
+**Async trait methods.**  A trait may declare `async fn name(self: @&Self, ..)
+-> T`.  An impl's method is async exactly when the trait's is.  Dispatch is
+static (§12.2): through a bound `S: Source`, `s.next()` is the future of
+whichever impl `S` names, one per instantiation.  A generic fn's body is
+checked knowing `next` is async, so the bare-call refusal and the type `await
+s.next()` gives hold before any instance of the fn exists.
+
+```ritz
+trait Source
+    async fn next(self: @&Self) -> Option<i32>
+
+struct Countdown
+    left: i32
+
+impl Source for Countdown
+    async fn next(self: @&Countdown) -> Option<i32>
+        if self.left == 0
+            return None
+        self.left -= 1
+        Some(self.left)
+
+# Checked once, for every `S`: `s.next()` is a future, and its `await` is the
+# `Option<i32>` the trait declares.
+async fn drain<S: Source>(s: @&S) -> i32
+    var total: i32 = 0
+    var more: bool = true
+    while more
+        match await s.next()
+            Some(v) =>
+                total += v
+            None =>
+                more = false
+    total
+
+fn main() -> i32
+    var c: Countdown = Countdown { left: 4 }
+    (await drain(@&c)) - 6                   # 3 + 2 + 1 + 0
+```
+
+A method that disagrees with its trait is an error at the impl's method:
+
+```ritz expect-error="`next` is an `async fn` in trait `Source`, so `Dry`'s must be too"
+trait Source
+    async fn next(self: @&Self) -> Option<i32>
+
+struct Dry
+    n: i32
+
+impl Source for Dry
+    fn next(self: @&Dry) -> Option<i32>
+        None
+
+fn main() -> i32
+    0
+```
+
+```ritz expect-error="`get` is not an `async fn` in trait `Plain`, so `One`'s can't be"
+trait Plain
+    fn get(self: @Self) -> i32
+
+struct One
+    n: i32
+
+impl Plain for One
+    async fn get(self: @One) -> i32
+        self.n
+
+fn main() -> i32
+    0
+```
+
+**Generics.**  A generic async fn, and an async method of a generic impl, has
+one future type for each instantiation, as a generic fn has one body for each.
+
+**A future cannot contain itself.**  A future holds the future of every async
+fn it awaits, so an async fn that awaits itself, directly or through other
+async fns and methods, would have a future with no size.  It is an error at an
+`await` on the cycle, reported at the fn declared last on it: "async fn `f`
+awaits itself, so its future would contain itself", or, for a longer cycle,
+"async fn `climb` awaits itself through `down`, so its future would contain
+itself".  Each instantiation of a generic is judged as the fn it is:
+`drive<Branch>` may await `drive<Leaf>`.  Write the recursion as a loop.
+
+```ritz expect-error="async fn `depth` awaits itself, so its future would contain itself"
+async fn depth(n: i32) -> i32
+    if n == 0
+        return 0
+    (await depth(n - 1)) + 1
+
+fn main() -> i32
+    await depth(3)
+```
+
+**Generated names.**  A method's future and poll are `<fn>$Future` and
+`<fn>$poll` (§16.1) on the method's flattened fn name, the symbol its
+constructor has.  No source can spell either.
+
+### 16.5 What a Future Drops
+
+A local that lives in a future is dropped exactly when the same code without
+its `await`s would drop it (§13.6): at the end of its block, which for a loop
+body is the end of each pass, and at every early exit (`return`, `?`, `break`,
+`continue`); in reverse declaration order, in turn with the block's `defer`s
+(§13.7); and not once it has been moved out.  A by-value parameter, a by-value
+`self` among them, moves into the future when the fn is called, and is dropped
+when the body ends.
+
+```ritz
+var g_dropped: i32 = 0
+
+struct Guard
+    id: i32
+
+impl Drop for Guard
+    fn drop(self: @&Guard)
+        g_dropped = g_dropped * 10 + self.id     # the order the drops ran in
+
+async fn step() -> i32
+    1
+
+async fn work(early: bool) -> i32
+    let a: Guard = Guard { id: 1 }
+    let n: i32 = await step()
+    if early
+        return n                             # leaves the block: drops a
+    let b: Guard = Guard { id: 2 }
+    let m: i32 = await step()
+    n + m                                    # the end of the block: b, then a
+
+fn main() -> i32
+    let x: i32 = await work(true)
+    if g_dropped != 1
+        return 1
+    g_dropped = 0
+    let y: i32 = await work(false)
+    if g_dropped != 21
+        return 2
+    x + y - 3
+```
+
+**What an `await` gives** is a value nobody owns until something takes it, as
+a call's is (§13.6).  An argument of an awaited call moves into the call's
+future, as into any call, and is the callee's from then on.  The value the
+`await` gives, whether an async fn's or method's result or the `T` a poll
+source hands over, moves to whatever takes it: a binding, an argument, a
+`match` whose arm binds its payload.  Taken by nothing, it is a temporary,
+dropped at the end of its statement.  Either way it is dropped once, by its
+last owner.
+
+```ritz
+var g_dropped: i32 = 0
+
+struct Guard
+    id: i32
+
+impl Drop for Guard
+    fn drop(self: @&Guard)
+        g_dropped += 1
+
+async fn make(id: i32) -> Guard
+    Guard { id: id }
+
+async fn spend(g: Guard) -> i32
+    g.id                                     # g is spend's: dropped as it ends
+
+async fn work() -> i32
+    let a: Guard = await make(1)             # the result moves into a
+    let n: i32 = await spend(a)              # a moves into spend's future
+    let m: i32 = (await make(2)).id          # nothing takes it: a temporary
+    n + m
+
+fn main() -> i32
+    let v: i32 = await work()
+    if g_dropped != 2
+        return 1
+    v - 3
+```
+
+```ritz expect-error="use of moved value: `g`"
+struct Guard
+    id: i32
+
+impl Drop for Guard
+    fn drop(self: @&Guard)
+        pass
+
+async fn spend(g: Guard) -> i32
+    g.id
+
+fn main() -> i32
+    let g: Guard = Guard { id: 1 }
+    let n: i32 = await spend(g)              # g moves into spend's future
+    n + g.id                                 # error: g is gone
+```
+
+A future kept in a local (§16.2) keeps its result until an `await` reads it.
+A move-only result leaves the future there, so such a future is awaited once;
+a second `await` of it is a use of a moved value.
+
+**Not covered.**  A future has no drop of its own.  One that is dropped before
+it finishes, or is never polled, drops nothing: not the locals live at its
+suspension point, and not its by-value parameters.  Drive every future you
+build to its end.
+
+A local moved on one path only is dropped on the others, one assigned again
+drops the value it held, and a `?` that leaves from inside a statement drops
+what the statement had not yet handed on (§13.6), as in any fn.  ritz0 leaves
+these undropped, and drops none of them twice: a name declared twice in one
+async fn; a local with a field moved out of it; of the scrutinee of a `match`
+whose arms `await`, the rest of it once the arm taken has moved one of several
+parts it binds; and a local declared in an `if` or a `match` that holds no
+`await` and is an operand of a larger expression.  In an async fn ritz0 may
+drop an awaited temporary later than the end of its statement, and always
+before the fn next suspends or returns.
 
 ---
 
@@ -10039,8 +10443,8 @@ item         := attrs (fn_def | extern_fn | struct_def | enum_def
 
 attrs        := ('[[' attr (',' attr)* ']]' NEWLINE)*     # §17
 attr         := IDENT | IDENT '=' STRING
-fn_def       := 'pub'? 'fn' IDENT generic_params? '(' params? ')'
-                ('->' type)? (block | '=' 'extern' NEWLINE)   # §5.3
+fn_def       := 'pub'? 'async'? 'fn' IDENT generic_params? '(' params? ')'
+                ('->' type)? (block | '=' 'extern' NEWLINE)   # §5.3, §16
 extern_fn    := 'extern' 'fn' IDENT '(' params? ')' ('->' type)? NEWLINE
 extern_var   := 'pub'? 'extern' 'var' IDENT ':' type NEWLINE   # §5.3
 type_alias   := 'pub'? 'type' IDENT '=' type NEWLINE
@@ -10049,7 +10453,7 @@ enum_def     := 'pub'? 'enum' IDENT generic_params? NEWLINE INDENT variant+ DEDE
 impl_block   := 'impl' generic_params? (IDENT 'for')? IDENT NEWLINE
                 INDENT fn_def* DEDENT
 trait_def    := 'pub'? 'trait' IDENT NEWLINE INDENT trait_sig+ DEDENT
-trait_sig    := 'fn' IDENT '(' params? ')' ('->' type)? NEWLINE
+trait_sig    := 'async'? 'fn' IDENT '(' params? ')' ('->' type)? NEWLINE   # §16.4
 params       := param (',' param)* ','?
 param        := 'self' ((':' | ':=') type | ':&' type | ':&')?
               | IDENT (':' type | ':&' type | ':=' type)

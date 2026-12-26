@@ -1985,12 +1985,12 @@ pub fn decl_fn_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam, p
 # primitive/built-in can be admitted only in the trait's file.
 # State: ParseCtx.trait_files (a Vec<StrView> beside trait_names)
 
-pub fn trait_declared_record(ctx: @&ParseCtx, name_sv: StrView)
-    trait_record(ctx, name_sv, 0)
+pub fn trait_declared_record(ctx: @&ParseCtx, name_sv: StrView, sigs: *TraitSig)
+    trait_record(ctx, name_sv, 0, sigs)
 
 # `trait Conv<T>` (§12.3): its signatures see its parameters, and an impl or
 # a bound gives as many arguments as it declares.
-pub fn trait_generic_record(p: @&Parser, name_sv: StrView, params: *TypeParam)
+pub fn trait_generic_record(p: @&Parser, name_sv: StrView, params: *TypeParam, sigs: *TraitSig)
     tn_claim(p, params, null)
     var n: i32 = 0
     var tp: *TypeParam = params
@@ -1999,7 +1999,7 @@ pub fn trait_generic_record(p: @&Parser, name_sv: StrView, params: *TypeParam)
             trait_param_bound_refused(p, tp)
         n += 1
         tp = tp.next
-    trait_record(p.ctx, name_sv, n)
+    trait_record(p.ctx, name_sv, n, sigs)
 
 # The generic that uses the trait states what it needs, not the trait.
 fn trait_param_bound_refused(p: @&Parser, tp: *TypeParam)
@@ -2009,11 +2009,39 @@ fn trait_param_bound_refused(p: @&Parser, tp: *TypeParam)
     eprint_lexeme(tp.name)
     eprintln("`, and bound it where the trait is used")
 
-fn trait_record(ctx: @&ParseCtx, name_sv: StrView, arity: i32)
+# State: ParseCtx.trait_methods, each of `sigs` under the trait's own place.
+fn trait_record(ctx: @&ParseCtx, name_sv: StrView, arity: i32, sigs: *TraitSig)
     # ctx.parse_file is the driver's, dropped once this file is parsed.
     let file: StrView = compile_keep(ctx.parse_file)
+    let owner: i64 = ctx.trait_names.len()
     if not ctx.trait_names.push(name_sv) or not ctx.trait_files.push(file) or not ctx.trait_arities.push(arity)
         out_of_memory_exit()
+    var sig: *TraitSig = sigs
+    while sig != null
+        if not ctx.trait_methods.push(TraitMethod { name: sig.name, is_async: sig.is_async, owner: owner })
+            out_of_memory_exit()
+        sig = sig.next
+
+# Grammar action of trait_method_sig.
+pub fn trait_sig_new(name_sv: StrView, is_async: bool) -> *TraitSig
+    let sig: *TraitSig = compile_new<TraitSig>()
+    sig.name = name_sv
+    sig.is_async = is_async
+    sig
+
+# Grammar action of trait_method_sigs.
+pub fn trait_sig_link(head: *TraitSig, rest: *TraitSig) -> *TraitSig
+    head.next = rest
+    head
+
+# Whether trait `trait_sv` declares its method `name_sv` an `async fn`; None
+# when no trait of that name declares the method.
+pub fn trait_method_is_async(ctx: @&ParseCtx, trait_sv: StrView, name_sv: StrView) -> Option<bool>
+    for i in 0..ctx.trait_methods.len()
+        let tm: TraitMethod = ctx.trait_methods.get(i)
+        if tm.name.eq(name_sv) and ctx.trait_names.get(tm.owner).eq(trait_sv)
+            return Some(tm.is_async)
+    None
 
 # How many type parameters the trait `name` declares; None for a trait no
 # file declares.
@@ -2076,8 +2104,9 @@ pub fn trait_declared_in_file(ctx: @&ParseCtx, name_sv: StrView, file: StrView) 
 
 # Grammar action: `fn name(params) [-> R] = extern` in a trait, at the `fn`
 # token, as ritz0 reports it (it passed the line only, so col 0).
-pub fn trait_decl_refused(ctx: @&ParseCtx, name_sv: StrView, line: i32, col: i32)
+pub fn trait_decl_refused(ctx: @&ParseCtx, name_sv: StrView, line: i32, col: i32) -> *TraitSig
     decl_refused(ctx, diag_span(line, col), "trait method", name_sv, strview_empty(), "a trait method is a signature already; drop '= extern'")
+    trait_sig_new(name_sv, false)
 
 # =============================================================================
 # Global variable helpers
@@ -2416,12 +2445,14 @@ fn impl_name_bare_self(m: *FnDef, type_name_sv: StrView)
 # =============================================================================
 
 # What an `@T` / `@&T` field `f` is once emit_module's lower_ref_fields has made
-# it a pointer: `@*S` a `**S`, `@&*i64` a `**i64`, any
+# it a pointer: `@*S` a `**S`, `@&*i64` a `**i64`, `@[N]T` a `*[N]T`, any
 # other with a struct name or an integer pointee a `*T`.  Any other field is
 # its own type.  Sema runs before the lowering and asks it.
 pub fn lowered_field_type(f: *StructField) -> TypeKind
     if f.field_type != TypeKind.Ref and f.field_type != TypeKind.MutRef
         return f.field_type
+    if f.ptr_array != null
+        return TypeKind.Ptr
     if f.field_type_name.len > 0 and ptr_ptr_slot_inner(f.inner_pointee_type) == TypeKind.Struct
         return TypeKind.PtrPtr
     if ref_field_scalar_pointee(f)

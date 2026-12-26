@@ -8,6 +8,7 @@
 # redacted before it is stored or printed. The status text is the bytes
 # `steven: ready` or `steven: working`.
 
+import ritzlib.async.runtime { yielded }
 import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.fs { path_dirname }
 import ritzlib.gvec { Vec, vec_new }
@@ -16,7 +17,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { Winsize }
 import ritzlib.term { get_winsize }
-import ritzlib.termsession { Key, KeyReader, TermOut, key_reader, term_out }
+import ritzlib.termsession { Key, TermOut, term_out }
 
 import lib.api { Turn }
 import lib.cells { char_end, char_start, fit, push_scalar, wrap_rows }
@@ -26,6 +27,8 @@ import lib.vim { Vim, VimEdit, vim_off }
 import lib.ask { Question }
 import ritzlib.json { Json }
 import lib.trace { Approval, TurnTrace, allowed_by, permission_question }
+import lib.typed { Typed }
+import lib.linebuf { LineBuffer, next_line_of }
 
 const READY: StrView = "steven: ready"
 const WORKING: StrView = "steven: working"
@@ -54,6 +57,8 @@ pub struct Screen
     status_shown: bool          # a pipe has printed the status line once
     vim: Vim                    # /vim's mode for the prompt editor
     extra: String               # the settings' status line command's output
+    typed: Typed                # what the terminal's reader hands the session
+    piped: LineBuffer           # what was read of a pipe's stdin past the last line taken
 
 # A pipe transcript. `full_screen` is the alt-screen session.
 pub fn screen_new(
@@ -75,18 +80,11 @@ pub fn screen_new(
         status_shown: false,
         vim: vim_off(),
         extra: string_new(),
+        typed: Typed.new(),
+        piped: LineBuffer.new(),
     }
 
 impl Screen
-    # A key typed while a turn runs: a character joins the draft.
-    fn take_typeahead(self: @&Screen, key: Key)
-        match key
-            Key.Char(scalar) =>
-                var buf: String = string_new()
-                push_scalar(@&buf, scalar)
-                self.type_text(buf.as_view())
-            _ => pass
-
     # The banner: title, model, workspace, config. A pipe prints it; a
     # terminal draws it on the next paint.
     pub fn open(self: @&Screen)
@@ -265,6 +263,11 @@ impl Screen
             out.text(" ")
             out.text(fit(self.extra.as_view(), cols / 2))
             out.text(" ")
+        let waiting: i64 = self.typed.entries.len()
+        if waiting > 0
+            var queued: String = string_new()
+            format_into(@&queued, " {waiting} queued ")
+            out.text(queued.as_view())
         out.reset_style()
         out.clear_to_eol()
         paint_draft(@&out, self, rows, cols)
@@ -311,32 +314,22 @@ impl Screen
         self.draft = next
 
 impl TurnTrace for Screen
-    fn permit(self: @&Screen, name: StrView, input: @Json) -> Option<bool>
+    async fn permit(self: @&Screen, name: StrView, input: @Json) -> Option<bool>
         let question: Question = permission_question(name, input)
-        allowed_by(self.ask(@question))
+        let reply: Option<String> = await self.ask(@question)
+        allowed_by(reply)
 
-    # Esc or Ctrl-C, in the full screen. A character typed meanwhile goes
-    # into the draft.
+    # True once the user has asked the running turn to stop (Esc or
+    # Ctrl-C).
     fn interrupted(self: @&Screen) -> bool
-        if not self.full
-            return false
-        var keys: KeyReader = key_reader(@fd_stdin())
-        loop
-            let got: Option<Key> = match keys.poll_key(0)
-                Ok(g) => g
-                Err(_) => return false
-            match got
-                Some(key) =>
-                    if stops_a_turn(key)
-                        return true
-                    self.take_typeahead(key)
-                None => return false
+        self.typed.stop
 
     fn on_turn(self: @&Screen, turn: @Turn, parent: StrView)
         pass
 
-    # In the full screen, ask for one key; a pipe has no one to ask.
-    fn approve(self: @&Screen, name: StrView, path: StrView) -> Approval
+    # In the full screen, ask for one key; a pipe has no one to ask. A user
+    # who leaves instead of answering has refused.
+    async fn approve(self: @&Screen, name: StrView, path: StrView) -> Approval
         if not self.full
             return Approval.Unasked
         let dir: StrView = path_dirname(path)
@@ -344,50 +337,35 @@ impl TurnTrace for Screen
         format_into(@&ask, "{name} wants to change {path}, outside the workspace. ")
         format_into(@&ask, "y: allow, a: allow in {dir} for this session, n: refuse")
         self.add(Speaker.Note, ask.as_view())
-        var keys: KeyReader = key_reader(@fd_stdin())
-        loop
-            let key: Key = match keys.read_key()
-                Ok(read) => read
-                Err(_) => return Approval.Deny
-            match approval_of(key)
-                Some(answer) =>
-                    self.add(Speaker.Note, answer_text(answer))
-                    return answer
-                None => pass
+        let answer: Approval = match await self.approval()
+            Some(given) => given
+            None => return Approval.Deny
+        self.add(Speaker.Note, answer_text(answer))
+        answer
 
-    # In the full screen, show the question and read a reply line; a pipe
-    # has no one to ask.
-    fn ask(self: @&Screen, question: @Question) -> Option<String>
+    # In the full screen, show the question and take a reply line, edited
+    # where the prompt is: what was being typed there is put back
+    # afterwards. A pipe's reply is its next line.
+    async fn ask(self: @&Screen, question: @Question) -> Option<String>
         if not self.full
-            return self.ask_on_pipe(question)
+            let piped: Option<String> = await self.ask_on_pipe(question)
+            return piped
         let shown: String = question.prompt()
         self.add(Speaker.Note, shown.as_view())
+        # What was typed before the question was drawn was for the prompt:
+        # the reader takes it before the prompt is put aside.
+        await yielded()
+        let held: String = string_from(self.draft.as_view())
+        let held_cursor: i64 = self.cursor
         self.clear_draft()
         self.paint()
-        var keys: KeyReader = key_reader(@fd_stdin())
-        loop
-            let key: Key = match keys.read_key()
-                Ok(read) => read
-                Err(_) => return None
-            match key
-                Key.Char(scalar) =>
-                    var typed: String = string_new()
-                    push_scalar(@&typed, scalar)
-                    self.type_text(typed.as_view())
-                Key.Backspace => self.backspace()
-                Key.Enter =>
-                    let reply: String = self.take_draft()
-                    if reply.as_view().trim().is_empty()
-                        continue
-                    let picked: String = question.answer(reply.as_view())
-                    self.add(Speaker.You, picked.as_view())
-                    return Some(picked)
-                Key.Escape =>
-                    self.clear_draft()
-                    self.add(Speaker.Note, "skipped")
-                    return None
-                _ => pass
-            self.paint()
+        self.question_begins()
+        let reply: Option<String> = await self.reply_line(question)
+        self.typed.asking = false
+        self.draft = held
+        self.cursor = held_cursor
+        self.paint()
+        reply
 
     # The model's text joins the live line as it arrives; redaction runs
     # over the whole line, so a secret split between pieces is still found.
@@ -415,14 +393,67 @@ impl TurnTrace for Screen
         self.add(Speaker.Tool, line.as_view())
 
 impl Screen
-    # Ask `question` in the full screen and wait for y or n; a pipe has no
-    # one to ask, which is a no.
+    # A question goes on screen: every key the reader takes from now on is
+    # an answer to it, and none is left over from the last one. The caller
+    # has let the reader take what was typed before (`yielded`).
+    fn question_begins(self: @&Screen)
+        while self.typed.answers.take().is_some()
+            pass
+        self.typed.asking = true
+
+    # The first key that answers a yes-or-no question, as the user types;
+    # None when they leave instead.
+    async fn approval(self: @&Screen) -> Option<Approval>
+        await yielded()
+        self.question_begins()
+        var answer: Option<Approval> = None
+        var there: bool = true
+        while there and answer.is_none()
+            match await self.typed.answers.received()
+                Some(key) => answer = approval_of(key)
+                None => there = false
+        self.typed.asking = false
+        answer
+
+    # The line the user enters in reply to `question`, edited in the
+    # prompt: None when they skip it with Esc, or leave.
+    async fn reply_line(self: @&Screen, question: @Question) -> Option<String>
+        loop
+            let key: Key = match await self.typed.answers.received()
+                Some(typed) => typed
+                None => return None
+            match key
+                Key.Char(scalar) =>
+                    var typed: String = string_new()
+                    push_scalar(@&typed, scalar)
+                    self.type_text(typed.as_view())
+                Key.Backspace => self.backspace()
+                Key.Enter =>
+                    let reply: String = self.take_draft()
+                    if reply.as_view().trim().is_empty()
+                        continue
+                    let picked: String = question.answer(reply.as_view())
+                    self.add(Speaker.You, picked.as_view())
+                    return Some(picked)
+                Key.Escape =>
+                    self.clear_draft()
+                    self.add(Speaker.Note, "skipped")
+                    return None
+                _ => pass
+            self.paint()
+
+    # One line of a pipe's stdin, without its end; None at the end of the
+    # input. The program's other tasks run while it has not come.
+    pub async fn stdin_line(self: @&Screen) -> Option<String>
+        let stdin: Fd = fd_stdin()
+        await next_line_of(@stdin, @&self.piped)
+
     # A pipe's answer to `question`: the next line of stdin. None at the end
     # of the input, or for an empty line.
-    fn ask_on_pipe(self: @&Screen, question: @Question) -> Option<String>
+    async fn ask_on_pipe(self: @&Screen, question: @Question) -> Option<String>
         let shown: String = question.prompt()
         self.add(Speaker.Note, shown.as_view())
-        let reply: String = match read_stdin_line()
+        let reply: String = match await self.stdin_line()
             Some(line) => line
             None => return None
         if reply.as_view().trim().is_empty()
@@ -432,23 +463,19 @@ impl Screen
         self.add(Speaker.You, picked.as_view())
         Some(picked)
 
-    pub fn confirm(self: @&Screen, question: StrView) -> bool
+    # Ask `question` in the full screen and wait for y or n; a pipe has no
+    # one to ask, which is a no, and so is a user who leaves.
+    pub async fn confirm(self: @&Screen, question: StrView) -> bool
         if not self.full
             return false
         var ask: String = string_from(question)
         ask.push_str(" y: yes, n: no")
         self.add(Speaker.Note, ask.as_view())
-        var keys: KeyReader = key_reader(@fd_stdin())
-        loop
-            let key: Key = match keys.read_key()
-                Ok(read) => read
-                Err(_) => return false
-            match approval_of(key)
-                Some(answer) =>
-                    let yes: bool = answer.allows()
-                    self.add(Speaker.Note, if yes then "yes" else "no")
-                    return yes
-                None => pass
+        let yes: bool = match await self.approval()
+            Some(answer) => answer.allows()
+            None => return false
+        self.add(Speaker.Note, if yes then "yes" else "no")
+        yes
 
 # The answer a key gives to an approval prompt, or None for a key that is
 # not one.
@@ -562,21 +589,6 @@ fn paint_draft(out: @&TermOut, screen: @Screen, rows: i32, cols: i32)
     if room > 0
         col = (2 + screen.cursor - win) as i32 + 1
     out.cursor_to(rows, col)
-
-# One line of stdin, without its end; None at the end of the input.
-# Reads a byte at a time, so nothing after the line is taken from stdin.
-pub fn read_stdin_line() -> Option<String>
-    var line: String = string_new()
-    var byte: [1]u8
-    let stdin: Fd = fd_stdin()
-    loop
-        let n: i64 = stdin.read(@byte).unwrap_or(0)
-        if n == 0
-            return if line.is_empty() then None else Some(line)
-        let b: u8 = byte[0]
-        if b == '\n' or b == '\r'
-            return Some(line)
-        line.push(b)
 
 # True for the keys that interrupt a turn: Esc and Ctrl-C.
 pub fn stops_a_turn(key: Key) -> bool

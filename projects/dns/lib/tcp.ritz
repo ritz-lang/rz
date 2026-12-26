@@ -7,8 +7,9 @@
 # starts here.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.net { Socket, socket_tcp_for }
+import ritzlib.net { Connecting, Socket, socket_tcp_nonblock_for }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -16,7 +17,9 @@ import ritzlib.span { span_from_vec }
 import ritzlib.timer { now_millis }
 import dns.stream { next_reply, query_frame }
 import dns.tcp_frame { Framer, framer_new }
-import dns.transport { DnsTransport, Reply, DnsTransportError, millis_until }
+import dns.transport {
+    DnsTransport, Reply, DnsTransportError, millis_until, readable_before, writable_before,
+}
 
 # The most bytes one read takes from the stream.
 const READ_CHUNK: i64 = 4096
@@ -31,16 +34,31 @@ impl TcpTransport
         TcpTransport {}
 
 # A connection to `server`, made before the monotonic `deadline`.
-fn connect(server: @SocketAddr, deadline: u64) -> Result<Socket, DnsTransportError>
-    var sock: Socket = match socket_tcp_for(server)
+async fn connect(server: @SocketAddr, deadline: u64) -> Result<Socket, DnsTransportError>
+    var sock: Socket = match socket_tcp_nonblock_for(server)
         Ok(s) => s
         Err(e) => return Err(DnsTransportError.Io(e))
-    match sock.connect_to(server, millis_until(deadline) as i32)
+    match await finish_connect(@&sock, server, deadline)
         Ok(_) =>
             Ok(sock)
         Err(e) =>
             sock.close()
             Err(DnsTransportError.from_errno(e))
+
+# Connect the non-blocking `sock` to `server` and leave it blocking, for the
+# bounded reads and writes that follow. Err(TimedOut) when the handshake has
+# no outcome by `deadline`; otherwise the errno of the connect.
+async fn finish_connect(sock: @&Socket, server: @SocketAddr, deadline: u64) -> Result<(), Errno>
+    let begun: Connecting = sock.start_connect(server)?
+    match begun
+        Connected => pass
+        InProgress =>
+            let fd: Fd = fd_borrow(sock.raw())
+            let resolved: bool = await writable_before(@fd, deadline)
+            if not resolved
+                return Err(Errno.TimedOut)
+            sock.connect_result()?
+    sock.set_blocking()
 
 # Bound the next socket call by what is left of `deadline`.
 fn arm_timeout(sock: @&Socket, deadline: u64) -> Result<(), DnsTransportError>
@@ -59,13 +77,17 @@ fn send_query(sock: @&Socket, query: [u8], deadline: u64) -> Result<(), DnsTrans
         Err(e) => Err(DnsTransportError.from_errno(e))
 
 # Read until a frame answers `query`, the server closes, or `deadline` passes.
-fn read_reply(
+async fn read_reply(
     sock: @&Socket, query: [u8], server: @SocketAddr, deadline: u64
 ) -> Result<Reply, DnsTransportError>
     var framer: Framer = framer_new()
     var chunk: Vec<u8> = vec_new<u8>()
+    let fd: Fd = fd_borrow(sock.raw())
     loop
         arm_timeout(sock, deadline)?
+        let arrived: bool = await readable_before(@fd, deadline)
+        if not arrived
+            return Err(DnsTransportError.Timeout)
         chunk.clear()
         match sock.recv_into(@&chunk, READ_CHUNK)
             Ok(n) =>
@@ -79,10 +101,10 @@ fn read_reply(
             None => pass
 
 impl DnsTransport for TcpTransport
-    fn exchange(
+    async fn exchange(
         self: @&TcpTransport, query: [u8],
         server: SocketAddr, deadline: u64) -> Result<Reply, DnsTransportError>
-        var sock: Socket = connect(@server, deadline)?
+        var sock: Socket = (await connect(@server, deadline))?
         defer sock.close()
         send_query(@&sock, query, deadline)?
-        read_reply(@&sock, query, @server, deadline)
+        await read_reply(@&sock, query, @server, deadline)

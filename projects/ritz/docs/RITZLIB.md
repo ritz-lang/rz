@@ -36,8 +36,9 @@ Currently (as of January 2026), ritzlib is a flat collection of 35 modules:
 **Async & networking:**
 - `uring.ritz` - Linux io_uring kernel interface (598 lines, 24 functions)
 - `async/tasks.ritz` - Task pool, event loop and TCP server
-- `async_net.ritz` - Async network operations
-- `async/runtime.ritz` - `block_on` for a single future
+- `async_net.ritz` - TCP accept, send and receive through a caller's io_uring
+- `async/runtime.ritz` - Tasks on one thread, each waiting for an fd, a deadline or another task
+- `async/queue.ritz` - A queue between tasks
 - `async/blocking_fs.ritz` - Blocking file calls behind `async fn`
 
 **Utilities:**

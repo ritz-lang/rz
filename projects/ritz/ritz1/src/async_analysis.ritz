@@ -1,0 +1,330 @@
+# async_analysis.ritz - one fn's locals and await points, and what its arms bind
+#
+# The walk over an async fn's body, or over an ordinary fn's that awaits,
+# that declares its locals, counts its await points and checks each poll
+# source as it is met; and the type of what a `match` arm binds, which the
+# walk and the lowering bring into scope for the arm's body.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.cstr
+import ritzlib.strview
+
+import ast
+import ast_query     # tagged_enum_arg_in, is_tagged_enum_type
+import async_ast       # its node builders and names
+import compile_arena
+import async_typing   # the module's async fns, a fn's locals and states
+import async_await    # a receiver's type, what an await awaits
+import async_interp   # a print literal's placeholders, parsed before the walk
+import async_names    # a name of its own for each local
+
+# ---------------------------------------------------------------------------
+# What an arm binds
+# ---------------------------------------------------------------------------
+
+fn al_enum_named(m: *Module, name: StrView) -> *EnumDef
+    var en: *EnumDef = m.enums
+    while en != null
+        if en.form != EnumForm.Template and al_eq(en.name, name)
+            return en
+        en = en.next
+    null
+
+fn al_variant_named(en: *EnumDef, name: StrView) -> *EnumVariant
+    var v: *EnumVariant = en.variants
+    while v != null
+        if al_eq(v.name, name)
+            return v
+        v = v.next
+    null
+
+# Whether the bare name `name`, an arm's pattern over a value of type `ty`,
+# is one of the type's variants and so binds nothing.
+pub fn al_names_variant(lower: *AsyncLower, ty: StrView, name: StrView) -> bool
+    let en: *EnumDef = al_enum_named(lower.module, ty)
+    if en != null
+        return al_variant_named(en, name) != null
+    is_tagged_enum_type(ty) and (is_variant_carrier(name) or is_variant_null(name))
+
+# `l` is of field `f`'s type: true; false for a type a binding's field does
+# not hold (an array, a reference, a fn, a pointer to a pointer).
+fn al_type_of_field(l: *AlLocal, f: *StructField) -> bool
+    if f.field_mut_ref or f.field_shared_ref or f.fn_sig != null
+        return false
+    let t: TypeKind = f.field_type
+    match t
+        TypeKind.Struct =>
+            if f.field_type_name.len <= 0
+                return false
+            al_set_struct(l, f.field_type_name)
+            return true
+        TypeKind.Ptr =>
+            if f.ptr_pointee == TypeKind.Struct and f.field_type_name.len > 0
+                al_set_scalar(l, TypeKind.Ptr)
+                l.pointee = TypeKind.Struct
+                l.type_name = f.field_type_name
+                return true
+            if al_prim_name(f.ptr_pointee).len == 0
+                return false
+            al_set_scalar(l, TypeKind.Ptr)
+            l.pointee = f.ptr_pointee
+            return true
+        _ => pass
+    if al_prim_name(t).len == 0
+        return false
+    al_set_scalar(l, t)
+    true
+
+# `l` is of the type of payload `at` of the variant `arm` names, of a value
+# of type `ty`: true; false when no declaration in reach says, or for a type
+# a binding's field does not hold.
+pub fn al_payload_type(lower: *AsyncLower, l: *AlLocal, ty: StrView, arm: *MatchArm, at: i32) -> bool
+    let en: *EnumDef = al_enum_named(lower.module, ty)
+    if en != null
+        let v: *EnumVariant = al_variant_named(en, arm.pattern_name)
+        if v == null
+            return false
+        var f: *StructField = v.fields
+        var i: i32 = 0
+        while f != null and i < at
+            f = f.next
+            i += 1
+        if f == null
+            return false
+        return al_type_of_field(l, f)
+    if at != 0 or not is_tagged_enum_type(ty)
+        return false
+    var which: i32 = 0
+    if arm.pattern_name.eq("Err")
+        which = 1
+    al_set_mangled(l, tagged_enum_arg_in(lower.ctx, null, lower.module, ty, which))
+
+# `l`, of a payload's type, becomes the reference to it a lending match
+# binds (`lend`: TypeKind.Ref or MutRef): true; false for a payload no
+# reference field refers to (a pointer).
+pub fn al_lend(l: *AlLocal, lend: TypeKind) -> bool
+    let inner: TypeKind = l.ty
+    if inner != TypeKind.Struct and al_prim_name(inner).len == 0
+        return false
+    l.ty = lend
+    l.pointee = inner
+    l.ref_inner = inner
+    l.lent = lend == TypeKind.Ref
+    true
+
+# What a `match` matches: the enum's name, and for a lending match
+# (`match @place`, `match @&place`) the reference each binding is;
+# TypeKind.Void for a match of the value itself.
+pub struct AlScrut
+    ty: StrView
+    lend: TypeKind
+
+# `st` tells what the `match` on `scrut` matches: true; false where the
+# declarations in reach don't say.
+pub fn al_scrut(lower: *AsyncLower, a: *AlFn, scrut: *Expr, st: *AlScrut) -> bool
+    if scrut == null
+        return false
+    st.lend = TypeKind.Void
+    if scrut.kind == ExprKind.Unary and (scrut.op == OpKind.Addr or scrut.op == OpKind.AddrMut)
+        st.ty = al_struct_of(lower, a, scrut)
+        st.lend = if scrut.op == OpKind.AddrMut then TypeKind.MutRef else TypeKind.Ref
+        return st.ty.len > 0
+    var t: AlLocal
+    al_set_scalar(@t, TypeKind.Void)
+    if not al_infer(lower, a, scrut, @t)
+        return false
+    if (t.ty == TypeKind.Ref or t.ty == TypeKind.MutRef) and t.ref_inner == TypeKind.Struct and not t.lent
+        # A reference held in a local (`let how: @E = @place`): the match
+        # lends through it, as `match @place` does.
+        st.lend = t.ty
+    else if t.ty != TypeKind.Struct
+        return false
+    st.ty = t.type_name
+    st.ty.len > 0
+
+pub fn al_hide(a: *AlFn, name_sv: StrView) -> *AlRename
+    let r: *AlRename = compile_new<AlRename>()
+    r.name = name_sv
+    r.next = a.renames
+    a.renames = r
+    r
+
+# `name`, which `arm` binds (payload `at` of its variant; -1 the whole
+# value), comes into scope: no local of the fn is meant by it, and it is of
+# the type `st` gives it, where `st` tells one.
+fn al_bound(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, name_sv: StrView, at: i32, st: *AlScrut)
+    let r: *AlRename = al_hide(a, name_sv)
+    if st == null
+        return
+    let l: *AlLocal = compile_new<AlLocal>()
+    l.name = name_sv
+    al_set_struct(l, st.ty)
+    if at >= 0 and not al_payload_type(lower, l, st.ty, arm, at)
+        return
+    if st.lend != TypeKind.Void and not al_lend(l, st.lend)
+        return
+    r.local = l
+
+# The names `arm`'s pattern binds come into scope for its body (a's renames,
+# which the caller restores); how many.  `st`: what the match matches, null
+# where nothing tells.  A bare name may be a unit variant (`None`), which
+# ritz0's parser can't tell either: it counts.  ritz0's _pattern_names.
+pub fn al_arm_scope(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, st: *AlScrut) -> i32
+    if arm.pattern_kind == PatKind.Ident and arm.qualifier.ptr == null
+        if st != null and al_names_variant(lower, st.ty, arm.pattern_name)
+            let _: *AlRename = al_hide(a, arm.pattern_name)
+        else
+            al_bound(lower, a, arm, arm.pattern_name, 0 - 1, st)
+        return 1
+    if arm.pattern_kind != PatKind.Variant
+        return 0
+    if arm.pattern_binds == null
+        if arm.pattern_inner_kind != PatKind.Ident
+            return 0
+        al_bound(lower, a, arm, arm.pattern_inner_name, 0, st)
+        return 1
+    var n: i32 = 0
+    var at: i32 = 0
+    var t: *TupleName = arm.pattern_binds
+    while t != null
+        if not t.name.eq("_")
+            al_bound(lower, a, arm, t.name, at, st)
+            n += 1
+        at += 1
+        t = t.next
+    n
+
+# ---------------------------------------------------------------------------
+# Analysis: the await points and the locals of one fn
+# ---------------------------------------------------------------------------
+
+pub fn al_an_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
+    var cur: *Stmt = s
+    while cur != null
+        al_an_stmt(lower, a, cur, top)
+        cur = cur.next
+
+# The arms of an `if` (`scrut` null), or of the `match` on `scrut`.
+pub fn al_an_arms(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arm: *MatchArm)
+    var st: AlScrut
+    var told: *AlScrut = null
+    if al_scrut(lower, a, scrut, @st)
+        told = @st
+    var cur: *MatchArm = arm
+    while cur != null
+        let outer: *AlRename = a.renames
+        if scrut != null
+            let _: i32 = al_arm_scope(lower, a, cur, told)
+        al_an_stmts(lower, a, cur.body_stmts, 0)
+        al_an_expr(lower, a, cur.body)
+        a.renames = outer
+        cur = cur.next
+
+pub fn al_an_decl(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
+    # The local's type, before its value is walked (an await in it is not a
+    # local yet).  Untyped: its value's, as ritz0 infers it.
+    var t: AlLocal
+    al_set_scalar(@t, TypeKind.Void)
+    var typed: bool = false
+    if s.var_declared_type != TypeKind.Void
+        typed = true
+        al_type_of_decl(@t, s)
+    else if al_infer(lower, a, s.var_init, @t)
+        typed = true
+    else if a.untyped == null
+        a.untyped = s
+    al_an_expr(lower, a, s.var_init)
+    let l: *AlLocal = al_local(a, s.var_name, s.span)
+    if typed
+        al_copy_type(l, @t)
+
+pub fn al_an_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.VarDecl =>
+            al_an_decl(lower, a, s, top)
+        StmtKind.Expr =>
+            al_an_expr(lower, a, s.expr)
+        StmtKind.Return =>
+            al_an_expr(lower, a, s.return_value)
+        StmtKind.If =>
+            al_an_expr(lower, a, s.if_cond)
+            al_an_stmts(lower, a, s.if_then, 0)
+            al_an_stmts(lower, a, s.if_else, 0)
+        StmtKind.While =>
+            al_an_expr(lower, a, s.while_cond)
+            al_an_stmts(lower, a, s.while_body, 0)
+        StmtKind.For =>
+            al_an_expr(lower, a, s.for_start)
+            al_an_expr(lower, a, s.for_end)
+            al_an_stmts(lower, a, s.for_body, 0)
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            al_an_stmts(lower, a, s.while_body, 0)
+        StmtKind.Match =>
+            al_an_expr(lower, a, s.if_cond)
+            al_an_arms(lower, a, s.if_cond, s.if_then as *MatchArm)
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            al_an_expr(lower, a, s.assign_value)
+        _ => pass
+
+pub fn al_an_list(lower: *AsyncLower, a: *AlFn, e: *Expr)
+    var cur: *Expr = e
+    while cur != null
+        al_an_expr(lower, a, cur)
+        cur = cur.next
+
+pub fn al_an_expr(lower: *AsyncLower, a: *AlFn, e: *Expr)
+    if e == null
+        return
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Await =>
+            al_an_expr(lower, a, e.operand)
+            let op: *Expr = e.operand
+            if op != null and op.kind == ExprKind.Call and op.func_name.ptr != null
+                # A call names a fn before a value.
+                op.calls_fn = al_local_find(a, op.func_name).is_some() and not al_calls_local(lower, a, op)
+            if a.sync == 0
+                al_check_source(lower, a, e)
+            a.npoints += 1
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            if not e.shares_left
+                al_an_expr(lower, a, e.left)
+            al_an_expr(lower, a, e.right)
+        ExprKind.Unary =>
+            al_an_expr(lower, a, e.operand)
+        ExprKind.Call =>
+            if e.func_name.ptr == null
+                al_an_expr(lower, a, e.left)
+            al_an_list(lower, a, e.args)
+        ExprKind.Method =>
+            al_an_expr(lower, a, e.left)
+            al_an_list(lower, a, e.args)
+        ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
+            al_an_expr(lower, a, e.left)
+        ExprKind.If | ExprKind.Match =>
+            al_an_expr(lower, a, e.left)
+            al_an_arms(lower, a, if k == ExprKind.Match then e.left else null, e.args as *MatchArm)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                al_an_expr(lower, a, fi.value)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            al_an_list(lower, a, e.args)
+        _ => pass
+
+
+# `a`'s params and locals, by their declarations: what types a receiver.
+pub fn al_fn_locals(lower: *AsyncLower, a: *AlFn)
+    al_note_placeholders(lower.ctx, a.f.body)
+    al_name_locals(a.f)
+    var p: *Param = a.f.params
+    while p != null
+        al_local_of_param(a, p)
+        p = p.next
+    al_an_stmts(lower, a, a.f.body, 1)
