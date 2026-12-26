@@ -195,25 +195,6 @@ def test_a_check_fails_a_test_that_exited_well_and_reruns_it_alone():
     assert run.boot.suites[0].tests[0].log == ["hi", "[host] no ho"]
 
 
-@pytest.mark.unit
-def test_a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys):
-    """A Skip is no problem: the test stays a PASS, not rerun, and the skip
-    and its reason are printed and end the test's log."""
-    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
-    skip = suite_checks.Skip("the speed-up", "one vCPU at a time")
-    words = []
-
-    def boot(w):
-        words.append(w)
-        return boot_suite.BootLog(log, "off")
-
-    run = boot_suite.run_suites(boot, ["s"], {}, checks={"s/a": lambda log: [skip]}, boot_checks={})
-    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
-    assert len(words) == 1
-    assert run.boot.suites[0].tests[0].log == ["hi", "[host] skipped the speed-up: one vCPU at a time"]
-    assert "s/a: skipped the speed-up: one vCPU at a time" in capsys.readouterr().out
-
-
 # --- suite_checks.py -------------------------------------------------------
 
 # What writes to the serial line while init says how prismd's client ended.
@@ -339,8 +320,26 @@ d        10    0     /test/d
 """
 
 
-@pytest.mark.unit
-def test_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
+def _a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys):
+    """A Skip is no problem: the test stays a PASS, not rerun, and the skip
+    and its reason are printed and end the test's log."""
+    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
+    skip = suite_checks.Skip("the speed-up", "one vCPU at a time")
+    words = []
+
+    def boot(w):
+        words.append(w)
+        return boot_suite.BootLog(log, "off")
+
+    capsys.readouterr()
+    run = boot_suite.run_suites(boot, ["s"], {}, checks={"s/a": lambda log: [skip]}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
+    assert len(words) == 1
+    assert run.boot.suites[0].tests[0].log == ["hi", "[host] skipped the speed-up: one vCPU at a time"]
+    assert "s/a: skipped the speed-up: one vCPU at a time" in capsys.readouterr().out
+
+
+def _the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
     """VMX: four vCPUs that took turns on lx's own thread (drive here, as
     VcpuStart is not there) cannot beat one, so the four-worker speed-up is
     skipped by name, from lx's drive, never from how slow the run was.
@@ -355,8 +354,7 @@ def test_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
     assert "500 per mille" in "; ".join(map(str, suite_checks.CHECKS["lx/smp"](slow)))
 
 
-@pytest.mark.unit
-def test_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
+def _vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
     """The lx suite's machine gives each of the four vCPUs a runner CPU of
     its own, so drive in-turn there means runner placement regressed: a
     problem that names it, whatever the times, never a skip."""
@@ -366,6 +364,19 @@ def test_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
         "on a machine sized to give each its own"]
     slow = _without(in_turn, 15, "smp: work 4 4 372000")
     assert not any(isinstance(p, suite_checks.Skip) for p in suite_checks.CHECKS["lx/smp"](slow))
+
+
+@pytest.mark.unit
+def test_a_skip_is_named_and_only_lx_driving_the_vcpus_here_skips_the_smp_speed_up(capsys):
+    """One row per case; a failure names each row that failed."""
+    assert_rows(lambda case: case(), [
+        ("a check that skips leaves the test passed and names the skip",
+         (lambda: _a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys),)),
+        ("the smp speed-up is skipped only where lx ran the vCPUs here",
+         (_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here,)),
+        ("vCPUs in turn on the smp machine are a problem, not a skip",
+         (_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip,)),
+    ])
 
 
 @pytest.mark.unit

@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 RITZLIB = RITZ_ROOT / "ritzlib"
@@ -70,15 +71,22 @@ def _definitions(kind: str, name: str) -> list[str]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("relative", RETIRED_FILES)
-def test_retired_runtime_file_is_gone(relative):
-    assert not (RITZLIB / relative).exists()
+def test_retired_runtime_file_is_gone():
+    """One row per RETIRED_FILES entry; a failure names every file back."""
+    def gone(relative):
+        assert not (RITZLIB / relative).exists(), f"ritzlib/{relative} is back"
+
+    assert_rows(gone, [(relative, (relative,)) for relative in RETIRED_FILES])
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("kind,name", ONE_DEFINITION)
-def test_exactly_one_definition(kind, name):
-    assert len(_definitions(kind, name)) == 1, _definitions(kind, name)
+def test_exactly_one_definition():
+    """One row per ONE_DEFINITION entry, named `kind-name`."""
+    def one(kind, name):
+        found = _definitions(kind, name)
+        assert len(found) == 1, found
+
+    assert_rows(one, [(f"{kind}-{name}", (kind, name)) for kind, name in ONE_DEFINITION])
 
 
 @pytest.mark.unit
