@@ -16,7 +16,11 @@
 #                  apart, each through /bin/svc between two readings of
 #                  CPU 0's steal time, refusing to count one made after the
 #                  stream ended; then wait for its end. A STEP is the PATH,
-#                  or `refused:PATH` for a swap svcd must refuse.
+#                  or `refused:PATH` for a swap svcd must refuse. While
+#                  fewer than JUDGED_SWAPS of the swaps had their blackout
+#                  judged (svcd says `budget inconclusive` when a CPU ran
+#                  too slow), the last swap is made again, MAX_REPEATS
+#                  times at most, until the stream ends.
 #
 # Each prints `[swap_check] ...` lines the test reads, and FAIL and why
 # when something goes wrong. A role that is done idles: svcd restarts a
@@ -32,11 +36,11 @@ import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 import libnet.blocking { BlockingTcp }
 import netd_attach { NetdAttachError, attach_supervised_netd }
-import run_svc { run_svc }
+import run_svc { run_svc_said }
+import svcd_blackout { CPU0_STEAL_FILE }
 
 # Before a swap step's path: svcd must refuse it.
 const REFUSED_PREFIX: StrView = "refused:"
-const STEAL_FILE: StrView = "/sys/cpu/0/steal_ns"
 const STREAM_PORT: u16 = 8091
 const TICKER_PORT: u16 = 8092
 const CONNECT_MS: i64 = 10000
@@ -53,6 +57,12 @@ const POLL_MS: i64 = 100
 const START_WAITS: i64 = 600
 const END_WAITS: i64 = 6000
 const BETWEEN_SWAPS_MS: i64 = 1000
+# The swaps whose blackouts the test judges, and how many more swaps make
+# them up when a slow host leaves some unjudged.
+const JUDGED_SWAPS: i64 = 3
+const MAX_REPEATS: i64 = 4
+# svcd's verdict on a swap whose blackout is held to the budget (svcd_blackout Budget).
+const BUDGET_JUDGED: StrView = "budget judged"
 const SYSFS_FILE: StrView = "/sys/net/version"
 # Under the kernel's 2 s wait for a service's answer: a read that a swap
 # lost waits all of that.
@@ -206,9 +216,9 @@ fn await_path(path: StrView, waits: i64) -> bool
 # "[swap_check] cpu 0 steal N ns before swap /test/netd_signed": how long
 # the host has kept the BSP waiting so far.
 fn print_steal(moment: StrView, step: StrView)
-    match read_file(STEAL_FILE)
+    match read_file(CPU0_STEAL_FILE)
         Ok(ns) => print("[swap_check] cpu 0 steal {ns.as_view().trim()} ns {moment} swap {step}\n")
-        Err(e) => print("[swap_check] FAIL: {STEAL_FILE}: {e.name()}\n")
+        Err(e) => print("[swap_check] FAIL: {CPU0_STEAL_FILE}: {e.name()}\n")
 
 # The swaps `steps` name, in order, while the stream runs, each with a
 # freeze limit of `freeze_ms`.
@@ -216,6 +226,8 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
     if not await_path(STREAMING, START_WAITS)
         print("[swap_check] FAIL: swap: the stream never started\n")
         return false
+    var judged: i64 = 0
+    var last: StrView = ""
     for step in steps
         if path_exists(STREAM_DONE)
             print("[swap_check] FAIL: swap: the stream ended before {step}\n")
@@ -223,10 +235,27 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
         let refused: bool = step.starts_with(REFUSED_PREFIX)
         let binary: StrView = if refused then step.skip(REFUSED_PREFIX.len) else step
         print_steal("before", step)
-        if not swap(freeze_ms, binary, if refused then SVC_REFUSED else SVC_PASSED)
-            return false
+        match swap(freeze_ms, binary, if refused then SVC_REFUSED else SVC_PASSED)
+            Wrong => return false
+            Judged =>
+                judged += 1
+            Unjudged => pass
         print_steal("after", step)
         print("[swap_check] swap {step} went as it should\n")
+        if not refused
+            last = binary
+        sleep_ms(BETWEEN_SWAPS_MS)
+    for _ in 0..MAX_REPEATS
+        if judged >= JUDGED_SWAPS or last.len == 0 or path_exists(STREAM_DONE)
+            break
+        print("[swap_check] {judged} of {JUDGED_SWAPS} swaps judged: swap {last} again\n")
+        print_steal("before", last)
+        match swap(freeze_ms, last, SVC_PASSED)
+            Wrong => return false
+            Judged =>
+                judged += 1
+            Unjudged => pass
+        print_steal("after", last)
         sleep_ms(BETWEEN_SWAPS_MS)
     if not await_path(STREAM_DONE, END_WAITS)
         print("[swap_check] FAIL: swap: the stream did not end\n")
@@ -234,16 +263,25 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
     print("[swap_check] done\n")
     true
 
-# One `svc swap netd` to `binary`: true when svc exits `want`.
-fn swap(freeze_ms: StrView, binary: StrView, want: i32) -> bool
+# How a swap went.
+enum Swapped
+    Judged                      # as it should, its blackout held to the budget
+    Unjudged                    # as it should: refused, or its blackout left unjudged
+    Wrong                       # svc did not exit as it should: FAIL printed
+
+# One `svc swap netd` to `binary`, which svc should exit `want` from. What
+# svc printed is printed.
+fn swap(freeze_ms: StrView, binary: StrView, want: i32) -> Swapped
     let argv: [StrView] = [
         "svc", "swap", "netd", "--binary", binary, "--skip-rehearsal", "--freeze-ms", freeze_ms,
     ]
-    match run_svc(argv)
-        Ok(code) =>
-            if code != want
-                print("[swap_check] FAIL: swap to {binary}: svc exited {code}, not {want}\n")
-            code == want
+    match run_svc_said(argv)
+        Ok(said) =>
+            print("{said.text.as_view()}")
+            if said.code != want
+                print("[swap_check] FAIL: swap to {binary}: svc exited {said.code}, not {want}\n")
+                return Swapped.Wrong
+            if said.text.as_view().contains(BUDGET_JUDGED) then Swapped.Judged else Swapped.Unjudged
         Err(why) =>
             print("[swap_check] FAIL: swap to {binary}: {why}\n")
-            false
+            Swapped.Wrong

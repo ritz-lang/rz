@@ -924,6 +924,32 @@ def test_only_a_budget_check_step_can_report_a_budget_breach():
                                        ci_local.EXIT_BUDGET)
 
 
+INCONCLUSIVE = ("blackout INCONCLUSIVE: no swap ran at speed: 46870 us, steal 2000 us, "
+                "reference 4100 and 9000 ticks, fastest 4000")
+
+
+def test_an_unjudged_blackout_is_listed_in_the_summary_and_fails_nothing(capsys):
+    """A live-swap boot whose CPUs all ran too slow passes its other checks
+    and says so in one line (harland tools/blackout_judge.py): the summary
+    names it apart from the failures, once, and the exit stays 0."""
+    output = f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[build-all] PASS: netd swapped\n"
+    rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
+                          "train", output=output)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "⚠ INCONCLUSIVE: 1 live-swap boot(s)" in out, out
+    assert out.count(f"  - {INCONCLUSIVE}") == 1, out
+    last = out.strip().splitlines()[-1]
+    assert last.startswith("✓ all steps passed") and "1 blackout budget INCONCLUSIVE" in last, last
+
+
+def test_a_judged_blackout_adds_no_inconclusive_heading(capsys):
+    rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
+                          "train", output="  a blackout of 4000 us: judged\n")
+    assert rc == 0
+    assert "INCONCLUSIVE" not in capsys.readouterr().out
+
+
 @pytest.mark.integration
 def test_the_real_ritz0_step_and_its_pre_pass_are_budget_checks():
     """The gate's step that can breach the budget must be recognised, or a

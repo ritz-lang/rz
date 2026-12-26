@@ -158,10 +158,39 @@ busy loops on four host CPUs, itself a loaded host:
 | they halt on a busy host | 25 | 11.3 ms | 50.5 ms | 3 |
 
 What is left is the host stopping a vCPU in the middle of a swap, which no
-guest can prevent. The boot test therefore judges with
-`tools/blackout_judge.py`: the median of the three blackouts is under the
-budget, and a single one over it passes only when CPU 0's steal time during
-that swap covers the excess.
+guest can prevent. CPU 0 runs every syscall of the swap and is busy for
+nearly all of it, so svcd reads CPU 0's steal time just before the Freeze it
+times and just after B's answer, and logs it beside the blackout (`cpu 0
+steal N us`). The blackout less that steal is netd's. On a quiet host the
+steal is 0 and nothing is excused. Steal on the other CPUs is not counted:
+a halted vCPU the host is slow to wake shows steal while nothing of the swap
+waits on it.
+
+A host also slows a vCPU without taking it (another thread on its core, or
+a slower core of a hybrid CPU), and no steal shows it: on a 13th-gen Core
+host under load the drain of the rx backlog grew from 3.4 ms to 15-30 ms
+with no steal. So svcd also times a fixed workload, `ritzlib.speed`, on
+netd's CPU: asked of A (`ControlOp.Reference`) just before the Freeze, and
+of B just after the swap. The workload calls no netd code, so a slow netd
+cannot make it slow. `tools/blackout_judge.py` judges a swap only when both
+readings are within 2.5 times the fastest, and holds each judged swap's
+blackout less its steal to the budget. The fastest is the lowest of the
+boot's readings and the host's floor, so a boot whose CPUs were slow
+throughout is not judged against itself. `tools/host_speed.py` takes the
+floor before the boot: rperf's `cpuperf` on each host CPU, their median (on
+a hybrid CPU the fastest is a performance core, and a floor too fast leaves
+real failures unjudged), and since a loaded host reads slow too, the
+quietest median that three runs of the last twenty on this machine agree
+on, from a per-machine cache under `~/.cache/rz`. Each verdict prints the
+floor and where it came from. On a 13th-gen Core host a guest at speed
+reads in two states, about 1.1 and 2.1 times the quiet floor; a boot slowed
+by a loaded host, 3.5 times it and more. svcd says `judged` or
+`inconclusive` for each swap against twice its own fastest, and
+`svc/src/swap_check.ritz` swaps again, up to four times, until three are
+judged. A boot with no judged swap neither passes nor fails the budget: its
+judge prints one `blackout INCONCLUSIVE:` line with the numbers, which the
+gate's summary lists and its last line counts. Lost data, a dropped
+connection and a missed swap fail regardless.
 
 `svc swap netd --binary PATH --freeze-ms 0` is the drill for a missed
 deadline: no Freeze can meet it, so the swap fails and A must serve on.

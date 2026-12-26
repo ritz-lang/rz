@@ -4,7 +4,7 @@
 # swapped live three times (docs/NETD_LIVE_SWAP.md sections 3, 4 and 9)
 # while two connections through it carry traffic:
 #
-#   - stream: the host sends STREAM_BYTES (1 GiB; 256 MiB on TCG) of a pattern
+#   - stream: the host sends STREAM_BYTES (3 GiB; 256 MiB on TCG) of a pattern
 #     (byte i is i mod 251) on 10.0.2.2:8091, and the guest checks every
 #     byte and the count;
 #   - echo: the host's ticker on 10.0.2.2:8092 sends a line every 100 ms
@@ -39,15 +39,17 @@
 # netd was started once and never restarted, and no adopt failed. Under
 # KVM the guest reads steal time, which keeps its idle CPUs from polling
 # while a loaded host has vCPUs waiting (kernel/src/proc/idlepoll.ritz), and
-# each blackout is held to the 20 ms budget (blackout_judge.py says what a
-# loaded host may excuse); under TCG the freeze limit
-# is looser and the budget is not checked, only logged.
+# each blackout, less CPU 0's steal inside it, is held to the 20 ms budget
+# when the swap's CPUs ran at speed beside the boot's and the host's fastest
+# (blackout_judge.py, host_speed.sh); with none at speed the budget is
+# INCONCLUSIVE, not failed. Under TCG the freeze limit is looser and the
+# budget is not checked, only logged.
 #
 #   bash projects/harland/tools/test_netd_swap_live_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
 #   COMPILER=ritz1 ...        which OS image (default ritz1)
-#   STREAM_BYTES=N            the stream's length (default 1 GiB; TCG: 256 MiB)
+#   STREAM_BYTES=N            the stream's length (default 3 GiB; TCG: 256 MiB)
 #   FREEZE_MS=N               the live netd's freeze limit (default 5; TCG: 200)
 #   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
 #
@@ -58,6 +60,8 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$PROJECTS_DIR/.." && pwd)"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -82,13 +86,18 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 # must refuse.
 STEPS=(/test/netd_signed refused:/test/netd_strict /test/netd_next /test/netd_signed)
 SWAPS=3
+# The swaps swap_check makes again, at most, when svcd leaves a blackout
+# unjudged (blackout_judge.py): the last step's binary each time.
+REPEATS_MAX=4
 ECHO_SLACK_MS=250
 # The live netd's freeze limit (section 3: 5 ms), and the blackout budget
 # (section 9: under 20 ms on KVM). TCG runs every instruction in software.
 if [ "$ACCEL" = "kvm" ]; then
     FREEZE_MS="${FREEZE_MS:-5}"
     BUDGET_US=20000
-    STREAM_BYTES="${STREAM_BYTES:-1073741824}"
+    # Long enough on a quiet host (about 3.5 s a GiB) for the swaps, the
+    # repeats of unjudged ones and the second between each.
+    STREAM_BYTES="${STREAM_BYTES:-3221225472}"
 else
     FREEZE_MS="${FREEZE_MS:-200}"
     BUDGET_US=""
@@ -97,6 +106,8 @@ fi
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+. "$SCRIPT_DIR/host_speed.sh"
+[ -n "$BUDGET_US" ] && host_speed_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/netd.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/swap_check.elf" \
@@ -280,6 +291,8 @@ for _ in $(seq 1 25); do
 done
 grep -q listening "$WORK/stream.log" 2>/dev/null || { echo "FAIL: the host fixtures did not listen"; cat "$WORK/stream.log" 2>/dev/null; exit 1; }
 
+# The host's speed, for the judge, while the host fixtures only listen.
+[ -n "$BUDGET_US" ] && host_speed_read
 SERIAL="$WORK/serial.log"
 : >"$SERIAL"
 echo "=== Boot: mode=services, $SWAPS live swaps of netd under a ${STREAM_BYTES}-byte stream, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
@@ -334,20 +347,29 @@ has "[swap_check] FAIL" && ok=0
 grep -aE "^\[netd\] (not adopted|adopt failed)" "$LOG" | while read -r line; do echo "FAIL: $line"; done
 grep -aqE "^\[netd\] (not adopted|adopt failed)" "$LOG" && ok=0
 
-# Three swaps, each with its blackout.
+# Three swaps, each with its blackout, and a repeat for each that swap_check
+# made again.
 swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout [0-9]+ us" "$LOG")
-[ "$swapped" -eq "$SWAPS" ] || fail "svcd swapped netd $swapped time(s), not $SWAPS"
+repeated=$(grep -acE "^\[swap_check\] [0-9]+ of [0-9]+ swaps judged: swap " "$LOG")
+[ "$repeated" -le "$REPEATS_MAX" ] || fail "swap_check repeated $repeated swaps, past $REPEATS_MAX"
+[ "$swapped" -eq $((SWAPS + repeated)) ] || fail "svcd swapped netd $swapped time(s), not $SWAPS and $repeated repeated"
 for step in "${STEPS[@]}"; do
     has "[swap_check] swap $step went as it should" || fail "the swap $step did not go as it should"
 done
 # What each binary made of the live state before anything froze: the same
 # build reads it whole, the newer one defaults its new field, the rollback
-# skips it, and the strict one refuses and is named to the operator.
+# skips it, and the strict one refuses and is named to the operator. A
+# repeat swaps the same build again.
 reads=$(grep -aoE "^\[netd\] schema check: .*" "$LOG" | sed 's/^\[netd\] schema check: //')
-[ "$reads" = "the live state reads: 0 fields skipped, 0 defaulted
+expected="the live state reads: 0 fields skipped, 0 defaulted
 refused: this build's required field conn.next is not in the state
 the live state reads: 0 fields skipped, 1 defaulted
-the live state reads: 1 fields skipped, 0 defaulted" ] || { fail "the schema checks were not the four expected:"; echo "$reads"; }
+the live state reads: 1 fields skipped, 0 defaulted"
+for _ in $(seq 1 "$repeated"); do
+    expected="$expected
+the live state reads: 0 fields skipped, 0 defaulted"
+done
+[ "$reads" = "$expected" ] || { fail "the schema checks were not the ones expected:"; echo "$reads"; }
 has "[svcd] refused: swap of netd to /test/netd_strict: the binary cannot read the live state: this build's required field conn.next is not in the state; netd keeps running" \
     || fail "svcd did not refuse the strict build naming the field"
 grep -aq "thawed" "$LOG" && fail "a refused swap froze netd"
@@ -356,8 +378,15 @@ worst_us=0
 for b in $blackouts; do
     [ "$b" -gt "$worst_us" ] && worst_us=$b
 done
+# The budget: met, missed, or not judged when no swap's CPUs ran at speed.
+budget_said=""
 if [ -n "$BUDGET_US" ]; then
-    python3 "$SCRIPT_DIR/blackout_judge.py" "$LOG" "$BUDGET_US" || ok=0
+    python3 "$SCRIPT_DIR/blackout_judge.py" "$LOG" "$BUDGET_US" "$HOST_TICKS" "$HOST_NOTE"
+    case $? in
+        0) ;;
+        4) budget_said=", budget INCONCLUSIVE" ;;
+        *) ok=0 ;;
+    esac
 fi
 grep -aE "^\[svcd\] swapped netd" "$LOG" | sed 's/^/  /'
 
@@ -410,7 +439,7 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: a build that requires a field the live state lacks was refused before Freeze, naming it"
 echo "PASS: netd swapped live to a build with a new field and back"
-echo "PASS: netd swapped live $SWAPS times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL)"
+echo "PASS: netd swapped live $swapped times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL$budget_said)"
 echo "PASS: $STREAM_BYTES bytes streamed through the swaps, every byte as sent, no reset"
 echo "PASS: every tick echoed, the longest wait $longest ms"
 exit 0

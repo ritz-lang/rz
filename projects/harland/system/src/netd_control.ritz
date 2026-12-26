@@ -6,7 +6,8 @@
 #
 # The live netd answers a snapshot copy (written into the buffer svcd
 # granted, while it keeps serving), its state's schema (likewise, for a
-# successor's binary to check: system.netd_schema) and a Freeze: it writes its state and
+# successor's binary to check: system.netd_schema), a speed reference
+# (ritzlib.speed, timed on its CPU) and a Freeze: it writes its state and
 # its NIC's queues into the buffer, freezes the device (DeviceFreeze) and
 # answers, and from then on touches neither the NIC nor an app ring until
 # svcd ends it, or sends Thaw because the swap is off. A netd started with
@@ -23,6 +24,7 @@ import ritzlib.result { Result }
 import ritzlib.shm { Shm, shm_notify }
 import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
 import ritzlib.span { Span }
+import ritzlib.speed { reference_ticks }
 import ritzlib.timer { now_nanos }
 import netstack.clock { NetClock }
 import nic.nic { Queue, NicControl }
@@ -43,6 +45,9 @@ const SNAPSHOT_BUILD: u64 = 0
 # DATA, the bit an answer is announced with (driver_abi EVENT_DATA).
 const EVENT_DATA: u32 = 1
 const NS_PER_US: u64 = 1000
+# Trials in a speed reference: enough that one runs while the host leaves
+# the vCPU alone.
+const REFERENCE_TRIALS: i64 = 16
 
 # A NIC driver's part in a live swap: its queues' record in the frozen
 # snapshot, written after the service's, or NotAdoptable when a successor
@@ -147,7 +152,7 @@ impl ControlLink
                     Thaw =>
                         self.reply(asked.seq, Ok(0), 0)
                         return true
-                    SnapshotCopy | Schema | Freeze | Adopt => pass
+                    SnapshotCopy | Schema | Freeze | Adopt | Reference => pass
             None => pass
         self.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
         false
@@ -172,6 +177,7 @@ impl ControlLink
                     Schema => ControlRefusal.WrongState
                     Freeze => ControlRefusal.WrongState
                     Thaw => ControlRefusal.WrongState
+                    Reference => ControlRefusal.WrongState
             None => ControlRefusal.UnknownOp
         self.reply(asked.seq, Err(refusal), 0)
         None
@@ -229,6 +235,16 @@ pub fn serve_control<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
         Adopt =>
             link.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
             Turn.Serving
+        Reference =>
+            link.reply(asked.seq, reference(), 0)
+            Turn.Serving
+
+# ritzlib.speed's reading of this CPU, for svcd to tell a slow host from a
+# slow swap: only the library's workload runs, none of netd's.
+fn reference() -> Result<u64, ControlRefusal>
+    match reference_ticks(REFERENCE_TRIALS)
+        Some(ticks) => Ok(ticks)
+        None => unreachable("REFERENCE_TRIALS is at least one")
 
 # The successor, before it maps anything: tell svcd, through the control
 # page's handle `seed` named, that it is waiting to adopt.

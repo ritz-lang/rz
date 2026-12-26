@@ -189,6 +189,7 @@ pub fn main() -> i32
 | `snapshot.ritz` | `ritzlib.snapshot` | tagged state snapshot: header, records and fields |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
+| `speed.ritz` | `ritzlib.speed` | how fast this CPU runs now: a fixed workload timed by the TSC |
 | `str.ritz` | `ritzlib.str` | the libc memory symbols |
 | `string.ritz` | `ritzlib.string` | Owned string type |
 | `strview.ritz` | `ritzlib.strview` | Zero-copy string view |

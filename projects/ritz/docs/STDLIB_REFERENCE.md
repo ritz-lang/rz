@@ -3175,6 +3175,35 @@ fn spin_cycles(spins: i64) -> u64
 | `black_box(x: i64) -> i64` | `x` through a barrier: the work that made it stays |
 | `black_box_bytes(bytes: [u8])` | the bytes are taken as read and written here |
 
+### speed
+
+**Module**: `ritzlib.speed`
+
+How fast the CPU running the caller is now: a fixed workload (four
+independent xorshift streams, bound by the core's throughput, touching no
+memory) timed by the TSC. A reading is the fastest of several trials, so a
+trial the hypervisor stopped part-way does not count: measure steal apart.
+Readings compare only on one machine. Bare like `ritzlib.cpu`. svcd times a
+live swap's CPUs with it (harland `docs/NETD_LIVE_SWAP.md`).
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.speed { reference_ticks }
+
+const TRIALS: i64 = 16
+
+# True when this CPU runs at under half the speed `fastest` was read at.
+fn running_slow(fastest: u64) -> bool
+    match reference_ticks(TRIALS)
+        Some(now) => now > 2 * fastest
+        None => false
+```
+
+| Item | Shape |
+|------|-------|
+| `REFERENCE_ROUNDS: i64` | the workload's rounds in one trial |
+| `reference_ticks(trials: i64) -> Option<u64>` | TSC ticks of the fastest of `trials` runs; `None` under one trial |
+
 ### sys
 
 **Module**: `ritzlib.sys`

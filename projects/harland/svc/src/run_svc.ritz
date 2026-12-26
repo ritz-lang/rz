@@ -1,20 +1,53 @@
 # run_svc: /bin/svc run by a boot test's check service (rehearse_check,
 # swap_check), in the service's own job, holding the service's namespace.
-
 import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
 import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_stdout, pipe }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.job { CAP_TYPE_JOB, Job }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 const SVC: StrView = "/bin/svc"
 
+# What svc printed, svcd's verdict, and its exit status.
+pub struct SvcSaid
+    code: i32
+    text: String
+
 # /bin/svc with `argv` in this service's job, holding this service's
 # namespace (its manifest says `spawns = true`): its exit status, or why it
-# did not run.
+# did not run. svc prints to this service's stdout.
 pub fn run_svc(argv: [StrView]) -> Result<i32, StrView>
+    let out: Fd = fd_stdout()
+    var child: Child = spawn_svc(argv, @out)?
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(_) => Err("svc's exit was lost")
+
+# run_svc, with what svc printed kept instead of printed.
+pub fn run_svc_said(argv: [StrView]) -> Result<SvcSaid, StrView>
+    var through: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return Err("no pipe for svc's output")
+    var child: Child = spawn_svc(argv, @through.write)?
+    through.write.close_quiet()
+    var text: String = string_new()
+    let read: Result<i64, Errno> = through.read.read_to_end(@&text)
+    through.read.close_quiet()
+    # Waited for whatever the read did, so svc is never left unreaped.
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(_) => return Err("svc's exit was lost")
+    match read
+        Ok(_) => Ok(SvcSaid { code: code, text: text })
+        Err(_) => Err("svc's output was lost")
+
+# /bin/svc with `argv`, its stdout on `stdout`, started as run_svc says.
+fn spawn_svc(argv: [StrView], stdout: @Fd) -> Result<Child, StrView>
     let job_cap: CapHandle = match seed_of_type(CAP_TYPE_JOB)
         Some(h) => h
         None => return Err("no job to start svc in (spawns = true)")
@@ -28,12 +61,10 @@ pub fn run_svc(argv: [StrView]) -> Result<i32, StrView>
     var cmd: Command = command(SVC, span_from_vec<StrView>(@words))
     cmd.in_job(@job)
     cmd.exact_caps()
+    cmd.stdout_to(stdout)
     match cmd.seed_cap(@namespace)
         Ok(_) => pass
         Err(_) => return Err("could not seed svc's namespace")
-    var child: Child = match cmd.spawn()
-        Ok(c) => c
-        Err(_) => return Err("svc did not start")
-    match child.wait()
-        Ok(code) => Ok(code)
-        Err(_) => Err("svc's exit was lost")
+    match cmd.spawn()
+        Ok(c) => Ok(c)
+        Err(_) => Err("svc did not start")

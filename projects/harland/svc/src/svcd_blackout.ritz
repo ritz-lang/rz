@@ -1,0 +1,90 @@
+# svcd_blackout: what svcd measures around a live swap's blackout besides
+# its length (docs/NETD_LIVE_SWAP.md, "What runs today"): CPU 0's steal
+# inside it, and the speed of the CPUs the swap ran on, which says whether
+# the blackout can be held to the budget at all. Every syscall a swap makes
+# runs on CPU 0, so what the host took from CPU 0 inside the blackout is the
+# host's share of it. A host also slows a vCPU without taking it (a busier
+# core, a slower one): no steal shows that, the speed reference does.
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# Where the kernel shows CPU 0's steal total, in nanoseconds.
+pub const CPU0_STEAL_FILE: StrView = "/sys/cpu/0/steal_ns"
+# A swap is not judged when one of its CPUs read more than this many times
+# slower than the fastest reading svcd has seen.
+pub const SLOW_FACTOR: u64 = 2
+const NS_PER_US: u64 = 1000
+
+# The steal total in `text`, the file's contents; None when it holds none.
+pub fn steal_total_ns(text: StrView) -> Option<u64>
+    match text.trim().parse_i64()
+        Some(ns) => if ns < 0 then None else Some(ns as u64)
+        None => None
+
+# The microseconds of steal between two readings of the total; None when
+# either is missing or the later one is less.
+pub fn stolen_us(before: Option<u64>, after: Option<u64>) -> Option<u64>
+    match before
+        Some(b) =>
+            match after
+                Some(a) => if a < b then None else Some((a - b) / NS_PER_US)
+                None => None
+        None => None
+
+# Whether a swap's blackout is held to the budget.
+pub enum Budget
+    Judged
+    Inconclusive                # a CPU of the swap ran too slow for the budget to mean anything
+
+impl Budget
+    # The word svcd's swap line gives it.
+    pub fn word(self: Budget) -> StrView
+        match self
+            Judged => "judged"
+            Inconclusive => "inconclusive"
+
+# The fastest speed reference (ritzlib.speed) svcd has read, in TSC ticks:
+# the boot's CPUs at their best.
+pub struct Fastest
+    best: Option<u64>
+
+impl Fastest
+    # None read yet.
+    pub fn new() -> Fastest
+        Fastest { best: None }
+
+    # The fastest reading so far; None before the first.
+    pub fn ticks(self: @Fastest) -> Option<u64>
+        self.best
+
+    # Take a swap's readings, the live netd's CPU's just before Freeze and
+    # the successor's just after its answer, and say whether its blackout is
+    # judged: Inconclusive when either is over SLOW_FACTOR times the
+    # fastest, these included. A missing reading shows nothing slow.
+    pub fn budget(self: @&Fastest, before: Option<u64>, after: Option<u64>) -> Budget
+        self.take(before)
+        self.take(after)
+        if self.slow(before) or self.slow(after)
+            return Budget.Inconclusive
+        Budget.Judged
+
+    fn take(self: @&Fastest, reading: Option<u64>)
+        match reading
+            Some(t) =>
+                match self.best
+                    Some(b) =>
+                        if t < b
+                            self.best = Some(t)
+                    None => self.best = Some(t)
+            None => pass
+
+    # Whether `reading` is over SLOW_FACTOR times the fastest. A reading is
+    # the service's answer, any u64, so it is divided, never multiplied:
+    # for integers, t > F * b exactly when t >= 1 and (t - 1) / F >= b.
+    fn slow(self: @Fastest, reading: Option<u64>) -> bool
+        match reading
+            Some(t) =>
+                match self.best
+                    Some(b) => t >= 1 and (t - 1) / SLOW_FACTOR >= b
+                    None => false
+            None => false

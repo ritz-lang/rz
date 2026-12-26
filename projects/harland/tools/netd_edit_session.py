@@ -12,15 +12,18 @@ session:
   - changes NETD_VERSION in the monorepo with Buddhafinger, on its screen;
   - builds netd with `rz build --release`, signs it with the image's
     development key, and rehearses it on a copy of the live state;
-  - swaps it in with `svc swap netd --binary`;
+  - swaps it in with `svc swap netd --binary`; when svcd says the swap's
+    CPUs ran too slow for its budget to be judged (`budget inconclusive`,
+    tools/blackout_judge.py), rehearses and swaps the build again, at most
+    REPEATS_MAX times, until one is judged;
   - reads /sys/net/version again: the edited string.
 
 From before the edit until after the swap one ssh session is logged in to
 the guest from the host's OpenSSH client: a shell on a pty, where
 a numbered `date` is typed every TICK_S and each answer timed as it arrives.
 Every tick must be answered, in order, on that one connection, and around
-the swap no gap between two answers may exceed the tick, the blackout svcd
-logged and SLACK_MS. A new login afterwards shows that sshd's listener came
+the swaps no gap between two answers may exceed the tick, the longest
+blackout svcd logged and SLACK_MS. A new login afterwards shows that sshd's listener came
 across too.
 
 Exit 0 when every check passed, 1 otherwise, 3 when QEMU could not be
@@ -51,6 +54,9 @@ EDITED = "edited-in-indium"
 SSHD_LISTENS = b"sshd: listening on port 22"
 VERSION_LINE = re.compile(r'pub const NETD_VERSION: StrView = "([^"]+)"')
 BLACKOUT = re.compile(rb"\[svcd\] swapped netd pid \d+ for pid \d+: blackout (\d+) us")
+# svcd's verdict on a swap whose blackout is held to the budget (svcd_blackout Budget).
+JUDGED = b"budget judged"
+REPEATS_MAX = 2
 
 TICK_S = 0.1
 # What a tick's answer may wait on besides netd: the guest starts a `date`
@@ -180,6 +186,13 @@ def session(con: TimedConsole, run, verdict, timeout: float, ssh: list[str]) -> 
         time.sleep(SETTLE_S)
         since = time.monotonic()
         ok(f"svc swap netd --binary {BUILT}", "svc swaps netd live to the build")
+        for _ in range(REPEATS_MAX):
+            if JUDGED in con.seen:
+                break
+            print("svcd left the swap's blackout unjudged: swapping the build again")
+            ok(f"svc rehearse netd --binary {BUILT} --state",
+               "the build passes a rehearsal on the live state again")
+            ok(f"svc swap netd --binary {BUILT}", "svc swaps netd live to the build again")
         until = time.monotonic()
         time.sleep(SETTLE_S)
         run("cat /sys/net/version", f"/sys/net/version is the edited netd, {EDITED}",
@@ -194,10 +207,10 @@ def session(con: TimedConsole, run, verdict, timeout: float, ssh: list[str]) -> 
             f"all {ticks.typed} ticks typed into the ssh session were answered, in order",
             f"{len(numbers)} answers")
     blackouts = BLACKOUT.findall(con.seen)
-    verdict(len(blackouts) == 1, "svcd logged one swap of netd and its blackout",
-            f"{len(blackouts)} logged")
-    if len(blackouts) == 1:
-        blackout_ms = int(blackouts[0]) / 1000
+    verdict(1 <= len(blackouts) <= 1 + REPEATS_MAX,
+            "svcd logged each swap of netd and its blackout", f"{len(blackouts)} logged")
+    if blackouts:
+        blackout_ms = max(int(b) for b in blackouts) / 1000
         limit = TICK_S * 1000 + blackout_ms + SLACK_MS
         gap = ticks.longest_gap_ms(since, until + SETTLE_S)
         verdict(gap <= limit,

@@ -11,7 +11,9 @@
 #
 #   - svcd swapped netd live, once, from its own copy of the build, and
 #     never restarted it;
-#   - the blackout svcd logged is under the 20 ms budget;
+#   - the blackout svcd logged, less CPU 0's steal inside it, is under the
+#     20 ms budget when the swap's CPUs ran at speed, or INCONCLUSIVE when
+#     none did (blackout_judge.py, host_speed.sh);
 #   - no panic, exception, fault or kernel complaint.
 #
 #   bash projects/harland/tools/test_netd_edit_swap_boot.sh
@@ -58,6 +60,8 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+. "$SCRIPT_DIR/host_speed.sh"
+[ "$ACCEL" = kvm ] && host_speed_build
 # shellcheck source=SCRIPTDIR/work_tree.sh
 . "$HARLAND_DIR/tools/work_tree.sh"
 work_tree_need_goliath2
@@ -125,6 +129,8 @@ s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])')
 
+# The host's speed, for the judge, before the guest loads it.
+[ "$ACCEL" = kvm ] && host_speed_read
 LOG="$WORK/serial.log"
 echo "=== Boot: mode=shell sshd=on, netd edited, built and swapped live in the guest, guest port 22 at 127.0.0.1:$PORT"
 started=$(date +%s)
@@ -153,14 +159,23 @@ count() { tr -d '\r' <"$LOG" 2>/dev/null | grep -acE "$1"; }
 [ "$(count 'KERNEL PANIC|!!! EXCEPTION !!!')" -eq 0 ] || fail "kernel exception or panic"
 [ "$(count '\[fault\]')" -eq 0 ] || fail "a process faulted: $(grep -aF "[fault]" "$LOG" | head -1)"
 bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
-[ "$(count '\[svcd\] passed: swap of netd to .*/build/release/netd \(rehearsed\): live from /run/svcd/bin/[0-9]+/netd, blackout')" -eq 1 ] \
-    || fail "svcd did not swap netd live, once, to its copy of the rehearsed build"
+# Once, or again when svcd left a blackout unjudged (netd_edit_session.py).
+swaps=$(count '\[svcd\] passed: swap of netd to .*/build/release/netd \(rehearsed\): live from /run/svcd/bin/[0-9]+/netd, blackout')
+[ "$swaps" -ge 1 ] && [ "$swaps" -le 3 ] \
+    || fail "svcd did not swap netd live, once or up to twice again, to its copy of the rehearsed build"
 [ "$(count '\[svcd\] started netd pid')" -eq 1 ] || fail "svcd did not start netd exactly once"
 [ "$(count '\[svcd\] (restarting netd|netd exited)|\[netd\] (not adopted|adopt failed)')" -eq 0 ] \
     || fail "netd was restarted, or did not adopt its predecessor's state"
 blackout=$(tr -d '\r' <"$LOG" 2>/dev/null | sed -nE 's/.*\[svcd\] swapped netd .*: blackout ([0-9]+) us.*/\1/p' | head -1)
-if [ "$ACCEL" = kvm ] && [ "${blackout:-$BUDGET_US}" -ge "$BUDGET_US" ]; then
-    fail "the blackout, ${blackout:-not logged} us, is not under the $BUDGET_US us budget"
+# The budget: met, missed, or not judged when no swap's CPUs ran at speed.
+budget_said=""
+if [ "$ACCEL" = kvm ]; then
+    python3 "$SCRIPT_DIR/blackout_judge.py" "$LOG" "$BUDGET_US" "$HOST_TICKS" "$HOST_NOTE"
+    case $? in
+        0) ;;
+        4) budget_said=" (budget INCONCLUSIVE)" ;;
+        *) fail "the blackout is over the budget" ;;
+    esac
 fi
 
 if [ "$rc" -ne 0 ]; then
@@ -170,5 +185,5 @@ if [ "$rc" -ne 0 ]; then
     tail -c 2000 "$LOG" 2>/dev/null | tr -d '\r'
     exit 1
 fi
-echo "PASS: netd edited, built, signed, rehearsed and swapped live inside Indium in a $blackout us blackout; the ssh session stayed up"
+echo "PASS: netd edited, built, signed, rehearsed and swapped live inside Indium in a $blackout us blackout$budget_said; the ssh session stayed up"
 exit 0
