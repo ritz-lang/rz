@@ -4719,6 +4719,7 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 | `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute; Linux and Harland |
 | `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Xdev)` across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
 | `chmod` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | Set permission bits (`493` = 0755) |
+| `chown` | `fn(path: StrView, owner: u32, group: u32) -> Result<(), Errno>` | Set owner and group (`Err(Perm)` unless root or your own; `Err(NoSys)` on Harland) |
 | `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
 | `hard_link` | `fn(existing: StrView, new_path: StrView) -> Result<(), Errno>` | Give the file at `existing` a second name, `new_path` (link(2)); `Err(Exist)` if `new_path` is taken. Harland has no link(2): `Err(NoSys)` |
 | `creation_mask` | `fn() -> i32` | The process's umask: the permission bits a new file is made without. Harland has no permission bits: `0` |
