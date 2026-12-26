@@ -661,6 +661,21 @@ def tty_session(con: "Console", timeout: float) -> int:
     fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
                  "a command killed by Ctrl-C exits 130", out)
 
+    # A redirected command and a pipeline get the terminal as a plain
+    # command does: cooked, so the Ctrl-C is theirs and not a byte on stdin.
+    for cmd, what in (("cat 2> /tmp/ctrlc-err", "a redirected command"),
+                      ("cat | cat", "a pipeline")):
+        con.type_line(cmd)
+        time.sleep(1.0)                   # cat is now blocked in read(0)
+        con.type_bytes(b"\x03")
+        out = con.expect(PROMPT, timeout)
+        fails += _ok(out is not None and b"^C" in out,
+                     f"Ctrl-C kills {what} and rzsh prompts", out)
+        con.type_line("echo $?")
+        out = con.expect(PROMPT, timeout)
+        fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+                     f"{what} killed by Ctrl-C exits 130", out)
+
     # Ctrl-C during a long-running program: spin computes in ring 3 and
     # never enters the kernel, so COM1's interrupt must kill it.
     con.type_line("/test/spin")
