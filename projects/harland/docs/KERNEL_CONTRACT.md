@@ -138,7 +138,8 @@ struct SpawnIo
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
     flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP;
-                               # SPAWN_SERVICE (4): a marked service; SPAWN_GROUP (8): a group of its own
+                               # SPAWN_SERVICE (4): a marked service; SPAWN_GROUP (8): a group of its own;
+                               # SPAWN_STOPPED (16): held until SYS_SPAWN_START
     envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
@@ -166,8 +167,9 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   children are not marked. SPAWN_SERVICE with SPAWN_BATCH is EINVAL. With
   SPAWN_GROUP the child starts in a new group of its own (see Groups
   below), made with it, and EAGAIN when only the reserve of job slots is
-  left: the child is never started without its group. Any other flag bit
-  is EINVAL.
+  left: the child is never started without its group. With SPAWN_STOPPED
+  the child is held for SYS_SPAWN_START (below). Any other flag bit is
+  EINVAL, and so is SPAWN_STOPPED for SYS_SPAWN_TRACED.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
   the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
   job, on which the caller needs a handle with SPAWN too; no handle packs
@@ -179,6 +181,28 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   that is not open or is a file, EPERM for a seed the caller cannot pass on,
   no SPAWN on the child's job or no NAMESPACE, ESRCH for a job that has ended or is
   ending, ENOMEM when the child's table is full
+
+#### SYS_SPAWN_START (0x213)
+
+```ritz
+# Run a child spawned with SPAWN_STOPPED
+fn sys_spawn_start(pid: i32) -> i64
+```
+
+- A child spawned with SPAWN_STOPPED is made and loaded, has its pid, fds
+  and capabilities, counts in its job, and has run no instruction (its state
+  is NEW). This call runs it, homed among what runs now. `TraceAttach`
+  between the two traces it from its first instruction.
+- Only the parent may start it, once.
+- Nothing leaves it behind. SYS_KILL, the end of its job or group and a
+  terminal's Ctrl-C end it as they end a running process, with the same
+  status, before its first instruction. So does its parent's exit, since no
+  one else could start it.
+- A SYS_WAIT for a child its parent still holds sleeps until something else
+  ends it. `ritzlib.command`'s `spawn_held` gives a `HeldChild`, which has
+  no wait until it is started and ends the child when it is dropped.
+- **Returns**: 0, or ESRCH when `pid` is not held for the caller: started
+  already, told to exit, or not its child.
 
 #### SYS_PTY_OPEN (96)
 

@@ -21,7 +21,8 @@ Unset, QEMU_ARGV is exactly as above.
 After SESSION, cmdline_session() checks that a background `sleep 60`'s
 /sys/proc/<pid>/cmdline reads `sleep`, NUL, `60`, strace_session() that
 `strace -p <pid>` follows a running process to its exit and lets go of one on
-Ctrl-C, and tty_session() checks that the console is a terminal (#4254):
+Ctrl-C, strace_program_session() that `strace -- CMD` traces a program from
+its first call and exits with its status, and tty_session() checks that the console is a terminal (#4254):
 rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
 each, and Ctrl-C at the prompt leaving rzsh alive. paste_session() pastes
@@ -1219,6 +1220,14 @@ TRACED = "rzsh -c 'sleep 6; cd /tmp' &"
 STRACE_EXIT = re.compile(r".* Exit\(0\) = \?")
 
 
+# A program traced from its first instruction: its file's Open comes before
+# the first Read of that file's fd, its Exit last, its output where it went
+# untraced, and `$?` is its own.
+STRACE_CAT = "strace -- cat /etc/motd; echo strace=$?"
+STRACE_STATUS = "strace -- cat /no/such; echo strace=$?"
+STRACE_OPEN = re.compile(r".* Open\(.*\) = (\d+) \d+\.\dus")
+
+
 def cmdline_session(con: "Console", timeout: float) -> int:
     """A process keeps its argv, and the shell may trace it: `sleep 60 &`
     runs in the background, its job notice names its pid, and
@@ -1241,7 +1250,7 @@ def cmdline_session(con: "Console", timeout: float) -> int:
     con.type_line("wait")
     if con.expect(PROMPT, timeout) is None:
         fails += _ok(False, "`wait`: reaps the background sleep")
-    return fails + strace_session(con, timeout)
+    return fails + strace_session(con, timeout) + strace_program_session(con, timeout)
 
 
 def strace_session(con: "Console", timeout: float) -> int:
@@ -1284,6 +1293,42 @@ def strace_session(con: "Console", timeout: float) -> int:
     out = con.expect(PROMPT, timeout)
     fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                  "strace ended by Ctrl-C exits 130", out)
+    return fails
+
+
+def _traces_a_whole_cat(printed: list[str]) -> bool:
+    """`printed` is STRACE_CAT's: the motd and the trace of all cat did."""
+    calls = [ln for ln in printed if STRACE_LINE.fullmatch(ln)]
+    opened = [(i, m.group(1)) for i, ln in enumerate(calls) if (m := STRACE_OPEN.fullmatch(ln))]
+    if not opened or not STRACE_EXIT.fullmatch(calls[-1]):
+        return False
+    at, fd = opened[-1]
+    reads = [i for i, ln in enumerate(calls) if f" Read({fd}, " in ln]
+    return (bool(reads) and at < reads[0] and printed[-1] == "strace=0"
+            and "Welcome to Harland!" in printed)
+
+
+def strace_program_session(con: "Console", timeout: float) -> int:
+    """`strace -- CMD` runs CMD, prints its calls from the first to its Exit,
+    and exits with its status; a CMD there is none of is 127. Returns the
+    failures."""
+    fails = 0
+    for line, holds, what in (
+            (STRACE_CAT, _traces_a_whole_cat,
+             "cat's output, its Open before its first Read, its Exit last, and its status"),
+            (STRACE_STATUS,
+             lambda p: p[-1:] == ["strace=1"] and any(" Exit(1) = ?" in ln for ln in p),
+             "exits with the program's own failure"),
+            ("strace -- no-such-program; echo strace=$?",
+             lambda p: p == ["strace: no-such-program: command not found", "strace=127"],
+             "a program there is none of is 127, as the shell has it"),
+            ("strace; echo strace=$?",
+             lambda p: "strace -- CMD" in " ".join(p) and p[-1:] == ["strace=2"],
+             "prints its usage")):
+        con.type_line(line)
+        out = con.expect(PROMPT, timeout)
+        printed = _listing(_lines(before_prompt(out))) if out is not None else []
+        fails += _ok(holds(printed), f"`{line}`: {what}", out)
     return fails
 
 

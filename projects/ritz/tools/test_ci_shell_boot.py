@@ -250,6 +250,19 @@ REPLIES = {
         "12.003118 cpu2>bsp WaitAny(0x7fff0010, 1) = 54 41.7us\n"
         "12.003201 cpu2>bsp Chdir(0x7fff0010, 4) = 0 3.0us\n"
         "12.003300 cpu2>bsp Exit(0) = ?\nstrace=0\n"),
+    # strace -- CMD: CMD's own output among its calls, and its status.
+    "strace -- cat /etc/motd; echo strace=$?": (
+        "12.003118 cpu2>bsp Open(0x7fff0010, 9, 0x0, 0x0) = 3 41.7us\n"
+        "12.003201 cpu2>bsp Read(3, 0x7fff0010, 4096) = 20 3.0us\n"
+        "Welcome to Harland!\n"
+        "12.003300 cpu2>bsp Exit(0) = ?\nstrace=0\n"),
+    "strace -- cat /no/such; echo strace=$?": (
+        "cat: /no/such: No such file or directory\n"
+        "12.003300 cpu2>bsp Exit(1) = ?\nstrace=1\n"),
+    "strace -- no-such-program; echo strace=$?": (
+        "strace: no-such-program: command not found\nstrace=127\n"),
+    "strace; echo strace=$?": (
+        "usage: strace -p PID\n       strace -- CMD [ARGS...]\nstrace=2\n"),
     # The coreutils staged by the image, exercised by SESSION on a real
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would
