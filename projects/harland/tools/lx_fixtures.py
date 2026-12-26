@@ -4,6 +4,10 @@
   lx_fixtures.py island BUSYBOX OUT.tar.gz   the rootfs islandinit unpacks:
                                              BUSYBOX, /bin/sh a link to it,
                                              and an /etc/os-release
+  lx_fixtures.py hosted BUSYBOX TREE         the root suite lx's `hosted` runs:
+                                             hosted Ritz tests built with
+                                             ritz1, their reports from this
+                                             host, and BUSYBOX
   lx_fixtures.py alpine TREE HELLO           into an unpacked Alpine tree:
                                              l5init's python script and the
                                              file it must not change, the
@@ -22,6 +26,8 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+import lx_hosted
 
 OS_RELEASE = b'NAME="Alpine Linux"\nID=alpine\nPRETTY_NAME="island rootfs"\n'
 
@@ -94,6 +100,9 @@ def _apk(tree: Path) -> Path:
 def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "island":
         island(Path(argv[2]), Path(argv[3]))
+        return 0
+    if len(argv) == 4 and argv[1] == "hosted":
+        lx_hosted.stage_gate(Path(argv[2]), Path(argv[3]))
         return 0
     if len(argv) == 4 and argv[1] == "alpine":
         alpine(Path(argv[2]), Path(argv[3]))

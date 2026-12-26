@@ -13,7 +13,7 @@ this page does not name.
 | Suite | Machine (`suite_machine.sh`) | Tests (`projects/indium/suites/`) |
 |---|---|---|
 | `smoke`, `core`, `crash` | default: KVM, 2 CPUs | the runner's own, the core tools, a panic and the resume after it |
-| `lx` | TCG on a CPU with SVM, 6 CPUs, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, container calls, the caps, an island, four vCPUs at once |
+| `lx` | TCG on a CPU with SVM, 6 CPUs, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, container calls, the caps, an island, four vCPUs at once, hosted Ritz tests against Linux's results |
 | `lx-alpine` | the same | Alpine's python, apk and tcc. In no gate: its packages are fetched |
 | `prismd` | q35, a 1600x900 display, virtio keyboard and tablet, HD Audio to a wav | jamz (an MP3, a WAV + FLAC playlist), jamz-window, imgview, richtext and vidz, each prismd's one client |
 
@@ -33,7 +33,7 @@ Three more scripts are one boot for several tests, driven from the host:
   chords leave the terminals tiled; the apps started from the shell get a
   desktop of their own, and logging out ends the login.
 
-On an idle KVM host (TCG for `lx`), one boot each: `lx` about 110 s (30 of
+On an idle KVM host (TCG for `lx`), one boot each: `lx` about 120 s (30 of
 them `threads` waiting for a netd the machine does not have), `prismd` 29 s,
 `test_pointer_boot.sh` 10 s, `test_usb_boot.sh keyboard` 66 s, the `apps`
 stage 192 s (measured on a busy host).

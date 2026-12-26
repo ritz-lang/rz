@@ -1,0 +1,78 @@
+# rights: descriptors sent over a unix stream (SCM_RIGHTS) and not yet
+# received.
+#
+# A message's descriptors belong to its first byte in the pipe that carries
+# it. A receive never runs from one such message into the next, so each
+# receive finds at most one message's descriptors. A sent descriptor stays
+# open in a table of its own until it is received or the pipe loses its last
+# reader.
+
+import ritzlib.option { Option }
+
+# The most descriptors in flight at once, over every pipe.
+pub const FLIGHT_CAP: i64 = 64
+# The most one message carries, as on Linux (SCM_MAX_FD).
+pub const MESSAGE_FDS_MAX: i64 = 253
+
+# One descriptor in flight. `start` and `end` bound its message, counted in
+# bytes ever sent through the pipe.
+struct Flight
+    pipe: i64
+    start: u64
+    end: u64
+    fd: i64
+
+pub struct Flights
+    rows: [FLIGHT_CAP]Flight        # in the order sent
+    count: i64
+
+impl Flights
+    pub fn empty() -> Flights
+        let none: Flight = Flight { pipe: 0, start: 0, end: 0, fd: 0 }
+        Flights { rows: [none; FLIGHT_CAP], count: 0 }
+
+    # How many more descriptors fit.
+    pub fn room(self: @Flights) -> i64
+        FLIGHT_CAP - self.count
+
+    # `fd` goes with the message at [start, end) of `pipe`. False when the
+    # table is full.
+    pub fn send(self: @&Flights, pipe: i64, start: u64, end: u64, fd: i64) -> bool
+        if self.count >= FLIGHT_CAP
+            return false
+        self.rows[self.count] = Flight { pipe: pipe, start: start, end: end, fd: fd }
+        self.count += 1
+        true
+
+    # How many of `want` bytes a receive may take from `pipe`, `taken` bytes
+    # into it: up to the next message with descriptors, or, inside one, up to
+    # its end.
+    pub fn limit(self: @Flights, pipe: i64, taken: u64, want: i64) -> i64
+        var most: u64 = if want < 0 then 0 else want as u64
+        for i in 0..self.count
+            let row: @Flight = @self.rows[i]
+            if row.pipe == pipe
+                let stop: u64 = if row.start > taken then row.start else row.end
+                if stop > taken and stop - taken < most
+                    most = stop - taken
+        most as i64
+
+    # Take the next descriptor of the message a receive reads when it starts
+    # `taken` bytes into `pipe`. None when there is none left.
+    pub fn receive(self: @&Flights, pipe: i64, taken: u64) -> Option<i64>
+        for i in 0..self.count
+            if self.rows[i].pipe == pipe and self.rows[i].start <= taken
+                return Some(self.remove(i))
+        None
+
+    # Take any descriptor still in flight on `pipe`, whose last reader is
+    # gone. None when there is none left.
+    pub fn abandon(self: @&Flights, pipe: i64) -> Option<i64>
+        self.receive(pipe, 0xFFFFFFFFFFFFFFFF)
+
+    fn remove(self: @&Flights, at: i64) -> i64
+        let fd: i64 = self.rows[at].fd
+        for i in at..(self.count - 1)
+            self.rows[i] = self.rows[i + 1]
+        self.count -= 1
+        fd

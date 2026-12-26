@@ -10,6 +10,15 @@
 # FEATURE_SH_STANDALONE stay off: the shell must not fork and must not
 # re-exec /proc/self/exe. `make -j8 CC='musl-gcc' HOSTCC='gcc'`.
 #
+# busybox-job is the same release (busybox-1.36.1.tar.bz2, sha256
+# b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314), built in
+# alpine:3.20 with gcc, musl-dev, make and linux-headers: allnoconfig plus
+# STATIC, LFS, ASH, SH_IS_ASH, ASH_OPTIMIZE_FOR_SIZE, ASH_INTERNAL_GLOB,
+# ASH_ECHO, ASH_PRINTF, ASH_TEST, ASH_JOB_CONTROL, FEATURE_SH_STANDALONE,
+# FEATURE_PREFER_APPLETS, CAT, ECHO, ENV, FALSE, HEAD, KILL, LN, LS, MKDIR,
+# PRINTF, SLEEP, TEST, TRUE, UNAME and WC.
+#   make CFLAGS_busybox='-static -no-pie' EXTRA_CFLAGS=-fno-pie LDFLAGS=-no-pie
+#
 # iperf3-musl is iperf 3.17.1 (iperf-3.17.1.tar.gz from downloads.es.net,
 # sha256 84404ca8431b595e86c473d8f23d8bb102810001f15feaf610effd3b318788aa)
 # built in alpine:3.20 with gcc, musl-dev, make and linux-headers:

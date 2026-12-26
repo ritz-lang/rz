@@ -57,7 +57,8 @@ import lib.sigframe {
 }
 import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
-import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range }
+import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
+import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
 import lib.rlimit { CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
@@ -84,7 +85,8 @@ import lib.owners {
     OWNERS_TEMP_GUEST_PATH,
 }
 import lib.synth {
-    PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
+    PID_LIMIT, MapRow, Node, NodeClass, PidRecords, SynthFs, SynthHit, TaskView, fd_dirents,
+    pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo,
     write_net_dev, write_stat, write_status, write_uptime,
 }
@@ -165,8 +167,8 @@ import lib.stack {
 }
 import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow {
-    fault_plan, past_eof, pte_private, pte_protect, pte_share, user_leaf, FaultPlan, PTE_COW,
-    PTE_LEAF, PTE_PAST_EOF, PTE_SHARED, PTE_W,
+    discardable, fault_plan, past_eof, pte_private, pte_protect, pte_resolved, pte_share, user_leaf,
+    FaultPlan, PTE_COW, PTE_FILE, PTE_LEAF, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
@@ -281,6 +283,7 @@ struct Task
     sighand: i64            # the slot whose `actions` this task's process uses
     vm: i64
     cwd: PathBuf
+    exe: PathBuf            # the program it runs, as /proc/self/exe names it
     stage: StageState
     write_done: u64         # bytes a waiting write to a host stream has written so far
     net_since: i64          # when a Wait over the mapped exchange began, in ms
@@ -322,6 +325,10 @@ var g_handler: u64
 # The running task's file table: its files owner's, in the task table.
 var g_fds: *FdTable
 var g_host_refs: HostRefs
+# Descriptors sent over a unix stream and not yet received: which message
+# carries each, and the table that keeps them open.
+var g_flights: Flights
+var g_flight_fds: FdTable
 # The running task's break and anonymous mappings: its address space's, in
 # the task table.
 var g_break: *GuestBreak
@@ -336,8 +343,6 @@ var g_words: ExecWords
 var g_space: [120]u8
 var g_times: [32]u8
 var g_tmp: i64
-var g_exe: [GUEST_PATH_CAP]u8
-var g_exe_len: i64
 var g_argc: i64
 # The pipes' buffers and the message queues are in the pool (lib.memplan).
 var g_pipes: *PipeBuf
@@ -359,7 +364,7 @@ var g_refs: *i64
 var g_cache: FileCache
 var g_segs: SegTable
 var g_maps: MapTable
-var g_names: FileNames
+var g_names: *FileNames
 var g_shm: *ShmNames
 var g_hdr: [8192]u8
 var g_cow_used: *u8
@@ -881,7 +886,47 @@ fn release_pipe(id: i64, end: i64) -> bool
         left = g_pipes[id].writers
     if g_pipes[id].readers <= 0 and g_pipes[id].writers <= 0
         g_pipes[id].live = false
+    if end == PIPE_READ and left <= 0
+        abandon_flights(id)
     left <= 0
+
+# Nobody can receive from pipe `id` again: the descriptors sent into it go.
+fn abandon_flights(id: i64)
+    loop
+        match g_flights.abandon(id)
+            Some(fd) => close_flight(fd)
+            None => return
+
+# Close descriptor `fd` of the in-flight table, as its last holder would.
+fn close_flight(fd: i64)
+    match g_flight_fds.close(fd)
+        Ok(plan) =>
+            let _closed: Closed = apply_close(plan)
+        Err(_) => pass
+
+# Read pipe `id` into `dest`, no further than one message that carries
+# descriptors.
+fn read_message(id: i64, dest: [u8]) -> Xfer
+    if g_pipes[id].datagram
+        return g_pipes[id].read_into(dest)
+    g_pipes[id].read_into(dest.to(g_flights.limit(id, g_pipes[id].taken, dest.len)))
+
+# read_message for a call that cannot receive descriptors: those the
+# message carries are closed.
+fn read_bytes(id: i64, dest: [u8]) -> Xfer
+    let at: u64 = g_pipes[id].taken
+    let got: Xfer = read_message(id, dest)
+    match got
+        Moved(_) => close_received(id, at)
+        Block | End | Bad | TooLong => pass
+    got
+
+# Close the descriptors of the message a receive read from `at` in pipe `id`.
+fn close_received(id: i64, at: u64)
+    loop
+        match g_flights.receive(id, at)
+            Some(fd) => close_flight(fd)
+            None => return
 
 fn hold_pipe(id: i64, end: i64)
     if id < 0 or id >= PIPE_SLOTS
@@ -912,6 +957,8 @@ fn apply_close(plan: ClosePlan) -> Closed
         ClosePlan.Local => Closed { rc: 0, last: true }
         ClosePlan.Host(host) =>
             if g_host_refs.release(host)
+                g_reclocks.drop_owner(open_owner(host))
+                wake_retry()
                 return Closed { rc: hypercall(NATIVE_CLOSE, host, 0, 0, 0), last: true }
             Closed { rc: 0, last: false }
         ClosePlan.Socket(id) => Closed { rc: 0, last: drop_sock(id) }
@@ -1024,7 +1071,7 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
         want = tmp.len
     let all: [u8] = @tmp
     let chunk: Span<u8> = all[0..want]
-    match g_pipes[id].read_into(chunk)
+    match read_bytes(id, chunk)
         Xfer.Moved(got) =>
             if got < 0
                 return EFAULT
@@ -1256,7 +1303,7 @@ fn deliver_stat(target: StatTarget, raw: [u8]) -> i64
 
 # Who owns each file of the guest (lib.owners), keyed as g_names keys a
 # file, and who owns a file with no entry: the user the guest started as.
-var g_owners: OwnerTable
+var g_owners: *OwnerTable
 var g_default_owner: Owner
 # Whether end_guest writes the table back: the root is an island's, and
 # its table read whole or was not there yet.
@@ -1308,7 +1355,8 @@ struct DirInfo
     owner: Owner
     perm: u32
 
-# The directory holding g_path[0..n], or the errno its stat gave.
+# The directory holding g_path[0..n]: ENOTDIR when a file is in its place,
+# or the errno its stat gave.
 fn parent_dir(n: i64) -> Result<DirInfo, i64>
     var cut: i64 = n - 1
     while cut > 0 and g_path[cut] != '/'
@@ -1319,6 +1367,8 @@ fn parent_dir(n: i64) -> Result<DirInfo, i64>
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
     if got < 0
         return Err(got)
+    if st.kind != FileKind.Dir
+        return Err(ENOTDIR)
     let key: u64 = g_names.inode(path_ino(parent.as_bytes(), parent.len))
     Ok(DirInfo { owner: owner_of(key), perm: st.perm })
 
@@ -1491,6 +1541,11 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
     var raw: [144]u8 = [0; 144]
     if not write_linux_stat(@raw, stat_class_of(node.class()), None, node.ino(), size, 0, 0)
         return EFAULT
+    match node.file_system()
+        Some(fs) =>
+            let buf: [u8] = @raw
+            put_u64_bytes(buf[0..8], fs.dev())
+        None => pass
     deliver_stat(statbuf, @raw)
 
 # The host stat already checked the path. When it has no inode number,
@@ -1676,16 +1731,15 @@ fn plain_flags(flags: u64) -> u64
 
 # Flags for the kernel open. EISDIR when `flags` ask to write a directory.
 # A directory is opened with O_DIRECTORY so later *at calls can use the fd.
-# O_NOFOLLOW refuses a final symlink with ELOOP, unless O_PATH asks for
-# the link itself. O_CREAT with O_EXCL is left to the host's open, which
-# answers EEXIST for any name that is taken, a symlink included.
+# O_NOFOLLOW refuses a final symlink: ENOTDIR with O_DIRECTORY, else
+# ELOOP, unless O_PATH asks for the link itself. O_CREAT with O_EXCL is
+# left to the host's open, which answers EEXIST for any name that is
+# taken, a symlink included.
 fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
     if (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
         return Ok(plain_flags(flags))
-    if (flags & O_NOFOLLOW) != 0 and (flags & O_PATH) == 0
-        let link: i64 = hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
-        if link == 0 and g_stat.kind == FileKind.Symlink
-            return Err(ELOOP)
+    if (flags & O_NOFOLLOW) != 0 and (flags & (O_PATH | O_DIRECTORY)) != O_PATH and is_link(host)
+        return Err(if (flags & O_DIRECTORY) != 0 then ENOTDIR else ELOOP)
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
         return Ok(plain_flags(flags))
@@ -1797,6 +1851,11 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got == EEXIST
         g_shm.learn(bytes_view(@g_path, n))
+    if got == ENOENT
+        # The host's open says the same of a path below a file.
+        return match parent_dir(n)
+            Ok(_) => got
+            Err(e) => e
     if got < 0
         return got
     if exclusive
@@ -1830,7 +1889,12 @@ fn unmake(host: @PathBuf, fd: i64, refused: i64) -> i64
         return removed
     refused
 
-# Whether the host has a file at `host`.
+# Whether `host` names a symbolic link.
+fn is_link(host: @PathBuf) -> bool
+    host_has(host) and g_stat.kind == FileKind.Symlink
+
+# Whether the host has a file at `host`, whose stat, the link's own, is then
+# in g_stat.
 fn host_has(host: @PathBuf) -> bool
     hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0) == 0
 
@@ -1918,6 +1982,51 @@ fn linux_close(fd: u64) -> i64
             close_slot(slot, plan)
         Err(_) => EBADF
 
+# Where /proc's listing puts its processes, past its fixed entries: pid P
+# is at PID_POS + P.
+const PID_POS: i64 = 1 << 32
+# The processes one getdents call lists, at most.
+const PIDS_LISTED: i64 = 32
+
+# The next processes of /proc's listing, by pid, after the position `pos`.
+fn dents_pids(fd: i64, pos: i64, va: u64, count: u64) -> i64
+    var last: i64 = if pos > PID_POS then pos - PID_POS else 0
+    var pids: [PIDS_LISTED]i64
+    var found: i64 = 0
+    while found < pids.len
+        match process_after(last)
+            Some(pid) =>
+                pids[found] = pid
+                found += 1
+                last = pid
+            None => break
+    if found == 0
+        return 0
+    var raw: [1024]u8 = [0; 1024]
+    let out: [u8] = @raw
+    let room: i64 = if count < (out.len as u64) then count as i64 else out.len
+    let all: [i64] = @pids
+    let told: PidRecords = match pid_dirents(all[0..found], PID_POS, out[0..room])
+        Ok(records) => records
+        Err(_) => return EINVAL
+    let copied: i64 = copy_to_user_at(va, @raw, 0, told.bytes)
+    if copied < 0
+        return copied
+    g_fds.set_pos(fd, PID_POS + pids[told.count - 1])
+    told.bytes
+
+# The lowest pid of a process above `pid`; a thread is no process.
+fn process_after(pid: i64) -> Option<i64>
+    var best: Option<i64> = None
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Free => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
+                let one: i64 = g_tasks[i].pid
+                if one == g_tasks[i].tgid and one > pid and one < best.unwrap_or(I64_MAX)
+                    best = Some(one)
+    best
+
 fn dents_synth(fd: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
@@ -1939,8 +2048,10 @@ fn dents_synth(fd: i64, va: u64, count: u64) -> i64
         Ok(n) => n
         Err(_) => return EINVAL
     let pos: i64 = g_fds.pos_of(fd)
-    if pos < 0 or pos >= total
+    if pos < 0
         return 0
+    if pos >= total
+        return if node == Node.ProcRoot then dents_pids(fd, pos, va, count) else 0
     let want: i64 = as_count(count)
     var at: i64 = pos
     var outn: i64 = 0
@@ -2009,7 +2120,7 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
     if got <= 0
         return got
     let buf: [u8] = @raw
-    if got > buf.len or not host_dirents(buf[0..got], @g_path, n, @g_names)
+    if got > buf.len or not host_dirents(buf[0..got], @g_path, n, g_names)
         return EINVAL
     let shown: i64 = drop_dirent(buf[0..got], OWNERS_GUEST_PATH.skip(1))
     let left: i64 = drop_dirent(buf[0..shown], OWNERS_TEMP_GUEST_PATH.skip(1))
@@ -2199,11 +2310,11 @@ fn refill_file(
                         z += 1
                 if shared
                     remember(key, gpa, va, page_off, sync)
-        if shared
-            match find_leaf(read_cr3(), va)
-                Some(leaf) =>
-                    pte_store(leaf.table, leaf.slot, leaf.raw | PTE_SHARED)
-                None => return false
+        match find_leaf(read_cr3(), va)
+            Some(leaf) =>
+                let mark: u64 = if shared then PTE_SHARED else PTE_FILE
+                pte_store(leaf.table, leaf.slot, leaf.raw | mark)
+            None => return false
         if left <= PAGE
             return true
         if va > U64_MAX - PAGE or page_off > U64_MAX - PAGE
@@ -2351,7 +2462,7 @@ fn map_memory(start: u64, bytes: u64, file: @&MemoryFile, off: u64, shared: bool
             None => return false
         var raw: u64 = past_eof(leaf.raw)
         if inside
-            raw = if shared then leaf.raw | PTE_SHARED else pte_share(leaf.raw)
+            raw = if shared then leaf.raw | PTE_SHARED else pte_share(leaf.raw) | PTE_FILE
         pte_store(leaf.table, leaf.slot, raw)
         invlpg(va)
     true
@@ -2479,7 +2590,7 @@ fn ring_io(sqe: [u8]) -> i64
         let id: i64 = g_fds.pipe_id(fd_slot(source))
         var consumed: [256]u8
         let buf: [u8] = @consumed
-        match g_pipes[id].read_into(buf.to(moved))
+        match read_bytes(id, buf.to(moved))
             Moved(n) => return n
             _ => return EINVAL
     if op != 22 and op != 23 and op != 1 and op != 2
@@ -3190,7 +3301,7 @@ fn readlink_at(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     if bufsiz < (raw.len as u64)
         cap = bufsiz as i64
     let path: StrView = bytes_view(@g_path, n)
-    let exe: StrView = bytes_view(@g_exe, g_exe_len)
+    let exe: StrView = g_tasks[g_cur].exe.view()
     let all: [u8] = @raw
     let dest: Span<u8> = all[0..cap]
     let wrote: i64 = match proc_self_fd(path)
@@ -3616,18 +3727,35 @@ fn linux_linkat(olddir: u64, old_va: u64, newdir: u64, new_va: u64, flags: u64) 
     let _flags: u64 = flags
     two_names(NATIVE_LINK, olddir, old_va, newdir, new_va)
 
-# The modification time. A null path is not a file here. The directory fd
-# is resolved first, and the kernel call is made against the cwd.
+# The modification time. The directory fd is resolved first, and the
+# kernel call is made against the cwd.
 fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
     if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
         return EINVAL
     if path_va == 0
-        return EINVAL
+        return if flags == 0 then linux_futimens(dirfd, times_va) else EINVAL
     let n: i64 = resolve_user(dirfd, path_va)
     if n < 0
         return n
     if n == 0
         return ENOENT
+    set_times(n, times_va, flags)
+
+# The times of the open file `fd`: a host file's, by the path it was opened
+# as. Nothing keeps those of a pipe, a socket or a synthesized file.
+fn linux_futimens(fd: u64, times_va: u64) -> i64
+    if ((fd as i32) as i64) == AT_FDCWD
+        return EFAULT
+    match g_fds.kind_of(fd_slot(fd))
+        FdKind.Empty => EBADF
+        FdKind.Host =>
+            let n: i64 = path_of_fd(fd as i64, @g_path)
+            if n < 0 then n else set_times(n, times_va, 0)
+        FdKind.Stdio | FdKind.Pipe | FdKind.Synth => 0
+        FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
+
+# Give the file at g_path[0..n] the times at `times_va`, now when null.
+fn set_times(n: i64, times_va: u64, flags: u64) -> i64
     var host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
@@ -3660,7 +3788,11 @@ fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
             put_timespec(@g_times, 0, now)
         put_timespec(@g_times, 16, now)
         times_at = @g_times[0] as i64
-    let rc: i64 = hypercall(NATIVE_UTIMENSAT, @host.bytes[0] as i64, host.len + 1, times_at, flag_n)
+    var rc: i64 = hypercall(NATIVE_UTIMENSAT, @host.bytes[0] as i64, host.len + 1, times_at, flag_n)
+    if rc == EISDIR
+        # The host keeps no modification time for a directory, so there is
+        # none to set; Linux never refuses one.
+        rc = 0
     if rc == 0
         match stamp
             Some(ns) => g_names.touch(g_names.inode(path_ino(@g_path, n)), ns)
@@ -3706,11 +3838,11 @@ fn linux_chmod_at(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
         if (flags & AT_EMPTY_PATH) != 0
             return linux_fchmod(dirfd, mode)
         return ENOENT
-    if (flags & AT_SYMLINK_NOFOLLOW) != 0
-        return EOPNOTSUPP
-    var host: PathBuf = match host_of(n)
+    let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
+    if (flags & AT_SYMLINK_NOFOLLOW) != 0 and is_link(@host)
+        return EOPNOTSUPP
     let allowed: i64 = may_chmod(n, true)
     if allowed < 0
         return allowed
@@ -3803,25 +3935,29 @@ fn linux_fstatfs(fd: u64, va: u64) -> i64
         Err(_) => return EFAULT
     statfs_copied(n, va)
 
+# A synthesized file system holds no blocks.
+fn synth_statfs(fs: SynthFs, va: u64) -> i64
+    var raw: [120]u8 = [0; 120]
+    let out: [u8] = @raw
+    put_u64_bytes(out[0..8], fs.magic())
+    put_u64_bytes(out[8..16], PAGE)
+    put_u64_bytes(out[64..72], 255)
+    put_u64_bytes(out[72..80], PAGE)
+    copy_to_user_at(va, out, 0, STATFS_BYTES)
+
 # Both statfs forms resolve through the guest root before the host sees the path.
 fn statfs_copied(n: i64, va: u64) -> i64
     if n < 0
         return n
     if n == 0
         return ENOENT
-    let path: StrView = bytes_view(@g_path, n)
-    if path.eq("/proc") or path.starts_with("/proc/")
-        match lookup_path(path)
-            SynthHit.Found(_) =>
-                var raw: [120]u8 = [0; 120]
-                let out: [u8] = @raw
-                put_u64_bytes(out[0..8], 0x9fa0)
-                put_u64_bytes(out[8..16], PAGE)
-                put_u64_bytes(out[64..72], 255)
-                put_u64_bytes(out[72..80], PAGE)
-                return copy_to_user_at(va, out, 0, STATFS_BYTES)
-            SynthHit.Missing => return ENOENT
-            SynthHit.NotSynth => pass
+    match lookup_path(bytes_view(@g_path, n))
+        SynthHit.Found(node) =>
+            match node.file_system()
+                Some(fs) => return synth_statfs(fs, va)
+                None => pass
+        SynthHit.Missing => return ENOENT
+        SynthHit.NotSynth => pass
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
@@ -4036,16 +4172,24 @@ fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
     if cmd == F_SETOWN or cmd == F_GETOWN
         return 0
     if cmd == F_GETLK or cmd == F_SETLK or cmd == F_SETLKW
-        return record_lock(slot, cmd, arg)
+        return record_lock(slot, cmd, arg, self_tgid())
+    if cmd == F_OFD_GETLK or cmd == F_OFD_SETLK or cmd == F_OFD_SETLKW
+        return record_lock(slot, cmd - OFD_FORM, arg, open_owner(g_fds.host_of(slot)))
     EINVAL
 
 const F_GETLK: u64 = 5
 const F_SETLK: u64 = 6
 const F_SETLKW: u64 = 7
+const F_OFD_GETLK: u64 = 36
+const F_OFD_SETLK: u64 = 37
+const F_OFD_SETLKW: u64 = 38
+# From a process's lock command to the same one for an open of the file.
+const OFD_FORM: u64 = F_OFD_GETLK - F_GETLK
 const F_RDLCK: i64 = 0
 const F_WRLCK: i64 = 1
 const F_UNLCK: i64 = 2
 const FLOCK_STRUCT_BYTES: i64 = 32
+const FLOCK_PID: i64 = 24
 
 # The inode a record lock on host file `slot` names, or None for any
 # other descriptor.
@@ -4083,15 +4227,18 @@ fn lock_base(slot: i64, whence: i64) -> Result<u64, i64>
         return Err(if end < 0 then end else back)
     Ok(end as u64)
 
-# F_GETLK, F_SETLK and F_SETLKW: POSIX record locks on a host file. A
-# blocked F_SETLKW waits and runs again when a lock is released.
-fn record_lock(slot: i64, cmd: u64, va: u64) -> i64
+# F_GETLK, F_SETLK and F_SETLKW, and their F_OFD_ forms, on a host file for
+# `owner` (lib.reclock). A blocked F_SETLKW waits and runs again when a lock
+# is released. An open's lock names no process, so its l_pid must be 0.
+fn record_lock(slot: i64, cmd: u64, va: u64, owner: i64) -> i64
     let file: u64 = match file_key(slot)
         Some(key) => key
         None => return EINVAL
     var raw: [FLOCK_STRUCT_BYTES]u8 = [0; FLOCK_STRUCT_BYTES]
     if copy_from_user(va, @raw, raw.len) < 0
         return EFAULT
+    if owner < 0 and i32_at(@raw, FLOCK_PID) != 0
+        return EINVAL
     let kind: i64 = i16_at(@raw, 0)
     let base: u64 = match lock_base(slot, i16_at(@raw, 2))
         Ok(b) => b
@@ -4099,7 +4246,6 @@ fn record_lock(slot: i64, cmd: u64, va: u64) -> i64
     let span: (u64, u64) = match lock_range(base, u64_at(@raw, 8) as i64, u64_at(@raw, 16) as i64)
         Some(r) => r
         None => return EINVAL
-    let owner: i64 = self_tgid()
     let access: i64 = g_fds.access_bits(slot)
     if kind == F_UNLCK
         if cmd == F_GETLK
@@ -4141,7 +4287,7 @@ fn report_lock(va: u64, raw: [u8], held: Option<RecordLock>) -> i64
             put_i16(raw, 2, SEEK_SET)
             put_u64_bytes(raw[8..16], l.start)
             put_u64_bytes(raw[16..24], if l.end == TO_END then 0 else l.end - l.start)
-            put_i32(raw, 24, l.owner)
+            put_i32(raw, FLOCK_PID, if l.owner < 0 then -1 else l.owner)
     copy_to_user_at(va, raw, 0, FLOCK_STRUCT_BYTES)
 
 fn linux_flock(fd: u64, bits: u64) -> i64
@@ -4904,7 +5050,7 @@ fn fix_fault(va: u64) -> bool
                 FaultPlan.Present => true
                 FaultPlan.Absent => false
                 FaultPlan.Unprotect =>
-                    pte_store(leaf.table, leaf.slot, pte_private(gpa))
+                    pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, gpa))
                     invlpg(va)
                     true
                 FaultPlan.Copy =>
@@ -4917,7 +5063,7 @@ fn fix_fault(va: u64) -> bool
                     let new_idx: i64 = ref_slot(fresh)
                     if new_idx >= 0
                         g_refs[new_idx] = 1
-                    pte_store(leaf.table, leaf.slot, pte_private(fresh))
+                    pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, fresh))
                     invlpg(va)
                     true
 
@@ -6733,6 +6879,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
             g_tasks[g_cur].regs.rax = pid as u64
     g_tasks[child].regs = regs
     g_tasks[child].cwd = g_tasks[g_cur].cwd
+    g_tasks[child].exe = g_tasks[g_cur].exe
     copy_handlers(child, g_cur)
     inherit(child, g_cur)
     set_kind(child, RunKind.Ready)
@@ -6846,15 +6993,6 @@ fn still_blocks(slot: i64) -> bool
         WaitPick.Ready(_) => false
         WaitPick.NoChild => false
 
-fn remember_exe(n: i64)
-    if n < 0 or n > g_exe.len or n > g_path.len
-        return
-    var i: i64 = 0
-    while i < n
-        g_exe[i] = g_path[i]
-        i += 1
-    g_exe_len = n
-
 fn path_is(n: i64, text: StrView) -> bool
     if n != text.len
         return false
@@ -6954,12 +7092,11 @@ fn arm_exec(entry: u64, sp: u64)
     g_tasks[g_cur].fs_base = 0
     load_fs_base(0)
 
+# An exec that failed after the old image went: there is no program to
+# return to, so the process dies, as on Linux.
 fn fail_exec() -> i64
     if task_ok(g_cur)
-        g_tasks[g_cur].status = status_exited(127)
-        set_kind(g_cur, RunKind.Zombie)
-        g_tasks[g_cur].retry = false
-        wake_parent(g_cur)
+        kill_task(g_cur, SIGKILL_NUM)
     0
 
 # The new image's initial stack, g_words on it, in the top pages
@@ -7032,34 +7169,61 @@ fn open_program(path: StrView) -> Result<Program, i64>
         return Err(ENOENT)
     Ok(program)
 
-# `image`, read from `program`, and the interpreter it names, in private
-# pages under `cr3`.
-fn load_program(cr3: u64, program: @Program, image: @Image, brk_floor: u64) -> Option<Planted>
+# The interpreter `image` of `program` names, open, or None when it names
+# none. ENOEXEC for a name that is no path, else why it does not open.
+fn named_interp(program: @Program, image: @Image) -> Result<Option<Program>, i64>
+    if image.interp_len <= 1
+        return Ok(None)
+    var name: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+    let store: [u8] = @name
+    if image.interp_len > (store.len as u64)
+        return Err(ENOEXEC)
+    let at: i64 = match fits_i64(image.interp_off)
+        Some(off) => off
+        None => return Err(ENOEXEC)
+    if hypercall(NATIVE_LSEEK, program.fd, at, SEEK_SET, 0) < 0
+        return Err(EIO)
+    if not read_exact(program.fd, @name[0] as u64, image.interp_len)
+        return Err(EIO)
+    Ok(Some(open_interp(store[0..(image.interp_len as i64)])?))
+
+# `image`, read from `program`, and `interp`, the interpreter it names, in
+# private pages under `cr3`.
+fn load_program(
+    cr3: u64, program: @Program, image: @Image, interp: Option<Program>, brk_floor: u64
+) -> Option<Planted>
     for s in 0..image.loads
         let seg = image.segs[s]
         if not place_seg_fd(cr3, program.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
-    if image.interp_len <= 1
-        return Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
-    var name: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-    let store: [u8] = @name
-    if image.interp_len > (store.len as u64)
-        return None
-    let at: i64 = fits_i64(image.interp_off)?
-    if hypercall(NATIVE_LSEEK, program.fd, at, SEEK_SET, 0) < 0
-        return None
-    if not read_exact(program.fd, @name[0] as u64, image.interp_len)
-        return None
-    let interp: Program = open_interp(store[0..(image.interp_len as i64)])?
-    place_interp(cr3, @interp, round_up_page(brk_floor))
+    match interp
+        Some(found) => place_interp(cr3, @found, round_up_page(brk_floor))
+        None => Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
 
-fn commit_image(program: @Program, image: Image) -> i64
+# The address space an image's loads take, in whole pages.
+fn image_bytes(image: @Image) -> u64
+    var bytes: u64 = 0
+    for s in 0..image.loads
+        let seg = image.segs[s]
+        bytes += round_up_page(seg.vaddr + seg.memsz) - (seg.vaddr & PTE_ADDR)
+    bytes
+
+# Replace the running task's memory with `program`, whose file is `exe` and
+# whose layout is `image`. An errno before that point leaves the task as it
+# was; past it a failure kills the task.
+fn commit_image(program: @Program, exe: @PathBuf, image: Image) -> i64
     match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
         Err(_) => return EINVAL
     let brk_floor: u64 = match image.program_break()
         Some(b) => b
         None => return EINVAL
+    let interp: Option<Program> = match named_interp(program, @image)
+        Ok(found) => found
+        Err(e) => return e
+    if not g_tasks[g_cur].limits.allows_space(image_bytes(@image))
+        # Linux finds this with the old image already gone.
+        return fail_exec()
     var cr3: u64 = read_cr3()
     let borrowed: bool = g_tasks[g_cur].vfork_parent.is_some()
     if borrowed
@@ -7076,7 +7240,7 @@ fn commit_image(program: @Program, image: Image) -> i64
         drop_level(cr3 & PTE_ADDR, 0)
         tables_changed()
         seat_supervisor(PT_GPA, cr3)
-    let planted: Planted = match load_program(cr3, program, @image, brk_floor)
+    let planted: Planted = match load_program(cr3, program, @image, interp, brk_floor)
         Some(placed) => placed
         None => return fail_exec()
     if not map_stack_top(cr3)
@@ -7092,7 +7256,8 @@ fn commit_image(program: @Program, image: Image) -> i64
     start_memory(planted.brk)
     clear_handlers()
     if task_ok(g_cur)
-        g_tasks[g_cur].persona.name_from_path(bytes_view(@g_exe, g_exe_len))
+        g_tasks[g_cur].persona.name_from_path(exe.view())
+        g_tasks[g_cur].exe = *exe
     arm_exec(planted.entry, sp)
     if borrowed
         move_on_exec()
@@ -7161,6 +7326,20 @@ fn read_exec_strings(vec_va: u64) -> i64
             return EFAULT
         slot += 8
 
+# Whether g_path[0..n] names a directory, past a final link.
+fn is_directory(n: i64) -> bool
+    match lookup_path(bytes_view(@g_path, n))
+        SynthHit.Missing => false
+        SynthHit.Found(node) => stat_class_of(node.class()) == StatClass.Dir
+        SynthHit.NotSynth =>
+            match host_of(n)
+                Ok(host) =>
+                    var st: Stat
+                    let at: i64 = @host.bytes[0] as i64
+                    let got: i64 = hypercall(NATIVE_STAT, at, host.len, @st as i64, 0)
+                    got == 0 and st.kind == FileKind.Dir
+                Err(_) => false
+
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let n: i64 = match guest_user_path(path_va)
         Ok(p) => keep_path(@p)
@@ -7179,13 +7358,15 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
         return env_read
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
-        for i in 0..g_exe_len
-            g_path[i] = g_exe[i]
-        exe_n = g_exe_len
+        exe_n = keep_path(@g_tasks[g_cur].exe)
+        if exe_n < 0
+            return exe_n
     else
         let runnable: i64 = access_copied(n, X_OK, AT_EACCESS)
         if runnable < 0
             return runnable
+        if is_directory(n)
+            return EACCES
     var program: Program = match open_program(bytes_view(@g_path, exe_n))
         Ok(p) => p
         Err(e) => return e
@@ -7208,14 +7389,16 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
         let lead: [1]StrView = [bytes_view(@g_path, exe_n)]
         if not g_words.splice_front(0, @lead)
             return E2BIG
-    remember_exe(exe_n)
+    let exe: PathBuf = match PathBuf.from(bytes_view(@g_path, exe_n))
+        Ok(kept) => kept
+        Err(_) => return ENAMETOOLONG
     let bias: u64 = match load_bias(program.head(), program.file_len, USER_LO)
         Some(b) => b
         None => return EINVAL
     let image: Image = match plan_with(program.head(), program.file_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    commit_image(@program, image)
+    commit_image(@program, @exe, image)
 
 # Put the argument words a `#!` script runs with in g_words, as Linux
 # builds them: the interpreter, its argument if the line has one, the
@@ -7290,7 +7473,7 @@ fn ioctl_tty(request: u64, arg: u64) -> i64
         return 0
     EINVAL
 
-fn boot_task()
+fn boot_task(exe: @PathBuf)
     g_cur = 0
     g_next_pid = 2
     g_fg = 1
@@ -7331,7 +7514,8 @@ fn boot_task()
     g_tasks[0].umask = UMASK_USUAL
     g_tasks[0].creds = Creds.of(SESSION_UID as u32, SESSION_UID as u32)
     g_tasks[0].persona = Persona.new()
-    g_tasks[0].persona.name_from_path(bytes_view(@g_exe, g_exe_len))
+    g_tasks[0].persona.name_from_path(exe.view())
+    g_tasks[0].exe = *exe
     termios_init()
     note_span(USER_LO, USER_HI)
     note_span(STACK_LO, STACK_HI)
@@ -7884,6 +8068,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].anon = *g_anon
             g_tasks[child].regs = regs
             g_tasks[child].cwd = g_tasks[g_cur].cwd
+            g_tasks[child].exe = g_tasks[g_cur].exe
             copy_handlers(child, g_cur)
             inherit(child, g_cur)
             g_tasks[child].altstack = AltStack.none()
@@ -8757,6 +8942,8 @@ struct MsgHdr
     namelen: u64
     iov: u64
     iovlen: u64
+    control: u64
+    controllen: u64
 
 # What a poll entry wants of a socket.
 struct PollSock
@@ -8771,6 +8958,14 @@ const MSG_PEEK: u64 = 0x2
 const MSG_TRUNC: u64 = 0x20
 const MSG_DONTWAIT: u64 = 0x40
 const MSG_NOSIGNAL: u64 = 0x4000
+const MSG_CTRUNC: u64 = 0x8
+const MSG_CMSG_CLOEXEC: u64 = 0x40000000
+const CMSG_HEADER: u64 = 16             # struct cmsghdr: its length, level and type
+const CMSG_ALIGN: u64 = 8
+const CONTROL_MAX: u64 = 4096
+const SCM_RIGHTS: i64 = 1
+const SCM_CREDENTIALS: i64 = 2
+const ETOOMANYREFS: i64 = -109
 const O_RDONLY_FLAG: i64 = 0
 const O_WRONLY_FLAG: i64 = 1
 const O_RDWR_FLAG: i64 = 2
@@ -8787,6 +8982,7 @@ const MSG_NAME: i64 = 0
 const MSG_NAMELEN: i64 = 8
 const MSG_IOV: i64 = 16
 const MSG_IOVLEN: i64 = 24
+const MSG_CONTROL: i64 = 32
 const MSG_CONTROLLEN: i64 = 40
 const MSG_FLAGS: i64 = 48
 const NAMELEN_MASK: u64 = 0xFFFFFFFF
@@ -9233,7 +9429,7 @@ fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
     let pipe: i64 = match stream.input
         Some(p) => p
         None => return 0
-    match g_pipes[pipe].read_into(buf.to(want))
+    match read_bytes(pipe, buf.to(want))
         Moved(n) =>
             wake_retry()
             let copied: i64 = scatter(dst, buf, n)
@@ -9241,6 +9437,221 @@ fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
         End => 0
         Block => tee_block(if nowait then SPLICE_F_NONBLOCK else 0)
         Bad | TooLong => EBADF
+
+# The pipes a unix socket's descriptor receives from and sends into; None for
+# an end that is shut down.
+struct UnixEnds
+    input: Option<i64>
+    output: Option<i64>
+    nonblock: bool
+
+# The ends of `fd` when it is one of a socketpair.
+fn pair_ends(fd: u64) -> Option<UnixEnds>
+    let slot: i64 = fd_slot(fd)
+    let out: i64 = g_fds.pipe_out(slot)?
+    let input: i64 = g_fds.pipe_id(slot)
+    Some(UnixEnds { input: Some(input), output: Some(out), nonblock: pipe_nonblock(slot) })
+
+# The ends of `fd` when it is one of a socketpair or a connected unix stream.
+fn unix_ends(fd: u64) -> Option<UnixEnds>
+    match pair_ends(fd)
+        Some(ends) => return Some(ends)
+        None => pass
+    let id: i64 = g_fds.sock_of(fd_slot(fd))?
+    if not g_socks.is_unix(id)
+        return None
+    let stream: LoopStream = g_loopback[id].stream?
+    Some(UnixEnds { input: stream.input, output: stream.output, nonblock: g_socks.nonblock_of(id) })
+
+# Send `src` into `ends`, with the descriptors the control messages at
+# `control` name. A send with no bytes on a stream sends nothing, them
+# included.
+fn unix_send(ends: UnixEnds, src: UserBuf, flags: u64, control: u64, controllen: u64) -> i64
+    let pipe: i64 = ends.output.unwrap_or(-1)
+    if pipe < 0 or g_pipes[pipe].readers <= 0
+        if (flags & MSG_NOSIGNAL) == 0
+            apply_sig(g_cur, SIGPIPE_NUM)
+        return EPIPE
+    let size: u64 = match user_len(src)
+        Ok(n) => n
+        Err(e) => return e
+    if g_pipes[pipe].datagram and size > PIPE_CAP as u64
+        return EMSGSIZE
+    if size == 0 and not g_pipes[pipe].datagram
+        return 0
+    var data: [4096]u8
+    let buf: [u8] = @data
+    let n: i64 = gather(src, buf)
+    if n < 0
+        return n
+    var lent: [FLIGHT_CAP]i64 = [0; FLIGHT_CAP]
+    let count: i64 = match lend_descriptors(control, controllen, @lent)
+        Ok(c) => c
+        Err(e) => return e
+    let nowait: bool = ends.nonblock or (flags & MSG_DONTWAIT) != 0
+    let wrote: i64 = write_pipe_bytes(pipe, buf.to(n), if nowait then SPLICE_F_NONBLOCK else 0)
+    if wrote <= 0
+        return_lent(@lent, count)
+        return wrote
+    let end: u64 = g_pipes[pipe].taken + (g_pipes[pipe].len as u64)
+    for i in 0..count
+        if not g_flights.send(pipe, end - (wrote as u64), end, lent[i])
+            unreachable("lend_descriptors checked the room")
+    wrote
+
+# Copy the caller's descriptors that the SCM_RIGHTS messages at `control`
+# name into the in-flight table, their slots there into `lent`. How many, or
+# an errno with none copied.
+fn lend_descriptors(control: u64, controllen: u64, lent: [i64]) -> Result<i64, i64>
+    if control == 0 or controllen == 0
+        return Ok(0)
+    if controllen > CONTROL_MAX
+        return Err(EINVAL)
+    if checked_add(control, controllen).is_none()
+        return Err(EFAULT)
+    var count: i64 = 0
+    var at: u64 = 0
+    while at < controllen and controllen - at >= CMSG_HEADER
+        let size: u64 = match lend_message(control + at, controllen - at, lent, @&count)
+            Ok(bytes) => bytes
+            Err(e) =>
+                return_lent(lent, count)
+                return Err(e)
+        at += (size + CMSG_ALIGN - 1) & ~(CMSG_ALIGN - 1)
+    Ok(count)
+
+# One control message of lend_descriptors, at `va` with `left` bytes to the
+# end of them all. Its length.
+fn lend_message(va: u64, left: u64, lent: [i64], count: @&i64) -> Result<u64, i64>
+    var raw: [16]u8 = [0; 16]
+    if copy_from_user(va, @raw, raw.len) < 0
+        return Err(EFAULT)
+    let size: u64 = u64_at(@raw, 0)
+    if size < CMSG_HEADER or size > left or i32_at(@raw, 8) != (SOL_SOCKET as i64)
+        return Err(EINVAL)
+    let kind: i64 = i32_at(@raw, 12)
+    if kind == SCM_CREDENTIALS
+        return Ok(size)
+    let fds: i64 = ((size - CMSG_HEADER) / (INT_BYTES as u64)) as i64
+    if kind != SCM_RIGHTS or fds > MESSAGE_FDS_MAX
+        return Err(EINVAL)
+    for i in 0..fds
+        if *count >= g_flights.room()
+            return Err(ETOOMANYREFS)
+        let fd: i64 = read_user_int(va + CMSG_HEADER + (i * INT_BYTES) as u64)?
+        match g_flight_fds.dup_across(g_fds, fd)
+            Ok(slot) =>
+                hold_fd_pipes(g_fds, fd)
+                hold_host_of(fd)
+                lent[*count] = slot
+                *count += 1
+            Err(fail) => return Err(fd_errno(fail))
+    Ok(size)
+
+fn return_lent(lent: [i64], count: i64)
+    for i in 0..count
+        close_flight(lent[i])
+
+# What a receive did with the descriptors of its message: the control bytes
+# written, and whether some did not fit.
+struct Delivery
+    used: u64
+    cut: bool
+
+# recvmsg(2) on `ends`. The descriptors its message carries go into the
+# caller's table and their numbers into its control buffer; those that do
+# not fit are closed, with MSG_CTRUNC. A peek leaves them where they are.
+fn unix_recvmsg(ends: UnixEnds, msg: @MsgHdr, msg_va: u64, flags: u64) -> i64
+    let dst: UserBuf = UserBuf.Vec(msg.iov, msg.iovlen)
+    let peek: bool = (flags & MSG_PEEK) != 0
+    let pipe: i64 = ends.input.unwrap_or(-1)
+    let at: u64 = if pipe < 0 then 0 else g_pipes[pipe].taken
+    let got: i64 = unix_receive(ends, dst, flags)
+    if got < 0 or g_yield
+        return got
+    var done: Delivery = Delivery { used: 0, cut: false }
+    if got > 0 and not peek
+        match deliver_descriptors(pipe, at, msg, (flags & MSG_CMSG_CLOEXEC) != 0)
+            Ok(d) => done = d
+            Err(e) => return e
+    if msg.name != 0 and store_user_i32(msg_va + (MSG_NAMELEN as u64), 0) < 0
+        return EFAULT
+    if store_user_u64(msg_va + (MSG_CONTROLLEN as u64), done.used) < 0
+        return EFAULT
+    if store_user_i32(msg_va + (MSG_FLAGS as u64), if done.cut then MSG_CTRUNC as i64 else 0) < 0
+        return EFAULT
+    got
+
+# Bytes from `ends` into `dst`, no further than one message that carries
+# descriptors. The caller takes or closes those, unless this fails.
+fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
+    let size: u64 = match user_len(dst)
+        Ok(n) => n
+        Err(e) => return e
+    let pipe: i64 = ends.input.unwrap_or(-1)
+    if pipe < 0 or size == 0
+        return 0
+    var data: [4096]u8
+    let all: [u8] = @data
+    let buf: [u8] = all.to(if size > PIPE_CAP as u64 then PIPE_CAP else size as i64)
+    let peek: bool = (flags & MSG_PEEK) != 0
+    let nowait: bool = ends.nonblock or (flags & MSG_DONTWAIT) != 0
+    let at: u64 = g_pipes[pipe].taken
+    let got: Xfer = if peek then g_pipes[pipe].peek(buf) else read_message(pipe, buf)
+    match got
+        Moved(n) =>
+            wake_retry()
+            let copied: i64 = scatter(dst, buf, n)
+            if copied >= 0
+                return n
+            if not peek
+                close_received(pipe, at)
+            copied
+        End => 0
+        Block => tee_block(if nowait then SPLICE_F_NONBLOCK else 0)
+        Bad | TooLong => EBADF
+
+fn deliver_descriptors(pipe: i64, at: u64, msg: @MsgHdr, cloexec: bool) -> Result<Delivery, i64>
+    let whole: bool = checked_add(msg.control, msg.controllen).is_some()
+    let room: u64 = if msg.control == 0 or not whole or msg.controllen < CMSG_HEADER
+        0
+    else
+        (msg.controllen - CMSG_HEADER) / (INT_BYTES as u64)
+    var count: u64 = 0
+    var cut: bool = false
+    var faulted: bool = false
+    loop
+        let sent: i64 = match g_flights.receive(pipe, at)
+            Some(fd) => fd
+            None => break
+        if count >= room
+            close_flight(sent)
+            cut = true
+            continue
+        match g_fds.dup_across(@g_flight_fds, sent)
+            Ok(fd) =>
+                # The in-flight slot's references are the new slot's now.
+                let _moved: Result<ClosePlan, FdFail> = g_flight_fds.close(sent)
+                g_fds.set_cloexec(fd, cloexec)
+                if store_user_i32(msg.control + CMSG_HEADER + count * (INT_BYTES as u64), fd) < 0
+                    faulted = true
+                count += 1
+            Err(_) =>
+                close_flight(sent)
+                cut = true
+    if faulted
+        return Err(EFAULT)
+    if count == 0
+        return Ok(Delivery { used: 0, cut: cut })
+    let size: u64 = CMSG_HEADER + count * (INT_BYTES as u64)
+    var head: [16]u8 = [0; 16]
+    put_u64_bytes(@head, size)
+    put_i32(@head, 8, SOL_SOCKET as i64)
+    put_i32(@head, 12, SCM_RIGHTS)
+    if copy_to_user_at(msg.control, @head, 0, head.len) < 0
+        return Err(EFAULT)
+    let padded: u64 = (size + CMSG_ALIGN - 1) & ~(CMSG_ALIGN - 1)
+    Ok(Delivery { used: if padded < msg.controllen then padded else msg.controllen, cut: cut })
 
 # True for a datagram socket bound to a loopback address, or V6ONLY: its
 # datagrams come through its inbox, never the host.
@@ -9736,6 +10147,8 @@ fn read_msghdr(va: u64) -> Result<MsgHdr, i64>
         namelen: u64_at(@raw, MSG_NAMELEN) & NAMELEN_MASK,
         iov: u64_at(@raw, MSG_IOV),
         iovlen: u64_at(@raw, MSG_IOVLEN),
+        control: u64_at(@raw, MSG_CONTROL),
+        controllen: u64_at(@raw, MSG_CONTROLLEN),
     })
 
 # socket(). When every id is taken but some wait only for the host's close,
@@ -10185,6 +10598,12 @@ fn limit_ms(timeout_ns: Option<u64>) -> u64
         None => WAIT_NO_LIMIT
 
 fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: u64) -> i64
+    match pair_ends(fd)
+        Some(ends) =>
+            if addr_va != 0
+                return EISCONN
+            return unix_send(ends, UserBuf.Flat(va, len), flags, 0, 0)
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
@@ -10196,12 +10615,37 @@ fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: 
     sock_send(id, UserBuf.Flat(va, len), dest, flags)
 
 fn linux_recvfrom(fd: u64, va: u64, len: u64, flags: u64, from_va: u64, from_len_va: u64) -> i64
+    match pair_ends(fd)
+        Some(ends) =>
+            let named: u64 = if from_va != 0 then from_len_va else 0
+            return pair_recvfrom(ends, UserBuf.Flat(va, len), flags, named)
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
     sock_recv(id, UserBuf.Flat(va, len), flags, from_va, from_len_va)
 
+# recvfrom(2) on a socketpair end, whose peer has no address: its length at
+# `from_len_va`, unless that is 0, is 0.
+fn pair_recvfrom(ends: UnixEnds, dst: UserBuf, flags: u64, from_len_va: u64) -> i64
+    let pipe: i64 = ends.input.unwrap_or(-1)
+    let at: u64 = if pipe < 0 then 0 else g_pipes[pipe].taken
+    let got: i64 = unix_receive(ends, dst, flags)
+    if got < 0 or g_yield
+        return got
+    if got > 0 and (flags & MSG_PEEK) == 0
+        close_received(pipe, at)
+    if from_len_va != 0 and store_user_i32(from_len_va, 0) < 0
+        return EFAULT
+    got
+
 fn linux_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64
+    match unix_ends(fd)
+        Some(ends) =>
+            match read_msghdr(msg_va)
+                Ok(m) => return unix_send(ends, UserBuf.Vec(m.iov, m.iovlen), flags, m.control, m.controllen)
+                Err(e) => return e
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
@@ -10216,6 +10660,12 @@ fn linux_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64
     sock_send(id, UserBuf.Vec(msg.iov, msg.iovlen), dest, flags)
 
 fn linux_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64
+    match unix_ends(fd)
+        Some(ends) =>
+            match read_msghdr(msg_va)
+                Ok(m) => return unix_recvmsg(ends, @m, msg_va, flags)
+                Err(e) => return e
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
@@ -11015,7 +11465,7 @@ fn render(node: Node, slot: i64) -> i64
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
-                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => unreachable("fixed text renders above")
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => unreachable("fixed text renders above")
                 ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -11062,7 +11512,7 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => read_rendered(fd, node, va, count)
-        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
         ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -11076,7 +11526,7 @@ fn write_synth(fd: i64, count: u64) -> i64
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => EBADF
-                ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
                 ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -11110,12 +11560,12 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
         DevStderr => linux_dup(2)
         DevPtmx => ENODEV
         ProcExe =>
-            let kept: i64 = take_bytes(@g_exe, g_exe_len, @g_path)
+            let kept: i64 = keep_path(@g_tasks[g_cur].exe)
             if kept <= 0
                 return ENOENT
             host_open(kept, flags, mode)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => install_node(node, n)
-        ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
         ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
@@ -12823,8 +13273,10 @@ fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
     total
 
 # madvise: every advice is a hint lxk may ignore, except MADV_DONTNEED on
-# a private mapping, which gives its pages back: the next touch reads
-# zeros. A shared page keeps its contents. A range that is not all
+# a private anonymous mapping, which gives its pages back: the next touch
+# reads zeros. A shared page and a file's keep their contents. Linux would
+# also undo a private mapping's own changes to a file's page; lxk keeps
+# them. A range that is not all
 # mapped is ENOMEM, as on Linux.
 fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
     if (addr & PAGE_MASK) != 0 or advice > MADV_LAST
@@ -12843,7 +13295,7 @@ fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
         let va: u64 = addr + (page as u64) * PAGE
         match find_leaf(cr3, va)
             Some(leaf) =>
-                if user_leaf(leaf.raw) and (leaf.raw & PTE_SHARED) == 0
+                if discardable(leaf.raw)
                     pte_store(leaf.table, leaf.slot, 0)
                     invlpg(va)
                     drop_user_page(leaf.raw)
@@ -13687,15 +14139,13 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
     zero_span(vaddr + filesz, vaddr + memsz)
     true
 
-# The interpreter whose NUL-terminated path is `name`. None when the path
-# is empty or not terminated, or the file does not open.
-fn open_interp(name: [u8]) -> Option<Program>
+# The interpreter whose NUL-terminated path is `name`. ENOEXEC when the path
+# is empty or not terminated, else why the file does not open.
+fn open_interp(name: [u8]) -> Result<Program, i64>
     let n: i64 = name.len - 1
     if n < 1 or name[n] != 0
-        return None
-    match open_program(bytes_view(name, n))
-        Ok(program) => Some(program)
-        Err(_) => None
+        return Err(ENOEXEC)
+    open_program(bytes_view(name, n))
 
 # Where the interpreter was planted. `base` is the address of its vaddr 0.
 struct Planted
@@ -13766,11 +14216,15 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_flock = FlockTable.over(span_from_ptr<FlockRow>(plan.flock_gpa as *FlockRow, FLOCK_ROWS))
     g_loopback = span_from_ptr<LoopSock>(plan.loop_gpa as *LoopSock, SOCK_CAP)
     g_shm = plan.shm_gpa as *ShmNames
+    g_names = plan.names_gpa as *FileNames
+    g_owners = plan.owners_gpa as *OwnerTable
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
     let taken: Span<bool> = Span<bool> { ptr: plan.fd_map_gpa as *bool, len: plan.fd_chunks }
     g_fd_chunks = FdChunks.over(store, taken)
+    g_flights = Flights.empty()
+    g_flight_fds = FdTable.over(g_fd_chunks)
     for slot in 0..plan.tasks
         g_tasks[slot].fds = FdTable.over(g_fd_chunks)
     true
@@ -13806,7 +14260,9 @@ fn adopt_binds(setup_page: Span<u8>) -> bool
 # The first image and its interpreter in the boot tables. One that lies
 # inside the user window comes from `file`, the staged bytes, into identity
 # pages; a larger one is read from the host's file into private pages.
-fn boot_image(tables: @&Tables, file: [u8], file_len: u64, image: @Image, brk_floor: u64) -> Option<Planted>
+fn boot_image(
+    tables: @&Tables, exe: @PathBuf, file: [u8], file_len: u64, image: @Image, brk_floor: u64
+) -> Option<Planted>
     let small: bool = match image.within(USER_LO, USER_HI)
         Ok(_) => file_len <= (file.len as u64)
         Err(_) => false
@@ -13814,8 +14270,11 @@ fn boot_image(tables: @&Tables, file: [u8], file_len: u64, image: @Image, brk_fl
         match image.within(USER_LO, IMAGE_HI)
             Ok(_) => pass
             Err(_) => return None
-        match open_program(bytes_view(@g_exe, g_exe_len))
-            Ok(program) => return load_program(PT_GPA, @program, image, brk_floor)
+        match open_program(exe.view())
+            Ok(program) =>
+                match named_interp(@program, image)
+                    Ok(interp) => return load_program(PT_GPA, @program, image, interp, brk_floor)
+                    Err(_) => return None
             Err(_) => return None
     let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
     for i in 0..image.loads
@@ -13828,8 +14287,9 @@ fn boot_image(tables: @&Tables, file: [u8], file_len: u64, image: @Image, brk_fl
     if image.interp_len <= 1
         return Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
     let at: i64 = image.interp_off as i64
-    let interp: Program = open_interp(file[at..at + (image.interp_len as i64)])?
-    plant_interp(tables, @interp, brk_floor)
+    match open_interp(file[at..at + (image.interp_len as i64)])
+        Ok(interp) => plant_interp(tables, @interp, brk_floor)
+        Err(_) => None
 
 # Unmap the staged first image, whose addresses are a program's from now on.
 fn release_staging() -> bool
@@ -13890,17 +14350,13 @@ fn boot_guest() -> i64
     g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
         Ok(n) => n
         Err(_) => return stop_at(BootStep.Args)
-    match read_launch_path(span_at(ARG_GPA, ARG_BYTES))
+    let exe: PathBuf = match read_launch_path(span_at(ARG_GPA, ARG_BYTES))
         Ok(text) =>
-            if text.len > g_exe.len
-                return stop_at(BootStep.Launch)
-            var pi: i64 = 0
-            while pi < text.len
-                g_exe[pi] = text.get(pi)
-                pi += 1
-            g_exe_len = text.len
+            match PathBuf.from(text)
+                Ok(path) => path
+                Err(_) => return stop_at(BootStep.Launch)
         Err(_) => return stop_at(BootStep.Launch)
-    let planted: Planted = match boot_image(@&tables, file, mail.elf_len, @image, brk_floor)
+    let planted: Planted = match boot_image(@&tables, @exe, file, mail.elf_len, @image, brk_floor)
         Some(placed) => placed
         None => return stop_at(BootStep.Load)
     start_memory(planted.brk)
@@ -13918,7 +14374,7 @@ fn boot_guest() -> i64
     match kept
         Some(_) => pass
         None => return stop_at(BootStep.Entry)
-    boot_task()
+    boot_task(@exe)
     match read_user(setup_page)
         Ok(user) =>
             match user

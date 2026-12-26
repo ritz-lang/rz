@@ -80,6 +80,13 @@ typedef unsigned int u32;
 #define SYS_memfd_create 319
 #define SYS_getrandom 318
 #define SYS_arch_prctl 158
+#define SYS_mkdir 83
+#define SYS_sendmsg 46
+#define SYS_recvmsg 47
+#define SYS_symlink 88
+#define SYS_utimensat 280
+#define SYS_fchmodat2 452
+#define AT_FDCWD (-100)
 #define ARCH_GET_FS 0x1003
 
 #define EAGAIN 11
@@ -92,6 +99,12 @@ typedef unsigned int u32;
 #define ESPIPE 29
 #define ENOSYS 38
 #define EINVAL 22
+#define EACCES 13
+#define EFAULT 14
+#define ENOTDIR 20
+#define ELOOP 40
+#define EOPNOTSUPP 95
+#define SYS_unlink 87
 
 #define PROT_RW 3
 #define MAP_SHARED 1
@@ -479,6 +492,61 @@ static void test_memfd_mmap(void) {
     sys1(SYS_close, fd);
 }
 
+static void put(unsigned char *at, u64 v, int bytes) {
+    for (int i = 0; i < bytes; i++) {
+        at[i] = (unsigned char)(v >> (8 * i));
+    }
+}
+
+/* An executable whose interpreter is not there: execve is ENOENT and the
+ * caller lives on. */
+static void test_exec_missing_interpreter(void) {
+    static unsigned char elf[4096];
+    static const char interp[] = "/no/such/ld.so";
+    put(elf, 0x464c457f, 4);
+    put(elf + 4, 0x010102, 3);
+    put(elf + 16, 2, 2);            /* ET_EXEC */
+    put(elf + 18, 62, 2);           /* EM_X86_64 */
+    put(elf + 20, 1, 4);
+    put(elf + 24, 0x400200, 8);     /* entry */
+    put(elf + 32, 64, 8);           /* phoff */
+    put(elf + 52, 64, 2);
+    put(elf + 54, 56, 2);
+    put(elf + 56, 2, 2);            /* phnum */
+    unsigned char *ph = elf + 64;
+    put(ph, 3, 4);                  /* PT_INTERP */
+    put(ph + 4, 4, 4);
+    put(ph + 8, 0x180, 8);
+    put(ph + 16, 0x400180, 8);
+    put(ph + 32, sizeof interp, 8);
+    put(ph + 40, sizeof interp, 8);
+    ph += 56;
+    put(ph, 1, 4);                  /* PT_LOAD, R+X */
+    put(ph + 4, 5, 4);
+    put(ph + 16, 0x400000, 8);
+    put(ph + 32, sizeof elf, 8);
+    put(ph + 40, sizeof elf, 8);
+    put(ph + 48, 4096, 8);
+    for (u64 i = 0; i < sizeof interp; i++) {
+        elf[0x180 + i] = (unsigned char)interp[i];
+    }
+    const char *path = "/tmp/c6-no-interp";
+    i64 fd = sys3(SYS_open, path, 0101, 0755);
+    i64 w = sys3(SYS_write, fd, elf, sizeof elf);
+    sys1(SYS_close, fd);
+    check("write the program", w == (i64)sizeof elf, w);
+    char *argv[2] = {(char *)path, 0};
+    char *envp[1] = {0};
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, sys3(SYS_execve, path, argv, envp) == -ENOENT ? 7 : 8);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("execve with no interpreter there is ENOENT", status == 7 << 8, status);
+    sys1(SYS_unlink, path);
+}
+
 /* struct shmid64_ds's attach count. */
 static i64 shm_nattch(i64 id) {
     u64 ds[14];
@@ -641,19 +709,20 @@ static int lists(const char *path, const char *name) {
     if (fd < 0) {
         return 0;
     }
-    i64 n = sys3(SYS_getdents64, fd, buf, sizeof(buf));
-    sys1(SYS_close, fd);
-    for (i64 at = 0; at + 19 < n;) {
-        unsigned short reclen = *(unsigned short *)(buf + at + 16);
-        if (reclen == 0) {
-            return 0;
+    int found = 0;
+    i64 n;
+    while (!found && (n = sys3(SYS_getdents64, fd, buf, sizeof(buf))) > 0) {
+        for (i64 at = 0; at + 19 < n && !found;) {
+            unsigned short reclen = *(unsigned short *)(buf + at + 16);
+            if (reclen == 0) {
+                break;
+            }
+            found = has(buf + at + 19, len(buf + at + 19), name) && len(buf + at + 19) == len(name);
+            at += reclen;
         }
-        if (has(buf + at + 19, len(buf + at + 19), name) && len(buf + at + 19) == len(name)) {
-            return 1;
-        }
-        at += reclen;
     }
-    return 0;
+    sys1(SYS_close, fd);
+    return found;
 }
 
 static void test_dev(void) {
@@ -724,6 +793,9 @@ static void test_proc(void) {
     check("/proc/cpuinfo", n > 0 && has(buf, n, "processor\t: 0"), n);
     n = slurp("/proc/mounts");
     check("/proc/mounts", n > 0 && has(buf, n, "proc /proc proc"), n);
+    n = slurp("/proc/self/mountinfo");
+    check("/proc/self/mountinfo", n > 0 && has(buf, n, " /proc rw"), n);
+    check("/proc lists its processes", lists("/proc", "1"), 0);
     n = slurp("/proc/uptime");
     check("/proc/uptime", n > 0 && has(buf, n, "."), n);
     n = slurp("/proc/self/maps");
@@ -731,6 +803,64 @@ static void test_proc(void) {
     check("/sys/fs/cgroup is a directory", mode_is("/sys/fs/cgroup", 0040000), 0);
     i64 r = sys2(SYS_open, "/sys/fs/cgroup/cpu.max", 0);
     check("/sys/fs/cgroup is empty", r == -ENOENT, r);
+}
+
+/* A control buffer that runs off the end of the address space carries no
+   descriptor either way, and breaks nothing. */
+static void test_control_buffer(void) {
+    int pair[2] = {-1, -1};
+    i64 r = sys4(SYS_socketpair, 1, 1, 0, pair);
+    check("a stream pair", r == 0, r);
+    char byte = 'x';
+    u64 iov[2] = {(u64)&byte, 1};
+    u64 msg[7] = {0, 0, (u64)iov, 1, (u64)-8L, 64, 0};
+    r = sys3(SYS_sendmsg, pair[0], msg, 0);
+    check("sendmsg with a control buffer past the end", r == -EFAULT, r);
+    struct { u64 size; int level; int type; int fd; int pad; } rights = {20, 1, 1, pair[0], 0};
+    msg[4] = (u64)&rights;
+    msg[5] = sizeof rights;
+    r = sys3(SYS_sendmsg, pair[0], msg, 0);
+    check("sendmsg with a descriptor", r == 1, r);
+    msg[4] = (u64)-8L;
+    msg[5] = 64;
+    r = sys3(SYS_recvmsg, pair[1], msg, 0);
+    check("recvmsg with a control buffer past the end", r == 1 && (msg[6] & 8) != 0, r);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+}
+
+/* What path calls say of a link they may not follow, of a name below a
+   file, and of an open file given no path. */
+static void test_paths(void) {
+    const char *file = "/tmp/c6-file";
+    const char *dirlink = "/tmp/c6-dirlink";
+    i64 fd = sys3(SYS_open, file, 0101, 0644);
+    check("make a file", fd >= 0, fd);
+    i64 r = sys2(SYS_symlink, "/tmp", dirlink);
+    check("link to a directory", r == 0, r);
+    r = sys3(SYS_open, dirlink, 0400000, 0);
+    check("O_NOFOLLOW refuses a link", r == -ELOOP, r);
+    r = sys3(SYS_open, dirlink, 010000000 | 0200000 | 0400000, 0);
+    check("O_PATH O_DIRECTORY O_NOFOLLOW is no directory", r == -ENOTDIR, r);
+    r = sys4(SYS_fchmodat2, AT_FDCWD, file, 0600, 0x100);
+    check("fchmodat2 without following changes a file", r == 0, r);
+    r = sys4(SYS_fchmodat2, AT_FDCWD, dirlink, 0600, 0x100);
+    check("and refuses a link", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_utimensat, fd, 0, 0, 0);
+    check("utimensat of an open file", r == 0, r);
+    r = sys4(SYS_utimensat, AT_FDCWD, 0, 0, 0);
+    check("utimensat of nothing", r == -EFAULT, r);
+    r = sys4(SYS_utimensat, AT_FDCWD, "/tmp", 0, 0);
+    check("utimensat of a directory", r == 0, r);
+    r = sys3(SYS_open, "/tmp/c6-file/below", 0, 0);
+    check("open below a file", r == -ENOTDIR, r);
+    r = sys2(SYS_mkdir, "/tmp/c6-file/below", 0755);
+    check("mkdir below a file", r == -ENOTDIR, r);
+    r = sys3(SYS_execve, "/tmp", 0, 0);
+    check("exec of a directory", r == -EACCES, r);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, file);
+    sys1(SYS_unlink, dirlink);
 }
 
 static void test_limits(void) {
@@ -1172,6 +1302,7 @@ int main(void) {
     test_epoll_wakes_before_its_timer();
     test_host_writes_break_cow();
     test_memfd_mmap();
+    test_exec_missing_interpreter();
     test_shm();
     test_select_timerfd();
     test_signalfd();
@@ -1181,6 +1312,8 @@ int main(void) {
     test_futex();
     test_dev();
     test_proc();
+    test_paths();
+    test_control_buffer();
     test_limits();
     test_startup();
     test_handlers();

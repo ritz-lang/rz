@@ -58,6 +58,7 @@ pub enum Node: u8
     ProcSysNet = 37
     ProcSysNetIpv4 = 38
     ProcPingGroups = 39
+    ProcMountinfo = 40
 
 # What stat reports a node as.
 pub enum NodeClass
@@ -84,7 +85,7 @@ pub const PID_LIMIT: i64 = 4194304
 const TREES: [3]StrView = ["/proc", "/dev", "/sys"]
 
 # Each directory's children in the order a listing gives them.
-const ENTRIES: [39]Entry = [
+const ENTRIES: [40]Entry = [
     Entry { path: "/proc", name: "proc", node: Node.ProcRoot, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/self", name: "self", node: Node.ProcSelf, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/cpuinfo", name: "cpuinfo", node: Node.ProcCpuinfo, parent: Node.ProcRoot, class: NodeClass.File },
@@ -97,6 +98,7 @@ const ENTRIES: [39]Entry = [
     Entry { path: "/proc/self/exe", name: "exe", node: Node.ProcExe, parent: Node.ProcSelf, class: NodeClass.Link },
     Entry { path: "/proc/self/fd", name: "fd", node: Node.ProcFd, parent: Node.ProcSelf, class: NodeClass.Dir },
     Entry { path: "/proc/self/maps", name: "maps", node: Node.ProcMaps, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/self/mountinfo", name: "mountinfo", node: Node.ProcMountinfo, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/sys", name: "sys", node: Node.ProcSys, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/sys/kernel", name: "kernel", node: Node.ProcSysKernel, parent: Node.ProcSys, class: NodeClass.Dir },
     Entry { path: "/proc/sys/kernel/pid_max", name: "pid_max", node: Node.ProcPidMax, parent: Node.ProcSysKernel, class: NodeClass.File },
@@ -131,6 +133,10 @@ const CPUINFO: StrView = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\
 
 const MOUNTS: StrView = "rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw,nosuid 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec 0 0\n"
 
+# MOUNTS as /proc/self/mountinfo tells it. A device is 0:N, N the number
+# SynthFs.dev gives; the host's files are on 0:1 (lib.linux HOST_DEV).
+const MOUNTINFO: StrView = "1 0 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /dev rw,nosuid - devtmpfs devtmpfs rw\n4 3 0:4 / /dev/pts rw,nosuid,noexec - devpts devpts rw\n5 1 0:5 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n6 5 0:6 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 ro\n"
+
 # Heuristic overcommit, Linux's default: what an allocator sizing its
 # arenas expects to read.
 const OVERCOMMIT: StrView = "0\n"
@@ -162,7 +168,51 @@ fn entry_of(node: Node) -> Option<Entry>
             return Some(e)
     None
 
+# The file system a synthesized node is on.
+pub enum SynthFs
+    Proc
+    Devtmpfs
+    Devpts
+    Sysfs
+    Cgroup2
+
+impl SynthFs
+    # The st_dev of its files, as MOUNTINFO names it.
+    pub fn dev(self: SynthFs) -> u64
+        match self
+            Proc => 2
+            Devtmpfs => 3
+            Devpts => 4
+            Sysfs => 5
+            Cgroup2 => 6
+
+    # Linux's f_type for it.
+    pub fn magic(self: SynthFs) -> u64
+        match self
+            Proc => 0x9FA0
+            Devtmpfs => 0x0102_1994
+            Devpts => 0x1CD1
+            Sysfs => 0x6265_6572
+            Cgroup2 => 0x6367_7270
+
 impl Node
+    # The file system the node is on; None for an account file, which is on
+    # the root's.
+    pub fn file_system(self: Node) -> Option<SynthFs>
+        let path: StrView = self.path()
+        if under(path, "/proc")
+            Some(SynthFs.Proc)
+        else if under(path, "/dev/pts")
+            Some(SynthFs.Devpts)
+        else if under(path, "/dev")
+            Some(SynthFs.Devtmpfs)
+        else if under(path, "/sys/fs/cgroup")
+            Some(SynthFs.Cgroup2)
+        else if under(path, "/sys")
+            Some(SynthFs.Sysfs)
+        else
+            None
+
     # The file class stat reports.
     pub fn class(self: Node) -> NodeClass
         match entry_of(self)
@@ -262,12 +312,35 @@ pub fn fd_dirents(open: [bool], out: [u8]) -> Result<i64, FitError>
                     return Ok(at)
     Ok(at)
 
+# /proc's records of the processes `pids`: a directory each, its offset
+# `base` past the pid. How many bytes were written and how many of `pids`
+# they tell; Err(Tight) when the first does not fit `out`.
+pub fn pid_dirents(pids: [i64], base: i64, out: [u8]) -> Result<PidRecords, FitError>
+    var done: PidRecords = PidRecords { bytes: 0, count: 0 }
+    var digits: [FMT_DEC_MAX]u8
+    for pid in pids
+        let name: StrView = fmt_i64_into(@digits, pid)
+        match write_dirent(out, done.bytes, Node.ProcSelf.ino(), base + pid, DT_DIR, name)
+            Some(n) =>
+                done.bytes += n
+                done.count += 1
+            None =>
+                if done.count == 0
+                    return Err(FitError.Tight)
+                return Ok(done)
+    Ok(done)
+
+pub struct PidRecords
+    bytes: i64
+    count: i64
+
 # The bytes of a node whose content never changes; None for one lxk makes
 # per read, and for a directory or a device.
 pub fn synth_text(node: Node) -> Option<StrView>
     match node
         ProcCpuinfo => Some(CPUINFO)
         ProcMounts => Some(MOUNTS)
+        ProcMountinfo => Some(MOUNTINFO)
         ProcPidMax => Some("4194304\n")
         ProcOvercommit => Some(OVERCOMMIT)
         ProcPingGroups => Some(PING_GROUPS)

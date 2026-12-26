@@ -99,12 +99,13 @@ prismd_image() {
     mapfile -t -O "${#IMAGE_ARGS[@]}" IMAGE_ARGS <<<"$words"
 }
 
-# The Linux programs suite lx runs, all static and checked in, and the
-# rootfs archive islandinit unpacks.
+# The Linux programs suite lx runs, all static and checked in, the rootfs
+# archive islandinit unpacks, and the root of the hosted Ritz tests.
 lx_image() {
     local g="$LX_GUEST_DIR"
     python3 "$HARLAND_DIR/tools/lx_fixtures.py" island "$g/busybox-job" "$1/island.tar.gz" \
-        || { echo "FAIL: the island archive" >&2; exit 1; }
+        && python3 "$HARLAND_DIR/tools/lx_fixtures.py" hosted "$g/busybox-job" "$1/hosted" \
+        || { echo "FAIL: suite lx's fixtures" >&2; exit 1; }
     IMAGE_ARGS+=(
         --file "$g/hello-musl:/test/hello-musl"
         --file "$g/busybox-musl:/test/busybox"
@@ -115,6 +116,7 @@ lx_image() {
         --file "$g/captest:/bin/captest"
         --file "$g/smptest:/bin/smptest"
         --file "$1/island.tar.gz:/island.tar.gz"
+        --dir "$1/hosted:/hosted"
     )
 }
 

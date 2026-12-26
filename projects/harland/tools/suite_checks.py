@@ -19,6 +19,8 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+import lx_hosted
+
 
 @dataclass(frozen=True)
 class Skip:
@@ -222,6 +224,7 @@ CHECKS: dict[str, Check] = {
         r"island: guest done", r"island: host sees the bind's write", r"island: all done"],
         bad=["island: FAIL", "island-secret"]),
     "lx/smp": _lx_smp,
+    "lx/hosted": lambda log: absent(log, _LX_BAD) + lx_hosted.gate_problems("\n".join(log)),
     "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
                              r"l5-mmap eacces keep", r"l5: python ok"]),
     "lx-alpine/apk": _lx([r"\(1/1\) Installing l6hello \(1\.0\.0-r0\)", r"l6: apk ok",
