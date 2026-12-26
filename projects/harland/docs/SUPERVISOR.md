@@ -1758,7 +1758,7 @@ by the kernel and charged to every job above it:
 | Key | Charged | At the limit |
 |---|---|---|
 | `memory_mib` | pages the job's processes hold, at allocation; freed at unmap and exit | the process whose page would pass it is ended, exit 137, `[oom] job <id> at its limit` |
-| `cpu_weight` | none: a share | each CPU picks among the jobs with a runnable process in proportion to weight, round robin within a job |
+| `cpu_weight` | none: a share | each CPU picks among the jobs with a runnable process in proportion to weight, round robin within a job; a process that arrives behind a job just picked gets the CPU once that job has run its share, not at the next tick (SMP_USER.md §4) |
 | `procs_max` | the job's live processes | `Spawn` returns `Again` |
 
 **Decided (H-D2): the faulting process ends, not its job.** An

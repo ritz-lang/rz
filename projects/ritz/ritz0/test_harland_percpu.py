@@ -209,7 +209,7 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     # The mailbox before the pick: a forwarded process is runnable before its
     # message is taken, so a CPU that always finds one would fill its ring.
     order = [ready.index(s) for s in ("mbox_has_work(cpu)", "cpu_idle_cancel()", "mbox_drain()",
-                                      "proc_pick_next()", "sched_switch_to(next)")]
+                                      "sched_pick(cpu)", "sched_switch_to(next)")]
     assert order == sorted(order), ready
     run = _body(smp, "smp_ap_run")
     assert "kstack_set_current(cpu_stack_top(cpu_idx, CPU_IST1))" in run

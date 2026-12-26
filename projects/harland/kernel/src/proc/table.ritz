@@ -286,8 +286,8 @@ var proc_waited: [64]Waits
 
 # The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
 # stride share. A job is charged the TSC cycles its processes ran, times
-# SHARE_SCALE over its weight, at each switch off the CPU and at each tick
-# for the one still running, each cycle once; a pick takes, in the best
+# SHARE_SCALE over its weight, at each switch off the CPU, at each tick and
+# at each pick for the one still running, each cycle once; a pick takes, in the best
 # class, the runnable job charged least, and in that job the process after
 # the one it ran last. Two busy jobs weighted 3 and 1 so run three to one,
 # whatever their process counts, and a job that only runs between ticks pays
@@ -306,6 +306,20 @@ var share_owner: [SHARE_SLOTS]u64
 # The slot each job last ran on each CPU: its round robin starts after it.
 var share_last: [SHARE_SLOTS]i32
 var share_floor: [64 * SHARE_CLASSES]u64
+# A process that arrives on a CPU (a forwarded call, a wake, a start) and
+# finds a job of its class there that was just picked, and so is charged
+# less, would wait for the tick: each CPU's share shot is the TSC where the
+# running job's charge passes the arrival's, and its timer fires for it
+# there (proc_share_arm, proc/tick.ritz shot_next). 0: none aimed.
+var share_due: [64]u64
+# Something arrived on the CPU since its last aim (an atomic word): only an
+# arrival aims a shot, so two busy jobs still take turns at the tick.
+var share_arrived: [64]u32
+# The least a running job runs before a share shot takes the CPU from it,
+# in TSC cycles (20 us at 2.5 GHz, a few short syscalls): two jobs that both
+# keep arriving, charged alike, do not hand the CPU back and forth at each
+# crossing.
+pub const SHARE_MIN_RUN_CYCLES: u64 = 50000
 
 struct Waits
     behind_service: i32     # unmarked processes, while a service ran
@@ -355,6 +369,7 @@ fn wake_word(i: i32, w: u64) -> bool
     if atomic_cmpxchg(@procs[i].word, w, word_make(word_gen(w), PROC_RUNNING)) != w
         return false
     let cpu: i32 = proc_on(i)
+    share_arrival(cpu)
     if procs[i].class == SchedClass.Service and cpu == cpu_index()
         lend_cpu_to(i, cpu)
     if procs[i].class.rank() < atomic_load(@proc_rank_to_beat[cpu])
@@ -435,6 +450,8 @@ pub fn proc_table_reset()
         atomic_store(@proc_rank_to_beat[c], 0)
         proc_next_by_cpu[c] = 0
         proc_waited[c] = Waits { behind_service: 0, batch: 0 }
+        share_due[c] = 0
+        atomic_store(@share_arrived[c], 0)
         c = c + 1
     for k in 0..SHARE_SLOTS
         share_charged[k] = 0
@@ -535,6 +552,13 @@ pub fn proc_on(slot: i32) -> i32
 # move (proc/sched.ritz sched_move), once it is off its stack and space.
 pub fn proc_set_on(slot: i32, cpu: i32)
     atomic_store(@procs[slot].on, cpu as u32)
+    share_arrival(cpu)
+
+# A process became runnable on CPU `cpu`: its next safe point aims the share
+# shot (proc_share_arm).
+fn share_arrival(cpu: i32)
+    if 0 <= cpu < PROC_MAX_CPUS
+        atomic_store(@share_arrived[cpu], 1)
 
 # Place NEW slot `slot` on CPU `cpu`, before proc_start: the kernel's
 # placement (SMP_USER.md §5, syscall/runtime/process.ritz
@@ -688,6 +712,7 @@ pub fn proc_start(slot: i32)
     # §5).
     set_state(slot, PROC_RUNNING)
     let home: i32 = proc_on(slot)
+    share_arrival(home)
     if home == cpu_index()
         return
     # Another CPU is kicked even when busy: a lone process spinning there
@@ -1127,6 +1152,74 @@ fn share_charge_run(cpu: i32, i: i32, now: u64)
     share_owner[at] = procs[i].share.job()
     share_charged[at] = from + fresh * SHARE_SCALE / weight
 
+# After a pick away from the tick (a safe point, the idle loop, a yield, a
+# block), before the switch to `runner`, the slot it picked: when something
+# arrived on this CPU since the last aim and a job of `runner`'s class waits
+# here charged more, aim the share shot at the TSC where `runner`'s job's
+# charge passes it, no sooner than SHARE_MIN_RUN_CYCLES from `now`; with none
+# waiting, none. With no arrival the shot stays as it was. True when it aimed
+# one: only then does the CPU's timer need programming.
+pub fn proc_share_arm(now: u64, runner: i32) -> bool
+    let cpu: i32 = cpu_index()
+    if not (0 <= cpu < PROC_MAX_CPUS) or atomic_load(@share_arrived[cpu]) == 0
+        return false
+    # Cleared before the scan: an arrival publishes its process first, so
+    # one after this store is in the scan or leaves the word set.
+    atomic_store(@share_arrived[cpu], 0)
+    let cycles: u64 = match share_crossing(cpu, runner)
+        Some(c) => c
+        None =>
+            share_due[cpu] = 0
+            return false
+    let run: u64 = if cycles < SHARE_MIN_RUN_CYCLES then SHARE_MIN_RUN_CYCLES else cycles
+    share_due[cpu] = now + run
+    true
+
+# The cycles slot `me`, running on `cpu`, runs before its job's charge passes
+# the least charged other job of its class runnable there; None with no such
+# job, or a crossing too far off to count (the tick comes first).
+fn share_crossing(cpu: i32, me: i32) -> Option<u64>
+    if not (0 <= me < MAX_PROCS) or not is_slot_used(me)
+        return None
+    let mine: u64 = Share.of(cpu, me).charged
+    let job: i64 = share_job(me)
+    var rival: Option<u64> = None
+    for i in 0..proc_slots_end()
+        if i == me or not is_slot_used(i) or procs[i].class != procs[me].class
+            continue
+        if proc_state(i) != PROC_RUNNING or proc_on(i) != cpu or share_job(i) == job
+            continue
+        let theirs: u64 = Share.of(cpu, i).charged
+        rival = match rival
+            Some(r) => Some(if theirs < r then theirs else r)
+            None => Some(theirs)
+    let ahead: u64 = match rival
+        Some(r) => if r > mine then r - mine else 0
+        None => return None
+    let held: u64 = g_jobs.weight(procs[me].share) as u64
+    let weight: u64 = if held == 0 then 1 else held
+    if ahead / SHARE_SCALE > SHARE_CYCLES_MAX / weight
+        return None
+    Some(ahead / SHARE_SCALE * weight + (ahead % SHARE_SCALE) * weight / SHARE_SCALE + 1)
+
+# This CPU's share shot, if one is aimed.
+pub fn proc_share_due(cpu: i32) -> Option<u64>
+    if not (0 <= cpu < PROC_MAX_CPUS) or share_due[cpu] == 0
+        return None
+    Some(share_due[cpu])
+
+# This CPU's timer fired at TSC `now`: a share shot due by then is spent,
+# and the CPU picks again at its next safe point.
+pub fn proc_share_fired(now: u64)
+    let cpu: i32 = cpu_index()
+    if not (0 <= cpu < PROC_MAX_CPUS)
+        return
+    let due: u64 = share_due[cpu]
+    if due == 0 or now < due
+        return
+    share_due[cpu] = 0
+    ask_repick(cpu)
+
 # Slot `i` runs on `cpu` with nothing else of its class runnable there: no
 # pick raises the floor while it runs, so this does, to its job's charge.
 fn share_alone(cpu: i32, i: i32)
@@ -1151,7 +1244,9 @@ impl Waits
 
 # What this CPU runs next, or -1 if no process is runnable here: a process of
 # the best runnable class, unless a lesser one has its turn (PATIENCE_TICKS),
-# and in that class the one proc_next_by_cpu names, or round robin.
+# and in that class the one proc_next_by_cpu names, or round robin. The
+# running process is charged up to TSC `now` first: the job holding the CPU
+# is weighed with the stretch it is in, not as it stood at its last tick.
 #
 # The pick is a handshake with a waker of a better class, as the idle loop's
 # is (sync/idle.ritz): announce_best is a locked op when it makes more wakes
@@ -1159,8 +1254,11 @@ impl Waits
 # waker sees the announcement and kicks. The best runnable class is announced
 # even when a lesser one has its turn, so a wake cuts a turn short only when
 # its class was not the one that kept the turn's owner waiting.
-pub fn proc_pick_next() -> i32
+pub fn proc_pick_next(now: u64) -> i32
     let cpu: i32 = cpu_index()
+    let me: i32 = cur()
+    if me >= 0 and is_slot_used(me)
+        share_charge_run(cpu, me, now)
     return_borrowed_cpu(cpu)
     var ready: Runnable = Runnable.on(cpu)
     while ready.any() and announce_best(cpu, ready.best())
