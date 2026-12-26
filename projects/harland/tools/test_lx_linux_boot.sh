@@ -28,7 +28,9 @@
 # /proc/net/dev, the interface ioctls and AF_INET6 servers, and sends an
 # echo to the gateway from each kind of ICMP socket; `linux ip addr` and
 # `linux ifconfig` show eth0 on netd's lx0 bridge, and `linux ping -c 3`
-# reaches the gateway and QEMU's router past the NIC; then `linux apk add
+# reaches the gateway and QEMU's router past the NIC; `nc -l` on 127.0.0.1
+# serves a client in the same guest, again after it exits and after one is
+# killed; then `linux apk add
 # git curl` (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
 # tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
 # certificate comes from a CA the guest does not have; then `curl` and `wget`
@@ -260,6 +262,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit
     --file "$LXK_ELF:/bin/lxk.elf" \
     --file "$ROOTFS:/share/linux/alpine-minirootfs.tar.gz" \
     --file "$PROJECTS_DIR/lx/guest/nettest:/share/lx/nettest" \
+    --file "$PROJECTS_DIR/lx/guest/loopback.sh:/share/lx/loopback.sh" \
     --dir "$WORK/authd:/etc/authd" \
     --file "$CERTS/ca.pem:/share/lx/test-ca.pem" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
@@ -451,6 +454,15 @@ elif stage == "net":
         b"64 bytes from 10.0.2.2: seq=2",
         b"3 packets transmitted, 3 packets received, 0% packet loss",
         b"linuxinit: interfaces ok",
+        b"loopback: ticket: listening after 2 s",
+        b"loopback: ticket: exited 143",
+        b"loopback: serve 1: got 'lo-1'",
+        b"loopback: serve 2: got 'lo-2'",
+        b"loopback: killed: listening after 2 s",
+        b"loopback: killed: exited 143",
+        b"loopback: serve 3: got 'lo-3'",
+        b"loopback-lo-1lo-2lo-3",
+        b"linuxinit: loopback served ok",
         b"linuxinit: net tools ok",
         b"linuxinit: untrusted refused",
         b"lx-https-ok",
@@ -568,7 +580,7 @@ fi
 if wants net; then
     boot net net || exit 1
     check net net || exit 1
-    echo "PASS (net): apk add $NET_PACKAGES over HTTPS, an untrusted server refused, HTTPS clone, make check, nc -l served the host"
+    echo "PASS (net): apk add $NET_PACKAGES over HTTPS, an untrusted server refused, HTTPS clone, make check, nc -l on 127.0.0.1 served its guest, nc -l served the host"
 fi
 if wants storm; then
     boot storm storm 4 || exit 1

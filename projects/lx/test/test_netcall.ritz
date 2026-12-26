@@ -15,7 +15,7 @@ import lib.netcall {
 }
 import lib.sockopt {
     OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF,
-    SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
 }
 
 const AF_PACKET: u64 = 17
@@ -427,6 +427,41 @@ fn test_loopback_listeners_are_local_and_have_distinct_ports() -> i32
     0
 
 [[test]]
+fn test_a_loopback_dial_comes_from_127_0_0_1_on_a_real_port() -> i32
+    var table: SockTable = SockTable.new()
+    let wild: i64 = table.open(SockKind.Stream, false).unwrap()
+    table.set_local(wild, Inet4.any())
+    match table.dial_from(wild)
+        Some(a) =>
+            assert a.ip[0] == 127 and a.ip[3] == 1, "0.0.0.0 dials from 127.0.0.1"
+            assert a.port != 0, "bound to port 0, it dials from a free port"
+        None =>
+            assert false, "a port is free"
+    let fixed: i64 = table.open(SockKind.Stream, false).unwrap()
+    table.set_local(fixed, Inet4 { ip: [0, 0, 0, 0], port: 6000 })
+    match table.dial_from(fixed)
+        Some(a) =>
+            assert a.ip[0] == 127 and a.ip[3] == 1, "0.0.0.0:6000 from 127.0.0.1"
+            assert a.port == 6000, "keeping its port"
+        None =>
+            assert false, "a bound port needs no free one"
+    let bound: i64 = table.open(SockKind.Stream, false).unwrap()
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 2], port: 6001 }
+    table.set_local(bound, at)
+    match table.dial_from(bound)
+        Some(a) =>
+            assert a.eq(at), "a loopback address is kept as bound"
+        None =>
+            assert false, "bound"
+    let fresh: i64 = table.open(SockKind.Stream, false).unwrap()
+    match table.dial_from(fresh)
+        Some(a) =>
+            assert a.ip[0] == 127 and a.port != 0, "unbound: a free loopback address"
+        None =>
+            assert false, "a port is free"
+    0
+
+[[test]]
 fn test_loopback_ifreq_names_lo_at_127_0_0_1() -> i32
     var rec: [IFREQ_BYTES]u8 = [9; IFREQ_BYTES]
     assert loopback_ifreq(@rec), "a whole record fits"
@@ -627,8 +662,102 @@ fn test_a_ping_identifier_blocks_no_loopback_port() -> i32
     let a: i64 = opened(@&t, SockKind.Ping, false)
     let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
     t.set_local(a, at)
-    assert not t.bound(at), "UDP and TCP ports are another space"
+    let tcp: i64 = opened(@&t, SockKind.Stream, false)
+    assert not t.bind_taken(tcp, at), "an identifier is no port"
     let free: Inet4 = t.loopback_address().unwrap()
     t.set_local(a, free)
     assert t.loopback_address().unwrap().port == free.port, "nor is it passed over"
+    0
+
+[[test]]
+fn test_a_loopback_stream_binds_on_a_fresh_table_and_a_second_is_refused() -> i32
+    var table: SockTable = SockTable.new()
+    let first: i64 = opened(@&table, SockKind.Stream, false)
+    let second: i64 = opened(@&table, SockKind.Stream, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    assert not table.bind_taken(first, at), "nothing holds it"
+    table.set_local(first, at)
+    assert table.bind_taken(second, at), "the first holds it"
+    assert not table.bind_taken(second, Inet4 { ip: [127, 0, 0, 1], port: 5001 }), "another port"
+    assert not table.bind_taken(second, Inet4 { ip: [127, 0, 0, 2], port: 5000 }), "another address"
+    0
+
+[[test]]
+fn test_tcp_and_udp_ports_are_two_spaces() -> i32
+    var table: SockTable = SockTable.new()
+    let udp: i64 = opened(@&table, SockKind.Dgram, false)
+    let tcp: i64 = opened(@&table, SockKind.Stream, false)
+    let other_udp: i64 = opened(@&table, SockKind.Dgram, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    table.set_local(udp, at)
+    assert not table.bind_taken(tcp, at), "a UDP port leaves TCP's free"
+    assert table.bind_taken(other_udp, at), "and is UDP's"
+    0
+
+[[test]]
+fn test_a_stream_shares_an_address_only_when_both_reuse_it_and_the_holder_is_not_listening() -> i32
+    var table: SockTable = SockTable.new()
+    let plain: i64 = opened(@&table, SockKind.Stream, false)
+    let held: i64 = opened(@&table, SockKind.Stream, false)
+    let asking: i64 = opened(@&table, SockKind.Stream, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    let beside: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5001 }
+    table.set_local(plain, beside)
+    turn_on(@&table, asking, SOL_SOCKET, SO_REUSEADDR)
+    assert table.bind_taken(asking, beside), "only the new socket reuses"
+    table.set_local(held, at)
+    turn_on(@&table, held, SOL_SOCKET, SO_REUSEADDR)
+    assert table.bind_taken(plain, at), "only the holder reuses"
+    assert not table.bind_taken(asking, at), "both reuse, and the holder is a connection"
+    table.set_listening(held)
+    assert table.bind_taken(asking, at), "a listener is never shared by SO_REUSEADDR"
+    0
+
+[[test]]
+fn test_so_reuseport_on_both_shares_a_listening_stream_address() -> i32
+    var table: SockTable = SockTable.new()
+    let held: i64 = opened(@&table, SockKind.Stream, false)
+    let asking: i64 = opened(@&table, SockKind.Stream, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    table.set_local(held, at)
+    table.set_listening(held)
+    turn_on(@&table, asking, SOL_SOCKET, SO_REUSEPORT)
+    assert table.bind_taken(asking, at), "only the new socket"
+    turn_on(@&table, held, SOL_SOCKET, SO_REUSEPORT)
+    assert not table.bind_taken(asking, at), "both"
+    0
+
+[[test]]
+fn test_a_stream_on_every_address_holds_its_port_on_loopback_unless_v6_only() -> i32
+    var table: SockTable = SockTable.new()
+    let wide: i64 = opened(@&table, SockKind.Stream, false)
+    let asking: i64 = opened(@&table, SockKind.Stream, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    table.set_local(wide, Inet4 { ip: [0, 0, 0, 0], port: 5000 })
+    assert table.bind_taken(asking, at), "0.0.0.0:5000 overlaps 127.0.0.1:5000"
+    let beside: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5001 }
+    assert not table.bind_taken(asking, beside), "not another port"
+    turn_on(@&table, wide, SOL_SOCKET, SO_REUSEADDR)
+    turn_on(@&table, asking, SOL_SOCKET, SO_REUSEADDR)
+    assert not table.bind_taken(asking, at), "both reuse, and it does not listen"
+    table.set_listening(wide)
+    assert table.bind_taken(asking, at), "it listens"
+    var six: SockTable = SockTable.new()
+    let only6: i64 = bound6(@&six, IPPROTO_IPV6, IPV6_V6ONLY, 5000)
+    let four: i64 = opened(@&six, SockKind.Stream, false)
+    six.set_listening(only6)
+    assert not six.bind_taken(four, at), "a V6ONLY socket holds no IPv4 address"
+    0
+
+[[test]]
+fn test_datagram_sockets_share_an_address_when_both_reuse_it() -> i32
+    var table: SockTable = SockTable.new()
+    let held: i64 = opened(@&table, SockKind.Dgram, false)
+    let asking: i64 = opened(@&table, SockKind.Dgram, false)
+    let at: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 5000 }
+    table.set_local(held, at)
+    turn_on(@&table, held, SOL_SOCKET, SO_REUSEADDR)
+    assert table.bind_taken(asking, at), "only the holder"
+    turn_on(@&table, asking, SOL_SOCKET, SO_REUSEADDR)
+    assert not table.bind_taken(asking, at), "both"
     0

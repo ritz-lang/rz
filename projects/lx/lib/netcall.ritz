@@ -429,6 +429,28 @@ struct GuestSock
     listening: bool
     opts: SockOpts
 
+impl GuestSock
+    # True when the socket is bound on `addr`'s port to `addr` or to every address.
+    fn covers(self: @GuestSock, addr: Inet4) -> bool
+        match self.local
+            Some(at) =>
+                let overlaps: bool = at.eq(addr) or at.is_any_host() or addr.is_any_host()
+                at.port == addr.port and overlaps
+            None => false
+
+    # True when this socket keeps `asking` from binding `addr`: it is of
+    # `asking`'s kind, holds an address that overlaps it, and may not share.
+    fn blocks(self: @GuestSock, asking: @GuestSock, addr: Inet4) -> bool
+        self.kind == asking.kind and self.covers(addr) and not self.shares_with(asking)
+
+    # True when a bind by `asking` may share this socket's address: both
+    # ask with SO_REUSEPORT, or both with SO_REUSEADDR and this one is no
+    # stream listener.
+    fn shares_with(self: @GuestSock, asking: @GuestSock) -> bool
+        if self.opts.reuses_port() and asking.opts.reuses_port()
+            return true
+        self.opts.reuses_addr() and asking.opts.reuses_addr() and not self.listening
+
 # A socket id's place in the table. A Closing id stays taken until the host
 # has released its handle, so a new socket never meets an old one's.
 enum SockSlot
@@ -665,6 +687,20 @@ impl SockTable
                 return Some(Inet4 { ip: [127, 0, 0, 1], port: port })
         None
 
+    # The address a loopback connect from `id` comes from: its bound one,
+    # read as 127.0.0.1 when bound to every address, on a free port when
+    # bound to port 0, as Linux picks one at bind; a free loopback address
+    # when unbound. None when no port is free.
+    pub fn dial_from(self: @SockTable, id: i64) -> Option<Inet4>
+        var from: Inet4 = match self.local_of(id)
+            Some(a) => a
+            None => return self.loopback_address()
+        if from.is_any_host()
+            from.ip = [127, 0, 0, 1]
+        if from.port == 0
+            from.port = self.loopback_address()?.port
+        Some(from)
+
     # True when a stream or datagram socket is bound to `port`, of any address.
     fn port_named(self: @SockTable, port: u16) -> bool
         for id in 0..SOCK_CAP
@@ -746,14 +782,21 @@ impl SockTable
             Some(at) => at.eq(addr)
             None => false
 
-    # True when a stream or datagram socket is bound to `addr`.
-    pub fn bound(self: @SockTable, addr: Inet4) -> bool
-        for id in 0..SOCK_CAP
-            if self.is_icmp(id)
+    # True when binding `id` to `addr` would take what another socket of
+    # its kind holds, by Linux's rules: the two addresses are one, or either
+    # is every address, on one port, and the two may not share it. TCP and
+    # UDP have ports of their own, and a V6ONLY socket holds no IPv4 address.
+    # False when `id` is not open.
+    pub fn bind_taken(self: @SockTable, id: i64, addr: Inet4) -> bool
+        let asking: GuestSock = match self.open_at(id)
+            Some(s) => s
+            None => return false
+        for other in 0..SOCK_CAP
+            if other == id or self.is_icmp(other) or self.is_v6_only(other)
                 continue
-            match self.local_of(id)
-                Some(a) =>
-                    if a.eq(addr)
+            match self.open_at(other)
+                Some(held) =>
+                    if held.blocks(@asking, addr)
                         return true
                 None => pass
         false
