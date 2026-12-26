@@ -706,10 +706,16 @@ class PatternEmitter:
             raise EmitError(self.MIXED_INT_FLOAT_ARMS,
                             getattr(node, 'span', None))
 
-    def _merge_float_arms(self, expr: rast.Match,
-                          incoming: list) -> Optional[ir.Value]:
-        """A match's float merge (#2027), or None; refuses #2094's arms."""
+    def _merge_float_arms(self, expr: rast.Match, incoming: list,
+                          bodies: list) -> Optional[ir.Value]:
+        """A match's float merge (#2027), or None; refuses #2094's arms.
+
+        `bodies` are the live arms' bodies, in `incoming`'s order."""
         float_ty = self._float_merge_type(expr)
+        if float_ty is None and self._f32_beside_literals(incoming, bodies):
+            # A float-literal arm takes the f32 arms' width (§7.5), as an
+            # if's does: `3.0 * match o { Some(v) => v, None => 1.0 }`.
+            float_ty = self.f32
         if float_ty is None:
             self._reject_mixed_int_float_arms(expr, [v.type for v, _ in incoming])
             self._reject_pointer_beside_float([(v, None) for v, _ in incoming])
@@ -717,6 +723,15 @@ class PatternEmitter:
         for val, _ in incoming:
             self._reject_pointer_into_float(val, float_ty)
         return self._merge_arms_at_float(incoming, float_ty)
+
+    def _f32_beside_literals(self, incoming: list, bodies: list) -> bool:
+        """Is every arm an f32 or a float literal, and one an f32?"""
+        types = [v.type for v, _ in incoming]
+        if self.f32 not in types or len(bodies) != len(incoming):
+            return False
+        return all(t == self.f32
+                   or (isinstance(t, ir.DoubleType) and self._float_literal_only(body))
+                   for t, body in zip(types, bodies))
 
     def _why_arms_dont_join(self, incoming: list) -> Optional[Exception]:
         """The bool-beside-integer error a read of this match's value
@@ -1392,7 +1407,9 @@ class PatternEmitter:
                 return NoValue(getattr(expr, "span", None))
             # A float-annotated initialiser fixes the merge type.
             # unannotated int + float arms are refused if used.
-            merged = self._merge_float_arms(expr, incoming) if incoming else None
+            bodies = [arm.body for arm, block in zip(expr.arms, arm_exit_blocks)
+                      if block is not None]
+            merged = self._merge_float_arms(expr, incoming, bodies) if incoming else None
             if merged is not None:
                 return merged
             # Irreconcilable arm types (assignment arm yielding its enum
@@ -1706,7 +1723,9 @@ class PatternEmitter:
                 return NoValue(getattr(expr, "span", None))
             # A float-annotated initialiser fixes the merge type.
             # unannotated int + float arms are refused if used.
-            merged = self._merge_float_arms(expr, incoming) if incoming else None
+            bodies = [arm.body for arm, block in zip(expr.arms, arm_exit_blocks)
+                      if block is not None]
+            merged = self._merge_float_arms(expr, incoming, bodies) if incoming else None
             if merged is not None:
                 return merged
             # Irreconcilable arm types (e.g. an assignment arm yielding its

@@ -366,6 +366,11 @@ empty. A note that belongs to a move goes on that check's own entry.
   #3997): the value of a non-value block's tail and of a statement `if` /
   `match` arm is discarded too, so a do-nothing arm is `_ => pass`.
 
+- `operand_float` — an `if` / `match` operand has the float its arms yield
+  (§7.5): `3.0 * (if c then a else b)` with `a, b: f32` is an f32 multiply.
+  `sema_walk` notes it on the operand and re-types the operator once the
+  operands are walked; `emitter_dispatch` merges the arms at it.
+
 - `own_check` — the move check (§13, #2158), on Sema since #3507: a use
   of a moved value, a move out of a reference, an array element or a global,
   a `:&` param's referent read by value, and a deferred statement checked at

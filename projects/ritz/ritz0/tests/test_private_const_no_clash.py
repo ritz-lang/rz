@@ -154,3 +154,56 @@ def test_nested_private_beside_its_importers_private(compiler, tmp_path):
     # fa = 3, fb = fc * 10 + 2 = 12
     assert _run(compiler, tmp_path, ["ma", "mc", "mb", "t"]) == 42
 
+
+
+# A private f64 PI in one import beside a `pub` f32 PI in the other: the f32
+# is the one the importer reads, its type and its value, whichever module is
+# imported first.  Each check is an exit code of its own, so a wrong read
+# names the expression it broke.
+TRIG = ("const PI: f64 = 3.1415926535897931160e+00\n\n"
+        "pub fn half_turn() -> f64\n    PI\n")
+ANGLE = "pub const PI: f32 = 3.1415927\n"
+PI_READER = ("\nfn main() -> i32\n"
+             "    let top: f32 = PI\n"
+             "    if (top * 1000000.0) as i64 != 3141592\n        return 1\n"
+             "    if ((PI * 2.0) * 1000.0) as i64 != 6283\n        return 2\n"
+             "    if not (1.5 < PI)\n        return 3\n"
+             "    if (half_turn() * 1000.0) as i64 != 3141\n        return 4\n"
+             "    0\n")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("imports", [
+    "import trig { half_turn }\nimport angle { PI }\n",
+    "import angle { PI }\nimport trig { half_turn }\n",
+], ids=["private_first", "pub_first"])
+def test_private_f64_beside_a_pub_f32_of_its_name(compiler, imports, tmp_path):
+    _write(tmp_path, {"trig": TRIG, "angle": ANGLE, "t": imports + PI_READER})
+    assert _run(compiler, tmp_path, ["trig", "angle", "t"]) == 0
+
+
+# The same clash where Sema judges the const on its own: a bool condition and
+# an integer narrowed into a `u8` slot.  `hid` has the private const, `seen` the `pub` one the
+# importer reads.
+CLASHES = {
+    "bool": ("const K: i64 = 0\n",
+             "pub const K: bool = true\n",
+             "    if K\n        return 0\n    1\n"),
+    "narrowed": ("const K: i64 = 300\n",
+                 "pub const K: u8 = 200\n",
+                 "    let k: u8 = K\n    (k as i32) - 200\n"),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("hid_first", [True, False], ids=["private_first", "pub_first"])
+@pytest.mark.parametrize("kind", sorted(CLASHES))
+def test_private_const_beside_a_pub_const_by_kind(compiler, hid_first, kind, tmp_path):
+    hid, seen, body = CLASHES[kind]
+    hid_import, seen_import = "import hid { hid_k }\n", "import seen { K }\n"
+    imports = hid_import + seen_import if hid_first else seen_import + hid_import
+    _write(tmp_path, {
+        "hid": hid + "\npub fn hid_k() -> i32\n    1\n",
+        "seen": seen,
+        "t": imports + "\nfn main() -> i32\n" + body})
+    assert _run(compiler, tmp_path, ["hid", "seen", "t"]) == 0

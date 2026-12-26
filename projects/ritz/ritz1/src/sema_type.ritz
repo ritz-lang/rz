@@ -97,20 +97,18 @@ pub fn sema_name_ty(sm: @&Sema, name_sv: StrView, t: *SemaTy) -> TypeKind
         g = g.next
     # A const's own type, where its value was folded: an untyped `const N = 4`
     # and a float const are left to the emitter's folding.
-    var c: *ConstEntry = sm.module.constants
-    while c != null
-        if c.name.eq(name_sv)
-            # a `const KS: [N]T` is an array of T, so `KS[i]`
-            # is T (sema_arr_elem).  The parser records T on the entry.
-            if c.const_type == TypeKind.Array
-                return sema_arr_ty(t, c.array_elem_type, c.array_elem_type_name, null)
-            if sema_is_int_kind(c.const_type) or c.const_type == TypeKind.Bool
-                return sema_ty_set(t, c.const_type, strview_empty(), TypeKind.Void, null)
-            # a `const BODY: StrView = "..."`, so `BODY.slice(..)` is typed.
-            if c.const_type == TypeKind.Struct and c.type_name.len > 0
-                return sema_ty_set(t, TypeKind.Struct, c.type_name, TypeKind.Void, null)
-            return sema_ty_none(t)
-        c = c.next
+    let c: *ConstEntry = match sx_find_const(sm, name_sv)
+        Some(found) => found
+        None => return sema_ty_none(t)
+    # a `const KS: [N]T` is an array of T, so `KS[i]`
+    # is T (sema_arr_elem).  The parser records T on the entry.
+    if c.const_type == TypeKind.Array
+        return sema_arr_ty(t, c.array_elem_type, c.array_elem_type_name, null)
+    if sema_is_int_kind(c.const_type) or c.const_type == TypeKind.Bool
+        return sema_ty_set(t, c.const_type, strview_empty(), TypeKind.Void, null)
+    # a `const BODY: StrView = "..."`, so `BODY.slice(..)` is typed.
+    if c.const_type == TypeKind.Struct and c.type_name.len > 0
+        return sema_ty_set(t, TypeKind.Struct, c.type_name, TypeKind.Void, null)
     sema_ty_none(t)
 
 # `t` as the type `fd` returns; none for a fn that returns nothing.
@@ -223,14 +221,12 @@ fn sema_struct_const(sm: @&Sema, id: *Expr) -> *ConstEntry
         return null
     if sema_find_local(sm, id.ident).is_some()
         return null
-    var c: *ConstEntry = sm.module.constants
-    while c != null
-        if c.name.eq(id.ident)
-            if c.const_type == TypeKind.Struct and c.type_name.len > 0 and c.value_expr != null and c.value_expr.kind == ExprKind.StringLit
-                return c
-            return null
-        c = c.next
-    null
+    let c: *ConstEntry = match sx_find_const(sm, id.ident)
+        Some(found) => found
+        None => return null
+    if c.const_type != TypeKind.Struct or c.type_name.len == 0 or c.value_expr == null
+        return null
+    if c.value_expr.kind == ExprKind.StringLit then c else null
 
 # The type of field `name` of `r`, a struct or a pointer or reference to one
 # ( reads it for `s.f[i] = v`, whose target is a field name).
@@ -1476,30 +1472,6 @@ fn sx_note_held_pointer(sm: @&Sema, init: *Expr)
 # sites branch on it.  sema_walk notes the answer on every expression it
 # reaches (sema_note_expr_ty) and the emitter reads it via expr_slot_ty.
 
-# the float width an unannotated `let v = if / match...` slot
-# takes from its arms -- the emitter's last_match_float_ty -- or 0 when no arm
-# is a float.  Read at bind time (sema_walk), so the local's own name carries
-# it without changing get_expr_type's i64 answer for the if / match node.
-pub fn sema_arm_float_slot(sm: @&Sema, e: *Expr) -> TypeKind
-    if e == null or (e.kind != ExprKind.If and e.kind != ExprKind.Match)
-        return TypeKind.Void
-    var arm: *MatchArm = e.args as *MatchArm
-    var merged: TypeKind = TypeKind.Void
-    while arm != null
-        if not arm.is_pass and arm.body != null
-            var kk: TypeKind = expr_sema_ty(arm.body)
-            if arm.body.kind == ExprKind.If or arm.body.kind == ExprKind.Match
-                kk = sema_arm_float_slot(sm, arm.body)
-            if kk == TypeKind.F32 or kk == TypeKind.F64
-                if merged == TypeKind.Void
-                    merged = kk
-                else if merged == TypeKind.F32 and (kk == TypeKind.F32 or is_float_lit_operand(arm.body))
-                    merged = TypeKind.F32
-                else
-                    merged = TypeKind.F64
-        arm = arm.next
-    merged
-
 # `k` in the emitter's value model: a bool is an i64 slot, an untyped local
 # or unknown is its i64 default.  Anything else keeps its width.
 fn sx_slot_kind(k: TypeKind) -> TypeKind
@@ -1514,14 +1486,10 @@ fn sx_array_global(sm: @&Sema, name_sv: StrView) -> Option<*GlobalVarDef>
         return None
     Some(g)
 
-# The const `name` names; None when the module has none.
+# The const `name` names in the file Sema is checking (const_seen_from);
+# None when the module has none.
 fn sx_find_const(sm: @&Sema, name_sv: StrView) -> Option<*ConstEntry>
-    var c: *ConstEntry = sm.module.constants
-    while c != null
-        if c.name.eq(name_sv)
-            return Some(c)
-        c = c.next
-    None
+    const_seen_from(sm.module.constants, name_sv, sema_file(sm))
 
 # True when a const or a global is named `name`.
 pub fn sema_names_value(sm: @&Sema, name: StrView) -> bool
@@ -2821,6 +2789,12 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     match k
         ExprKind.Ident =>
             return sx_ident_slot_ty(sm, e)
+        ExprKind.If | ExprKind.Match =>
+            # An operand's float (sema_note_operand_float); else the default.
+            let af: TypeKind = expr_sema_ty(e)
+            if af == TypeKind.F32 or af == TypeKind.F64
+                return af
+            return TypeKind.I64
         ExprKind.Unary =>
             if e.op != OpKind.Deref
                 return sema_slot_ty(sm, e.operand)   # OpKind.Neg: the operand's slot
@@ -3020,13 +2994,11 @@ pub fn sema_iter_pointee(sm: @&Sema, it: *Expr) -> TypeKind
                         return g.array_elem_pointee
                     return TypeKind.Void
                 g = g.next
-            var ce: *ConstEntry = sm.module.constants
-            while ce != null
-                if ce.name.eq(it.ident)
+            match sx_find_const(sm, it.ident)
+                Some(ce) =>
                     if ce.const_type == TypeKind.Array and ce.array_elem_pointee != TypeKind.Void
                         return ce.array_elem_pointee
-                    return TypeKind.Void
-                ce = ce.next
+                None => pass
             return TypeKind.Void
         ExprKind.Member =>
             if it.left == null
@@ -3076,13 +3048,11 @@ pub fn sema_iter_elem_slot(sm: @&Sema, it: *Expr) -> TypeKind
                         return g.array_elem_type
                     return TypeKind.Unknown
                 g = g.next
-            var ce: *ConstEntry = sm.module.constants
-            while ce != null
-                if ce.name.eq(it.ident)
+            match sx_find_const(sm, it.ident)
+                Some(ce) =>
                     if ce.const_type == TypeKind.Array
                         return ce.array_elem_type
-                    return TypeKind.Unknown
-                ce = ce.next
+                None => pass
             return TypeKind.Unknown
         _ => pass
     if it.kind == ExprKind.Member and it.left != null

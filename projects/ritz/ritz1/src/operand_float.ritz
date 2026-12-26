@@ -1,0 +1,81 @@
+# ritz1/src/operand_float.ritz - an `if` / `match` operand's float
+#
+#     let grown: f32 = 3.0 * (if v < 0.0 then -v else v)
+#
+# A float slot (a typed `let`, a return, an argument) gives the `if` it
+# holds its type, and the emitter merges the arms at it.  An operand has no
+# slot, nor has an unannotated `let`'s initialiser: the `if` takes the float
+# its arms yield (arms_float_ty: f32 when the f32 arms meet only literals,
+# as binop_float_width's rule, else f64), and an operator over it is
+# computed at that width.  Sema notes the float on the `if` / `match` once
+# its arms are walked, then re-types the operator above it; the emitter's
+# offer_operand_float merges the arms at that float.  LANGUAGE_SPEC §7.5.
+
+import ast
+import types
+import ast_query   # is_float_lit_operand, expr_sema_ty
+import sema
+import sema_type   # sema_slot_ty
+
+# The float an `if` / `match` with these arms yields, from the types Sema
+# noted on their values: f32 when an arm is an f32 and every other float arm
+# is an f32 or a literal (binop_float_width's rule), f64 for any other float
+# arm, TypeKind.Void when no arm is a float.  A nested `if` / `match` arm
+# yields its own arms' float.
+fn arms_float_ty(arms: *MatchArm) -> TypeKind
+    var any_float: bool = false
+    var any_wide: bool = false
+    var any_f32: bool = false
+    var arm: *MatchArm = arms
+    while arm != null
+        if not arm.is_pass and arm.body != null
+            var k: TypeKind = expr_sema_ty(arm.body)
+            if arm.body.kind == ExprKind.If or arm.body.kind == ExprKind.Match
+                k = arms_float_ty(arm.body.args as *MatchArm)
+            match k
+                TypeKind.F32 =>
+                    any_float = true
+                    any_f32 = true
+                TypeKind.F64 =>
+                    any_float = true
+                    if not is_float_lit_operand(arm.body)
+                        any_wide = true
+                _ => pass
+        arm = arm.next
+    if not any_float
+        return TypeKind.Void
+    if any_f32 and not any_wide
+        return TypeKind.F32
+    TypeKind.F64
+
+# The float the `if` / `match` `e` yields (arms_float_ty), or TypeKind.Void
+# when no arm is a float or `e` is neither.  Its arms must be walked.
+fn sema_arm_float_slot(e: *Expr) -> TypeKind
+    if e == null or (e.kind != ExprKind.If and e.kind != ExprKind.Match)
+        return TypeKind.Void
+    arms_float_ty(e.args as *MatchArm)
+
+# An `if` / `match` with no slot to type it (an operand, an unannotated
+# `let`'s initialiser) whose arms yield a float is a value of that float:
+# `3.0 * (if ...)` is computed at its width, `let t = if ...` is of it.
+# Returns the float, or TypeKind.Void.  Its arms are walked.
+pub fn sema_note_operand_float(e: *Expr) -> TypeKind
+    let af: TypeKind = sema_arm_float_slot(e)
+    if af != TypeKind.Void
+        expr_note_sema_ty(e, af)
+    af
+
+# Re-type the operator `e` once its operands are walked, giving an `if` /
+# `match` operand its arms' float first (sema_note_operand_float): `e` was
+# typed before them, at the slot default.
+pub fn sema_renote_float_operator(sm: @&Sema, e: *Expr)
+    if e.kind == ExprKind.Binary
+        sema_note_operand_float(e.left)
+        sema_note_operand_float(e.right)
+    else if e.op == OpKind.Neg
+        sema_note_operand_float(e.operand)
+    else
+        return
+    let k: TypeKind = sema_slot_ty(sm, e)
+    if (k == TypeKind.F32 or k == TypeKind.F64) and k != expr_sema_ty(e)
+        expr_note_sema_ty(e, k)
