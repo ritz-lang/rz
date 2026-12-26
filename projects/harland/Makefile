@@ -164,8 +164,9 @@ test-inventory:
 # ============================================================================
 
 # The Acer A315-24PT's first-boot stick: a GPT + FAT32 ESP with the UEFI
-# loader, the kernel and the shell initramfs (rzsh, ls, rz) beside it.
-# tools/build_laptop_image.sh consumes the staged OS layer; dd/Etcher-ready.
+# loader, the kernel and the Indium image (projects/indium's `make image`)
+# beside it. tools/build_laptop_image.sh packs the staged OS layer;
+# dd/Etcher-ready.
 # Sized to fit its files (LAPTOP_MIB to pad it).
 LAPTOP_IMG ?= $(BUILD_DIR)/laptop.img
 LAPTOP_MIB ?=
@@ -173,8 +174,9 @@ laptop-img:
 	bash tools/build_laptop_image.sh $(LAPTOP_IMG) $(LAPTOP_MIB)
 
 # Boot that exact image as the Acer will: q35, 8 vCPUs, amd-iommu, a
-# qemu-xhci + usb-kbd with no PS/2, USB mass storage, no serial; type
-# `ls /` and `echo hi` into rzsh and check the framebuffer.
+# qemu-xhci + usb-kbd with no PS/2, USB mass storage, no serial, no NIC, no
+# storage disk; type `ls /src/rz` and `echo hi` into rzsh and check the
+# framebuffer.
 test-laptop:
 	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_boot.sh
 
@@ -183,8 +185,8 @@ test-laptop:
 test-laptop-klog:
 	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_klog_boot.sh
 
-# The Prism stick: the same ESP booting `-- mode=prism-session`, the v1
-# desktop, with its art in the initramfs and the loader's splash on the ESP.
+# The Prism stick: the same ESP booting `make prism`'s line (`quiet -- mode=prism`), the v1
+# desktop, with the loader's splash on the ESP.
 # Sized to fit its files (LAPTOP_PRISM_MIB to pad it).
 LAPTOP_PRISM_IMG ?= $(BUILD_DIR)/laptop-prism.img
 LAPTOP_PRISM_MIB ?=

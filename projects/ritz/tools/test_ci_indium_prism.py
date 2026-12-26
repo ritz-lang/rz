@@ -801,7 +801,7 @@ def test_init_prism_mode_starts_the_session_and_runs_no_tool():
 
 @pytest.mark.unit
 def test_the_laptop_sticks_mode_word_still_boots_the_desktop():
-    """M1.4: the laptop stick writes `mode=prism-session`; it boots the same
+    """M1.4: older laptop sticks boot `mode=prism-session`; it boots the same
     v1 desktop as mode=prism, and the split session's fallback runs that
     code too."""
     boot_mode = (INDIUM / "src" / "boot_mode.ritz").read_text()

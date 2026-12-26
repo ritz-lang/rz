@@ -1071,7 +1071,7 @@ Init arguments (after `--`), read by indium's `init`:
 | (none) | the Tier-1 suite, as `mode=test`: every boot script that does not yet write a line boots `/bin/init` and expects it |
 | `mode=shell` | rzsh on the console (`init_interactive`'s behaviour) |
 | `mode=prism` | start the Prism desktop, the v1 single-process `/bin/prism_session` (splash, login, wallpaper, tiled terminals, the ALT chords), and stay alive (`init_prism`'s behaviour). It stays the v1 session until the split one has its window manager (prism `ARCHITECTURE_V2.md`, M3) |
-| `mode=prism-session` | the same as `mode=prism`; the word the laptop image boots |
+| `mode=prism-session` | the same as `mode=prism`; kept for command lines written before the laptop stick took `make prism`'s |
 | `mode=prism-v2` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then one fullscreen `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive |
 | `mode=unlock` | the same as `mode=prism-v2`; the word the FDE image boots (`make unlock-image`) |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
