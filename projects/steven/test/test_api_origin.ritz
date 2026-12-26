@@ -1,0 +1,165 @@
+# $ANTHROPIC_BASE_URL: the default when it is unset or empty, an
+# https://host[:port] origin when it is set, and each value refused.
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.api_origin { ApiOrigin, OriginFault, anthropic_origin, api_origin }
+
+# The origin `text` names. Fails the calling test when it is refused.
+[[test_helper]]
+fn origin_of(text: StrView) -> ApiOrigin
+    match api_origin(Some(text))
+        Ok(origin) => origin
+        Err(_) =>
+            assert false, "the value is an origin"
+            anthropic_origin()
+
+fn fault_name(fault: OriginFault) -> StrView
+    match fault
+        OriginFault.Malformed(_) => "malformed"
+        OriginFault.NotHttps => "not https"
+        OriginFault.HasPath => "has a path"
+        OriginFault.NoHost => "no host"
+        OriginFault.InvalidPort => "invalid port"
+
+# Why `text` is refused. Fails the calling test when it is accepted.
+[[test_helper]]
+fn refusal(text: StrView) -> StrView
+    match api_origin(Some(text))
+        Ok(_) =>
+            assert false, "the value is refused"
+            ""
+        Err(e) => fault_name(e.fault)
+
+[[test]]
+fn test_api_origin_is_anthropic_when_unset_or_empty() -> i32
+    let empties: [2]Option<StrView> = [None, Some("")]
+    for value in empties
+        match api_origin(value)
+            Ok(origin) =>
+                assert origin.host.eq("api.anthropic.com"), "the default host"
+                assert origin.port == 443, "the default port"
+                assert origin.address.is_none(), "a name, looked up"
+                let header: String = origin.host_header()
+                assert header.as_view().eq("api.anthropic.com"), "no port in the Host header"
+            Err(_) =>
+                assert false, "unset or empty is the default"
+    0
+
+[[test]]
+fn test_api_origin_takes_a_host_alone() -> i32
+    let origin: ApiOrigin = origin_of("https://proxy.example")
+    assert origin.host.eq("proxy.example"), "the host"
+    assert origin.port == 443, "https's port"
+    assert origin.address.is_none(), "a name is looked up"
+    let header: String = origin.host_header()
+    assert header.as_view().eq("proxy.example"), "the Host header"
+    0
+
+[[test]]
+fn test_api_origin_takes_a_host_and_port() -> i32
+    let origin: ApiOrigin = origin_of("https://proxy.example:8443")
+    assert origin.host.eq("proxy.example"), "the host without the port"
+    assert origin.port == 8443, "the port"
+    let header: String = origin.host_header()
+    assert header.as_view().eq("proxy.example:8443"), "the port is in the Host header"
+    let explicit: ApiOrigin = origin_of("https://proxy.example:443")
+    let plain: String = explicit.host_header()
+    assert plain.as_view().eq("proxy.example"), "port 443 is left out of the Host header"
+    0
+
+[[test]]
+fn test_api_origin_ipv4_literal_is_its_own_address() -> i32
+    let origin: ApiOrigin = origin_of("https://10.0.2.2:44321")
+    assert origin.host.eq("10.0.2.2"), "the address is the server name"
+    assert origin.port == 44321, "the port"
+    let want: IpAddr = IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 2]))
+    match origin.address
+        Some(ip) =>
+            assert ip.equals(@want), "the literal's address"
+        None =>
+            assert false, "an IPv4 literal is not looked up"
+    let header: String = origin.host_header()
+    assert header.as_view().eq("10.0.2.2:44321"), "the Host header"
+    0
+
+[[test]]
+fn test_api_origin_ipv6_literal_is_bracketed_only_in_the_host_header() -> i32
+    let origin: ApiOrigin = origin_of("https://[::1]:8443")
+    assert origin.host.eq("::1"), "the server name has no brackets"
+    let want: IpAddr = IpAddr.V6(Ipv6Addr.localhost())
+    match origin.address
+        Some(ip) =>
+            assert ip.equals(@want), "the literal's address"
+        None =>
+            assert false, "an IPv6 literal is not looked up"
+    let header: String = origin.host_header()
+    assert header.as_view().eq("[::1]:8443"), "the Host header brackets it"
+    0
+
+[[test]]
+fn test_api_origin_allows_a_trailing_slash() -> i32
+    let named: ApiOrigin = origin_of("https://proxy.example/")
+    assert named.host.eq("proxy.example"), "the host before the slash"
+    assert named.port == 443, "https's port"
+    let local: ApiOrigin = origin_of("https://10.0.2.2:44321/")
+    assert local.host.eq("10.0.2.2"), "the address before the port"
+    assert local.port == 44321, "the port before the slash"
+    0
+
+[[test]]
+fn test_api_origin_refuses_a_scheme_other_than_https() -> i32
+    assert refusal("http://proxy.example").eq("not https"), "plain http"
+    assert refusal("ftp://proxy.example").eq("not https"), "another scheme"
+    assert refusal("proxy.example").eq("not https"), "no scheme"
+    assert refusal("localhost:8080").eq("not https"), "host:port reads as a scheme"
+    0
+
+[[test]]
+fn test_api_origin_refuses_more_than_the_origin() -> i32
+    assert refusal("https://proxy.example/v1").eq("has a path"), "a path"
+    assert refusal("https://proxy.example/v1/messages").eq("has a path"), "the endpoint's path"
+    assert refusal("https://proxy.example//").eq("has a path"), "two slashes"
+    assert refusal("https://proxy.example?beta=1").eq("has a path"), "a query"
+    assert refusal("https://proxy.example#top").eq("has a path"), "a fragment"
+    assert refusal("https://user@proxy.example").eq("has a path"), "userinfo"
+    0
+
+[[test]]
+fn test_api_origin_refuses_an_empty_host() -> i32
+    assert refusal("https://").eq("no host"), "nothing after the scheme"
+    assert refusal("https:///").eq("no host"), "only the slash"
+    assert refusal("https://:8443").eq("no host"), "a port with no host"
+    assert refusal("https:").eq("no host"), "no authority"
+    0
+
+[[test]]
+fn test_api_origin_refuses_a_bad_port() -> i32
+    assert refusal("https://proxy.example:0").eq("invalid port"), "port 0"
+    assert refusal("https://proxy.example:65536").eq("invalid port"), "one past the largest port"
+    assert refusal("https://proxy.example:https").eq("invalid port"), "not a number"
+    assert refusal("https://proxy.example:").eq("invalid port"), "an empty port"
+    assert refusal("https://[::1]:").eq("invalid port"), "an empty port after an IPv6 literal"
+    let largest: ApiOrigin = origin_of("https://proxy.example:65535")
+    assert largest.port == 65535, "the largest port"
+    0
+
+[[test]]
+fn test_api_origin_refuses_a_malformed_url() -> i32
+    assert refusal("https://[::1").eq("malformed"), "an unclosed bracket"
+    assert refusal("https://prox y.example").eq("malformed"), "a space in the host"
+    0
+
+[[test]]
+fn test_origin_error_names_the_variable_and_its_value() -> i32
+    match api_origin(Some("http://proxy.example"))
+        Ok(_) =>
+            assert false, "http is refused"
+        Err(e) =>
+            let msg: String = e.describe()
+            assert msg.as_view().contains("ANTHROPIC_BASE_URL"), "the variable"
+            assert msg.as_view().contains("http://proxy.example"), "its value"
+            assert msg.as_view().contains("https://"), "what it must be"
+    0

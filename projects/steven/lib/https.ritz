@@ -26,11 +26,10 @@ import http.message { HttpError, Method, Request }
 import http.stream { Stream, StreamError }
 import http.tcp { TcpStream }
 
+import lib.api_origin { ApiOrigin }
 import lib.model { OAUTH_BETA, USER_AGENT }
 
-const HOST: StrView = "api.anthropic.com"
 const PATH: StrView = "/v1/messages"
-const PORT: i32 = 443
 # A coding turn writes a program before the first byte comes back. 20s drops
 # that response. Three minutes covers a short program and its tool calls.
 const TIMEOUT_MS: i32 = 180000
@@ -150,14 +149,16 @@ impl MessagesReply
             Ok(_) => Ok(string_from_bytes(span_from_vec<u8>(@buf)))
             Err(e) => Err(http_failed(@self.client, e))
 
-# POST `body` to /v1/messages with `token` as the bearer, and read the
-# response's head: the body is read from the reply. Any status is Ok, a
+# POST `body` to `origin`'s /v1/messages with `token` as the bearer, and
+# read the response's head: the body is read from the reply. Any status is Ok, a
 # 4xx the caller reports. A dropped connection is tried again; a refusal
 # from the server is not.
-pub fn post_messages(token: StrView, body: StrView) -> Result<MessagesReply, NetError>
+pub fn post_messages(
+    origin: @ApiOrigin, token: StrView, body: StrView
+) -> Result<MessagesReply, NetError>
     var attempt: i64 = 0
     loop
-        match post_once(token, body)
+        match post_once(origin, token, body)
             Ok(reply) => return Ok(reply)
             Err(err) =>
                 let shown: String = err.describe()
@@ -166,12 +167,13 @@ pub fn post_messages(token: StrView, body: StrView) -> Result<MessagesReply, Net
                 if not retry or attempt >= POST_ATTEMPTS
                     return Err(rehome(shown))
 
-fn post_once(token: StrView, body: StrView) -> Result<MessagesReply, NetError>
-    let ip: String = resolve()?
-    let tls: TlsStream<Pipe> = open_tls(ip.as_view())?
+fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<MessagesReply, NetError>
+    let ip: String = resolve(origin)?
+    let tls: TlsStream<Pipe> = open_tls(origin, ip.as_view())?
     var client = client_new(HttpsConn { inner: tls, tls_error: string_new() })
     var req: Request = Request.new(Method.Post, PATH)
-    req.add_header("Host", HOST)
+    let host: String = origin.host_header()
+    req.add_header("Host", host.as_view())
     req.add_header("Connection", "close")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
@@ -242,8 +244,18 @@ fn rehome(shown: String) -> NetError
         return NetError.Certificate
     NetError.Http(shown)
 
-fn resolve() -> Result<String, NetError>
-    match lookup_host(HOST)
+# The IPv4 address to dial, as text. An IP literal host is not looked up;
+# TcpStream dials IPv4 only, so an IPv6 one is refused.
+fn resolve(origin: @ApiOrigin) -> Result<String, NetError>
+    match origin.address
+        Some(ip) =>
+            match ip
+                IpAddr.V4(v4) => return Ok(v4.to_string())
+                IpAddr.V6(_) =>
+                    let why: String = string_from("an IPv6 address is not supported")
+                    return Err(NetError.Connect(why))
+        None => pass
+    match lookup_host(origin.host)
         Ok(addrs) =>
             var i: i64 = 0
             while i < addrs.len()
@@ -254,8 +266,8 @@ fn resolve() -> Result<String, NetError>
             Err(NetError.Lookup(string_from("no IPv4 address")))
         Err(e) => Err(NetError.Lookup(e.describe()))
 
-fn dial(ip: StrView) -> Result<TcpStream, NetError>
-    match TcpStream.connect_timeout(ip, PORT, TIMEOUT_MS)
+fn dial(ip: StrView, port: u16) -> Result<TcpStream, NetError>
+    match TcpStream.connect_timeout(ip, port as i32, TIMEOUT_MS)
         Ok(conn) =>
             var tcp: TcpStream = conn
             match tcp.set_timeout(TIMEOUT_MS)
@@ -267,14 +279,14 @@ fn dial(ip: StrView) -> Result<TcpStream, NetError>
 # mismatch, or an expired certificate stops the call. The bearer is not sent
 # on an unverified socket. `tls_stream_connect_insecure` is for tests of the
 # record layer, not for this client.
-fn open_tls(ip: StrView) -> Result<TlsStream<Pipe>, NetError>
-    let tcp: TcpStream = dial(ip)?
+fn open_tls(origin: @ApiOrigin, ip: StrView) -> Result<TlsStream<Pipe>, NetError>
+    let tcp: TcpStream = dial(ip, origin.port)?
     let roots: CaStore = match CaStore.load_system()
         Ok(store) => store
         Err(e) =>
             let why: String = e.describe()
             return Err(NetError.Tls(why))
-    match tls_stream_connect(Pipe { tcp: tcp }, HOST, roots)
+    match tls_stream_connect(Pipe { tcp: tcp }, origin.host, roots)
         Ok(stream) => Ok(stream)
         Err(e) => Err(tls_failed(e))
 

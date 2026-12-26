@@ -3515,7 +3515,7 @@ page-aligned object and holds its packed `CAP_TYPE_SHM` handle;
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `shm_map_handle` | `fn(u64) -> Result<u64, Errno>` | Map the packed handle and return its user address. A generation with the high bit set is still a handle. `Err(Perm)` when this process does not hold it, `Err(NoMem)` when the window is full |
-| `shm_notify` | `fn(u64, u32) -> Result<(), Errno>` | Post DATA (1) and/or SPACE (2) to the other holders. `Err(Inval)` for zero or any other bit, `Err(Perm)` when the handle is not held, `Other(19)` when there is no peer |
+| `shm_notify` | `fn(u64, u32) -> Result<(), Errno>` | Post DATA (1) and/or SPACE (2) to the other holders. `Err(Inval)` for zero or any other bit, `Err(Perm)` when the handle is not held, `NoDev` when there is no peer |
 | `shm_wait` | `fn([u8]) -> Result<i64, Errno>` | One wait. The buffer is a 40-byte WaitRequest; shorter is `Err(Inval)`. Ok is 2 when records were copied and 1 at the deadline, and the kernel writes out_count into the buffer |
 
 `SHM_RIGHT_READ`, `SHM_RIGHT_WRITE` and `SHM_RIGHT_GRANT` are the rights
@@ -3797,12 +3797,12 @@ fn mode_width() -> i32
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `fb_info` | `fn() -> Result<FbInfo, Errno>` | The firmware mode. `Other(19)` when nothing is published, `Other(14)` when the kernel cannot write the record. A mode of all zeroes is not an error of this call |
-| `fb_map` | `fn() -> Result<u64, Errno>` | The frame's user address. `Perm` without the display capability, `Other(19)` when no display is published, `NoMem` when a page cannot be mapped. The kernel console stops drawing until this process exits |
+| `fb_info` | `fn() -> Result<FbInfo, Errno>` | The firmware mode. `NoDev` when nothing is published, `Fault` when the kernel cannot write the record. A mode of all zeroes is not an error of this call |
+| `fb_map` | `fn() -> Result<u64, Errno>` | The frame's user address. `Perm` without the display capability, `NoDev` when no display is published, `NoMem` when a page cannot be mapped. The kernel console stops drawing until this process exits |
 | `fb_epoch` | `fn() -> Result<u64, Errno>` | Owners in the high 32 bits and maps in the low 32. The kernel answers that word, not an errno |
-| `ivshmem_map` | `fn() -> Result<IvshmemMap, Errno>` | The shared window. `Other(19)` when the device or BAR 2 is absent, `Inval` when the BAR is not page-aligned or shorter than a page, `NoMem` when a page table is full, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
-| `gpu_submit` | `fn([u8], [u8]) -> Result<(), Errno>` | One virtio-gpu control command. The kernel reads the command and writes the response. `Inval` when the command is empty, either buffer is longer than 512 bytes, or the command is not one allowed Venus command, `Perm` without the GPU capability or for an id this process does not own, `NoMem` when the id table is full, `Other(19)` when no virtio-gpu is up, `Io` when the device does not answer, `Other(14)` when the command is not readable or the response is not writable. The syscall answers 0. A device error is 0 as well: its code is in the response, and the id is not recorded |
-| `gpu_map` | `fn(u32) -> Result<GpuHostMap, Errno>` | One blob this process created. The address comes from the process's mmap cursor. `Perm` without the GPU capability or when that blob is not mapped, `Other(19)` when the device or its host window is absent, `Inval` when the window cannot hold the blob, `NoMem` when the address space or a page table cannot hold it, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
+| `ivshmem_map` | `fn() -> Result<IvshmemMap, Errno>` | The shared window. `NoDev` when the device or BAR 2 is absent, `Inval` when the BAR is not page-aligned or shorter than a page, `NoMem` when a page table is full, `Fault` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
+| `gpu_submit` | `fn([u8], [u8]) -> Result<(), Errno>` | One virtio-gpu control command. The kernel reads the command and writes the response. `Inval` when the command is empty, either buffer is longer than 512 bytes, or the command is not one allowed Venus command, `Perm` without the GPU capability or for an id this process does not own, `NoMem` when the id table is full, `NoDev` when no virtio-gpu is up, `Io` when the device does not answer, `Fault` when the command is not readable or the response is not writable. The syscall answers 0. A device error is 0 as well: its code is in the response, and the id is not recorded |
+| `gpu_map` | `fn(u32) -> Result<GpuHostMap, Errno>` | One blob this process created. The address comes from the process's mmap cursor. `Perm` without the GPU capability or when that blob is not mapped, `NoDev` when the device or its host window is absent, `Inval` when the window cannot hold the blob, `NoMem` when the address space or a page table cannot hold it, `Fault` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
 
 ### ipc
 
@@ -4017,9 +4017,11 @@ number is lost. The variant names follow Harland's kernel `Errno`; the raw
 pub enum Errno
     Perm            # EPERM 1
     NoEnt           # ENOENT 2
+    Srch            # ESRCH 3
     Intr            # EINTR 4
     Io              # EIO 5
     TooBig          # E2BIG 7
+    NoExec          # ENOEXEC 8
     BadF            # EBADF 9
     Child           # ECHILD 10
     Again           # EAGAIN 11
@@ -4028,18 +4030,25 @@ pub enum Errno
     Fault           # EFAULT 14
     Busy            # EBUSY 16
     Exist           # EEXIST 17
+    Xdev            # EXDEV 18
     NoDev           # ENODEV 19
     NotDir          # ENOTDIR 20
     IsDir           # EISDIR 21
     Inval           # EINVAL 22
+    NFile           # ENFILE 23
+    MFile           # EMFILE 24
     NotTy           # ENOTTY 25
     FBig            # EFBIG 27
     NoSpc           # ENOSPC 28
     RoFs            # EROFS 30
+    MLink           # EMLINK 31
     Pipe            # EPIPE 32
+    Range           # ERANGE 34
     NameTooLong     # ENAMETOOLONG 36
     NoSys           # ENOSYS 38
     NotEmpty        # ENOTEMPTY 39
+    Loop            # ELOOP 40
+    Overflow        # EOVERFLOW 75
     AddrInUse       # EADDRINUSE 98
     ConnReset       # ECONNRESET 104
     TimedOut        # ETIMEDOUT 110
@@ -4151,9 +4160,9 @@ fn stream_blocks(block: Span<u8>, blocks: i64) -> Result<(), Errno>
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Perm`: this process holds no audio capability. `Inval`: empty or not whole frames. `Other(16)` (EBUSY): another process has the stream. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the device stopped playing |
-| `pcm_open` | `fn() -> Result<PcmStream, Errno>` | Open the output stream, silent until the first write. `Perm`, `Other(16)` (EBUSY), `Other(19)` (ENODEV) as above |
-| `pcm_error_message` | `fn(e: Errno) -> StrView` | `e` for a person: "this program may not use the audio output" for `Perm`, "another program is using the audio output" for `Other(16)`, "there is no audio output" for `Other(19)`, else `e.message()` |
+| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Perm`: this process holds no audio capability. `Inval`: empty or not whole frames. `Other(16)` (EBUSY): another process has the stream. `NoDev` (ENODEV): no output, and always on Linux. `Io`: the device stopped playing |
+| `pcm_open` | `fn() -> Result<PcmStream, Errno>` | Open the output stream, silent until the first write. `Perm`, `Other(16)` (EBUSY), `NoDev` (ENODEV) as above |
+| `pcm_error_message` | `fn(e: Errno) -> StrView` | `e` for a person: "this program may not use the audio output" for `Perm`, "another program is using the audio output" for `Busy`, "there is no audio output" for `NoDev`, else `e.message()` |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -4420,13 +4429,13 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 | `access` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | `path` permits `mode`: `F_OK` (exists), or `R_OK` + `W_OK` + `X_OK` summed (real uid, as access(2)). Harland enforces no permission bits: an existing path permits every mode (AGAST #4959) |
 | `chdir` | `fn(path: StrView) -> Result<(), Errno>` | Change the working directory |
 | `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute; Linux and Harland |
-| `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Other(18))` (EXDEV) across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
+| `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Xdev)` across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
 | `chmod` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | Set permission bits (`493` = 0755) |
 | `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
 | `hard_link` | `fn(existing: StrView, new_path: StrView) -> Result<(), Errno>` | Give the file at `existing` a second name, `new_path` (link(2)); `Err(Exist)` if `new_path` is taken. Harland has no link(2): `Err(NoSys)` |
 | `creation_mask` | `fn() -> i32` | The process's umask: the permission bits a new file is made without. Harland has no permission bits: `0` |
 | `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink |
-| `real_path` | `fn(path: StrView) -> Result<String, Errno>` | The absolute path with every link, `.` and `..` resolved, as realpath(3) gives it (a link is followed before a `..` after it); a relative `path` starts from the working directory. `Err(NoEnt)` for a missing name or an empty `path`, `Err(NotDir)` for a non-directory with more after it (a trailing `/` included), `Err(Other(40))` (ELOOP) after 40 links. Harland has no links: it checks each name exists |
+| `real_path` | `fn(path: StrView) -> Result<String, Errno>` | The absolute path with every link, `.` and `..` resolved, as realpath(3) gives it (a link is followed before a `..` after it); a relative `path` starts from the working directory. `Err(NoEnt)` for a missing name or an empty `path`, `Err(NotDir)` for a non-directory with more after it (a trailing `/` included), `Err(Loop)` after 40 links. Harland has no links: it checks each name exists |
 | `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks). Harland has no utimensat(2): `Err(NoSys)` |
 | `birth_time` | `fn(path: StrView, follow: bool) -> Result<Option<i64>, Errno>` | When the file was created, in ns since the epoch (statx(2)'s btime); `None` when the file system records none. Harland: always `None` for an existing path |
 | `fs_space` | `fn(path: StrView) -> Result<FsSpace, Errno>` | The space of the file system holding `path` (statfs(2)): `fs_type`, `block_size`, `fragment_size` (the unit of the counts), `blocks`, `free`, `available`, `files`, `files_free`. Harland has no statfs: `Err(NoSys)` |
@@ -4874,7 +4883,7 @@ copies one NetInfo (`NET_INFO_BYTES`, 12) and `net_addr_into` one NetAddr
 (`NET_ADDR_BYTES`, 432), the sizes `driver_abi/test/test_layout.ritz` pins. A shorter buffer is
 `Err(Inval)` before the kernel writes. `net_exchange` returns the app's
 exchange. `net_publish` and `net_publish_async` publish a record the
-caller holds. No published record is the kernel's ENODEV, as `Other(19)`.
+caller holds. No published record is the kernel's ENODEV, as `NoDev`.
 
 **Targets**: Linux has no snapshot, no exchange and no publish. A buffer
 long enough for the record, and `net_exchange`, `net_publish` and
@@ -4893,9 +4902,9 @@ fn read_link() -> i32
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `net_info_into` | `fn([u8]) -> Result<(), Errno>` | Copy the link record into the buffer. `Err(Inval)` under 12 bytes, `Other(19)` while nothing is published, `Other(14)` when the buffer is not writable |
-| `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 432 bytes, `Other(19)` with no lease, `Other(14)` when the buffer is not writable |
-| `net_exchange` | `fn() -> Result<CapHandle, Errno>` | The app's exchange with the network service. `Other(19)` while no service is published. The generation may set the high bit |
+| `net_info_into` | `fn([u8]) -> Result<(), Errno>` | Copy the link record into the buffer. `Err(Inval)` under 12 bytes, `NoDev` while nothing is published, `Fault` when the buffer is not writable |
+| `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 432 bytes, `NoDev` with no lease, `Fault` when the buffer is not writable |
+| `net_exchange` | `fn() -> Result<CapHandle, Errno>` | The app's exchange with the network service. `NoDev` while no service is published. The generation may set the high bit |
 | `net_publish` | `fn(u64) -> Result<(), Errno>` | Publish the record the handle names. `Err(Perm)` without a publish right on the link or the address object, `Err(Again)` while its generation is not yet stable |
 | `net_publish_async` | `fn(u64) -> Result<(), Errno>` | Ask the kernel to publish and return without waiting. The call itself does not fail on Harland; a refused handle is reported on the service's next publish |
 
@@ -5057,7 +5066,7 @@ struct Datagram
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `socket_tcp` | `fn() -> Result<Socket, Errno>` | A TCP socket, or `Err(errno)` from socket(2) (e.g. `Other(24)`, EMFILE) |
+| `socket_tcp` | `fn() -> Result<Socket, Errno>` | A TCP socket, or `Err(errno)` from socket(2) (e.g. `MFile`) |
 | `socket_tcp_nonblock` | `fn() -> Result<Socket, Errno>` | A non-blocking TCP socket, or `Err(errno)` |
 | `socket_udp` | `fn() -> Result<Socket, Errno>` | A UDP socket, or `Err(errno)` |
 | `socket_tcp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A TCP socket of `addr`'s family, IPv4 or IPv6 |

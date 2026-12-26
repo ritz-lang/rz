@@ -1,0 +1,128 @@
+# api_origin: where the Messages API is, from $ANTHROPIC_BASE_URL.
+#
+# Claude Code's variable. Unset or empty is https://api.anthropic.com. A set
+# value is an `https://host[:port]` origin, with at most a trailing `/`.
+# The host is the TLS server name, the Host header and the name looked up;
+# an IP literal host is its own address and is never looked up.
+
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url, UrlError }
+
+pub const BASE_URL_VAR: StrView = "ANTHROPIC_BASE_URL"
+
+const DEFAULT_HOST: StrView = "api.anthropic.com"
+const HTTPS: StrView = "https"
+const HTTPS_PORT: u16 = 443
+const SCHEME_END: StrView = "://"
+
+# Why a value of $ANTHROPIC_BASE_URL is not an API origin.
+pub enum OriginFault
+    Malformed(UrlError)         # not a URL at all
+    NotHttps                    # no scheme, or one other than https
+    HasPath                     # a path, query, fragment or userinfo besides host[:port]
+    NoHost
+    InvalidPort                 # empty, not a number, 0, or above 65535
+
+pub struct OriginError
+    fault: OriginFault
+    value: StrView              # the variable's text, which outlives the error
+
+impl OriginError
+    # The refusal as one line, naming the variable and its value.
+    pub fn describe(self: @OriginError) -> String
+        var out: String = string_new()
+        let value: StrView = self.value
+        format_into(@&out, "{BASE_URL_VAR} `{value}` ")
+        match self.fault
+            OriginFault.Malformed(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "is not a URL: {why.as_view()}")
+            OriginFault.NotHttps => out.push_str("is not an https:// URL")
+            OriginFault.HasPath => out.push_str("is more than https://host[:port]")
+            OriginFault.NoHost => out.push_str("names no host")
+            OriginFault.InvalidPort => out.push_str("has a port that is not 1 to 65535")
+        out
+
+# The API's host and port.
+pub struct ApiOrigin
+    host: StrView               # without IPv6 brackets; views api_origin's text or a literal
+    port: u16
+    address: Option<IpAddr>     # the host itself when it is an IP literal
+
+impl ApiOrigin
+    # The Host header's value: the host, bracketed when it is IPv6, with
+    # `:port` unless the port is 443.
+    pub fn host_header(self: @ApiOrigin) -> String
+        var out: String = string_new()
+        let host: StrView = self.host
+        match self.address
+            Some(ip) =>
+                match ip
+                    IpAddr.V4(_) => out.push_str(host)
+                    IpAddr.V6(_) => format_into(@&out, "[{host}]")
+            None => out.push_str(host)
+        if self.port != HTTPS_PORT
+            out.push_str(":")
+            out.push_i64(self.port as i64)
+        out
+
+# https://api.anthropic.com, the origin when the variable is unset or empty.
+pub fn anthropic_origin() -> ApiOrigin
+    ApiOrigin { host: DEFAULT_HOST, port: HTTPS_PORT, address: None }
+
+# The origin `value` of $ANTHROPIC_BASE_URL names; None or empty is
+# anthropic_origin(). The origin's host and any error view `value`.
+pub fn api_origin(value: Option<StrView>) -> Result<ApiOrigin, OriginError>
+    let text: StrView = value.unwrap_or("")
+    if text.is_empty()
+        return Ok(anthropic_origin())
+    let url: Url = match Url.parse(text)
+        Ok(parsed) => parsed
+        Err(e) => return Err(refused(url_fault(e), text))
+    if not url.scheme().unwrap_or("").eq_ignore_ascii_case(HTTPS)
+        return Err(refused(OriginFault.NotHttps, text))
+    if url.userinfo().is_some() or url.query().is_some() or url.fragment().is_some()
+        return Err(refused(OriginFault.HasPath, text))
+    let path: StrView = url.path()
+    if not path.is_empty() and not path.eq("/")
+        return Err(refused(OriginFault.HasPath, text))
+    if not url.has_authority()
+        return Err(refused(OriginFault.NoHost, text))
+    let authority: StrView = authority_of(text)
+    let host: StrView = host_of(authority)
+    if host.is_empty()
+        return Err(refused(OriginFault.NoHost, text))
+    # Url reads `host:` as no port; here it is a port left out by mistake.
+    let port: u16 = url.port().unwrap_or(HTTPS_PORT)
+    if port == 0 or authority.ends_with(":")
+        return Err(refused(OriginFault.InvalidPort, text))
+    Ok(ApiOrigin { host: host, port: port, address: url.host_addr() })
+
+# The origin $ANTHROPIC_BASE_URL names, as api_origin reads it.
+pub fn api_origin_from_env() -> Result<ApiOrigin, OriginError>
+    api_origin(env_get(BASE_URL_VAR))
+
+fn refused(fault: OriginFault, text: StrView) -> OriginError
+    OriginError { fault: fault, value: text }
+
+fn url_fault(e: UrlError) -> OriginFault
+    match e
+        UrlError.BadPort(_) => OriginFault.InvalidPort
+        _ => OriginFault.Malformed(e)
+
+# The `host[:port]` of a value Url has parsed with an authority: from
+# after `://` to the first `/`.
+fn authority_of(text: StrView) -> StrView
+    let rest: StrView = text.skip(text.find(SCHEME_END) + SCHEME_END.len)
+    rest.take(rest.find_byte('/'))
+
+# The host in `host[:port]`, without an IPv6 literal's brackets.
+fn host_of(authority: StrView) -> StrView
+    if authority.starts_with("[")
+        return authority.slice(1, authority.find_byte(']'))
+    authority.take(authority.find_byte(':'))
