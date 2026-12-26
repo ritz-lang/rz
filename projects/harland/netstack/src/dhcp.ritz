@@ -84,6 +84,7 @@ const MSG_OFFER: u8 = 2
 const MSG_REQUEST: u8 = 3
 const MSG_ACK: u8 = 5
 const MSG_NAK: u8 = 6
+const MSG_RELEASE: u8 = 7
 
 # The DNS and NTP servers one lease can hold, and the decoded search-list
 # bytes (driver_abi.link's NetAddr carries the same bounds).
@@ -95,6 +96,8 @@ pub const DNS_SEARCH_MAX: i64 = 255
 const SEND_OPTS_LEN: i64 = 13
 # Options 50 and 54, 6 bytes each: only the request in Requesting.
 const SELECT_OPTS_LEN: i64 = 12
+# Option 53 (3 bytes), option 54 (6) and the end (1): all a release carries.
+const RELEASE_OPTS_LEN: i64 = 10
 
 pub enum DhcpState
     Idle                             # INIT
@@ -179,8 +182,8 @@ pub struct DhcpStep
     record: DhcpRecord
     send: Option<DhcpSend>
 
-# One message written by DhcpClient.payload_write: the payload is
-# out[0..len], to go from src:68 to dst:67.
+# One message written by DhcpClient.payload_write or release: the payload
+# is out[0..len], to go from src:68 to dst:67.
 pub struct DhcpTx
     src: u32
     dst: u32
@@ -617,17 +620,7 @@ impl DhcpClient
             server = pinned
         if send == DhcpSend.Renew
             dst = server
-        for i in 0..len
-            out[i] = 0
-        out[0] = BOOTREQUEST
-        out[1] = HTYPE_ETHERNET
-        out[2] = HLEN_ETHERNET
-        endian_write_u32_be(out, OFF_XID, self.xid)
-        endian_write_u16_be(out, OFF_FLAGS, flags)
-        endian_write_u32_be(out, OFF_CIADDR, ciaddr)
-        for i in 0..6
-            out[OFF_CHADDR + i] = self.chaddr[i]
-        endian_write_u32_be(out, OFF_MAGIC, DHCP_MAGIC)
+        self.request_begin(out, len, flags, ciaddr)
         var at = DHCP_OPTIONS_OFF
         out[at] = OPT_MSG_TYPE
         out[at + 1] = 1
@@ -654,6 +647,49 @@ impl DhcpClient
         out[at + 8] = OPT_SEARCH
         out[at + 9] = OPT_END
         Ok(DhcpTx { src: src, dst: dst, len: len })
+
+    # Give the lease up (RFC 2131 section 4.4.6): write its DHCPRELEASE
+    # into `out`, to go unicast from the leased address to the server that
+    # granted it, and forget the lease. With a lease the client is Idle
+    # afterwards with no restart armed, as after link_down(), and the
+    # caller clears its address record, whether or not the message fit
+    # (TooBig: nothing is written). Without a lease nothing changes, an
+    # exchange under way goes on, and the answer is Unroutable.
+    pub fn release(self: @&DhcpClient, out: [u8]) -> Result<DhcpTx, SendError>
+        let held = match self.lease
+            Some(l) => l
+            None => return Err(SendError.Unroutable)
+        self.forget()
+        self.deadline = None
+        let len = DHCP_OPTIONS_OFF + RELEASE_OPTS_LEN
+        if out.len < len
+            return Err(SendError.TooBig)
+        self.next_xid()
+        self.request_begin(out, len, 0, held.addr)
+        let at = DHCP_OPTIONS_OFF
+        out[at] = OPT_MSG_TYPE
+        out[at + 1] = 1
+        out[at + 2] = MSG_RELEASE
+        out[at + 3] = OPT_SERVER_ID
+        out[at + 4] = 4
+        endian_write_u32_be(out, at + 5, held.server)
+        out[at + 9] = OPT_END
+        Ok(DhcpTx { src: held.addr, dst: held.server, len: len })
+
+    # Zero out[0..len] and write a BOOTREQUEST's fixed fields under this
+    # client's transaction id; the options start at DHCP_OPTIONS_OFF.
+    fn request_begin(self: @DhcpClient, out: [u8], len: i64, flags: u16, ciaddr: u32)
+        for i in 0..len
+            out[i] = 0
+        out[0] = BOOTREQUEST
+        out[1] = HTYPE_ETHERNET
+        out[2] = HLEN_ETHERNET
+        endian_write_u32_be(out, OFF_XID, self.xid)
+        endian_write_u16_be(out, OFF_FLAGS, flags)
+        endian_write_u32_be(out, OFF_CIADDR, ciaddr)
+        for i in 0..6
+            out[OFF_CHADDR + i] = self.chaddr[i]
+        endian_write_u32_be(out, OFF_MAGIC, DHCP_MAGIC)
 
     # Enter Selecting with a fresh offer slot and the first discover wait.
     fn discover(self: @&DhcpClient, now_ms: u64, rand: u32)

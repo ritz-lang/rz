@@ -1,337 +1,518 @@
-# net/stack.ritz - Network Stack
+# net/stack.ritz - the kernel's network edge: one NIC, the clock and the log
 #
-# Main network stack initialization, packet polling, and dispatch.
-# This is the central coordination point for all network layers.
+# net/host.ritz is the kernel's IPv4 host as functions from frame to frame.
+# This module gives it a NIC, the time and the serial log: it receives a
+# frame, hands it to the host, sends what the host answers and logs what
+# the frame was.
 #
-# Uses the netdev abstraction layer to support multiple network backends
-# (VirtIO-net, ENA, etc) without protocol-level changes.
+# The NIC is a NetDevice an in-kernel driver runs (ENA, or virtio-net on a
+# boot that does not translate DMA) or the kernel's seat on the ring-1
+# driver's frame rings (net/ring.ritz, RING1_DRIVER.md section 8).
+# net_stack_init picks: a NetDevice wins, else the ring once its driver has
+# published a link; the frame-ring boot test selects the ring by hand.
+# net_stack_release ends the stack at the frame-seat handoff, when
+# /bin/netd becomes the host.
 #
-# With net_via_ring set, net_get_mac, net_send, net_poll and net_wait_rx are
-# instead the kernel seat on the ring-1 driver's frame rings (net/ring.ritz,
-# RING1_DRIVER.md section 8). net_stack_init sets it when no NetDevice was
-# found and the ring-1 driver has published its link (the cutover); the
-# frame-ring boot test sets it by hand. net_stack_release ends it at the
-# frame-seat handoff.
+# One context runs all of this: pid 1 through the boot self-test, or the
+# panic path's crash export, which never returns. The two frame buffers
+# are static on that account; nothing here is reentrant.
 
-import klog { klog }
-import net.types { ETHERTYPE_ARP, ETHERTYPE_IPV4, IP_PROTO_ICMP, IP_PROTO_UDP, IP_PROTO_TCP, IP_HEADER_SIZE, ETH_HEADER_SIZE, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, UDP_HEADER_SIZE }
-import net.eth { eth_parse_header, EthHeader }
-import net.arp { arp_init, arp_handle_packet }
-import net.ip { ip_init, ip_is_configured, ip_print_config, ip_get_header_len, ip_get_protocol }
-import net.icmp { icmp_handle_packet }
-import net.udp { udp_get_src_port, udp_get_dst_port }
-import net.dhcp { dhcp_discover, dhcp_handle_packet, dhcp_is_configured, dhcp_reset }
-import net.ring { RxWait, Send, take_rx, ring_poll, ring_send }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import klog { klog, klog_dec }
+import serial { StrView }
+import arch.x86_64.tsc { delay_us, time_ns }
+import driver_abi.link { NetInfo, NETDEV_TYPE_ENA }
 import driver_abi.spsc { FrameBytes }
+import drivers.netdev { NetDevice, NETDEV_TYPE_NONE, netdev_init }
+import net.host { Heard, Host, LeaseAsk, Ping, Release, Resolve }
+import net.ring { RxWait, Send, ring_poll, ring_send, take_rx }
+import netstack.arp { ARP_HOP_CAP }
+import netstack.ethernet { MacAddr }
+import netstack.ipv4 { Ipv4Config, ipv4_unconfigured }
 import syscall.runtime.net { net_info_snapshot, ring_driver_published }
-import syscall.errno { Errno }
-import ritzlib.option
-import ritzlib.span { span_from_ptr }
-import arch.x86_64.tsc { delay_us }
-import drivers.netdev { NetDevice, NETDEV_TYPE_NONE, netdev_init, netdev_get_default, netdev_poll, netdev_wait_rx, netdev_send, netdev_is_running, netdev_print_mac, netdev_type, netdev_type_name, netdev_get_mac }
 
-# ============================================================================
-# Network Stack State
-# ============================================================================
-
-var net_rx_buf: FrameBytes          # FRAME_MAX (2048) bytes
-var net_initialized: bool = false
-var net_device: *NetDevice = 0 as *NetDevice
-# The I/O functions are the frame-ring seat (net/ring.ritz), not netdev_*.
-var net_via_ring: bool = false
-
-# Boot tests only (frame-ring): route the stack's I/O through the ring seat
-# (`on`) or back to the netdev path. Marks the stack initialized with no
-# NetDevice, as net_stack_init's ring branch does.
-pub fn net_ring_select(on: bool)
-    net_via_ring = on
-    net_initialized = on
-    net_device = 0 as *NetDevice
-
-# ============================================================================
-# Initialization
-# ============================================================================
-
-pub fn net_stack_init() -> i32
-    klog("[net] Initializing network stack...\n")
-
-    # Initialize protocol layers
-    arp_init()
-    ip_init()
-
-    # Probe for network devices via netdev abstraction. A NetDevice (ENA)
-    # wins: the ring is then not a second stack path.
-    let dev_count: i32 = netdev_init()
-    if dev_count > 0
-        net_device = netdev_get_default()
-        if net_device == 0 as *NetDevice
-            klog("[net] Failed to get default network device!\n")
-            return -2
-        net_via_ring = false
-        net_initialized = true
-        klog("[net] Network stack initialized\n")
-        return 0
-
-    # No NetDevice: the ring-1 driver's frame rings, once its link snapshot
-    # holds a stable generation (RING1_DRIVER.md section 8)
-    if ring_driver_published()
-        net_device = 0 as *NetDevice
-        net_via_ring = true
-        net_initialized = true
-        klog("[net] Network stack initialized on the ring-1 driver's frame rings\n")
-        return 0
-
-    klog("[net] No network devices found!\n")
-    return -1
-
-# The frame-seat handoff: the kernel's stack stops for good.
-# net_poll and net_wait_rx find it uninitialized, and the IP layer, its
-# ARP cache and DHCP forget the self-test's lease (ip_set_config and
-# ip_set_dns are cleared, not copied anywhere): /bin/netd is the stack now.
-pub fn net_stack_release()
-    net_initialized = false
-    net_via_ring = false
-    net_device = 0 as *NetDevice
-    ip_init()
-    arp_init()
-    dhcp_reset()
-
-# The stack's I/O is the frame-ring seat (net_stack_init's ring branch).
-pub fn net_on_ring() -> bool
-    net_initialized and net_via_ring
-
-# ============================================================================
-# DHCP Configuration
-# ============================================================================
-
-pub fn net_configure_dhcp() -> i32
-    if not net_initialized
-        klog("[net] Stack not initialized!\n")
-        return -1
-
-    klog("[net] Starting DHCP configuration...\n")
-    return dhcp_discover()
-
-# ============================================================================
-# Packet Reception & Dispatch
-# ============================================================================
-
-pub fn net_poll() -> i32
-    if not net_initialized
-        return 0
-
-    if net_via_ring
-        # One frame published now; never parks. A bad slot is skipped.
-        return match ring_poll(@&net_rx_buf)
-            RxWait.Frame(n) => net_dispatch(n as i32)
-            RxWait.Timeout => 0
-            RxWait.NoDriver => 0
-
-    # Poll via netdev abstraction
-    let len: i32 = netdev_poll(net_device, @net_rx_buf[0], 2048)
-    if len <= 0
-        return 0
-    net_dispatch(len)
-
-# Dispatch the `len`-byte frame in net_rx_buf through the Ethernet switch:
-# 1 when a layer took it, else 0.
-fn net_dispatch(len: i32) -> i32
-    # Parse Ethernet header
-    if len < ETH_HEADER_SIZE as i32
-        return 0
-
-    var eth_hdr: EthHeader
-    eth_parse_header(@net_rx_buf[0], @eth_hdr)
-
-    let payload: *u8 = @net_rx_buf[0] + ETH_HEADER_SIZE as i64
-    let payload_len: u32 = (len as u32) - ETH_HEADER_SIZE
-
-    # Dispatch by ethertype
-    if eth_hdr.ethertype == ETHERTYPE_ARP
-        arp_handle_packet(payload, payload_len)
-        return 1
-
-    else if eth_hdr.ethertype == ETHERTYPE_IPV4
-        return handle_ipv4_packet(payload, payload_len, @eth_hdr.src_mac[0])
-
-    return 0
-
-# ============================================================================
-# IPv4 Packet Handling
-# ============================================================================
-
-fn handle_ipv4_packet(ip_data: *u8, ip_len: u32, src_mac: *u8) -> i32
-    if ip_len < IP_HEADER_SIZE
-        return 0
-
-    # Check IP version
-    let ip_version: u8 = (*(ip_data + 0) >> 4) & 0x0F
-    if ip_version != 4
-        return 0
-
-    let ip_hdr_len: u32 = ip_get_header_len(ip_data)
-    if ip_hdr_len < IP_HEADER_SIZE or ip_hdr_len > ip_len
-        return 0
-
-    let protocol: u8 = ip_get_protocol(ip_data)
-    let src_ip: *u8 = ip_data + 12
-    let ip_payload: *u8 = ip_data + ip_hdr_len as i64
-    let ip_payload_len: u32 = ip_len - ip_hdr_len
-
-    if protocol == IP_PROTO_ICMP
-        icmp_handle_packet(ip_payload, ip_payload_len, src_ip, src_mac)
-        return 1
-
-    else if protocol == IP_PROTO_UDP
-        return handle_udp_packet(ip_payload, ip_payload_len, src_ip)
-
-    else if protocol == IP_PROTO_TCP
-        # TODO: TCP handling
-        return 0
-
-    return 0
-
-# ============================================================================
-# UDP Packet Handling
-# ============================================================================
-
-fn handle_udp_packet(udp_data: *u8, udp_len: u32, src_ip: *u8) -> i32
-    if udp_len < UDP_HEADER_SIZE
-        return 0
-
-    let src_port: u16 = udp_get_src_port(udp_data)
-    let dst_port: u16 = udp_get_dst_port(udp_data)
-
-    # DHCP response
-    if src_port == DHCP_SERVER_PORT and dst_port == DHCP_CLIENT_PORT
-        let dhcp_data: *u8 = udp_data + UDP_HEADER_SIZE as i64
-        let dhcp_len: u32 = udp_len - UDP_HEADER_SIZE
-        dhcp_handle_packet(dhcp_data, dhcp_len)
-        return 1
-
-    # TODO: Add more UDP handlers (DNS, user sockets, etc.)
-
-    return 0
-
-# ============================================================================
-# Status Queries
-# ============================================================================
-
-pub fn net_is_ready() -> bool
-    return net_initialized and (net_via_ring or (net_device != 0 as *NetDevice and netdev_is_running(net_device)))
-
-pub fn net_is_configured() -> bool
-    return ip_is_configured()
-
-# Get the active network device
-pub fn net_get_device() -> *NetDevice
-    net_device
-
-# The active device's NETDEV_TYPE_* (NETDEV_TYPE_NONE before init). The EC2
-# peer-ping responder window only runs over ENA: QEMU's virtio-net
-# gate must not wait for a peer that is not there (any other NIC gets the
-# latency window instead).
-# Wait for RX until TSC `deadline` (RING1_DRIVER.md section 8).
-#   Ring: take_rx. Frame(n) means a frame was taken and dispatched;
-#   Timeout is a quiet link at the deadline; NoDriver, the driver is gone.
-#   netdev: sleep until the NIC may have a frame for net_poll,
-#   then Frame(0); a NIC that can't wait on its RX interrupt (ENA) waits
-#   2 ms and returns Timeout. Not initialized: NoDriver.
-pub fn net_wait_rx(deadline: u64) -> RxWait
-    if not net_initialized
-        return RxWait.NoDriver
-    if net_via_ring
-        let got: RxWait = take_rx(deadline, @&net_rx_buf)
-        match got
-            RxWait.Frame(n) => net_dispatch(n as i32)
-            _ => pass
-        return got
-    if netdev_wait_rx(net_device)
-        return RxWait.Frame(0)
-    delay_us(NET_NO_WAIT_US)
-    RxWait.Timeout
+const NS_PER_MS: u64 = 1000000
 
 # How long net_wait_rx sleeps for a NIC that can't wait on its interrupt.
 const NET_NO_WAIT_US: u64 = 2000
 
-pub fn net_device_type() -> u8
-    if net_device == 0 as *NetDevice
-        return NETDEV_TYPE_NONE
-    netdev_type(net_device)
+# The Ethernet MTU, for a link nobody has described.
+const ETHERNET_MTU: u32 = 1500
 
-# Get the MAC address of the active network device. On the ring: the
-# kernel snapshot's MAC (NetPublish, generation >= 2), else six zeros.
-pub fn net_get_mac(mac_out: *u8)
-    if net_via_ring
-        let mac: [6]u8 = match net_info_snapshot()
-            Some(info) => info.mac
-            None => [0, 0, 0, 0, 0, 0]
-        for i in 0..6
-            *(mac_out + i as i64) = mac[i]
-        return
-    netdev_get_mac(net_device, mac_out)
-    return
+# ============================================================================
+# State
+# ============================================================================
 
-# The active NIC's link state. The ring driver's published NetInfo says it;
-# an in-kernel NetDevice is registered only while its driver is running, so
-# it has no separate state to report.
-pub fn net_link_up() -> bool
-    if not net_initialized
-        return false
-    if not net_via_ring
+# Where the stack's frames go.
+enum Nic
+    Off                     # not started, or handed to /bin/netd
+    Device(NetDevice)       # a NIC an in-kernel driver runs
+    Ring                    # the kernel's seat on the ring-1 driver's frame rings
+
+var net_nic: Nic = Nic.Off
+var net_rx_buf: FrameBytes          # the frame being received
+var net_tx_buf: FrameBytes          # the frame being built
+var net_host: Host
+
+# An ARP request of the host's is out and unanswered. net_poll runs the
+# retry timer only then: a poll with nothing pending reads no clock and
+# walks no table.
+var net_arp_waiting: bool = false
+
+# Pings heard from peers and the replies that went out for them. The
+# responder window stops once a peer's request has been answered, and the
+# totals go into the serial log as the acceptance evidence.
+var net_echo_requests: u32 = 0
+var net_echo_replies: u32 = 0
+
+# Whether each inbound ping and its reply is logged. The latency window
+# (net/latency.ritz) turns it off: klog writes COM1 synchronously, a VM
+# exit per byte under QEMU, and two lines per echo measured the serial
+# port, not the stack. The counters still count.
+var net_log_echoes: bool = true
+
+# ============================================================================
+# The NIC
+# ============================================================================
+
+fn now_ms() -> u64
+    time_ns() / NS_PER_MS
+
+# A link with no station on it: every unicast frame is foreign.
+fn no_link() -> NetInfo
+    NetInfo {
+        mac: [0, 0, 0, 0, 0, 0],
+        link_up: 0,
+        device_type: NETDEV_TYPE_NONE,
+        mtu: ETHERNET_MTU,
+    }
+
+# The NIC as the host's frames need it: the in-kernel device's own MAC and
+# MTU, or the ring driver's published snapshot.
+fn link_now() -> NetInfo
+    match net_nic
+        Nic.Off => no_link()
+        Nic.Device(dev) => dev.link()
+        Nic.Ring =>
+            match net_info_snapshot()
+                Some(info) => info
+                None => no_link()
+
+# A DHCP transaction id: the clock's low bits, spread by the MAC's last
+# bytes so two machines that boot alike still differ. It only has to tell
+# this client's exchange from another's on the link (RFC 2131 section 4.1).
+fn fresh_xid(mac: MacAddr) -> u32
+    let station: u32 = ((mac[3] as u32) << 16) | ((mac[4] as u32) << 8) | (mac[5] as u32)
+    ((time_ns() & 0xFFFFFFFF) as u32) ^ (station << 8)
+
+# Start the host on `nic`: the stack is up.
+fn host_start(nic: Nic)
+    net_nic = nic
+    let link: NetInfo = link_now()
+    net_host.reset(link, fresh_xid(link.mac))
+    net_arp_waiting = false
+    net_echo_requests = 0
+    net_echo_replies = 0
+
+# Stop the stack and leave `nic` as where frames go: the host forgets its
+# lease and its ARP table, and has no station.
+fn host_stop(nic: Nic)
+    net_nic = nic
+    net_host.reset(no_link(), 0)
+    net_arp_waiting = false
+
+# Probe for a NIC and start the host on it. False when there is none: no
+# NIC the kernel drives, and no ring driver has published a link.
+pub fn net_stack_init() -> bool
+    klog("[net] Initializing network stack...\n")
+
+    # A NetDevice (ENA) wins: the ring is then not a second stack path.
+    match netdev_init()
+        Some(dev) =>
+            host_start(Nic.Device(dev))
+            klog("[net] Network stack initialized\n")
+            return true
+        None => pass
+
+    # No NetDevice: the ring-1 driver's frame rings, once its link snapshot
+    # holds a stable generation (RING1_DRIVER.md section 8)
+    if ring_driver_published()
+        host_start(Nic.Ring)
+        klog("[net] Network stack initialized on the ring-1 driver's frame rings\n")
         return true
-    match net_info_snapshot()
-        Some(info) => info.link_up != 0
+
+    klog("[net] No network devices found!\n")
+    false
+
+# Boot tests only (frame-ring): route the stack's I/O through the ring seat
+# (`on`) or nowhere, with no station behind the host: the test's frames are
+# its own, not IPv4's.
+pub fn net_ring_select(on: bool)
+    if on
+        host_stop(Nic.Ring)
+    else
+        host_stop(Nic.Off)
+
+# The frame-seat handoff: the kernel's stack stops for good. net_poll and
+# net_wait_rx find no NIC, and the host forgets the self-test's lease and
+# its ARP table (nothing is copied anywhere): /bin/netd is the stack now.
+pub fn net_stack_release()
+    host_stop(Nic.Off)
+
+# The stack's I/O is the frame-ring seat (net_stack_init's ring branch).
+pub fn net_on_ring() -> bool
+    match net_nic
+        Nic.Ring => true
+        Nic.Device(_) => false
+        Nic.Off => false
+
+# The stack has a NIC: net_send has somewhere to send.
+pub fn net_is_ready() -> bool
+    match net_nic
+        Nic.Off => false
+        Nic.Device(_) => true
+        Nic.Ring => true
+
+# The NIC is an ENA the kernel drives. The EC2 peer-ping responder window
+# runs only there: QEMU's virtio-net gate must not wait for a peer that is
+# not there (any other NIC gets the latency window instead).
+pub fn net_on_ena() -> bool
+    match net_nic
+        Nic.Device(dev) => dev.kind() == NETDEV_TYPE_ENA
+        Nic.Ring => false
+        Nic.Off => false
+
+# The NIC's link state. The ring driver's published NetInfo says it; a
+# NetDevice exists only while its driver runs the NIC, so it has no
+# separate state to report.
+pub fn net_link_up() -> bool
+    match net_nic
+        Nic.Off => false
+        Nic.Device(_) => true
+        Nic.Ring =>
+            match net_info_snapshot()
+                Some(info) => info.link_up != 0
+                None => false
+
+# ============================================================================
+# Sending
+# ============================================================================
+
+# Why a frame did not go out.
+pub enum TxError
+    NoDevice                # no NIC, or the ring's driver is gone
+    BadLength               # empty, longer than a frame slot, or a datagram over the link's MTU
+    Full                    # the TX ring has no free slot
+    Refused                 # the in-kernel driver did not take it
+
+# Send one Ethernet frame through the NIC. On the ring this waits for a
+# free TX slot: ring_send yields while the ring is full.
+pub fn net_send(frame: [u8]) -> Result<(), TxError>
+    if frame.len == 0
+        return Err(TxError.BadLength)
+    match net_nic
+        Nic.Off => Err(TxError.NoDevice)
+        Nic.Device(dev) =>
+            match dev.send(frame)
+                Ok(_) => Ok(())
+                Err(_) => Err(TxError.Refused)
+        Nic.Ring =>
+            match ring_send(frame)
+                Send.Sent => Ok(())
+                Send.NoDriver => Err(TxError.NoDevice)
+                Send.BadLength => Err(TxError.BadLength)
+                Send.Full => Err(TxError.Full)
+
+# Send a frame whose loss its own protocol recovers from: an ARP request,
+# a DHCP message.
+fn send_unreliably(frame: [u8])
+    match net_send(frame)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Broadcast one UDP datagram to the link, from the lease's address or from
+# 0.0.0.0 without one: nothing to resolve, so the panic path can use it.
+pub fn net_broadcast(src_port: u16, dst_port: u16, payload: [u8]) -> Result<(), TxError>
+    let out: [u8] = @net_tx_buf
+    match net_host.broadcast(out, src_port, dst_port, payload)
+        Ok(n) => net_send(out[0..n])
+        Err(_) => Err(TxError.BadLength)
+
+# ============================================================================
+# Receiving
+# ============================================================================
+
+# Receive at most one frame and act on it, and repeat any ARP request that
+# is due. True when a frame arrived and the host took it.
+pub fn net_poll() -> bool
+    arp_retry()
+    match net_nic
+        Nic.Off => false
+        Nic.Device(dev) =>
+            let rx: [u8] = @net_rx_buf
+            match dev.poll(rx)
+                Some(n) => dispatch(n)
+                None => false
+        Nic.Ring =>
+            # One frame published now; never parks. A bad slot is skipped.
+            match ring_poll(@&net_rx_buf)
+                RxWait.Frame(n) => dispatch(n as i64)
+                RxWait.Timeout => false
+                RxWait.NoDriver => false
+
+# Wait for RX until TSC `deadline` (RING1_DRIVER.md section 8).
+#   Ring: take_rx. Frame(n) means a frame was taken and dispatched;
+#   Timeout is a quiet link at the deadline; NoDriver, the driver is gone.
+#   NetDevice: sleep until the NIC may have a frame for net_poll, then
+#   Frame(0); a NIC that can't wait on its RX interrupt (ENA) waits 2 ms
+#   and returns Timeout. No NIC: NoDriver.
+pub fn net_wait_rx(deadline: u64) -> RxWait
+    match net_nic
+        Nic.Off => RxWait.NoDriver
+        Nic.Device(dev) => device_wait(dev)
+        Nic.Ring => ring_wait(deadline)
+
+fn device_wait(dev: NetDevice) -> RxWait
+    if dev.wait_rx()
+        return RxWait.Frame(0)
+    delay_us(NET_NO_WAIT_US)
+    RxWait.Timeout
+
+fn ring_wait(deadline: u64) -> RxWait
+    let got: RxWait = take_rx(deadline, @&net_rx_buf)
+    match got
+        RxWait.Frame(n) =>
+            dispatch(n as i64)
+            arp_retry()
+        RxWait.Timeout => arp_retry()
+        RxWait.NoDriver => pass
+    got
+
+# Hand the `len`-byte frame in net_rx_buf to the host, send its answer and
+# log what the frame was. False for a length the buffer does not hold and
+# for a frame the host ignored.
+fn dispatch(len: i64) -> bool
+    let rx: [u8] = @net_rx_buf
+    if len > rx.len
+        return false
+    let out: [u8] = @net_tx_buf
+    match net_host.receive(rx[0..len], out, now_ms())
+        Heard.Ignored => return false
+        Heard.Arp => pass
+        Heard.ArpAnswered(peer, reply) => arp_answered(peer, reply)
+        Heard.ArpResolved(peer) => log_addr_line("[arp] Got reply from ", peer)
+        Heard.EchoRequest(peer, reply) => echo_answered(peer, reply)
+        Heard.EchoReply(peer, seq) =>
+            klog("[icmp] Reply from ")
+            net_log_addr(peer)
+            klog(" seq=")
+            klog_dec(seq as i64)
+            klog("\n")
+        Heard.DhcpOffer(addr, request) => offer_taken(addr, request)
+        Heard.DhcpAck(addr) =>
+            log_addr_line("[dhcp] ACK: ", addr)
+            klog("[dhcp] Configured!\n")
+        Heard.DhcpNak => klog("[dhcp] NAK: the server refused the request\n")
+    true
+
+# Send the ARP reply the host wrote for `peer`, net_tx_buf[0..n].
+fn arp_answered(peer: u32, reply: Option<i64>)
+    let out: [u8] = @net_tx_buf
+    let sent: bool = match reply
+        Some(n) => net_send(out[0..n]).is_ok()
         None => false
+    if sent
+        log_addr_line("[arp] Sent reply to ", peer)
 
-# Send a packet through the active network device: >= 0 when sent. On the
-# ring, 0 is the TX index store (ring_send's full-ring yield included);
-# Errno.NoDev with no driver, Errno.Inval for a bad length.
-pub fn net_send(data: *u8, len: u32) -> i32
-    if net_via_ring
-        return match ring_send(span_from_ptr<u8>(data, len as i64))
-            Send.Sent => 0
-            Send.NoDriver => Errno.NoDev as i32
-            Send.BadLength => Errno.Inval as i32
-            Send.Full => Errno.Again as i32
-    if net_device == 0 as *NetDevice
-        return -1
-    netdev_send(net_device, data, len)
+# Count a peer's ping and send the reply the host wrote for it,
+# net_tx_buf[0..n]. A ping too long to answer in one frame has no reply:
+# it is counted and not answered.
+fn echo_answered(peer: u32, reply: Option<i64>)
+    net_echo_requests +%= 1
+    if net_log_echoes
+        log_addr_line("[icmp] Echo request from ", peer)
+    let out: [u8] = @net_tx_buf
+    let sent: bool = match reply
+        Some(n) => net_send(out[0..n]).is_ok()
+        None => false
+    if not sent
+        return
+    net_echo_replies +%= 1
+    if net_log_echoes
+        log_addr_line("[icmp] Sent reply to ", peer)
+
+# Log the OFFER of `addr` and send the REQUEST the host wrote for it,
+# net_tx_buf[0..n].
+fn offer_taken(addr: u32, request: Option<i64>)
+    log_addr_line("[dhcp] OFFER: ", addr)
+    let out: [u8] = @net_tx_buf
+    match request
+        Some(n) =>
+            klog("[dhcp] Sending REQUEST\n")
+            send_unreliably(out[0..n])
+        None => klog("[dhcp] REQUEST not sent: it does not fit a frame\n")
+
+# Repeat the ARP requests whose retry is due.
+fn arp_retry()
+    if not net_arp_waiting
+        return
+    var due: [ARP_HOP_CAP]u32
+    let out: [u8] = @net_tx_buf
+    let n: i64 = net_host.arp_due(now_ms(), @due)
+    for i in 0..n
+        match net_host.arp_request(out, due[i])
+            Ok(len) => send_unreliably(out[0..len])
+            # The lease went away under the request: nothing left to ask from.
+            Err(_) => pass
+    net_arp_waiting = net_host.arp_waiting()
 
 # ============================================================================
-# Debug
+# The lease
 # ============================================================================
 
-pub fn net_print_status()
-    klog("[net] Status:\n")
-    klog("  Initialized: ")
-    if net_initialized
-        klog("yes\n")
-    else
-        klog("no\n")
+# Ask for a lease, or ask again for one not yet bound: the DISCOVER no
+# server has answered, or the REQUEST no ACK has come for, with the
+# transaction id it first went out with, so a late answer still matches.
+# Nothing is sent once the lease is bound.
+pub fn net_lease_ask()
+    if not net_is_ready()
+        klog("[net] Stack not initialized!\n")
+        return
+    let out: [u8] = @net_tx_buf
+    match net_host.ask_lease(out, now_ms())
+        Some(ask) =>
+            match ask
+                LeaseAsk.Discover(n) =>
+                    klog("[dhcp] Sending DISCOVER\n")
+                    send_unreliably(out[0..n])
+                LeaseAsk.Request(n) =>
+                    klog("[dhcp] Sending REQUEST\n")
+                    send_unreliably(out[0..n])
+        None => pass
 
-    klog("  Device:      ")
-    if net_via_ring
-        klog("frame ring\n")
-    else if net_device != 0 as *NetDevice
-        klog(netdev_type_name(net_device))
-        klog(" (")
-        netdev_print_mac(net_device)
-        klog(")\n")
-    else
-        klog("none\n")
+# The address record: unconfigured until a lease is bound, and before the
+# host has ever been started on a NIC.
+fn net_config() -> Ipv4Config
+    if not net_is_ready()
+        return ipv4_unconfigured()
+    net_host.config()
 
-    klog("  Running:     ")
-    if net_device != 0 as *NetDevice and netdev_is_running(net_device)
-        klog("yes\n")
-    else
-        klog("no\n")
+# The default router, when the lease names one.
+pub fn net_gateway() -> Option<u32>
+    net_config().gateway
 
-    klog("  DHCP:        ")
-    if dhcp_is_configured()
-        klog("configured\n")
-    else
-        klog("pending\n")
+# Our address as the address page spells one (NetAddr.address): 0.0.0.0
+# without a lease.
+pub fn net_address_octets() -> [4]u8
+    let ours = Ipv4Addr.from_u32(net_config().addr.unwrap_or(0))
+    ours.octets()
 
-    if ip_is_configured()
-        ip_print_config()
+# A lease is bound.
+pub fn net_is_configured() -> bool
+    net_config().addr.is_some()
+
+# Build the handoff's one DHCPRELEASE into `out` (host.ritz Release). The
+# lease is forgotten whatever this returns.
+pub fn net_release_frame(out: [u8]) -> Release
+    if not net_is_ready()
+        return Release.NoLease
+    net_host.release(out)
+
+# ============================================================================
+# ARP and ping
+# ============================================================================
+
+# Where the way to an address stands.
+pub enum Resolved
+    Known                   # the next hop's MAC is cached
+    Resolving               # an ARP request is out: poll and ask again
+    Failed                  # no lease, or no route to it
+
+# The way to `dst`. When it is not known an ARP request goes out for it,
+# once; net_poll repeats it each second while the caller keeps polling.
+pub fn net_resolve(dst: u32) -> Resolved
+    let out: [u8] = @net_tx_buf
+    match net_host.resolve(dst, out, now_ms())
+        Resolve.Known => Resolved.Known
+        Resolve.Ask(n) =>
+            net_arp_waiting = true
+            send_unreliably(out[0..n])
+            Resolved.Resolving
+        Resolve.Waiting => Resolved.Resolving
+        Resolve.Failed(_) => Resolved.Failed
+
+# What a ping came to.
+pub enum Pinged
+    Sent                    # the echo request went out
+    Resolving               # its next hop is being resolved: ping again
+    Failed                  # no lease, no route, or the NIC refused the frame
+
+# Send one echo request to `dst`.
+pub fn net_ping(dst: u32) -> Pinged
+    let out: [u8] = @net_tx_buf
+    match net_host.ping(dst, out, now_ms())
+        Ping.Echo(n) =>
+            if net_send(out[0..n]).is_err()
+                return Pinged.Failed
+            Pinged.Sent
+        Ping.Ask(n) =>
+            klog("[icmp] ARP lookup needed for next hop\n")
+            net_arp_waiting = true
+            send_unreliably(out[0..n])
+            Pinged.Resolving
+        Ping.Waiting => Pinged.Resolving
+        Ping.Failed(_) => Pinged.Failed
+
+# Replies to our own pings, each sequence number once (host.ritz SeqSet).
+pub fn net_ping_reply_count() -> u32
+    net_host.distinct_replies()
+
+# Pings heard from peers.
+pub fn net_echo_request_count() -> u32
+    net_echo_requests
+
+# The replies sent for those pings.
+pub fn net_echo_reply_count() -> u32
+    net_echo_replies
+
+# Log each inbound ping and its reply (the default), or count them only.
+pub fn net_echo_log(on: bool)
+    net_log_echoes = on
+
+# ============================================================================
+# Log
+# ============================================================================
+
+# Log the four octets of an address as a dotted quad.
+pub fn net_log_octets(quad: [4]u8)
+    for i in 0..4
+        if i > 0
+            klog(".")
+        klog_dec(quad[i] as i64)
+
+# Log `addr` as a dotted quad.
+pub fn net_log_addr(addr: u32)
+    let ip = Ipv4Addr.from_u32(addr)
+    net_log_octets(ip.octets())
+
+fn log_addr_line(what: StrView, addr: u32)
+    klog(what)
+    net_log_addr(addr)
+    klog("\n")
+
+fn log_option_line(what: StrView, addr: Option<u32>)
+    klog(what)
+    match addr
+        Some(a) => net_log_addr(a)
+        None => klog("none")
+    klog("\n")
+
+# Log the address record.
+pub fn net_print_config()
+    let cfg: Ipv4Config = net_config()
+    klog("[ip] Configuration:\n")
+    log_option_line("  IP:      ", cfg.addr)
+    log_option_line("  Gateway: ", cfg.gateway)
+    log_option_line("  Netmask: ", cfg.netmask)

@@ -49,7 +49,7 @@ const HALF_GIB_PAGES: u64 = {HALF_GIB_PAGES}
 # Page-table pages come from here (low .bss in a -no-pie binary).
 var g_mem: [131072]u8
 # A 6 GiB bitmap.
-var g_bm: [196608]u8
+var g_bm: [393216]u8
 
 fn get(t: u64, i: u64) -> u64
     return *((t + i * 8) as *u64)

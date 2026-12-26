@@ -103,14 +103,14 @@ def test_the_probe_arms_nothing_the_driver_owns():
 @pytest.mark.unit
 def test_net_stack_init_prefers_a_netdevice_then_the_published_ring():
     body = _fn_body(_code(STACK), "net_stack_init")
-    dev = body.index("if dev_count > 0")
+    dev = body.index("match netdev_init()")
     ring = body.index("if ring_driver_published()")
     assert dev < ring < body.index('"[net] No network devices found!')
     dev_branch = body[dev:ring]
-    assert "net_via_ring = false" in dev_branch
+    assert "Some(dev) =>\n            host_start(Nic.Device(dev))" in dev_branch
     ring_branch = body[ring:]
-    assert "net_via_ring = true" in ring_branch and "net_device = 0 as *NetDevice" in ring_branch
-    assert ring_branch.index("return 0") < ring_branch.index("return -1")
+    assert "host_start(Nic.Ring)" in ring_branch and "Nic.Device" not in ring_branch
+    assert ring_branch.index("return true") < ring_branch.rindex("false")
 
 
 @pytest.mark.unit
@@ -264,7 +264,7 @@ def test_the_tx_burst_yields_to_the_driver_after_each_group():
     body = _fn_body(_code(POSTINIT), "network_tx_burst")
     group = body.index("sent = sent + group_sent")
     after = body[group:]
-    assert after.index("if ring\n            sched_yield()") < after.index("while icmp_distinct_reply_count()")
+    assert after.index("if ring\n            sched_yield()") < after.index("while net_ping_reply_count()")
     # on the ring a poll waits for a frame (the driver runs); no fixed delay
     assert "if ring\n                burst_poll(true)\n            else\n                net_poll()\n                delay_us(50)" in after
     assert body.index("if ring\n        enable_interrupts()") < group

@@ -1,21 +1,37 @@
-"""An inbound ICMP echo request is answered, and counted (AGAST #1851).
+"""The kernel's network edge answers a peer's ping, counts it and logs it (AGAST #1851).
 
 The EC2 acceptance for #1851 is a peer instance pinging harland: the serial
 log must show the request arriving from the peer's address and the reply
-leaving. The stack already replied to echo requests; this test pins the two
-counters the pre-init responder window (``network_wait_for_peer_ping``)
-reads, so the window can tell "no peer yet" (keep polling) from "answered"
-(stop), and the serial evidence reports totals rather than claims.
+leaving. The pre-init responder window (``network_wait_for_peer_ping``)
+reads two counters to tell "no peer yet" (keep polling) from "answered"
+(stop), and prints them so the serial evidence reports totals, not claims.
 
-It compiles the real ``net/icmp.ritz`` against stubs for its neighbours and
-a ``net_send`` that counts frames:
+The kernel's IPv4 host (``net/host.ritz``) is a function from frame to
+frame, unit-tested in ``projects/harland/test/test_net_host.ritz``. This
+test is the edge around it, ``net/stack.ritz``: the NIC, the clock, the
+counters and the log lines the boot scripts grep. It compiles both real
+modules, ``drivers/netdev.ritz`` under them and the netstack codecs they
+are built on, against a virtio-net driver that is a one-frame queue, a
+clock that is a variable and a klog that keeps its text:
 
-  * an echo request increments both counters and sends exactly one frame;
-  * an echo reply (which the peer also sends back to us) increments neither
-    request nor reply-sent, and sends nothing.
+  * the probe registers the virtio-net NIC and logs its MAC;
+
+  * DISCOVER, a server's OFFER and ACK bind a lease, and say so in the log;
+  * an echo request increments both counters, sends exactly one frame (the
+    whole message, to the station that sent the request) and logs two lines;
+  * an echo reply from the peer increments neither and sends nothing;
+  * with the echo log off (the latency window) the counters still count;
+  * a request whose reply the NIC refuses is counted, its reply is not;
+  * an unanswered ARP request is repeated by net_poll once its second is up;
+  * a ping asks ARP for the gateway, then goes to the gateway's station,
+    and its reply is counted;
+  * a broadcast datagram leaves from the leased address;
+  * the DHCPRELEASE goes to the station the ACK came from and ends the lease.
 """
 
 import os
+import re
+import struct
 import subprocess
 from pathlib import Path
 
@@ -27,197 +43,504 @@ from ritz0_inproc import run_ritz0
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
-KERNEL_SRC = RITZ_ROOT.parent / "harland" / "kernel" / "src"
+HARLAND = RITZ_ROOT.parent / "harland"
+KERNEL_SRC = HARLAND / "kernel" / "src"
+
+# The harland packages the kernel's host is built on: real sources, not
+# stubs. ritzlib is real too, compiled where it lives.
+PACKAGES = {
+    "netstack": HARLAND / "netstack" / "src",
+    "driver_abi": HARLAND / "driver_abi" / "src",
+}
+# The kernel's own modules under test. Everything else of the kernel that
+# they import is a stub below.
+REAL = ["net.host", "net.stack", "drivers.netdev"]
+
+GUEST_MAC = bytes.fromhex("525400123456")
+PEER_MAC = bytes.fromhex("52550a000202")
+BROADCAST_MAC = b"\xff" * 6
+OUR_IP = bytes([10, 0, 2, 15])
+PEER_IP = bytes([10, 0, 2, 2])         # the DHCP server, the router and the pinging peer
+NETMASK = bytes([255, 255, 255, 0])
 
 SERIAL_STUB = """\
-pub struct StrView
-    ptr: *u8
-    len: i64
+pub import ritzlib.strview { StrView }
 """
 
-# The kernel logs through klog; these have its signatures and
-# do nothing.
+# klog with the kernel's signatures; it keeps the text instead of writing
+# COM1, so the program can read the lines back.
 KLOG_STUB = """\
+import ritzlib.span
+import ritzlib.strview { strview_from_bytes }
+import ritzlib.fmt.digits { fmt_i64_into }
 import serial { StrView }
 
-pub fn klog(s: StrView) -> i32
-    return 0
+const LOG_CAP: i64 = 8192
 
-pub fn klog_cstr(s: *u8) -> i32
-    return 0
+var g_log: [8192]u8
+var g_log_len: i64 = 0
 
-pub fn klog_dec(n: i64) -> i32
-    return 0
+pub fn klog(s: StrView)
+    for i in 0..s.len()
+        if g_log_len < LOG_CAP
+            g_log[g_log_len] = s.get(i)
+            g_log_len += 1
 
-pub fn klog_udec(n: u64) -> i32
-    return 0
+pub fn klog_dec(n: i64)
+    var buf: [20]u8
+    klog(fmt_i64_into(@buf, n))
 
-pub fn klog_hex(n: u64) -> i32
-    return 0
+pub fn klog_hex_width(n: u64, width: i32)
+    let digits: StrView = "0123456789ABCDEF"
+    let count: i64 = width as i64
+    var buf: [16]u8
+    for i in 0..count
+        let shift: u64 = ((count - 1 - i) * 4) as u64
+        buf[i] = digits.get(((n >> shift) & 0xF) as i64)
+    let all: [u8] = @buf
+    klog(strview_from_bytes(all[0..count]))
 
-pub fn klog_hex_width(n: u64, width: i32) -> i32
-    return 0
+pub fn klog_text() -> StrView
+    let all: [u8] = @g_log
+    strview_from_bytes(all[0..g_log_len])
 
-pub fn klog_hex_prefix(n: u64) -> i32
-    return 0
+pub fn klog_forget()
+    g_log_len = 0
 """
 
-TYPES_STUB = """\
-pub const ETHERTYPE_IPV4: u16 = 0x0800
-pub const IP_PROTO_ICMP: u8 = 1
-pub const ICMP_ECHO_REPLY: u8 = 0
-pub const ICMP_ECHO_REQUEST: u8 = 8
-pub const ICMP_HEADER_SIZE: u32 = 8
+TSC_STUB = """\
+var g_now_ns: u64 = 5000000000
+
+pub fn time_ns() -> u64
+    g_now_ns
+
+pub fn delay_us(us: u64)
+    g_now_ns += us * 1000
 """
 
-IP_STUB = """\
-var g_ip: [4]u8
+# The in-kernel virtio-net driver as a one-frame queue: wire_put is the
+# frame the next poll returns, wire_last the last frame a send took.
+VIRTIO_STUB = """\
+var g_rx: [1600]u8
+var g_rx_len: i64 = 0
+var g_tx: [1600]u8
+var g_tx_len: i64 = 0
+var g_tx_count: i32 = 0
+var g_refuse: bool = false
 
-pub fn ip_checksum(buf: *u8, len: u32) -> u16
-    return 0
+pub fn wire_put(frame: [u8])
+    for i in 0..frame.len
+        g_rx[i] = frame[i]
+    g_rx_len = frame.len
 
-pub fn ip_build_header(buf: *u8, dst_ip: *u8, protocol: u8, payload_len: u32) -> u32
-    return 20
+pub fn wire_sent() -> i32
+    g_tx_count
 
-pub fn ip_get_gateway() -> *u8
-    return @g_ip[0]
+pub fn wire_last() -> [u8]
+    let tx: [u8] = @g_tx
+    tx[0..g_tx_len]
 
-pub fn ip_is_local(dst_ip: *u8) -> bool
-    return true
+pub fn wire_refuse(on: bool)
+    g_refuse = on
 
-pub fn ip_get_next_hop(dst_ip: *u8) -> *u8
-    return dst_ip
-"""
+pub fn virtio_net_ring1_boot() -> bool
+    false
 
-ARP_STUB = """\
-pub fn arp_cache_lookup(ip: *u8, mac_out: *u8) -> i32
-    var i: i32 = 0
-    while i < 6
-        *(mac_out + i as i64) = 2
-        i = i + 1
-    return 0
-
-pub fn arp_send_request(target_ip: *u8) -> i32
-    return 0
-"""
-
-ETH_STUB = """\
-var g_eth_calls: u32 = 0
-var g_eth_payload_len: u32 = 0
-var g_eth_dst0: u8 = 0
-var g_eth_icmp_type: u8 = 0
-
-pub fn eth_call_count() -> u32
-    return g_eth_calls
-
-pub fn eth_last_payload_len() -> u32
-    return g_eth_payload_len
-
-pub fn eth_last_dst0() -> u8
-    return g_eth_dst0
-
-pub fn eth_last_icmp_type() -> u8
-    return g_eth_icmp_type
-
-pub fn eth_build_frame(buf: *u8, dst_mac: *u8, ethertype: u16, payload: *u8, payload_len: u32) -> u32
-    g_eth_calls = g_eth_calls + 1
-    g_eth_payload_len = payload_len
-    g_eth_dst0 = *(dst_mac + 0)
-    g_eth_icmp_type = *((payload + 20) as *u8)
-    return payload_len + 14
-"""
-
-PROGRAM = """\
-import net.icmp { icmp_handle_packet, icmp_echo_request_count, icmp_echo_reply_sent_count }
-import net.eth { eth_call_count, eth_last_payload_len, eth_last_dst0, eth_last_icmp_type }
-
-var g_sent: u32 = 0
-
-pub fn net_send(data: *u8, len: u32) -> i32
-    g_sent = g_sent + 1
-    return len as i32
-
-var g_pkt: [192]u8
-var g_src: [4]u8
-var g_src_mac: [6]u8
-
-fn main() -> i32
-    g_src[0] = 172
-    g_src[1] = 31
-    g_src[2] = 13
-    g_src[3] = 39
-    g_src_mac[0] = 2
-    g_src_mac[1] = 0xFF
-    g_src_mac[2] = 0xE4
-    g_src_mac[3] = 0x15
-    g_src_mac[4] = 0xDA
-    g_src_mac[5] = 0xED
-
-    # A standard Linux ping request: 56-byte payload + 8-byte ICMP header =
-    # 64 bytes. The reply must fit an IP header plus that whole message.
-    var i: i32 = 0
-    while i < 64
-        g_pkt[i] = 0
-        i = i + 1
-    g_pkt[0] = 8
-    g_pkt[6] = 0
-    g_pkt[7] = 7
-    icmp_handle_packet(@g_pkt[0], 64, @g_src[0], @g_src_mac[0])
-
-    if icmp_echo_request_count() != 1
-        return 10
-    if icmp_echo_reply_sent_count() != 1
-        return 11
-    if g_sent != 1
-        return 12
-    # The L2 destination is the request's source MAC, and the IP payload is
-    # the 20-byte header plus the whole 64-byte ICMP message (98 on the wire).
-    if eth_call_count() != 1
-        return 13
-    if eth_last_dst0() != 2
-        return 14
-    if eth_last_payload_len() != 84
-        return 15
-    if eth_last_icmp_type() != 0
-        return 16
-
-    # An echo reply from the peer is not a request: neither counter moves,
-    # and no frame is sent for it.
-    g_pkt[0] = 0
-    icmp_handle_packet(@g_pkt[0], 64, @g_src[0], @g_src_mac[0])
-
-    if icmp_echo_request_count() != 1
-        return 17
-    if icmp_echo_reply_sent_count() != 1
-        return 18
-    if g_sent != 1
-        return 19
+pub fn virtio_net_init() -> i32
     0
+
+pub fn virtio_net_get_mac(mac_out: *u8)
+    let mac: [6]u8 = [%(mac)s]
+    for i in 0..6
+        *(mac_out + i) = mac[i]
+
+pub fn virtio_net_wait_rx() -> bool
+    g_rx_len > 0
+
+pub fn virtio_net_poll(buf: *u8, max_len: u32) -> i32
+    let n: i64 = g_rx_len
+    g_rx_len = 0
+    if n > max_len as i64
+        return -1
+    for i in 0..n
+        *(buf + i) = g_rx[i]
+    n as i32
+
+pub fn virtio_net_send(data: *u8, len: u32) -> i32
+    if g_refuse
+        return -1
+    let n: i64 = len as i64
+    for i in 0..n
+        g_tx[i] = *(data + i)
+    g_tx_len = n
+    g_tx_count += 1
+    0
+""" % {"mac": ", ".join(str(b) for b in GUEST_MAC)}
+
+# No ENA on this machine.
+ENA_STUB = """\
+pub fn ena_init() -> i32
+    -1
+
+pub fn ena_get_mac(mac_out: *u8)
+    pass
+
+pub fn ena_wait_rx() -> bool
+    false
+
+pub fn ena_poll(buf: *u8, max_len: u32) -> i32
+    -1
+
+pub fn ena_send(data: *u8, len: u32) -> i32
+    -1
+"""
+
+# No ring-1 driver: the NetDevice is the NIC.
+RING_STUB = """\
+import driver_abi.spsc { FrameBytes }
+
+pub enum RxWait
+    Frame(u32)
+    Timeout
+    NoDriver
+
+pub enum Send
+    Sent
+    NoDriver
+    BadLength
+    Full
+
+pub fn take_rx(deadline: u64, dst: @&FrameBytes) -> RxWait
+    RxWait.NoDriver
+
+pub fn ring_poll(dst: @&FrameBytes) -> RxWait
+    RxWait.NoDriver
+
+pub fn ring_send(frame: [u8]) -> Send
+    Send.NoDriver
+"""
+
+NET_RT_STUB = """\
+import ritzlib.option { Option }
+import driver_abi.link { NetInfo }
+
+pub fn ring_driver_published() -> bool
+    false
+
+pub fn net_info_snapshot() -> Option<NetInfo>
+    None
 """
 
 STUBS = {
-    "serial.ritz": SERIAL_STUB,
-    "klog.ritz": KLOG_STUB,
-    "net/types.ritz": TYPES_STUB,
-    "net/ip.ritz": IP_STUB,
-    "net/arp.ritz": ARP_STUB,
-    "net/eth.ritz": ETH_STUB,
+    "serial": SERIAL_STUB,
+    "klog": KLOG_STUB,
+    "arch.x86_64.tsc": TSC_STUB,
+    "drivers.virtio.net": VIRTIO_STUB,
+    "drivers.ena.device": ENA_STUB,
+    "net.ring": RING_STUB,
+    "syscall.runtime.net": NET_RT_STUB,
 }
-REAL = ["net/icmp.ritz"]
-MODULES = list(STUBS) + REAL
+
+
+# --- the peer's frames ---------------------------------------------------------
+
+def _checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def _ipv4_frame(dst_mac: bytes, proto: int, src: bytes, dst: bytes, body: bytes) -> bytes:
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), 0, 0x4000, 64, proto, 0, src, dst)
+    head = head[:10] + struct.pack("!H", _checksum(head)) + head[12:]
+    return dst_mac + PEER_MAC + b"\x08\x00" + head + body
+
+
+def _dhcp_reply(kind: int) -> bytes:
+    """A server's OFFER (2) or ACK (5) of OUR_IP. Its transaction id is 0:
+    the program copies the client's own in. The UDP checksum is 0 (none),
+    so the frame stays valid when it does."""
+    bootp = struct.pack("!BBBBIHH4s4s4s4s", 2, 1, 6, 0, 0, 0, 0x8000, bytes(4), OUR_IP, PEER_IP, bytes(4))
+    bootp += GUEST_MAC + bytes(10) + bytes(64) + bytes(128) + bytes([99, 130, 83, 99])
+    options = bytes([53, 1, kind]) + bytes([54, 4]) + PEER_IP + bytes([51, 4]) + struct.pack("!I", 3600)
+    options += bytes([1, 4]) + NETMASK + bytes([3, 4]) + PEER_IP + bytes([255])
+    payload = bootp + options
+    udp = struct.pack("!HHHH", 67, 68, 8 + len(payload), 0) + payload
+    return _ipv4_frame(BROADCAST_MAC, 17, PEER_IP, bytes([255] * 4), udp)
+
+
+def _echo(kind: int, ident: int, seq: int) -> bytes:
+    """A standard Linux ping: a 56-byte payload behind the 8-byte ICMP
+    header, 98 bytes on the wire."""
+    payload = bytes(range(56))
+    icmp = struct.pack("!BBHHH", kind, 0, 0, ident, seq) + payload
+    icmp = icmp[:2] + struct.pack("!H", _checksum(icmp)) + icmp[4:]
+    return _ipv4_frame(GUEST_MAC, 1, PEER_IP, OUR_IP, icmp)
+
+
+def _arp_reply() -> bytes:
+    """The peer's answer to the guest's ARP request for it."""
+    arp = struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 2, PEER_MAC, PEER_IP, GUEST_MAC, OUR_IP)
+    return GUEST_MAC + PEER_MAC + b"\x08\x06" + arp
+
+
+def _array(name: str, frame: bytes) -> str:
+    return f"var {name}: [{len(frame)}]u8 = [{', '.join(map(str, frame))}]\n"
+
+
+XID_AT = 14 + 20 + 8 + 4    # Ethernet, IPv4 and UDP headers, then BOOTP's op/htype/hlen/hops
+ICMP_AT = 14 + 20
+ECHO_LEN = 98
+UNKNOWN_IP = (10 << 24) | (0 << 16) | (2 << 8) | 99    # on-link, and nobody's
+PEER_U32 = int.from_bytes(PEER_IP, "big")
+OUR_U32 = int.from_bytes(OUR_IP, "big")
+IP_SRC_AT = 14 + 12
+PING_ID = 1                             # net/host.ritz PING_ID
+GUEST_MAC_TEXT = GUEST_MAC.hex(":").upper()
+
+PROGRAM = f"""\
+import ritzlib.span
+import klog {{ klog_text, klog_forget }}
+import drivers.virtio.net {{ wire_put, wire_sent, wire_last, wire_refuse }}
+import net.host {{ Release }}
+import net.stack {{ net_stack_init, net_poll, net_lease_ask, net_is_configured, net_echo_log }}
+import net.stack {{ net_echo_request_count, net_echo_reply_count, net_resolve, Resolved }}
+import net.stack {{ Pinged, net_gateway, net_ping, net_ping_reply_count }}
+import net.stack {{ net_broadcast, net_release_frame }}
+import arch.x86_64.tsc {{ delay_us }}
+
+{_array("g_offer", _dhcp_reply(2))}
+{_array("g_ack", _dhcp_reply(5))}
+{_array("g_ping", _echo(8, 7, 1))}
+{_array("g_pong", _echo(0, 7, 1))}
+{_array("g_arp_reply", _arp_reply())}
+{_array("g_our_pong", _echo(0, PING_ID, 1))}
+
+# Put `frame` on the wire and let the stack take it.
+fn hears(frame: [u8]) -> bool
+    wire_put(frame)
+    net_poll()
+
+fn main() -> i32
+    if not net_stack_init()
+        return 10
+    if not klog_text().contains("[netdev] Registered VirtIO-net device, MAC: {GUEST_MAC_TEXT}\\n")
+        return 16
+    net_lease_ask()
+    if wire_sent() != 1
+        return 11
+    # The server answers the client's own transaction.
+    let discover: [u8] = wire_last()
+    let offer: [u8] = @g_offer
+    let ack: [u8] = @g_ack
+    for i in 0..4
+        offer[{XID_AT} + i] = discover[{XID_AT} + i]
+        ack[{XID_AT} + i] = discover[{XID_AT} + i]
+    if net_is_configured()
+        return 12
+    if not hears(offer) or wire_sent() != 2
+        return 13
+    if not hears(ack) or not net_is_configured()
+        return 14
+    if not klog_text().contains("[dhcp] ACK: 10.0.2.15\\n[dhcp] Configured!\\n")
+        return 15
+    klog_forget()
+
+    let ping: [u8] = @g_ping
+    if not hears(ping)
+        return 20
+    if net_echo_request_count() != 1
+        return 21
+    if net_echo_reply_count() != 1
+        return 22
+    if wire_sent() != 3
+        return 23
+    let reply: [u8] = wire_last()
+    if reply.len != {ECHO_LEN}
+        return 24
+    for i in 0..6
+        if reply[i] != ping[6 + i]
+            return 25
+    if reply[{ICMP_AT}] != 0
+        return 26
+    for i in {ICMP_AT + 4}..{ECHO_LEN}
+        if reply[i] != ping[i]
+            return 27
+    if not klog_text().contains("[icmp] Echo request from 10.0.2.2\\n[icmp] Sent reply to 10.0.2.2\\n")
+        return 28
+
+    # An echo reply from the peer is not a request.
+    hears(@g_pong)
+    if net_echo_request_count() != 1 or net_echo_reply_count() != 1
+        return 30
+    if wire_sent() != 3
+        return 31
+
+    # The latency window turns the two lines off; the counters still count.
+    klog_forget()
+    net_echo_log(false)
+    hears(ping)
+    net_echo_log(true)
+    if net_echo_request_count() != 2 or net_echo_reply_count() != 2
+        return 40
+    if not klog_text().is_empty()
+        return 41
+
+    # A reply the NIC refuses did not leave.
+    wire_refuse(true)
+    hears(ping)
+    if net_echo_request_count() != 3
+        return 50
+    if net_echo_reply_count() != 2
+        return 51
+    wire_refuse(false)
+
+    # Nobody has 10.0.2.99: the first resolve asks, a poll inside the
+    # second asks nothing, a poll after it repeats the request.
+    let before: i32 = wire_sent()
+    if net_resolve({UNKNOWN_IP}) != Resolved.Resolving or wire_sent() != before + 1
+        return 60
+    net_poll()
+    if wire_sent() != before + 1
+        return 61
+    delay_us(1000000)
+    net_poll()
+    if wire_sent() != before + 2
+        return 62
+    let again: [u8] = wire_last()
+    if again[12] != 0x08 or again[13] != 0x06
+        return 63
+
+    # A ping to the lease's gateway: ARP first, then the echo request to
+    # the gateway's station, and its reply is counted once.
+    let gateway: u32 = net_gateway().unwrap_or(0)
+    if gateway != {PEER_U32}
+        return 70
+    let asked: i32 = wire_sent()
+    if net_ping(gateway) != Pinged.Resolving or wire_sent() != asked + 1
+        return 71
+    let arp: [u8] = @g_arp_reply
+    if not hears(arp)
+        return 72
+    if net_ping(gateway) != Pinged.Sent or wire_sent() != asked + 2
+        return 73
+    let echo: [u8] = wire_last()
+    for i in 0..6
+        if echo[i] != arp[6 + i]
+            return 74
+    if echo[{ICMP_AT}] != 8
+        return 74
+    hears(@g_our_pong)
+    hears(@g_our_pong)
+    if net_ping_reply_count() != 1
+        return 75
+
+    # A broadcast datagram: to every station, from the leased address.
+    var note: [8]u8
+    for i in 0..8
+        note[i] = i as u8
+    let cast_before: i32 = wire_sent()
+    if net_broadcast(7004, 7004, @note).is_err() or wire_sent() != cast_before + 1
+        return 80
+    let cast: [u8] = wire_last()
+    for i in 0..6
+        if cast[i] != 0xFF
+            return 81
+    for i in 0..4
+        if cast[{IP_SRC_AT} + i] != ack[{14 + 20 + 8 + 16} + i]
+            return 82
+
+    # The handoff's DHCPRELEASE: to the station the ACK came from, and the
+    # lease is gone.
+    var frame: [576]u8
+    let f: [u8] = @frame
+    match net_release_frame(f)
+        Release.Frame(n, leased) =>
+            if leased != {OUR_U32} or n <= 0
+                return 90
+            for i in 0..6
+                if f[i] != arp[6 + i]
+                    return 91
+        Release.NoLease => return 90
+        Release.TooSmall => return 90
+    if net_is_configured()
+        return 92
+    0
+"""
 
 CHECKS = {
-    10: "an echo request was not counted",
-    11: "an echo request did not produce a counted reply",
-    12: "an echo request did not send exactly one frame",
-    13: "no reply frame was built",
-    14: "the reply's destination MAC was not the source MAC of the request",
-    15: "the reply dropped ICMP payload bytes (a 64-byte echo did not fit)",
-    16: "the reply was not an ICMP echo reply",
-    17: "an echo reply was counted as a request",
-    18: "an echo reply was counted as a reply sent",
-    19: "an echo reply sent a frame",
+    10: "the stack did not start on the NetDevice",
+    11: "DISCOVER did not send exactly one frame",
+    12: "the stack is configured before any server answered",
+    13: "an OFFER did not send a REQUEST",
+    14: "an ACK did not bind the lease",
+    15: "the ACK was not logged as '[dhcp] ACK: <addr>' and '[dhcp] Configured!'",
+    16: "the probe did not log '[netdev] Registered VirtIO-net device, MAC: <mac>'",
+    20: "the echo request was ignored",
+    21: "an echo request was not counted",
+    22: "an echo request did not produce a counted reply",
+    23: "an echo request did not send exactly one frame",
+    24: "the reply dropped ICMP payload bytes (a 64-byte echo did not fit)",
+    25: "the reply's destination MAC was not the source MAC of the request",
+    26: "the reply was not an ICMP echo reply",
+    27: "the reply's id, sequence number or payload is not the request's",
+    28: "the request and its reply were not logged with the peer's address",
+    30: "an echo reply was counted as a request or as a reply sent",
+    31: "an echo reply sent a frame",
+    40: "with the echo log off a request was not counted and answered",
+    41: "with the echo log off the echo was logged",
+    50: "a request whose reply the NIC refused was not counted",
+    51: "a reply the NIC refused was counted as sent",
+    60: "resolving an unknown on-link address did not send one ARP request",
+    61: "a poll repeated an ARP request before its second was up",
+    62: "a poll did not repeat an unanswered ARP request after a second",
+    63: "the repeated frame is not an ARP frame",
+    70: "the lease's gateway is not the router the ACK named",
+    71: "a ping to an unresolved gateway did not send one ARP request",
+    72: "the gateway's ARP reply was not taken",
+    73: "a ping to a resolved gateway did not send one frame",
+    74: "the ping is not an echo request to the gateway's station",
+    75: "two copies of one echo reply were not counted as one",
+    80: "a broadcast datagram did not send one frame",
+    81: "the broadcast datagram did not go to the broadcast MAC",
+    82: "the broadcast datagram did not come from the leased address",
+    90: "the bound lease gave no DHCPRELEASE for its address",
+    91: "the DHCPRELEASE did not go to the station the ACK came from",
+    92: "the lease outlived its release",
 }
+
+_IMPORT = re.compile(r"^(?:pub\s+)?import ([\w.]+)", re.MULTILINE)
+
+
+def _source(module: str) -> str:
+    """`module`'s text: a stub, a package's own file, ritzlib's, or the kernel's."""
+    if module in STUBS:
+        return STUBS[module]
+    package, _, rest = module.partition(".")
+    if package == "ritzlib":
+        return (RITZ_ROOT / _rel(module)).read_text()
+    if package in PACKAGES:
+        return (PACKAGES[package] / _rel(rest)).read_text()
+    assert module in REAL, f"the stack, the host or netdev now imports {module}: stub it here"
+    return (KERNEL_SRC / _rel(module)).read_text()
+
+
+def _rel(module: str) -> str:
+    return module.replace(".", "/") + ".ritz"
+
+
+def _closure(program: str) -> dict:
+    """Every module `program` imports, transitively: its name and its text."""
+    seen, todo = {}, _IMPORT.findall(program)
+    while todo:
+        module = todo.pop()
+        if module not in seen:
+            seen[module] = _source(module)
+            todo += _IMPORT.findall(seen[module])
+    return dict(sorted(seen.items()))
 
 
 def _compile(tmp_path, path, name, extra=()):
@@ -233,17 +556,19 @@ def _compile(tmp_path, path, name, extra=()):
 
 def _run(tmp_path):
     tree = tmp_path / "tree"
-    sources = dict(STUBS)
-    for rel in REAL:
-        sources[rel] = (KERNEL_SRC / rel).read_text()
-    for rel, text in sources.items():
-        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text(text)
-    objs = [
-        str(_compile(tmp_path, tree / rel, rel[:-5].replace("/", "_"), ("--no-runtime",)))
-        for rel in MODULES
-    ]
-    # The program supplies _start and defines the extern net_send.
+    # A real build compiles each module to its own object, and so does this.
+    # ritzlib compiles where it lives: a copy in the tree would be a second
+    # ritzlib, and a type of one is not that type of the other.
+    paths = {}
+    for module, text in _closure(PROGRAM).items():
+        paths[module] = RITZ_ROOT / _rel(module)
+        if not module.startswith("ritzlib."):
+            paths[module] = tree / _rel(module)
+            paths[module].parent.mkdir(parents=True, exist_ok=True)
+            paths[module].write_text(text)
+    objs = [str(_compile(tmp_path, path, module.replace(".", "_"), ("--no-runtime",)))
+            for module, path in paths.items()]
+    # The program supplies _start.
     (tmp_path / "t.ritz").write_text(PROGRAM)
     objs.insert(0, str(_compile(tmp_path, tmp_path / "t.ritz", "t")))
     exe = tmp_path / "t"
@@ -262,19 +587,13 @@ def test_echo_requests_are_answered_and_counted(tmp_path):
     assert rc == 0, f"check {rc}: {CHECKS.get(rc, 'crashed or unknown exit code')}"
 
 
-def test_reply_buffers_hold_a_standard_ping():
-    """A Linux ping's ICMP message is 64 bytes; the reply's stack buffers must
-    hold 128 bytes (our cap) plus the 20-byte IP header and the 14-byte
-    Ethernet header. The original 64-byte ip_buf overflowed on a normal ping
-    and corrupted the frame (AGAST #1851)."""
-    import re
-
-    body = (KERNEL_SRC / "net" / "icmp.ritz").read_text()
-    body = body[body.index("fn icmp_send_reply"):]
-    ip_buf = int(re.search(r"var ip_buf: \[(\d+)\]u8", body).group(1))
-    icmp_buf = int(re.search(r"var icmp_buf: \[(\d+)\]u8", body).group(1))
-    frame = int(re.search(r"var frame: \[(\d+)\]u8", body).group(1))
-    assert icmp_buf >= 128, "the echo reply cap is 128 bytes"
-    assert ip_buf >= 20 + 128, "ip_buf must hold the IP header plus the cap"
-    assert frame >= 14 + 20 + 128, "frame must hold all three headers"
-    assert "if icmp_len > 128" in body
+def test_the_stack_builds_frames_in_one_static_buffer():
+    """The stack builds every frame in net_tx_buf, a whole frame slot, so a
+    reply is bounded by the link's MTU and not by a stack array: the first
+    responder's 64-byte on-stack buffer overflowed on a standard ping and
+    corrupted the frame (AGAST #1851)."""
+    stack = (KERNEL_SRC / "net" / "stack.ritz").read_text()
+    host = (KERNEL_SRC / "net" / "host.ritz").read_text()
+    assert "var net_tx_buf: FrameBytes" in stack
+    assert "let out: [u8] = @net_tx_buf" in stack[stack.index("fn dispatch("):]
+    assert not re.search(r"^\s+var \w+: \[\d+\]u8", host, re.MULTILINE), "host.ritz builds a frame on the stack"

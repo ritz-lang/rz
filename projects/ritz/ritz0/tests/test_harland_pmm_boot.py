@@ -34,7 +34,7 @@ PMM_PAGE_ZERO = """\
 import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
 
-var bm: [8]u8
+var bm: [16]u8
 
 # mm/pmm.ritz declares the kernel's percpu.ritz cpu_index for its per-CPU
 # frame caches (AGAST #4879): one CPU here.
@@ -84,7 +84,7 @@ PMM_CONTIG = """\
 import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_free_pages }
 
-var bm: [8]u8
+var bm: [16]u8
 
 # mm/pmm.ritz declares the kernel's percpu.ritz cpu_index for its per-CPU
 # frame caches (AGAST #4879): one CPU here.
@@ -152,10 +152,10 @@ import mm.pmm {{ PAGE_SIZE, pmm_irqsave, Mb2BootInfo, pmm_init, pmm_mark_region_
 const FOUR_GIB: u64 = 0x100000000
 const SIX_GIB: u64 = 0x180000000
 const SIX_GIB_PAGES: u64 = {SIX_GIB_PAGES}
-# A 6 GiB bitmap: 196608 bytes, 48 pages.
-const BITMAP_PAGES: u64 = 48
+# A 6 GiB bitmap: two planes of 196608 bytes, 96 pages.
+const BITMAP_PAGES: u64 = 96
 
-var bm: [196608]u8
+var bm: [393216]u8
 var low: [1048576]u8
 var info: HarlandBootInfo
 var mmap: [3]HarlandMemEntry
@@ -306,7 +306,7 @@ import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_allo
 
 const PAGES: u64 = 2097152
 
-var bm: [262144]u8
+var bm: [524288]u8
 
 # mm/pmm.ritz declares the kernel's percpu.ritz cpu_index for its per-CPU
 # frame caches (AGAST #4879): one CPU here.

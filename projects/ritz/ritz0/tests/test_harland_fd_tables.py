@@ -1089,6 +1089,62 @@ def test_exited_childrens_tables_are_reused(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {SEQUENTIAL_CLAIMS.get(rc, f'exit {rc}')}"
 
 
+# A context switch finds its process's table by pid, guessing from where the
+# pid's low bits were last found: two live pids that share those bits, a pid
+# that has exited and one that took its slot are each found as themselves or
+# not at all.
+SELECT = FS_PRELUDE + """\
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if fs_process_start(2) != 0 or fs_process_select(1) != 0
+        return 2
+    if fs_process_start(2 + FS_MAX_PROCS as u64) != 0 or fs_process_select(1) != 0
+        return 3
+    for _ in 0..3
+        if fs_process_select(2) != 0 or fs_process_pid() != 2
+            return 4
+        if fs_process_select(2 + FS_MAX_PROCS as u64) != 0 or fs_process_pid() != 2 + FS_MAX_PROCS as u64
+            return 5
+    if fs_process_select(2) != 0 or fs_process_end() != 0 or fs_process_pid() != 1
+        return 6
+    if fs_process_select(2) != Errno.Srch as i32 or fs_process_pid() != 0
+        return 7
+    if fs_process_select(2 + 2 * FS_MAX_PROCS as u64) != Errno.Srch as i32 or fs_process_select(0) != Errno.Srch as i32
+        return 8
+    if fs_process_select(1) != 0 or fs_process_start(7) != 0
+        return 9
+    if fs_process_select(2) != Errno.Srch as i32 or fs_process_select(7) != 0 or fs_process_pid() != 7
+        return 10
+    if fs_process_end() != 0 or fs_process_select(2 + FS_MAX_PROCS as u64) != 0 or fs_process_end() != 0
+        return 11
+    if fs_process_select(1) != 0 or fs_process_end() != 0 or fs_process_count() != 0
+        return 12
+    if heap_live() != base
+        return 13
+    0
+"""
+
+SELECT_CLAIMS = {1: "init gets a table", 2: "a child gets a table",
+                 3: "a second child whose pid shares the first's low bits gets one",
+                 4: "the first child is selected as itself",
+                 5: "the second child is selected as itself",
+                 6: "the first child's exit makes its parent current",
+                 7: "an exited pid is not found, and nothing is current",
+                 8: "a pid never started is not found, nor pid 0",
+                 9: "the freed slot goes to the next child",
+                 10: "that child is found under its own pid only",
+                 11: "both children exit", 12: "init exits", 13: "every FsProc freed"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_select_finds_each_process_by_its_own_pid(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, SELECT, FS_MODULES)
+    assert rc == 0, f"{compiler}: {SELECT_CLAIMS.get(rc, f'exit {rc}')}"
+
+
 # Every fd up to the cap open at once in one process (the old shared table
 # had 61, the old per-process one 256), growing the table as it goes, then
 # Errno.MFile; closing them all frees fd 3 again.
@@ -1386,11 +1442,18 @@ def test_no_kernel_wide_fd_table_is_left():
     vfs = (KERNEL_SRC / "fs" / "vfs.ritz").read_text()
     assert "kernel_fds" not in vfs and "fn fd_alloc" not in vfs
     fs = (KERNEL_SRC / "fs" / "syscall.ritz").read_text()
-    # one heap FsProc per live process; the BSS keeps only the pointers, and
-    # each CPU's current index
-    assert re.search(r"^var fs_procs: \[FS_MAX_PROCS\]\*FsProc$", fs, re.M)
-    assert re.search(r"^var fs_current_by_cpu: \[64\]i32$", fs, re.M)
-    rest = fs.replace("var fs_procs", "").replace("var fs_current_by_cpu", "")
+    # one heap FsProc per live process; the BSS keeps only the pointers, the
+    # pid index fs_process_select finds a slot by, and each CPU's current index
+    index = {
+        "fs_procs": r"\[FS_MAX_PROCS\]\*FsProc",
+        "fs_pids": r"\[FS_MAX_PROCS\]u64",
+        "fs_slot_guess": r"\[FS_MAX_PROCS\]u32",
+        "fs_current_by_cpu": r"\[64\]i32",
+    }
+    rest = fs
+    for name, kind in index.items():
+        assert re.search(rf"^var {name}: {kind}$", fs, re.M), name
+        rest = rest.replace(f"var {name}:", "")
     assert not re.search(r"^var \w+: \[(\d+|FS_MAX_PROCS)\]", rest, re.M)
 
 

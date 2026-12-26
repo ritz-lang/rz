@@ -1,0 +1,962 @@
+# The kernel's IPv4 host (kernel/src/net/host.ritz), frame in, frame out
+#
+# The other side of every exchange is built with netstack's own writers
+# and read back with its parsers, so a frame the host sends is one a real
+# station would take: checksums, lengths and addresses included.
+
+import ritzlib.endian { endian_read_u32_be, endian_write_u32_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import driver_abi.link { NetInfo }
+import net.host { Heard, Host, LeaseAsk, Ping, Release, Resolve, SeqSet, SEQ_SET_CAP }
+import netstack.arp { ArpOp, arp_parse, arp_reply_write, arp_request_write }
+import netstack.dhcp { DHCP_MAGIC }
+import netstack.ethernet { EtherType, MacAddr, SendError, eth_demux, mac_eq, mac_is_broadcast }
+import netstack.icmp {
+    IcmpType, icmp_echo_reply_frame_write, icmp_echo_request_frame_write, icmp_parse,
+}
+import netstack.ipv4 { IpProto, Ipv4Config, IPV4_BROADCAST, ipv4_parse }
+import netstack.testlan { GUEST_MAC, PEER_MAC, guest_link }
+import netstack.udp { udp_frame_write, udp_parse }
+
+const OURS: u32 = 0x0A00020F         # 10.0.2.15, the one lease
+const GATEWAY: u32 = 0x0A000202      # 10.0.2.2: the router and the DHCP server, at PEER_MAC
+const NETMASK: u32 = 0xFFFFFF00
+const NEIGHBOUR: u32 = 0x0A000207    # 10.0.2.7, on-link
+const FAR: u32 = 0xAC1F0112          # 172.31.1.18, behind the gateway
+const XID: u32 = 0x3903F326
+const STRANGER_MAC: MacAddr = [0x52, 0x54, 0x00, 0xEE, 0xEE, 0xEE]
+
+const DHCP_SERVER: u16 = 67
+const DHCP_CLIENT: u16 = 68
+const MSG_DISCOVER: u8 = 1
+const MSG_OFFER: u8 = 2
+const MSG_REQUEST: u8 = 3
+const MSG_ACK: u8 = 5
+const MSG_NAK: u8 = 6
+const MSG_RELEASE: u8 = 7
+const DHCP_OPTIONS_AT: i64 = 240
+const DHCP_KIND_AT: i64 = 242        # option 53's value, the first option
+const DHCP_SERVER_ID_AT: i64 = 245   # option 54's value, the second
+
+const ETH_LEN: i64 = 14
+const IPV4_LEN: i64 = 20
+const ICMP_LEN: i64 = 8
+const LINUX_PING_BODY: i64 = 56
+const MTU_PING_BODY: i64 = 1472      # the largest echo body a 1500-byte MTU carries
+const PEER_PING_ID: u16 = 0x4242
+const PEER_PING_SEQ: u16 = 7
+
+var g_rx: [2048]u8                   # the frame the host receives
+var g_out: [2048]u8                  # the frame the host answers with
+var g_msg: [576]u8                   # a DHCP server message
+var g_body: [1472]u8                 # an echo body
+
+# ---------------------------------------------------------------------------
+# The other stations
+
+# The gateway's own link: everything off the guest's station comes from it.
+fn gateway_link() -> NetInfo
+    NetInfo { mac: PEER_MAC, link_up: 1, device_type: 1, mtu: 1500 }
+
+fn opt_byte(m: [u8], at: i64, code: u8, value: u8) -> i64
+    m[at] = code
+    m[at + 1] = 1
+    m[at + 2] = value
+    at + 3
+
+fn opt_addr(m: [u8], at: i64, code: u8, value: u32) -> i64
+    m[at] = code
+    m[at + 1] = 4
+    endian_write_u32_be(m, at + 2, value)
+    at + 6
+
+# A DHCP server message of `kind` for transaction `xid` in g_msg, up to but
+# not including its end option: OURS offered by GATEWAY for an hour on the
+# /24, through `router` when there is one. Returns where the options end.
+fn dhcp_reply_begin(kind: u8, xid: u32, router: Option<u32>) -> i64
+    let m: [u8] = @g_msg
+    for i in 0..m.len
+        m[i] = 0
+    m[0] = 2                         # BOOTREPLY
+    m[1] = 1                         # Ethernet
+    m[2] = 6
+    endian_write_u32_be(m, 4, xid)
+    endian_write_u32_be(m, 16, OURS)
+    for i in 0..6
+        m[28 + i] = GUEST_MAC[i]
+    endian_write_u32_be(m, 236, DHCP_MAGIC)
+    var at: i64 = opt_byte(m, DHCP_OPTIONS_AT, 53, kind)
+    at = opt_addr(m, at, 54, GATEWAY)
+    at = opt_addr(m, at, 51, 3600)
+    at = opt_addr(m, at, 1, NETMASK)
+    match router
+        Some(r) => at = opt_addr(m, at, 3, r)
+        None => pass
+    at
+
+# The first `len` bytes of g_msg as a frame from the server, in g_rx.
+fn server_frame(len: i64) -> [u8]
+    let m: [u8] = @g_msg
+    let f: [u8] = @g_rx
+    let sent = udp_frame_write(
+        f, gateway_link(), GUEST_MAC, GATEWAY, IPV4_BROADCAST, DHCP_SERVER, DHCP_CLIENT, m[0..len]
+    )
+    match sent
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
+
+fn dhcp_reply_frame(kind: u8, xid: u32, router: Option<u32>) -> [u8]
+    let end: i64 = dhcp_reply_begin(kind, xid, router)
+    g_msg[end] = 255
+    server_frame(end + 1)
+
+# A server message of `kind` from the off-link server FAR, which the
+# gateway's station relays to the guest.
+fn relayed_reply_frame(kind: u8) -> [u8]
+    let end: i64 = dhcp_reply_begin(kind, XID, Some(GATEWAY))
+    let m: [u8] = @g_msg
+    endian_write_u32_be(m, DHCP_SERVER_ID_AT, FAR)
+    m[end] = 255
+    server_frame(end + 1)
+
+# The gateway's ARP reply to the guest.
+fn gateway_arp_reply() -> [u8]
+    let f: [u8] = @g_rx
+    match arp_reply_write(f, gateway_link(), GATEWAY, GUEST_MAC, OURS)
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
+
+# An ARP request from the gateway's station asking who has `target`.
+fn arp_request_for(target: u32) -> [u8]
+    let f: [u8] = @g_rx
+    match arp_request_write(f, gateway_link(), GATEWAY, target)
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
+
+# A ping from `src` to `dst`, sent to `dst_mac` by the gateway's station,
+# with `body_len` bytes of body.
+fn ping_frame(dst_mac: MacAddr, src: u32, dst: u32, body_len: i64) -> [u8]
+    let body: [u8] = @g_body
+    for i in 0..body_len
+        body[i] = (i % 251) as u8
+    let f: [u8] = @g_rx
+    let sent = icmp_echo_request_frame_write(
+        f, gateway_link(), dst_mac, src, dst, PEER_PING_ID, PEER_PING_SEQ, body[0..body_len]
+    )
+    match sent
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
+
+# The gateway's echo reply to the guest, with echo id `id` and `seq`.
+fn pong_frame(id: u16, seq: u16) -> [u8]
+    let f: [u8] = @g_rx
+    let body: [u8] = @g_body
+    let sent = icmp_echo_reply_frame_write(
+        f, gateway_link(), GUEST_MAC, GATEWAY, OURS, id, seq, body[0..4]
+    )
+    match sent
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
+
+# ---------------------------------------------------------------------------
+# Reading what the host sent
+
+# The IPv4 body of a frame the guest sent to the station `mac`, from `src`
+# to `dst`, carrying `proto`.
+[[test_helper]]
+fn sent_ipv4(frame: [u8], mac: MacAddr, src: u32, dst: u32, proto: IpProto) -> [u8]
+    let eth = match eth_demux(frame, mac)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the frame is addressed to that station"
+            return frame[0..0]
+    assert mac_eq(eth.src, GUEST_MAC), "the frame comes from the guest's MAC"
+    if dst == IPV4_BROADCAST
+        assert mac_is_broadcast(eth.dst), "a broadcast packet goes to the broadcast MAC"
+    else
+        assert mac_eq(eth.dst, mac), "a unicast packet goes to that station alone"
+    assert eth.ethertype == EtherType.Ipv4, "an IPv4 frame"
+    let cfg = Ipv4Config { addr: Some(dst), netmask: None, gateway: None }
+    let ip = match ipv4_parse(eth.payload, cfg)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a valid IPv4 packet for that address"
+            return frame[0..0]
+    assert ip.src == src, "the IPv4 source"
+    assert ip.dst == dst, "the IPv4 destination"
+    assert ip.protocol == proto, "the IPv4 protocol"
+    ip.body
+
+# The DHCP message in a frame the guest sent from `src` to `dst`, port 68
+# to port 67, to the station `mac`.
+[[test_helper]]
+fn sent_dhcp(frame: [u8], mac: MacAddr, src: u32, dst: u32) -> [u8]
+    let body: [u8] = sent_ipv4(frame, mac, src, dst, IpProto.Udp)
+    let udp = match udp_parse(body, src, dst)
+        Ok(u) => u
+        Err(_) =>
+            assert false, "a UDP datagram with a good checksum"
+            return frame[0..0]
+    assert udp.src_port == DHCP_CLIENT, "from the client port"
+    assert udp.dst_port == DHCP_SERVER, "to the server port"
+    assert udp.payload.len > DHCP_KIND_AT, "a DHCP message with its type option"
+    assert udp.payload[0] == 1, "a BOOTREQUEST"
+    udp.payload
+
+# Take `h` through DISCOVER, OFFER and ACK at t=0: bound to OURS, with
+# `router` as its gateway.
+[[test_helper]]
+fn bind(h: @&Host, router: Option<u32>)
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    assert h.ask_lease(out, 0).is_some(), "a DISCOVER goes out"
+    h.receive(dhcp_reply_frame(MSG_OFFER, XID, router), out, 0)
+    h.receive(dhcp_reply_frame(MSG_ACK, XID, router), out, 0)
+    assert h.config().addr.is_some(), "the ACK binds the lease"
+
+# Resolve the gateway's MAC: a ping asks for it and the gateway answers.
+[[test_helper]]
+fn learn_gateway(h: @&Host)
+    let out: [u8] = @g_out
+    h.ping(GATEWAY, out, 0)
+    match h.receive(gateway_arp_reply(), out, 0)
+        Heard.ArpResolved(who) =>
+            assert who == GATEWAY, "the gateway answered"
+        _ =>
+            assert false, "an awaited ARP reply resolves its hop"
+
+# The length of the DISCOVER an ask wrote; fails the test otherwise.
+[[test_helper]]
+fn discover_len(ask: Option<LeaseAsk>) -> i64
+    match ask
+        Some(what) =>
+            match what
+                LeaseAsk.Discover(n) => n
+                LeaseAsk.Request(_) =>
+                    assert false, "a DISCOVER, not a REQUEST"
+                    0
+        None =>
+            assert false, "a DISCOVER is written"
+            0
+
+# The length of the REQUEST an ask wrote; fails the test otherwise.
+[[test_helper]]
+fn request_len(ask: Option<LeaseAsk>) -> i64
+    match ask
+        Some(what) =>
+            match what
+                LeaseAsk.Request(n) => n
+                LeaseAsk.Discover(_) =>
+                    assert false, "a REQUEST, not a DISCOVER"
+                    0
+        None =>
+            assert false, "a REQUEST is written"
+            0
+
+# The length of the echo request a ping wrote; fails the test otherwise.
+[[test_helper]]
+fn echo_len(ping: Ping) -> i64
+    match ping
+        Ping.Echo(n) => n
+        _ =>
+            assert false, "the echo request goes out"
+            0
+
+# The length of the ARP request a ping wrote; fails the test otherwise.
+[[test_helper]]
+fn ask_len(ping: Ping) -> i64
+    match ping
+        Ping.Ask(n) => n
+        _ =>
+            assert false, "the next hop is asked for"
+            0
+
+# True for the ARP request for `target`, broadcast from the guest at OURS.
+fn is_arp_request_for(frame: [u8], target: u32) -> bool
+    let eth = match eth_demux(frame, PEER_MAC)
+        Ok(e) => e
+        Err(_) => return false
+    if not mac_is_broadcast(eth.dst) or eth.ethertype != EtherType.Arp
+        return false
+    match arp_parse(eth.payload)
+        Ok(rx) =>
+            let asks: bool = rx.op == ArpOp.Request and rx.target_ip == target
+            asks and rx.sender_ip == OURS and mac_eq(rx.sender_mac, GUEST_MAC)
+        Err(_) => false
+
+fn ignored(heard: Heard) -> bool
+    match heard
+        Heard.Ignored => true
+        _ => false
+
+# ---------------------------------------------------------------------------
+# The lease
+
+[[test]]
+fn test_discover_broadcasts_a_dhcp_discover() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    let n: i64 = discover_len(h.ask_lease(out, 0))
+    let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, 0, IPV4_BROADCAST)
+    assert msg[DHCP_KIND_AT] == MSG_DISCOVER, "a DHCPDISCOVER"
+    assert endian_read_u32_be(msg, 4) == XID, "the transaction id it was given"
+    for i in 0..6
+        assert msg[28 + i] == GUEST_MAC[i], "chaddr is the guest's MAC"
+    assert h.config().addr.is_none(), "no address before the ACK"
+    0
+
+[[test]]
+fn test_ask_lease_into_a_buffer_too_small_writes_nothing() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    assert h.ask_lease(out[0..40], 0).is_none(), "40 bytes hold no DHCP frame"
+    assert h.ask_lease(out[0..200], 0).is_none(), "nor do 200"
+    discover_len(h.ask_lease(out, 0))
+    0
+
+[[test]]
+fn test_discover_repeats_with_the_same_transaction_id() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    let n: i64 = discover_len(h.ask_lease(out, 1000))
+    let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, 0, IPV4_BROADCAST)
+    assert msg[DHCP_KIND_AT] == MSG_DISCOVER, "the DISCOVER again"
+    assert endian_read_u32_be(msg, 4) == XID, "a late OFFER must still match"
+    0
+
+[[test]]
+fn test_offer_is_answered_with_a_request_for_it() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    match h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out, 0)
+        Heard.DhcpOffer(addr, request) =>
+            assert addr == OURS, "the offered address"
+            let n: i64 = request.unwrap_or(0)
+            let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, 0, IPV4_BROADCAST)
+            assert msg[DHCP_KIND_AT] == MSG_REQUEST, "a DHCPREQUEST"
+        _ =>
+            assert false, "an OFFER for our DISCOVER is taken"
+    assert h.config().addr.is_none(), "an OFFER is not a lease"
+    0
+
+[[test]]
+fn test_request_is_asked_again_until_its_ack() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out, 0)
+    # The REQUEST, or its ACK, was lost: the next ask is the REQUEST again.
+    let n: i64 = request_len(h.ask_lease(out, 1000))
+    let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, 0, IPV4_BROADCAST)
+    assert msg[DHCP_KIND_AT] == MSG_REQUEST, "the DHCPREQUEST again"
+    assert endian_read_u32_be(msg, 4) == XID, "a late ACK must still match"
+    assert msg[DHCP_KIND_AT + 1] == 50, "the requested-address option"
+    assert endian_read_u32_be(msg, DHCP_KIND_AT + 3) == OURS, "names the offered address"
+    match h.receive(dhcp_reply_frame(MSG_ACK, XID, Some(GATEWAY)), out, 1001)
+        Heard.DhcpAck(addr) =>
+            assert addr == OURS, "the lease the second REQUEST won"
+        _ =>
+            assert false, "the ACK is taken"
+    0
+
+[[test]]
+fn test_offer_whose_request_does_not_fit_is_still_reported() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    match h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out[0..100], 0)
+        Heard.DhcpOffer(addr, request) =>
+            assert addr == OURS, "the offered address"
+            assert request.is_none(), "100 bytes hold no REQUEST"
+        _ =>
+            assert false, "the OFFER is taken"
+    0
+
+[[test]]
+fn test_ack_binds_the_lease_with_what_it_carried() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out, 0)
+    match h.receive(dhcp_reply_frame(MSG_ACK, XID, Some(GATEWAY)), out, 0)
+        Heard.DhcpAck(addr) =>
+            assert addr == OURS, "the bound address"
+        _ =>
+            assert false, "the ACK for our REQUEST is taken"
+    let cfg = h.config()
+    assert cfg.addr.unwrap_or(0) == OURS, "our address"
+    assert cfg.netmask.unwrap_or(0) == NETMASK, "the lease's netmask"
+    assert cfg.gateway.unwrap_or(0) == GATEWAY, "the lease's router"
+    assert h.ask_lease(out, 0).is_none(), "a bound host asks for nothing"
+    0
+
+[[test]]
+fn test_ack_without_a_router_invents_no_gateway() -> i32
+    var h: Host
+    bind(@&h, None)
+    assert h.config().gateway.is_none(), "no router option, no gateway"
+    match h.ping(FAR, @g_out, 0)
+        Ping.Failed(why) =>
+            assert why == SendError.Unroutable, "nothing reaches an off-link address"
+        _ =>
+            assert false, "an off-link ping has no route"
+    0
+
+[[test]]
+fn test_nak_takes_the_lease_back() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out, 0)
+    match h.receive(dhcp_reply_frame(MSG_NAK, XID, Some(GATEWAY)), out, 0)
+        Heard.DhcpNak => pass
+        _ =>
+            assert false, "a NAK for our REQUEST is taken"
+    assert h.config().addr.is_none(), "no address after a NAK"
+    discover_len(h.ask_lease(out, 1000))
+    0
+
+[[test]]
+fn test_dhcp_reply_for_another_transaction_is_ignored() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    let other: [u8] = dhcp_reply_frame(MSG_OFFER, XID + 1, Some(GATEWAY))
+    assert ignored(h.receive(other, out, 0)), "another client's OFFER"
+    discover_len(h.ask_lease(out, 1))
+    0
+
+[[test]]
+fn test_dhcp_option_running_past_the_message_is_ignored() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    # A router option that claims 200 bytes of data, cut off after 2.
+    let end: i64 = dhcp_reply_begin(MSG_OFFER, XID, None)
+    g_msg[end] = 3
+    g_msg[end + 1] = 200
+    assert ignored(h.receive(server_frame(end + 4), out, 0)), "an option longer than its message"
+    discover_len(h.ask_lease(out, 1))
+    0
+
+[[test]]
+fn test_release_unicasts_a_dhcprelease_and_forgets_the_lease() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    # No ARP entry for the server exists, and none is asked for: the frame
+    # goes to the station the ACK came from.
+    match h.release(out)
+        Release.Frame(n, addr) =>
+            assert addr == OURS, "the address given up"
+            let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, OURS, GATEWAY)
+            assert msg[DHCP_KIND_AT] == MSG_RELEASE, "a DHCPRELEASE"
+            assert endian_read_u32_be(msg, 12) == OURS, "ciaddr is the leased address"
+            assert msg[DHCP_KIND_AT + 1] == 54, "the server identifier option"
+            assert endian_read_u32_be(msg, DHCP_KIND_AT + 3) == GATEWAY, "names the server"
+        _ =>
+            assert false, "a bound lease with a known server is released"
+    assert h.config().addr.is_none(), "the lease is gone"
+    match h.release(out)
+        Release.NoLease => pass
+        _ =>
+            assert false, "nothing is left to release"
+    match h.ping(GATEWAY, out, 0)
+        Ping.Failed(why) =>
+            assert why == SendError.Unroutable, "no address to ping from"
+        _ =>
+            assert false, "a released host has no address"
+    0
+
+[[test]]
+fn test_release_to_an_off_link_server_goes_to_the_station_that_relayed_the_ack() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    h.ask_lease(out, 0)
+    h.receive(relayed_reply_frame(MSG_OFFER), out, 0)
+    h.receive(relayed_reply_frame(MSG_ACK), out, 0)
+    assert h.config().addr.is_some(), "the relayed ACK binds the lease"
+    match h.release(out)
+        Release.Frame(n, _) =>
+            let msg: [u8] = sent_dhcp(out[0..n], PEER_MAC, OURS, FAR)
+            assert endian_read_u32_be(msg, DHCP_KIND_AT + 3) == FAR, "names the server"
+        _ =>
+            assert false, "the relay's station is the way to the server"
+    0
+
+[[test]]
+fn test_release_before_any_lease_has_nothing_to_send() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    match h.release(out)
+        Release.NoLease => pass
+        _ =>
+            assert false, "an unconfigured host holds no lease"
+    h.ask_lease(out, 0)
+    h.receive(dhcp_reply_frame(MSG_OFFER, XID, Some(GATEWAY)), out, 0)
+    match h.release(out)
+        Release.NoLease => pass
+        _ =>
+            assert false, "an OFFER is not a lease"
+    request_len(h.ask_lease(out, 1))
+    0
+
+[[test]]
+fn test_release_into_a_buffer_too_small_for_the_frame() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    match h.release(out[0..100])
+        Release.TooSmall => pass
+        _ =>
+            assert false, "a 100-byte buffer holds no DHCPRELEASE"
+    match h.release(out[0..10])
+        Release.NoLease => pass
+        _ =>
+            assert false, "the first try forgot the lease"
+    0
+
+# ---------------------------------------------------------------------------
+# ARP
+
+[[test]]
+fn test_arp_request_for_our_address_is_answered() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    match h.receive(arp_request_for(OURS), out, 0)
+        Heard.ArpAnswered(who, reply) =>
+            assert who == GATEWAY, "the asker"
+            let n: i64 = reply.unwrap_or(0)
+            match eth_demux(out[0..n], PEER_MAC)
+                Ok(eth) =>
+                    assert mac_eq(eth.dst, PEER_MAC), "unicast back to the asker"
+                    match arp_parse(eth.payload)
+                        Ok(rx) =>
+                            assert rx.op == ArpOp.Reply, "an ARP reply"
+                            assert rx.sender_ip == OURS, "for our address"
+                            assert mac_eq(rx.sender_mac, GUEST_MAC), "with our MAC"
+                        Err(_) =>
+                            assert false, "a valid ARP packet"
+                Err(_) =>
+                    assert false, "a frame for the asker"
+        _ =>
+            assert false, "a request for our address is answered"
+    0
+
+[[test]]
+fn test_arp_request_whose_reply_does_not_fit_is_still_reported() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    match h.receive(arp_request_for(OURS), out[0..20], 0)
+        Heard.ArpAnswered(who, reply) =>
+            assert who == GATEWAY, "the asker"
+            assert reply.is_none(), "20 bytes hold no ARP frame"
+        _ =>
+            assert false, "the request is heard"
+    0
+
+[[test]]
+fn test_arp_request_for_another_address_is_not_answered() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    assert ignored(h.receive(arp_request_for(NEIGHBOUR), @g_out, 0)), "somebody else's address"
+    0
+
+[[test]]
+fn test_arp_is_ignored_without_a_lease() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    assert ignored(h.receive(arp_request_for(0), @g_out, 0)), "0.0.0.0 is nobody's address"
+    0
+
+[[test]]
+fn test_unsolicited_arp_reply_teaches_nothing() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    assert ignored(h.receive(gateway_arp_reply(), out, 0)), "nobody asked"
+    ask_len(h.ping(GATEWAY, out, 0))
+    0
+
+[[test]]
+fn test_resolve_asks_once_then_knows_the_gateway() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    assert not h.arp_waiting(), "nothing is asked for yet"
+    match h.resolve(FAR, out, 0)
+        Resolve.Ask(n) =>
+            assert is_arp_request_for(out[0..n], GATEWAY), "off-link goes by the gateway"
+        _ =>
+            assert false, "an unknown next hop is asked for"
+    assert h.arp_waiting(), "the request is out"
+    match h.resolve(FAR, out, 10)
+        Resolve.Waiting => pass
+        _ =>
+            assert false, "one request per resolution"
+    h.receive(gateway_arp_reply(), out, 20)
+    assert not h.arp_waiting(), "the answer ends the wait"
+    match h.resolve(FAR, out, 30)
+        Resolve.Known => pass
+        _ =>
+            assert false, "the gateway answered"
+    0
+
+[[test]]
+fn test_resolve_without_a_lease_fails() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    match h.resolve(GATEWAY, @g_out, 0)
+        Resolve.Failed(why) =>
+            assert why == SendError.Unroutable, "no address to ask from"
+        _ =>
+            assert false, "an unconfigured host resolves nothing"
+    assert not h.arp_waiting(), "and no request is out"
+    0
+
+[[test]]
+fn test_arp_due_fills_no_more_than_the_room_it_is_given() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    ask_len(h.ping(GATEWAY, out, 0))
+    ask_len(h.ping(NEIGHBOUR, out, 0))
+    var one: [1]u32
+    assert h.arp_due(1000, @one) == 1, "two hops are due and one fits"
+    assert one[0] == GATEWAY or one[0] == NEIGHBOUR, "a hop that was asked for"
+    assert h.arp_waiting(), "both are still unanswered"
+    0
+
+[[test]]
+fn test_arp_due_repeats_an_unanswered_request_then_gives_up() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    var due: [16]u32
+    ask_len(h.ping(GATEWAY, out, 0))
+    assert h.arp_due(999, @due) == 0, "not due before a second has passed"
+    # Three retries, one second apart, each naming the gateway.
+    for retry in 1..4
+        assert h.arp_due((retry * 1000) as u64, @due) == 1, "one hop is due"
+        assert due[0] == GATEWAY, "the gateway's request is repeated"
+        assert h.arp_waiting(), "still waiting for an answer"
+    assert h.arp_due(4000, @due) == 0, "past the last retry the hop is given up on"
+    assert not h.arp_waiting(), "giving up ends the wait"
+    match h.arp_request(out, due[0])
+        Ok(n) =>
+            assert is_arp_request_for(out[0..n], GATEWAY), "the repeated request"
+        Err(_) =>
+            assert false, "a bound host can ask"
+    ask_len(h.ping(GATEWAY, out, 4000))
+    0
+
+# ---------------------------------------------------------------------------
+# Ping
+
+[[test]]
+fn test_ping_asks_for_the_next_hop_then_sends_the_echo() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    let asked: i64 = ask_len(h.ping(GATEWAY, out, 0))
+    assert is_arp_request_for(out[0..asked], GATEWAY), "the gateway is on-link: ARP asks for it"
+    match h.ping(GATEWAY, out, 10)
+        Ping.Waiting => pass
+        _ =>
+            assert false, "the request is still unanswered"
+    h.receive(gateway_arp_reply(), out, 20)
+    let n: i64 = echo_len(h.ping(GATEWAY, out, 30))
+    let body: [u8] = sent_ipv4(out[0..n], PEER_MAC, OURS, GATEWAY, IpProto.Icmp)
+    match icmp_parse(body)
+        Ok(msg) =>
+            assert msg.kind == IcmpType.EchoRequest, "an echo request"
+            assert msg.seq == 1, "the first ping is sequence number 1"
+        Err(_) =>
+            assert false, "an ICMP message with a good checksum"
+    0
+
+[[test]]
+fn test_ping_to_an_off_link_address_goes_through_the_gateway() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    learn_gateway(@&h)
+    let out: [u8] = @g_out
+    let n: i64 = echo_len(h.ping(FAR, out, 0))
+    let body: [u8] = sent_ipv4(out[0..n], PEER_MAC, OURS, FAR, IpProto.Icmp)
+    assert icmp_parse(body).is_ok(), "addressed to FAR, sent to the gateway's MAC"
+    0
+
+[[test]]
+fn test_ping_into_a_buffer_too_small_fails() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    learn_gateway(@&h)
+    let out: [u8] = @g_out
+    match h.ping(GATEWAY, out[0..40], 0)
+        Ping.Failed(why) =>
+            assert why == SendError.TooBig, "40 bytes hold no echo request"
+        _ =>
+            assert false, "nothing is cut short"
+    0
+
+[[test]]
+fn test_ping_without_a_lease_fails() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    match h.ping(GATEWAY, @g_out, 0)
+        Ping.Failed(why) =>
+            assert why == SendError.Unroutable, "no address to ping from"
+        _ =>
+            assert false, "an unconfigured host sends nothing"
+    0
+
+[[test]]
+fn test_ping_sequence_number_wraps() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    learn_gateway(@&h)
+    let out: [u8] = @g_out
+    h.ping_seq = 0xFFFF
+    let n: i64 = echo_len(h.ping(GATEWAY, out, 0))
+    match icmp_parse(sent_ipv4(out[0..n], PEER_MAC, OURS, GATEWAY, IpProto.Icmp))
+        Ok(msg) =>
+            assert msg.seq == 0, "0xFFFF steps to 0"
+        Err(_) =>
+            assert false, "an ICMP message with a good checksum"
+    0
+
+[[test]]
+fn test_echo_replies_are_counted_once_per_sequence_number() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    learn_gateway(@&h)
+    let out: [u8] = @g_out
+    let n: i64 = echo_len(h.ping(GATEWAY, out, 0))
+    let id: u16 = match icmp_parse(sent_ipv4(out[0..n], PEER_MAC, OURS, GATEWAY, IpProto.Icmp))
+        Ok(msg) => msg.id
+        Err(_) => 0
+    match h.receive(pong_frame(id, 5), out, 0)
+        Heard.EchoReply(who, seq) =>
+            assert who == GATEWAY, "the replier"
+            assert seq == 5, "the sequence number it echoed"
+        _ =>
+            assert false, "a reply to our ping is heard"
+    assert h.distinct_replies() == 1, "one reply"
+    h.receive(pong_frame(id, 5), out, 0)
+    assert h.distinct_replies() == 1, "the same frame twice is one request answered"
+    h.receive(pong_frame(id, 6), out, 0)
+    assert h.distinct_replies() == 2, "another sequence number"
+    assert ignored(h.receive(pong_frame(id + 1, 9), out, 0)), "a reply to somebody else's ping"
+    assert h.distinct_replies() == 2, "is not counted"
+    0
+
+[[test]]
+fn test_seq_set_counts_each_number_below_its_cap_once() -> i32
+    var set: SeqSet
+    set.clear()
+    assert set.note(0), "the first number"
+    assert set.note((SEQ_SET_CAP - 1) as u16), "the last number it tells apart"
+    assert not set.note(0), "a repeat"
+    assert not set.note(SEQ_SET_CAP as u16), "one past the cap is not counted"
+    assert not set.note(0xFFFF), "nor the largest sequence number"
+    assert set.count == 2, "two distinct numbers"
+    0
+
+# ---------------------------------------------------------------------------
+# Answering a peer's ping
+
+[[test]]
+fn test_echo_request_is_answered_to_the_station_it_came_from() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    # FAR's ping, relayed by the gateway: no ARP entry for FAR exists, and
+    # none for the gateway either.
+    match h.receive(ping_frame(GUEST_MAC, FAR, OURS, LINUX_PING_BODY), out, 0)
+        Heard.EchoRequest(who, reply) =>
+            assert who == FAR, "the ping's source"
+            let n: i64 = reply.unwrap_or(0)
+            let whole: i64 = ETH_LEN + IPV4_LEN + ICMP_LEN + LINUX_PING_BODY
+            assert n == whole, "the whole message comes back"
+            let body: [u8] = sent_ipv4(out[0..n], PEER_MAC, OURS, FAR, IpProto.Icmp)
+            match icmp_parse(body)
+                Ok(msg) =>
+                    assert msg.kind == IcmpType.EchoReply, "an echo reply"
+                    assert msg.id == PEER_PING_ID, "the request's id"
+                    assert msg.seq == PEER_PING_SEQ, "the request's sequence number"
+                    assert msg.body.len == LINUX_PING_BODY, "the request's body length"
+                    for i in 0..LINUX_PING_BODY
+                        assert msg.body[i] == (i % 251) as u8, "the request's body"
+                Err(_) =>
+                    assert false, "an ICMP message with a good checksum"
+        _ =>
+            assert false, "a ping for our address is answered"
+    0
+
+[[test]]
+fn test_echo_request_filling_the_mtu_is_answered_whole() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    match h.receive(ping_frame(GUEST_MAC, GATEWAY, OURS, MTU_PING_BODY), out, 0)
+        Heard.EchoRequest(_, reply) =>
+            let n: i64 = reply.unwrap_or(0)
+            let whole: i64 = ETH_LEN + IPV4_LEN + ICMP_LEN + MTU_PING_BODY
+            assert n == whole, "a 1500-byte packet is answered in full"
+        _ =>
+            assert false, "a ping the MTU carries is answered"
+    0
+
+[[test]]
+fn test_echo_request_is_counted_but_unanswered_when_the_reply_does_not_fit() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    match h.receive(ping_frame(GUEST_MAC, GATEWAY, OURS, LINUX_PING_BODY), out[0..60], 0)
+        Heard.EchoRequest(who, reply) =>
+            assert who == GATEWAY, "the ping is still reported"
+            assert reply.is_none(), "with no reply to send"
+        _ =>
+            assert false, "a ping for our address is heard"
+    0
+
+[[test]]
+fn test_echo_request_with_a_damaged_body_is_ignored() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let frame: [u8] = ping_frame(GUEST_MAC, GATEWAY, OURS, LINUX_PING_BODY)
+    frame[frame.len - 1] = frame[frame.len - 1] ^ 0xFF
+    assert ignored(h.receive(frame, @g_out, 0)), "the ICMP checksum no longer holds"
+    0
+
+[[test]]
+fn test_echo_request_to_the_broadcast_mac_is_not_answered() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let everyone: MacAddr = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    let ping: [u8] = ping_frame(everyone, GATEWAY, OURS, LINUX_PING_BODY)
+    assert ignored(h.receive(ping, @g_out, 0)), "a broadcast ping gets no reply"
+    0
+
+[[test]]
+fn test_echo_request_from_a_group_address_is_not_answered() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let frame: [u8] = ping_frame(GUEST_MAC, GATEWAY, OURS, LINUX_PING_BODY)
+    # The I/G bit of the source station: a reply to it would be multicast.
+    frame[6] = frame[6] | 1
+    assert ignored(h.receive(frame, @g_out, 0)), "a reply is never sent to a group"
+    0
+
+[[test]]
+fn test_echo_request_for_another_address_is_ignored() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let ping: [u8] = ping_frame(GUEST_MAC, GATEWAY, NEIGHBOUR, LINUX_PING_BODY)
+    assert ignored(h.receive(ping, @g_out, 0)), "not our address"
+    0
+
+[[test]]
+fn test_echo_request_before_a_lease_is_ignored() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let ping: [u8] = ping_frame(GUEST_MAC, GATEWAY, OURS, LINUX_PING_BODY)
+    assert ignored(h.receive(ping, @g_out, 0)), "only DHCP is taken without an address"
+    0
+
+# ---------------------------------------------------------------------------
+# Frames that are not ours
+
+[[test]]
+fn test_frame_for_another_station_is_ignored() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let ping: [u8] = ping_frame(STRANGER_MAC, GATEWAY, OURS, LINUX_PING_BODY)
+    assert ignored(h.receive(ping, @g_out, 0)), "another station's frame"
+    0
+
+[[test]]
+fn test_frame_cut_short_is_ignored() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let frame: [u8] = ping_frame(GUEST_MAC, GATEWAY, OURS, LINUX_PING_BODY)
+    assert ignored(h.receive(frame[0..10], @g_out, 0)), "shorter than an Ethernet header"
+    assert ignored(h.receive(frame[0..30], @g_out, 0)), "shorter than its IPv4 header"
+    let cut: [u8] = frame[0..frame.len - 1]
+    assert ignored(h.receive(cut, @g_out, 0)), "shorter than its IPv4 total length"
+    0
+
+# ---------------------------------------------------------------------------
+# The crash export's broadcast
+
+[[test]]
+fn test_broadcast_reaches_every_station_without_a_lease() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let out: [u8] = @g_out
+    let payload: [u8] = @g_body
+    for i in 0..400
+        payload[i] = (i % 7) as u8
+    match h.broadcast(out, 7004, 7004, payload[0..400])
+        Ok(n) =>
+            match eth_demux(out[0..n], PEER_MAC)
+                Ok(eth) =>
+                    assert mac_is_broadcast(eth.dst), "to the broadcast MAC"
+                Err(_) =>
+                    assert false, "an Ethernet frame"
+            let body: [u8] = sent_ipv4(out[0..n], PEER_MAC, 0, IPV4_BROADCAST, IpProto.Udp)
+            match udp_parse(body, 0, IPV4_BROADCAST)
+                Ok(udp) =>
+                    assert udp.src_port == 7004, "the source port"
+                    assert udp.dst_port == 7004, "the destination port"
+                    assert udp.payload.len == 400, "the whole payload"
+                    for i in 0..400
+                        assert udp.payload[i] == (i % 7) as u8, "the payload's bytes"
+                Err(_) =>
+                    assert false, "a UDP datagram with a good checksum"
+        Err(_) =>
+            assert false, "a 400-byte datagram fits the link"
+    0
+
+[[test]]
+fn test_broadcast_comes_from_the_leased_address() -> i32
+    var h: Host
+    bind(@&h, Some(GATEWAY))
+    let out: [u8] = @g_out
+    let payload: [u8] = @g_body
+    match h.broadcast(out, 7004, 7004, payload[0..8])
+        Ok(n) =>
+            let body: [u8] = sent_ipv4(out[0..n], PEER_MAC, OURS, IPV4_BROADCAST, IpProto.Udp)
+            assert udp_parse(body, OURS, IPV4_BROADCAST).is_ok(), "a datagram from our address"
+        Err(_) =>
+            assert false, "eight bytes fit"
+    0
+
+[[test]]
+fn test_broadcast_refuses_a_datagram_over_the_mtu() -> i32
+    var h: Host
+    h.reset(guest_link(), XID)
+    let big: [u8] = @g_rx
+    match h.broadcast(@g_out, 7004, 7004, big[0..1473])
+        Err(why) =>
+            assert why == SendError.TooBig, "1473 bytes of payload make a 1501-byte packet"
+        Ok(_) =>
+            assert false, "nothing is fragmented"
+    0

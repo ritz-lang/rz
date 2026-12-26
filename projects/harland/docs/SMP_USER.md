@@ -251,6 +251,7 @@ Lock order, outermost first: `pmm_lock` → the input lock → `klog_lock` → t
 - **Free.** `pmm_free_page` pushes onto this CPU's cache. A cache past 64 returns its oldest 32 to the global pool in one locked pass.
 - **Bypass.** `pmm_alloc_contig` and `pmm_alloc_page_high` (DMA, page-table placement) always go to the global pool under the lock.
 - **Exit.** Exit is forwarded (§2), so the BSP frees the address space into its own cache, and overflow goes back in batches. An AP's cache changes only through its local Mmap/Munmap and page faults. netd's rings live as long as netd, so its AP's cache sits near empty and refills only at start-up.
+- **Double free.** The bitmap has a second plane, a bit a frame, set while some CPU's cache holds the frame. A free finds a frame that is already free in two bit tests (the pool's plane, then this one) instead of reading every CPU's cache. The plane is shared, so it changes by atomic bit operations and not under `pmm_lock`; a frame moving between the pool and a cache gains its new plane's bit before it loses the old one.
 - **Accounting.** `pmm_get_free_pages` reports the global count plus every cache's depth. That is a racy sum, fine for the log and the tests. Fault injection (`pmm_fail_allocs_after`) counts at the cache API, so it still fails the Nth allocation whatever cache it came from.
 
 #### The cpu-index hook (the survey's point 5)

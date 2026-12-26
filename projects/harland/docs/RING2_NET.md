@@ -220,9 +220,9 @@ netd runs on its own AP, and polls there. `SMP_USER.md` section 5 has the placem
 
 ## What the kernel does today
 
-`net_poll` in `kernel/src/net/stack.ritz` reads one device buffer and demuxes on ethertype. `ETHERTYPE_ARP` goes to `arp_handle_packet`. `ETHERTYPE_IPV4` goes to `handle_ipv4_packet`. Anything else is dropped. IPv4 demuxes ICMP, UDP, and TCP. The TCP arm is a comment and `return 0`. UDP accepts only DHCP, server port 67 to client port 68, and drops the rest. `icmp_ping` sends one echo request and returns -1 when the next hop is not in the ARP cache. `dhcp_on_ack` calls `ip_set_config` and, when a DNS option is present, `ip_set_dns`.
+`net_poll` in `kernel/src/net/stack.ritz` reads one frame from the NIC and hands it to the kernel's IPv4 host, `kernel/src/net/host.ritz`, which is built on the `netstack` codecs the service uses. The host checks a frame as the service does (Ethernet destination, IPv4 header checksum, total length and destination, ICMP and UDP checksums, DHCP option bounds). It answers an ARP request for its address, an ICMP echo request, and DHCP, server port 67 to client port 68. Every other frame is dropped: it has no TCP and no other UDP port. `net_ping` sends one echo request, and returns `Pinged.Resolving` when the next hop is not in the ARP table, having asked for it. The lease is `netstack`'s `DhcpClient`; the boot self-test paces its DISCOVER and its REQUEST until the ACK. The host keeps the address record the client's ACK gives it, without a DNS server: nothing in the kernel resolves a name.
 
-Each protocol section below draws the service's receive path and send path. The caption names where today's kernel is narrower.
+Each protocol section below draws the service's receive path and send path. The caption names where the kernel's host is narrower.
 
 ## Service wait
 
@@ -272,7 +272,7 @@ flowchart TB
 
 ## ARP
 
-The cache is private to the service. An ARP packet updates the sender's MAC when that IP is already cached. A request adds an entry only when the target protocol address is ours. A reply adds an entry only when a request for that sender IP is outstanding. An unsolicited reply does not create an entry, including one whose target is our address. RFC 826 would add that sender. This cutover does not, because an unsolicited reply is the cache-poisoning path. A packet that names some other target does not create an entry either. This is not what `arp_cache_add` does today. A request whose target is our address, and whose address record is configured, is answered with a reply to the sender's MAC. A reply that matches an outstanding request wakes the sends waiting on that next hop. Today the waiter is `icmp_ping`, which returns -1 and expects its caller to retry. The service keeps the pending send and finishes it when the reply arrives.
+The cache is private to the service. An ARP packet updates the sender's MAC when that IP is already cached. A request adds an entry only when the target protocol address is ours. A reply adds an entry only when a request for that sender IP is outstanding. An unsolicited reply does not create an entry, including one whose target is our address. RFC 826 would add that sender. This cutover does not, because an unsolicited reply is the cache-poisoning path. A packet that names some other target does not create an entry either. The kernel's host uses the same `ArpTable`, so it learns by the same rules. A request whose target is our address, and whose address record is configured, is answered with a reply to the sender's MAC. A reply that matches an outstanding request wakes the sends waiting on that next hop. In the kernel's host the waiter is `net_ping`, which returns `Pinged.Resolving` and expects its caller to ping again. The service keeps the pending send and finishes it when the reply arrives.
 
 Pending sends are capped at 16 per next hop. The seventeenth is not queued. One request is in flight for that hop. The service retries it three times, one second apart. After the third retry with no reply, every pending send for that hop is dropped. An app datagram already accepted onto the request ring is included in that drop: the service increments `send_drops` and does not post `EV_ERROR` for `APP_SEND_TO`. A cache entry expires after 60 seconds without use. The next send starts resolution again. Today the cache has no timeout.
 
@@ -297,7 +297,7 @@ flowchart TB
 
 ## IPv4
 
-Receive accepts version 4. The header length is at least 20 bytes and no greater than the IPv4 total length. That total length, not the Ethernet frame length, is the end of the packet. Padding past it is ignored. The header checksum is checked, and a bad one is dropped. `handle_ipv4_packet` does not check the checksum today and does not bound the packet by total length.
+Receive accepts version 4. The header length is at least 20 bytes and no greater than the IPv4 total length. That total length, not the Ethernet frame length, is the end of the packet. Padding past it is ignored. The header checksum is checked, and a bad one is dropped. The kernel's host parses with the same `ipv4_parse`, so it checks both.
 
 An IPv4 fragment, the more-fragments bit set or a non-zero fragment offset, is dropped before the protocol is read. IPv4 is not reassembled; IPv6 is (below).
 
@@ -337,7 +337,7 @@ flowchart TB
 
 ## ICMP
 
-Receive handles two types, and only after the ICMP checksum matches. A bad checksum is dropped. An echo request is answered with an echo reply, which is the peer-ping path in `icmp_handle_packet`, unless the IPv4 destination is a broadcast address or the Ethernet destination is the broadcast MAC. Those requests are not answered. An echo reply is matched to an outstanding request and recorded, which is `icmp_note_reply`. Every other ICMP type is dropped. Today those two types are the whole handler, and the handler does not reject a broadcast request.
+Receive handles two types, and only after the ICMP checksum matches. A bad checksum is dropped. An echo request is answered with an echo reply, which is the peer-ping path in the kernel's `Host.on_icmp`, unless the IPv4 destination is a broadcast address or the Ethernet destination is the broadcast MAC. Those requests are not answered. An echo reply is matched to an outstanding request and recorded. The kernel's host records the sequence number of a reply to its own pings (`SeqSet.note`). Every other ICMP type is dropped. Those two types are the whole handler in the kernel's host too, and it refuses a broadcast request by the same `icmp_should_reply`.
 
 Send of an echo request builds the ICMP message, asks IPv4 for the next hop, and publishes the frame. Send of an echo reply uses `ip_get_next_hop` on the requester's IPv4 address, the same lookup a request uses. A remote requester is reached through the gateway. The reply does not use the request's Ethernet source MAC. `icmp_send_reply` does that today, and the service does not. The service does not send redirects, and it does not generate destination-unreachable in this draft.
 
@@ -377,7 +377,7 @@ Retransmission of discover and request starts at 4 seconds, randomized by one se
 
 The client asks for options 1, 3, 6, 15, 42, 51 and 119. It keeps every DNS server option 6 lists and every NTP server option 42 lists, up to four each in the server's order, and decodes the option 119 search list, with option 15 as a one-name fallback. Those are what the address record publishes beside the address, gateway and netmask.
 
-Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. Today `handle_udp_packet` drops every non-DHCP datagram, so the app delivery is the intended path beside the live one. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS is `resolvd`, its own ring-3 service that is a client of this path ([`DNS.md`](DNS.md)).
+Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. The kernel's host drops every non-DHCP datagram (`Host.on_udp`), so app delivery exists only in the service. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS is `resolvd`, its own ring-3 service that is a client of this path ([`DNS.md`](DNS.md)).
 
 ```mermaid
 flowchart TB
@@ -402,7 +402,7 @@ flowchart TB
   end
 ```
 
-The service stores only the options the ACK contains. A missing router leaves the gateway unset, and off-link destinations stay unreachable. A missing netmask installs no prefix, so only the host address is on-link. The QEMU user-net fixture supplies 10.0.2.2 and 255.255.255.0 when a test needs those values. `dhcp_on_ack` stops inventing them.
+The service stores only the options the ACK contains. A missing router leaves the gateway unset, and off-link destinations stay unreachable. A missing netmask installs no prefix, so only the host address is on-link. The QEMU user-net fixture supplies 10.0.2.2 and 255.255.255.0 when a test needs those values. Nothing invents them: the kernel's host takes its record from the same client, and a lease without a router leaves it no gateway to ping.
 
 ## UDP over IPv6
 
@@ -724,7 +724,7 @@ The kernel's sample inside `NetPublish` loads the generation, copies the bytes, 
 
 `NetInfo` (224) copies the link snapshot: MAC, link up, MTU, and device type. The struct has no address fields. An app that wants the lease calls `NetAddr`. An app that wants the MAC calls `NetInfo`. The two reads are different paths, which is why the placement diagram draws both. The service does not map the link object.
 
-While the kernel still occupies the frame seat, `ip_set_config` and `ip_set_dns` remain the in-kernel copy of this record. At handoff the kernel clears them. It does not copy them into the service's page, and it does not start writing `NetInfo`. The frame-seat section is that handoff.
+While the kernel still occupies the frame seat, its host's `cfg` (`kernel/src/net/host.ritz`) is the in-kernel copy of this record. At handoff the kernel clears it. It does not copy it into the service's page, and it does not start writing `NetInfo`. The frame-seat section is that handoff.
 
 ```mermaid
 flowchart TB
@@ -746,7 +746,7 @@ One RX consumer and one TX producer. Ready is a state of the service, not a conf
 
 `NetPublish` of that ready generation commits the snapshot and returns. It does not send DHCPRELEASE and it does not switch the seat. DHCPRELEASE at handoff is one best-effort attempt that may fail, and the frame-seat switch runs after `NetPublish` returns so a failed release does not stall the snapshot call.
 
-After the syscall has returned, and while the kernel still owns TX, the kernel tries once to send DHCPRELEASE. The attempt does not wait for ARP and does not wait for a second chance at a free TX slot. If it cannot be sent, the old lease is left to expire. The kernel then stops calling `net_poll`, clears `ip_set_config`, and registers the service as the only RX consumer and TX producer. That switch runs whether or not the release was sent. The kernel does not copy its lease into the service's address page. That page has one writer. The kernel's private RX `read_idx` and TX `write_idx` at the switch go into the service's boot record before its `NetPublish` returns, and the service resumes both rings there: the self-test has already moved them past 0. The service starts DHCP from idle and writes the page itself. The in-kernel self-test runs DHCP while the kernel still holds the seat, before this handoff.
+After the syscall has returned, and while the kernel still owns TX, the kernel tries once to send DHCPRELEASE. The frame goes to the station the lease's ACK came from: the attempt does not use ARP, and does not wait for a second chance at a free TX slot. If it cannot be sent, the old lease is left to expire. The kernel then stops calling `net_poll`, resets its host (`net_stack_release`), and registers the service as the only RX consumer and TX producer. That switch runs whether or not the release was sent. The kernel does not copy its lease into the service's address page. That page has one writer. The kernel's private RX `read_idx` and TX `write_idx` at the switch go into the service's boot record before its `NetPublish` returns, and the service resumes both rings there: the self-test has already moved them past 0. The service starts DHCP from idle and writes the page itself. The in-kernel self-test runs DHCP while the kernel still holds the seat, before this handoff.
 
 On service exit or fault the kernel invalidates the address snapshot, marks each app attachment closed, and wakes that app's endpoint. It retires the frame object instead of resetting its indexes. A replacement service is a new object and is created without waiting for the driver. The kernel maps it into the new service before that process runs, and enqueues the driver's new handle as `ATTACH` on the driver's inbox. Both indexes start at 0. The driver publishes on the new object only after that wait returns the handle. The new service publishes only on the handle from its entry arguments. The driver detaches from the old object when it observes `PEER_CLOSE`. If it has not detached within `SHM_DETACH_TIMEOUT_MS`, the kernel unmaps it. A later load or store of that virtual address is a user fault and kills the driver. The fault is not restarted on the new object. The kernel does not read app request slots. A driver that still holds the old mapping may finish a copy it has already made into private memory. It must not publish on the retired object. Apps see `PEER_CLOSE` and a cleared lease. Bytes left in an app ring are abandoned with the attachment. The backing pages stay allocated until every mapping has detached or the timeout has unmapped it. Driver death is not this path. The service exits on `DRIVER_GONE`, and this cutover does not start another driver.
 
@@ -1197,5 +1197,5 @@ ARP lifetime, the pending-send cap, the ping deadline, DHCP retransmission, and 
 - `projects/harland/docs/TCP.md` — the TCP milestone: sans-I/O core, app ABI, buffers, timers, ISNs, ports and the `libnet` stream API
 - `projects/harland/docs/ARCHITECTURE.md` — phase 5, the ring-2 stack; rings 1 and 2 as capability tiers at CPL 3
 - `projects/harland/docs/NETWORK_DESIGN.md` — ring-2 section; syscall 40/41 and the IOPORT line are stale
-- `projects/harland/kernel/src/net/stack.ritz` — `net_poll`, `handle_ipv4_packet`, `handle_udp_packet`
-- `projects/harland/kernel/src/net/{eth,arp,ip,icmp,udp,dhcp}.ritz` — today's send and receive helpers
+- `projects/harland/kernel/src/net/stack.ritz` — `net_poll`, `net_send` and the log: the NIC edge of the kernel's host
+- `projects/harland/kernel/src/net/host.ritz` — the kernel's IPv4 host (ARP, ICMP echo, DHCP) on the `netstack` codecs
