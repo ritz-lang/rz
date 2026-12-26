@@ -1,0 +1,75 @@
+# The guest the vm-rdtscp boot test runs, decoded from its bytes: it asks
+# CPUID whether RDTSCP is there and executes it only then, and a #UD halts
+# it with a marker of its own: a VMX guest whose CPUID reports RDTSCP but
+# whose secondary controls forbid it takes #UD.
+
+import vm.guest {
+    guest_write_rdtscp_page, GUEST_RDTSCP_ABSENT, GUEST_RDTSCP_RAN, GUEST_RDTSCP_FAULTED,
+    GUEST_IDT_AT, GUEST_IRQ_AT,
+}
+
+const GUEST_GPA: u64 = 0x100000
+const VECTOR_UD: u32 = 6
+
+fn u32_at(page: [u8], at: i64) -> u32
+    let low: u32 = (page[at] as u32) | ((page[at + 1] as u32) << 8)
+    low | ((page[at + 2] as u32) << 16) | ((page[at + 3] as u32) << 24)
+
+# Where a short forward jump at `at` lands.
+fn jump_target(page: [u8], at: i64) -> i64
+    at + 2 + (page[at + 1] as i64)
+
+# The handler offset of the IDT gate for `vector`.
+fn gate_target(page: [u8], vector: u32) -> u32
+    let at: i64 = GUEST_IDT_AT + (vector as i64) * 8
+    let low: u32 = (page[at] as u32) | ((page[at + 1] as u32) << 8)
+    low | ((page[at + 6] as u32) << 16) | ((page[at + 7] as u32) << 24)
+
+[[test]]
+fn test_rdtscp_guest_asks_cpuid_for_the_extended_features() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_rdtscp_page(@page, GUEST_GPA), "image"
+    assert page[0] == 0xB8 and u32_at(@page, 1) == 0x8000_0001, "eax = leaf 80000001h"
+    assert page[5] == 0x0F and page[6] == 0xA2, "cpuid"
+    assert page[7] == 0x0F and page[8] == 0xBA and page[9] == 0xE2, "bt edx, imm8"
+    assert page[10] == 27, "EDX bit 27 is RDTSCP"
+    0
+
+# Absent: eax holds the absent marker at the halt, and the jump passes
+# RDTSCP by. Present: RDTSCP runs, then eax holds the ran marker.
+[[test]]
+fn test_rdtscp_guest_runs_rdtscp_only_when_cpuid_reports_it() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_rdtscp_page(@page, GUEST_GPA), "image"
+    assert page[11] == 0xB8 and u32_at(@page, 12) == GUEST_RDTSCP_ABSENT, "eax = absent"
+    assert page[16] == 0x73, "jnc: the bit was clear"
+    assert jump_target(@page, 16) == 26, "to the halt, past RDTSCP and the ran marker"
+    assert page[18] == 0x0F and page[19] == 0x01 and page[20] == 0xF9, "rdtscp"
+    assert page[21] == 0xB8 and u32_at(@page, 22) == GUEST_RDTSCP_RAN, "eax = ran"
+    assert page[26] == 0xF4, "halt with IF clear: back to the owner"
+    0
+
+# A #UD (an RDTSCP the CPU refuses) enters the handler, which halts with
+# the faulted marker, so the owner tells all three outcomes apart.
+[[test]]
+fn test_rdtscp_guest_halts_with_its_own_marker_on_ud() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_rdtscp_page(@page, GUEST_GPA), "image"
+    let handler: u32 = (GUEST_GPA + (GUEST_IRQ_AT as u64)) as u32
+    assert gate_target(@page, VECTOR_UD) == handler, "the #UD gate goes to the handler"
+    assert page[GUEST_IDT_AT + (VECTOR_UD as i64) * 8 + 5] == 0x8E, "a present interrupt gate"
+    assert page[GUEST_IRQ_AT] == 0xB8, "mov eax, imm32"
+    assert u32_at(@page, GUEST_IRQ_AT + 1) == GUEST_RDTSCP_FAULTED, "eax = faulted"
+    assert page[GUEST_IRQ_AT + 5] == 0xF4, "then halt"
+    assert GUEST_RDTSCP_FAULTED != GUEST_RDTSCP_RAN, "faulted is not ran"
+    assert GUEST_RDTSCP_FAULTED != GUEST_RDTSCP_ABSENT, "faulted is not absent"
+    assert GUEST_RDTSCP_RAN != GUEST_RDTSCP_ABSENT, "ran is not absent"
+    0
+
+[[test]]
+fn test_rdtscp_guest_refuses_a_short_page_or_an_unaligned_gpa() -> i32
+    var short: [64]u8 = [0; 64]
+    assert not guest_write_rdtscp_page(@short, GUEST_GPA), "short page"
+    var page: [4096]u8 = [0; 4096]
+    assert not guest_write_rdtscp_page(@page, GUEST_GPA + 8), "unaligned gpa"
+    0
