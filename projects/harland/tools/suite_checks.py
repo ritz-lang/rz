@@ -17,8 +17,22 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
-Check = Callable[[list[str]], list[str]]
+
+@dataclass(frozen=True)
+class Skip:
+    """A check a test's log shows cannot apply on this host, and why: the
+    host prints it and ends the test's log with it, and the test passes."""
+    what: str
+    why: str
+
+    def __str__(self) -> str:
+        return f"skipped {self.what}: {self.why}"
+
+
+# A test's log to what the host finds wrong with it, and what it skipped.
+Check = Callable[[list[str]], list["str | Skip"]]
 
 # smptest: four CPU-bound workers on four vCPUs take under this per mille of
 # their time on one. 250 is a perfect quarter and vCPUs that took turns
@@ -29,6 +43,13 @@ SCALE_LIMIT = 500
 # took under a third of its share, 3x for the host's core speeds, was timed by
 # a guest clock running at another rate.
 CLOCK_FACTOR = 3
+# How lx drove the vCPUs (libvm Drive.name), from its exit report. Only
+# at-once vCPUs, each on a host CPU of its own, can beat one vCPU; the others
+# take turns, as on VMX, where the speed-up is skipped.
+AT_ONCE = "at-once"
+IN_TURNS = ("in-turn", "here")
+# The four-vCPU run's report: its `smp: work 4 4`, smptest's last lines, then lx's.
+_FOUR_DRIVE = re.compile(r"^smp: work 4 4 \d+\n(?:smp: .*\n)*lx: vm exits \d+ net \w+ drive (\S+)$", re.M)
 # VM exits of `smptest idle`, all vCPUs together. A vCPU asleep makes none, so
 # the count is the test's own calls and IPIs, ~950 whatever the host's load;
 # one vCPU kept awake by an IPI it never takes makes over ten thousand.
@@ -83,7 +104,7 @@ def _lx_calls(log: list[str]) -> list[str]:
     return problems
 
 
-def _lx_smp(log: list[str]) -> list[str]:
+def _lx_smp(log: list[str]) -> list[str | Skip]:
     problems = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
     problems += in_order(log, [r"smp: spread .*"]) + in_order(log, [r"smp: futex 10000 \d+ \d+.*"])
     problems += in_order(log, [r"smp: shootdown ok"]) + in_order(log, [r"smp: done"])
@@ -111,9 +132,10 @@ def _smp_idle(text: str) -> list[str]:
     return []
 
 
-def _smp_times(text: str) -> list[str]:
+def _smp_times(text: str) -> list[str | Skip]:
     """What is wrong with the workers' times, on one vCPU and then on four:
-    each run's `smp: workers` lines come before its `smp: work`."""
+    each run's `smp: workers` lines come before its `smp: work`, and the
+    four-vCPU run ends with lx's report of how it drove them."""
     total: dict[int, int] = {}          # vCPUs: the four workers' time, us
     fastest: dict[int, int] = {}        # vCPUs: the least time one took, ms
     each: list[int] = []
@@ -129,6 +151,14 @@ def _smp_times(text: str) -> list[str]:
     if fastest[4] * 1000 * 4 * CLOCK_FACTOR < total[1]:
         return [f"the guest clock disagrees with itself: a worker on four vCPUs took {fastest[4]} ms, "
                 f"four on one vCPU {total[1] // 1000} ms"]
+    drive = _FOUR_DRIVE.search(text)
+    if drive is None:
+        return ["no word of how lx drove the four vCPUs: no 'lx: vm exits ... drive' after their run"]
+    if drive[1] in IN_TURNS:
+        return [Skip("the four-worker speed-up",
+                     f"lx drove the four vCPUs one at a time (drive {drive[1]}), so four take as long as one")]
+    if drive[1] != AT_ONCE:
+        return [f"lx drove the four vCPUs by a drive the check does not know: drive {drive[1]!r}"]
     if total[4] * 1000 >= SCALE_LIMIT * total[1]:
         return [f"four workers on four vCPUs took {total[4] * 1000 // total[1]} per mille of their time "
                 f"on one; the limit is {SCALE_LIMIT} per mille (host load {os.getloadavg()[0]:.1f})"]
