@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "projects/harland/tools"))
 
 import shell_session as ss  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 # A line as long as login_session.py's longest, typed at the old 20 ms a byte,
 # took 1.2 s.
@@ -40,8 +41,7 @@ def _read(guest: socket.socket, n: int) -> bytes:
     return got
 
 
-@pytest.mark.unit
-def test_a_line_is_typed_at_once():
+def _a_line_is_typed_at_once():
     con, guest = _pair()
     start = time.monotonic()
     con.type_line(LINE)
@@ -50,25 +50,41 @@ def test_a_line_is_typed_at_once():
     assert took < 0.1, f"{len(LINE) + 1} bytes took {took:.2f} s"
 
 
-@pytest.mark.unit
-def test_a_burst_the_size_of_the_guest_line_is_typed():
+def _a_burst_the_size_of_the_guest_line_is_typed():
     con, guest = _pair()
     con.type_bytes(b"x" * ss.TYPE_BURST_MAX)
     assert _read(guest, ss.TYPE_BURST_MAX) == b"x" * ss.TYPE_BURST_MAX
 
 
-@pytest.mark.unit
-def test_a_burst_longer_than_the_guest_line_is_refused_and_nothing_is_sent():
+def _a_burst_longer_than_the_guest_line_is_refused_and_nothing_is_sent():
     con, guest = _pair()
-    with pytest.raises(ValueError, match="257 bytes typed at once"):
+    try:
         con.type_bytes(b"x" * (ss.TYPE_BURST_MAX + 1))
+    except ValueError as exc:
+        assert "257 bytes typed at once" in str(exc), exc
+    else:
+        raise AssertionError("a 257-byte burst was not refused")
     guest.setblocking(False)
-    with pytest.raises(BlockingIOError):
-        guest.recv(1)
+    try:
+        sent = guest.recv(1)
+    except BlockingIOError:
+        return
+    raise AssertionError(f"the refused burst still sent {sent!r}")
 
 
-@pytest.mark.unit
-def test_a_guest_that_hung_up_takes_nothing():
+def _a_guest_that_hung_up_takes_nothing():
     con, guest = _pair()
     guest.close()
     con.type_line("exit")
+
+
+@pytest.mark.unit
+def test_type_bytes_sends_a_burst_at_once_up_to_the_guest_line():
+    """One row per case; a failure names each row that failed."""
+    assert_rows(lambda case: case(), [
+        ("a line is typed at once", (_a_line_is_typed_at_once,)),
+        ("a burst the size of the guest line is typed", (_a_burst_the_size_of_the_guest_line_is_typed,)),
+        ("a burst longer than the guest line is refused and nothing is sent",
+         (_a_burst_longer_than_the_guest_line_is_refused_and_nothing_is_sent,)),
+        ("a guest that hung up takes nothing", (_a_guest_that_hung_up_takes_nothing,)),
+    ])

@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 SCRIPT = Path(__file__).resolve().parents[2] / "indium/tools/test_dev_services_boot.sh"
 
@@ -41,15 +42,14 @@ def _serving(tmp_path: Path, log: str) -> bool:
 
 
 @pytest.mark.integration
-def test_serving_after_the_last_retire_counts_whatever_line_svcd_wrote_later(tmp_path):
-    assert _serving(tmp_path, RESTARTED)
+def test_only_serving_after_the_last_retire_counts(tmp_path):
+    def counts(log, want):
+        assert _serving(tmp_path, log) is want
 
-
-@pytest.mark.integration
-def test_a_retire_with_no_serving_after_it_does_not_count(tmp_path):
-    assert not _serving(tmp_path, RESTARTED.replace("[resolvd] /sys/net/dns mounted\n[resolvd] serving\n", ""))
-
-
-@pytest.mark.integration
-def test_resolvd_that_never_served_does_not_count(tmp_path):
-    assert not _serving(tmp_path, "[svcd] started netd pid 4 job 3 from /bin/netd\n")
+    assert_rows(counts, [
+        ("serving after the last retire counts, whatever line svcd wrote later", (RESTARTED, True)),
+        ("a retire with no serving after it does not count",
+         (RESTARTED.replace("[resolvd] /sys/net/dns mounted\n[resolvd] serving\n", ""), False)),
+        ("resolvd that never served does not count",
+         ("[svcd] started netd pid 4 job 3 from /bin/netd\n", False)),
+    ])

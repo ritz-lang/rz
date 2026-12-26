@@ -1482,33 +1482,32 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
     assert f"PASS (native): {len(BOOT_TESTS)} kernel boot self-tests passed" in r.stdout
 
 
-# A suite test whose exit code passed but whose PASS line is missing: the
-# test's own line, and the test the boot must then name.
-MISSING_PASS_LINES = (
-    (SPREAD_OK, "spread_test"),         # loops reached every started CPU
-    (PTY_POLL_OK, "pty_poll_test"),     # pty B's poller slept on its home
-    (DEEP_STACK_OK, "deep_stack_child"),  # 6 MiB of stack, faulted in as used
+# A suite test whose exit code passed but whose serial is wrong: the line the
+# boot reads, what it reads instead, and what the boot must then say.
+WRONG_LINES = (
+    # Its PASS line is missing: the boot names the test.
+    ("spread_test", SPREAD_OK, "", "spread_test did not report PASS"),  # loops reached every started CPU
+    ("pty_poll_test", PTY_POLL_OK, "", "pty_poll_test did not report PASS"),  # pty B's poller slept on its home
+    ("deep_stack_child", DEEP_STACK_OK, "",  # 6 MiB of stack, faulted in as used
+     "deep_stack_child did not report PASS"),
+    # stack_overflow_child was killed (exit 142), but the kernel's fault line
+    # did not call it a stack overflow: the boot says which line.
+    ("stack overflow not named as one", STACK_OVERFLOW_OK,
+     STACK_OVERFLOW_OK.replace("stack overflow, ", ""), "no '[fault] PID n: stack overflow' line"),
 )
 
 
 @pytest.mark.integration
-def test_a_suite_test_without_its_pass_line_fails(tree):
-    """Every suite test passed, but one never printed its PASS line: the
-    boot fails, naming it. One boot per row of MISSING_PASS_LINES."""
-    for line, name in MISSING_PASS_LINES:
-        r = _run(tree, PASSED.replace(line, ""))
-        assert r.returncode == 1, name + ": " + r.stdout + r.stderr
-        assert f"{name} did not report PASS" in r.stdout, name
+def test_a_suite_test_with_the_wrong_serial_fails(tree):
+    """Every suite test passed by its exit code, but one's serial is wrong:
+    the boot fails, saying what. One boot per row of WRONG_LINES."""
+    def fails(line, instead, want):
+        assert line in PASSED, line
+        r = _run(tree, PASSED.replace(line, instead))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert want in r.stdout, r.stdout
 
-
-@pytest.mark.integration
-def test_a_stack_overflow_not_named_as_one_fails(tree):
-    """stack_overflow_child was killed (exit 142), but the kernel's fault line
-    did not call it a stack overflow: the boot fails, saying which line."""
-    unnamed = STACK_OVERFLOW_OK.replace("stack overflow, ", "")
-    r = _run(tree, PASSED.replace(STACK_OVERFLOW_OK, unnamed))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "no '[fault] PID n: stack overflow' line" in r.stdout
+    assert_rows(fails, [(name, (line, instead, want)) for name, line, instead, want in WRONG_LINES])
 
 
 # --------------------------------------------------------------------------
