@@ -396,34 +396,9 @@ fn mount_attach() -> i32
         kfs_boot(0 as *VirtioBlkDevice)
         g_kfs_mounted = true
         return KFS_OK
-    let raw: BlockDevice = block_device_of(g_kfs_storage)
-    let claimed: Claimed = match g_kfs_mode
-        StorageMode.Plain =>
-            g_kfs_dev = raw
-            claim_device(BlankRule.HeaderArea)
-        StorageMode.Encrypted | StorageMode.Setup =>
-            match claim_encrypted(raw)
-                Ok(volume) => volume
-                Err(e) => return e as i32
-        StorageMode.Sealed =>
-            g_kfs_dev = raw
-            match open_sealed(@g_kfs_dev, time_ns() as i64)
-                Ok(vol) =>
-                    klog("kfs: the sealed pool is unlocked\n")
-                    Claimed { verdict: StorageClaim.Pool, volume: Some(vol) }
-                Err(why) => return sealed_refused(why) as i32
-    g_kfs_claim = claimed.verdict
-    g_kfs_has_dev = storage_claimed(g_kfs_claim)
-    log_claim(g_kfs_claim)
-    match claimed.volume
-        Some(v) =>
-            g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
-            *g_kfs_vol = v
-            if g_kfs_vol.v.replayed() > 0
-                klog("kfs: intent log replayed ")
-                klog_dec(g_kfs_vol.v.replayed())
-                klog(" operations\n")
-        None => pass
+    match claim(block_device_of(g_kfs_storage))
+        Ok(_) => pass
+        Err(e) => return e as i32
     g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns, kfs_clock)
     g_kfs_persist.deep = kfs_deep
     g_kfs_persist.log = klog
@@ -477,6 +452,36 @@ fn log_claim(verdict: StorageClaim)
         None => klog("?")
     klog(what)
 
+# Claim the storage device `raw` as g_kfs_mode says, its device in
+# g_kfs_dev and the claim held (hold_claim); an Err is the mount's errno.
+# Each mode holds its own volume rather than returning it: the claim is the
+# deepest work on the deep stack, and a volume returned by value would keep
+# a copy in every frame above it for all of that work.
+fn claim(raw: BlockDevice) -> Result<(), Errno>
+    match g_kfs_mode
+        StorageMode.Plain =>
+            g_kfs_dev = raw
+            hold_claim(claim_device(BlankRule.HeaderArea))
+            Ok(())
+        StorageMode.Encrypted | StorageMode.Setup => claim_encrypted(raw)
+        StorageMode.Sealed => claim_sealed(raw)
+
+# Make `claimed` the mount's: its verdict recorded and logged, its volume,
+# when it has one, moved to the heap as g_kfs_vol.
+fn hold_claim(claimed: Claimed)
+    g_kfs_claim = claimed.verdict
+    g_kfs_has_dev = storage_claimed(g_kfs_claim)
+    log_claim(g_kfs_claim)
+    match claimed.volume
+        Some(v) =>
+            g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
+            *g_kfs_vol = v
+            if g_kfs_vol.v.replayed() > 0
+                klog("kfs: intent log replayed ")
+                klog_dec(g_kfs_vol.v.replayed())
+                klog(" operations\n")
+        None => pass
+
 # storage_claim of g_kfs_dev, with `blank` what counts as a blank disk. A
 # Goliath 1 image is converted through a namespace of its tree, freed once
 # the pool holds it.
@@ -488,9 +493,9 @@ fn claim_device(blank: BlankRule) -> Claimed
     memory_store_free(@g1_store)
     claimed
 
-# The claim of the encrypted volume on `raw`, attached under the installed
-# key. An Err leaves the volume locked and its key wiped.
-fn claim_encrypted(raw: BlockDevice) -> Result<Claimed, Errno>
+# Claim the encrypted volume on `raw`, attached under the installed key, and
+# hold the claim. An Err leaves the volume locked and its key wiped.
+fn claim_encrypted(raw: BlockDevice) -> Result<(), Errno>
     g_kfs_dev = match encrypted_device(raw)
         Ok(dev) => dev
         Err(e) =>
@@ -503,7 +508,19 @@ fn claim_encrypted(raw: BlockDevice) -> Result<Claimed, Errno>
     # wipes.
     block_key_wipe()
     klog("kfs: the encrypted volume is attached\n")
-    Ok(claimed)
+    hold_claim(claimed)
+    Ok(())
+
+# Open the sealed pool on `raw` under the installed machine key, and hold
+# the claim. An Err leaves the pool locked and its key wiped.
+fn claim_sealed(raw: BlockDevice) -> Result<(), Errno>
+    g_kfs_dev = raw
+    match open_sealed(@g_kfs_dev, time_ns() as i64)
+        Ok(vol) =>
+            klog("kfs: the sealed pool is unlocked\n")
+            hold_claim(Claimed { verdict: StorageClaim.Pool, volume: Some(vol) })
+            Ok(())
+        Err(why) => Err(sealed_refused(why))
 
 # The sealed pool on `dev` under the installed machine key: the mount's
 # open, and every reopen's.
