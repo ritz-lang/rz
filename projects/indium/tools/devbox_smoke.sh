@@ -186,7 +186,7 @@ PRISM_HARLAND_BINS="$(grep -c '^target_os = "harland"' "$PROJECTS_DIR/prism/ritz
 [ "$PRISM_HARLAND_BINS" -gt 0 ] || { echo "FAIL: prism's ritz.toml names no Harland [[bin]]"; exit 1; }
 
 echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
-SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" "$PRISM_HARLAND_BINS" "$WORK_TREE" <<'PY'
+python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" "$PRISM_HARLAND_BINS" "$WORK_TREE" <<'PY'
 import re
 import sys
 

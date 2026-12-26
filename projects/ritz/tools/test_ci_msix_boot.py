@@ -747,8 +747,7 @@ def _run(
         "FAKE_SHELL_BANNER": SHELL_OK,
         "FAKE_SHELL_BANNER_E1000E": SHELL_E1000E_OK,
         "FAKE_SHELL_BANNER_E1000E_MSI": SHELL_E1000E_MSI_OK,
-        # shell_session.py's pacing is for a real guest's UART and netd
-        "SHELL_TYPE_DELAY": "0",
+        # shell_session.py's wait for netd is for a real guest
         "SHELL_NET_SETTLE": "0",
         **(env_extra or {}),
     }
