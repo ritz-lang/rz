@@ -550,9 +550,8 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("name", sorted(RUNS))
-def test_an_awaiting_arm_is_lent_the_place(name, tmp_path):
-    assert_runs("ritz0", tmp_path, {name: RUNS[name]})
+def test_an_awaiting_arm_is_lent_the_place(tmp_path):
+    assert_runs("ritz0", tmp_path, RUNS)
 
 
 # The future's field is a reference to the place, so the place's type must be

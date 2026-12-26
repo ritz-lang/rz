@@ -15,10 +15,12 @@ code, stdout or message itself instead of asking ritz0.
 import os
 import re
 import subprocess
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+import test_table_rows as table_rows
 from test_ritz1_async_fn import _compile
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +118,20 @@ def _line_of(program: str, text: str) -> int:
     hits = [i for i, ln in enumerate(program.splitlines(), 1) if text in ln]
     assert len(hits) == 1, (text, hits)
     return hits[0]
+
+
+def _check_each(tmp_path: Path, table: dict, check):
+    """`check(work, name)` for every row of `table`, each in a directory of its
+    own: one test, whose failure names every row that failed."""
+    def row(name):
+        work = tmp_path / name
+        work.mkdir()
+        try:
+            check(work, name)
+        except subprocess.TimeoutExpired as e:
+            raise AssertionError(str(e)) from e
+
+    table_rows.assert_checks("ritz1", {name: partial(row, name) for name in sorted(table)})
 
 
 # ---------------------------------------------------------------------------
@@ -869,9 +885,11 @@ ACCEPT_RUNS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(ACCEPT_RUNS))
-def test_acceptance_row_exits_zero(ritz1_bin, tmp_path, name):
-    assert _exit_code(tmp_path, name, PRELUDE + ACCEPT_RUNS[name]) == 0
+def test_acceptance_row_exits_zero(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _exit_code(tmp_path, name, PRELUDE + ACCEPT_RUNS[name]) == 0
+
+    _check_each(tmp_path, ACCEPT_RUNS, check)
 
 
 # The rows that are whole programs with imports of their own: name -> program.
@@ -907,10 +925,12 @@ ACCEPT_PROGRAMS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(ACCEPT_PROGRAMS))
-def test_acceptance_program_exits_zero(ritz1_bin, tmp_path, name):
-    pkg = _pkg(tmp_path, name, {"main.ritz": ACCEPT_PROGRAMS[name]})
-    assert _pkg_run(pkg) == (0, "")
+def test_acceptance_program_exits_zero(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        pkg = _pkg(tmp_path, name, {"main.ritz": ACCEPT_PROGRAMS[name]})
+        assert _pkg_run(pkg) == (0, "")
+
+    _check_each(tmp_path, ACCEPT_PROGRAMS, check)
 
 
 # name -> (row, the message, the text of the line it is reported at, its column)
@@ -940,11 +960,13 @@ ACCEPT_REFUSALS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(ACCEPT_REFUSALS))
-def test_acceptance_row_is_refused(ritz1_bin, tmp_path, name):
-    row, message, line_text, col = ACCEPT_REFUSALS[name]
-    program = PRELUDE + row
-    _refused(tmp_path, program, message, (_line_of(program, line_text), col))
+def test_acceptance_row_is_refused(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        row, message, line_text, col = ACCEPT_REFUSALS[name]
+        program = PRELUDE + row
+        _refused(tmp_path, program, message, (_line_of(program, line_text), col))
+
+    _check_each(tmp_path, ACCEPT_REFUSALS, check)
 
 
 # D01 as given, but for its `import`, which moves above the prelude it is
@@ -1123,10 +1145,12 @@ METHOD_RUNS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(METHOD_RUNS))
-def test_async_method_row(ritz1_bin, tmp_path, name):
-    program, want = METHOD_RUNS[name]
-    assert _exit_code(tmp_path, name, OWN + program) == want
+def test_async_method_row(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        program, want = METHOD_RUNS[name]
+        assert _exit_code(tmp_path, name, OWN + program) == want
+
+    _check_each(tmp_path, METHOD_RUNS, check)
 
 
 _MAIN_A = "pub fn main() -> i32\n    var a: Acc = Acc { n: 1 }\n"
@@ -1165,11 +1189,13 @@ METHOD_REFUSALS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(METHOD_REFUSALS))
-def test_async_method_refusal(ritz1_bin, tmp_path, name):
-    row, message, line_text, col = METHOD_REFUSALS[name]
-    program = OWN + row
-    _refused(tmp_path, program, message, (_line_of(program, line_text), col))
+def test_async_method_refusal(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        row, message, line_text, col = METHOD_REFUSALS[name]
+        program = OWN + row
+        _refused(tmp_path, program, message, (_line_of(program, line_text), col))
+
+    _check_each(tmp_path, METHOD_REFUSALS, check)
 
 
 # A value use of a method's future is refused as a value use of an async fn's is:
@@ -1182,18 +1208,20 @@ VALUE_USES = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(VALUE_USES))
-def test_method_future_value_use_refused_as_an_async_fns(ritz1_bin, tmp_path, name):
-    method_form, fn_form = VALUE_USES[name]
-    free = "async fn free(by: i32) -> i32\n    by\n\n"
-    said = []
-    for form, fut in ((method_form, "Acc_add$Future"), (fn_form, "free$Future")):
-        res = _compile("ritz1_bootstrap", tmp_path, OWN + free + _MAIN_A + form)
-        assert res.returncode != 0, (form, res.stdout, res.stderr)
-        errors = [ln.split(": error: ", 1)[1] for ln in res.stderr.splitlines() if ": error: " in ln]
-        assert errors, res.stderr
-        said.append([e.replace(fut, "<future>") for e in errors])
-    assert said[0] == said[1]
+def test_method_future_value_use_refused_as_an_async_fns(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        method_form, fn_form = VALUE_USES[name]
+        free = "async fn free(by: i32) -> i32\n    by\n\n"
+        said = []
+        for form, fut in ((method_form, "Acc_add$Future"), (fn_form, "free$Future")):
+            res = _compile("ritz1_bootstrap", tmp_path, OWN + free + _MAIN_A + form)
+            assert res.returncode != 0, (form, res.stdout, res.stderr)
+            errors = [ln.split(": error: ", 1)[1] for ln in res.stderr.splitlines() if ": error: " in ln]
+            assert errors, res.stderr
+            said.append([e.replace(fut, "<future>") for e in errors])
+        assert said[0] == said[1]
+
+    _check_each(tmp_path, VALUE_USES, check)
 
 
 @pytest.mark.integration
@@ -1335,10 +1363,12 @@ GENERIC_RUNS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(GENERIC_RUNS))
-def test_generic_async_row(ritz1_bin, tmp_path, name):
-    program, want = GENERIC_RUNS[name]
-    assert _exit_code(tmp_path, name, program) == want
+def test_generic_async_row(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        program, want = GENERIC_RUNS[name]
+        assert _exit_code(tmp_path, name, program) == want
+
+    _check_each(tmp_path, GENERIC_RUNS, check)
 
 
 _MIXED = ("trait Mixed\n    async fn one(self: @Self) -> i32\n    fn two(self: @Self) -> i32\n\n"
@@ -1370,11 +1400,13 @@ GENERIC_REFUSALS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(GENERIC_REFUSALS))
-def test_generic_async_refusal(ritz1_bin, tmp_path, name):
-    program, message, line_text, col = GENERIC_REFUSALS[name]
-    at = None if line_text is None else (_line_of(program, line_text), col)
-    _refused(tmp_path, program, message, at)
+def test_generic_async_refusal(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        program, message, line_text, col = GENERIC_REFUSALS[name]
+        at = None if line_text is None else (_line_of(program, line_text), col)
+        _refused(tmp_path, program, message, at)
+
+    _check_each(tmp_path, GENERIC_REFUSALS, check)
 
 
 # ---------------------------------------------------------------------------
@@ -1919,12 +1951,14 @@ def _drop_program(scenario: str, body: str, log: int) -> str:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(DROP_ROWS))
-def test_future_local_drops_as_the_same_code_without_awaits(ritz1_bin, tmp_path, name):
-    scenario, body, log = DROP_ROWS[name]
-    program = _drop_program(scenario, body, log)
-    assert _exit_code(tmp_path, name + "_twin", _sync_twin(program)) == 0, "the stated log is wrong"
-    assert _exit_code(tmp_path, name, program) == 0
+def test_future_local_drops_as_the_same_code_without_awaits(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        scenario, body, log = DROP_ROWS[name]
+        program = _drop_program(scenario, body, log)
+        assert _exit_code(tmp_path, name + "_twin", _sync_twin(program)) == 0, "the stated log is wrong"
+        assert _exit_code(tmp_path, name, program) == 0
+
+    _check_each(tmp_path, DROP_ROWS, check)
 
 
 ONE_NAMED = (
@@ -2035,13 +2069,15 @@ MOVE_REFUSALS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(MOVE_REFUSALS))
-def test_use_of_a_moved_future_local_is_refused(ritz1_bin, tmp_path, name):
-    scenario, message, at = MOVE_REFUSALS[name]
-    program = _drop_program(scenario, "    let r: i32 = await go(" + ("true" if "flag" in scenario else "") + ")\n", 0)
-    line = _line_of(program, at)
-    col = program.splitlines()[line - 1].index(at) + 1
-    _refused(tmp_path, program, message, (line, col))
+def test_use_of_a_moved_future_local_is_refused(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        scenario, message, at = MOVE_REFUSALS[name]
+        program = _drop_program(scenario, "    let r: i32 = await go(" + ("true" if "flag" in scenario else "") + ")\n", 0)
+        line = _line_of(program, at)
+        col = program.splitlines()[line - 1].index(at) + 1
+        _refused(tmp_path, program, message, (line, col))
+
+    _check_each(tmp_path, MOVE_REFUSALS, check)
 
 
 _FRESH = ("struct Counter\n    base: i32\n\nimpl Counter\n    pub async fn peek(self: @Counter) -> i32\n"
@@ -2270,9 +2306,11 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(LEND_ROWS))
-def test_lending_match_whose_arm_awaits(ritz1_bin, tmp_path, name):
-    assert _exit_code(tmp_path, name, LEND_ROWS[name]) == 0
+def test_lending_match_whose_arm_awaits(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _exit_code(tmp_path, name, LEND_ROWS[name]) == 0
+
+    _check_each(tmp_path, LEND_ROWS, check)
 
 
 # A `match` whose arm returns early and awaits nothing, in an async fn whose
@@ -2426,9 +2464,11 @@ RETURN_ARM_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(RETURN_ARM_ROWS))
-def test_match_whose_arm_returns_needs_no_kept_scrutinee(ritz1_bin, tmp_path, name):
-    assert _exit_code(tmp_path, name, RETURN_ARM_ROWS[name]) == 0
+def test_match_whose_arm_returns_needs_no_kept_scrutinee(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _exit_code(tmp_path, name, RETURN_ARM_ROWS[name]) == 0
+
+    _check_each(tmp_path, RETURN_ARM_ROWS, check)
 
 
 # A local of a loop body that a later state of the same pass reads, when
@@ -2529,9 +2569,11 @@ LOOP_LOCAL_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(LOOP_LOCAL_ROWS))
-def test_loop_body_local_read_only_by_awaited_calls_is_kept(ritz1_bin, tmp_path, name):
-    assert _exit_code(tmp_path, name, LOOP_LOCAL_ROWS[name]) == 0
+def test_loop_body_local_read_only_by_awaited_calls_is_kept(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _exit_code(tmp_path, name, LOOP_LOCAL_ROWS[name]) == 0
+
+    _check_each(tmp_path, LOOP_LOCAL_ROWS, check)
 
 
 # A local of a loop body declared after the body's await: where a statement
@@ -2642,11 +2684,13 @@ for _body, (_text, _each) in _LATE_BODIES.items():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(LATE_LOCAL_ROWS))
-def test_loop_body_local_declared_after_the_await_is_kept(ritz1_bin, tmp_path, name):
-    # Built as a package: the program as met holds a `Vec`, whose allocator is ritzlib's.
-    pkg = _pkg(tmp_path, name, {"main.ritz": LATE_LOCAL_ROWS[name]})
-    assert _pkg_run(pkg)[0] == 0
+def test_loop_body_local_declared_after_the_await_is_kept(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        # Built as a package: the program as met holds a `Vec`, whose allocator is ritzlib's.
+        pkg = _pkg(tmp_path, name, {"main.ritz": LATE_LOCAL_ROWS[name]})
+        assert _pkg_run(pkg)[0] == 0
+
+    _check_each(tmp_path, LATE_LOCAL_ROWS, check)
 
 
 # A store to a field of a struct the future keeps by value assigns the place
@@ -2707,11 +2751,13 @@ FIELD_STORE_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(FIELD_STORE_ROWS))
-def test_field_store_to_a_struct_the_future_keeps(ritz1_bin, tmp_path, name):
-    program = (STORE + "async fn run() -> i32\n" + FIELD_STORE_ROWS[name]
-               + "\nfn main() -> i32\n    (await run()) - 42\n")
-    assert _exit_code(tmp_path, name, program) == 0
+def test_field_store_to_a_struct_the_future_keeps(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        program = (STORE + "async fn run() -> i32\n" + FIELD_STORE_ROWS[name]
+                   + "\nfn main() -> i32\n    (await run()) - 42\n")
+        assert _exit_code(tmp_path, name, program) == 0
+
+    _check_each(tmp_path, FIELD_STORE_ROWS, check)
 
 
 # A `{name}` in a print literal of an async fn names the fn's local, wherever
@@ -2808,10 +2854,12 @@ def test_interpolation_in_an_async_fn_as_met(ritz1_bin, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(INTERP_ROWS))
-def test_interpolation_names_the_async_fns_locals(ritz1_bin, tmp_path, name):
-    program = INTERP_HEAD + INTERP_ROWS[name] + "\nfn main() -> i32\n    (await count(123)) - 42\n"
-    assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+def test_interpolation_names_the_async_fns_locals(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        program = INTERP_HEAD + INTERP_ROWS[name] + "\nfn main() -> i32\n    (await count(123)) - 42\n"
+        assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+
+    _check_each(tmp_path, INTERP_ROWS, check)
 
 
 # The print builtins take their placeholders the same way; what they wrote is the proof.
@@ -2987,12 +3035,14 @@ def test_two_locals_of_one_name_as_met(ritz1_bin, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(TWO_LOCALS_ROWS))
-def test_two_locals_of_one_name_are_two_locals(ritz1_bin, tmp_path, name):
-    body, want = TWO_LOCALS_ROWS[name]
-    program = (TWO_LOCALS_HEAD + "async fn run(n: i32) -> i32\n" + body
-               + f"\nfn main() -> i32\n    (await run(1)) - {want}\n")
-    assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+def test_two_locals_of_one_name_are_two_locals(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        body, want = TWO_LOCALS_ROWS[name]
+        program = (TWO_LOCALS_HEAD + "async fn run(n: i32) -> i32\n" + body
+                   + f"\nfn main() -> i32\n    (await run(1)) - {want}\n")
+        assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+
+    _check_each(tmp_path, TWO_LOCALS_ROWS, check)
 
 
 # A `for` over an iterable that holds no await runs whole in its state; a
@@ -3145,11 +3195,13 @@ def test_try_in_a_for_over_an_iterable_as_met(ritz1_bin, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(FOR_ITER_ROWS))
-def test_return_from_a_for_over_an_iterable(ritz1_bin, tmp_path, name):
-    body, main = FOR_ITER_ROWS[name]
-    program = FOR_ITER_HEAD + "async fn run(n: i64) -> Result<i64, i64>\n" + body + "\nfn main() -> i32\n" + main
-    assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+def test_return_from_a_for_over_an_iterable(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        body, main = FOR_ITER_ROWS[name]
+        program = FOR_ITER_HEAD + "async fn run(n: i64) -> Result<i64, i64>\n" + body + "\nfn main() -> i32\n" + main
+        assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": program}))[0] == 0
+
+    _check_each(tmp_path, FOR_ITER_ROWS, check)
 
 
 # An await inside such a loop is still the open refusal.
@@ -3265,12 +3317,14 @@ def test_break_arm_in_a_let_match_as_met(ritz1_bin, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(JUMP_ARM_ROWS))
-def test_jump_in_an_arm_of_an_arms_value(ritz1_bin, tmp_path, name):
-    body, arm = JUMP_ARM_ROWS[name]
-    program = (JUMP_ARM_HEAD + body + "\nfn main() -> i32\n    match await receive()\n        " + arm
-               + "\n        Err(_) => 99\n")
-    assert _exit_code(tmp_path, name, program) == 0
+def test_jump_in_an_arm_of_an_arms_value(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        body, arm = JUMP_ARM_ROWS[name]
+        program = (JUMP_ARM_HEAD + body + "\nfn main() -> i32\n    match await receive()\n        " + arm
+                   + "\n        Err(_) => 99\n")
+        assert _exit_code(tmp_path, name, program) == 0
+
+    _check_each(tmp_path, JUMP_ARM_ROWS, check)
 
 
 # Shapes the ported steven met, each reduced from the fn that had it; every
@@ -3601,9 +3655,11 @@ pub async fn fetch(n: i32) -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(PORT_ROWS))
-def test_shapes_the_port_met(ritz1_bin, tmp_path, name):
-    assert _pkg_run(_pkg(tmp_path, name, PORT_ROWS[name]))[0] == 0
+def test_shapes_the_port_met(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _pkg_run(_pkg(tmp_path, name, PORT_ROWS[name]))[0] == 0
+
+    _check_each(tmp_path, PORT_ROWS, check)
 
 
 # A move-only field moved out of a local the future keeps leaves the rest of
@@ -3782,23 +3838,27 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(PART_ROWS))
-def test_a_field_moved_out_of_a_kept_local(ritz1_bin, tmp_path, name):
-    assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": PART_HEAD + PART_ROWS[name]}))[0] == 0
+def test_a_field_moved_out_of_a_kept_local(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _pkg_run(_pkg(tmp_path, name, {"main.ritz": PART_HEAD + PART_ROWS[name]}))[0] == 0
+
+    _check_each(tmp_path, PART_ROWS, check)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(PART_REFUSALS))
-def test_a_field_moved_out_is_gone(ritz1_bin, tmp_path, name):
+def test_a_field_moved_out_is_gone(ritz1_bin, tmp_path):
     """The refusal an ordinary fn gets: the part is named, with where it was moved."""
-    body, at, col, moved, moved_col = PART_REFUSALS[name]
-    program = PART_HEAD + body
-    said = _pkg_refused(_pkg(tmp_path, name, {"main.ritz": program}))
-    errors = [ln for ln in said.splitlines() if ": error: " in ln]
-    assert len(errors) == 1, said
-    line = _line_of(program, at)
-    moved_line = line if moved == at else _line_of(program, moved)
-    assert re.search(rf":{line}:{col}: error: use of moved value: `p\.a` \(moved at .*:{moved_line}:{moved_col}\)", errors[0]), said
+    def check(tmp_path, name):
+        body, at, col, moved, moved_col = PART_REFUSALS[name]
+        program = PART_HEAD + body
+        said = _pkg_refused(_pkg(tmp_path, name, {"main.ritz": program}))
+        errors = [ln for ln in said.splitlines() if ": error: " in ln]
+        assert len(errors) == 1, said
+        line = _line_of(program, at)
+        moved_line = line if moved == at else _line_of(program, moved)
+        assert re.search(rf":{line}:{col}: error: use of moved value: `p\.a` \(moved at .*:{moved_line}:{moved_col}\)", errors[0]), said
+
+    _check_each(tmp_path, PART_REFUSALS, check)
 
 
 # A future is built once, where it is kept: a child's in its field of the
@@ -3938,14 +3998,16 @@ BARE_MATCH_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(BARE_MATCH_ROWS))
-def test_a_match_on_a_bare_async_call_is_refused(ritz1_bin, tmp_path, name):
-    body, at, callee, written = BARE_MATCH_ROWS[name]
-    program = BARE_MATCH_HEAD + body
-    _refused(tmp_path, program,
-             f"calling async fn `{callee}` without `await` builds its future and drops it; "
-             f"its body never runs: write `await {written}(...)`",
-             at=(_line_of(program, at), 11))
+def test_a_match_on_a_bare_async_call_is_refused(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        body, at, callee, written = BARE_MATCH_ROWS[name]
+        program = BARE_MATCH_HEAD + body
+        _refused(tmp_path, program,
+                 f"calling async fn `{callee}` without `await` builds its future and drops it; "
+                 f"its body never runs: write `await {written}(...)`",
+                 at=(_line_of(program, at), 11))
+
+    _check_each(tmp_path, BARE_MATCH_ROWS, check)
 
 
 # A trait's name and a type's are two names (LANGUAGE_SPEC §15.3): `trait
@@ -4090,9 +4152,11 @@ pub fn key_hash(k: @Key) -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(TRAIT_AND_TYPE_ROWS))
-def test_a_trait_and_a_type_of_one_name_are_two_names(ritz1_bin, tmp_path, name):
-    assert _pkg_run(_pkg(tmp_path, name, TRAIT_AND_TYPE_ROWS[name]))[0] == 0
+def test_a_trait_and_a_type_of_one_name_are_two_names(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _pkg_run(_pkg(tmp_path, name, TRAIT_AND_TYPE_ROWS[name]))[0] == 0
+
+    _check_each(tmp_path, TRAIT_AND_TYPE_ROWS, check)
 
 
 # The limit: a renamed trait twin beside a type of its name in one file.
@@ -4289,9 +4353,11 @@ TWO_TRAIT_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(TWO_TRAIT_ROWS))
-def test_two_traits_of_one_name_in_two_modules(ritz1_bin, tmp_path, name):
-    assert _pkg_run(_pkg(tmp_path, name, TWO_TRAIT_ROWS[name]))[0] == 0
+def test_two_traits_of_one_name_in_two_modules(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _pkg_run(_pkg(tmp_path, name, TWO_TRAIT_ROWS[name]))[0] == 0
+
+    _check_each(tmp_path, TWO_TRAIT_ROWS, check)
 
 
 def _pkg_refused(pkg: Path) -> str:
@@ -4424,9 +4490,11 @@ TWO_FN_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(TWO_FN_ROWS))
-def test_an_async_body_means_its_own_files_private_fn(ritz1_bin, tmp_path, name):
-    assert _pkg_run(_pkg(tmp_path, name, TWO_FN_ROWS[name]))[0] == 0
+def test_an_async_body_means_its_own_files_private_fn(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _pkg_run(_pkg(tmp_path, name, TWO_FN_ROWS[name]))[0] == 0
+
+    _check_each(tmp_path, TWO_FN_ROWS, check)
 
 
 # A local, a param or a `let` may share the name of the fn or method the body
@@ -4451,9 +4519,11 @@ NAME_ROWS = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(NAME_ROWS))
-def test_an_awaited_call_names_a_fn_before_a_local(ritz1_bin, tmp_path, name):
-    assert _exit_code(tmp_path, name, NAME_ROWS[name]) == 0
+def test_an_awaited_call_names_a_fn_before_a_local(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        assert _exit_code(tmp_path, name, NAME_ROWS[name]) == 0
+
+    _check_each(tmp_path, NAME_ROWS, check)
 
 
 OWNING_LIB = """\
@@ -4545,8 +4615,10 @@ DROPPED_FUTURES = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(DROPPED_FUTURES))
-def test_dropped_future_drops_what_it_holds(ritz1_bin, tmp_path, name):
-    cut, log = DROPPED_FUTURES[name]
-    program = _drop_program(_SLOW + cut, "    cut()\n", log)
-    assert _exit_code(tmp_path, name, program) == 0
+def test_dropped_future_drops_what_it_holds(ritz1_bin, tmp_path):
+    def check(tmp_path, name):
+        cut, log = DROPPED_FUTURES[name]
+        program = _drop_program(_SLOW + cut, "    cut()\n", log)
+        assert _exit_code(tmp_path, name, program) == 0
+
+    _check_each(tmp_path, DROPPED_FUTURES, check)

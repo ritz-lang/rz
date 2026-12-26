@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+from functools import partial
 
 import pytest
 
 import fast_link
 from ritz0_inproc import run_ritz0
 from test_imported_async_fn import RITZ_ROOT
+from test_table_rows import assert_checks
 
 pytestmark = pytest.mark.integration
 
@@ -216,13 +218,17 @@ def _compile(tmp_path, program):
                      env=dict(os.environ, RITZ_PATH=str(RITZ_ROOT)), timeout=300)
 
 
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_a_bare_async_call_used_as_a_value_is_refused(name, tmp_path):
-    program, refusal = REFUSED[name]
-    proc = _compile(tmp_path, program)
-    assert proc.returncode != 0, proc.stdout
-    assert refusal in proc.stderr, proc.stderr
-    assert not (tmp_path / "main.ll").exists()
+def test_a_bare_async_call_used_as_a_value_is_refused(tmp_path):
+    def check(name):
+        program, refusal = REFUSED[name]
+        work = tmp_path / name
+        work.mkdir()
+        proc = _compile(work, program)
+        assert proc.returncode != 0, proc.stdout
+        assert refusal in proc.stderr, proc.stderr
+        assert not (work / "main.ll").exists()
+
+    assert_checks("ritz0", {name: partial(check, name) for name in sorted(REFUSED)})
 
 
 def test_a_held_future_awaited_later_is_accepted(tmp_path):
