@@ -202,7 +202,8 @@ def run(cmd):
     if argv == ["ls", "-1", "/sys"]:
         # The parent lists netd's prefix (AGAST #5439): every child that
         # opens, net included.
-        return ["boot", "cpu", "irq", "klog", "mem", "net", "pci", "proc", "storage", "syscall", "vm"], 0
+        return ["boot", "cpu", "irq", "job", "klog", "mem", "net", "pci", "pool", "proc", "storage",
+                "syscall", "vm"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
         return ["addr", "addr6", "dns6", "drops", "mac", "rx_bytes", "rx_otherhost", "rx_packets",
                 "tx_bytes", "tx_packets"], 0
