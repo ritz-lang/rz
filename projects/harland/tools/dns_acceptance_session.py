@@ -24,7 +24,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
     _listing, _ok,
 )
 
@@ -130,7 +130,7 @@ def main(argv: list[str]) -> int:
                 out = con.expect(PROMPT, timeout)
                 if out is None:
                     return None
-                return _listing(_lines(out[: -len(PROMPT)]))
+                return _listing(_lines(before_prompt(out)))
 
             # A guest service may log to the console while a command runs,
             # so a check looks for its lines rather than the whole listing.

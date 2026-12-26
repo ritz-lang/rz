@@ -11,7 +11,7 @@
 # `rz build hello` runs the guest's own toolchain. tools/shell_session.py
 # connects COM1 to a unix socket and plays:
 #
-#   wait for `rzsh> `, then type
+#   wait for rzsh's prompt (`/> `), then type
 #     echo hi          -> hi
 #     pwd              -> /
 #     cd /bin; ls      -> lists rzsh, cat and init in columns

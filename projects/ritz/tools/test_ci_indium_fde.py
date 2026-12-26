@@ -656,7 +656,7 @@ def test_a_refusal_that_is_not_clean_fails():
     rows = [(f"without {line!r}", (REFUSED_LOG.replace(line, b""),))
             for line in fde_session.REFUSED]
     rows += [(f"with {extra!r}", (REFUSED_LOG + extra,))
-             for extra in (b"rzsh> ", b"KERNEL PANIC",
+             for extra in (b"/> ", b"KERNEL PANIC",
                            b"kfs: the encrypted volume is attached",
                            b"kfs: the sealed pool is unlocked")]
     rows.append(("a key was installed",

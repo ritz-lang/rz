@@ -257,18 +257,18 @@ indium `docs/DISTRIBUTION.md` section 5). The Harland build
 (`make -C projects/indium shell`):
 
 ```
-rzsh> cd /home
-rzsh> rz new hello              # ./hello for Harland; --lib for a library
+~> cd /home
+/home> rz new hello              # ./hello for Harland; --lib for a library
 Created hello (bin)
-rzsh> cd hello
-rzsh> rz build                  # ritz1_bootstrap -> rllvm -> rld
+/home> cd hello
+/home/hello> rz build            # ritz1_bootstrap -> rllvm -> rld
 Building hello
   compile src.main
   assemble src.main
   ...
   link hello
 Built /home/hello/build/debug/hello
-rzsh> rz run -- ritz
+/home/hello> rz run -- ritz
 ...
 Hello, ritz!
 ```

@@ -85,7 +85,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 MACHINE=q35
 [ "$MODE" = absent ] && MACHINE="q35,i8042=off"
 
-python3 - "$WORK/serial.log" "$TIMEOUT" "$MODE" "$KEYS" -- \
+HARLAND_TOOLS="$SCRIPT_DIR" python3 - "$WORK/serial.log" "$TIMEOUT" "$MODE" "$KEYS" -- \
     qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 512M \
     -machine "$MACHINE" \
     -display none -no-reboot \
@@ -98,7 +98,8 @@ import os, socket, subprocess, sys, tempfile, time
 
 log_path, timeout_s, mode, keys = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
 qemu = sys.argv[6:]
-prompt = b"rzsh> "
+sys.path.insert(0, os.environ["HARLAND_TOOLS"])
+from shell_session import PROMPT, has_prompt  # rzsh's prompt, matched in one place
 fatal = b"KERNEL PANIC"
 
 sock_dir = tempfile.mkdtemp(prefix="rz_ps2_", dir=os.environ.get("SOCK_DIR", "/tmp"))
@@ -147,7 +148,7 @@ try:
     data = b""
     deadline = time.monotonic() + timeout_s
     with open(log_path, "wb") as log:
-        while prompt not in data:
+        while not has_prompt(data):
             if time.monotonic() > deadline:
                 fail("no rzsh prompt within %ds" % int(timeout_s))
             if fatal in data:
@@ -164,7 +165,7 @@ try:
             log.write(chunk)
             log.flush()
         print("PASS: rzsh prompt on the serial console")
-        mark = data.rfind(prompt) + len(prompt)
+        mark = [m.end() for m in PROMPT.finditer(b"\n" + data)][-1] - 1  # past the last prompt
         if mode == "absent":
             if b"[i8042] no keyboard" not in data:
                 fail("absent controller did not log [i8042] no keyboard")
@@ -204,7 +205,7 @@ try:
                 data += chunk
                 log.write(chunk)
                 log.flush()
-            print("PASS: sendkey %s echoed after rzsh>" % keys)
+            print("PASS: sendkey %s echoed after the rzsh prompt" % keys)
 finally:
     if proc.poll() is None:
         proc.terminate()

@@ -19,7 +19,8 @@ whether QEMU reports the framebuffer as BGRX or RGBX.
       (the kernel's own font) and print:
           FRAME <seconds>
       <seconds> is from QEMU start to the first frame. --absent RE fails if
-      RE decodes on the frame's screen (the gate passes `rzsh>`: no shell).
+      RE decodes on the frame's screen (a shell prompt such as `~>` or
+      `/>` there means a shell came up where none should).
       DIR/frame.ppm is the screenshot and DIR/screen.txt its decoded text.
       Exit 0 frame seen; 1 timeout, an absent match, or QEMU exited; 3 QEMU
       could not be started (a SETUP ERROR, as the boot scripts' exit 3).

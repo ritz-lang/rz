@@ -6,7 +6,7 @@
 One boot per call; tools/test_harland_console.sh boots the sessions below in
 order, the storage disk (the second virtio-blk, /var's goliath image) kept
 across them, so each later boot is a reboot of the one before. It listens on
-a unix socket, starts QEMU with COM1 on it, waits for `rzsh> `, plays
+a unix socket, starts QEMU with COM1 on it, waits for rzsh's prompt, plays
 SESSION and ends with `exit` (rzsh, init's shell mode, then the ACPI power-off,
 which also saves a deferred /var save). Each check prints one `PASS: ...` or
 `FAIL: ...` line; the exit status is 0 when all passed, 1 otherwise, 3 when
@@ -67,7 +67,15 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "harland", "tools"))
-from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _lines, _ok  # noqa: E402
+from shell_session import (  # noqa: E402
+    EXIT_MARKERS,
+    PROMPT,
+    Console,
+    _in_order,
+    _lines,
+    _ok,
+    before_prompt,
+)
 
 # The kernel prints this banner once it is up (klog.ritz); the loader prints
 # its own "Harland UEFI Bootloader" banner first. The two delimit the
@@ -373,7 +381,7 @@ def shell(con: Console, cmd: str, timeout: float) -> list[str] | None:
     out = con.expect(PROMPT, timeout)
     if out is None:
         return None
-    printed = COMMIT_FAILED.sub(b"", out[: -len(PROMPT)])
+    printed = COMMIT_FAILED.sub(b"", before_prompt(out))
     return [ln for ln in _lines(printed) if ln]
 
 

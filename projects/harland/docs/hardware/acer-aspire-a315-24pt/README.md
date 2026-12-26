@@ -175,7 +175,7 @@ needs no storage driver.
 
 - The kernel log scrolls on the framebuffer (the machine has no serial port).
 - `No COM1 (serial probe)` and `Console: framebuffer text console on`.
-- An `rzsh>` prompt appears.
+- rzsh's prompt (`/>`, the working directory then `>`) appears.
 - `ls /` lists `bin`, `etc`, `test`, `tmp`.
 - `echo hi` prints `hi`.
 - No `KERNEL PANIC` and no `!!! EXCEPTION !!!`.
@@ -192,7 +192,7 @@ any panic screen. Record these lines from the log:
 | `Interrupt remapping: AMD-Vi on …` / `[amdvi]` | the IVRS was read | a wrong IVRS special entry silences legacy IRQs (timer, keyboard); suspect it first if no IRQ arrives |
 | `I/O APIC at: FEC00000, ID 33` | the MADT's ID, which the IVRS entry is found by | any other ID: no pin gets an interrupt |
 | `I/O APIC: IRQ 1 -> APIC ID 0, IRQ 4 -> APIC ID 0 (remapped: IRTE 1, 4)` | the BSP's APIC ID (`BSP APIC ID: …`) | `4294967295`, with `IRTE not set; left masked` for each pin: no IVRS entry matched the I/O APIC's ID |
-| `[i8042] keyboard on IRQ 1 GSI 1 remapped` | the built-in keyboard has its interrupt: type on it at `rzsh>` | `no keyboard: IRQ 1 not routed (entry rejected)`: the pin was left masked, see the line above |
+| `[i8042] keyboard on IRQ 1 GSI 1 remapped` | the built-in keyboard has its interrupt: type on it at rzsh's prompt | `no keyboard: IRQ 1 not routed (entry rejected)`: the pin was left masked, see the line above |
 | `[usb] hc… slot …: keyboard ready` | the keyboard enumerated | note the controller and port, and any `controller error` |
 | `[fb] Framebuffer initialized: 1920x1080 …` | the GOP mode mapped | a `[fb] Failed to map framebuffer` is the high framebuffer |
 
@@ -201,7 +201,7 @@ any panic screen. Record these lines from the log:
 - Blank/black after the boot menu: the loader did not run, or the framebuffer
   was not handed over; try the other USB port and re-check Secure Boot.
 - `[fb] Failed to map framebuffer at 0x7EE0000000`: the high GOP framebuffer.
-- An `rzsh>` prompt but no typing: the keyboard did not enumerate (`[usb]`),
+- rzsh's prompt but no typing: the keyboard did not enumerate (`[usb]`),
   most likely AMD-Vi special entries or the port.
 - `(uncalibrated guess)` in `[tsc]`: expected on some firmware; the boot
   still passes, card #5306.
@@ -225,7 +225,7 @@ square names where a boot stopped:
 | the white square, no kernel banner | the loader jumped; the kernel's early init (PMM, VMM, the framebuffer map) stopped before `init_display` |
 | the kernel banner | the kernel's framebuffer console took over |
 
-**With no working keyboard**, wait 40 s after the `rzsh>` prompt appears, hold
+**With no working keyboard**, wait 40 s after rzsh's prompt appears, hold
 the power button, and read the log on another machine: mount the stick and
 open `harland/kernel.log`. It holds the `[i8042]`, `[amdvi]` and `[ioapic]`
 lines that scrolled off the screen. Plugging a USB device in saves the log

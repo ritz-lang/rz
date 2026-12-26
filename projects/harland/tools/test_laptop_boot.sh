@@ -71,6 +71,7 @@ qemu-system-x86_64 -device help 2>/dev/null | grep -q '"usb-kbd"' || setup_error
 # TCG always: the rehearsal is of the Acer's Zen 2 CPU, and KVM can only
 # give the host's own.
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/rzsh_prompt.sh"
 accel_tcg "the Acer's $CPU CPU; KVM gives the host's" "$CPU"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -210,10 +211,10 @@ check_failed_boot() {
 # both are out, Enter gets a prompt nothing else writes to.
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
     --timeout "$TIMEOUT" --poll 0.35 \
-    --send '(?sm)lease servers:.*^rzsh>|^rzsh> .*lease servers:' 'ret' \
-    --send '(?m)^rzsh>$' 'l s spc slash ret' \
-    --send '(?s)rzsh> ls /\n.*\bbin\b.*\nrzsh>' 'e c h o spc h i ret' \
-    --expect '(?m)^rzsh> echo hi\nhi$' \
+    --send '(?sm)lease servers:.*^'"$RZSH_PROMPT"'|^'"$RZSH_PROMPT"' .*lease servers:' 'ret' \
+    --send '(?m)^'"$RZSH_PROMPT"'$' 'l s spc slash ret' \
+    --send '(?sm)^'"$RZSH_PROMPT"' ls /\n.*\bbin\b.*\n'"$RZSH_PROMPT" 'e c h o spc h i ret' \
+    --expect '(?m)^'"$RZSH_PROMPT"' echo hi\nhi$' \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
     qemu-system-x86_64 -audio none \
         -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \

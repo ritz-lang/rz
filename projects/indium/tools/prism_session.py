@@ -80,7 +80,7 @@ leave one terminal tile with the prompt and no cube on the screen. Prints
 frame it shows while loading), Enter picks NEW GAME, Up goes down once and
 comes up DOOM_WALK_S later, and Left keeps turning; DOOM_FRAMES distinct
 pictures after the menu prove the game runs and is drawn. Ctrl-C must then
-return to a prompt with nothing between `rzsh> doom` and it but DOOM's own
+return to a prompt with nothing between `doom`'s prompt line and it but DOOM's own
 `doom:` lines: a key echoed there is one DOOM did not get. DOOM's quit line
 must then show 35 tics a second of play, and a vanilla walk's distance for
 the tics it walked, each within 10%: the pane reports the release, so the
@@ -375,7 +375,6 @@ def alt_desktop(desktop: int) -> str:
     return f"alt-{desktop % 10}"
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
-PROMPT = "rzsh> "
 SAMPLE_STEP = 4
 # The art is checked at every ART_STEP-th pixel in each axis, the bar at
 # every BAR_STEP-th pixel of its rows.
@@ -424,11 +423,12 @@ KEY_BUDGET_KVM_MS = 100.0
 KEY_SHOW_TIMEOUT_S = 10.0
 # The shell on the pty is already interactive at login, so a TAB reaches its
 # editor directly, which completes a command from $PATH (`ec` -> `echo`) and
-# a path argument (`/et` -> `/etc/`).
+# a path argument (`/et` -> `/etc/`). The _TEXT constants here and below are
+# what the prompt line shows after the prompt (`prompt_command`).
 TAB_COMMAND = "e c tab"
-TAB_COMMAND_TEXT = "rzsh> echo"
+TAB_COMMAND_TEXT = "echo"
 TAB_PATH = "c a t spc slash e t tab"
-TAB_PATH_TEXT = "rzsh> cat /etc/"
+TAB_PATH_TEXT = "cat /etc/"
 # The tiled desktop: Super+Space opens a second pane with its
 # own shell, Alt+Tab moves focus, and each pane's `echo` output is read from
 # its own grid. `exit` in the focused pane closes it; the survivor fills the
@@ -482,7 +482,7 @@ SCROLL_DOWN = "esc bracket_left 6 semicolon 2 shift-grave_accent"
 # keys that must travel the same byte path: Ctrl-C (0x03) to the command's
 # pty master, Up (ESC [ A) to the shell's line editor.
 SLEEP_LINE = "s l e e p spc 1 0 0"
-SLEEP_TEXT = "rzsh> sleep 100"
+SLEEP_TEXT = "sleep 100"
 CTRL_C = "ctrl-c"
 UP = "up"
 # The monitor (`--dash`): dash from the terminal, its process table read
@@ -934,9 +934,9 @@ HOME_PERSIST_TOKEN = "prism-home-persists"
 # in the home.
 HOME_PERSIST_NAME = HOME_PERSIST_FILE.rsplit("/", 1)[1]
 HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_NAME}").removesuffix("ret")
-HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_NAME}"
+HOME_WRITE_TEXT = f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_NAME}"
 HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
-HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
+HOME_READ_TEXT = f"cat {HOME_PERSIST_FILE}"
 
 # The /home save checks (--home-persist write, after the token). A close of
 # a written /home file saves what changed (at most once per debounce
@@ -2257,14 +2257,15 @@ def caret_cells(
 
 def caret_problem(lines: list[str], cells: list[tuple[int, int]]) -> str | None:
     """Why the screen does not show exactly one caret at the live prompt.
-    None when a single ink block sits one column past a `rzsh>` prompt."""
+    None when a single ink block sits one column past a bare prompt."""
     if len(cells) != 1:
         return f"{len(cells)} caret cells, expected 1"
     row, col = cells[0]
-    if row >= len(lines) or not lines[row].startswith(PROMPT.strip()):
+    width = prompt_width(lines[row]) if row < len(lines) else None
+    if width is None:
         return f"the caret is on row {row}, not on a prompt"
-    if col != len(PROMPT):
-        return f"the caret is at column {col}, not {len(PROMPT)}"
+    if col != width:
+        return f"the caret is at column {col}, not {width}"
     return None
 
 
@@ -2312,6 +2313,52 @@ def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
 
 
+# rzsh's prompt, matched at a line's start: the working directory (`~`,
+# `~/sub`, an absolute path, or `?` when getcwd fails), then `> ` and what is
+# typed. The decoder drops trailing blanks, so a bare prompt ends at `>`.
+# `> ` alone is no prompt: command output holds it, and the directory before
+# it changes with `cd`.
+PROMPT_RE = re.compile(r"(?P<dir>\?|~(?:/[^\s>]*)?|/[^\s>]*)>(?: |$)")
+
+
+def prompt_command(line: str) -> str | None:
+    """What is typed after the prompt that starts `line` ("" at a bare
+    prompt), or None when the line does not start with a prompt."""
+    m = PROMPT_RE.match(line)
+    return None if m is None else line[m.end():].rstrip()
+
+
+def starts_with_prompt(line: str) -> bool:
+    return prompt_command(line) is not None
+
+
+def is_prompt(line: str) -> bool:
+    """Whether `line` is a bare prompt, nothing typed after it."""
+    return prompt_command(line) == ""
+
+
+def prompt_width(line: str) -> int | None:
+    """The column a key typed at the prompt starting `line` lands in, or
+    None when the line does not start with a prompt."""
+    m = PROMPT_RE.match(line)
+    return None if m is None else len(m.group("dir")) + 2
+
+
+def shows_command(lines: list[str], command: str) -> bool:
+    """Whether a prompt line shows `command` typed after the prompt."""
+    return any(prompt_command(line) == command for line in lines)
+
+
+def ends_at_command(lines: list[str], command: str) -> bool:
+    """Whether the last line with text is a prompt with `command` typed."""
+    shown = [line for line in lines if line]
+    return bool(shown) and prompt_command(shown[-1]) == command
+
+
+def ends_at_bare_prompt(lines: list[str]) -> bool:
+    return ends_at_command(lines, "")
+
+
 def lx_build_command(port: int) -> str:
     """Clone into a fresh directory in the Alpine root linuxinit prepared."""
     return (f"linux sh -c 'git clone -q "
@@ -2328,25 +2375,23 @@ def lx_build_done(lines: list[str]) -> bool:
 
 
 def terminal_ready(lines: list[str]) -> bool:
-    return any(line == "rzsh>" or line.startswith("rzsh>") for line in lines)
+    return any(starts_with_prompt(line) for line in lines)
 
 
 def echo_started(lines: list[str]) -> bool:
     """`echo` is on the prompt line before Enter: the shell on the pty
     echoes each key as it arrives."""
-    return has_line(lines, "rzsh> echo")
+    return shows_command(lines, "echo")
 
 
 def echo_done(lines: list[str]) -> bool:
-    return has_line(lines, "hi") and any(
-        line == "rzsh>" or line.startswith("rzsh>") for line in lines
-    )
+    return has_line(lines, "hi") and terminal_ready(lines)
 
 
 def cleared(lines: list[str]) -> bool:
     """The screen is blank but for one fresh prompt: `clear` ran."""
     shown = [line for line in lines if line]
-    return len(shown) == 1 and shown[0].startswith("rzsh>")
+    return len(shown) == 1 and starts_with_prompt(shown[0])
 
 
 def output_shown(lines: list[str], head: str) -> bool:
@@ -2377,12 +2422,12 @@ def numbered_done(lines: list[str]) -> bool:
 
 def lines_end_at_prompt(lines: list[str]) -> bool:
     shown = [line for line in lines if line]
-    return bool(shown) and shown[-1].startswith("rzsh>")
+    return bool(shown) and starts_with_prompt(shown[-1])
 
 
 def bare_prompt_count(lines: list[str]) -> int:
     """The empty prompts on the screen: a finished command adds one."""
-    return sum(1 for line in lines if line == "rzsh>")
+    return sum(1 for line in lines if is_prompt(line))
 
 
 def ping_probed(lines: list[str]) -> bool:
@@ -2476,11 +2521,6 @@ def steven_cards_problem(lines: list[str]) -> str | None:
             return f"no `{want}` after the cards before it"
         at += 1
     return None
-
-
-def last_line_is(lines: list[str], want: str) -> bool:
-    shown = [line for line in lines if line]
-    return bool(shown) and shown[-1] == want
 
 
 def scrolled_back(lines: list[str], lowest_live: int) -> int | None:
@@ -2843,7 +2883,7 @@ def dash_stall_why(why: str, prompt_back_s: float | None) -> str:
 
 def busy_started(lines: list[str]) -> bool:
     """Whether /test/spin has said it runs. Its line races the shell's next
-    prompt, so it may follow `rzsh> ` on the prompt's line."""
+    prompt, so it may follow the prompt on the prompt's line."""
     return any(DASH_BUSY_STARTED in line for line in lines)
 
 
@@ -2852,7 +2892,7 @@ def job_prompt_back(lines: list[str], typed: str) -> bool:
     shows `typed`: the background job it started is running and the next
     line typed is read by the shell, not raced with the job's start."""
     at = max((i for i, line in enumerate(lines) if typed in line), default=None)
-    return at is not None and any(line.rstrip() == "rzsh>" for line in lines[at + 1:])
+    return at is not None and any(is_prompt(line) for line in lines[at + 1:])
 
 
 def dash_usage_row(lines: list[str], command: str, column: str) -> str | None:
@@ -2875,13 +2915,14 @@ def dash_usage_row(lines: list[str], command: str, column: str) -> str | None:
 
 
 def doom_leftovers(lines: list[str]) -> list[str]:
-    """The lines after `rzsh> doom` that are neither DOOM's own `doom:`
-    output nor the prompt: a key DOOM did not take, echoed by the terminal."""
+    """The lines after the prompt line `doom` was typed on that are neither
+    DOOM's own `doom:` output nor a bare prompt: a key DOOM did not take,
+    echoed by the terminal."""
     shown = [line for line in lines if line]
-    if "rzsh> doom" not in shown:
+    at = next((i for i, line in enumerate(shown) if prompt_command(line) == "doom"), None)
+    if at is None:
         return shown
-    after = shown[shown.index("rzsh> doom") + 1:]
-    return [line for line in after if not line.startswith("doom:") and line != "rzsh>"]
+    return [line for line in shown[at + 1:] if not line.startswith("doom:") and not is_prompt(line)]
 
 
 def doom_walk_want(walk_tics: int) -> float:
@@ -3004,7 +3045,7 @@ def panda_prompt_back(lines: list[str]) -> bool:
     pointer's cross, left where the drag ended, may read as a stray cell
     below, so the prompt need not be the last row."""
     end = next((i for i, line in enumerate(lines) if PANDA_END.search(line)), None)
-    return end is not None and any(line == "rzsh>" for line in lines[end + 1:])
+    return end is not None and any(is_prompt(line) for line in lines[end + 1:])
 
 
 def tablet_event(axis: str, pixel_at: int, extent: int) -> dict:
@@ -3719,10 +3760,9 @@ def type_command(qmp: fbcon_screen.Qmp, path: Path, face, command: str,
     """Type `command` at the prompt without Enter and wait until it is the
     screen's last line: the screen's lines then, or why it never showed."""
     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command).removesuffix("ret")))
-    want = f"rzsh> {command}"
     while time.monotonic() < deadline:
         lines = screen_lines(qmp, path, face)
-        if lines is not None and last_line_is(lines, want):
+        if lines is not None and ends_at_command(lines, command):
             return lines
         time.sleep(0.05)
     return f"`{command}` never showed on the prompt line"
@@ -3756,11 +3796,10 @@ def run_output(qmp: fbcon_screen.Qmp, path: Path, face, command: str,
     if lines is None:
         return f"no screendump after `{command}`"
     shown = [line for line in lines if line]
-    want = f"rzsh> {command}"
-    at = max((i for i, line in enumerate(shown) if line == want), default=-1)
+    at = max((i for i, line in enumerate(shown) if prompt_command(line) == command), default=-1)
     if at < 0:
         return f"`{command}` scrolled off the screen"
-    return [line for line in shown[at + 1:] if not line.startswith("rzsh>")]
+    return [line for line in shown[at + 1:] if not starts_with_prompt(line)]
 
 
 def save_stats(qmp: fbcon_screen.Qmp, path: Path, face,
@@ -3782,12 +3821,11 @@ def stall_lags(qmp: fbcon_screen.Qmp, path: Path, face, keys: str,
     for n in range(1, len(keys) + 1):
         start = time.monotonic()
         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys[n - 1]))
-        want = f"rzsh> {keys[:n]}"
         give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
         shown = False
         while not shown and time.monotonic() < give_up:
             lines = screen_lines(qmp, path, face)
-            shown = lines is not None and has_line(lines, want)
+            shown = lines is not None and shows_command(lines, keys[:n])
         if not shown:
             return f"key {n} ({keys[n - 1]}) never reached the prompt line"
         lags.append((time.monotonic() - start) * 1000)
@@ -4418,7 +4456,7 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "home-typed":
                 want = HOME_WRITE_TEXT if args.home_persist == "write" else HOME_READ_TEXT
-                if last_line_is(lines, want):
+                if ends_at_command(lines, want):
                     prompt_base = bare_prompt_count(lines)
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
                     phase = "home-running"
@@ -5131,7 +5169,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "tab-command":
-                if last_line_is(lines, TAB_COMMAND_TEXT):
+                if ends_at_command(lines, TAB_COMMAND_TEXT):
                     save(shots, "tab-command", shot, text)
                     print("TAB completed a command")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
@@ -5139,13 +5177,13 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "tab-command-clear":
-                if last_line_is(lines, "rzsh>"):
+                if ends_at_bare_prompt(lines):
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_PATH))
                     phase = "tab-path"
                 time.sleep(0.1)
                 continue
             if phase == "tab-path":
-                if last_line_is(lines, TAB_PATH_TEXT):
+                if ends_at_command(lines, TAB_PATH_TEXT):
                     save(shots, "tab-path", shot, text)
                     print("TAB completed a path")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
@@ -5153,7 +5191,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "tab-path-clear":
-                if last_line_is(lines, "rzsh>"):
+                if ends_at_bare_prompt(lines):
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_PREFIX))
                     phase = "echo-prefix"
                 time.sleep(0.1)
@@ -5428,7 +5466,7 @@ def watch(args: argparse.Namespace) -> int:
                         break
                     time.sleep(0.1)
                     continue
-                if not last_line_is(lines, "rzsh>"):
+                if not ends_at_bare_prompt(lines):
                     if time.monotonic() - phase_at >= DOOM_EXIT_TIMEOUT_S:
                         save(shots, "doom-leftover", shot, text)
                         why = ("no clean prompt came back after DOOM: the screen ends "
@@ -5441,7 +5479,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "doom-settle":
-                if not last_line_is(lines, "rzsh>") or doom_leftovers(lines):
+                if not ends_at_bare_prompt(lines) or doom_leftovers(lines):
                     save(shots, "doom-leftover", shot, text)
                     why = ("keys meant for DOOM reached the terminal: "
                            f"{doom_leftovers(lines)}")
@@ -5607,7 +5645,7 @@ def watch(args: argparse.Namespace) -> int:
                 # under a fresh prompt.
                 shown_lines = decode_pane(width, height, rgb, face, vk_alive_pane, 0)
                 if (has_line(shown_lines, f"{VKGPU_ALIVE_MARK}{vk_echoes}")
-                        and last_line_is(shown_lines, "rzsh>")):
+                        and ends_at_bare_prompt(shown_lines)):
                     save(shots, f"vkgpu-alive-{vk_echoes}", shot, note)
                     if vk_alive_pane == "columns":
                         # The killed renderer's tile is still up: the shell closes it.
@@ -5704,7 +5742,7 @@ def watch(args: argparse.Namespace) -> int:
                 # The job's own lines may land after the prompt, so the
                 # typed command can start a line of its own.
                 killed = any(line.strip().endswith(f"kill {vk_job_pid}") for line in left)
-                if killed and last_line_is(left, "rzsh>"):
+                if killed and ends_at_bare_prompt(left):
                     if not gpu_drawn(tile):
                         save(shots, "vkgpu-killed", shot, note)
                         why = "the killed renderer's tile lost its last frame before it was closed"
@@ -5806,7 +5844,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "steven-session":
-                if any(STEVEN_DONE in line for line in lines) and last_line_is(lines, "rzsh>"):
+                if any(STEVEN_DONE in line for line in lines) and ends_at_bare_prompt(lines):
                     save(shots, "steven-session", shot, text)
                     problem = steven_cards_problem(lines)
                     if problem is not None:
@@ -6206,7 +6244,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "sleep-typed":
-                if last_line_is(lines, SLEEP_TEXT):
+                if ends_at_command(lines, SLEEP_TEXT):
                     save(shots, "sleep-typed", shot, text)
                     print("SLEEP typed")
                     prompt_base = bare_prompt_count(lines)
@@ -6231,7 +6269,7 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "history-up":
                 # Up must recall the line just entered.
-                if last_line_is(lines, SLEEP_TEXT):
+                if ends_at_command(lines, SLEEP_TEXT):
                     save(shots, "history-up", shot, text)
                     print("HISTORY Up recalled the last line")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
@@ -6239,7 +6277,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "history-clear":
-                if last_line_is(lines, "rzsh>"):
+                if ends_at_bare_prompt(lines):
                     save(shots, "history-clear", shot, text)
                     print("HISTORY cleared")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
@@ -6296,7 +6334,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "logout-prompt":
-                if last_line_is(lines, "rzsh>"):
+                if ends_at_bare_prompt(lines):
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAST_EXIT))
                     empty_since = 0.0
                     phase = "last-exit"

@@ -62,7 +62,7 @@ def typed(con: ss.Console, command: str, timeout: float) -> list[str]:
     out = con.expect(ss.PROMPT, timeout)
     if out is None:
         raise fde.Failure(f"`{command}` did not come back to the prompt in {timeout:.0f} s")
-    return [line for line in ss._lines(out[: -len(ss.PROMPT)]) if line]
+    return [line for line in ss._lines(ss.before_prompt(out)) if line]
 
 
 def succeeded(con: ss.Console, what: str, timeout: float) -> None:

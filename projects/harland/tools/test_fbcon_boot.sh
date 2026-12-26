@@ -9,7 +9,7 @@
 # console's text with the kernel's own font table. Two boots:
 #
 #   console  init's shell mode (`-- mode=shell`). The screen must show rzsh's
-#            `rzsh> ` prompt, and then CPU 0 must go idle (HLT=1): rzsh is
+#            prompt (`/> `), and then CPU 0 must go idle (HLT=1): rzsh is
 #            blocked in read(0), and must not spin on LSR's floating
 #            data-ready bit, feeding 0xFF into the line discipline.
 #            Then it types `ls --color /`: the directories must be drawn in
@@ -56,6 +56,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/rzsh_prompt.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -114,9 +115,9 @@ boot() {
 
 rc=0
 boot console \
-    --expect '(?m)^rzsh>' \
-    --idle-after '(?m)^rzsh>' \
-    --send '(?m)^rzsh>$' 'l s spc minus minus c o l o r spc slash ret' \
+    --expect '(?m)^'"$RZSH_PROMPT" \
+    --idle-after '(?m)^'"$RZSH_PROMPT" \
+    --send '(?m)^'"$RZSH_PROMPT"'$' 'l s spc minus minus c o l o r spc slash ret' \
     --expect-ink '\bbin\b' 3B8EEA \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' || rc=1
 

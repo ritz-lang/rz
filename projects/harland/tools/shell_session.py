@@ -6,7 +6,7 @@
 Listens on a unix socket, starts QEMU with its first serial port connected to
 it (`-chardev socket,id=con,path=SOCK -serial none -device
 isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600`, appended to
-QEMU_ARGV), and then plays the session below: wait for the `rzsh> ` prompt,
+QEMU_ARGV), and then plays the session below: wait for rzsh's prompt (PROMPT),
 type a command a byte at a time (COM1's receive interrupt drains a 16-byte
 FIFO into the console's ring buffer; pacing keeps that FIFO from overrunning),
 wait for the next prompt and check what the command printed.
@@ -95,7 +95,16 @@ import sys
 import tempfile
 import time
 
-PROMPT = b"rzsh> "
+# rzsh's prompt: the working directory ("~" under HOME, "?" when it can't be
+# read) then "> ", e.g. `/> `, `~> `, `~/src> `. The directory changes with
+# `cd` and differs by boot, so PROMPT matches any of them, and only where a
+# prompt can be: after a line break or an ANSI control sequence (`clear` and
+# Ctrl-L draw it after a cursor-home), or as the last bytes the guest sent,
+# since rzsh then waits for a line (output with no final newline puts it
+# mid-line). `> ` in command output (`echo a > b`) is none of these.
+_PROMPT_DIR = rb"(?:~|/|\?)[^\s>\x1b]*> "
+PROMPT = re.compile(rb"(?:[\r\n]|\x1b\[[0-9;?]*[A-Za-z])" + _PROMPT_DIR + rb"|" + _PROMPT_DIR + rb"\Z")
+_PROMPT_TAIL = re.compile(_PROMPT_DIR + rb"\Z")
 # Seconds between typed bytes, so COM1's 16-byte FIFO never overruns.
 TYPE_DELAY = float(os.environ.get("SHELL_TYPE_DELAY", "0.02"))
 # Seconds _feed_until waits after udp-recv's prompt for the datagrams still
@@ -139,6 +148,32 @@ def _lines(out: bytes) -> list[str]:
     """The lines a command printed, without the echoed command line."""
     text = out.decode(errors="replace").replace("\r", "")
     return [ln.strip() for ln in text.split("\n")[1:]]
+
+
+def has_prompt(data: bytes) -> bool:
+    """Whether rzsh has prompted somewhere in data (a whole stream: its
+    first byte starts a line)."""
+    return PROMPT.search(b"\n" + data) is not None
+
+
+def is_prompt_line(line: str) -> bool:
+    """Whether a decoded, stripped line is a bare rzsh prompt (`~>`, `/>`)."""
+    return _PROMPT_TAIL.fullmatch(line.encode(errors="replace") + b" ") is not None
+
+
+def before_prompt(out: bytes, prompt=PROMPT) -> bytes:
+    """What expect(prompt) returned, without the prompt it ended at."""
+    if isinstance(prompt, bytes):
+        return out[: -len(prompt)]
+    tail = _PROMPT_TAIL.search(out)
+    return out[: tail.start()] if tail else out
+
+
+def marker_name(marker) -> str:
+    """A marker (bytes or a compiled pattern) as a FAIL line shows it."""
+    if isinstance(marker, bytes):
+        return repr(marker.decode(errors="replace"))
+    return "rzsh" if marker is PROMPT else repr(marker.pattern)
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -493,6 +528,7 @@ class Console:
         self.log = log
         self.buf = b""
         self.seen = b""                   # every byte received, for markers
+        self.prev = b"\n"                 # the byte before buf: a line starts it
         self.conn.settimeout(0.5)
 
     def _recv(self) -> bool:
@@ -509,15 +545,34 @@ class Console:
         self.seen += data
         return True
 
-    def expect(self, marker: bytes, timeout: float) -> bytes | None:
-        """Everything up to and including marker, or None on a timeout, a
-        hang-up or a kernel panic/exception."""
+    def _find(self, marker) -> tuple[int, int] | None:
+        """Where marker (bytes, or a compiled pattern such as PROMPT) is in
+        buf, as (start, end); a pattern sees the byte before buf too, so a
+        line-start anchor holds across the last cut."""
+        if isinstance(marker, bytes):
+            i = self.buf.find(marker)
+            return (i, i + len(marker)) if i >= 0 else None
+        found = marker.search(self.prev + self.buf)
+        if found is None:
+            return None
+        n = len(self.prev)
+        return max(found.start() - n, 0), found.end() - n
+
+    def _take(self, end: int) -> bytes:
+        out, self.buf = self.buf[:end], self.buf[end:]
+        if out:
+            self.prev = out[-1:]
+        return out
+
+    def expect(self, marker, timeout: float) -> bytes | None:
+        """Everything up to and including marker (bytes or a compiled
+        pattern), or None on a timeout, a hang-up or a kernel
+        panic/exception."""
         deadline = time.monotonic() + timeout
         while True:
-            i = self.buf.find(marker)
-            if i >= 0:
-                out, self.buf = self.buf[: i + len(marker)], self.buf[i + len(marker):]
-                return out
+            at = self._find(marker)
+            if at is not None:
+                return self._take(at[1])
             if FATAL.search(self.buf) or time.monotonic() > deadline:
                 return None
             if not self._recv():
@@ -529,15 +584,13 @@ class Console:
         kernel panic/exception."""
         deadline = time.monotonic() + timeout
         while True:
-            best, at = -1, -1
+            best, at, end = -1, -1, -1
             for i, marker in enumerate(markers):
-                j = self.buf.find(marker)
-                if j >= 0 and (best < 0 or j < at):
-                    best, at = i, j
+                span = self._find(marker)
+                if span is not None and (best < 0 or span[0] < at):
+                    best, (at, end) = i, span
             if best >= 0:
-                end = at + len(markers[best])
-                out, self.buf = self.buf[:end], self.buf[end:]
-                return best, out
+                return best, self._take(end)
             if FATAL.search(self.buf) or time.monotonic() > deadline:
                 return None
             if not self._recv():
@@ -548,8 +601,7 @@ class Console:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and self._recv():
             pass
-        out, self.buf = self.buf, b""
-        return out
+        return self._take(len(self.buf))
 
     def fresh_prompt(self, timeout: float) -> bool:
         """Drop what the guest has said so far and wait for the prompt that
@@ -557,7 +609,7 @@ class Console:
         and output, not a daemon's line that landed after the last prompt.
         False on a timeout, a hang-up or a kernel panic/exception."""
         self._recv()
-        self.buf = b""
+        self._take(len(self.buf))
         self.type_line("")
         return self.expect(PROMPT, timeout) is not None
 
@@ -640,7 +692,7 @@ def tty_session(con: "Console", timeout: float) -> int:
     # rzsh's own line editor (raw mode): DEL rubs out the X.
     con.type_bytes(b"echo abX\x7fc\r")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and "abc" in _lines(out[: -len(PROMPT)]),
+    fails += _ok(out is not None and "abc" in _lines(before_prompt(out)),
                  "rzsh's line editor: `echo abX<DEL>c` prints abc", out)
 
     # A cooked read: cat with no file reads stdin. The kernel's line
@@ -658,7 +710,7 @@ def tty_session(con: "Console", timeout: float) -> int:
                  "Ctrl-C kills cat blocked in read(0) and rzsh prompts", out)
     con.type_line("echo $?")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+    fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                  "a command killed by Ctrl-C exits 130", out)
 
     # A redirected command and a pipeline get the terminal as a plain
@@ -673,7 +725,7 @@ def tty_session(con: "Console", timeout: float) -> int:
                      f"Ctrl-C kills {what} and rzsh prompts", out)
         con.type_line("echo $?")
         out = con.expect(PROMPT, timeout)
-        fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+        fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                      f"{what} killed by Ctrl-C exits 130", out)
 
     # Ctrl-C during a long-running program: spin computes in ring 3 and
@@ -688,7 +740,7 @@ def tty_session(con: "Console", timeout: float) -> int:
                  "Ctrl-C during a long-running program returns to rzsh", out)
     con.type_line("echo $?")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+    fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                  "spin killed by Ctrl-C exits 130", out)
 
     # Ctrl-C at rzsh's prompt goes to its editor (raw mode: no ISIG), not
@@ -698,7 +750,7 @@ def tty_session(con: "Console", timeout: float) -> int:
     fails += _ok(out is not None, "Ctrl-C at the prompt: rzsh drops the line", out)
     con.type_line("echo still-here")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and "still-here" in _lines(out[: -len(PROMPT)]),
+    fails += _ok(out is not None and "still-here" in _lines(before_prompt(out)),
                  "rzsh survives Ctrl-C at its prompt", out)
 
     # Ctrl-C between rzsh's tty_setattr (ISIG back on) and its spawn.
@@ -746,7 +798,7 @@ def progress_session(con: "Console", timeout: float) -> int:
         if which == 1:
             fails += _ok(False, f"`{cmd}`: {what}; the run finished before it printed", out)
             continue
-        if PROMPT in con.buf:
+        if con._find(PROMPT) is not None:
             fails += _ok(False, f"`{cmd}`: {what}; the prompt was already behind it", out)
             con.expect(PROMPT, timeout)
             continue
@@ -758,7 +810,7 @@ def progress_session(con: "Console", timeout: float) -> int:
                      f"Ctrl-C {time.monotonic() - printed:.3f}s later", killed)
         con.type_line("echo $?")
         status = con.expect(PROMPT, timeout)
-        fails += _ok(status is not None and "130" in _lines(status[: -len(PROMPT)]),
+        fails += _ok(status is not None and "130" in _lines(before_prompt(status)),
                      f"`{cmd}`: the interrupted run exits 130", status)
     return fails
 
@@ -881,7 +933,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
 
     con.type_line("ping -c 3 10.0.2.2 ; echo $?")
     out = con.expect(PROMPT, timeout)
-    pinged = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    pinged = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(out is not None
                  and sum(1 for line in pinged if PING_REPLY_RE.match(line)) == 3
                  and PING_LOSS in pinged
@@ -900,7 +952,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     for _ in range(ADDR6_POLLS):
         con.type_line("cat /sys/net/eth0/addr6")
         out = con.expect(PROMPT, timeout)
-        addr6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+        addr6 = _listing(_lines(before_prompt(out))) if out is not None else []
         if any(line.startswith("fec0::") for line in addr6):
             break
         con.type_line("sleep 1")
@@ -914,7 +966,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # SLAAC address.
     con.type_line("ping -6 -c 3 fec0::2 ; echo $?")
     out = con.expect(PROMPT, timeout)
-    pinged6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    pinged6 = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(out is not None
                  and sum(1 for line in pinged6 if PING6_REPLY_RE.match(line)) == 3
                  and PING_LOSS in pinged6
@@ -927,7 +979,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # -6 keeps only that family.
     con.type_line("ip -6 addr ; echo $?")
     out = con.expect(PROMPT, timeout)
-    ip6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    ip6 = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(any(IP6_GLOBAL_RE.match(line) for line in ip6)
                  and any(IP6_LINK_RE.match(line) for line in ip6)
                  and not any(line.startswith("inet ") for line in ip6)
@@ -936,13 +988,13 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  "fe80:: one with scope link, no IPv4, and exit 0", out)
     con.type_line("ip -6 route ; echo $?")
     out = con.expect(PROMPT, timeout)
-    route6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    route6 = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(route6 == IP6_ROUTES + ["0"],
                  "`ip -6 route`: fec0::/64, fe80::/64 and `default via fe80::2`, "
                  "and exit 0", out)
     con.type_line("ip -4 neigh ; echo $?")
     out = con.expect(PROMPT, timeout)
-    neigh = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    neigh = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(any(IP_NEIGH_RE.match(line) for line in neigh) and neigh[-1:] == ["0"],
                  "`ip -4 neigh`: the gateway 10.0.2.2 with its MAC, REACHABLE, "
                  "and exit 0", out)
@@ -952,24 +1004,24 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # counter. Read before, ping once, read again.
     con.type_line("cat /sys/net/eth0/rx_packets")
     out = con.expect(PROMPT, timeout)
-    before = _trailing_int(_lines(out[: -len(PROMPT)])) if out is not None else None
+    before = _trailing_int(_lines(before_prompt(out))) if out is not None else None
     con.type_line("ping -c 1 10.0.2.2 ; echo $?")
     out = con.expect(PROMPT, timeout)
-    one = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    one = _listing(_lines(before_prompt(out))) if out is not None else []
     fails += _ok(out is not None
                  and sum(1 for line in one if PING_REPLY_RE.match(line)) == 1
                  and one[-1:] == ["0"],
                  "`ping -c 1 10.0.2.2` through netd: one echo and exit 0", out)
     con.type_line("cat /sys/net/eth0/rx_packets")
     out = con.expect(PROMPT, timeout)
-    after = _trailing_int(_lines(out[: -len(PROMPT)])) if out is not None else None
+    after = _trailing_int(_lines(before_prompt(out))) if out is not None else None
     fails += _ok(before is not None and after is not None and after > before,
                  f"`cat /sys/net/eth0/rx_packets` grew after a ping ({before} -> {after})",
                  out)
     con.type_line("cat /sys/net/eth0/mac")
     out = con.expect(PROMPT, timeout)
     fails += _ok(out is not None
-                 and any(MAC_RE.match(line) for line in _listing(_lines(out[: -len(PROMPT)]))),
+                 and any(MAC_RE.match(line) for line in _listing(_lines(before_prompt(out)))),
                  "`cat /sys/net/eth0/mac` reads a MAC address", out)
     con.type_line("cat /sys/net/arp")
     out = con.expect(PROMPT, timeout)
@@ -980,7 +1032,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # every value is zero; the file and its keys are what this checks.
     con.type_line("cat /sys/net/tcp")
     out = con.expect(PROMPT, timeout)
-    tcp = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    tcp = _listing(_lines(before_prompt(out))) if out is not None else []
     tcp_keys = {line.split(" ")[0] for line in tcp if " " in line}
     want_tcp = {"active_opens", "passive_opens", "established", "closed",
                 "retransmits", "rto_expiries", "keepalive_probes",
@@ -994,7 +1046,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # the kernel forwards one LIST request and parses its children.
     con.type_line("ls -1 /sys/net")
     out = con.expect(PROMPT, timeout)
-    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    entries = _entries(_listing(_lines(before_prompt(out)))) if out is not None else set()
     # resolvd's /sys/net/dns is a mount nested in netd's: it is
     # listed once resolvd is up, and the resolvd boot checks it.
     fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs", "links", "version"},
@@ -1003,13 +1055,13 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # rx_packets tx_bytes tx_packets drops", one line per interface.
     con.type_line("cat /sys/net/links")
     out = con.expect(PROMPT, timeout)
-    links = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    links = _listing(_lines(before_prompt(out))) if out is not None else []
     eth0 = [line.split() for line in links if line.startswith("eth0 ")]
     fails += _ok(len(eth0) == 1 and len(eth0[0]) == 6 and all(f.isdigit() for f in eth0[0][1:]),
                  "`cat /sys/net/links` holds eth0's five counters", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
-    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    entries = _entries(_listing(_lines(before_prompt(out)))) if out is not None else set()
     fails += _ok(entries == {"addr", "addr6", "dns6", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_otherhost", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
     # The parent lists the service's prefix: /sys/net is a
@@ -1017,13 +1069,13 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # children that open. The listing and the lookup read one mount registry.
     con.type_line("ls -1 /sys")
     out = con.expect(PROMPT, timeout)
-    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    entries = _entries(_listing(_lines(before_prompt(out)))) if out is not None else set()
     fails += _ok(entries == {"klog", "proc", "cpu", "mem", "pci", "irq", "net", "boot", "storage", "vm", "syscall"},
                  "`ls -1 /sys` lists every child, net included", out)
 
     con.type_line(f"udp-send 10.0.2.2 {host.listen_port} hello ; echo $?")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == ["0"],
+    fails += _ok(out is not None and _listing(_lines(before_prompt(out))) == ["0"],
                  f"`udp-send 10.0.2.2 {host.listen_port} hello` exits 0", out)
     got = host.received(10.0)
     fails += _ok(got == [b"hello"],
@@ -1037,7 +1089,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # re-originates the datagram in the guest. ICMP has no hostfwd, so the
     # host pinged nothing in (RING2_NET.md "Reaching the guest from the
     # host"); this UDP delivery is the check.
-    fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == [want.decode(), "0"],
+    fails += _ok(out is not None and _listing(_lines(before_prompt(out))) == [want.decode(), "0"],
                  f"`udp-recv {port}` prints the host's datagram through hostfwd=udp "
                  f"(`{want.decode()}`) and exits 0: the supported inbound path", out)
 
@@ -1074,7 +1126,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
         want = _from_line(host.send_port, payload)
         con.type_line(f"udp-recv {port} ; echo $?")
         out = _feed_until(con, host, payload, timeout)
-        fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == [want.decode(), "0"],
+        fails += _ok(out is not None and _listing(_lines(before_prompt(out))) == [want.decode(), "0"],
                      f"`udp-recv {port}` run {i - 2} of 6 from a new process rebinds the port "
                      f"and prints `{want.decode()}` (no Errno.Exist)", out)
     return fails
@@ -1198,7 +1250,7 @@ def strace_session(con: "Console", timeout: float) -> int:
     strace = f"strace -p {job.group(1).decode()}; echo strace=$?"
     con.type_line(strace)
     out = con.expect(PROMPT, timeout)
-    printed = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    printed = _listing(_lines(before_prompt(out))) if out is not None else []
     calls = printed[:-2]
     fails = _ok(len(printed) > 2 and printed[-1] == "strace=0"
                 and STRACE_EXIT.fullmatch(printed[-2])
@@ -1221,7 +1273,7 @@ def strace_session(con: "Console", timeout: float) -> int:
                      f"`{strace}`{again}: attaches, and Ctrl-C ends it", out)
     con.type_line("echo $?")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and "130" in _lines(out[: -len(PROMPT)]),
+    fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                  "strace ended by Ctrl-C exits 130", out)
     return fails
 
@@ -1257,9 +1309,9 @@ def play_steps(con, steps, timeout: float) -> tuple[int, bool]:
         out = con.expect(prompt, wait)
         took = time.monotonic() - start
         if out is None:
-            print(f"FAIL: `{cmd}`: no {prompt.decode()!r} prompt afterwards within {wait:.0f}s")
+            print(f"FAIL: `{cmd}`: no {marker_name(prompt)} prompt afterwards within {wait:.0f}s")
             return 1, False
-        lines = _lines(out[: -len(prompt)])
+        lines = _lines(before_prompt(out, prompt))
         if check(lines):
             margin = "" if own is None else f" ({took:.1f}s of {own:.0f}s)"
             print(f"PASS: `{cmd}`: {what}{margin}")

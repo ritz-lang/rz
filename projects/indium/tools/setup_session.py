@@ -74,7 +74,7 @@ def prints(boot: Boot, command: str, want: list[str]) -> None:
     """Check what `command` prints, colours aside."""
     boot.con.type_line(command)
     out = boot.expect(ss.PROMPT, f"after `{command}`")
-    got = [ss.ANSI.sub("", line) for line in ss._lines(out[: -len(ss.PROMPT)]) if line]
+    got = [ss.ANSI.sub("", line) for line in ss._lines(ss.before_prompt(out)) if line]
     if got != want:
         raise Failure(f"`{command}` printed {got!r}, not {want!r}")
     print(f"PASS: `{command}` prints {want!r}")

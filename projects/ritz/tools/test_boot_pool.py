@@ -281,7 +281,7 @@ def test_a_timeout_prints_the_serial_tail_from_its_log_dir(capsys, tmp_path):
     serial lines must reach the gate log itself."""
     log_dir = tmp_path / "08-boot"
     log_dir.mkdir()
-    lines = [f"line {i}" for i in range(100)] + ["rzsh> rz run hello", "  compile src.main"]
+    lines = [f"line {i}" for i in range(100)] + ["~/hello> rz run hello", "  compile src.main"]
     (log_dir / "shell.log").write_text("\r\n".join(lines) + "\r\n")
 
     def stalled():

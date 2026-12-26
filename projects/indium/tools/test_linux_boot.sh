@@ -22,7 +22,7 @@
 #                                  /tmp
 #   chown 70:70 /etc/motd         the island's root may
 #   ls -a /, cat /.lx-owners       the table is out of the guest's sight
-#   exit                           back at `rzsh> `
+#   exit                           back at rzsh's prompt
 #   linux stat /etc/motd           the next container sees 70:70; rzsh's
 #                                  exit powers the machine off
 #

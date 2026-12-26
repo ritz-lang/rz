@@ -41,7 +41,7 @@ HARLAND_TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "..", "harland", "tools")
 sys.path.insert(0, os.path.abspath(HARLAND_TOOLS))
 from shell_session import (  # noqa: E402
-    Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok,
+    Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok, before_prompt,
 )
 
 ROOMS = int(os.environ.get("ADELE_ROOMS", "3"))
@@ -216,7 +216,7 @@ def main(argv: list[str]) -> int:
                 if out is None:
                     print(f"FAIL: `{command}`: no prompt afterwards within {timeout:.0f}s")
                     return None
-                lines = _listing(_lines(out[: -len(PROMPT)]))
+                lines = _listing(_lines(before_prompt(out)))
                 for line in lines:
                     print(f"  | {line}")
                 return lines

@@ -112,7 +112,7 @@ def refusal_problems(serial: bytes) -> list[str]:
     problems = []
     if not ss._in_order(serial, REFUSED):
         problems.append(f"not on serial in this order: {[m.decode() for m in REFUSED]}")
-    if ss.PROMPT in serial:
+    if ss.has_prompt(serial):
         problems.append("rzsh prompted over a locked volume")
     if any(kind.opened in serial for kind in (ENCRYPTED, SEALED)):
         problems.append("the volume was opened")
@@ -256,7 +256,7 @@ class Boot:
     def run(self, command: str, want: list[str]) -> None:
         self.con.type_line(command)
         out = self.expect(ss.PROMPT, f"after `{command}`")
-        got = [line for line in ss._lines(out[: -len(ss.PROMPT)]) if line]
+        got = [line for line in ss._lines(ss.before_prompt(out)) if line]
         if got != want:
             raise Failure(f"`{command}` printed {got!r}, not {want!r}")
         print(f"PASS: `{command}` prints {want!r}")
@@ -265,7 +265,7 @@ class Boot:
         self.expect(ASKING, "the unlock stage")
         if self.disk.waiting not in self.con.seen:
             raise Failure(f"the kernel never logged {self.disk.waiting.decode()!r}")
-        if ss.PROMPT in self.con.seen:
+        if ss.has_prompt(self.con.seen):
             raise Failure("rzsh prompted before the volume was unlocked")
         self.keyboard.wait_for_prompt()
 

@@ -286,6 +286,7 @@ def tree(tmp_path):
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/rzsh_prompt.sh", tools / "rzsh_prompt.sh")
     shutil.copy(REPO / "projects/harland/tools/esp_disk.sh", tools / "esp_disk.sh")
     (root / "projects/harland/inventory").mkdir()
     shutil.copy(REPO / "projects/harland/inventory/esp_image.py", root / "projects/harland/inventory")

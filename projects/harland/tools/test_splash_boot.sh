@@ -45,6 +45,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/rzsh_prompt.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -107,7 +108,7 @@ mkdir -p "$WORK/splash"
 qemu_argv "$WORK/splash"
 python3 "$SCRIPT_DIR/splash_screen.py" watch --qmp "$WORK/splash/qmp.sock" --shots "$WORK/splash" \
     --serial "$WORK/splash/serial.log" --splash "$WORK/esp/harland" \
-    --init '\[init\] Starting init process' --after 'rzsh> ' \
+    --init '\[init\] Starting init process' --after '(?m)^'"$RZSH_PROMPT"' ' \
     --timeout "$TIMEOUT" -- "${QEMU_ARGV[@]}"
 verdict splash $? "the splash before init and after rzsh's prompt" || rc=1
 

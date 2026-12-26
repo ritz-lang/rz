@@ -213,11 +213,11 @@ def write_png(path, width, height, pixels):
 
 
 SESSION_LINES = [
-    "rzsh> uname -a",
+    "~> uname -a",
     "Ritz 0.1.0 harland x86_64",
-    "rzsh> ls",
+    "~> ls",
     "Desktop  Documents  README.md",
-    "rzsh> ",
+    "~> ",
 ]
 
 

@@ -297,7 +297,7 @@ def test_flick_parts_reads_every_piece_a_stall_split_a_flick_into():
 
 
 def test_build_exit_is_the_status_the_shell_printed():
-    typed = "rzsh> " + prism_session.BUILD_COMMAND
+    typed = "~/src> " + prism_session.BUILD_COMMAND
     assert prism_session.build_exit([typed, "  compile lib.cells"]) is None, "the typed line is no status"
-    assert prism_session.build_exit([typed, "BUILT=0", "rzsh>"]) == 0
-    assert prism_session.build_exit(["BUILT=1", "rzsh>"]) == 1
+    assert prism_session.build_exit([typed, "BUILT=0", "~/src>"]) == 0
+    assert prism_session.build_exit(["BUILT=1", "/>"]) == 1

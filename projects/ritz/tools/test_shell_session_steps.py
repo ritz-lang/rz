@@ -40,7 +40,7 @@ class FakeConsole:
         cmd = self.typed[-1]
         answer = self.answers[cmd]
         # The guest echoes the typed line first, as rzsh does.
-        return None if answer is None else cmd.encode() + b"\r\n" + answer + marker
+        return None if answer is None else cmd.encode() + b"\r\n" + answer + (marker if isinstance(marker, bytes) else b"/> ")
 
 
 def _ok(_lines):
@@ -75,7 +75,7 @@ def test_a_step_that_overruns_its_own_wait_names_that_wait(capsys):
     ]
     assert ss.play_steps(con, steps, 180) == (1, False)
     assert con.typed == ["cat big > /home/big"]
-    assert "no 'rzsh> ' prompt afterwards within 420s" in capsys.readouterr().out
+    assert "no rzsh prompt afterwards within 420s" in capsys.readouterr().out
 
 
 @pytest.mark.unit

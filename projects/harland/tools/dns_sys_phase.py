@@ -24,7 +24,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shell_session import PROMPT, _entries, _lines, _listing, _ok, _trailing_int  # noqa: E402
+from shell_session import (  # noqa: E402
+    PROMPT,
+    _entries,
+    _lines,
+    _listing,
+    _ok,
+    _trailing_int,
+    before_prompt,
+)
 
 SYS_DNS = "/sys/net/dns"
 # What the mount's root lists, in order (projects/dns/lib/status.ritz).
@@ -44,7 +52,7 @@ def _command(con, timeout: float, command: str) -> tuple[bytes | None, list[str]
     out = con.expect(PROMPT, timeout)
     if out is None:
         return None, []
-    return out, _listing(_lines(out[: -len(PROMPT)]))
+    return out, _listing(_lines(before_prompt(out)))
 
 
 def _counters(con, timeout: float) -> dict[str, int | None]:

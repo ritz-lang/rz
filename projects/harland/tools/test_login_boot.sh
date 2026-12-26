@@ -16,7 +16,7 @@
 #   - `login: ` appears;
 #   - a wrong password is refused with `Login incorrect`, no sooner than
 #     authd's one-second refusal delay, without echoing it;
-#   - harland/harland reaches `rzsh> ` with the kernel holding
+#   - harland/harland reaches rzsh's prompt (`~> `) with the kernel holding
 #     /home/harland's key for the session's job; login and the session name one job,
 #     rzsh is the shell the session started, `cat /sys/proc/<pid>/job` is
 #     that job, and `ps` and dash list every process, the machine's too;

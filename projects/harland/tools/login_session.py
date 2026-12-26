@@ -74,7 +74,7 @@ import sys
 import tempfile
 import time
 
-from shell_session import Console, NETD_CONFIGURED, PROMPT
+from shell_session import Console, NETD_CONFIGURED, PROMPT, is_prompt_line
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
@@ -184,7 +184,7 @@ def _printed(out: bytes | None) -> list[str] | None:
         return None
     text = ANSI.sub("", out.decode(errors="replace").replace("\r", ""))
     lines = [ln.strip() for ln in text.split("\n")[1:]]
-    if lines and lines[-1].endswith(PROMPT.decode().strip()):
+    if lines and is_prompt_line(lines[-1]):
         lines = lines[:-1]
     return [ln for ln in lines if ln]
 

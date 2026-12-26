@@ -56,7 +56,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
-    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
+    Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, before_prompt, _in_order, _lines,
     _listing, _ok,
 )
 
@@ -478,7 +478,7 @@ def boot_and_check(log_path: str, timeout: float, qemu: list[str], checks,
                     print(f"FAIL: `{command}`: no prompt afterwards within {limit:.0f}s")
                     rc = 1
                     return []
-                lines = _listing(_lines(out[: -len(PROMPT)]))
+                lines = _listing(_lines(before_prompt(out)))
                 rc |= _ok(check(lines), what, out)
                 return lines
 
