@@ -47,7 +47,7 @@ from reachability import check_reachable
 from no_effect import check_no_effect
 from move_checker import MoveChecker, OwnershipError
 from view_life import ViewLife
-from monomorph import infer_struct_lit_args
+from monomorph import infer_struct_lit_args, name_struct_lits
 from type_checker import TypeError as RitzTypeError
 from typed import type_module
 from const_eval import evaluate_array_sizes, ConstEvalError
@@ -435,7 +435,9 @@ def _check_names(ctx: _Compile) -> bool:
 def _infer_struct_lit_args(ctx: _Compile) -> bool:
     """A generic struct literal's left-out type args (§9.2, AGAST #3407):
     before the checkers, so the move checker sees `Box2 { v: d }` as
-    the Box2<D> it is.  The rest of monomorphisation is _monomorph's."""
+    the Box2<D> it is.  The rest of monomorphisation is _monomorph's.
+    A literal named by an alias of a struct is first renamed to it."""
+    name_struct_lits(ctx.module)
     infer_struct_lit_args(ctx.module)
     return True
 

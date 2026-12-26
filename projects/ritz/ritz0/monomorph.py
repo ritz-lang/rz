@@ -1578,6 +1578,22 @@ def _struct_lits(node):
             yield from _struct_lits(getattr(node, f.name))
 
 
+def name_struct_lits(module: rast.Module) -> None:
+    """`Q { .. }` under `type Q = P` builds a P (LANGUAGE_SPEC §3.8): every
+    literal named by an alias of a struct is renamed to it, with the alias's
+    type args, so no later pass looks the alias up as a struct."""
+    aliases = {item.name: item.target for item in module.items
+               if isinstance(item, rast.TypeAlias)}
+    structs = {item.name for item in module.items if isinstance(item, rast.StructDef)}
+    for lit in _struct_lits(module.items):
+        if lit.qualifier is not None or lit.type_args or lit.name not in aliases:
+            continue
+        target = resolve_alias_in(rast.NamedType(lit.span, lit.name, []), aliases)
+        if isinstance(target, rast.NamedType) and target.name in structs:
+            lit.name = target.name
+            lit.type_args = list(target.args)
+
+
 def infer_struct_lit_args(module: rast.Module) -> None:
     """Fill in an args-less generic struct literal's type args before the
     checkers run (LANGUAGE_SPEC §9.2, LARB R51, AGAST #3407).
