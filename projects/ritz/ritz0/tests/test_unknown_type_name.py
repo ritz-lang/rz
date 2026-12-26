@@ -121,6 +121,61 @@ def test_a_struct_literal_of_another_type_is_refused(tmp_path, compiler):
     assert_refusals(compiler, tmp_path, rows)
 
 
+# An alias of a struct names it in every position a literal is written
+# (LANGUAGE_SPEC §3.8), not only a const's.  A large struct is built in its
+# slot, and an alias of an instance builds that instance.
+STRUCT_ALIAS = """\
+struct P
+    x: i32
+
+struct Big
+    a: [80]i32
+    x: i32
+
+struct Box<T>
+    v: T
+
+struct W
+    p: P
+
+type Q = P
+type QQ = Q
+type B = Big
+type BoxI = Box<i32>
+
+impl P
+    fn get(self: @P) -> i32
+        self.x
+
+const C: Q = Q { x: 4 }
+
+fn take(p: P) -> i32
+    p.x
+
+fn mk() -> Q
+    Q { x: 1 }
+
+fn mkb() -> B
+    B { x: 7 }
+
+pub fn main() -> i32
+    let q = Q { x: 3 }
+    var v = QQ { x: 2 }
+    v.x += 1
+    let t: P = Q { x: 5 }
+    let w = W { p: Q { x: 8 } }
+    let b = B { x: 9 }
+    let bx = BoxI { v: 10 }
+    let s = q.x + C.x + v.x + t.x + take(Q { x: 6 }) + mk().x + w.p.x + b.x + mkb().x
+    s + bx.v + Q { x: 11 }.get() - 64
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_struct_literal_through_an_alias_in_a_fn_body(tmp_path, compiler):
+    assert _run(compiler, tmp_path, "struct_alias", STRUCT_ALIAS) == 3
+
+
 # The same rule across an import: the alias is judged by what it names.
 LIB_ALIASES = """\
 pub struct LP
@@ -136,6 +191,14 @@ IMPORTED = {
     "alias_of_an_alias_of_a_struct": (
         "import lib_aliases { LPt }\n\nconst R: LPt = LPt { a: 1, b: 6 }\n\n"
         "pub fn main() -> i32\n    R.b - 6\n", None),
+    "alias_of_an_alias_of_a_struct_in_a_fn_body": (
+        "import lib_aliases { LPt }\n\n"
+        "pub fn main() -> i32\n    let r = LPt { a: 1, b: 6 }\n    r.b - 6\n", None),
+    # The alias is the name the file uses: importing its struct is not enough.
+    "alias_not_imported": (
+        "import lib_aliases { LP }\n\n"
+        "pub fn main() -> i32\n    let r = LPt { a: 1, b: 6 }\n    r.b - 6\n",
+        ("main.ritz:4:13:", "`LPt` is undefined")),
     "alias_of_an_array": (
         "import lib_aliases { LBytes }\n\npub fn main() -> i32\n    let a = LBytes {}\n    0\n",
         ("main.ritz:4:13:", "`LBytes` is not a struct: a struct literal names a struct")),

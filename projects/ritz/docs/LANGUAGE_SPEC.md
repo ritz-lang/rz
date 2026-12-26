@@ -1694,6 +1694,33 @@ fn main() -> i32
     get(q) + (m as i32) - 8
 ```
 
+An alias of a struct names it in a struct literal too, wherever the literal
+is written; an alias of an instance builds that instance. A literal through
+an alias of anything else is an error at the name: "`Bytes` is not a struct:
+a struct literal names a struct".
+
+```ritz
+struct Point
+    x: i32
+    y: i32
+
+struct Box<T>
+    v: T
+
+type Pt = Point
+type BoxI = Box<i32>
+
+const ORIGIN: Pt = Pt { x: 0, y: 0 }
+
+fn shift(p: Point) -> Pt
+    Pt { x: p.x + 1, y: p.y }
+
+fn main() -> i32
+    let p = shift(Pt { x: 2, y: ORIGIN.y })
+    let b = BoxI { v: 4 }
+    p.x + b.v - 7
+```
+
 An alias takes no type parameters. `type Res<T> = Result<T, E>` is an error at
 the `<` (AGAST #3813):
 
