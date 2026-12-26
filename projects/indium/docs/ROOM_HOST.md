@@ -605,7 +605,7 @@ maps every model to `claude`; roomd maps every one to steven).
 | H2 #7178 | `memory_mib`, `cpu_weight`, `procs_max` in the kernel and the manifest; `/sys/job/<id>/`; the raised tables | one service allocates past its ceiling and only its faulting process ends, with the reason in `svc status`, while a second answers throughout; a CPU-bound service does not starve a second; `test_oom_build_boot.sh` still passes |
 | H3 #7179 | deckard bare mirror and fetch, `clone --shared` (alternates), `merge-base --is-ancestor`, `show <sha>:<path>` | a checkout of the monorepo from a mirror, commit, push, timed; git reads it and deckard reads git's |
 | H4 #7180 | adele and steven live: a TLS stand-in boot gate, rzsh `&&` `\|\|` `$(...)`, `adele.state`, `--resume` on restart | a room joins, takes a message, edits a file with a compound command, replies; killed steven is restarted; a restarted adele resumes the session |
-| H5 #7181 | `rz test <pkg>` on Indium in CI, and the native-passing set | the set a Harland room may be given |
+| H5 #7181 | `rz test <pkg>` on Indium in CI, and the native-passing set (§10.1) | the set a Harland room may be given |
 | H6 #7182 | roomd: enrol, hello, heartbeat, poll, lease, result; probe, update_mirror, spawn, pause, resume, restart, teardown; `roomd.admin`; `SOURCE_SHA`; `/sys/storage/free_bytes` | against a local Borque stand-in: enrol, spawn, pause, resume, teardown |
 | H7 #7183 | §9, in Borque | Borque's tests |
 | H9 #7235 | inspect, archive_branch, delete_branch, archive_room, nudge; deckard `rev-list --count`, `patch-id --verbatim`, `push --force-with-lease`, delete refspecs | the stand-in drives a run through closing |
@@ -613,6 +613,133 @@ maps every model to `claude`; roomd maps every one to steven).
 
 H1 waits on O1 #7107 and O2 #7108 and the registry #7021; H6 on H1-H4, O6
 #7112 and O8 #7114 (the bundle grant); H8 on H5, H6, H7 and H9.
+
+### 10.1 The native-passing set
+
+A room's own check on a Harland host is build plus `rz test` (§1). These
+are the packages whose tests pass under the guest's own `rz test`, built
+with ritz1 -> rllvm -> rld on the guest: the set a Harland room may be
+given. `projects/indium/rz_test_native.list` is the same list, and CI
+proves it on every train: `harland/tools/test_rz_test_boot.sh --set` boots
+the dev box once per package, each with a fresh work tree, and every
+`rz test` must exit 0 (main.yml, "Boot the dev box and run rz test on each
+package of the native-passing set"). `projects/indium/test/test_rz_test_native.py`
+keeps this table, the list and the workflow naming one set.
+
+Measured 2026-12-26 on huburght, KVM, `-smp 4 -m 2G`, three boots at
+once, base a390b8b35545: all 90 workspace packages, one boot each. 41 pass,
+965 s of boots between them. The seconds are a boot's wall, QEMU and
+firmware included (about 10 s of each). This was measured without limits;
+once H2 #7178 lands the boot runs each package inside a svcd service with
+`memory_mib`, and the set is measured again under a room's limits.
+
+| Package | Verdict | Seconds |
+|---|---|---|
+| `projects/audio` | pass | 29 |
+| `projects/calc` | pass | 30 |
+| `projects/dns/harland` | pass | 15 |
+| `projects/fakelan` | pass | 10 |
+| `projects/harland/boot_abi` | pass | 14 |
+| `projects/harland/driver_abi` | pass | 17 |
+| `projects/harland/fat_abi` | pass | 17 |
+| `projects/harland/hda_abi` | pass | 20 |
+| `projects/harland/libnet` | pass | 16 |
+| `projects/harland/net_abi` | pass | 12 |
+| `projects/harland/nettools` | pass | 17 |
+| `projects/harland/nic` | pass | 45 |
+| `projects/harland/nvdisp` | pass | 11 |
+| `projects/harland/pcap` | pass | 15 |
+| `projects/harland/prof_abi` | pass | 16 |
+| `projects/harland/rdb_abi` | pass | 16 |
+| `projects/harland/svc` | pass | 19 |
+| `projects/harland/sys_abi` | pass | 20 |
+| `projects/harland/system` | pass | 86 |
+| `projects/harland/trace_abi` | pass | 17 |
+| `projects/harland/tracetools` | pass | 18 |
+| `projects/harland/usb_abi` | pass | 15 |
+| `projects/harland/virtio_abi` | pass | 15 |
+| `projects/harland/wifi` | pass | 20 |
+| `projects/hexdump` | pass | 10 |
+| `projects/imaging` | pass | 27 |
+| `projects/imgview` | pass | 31 |
+| `projects/indium` | pass | 27 |
+| `projects/iris-preview` | pass | 40 |
+| `projects/lexis` | pass | 44 |
+| `projects/media` | pass | 18 |
+| `projects/panic-panda` | pass | 19 |
+| `projects/rdb` | pass | 22 |
+| `projects/richtext` | pass | 23 |
+| `projects/ritz` | pass | 15 |
+| `projects/ritz-lsp` | pass | 20 |
+| `projects/ritz/tools/ritzgen` | pass | 28 |
+| `projects/ritz/tools/unicode-gen` | pass | 49 |
+| `projects/ritzunit/inventory` | pass | 34 |
+| `projects/venus` | pass | 26 |
+| `projects/vidz` | pass | 22 |
+
+**Why every other package is not in the set.** Each row is the first
+reason its log gives; a package can have more behind it. "Gap" is a
+package that should pass on Harland and doesn't, with its card. "Linux"
+is a test that needs what only a Linux host has: a Linux system call or
+socket (`ritzlib.net`, io_uring, epoll, signals, `fork`, terminal ioctls),
+Linux's `Stat` fields, a Linux executable or host tool, Unix mode bits, or
+Linux's answer where Harland gives another. "Python" runs `python3`. No
+package's tests needed QEMU.
+
+| Package | Needs | Why |
+|---|---|---|
+| `projects/ritz/ritzlib` | gap #7266 | rllvm refuses `rep movsb` in ritzlib.filepager |
+| `projects/harland/tier1` | gap #7266 | the same `movsb` |
+| `projects/rperf` | gap #7266 | the same `movsb` |
+| `projects/lx` | gap #7266 | rllvm refuses `vmmcall`; then an SVM guest |
+| `projects/wx` | gap #7266 | rllvm refuses `vmmcall` |
+| `projects/ritz/ritzlib/tests` | gap #7264 | test_arena's `mmap` panics the kernel (overflow at memory.ritz:272); then `fork` tests |
+| `projects/angelo` | gap #7265 | ritz1 overflows its 2 MiB stack compiling two test files |
+| `projects/sage` | gap #7265 | stack overflow; test_cli spawns `./sage` |
+| `projects/z8` | gap #7265 | stack overflow; test_cli forks |
+| `projects/goliath` | gap #7267 | its `src` reads Linux `Stat` fields: does not build |
+| `projects/mausoleum` | gap #7267 | its `lib` reads `st_size`; then sockets |
+| `projects/adele` | Linux | builds and runs steven and a fixture server; checks mode 0700 |
+| `projects/authd` | Linux | `Stat.st_mode`; asserts Linux's namespace answer |
+| `projects/coreutils` | Linux | tests spawn the Linux binaries; `Stat` fields |
+| `projects/cryptosec` | Linux | `rt_sigaction`, `protect_pages`, stack-residue probes, the FDE formatter binary |
+| `projects/dash` | Linux | sockets, `ioctl` |
+| `projects/dns` | Linux | a fixture server over sockets |
+| `projects/doom` | Linux | test_audio expects Linux's "no device" |
+| `projects/grab` | Linux | sockets |
+| `projects/harland` | Linux | timed out at 480 s; test_cap_policy and test_cap_storage assert the host's answers |
+| `projects/harland/libvm` | Linux | asserts "Linux makes no VM" |
+| `projects/harland/netstack` | Linux | test_slaac's RDNSS lease and a TCP snapshot time budget assert the host's results |
+| `projects/http` | Linux | sockets, io_uring |
+| `projects/iris` | Linux | runs `/bin/sh` |
+| `projects/jamz` | Linux | expects Linux's "no device"; forks a child |
+| `projects/larb/tools/ritz-stats` | Linux | spawns its Linux binary |
+| `projects/ls` | Linux | spawns its Linux binary |
+| `projects/nexus` | Linux | sockets |
+| `projects/oci` | Linux | `HOME` for its fixture cache; `Stat` fields |
+| `projects/prism` | Linux | `/bin/sh`, sockets, a Linux frame budget |
+| `projects/razm` | Linux | spawns a Linux object reader |
+| `projects/rld` | Linux | runs the Linux executable it links |
+| `projects/ritz-c` | Linux | runs the host's `c89` and its driver |
+| `projects/ritzunit` | Linux | `mmap_anon_shared` |
+| `projects/rllvm` | Linux | its tests are test.sh against clang; on the guest it finds none |
+| `projects/rz` | Python | `python3` key and resolver references; Linux `RangeLocks` |
+| `projects/rzsh` | Linux | `fork`, `pipe`, `wait4`; timed out at 480 s |
+| `projects/spire` | Linux | sockets |
+| `projects/squeeze` | Python | compares with Python's zlib |
+| `projects/ssh` | Linux | sockets; runs `ssh-keygen` |
+| `projects/steven` | Python | `python3` runs the stager |
+| `projects/tempest` | Linux | sockets; spawns tempest-dump |
+| `projects/tome` | Linux | io_uring |
+| `projects/valet` | Linux | sockets |
+| `projects/vulkan-samples` | Linux | test_memprobe forks |
+| `projects/zeus` | Linux | `parent_process_id` and `map_shared`, Linux only in ritzlib |
+| `projects/zloc` | Linux | Unix mode bits (an unreadable directory); spawns its binary |
+| `projects/harland/proftools` | no tests | builds; nothing to run |
+| `projects/ritz/tools/crc32-gen` | no tests | builds; nothing to run |
+
+A package joins the set when its row's cause is fixed: add it to the list
+with a timeout three times its boot, and a row here.
 
 ## 11. Measurements
 
