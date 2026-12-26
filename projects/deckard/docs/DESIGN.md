@@ -676,6 +676,16 @@ The checkout matches git's clone of the same mirror path for path: bytes,
 type, mode and symlink target, against git under umask 0 (Harland has no
 umask, so a file gets exactly the mode git's tree gives it).
 
+Measured on the guest from the live Gitea, once, by hand: `deckard clone
+https://git.fucken.ninja/ritz-lang/rz.git /home/rz` (main at 02610bcdd, a
+111.55 MiB pack, 13,894 files; the name resolved by the guest's resolver
+through QEMU's, TLS verified against the host's public CA bundle; debug OS
+image under ritz1, `-m 2G`, KVM on bangerang, 2026-12-26). The clone took
+129.4 s with 898 MiB in use at the peak (178 MiB before it), `fsck` 71.2 s,
+`status --short` 16.9 s. Its checkout matched Linux git's clone of the same
+URL path for path, by the same checks. The TCP leg crossed the LAN: from
+bangerang, Gitea's public address has no NAT hairpin.
+
 Before the pack was spooled (DM5i) the clone peaked at 387 MB: the pack
 held in a growing `Vec`, copied again to install it, every pack page left
 resident, and a second delta-cache buffer during eviction.
@@ -698,7 +708,7 @@ id are the first work the milestone files when it starts.
 | DM3 working tree | #5190 | P2 confined paths #5199 and D1 line diff #5198; then index, refs, config, `add`/`status`/`commit`/`checkout`/`branch`/`tag`/`log`/`diff`, path-safety tests |
 | DM4 merging | #5191 | merge-base (incl. criss-cross); tree-level 3-way merge; line-level merge with diff3 conflict markers and index stages 1/2/3; `rebase` and `cherry-pick` |
 | DM5 remotes | #5192 | Shipped: pkt-line and protocol v2 (ls-refs, fetch negotiation, side-band-64k) as a sans-IO library; three transports, smart HTTP(S) on grab's client, SSH (`git-upload-pack`/`git-receive-pack` over projects/ssh, host keys checked against known_hosts) and `git://` (git daemon); `remote`/`clone`/`fetch`/`pull`/`push`; a fetched pack spooled to a file and verified (index-pack's checks) before any ref moves; git's credential protocol (ask on 401, store/erase, the helper list, URL-scoped helpers, nothing logged); every length on the wire capped (§4). The live Gitea SSH-clone and push checks were waived for their hermetic twins (a throwaway sshd, `git http-backend`, `git daemon`) |
-| DM6 Harland | #5193 | Shipped: Deckard in Harland's `/bin`; `clone`, `fetch` and `push` from the guest over HTTP(S) and SSH through the same sans-IO core, on netd's TCP; the remote dialled by host name (resolvd) and TLS verified against that name; HTTPS credentials from the URL, the built-in store or a helper; SSH host keys checked against known_hosts; symlinks in a checkout; shallow clone (`--depth`, `--shallow-since`, `--single-branch`) for a small guest; the whole monorepo cloned into the persistent `/home`, matching git's checkout path for path (§6). Acceptance is hermetic: a slice of the clone boots on every train (`test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`), the whole monorepo after every merge (`test_deckard_monorepo_boot.sh`). Still open: one clone from the live Gitea on the guest, by hand, compared with a Linux clone |
+| DM6 Harland | #5193 | Shipped: Deckard in Harland's `/bin`; `clone`, `fetch` and `push` from the guest over HTTP(S) and SSH through the same sans-IO core, on netd's TCP; the remote dialled by host name (resolvd) and TLS verified against that name; HTTPS credentials from the URL, the built-in store or a helper; SSH host keys checked against known_hosts; symlinks in a checkout; shallow clone (`--depth`, `--shallow-since`, `--single-branch`) for a small guest; the whole monorepo cloned into the persistent `/home`, matching git's checkout path for path (§6). Acceptance is hermetic: a slice of the clone boots on every train (`test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`), the whole monorepo after every merge (`test_deckard_monorepo_boot.sh`). One clone from the live Gitea on the guest, by hand, matched a Linux clone (§6) |
 
 DM1's "done" is `hash-object`/`cat-file` matching real git and `git fsck`
 accepting a repository we wrote. DM2's is `git verify-pack` and `index-pack`

@@ -329,7 +329,14 @@ def test_the_guest_clones_the_monorepo_after_a_merge_and_the_slice_on_every_trai
     guest = running("test_deckard_monorepo_boot.sh")
     assert set(guest) == {"deckard-monorepo-guest"}
     job, step = jobs["deckard-monorepo-guest"], guest["deckard-monorepo-guest"]
-    assert job["if"] == jobs["deckard-monorepo"]["if"]
+    # After a merge only; it waits for the boot shards but runs whatever
+    # they report, so long as build-all made the image: needing them alone
+    # skipped it on every merge one shard was red.
+    condition = job["if"]
+    assert jobs["deckard-monorepo"]["if"] in condition
+    assert "!cancelled()" in condition
+    assert "needs.build-all.result == 'success'" in condition
+    assert "needs.boots" not in condition
     # The mirror is of the commit's whole history.
     assert job["steps"][0]["with"]["fetch-depth"] == 0
     # The image is build-all's; without KVM the boot fails, and never skips.
