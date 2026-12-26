@@ -16,15 +16,27 @@ def key(suite, case):
     return f"harland/tools/test_lx_l9_boot.sh {suite}-{slug}-{digest}"
 
 
+# The packages lx_hosted.py runs, and where each keeps its tests.
+HOSTED = {"ritzlib-tests": "ritz/ritzlib/tests", "coreutils": "coreutils/test"}
+
+
+def hosted_cases():
+    """`package/file::test` for every test of HOSTED's packages."""
+    projects = Path(__file__).resolve().parents[2]
+    return {f"{package}/{file.stem}::{test}"
+            for package, tests in HOSTED.items()
+            for file in (projects / tests).glob("test_*.ritz")
+            for test in re.findall(r"^\[\[test\]\]\n(?:\[\[.*\]\]\n)*fn (\w+)", file.read_text(), re.M)}
+
+
 def checks():
-    """Every unit `key` can give a case of the checked-in expected tables,
-    so a known-failures entry for a case that is gone can be refused."""
+    """Every unit `key` can give a POSIX case of the checked-in table or a
+    hosted test, so a known-failures entry for a case that is gone can be
+    refused."""
     tools = Path(__file__).resolve().parent
     rows = [line.split("\t") for line in (tools / "lx_posix_expected.tsv").read_text().splitlines()]
     units = {key("posix", row[0]) for row in rows}
-    rows = [line.split("\t") for line in (tools / "lx_hosted_expected.tsv").read_text().splitlines()]
-    units |= {key("hosted", f"{row[0]}::{row[1]}") for row in rows}
-    return units
+    return units | {key("hosted", case) for case in hosted_cases()}
 
 
 def classify(suite, cases, known):

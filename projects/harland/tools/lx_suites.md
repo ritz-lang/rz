@@ -20,9 +20,18 @@ bash "$tools/build_lx_posix.sh" "$work/ltp"
 python3 "$tools/lx_hosted.py" "$work/hosted" "$work/ltp"
 ```
 
-The hosted runner compiles the Ritz tests once, records their Linux JSON
-reports, checks them against `lx_hosted_expected.tsv`, then boots the same
-binaries in groups of eight. The final group runs the syscall tests. Each
+The hosted runner compiles every ritzlib and coreutils test once, records
+its report on Linux, then boots the same binaries in groups of eight, beside
+the GNU coreutils release the tests compare with (`GNU_DEBS`). Every case
+must end as it did on Linux. `lx_hosted_expected.tsv` holds the exceptions:
+binary, case, what lx gives (`fail` or `skip`), and why. A gap to be closed
+is a `known-failures/` entry, not a row there. `--jobs N` boots N guests at
+once, 2 GiB each: four take about 4 minutes.
+
+Boot suite `lx` runs `GATE`, a tenth of the files, the same way in the train
+gate (test `lx/hosted`). After a change to lxk, run them all by hand.
+
+The final group runs the syscall tests. Each
 LTP program must report the Linux pass count with no failures, broken tests,
 skips or warnings. Use `--reuse --batch 0` to rerun the first group with
 the existing Linux binaries. A diagnostic group only reports that group.
@@ -71,7 +80,8 @@ KEEP_WORK="$work/linux" bash "$tools/test_lx_linux_boot.sh"
 
 The `lx` suite is one boot: the kernel's vm self-tests, then a static ELF,
 BusyBox, a job-controlled shell, threads, container calls, the caps, an
-island and one process's threads on four vCPUs at once, a result per test
+island, hosted Ritz tests and one process's threads on four vCPUs at once,
+a result per test
 (`boot_suites.md`). `lx-alpine` runs Alpine's python, apk and tcc the same
 way; no gate runs it, since its packages are fetched. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
