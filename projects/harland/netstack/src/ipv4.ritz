@@ -4,10 +4,10 @@
 # Receive, in the order the RING2_NET diagram draws: version 4, header
 # length 20..=total length, total length within the frame (it, not the
 # Ethernet length, ends the packet, so padding is ignored), header
-# checksum, fragments dropped (no reassembly), destination, then protocol
-# 1 (ICMP), 6 (TCP) or 17 (UDP). Send picks the next hop from the prefix or
-# the gateway and refuses a packet the link MTU does not fit: there is no
-# fragmentation.
+# checksum, fragments dropped (no reassembly), destination, source (one
+# station's, or 0.0.0.0), then protocol 1 (ICMP), 6 (TCP) or 17 (UDP).
+# Send picks the next hop from the prefix or the gateway and refuses a
+# packet the link MTU does not fit: there is no fragmentation.
 #
 # Addresses are u32 values of the dotted quad, a.b.c.d = a << 24 | ... | d,
 # so a mask is a plain `&`. The wire is big-endian; bytes.ritz converts.
@@ -44,6 +44,10 @@ pub fn ip_to_v4(ip: @IpAddr) -> Option<u32>
 pub const DHCP_SERVER_PORT: u16 = 67
 pub const DHCP_CLIENT_PORT: u16 = 68
 
+# The group addresses, 224.0.0.0/4.
+const IPV4_GROUP_MASK: u32 = 0xF0000000
+const IPV4_GROUP_PREFIX: u32 = 0xE0000000
+
 # Flags and fragment offset, the 16 bits at offset 6.
 const IPV4_FLAG_DF: u16 = 0x4000
 const IPV4_FLAG_MF: u16 = 0x2000
@@ -58,6 +62,21 @@ pub struct Ipv4Config
     netmask: Option<u32>
     # The default router; None leaves off-link destinations unroutable.
     gateway: Option<u32>
+
+impl Ipv4Config
+    # Whether `addr` is every station's: the limited broadcast, or our
+    # prefix's directed one. A /31 has none (RFC 3021: both its addresses
+    # are stations), nor does a /32.
+    pub fn is_broadcast(self: @Ipv4Config, addr: u32) -> bool
+        if addr == IPV4_BROADCAST
+            return true
+        let ours = match self.addr
+            Some(a) => a
+            None => return false
+        let host_bits = match self.netmask
+            Some(mask) => mask ^ IPV4_BROADCAST
+            None => return false
+        host_bits > 1 and addr == (ours | host_bits)
 
 # The three protocols the service handles.
 pub enum IpProto
@@ -74,6 +93,7 @@ pub enum Ipv4Drop
     Checksum                         # header checksum mismatch
     Fragment                         # MF set or a non-zero offset
     Destination                      # not ours, broadcast or the bootstrap
+    Source                           # a broadcast or a group address: nobody sends from one
     Protocol                         # not ICMP, TCP or UDP
 
 # A packet the service keeps. `body` runs from the end of the header to
@@ -115,6 +135,9 @@ pub fn ipv4_parse(packet: [u8], cfg: Ipv4Config) -> Result<Ipv4Rx, Ipv4Drop>
         None => ipv4_is_dhcp_bootstrap(protocol, body)
     if not admitted
         return Err(Ipv4Drop.Destination)
+    let src = endian_read_u32_be(packet, 12)
+    if cfg.is_broadcast(src) or ipv4_is_group(src)
+        return Err(Ipv4Drop.Source)
     var proto = IpProto.Udp
     if protocol == IPPROTO_ICMP
         proto = IpProto.Icmp
@@ -122,15 +145,15 @@ pub fn ipv4_parse(packet: [u8], cfg: Ipv4Config) -> Result<Ipv4Rx, Ipv4Drop>
         proto = IpProto.Tcp
     else if protocol != IPPROTO_UDP
         return Err(Ipv4Drop.Protocol)
-    Ok(Ipv4Rx { protocol: proto, src: endian_read_u32_be(packet, 12), dst: dst, ttl: packet[8], body: body })
+    Ok(Ipv4Rx { protocol: proto, src: src, dst: dst, ttl: packet[8], body: body })
 
 # Our address, the limited broadcast, or our prefix's directed broadcast.
 fn ipv4_is_ours(cfg: Ipv4Config, ours: u32, dst: u32) -> bool
-    if dst == ours or dst == IPV4_BROADCAST
-        return true
-    match cfg.netmask
-        Some(mask) => mask != IPV4_BROADCAST and dst == (ours | (mask ^ IPV4_BROADCAST))
-        None => false
+    dst == ours or cfg.is_broadcast(dst)
+
+# Whether `addr` is a multicast group's.
+pub fn ipv4_is_group(addr: u32) -> bool
+    (addr & IPV4_GROUP_MASK) == IPV4_GROUP_PREFIX
 
 # UDP from port 67 to port 68: the only IPv4 an unconfigured service
 # admits, whatever its destination. The transaction id is the DHCP

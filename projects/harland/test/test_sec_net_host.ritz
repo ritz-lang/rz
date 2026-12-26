@@ -8,9 +8,10 @@
 # asserts the refusal: nothing is written to answer with.
 
 import driver_abi.link { NetInfo }
-import net.host { Heard, Host }
-import netstack.ethernet { MacAddr }
-import netstack.icmp { icmp_echo_request_frame_write }
+import net.host { Heard, Host, Ping }
+import netstack.arp { ARP_BROADCAST_MAC, arp_reply_write, arp_request_write }
+import netstack.ethernet { MacAddr, eth_header_write, EtherType }
+import netstack.icmp { icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.ipv4 { Ipv4Config, IPV4_BROADCAST }
 import netstack.testlan { GUEST_MAC, PEER_MAC, guest_link }
 
@@ -100,4 +101,94 @@ fn test_echo_request_refuses_our_own_address_as_its_source() -> i32
     var h: Host
     leased(@&h)
     assert ignored(h.receive(ping_from(OURS), @g_out, 0)), "no reply to ourselves"
+    0
+
+const ALL_HOSTS_MAC: MacAddr = [0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]
+const HOST_PING_ID: u16 = 1
+
+fn peer_link() -> NetInfo
+    NetInfo { mac: PEER_MAC, link_up: 1, device_type: 1, mtu: 1500 }
+
+# A link whose own MAC is the broadcast address: what a forged ARP sender
+# field is written from.
+fn broadcast_link() -> NetInfo
+    NetInfo { mac: ARP_BROADCAST_MAC, link_up: 1, device_type: 1, mtu: 1500 }
+
+# `f`, an ARP frame to the guest, with PEER_MAC as its Ethernet source.
+[[test_helper]]
+fn from_peer(f: [u8], n: i64) -> [u8]
+    assert eth_header_write(f, GUEST_MAC, PEER_MAC, EtherType.Arp).is_ok(), "the header fits"
+    f[0..n]
+
+# An ARP request for our address whose sender hardware field is ff:ff:ff:ff:ff:ff.
+[[test]]
+fn test_arp_request_refuses_the_broadcast_mac_as_its_sender() -> i32
+    var h: Host
+    leased(@&h)
+    let f: [u8] = @g_rx
+    match arp_request_write(f, broadcast_link(), GATEWAY, OURS)
+        Ok(n) =>
+            assert ignored(h.receive(from_peer(f, n), @g_out, 0)), "no reply is broadcast for it"
+        Err(_) =>
+            assert false, "the request fits its buffer"
+    0
+
+# The awaited ARP reply for the gateway, naming ff:ff:ff:ff:ff:ff as its MAC.
+[[test]]
+fn test_arp_reply_refuses_the_broadcast_mac_as_the_gateway() -> i32
+    var h: Host
+    leased(@&h)
+    match h.ping(GATEWAY, @g_out, 0)
+        Ping.Ask(_) => pass
+        _ =>
+            assert false, "the gateway is asked for"
+    let f: [u8] = @g_rx
+    match arp_reply_write(f, broadcast_link(), GATEWAY, GUEST_MAC, OURS)
+        Ok(n) => h.receive(from_peer(f, n), @g_out, 0)
+        Err(_) =>
+            assert false, "the reply fits its buffer"
+    match h.ping(GATEWAY, @g_out, 1)
+        Ping.Waiting => pass
+        _ =>
+            assert false, "the gateway is still unresolved, not every station"
+    0
+
+# An echo request to the subnet's broadcast address, sent to `dst_mac`.
+[[test_helper]]
+fn directed_broadcast_ping(dst_mac: MacAddr) -> [u8]
+    let f: [u8] = @g_rx
+    let body: [u8] = @g_body
+    let sent = icmp_echo_request_frame_write(
+        f, peer_link(), dst_mac, GATEWAY, SUBNET_BROADCAST, PING_ID, PING_SEQ, body[0..BODY_LEN]
+    )
+    match sent
+        Ok(n) => f[0..n]
+        Err(_) =>
+            assert false, "the request fits its buffer"
+            f[0..0]
+
+# One frame to the all-hosts group MAC that every station would answer.
+[[test]]
+fn test_echo_request_refuses_the_subnet_broadcast_as_its_destination() -> i32
+    var h: Host
+    leased(@&h)
+    let group: Heard = h.receive(directed_broadcast_ping(ALL_HOSTS_MAC), @g_out, 0)
+    assert ignored(group), "no reply to a ping of 10.0.2.255"
+    0
+
+# An echo reply to a host that has sent no ping.
+[[test]]
+fn test_echo_reply_refuses_an_answer_to_no_ping() -> i32
+    var h: Host
+    leased(@&h)
+    let f: [u8] = @g_rx
+    let body: [u8] = @g_body
+    let sent = icmp_echo_reply_frame_write(
+        f, peer_link(), GUEST_MAC, GATEWAY, OURS, HOST_PING_ID, PING_SEQ, body[0..BODY_LEN]
+    )
+    match sent
+        Ok(n) => h.receive(f[0..n], @g_out, 0)
+        Err(_) =>
+            assert false, "the reply fits its buffer"
+    assert h.distinct_replies() == 0, "nothing was asked, so nothing was answered"
     0
