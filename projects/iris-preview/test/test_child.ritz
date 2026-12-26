@@ -1,0 +1,107 @@
+# A preview program run as a child: its answers, its death, its silence and
+# a build that fails, with stand-in programs for the preview and for rz.
+import ritzlib.fs { chmod, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import iris_preview.child { ProcessPreview, Recipe }
+import iris_preview.live { Preview, PreviewError }
+
+# A preview whose program is `program` run with `args`, built by `rz`.
+fn preview(rz: StrView, program: StrView, args: [StrView], answer_ms: i64) -> ProcessPreview
+    var serve: Vec<String> = vec_new<String>()
+    for a in args
+        serve.push(string_from(a))
+    let recipe: Recipe = Recipe {
+        rz: string_from(rz), package: string_from("demo"), program: string_from(program), serve: serve
+    }
+    ProcessPreview.new(recipe, answer_ms)
+
+# The permissions of a script anyone may run: rwxr-xr-x.
+const RUNNABLE: i32 = 0x1ED
+
+# A shell script under $TMPDIR whose body is `body`; the caller removes it.
+fn script(prefix: StrView, body: StrView) -> String
+    let path: String = sandbox_path(prefix, ".sh")
+    var text: String = String.new()
+    format_into(@&text, "#!/bin/sh\n{body}")
+    let _written = write_file(path.as_view(), text.as_view())
+    let _mode = chmod(path.as_view(), RUNNABLE)
+    path
+
+[[test_helper]]
+fn started(p: @&ProcessPreview)
+    match p.start()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the program starts"
+
+[[test]]
+fn test_child_answers_a_line_with_a_line() -> i32
+    let p_args: [StrView] = ["-u"]
+    var p: ProcessPreview = preview("/bin/true", "/bin/cat", p_args, 5000)
+    started(@&p)
+    match p.ask("{\"ok\": true}")
+        Ok(answer) =>
+            assert answer.eq("{\"ok\": true}"), "the line it wrote"
+        Err(_) =>
+            assert false, "an answer"
+    match p.ask("second")
+        Ok(answer) =>
+            assert answer.eq("second"), "and the next"
+        Err(_) =>
+            assert false, "a second answer"
+    p.stop()
+    0
+
+[[test]]
+fn test_child_that_dies_says_how_and_what_it_wrote() -> i32
+    let program: String = script("iris-child-dies", "read line\necho oops >&2\nexit 3\n")
+    let args: [StrView] = ["-"]
+    var p: ProcessPreview = preview("/bin/true", program.as_view(), args, 5000)
+    started(@&p)
+    let answer: Result<String, PreviewError> = p.ask("{}")
+    let _gone = unlink(program.as_view())
+    match answer
+        Ok(_) =>
+            assert false, "a dead program answers nothing"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.eq("the preview died:\nexited with status 3\noops\n"), "its status and its stderr"
+    0
+
+[[test]]
+fn test_child_that_answers_nothing_in_time_is_stalled() -> i32
+    let p_args: [StrView] = ["5"]
+    var p: ProcessPreview = preview("/bin/true", "/bin/sleep", p_args, 200)
+    started(@&p)
+    match p.ask("{}")
+        Ok(_) =>
+            assert false, "no answer"
+        Err(e) =>
+            assert e.describe().eq("the preview stopped answering"), "stalled"
+    match p.ask("{}")
+        Ok(_) =>
+            assert false, "it was stopped"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_child_a_build_that_fails_gives_what_it_printed() -> i32
+    let rz: String = script("iris-child-rz", "echo \"compiling $2\"\necho \"app.ritz:3:5: error\" >&2\nexit 1\n")
+    let p_args: [StrView] = ["-u"]
+    var p: ProcessPreview = preview(rz.as_view(), "/bin/cat", p_args, 5000)
+    let built: Result<(), PreviewError> = p.build()
+    let _gone = unlink(rz.as_view())
+    match built
+        Ok(_) =>
+            assert false, "the build exits 1"
+        Err(e) =>
+            assert e.describe().eq("the build failed:\ncompiling demo\napp.ritz:3:5: error\n"), "everything it printed"
+    let good_args: [StrView] = ["-u"]
+    var good: ProcessPreview = preview("/bin/true", "/bin/cat", good_args, 5000)
+    assert good.build().is_ok(), "a build that exits 0 worked"
+    0

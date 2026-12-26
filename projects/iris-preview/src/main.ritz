@@ -1,0 +1,82 @@
+# iris-preview: keeps a package's preview live in a browser tab: it
+# rebuilds on a save, restarts the preview and replays what the user did.
+#
+#   iris-preview PACKAGE [--scene NAME] [--size WxH] [--scale N] [--port N]
+import ritzlib.argspec { ArgSpec }
+import ritzlib.errno { Errno }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.path { current_dir }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris_preview.child { ANSWER_MS, ProcessPreview }
+import iris_preview.cli { Asked, CliError, Supervise, parse_supervise, supervise_spec }
+import iris_preview.live { Live }
+import iris_preview.page { Gate }
+import iris_preview.server { Server }
+import iris_preview.watch { Sources, package_sources_of }
+
+const EXIT_FAILED: i32 = 1
+const LOOPBACK: StrView = "127.0.0.1"
+const BACKLOG: i32 = 16
+
+pub fn main(args: Span<StrView>) -> i32
+    let spec: ArgSpec = supervise_spec()
+    let asked: Supervise = match parse_supervise(@spec, args[1..args.len])
+        Ok(a) =>
+            match a
+                Help =>
+                    spec.print_help()
+                    return 0
+                Run(s) => s
+        Err(e) =>
+            return refuse(@spec, @e)
+    let root: String = match current_dir()
+        Ok(dir) => dir
+        Err(e) => return failed("the current directory", e)
+    let sources: Sources = match package_sources_of(asked.package_dir(root.as_view()).as_view())
+        Ok(s) => s
+        Err(e) =>
+            eprint("iris-preview: {e.describe().as_view()}; run it from the workspace root\n")
+            return EXIT_FAILED
+    var listener: Socket = match listen(asked.port)
+        Ok(s) => s
+        Err(e) => return failed("listening on 127.0.0.1", e)
+    let port: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(e) => return failed("the port", e)
+    let gate: Gate = match Gate.new(port as i64)
+        Ok(g) => g
+        Err(e) => return failed("a token", e)
+    let preview: ProcessPreview = ProcessPreview.new(asked.recipe(root.as_view()), ANSWER_MS)
+    var live: Live<ProcessPreview> = Live.new(preview)
+    eprint("iris-preview: building {asked.package}-preview\n")
+    live.reload()
+    match live.problem()
+        Some(p) => eprint("iris-preview: {p.describe().as_view()}\n")
+        None => pass
+    print("{gate.url().as_view()}\n")
+    var server: Server<ProcessPreview> = Server.new(live, sources, listener, gate)
+    failed("serving the page", server.run())
+
+fn listen(port: i64) -> Result<Socket, Errno>
+    var sock: Socket = socket_tcp()?
+    sock.set_reuseaddr()?
+    sock.bind(LOOPBACK, port as i32)?
+    sock.listen(BACKLOG)?
+    Ok(sock)
+
+fn refuse(spec: @ArgSpec, e: @CliError) -> i32
+    match e.describe()
+        Some(why) =>
+            eprint("iris-preview: {why}\n")
+            EXIT_FAILED
+        None =>
+            match *e
+                Args(a) => spec.usage_error(@a)
+                _ => EXIT_FAILED
+
+fn failed(what: StrView, e: Errno) -> i32
+    eprint("iris-preview: {what}: {e.message()}\n")
+    EXIT_FAILED

@@ -755,9 +755,11 @@ can be imported together.
 
 ## 14. The live loop
 
-Status: **V0 is built: a scene to a PNG, headless** (`projects/iris-preview`,
-`jamz-preview`, `calc-preview`). The rest is designed (2026-12-25), not built.
-The build cards are in §14.9.
+Status: **V0 and V1 are built**: a scene to a PNG, headless
+(`projects/iris-preview`, `jamz-preview`, `calc-preview`), and `iris-preview
+PACKAGE`, which keeps the app live in a browser tab across saves by replaying
+the input log. The rest is designed (2026-12-25), not built. The build cards
+are in §14.9.
 
 The loop is: a person or an agent edits a `.ritz` view, and sees the real app
 redrawn, where they left it, within two seconds. V0 gives the redrawn app, in
@@ -813,7 +815,7 @@ Two things keep it there:
 A supervisor that runs `rz` itself saves the compiler check, 0.16 s. Beyond
 that, the time is ritz1's and rllvm's on the entry.
 
-The cost of `-O0` is a slower app: about 12 ms for each input, and five times
+The cost of `-O0` is a slower app: about 20 ms for each click, and five times
 as long for a first frame. That is enough to look at and click through, but
 the preview says nothing about an app's speed.
 
@@ -839,10 +841,10 @@ of a generic struct, `[Scene<A>]`, can't be written yet. An app that owns its
 pictures calls `run_preview_pictures`, one that draws canvases
 `run_preview_canvases`.
 
-With V1 a scene can also give `ticks`, the message that says time has passed;
+A scene is to give, later, `ticks`, the message that says time has passed;
 `answers`, what the app's own window does with a request such as jamz's file
-chooser; and `describe`, its State as text. A request with no `answers` is
-shown and does nothing.
+chooser; and `describe`, its State as text. V1 has none of them: a `wait`
+moves only the host's clock, and a request is shown and does nothing.
 
 `jamz-preview --scene playing --size 400x480 --scale 2 --png x.png` draws one
 scene; `--list` names them. A package's test draws every scene and compares it
@@ -892,8 +894,10 @@ replay, and a screenshot, comes out the same twice.
 | Swap the code in the process | It would save the link and the start, under 0.1 s of 2.3, and not the compile. It needs a dynamic loader and stable symbols for generic code, and a State whose layout changed is memory corruption. |
 | **Log the inputs** | Chosen. One vocabulary for every app, already `TestUi`'s, and no app code. |
 
-What it costs: about 12 ms an input at `-O0` (200 clicks on jamz took 2.4 s), so
-a log of a few dozen steps fits and one of hundreds doesn't. `reset` empties
+What it costs: about 20 ms of CPU a click at `-O0` (200 clicks on jamz took
+4.0 s of CPU, on a 12-core host at a load of 20), so a log of a few dozen steps
+fits and one of hundreds doesn't. Only the frame the supervisor asks for is
+drawn, and the supervisor, built optimised, makes its PNG. `reset` empties
 it. Replay also relies on `update` being pure: an app that reads a clock or a
 file by itself replays to a different State.
 
@@ -983,7 +987,7 @@ be met by §14.2's steps, this is the decision to reopen.
 | Id | Card | Needs |
 |---|---|---|
 | V0, built | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
-| V1 | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
+| V1, built | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
 | V2 | #7126: `iris.ui.check` | |
 | V3 | #7127: `iris-mcp` | V1, V2 |
 | V4 | #7128: derived `Debug` for enums, `Option`, `Vec` | |

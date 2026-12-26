@@ -1,0 +1,362 @@
+# live: the supervisor's core, which keeps a preview on show across edits
+# by rebuilding, restarting and replaying what the user did
+# (projects/iris/docs/DESIGN.md §14.4).
+#
+# On a save the preview is built and started again, and the input log is
+# replayed to it, so the app comes back in the state the user left it. A
+# build that fails, or a program that dies, leaves the last good frame up
+# with the reason beside it, and a build that fails leaves the old program
+# running. When a step of the log finds its node gone, the replay stops
+# there and says which step and why; the steps after it are kept, for an
+# edit that brings the node back, until the user acts again.
+import ritzlib.base64 { Alphabet, base64_decode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import imaging.png_encode { png_encode }
+import iris_preview.step { MAX_WAIT_MS, Step, step_from_json }
+
+# Why a preview has nothing to say.
+pub enum PreviewError
+    BuildFailed(String)         # what the compiler said
+    NotStarted(String)          # why the program did not start
+    Died(String)                # how it ended, and what it wrote to standard error
+    Stalled                     # it gave no answer in time
+    Garbled(String)             # an answer that is not one: the line
+
+impl PreviewError
+    # What happened, for the page to show.
+    pub fn describe(self: @PreviewError) -> String
+        var out: String = string_new()
+        match self
+            BuildFailed(said) => format_into(@&out, "the build failed:\n{said.as_view()}")
+            NotStarted(why) => format_into(@&out, "the preview did not start: {why.as_view()}")
+            Died(said) => format_into(@&out, "the preview died:\n{said.as_view()}")
+            Stalled => format_into(@&out, "the preview stopped answering")
+            Garbled(line) => format_into(@&out, "the preview answered nonsense: {line.as_view()}")
+        out
+
+# A package's preview program, as the supervisor builds and drives it.
+pub trait Preview
+    # Builds the program from the sources as they are now.
+    fn build(self: @&Self) -> Result<(), PreviewError>
+
+    # Starts the program last built, in place of any that runs.
+    fn start(self: @&Self) -> Result<(), PreviewError>
+
+    # Sends the running program one request line and gives its answer line.
+    fn ask(self: @&Self, line: StrView) -> Result<String, PreviewError>
+
+# The frame on show.
+pub struct Frame
+    png: Vec<u8>
+    width: i64                  # physical pixels
+    height: i64
+    scale: i64                  # physical pixels to a logical one
+
+# Where a replay stopped.
+pub struct Stop
+    step: i64                   # from 1
+    of: i64
+    why: String                 # the program's reason: `no button "Shuffle"`
+
+# Why the frame on show may not be the sources' as they are now.
+pub enum Problem
+    Failed(PreviewError)
+    Stopped(Stop)
+
+impl Problem
+    # One paragraph for the page: `stopped at step 7 of 12: no button "Shuffle"`.
+    pub fn describe(self: @Problem) -> String
+        match self
+            Failed(e) => e.describe()
+            Stopped(stop) =>
+                var out: String = string_new()
+                format_into(@&out, "stopped at step {stop.step} of {stop.of}: {stop.why.as_view()}")
+                out
+
+# Why an input was not taken.
+pub enum ActError
+    NotRunning                  # no program is up to take it
+    NotAnInput                  # a request the page may not send
+    Refused(String)             # the program's reason
+    Failed(PreviewError)        # the program failed while taking it
+
+impl ActError
+    # One line saying why.
+    pub fn describe(self: @ActError) -> String
+        match self
+            NotRunning => string_from("the preview is not running")
+            NotAnInput => string_from("not an input")
+            Refused(why) => why.clone()
+            Failed(e) => e.describe()
+
+# A preview kept live: its input log, its frame and what is wrong.
+pub struct Live<P>
+    preview: P
+    log: Vec<Step>
+    replayed: i64               # how many steps of the log the running program has had
+    running: bool
+    frame: Option<Frame>
+    problem: Option<Problem>
+    asked: Option<String>       # the request the app last made of its window
+    shown: i64                  # rises each time the frame, the problem or the log changes
+
+impl<P: Preview> Live<P>
+    # `preview` with an empty log, nothing built yet.
+    pub fn new(preview: P) -> Live<P>
+        Live {
+            preview: preview, log: vec_new<Step>(), replayed: 0, running: false,
+            frame: None, problem: None, asked: None, shown: 0
+        }
+
+    # The preview, as the supervisor has left it.
+    pub fn preview(self: @Live<P>) -> @P
+        @self.preview
+
+    # The preview, for its owner.
+    pub fn preview_mut(self: @&Live<P>) -> @&P
+        @&self.preview
+
+    # The frame on show, or None before the first.
+    pub fn frame(self: @Live<P>) -> Option<@Frame>
+        match @self.frame
+            Some(f) => Some(@f)
+            None => None
+
+    # Why the frame on show may not be the sources', or None when it is.
+    pub fn problem(self: @Live<P>) -> Option<@Problem>
+        match @self.problem
+            Some(p) => Some(@p)
+            None => None
+
+    # The request the app last made of its window, or None.
+    pub fn asked(self: @Live<P>) -> Option<StrView>
+        match @self.asked
+            Some(a) => Some(a.as_view())
+            None => None
+
+    # The input log, oldest first.
+    pub fn log(self: @Live<P>) -> [Step]
+        self.log[0..self.log.len()]
+
+    # How many steps of the log the running program has had.
+    pub fn replayed(self: @Live<P>) -> i64
+        self.replayed
+
+    # A number that rises each time there is something new to show.
+    pub fn shown(self: @Live<P>) -> i64
+        self.shown
+
+    # Builds the sources as they are and, when that works, restarts the
+    # preview and replays the log to it. A failed build leaves the running
+    # program, its frame and its log as they were.
+    pub fn reload(self: @&Live<P>)
+        match self.preview.build()
+            Ok(_) => self.restart()
+            Err(e) => self.fail(e, self.running)
+
+    # Empties the log and starts the scene again.
+    pub fn reset(self: @&Live<P>)
+        self.log.clear()
+        self.restart()
+
+    # Gives the running program the input `request`, a JSON object as the
+    # page sends it, and logs the step it made of it. With `after_ms` in it,
+    # the time since the input before passes first, so two clicks a second
+    # apart stay two clicks.
+    pub fn act(self: @&Live<P>, request: StrView) -> Result<(), ActError>
+        let input: Json = match json_parse(request)
+            Ok(j) => j
+            Err(_) => return Err(ActError.NotAnInput)
+        if not is_input(@input)
+            return Err(ActError.NotAnInput)
+        if not self.running
+            return Err(ActError.NotRunning)
+        self.forget_unreplayed()
+        let after: i64 = match input.get_field("after_ms")
+            Some(n) => n.get_number().unwrap_or(0)
+            None => 0
+        if 0 < after and is_pointer(@input)
+            self.take(Step.Wait(if after > MAX_WAIT_MS then MAX_WAIT_MS else after).to_json())?
+        let taken: Result<(), ActError> = self.take(input)
+        self.refresh()
+        taken
+
+    # Sends `request` and logs the step the program made of it.
+    fn take(self: @&Live<P>, request: Json) -> Result<(), ActError>
+        let line: String = request.to_string()
+        let answer: Json = match self.ask(line.as_view())
+            Ok(a) => a
+            Err(e) =>
+                self.fail(e, false)
+                return Err(ActError.Failed(self.failure()))
+        match refusal(@answer)
+            Some(why) => return Err(ActError.Refused(why))
+            None => pass
+        match answer.get_field("step")
+            Some(made) =>
+                match step_from_json(made)
+                    Ok(step) => self.keep(step)
+                    Err(_) =>
+                        self.fail(PreviewError.Garbled(line), false)
+                        return Err(ActError.Failed(self.failure()))
+            None => pass
+        self.shown += 1
+        Ok(())
+
+    # Logs `step`, which the running program has had. A wait after a wait
+    # joins it: the clock moved by both either way.
+    fn keep(self: @&Live<P>, step: Step)
+        let n: i64 = self.log.len()
+        if n > 0
+            match joined_wait(@self.log[n - 1], @step)
+                Some(ms) =>
+                    self.log.truncate(n - 1)
+                    self.log.push(Step.Wait(ms))
+                    return
+                None => pass
+        self.log.push(step)
+        self.replayed += 1
+
+    # Starts the preview afresh and replays the log to it.
+    fn restart(self: @&Live<P>)
+        self.running = false
+        self.replayed = 0
+        match self.preview.start()
+            Ok(_) => pass
+            Err(e) => return self.fail(e, false)
+        self.running = true
+        self.problem = None
+        self.asked = None
+        for i in 0..self.log.len()
+            let line: String = self.log[i].to_json().to_string()
+            let answer: Json = match self.ask(line.as_view())
+                Ok(a) => a
+                Err(e) => return self.fail(e, false)
+            match refusal(@answer)
+                Some(why) =>
+                    self.problem = Some(Problem.Stopped(Stop {
+                        step: i + 1, of: self.log.len(), why: why
+                    }))
+                    break
+                None => self.replayed = i + 1
+        self.refresh()
+
+    # Takes the frame on show from the program.
+    fn refresh(self: @&Live<P>)
+        if not self.running
+            return
+        let answer: Json = match self.ask("{\"do\": \"frame\"}")
+            Ok(a) => a
+            Err(e) => return self.fail(e, false)
+        match frame_of(@answer)
+            Some(f) => self.frame = Some(f)
+            None => pass
+        self.shown += 1
+
+    # The answer to `line`, with the request the app made noted.
+    fn ask(self: @&Live<P>, line: StrView) -> Result<Json, PreviewError>
+        let said: String = self.preview.ask(line)?
+        let answer: Json = match json_parse(said.as_view())
+            Ok(j) => j
+            Err(_) => return Err(PreviewError.Garbled(said))
+        match answer.string_field("asked")
+            Some(a) => self.asked = Some(string_from(a))
+            None => pass
+        Ok(answer)
+
+    # After a stopped replay, the steps the running program never had go
+    # once the user acts on what it shows instead.
+    fn forget_unreplayed(self: @&Live<P>)
+        match @self.problem
+            Some(p) =>
+                match p
+                    Stopped(_) =>
+                        self.log.truncate(self.replayed)
+                        self.problem = None
+                    Failed(_) => pass
+            None => pass
+
+    fn fail(self: @&Live<P>, e: PreviewError, still_running: bool)
+        self.running = still_running
+        self.problem = Some(Problem.Failed(e))
+        self.shown += 1
+
+    # A copy of the failure just recorded.
+    fn failure(self: @Live<P>) -> PreviewError
+        match @self.problem
+            Some(p) =>
+                match p
+                    Failed(e) => copy_error(@e)
+                    Stopped(_) => unreachable("a failure was just recorded")
+            None => unreachable("a failure was just recorded")
+
+# The one wait `first` and then `second` make, when both are waits that
+# fit in one; None otherwise.
+fn joined_wait(first: @Step, second: @Step) -> Option<i64>
+    let a: i64 = waited_ms(first)?
+    let b: i64 = waited_ms(second)?
+    if a + b <= MAX_WAIT_MS then Some(a + b) else None
+
+fn waited_ms(step: @Step) -> Option<i64>
+    match step
+        Wait(ms) => Some(ms)
+        _ => None
+
+fn copy_error(e: @PreviewError) -> PreviewError
+    match e
+        BuildFailed(s) => PreviewError.BuildFailed(s.clone())
+        NotStarted(s) => PreviewError.NotStarted(s.clone())
+        Died(s) => PreviewError.Died(s.clone())
+        Stalled => PreviewError.Stalled
+        Garbled(s) => PreviewError.Garbled(s.clone())
+
+# The program's reason when `answer` is a refusal, or None when it is not.
+fn refusal(answer: @Json) -> Option<String>
+    let ok: bool = match answer.get_field("ok")
+        Some(v) => v.get_bool().unwrap_or(false)
+        None => false
+    if ok
+        return None
+    Some(string_from(answer.string_field("error").unwrap_or("refused, with no reason")))
+
+# The frame in a `frame` answer, or None when it has none.
+fn frame_of(answer: @Json) -> Option<Frame>
+    if refusal(answer).is_some()
+        return None
+    let text: StrView = answer.string_field("rgba")?
+    let pixels: Vec<u8> = match base64_decode(text, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) => return None
+    let width: i64 = number_field(answer, "width")?
+    let height: i64 = number_field(answer, "height")?
+    let scale: i64 = number_field(answer, "scale")?
+    let image: Image = match Image.with_pixels(width, height, pixels)
+        Ok(i) => i
+        Err(_) => return None
+    let png: Vec<u8> = match png_encode(@image)
+        Ok(bytes) => bytes
+        Err(_) => return None
+    Some(Frame { png: png, width: width, height: height, scale: scale })
+
+fn number_field(json: @Json, field: StrView) -> Option<i64>
+    let value: @Json = json.get_field(field)?
+    value.get_number()
+
+# The requests a page may send: a step, or a point to click, drag or wheel.
+fn is_input(request: @Json) -> bool
+    match request.string_field("do").unwrap_or("")
+        "click" | "drag" | "wheel" | "press" | "type" | "resize" | "wait" => true
+        "click_at" | "drag_at" | "wheel_at" => true
+        _ => false
+
+fn is_pointer(request: @Json) -> bool
+    match request.string_field("do").unwrap_or("")
+        "click" | "drag" | "wheel" | "click_at" | "drag_at" | "wheel_at" => true
+        _ => false

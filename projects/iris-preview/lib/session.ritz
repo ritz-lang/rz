@@ -1,0 +1,431 @@
+# session: a preview driven by its supervisor, one JSON line in and one
+# out (projects/iris/docs/DESIGN.md §14.4).
+#
+# A request is a step of the input log (`iris_preview.step`); a point on
+# the surface to click, drag or wheel, which the session names by the node
+# under it and answers with the step it made of it; `frame`, the frame on
+# show, as RGBA rows; or `tree`, the accessibility tree. Every answer is an
+# object with `ok`, and an `error` when it is false. A pointer step goes
+# through the display as a desktop's would; a key goes in after the
+# keyboard layout, since a log names keys, not key codes.
+#
+# The clock stands still and moves only by a `wait`. A request is carried
+# out in three steps: `begin` queues what it asks, `settle` gives the app
+# its events, and `answer` says what came of it. Drawing is the caller's,
+# as each host shape draws its own way, and only a `frame` needs it.
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.math.round { round }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import imaging.image { Image }
+import iris.core.text { AngeloFace }
+import iris.core.theme { Theme }
+import iris.ui.app { App, AppCanvas, AppImages, Request }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.ui { UiNode }
+import iris_preview.args { MAX_SIDE, View }
+import iris_preview.display { PreviewDisplay }
+import iris_preview.lines { Lines }
+import iris_preview.step { MAX_NOTCHES, Offset, Step, Target, step_from_json }
+import prism.apphost.run {
+    Host, HostStep, present_canvases, present_pictures, start_canvases, start_pictures
+}
+import prism.term.display { DisplayEvent, PointerButtons, PointerInput, PointerSample }
+import prism.types.rect { Size }
+
+# The longest request line a session reads, in bytes.
+pub const MAX_REQUEST: i64 = 1048576
+
+const READ_CHUNK: i64 = 4096
+
+# What a request came to, before the host's turn.
+pub enum Turn
+    Acted(Step)                 # carried out: the step as a log keeps it
+    Frame
+    Tree
+    Refused(String)             # why not
+
+impl Turn
+    # True for the request that needs the frame drawn first.
+    pub fn draws(self: @Turn) -> bool
+        match self
+            Frame => true
+            Acted(_) => false
+            Refused(_) => false
+            Tree => false
+
+# An app under a host on a display in memory, and the time it is.
+pub struct Session<A, M>
+    host: Host<A, M, PreviewDisplay, AngeloFace>
+    now_ms: i64
+
+impl<A: App<M>, M> Session<A, M>
+    # `app` under a host not yet started, drawn with `face` in `theme`.
+    pub fn new(app: A, theme: Theme, face: AngeloFace) -> Session<A, M>
+        Session { host: Host.new(app, PreviewDisplay.new(), face, theme), now_ms: 0 }
+
+    # The host, as the turns have left it.
+    pub fn host(self: @Session<A, M>) -> @Host<A, M, PreviewDisplay, AngeloFace>
+        @self.host
+
+    # The host, for its turn.
+    pub fn host_mut(self: @&Session<A, M>) -> @&Host<A, M, PreviewDisplay, AngeloFace>
+        @&self.host
+
+    # The time it is, in milliseconds: the waits so far.
+    pub fn now(self: @Session<A, M>) -> i64
+        self.now_ms
+
+    # Gives the app the window `view` describes, or the size its hint
+    # prefers, and lays it out there, so the first request finds its nodes
+    # where they show. The frame waits for a `present`.
+    pub fn place(self: @&Session<A, M>, view: View) -> HostStep
+        let size: Size = window_size(self.host.display(), view)
+        self.host.display_mut().configure(size, view.scale as u32)
+        self.settle()
+
+    # Serves the plain app on `requests` and `answers` until the requests end
+    # or the app closes: maps it in the window `view` describes, then a line
+    # in, its events, a line out. Only a `frame` request draws: the inputs
+    # between two of them change the app, and the frame shows the lot. Err
+    # when an answer can't be written.
+    pub fn serve(
+        self: @&Session<A, M>, view: View, requests: @Fd, answers: @Fd
+    ) -> Result<(), Errno>
+        let _started: HostStep = self.host.start()
+        match self.place(view)
+            HostStep.Exit => return Ok(())
+            HostStep.Continue => pass
+        var lines: Lines = Lines.new(MAX_REQUEST)
+        loop
+            let turn: Turn = match next_request(@&lines, requests)
+                Some(line) => self.begin(line.as_view())
+                None => return Ok(())
+            match self.settle()
+                HostStep.Exit => return Ok(())
+                HostStep.Continue => pass
+            if turn.draws()
+                let _drawn: HostStep = self.host.present()
+            send(answers, self.answer(turn))?
+
+    # Gives the app every event the request queued, drawing nothing: the
+    # frame waits for a `present`.
+    pub fn settle(self: @&Session<A, M>) -> HostStep
+        loop
+            match self.host.poll()
+                Some(event) =>
+                    match self.host.apply(event, self.now_ms)
+                        HostStep.Exit => return HostStep.Exit
+                        HostStep.Continue => pass
+                None => return HostStep.Continue
+
+    # Reads the request `line` and does what it asks, but for the host's turn.
+    pub fn begin(self: @&Session<A, M>, line: StrView) -> Turn
+        let request: Json = match json_parse(line)
+            Ok(j) => j
+            Err(e) => return refused(e.message())
+        let verb: StrView = request.string_field("do").unwrap_or("")
+        let step: Step = match verb
+            "frame" => return Turn.Frame
+            "tree" => return Turn.Tree
+            "click_at" | "drag_at" | "wheel_at" =>
+                match self.pointed(verb, @request)
+                    Ok(s) => s
+                    Err(why) => return Turn.Refused(why)
+            _ =>
+                match step_from_json(@request)
+                    Ok(s) => s
+                    Err(e) => return Turn.Refused(e.describe())
+        match self.carry_out(@step)
+            Ok(_) => Turn.Acted(step)
+            Err(why) => Turn.Refused(why)
+
+    # What came of `turn`, as the line the supervisor reads.
+    pub fn answer(self: @&Session<A, M>, turn: Turn) -> String
+        var out: Json = Json.Object(vec_new<JsonMember>())
+        match turn
+            Acted(step) =>
+                put(@&out, "ok", Json.Bool(true))
+                put(@&out, "step", step.to_json())
+            Frame =>
+                match self.host.display().frame()
+                    Some(image) => put_frame(@&out, @image, self.host.scale() as i64)
+                    None => put_error(@&out, "no frame has been drawn")
+            Tree =>
+                put(@&out, "ok", Json.Bool(true))
+                put(@&out, "tree", Json.Str(self.host.describe()))
+            Refused(why) => put_error(@&out, why.as_view())
+        match self.host.take_request()
+            Some(request) => put(@&out, "asked", Json.Str(asked_text(@request)))
+            None => pass
+        out.to_string()
+
+    # The step a click, drag or wheel at a point of the surface makes: its
+    # node is the top-most one there that takes the pointer.
+    fn pointed(self: @Session<A, M>, verb: StrView, request: @Json) -> Result<Step, String>
+        let x: i64 = coordinate(request, "x")?
+        let y: i64 = coordinate(request, "y")?
+        let node: UiNode = match self.host.ui().hit_test(x as f32, y as f32)
+            Some(n) => n
+            None => return Err(string_from("nothing there takes the pointer"))
+        let target: Target = self.target_of(node, x, y)
+        match verb
+            "click_at" => Ok(Step.Click(target))
+            "drag_at" =>
+                let to_x: i64 = coordinate(request, "to_x")?
+                let to_y: i64 = coordinate(request, "to_y")?
+                let from: Offset = target.at
+                Ok(Step.Drag {
+                    target: target, to: Offset { x: from.x + to_x - x, y: from.y + to_y - y }
+                })
+            _ =>
+                let notches: i64 = number_in(request, "notches").unwrap_or(0)
+                if not (0 - MAX_NOTCHES <= notches <= MAX_NOTCHES) or notches == 0
+                    return Err(string_from("`notches` is 1 to 1000 either way"))
+                Ok(Step.Wheel { target: target, notches: notches })
+
+    # `node` as a log names it, the point (`x`, `y`) taken from its top-left.
+    fn target_of(self: @Session<A, M>, node: UiNode, x: i64, y: i64) -> Target
+        let role: Role = self.host.ui().role(node)
+        let name: StrView = self.host.ui().name(node)
+        let r = self.host.ui().bounds(node)       # iris's Rect; prism's Size is in scope
+        var nth: i64 = 0
+        for i in 0..self.host.ui().count(role)
+            match self.host.ui().nth(role, i)
+                Some(twin) =>
+                    if twin.index == node.index
+                        break
+                    if self.host.ui().name(twin).eq(name)
+                        nth += 1
+                None => break
+        Target {
+            role: role,
+            name: string_from(name),
+            nth: nth,
+            at: Offset { x: x - round(r.x as f64) as i64, y: y - round(r.y as f64) as i64 }
+        }
+
+    # Does `step`, but for the turn that shows what it did. Err names what
+    # stopped it: the node it wants is not on show.
+    fn carry_out(self: @&Session<A, M>, step: @Step) -> Result<(), String>
+        match step
+            Click(t) =>
+                let at: Spot = self.spot(@t, t.at)?
+                self.pointer(at, false, 0)
+                self.pointer(at, true, 0)
+                self.pointer(at, false, 0)
+            Drag { target, to } =>
+                let from: Spot = self.spot(@target, target.at)?
+                let end: Spot = self.spot(@target, to)?
+                self.pointer(from, false, 0)
+                self.pointer(from, true, 0)
+                self.pointer(end, true, 0)
+                self.pointer(end, false, 0)
+            Wheel { target, notches } =>
+                let at: Spot = self.spot(@target, target.at)?
+                self.pointer(at, false, 0 - notches)
+            Press(key) =>
+                let _pressed: HostStep = self.host.press(key)
+            Type(text) =>
+                let bytes: [u8] = text.as_view().as_bytes()
+                var i: i64 = 0
+                while i < bytes.len
+                    let unit: Utf8Unit = utf8_unit_at(bytes, i)
+                    i += unit.len
+                    let _typed: HostStep = self.host.press(Key.Char(unit.cp))
+            Resize { width, height, scale } =>
+                let size: Size = Size.new((width * scale) as u32, (height * scale) as u32)
+                self.host.display_mut().configure(size, scale as u32)
+            Wait(ms) =>
+                self.now_ms += ms
+        Ok(())
+
+    # Where `at`, from the top-left of `t`'s node, is in physical pixels.
+    # Err when no node has `t`'s role and name.
+    fn spot(self: @Session<A, M>, t: @Target, at: Offset) -> Result<Spot, String>
+        let node: UiNode = match self.find(t)
+            Some(n) => n
+            None => return Err(missing(t))
+        let r = self.host.ui().bounds(node)       # iris's Rect; prism's Size is in scope
+        let scale: f32 = self.host.ui().scale()
+        Ok(Spot {
+            x: round(((r.x + at.x as f32) * scale) as f64) as i64,
+            y: round(((r.y + at.y as f32) * scale) as f64) as i64
+        })
+
+    # The `t.nth` node with `t`'s role and name, or None.
+    fn find(self: @Session<A, M>, t: @Target) -> Option<UiNode>
+        var seen: i64 = 0
+        for i in 0..self.host.ui().count(t.role)
+            let node: UiNode = self.host.ui().nth(t.role, i)?
+            if self.host.ui().name(node).eq(t.name.as_view())
+                if seen == t.nth
+                    return Some(node)
+                seen += 1
+        None
+
+    # Queues a pointer sample at `at`, the left button held or not, the
+    # wheel turned `axis` notches as the display counts them.
+    fn pointer(self: @&Session<A, M>, at: Spot, held: bool, axis: i64)
+        let size: Size = self.host.size()
+        let inside: bool = 0 <= at.x < size.width as i64 and 0 <= at.y < size.height as i64
+        let sample: PointerSample = PointerSample {
+            x: at.x, y: at.y, inside: inside,
+            buttons: PointerButtons { left: held, right: false, middle: false },
+            axis: axis as i32,
+        }
+        self.host.display_mut().push(DisplayEvent.Pointer(PointerInput.Sample(sample)))
+
+# A point of the surface in physical pixels.
+struct Spot
+    x: i64
+    y: i64
+
+# `no button "Shuffle"`, with `#n` for a twin after the first.
+fn missing(t: @Target) -> String
+    var out: String = string_new()
+    format_into(@&out, "no {t.role.describe()} \"{t.name.as_view()}\"")
+    if t.nth > 0
+        format_into(@&out, " #{t.nth + 1}")
+    out
+
+fn refused(why: StrView) -> Turn
+    Turn.Refused(string_from(why))
+
+# The number in `field`, a point of the surface in logical pixels.
+fn coordinate(request: @Json, field: StrView) -> Result<i64, String>
+    match number_in(request, field)
+        Some(n) =>
+            if 0 <= n <= MAX_SIDE
+                return Ok(n)
+        None => pass
+    var why: String = string_new()
+    format_into(@&why, "`{field}` is 0 to {MAX_SIDE}")
+    Err(why)
+
+fn number_in(request: @Json, field: StrView) -> Option<i64>
+    let value: @Json = request.get_field(field)?
+    value.get_number()
+
+# The size of the window `view` asks for in physical pixels, or the one the
+# app's hint prefers, each side held to MAX_SIDE.
+pub fn window_size(display: @PreviewDisplay, view: View) -> Size
+    let width: i64 = match view.size
+        Some(s) => s.width
+        None => hinted(display, true)
+    let height: i64 = match view.size
+        Some(s) => s.height
+        None => hinted(display, false)
+    Size.new((width * view.scale) as u32, (height * view.scale) as u32)
+
+# The window of an app that asks for no size, in logical pixels.
+const PLAIN_WIDTH: i64 = 640
+const PLAIN_HEIGHT: i64 = 480
+
+# One side of the size the app's hint prefers, or the plain window's.
+fn hinted(display: @PreviewDisplay, across: bool) -> i64
+    let plain: i64 = if across then PLAIN_WIDTH else PLAIN_HEIGHT
+    let asked: i64 = match display.size_hint()
+        Some(hint) =>
+            let size: Size = hint.preferred()
+            if across then size.width as i64 else size.height as i64
+        None => 0
+    if asked == 0
+        return plain
+    if asked > MAX_SIDE then MAX_SIDE else asked
+
+fn asked_text(request: @Request) -> String
+    var out: String = string_new()
+    format_into(@&out, "{request.action()} {request.target()}")
+    out
+
+fn put(out: @&Json, key: StrView, value: Json)
+    let _set: bool = out.set_field(key, value)
+
+fn put_error(out: @&Json, why: StrView)
+    put(out, "ok", Json.Bool(false))
+    put(out, "error", Json.Str(string_from(why)))
+
+# The frame's pixels, straight RGBA rows in base64: the supervisor, built
+# optimised, makes the PNG faster than an unoptimised preview could.
+fn put_frame(out: @&Json, image: @Image, scale: i64)
+    put(out, "ok", Json.Bool(true))
+    put(out, "width", Json.Number(image.width))
+    put(out, "height", Json.Number(image.height))
+    put(out, "scale", Json.Number(scale))
+    put(out, "rgba", Json.Str(base64_encode(span_from_vec(@image.pixels), Alphabet.Standard)))
+
+# standard-exempt: free-fn-method: an impl's AppImages bound would bind every Session (§11.5)
+# `Session.serve` for an app that owns the pictures it shows.
+pub fn serve_pictures<A: App<M> + AppImages, M>(
+    session: @&Session<A, M>, view: View, requests: @Fd, answers: @Fd
+) -> Result<(), Errno>
+    let _started: HostStep = start_pictures(session.host_mut())
+    match session.place(view)
+        HostStep.Exit => return Ok(())
+        HostStep.Continue => pass
+    var lines: Lines = Lines.new(MAX_REQUEST)
+    loop
+        let turn: Turn = match next_request(@&lines, requests)
+            Some(line) => session.begin(line.as_view())
+            None => return Ok(())
+        match session.settle()
+            HostStep.Exit => return Ok(())
+            HostStep.Continue => pass
+        if turn.draws()
+            let _drawn: HostStep = present_pictures(session.host_mut())
+        send(answers, session.answer(turn))?
+
+# standard-exempt: free-fn-method: an impl's AppCanvas bound would bind every Session (§11.5)
+# `Session.serve` for an app that draws canvases.
+pub fn serve_canvases<A: App<M> + AppCanvas, M>(
+    session: @&Session<A, M>, view: View, requests: @Fd, answers: @Fd
+) -> Result<(), Errno>
+    let _started: HostStep = start_canvases(session.host_mut())
+    match session.place(view)
+        HostStep.Exit => return Ok(())
+        HostStep.Continue => pass
+    var lines: Lines = Lines.new(MAX_REQUEST)
+    loop
+        let turn: Turn = match next_request(@&lines, requests)
+            Some(line) => session.begin(line.as_view())
+            None => return Ok(())
+        match session.settle()
+            HostStep.Exit => return Ok(())
+            HostStep.Continue => pass
+        if turn.draws()
+            let _drawn: HostStep = present_canvases(session.host_mut())
+        send(answers, session.answer(turn))?
+
+# The next request line from `requests`, or None once they end, fail or
+# send a line too long to keep.
+fn next_request(lines: @&Lines, requests: @Fd) -> Option<String>
+    var chunk: [READ_CHUNK]u8 = [0; READ_CHUNK]
+    let buf: [u8] = @chunk
+    loop
+        match lines.next()
+            Ok(found) =>
+                match found
+                    Some(line) => return Some(line)
+                    None => pass
+            Err(_) => return None
+        let n: i64 = match requests.read(buf)
+            Ok(n) => n
+            Err(_) => return None
+        if n == 0
+            return None
+        lines.feed(buf[0..n])
+
+fn send(answers: @Fd, line: String) -> Result<(), Errno>
+    answers.write_all(line.as_view().as_bytes())?
+    answers.write_all("\n")

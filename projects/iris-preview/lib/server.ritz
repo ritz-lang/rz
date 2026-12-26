@@ -1,0 +1,234 @@
+# server: the supervisor's loop, which serves the page, watches the sources
+# and reloads the preview when one changes (projects/iris/docs/DESIGN.md
+# §14.4).
+#
+# One thread does it all. A connection is read until it holds a whole
+# request and closed after its answer; a long poll for `/state` waits for
+# something new. Every WATCH_MS the sources are stamped, and a stamp that
+# moved reloads the preview, which blocks the loop for the build: the page
+# keeps its last frame meanwhile, and its polls are answered after.
+import ritzlib.errno { Errno }
+import ritzlib.fd { poll }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.sys { POLLIN, PollFd }
+import ritzlib.timer { now_millis }
+
+import http.message { Request }
+import http.server_request { Received, RequestError, take_request }
+import iris_preview.live { Live, Preview }
+import iris_preview.page {
+    Gate, LONG_POLL_MS, Refusal, Route, error_answer, frame_answer, ok_answer, page_answer, route,
+    state_answer
+}
+import iris_preview.watch { Sources }
+
+# How often the sources are stamped, in milliseconds.
+pub const WATCH_MS: i64 = 250
+
+# The longest a poll of the sockets waits before the loop looks again.
+const TICK_MS: i32 = 50
+
+# The most a connection may take to send its request.
+const REQUEST_MS: i64 = 10000
+
+# The largest request kept: an input is a short JSON object.
+const MAX_REQUEST: i64 = 65536
+
+const READ_CHUNK: i64 = 4096
+
+# How long a send to a slow tab may block.
+const SEND_MS: i32 = 5000
+
+const STATUS_FAILED: i64 = 400
+
+# The descriptor poll(2) skips: a long poll has said all it will.
+const NOT_POLLED: i32 = -1
+
+# The most connections held at once: a tab holds two.
+pub const MAX_CLIENTS: i64 = 32
+
+# One tab's connection.
+struct Client
+    sock: Socket
+    taken: Vec<u8>              # what it has sent so far
+    since: i64                  # when it connected
+    waiting: Option<i64>        # a long poll: the `shown` it has seen
+    done: bool                  # answered, or gone
+
+# A live preview served on a listening socket to the holders of a token.
+pub struct Server<P>
+    live: Live<P>
+    sources: Sources
+    listener: Socket
+    gate: Gate
+    clients: Vec<Client>
+    stamp: u64                  # the sources' stamp the running build is from
+    watched: i64                # when the sources were last stamped
+
+impl<P: Preview> Server<P>
+    # `live`'s page on `listener`, for the holders of `gate`'s token, reloaded
+    # when `sources` change from how they are now.
+    pub fn new(live: Live<P>, sources: Sources, listener: Socket, gate: Gate) -> Server<P>
+        let stamp: u64 = sources.stamp()
+        Server {
+            live: live, sources: sources, listener: listener, gate: gate,
+            clients: vec_new<Client>(), stamp: stamp, watched: now_millis()
+        }
+
+    # The preview, as the turns have left it.
+    pub fn live(self: @Server<P>) -> @Live<P>
+        @self.live
+
+    # How many connections are held.
+    pub fn connections(self: @Server<P>) -> i64
+        self.clients.len()
+
+    # Serves until the listener fails: why it did.
+    pub fn run(self: @&Server<P>) -> Errno
+        loop
+            match self.turn(TICK_MS)
+                Ok(_) => pass
+                Err(e) => return e
+
+    # One turn: waits up to `most_ms` for a connection or a request, takes
+    # and answers what came, reloads when the sources changed, and closes
+    # what is done. Err when the listener has failed.
+    pub fn turn(self: @&Server<P>, most_ms: i32) -> Result<(), Errno>
+        var fds: Vec<PollFd> = poll_list(@self.listener, @self.clients)
+        match poll(span_from_vec(@fds), most_ms)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Intr => return Ok(())
+                    _ => return Err(e)
+        for i in 0..self.clients.len()
+            if fds[i + 1].revents != 0
+                hear(@&self.clients[i], @&self.live, @self.gate)
+        if fds[0].revents != 0
+            admit(@&self.listener, @&self.clients)?
+        if now_millis() - self.watched >= WATCH_MS
+            self.watched = now_millis()
+            let now: u64 = self.sources.stamp()
+            if now != self.stamp
+                self.stamp = now
+                reload(@&self.live)
+        for i in 0..self.clients.len()
+            follow(@&self.clients[i], @self.live)
+        drop_done(@&self.clients)
+        Ok(())
+
+# What to poll: the listener, then each connection still sending its request.
+fn poll_list(listener: @Socket, clients: @Vec<Client>) -> Vec<PollFd>
+    var fds: Vec<PollFd> = vec_new<PollFd>()
+    fds.push(PollFd { fd: listener.raw(), events: POLLIN, revents: 0 })
+    for i in 0..clients.len()
+        let fd: i32 = match clients[i].waiting
+            Some(_) => NOT_POLLED
+            None => clients[i].sock.raw()
+        fds.push(PollFd { fd: fd, events: POLLIN, revents: 0 })
+    fds
+
+# Takes the connection waiting on `listener`; one past MAX_CLIENTS is
+# closed unanswered. Err when the listener has failed.
+fn admit(listener: @&Socket, clients: @&Vec<Client>) -> Result<(), Errno>
+    var sock: Socket = match listener.accept()
+        Ok(s) => s
+        Err(e) =>
+            match e
+                Intr | Again => return Ok(())
+                _ => return Err(e)
+    if clients.len() >= MAX_CLIENTS
+        let _closed: Result<(), Errno> = sock.close()
+        return Ok(())
+    let _timeout: Result<(), Errno> = sock.set_io_timeout(SEND_MS)
+    clients.push(Client {
+        sock: sock, taken: vec_new<u8>(), since: now_millis(), waiting: None, done: false
+    })
+    Ok(())
+
+# Rebuilds and replays, saying on standard error how long it took.
+fn reload<P: Preview>(live: @&Live<P>)
+    let started: i64 = now_millis()
+    eprint("iris-preview: a source changed: rebuilding\n")
+    live.reload()
+    let took: i64 = now_millis() - started
+    match live.problem()
+        Some(p) => eprint("iris-preview: {p.describe().as_view()}\n")
+        None => eprint("iris-preview: on show {took} ms after the change was seen\n")
+
+# Reads what `client` sent and answers it once it is a whole request.
+fn hear<P: Preview>(client: @&Client, live: @&Live<P>, gate: @Gate)
+    match client.sock.recv_into(@&client.taken, READ_CHUNK)
+        Ok(n) =>
+            if n == 0
+                client.done = true
+                return
+        Err(_) =>
+            client.done = true
+            return
+    let received: Received = match take_request(client.taken[0..client.taken.len()], MAX_REQUEST)
+        Ok(r) => r
+        Err(e) => return send(client, error_answer(e.status(), e.message()))
+    match received
+        Partial =>
+            if client.taken.len() > MAX_REQUEST
+                send(client, error_answer(413, "a request that long is not an input"))
+        Whole(request, _) =>
+            match route(@request, gate)
+                Ok(r) => carry_out(client, r, @request, live)
+                Err(refusal) => send(client, refusal.answer())
+
+fn carry_out<P: Preview>(client: @&Client, wanted: Route, request: @Request, live: @&Live<P>)
+    match wanted
+        Page => send(client, page_answer())
+        Frame => send(client, frame_answer(live))
+        State(seen) => wait_for_news(client, seen, live)
+        Input =>
+            match live.act(strview_from_bytes(request.body()))
+                Ok(_) => send(client, ok_answer())
+                Err(e) => send(client, error_answer(STATUS_FAILED, e.describe().as_view()))
+        Reset =>
+            live.reset()
+            send(client, ok_answer())
+
+# Answers `/state` now when there is news since `seen`, or parks it.
+fn wait_for_news<P: Preview>(client: @&Client, seen: Option<i64>, live: @Live<P>)
+    let after: i64 = match seen
+        Some(a) => a
+        None => return send(client, state_answer(live))
+    if live.shown() > after
+        return send(client, state_answer(live))
+    client.waiting = Some(after)
+    client.since = now_millis()
+
+# Answers a long poll once there is something new or it has waited long
+# enough, and gives up on a connection too slow to send its request.
+fn follow<P: Preview>(client: @&Client, live: @Live<P>)
+    if client.done
+        return
+    match client.waiting
+        Some(after) =>
+            if live.shown() > after or now_millis() - client.since > LONG_POLL_MS
+                send(client, state_answer(live))
+        None =>
+            if now_millis() - client.since > REQUEST_MS
+                client.done = true
+
+fn send(client: @&Client, bytes: Vec<u8>)
+    let _sent: Result<i64, Errno> = client.sock.send_all(span_from_vec(@bytes))
+    client.done = true
+
+# Closes and forgets every connection that is done.
+fn drop_done(clients: @&Vec<Client>)
+    var i: i64 = 0
+    while i < clients.len()
+        if clients[i].done
+            let _closed: Result<(), Errno> = clients[i].sock.close()
+            clients.remove_at(i)
+        else
+            i += 1

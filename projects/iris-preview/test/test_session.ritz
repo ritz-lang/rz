@@ -1,0 +1,172 @@
+# A preview driven a JSON line at a time, as its supervisor drives it.
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris_preview.args { View, ViewSize }
+import iris_preview.session { Session, Turn }
+import prism.apphost.run { HostStep }
+import test.support.requests { click_step }
+import test.support.counter { Counter, Tap, counter_session }
+
+type Driven = Session<Counter, Tap>
+
+# A counter mapped 200 by 160 logical pixels at `scale`.
+fn mapped(scale: i64) -> Driven
+    var session: Driven = counter_session("Add")
+    let _started: HostStep = session.host_mut().start()
+    let _placed: HostStep = session.place(View { size: Some(ViewSize { width: 200, height: 160 }), scale: scale })
+    let _laid: HostStep = session.host_mut().step(session.now())
+    session
+
+# The answer to `line`, after the turn it takes.
+[[test_helper]]
+fn ask(session: @&Driven, line: StrView) -> Json
+    let turn: Turn = session.begin(line)
+    let _settled: HostStep = session.settle()
+    if turn.draws()
+        let _drawn: HostStep = session.host_mut().present()
+    let answer: String = session.answer(turn)
+    match json_parse(answer.as_view())
+        Ok(j) => j
+        Err(_) =>
+            assert false, "the answer is JSON"
+            Json.Null
+
+[[test_helper]]
+fn is_ok(answer: @Json) -> bool
+    match answer.get_field("ok")
+        Some(ok) => ok.get_bool().unwrap_or(false)
+        None => false
+
+[[test]]
+fn test_session_clicks_a_button_by_role_and_name() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, click_step("button", "Add", 0, 4, 4).as_view())
+    assert is_ok(@answer), "the click is carried out"
+    assert session.host().app().count == 1, "the button's message reached the app"
+    0
+
+[[test]]
+fn test_session_clicks_at_the_same_node_at_scale_two() -> i32
+    var session: Driven = mapped(2)
+    let _ = ask(@&session, click_step("button", "Add", 0, 4, 4).as_view())
+    assert session.host().app().count == 1, "logical offsets land at any scale"
+    0
+
+[[test]]
+fn test_session_answers_with_the_step_it_carried_out() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, click_step("button", "Add", 0, 3, 2).as_view())
+    match answer.get_field("step")
+        Some(step) =>
+            assert step.string_field("do").unwrap_or("").eq("click"), "the step"
+            assert step.string_field("name").unwrap_or("").eq("Add"), "its node"
+            match step.get_field("x")
+                Some(x) =>
+                    assert x.get_number().unwrap_or(-1) == 3, "its offset, kept"
+                None =>
+                    assert false, "the step has its offset"
+        None =>
+            assert false, "the answer has the step"
+    0
+
+[[test]]
+fn test_session_makes_a_step_of_a_click_at_a_point() -> i32
+    var session: Driven = mapped(1)
+    let tree: Json = ask(@&session, "{\"do\": \"tree\"}")
+    assert tree.string_field("tree").unwrap_or("").contains("button \"Add\""), "the tree is given"
+    let found: Json = ask(@&session, "{\"do\": \"click_at\", \"x\": 30, \"y\": 50}")
+    match found.get_field("step")
+        Some(step) =>
+            assert step.string_field("do").unwrap_or("").eq("click"), "a click"
+            assert step.string_field("role").unwrap_or("").eq("button"), "on a button"
+            assert step.string_field("name").unwrap_or("").eq("Add"), "the one at the point"
+        None =>
+            assert false, "the answer names the step it made"
+    assert session.host().app().count == 1, "and carries it out"
+    0
+
+[[test]]
+fn test_session_refuses_a_step_whose_node_is_gone() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, click_step("button", "Shuffle", 0, 4, 4).as_view())
+    assert not is_ok(@answer), "nothing to click"
+    assert answer.string_field("error").unwrap_or("").eq("no button \"Shuffle\""), "the answer names what is missing"
+    let twin: Json = ask(@&session, click_step("button", "Add", 1, 4, 4).as_view())
+    assert twin.string_field("error").unwrap_or("").eq("no button \"Add\" #2"), "nor a second one"
+    assert session.host().app().count == 0, "nothing reached the app"
+    0
+
+[[test]]
+fn test_session_refuses_a_point_where_nothing_takes_the_pointer() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, "{\"do\": \"click_at\", \"x\": 199, \"y\": 159}")
+    assert not is_ok(@answer), "nothing there"
+    let off: Json = ask(@&session, "{\"do\": \"click_at\", \"x\": -1, \"y\": 3}")
+    assert off.string_field("error").unwrap_or("").eq("`x` is 0 to 2048"), "off the surface"
+    0
+
+[[test]]
+fn test_session_types_into_the_focused_field() -> i32
+    var session: Driven = mapped(1)
+    let typed: Json = ask(@&session, "{\"do\": \"type\", \"text\": \"hé\"}")
+    assert is_ok(@typed), "typing is carried out"
+    assert session.host().app().note.eq("hé"), "typed"
+    let _back: Json = ask(@&session, "{\"do\": \"press\", \"key\": \"Backspace\"}")
+    assert session.host().app().note.eq("h"), "the text, less the character Backspace took"
+    0
+
+[[test]]
+fn test_session_moves_time_only_by_a_wait() -> i32
+    var session: Driven = mapped(1)
+    let _ = ask(@&session, click_step("button", "Add", 0, 4, 4).as_view())
+    assert session.now() == 0, "a click takes no time"
+    let _ = ask(@&session, "{\"do\": \"wait\", \"ms\": 250}")
+    assert session.now() == 250, "a wait moves the clock"
+    0
+
+[[test]]
+fn test_session_gives_the_frame_as_its_pixels() -> i32
+    var session: Driven = mapped(2)
+    let frame: Json = ask(@&session, "{\"do\": \"frame\"}")
+    assert is_ok(@frame), "there is a frame"
+    assert frame.get_field("width").unwrap().get_number().unwrap() == 400, "physical pixels"
+    assert frame.string_field("rgba").unwrap_or("").len == (400 * 320 * 4 + 2) / 3 * 4, "every pixel, in padded base64"
+    0
+
+[[test]]
+fn test_session_resizes_the_window() -> i32
+    var session: Driven = mapped(1)
+    let _ = ask(@&session, "{\"do\": \"resize\", \"width\": 300, \"height\": 100, \"scale\": 1}")
+    let frame: Json = ask(@&session, "{\"do\": \"frame\"}")
+    assert frame.get_field("width").unwrap().get_number().unwrap() == 300, "the new width"
+    0
+
+[[test]]
+fn test_session_shows_what_the_app_asked_of_its_window() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, click_step("button", "Open", 0, 4, 4).as_view())
+    assert answer.string_field("asked").unwrap_or("").eq("open song.flac"), "the request, carried out by nothing"
+    0
+
+[[test]]
+fn test_session_refuses_what_is_not_a_request() -> i32
+    var session: Driven = mapped(1)
+    let answer: Json = ask(@&session, "not json")
+    assert not is_ok(@answer), "not JSON"
+    let unknown: Json = ask(@&session, "{\"do\": \"dance\"}")
+    assert unknown.string_field("error").unwrap_or("").eq("not a step"), "no such request"
+    0
+
+[[test]]
+fn test_session_a_first_click_lands_on_the_window_as_placed() -> i32
+    var session: Driven = counter_session("Add")
+    let _started: HostStep = session.host_mut().start()
+    let _placed: HostStep = session.place(View { size: Some(ViewSize { width: 200, height: 160 }), scale: 2 })
+    let answer: Json = ask(@&session, click_step("button", "Add", 0, 4, 4).as_view())
+    assert is_ok(@answer), "the button is there"
+    assert session.host().app().count == 1, "the click found the button where the placed window lays it out"
+    0

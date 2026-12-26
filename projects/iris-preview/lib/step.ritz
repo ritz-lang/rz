@@ -1,0 +1,211 @@
+# step: one input of a preview's log, as the user gave it rather than as
+# the app was told (projects/iris/docs/DESIGN.md §14.4).
+#
+# A pointer step names its node by role, accessible name and which of the
+# nodes with both it is, and its point by the offset from that node's
+# top-left, so it still lands when an edit moved the node. A step travels as
+# one JSON object: `{"do": "click", "role": "button", "name": "Shuffle",
+# "nth": 0, "x": 12, "y": 8}`.
+import ritzlib.gvec { vec_new }
+import ritzlib.json { Json, JsonMember }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris_preview.args { MAX_SCALE, MAX_SIDE }
+import iris_preview.keys { key_name, key_named }
+
+# The longest wait one step may give, in milliseconds.
+pub const MAX_WAIT_MS: i64 = 3600000
+
+# The most notches one wheel step may turn, either way.
+pub const MAX_NOTCHES: i64 = 1000
+
+# The furthest a pointer offset may be from its node, in logical pixels.
+const MAX_OFFSET: i64 = 4 * MAX_SIDE
+
+# A point from a node's top-left, in logical pixels.
+pub struct Offset
+    x: i64
+    y: i64
+
+# The node a pointer step acts on, and where in it.
+pub struct Target
+    role: Role
+    name: String
+    nth: i64                    # which of the nodes with this role and name, from 0
+    at: Offset
+
+# One thing the user did.
+pub enum Step
+    Click(Target)               # a press and a release on the target
+    Drag                        # a press on the target, moved to `to` and released there
+        target: Target
+        to: Offset              # from the target's top-left too
+    Wheel                       # the wheel turned over the target, toward the end when positive
+        target: Target
+        notches: i64
+    Press(Key)
+    Type(String)                # the keys that type this text, one a character
+    Resize                      # the window made this size, in logical pixels, at this scale
+        width: i64
+        height: i64
+        scale: i64
+    Wait(i64)                   # milliseconds pass
+
+# Why a JSON object is not a step.
+pub enum StepError
+    NotAStep                    # no `do`, or one no step has
+    Missing(StrView)            # the field a step of its kind must have
+    NoSuchRole(String)
+    NoSuchKey(String)
+    OutOfRange(StrView)         # the field whose number is out of bounds
+
+impl StepError
+    # One line saying what is wrong.
+    pub fn describe(self: @StepError) -> String
+        var out: String = string_new()
+        match self
+            NotAStep => format_into(@&out, "not a step")
+            Missing(field) => format_into(@&out, "no `{field}`")
+            NoSuchRole(name) => format_into(@&out, "no role is called \"{name.as_view()}\"")
+            NoSuchKey(name) => format_into(@&out, "no key is called \"{name.as_view()}\"")
+            OutOfRange(field) => format_into(@&out, "`{field}` is out of range")
+        out
+
+impl Step
+    # The step as the JSON object `step_from_json` reads.
+    pub fn to_json(self: @Step) -> Json
+        var out: Json = Json.Object(vec_new<JsonMember>())
+        match self
+            Click(t) =>
+                put_text(@&out, "do", "click")
+                put_target(@&out, @t)
+            Drag { target, to } =>
+                put_text(@&out, "do", "drag")
+                put_target(@&out, @target)
+                put_number(@&out, "to_x", to.x)
+                put_number(@&out, "to_y", to.y)
+            Wheel { target, notches } =>
+                put_text(@&out, "do", "wheel")
+                put_target(@&out, @target)
+                put_number(@&out, "notches", notches)
+            Press(key) =>
+                put_text(@&out, "do", "press")
+                let name: String = key_name(key)
+                put_text(@&out, "key", name.as_view())
+            Type(text) =>
+                put_text(@&out, "do", "type")
+                put_text(@&out, "text", text.as_view())
+            Resize { width, height, scale } =>
+                put_text(@&out, "do", "resize")
+                put_number(@&out, "width", width)
+                put_number(@&out, "height", height)
+                put_number(@&out, "scale", scale)
+            Wait(ms) =>
+                put_text(@&out, "do", "wait")
+                put_number(@&out, "ms", ms)
+        out
+
+    # The step as a line of the log: `click button "Shuffle"`, `press Down`.
+    pub fn describe(self: @Step) -> String
+        var out: String = string_new()
+        match self
+            Click(t) => format_into(@&out, "click {target_text(@t).as_view()}")
+            Drag { target, to } =>
+                format_into(@&out, "drag {target_text(@target).as_view()} to {to.x},{to.y}")
+            Wheel { target, notches } =>
+                format_into(@&out, "wheel {notches} on {target_text(@target).as_view()}")
+            Press(key) => format_into(@&out, "press {key_name(key).as_view()}")
+            Type(text) => format_into(@&out, "type \"{text.as_view()}\"")
+            Resize { width, height, scale } =>
+                format_into(@&out, "resize {width}x{height} at {scale}")
+            Wait(ms) => format_into(@&out, "wait {ms}")
+        out
+
+# `button "Shuffle"`, with `#n` for a twin after the first and `at x,y`.
+fn target_text(t: @Target) -> String
+    var out: String = string_new()
+    format_into(@&out, "{t.role.describe()} \"{t.name.as_view()}\"")
+    if t.nth > 0
+        format_into(@&out, " #{t.nth + 1}")
+    format_into(@&out, " at {t.at.x},{t.at.y}")
+    out
+
+# The step `json` describes.
+pub fn step_from_json(json: @Json) -> Result<Step, StepError>
+    let verb: StrView = match json.string_field("do")
+        Some(v) => v
+        None => return Err(StepError.NotAStep)
+    match verb
+        "click" => Ok(Step.Click(target_of(json)?))
+        "drag" =>
+            let target: Target = target_of(json)?
+            let to: Offset = Offset {
+                x: bounded(json, "to_x", 0 - MAX_OFFSET, MAX_OFFSET)?,
+                y: bounded(json, "to_y", 0 - MAX_OFFSET, MAX_OFFSET)?
+            }
+            Ok(Step.Drag { target: target, to: to })
+        "wheel" =>
+            let target: Target = target_of(json)?
+            let notches: i64 = bounded(json, "notches", 0 - MAX_NOTCHES, MAX_NOTCHES)?
+            Ok(Step.Wheel { target: target, notches: notches })
+        "press" =>
+            let name: StrView = text_of(json, "key")?
+            match key_named(name)
+                Some(key) => Ok(Step.Press(key))
+                None => Err(StepError.NoSuchKey(string_from(name)))
+        "type" => Ok(Step.Type(string_from(text_of(json, "text")?)))
+        "resize" =>
+            let width: i64 = bounded(json, "width", 1, MAX_SIDE)?
+            let height: i64 = bounded(json, "height", 1, MAX_SIDE)?
+            let scale: i64 = bounded(json, "scale", 1, MAX_SCALE)?
+            Ok(Step.Resize { width: width, height: height, scale: scale })
+        "wait" => Ok(Step.Wait(bounded(json, "ms", 0, MAX_WAIT_MS)?))
+        _ => Err(StepError.NotAStep)
+
+fn target_of(json: @Json) -> Result<Target, StepError>
+    let role_name: StrView = text_of(json, "role")?
+    let role: Role = match Role.named(role_name)
+        Some(r) => r
+        None => return Err(StepError.NoSuchRole(string_from(role_name)))
+    Ok(Target {
+        role: role,
+        name: string_from(text_of(json, "name")?),
+        nth: bounded(json, "nth", 0, MAX_OFFSET)?,
+        at: Offset {
+            x: bounded(json, "x", 0 - MAX_OFFSET, MAX_OFFSET)?,
+            y: bounded(json, "y", 0 - MAX_OFFSET, MAX_OFFSET)?
+        }
+    })
+
+fn text_of(json: @Json, field: StrView) -> Result<StrView, StepError>
+    match json.string_field(field)
+        Some(text) => Ok(text)
+        None => Err(StepError.Missing(field))
+
+# The number in `field`, refused outside `lo..=hi`.
+fn bounded(json: @Json, field: StrView, lo: i64, hi: i64) -> Result<i64, StepError>
+    let value: @Json = match json.get_field(field)
+        Some(v) => v
+        None => return Err(StepError.Missing(field))
+    let n: i64 = match value.get_number()
+        Some(n) => n
+        None => return Err(StepError.Missing(field))
+    if lo <= n <= hi then Ok(n) else Err(StepError.OutOfRange(field))
+
+fn put_target(out: @&Json, t: @Target)
+    put_text(out, "role", t.role.describe())
+    put_text(out, "name", t.name.as_view())
+    put_number(out, "nth", t.nth)
+    put_number(out, "x", t.at.x)
+    put_number(out, "y", t.at.y)
+
+fn put_text(out: @&Json, key: StrView, value: StrView)
+    let _set: bool = out.set_field(key, Json.Str(string_from(value)))
+
+fn put_number(out: @&Json, key: StrView, value: i64)
+    let _set: bool = out.set_field(key, Json.Number(value))

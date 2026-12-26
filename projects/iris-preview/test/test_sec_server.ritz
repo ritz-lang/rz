@@ -1,0 +1,144 @@
+# The live page's port against what any local process or web page can
+# send it without the token, over loopback to a server this test starts.
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import iris_preview.live { Live, Preview, PreviewError }
+import iris_preview.page { Gate }
+import iris_preview.server { MAX_CLIENTS, Server }
+import iris_preview.watch { Sources, package_sources_of }
+
+const LOOPBACK: StrView = "127.0.0.1"
+const TOKEN: StrView = "0123456789abcdef0123456789abcdef"
+
+# How long a turn may wait for what the test sent.
+const TURN_MS: i32 = 200
+
+# The longest a test waits for an answer.
+const ANSWER_MS: i32 = 2000
+
+# A preview that counts what it is asked and answers every input.
+struct Counted
+    asks: i64
+
+impl Preview for Counted
+    fn build(self: @&Counted) -> Result<(), PreviewError>
+        Ok(())
+
+    fn start(self: @&Counted) -> Result<(), PreviewError>
+        Ok(())
+
+    fn ask(self: @&Counted, line: StrView) -> Result<String, PreviewError>
+        self.asks += 1
+        Ok(string_from("{\"ok\": true}"))
+
+type Served = Server<Counted>
+
+# A server on a port the system picked, over this package's own sources.
+[[test_helper]]
+fn served() -> Served
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => unreachable("a socket")
+    assert listener.bind(LOOPBACK, 0).is_ok(), "bound"
+    assert listener.listen(64).is_ok(), "listening"
+    let port: i64 = listener.local_port().unwrap_or(0) as i64
+    let sources: Sources = match package_sources_of(".")
+        Ok(s) => s
+        Err(_) => unreachable("the package's own sources")
+    var live: Live<Counted> = Live.new(Counted { asks: 0 })
+    live.reload()
+    Server.new(live, sources, listener, Gate { token: string_from(TOKEN), port: port })
+
+fn port_of(server: @Served) -> i32
+    server.listener.local_port().unwrap_or(0)
+
+# A connection to `server` that has sent `request`.
+[[test_helper]]
+fn connected(server: @Served, request: StrView) -> Socket
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => unreachable("a socket")
+    assert sock.connect(LOOPBACK, port_of(server)).is_ok(), "connected"
+    assert sock.set_io_timeout(ANSWER_MS).is_ok(), "a timeout"
+    if not request.is_empty()
+        assert sock.send_str(request).is_ok(), "sent"
+    sock
+
+# Everything `sock` is sent until the server closes it, after `turns` turns.
+fn answer_after(server: @&Served, sock: @&Socket, turns: i64) -> String
+    for _turn in 0..turns
+        let _turned: Result<(), Errno> = server.turn(TURN_MS)
+    var got: Vec<u8> = vec_new<u8>()
+    loop
+        match sock.recv_into(@&got, 4096)
+            Ok(n) =>
+                if n == 0
+                    break
+            Err(_) => break
+    let _closed: Result<(), Errno> = sock.close()
+    string_from_bytes(got[0..got.len()])
+
+fn input_request(token: StrView, host: StrView) -> String
+    let body: StrView = "{\"do\": \"wait\", \"ms\": 5}"
+    var out: String = string_new()
+    format_into(@&out, "POST /input?t={token} HTTP/1.1\r\nHost: {host}\r\n")
+    format_into(@&out, "Content-Length: {body.len}\r\n\r\n{body}")
+    out
+
+# A web page or a process that posts an input with no token, or with the
+# token under another Host name, drives nothing.
+[[test]]
+fn test_server_refuses_an_input_without_the_token_or_from_a_foreign_host() -> i32
+    var server: Served = served()
+    let asked: i64 = server.live().preview().asks
+    var host: String = string_new()
+    format_into(@&host, "127.0.0.1:{port_of(@server)}")
+    let no_token: String = input_request("", host.as_view())
+    var a: Socket = connected(@server, no_token.as_view())
+    let first: String = answer_after(@&server, @&a, 2)
+    assert first.as_view().starts_with("HTTP/1.1 403 Forbidden"), "no token: forbidden"
+    var rebound: String = string_new()
+    format_into(@&rebound, "evil.example:{port_of(@server)}")
+    let foreign: String = input_request(TOKEN, rebound.as_view())
+    var b: Socket = connected(@server, foreign.as_view())
+    let second: String = answer_after(@&server, @&b, 2)
+    assert second.as_view().starts_with("HTTP/1.1 403 Forbidden"), "a rebound name: forbidden"
+    assert server.live().preview().asks == asked, "the preview heard nothing"
+    assert server.live().log().len == 0, "and logged nothing"
+    let good: String = input_request(TOKEN, host.as_view())
+    var c: Socket = connected(@server, good.as_view())
+    let third: String = answer_after(@&server, @&c, 2)
+    assert third.as_view().starts_with("HTTP/1.1 200 OK"), "the token at this address is let in"
+    0
+
+# A process that opens connections and sends nothing holds no more than
+# MAX_CLIENTS of them.
+[[test]]
+fn test_server_caps_the_connections_it_holds() -> i32
+    var server: Served = served()
+    var held: Vec<Socket> = vec_new<Socket>()
+    for _i in 0..(MAX_CLIENTS + 8)
+        held.push(connected(@server, ""))
+        let _turned: Result<(), Errno> = server.turn(TURN_MS)
+    assert server.connections() == MAX_CLIENTS, "the cap, not one more"
+    for i in 0..held.len()
+        let _closed: Result<(), Errno> = held[i].close()
+    0
+
+# A request whose head never ends is answered and closed, not kept growing.
+[[test]]
+fn test_server_refuses_a_request_head_that_never_ends() -> i32
+    var server: Served = served()
+    var flood: String = string_from("GET /?t=")
+    for _i in 0..20000
+        let _more: bool = flood.push_str("aaaa")
+    var sock: Socket = connected(@server, flood.as_view())
+    let answer: String = answer_after(@&server, @&sock, 40)
+    assert answer.as_view().starts_with("HTTP/1.1 4"), "refused"
+    assert server.connections() == 0, "and closed"
+    0

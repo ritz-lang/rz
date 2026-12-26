@@ -1,0 +1,347 @@
+# page: the browser tab a live preview shows in, and who may use it
+# (projects/iris/docs/DESIGN.md §14.3).
+#
+# The page can drive the app, so the supervisor listens on 127.0.0.1 only,
+# every request must carry the random token in the URL it printed, and its
+# Host must name this address: a web page elsewhere can neither guess the
+# token nor reach the port under another name. The tab long-polls `/state`
+# for something new, shows `/frame.png`, and posts what the user does to
+# `/input`.
+import ritzlib.ct { ct_eq }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.json { Json, JsonMember }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import http.message { Method, Request }
+import iris_preview.live { Live, Preview }
+
+# Bytes of randomness in a token.
+const TOKEN_BYTES: i64 = 16
+
+# The most a long poll for `/state` may hang before it is answered anyway.
+pub const LONG_POLL_MS: i64 = 25000
+
+const JSON: StrView = "application/json"
+const HTML: StrView = "text/html; charset=utf-8"
+const PNG: StrView = "image/png"
+
+# The fields every answer has: nothing is cached, sniffed or told where the
+# token came from, and the connection ends with the answer.
+const ALWAYS: [4]StrView = [
+    "Cache-Control: no-store",
+    "X-Content-Type-Options: nosniff",
+    "Referrer-Policy: no-referrer",
+    "Connection: close",
+]
+
+# Who may use the page: the holder of the token, at this port.
+pub struct Gate
+    token: String               # hex, in every request's `t`
+    port: i64
+
+impl Gate
+    # A gate at `port` with a fresh token from the system's randomness.
+    pub fn new(port: i64) -> Result<Gate, Errno>
+        var raw: [TOKEN_BYTES]u8 = [0; TOKEN_BYTES]
+        random_fill(@raw)?
+        Ok(Gate { token: hex_encode(@raw), port: port })
+
+    # The address to open, token and all.
+    pub fn url(self: @Gate) -> String
+        var out: String = string_new()
+        format_into(@&out, "http://127.0.0.1:{self.port}/?t={self.token.as_view()}")
+        out
+
+# What a request asks of the page.
+pub enum Route
+    Page                        # the tab itself
+    State(Option<i64>)          # what there is to show, once `shown` passes this; None: now
+    Frame                       # the frame as a PNG
+    Input                       # an input, in the body
+    Reset                       # empty the log
+
+# Why a request is refused.
+pub enum Refusal
+    ForeignHost                 # its Host names another address
+    NoToken
+    WrongToken
+    NotFound
+    WrongMethod
+
+impl Refusal
+    # The HTTP status it is answered with.
+    pub fn status(self: Refusal) -> i64
+        match self
+            ForeignHost | NoToken | WrongToken => 403
+            NotFound => 404
+            WrongMethod => 405
+
+    # One line saying why.
+    pub fn describe(self: Refusal) -> StrView
+        match self
+            ForeignHost => "this page answers to 127.0.0.1 and localhost only"
+            NoToken => "the address needs the token iris-preview printed"
+            WrongToken => "not the token iris-preview printed"
+            NotFound => "no such page"
+            WrongMethod => "not with that method"
+
+    # The answer that refuses.
+    pub fn answer(self: Refusal) -> Vec<u8>
+        error_answer(self.status(), self.describe())
+
+# What `request` asks, when `gate` lets it in.
+pub fn route(request: @Request, gate: @Gate) -> Result<Route, Refusal>
+    if not host_is_ours(request.headers().find("Host"), gate.port)
+        return Err(Refusal.ForeignHost)
+    let target: StrView = request.target()
+    let split: i64 = target.find_byte('?')
+    let path: StrView = target.take(split)
+    let query: StrView = target.skip(split + 1)
+    let token: StrView = match query_value(query, "t")
+        Some(t) => t
+        None => return Err(Refusal.NoToken)
+    if not ct_eq(token, gate.token.as_view())
+        return Err(Refusal.WrongToken)
+    let method: Method = request.method()
+    let wanted: Route = match path
+        "/" => Route.Page
+        "/state" =>
+            let seen: Option<i64> = match query_value(query, "after")
+                Some(n) => n.parse_i64()
+                None => None
+            Route.State(seen)
+        "/frame.png" => Route.Frame
+        "/input" => Route.Input
+        "/reset" => Route.Reset
+        _ => return Err(Refusal.NotFound)
+    let allowed: Method = match wanted
+        Input | Reset => Method.Post
+        State(_) => Method.Get
+        Page | Frame => Method.Get
+    if method != allowed
+        return Err(Refusal.WrongMethod)
+    Ok(wanted)
+
+# True when `host`, a request's Host field, names this address at `port`.
+fn host_is_ours(host: Option<StrView>, port: i64) -> bool
+    let named: StrView = match host
+        Some(h) => h
+        None => return false
+    let colon: i64 = named.rfind(":")
+    if colon >= named.len
+        return false
+    let at: i64 = match named.skip(colon + 1).parse_i64()
+        Some(p) => p
+        None => return false
+    if at != port
+        return false
+    match named.take(colon)
+        "127.0.0.1" | "localhost" => true
+        _ => false
+
+# The value of `name` in a query `a=1&b=2`, or None.
+fn query_value(query: StrView, name: StrView) -> Option<StrView>
+    var rest: StrView = query
+    while not rest.is_empty()
+        let amp: i64 = rest.find_byte('&')
+        let pair: StrView = rest.take(amp)
+        rest = rest.skip(amp + 1)
+        match pair.split_once('=')
+            Some(p) =>
+                if p.before.eq(name)
+                    return Some(p.after)
+            None => pass
+    None
+
+# A whole answer: the status line, the fields every answer has, and `body`.
+pub fn answer(status: i64, kind: StrView, body: [u8]) -> Vec<u8>
+    var head: String = string_new()
+    format_into(@&head, "HTTP/1.1 {status} {reason(status)}\r\n")
+    format_into(@&head, "Content-Type: {kind}\r\nContent-Length: {body.len}\r\n")
+    for field in ALWAYS
+        format_into(@&head, "{field}\r\n")
+    let _end: bool = head.push_str("\r\n")
+    var out: Vec<u8> = vec_new<u8>()
+    let _head: bool = out.push_span(head.as_view().as_bytes())
+    let _body: bool = out.push_span(body)
+    out
+
+# A JSON answer `{"ok": false, "error": why}` with `status`.
+pub fn error_answer(status: i64, why: StrView) -> Vec<u8>
+    var body: Json = Json.Object(vec_new<JsonMember>())
+    let _ok: bool = body.set_field("ok", Json.Bool(false))
+    let _error: bool = body.set_field("error", Json.Str(string_from(why)))
+    let text: String = body.to_string()
+    answer(status, JSON, text.as_view().as_bytes())
+
+# `{"ok": true}`.
+pub fn ok_answer() -> Vec<u8>
+    answer(200, JSON, "{\"ok\": true}")
+
+# The tab itself.
+pub fn page_answer() -> Vec<u8>
+    var html: String = string_new()
+    for line in PAGE
+        let _line: bool = html.push_str(line)
+        let _nl: bool = html.push_str("\n")
+    answer(200, HTML, html.as_view().as_bytes())
+
+# The frame on show as a PNG, or 404 before the first.
+pub fn frame_answer<P: Preview>(live: @Live<P>) -> Vec<u8>
+    match live.frame()
+        Some(f) => answer(200, PNG, f.png[0..f.png.len()])
+        None => error_answer(404, "no frame yet")
+
+# What there is to show, as the tab's `/state` reads it: `shown`, the
+# frame's size, the problem, the request the app made and the log.
+pub fn state_answer<P: Preview>(live: @Live<P>) -> Vec<u8>
+    var body: Json = Json.Object(vec_new<JsonMember>())
+    put(@&body, "shown", Json.Number(live.shown()))
+    match live.frame()
+        Some(f) =>
+            put(@&body, "width", Json.Number(f.width))
+            put(@&body, "height", Json.Number(f.height))
+            put(@&body, "scale", Json.Number(f.scale))
+        None => pass
+    match live.problem()
+        Some(p) => put(@&body, "problem", Json.Str(p.describe()))
+        None => pass
+    match live.asked()
+        Some(a) => put(@&body, "asked", Json.Str(string_from(a)))
+        None => pass
+    var log: Vec<Json> = vec_new<Json>()
+    for step in live.log()
+        log.push(Json.Str(step.describe()))
+    put(@&body, "log", Json.Array(log))
+    put(@&body, "replayed", Json.Number(live.replayed()))
+    let text: String = body.to_string()
+    answer(200, JSON, text.as_view().as_bytes())
+
+fn put(out: @&Json, key: StrView, value: Json)
+    let _set: bool = out.set_field(key, value)
+
+fn reason(status: i64) -> StrView
+    match status
+        200 => "OK"
+        400 => "Bad Request"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Content Too Large"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        _ => "Error"                # a status none of these: the number says it
+
+# The tab: the frame, at its logical size, beside the log and what is
+# wrong. A click, a drag and the wheel go back as points of the frame in
+# logical pixels, keys by the names `iris_preview.keys` reads, and the time
+# since the last input with each, so double-clicks replay as they were made.
+const PAGE: [100]StrView = [
+    "<!doctype html>",
+    "<meta charset=utf-8>",
+    "<title>iris-preview</title>",
+    "<style>",
+    "body { background: #031425; color: #F6F6F3; font: 13px monospace; margin: 16px;",
+    "  display: flex; gap: 24px; }",
+    "#frame { image-rendering: pixelated; cursor: crosshair; outline: 1px solid #002952; }",
+    "#problem { color: #FFA700; white-space: pre-wrap; max-width: 60ch; }",
+    "#asked { color: #79ECFF; }",
+    "#said { color: #F24E1A; }",
+    "button, input { font: inherit; }",
+    "input { width: 5ch; }",
+    "ol { padding-left: 4ch; }",
+    "li.unplayed { color: #A84C5C; }",
+    "</style>",
+    "<div><img id=frame draggable=false alt='the app'></div>",
+    "<div>",
+    "<p><button id=reset>reset</button>",
+    "<input id=w> x <input id=h> at <input id=s> <button id=resize>resize</button></p>",
+    "<p id=said></p>",
+    "<pre id=problem></pre>",
+    "<p id=asked></p>",
+    "<ol id=log></ol>",
+    "</div>",
+    "<script>",
+    "'use strict';",
+    "const token = new URLSearchParams(location.search).get('t');",
+    "const frame = document.getElementById('frame');",
+    "const $ = id => document.getElementById(id);",
+    "let shown = -1, scale = 1, last = performance.now(), down = null;",
+    "function post(path, body) {",
+    "  return fetch(path + '?t=' + token, { method: 'POST', body: JSON.stringify(body || {}) })",
+    "    .then(r => r.json()).then(a => { $('said').textContent = a.ok ? '' : a.error; });",
+    "}",
+    "function input(o) {",
+    "  const now = performance.now();",
+    "  o.after_ms = Math.round(now - last);",
+    "  last = now;",
+    "  post('/input', o);",
+    "}",
+    "function at(e) {",
+    "  const b = frame.getBoundingClientRect();",
+    "  return [Math.round(e.clientX - b.left), Math.round(e.clientY - b.top)];",
+    "}",
+    "frame.onmousedown = e => { if (e.button === 0) { down = at(e); e.preventDefault(); } };",
+    "frame.onmouseup = e => {",
+    "  if (!down) return;",
+    "  const p = at(e);",
+    "  if (Math.abs(p[0] - down[0]) + Math.abs(p[1] - down[1]) < 3) input({ do: 'click_at',",
+    "  x: down[0], y: down[1] });",
+    "  else input({ do: 'drag_at', x: down[0], y: down[1], to_x: p[0], to_y: p[1] });",
+    "  down = null;",
+    "};",
+    "frame.onwheel = e => { e.preventDefault(); const p = at(e); input({ do: 'wheel_at', x: p[0],",
+    "  y: p[1], notches: e.deltaY > 0 ? 1 : -1 }); };",
+    "const NAMED = { ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',",
+    "  Enter: 'Enter', Escape: 'Escape', Backspace: 'Backspace', Delete: 'Delete',",
+    "  Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown' };",
+    "const MOVES = ['Up', 'Down', 'Left', 'Right', 'Home', 'End', 'PageUp', 'PageDown'];",
+    "function keyName(e) {",
+    "  if (e.key === 'Tab') return e.shiftKey ? 'BackTab' : 'Tab';",
+    "  if (/^F([1-9]|1[0-2])$/.test(e.key)) return e.key;",
+    "  const n = NAMED[e.key];",
+    "  if (n) {",
+    "    if (e.altKey && (n === 'Up' || n === 'Down')) return 'Alt' + n;",
+    "    if (e.ctrlKey && (n === 'Up' || n === 'Down')) return 'Ctrl' + n;",
+    "    if (e.shiftKey && MOVES.includes(n)) return 'Shift+' + n;",
+    "    return n;",
+    "  }",
+    "  if ([...e.key].length !== 1) return null;",
+    "  if (e.ctrlKey) return 'Ctrl+' + e.key.toLowerCase();",
+    "  if (e.altKey) return 'Alt+' + e.key;",
+    "  return e.key;",
+    "}",
+    "document.onkeydown = e => {",
+    "  if (e.target.tagName === 'INPUT') return;",
+    "  const k = keyName(e);",
+    "  if (k === null) return;",
+    "  e.preventDefault();",
+    "  if ([...k].length === 1) input({ do: 'type', text: k }); else input({ do: 'press',",
+    "  key: k });",
+    "};",
+    "$('reset').onclick = () => post('/reset');",
+    "$('resize').onclick = () => input({ do: 'resize', width: +$('w').value,",
+    "  height: +$('h').value, scale: +$('s').value });",
+    "async function watch() { for (;;) { try {",
+    "  show(await (await fetch('/state?t=' + token + '&after=' + shown)).json()); } catch (e) {",
+    "  await new Promise(r => setTimeout(r, 1000)); } } }",
+    "function show(s) { shown = s.shown; if (s.width) { scale = s.scale;",
+    "  if ($('s').value === '') { $('s').value = scale; }",
+    "  frame.style.width = (s.width / scale) + 'px';",
+    "  frame.src = '/frame.png?t=' + token + '&n=' + shown; if ($('w').value === '') {",
+    "  $('w').value = s.width / scale; $('h').value = s.height / scale; } }",
+    "  $('problem').textContent = s.problem || '';",
+    "  $('asked').textContent = s.asked ? 'the app asked: ' + s.asked : '';",
+    "  $('log').replaceChildren(...s.log.map((line, i) => {",
+    "  const li = document.createElement('li'); li.textContent = line;",
+    "  if (i >= s.replayed) li.className = 'unplayed'; return li; })); }",
+    "watch();",
+    "</script>",
+]
