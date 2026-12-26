@@ -638,6 +638,21 @@ POOLS_STEVEN = f"export STEVEN_ACCOUNT={POOLS_ACCOUNT} ; steven"
 POOLS_FIRST_STEVEN = f"echo CLAUDE_CODE_OAUTH_TOKEN=pools > {POOLS_ACCOUNT} ; {POOLS_STEVEN}"
 # steven's status line at its idle prompt (steven lib/screen READY).
 STEVEN_READY = "steven: ready"
+# Its status line is index-0 ink (the terminal's own background) on green:
+# too little contrast for cell_glyph to read every letter, so it decodes
+# as `?te?e?? ?e???`. Each `?` there stands for the letter it could not read.
+STEVEN_READY_KNOWN_MIN = 3
+
+
+def shows_status(line: str, want: str) -> bool:
+    """Whether `line` holds `want`, each undecoded `?` standing for one of its
+    letters, with at least STEVEN_READY_KNOWN_MIN of them read as themselves."""
+    for at in range(len(line) - len(want) + 1):
+        window = line[at : at + len(want)]
+        if all(c == w or c == "?" for c, w in zip(window, want)) and \
+                sum(c == w and w != " " for c, w in zip(window, want)) >= STEVEN_READY_KNOWN_MIN:
+            return True
+    return False
 STEVEN_UP_WAIT_S = 90.0
 # How long a new tile, or a command's output, may take to show.
 POOLS_SHOW_WAIT_S = 30.0
@@ -5382,7 +5397,7 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, phase, shot, text)
                     why = f"the steven in terminal {terminal}: {problem}"
                     break
-                if any(STEVEN_READY in line for line in pane):
+                if any(shows_status(line, STEVEN_READY) for line in pane):
                     save(shots, phase, shot, text)
                     print(f"POOLS STEVEN {terminal} idle at its prompt")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))

@@ -81,3 +81,16 @@ def test_ps_rows_are_read_under_the_heading():
 def test_ps_rows_wait_for_the_heading_and_the_prompt():
     assert prism_session.ps_rows(["1       0       RUNNING init", "rzsh>"]) is None
     assert prism_session.ps_rows(["PID     PPID    STATE   NAME", "1       0       RUNNING init"]) is None
+
+
+@pytest.mark.parametrize("line, ready", [
+    (" steven: ready", True),
+    # The pools boot's frame: index-0 ink on green reads only some letters.
+    (" ?te?e?? ?e???", True),
+    (" ??????? ?????", False),
+    (" steven: working", False),
+    (" ?te?e?? ?or????", False),
+    ("", False),
+])
+def test_stevens_status_line_reads_ready_through_undecoded_letters(line, ready):
+    assert prism_session.shows_status(line, prism_session.STEVEN_READY) is ready
