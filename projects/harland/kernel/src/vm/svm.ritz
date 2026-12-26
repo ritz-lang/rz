@@ -69,12 +69,13 @@ import vm.runner {
 }
 import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
-    VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
+    VcpuVmcs, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
     vmx_guest_irq, vmx_redeliver, vmx_guest_cr4_now, vmx_proc2_now, vmx_free_vmcs,
 }
 import vm.vmx_msr { vmx_release }
+import vm.vmx_program { GuestPlace, ProgramStep, program_guest }
 import vm.gwalk { GuestPhys, guest_linear_to_phys, is_vmmcall }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
@@ -507,34 +508,31 @@ fn map_one(vm: i64, gpa: u64, hpa: u64, writable: bool) -> Result<(), VmError>
                     NptError.Align | NptError.Missing => return Err(VmError.Nested(e))
     Err(VmError.Nested(NptError.Full))
 
-fn program_vmx(vi: i64) -> bool
-    if not vmx_current(g_vcpu[vi].vmcb_phys)
-        return false
+# vCPU `vi`'s guest state, into its VMCS: which step failed, when one did.
+fn program_vmx(vi: i64) -> Result<(), ProgramStep>
+    var vmcs: VcpuVmcs = VcpuVmcs.at(g_vcpu[vi].vmcb_phys)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
-    if vm < 0 or not g_vm[vm].has_guest
-        return true
-    let gpa: u64 = g_vm[vm].guest_base
-    if gpa > U64_MAX - GUEST_STACK_AT
-        return false
-    var guest: VmxGuest = VmxGuest {
-        rsp: gpa + GUEST_STACK_AT,
-        gdt_base: gpa + (GUEST_GDT_AT as u64),
-        gdt_limit: GUEST_GDT_LIMIT,
-        idt_base: gpa + (GUEST_IDT_AT as u64),
-        idt_limit: GUEST_IDT_LIMIT,
-    }
-    if not guest.write()
-        return false
-    if g_vcpu[vi].rip_pinned
-        return true
-    vmx_set_rip(gpa)
+    let mapped: bool = vm >= 0 and g_vm[vm].has_guest
+    let base: Option<u64> = if mapped then Some(g_vm[vm].guest_base) else None
+    program_guest(@&vmcs, GuestPlace { base: base, rip_pinned: g_vcpu[vi].rip_pinned })
+
+fn log_unprogrammed(vi: i64, step: ProgramStep)
+    klog("[vm] vmx program failed: vcpu ")
+    klog_dec(vi)
+    klog(", ")
+    klog(step.what())
+    klog("\n")
 
 fn program_vcpu(vi: i64)
     if on_vmx()
-        if not program_vmx(vi)
-            let vm: i64 = vm_index(g_vcpu[vi].vm)
-            if vm >= 0
-                g_vm[vm].dead = true
+        match program_vmx(vi)
+            Ok(_) => pass
+            Err(step) =>
+                # Ended, as end_vm and vmx_end end one: its next run fails.
+                log_unprogrammed(vi, step)
+                let vm: i64 = vm_index(g_vcpu[vi].vm)
+                if vm >= 0
+                    g_vm[vm].dead = true
         return
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or not g_vm[vm].has_guest
@@ -774,7 +772,11 @@ fn arm_vmx_vcpu(vi: i64) -> bool
         return false
     if not vmx_controls(g_vcpu[vi].vmcb_phys, g_vm[vm].nested_cr3)
         return false
-    program_vmx(vi)
+    match program_vmx(vi)
+        Ok(_) => true
+        Err(step) =>
+            log_unprogrammed(vi, step)
+            false
 
 fn free_vcpu_slot() -> Option<i64>
     for i in 0..vcpu_limit()

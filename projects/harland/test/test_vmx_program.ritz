@@ -1,0 +1,110 @@
+# Programming a VMX vCPU's guest state: each step that can fail is named,
+# so a VM the kernel ends for it says why in the kernel log.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import vm.vmx_program { GuestPlace, ProgramStep, VmcsProgram, program_guest }
+
+const U64_MAX: u64 = 18446744073709551615
+const BASE: u64 = 0x200000
+
+# A VMCS whose step `fails` (when Some) refuses; it counts what ran.
+struct FakeVmcs
+    fails: Option<ProgramStep>
+    guest_writes: i64
+    guest_base: u64
+    rip: u64
+
+impl FakeVmcs
+    fn refuses(self: @FakeVmcs, step: ProgramStep) -> bool
+        match self.fails
+            Some(s) => s == step
+            None => false
+
+impl VmcsProgram for FakeVmcs
+    fn make_current(self: @&FakeVmcs) -> bool
+        not self.refuses(ProgramStep.Current)
+
+    fn write_guest(self: @&FakeVmcs, base: u64) -> bool
+        self.guest_writes += 1
+        self.guest_base = base
+        not self.refuses(ProgramStep.GuestState)
+
+    fn set_rip(self: @&FakeVmcs, rip: u64) -> bool
+        self.rip = rip
+        not self.refuses(ProgramStep.Rip)
+
+[[test_helper]]
+fn fake(fails: Option<ProgramStep>) -> FakeVmcs
+    FakeVmcs { fails: fails, guest_writes: 0, guest_base: 0, rip: 0 }
+
+[[test_helper]]
+fn mapped() -> GuestPlace
+    GuestPlace { base: Some(BASE), rip_pinned: false }
+
+[[test_helper]]
+fn fails_at(got: Result<(), ProgramStep>, want: ProgramStep) -> bool
+    match got
+        Ok(_) => false
+        Err(step) => step == want
+
+[[test]]
+fn test_a_mapped_guest_is_written_and_starts_at_its_base() -> i32
+    var vmcs: FakeVmcs = fake(None)
+    match program_guest(@&vmcs, mapped())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "every step took"
+    assert vmcs.guest_writes == 1, "the guest state once"
+    assert vmcs.guest_base == BASE, "at the base"
+    assert vmcs.rip == BASE, "RIP at the base"
+    0
+
+[[test]]
+fn test_a_guest_with_no_memory_is_only_made_current() -> i32
+    var vmcs: FakeVmcs = fake(None)
+    match program_guest(@&vmcs, GuestPlace { base: None, rip_pinned: false })
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "nothing to write yet"
+    assert vmcs.guest_writes == 0, "no guest state before a map"
+    0
+
+[[test]]
+fn test_a_pinned_rip_is_left_alone() -> i32
+    var vmcs: FakeVmcs = fake(Some(ProgramStep.Rip))
+    match program_guest(@&vmcs, GuestPlace { base: Some(BASE), rip_pinned: true })
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the RIP write is not made"
+    assert vmcs.rip == 0, "RIP untouched"
+    0
+
+[[test]]
+fn test_each_failed_step_is_the_one_named() -> i32
+    var current: FakeVmcs = fake(Some(ProgramStep.Current))
+    assert fails_at(program_guest(@&current, mapped()), ProgramStep.Current), "VMPTRLD"
+    assert current.guest_writes == 0, "nothing written into another VMCS"
+    var state: FakeVmcs = fake(Some(ProgramStep.GuestState))
+    assert fails_at(program_guest(@&state, mapped()), ProgramStep.GuestState), "guest state"
+    assert state.rip == 0, "no RIP after a failed guest state"
+    var rip: FakeVmcs = fake(Some(ProgramStep.Rip))
+    assert fails_at(program_guest(@&rip, mapped()), ProgramStep.Rip), "RIP"
+    0
+
+[[test]]
+fn test_a_base_with_no_room_for_the_stack_is_refused_before_a_write() -> i32
+    var vmcs: FakeVmcs = fake(None)
+    let top: GuestPlace = GuestPlace { base: Some(U64_MAX - 0x100), rip_pinned: false }
+    assert fails_at(program_guest(@&vmcs, top), ProgramStep.Base), "base"
+    assert vmcs.guest_writes == 0, "nothing written"
+    0
+
+[[test]]
+fn test_each_step_has_its_own_words() -> i32
+    assert ProgramStep.Current.what().eq("VMPTRLD of its VMCS"), "current"
+    assert ProgramStep.Base.what().eq("a guest base with no room for its stack"), "base"
+    assert ProgramStep.GuestState.what().eq("a write of its guest state"), "guest state"
+    assert ProgramStep.Rip.what().eq("a write of its RIP"), "rip"
+    0
