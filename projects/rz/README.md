@@ -185,9 +185,12 @@ Building a package and a test file's harness is the compiler's own build
 pipeline (`src/build_one.ritz`); building the harness through it is not
 exposed in Ritz yet, so `r7_build_package` and `r7_run_test_file` run the
 Python build system, which does the same work and prints the same per-file
-verdicts; everything around those two calls is native. `test --all` runs the
-projects serially, so its verdicts and `PKG` lines are rz0's (parallel
-scheduling belongs to R11). `--update-snapshots` is parsed and forwarded to
+verdicts; everything around those two calls is native. `test --all` with
+`-j 1` runs the projects serially; with more it plans every package's build
+and test files as units of one worker pool (`src/test_sweep.ritz`), the
+same `PKG` lines in plan order. `test --all --only a,b` sweeps only the
+packages listed, refusing a name that is not one: the way to run one
+package's files on the pool. `--update-snapshots` is parsed and forwarded to
 the test path (ritzunit's snapshot switch, #5232).
 
 ## Parity harness

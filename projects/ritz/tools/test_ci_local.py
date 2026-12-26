@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -2829,7 +2830,8 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
 
 OS_BUILD_CMD = "bash projects/indium/tools/build_os.sh"
 RITZ0_OS_STEPS = ("Build the OS image (ritz0)",
-                  "Boot harland built by ritz0 (native + GRUB-EFI, init Tier-1 suite)")
+                  "Boot harland built by ritz0 (native + GRUB-EFI, init Tier-1 suite)",
+                  "OS package suites (ritz0)")
 
 
 def _gate(changed: bool):
@@ -2868,6 +2870,37 @@ def test_a_gate_with_an_unchanged_closure_builds_one_os_image():
     skip, lines = ci_local.scope_compiler_steps(os_steps, _gate(False), None, [], {})
     assert set(skip) == set(RITZ0_OS_STEPS), lines
     assert ci_local.scope_compiler_steps(os_steps, _gate(True), None, [], {})[0] == []
+
+
+@pytest.mark.unit
+def test_ritz0_os_runs_goliaths_suite_under_ritz0_on_the_sweep_pool():
+    """AGAST #7246: #7101's second ritz0 regression failed only goliath's
+    suite under ritz0, which no gate step ran.  The step sweeps the OS
+    packages (`--all --only`, a pool unit per test file, at the job's
+    share) under ritz0, in the train tier."""
+    [step] = [s for s in ci_local.load_steps() if s.name == RITZ0_OS_STEPS[2]]
+    assert step.job == "ritz0-os"
+    words = shlex.split(step.run.splitlines()[-1])
+    assert words[:3] == ["./rz", "test", "--all"], words
+    assert words[words.index("--compiler") + 1] == "ritz0", words
+    assert "goliath" in words[words.index("--only") + 1].split(","), words
+    assert '"${RZ_GATE_JOBS:-$(nproc)}"' in step.run and "--jobs-file" in step.run
+    assert not ci_local.is_release_only(step), step.if_
+
+
+@pytest.mark.unit
+def test_the_ritz0_package_suites_are_keyed_by_ritz0s_own_sources():
+    """A compiler change that leaves ritz0's sources alone runs none of the
+    ritz0 OS steps; one that moves them (reverting d78bcfde609f's
+    move_checker fix, say) runs the package suites."""
+    os_steps = [s for s in ci_local.load_steps() if s.job == "ritz0-os"]
+    still = ci_local.compiler_closure.Decision(True, ["verdict"], ritz0_key="k0",
+                                               ritz0_moved=False)
+    skip, _ = ci_local.scope_compiler_steps(os_steps, still, None, [], {})
+    assert RITZ0_OS_STEPS[2] in skip
+    moved = ci_local.compiler_closure.Decision(True, ["verdict"], ritz0_key="k1",
+                                               ritz0_moved=True)
+    assert ci_local.scope_compiler_steps(os_steps, moved, None, [], {})[0] == []
 
 
 @pytest.mark.unit
@@ -3688,10 +3721,15 @@ def test_the_default_gate_never_skips_a_compiler_step_a_diff_can_break(
 def test_one_package_test_sweep_in_the_gate():
     """AGAST #6104: every package's tests run once per gate, under ritz1, in
     test-all, which every gate runs (run-gate.sh's COMPILER_JOBS).  A second
-    `rz test --all` would test the same packages with the same compiler."""
-    sweeps = [(s.job, s.name) for s in ci_local.load_steps()
+    `rz test --all` would test the same packages with the same compiler.
+    A sweep narrowed by `--only` names another compiler (AGAST #7246)."""
+    sweeps = [s for s in ci_local.load_steps()
               if re.search(r"(^|\s)\./rz test --all\b", s.run)]
-    assert sweeps == [("test-all", "Test workspace")], sweeps
+    whole = [(s.job, s.name) for s in sweeps if "--only" not in s.run]
+    assert whole == [("test-all", "Test workspace")], whole
+    for s in sweeps:
+        if "--only" in s.run:
+            assert "--compiler ritz0" in s.run, (s.job, s.name)
     assert "selfhosted-test" not in ci_local.BOOTSTRAP_JOBS
 
 
