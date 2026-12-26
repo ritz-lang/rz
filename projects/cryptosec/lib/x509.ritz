@@ -315,6 +315,7 @@ const DIGIT_ZERO: u8 = 0x30
 const DIGIT_NINE: u8 = 0x39
 const UTC_TIME_DIGITS: i64 = 12      # YYMMDDhhmmss
 const GENERALIZED_TIME_DIGITS: i64 = 14  # YYYYMMDDhhmmss
+const TIME_ZONE_UTC: u8 = 0x5a           # 'Z', the only zone RFC 5280 4.1.2.5 allows
 
 # True when the `n` bytes at `s` are all decimal digits. The field is
 # untrusted, so its digits are checked before any digit arithmetic.
@@ -362,6 +363,15 @@ fn days_in_month(month: i32, year: i32) -> i32
 
     return 31
 
+# True when the fields name a real second: a month of the year, a day of
+# that month, and a time of day. calendar_to_unix trusts them.
+fn calendar_fields_valid(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> bool
+    if not (1 <= month <= 12)
+        return false
+    if not (1 <= day <= days_in_month(month, year))
+        return false
+    hour < 24 and min < 60 and sec < 60
+
 # Convert calendar time to Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)
 # Simplified - assumes UTC
 pub fn calendar_to_unix(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> i64
@@ -403,7 +413,9 @@ pub fn x509_parse_utc_time(elem: *DerElement, out: *i64) -> i32
     if der_is_utc_time(elem) != 1
         return -1
 
-    if elem.content_len < 13 or not all_digits(elem.content, UTC_TIME_DIGITS)
+    if elem.content_len != (UTC_TIME_DIGITS + 1) as u64
+        return -1
+    if not all_digits(elem.content, UTC_TIME_DIGITS) or elem.content[UTC_TIME_DIGITS] != TIME_ZONE_UTC
         return -1
 
     let yy: i32 = parse_2digit(@elem.content[0])
@@ -420,6 +432,8 @@ pub fn x509_parse_utc_time(elem: *DerElement, out: *i64) -> i32
     else
         year = 1900 + yy
 
+    if not calendar_fields_valid(year, mm, dd, hh, mi, ss)
+        return -1
     *out = calendar_to_unix(year, mm, dd, hh, mi, ss)
     return 0
 
@@ -428,7 +442,10 @@ pub fn x509_parse_generalized_time(elem: *DerElement, out: *i64) -> i32
     if der_is_generalized_time(elem) != 1
         return -1
 
-    if elem.content_len < 15 or not all_digits(elem.content, GENERALIZED_TIME_DIGITS)
+    if elem.content_len != (GENERALIZED_TIME_DIGITS + 1) as u64
+        return -1
+    let digits: i64 = GENERALIZED_TIME_DIGITS
+    if not all_digits(elem.content, digits) or elem.content[digits] != TIME_ZONE_UTC
         return -1
 
     let year: i32 = parse_4digit(@elem.content[0])
@@ -438,6 +455,8 @@ pub fn x509_parse_generalized_time(elem: *DerElement, out: *i64) -> i32
     let mi: i32 = parse_2digit(@elem.content[10])
     let ss: i32 = parse_2digit(@elem.content[12])
 
+    if not calendar_fields_valid(year, mm, dd, hh, mi, ss)
+        return -1
     *out = calendar_to_unix(year, mm, dd, hh, mi, ss)
     return 0
 
@@ -885,7 +904,10 @@ pub fn x509_parse_certificate(der_data: *u8, der_len: u64, cert: *X509Certificat
     cert.serial_len = serial_len as u8
 
     # Signature algorithm (in TBS)
+    let inner_alg_at: u64 = tbs_parser.pos
     cert.sig_algorithm = x509_parse_sig_algorithm(@tbs_parser)
+    let inner_alg_len: i64 = (tbs_parser.pos - inner_alg_at) as i64
+    let inner_alg: [u8] = span_from_ptr<u8>(@tbs_parser.data[inner_alg_at], inner_alg_len)
 
     # Issuer
     if x509_parse_name(@tbs_parser, @cert.issuer) != 0
@@ -908,13 +930,14 @@ pub fn x509_parse_certificate(der_data: *u8, der_len: u64, cert: *X509Certificat
     if x509_parse_tbs_tail(@tbs_parser, cert) != 0
         return -20
 
-    # Signature Algorithm (outer)
-    var outer_alg: u8 = x509_parse_sig_algorithm(@cert_parser)
-    # Should match inner algorithm
-    if outer_alg != cert.sig_algorithm
-        if outer_alg != SIG_ALG_UNKNOWN
-            if cert.sig_algorithm != SIG_ALG_UNKNOWN
-                return -17
+    # The outer AlgorithmIdentifier is not signed, so it must be the signed
+    # one byte for byte (RFC 5280 4.1.1.2), parameters included.
+    let outer_alg_at: u64 = cert_parser.pos
+    x509_parse_sig_algorithm(@cert_parser)
+    let outer_alg_len: i64 = (cert_parser.pos - outer_alg_at) as i64
+    let outer_alg: [u8] = span_from_ptr<u8>(@cert_parser.data[outer_alg_at], outer_alg_len)
+    if inner_alg.is_empty() or not outer_alg.as_strview().eq(inner_alg.as_strview())
+        return -17
 
     # Signature Value
     var sig_bits: DerElement
@@ -927,9 +950,10 @@ pub fn x509_parse_certificate(der_data: *u8, der_len: u64, cert: *X509Certificat
 
     if der_bit_string_content(@sig_bits, @sig_data, @sig_len, @unused) != 0
         return -19
-
-    if sig_len > 512
-        sig_len = 512
+    if unused != 0
+        return -19
+    if sig_len > X509_MAX_SIG_LEN as u64
+        return -21
     mem_copy(@cert.signature[0], sig_data, sig_len)
     cert.signature_len = sig_len
 

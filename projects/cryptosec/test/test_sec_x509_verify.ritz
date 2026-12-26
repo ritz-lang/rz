@@ -1,0 +1,260 @@
+# What a hostile chain can say that the verifier takes at its word.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span
+
+import cryptosec.asn1
+import cryptosec.ca_store
+import cryptosec.p256
+import cryptosec.rsa
+import cryptosec.x509
+import cryptosec.x509_verify
+
+import test.support.x509_certs
+
+const NOW: i64 = 1790000000                 # inside every fixture's validity
+const HOST: StrView = "valet.test"
+const MANY_NAMES: i64 = 15000
+const MANY_SUBTREES: i64 = 7500
+
+[[test_helper]]
+fn trusted(leaf: @&Loaded, inter: @&Loaded, root: @&Loaded) -> bool
+    var chain: [2]*X509Certificate
+    chain[0] = @leaf.cert
+    chain[1] = @inter.cert
+    var anchors: [1]*X509Certificate
+    anchors[0] = @root.cert
+    x509_verify_server_cert(@chain[0], 2, HOST.ptr, HOST.len as i32, NOW, @anchors[0], 1) == 1
+
+# An intermediate that may only issue for purposes other than TLS servers.
+[[test]]
+fn test_chain_refuses_a_server_leaf_under_a_ca_for_other_purposes() -> i32
+    var root: Loaded
+    var inter: Loaded
+    var leaf: Loaded
+    assert root.load(USAGE_ROOT) and inter.load(USAGE_INTER) and leaf.load(USAGE_LEAF), "fixtures"
+    assert trusted(@&leaf, @&inter, @&root), "the chain is good without the restriction"
+    inter.cert.has_ext_key_usage = 1
+    inter.cert.ext_key_usage = 0
+    assert not trusted(@&leaf, @&inter, @&root), "the issuer's extendedKeyUsage binds its leaves"
+    0
+
+fn sequence_of(tag: u8, item: [u8], times: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    let size: i64 = item.len * times
+    out.push(tag)
+    out.push(0x82)
+    out.push((size >> 8) as u8)
+    out.push((size & 0xff) as u8)
+    for _ in 0..times
+        out.push_span(item)
+    out
+
+# 15000 empty names against 7500 empty subtrees, 60 KB in all.
+[[test]]
+fn test_chain_caps_names_times_constraints() -> i32
+    var root: Loaded
+    var inter: Loaded
+    var leaf: Loaded
+    assert root.load(EC_ROOT) and inter.load(EC_INTER) and leaf.load(EC_LEAF), "fixtures"
+    let name: [2]u8 = [0x82, 0]
+    let san: Vec<u8> = sequence_of(0x30, @name, MANY_NAMES)
+    let subtree: [4]u8 = [0x30, 2, 0x82, 0]
+    let permitted: Vec<u8> = sequence_of(0xa0, @subtree, MANY_SUBTREES)
+    let constraints: Vec<u8> = sequence_of(0x30, span_from_vec<u8>(@permitted), 1)
+    leaf.cert.san_data = san.as_ptr()
+    leaf.cert.san_len = san.len() as u64
+    inter.cert.has_name_constraints = 1
+    inter.cert.nc_data = constraints.as_ptr()
+    inter.cert.nc_len = constraints.len() as u64
+    var chain: [2]*X509Certificate
+    chain[0] = @leaf.cert
+    chain[1] = @inter.cert
+    var anchors: [1]*X509Certificate
+    anchors[0] = @root.cert
+    assert x509_verify_chain(@chain[0], 2, @anchors[0], 1) != 1, "the work is refused, not done"
+    0
+
+# The unsigned outer algorithm, ecdsa-with-SHA256 changed to no algorithm.
+[[test]]
+fn test_parse_refuses_an_outer_algorithm_that_is_not_the_signed_one() -> i32
+    var leaf: Loaded
+    assert leaf.load(EC_LEAF), "fixture"
+    # AlgorithmIdentifier: 30 0a 06 08 and 8 OID bytes, straight after the TBS.
+    let tbs: [u8] = span_from_ptr<u8>(leaf.cert.tbs_data, leaf.cert.tbs_len as i64)
+    let at: i64 = (tbs.ptr as i64) - (@leaf.der[0] as i64) + tbs.len + 11
+    assert leaf.der[at] == 0x02, "the last OID byte"
+    leaf.der[at] = 0x7f
+    assert not leaf.parse(), "the two algorithm fields differ"
+    0
+
+# One byte more than the RSA-4096 modulus, inside the signature BIT STRING.
+[[test]]
+fn test_verify_refuses_a_signature_longer_than_the_modulus() -> i32
+    var f: Loaded
+    assert f.load(RSA_4096), "fixture"
+    assert x509_verify_signature(@f.cert, @f.cert.public_key) == 1, "self-signed"
+    let bits_len: i64 = f.len - 512 - 2
+    assert f.der[bits_len] == 0x01, "the BIT STRING's low length byte"
+    f.der[bits_len] = 0x02
+    f.der[3] = f.der[3] + 1
+    f.der[f.len] = 0
+    f.len += 1
+    if f.parse()
+        assert x509_verify_signature(@f.cert, @f.cert.public_key) != 1, "513 bytes are no RSA-4096 signature"
+    0
+
+[[test]]
+fn test_parse_refuses_unused_bits_in_a_signature() -> i32
+    var leaf: Loaded
+    assert leaf.load(EC_LEAF), "fixture"
+    let at: i64 = leaf.len - (leaf.cert.signature_len as i64) - 1
+    assert leaf.der[at] == 0, "the unused-bits byte"
+    leaf.der[at] = 7
+    assert not leaf.parse(), "a signature is whole bytes"
+    0
+
+# X is the field prime itself: 0 in a second spelling.
+[[test]]
+fn test_p256_point_refuses_a_coordinate_past_the_prime() -> i32
+    let x: [32]u8 = [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    let y: [32]u8 = [0x66, 0x48, 0x5c, 0x78, 0x0e, 0x2f, 0x83, 0xd7, 0x24, 0x33, 0xbd, 0x5d, 0x84, 0xa0, 0x6b, 0xb6, 0x54, 0x1c, 0x2a, 0xf3, 0x1d, 0xae, 0x87, 0x17, 0x28, 0xbf, 0x85, 0x6a, 0x17, 0x4f, 0x93, 0xf4]
+    var key: X509PublicKey
+    span_from_ptr<X509PublicKey>(@key, 1).zero()
+    key.algorithm = PUBKEY_TYPE_EC
+    key.curve = EC_CURVE_P256
+    key.key_len = 65
+    key.key_data[0] = 0x04
+    for i in 0..32
+        key.key_data[1 + i] = x[i]
+        key.key_data[33 + i] = y[i]
+    var q: P256Point
+    assert x509_p256_point(@key, @q) != 1, "a coordinate is below the prime"
+    0
+
+const UTC_TIME_TAG: u8 = 0x17
+const GENERALIZED_TIME_TAG: u8 = 0x18
+
+# Parse `text` as the time `tag` names; the parser's status and the time.
+fn parse_time(tag: u8, text: StrView, at: @&i64) -> i32
+    var der: [32]u8
+    der[0] = tag
+    der[1] = text.len as u8
+    for i in 0..text.len
+        der[2 + i] = text.get(i)
+    var parser: DerParser
+    der_parser_init(@parser, @der[0], (text.len + 2) as u64)
+    var elem: DerElement
+    if der_parse_element(@parser, @elem) != 0
+        return -1
+    if tag == UTC_TIME_TAG
+        return x509_parse_utc_time(@elem, at)
+    x509_parse_generalized_time(@elem, at)
+
+[[test_helper]]
+fn time_refused(tag: u8, text: StrView)
+    var at: i64 = 0
+    assert parse_time(tag, text, @&at) != 0, "not a valid time"
+
+[[test]]
+fn test_utc_time_refuses_a_month_past_december() -> i32
+    time_refused(UTC_TIME_TAG, "269901000000Z")
+    time_refused(UTC_TIME_TAG, "261301000000Z")
+    time_refused(UTC_TIME_TAG, "260001000000Z")
+    0
+
+[[test]]
+fn test_utc_time_refuses_a_day_the_month_lacks() -> i32
+    time_refused(UTC_TIME_TAG, "260100000000Z")
+    time_refused(UTC_TIME_TAG, "260431000000Z")
+    time_refused(UTC_TIME_TAG, "260229000000Z")
+    var at: i64 = 0
+    assert parse_time(UTC_TIME_TAG, "240229000000Z", @&at) == 0, "2024 is a leap year"
+    assert at == 1709164800
+    0
+
+[[test]]
+fn test_utc_time_refuses_a_time_past_the_day() -> i32
+    time_refused(UTC_TIME_TAG, "260101240000Z")
+    time_refused(UTC_TIME_TAG, "260101006000Z")
+    time_refused(UTC_TIME_TAG, "260101000060Z")
+    var at: i64 = 0
+    assert parse_time(UTC_TIME_TAG, "261231235959Z", @&at) == 0, "the last second of 2026"
+    assert at == 1798761599
+    0
+
+[[test]]
+fn test_utc_time_refuses_an_offset() -> i32
+    time_refused(UTC_TIME_TAG, "260101000000+0500")
+    time_refused(UTC_TIME_TAG, "260101000000X")
+    time_refused(UTC_TIME_TAG, "260101000000Z0")
+    0
+
+[[test]]
+fn test_generalized_time_refuses_what_utc_time_does() -> i32
+    time_refused(GENERALIZED_TIME_TAG, "20261301000000Z")
+    time_refused(GENERALIZED_TIME_TAG, "20260230000000Z")
+    time_refused(GENERALIZED_TIME_TAG, "20260101000000X")
+    time_refused(GENERALIZED_TIME_TAG, "20260101000000Z0")
+    time_refused(GENERALIZED_TIME_TAG, "20260101000000.5Z")
+    var at: i64 = 0
+    assert parse_time(GENERALIZED_TIME_TAG, "20500101000000Z", @&at) == 0, "a GeneralizedTime"
+    assert at == 2524608000
+    0
+
+# RSAPublicKey: a 1024-bit modulus of ones and the exponent 1.
+[[test]]
+fn test_rsa_parse_refuses_an_exponent_of_one() -> i32
+    var der: Vec<u8> = vec_new<u8>()
+    let head: [6]u8 = [0x30, 0x81, 0x87, 0x02, 0x81, 0x81]
+    der.push_span(@head)
+    der.push(0)
+    for _ in 0..128
+        der.push(0xff)
+    der.push(2)
+    der.push(1)
+    der.push(1)
+    var key: RsaPublicKey
+    assert rsa_parse_public_key(der.as_ptr(), der.len() as i32, @key) != 0, "with e = 1 anyone signs"
+    0
+
+# "valet.test." is the host "valet.test" written absolutely.
+[[test]]
+fn test_chain_refuses_an_excluded_name_with_a_trailing_dot() -> i32
+    var root: Loaded
+    var inter: Loaded
+    var leaf: Loaded
+    assert root.load(EC_ROOT) and inter.load(EC_INTER) and leaf.load(EC_LEAF), "fixtures"
+    var san: Vec<u8> = vec_new<u8>()
+    san.push(0x30)
+    san.push(13)
+    san.push(0x82)
+    san.push(11)
+    san.push_span("valet.test.".as_bytes())
+    var excluded: Vec<u8> = vec_new<u8>()
+    let head: [8]u8 = [0x30, 16, 0xa1, 14, 0x30, 12, 0x82, 10]
+    excluded.push_span(@head)
+    excluded.push_span(HOST.as_bytes())
+    leaf.cert.has_san = 1
+    leaf.cert.san_data = san.as_ptr()
+    leaf.cert.san_len = san.len() as u64
+    inter.cert.has_name_constraints = 1
+    inter.cert.nc_data = excluded.as_ptr()
+    inter.cert.nc_len = excluded.len() as u64
+    var chain: [2]*X509Certificate
+    chain[0] = @leaf.cert
+    chain[1] = @inter.cert
+    var anchors: [1]*X509Certificate
+    anchors[0] = @root.cert
+    let absolute: StrView = "valet.test."
+    let ok: i32 = x509_verify_server_cert(
+        @chain[0], 2, absolute.ptr, absolute.len as i32, NOW, @anchors[0], 1)
+    assert ok != 1, "the final dot does not take a name out of the excluded subtree"
+    0
+
+[[test]]
+fn test_hostname_match_refuses_an_address_under_a_wildcard() -> i32
+    let pattern: StrView = "*.0.0.1"
+    let address: StrView = "127.0.0.1"
+    let hit: i32 = x509_hostname_match(pattern.ptr, pattern.len as i32, address.ptr, address.len as i32)
+    assert hit != 1, "a wildcard stands for a DNS label, never for part of an address"
+    0
