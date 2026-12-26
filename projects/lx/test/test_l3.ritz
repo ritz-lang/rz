@@ -11,9 +11,9 @@ import lib.cow {
 import lib.prot { PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.pipebuf { PipeBuf, Xfer }
 import lib.proc {
-    c_int, next_run, pick_wait, sig_fate,
+    c_int, next_run, pick_wait, sig_fate, wait_target,
     child_signal, status_exited, status_signaled, status_stopped, signal_exit_code,
-    ChildSignal, ChildState, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow,
+    ChildSignal, ChildState, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget,
     STATUS_CONTINUED,
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED,
 }
@@ -215,7 +215,7 @@ fn test_next_run_stays_with_the_current_task() -> i32
             assert false, "nobody is ready"
     0
 
-const EXITS_ONLY: WaitFor = WaitFor { stopped: false, continued: false }
+const EXITS_ONLY: WaitFor = WaitFor { exited: true, stopped: false, continued: false }
 
 [[test]]
 fn test_pick_wait_reaps_the_matching_zombie() -> i32
@@ -224,33 +224,33 @@ fn test_pick_wait_reaps_the_matching_zombie() -> i32
         WaitRow { pid: 3, ppid: 1, pgid: 1, state: ChildState.Zombie },
         WaitRow { pid: 4, ppid: 9, pgid: 1, state: ChildState.Zombie },
     ]
-    match pick_wait(@rows, 1, 1, -1, EXITS_ONLY)
+    match pick_wait(@rows, 1, wait_target(-1, 1), EXITS_ONLY)
         Ready(i) =>
             assert i == 1, "any child"
         Sleep =>
             assert false, "a zombie child is waiting"
         NoChild =>
             assert false, "a zombie child is waiting"
-    match pick_wait(@rows, 1, 1, 2, EXITS_ONLY)
+    match pick_wait(@rows, 1, wait_target(2, 1), EXITS_ONLY)
         Sleep => pass
         Ready(_) =>
             assert false, "that child is still running"
         NoChild =>
             assert false, "that child is still running"
-    match pick_wait(@rows, 1, 1, 4, EXITS_ONLY)
+    match pick_wait(@rows, 1, wait_target(4, 1), EXITS_ONLY)
         NoChild => pass
         Ready(_) =>
             assert false, "pid 4 is not our child"
         Sleep =>
             assert false, "pid 4 is not our child"
-    match pick_wait(@rows, 1, 1, 0, EXITS_ONLY)
+    match pick_wait(@rows, 1, wait_target(0, 1), EXITS_ONLY)
         Ready(i) =>
             assert i == 1, "the same process group"
         Sleep =>
             assert false, "a zombie shares the group"
         NoChild =>
             assert false, "a zombie shares the group"
-    match pick_wait(@rows, 1, 1, -2, EXITS_ONLY)
+    match pick_wait(@rows, 1, wait_target(-2, 1), EXITS_ONLY)
         Sleep => pass
         Ready(_) =>
             assert false, "group 2 is still running"
@@ -344,17 +344,18 @@ fn picked(p: WaitPick) -> i64
 [[test]]
 fn test_pick_wait_reports_a_stop_only_when_asked() -> i32
     var rows: [1]WaitRow = [WaitRow { pid: 2, ppid: 1, pgid: 2, state: ChildState.Stopped(19) }]
-    assert picked(pick_wait(@rows, 1, 1, -1, EXITS_ONLY)) == -1, "waitpid without WUNTRACED sleeps"
-    let untraced: WaitFor = WaitFor { stopped: true, continued: false }
-    assert picked(pick_wait(@rows, 1, 1, -1, untraced)) == 0, "WUNTRACED reports it"
+    let blocking: WaitPick = pick_wait(@rows, 1, wait_target(-1, 1), EXITS_ONLY)
+    assert picked(blocking) == -1, "waitpid without WUNTRACED sleeps"
+    let untraced: WaitFor = WaitFor { exited: true, stopped: true, continued: false }
+    assert picked(pick_wait(@rows, 1, wait_target(-1, 1), untraced)) == 0, "WUNTRACED reports it"
     0
 
 [[test]]
 fn test_pick_wait_reports_a_continue_only_when_asked() -> i32
     var rows: [1]WaitRow = [WaitRow { pid: 2, ppid: 1, pgid: 2, state: ChildState.Continued }]
-    assert picked(pick_wait(@rows, 1, 1, -1, EXITS_ONLY)) == -1, "sleeps"
-    let continued: WaitFor = WaitFor { stopped: false, continued: true }
-    assert picked(pick_wait(@rows, 1, 1, -1, continued)) == 0, "WCONTINUED reports it"
+    assert picked(pick_wait(@rows, 1, wait_target(-1, 1), EXITS_ONLY)) == -1, "sleeps"
+    let continued: WaitFor = WaitFor { exited: true, stopped: false, continued: true }
+    assert picked(pick_wait(@rows, 1, wait_target(-1, 1), continued)) == 0, "WCONTINUED reports it"
     0
 
 [[test]]
@@ -459,4 +460,23 @@ fn test_a_files_page_stays_one_across_fork_and_a_write() -> i32
     let copied: u64 = pte_resolved(forked, 0x300000)
     assert copied == (pte_private(0x300000) | PTE_FILE), "so does the copy a write makes"
     assert pte_resolved(pte_share(pte_private(0x200000)), 0x300000) == pte_private(0x300000), "no other page gains it"
+    0
+
+[[test]]
+fn test_wait_target_tells_group_1_from_any_child() -> i32
+    let rows: [1]WaitRow = [WaitRow { pid: 5, ppid: 2, pgid: 5, state: ChildState.Zombie }]
+    assert picked(pick_wait(@rows, 2, WaitTarget.Any, EXITS_ONLY)) == 0, "any child"
+    match pick_wait(@rows, 2, WaitTarget.Group(1), EXITS_ONLY)
+        NoChild => pass
+        Ready(_) =>
+            assert false, "it is not in group 1"
+        Sleep =>
+            assert false, "there is no child to wait for"
+    0
+
+[[test]]
+fn test_pick_wait_leaves_an_exit_nobody_asked_for() -> i32
+    let rows: [1]WaitRow = [WaitRow { pid: 5, ppid: 2, pgid: 5, state: ChildState.Zombie }]
+    let stops: WaitFor = WaitFor { exited: false, stopped: true, continued: false }
+    assert picked(pick_wait(@rows, 2, WaitTarget.Any, stops)) == -1, "waitid(WSTOPPED) sleeps"
     0

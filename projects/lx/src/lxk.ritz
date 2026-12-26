@@ -58,7 +58,7 @@ import lib.sigframe {
 import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
-import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX }
+import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
 import lib.rlimit { CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
@@ -214,8 +214,8 @@ import lib.rtnl {
 }
 import lib.proc {
     next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
-    status_signaled, status_stopped, child_signal, c_int, ChildState, NextRun, RunKind, SigFate,
-    WaitFor, WaitPick, WaitRow, STATUS_CONTINUED,
+    status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
+    NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import driver_abi.wait { EVENT_DATA }
@@ -302,6 +302,7 @@ struct Task
     pending: u64            # signals sent while masked: bit n-1 is signal n
     shared: SharedPending   # on the sighand owner: those sent to its process
     wake: SleepEnd          # what ends a sleep
+    nice: i64               # setpriority's, -20 to 19
     limits: Limits          # the process's; every thread holds a copy
     locks: LockSet          # mlock's, kept by the task named in `vm`
     prots: ProtMap          # mmap's and mprotect's, kept there too
@@ -329,6 +330,7 @@ var g_host_refs: HostRefs
 # carries each, and the table that keeps them open.
 var g_flights: Flights
 var g_flight_fds: FdTable
+var g_freeing_stranded: bool
 # The running task's break and anonymous mappings: its address space's, in
 # the task table.
 var g_break: *GuestBreak
@@ -361,7 +363,7 @@ var g_fg: i64
 var g_plan: GuestPlan
 var g_arena_used: *u8
 var g_refs: *i64
-var g_cache: FileCache
+var g_cache: *FileCache
 var g_segs: SegTable
 var g_maps: MapTable
 var g_names: *FileNames
@@ -886,8 +888,11 @@ fn release_pipe(id: i64, end: i64) -> bool
         left = g_pipes[id].writers
     if g_pipes[id].readers <= 0 and g_pipes[id].writers <= 0
         g_pipes[id].live = false
-    if end == PIPE_READ and left <= 0
-        abandon_flights(id)
+    if end == PIPE_READ
+        if left <= 0
+            abandon_flights(id)
+        else
+            free_stranded()
     left <= 0
 
 # Nobody can receive from pipe `id` again: the descriptors sent into it go.
@@ -896,6 +901,62 @@ fn abandon_flights(id: i64)
         match g_flights.abandon(id)
             Some(fd) => close_flight(fd)
             None => return
+
+# Close the descriptors in flight on pipes that only descriptors in flight
+# read: a socket sent over itself, or a ring of them. Closing them may
+# strand more, which the loop finds; the calls it makes to itself do nothing.
+fn free_stranded()
+    if g_flights.len() == 0 or g_freeing_stranded
+        return
+    g_freeing_stranded = true
+    loop
+        match stranded_pipe()
+            Some(id) => abandon_flights(id)
+            None => break
+    g_freeing_stranded = false
+
+fn stranded_pipe() -> Option<i64>
+    var reads: [FLIGHT_CAP]i64 = [NO_PIPE; FLIGHT_CAP]
+    var held: [PIPE_SLOTS]i64 = [0; PIPE_SLOTS]
+    for id in 0..PIPE_SLOTS
+        held[id] = g_pipes[id].readers
+    for i in 0..g_flights.len()
+        let fd: i64 = g_flights.fd_at(i)
+        let end: i64 = g_flight_fds.pipe_end(fd)
+        if end == PIPE_READ or end == PIPE_BOTH
+            reads[i] = g_flight_fds.pipe_id(fd)
+            held[reads[i]] -= 1
+        match g_flight_fds.sock_of(fd)
+            Some(sock) =>
+                match stream_only_in_flight(sock)
+                    Some(pipe) =>
+                        reads[i] = pipe
+                        # The socket is one reader, however many rows name it.
+                        if first_flight_of(sock) == i
+                            held[pipe] -= 1
+                    None => pass
+            None => pass
+    g_flights.stranded(@reads, @held)
+
+# The pipe that unix stream `sock` reads, when every descriptor that names
+# the socket is in flight.
+fn stream_only_in_flight(sock: i64) -> Option<i64>
+    if not g_socks.is_unix(sock)
+        return None
+    var flying: i64 = 0
+    for i in 0..g_flights.len()
+        if g_flight_fds.sock_of(g_flights.fd_at(i)).unwrap_or(-1) == sock
+            flying += 1
+    if flying < g_socks.refs_of(sock)
+        return None
+    let stream: LoopStream = g_loopback[sock].stream?
+    stream.input
+
+fn first_flight_of(sock: i64) -> i64
+    for i in 0..g_flights.len()
+        if g_flight_fds.sock_of(g_flights.fd_at(i)).unwrap_or(-1) == sock
+            return i
+    -1
 
 # Close descriptor `fd` of the in-flight table, as its last holder would.
 fn close_flight(fd: i64)
@@ -2376,6 +2437,10 @@ fn mmap_file(
     if path_n <= 0
         return EBADF
     if not space_allows(bytes)
+        return ENOMEM
+    # A page without a line is never written back: refuse the mapping rather
+    # than lose what is stored in it.
+    if writes_back and bytes / PAGE > g_cache.room()
         return ENOMEM
     match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
         Err(fail) => return mmap_refused(fail, len, fixed)
@@ -6646,6 +6711,80 @@ fn linux_getpgid(pid_u: u64) -> i64
         return ESRCH
     g_tasks[slot].pgid
 
+const LINUX_PAUSE: u64 = 34
+const LINUX_GETSID: u64 = 124
+
+fn linux_getsid(pid_u: u64) -> i64
+    let pid: i64 = pid_u as i64
+    let slot: i64 = find_pid(if pid == 0 then self_pid() else pid)
+    if task_ok(slot) then g_tasks[slot].sid else ESRCH
+
+const LINUX_GETPRIORITY: u64 = 140
+const LINUX_SETPRIORITY: u64 = 141
+const PRIO_PROCESS: u64 = 0
+const PRIO_PGRP: u64 = 1
+const PRIO_USER: u64 = 2
+const NICE_MIN: i64 = -20
+const NICE_MAX: i64 = 19
+
+# Whether getpriority's (`kind`, `who`) names task `slot`. A `who` of 0 is
+# the caller, its group or its real user.
+fn has_priority(slot: i64, kind: u64, who: i64) -> bool
+    if not task_live(slot)
+        return false
+    let caller: @Task = @g_tasks[g_cur]
+    let task: @Task = @g_tasks[slot]
+    if kind == PRIO_PROCESS
+        return task.pid == (if who == 0 then caller.pid else who)
+    if kind == PRIO_PGRP
+        return task.pgid == (if who == 0 then caller.pgid else who)
+    task.creds.ruid as i64 == (if who == 0 then caller.creds.ruid as i64 else who)
+
+# getpriority: 20 less the lowest nice value among the tasks named, so no
+# answer looks like an errno.
+fn linux_getpriority(kind: u64, who: i64) -> i64
+    if kind > PRIO_USER
+        return EINVAL
+    var found: i64 = ESRCH
+    for i in 0..g_task_top
+        if has_priority(i, kind, who) and 20 - g_tasks[i].nice > found
+            found = 20 - g_tasks[i].nice
+    found
+
+# setpriority. The nice value is kept, inherited and reported; lxk's
+# scheduler gives equal turns whatever it is.
+fn linux_setpriority(kind: u64, who: i64, asked: i64) -> i64
+    if kind > PRIO_USER
+        return EINVAL
+    let nice: i64 = if asked < NICE_MIN
+        NICE_MIN
+    else if asked > NICE_MAX
+        NICE_MAX
+    else
+        asked
+    let mine: Creds = g_tasks[g_cur].creds
+    var result: i64 = ESRCH
+    for i in 0..g_task_top
+        if not has_priority(i, kind, who)
+            continue
+        let theirs: Creds = g_tasks[i].creds
+        if not mine.privileged() and mine.euid != theirs.ruid and mine.euid != theirs.euid
+            result = EPERM
+        else if nice < g_tasks[i].nice and not mine.privileged()
+            result = EACCES
+        else
+            g_tasks[i].nice = nice
+            if result == ESRCH
+                result = 0
+    result
+
+# pause: sleep until a handler has run.
+fn linux_pause() -> i64
+    if g_tasks[g_cur].caught != 0
+        return EINTR
+    g_yield = true
+    0
+
 fn i32_at(buf: [u8], at: i64) -> i64
     var n: u64 = 0
     var i: i64 = 0
@@ -6795,8 +6934,39 @@ fn allocate_pid() -> i64
             return candidate
 
 enum ForkKind
-    Copy
+    Copy(u64)                   # the child's stack, 0 for the parent's
     Borrow(u64)
+
+const LINUX_TRUNCATE: u64 = 76
+const LINUX_FADVISE: u64 = 221
+const FADV_NOREUSE: u64 = 5
+
+fn linux_truncate(path_va: u64, length: i64) -> i64
+    if length < 0
+        return EINVAL
+    let n: i64 = resolve_user(cwd_fd(), path_va)
+    if n < 0
+        return n
+    let allowed: i64 = access_copied(n, W_OK, AT_EACCESS)
+    if allowed < 0
+        return allowed
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
+    if fd < 0
+        return fd
+    let cut: i64 = hypercall(NATIVE_FTRUNCATE, fd, length, 0, 0)
+    close_native(fd)
+    cut
+
+# posix_fadvise: advice lxk checks and has no use for.
+fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
+    match g_fds.kind_of(fd_slot(fd))
+        FdKind.Empty => EBADF
+        FdKind.Pipe | FdKind.Socket => ESPIPE
+        FdKind.Stdio | FdKind.Synth | FdKind.Host | FdKind.Object | FdKind.Epoll =>
+            if length < 0 or advice > FADV_NOREUSE then EINVAL else 0
 
 fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     if not task_ok(g_cur)
@@ -6807,7 +6977,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     let old: u64 = read_cr3()
     var fresh: u64 = old
     match how
-        Copy =>
+        Copy(_) =>
             fresh = clone_level(old & PTE_ADDR, 0)
             tables_changed()
             write_cr3(old)
@@ -6832,7 +7002,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
         Ok(_) => pass
         Err(_) =>
             match how
-                ForkKind.Copy =>
+                ForkKind.Copy(_) =>
                     drop_level(fresh, 0)
                     free_tree(fresh, 0)
                 ForkKind.Borrow(_) => pass
@@ -6869,7 +7039,10 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].brk = brk
     g_tasks[child].anon = *g_anon
     match how
-        Copy => copy_mappings(space_of(old), space_of(fresh))
+        Copy(stack) =>
+            if stack != 0
+                regs.rsp = stack
+            copy_mappings(space_of(old), space_of(fresh))
         Borrow(stack) =>
             if stack != 0
                 regs.rsp = stack
@@ -6885,7 +7058,15 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     set_kind(child, RunKind.Ready)
     pid
 
-const WUNTRACED: u64 = 2
+const LINUX_WAITID: u64 = 247
+const P_ALL: u64 = 0
+const P_PID: u64 = 1
+const P_PGID: u64 = 2
+const WEXITED: u64 = 4
+const WNOWAIT: u64 = 0x1000000
+# __WNOTHREAD, __WALL and __WCLONE, which name kinds of child lxk has one of.
+const WAIT_KINDS: u64 = 0xE0000000
+const WUNTRACED: u64 = 2            # waitid's WSTOPPED
 const WCONTINUED: u64 = 8
 
 # Tell the waiter child `idx` stopped or continued, once.
@@ -6946,7 +7127,8 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
     reap_unwaited()
     if not task_ok(g_cur)
         return ECHILD
-    let pick: WaitPick = wait_pick(g_cur, which_u as i64, options, g_wait_rows)
+    let target: WaitTarget = wait_target(which_u as i64, g_tasks[g_cur].pgid)
+    let pick: WaitPick = wait_pick(g_cur, target, wait4_wants(options), g_wait_rows)
     match pick
         WaitPick.Ready(idx) =>
             if usage_va != 0
@@ -6967,9 +7149,84 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
             0
         WaitPick.NoChild => ECHILD
 
-# What wait4(`which`, `options`) by task `slot` finds, each task's row put
-# in `rows`.
-fn wait_pick(slot: i64, which: i64, options: u64, rows: [WaitRow]) -> WaitPick
+# The news wait4's `options` ask for: an exit always.
+fn wait4_wants(options: u64) -> WaitFor
+    WaitFor {
+        exited: true, stopped: (options & WUNTRACED) != 0, continued: (options & WCONTINUED) != 0
+    }
+
+# The children waitid(`kind`, `id`) names. None for a kind or an id Linux
+# refuses, a pidfd among them.
+fn waitid_target(kind: u64, id: i64) -> Option<WaitTarget>
+    if kind == P_ALL
+        return Some(WaitTarget.Any)
+    if kind == P_PID and id > 0
+        return Some(WaitTarget.Pid(id))
+    if kind == P_PGID and id >= 0
+        return Some(WaitTarget.Group(if id == 0 then g_tasks[g_cur].pgid else id))
+    None
+
+fn waitid_wants(options: u64) -> WaitFor
+    WaitFor {
+        exited: (options & WEXITED) != 0, stopped: (options & WUNTRACED) != 0,
+        continued: (options & WCONTINUED) != 0
+    }
+
+# waitid. The child's news goes to the siginfo at `info_va`, unless that is
+# null, and WNOWAIT leaves the child to be waited for again.
+fn linux_waitid(kind: u64, id: i64, info_va: u64, options: u64, usage_va: u64) -> i64
+    let news: u64 = WEXITED | WUNTRACED | WCONTINUED
+    if (options & news) == 0 or (options & ((news | WNOHANG | WNOWAIT | WAIT_KINDS) ^ U64_MAX)) != 0
+        return EINVAL
+    let target: WaitTarget = match waitid_target((kind as u32) as u64, id)
+        Some(t) => t
+        None => return EINVAL
+    reap_unwaited()
+    if not task_ok(g_cur)
+        return ECHILD
+    match wait_pick(g_cur, target, waitid_wants(options), g_wait_rows)
+        WaitPick.Ready(idx) => waitid_news(idx, info_va, options, usage_va)
+        WaitPick.NoChild => ECHILD
+        WaitPick.Sleep =>
+            if (options & WNOHANG) == 0
+                g_yield = true
+                return 0
+            var none: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
+            if info_va == 0 then 0 else copy_to_user_at(info_va, @none, 0, SIGINFO_BYTES)
+
+# Report child `idx`, which wait_pick chose, to waitid's caller.
+fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
+    if usage_va != 0
+        charge_cpu(idx)
+        let wrote: i64 = put_rusage(usage_va, g_tasks[idx].process_ns + g_tasks[idx].children_ns)
+        if wrote < 0
+            return wrote
+    let state: ChildState = g_wait_rows[idx].state
+    if info_va != 0
+        let news: ChildSignal = match child_signal(state, g_tasks[idx].status)
+            Some(told) => told
+            None => unreachable("pick_wait picks a child with news")
+        var raw: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
+        put_i32(@raw, 0, SIGCHLD_NUM as i64)
+        put_i32(@raw, 8, news.code)
+        put_i32(@raw, 16, g_tasks[idx].pid)
+        put_i32(@raw, 20, g_tasks[idx].creds.ruid as i64)
+        put_i32(@raw, 24, news.status)
+        if copy_to_user_at(info_va, @raw, 0, SIGINFO_BYTES) < 0
+            return EFAULT
+    if (options & WNOWAIT) != 0
+        return 0
+    match state
+        ChildState.Zombie =>
+            let _pid: i64 = reap(idx, 0)
+        ChildState.Stopped(_) => g_tasks[idx].unreported = ChildState.Running
+        ChildState.Continued => g_tasks[idx].unreported = ChildState.Running
+        ChildState.Running => unreachable("pick_wait picks a child with news")
+    0
+
+# What `target` and `wants` find among the children of task `slot`, each
+# task's row put in `rows`.
+fn wait_pick(slot: i64, target: WaitTarget, wants: WaitFor, rows: [WaitRow]) -> WaitPick
     for i in 0..g_task_top
         let state: ChildState = match g_run[i].kind
             RunKind.Zombie => ChildState.Zombie
@@ -6977,17 +7234,22 @@ fn wait_pick(slot: i64, which: i64, options: u64, rows: [WaitRow]) -> WaitPick
                 g_tasks[i].unreported
         let task: @Task = @g_tasks[i]
         rows[i] = WaitRow { pid: task.pid, ppid: task.ppid, pgid: task.pgid, state: state }
-    let wants: WaitFor = WaitFor { stopped: (options & WUNTRACED) != 0, continued: (options & WCONTINUED) != 0 }
-    pick_wait(rows[0..g_task_top], g_tasks[slot].pid, g_tasks[slot].pgid, which, wants)
+    pick_wait(rows[0..g_task_top], g_tasks[slot].pid, target, wants)
 
 # Whether task `slot`'s blocked call would still block if it ran now. A
 # call that can finish takes its result rather than EINTR, as on Linux: a
 # wait whose child just exited reports it, or ECHILD.
 fn still_blocks(slot: i64) -> bool
     let regs: TaskRegs = g_tasks[slot].regs
-    if regs.rax != LINUX_WAIT4
+    let pick: WaitPick = if regs.rax == LINUX_WAIT4
+        let target: WaitTarget = wait_target(regs.rdi as i64, g_tasks[slot].pgid)
+        wait_pick(slot, target, wait4_wants(regs.rdx), g_wait_rows)
+    else if regs.rax == LINUX_WAITID
+        match waitid_target((regs.rdi as u32) as u64, int_arg(regs.rsi) as i64)
+            Some(target) => wait_pick(slot, target, waitid_wants(regs.r10), g_wait_rows)
+            None => return true
+    else
         return true
-    let pick: WaitPick = wait_pick(slot, regs.rdi as i64, regs.rdx, g_wait_rows)
     match pick
         WaitPick.Sleep => true
         WaitPick.Ready(_) => false
@@ -8014,10 +8276,10 @@ const CLONE_VFORK: u64 = 0x4000
 fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
     if flags == (CLONE_VM | CLONE_VFORK | SIGCHLD_NUM)
         return linux_fork(None, ForkKind.Borrow(stack))
-    if stack == 0 and flags == (SIGCHLD_NUM | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)
-        return linux_fork(Some(ctid), ForkKind.Copy)
-    if stack == 0 and flags == SIGCHLD_NUM
-        return linux_fork(None, ForkKind.Copy)
+    if flags == (SIGCHLD_NUM | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)
+        return linux_fork(Some(ctid), ForkKind.Copy(stack))
+    if flags == SIGCHLD_NUM
+        return linux_fork(None, ForkKind.Copy(stack))
     match decode_clone(flags, stack, ptid, ctid, tls)
         Err(_) => EINVAL
         Ok(ask) =>
@@ -8099,7 +8361,7 @@ fn process_vcpu(how: ForkKind) -> i64
     if not concurrent()
         return parent
     match how
-        ForkKind.Copy => next_process_vcpu()
+        ForkKind.Copy(_) => next_process_vcpu()
         ForkKind.Borrow(_) => parent
 
 # The vCPU the next process with tables of its own runs on, round robin.
@@ -9965,7 +10227,10 @@ fn drop_sock(id: i64) -> bool
             g_netlink[id] = None
             post_closes()
             true
-        Release.Kept | Release.NotOpen => false
+        Release.Kept =>
+            free_stranded()
+            false
+        Release.NotOpen => false
 
 fn hold_socks(table: @FdTable)
     for fd in 0..FD_SLOTS
@@ -11589,6 +11854,7 @@ fn hold_objects(table: @FdTable)
 fn inherit(child: i64, parent: i64)
     set_sched(child, g_run[parent].sched.after_fork())
     g_tasks[child].limits = g_tasks[parent].limits
+    g_tasks[child].nice = g_tasks[parent].nice
     g_tasks[child].affinity = g_tasks[parent].affinity
     g_tasks[child].locks = LockSet.empty()
     g_tasks[child].prots = g_tasks[g_tasks[parent].vm].prots
@@ -13661,6 +13927,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
             SyncPlan.Host(host) => hypercall(NATIVE_FTRUNCATE, host, a2 as i64, 0, 0)
             SyncPlan.Nothing => EINVAL
             SyncPlan.Bad => EBADF
+    if nr == LINUX_TRUNCATE
+        return linux_truncate(a1, a2 as i64)
+    if nr == LINUX_FADVISE
+        return linux_fadvise(a1, a3 as i64, a4)
     if nr == LINUX_FSYNC or nr == LINUX_FDATASYNC
         return linux_fsync(a1)
     if nr == LINUX_PIPE
@@ -13755,11 +14025,13 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_VFORK
         return linux_fork(None, ForkKind.Borrow(0))
     if nr == LINUX_FORK
-        return linux_fork(None, ForkKind.Copy)
+        return linux_fork(None, ForkKind.Copy(0))
     if nr == LINUX_EXECVE
         return linux_exec(a1, a2, a3)
     if nr == LINUX_WAIT4
         return linux_wait4(int_arg(a1), a2, a3, a4)
+    if nr == LINUX_WAITID
+        return linux_waitid(a1, int_arg(a2) as i64, a3, a4, a5)
     if nr == LINUX_KILL
         return linux_kill(int_arg(a1), int_arg(a2))
     if nr == LINUX_CLOCK_NANOSLEEP
@@ -13776,6 +14048,14 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_getpgid(int_arg(a1))
     if nr == LINUX_GETPGRP
         return linux_getpgrp()
+    if nr == LINUX_GETSID
+        return linux_getsid(int_arg(a1))
+    if nr == LINUX_PAUSE
+        return linux_pause()
+    if nr == LINUX_GETPRIORITY
+        return linux_getpriority((a1 as u32) as u64, int_arg(a2) as i64)
+    if nr == LINUX_SETPRIORITY
+        return linux_setpriority((a1 as u32) as u64, int_arg(a2) as i64, int_arg(a3) as i64)
     if nr == LINUX_SETSID
         return linux_setsid()
     if nr == LINUX_MSYNC
@@ -14218,6 +14498,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_shm = plan.shm_gpa as *ShmNames
     g_names = plan.names_gpa as *FileNames
     g_owners = plan.owners_gpa as *OwnerTable
+    g_cache = plan.fcache_gpa as *FileCache
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }

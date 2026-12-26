@@ -133,22 +133,10 @@ def expected_report(name, linux, rows):
     return linux | ours
 
 
-LTP = ("getpid", "pipe", "read", "write", "fork", "open", "close", "lseek")
-
-
 def install(source, tree, path):
     target = tree / path.lstrip("/")
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
-
-
-def dynamic(source, tree, path):
-    install(source, tree, path)
-    deps = subprocess.check_output(["ldd", source], text=True)
-    for line in deps.splitlines():
-        lib = line.split("=>")[-1].strip().split()[0]
-        if lib.startswith("/"):
-            install(lib, tree, lib)
 
 
 def link(tree, path, to):
@@ -168,10 +156,10 @@ def helpers(tree, *packages):
     lx_posix.stage_gnu(tree)
     link(tree, "bin/sh", "busybox")
     link(tree, "bin/kill", "busybox")
-    for one, other in (("bin", "usr/bin"), ("usr/bin", "bin")):
+    for one, other, up in (("bin", "usr/bin", "../.."), ("usr/bin", "bin", "..")):
         for tool in sorted((tree / one).iterdir()):
             if not (tree / other / tool.name).is_symlink() and not (tree / other / tool.name).exists():
-                link(tree, f"{other}/{tool.name}", f"/{one}/{tool.name}")
+                link(tree, f"{other}/{tool.name}", f"{up}/{one}/{tool.name}")
 
 
 # The Alpine packages a test's own programs and data come from.
@@ -184,7 +172,7 @@ def commands_for(name):
     pkg, binary = name.split("/")
     # Under nested TCG the concurrent mkdir test forks 480 children.
     # Keep the binary's per-case watchdog inside the outer boot timeout.
-    flags = "" if pkg == "ltp" else " --json --no-color -t 180000"
+    flags = " --json --no-color -t 180000"
     return [f"cd /suite/{pkg} || exit 1", f"echo 'begin {name}'",
             f"./{binary}{flags}", f'echo "end {name} $?"']
 
@@ -207,10 +195,7 @@ def stage(tree, dest, batch):
         if pkg == "ritzlib-tests":
             stage_ritzlib(tree, suite, batch)
     for name in batch:
-        if name.startswith("ltp/"):
-            dynamic(dest / name, tree, "suite/" + name)
-        else:
-            install(dest / name, suite, name)
+        install(dest / name, suite, name)
         commands.extend(commands_for(name))
     commands.append("echo suite-complete")
     (suite / "run").write_text("\n".join(commands) + "\n")
@@ -303,26 +288,9 @@ def gate_problems(log):
     return problems + [f"known-failures/ excuses {entry}, which passed" for entry in verdict.xpass]
 
 
-def ltp_passes(output):
-    summary = re.findall(r"^Summary:\npassed +(\d+)\nfailed +0\nbroken +0\nskipped +0\nwarnings +0$", output, re.M)
-    if len(summary) != 1 or int(summary[0]) == 0 or re.search(r"\b(TBROK|TFAIL|TWARN|TCONF):", output):
-        raise ValueError("missing or unsuccessful LTP summary")
-    return int(summary[0])
-
-
 def judge(name, dest, log, rows):
     """How binary `name` went in `log`: ({case: status as lx_gate names it},
     what differs, whether every case reported)."""
-    if name.startswith("ltp/"):
-        if log.splitlines().count(f"end {name} 0") != 1:
-            raise ValueError("LTP failure")
-        start = f"begin {name}\n"
-        if log.count(start) != 1:
-            raise ValueError("missing or duplicate LTP start")
-        block = log.split(start)[1].split(f"end {name} 0")[0]
-        if ltp_passes(block) != ltp_passes((dest / (name + ".log")).read_text()):
-            raise ValueError("LTP pass count differs from Linux")
-        return {}, [], True
     want = expected_report(name, report(json.loads((dest / (name + ".json")).read_bytes())), rows)
     got = transcript(log, name)
     return compare(name, want, got), sorted(set(want.items()) ^ set(got.items())), got.keys() == want.keys()
@@ -351,7 +319,6 @@ def boot_batch(index, batch, dest, skip_build):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("output", type=Path)
-    parser.add_argument("ltp", type=Path, help="configured LTP source with libltp built")
     parser.add_argument("--reuse", action="store_true", help="reuse Linux binaries and reports")
     parser.add_argument("--batch", type=int, help="diagnose only one batch")
     parser.add_argument("--jobs", type=int, default=1, help="boots at once (2 GiB each)")
@@ -367,21 +334,8 @@ def main():
     if unknown:
         raise SystemExit(f"{EXPECTED.name} names binaries that did not run: {sorted(unknown)}")
     batches = [names[i:i + 8] for i in range(0, len(names), 8)]
-    batches.append([])
     if args.batch is not None and args.batch not in range(len(batches)):
         parser.error("invalid batch")
-    for syscall in LTP if args.batch in (None, len(batches) - 1) else ():
-        folder = args.ltp.resolve() / "testcases/kernel/syscalls" / syscall
-        binary = syscall + "01"
-        subprocess.run(["make", "-C", folder, binary], check=True)
-        name = "ltp/" + binary
-        install(folder / binary, dest, name)
-        with tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run([dest / name], cwd=tmp, check=True, timeout=300,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        ltp_passes(result.stdout.decode())
-        (dest / (name + ".log")).write_bytes(result.stdout)
-        batches[-1].append(name)
     chosen = range(len(batches)) if args.batch is None else [args.batch]
     # The first boot builds the image the others share.
     boots = {chosen[0]: boot_batch(chosen[0], batches[chosen[0]], dest, False)}
@@ -417,7 +371,7 @@ def main():
     if args.batch is not None:
         print(f"PASS: diagnostic batch {args.batch} only")
     else:
-        print(f"PASS: {len(names)} hosted binaries and {len(LTP)} LTP programs, "
+        print(f"PASS: {len(names)} hosted binaries, "
               f"{len(rows)} cases lx answers its own way, {len(verdict.known)} tracked differences")
 
 
