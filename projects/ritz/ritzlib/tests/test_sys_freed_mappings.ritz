@@ -1,0 +1,149 @@
+# Tests for ritzlib.sys's freed mappings: what the Linux page hooks keep for
+# its next mapping of as many pages, and malloc's large blocks through it.
+
+import ritzlib.sys
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.span
+
+const PAGE: i64 = 4096
+
+# 16 KiB and malloc's header take five pages.
+const NODE_BYTES: i64 = 16384
+const NODE_MAPPING: i64 = 5 * PAGE
+
+# marked_pages marks the last byte of every MARK_STRIDE: eight a page, so an
+# 8 MiB run is quick to mark and a block not zeroed still shows its marks.
+const MARK_STRIDE: i64 = 512
+
+# `n` pages of marked memory and a spare page, so that `n` whole pages start
+# on a page boundary inside it (pages_of): runs for a cache to keep. The cache
+# only links and zeroes what it keeps, so pages a Vec owns serve as well as
+# mappings, and go back with the Vec.
+fn marked_pages(n: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>((n + 1) * PAGE)
+    for k in 0..(n + 1) * PAGE / MARK_STRIDE
+        v[k * MARK_STRIDE + MARK_STRIDE - 1] = 0x77
+    v
+
+# Pages `first` to `first + n` of `v`, counted from its first page boundary.
+fn pages_of(v: @Vec<u8>, first: i64, n: i64) -> Span<u8>
+    let to_boundary: i64 = (PAGE - v.as_ptr() as i64 % PAGE) % PAGE
+    let lo: i64 = to_boundary + first * PAGE
+    v[lo..lo + n * PAGE]
+
+# True when every byte of `run` is zero.
+fn all_zero(run: Span<u8>) -> bool
+    for b in run
+        if b != 0
+            return false
+    true
+
+[[test]]
+fn test_freed_mappings_gives_a_kept_mapping_back_zeroed() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let pages: Vec<u8> = marked_pages(3)
+    let run: Span<u8> = pages_of(@pages, 0, 3)
+    assert cache.keep(run), "three pages are kept"
+    assert cache.kept_bytes() == 3 * PAGE
+    match cache.take(3 * PAGE)
+        Some(again) =>
+            assert again.as_ptr() == run.as_ptr(), "the kept mapping"
+            assert again.len() == 3 * PAGE
+            assert all_zero(again), "reads as zero, as a fresh mapping does"
+        None =>
+            assert false, "a mapping of as many pages is kept"
+    assert cache.kept_bytes() == 0
+    assert cache.take(3 * PAGE).is_none(), "taken once"
+    0
+
+[[test]]
+fn test_freed_mappings_matches_by_whole_pages() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let pages: Vec<u8> = marked_pages(2)
+    let run: Span<u8> = pages_of(@pages, 0, 2)
+    assert cache.keep(run)
+    assert cache.take(3 * PAGE).is_none(), "three pages are not two"
+    assert cache.take(PAGE).is_none(), "nor is one"
+    match cache.take(PAGE + 1)
+        Some(again) =>
+            assert again.as_ptr() == run.as_ptr(), "PAGE + 1 bytes map two pages"
+            assert again.len() == 2 * PAGE, "the whole pages"
+        None =>
+            assert false, "PAGE + 1 bytes is two pages"
+    0
+
+[[test]]
+fn test_freed_mappings_keeps_a_mapping_released_in_parts_as_its_parts() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let pages: Vec<u8> = marked_pages(2)
+    let first: Span<u8> = pages_of(@pages, 0, 1)
+    let second: Span<u8> = pages_of(@pages, 1, 1)
+    assert cache.keep(second), "the second page alone"
+    assert cache.keep(first), "then the first"
+    assert cache.take(2 * PAGE).is_none(), "two released pages are not one mapping of two"
+    match cache.take(PAGE)
+        Some(again) =>
+            assert again.as_ptr() == first.as_ptr(), "the last page released"
+        None =>
+            assert false, "a page is kept"
+    match cache.take(PAGE)
+        Some(again) =>
+            assert again.as_ptr() == second.as_ptr(), "then the one before it"
+        None =>
+            assert false, "both pages are kept"
+    0
+
+[[test]]
+fn test_freed_mappings_refuses_what_munmap_would() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let pages: Vec<u8> = marked_pages(2)
+    let run: Span<u8> = pages_of(@pages, 0, 2)
+    assert not cache.keep(run.slice(16, 16 + PAGE)), "not on a page boundary"
+    assert not cache.keep(span_empty<u8>()), "no mapping"
+    assert not cache.keep(run.slice(0, 0)), "no length"
+    assert cache.take(0).is_none()
+    assert cache.take(0 - PAGE).is_none()
+    assert cache.kept_bytes() == 0
+    0
+
+[[test]]
+fn test_freed_mappings_refuses_a_mapping_over_the_block_limit() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let pages: Vec<u8> = marked_pages(FREED_MAPPING_PAGES_MAX + 1)
+    let run: Span<u8> = pages_of(@pages, 0, FREED_MAPPING_PAGES_MAX + 1)
+    assert not cache.keep(run), "the caller unmaps it"
+    assert cache.take(run.len()).is_none(), "nor is one that size handed out"
+    assert cache.take(9223372036854775807).is_none(), "nor does the largest length wrap"
+    assert cache.kept_bytes() == 0
+    0
+
+[[test]]
+fn test_freed_mappings_keeps_no_more_than_its_byte_limit() -> i32
+    var cache: FreedMappings = freed_mappings_new()
+    let block: i64 = FREED_MAPPING_PAGES_MAX
+    let fit: i64 = FREED_MAPPINGS_BYTES_MAX / (block * PAGE)
+    let pages: Vec<u8> = marked_pages(fit * block + 1)
+    for k in 0..fit
+        assert cache.keep(pages_of(@pages, k * block, block)), "under the limit"
+    assert cache.kept_bytes() == FREED_MAPPINGS_BYTES_MAX
+    assert not cache.keep(pages_of(@pages, fit * block, 1)), "one page more is over the limit"
+    assert cache.kept_bytes() == FREED_MAPPINGS_BYTES_MAX
+    0
+
+# A NODE_BYTES block from malloc, freed: where it was.
+fn freed_node() -> *u8
+    var v: Vec<u8> = vec_zeroed<u8>(NODE_BYTES)
+    v[NODE_BYTES - 1] = 0x77
+    v.as_ptr()
+
+[[test]]
+fn test_malloc_reuses_a_freed_large_block_zeroed() -> i32
+    let kept_before: i64 = freed_mappings_bytes()
+    let freed: *u8 = freed_node()
+    assert freed_mappings_bytes() == kept_before + NODE_MAPPING, "free keeps its pages mapped"
+    let again: Vec<u8> = vec_with_cap<u8>(NODE_BYTES - 10)
+    assert again.as_ptr() == freed, "the next block of as many pages is the freed one"
+    assert freed_mappings_bytes() == kept_before
+    assert *(again.as_ptr() + NODE_BYTES - 1) == 0, "reads as zero, as fresh pages do"
+    0

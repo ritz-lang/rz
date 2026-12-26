@@ -765,6 +765,22 @@ before anything allocated under it is freed. To give one subsystem its own
 pages instead, build its collections on `h.allocator()` or `src.allocator()`
 (below): those blocks go back to their own source whatever is installed.
 
+On Linux, `ritzlib.sys`'s hooks keep a freed mapping of up to
+`FREED_MAPPING_PAGES_MAX` (32) pages mapped, up to `FREED_MAPPINGS_BYTES_MAX`
+(8 MiB) in all, and hand it to the next map of as many pages, zeroed again: a
+program that frees and allocates blocks of a few pages in turn does not fault
+in fresh pages for each. Harland's hooks keep nothing, since a Harland
+process's pages come from the kernel's heap, and nor does a kernel's own
+source. The cache is a `FreedMappings` (`ritzlib.sys`, Linux only).
+
+| Method / function | Signature | Description |
+|-------------------|-----------|-------------|
+| `freed_mappings_new` | `fn() -> FreedMappings` | An empty cache |
+| `c.take(len)` | `fn(len: i64) -> Option<Span<u8>>` | A kept mapping of as many whole pages as `len` spans, zeroed; `None` when none is kept |
+| `c.keep(run)` | `fn(run: Span<u8>) -> bool` | Keep the mapped run of pages; `false` (the caller unmaps it) when not page-aligned or over either limit |
+| `c.kept_bytes()` | `fn() -> i64` | The bytes kept |
+| `freed_mappings_bytes` | `fn() -> i64` | The bytes `ritzlib.sys`'s hooks keep (Linux only) |
+
 #### Allocator
 
 `malloc`/`free`/`realloc` are one global heap. An `Allocator` is any other

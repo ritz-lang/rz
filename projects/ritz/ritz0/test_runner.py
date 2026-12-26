@@ -1076,14 +1076,51 @@ def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
     keep, error = _keep_global_symbols(runner)
     if error:
         return [], f"ritzunit: {error}"
+    hooks, error = _platform_hooks_defined(runner)
+    if error:
+        return [], f"ritzunit: {error}"
     keep_file = os.path.join(tmpdir, "ritzunit_keep_global.txt")
-    Path(keep_file).write_text("\n".join(keep) + "\n")
+    Path(keep_file).write_text("\n".join(keep + hooks) + "\n")
     result = subprocess.run(
-        ["objcopy", f"--keep-global-symbols={keep_file}", runner],
+        ["objcopy", f"--keep-global-symbols={keep_file}",
+         *[f"--weaken-symbol={h}" for h in hooks], runner],
         capture_output=True, text=True)
     if result.returncode != 0:
         return [], f"ritzunit: objcopy failed: {result.stderr}"
     return shared + [runner], None
+
+
+# The core's platform hooks (ritzlib.memory, ritzlib.hashmap): ritzlib.sys
+# defines them for a hosted program, and the module holding `_start` (the test
+# module) emits weak raw-syscall stand-ins for a program that links no sys.
+PLATFORM_HOOKS = ("ritz_platform_page_map", "ritz_platform_page_unmap",
+                  "ritz_platform_fatal", "ritz_platform_random_key")
+
+
+def _platform_hooks_defined(obj: str) -> Tuple[List[str], Optional[str]]:
+    """The platform hooks `obj` defines strongly: ritzlib.sys's, in the runner.
+
+    build_runner_objects keeps these global but weakens them, instead of
+    localizing them with the rest. Localized, a test that does not import
+    ritzlib.sys itself would call the test module's stand-ins and never sys's
+    hooks. Weak, a test module's own strong hook (a kernel's, a stub) still
+    wins, and otherwise the runner's copy does: the final link takes the
+    runner before the test module (build_test_binary), and the linker keeps
+    the first weak definition it meets. A hook `obj` only references is left
+    alone: weakening an undefined reference would let it resolve to nothing.
+    """
+    result = subprocess.run(["readelf", "-sW", obj],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return [], f"readelf failed: {result.stderr}"
+    hooks = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        # Num: Value Size Type Bind Vis Ndx Name
+        if len(parts) == 8 and parts[4] == "GLOBAL" and parts[6] != "UND" \
+                and parts[7] in PLATFORM_HOOKS:
+            hooks.append(parts[7])
+    return list(dict.fromkeys(hooks)), None
 
 
 def _keep_global_symbols(obj: str) -> Tuple[List[str], Optional[str]]:
@@ -1175,7 +1212,9 @@ def build_test_binary(source_path: str, tmpdir: str,
         # ritz0 compiled a scratch copy: name the file the user can open.
         return None, error.replace(harness_path, str(source_path))
 
-    # A module both the test and ritzunit import is in both lists once.
+    # A module both the test and ritzunit import is in both lists once. The
+    # harness goes last: its weak platform hook stand-ins must come after the
+    # runner's weak ritzlib.sys hooks (_platform_hooks_defined).
     objects = list(dict.fromkeys(dep_objects + runner_objects))
     return _link(objects + [harness_obj], os.path.join(tmpdir, "test"),
                  [str(s.path()) for s in test_plan.swaps])
