@@ -7,9 +7,9 @@ Listens on a unix socket, starts QEMU with its first serial port connected to
 it (`-chardev socket,id=con,path=SOCK -serial none -device
 isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600`, appended to
 QEMU_ARGV), and then plays the session below: wait for rzsh's prompt (PROMPT),
-type a command a byte at a time (COM1's receive interrupt drains a 16-byte
-FIFO into the console's ring buffer; pacing keeps that FIFO from overrunning),
-wait for the next prompt and check what the command printed.
+type a command as one burst (TYPE_BURST_MAX: QEMU's UART paces it to its
+FIFO, and the guest's line discipline holds a whole line), wait for the next
+prompt and check what the command printed.
 
 RDB_PIPE=BASE also gives the guest a COM2 for rdb's debug stub
 (projects/rdb/DESIGN.md, "The transport"): `-chardev
@@ -105,8 +105,14 @@ import time
 _PROMPT_DIR = rb"(?:~|/|\?)[^\s>\x1b]*> "
 PROMPT = re.compile(rb"(?:[\r\n]|\x1b\[[0-9;?]*[A-Za-z])" + _PROMPT_DIR + rb"|" + _PROMPT_DIR + rb"\Z")
 _PROMPT_TAIL = re.compile(_PROMPT_DIR + rb"\Z")
-# Seconds between typed bytes, so COM1's 16-byte FIFO never overruns.
-TYPE_DELAY = float(os.environ.get("SHELL_TYPE_DELAY", "0.02"))
+# The most one Console.type_bytes call sends. QEMU's UART takes a byte from
+# the socket only when its FIFO has room, so typing at full speed overruns
+# nothing in COM1. Past it, the guest's line discipline holds a 16 KiB input
+# queue, a 256-byte edit line and a 256-byte echo queue
+# (projects/harland/kernel/src/tty/ldisc.ritz), so a burst that fits all three
+# is never cut, as long as the guest has answered the last one first:
+# callers wait for a prompt or a marker between lines.
+TYPE_BURST_MAX = 256
 # Seconds _feed_until waits after udp-recv's prompt for the datagrams still
 # in flight to be dropped (a guest's netd needs them; a stub guest doesn't).
 NET_SETTLE = float(os.environ.get("SHELL_NET_SETTLE", "1.0"))
@@ -617,14 +623,17 @@ class Console:
         self.type_bytes((line + "\r").encode())
 
     def type_bytes(self, data: bytes) -> None:
-        """Type data. A guest that hung up (rzsh killed, init powered off)
-        takes nothing; the next expect() reports it."""
-        for b in data:
-            try:
-                self.conn.sendall(bytes([b]))
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            time.sleep(TYPE_DELAY)
+        """Type data, at once. More than TYPE_BURST_MAX bytes is refused
+        (ValueError): the guest could drop some. A guest that hung up (rzsh
+        killed, init powered off) takes nothing; the next expect() reports
+        it."""
+        if len(data) > TYPE_BURST_MAX:
+            raise ValueError(f"{len(data)} bytes typed at once, more than the guest's "
+                             f"{TYPE_BURST_MAX}-byte line: {data[:40]!r}...")
+        try:
+            self.conn.sendall(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
 
 # What `reboot` prints, in order: the kernel takes the request, wipes the

@@ -30,7 +30,7 @@
 #     as is a write to the /sys files in the view;
 #   - the login builds a package in its home with the image's toolchain
 #     (/bin, /lib, /share and /src/rz, the dev box's) and runs it, then
-#     builds rzsh in its own copy of /src/rz from the same object store;
+#     builds rzsh in a copy of a /src/rz workspace from the same object store;
 #   - one `rm -rf` removes a tree of over a thousand files from its home;
 #   - the home is a dataset of the storage disk under the account's key, made
 #     at the login, where ~/keepsake is written, and locked at its logout;
@@ -167,9 +167,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # The storage disk, raw so its bytes can be searched. Blank: the first boot
-# formats it. Sparse, with room for the login's copy of /src/rz.
+# formats it. Sparse, with room for the login's builds.
 STORAGE="$WORK/storage.img"
-truncate -s 2G "$STORAGE"
+truncate -s 512M "$STORAGE"
 
 # netd drives a NIC behind an IOMMU only.
 QEMU=(qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" -smp 4 -m 2G
@@ -259,5 +259,5 @@ for text in keepsake still-here-after-the-reboot jimmys-own-words scratch-under-
         exit 1
     fi
 done
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of /src/rz, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in"
 exit 0

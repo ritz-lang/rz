@@ -7,7 +7,7 @@
     login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
-shell_session.py does (its Console types a byte at a time). The session:
+shell_session.py does (its Console types a line at once). The session:
 
   1. `login: ` appears: init started authd and /bin/login.
   2. The user (harland, unless --user) with a wrong password: `Login incorrect`, no sooner than
@@ -49,7 +49,8 @@ shell_session.py does (its Console types a byte at a time). The session:
  10. BOOT 1: the login builds a package in its home with the image's own
      toolchain, as `rz new` scaffolds it but for a main that imports a
      library of the image's /src/rz it does not declare, and runs it. Then
-     it copies /src/rz into the home and builds a program there (WORKSPACE_PROGRAM),
+     it copies a workspace of /src/rz (WORKSPACE) into the home, adds
+     WORKSPACE_PROGRAM's package from /src/rz to it and builds it there,
      through the object store the package's build filled.
  11. BOOT 1: `cp -r` of two big directories of /src/rz into the home, and one
      `rm -rf` removes them.
@@ -133,9 +134,11 @@ PACKAGE_MAIN = (
     "    0",
 )
 PACKAGE_PRINTS = "300286872"
-# The program the login then builds in its own copy of /src/rz. It declares no
-# dependency on /share/ritzlib, so its import search path is not the one
-# `rz new` gives PACKAGE, though both link ritzlib.
+# The workspace of /src/rz the login copies, four files, and the program it
+# then builds in the copy. The program declares no dependency on
+# /share/ritzlib, so its import search path is not the one `rz new` gives
+# PACKAGE, though both link ritzlib.
+WORKSPACE = "projects/rz/testdata/fixtures/harland-workspace"
 WORKSPACE_PROGRAM = "rzsh"
 # Directories of /src/rz with hundreds of files each, more than one getdents64
 # call lists. The second is copied into the copy of the first.
@@ -363,10 +366,12 @@ class Session:
                    self.con.buf)
 
     def build_in_a_workspace_copy(self) -> None:
-        """Copy /src/rz into the home and build WORKSPACE_PROGRAM there, on
-        the object store build_package filled."""
-        self.run_line("cp -r /src/rz rz", lambda p: p == [], "copies the workspace")
-        self.run_line(f"cd /home/{self.user}/rz", lambda p: p == [], "enters the copy")
+        """Copy WORKSPACE into the home, add WORKSPACE_PROGRAM's package and
+        build it there, on the object store build_package filled."""
+        self.run_line(f"cp -r /src/rz/{WORKSPACE} ws", lambda p: p == [], "copies a workspace")
+        self.run_line(f"cp -r /src/rz/projects/{WORKSPACE_PROGRAM} ws/projects",
+                      lambda p: p == [], "adds a package to it")
+        self.run_line(f"cd /home/{self.user}/ws", lambda p: p == [], "enters the copy")
         self.run_line(f"rz build {WORKSPACE_PROGRAM}",
                       lambda p: any("✓" in line and WORKSPACE_PROGRAM in line for line in p),
                       f"builds {WORKSPACE_PROGRAM} in the copy")
