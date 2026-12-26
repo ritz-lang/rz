@@ -79,7 +79,7 @@ In the gate:
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
 | `test_login_boot.sh`, `test_sshd_boot.sh` | the mode under test is what init boots into: the console login, sshd |
 | `test_shell_boot.sh` | init's shell mode, to its exit and the power-off |
-| `test_dig_boot.sh`, `test_grab_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`, `test_dns_acceptance_boot.sh`, `rperf/tools/test_indium_boot.sh`, `tempest/tools/test_indium_boot.sh`, `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against a host network fixture of their own |
+| `test_dig_boot.sh`, `test_grab_boot.sh`, `test_adele_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`, `test_dns_acceptance_boot.sh`, `rperf/tools/test_indium_boot.sh`, `tempest/tools/test_indium_boot.sh`, `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against a host network fixture of their own |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`, `test_selfbuild_boot.sh` | the compiler's image, with the sources on it |
 | `test_rz_test_boot.sh --set` | the dev box with the monorepo on its storage disk, a fresh copy for each package's `rz test` |
