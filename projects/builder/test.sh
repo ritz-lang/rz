@@ -171,8 +171,9 @@ case_name="git"
 # a local clone (git-upload-pack) and a push (git-receive-pack), with no
 # stderr from init, so a missing template directory would show; git over
 # http (git-remote-http reaches curl: the refused port is curl's message,
-# not a missing helper's); and http_backend_server.py's git-http-backend
-# from `git --exec-path`.
+# not a missing helper's); http_backend_server.py's git-http-backend
+# from `git --exec-path`; and support/daemon.ritz's `git daemon`, serving
+# a fetch and a push over git:// on loopback.
 git_probe='set -e
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/tmp
 command -v git >/dev/null || { echo "no git on PATH"; exit 1; }
@@ -187,9 +188,22 @@ test "$(git -C /tmp/b.git rev-parse main)" = "$(git rev-parse HEAD)"
 test -x "$(git --exec-path)/git-http-backend"
 http=$(git ls-remote http://127.0.0.1:9/r.git 2>&1 || true)
 case $http in *"Failed to connect"*) ;; *) echo "git over http: $http"; exit 1 ;; esac
+git daemon --reuseaddr --listen=127.0.0.1 --port=9418 --base-path=/tmp \
+    --export-all --enable=receive-pack --detach --pid-file=/tmp/daemon.pid
+tries=0
+until served=$(git ls-remote git://127.0.0.1/b.git main 2>/dev/null) && [ -n "$served" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 50 ] || { echo "git daemon serves nothing on 127.0.0.1:9418"; exit 1; }
+    sleep 0.1
+done
+test "${served%%	*}" = "$(git rev-parse HEAD)"
+echo three >> a && git -c user.name=t -c user.email=t@t commit -qam three
+git push -q git://127.0.0.1/b.git main
+test "$(git -C /tmp/b.git rev-parse main)" = "$(git rev-parse HEAD)"
+kill "$(cat /tmp/daemon.pid)"
 echo ok'
 if out="$(run sh -c "$git_probe" 2>&1)" && [[ $out == ok ]]; then
-    ok "git inits, clones and pushes locally, and git-http-backend is on its exec path"
+    ok "git inits, clones and pushes locally and over git daemon, and git-http-backend is on its exec path"
 else
     bad "git probe: $out"
 fi
