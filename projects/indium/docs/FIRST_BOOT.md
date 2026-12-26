@@ -123,6 +123,10 @@ Turn EBS encryption on in the AMI's block device mapping.
 What else the metadata service tells an instance, and the design for hearing
 that EC2 is about to take it away: [`EC2_METADATA.md`](EC2_METADATA.md).
 
+Reaching an instance through AWS Session Manager, with no inbound port, is
+designed but not built: [SESSION_MANAGER.md](SESSION_MANAGER.md). Its section
+2 has a route that needs no code of ours.
+
 ## Secrets
 
 Passwords and passphrases live in buffers zeroed on drop. They are in no
