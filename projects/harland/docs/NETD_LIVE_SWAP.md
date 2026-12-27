@@ -71,7 +71,7 @@ What survives a swap:
    snapshot's schema (section 4), then starts netd B in a fresh job from its
    manifest. B sends `Ready`. It holds no device and serves nothing yet.
 2. **Freeze:** svcd sends `Freeze` to A. A finishes its current pass (at most
-   one RX batch of 64 frames), stops polling, serializes its state with its ring
+   one RX batch of 64 frames), stops serving, serializes its state with its ring
    indices and the time into svcd's buffer, and answers `Frozen`. A missing answer within 5 ms
    aborts the swap, and A keeps running.
 3. **Hand over, in one kernel call:** the device capability, the snapshot
@@ -103,8 +103,13 @@ session sees a keystroke arrive a few ms late.
   a sandbox (section 4). A refusal ends the swap here, A untouched.
 - **Prepare.** svcd starts B, its own copy of PATH once PATH's signature
   holds (section 4), with `--adopt` and a control page, placed as a marked
-  service (`Command.service`): an AP of its own, never the BSP while an AP
-  is started, so the next swap's Freeze does not wait behind CPU 0. B maps
+  service (`Command.service`) whatever its manifest says: an AP no other
+  marked service holds while there is one, shared with the fewest when every
+  AP is taken, the BSP only on a machine with no AP (`proc/place.ritz
+  place_service`). netd's manifest says `cpu = "service"`, so svcd's first
+  netd is placed the same way. On the BSP, the next swap's Freeze would wait
+  behind everything CPU 0 runs. svcd logs each one's home (`[svcd] netd pid
+  P is homed on cpu K`). B maps
   nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
   process's first SHM mapping. It faults in its tables, says it is ready
   with a bare DATA on the control page, and tries DeviceAssign in its
@@ -113,8 +118,13 @@ session sees a keystroke arrive a few ms late.
   nowhere but DrvNotifyWait.
 - **Freeze.** svcd grants A a 1 MiB snapshot buffer (16 MiB when A says
   its state does not fit) and asks Freeze with a deadline on
-  `CLOCK_MONOTONIC`, 5 ms out. A polling A sees it after its current
-  pass (`Poller.asked`), not at its next 100 ms check. A writes its service records and its
+  `CLOCK_MONOTONIC`, 5 ms out. No netd that svcd runs polls: the kernel's
+  handover (`ring1_take`) grants it `Home.Shared`, which polls 0 us, so A
+  parks after every pass and the request's DATA on the control page wakes
+  it (#7465 would keep netd's polling core). A netd that does poll checks
+  the page after any pass that finds a request waiting (`Poller.asked`), not
+  only at its 100 ms check; no boot runs that path, only
+  `system/test/test_netpoll.ritz`. A writes its service records and its
   virtio-net's queues (`nic.virtio VirtioFrozen`, tag 0x80 in
   `system/src/nic_snapshot.ritz`), then calls DeviceFreeze, unless the
   deadline has passed, when it refuses `Late` with nothing frozen and

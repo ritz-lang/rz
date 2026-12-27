@@ -53,6 +53,7 @@
 #   STREAM_BYTES=N            the stream's length (default 3 GiB; TCG: 256 MiB)
 #   FREEZE_MS=N               the live netd's freeze limit (default 5; TCG: 200)
 #   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
+#   GUEST_CPUS=N              the guest's CPUs (default 4; 1 boots netd on the BSP)
 #
 # Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
 # missing (a SETUP ERROR).
@@ -90,6 +91,7 @@ SWAPS=3
 # The swaps swap_check makes again, at most, when svcd leaves a blackout
 # unjudged (blackout_judge.py): the last step's binary each time.
 REPEATS_MAX=4
+GUEST_CPUS="${GUEST_CPUS:-4}"
 ECHO_SLACK_MS=250
 # The live netd's freeze limit (section 3: 5 ms), and the blackout budget
 # (section 9: under 20 ms on KVM). TCG runs every instruction in software.
@@ -137,6 +139,7 @@ name = "netd"
 exec = "/bin/netd"
 restart = "always"
 control = true
+cpu = "service"
 
 [[cap]]
 kind = "device"
@@ -306,7 +309,7 @@ SERIAL="$WORK/serial.log"
 echo "=== Boot: mode=services, $SWAPS live swaps of netd under a ${STREAM_BYTES}-byte stream, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
 qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
-    -smp 4 -m 2G \
+    -smp "$GUEST_CPUS" -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -405,12 +408,17 @@ grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restart
 # Nothing in this boot asks for a radio, so netd has none to let go: a
 # print in the successor's first pass is a forwarded call in the blackout.
 grep -aqE "^\[netd\] radio: " "$LOG" && fail "netd let go of a radio nobody held: $(grep -aE -m1 "^\[netd\] radio: " "$LOG")"
-# Each successor runs on an AP of its own (-smp 4): on the BSP, behind
-# everything else, it is late to the next swap's Freeze.
+# netd is marked a service, so svcd's netd and each successor run on an AP
+# of their own: on the BSP, behind everything else, netd is late to the next
+# swap's Freeze. Only netd is marked here, so with more than one CPU an AP
+# is always free for it.
 homed=$(grep -acE "^\[svcd\] netd pid [0-9]+ is homed on cpu [0-9]+" "$LOG")
 swapped=$(grep -acE "^\[svcd\] swapped netd pid " "$LOG")
-[ "$homed" -eq "$swapped" ] || fail "svcd named the home of $homed of $swapped successors"
-grep -aqE "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG" && fail "a successor was placed on the BSP: $(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")"
+[ "$homed" -eq $((swapped + 1)) ] || fail "svcd named the home of $homed netd(s), not of its first and $swapped successor(s)"
+if [ "$GUEST_CPUS" -gt 1 ]; then
+    on_bsp=$(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")
+    [ -z "$on_bsp" ] || fail "netd was placed on the BSP with an AP free: $on_bsp"
+fi
 
 # The kernel registered for KVM's steal time: over a whole boot the host
 # keeps a vCPU waiting at least once.
