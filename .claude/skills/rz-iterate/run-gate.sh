@@ -269,7 +269,8 @@ if [[ "${1:-}" == "--wait" ]]; then
     rc="$(sed -n 's/^EXIT=//p' "$LOG" | tail -1)"
     # First, apart from the tail below: they come before any of the output.
     grep '^NOT IN COMMIT ' "$LOG" || true
-    grep -E '^(SHA|SLOT|TIER|EXIT)=|Stage [0-9]:|passed|FATAL|Failed build|SETUP ERROR|step\(s\) failed|^wall budget: |^  \[(job|boot)\] |^PKG ' "$LOG" | tail -20
+    # -a: grep leaves out a matching line that is not UTF-8 otherwise.
+    grep -Ea '^(SHA|SLOT|TIER|EXIT)=|Stage [0-9]:|passed|FATAL|Failed build|SETUP ERROR|step\(s\) failed|^wall budget: |^  \[(job|boot)\] |^PKG ' "$LOG" | tail -20
     # The REAP quote for a passing gate, last: smoke-plan.sh check reads its
     # tier, and a spec gate's FULL=, the packages ci_local's SPEC FULL line
     # says it ran in full (`*`: no base, so every one).  A spec log without
