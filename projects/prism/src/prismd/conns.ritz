@@ -13,21 +13,28 @@ import api.display_protocol { ServerMessage }
 import prismd.outbox { Flush, Outbox, flush }
 import prismd.peers { ClientEnd }
 
-# What a refused receive on a connection's channel means.
-pub enum RecvFailure
+# What a refused receive or send on a connection's channel means.
+pub enum ChannelFailure
     Drained                     # nothing waits; read again on the next wake
     Revoked                     # prism-session withdrew the handle
     Failed                      # the client is gone or the channel broke
 
-# The meaning of `e` from a receive on a connection's channel. prism-session
-# revokes the handle it gave prismd right after it sends Revoke, so a
-# brokered receive can be refused (Perm) before the Revoke is read; in
-# direct mode nothing withdraws a handle, so Perm is a failure there.
-pub fn recv_failure(e: Errno, brokered: bool) -> RecvFailure
+# The meaning of `e` from a receive or send on a connection's channel.
+# prism-session revokes the handle it gave prismd right after it sends
+# Revoke, so a brokered receive or send can be refused (Perm) before the
+# Revoke is read; in direct mode nothing withdraws a handle, so Perm is a
+# failure there.
+pub fn channel_failure(e: Errno, brokered: bool) -> ChannelFailure
     match e
-        Again => RecvFailure.Drained
-        Perm => if brokered then RecvFailure.Revoked else RecvFailure.Failed
-        _ => RecvFailure.Failed
+        Again => ChannelFailure.Drained
+        Perm => if brokered then ChannelFailure.Revoked else ChannelFailure.Failed
+        _ => ChannelFailure.Failed
+
+# A connection a flush could not reach: `refused` is the errno the kernel
+# refused the send with, None when the client closed its end.
+pub struct Unreached
+    connection: u32
+    refused: Option<Errno>
 
 # One connection being served.
 struct Conn
@@ -109,16 +116,18 @@ impl Conns
         false
 
     # Send what each client's queue has room for; a full queue keeps the
-    # rest for the next flush. The ids whose client cannot be reached, for
-    # the caller to drop.
-    pub fn flush_all(self: @&Conns) -> Vec<u32>
-        var gone: Vec<u32> = vec_new<u32>()
+    # rest for the next flush. The connections that could not be reached,
+    # and why, for the caller to judge.
+    pub fn flush_all(self: @&Conns) -> Vec<Unreached>
+        var gone: Vec<Unreached> = vec_new<Unreached>()
         for i in 0..self.list.len()
             let c: @&Conn = @&self.list[i]
             match flush(@&c.outbox, @&c.end)
                 Flush.Drained => pass
                 Flush.Pending => pass
-                Flush.Gone => gone.push(c.end.connection)
+                Flush.Gone => gone.push(Unreached { connection: c.end.connection, refused: None })
+                Flush.Refused(e) =>
+                    gone.push(Unreached { connection: c.end.connection, refused: Some(e) })
         gone
 
     # Stop serving `id`: its end, for the caller to close, and what was

@@ -4,9 +4,12 @@
 # per-reader queue does, and the tests check what waits, what goes in
 # order, and what may be dropped.
 
+import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
 
 import api.display_protocol { ClipRefusal, FrameCallback, Key, Pointer, ServerMessage, Transfer }
 import prismd.outbox { OUTBOX_INPUT_LIMIT, Flush, Outbox, SendError, Sink, flush }
@@ -15,15 +18,19 @@ import prismd.outbox { OUTBOX_INPUT_LIMIT, Flush, Outbox, SendError, Sink, flush
 struct FakeSink
     room: i64
     closed: bool
+    refusal: Option<Errno>      # what the kernel refuses every send with, if anything
     taken: Vec<ServerMessage>
 
 fn sink_with_room(room: i64) -> FakeSink
-    FakeSink { room: room, closed: false, taken: vec_new<ServerMessage>() }
+    FakeSink { room: room, closed: false, refusal: None, taken: vec_new<ServerMessage>() }
 
 impl Sink for FakeSink
     fn deliver(self: @&FakeSink, msg: ServerMessage) -> Result<(), SendError>
         if self.closed
             return Err(SendError.Gone)
+        match self.refusal
+            Some(e) => return Err(SendError.Refused(e))
+            None => pass
         if self.room <= 0
             return Err(SendError.Full)
         self.room -= 1
@@ -35,6 +42,15 @@ fn key(code: u32) -> ServerMessage
 
 fn callback(serial: u32) -> ServerMessage
     ServerMessage.FrameCallback(FrameCallback { surface: 1, serial: serial })
+
+# The name of what a flush did, for an assert to compare. A refusal's
+# errno is checked with a match.
+fn outcome(f: Flush) -> StrView
+    match f
+        Flush.Drained => "drained"
+        Flush.Pending => "pending"
+        Flush.Gone => "gone"
+        Flush.Refused(_) => "refused"
 
 # The key code of `msg`, or 0 for a message that is not a Key.
 fn code_of(msg: ServerMessage) -> u32
@@ -48,10 +64,10 @@ fn test_a_full_queue_keeps_the_rest_for_the_next_flush_in_order() -> i32
     for code in 1..6
         assert outbox.push(key(code as u32)), "a key is queued"
     var sink: FakeSink = sink_with_room(2)
-    assert flush(@&outbox, @&sink) == Flush.Pending, "three did not fit"
+    assert outcome(flush(@&outbox, @&sink)).eq("pending"), "three did not fit"
     assert outbox.len() == 3, "the three that did not fit wait"
     sink.room = 16
-    assert flush(@&outbox, @&sink) == Flush.Drained, "the rest go out"
+    assert outcome(flush(@&outbox, @&sink)).eq("drained"), "the rest go out"
     assert outbox.len() == 0, "nothing waits"
     assert sink.taken.len() == 5, "every key arrived"
     for i in 0..5
@@ -62,10 +78,29 @@ fn test_a_full_queue_keeps_the_rest_for_the_next_flush_in_order() -> i32
 fn test_a_closed_client_is_gone_and_an_empty_outbox_is_drained() -> i32
     var outbox: Outbox = Outbox.new()
     var sink: FakeSink = sink_with_room(4)
-    assert flush(@&outbox, @&sink) == Flush.Drained, "nothing to send"
+    assert outcome(flush(@&outbox, @&sink)).eq("drained"), "nothing to send"
     assert outbox.push(callback(1)), "queued"
     sink.closed = true
-    assert flush(@&outbox, @&sink) == Flush.Gone, "the client's end is closed"
+    assert outcome(flush(@&outbox, @&sink)).eq("gone"), "the client's end is closed"
+    0
+
+[[test]]
+# prism-session sends Revoke and then withdraws the handle, so prismd can
+# be refused (Perm) before it reads the Revoke: the flush names the errno
+# for prismd to judge, and the message stays queued.
+fn test_a_refused_send_names_the_kernels_errno_and_keeps_the_message() -> i32
+    var outbox: Outbox = Outbox.new()
+    var sink: FakeSink = sink_with_room(4)
+    sink.refusal = Some(Errno.Perm)
+    assert outbox.push(callback(1)), "queued"
+    match flush(@&outbox, @&sink)
+        Flush.Refused(e) =>
+            match e
+                Perm => pass
+                _ => assert false, "the handle was withdrawn: Perm"
+        _ =>
+            assert false, "a refused send is neither sent nor a closed end"
+    assert outbox.len() == 1, "nothing was sent"
     0
 
 [[test]]
@@ -112,6 +147,6 @@ fn test_a_waiting_transfer_keeps_its_own_mime_type() -> i32
         frame.clear()
         frame.push_str("XXXXXXXXXX")
         sink.matched = false
-        assert flush(@&outbox, @&sink) == Flush.Drained, "sent"
+        assert outcome(flush(@&outbox, @&sink)).eq("drained"), "sent"
         assert sink.matched, "the type as it was queued, not what its frame holds now"
     0
