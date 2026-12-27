@@ -25,13 +25,14 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
+import ritzlib.svc_control {
+    AnswerError, CHECK_SCHEMA_FLAG, CONTROL_BYTES, CONTROL_EVENT_DATA, Control, ControlOp,
+    ControlRefusal, EXIT_SCHEMA_READS, EXIT_SCHEMA_REFUSED, LAPS_MAX, SCHEMA_BYTES, control_at,
+    refusal_in,
+}
 import ritzlib.timer { now_millis }
 import ritzlib.instant { Instant }
 import driver_abi.wait { WAIT_KEEP_INBOX, WaitEvent, WaitRequest, WaitSource }
-import svc_control {
-    AnswerError, CHECK_SCHEMA_FLAG, CONTROL_BYTES, Control, ControlOp, ControlRefusal,
-    EXIT_SCHEMA_READS, EXIT_SCHEMA_REFUSED, LAPS_MAX, SCHEMA_BYTES, control_at, refusal_in,
-}
 
 # The largest state a copy carries: a netd at its caps (256 connections,
 # their buffers and holds) fits.
@@ -41,8 +42,6 @@ const COPY_LIMIT_MS: i64 = 5000
 const COPY_POLL_MS: i64 = 5
 # How long a candidate has to rehearse before svcd ends its job.
 pub const REHEARSAL_LIMIT_MS: i64 = 30000
-# DATA, the bit a control-page write is announced with (driver_abi EVENT_DATA).
-const EVENT_DATA: u32 = 1
 
 # The control page a service was started with: svcd's handle and its view.
 pub struct ControlShm
@@ -151,7 +150,7 @@ impl ControlShm
         limit_us: i64,
     ) -> Result<u64, CopyError>
         let seq: u32 = self.page.ask_by(op, theirs, bytes, arg, deadline_ns)
-        match shm_notify(self.shm.handle as u64, EVENT_DATA)
+        match shm_notify(self.shm.handle as u64, CONTROL_EVENT_DATA)
             Ok(_) => pass
             Err(e) => return Err(CopyError.Notify(e))
         let started: Instant = Instant.now()
@@ -175,6 +174,21 @@ impl ControlShm
     pub fn laps(self: @ControlShm) -> [LAPS_MAX]u64
         self.page.laps()
 
+    # Ask the service a Ping, unless a request is still unanswered, which
+    # the page holds one of at a time: the sequence whose answer is its
+    # Pong. A wake that fails leaves the Ping to go unanswered.
+    pub fn ping(self: @ControlShm) -> u32
+        match self.page.unanswered()
+            Some(seq) => return seq
+            None => pass
+        let seq: u32 = self.page.ask(ControlOp.Ping, 0, 0, 0)
+        let _ = shm_notify(self.shm.handle as u64, CONTROL_EVENT_DATA)
+        seq
+
+    # The page's view, for svcd to read Ready and Pongs on.
+    pub fn view(self: @ControlShm) -> Control
+        self.page
+
     # Wait at most `limit_ms` for the service's DATA on the page with
     # nothing asked: how a swap's successor, which maps nothing before it
     # holds the device, says it is ready. True when it came.
@@ -191,14 +205,16 @@ impl ControlShm
     # when the DATA came. A client that connects to svcd meanwhile stays for
     # svcd's own wait.
     fn park(self: @ControlShm, ms: i64) -> bool
-        var source = WaitSource.of(self.shm.handle as u64, EVENT_DATA)
+        var source = WaitSource.of(self.shm.handle as u64, CONTROL_EVENT_DATA)
         var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
         var req = WaitRequest {
             sources: @source, source_count: 1, out_cap: 1, out: @event,
             deadline: ms as u64, out_count: 0, flags: WAIT_KEEP_INBOX,
         }
         match shm_wait(span_of_bytes<WaitRequest>(@&req))
-            Ok(n) => n == WAIT_COLLECTED and req.out_count == 1 and (event.bits & EVENT_DATA) != 0
+            Ok(n) =>
+                let data: bool = (event.bits & CONTROL_EVENT_DATA) != 0
+                n == WAIT_COLLECTED and req.out_count == 1 and data
             Err(_) => false
 
 const US_PER_MS: i64 = 1000
@@ -219,7 +235,7 @@ fn ask_copy(
         Ok(h) => h
         Err(e) => return Err(CopyError.Buffer(e))
     let seq: u32 = control.page.ask(op, theirs as u64, buffer.size() as u64, 0)
-    match shm_notify(control.shm.handle as u64, EVENT_DATA)
+    match shm_notify(control.shm.handle as u64, CONTROL_EVENT_DATA)
         Ok(_) => Ok(seq)
         Err(e) => Err(CopyError.Notify(e))
 

@@ -28,8 +28,12 @@
 # alone; the right to hand a name over stays svcd's.
 #
 # A manifest with `control = true` gets a control page shared with svcd
-# (src/svc_control.ritz) as one seed more, its last, which svcd names on
-# the command line as `--control SEED`.
+# (ritzlib.svc_control) as one seed more, its last, which svcd names on
+# the command line as `--control SEED`. Such a service is ready once it
+# says Ready there, and is ended as a crash if it has not within its
+# `health_ms`; once ready it is pinged every second, and three Pings in a
+# row unanswered are a crash too (src/svc_health.ritz). Any other service
+# is ready once its program runs.
 #
 # svcd serves `svcd.admin` (src/svc_admin.ritz, src/svcd_admin.ritz) and
 # carries out the requests `svc` sends there one at a time. A client needs a
@@ -87,19 +91,22 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { duration_ms, sleep_ms }
-import svc_control {
+import ritzlib.svc_control {
     ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
 }
+import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
 import svc_manifest {
     CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, parse_manifest, services_dir,
 }
+import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
 import svc_ready { Readiness }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step }
-import svc_status { ExitReason, LastExit, StatusFacts, exit_reason, status_line }
+import svc_status {
+    ExitReason, KILLED_STATUS, LastExit, StatusFacts, exit_reason, status_line,
+}
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
@@ -121,6 +128,8 @@ const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DE
 const EXIT_NO_SYSTEM_JOB: i32 = 2
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
+# How often svcd looks for Ready on the page of a service starting.
+const READY_POLL_MS: i64 = 20
 
 # What svcd can give: the job it makes service jobs under, and the one
 # handle of each kind a manifest may grant.
@@ -239,6 +248,8 @@ struct Service
     fastest: Fastest            # the fastest speed reference its live swaps' CPUs read
     last_exit: Option<LastExit> # how its last run ended
     memory_hits: u64            # processes its ended jobs saw ended at the memory limit
+    health: Health              # with a control page: Ready and the Pings of this run
+    ping_seq: u32               # the request whose answer is the last Ping's Pong
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -337,7 +348,8 @@ impl Service
                 print("[svcd] lost {self.name()} (errno {e.code()})\n")
                 self.on_exit(EXIT_LOST, now_ms)
 
-    # Start the program. A service is ready once it runs.
+    # Start the program. A service with a control page is ready once it
+    # says so there; any other once it runs.
     fn launch(self: @&Service, holdings: @Holdings, now_ms: i64)
         self.step(Event.Launch, now_ms)
         match start_service(holdings, @self.manifest, self.program(), false)
@@ -345,8 +357,12 @@ impl Service
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
                 print("[svcd] started {self.name()} pid {pid} job {job_id} from {self.program()}\n")
+                let supervised: bool = running.control.is_some()
                 self.running = Some(running)
-                self.step(Event.Ready, now_ms)
+                if supervised
+                    self.health = health_new(now_ms, self.manifest.health_ms)
+                else
+                    self.step(Event.Ready, now_ms)
             Err(e) =>
                 let why: String = e.describe()
                 print("[svcd] {self.name()}: {why.as_view()}\n")
@@ -354,6 +370,43 @@ impl Service
                     self.step(Event.GiveUp(Reason.Refused), now_ms)
                 else
                     self.on_crash(now_ms)
+
+    # Look at the control page of the service, if it runs with one: take
+    # its Ready, ask the next Ping, or end it as a crash when it hung.
+    fn check_health(self: @&Service, now_ms: i64)
+        let running: Running = match self.running
+            Some(r) => r
+            None => return
+        let page: ControlShm = match running.control
+            Some(c) => c
+            None => return
+        let view = page.view()
+        match self.health.look(now_ms, view.said_ready(), view.settled(self.ping_seq))
+            Wait => pass
+            Ready =>
+                print("[svcd] {self.name()} is ready\n")
+                self.step(Event.Ready, now_ms)
+            Ping => self.ping_seq = page.ping()
+            Hung(why) =>
+                let what: String = why.describe()
+                print("[svcd] {self.name()} hung: {what.as_view()}\n")
+                var child: Child = running.child
+                child.stop()
+                self.last_exit = Some(LastExit { code: KILLED_STATUS, reason: ExitReason.Health })
+                self.on_crash(now_ms)
+
+    # When check_health has something to look at next; None for a service
+    # running without a control page, or not running. Ready is looked for
+    # every READY_POLL_MS while it starts.
+    fn health_due_ms(self: @Service, now_ms: i64) -> Option<i64>
+        let running: Running = match self.running
+            Some(r) => r
+            None => return None
+        if running.control.is_none()
+            return None
+        match self.state
+            Starting => earliest(Some(self.health.due_ms()), Some(now_ms + READY_POLL_MS))
+            _ => Some(self.health.due_ms())
 
     # What `svc status` says of the service now.
     fn status_facts(self: @Service) -> StatusFacts
@@ -712,7 +765,9 @@ impl Supervisor
                 Waiting(at_ms) =>
                     if now_ms >= at_ms
                         self.try_start(i, now_ms)
-                Starting | Ready => self.services[i].poll(now_ms)
+                Starting | Ready =>
+                    self.services[i].poll(now_ms)
+                    self.services[i].check_health(now_ms)
                 _ => pass
 
     # Start service `i` if its dependencies let it.
@@ -747,9 +802,10 @@ impl Supervisor
                 return false
         true
 
-    # When the next waiting service may start. One held by a dependency
-    # moves in the round that settles it, so it has no time of its own.
-    fn due_ms(self: @Supervisor) -> Option<i64>
+    # When the next waiting service may start, or a running one's health
+    # is next to look at. One held by a dependency moves in the round that
+    # settles it, so it has no time of its own.
+    fn due_ms(self: @Supervisor, now_ms: i64) -> Option<i64>
         let states: Vec<State> = self.states()
         var due: Option<i64> = None
         for i in 0..states.len()
@@ -758,6 +814,7 @@ impl Supervisor
                     match self.graph.gate(i, @states)
                         Held(_) => pass
                         _ => due = earliest(due, Some(at_ms))
+                Starting | Ready => due = earliest(due, self.services[i].health_due_ms(now_ms))
                 _ => pass
         due
 
@@ -1230,6 +1287,7 @@ fn live_swap(
     print("{line.as_view()}")
     home_log(name, new_pid)
     service.running = Some(next)
+    service.health = health_ready(now_ms)
     Ok(SwapTook {
         blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us, budget: budget,
     })
@@ -1446,6 +1504,8 @@ fn service_new(manifest: Manifest) -> Service
         fastest: Fastest.new(),
         last_exit: None,
         memory_hits: 0,
+        health: health_ready(0),
+        ping_seq: 0,
     }
 
 pub fn main(args: Span<StrView>) -> i32
@@ -1485,7 +1545,7 @@ pub fn main(args: Span<StrView>) -> i32
             report_ready()
         desk.callers.listen(now_ms)
         serve_requests(@&desk, @&sup, now_ms)
-        var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms())
+        var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms(now_ms))
         let rehearsing: bool = desk.trials.len() > 0
         # A request that waits behind no rehearsal is due now.
         if desk.callers.is_asking() and not rehearsing

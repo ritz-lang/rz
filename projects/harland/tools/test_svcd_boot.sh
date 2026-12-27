@@ -30,6 +30,15 @@
 #   - a cycle, a missing service and a service requiring one that can't
 #     start are each named, and never started.
 #
+# And the health_probe services, each with a control page:
+#
+#   - health_well says Ready, so svcd makes it ready, and answers every
+#     Ping, so it is never ended;
+#   - health_mute never says Ready: each run is ended after its 500 ms
+#     health_ms as a crash and restarted, until the sixth crash fails it;
+#   - health_deaf says Ready and then stops answering Pings: three
+#     unanswered in a row end each run the same way, until it is failed.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -68,6 +77,7 @@ os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/order_probe.elf" \
+         "$INITRAMFS_TEST/health_probe.elf" \
          "$INITRAMFS_TEST/hello.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -110,12 +120,15 @@ qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
 QEMU_PID=$!
 
-# mode=services never powers off: wait for the restarted probe to settle and
-# the order checks to end, for QEMU to exit early, or for the boot cap.
+# mode=services never powers off: wait for the restarted probe to settle,
+# the order checks to end and both unhealthy probes to be failed, for QEMU
+# to exit early, or for the boot cap.
 waited=0
 while kill -0 "$QEMU_PID" 2>/dev/null; do
     grep -aq "^\[svc_probe\] steady" "$SERIAL" \
-        && grep -aq "^\[order_probe\] checked" "$SERIAL" && break
+        && grep -aq "^\[order_probe\] checked" "$SERIAL" \
+        && grep -aq "^\[svcd\] health_mute failed" "$SERIAL" \
+        && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" && break
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
     [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
     sleep 1
@@ -196,9 +209,28 @@ has "[svcd] order_heir failed: requires order_lost, which failed" || fail "order
 has "[order_probe] restart order_lost exited 1" || fail "a restart of order_lost was not refused"
 grep -aqE "^\[svcd\] started order_(cycle_x|cycle_y|lost|heir) " "$LOG" && fail "a service that can't start was started"
 
+# A run svcd ends for its health is a crash like an exit: five restarts,
+# then failed.
+has "[svcd] health_well is ready" || fail "health_well said Ready and was not made ready"
+has "[svcd] health_well hung" && fail "health_well answered every Ping and was ended"
+for probe in mute deaf; do
+    runs=$(grep -ac "^\[health_probe\] $probe run" "$LOG")
+    [ "$runs" -eq 6 ] || fail "health_$probe ran $runs time(s), not six: five restarts and the crash that fails it"
+    has "[svcd] health_$probe failed: too many crashes in ten minutes" \
+        || fail "health_$probe was not failed past the crash budget"
+done
+hung=$(grep -ac "^\[svcd\] health_mute hung: not ready in 500 ms" "$LOG")
+[ "$hung" -eq 6 ] || fail "health_mute was ended $hung time(s) for not saying Ready in 500 ms, not six"
+has "[svcd] health_mute is ready" && fail "health_mute never said Ready and was made ready"
+hung=$(grep -ac "^\[svcd\] health_deaf hung: 3 pings in a row unanswered" "$LOG")
+[ "$hung" -eq 6 ] || fail "health_deaf was ended $hung time(s) for three unanswered Pings, not six"
+[ "$(grep -ac "^\[health_probe\] deaf from now on" "$LOG")" -eq 6 ] \
+    || fail "health_deaf did not answer its first Ping in each run"
+has "[svcd] restarting health_mute in 250 ms" || fail "health_mute's first crash was not restarted after 250 ms"
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, the probes, init) ---"
-    grep -aE "^\[(svcd|svc_probe|order_probe|init)\]" "$LOG" | tail -n 60
+    grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|init)\]" "$LOG" | tail -n 80
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
     exit 1
@@ -208,4 +240,5 @@ echo "PASS: the crashed probe came back after 250 ms in a new job with the same 
 echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was refused; an IRQ manifest was refused"
 echo "PASS: a chain by requires started base first, stopped base last and outlived the base's crash"
 echo "PASS: a cycle, a missing service and what requires one were named and not started"
+echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
 exit 0

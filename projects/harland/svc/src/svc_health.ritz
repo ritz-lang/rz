@@ -1,0 +1,100 @@
+# svc_health: whether a service with a control page is alive
+# (projects/harland/docs/SUPERVISOR.md sections 5.1, 5.3 and 15.3).
+#
+# A service started with a control page is ready once it says Ready there,
+# and must say it within its manifest's `health_ms`. From then on svcd
+# pings it once a second; three Pings in a row unanswered is a crash, as
+# not saying Ready in time is.
+#
+# Pure, on a millisecond clock the caller reads: svcd looks at the page and
+# says what it saw, and this says what to do. test/test_svc_health.ritz runs
+# it on the host.
+
+import ritzlib.string { String, string_new }
+
+pub const PING_EVERY_MS: i64 = 1000
+pub const MISSES_MAX: i64 = 3
+
+# How a live service failed its health.
+pub enum Hang
+    NotReady(i64)               # no Ready within this many ms
+    Unanswered(i64)             # this many Pings in a row unanswered
+
+impl Hang
+    # What svcd logs of it.
+    pub fn describe(self: @Hang) -> String
+        var out: String = string_new()
+        match *self
+            NotReady(ms) => format_into(@&out, "not ready in {ms} ms")
+            Unanswered(n) => format_into(@&out, "{n} pings in a row unanswered")
+        out
+
+# What svcd does after a look.
+pub enum Beat
+    Wait                        # nothing until due_ms
+    Ready                       # it said Ready: it is ready now
+    Ping                        # ask it a Ping
+    Hung(Hang)                  # a crash: end its job
+
+enum Phase
+    Awaiting(i64)               # Ready not seen yet; health_ms ends at this ms
+    Watching                    # ready, and pinged
+
+pub struct Health
+    phase: Phase
+    health_ms: i64
+    next_ping_ms: i64
+    asked: bool                 # a Ping is out, not yet answered
+    missed: i64                 # Pings in a row unanswered
+
+# A service whose program started at `now_ms` and has `health_ms` to say
+# Ready.
+pub fn health_new(now_ms: i64, health_ms: i64) -> Health
+    Health {
+        phase: Phase.Awaiting(now_ms + health_ms), health_ms: health_ms, next_ping_ms: 0,
+        asked: false, missed: 0,
+    }
+
+# A service ready at `now_ms` without saying so here: a live swap's
+# successor, which took over a ready service.
+pub fn health_ready(now_ms: i64) -> Health
+    Health {
+        phase: Phase.Watching, health_ms: 0, next_ping_ms: now_ms + PING_EVERY_MS,
+        asked: false, missed: 0,
+    }
+
+impl Health
+    # Look at the service at `now_ms`: whether its page says Ready, and
+    # whether the last Ping asked of it was answered.
+    pub fn look(self: @&Health, now_ms: i64, said_ready: bool, answered: bool) -> Beat
+        match self.phase
+            Awaiting(until_ms) =>
+                if said_ready
+                    self.phase = Phase.Watching
+                    self.next_ping_ms = now_ms + PING_EVERY_MS
+                    return Beat.Ready
+                if now_ms >= until_ms
+                    return Beat.Hung(Hang.NotReady(self.health_ms))
+                Beat.Wait
+            Watching => self.watch(now_ms, answered)
+
+    fn watch(self: @&Health, now_ms: i64, answered: bool) -> Beat
+        if self.asked and answered
+            self.asked = false
+            self.missed = 0
+        if now_ms < self.next_ping_ms
+            return Beat.Wait
+        if self.asked
+            self.missed += 1
+            if self.missed >= MISSES_MAX
+                return Beat.Hung(Hang.Unanswered(self.missed))
+        self.asked = true
+        self.next_ping_ms = now_ms + PING_EVERY_MS
+        Beat.Ping
+
+    # When svcd next has something to look at: the end of health_ms, or the
+    # next Ping.
+    pub fn due_ms(self: @Health) -> i64
+        match self.phase
+            Awaiting(until_ms) => until_ms
+            Watching => self.next_ping_ms

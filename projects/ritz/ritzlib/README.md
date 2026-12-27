@@ -200,6 +200,7 @@ pub fn main() -> i32
 | `string.ritz` | `ritzlib.string` | Owned string type |
 | `strview.ritz` | `ritzlib.strview` | Zero-copy string view |
 | `suggest.ritz` | `ritzlib.suggest` | Edit distance and closest-match suggestions. |
+| `svc_control.ritz` | `ritzlib.svc_control` | the control page svcd shares with a supervised service (Harland) |
 | `sys.ritz` | `ritzlib.sys` | System call wrappers |
 | `term.ritz` | `ritzlib.term` | Terminal attributes and size -> Result |
 | `term_palette.ritz` | `ritzlib.term_palette` | the terminal colours, VS Code's Dark+, for every Ritz terminal. |

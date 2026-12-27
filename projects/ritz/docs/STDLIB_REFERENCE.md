@@ -3286,6 +3286,56 @@ fn running_slow(fastest: u64) -> bool
 | `REFERENCE_ROUNDS: i64` | the workload's rounds in one trial |
 | `reference_ticks(trials: i64) -> Option<u64>` | TSC ticks of the fastest of `trials` runs; `None` under one trial |
 
+### svc_control
+
+**Module**: `ritzlib.svc_control`
+
+The control page svcd shares with a service whose manifest says
+`control = true` (harland `docs/SUPERVISOR.md` §5.1). svcd asks one request
+at a time and the service answers, each posting DATA on the page. A service
+says Ready once, when it holds its names; svcd then pings it each second and
+ends it as a crash after three Pings unanswered, or if Ready does not come
+within its `health_ms`. `Supervised` is the service's end: two calls.
+`Control` views a mapping the caller made, so a host test drives both ends
+over a page in memory; `supervised` maps a spawn seed, which only Harland
+has (`None` elsewhere).
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.svc_control { Supervised, supervised }
+
+# Serve, saying Ready to svcd if it started us with a control page, and
+# answering its Pings each turn with how many clients there are.
+fn serve(args: Span<StrView>, turns: i64)
+    let svcd: Option<Supervised> = supervised(args)
+    match svcd
+        Some(page) => page.say_ready()
+        None => pass
+    for _ in 0..turns
+        match svcd
+            Some(page) => page.answer(0)
+            None => pass
+```
+
+| Item | Shape |
+|------|-------|
+| `supervised(args: Span<StrView>) -> Option<Supervised>` | the page `--control SEED` names, mapped; `None` without the flag, for a seed that is not an SHM object, or one without the page's magic |
+| `supervised_at(seed: u32) -> Option<Supervised>` | the page at spawn seed `seed`, as `supervised` checks it |
+| `Supervised.say_ready()` | set the page's Ready word and post DATA; again changes nothing |
+| `Supervised.answer(clients: u64)` | answer the waiting request, if any: a Ping with Pong and `clients`, any other op `UnknownOp` |
+| `pong_to(op: Option<ControlOp>, clients: u64) -> Result<u64, ControlRefusal>` | that answer, for a service serving the page itself |
+| `control_at(bytes: [u8]) -> Option<Control>` | a view of a mapping at least `CONTROL_BYTES` long |
+| `Control.ask(op, buf_handle, buf_bytes, arg) -> u32` | svcd: ask, the request's sequence |
+| `Control.answer_of(seq) -> Option<Result<u64, AnswerError>>` | svcd: the answer, `None` until written |
+| `Control.settled(seq) -> bool` | svcd: request `seq`, or a later one, is answered |
+| `Control.unanswered() -> Option<u32>` | svcd: the request still waiting, if any |
+| `Control.said_ready() -> bool` / `Control.say_ready()` | the Ready word, read and set |
+| `Control.next_asked() -> Option<Asked>` / `Control.answer(seq, outcome, took_us)` | the service: the waiting request, and its answer |
+| `control_seed_of(args) -> Option<u32>` | the seed `--control SEED` names |
+| `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping` |
+
 ### sys
 
 **Module**: `ritzlib.sys`

@@ -1,7 +1,18 @@
-# svc_control: the control page svcd shares with each service whose
-# manifest says `control = true` (docs/SUPERVISOR.md section 5.1): one
-# page svcd creates and seeds at spawn, on which svcd asks and the service
-# answers, each posting DATA on the page after it writes.
+# ritzlib/svc_control.ritz - the control page svcd shares with a supervised service (Harland)
+#
+# svcd gives each service whose manifest says `control = true` one page
+# (harland docs/SUPERVISOR.md section 5.1), which it creates and seeds at
+# spawn; on it svcd asks and the service answers, each posting DATA on the
+# page after it writes.
+#
+# A service says Ready once, when it holds its names, by setting the page's
+# `ready` word; svcd then asks a Ping a second, and the service answers
+# Pong with how many clients it has. Supervised is that end of the page:
+#
+#     let svcd: Option<Supervised> = supervised(args)   # None: no page
+#     ...take the names, then once: svcd.say_ready()
+#     ...each turn of the loop, its wait listing svcd.handle:
+#     svcd.answer(clients)                              # a Ping, if one waits
 #
 # One request at a time. svcd writes the request fields, then stores the
 # next `asked` sequence. The service sees `asked` ahead of `answered`,
@@ -14,13 +25,15 @@
 # its seeds' types: one the kernel spawns (netd) holds SHM seeds of its own,
 # its link page first, and no control page.
 #
-# Pure: a Control views a mapping the caller made;
-# test/test_svc_control.ritz drives both ends over a page in memory.
+# A Control views a mapping the caller made, so tests/test_svc_control.ritz
+# drives both ends over a page in memory; Supervised maps a spawn seed,
+# which only Harland has.
 
-import ritzlib.cap { SPAWN_SEEDS_MAX }
-import ritzlib.option { Option }
+import ritzlib.cap { CapHandle, CAP_TYPE_SHM, SPAWN_SEEDS_MAX, seeded_handle }
 import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.shm { Shm, shm_notify }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -47,6 +60,13 @@ pub const SCHEMA_BYTES: i64 = 16384
 
 const ASKED_OFF: u64 = 8
 const ANSWERED_OFF: u64 = 12
+const READY_OFF: u64 = 20
+const READY_SAID: u32 = 1
+# DATA, the bit a write to the page is announced with (driver_abi EVENT_DATA).
+pub const CONTROL_EVENT_DATA: u32 = 1
+# Half the sequence space: an answer further behind a request than this is
+# ahead of it, wrapped.
+const SEQ_HALF: u32 = 0x8000_0000
 
 # The most steps an answer times (ControlPage.laps).
 pub const LAPS_MAX: i64 = 8
@@ -73,6 +93,7 @@ pub enum ControlOp: u32
     Thaw = 4                    # the swap is off: serve again
     Adopt = 5                   # successor: take the frozen device, restore the buffer's `arg` bytes
     Reference = 6               # time ritzlib.speed's workload on your CPU: the answer is its ticks
+    Ping = 7                    # are you turning? The answer, Pong, is how many clients you have
 
 impl ControlOp
     # The op as the log names it.
@@ -84,6 +105,7 @@ impl ControlOp
             Thaw => "thaw"
             Adopt => "adopt"
             Reference => "reference"
+            Ping => "ping"
 
 # Why a service did not do what it was asked.
 pub enum ControlRefusal: u32
@@ -115,15 +137,15 @@ pub enum AnswerError
     Refused(ControlRefusal)
     BadStatus(u32)              # a status no refusal has
 
-# The page's layout. `asked` and `answered` are read and written only
-# through the atomics below; the rest are plain.
+# The page's layout. `asked`, `answered` and `ready` are read and written
+# only through the atomics below; the rest are plain.
 pub struct ControlPage
     magic: u32
     op: u32
     asked: u32
     answered: u32
     status: u32                 # 0 done, else a ControlRefusal
-    _pad: u32
+    ready: u32                  # READY_SAID once the service said Ready
     buf_handle: u64             # the service's handle of the buffer svcd granted
     buf_bytes: u64              # its size
     len: u64                    # bytes the service wrote into it
@@ -143,7 +165,7 @@ pub struct Asked
 
 # A control page as one end maps it.
 pub struct Control
-    base: u64
+    page: *ControlPage          # the mapping's first byte, at least CONTROL_BYTES
 
 # The seed `--control SEED` names in `args`: None without the flag, and
 # for a SEED that is not a seed index (no number, or past the spawn's
@@ -178,26 +200,27 @@ fn seed_index(text: StrView) -> Option<u32>
 pub fn control_at(bytes: [u8]) -> Option<Control>
     if bytes.len < CONTROL_BYTES
         return None
-    Some(Control { base: bytes.ptr as u64 })
+    Some(Control { page: bytes.ptr as *ControlPage })
 
 impl Control
-    fn page(self: @Control) -> *ControlPage
-        self.base as *ControlPage
+    # The sequence or Ready word at byte `off` of the page.
+    fn load_word(self: @Control, off: u64) -> u32
+        atomic_load((self.page as u64 + off) as *u32)
 
-    fn seq_word(self: @Control, off: u64) -> *u32
-        (self.base + off) as *u32
+    fn store_word(self: @Control, off: u64, value: u32)
+        atomic_store((self.page as u64 + off) as *u32, value)
 
     # A fresh page: the magic and no request. svcd, before it seeds it.
     pub fn init(self: @Control)
-        *self.page() = ControlPage {
-            magic: CONTROL_MAGIC, op: 0, asked: 0, answered: 0, status: 0, _pad: 0,
+        *self.page = ControlPage {
+            magic: CONTROL_MAGIC, op: 0, asked: 0, answered: 0, status: 0, ready: 0,
             buf_handle: 0, buf_bytes: 0, len: 0, arg: 0, took_us: 0, laps: [0; LAPS_MAX],
             deadline_ns: 0,
         }
 
     # The page svcd made: the service checks this before it serves it.
     pub fn valid(self: @Control) -> bool
-        (*self.page()).magic == CONTROL_MAGIC
+        (*self.page).magic == CONTROL_MAGIC
 
     # svcd: ask `op`, with the buffer the service holds as `buf_handle`,
     # `buf_bytes` long (0 for none), and the op's argument. The request's
@@ -210,9 +233,9 @@ impl Control
     pub fn ask_by(
         self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64, deadline_ns: u64,
     ) -> u32
-        let p = self.page()
+        let p = self.page
         # The sequence only has to differ from the last one answered.
-        let seq: u32 = atomic_load(self.seq_word(ASKED_OFF)) +% 1
+        let seq: u32 = self.load_word(ASKED_OFF) +% 1
         p.op = op as u32
         p.buf_handle = buf_handle
         p.buf_bytes = buf_bytes
@@ -223,44 +246,64 @@ impl Control
         p.laps = [0; LAPS_MAX]
         p.deadline_ns = deadline_ns
         fence()
-        atomic_store(self.seq_word(ASKED_OFF), seq)
+        self.store_word(ASKED_OFF, seq)
         seq
 
     # svcd: the answer to request `seq`, None until the service has written
     # it. Ok(the bytes written), or why it refused.
     pub fn answer_of(self: @Control, seq: u32) -> Option<Result<u64, AnswerError>>
-        if atomic_load(self.seq_word(ANSWERED_OFF)) != seq
+        if self.load_word(ANSWERED_OFF) != seq
             return None
         fence()
-        let p = self.page()
+        let p = self.page
         if p.status == 0
             return Some(Ok(p.len))
         match ControlRefusal.from(p.status)
             Some(r) => Some(Err(AnswerError.Refused(r)))
             None => Some(Err(AnswerError.BadStatus(p.status)))
 
+    # svcd: true once request `seq`, or one asked after it, is answered.
+    pub fn settled(self: @Control, seq: u32) -> bool
+        (self.load_word(ANSWERED_OFF) -% seq) < SEQ_HALF
+
+    # svcd: the sequence of the request the service has not answered yet;
+    # None when every request is answered.
+    pub fn unanswered(self: @Control) -> Option<u32>
+        let seq: u32 = self.load_word(ASKED_OFF)
+        if seq == self.load_word(ANSWERED_OFF)
+            return None
+        Some(seq)
+
+    # svcd: true once the service has said Ready.
+    pub fn said_ready(self: @Control) -> bool
+        self.load_word(READY_OFF) == READY_SAID
+
+    # The service: say Ready. Saying it again changes nothing.
+    pub fn say_ready(self: @Control)
+        self.store_word(READY_OFF, READY_SAID)
+
     # svcd: how long the service spent on the answer answer_of returned.
     pub fn took_us(self: @Control) -> u64
-        (*self.page()).took_us
+        (*self.page).took_us
 
     # svcd: each step's time in the answer answer_of returned; 0 past the
     # steps the service timed.
     pub fn laps(self: @Control) -> [LAPS_MAX]u64
-        (*self.page()).laps
+        (*self.page).laps
 
     # The service, before answer: each step's time, the first LAPS_MAX.
     pub fn set_laps(self: @Control, laps: [u64])
-        let p = self.page()
+        let p = self.page
         for i in 0..LAPS_MAX
             p.laps[i] = if i < laps.len then laps[i] else 0
 
     # The service: the request it has not answered, if any.
     pub fn next_asked(self: @Control) -> Option<Asked>
-        let seq: u32 = atomic_load(self.seq_word(ASKED_OFF))
-        if seq == atomic_load(self.seq_word(ANSWERED_OFF))
+        let seq: u32 = self.load_word(ASKED_OFF)
+        if seq == self.load_word(ANSWERED_OFF)
             return None
         fence()
-        let p = self.page()
+        let p = self.page
         let op: Option<ControlOp> = ControlOp.from(p.op)
         Some(Asked {
             seq: seq, op: op, buf_handle: p.buf_handle, buf_bytes: p.buf_bytes, arg: p.arg,
@@ -270,7 +313,7 @@ impl Control
     # The service: answer request `seq` with the bytes written, or a
     # refusal, having spent `took_us` on it.
     pub fn answer(self: @Control, seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)
-        let p = self.page()
+        let p = self.page
         p.took_us = took_us
         match outcome
             Ok(len) =>
@@ -280,7 +323,7 @@ impl Control
                 p.len = 0
                 p.status = r as u32
         fence()
-        atomic_store(self.seq_word(ANSWERED_OFF), seq)
+        self.store_word(ANSWERED_OFF, seq)
 
 # The most bytes of a refusal svcd reads.
 const REFUSAL_MAX: i64 = 200
@@ -308,3 +351,71 @@ pub fn refusal_in(buf: [u8]) -> Option<String>
     for b in buf[REFUSAL_LEN_BYTES..REFUSAL_LEN_BYTES + len]
         out.push(if b >= ' ' and b <= '~' then b else '?')
     Some(out)
+
+# ============================================================================
+# The service's end
+# ============================================================================
+
+# The control page a service was started with, mapped: its handle, to list
+# in the service's wait and to post DATA to, and its view.
+pub struct Supervised
+    handle: u64
+    page: Control
+
+# The control page `--control SEED` in `args` (argv, the program first)
+# names, mapped; None for a service started without one (not by svcd, or
+# under `control = false`), and as supervised_at says.
+pub fn supervised(args: Span<StrView>) -> Option<Supervised>
+    match control_seed_of(args)
+        Some(seed) => supervised_at(seed)
+        None => None
+
+# The control page at spawn seed `seed`, mapped; None when that seed is not
+# an SHM object, will not map, or is not svcd's page (no magic). A seed it
+# does not recognise is left as it is, never revoked.
+pub fn supervised_at(seed: u32) -> Option<Supervised>
+    let cap: CapHandle = seeded_handle(seed)
+    if not cap.is_type(CAP_TYPE_SHM)
+        return None
+    let shm: Shm = match Shm.from_handle(cap.packed() as i64, CONTROL_BYTES)
+        Ok(s) => s
+        Err(_) => return None
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(_) => return None
+    let page: Control = match control_at(bytes)
+        Some(p) => p
+        None => return None
+    if not page.valid()
+        return None
+    Some(Supervised { handle: cap.packed(), page: page })
+
+impl Supervised
+    # Say Ready and wake svcd to see it: once the service holds its names,
+    # or, serving none, when its loop starts.
+    pub fn say_ready(self: @Supervised)
+        self.page.say_ready()
+        self.post()
+
+    # Answer the request waiting on the page, if one does: a Ping with Pong
+    # and `clients`, any other op refused UnknownOp, as this end knows no
+    # other.
+    pub fn answer(self: @Supervised, clients: u64)
+        match self.page.next_asked()
+            Some(asked) =>
+                self.page.answer(asked.seq, pong_to(asked.op, clients), 0)
+                self.post()
+            None => pass
+
+    fn post(self: @Supervised)
+        let _ = shm_notify(self.handle, CONTROL_EVENT_DATA)
+
+# The answer to `op` of a service that serves only Ping: Pong, `clients`.
+pub fn pong_to(op: Option<ControlOp>, clients: u64) -> Result<u64, ControlRefusal>
+    match op
+        Some(o) =>
+            match o
+                Ping => Ok(clients)
+                SnapshotCopy | Schema | Freeze | Thaw | Adopt | Reference =>
+                    Err(ControlRefusal.UnknownOp)
+        None => Err(ControlRefusal.UnknownOp)

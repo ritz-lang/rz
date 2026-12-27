@@ -320,14 +320,19 @@ svcd and each service share one channel. The messages:
 A service that serves a name says `Ready` after `ServiceServe` succeeds;
 one that serves none says it when its loop starts.
 
-The channel is the control page netd has today (`svc_control.ritz`,
-`control = true`), which carries a live swap's `Freeze`, `Adopt` and `Thaw`.
-`Ready` is the service's first DATA post on it with nothing asked, as a
-swap's successor already does. `Ping`, `Activate` and `Drain` are three more
-ops on it; the answer to `Ping` is `Pong`, and to `Drain`, `Drained`. The page
-holds one request at a time, so svcd sends no `Ping` while another op is
-unanswered. A service without a control page is not pinged or drained; §15.3
-says when it is ready.
+The channel is the control page (`ritzlib.svc_control`, `control = true`),
+which carries a live swap's `Freeze`, `Adopt` and `Thaw` too. `Ready` is the
+page's `ready` word, which the service sets once and posts DATA after; a
+swap's successor, which maps nothing before it holds the device, says it
+with a bare DATA instead, and svcd counts it ready once it has adopted.
+`Ping`, `Activate` and `Drain` are three more ops on it; the answer to `Ping`
+is `Pong`, and to `Drain`, `Drained`. The page holds one request at a time,
+so svcd sends no `Ping` while another op is unanswered, and an answer to a
+later op counts as the Pong. A service without a control page is not pinged
+or drained; §15.3 says when it is ready. A service answers through
+`Supervised` (`say_ready`, then `answer(clients)` each turn of its loop);
+netd, authd and resolvd do. Built (O3): `Ready`, `Ping` and `health_ms`
+(`svc/src/svc_health.ritz`); `Activate` and `Drain` are not yet.
 
 ### 5.2 Start-up
 
@@ -857,8 +862,10 @@ complete service manager. They extend sections 3-6 and replace nothing in
 the swap (§7-9). Section 25 lists the decisions and which card builds what.
 None of it is built yet unless a section says so. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
-Until O3, a service is `ready` as soon as its program starts and a stop ends
-the job at once, with no `Drain`; until O4 and O5, nothing causes the events
+Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
+service with `serves` and no control page is `ready` as soon as its program
+starts until O4 holds its names, and a stop ends the job at once, with no
+`Drain`; until O4 and O5, nothing causes the events
 of `listening`, an idle stop or a timer; shutdown is O7's.
 
 ### 15.1 The states

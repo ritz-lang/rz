@@ -1,8 +1,9 @@
-# netd_control: netd's end of svcd's control page (svc.svc_control,
+# netd_control: netd's end of svcd's control page (ritzlib.svc_control,
 # docs/NETD_LIVE_SWAP.md sections 3 and 4). svcd seeds the page when netd's
 # manifest says `control = true` and names its seed with `--control SEED`;
 # netd serves it from its wait like an app exchange: on DATA, it answers
-# the request waiting there and posts DATA back.
+# the request waiting there and posts DATA back. It says Ready on the page
+# once its loop starts, and answers each Ping with how many apps it serves.
 #
 # The live netd answers a snapshot copy (written into the buffer svcd
 # granted, while it keeps serving), its state's schema (likewise, for a
@@ -17,7 +18,7 @@
 # reads svcd's Adopt there (adopt_asked); netd carries it out
 # (system/src/netd.ritz) and answers through answer_adopt.
 
-import ritzlib.cap { CapHandle, CAP_TYPE_SHM, seeded_handle }
+import ritzlib.cap { CapHandle }
 import ritzlib.driver { device_freeze }
 import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.option { Option }
@@ -26,6 +27,10 @@ import ritzlib.shm { Shm, shm_notify }
 import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
 import ritzlib.span { Span }
 import ritzlib.speed { reference_ticks }
+import ritzlib.svc_control {
+    Asked, CONTROL_EVENT_DATA, Control, ControlOp, ControlRefusal, Supervised, pong_to,
+    supervised_at,
+}
 import ritzlib.timer { now_nanos }
 import netstack.clock { NetClock }
 import nic.nic { Queue, NicControl }
@@ -35,7 +40,6 @@ import nic.ena { EnaNic }
 import nic.mmio { Regs, Mem64 }
 import nic.simradio { SimRadio }
 import nic.virtio { VirtioNic }
-import svc.svc_control { Asked, Control, ControlOp, ControlRefusal, CONTROL_BYTES, control_at }
 import system.netsvc { NetSvc, AppWake }
 import system.netd_schema { state_schema }
 import system.netsvc_snapshot { svc_snapshot, svc_records }
@@ -44,8 +48,6 @@ import system.nic_snapshot { virtio_frozen_write }
 # The snapshot's producer build: netd stamps none of its own yet, and a
 # reader keys on the records' tags, not on this.
 const SNAPSHOT_BUILD: u64 = 0
-# DATA, the bit an answer is announced with (driver_abi EVENT_DATA).
-const EVENT_DATA: u32 = 1
 const NS_PER_US: u64 = 1000
 # Trials in a speed reference: enough that one runs while the host leaves
 # the vCPU alone.
@@ -108,32 +110,23 @@ pub struct AdoptAsk
     len: u64
 
 # The control page at `seed`, the seed svcd named (`--control SEED`),
-# mapped; None when that seed is not an SHM object or not svcd's page (no
-# magic). A seed it does not recognise is left as it is, never revoked:
-# netd's other SHM seeds are its link page and frames, which the kernel
-# mapped and the data path runs on.
+# mapped; None as supervised_at says. A seed it does not recognise is left
+# as it is: netd's other SHM seeds are its link page and frames, which the
+# kernel mapped and the data path runs on.
 pub fn open_control(seed: u32) -> Option<ControlLink>
-    let cap: CapHandle = seeded_handle(seed)
-    if not cap.is_type(CAP_TYPE_SHM)
-        return None
-    let shm: Shm = match Shm.from_handle(cap.packed() as i64, CONTROL_BYTES)
-        Ok(s) => s
-        Err(_) => return None
-    let bytes: Span<u8> = match shm.map()
-        Ok(b) => b
-        Err(_) => return None
-    let page: Control = match control_at(bytes)
-        Some(p) => p
-        None => return None
-    if not page.valid()
-        return None
-    Some(ControlLink { handle: cap.packed(), page: page, snapshot: None })
+    let svcd: Supervised = supervised_at(seed)?
+    Some(ControlLink { handle: svcd.handle, page: svcd.page, snapshot: None })
 
 impl ControlLink
+    # Say Ready, once netd's loop starts, and wake svcd to see it.
+    pub fn say_ready(self: @ControlLink)
+        self.page.say_ready()
+        let _ = shm_notify(self.handle, CONTROL_EVENT_DATA)
+
     # Answer request `seq` and wake svcd.
     fn reply(self: @ControlLink, seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)
         self.page.answer(seq, outcome, took_us)
-        let _ = shm_notify(self.handle, EVENT_DATA)
+        let _ = shm_notify(self.handle, CONTROL_EVENT_DATA)
 
     # Successor: answer the Adopt `ask`, having spent `took_us` on it,
     # `laps` on each step (svc_control ADOPT_STEPS).
@@ -158,7 +151,7 @@ impl ControlLink
                     Thaw =>
                         self.reply(asked.seq, Ok(0), 0)
                         return true
-                    SnapshotCopy | Schema | Freeze | Adopt | Reference => pass
+                    SnapshotCopy | Schema | Freeze | Adopt | Reference | Ping => pass
             None => pass
         self.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
         false
@@ -184,6 +177,7 @@ impl ControlLink
                     Freeze => ControlRefusal.WrongState
                     Thaw => ControlRefusal.WrongState
                     Reference => ControlRefusal.WrongState
+                    Ping => ControlRefusal.WrongState
             None => ControlRefusal.UnknownOp
         self.reply(asked.seq, Err(refusal), 0)
         None
@@ -244,6 +238,9 @@ pub fn serve_control<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
         Reference =>
             link.reply(asked.seq, reference(), 0)
             Turn.Serving
+        Ping =>
+            link.reply(asked.seq, pong_to(asked.op, svc.app_count() as u64), 0)
+            Turn.Serving
 
 # ritzlib.speed's reading of this CPU, for svcd to tell a slow host from a
 # slow swap: only the library's workload runs, none of netd's.
@@ -255,7 +252,7 @@ fn reference() -> Result<u64, ControlRefusal>
 # The successor, before it maps anything: tell svcd, through the control
 # page's handle `seed` named, that it is waiting to adopt.
 pub fn successor_ready(handle: u64)
-    let _ = shm_notify(handle, EVENT_DATA)
+    let _ = shm_notify(handle, CONTROL_EVENT_DATA)
 
 # A buffer svcd granted, mapped: revoking `shm` drops it.
 struct Granted

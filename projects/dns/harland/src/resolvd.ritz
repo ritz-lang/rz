@@ -18,7 +18,11 @@
 #   6. lists netd's exchange in the same wait, and exits EXIT_NETD_GONE
 #      when it is retired (netd restarted, or replaced by svcd's), before
 #      a client's query touches the unmapped exchange. The supervisor
-#      starts it again at once, outside the crash budget.
+#      starts it again at once, outside the crash budget;
+#   7. started by svcd with a control page (`resolvd --serve --control
+#      SEED`, ritzlib.svc_control), says Ready there once it serves the
+#      resolver, and answers svcd's Pings, which the same wait lists, with
+#      how many clients it has.
 #
 # A client's profile comes from the grant word the kernel stamped on its
 # ATTACH, never from the client. A client resolvd cannot serve (no free
@@ -30,11 +34,13 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import ritzlib.svc_control { CONTROL_EVENT_DATA, Supervised, supervised }
 import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
@@ -86,8 +92,9 @@ const EXIT_NO_SERVICE: i32 = 1
 const EXIT_NO_RANDOM: i32 = 2
 const EXIT_NETD_GONE: i32 = 3            # netd's exchange was retired: attach again
 
-# The clients one wait lists, beside netd's exchange.
-const MAX_CLIENTS: i64 = WAIT_SOURCE_CAP as i64 - 1
+# The clients one wait lists, beside netd's exchange and svcd's control
+# page.
+const MAX_CLIENTS: i64 = WAIT_SOURCE_CAP as i64 - 2
 
 # =============================================================================
 # The resolver's clock and randomness
@@ -167,9 +174,10 @@ struct Resolvd
     clients: Vec<Client>
     watch: LeaseWatch
     follows_lease: bool         # the file names no [default] servers
+    svcd: Option<Supervised>    # the control page svcd started it with
 
 # The service the file describes, over netd's exchange `attached`.
-fn resolvd_new(attached: @Attached, file: ResolveFile) -> Resolvd
+fn resolvd_new(attached: @Attached, file: ResolveFile, svcd: Option<Supervised>) -> Resolvd
     let transport: HarlandTransport = HarlandTransport.new(attached.session, link_mtu())
     let stream: HarlandTcpTransport = HarlandTcpTransport.new(attached.session)
     let core = resolver_with_config(
@@ -182,6 +190,7 @@ fn resolvd_new(attached: @Attached, file: ResolveFile) -> Resolvd
         clients: vec_new<Client>(),
         watch: lease_watch_new(),
         follows_lease: file.uses_dhcp(),
+        svcd: svcd,
     }
     match file.hosts_path()
         Some(path) => service.install_hosts(path)
@@ -271,13 +280,17 @@ impl Resolvd
                 dns_sys_serve(page, @status)
             Err(_) => pass
 
-    # The wait sources for every client and netd's exchange, into
-    # `sources`; their count.
+    # The wait sources for every client, netd's exchange and svcd's control
+    # page, into `sources`; their count.
     fn sources(self: @Resolvd, sources: @&[WAIT_SOURCE_CAP]WaitSource) -> i64
         for i in 0..self.clients.len
             sources[i] = WaitSource.of(self.clients[i].handle, EVENT_DATA)
         sources[self.clients.len] = self.netd.gone_source()
-        self.clients.len + 1
+        match self.svcd
+            Some(page) =>
+                sources[self.clients.len + 1] = WaitSource.of(page.handle, CONTROL_EVENT_DATA)
+                self.clients.len + 2
+            None => self.clients.len + 1
 
     # The reply to a request `body` from a client holding `grant`.
     fn reply_for(self: @&Resolvd, grant: u32, body: Vec<u8>) -> Vec<u8>
@@ -338,13 +351,17 @@ impl Resolvd
             for i in 0..self.clients.len
                 self.serve_client(i)
             self.follow_lease()
+            match self.svcd
+                Some(page) => page.answer(self.clients.len as u64)
+                None => pass
 
 # `resolvd --serve`: attach to netd, build the service, take the resolver
-# service and serve until a wait fails.
-fn serve_main() -> i32
+# service, say Ready to the svcd `args` name a control page of, and serve
+# until a wait fails.
+fn serve_main(args: Span<StrView>) -> i32
     let attached: Attached = attach_netd()
     init_exchange(@attached.session)
-    var service: Resolvd = resolvd_new(@attached, load_config())
+    var service: Resolvd = resolvd_new(@attached, load_config(), supervised(args))
     match resolver_serve()
         Ok(_) => pass
         Err(e) =>
@@ -354,6 +371,9 @@ fn serve_main() -> i32
         Ok(_) => print("[resolvd] {DNS_SYS_PREFIX} mounted\n")
         Err(e) => print("[resolvd] {DNS_SYS_PREFIX} not mounted: {e.message()}\n")
     print("[resolvd] serving\n")
+    match service.svcd
+        Some(page) => page.say_ready()
+        None => pass
     service.run()
 
 # Run `resolvd --serve` and wait for it; its exit status.
@@ -388,5 +408,5 @@ fn supervise() -> i32
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len > 1 and args[1].eq("--serve")
-        return serve_main()
+        return serve_main(args)
     supervise()

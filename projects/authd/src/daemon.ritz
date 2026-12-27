@@ -1,9 +1,11 @@
 # daemon: authd, the service on Harland.
 #
-#     authd [--store DIR] (--prism | --console)
+#     authd [--store DIR] [--control SEED] (--prism | --console)
 #
 # The accounts are the system's (lib/store.ritz StoreDirs) unless --store
-# names another directory.
+# names another directory. Started by svcd with a control page (`--control
+# SEED`, ritzlib.svc_control), it says Ready there once it serves, and
+# answers svcd's Pings with how many sessions run.
 # init starts it with the capabilities lib/seat.ritz lists, AUTHD_SEED_*.
 # It answers each request on its login channel (lib/serve.ritz); a login
 # starts a session (lib/session_host.ritz). On a display it serves the seat
@@ -21,6 +23,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.svc_control { CONTROL_FLAG, Supervised, supervised }
 import ritzlib.time { duration_ms }
 
 import cryptosec.argon2 { Argon2Params }
@@ -63,6 +66,8 @@ fn parse_options(args: Span<StrView>) -> Option<Options>
         else if arg.eq("--store") and i + 1 < args.len
             i += 1
             store = StoreDirs.only(args[i])
+        else if arg.eq(CONTROL_FLAG) and i + 1 < args.len
+            i += 1
         else
             return None
         i += 1
@@ -74,7 +79,7 @@ pub fn main(args: Span<StrView>) -> i32
     let options: Options = match parse_options(args)
         Some(o) => o
         None =>
-            eprint("usage: authd [--store DIR] (--prism | --console)\n")
+            eprint("usage: authd [--store DIR] [--control SEED] (--prism | --console)\n")
             return EXIT_USAGE
     let store: AccountStore = match AccountStore.open_in(@options.store)
         Ok(s) => s
@@ -100,12 +105,17 @@ pub fn main(args: Span<StrView>) -> i32
     )
     var authd: Authd<SessionHost> = authd_new<SessionHost>(host, store, Argon2Params.new())
     print("authd: serving {accounts} accounts\n")
-    serve_forever(@&authd, seeded_handle(AUTHD_SEED_LOGIN))
+    serve_forever(@&authd, seeded_handle(AUTHD_SEED_LOGIN), supervised(args))
 
-# Answer requests, the seat and ended sessions until the login channel
-# closes.
-fn serve_forever(authd: @&Authd<SessionHost>, login: CapHandle) -> i32
+# Answer requests, the seat, ended sessions and svcd's Pings until the login
+# channel closes.
+fn serve_forever(
+    authd: @&Authd<SessionHost>, login: CapHandle, svcd: Option<Supervised>,
+) -> i32
     var msg: Message = Message.new(MSG_AUTHD)
+    match svcd
+        Some(page) => page.say_ready()
+        None => pass
     loop
         var watch: Watch = Watch.new()
         watch.add_endpoint(@login)
@@ -122,6 +132,9 @@ fn serve_forever(authd: @&Authd<SessionHost>, login: CapHandle) -> i32
             return EXIT_FAILED
         serve_seat(authd, @&msg)
         reap_sessions(authd)
+        match svcd
+            Some(page) => page.answer(authd.host().running() as u64)
+            None => pass
 
 # Answer every request waiting on `login`. False once the channel is gone.
 fn serve_logins(authd: @&Authd<SessionHost>, login: @CapHandle, msg: @&Message) -> bool
