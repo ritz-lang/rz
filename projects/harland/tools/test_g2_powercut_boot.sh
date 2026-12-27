@@ -25,8 +25,8 @@
 #              the first scrub pass repairs it.
 #
 # Each boot that gets as far must mount /var read-write, and after each cut
-# `goliath2 check` must find the pool clean, or one uberblock copy short of
-# the newest commit: a cut between the commit's four copy writes leaves that,
+# `goliath2 check` must find the pool clean, or uberblock copies short of the
+# newest commit: a cut between the commit's four copy writes leaves that,
 # and the next mount rewrites the ring. tools/powercut_ring.py judges such a
 # disk (everything else clean, and a scrub of a copy checks clean);
 # tools/test_powercut_ring.sh, run first, proves its verdicts.
@@ -175,7 +175,7 @@ boot() {
 }
 
 # pool NAME clean|damaged: goliath2 check of the storage disk says so. A
-# disk one uberblock copy short counts as clean when powercut_ring.py accepts
+# disk uberblock copies short counts as clean when powercut_ring.py accepts
 # it. Any failure prints the per-label txgs.
 pool() {
     local out got=clean
@@ -183,7 +183,7 @@ pool() {
     if [ "$got" = damaged ] && [ "$2" = clean ]; then
         if out="$(python3 "$SCRIPT_DIR/powercut_ring.py" judge "$GOLIATH2" "$DISK" 2>&1)"; then
             echo "$out" | sed "s/^/  ($1) /"
-            echo "PASS ($1): goliath2 check finds the storage disk one uberblock copy short, which the next mount rewrites"
+            echo "PASS ($1): goliath2 check finds the storage disk uberblock copies short, which the next mount rewrites"
             return
         fi
         echo "$out" | sed "s/^/  ($1) /"
