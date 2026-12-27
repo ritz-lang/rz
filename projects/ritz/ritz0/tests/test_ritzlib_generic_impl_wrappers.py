@@ -69,7 +69,7 @@ VEC_METHODS = {
     "pop", "get", "get_ptr", "set", "insert", "remove", "clear", "truncate",
     "remove_at", "first", "last", "as_ptr", "slice", "clone", "push_bytes",
     "push_span", "push_view", "swap", "rotate_right", "replace", "find_lines",
-    "as_view", "take",
+    "as_view", "take", "secure_clear",
 }
 # The impl's own helpers behind Drop, deinit, clear and truncate: not API.
 VEC_PRIVATE = {"release", "drop_from"}

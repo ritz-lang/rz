@@ -11,8 +11,9 @@ use it:
   events ([SUPERVISOR.md](../../harland/docs/SUPERVISOR.md) section 27),
   so the machine stops in order and does not die as at a power cut.
 
-Neither is built. Today's only client is `src/setup_imds.ritz`, private to
-setup ([`FIRST_BOOT.md`](FIRST_BOOT.md), "EC2").
+The library is built and first-boot setup reads its two answers through it
+(`src/setup_imds.ritz`, [`FIRST_BOOT.md`](FIRST_BOOT.md), "EC2"). `ec2d` is
+not built.
 
 What AWS does is taken from its documentation as read on 2026-12-26, linked
 under [Sources](#sources). Where AWS does not say, this page says so.
@@ -56,12 +57,13 @@ is not the RFC 3339 form the other two use, and has no weekday, so
 
 ## The library
 
-`projects/imds`, `import imds.client`. Generic over the stream, as
-`setup_imds.ritz` is, so its tests run on the host.
+`projects/imds`, `import imds.client`. Generic over the stream, so its
+tests run on the host against a fake service (`test/support/fake_imds.ritz`).
+Each call is `async`; a path is the part under `/latest/meta-data/`.
 
 | Call | Gives |
 |---|---|
-| `Imds.new(dial, token_ttl_seconds)` | a client. It asks for nothing yet |
+| `imds_new<S>(dial, token_ttl_seconds)` | a client. It asks for nothing yet. `imds_with_clock` takes the clock the token's age is read from |
 | `get(path, max_bytes)` | `Result<Option<String>, ImdsError>`: `None` is a 404 |
 | `role_credentials()` | `Result<Option<Credentials>, ImdsError>`: `None` is an instance with no role |
 | `identity_credentials()` | the same, for the instance identity role |
@@ -74,8 +76,10 @@ stays `/latest/`: a PUT to a dated path is a 403 by design. The token's
 answer travels one hop by default, which is enough for a program on the
 instance and not for a guest behind it.
 
-**Errors** are today's `ImdsError`, less the three that are setup's own. An
-error is transient when the connection or the HTTP exchange failed, or the
+**Errors** are `ImdsError`: the connection, the HTTP exchange, a status, an
+answer too long, a token or role name that is not one, and credentials that
+do not parse. Setup's own two, a key that is not ssh-ed25519 and a bad host
+name, are setup's `IdentityError`. An error is transient when the connection or the HTTP exchange failed, or the
 status is 429 or 5xx; AWS says to retry a throttled query with exponential
 back-off and does not name the status. A caller owns its retries, since setup
 gives up after ten and `ec2d` never does.
@@ -85,8 +89,8 @@ gives up after ten and `ec2d` never does.
 ```
 pub struct Credentials
     access_key_id: String
-    secret_access_key: <zeroed on drop>
-    session_token: <zeroed on drop>
+    secret_access_key: Secret          # zeroed on drop
+    session_token: Secret
     expiration: UtcDateTime
 ```
 

@@ -49,6 +49,8 @@ EXEMPT = {
     },
     "body-match": {
         _RITZ0_TESTS: _LANGUAGE,
+        "projects/harland/boot_abi/src/cmdline.ritz:is_separator":
+            "boot_abi imports only ritzlib's bare part, for the loader; ascii_is_json_space is in ascii, which is not bare",
     },
     "cross-project": {
         _RITZ0_TESTS: _LANGUAGE,

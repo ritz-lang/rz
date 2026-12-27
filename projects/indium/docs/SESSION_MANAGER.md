@@ -129,7 +129,7 @@ Sizes are estimates, in lines of Ritz without tests.
 
 | Piece | Today | To do | Size | Card |
 |---|---|---|---|---|
-| Role credentials and the region | an IMDSv2 client private to setup | `projects/imds`: `role_credentials()`, `None` when there is no role | theirs | #7322 |
+| Role credentials and the region | `projects/imds`: `role_credentials()`, `None` when there is no role, and `get("placement/region")` | nothing | done | #7322 |
 | Renewing them | nothing | ask again at half their life. `ssmd` calls the library itself; the metadata watcher never holds credentials | 50 | SM4 #7333 |
 | SigV4 | `hmac_sha256` and `sha256` in cryptosec | the canonical request and the signature | 200 | SM1 #7330 |
 | Messages, the reliable stream, the policy | nothing | as in 3.3, bounded | 700 | SM1 #7330 |

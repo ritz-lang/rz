@@ -1,0 +1,172 @@
+# A fake metadata service for the client's host tests: each dial is one
+# connection, answered from a table of pages as IMDSv2 answers. Tokens are
+# `tok1`, `tok2`, ..., one a PUT, and only the latest is taken until the
+# test expires it.
+
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import http.stream { Stream, StreamError }
+
+const MAX_PAGES: i64 = 4
+# The status of a page whose body is the whole response.
+const RAW: u16 = 0
+const TOKEN_PATH: StrView = "/latest/api/token"
+const TOKEN_HEADER: StrView = "X-aws-ec2-metadata-token: "
+const TTL_HEADER: StrView = "X-aws-ec2-metadata-token-ttl-seconds: "
+
+# The pages: a path, its status and its body.
+var g_paths: [4]StrView = ["", "", "", ""]
+var g_statuses: [4]u16 = [0, 0, 0, 0]
+var g_bodies: [4]StrView = ["", "", "", ""]
+var g_page_count: i64 = 0
+
+# What the PUT answers instead of a token, when not 0.
+var g_put_status: u16 = 0
+# The PUT's body instead of `tok<n>`, when not empty.
+var g_put_body: StrView = ""
+var g_puts: i64 = 0
+var g_gets: i64 = 0
+var g_token_expired: bool = false
+var g_refuse_dials: bool = false
+# The clock the client reads, in seconds.
+var g_now_seconds: i64 = 0
+# Everything every connection was sent.
+var g_sent: [16384]u8
+var g_sent_len: i64 = 0
+
+# Forget every page, request and token.
+pub fn fake_reset()
+    g_page_count = 0
+    g_put_status = 0
+    g_put_body = ""
+    g_puts = 0
+    g_gets = 0
+    g_token_expired = false
+    g_refuse_dials = false
+    g_now_seconds = 0
+    g_sent_len = 0
+
+# Answer GET /latest/meta-data/<path> with `response`, sent as it is.
+pub fn fake_raw_page(path: StrView, response: StrView)
+    fake_page(path, RAW, response)
+
+# Answer GET /latest/meta-data/<path> with `status` and `body`.
+pub fn fake_page(path: StrView, status: u16, body: StrView)
+    if g_page_count >= MAX_PAGES
+        unreachable("the fake holds four pages")
+    g_paths[g_page_count] = path
+    g_statuses[g_page_count] = status
+    g_bodies[g_page_count] = body
+    g_page_count += 1
+
+pub fn fake_put_answers(status: u16, body: StrView)
+    g_put_status = status
+    g_put_body = body
+
+# The token held by the client stops working, as at the end of its life.
+pub fn fake_expire_token()
+    g_token_expired = true
+
+pub fn fake_refuse_dials()
+    g_refuse_dials = true
+
+pub fn fake_advance_clock(seconds: i64)
+    g_now_seconds += seconds
+
+pub fn fake_puts() -> i64
+    g_puts
+
+pub fn fake_gets() -> i64
+    g_gets
+
+# Everything sent since the reset.
+pub fn fake_sent() -> StrView
+    let sent: [u8] = @g_sent
+    sent.to(g_sent_len).as_strview()
+
+pub fn fake_clock() -> Instant
+    Instant { nanos: g_now_seconds * 1000000000 }
+
+# One connection: the answer, once the request has been written.
+pub struct FakeConnection
+    answer: String
+    at: i64
+
+impl Stream for FakeConnection
+    async fn read(self: @&FakeConnection, buf: [u8]) -> Result<i64, StreamError>
+        let rest: StrView = self.answer.as_view().skip(self.at)
+        let n: i64 = if buf.len < rest.len then buf.len else rest.len
+        buf.to(n).copy_from(rest.take(n).as_bytes())
+        self.at += n
+        Ok(n)
+
+    async fn write_all(self: @&FakeConnection, data: [u8]) -> Result<(), StreamError>
+        let sent: [u8] = @g_sent
+        if g_sent_len + data.len > sent.len
+            return Err(StreamError.Failed(Errno.NoSpc))
+        sent.from(g_sent_len).to(data.len).copy_from(data)
+        g_sent_len += data.len
+        self.answer = serve(data.as_strview())
+        self.at = 0
+        Ok(())
+
+pub fn fake_dial() -> Result<FakeConnection, StreamError>
+    if g_refuse_dials
+        return Err(StreamError.Failed(Errno.ConnRefused))
+    Ok(FakeConnection { answer: String.new(), at: 0 })
+
+# The value of the header `name` (with its `: `) in `request`, or "".
+fn header(request: StrView, name: StrView) -> StrView
+    let at: i64 = request.find(name)
+    if at >= request.len
+        return ""
+    let value: StrView = request.skip(at + name.len)
+    value.take(value.find("\r\n"))
+
+fn serve(request: StrView) -> String
+    let line_end: i64 = request.find("\r\n")
+    let line: StrView = request.take(line_end)
+    let method_end: i64 = line.find_byte(' ')
+    let method: StrView = line.take(method_end)
+    let rest: StrView = line.skip(method_end + 1)
+    let target: StrView = rest.take(rest.find_byte(' '))
+    if method.eq("PUT") and target.eq(TOKEN_PATH)
+        return answer_put(header(request, TTL_HEADER))
+    if not method.eq("GET")
+        return response(405, "")
+    g_gets += 1
+    var want: String = String.new()
+    format_into(@&want, "tok{g_puts}")
+    if g_token_expired or not header(request, TOKEN_HEADER).eq(want.as_view())
+        return response(401, "")
+    let prefix: StrView = "/latest/meta-data/"
+    if not target.starts_with(prefix)
+        return response(404, "")
+    let path: StrView = target.skip(prefix.len)
+    for i in 0..g_page_count
+        if g_paths[i].eq(path)
+            if g_statuses[i] == RAW
+                return string_from(g_bodies[i])
+            return response(g_statuses[i], g_bodies[i])
+    response(404, "")
+
+fn answer_put(ttl: StrView) -> String
+    if ttl.is_empty()
+        return response(400, "")
+    if g_put_status != 0
+        return response(g_put_status, g_put_body)
+    g_puts += 1
+    g_token_expired = false
+    if not g_put_body.is_empty()
+        return response(200, g_put_body)
+    var token: String = String.new()
+    format_into(@&token, "tok{g_puts}")
+    response(200, token.as_view())
+
+fn response(status: u16, body: StrView) -> String
+    var out: String = String.new()
+    format_into(@&out, "HTTP/1.1 {status} Fake\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n{body}")
+    out

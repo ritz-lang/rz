@@ -1,0 +1,260 @@
+# Host tests for the metadata client (lib/client.ritz) against the fake
+# service in test/support/fake_imds.ritz.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import imds.client { Imds, ImdsError, imds_with_clock }
+import imds.credentials { Credentials }
+import support.fake_imds { FakeConnection, fake_advance_clock, fake_clock, fake_dial }
+import support.fake_imds { fake_expire_token, fake_gets, fake_page, fake_put_answers, fake_puts }
+import support.fake_imds { fake_refuse_dials, fake_reset, fake_sent }
+
+const HOSTNAME: StrView = "local-hostname"
+const ROLES: StrView = "iam/security-credentials/"
+const IDENTITY: StrView = "identity-credentials/ec2/security-credentials/ec2-instance"
+const MAX: i64 = 4096
+
+const CREDENTIALS: StrView = "{\n  \"Code\" : \"Success\",\n  \"LastUpdated\" : \"2026-12-26T16:39:16Z\",\n  \"Type\" : \"AWS-HMAC\",\n  \"AccessKeyId\" : \"ASIAIOSFODNN7EXAMPLE\",\n  \"SecretAccessKey\" : \"wJalrXUtnFEMI\\/K7MDENG\",\n  \"Token\" : \"IQoJb3JpZ2luX2VjEXAMPLE\",\n  \"Expiration\" : \"2026-12-26T22:39:16Z\"\n}"
+
+fn fresh() -> Imds<FakeConnection>
+    fake_reset()
+    imds_with_clock<FakeConnection>(fake_dial, 100, fake_clock)
+
+# The answer at `path`, which the test expects there.
+[[test_helper]]
+fn got(imds: @&Imds<FakeConnection>, path: StrView) -> String
+    match await imds.get(path, MAX)
+        Ok(found) =>
+            match found
+                Some(text) => return text
+                None =>
+                    assert false, "a page, not a 404"
+        Err(_) =>
+            assert false, "an answer, not an error"
+    String.new()
+
+# The error `get(path)` gives, which the test expects.
+[[test_helper]]
+fn get_error(imds: @&Imds<FakeConnection>, path: StrView, max: i64) -> ImdsError
+    match await imds.get(path, max)
+        Ok(_) =>
+            assert false, "an error"
+        Err(e) => return e
+    ImdsError.BadToken
+
+[[test_helper]]
+fn role_error(imds: @&Imds<FakeConnection>) -> ImdsError
+    match await imds.role_credentials()
+        Ok(_) =>
+            assert false, "an error"
+        Err(e) => return e
+    ImdsError.BadToken
+
+fn says(e: ImdsError, want: StrView) -> bool
+    let said: String = e.describe()
+    said.as_view().contains(want)
+
+fn status_of(e: ImdsError) -> u16
+    match e
+        Status(_, code) => code
+        _ => 0
+
+[[test]]
+fn test_get_asks_for_a_token_then_reads_with_it() -> i32
+    var imds = fresh()
+    fake_page(HOSTNAME, 200, "ip-10-0-0-1.ec2.internal\n")
+    assert fake_puts() == 0, "a new client asks for nothing"
+    let name: String = got(@&imds, HOSTNAME)
+    assert name.as_view().eq("ip-10-0-0-1.ec2.internal"), "white space dropped"
+    let sent: StrView = fake_sent()
+    assert sent.starts_with("PUT /latest/api/token HTTP/1.1\r\n"), "IMDSv2 starts with a PUT"
+    assert sent.contains("X-aws-ec2-metadata-token-ttl-seconds: 100\r\n"), "the life asked for"
+    assert sent.contains("GET /latest/meta-data/local-hostname HTTP/1.1\r\n")
+    assert sent.contains("X-aws-ec2-metadata-token: tok1\r\n")
+    0
+
+[[test]]
+fn test_get_of_a_404_is_none() -> i32
+    var imds = fresh()
+    match await imds.get("spot/instance-action", MAX)
+        Ok(found) =>
+            assert found.is_none(), "404: nothing there now"
+        Err(_) =>
+            assert false, "404 is an answer"
+    0
+
+[[test]]
+fn test_get_reuses_the_token_until_three_quarters_of_its_life() -> i32
+    var imds = fresh()
+    fake_page(HOSTNAME, 200, "a")
+    let _ = got(@&imds, HOSTNAME)
+    fake_advance_clock(74)
+    let _ = got(@&imds, HOSTNAME)
+    assert fake_puts() == 1, "one token for both"
+    fake_advance_clock(1)
+    let _ = got(@&imds, HOSTNAME)
+    assert fake_puts() == 2, "renewed at 75 of its 100 seconds"
+    assert fake_gets() == 3, "no GET wasted on the old token"
+    0
+
+[[test]]
+fn test_get_renews_once_when_the_token_expires_between_two_gets() -> i32
+    var imds = fresh()
+    fake_page(HOSTNAME, 200, "a")
+    let _ = got(@&imds, HOSTNAME)
+    fake_expire_token()
+    let again: String = got(@&imds, HOSTNAME)
+    assert again.as_view().eq("a"), "read with the new token"
+    assert fake_puts() == 2, "one renewal"
+    assert fake_sent().contains("X-aws-ec2-metadata-token: tok2\r\n")
+    0
+
+[[test]]
+fn test_get_gives_up_on_a_second_401() -> i32
+    var imds = fresh()
+    fake_page(HOSTNAME, 401, "")
+    let e: ImdsError = get_error(@&imds, HOSTNAME, MAX)
+    assert status_of(e) == 401
+    assert says(e, "/latest/meta-data/local-hostname: HTTP 401")
+    assert fake_puts() == 2, "renewed once, not again"
+    0
+
+# Each status of the table in EC2_METADATA.md, "The library": transient
+# when the service is busy or failing, otherwise not.
+[[test]]
+fn test_get_statuses_and_whether_they_are_transient() -> i32
+    let statuses: [5]u16 = [400, 403, 429, 500, 503]
+    let transient: [5]bool = [false, false, true, true, true]
+    for i in 0..5
+        var imds = fresh()
+        fake_page(HOSTNAME, statuses[i], "")
+        let e: ImdsError = get_error(@&imds, HOSTNAME, MAX)
+        assert status_of(e) == statuses[i]
+        assert e.is_transient() == transient[i]
+    0
+
+[[test]]
+fn test_get_of_a_refused_token_names_the_token_path() -> i32
+    var imds = fresh()
+    fake_put_answers(403, "")
+    let e: ImdsError = get_error(@&imds, HOSTNAME, MAX)
+    assert says(e, "/latest/api/token: HTTP 403")
+    assert not says(e, "meta-data"), "the token's path is not under meta-data"
+    assert fake_gets() == 0, "no GET without a token"
+    0
+
+[[test]]
+fn test_get_refuses_a_token_with_a_line_break() -> i32
+    var imds = fresh()
+    fake_put_answers(200, "tok\r\nX-a: b")
+    let e: ImdsError = get_error(@&imds, HOSTNAME, MAX)
+    assert says(e, "not a token")
+    assert not e.is_transient()
+    0
+
+[[test]]
+fn test_get_of_an_unreachable_service_is_transient() -> i32
+    var imds = fresh()
+    fake_refuse_dials()
+    let e: ImdsError = get_error(@&imds, HOSTNAME, MAX)
+    assert says(e, "cannot reach 169.254.169.254")
+    assert e.is_transient()
+    0
+
+[[test]]
+fn test_get_bounds_the_answer() -> i32
+    var imds = fresh()
+    fake_page(HOSTNAME, 200, "0123456789")
+    match await imds.get(HOSTNAME, 10)
+        Ok(found) =>
+            assert found.is_some(), "exactly the bound is read"
+        Err(_) =>
+            assert false, "ten bytes fit in ten"
+    let e: ImdsError = get_error(@&imds, HOSTNAME, 9)
+    assert says(e, "local-hostname: the answer is too long")
+    assert not e.is_transient()
+    0
+
+[[test]]
+fn test_role_credentials_of_an_instance_with_no_role_are_none() -> i32
+    var imds = fresh()
+    match await imds.role_credentials()
+        Ok(found) =>
+            assert found.is_none(), "no role is not an error"
+        Err(_) =>
+            assert false, "no role"
+    0
+
+[[test]]
+fn test_role_credentials_read_the_role_then_its_credentials() -> i32
+    var imds = fresh()
+    fake_page(ROLES, 200, "web-server\n")
+    fake_page("iam/security-credentials/web-server", 200, CREDENTIALS)
+    match await imds.role_credentials()
+        Ok(found) =>
+            match found
+                Some(c) =>
+                    assert c.access_key_id.as_view().eq("ASIAIOSFODNN7EXAMPLE")
+                    assert c.secret_access_key.as_view().eq("wJalrXUtnFEMI/K7MDENG"), "escape decoded"
+                    assert c.session_token.as_view().eq("IQoJb3JpZ2luX2VjEXAMPLE")
+                    assert c.expiration.hour == 22 and c.expiration.minute == 39
+                None =>
+                    assert false, "the role's"
+        Err(_) =>
+            assert false, "credentials"
+    assert fake_sent().contains("GET /latest/meta-data/iam/security-credentials/web-server HTTP/1.1\r\n")
+    0
+
+# The role's name goes into the second request's path: one that would not
+# stay one segment of it is refused before that request.
+[[test]]
+fn test_role_credentials_refuse_a_name_that_is_not_one_segment() -> i32
+    let names: [5]StrView = ["../../user-data", "web/server", "web server", "a\tb", ".."]
+    for name in names
+        var imds = fresh()
+        fake_page(ROLES, 200, name)
+        let e: ImdsError = role_error(@&imds)
+        assert says(e, "not a role name")
+        assert fake_gets() == 1, "only the list was read"
+    0
+
+[[test]]
+fn test_identity_credentials_are_the_identity_roles() -> i32
+    var imds = fresh()
+    fake_page(ROLES, 200, "web-server")
+    fake_page(IDENTITY, 200, CREDENTIALS)
+    match await imds.identity_credentials()
+        Ok(found) =>
+            assert found.is_some(), "the identity role's"
+        Err(_) =>
+            assert false, "credentials"
+    assert fake_gets() == 1, "one request, the role's list not read"
+    assert fake_sent().contains("GET /latest/meta-data/identity-credentials/ec2/security-credentials/ec2-instance HTTP/1.1\r\n")
+    0
+
+[[test]]
+fn test_identity_credentials_do_not_fall_back_to_the_roles() -> i32
+    var imds = fresh()
+    fake_page(ROLES, 200, "web-server")
+    fake_page("iam/security-credentials/web-server", 200, CREDENTIALS)
+    match await imds.identity_credentials()
+        Ok(found) =>
+            assert found.is_none(), "a 404 is none"
+        Err(_) =>
+            assert false, "404 is an answer"
+    0
+
+# A credentials error names the path and the field, never the role or a value.
+[[test]]
+fn test_role_credentials_that_do_not_parse_name_the_field() -> i32
+    var imds = fresh()
+    fake_page(ROLES, 200, "web-server")
+    fake_page("iam/security-credentials/web-server", 200,
+              "{\"Code\": \"Success\", \"AccessKeyId\": \"AKIA\", \"SecretAccessKey\": \"hunter2\", \"Expiration\": \"2026-12-26T22:39:16Z\"}")
+    let e: ImdsError = role_error(@&imds)
+    assert says(e, "/latest/meta-data/iam/security-credentials/<role>: no Token")
+    assert not says(e, "hunter2") and not says(e, "web-server"), "no value, no role name"
+    assert not e.is_transient()
+    0

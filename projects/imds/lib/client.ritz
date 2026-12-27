@@ -1,0 +1,285 @@
+# A client of the EC2 instance metadata service, IMDSv2 only
+# (projects/indium/docs/EC2_METADATA.md, "The library"): the session token
+# kept and renewed, a bounded read of any path under /latest/meta-data/, and
+# the role's and the instance identity role's credentials.
+#
+# Generic over the stream, each request on a stream of its own from `dial`,
+# so the tests run it on the host. A caller owns its retries.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_secs }
+import http.client { Client, client_new }
+import http.limits { H1_READ_BUF_SIZE }
+import http.message { HttpError, Method, Request, Response }
+import http.stream { Stream, StreamError }
+import http.types { STATUS_NOT_FOUND, STATUS_OK, STATUS_TOO_MANY_REQUESTS, STATUS_UNAUTHORIZED }
+import imds.credentials { Credentials, CredentialsError, parse_credentials }
+
+pub const IMDS_HOST: StrView = "169.254.169.254"
+# The token lives 1 to 21,600 seconds; a client asks for one in that range.
+pub const MIN_TOKEN_TTL_SECONDS: i64 = 1
+pub const MAX_TOKEN_TTL_SECONDS: i64 = 21600
+const TOKEN_PATH: StrView = "/latest/api/token"
+const META_PREFIX: StrView = "/latest/meta-data/"
+const ROLES_PATH: StrView = "iam/security-credentials/"
+# How an error names the role's own path: the role's name stays out of logs.
+const ROLE_PATH: StrView = "iam/security-credentials/<role>"
+const IDENTITY_PATH: StrView = "identity-credentials/ec2/security-credentials/ec2-instance"
+const TTL_HEADER: StrView = "X-aws-ec2-metadata-token-ttl-seconds"
+const TOKEN_HEADER: StrView = "X-aws-ec2-metadata-token"
+# AWS gives no bound for a token; today's are about 56 bytes.
+const MAX_TOKEN_BYTES: i64 = 1024
+# IAM's longest role name.
+const MAX_ROLE_NAME_BYTES: i64 = 64
+const ROLE_NAME_PUNCTUATION: StrView = "+=,.@_-"
+# A session token runs to a few kilobytes.
+const MAX_CREDENTIALS_BYTES: i64 = 16384
+
+# Why the metadata gave no answer. Each names the path it asked, under
+# /latest/meta-data/ (the token's is whole).
+pub enum ImdsError
+    Connect(StreamError)
+    Http(StrView, HttpError)
+    Status(StrView, u16)
+    TooLong(StrView)
+    BadToken
+    BadRoleName                 # would not be one path segment
+    Credentials(StrView, CredentialsError)
+
+impl ImdsError
+    # What went wrong, for a log line. Names no credential's value.
+    pub fn describe(self: @ImdsError) -> String
+        var out: String = String.new()
+        match *self
+            Connect(e) => format_into(@&out, "cannot reach {IMDS_HOST}: {e.describe().as_view()}")
+            Http(path, e) => format_into(@&out, "{meta_path(path)}{path}: {e.describe().as_view()}")
+            Status(path, code) => format_into(@&out, "{meta_path(path)}{path}: HTTP {code}")
+            TooLong(path) => format_into(@&out, "{meta_path(path)}{path}: the answer is too long")
+            BadToken => format_into(@&out, "{TOKEN_PATH}: not a token")
+            BadRoleName => format_into(@&out, "{META_PREFIX}{ROLES_PATH}: not a role name")
+            Credentials(path, e) =>
+                format_into(@&out, "{META_PREFIX}{path}: {e.describe().as_view()}")
+        out
+
+    # Whether asking again later may work: the connection or the exchange
+    # failed, or the service was busy (429) or failing (5xx).
+    pub fn is_transient(self: @ImdsError) -> bool
+        match *self
+            Connect(_) => true
+            Http(_, _) => true
+            Status(_, code) => code == STATUS_TOO_MANY_REQUESTS or code >= 500
+            TooLong(_) => false
+            BadToken | BadRoleName => false
+            Credentials(_, _) => false
+
+# The prefix an error's path is printed under: none for the token's own.
+fn meta_path(path: StrView) -> StrView
+    if path.eq(TOKEN_PATH) then "" else META_PREFIX
+
+# The session token, wiped when replaced or dropped.
+struct Token
+    text: String                # empty until the first PUT
+    renew_at: Instant
+
+impl Token
+    fn is_due(self: @Token, now: Instant) -> bool
+        if self.text.is_empty()
+            return true
+        match now.duration_since(self.renew_at)
+            Some(_) => true
+            None => false
+
+impl Drop for Token
+    fn drop(self: @&Token)
+        self.text.secure_clear()
+
+# An answer's bytes, read into room reserved once and wiped, the whole
+# room, when dropped: a credentials answer holds the secret.
+struct Body
+    bytes: Vec<u8>
+
+impl Body
+    # Room for `max` bytes and the one read that finds there are more.
+    fn with_room(max: i64) -> Body
+        Body { bytes: vec_with_cap<u8>(max + H1_READ_BUF_SIZE) }
+
+    fn as_view(self: @Body) -> StrView
+        span_from_vec<u8>(@self.bytes).as_strview()
+
+impl Drop for Body
+    fn drop(self: @&Body)
+        self.bytes.secure_clear()
+
+# A metadata client. It holds the session token, and no credentials.
+pub struct Imds<S: Stream>
+    dial: fn() -> Result<S, StreamError>
+    clock: fn() -> Instant
+    ttl_seconds: i64
+    token: Token
+
+# A client that dials with `dial` and asks for tokens that live
+# `token_ttl_seconds`, held to MIN_TOKEN_TTL_SECONDS..MAX_TOKEN_TTL_SECONDS.
+# It asks for nothing yet.
+pub fn imds_new<S: Stream>(dial: fn() -> Result<S, StreamError>,
+                           token_ttl_seconds: i64) -> Imds<S>
+    imds_with_clock<S>(dial, token_ttl_seconds, monotonic_now)
+
+# imds_new, with the token's age read from `clock`.
+pub fn imds_with_clock<S: Stream>(dial: fn() -> Result<S, StreamError>,
+                                  token_ttl_seconds: i64,
+                                  clock: fn() -> Instant) -> Imds<S>
+    var ttl: i64 = token_ttl_seconds
+    if ttl < MIN_TOKEN_TTL_SECONDS
+        ttl = MIN_TOKEN_TTL_SECONDS
+    if ttl > MAX_TOKEN_TTL_SECONDS
+        ttl = MAX_TOKEN_TTL_SECONDS
+    Imds {
+        dial: dial,
+        clock: clock,
+        ttl_seconds: ttl,
+        token: Token { text: String.with_cap(MAX_TOKEN_BYTES + 1), renew_at: clock() },
+    }
+
+fn monotonic_now() -> Instant
+    Instant.now()
+
+impl<S: Stream> Imds<S>
+    # The answer at `path` under /latest/meta-data/, white space at either
+    # end dropped: None for a 404, which means there is no such thing now.
+    # Err(TooLong) for an answer over `max_bytes`.
+    pub async fn get(self: @&Imds<S>, path: StrView,
+                     max_bytes: i64) -> Result<Option<String>, ImdsError>
+        var body: Body = Body.with_room(max_bytes)
+        let found: bool = (await self.fetch(path, path, max_bytes, @&body))?
+        if not found
+            return Ok(None)
+        Ok(Some(string_from(body.as_view().trim())))
+
+    # The credentials of the role the owner gave the instance: None when it
+    # has none. The role's name is read, then its credentials.
+    pub async fn role_credentials(self: @&Imds<S>) -> Result<Option<Credentials>, ImdsError>
+        let named: Option<String> = (await self.get(ROLES_PATH, MAX_ROLE_NAME_BYTES))?
+        let role: String = match named
+            Some(r) => r
+            None => return Ok(None)
+        if not is_role_name(role.as_view())
+            return Err(ImdsError.BadRoleName)
+        var path: String = string_from(ROLES_PATH)
+        path.push_str(role.as_view())
+        await self.credentials_at(path.as_view(), ROLE_PATH)
+
+    # The credentials of the instance identity role, which can only say
+    # which instance this is. None if the service has none. Never falls
+    # back to the role's, nor they to these.
+    pub async fn identity_credentials(self: @&Imds<S>) -> Result<Option<Credentials>, ImdsError>
+        await self.credentials_at(IDENTITY_PATH, IDENTITY_PATH)
+
+    # The credentials at `path`, an error naming `named` instead.
+    async fn credentials_at(self: @&Imds<S>, path: StrView,
+                            named: StrView) -> Result<Option<Credentials>, ImdsError>
+        var body: Body = Body.with_room(MAX_CREDENTIALS_BYTES)
+        let found: bool = (await self.fetch(path, named, MAX_CREDENTIALS_BYTES, @&body))?
+        if not found
+            return Ok(None)
+        match parse_credentials(body.as_view())
+            Ok(c) => Ok(Some(c))
+            Err(e) => Err(ImdsError.Credentials(named, e))
+
+    # GET `path` with the token into `body`: true for a 200, false for a
+    # 404. The token is renewed when due, and once more after a 401.
+    async fn fetch(self: @&Imds<S>, path: StrView, named: StrView, max: i64,
+                   body: @&Body) -> Result<bool, ImdsError>
+        if self.token.is_due(self.now())
+            (await self.renew())?
+        var renewed: bool = false
+        var target: String = string_from(META_PREFIX)
+        target.push_str(path)
+        loop
+            var ask: Request = Request.new(Method.Get, target.as_view())
+            ask.add_header(TOKEN_HEADER, self.token.text.as_view())
+            body.bytes.secure_clear()
+            let status: u16 = (await exchange<S>(self.dial, named, @&ask, max, body))?
+            if status == STATUS_OK
+                return Ok(true)
+            if status == STATUS_NOT_FOUND
+                return Ok(false)
+            if status != STATUS_UNAUTHORIZED or renewed
+                return Err(ImdsError.Status(named, status))
+            (await self.renew())?
+            renewed = true
+
+    # PUT for a new token, kept until three quarters of its life are gone.
+    async fn renew(self: @&Imds<S>) -> Result<(), ImdsError>
+        let asked_at: Instant = self.now()
+        var ttl: String = String.new()
+        format_into(@&ttl, "{self.ttl_seconds}")
+        var ask: Request = Request.new(Method.Put, TOKEN_PATH)
+        ask.add_header(TTL_HEADER, ttl.as_view())
+        var body: Body = Body.with_room(MAX_TOKEN_BYTES)
+        let max: i64 = MAX_TOKEN_BYTES
+        let status: u16 = (await exchange<S>(self.dial, TOKEN_PATH, @&ask, max, @&body))?
+        if status != STATUS_OK
+            return Err(ImdsError.Status(TOKEN_PATH, status))
+        let token: StrView = body.as_view().trim()
+        if not is_printable(token)
+            return Err(ImdsError.BadToken)
+        self.token.text.secure_clear()
+        self.token.text.push_str(token)
+        self.token.renew_at = asked_at.saturating_add(duration_secs(self.ttl_seconds * 3 / 4))
+        Ok(())
+
+    fn now(self: @Imds<S>) -> Instant
+        let clock: fn() -> Instant = self.clock
+        clock()
+
+# Send `ask` on a stream of its own and read the answer's status; for a 200
+# its body goes into `body`, Err(TooLong) past `max` bytes. The client's
+# read buffer is wiped before it is dropped.
+async fn exchange<S: Stream>(dial: fn() -> Result<S, StreamError>, path: StrView,
+                             ask: @&Request, max: i64, body: @&Body) -> Result<u16, ImdsError>
+    ask.add_header("Host", IMDS_HOST)
+    ask.add_header("Connection", "close")
+    let stream: S = match dial()
+        Ok(s) => s
+        Err(e) => return Err(ImdsError.Connect(e))
+    var client: Client<S> = client_new<S>(stream)
+    defer client.secure_clear()
+    match await client.send(ask)
+        Ok(_) => pass
+        Err(e) => return Err(ImdsError.Http(path, e))
+    let answer: Response = match await client.receive()
+        Ok(r) => r
+        Err(e) => return Err(ImdsError.Http(path, e))
+    let status: u16 = answer.status()
+    if status != STATUS_OK
+        return Ok(status)
+    match await client.read_body_within(@&body.bytes, max)
+        Ok(_) => Ok(status)
+        Err(e) =>
+            match e
+                BodyTooLarge => Err(ImdsError.TooLong(path))
+                _ => Err(ImdsError.Http(path, e))
+
+# A role's name as IAM allows it: letters, digits and `+=,.@_-`, and not a
+# segment a path would read as another, `.` or `..`.
+fn is_role_name(name: StrView) -> bool
+    if name.is_empty() or name.len > MAX_ROLE_NAME_BYTES or name.eq(".") or name.eq("..")
+        return false
+    for b in name
+        let alnum: bool = ('a' <= b <= 'z') or ('A' <= b <= 'Z') or ('0' <= b <= '9')
+        if not alnum and ROLE_NAME_PUNCTUATION.find_byte(b) >= ROLE_NAME_PUNCTUATION.len
+            return false
+    true
+
+# One non-empty line of visible ASCII and spaces.
+fn is_printable(text: StrView) -> bool
+    for b in text
+        if b < ' ' or b > '~'
+            return false
+    not text.is_empty()

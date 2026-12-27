@@ -735,3 +735,27 @@ def test_the_metadata_fixture_answers_only_imdsv2():
         ("a page", ("GET", name, token, (200, "host"))),
         ("no page", ("GET", "/latest/meta-data/none", token, (404, ""))),
     ])
+
+
+def test_the_metadata_fixture_reads_a_pages_dir_at_each_request(tmp_path):
+    root = tmp_path / "pages"
+    (root / "iam" / "security-credentials").mkdir(parents=True)
+    (root / "iam" / "security-credentials" / "index").write_text("web-server")
+    (root / "local-hostname").write_text("first")
+    (tmp_path / "secret").write_text("outside")
+    fixed = {"/latest/meta-data/public-keys/0/openssh-key": "ssh-ed25519 A"}
+    pages = imds_fixture.PageDir(root, fixed)
+    token = {imds_fixture.TOKEN_HEADER: imds_fixture.TOKEN}
+
+    def got(path):
+        return imds_fixture.answer("GET", "/latest/meta-data/" + path, token, pages)
+
+    assert got("local-hostname") == (200, "first")
+    (root / "local-hostname").write_text("second")
+    assert got("local-hostname") == (200, "second"), "read again at each request"
+    assert got("iam/security-credentials/") == (200, "web-server"), "a listing is its index"
+    assert got("iam/security-credentials/web-server") == (404, "")
+    assert got("public-keys/0/openssh-key") == (200, "ssh-ed25519 A"), "--key under --pages"
+    assert got("../secret") == (404, ""), "nothing outside DIR"
+    (root / "local-hostname").unlink()
+    assert got("local-hostname") == (404, ""), "a file taken away is a 404"

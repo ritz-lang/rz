@@ -1128,6 +1128,7 @@ struct Vec<T>
 | `v.grow(new_cap)` | `fn(new_cap: i64) -> bool` | Grow to `new_cap`; true when the Vec has the capacity |
 | `v.ensure_cap(needed)` | `fn(needed: i64) -> bool` | Ensure at least `needed` capacity; true on success |
 | `v.clear()` | `fn()` | Drop every element (keeps capacity) |
+| `v.secure_clear()` | `fn()` | Drop every element, then zero the whole capacity with stores the optimiser keeps (buffer kept): wipe a secret before it drops. Reserve its room first: a copy left by an earlier growth is not reached |
 | `v.take()` | `fn() -> Vec<T>` | Move every element and the buffer into the Vec returned, leaving `v` empty with no buffer: how a Vec behind a reference hands its contents on |
 | `v.truncate(n)` | `fn(n: i64)` | Keep the first `n` elements and drop the rest (keeps capacity) |
 | `v.remove_at(idx)` | `fn(idx: i64)` | Remove and drop the element at `idx`, shifting later elements down; an index outside `0..len` does nothing |
@@ -2570,6 +2571,7 @@ allocator, no syscalls), so freestanding code uses it too.
 | `ascii_is_upper` | `fn(c: u8) -> bool` | `A-Z` |
 | `ascii_is_lower` | `fn(c: u8) -> bool` | `a-z` |
 | `ascii_is_space` | `fn(c: u8) -> bool` | POSIX white space: space, tab, LF, VT, FF, CR |
+| `ascii_is_json_space` | `fn(c: u8) -> bool` | JSON's white space (RFC 8259): space, tab, LF, CR |
 | `ascii_is_blank` | `fn(c: u8) -> bool` | Space or tab |
 | `ascii_is_control` | `fn(c: u8) -> bool` | `0x00-0x1f` and DEL |
 | `ascii_is_graphic` | `fn(c: u8) -> bool` | Visible: `!` to `~` |
