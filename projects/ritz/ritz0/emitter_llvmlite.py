@@ -1510,6 +1510,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         This mirrors the type checker's inference but is used during emission
         when no explicit type annotation is provided.
         """
+        # A block is its tail (an arm a poll delivers on its own).
+        if isinstance(expr, rast.Block) and expr.expr is not None:
+            return self._infer_ritz_type(expr.expr, llvm_val)
         # `E.V` / `E.V(...)`: an enum value (drop tracking).
         if isinstance(expr, (rast.Field, rast.MethodCall)) and getattr(self, "move_types", None) is not None:
             variant_ty = self.move_types.variant_value_type(
