@@ -1014,6 +1014,10 @@ def plan_likely_first(steps: list[Step], skip: list[str]) -> tuple[list[Step], S
     return early, rest
 
 
+# How long a step past its timeout has, after SIGTERM, before SIGKILL.
+STOP_GRACE_S = 10.0
+
+
 def run_step(step: Step, dry_run: bool = False,
              timeout_s: float | None = None) -> int:
     cwd = (REPO_ROOT / step.workdir).resolve()
@@ -1058,18 +1062,39 @@ def run_step(step: Step, dry_run: bool = False,
     # A boot in the pool is bounded by the workflow's timeout-minutes.  Start
     # it in its own session so the kill reaches QEMU too, not just the bash
     # that spawned it: a stalled OVMF boot must end, not wait for the gate.
+    # SIGTERM first: boot_suite.py prints the running test and the serial
+    # log's last lines, which go with the gate's tree otherwise.
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True)
     try:
         return proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         print(f"  TIMEOUT: {step.name} still running after {timeout_s:.0f}s; "
-              f"killing it", file=sys.stderr)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:  # it exited between wait and kill
-            pass
+              f"stopping it", file=sys.stderr)
+        # The group, not just the step's bash: bash dies at SIGTERM while a
+        # child is still saying its last words, or ignoring it.
+        for sig, grace in ((signal.SIGTERM, STOP_GRACE_S), (signal.SIGKILL, STOP_GRACE_S)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:  # it exited between wait and kill
+                break
+            if _group_gone(proc, grace):
+                break
         proc.wait()
         return 124
+
+
+def _group_gone(proc: subprocess.Popen, grace: float) -> bool:
+    """Whether `proc`'s process group (its pid) is gone within `grace`
+    seconds, `proc` itself reaped."""
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def is_setup_exit(step: Step, rc: int) -> bool:
