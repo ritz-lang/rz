@@ -47,6 +47,15 @@
 # INCONCLUSIVE, not failed. Under TCG the freeze limit is looser and the
 # budget is not checked, only logged.
 #
+# With GUEST_CPUS=1 netd shares the BSP with the stream's checker, which runs
+# flat out, so it is usually late to Freeze: the boot checks instead that
+# svcd homes netd on cpu 0, that the one swap asked for is either refused at
+# the freeze deadline with nothing frozen or made, and says which, and that
+# netd serves throughout (the stream whole, every tick echoed, every sysfs
+# read answered, netd never restarted). The stream is shorter (default
+# 256 MiB), and neither the blackout nor the echo's wait is judged, only
+# logged: one CPU is not the case the budget is for.
+#
 #   bash projects/harland/tools/test_netd_swap_live_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
@@ -54,6 +63,7 @@
 #   STREAM_BYTES=N            the stream's length (default 3 GiB; TCG: 256 MiB)
 #   FREEZE_MS=N               the live netd's freeze limit (default 5; TCG: 200)
 #   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
+#   GUEST_CPUS=N              the guest's CPUs (default 4; 1: see above)
 #
 # Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
 # missing (a SETUP ERROR).
@@ -85,13 +95,20 @@ accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 # The binaries swapped to, in order; swap_check's `refused:` is one svcd
-# must refuse.
+# must refuse, and `either:` one it may make or refuse.
 STEPS=(/test/netd_signed refused:/test/netd_strict /test/netd_next /test/netd_signed)
 SWAPS=3
 # The swaps swap_check makes again, at most, when svcd leaves a blackout
 # unjudged (blackout_judge.py): the last step's binary each time.
 REPEATS_MAX=4
+GUEST_CPUS="${GUEST_CPUS:-4}"
 ECHO_SLACK_MS=250
+# One CPU: the one swap, which svcd refuses at the freeze deadline or makes.
+if [ "$GUEST_CPUS" -eq 1 ]; then
+    STEPS=(either:/test/netd_signed)
+    SWAPS=0
+    STREAM_BYTES="${STREAM_BYTES:-268435456}"
+fi
 # The live netd's freeze limit (section 3: 5 ms), and the blackout budget
 # (section 9: under 20 ms on KVM). TCG runs every instruction in software.
 if [ "$ACCEL" = "kvm" ]; then
@@ -138,6 +155,7 @@ name = "netd"
 exec = "/bin/netd"
 restart = "always"
 control = true
+cpu = "service"
 
 [[cap]]
 kind = "device"
@@ -344,7 +362,7 @@ SERIAL="$WORK/serial.log"
 echo "=== Boot: mode=services, $SWAPS live swaps of netd under a ${STREAM_BYTES}-byte stream, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
 qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
-    -smp 4 -m 2G \
+    -smp "$GUEST_CPUS" -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -398,26 +416,39 @@ grep -aqE "^\[netd\] (not adopted|adopt failed)" "$LOG" && ok=0
 swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout [0-9]+ us" "$LOG")
 repeated=$(grep -acE "^\[swap_check\] [0-9]+ of [0-9]+ swaps judged: swap " "$LOG")
 [ "$repeated" -le "$REPEATS_MAX" ] || fail "swap_check repeated $repeated swaps, past $REPEATS_MAX"
-[ "$swapped" -eq $((SWAPS + repeated)) ] || fail "svcd swapped netd $swapped time(s), not $SWAPS and $repeated repeated"
 for step in "${STEPS[@]}"; do
     has "[swap_check] swap $step went as it should" || fail "the swap $step did not go as it should"
 done
+one_cpu_swap=""
+if [ "$GUEST_CPUS" -gt 1 ]; then
+    [ "$swapped" -eq $((SWAPS + repeated)) ] || fail "svcd swapped netd $swapped time(s), not $SWAPS and $repeated repeated"
+elif has "[swap_check] swap either:/test/netd_signed went as it should: swapped"; then
+    one_cpu_swap="made"
+    [ "$swapped" -eq 1 ] || fail "swap_check says the swap was made, and svcd swapped netd $swapped time(s)"
+else
+    one_cpu_swap="refused at the freeze deadline ($FREEZE_MS ms), nothing frozen"
+    [ "$swapped" -eq 0 ] || fail "swap_check says the swap was refused, and svcd swapped netd $swapped time(s)"
+    has "[svcd] failed: swap of netd to /test/netd_signed: netd did not freeze: the service refused: the deadline passed: nothing was frozen; it keeps running" \
+        || fail "svcd did not refuse the swap at the freeze deadline with netd running"
+fi
 # What each binary made of the live state before anything froze: the same
 # build reads it whole, the newer one defaults its new field, the rollback
 # skips it, and the strict one refuses and is named to the operator. A
 # repeat swaps the same build again.
-reads=$(grep -aoE "^\[netd\] schema check: .*" "$LOG" | sed 's/^\[netd\] schema check: //')
-expected="the live state reads: 0 fields skipped, 0 defaulted
+if [ "$GUEST_CPUS" -gt 1 ]; then
+    reads=$(grep -aoE "^\[netd\] schema check: .*" "$LOG" | sed 's/^\[netd\] schema check: //')
+    expected="the live state reads: 0 fields skipped, 0 defaulted
 refused: this build's required field conn.next is not in the state
 the live state reads: 0 fields skipped, 1 defaulted
 the live state reads: 1 fields skipped, 0 defaulted"
-for _ in $(seq 1 "$repeated"); do
-    expected="$expected
+    for _ in $(seq 1 "$repeated"); do
+        expected="$expected
 the live state reads: 0 fields skipped, 0 defaulted"
-done
-[ "$reads" = "$expected" ] || { fail "the schema checks were not the ones expected:"; echo "$reads"; }
-has "[svcd] refused: swap of netd to /test/netd_strict: the binary cannot read the live state: this build's required field conn.next is not in the state; netd keeps running" \
-    || fail "svcd did not refuse the strict build naming the field"
+    done
+    [ "$reads" = "$expected" ] || { fail "the schema checks were not the ones expected:"; echo "$reads"; }
+    has "[svcd] refused: swap of netd to /test/netd_strict: the binary cannot read the live state: this build's required field conn.next is not in the state; netd keeps running" \
+        || fail "svcd did not refuse the strict build naming the field"
+fi
 grep -aq "thawed" "$LOG" && fail "a refused swap froze netd"
 blackouts=$(grep -aoE "^\[svcd\] swapped netd .*: blackout [0-9]+ us" "$LOG" | grep -oE "[0-9]+ us$" | grep -oE "[0-9]+")
 worst_us=0
@@ -426,7 +457,7 @@ for b in $blackouts; do
 done
 # The budget: met, missed, or not judged when no swap's CPUs ran at speed.
 budget_said=""
-if [ -n "$BUDGET_US" ]; then
+if [ -n "$BUDGET_US" ] && [ "$SWAPS" -gt 0 ]; then
     python3 "$SCRIPT_DIR/blackout_judge.py" "$LOG" "$BUDGET_US" "$HOST_TICKS" "$HOST_NOTE"
     case $? in
         0) ;;
@@ -443,12 +474,20 @@ grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restart
 # Nothing in this boot asks for a radio, so netd has none to let go: a
 # print in the successor's first pass is a forwarded call in the blackout.
 grep -aqE "^\[netd\] radio: " "$LOG" && fail "netd let go of a radio nobody held: $(grep -aE -m1 "^\[netd\] radio: " "$LOG")"
-# Each successor runs on an AP of its own (-smp 4): on the BSP, behind
-# everything else, it is late to the next swap's Freeze.
+# netd is marked a service, so svcd's netd and each successor run on an AP
+# of their own: on the BSP, behind everything else, netd is late to the next
+# swap's Freeze. Only netd is marked here, so with more than one CPU an AP
+# is always free for it.
 homed=$(grep -acE "^\[svcd\] netd pid [0-9]+ is homed on cpu [0-9]+" "$LOG")
 swapped=$(grep -acE "^\[svcd\] swapped netd pid " "$LOG")
-[ "$homed" -eq "$swapped" ] || fail "svcd named the home of $homed of $swapped successors"
-grep -aqE "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG" && fail "a successor was placed on the BSP: $(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")"
+[ "$homed" -eq $((swapped + 1)) ] || fail "svcd named the home of $homed netd(s), not of its first and $swapped successor(s)"
+if [ "$GUEST_CPUS" -gt 1 ]; then
+    on_bsp=$(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")
+    [ -z "$on_bsp" ] || fail "netd was placed on the BSP with an AP free: $on_bsp"
+else
+    grep -aqE "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG" \
+        || fail "svcd did not home netd on cpu 0, the one CPU"
+fi
 
 # The kernel registered for KVM's steal time: over a whole boot the host
 # keeps a vCPU waiting at least once.
@@ -481,13 +520,15 @@ else
     longest=$(echo "$ticker" | awk '{print $6}')
     [ "$sent" -gt 0 ] && [ "$sent" -eq "$echoed" ] || fail "the ticker sent $sent ticks and $echoed came back"
     limit_ms=$(( worst_us / 1000 + ECHO_SLACK_MS ))
-    python3 "$SCRIPT_DIR/blackout_judge.py" --echo "$WORK/serial.clock.log" "$WORK/echo.log" \
-        "$limit_ms" ${BUDGET_US:+"$HOST_TICKS" "$HOST_NOTE"}
-    case $? in
-        0) ;;
-        4) echo_said=", echo INCONCLUSIVE" ;;
-        *) ok=0 ;;
-    esac
+    if [ "$SWAPS" -gt 0 ]; then
+        python3 "$SCRIPT_DIR/blackout_judge.py" --echo "$WORK/serial.clock.log" "$WORK/echo.log" \
+            "$limit_ms" ${BUDGET_US:+"$HOST_TICKS" "$HOST_NOTE"}
+        case $? in
+            0) ;;
+            4) echo_said=", echo INCONCLUSIVE" ;;
+            *) ok=0 ;;
+        esac
+    fi
 fi
 grep -q "error" "$WORK/ticker.log" 2>/dev/null && fail "the ticker's connection failed: $(grep error "$WORK/ticker.log")"
 
@@ -501,6 +542,14 @@ if [ "$ok" -eq 0 ]; then
     echo "--- qemu ---"
     tail -n 20 "$WORK/qemu.log" 2>/dev/null
     exit 1
+fi
+if [ "$GUEST_CPUS" -eq 1 ]; then
+    blackout_said=""
+    [ "$one_cpu_swap" = "made" ] && blackout_said=", blackout $worst_us us (not judged on one CPU)"
+    echo "PASS: netd homed on cpu 0, the one CPU; the swap $one_cpu_swap$blackout_said ($ACCEL)"
+    echo "PASS: $STREAM_BYTES bytes streamed through the swap, every byte as sent, no reset"
+    echo "PASS: every tick echoed, the longest wait $longest ms (not judged: no blackout on one CPU)"
+    exit 0
 fi
 echo "PASS: a build that requires a field the live state lacks was refused before Freeze, naming it"
 echo "PASS: netd swapped live to a build with a new field and back"

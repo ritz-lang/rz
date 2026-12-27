@@ -16,7 +16,9 @@
 #                  apart, each through /bin/svc between two readings of
 #                  CPU 0's steal time, refusing to count one made after the
 #                  stream ended; then wait for its end. A STEP is the PATH,
-#                  or `refused:PATH` for a swap svcd must refuse. While
+#                  `refused:PATH` for a swap svcd must refuse, or
+#                  `either:PATH` for one it may make or refuse; each says
+#                  which (`went as it should: swapped` or `: refused`). While
 #                  fewer than JUDGED_SWAPS of the swaps had their blackout
 #                  judged (svcd says `budget inconclusive` when a CPU ran
 #                  too slow), the last swap is made again, MAX_REPEATS
@@ -39,8 +41,9 @@ import netd_attach { NetdAttachError, attach_supervised_netd }
 import run_svc { run_svc_said }
 import svcd_blackout { CPU0_STEAL_FILE }
 
-# Before a swap step's path: svcd must refuse it.
+# Before a swap step's path: svcd must refuse it, or may make or refuse it.
 const REFUSED_PREFIX: StrView = "refused:"
+const EITHER_PREFIX: StrView = "either:"
 const STREAM_PORT: u16 = 8091
 const TICKER_PORT: u16 = 8092
 const CONNECT_MS: i64 = 10000
@@ -232,17 +235,20 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
         if path_exists(STREAM_DONE)
             print("[swap_check] FAIL: swap: the stream ended before {step}\n")
             return false
-        let refused: bool = step.starts_with(REFUSED_PREFIX)
-        let binary: StrView = if refused then step.skip(REFUSED_PREFIX.len) else step
+        let want: Want = step_want(step)
+        let binary: StrView = step.skip(want.prefix().len)
         print_steal("before", step)
-        match swap(freeze_ms, binary, if refused then SVC_REFUSED else SVC_PASSED)
+        let went: Swapped = swap(freeze_ms, binary, want)
+        match went
             Wrong => return false
             Judged =>
                 judged += 1
             Unjudged => pass
+            Refused => pass
         print_steal("after", step)
-        print("[swap_check] swap {step} went as it should\n")
-        if not refused
+        let how: StrView = if went == Swapped.Refused then "refused" else "swapped"
+        print("[swap_check] swap {step} went as it should: {how}\n")
+        if want == Want.Passed
             last = binary
         sleep_ms(BETWEEN_SWAPS_MS)
     for _ in 0..MAX_REPEATS
@@ -250,11 +256,12 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
             break
         print("[swap_check] {judged} of {JUDGED_SWAPS} swaps judged: swap {last} again\n")
         print_steal("before", last)
-        match swap(freeze_ms, last, SVC_PASSED)
+        match swap(freeze_ms, last, Want.Passed)
             Wrong => return false
             Judged =>
                 judged += 1
             Unjudged => pass
+            Refused => pass
         print_steal("after", last)
         sleep_ms(BETWEEN_SWAPS_MS)
     if not await_path(STREAM_DONE, END_WAITS)
@@ -263,24 +270,62 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
     print("[swap_check] done\n")
     true
 
+# What a swap step asks of svcd.
+enum Want
+    Passed                      # make the swap
+    Refused                     # refuse it
+    Either                      # make it or refuse it
+
+impl Want
+    # The prefix that names this want before a step's path.
+    fn prefix(self) -> StrView
+        match self
+            Passed => ""
+            Refused => REFUSED_PREFIX
+            Either => EITHER_PREFIX
+
+    # The exits of svc this want allows, for a FAIL line.
+    fn codes(self) -> StrView
+        match self
+            Passed => "0"
+            Refused => "1"
+            Either => "0 or 1"
+
+    # True when svc's exit `code` is one this want allows.
+    fn allows(self, code: i32) -> bool
+        match self
+            Passed => code == SVC_PASSED
+            Refused => code == SVC_REFUSED
+            Either => code == SVC_PASSED or code == SVC_REFUSED
+
+fn step_want(step: StrView) -> Want
+    if step.starts_with(REFUSED_PREFIX)
+        return Want.Refused
+    if step.starts_with(EITHER_PREFIX)
+        return Want.Either
+    Want.Passed
+
 # How a swap went.
 enum Swapped
-    Judged                      # as it should, its blackout held to the budget
-    Unjudged                    # as it should: refused, or its blackout left unjudged
+    Judged                      # made as it should, its blackout held to the budget
+    Unjudged                    # made as it should, its blackout left unjudged
+    Refused                     # refused as it should
     Wrong                       # svc did not exit as it should: FAIL printed
 
-# One `svc swap netd` to `binary`, which svc should exit `want` from. What
+# One `svc swap netd` to `binary`, whose exit svc's `want` must allow. What
 # svc printed is printed.
-fn swap(freeze_ms: StrView, binary: StrView, want: i32) -> Swapped
+fn swap(freeze_ms: StrView, binary: StrView, want: Want) -> Swapped
     let argv: [StrView] = [
         "svc", "swap", "netd", "--binary", binary, "--skip-rehearsal", "--freeze-ms", freeze_ms,
     ]
     match run_svc_said(argv)
         Ok(said) =>
             print("{said.text.as_view()}")
-            if said.code != want
-                print("[swap_check] FAIL: swap to {binary}: svc exited {said.code}, not {want}\n")
+            if not want.allows(said.code)
+                print("[swap_check] FAIL: swap to {binary}: svc exited {said.code}, not {want.codes()}\n")
                 return Swapped.Wrong
+            if said.code == SVC_REFUSED
+                return Swapped.Refused
             if said.text.as_view().contains(BUDGET_JUDGED) then Swapped.Judged else Swapped.Unjudged
         Err(why) =>
             print("[swap_check] FAIL: swap to {binary}: {why}\n")
